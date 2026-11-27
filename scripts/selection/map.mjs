@@ -2,6 +2,7 @@
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { mergeArtifactEvidence } from './bundle-observations.mjs';
 import { isolationProblems } from './check-isolation.mjs';
 
 const read = file => JSON.parse(readFileSync(file, 'utf8'));
@@ -26,8 +27,16 @@ export function shardProblems({ reportedFiles, records, stats }) {
     if (!Array.isArray(record.unresolved) || record.unresolved.some(path => typeof path !== 'string' || !path)) {
       problems.push(`Invalid unresolved bundle list for ${file}`);
     }
-    if (typeof record.ranBundle !== 'boolean' || (record.unresolved?.length && !record.ranBundle)) {
-      problems.push(`Invalid bundle-use flag for ${file}`);
+    if (typeof record.ranBundle !== 'boolean' || (record.unresolved?.length && !record.ranBundle) ||
+        typeof record.incomplete !== 'boolean') {
+      problems.push(`Invalid bundle or recording completeness flags for ${file}`);
+    }
+    const { processes, cpuMs, knownCpuMs, unknownCpu, missingCpu } = record;
+    if (!Number.isSafeInteger(processes) || processes < 1 || !Number.isSafeInteger(unknownCpu) ||
+        unknownCpu < 0 || unknownCpu > processes || !Number.isSafeInteger(missingCpu) || missingCpu < 0 ||
+        missingCpu > unknownCpu || !Number.isFinite(knownCpuMs) || knownCpuMs < 0 ||
+        (unknownCpu ? cpuMs !== null : cpuMs !== knownCpuMs)) {
+      problems.push(`Invalid process or CPU measurement for ${file}`);
     }
   }
   return problems;
@@ -68,10 +77,12 @@ export function buildSelectionMap({ shards, expectedFiles, commit, runId, create
   if (!problems.length) {
     const index = new Map(files.map((file, i) => [file, i]));
     const tests = Object.fromEntries([...records.keys()].sort().map(file => {
-      const { reads, unresolved, ranBundle, ms, result } = records.get(file);
-      return [file, { reads: [...new Set(reads)].map(path => index.get(path)).sort((a, b) => a - b), unresolved, ranBundle, ms, result }];
+      const { reads, unresolved, ranBundle, incomplete, ms, result, processes, cpuMs, knownCpuMs, unknownCpu, missingCpu } = records.get(file);
+      return [file, { reads: [...new Set(reads)].map(path => index.get(path)).sort((a, b) => a - b),
+        unresolved, ranBundle, incomplete, ms, result, processes, cpuMs, knownCpuMs, unknownCpu, missingCpu }];
     }));
-    map = { version: 1, commit, runId, createdAt, files, tests };
+    const bundleRouting = mergeArtifactEvidence(shards.map(shard => shard.bundleRouting));
+    map = { version: 2, commit, runId, createdAt, files, tests, ...(bundleRouting ? { bundleRouting } : {}) };
   }
   return { map, problems, recordedFiles: records.size, reportedFiles: reported.size,
     sourceFiles: files.length, hookErrors, unresolvedGroups, failedFiles: [...failed].sort() };

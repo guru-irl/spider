@@ -1,10 +1,13 @@
-import type { HomeSupervisor, HomeSupervisorPorts, SessionId, V0Refusal } from "./types";
+import type { StopObservation } from "./session-stop-types";
+import type { HomeSupervisor, HomeSupervisorPorts, SessionId, StoppedHome, V0Refusal } from "./types";
+
+export type StopSupervisorPorts = HomeSupervisorPorts & {
+  stopStopped(home: StoppedHome): Promise<StopObservation>;
+};
 
 const TICK_MS = 10_000;
 
-export type LocalHomeSupervisorPorts = HomeSupervisorPorts & { clearRefusal?(sessionId: SessionId): void };
-
-export function createHomeSupervisor(ports: LocalHomeSupervisorPorts, warn: (line: string) => void = line => { process.stderr.write(`${line}\n`); }): HomeSupervisor {
+export function createHomeSupervisor(ports: StopSupervisorPorts, warn: (line: string) => void = line => { process.stderr.write(`${line}\n`); }): HomeSupervisor {
   const managed = new Set<SessionId>();
   const reported = new Map<SessionId | null, string>();
   let inFlight: Promise<void> | null = null;
@@ -22,11 +25,6 @@ export function createHomeSupervisor(ports: LocalHomeSupervisorPorts, warn: (lin
     reported.set(sessionId,line);
     warn(line);
     try { ports.report(sessionId,detail); } catch { /* Keep enforcing after a failed diagnostic write. */ }
-  }
-
-  function clearRefusal(sessionId: SessionId): void {
-    reported.delete(sessionId);
-    try { ports.clearRefusal?.(sessionId); } catch { /* Diagnostics do not control hosting. */ }
   }
 
   async function stopSession(sessionId: SessionId): Promise<void> {
@@ -53,6 +51,15 @@ export function createHomeSupervisor(ports: LocalHomeSupervisorPorts, warn: (lin
       managed.add(entry.sessionId);
       seen.add(entry.sessionId);
       const { home, placement, sessionId, placementRefusal } = entry;
+      if (home?.state === "stopped") {
+        try {
+          const { evidence } = await ports.stopStopped(home);
+          if (evidence.kind === "pending") report(sessionId, { code: "stop-timeout", message: evidence.reason,
+            nextStep: "Check the Stop status on the Mac before starting this session." });
+          else reported.delete(sessionId);
+        } catch { report(sessionId, unavailable()); }
+        continue;
+      }
       if (!home || home.machineId !== ports.machineId || home.state !== "running") {
         await stopSession(sessionId);
         continue;
@@ -69,10 +76,10 @@ export function createHomeSupervisor(ports: LocalHomeSupervisorPorts, warn: (lin
         // have a newer epoch after an uncertain moving-home publication.
         const activated = await ports.activate(home, placement);
         if (!activated.ok) { report(sessionId, activated.refusal); continue; }
-        if (owner.kind === "live") { clearRefusal(sessionId); continue; }
+        if (owner.kind === "live") { reported.delete(sessionId); continue; }
         const result = await ports.start(home, placement);
         if (!result.ok) report(sessionId, result.refusal);
-        else clearRefusal(sessionId);
+        else reported.delete(sessionId);
       } catch { report(sessionId, unavailable()); }
     }
     for (const sessionId of managed) if (!seen.has(sessionId)) await stopSession(sessionId);

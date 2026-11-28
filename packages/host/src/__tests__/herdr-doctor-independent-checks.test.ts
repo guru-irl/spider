@@ -3,7 +3,7 @@
 import { afterEach, expect, test, vi } from 'vitest';
 import { chmod, cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { parseHerdrConfig } from '../../../herdr/src/config.js';
 import { doctorHerdr, type DoctorFailure, type DoctorItem, type DoctorParts } from '../../../herdr/src/setup/doctor.js';
 import type { SetupRequest } from '../../../herdr/src/setup/installer.js';
@@ -61,7 +61,10 @@ test.each(['missing', 'malformed', 'unreadable', 'expired', 'wrong-generation', 
   if (kind === 'missing' || kind === 'unreadable') await rm(path);
   if (kind === 'unreadable') await mkdir(path);
   if (kind === 'malformed') await writeFile(path, '{}');
-  if (kind === 'expired') await writeFile(path, JSON.stringify({ ...feed, updatedAt: 0 }));
+  if (kind === 'expired') {
+    await writeFile(path, JSON.stringify({ ...feed, updatedAt: 0 }));
+    await rm(join(dirname(path), 'heartbeat.json'));
+  }
   if (kind === 'wrong-generation') await writeFile(path, JSON.stringify({ ...feed, generation: 'previous', owner: { ...feed.owner, generation: 'previous' } }));
   if (kind === 'wrong-terminal') await writeFile(path, JSON.stringify({ ...feed, owner: { ...feed.owner, terminal: { ...feed.owner.terminal, socket: join(f.hc.root, 'foreign.sock') } } }));
   if (kind === 'insecure') await chmod(path, 0o644);

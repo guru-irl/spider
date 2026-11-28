@@ -117,14 +117,10 @@ export function resourcesDocument(resources: Resources, theme: ResourceTheme): R
     content: {
       render(width) {
         const source = prompt?.split("\n") ?? ["System prompt unavailable."];
-        const digits = String(source.length).length;
-        const prefix = width >= digits + 4 ? digits + 1 : 0;
         const heading = [theme.bold("System prompt") + (estimate ? theme.fg("dim", `  ${estimate} estimated tokens`) : ""),
           theme.fg("dim", "Effective Pi prompt · captured when this reader opened"), ""];
-        const rows = source.flatMap((line, i) => wrapTextWithAnsi(line, width - prefix).map((part, row) => {
-          const number = !prefix ? "" : row === 0 ? theme.fg("dim", String(i + 1).padStart(digits) + " ") : " ".repeat(prefix);
-          return theme.style(truncateToWidth(number + part, width, "", true), { bg: theme.colors.customMessageBg });
-        }));
+        const rows = source.flatMap(line => wrapTextWithAnsi(line, width).map(part =>
+          theme.style(truncateToWidth(part, width, "", true), { bg: theme.colors.customMessageBg })));
         return [...heading.flatMap(line => wrapTextWithAnsi(line, width)), ...rows];
       },
       invalidate() {},

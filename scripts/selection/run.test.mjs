@@ -30,7 +30,7 @@ function setup(t, body) {
 
 function manifest(head, files) {
   const selection = { version: 1, head, mode: 'scoped', fallback: null, mapRunId: '44', mapCommit: 'a'.repeat(40),
-    changedFiles: [], selected: Object.fromEntries(files.map(file => [file, ['fixture']])), groups: [files, [], [], []] };
+    changedFiles: [], selected: Object.fromEntries(files.map(file => [file, ['fixture']])), groups: [files, [], [], [], []] };
   return { ...selection, selectionHash: selectionHash(selection) };
 }
 
@@ -97,9 +97,9 @@ test('does not attest a failed test or a group Vitest did not report', t => {
 test('attests an empty group without running Vitest', t => {
   const { root, head } = setup(t, passing);
   const selection = manifest(head, [testFile]);
-  const result = invoke(root, selection, 2);
+  const result = invoke(root, selection, 5);
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /Group 2\/4 is empty/);
-  assert.equal(JSON.parse(readFileSync(join(root, 'hash.json'), 'utf8')).group, 2);
+  assert.match(result.stdout, /Group 5\/5 is empty/);
+  assert.equal(JSON.parse(readFileSync(join(root, 'hash.json'), 'utf8')).group, 5);
   assert.equal(existsSync(join(root, 'report.json')), false);
 });

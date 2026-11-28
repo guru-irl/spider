@@ -320,7 +320,7 @@ describe('CI acceptance contract', () => {
     }
   });
 
-  it('runs four PR test groups from a shared selection and keeps the audit upload out of the required check', () => {
+  it('runs five PR test groups from a shared selection and keeps the audit upload out of the required check', () => {
     const pr = workflow('pr');
     expect(pr.on).toEqual({ pull_request: { branches: ['main'] } });
     expect(Object.keys(pr.jobs).sort()).toEqual(['checks', 'compile', 'save-selection', 'select', 'tests']);
@@ -328,7 +328,7 @@ describe('CI acceptance contract', () => {
     expect(step(pr.jobs.compile!, 'Herdr acceptance typecheck')?.run ?? '').toContain('npm run typecheck:herdr:e2e');
     expect(step(pr.jobs.compile!, 'Check workflow contract')?.run ?? '').toContain('packages/herdr/e2e/controls/ci-contract.test.ts');
     expect(step(pr.jobs.compile!, 'Check workflow contract')?.run ?? '').toContain('--config packages/herdr/e2e/vitest.config.ts');
-    expect(pr.jobs.tests!.strategy!.matrix.group).toEqual([1, 2, 3, 4]);
+    expect(pr.jobs.tests!.strategy!.matrix.group).toEqual([1, 2, 3, 4, 5]);
     expect(pr.jobs.tests!.if).toBeUndefined();
     expect(pr.jobs.tests!.needs).toEqual(['select']);
     expect(pr.jobs.checks!.name).toBe('typecheck · test · build');
@@ -471,7 +471,7 @@ writeFileSync(output, JSON.stringify({ marker, base, head, changes, policy: read
       expect(selected.changes).not.toContain('packages/example/after-merge.txt');
       const [legacyMerge, { selectionHash, ...manifest }] = run(legacy);
       expect(manifest).toMatchObject({ version: 1, head: legacyMerge, mode: 'full', mapRunId: null, mapCommit: null,
-        fallback: 'base commit has no selector', groups: [[firstTest], [newTest], [], []] });
+        fallback: 'base commit has no selector', groups: [[firstTest], [newTest], [], [], []] });
       expect(Object.keys(manifest.selected as object)).toEqual([firstTest, newTest]);
       expect(selectionHash).toBe(createHash('sha256').update(JSON.stringify(manifest)).digest('hex'));
     } finally { rmSync(directory, { recursive: true, force: true }); }

@@ -79,9 +79,9 @@ same one. The steps:
 
 ### Running
 
-- Four test runners with three workers each. The selection is packed by recorded duration, longest first,
+- Five test runners with three workers each. The selection is packed by recorded duration, longest first,
   so the runners finish close together.
-- The compile job runs as today, for five runners in total.
+- The compile job runs as today, for six runners in total.
 
 ### Miss detector on main
 
@@ -106,7 +106,8 @@ break the 3-minute target, so this design limits it in three ways:
 2. **Main CI and map recording do not overlap.** The recorder uses at most six runners, followed by one
    to publish the map. A later main run can wait behind a running map.
 3. **Main uses 6 test shards instead of 12.** At most 15 jobs can run together: six test shards, four
-   Chrome partitions, three stories, compile and Herdr acceptance. This leaves five runners for one PR.
+   Chrome partitions, three stories, compile and Herdr acceptance. This leaves five runners for PR jobs,
+   so the five test runners and compile job can compete for one slot while main CI is active.
    Main's run is the miss detector, so 12-15 minutes is acceptable there.
 
 ### Workflows and names
@@ -116,7 +117,7 @@ break the 3-minute target, so this design limits it in three ways:
   - a new `pr.yml` handles `pull_request`.
 - PR checks:
   - `compile`, renamed from `typecheck and build`;
-  - `tests 1/4` to `tests 4/4`;
+  - `tests 1/5` to `tests 5/5`;
   - the required aggregate, `typecheck · test · build`.
 
   The required name doesn't change, so branch protection stays as it is.

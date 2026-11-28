@@ -48,10 +48,10 @@ npm run build
 ### CI checks
 
 Build and test jobs use Node `26.4.0`. On a pull request, `pr.yml` runs
-`select tests` once beside `compile`. After selection, four test runners receive
+`select tests` once beside `compile`. After selection, five test runners receive
 its manifest as a job output. Each runner validates the manifest and runs its
 assigned group with three fork workers. The required `typecheck · test · build`
-check requires successful selection, compile, and all four groups.
+check requires successful selection, compile, and all five groups.
 
 The workflow tests the PR merge commit and uses its first parent as the
 base for `select.mjs`, `run.mjs`, and `manifest.mjs`. Before main has the
@@ -76,7 +76,7 @@ policy rules. It does not defer tests or cut the list to a time budget.
 
 The `save selection for main audit` job uploads `test-selection.json` from the
 shared job output. An upload failure does not block the required check. The
-artifact records the map run and commit, changed files, selection reasons, four test
+artifact records the map run and commit, changed files, selection reasons, five test
 groups, and the selection hash. The longest test files are assigned first;
 files with no recorded time get the median. Without a map, CI uses the checked-in
 main shard weights for the full fallback.

@@ -243,15 +243,15 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
         const stopped=await local.stop(plan.source.sessionId,moving,plan.source.state==="running");
         if(!stopped.ok || plan.source.state==="stopped")return stopped;
         try {await captureOrdinarySource(plan,options);}
-        catch (error) {return error instanceof SessionSeedBusy ? seedBusyRefusal(error) : refusal("stop-timeout","The stopped ordinary source could not be captured.");}
+        catch (error) {return error instanceof SessionSeedBusy ? seedBusyRefusal(error) : refusal("stop-check-failed","The stopped ordinary source could not be captured.");}
         // Freeze any membership created after the first, confirmed stop.
         return local.stop(plan.source.sessionId,moving);
       }
-      try{const reply=await rpc(plan.source.machineId,{version:1,kind:"stop",sessionId:plan.source.sessionId,moving});return reply.ok?{ok:true,value:undefined}:reply;}catch{return refusal("stop-timeout","The source stop acknowledgement is unavailable.");}
+      try{const reply=await rpc(plan.source.machineId,{version:1,kind:"stop",sessionId:plan.source.sessionId,moving});return reply.ok?{ok:true,value:undefined}:reply;}catch{return refusal("source-unreachable","The source stop acknowledgement is unavailable.");}
     },
     async pullSource(plan) {
       try {
-        if(!await ownerAt(plan.source.machineId,plan.source.sessionId))return refusal("stop-timeout","The source ID lock is not free for final row sync.");
+        if(!await ownerAt(plan.source.machineId,plan.source.sessionId))return refusal("session-busy","The source ID lock is not free for final row sync.");
         const rows=await sync(plan.source.machineId);if(!rows.ok)return rows;
         let captured:CapturedSession;
         if(plan.source.machineId===options.config.machineId){const result=await captureLocalSession(plan,options,()=>local.owner(plan.source.sessionId));if(!result.ok)return result;captured=result.value;}

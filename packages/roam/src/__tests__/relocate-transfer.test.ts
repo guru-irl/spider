@@ -8,14 +8,16 @@ import { claimIdLock, inspectIdLock, localBootId } from "@spider/herdr/sessions/
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { openDbReadOnly } from "@spider/db-core";
 import { createReplica } from "@spider/db-core/testutil";
 import { recordLocation } from "@spider/db-core/roam/catalog";
 import { DEFAULT_LIMITS, disabledIntercom, type Transport } from "../contracts";
+import * as sessionSocket from "../session-socket";
 import { openJournal } from "../journal";
 import { transferArtifact, handleArtifactRequest } from "../artifacts";
 import { openStaging } from "../staging";
 import type { ArtifactManifest } from "../contracts";
-import { captureLocalSession, installLocalSession, resolveVerifiedArtifact } from "../relocate/transfer";
+import { beginLocalMove, captureLocalSession, installLocalSession, resolveVerifiedArtifact } from "../relocate/transfer";
 import { handleRelocateAgent } from "../relocate/remote";
 import { createRelocateAdapters } from "../relocate/adapters";
 import type { RelocateAdapterOptions, RelocateId, RelocatePlan, RunningHome } from "../relocate/types";
@@ -40,7 +42,7 @@ function stopFixture() {
  const owner={identity:{pid:42,startIdentity:"pi-42"},bootId:"boot",pendingOperationId:null,pendingFile:null,pendingCoreId:null,operationId:null};
  const signals:number[]=[];
  const events:string[]=[];
- const io:LocalIO={inspect:async()=>reclaimed?null:owner,probe:async()=>{probes++;return exits?{kind:"absent"}:{kind:"live",startIdentity:"pi-42",pi:true};},claimFree:async()=>{reclaimed=true;events.push("lock-free");},signal:async pid=>{signals.push(pid);events.push("signal");},shutdown:async()=>{events.push("shutdown");return false;},pause:async()=>{events.push("wait");now+=10;if(now>=20)exits=true;},terminals:async()=>exits?[]:[{terminal:"t",state:"live",pid:42,owned:true}],tree:async()=>({descendants:[],groups:[]}),groupBlockers:async()=>[],writerBlockers:async()=>[],launch:async()=>({terminal:"t"})};
+ const io:LocalIO={inspect:async()=>reclaimed?null:owner,probe:async()=>{probes++;return exits?{kind:"absent"}:{kind:"live",startIdentity:"pi-42",pi:true};},claimFree:async()=>{reclaimed=true;events.push("lock-free");},signal:async pid=>{signals.push(pid);events.push("signal");},shutdown:async()=>{events.push("shutdown");return { delivered: false };},pause:async()=>{events.push("wait");now+=10;if(now>=20)exits=true;},terminals:async()=>exits?[]:[{terminal:"t",state:"live",pid:42,owned:true}],tree:async()=>({descendants:[],groups:[]}),groupBlockers:async()=>[],writerBlockers:async()=>[],launch:async()=>({terminal:"t"})};
  return {io,signals,events,clock:{now:()=>now,later:()=>()=>{}},owner,get probes(){return probes;}};
 }
 const fixtures: {close():void}[]=[];
@@ -272,7 +274,89 @@ describe("v0 real transfer",()=>{
   const moving={...f.home,state:"moving" as const,epoch:4,destination:hub,moveId:f.plan.moveId};
   f.destination.homes.read=async()=>moving;
   await expect(createLocalIO(f.destination).writerBlockers(id,undefined,true)).rejects.toThrow("The session has no verifiable checkout");
-  expect(await createLocalRuntime(f.destination).stop(id,moving)).toMatchObject({ok:false,refusal:{code:"stop-timeout"}});
+  expect(await createLocalRuntime(f.destination).stop(id,moving)).toMatchObject({ok:false,refusal:{code:"stop-check-failed"}});
+ });
+ it.each([false, true])("keeps the moving-stop refusal when the journal fails (unwritable=%s)", async unwritable => {
+  const f = transferFixture(), { io } = stopFixture();
+  const moving = await f.options.homes.read(id);
+  if (moving?.state !== "moving") throw new Error("fixture must have a moving home");
+  io.tree = async () => { throw Object.assign(new Error("tree denied", {
+   cause: Object.assign(new Error("access to /private/path"), { code: "EIO" }),
+  }), { code: "EACCES" }); };
+  beginLocalMove(f.plan, f.options);
+  if (unwritable) vi.spyOn(f.options.journal, "record").mockImplementation(() => { throw new Error("journal unavailable"); });
+
+  const stopped = await createLocalRuntime(f.options, io).stop(id, moving);
+  const rows = f.options.journal.read(moving.moveId).filter(row => row.action === "relocate-stop-check-failed");
+  if (!unwritable) expect(rows).toEqual([{ action: "relocate-stop-check-failed", result: {
+   step: "stop-source", substep: "read-tree", at: 1, pid: 42, startIdentity: "pi-42",
+   code: "EACCES", name: "Error", message: "tree denied",
+   cause: { code: "EIO", name: "Error", message: "[private error message omitted]" },
+  } }]);
+  else expect(rows).toEqual([]);
+  const db = openDbReadOnly(join(f.options.root, "journal.db"))!;
+  try {
+   expect(db.prepare("SELECT action FROM roam_operation_actions WHERE operation_id=?").all(moving.moveId))
+    .toEqual(unwritable ? [] : [{ action: "relocate-stop-check-failed" }]);
+  } finally { db.close(); }
+  expect(stopped).toEqual({ ok: false, refusal: {
+   code: "stop-check-failed", message: "The local session or its jobs could not be checked safely.",
+   nextStep: "Close the local pi session and its jobs, then rerun relocate.",
+  } });
+ });
+ it("records the shutdown transport error and the rejected fallback signal", async () => {
+  const f = transferFixture(), { io } = stopFixture();
+  const moving = await f.options.homes.read(id);
+  if (moving?.state !== "moving") throw new Error("fixture must have a moving home");
+  beginLocalMove(f.plan, f.options);
+  vi.spyOn(sessionSocket, "requestSessionControl").mockRejectedValue(Object.assign(new Error("socket unavailable"), { code: "ECONNREFUSED" }));
+  io.shutdown = createLocalIO(f.options).shutdown;
+  io.signal = async () => { throw Object.assign(new Error("signal denied"), { code: "EPERM" }); };
+
+  await expect(createLocalRuntime(f.options, io).stop(id, moving)).resolves.toMatchObject({ ok: false, refusal: { code: "stop-check-failed" } });
+  expect(f.options.journal.read(moving.moveId)).toEqual([{ action: "relocate-stop-check-failed", result: {
+   step: "stop-source", substep: "fallback-signal", at: 1, pid: 42, startIdentity: "pi-42",
+   code: "EPERM", name: "Error", message: "signal denied", fallback: { code: "EPERM" },
+   shutdown: { delivered: false, transport: { code: "ECONNREFUSED", name: "Error", message: "socket unavailable" } },
+  } }]);
+ });
+ it("records a moving-stop membership freeze failure separately", async () => {
+  const f = transferFixture(), { io } = stopFixture();
+  const moving = await f.options.homes.read(id);
+  if (moving?.state !== "moving") throw new Error("fixture must have a moving home");
+  beginLocalMove(f.plan, f.options);
+  io.inspect = async () => null;
+  io.terminals = async () => [];
+  recordLocation(f.options.globalDb, { sessionId: id, stores: ["global"], home: moving });
+  f.options.globalDb.prepare("UPDATE roam_locations SET stores_json=? WHERE session_id=?").run("{", id);
+
+  await expect(createLocalRuntime(f.options, io).stop(id, moving)).resolves.toMatchObject({ ok: false, refusal: { code: "stop-check-failed" } });
+  expect(f.options.journal.read(moving.moveId)).toEqual([{ action: "relocate-stop-check-failed", result: expect.objectContaining({
+   step: "stop-source", substep: "freeze-membership", at: 1, pid: null, startIdentity: null, name: "SyntaxError",
+  }) }]);
+ });
+ it("keeps an unknown move's diagnostic local and allows final capture with the same move ID", async () => {
+  const f = transferFixture(), { io } = stopFixture();
+  const moving = await f.options.homes.read(id);
+  if (moving?.state !== "moving") throw new Error("fixture must have a moving home");
+  io.tree = async () => { throw Object.assign(new Error("tree denied"), { code: "EACCES" }); };
+
+  await expect(createLocalRuntime(f.options, io).stop(id, moving)).resolves.toMatchObject({ ok: false, refusal: { code: "stop-check-failed" } });
+  expect(f.options.journal.lookupOperation!(moving.moveId)).toBeNull();
+  expect(f.options.journal.read(moving.moveId)).toEqual([]);
+  const db = openDbReadOnly(join(f.options.root, "journal.db"))!;
+  try {
+   const rows = db.prepare("SELECT result_json FROM roam_relocate_stop_checks WHERE move_id=?").all(moving.moveId) as { result_json: string }[];
+   expect(rows.map(row => JSON.parse(row.result_json))).toEqual([{ step: "stop-source", substep: "read-tree", at: 1,
+    pid: 42, startIdentity: "pi-42", name: "Error", code: "EACCES", message: "tree denied" }]);
+  } finally { db.close(); }
+
+  const capture = () => captureLocalSession(f.plan, f.options, async () => ({ kind: "free" }));
+  const first = await capture();
+  expect(first).toMatchObject({ ok: true, value: { session: { sessionId: id } } });
+  expect(f.options.journal.lookupOperation!(moving.moveId)?.state).toBe("pending");
+  expect(await capture()).toEqual(first);
+  expect(f.options.journal.read(moving.moveId).filter(row => row.action === "relocate-capture")).toHaveLength(1);
  });
  it("dirty unrelated destination is unchanged",async()=>{
   const f=transferFixture();f.git(f.plan.destinationPlacement.repository,"worktree","add","--detach",f.checkout);
@@ -361,7 +445,7 @@ describe("v0 transfer stop boundary",()=>{
    throw Object.assign(new Error("permission denied"), {code: "EPERM"});
   };
 
-  expect(await stopLocalSession(id, null, f.io, f.clock, 30)).toMatchObject({ok: false, refusal: {code: "stop-timeout"}});
+  expect(await stopLocalSession(id, null, f.io, f.clock, 30)).toMatchObject({ok: false, refusal: {code: "stop-check-failed"}});
   expect(f.signals).toEqual([42]);
   expect(f.events).not.toContain("lock-free");
  });
@@ -505,7 +589,7 @@ describe("v0 transfer stop boundary",()=>{
    f.signals.push(pid);
   };
 
-  expect(await stopLocalSession(id, null, f.io, f.clock, 30)).toMatchObject({ok: false, refusal: {code: "stop-timeout"}});
+  expect(await stopLocalSession(id, null, f.io, f.clock, 30)).toMatchObject({ok: false, refusal: {code: "stop-check-failed"}});
   expect(f.signals).toEqual([]);
  });
  it("counts an unreadable descendant as alive until the deadline", async () => {
@@ -581,7 +665,7 @@ describe("v0 transfer stop boundary",()=>{
   const f = stopFixture();
   const moving = {sessionId: id, machineId: hub, epoch: 2, state: "moving" as const, destination: box, moveId: "v0-test" as RelocateId, updatedAt: 1};
   let shutdownId: string | undefined;
-  f.io.shutdown = async operation => { shutdownId = operation.id; f.events.push("shutdown"); return true; };
+  f.io.shutdown = async operation => { shutdownId = operation.id; f.events.push("shutdown"); return { delivered: true }; };
 
   expect(await stopLocalSession(id, moving, f.io, f.clock, 30)).toEqual({ok: true, value: undefined});
   expect(shutdownId).toBe("v0-test-shutdown");
@@ -621,9 +705,9 @@ describe("v0 transfer stop boundary",()=>{
   expect((await stopLocalSession(id,null,f.io,f.clock,30)).ok).toBe(false);
   expect(f.signals).toEqual([]);
  });
- it("stop timeout leaves capture unavailable",async()=>{
+ it("a failed exit wait leaves capture unavailable",async()=>{
   const f=stopFixture();f.io.pause=async()=>{throw new Error("deadline");};
-  expect(await stopLocalSession(id,null,f.io,f.clock,30)).toMatchObject({ok:false,refusal:{code:"stop-timeout"}});
+  expect(await stopLocalSession(id,null,f.io,f.clock,30)).toMatchObject({ok:false,refusal:{code:"stop-check-failed"}});
   expect(f.signals).toEqual([42]);
  });
 });

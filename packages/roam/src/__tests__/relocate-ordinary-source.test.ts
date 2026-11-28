@@ -205,7 +205,7 @@ describe("ordinary Mac source", () => {
     const f = fixture(), { plan: p, moving } = await plan(f);
     await f.homes.compareAndSwap(p.source, moving);
     vi.mocked(hcApi.invokeCli).mockResolvedValue({ terminals: [{ address: "pending", state: "live", pid: null }] });
-    expect(await f.adapters.ports.stopSource(p, moving)).toMatchObject({ ok: false, refusal: { code: "stop-timeout" } });
+    expect(await f.adapters.ports.stopSource(p, moving)).toMatchObject({ ok: false, refusal: { code: "stop-check-failed" } });
     pristine(f);
   });
   it("does not capture or map when the moving home is not authoritative", async () => {

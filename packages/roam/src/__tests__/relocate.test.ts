@@ -292,7 +292,7 @@ describe("relocate", () => {
     const pending = structuredClone(s.home), swap = p.homes.compareAndSwap;
     p.homes.compareAndSwap = async () => { throw new MacSessionOccupied(new Error("ID lock occupied")); };
     expect(await relocate(request, p)).toMatchObject({ ok: false, step: "commit-home", home: pending, refusal: {
-      code: "stop-timeout",
+      code: "session-busy",
       message: expect.stringMatching(/Mac session ID.*free/i),
       nextStep: expect.stringMatching(/Close the session on the Mac, then retry spider roam relocate session-1 destination/i),
     } });

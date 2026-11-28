@@ -31,9 +31,9 @@ export function createHomeSupervisor(ports: StopSupervisorPorts, warn: (line: st
     try {
       const result = await ports.stop(sessionId);
       if (!result.ok) report(sessionId, result.refusal);
-      else reported.delete(sessionId);
+      else clearRefusal(sessionId);
     } catch {
-      report(sessionId, { code: "stop-timeout", message: "The managed session could not be stopped.", nextStep: "Stop the local session before trying again." });
+      report(sessionId, { code: "stop-check-failed", message: "The managed session could not be stopped.", nextStep: "Stop the local session before trying again." });
     }
   }
 
@@ -54,9 +54,9 @@ export function createHomeSupervisor(ports: StopSupervisorPorts, warn: (line: st
       if (home?.state === "stopped") {
         try {
           const { evidence } = await ports.stopStopped(home);
-          if (evidence.kind === "pending") report(sessionId, { code: "stop-timeout", message: evidence.reason,
+          if (evidence.kind === "pending") report(sessionId, { code: "stop-pending", message: evidence.reason,
             nextStep: "Check the Stop status on the Mac before starting this session." });
-          else reported.delete(sessionId);
+          else clearRefusal(sessionId);
         } catch { report(sessionId, unavailable()); }
         continue;
       }

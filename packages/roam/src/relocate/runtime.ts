@@ -183,11 +183,11 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
         const cached = cachedStatus(home, home.sessionId);
         const nextStep = "Confirm Stop on the source and any displaced machines, then retry relocate.";
         if (cached.status !== "stopped" || cached.observedAt === null)
-          return refusal("stop-timeout", "The source and any displaced machines have not all confirmed Stop.", nextStep);
+          return refusal("stop-pending", "The source and any displaced machines have not all confirmed Stop.", nextStep);
         const observed = await adapters.stop.observe(home.machineId, home);
         if (!observed.ok || observed.value.observedAt === null || observed.value.observedAt < cached.observedAt ||
             !hasStopProof(home, home.machineId, { observations: [observed.value] }))
-          return refusal("stop-timeout", "The source could not verify absence for the exact stopped home.", nextStep);
+          return refusal("stop-pending", "The source could not verify absence for the exact stopped home.", nextStep);
         return { ok: true, value: undefined };
       },
       installDestination: adapters.ports.installDestination,

@@ -60,7 +60,7 @@ function matchesMoving(checkpoint: RelocateCheckpoint | null, home: MovingHome):
   } catch { return false; }
 }
 const failureCodes: Record<RelocateStep, V0RefusalCode> = {
-  check: "home-unavailable", "mark-moving": "sync-failed", "stop-source": "stop-timeout",
+  check: "home-unavailable", "mark-moving": "sync-failed", "stop-source": "stop-check-failed",
   "pull-source": "transfer-failed", "push-destination": "transfer-failed",
   "install-destination": "install-failed", "commit-home": "sync-failed",
   "start-destination": "start-pending", confirm: "start-pending",

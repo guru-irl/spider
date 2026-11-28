@@ -1,4 +1,4 @@
-import { parseV0Control, runV0Control, runSessionAction, sessionStatusText, readV0Confirmation } from "./relocate/cli";
+import { emitSessionRefusal, parseV0Control, runV0Control, runSessionAction, sessionStatusText, readV0Confirmation } from "./relocate/cli";
 import { createV0Intercom } from "./relocate/intercom";
 import { runV0LinkOnce } from "./relocate/relay-poll";
 import { startV0Relay } from "./relocate/relay-service";
@@ -264,15 +264,15 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
   if (argv[0] === "roam" && (argv[1] === "stop" || argv[1] === "start")) {
     const json = argv.at(-1) === "--json", control = parsePublicControl(argv);
     if (!control || control.kind !== "stop" && control.kind !== "start")
-      return emitOutcome(io, outcome(2, "invalid-arguments"), json, "Invalid arguments. Use spider roam stop <session> [--now] or spider roam start <session>.\n");
+      return emitSessionRefusal(io, "invalid-arguments", json, undefined, 2);
     try {
       const config = readLocalIdentity(root);
-      if (config.role !== "hub" || config.machineId !== config.hubMachineId) return emitOutcome(io, outcome(1, "mac-hub-required"), json);
-      if (!config.enabled) return emitOutcome(io, outcome(1, "roaming-disabled"), json);
+      if (config.role !== "hub" || config.machineId !== config.hubMachineId) return emitSessionRefusal(io, "mac-hub-required", json);
+      if (!config.enabled) return emitSessionRefusal(io, "roaming-disabled", json);
       const core = openLocalCore(root);
       try { return await runSessionAction(control, config, core.db, requestV0Services(root), { ...io, confirmation: readV0Confirmation }, json); }
       finally { core.close(); }
-    } catch { return emitOutcome(io, outcome(1, "home-unavailable"), json, "Cannot read the managed session home. Run spider roam doctor.\n"); }
+    } catch { return emitSessionRefusal(io, "home-unavailable", json); }
   }
   const publicInput = argv[0] === "roam" && !["agent", "artifact", "observe", "intercom", "hub"].includes(argv[1]);
   const jsonOutput = publicInput && argv.at(-1) === "--json";

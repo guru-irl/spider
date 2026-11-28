@@ -10,6 +10,7 @@ import { configValues } from "../control.js";
 import { testScratchPath } from "./testutil.js";
 
 import { readIntroStats, registerIntro } from "../intro/index.js";
+import { resourcesDocument } from "../intro/resources.js";
 const theme: IntroTheme = {
   fg: (_role, text) => text, bold: text => text, style: text => text,
   colors: { customMessageBg: parseColor("#202022") },
@@ -131,6 +132,12 @@ it("offers spin, counterweight and weave in the config picker and defaults to sp
   expect(field).toMatchObject({ type: "enum", default: "spin", enum: ["spin", "counterweight", "weave"] });
   for (const style of ["spin", "counterweight", "weave"]) expect(coerce(field!, style)).toEqual({ ok: true, value: style });
   expect(coerce(field!, "typo").ok).toBe(false);
+});
+
+it("renders the system prompt without a gutter and wraps at the full width", () => {
+  const doc = resourcesDocument({ prompt: "abcdefghijkl\nsecond line", skills: [], extensions: [], prompts: [] }, theme);
+  const rows = doc.tabs[0]!.content.render(12).map(stripTerminalSequences);
+  expect(rows.slice(rows.lastIndexOf("") + 1)).toEqual(["abcdefghijkl", "second line "]);
 });
 
 describe("interactive intro lifecycle", () => {

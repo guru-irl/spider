@@ -262,7 +262,6 @@ export async function heldObserverScenario(mode: 'fake' | 'hc', timing: 'before'
       await events.ready;
       await f.h.hc.kill(reply.viewer);
       expect(await removed.promise).toBe(0);
-      await f.h.hc.rm(reply.viewer);
     } finally { await events.dispose(); }
     expect(f.errors).toEqual([]);
   } finally { await writeFile(finish, 'done').catch(() => {}); await ports.dispose(); await f.close(); await executing?.catch(() => {}); }

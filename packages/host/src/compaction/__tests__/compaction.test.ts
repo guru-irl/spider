@@ -72,15 +72,15 @@ for (const kind of ['before', 'during-error', 'late-success', 'response-aborted'
   if (kind === 'before') assert.equal(summaryCalls.length, 0); else assert.equal(summaryCalls.length, 1);
 });
 // Break: completion lies about summarizer or gate/callback handling changes.
-test('parent threshold callback names successful summarizer and preserves fallback notice and gate', async () => {
+test('parent threshold callback is quiet on success and preserves failure notice and gate', async () => {
   const f = setup(); const calls: any[] = []; f.ctx.compact = (options: any) => calls.push(options);
   const end = f.handlers.get('agent_end'); assert.equal(typeof end, 'function');
   await end({}, f.ctx); await end({}, f.ctx); assert.equal(calls.length, 1);
   const result = (await f.run()).compaction; calls[0].onComplete(result);
-  assert.match(f.notices.at(-1).text, /summary by Summary/);
+  assert.ok(f.notices.every((notice: any) => !notice.text.startsWith('Compaction complete')));
   await end({}, f.ctx); assert.equal(calls.length, 2);
   f.registry.getAvailable = () => []; await f.run(); calls[1].onComplete({ details: {}, summary: 'fallback' });
-  assert.equal(f.notices.at(-1).text, 'Compaction complete (session-model)');
+  assert.ok(f.notices.every((notice: any) => !notice.text.startsWith('Compaction complete')));
   await end({}, f.ctx); calls[2].onError(new Error('failed'));
   assert.equal(f.notices.at(-1).text, 'Compaction failed: failed');
 });

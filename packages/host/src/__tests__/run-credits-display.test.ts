@@ -93,6 +93,38 @@ it.each([
   }
 });
 
+// Break: a zero Pi cost is mistaken for free usage or unknown calls hide a priced subtotal.
+it.each([
+  { extra: false, want: "2.0 AIC" },
+  { extra: true, want: "≥2.0 AIC" },
+])("prices zero-cost Copilot calls across run surfaces, partial=$extra", ({ extra, want }) => {
+  const f = fixture();
+  f.db.prepare("DELETE FROM run_events WHERE run_id=?").run(f.id);
+  const zero = { input: 10000, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 10000,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+  recordRunUsage(f.db, f.id, { provider: "github-copilot", model: "gpt-6.2-sol", usage: zero });
+  if (extra) recordRunUsage(f.db, f.id, { provider: "github-copilot", model: "unknown-model", usage: zero });
+  const formatRunCost = makeRunCostFormatter(() => undefined);
+  const row = createRunSource(f.db, "owner").getRun(f.id);
+  expect(renderSpiderResult({ details: { run: row } }, { expanded: false }, theme, { args: { action: "run" }, formatRunCost }).render(120).join("\n")).toContain(want);
+  const messages: any[] = [];
+  makeAsyncNotifier({ db: f.db, formatRunCost, pi: { sendMessage: (message: any) => messages.push(message) } })(f.runs.get(f.id), "done", "fixture output");
+  expect(messages[0].content).toContain(want);
+});
+
+it("omits an entirely unpriced Copilot run rather than showing zero dollars or AIC", () => {
+  const f = fixture();
+  f.db.prepare("DELETE FROM run_events WHERE run_id=?").run(f.id);
+  recordRunUsage(f.db, f.id, { provider: "github-copilot", model: "unknown-model", usage: { ...usage, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } });
+  const formatRunCost = makeRunCostFormatter(() => undefined);
+  const row = createRunSource(f.db, "owner").getRun(f.id);
+  const rendered = renderSpiderResult({ details: { run: row } }, { expanded: false }, theme, { args: { action: "run" }, formatRunCost }).render(120).join("\n");
+  expect(rendered).not.toMatch(/AIC|credits|\$0\.00/);
+  const messages: any[] = [];
+  makeAsyncNotifier({ db: f.db, formatRunCost, pi: { sendMessage: (message: any) => messages.push(message) } })(f.runs.get(f.id), "done", "fixture output");
+  expect(messages[0].content).not.toMatch(/AIC|credits|\$0\.00/);
+});
+
 // Break: old persisted completion details are inferred from their model and rewritten to credits.
 it("keeps old persisted dollar notices unchanged even with a Copilot model", () => {
   const message = { details: { status: "done", model: "github-copilot/fixture", tokenCount: 1200, cost: 0.3, compactionCount: 1 }, content: "old notice" };

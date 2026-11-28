@@ -10,32 +10,105 @@ import type { StoppedRelocateSuccess } from "./relocate";
 import { V0SessionCallError, type V0PlacementControlServices, type V0SessionControlServices } from "./service";
 import { readManagedHome } from "./home";
 import { managedSessionCatalog } from "./session-catalog";
-import type { SessionStatus, StopMode } from "./session-stop-types";
-import type { RelocateSuccess, SessionId, SettledHome, V0CommandIO, V0PublicControl, V0Refusal, V0Result } from "./types";
+import type { SessionOutcome, SessionStatus, StopMode } from "./session-stop-types";
+import type { RelocateSuccess, SessionId, SettledHome, V0CommandIO, V0PublicControl, V0Refusal, V0RefusalCode, V0Result } from "./types";
+
+type SessionLevelCode = "home-changed" | "home-superseded" | "operation-reused" | "waiting-for-move" |
+  "waiting-for-session-operation" | "session-commit-unknown" | "session-commit-failed" | "hub-closing" |
+  "mac-hub-required" | "roaming-disabled" | "hub-unavailable" | "outcome-unknown";
+type HomeDetails = Pick<SessionStatus, "machineId" | "homeState" | "homeEpoch">;
+const unknownOutcome = "The action outcome is unknown. Read spider roam status before retrying.";
+const pendingHint = "Check spider roam status for confirmation.";
+const clean = (text: string) => text.replace(/[\u0000-\u001f\u007f]/g, "?");
+const changedHome = (home: HomeDetails | null) => {
+  const where = home?.homeState && home.machineId && home.homeEpoch !== null
+    ? ` to ${home.homeState} on ${home.machineId}, epoch ${home.homeEpoch}` : "";
+  return `The home changed${where}. Check spider roam status, then retry.`;
+};
+
+// V0 refusals feed session checks. A new V0 code needs text here too.
+const sessionReasonTexts = {
+  "invalid-arguments": "Invalid arguments. Use spider roam stop <session> [--now] or spider roam start <session>.",
+  "mac-required": "Run this command on the Mac hub.",
+  "replication-disabled": "Replication is disabled. Run spider roam enable on the Mac, then retry.",
+  "session-not-found": "The managed session was not found. Check spider roam status, then retry with a session ID or name.",
+  "ambiguous-session": "The session name matches multiple sessions. Retry with a full session ID.",
+  "machine-not-found": "The machine was not found. Check spider roam status, then use a configured machine.",
+  "home-unavailable": "The session home could not be read. Run spider roam doctor, then retry.",
+  "home-conflict": "The session home conflicts with another record. Run spider roam doctor, then retry.",
+  "move-in-progress": "A move is in progress. Check spider roam status, then retry.",
+  "source-unreachable": "The source machine is unreachable. Check its connection, then retry.",
+  "destination-unreachable": "The destination machine is unreachable. Check its connection, then retry.",
+  "destination-not-provisioned": "The destination is not provisioned. Run spider roam doctor, then provision it.",
+  "repo-unmapped": "The repository is not mapped on the destination. Map it, then retry.",
+  "unsupported-workspace": "The workspace cannot be moved. Check spider roam doctor before retrying.",
+  "destination-dirty": "The destination workspace has uncommitted changes. Resolve them, then retry.",
+  "confirmation-required": "Confirmation is required. Retry and enter the requested confirmation.",
+  "destination-copy-missing": "The destination copy is missing. Check spider roam status, then retry.",
+  "stop-timeout": `The session did not stop in time. ${pendingHint}`,
+  "sync-failed": "Synchronization failed. Run spider roam doctor, then retry.",
+  "transfer-failed": "The transfer failed. Check the machine connection, then retry.",
+  "install-failed": "Installation failed. Run spider roam doctor, then retry.",
+  "start-pending": `Start has not been confirmed. ${pendingHint}`,
+  "journal-unavailable": "The operation journal is unavailable. Run spider roam doctor, then retry.",
+  "machine-revoked": "The machine is no longer enrolled. Check spider roam status before choosing a machine.",
+  "session-busy": "The session has work in progress. Wait for it to finish, then retry.",
+  "home-changed": changedHome,
+  "home-superseded": changedHome,
+  "operation-reused": "This operation ID was already used for a different action. Check spider roam status, then retry.",
+  "waiting-for-move": `A move is in progress. Stop follows its result. ${pendingHint}`,
+  "waiting-for-session-operation": `The session action is waiting for another operation. ${pendingHint}`,
+  "session-commit-unknown": unknownOutcome,
+  "session-commit-failed": "The action could not be saved. Run spider roam doctor, then retry.",
+  "hub-closing": "The Mac hub is closing. Check spider roam status, then retry.",
+  "mac-hub-required": "Run this command on the Mac hub.",
+  "roaming-disabled": "Roaming is disabled. Run spider roam enable on the Mac, then retry.",
+  "hub-unavailable": "The Mac hub is unavailable. Run spider roam doctor, then retry.",
+  "outcome-unknown": unknownOutcome,
+} satisfies Record<V0RefusalCode | SessionLevelCode, string | ((home: HomeDetails | null) => string)>;
+
+function sessionReasonText(reason: string, home: HomeDetails | null): string {
+  if (!Object.hasOwn(sessionReasonTexts, reason)) return `${reason} Check spider roam status.`;
+  const text = sessionReasonTexts[reason as keyof typeof sessionReasonTexts];
+  return typeof text === "function" ? text(home) : text;
+}
+
+type SessionJson = { [K in keyof SessionOutcome]: SessionOutcome[K] | null } & { code: number; message?: string };
+function emptySessionJson(reason: string, code: number): SessionJson {
+  return { sessionId: null, machineId: null, homeEpoch: null, homeState: null, status: null, reason,
+    observedAt: null, operationId: null, outcome: null, code };
+}
+
+export function emitSessionRefusal(io: Pick<V0CommandIO, "out" | "err">, reason: string, json: boolean,
+  message?: string, code: 1 | 2 = 1): number {
+  if (json) io.out(`${JSON.stringify(emptySessionJson(reason, code))}\n`);
+  else io.err(`${message ?? sessionReasonText(reason, null)}\n`);
+  return code;
+}
 
 export function sessionStatusText(status: SessionStatus, now: number = Date.now()): string {
-  const clean = (text: string) => text.replace(/[\u0000-\u001f\u007f]/g, "?");
-  const label = status.status === "stop-pending" ? "Stop pending" : status.status ? status.status[0].toUpperCase() + status.status.slice(1) : "Unverified";
+  const unchecked = status.homeState === "running" && status.status === null;
+  const label = unchecked ? "Running (not checked by Stop or Start)" : status.status === "stop-pending" ? "Stop pending" : status.status ? status.status[0].toUpperCase() + status.status.slice(1) : "Unverified";
   const age = status.observedAt !== null && (status.status === "running" || status.status === "stopped")
     ? ` (${Math.max(0, Math.floor((now - status.observedAt) / 1000))} seconds ago)` : "";
-  return `Session ${clean(status.sessionId)}: ${label}. Home ${clean(status.machineId ?? "unknown")}, state ${status.homeState ?? "unknown"}, epoch ${status.homeEpoch ?? "unknown"}. Last observation ${status.observedAt === null ? "unknown" : new Date(status.observedAt).toISOString()}${age}.${status.reason ? ` ${clean(status.reason)}` : ""}\n`;
+  const reason = status.reason ? ` ${clean(sessionReasonText(status.reason, status))}` : "";
+  const hint = "outcome" in status && status.outcome === "pending" && !reason.includes(pendingHint) ? ` ${pendingHint}` : "";
+  return `Session ${clean(status.sessionId)}: ${label}. Home ${clean(status.machineId ?? "unknown")}, state ${status.homeState ?? "unknown"}, epoch ${status.homeEpoch ?? "unknown"}. Last observation ${status.observedAt === null ? "unknown" : new Date(status.observedAt).toISOString()}${age}.${unchecked ? " No Stop or Start observation is recorded for this home yet." : ""}${reason}${hint}\n`;
 }
 
 export async function runSessionAction(control: { kind: "stop"; session: string; mode: StopMode } | { kind: "start"; session: string }, config: RoamConfig,
   db: Db, services: V0SessionControlServices, io: V0CommandIO, json: boolean): Promise<number> {
-  const refuse = (reason: string, message: string, code = 1): number => {
-    if (json) io.out(`${JSON.stringify({ code, reason })}\n`); else io.err(`${message}\n`);
-    return code;
-  };
-  if (config.role !== "hub" || config.machineId !== config.hubMachineId) return refuse("mac-hub-required", "Run this command on the Mac hub.");
-  if (!config.enabled) return refuse("roaming-disabled", "Enable roaming on the Mac before requesting this action.");
+  const refuse = (reason: string, message?: string): number => emitSessionRefusal(io, reason, json, message);
+  if (config.role !== "hub" || config.machineId !== config.hubMachineId) return refuse("mac-hub-required");
+  if (!config.enabled) return refuse("roaming-disabled");
   let home: ReturnType<typeof readManagedHome>;
   try {
     const resolved = resolveControlSession(control.session, managedSessionCatalog(db));
-    if ("reason" in resolved) return refuse(resolved.reason, resolved.candidates.length ? `Session matches multiple candidates: ${resolved.candidates.join(", ")}.` : "Managed session not found.");
+    if ("reason" in resolved) return refuse(resolved.reason, resolved.candidates.length
+      ? `Session matches multiple candidates: ${resolved.candidates.map(clean).join(", ")}. Retry with one full session ID.` : undefined);
     home = readManagedHome(db, resolved.sessionId as SessionId);
-  } catch { return refuse("home-unavailable", "Cannot read the managed session catalog. Run spider roam doctor."); }
-  if (!home) return refuse("home-unavailable", "Cannot read the managed session home. Run spider roam doctor.");
+  } catch { return refuse("home-unavailable"); }
+  if (!home) return refuse("home-unavailable");
   const operationId = randomUUID();
   const request = { operationId, sessionId: home.sessionId, machineId: home.machineId, homeEpoch: home.epoch };
   try {
@@ -45,10 +118,9 @@ export async function runSessionAction(control: { kind: "stop"; session: string;
     else (code === 0 ? io.out : io.err)(`Operation ${operationId}. ${sessionStatusText(result)}`);
     return code;
   } catch (error) {
-    if (error instanceof V0SessionCallError && error.submission === "not-sent") return refuse("hub-unavailable", "The v0 hub is unavailable. Run spider roam doctor.");
-    const message = "The action outcome is unknown. Read spider roam status before retrying.";
-    if (json) io.out(`${JSON.stringify({ code: 3, reason: "outcome-unknown", operationId, message })}\n`);
-    else io.err(`${message} Operation ${operationId}.\n`);
+    if (error instanceof V0SessionCallError && error.submission === "not-sent") return refuse("hub-unavailable");
+    if (json) io.out(`${JSON.stringify({ ...emptySessionJson("outcome-unknown", 3), sessionId: home.sessionId, operationId, message: unknownOutcome })}\n`);
+    else io.err(`${unknownOutcome} Operation ${operationId}.\n`);
     return 3;
   }
 }

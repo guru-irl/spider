@@ -59,6 +59,19 @@ test('intentional notification sound defaults on and only accepts a boolean', ()
   for (const sound of ['false', null, 0, {}]) expect(() => parseHerdrConfig({ ...base, notifications: { sound } })).toThrow(/notifications\.sound/);
 });
 
+test('pane sources default to local only and accept explicit booleans', () => {
+  const base = { ...config, machines: [machine] };
+  expect(parseHerdrConfig(base)).toMatchObject({ paneSource: true, machines: [{ paneSource: false }] });
+  for (const paneSource of [true, false]) {
+    expect(parseHerdrConfig({ ...base, paneSource, machines: [{ ...machine, paneSource }] }))
+      .toMatchObject({ paneSource, machines: [{ paneSource }] });
+  }
+  for (const paneSource of ['true', 1, null, {}]) {
+    expect(() => parseHerdrConfig({ ...base, paneSource })).toThrow(/paneSource/);
+    expect(() => parseHerdrConfig({ ...base, machines: [{ ...machine, paneSource }] })).toThrow(/paneSource/);
+  }
+});
+
 test('preserves each configured per-machine nodePath', () => {
   const parsed = parseHerdrConfig({ ...config, machines: [
     { ...machine, nodePath: '/bin/node-a' },

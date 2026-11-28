@@ -8,19 +8,20 @@ import { parseHerdrConfig } from '../../../herdr/src/config.js';
 import { startSessionEndpoint } from '../../../herdr/src/feed/ipc-server.js';
 import { publishSessionFeed } from '../../../herdr/src/feed/publisher.js';
 import { createProcessPresence } from '../../../herdr/src/sessions/presence.js';
-import { createTerminalRegistry } from '../../../herdr/src/sessions/registry.js';
-import { createClientFixture, terminal } from '../../../herdr/src/__tests__/testutil.js';
+import { createTerminalRegistry, type TerminalRegistry, type TerminalAssociation } from '../../../herdr/src/sessions/registry.js';
+import { createClientFixture, terminal, type ClientFixture } from '../../../herdr/src/__tests__/testutil.js';
 import { processStartTime } from '../../../subagents/src/process-identity.js';
 import { createProductionHerdrCliPorts } from '../herdr/ports.js';
-import type { DoctorItem } from '../../../herdr/src/setup/doctor.js';
+import type { DoctorParts } from '../../../herdr/src/setup/doctor.js';
 import { createBundledFixture } from './herdr-setup-bundled-writer.js';
 import { runHerdrCli } from '../../../herdr/src/setup/cli.js';
-import type { Owner, SessionFeed, SessionId, Generation } from '../../../herdr/src/contracts.js';
+import type { Owner, SessionFeed, SessionId, Generation, IpcDescriptor } from '../../../herdr/src/contracts.js';
+import type { SetupRequest } from '../../../herdr/src/setup/installer.js';
 import { cleanup, type SetupFixture } from './herdr-setup-fixture.js';
 
 const feedWriterProgram = createBundledFixture('feed-writer', `import { publishSessionFeed } from ${JSON.stringify(resolve('packages/herdr/src/feed/publisher.ts'))};
 import { createProcessPresence } from ${JSON.stringify(resolve('packages/herdr/src/sessions/presence.ts'))};
-import { createTerminalRegistry } from ${JSON.stringify(resolve('packages/herdr/src/sessions/registry.ts'))};
+import { createTerminalRegistry, type TerminalRegistry, type TerminalAssociation } from ${JSON.stringify(resolve('packages/herdr/src/sessions/registry.ts'))};
 import { processStartTime } from ${JSON.stringify(resolve('packages/subagents/src/process-identity.ts'))};
 const [root, raw, agent] = process.argv.slice(2), feed = JSON.parse(raw), owner = feed.owner;
 await publishSessionFeed(root, feed);
@@ -55,10 +56,23 @@ function liveFeed(owner: Owner, updatedAt: number): SessionFeed {
     pace: { scope: 'session', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: null }, approvals: [], notifications: [], ipc: null, errors: [] };
 }
 
-export const feedItems = ['feed-permissions', 'feed-freshness', 'ipc-authentication'] as const satisfies readonly DoctorItem[];
+export const feedItems: readonly ['feed-permissions', 'feed-freshness', 'ipc-authentication'] = ['feed-permissions', 'feed-freshness', 'ipc-authentication'];
+
+interface FeedFixture {
+  hc: ClientFixture;
+  root: string;
+  request: SetupRequest;
+  ports: ReturnType<typeof createProductionHerdrCliPorts>;
+  registry: TerminalRegistry;
+  owner(address: string, sessionId?: string): Owner;
+  mapping(owner: Owner): Omit<TerminalAssociation, 'version'>;
+  activate(owner: Owner): Promise<{ feed: SessionFeed & { ipc: IpcDescriptor }; path: string; writerPath: string }>;
+  inspect(): Promise<Awaited<ReturnType<DoctorParts['inspect']>>[]>;
+  terminal: typeof terminal;
+}
 
 // Run the production doctor against a local fake hc and real private feed/IPC state.
-export async function feedChecks() {
+export async function feedChecks(): Promise<FeedFixture> {
   const hc = await createClientFixture(); cleanup.push(() => hc.close());
   const globalRoot = join(hc.root, 'g'), root = join(globalRoot, 'herdr'), agentDirectory = join(hc.root, 'a');
   await mkdir(globalRoot, { mode: 0o700 }); await mkdir(agentDirectory, { mode: 0o700 });

@@ -1,7 +1,7 @@
 import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { Theme, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, type ExtensionUIContext, type KeybindingsManager as PiKeybindingsManager, type SessionStartEvent } from "@earendil-works/pi-coding-agent";
-import { colorToHex, KeybindingsManager, stripTerminalSequences, TUI_KEYBINDINGS, TuiAltScreen, truncateToWidth, visibleWidth, type Terminal } from "@earendil-works/pi-tui";
+import { colorToHex, Container, KeybindingsManager, stripTerminalSequences, TUI_KEYBINDINGS, TuiAltScreen, truncateToWidth, visibleWidth, type Terminal } from "@earendil-works/pi-tui";
 import { paths } from "@spider/db-core";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { registerAccentPicker } from "./index.js";
@@ -43,7 +43,9 @@ function session(initial = shippedTheme(), { columns = 100, rows = 10, cwd = pat
   // Pi gives extensions a live proxy, not a snapshot of the Theme instance.
   const themeProxy = new Proxy({} as Theme, { get: (_target, key) => Reflect.get(theme, key, theme) });
   const notices: string[] = [];
-  const ui: Pick<ExtensionUIContext, "theme" | "notify" | "getTheme" | "setTheme" | "custom"> = {
+  const widgets = new Container();
+  tui.addChild(widgets);
+  const ui: Pick<ExtensionUIContext, "theme" | "notify" | "getTheme" | "setTheme" | "setWidget" | "custom"> = {
     theme: themeProxy, notify: message => notices.push(message), getTheme: name => name === initial.name ? initial : undefined,
     setTheme(next) {
       if (!(next instanceof Theme)) return { success: false, error: "Expected Pi's Theme instance" };
@@ -51,6 +53,11 @@ function session(initial = shippedTheme(), { columns = 100, rows = 10, cwd = pat
       tui.invalidate();
       tui.requestRender();
       return { success: true };
+    },
+    setWidget(_key, content) {
+      for (const child of widgets.children) (child as { dispose?: () => void }).dispose?.();
+      widgets.clear();
+      if (typeof content === "function") widgets.addChild(content(tui, themeProxy));
     },
     custom: (factory, options) => new Promise((resolve, reject) => {
       expect(options?.overlay).toBe(true);
@@ -82,7 +89,14 @@ function session(initial = shippedTheme(), { columns = 100, rows = 10, cwd = pat
     color: () => colorToHex(theme.colors.accent),
     theme: () => theme,
     start: async (reason: SessionStartEvent["reason"] = "startup") => {
+      ui.setWidget("", undefined);
       for (const handler of start) await handler({ type: "session_start", reason }, ctx);
+      if (reason !== "startup") {
+        // Pi finishes reloading resources before replacing the theme and invalidating the UI.
+        await new Promise<void>(resolve => setImmediate(resolve));
+        theme = initial;
+        tui.invalidate();
+      }
     },
     command: async (args = "") => commands.get("color")!(args, ctx),
     open: async () => {
@@ -201,6 +215,20 @@ it.each(["startup", "new", "resume", "reload", "fork"] as const)("reapplies the 
   expect(next.color()).toBe("#82aaff");
   await next.start(reason);
   expect(next.color()).toBe("#50fa7b");
+});
+
+it("keeps a second terminal open and adopts the new shared accent on its own reload", async () => {
+  const writer = session();
+  await writer.command("pink");
+  const reader = session();
+  await reader.start();
+  expect(reader.color()).toBe("#ff79c6");
+
+  await writer.command("green");
+  expect(writer.color()).toBe("#50fa7b");
+  expect(reader.color()).toBe("#ff79c6");
+  await reader.start("reload");
+  expect(reader.color()).toBe("#50fa7b");
 });
 
 it("keeps the neutral row fill and derives a darker rail from the live accent", async () => {

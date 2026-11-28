@@ -23,7 +23,24 @@ export type PublicControl =
   | { kind: "memory-tag"; storeKey: string; uuid: string; machine: string }
   | { kind: "provision"; machine: string; options: readonly string[] };
 const plain = (value: string | undefined): value is string => !!value && value.length <= 1024 && !/[\u0000-\u0020\u007f]/.test(value) && !value.startsWith("-");
+type SessionControl = Extract<PublicControl, { kind: "stop" | "start" }>;
+export function parseSessionAction(input: readonly string[]): { control: SessionControl | null; json: boolean } {
+  const command = input[1];
+  let json = false, now = false, literal = false, invalid = false, session: string | undefined;
+  for (const arg of input.slice(2)) {
+    if (!literal && arg === "--") { literal = true; continue; }
+    if (!literal && arg === "--json") { if (json) invalid = true; json = true; continue; }
+    if (!literal && arg === "--now") { if (now || command !== "stop") invalid = true; now = true; continue; }
+    if (!literal && arg.startsWith("-")) { invalid = true; continue; }
+    if (session !== undefined) invalid = true; else session = arg;
+  }
+  if (input[0] !== "roam" || command !== "stop" && command !== "start" || invalid ||
+      session === undefined || !session.trim() || session.length > 1024 || /[\u0000-\u001f\u007f]/.test(session))
+    return { control: null, json };
+  return { control: command === "stop" ? { kind: "stop", session, mode: now ? "hard" : "graceful" } : { kind: "start", session }, json };
+}
 export function parsePublicControl(input: readonly string[]): PublicControl | null {
+  if (input[0] === "roam" && (input[1] === "stop" || input[1] === "start")) return parseSessionAction(input).control;
   const args = input.at(-1) === "--json" ? input.slice(0, -1) : input;
   const [group, command, a, b, c, d] = args;
   if (group === "move") return args.length === 3 && plain(command) && plain(a) ? { kind: "move", session: command, machine: a } : null;
@@ -35,10 +52,6 @@ export function parsePublicControl(input: readonly string[]): PublicControl | nu
     if (args.length === 4 && ["--", "--machine"].includes(a) && b && b.length <= 1024 && !/[\u0000-\u0020\u007f]/.test(b)) return { kind: command, machine: b };
   }
   if ((command === "recover" || command === "cancel") && args.length === 3 && plain(a)) return { kind: command, operationId: a };
-  const sessionTarget = typeof a === "string" && !!a.trim() && a.length <= 1024 && !a.startsWith("-") && !/[\u0000-\u001f\u007f]/.test(a);
-  if (command === "stop" && sessionTarget && (args.length === 3 || args.length === 4 && b === "--now"))
-    return { kind: "stop", session: a, mode: b === "--now" ? "hard" : "graceful" };
-  if (command === "start" && sessionTarget && args.length === 3) return { kind: "start", session: a };
   if (command === "claim" && args.length === 4 && plain(a) && plain(b)) return { kind: command, session: a, machine: b };
   if (command === "forget" && args.length === 5 && plain(a) && b === "--confirm" && /^destroyed [A-Za-z0-9._-]+$/.test(c)) return { kind: command, machine: a, confirmation: c };
   if (command === "stores" && a === "prune" && (args.length === 3 || args.length === 4 && b === "--confirm")) return { kind: "stores-prune", confirm: b === "--confirm" };

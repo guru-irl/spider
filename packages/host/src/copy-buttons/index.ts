@@ -31,7 +31,6 @@ export type CopyButtonsOptions = {
   border?: (text: string) => string;
 };
 type State = { activation: object; options: CopyButtonsOptions; enabled: boolean; preparing?: boolean; hovered?: object; trackingMove?: boolean; hoverSeen?: boolean; detach?: () => void };
-let userHoverState: State | undefined;
 type MarkdownInternals = {
   // Pi's Markdown stores horizontal padding as a private runtime field.
   paddingX?: unknown;
@@ -199,27 +198,6 @@ function trackHover(state: State, group: object): void {
     state.hovered = group;
     state.options.requestRender();
   }
-}
-
-/** Sent bands use the same hover owner and frame as assistant text. */
-export function userFrameEnabled(): boolean {
-  return !!userHoverState?.enabled && userHoverState.options.isFullscreen();
-}
-
-export function moveUserFrame(group: object): void {
-  if (userFrameEnabled()) trackHover(userHoverState!, group);
-}
-
-export function frameUserMessage(group: object, rows: string[], width: number, time: string): string[] {
-  const state = userHoverState!;
-  const show = state.hovered === group;
-  const border = state.options.border ?? dim;
-  const innerWidth = width - 2;
-  const label = visibleWidth(time) <= innerWidth ? time : "";
-  const bottom = show
-    ? border(FRAME.bottomLeft) + dim(label) + border(FRAME.bottom.repeat(innerWidth - visibleWidth(label)) + FRAME.bottomRight)
-    : " ".repeat(width);
-  return frameLines(rows, width, show, false, bottom, border);
 }
 
 function frameLines(lines: string[], width: number, show: boolean, omitTop: boolean, bottom: string, border: (text: string) => string): string[] {
@@ -432,7 +410,6 @@ export function installCopyButtons(host: CopyButtonsHost, options: CopyButtonsOp
   // The legacy wrapper may be captured by another extension. Leave the stack
   // intact and wrap it once, with the old wrapper's captured state disabled.
   const state: State = { activation: {}, options, enabled: true };
-  userHoverState = state;
   const patch: Patch = previous?.implementation ? previous : { original: proto.updateContent, state };
   patch.state = state;
   patch.markdown = markdownHandlers;

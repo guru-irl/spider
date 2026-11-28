@@ -71,20 +71,30 @@ describe("Hinge startup header", () => {
     expect(row).toContain("→");
   });
 
-  it("takes only left clicks inside the resources box, including its border", () => {
+  it.each([120, 80, 60, 12])("draws a full-width resources band at %i columns", width => {
+    const { view } = makeHeader();
+    const rows = view.render(width).slice(-3), text = plain(rows);
+    expect(text[0]).toBe("▄".repeat(width));
+    expect(text[2]).toBe("▀".repeat(width));
+    expect(visibleWidth(rows[1]!)).toBe(width);
+    expect(text.join("")).not.toMatch(/[╭╮╰╯]/u);
+    expect(rows[1]).toContain("\x1b[48;2;32;32;34m");
+  });
+
+  it("takes left clicks across the resources band and leaves outside clicks alone", () => {
     const { view, openResources } = makeHeader();
     expect(view.handleMouse(click(3, 16))).toBeUndefined();
     view.render(120);
-    for (const event of [click(0, 16), click(119, 16), click(2, 14), click(2, 16, { button: "right" }), click(2, 16, { type: "press" })]) {
+    for (const event of [click(-1, 16), click(120, 16), click(2, 14), click(2, 16, { button: "right" }), click(2, 16, { type: "press" })]) {
       expect(view.handleMouse(event)).toBeUndefined();
     }
     expect(openResources).not.toHaveBeenCalled();
-    expect(view.handleMouse(click(1, 15))).toEqual({ handled: true });
-    expect(view.handleMouse(click(44, 16))).toEqual({ handled: true });
+    expect(view.handleMouse(click(0, 15))).toEqual({ handled: true });
+    expect(view.handleMouse(click(119, 16))).toEqual({ handled: true });
     expect(openResources).toHaveBeenCalledTimes(2);
     view.render(60);
     expect(view.handleMouse(click(75, 16))).toBeUndefined();
-    expect(view.handleMouse(click(58, 17))).toEqual({ handled: true });
+    expect(view.handleMouse(click(59, 17))).toEqual({ handled: true });
   });
 
   it("plays each pose at the agreed instant without moving the text, then stays still", () => {

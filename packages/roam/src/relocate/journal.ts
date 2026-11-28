@@ -5,6 +5,33 @@ import { isMachineId } from "../machine-id";
 import type { Journal } from "../contracts";
 import type { InstalledSession, RelocateCheckpoint, RelocateId, RelocateHome, RelocateJournal, RelocatePlan, RelocateStep, SessionPlacement } from "./types";
 
+function hasPrivateDiagnostic(text: string): boolean {
+  const credentialLabel = /(?:^|[^a-z0-9])(?:passwords?|passwd|auth(?:entication|orization)?|bearer|basic|cookies?|credentials?|tokens?|secrets?|(?:api|access|private)[ _-]?key)(?=$|[^a-z0-9])/iu;
+  const credentialPrefix = /\b(?:github_pat_|gh[pours]_|npm_|sk-|xox[a-z]-|xapp-|ntn_|(?:AKIA|ASIA)[A-Z0-9]{16}\b)/iu;
+  return /[\\/~@=%\p{C}]/u.test(text) || credentialLabel.test(text) || credentialPrefix.test(text);
+}
+function diagnosticAtom(value: unknown): string | null {
+  return typeof value === "string" && /^[a-z0-9_.-]{1,80}$/i.test(value) && !hasPrivateDiagnostic(value) ? value : null;
+}
+type DiagnosticDetail = { name: string; code: number | string | null; message: string };
+export type Diagnostic = DiagnosticDetail & { cause?: DiagnosticDetail };
+
+function diagnosticDetail(error: unknown): DiagnosticDetail {
+  const rawCode = error && typeof error === "object" && "code" in error ? error.code : null;
+  const code = typeof rawCode === "number" && Number.isSafeInteger(rawCode) ? rawCode : diagnosticAtom(rawCode);
+  if (!(error instanceof Error)) return { name: "Error", code, message: "Unknown error" };
+  // Child-process errors can include argv and stderr. Omit these and messages
+  // that could contain a path or credential instead of guessing at its bounds.
+  const message = "stdout" in error || "stderr" in error || error.message.length > 4096 ||
+    hasPrivateDiagnostic(error.message) ? "[private error message omitted]" : error.message.slice(0, 512);
+  return { name: diagnosticAtom(error.name) ?? "Error", code, message };
+}
+
+export function errorDiagnostic(error: unknown): Diagnostic {
+  const detail = diagnosticDetail(error);
+  return error instanceof Error && error.cause !== undefined ? { ...detail, cause: diagnosticDetail(error.cause) } : detail;
+}
+
 export const steps: readonly RelocateStep[] = ["check", "mark-moving", "stop-source", "pull-source", "push-destination", "install-destination", "commit-home", "start-destination", "confirm"];
 export function object(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value) || Object.getPrototypeOf(value) !== Object.prototype) throw new Error("Invalid v0 object");

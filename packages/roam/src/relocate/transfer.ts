@@ -17,7 +17,7 @@ import { inspectSession, stageSession, installSession } from "../session-file";
 import { openOutgoingStaging, openStaging, privateDirectory, readPrivate, sourceChunk, validateManifest, writeImmutable, verifyStagedFile } from "../staging";
 import { sameManagedHome } from "./home";
 import { createLocalRuntime, digestIdentity, exactHome, probeLocalProcess } from "./local";
-import { json, parseCaptured, parsePlan, parsePlacement, recordInstalledSession } from "./journal";
+import { errorDiagnostic, json, parseCaptured, parsePlan, parsePlacement, recordInstalledSession } from "./journal";
 import { refusal } from "./remote";
 import type { CapturedSession, InstalledSession, MovingHome, RelocateAdapterOptions, RelocatePlan, SettledHome, SessionOwner, V0Result } from "./types";
 
@@ -50,7 +50,7 @@ export async function captureLocalSession(plan: RelocatePlan, options: RelocateA
     beginLocalMove(plan,options);
     const home=await options.homes.read(plan.source.sessionId);
     if (!home || home.state!=="moving" || home.moveId!==plan.moveId || home.epoch!==plan.source.epoch+1 || home.machineId!==options.config.machineId || home.destination!==plan.destinationPlacement.machineId) return refusal("home-conflict","The source is not in this move's moving home.");
-    if ((await owner()).kind!=="free") return refusal("stop-timeout","The source ID lock must be free before final capture.");
+    if ((await owner()).kind!=="free") return refusal("session-busy","The source ID lock must be free before final capture.");
     const prior=options.journal.read(plan.moveId).filter(row=>row.action==="relocate-capture").at(-1);
     if(prior)return {ok:true,value:parseCaptured(prior.result.captured)};
     const root=(await options.git.run(plan.sourcePlacement.cwd,["git","rev-parse","--show-toplevel"])).toString().trim();
@@ -109,25 +109,6 @@ async function initialImportSnapshot(snapshot:CapturedSession["workspace"],bundl
   const manifest=await stageArtifact(file,"workspace",options.limits,{root:stagingRoot(options),artifactId:`${snapshot.bundle.artifactId}-initial`});
   return {snapshot:{...snapshot,stage:"pre",refs:newRefs,bundle:{kind:"ready",artifactId:manifest.id,byteLength:manifest.byteLength}},file};
 }
-function hasPrivateDiagnostic(text: string): boolean {
-  const credentialLabel = /(?:^|[^a-z0-9])(?:passwords?|passwd|auth(?:entication|orization)?|bearer|basic|cookies?|credentials?|tokens?|secrets?|(?:api|access|private)[ _-]?key)(?=$|[^a-z0-9])/iu;
-  const credentialPrefix = /\b(?:github_pat_|gh[pours]_|npm_|sk-|xox[a-z]-|xapp-|ntn_|(?:AKIA|ASIA)[A-Z0-9]{16}\b)/iu;
-  return /[\\/~@=%\p{C}]/u.test(text) || credentialLabel.test(text) || credentialPrefix.test(text);
-}
-function diagnosticAtom(value: unknown): string | null {
-  return typeof value === "string" && /^[a-z0-9_.-]{1,80}$/i.test(value) && !hasPrivateDiagnostic(value) ? value : null;
-}
-function installDiagnostic(error: unknown, lastCompleted: string) {
-  const rawCode = error && typeof error === "object" && "code" in error ? error.code : null;
-  const code = typeof rawCode === "number" && Number.isSafeInteger(rawCode) ? rawCode : diagnosticAtom(rawCode);
-  if (!(error instanceof Error)) return {name: "Error", code, message: "Unknown install error", lastCompleted};
-  // Child-process errors can include argv and stderr. Omit those and path-bearing
-  // or credential-bearing messages rather than guessing where a private value ends.
-  const message = "stdout" in error || "stderr" in error || error.message.length > 4096 ||
-    hasPrivateDiagnostic(error.message) ? "[private error message omitted]" : error.message.slice(0,512);
-  return {name: diagnosticAtom(error.name) ?? "Error", code, message, lastCompleted};
-}
-
 export async function installLocalSession(plan:RelocatePlan,captured:CapturedSession,home:SettledHome,options:RelocateAdapterOptions,withBothLocks?:<T>(id:string,run:()=>Promise<T>)=>Promise<T>,owner?:()=>Promise<SessionOwner>):Promise<V0Result<InstalledSession>> {
   let lastCompleted = "none";
   try {
@@ -205,7 +186,7 @@ export async function installLocalSession(plan:RelocatePlan,captured:CapturedSes
     if (/workspace-(?:baseline|diverged|preparation-diverged|busy)/.test(message)) {
       return refusal("destination-dirty","The destination checkout is not an unchanged exported backup.");
     }
-    try { options.journal.record(plan.moveId,"relocate-install-error",installDiagnostic(error,lastCompleted)); }
+    try { options.journal.record(plan.moveId,"relocate-install-error",{ ...errorDiagnostic(error), lastCompleted }); }
     catch { /* An unavailable or closed journal must not replace the install refusal. */ }
     return refusal("install-failed","The verified destination files could not be installed.");
   }

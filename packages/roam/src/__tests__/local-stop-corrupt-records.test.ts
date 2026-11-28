@@ -75,7 +75,7 @@ function fixture() {
     tree: async () => ({ groups: [], descendants: [] }),
     groupBlockers: unused,
     writerBlockers: async () => [],
-    shutdown: async () => true,
+    shutdown: async () => ({ delivered: true }),
     signal: async (pid, signal) => { signals.push([pid, signal]); live.delete(pid); },
     pause: async ms => { now += ms; for (const [fn, at] of timers) if (at <= now) { timers.delete(fn); fn(); } },
     terminals: async id => {

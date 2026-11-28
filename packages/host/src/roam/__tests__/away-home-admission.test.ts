@@ -555,7 +555,7 @@ it.each(["before force", "during destination lookup"])("refuses forced reassignm
     else ports.locate = async (...args) => { held = await take(); return locate(...args); };
     const request = { sessionId: sid, destinationMachine: box, force: true, confirmation: `reassign ${sid} to ${box}; source will not run` };
     expect(await setHome(request, ports)).toMatchObject({ ok: false,
-      refusal: { code: "stop-timeout", nextStep: expect.stringMatching(/close.*Mac.*retry/i) } });
+      refusal: { code: "session-busy", nextStep: expect.stringMatching(/close.*Mac.*retry/i) } });
     expect(await f.store().read(sid)).toEqual(initial);
     expect(existsSync(f.fence)).toBe(false);
     expect(await held?.isHeldByClaim?.()).toBe(true);

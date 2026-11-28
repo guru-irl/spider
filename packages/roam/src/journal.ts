@@ -151,6 +151,10 @@ export function releaseJournalArtifact(journal: Journal, value: string): void {
   (journal as Partial<ArtifactJournal>).releaseArtifact?.(value);
 }
 
+// A source can fail before it receives the capture plan that begins the move.
+// Keep its diagnostic separate from authoritative operation state.
+export const relocateStopCheckFailed = "relocate-stop-check-failed";
+
 /** A local operation journal. Each call closes its SQLite handle after commit. */
 export function openJournal(file: string): ArtifactJournal {
   withDatabase(file, db => {
@@ -170,6 +174,14 @@ export function openJournal(file: string): ArtifactJournal {
         result_json TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS roam_operation_actions_id ON roam_operation_actions(operation_id, seq);
+      CREATE TABLE IF NOT EXISTS roam_relocate_stop_checks (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        move_id TEXT NOT NULL,
+        recorded_at INTEGER NOT NULL,
+        result_json TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS roam_relocate_stop_checks_move ON roam_relocate_stop_checks(move_id, seq);
+      CREATE INDEX IF NOT EXISTS roam_relocate_stop_checks_retention ON roam_relocate_stop_checks(recorded_at);
       CREATE TABLE IF NOT EXISTS roam_journal_sweep (
         id INTEGER PRIMARY KEY CHECK(id=1), completed_at INTEGER NOT NULL, operation_id TEXT NOT NULL
       );
@@ -227,7 +239,11 @@ export function openJournal(file: string): ArtifactJournal {
       const encoded = objectJson(result);
       withDatabase(file, db => db.raw.transaction(() => {
         const row = db.prepare("SELECT digest, result_json FROM roam_operations WHERE operation_id = ?").get(id) as OperationRow | undefined;
-        if (!row) throw new Error("Operation has not begun");
+        if (!row) {
+          if (action !== relocateStopCheckFailed) throw new Error("Operation has not begun");
+          db.prepare("INSERT INTO roam_relocate_stop_checks(move_id, recorded_at, result_json) VALUES (?, ?, ?)").run(id, Date.now(), encoded);
+          return;
+        }
         if (row.result_json !== null) {
           if (action === "done" && row.result_json === encoded) return;
           throw new Error("Operation already completed");
@@ -286,6 +302,7 @@ export function openJournal(file: string): ArtifactJournal {
           db.prepare("DELETE FROM roam_operation_actions WHERE operation_id=?").run(row.operation_id);
           db.prepare("DELETE FROM roam_operations WHERE operation_id=?").run(row.operation_id); removed.push(row.operation_id);
         }
+        db.prepare("DELETE FROM roam_relocate_stop_checks WHERE seq IN (SELECT seq FROM roam_relocate_stop_checks WHERE recorded_at <= ? ORDER BY recorded_at LIMIT 256)").run(cutoff);
         return removed;
       }).immediate());
     },

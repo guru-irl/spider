@@ -78,6 +78,36 @@ describe("v0 home supervisor", () => {
     expect(output[0]).toContain("start-pending");
     expect(output[0]).toContain("Check the local session owner before trying again.");
   });
+  it("reports a pending Stop as pending", async () => {
+    const f = fixture();
+    const home = { ...running(2), state: "stopped" as const };
+    f.setEntries([{ sessionId: id, home, placement }]);
+    vi.mocked(f.ports.stopStopped).mockResolvedValueOnce({ sessionId: id, machineId: local, home, bootId: "boot",
+      observedAt: 1, evidence: { kind: "pending", owner: null, reason: "Waiting for exit.", blockers: [] } });
+    await createHomeSupervisor(f.ports, () => {}).tick();
+    expect(f.ports.report).toHaveBeenCalledExactlyOnceWith(id, {
+      code: "stop-pending", message: "Waiting for exit.", nextStep: "Check the Stop status on the Mac before starting this session.",
+    });
+  });
+  it.each(["stopped", "displaced"] as const)("clears a saved refusal after confirming a %s session", async kind => {
+    const f = fixture(), saved = new Map();
+    f.ports.report = (sessionId, refusal) => { saved.set(sessionId, refusal); };
+    f.ports.clearRefusal = sessionId => { saved.delete(sessionId); };
+    const home = { ...running(2), state: "stopped" as const };
+    if (kind === "stopped") {
+      f.setEntries([{ sessionId: id, home, placement }]);
+      vi.mocked(f.ports.stopStopped).mockResolvedValueOnce({ sessionId: id, machineId: local, home, bootId: "boot",
+        observedAt: 1, evidence: { kind: "pending", owner: null, reason: "Waiting for exit.", blockers: [] } });
+    } else {
+      f.setEntries([{ sessionId: id, home: { ...running(2), machineId: foreign }, placement }]);
+      vi.mocked(f.ports.stop).mockRejectedValueOnce(new Error("check failed"));
+    }
+    const supervisor = createHomeSupervisor(f.ports, () => {});
+    await supervisor.tick();
+    expect(saved.has(id)).toBe(true);
+    await supervisor.tick();
+    expect(saved.has(id)).toBe(false);
+  });
   it("ticks serialize and stop drains", async () => {
     vi.useFakeTimers(); const f = fixture(); let release!: () => void;
     vi.mocked(f.ports.start).mockImplementationOnce(async () => { await new Promise<void>(r => { release = r; }); return { ok: true as const, value: { terminal: "term" } }; });

@@ -133,7 +133,7 @@ function fixture(readyMs = 15_000) {
       if (requireCheckout) unused();
       return [];
     },
-    shutdown: async (operation, timeout) => { effects.push([now, "shutdown", Number((operation.args.owner as { pid?: number } | undefined)?.pid)]); return behavior.shutdown(operation, timeout); },
+    shutdown: async (operation, timeout) => { effects.push([now, "shutdown", Number((operation.args.owner as { pid?: number } | undefined)?.pid)]); return { delivered: await behavior.shutdown(operation, timeout) }; },
     signal: async (pid, signal) => { effects.push([now, signal, pid]); await behavior.signal(pid); },
     pause: async ms => { advance(ms); await behavior.pause(ms); },
     terminals: async () => terminals,

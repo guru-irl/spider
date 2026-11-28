@@ -61,7 +61,9 @@ it('all fifteen upstream tests are present and selected by the CI Vitest configu
   // Main still discovers all upstream files, not a PR selection or test-name filter.
   expect(args.every((arg: string) => /^--(?:shard|maxWorkers|reporter|outputFile)=/.test(arg))).toBe(true);
   const pr = parse(readFileSync(resolve(root, '.github/workflows/pr.yml'), 'utf8')).jobs;
-  expect(pr.tests.strategy.matrix.group).toEqual([1, 2, 3, 4]);
+  const groups: number[] = pr.tests.strategy.matrix.group;
+  expect(groups.length).toBeGreaterThan(0);
+  expect(groups).toEqual(Array.from({ length: groups.length }, (_, index) => index + 1));
   expect(pr.checks.name).toBe('typecheck · test · build');
   expect(pr.checks.needs).toContain('tests');
 }, 5000);

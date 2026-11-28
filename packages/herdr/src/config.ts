@@ -41,6 +41,7 @@ export function parseHerdrConfig(value: unknown): HerdrConfig {
   if (look.autoHideTabs !== undefined && typeof look.autoHideTabs !== 'boolean') throw new HerdrError('invalid-config', 'look.autoHideTabs must be boolean');
   if (c.enabled !== undefined && c.enabled !== 'auto' && typeof c.enabled !== 'boolean') throw new HerdrError('invalid-config', 'enabled must be auto or boolean');
   if (c.automaticSubagentPanes !== undefined && typeof c.automaticSubagentPanes !== 'boolean') throw new HerdrError('invalid-config', 'automaticSubagentPanes must be boolean');
+  if (c.paneSource !== undefined && typeof c.paneSource !== 'boolean') throw new HerdrError('invalid-config', 'paneSource must be boolean');
   if (c.resume !== undefined && c.resume !== 'offer' && c.resume !== 'auto') throw new HerdrError('invalid-config', 'resume must be offer or auto');
   const spaces = (c.spaces === undefined && mode === 'core-only' ? [] : list(c.spaces)).map(value => {
     const s = object(value); return { name: text(s.name), ...(s.layout === undefined ? {} : { layout: layout(s.layout) }), sessions: list(s.sessions).map(value => {
@@ -51,10 +52,11 @@ export function parseHerdrConfig(value: unknown): HerdrConfig {
   });
   const machines = list(c.machines).map(value => {
     const m = object(value), r = object(m.runtime), commands = object(r.commands);
+    if (m.paneSource !== undefined && typeof m.paneSource !== 'boolean') throw new HerdrError('invalid-config', 'machines[].paneSource must be boolean');
     const parsedCommands: Record<string, readonly string[]> = {};
     for (const [language, command] of Object.entries(commands)) parsedCommands[language] = list(command).map(text);
     const runtime: MachineRuntime = { cwd: r.cwd === null || r.cwd === undefined ? null : absolutePath(r.cwd), directory: absolutePath(r.directory), commands: parsedCommands };
-    return { name: text(m.name) as MachineName, aliases: list(m.aliases ?? []).map(text), runtime, ...(m.nodePath === undefined ? {} : { nodePath: absolutePath(m.nodePath) }) };
+    return { name: text(m.name) as MachineName, aliases: list(m.aliases ?? []).map(text), runtime, paneSource: m.paneSource === true, ...(m.nodePath === undefined ? {} : { nodePath: absolutePath(m.nodePath) }) };
   });
   let fonts: HerdrConfig['fonts'];
   if (c.fonts !== undefined) {
@@ -63,7 +65,7 @@ export function parseHerdrConfig(value: unknown): HerdrConfig {
       const font = object(f[kind]); fonts[kind] = { path: absolutePath(font.path), license: absolutePath(font.license) };
     }
   }
-  const shared: HerdrConfigBase = { notifications: { sound: notifications.sound !== false }, look: { autoHideTabs: look.autoHideTabs !== false, windowBlur: look.windowBlur !== false }, automaticSubagentPanes: c.automaticSubagentPanes === true, layout: c.layout === undefined ? 'panes' : layout(c.layout), enabled: c.enabled === undefined ? 'auto' : c.enabled as 'auto' | boolean,
+  const shared: HerdrConfigBase = { paneSource: c.paneSource !== false, notifications: { sound: notifications.sound !== false }, look: { autoHideTabs: look.autoHideTabs !== false, windowBlur: look.windowBlur !== false }, automaticSubagentPanes: c.automaticSubagentPanes === true, layout: c.layout === undefined ? 'panes' : layout(c.layout), enabled: c.enabled === undefined ? 'auto' : c.enabled as 'auto' | boolean,
     core: { binary: absolutePath(core.binary), config: absolutePath(core.config) },
     agentDirectory: absolutePath(c.agentDirectory), globalRoot: absolutePath(c.globalRoot), shellRc: absolutePath(c.shellRc), resume: c.resume === 'auto' ? 'auto' : 'offer', spaces, machines,
     ...(fonts ? { fonts } : {}), limits: { auxiliaryPanes: limit(limits.auxiliaryPanes, 2, 1, 6), completedRows: limit(limits.completedRows, 50, 1, 10000), completedHours: limit(limits.completedHours, 24, 1, 8760) },

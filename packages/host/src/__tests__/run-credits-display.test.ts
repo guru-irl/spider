@@ -126,6 +126,20 @@ it("prices a Copilot call when Pi omits the cost object", () => {
   expect(messages[0].content).toContain("2.0 AIC");
 });
 
+it("omits cost when only a token total is available", () => {
+  const f = fixture();
+  f.db.prepare("DELETE FROM run_events WHERE run_id=?").run(f.id);
+  f.db.prepare("UPDATE runs SET token_count=0 WHERE id=?").run(f.id);
+  const totalOnly = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 10000,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+  recordRunUsage(f.db, f.id, { provider: "github-copilot", model: "gpt-6.2-sol", usage: totalOnly });
+  const formatRunCost = makeRunCostFormatter(() => undefined);
+  const row = createRunSource(f.db, "owner").getRun(f.id);
+  const output = renderSpiderResult({ details: { run: row } }, { expanded: false }, theme, { args: { action: "run" }, formatRunCost }).render(120).join("\n");
+  expect(output).toContain("10.0k tokens");
+  expect(output).not.toContain("AIC");
+});
+
 it("uses the long-context rate for a recorded individual Copilot call", () => {
   const f = fixture();
   f.db.prepare("DELETE FROM run_events WHERE run_id=?").run(f.id);

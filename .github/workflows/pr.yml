@@ -170,7 +170,7 @@ jobs:
             .filter(file => /^packages\/[^/]+\/src\/.+\.test\.ts$/.test(file)).sort();
           if (!files.length) throw new Error('Empty root test inventory');
           const selected = Object.fromEntries(files.map(file => [file, [`full fallback: ${fallback}`]]));
-          const groups = partitionFiles(files, durations, 4);
+          const groups = partitionFiles(files, durations, 5);
           const selection = { version: 1, head, mode: 'full', fallback, mapRunId: null, mapCommit: null,
             changedFiles: [], selected, groups };
           const selectionHash = createHash('sha256').update(JSON.stringify(selection)).digest('hex');
@@ -188,11 +188,11 @@ jobs:
 
   tests:
     needs: [select]
-    name: tests ${{ matrix.group }}/4
+    name: tests ${{ matrix.group }}/5
     strategy:
       fail-fast: false
       matrix:
-        group: [1, 2, 3, 4]
+        group: [1, 2, 3, 4, 5]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:

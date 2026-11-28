@@ -227,6 +227,8 @@ it.each([
   ["roaming-disabled", "refused", /Roaming is disabled.*spider roam enable/is],
   ["invalid-arguments", "refused", /Invalid arguments.*spider roam stop/is],
   ["session-busy", "refused", /session.*work.*wait.*retry/is],
+  ["stop-check-failed", "refused", "A Stop check couldn't finish safely. Run spider roam doctor on the source machine, then retry."],
+  ["stop-pending", "refused", "The session's exit isn't confirmed on every machine yet. Check spider roam status before you retry."],
   ["future-unmapped-code", "pending", /future-unmapped-code Check spider roam status\./],
 ] as const)("explains %s in text while keeping the code in JSON", async (reason, outcome, explanation) => {
   const root = mkdtempSync(join(paths.scratch("project", process.cwd()), "s12-")); roots.push(root);

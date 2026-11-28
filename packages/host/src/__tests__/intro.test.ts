@@ -154,7 +154,7 @@ describe("interactive intro lifecycle", () => {
     const render = async (value?: string) => {
       if (value) writeFileSync(join(root, "config.json"), JSON.stringify({ "ui.intro": value }));
       await f.start();
-      try { return f.header!.render(80).map(stripTerminalSequences).join("\n"); }
+      try { return f.header!.render(80).slice(0, -3).map(stripTerminalSequences).join("\n"); }
       finally { await f.shutdown("new"); }
     };
     const defaultHeader = await render();

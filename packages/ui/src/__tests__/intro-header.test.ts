@@ -65,8 +65,7 @@ describe("Hinge startup header", () => {
     const { view } = makeHeader();
     view.update({ ...facts, resources: { context: 11, skills: 350, extensions: 18, prompts: 15, promptTokens: 26_800 } });
     const row = plain(view.render(60)).find(line => line.includes("Loaded resources"))!;
-    expect(row).toContain("Ctx 11 · Skills 350 · Ext ≥18");
-    expect(row).not.toContain("Tmpl");
+    expect(row).toContain("Ctx 11 · Skills 350 · Ext ≥18 · Tmpl 15");
     expect(row).not.toContain("Sys");
     expect(row).toContain("→");
   });

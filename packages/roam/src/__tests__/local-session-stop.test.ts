@@ -1044,14 +1044,14 @@ it.each(["invalid capture", "malformed storage"] as const)("stops a verified own
   f.behavior.signal = async target => f.exit(target);
   const result = await f.runtime.enforceStopped(stopped);
   expect(f.effects).toEqual([[0, "SIGKILL", pid]]);
-  expect(result.evidence).toMatchObject({ kind: "pending", blockers: [{ kind: "check" }] });
+  expect(result.evidence).toMatchObject({ kind: "pending", blockers: [{ kind: "record", record: scope, sessionId: id }] });
   expect(f.membership()).toEqual({ epoch: 7, state: "active" });
-  if (corruption === "invalid capture") {
-    expect((await f.runtime.enforceStopped(stopped)).evidence.kind).toBe("confirmed");
-  }
+  const [replaced] = localEntries<{ capture: { owner: { pid: number } } }>(db, scope);
+  expect(replaced.value.capture.owner.pid).toBe(pid);
+  expect((await f.runtime.enforceStopped(stopped)).evidence.kind).toBe("confirmed");
 });
 
-it("does not replace unreadable survivor evidence with an empty proof", async () => {
+it.each(["invalid capture", "malformed storage"] as const)("keeps unreadable survivor evidence byte for byte without a fresh owner: %s", async corruption => {
   const f = fixture(); f.owner(); f.replicate(stopped);
   f.add(unclassified, "still-running", false); f.descendants.set(pid, [unclassified]);
   f.behavior.signal = async target => { if (target === pid) f.exit(pid); };
@@ -1059,12 +1059,32 @@ it("does not replace unreadable survivor evidence with an empty proof", async ()
   const db = f.options.globalDb, scope = "relocate-stop-proof";
   const [record] = localEntries<{ capture: unknown }>(db, scope);
   expect(record.key).toBe(id);
-  writeLocal(db, scope, id, { ...record.value, capture: { broken: true } });
-  expect((await createLocalRuntime(f.options, f.io).enforceStopped(stopped)).evidence.kind).toBe("pending");
-  expect((await createLocalRuntime(f.options, f.io).enforceStopped(stopped)).evidence.kind).toBe("pending");
+  const badStream = `spider-local:${scope}:` + (corruption === "invalid capture"
+    ? JSON.stringify([id, { ...record.value, capture: { broken: true } }]) : `[${JSON.stringify(id)},`);
+  db.prepare("UPDATE roam_cursors SET peer_stream=? WHERE peer_machine='' AND peer_stream=?").run(badStream, record.stream);
+  for (let pass = 0; pass < 2; pass++) {
+    expect((await createLocalRuntime(f.options, f.io).enforceStopped(stopped)).evidence.kind).toBe("pending");
+    const streams = db.prepare("SELECT peer_stream FROM roam_cursors WHERE peer_machine='' AND peer_stream LIKE ?")
+      .all(`spider-local:${scope}:%`);
+    expect(streams).toEqual([{ peer_stream: badStream }]);
+  }
   expect(f.membership()).toEqual({ epoch: 7, state: "active" });
 });
 
+
+it("keeps an unreadable proof when the owner vanishes before its fresh capture is verified", async () => {
+  const f = fixture(); f.owner(); f.replicate(stopped);
+  const db = f.options.globalDb, scope = "relocate-stop-proof";
+  writeLocal(db, scope, id, { home: stopped, bootId: bootA, observedAt: 0, evidence: { kind: "checking" }, capture: { broken: true } });
+  const [unreadable] = localEntries(db, scope);
+  const tree = f.io.tree;
+  f.io.tree = async (...args) => { const captured = await tree(...args); f.exit(); return captured; };
+  queueStopMode(db, stopped, "hard");
+
+  expect((await f.runtime.enforceStopped(stopped)).evidence.kind).toBe("pending");
+  expect(f.effects).toEqual([]);
+  expect(localEntries(db, scope).map(row => row.stream)).toEqual([unreadable.stream]);
+});
 
 it("rechecks detached job journals after checking the captured children", async () => {
   const f = fixture(); f.owner(); f.replicate(stopped);

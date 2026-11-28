@@ -5,6 +5,8 @@ import { createReplica } from "@spider/db-core/testutil";
 import { recordLocation } from "@spider/db-core/roam/catalog";
 import { writeLocal } from "@spider/db-core/roam/local-state";
 import type { MachineId } from "@spider/db-core/roam/types";
+import { resolveControlSession } from "../commands";
+import { managedSessionCatalog } from "../relocate/session-catalog";
 import { DEFAULT_LIMITS, disabledIntercom } from "../contracts";
 import { createHomeStore } from "../relocate/home";
 import { createLocalRuntime, type LocalIO } from "../relocate/local";
@@ -174,4 +176,29 @@ it.each([
   expect(f.signals).toEqual([[83001, "SIGTERM"], [83002, "SIGKILL"]]);
   expect(first.evidence).toMatchObject({ kind: "pending", blockers: [{ kind: "check" }] });
   expect(second.evidence).toMatchObject({ kind: "pending", blockers: [{ kind: "check" }] });
+});
+
+
+it("enforces a displaced stopped home whose only placement evidence is its own corrupt row", async () => {
+  const f = fixture(), db = f.options.globalDb;
+  db.prepare("DELETE FROM roam_locations WHERE session_id=?").run(bad);
+  db.prepare("UPDATE session_homes SET machine_id=? WHERE session_id=?").run(hub, bad);
+  f.corrupt("relocate-managed", `[${JSON.stringify(bad)},`);
+  const home = { ...f.home(bad), machineId: hub };
+  expect(await f.runtime.entries()).toEqual(expect.arrayContaining([expect.objectContaining({ sessionId: bad, home })]));
+  queueStopMode(db, home, "hard");
+
+  const result = await f.runtime.enforceStopped(home);
+  expect(f.signals).toEqual([[83001, "SIGKILL"]]);
+  expect(result.evidence).toMatchObject({ kind: "pending", blockers: expect.arrayContaining([expect.objectContaining({
+    kind: "check", reason: expect.stringContaining("relocate-managed"),
+  })]) });
+});
+
+it("resolves a healthy managed target despite another malformed home", () => {
+  const f = fixture(), db = f.options.globalDb;
+  db.prepare("UPDATE session_homes SET machine_id='malformed' WHERE session_id=?").run(bad);
+  const catalog = managedSessionCatalog(db);
+  expect(resolveControlSession("healthy", catalog)).toEqual({ sessionId: healthy });
+  expect(resolveControlSession(bad, catalog)).toEqual({ reason: "session-not-found", candidates: [] });
 });

@@ -1,6 +1,5 @@
 import type { Db } from "@spider/db-core";
 import { parseLocationStores } from "@spider/db-core/roam/catalog";
-import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { openRoamStoreReadOnly } from "@spider/db-core/roam/reads";
 import type { StoreKey } from "@spider/db-core/roam/types";
 import { bootIdChanged, localBootId, type IdLockObservation } from "@spider/herdr/sessions/id-lock";
@@ -49,8 +48,12 @@ class StopCheck extends Error {}
 class WindowEnded extends Error {}
 
 function readProof(db: Db, home: StoppedHome, bootId: string, scope: "exact" | "include-earlier" = "exact"): Proof | null {
-  const proof = readLocal<Proof>(db, proofState, home.sessionId);
-  if (proof === undefined) return null;
+  const row = readLocalRecord(db, proofState, home.sessionId);
+  const proof = row.value as Proof | undefined;
+  if (proof === undefined) {
+    if (row.own && row.corrupt) throw new StopCheck(unavailable);
+    return null;
+  }
   if (!proof || !knownText(proof.bootId)) throw new StopCheck(unavailable);
   const savedHome = decodeManagedHome(object(proof.home));
   if (proof.bootId !== bootId || savedHome.state !== "stopped" || savedHome.sessionId !== home.sessionId ||
@@ -114,16 +117,17 @@ function openMembership(db: Db, key: StoreKey, options: RelocateAdapterOptions):
   } catch (error) { store.close(); throw error; }
 }
 
-function locateRecords(options: RelocateAdapterOptions, id: SessionId, displaced: boolean): Location {
+function locateRecords(options: RelocateAdapterOptions, id: SessionId, displaced: boolean, blockers: StopBlocker[]): Location {
   const db = options.globalDb;
-  const { placement } = readStopPlacement(db, id, options.config.machineId);
+  const { placement, own, corrupt } = readStopPlacement(db, id, options.config.machineId);
+  if (own && corrupt) blockers.push(check("The local session placement could not be read."));
   const row = db.prepare("SELECT file,cwd,stores_json FROM roam_locations WHERE session_id=?").get(id) as
     { file: string | null; cwd: string | null; stores_json: string } | undefined;
   const stores = [...new Set([...(placement?.stores ?? []), ...(row ? parseLocationStores(JSON.parse(row.stores_json), { allowEmpty: true }) : [])])]
     .filter(key => key.startsWith("worktree:"));
   const file = placement?.file ?? row?.file ?? null, cwd = placement?.cwd ?? row?.cwd ?? null;
   if (file !== null && !isAbsolute(file) || cwd !== null && !isAbsolute(cwd)) throw new StopCheck(unavailable);
-  let local = !displaced || !!placement || file !== null && cwd !== null;
+  let local = !displaced || !!placement || own && corrupt || file !== null && cwd !== null;
   // Catalog-only replicas don't establish local provenance. A retained local
   // membership can, even when its placement no longer resolves to a checkout.
   if (!local) for (const key of stores) {
@@ -220,10 +224,9 @@ export function createLocalStop(options: RelocateAdapterOptions, io: LocalIO, wi
           if (blockers.length) evidence = pending("Local session records could not be verified.", blockers);
         }
         // Keep unreadable survivor evidence unless a fresh owner supplied a
-        // capture. Malformed storage can prevent even that replacement, but
-        // must not prevent enforcement of the exact stopped home.
+        // capture. A different session's row must not prevent this write.
         if (proofUnreadable && !capture) return;
-        try { writeLocal(db, proofState, id, { home: expected, bootId, observedAt: at, evidence, capture,
+        try { writeLocalRecord(db, proofState, id, { home: expected, bootId, observedAt: at, evidence, capture,
           ...(hosted.length ? { hosted } : {}), ...(carried.length ? { carried } : {}),
         } satisfies Proof); }
         catch (error) { if (!proofUnreadable) throw error; }
@@ -231,16 +234,18 @@ export function createLocalStop(options: RelocateAdapterOptions, io: LocalIO, wi
       return observation(evidence, at);
     }
     const hard = () => readMode(db, expected).hard;
-    const unreadableRecords = (kind: "relocate-stop-proof" | "relocate-stop-mode" | "relocate-managed"): StopBlocker[] => {
+    const unreadableRecords = (kind: "relocate-stop-proof" | "relocate-stop-mode" | "relocate-managed", fallback = true): StopBlocker[] => {
       try {
         const rows = localRecordRows(db, kind);
         const invalid = rows.filter(row => !row.valid && (kind === "relocate-stop-proof" || row.key === null || row.key === id));
-        const sessions = invalid.length ? [...new Set(invalid.map(row => row.key))] : [id];
+        const sessions = invalid.length ? [...new Set(invalid.map(row => row.key))] : fallback ? [id] : [];
         return sessions.map(sessionId => check(`unreadable-stop-record:${JSON.stringify({ kind, sessionId })}`));
       } catch { return [check(`unreadable-stop-record:${JSON.stringify({ kind, sessionId: null })}`)]; }
     };
     const localRecordBlockers = (): StopBlocker[] => {
-      const blockers: StopBlocker[] = [];
+      // A malformed proof row blocks confirmation on the machine, but
+      // cannot take away a different session's saved signal authority.
+      const blockers = unreadableRecords(proofState, false);
       if (readMode(db, expected).corrupt) blockers.push(...unreadableRecords(modeState));
       if (readStopPlacement(db, id, machineId).corrupt) blockers.push(...unreadableRecords("relocate-managed"));
       return blockers;
@@ -614,7 +619,7 @@ export function createLocalStop(options: RelocateAdapterOptions, io: LocalIO, wi
         }
         const displaced = expected.machineId !== machineId;
         let location: Location;
-        try { location = locateRecords(options, id, displaced); }
+        try { location = locateRecords(options, id, displaced, recordBlockers); }
         catch (error) {
           if (displaced) throw error;
           location = { file: null, cwd: null, local: true };

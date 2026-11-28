@@ -492,6 +492,24 @@ it("retains hosted child authority on the same boot after the supervisor exits",
   expect(f.runStatus(hostedRun).status).toBe("cancelled");
 });
 
+it("retains hosted child authority across passes despite a corrupt proof for another session", async () => {
+  const f = hostedFixture(); f.exit();
+  f.options.globalDb.prepare("INSERT INTO roam_cursors(peer_machine,peer_stream,last_seq) VALUES ('',?,0)")
+    .run(`spider-local:relocate-stop-proof:[${JSON.stringify(other)},`);
+  f.behavior.signal = async target => { if (target !== supervisor) f.exit(target); };
+  queueStopMode(f.options.globalDb, stopped, "hard");
+  expect((await f.runtime.enforceStopped(stopped)).evidence.kind).toBe("pending");
+  expect(f.effects).toEqual([[0, "SIGKILL", supervisor]]);
+  expect(await f.io.probe(supervisor)).toMatchObject({ kind: "live" });
+
+  f.exit(supervisor); f.exit(holder); f.terminal.state = "finished";
+  const runtime = createLocalRuntime(f.options, f.io);
+  expect((await runtime.enforceStopped(stopped)).evidence.kind).toBe("pending");
+  expect(f.effects).toEqual([[0, "SIGKILL", supervisor], [0, "SIGKILL", child]]);
+  expect(f.runStatus(hostedRun).status).toBe("cancelled");
+  expect((await runtime.observeStopped(stopped)).evidence.kind).toBe("pending");
+});
+
 it("discards hosted signal authority across a boot change", async () => {
   const f = hostedFixture(); f.exit();
   queueStopMode(f.options.globalDb, stopped, "hard");

@@ -71,7 +71,7 @@ function session(initial = shippedTheme(), { columns = 100, rows = 10, cwd = pat
       }).catch(reject);
     }),
   };
-  const ctx = { cwd, mode: "tui", hasUI: true, ui, sessionManager: manager } as ExtensionCommandContext;
+  const ctx = { cwd, mode: "tui", hasUI: true, ui, sessionManager: manager } as unknown as ExtensionCommandContext;
   const start: Array<(event: SessionStartEvent, ctx: ExtensionContext) => unknown> = [];
   const commands = new Map<string, (args: string, ctx: ExtensionCommandContext) => unknown>();
   registerAccentPicker({

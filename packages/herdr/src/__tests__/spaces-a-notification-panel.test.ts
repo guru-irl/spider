@@ -9,7 +9,7 @@ import { HerdrLabelContract, type IntentionalNotification, type SessionFeed } fr
 import { indexPaneNavigation, projectNavigation } from '../../assets/shared/navigation.js';
 import * as children from '../../assets/agents/children.js';
 import { projectPanePresentations } from '../../assets/shared/presentations.js';
-import { applyModPatches } from '../look/patches.js';
+import { applyModPatches, hasNativeLookFeatures } from '../look/patches.js';
 import { describeOpenFailure } from '../../assets/shared/open-failure.js';
 import { FEED_DISCONNECT_MS, FEED_REFRESH_MS, panelIpcArgv, parseSessionIpcReply, requestPaneService } from '../../assets/shared/feed.js';
 import * as data from '../../assets/mods/spider/data.js';
@@ -412,7 +412,7 @@ it('0.1.16 opens a notification clicked during a feed reload', async () => {
 
 function patchedPanelSource(version = '0.1.16') {
   let main = readFileSync(resolve('packages/herdr/assets/mods/spider/main.js'), 'utf8');
-  for (const path of [version !== '0.1.13' ? 'packages/herdr/assets/look/native-panel-0.1.16.json' : '', 'packages/herdr/assets/look/pane-panel-b.json']) {
+  for (const path of [hasNativeLookFeatures(version) ? 'packages/herdr/assets/look/native-panel-0.1.16.json' : '', 'packages/herdr/assets/look/pane-panel-b.json']) {
     if (path && existsSync(resolve(path))) main = applyModPatches({ 'main.js': main }, JSON.parse(readFileSync(resolve(path), 'utf8')), 'panel')['main.js'];
   }
   return main;
@@ -467,6 +467,7 @@ it.each(['0.1.13', '0.1.16', '0.1.18'])('%s restores remote actions on snapshot 
     expect.soft(h.view.paneService.state().unavailable).toBe(false);
     expect.soft(byId(recovered, 'spider-problems')).toBeUndefined();
     let row = byId(recovered, 'need-intentional:owner:notice-1');
+    expect.soft(row?.styles.tooltip).toEqual(['Open the agent']);
     expect.soft(row?.events.on_click).toBeDefined(); row?.events.on_click?.({}, h.cx); await h.drain();
     expect.soft(requests).toContainEqual(expect.objectContaining({ op: 'open-existing', sessionId: 'owner', generation: 'g' }));
     expect.soft(h.calls.filter(call => call[0] === 'exec' && call[2].includes('--request'))).toEqual([]);
@@ -737,6 +738,15 @@ it('accepts only the exact refresh command and cancels its retained watch on clo
   h.state.command('refresh:extra'); for (let i = 0; i < 20; i++) await Promise.resolve();
   expect(h.calls.filter(call => call[0] === 'read').length).toBe(before + 1);
   await h.view.close(); expect(h.calls.some(call => call[0] === 'cancelWatch')).toBe(true);
+});
+
+it('does not report a notification action failure when a background core query fails', async () => {
+  const h = panelHost({ hc: async () => ({ code: 1, stdout: '' }) });
+  try {
+    await h.ready; await h.drain();
+    h.state.command('refresh'); await h.drain();
+    expect(byId(h.view.render(h.cx), 'spider-problems')).toBeUndefined();
+  } finally { await h.view.close(); }
 });
 
 it('queries only core identity on explicit activation or refresh, not passive work', async () => {

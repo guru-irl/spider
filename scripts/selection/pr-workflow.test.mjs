@@ -141,17 +141,18 @@ test('all PR shards and the audit receive one selection without transferring tes
 });
 
 test('the pinned bootstrap runner accepts the fallback fifth group when the base has no selector', t => {
-  const { put, commit, checkoutMerge, legacy, select, selection, run, root } = fixture(t);
-  const bootstrap = workflow.env.SELECTION_BOOTSTRAP_SHA;
-  assert.match(bootstrap, /^[a-f\d]{40}$/);
-  execFileSync('git', ['fetch', '-q', '--no-tags', process.cwd(), bootstrap], { cwd: root });
+  const { put, commit, checkoutMerge, legacy, base, select, selection, run } = fixture(t);
+  assert.match(workflow.env.SELECTION_BOOTSTRAP_SHA, /^[a-f\d]{40}$/);
+  // The fixture's base is an immutable ancestor containing the runner files.
+  // Pin it instead of fetching the real commit from the outer checkout.
+  put('scripts/selection/run.mjs', 'throw new Error("untrusted head runner");');
   put(tests[1], 'export {};');
   commit();
   checkoutMerge(legacy);
   const selected = select();
   assert.equal(selected.status, 0, selected.stderr);
   assert.equal(selection().groups.length, 5);
-  const tested = run('tests', 'Test selected group', { SELECTION_BOOTSTRAP_SHA: bootstrap }, 5);
+  const tested = run('tests', 'Test selected group', { SELECTION_BOOTSTRAP_SHA: base }, 5);
   assert.equal(tested.status, 0, tested.stdout + tested.stderr);
   assert.match(tested.stdout, /Group 5\/5 is empty/);
 });

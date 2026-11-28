@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import * as selector from './select.mjs';
 import * as manifest from './manifest.mjs';
 
@@ -275,6 +276,90 @@ test('runs tests naming a changed or removed resource even if another test recor
   }
 });
 
+test('a live base tip resolves to the tested merge first parent', t => {
+  const root = mkdtempSync(join(tmpdir(), 'selection-live-base-'));
+  t.after(() => rmSync(root, { force: true, recursive: true }));
+  const git = (...args) => selector.git(root, '-c', 'user.name=Fixture',
+    '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', ...args).trim();
+  const put = (file, text) => {
+    mkdirSync(dirname(join(root, file)), { recursive: true });
+    writeFileSync(join(root, file), text);
+  };
+  const commit = file => { git('add', '--', file); git('commit', '-qm', file); return git('rev-parse', 'HEAD'); };
+  git('init', '-qb', 'main');
+  put(a, 'export {};');
+  const opened = commit(a);
+  git('checkout', '-qb', 'topic');
+  put(b, 'export {};');
+  commit(b);
+  git('checkout', '-q', 'main');
+  put('only-base.txt', 'changed after the PR opened');
+  const firstParent = commit('only-base.txt');
+  git('checkout', '-qb', 'tested');
+  git('merge', '--no-ff', '-qm', 'Tested merge', 'topic');
+  const tested = git('rev-parse', 'HEAD');
+  git('checkout', '-q', 'main');
+  put('later-base.txt', 'changed after the tested merge');
+  const liveTip = commit('later-base.txt');
+  git('checkout', '-q', 'tested');
+  assert.equal(git('rev-parse', 'HEAD^1'), firstParent);
+  put('bin/gh', `#!/bin/sh
+case "$2" in
+  */actions/runs/99) echo '{"created_at":"2026-11-27T13:00:00Z"}' ;;
+  */actions/workflows/selection-map.yml/runs*) echo '[{"workflow_runs":[]}]' ;;
+  *) exit 64 ;;
+esac
+`);
+  chmodSync(join(root, 'bin/gh'), 0o700);
+  const run = sha => {
+    execFileSync(process.execPath, [fileURLToPath(new URL('./select.mjs', import.meta.url)), sha, 'selection.json'], {
+      cwd: root, env: { ...process.env, PATH: `${join(root, 'bin')}:${process.env.PATH}`, GITHUB_STEP_SUMMARY: '',
+        GITHUB_REPOSITORY: 'example/spider', GITHUB_RUN_ID: '99' },
+    });
+    return JSON.parse(readFileSync(join(root, 'selection.json'), 'utf8'));
+  };
+  const live = run(liveTip);
+  assert.equal(live.head, tested);
+  assert.deepEqual(live.changedFiles, [changed(b, 'A')]);
+  assert.deepEqual(run(opened).changedFiles, [changed('only-base.txt', 'A'), changed(b, 'A')]);
+});
+
+test('keeps stale map coverage without reporting base changes as PR changes', async () => {
+  const baseOnly = 'packages/one/src/base-only.json';
+  const prOnly = 'packages/one/src/pr-only.json';
+  const result = await fixture({ changes: [changed(prOnly)], mapChanges: [changed(baseOnly)],
+    files: [baseOnly, prOnly], records: { [a]: row({ reads: [0] }), [b]: row({ reads: [1] }) } });
+  assert.equal(result.mode, 'scoped');
+  assert.deepEqual(result.changedFiles, [changed(prOnly)]);
+  assertSelected(result, a, b);
+});
+
+test('classifies CONTRIBUTING.md as documentation without a full fallback', async () => {
+  const result = await fixture({ changes: [changed('CONTRIBUTING.md')] });
+  assert.equal(result.mode, 'scoped');
+  assert.equal(result.fallback, null);
+  assertSelected(result, docGuard);
+  assert.deepEqual(result.groups.flat(), [docGuard]);
+});
+
+test('assigns every matched required sentinel to a shard even at high recorded cost', async () => {
+  const compiler = 'packages/roam/src/__tests__/provision-core-pin.test.ts';
+  const parity = 'packages/intercom/src/__tests__/upstream-parity.test.ts';
+  const intercom = 'packages/host/src/__tests__/intercom-upstream-inventory.test.ts';
+  const tests = [a, compiler, parity, intercom];
+  for (const [file, sentinels] of [
+    ['packages/one/src/product.ts', [compiler]],
+    ['packages/intercom/DIVERGENCE.json', [parity, intercom]],
+    ['scripts/check-intercom-parity.mjs', [parity]],
+  ]) {
+    const result = await fixture({ inventory: tests, changes: [changed(file)],
+      records: Object.fromEntries(tests.map(test => [test, row({ ms: 1_000_000 })])) });
+    assert.equal(result.mode, 'scoped', file);
+    assertSelected(result, ...sentinels);
+    assert.deepEqual(result.groups.flat().sort(), sentinels.sort(), file);
+  }
+});
+
 test('runs doc guards and tests naming or reading a README', async () => {
   const file = 'packages/one/README.md';
   assertSelected(await fixture({ changes: [changed(file)], names: { [file]: [b] },
@@ -340,6 +425,110 @@ test('runs bundle policy readers when a changed input reaches a bundle entry', a
   const file = 'packages/one/src/bundled.ts';
   assertSelected(await fixture({ changes: [changed(file)], files: [file],
     records: { [a]: row({ reads: [0] }) }, unmapped: { [file]: [bundleEntry] } }), a, bundleReader);
+});
+
+const brokerEntry = 'packages/intercom/src/broker/broker.ts';
+const brokerOutput = 'dist/intercom/broker.mjs';
+const viewerOutput = 'dist/herdr/viewer.mjs';
+const viewerReader = 'packages/herdr/src/__tests__/viewer-entry.test.ts';
+const packReader = 'packages/herdr/src/__tests__/packaging.test.ts';
+const shakenInput = 'packages/one/src/shaken-from-broker.ts';
+const headInput = 'packages/one/src/new-broker-input.ts';
+const brokerHash = 'a'.repeat(64), viewerHash = 'b'.repeat(64), readerBlob = 'c'.repeat(40);
+const artifactEvidence = () => ({ version: 1, artifacts: [
+  { path: brokerOutput, entry: brokerEntry, sha256: brokerHash, inputs: [shakenInput] },
+  { path: viewerOutput, entry: 'packages/herdr/src/bin/viewer.ts', sha256: viewerHash, inputs: [] },
+], tests: {
+  [a]: { hashes: [brokerHash], ambiguous: false },
+  [viewerReader]: { hashes: [viewerHash], ambiguous: false },
+  [packReader]: { hashes: [viewerHash], ambiguous: false },
+} });
+
+function artifactFixture({ evidence = artifactEvidence(), input = headInput, changes = [changed(input)],
+  viewerRecord = row({ ranBundle: true }), ...options } = {}) {
+  const inventory = [a, b, c, d, viewerReader, packReader, bundleReader];
+  return fixture({ inventory, changes,
+    map: map([], Object.fromEntries(inventory.map(file => [file, file === viewerReader ? viewerRecord : row()])),
+      { bundleRouting: evidence }),
+    resolveRelated: async seeds => seeds.includes(headInput) ? [b, brokerEntry] : seeds.includes(brokerEntry) ? [c]
+      : seeds.includes(viewerReader) ? [d] : [],
+    bundleContracts: new Map([[viewerReader, { outputs: [viewerOutput], blobs: { [viewerReader]: readerBlob } }]]),
+    bundleBlobs: () => new Map([[viewerReader, readerBlob]]),
+    artifactDigest: file => file === viewerOutput ? viewerHash : null,
+    ...options });
+}
+
+test('routes affected bundle readers and retains static importers, legacy consumers, and package guards', async () => {
+  const result = await artifactFixture();
+  assert.equal(result.mode, 'scoped');
+  assertSelected(result, a, b, d, packReader, bundleReader);
+  assert.ok(result.selected[a].some(reason => reason.includes(brokerOutput)));
+});
+
+test('selects recorded readers of a tree-shaken build input even when the head graph has no edge', async () => {
+  const result = await artifactFixture({ input: shakenInput });
+  assert.equal(result.mode, 'scoped');
+  assertSelected(result, a, c, d, packReader, bundleReader);
+  assert.ok(result.selected[c].includes('static import graph'));
+});
+
+test('routes artifact readers for changes since an older map without attributing them to the PR', async () => {
+  const result = await artifactFixture({ changes: [], mapChanges: [changed(shakenInput)] });
+  assert.equal(result.mode, 'scoped');
+  assert.deepEqual(result.changedFiles, []);
+  assertSelected(result, a, c, d, packReader, bundleReader);
+});
+
+test('a legacy or malformed map does not replace the blanket rule', async () => {
+  const malformed = artifactEvidence();
+  malformed.artifacts[0].inputs = ['../out-of-checkout'];
+  for (const evidence of [null, malformed]) {
+    assertSelected(await artifactFixture({ evidence }), b, d, viewerReader, packReader, bundleReader);
+  }
+});
+
+test('keeps blanket coverage when an artifact identity or the consumer contract is uncertain', async t => {
+  const cases = [
+    { artifactDigest: () => null },
+    { artifactDigest: () => 'f'.repeat(64) },
+    { bundleBlobs: () => new Map() },
+    { viewerRecord: row({ ranBundle: true, incomplete: true }) },
+    { viewerRecord: row({ ranBundle: true, unresolved: ['<tmp>/unknown.mjs'] }) },
+    { changes: [changed(headInput), changed(viewerReader)] },
+    { changes: [changed(headInput), changed('packages/one/src/deleted.ts', 'D')] },
+    { mapChanges: [changed('packages/one/src/deleted.ts', 'D')] },
+  ];
+  for (const fields of [{ ambiguous: true }, { hashes: [] }, { hashes: [brokerHash, viewerHash] }]) {
+    const evidence = artifactEvidence();
+    Object.assign(evidence.tests[viewerReader], fields);
+    cases.push({ evidence });
+  }
+  const aliased = artifactEvidence();
+  aliased.artifacts[0].sha256 = viewerHash;
+  aliased.tests[a].hashes = [viewerHash];
+  cases.push({ evidence: aliased });
+  for (const [i, options] of cases.entries()) await t.test(`case ${i + 1}`, async () => {
+    const result = await artifactFixture(options);
+    assert.ok(result.selected[viewerReader]?.includes('bundle reader policy'));
+  });
+});
+
+test('keeps all bundle readers and executors when build configuration changes', async () => {
+  const result = await artifactFixture({ changes: [changed('scripts/build-herdr.mjs')] });
+  assertSelected(result, a, c, d, viewerReader, packReader, bundleReader);
+});
+
+test('selects the compatibility guards and bundle executors for a Roam build manifest edit', async () => {
+  const result = await fixture({ changes: [changed('scripts/roam-entries.json')],
+    records: { [b]: row({ ranBundle: true }) } });
+  assertSelected(result, b, bundleReader, selectorTest, guard, docGuard);
+});
+
+test('selects bundle readers when the relay-soak entry is affected', async () => {
+  const soak = 'packages/roam/src/relocate/relay-soak.ts';
+  const result = await fixture({ changes: [changed(soak)], unmapped: { [soak]: [soak] } });
+  assert.equal(result.mode, 'scoped');
+  assertSelected(result, bundleReader);
 });
 
 test('runs possible unresolved fixture bundle users for non-doc source changes', async () => {
@@ -441,38 +630,20 @@ test('falls back to the whole suite with a reason when lookup has no usable map'
   assert.equal(result.mapRunId, null);
 });
 
-test('packs four groups longest first using the median recording for a new file', async () => {
+test('packs five groups longest first using the median recording for a new file', async () => {
   const tests = { [a]: row({ ms: 25 }), [b]: row({ ms: 2 }), [c]: row({ ms: 10 }),
     [guard]: row({ ms: 45 }), [docGuard]: row({ ms: 60 }) }; // median = 25
   const options = { inventory: [guard, d, a, c, b], map: map([], tests), changes: [changed('tsconfig.json')] };
   const result = await fixture(options);
-  assert.deepEqual(result.groups, [[guard], [a], [d], [c, b]]);
+  assert.deepEqual(result.groups, [[guard], [a], [d], [c], [b]]);
   assert.equal((await fixture({ ...options, inventory: [...options.inventory].reverse() })).selectionHash, result.selectionHash);
 });
 
-test('requires successful compile and four numbered runners agreeing with the uploaded manifest', async () => {
+test('rejects selections changed after hashing or made for a different checkout', async () => {
   const result = await fixture({ changes: [changed(a)] });
-  const needs = { compile: { result: 'success' }, tests: { result: 'success' } };
-  const hashes = [1, 2, 3, 4].map(group => ({ group, selectionHash: result.selectionHash }));
-  assert.equal(manifest.requireAgreement({ needs, hashes, selection: result, head }), result.selectionHash);
-  for (const state of ['skipped', 'failure', 'cancelled']) {
-    assert.throws(() => manifest.requireAgreement({ needs: { ...needs, tests: { result: state } }, hashes, selection: result, head }));
-    assert.throws(() => manifest.requireAgreement({ needs: { ...needs, compile: { result: state } }, hashes, selection: result, head }));
-  }
-  assert.throws(() => manifest.requireAgreement({ needs, hashes: hashes.slice(1), selection: result, head }));
-  assert.throws(() => manifest.requireAgreement({ needs, hashes: [hashes[0], ...hashes.slice(0, 3)], selection: result, head }));
-  assert.throws(() => manifest.requireAgreement({ needs, hashes: [...hashes.slice(0, 3), { group: 4, selectionHash: 'wrong' }], selection: result, head }));
-  assert.throws(() => manifest.requireAgreement({ needs, hashes, selection: { ...result, changedFiles: [] }, head }));
-  assert.throws(() => manifest.requireAgreement({ needs, hashes, selection: result, head: base }));
-});
-
-test('reports the runner map and fallback when selections disagree', async () => {
-  const result = await fixture({ changes: [changed(a)] });
-  const needs = { compile: { result: 'success' }, tests: { result: 'success' } };
-  const hashes = [1, 2, 3, 4].map(group => ({ group, selectionHash: result.selectionHash, mapRunId: '44', fallback: null }));
-  hashes[2] = { group: 3, selectionHash: 'a'.repeat(64), mapRunId: null, fallback: 'selection-map lookup failed' };
-  assert.throws(() => manifest.requireAgreement({ needs, hashes, selection: result, head }),
-    /group 3.*selection-map lookup failed/);
+  assert.equal(manifest.validateSelection(result, head), result);
+  assert.throws(() => manifest.validateSelection({ ...result, changedFiles: [] }, head), /hash/);
+  assert.throws(() => manifest.validateSelection(result, base), /different checkout/);
 });
 
 test('rejects unsafe changed paths before they enter the audit summary', async () => {

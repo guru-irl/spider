@@ -14,11 +14,11 @@ accent in `dracula-plus-glass`. The remaining edge cells use the strip
 color. Scrolled edges show a dim hidden-line count beside the half-cell bar.
 Keep Pi's cursor, completion menu, and keys.
 
-Sent messages have no bar, outline, or timestamp. A one-line message takes one
-text row with a half-row edge above and below, at rest and on hover. Place the
-accent `❯` before the first text row and align wrapped text under that row's
-text. Keep Pi's Markdown and OSC 133 markers. `ui.inputBand: false` restores
-Pi's editor and message styling.
+Sent messages use the same accent bar as the editor, without an outline or
+timestamp. A one-line message takes one text row with a half-row edge above and
+below, at rest and on hover. Place the accent `❯` before the first text row and
+align wrapped text under that row's text. Keep Pi's Markdown and OSC 133
+markers. `ui.inputBand: false` restores Pi's editor and message styling.
 
 Queued steering and follow-up messages use the same strip and half-cell bar as
 input, with a dim bar and hourglass in place of the sent-message caret. Keep

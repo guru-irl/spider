@@ -66,10 +66,10 @@ beforeEach(() => { vi.stubEnv("COLORTERM", "truecolor"); initTheme("dracula-plus
 let stop: (() => void) | undefined;
 afterEach(() => { stop?.(); stop = undefined; vi.unstubAllEnvs(); });
 
-function activate(config: Record<string, unknown> = {}) {
+function activate(config: Record<string, unknown> = {}, currentTheme: () => Theme = () => theme) {
   const handlers = new Map<string, (evt: unknown, ctx: unknown) => void>();
   const pi = { on: (evt: string, handler: (evt: unknown, ctx: unknown) => void) => handlers.set(evt, handler) };
-  const ctx = { cwd: "/project", mode: "tui", hasUI: true, ui: { theme, setEditorComponent() {}, getEditorComponent: () => undefined } };
+  const ctx = { cwd: "/project", mode: "tui", hasUI: true, ui: { get theme() { return currentTheme(); }, setEditorComponent() {}, getEditorComponent: () => undefined } };
   registerInputBand(pi as never, host, () => config);
   handlers.get("session_start")?.({}, ctx);
   return () => handlers.get("session_shutdown")?.({ reason: "reload" }, ctx);
@@ -99,10 +99,11 @@ it("reuses sent-message rows until Pi's Markdown changes", () => {
   const first = message.render(32);
   expect(message.render(32)).toBe(first);
   const resized = message.render(24);
-  verifyEdges(resized, 24, START, END);
+  expect(plain(resized)[0]).toBe(`▖${"▄".repeat(23)}`);
+  expect(plain(resized).at(-1)).toBe(`▘${"▀".repeat(23)}`);
   expect(message.render(24)).toBe(resized);
   (message.children[0] as Markdown).setText("New");
-  expect(plain(message.render(24))).toContain(" ❯ New");
+  expect(plain(message.render(24))).toContain("▌❯ New");
 });
 
 it.each([
@@ -126,13 +127,30 @@ it.each([
   expect(rows.at(-1)?.startsWith(`${END}\x1b[38;2;130;170;255m▘\x1b[39m`)).toBe(true);
 });
 
+it("repaints cached sent rows when the accent changes", () => {
+  const changedColors = { ...colors, accent: "#d07030" };
+  const alternative = new Theme(changedColors as ConstructorParameters<typeof Theme>[0],
+    changedColors as ConstructorParameters<typeof Theme>[1], "truecolor");
+  let current = theme;
+  stop = activate({}, () => current);
+  const message = new UserMessageComponent("Read the guide");
+  expect(message.render(32)[0]).toContain("\x1b[38;2;130;170;255m▖\x1b[39m");
+  current = alternative;
+  const after = message.render(32);
+  expect(after[0]).toContain("\x1b[38;2;208;112;48m▖\x1b[39m");
+  expect(after[1]).toContain("\x1b[38;2;208;112;48m▌\x1b[39m");
+  expect(after[1]).toContain("\x1b[38;2;208;112;48m❯\x1b[39m");
+  expect(after[2]).toContain("\x1b[38;2;208;112;48m▘\x1b[39m");
+});
+
 it("uses the strip color in a sent message and keeps its OSC zones", () => {
   stop = activate({ "ui.icons": "nerd" });
   const width = 32;
   const rows = new UserMessageComponent("Read the guide").render(width);
-  verifyEdges(rows, width, START, END);
-  expect(plain(rows)[1]).toBe(" ❯ Read the guide");
-  expect(rows[1]).toContain(`${BG} \x1b[38;2;130;170;255m❯\x1b[39m `);
+  expect(rows[0]).toBe(`${START}\x1b[38;2;130;170;255m▖\x1b[39m${INK}${"▄".repeat(width - 1)}\x1b[39m`);
+  expect(rows.at(-1)).toBe(`${END}\x1b[38;2;130;170;255m▘\x1b[39m${INK}${"▀".repeat(width - 1)}\x1b[39m`);
+  expect(plain(rows)[1]).toBe("▌❯ Read the guide");
+  expect(rows[1]).toContain(`${BG}\x1b[38;2;130;170;255m❯\x1b[39m `);
   expect(visibleWidth(rows[1])).toBe(width);
 });
 
@@ -141,9 +159,9 @@ it.each(["A longer line that wraps into several rows", "# Heading\n\nBody", "3. 
   const stock = plain(message.render(24)).slice(1, -1);
   stop = activate({ "ui.icons": "nerd" });
   const rows = plain(message.render(26)).slice(1, -1);
-  expect(rows[0]).toMatch(/^ ❯ /u);
-  expect(rows.slice(1).every(row => !row || row.startsWith("   "))).toBe(true);
-  expect(rows.map((row, i) => (i === 0 ? row.replace(" ❯", "  ") : row).slice(2))).toEqual(stock);
+  expect(rows[0]).toMatch(/^▌❯ /u);
+  expect(rows.slice(1).every(row => row === "▌" || row.startsWith("▌  "))).toBe(true);
+  expect(rows.map((row, i) => (i === 0 ? row.replace("▌❯", "  ") : ` ${row.slice(1)}`).slice(2))).toEqual(stock);
 });
 
 it("keeps narrow messages within their supplied width and leaves unknown shapes alone", () => {

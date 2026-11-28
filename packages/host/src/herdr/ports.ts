@@ -40,7 +40,7 @@ import { inspectHerdrShortcutCollisions } from '@spider/herdr/shortcuts/register
 import { HerdrLabelContract, HERDR_KINDS, HERDR_LABELS } from '@spider/herdr';
 import { readLayer, configValues } from '../control.js';
 import { paths } from '@spider/db-core';
-import { doctorHerdr, checkNodeVersion, paneCoreVersionSupported, inspectPaneCommands, inspectPaneServiceState, checkManagedKeyBindings, probeLaunch, type DoctorParts, type DoctorItem, type DoctorFailure, type DoctorInformation, type RuntimeInventory } from '@spider/herdr/setup/doctor';
+import { doctorHerdr, checkNodeVersion, paneCoreVersionSupported, inspectPaneCommands, inspectPaneServiceState, checkManagedKeyBindings, probeLaunch, type DoctorParts, type DoctorItem, type DoctorFailure, type DoctorInformation, type LaunchObservation, type RuntimeInventory } from '@spider/herdr/setup/doctor';
 import { feedWriterLiveness } from '@spider/herdr/feed/writer';
 import { sessionFeedIsFresh } from '@spider/herdr/feed/freshness';
 import { snapshot, digest, managedProjection, rootNotesValue, readJournal, saveJournal, withSetupLock, validateFiles, prepareBackups, applyFiles, missingKeyMapMessage, type KeyBinding, type KeyFields, type KeySections } from '@spider/herdr/setup/backup';
@@ -805,7 +805,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
         try { await hc.get(viewer); return await app.ownerPlacement(viewer); }
         catch (error) { if (error instanceof HerdrError && (error.code === 'not_found' || error.code === 'owner-unplaced')) return null; throw error; }
       } };
-    }, launchHistory: async () => {
+    }, launchHistory: async (_request, legacyCutover) => {
     const hc = createHcClient({ binary: request.config.core.binary, env });
     const stream = hc.events();
     try {
@@ -819,13 +819,23 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
         const unsubscribe = stream.subscribe(event => { if (event.type === 'snapshot' || event.type === 'missed') finish(undefined, event.terminals); });
         void stream.ready.catch(error => finish(error instanceof Error ? error : new Error(String(error))));
       });
-      const launches: { argv: string[] }[] = []; let unavailable = false;
-      for (const terminal of terminals.filter(t => t.labels[HERDR_LABELS.kind] || t.labels[HERDR_LABELS.space])) {
-        if (typeof terminal.notify !== 'boolean') { unavailable = true; continue; }
-        launches.push({ argv: terminal.notify ? ['run'] : ['run', '--no-notify'] });
+      const { coreId } = await hc.identity();
+      const cutoverAddresses = new Set<string>(legacyCutover);
+      const launches: LaunchObservation[] = [];
+      for (const { address, state, parent, notify, labels } of terminals) {
+        const slash = address.indexOf('/');
+        const machineOrCore = slash < 0 ? coreId : address.slice(0, slash);
+        const local = machineOrCore === coreId;
+        const terminalId = address.slice(slash + 1);
+        let provenance: LaunchObservation['provenance'];
+        if (labels[HERDR_LABELS.kind]) provenance = 'managed-kind';
+        // Local native pane creation also stamps an operation ID after launch.
+        else if (!local && labels[HERDR_LABELS.paneOperation]) provenance = 'managed-remote-pane';
+        else if (local && (cutoverAddresses.has(terminalId) || cutoverAddresses.has(`${coreId}/${terminalId}`))) provenance = 'legacy-cutover';
+        else continue;
+        launches.push({ address, machineOrCore, state, parent, notify, provenance });
       }
-      if (launches.some(launch => !launch.argv.includes('--no-notify'))) return launches;
-      return unavailable || !launches.length ? null : launches;
+      return launches.length ? launches : null;
     } finally { stream.dispose(); await hc.dispose(); }
   }, probeMachineNode: (_target, launch) => probe(request, launch),
     probeRuntimeRoot: (_target, launch) => probe(request, launch),

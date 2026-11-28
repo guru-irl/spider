@@ -30,23 +30,24 @@ export function localRecordRows(db: Db, kind: string): LocalRow[] {
   });
 }
 
-export function readLocalRecord(db: Db, kind: string, key: string): { value: unknown; corrupt: boolean } {
+export function readLocalRecord(db: Db, kind: string, key: string): { value: unknown; own: boolean; corrupt: boolean } {
   const rows = localRecordRows(db, kind);
   const own = rows.filter(row => row.key === key);
   return {
+    own: own.length > 0,
     value: own.length === 1 && own[0].valid ? own[0].value : undefined,
     corrupt: rows.some(row => !row.valid && row.key === null) || own.length > 1 || own.some(row => !row.valid),
   };
 }
 
-export function readStopPlacement(db: Db, id: SessionId, machine: MachineId): { placement: SessionPlacement | undefined; corrupt: boolean } {
+export function readStopPlacement(db: Db, id: SessionId, machine: MachineId): { placement: SessionPlacement | undefined; own: boolean; corrupt: boolean } {
   const row = readLocalRecord(db, "relocate-managed", id);
-  if (row.value === undefined) return { placement: undefined, corrupt: row.corrupt };
+  if (row.value === undefined) return { placement: undefined, own: row.own, corrupt: row.corrupt };
   try {
     const placement = parsePlacement(row.value);
     if (placement.sessionId !== id || placement.machineId !== machine) throw new Error("Foreign placement");
-    return { placement, corrupt: row.corrupt };
-  } catch { return { placement: undefined, corrupt: true }; }
+    return { placement, own: row.own, corrupt: row.corrupt };
+  } catch { return { placement: undefined, own: row.own, corrupt: true }; }
 }
 
 /** Replace only rows attributable to this key, leaving unknown and other sessions untouched. */

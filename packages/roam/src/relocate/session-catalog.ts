@@ -27,8 +27,12 @@ type CatalogSession = { id: string; name: string | null };
 /** A name or location alone is not evidence that a session is managed. */
 export function managedSessionCatalog(db: Db): CatalogSession[] {
   const managed = (db.prepare("SELECT session_id FROM session_homes ORDER BY session_id").all() as { session_id: string }[])
-    .map(row => readManagedHome(db, row.session_id as SessionId))
-    .filter(home => home !== null);
+    .flatMap(row => {
+      try {
+        const home = readManagedHome(db, row.session_id as SessionId);
+        return home ? [home] : [];
+      } catch { return []; } // A malformed row is not a managed target.
+    });
   const names = new Map(v0SessionCatalog(db).sessions.map(row => [row.id, row.name]));
   return managed.map(home => ({ id: home.sessionId, name: names.get(home.sessionId) ?? null }));
 }

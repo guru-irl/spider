@@ -3,6 +3,9 @@ import {
   stripTerminalSequences, truncateToWidth, visibleWidth, type Component, type Container, type MarkdownOptions, type MarkdownTheme,
 } from "@earendil-works/pi-tui";
 import { ACTIVITY_FRAMES, bindHalfBox, type IconStyle } from "@spider/ui";
+import { formatAic } from "../usage/aic-display.js";
+import { priceCall, summaryModelRef } from "../usage/price.js";
+import type { UsageTokens } from "../usage/types.js";
 import { renderCompactionBars, type CompactionBill } from "./compaction-metrics.js";
 import type { InputBandHost } from "./index.js";
 
@@ -13,6 +16,7 @@ type Options = {
   theme: () => Theme;
   iconStyle: () => IconStyle;
   model: (id: string | undefined, message: Message) => string | undefined;
+  billing: (id: string | undefined, message: Message) => { model: unknown; timestamp: string } | undefined;
   open?: (id: string | undefined, message: Message, bill: CompactionBill | undefined) => void;
 };
 type Receipt = { before: number; summary: number; expanded: boolean; model?: string; key?: string; bill?: CompactionBill };
@@ -22,7 +26,7 @@ const PATCH = Symbol.for("spider.transcript.compaction-card");
 type Surface = Pick<Container, "children">;
 type Mode = { chatContainer?: Surface; addCompactionCostNotice: (notice: unknown) => void };
 type Layout = { owner: Options; container: Surface; stock: Component[]; styled: Component[] };
-type State = { layout?: Layout; key?: string; bill?: CompactionBill };
+type State = { layout?: Layout; key?: string; bill?: CompactionBill; usage?: unknown };
 type Slot = { options?: Options };
 
 function fields(value: unknown): Record<string, unknown> | undefined {
@@ -112,7 +116,14 @@ export function installCompactionCard(host: InputBandHost, options: Options): ()
       let target: { x: number; y: number; width: number } | undefined;
       const header: Component = {
         render(cols) {
-          const { rows, openX, openY } = renderReceipt({ ...receipt, bill: state.bill }, cols, opts.theme(), opts.iconStyle(), !!open);
+          let bill = state.bill;
+          const attribution = opts.billing(id, current);
+          const model = summaryModelRef(attribution?.model);
+          if (bill && model && fields(state.usage) && attribution) {
+            const price = priceCall(model, state.usage as UsageTokens, Date.parse(attribution.timestamp));
+            if (price.status === "priced") bill = { ...bill, cost: `~${formatAic(price.aic)} AIC` };
+          }
+          const { rows, openX, openY } = renderReceipt({ ...receipt, bill }, cols, opts.theme(), opts.iconStyle(), !!open);
           target = openY === undefined ? undefined : { x: openX, y: openY, width: cols };
           return rows;
         },
@@ -170,6 +181,7 @@ export function installCompactionCard(host: InputBandHost, options: Options): ()
       if (!match) return;
       const state = states.get(card) ?? {};
       state.bill = { tokens: match[1], cost: match[2] };
+      state.usage = candidate.usage;
       states.set(card, state);
       for (const component of [spacer, label]) {
         const render = component.render;

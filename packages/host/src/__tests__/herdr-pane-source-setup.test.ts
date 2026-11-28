@@ -30,6 +30,16 @@ test('setup verifies a connected remote runtime without contacting its unconfigu
   expect(calls.filter(call => call.argv.includes('--on') && call.argv.some(arg => arg.includes('pane-installation-missing')))).toEqual([]);
 });
 
+test('a local opt-out skips endpoint planning, staging, and doctor probing', async () => {
+  const f = await focusedSetupFixture({ coreTransport: 'socket', localOnly: true });
+  f.request.config.paneSource = false;
+  expect(await f.parts.paneEndpointPlan!(f.request)).toMatchObject({ paths: [], changed: false });
+  expect(await f.parts.stagePaneEndpoint!(f.request)).toEqual([]);
+  const report = await (await f.ports.doctorParts(f.request)).inspect('pane-installation', f.request);
+  expect(report.failures).toEqual([]);
+  expect(report.information).toContainEqual(expect.objectContaining({ message: expect.stringMatching(/local.*not a pane source/i) }));
+});
+
 test('a connected opted-in source without an endpoint remains a doctor failure', async () => {
   const f = await fixture();
   await setupHerdr(f.request, f.parts);

@@ -179,8 +179,12 @@ stay the same.
 
 ## Activity marks
 
-The usage footer labels session credits as `AIC`. It shows the moon two spaces
-before context usage. The moon cycles
+The usage footer orders its statistics as context, session credits (`AIC`),
+the billing period's UTC start month and percentage, cache-hit rate (`CH`),
+input and output tokens, and cache read and write tokens. If space is tight,
+drop cache read and write tokens, input and output tokens, the month item,
+cache hits, credits, and context, in that order. If the billing period is
+unknown, use the local month. Show the moon two spaces before context usage. The moon cycles
 once a second in the accent color while Pi works and rests on a dim new moon
 when idle. The Nerd set uses every other one of the 28 moon phases, so the
 footer redraws 14 times a second: each redraw makes Pi rescan the whole

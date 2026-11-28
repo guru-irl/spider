@@ -38,7 +38,7 @@ function fixture(mode: ExtensionContext["mode"] = "tui") {
   const runtime = { snapshot: () => snapshot, configure: vi.fn(), refresh: vi.fn() } as unknown as UsageRuntime;
   return { pi, ctx, runtime, setFooter, setWorkingVisible, getEntries, getBranch, registry, unsubBranch, requestRender,
     append: (entry: unknown) => entries.push(entry), replace: (next: unknown[], nextFile = file) => { entries = next; file = nextFile; },
-    counter: (creditsUsed: number, ts = Date.now()) => { snapshot = { ...snapshot, counter: { availability: "available", role: "owner", lastAttemptAt: ts, lastSuccessAt: ts, nextPollAt: ts + 600000, snapshotAgeMs: 0, errorCode: null, notice: null, latest: { creditsUsed, entitlement: 100, ts, resetDate: new Date(Date.UTC(new Date().getUTCFullYear(),new Date().getUTCMonth()+1,1)).toISOString().slice(0,10), raw: {} } } }; },
+    counter: (creditsUsed: number, ts = Date.now(), resetDate = new Date(Date.UTC(new Date().getUTCFullYear(),new Date().getUTCMonth()+1,1)).toISOString().slice(0,10)) => { snapshot = { ...snapshot, counter: { availability: "available", role: "owner", lastAttemptAt: ts, lastSuccessAt: ts, nextPollAt: ts + 600000, snapshotAgeMs: 0, errorCode: null, notice: null, latest: { creditsUsed, entitlement: 100, ts, resetDate, raw: {} } } }; },
     month: (used:number|null, ago=0) => { const d=new Date(Date.now()); snapshot={...snapshot,monthUsed:used,monthPeriod:{start:Date.UTC(d.getUTCFullYear(),d.getUTCMonth()-ago,1),end:Date.UTC(d.getUTCFullYear(),d.getUTCMonth()+1-ago,1)}}; },
     calibrate: () => { snapshot = { ...snapshot, calibration: { ...calibrationFallback(), status: "calibrated", factor: 0.5 } }; },
     failWorker: () => { snapshot = { ...snapshot, errorCode: "usage-worker-failed" }; },
@@ -229,10 +229,11 @@ describe("public usage footer mount", () => {
     vi.advanceTimersByTime(1000); expect(f.requestRender).toHaveBeenCalledTimes(3); expect(f.render()[0]).toContain("low");
   });
   it("counter changes render only when the displayed month percentage changes", () => {
+    vi.setSystemTime(stamp);
     const f = fixture(); f.counter(10); mount(f); f.render(); f.requestRender.mockClear();
     f.counter(10, Date.now()-1000); vi.advanceTimersByTime(1000); expect(f.requestRender).not.toHaveBeenCalled();
     f.counter(11, Date.now()); vi.advanceTimersByTime(1000); expect(f.requestRender).toHaveBeenCalledTimes(1);
-    expect(f.render()[1]).toContain("month 11%");
+    expect(f.render()[1]).toContain("OCT 11%");
   });
   it("same-file session_start re-reduces without double counting", () => {
     const f = fixture(); mount(f); f.emit("session_start");
@@ -285,19 +286,25 @@ it("uses the billing period rather than local time for the mounted month label",
   expect(f.render()[1]).toContain("DEC 69%");
 });
 
+it("labels a mid-month reset period by its UTC start month", () => {
+  vi.setSystemTime(new Date("2026-12-01T12:00:00Z"));
+  const f = fixture(); f.counter(69, Date.now(), "2026-12-15"); mount(f);
+  expect(f.render()[1]).toContain("NOV 69%");
+});
+
 it("live budget changes and worker corrected fallback refresh month without repricing or ledger reads",()=>{
  // Yesterday's stale counter must still belong to the current billing period.
  vi.setSystemTime(stamp);
  const f=fixture();f.month(48);const price=vi.spyOn(pricing,"priceCall");mount(f);
- mounted!.configure({...config,monthlyBudget:200});expect(f.render()[1]).toContain("month 24%");
- mounted!.configure({...config,monthlyBudget:400});expect(f.render()[1]).toContain("month 12%");
- f.counter(49,Date.now()-86400000);mounted!.refresh();mounted!.configure({...config,monthlyBudget:200});expect(f.render()[1]).toContain("month 25%");
+ mounted!.configure({...config,monthlyBudget:200});expect(f.render()[1]).toContain("OCT 24%");
+ mounted!.configure({...config,monthlyBudget:400});expect(f.render()[1]).toContain("OCT 12%");
+ f.counter(49,Date.now()-86400000);mounted!.refresh();mounted!.configure({...config,monthlyBudget:200});expect(f.render()[1]).toContain("OCT 25%");
  expect(price).toHaveBeenCalledTimes(1);expect(f.runtime.refresh).not.toHaveBeenCalled();
 });
 
 it("omits the month item when the worker published a previous billing period",()=>{
  const f=fixture();f.month(48,1);mount(f);mounted!.configure({...config,monthlyBudget:200});
- expect(f.render()[1]).not.toContain("month");
+ expect(f.render()[1]).not.toMatch(/\b[A-Z]{3} \d+%/);
 });
 
 

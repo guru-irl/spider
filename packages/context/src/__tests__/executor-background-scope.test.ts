@@ -81,8 +81,10 @@ const timer = setInterval(() => { if (fs.existsSync(${JSON.stringify(releasePath
       expect(identities.map(process => identity(process.pid))).toEqual(births);
       expect(jobs.map(job => job.id)).toEqual([job.id]);
       expect(jobs[0].excludedRoots).toEqual([manifest.supervisorPid, manifest.childPid]);
-      expect(payloadEnv).toMatchObject({ HC_TERMINAL_ID: "owner-terminal", HC_TERMINAL_SOCKET: "/owned/core.sock", SCOPE_TEST_SENTINEL: "retained" });
-      expect(supervisorEnv).toMatchObject({ HC_TERMINAL_ID: "owner-terminal", HC_TERMINAL_SOCKET: "/owned/core.sock", SCOPE_TEST_SENTINEL: "retained" });
+      for (const env of [payloadEnv, supervisorEnv]) {
+        expect(env.SCOPE_TEST_SENTINEL).toBe("retained");
+        expect(["HC_SCOPE", "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET"].filter(key => key in env)).toEqual([]);
+      }
       expect(existsSync(job.receipt)).toBe(false);
       writeFileSync(releasePath, "release");
       await waitFor(() => existsSync(job.receipt));

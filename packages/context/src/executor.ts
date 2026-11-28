@@ -872,9 +872,11 @@ export class PolyglotExecutor {
             ...(needsShell ? { shellCommand: buildFullShellCommand() } : { argv: [spawnCmd, ...spawnArgs] }),
           });
           // Herdr reaps the closing terminal's HC_SCOPE even across setsid.
-          // The supervisor and its payload must outlive that terminal.
+          // The supervisor and payload must not claim the closing terminal.
           const backgroundEnv = { ...commonOpts.env };
           delete backgroundEnv.HC_SCOPE;
+          delete backgroundEnv.HC_TERMINAL_ID;
+          delete backgroundEnv.HC_TERMINAL_SOCKET;
           proc = this.#spawnProcess(process.execPath, [job!.supervisorScript, job!.dir], { ...commonOpts, env: backgroundEnv });
         } else if (needsShell) {
           proc = this.#spawnProcess(buildFullShellCommand(), [], { ...commonOpts, shell: true });

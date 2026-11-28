@@ -46,6 +46,8 @@ const sessionReasonTexts = {
   "confirmation-required": "Confirmation is required. Retry and enter the requested confirmation.",
   "destination-copy-missing": "The destination copy is missing. Check spider roam status, then retry.",
   "stop-timeout": `The session did not stop in time. ${pendingHint}`,
+  "stop-check-failed": "A Stop check couldn't finish safely. Run spider roam doctor on the source machine, then retry.",
+  "stop-pending": "The session's exit isn't confirmed on every machine yet. Check spider roam status before you retry.",
   "sync-failed": "Synchronization failed. Run spider roam doctor, then retry.",
   "transfer-failed": "The transfer failed. Check the machine connection, then retry.",
   "install-failed": "Installation failed. Run spider roam doctor, then retry.",

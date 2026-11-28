@@ -77,6 +77,20 @@ it("config reload hot-applies footer/poll and ignores manual local overrides", a
   expect(footer).toHaveBeenLastCalledWith(undefined); expect(workers.instances[0].commands).toContainEqual({ type: "configure", poll: false });
   expect((await registration.doctor()).lines.join("\n")).toMatch(/footer=disabled poll=disabled/);
 });
+it("leaves usage and the footer alone when another terminal saves an accent", async () => {
+  registration = registerUsage(pi, "file:///fixture/extension.js"); await emit("session_start"); await vi.advanceTimersByTimeAsync(1);
+  const worker = workers.instances[0];
+  const before = [...worker.commands];
+  const history = vi.spyOn(ctx.sessionManager, "getEntries");
+
+  // Deliver the notification for the same global write made by /color.
+  controlConfig("set", root, "ui.accent", "pink", "global");
+  watcher.callback!();
+  expect(worker.commands).toEqual(before);
+  expect(history).not.toHaveBeenCalled();
+  expect(footer).toHaveBeenCalledTimes(1);
+});
+
 it.each(["rpc", "print", "json"] as const)("parent %s starts ledger worker without a terminal footer", async mode => {
   ctx = { ...ctx, mode }; registration = registerUsage(pi, "file:///fixture/extension.js"); await emit("session_start"); await vi.advanceTimersByTimeAsync(1);
   expect(workers.instances).toHaveLength(1); expect(footer).not.toHaveBeenCalled();
@@ -123,6 +137,7 @@ it("config watcher catches a throwing footer dependency, notifies once without c
   const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
   registration = registerUsage(pi, "file:///fixture/extension.js"); await emit("session_start");
   const getter = vi.spyOn(ctx.sessionManager, "getEntries").mockImplementation(() => { throw new Error("fixture dependency failed"); });
+  controlConfig("set", root, "usage.monthlyBudget", 100, "global");
   expect(() => watcher.callback!()).not.toThrow(); expect(() => watcher.callback!()).not.toThrow();
   expect(ctx.ui.notify).toHaveBeenCalledExactlyOnceWith("[spider usage] config reload failed; will retry", "warning");
   expect(warning).not.toHaveBeenCalled(); expect(footer).toHaveBeenCalledTimes(1);

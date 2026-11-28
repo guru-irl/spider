@@ -102,7 +102,8 @@ In fullscreen mode, you can also click a row or use the mouse wheel. Press
 Enter to save the color or Esc to restore the previous color.
 
 Use `/color pink` to skip the picker or `/color reset` to restore Spider blue.
-The saved color applies in new, resumed, and reloaded sessions on this machine.
+The current session changes immediately. Other open sessions keep their color
+until you reload or restart them.
 See [`ui.accent`](configuration.md#common-defaults) for where Spider saves it.
 
 ## Subagents

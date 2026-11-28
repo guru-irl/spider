@@ -144,6 +144,49 @@ it("folds Pi's billed tokens and estimate inside the card without leaving a spac
   expect(render(chat).match(/26k tokens billed/g)).toHaveLength(1);
 });
 
+it("prices the matched compaction's token buckets in AIC, not its reported dollars", () => {
+  const priced = { ...entry, timestamp: "2026-11-20T12:15:00Z", details: { summaryModel: "github-copilot/gpt-5.3-codex" } };
+  activate(priced);
+  const { chat, mode } = transcript();
+  mode.addMessageToChat(message, { messageId: "compacted" });
+  mode.addCompactionCostNotice(billing);
+  // 24000*1.75 + 712*14 + 800*.175 = 52108 USD per million,
+  // or 5.2108 AIC. The footer displays one decimal below 10 AIC.
+  expect(render(chat)).toContain("26k tokens billed · ~5.2 AIC");
+  expect(render(chat)).not.toContain("~$0.21");
+});
+
+it("prices a live compaction that has no message id", () => {
+  const priced = { ...entry, timestamp: "2026-11-20T12:15:00Z", details: { summaryModel: "github-copilot/gpt-5.3-codex" } };
+  activate(priced);
+  const { chat, mode } = transcript();
+  mode.addMessageToChat(message);
+  mode.addCompactionCostNotice(billing);
+  expect(render(chat)).toContain("26k tokens billed · ~5.2 AIC");
+});
+
+it("keeps Pi's dollars when token usage cannot be priced", () => {
+  const priced = { ...entry, timestamp: "2026-11-20T12:15:00Z", details: { summaryModel: "github-copilot/gpt-5.3-codex" } };
+  activate(priced);
+  const { chat, mode } = transcript();
+  mode.addMessageToChat(message, { messageId: "compacted" });
+  mode.addCompactionCostNotice({ ...billing, usage: { ...usage, totalTokens: 1.5 } });
+  expect(render(chat)).toContain("26k tokens billed · ~$0.21");
+});
+
+it.each([
+  ["unknown model", { ...entry, timestamp: "2026-11-20T12:15:00Z", details: { summaryModel: "github-copilot/unknown" } }],
+  ["before the pricing table", { ...entry, details: { summaryModel: "github-copilot/gpt-5.3-codex" } }],
+  ["unmatched card", { ...entry, timestamp: "2026-11-20T12:15:00Z", summary: "Different", details: { summaryModel: "github-copilot/gpt-5.3-codex" } }],
+])("keeps Pi's dollars for %s", (_reason, current) => {
+  activate(current);
+  const { chat, mode } = transcript();
+  mode.addMessageToChat(message, { messageId: "compacted" });
+  mode.addCompactionCostNotice(billing);
+  expect(render(chat)).toContain("26k tokens billed · ~$0.21");
+  expect(render(chat)).not.toContain(" AIC");
+});
+
 it("honors Pi's billing setting and leaves branch billing alone", () => {
   activate();
   const hidden = transcript(false);
@@ -281,6 +324,15 @@ it("opens the latest compaction on the branch with billing, section counts, and 
   expect(view()).toContain("src/index.ts");
 });
 
+it("uses the same published token rates in the reader and the compaction card", async () => {
+  const latest = { ...entry, timestamp: "2026-11-20T12:15:00Z", details: { summaryModel: "github-copilot/gpt-5.3-codex" } };
+  const app = activate(latest, {}, [latest]);
+  await app.commands.get("compaction")!("", app.ctx);
+  const overview = plain(app.overlays[0].component.render(width)).join("\n");
+  expect(overview).toMatch(/cost +~5\.2 AIC/u);
+  expect(overview).not.toContain("21 AIC");
+});
+
 it("shows a priced Copilot summary in AIC in the reader overview", async () => {
   const latest = { ...entry, timestamp: "2026-11-28T12:15:00Z", details: { summaryModel: "github-copilot/gpt-6.1-sol" },
     usage: { ...usage, input: 10000, output: 0, cacheRead: 0, cacheWrite: 0,
@@ -288,7 +340,7 @@ it("shows a priced Copilot summary in AIC in the reader overview", async () => {
   const app = activate(latest, {}, [latest]);
   await app.commands.get("compaction")!("", app.ctx);
   const overview = plain(app.overlays[0].component.render(width)).join("\n");
-  expect(overview).toMatch(/cost +2\.0 AIC/u);
+  expect(overview).toMatch(/cost +~2\.0 AIC/u);
   expect(overview).not.toContain("$0.00");
 });
 

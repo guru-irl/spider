@@ -4,7 +4,7 @@ import { sliceByColumn, stripTerminalSequences, truncateToWidth, visibleWidth, t
 import type { FooterTotals } from "./footer-state.js";
 import type { CalibrationResult } from "./dashboard-contract.js";
 import { calibrationFallback } from "./calibration.js";
-import { toAicDisplay } from "./aic-display.js";
+import { formatAic, toAicDisplay } from "./aic-display.js";
 import { FOOTER_SNAPSHOT, type FooterSnapshot } from "./footer-snapshot.js";
 
 export type CounterSnapshotView = { creditsUsed: number; entitlement?: number; ts: number };
@@ -62,24 +62,6 @@ function tokens(count: number): string {
   if (count < 1000000) return `${Math.round(count / 1000)}k`;
   if (count < 10000000) return `${(count / 1000000).toFixed(1)}M`;
   return `${Math.round(count / 1000000)}M`;
-}
-
-function credits(count: number): string {
-  const rounded = Math.round(count);
-  if (rounded >= 1000000) {
-    const millions = Math.round(rounded / 100000) / 10;
-    return millions < 10 ? `${millions.toFixed(1)}M` : `${Math.round(rounded / 1000000)}M`;
-  }
-  if (rounded >= 1000) {
-    const thousands = rounded < 10000 ? Math.round(rounded / 100) / 10 : Math.round(rounded / 1000);
-    if (thousands >= 1000) return "1.0M";
-    return thousands < 10 ? `${thousands.toFixed(1)}k` : `${Math.round(rounded / 1000)}k`;
-  }
-  const tenths = Math.round(count * 10 + 1e-9) / 10;
-  if (tenths < 10) {
-    return count > 0 && tenths === 0 ? "<0.1" : tenths.toFixed(1);
-  }
-  return String(rounded);
 }
 
 function leftTruncate(text: string, width: number): string {
@@ -153,7 +135,7 @@ function stats(input: FooterInput, width: number, theme?: Theme): string {
     const lower = amount < 0.1 ? "0" : amount + 1e-9 < 10
       ? (Math.floor(amount * 10 + 1e-9) / 10).toFixed(1)
       : Math.floor(amount + 1e-9).toLocaleString("en-US");
-    items.push(`${partial ? `≥${lower}` : credits(amount)} AIC`);
+    items.push(`${partial ? `≥${lower}` : formatAic(amount)} AIC`);
   }
   let cacheIndex: number | undefined;
   if ((totals.cacheRead > 0 || totals.cacheWrite > 0) && totals.latestCacheHitRate !== null) {

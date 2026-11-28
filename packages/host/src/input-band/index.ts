@@ -66,6 +66,10 @@ export function registerInputBand(pi: Pick<ExtensionAPI, "on">, host: InputBandH
     releaseCompaction = installCompactionCard(host, {
       theme, iconStyle,
       model: (id, message) => compactionModel(ctx, compactionEntry(id, message)),
+      billing: (id, message) => {
+        const entry = compactionEntry(id, message);
+        return entry && { model: (entry.details as { summaryModel?: unknown } | undefined)?.summaryModel, timestamp: entry.timestamp };
+      },
       open: typeof ctx.ui.custom === "function" ? (id, message, bill) => {
         const entry = compactionEntry(id, message);
         void openCompactionReader(ctx.ui, { ...message,

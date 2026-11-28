@@ -122,7 +122,7 @@ describe('intentional notification projection', () => {
   });
 });
 
-function panelHost(options: { checking?: boolean; hidden?: boolean; parked?: boolean; configured?: boolean; storage?: Map<string, unknown>; panelSource?: string; navigation?: typeof projectNavigation; paneService?: typeof requestPaneService } = {}) {
+function panelHost(options: { checking?: boolean; hidden?: boolean; parked?: boolean; configured?: boolean; storage?: Map<string, unknown>; panelSource?: string; navigation?: typeof projectNavigation; paneService?: typeof requestPaneService; hc?: (args: string[]) => Promise<{ code: number; stdout: string }> } = {}) {
   const source = feed('owner'); source.updatedAt = Date.now(); source.notifications = [notice(source, 'notice-1', 'attention', Date.now())];
   const state: any = { feeds: [source], terms: [{ address: 'owner', parent: null, labels: {}, state: 'live', status: 'working' }],
     agents: options.parked ? [] : [{ address: 'owner', pane: 'pane-owner', space: 'space-a', tab: 'tab-a', title: 'Pi', program: { name: 'pi' }, status: 'working' }],
@@ -138,7 +138,7 @@ function panelHost(options: { checking?: boolean; hidden?: boolean; parked?: boo
     agents: () => state.agents, terminals: () => state.terms, panes: () => state.panes, machines: () => [{ name: null, layout: 'ready' }], focused: () => ({ space: 'space-a', tab: 'tab-a', pane: 'pane-owner' }),
     layout: () => state.layout, shared: (key: string) => storage.get(key), setShared: (key: string, value: unknown) => { storage.set(key, value); calls.push(['setShared', key, value]); },
     setBadge: (value: string | null) => calls.push(['badge', value]), playSound: (value: string) => { calls.push(['playSound', value]); if (state.failSound) throw new Error('device unavailable'); }, run: (name: string, args: unknown) => calls.push(['run', name, args]),
-    hc: async (args: string[]) => { calls.push(['hc', args]); return { code: 0, stdout: JSON.stringify(args[0] === 'server' ? { core: { id: 'core' } } : { machines: [] }) }; },
+    hc: options.hc ?? (async (args: string[]) => { calls.push(['hc', args]); return { code: 0, stdout: JSON.stringify(args[0] === 'server' ? { core: { id: 'core' } } : { machines: [] }) }; }),
     watchFolder: () => { let finish!: (paths: string[]) => void; const promise: any = new Promise(resolve => { finish = resolve; }); promise.cancel = () => { calls.push(['cancelWatch']); finish([]); }; state.watch = promise; calls.push(['watch']); return promise; },
     nextCommand: () => new Promise(resolve => { state.command = resolve; }),
     exec: async (command: string, args: string[]) => { calls.push(['exec', command, args]); if (args.includes('panes')) return { code: 0, stdout: JSON.stringify({ version: 1, kind: 'outcome', outcome: { status: 'complete', reason: 'presented', presentation: null } }) }; const request = JSON.parse(args[args.indexOf('--request') + 1]);
@@ -350,23 +350,23 @@ it('claims each arrival synchronously across duplicate visible panels', async ()
   await a.view.close(); await b.view.close();
 });
 
-it('keeps the card and reports playback failure without retrying', async () => {
+it('keeps the card without replaying or showing a background playback failure', async () => {
   const h = panelHost(); await h.ready; await h.drain(); h.state.failSound = true;
   h.state.feeds[0].notifications.push(notice(h.state.feeds[0], 'failed-sound', 'attention', Date.now()));
   await h.view.reload(h.cx); await h.view.reload(h.cx);
   expect(h.calls.filter(call => call[0] === 'playSound')).toEqual([['playSound', 'blocked']]);
   expect(h.view.errors.some((error: any) => error.source === 'Notification sound')).toBe(true);
-  expect(data.describePanelProblems(h.view.errors).rows.map(row => row.text)).toContain("Spider couldn't play a notification sound.");
-  expect(byId(h.view.render(h.cx), 'card-intentional:owner:failed-sound')).toBeDefined(); await h.view.close();
+  const tree = h.view.render(h.cx);
+  expect(byId(tree, 'spider-problems')).toBeUndefined();
+  expect(byId(tree, 'card-intentional:owner:failed-sound')).toBeDefined(); await h.view.close();
 });
 
-it('shows a sound problem reported by the always-mounted Agents view', async () => {
+it('does not show a background sound problem reported by the sidebar', async () => {
   const h = panelHost({ hidden: true }); await h.ready; await h.drain();
   h.storage.set('spider.notifications.soundProblem', { at: Date.now(), message: 'Notification sound unavailable' });
   h.timers.find(timer => timer.ms === 2000)!.fn(h.cx);
   expect(h.view.errors.some((error: any) => error.source === 'Notification sound')).toBe(true);
-  expect(data.describePanelProblems(h.view.errors).rows.map(row => row.text)).toContain("Spider couldn't play a notification sound.");
-  expect(flatten(h.view.render(h.cx)).some(node => node.items?.includes("Spider couldn't play a notification sound."))).toBe(true);
+  expect(byId(h.view.render(h.cx), 'spider-problems')).toBeUndefined();
   h.timers.find(timer => timer.ms === 2000)!.fn(h.cx);
   expect(h.view.errors.filter((error: any) => error.source === 'Notification sound')).toHaveLength(1);
   await h.view.close();
@@ -412,7 +412,7 @@ it('0.1.16 opens a notification clicked during a feed reload', async () => {
 
 function patchedPanelSource(version = '0.1.16') {
   let main = readFileSync(resolve('packages/herdr/assets/mods/spider/main.js'), 'utf8');
-  for (const path of [version === '0.1.16' ? 'packages/herdr/assets/look/native-panel-0.1.16.json' : '', 'packages/herdr/assets/look/pane-panel-b.json']) {
+  for (const path of [version !== '0.1.13' ? 'packages/herdr/assets/look/native-panel-0.1.16.json' : '', 'packages/herdr/assets/look/pane-panel-b.json']) {
     if (path && existsSync(resolve(path))) main = applyModPatches({ 'main.js': main }, JSON.parse(readFileSync(resolve(path), 'utf8')), 'panel')['main.js'];
   }
   return main;
@@ -424,7 +424,25 @@ function patchedNavigation() {
   return new Function('filterTopLevelAgents', 'projectAgentChildren', 'FEED_DISCONNECT_MS', 'projectPanePresentations', `${navSource}; return projectNavigation;`)(children.filterTopLevelAgents, children.projectAgentChildren, FEED_DISCONNECT_MS, projectPanePresentations);
 }
 
-it.each(['0.1.13', '0.1.16'])('%s configured remote notifications retain service routing until the snapshot becomes stale', async version => {
+it('retries startup core discovery so a qualified local owner is usable during a pane service outage', async () => {
+  let coreReady = false;
+  const h = panelHost({ configured: true, panelSource: patchedPanelSource('0.1.18'),
+    hc: async () => coreReady ? { code: 0, stdout: '{"core":{"id":"core"}}' } : { code: 1, stdout: '' } });
+  h.state.feeds[0].owner.terminal.address = 'core/owner';
+  const row = () => byId(h.view.render(h.cx), 'need-intentional:owner:notice-1');
+  try {
+    await h.ready; await h.drain();
+    expect(h.view.paneService.state().unavailable).toBe(true);
+    expect(row()).toBeDefined();
+    expect(row().events.on_click).toBeUndefined();
+    coreReady = true;
+    h.timers.find(timer => timer.ms === 2000)!.fn(h.cx); await h.drain();
+    expect(h.view.paneService.state().unavailable).toBe(true);
+    expect(row().events.on_click).toBeTypeOf('function');
+  } finally { await h.view.close(); }
+});
+
+it.each(['0.1.13', '0.1.16', '0.1.18'])('%s restores remote actions on snapshot recovery without showing health warnings', async version => {
   const navigation = patchedNavigation();
   const clock = vi.spyOn(Date, 'now').mockReturnValue(100000);
   const requests: any[] = []; let snapshot: any = null;
@@ -437,27 +455,39 @@ it.each(['0.1.13', '0.1.16'])('%s configured remote notifications retain service
   h.herdr.hc = async (args: string[]) => ({ code: 0, stdout: JSON.stringify(args[0] === 'server' ? { core: { id: 'core' } } : { machines: [{ name: 'box-1.invalid', id: 'remote-core', state: 'connected' }] }) });
   try {
     await h.ready; await h.drain();
-    const startup = h.view.render(h.cx);
-    expect.soft(byId(startup, 'need-intentional:owner:notice-1')?.events.on_click).toBeUndefined();
-    expect.soft(flatten(startup).some(node => node.items?.includes('Pane service unavailable; run doctor'))).toBe(true);
+    const startup = h.view.render(h.cx), startupRow = byId(startup, 'need-intentional:owner:notice-1');
+    expect.soft(h.view.paneService.state().unavailable).toBe(true);
+    expect.soft(startupRow?.events.on_click).toBeUndefined();
+    expect.soft(startupRow?.styles.tooltip).toEqual(['Owner unavailable']);
+    expect.soft(byId(startup, 'spider-problems')).toBeUndefined();
     const target = { coreId: 'remote-core', terminalId: 'owner', address, createdMs: 42, identityLabels: {}, alias: 'box-1.invalid', machineId: 'm', kind: 'session', sessionId: 'owner', generation: 'g', homeEpoch: 1, runId: null, consoleId: null, name: 'owner', cwd: '/home/fixture' };
     snapshot = { version: 1, kind: 'snapshot', complete: true, omittedRows: 0, rows: [{ sessionId: 'owner', generation: 'g', owner: { terminal: { address } }, target, name: 'owner', status: 'working', machineKey: 'box-1.invalid', children: [], consoles: [], unavailableReason: null }], presentations: [] };
     clock.mockReturnValue(106000); h.timers.find(timer => timer.ms === 2000)!.fn(h.cx); await h.drain();
     const recovered = h.view.render(h.cx);
-    expect.soft(flatten(recovered).some(node => node.items?.includes('Pane service unavailable; run doctor'))).toBe(false);
+    expect.soft(h.view.paneService.state().unavailable).toBe(false);
+    expect.soft(byId(recovered, 'spider-problems')).toBeUndefined();
     let row = byId(recovered, 'need-intentional:owner:notice-1');
     expect.soft(row?.events.on_click).toBeDefined(); row?.events.on_click?.({}, h.cx); await h.drain();
     expect.soft(requests).toContainEqual(expect.objectContaining({ op: 'open-existing', sessionId: 'owner', generation: 'g' }));
     expect.soft(h.calls.filter(call => call[0] === 'exec' && call[2].includes('--request'))).toEqual([]);
-    requests.length = 0; snapshot = null;
+    requests.length = 0; const healthySnapshot = snapshot; snapshot = null;
     clock.mockReturnValue(112000); h.state.feeds[0].updatedAt = Date.now(); h.timers.find(timer => timer.ms === 2000)!.fn(h.cx); await h.drain();
     row = byId(h.view.render(h.cx), 'need-intentional:owner:notice-1');
     expect.soft(row?.events.on_click).toBeDefined(); row?.events.on_click?.({}, h.cx); await h.drain();
     expect.soft(requests).toContainEqual(expect.objectContaining({ op: 'open-existing', sessionId: 'owner' }));
     expect.soft(h.calls.filter(call => call[0] === 'exec' && call[2].includes('--request'))).toEqual([]);
     clock.mockReturnValue(127001); h.state.feeds[0].updatedAt = Date.now(); h.timers.find(timer => timer.ms === 2000)!.fn(h.cx); await h.drain();
-    expect.soft(byId(h.view.render(h.cx), 'need-intentional:owner:notice-1')?.events.on_click).toBeUndefined();
+    const stale = h.view.render(h.cx);
+    expect.soft(h.view.paneService.state().unavailable).toBe(true);
+    expect.soft(byId(stale, 'need-intentional:owner:notice-1')?.events.on_click).toBeUndefined();
+    expect.soft(byId(stale, 'spider-problems')).toBeUndefined();
     expect.soft(h.calls.filter(call => call[0] === 'exec' && call[2].includes('--request'))).toEqual([]);
+    snapshot = healthySnapshot;
+    clock.mockReturnValue(137001); h.state.feeds[0].updatedAt = Date.now(); h.timers.find(timer => timer.ms === 2000)!.fn(h.cx); await h.drain();
+    const restored = h.view.render(h.cx);
+    expect.soft(h.view.paneService.state().unavailable).toBe(false);
+    expect.soft(byId(restored, 'need-intentional:owner:notice-1')?.events.on_click).toBeTypeOf('function');
+    expect.soft(byId(restored, 'spider-problems')).toBeUndefined();
   } finally { clock.mockRestore(); await h.view.close(); }
 });
 

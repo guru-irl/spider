@@ -1,5 +1,5 @@
 import { truncateToWidth, visibleWidth, type Color, type Component, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
-import { icon, REPLY_FRAME, type IconStyle } from "../icons.js";
+import { BAND_GLYPHS, icon, REPLY_FRAME, type IconStyle } from "../icons.js";
 import { DEFAULT_INTRO_STYLE, type IntroStyle } from "../intro-style.js";
 import { COUNTERWEIGHT, hangingHinge, HINGE_RIG_HEIGHT, type ColorCells } from "./hinge.js";
 import { SPIN, WEAVE, type IntroArt } from "./intro-web.js";
@@ -115,7 +115,7 @@ function renderBody(width: number, theme: IntroTheme, facts: StartupFacts, art: 
 }
 
 function renderResources(width: number, theme: IntroTheme, resources: StartupResourceCounts, iconStyle: IconStyle | undefined): string[] {
-  const inner = width - 2;
+  const inner = width;
   const { context, skills, extensions, prompts, promptTokens } = resources;
   const counts = [knownCount(context), String(skills), `≥${extensions}`, String(prompts), promptTokens === undefined ? "—" : `~${compactCount(promptTokens)}`];
   const labels = ["Context", "Skills", "Extensions", "Prompts", "System prompt"];
@@ -136,11 +136,9 @@ function renderResources(width: number, theme: IntroTheme, resources: StartupRes
   const actionWidth = visibleWidth(action);
   const summary = theme.bold(title) + (visibleCounts ? " ".repeat(pad) + fg("muted", visibleCounts) : "");
   const row = " ".repeat(pad) + fit(summary, Math.max(0, inner - pad - endPad - actionWidth - 1)) + " " + fg("accent", theme.bold(action)) + " ".repeat(endPad);
-  const { topLeft, topRight, bottomLeft, bottomRight, top, left, right } = REPLY_FRAME;
-  const border = (text: string) => fg("borderMuted", text);
-  return [border(topLeft + top.repeat(inner) + topRight),
-    border(left) + theme.style(truncateToWidth(row, inner, "", true), { bg: theme.colors.customMessageBg }) + border(right),
-    border(bottomLeft + top.repeat(inner) + bottomRight)];
+  const bg = theme.colors.customMessageBg;
+  const edge = (glyph: string) => theme.style(glyph.repeat(width), { fg: bg });
+  return [edge(BAND_GLYPHS.top), theme.style(truncateToWidth(row, inner, "", true), { bg }), edge(BAND_GLYPHS.bottom)];
 }
 
 export class StartupHeader implements Component {
@@ -185,8 +183,8 @@ export class StartupHeader implements Component {
     const lines = renderBody(width, this.theme, this.facts, this.art, this.pose);
     this.hit = undefined;
     if (width >= 12) {
-      if (!this.disposed) this.hit = { top: lines.length, width: width - 2 };
-      lines.push(...renderResources(width - 2, this.theme, resources, this.facts.iconStyle).map(line => " " + line));
+      if (!this.disposed) this.hit = { top: lines.length, width };
+      lines.push(...renderResources(width, this.theme, resources, this.facts.iconStyle));
     }
     this.cache = { width, resources, lines };
     return lines;
@@ -194,7 +192,7 @@ export class StartupHeader implements Component {
 
   handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
     const hit = this.hit;
-    if (hit && event.type === "click" && event.button === "left" && event.x >= 1 && event.x <= hit.width
+    if (hit && event.type === "click" && event.button === "left" && event.x >= 0 && event.x < hit.width
       && event.y >= hit.top && event.y < hit.top + 3) {
       this.options.openResources();
       return { handled: true };

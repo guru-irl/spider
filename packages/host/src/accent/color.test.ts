@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { SessionManager, Theme, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, type ExtensionUIContext, type KeybindingsManager as PiKeybindingsManager, type SessionStartEvent } from "@earendil-works/pi-coding-agent";
 import { colorToHex, Container, KeybindingsManager, stripTerminalSequences, TUI_KEYBINDINGS, TuiAltScreen, truncateToWidth, visibleWidth, type Terminal } from "@earendil-works/pi-tui";
@@ -237,12 +237,16 @@ it("keeps two sessions independent across reload, restart, and reset", async () 
   const resumed = session(undefined, { manager: SessionManager.open(manager.getSessionFile()!) });
   await resumed.start("startup");
   expect(resumed.color()).toBe("#50fa7b");
+  await reader.command("pink");
   await resumed.command("reset");
   expect(resumed.color()).toBe("#82aaff");
   await resumed.start("reload");
   expect(resumed.color()).toBe("#82aaff");
+  const resetResume = session(undefined, { manager: SessionManager.open(manager.getSessionFile()!) });
+  await resetResume.start("startup");
+  expect(resetResume.color()).toBe("#82aaff");
   await reader.start("reload");
-  expect(reader.color()).toBe("#82aaff");
+  expect(reader.color()).toBe("#ff79c6");
   expect(readFileSync(file(), "utf8")).toBe(config);
 });
 
@@ -255,11 +259,14 @@ it("inherits the accent from the forked branch, not abandoned entries", async ()
   const greenLeaf = manager.getLeafId()!;
   await original.command("pink");
   manager.branch(greenLeaf);
+  const branched = session(undefined, { manager });
+  await branched.start("resume");
+  expect(branched.color()).toBe("#50fa7b");
   const fork = SessionManager.open(manager.createBranchedSession(greenLeaf)!);
   const forked = session(undefined, { manager: fork });
   await forked.start("fork");
   expect(forked.color()).toBe("#50fa7b");
-  const newSession = session();
+  const newSession = session(original.theme());
   await newSession.start("new");
   expect(newSession.color()).toBe("#82aaff");
 });
@@ -276,6 +283,26 @@ it("uses a hand-set global default for new and reset sessions without changing i
   await s.start("reload");
   expect(s.color()).toBe("#ff79c6");
   expect(readFileSync(file(), "utf8")).toBe(config);
+  writeFileSync(file(), '{"ui.icons":"nerd","ui.accent":"cyan"}');
+  await s.start("reload");
+  expect(s.color()).toBe("#8be9fd");
+  await s.command("blue");
+  await s.start("reload");
+  expect(s.color()).toBe("#82aaff");
+});
+
+it("retains an empty session's accent on reload until Pi persists its first message", async () => {
+  const dir = join(paths.globalRoot, "sessions");
+  const manager = SessionManager.create(paths.globalRoot, dir);
+  const s = session(undefined, { manager });
+  await s.command("green");
+  expect(existsSync(manager.getSessionFile()!)).toBe(false);
+  await s.start("reload");
+  expect(s.color()).toBe("#50fa7b");
+  manager.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
+  const resumed = session(undefined, { manager: SessionManager.open(manager.getSessionFile()!) });
+  await resumed.start("startup");
+  expect(resumed.color()).toBe("#50fa7b");
 });
 
 it("keeps the neutral row fill and derives a darker rail from the live accent", async () => {

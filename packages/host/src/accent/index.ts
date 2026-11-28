@@ -3,7 +3,7 @@ import { colorToHex } from "@earendil-works/pi-tui";
 import { join } from "node:path";
 import { paths } from "@spider/db-core";
 import { safeError } from "@spider/organism";
-import { controlConfig, readLayer } from "../control.js";
+import { readLayer } from "../control.js";
 import { ACCENT_KEY, ACCENTS, SPIDER_BLUE, storedAccent, type Accent } from "./palette.js";
 import { accentPicker } from "./picker.js";
 import { accentThemeMatches, copyAccentTheme } from "./theme.js";
@@ -15,18 +15,24 @@ function setTheme(ui: ExtensionUIContext, theme: Theme): boolean {
 }
 
 const RESTORE_WIDGET = "spider.accent.restore";
+const ACCENT_ENTRY = "spider.accent";
+
+function defaultAccent(): Accent {
+  const { config } = readLayer(join(paths.globalRoot, "config.json"));
+  return storedAccent(config[ACCENT_KEY]) ?? SPIDER_BLUE;
+}
 
 function applyAccent(ui: ExtensionUIContext, accent: Accent): void {
   if (!accentThemeMatches(ui.theme, accent)) setTheme(ui, copyAccentTheme(ui.theme, accent));
 }
 
-export function registerAccentPicker(pi: Pick<ExtensionAPI, "on" | "registerCommand">): void {
+export function registerAccentPicker(pi: Pick<ExtensionAPI, "on" | "registerCommand" | "appendEntry">): void {
   let cancelRestore: (() => void) | undefined;
   pi.on("session_start", (event, ctx) => {
     if (ctx.mode !== "tui" || !ctx.hasUI) return;
-    const { config } = readLayer(join(paths.globalRoot, "config.json"));
-    const accent = storedAccent(config[ACCENT_KEY]);
-    if (!accent) return;
+    const entry = ctx.sessionManager.getBranch().findLast(item => item.type === "custom" && item.customType === ACCENT_ENTRY);
+    const data = entry?.type === "custom" ? entry.data as { accent?: unknown } | undefined : undefined;
+    const accent = storedAccent(data?.accent) ?? defaultAccent();
     const { ui } = ctx;
     applyAccent(ui, accent);
     if (event.reason === "startup") return;
@@ -55,10 +61,10 @@ export function registerAccentPicker(pi: Pick<ExtensionAPI, "on" | "registerComm
   });
 
   pi.registerCommand("color", {
-    description: "Preview or save a Dracula accent; /color reset restores Spider blue",
+    description: "Set this session's accent; reset uses the hand-set global ui.accent default or Spider blue",
     getArgumentCompletions(prefix) {
       const choices = [...ACCENTS.map(accent => ({ value: accent.id, label: accent.label, description: accent.hex })),
-        { value: "reset", label: "Reset", description: "Restore Spider blue" }];
+        { value: "reset", label: "Reset", description: "Restore the default accent" }];
       return choices.filter(choice => choice.value.startsWith(prefix.toLowerCase()));
     },
     async handler(args, ctx) {
@@ -67,7 +73,7 @@ export function registerAccentPicker(pi: Pick<ExtensionAPI, "on" | "registerComm
         return;
       }
       const input = args.trim().toLowerCase().replace(/\s+/gu, "-");
-      const requested = input === "reset" || input === "blue" ? SPIDER_BLUE : storedAccent(input);
+      const requested = input === "reset" ? defaultAccent() : input === "blue" ? SPIDER_BLUE : storedAccent(input);
       const { ui } = ctx;
       if (input && !requested) {
         ui.notify("Unknown accent color. Use /color to see the palette.", "warning");
@@ -97,8 +103,7 @@ export function registerAccentPicker(pi: Pick<ExtensionAPI, "on" | "registerComm
           blocked: { kind: "question", message: "Choose an accent color" },
         });
         if (!selected || (selected !== previewed && !preview(selected))) return;
-        if (input === "reset") controlConfig("unset", ctx.cwd, ACCENT_KEY, undefined, "global");
-        else controlConfig("set", ctx.cwd, ACCENT_KEY, selected.id, "global");
+        pi.appendEntry(ACCENT_ENTRY, { accent: input === "reset" ? null : selected.id });
         saved = true;
       } catch (error) {
         ui.notify(`Could not save accent: ${safeError(error)}`, "error");

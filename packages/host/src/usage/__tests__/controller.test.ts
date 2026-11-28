@@ -77,13 +77,13 @@ it("config reload hot-applies footer/poll and ignores manual local overrides", a
   expect(footer).toHaveBeenLastCalledWith(undefined); expect(workers.instances[0].commands).toContainEqual({ type: "configure", poll: false });
   expect((await registration.doctor()).lines.join("\n")).toMatch(/footer=disabled poll=disabled/);
 });
-it("leaves usage and the footer alone when another terminal saves an accent", async () => {
+it("leaves usage and the footer alone when the global accent default changes", async () => {
   registration = registerUsage(pi, "file:///fixture/extension.js"); await emit("session_start"); await vi.advanceTimersByTimeAsync(1);
   const worker = workers.instances[0];
   const before = [...worker.commands];
   const history = vi.spyOn(ctx.sessionManager, "getEntries");
 
-  // Deliver the notification for the same global write made by /color.
+  // Deliver the notification for a global config edit.
   controlConfig("set", root, "ui.accent", "pink", "global");
   watcher.callback!();
   expect(worker.commands).toEqual(before);

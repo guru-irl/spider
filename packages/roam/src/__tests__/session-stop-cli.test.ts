@@ -163,9 +163,11 @@ it("status reads cached proof and its age with the hub socket closed", async () 
 });
 
 it.each([
-  { kind: "relocate-stop-proof", suffix: "not-a-key", recordSession: null },
-  { kind: "relocate-stop-mode", suffix: `[${JSON.stringify(id)},`, recordSession: id },
-] as const)("reports unreadable $kind and safe guidance in status", async ({ kind, suffix, recordSession }) => {
+  { kind: "relocate-stop-proof", suffix: "not-a-key", recordSession: null, wording: "repair" },
+  { kind: "relocate-stop-proof", suffix: `[${JSON.stringify(id)},`, recordSession: id, wording: "proof" },
+  { kind: "relocate-stop-mode", suffix: `[${JSON.stringify(id)},`, recordSession: id, wording: "mode" },
+  { kind: "relocate-managed", suffix: `[${JSON.stringify(id)},`, recordSession: id, wording: "repair" },
+] as const)("reports unreadable $kind with $wording guidance in status", async ({ kind, suffix, recordSession, wording }) => {
   const root = mkdtempSync(join(resolve(".spider/scratch"), "s12-")); roots.push(root);
   vi.stubEnv("HOME", root); vi.stubEnv("SPIDER_GLOBAL_ROOT", root);
   writeEnabledConfig(root);
@@ -175,7 +177,6 @@ it.each([
     const home: StoppedHome = { sessionId: id as SessionId, machineId: box, epoch: 8, state: "stopped", destination: null, moveId: null, updatedAt: 8 };
     db.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at,state,destination) VALUES (?,?,8,NULL,8,'stopped',NULL)").run(id, box);
     db.prepare("INSERT INTO roam_cursors(peer_machine,peer_stream,last_seq) VALUES ('',?,0)").run(`spider-local:${kind}:${suffix}`);
-    const unused = () => { throw new Error("unexpected effect"); };
     const config = { enabled: true, role: "box" as const, machineId: box, hubMachineId: HUB_ID, peers: [], discoveryRoots: [], coreUnit: "fixture", syncMs: 120000, limits: DEFAULT_LIMITS, intercom: disabledIntercom() };
     const options = { root, globalDb: db, config, limits: DEFAULT_LIMITS,
       homes: createHomeStore({ db, hubMachineId: HUB_ID, localMachineId: box }),
@@ -183,24 +184,30 @@ it.each([
     } as unknown as RelocateAdapterOptions;
     const local = createLocalStop(options, { bootId: async () => "boot" } as LocalIO, async (_id, fn) => fn());
     const observation = await local.observeStopped(home);
-    expect(observation.evidence.kind).toBe("pending");
     const decoded = decodeStopObservation(JSON.parse(JSON.stringify(observation)), box, home);
+    expect(decoded.evidence).toMatchObject({ kind: "pending", blockers: [{ kind: "record", record: kind, sessionId: recordSession }] });
     writeLocal(db, "session-transition", id, { operationId: "stop-m1", expected: home, committed: home, action: "stop", mode: "graceful", displaced: [], contactReason: null, observations: [decoded] });
     const out: string[] = [], io = { out: (s: string) => out.push(s), err: (s: string) => out.push(s) };
     expect(await main(["roam", "status", "--json"], io)).toBe(0);
     const status = JSON.parse(out.join("")).sessions.find((row: { sessionId: string }) => row.sessionId === id);
     expect(status.status).toBe("stop-pending");
     expect(status.reason).toContain(kind); expect(status.reason).toContain(box);
-    if (recordSession) expect(status.reason).toContain(recordSession); else expect(status.reason).toMatch(/unknown|unattributable/i);
+    if (recordSession) expect(status.reason).toContain(recordSession); else expect(status.reason).toContain("unattributable");
     expect(status.reason).toMatch(/enforcement continues/i);
-    expect(status.reason).toMatch(/pending until.*read/i);
-    expect(status.reason).toContain(`spider roam doctor ${box}`);
-    expect(status.reason).toContain(`spider roam stop ${id}`);
+    if (wording === "repair") {
+      expect(status.reason).toContain("No command clears this record yet.");
+      expect(status.reason).toContain(`Stop stays pending on ${box} until it is repaired.`);
+      expect(status.reason).toContain(`spider roam doctor ${box}`);
+      expect(status.reason).not.toContain(`spider roam stop ${id}`);
+    } else {
+      expect(status.reason).toMatch(/next Stop check rewrites/i);
+      expect(status.reason).toContain(`spider roam stop ${id}`);
+      if (wording === "proof") expect(status.reason).toMatch(/if it captures fresh owner evidence/i);
+    }
     expect(status.reason).not.toMatch(/delete|remove|overwrite/i);
     out.length = 0;
     expect(await main(["roam", "status"], io)).toBe(0);
     expect(out.join("")).toContain(status.reason);
-    void unused;
   } finally { db.close(); }
 });
 

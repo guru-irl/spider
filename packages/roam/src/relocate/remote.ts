@@ -7,7 +7,7 @@ import { createStorePort } from "../stores";
 import { resolveParticipantPi } from "../launcher";
 import { createLocalRuntime, inspectLocalSource, inspectLocalDestination, seedLocalPlacement, requestLocalStop, SessionSeedBusy, seedBusyRefusal } from "./local";
 import { decodeManagedHome, sameManagedHome } from "./home";
-import type { StopBlocker, StopMode, StopObservation } from "./session-stop-types";
+import { decodeStopBlocker, type StopMode, type StopObservation } from "./session-stop-types";
 import { beginLocalMove, captureLocalSession, installLocalSession, stagingRoot } from "./transfer";
 import { json, parseCaptured, parseHome, parsePlan, parsePlacement } from "./journal";
 import type { Operation, Outcome, Peer, Transport } from "../contracts";
@@ -68,18 +68,7 @@ export function decodeStopObservation(value: unknown, machineId: MachineId, expe
   if (e.kind === "pending") {
     exactFields(e, "kind", "reason", "blockers");
     if (!Array.isArray(e.blockers)) throw new Error("Invalid v0 Stop blockers");
-    const blockers = e.blockers.map((value: unknown): StopBlocker => {
-      const blocker = object(value);
-      if (blocker.kind === "check") {
-        exactFields(blocker, "kind", "reason");
-        return { kind: "check", reason: stopText(blocker.reason) };
-      }
-      if (blocker.kind === "job" && typeof blocker.cancelFromOwner === "boolean") {
-        exactFields(blocker, "kind", "id", "cancelFromOwner");
-        return { kind: "job", id: stopText(blocker.id), cancelFromOwner: blocker.cancelFromOwner };
-      }
-      throw new Error("Invalid v0 Stop blocker");
-    });
+    const blockers = e.blockers.map(decodeStopBlocker);
     return { ...fields, evidence: { kind: "pending", reason: stopText(e.reason), blockers } };
   }
   if (!sameManagedHome(home, expected) || bootId === null || observedAt === null) throw new Error("Unbound v0 Stop evidence");

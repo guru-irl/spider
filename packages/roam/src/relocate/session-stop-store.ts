@@ -4,7 +4,7 @@ import { validUnicode } from "@spider/db-core/roam/hlc";
 import { localEntries, readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import type { MachineId } from "@spider/db-core/roam/types";
 import { decodeManagedHome, readManagedHome, sameManagedHome } from "./home";
-import type { OperationBinding, SessionStatus, SessionStopStore, SessionTransition, StopBlocker, StopMode, StopObservation } from "./session-stop-types";
+import { decodeStopBlocker, type OperationBinding, type SessionStatus, type SessionStopStore, type SessionTransition, type StopBlocker, type StopMode, type StopObservation } from "./session-stop-types";
 import type { RelocateHome, SessionId, StoppedHome } from "./types";
 
 const TRANSITION = "session-transition";
@@ -40,13 +40,6 @@ function mode(value: unknown): StopMode {
   if (value !== "graceful" && value !== "hard") invalid();
   return value;
 }
-function parseBlocker(value: unknown): StopBlocker {
-  const b = object(value);
-  if (b.kind === "check") return { kind: b.kind, reason: text(b.reason) };
-  if (b.kind === "job" && typeof b.cancelFromOwner === "boolean")
-    return { kind: b.kind, id: text(b.id), cancelFromOwner: b.cancelFromOwner };
-  return invalid();
-}
 function parseObservation(value: unknown, sessionId: SessionId): StopObservation {
   const o = object(value);
   const home = o.home === null ? null : decodeManagedHome(object(o.home));
@@ -56,7 +49,7 @@ function parseObservation(value: unknown, sessionId: SessionId): StopObservation
   const e = object(o.evidence);
   switch (e.kind) {
     case "checking": return { ...fields, evidence: { kind: e.kind } };
-    case "pending": return { ...fields, evidence: { kind: e.kind, reason: text(e.reason), blockers: array(e.blockers).map(parseBlocker) } };
+    case "pending": return { ...fields, evidence: { kind: e.kind, reason: text(e.reason), blockers: array(e.blockers).map(decodeStopBlocker) } };
     case "confirmed": {
       const p = e.owner === null ? null : object(e.owner);
       const owner = p && { pid: integer(p.pid, 1), startIdentity: text(p.startIdentity), bootId: text(p.bootId) };
@@ -183,9 +176,9 @@ export function readCachedSessionStatus(db: Db, sessionId: SessionId, now: numbe
   return db.raw.transaction(() => {
     const home = readManagedHome(db, sessionId);
     const record = createSessionStopStore(db).current(sessionId);
-    const placement = readLocal<unknown>(db, "relocate-managed", sessionId);
     const status = projectSessionStatus(home, record, sessionId, now);
     if (!home) {
+      const placement = readLocal<unknown>(db, "relocate-managed", sessionId);
       // The shared home decoder recognizes legacy rows by state alone. Check
       // their remaining fields before using one as evidence of non-management.
       const row = db.prepare("SELECT machine_id, epoch, move_id, updated_at FROM session_homes WHERE session_id=?").get(sessionId) as Record<string, unknown> | undefined;
@@ -203,19 +196,19 @@ export function readCachedSessionStatus(db: Db, sessionId: SessionId, now: numbe
   })();
 }
 
-function describeBlocker(blocker: StopBlocker, sessionId: SessionId, machineId: MachineId): string {
-  if (blocker.kind === "check") {
-    const prefix = "unreadable-stop-record:";
-    if (blocker.reason.startsWith(prefix)) try {
-      const record = JSON.parse(blocker.reason.slice(prefix.length)) as Record<string, unknown>;
-      if (["relocate-stop-proof", "relocate-stop-mode", "relocate-managed"].includes(String(record.kind)) &&
-          (record.sessionId === null || typeof record.sessionId === "string" && !!record.sessionId.trim() && record.sessionId.length <= 1024 && !/[\u0000-\u001f\u007f]/.test(record.sessionId))) {
-        const name = record.sessionId === null ? "an unknown session" : `session ${JSON.stringify(record.sessionId)}`;
-        const target = /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(sessionId) ? sessionId : "<session>";
-        return `Unreadable ${record.kind} record for ${name} on ${machineId}. The session's home stays stopped; enforcement continues. Stop stays pending until the record can be read. Run spider roam doctor ${machineId}; once it reads, rerun spider roam stop ${target}.`;
-      }
-    } catch { /* Do not expose malformed peer data. */ }
-    return "Exit checks could not verify absence.";
+function describeBlocker(blocker: StopBlocker, machineId: MachineId): string {
+  if (blocker.kind === "check") return "Exit checks could not verify absence.";
+  if (blocker.kind === "record") {
+    const who = blocker.sessionId === null ? "unattributable" : `session ${JSON.stringify(blocker.sessionId)}`;
+    const context = `Unreadable ${blocker.record} record (${who}) on ${machineId}. The session's home stays stopped; enforcement continues.`;
+    const doctor = `Run spider roam doctor ${machineId} to see the record.`;
+    if (blocker.sessionId === null || blocker.record === "relocate-managed")
+      return `${context} No command clears this record yet. Stop stays pending on ${machineId} until it is repaired. ${doctor}`;
+    const target = /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(blocker.sessionId) ? blocker.sessionId : "<session>";
+    const retry = `Rerun spider roam stop ${target}.`;
+    if (blocker.record === "relocate-stop-mode")
+      return `${context} The next Stop check rewrites this record when you rerun Stop. ${retry}`;
+    return `${context} ${retry} The next Stop check rewrites this record only if it captures fresh owner evidence. Until then, Stop stays pending on ${machineId}. ${doctor}`;
   }
   const job = `Job ${JSON.stringify(blocker.id)} is still running or unverified.`;
   return blocker.cancelFromOwner ? `${job} Run \`spider kill id:${JSON.stringify(blocker.id)}\` from the owning session.` : job;
@@ -264,7 +257,7 @@ export function projectSessionStatus(home: RelocateHome | null, record: SessionT
     const evidence = exact(machine)?.evidence;
     if (evidence?.kind !== "pending") continue;
     if (!evidence.blockers.length) reasons.add("Exit checks could not verify absence.");
-    for (const blocker of evidence.blockers) reasons.add(describeBlocker(blocker, id, machine));
+    for (const blocker of evidence.blockers) reasons.add(describeBlocker(blocker, machine));
   }
   if (matching.contactReason !== null) reasons.add(matching.contactReason);
   if (observation && !local) reasons.add(observation.home === null ? "The stopped replica is missing." : "The replica does not match the stopped home.");

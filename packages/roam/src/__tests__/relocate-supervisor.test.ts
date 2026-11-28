@@ -83,7 +83,7 @@ describe("v0 home supervisor", () => {
     const home = { ...running(2), state: "stopped" as const };
     f.setEntries([{ sessionId: id, home, placement }]);
     vi.mocked(f.ports.stopStopped).mockResolvedValueOnce({ sessionId: id, machineId: local, home, bootId: "boot",
-      observedAt: 1, evidence: { kind: "pending", owner: null, reason: "Waiting for exit.", blockers: [] } });
+      observedAt: 1, evidence: { kind: "pending", reason: "Waiting for exit.", blockers: [] } });
     await createHomeSupervisor(f.ports, () => {}).tick();
     expect(f.ports.report).toHaveBeenCalledExactlyOnceWith(id, {
       code: "stop-pending", message: "Waiting for exit.", nextStep: "Check the Stop status on the Mac before starting this session.",
@@ -97,7 +97,7 @@ describe("v0 home supervisor", () => {
     if (kind === "stopped") {
       f.setEntries([{ sessionId: id, home, placement }]);
       vi.mocked(f.ports.stopStopped).mockResolvedValueOnce({ sessionId: id, machineId: local, home, bootId: "boot",
-        observedAt: 1, evidence: { kind: "pending", owner: null, reason: "Waiting for exit.", blockers: [] } });
+        observedAt: 1, evidence: { kind: "pending", reason: "Waiting for exit.", blockers: [] } });
     } else {
       f.setEntries([{ sessionId: id, home: { ...running(2), machineId: foreign }, placement }]);
       vi.mocked(f.ports.stop).mockRejectedValueOnce(new Error("check failed"));

@@ -13,7 +13,7 @@ import { openRoamPathReadOnly, openRoamStoreReadOnly } from "@spider/db-core/roa
 import { inspectSession } from "../session-file";
 import { seedSession, enableMemoryCapture } from "@spider/db-core/roam/seed";
 import { createStorePort } from "../stores";
-import { parsePlacement, object, text, readInstalledPlacement } from "./journal";
+import { parsePlacement, object, text, readInstalledPlacement, errorDiagnostic, type Diagnostic } from "./journal";
 import { homedir } from "node:os";
 import { setImmediate as yieldTurn, setTimeout as delay } from "node:timers/promises";
 import { inspectIdLock, claimIdLock, bootIdChanged, localBootId, type IdLockObservation } from "@spider/herdr/sessions/id-lock";
@@ -30,6 +30,7 @@ import { createLocalExactHc, resolveParticipantPi } from "../launcher";
 import { decodeManagedHome, readManagedHome, sameManagedHome } from "./home";
 import { createLocalStop, queueStopMode } from "./local-stop";
 import type { StopMode, StopObservation } from "./session-stop-types";
+import { relocateStopCheckFailed } from "../journal";
 import { requestSessionControl } from "../session-socket";
 import type { MovingHome, RelocateAdapterOptions, RelocateHome, RunningHome, SessionId, SessionOwner, SessionPlacement, SessionMachinePorts, StoppedHome, SupervisorEntry, V0Result, RelocatePlan } from "./types";
 import { refusal } from "./remote";
@@ -48,6 +49,10 @@ function finishedTerminal(terminal: string, row: Record<string,unknown>): LocalT
   // finished row cannot identify a live owner, even if it still has a PID.
   return {terminal,state:"finished",pid:null};
 }
+type ShutdownResult = { delivered: boolean; code?: number; reason?: string; transport?: Diagnostic };
+type StopTrace = { shutdown?: ShutdownResult; fallback?: "delivered" | "ESRCH" | { code: Diagnostic["code"] } };
+type StopCheckDiagnostic = Diagnostic & StopTrace & { substep: string; at: number; pid: number | null; startIdentity: string | null };
+
 export interface LocalIO {
   inspect(sessionId: string): Promise<IdLockObservation | null>;
   probe(pid: number, readStartedAt?: boolean): Promise<{kind:"absent"}|{kind:"unknown"}|{kind:"live";startIdentity:string;pi:boolean;startedAt?:number}>;
@@ -56,7 +61,7 @@ export interface LocalIO {
   groupBlockers(groups: readonly number[]): Promise<readonly string[]>;
   writerBlockers(sessionId: SessionId, placement?: SessionPlacement, requireCheckout?: boolean): Promise<readonly string[]>;
   signal(pid: number, signal: "SIGTERM" | "SIGKILL"): Promise<void>;
-  shutdown(operation: Operation, timeoutMs?: number): Promise<boolean>;
+  shutdown(operation: Operation, timeoutMs?: number): Promise<ShutdownResult>;
   bootId?(): Promise<string>;
   fileLease?(file: string): Promise<{ pid: number; startIdentity: string; bootId?: string } | null>;
   pause(ms: number): Promise<void>;
@@ -156,7 +161,12 @@ export function createLocalIO(options: RelocateAdapterOptions): LocalIO {
       await held.release();
     },
     async signal(pid, signal) { process.kill(pid,signal); },
-    async shutdown(operation, timeoutMs = options.limits.controlMs) { try { return (await requestSessionControl(join(options.root,"roam","s"),operation,{timeoutMs})).code === 0; } catch { return false; } },
+    async shutdown(operation, timeoutMs = options.limits.controlMs) {
+      try {
+        const { code, reason } = await requestSessionControl(join(options.root,"roam","s"), operation, { timeoutMs });
+        return { delivered: code === 0, code, reason: errorDiagnostic(new Error(reason)).message };
+      } catch (error) { return { delivered: false, transport: errorDiagnostic(error) }; }
+    },
     pause:ms=>delay(ms),
     async terminals(id,admittedPid,includeLaunch,stop) {
       const timeoutMs = stop?.timeoutMs ?? options.limits.controlMs;
@@ -244,7 +254,7 @@ function busy<T>(blockers: readonly string[], retry: StopRetryCommand = "relocat
   return refusal("session-busy",`Local processes or jobs are still present: ${shown.join(", ")}${more}.${note}`,`Close these, then rerun ${retry}.`);
 }
 function unverifiedStop(retry: StopRetryCommand = "relocate"): V0Result<void> {
-  return refusal("stop-timeout","The local session or its jobs could not be checked safely.",`Close the local pi session and its jobs, then rerun ${retry}.`);
+  return refusal("stop-check-failed","The local session or its jobs could not be checked safely.",`Close the local pi session and its jobs, then rerun ${retry}.`);
 }
 
 /** The home store has already reserved this session's Mac ID. Only observe the checkout, never signal its writers. */
@@ -258,25 +268,36 @@ const terminalName = (t: LocalTerminal): string => t.pid === null ? `terminal ${
 
 /** A free lock alone cannot clear an ordinary pi or a detached Spider job. */
 export async function stopLocalSession(sessionId: SessionId, moving: MovingHome | null, io: LocalIO, clock: Clock, timeoutMs: number,
-  beforeSignal?: () => Promise<V0Result<void> | undefined>): Promise<V0Result<void>> {
+  beforeSignal?: () => Promise<V0Result<void> | undefined>, onFailure?: (diagnostic: StopCheckDiagnostic) => void): Promise<V0Result<void>> {
+  let substep = "inspect-lock";
+  let target: { pid: number; startIdentity: string | null } | null = null;
+  const trace: StopTrace = {};
   try {
     const deadline = clock.now() + timeoutMs;
     let observed = await io.inspect(sessionId);
+    target = observed?.identity ?? null;
+    substep = "probe-owner";
     if (observed && (await io.probe(observed.identity.pid)).kind === "absent") {
+      substep = "claim-stale";
       await io.claimFree(sessionId);
+      substep = "inspect-lock";
       observed = await io.inspect(sessionId);
+      target = observed?.identity ?? null;
     }
     const lockPid = observed?.identity.pid;
     // Ordinary pi holds the admission lock without managed launch labels.
     // Labels are still required before admission, when a lock cannot prove ownership.
     const admitted = observed?.pendingOperationId === null;
     const liveTerminals = async () => (await io.terminals(sessionId,admitted ? lockPid : undefined)).filter(t=>t.state === "live");
+    substep = "list-terminals";
     const live = await liveTerminals();
     const terminal = lockPid !== undefined
       ? live.find(t=>t.pid === lockPid && (admitted || t.owned))
       : live.length === 1 && live[0].owned ? live[0] : undefined;
     if (observed && !terminal) return busy([`PID ${observed.identity.pid} (pi)`]);
     const pid = terminal?.pid ?? null;
+    substep = "probe-owner";
+    if (pid !== null && target?.pid !== pid) target = { pid, startIdentity: null };
     const p = pid === null ? null : await io.probe(pid);
     if (terminal && pid !== null && p && p.kind !== "absent") {
       const address = terminal.terminal;
@@ -295,17 +316,24 @@ export async function stopLocalSession(sessionId: SessionId, moving: MovingHome 
         const state = await io.probe(root.pid);
         return state.kind === "live" && state.pi && state.startIdentity === root.startIdentity;
       }
+      target = root;
+      substep = "read-tree";
       const {descendants:children,groups} = await io.tree(pid);
+      substep = "recheck-owner";
       if (!await stillOwned()) return busy([processName(root)]);
       // Preflight every descendant before signalling any. Recheck each target
       // because an earlier signal can end a relative or its PID can be reused.
       const liveChildren: Array<SessionProcessTree["descendants"][number]> = [];
+      substep = "preflight-children";
       for (const child of children) {
+        target = child;
         const member = await io.probe(child.pid);
         if (member.kind === "unknown") return busy([processName(child)]);
         if (member.kind === "live" && member.startIdentity === child.startIdentity) liveChildren.push(child);
       }
+      substep = "signal-children";
       for (const child of liveChildren) {
+        target = child;
         const member = await io.probe(child.pid);
         if (member.kind === "unknown") return busy([processName(child)]);
         if (member.kind !== "live" || member.startIdentity !== child.startIdentity) continue;
@@ -313,21 +341,38 @@ export async function stopLocalSession(sessionId: SessionId, moving: MovingHome 
         try { await io.signal(child.pid,"SIGTERM"); }
         catch (error) { if ((error as NodeJS.ErrnoException | null)?.code !== "ESRCH") throw error; }
       }
-      const shutdown = observed && moving && await io.shutdown({id:`${moving.moveId}-shutdown`,machineId:moving.machineId,expectedEpoch:moving.epoch,kind:"session-shutdown",args:{sessionId,moveId:moving.moveId,v0:true}});
-      if (!shutdown && (await io.probe(pid)).kind !== "absent") {
+      target = root;
+      if (observed && moving) {
+        substep = "shutdown";
+        trace.shutdown = await io.shutdown({id:`${moving.moveId}-shutdown`,machineId:moving.machineId,expectedEpoch:moving.epoch,kind:"session-shutdown",args:{sessionId,moveId:moving.moveId,v0:true}});
+      }
+      substep = "fallback-signal";
+      if (!trace.shutdown?.delivered && (await io.probe(pid)).kind !== "absent") {
         if (!await stillOwned()) return busy([processName(root)]);
         if (beforeSignal) { const blocked = await beforeSignal(); if (blocked) return blocked; }
-        try { await io.signal(pid,"SIGTERM"); }
-        catch (error) { if ((error as NodeJS.ErrnoException | null)?.code !== "ESRCH") throw error; }
+        try {
+          await io.signal(pid,"SIGTERM");
+          trace.fallback = "delivered";
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException | null)?.code === "ESRCH") trace.fallback = "ESRCH";
+          else {
+            trace.fallback = { code: errorDiagnostic(error).code };
+            throw error;
+          }
+        }
       }
+      substep = "wait-exit";
       for (;;) {
+        target = root;
         const held = await io.inspect(sessionId);
         if (held && !expectedLock(held)) return busy([`PID ${held.identity.pid} (pi)`]);
         const alive: string[] = [];
         for (const member of [root,...children]) {
+          target = member;
           const state = await io.probe(member.pid);
           if (state.kind === "unknown" || state.kind === "live" && state.startIdentity === member.startIdentity) alive.push(processName(member));
         }
+        target = root;
         if (!alive.length || clock.now() >= deadline) alive.push(...await io.groupBlockers(groups));
         if (!alive.length) break;
         if (clock.now() >= deadline) return busy(alive);
@@ -337,7 +382,14 @@ export async function stopLocalSession(sessionId: SessionId, moving: MovingHome 
     // An empty stop check must not publish ownership of the session ID:
     // an incoming install may need to claim it while the home is moving.
     // Use the existing claim/release only to clear a remaining record.
-    if (await io.inspect(sessionId)) await io.claimFree(sessionId);
+    substep = "inspect-lock";
+    const residual = await io.inspect(sessionId);
+    if (residual) {
+      target = residual.identity;
+      substep = "claim-stale";
+      await io.claimFree(sessionId);
+    }
+    substep = "wait-terminal";
     for (;;) {
       const remaining = await liveTerminals();
       if (!remaining.length) break;
@@ -350,12 +402,21 @@ export async function stopLocalSession(sessionId: SessionId, moving: MovingHome 
       if (held) return busy([`PID ${held.identity.pid} (pi)`]);
       await io.pause(Math.min(100,Math.max(1,deadline-clock.now())));
     }
+    target = null;
+    substep = "writer-blockers";
     const blockers = await io.writerBlockers(sessionId,undefined,moving !== null);
     if (blockers.length) return busy(blockers, "relocate", "checkout");
+    substep = "inspect-lock";
     const held = await io.inspect(sessionId);
     if (held) return busy([`PID ${held.identity.pid} (pi)`]);
     return {ok:true,value:undefined};
-  } catch { return unverifiedStop(); }
+  } catch (error) {
+    try {
+      onFailure?.({ substep, at: clock.now(), pid: target?.pid ?? null, startIdentity: target?.startIdentity ?? null,
+        ...errorDiagnostic(error), ...trace });
+    } catch { /* Diagnostics cannot replace the original refusal. */ }
+    return unverifiedStop();
+  }
 }
 export const digestIdentity = (value: string): string => createHash("sha256").update(value).digest("hex");
 function repoMap(options: RelocateAdapterOptions, key: string): {path:string;worktree_command_json:string|null} | undefined {
@@ -743,13 +804,17 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
         return refusal("home-conflict","This machine is now the running home; the supervisor did not stop pi.","Leave the session open. To move it, run spider roam relocate.");
       }
     }
+    const onFailure = moving ? (diagnostic: StopCheckDiagnostic) => {
+      try { options.journal.record(moving.moveId, relocateStopCheckFailed, { step: "stop-source", ...diagnostic }); }
+      catch { /* Diagnostics cannot replace the original refusal. */ }
+    } : undefined;
     try { return await withSessionState(id,async()=>{
       if (moving) {
         if (!exactHome(await options.homes.read(id),moving)) return refusal("home-conflict","The source moving home changed before shutdown.");
       } else {
         const blocked = await checkGenericStop(); if (blocked) return blocked;
       }
-      const stopped=await stopLocalSession(id,moving,io,options.clock,options.limits.readyMs,moving ? undefined : checkGenericStop);if(!stopped.ok)return stopped;
+      const stopped=await stopLocalSession(id,moving,io,options.clock,options.limits.readyMs,moving ? undefined : checkGenericStop,onFailure);if(!stopped.ok)return stopped;
       const known=readLocal<unknown>(options.globalDb,"relocate-managed",id);
       const row=options.globalDb.prepare("SELECT stores_json,file,cwd FROM roam_locations WHERE session_id=?").get(id) as {stores_json:string;file:string|null;cwd:string|null}|undefined;
       // A first-time ordinary source may be cataloged by mapWorkspace before
@@ -765,7 +830,10 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
       if ((error as {code?:string}|null)?.code === "lock-occupied") {
         return refusal("session-busy","Another local launch or state change is in progress for this session.","Wait for it to finish, then rerun relocate.");
       }
-      return refusal("stop-timeout","The stopped source membership could not be frozen.");
+      try {
+        onFailure?.({ substep: "freeze-membership", at: options.clock.now(), pid: null, startIdentity: null, ...errorDiagnostic(error) });
+      } catch { /* Diagnostics cannot replace the original refusal. */ }
+      return refusal("stop-check-failed","The stopped source membership could not be frozen.");
     }
   }
   function retainedLocalCopy(id: SessionId): boolean {

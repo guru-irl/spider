@@ -114,7 +114,7 @@ function pausedMove(f: Fixture, result: "commit" | "undo" | "unsettled") {
     marked.resolve();
     await release.promise;
     if (result === "unsettled") return { ok: false, step: "stop-source", home: movingHome, moveId,
-      refusal: { code: "stop-timeout", message: "fixture stopped mid-move", nextStep: "retry" } };
+      refusal: { code: "stop-check-failed", message: "fixture stopped mid-move", nextStep: "retry" } };
     const home = result === "undo" ? undoneHome : movedHome;
     expect(await ports.homes.compareAndSwap(movingHome, home)).toEqual({ kind: "applied", home });
     const placement: SessionPlacement = { sessionId: id, machineId: home.machineId, repoKey: "repo", workspaceId: "fixture",

@@ -1106,6 +1106,29 @@ row and its event to private supervisor state and a live same-core terminal.
 In the current boot, signal the verified supervisor before its child.
 Graceful Stop keeps its signal scope and still checks hosted work for exit.
 
+#### Amendment: Task 12C
+
+Killing the hosted supervisor can close the pi child's RPC stdin and let its
+shutdown reporter write `failed` before Core proves exit. `RunStore.cancel`
+only changes active rows, so a cancellation after exit cannot win that race.
+
+1. On Kill now, after verifying the exact local run and hosted identities,
+   use `RunStore.cancel` before the first hosted signal, as `spider kill`
+   does. Keep the supervisor-first order, independent supervisor-absence
+   check before signalling the child, and the birth and boot checks.
+2. A cancelled row does not prove exit. Keep Stop pending until absence is
+   verified, and keep the reaper's post-absence cancellation as a backstop.
+3. If a final recheck fails before signalling, or the first signal is
+   rejected with an error other than `ESRCH`, restore only Core's unchanged
+   cancellation. Report the failure and say if the row could not be restored.
+4. A retry must still bind the same hosted identity after Core cancels it.
+   Cancellation alone grants no signal authority.
+5. Graceful Stop still checks hosted work without signalling it or making an
+   early cancellation. Its existing post-absence reaper is unchanged.
+6. Replace Task 12A's early-cancellation expectation: the hosted row is
+   cancelled at the signal step, but a live or unverified captured process
+   still leaves Stop pending. Test both exit writers, rollback, and retry.
+
 #### Task 13: Prove Core on packaged Linux (R20)
 
 **Depends on:** Task 12.

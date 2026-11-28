@@ -1,6 +1,7 @@
 import { lstat, realpath } from "node:fs/promises";
 import { constants as osConstants } from "node:os";
 import { dirname, isAbsolute, join, posix } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { openDb, openDbReadOnly, type Db } from "@spider/db-core";
 import { parseLocationStores } from "@spider/db-core/roam/catalog";
 import { localRunPredicate } from "@spider/db-core/roam/run-origin";
@@ -18,7 +19,8 @@ import { parseRuntimeReceipt, type RemoteLogLocation } from "@spider/herdr/remot
 import type { ProcessIdentity } from "@spider/herdr/sessions/lease";
 import { readPrivateJson } from "@spider/herdr/sessions/registry";
 import { reapStoppedSessionRuns } from "../../../subagents/src/reaper";
-import type { RunRow } from "../../../subagents/src/run-store";
+import { emitStatus } from "../../../subagents/src/run-events";
+import { RunStore, type RunRow } from "../../../subagents/src/run-store";
 import { loadHerdrConfig } from "../host-config";
 import { readStopPlacement } from "./local-records";
 import { toolPath } from "./launch-environment";
@@ -37,11 +39,13 @@ export interface HostedRunBinding {
   child: ProcessIdentity;
 }
 type DurableRunRecord = { hostPid: number | null; binding: HostedRunBinding | null };
+export type HostedCancellation = { restore(): boolean; sent(): void };
 
 export interface StopWorkPorts {
   inventory(id: SessionId): Promise<{ excludedRoots: readonly number[]; complete: boolean }>;
   inspect(id: SessionId): Promise<{ blockers: readonly StopBlocker[]; excludedRoots: readonly number[]; complete: boolean }>;
   hostedRuns(id: SessionId): Promise<readonly HostedRunBinding[]>;
+  withHostedRun(id: SessionId, binding: HostedRunBinding, attempt: (cancel: () => HostedCancellation | undefined) => Promise<void>): Promise<boolean>;
   settleRuns(id: SessionId, proveAbsent: (row: Readonly<RunRow>, durable: DurableRunRecord | null) => Promise<boolean>): Promise<readonly StopBlocker[]>;
   freezeMembership(id: SessionId, epoch: number, beforeWrite: () => Promise<void>): Promise<void>;
 }
@@ -183,6 +187,36 @@ async function readDurableRun(db: Db, row: Readonly<RunRow>, checkouts: Readonly
       child: { pid: row.pid, startIdentity: row.pid_start_time },
     } };
   } catch { return record; } // A bare host PID can block absence, never authorize a signal.
+}
+
+function runIdentity(row: RunRow) {
+  return [row.id, row.session_id, row.origin_machine, row.host_pid, row.pid, row.pid_start_time, row.started_at, row.parent_run_id];
+}
+
+function cancelHostedRun(db: Db, globalDb: Db, bound: RunRow, read: () => RunRow | undefined): HostedCancellation | undefined {
+  const reason = "Stopped session: Kill now requested.";
+  const matches = (row: RunRow | undefined): row is RunRow => !!row && isDeepStrictEqual(runIdentity(row), runIdentity(bound));
+  const cancelled = db.raw.transaction(() => {
+    const before = read();
+    if (!matches(before)) throw new Error("The hosted run changed before cancellation");
+    // Keep the route until the first signal is accepted. A rejected signal must leave it usable.
+    if (new RunStore(db).cancel(before.id, reason)) return { before, endedAt: read()!.ended_at };
+  }).immediate();
+  if (!cancelled) return; // A terminal outcome that predates Kill now is already final.
+  const { before, endedAt } = cancelled;
+  return {
+    restore: () => db.raw.transaction(() => {
+      const current = read();
+      if (!matches(current) || current.status !== "cancelled" || current.result !== reason || current.ended_at !== endedAt) return false;
+      db.prepare("UPDATE runs SET status=?, ended_at=?, result=? WHERE id=?").run(before.status, before.ended_at, before.result, before.id);
+      emitStatus(db, { runId: before.id, sessionId: before.session_id, status: before.status, summary: before.name ?? undefined });
+      return true;
+    }).immediate(),
+    sent: () => {
+      try { globalDb.prepare("DELETE FROM run_routes WHERE run_id=? AND session_id=? AND db_path=?").run(before.id, before.session_id, db.raw.name); }
+      catch { /* Like RunStore.cancel, persistence takes priority over locator cleanup. */ }
+    },
+  };
 }
 
 const receiptBound = 64 * 1024;
@@ -378,6 +412,7 @@ export function createStopWork(options: RelocateAdapterOptions): StopWorkPorts {
           const db = await openRunStore(file, store, options);
           if (!db) continue;
           try {
+            // Terminal rows can still have live processes, including after a prior Kill now.
             const rows = db.prepare(`SELECT r.* FROM runs r WHERE r.session_id=? AND r.pid IS NOT NULL AND ${localRunPredicate(db)}
               AND EXISTS (SELECT 1 FROM run_events e WHERE e.run_id=r.id AND e.session_id=r.session_id AND e.type='child_supervisor') ORDER BY r.id`)
               .all(id) as RunRow[];
@@ -389,6 +424,23 @@ export function createStopWork(options: RelocateAdapterOptions): StopWorkPorts {
         } catch { /* The absence check reports unreadable stores separately. */ }
       }
       return bindings;
+    },
+    async withHostedRun(id, binding, attempt) {
+      const { files, checkouts } = await sessionWorkLocations(id, options);
+      for (const [file, location] of files) {
+        const db = await openRunStore(file, location, options, true);
+        if (!db) continue;
+        try {
+          const find = db.prepare(`SELECT r.* FROM runs r WHERE r.session_id=? AND r.id=? AND ${localRunPredicate(db)}`);
+          const read = () => find.get(id, binding.runId) as RunRow | undefined;
+          const row = read();
+          // The private state binds the run to this exact store, not just this run ID.
+          if (!row || !isDeepStrictEqual((await readDurableRun(db, row, checkouts, options.config.machineId))?.binding, binding)) continue;
+          await attempt(() => cancelHostedRun(db, options.globalDb, row, read));
+          return true;
+        } finally { db.close(); }
+      }
+      return false;
     },
     async settleRuns(id, proveAbsent) {
       const { files, checkouts, blockers } = await sessionWorkLocations(id, options);

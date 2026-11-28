@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { createConnection } from "node:net";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { migrate, openDb, paths, setGlobalDbPathForTests } from "@spider/db-core";
@@ -35,7 +35,7 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 function fixtureRoot(): string {
-  const scratch = resolve(".spider/scratch");
+  const scratch = paths.scratch("worktree", process.cwd());
   mkdirSync(scratch, { recursive: true });
   const root = mkdtempSync(join(scratch, "a"));
   roots.push(root);

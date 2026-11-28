@@ -34,17 +34,22 @@ async function readWriter(root: string, sessionId: string): Promise<Writer | nul
   } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; }
 }
 export type FeedWriterLiveness = { kind: 'alive' } | { kind: 'dead' } | { kind: 'unknown' };
+type FeedWriterObservation = ({ kind: 'alive' | 'dead' } & Writer) | { kind: 'unknown' };
 /** Missing, unreadable or uncertain provenance cannot prove that a writer ended. */
-export async function feedWriterLiveness(root: string, sessionId: string): Promise<FeedWriterLiveness> {
+export async function observeFeedWriter(root: string, sessionId: string): Promise<FeedWriterObservation> {
   if (!/^[A-Za-z0-9_-]{1,160}$/.test(sessionId)) return { kind: 'unknown' };
   try {
     const previous = await readWriter(root, sessionId);
     if (!previous) return { kind: 'unknown' };
-    const observed = await probe(previous.pid);
-    if (observed.kind === 'absent') return { kind: 'dead' };
-    if (observed.kind === 'live' && observed.startIdentity === previous.startIdentity) return { kind: 'alive' };
+    const { pid, startIdentity, generation } = previous;
+    const observed = await probe(pid);
+    if (observed.kind === 'absent') return { kind: 'dead', pid, startIdentity, generation };
+    if (observed.kind === 'live' && observed.startIdentity === startIdentity) return { kind: 'alive', pid, startIdentity, generation };
     return { kind: 'unknown' };
   } catch { return { kind: 'unknown' }; }
+}
+export async function feedWriterLiveness(root: string, sessionId: string): Promise<FeedWriterLiveness> {
+  return { kind: (await observeFeedWriter(root, sessionId)).kind };
 }
 export async function removeDeadFeedWriter(root: string, sessionId: string): Promise<void> {
   if ((await feedWriterLiveness(root, sessionId)).kind === 'dead') await rm(path(root, sessionId), { force: true });

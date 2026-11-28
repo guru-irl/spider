@@ -10,7 +10,7 @@ import { handleRemotePaneRequest } from './pane-endpoint.js';
 import { spawn } from 'node:child_process';
 import { constants as fileFlags, readlinkSync } from 'node:fs';
 import { isDeepStrictEqual, stripVTControlCharacters } from 'node:util';
-import { realpath, stat, appendFile, open } from 'node:fs/promises';
+import { realpath, appendFile, open } from 'node:fs/promises';
 import { scrubSecrets } from '@spider/memory';
 import { ModelRuntime, ModelRegistry, getAgentDir, type CreateModelRuntimeOptions } from '@earendil-works/pi-coding-agent';
 import { createHcClient, invokeCli } from '@spider/herdr/client/hc';
@@ -41,7 +41,7 @@ import { HerdrLabelContract, HERDR_KINDS, HERDR_LABELS } from '@spider/herdr';
 import { readLayer, configValues } from '../control.js';
 import { paths } from '@spider/db-core';
 import { doctorHerdr, checkNodeVersion, paneCoreVersionSupported, inspectPaneCommands, inspectPaneServiceState, checkManagedKeyBindings, probeLaunch, type DoctorParts, type DoctorItem, type DoctorFailure, type DoctorInformation, type RuntimeInventory } from '@spider/herdr/setup/doctor';
-import { feedWriterLiveness } from '@spider/herdr/feed/writer';
+import { createDoctorFeedInspection } from './doctor-feeds.js';
 import { sessionFeedIsFresh } from '@spider/herdr/feed/freshness';
 import { snapshot, digest, managedProjection, rootNotesValue, readJournal, saveJournal, withSetupLock, validateFiles, prepareBackups, applyFiles, missingKeyMapMessage, type KeyBinding, type KeyFields, type KeySections } from '@spider/herdr/setup/backup';
 import { CoreOnlySetupError, runtimeInstallPath, standardHerdrConfigPath, type SetupRequest, type SetupParts, type SetupContext, type InstallFile, type RuntimeRootObservation } from '@spider/herdr/setup/installer';
@@ -797,7 +797,9 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
     return filesFor(files.map(file => ({ path: file.path, bytes: Buffer.from(file.content) })), context);
   };
   type FallbackLook = { selection: Awaited<ReturnType<typeof releaseLook>>; files: readonly InstallFile[]; skipped: ReadonlySet<string> };
-  const doctorParts = async (request: SetupRequest, fallback?: FallbackLook): Promise<DoctorParts> => ({ globalRoot, targets: () => targets(request), runtimeInventory,
+  const doctorParts = async (request: SetupRequest, fallback?: FallbackLook): Promise<DoctorParts> => {
+    const inspectFeeds = createDoctorFeedInspection(join(request.config.globalRoot, 'herdr'), request.config.core.binary, env, () => client(request).identity());
+    return { globalRoot, targets: () => targets(request), runtimeInventory,
     placementRepairInspection: async () => {
       const hc = client(request), identity = await hc.identity();
       const app = createAppClient({ binary: request.config.app.binary, env: appEnv(request) });
@@ -1076,40 +1078,11 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
         return { failures: [], information };
       }
       if (item === 'status-instance') return { failures: [], warnings: [{ item, code: 'inspection-unavailable', message: 'The native status instance cannot be inspected from a standalone shell', repair: 'Inspect an active interactive owner and rerun doctor.' }] };
-      if (['feed-permissions', 'feed-freshness', 'ipc-authentication'].includes(item)) {
-        const mappings = await createTerminalRegistry(join(request.config.globalRoot, 'herdr')).list();
-        if (!mappings.length) return { failures: [], warnings: [{ item, code: 'live-owner-unavailable', message: 'No fresh live owner is available for this check', repair: 'Start an installed interactive owner and rerun doctor.' }] };
-        const failures: DoctorFailure[] = [], information: DoctorInformation[] = [];
-        for (const mapping of mappings) {
-          const writer = await feedWriterLiveness(join(request.config.globalRoot, 'herdr'), mapping.owner.sessionId);
-          if (writer.kind === 'dead') {
-            if (item === 'feed-freshness') information.push({ item, code: 'feed-owner-ended', message: `Feed for ${mapping.owner.sessionId} was left by a session that ended without quitting; retained as information.` });
-            continue;
-          }
-          const path = join(request.config.globalRoot, 'herdr/sessions', mapping.owner.sessionId, 'session.json');
-          const missing = () => failures.push(...failure('feed-stale', `Owner feed for ${mapping.owner.sessionId} is missing`).failures);
-          let contents: string;
-          try { contents = await readFile(path, 'utf8'); }
-          catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; missing(); continue; }
-          const feed = parseFeed(contents);
-          if (!feed || feed.generation !== mapping.owner.generation || feed.owner.terminal.address !== mapping.owner.terminal.address || !await sessionFeedIsFresh(join(request.config.globalRoot, 'herdr'), feed, Date.now())) {
-            failures.push(...failure('feed-stale', `Owner feed for ${mapping.owner.sessionId} is stale or has a different generation`).failures); continue;
-          }
-          if (item === 'feed-freshness') continue;
-          if (item === 'feed-permissions') {
-            try { for (const file of [path, dirname(path)]) if ((await stat(file)).mode & 0o077) failures.push(...failure('feed-permissions', 'Owner feed permissions allow other users').failures); }
-            catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; missing(); }
-            continue;
-          }
-          if (!feed.ipc) { failures.push(...failure('ipc-unavailable', 'The owner has no authenticated IPC descriptor').failures); continue; }
-          const ipc = createSessionIpcClient({ version: 1, sessionId: feed.sessionId, generation: feed.generation, ...feed.ipc });
-          try { const ping = await ipc.ping(); if (!ping.ok) failures.push(...failure(ping.code, ping.message).failures); } finally { ipc.dispose(); }
-        }
-        return { failures, ...(information.length ? { information } : {}) };
-      }
+      if (item === 'feed-permissions' || item === 'feed-freshness' || item === 'ipc-authentication') return inspectFeeds(item);
       return { failures: [], warnings: [{ item, code: 'inspection-unavailable', message: `No live ${item} evidence is available`, repair: 'Start a configured owner and rerun doctor.' }] };
     },
-  });
+    };
+  };
   const readRequest = async (configPath?: string): Promise<SetupRequest<HerdrConfig>> => {
     const settings = configValues(process.cwd(), undefined, globalRoot);
     for (const warning of settings.warnings.filter(message => /^herdr\.(config|enabled) /.test(message))) {

@@ -8,9 +8,10 @@ import { isAbsolute, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { birthlessTerminalEnd } from "../../../subagents/src/reaper";
 import type { Clock } from "../contracts";
-import { decodeManagedHome, readManagedHome, sameManagedHome } from "./home";
-import { object } from "./journal";
-import { localRecordRows, readLocalRecord, readStopPlacement, writeLocalRecord } from "./local-records";
+import { readManagedHome, sameManagedHome } from "./home";
+import { decodeStopMode, decodeStopProof, knownText, localRecordRows, readLocalRecord, readStopPlacement,
+  recordBlocker, recordReadBlockers, safePid, sameProcess, writeLocalRecord,
+  type Capture, type Child, type HostedCapture, type Identity, type ModeRecord, type Proof } from "./local-records";
 import type { LocalDurableTerminal, LocalIO, LocalRuntime } from "./local";
 import { createStopWork, type HostedCancellation, type HostedRunBinding } from "./local-stop-work";
 import type { OwnerGeneration, StopBlocker, StopMode, StopObservation } from "./session-stop-types";
@@ -24,76 +25,36 @@ const expired = "The local stop check ran out of time.";
 type Evidence = StopObservation["evidence"];
 type Signal = Parameters<LocalIO["signal"]>[1];
 type Terminal = Awaited<ReturnType<LocalIO["terminals"]>>[number];
-type Identity = Pick<OwnerGeneration, "pid" | "startIdentity">;
-type Child = Identity & { kind: "verified" | "run" | "detached" | "unclassified" };
 // Earlier proofs marked only verified subagent children as "run".
 const verifiedChild = (child: Child) => child.kind === "verified" || child.kind === "run";
-type Capture = { owner: OwnerGeneration; terminal: string | null; children: Child[] };
-type HostedCapture = { binding: HostedRunBinding; terminal: LocalDurableTerminal; holderBirth: string; members: Child[] };
-type Proof = { home: StoppedHome; bootId: string; observedAt: number; evidence: Evidence; capture: Capture | null;
-  hosted?: readonly HostedCapture[]; carried?: readonly Identity[] };
-type ModeRecord = { home: StoppedHome; mode: StopMode };
 type Location = { file: string | null; cwd: string | null; local: boolean };
 type Owner = { generation: OwnerGeneration; terminal: string | null; admitted: boolean };
 type OwnerScan = { owner: Owner | null; terminalsKnown: boolean };
 type StateLock = <T>(id: SessionId, run: () => Promise<T>, signal?: AbortSignal) => Promise<T>;
 
-const pending = (reason: string, blockers: readonly StopBlocker[] = []): Evidence => ({ kind: "pending", reason, blockers });
+const pending = (reason: string, blockers: readonly StopBlocker[] = []): Evidence =>
+  ({ kind: "pending", reason, blockers: [...new Map(blockers.map(blocker => [JSON.stringify(blocker), blocker])).values()] });
 const check = (reason: string): StopBlocker => ({ kind: "check", reason });
-const sameProcess = (a: Identity, b: Identity) => a.pid === b.pid && a.startIdentity === b.startIdentity;
-const safePid = (pid: number) => Number.isSafeInteger(pid) && pid > 1 && pid !== process.pid;
-const knownText = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0;
-
 class StopCheck extends Error {}
 class WindowEnded extends Error {}
 
 function readProof(db: Db, home: StoppedHome, bootId: string, scope: "exact" | "include-earlier" = "exact"): Proof | null {
   const row = readLocalRecord(db, proofState, home.sessionId);
-  const proof = row.value as Proof | undefined;
-  if (proof === undefined) {
-    if (row.own && row.corrupt) throw new StopCheck(unavailable);
-    return null;
-  }
-  if (!proof || !knownText(proof.bootId)) throw new StopCheck(unavailable);
-  const savedHome = decodeManagedHome(object(proof.home));
-  if (proof.bootId !== bootId || savedHome.state !== "stopped" || savedHome.sessionId !== home.sessionId ||
-      (!sameManagedHome(savedHome, home) && !(scope === "include-earlier" && savedHome.epoch < home.epoch))) return null;
-  const identity = (value: Identity) => safePid(value?.pid) && knownText(value?.startIdentity);
-  const owner = (value: OwnerGeneration) => identity(value) && value.bootId === bootId;
-  const child = (value: Child) => identity(value) && ["verified", "run", "detached", "unclassified"].includes(value.kind);
-  const hosted = (value: HostedCapture) => {
-    const binding = value?.binding, terminal = value?.terminal;
-    return binding && terminal && knownText(binding.runId) && isAbsolute(binding.directory) && knownText(binding.address) &&
-      Number.isSafeInteger(binding.publishedAt) && binding.publishedAt >= terminal.createdAt && identity(binding.supervisor) && identity(binding.child) &&
-      safePid(terminal.pid) && knownText(terminal.identity) && knownText(terminal.core?.coreId) && knownText(terminal.core?.socket) &&
-      knownText(terminal.core?.sessionNamespace) && Number.isSafeInteger(terminal.createdAt) && terminal.createdAt > 0 && knownText(value.holderBirth) &&
-      Array.isArray(value.members) && value.members.length >= 2 && value.members.every(child) &&
-      sameProcess(value.members[0], binding.supervisor) && sameProcess(value.members[1], binding.child) &&
-      binding.supervisor.pid !== binding.child.pid && value.members.every(member => member.pid !== terminal.pid && member.pid !== proof.capture?.owner.pid);
-  };
-  if (!Number.isSafeInteger(proof.observedAt) || proof.observedAt < 0 || !proof.evidence ||
-      (proof.evidence.kind === "confirmed" ? proof.evidence.owner !== null && !owner(proof.evidence.owner)
-        : proof.evidence.kind === "pending" ? !knownText(proof.evidence.reason) || !Array.isArray(proof.evidence.blockers)
-        : proof.evidence.kind !== "checking") ||
-      proof.carried !== undefined && (!Array.isArray(proof.carried) || !proof.carried.every(identity) ||
-        proof.evidence.kind === "confirmed" && proof.carried.length > 0) ||
-      proof.capture !== null && (!owner(proof.capture.owner) ||
-        proof.capture.terminal !== null && !knownText(proof.capture.terminal) || !Array.isArray(proof.capture.children) ||
-        !proof.capture.children.every(member => child(member) && member.pid !== proof.capture!.owner.pid)) ||
-      proof.hosted !== undefined && (!Array.isArray(proof.hosted) || !proof.hosted.every(hosted))) throw new StopCheck(unavailable);
-  return { ...proof, home: savedHome };
+  if (row.ownCorrupt) throw new StopCheck(unavailable);
+  if (row.value === undefined) return null;
+  const proof = decodeStopProof(row.value, home.sessionId);
+  return proof.bootId === bootId && (sameManagedHome(proof.home, home) || scope === "include-earlier" && proof.home.epoch < home.epoch)
+    ? proof : null;
 }
 
-function readMode(db: Db, home: StoppedHome): { hard: boolean; corrupt: boolean } {
+function readMode(db: Db, home: StoppedHome) {
   const row = readLocalRecord(db, modeState, home.sessionId);
-  if (row.value === undefined) return { hard: false, corrupt: row.corrupt };
+  const blockers = recordReadBlockers(modeState, home.sessionId, row);
+  if (row.value === undefined) return { hard: false, blockers };
   try {
-    const record = object(row.value);
-    if (record.mode !== "hard" && record.mode !== "graceful") throw new Error("Invalid stop mode");
-    const savedHome = decodeManagedHome(object(record.home));
-    if (savedHome.state !== "stopped" || savedHome.sessionId !== home.sessionId) throw new Error("Invalid stop home");
-    return { hard: record.mode === "hard" && sameManagedHome(savedHome, home), corrupt: row.corrupt };
-  } catch { return { hard: false, corrupt: true }; }
+    const saved = decodeStopMode(row.value, home.sessionId);
+    return { hard: saved.mode === "hard" && sameManagedHome(saved.home, home), blockers };
+  } catch { return { hard: false, blockers: [...blockers, recordBlocker(modeState, home.sessionId)] }; }
 }
 
 /** This transaction does not take the session lock, so it can upgrade a wait in progress. */
@@ -119,15 +80,16 @@ function openMembership(db: Db, key: StoreKey, options: RelocateAdapterOptions):
 
 function locateRecords(options: RelocateAdapterOptions, id: SessionId, displaced: boolean, blockers: StopBlocker[]): Location {
   const db = options.globalDb;
-  const { placement, own, corrupt } = readStopPlacement(db, id, options.config.machineId);
-  if (own && corrupt) blockers.push(check("The local session placement could not be read."));
+  const record = readStopPlacement(db, id, options.config.machineId);
+  const { placement, own } = record;
+  blockers.push(...record.blockers);
   const row = db.prepare("SELECT file,cwd,stores_json FROM roam_locations WHERE session_id=?").get(id) as
     { file: string | null; cwd: string | null; stores_json: string } | undefined;
   const stores = [...new Set([...(placement?.stores ?? []), ...(row ? parseLocationStores(JSON.parse(row.stores_json), { allowEmpty: true }) : [])])]
     .filter(key => key.startsWith("worktree:"));
   const file = placement?.file ?? row?.file ?? null, cwd = placement?.cwd ?? row?.cwd ?? null;
   if (file !== null && !isAbsolute(file) || cwd !== null && !isAbsolute(cwd)) throw new StopCheck(unavailable);
-  let local = !displaced || !!placement || own && corrupt || file !== null && cwd !== null;
+  let local = !displaced || !!placement || own && record.blockers.length > 0 || file !== null && cwd !== null;
   // Catalog-only replicas don't establish local provenance. A retained local
   // membership can, even when its placement no longer resolves to a checkout.
   if (!local) for (const key of stores) {
@@ -185,7 +147,7 @@ export function createLocalStop(options: RelocateAdapterOptions, io: LocalIO, wi
     let capture: Capture | null = null;
     let hosted: HostedCapture[] = [];
     let carried: readonly Identity[] = [];
-    let proofUnreadable = false;
+    let proofUnreadable = false, freshOwnerCapture = false;
     let runLocations: Awaited<ReturnType<typeof work.hostedRunLocations>> | undefined;
     const hostedLocations = async () => runLocations ??= await time.read(() => work.hostedRunLocations(id));
     const observation = (evidence: Evidence, observedAt = clock.now()): StopObservation => ({ sessionId: id, machineId, home, bootId, observedAt, evidence });
@@ -210,6 +172,7 @@ export function createLocalStop(options: RelocateAdapterOptions, io: LocalIO, wi
         capture = null;
         hosted = [];
         carried = [];
+        freshOwnerCapture = false;
         throw new StopCheck("The local boot changed during the stop check.");
       }
       await readHome(until);
@@ -225,9 +188,16 @@ export function createLocalStop(options: RelocateAdapterOptions, io: LocalIO, wi
           const blockers = localRecordBlockers();
           if (blockers.length) evidence = pending("Local session records could not be verified.", blockers);
         }
-        // Keep unreadable survivor evidence unless a fresh owner supplied a
-        // capture. A different session's row must not prevent this write.
-        if (proofUnreadable && !capture) return;
+        // Never replace unreadable survivor evidence without a verified owner
+        // capture from this pass, including corruption that appeared mid-pass.
+        if (!freshOwnerCapture) {
+          if (proofUnreadable) return;
+          try { readProof(db, expected, bootId, "include-earlier"); }
+          catch {
+            evidence = pending("Local session records could not be verified.", [recordBlocker(proofState, id)]);
+            return;
+          }
+        }
         try { writeLocalRecord(db, proofState, id, { home: expected, bootId, observedAt: at, evidence, capture,
           ...(hosted.length ? { hosted } : {}), ...(carried.length ? { carried } : {}),
         } satisfies Proof); }
@@ -236,22 +206,16 @@ export function createLocalStop(options: RelocateAdapterOptions, io: LocalIO, wi
       return observation(evidence, at);
     }
     const hard = () => readMode(db, expected).hard;
-    const unreadableRecords = (kind: "relocate-stop-proof" | "relocate-stop-mode" | "relocate-managed", fallback = true): StopBlocker[] => {
+    function unreadableProofRows(): StopBlocker[] {
       try {
-        const rows = localRecordRows(db, kind);
-        const invalid = rows.filter(row => !row.valid && (kind === "relocate-stop-proof" || row.key === null || row.key === id));
-        const sessions = invalid.length ? [...new Set(invalid.map(row => row.key))] : fallback ? [id] : [];
-        return sessions.map(sessionId => check(`unreadable-stop-record:${JSON.stringify({ kind, sessionId })}`));
-      } catch { return [check(`unreadable-stop-record:${JSON.stringify({ kind, sessionId: null })}`)]; }
-    };
-    const localRecordBlockers = (): StopBlocker[] => {
-      // A malformed proof row blocks confirmation on the machine, but
-      // cannot take away a different session's saved signal authority.
-      const blockers = unreadableRecords(proofState, false);
-      if (readMode(db, expected).corrupt) blockers.push(...unreadableRecords(modeState));
-      if (readStopPlacement(db, id, machineId).corrupt) blockers.push(...unreadableRecords("relocate-managed"));
-      return blockers;
-    };
+        return localRecordRows(db, proofState).filter(row => !row.valid).map(row => recordBlocker(proofState, row.key));
+      } catch { return [recordBlocker(proofState, null)]; }
+    }
+    const localRecordBlockers = (): StopBlocker[] => [
+      // A malformed proof row blocks machine-wide confirmation, but cannot
+      // take away a different session's saved signal authority.
+      ...unreadableProofRows(), ...readMode(db, expected).blockers, ...readStopPlacement(db, id, machineId).blockers,
+    ];
     const probe = (pid: number, until?: number) => time.read(() => io.probe(pid), until);
     const inspect = () => time.read(() => io.inspect(id));
     async function liveTerminals(detail: boolean, admittedPid?: number) {
@@ -358,6 +322,7 @@ export function createLocalStop(options: RelocateAdapterOptions, io: LocalIO, wi
       for (const child of children) if (excluded.has(child.pid)) child.kind = "detached";
       if (!(await currentOwner(location)).owner || await gone(owner.generation))
         throw new StopCheck("Pi exited while its process tree was being checked.");
+      freshOwnerCapture = true;
       if (complete) for (const child of members.values()) {
         if (child.kind !== "detached" && verified.has(child.pid)) child.kind = "verified";
       }
@@ -594,11 +559,7 @@ export function createLocalStop(options: RelocateAdapterOptions, io: LocalIO, wi
       carried = stillCarried;
       const latest = await currentOwner(location);
       if (latest.owner || !latest.terminalsKnown) blockers.push(check("The owner or labelled terminals are not verified absent."));
-      if (blockers.length) {
-        const placement = recordBlockers.filter(b => b.kind === "check" && b.reason.startsWith('unreadable-stop-record:{"kind":"relocate-managed"'));
-        const detailed = blockers.flatMap(b => b.kind === "check" && b.reason === "The local session placement could not be read." && placement.length ? placement : [b]);
-        return save(pending("Local session work has not been verified absent.", [...new Map(detailed.map(b => [JSON.stringify(b), b])).values()]));
-      }
+      if (blockers.length) return save(pending("Local session work has not been verified absent.", blockers));
       await time.read(() => work.freezeMembership(id, expected.epoch, guard));
       if (!await shortCheck()) return save(pending("New local evidence appeared while freezing membership."));
       hosted = [];
@@ -613,12 +574,19 @@ export function createLocalStop(options: RelocateAdapterOptions, io: LocalIO, wi
         try { prior = readProof(db, expected, bootId!, "include-earlier"); }
         catch {
           proofUnreadable = true;
-          recordBlockers.push(...unreadableRecords(proofState));
+          recordBlockers.push(recordBlocker(proofState, id));
         }
         const exact = prior && sameManagedHome(prior.home, expected);
         if (prior?.evidence.kind === "confirmed" && exact && !recordBlockers.length && await shortCheck().catch(() => false)) {
           recordBlockers.push(...localRecordBlockers());
-          if (!recordBlockers.length) return observation(prior.evidence, prior.observedAt);
+          if (!recordBlockers.length) {
+            try {
+              if (isDeepStrictEqual(prior, readProof(db, expected, bootId!))) return observation(prior.evidence, prior.observedAt);
+            } catch {
+              proofUnreadable = true;
+              recordBlockers.push(recordBlocker(proofState, id));
+            }
+          }
         }
         carried = prior?.carried ?? [];
         if (prior && prior.evidence.kind !== "confirmed") {
@@ -637,7 +605,7 @@ export function createLocalStop(options: RelocateAdapterOptions, io: LocalIO, wi
         catch (error) {
           if (displaced) throw error;
           location = { file: null, cwd: null, local: true };
-          recordBlockers.push(check("The local session placement could not be read."));
+          recordBlockers.push(check("The local Stop location could not be verified."));
         }
         if (!location.local) throw new StopCheck("No prior local placement or membership is known for this displaced session.");
         await guard();
@@ -698,7 +666,7 @@ export function createLocalStop(options: RelocateAdapterOptions, io: LocalIO, wi
         if (blockers.length) return observation(pending("Local session records could not be verified.", blockers));
         let prior: Proof | null;
         try { prior = readProof(db, expected, bootId!); }
-        catch { return observation(pending(unavailable, unreadableRecords(proofState))); }
+        catch { return observation(pending(unavailable, [recordBlocker(proofState, id)])); }
         if (!prior) return observation(pending("No stop proof is recorded for this home and boot."));
         if (prior.evidence.kind === "confirmed") {
           if (!await shortCheck() || !isDeepStrictEqual(prior, readProof(db, expected, bootId!)))

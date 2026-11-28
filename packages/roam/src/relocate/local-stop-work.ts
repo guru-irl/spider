@@ -40,7 +40,7 @@ export interface HostedRunBinding {
 }
 type DurableRunRecord = { hostPid: number | null; binding: HostedRunBinding | null };
 export type HostedCancellation = { restore(): boolean; sent(): void };
-type HostedRunLocations = Pick<Awaited<ReturnType<typeof sessionWorkLocations>>, "files" | "checkouts">;
+type HostedRunLocations = { files: Map<string, RunStoreLocation>; checkouts: Set<string> };
 type BudgetRead = <T>(run: () => Promise<T>) => Promise<T>;
 
 export interface StopWorkPorts {
@@ -105,8 +105,8 @@ async function sessionWorkLocations(id: SessionId, options: RelocateAdapterOptio
     } catch { blockers.push(check("A recorded session checkout could not be inspected.")); }
   };
   try {
-    const { placement, corrupt } = readStopPlacement(globalDb, id, options.config.machineId);
-    if (corrupt) blockers.push(check("The local session placement could not be read."));
+    const { placement, blockers: placementBlockers } = readStopPlacement(globalDb, id, options.config.machineId);
+    blockers.push(...placementBlockers);
     const row = globalDb.prepare("SELECT cwd, stores_json FROM roam_locations WHERE session_id=?").get(id) as { cwd: string | null; stores_json: string } | undefined;
     const stores = new Set([...(placement?.stores ?? []), ...(row ? parseLocationStores(JSON.parse(row.stores_json), { allowEmpty: true }) : [])]);
     for (const key of stores) {

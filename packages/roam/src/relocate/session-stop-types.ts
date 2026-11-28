@@ -1,3 +1,4 @@
+import { validUnicode } from "@spider/db-core/roam/hlc";
 import type { MachineId } from "@spider/db-core/roam/types";
 import type { RelocateHome, RunningHome, SessionId, StoppedHome } from "./types";
 
@@ -5,7 +6,26 @@ export type StopMode = "graceful" | "hard";
 export type OwnerGeneration = { pid: number; startIdentity: string; bootId: string };
 export type StartRequest = { operationId: string; sessionId: SessionId; machineId: MachineId; homeEpoch: number };
 export type StopRequest = StartRequest & { mode: StopMode };
-export type StopBlocker = { kind: "job"; id: string; cancelFromOwner: boolean } | { kind: "check"; reason: string };
+export const stopRecordKinds = ["relocate-stop-proof", "relocate-stop-mode", "relocate-managed"] as const;
+export type StopRecordKind = typeof stopRecordKinds[number];
+export type StopRecordBlocker = { kind: "record"; record: StopRecordKind; sessionId: SessionId | null };
+export type StopBlocker = { kind: "job"; id: string; cancelFromOwner: boolean } | { kind: "check"; reason: string } | StopRecordBlocker;
+
+/** The box, remote reply decoder and cached observation use the same blocker shape. */
+export function decodeStopBlocker(value: unknown): StopBlocker {
+  const invalid = () => new Error("Invalid v0 Stop blocker");
+  if (!value || typeof value !== "object" || Object.getPrototypeOf(value) !== Object.prototype) throw invalid();
+  const row = value as Record<string, unknown>;
+  const exact = (...keys: string[]) => Object.keys(row).length === keys.length && keys.every(key => Object.hasOwn(row, key));
+  const text = (value: unknown): value is string => validUnicode(value) && value.length <= 4096 && !!value.trim() && !/[\u0000-\u001f\u007f]/.test(value);
+  if (row.kind === "check" && exact("kind", "reason") && text(row.reason)) return { kind: row.kind, reason: row.reason };
+  if (row.kind === "job" && exact("kind", "id", "cancelFromOwner") && text(row.id) && typeof row.cancelFromOwner === "boolean")
+    return { kind: row.kind, id: row.id, cancelFromOwner: row.cancelFromOwner };
+  const record = stopRecordKinds.find(kind => kind === row.record);
+  if (row.kind === "record" && exact("kind", "record", "sessionId") && record && (row.sessionId === null || text(row.sessionId)))
+    return { kind: row.kind, record, sessionId: row.sessionId as SessionId | null };
+  throw invalid();
+}
 export type StopObservation = {
   sessionId: SessionId;
   machineId: MachineId;

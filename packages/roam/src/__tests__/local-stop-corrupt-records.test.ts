@@ -99,7 +99,7 @@ it.each(["truncated", "missing home"] as const)("keeps enforcing the affected se
   else writeLocal(f.options.globalDb, "relocate-stop-mode", bad, { mode: "hard" });
   const result = await f.runtime.enforceStopped(f.home(bad));
   expect(f.signals).toEqual([[83001, "SIGTERM"]]);
-  expect(result.evidence).toMatchObject({ kind: "pending", blockers: [{ kind: "check" }] });
+  expect(result.evidence).toMatchObject({ kind: "pending", blockers: [{ kind: "record" }] });
   queueStopMode(f.options.globalDb, f.home(healthy), "hard");
   expect((await f.runtime.enforceStopped(f.home(healthy))).evidence.kind).toBe("confirmed");
   expect(f.signals).toEqual([[83001, "SIGTERM"], [83002, "SIGKILL"]]);
@@ -117,7 +117,7 @@ it("the supervisor enforces a stopped home despite a corrupt placement without a
   }, () => {});
   await supervisor.tick();
   expect(f.signals).toEqual([[83001, "SIGTERM"], [83002, "SIGKILL"]]);
-  expect(results.get(bad)?.evidence).toMatchObject({ kind: "pending", blockers: [{ kind: "check" }] });
+  expect(results.get(bad)?.evidence).toMatchObject({ kind: "pending", blockers: [{ kind: "record" }] });
   expect(results.get(healthy)?.evidence.kind).toBe("confirmed");
   expect(f.launches).toEqual([]);
 });
@@ -130,8 +130,8 @@ it.each(["relocate-stop-mode", "relocate-managed"] as const)("unattributable %s 
   const first = await f.runtime.enforceStopped(f.home(bad));
   const second = await f.runtime.enforceStopped(f.home(healthy));
   expect(f.signals).toEqual([[83001, "SIGTERM"], [83002, "SIGKILL"]]);
-  expect(first.evidence).toMatchObject({ kind: "pending", blockers: [{ kind: "check" }] });
-  expect(second.evidence).toMatchObject({ kind: "pending", blockers: [{ kind: "check" }] });
+  expect(first.evidence).toMatchObject({ kind: "pending", blockers: [{ kind: "record" }] });
+  expect(second.evidence).toMatchObject({ kind: "pending", blockers: [{ kind: "record" }] });
 });
 
 it("Kill now repairs an attributable broken mode row", async () => {
@@ -174,8 +174,8 @@ it.each([
   const first = await f.runtime.enforceStopped(f.home(bad));
   const second = await f.runtime.enforceStopped(f.home(healthy));
   expect(f.signals).toEqual([[83001, "SIGTERM"], [83002, "SIGKILL"]]);
-  expect(first.evidence).toMatchObject({ kind: "pending", blockers: [{ kind: "check" }] });
-  expect(second.evidence).toMatchObject({ kind: "pending", blockers: [{ kind: "check" }] });
+  expect(first.evidence).toMatchObject({ kind: "pending", blockers: [{ kind: "record" }] });
+  expect(second.evidence).toMatchObject({ kind: "pending", blockers: [{ kind: "record" }] });
 });
 
 
@@ -191,7 +191,7 @@ it("enforces a displaced stopped home whose only placement evidence is its own c
   const result = await f.runtime.enforceStopped(home);
   expect(f.signals).toEqual([[83001, "SIGKILL"]]);
   expect(result.evidence).toMatchObject({ kind: "pending", blockers: expect.arrayContaining([expect.objectContaining({
-    kind: "check", reason: expect.stringContaining("relocate-managed"),
+    kind: "record", record: "relocate-managed", sessionId: bad,
   })]) });
 });
 

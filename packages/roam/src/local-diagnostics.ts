@@ -8,6 +8,7 @@ import { hubPlistDirectory, hubStartupDiagnostics, inspectHubService, observedHu
 import { hubServiceExists, hubServiceFile, hubServiceSelectionMatches, type LaunchdPorts } from "./launchd";
 import { inspectSupervisorCorePin } from "./enrollment";
 import { hostingWarningDiagnostic, readHostingWarnings } from "./hosting-warning";
+import { createHash } from "node:crypto";
 import { execFile, execFileSync } from "node:child_process";
 import { accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
@@ -44,6 +45,7 @@ import { inspectIntercomReadiness, intercomReadinessDiagnostics, validIntercomRe
 import { readPrivateBytes } from "./selected-files";
 import { readV0Routes, type V0Routes } from "./relocate/intercom-routes";
 import { readManagedHome } from "./relocate/home";
+import { invalidStopRecordRows } from "./relocate/local-records";
 import { readCachedSessionStatus } from "./relocate/session-stop-store";
 import type { SessionId } from "./relocate/types";
 
@@ -393,6 +395,37 @@ export async function localPublicationDiagnostics(root: string): Promise<Diagnos
   catch { return [{ severity: "warning", reason: "intercom-registry-unavailable: Pair enrollment state could not be inspected.", repairCommand: null }]; }
 }
 
+function stopRecordDiagnostics(db: Db): Diagnostic[] {
+  try {
+    const meta = db.prepare("SELECT machine_id FROM roam_meta WHERE id=1").get() as { machine_id: string } | undefined;
+    if (!isRoamUuid(meta?.machine_id)) return [];
+    return invalidStopRecordRows(db, meta.machine_id).map(({ kind, key, stream }) => {
+      const who = key === null ? "unattributable" : `session ${JSON.stringify(key.slice(0, 256))}`;
+      const hash = createHash("sha256").update(stream).digest("hex");
+      return { severity: "warning", repairCommand: null, reason: `store-stop-record-unreadable: ${kind}, ${who}, stream SHA-256 ${hash}.` };
+    });
+  } catch { return [{ severity: "warning", repairCommand: null, reason: "store-stop-record-inspection-failed: Cannot inspect local Stop records." }]; }
+}
+
+/** Only local status reads Stop diagnostics recorded before the local move began. */
+function unbegunStopCheckDiagnostics(journal: Db): Diagnostic[] {
+  try {
+    if (!journal.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='roam_relocate_stop_checks'").get()) return [];
+    const rows = journal.prepare("SELECT move_id,result_json FROM roam_relocate_stop_checks ORDER BY seq DESC LIMIT 32")
+      .all() as { move_id: string; result_json: string }[];
+    const atom = (value: unknown) => typeof value === "string" && /^[a-z0-9_.-]{1,256}$/i.test(value);
+    return rows.flatMap(row => {
+      try {
+        const check = JSON.parse(row.result_json) as Record<string, unknown>;
+        if (!atom(row.move_id) || !atom(check.substep)) return [];
+        const code = Number.isSafeInteger(check.code) || atom(check.code) ? ` (${check.code})` : "";
+        const pid = Number.isSafeInteger(check.pid) && (check.pid as number) > 1 ? `, PID ${check.pid}` : "";
+        return [{ severity: "warning", repairCommand: null, reason: `relocate-stop-check-failed: Move ${row.move_id}, ${check.substep}${code}${pid}.` }];
+      } catch { return []; }
+    });
+  } catch { return [{ severity: "warning", repairCommand: null, reason: "Cannot inspect local moving Stop diagnostics." }]; }
+}
+
 /** Disabled doctor inspects store inventory without probing services or move bindings. */
 export function localStoreInventoryDiagnostics(root: string): Diagnostic[] {
   let db: Db | undefined;
@@ -400,6 +433,7 @@ export function localStoreInventoryDiagnostics(root: string): Diagnostic[] {
   try {
     const path = join(root, "spider.db"); db = openOwned(path);
     if (!db || Number(db.pragma("user_version")) !== 14) return diagnostics;
+    diagnostics.push(...stopRecordDiagnostics(db));
     const projects = db.prepare("SELECT project_key,db_path,git_common_dir FROM projects ORDER BY project_key").all() as DoctorProject[];
     const catalog = readDoctorCatalog(db, projects, path); db.close(); db = undefined;
     listStoreKeys(catalog, { open: openOwned, onProblem(entry, error) {
@@ -637,7 +671,10 @@ export async function runLocalDoctor(input: { root: string; bundleUrl?: URL; cur
     } catch (error) { inventory.push({ severity, reason: `global: cannot inspect the registered store.${snapshotProblem(error)}`, repairCommand: null }); }
     if (version !== undefined && version <= 14) {
       projects = global.prepare("SELECT project_key,db_path,git_common_dir FROM projects ORDER BY project_key").all() as DoctorProject[];
-      if (version === 14) catalogData = readDoctorCatalog(global, projects, globalPath);
+      if (version === 14) {
+        inventory.push(...stopRecordDiagnostics(global));
+        catalogData = readDoctorCatalog(global, projects, globalPath);
+      }
     }
     for (const peer of config.peers) try {
       const failure = cachedObservation(global, peer.machineId, Date.now())?.failure;
@@ -808,6 +845,7 @@ export function runLocalStatus(input: { root: string; now?: number }): RoamStatu
     const status = readStatus(local.config, { globalDb, stores: usable, journalDb: journal ?? null, now, observations,
       inventoryComplete: local.inventory.length === 0, journalAvailable });
     status.diagnostics.push(...local.inventory);
+    if (journal) status.diagnostics.push(...unbegunStopCheckDiagnostics(journal));
     if (globalDb) {
       const sessions: import("./relocate/session-stop-types").SessionStatus[] = [];
       try {

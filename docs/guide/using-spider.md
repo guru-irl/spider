@@ -101,10 +101,14 @@ Open `/color` in an interactive Pi terminal. Press ↑ or ↓ to preview a color
 In fullscreen mode, you can also click a row or use the mouse wheel. Press
 Enter to save the color or Esc to restore the previous color.
 
-Use `/color pink` to skip the picker or `/color reset` to restore Spider blue.
-The current session changes immediately. Other open sessions keep their color
-until you reload or restart them.
-See [`ui.accent`](configuration.md#common-defaults) for where Spider saves it.
+Use `/color pink` to skip the picker. The color belongs to the current session
+and survives reloads and restarts. Pi saves a new session to disk after its
+first message, so a color set before that message does not survive quitting.
+A fork inherits the color on its selected branch. Other sessions are unchanged.
+
+Use `/color reset` to return to the default. The default is Spider blue unless
+you set [`ui.accent`](configuration.md#common-defaults) in the global config by
+hand. New sessions use that default.
 
 ## Subagents
 

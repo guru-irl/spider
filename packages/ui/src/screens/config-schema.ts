@@ -92,7 +92,7 @@ export const CONFIG_SCHEMA: ConfigGroup[] = [
 		{ key: "ui.inputBand", label: "Input band", type: "boolean", default: true, description: "Draw the input band and sent-message caret. Changes apply on reload.", restart: true },
 		{ key: "ui.spiderGlyphs", label: "Patched Spider glyphs", type: "boolean", default: false, description: "Enable robot eye animation with a patched Nerd Font. Changes apply next session.", restart: true },
 		{ key: "ui.icons", label: "Icon style", type: "enum", default: "text", enum: ICON_STYLES, description: "Choose text or Nerd Font icons. New messages update immediately; footer and copy buttons update next session, command descriptions on reload.", restart: true },
-		{ key: "ui.accent", label: "Accent", type: "enum", default: SPIDER_BLUE.id, enum: ACCENTS.map(accent => accent.id), scope: "global", description: "Global-only accent. Use /color for live preview; config changes apply to new sessions." },
+		{ key: "ui.accent", label: "Accent", type: "enum", default: SPIDER_BLUE.id, enum: ACCENTS.map(accent => accent.id), scope: "global", description: "Global default for new and reset sessions. Use /color to set the current session's accent." },
 	]},
 	{ id: "copyButtons", label: "Copy buttons", fields: [
 		{ key: "copyButtons.enabled", label: "Copy buttons", type: "boolean", default: true, description: "Show copy buttons on finished assistant replies in fullscreen mode. Changes apply on reload.", restart: true },

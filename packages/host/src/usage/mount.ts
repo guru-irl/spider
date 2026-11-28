@@ -1,6 +1,7 @@
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { paths } from "@spider/db-core";
 import { watchFile, unwatchFile } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import { controlConfig } from "../control.js";
 import { makeConfigReloader } from "../config-reload.js";
 import { readUsageConfig } from "./config.js";
@@ -207,9 +208,11 @@ export function registerUsage(pi: ExtensionAPI, bundleUrl: string | URL, admitte
     mounted = mountUsage(pi, ctx, runtime, config, admitted);
     reloader = makeConfigReloader(ctx.cwd, merged => {
       if (!admitted()) return;
-      config = readUsageConfig(merged as Record<string, unknown>, {}).value;
-      if (ctx.mode === "tui") mounted?.configure(config);
-      else runtime?.configure(config.counterPoll, config.calibration);
+      const next = readUsageConfig(merged as Record<string, unknown>, {}).value;
+      if (isDeepStrictEqual(config, next)) return;
+      if (ctx.mode === "tui") mounted?.configure(next);
+      else runtime?.configure(next.counterPoll, next.calibration);
+      config = next;
     });
     watchedFile = join(paths.globalRoot, "config.json");
     // Config I/O is separate from rendering. This also catches edits in another parent.

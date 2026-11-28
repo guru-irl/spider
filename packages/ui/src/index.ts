@@ -103,6 +103,7 @@ export { FULLSCREEN_READER_OVERLAY, TabbedReader, type ReaderDocument, type Read
 export { renderDiffView } from "./components/diff-view";
 export { renderTable } from "./components/table";
 export { StartupHeader, type IntroTheme, type StartupFacts, type StartupResourceCounts, type StartupSessionStats } from "./components/intro-header.js";
+export { DEFAULT_INTRO_STYLE, isIntroStyle } from "./intro-style.js";
 export { renderDocked, type DockedFacts, type DockedUsage } from "./components/docked.js";
 
 // ---- Phase 8: per-action renderers ----

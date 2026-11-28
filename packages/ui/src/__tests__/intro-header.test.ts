@@ -132,7 +132,6 @@ describe("Hinge startup header", () => {
     expect(view.handleMouse(click(10, 16, { width: 80 }))).toBeUndefined();
     expect(openResources).not.toHaveBeenCalled();
   });
-
 });
 
 describe("Startup artwork options", () => {
@@ -202,7 +201,7 @@ describe("Startup artwork options", () => {
     try {
       const { view, requestRender } = makeHeader({ intro, reducedMotion: false });
       expect(vi.getTimerCount()).toBeGreaterThan(0);
-      expect(timeout.mock.results.every(result => result.value.hasRef() === false)).toBe(true);
+      expect(timeout.mock.results.every(result => result.type === "return" && !result.value.hasRef())).toBe(true);
       view.dispose();
       expect(vi.getTimerCount()).toBe(0);
       vi.advanceTimersByTime(3_000);

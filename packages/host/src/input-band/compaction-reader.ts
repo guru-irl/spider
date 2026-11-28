@@ -6,6 +6,8 @@ import { FULLSCREEN_READER_OVERLAY, TabbedReader, type ReaderTab } from "@spider
 import { Lexer, type MarkedToken } from "marked";
 import { blocksToPlain } from "../copy-buttons/plain.js";
 import { modelName } from "../model-name.js";
+import { makeRunCostFormatter } from "../run-credits.js";
+import { summaryModelRef } from "../usage/price.js";
 import { compactionTokenCount, renderCompactionBars, type CompactionBill } from "./compaction-metrics.js";
 
 type CompactionRecord = Pick<CompactionEntry, "summary" | "tokensBefore"> & {
@@ -111,8 +113,15 @@ export function compactionBill(entry: CompactionEntry | undefined): CompactionBi
   const usage = entry?.usage;
   if (!usage) return undefined;
   const { input, output, cacheRead, cacheWrite, cost } = usage;
-  return { tokens: compactionTokenCount(input + output + cacheRead + cacheWrite),
-    cost: cost.total > 0 && cost.total < 0.01 ? "<$0.01" : `~$${cost.total.toFixed(2)}` };
+  const ref = summaryModelRef((entry?.details as { summaryModel?: unknown } | undefined)?.summaryModel);
+  let costText: string | undefined;
+  if (ref?.provider === "github-copilot") {
+    costText = makeRunCostFormatter(() => undefined)([{ provider: ref.provider, model: ref.id ?? undefined,
+      cost: cost?.total, usage, at: Date.parse(entry!.timestamp), aggregate: false }]) || undefined;
+  } else if (ref && typeof cost?.total === "number" && Number.isFinite(cost.total) && cost.total > 0) {
+    costText = cost.total < 0.01 ? "<$0.01" : `~$${cost.total.toFixed(2)}`;
+  }
+  return { tokens: compactionTokenCount(input + output + cacheRead + cacheWrite), ...(costText ? { cost: costText } : {}) };
 }
 
 export function openCompactionReader(ui: Pick<ExtensionUIContext, "custom">, record: CompactionRecord): Promise<void> {

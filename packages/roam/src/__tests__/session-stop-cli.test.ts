@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { createConnection, createServer } from "node:net";
 import { join, resolve } from "node:path";
-import { migrate, openDb } from "@spider/db-core";
+import { migrate, openDb, paths } from "@spider/db-core";
 import { writeLocal } from "@spider/db-core/roam/local-state";
 import { main } from "../cli";
 import { parsePublicControl } from "../commands";
@@ -118,7 +118,7 @@ it.each(["disabled", "box"] as const)("refuses session actions from a %s caller"
   const transport = vi.spyOn(legacyTransport, "createTransport");
   for (const action of ["stop", "start"]) expect(await main(["roam", action, id], io)).toBe(1);
   expect(transport).not.toHaveBeenCalled();
-  expect(err.join("")).toContain(mode === "disabled" ? "roaming-disabled" : "Mac hub");
+  expect(err.join("")).toContain(mode === "disabled" ? "Roaming is disabled" : "Mac hub");
 });
 
 it.each([
@@ -140,8 +140,8 @@ it("status reads cached proof and its age with the hub socket closed", async () 
     sessionId, machineId: box, state, epoch, updatedAt: 100, moveId: state === "moving" ? "v0-11111111-1111-4111-8111-111111111111" : null,
     destination: state === "moving" ? HUB_ID : null,
   });
-  const running = home("running", "running", 7), stopped = home("stopped", "stopped", 8), moving = home("moving", "moving", 4), pending = home("pending", "stopped", 6);
-  for (const h of [running, stopped, moving, pending]) db.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at,state,destination) VALUES (?,?,?,?,?,?,?)")
+  const running = home("running", "running", 7), unchecked = home("unchecked", "running", 7), stopped = home("stopped", "stopped", 8), moving = home("moving", "moving", 4), pending = home("pending", "stopped", 6);
+  for (const h of [running, unchecked, stopped, moving, pending]) db.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at,state,destination) VALUES (?,?,?,?,?,?,?)")
     .run(h.sessionId, h.machineId, h.epoch, h.moveId, h.updatedAt, h.state, h.destination);
   writeLocal(db, "session-transition", running.sessionId, { operationId: "start-1", expected: running, committed: running, contactReason: null, action: "start", observedAt });
   writeLocal(db, "session-transition", stopped.sessionId, { operationId: "stop-1", expected: stopped, committed: stopped, contactReason: null, action: "stop", mode: "hard", displaced: [], observations: [{ sessionId: stopped.sessionId, machineId: box, home: stopped, observedAt, bootId: "boot", evidence: { kind: "confirmed", owner: null } }] });
@@ -159,6 +159,9 @@ it("status reads cached proof and its age with the hub socket closed", async () 
   out.length = 0;
   expect(await main(["roam", "status"], io)).toBe(0);
   expect(out.join("")).toContain("Stopped"); expect(out.join("")).toContain("12 seconds ago");
+  expect(out.join("")).toContain("Session unchecked: Running (not checked by Stop or Start).");
+  expect(out.join("")).toContain("No Stop or Start observation is recorded for this home yet.");
+  expect(out.join("")).not.toContain("Unverified");
   db.close();
 });
 
@@ -209,6 +212,91 @@ it.each([
     expect(await main(["roam", "status"], io)).toBe(0);
     expect(out.join("")).toContain(status.reason);
   } finally { db.close(); }
+});
+
+it.each([
+  ["home-changed", "refused", /The home changed to running on .*epoch 8.*Check spider roam status, then retry\./i],
+  ["home-superseded", "refused", /The home changed to running on .*epoch 8.*Check spider roam status, then retry\./i],
+  ["operation-reused", "refused", /operation ID.*already.*Check spider roam status/is],
+  ["waiting-for-move", "pending", /move is in progress.*Stop follows.*Check spider roam status/is],
+  ["waiting-for-session-operation", "pending", /waiting.*another.*Check spider roam status/is],
+  ["session-commit-unknown", "pending", /action outcome is unknown.*Read spider roam status before retrying/is],
+  ["session-commit-failed", "refused", /could not be saved.*spider roam doctor.*retry/is],
+  ["hub-closing", "refused", /hub is closing.*spider roam status.*retry/is],
+  ["mac-hub-required", "refused", /Run this command on the Mac hub/i],
+  ["roaming-disabled", "refused", /Roaming is disabled.*spider roam enable/is],
+  ["invalid-arguments", "refused", /Invalid arguments.*spider roam stop/is],
+  ["session-busy", "refused", /session.*work.*wait.*retry/is],
+  ["future-unmapped-code", "pending", /future-unmapped-code Check spider roam status\./],
+] as const)("explains %s in text while keeping the code in JSON", async (reason, outcome, explanation) => {
+  const root = mkdtempSync(join(paths.scratch("project", process.cwd()), "s12-")); roots.push(root);
+  vi.stubEnv("HOME", root); vi.stubEnv("SPIDER_GLOBAL_ROOT", root); writeEnabledConfig(root);
+  const db = openDb(join(root, "spider.db")); migrate(db, "global", { machineId: HUB_ID, globalRoot: root });
+  db.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at,state,destination) VALUES (?,?,7,NULL,100,'running',NULL)").run(id, box);
+  const server = createServer(socket => socket.once("data", bytes => {
+    const request = JSON.parse(String(bytes)).request;
+    socket.end(`${JSON.stringify({ version: 1, kind: JSON.parse(String(bytes)).kind, result: {
+      sessionId: id, operationId: request.operationId, machineId: box, homeEpoch: 8, homeState: "running",
+      status: null, observedAt: null, outcome, reason,
+    } })}\n`);
+  }));
+  await new Promise<void>(done => server.listen(join(root, "roam", "relocate.sock"), done)); chmodSync(join(root, "roam", "relocate.sock"), 0o600);
+  const out: string[] = [], err: string[] = [], io = { out: (s: string) => out.push(s), err: (s: string) => err.push(s) };
+  try {
+    for (const action of ["stop", "start"]) {
+      out.length = 0; err.length = 0;
+      expect(await main(["roam", action, id], io)).toBe(outcome === "pending" ? 3 : 1);
+      expect(err.join("")).toMatch(explanation);
+      if (reason !== "future-unmapped-code") expect(err.join("")).not.toContain(reason);
+      if (outcome === "pending") expect(err.join("")).toContain("Check spider roam status for confirmation.");
+      out.length = 0; err.length = 0;
+      expect(await main(["roam", action, id, "--json"], io)).toBe(outcome === "pending" ? 3 : 1);
+      expect(JSON.parse(out.join("")).reason).toBe(reason);
+    }
+  } finally { await new Promise<void>(done => server.close(() => done())); db.close(); }
+});
+
+it.each(["stop", "start"] as const)("uses one JSON shape for %s before dispatch, on replies, and after a lost reply", async action => {
+  const root = mkdtempSync(join(paths.scratch("project", process.cwd()), "s12-")); roots.push(root);
+  vi.stubEnv("HOME", root); vi.stubEnv("SPIDER_GLOBAL_ROOT", root); writeEnabledConfig(root);
+  const db = openDb(join(root, "spider.db")); migrate(db, "global", { machineId: HUB_ID, globalRoot: root });
+  db.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at,state,destination) VALUES (?,?,7,NULL,100,'running',NULL)").run(id, box);
+  let response: "complete" | "pending" | "refused" | "lost" = "complete";
+  const server = createServer(socket => socket.once("data", bytes => {
+    const request = JSON.parse(String(bytes)).request;
+    if (response === "lost") { socket.destroy(); return; }
+    const homeState = response === "complete" && action === "stop" || response === "pending" && action === "stop" ? "stopped" : "running";
+    const status = response === "complete" ? (action === "stop" ? "stopped" : "running") : response === "pending" ? (action === "stop" ? "stop-pending" : "starting") : null;
+    const reason = response === "refused" ? "session-commit-failed" : response === "pending" ? "waiting-for-session-operation" : null;
+    socket.end(`${JSON.stringify({ version: 1, kind: action, result: { sessionId: id, operationId: request.operationId, machineId: box,
+      homeEpoch: 8, homeState, status, reason, observedAt: response === "complete" ? 123 : null, outcome: response } })}\n`);
+  }));
+  await new Promise<void>(done => server.listen(join(root, "roam", "relocate.sock"), done)); chmodSync(join(root, "roam", "relocate.sock"), 0o600);
+  const out: string[] = [], err: string[] = [], io = { out: (s: string) => out.push(s), err: (s: string) => err.push(s) };
+  try {
+    expect(await main(["roam", action, "missing-session", "--json"], io)).toBe(1);
+    expect(JSON.parse(out.join(""))).toEqual({ sessionId: null, machineId: null, homeEpoch: null, homeState: null, status: null,
+      reason: "session-not-found", observedAt: null, operationId: null, outcome: null, code: 1 });
+    out.length = 0;
+    expect(await main(["roam", action, "--json"], io)).toBe(2);
+    expect(JSON.parse(out.join(""))).toEqual({ sessionId: null, machineId: null, homeEpoch: null, homeState: null, status: null,
+      reason: "invalid-arguments", observedAt: null, operationId: null, outcome: null, code: 2 });
+    for (response of ["complete", "pending", "refused"] as const) {
+      out.length = 0;
+      expect(await main(["roam", action, id, "--json"], io)).toBe(response === "complete" ? 0 : response === "pending" ? 3 : 1);
+      expect(JSON.parse(out.join(""))).toEqual({ sessionId: id, machineId: box, homeEpoch: 8,
+        homeState: action === "stop" && response !== "refused" ? "stopped" : "running",
+        status: response === "complete" ? (action === "stop" ? "stopped" : "running") : response === "pending" ? (action === "stop" ? "stop-pending" : "starting") : null,
+        reason: response === "refused" ? "session-commit-failed" : response === "pending" ? "waiting-for-session-operation" : null,
+        observedAt: response === "complete" ? 123 : null, operationId: expect.any(String), outcome: response,
+        code: response === "complete" ? 0 : response === "pending" ? 3 : 1 });
+    }
+    response = "lost"; out.length = 0;
+    expect(await main(["roam", action, id, "--json"], io)).toBe(3);
+    expect(JSON.parse(out.join(""))).toEqual({ sessionId: id, machineId: null, homeEpoch: null, homeState: null, status: null,
+      reason: "outcome-unknown", observedAt: null, operationId: expect.any(String), outcome: null, code: 3,
+      message: "The action outcome is unknown. Read spider roam status before retrying." });
+  } finally { await new Promise<void>(done => server.close(() => done())); db.close(); }
 });
 
 it("legacy hosting warnings do not suggest the new session actions", () => {

@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { afterEach, expect, test, vi } from 'vitest';
+import { unlink } from 'node:fs/promises';
+import { join } from 'node:path';
 import { setupHerdr } from '../../../herdr/src/setup/installer.js';
+import { doctorHerdr } from '../../../herdr/src/setup/doctor.js';
 import { readJournal } from '../../../herdr/src/setup/backup.js';
 import { cleanup } from './herdr-setup-fixture.js';
 import { focusedSetupFixture } from './herdr-setup-focused-fixture.js';
@@ -26,6 +29,9 @@ test('setup verifies a connected remote runtime without contacting its unconfigu
   expect(result.doctor.failures).toEqual([]);
   expect(result.doctor.information).toContainEqual(expect.objectContaining({ item: 'pane-installation', message: expect.stringMatching(/remote\.invalid.*not a pane source/i) }));
   expect(await readJournal(f.request.journalRoot)).toMatchObject({ verified: true, runtimes: [expect.objectContaining({ machine: 'remote.invalid' })] });
+  const doctor = await doctorHerdr(f.request, await f.ports.doctorParts(f.request));
+  expect(doctor.failures).toEqual([]);
+  expect(doctor.information).toContainEqual(expect.objectContaining({ item: 'pane-installation', message: expect.stringMatching(/remote\.invalid.*not a pane source/i) }));
   const calls = await f.h.calls();
   expect(calls.filter(call => call.argv.includes('--on') && call.argv.some(arg => arg.includes('pane-installation-missing')))).toEqual([]);
 });
@@ -38,6 +44,15 @@ test('a local opt-out skips endpoint planning, staging, and doctor probing', asy
   const report = await (await f.ports.doctorParts(f.request)).inspect('pane-installation', f.request);
   expect(report.failures).toEqual([]);
   expect(report.information).toContainEqual(expect.objectContaining({ message: expect.stringMatching(/local.*not a pane source/i) }));
+});
+
+test('doctor cannot pass a remote source when the local verification bundle is missing', async () => {
+  const f = await fixture();
+  f.request.config.paneSource = false;
+  f.request.config.machines[0] = { ...f.request.config.machines[0], paneSource: true };
+  await unlink(join(f.root, 'dist/herdr/pane-endpoint.mjs'));
+  const report = await (await f.ports.doctorParts(f.request)).inspect('pane-installation', f.request);
+  expect(report.failures).toContainEqual(expect.objectContaining({ code: 'pane-installation-missing', message: expect.stringMatching(/local.*bundle/i) }));
 });
 
 test('a connected opted-in source without an endpoint remains a doctor failure', async () => {

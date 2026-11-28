@@ -208,7 +208,7 @@ Nothing fires while closed or asleep. Missed one-shot and cron triggers fire onc
 Intervals resume from their anchor without catch-up. Do not poll subagents with loops, because completion notices arrive on their own.
 
 Set `ui.footer=false` to turn off the agents widget and run selector starting with the next session. This does not turn off the usage footer.
-The [usage footer](docs/guide/usage.md) shows context percentage and window size, session credits, cache-hit rate as `CH`, and `month` as a whole percentage.
+The [usage footer](docs/guide/usage.md) shows context percentage and window size, session credits, the billing month as a whole percentage, and cache-hit rate as `CH`.
 It also shows input, output, cache-read, and cache-write tokens. Middle dots separate the fields.
 The usage guide covers the local ledger, account counter, collection health, and doctor diagnostics.
 
@@ -219,7 +219,7 @@ It shows credits by default. A switch changes the view to Tokens.
 
 To set a positive monthly credit budget, run `/spider config set usage.monthlyBudget <credits> --global`.
 To remove it, run `/spider config unset usage.monthlyBudget --global`.
-The footer's `month` field uses the budget when set, or the account allowance otherwise. It omits the field if neither is available.
+The footer's month field uses the budget when set, or the account allowance otherwise. It omits the field if neither is available.
 See [Usage dashboard](docs/guide/usage.md) for controls, correction, and recovery.
 
 ## Configuration

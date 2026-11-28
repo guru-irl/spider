@@ -166,7 +166,7 @@ own resume command for saved sessions.
 
 From the `spider control` action, the tool form is `command:"config" op:"set" key:"usage.monthlyBudget" value:<number> scope:"global"`. The dashboard is read-only and cannot change this setting.
 
-The live footer shows corrected credits without basis markers, then the cache hit rate, then a `month` item as a whole percentage. The month item divides by the budget if one is set, and by the account allowance otherwise. A valid counter reading from the current period supplies the used credits, even if it is stale. Without one, the worker supplies the corrected pi total for the billing month. If there is no usable used value or no denominator, the footer leaves the month item out.
+The live footer shows corrected credits without basis markers, then the billing month as a whole percentage, then the cache hit rate. The month label names the UTC start month of the billing period. The month item divides by the budget if one is set, and by the account allowance otherwise. A valid counter reading from the current period supplies the used credits, even if it is stale. Without one, the worker supplies the corrected pi total for the billing month. If there is no usable used value or no denominator, the footer leaves the month item out.
 
 ## Reviewer and learner models
 

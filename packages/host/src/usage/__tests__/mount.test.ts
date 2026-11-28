@@ -278,6 +278,13 @@ it("calibration reload changes footer without repricing tokens", () => {
 });
 
 
+it("uses the billing period rather than local time for the mounted month label", () => {
+  vi.stubEnv("TZ", "America/Los_Angeles");
+  vi.setSystemTime(new Date("2026-12-01T00:05:00Z"));
+  const f = fixture(); f.counter(69); mount(f);
+  expect(f.render()[1]).toContain("DEC 69%");
+});
+
 it("live budget changes and worker corrected fallback refresh month without repricing or ledger reads",()=>{
  // Yesterday's stale counter must still belong to the current billing period.
  vi.setSystemTime(stamp);

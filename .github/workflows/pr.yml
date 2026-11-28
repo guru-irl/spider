@@ -17,7 +17,7 @@ env:
   ONNXRUNTIME_NODE_INSTALL: skip
   # First rollout only: main has no judge yet. Use a reviewed, fixed revision,
   # not the moving PR head. Remove this once main has the judge modules.
-  SELECTION_BOOTSTRAP_SHA: 9cfb0d8168a5eab16347ddfe1d60d1698c88ab96
+  SELECTION_BOOTSTRAP_SHA: ab6204b75e0fa9918b73b97d50da86f9bdcfa352
 
 jobs:
   compile:

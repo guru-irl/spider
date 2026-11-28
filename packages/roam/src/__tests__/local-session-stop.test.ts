@@ -9,6 +9,8 @@ import { localEntries, writeLocal } from "@spider/db-core/roam/local-state";
 import type { MachineId } from "@spider/db-core/roam/types";
 import * as hc from "@spider/herdr/client/hc";
 import { serveRelocateShutdown } from "../../../host/src/roam/relocate-control";
+import { emitStatus } from "../../../subagents/src/run-events";
+import { RunStore } from "../../../subagents/src/run-store";
 import { DEFAULT_LIMITS, disabledIntercom, type Operation } from "../contracts";
 import { createHomeStore } from "../relocate/home";
 import { createLocalIO, createLocalRuntime, type LocalIO } from "../relocate/local";
@@ -148,7 +150,7 @@ function fixture(readyMs = 15_000) {
     advanceToNextTimer: () => advance(Math.min(...timers.values()) - now),
     fullCheckCount: () => fullCheckCount, clearCwd: () => rmdirSync(checkout),
     membership: (session = id) => project.db.prepare("SELECT state,epoch FROM roam_sessions WHERE session_id=?").get(session),
-    runDbPath: project.db.raw.name,
+    runDb: project.db, runDbPath: project.db.raw.name,
     runStatus: (name: string) => (project.db.prepare("SELECT status FROM runs WHERE id=?").get(name) as { status: string }),
     supervisorEvent: (runId: string, directory: string, sessionId = id) => appendRunEvent(project.db, {
       runId, sessionId, ts: 100, type: "child_supervisor", payload: { version: 1, directory },
@@ -282,6 +284,126 @@ function hostedFixture({ event = true, stateFile = true, origin = machine } = {}
   return { ...f, directory, path, writeState, terminal, replaceCore: () => { afterGet = () => ({ ...core, coreId: "replaced-core" as typeof core.coreId }); } };
 }
 
+function hostedStatuses(f: ReturnType<typeof hostedFixture>): string[] {
+  return (f.runDb.prepare("SELECT json_extract(payload,'$.status') AS status FROM run_events WHERE run_id=? AND type='status' ORDER BY id")
+    .all(hostedRun) as { status: string }[]).map(event => event.status);
+}
+
+it.each(["child", "supervisor"] as const)("Kill now wins against the hosted %s exit writer", async writer => {
+  const f = hostedFixture();
+  const writerDb = openDb(f.runDbPath, { fileMustExist: true, checkpointOnClose: false });
+  cleanup.push(() => writerDb.close());
+  f.behavior.signal = async target => {
+    if (target === supervisor) {
+      if (writer === "child") {
+        f.exit(supervisor); // EOF can reach the child before Core reaches its signal.
+        writerDb.transaction(() => {
+          // Same PID and active-status guard as the child's shutdown reporter.
+          const changed = writerDb.prepare(`UPDATE runs SET status='failed', ended_at=100, result='RPC stdin closed'
+            WHERE id=? AND pid=? AND status IN ('queued','running','paused')`).run(hostedRun, child).changes;
+          if (changed) emitStatus(writerDb, { runId: hostedRun, sessionId: id, status: "failed" });
+        })();
+      } else {
+        // A supervisor can begin handling exit before the hard signal takes effect.
+        if (new RunStore(writerDb).finish(hostedRun, { status: "failed", result: "Child exited" }))
+          emitStatus(writerDb, { runId: hostedRun, sessionId: id, status: "failed" });
+      }
+    }
+    f.exit(target);
+  };
+  queueStopMode(f.options.globalDb, stopped, "hard");
+  expect((await f.runtime.enforceStopped(stopped)).evidence.kind).toBe("confirmed");
+  expect(f.effects).toEqual([[0, "SIGKILL", pid], [0, "SIGKILL", supervisor], [0, "SIGKILL", child]]);
+  expect(f.runStatus(hostedRun).status).toBe("cancelled");
+  expect(hostedStatuses(f)).toEqual(["cancelled"]);
+});
+
+it("restores the hosted run after the first signal is rejected, and can retry", async () => {
+  const f = hostedFixture(); f.exit();
+  f.runDb.prepare("UPDATE runs SET status='paused', ended_at=42, result='previous result' WHERE id=?").run(hostedRun);
+  f.options.globalDb.prepare("INSERT INTO run_routes VALUES (?,?,?)").run(hostedRun, id, f.runDbPath);
+  const row = () => f.runDb.prepare("SELECT status, ended_at, result FROM runs WHERE id=?").get(hostedRun);
+  const route = () => f.options.globalDb.prepare("SELECT db_path FROM run_routes WHERE run_id=?").get(hostedRun);
+  let atSignal: unknown;
+  f.behavior.signal = async () => {
+    atSignal = row();
+    throw Object.assign(new Error("Operation not permitted"), { code: "EPERM" });
+  };
+  queueStopMode(f.options.globalDb, stopped, "hard");
+  expect((await f.runtime.enforceStopped(stopped)).evidence).toMatchObject({ kind: "pending", reason: expect.stringContaining("EPERM") });
+  expect(f.effects).toEqual([[0, "SIGKILL", supervisor]]);
+  expect(atSignal).toMatchObject({ status: "cancelled" });
+  expect(row()).toEqual({ status: "paused", ended_at: 42, result: "previous result" });
+  expect(route()).toEqual({ db_path: f.runDbPath });
+  expect(hostedStatuses(f)).toEqual(["cancelled", "paused"]);
+  f.behavior.signal = async target => f.exit(target);
+  expect((await createLocalRuntime(f.options, f.io).enforceStopped(stopped)).evidence.kind).toBe("confirmed");
+  expect(f.effects).toEqual([[0, "SIGKILL", supervisor], [0, "SIGKILL", supervisor], [0, "SIGKILL", child]]);
+  expect(f.runStatus(hostedRun).status).toBe("cancelled");
+  expect(route()).toBeUndefined();
+  expect(hostedStatuses(f)).toEqual(["cancelled", "paused", "cancelled"]);
+});
+
+it("restores the hosted run if the boot check fails after cancellation and before the first signal", async () => {
+  const f = hostedFixture(); f.exit();
+  const bootId = f.io.bootId;
+  let rebooted = false;
+  f.io.bootId = async () => {
+    if (f.runStatus(hostedRun).status === "cancelled") { f.reboot(); rebooted = true; }
+    return bootId();
+  };
+  queueStopMode(f.options.globalDb, stopped, "hard");
+  expect((await f.runtime.enforceStopped(stopped)).evidence).toMatchObject({ kind: "pending", reason: expect.stringContaining("boot changed") });
+  expect(rebooted).toBe(true);
+  expect(f.effects).toEqual([]);
+  expect(f.runStatus(hostedRun).status).toBe("running");
+  expect(hostedStatuses(f)).toEqual(["cancelled", "running"]);
+});
+
+it("does not undo a changed cancellation after the first signal is rejected", async () => {
+  const f = hostedFixture(); f.exit();
+  f.behavior.signal = async () => {
+    f.runDb.prepare("UPDATE runs SET ended_at=300 WHERE id=?").run(hostedRun);
+    throw Object.assign(new Error("Operation not permitted"), { code: "EPERM" });
+  };
+  queueStopMode(f.options.globalDb, stopped, "hard");
+  expect((await f.runtime.enforceStopped(stopped)).evidence).toMatchObject({ kind: "pending",
+    reason: expect.stringMatching(/EPERM.*could not be restored/) });
+  expect(f.effects).toEqual([[0, "SIGKILL", supervisor]]);
+  expect(f.runDb.prepare("SELECT status, ended_at FROM runs WHERE id=?").get(hostedRun)).toEqual({ status: "cancelled", ended_at: 300 });
+  expect(hostedStatuses(f)).toEqual(["cancelled"]);
+});
+
+it.each(["delivered", "ESRCH"] as const)("keeps cancellation after %s at the supervisor even if the child signal fails", async outcome => {
+  const f = hostedFixture(); f.exit();
+  f.behavior.signal = async target => {
+    if (target === child) throw Object.assign(new Error("Operation not permitted"), { code: "EPERM" });
+    f.exit(target);
+    if (outcome === "ESRCH") throw Object.assign(new Error("No such process"), { code: "ESRCH" });
+  };
+  queueStopMode(f.options.globalDb, stopped, "hard");
+  expect((await f.runtime.enforceStopped(stopped)).evidence).toMatchObject({ kind: "pending", reason: expect.stringContaining("EPERM") });
+  expect(f.effects).toEqual([[0, "SIGKILL", supervisor], [0, "SIGKILL", child]]);
+  expect(f.runStatus(hostedRun).status).toBe("cancelled");
+  expect(hostedStatuses(f)).toEqual(["cancelled"]);
+});
+
+it("rebinds a surviving hosted pair after Core has cancelled its run", async () => {
+  const f = hostedFixture(); f.exit();
+  queueStopMode(f.options.globalDb, stopped, "hard");
+  expect((await f.runtime.enforceStopped(stopped)).evidence.kind).toBe("pending");
+  expect(f.effects).toEqual([[0, "SIGKILL", supervisor]]);
+  expect(f.runStatus(hostedRun).status).toBe("cancelled");
+  expect(await f.io.probe(child)).toMatchObject({ kind: "live" });
+  // The saved capture cannot contain work forked after the first attempt.
+  f.add(hostedTool, "new-hosted-tool", false);
+  f.descendants.set(supervisor, [child, hostedTool]);
+  f.behavior.signal = async target => f.exit(target);
+  expect((await createLocalRuntime(f.options, f.io).enforceStopped(stopped)).evidence.kind).toBe("confirmed");
+  expect(f.effects).toEqual([[0, "SIGKILL", supervisor], [0, "SIGKILL", supervisor], [0, "SIGKILL", child], [0, "SIGKILL", hostedTool]]);
+  expect(hostedStatuses(f)).toEqual(["cancelled"]);
+});
+
 it("Kill now stops separately hosted workers before confirming their run and reports a held job", async () => {
   const f = hostedFixture();
   f.add(hostedTool, "hosted-tool", false);
@@ -309,8 +431,8 @@ it("Kill now stops separately hosted workers before confirming their run and rep
   queueStopMode(f.options.globalDb, stopped, "hard");
   const result = await f.runtime.enforceStopped(stopped);
   expect(f.effects).toEqual([[0, "SIGKILL", pid], [0, "SIGKILL", supervisor], [0, "SIGKILL", child], [0, "SIGKILL", hostedTool]]);
-  expect(statusAtEffect).toEqual(["running", "running", "running", "running"]);
-  expect(statusAtAbsence[0]).toBe("running");
+  expect(statusAtEffect).toEqual(["running", "cancelled", "cancelled", "cancelled"]);
+  expect(statusAtAbsence[0]).toBe("cancelled");
   expect(f.runStatus(hostedRun).status).toBe("cancelled");
   expect(f.runStatus("foreign-run").status).toBe("running");
   expect(result.evidence).toMatchObject({ kind: "pending", blockers: [{ kind: "job", id: jobId }] });
@@ -362,7 +484,8 @@ it("retains hosted child authority on the same boot after the supervisor exits",
   queueStopMode(f.options.globalDb, stopped, "hard");
   expect((await f.runtime.enforceStopped(stopped)).evidence.kind).toBe("pending");
   expect(f.effects).toEqual([[0, "SIGKILL", pid], [0, "SIGKILL", supervisor]]);
-  expect(f.runStatus(hostedRun).status).toBe("running");
+  expect(f.runStatus(hostedRun).status).toBe("cancelled");
+  expect(await f.io.probe(supervisor)).toMatchObject({ kind: "live" });
   f.exit(supervisor); f.exit(holder); f.terminal.state = "finished";
   expect((await createLocalRuntime(f.options, f.io).enforceStopped(stopped)).evidence.kind).toBe("confirmed");
   expect(f.effects).toEqual([[0, "SIGKILL", pid], [0, "SIGKILL", supervisor], [0, "SIGKILL", child]]);
@@ -379,7 +502,7 @@ it("discards hosted signal authority across a boot change", async () => {
   const result = await createLocalRuntime(f.options, f.io).enforceStopped(stopped);
   expect(result).toMatchObject({ bootId: bootB, evidence: { kind: "pending" } });
   expect(f.effects).toEqual([[0, "SIGKILL", supervisor]]);
-  expect(f.runStatus(hostedRun).status).toBe("running");
+  expect(f.runStatus(hostedRun).status).toBe("cancelled");
 });
 
 it("does not signal a different process that reuses the captured child's PID", async () => {

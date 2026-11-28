@@ -154,6 +154,21 @@ describe("usage footer layout", () => {
     expect(renderUsageFooter(variant, 200)[1]).toBe(rendered);
   });
 
+  it("shows a lower bound for partially priced pane history and omits wholly unknown cost", () => {
+    const totals = new FooterAccumulator();
+    const entry = (model: string) => ({ type: "message", timestamp: "2026-11-28T00:00:00Z", message: {
+      role: "assistant", provider: "github-copilot", model,
+      usage: { input: 10000, output: 0, cacheRead: 0, cacheWrite: 0 },
+    } });
+    totals.append([entry("gpt-6.1-sol"), entry("unknown-model")]);
+    const pane = input({ inPane: true, totals: totals.snapshot(), subagent: { contextTokens: 10000, creditsKnown: false } });
+    expect(renderUsageFooter(pane, 120)[0]).toContain("≥2.0 AIC");
+    totals.reset([entry("unknown-model")]);
+    expect(renderUsageFooter({ ...pane, totals: totals.snapshot() }, 120)[0]).not.toMatch(/AIC|\?/);
+    totals.reset([entry("gpt-6.1-sol")]);
+    expect(renderUsageFooter({ ...pane, totals: totals.snapshot() }, 120)[0]).toContain("≥2.0 AIC");
+  });
+
   it("retains nonzero fractional AIC rather than presenting estimated zero", () => {
     const variant = input();
     variant.totals.aic = 0.0323;

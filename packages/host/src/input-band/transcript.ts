@@ -2,21 +2,14 @@ import type { Theme } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, truncateToWidth, type Component } from "@earendil-works/pi-tui";
 import { bindHalfBox, bindToolCardShell, edgeInk, halfEdge, icon, isHalfEdge, isImageRow, joinToolCards, stripRow, type IconStyle } from "@spider/ui";
 import type { InputBandHost } from "./index.js";
-import { formatMessageTime } from "../message-time.js";
-import { frameUserMessage, moveUserFrame, userFrameEnabled } from "../copy-buttons/index.js";
 
 const PATCH = Symbol.for("spider.transcript.render");
 const OSC_START = "\x1b]133;A\x07";
 const OSC_END = "\x1b]133;B\x07\x1b]133;C\x07";
 type Container = Component & { children: Component[] };
-type Options = { inputBand: boolean; theme: () => Theme; iconStyle: () => IconStyle;
-  live: { pending?: { text: string; timestamp: number } }; timestamp: (id: string) => number | undefined };
+type Options = { inputBand: boolean; theme: () => Theme; iconStyle: () => IconStyle };
 type Decorator = (this: Container, render: Component["render"], width: number, options: Options) => string[];
 type Slot = { options?: Options; decorate: Decorator };
-const USER_TIME = Symbol.for("spider.transcript.user-time");
-const USER_MOUSE = Symbol.for("spider.transcript.user-hover-mouse");
-type UserTimeSlot = { options?: Options; times: WeakMap<object, number>; frames?: WeakMap<object, { width: number; height: number; inset: number; innerWidth: number }>;
-  mouse?: (component: Container, event: Parameters<NonNullable<Component["handleMouse"]>>[0], previous: Component["handleMouse"]) => ReturnType<NonNullable<Component["handleMouse"]>> };
 
 function patch(prototype: Container | undefined, options: Options, decorate: Decorator): () => void {
   if (!prototype || typeof prototype.render !== "function") return () => {};
@@ -83,77 +76,20 @@ export function installTranscriptBands(host: InputBandHost, options: Options): (
         part.every(row => /^[ \t]*$/u.test(row.replace(/\x1b\[(?:(?:0|22|23|24|27|29|39|49)(?:;|(?=m)))*m/gu, ""))) : undefined,
     });
   }));
-  // Pi passes entry metadata on restore, but live components only receive text.
-  // Its message_start event precedes the synchronous component construction.
-  const user = host.UserMessageComponent?.prototype as (Container & { rebuild?: () => void; [USER_TIME]?: UserTimeSlot; [USER_MOUSE]?: boolean }) | undefined;
-  if (user && typeof user.rebuild === "function") {
-    if (!Object.hasOwn(user, USER_TIME)) {
-      const rebuild = user.rebuild;
-      const slot: UserTimeSlot = { times: new WeakMap(), frames: new WeakMap() };
-      Object.defineProperty(user, USER_TIME, { value: slot });
-      user.rebuild = function () {
-        rebuild.call(this);
-        const pending = slot.options?.live.pending;
-        if (pending && field(this, "messageId") === undefined && field(this, "text") === pending.text) {
-          slot.times.set(this, pending.timestamp);
-          slot.options!.live.pending = undefined;
-        }
-      };
-    }
-    const slot = user[USER_TIME]!;
-    slot.frames ??= new WeakMap();
-    if (!Object.hasOwn(user, USER_MOUSE)) {
-      const handleMouse = user.handleMouse;
-      Object.defineProperty(user, USER_MOUSE, { value: true });
-      user.handleMouse = function (event) {
-        return slot.mouse ? slot.mouse(this, event, handleMouse) : handleMouse?.call(this, event);
-      };
-    }
-    slot.options = options;
-    slot.mouse = (component, event, previous) => {
-      const layout = slot.frames?.get(component);
-      if (!userFrameEnabled() || !layout || layout.width !== event.width || layout.height !== event.height) {
-        return previous?.call(component, event);
-      }
-      if (event.type === "move") moveUserFrame(component);
-      if (event.x < layout.inset || event.x >= layout.inset + layout.innerWidth || event.y < 1 || event.y >= event.height - 1) return undefined;
-      return previous?.call(component, { ...event, x: event.x - layout.inset, y: event.y - 1, width: layout.innerWidth, height: event.height - 2 });
-    };
-    off.push(() => { if (slot.options === options) { slot.options = undefined; slot.mouse = undefined; } });
-  }
+  // Older releases left these wrappers on Pi's prototype across /reload.
+  // Disable their callbacks so rebuild and mouse dispatch fall through to Pi.
+  const user = host.UserMessageComponent?.prototype as (Container & { [key: symbol]: { options?: unknown; mouse?: unknown } | undefined }) | undefined;
+  const legacy = user?.[Symbol.for("spider.transcript.user-time")];
+  if (legacy) { legacy.options = undefined; legacy.mouse = undefined; }
   const sentCache = new WeakMap<Container, { rows: string[]; width: number; caret: string; output: string[] }>();
-  const timeCache = new WeakMap<Container, { timestamp: number; offset: number; label: string }>();
   off.push(patch(host.UserMessageComponent?.prototype, options, function (render, width, opts) {
-    user?.[USER_TIME]?.frames?.delete(this);
     const markdown = this.children?.[0];
     const padding = field(markdown, "paddingX");
     if (this.children?.length !== 1 || !host.Markdown || !(markdown instanceof host.Markdown)
       || field(markdown, "paddingY") !== 1 || typeof padding !== "number" || padding < 0) return render.call(this, width);
     const outerWidth = width;
     const stock = () => render.call(this, outerWidth);
-    const band = opts.inputBand && padding >= 1;
-    const framed = userFrameEnabled() && width >= (band ? 2 * padding + 6 : 3);
-    if (!band && !framed) return stock();
-    if (framed) width -= 2;
-    const id = field(this, "messageId");
-    const timestamp = typeof id === "string" ? opts.timestamp(id) : user?.[USER_TIME]?.times.get(this);
-    const date = typeof timestamp === "number" ? new Date(timestamp) : undefined;
-    let label = "";
-    if (typeof timestamp === "number" && date && Number.isFinite(date.getTime())) {
-      const offset = date.getTimezoneOffset();
-      let cachedTime = timeCache.get(this);
-      if (!cachedTime || cachedTime.timestamp !== timestamp || cachedTime.offset !== offset) {
-        cachedTime = { timestamp, offset, label: formatMessageTime(date) };
-        timeCache.set(this, cachedTime);
-      }
-      label = cachedTime.label;
-    }
-    if (!band) {
-      const output = render.call(this, width);
-      if (!output.length || output.some(isImageRow)) return stock();
-      user?.[USER_TIME]?.frames?.set(this, { width: outerWidth, height: output.length + 2, inset: 1, innerWidth: width });
-      return frameUserMessage(this, output, outerWidth, label);
-    }
+    if (!opts.inputBand || padding < 1) return stock();
     if (width < 2 * padding + 4) return stock().map(row => isImageRow(row) ? row : truncateToWidth(row, outerWidth, ""));
     const inner = width - 2;
     const contentWidth = inner;
@@ -177,9 +113,7 @@ export function installTranscriptBands(host: InputBandHost, options: Options): (
         OSC_END + halfEdge(colors.ink, width, "bottom")];
       sentCache.set(this, { rows: markdownRows, width, caret, output });
     }
-    if (!framed) return output;
-    user?.[USER_TIME]?.frames?.set(this, { width: outerWidth, height: output.length + 2, inset: 3, innerWidth: contentWidth });
-    return frameUserMessage(this, output, outerWidth, label);
+    return output;
   }));
   return () => { for (const dispose of off) dispose(); };
 }

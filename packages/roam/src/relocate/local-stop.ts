@@ -13,7 +13,7 @@ import { decodeManagedHome, readManagedHome, sameManagedHome } from "./home";
 import { object } from "./journal";
 import { localRecordRows, readLocalRecord, readStopPlacement, writeLocalRecord } from "./local-records";
 import type { LocalDurableTerminal, LocalIO, LocalRuntime } from "./local";
-import { createStopWork, type HostedRunBinding } from "./local-stop-work";
+import { createStopWork, type HostedCancellation, type HostedRunBinding } from "./local-stop-work";
 import type { OwnerGeneration, StopBlocker, StopMode, StopObservation } from "./session-stop-types";
 import type { RelocateAdapterOptions, RelocateHome, SessionId, StoppedHome } from "./types";
 
@@ -164,7 +164,7 @@ function budget(clock: Clock, readyMs: number) {
       return value;
     } finally { closeWindow?.(); }
   }
-  return { end, remaining, read, cancel, signal: controller.signal };
+  return { end, remaining, assert, read, cancel, signal: controller.signal };
 }
 
 export function createLocalStop(options: RelocateAdapterOptions, io: LocalIO, withSessionState: StateLock): Pick<LocalRuntime, "enforceStopped" | "observeStopped"> {
@@ -449,9 +449,47 @@ export function createLocalStop(options: RelocateAdapterOptions, io: LocalIO, wi
       else await readHome();
       return true;
     }
+    async function signalHosted(target: Child, location: Location, group: HostedCapture, first: boolean): Promise<void> {
+      async function send(cancellation?: HostedCancellation): Promise<void> {
+        let mayHaveSignalled = false;
+        try {
+          if (first && !await canSignal(target, location, group))
+            throw new StopCheck(`The hosted process could not be rechecked before signalling (PID ${target.pid}).`);
+          await time.read(async () => {
+            mayHaveSignalled = true;
+            try { await io.signal(target.pid, "SIGKILL"); }
+            catch (error) {
+              const code = (error as NodeJS.ErrnoException | null)?.code;
+              if (code !== "ESRCH") {
+                mayHaveSignalled = false;
+                const detail = typeof code === "string" && /^[A-Z0-9_]{1,32}$/.test(code) ? ` (${code})` : "";
+                throw new StopCheck(`Could not signal hosted process ${target.pid}${detail}.`);
+              }
+            }
+            cancellation?.sent();
+          });
+        } catch (error) {
+          // A timeout after calling signal isn't a rejected kill. Never undo
+          // the cancellation if the syscall may have already taken effect.
+          if (cancellation && !mayHaveSignalled) {
+            let restored = false;
+            try { restored = cancellation.restore(); } catch { /* Report the failed restore below. */ }
+            if (!restored) throw new StopCheck(`${error instanceof StopCheck ? error.message : unavailable} The hosted run cancellation could not be restored.`);
+          }
+          throw error;
+        }
+      }
+      if (!first) return send();
+      const found = await work.withHostedRun(id, group.binding, async cancel => {
+        time.assert();
+        await send(cancel());
+      });
+      if (!found) throw new StopCheck("The verified hosted run no longer matches its recorded store.");
+    }
     async function signalTargets(signal: Signal, location: Location): Promise<boolean> {
       let sent = false;
-      const targets: { target: Identity | Child; group?: HostedCapture }[] = [];
+      const signalled = new Set<HostedCapture>();
+      const targets: ({ target: Identity | Child; group?: undefined } | { target: Child; group: HostedCapture })[] = [];
       const hostedPids = new Set(hosted.flatMap(group => group.members.map(member => member.pid)));
       if (capture) targets.push({ target: capture.owner }, ...capture.children.filter(child => verifiedChild(child) && !hostedPids.has(child.pid))
         .map(target => ({ target })));
@@ -468,8 +506,13 @@ export function createLocalStop(options: RelocateAdapterOptions, io: LocalIO, wi
         }
         if (!await canSignal(target, location, group)) continue;
         if (signal === "SIGTERM" && hard()) break;
-        try { await time.read(() => io.signal(target.pid, signal)); }
-        catch (error) { if ((error as NodeJS.ErrnoException | null)?.code !== "ESRCH") throw error; }
+        if (group) {
+          await signalHosted(target, location, group, !signalled.has(group));
+          signalled.add(group);
+        } else {
+          try { await time.read(() => io.signal(target.pid, signal)); }
+          catch (error) { if ((error as NodeJS.ErrnoException | null)?.code !== "ESRCH") throw error; }
+        }
         await guard();
         sent = true;
       }

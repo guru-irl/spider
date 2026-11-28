@@ -62,8 +62,13 @@ it("shows zero for a fresh session and unknown DB counts for a resumed session w
 });
 
 type Handler = (event: unknown, ctx: ExtensionContext) => unknown;
+function introProject() {
+  const cwd = temporaryCwd();
+  execFileSync("git", ["init", "-q", cwd]);
+  return cwd;
+}
 function fixture(options: { cwd?: string; session?: SessionManager; mode?: ExtensionContext["mode"]; admitted?: boolean } = {}) {
-  const cwd = options.cwd ?? temporaryCwd();
+  const cwd = options.cwd ?? introProject();
   const session = options.session ?? SessionManager.inMemory(cwd);
   const handlers = new Map<string, Handler>(), printed: string[] = [];
   const commands = new Map<string, Handler>(), shortcuts = new Map<string, (ctx: ExtensionContext) => unknown>();
@@ -130,8 +135,7 @@ it("offers spin, counterweight and weave in the config picker and defaults to sp
 
 describe("interactive intro lifecycle", () => {
   it("keeps Hinge selectable and falls back to the spun web for an unknown stored value", async () => {
-    const cwd = temporaryCwd();
-    execFileSync("git", ["init", "-q", cwd]);
+    const cwd = introProject();
     const root = paths.projectRoot(cwd);
     mkdirSync(root, { recursive: true });
     const f = fixture({ cwd });

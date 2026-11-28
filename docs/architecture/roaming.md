@@ -637,6 +637,8 @@ Use `--no-settings` to omit the local `settings.json` from the copy.
 For a managed v0 session, run `spider roam stop <session>` on the Mac hub.
 Add `--now` to skip graceful shutdown. Stop saves a stopped home, but is pending
 until the home machine confirms that the session and its owned work have exited.
+If a local background job holds Stop, Stop stays pending until the job exits.
+Wait for the job or end it by hand. Its PIDs are in the job's `job.json`.
 A quit does not save Stop. Check cached `spider roam status`, then use
 `spider roam start <session>` after confirmation. A lost action reply is unknown;
 check status before retrying. Neither command repairs legacy intent. For legacy

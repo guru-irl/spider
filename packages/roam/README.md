@@ -555,8 +555,10 @@ advice can reach an installed runtime instead of another bin-mode refusal.
 
 Run `spider roam stop <session>` on the Mac hub to stop a managed v0 session.
 Use `--now` to skip graceful shutdown. Stop remains pending until exit is
-confirmed. Read cached `spider roam status`, then run `spider roam start <session>`
-after confirmation. A lost action reply is unknown; read status before retrying.
+confirmed. If a local background job holds Stop, Stop stays pending until the job
+exits. Wait for the job or end it by hand. Its PIDs are in the job's `job.json`.
+Read cached `spider roam status`, then run `spider roam start <session>` after
+confirmation. A lost action reply is unknown; read status before retrying.
 For legacy intent and launch repairs, use the
 [legacy upgrade procedure](../../docs/guide/roaming-upgrade.md#settle-old-work-only-after-approval).
 The following launch reconciliation details describe the retained private legacy

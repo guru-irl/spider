@@ -1,8 +1,8 @@
 import { chmodSync, mkdirSync, renameSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import { appendRunEvent, migrate, openDb } from "@spider/db-core";
+import { appendRunEvent, migrate, openDb, paths } from "@spider/db-core";
 import { createReplica } from "@spider/db-core/testutil";
 import { recordLocation } from "@spider/db-core/roam/catalog";
 import { localEntries, writeLocal } from "@spider/db-core/roam/local-state";
@@ -178,7 +178,7 @@ it("does not signal before the exact stopped replica is durable", async () => {
 
 it("a wedged shutdown socket costs at most five seconds", async () => {
   const f = fixture(); f.owner(); f.replicate(stopped);
-  const root = resolve(".spider/scratch/s5w");
+  const root = join(paths.scratch("worktree", process.cwd()), "s5w");
   const path = sessionControlPath(root, id), sockets = new Set<Socket>();
   mkdirSync(root, { mode: 0o700, recursive: true });
   mkdirSync(dirname(path), { mode: 0o700, recursive: true });
@@ -785,7 +785,7 @@ it("does not signal a recycled PID even with the same birth value after reboot",
 it("an old shutdown cannot touch a new owner", async () => {
   const f = fixture(); f.owner(); f.replicate(stopped);
   const release = deferred<void>(), reply = deferred<number>(), actualShutdowns: number[] = [];
-  const runtimeRoot = resolve(".spider/scratch/s5r");
+  const runtimeRoot = join(paths.scratch("worktree", process.cwd()), "s5r");
   const newPid = 83005;
   const socket = await serveRelocateShutdown({ sessionId: id, machineId: machine, runtimeRoot, admittedEpoch: 9,
     home: () => f.options.homes.read(id), admittedOwner: async () => ({ pid: newPid, startIdentity: "new-owner", bootId: bootA }),

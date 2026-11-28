@@ -1,13 +1,14 @@
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { SessionManager, type ExtensionAPI, type ExtensionContext, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import { SessionManager, Theme, type ExtensionAPI, type ExtensionContext, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { parseColor, stripTerminalSequences, visibleWidth, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { openDb, paths, WORKTREE_SCHEMA } from "@spider/db-core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { coerce, getField, TabbedReader, type IntroTheme } from "@spider/ui";
 import { configValues } from "../control.js";
 import { testScratchPath } from "./testutil.js";
+import glass from "../../../herdr/assets/themes/dracula-plus-glass.json" with { type: "json" };
 
 import { readIntroStats, registerIntro } from "../intro/index.js";
 import { resourcesDocument } from "../intro/resources.js";
@@ -135,8 +136,12 @@ it("offers spin, counterweight and weave in the config picker and defaults to sp
 });
 
 it("renders the system prompt without a gutter and wraps at the full width", () => {
-  const doc = resourcesDocument({ prompt: "abcdefghijkl\nsecond line", skills: [], extensions: [], prompts: [] }, theme);
-  const rows = doc.tabs[0]!.content.render(12).map(stripTerminalSequences);
+  const colors = Object.fromEntries(Object.entries(glass.colors).map(([role, value]) => [role, glass.vars[value as keyof typeof glass.vars] ?? value]));
+  const realTheme = new Theme(colors as ConstructorParameters<typeof Theme>[0], colors as ConstructorParameters<typeof Theme>[1], "truecolor");
+  const doc = resourcesDocument({ prompt: "abcdefghijkl\nsecond line", skills: [], extensions: [], prompts: [] }, realTheme);
+  const rendered = doc.tabs[0]!.content.render(12);
+  expect(rendered.at(-1)).toContain("\x1b[48;");
+  const rows = rendered.map(stripTerminalSequences);
   expect(rows.slice(rows.lastIndexOf("") + 1)).toEqual(["abcdefghijkl", "second line "]);
 });
 

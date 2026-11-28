@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 import { createHash } from 'node:crypto';
 
-export const groupCount = 4;
+export const groupCount = 5;
 export const rootTest = /^packages\/[^/]+\/src\/.+\.test\.ts$/;
 export const sorted = values => [...new Set(values)].sort();
 const sha256 = /^[\da-f]{64}$/;

@@ -360,6 +360,91 @@ it("restores the hosted run if the boot check fails after cancellation and befor
   expect(hostedStatuses(f)).toEqual(["cancelled", "running"]);
 });
 
+it("does not resurrect a hosted run when both processes finish during the last recheck", async () => {
+  const f = hostedFixture(); f.exit();
+  const writerDb = openDb(f.runDbPath, { fileMustExist: true, checkpointOnClose: false });
+  cleanup.push(() => writerDb.close());
+  const probe = f.io.probe;
+  let finished = false;
+  f.io.probe = async target => {
+    if (!finished && f.runStatus(hostedRun).status === "cancelled") {
+      finished = true;
+      writerDb.transaction(() => {
+        const changed = writerDb.prepare(`UPDATE runs SET status='done', ended_at=100, result='Natural exit'
+          WHERE id=? AND pid=? AND status IN ('queued','running','paused')`).run(hostedRun, child).changes;
+        if (changed) emitStatus(writerDb, { runId: hostedRun, sessionId: id, status: "done" });
+      })();
+      f.exit(supervisor); f.exit(child);
+    }
+    return probe(target);
+  };
+  queueStopMode(f.options.globalDb, stopped, "hard");
+
+  expect((await f.runtime.enforceStopped(stopped)).evidence.kind).toBe("pending");
+  expect(finished).toBe(true);
+  expect(f.effects).toEqual([]);
+  expect(f.runStatus(hostedRun).status).toBe("cancelled");
+  expect(hostedStatuses(f)).toEqual(["cancelled"]);
+});
+
+it("does not scan Herdr ownership between hosted cancellation and the first signal", async () => {
+  const f = hostedFixture(); f.exit();
+  const terminals = f.io.terminals;
+  f.io.terminals = async (...args) => {
+    if (f.runStatus(hostedRun).status === "cancelled" && !f.effects.length) throw new Error("Slow ownership read");
+    return terminals(...args);
+  };
+  f.behavior.signal = async target => f.exit(target);
+  queueStopMode(f.options.globalDb, stopped, "hard");
+
+  expect((await f.runtime.enforceStopped(stopped)).evidence.kind).toBe("confirmed");
+  expect(f.effects).toEqual([[0, "SIGKILL", supervisor], [0, "SIGKILL", child]]);
+  expect(hostedStatuses(f)).toEqual(["cancelled"]);
+});
+
+it("uses the hosted discovery locations again for cancellation within the original budget", async () => {
+  const f = hostedFixture(); f.exit();
+  f.options.globalDb.prepare("UPDATE roam_locations SET cwd=? WHERE session_id=?").run(f.options.root, id);
+  f.options.limits = { ...f.options.limits, readyMs: 11_000 };
+  f.options.git.run = async (cwd, argv) => {
+    if (cwd !== f.options.root || argv.join(" ") !== "git rev-parse --show-toplevel") throw new Error("Unexpected Git call");
+    f.advance(3_000);
+    return Buffer.from(cwd);
+  };
+  f.behavior.signal = async target => f.exit(target);
+  queueStopMode(f.options.globalDb, stopped, "hard");
+
+  expect((await f.runtime.enforceStopped(stopped)).evidence.kind).toBe("pending");
+  expect(f.effects).toEqual([[9_000, "SIGKILL", supervisor]]);
+  expect(hostedStatuses(f)).toEqual(["cancelled"]);
+});
+
+it("keeps hosted cancellation when the budget expires after calling signal", async () => {
+  const f = hostedFixture(); f.exit();
+  f.behavior.signal = async target => {
+    f.exit(target);
+    f.advance(f.options.limits.readyMs);
+  };
+  queueStopMode(f.options.globalDb, stopped, "hard");
+
+  expect((await f.runtime.enforceStopped(stopped)).evidence).toMatchObject({ kind: "pending", reason: expect.stringContaining("ran out of time") });
+  expect(f.effects).toEqual([[0, "SIGKILL", supervisor]]);
+  expect(f.runStatus(hostedRun).status).toBe("cancelled");
+  expect(hostedStatuses(f)).toEqual(["cancelled"]);
+});
+
+it("signals freshly verified hosted processes but does not confirm with its own unreadable proof", async () => {
+  const f = hostedFixture(); f.exit();
+  f.options.globalDb.prepare("INSERT INTO roam_cursors(peer_machine,peer_stream,last_seq) VALUES ('',?,0)")
+    .run(`spider-local:relocate-stop-proof:[${JSON.stringify(id)},`);
+  f.behavior.signal = async target => f.exit(target);
+  queueStopMode(f.options.globalDb, stopped, "hard");
+
+  expect((await f.runtime.enforceStopped(stopped)).evidence.kind).toBe("pending");
+  expect(f.effects).toEqual([[0, "SIGKILL", supervisor], [0, "SIGKILL", child]]);
+  expect(hostedStatuses(f)).toEqual(["cancelled"]);
+});
+
 it("does not undo a changed cancellation after the first signal is rejected", async () => {
   const f = hostedFixture(); f.exit();
   f.behavior.signal = async () => {

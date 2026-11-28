@@ -71,7 +71,7 @@ it.each([
   { name: "unknown", factor: 2, provider: "unknown", cost: 0.3, want: "$0.30" },
   { name: "mixed", factor: 2, provider: "github-copilot", cost: 0.06, other: 0.4, want: "12 AIC + $0.40" },
   { name: "tiny", provider: "github-copilot", cost: 0.0001, want: "<0.1 AIC" },
-  { name: "separators", provider: "github-copilot", cost: 12.345, want: "1,235 AIC" },
+  { name: "large", provider: "github-copilot", cost: 12.345, want: "1.2k AIC" },
 ])("renders $name credits on every surface using real host conversion", item => {
   const f = fixture();
   // Replace only fixture events, retaining the compaction count through the next record.
@@ -110,6 +110,20 @@ it.each([
   const messages: any[] = [];
   makeAsyncNotifier({ db: f.db, formatRunCost, pi: { sendMessage: (message: any) => messages.push(message) } })(f.runs.get(f.id), "done", "fixture output");
   expect(messages[0].content).toContain(want);
+});
+
+it("prices a Copilot call when Pi omits the cost object", () => {
+  const f = fixture();
+  f.db.prepare("DELETE FROM run_events WHERE run_id=?").run(f.id);
+  const missing = { input: 10000, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 10000 };
+  recordRunUsage(f.db, f.id, { provider: "github-copilot", model: "gpt-6.2-sol", usage: missing as typeof usage });
+  const formatRunCost = makeRunCostFormatter(() => undefined);
+  const row = createRunSource(f.db, "owner").getRun(f.id);
+  expect(renderSpiderResult({ details: { run: row } }, { expanded: false }, theme, { args: { action: "run" }, formatRunCost }).render(120).join("\n"))
+    .toContain("2.0 AIC");
+  const messages: any[] = [];
+  makeAsyncNotifier({ db: f.db, formatRunCost, pi: { sendMessage: (message: any) => messages.push(message) } })(f.runs.get(f.id), "done", "fixture output");
+  expect(messages[0].content).toContain("2.0 AIC");
 });
 
 it("uses the long-context rate for a recorded individual Copilot call", () => {

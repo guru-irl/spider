@@ -22,7 +22,10 @@ export function sumUsage(items: readonly UsageLike[]): UsageLike {
   for (const usage of items) {
     for (const key of ["input", "output", "cacheRead", "cacheWrite", "totalTokens"] as const) total[key] += usage[key];
     for (const key of ["cacheWrite1h", "reasoning"] as const) if (usage[key] !== undefined) total[key] = (total[key] ?? 0) + usage[key];
-    for (const key of ["input", "output", "cacheRead", "cacheWrite", "total"] as const) total.cost[key] += usage.cost[key];
+    for (const key of ["input", "output", "cacheRead", "cacheWrite", "total"] as const) {
+      const value = usage.cost?.[key];
+      if (typeof value === "number" && Number.isFinite(value)) total.cost[key] += value;
+    }
   }
   return total;
 }
@@ -47,7 +50,7 @@ export function runUsageSummary(db: Db, runId: string): RunUsageSummary {
       continue;
     }
     if (!record?.provider || !record.model || !record.usage) continue;
-    costs.push({ provider: record.provider, model: record.model, cost: record.usage.cost?.total, usage: record.usage,
+    costs.push({ provider: record.provider, model: record.model, cost: record.usage.cost?.total ?? 0, usage: record.usage,
       at: typeof record.priceAt === "number" && Number.isFinite(record.priceAt) ? record.priceAt : event.ts, aggregate: record.individual !== true });
     if (record.purpose === "compaction" && record.compactionCount !== undefined) compactionCount = (compactionCount ?? 0) + record.compactionCount;
     const key = JSON.stringify([record.provider, record.model]);

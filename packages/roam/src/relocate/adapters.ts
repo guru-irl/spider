@@ -279,8 +279,12 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
       try{const result=await rpc(home.machineId,{version:1,kind:"install",plan,captured,home});if(!result.ok)return result;const installed=object(result.value.installed);parsePlacement(installed.placement);object(installed.session);return {ok:true,value:installed as unknown as InstalledSession};}catch{return refusal("install-failed","The destination install acknowledgement is unavailable.");}
     },
   };
-  return {ports,setHome:shared,stop,start,supervisor:{machineId:sourceMachine,clock:options.clock,entries:local.entries,owner:local.owner,
+  const supervisor: StopSupervisorPorts = {
+    machineId:sourceMachine,clock:options.clock,entries:local.entries,owner:local.owner,
     stop:id=>local.stop(id),stopStopped:local.enforceStopped,activate:local.activate,start:local.start,
-    report(sessionId,refusal){writeLocal(options.globalDb,"relocate-supervisor-refusal",sessionId??"service",refusal);}},
+    report(sessionId,refusal){writeLocal(options.globalDb,"relocate-supervisor-refusal",sessionId??"service",refusal);},
+    clearRefusal(sessionId){writeLocal(options.globalDb,"relocate-supervisor-refusal",sessionId,undefined);},
+  };
+  return {ports,setHome:shared,stop,start,supervisor,
     async dispose(){/* Per-call local stores and staging handles are already closed. */}};
 }

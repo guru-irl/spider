@@ -21,7 +21,7 @@ import { createStopCommand } from "./session-stop";
 import { createStartCommand } from "./session-start";
 import { createSessionStopStore, displacedByForce, hasStopProof, projectSessionStatus, readCachedSessionStatus } from "./session-stop-store";
 import type { SessionOutcome, SessionStatus, StartRequest, StopRequest } from "./session-stop-types";
-import { createRelocateAdapters, type StopRelocateAdapters } from "./adapters";
+import { createRelocateAdapters } from "./adapters";
 import { createV0SyncTransport, createV0ArtifactTransport, guardV0PeerTransport, handleRelocateAgent, refusal } from "./remote";
 import { checkMacSourceWriters, exactHome, localHerdrConnection } from "./local";
 import { parseCaptured } from "./journal";
@@ -41,7 +41,7 @@ export interface V0RuntimeOverrides {
 }
 export interface V0Runtime {
   options: RelocateAdapterOptions;
-  adapters: StopRelocateAdapters;
+  adapters: ReturnType<typeof createRelocateAdapters>;
   homes: HubHomeStore;
   operations: SessionOperations;
   sync: ReturnType<typeof createSync>;

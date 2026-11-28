@@ -1,10 +1,12 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { SessionManager, type ExtensionAPI, type ExtensionContext, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { parseColor, stripTerminalSequences, visibleWidth, type TuiMouseEvent } from "@earendil-works/pi-tui";
-import { openDb, WORKTREE_SCHEMA } from "@spider/db-core";
+import { openDb, paths, WORKTREE_SCHEMA } from "@spider/db-core";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { TabbedReader, type IntroTheme } from "@spider/ui";
+import { coerce, getField, TabbedReader, type IntroTheme } from "@spider/ui";
+import { configValues } from "../control.js";
 import { testScratchPath } from "./testutil.js";
 
 import { readIntroStats, registerIntro } from "../intro/index.js";
@@ -119,7 +121,34 @@ function fixture(options: { cwd?: string; session?: SessionManager; mode?: Exten
   };
 }
 
+it("offers spin, counterweight and weave in the config picker and defaults to spin", () => {
+  const field = getField("ui.intro");
+  expect(field).toMatchObject({ type: "enum", default: "spin", enum: ["spin", "counterweight", "weave"] });
+  for (const style of ["spin", "counterweight", "weave"]) expect(coerce(field!, style)).toEqual({ ok: true, value: style });
+  expect(coerce(field!, "typo").ok).toBe(false);
+});
+
 describe("interactive intro lifecycle", () => {
+  it("keeps Hinge selectable and falls back to the spun web for an unknown stored value", async () => {
+    const cwd = temporaryCwd();
+    execFileSync("git", ["init", "-q", cwd]);
+    const root = paths.projectRoot(cwd);
+    mkdirSync(root, { recursive: true });
+    const f = fixture({ cwd });
+    const render = async (value?: string) => {
+      if (value) writeFileSync(join(root, "config.json"), JSON.stringify({ "ui.intro": value }));
+      await f.start();
+      try { return f.header!.render(80).map(stripTerminalSequences).join("\n"); }
+      finally { await f.shutdown("new"); }
+    };
+    const defaultHeader = await render();
+    expect(defaultHeader).toMatch(/[\u2801-\u28ff]/u);
+    expect(defaultHeader).not.toMatch(/[▀▄]/u);
+    expect(await render("counterweight")).toMatch(/[▀▄]/u);
+    expect(await render("typo")).toBe(defaultHeader);
+    expect(configValues(cwd).config["ui.intro"]).toBe("spin");
+  });
+
   it.each(["startup", "new", "resume", "reload", "fork"])("mounts through setHeader on %s", async reason => {
     const f = fixture();
     await f.start(reason);

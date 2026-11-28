@@ -14,7 +14,8 @@ const facts: StartupFacts = {
   session: { compactions: 3, turns: 28, ageMs: 6_120_000, runs: { total: 4, active: 1 }, todos: 2 },
   resources: { context: 1, skills: 60, extensions: 2, prompts: 0, promptTokens: 8_890 },
 };
-const makeHeader = (options?: { reducedMotion?: boolean }) => {
+const intros = ["spin", "counterweight", "weave"] as const;
+const makeHeader = (options?: { reducedMotion?: boolean; intro?: typeof intros[number] }) => {
   expect(ui.StartupHeader).toBeTypeOf("function");
   const requestRender = vi.fn(), openResources = vi.fn();
   const view = new ui.StartupHeader(theme, facts, { requestRender, openResources, reducedMotion: true, ...options });
@@ -31,7 +32,7 @@ afterEach(() => vi.useRealTimers());
 
 describe("Hinge startup header", () => {
   it.each([120, 80, 60])("keeps the approved hierarchy and resource summary at %i columns", width => {
-    const { view } = makeHeader();
+    const { view } = makeHeader({ intro: "counterweight" });
     const rendered = view.render(width), lines = plain(rendered);
     expect(rendered.every(line => visibleWidth(line) <= width)).toBe(true);
     expect(lines).toHaveLength(18);
@@ -89,7 +90,7 @@ describe("Hinge startup header", () => {
 
   it("plays each pose at the agreed instant without moving the text, then stays still", () => {
     vi.useFakeTimers();
-    const { view, requestRender } = makeHeader({ reducedMotion: false });
+    const { view, requestRender } = makeHeader({ intro: "counterweight", reducedMotion: false });
     const initial = view.render(120);
     const allFrames = new Set([initial.join("\n")]);
     const spritePositions = [[0, 19, 3], [200, 19, 4], [460, 19, 8], [800, 24, 6], [1150, 16, 6], [1630, 19, 7], [1780, 19, 7]];
@@ -108,7 +109,7 @@ describe("Hinge startup header", () => {
     }
     expect(allFrames.size).toBe(7);
     const rest = view.render(120);
-    expect(rest).toEqual(makeHeader().view.render(120));
+    expect(rest).toEqual(makeHeader({ intro: "counterweight" }).view.render(120));
     expect(vi.getTimerCount()).toBe(0);
     vi.advanceTimersByTime(30_000);
     expect(requestRender).toHaveBeenCalledTimes(6);
@@ -132,16 +133,81 @@ describe("Hinge startup header", () => {
     expect(openResources).not.toHaveBeenCalled();
   });
 
-  it("clears the pending animation on disposal and schedules none in reduced motion", () => {
+});
+
+describe("Startup artwork options", () => {
+  it.each(intros)("keeps every %s frame the same size and reduced motion jumps to the end", intro => {
     vi.useFakeTimers();
+    const widths = [120, 108, 107, 80, 74, 73, 60, 58, 57, 27, 26, 12, 11];
+    const { view, requestRender } = makeHeader({ intro, reducedMotion: false });
+    const dimensions = (width: number) => view.render(width).map(visibleWidth);
+    const initial = widths.map(dimensions);
+    initial.forEach((rows, i) => expect(Math.max(...rows)).toBeLessThanOrEqual(widths[i]!));
+    const frames = new Set([view.render(120).join("\n")]);
+    requestRender.mockImplementation(() => {
+      expect(widths.map(dimensions)).toEqual(initial);
+      frames.add(view.render(120).join("\n"));
+    });
+    vi.runAllTimers();
+    expect(frames.size).toBeGreaterThan(1);
+    const rest = widths.map(width => view.render(width));
+    const still = makeHeader({ intro });
+    expect(widths.map(width => still.view.render(width))).toEqual(rest);
+    expect(vi.getTimerCount()).toBe(0);
+    const updates = requestRender.mock.calls.length;
+    vi.advanceTimersByTime(30_000);
+    expect(requestRender).toHaveBeenCalledTimes(updates);
+  });
+
+  it("drops, spins a progressively larger logo web and leaves no spider at rest by default", () => {
+    vi.useFakeTimers({ now: 0 });
     const { view, requestRender } = makeHeader({ reducedMotion: false });
-    expect(vi.getTimerCount()).toBeGreaterThan(0);
-    view.dispose();
-    expect(vi.getTimerCount()).toBe(0);
-    vi.advanceTimersByTime(3_000);
-    expect(requestRender).not.toHaveBeenCalled();
-    makeHeader().view.render(60);
-    expect(vi.getTimerCount()).toBe(0);
+    const sample = () => {
+      const rows = view.render(120);
+      const art = plain(rows.slice(0, 15)).map(line => line.slice(0, 41)).join("\n");
+      return { at: Date.now(), art, ink: [...art.matchAll(/[\u2801-\u28ff]/gu)].length,
+        spiderRow: rows.findIndex(line => line.includes(highlight)), spiderCells: rows.join("").split(highlight).length - 1 };
+    };
+    const first = sample(), frames = [first];
+    requestRender.mockImplementation(() => { frames.push(sample()); });
+    vi.runAllTimers();
+    const rest = sample();
+    expect(rest.at).toBeGreaterThanOrEqual(2_000);
+    expect(rest.at).toBeLessThanOrEqual(3_000);
+    expect(frames.slice(1).every(({ at }, i) => at - frames[i]!.at >= 1_000 / 14)).toBe(true);
+    const spider = frames.filter(frame => frame.spiderCells > 0);
+    expect(spider[0]?.spiderRow).toBeLessThan(3);
+    expect(spider.some(frame => frame.spiderRow >= 7)).toBe(true);
+    expect(spider.at(-1)?.spiderRow).toBeLessThan(3);
+    expect(spider.every(frame => frame.spiderCells <= 2)).toBe(true);
+    expect(rest.spiderCells).toBe(0);
+    expect(frames.some(({ ink }) => ink > first.ink + 10 && ink < rest.ink - 10)).toBe(true);
+    expect(rest.ink).toBeGreaterThan(first.ink + 30);
+    expect(rest.art).not.toMatch(/[▀▄]/u);
+  });
+
+  it("weaves the same web without showing a spider", () => {
+    vi.useFakeTimers();
+    const { view, requestRender } = makeHeader({ intro: "weave", reducedMotion: false });
+    const noSpider = () => expect(view.render(120).join("\n")).not.toContain(highlight);
+    noSpider();
+    requestRender.mockImplementation(() => { noSpider(); });
+    vi.runAllTimers();
+    expect(view.render(120)).toEqual(makeHeader({ intro: "spin" }).view.render(120));
+  });
+
+  it.each(intros)("unrefs the %s timers and clears pending redraws on disposal", intro => {
+    vi.useFakeTimers();
+    const timeout = vi.spyOn(globalThis, "setTimeout");
+    try {
+      const { view, requestRender } = makeHeader({ intro, reducedMotion: false });
+      expect(vi.getTimerCount()).toBeGreaterThan(0);
+      expect(timeout.mock.results.every(result => result.value.hasRef() === false)).toBe(true);
+      view.dispose();
+      expect(vi.getTimerCount()).toBe(0);
+      vi.advanceTimersByTime(3_000);
+      expect(requestRender).not.toHaveBeenCalled();
+    } finally { timeout.mockRestore(); }
   });
 });
 

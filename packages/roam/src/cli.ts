@@ -15,7 +15,7 @@ import { HOSTING_WARNING_CODE } from "./hosting-warning";
 import { peerEnabledDiagnostics } from "./peer-enabled";
 import { readMoveBindingDiagnostics } from "./move-diagnostics";
 import { isMoveSetupDiagnostic } from "./setup-diagnostics";
-import { controlRefusal, controlText, sourceCleanupStatusText, parsePublicControl, resolveControlMachine, safeControlOutcome } from "./commands";
+import { controlRefusal, controlText, sourceCleanupStatusText, parsePublicControl, parseSessionAction, resolveControlMachine, safeControlOutcome } from "./commands";
 import type { RunDisabledForget } from "./disabled-forget-contract";
 import { ReadinessParseError } from "@spider/db-core/roam/readiness";
 import { randomUUID } from "node:crypto";
@@ -65,8 +65,8 @@ const HELP = `Usage: spider <command>
   spider roam intercom enroll --graph <file> [--operation <id>]
   spider roam intercom cancel <pair-id>
   spider roam intercom revoke <pair-id> [--fence-epoch <historical-epoch>] [--json]
-  spider roam stop <session> [--now]
-  spider roam start <session>
+  spider roam stop <session> [--now] [--json]
+  spider roam start <session> [--json]
   spider roam recover|cancel <operation-id>
   spider roam claim <session> <machine>
   spider roam forget <machine> --confirm "destroyed <machine UUID or alias>"
@@ -76,7 +76,8 @@ const HELP = `Usage: spider <command>
   spider roam relocate <session> <machine>
   spider roam set-home <session> <machine> --force
 
-Add --json at the end of a control for machine-readable output.
+For other controls, add --json at the end for machine-readable output.
+Stop and Start accept their flags in any order. Use -- before a session name starting with a dash.
 For sync or doctor, use -- <machine> or --machine <machine> for names starting with a dash.
 Prefer --use-destination-auth --yes for a destination that is already signed in.
 This mode selects no hub agent files, including auth, models, settings, and skills.
@@ -262,8 +263,8 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
       ...(result.repairCommand ? { repairCommand: result.repairCommand } : {}) }, json, `${result.message.split("\n").map(clean).join("\n")}\n`);
   }
   if (argv[0] === "roam" && (argv[1] === "stop" || argv[1] === "start")) {
-    const json = argv.at(-1) === "--json", control = parsePublicControl(argv);
-    if (!control || control.kind !== "stop" && control.kind !== "start")
+    const { json, control } = parseSessionAction(argv);
+    if (!control)
       return emitSessionRefusal(io, "invalid-arguments", json, undefined, 2);
     try {
       const config = readLocalIdentity(root);

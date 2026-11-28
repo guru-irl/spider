@@ -128,7 +128,7 @@ it.each([
 });
 
 it("repaints cached sent rows when the accent changes", () => {
-  const changedColors = { ...colors, accent: "#d07030" };
+  const changedColors: typeof colors = { ...colors, accent: "#d07030" };
   const alternative = new Theme(changedColors as ConstructorParameters<typeof Theme>[0],
     changedColors as ConstructorParameters<typeof Theme>[1], "truecolor");
   let current = theme;

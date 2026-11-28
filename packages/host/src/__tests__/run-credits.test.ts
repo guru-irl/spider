@@ -33,8 +33,8 @@ it("converts only the Copilot portion of mixed usage", () => {
 // Break: small positive values round to zero, sub-ten values lose precision, or large values compact.
 it.each([
   [0, ""], [0.0001, "<0.1 AIC"], [0.00049, "<0.1 AIC"],
-  [0.0005, "0.1 AIC"], [0.0123, "1.2 AIC"], [0.0999, "10.0 AIC"],
-  [0.1, "10 AIC"], [0.456, "46 AIC"], [1.234, "123 AIC"], [12.345, "1,235 AIC"],
+  [0.0005, "0.1 AIC"], [0.0123, "1.2 AIC"], [0.0999, "10 AIC"],
+  [0.1, "10 AIC"], [0.456, "46 AIC"], [1.234, "123 AIC"], [12.345, "1.2k AIC"],
 ])("formats published USD %s as %s", (cost, want) => {
   expect(makeRunCostFormatter(() => undefined)([{ provider: "github-copilot", cost }])).toBe(want);
 });

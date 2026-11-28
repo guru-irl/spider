@@ -1,16 +1,13 @@
 import type { RunCostFormatter } from "@spider/ui";
 import { priceCall } from "./usage/price.js";
+import { formatAic } from "./usage/aic-display.js";
 
 type RunUsageSnapshot = { calibration?: { status?: string; factor?: number | null } };
 
-function credits(value: number, lowerBound = false): string {
-  if (lowerBound) {
-    if (value < 0.1) return "0";
-    if (value < 10) return (Math.floor(value * 10 + 1e-9) / 10).toFixed(1);
-    return Math.floor(value + 1e-9).toLocaleString("en-US");
-  }
-  if (value > 0 && value < 0.05) return "<0.1";
-  return value < 10 ? value.toFixed(1) : Math.round(value).toLocaleString("en-US");
+function lowerBound(value: number): string {
+  if (value < 0.1) return "0";
+  if (value + 1e-9 < 10) return (Math.floor(value * 10 + 1e-9) / 10).toFixed(1);
+  return Math.floor(value + 1e-9).toLocaleString("en-US");
 }
 
 /** Reads the footer's existing worker snapshot, never the usage ledger. */
@@ -45,7 +42,10 @@ export function makeRunCostFormatter(snapshot: () => RunUsageSnapshot | undefine
     const factor = calibration?.status === "calibrated" && typeof calibration.factor === "number"
       && Number.isFinite(calibration.factor) && calibration.factor > 0 ? calibration.factor : 1;
     const parts: string[] = [];
-    if (hasCopilot && (!incomplete || copilot > 0)) parts.push(`${incomplete ? "≥" : ""}${credits(copilot * factor, incomplete)} AIC`);
+    if (hasCopilot && (!incomplete || copilot > 0)) {
+      const amount = copilot * factor;
+      parts.push(`${incomplete ? `≥${lowerBound(amount)}` : formatAic(amount)} AIC`);
+    }
     if (hasOther) parts.push(`$${other.toFixed(2)}`);
     return parts.join(" + ");
   };

@@ -105,6 +105,27 @@ it("reuses sent-message rows until Pi's Markdown changes", () => {
   expect(plain(message.render(24))).toContain(" ❯ New");
 });
 
+it.each([
+  ["one line", "Please check the test results.", 3, ["▌❯ Please check the test results."]],
+  ["wrapped", "Please include the test names, their failure messages, and the relevant details so I can see what needs attention without opening each log individually.", 5, [
+    "▌❯ Please include the test names, their failure messages,",
+    "▌  and the relevant details so I can see what needs",
+    "▌  attention without opening each log individually.",
+  ]],
+] as const)("draws the accent bar on a %s sent message", (_name, text, count, body) => {
+  stop = activate({ "ui.icons": "nerd" });
+  const width = 60;
+  const rows = new UserMessageComponent(text).render(width);
+  expect(rows).toHaveLength(count);
+  expect(rows.every(row => visibleWidth(row) === width)).toBe(true);
+  expect(plain(rows).slice(1, -1)).toEqual(body);
+  expect(rows[0].startsWith(`${START}\x1b[38;2;130;170;255m▖\x1b[39m`)).toBe(true);
+  for (const row of rows.slice(1, -1)) {
+    expect(row.startsWith("\x1b[38;2;130;170;255m▌\x1b[39m")).toBe(true);
+  }
+  expect(rows.at(-1)?.startsWith(`${END}\x1b[38;2;130;170;255m▘\x1b[39m`)).toBe(true);
+});
+
 it("uses the strip color in a sent message and keeps its OSC zones", () => {
   stop = activate({ "ui.icons": "nerd" });
   const width = 32;

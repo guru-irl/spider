@@ -3,37 +3,38 @@ import { join, relative, isAbsolute, sep } from "node:path";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { lstat, realpath } from "node:fs/promises";
-import { getBinding, openDbReadOnly, projectRoot } from "@spider/db-core";
 import { mapWorkspace } from "@spider/db-core/roam/repo-map";
 import { discoverOrdinarySource } from "./ordinary-source";
 import { parseLocationStores, recordLocation } from "@spider/db-core/roam/catalog";
 import { localEntries, readLocal, writeLocal } from "@spider/db-core/roam/local-state";
-import { openRoamPathReadOnly } from "@spider/db-core/roam/reads";
 import { inspectSession } from "../session-file";
 import { seedSession, enableMemoryCapture } from "@spider/db-core/roam/seed";
 import { createStorePort } from "../stores";
-import { parsePlacement, object, text, readInstalledPlacement } from "./journal";
+import { parsePlacement, object, text } from "./journal";
 import { homedir } from "node:os";
 import { setImmediate as yieldTurn, setTimeout as delay } from "node:timers/promises";
 import { inspectIdLock, claimIdLock, localBootId, type IdLockObservation } from "@spider/herdr/sessions/id-lock";
 import { withProcessLock } from "@spider/herdr/sessions/registry";
 import { processStartIdentity } from "@spider/herdr/jobs/handoff";
 import { safeLaunchEnvironment, type PiSpawnRequest } from "@spider/herdr/sessions/launcher";
-import type { SessionId as HerdrSessionId } from "@spider/herdr/contracts";
+import { HERDR_KINDS, type SessionId as HerdrSessionId } from "@spider/herdr/contracts";
 import { invokeCli, observeCoreIdentity } from "@spider/herdr/client/hc";
 import { hubCoreSelection } from "../launchd";
 import { loadHerdrConfig } from "../host-config";
 import type { Operation, Clock } from "../contracts";
 import { createLocalExactHc, resolveParticipantPi } from "../launcher";
+import { createLocalStop } from "./local-stop";
+import type { StopObservation } from "./session-stop-types";
 import { requestSessionControl } from "../session-socket";
-import type { MovingHome, RelocateAdapterOptions, RelocateHome, RunningHome, SessionId, SessionOwner, SessionPlacement, SessionMachinePorts, SupervisorEntry, V0Result, RelocatePlan } from "./types";
+import type { MovingHome, RelocateAdapterOptions, RelocateHome, RunningHome, SessionId, SessionOwner, SessionPlacement, SessionMachinePorts, StoppedHome, SupervisorEntry, V0Result, RelocatePlan } from "./types";
 import { refusal } from "./remote";
 import { insideDirectory, isPiTitle, localProcessTree, localGroupBlockers, locklessPiInCheckout, processName, type SessionProcessTree } from "./local-process";
 import { localWriterBlockers } from "./local-writers";
 import { piLaunchArgv, toolPath } from "./launch-environment";
 
 type LocalLaunch = { sessionId: string; machineId: string; epoch: number; cwd: string; file: string };
-type LocalTerminal = { terminal: string; state: "live" | "finished"; pid: number | null; owned?: true; launch?: LocalLaunch };
+type LocalTerminal = { terminal: string; state: "live" | "finished"; pid: number | null; owned?: true; labelled?: true; launch?: LocalLaunch };
+const auxiliaryKinds = new Set<string>([...Object.values(HERDR_KINDS).filter(kind => kind !== HERDR_KINDS.session), "roam-proxy"]);
 function finishedTerminal(terminal: string, row: Record<string,unknown>): LocalTerminal {
   const signaled = Number.isSafeInteger(row.signal) && (row.signal as number) > 0;
   if (row.reason === "exited" && !Number.isSafeInteger(row.exit_code) && !signaled) throw new Error("Invalid terminal exit");
@@ -48,10 +49,12 @@ export interface LocalIO {
   tree(pid: number): Promise<SessionProcessTree>;
   groupBlockers(groups: readonly number[]): Promise<readonly string[]>;
   writerBlockers(sessionId: SessionId, placement?: SessionPlacement, requireCheckout?: boolean): Promise<readonly string[]>;
-  signal(pid: number): Promise<void>;
-  shutdown(operation: Operation): Promise<boolean>;
+  signal(pid: number, signal: "SIGTERM" | "SIGKILL"): Promise<void>;
+  shutdown(operation: Operation, timeoutMs?: number): Promise<boolean>;
+  bootId?(): Promise<string>;
+  fileLease?(file: string): Promise<{ pid: number; startIdentity: string; bootId?: string } | null>;
   pause(ms: number): Promise<void>;
-  terminals(sessionId: string, admittedPid?: number, includeLaunch?: boolean): Promise<readonly LocalTerminal[]>;
+  terminals(sessionId: string, admittedPid?: number, includeLaunch?: boolean, stop?: { timeoutMs: number }): Promise<readonly LocalTerminal[]>;
   launch(request: {home:RunningHome;placement:SessionPlacement}): Promise<{terminal:string}>;
 }
 export function exactHome(a: RelocateHome | null, b: RelocateHome): boolean {
@@ -135,12 +138,13 @@ export function createLocalIO(options: RelocateAdapterOptions): LocalIO {
       const held = await claimIdLock(lockRoot,id,{pid:process.pid,startIdentity},probeLocalProcess,{bootId:localBootId});
       await held.release();
     },
-    async signal(pid) { process.kill(pid,"SIGTERM"); },
-    async shutdown(operation) { try { return (await requestSessionControl(join(options.root,"roam","s"),operation,{timeoutMs:options.limits.controlMs})).code === 0; } catch { return false; } },
+    async signal(pid, signal) { process.kill(pid,signal); },
+    async shutdown(operation, timeoutMs = options.limits.controlMs) { try { return (await requestSessionControl(join(options.root,"roam","s"),operation,{timeoutMs})).code === 0; } catch { return false; } },
     pause:ms=>delay(ms),
-    async terminals(id,admittedPid,includeLaunch) {
-      async function list(args: readonly string[], pidFilter?: number): Promise<LocalTerminal[]> {
-        const reply = await invokeCli(binary,args,env,options.limits.replyBytes,undefined,{timeoutMs:options.limits.controlMs});
+    async terminals(id,admittedPid,includeLaunch,stop) {
+      const timeoutMs = stop?.timeoutMs ?? options.limits.controlMs;
+      async function list(args: readonly string[], pidFilter?: number, labelled = false): Promise<LocalTerminal[]> {
+        const reply = await invokeCli(binary,args,env,options.limits.replyBytes,undefined,{timeoutMs});
         if (!reply || typeof reply !== "object" || !("terminals" in reply) || !Array.isArray(reply.terminals)) throw new Error("Terminal list unavailable");
         return (await Promise.all(reply.terminals.map(async (value: unknown) => {
           if (!value || typeof value !== "object") throw new Error("Invalid terminal");
@@ -153,7 +157,7 @@ export function createLocalIO(options: RelocateAdapterOptions): LocalIO {
           if (pidFilter !== undefined && pid !== null && pid !== pidFilter) return null;
           let labels: unknown = row.labels, detail: Record<string,unknown> | undefined;
           if (pid === null || labels == null || includeLaunch) {
-            detail = object(await invokeCli(binary,["get",row.address,"--json"],env,options.limits.replyBytes,undefined,{timeoutMs:options.limits.controlMs}));
+            detail = object(await invokeCli(binary,["get",row.address,"--json"],env,options.limits.replyBytes,undefined,{timeoutMs}));
             if (detail.address !== row.address) throw new Error("Terminal identity changed");
             if (detail.state === "finished" && "reason" in detail) return pidFilter === undefined ? finishedTerminal(row.address,detail) : null;
             if (detail.state !== "live" || !("pid" in detail)) throw new Error("Terminal identity changed");
@@ -164,8 +168,14 @@ export function createLocalIO(options: RelocateAdapterOptions): LocalIO {
           if (pid !== null && (!Number.isSafeInteger(pid) || (pid as number) <= 0)) throw new Error("Unknown terminal process");
           if (pidFilter !== undefined && pid !== pidFilter) return null;
           const terminal: LocalTerminal = {terminal:row.address,state:"live",pid:pid as number|null};
+          if (includeLaunch && labelled) terminal.labelled = true;
           if (labels && typeof labels === "object") {
             const tags = labels as Record<string,unknown>;
+            const kind = tags["spider.kind"];
+            // Views and job terminals may share the session label. They are
+            // never pi authority; a claim on the ID-lock PID is a conflict.
+            if (stop && pid !== admittedPid && typeof kind === "string" && auxiliaryKinds.has(kind) && !("spider.roam.epoch" in tags)) return null;
+            if (includeLaunch && ("spider.session" in tags || "spider.roam.epoch" in tags || kind === "session")) terminal.labelled = true;
             if (tags["spider.kind"] === "session" && tags["spider.session"] === id && tags["spider.machine"] === options.config.machineId &&
                 typeof tags["spider.roam.epoch"] === "string" && /^[1-9]\d*$/.test(tags["spider.roam.epoch"]) &&
                 !("spider.roam.operation" in tags)) terminal.owned = true;
@@ -180,7 +190,7 @@ export function createLocalIO(options: RelocateAdapterOptions): LocalIO {
           return terminal;
         }))).filter(terminal => terminal !== null);
       }
-      const tagged = await list(["ls","--all","--json","--label",`spider.session=${id}`]);
+      const tagged = await list(["ls","--all","--json","--label",`spider.session=${id}`],undefined,true);
       if (admittedPid === undefined || tagged.some(terminal=>terminal.pid === admittedPid)) return tagged;
       return [...tagged,...await list(["ls","--json"],admittedPid)];
     },
@@ -267,13 +277,13 @@ export async function stopLocalSession(sessionId: SessionId, moving: MovingHome 
         const member = await io.probe(child.pid);
         if (member.kind === "unknown") return busy([processName(child)]);
         if (member.kind !== "live" || member.startIdentity !== child.startIdentity) continue;
-        try { await io.signal(child.pid); }
+        try { await io.signal(child.pid,"SIGTERM"); }
         catch (error) { if ((error as NodeJS.ErrnoException | null)?.code !== "ESRCH") throw error; }
       }
       const shutdown = observed && moving && await io.shutdown({id:`${moving.moveId}-shutdown`,machineId:moving.machineId,expectedEpoch:moving.epoch,kind:"session-shutdown",args:{sessionId,moveId:moving.moveId,v0:true}});
       if (!shutdown && (await io.probe(pid)).kind !== "absent") {
         if (!await stillOwned()) return busy([processName(root)]);
-        try { await io.signal(pid); }
+        try { await io.signal(pid,"SIGTERM"); }
         catch (error) { if ((error as NodeJS.ErrnoException | null)?.code !== "ESRCH") throw error; }
       }
       for (;;) {
@@ -432,12 +442,14 @@ export interface LocalRuntime extends SessionMachinePorts {
   owner(id: SessionId, placement?: SessionPlacement): Promise<SessionOwner>;
   stop(id: SessionId, moving?: MovingHome | null, beforeOrdinaryCapture?: boolean): Promise<V0Result<void>>;
   entries(): Promise<readonly SupervisorEntry[]>;
-  checkLaunchReady(home: RunningHome, placement: SessionPlacement, cwd?: string): V0Result<void>;
+  enforceStopped(home: StoppedHome): Promise<StopObservation>;
+  observeStopped(home: StoppedHome): Promise<StopObservation>;
 }
 export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO = createLocalIO(options)): LocalRuntime {
-  function withSessionState<T>(id: SessionId, run: () => Promise<T>): Promise<T> {
-    return withProcessLock(join(options.root,"herdr"),`v0-state:${id}`,run);
+  function withSessionState<T>(id: SessionId, run: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    return withProcessLock(join(options.root,"herdr"),`v0-state:${id}`,run,{ signal });
   }
+  const stopped = createLocalStop(options, io, withSessionState);
   async function inspectOwner(id: SessionId, placement?: SessionPlacement): Promise<{owner:SessionOwner;blockers?:readonly string[]}> {
     try {
       const lock = await io.inspect(id), terminals = await io.terminals(id), live = terminals.filter(t=>t.state === "live");
@@ -479,61 +491,6 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
       return {ok:true,value:{terminal:current.terminal}};
     } catch { return refusal("start-pending","The session owner cannot be confirmed."); }
   }
-  function checkLaunchReady(home: RunningHome, placement: SessionPlacement, cwd = placement.cwd): V0Result<void> {
-    const ready = {ok:true,value:undefined} as const;
-    if (!home.moveId) return ready;
-    const doctor = "Run spider roam doctor on the destination before retrying.";
-    const restore = "Restore the installed checkout before trying again.";
-    const retry = "Wait for sync to finish, then try again shortly.";
-    let installed: SessionPlacement | undefined;
-    try { installed = readInstalledPlacement(options.journal,home.moveId); }
-    catch { return refusal("journal-unavailable","The relocation installation journal could not be read.",doctor); }
-    // Reassignment changes the move ID without installing another copy. The
-    // existing placement still names the origin on a previously used box.
-    if (!installed && placement.historyMachine === home.machineId) return ready;
-    if (installed && (installed.sessionId !== home.sessionId || installed.machineId !== home.machineId ||
-        installed.repoKey !== placement.repoKey || installed.workspaceId !== placement.workspaceId || installed.cwd !== placement.cwd)) {
-      return refusal("home-conflict","The launch does not match the installed session checkout.",restore);
-    }
-    const expected = installed ?? placement;
-    let file: string;
-    try {
-      const mapped = options.globalDb.prepare("SELECT path FROM roam_workspace_maps WHERE repo_key=? AND workspace_id=?")
-        .get(expected.repoKey,expected.workspaceId) as {path:string}|undefined;
-      if (!mapped) return refusal("repo-unmapped","The installed session has no local workspace mapping.",doctor);
-      if (!insideDirectory(mapped.path,expected.cwd)) return refusal("home-conflict","The installed session checkout mapping has changed.",restore);
-      file = join(mapped.path,".spider","project.db");
-      // Startup records the session in the bound project, or in the caller's
-      // worktree. Prove that this is the same database we are about to check.
-      const openFrom = `Open it from ${mapped.path} and try again.`;
-      if (join(projectRoot(cwd),"project.db") !== file) return refusal("home-conflict",
-        "This is not the installed checkout for the session.",openFrom);
-      const bound = getBinding(options.globalDb,home.sessionId);
-      if (bound && join(projectRoot(bound),"project.db") !== file) return refusal("home-conflict",
-        "Pi would record this session outside the installed checkout.",
-        `Restore the session's project binding first. ${openFrom}`);
-    } catch { return refusal("repo-unmapped","The destination workspace mapping could not be checked.",doctor); }
-
-    // Replication can commit the running home before the checkout's worktree row.
-    // Never use a pending batch or an unmapped replica as startup evidence.
-    let row: {origin_machine:string}|undefined;
-    try {
-      const db = openRoamPathReadOnly(file,path => openDbReadOnly(path,{busyTimeoutMs:1_000}));
-      try { row = db?.prepare("SELECT origin_machine FROM sessions WHERE id=?").get(home.sessionId) as typeof row; }
-      finally { db?.close(); }
-    } catch (error) {
-      const code = (error as {code?:unknown}|null)?.code;
-      if (typeof code === "string" && (code.startsWith("SQLITE_BUSY") || code.startsWith("SQLITE_LOCKED"))) {
-        return refusal("start-pending","The destination checkout database is busy.","Try again shortly.");
-      }
-      return refusal("destination-copy-missing","The destination checkout database could not be checked.",doctor);
-    }
-    if (!row) return refusal("start-pending","The session data has not arrived in the destination checkout yet.",retry);
-    if (row.origin_machine !== expected.historyMachine) return refusal("home-conflict",
-      `Session ${home.sessionId} has a different origin in this checkout: expected ${expected.historyMachine}, found ${row.origin_machine}.`,
-      "This checkout needs manual repair. Run spider roam doctor on the destination for diagnostics before retrying.");
-    return ready;
-  }
   async function start(home: RunningHome,placement: SessionPlacement): Promise<V0Result<{terminal:string}>> {
     try { return await withSessionState(home.sessionId,async()=>{
       if (!await runnable(home,placement)) return refusal("start-pending","The local running home does not authorize launch.");
@@ -543,8 +500,6 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
       if (current.kind !== "free") return refusal("start-pending","A session owner or pending terminal is still present.");
       // Reread immediately before the only spawn call.
       if (!await runnable(home,placement)) return refusal("start-pending","The home changed before launch.");
-      const ready = checkLaunchReady(home,placement);
-      if (!ready.ok) return ready;
       const launched = await io.launch({home,placement});
       return {ok:true,value:launched};
     }); } catch { return refusal("start-pending","The launch reply is pending; retry without starting another copy."); }
@@ -643,9 +598,9 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
     }
     return result;
   }
-  return {owner,start,confirm,stop,locate,publishHome,activate,entries,checkLaunchReady};
+  return {owner,start,confirm,stop,locate,publishHome,activate,entries,...stopped};
 }
-export function createLocalSessionMachinePorts(options: RelocateAdapterOptions): SessionMachinePorts & Pick<LocalRuntime, "checkLaunchReady"> {
+export function createLocalSessionMachinePorts(options: RelocateAdapterOptions): SessionMachinePorts {
   const local=createLocalRuntime(options);
-  return {locate:local.locate,publishHome:local.publishHome,activate:local.activate,start:local.start,confirm:local.confirm,checkLaunchReady:local.checkLaunchReady};
+  return {locate:local.locate,publishHome:local.publishHome,activate:local.activate,start:local.start,confirm:local.confirm};
 }

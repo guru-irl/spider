@@ -132,5 +132,5 @@ function webArt(frames: WebFrame[]): IntroArt {
   return { frames, draw: (theme, width, index) => drawFrame(theme, width, frames[index]!) };
 }
 
-export const SPIN = webArt(spinFrames());
-export const WEAVE = webArt(weaveFrames());
+export const SPIN: IntroArt = webArt(spinFrames());
+export const WEAVE: IntroArt = webArt(weaveFrames());

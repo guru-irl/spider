@@ -53,7 +53,6 @@ export function registerAccentPicker(pi: Pick<ExtensionAPI, "on" | "registerComm
     }, { placement: "belowEditor" });
     cancelRestore = cancel;
   });
-  pi.on("session_shutdown", () => { cancelRestore = undefined; });
 
   pi.registerCommand("color", {
     description: "Preview or save a Dracula accent; /color reset restores Spider blue",

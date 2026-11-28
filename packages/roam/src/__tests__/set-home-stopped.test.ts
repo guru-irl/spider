@@ -1,8 +1,8 @@
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import { openDb } from "@spider/db-core";
+import { openDb, paths } from "@spider/db-core";
 import { recordLocation } from "@spider/db-core/roam/catalog";
 import { writeLocal } from "@spider/db-core/roam/local-state";
 import { createReplica } from "@spider/db-core/testutil";
@@ -51,7 +51,7 @@ function clockFixture() {
 }
 
 function useSyntheticTerminals() {
-  vi.stubEnv("HC_SOCKET", resolve(".spider/scratch/stopped-force-hc.sock"));
+  vi.stubEnv("HC_SOCKET", join(paths.scratch("worktree", process.cwd()), "stopped-force-hc.sock"));
   vi.stubEnv("HC_SESSION", "stopped-force-fixture");
   const launched: string[] = [];
   vi.spyOn(hc, "invokeCli").mockImplementation(async (_binary, argv) => {
@@ -391,7 +391,7 @@ it.each(["ahead", "equal"] as const)("refuses repeated stopped force while a dur
 it("recovers a moving home as stopped on the Mac without the disabled hub", async () => {
   const f = fixture(moving, false);
   // Production one-shot recovery opens spider.db and checks the private identity files.
-  const runtimeRoot = mkdtempSync(join(resolve(".spider/scratch"), "sf-"));
+  const runtimeRoot = mkdtempSync(join(paths.scratch("worktree", process.cwd()), "sf-"));
   cleanup.push(() => rmSync(runtimeRoot, { force: true, recursive: true }));
   const roam = join(runtimeRoot, "roam");
   mkdirSync(roam, { mode: 0o700 });
@@ -425,7 +425,7 @@ it("recovers a moving home as stopped on the Mac without the disabled hub", asyn
 it("returns a stopped assignment through the v0 hub socket without claiming exit", async () => {
   const f = fixture();
   await f.stopOnA();
-  const root = mkdtempSync(join(resolve(".spider/scratch"), "sf-"));
+  const root = mkdtempSync(join(paths.scratch("worktree", process.cwd()), "sf-"));
   cleanup.push(() => rmSync(root, { force: true, recursive: true }));
   const control = await serveV0Control(root, f.runtime.services);
   cleanup.push(() => control.close());

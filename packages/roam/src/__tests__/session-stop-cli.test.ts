@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { createConnection, createServer } from "node:net";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { migrate, openDb, paths } from "@spider/db-core";
 import { writeLocal } from "@spider/db-core/roam/local-state";
 import { main } from "../cli";
@@ -25,7 +25,7 @@ const roots: string[] = [];
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 
 it("public stop and start never reach a legacy socket", async () => {
-  const root = mkdtempSync(join(resolve(".spider/scratch"), "s12-")); roots.push(root);
+  const root = mkdtempSync(join(paths.scratch("worktree", process.cwd()), "s12-")); roots.push(root);
   vi.stubEnv("HOME", root); vi.stubEnv("SPIDER_GLOBAL_ROOT", root);
   vi.stubEnv("HC_SOCKET", join(root, "hc.sock")); vi.stubEnv("HC_SESSION", "stop-cli-test");
   writeEnabledConfig(root, { peers: [{ machineId: box, alias: "box", node: "/node", pi: "/pi", cli: "/spider", core: "/hc", globalRoot: "/global" }] });
@@ -83,7 +83,7 @@ it("public stop and start never reach a legacy socket", async () => {
 });
 
 it("distinguishes confirmed, pending, refused and lost replies without a saved claim", async () => {
-  const root = mkdtempSync(join(resolve(".spider/scratch"), "s12-")); roots.push(root);
+  const root = mkdtempSync(join(paths.scratch("worktree", process.cwd()), "s12-")); roots.push(root);
   vi.stubEnv("HOME", root); vi.stubEnv("SPIDER_GLOBAL_ROOT", root); writeEnabledConfig(root);
   const db = openDb(join(root, "spider.db")); migrate(db, "global", { machineId: HUB_ID, globalRoot: root });
   db.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at,state,destination) VALUES (?,?,7,NULL,100,'running',NULL)").run(id, box);
@@ -111,7 +111,7 @@ it("distinguishes confirmed, pending, refused and lost replies without a saved c
 });
 
 it.each(["disabled", "box"] as const)("refuses session actions from a %s caller", async mode => {
-  const root = mkdtempSync(join(resolve(".spider/scratch"), "s12-")); roots.push(root);
+  const root = mkdtempSync(join(paths.scratch("worktree", process.cwd()), "s12-")); roots.push(root);
   vi.stubEnv("HOME", root); vi.stubEnv("SPIDER_GLOBAL_ROOT", root);
   writeEnabledConfig(root, mode === "disabled" ? { enabled: false } : { role: "box", machineId: box, hubMachineId: HUB_ID, peers: [] });
   const out: string[] = [], err: string[] = [], io = { out: (s: string) => out.push(s), err: (s: string) => err.push(s) };
@@ -130,7 +130,7 @@ it.each([
 });
 
 it("status reads cached proof and its age with the hub socket closed", async () => {
-  const root = mkdtempSync(join(resolve(".spider/scratch"), "s12-")); roots.push(root);
+  const root = mkdtempSync(join(paths.scratch("worktree", process.cwd()), "s12-")); roots.push(root);
   vi.stubEnv("HOME", root); vi.stubEnv("SPIDER_GLOBAL_ROOT", root);
   writeEnabledConfig(root);
   const db = openDb(join(root, "spider.db"));
@@ -171,7 +171,7 @@ it.each([
   { kind: "relocate-stop-mode", suffix: `[${JSON.stringify(id)},`, recordSession: id, wording: "mode" },
   { kind: "relocate-managed", suffix: `[${JSON.stringify(id)},`, recordSession: id, wording: "repair" },
 ] as const)("reports unreadable $kind with $wording guidance in status", async ({ kind, suffix, recordSession, wording }) => {
-  const root = mkdtempSync(join(resolve(".spider/scratch"), "s12-")); roots.push(root);
+  const root = mkdtempSync(join(paths.scratch("worktree", process.cwd()), "s12-")); roots.push(root);
   vi.stubEnv("HOME", root); vi.stubEnv("SPIDER_GLOBAL_ROOT", root);
   writeEnabledConfig(root);
   const db = openDb(join(root, "spider.db"));

@@ -186,6 +186,8 @@ export function createLocalStop(options: RelocateAdapterOptions, io: LocalIO, wi
     let hosted: HostedCapture[] = [];
     let carried: readonly Identity[] = [];
     let proofUnreadable = false;
+    let runLocations: Awaited<ReturnType<typeof work.hostedRunLocations>> | undefined;
+    const hostedLocations = async () => runLocations ??= await time.read(() => work.hostedRunLocations(id));
     const observation = (evidence: Evidence, observedAt = clock.now()): StopObservation => ({ sessionId: id, machineId, home, bootId, observedAt, evidence });
     const mismatch = () => new StopCheck(home ? "The local home differs from the requested stopped home." : "The stopped home is missing locally.");
     function requireStoppedHome(): void {
@@ -377,7 +379,8 @@ export function createLocalStop(options: RelocateAdapterOptions, io: LocalIO, wi
     async function captureHosted(location: Location): Promise<void> {
       if (!io.durableTerminal) return;
       let changed = false;
-      for (const binding of await time.read(() => work.hostedRuns(id))) {
+      const locations = await hostedLocations();
+      for (const binding of await time.read(() => work.hostedRuns(id, locations))) {
         const { supervisor, child } = binding;
         if (capture?.owner.pid === supervisor.pid || capture?.owner.pid === child.pid) continue;
         const s = await probe(supervisor.pid), c = await probe(child.pid);
@@ -454,12 +457,18 @@ export function createLocalStop(options: RelocateAdapterOptions, io: LocalIO, wi
       else await readHome();
       return true;
     }
-    async function signalHosted(target: Child, location: Location, group: HostedCapture, first: boolean): Promise<void> {
+    async function signalHosted(target: Child, group: HostedCapture, first: boolean): Promise<void> {
       async function send(cancellation?: HostedCancellation): Promise<void> {
         let mayHaveSignalled = false;
         try {
-          if (first && !await canSignal(target, location, group))
-            throw new StopCheck(`The hosted process could not be rechecked before signalling (PID ${target.pid}).`);
+          if (first) {
+            // Full owner, terminal and ancestry checks just passed under
+            // the session lock. Keep the post-cancel window to the birth
+            // and Stop fence checks so a natural exit cannot linger here.
+            if (!hasBirth(target, await probe(target.pid)))
+              throw new StopCheck(`The hosted process could not be rechecked before signalling (PID ${target.pid}).`);
+            await guard();
+          }
           await time.read(async () => {
             mayHaveSignalled = true;
             try { await io.signal(target.pid, "SIGKILL"); }
@@ -477,15 +486,20 @@ export function createLocalStop(options: RelocateAdapterOptions, io: LocalIO, wi
           // A timeout after calling signal isn't a rejected kill. Never undo
           // the cancellation if the syscall may have already taken effect.
           if (cancellation && !mayHaveSignalled) {
-            let restored = false;
-            try { restored = cancellation.restore(); } catch { /* Report the failed restore below. */ }
-            if (!restored) throw new StopCheck(`${error instanceof StopCheck ? error.message : unavailable} The hosted run cancellation could not be restored.`);
+            const bothGone = await Promise.all([gone(group.binding.supervisor), gone(group.binding.child)])
+              .then(absent => absent.every(Boolean), () => false);
+            if (bothGone) cancellation.sent();
+            else {
+              let restored = false;
+              try { restored = cancellation.restore(); } catch { /* Report the failed restore below. */ }
+              if (!restored) throw new StopCheck(`${error instanceof StopCheck ? error.message : unavailable} The hosted run cancellation could not be restored.`);
+            }
           }
           throw error;
         }
       }
       if (!first) return send();
-      const found = await work.withHostedRun(id, group.binding, async cancel => {
+      const found = await work.withHostedRun(id, group.binding, await hostedLocations(), time.read, async cancel => {
         time.assert();
         await send(cancel());
       });
@@ -512,7 +526,7 @@ export function createLocalStop(options: RelocateAdapterOptions, io: LocalIO, wi
         if (!await canSignal(target, location, group)) continue;
         if (signal === "SIGTERM" && hard()) break;
         if (group) {
-          await signalHosted(target, location, group, !signalled.has(group));
+          await signalHosted(target, group, !signalled.has(group));
           signalled.add(group);
         } else {
           try { await time.read(() => io.signal(target.pid, signal)); }

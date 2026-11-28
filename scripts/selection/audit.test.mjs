@@ -45,7 +45,7 @@ const fail = (file, title, messages) => ({ name: `/home/runner/spider/${file}`, 
   { fullName: title, status: 'failed', failureMessages: messages },
 ] });
 const report = shard(fail(a, 'writes an index', ['wrong index']), fail(b, 'starts once', ['Error: Test timed out in 30000ms']));
-const selection = { version: 1, head, selected: { [a]: ['changed test'] }, groups: [[a], [], [], []],
+const selection = { version: 1, head, selected: { [a]: ['changed test'] }, groups: [[a], [], [], [], []],
   changedFiles: [{ status: 'M', file: 'packages/one/src/index.ts' }], mapCommit, mapRunId: '44' };
 const known = [{ file: b, test: 'starts once', message: 'Test timed out in 30000ms', evidence: '#123' }];
 

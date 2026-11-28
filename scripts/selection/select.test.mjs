@@ -539,12 +539,12 @@ test('falls back to the whole suite with a reason when lookup has no usable map'
   assert.equal(result.mapRunId, null);
 });
 
-test('packs four groups longest first using the median recording for a new file', async () => {
+test('packs five groups longest first using the median recording for a new file', async () => {
   const tests = { [a]: row({ ms: 25 }), [b]: row({ ms: 2 }), [c]: row({ ms: 10 }),
     [guard]: row({ ms: 45 }), [docGuard]: row({ ms: 60 }) }; // median = 25
   const options = { inventory: [guard, d, a, c, b], map: map([], tests), changes: [changed('tsconfig.json')] };
   const result = await fixture(options);
-  assert.deepEqual(result.groups, [[guard], [a], [d], [c, b]]);
+  assert.deepEqual(result.groups, [[guard], [a], [d], [c], [b]]);
   assert.equal((await fixture({ ...options, inventory: [...options.inventory].reverse() })).selectionHash, result.selectionHash);
 });
 

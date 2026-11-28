@@ -16,6 +16,44 @@ function input(overrides: Partial<FooterInput> = {}): FooterInput {
 }
 
 describe("usage footer layout", () => {
+  it("labels the billing period in UTC and places cache hits after it", () => {
+    const variant = input({ monthlyBudget: 100, monthUsed: 69, monthPeriodStart: Date.UTC(2026, 10, 1) });
+    expect(renderUsageFooter(variant, 200)[1]).toContain("3.3k AIC · NOV 69% · CH99.3%");
+    expect(renderUsageFooter({ ...variant, monthPeriodStart: Date.UTC(2026, 11, 1) }, 200)[1])
+      .toContain("3.3k AIC · DEC 69% · CH99.3%");
+  });
+
+  it("uses the local month when the billing period is unknown", () => {
+    vi.useFakeTimers();
+    vi.stubEnv("TZ", "America/Los_Angeles");
+    vi.setSystemTime(new Date("2026-12-01T00:05:00Z"));
+    try {
+      expect(renderUsageFooter(input({ monthlyBudget: 100, monthUsed: 69 }), 200)[1]).toContain("NOV 69%");
+    } finally { vi.unstubAllEnvs(); vi.useRealTimers(); }
+  });
+
+  it.each([false, true])("keeps the existing drop priority in pane mode %s", inPane => {
+    const variant = input({ inPane, monthlyBudget: 100, monthUsed: 69, monthPeriodStart: Date.UTC(2026, 10, 1) });
+    const rows = [
+      "14.6%/1.0M · 3.3k AIC · NOV 69% · CH99.3% · ↑3.7M ↓4.0M · R763M W65M",
+      "14.6%/1.0M · 3.3k AIC · NOV 69% · CH99.3% · ↑3.7M ↓4.0M",
+      "14.6%/1.0M · 3.3k AIC · NOV 69% · CH99.3%",
+      "14.6%/1.0M · 3.3k AIC · CH99.3%",
+      "14.6%/1.0M · 3.3k AIC",
+      "14.6%/1.0M",
+    ];
+    const model = "model-alpha · high";
+    for (let i = 0; i < rows.length; i++) {
+      const width = visibleWidth(rows[i]!) + (inPane ? 4 + visibleWidth(model) : 3);
+      const rendered = renderUsageFooter(variant, width)[inPane ? 0 : 1]!;
+      expect(rendered).toBe(`○  ${rows[i]}${inPane ? ` ${model}` : ""}`);
+      const next = rows[i + 1];
+      const left = next ? `○  ${next}` : "○";
+      const narrower = renderUsageFooter(variant, width - 1)[inPane ? 0 : 1]!;
+      expect(narrower).toBe(inPane ? left + " ".repeat(width - 1 - visibleWidth(left) - visibleWidth(model)) + model : left);
+    }
+  });
+
   it("fits every width 40 to 200", () => {
     const variants = [input(), input({ cwd: "~/very/long/目录/".repeat(8), branch: "feature/".repeat(12),
       sessionName: "研究👩🏽‍💻e\u0301会话".repeat(12), statuses: new Map([["z", "\x1b[31m任务 完成\x1b[0m".repeat(20)], ["a", "first\nstatus"]]) }),

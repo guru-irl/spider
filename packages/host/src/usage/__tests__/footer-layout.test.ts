@@ -12,7 +12,7 @@ function input(overrides: Partial<FooterInput> = {}): FooterInput {
     totals: { input: 3700000, output: 4000000, cacheRead: 763000000, cacheWrite: 65000000,
       piCost: 123, aic: 3294, unpricedEntries: 0, aggregateEntries: 1, estimated: true, latestCacheHitRate: 99.3 },
     counter: { availability: "available", snapshot: { creditsUsed: 34, entitlement: 1000, ts: 1234 } },
-    statuses: new Map(), ...overrides };
+    monthPeriodStart: Date.UTC(2026, 10, 1), statuses: new Map(), ...overrides };
 }
 
 describe("usage footer layout", () => {
@@ -28,7 +28,7 @@ describe("usage footer layout", () => {
     vi.stubEnv("TZ", "America/Los_Angeles");
     vi.setSystemTime(new Date("2026-12-01T00:05:00Z"));
     try {
-      expect(renderUsageFooter(input({ monthlyBudget: 100, monthUsed: 69 }), 200)[1]).toContain("NOV 69%");
+      expect(renderUsageFooter(input({ monthlyBudget: 100, monthUsed: 69, monthPeriodStart: undefined }), 200)[1]).toContain("NOV 69%");
     } finally { vi.unstubAllEnvs(); vi.useRealTimers(); }
   });
 
@@ -102,12 +102,15 @@ describe("usage footer layout", () => {
 
   it("row two drops entire lowest priority items", () => {
     const variant = input();
-    const items = ["14.6%/1.0M", "3.3k AIC", "CH99.3%", "month 3%", "↑3.7M ↓4.0M", "R763M W65M"];
-    for (let retained = items.length; retained > 0; retained--) {
-      const expected = items.slice(0, retained).join(" · ");
+    const rows = ["14.6%/1.0M · 3.3k AIC · NOV 3% · CH99.3% · ↑3.7M ↓4.0M · R763M W65M",
+      "14.6%/1.0M · 3.3k AIC · NOV 3% · CH99.3% · ↑3.7M ↓4.0M",
+      "14.6%/1.0M · 3.3k AIC · NOV 3% · CH99.3%", "14.6%/1.0M · 3.3k AIC · CH99.3%",
+      "14.6%/1.0M · 3.3k AIC", "14.6%/1.0M"];
+    for (let i = 0; i < rows.length; i++) {
+      const expected = rows[i]!;
       expect(renderUsageFooter(variant, visibleWidth(expected) + 3)[1]).toBe(`○  ${expected}`);
-      const previous = items.slice(0, retained - 1).join(" · ");
-      expect(renderUsageFooter(variant, visibleWidth(expected) + 2)[1]).toBe(previous ? `○  ${previous}` : "○");
+      const next = rows[i + 1];
+      expect(renderUsageFooter(variant, visibleWidth(expected) + 2)[1]).toBe(next ? `○  ${next}` : "○");
     }
     expect(renderUsageFooter(variant, 1)[1]).toBe("○");
   });
@@ -125,9 +128,9 @@ describe("usage footer layout", () => {
       { availability: "available", snapshot: null },
       { availability: "available", snapshot: { creditsUsed: 0, ts: 1234 } },
       { availability: "available", snapshot: { creditsUsed: 0, entitlement: 0, ts: 1234 } },
-    ] as const) expect(renderUsageFooter(input({ counter }), 200)[1]).not.toContain("month");
+    ] as const) expect(renderUsageFooter(input({ counter }), 200)[1]).not.toMatch(/NOV \d+%/);
     expect(renderUsageFooter(input({ counter: { availability: "available", snapshot: {
-      creditsUsed: 0, entitlement: 1000, ts: 1234 } } }), 200)[1]).toContain("month 0%");
+      creditsUsed: 0, entitlement: 1000, ts: 1234 } } }), 200)[1]).toContain("NOV 0%");
   });
 
   it("absent context matches pi zero while explicit unknown remains unknown", () => {
@@ -456,12 +459,12 @@ it.each([["calibrated",0.56,"1.8k"],["uncalibrated",null,"3.3k"],["implausible",
 
 it("context comes first and credit copy is plain with budget before allowance",()=>{
  const variant=input({context:{percent:45.2,contextWindow:200000},monthlyBudget:200,monthUsed:48});variant.totals.aic=1200;
- const line=renderUsageFooter(variant,200)[1]!;expect(line).toMatch(/^○  45.2%\/200k · 1.2k AIC · CH99.3% · month 24% · ↑/);
+ const line=renderUsageFooter(variant,200)[1]!;expect(line).toMatch(/^○  45.2%\/200k · 1.2k AIC · NOV 24% · CH99.3% · ↑/);
  expect(line.split(" · ")[1]).not.toMatch(/cal|est|[~+?]/);
- expect(renderUsageFooter({...variant,monthUsed:49},200)[1]).toContain("month 25%");
- expect(renderUsageFooter({...variant,monthlyBudget:undefined,counter:{availability:"available",snapshot:{creditsUsed:48,entitlement:400,ts:1}}},200)[1]).toContain("month 12%");
- expect(renderUsageFooter({...variant,counter:{availability:"unavailable",snapshot:null}},200)[1]).toContain("month 24%");
- for(const monthUsed of [null,NaN,Infinity])expect(renderUsageFooter({...variant,monthUsed},200)[1]).not.toContain("month");
+ expect(renderUsageFooter({...variant,monthUsed:49},200)[1]).toContain("NOV 25%");
+ expect(renderUsageFooter({...variant,monthlyBudget:undefined,counter:{availability:"available",snapshot:{creditsUsed:48,entitlement:400,ts:1}}},200)[1]).toContain("NOV 12%");
+ expect(renderUsageFooter({...variant,counter:{availability:"unavailable",snapshot:null}},200)[1]).toContain("NOV 24%");
+ for(const monthUsed of [null,NaN,Infinity])expect(renderUsageFooter({...variant,monthUsed},200)[1]).not.toMatch(/NOV \d+%/);
 });
 
 it.each([[999.96,"1.0k"],[9999.6,"10k"],[999500,"1.0M"],[999999,"1.0M"]])("credits choose units after rounding %s",(count,want)=>{
@@ -470,7 +473,10 @@ it.each([[999.96,"1.0k"],[9999.6,"10k"],[999500,"1.0M"],[999999,"1.0M"]])("credi
 });
 
 describe("usage footer in a Herdr pane", () => {
-  const items = ["14.6%/1.0M", "3.3k AIC", "CH99.3%", "month 3%", "↑3.7M ↓4.0M", "R763M W65M"];
+  const rows = ["14.6%/1.0M · 3.3k AIC · NOV 3% · CH99.3% · ↑3.7M ↓4.0M · R763M W65M",
+    "14.6%/1.0M · 3.3k AIC · NOV 3% · CH99.3% · ↑3.7M ↓4.0M",
+    "14.6%/1.0M · 3.3k AIC · NOV 3% · CH99.3%", "14.6%/1.0M · 3.3k AIC · CH99.3%",
+    "14.6%/1.0M · 3.3k AIC", "14.6%/1.0M"];
   const model = "model-alpha · high";
   const line = (items: string, width: number) => {
     const left = items ? `○  ${items}` : "○";
@@ -479,21 +485,21 @@ describe("usage footer in a Herdr pane", () => {
 
   it("puts the stats and the model on one line, without folder, branch or session name", () => {
     const lines = renderUsageFooter(input({ inPane: true }), 120);
-    expect(lines).toEqual([line(items.join(" · "), 120)]);
+    expect(lines).toEqual([line(rows[0]!, 120)]);
     for (const hidden of ["~/src/demo", "(main)", "demo-session"]) expect(lines[0]).not.toContain(hidden);
   });
 
   it("drops the lowest-priority stats before the model", () => {
-    for (let retained = items.length; retained > 0; retained--) {
-      const expected = items.slice(0, retained).join(" · ");
+    for (let i = 0; i < rows.length; i++) {
+      const expected = rows[i]!;
       const width = visibleWidth(expected) + 4 + visibleWidth(model);
       expect(renderUsageFooter(input({ inPane: true }), width)).toEqual([`○  ${expected} ${model}`]);
-      expect(renderUsageFooter(input({ inPane: true }), width - 1)).toEqual([line(items.slice(0, retained - 1).join(" · "), width - 1)]);
+      expect(renderUsageFooter(input({ inPane: true }), width - 1)).toEqual([line(rows[i + 1] ?? "", width - 1)]);
     }
   });
 
   it("keeps extension statuses on their own line", () => {
-    expect(renderUsageFooter(input({ inPane: true, statuses: new Map([["a", "first\nstatus"]]) }), 120)).toEqual([line(items.join(" · "), 120), "first status"]);
+    expect(renderUsageFooter(input({ inPane: true, statuses: new Map([["a", "first\nstatus"]]) }), 120)).toEqual([line(rows[0]!, 120), "first status"]);
   });
 
   it("fits every width and keeps the thinking level visible", () => {

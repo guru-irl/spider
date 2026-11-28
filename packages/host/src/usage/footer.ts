@@ -27,6 +27,8 @@ export type FooterInput = {
   monthlyBudget?: number;
   /** Shared billing semantics already validated by the mount/worker; null omits month. */
   monthUsed?: number | null;
+  /** UTC start of the billing period used to calculate monthUsed. */
+  monthPeriodStart?: number;
   calibration?: CalibrationResult;
   counter: CounterStateView;
   statuses: ReadonlyMap<string, string>;
@@ -145,21 +147,34 @@ function stats(input: FooterInput, width: number, theme?: Theme): string {
   const display = toAicDisplay(totals.aic, totals.unpricedEntries, calibration);
   const creditText = input.subagent?.creditsKnown === false ? "?" : credits(display.primaryAic ?? 0);
   const items = [contextText, `${creditText} AIC`];
+  let cacheIndex: number | undefined;
   if ((totals.cacheRead > 0 || totals.cacheWrite > 0) && totals.latestCacheHitRate !== null) {
+    cacheIndex = items.length;
     items.push(`CH${totals.latestCacheHitRate.toFixed(1)}%`);
   }
   const snapshot = input.counter.availability === "available" ? input.counter.snapshot : null;
   const positive = (n: number | undefined): n is number => typeof n === "number" && Number.isFinite(n) && n > 0;
   const denominator = positive(input.monthlyBudget) ? input.monthlyBudget : positive(input.counter.snapshot?.entitlement) ? input.counter.snapshot!.entitlement : undefined;
   const used = input.monthUsed !== undefined ? input.monthUsed : snapshot?.creditsUsed;
+  let monthIndex: number | undefined;
   if (!input.subagent && typeof used === "number" && Number.isFinite(used) && used >= 0 && denominator !== undefined) {
     const percent = 100 * (used / denominator);
-    if (Number.isFinite(percent)) items.push(`month ${Math.round(percent)}%`);
+    if (Number.isFinite(percent)) {
+      const period = input.monthPeriodStart === undefined ? null : new Date(input.monthPeriodStart);
+      const month = period && Number.isFinite(period.getTime()) ? period.getUTCMonth() : new Date().getMonth();
+      const name = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"][month];
+      monthIndex = items.length;
+      items.push(`${name} ${Math.round(percent)}%`);
+    }
   }
   if (!input.subagent && (totals.input || totals.output)) items.push(`${icon("text", "arrowUp")}${tokens(totals.input)} ${icon("text", "arrowDown")}${tokens(totals.output)}`);
   if (totals.cacheRead || totals.cacheWrite) items.push(`R${tokens(totals.cacheRead)} W${tokens(totals.cacheWrite)}`);
   // Drop the entire lowest-priority item. Context alone can also be omitted.
   while (items.length && visibleWidth(items.join(" · ")) > width) items.pop();
+  // Fit in priority order, then put the month before cache hits for display.
+  if (cacheIndex !== undefined && monthIndex !== undefined && monthIndex < items.length) {
+    items.splice(cacheIndex, 0, items.splice(monthIndex, 1)[0]!);
+  }
   return items.map((item, index) => {
     if (!theme) return item;
     if (index === 0 && typeof percent === "number" && percent > 70) {

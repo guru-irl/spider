@@ -543,15 +543,7 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): void
       }
     };
     ctx.compact({
-      onComplete: (result) => {
-        compacting = false;
-        const details = result.details as { summaryModel?: unknown } | undefined;
-        const summarizer = typeof details?.summaryModel === "string" ? details.summaryModel : undefined;
-        const label = summarizer
-          ? `summary by ${modelName(registry, summarizer) ?? summarizer.slice(summarizer.indexOf("/") + 1)}`
-          : sessionLabel;
-        notifyLater(`Compaction complete (${label})`, "info");
-      },
+      onComplete: () => { compacting = false; },
       onError: (error) => {
         compacting = false;
         notifyLater(`Compaction failed: ${error.message}`, "error");

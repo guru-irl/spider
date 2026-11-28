@@ -74,7 +74,7 @@ export function registerInputBand(pi: Pick<ExtensionAPI, "on">, host: InputBandH
         const entry = compactionEntry(id, message);
         void openCompactionReader(ctx.ui, { ...message,
           timestamp: entry?.timestamp ?? message.timestamp,
-          model: compactionModel(ctx, entry), bill: compactionBill(entry) ?? bill,
+          model: compactionModel(ctx, entry), bill: compactionBill(entry) ?? (bill ? { tokens: bill.tokens } : undefined),
         }).catch(() => ctx.ui.notify("Could not open the compaction summary.", "error"));
       } : undefined,
     });

@@ -127,8 +127,16 @@ function stats(input: FooterInput, width: number, theme?: Theme): string {
     : `${percentText}/${window}${input.autoCompaction === true ? " (auto)" : ""}`;
   const calibration = input.calibration ?? calibrationFallback();
   const display = toAicDisplay(totals.aic, totals.unpricedEntries, calibration);
-  const creditText = input.subagent?.creditsKnown === false ? "?" : formatAic(display.primaryAic ?? 0);
-  const items = [contextText, `${creditText} AIC`];
+  const partial = totals.unpricedEntries > 0 || input.subagent?.creditsKnown === false;
+  const amount = display.primaryAic ?? 0;
+  const items = [contextText];
+  if (!partial || amount > 0) {
+    // Never round a lower bound upward, including at a unit boundary.
+    const lower = amount < 0.1 ? "0" : amount + 1e-9 < 10
+      ? (Math.floor(amount * 10 + 1e-9) / 10).toFixed(1)
+      : Math.floor(amount + 1e-9).toLocaleString("en-US");
+    items.push(`${partial ? `≥${lower}` : formatAic(amount)} AIC`);
+  }
   let cacheIndex: number | undefined;
   if ((totals.cacheRead > 0 || totals.cacheWrite > 0) && totals.latestCacheHitRate !== null) {
     cacheIndex = items.length;

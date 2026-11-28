@@ -40,12 +40,16 @@ export interface HostedRunBinding {
 }
 type DurableRunRecord = { hostPid: number | null; binding: HostedRunBinding | null };
 export type HostedCancellation = { restore(): boolean; sent(): void };
+type HostedRunLocations = Pick<Awaited<ReturnType<typeof sessionWorkLocations>>, "files" | "checkouts">;
+type BudgetRead = <T>(run: () => Promise<T>) => Promise<T>;
 
 export interface StopWorkPorts {
   inventory(id: SessionId): Promise<{ excludedRoots: readonly number[]; complete: boolean }>;
   inspect(id: SessionId): Promise<{ blockers: readonly StopBlocker[]; excludedRoots: readonly number[]; complete: boolean }>;
-  hostedRuns(id: SessionId): Promise<readonly HostedRunBinding[]>;
-  withHostedRun(id: SessionId, binding: HostedRunBinding, attempt: (cancel: () => HostedCancellation | undefined) => Promise<void>): Promise<boolean>;
+  hostedRunLocations(id: SessionId): Promise<HostedRunLocations>;
+  hostedRuns(id: SessionId, locations: HostedRunLocations): Promise<readonly HostedRunBinding[]>;
+  withHostedRun(id: SessionId, binding: HostedRunBinding, locations: HostedRunLocations, readWithin: BudgetRead,
+    attempt: (cancel: () => HostedCancellation | undefined) => Promise<void>): Promise<boolean>;
   settleRuns(id: SessionId, proveAbsent: (row: Readonly<RunRow>, durable: DurableRunRecord | null) => Promise<boolean>): Promise<readonly StopBlocker[]>;
   freezeMembership(id: SessionId, epoch: number, beforeWrite: () => Promise<void>): Promise<void>;
 }
@@ -404,8 +408,8 @@ export function createStopWork(options: RelocateAdapterOptions): StopWorkPorts {
       } finally { await connections.close(); }
       return { complete, excludedRoots: [...excludedRoots], blockers: [...jobs.values(), ...blockers] };
     },
-    async hostedRuns(id) {
-      const { files, checkouts } = await sessionWorkLocations(id, options);
+    hostedRunLocations: id => sessionWorkLocations(id, options),
+    async hostedRuns(id, { files, checkouts }) {
       const bindings: HostedRunBinding[] = [];
       for (const [file, store] of files) {
         try {
@@ -425,17 +429,24 @@ export function createStopWork(options: RelocateAdapterOptions): StopWorkPorts {
       }
       return bindings;
     },
-    async withHostedRun(id, binding, attempt) {
-      const { files, checkouts } = await sessionWorkLocations(id, options);
+    async withHostedRun(id, binding, { files, checkouts }, readWithin, attempt) {
       for (const [file, location] of files) {
-        const db = await openRunStore(file, location, options, true);
+        let opening: ReturnType<typeof openRunStore> | undefined;
+        let db: Db | undefined;
+        try { db = await readWithin(() => opening = openRunStore(file, location, options, true)); }
+        catch (error) {
+          // A deadline can win while opening the store. A late handle must
+          // still close, and cannot be used to cancel a run.
+          void opening?.then(late => late?.close()).catch(() => {});
+          throw error;
+        }
         if (!db) continue;
         try {
           const find = db.prepare(`SELECT r.* FROM runs r WHERE r.session_id=? AND r.id=? AND ${localRunPredicate(db)}`);
           const read = () => find.get(id, binding.runId) as RunRow | undefined;
           const row = read();
           // The private state binds the run to this exact store, not just this run ID.
-          if (!row || !isDeepStrictEqual((await readDurableRun(db, row, checkouts, options.config.machineId))?.binding, binding)) continue;
+          if (!row || !isDeepStrictEqual((await readWithin(() => readDurableRun(db, row, checkouts, options.config.machineId)))?.binding, binding)) continue;
           await attempt(() => cancelHostedRun(db, options.globalDb, row, read));
           return true;
         } finally { db.close(); }

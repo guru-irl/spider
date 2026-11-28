@@ -6,23 +6,25 @@ import { lstat, open } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { invokeCli } from '@spider/herdr/client/hc';
 import { HerdrError, object, parseTerminal } from '@spider/herdr/client/parse';
-import type { CoreIdentity, Owner, SessionFeed, TerminalIdentity } from '@spider/herdr/contracts';
+import type { CoreIdentity, Owner, SessionFeed, TerminalId, TerminalIdentity } from '@spider/herdr/contracts';
 import { sessionFeedIsFresh } from '@spider/herdr/feed/freshness';
 import { createSessionIpcClient } from '@spider/herdr/feed/ipc-client';
 import { MAX_FEED_BYTES } from '@spider/herdr/feed/publisher';
 import { observeFeedWriter } from '@spider/herdr/feed/writer';
 import { createTerminalRegistry, terminalSafeText } from '@spider/herdr/sessions/registry';
-import type { DoctorFailure, DoctorInformation } from '@spider/herdr/setup/doctor';
+import type { DoctorFailure, DoctorInformation, DoctorParts } from '@spider/herdr/setup/doctor';
 import { parseFeed } from '../../../herdr/assets/shared/feed.js';
 import { createProcessInventory } from './process-inventory.js';
 
 export type FeedDoctorItem = 'feed-permissions' | 'feed-freshness' | 'ipc-authentication';
+type FeedInspection = (item: FeedDoctorItem) => ReturnType<DoctorParts['inspect']>;
 type Finding = Pick<DoctorFailure, 'code' | 'message'>;
 type FeedRead = { kind: 'fresh'; feed: SessionFeed; insecure: boolean } | ({ kind: 'failed' } & Finding);
 type TerminalRead = { kind: 'live'; pid: number } | { kind: 'finished' | 'removed' | 'unavailable' };
 
 const sameCore = (a: CoreIdentity, b: CoreIdentity) => a.coreId === b.coreId && a.socket === b.socket && a.sessionNamespace === b.sessionNamespace;
 const sameTerminal = (a: TerminalIdentity, b: TerminalIdentity) => sameCore(a, b) && a.terminalId === b.terminalId && a.address === b.address;
+const localAddressMatches = (address: string, core: CoreIdentity, id: TerminalId) => address === id || address === `${core.coreId}/${id}`;
 const ownerName = (owner: Owner) => `Owner at ${terminalSafeText(owner.terminal.address)} (session ${terminalSafeText(owner.sessionId)})`;
 
 async function readTerminal(binary: string, env: Readonly<NodeJS.ProcessEnv>, core: CoreIdentity, terminal: TerminalIdentity): Promise<TerminalRead> {
@@ -30,7 +32,7 @@ async function readTerminal(binary: string, env: Readonly<NodeJS.ProcessEnv>, co
   try {
     const raw = object(await invokeCli(binary, ['get', terminal.terminalId, '--json'], { ...env, HC_SOCKET: core.socket, HC_SESSION: core.sessionNamespace }));
     const row = parseTerminal(raw);
-    if (row.address !== terminal.terminalId && row.address !== `${core.coreId}/${terminal.terminalId}`) return { kind: 'unavailable' };
+    if (!localAddressMatches(row.address, core, terminal.terminalId)) return { kind: 'unavailable' };
     if (row.state === 'finished') return { kind: 'finished' };
     const pid = raw.pid;
     return typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 0 ? { kind: 'live', pid } : { kind: 'unavailable' };
@@ -92,7 +94,7 @@ async function observeOwners(root: string, binary: string, env: Readonly<NodeJS.
   for (const { owner } of mappings) {
     const id = owner.terminal, name = ownerName(owner);
     if (!core || !sameCore(core, id) || !/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(id.terminalId) ||
-        id.address !== id.terminalId && id.address !== `${core.coreId}/${id.terminalId}` || !/^[a-zA-Z0-9_-]{1,160}$/.test(owner.sessionId)) {
+        !localAddressMatches(id.address, core, id.terminalId) || !/^[a-zA-Z0-9_-]{1,160}$/.test(owner.sessionId)) {
       unavailable(`${name}: the mapping could not be bound to the selected core and terminal.`);
       continue;
     }
@@ -181,7 +183,7 @@ async function readOwnerFeed(root: string, owner: Owner, now: number): Promise<F
   } finally { await handle?.close(); }
 }
 
-export function createDoctorFeedInspection(root: string, binary: string, env: Readonly<NodeJS.ProcessEnv>, identity: () => Promise<CoreIdentity>) {
+export function createDoctorFeedInspection(root: string, binary: string, env: Readonly<NodeJS.ProcessEnv>, identity: () => Promise<CoreIdentity>): FeedInspection {
   const observe = async () => {
     const owners = await observeOwners(root, binary, env, identity), now = Date.now();
     const feeds = await Promise.all(owners.active.map(async owner => ({ owner, result: await readOwnerFeed(root, owner, now) })));

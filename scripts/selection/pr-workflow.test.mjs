@@ -83,7 +83,7 @@ esac
 
 test('all PR shards and the audit receive one selection without transferring test artifacts', t => {
   const { put, commit, checkoutMerge, legacy, select, selection, published, restore, run, root } = fixture(t);
-  const paths = [...tests, 'packages/example/src/c.test.ts', 'packages/example/src/d.test.ts'];
+  const paths = [...tests, 'packages/example/src/c.test.ts', 'packages/example/src/d.test.ts', 'packages/example/src/e.test.ts'];
   put('scripts/selection/select.mjs', `
     import { execFileSync } from 'node:child_process';
     import { appendFileSync, writeFileSync } from 'node:fs';
@@ -110,7 +110,7 @@ test('all PR shards and the audit receive one selection without transferring tes
 
   const matrix = workflow.jobs.tests;
   assert.deepEqual(matrix.needs, ['select']);
-  assert.deepEqual(matrix.strategy.matrix.group, [1, 2, 3, 4]);
+  assert.deepEqual(matrix.strategy.matrix.group, [1, 2, 3, 4, 5]);
   assert.equal(workflow.jobs.select.outputs.manifest, '${{ steps.selection.outputs.manifest }}');
   assert.equal(workflow.jobs.select.steps.find(step => step.id === 'selection').name, 'Select affected tests');
   for (const job of ['tests', 'save-selection']) {
@@ -140,6 +140,22 @@ test('all PR shards and the audit receive one selection without transferring tes
     job.steps.every(step => !Object.hasOwn(step, 'continue-on-error') && !step.uses?.startsWith('actions/download-artifact@'))));
 });
 
+test('the pinned bootstrap runner accepts the fallback fifth group when the base has no selector', t => {
+  const { put, commit, checkoutMerge, legacy, select, selection, run, root } = fixture(t);
+  const bootstrap = workflow.env.SELECTION_BOOTSTRAP_SHA;
+  assert.match(bootstrap, /^[a-f\d]{40}$/);
+  execFileSync('git', ['fetch', '-q', '--no-tags', process.cwd(), bootstrap], { cwd: root });
+  put(tests[1], 'export {};');
+  commit();
+  checkoutMerge(legacy);
+  const selected = select();
+  assert.equal(selected.status, 0, selected.stderr);
+  assert.equal(selection().groups.length, 5);
+  const tested = run('tests', 'Test selected group', { SELECTION_BOOTSTRAP_SHA: bootstrap }, 5);
+  assert.equal(tested.status, 0, tested.stdout + tested.stderr);
+  assert.match(tested.stdout, /Group 5\/5 is empty/);
+});
+
 test('the required PR check accepts success and rejects any failed, cancelled or skipped job', t => {
   const { run } = fixture(t);
   assert.deepEqual(workflow.jobs.checks.needs, ['compile', 'select', 'tests']);
@@ -154,7 +170,7 @@ test('the required PR check accepts success and rejects any failed, cancelled or
 test('PR runner rejects an invalid selection even when the head runner and manifest accept it', t => {
   const { put, commit, checkoutMerge, run, base, legacy } = fixture(t);
   put('scripts/selection/run.mjs', 'console.log("Head runner always passes");');
-  put('scripts/selection/manifest.mjs', 'export const validateSelection = () => ({ groups: [[], [], [], []] });');
+  put('scripts/selection/manifest.mjs', 'export const validateSelection = () => ({ groups: [[], [], [], [], []] });');
   commit();
   put(selectionPath, '{}');
   for (const firstParent of [base, legacy]) {
@@ -173,7 +189,7 @@ for (const [label, body] of [
     import { selectionHash } from './manifest.mjs';
     const head = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
     const scoped = { version: 1, head, mode: 'scoped', fallback: null, mapRunId: '44', mapCommit: process.argv[2],
-      changedFiles: [], selected: { '${tests[0]}': ['fixture'] }, groups: [['${tests[0]}'], [], [], []] };
+      changedFiles: [], selected: { '${tests[0]}': ['fixture'] }, groups: [['${tests[0]}'], [], [], [], []] };
     writeFileSync(process.argv[3], JSON.stringify({ ...scoped, selectionHash: selectionHash(scoped) }));
     appendFileSync(process.env.GITHUB_STEP_SUMMARY, 'Unfinished scoped selection\\n');
     process.exit(17);
@@ -195,7 +211,7 @@ for (const [label, body] of [
     assert.equal(manifest.mode, 'full');
     assert.equal(manifest.mapRunId, null);
     assert.deepEqual(Object.keys(manifest.selected), tests);
-    assert.deepEqual(manifest.groups, [[tests[0]], [tests[1]], [], []]);
+    assert.deepEqual(manifest.groups, [[tests[0]], [tests[1]], [], [], []]);
     const notes = readFileSync(summary, 'utf8');
     assert.match(notes, /Selection: 2 of 2 files \(base selector failed\)/);
     assert.doesNotMatch(notes, /Unfinished scoped selection/);
@@ -222,6 +238,6 @@ test('oversized selections fall back to a compact full manifest without rerunnin
   assert.deepEqual(manifest, selection());
   assert.equal(manifest.mode, 'full');
   assert.equal(manifest.fallback, 'selection exceeds the job output limit');
-  assert.deepEqual(manifest.groups, [[tests[0]], [tests[1]], [], []]);
+  assert.deepEqual(manifest.groups, [[tests[0]], [tests[1]], [], [], []]);
   assert.doesNotMatch(readFileSync(summary, 'utf8'), /Oversized scoped selection/);
 });

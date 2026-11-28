@@ -85,7 +85,7 @@ export function createEventGate(initial?: (event: Record<string, any>) => void, 
   // Survives unbind/rebind alongside the gate. Pi rolls every nested call into
   // the final top-level result; execution-end usage must never be added too.
   const countedToolResults = new Set<string>();
-  // Usage has O(provider/model/purpose) storage, separate from both evictable lanes.
+  // Usage is grouped by provider/model/purpose/cost-presence/day, separate from both evictable lanes.
   const bufferedUsage = new Map<string, Buffered>();
   let persistedBytes = 0, otherBytes = 0, lostPersisted = 0, droppedOther = 0;
   const deliver = (event: Record<string, any>) => { try { sink?.(event); } catch { /* reporting cannot block pipe drainage */ } };
@@ -119,7 +119,11 @@ export function createEventGate(initial?: (event: Record<string, any>) => void, 
     }
     if (!buffering) return deliver(event);
     if (event.type === "spider_usage" || event.type === "spider_compaction") {
-      const key = JSON.stringify([event.type, event.provider, event.model, event.purpose]);
+      const reportedCost = event.usage?.cost?.total;
+      const hasCost = typeof reportedCost === "number" && Number.isFinite(reportedCost) && reportedCost > 0;
+      const priceAt = Date.now();
+      const day = event.type === "spider_usage" ? Math.floor(priceAt / 86_400_000) : undefined;
+      const key = JSON.stringify([event.type, event.provider, event.model, event.purpose, hasCost, day]);
       const prior = bufferedUsage.get(key);
       if (prior) {
         if (event.type === "spider_compaction") prior.event.count += event.count;
@@ -129,7 +133,7 @@ export function createEventGate(initial?: (event: Record<string, any>) => void, 
             prior.event.compactionCount = (prior.event.compactionCount ?? 0) + (event.compactionCount ?? 0);
           }
         }
-      } else bufferedUsage.set(key, { seq: seq++, event: { ...event }, bytes: 0 });
+      } else bufferedUsage.set(key, { seq: seq++, event: { ...event, ...(event.type === "spider_usage" ? { aggregate: true, priceAt } : {}) }, bytes: 0 });
       return;
     }
     if (PARTIAL_EVENT_TYPES.includes(event.type)) return;

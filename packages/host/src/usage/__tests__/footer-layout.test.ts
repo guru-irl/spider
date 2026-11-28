@@ -139,9 +139,9 @@ describe("usage footer layout", () => {
   });
 
   it.each([
-    ["off", null, "3.3k AIC"], ["uncalibrated", null, "3.3k AIC"],
-    ["implausible", 2, "3.3k AIC"], ["calibrated", 0.56, "1.8k AIC"],
-  ] as const)("shows corrected AIC with %s calibration without basis markers", (status, factor, expected) => {
+    ["off", null, "≥3,294 AIC"], ["uncalibrated", null, "≥3,294 AIC"],
+    ["implausible", 2, "≥3,294 AIC"], ["calibrated", 0.56, "≥1,844 AIC"],
+  ] as const)("shows corrected partial AIC with %s calibration", (status, factor, expected) => {
     const variant = input({ calibration: { ...calibrationFallback(), status, factor } });
     variant.totals.unpricedEntries = 2;
     expect(variant.totals.estimated).toBe(true);
@@ -176,17 +176,19 @@ describe("usage footer layout", () => {
   });
 
   it.each([
-    [0, "0.0", "0.0"], [0.04, "<0.1", "0.0"], [0.0323, "<0.1", "0.0"],
+    [0, "0.0", ""], [0.04, "<0.1", "0"], [0.0323, "<0.1", "0"],
     [4.24, "4.2", "4.2"], [9.94, "9.9", "9.9"], [9.96, "10", "9.9"],
     [9.999999, "10", "9.9"], [99.999999, "100", "99"],
-    [84.375, "84", "84"], [84.6, "85", "84"], [3294.4, "3.3k", "3.3k"],
-    [1234567.891, "1.2M", "1.2M"],
-  ])("formats %s AIC without exposing lower-bound markers", (aic, rounded, lowerBound) => {
+    [84.375, "84", "84"], [84.6, "85", "84"], [3294.4, "3.3k", "3,294"],
+    [1234567.891, "1.2M", "1,234,567"],
+  ])("formats %s AIC without overstating partial totals", (aic, rounded, lowerBound) => {
     for (const unpricedEntries of [0, 1]) {
       const variant = input();
       variant.totals.aic = aic;
       variant.totals.unpricedEntries = unpricedEntries;
-      expect(renderUsageFooter(variant, 200)[1].split(" · ")[1]).toBe(`${rounded} AIC`);
+      const line = renderUsageFooter(variant, 200)[1];
+      if (unpricedEntries && !lowerBound) expect(line).not.toContain("AIC");
+      else expect(line.split(" · ")[1]).toBe(`${unpricedEntries ? `≥${lowerBound}` : rounded} AIC`);
     }
   });
 
@@ -281,7 +283,7 @@ describe("usage footer layout", () => {
     const variant = input();
     variant.totals.aic = Array.from({ length: entries }, () => 0.1).reduce((sum, value) => sum + value, 0);
     variant.totals.unpricedEntries = 1;
-    expect(renderUsageFooter(variant, 200)[1]).toContain(`${expected} AIC`);
+    expect(renderUsageFooter(variant, 200)[1]).toContain(`≥${expected} AIC`);
   });
 
   it("hides CH for a cache-less session even when the latest ratio is zero", () => {
@@ -468,7 +470,7 @@ it.each([["calibrated",0.56,"1.8k"],["uncalibrated",null,"3.3k"],["implausible",
   const lines=renderUsageFooter(variant,width);for(const line of lines)expect(visibleWidth(line)).toBeLessThanOrEqual(width);
   expect(lines[1]).toContain(`${amount} AIC`);expect(lines[1]!.split(" · ")[1]).not.toMatch(/cal|est|[~+?]/);
  }
- variant.totals.unpricedEntries=1;expect(renderUsageFooter(variant,80)[1]).toContain(`${amount} AIC`);
+ variant.totals.unpricedEntries=1;expect(renderUsageFooter(variant,80)[1]).toContain(status === "calibrated" ? "≥1,844 AIC" : "≥3,294 AIC");
 });
 
 

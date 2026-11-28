@@ -196,8 +196,8 @@ it.each([undefined, 0, 0.84])("shows only known cost on terminal dispatch rows (
   const result = { content: [{ type: "text", text: "failed" }], details: { run: { id: "fixture", agent: "worker", status: "failed", token_count: 1_200_000, cost } } };
   const text = renderSpiderResult(result, { expanded: true }, theme, { args: { action: "run" } }).render(120).join("\n");
   expect(text).toContain("1.2M tokens");
-  if (cost === undefined) expect(text).not.toContain("$");
-  else expect(text).toContain(cost === 0 ? "$0.00" : "$0.84");
+  if (cost === undefined || cost === 0) expect(text).not.toContain("$");
+  else expect(text).toContain("$0.84");
 });
 
 it.each(["queued", "running", "done", "failed", "cancelled"])("hides empty usage on a %s run result", status => {

@@ -123,7 +123,53 @@ const PUBLIC_2026_11_11: RateVersion = {
     : rate),
 };
 
-export const COPILOT_RATE_VERSIONS: readonly RateVersion[] = [PUBLIC_2026_10_04, PUBLIC_2026_11_11];
+// Launch-day boundaries use UTC midnight because the changelog gives dates, not hours.
+const PUBLIC_2026_11_13: RateVersion = {
+  ...PUBLIC_2026_11_11,
+  id: "copilot-public-2026-11-13", effectiveFrom: "2026-11-13T00:00:00.000Z", sourceAsOf: "2026-11-28",
+  source: "GitHub Docs, Models and pricing for GitHub Copilot: https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing. Gemini 4 Hydrogen launch: https://github.blog/changelog/2026-11-13-gemini-4-hydrogen-in-github-copilot. UTC launch day is an estimate.",
+  models: [...PUBLIC_2026_11_11.models, model("gemini-4-hydrogen", [tier("default", 0, 1.5, 0.075, 0, 7.5)])],
+};
+
+const PUBLIC_2026_11_17: RateVersion = {
+  ...PUBLIC_2026_11_13,
+  id: "copilot-public-2026-11-17", effectiveFrom: "2026-11-17T00:00:00.000Z",
+  source: "GitHub Docs, Models and pricing for GitHub Copilot: https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing. GPT-6.2 launch: https://github.blog/changelog/2026-11-17-openais-gpt-6-2-astra-and-gpt-6-2-sol-now-available. MAI launch: https://github.blog/changelog/2026-11-17-mai-code-2-and-mai-code-2-flash-in-github-copilot. UTC launch day is an estimate; MAI prices are promotional until 2027-05-17.",
+  models: [...PUBLIC_2026_11_13.models,
+    model("gpt-6.2-sol", [tier("default", 0, 2, 0.1, 2.5, 10), tier("long-context", 272000, 4, 0.2, 5, 15)]),
+    model("gpt-6.2-astra", [tier("default", 0, 8, 0.4, 10, 40), tier("long-context", 272000, 16, 0.8, 20, 60)]),
+    model("mai-code-2", [tier("default", 0, 0.5, 0.025, 0, 2.5)]),
+    model("mai-code-2-flash", [tier("default", 0, 0.05, 0.005, 0, 0.25)]),
+  ],
+};
+
+const PUBLIC_2026_11_18: RateVersion = {
+  ...PUBLIC_2026_11_17,
+  id: "copilot-public-2026-11-18", effectiveFrom: "2026-11-18T00:00:00.000Z",
+  source: PUBLIC_2026_11_17.source + " Gemini 4 Neon launch: https://github.blog/changelog/2026-11-18-gemini-4-neon-in-github-copilot.",
+  models: [...PUBLIC_2026_11_17.models, model("gemini-4-neon", [tier("default", 0, 3, 0.15, 0, 15)])],
+};
+
+const PUBLIC_2026_12_01: RateVersion = {
+  ...PUBLIC_2026_11_18,
+  id: "copilot-public-2026-12-01", effectiveFrom: "2026-12-01T00:00:00.000Z",
+  source: PUBLIC_2026_11_18.source + " Gemini 4 Carbon's promotional rate ends 2026-12-01; Argon's subsequent rate is not specified.",
+  models: PUBLIC_2026_11_18.models.map(rate => rate.id === "gemini-4-carbon"
+    ? model(rate.id, [tier("default", 0, 4, 0.2, 0, 20)])
+    : rate.id === "gemini-4-argon" ? { ...rate, validUntil: "2026-12-01T00:00:00.000Z" } : rate),
+};
+
+const PUBLIC_2027_05_17: RateVersion = {
+  ...PUBLIC_2026_12_01,
+  id: "copilot-public-2027-05-17", effectiveFrom: "2027-05-17T00:00:00.000Z",
+  source: PUBLIC_2026_12_01.source + " MAI Code 2 promotional rates end 2027-05-17.",
+  models: PUBLIC_2026_12_01.models.map(rate => rate.id === "mai-code-2"
+    ? model(rate.id, [tier("default", 0, 1, 0.05, 0, 5)])
+    : rate.id === "mai-code-2-flash" ? model(rate.id, [tier("default", 0, 0.1, 0.01, 0, 0.5)]) : rate),
+};
+
+export const COPILOT_RATE_VERSIONS: readonly RateVersion[] = [PUBLIC_2026_10_04, PUBLIC_2026_11_11,
+  PUBLIC_2026_11_13, PUBLIC_2026_11_17, PUBLIC_2026_11_18, PUBLIC_2026_12_01, PUBLIC_2027_05_17];
 
 // Public aliases must retain their canonical identity across versions (tested).
 // For a historical call, priceCall resolves aliases within its effective version.

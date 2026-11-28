@@ -32,7 +32,7 @@ function fixture() {
 it("renders injected credit text on collapsed and expanded run cards", () => {
   const f = fixture(), row = createRunSource(f.db, "owner").getRun(f.id);
   const formatRunCost = (costs: readonly { provider?: string; cost: number }[]) => {
-    expect(costs).toEqual([{ provider: "github-copilot", cost: 0.3 }]);
+    expect(costs).toEqual([expect.objectContaining({ provider: "github-copilot", model: "fixture", cost: 0.3 })]);
     return "60 credits";
   };
   for (const expanded of [false, true]) {
@@ -65,13 +65,13 @@ it("persists injected credits in new completion notices and renders them on both
 
 // Break: one surface drops provider splitting, the correction, formatting, or the compaction suffix.
 it.each([
-  { name: "calibrated", factor: 2, provider: "github-copilot", cost: 0.3, want: "60 credits" },
-  { name: "published", provider: "github-copilot", cost: 0.3, want: "30 credits" },
+  { name: "calibrated", factor: 2, provider: "github-copilot", cost: 0.3, want: "60 AIC" },
+  { name: "published", provider: "github-copilot", cost: 0.3, want: "30 AIC" },
   { name: "non-Copilot", factor: 2, provider: "other-provider", cost: 0.3, want: "$0.30" },
   { name: "unknown", factor: 2, provider: "unknown", cost: 0.3, want: "$0.30" },
-  { name: "mixed", factor: 2, provider: "github-copilot", cost: 0.06, other: 0.4, want: "12 credits + $0.40" },
-  { name: "tiny", provider: "github-copilot", cost: 0.0001, want: "<0.1 credits" },
-  { name: "separators", provider: "github-copilot", cost: 12.345, want: "1,235 credits" },
+  { name: "mixed", factor: 2, provider: "github-copilot", cost: 0.06, other: 0.4, want: "12 AIC + $0.40" },
+  { name: "tiny", provider: "github-copilot", cost: 0.0001, want: "<0.1 AIC" },
+  { name: "separators", provider: "github-copilot", cost: 12.345, want: "1,235 AIC" },
 ])("renders $name credits on every surface using real host conversion", item => {
   const f = fixture();
   // Replace only fixture events, retaining the compaction count through the next record.
@@ -112,6 +112,32 @@ it.each([
   expect(messages[0].content).toContain(want);
 });
 
+it("uses the long-context rate for a recorded individual Copilot call", () => {
+  const f = fixture();
+  f.db.prepare("DELETE FROM run_events WHERE run_id=?").run(f.id);
+  const long = { input: 1000000, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 1000000,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+  recordRunUsage(f.db, f.id, { provider: "github-copilot", model: "gpt-6.2-sol", usage: long });
+  const formatRunCost = makeRunCostFormatter(() => undefined);
+  const row = createRunSource(f.db, "owner").getRun(f.id);
+  expect(renderSpiderResult({ details: { run: row } }, { expanded: false }, theme, { args: { action: "run" }, formatRunCost }).render(120).join("\n"))
+    .toContain("400 AIC");
+});
+
+it("uses each buffered aggregate's observed date and a lower-bound tier", () => {
+  const f = fixture();
+  f.db.prepare("DELETE FROM run_events WHERE run_id=?").run(f.id);
+  const long = { input: 1000000, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 1000000,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+  const call = { provider: "github-copilot", model: "gpt-6.2-sol", usage: long };
+  recordRunUsage(f.db, f.id, call, undefined, undefined, true, Date.UTC(2026, 10, 16));
+  recordRunUsage(f.db, f.id, call, undefined, undefined, true, Date.UTC(2026, 10, 17));
+  const formatRunCost = makeRunCostFormatter(() => undefined);
+  const row = createRunSource(f.db, "owner").getRun(f.id);
+  const output = renderSpiderResult({ details: { run: row } }, { expanded: false }, theme, { args: { action: "run" }, formatRunCost }).render(120).join("\n");
+  expect(output).toContain("≥200 AIC");
+});
+
 it("omits an entirely unpriced Copilot run rather than showing zero dollars or AIC", () => {
   const f = fixture();
   f.db.prepare("DELETE FROM run_events WHERE run_id=?").run(f.id);
@@ -125,9 +151,12 @@ it("omits an entirely unpriced Copilot run rather than showing zero dollars or A
   expect(messages[0].content).not.toMatch(/AIC|credits|\$0\.00/);
 });
 
-// Break: old persisted completion details are inferred from their model and rewritten to credits.
-it("keeps old persisted dollar notices unchanged even with a Copilot model", () => {
+// A requested model is not proof of the provider behind a legacy aggregate.
+it("omits an unattributed legacy Copilot total instead of displaying dollars", () => {
   const message = { details: { status: "done", model: "github-copilot/fixture", tokenCount: 1200, cost: 0.3, compactionCount: 1 }, content: "old notice" };
-  for (const expanded of [false, true]) expect(renderSubagentDone(message, { expanded }, theme).render(120).join("\n"))
-    .toContain("1.2k tokens · $0.30 · 1 compaction");
+  for (const expanded of [false, true]) {
+    const output = renderSubagentDone(message, { expanded }, theme).render(120).join("\n");
+    expect(output).toContain("1.2k tokens · 1 compaction");
+    expect(output).not.toContain("$0.30");
+  }
 });

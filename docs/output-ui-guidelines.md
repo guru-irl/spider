@@ -14,21 +14,22 @@ accent in `dracula-plus-glass`. The remaining edge cells use the strip
 color. Scrolled edges show a dim hidden-line count beside the half-cell bar.
 Keep Pi's cursor, completion menu, and keys.
 
-Sent messages have no bar. Place the accent `❯` before the first text row and
-align wrapped text under that row's text. Keep Pi's Markdown and OSC 133
-markers. `ui.inputBand: false` restores Pi's editor and message styling.
+Sent messages have no bar, outline, or timestamp. A one-line message takes one
+text row with a half-row edge above and below, at rest and on hover. Place the
+accent `❯` before the first text row and align wrapped text under that row's
+text. Keep Pi's Markdown and OSC 133 markers. `ui.inputBand: false` restores
+Pi's editor and message styling.
 
 Queued steering and follow-up messages use the same strip and half-cell bar as
 input, with a dim bar and hourglass in place of the sent-message caret. Keep
 Pi's queue ordering, truncation, spacer, and edit hint below the bands.
 
-When copy buttons are enabled in fullscreen, sent messages and replies use a
-hover frame with rounded lines in `borderMuted`, without fill. Keep the local timestamp at the left of the
-bottom edge, visible only on hover. Reserve the frame space at rest so hover
-does not move the message. Omit the timestamp if it does not fit. Replies keep
-their copy actions at the right of the bottom edge. Sent messages have no copy
-buttons. Keep the copy label's one-space pad and let Pi handle clicks outside
-the actions.
+When copy buttons are enabled in fullscreen, replies use a hover frame with
+rounded lines in `borderMuted`, without fill. Keep the local timestamp at the
+left of the bottom edge, visible only on hover. Reserve the frame space at rest
+so hover does not move the reply. Omit the timestamp if it does not fit. Replies
+keep their copy actions at the right of the bottom edge. Keep the copy label's
+one-space pad and let Pi handle clicks outside the actions.
 
 In fullscreen, mouse selection uses a blue background (`#264f78`) while keeping
 text foregrounds. Hide selected block and bar glyphs so the highlight stays

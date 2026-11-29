@@ -374,6 +374,16 @@
         "id": "moon-working",
         "anchor": "svg(\"mods/workspace-chrome/spinner.svg\").size(12).mx(1).flex_none().text_color(t.working).spin(900)",
         "replacement": "div().size(12).mx(1).flex_none().font_family(\"CaskaydiaCove Nerd Font\").text_size(12).line_height(1).text_color(t.working).frames([\"\\uE3E3\", \"\\uE3E1\", \"\\uE3DF\", \"\\uE3DD\", \"\\uE3DB\", \"\\uE3D9\", \"\\uE3D7\", \"\\uE3D5\", \"\\uE3D3\", \"\\uE3D1\", \"\\uE3CF\", \"\\uE3CD\", \"\\uE3CB\", \"\\uE3C9\"], 1000 / 14)"
+      },
+      {
+        "id": "moon-idle",
+        "anchor": "    // Idle: a ring; done: a dot.\n    if (a.status === \"idle\") return div().size(7).mx(3).flex_none().rounded(4).border(1.5).border_color(t.idle ?? t.dim);",
+        "replacement": "    // Idle matches pi's dim new-moon glyph.\n    if (a.status === \"idle\") return div().size(12).mx(1).flex_none().font_family(\"CaskaydiaCove Nerd Font\").text_size(12).line_height(1).text_color(t.dim).child(\"\\uE3E3\");"
+      },
+      {
+        "id": "moon-unreachable",
+        "anchor": "    const deferred = { queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", unreachable: \"Unreachable\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];",
+        "replacement": "    if (a.status === \"unreachable\") return div().size(12).mx(1).flex_none().font_family(\"CaskaydiaCove Nerd Font\").text_size(12).line_height(1).text_color(t.dim).tooltip(\"Unreachable\").accessibility_label(\"Unreachable\").child(\"\\uE3E3\");\n    const deferred = { queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];"
       }
     ],
     "spaces": [
@@ -731,7 +741,8 @@
           "space-heading-icon",
           "group-folded-pills",
           "group-heading-padding",
-          "group-heading-counts"
+          "group-heading-counts",
+          "moon-unreachable"
         ],
         "spaces": [
           "rail-space-button",
@@ -1170,6 +1181,12 @@
             "file": "main.js"
           },
           {
+            "id": "moon-idle",
+            "anchor": "    // Idle: a ring; done: a dot.\n    if (a.status === \"idle\") return div().size(7).mx(3).flex_none().rounded(4).border(1.5).border_color(t.idle ?? t.dim);",
+            "replacement": "    // Idle matches pi's dim new-moon glyph.\n    if (a.status === \"idle\") return div().size(12).mx(1).flex_none().font_family(\"CaskaydiaCove Nerd Font\").text_size(12).line_height(1).text_color(t.dim).child(\"\\uE3E3\");",
+            "file": "main.js"
+          },
+          {
             "id": "a-agents-imports",
             "anchor": "import { projectAgentChildren, filterTopLevelAgents, selectAgentChildren, agentRenderInputs, agentChildRows } from \"./spider-children.js\";\nimport { View, div, image, svg } from \"gpui-kit\";\nimport { FEED_REFRESH_MS, createFeedReader, panelIpcArgv, parseSessionIpcReply } from \"./shared/feed.js\";\nimport { assignSpaceIdentities, threadKeylines } from \"./shared/look.js\";\nfunction spiderProps() { return props() ?? {}; }\n/* spider-look:move-menu-import */import { initMoveMenu, renderMoveMenu } from \"./move-menu.js\";\nimport { v_flex, h_flex, Scrollbar } from \"gpui-base\";\n/* spider-look:feed-host-imports */import { readTextFile, exec, watchFolder, agents, terminals, panes, machines, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout } from \"herdr\";",
             "replacement": "import { indexAgentChildren, projectAgentChildren, filterTopLevelAgents, selectAgentChildren, agentRenderInputs, agentChildRows, agentModelInputKey, agentModelRowKey, agentModelOutputKey, agentModelChildStats, agentModelTreeStates } from \"./spider-children.js\";\nimport { View, div, image, svg } from \"gpui-kit\";\nimport { FEED_REFRESH_MS, createFeedReader, panelIpcArgv, parseSessionIpcReply } from \"./shared/feed.js\";\nimport { assignSpaceIdentities, threadKeylines } from \"./shared/look.js\";\nfunction spiderProps() { return props() ?? {}; }\n/* spider-look:move-menu-import */import { initMoveMenu, renderMoveMenu } from \"./move-menu.js\";\nimport { v_flex, h_flex, Scrollbar, TextView } from \"gpui-base\";\n/* spider-look:feed-host-imports */import { readTextFile, exec, watchFolder, agents, terminals, panes, machines, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout } from \"herdr\";\nimport * as herdr from \"herdr\";\nimport { hc, nextCommand } from \"herdr\";\nimport { groupAgentsByMachine, machineGroupCounts } from \"./grouping.js\";\nimport { createMachineConnections, machineConnection, machineRebuilt } from \"./connections.js\";\nimport { projectConsoleGroups, toggleConsoleGroup } from \"./console-groups.js\";\nimport { projectNavigation } from \"./shared/navigation.js\";\nimport { describeOpenFailure } from \"./shared/open-failure.js\";",
@@ -1316,7 +1333,7 @@
           {
             "id": "a-agents-unreachable-icon",
             "anchor": "    const deferred = { queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", unreachable: \"Unreachable\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];",
-            "replacement": "    if (a.status === \"unreachable\") return svg(`mods/${spiderProps().modId ?? \"spider-agents\"}/unreachable.svg`).size(12).mx(1).flex_none().text_color(t.dim).tooltip(\"Unreachable\").accessibility_label(\"Unreachable\");\n    const deferred = { queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];",
+            "replacement": "    if (a.status === \"unreachable\") return div().size(12).mx(1).flex_none().font_family(\"CaskaydiaCove Nerd Font\").text_size(12).line_height(1).text_color(t.dim).tooltip(\"Unreachable\").accessibility_label(\"Unreachable\").child(\"\\uE3E3\");\n    const deferred = { queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];",
             "file": "main.js"
           },
           {
@@ -1823,7 +1840,7 @@
         }
       ],
       "outputHashes": {
-        "agents/main.js": "563c687153c80b93be18bae404dbbb3d2ef321c98658fc7a051fd8317f9925d1",
+        "agents/main.js": "b2459bf412fdc3cc20638d52568444bccbbe643f75e7b0e4996412b0c27b5d28",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
         "menu/main.js": "f9c0799068984fe289df2b8aa50231435977c7269ee15cea4544d52f31d3bd25",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
@@ -1926,6 +1943,7 @@
           "a-agents-model-status",
           "style-4",
           "style-3",
+          "moon-idle",
           "move-menu-render",
           "a-agents-check-render",
           "standalone-empty-state",
@@ -2195,7 +2213,8 @@
           "space-heading-icon",
           "group-folded-pills",
           "group-heading-padding",
-          "group-heading-counts"
+          "group-heading-counts",
+          "moon-unreachable"
         ],
         "spaces": [
           "rail-space-button",
@@ -2649,6 +2668,12 @@
             "file": "main.js"
           },
           {
+            "id": "moon-idle",
+            "anchor": "    // Idle: a ring; done: a dot.\n    if (a.status === \"idle\") return div().size(7).mx(3).flex_none().rounded(4).border(1.5).border_color(t.idle ?? t.dim);",
+            "replacement": "    // Idle matches pi's dim new-moon glyph.\n    if (a.status === \"idle\") return div().size(12).mx(1).flex_none().font_family(\"CaskaydiaCove Nerd Font\").text_size(12).line_height(1).text_color(t.dim).child(\"\\uE3E3\");",
+            "file": "main.js"
+          },
+          {
             "id": "a-agents-imports",
             "anchor": "import { projectAgentChildren, filterTopLevelAgents, selectAgentChildren, agentRenderInputs, agentChildRows } from \"./spider-children.js\";\nimport { View, div, image, svg } from \"gpui-kit\";\nimport { FEED_REFRESH_MS, createFeedReader, panelIpcArgv, parseSessionIpcReply } from \"./shared/feed.js\";\nimport { assignSpaceIdentities, threadKeylines } from \"./shared/look.js\";\nfunction spiderProps() { return props() ?? {}; }\n/* spider-look:move-menu-import */import { initMoveMenu, renderMoveMenu } from \"./move-menu.js\";\nimport { v_flex, h_flex, Scrollbar } from \"gpui-base\";\n/* spider-look:feed-host-imports */import { readTextFile, exec, watchFolder, agents, terminals, panes, machines, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout } from \"herdr\";",
             "replacement": "import { indexAgentChildren, projectAgentChildren, filterTopLevelAgents, selectAgentChildren, agentRenderInputs, agentChildRows, agentModelInputKey, agentModelRowKey, agentModelOutputKey, agentModelChildStats, agentModelTreeStates } from \"./spider-children.js\";\nimport { View, div, image, svg } from \"gpui-kit\";\nimport { FEED_REFRESH_MS, createFeedReader, panelIpcArgv, parseSessionIpcReply } from \"./shared/feed.js\";\nimport { assignSpaceIdentities, threadKeylines } from \"./shared/look.js\";\nfunction spiderProps() { return props() ?? {}; }\n/* spider-look:move-menu-import */import { initMoveMenu, renderMoveMenu } from \"./move-menu.js\";\nimport { v_flex, h_flex, Scrollbar, TextView } from \"gpui-base\";\n/* spider-look:feed-host-imports */import { readTextFile, exec, watchFolder, agents, terminals, panes, machines, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout } from \"herdr\";\nimport * as herdr from \"herdr\";\nimport { hc, nextCommand } from \"herdr\";\nimport { groupAgentsByMachine, machineGroupCounts } from \"./grouping.js\";\nimport { createMachineConnections, machineConnection, machineRebuilt } from \"./connections.js\";\nimport { projectConsoleGroups, toggleConsoleGroup } from \"./console-groups.js\";\nimport { projectNavigation } from \"./shared/navigation.js\";\nimport { describeOpenFailure } from \"./shared/open-failure.js\";",
@@ -2801,7 +2826,7 @@
           {
             "id": "a-agents-unreachable-icon",
             "anchor": "    const deferred = { queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", unreachable: \"Unreachable\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];",
-            "replacement": "    if (a.status === \"unreachable\") return svg(`mods/${spiderProps().modId ?? \"spider-agents\"}/unreachable.svg`).size(12).mx(1).flex_none().text_color(t.dim).tooltip(\"Unreachable\").accessibility_label(\"Unreachable\");\n    const deferred = { queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];",
+            "replacement": "    if (a.status === \"unreachable\") return div().size(12).mx(1).flex_none().font_family(\"CaskaydiaCove Nerd Font\").text_size(12).line_height(1).text_color(t.dim).tooltip(\"Unreachable\").accessibility_label(\"Unreachable\").child(\"\\uE3E3\");\n    const deferred = { queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];",
             "file": "main.js"
           },
           {
@@ -3332,7 +3357,7 @@
         }
       ],
       "outputHashes": {
-        "agents/main.js": "71faa5171daed475b860d271bc04733d3b55cce0c90e4322c1611e8b0fae7b7e",
+        "agents/main.js": "dc0fd8868552f5bd6e2b7ca9c0a3598d39bbd43f945bd14b74df2793f011df46",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
         "menu/main.js": "1c27a92ca6378feb166a34adef317aaa2a4f4ee0e969d2fd3737cc3850ac84eb",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
@@ -3438,6 +3463,7 @@
           "a-agents-model-status",
           "style-4",
           "style-3",
+          "moon-idle",
           "move-menu-render",
           "a-agents-check-render",
           "standalone-empty-state",
@@ -3723,7 +3749,8 @@
           "space-heading-icon",
           "group-folded-pills",
           "group-heading-padding",
-          "group-heading-counts"
+          "group-heading-counts",
+          "moon-unreachable"
         ],
         "spaces": [
           "rail-space-button",
@@ -4179,6 +4206,12 @@
             "file": "main.js"
           },
           {
+            "id": "moon-idle",
+            "anchor": "    // Idle: a ring; done: a dot.\n    if (a.status === \"idle\") return div().size(7).mx(3).flex_none().rounded(4).border(1.5).border_color(t.idle ?? t.dim);",
+            "replacement": "    // Idle matches pi's dim new-moon glyph.\n    if (a.status === \"idle\") return div().size(12).mx(1).flex_none().font_family(\"CaskaydiaCove Nerd Font\").text_size(12).line_height(1).text_color(t.dim).child(\"\\uE3E3\");",
+            "file": "main.js"
+          },
+          {
             "id": "a-agents-imports",
             "anchor": "import { projectAgentChildren, filterTopLevelAgents, selectAgentChildren, agentRenderInputs, agentChildRows } from \"./spider-children.js\";\nimport { View, div, image, svg } from \"gpui-kit\";\nimport { FEED_REFRESH_MS, createFeedReader, panelIpcArgv, parseSessionIpcReply } from \"./shared/feed.js\";\nimport { assignSpaceIdentities, threadKeylines } from \"./shared/look.js\";\nfunction spiderProps() { return props() ?? {}; }\n/* spider-look:move-menu-import */import { initMoveMenu, renderMoveMenu } from \"./move-menu.js\";\nimport { v_flex, h_flex, Scrollbar } from \"gpui-base\";\n/* spider-look:feed-host-imports */import { readTextFile, exec, watchFolder, agents, terminals, panes, machines, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout } from \"herdr\";",
             "replacement": "import { indexAgentChildren, projectAgentChildren, filterTopLevelAgents, selectAgentChildren, agentRenderInputs, agentChildRows, agentModelInputKey, agentModelRowKey, agentModelOutputKey, agentModelChildStats, agentModelTreeStates } from \"./spider-children.js\";\nimport { View, div, image, svg } from \"gpui-kit\";\nimport { FEED_REFRESH_MS, createFeedReader, panelIpcArgv, parseSessionIpcReply } from \"./shared/feed.js\";\nimport { assignSpaceIdentities, threadKeylines } from \"./shared/look.js\";\nfunction spiderProps() { return props() ?? {}; }\n/* spider-look:move-menu-import */import { initMoveMenu, renderMoveMenu } from \"./move-menu.js\";\nimport { v_flex, h_flex, Scrollbar, TextView } from \"gpui-base\";\n/* spider-look:feed-host-imports */import { readTextFile, exec, watchFolder, agents, terminals, panes, machines, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout } from \"herdr\";\nimport * as herdr from \"herdr\";\nimport { hc, nextCommand } from \"herdr\";\nimport { groupAgentsByMachine, machineGroupCounts } from \"./grouping.js\";\nimport { createMachineConnections, machineConnection, machineRebuilt } from \"./connections.js\";\nimport { projectConsoleGroups, toggleConsoleGroup } from \"./console-groups.js\";\nimport { projectNavigation } from \"./shared/navigation.js\";\nimport { describeOpenFailure } from \"./shared/open-failure.js\";",
@@ -4331,7 +4364,7 @@
           {
             "id": "a-agents-unreachable-icon",
             "anchor": "    const deferred = { queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", unreachable: \"Unreachable\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];",
-            "replacement": "    if (a.status === \"unreachable\") return svg(`mods/${spiderProps().modId ?? \"spider-agents\"}/unreachable.svg`).size(12).mx(1).flex_none().text_color(t.dim).tooltip(\"Unreachable\").accessibility_label(\"Unreachable\");\n    const deferred = { queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];",
+            "replacement": "    if (a.status === \"unreachable\") return div().size(12).mx(1).flex_none().font_family(\"CaskaydiaCove Nerd Font\").text_size(12).line_height(1).text_color(t.dim).tooltip(\"Unreachable\").accessibility_label(\"Unreachable\").child(\"\\uE3E3\");\n    const deferred = { queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];",
             "file": "main.js"
           },
           {
@@ -4868,7 +4901,7 @@
         }
       ],
       "outputHashes": {
-        "agents/main.js": "388e3fd6052088f33e04a20bd2ef404aee72e64f1b3015309dfaa4128782bafb",
+        "agents/main.js": "90897b8ca0405e2204f7a886e72f8766b8fb8884831746124be6fd5857c2bb83",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
         "menu/main.js": "b91ebcf60b26184ca860845b9bdce6ab2e37a1cbdaeb57bc475bbb35a43cfb13",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
@@ -4975,6 +5008,7 @@
           "a-agents-model-status",
           "style-4",
           "style-3",
+          "moon-idle",
           "move-menu-render",
           "a-agents-check-render",
           "standalone-empty-state",

@@ -1056,7 +1056,7 @@
     "0.1.13": {
       "recordsHash": "2c67b748c10fc63844aa8420a0dd07962748466fa57cb799dd5cbddd82143c1d",
       "inputHashes": {
-        "agents/main.js": "563c687153c80b93be18bae404dbbb3d2ef321c98658fc7a051fd8317f9925d1",
+        "agents/main.js": "b2459bf412fdc3cc20638d52568444bccbbe643f75e7b0e4996412b0c27b5d28",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
         "menu/main.js": "f9c0799068984fe289df2b8aa50231435977c7269ee15cea4544d52f31d3bd25",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
@@ -1077,7 +1077,7 @@
         "tabs/win-restore.svg": "69ccde33c78d83ce39972ef129e158dd09fb19d3002bd709047801802fbad51d"
       },
       "outputHashes": {
-        "agents/main.js": "6a8e6c0e34dd97c8bb91081598768ab5a85956d6cd074289fdb394ea10ee8b36",
+        "agents/main.js": "58bc55d9e03c3361c9c5d9b94babb9ecd0e18189a642341bda34168f9e859a94",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
         "menu/main.js": "5ef45102f05cebae0a617564613f195e993130c42d0f0ad56797f6e82c9d09e0",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
@@ -1107,7 +1107,7 @@
     "0.1.16": {
       "recordsHash": "4c80c09f9c59b536d6c7d3b1d84a706e0bf24f9c1fdb0ef225a72a4fe96d2f30",
       "inputHashes": {
-        "agents/main.js": "71faa5171daed475b860d271bc04733d3b55cce0c90e4322c1611e8b0fae7b7e",
+        "agents/main.js": "dc0fd8868552f5bd6e2b7ca9c0a3598d39bbd43f945bd14b74df2793f011df46",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
         "menu/main.js": "1c27a92ca6378feb166a34adef317aaa2a4f4ee0e969d2fd3737cc3850ac84eb",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
@@ -1128,7 +1128,7 @@
         "tabs/win-restore.svg": "69ccde33c78d83ce39972ef129e158dd09fb19d3002bd709047801802fbad51d"
       },
       "outputHashes": {
-        "agents/main.js": "8b8aa75ab38ad1bcf240ad15960c5fc0c1ccc27dd5f7f0ce0b47df630c341fab",
+        "agents/main.js": "a0c71f8a36958910af1a13c2212d0b568207b5343345cace94dc9f00944e1caf",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
         "menu/main.js": "06bc53750bb00caf29578d72a134229171d3fd167bdae3c89fe38bc8137929dd",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
@@ -1158,7 +1158,7 @@
     "0.1.18": {
       "recordsHash": "44f45418416fe8c4b2953319a576403966d904296fa21a8b50b88d9f75c5bc24",
       "inputHashes": {
-        "agents/main.js": "388e3fd6052088f33e04a20bd2ef404aee72e64f1b3015309dfaa4128782bafb",
+        "agents/main.js": "90897b8ca0405e2204f7a886e72f8766b8fb8884831746124be6fd5857c2bb83",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
         "menu/main.js": "b91ebcf60b26184ca860845b9bdce6ab2e37a1cbdaeb57bc475bbb35a43cfb13",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
@@ -1179,7 +1179,7 @@
         "tabs/win-restore.svg": "69ccde33c78d83ce39972ef129e158dd09fb19d3002bd709047801802fbad51d"
       },
       "outputHashes": {
-        "agents/main.js": "738c42a66c0d61252ae7923740e525bedf53f7ffa15f2af2ae2f5972a7df0ceb",
+        "agents/main.js": "cba119f36e1ef475fbdc2e2d6a6bfc064fb62a8f901e00ce5ef7c58432e904fd",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
         "menu/main.js": "1457bba3b42e5fc0c88dcc2a3df9ae8f00b56748357252f74823f8bb2c2e9389",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",

@@ -5,8 +5,8 @@ import { join } from 'node:path';
 import { absolutePath, HerdrError } from '../client/parse.js';
 import { snapshot } from './backup.js';
 import { shellQuote } from '../sessions/resume.js';
-const AGENT_MACHINE_MENU = 'spider-agent-machine-menu';
-export const PANE_ENTRY_MODS = ['spider-machine-picker', 'spider-machine-picker-right', 'spider-machine-picker-down', AGENT_MACHINE_MENU, 'spider-pane-waiting'] as const;
+export const PANE_ENTRY_MODS = ['spider-machine-picker', 'spider-machine-picker-right', 'spider-machine-picker-down', 'spider-agent-machine-menu', 'spider-pane-waiting'] as const;
+const AGENT_MACHINE_MENU = 'spider-agent-machine-menu' satisfies typeof PANE_ENTRY_MODS[number];
 export async function planPaneModFiles(input: { assetsRoot: string; appHome: string; nodePath: string; cliPath: string; roamCliPath?: string; fonts: unknown; modIds: readonly string[] }): Promise<{ path: string; bytes: Buffer; mode?: number }[]> {
   for (const path of [input.assetsRoot, input.appHome, input.nodePath, input.cliPath]) absolutePath(path);
   const files: { path: string; bytes: Buffer; mode?: number }[] = [];

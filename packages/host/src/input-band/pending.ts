@@ -3,29 +3,37 @@ import { stripTerminalSequences, truncateToWidth, visibleWidth, type Component }
 import { BAND_GLYPHS, foregroundFromBackground, icon, reopenBackground, type IconStyle } from "@spider/ui";
 import type { InputBandHost } from "./index.js";
 
-const PATCH = Symbol.for("spider.pending.bands");
+const LEGACY_PATCH = Symbol.for("spider.pending.bands");
+const PATCH = Symbol.for("spider.pending.bands.v2");
 type Options = { theme: () => Theme; iconStyle: () => IconStyle };
 type Slot = { options?: Options };
 type PendingMode = {
   updatePendingMessagesDisplay: () => void;
   getAllQueuedMessages: () => { steering: string[]; followUp: string[] };
+  handleDequeue: () => void;
   pendingMessagesContainer: { children: Component[] };
   pendingBashComponents: Component[];
   [PATCH]?: Slot;
+  [LEGACY_PATCH]?: Slot;
 };
 
 // Pi has no extension hook for the queue display. Call its private update first,
-// then decorate only the exact known shape. Pi still owns the queue and hint.
+// then decorate only the exact known shape. Pi still owns dequeue and its status.
 export function installPendingBands(host: InputBandHost, theme: () => Theme, iconStyle: () => IconStyle): () => void {
   const prototype = host.InteractiveMode?.prototype as unknown as PendingMode | undefined;
   if (!prototype || typeof prototype.updatePendingMessagesDisplay !== "function" || !host.Spacer || !host.TruncatedText) return () => {};
   if (!Object.hasOwn(prototype, PATCH)) {
     const update = prototype.updatePendingMessagesDisplay;
+    const legacy = prototype[LEGACY_PATCH];
     const slot: Slot = {};
     Object.defineProperty(prototype, PATCH, { value: slot });
     prototype.updatePendingMessagesDisplay = function (this: PendingMode) {
-      update.call(this);
-      if (!slot.options || typeof this.getAllQueuedMessages !== "function") return;
+      // The old decorator can outlive a reload. Bypass it so the shape guard
+      // sees Pi's original rows, and restore its slot even if Pi throws.
+      const previous = legacy?.options;
+      if (legacy) legacy.options = undefined;
+      try { update.call(this); } finally { if (legacy) legacy.options = previous; }
+      if (!slot.options || typeof this.getAllQueuedMessages !== "function" || typeof this.handleDequeue !== "function") return;
       const container = this.pendingMessagesContainer;
       const bash = this.pendingBashComponents;
       const queued = this.getAllQueuedMessages();
@@ -51,6 +59,13 @@ export function installPendingBands(host: InputBandHost, theme: () => Theme, ico
         const message = messages[i].text;
         children[start + 1 + i] = {
           invalidate: () => original.invalidate?.(),
+          handleMouse: event => {
+            if (!slot.options || event.button !== "left" || event.shift || event.alt || event.ctrl) return undefined;
+            if (event.type === "press") return { handled: true };
+            if (event.type !== "click") return undefined;
+            this.handleDequeue();
+            return { handled: true };
+          },
           render(width) {
             const opts = slot.options;
             const current = opts?.theme();
@@ -71,6 +86,7 @@ export function installPendingBands(host: InputBandHost, theme: () => Theme, ico
           },
         };
       });
+      children.pop();
     };
   }
   const slot = prototype[PATCH]!;

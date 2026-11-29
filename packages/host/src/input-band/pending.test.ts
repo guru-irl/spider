@@ -13,19 +13,19 @@ let stop: (() => void) | undefined;
 beforeEach(() => { vi.stubEnv("COLORTERM", "truecolor"); initTheme("dark"); });
 afterEach(() => { stop?.(); stop = undefined; vi.unstubAllEnvs(); });
 
-function activate(config: Record<string, unknown> = {}) {
+function activate(config: Record<string, unknown> = {}, Interactive = InteractiveMode) {
   const handlers = new Map<string, (event: unknown, ctx: unknown) => void>();
   const pi = { on: (event: string, handler: (event: unknown, ctx: unknown) => void) => handlers.set(event, handler) } as unknown as ExtensionAPI;
   const ctx = { cwd: "/project", mode: "tui", hasUI: true, ui: { theme, setEditorComponent() {}, getEditorComponent: () => undefined } };
-  registerInputBand(pi, { CustomEditor, InteractiveMode, Spacer, TruncatedText }, () => config);
+  registerInputBand(pi, { CustomEditor, InteractiveMode: Interactive, Spacer, TruncatedText }, () => config);
   handlers.get("session_start")?.({ reason: "startup" }, ctx);
   return () => handlers.get("session_shutdown")?.({ reason: "reload" }, ctx);
 }
 
-function mode(steering = ["Check the result"], followUp = ["Summarize it"]) {
+function mode(steering = ["Check the result"], followUp = ["Summarize it"], Interactive = InteractiveMode) {
   let steer = steering.slice(), follow = followUp.slice();
   let text = "draft";
-  const instance = Object.create(InteractiveMode.prototype) as any;
+  const instance = Object.create(Interactive.prototype) as any;
   Object.assign(instance, {
     pendingMessagesContainer: new Container(), pendingBashComponents: [], compactionQueuedMessages: [],
     runtimeHost: { session: {
@@ -102,6 +102,28 @@ it("does not handle clicks outside a queued band", () => {
   expect(container.handleMouse(click)).toBeUndefined();
   expect(getText()).toBe("draft");
   expect(instance.getAllQueuedMessages()).toEqual({ steering: ["Check the result"], followUp: ["Summarize it"] });
+  for (const event of [
+    { ...click, y: 2, button: "right" as const },
+    { ...click, y: 2, shift: true },
+    { ...click, y: 2, alt: true },
+    { ...click, y: 2, ctrl: true },
+  ]) expect(container.handleMouse(event)).toBeUndefined();
+  expect(getText()).toBe("draft");
+});
+
+it.each([1, 2, 3])("clicking row %i of a single queued band uses Pi's dequeue status", y => {
+  stop = activate();
+  const { instance, getText } = mode(["Only one"], []);
+  const chat = new Container();
+  Object.assign(instance, { chatContainer: chat, ui: { requestRender() {} } });
+  instance.updatePendingMessagesDisplay();
+  const container = instance.pendingMessagesContainer as Container;
+  const rows = container.render(80);
+  const click = { type: "click" as const, button: "left" as const, x: 2, y, screenX: 2, screenY: y, width: 80, height: rows.length, shift: false, alt: false, ctrl: false };
+  expect(container.handleMouse(click)).toMatchObject({ handled: true });
+  expect(getText()).toBe("Only one\n\ndraft");
+  expect(instance.getAllQueuedMessages()).toEqual({ steering: [], followUp: [] });
+  expect(plain(chat.render(80)).join("\n")).toContain("Restored 1 queued message to editor");
 });
 
 it("keeps Pi's dequeue behavior and restores the stock display when disabled", () => {
@@ -150,6 +172,62 @@ it("falls back to the untouched stock display when Pi changes the queue shape", 
   instance.updatePendingMessagesDisplay();
   expect(container.render(60)).toEqual(stock);
   expect(plain(container.render(60)).join("\n")).toContain("↳ Option+Up to edit all queued messages");
+});
+
+it("keeps Pi's display if the dequeue action is unavailable", () => {
+  const { instance } = mode();
+  instance.handleDequeue = undefined;
+  instance.updatePendingMessagesDisplay();
+  const stock = instance.pendingMessagesContainer.render(80);
+  stop = activate();
+  instance.updatePendingMessagesDisplay();
+  expect(instance.pendingMessagesContainer.render(80)).toEqual(stock);
+  expect(plain(stock).join("\n")).toContain("↳ Option+Up to edit all queued messages");
+});
+
+it("upgrades an already installed queue display after reload", () => {
+  class LegacyMode extends InteractiveMode {}
+  const proto = LegacyMode.prototype as any;
+  const update = proto.updatePendingMessagesDisplay;
+  const previous = { options: {} as unknown };
+  Object.defineProperty(proto, Symbol.for("spider.pending.bands"), { value: previous });
+  // The old patch wraps Pi's update and replaces the first queued row.
+  proto.updatePendingMessagesDisplay = function () {
+    update.call(this);
+    if (previous.options && this.pendingMessagesContainer.children.length > 2) {
+      this.pendingMessagesContainer.children[1] = new Text("old band", 0, 0);
+    }
+  };
+  stop = activate({}, LegacyMode);
+  const { instance, getText } = mode(["Reloaded"], [], LegacyMode);
+  const chat = new Container();
+  Object.assign(instance, { chatContainer: chat, ui: { requestRender() {} } });
+  instance.updatePendingMessagesDisplay();
+  const container = instance.pendingMessagesContainer as Container;
+  const rows = container.render(80);
+  expect(plain(rows).join("\n")).toContain("Reloaded");
+  expect(plain(rows).join("\n")).not.toContain("Option+Up");
+  const click = { type: "click" as const, button: "left" as const, x: 2, y: 2, screenX: 2, screenY: 2, width: 80, height: rows.length, shift: false, alt: false, ctrl: false };
+  expect(container.handleMouse(click)).toMatchObject({ handled: true });
+  expect(getText()).toBe("Reloaded\n\ndraft");
+  stop(); stop = undefined;
+  const other = mode(["Stock"], [], LegacyMode).instance;
+  other.updatePendingMessagesDisplay();
+  expect(plain(other.pendingMessagesContainer.render(80)).join("\n")).toContain("Steering: Stock");
+  expect(plain(other.pendingMessagesContainer.render(80)).join("\n")).toContain("↳ Option+Up to edit all queued messages");
+});
+
+it("keeps Pi's dequeue action and queue ordering during compaction", () => {
+  stop = activate();
+  const { instance, getText } = mode(["First"], ["Third"]);
+  instance.compactionQueuedMessages = [{ mode: "steer", text: "Second" }, { mode: "followUp", text: "Fourth" }];
+  const chat = new Container();
+  Object.assign(instance, { chatContainer: chat, ui: { requestRender() {} } });
+  instance.updatePendingMessagesDisplay();
+  instance.handleDequeue();
+  expect(getText()).toBe("First\n\nSecond\n\nThird\n\nFourth\n\ndraft");
+  expect(instance.getAllQueuedMessages()).toEqual({ steering: [], followUp: [] });
+  expect(plain(chat.render(80)).join("\n")).toContain("Restored 4 queued messages to editor");
 });
 
 it("includes compaction messages and keeps the editor opt-out", () => {

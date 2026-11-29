@@ -20,9 +20,7 @@ below, at rest and on hover. Place the accent `❯` before the first text row an
 align wrapped text under that row's text. Keep Pi's Markdown and OSC 133
 markers. `ui.inputBand: false` restores Pi's editor and message styling.
 
-Queued steering and follow-up messages use the same strip and half-cell bar as
-input, with a dim bar and hourglass in place of the sent-message caret. Keep
-Pi's queue ordering, truncation, spacer, and edit hint below the bands.
+Queued steering and follow-up messages use the same strip and half-cell bar as input, with a dim bar and hourglass in place of the sent-message caret. Keep Pi's queue ordering, truncation, and spacer. Hide the edit hint for the recognized queue display. In fullscreen, a click on any queued band runs Pi's dequeue action, restoring all queued messages to the editor. The keyboard dequeue shortcut remains available.
 
 When copy buttons are enabled in fullscreen, replies use a hover frame with
 rounded lines in `borderMuted`, without fill. Keep the local timestamp at the

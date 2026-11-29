@@ -7,6 +7,8 @@ import { join } from 'node:path';
 import type { Component } from '@earendil-works/pi-tui';
 import { openDbAt, paths, setGlobalDbPathForTests, type Db } from '@spider/db-core';
 import { afterEach, expect, it, vi } from 'vitest';
+import { projectSpaceNotifications } from '../../../herdr/assets/mods/spider/data.js';
+import { parseFeed } from '../../../herdr/assets/shared/feed.js';
 import type { Owner } from '../../../herdr/src/contracts.js';
 import { coalesceFeedWrites, publishSessionFeed } from '../../../herdr/src/feed/publisher.js';
 import spiderExtension from '../extension.js';
@@ -25,21 +27,6 @@ afterEach(async () => {
   try { for (const stop of cleanups.splice(0).reverse()) await stop(); }
   finally { vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllEnvs(); setGlobalDbPathForTests(null); }
 });
-
-// Replace this contract check with #509's reader once the branches meet.
-const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
-const shape = (value: unknown, fields: Record<string, (item: unknown) => boolean>): boolean => object(value)
-  && Object.keys(value).every(key => Object.hasOwn(fields, key))
-  && Object.entries(fields).every(([key, check]) => check(value[key]));
-const optional = (check: (value: unknown) => boolean) => (value: unknown) => value === undefined || check(value);
-const uint = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
-const line = (bytes: number) => (value: unknown): boolean => typeof value === 'string' && value.length > 0
-  && Buffer.byteLength(value) <= bytes && !/[\x00-\x1f\x7f-\x9f\u2028\u2029]/u.test(value);
-const validNeeds = optional(value => shape(value, {
-  openDecisions: count => uint(count) && count <= 9999, waiting: value => typeof value === 'boolean',
-  decision: optional(value => shape(value, { id: line(128), at: uint, preview: line(320) })),
-  status: optional(value => shape(value, { at: uint, headline: line(240) })),
-}));
 
 async function fixture() {
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
@@ -97,9 +84,10 @@ async function fixture() {
   source.subscribe(() => { pending = queue(); });
   cleanups.push(async () => { source.dispose(); await pending; });
   await pending;
-  const read = async (): Promise<{ needs?: unknown }> => JSON.parse(await readFile(join(feedRoot, 'sessions', owner.sessionId, 'session.json'), 'utf8'));
+  const readRaw = () => readFile(join(feedRoot, 'sessions', owner.sessionId, 'session.json'), 'utf8');
+  const read = async (): Promise<{ needs?: unknown }> => JSON.parse(await readRaw());
   return {
-    db, history, owner, read, refresh: queue, flush: () => pending,
+    db, history, owner, read, readRaw, refresh: queue, flush: () => pending,
     async run(args: Record<string, unknown>) {
       const result = await tool.execute('needs-feed-test', args, undefined, undefined, ctx);
       expect(result.isError).toBe(false);
@@ -144,6 +132,27 @@ it('publishes only the owning session with the newest decision and latest report
     decision: { id: 'D3', at: 200, preview: 'Newest decision' }, status: { at: 91, headline: 'Latest report' } });
 });
 
+it('projects the published decision count and status in Notifications', async () => {
+  const f = await fixture();
+  await f.run(post);
+  await f.run({ ...post, title: 'Retry policy' });
+  await f.run(status);
+  await f.flush();
+  const feed = parseFeed(await f.readRaw());
+  expect(feed).not.toBeNull();
+  const space = { id: 'work', name: 'Work', tabs: [{ id: 'tab' }] };
+  const address = f.owner.terminal.address;
+  const model = projectSpaceNotifications({ feeds: [feed!], space, now: Date.now(), read: 'ready', errors: [],
+    scope: { spaces: [space], panes: [{ terminal: address, tab: 'tab' }], terminals: [{ address, state: 'live' }],
+      liveOwners: new Set([f.owner.sessionId]) } });
+  expect(model.health).toBe('ready');
+  expect(model.counts).toEqual({ all: 2, decisions: 2, status: 1 });
+  expect(model.rows).toEqual(expect.arrayContaining([
+    expect.objectContaining({ kind: 'decisions', title: 'Owner is waiting on 2 decisions', detail: 'Retry policy' }),
+    expect.objectContaining({ kind: 'status', title: 'Owner posted a status update', detail: 'Cache planning' }),
+  ]));
+});
+
 it('writes a feed that passes the strict reader contract at the byte and count limits', async () => {
   const f = await fixture(), id = f.owner.sessionId;
   f.db.prepare(`WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 10001)
@@ -154,8 +163,7 @@ it('writes a feed that passes the strict reader contract at the byte and count l
   insertDecision(f.db, id, limit, `a${symbol.repeat(80)}`, limit);
   insertStatus(f.db, id, 1, `b${symbol.repeat(60)}`, limit);
   await f.refresh();
-  const { needs } = await f.read();
-  expect(validNeeds(needs)).toBe(true);
+  const needs = parseFeed(await f.readRaw())?.needs;
   expect(needs).toEqual({ openDecisions: 9999, waiting: false,
     decision: { id: 'D9007199254740991', at: limit, preview: `a${symbol.repeat(79)}…` },
     status: { at: limit, headline: `b${symbol.repeat(59)}…` } });
@@ -166,9 +174,11 @@ it('writes a feed that passes the strict reader contract at the byte and count l
   expect((await f.read()).needs).toMatchObject({ decision: { preview: symbol.repeat(80) }, status: { at: 0, headline: symbol.repeat(60) } });
 });
 
-it('rejects invalid needs shapes in the contract test', () => {
-  expect(validNeeds(undefined)).toBe(true);
-  expect(validNeeds({ ...empty, decision: { id: 'é'.repeat(64), at: 0, preview: 'x' } })).toBe(true);
+it('rejects invalid needs shapes at the reader boundary', async () => {
+  const f = await fixture(), published = JSON.parse(await f.readRaw());
+  const parse = (needs: unknown) => parseFeed(JSON.stringify({ ...published, needs }));
+  expect(parse(undefined)).not.toBeNull();
+  expect(parse({ ...empty, decision: { id: 'é'.repeat(64), at: 0, preview: 'x' } })).not.toBeNull();
   for (const invalid of [null, { ...empty, waiting: 1 }, { ...empty, openDecisions: -1 }, { ...empty, openDecisions: 10000 },
     { ...empty, openDecisions: 0.5 }, { ...empty, extra: true }, { ...empty, decision: null }, { ...empty, status: null },
     { ...empty, decision: { id: 'é'.repeat(64) + 'x', at: 0, preview: 'x' } },
@@ -176,7 +186,7 @@ it('rejects invalid needs shapes in the contract test', () => {
     { ...empty, decision: { id: 'D1', at: 0, preview: 'x', extra: true } },
     { ...empty, status: { at: Number.MAX_SAFE_INTEGER + 1, headline: 'x' } },
     { ...empty, status: { at: 0, headline: '𐐷'.repeat(61) } },
-    { ...empty, status: { at: 0, headline: 'x', extra: true } }]) expect(validNeeds(invalid), JSON.stringify(invalid)).toBe(false);
+    { ...empty, status: { at: 0, headline: 'x', extra: true } }]) expect(parse(invalid), JSON.stringify(invalid)).toBeNull();
 });
 
 it('replaces controls and separators and collapses whitespace at the feed boundary', async () => {
@@ -185,8 +195,7 @@ it('replaces controls and separators and collapses whitespace at the feed bounda
   insertDecision(f.db, id, 1, text, 0, true);
   insertStatus(f.db, id, 1, text, 0);
   await f.refresh();
-  const { needs } = await f.read();
-  expect(validNeeds(needs)).toBe(true);
+  const needs = parseFeed(await f.readRaw())?.needs;
   expect(needs).toEqual({ openDecisions: 1, waiting: true,
     decision: { id: 'D1', at: 0, preview: 'first second third fourth last' },
     status: { at: 0, headline: 'first second third fourth last' } });

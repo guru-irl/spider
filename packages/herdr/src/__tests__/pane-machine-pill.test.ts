@@ -27,14 +27,15 @@ const header: any = { address: 'proxy-1', programIsAgent: false, nativeTitle: 'N
 const facts = (status = 'working', patch: any = {}) => ({ terminal: { address: 'core-remote/t7', labels: { 'spider.session': 'session-1' } }, createdMs: 42, title: 'π - Planner - project', app: 'pi', status, currentCwd: '/home/example/work', identityLabels: { 'spider.session': 'session-1' }, ...patch });
 const keyed = (row: any) => ({ 'core-remote/t7': row });
 
-type RenderOptions = { p?: any; labels?: any; otherTerminals?: any[]; presentations?: any[]; targetFacts?: any; bottom?: boolean; hover?: boolean };
+type RenderOptions = { p?: any; labels?: any; otherTerminals?: any[]; presentations?: any[]; targetFacts?: any; bottom?: boolean; hover?: boolean;
+  openOverlay?: (spec: any) => void; feedback?: Map<string, unknown> };
 function makeHeader(version: SpacesAVersion, options: RenderOptions = {}) {
   const m = machine();
   const patches = JSON.parse(readFileSync(new URL('../../assets/look/cross-machine-patches.json', import.meta.url), 'utf8'));
   const source = replaySpacesBRecipe(version, loadSpacesAFiles(version), patches.versions[version]).pane!['main.js']!;
   const p = { pane: 'pane-1', tab: 'tab-1', terminal: 'proxy-1', title: 'Node attach', cwd: '/mac/wrong', status: null, program: { name: 'node', icon: 'node.svg' }, focused: true, ...options.p };
   const labels = options.labels ?? proxyLabels;
-  const host: any = { panes: () => [p], props: () => ({ pane: 'pane-1', localMachineName: 'desk-fixture' }), terminals: () => [{ address: p.terminal, labels }, ...(options.otherTerminals ?? [])], theme: () => ({ ...colors, ansi2: '#aaddff', ansi4: '#aaddff', ansi5: '#aaddff', ansi6: '#aaddff', ansi12: '#aaddff', ansi13: '#aaddff' }), home: () => '/not-home', run() {}, openOverlay() {}, nextCommand: () => new Promise(() => {}),
+  const host: any = { panes: () => [p], props: () => ({ pane: 'pane-1', localMachineName: 'desk-fixture' }), terminals: () => [{ address: p.terminal, labels }, ...(options.otherTerminals ?? [])], theme: () => ({ ...colors, ansi2: '#aaddff', ansi4: '#aaddff', ansi5: '#aaddff', ansi6: '#aaddff', ansi12: '#aaddff', ansi13: '#aaddff' }), home: () => '/not-home', run() {}, openOverlay: options.openOverlay, shared: (key: string) => options.feedback?.get(key), nextCommand: () => new Promise(() => {}),
     layout: () => ({ content: { tab: 'active', pane: { header: { position: options.bottom ? 'bottom' : 'top' } } } }) };
   const ports: any = { ...ui['gpui-kit'], ...ui['gpui-base'], ...host, herdrApi: host, middlePath, identityPill, ...m, openPickerFromHost() {}, parkFocusedTerminal() {} };
   const code = source.replace(/^(?:(?:\/\* spider-look:[a-z0-9-]+ \*\/)\s*)*import .*;\s*$/gm, '').replace('export default class ', 'class ');
@@ -86,6 +87,38 @@ test('a remote viewer does not borrow the accent of a local terminal with the sa
     { address: 'box-1.invalid/owner', labels: { 'spider.session-accent': 'session-1:#86efac' } },
   ] });
   expect(namePill(root, 'Started by Parent')).toMatchObject({ bg: ['#86efac33'] });
+});
+
+test.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s opens session controls for the clicked proxy, not the focused agent', version => {
+  const openOverlay = vi.fn();
+  const root = render(version, { openOverlay, p: { focused: false } });
+  byId(root, 'spider-machine-pill').events.on_click?.({}, cx);
+  expect(openOverlay).toHaveBeenCalledWith(expect.objectContaining({ mod: 'spider-agent-machine-menu', kind: 'popup', props: { pane: 'pane-1', terminal: 'proxy-1', sessionId: 'session-1', labels: proxyLabels } }));
+});
+
+test('a plain shell proxy keeps its machine label and routes its split through the existing picker', () => {
+  const openOverlay = vi.fn();
+  const row = { ...presentation, role: 'shell', target: { ...target, kind: 'terminal', sessionId: null } };
+  const root = render('0.1.18', { presentations: [row], openOverlay, hover: true });
+  const pill = byId(root, 'spider-machine-pill');
+  expect(texts(pill)).toEqual(['box-1.invalid']);
+  expect(pill.events.on_click).toBeUndefined();
+  expect(openOverlay).not.toHaveBeenCalled();
+});
+
+test('the pane renders progress and then one refusal notice with a code tooltip', () => {
+  const key = 'spider.agent-roam:session-1';
+  const feedback = new Map<string, unknown>([[key, { kind: 'pending', label: 'Moving to build-box…', expiresAt: Date.now() + 60000 }]]);
+  const openOverlay = vi.fn(), draw = makeHeader('0.1.18', { openOverlay, feedback });
+  const pill = byId(draw(), 'spider-machine-pill');
+  expect(texts(pill)).toContain('Moving to build-box…');
+  expect(flat(pill).some(node => node.styles.frames?.length)).toBe(true);
+  expect(pill.events.on_click).toBeUndefined();
+  feedback.set(key, { kind: 'refused', code: 'repo-unmapped', message: 'Repository is not mapped.', nextStep: 'Map it on build-box.' });
+  const root = draw(), notice = byId(root, 'spider-agent-roam-notice');
+  expect(texts(notice)).toEqual(['Repository is not mapped. Map it on build-box.']);
+  expect(notice.styles.tooltip[0]).toContain('repo-unmapped');
+  expect(flat(root).filter(node => node.styles.id?.[0] === 'spider-agent-roam-notice')).toHaveLength(1);
 });
 
 test('a working proxy for another program keeps its spinner', () => {

@@ -71,7 +71,7 @@ it("reports real cached status and leaves stores, sidecars, journal and config u
     const exit = await main(["roam", "status", "--json"], { out: text => out.push(text), err: text => err.push(text) });
     expect(exit).toBe(0); expect(err).toEqual([]);
     const status = JSON.parse(out.join(""));
-    expect(status).toMatchObject({ enabled: true, cached: true, homes: [{ sessionId: "session-a", machineId: BOX, epoch: 3 }],
+    expect(status).toMatchObject({ enabled: true, role: "hub", hubMachineId: HUB, cached: true, homes: [{ sessionId: "session-a", machineId: BOX, epoch: 3 }],
       homeConflicts: ["conflict"], incompleteOperations: [expect.objectContaining({ id: "op-1", machineId: BOX })] });
     expect(status.peers[0]).toMatchObject({ machineId: BOX, connected: true, backlog: 1 });
     expect(status.peers[0].lastSyncAt).toBeGreaterThan(0);

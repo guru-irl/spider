@@ -341,9 +341,11 @@ export async function preparePanePresentations(suite: Suite, options: { disconne
   await writeFile(join(global, 'config.json'), JSON.stringify({ ...previous, 'herdr.enabled': true }), { mode: 0o600 });
   await writeFile(join(remoteRoot, 'config.json'), JSON.stringify({ ...previous, 'herdr.enabled': true }), { mode: 0o600 });
   Object.assign(suite.pi.env, env);
-  const endpoint = join(packageRoot, 'dist/herdr/pane-endpoint.mjs'), bytes = await readFile(endpoint), digest = createHash('sha256').update(bytes).digest('hex');
-  const staged = `pane-endpoint-${digest}.mjs`; await writeFile(join(packageRoot, 'dist/herdr', staged), bytes, { mode: 0o600 });
-  for (const root of [global, remoteRoot]) await writeFile(join(root, 'herdr/installation.json'), JSON.stringify({ version: 1, packageRoot, endpoint: { file: staged, digest, protocol: 1 } }), { mode: 0o600 });
+  const endpoint = join(packageRoot, 'dist/herdr/pane-endpoint.mjs');
+  const { stagePaneEndpointInstallation } = await import(/* @vite-ignore */ pathToFileURL(endpoint).href) as {
+    stagePaneEndpointInstallation(globalRoot: string, packageRoot: string): Promise<string[]>;
+  };
+  for (const root of [global, remoteRoot]) await stagePaneEndpointInstallation(root, packageRoot);
   const cwd = await suite.project('panes');
   const created = await app('space.new', { name: 'Work', folder: cwd, argv: ['/bin/sh', '-c', 'printf unrelated-ready; exec cat'] });
   suite.ledger.update(value => { value.terminals.push({ side: 'local', address: created.terminal }); });

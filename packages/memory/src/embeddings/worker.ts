@@ -8,7 +8,11 @@ import type { Embedder } from "./embedder";
 // during native import/load/inference. A process boundary keeps aborts out of pi.
 const watchdogSource = String.raw`
       const { workerData } = require('node:worker_threads');
-      const { parentPid, childPid } = workerData;
+      const { parentPid, childPid, startup } = workerData;
+      if (startup) {
+        Atomics.store(startup, 0, 1);
+        require('node:fs').writeSync(2, 'ORPHAN ' + process.hrtime.bigint() + ' watchdog source-entered\n');
+      }
       const realPid = pid => typeof pid === 'number' && Number.isInteger(pid) && pid > 0;
       if (!realPid(parentPid) || !realPid(childPid)) process.exit(1);
       setInterval(() => {
@@ -20,7 +24,16 @@ const watchdogSource = String.raw`
 const source = String.raw`
 // Disconnect cancels async work immediately; the poll also covers a missed event
 // or a channel already disconnected before the listener was registered.
-process.on('disconnect', () => process.exit(0));
+const trace = process.env.ORPHAN_IO_TRACE === '1'
+  ? event => require('node:fs').writeSync(2, 'ORPHAN ' + process.hrtime.bigint() + ' provider ' + event + '\n')
+  : null;
+let watchdogState = 'not-created';
+let watchdogStartup;
+if (trace) process.on('exit', code => trace('exit-event code=' + code + ' watchdog=' + watchdogState + ' source-entered=' + (watchdogStartup && Atomics.load(watchdogStartup, 0))));
+process.on('disconnect', () => {
+  trace?.('disconnect-handler connected=' + process.connected);
+  process.exit(0);
+});
 setInterval(() => { if (!process.connected) process.exit(0); }, 100).unref();
 process.once('message', async workerData => {
   const { createRequire } = require('node:module');
@@ -40,7 +53,13 @@ process.once('message', async workerData => {
     };
     try {
       const { Worker } = require('node:worker_threads');
-      const watchdog = new Worker(${JSON.stringify(watchdogSource)}, { eval: true, workerData: { parentPid: workerData.parentPid, childPid: process.pid } });
+      if (trace) watchdogStartup = new Int32Array(new SharedArrayBuffer(4));
+      const watchdog = new Worker(${JSON.stringify(watchdogSource)}, { eval: true, workerData: { parentPid: workerData.parentPid, childPid: process.pid, startup: watchdogStartup } });
+      if (trace) {
+        watchdogState = 'created-online-not-delivered';
+        trace('watchdog-created');
+        watchdog.once('online', () => { watchdogState = 'online'; trace('watchdog-online'); });
+      }
       watchdog.on('error', watchdogFailure);
       watchdog.unref();
     } catch (error) { watchdogFailure(error); }
@@ -115,7 +134,7 @@ export function createWorkerEmbedder(
       const env = { ...process.env };
       delete env.NODE_OPTIONS; // Do not inherit host inspectors or arbitrary preloads.
       worker = spawn(process.execPath, ["--input-type=commonjs", "--eval", source], {
-        stdio: ["ignore", "ignore", "ignore", "ipc"], serialization: "advanced",
+        stdio: ["ignore", "ignore", env.ORPHAN_IO_TRACE === "1" ? "inherit" : "ignore", "ipc"], serialization: "advanced",
         detached: true, windowsHide: true, cwd: modelsDir, env,
       });
     }

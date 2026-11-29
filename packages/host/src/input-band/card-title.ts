@@ -15,7 +15,6 @@ export function renderHighlightPill(theme: Partial<Pick<Theme, "colors" | "style
   } catch { return label; }
 }
 
-
 export function isShippedToolCard(tool: unknown): tool is "spider" | "intercom" | "contact_supervisor" {
   return tool === "spider" || tool === "intercom" || tool === "contact_supervisor";
 }
@@ -25,7 +24,7 @@ type TitleTheme = Partial<Pick<Theme, "colors" | "style" | "fg" | "bold">>;
 /** Paint the shared title in the call row the card shell mounts. The name and
  *  the icon share the pill, while subjects and role accents stay outside it. */
 export function renderCardTitle(theme: TitleTheme | undefined, tool: "spider" | "intercom" | "contact_supervisor",
-  label: string, style: IconStyle | undefined, options: { action?: string; color?: string; background?: string } = {}) {
+  label: string, style: IconStyle | undefined, options: { action?: string; color?: string; background?: string } = {}): { title: string; pill: boolean } {
   const { action, color, background } = options;
   const glyph = cardTitleIcon(style, tool === "spider" ? action ?? label : tool);
   if (color && theme?.colors && typeof theme.style === "function") {

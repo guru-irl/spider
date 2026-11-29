@@ -466,7 +466,7 @@ export async function closePaneScenario(mode: 'fake' | 'hc', pane: 'observer' | 
     abort.abort();
     await executing.catch(() => {});
     restoreFault?.();
-    await removalStream?.dispose().catch(() => {});
+    try { await removalStream?.dispose(); } catch { /* Preserve the first scenario error. */ }
     await f.close().catch(() => {}); // Preserve the first scenario error.
     throw error;
   }

@@ -128,6 +128,39 @@ function fixture(options: { cwd?: string; session?: SessionManager; mode?: Exten
   };
 }
 
+function addAssistant(session: SessionManager, model: string, input: number, output: number) {
+  session.appendMessage({ role: "assistant", content: [{ type: "text", text: "Fixture" }], api: "openai-responses",
+    provider: "github-copilot", model, usage: { input, output, cacheRead: 0, cacheWrite: 0, totalTokens: input + output,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "stop", timestamp: Date.now() });
+}
+
+it("prints only this visit's assistant usage even when cached totals are stale", async () => {
+  const f = fixture();
+  addAssistant(f.session, "gpt-6.1-sol", 100_000, 0);
+  for (const entry of f.session.getEntries()) entry.timestamp = "2000-01-01T00:00:00.000Z";
+  f.session.appendSessionInfo("Visit title");
+  await f.start("resume");
+  addAssistant(f.session, "gpt-6.1-sol", 10_000, 0); // 2 AIC at the public rate.
+  addAssistant(f.session, "unknown-model", 500, 20);
+  f.terminal.restored = true;
+  await f.shutdown();
+  const text = stripTerminalSequences(f.printed[0]!);
+  expect(text).toContain("Visit title");
+  expect(text).toMatch(/AI credits\s+≥2\.0 AIC/);
+  expect(text).toMatch(/Tokens in\s+10\.5k/);
+  expect(text).toMatch(/Tokens out\s+20/);
+  expect(text).not.toMatch(/Docked|unavailable|\?/u);
+});
+
+it("omits usage and compactions for a zero-call visit", async () => {
+  const f = fixture();
+  await f.start(); f.terminal.restored = true; await f.shutdown();
+  const text = stripTerminalSequences(f.printed[0]!);
+  expect(text).toContain("Session ended");
+  expect(text).toMatch(/Changes\s+\+0 −0/);
+  expect(text).not.toMatch(/AI credits|Tokens in|Tokens out|Compactions|Docked|unavailable|\?/u);
+});
+
 it("offers spin, counterweight and weave in the config picker and defaults to spin", () => {
   const field = getField("ui.intro");
   expect(field).toMatchObject({ type: "enum", default: "spin", enum: ["spin", "counterweight", "weave"] });

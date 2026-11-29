@@ -470,7 +470,11 @@ export async function closePaneScenario(mode: 'fake' | 'hc', pane: 'observer' | 
     await executing.catch(() => {});
     restoreFault?.();
     try { await removalStream?.dispose(); } catch { /* Preserve the first scenario error. */ }
-    await f.close().catch(() => {}); // Preserve the first scenario error.
+    try {
+      await f.close();
+      const remaining = await f.h.remainingOwnedResources();
+      console.log('FIXTURE_CLEANUP', JSON.stringify({ remaining, proved: !!f.h.cleanupProof }));
+    } catch (cleanupError) { console.error('FIXTURE_CLEANUP_ERROR', cleanupError); }
     throw error;
   }
   restoreFault?.();

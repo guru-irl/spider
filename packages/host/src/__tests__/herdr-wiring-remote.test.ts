@@ -2,7 +2,11 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { resolve, join } from 'node:path';
 import { mountedFixture, heldObserverScenario, assertNoNativeNotes, launchScenario, installFixtureRuntime, closePaneScenario } from './herdr-wiring-fixture.js';
 
-afterEach(() => { vi.unstubAllEnvs(); vi.resetModules(); });
+afterEach(async () => {
+  const child = await import('node:child_process');
+  console.log('FIXTURE_PS_MOCK', vi.isMockFunction(child.default.execFile));
+  vi.unstubAllEnvs(); vi.resetModules();
+});
 
 it('a pane observer closed before startup returns zero without touching a core', async () => {
   const { runRemoteObserver } = await import('../../../herdr/src/jobs/observer.js'); const signal = new AbortController(); signal.abort();

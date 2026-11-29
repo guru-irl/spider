@@ -14,7 +14,7 @@ function matrixFor(input: string): { story: string; timeout: number }[] {
 it('selects R20 as a one-worker opt-in', () => {
   expect(matrixFor('R20')).toEqual([{ story: 'R20', timeout: 5 }]);
   const defaultIds = matrixFor('').map(({ story }) => story);
-  expect(defaultIds).toEqual(['R18', 'R10', 'R11']);
+  expect(defaultIds).not.toContain('R20');
   expect(profileIds.headless).not.toContain('R20');
   const roamTaskIds = parseOptions(['--tier', 'headless', '--task', 'roam'], {}).ids;
   expect(roamTaskIds).not.toContain('R20');

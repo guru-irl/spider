@@ -127,6 +127,29 @@ test('runs only the assigned files and closes the ordinary process before the se
   assert.equal(serial.testResults[0].assertionResults[1].status, 'skipped');
 });
 
+test('serial files do not overlap one another', t => {
+  const { root, head } = setup(t, simpleFail);
+  const files = [oldTest, 'packages/roam/src/__tests__/move-faults.test.ts'];
+  const lockTest = `import { it } from 'vitest';
+    import { closeSync, openSync, unlinkSync } from 'node:fs';
+    import { setTimeout } from 'node:timers/promises';
+    it('holds the exclusive lock', async () => {
+      const lock = openSync('serial.lock', 'wx');
+      try {
+        await setTimeout(200);
+      } finally {
+        closeSync(lock);
+        unlinkSync('serial.lock');
+      }
+    });`;
+  for (const file of files) putTest(root, file, lockTest);
+  const result = invoke(root, manifest(head, files));
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const { testResults } = read(root, 'serial-report.json');
+  assert.deepEqual(testResults.map(row => [relative(root, row.name), row.assertionResults[0].status]).sort(),
+    files.sort().map(file => [file, 'passed']));
+});
+
 test('does not start an ordinary phase for a serial-only group', t => {
   const { root, head } = setup(t, simpleFail);
   putTest(root, oldTest, simplePass);

@@ -1,4 +1,5 @@
 import { qualifiedName } from "../protocol.js";
+import { intercomTerminalText } from "../terminal-text.js";
 import type { Component } from "@earendil-works/pi-tui";
 import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import type { Theme } from "@earendil-works/pi-coding-agent";
@@ -9,7 +10,7 @@ export class InlineMessageComponent implements Component {
   private message: Message;
   private theme: Theme;
   private replyCommand?: string;
-  private bodyText?: string;
+  private readonly bodyText: string;
   private collapsed: boolean;
   // Caches assume message/bodyText never mutate after construction; theme
   // styling stays outside the caches so live theme changes apply per render.
@@ -28,7 +29,7 @@ export class InlineMessageComponent implements Component {
     this.message = message;
     this.theme = theme;
     this.replyCommand = replyCommand;
-    this.bodyText = bodyText;
+    this.bodyText = intercomTerminalText(bodyText || message.content.text);
     this.collapsed = collapsed;
   }
 
@@ -37,13 +38,13 @@ export class InlineMessageComponent implements Component {
   render(width: number): string[] {
     const lines: string[] = [];
     const borderChar = "─";
-    const senderName = this.from.remote ? qualifiedName(this.from) : this.from.name || this.from.id.slice(0, 8);
+    const senderName = intercomTerminalText(this.from.remote ? qualifiedName(this.from) : this.from.name || this.from.id.slice(0, 8));
     if (width < 3) {
       return [truncateToWidth(`From ${senderName}`, width)];
     }
     const bodyWidth = Math.max(1, width - 2);
 
-    const location = this.from.remote && !this.from.cwd ? "" : ` (${this.from.cwd})`;
+    const location = this.from.remote && !this.from.cwd ? "" : ` (${intercomTerminalText(this.from.cwd)})`;
     const header = ` From: ${senderName}${location} `;
     const headerText = truncateToWidth(this.collapsed ? `${header} Ctrl+O expands ` : header, bodyWidth, "");
     const headerPadding = Math.max(0, bodyWidth - visibleWidth(headerText));
@@ -60,7 +61,7 @@ export class InlineMessageComponent implements Component {
     };
 
     if (this.collapsed) {
-      this.collapsedPreview ??= (this.bodyText || this.message.content.text).replace(/\s+/g, " ").trim();
+      this.collapsedPreview ??= this.bodyText.replace(/\s+/g, " ").trim();
       lines.push(frameLine(this.theme.fg("text", this.collapsedPreview)));
 
       const meta: string[] = [];
@@ -73,7 +74,7 @@ export class InlineMessageComponent implements Component {
       if (this.message.replyTo && !this.message.expectsReply) meta.push(`Reply to ${this.message.replyTo.slice(0, 8)}`);
       meta.push("Ctrl+O to expand");
 
-      lines.push(frameLine(this.theme.fg("dim", ` ${meta.join(" · ")}`)));
+      lines.push(frameLine(this.theme.fg("dim", ` ${intercomTerminalText(meta.join(" · "))}`)));
       lines.push(this.theme.fg("muted", `╰${borderChar.repeat(bodyWidth)}╯`));
       return lines;
     }
@@ -81,7 +82,7 @@ export class InlineMessageComponent implements Component {
     if (this.wrappedBody?.width !== bodyWidth) {
       this.wrappedBody = {
         width: bodyWidth,
-        lines: wrapTextWithAnsi(this.bodyText || this.message.content.text, bodyWidth),
+        lines: wrapTextWithAnsi(this.bodyText, bodyWidth),
       };
     }
     for (const line of this.wrappedBody.lines) {
@@ -90,7 +91,7 @@ export class InlineMessageComponent implements Component {
 
     if (this.replyCommand) {
       lines.push(frameLine(""));
-      const replyLines = wrapTextWithAnsi(this.theme.fg("dim", ` To reply: ${this.replyCommand}`), bodyWidth);
+      const replyLines = wrapTextWithAnsi(this.theme.fg("dim", ` To reply: ${intercomTerminalText(this.replyCommand)}`), bodyWidth);
       for (const line of replyLines) {
         lines.push(frameLine(line));
       }
@@ -99,18 +100,18 @@ export class InlineMessageComponent implements Component {
     if (this.message.content.attachments?.length) {
       lines.push(frameLine(""));
       for (const att of this.message.content.attachments) {
-        lines.push(frameLine(this.theme.fg("dim", ` Attachment: ${att.name}`)));
+        lines.push(frameLine(this.theme.fg("dim", ` Attachment: ${intercomTerminalText(att.name)}`)));
       }
     }
 
     if (this.message.replyTo && !this.message.expectsReply) {
       lines.push(frameLine(""));
-      lines.push(frameLine(this.theme.fg("dim", ` Reply to ${this.message.replyTo.slice(0, 8)}`)));
+      lines.push(frameLine(this.theme.fg("dim", ` Reply to ${intercomTerminalText(this.message.replyTo).slice(0, 8)}`)));
     }
 
     if (this.message.provenance?.type === "extension_outbox") {
       lines.push(frameLine(""));
-      lines.push(frameLine(this.theme.fg("dim", ` Via extension: ${this.message.provenance.extensionName}`)));
+      lines.push(frameLine(this.theme.fg("dim", ` Via extension: ${intercomTerminalText(this.message.provenance.extensionName)}`)));
     }
 
     lines.push(this.theme.fg("muted", `╰${borderChar.repeat(bodyWidth)}╯`));

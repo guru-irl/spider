@@ -44,8 +44,19 @@ async function fixture(restored: any[] = [], host?: (request: any) => void) {
   const client = state.clients.at(-1), tool = tools.find(t => t.name === "intercom");
   cleanups.push(async () => { await handlers.get("session_shutdown")({ reason: "reload" }, ctx); rmSync(root, { recursive: true, force: true }); });
   const execute = (params: any) => tool.execute("call", params, new AbortController().signal, undefined, ctx);
-  return { client, execute, entries, messages, ctx, handlers, events };
+  return { client, execute, entries, messages, ctx, handlers, events, tool };
 }
+
+it("standalone intercom tool renderers keep message controls out of the terminal", async () => {
+  const { tool } = await fixture();
+  const theme = { fg: (_: string, text: string) => text, bold: (text: string) => text };
+  const clean = "First line\nSecond line";
+  const raw = "First\x1b]52;!;!\x07 line\x1b[99J\x1b\nSecond\x1bPfixture\x1b\\ line";
+  const call = (message: string) => tool.renderCall({ action: "reply", message }, theme, {}).render(120);
+  const result = (text: string) => tool.renderResult({ content: [{ type: "text", text }] }, { isPartial: false }, theme, {}).render(120);
+  expect(JSON.stringify(call(raw))).toBe(JSON.stringify(call(clean)));
+  expect(JSON.stringify(result(raw))).toBe(JSON.stringify(result(clean)));
+});
 
 it.each(["box-1.invalid/helper", "peer"])("machine-qualified and id asks match sender address and original ask id (%s)", async target => {
   const f = await fixture(); let ask: any;

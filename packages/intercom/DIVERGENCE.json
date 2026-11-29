@@ -142,6 +142,12 @@
       "upstreamHash": "7796cf45d8608956601c7ec14322a94fa9448a390c7239d84e24d43de1ba6d5f"
     },
     {
+      "path": "terminal-text.ts",
+      "task": "3.6a",
+      "reason": "Strip terminal controls from message text before applying display styling.",
+      "upstreamHash": null
+    },
+    {
       "path": "ui/inline-message.ts",
       "task": "3.6a",
       "reason": "Show the sender machine on incoming remote messages.",

@@ -101,7 +101,7 @@ const shellQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 const INSTALL = 'r04-provision';
 
 // npm only supplies local inputs. Spider still transfers, validates, installs, and verifies the actual packed release.
-async function stageOfflineNpm(suite: Suite, bin: string, root: string, prefix: string, digest: string): Promise<void> {
+export async function stageOfflineNpm(suite: Suite, bin: string, root: string, prefix: string, digest: string, operationId: string): Promise<void> {
   const pi = `#!/bin/sh
 if [ "$#" -eq 1 ] && [ "$1" = --version ]; then printf '%s\\n' 1.2.0; exit 0; fi
 exec ${shellQuote(suite.pi.launcher)} "$@"
@@ -111,7 +111,7 @@ exec ${shellQuote(suite.pi.launcher)} "$@"
   const natives = ['better-sqlite3', 'sqlite-vec'];
   await Promise.all([offlineSdk, ...natives.map(name => join(dependencies, name))].map(file => access(file)));
   const releasePrefix = join(prefix, 'spider-releases', digest);
-  const archive = join(root, 'roam', 'provision', `${INSTALL}-install`, 'release-release.tgz');
+  const archive = join(root, 'roam', 'provision', `${operationId}-install`, 'release-release.tgz');
   await writeFile(join(bin, 'npm'), `#!${process.execPath}
 import { cpSync, mkdirSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
@@ -135,6 +135,23 @@ if (args === ${JSON.stringify(JSON.stringify(['install', '--global', '--prefix',
   }
 } else throw new Error('unexpected offline npm command');
 `, { mode: 0o700 });
+}
+
+export async function packOfflineRelease(suite: Suite): Promise<{ tarball: string; sha256: string }> {
+  const packed = await suite.invoke(join(dirname(process.execPath), 'npm'), ['pack', suite.packed.root, '--offline', '--ignore-scripts', '--json', '--pack-destination', suite.root]);
+  if (packed.exitCode !== 0) throw new Error(`npm pack of the built release failed: ${packed.stderr}`);
+  const name = JSON.parse(packed.stdout)[0]?.filename;
+  if (typeof name !== 'string' || basename(name) !== name || !name.endsWith('.tgz')) throw new Error('invalid packed release name');
+  const tarball = suite.ownPath(join(suite.root, name));
+  return { tarball, sha256: await digestFile(tarball) };
+}
+
+export async function stageOfflineNode(node: string, env: Readonly<Record<string, string>>): Promise<void> {
+  const forwarded = ['HOME', 'PATH', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'TMPDIR', 'HC_SESSION', 'HC_SOCKET',
+    'SPIDER_GLOBAL_ROOT', 'PI_CODING_AGENT_DIR'] as const;
+  // Match a supported Node version without replacing the real runtime or its native modules.
+  const version = 'data:text/javascript,' + encodeURIComponent(`Object.defineProperty(process.versions, 'node', { value: '26.4.0' });`);
+  await writeFile(node, `#!/bin/sh\n${forwarded.map(key => `export ${key}=${shellQuote(env[key])}`).join('\n')}\nexec ${shellQuote(process.execPath)} --import ${shellQuote(version)} "$@"\n`, { mode: 0o700 });
 }
 
 /** A clean box on the fixture transport; the story provisions and enables it before seeding a running home. */
@@ -161,24 +178,15 @@ export async function v0HostingFixture(suite: Suite): Promise<V0HostingFixture> 
   const settings = JSON.parse(await readFile(join(suite.directories.PI_CODING_AGENT_DIR, 'settings.json'), 'utf8'));
   // Provisioning writes the Spider shim. Keep the fixture provider and observer without loading a second copy of Spider.
   await writeFile(join(agent, 'settings.json'), JSON.stringify({ ...settings, packages: [suite.pi.providerPath, suite.pi.observerPath] }), { mode: 0o600 });
-  const packed = await suite.invoke(join(dirname(process.execPath), 'npm'), ['pack', suite.packed.root, '--offline', '--ignore-scripts', '--json', '--pack-destination', suite.root]);
-  if (packed.exitCode !== 0) throw new Error(`npm pack of the built release failed: ${packed.stderr}`);
-  const name = JSON.parse(packed.stdout)[0]?.filename;
-  if (typeof name !== 'string' || basename(name) !== name || !name.endsWith('.tgz')) throw new Error('invalid packed release name');
-  const tarball = suite.ownPath(join(suite.root, name)), sha256 = await digestFile(tarball);
+  const { tarball, sha256 } = await packOfflineRelease(suite);
   const release = join(prefix, 'spider-releases', sha256, 'node_modules', '@guru-irl', 'spider');
   const installedCli = join(release, 'dist/roam/cli.mjs'), installedSupervisor = join(release, 'dist/roam/supervisor.mjs');
-  await stageOfflineNpm(suite, bin, root, prefix, sha256);
+  await stageOfflineNpm(suite, bin, root, prefix, sha256, INSTALL);
   // Transport uses the enrolled peer executable for bootstrap, stdin requests, and the detached installer.
   const env: Record<string, string> = { ...suite.env, ...box.env, HC_SESSION: box.namespace, HC_SOCKET: box.socket,
     PATH: [bin, dirname(pi), suite.env.PATH].join(':'), SPIDER_GLOBAL_ROOT: root,
     PI_CODING_AGENT_DIR: agent, PI_CODING_AGENT_SESSION_DIR: join(agent, 'sessions'), SPIDER_ROAM_PI: pi };
-  const forwarded = ['HOME', 'PATH', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'TMPDIR', 'HC_SESSION', 'HC_SOCKET',
-    'SPIDER_GLOBAL_ROOT', 'PI_CODING_AGENT_DIR'] as const;
-  // The fixture peer represents a supported release even when GitHub's Node 26.x runner advances.
-  // Only the reported version is fixed; Node runs the real provisioning programs and native modules.
-  const version = 'data:text/javascript,' + encodeURIComponent(`Object.defineProperty(process.versions, 'node', { value: '26.4.0' });`);
-  await writeFile(node, `#!/bin/sh\n${forwarded.map(key => `export ${key}=${shellQuote(env[key])}`).join('\n')}\nexec ${shellQuote(process.execPath)} --import ${shellQuote(version)} "$@"\n`, { mode: 0o700 });
+  await stageOfflineNode(node, env);
   // Observe only the fixture core. Any attempted service mutation is recorded and refused.
   await writeFile(join(bin, 'systemctl'), `#!${process.execPath}
 import { appendFileSync } from 'node:fs';

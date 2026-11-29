@@ -93,7 +93,7 @@ async function buildPaneSourceInventory(cursor: string | null, ports: PaneSource
       if (facts.terminal.state !== 'live' || (facts.terminal.address !== owner.terminal.address && facts.terminal.address !== terminalAddress(identity, owner.terminal.terminalId))) { complete = false; continue; }
       if (['pane-proxy', 'roam-proxy'].includes(facts.identityLabels['spider.kind'] ?? '')) { complete = false; continue; }
       const target: PaneTarget = { coreId: identity.coreId, terminalId: owner.terminal.terminalId, address: terminalAddress(identity, owner.terminal.terminalId) as PaneTarget['address'], createdMs: facts.createdMs, identityLabels: facts.identityLabels, alias: null, machineId: null, kind: 'session', sessionId, generation: owner.generation, homeEpoch: await ports.readHomeEpoch?.(sessionId) ?? 0, runId: null, consoleId: null, name: item.sessionName, cwd: facts.currentCwd };
-      if (feed.runs.truncated) complete = false;
+      // Bounded child history does not make the owner inventory incomplete.
       let consoles: readonly PaneConsoleRow[] | null;
       try { consoles = includeConsoles ? await ports.readConsoles(owner, consoleCores) : []; } catch { consoles = null; }
       if (consoles === null) complete = false;

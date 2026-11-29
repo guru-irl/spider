@@ -26,6 +26,12 @@ It replaces `pi-subagents`, `context-mode`, and the standalone todo tool.
 
 Spider bundles the superpowers workflow skills and 33 skills adapted from [pstack](packages/pstack/README.md). The pstack set includes `how`, `why`, `teach`, `ketchup`, `ketchup-video`, writing guidance and decision principles. `spider skill` lists and views both collections next to project skills, and shows each skill's source even when names overlap. Background curation never touches bundled skills.
 
+### Ask for a decision without stopping work
+
+In a session with a Decisions screen, the agent can post a question with the context and trade-offs you need to answer it. The agent keeps working unless the decision blocks its next step. Posting a decision or a status report sends a notice in Herdr.
+
+The agent keeps a short status report with what is done, what it is doing, and what comes next. Ketchup reads the report and open decisions before reading the chat. Spider quietly reminds the agent to refresh the report after 20 minutes of active work. Change the interval with `decisions.statusNudgeMinutes`.
+
 ## Requirements
 
 - Use Node 26 to install spider and run pi, so native modules use the same ABI. Development pins `26.4.0`, and all CI workflows use `26.4.0`. The package declares `>=22.19.0`, but CI does not test lower versions.
@@ -162,7 +168,8 @@ Before non-trivial work, load a skill that applies. Run `spider skill op:"list"`
 | `skill` | `list`, `view`, `distill`, `add`, `approve`, or `reject`. |
 | `import` | Import local pi session transcripts. |
 | `message` | Send text to a peer session, or steer an RPC child that this session owns. |
-| `notify` | Store a notice only when a person must act, never for completion. Set `message` and optional `urgency` (`low`, `attention`, or `urgent`). |
+| `ask` | Post, update, withdraw, or list decisions. Posting needs an interactive session with a Decisions screen. |
+| `status` | Set or view the session's progress report. |
 | `loop` | Define a named interval, zoned `cron`, or self-paced trigger. Cron has no immediate first prompt. Omit definition fields to list triggers. `stop:true` stops only the named loop and its re-arm, not an independent one-shot. |
 | `schedule` | Define a named one-shot with `delaySeconds` or offset-bearing `at`. Relative delays clamp to 60 through 3600 seconds. Replace or cancel only that name. Re-arm a self-paced loop with its exact name and prompt. |
 | `control` | Run the administrative commands below. |
@@ -373,6 +380,10 @@ See [Runtime lifecycle](docs/architecture/runtime-lifecycle.md) for cache behavi
 - Read [Architecture](docs/architecture/README.md) for package interactions and call flow.
 - [Feedback and learning loops](docs/architecture/feedback-and-learning-loops.md) has diagrams of routing and learning.
 - Follow the [release process](docs/release-process.md) to publish a tagged build.
+
+## Credits
+
+- [rpiv-ask-user-question](https://github.com/juicesharp/rpiv-mono/tree/main/packages/rpiv-ask-user-question) by juicesharp (MIT), for the question format, validation rules, and option widgets. See [NOTICE.md](NOTICE.md).
 
 ## License
 

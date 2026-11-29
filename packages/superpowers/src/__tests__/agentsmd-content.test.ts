@@ -57,9 +57,12 @@ superpowers skills above; they replace none of them.
     expect(runBullet).toContain("Use one or two words that describe the job (e.g. fresh-weights), or a creative name (e.g. spiderman); never cryptic abbreviations (e.g. whst).");
   });
 
-  it("reserves notify for a person who must act, not completion", () => {
-    expect(SPIDER_BLOCK_BODY).toContain("spider notify");
-    expect(SPIDER_BLOCK_BODY.replace(/\s+/g, " ")).toMatch(/only when a person must act, never for completion/i);
+  it("directs agents to update status after milestones instead of calling notify", () => {
+    const instructions = buildSpiderBlock().replace(/\s+/g, " ");
+    expect(instructions).toMatch(/update the status report.*after each milestone.*asked for progress/i);
+    expect(instructions).toMatch(/answer progress questions from the report/i);
+    expect(instructions).not.toContain("`spider notify`");
+    expect(Buffer.byteLength(buildSpiderBlock())).toBeLessThanOrEqual(8500);
   });
 
   it("documents removal of obsolete items and safe clear defaults", () => {

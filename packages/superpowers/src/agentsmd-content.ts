@@ -47,14 +47,9 @@ superpowers skills above; they replace none of them.
 Everything runs through the single \`spider\` tool. Prefer its verbs over raw
 built-ins:
 
-- \`spider search\` — unified FTS+vector search over memory, content, sessions,
-  and todos. Reach for it before re-reading files.
-- \`spider exec\` / \`spider exec_file\` / \`spider batch\` — run commands or
-  analyze large files in a sandbox; only what you print/query enters context.
-  **\`bash\` is mechanically blocked** — \`spider exec\` is the shell. Use plain
-  \`read\` only when you will \`edit\` the file (so edits match exact text).
-- \`spider index\` / \`spider fetch\` — index files/dirs or fetch+index URLs into
-  the knowledge base for \`spider search\`.
+- \`spider search\` — search memory, content, sessions and todos before re-reading files.
+- \`spider exec\` / \`spider exec_file\` / \`spider batch\` — sandboxed shell and file analysis. \`bash\` is blocked. Use \`read\` only to match exact text before \`edit\`.
+- \`spider index\` / \`spider fetch\` — make files and URLs searchable.
 - \`spider run\` — dispatch subagents (single / chain / parallel / pipeline,
   always async). Use one or two words that describe the job (e.g. fresh-weights),
   or a creative name (e.g. spiderman); never cryptic abbreviations (e.g. whst).
@@ -87,7 +82,7 @@ built-ins:
   Nothing fires while closed or asleep. Missed one-shot and cron triggers fire once, late.
   Intervals resume from their anchor without catch-up.
 - \`spider message\` — wake a specific peer/reviewer session directly.
-- \`spider notify\` — use only when a person must act, never for completion.
+- \`spider status\` with \`op: "set"\`: Update the status report when a long task starts, after each milestone, and when asked for progress. Answer progress questions from the report. Use plain words and short bullets, without hashes or jargon.
 - \`spider control <command>\` — admin: \`doctor\`, \`stats\`, \`insights\`,
   \`models\`, \`config\` (get/set), \`memory\`, \`migrate\`, \`bind\`, \`unbind\`,
   \`upstream-watch\`. Every result renders as a themed card, never raw JSON.

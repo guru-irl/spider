@@ -46,6 +46,8 @@ describe("agent role presentation", () => {
     ["#8be9fd", "worker", "139;233;253"],
     ["#8be9fd", "scout", "130;170;255"],
     ["#8ce8fc", "scout", "130;170;255"],
+    ["#72c9d8", "scout", "139;233;253"],
+    ["#bd93f9", "planner", "130;170;255"],
     ["#ffb86c", "reviewer", "130;170;255"],
     ["#c792ea", "planner", "130;170;255"],
     ["#ff92df", "watcher", "130;170;255"],
@@ -58,10 +60,17 @@ describe("agent role presentation", () => {
     const result = renderSpiderResult({ details: { run: { agent: role, name: "raven", status: "running" } } }, {}, pi, { args: { action: "run" } }).render(180);
     const title = renderSpiderCall({ action: "run" }, pi, { titleDetails: [{ text: role, agent: true }] }).render(180);
     const done = renderSubagentDone({ details: { agent: role, name: "raven", status: "done" } }, {}, pi).render(180);
-    const prefix = `\x1b[38;2;${rgb}m`;
+    const label = new RegExp(`\\x1b\\[38;2;${rgb}m(?:\\x1b\\[[0-9;]*m)*${role}`);
     for (const lines of [[rendered.footer], [rendered.list], rendered.grid, rendered.details, result, title, done]) {
-      expect(lines.some(line => line.includes(prefix) && stripTerminalSequences(line).includes(role))).toBe(true);
+      expect(lines.some(line => label.test(line))).toBe(true);
     }
+  });
+
+  it("maps the cyan accent to terminal palette colors in 256-color mode", () => {
+    const worker = views(snapshot("worker"), "256color", "#8be9fd");
+    const scout = views(snapshot("scout"), "256color", "#8be9fd");
+    for (const line of [worker.footer, worker.list, worker.grid[0], worker.details[0]]) expect(line).toContain("\x1b[38;5;117m");
+    for (const line of [scout.footer, scout.list, scout.grid[0], scout.details[0]]) expect(line).toContain("\x1b[38;5;111m");
   });
 
   it("recolors already-mounted rows and invalidated cards when the live theme changes and restores", () => {
@@ -70,15 +79,19 @@ describe("agent role presentation", () => {
     const store = storeFor(snapshot("worker"));
     const footer = new AgentFooter(store, piTheme(live), { now: () => 301000 });
     const card = renderSpiderResult({ details: { run: { agent: "worker", name: "raven", status: "running" } } }, {}, live, { args: { action: "run" } });
-    const rendered = () => [footer.render(180)[0]!, ...card.render(180)].join("\n");
-    expect(rendered()).toContain("\x1b[38;2;130;170;255mworker");
+    const title = renderSpiderCall({ action: "run" }, live, { titleDetails: [{ text: "worker", agent: true }] });
+    const done = renderSubagentDone({ details: { agent: "worker", name: "raven", status: "done" } }, {}, live);
+    const components = [footer, card, title, done];
+    const rendered = () => components.flatMap(component => component.render(180)).join("\n");
+    const invalidate = () => components.forEach(component => component.invalidate?.());
+    expect(rendered().split("\x1b[38;2;130;170;255mworker")).toHaveLength(5);
     const red = { ...colors, accent: "#ff5555" };
     current = new Theme(red as ConstructorParameters<typeof Theme>[0], red as ConstructorParameters<typeof Theme>[1], "truecolor");
-    footer.invalidate(); card.invalidate?.();
-    expect(rendered().split("\x1b[38;2;255;85;85mworker")).toHaveLength(3);
+    invalidate();
+    expect(rendered().split("\x1b[38;2;255;85;85mworker")).toHaveLength(5);
     current = new Theme(colors as ConstructorParameters<typeof Theme>[0], colors as ConstructorParameters<typeof Theme>[1], "truecolor");
-    footer.invalidate(); card.invalidate?.();
-    expect(rendered().split("\x1b[38;2;130;170;255mworker")).toHaveLength(3);
+    invalidate();
+    expect(rendered().split("\x1b[38;2;130;170;255mworker")).toHaveLength(5);
     store.stop();
   });
   it("puts the italic role before the bold name and removes activity from the footer", () => {

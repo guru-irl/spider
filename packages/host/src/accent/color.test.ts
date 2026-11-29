@@ -118,8 +118,10 @@ function session(initial = shippedTheme(), {
       const row = { id: "preview-worker", session_id: "session", agent: "worker", name: "raven", status: "running" as const, step_count: 1, token_count: 0 };
       const store = new AgentStore({ listActive: () => [row], getRun: () => row, subscribe: () => () => {} });
       store.start();
-      tui.addChild(new AgentFooter(store, piTheme(themeProxy), { now: () => 0 }));
+      const footer = new AgentFooter(store, piTheme(themeProxy), { now: () => 0 });
+      tui.addChild(footer);
       sessions.push(() => store.stop());
+      return () => footer.render(columns).join("\n");
     },
   };
 }
@@ -168,14 +170,14 @@ it("previews keyboard movement and restores the accent on Esc without saving", a
 
 it("updates the dock on color commands and restores its role after a canceled preview", async () => {
   const s = session(undefined, { columns: 120, rows: 27 });
-  s.mountWorker();
+  const workerRow = s.mountWorker();
   expect(s.screen().join("\n")).toContain("\x1b[38;2;130;170;255mworker");
   await s.command("cyan");
   expect(s.screen().join("\n")).toContain("\x1b[38;2;139;233;253mworker");
   const { done } = await s.open();
   s.screen();
   s.input("\x1b[B"); // Preview green.
-  expect(s.screen().join("\n")).toContain("\x1b[38;2;80;250;123mworker");
+  expect(workerRow()).toContain("\x1b[38;2;80;250;123mworker");
   s.input("\x1b");
   await done;
   expect(s.screen().join("\n")).toContain("\x1b[38;2;139;233;253mworker");

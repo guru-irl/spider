@@ -1,6 +1,7 @@
 import type { RunEvent } from "@spider/db-core";
 import { icon, type IconStyle } from "../icons.js";
 import { robotFrame, robotPulse } from "../components/spinner.js";
+import { SPIDER_BLUE } from "../accent-palette.js";
 
 export type AgentStatus = "queued" | "running" | "paused" | "done" | "failed" | "cancelled";
 
@@ -61,7 +62,7 @@ export interface ThemeAdapter {
 }
 
 const ROLE_ACCENTS = new Map<string, string>([
-  ["worker", "#82aaff"], ["reviewer", "#ffb86c"], ["scout", "#8be9fd"],
+  ["worker", SPIDER_BLUE.hex], ["reviewer", "#ffb86c"], ["scout", "#8be9fd"],
   ["planner", "#c792ea"], ["watcher", "#ff92df"],
 ]);
 

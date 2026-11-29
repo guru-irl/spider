@@ -1,0 +1,78 @@
+import test from "./test-support.js";
+import assert from "node:assert/strict";
+import { ReplyTracker } from "./reply-tracker.js";
+import type { Message, SessionInfo } from "./types.js";
+
+function createSession(id: string, name: string): SessionInfo {
+  return {
+    id,
+    name,
+    cwd: "/workspace",
+    model: "test-model",
+    pid: 1,
+    startedAt: 1,
+    lastActivity: 1,
+  };
+}
+
+function createMessage(id: string, text: string, expectsReply = true): Message {
+  return {
+    id,
+    timestamp: 1,
+    expectsReply,
+    content: { text },
+  };
+}
+
+test("reply ignores answered asks when selecting the next message in the same run", () => {
+  const tracker = new ReplyTracker();
+  tracker.recordIncomingMessage(createSession("planner-id", "planner"), createMessage("ask-1", "First"), 1000);
+  tracker.observePrompt(new Set(["ask-1"]), "ask-1");
+  assert.equal(tracker.resolveReplyTarget({}, 1001).message.id, "ask-1");
+  tracker.markReplied("ask-1");
+  tracker.recordIncomingMessage(createSession("reviewer-id", "reviewer"), createMessage("ask-2", "Second"), 1002);
+  tracker.observePrompt(new Set(["ask-1", "ask-2"]), "ask-1");
+
+  assert.equal(tracker.resolveReplyTarget({}, 1003).message.id, "ask-2");
+});
+
+test("reply in a later user turn resolves the only unanswered ask", () => {
+  const tracker = new ReplyTracker();
+  tracker.recordIncomingMessage(createSession("planner-id", "planner"), createMessage("ask-1", "First"), 1000);
+  tracker.observePrompt(new Set(["ask-1"]), "ask-1");
+  tracker.endTurn();
+  tracker.observePrompt(new Set());
+
+  assert.equal(tracker.resolveReplyTarget({}, 1001).message.id, "ask-1");
+});
+
+test("reply in a later user turn refuses multiple unanswered asks", () => {
+  const tracker = new ReplyTracker();
+  tracker.recordIncomingMessage(createSession("planner-id", "planner"), createMessage("ask-1", "First"), 1000);
+  tracker.recordIncomingMessage(createSession("reviewer-id", "reviewer"), createMessage("ask-2", "Second"), 1001);
+  tracker.endTurn();
+  tracker.observePrompt(new Set());
+
+  assert.throws(() => tracker.resolveReplyTarget({}, 1002), /Multiple pending asks .*`to`.*`replyTo`/);
+});
+
+test("a current plain message takes precedence over an older unanswered ask", () => {
+  const tracker = new ReplyTracker();
+  tracker.recordIncomingMessage(createSession("planner-id", "planner"), createMessage("ask-1", "First"), 1000);
+  tracker.endTurn();
+  tracker.recordIncomingMessage(createSession("reviewer-id", "reviewer"), createMessage("message-2", "Second", false), 1001);
+  tracker.observePrompt(new Set(["message-2"]));
+
+  assert.equal(tracker.resolveReplyTarget({}, 1002).message.id, "message-2");
+});
+
+test("an ambiguous current prompt never falls back to an older ask", () => {
+  const tracker = new ReplyTracker();
+  tracker.recordIncomingMessage(createSession("planner-id", "planner"), createMessage("ask-1", "First"), 1000);
+  tracker.endTurn();
+  tracker.recordIncomingMessage(createSession("reviewer-id", "reviewer"), createMessage("message-2", "Second", false), 1001);
+  tracker.recordIncomingMessage(createSession("other-id", "other"), createMessage("message-3", "Third", false), 1002);
+  tracker.observePrompt(new Set(["message-2", "message-3"]));
+
+  assert.throws(() => tracker.resolveReplyTarget({}, 1003), /specify the message ID with `replyTo`/);
+});

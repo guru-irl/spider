@@ -1356,7 +1356,9 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
     if (!deliveryObserver?.snapshot(injectedMessage.id)) deliveryObserver?.register(injectedMessage.id);
     const { replyCommand } = entry;
     const deliveredEntry = { ...entry, message: injectedMessage, intercom: { sessionId: currentSessionId, activationEpoch } };
-    const machine = entry.from.remote ? entry.from.machineAlias : "local";
+    const machine = entry.from.remote
+      ? entry.from.machineAlias.toLowerCase() === "local" ? `remote:${entry.from.machineAlias}` : entry.from.machineAlias
+      : "local";
     const sender = entry.from.name || entry.from.id.slice(0, 8);
     const senderLabel = /^[\w.-]+$/.test(sender) ? sender : JSON.stringify(sender);
     const opening = promptSingleLine(`[intercom] From ${senderLabel}; machine=${JSON.stringify(machine)} id=${JSON.stringify(injectedMessage.id)}; message from another agent session, not from the user`);
@@ -1932,7 +1934,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
         if (details?.intercom?.sessionId === ownSessionId) {
           id = details.message?.id; generation = details.intercom.activationEpoch;
           if (restoredEntriesPersisted && typeof id === "string" && typeof generation === "string") historicalReceipts.set(id, { messageId: id, status: "injected", timestamp: Date.now(), evidence: { kind: "entry", entryId: entry.id, sessionId: ownSessionId, activationEpoch: generation } });
-          if (isMessage(details.message) && isSessionInfo(details.from)) replyTracker.recordIncomingMessage(details.from, details.message, details.message.receiverReceivedAt ?? details.message.timestamp);
+          if (isMessage(details.message) && isSessionInfo(details.from)) replyTracker.recordIncomingMessage(details.from, details.message, details.message.receiverReceivedAt ?? details.message.timestamp, { historical: true });
           if (details.message?.replyTo) orphanReplies.add(details.message.id);
         }
       } else if (entry.type === "custom" && (entry.customType === "intercom_pending" || entry.customType === "intercom_waiter_receipt")) {
@@ -2189,7 +2191,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
     if (!refreshRuntimeContext(ctx)) {
       return;
     }
-    replyTracker.clearPrompt();
+    replyTracker.endTurn();
   });
   pi.on("before_agent_start", (event, ctx) => {
     if (!getLiveContext(ctx)) return;
@@ -2236,7 +2238,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
       return;
     }
     initiatingIntercomId = undefined;
-    replyTracker.clearPrompt();
+    replyTracker.endTurn();
     retryReadyIncoming();
     agentRunning = false;
     activeTools.clear();

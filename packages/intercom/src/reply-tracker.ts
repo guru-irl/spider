@@ -49,11 +49,15 @@ export class ReplyTracker {
   private readonly pendingAsks = new Map<string, IntercomContext>();
   private readonly threads = new Map<string, IntercomContext>();
   private promptTarget: IntercomContext | undefined;
+  private promptHasMessages = false;
+  // An incoming message can be queued without appearing in the prompt yet.
+  private turnHasIncoming = false;
 
   constructor(private readonly askTimeoutMs: number = getAskTimeoutMs()) {}
 
-  recordIncomingMessage(from: SessionInfo, message: Message, receivedAt: number = Date.now()): IntercomContext {
+  recordIncomingMessage(from: SessionInfo, message: Message, receivedAt: number = Date.now(), options?: { historical?: boolean }): IntercomContext {
     const context = { from, message, receivedAt };
+    if (!options?.historical) this.turnHasIncoming = true;
     this.threads.set(message.id, context);
     if (message.expectsReply) {
       this.pendingAsks.set(message.id, context);
@@ -62,22 +66,33 @@ export class ReplyTracker {
   }
 
   observePrompt(messageIds: ReadonlySet<string>, initiatingId?: string): void {
-    // Do not fall back to another sender if an initiating message is no longer visible.
-    const id = initiatingId !== undefined
-      ? messageIds.has(initiatingId) ? initiatingId : undefined
-      : messageIds.size === 1 ? messageIds.values().next().value : undefined;
-    const target = id === undefined ? undefined : this.threads.get(id);
-    this.promptTarget = target?.message.expectsReply && !this.pendingAsks.has(target.message.id) ? undefined : target;
+    this.promptHasMessages = messageIds.size > 0 || initiatingId !== undefined;
+    const unanswered = Array.from(messageIds).filter((id) => {
+      const message = this.threads.get(id)?.message;
+      return !message?.expectsReply || this.pendingAsks.has(id);
+    });
+    // Do not select another sender if the initiating message has left the prompt.
+    const missingInitiator = initiatingId !== undefined && !messageIds.has(initiatingId);
+    const id = missingInitiator ? undefined
+      : initiatingId !== undefined && unanswered.includes(initiatingId) ? initiatingId
+      : unanswered.length === 1 ? unanswered[0] : undefined;
+    this.promptTarget = id === undefined ? undefined : this.threads.get(id);
   }
 
   clearPrompt(): void {
     this.promptTarget = undefined;
+    this.promptHasMessages = false;
+  }
+
+  endTurn(): void {
+    this.clearPrompt();
+    this.turnHasIncoming = false;
   }
 
   reset(): void {
     this.pendingAsks.clear();
     this.threads.clear();
-    this.clearPrompt();
+    this.endTurn();
   }
 
   resolveReplyTarget(options: { to?: string; replyTo?: string }, now: number = Date.now()): IntercomContext {
@@ -101,6 +116,9 @@ export class ReplyTracker {
 
     if (this.promptTarget) {
       return this.promptTarget;
+    }
+    if (!this.promptHasMessages && !this.turnHasIncoming && pending.length === 1) {
+      return pending[0]!;
     }
 
     const reason = pending.length > 1 ? "Multiple pending asks \u2014 specify `to` or" : "No active intercom context to reply to unambiguously;";
@@ -132,7 +150,7 @@ export class ReplyTracker {
   dismissPendingAsk(replyTo: string): void {
     this.pendingAsks.delete(replyTo);
     if (this.promptTarget?.message.id === replyTo) {
-      this.clearPrompt();
+      this.promptTarget = undefined;
     }
   }
 

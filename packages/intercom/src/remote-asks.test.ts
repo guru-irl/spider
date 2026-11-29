@@ -182,7 +182,8 @@ function shown(f: Awaited<ReturnType<typeof fixture>>, indexes: number[]) {
 
 it("replies to a new ask after answering the initiating ask in the same run", async () => {
   const f = await fixture();
-  state.sessions.push(anotherSender);
+  const localSender = { id: "local-peer", name: "reviewer", cwd: "/workspace", model: "fixture", pid: 1, startedAt: 1, lastActivity: 1 };
+  state.sessions.push(localSender);
   const sent: [string, string][] = [];
   f.client.on("send", (to: string, options: { replyTo: string }) => sent.push([to, options.replyTo]));
   f.client.emit("message", remote, received("first-ask", true));
@@ -191,10 +192,11 @@ it("replies to a new ask after answering the initiating ask in the same run", as
   f.handlers.get("turn_start")({}, f.ctx);
   shown(f, [0]);
   await f.execute({ action: "reply", message: "First reply" });
-  f.client.emit("message", anotherSender, received("second-ask", true));
+  f.ctx.hasUI = true; f.ctx.isIdle = () => false;
+  f.client.emit("message", localSender, received("second-ask", true));
   shown(f, [0, 1]);
   await f.execute({ action: "reply", message: "Second reply" });
-  expect(sent).toEqual([["peer", "first-ask"], ["second", "second-ask"]]);
+  expect(sent).toEqual([["peer", "first-ask"], ["local-peer", "second-ask"]]);
 });
 
 it("replies to a single unanswered ask after a later user request", async () => {
@@ -484,6 +486,19 @@ it("active ask fails after first retry failure but later answer survives", async
   expect(f.messages.at(-1).details.message).toMatchObject({ id: "orphan-answer", replyTo: ask.messageId });
 }, 5000);
 
+
+it("a later user turn can reply to one restored unanswered ask", async () => {
+  const question = { id: "restored-question", expectsReply: true, timestamp: Date.now(), content: { text: "question" } };
+  const f = await fixture([{ type: "custom_message", customType: "intercom_message", id: "old-question-entry", details: { from: remote, message: question, intercom: { sessionId: "own", activationEpoch: "old" } } }]);
+  const sent: [string, string][] = [];
+  f.client.on("send", (to: string, options: { replyTo: string }) => sent.push([to, options.replyTo]));
+  f.handlers.get("before_agent_start")?.({ messageType: "user", message: "answer it" }, f.ctx);
+  f.handlers.get("turn_start")({}, f.ctx);
+  shown(f, []);
+  expect((await f.execute({ action: "pending" })).content[0].text).toContain("restored-question");
+  await f.execute({ action: "reply", message: "answer" });
+  expect(sent).toEqual([["peer", "restored-question"]]);
+});
 
 it("a restored incoming question can be answered without reconstructing a waiter", async () => {
   const question = { id: "restored-question", expectsReply: true, timestamp: 1, content: { text: "question" } };

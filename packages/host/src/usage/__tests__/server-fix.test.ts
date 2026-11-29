@@ -14,13 +14,13 @@ import { createDashboardFixture, DASHBOARD_NOW } from "./fixtures/dashboard-ledg
 
 const closers: (() => void | Promise<void>)[] = [];
 afterEach(async () => { vi.useRealTimers(); vi.restoreAllMocks(); for (const close of closers.splice(0).reverse()) await close(); });
-async function start(overrides: Partial<HttpOptions> = {}) {
+async function start(overrides: Partial<HttpOptions> = {}, testTiming?: { headersTimeoutMs?: number; connectionsCheckingIntervalMs?: number }) {
   const fixture = createDashboardFixture(); closers.push(() => fixture.close());
   const secret = randomBytes(32).toString("base64url");
   const options: HttpOptions = { instanceId: "security-fix", serverBuild: "fixture", secret,
     reader: openDashboardReader(fixture.file, { instanceId: "security-fix", serverBuild: "fixture", now: () => DASHBOARD_NOW, calibrationMode: () => "auto" }),
     routes: OVERVIEW_ROUTES, dashboardDir: createFixtureDashboard(), now: () => DASHBOARD_NOW, ...overrides };
-  const server = await startUsageHttpServer(options); closers.push(() => server.close());
+  const server = await startUsageHttpServer(options, testTiming); closers.push(() => server.close());
   return { ...server, secret, options };
 }
 type Reply = { status: number; headers: import("node:http").IncomingHttpHeaders; body: string };
@@ -236,7 +236,7 @@ test("HTTP deadlines and keep-alive bounds are configured on the real server", a
 });
 
 test("header deadline closes idle sockets silently and trickled headers without 400", async () => {
-  const s = await start();
+  const s = await start({}, { headersTimeoutMs: 700, connectionsCheckingIntervalMs: 100 });
   const idle = await raw(s.port, "", 7500); expect(idle).toBe("");
   const slow = await raw(s.port, "GET / HTTP/1.1\r\nHo", 7500, "s"); expect(slow === "" || slow.startsWith("HTTP/1.1 408")).toBe(true);
 }, 20_000);

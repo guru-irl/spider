@@ -12,11 +12,15 @@ async function sleep(ms: number): Promise<void> {
  *  under contention. Never removes a directory whose supervisor might still be
  *  writing to it — that race is what left residue in the real project scratch
  *  during development of this suite. */
-async function waitForReceiptThenRemove(dir: string, receipt: string, deadlineMs = 8000): Promise<void> {
+async function waitForReceipt(receipt: string, deadlineMs = 8000): Promise<void> {
   const deadline = Date.now() + deadlineMs;
   while (Date.now() < deadline && !existsSync(receipt)) {
     await sleep(50);
   }
+  if (!existsSync(receipt)) throw new Error(`Background receipt not written: ${receipt}`);
+}
+async function waitForReceiptThenRemove(dir: string, receipt: string): Promise<void> {
+  await waitForReceipt(receipt);
   rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }
 
@@ -46,7 +50,7 @@ describe("background streaming — pre-handoff onData restored (I1), O5 correcte
     const exec = new PolyglotExecutor({ projectRoot: () => process.cwd() });
     const r = await exec.execute({
       language: "shell",
-      code: `i=1; while [ $i -le 30 ]; do echo "TICK $i"; sleep 0.08; i=$((i+1)); done`,
+      code: `i=1; while [ $i -le 12 ]; do echo "TICK $i"; sleep 0.08; i=$((i+1)); done`,
       background: true,
       timeout: 200,
       onData: (c) => chunks.push(c),
@@ -54,10 +58,9 @@ describe("background streaming — pre-handoff onData restored (I1), O5 correcte
     try {
       expect(r.backgrounded).toBe(true);
       const countAtHandoff = chunks.length;
-      // The grandchild keeps writing for ~2 more seconds after handoff — if the
-      // tail were merely idle (not actually stopped) rather than genuinely torn
-      // down, a leaked interval could still be polling and would pick this up.
-      await sleep(2400);
+      // The grandchild keeps writing after handoff. Wait for its real completion
+      // so a leaking tail has a real window in which to pick up that output.
+      await waitForReceipt(r.backgroundJob!.receipt);
       expect(chunks.length).toBe(countAtHandoff);
     } finally {
       if (r.backgroundJob) await waitForReceiptThenRemove(r.backgroundJob.dir, r.backgroundJob.receipt);

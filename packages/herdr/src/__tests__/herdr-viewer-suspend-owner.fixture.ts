@@ -14,13 +14,14 @@ if (process.env.HERDR_VIEWER_MODE === 'viewer') {
   // Preserve a real socket timeout, but wait less than the production deadline.
   const setTimeout = Socket.prototype.setTimeout;
   Socket.prototype.setTimeout = function (ms: number, callback?: () => void) {
-    return setTimeout.call(this, ms === 25000 ? 5000 : ms, callback);
+    return setTimeout.call(this, ms === 25000 ? 600 : ms, callback);
   };
   const abort = new AbortController();
   process.once('SIGTERM', () => abort.abort());
   const clients: ReturnType<typeof createSessionIpcClient>[] = [];
   try {
     await runViewer({ runId, sessionId: owner.sessionId, feedRoot: root, stdin: process.stdin, stdout: process.stdout, signal: abort.signal,
+      testTiming: { reconcileIntervalMs: 100, probeTimeoutMs: 300, responseWindowMs: 300 },
       createClient: descriptor => { const client = createSessionIpcClient(descriptor); clients.push(client); return client; },
       submitSteer: (client, text) => submitViewerSteer(client, runId, text) });
   } finally { for (const client of clients) client.dispose(); }
@@ -61,7 +62,7 @@ process.on('message', async (message: { type: 'output' | 'finish' | 'stop' | 'pl
       tabTerminals: async () => [], ownerPlacement: async address => { if (address === viewer) throw new HerdrError('owner-unplaced', 'Viewer is parked'); return placement; },
       awaitPane: async () => {
         process.send?.({ type: 'placement-pending' });
-        await new Promise(resolve => setTimeout(resolve, 3000));
+        await new Promise(resolve => setTimeout(resolve, 400));
         throw new HerdrError('pane-timeout', 'Pane was not acknowledged');
       },
       command: async () => ({}),
@@ -73,7 +74,7 @@ process.on('message', async (message: { type: 'output' | 'finish' | 'stop' | 'pl
       kill: async () => { process.kill(message.viewerPid!, 'SIGTERM'); }, rm: async () => {},
     } as unknown as HcClient;
     panes = createAuxiliaryPanes({ hc, discardSubagentViewer: async (_id, _owner, viewer) => { await hc.kill(viewer); await hc.rm(viewer); }, app, subagentViewer: async () => viewer, automaticSubagentPanes: true, clock: Date.now });
-    void panes.acquire('subagent', runId, owner, { timeoutMs: 3000, automatic: true }).catch(error => process.send?.({ type: 'placement-failed', code: error.code }));
+    void panes.acquire('subagent', runId, owner, { timeoutMs: 400, automatic: true }).catch(error => process.send?.({ type: 'placement-failed', code: error.code }));
   }
   if (message.type === 'output') {
     history.push('UNKNOWN_STEER_APPLIED\n');

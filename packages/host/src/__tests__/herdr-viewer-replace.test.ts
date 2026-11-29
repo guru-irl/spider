@@ -80,6 +80,7 @@ async function replaceCase(reason: 'new' | 'resume' | 'fork') {
   const subscription = await f.ipc.subscribeRun(id as RunId, null, frame => frames.push(frame));
   const feeds = createViewerFeedSource(join(f.h.directories.global, 'herdr'), sessionId);
   const viewer = runViewer({ runId: id as RunId, sessionId, feedRoot: join(f.h.directories.global, 'herdr'), stdin: input, stdout: output, signal: abort.signal, clock: () => now,
+    testTiming: { reconcileIntervalMs: 100, reconnectMaxMs: 100 },
     feedSource: { read: () => feeds.read(), subscribe: listener => { changed = listener; return feeds.subscribe(listener); } },
     createClient: descriptor => { const client = createSessionIpcClient(descriptor); const subscribe = client.subscribeRun.bind(client); client.subscribeRun = (...args) => { attempts++; return subscribe(...args); }; return client; },
     submitSteer: async () => { throw new Error('A replaced viewer must refuse steering'); },
@@ -128,7 +129,7 @@ async function replaceCase(reason: 'new' | 'resume' | 'fork') {
     await expect.poll(() => text, { timeout: 3000 }).toContain('Owning session unavailable for 30 seconds. Saved log is read-only.');
     expect(viewerExited).toBe(false); expect(text).not.toContain('Owning session closed.');
     input.write('do not deliver this draft\n'); await expect.poll(() => text).toContain('[refused]');
-    const finalAttempts = attempts; now += 90000; changed(); await new Promise(resolve => setTimeout(resolve, 1200));
+    const finalAttempts = attempts; now += 90000; changed(); await new Promise(resolve => setTimeout(resolve, 350));
     expect(attempts).toBe(finalAttempts); expect(viewerExited).toBe(false);
     await runtime.switchSession(f.manager.getSessionFile()!);
     // The resumed owner is genuinely authenticated and serving this same run.
@@ -138,7 +139,7 @@ async function replaceCase(reason: 'new' | 'resume' | 'fork') {
     try { const stream = await resumedIpc.subscribeRun(id as RunId, null, frame => resumedFrames.push(frame)); await stream.closed; await stream.dispose(); }
     finally { resumedIpc.dispose(); }
     expect(resumedFrames.find(frame => frame.kind === 'snapshot')?.data).toMatchObject({ run: { id, ownerSessionId: sessionId, status: 'cancelled' } });
-    now += 1000; changed(); await new Promise(resolve => setTimeout(resolve, 2200));
+    now += 1000; changed(); await new Promise(resolve => setTimeout(resolve, 350));
     expect(attempts).toBe(finalAttempts); expect(viewerExited).toBe(false);
   } finally { abort.abort(); await viewer; await subscription.dispose(); for (const activation of activations.reverse()) await activation.close(); await f.close(); }
 }

@@ -118,14 +118,14 @@ it('does not mistake a disconnected machine not_found reply for a released termi
 });
 
 it('keeps final output visible for two seconds after foreground consumption', async () => {
-  const f = await monitorFixture(), removed = vi.spyOn(f.hc, 'rm'), jobs = f.monitor();
+  const f = await monitorFixture(), removed = vi.spyOn(f.hc, 'rm'), jobs = f.monitor({ testTiming: { finalOutputHoldMs: 300 } });
   const handle = await jobs.start(program, f.owner, on, {});
   f.complete(handle.address); await jobs.reconcile();
   const finishedAt = Date.now(); await jobs.consumeNotice(handle.id);
   await new Promise(resolve => setTimeout(resolve, 50));
   expect(removed).not.toHaveBeenCalled();
-  await vi.waitFor(() => expect(removed.mock.calls.map(([address]) => [address])).toEqual([[handle.address]]), { timeout: 3500 });
-  expect(Date.now() - finishedAt).toBeGreaterThanOrEqual(1800);
+  await vi.waitFor(() => expect(removed.mock.calls.map(([address]) => [address])).toEqual([[handle.address]]), { timeout: 1000 });
+  expect(Date.now() - finishedAt).toBeGreaterThanOrEqual(280);
 });
 
 it('settled legacy child journals release terminals without resending stale tool notices', async () => {

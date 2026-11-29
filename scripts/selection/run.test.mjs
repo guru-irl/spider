@@ -71,6 +71,15 @@ test('runs the assigned group with the test environment and installed-command PA
   assert.ok(!existsSync(join(root, 'serial-report.json')));
 });
 
+test('uses the worker pool configured by Vitest', t => {
+  const { root, head } = setup(t, `import { it, expect } from 'vitest';
+    import { isMainThread } from 'node:worker_threads';
+    it('runs in a worker thread', () => expect(isMainThread).toBe(false));`);
+  writeFileSync(join(root, 'vitest.config.mjs'), `export default { test: { pool: 'threads' } };`);
+  const result = invoke(root, manifest(head, [testFile]));
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+});
+
 // Replace only the Vitest adapter so the tests can observe initialization or
 // simulate a broken reporter without relying on a slow or flaky suite.
 function withVitestAdapter(root, source) {

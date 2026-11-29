@@ -17,7 +17,7 @@ process.env.TEST = process.env.VITEST = 'true';
 process.env.NODE_ENV ??= 'test';
 const { createVitest } = await import('vitest/node');
 const ctx = await createVitest('test', { run: true, watch: false, include: files, changed: false,
-  pool: 'forks', maxWorkers, reporters: ['default', 'json'], outputFile: reportFile });
+  maxWorkers, reporters: ['default', 'json'], outputFile: reportFile });
 let failed, closeFailed = false;
 try {
   const { testModules, unhandledErrors } = await ctx.start();

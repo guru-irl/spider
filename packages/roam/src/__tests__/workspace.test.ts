@@ -384,6 +384,16 @@ it("copies safe worktree config and reports dropped key names without values", a
   expect(readFileSync(gitPath(f, "index"))).toEqual(sourceIndexBytesBefore);
 }, 5000);
 
+it("exports only allowed entries, omitting empty sections and comments", async () => {
+  const f = fixture(true), config = gitPath(f, "config.worktree");
+  const original = '[remote "https://account@example.invalid/x"]\n# private comment\n[core]\n\tfilemode = true # private inline comment\n';
+  writeFileSync(config, original);
+  const snapshot = await snapshotWorkspace(input(f), f.ports);
+  expect(snapshot.droppedConfigKeys).toEqual([]);
+  expect(snapshot.worktreeConfig).toBe("[core]\n\tfilemode = true\n");
+  expect(readFileSync(config, "utf8")).toBe(original);
+}, 5000);
+
 it("preserves supported multivars in order while dropping out-of-type values", async () => {
   const f = fixture(true), config = gitPath(f, "config.worktree");
   const original = "[index]\n\tsparse = off\n\tsparse = default\n\tsparse\n";
@@ -443,7 +453,7 @@ it("retains sparse checkout patterns and omitted sparse files", async () => {
   const snapshot = await snapshotWorkspace(input(f), f.ports);
   expect(snapshot.sparsePatterns).toBe(patterns);
   expect(snapshot.sparse).toEqual({ enabled: true, cone: true });
-  expect(snapshot.worktreeConfig).toContain("sparseCheckout = true");
+  expect(snapshot.worktreeConfig).toContain("sparsecheckout = true");
   expect(blob(f, snapshot.workingTree, "outside/hidden").toString()).toBe("hidden\n");
   expect(readFileSync(gitPath(f, "index"))).toEqual(before);
 }, 5000);

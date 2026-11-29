@@ -158,14 +158,20 @@ describe("decision delivery", () => {
     expect(receipts(fromDisk(idleManager)).map(r => r.id)).toEqual(["D1"]);
   });
 
-  it("carries an answer discarded by Escape into the next prompt before later answers", async () => {
+  it.each<[string, "normal" | "holdWake" | "escapeAgain"]>([
+    ["carries an answer discarded by Escape into the next prompt before later answers", "normal"],
+    ["steers later answers even if the resumed prompt settles before a deferred wake", "holdWake"],
+    ["carries a later answer into another prompt if Escape discards its steer too", "escapeAgain"],
+  ])("%s", async (_title, schedule) => {
     const manager = persisted();
     const entered = deferred();
     const release = deferred();
     const requests: Parameters<FauxResponseFactory>[0][] = [];
+    let interruptResumed: (() => void) | undefined;
     const { session, active, customStarts, errors } = await scripted(manager, async context => {
       requests.push(structuredClone(context));
       if (requests.length === 1) { entered.resolve(); await release.promise; }
+      if (requests.length === 2) interruptResumed?.();
       return fauxAssistantMessage("OK");
     });
     active().store.post(fields);
@@ -186,9 +192,25 @@ describe("decision delivery", () => {
     await nextTick();
     expect(requests).toHaveLength(1);
     expect(receipts(fromDisk(manager))).toEqual([]);
-    await session.prompt("Continue the cache plan");
+    let abortingResumed: Promise<void> | undefined;
+    if (schedule === "escapeAgain") interruptResumed = () => {
+      session.clearQueue();
+      abortingResumed = session.abort();
+    };
+    // Let Pi settle the resumed run before Spider's deferred wake can run.
+    if (schedule !== "normal") vi.useFakeTimers({ toFake: ["setImmediate", "clearImmediate"] });
+    try {
+      await session.prompt("Continue the cache plan");
+      if (abortingResumed) await abortingResumed;
+      if (schedule !== "normal") vi.runOnlyPendingTimers();
+    } finally { if (schedule !== "normal") vi.useRealTimers(); }
     await nextTick();
     await session.waitForIdle();
+    if (schedule === "escapeAgain") {
+      expect(receipts(fromDisk(manager)).map(receipt => receipt.id)).toEqual(["D1"]);
+      expect(customStarts).toEqual([]);
+      await session.prompt("Finish the cache plan");
+    }
     expect(requests[1]?.messages).toContainEqual(expect.objectContaining({ role: "user", content: [{ type: "text", text: modelAnswer }] }));
     expect(receipts(fromDisk(manager)).map(receipt => receipt.id)).toEqual(["D1", "D2"]);
     expect(active().store.pendingAnswers()).toEqual([]);

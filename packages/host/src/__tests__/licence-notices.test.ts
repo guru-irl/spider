@@ -129,7 +129,7 @@ SOFTWARE.`;
     const workflow = readFileSync(join(root, ".github/workflows/ci.yml"), "utf8");
     const verifier = workflow.match(/npm pack --json --ignore-scripts \| node -e "([\s\S]*?)"\s*$/m)?.[1];
     expect(verifier, "Release package verifier must be executable").toBeTruthy();
-    const skillFiles = ["packages/superpowers/skills", "packages/pstack/skills", "packages/intercom/skills"].flatMap(dir =>
+    const skillFiles = ["packages/superpowers/skills", "packages/pstack/skills", "packages/intercom/skills", "packages/superpowers/spider-skills"].flatMap(dir =>
       readdirSync(join(root, dir), { recursive: true, encoding: "utf8" })
         .filter(file => file === "SKILL.md" || file.endsWith("/SKILL.md")).map(file => `${dir}/${file}`));
     const requiredLicences = ["LICENSE", "NOTICE.md", "packages/context/LICENSE", "packages/pstack/LICENSE", "packages/intercom/LICENSE", "packages/intercom/ORIGIN.md"];

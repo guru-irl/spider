@@ -63,5 +63,6 @@ describe("resources_discover", () => {
     // Spider loads through an extension file, not as a pi package, so pi never reads the
     // package manifest's skills list. The intercom skill must come from this hook.
     expect(paths).toContain(resolve("packages/intercom/skills"));
+    expect(paths).toContain(resolve("packages/superpowers/spider-skills"));
   });
 });

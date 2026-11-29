@@ -254,6 +254,7 @@ try {
     if (invalid.length) throw new Error(`Herdr development files in tarball: ${invalid.join(', ')}`);
     const skills = files.filter(path => /^packages\/(?:superpowers|pstack)\/skills\/.*\/SKILL\.md$/.test(path));
     for (const directory of ['superpowers', 'pstack']) if (!skills.some(path => path.startsWith(`packages/${directory}/`))) throw new Error(`missing ${directory} skills in tarball`);
+    if (!files.includes('packages/superpowers/spider-skills/security-review/SKILL.md')) throw new Error('missing spider-owned skill in tarball');
     for (const file of ['README.md', 'scripts/postinstall.mjs', 'packages/context/LICENSE', 'packages/pstack/LICENSE']) if (!files.includes(file)) throw new Error(`missing package file: ${file}`);
   }
 } catch (error) {

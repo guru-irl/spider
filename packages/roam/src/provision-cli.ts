@@ -347,6 +347,7 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: { out(text
     const result = await provision({ operation: { id: `${operationId}-install`, kind: "provision", machineId: peer.machineId, expectedEpoch: null, args: {} },
       peer, selected, replaceCorePin: input.replaceCorePin, includeAuth: !input.useDestinationAuth, requireDestinationAuth: input.useDestinationAuth, confirmedProviders: providers, expectedAuthBytes: size, expectedFiles: selectedFiles, expectedSelectionDigest: selectionDigest }, ports);
     if (firstBox && result.reason === "core-changed") throw new Error("provision-core-changed");
+    if (firstBox && result.reason === "core-unavailable") throw new Error("provision-core-unverified");
     if (firstBox && result.reason === "provision-first-box-conflict") throw new Error(result.reason);
     const replaced = journal.read(`${operationId}-install`).find(row => row.action === "core-pin-replaced")?.result;
     if (replaced && typeof replaced.oldCoreId === "string" && typeof replaced.newCoreId === "string") {
@@ -382,7 +383,7 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: { out(text
     (result.code === 0 ? io.out : io.err)(`${safe(result.reason)}\n`);
     if (result.code === 0 && !firstBox) reportDestinationEnable(peer.alias, io.out);
     if (!firstBox) return result;
-    const uncertain = result.code === 3 || ["core-unavailable", "machine-not-found", "machine-ambiguous", "cli-timeout", "cli-aborted",
+    const uncertain = result.code === 3 || ["machine-not-found", "machine-ambiguous", "cli-timeout", "cli-aborted",
       "cli-exit", "spawn-error", "reply-too-large", "invalid-reply", "provision-lock-unavailable"].includes(result.reason);
     if (uncertain) retryEnrollment();
     return { ...result, code: uncertain ? 3 : result.code, operationId,

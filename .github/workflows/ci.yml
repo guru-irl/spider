@@ -97,6 +97,11 @@ jobs:
       - name: Verify bundle shape
         run: node scripts/assert-bundle.mjs
 
+      - name: Test bundle cache and recording
+        run: |
+          node --test scripts/selection/test-bundle-cache.test.mjs
+          node --test scripts/selection/test-bundles.test.mjs
+
       - name: Test release scripts
         run: node --test scripts/release/release.test.mjs
 
@@ -163,6 +168,8 @@ jobs:
           echo "XDG_RUNTIME_DIR=" >> "$GITHUB_ENV"
 
       - name: Test shard
+        env:
+          SPIDER_TEST_BUNDLE_LOG: ${{ runner.temp }}/test-bundle-builds.jsonl
         run: |
           echo '::notice::Real hc tests require SPIDER_HERDR_E2E=1 and hc; app tests require the separately approved app opt-in. Both are disabled in CI.'
           env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID -u SPIDER_HERDR_E2E -u SPIDER_HERDR_APP_TESTS -u SPIDER_HERDR_APP_E2E -u XDG_RUNTIME_DIR TMPDIR="$PWD/.spider/scratch/tmp" \
@@ -179,6 +186,14 @@ jobs:
             .spider/scratch/test-results/ordinary-shard-${{ matrix.shard }}.json
             .spider/scratch/test-results/serial-shard-${{ matrix.shard }}.json
           include-hidden-files: true
+          if-no-files-found: warn
+
+      - name: Test bundle build counts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-build-counts-${{ matrix.shard }}
+          path: ${{ runner.temp }}/test-bundle-builds.jsonl
           if-no-files-found: warn
 
   stories:

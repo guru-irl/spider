@@ -331,33 +331,30 @@ it("uses the previous view after reload even when its report version was pruned"
   expect(reloaded.screen().join("\n")).not.toContain("Status · updated");
 });
 
-it("reads only the latest version per native project session and orders them by time", async () => {
+it("shows only the current session's report and age when a peer in the project has a newer report", async () => {
+  const now = vi.spyOn(Date, "now").mockReturnValue(3_600_000);
   const app = await mount();
-  const now = vi.spyOn(Date, "now").mockReturnValue(1_200_000);
   await app.run(setStatus);
   const db = openProject(resolveProject(app.cwd, { explicitCwd: true }).projectKey);
-  const otherDb = openProject(resolveProject(fixtureFolder(), { explicitCwd: true }).projectKey);
+  const peerHeadline = "The peer's tests are ready.";
   try {
-    db.prepare("INSERT INTO sessions (id, name, started_at) VALUES (?, ?, ?)").run("peer-id", "alert worker", Date.now());
-    const peer = openDecisionStore(db, "peer-id", Date.now);
-    // Simulate a clock step: the older version has a timestamp later than its replacement.
-    now.mockReturnValue(1_320_000);
-    peer.setStatus({ ...report, headline: "Superseded peer report." });
-    now.mockReturnValue(1_260_000);
-    peer.setStatus({ ...report, headline: "The alert tests are ready." });
-    peer.post({ ...post, title: "A peer decision that must not be shown", multiSelect: false, waiting: true });
-    openDecisionStore(otherDb, "unrelated").setStatus({ ...report, headline: "Different project." });
-  } finally { db.close(); otherDb.close(); }
-  now.mockReturnValue(1_320_000);
-  void app.commands.get("status")?.();
-  await Promise.resolve();
-  const text = app.screen().join("\n");
-  expect(text.indexOf("The alert tests are ready.")).toBeGreaterThan(0);
-  expect(text.indexOf("The alert tests are ready.")).toBeLessThan(text.indexOf(report.headline));
-  expect(text).toContain("alert worker");
-  expect(text).toMatch(/stock.*current session/u);
-  expect(text).not.toMatch(/Superseded peer report|Different project|A peer decision/u);
-  expect((await app.run({ action: "status", op: "view" })).details).toMatchObject({ report: { headline: report.headline } });
+    now.mockReturnValue(3_600_000 + 30 * 60_000);
+    openDecisionStore(db, "peer-id").setStatus({ ...report, headline: peerHeadline });
+  } finally { db.close(); }
+  now.mockReturnValue(3_600_000 + 35 * 60_000);
+  await app.stop("reload");
+  const reloaded = await mount({}, app);
+  const dock = reloaded.screen().find(row => row.includes("status ·"));
+  expect.soft(dock?.trimEnd()).toMatch(/status · 35m ago$/u);
+  await click(reloaded, "status ·");
+  const lines = reloaded.screen();
+  expect.soft(lines[0]).toContain("Status · updated 35m ago");
+  expect(lines.join("\n")).toContain(report.headline);
+  expect.soft(lines.join("\n")).not.toContain(peerHeadline);
+  const seen = reloaded.session.getEntries().findLast(row => row.type === "custom" && row.customType === "spider.status-seen");
+  expect(seen).toMatchObject({ data: { sessionId: reloaded.session.getSessionId(), snapshot: {
+    reports: [{ sessionId: reloaded.session.getSessionId(), report }],
+  } } });
 });
 
 it("repaints the dock and the open report at age boundaries and cancels the timer on shutdown", async () => {
@@ -377,24 +374,29 @@ it("repaints the dock and the open report at age boundaries and cancels the time
   expect(app.screen().join("\n")).not.toContain("status ·");
 });
 
-it("discovers a peer's first and later reports without reopening Status", async () => {
+it("does not show a status link or overlay report when only a peer has posted", async () => {
   vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
   vi.setSystemTime(3_600_000);
   const app = await mount();
-  expect(app.screen().join("\n")).not.toContain("status ·");
   const db = openProject(resolveProject(app.cwd, { explicitCwd: true }).projectKey);
   try {
     const peer = openDecisionStore(db, "peer-id");
     const first = "Peer report arrived while this session was idle.";
     peer.setStatus({ ...report, headline: first });
     vi.advanceTimersByTime(60_000);
-    expect(app.screen().join("\n")).toContain("status · 1m ago");
-    await click(app, "status ·");
-    expect(app.screen().join("\n")).toContain(first);
-    peer.setStatus({ ...report, headline: "Peer report changed while Status was open." });
+    expect.soft(app.screen().join("\n")).not.toContain("status ·");
+    void app.commands.get("status")?.();
+    await Promise.resolve();
+    expect(app.screen().join("\n")).toContain("No status report yet.");
+    expect.soft(app.screen().join("\n")).not.toContain(first);
+    const second = "Peer report changed while Status was open.";
+    peer.setStatus({ ...report, headline: second });
     vi.advanceTimersByTime(60_000);
-    expect(app.screen().join("\n")).toContain("Peer report changed while Status was open.");
-    expect(app.screen().join("\n")).not.toContain(first);
+    expect.soft(app.screen().join("\n")).not.toContain(second);
+    await app.run(setStatus);
+    expect(app.screen().join("\n")).toContain(report.headline);
+    app.send("\x1b");
+    expect(app.screen().join("\n")).toContain("status · just now");
   } finally { db.close(); }
 });
 

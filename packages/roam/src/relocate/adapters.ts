@@ -9,7 +9,7 @@ import { pullArtifact, stageArtifact, transferArtifact } from "../artifacts";
 import { storedManifestLimits } from "../artifact-layout";
 import type { Peer } from "../contracts";
 import { createRelocateJournal, parseCaptured, parseHome, parsePlacement, parsePlan, text, object } from "./journal";
-import { callV0, createV0ArtifactTransport, decodeStopObservation, handleRelocateAgent, refusal } from "./remote";
+import { callV0, createV0ArtifactTransport, decodeStopObservation, handleRelocateAgent, refusal, reviewLocalCheckout } from "./remote";
 import { createLocalRuntime, exactHome, inspectLocalSource, inspectLocalDestination, seedLocalPlacement, captureOrdinarySource, requestLocalStop, SessionSeedBusy, seedBusyRefusal, type LocalSource } from "./local";
 import { captureLocalSession, installLocalSession, stagingRoot } from "./transfer";
 import { parseWorkspaceConfigChanges, type ConfigCheckedInstall } from "./project-config";
@@ -89,8 +89,8 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
     try {
       const reply=await rpc(machineId,{version:1,kind:"hello"});if(!reply.ok)return reply;
       if(reply.value.machineId!==machineId || reply.value.pi!==true || reply.value.spider!==true)return refusal("destination-not-provisioned",`The ${source?"source":"destination"} needs executable pi and spider with v0 support.`,"Install pi and spider on that machine before retrying.");
-      if (!source && reply.value.projectConfigCheck !== 1)
-        return refusal("destination-not-provisioned", "The destination cannot check project config changes.", "Update roaming on the destination, then retry relocation.");
+      if (!source && reply.value.projectConfigCheck !== 2)
+        return refusal("destination-not-provisioned", "The destination cannot keep a project config hold.", "Update roaming on the destination, then retry relocation.");
       if (requireStopControl && reply.value.sessionStopVersion !== 1)
         return refusal("destination-not-provisioned", "The box does not support Start and Stop controls.", "Update roaming on the box, then retry Start.");
       return {ok:true,value:undefined};
@@ -226,6 +226,15 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
       return ready.ok ? machines.locate(home.machineId, home.sessionId) : ready;
     },
     observe: stop.observe,
+    async reviewConfig(home, generation) {
+      if (home.machineId === sourceMachine) return reviewLocalCheckout(options, home, generation);
+      try {
+        const reply = await rpc(home.machineId, { version: 1, kind: "review-config", sourceMachine, home, generation });
+        return reply.ok ? { ok: true, value: undefined } : reply;
+      } catch {
+        return refusal("source-unreachable", "The box did not acknowledge the config review.", "Check spider roam status before retrying Start.");
+      }
+    },
     publishHome: (home, machine) => machines.publishHome(home, machine, true),
     activate: machines.activate,
     start: machines.start,
@@ -281,10 +290,13 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
     async installDestination(plan,captured,home):Promise<V0Result<ConfigCheckedInstall>>{
       if(home.machineId===options.config.machineId)return installLocalSession(plan,captured,home,options);
       try {
-        const result = await rpc(home.machineId, { version:1, kind:"install", plan, captured, home, projectConfigCheck:1 });
+        const result = await rpc(home.machineId, { version:1, kind:"install", plan, captured, home, projectConfigCheck:2 });
         if (!result.ok) return result;
         const installed = object(result.value.installed);
-        parsePlacement(installed.placement);
+        const placement = parsePlacement(installed.placement), expected = plan.destinationPlacement;
+        if (placement.machineId !== expected.machineId || placement.sessionId !== expected.sessionId || placement.repoKey !== expected.repoKey ||
+            placement.workspaceId !== expected.workspaceId || placement.cwd !== expected.cwd || placement.file !== expected.file)
+          throw new Error("Install receipt checkout mismatch");
         object(installed.session);
         const workspaceConfigChanges = parseWorkspaceConfigChanges(installed.workspaceConfigChanges);
         return { ok:true, value:{ ...installed as unknown as InstalledSession, workspaceConfigChanges } };

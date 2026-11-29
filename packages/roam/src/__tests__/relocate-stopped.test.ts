@@ -11,6 +11,7 @@ import { DEFAULT_LIMITS, disabledIntercom, type Peer, type RoamConfig, type Tran
 import { runSessionAction, runV0Control } from "../relocate/cli";
 import { createRelocateJournal } from "../relocate/journal";
 import { seedLocalPlacement } from "../relocate/local";
+import { configWorktree, readCheckoutConfigReview } from "../relocate/project-config";
 import * as processes from "../relocate/local-process";
 import { handleRelocateAgent, type RelocateAgentRequest } from "../relocate/remote";
 import { createV0Runtime, type V0Runtime } from "../relocate/runtime";
@@ -41,8 +42,9 @@ const runGit: RelocateAdapterOptions["git"]["run"] = async (cwd, argv, options) 
     ...options?.env },
 });
 
-async function fixture({ startRunning = false, targetMachine = destination, existingCheckout = targetMachine === mac }:
-  { startRunning?: boolean; targetMachine?: string; existingCheckout?: boolean } = {}) {
+async function fixture({ startRunning = false, targetMachine = destination, existingCheckout = targetMachine === mac,
+  committedConfig = existingCheckout }: { startRunning?: boolean; targetMachine?: string;
+    existingCheckout?: boolean; committedConfig?: boolean } = {}) {
   const hub = createReplica("global", mac), from = createReplica("global", source);
   const to = targetMachine === mac ? hub : createReplica("global", destination);
   const worktree = createReplica("worktree", source), sourceRepo = createReplica("repo", source), targetRepo = createReplica("repo", targetMachine);
@@ -53,7 +55,7 @@ async function fixture({ startRunning = false, targetMachine = destination, exis
   const git = (cwd: string, ...args: string[]) => runGit(cwd, ["git", ...args]);
   await git(checkout, "init", "-b", "main");
   writeFileSync(join(checkout, "fixture.txt"), "base\n");
-  if (existingCheckout) {
+  if (committedConfig) {
     mkdirSync(join(checkout, ".pi"));
     writeFileSync(join(checkout, ".pi/settings.json"), "{}\n");
   }
@@ -197,7 +199,7 @@ async function fixture({ startRunning = false, targetMachine = destination, exis
     try { return stores.openStore(key).db.prepare("SELECT epoch,state FROM roam_sessions WHERE session_id=?").get(id); }
     finally { stores.close(); }
   }
-  return { runtime, src, target, hub, config, checkout, originalCheckout, cache, proof, stopped, calls, body, saveStop, membership, moveJournal,
+  return { runtime, src, target, hub, config, checkout, originalCheckout, cache, proof, stopped, calls, body, saveStop, membership, moveJournal, git,
     async relocate(machine = targetMachine) { return runtime.services.relocate({ ...request, destinationMachine: machine }); },
     failMovingPublication() { failMovingRead = true; },
     faultAtCommit(fault: "before" | "after") {
@@ -252,6 +254,37 @@ it.each([true, false])("automatically starts an ordinary workspace edit on anoth
   expect(f.activationOrLaunchEffects).toEqual(["fixture-terminal", "start"]);
 });
 
+it("starts in an unchanged returning checkout with a large ignored package tree", async () => {
+  const f = await fixture({ startRunning: true, existingCheckout: true });
+  const root = f.originalCheckout!;
+  const exclude = (await f.git(root, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude")).toString().trim();
+  writeFileSync(exclude, "/.pi/npm/node_modules/\n");
+  const packages = join(root, ".pi/npm/node_modules");
+  mkdirSync(packages, { recursive: true });
+  for (let i = 0; i < 3_100; i++) writeFileSync(join(packages, `fixture-package-${i}.txt`), "fixture\n");
+  expect(await f.relocate()).toMatchObject({ ok: true, value: { home: { state: "running" }, terminal: "fixture-terminal" } });
+  expect(f.activationOrLaunchEffects).toEqual(["fixture-terminal", "start"]);
+});
+
+it.each([false, true])("uses the mapped repository's base for a new checkout (working config change=%s)", async changed => {
+  const f = await fixture({ startRunning: true, committedConfig: true });
+  const path = ".pi/extensions/y.ts";
+  if (changed) {
+    mkdirSync(join(f.checkout, ".pi/extensions"));
+    writeFileSync(join(f.checkout, path), "// fixture only\n");
+  }
+  const reply = await f.relocate();
+  if (changed) {
+    expect(reply).toMatchObject({ ok: true, value: { home: { state: "stopped" }, stop: {
+      workspaceConfigHold: { reason: "workspace-config-changed", paths: [path] },
+    } } });
+    expect(f.activationOrLaunchEffects).toEqual([]);
+  } else {
+    expect(reply).toMatchObject({ ok: true, value: { home: { state: "running" }, terminal: "fixture-terminal" } });
+    expect(f.activationOrLaunchEffects).toEqual(["fixture-terminal", "start"]);
+  }
+});
+
 it("leaves a running move stopped when the destination gets new project config", async () => {
   const f = await fixture({ startRunning: true });
   const paths = [".pi/settings.json"];
@@ -282,6 +315,13 @@ it("leaves a running move stopped when the destination gets new project config",
     expect(out.join("")).toMatch(/Stopped[\s\S]*\.pi\/settings\.json[\s\S]*spider roam start/);
     expect(f.activationOrLaunchEffects).toEqual([]);
 
+    expect(await client.start({ operationId: "no-review", sessionId: id, machineId: destination, homeEpoch: 10 })).toMatchObject({
+      outcome: "refused", homeState: "stopped", workspaceConfigHold,
+    });
+    expect(f.activationOrLaunchEffects).toEqual([]);
+    const placement = saved!.installed!.placement;
+    expect(readCheckoutConfigReview(f.target.options.globalDb, destination, configWorktree(placement))).toMatchObject({ hold: workspaceConfigHold });
+
     out.length = 0;
     expect(await runSessionAction({ kind: "start", session: id }, f.config, f.hub.db, client, io, false)).toBe(0);
     expect(out.join("")).toMatch(/Project config changed[\s\S]*\.pi\/settings\.json[\s\S]*Running/);
@@ -289,9 +329,28 @@ it("leaves a running move stopped when the destination gets new project config",
     const status = await client.sessionStatus({ sessionId: id });
     expect(status).toMatchObject({ status: "running", homeEpoch: 11 });
     expect(status).not.toHaveProperty("workspaceConfigHold");
+    expect(readCheckoutConfigReview(f.target.options.globalDb, destination, configWorktree(placement))).toBeUndefined();
+    expect(readCheckoutConfigReview(f.hub.db, destination, configWorktree(placement))).toBeUndefined();
     expect(f.membership(f.target)).toEqual({ epoch: 11, state: "active" });
     expect(f.activationOrLaunchEffects).toEqual(["fixture-terminal", "activate", "start"]);
   } finally { await server.close(); }
+});
+
+it("lists the held checkout paths even when the most recent record is a Stop", async () => {
+  const f = await fixture({ startRunning: true });
+  mkdirSync(join(f.checkout, ".pi"));
+  writeFileSync(join(f.checkout, ".pi/settings.json"), "{}\n");
+  const workspaceConfigHold = { reason: "workspace-config-changed", paths: [".pi/settings.json"] };
+  f.observeDestinationExit();
+  expect(await f.relocate()).toMatchObject({ ok: true, value: { stop: { status: "stopped", workspaceConfigHold } } });
+  const saved = f.cache.current(id);
+  if (!saved || saved.action === "start") throw new Error("Expected a stopped home");
+  // Model a Stop observation replacing the original relocate transition.
+  const { workspaceConfigHold: _, ...proof } = saved;
+  f.cache.write({ ...proof, action: "stop", operationId: "fixture-explicit-stop" });
+  expect(await f.runtime.stopSession({ operationId: "second-stop", sessionId: id, machineId: destination,
+    homeEpoch: saved.committed.epoch, mode: "graceful" })).toMatchObject({ outcome: "complete" });
+  expect(await f.runtime.sessionStatus(id)).toMatchObject({ status: "stopped", workspaceConfigHold });
 });
 
 it.each(["install", "lost commit reply", "undo", "rollback"] as const)("keeps stopped through install, undo, and rollback: %s", async action => {

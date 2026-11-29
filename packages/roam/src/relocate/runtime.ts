@@ -19,7 +19,7 @@ import { createSessionOperations, type SessionOperations } from "./session-opera
 import { createSessionReconciler, type SessionReconciler } from "./session-reconcile";
 import { createStopCommand } from "./session-stop";
 import { createStartCommand } from "./session-start";
-import { createSessionStopStore, displacedByForce, hasStopProof, projectSessionStatus, readCachedSessionStatus } from "./session-stop-store";
+import { cacheWorkspaceConfigHold, createSessionStopStore, displacedByForce, hasStopProof, projectSessionStatus, readCachedSessionStatus } from "./session-stop-store";
 import type { SessionOutcome, SessionStatus, StartRequest, StopRequest } from "./session-stop-types";
 import { createRelocateAdapters } from "./adapters";
 import { createV0SyncTransport, createV0ArtifactTransport, guardV0PeerTransport, handleRelocateAgent, refusal } from "./remote";
@@ -176,7 +176,8 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
       clock: localClock, readyMs: config.limits.readyMs };
     const start = liveHub ? createStartCommand({ ...stopPorts, ...adapters.start, localMachineId: config.machineId, enabled: () => config.enabled }) : undefined;
     function cachedStatus(home: RelocateHome | null, id: SessionId): SessionStatus {
-      return projectSessionStatus(home, home ? stopStore.current(id) : null, id, localClock.now());
+      return projectSessionStatus(home, home ? stopStore.current(id) : null, id, localClock.now(),
+        home?.state === "stopped" ? stopStore.configReview?.(home)?.hold : undefined);
     }
     const stoppedPlacements: StoppedPlacementPorts | undefined = liveHub ? {
       async verifyStoppedSource(home) {
@@ -191,13 +192,13 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
         return { ok: true, value: undefined };
       },
       installDestination: adapters.ports.installDestination,
-      commitStopped(expected, home, workspaceConfigHold) {
+      commitStopped(expected, home, review) {
         const operationId = home.moveId;
         if (!operationId) throw new Error("A stopped relocation requires a move ID");
-        return homes.compareAndSwap(expected, home, undefined, () => stopStore.write({
-          action: "relocate", operationId, expected, committed: home, mode: "graceful", displaced: [], observations: [], contactReason: null,
-          ...(workspaceConfigHold && { workspaceConfigHold }),
-        }));
+        return homes.compareAndSwap(expected, home, undefined, () => {
+          if (review) cacheWorkspaceConfigHold(core.db, review.placement, operationId, review.hold);
+          stopStore.write({ action: "relocate", operationId, expected, committed: home, mode: "graceful", displaced: [], observations: [], contactReason: null });
+        });
       },
     } : undefined;
     reconciler = isHub ? createSessionReconciler({ ...stopPorts, machines: adapters.stop, localMachineId: config.machineId,

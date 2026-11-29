@@ -9,7 +9,7 @@ import { forceWarning, setHomeReplicationRefusal } from "./set-home";
 import type { StoppedRelocateSuccess } from "./relocate";
 import { V0SessionCallError, type V0PlacementControlServices, type V0SessionControlServices } from "./service";
 import { readManagedHome } from "./home";
-import { readCachedSessionStatus } from "./session-stop-store";
+import { createSessionStopStore, readCachedSessionStatus } from "./session-stop-store";
 import type { WorkspaceConfigHold } from "./project-config";
 import { managedSessionCatalog } from "./session-catalog";
 import type { SessionOutcome, SessionStatus, StopMode } from "./session-stop-types";
@@ -115,22 +115,30 @@ export async function runSessionAction(control: { kind: "stop"; session: string;
   if (!config.enabled) return refuse("roaming-disabled");
   let home: ReturnType<typeof readManagedHome>;
   let workspaceConfigHold: WorkspaceConfigHold | undefined;
+  let configReview: string | undefined;
   try {
     const resolved = resolveControlSession(control.session, managedSessionCatalog(db));
     if ("reason" in resolved) return refuse(resolved.reason, resolved.candidates.length
       ? `Session matches multiple candidates: ${resolved.candidates.map(clean).join(", ")}. Retry with one full session ID.` : undefined);
     home = readManagedHome(db, resolved.sessionId as SessionId);
     if (control.kind === "start" && home?.state === "stopped") {
-      const status = readCachedSessionStatus(db, home.sessionId, Date.now());
-      if (status.homeEpoch === home.epoch && status.machineId === home.machineId) workspaceConfigHold = status.workspaceConfigHold;
+      const stopped = home;
+      db.raw.transaction(() => {
+        const status = readCachedSessionStatus(db, stopped.sessionId, Date.now());
+        if (status.homeEpoch === stopped.epoch && status.machineId === stopped.machineId) {
+          workspaceConfigHold = status.workspaceConfigHold;
+          configReview = createSessionStopStore(db).configReview?.(stopped)?.generation;
+        }
+      })();
     }
   } catch { return refuse("home-unavailable"); }
   if (!home) return refuse("home-unavailable");
   const operationId = randomUUID();
   const request = { operationId, sessionId: home.sessionId, machineId: home.machineId, homeEpoch: home.epoch };
-  if (!json && workspaceConfigHold) io.out(workspaceConfigNotice(workspaceConfigHold));
+  if (workspaceConfigHold) (json ? io.err : io.out)(workspaceConfigNotice(workspaceConfigHold));
   try {
-    const result = control.kind === "stop" ? await services.stop({ ...request, mode: control.mode }) : await services.start(request);
+    const result = control.kind === "stop" ? await services.stop({ ...request, mode: control.mode })
+      : await services.start({ ...request, ...(configReview && { configReview }) });
     const code = result.outcome === "complete" ? 0 : result.outcome === "pending" ? 3 : 1;
     if (json) io.out(`${JSON.stringify({ ...result, code, ...(workspaceConfigHold && { workspaceConfigHold }) })}\n`);
     else (code === 0 ? io.out : io.err)(`Operation ${operationId}. ${sessionStatusText(result)}`);

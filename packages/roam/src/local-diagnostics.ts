@@ -1,5 +1,6 @@
 import { readMoveSetupDiagnostics } from "./setup-diagnostics";
 import { inspectLegacyUpgrade, legacyUpgradeDiagnostic } from "./legacy-upgrade";
+import { addRowSkips, readPeerRowSkips, type RowSkipCounts } from "@spider/db-core/roam/apply";
 import { localEntries } from "@spider/db-core/roam/local-state";
 import type { V0Refusal } from "./relocate/types";
 import { parsePrivateTransferDiagnostic, type PrivateTransferDiagnostic } from "./private-transfer-diagnostics";
@@ -629,7 +630,14 @@ export async function runLocalDoctor(input: { root: string; bundleUrl?: URL; cur
     if (db) origins.set(db, source);
     return db;
   };
+  const peerSkips = new Map<string, RowSkipCounts>();
   const inspect = (store: DiagnosticStore): void => {
+    if (config.role === "hub" && config.peers.length) try {
+      for (const [peer, counts] of readPeerRowSkips(store.db)) {
+        const previous = peerSkips.get(peer);
+        peerSkips.set(peer, previous ? addRowSkips(previous, counts) : counts);
+      }
+    } catch { /* Older and unreadable stores have no counters to report. */ }
     try { storeDiagnostics.push(...inspectStore(store, required)); }
     catch {
       const label = store.key.replace(/[\u0000-\u001f\u007f]/g, "?").slice(0, 512);
@@ -710,6 +718,13 @@ export async function runLocalDoctor(input: { root: string; bundleUrl?: URL; cur
       } catch (error) { inventory.push({ severity: "warning", reason: `${key}: cannot inspect the mapped store.${snapshotProblem(error)}`, repairCommand: null }); }
       finally { db?.close(); }
     }
+  }
+  for (const peer of config.peers) {
+    const counts = peerSkips.get(peer.machineId);
+    if (!counts || !(counts.relayed || counts.home || counts.unauthorized)) continue;
+    const alias = peer.alias.replace(/[\u0000-\u001f\u007f]/g, "?").slice(0, 160);
+    inventory.push({ severity: counts.unauthorized ? "warning" : "info", repairCommand: null,
+      reason: `sync-skipped-rows: ${alias}: relayed=${counts.relayed}, home=${counts.home}, unauthorized=${counts.unauthorized} (readable stores)` });
   }
   try {
     for (const failure of await inspectRoamPlacement(join(root, "roam", "placement"))) {

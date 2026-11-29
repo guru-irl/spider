@@ -26,6 +26,35 @@ export interface SessionFacts {
   todos: TodoSummary[]; moreTodos: number; triggers: { name: string; next: string }[];
 }
 export interface PanelExtras { dismissed?: ReadonlyMap<string, number> | ReadonlySet<string> }
+export type NotificationFilter = 'all' | 'decisions' | 'status';
+export type DockButton = 'files' | 'changes' | 'sessions' | NotificationFilter;
+export type DockSelection = { view: 'sessions' } | { view: 'notifications'; filter: NotificationFilter };
+export function readDockSelection(spaceId: string | null, read: (key: string) => unknown): DockSelection;
+export function dockPressedButton(layout: unknown, selection: DockSelection): DockButton | null;
+export function pressDockButton(layout: unknown, spaceId: string | null, button: DockButton, ports: {
+  shared(key: string): unknown;
+  setShared(key: string, value: DockSelection): unknown;
+  run(command: string, args: Record<string, string>): unknown;
+}): void;
+export type NotificationFeedRead = 'pending' | 'ready' | 'failed';
+interface SpaceNotificationBase { key: string; sessionId: SessionId; title: string }
+export type SpaceNotification = SpaceNotificationBase & (
+  | { kind: 'decisions'; detail: string | null; at: number | null }
+  | { kind: 'status'; detail: string; at: number; unread: boolean }
+);
+export interface SpaceNotifications {
+  health: NotificationFeedRead | 'stale';
+  rows: SpaceNotification[];
+  counts: Record<NotificationFilter, number>;
+}
+interface ProgramInfo { key?: string; name?: string }
+export function projectSpaceNotifications(snapshot: {
+  feeds: readonly SessionFeed[];
+  space: { tabs: readonly { id: string }[] } | null;
+  panes: readonly { terminal: string | null; tab: string; app?: string | null; program?: ProgramInfo | null }[];
+  terminals: readonly { address: string; state: string; labels?: Record<string, string>; program?: ProgramInfo | null }[];
+  now: number; read: NotificationFeedRead; errors: readonly { source: string }[]; seen?: ReadonlyMap<string, number>;
+}): SpaceNotifications;
 export interface MemoryReviewRow extends ApprovalSummary { key: string; scopeLabel: string }
 export interface SessionView {
   id: SessionId; name: string; state: 'live' | 'closed' | 'disconnected'; todos: TodoSummary[]; done: number; moreRuns: number;

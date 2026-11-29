@@ -282,6 +282,112 @@ export function describeFeedError(error) {
   return FEED_SOURCES[error.source] ?? (/[.!?]$/.test(error.message) ? error.message : `${error.message}.`);
 }
 
+/** The UI's live placement is authoritative; feed placement can lag a tab move. */
+function placedPi(space, panes, terminals) {
+  const tabs = new Set((space?.tabs ?? []).map(tab => tab.id));
+  const live = new Map(terminals.filter(terminal => terminal.state === 'live').map(terminal => [terminal.address, terminal]));
+  const addresses = new Map(), proxies = new Set();
+  for (const pane of panes) {
+    if (!tabs.has(pane.tab)) continue;
+    const terminal = live.get(pane.terminal);
+    if (!terminal) continue;
+    const program = pane.program ?? terminal.program;
+    if (String(program?.key ?? program?.name ?? pane.app ?? '').toLowerCase() !== 'pi') continue;
+    const labels = terminal.labels ?? {};
+    if (labels['spider.kind'] === 'roam-proxy' || labels['spider.kind'] === 'pane-proxy') {
+      proxies.add(JSON.stringify([labels['spider.session'], labels['spider.owner-core'], labels['spider.owner-terminal']]));
+    } else addresses.set(terminal.address, labels);
+  }
+  return feed => {
+    const owner = feed.owner.terminal;
+    const labels = addresses.get(owner.address);
+    return Boolean(labels && (!labels['spider.session'] || labels['spider.session'] === feed.sessionId)
+      && (!labels['spider.owner-core'] || labels['spider.owner-core'] === owner.coreId))
+      || proxies.has(JSON.stringify([feed.sessionId, owner.coreId, owner.address]));
+  };
+}
+
+const DOCK_SESSIONS = { view: 'sessions' };
+const dockViewKey = spaceId => `spider.dock-view/${spaceId}`;
+const notificationFilter = value => value === 'all' || value === 'decisions' || value === 'status';
+
+export function readDockSelection(spaceId, read) {
+  const stored = spaceId ? read(dockViewKey(spaceId)) : null;
+  return stored?.view === 'notifications' && notificationFilter(stored.filter)
+    ? { view: 'notifications', filter: stored.filter } : DOCK_SESSIONS;
+}
+
+function findLayoutNode(node, id) {
+  if (node?.id === id) return node;
+  for (const child of node?.children ?? []) {
+    const found = findLayoutNode(child, id);
+    if (found) return found;
+  }
+  return null;
+}
+
+function dockState(layout) {
+  const panel = findLayoutNode(layout, 'panel'), body = findLayoutNode(panel, 'panel-body');
+  return body && { hidden: Boolean(panel.hidden), child: body.active ?? body.children?.find(child => !child.hidden)?.id };
+}
+
+function pressedDockButton(dock, selection) {
+  if (!dock || dock.hidden) return null;
+  if (dock.child === 'files' || dock.child === 'changes') return dock.child;
+  if (dock.child !== 'spider') return null;
+  return selection.view === 'sessions' ? 'sessions' : selection.filter;
+}
+
+export function dockPressedButton(layout, selection) {
+  return pressedDockButton(dockState(layout), selection);
+}
+
+/** Tabs owns per-space restoration. The rail issues commands only on a press. */
+export function pressDockButton(layout, spaceId, button, { shared, setShared, run }) {
+  const dock = dockState(layout);
+  if (!spaceId || !dock) return;
+  const previous = readDockSelection(spaceId, shared), pressed = pressedDockButton(dock, previous);
+  if (pressed === button || (button === 'all' && notificationFilter(pressed))) {
+    run('layout.hide', { id: 'panel' });
+    return;
+  }
+  let child = button;
+  if (button === 'sessions' || notificationFilter(button)) {
+    child = 'spider';
+    const next = button === 'sessions' ? DOCK_SESSIONS : { view: 'notifications', filter: button };
+    if (next.view !== previous.view || next.filter !== previous.filter) setShared(dockViewKey(spaceId), next);
+  }
+  if (dock.hidden || dock.child !== child) run('layout.select', { stack: 'panel-body', child });
+  if (dock.hidden) run('layout.show', { id: 'panel' });
+}
+
+/** Phase 4 contains no legacy notices or inferred statuses from runs. */
+export function projectSpaceNotifications({ feeds, space, panes, terminals, now, read, errors, seen }) {
+  const rows = [], counts = { all: 0, decisions: 0, status: 0 };
+  if (read !== 'ready') return { health: read, rows, counts };
+  const placed = placedPi(space, panes, terminals);
+  let stale = false;
+  for (const feed of feeds) {
+    if (feed.lifecycle !== 'live' || !placed(feed)) continue;
+    if (panelSessionState(feed, now) === 'disconnected') { stale = true; continue; }
+    if (!feed.needs) continue;
+    const { openDecisions, decision, status } = feed.needs, sessionId = feed.sessionId, name = nameOf(feed);
+    if (openDecisions > 0) {
+      rows.push({ kind: 'decisions', key: JSON.stringify(['decision', sessionId, decision?.id ?? null]), sessionId,
+        title: `${name} is waiting on ${plural(openDecisions, 'decision')}`, detail: decision?.preview ?? null, at: decision?.at ?? null });
+      counts.decisions += openDecisions;
+    }
+    if (status) {
+      rows.push({ kind: 'status', key: JSON.stringify(['status', sessionId, status.at]), sessionId, at: status.at,
+        title: `${name} posted a status update`, detail: status.headline, unread: status.at > (seen?.get(sessionId) ?? -1) });
+      counts.status++;
+    }
+  }
+  rows.sort((a, b) => (b.at ?? -1) - (a.at ?? -1) || compare(a.key, b.key));
+  counts.all = rows.length;
+  return { health: errors.length ? 'failed' : stale ? 'stale' : 'ready', rows, counts };
+}
+
 /** The panel for the shown space; with no known space, every session. */
 export function projectSpacePanel(feeds, space, now, extra = {}) {
   const ordered = projectSpiderPanel(feeds).sessions.map(row => row.feed);

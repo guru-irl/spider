@@ -5,7 +5,7 @@ import { v_flex, h_flex, Button } from 'gpui-base';
 import { exec, run, theme, watchFolder, panes, spaces, shared, setShared, props } from 'herdr';
 import * as herdr from 'herdr';
 import { FEED_REFRESH_MS, createFeedReader, panelIpcArgv, parseSessionIpcReply, requestPaneService } from './shared/feed.js';
-import { panelSessionState, projectSpacePanel, projectNotifications, pruneDismissed, readDismissed, notificationBadge, panelIsShown, projectMemoryReview, projectSessionView, selectedSpace, notificationText, panelConfigProblem, soundPreference, describePanelProblems, describeFeedError, doctorCommand } from './data.js';
+import { panelSessionState, projectSpacePanel, projectNotifications, pruneDismissed, readDismissed, notificationBadge, panelIsShown, projectMemoryReview, projectSessionView, selectedSpace, notificationText, panelConfigProblem, soundPreference, describePanelProblems, describeFeedError, doctorCommand, projectSpaceNotifications, readDockSelection, relativeAge } from './data.js';
 import { projectNavigation } from './shared/navigation.js';
 import { describeOpenFailure } from './shared/open-failure.js';
 import { observeNotificationSounds, soundNotifications } from './sound.js';
@@ -16,6 +16,13 @@ const PILL = '#ffffff0d', CODE = '#ffffff12', POPOVER = '#1c1c1e', CARD_BORDER =
 // Herdr has no robot or bell icon; spider ships them with its agents mod.
 const OWN_ICONS = 'mods/spider-agents';
 const PANEL_TICK_MS = 2000;
+const NOTIFICATION_ICONS = 'mods/spider-rail/icons';
+const NOTIFICATION_TITLE = { all: 'Notifications', decisions: 'Notifications · Decisions', status: 'Notifications · Status updates' };
+const NOTIFICATION_EMPTY = { all: 'No notifications in this space.', decisions: 'No open decisions in this space.', status: 'No status updates in this space.' };
+const NOTIFICATION_HEALTH = { pending: 'Loading notifications…', stale: 'Some notification feeds are stale.', failed: 'Notifications are unavailable.' };
+const STATUS_SEEN_KEY = 'spider.notifications.statusSeen';
+const STATUS_SEEN_LIMIT = 512;
+const activeSpace = () => spaces().find(space => space.active) ?? null;
 
 export default class SpiderPanel extends View {
   // Herdr passes {} to init; the layout's props come only from props().
@@ -23,6 +30,7 @@ export default class SpiderPanel extends View {
     const config = props();
     this.config = config; this.feeds = []; this.errors = []; this.expanded = new Set(); this.pendingActions = new Set(); this.closed = false;
     this.coreId = ''; this.machineIds = new Map();
+    this.notificationRead = 'pending'; this.notificationErrors = [];
     // What the body shows: the home list, the Memories view, or one session's view.
     this.view = { kind: 'home' };
     this.handle = cx.focus_handle();
@@ -51,6 +59,7 @@ export default class SpiderPanel extends View {
       const state = [...this.feeds.map(feed => panelSessionState(feed, Date.now())), space, Math.floor(Date.now() / 60000)].join(',');
       if (state !== this.clockState) { this.clockState = state; cx.notify(); }
       this.syncDismissed(); this.syncSoundProblem(cx); this.updateBadge(); this.observeSounds(cx);
+      if (config.rail) this.markVisibleStatuses();
     });
     cx.spawn(async cx => {
       await this.reload(cx);
@@ -207,11 +216,15 @@ export default class SpiderPanel extends View {
       const snapshot = await this.reader.read();
       if (this.closed) return false;
       this.feeds = snapshot.feeds; this.soundSnapshotReady = !snapshot.errors.some(error => error.source === 'sessions');
+      this.notificationRead = 'ready'; this.notificationErrors = snapshot.errors;
       this.errors = [...snapshot.errors.map(error => ({...error,scope:error.source === 'sessions' ? 'sessions' : 'feed',updatedAt:Date.now()})), ...this.runtimeErrors()];
       this.syncDismissed(); this.syncSoundProblem(cx);
       this.dismissed = pruneDismissed(this.dismissed, projectNotifications(this.feeds, Date.now()), Date.now());
       this.saveDismissed(); this.updateBadge(); this.observeSounds(cx); success = true;
-    } catch (error) { this.errors = [{ source: 'sessions', scope: 'sessions', message: String(error.message), updatedAt: Date.now() }, ...this.runtimeErrors()]; }
+    } catch (error) {
+      this.notificationRead = 'failed';
+      this.errors = [{ source: 'sessions', scope: 'sessions', message: String(error.message), updatedAt: Date.now() }, ...this.runtimeErrors()];
+    }
     finally { this.reloading = false; }
     if (!this.closed) cx.notify();
     return success;
@@ -280,7 +293,7 @@ export default class SpiderPanel extends View {
   muted() { const t = theme(); return t.muted ?? t.dim; }
   button(id, label, enabled, action, reason = '') {
     const t = theme();
-    return Button.new(id).child(label).px(10).py(2).rounded(999).border(1).border_color(HAIRLINE).disabled(!enabled).tooltip(reason || label)
+    return Button.new(id).child(label).px(10).py(2).rounded(0).border(1).border_color(HAIRLINE).disabled(!enabled).tooltip(reason || label)
       .bg('#00000000').text_size(11.5).text_color(enabled ? t.foreground : t.dim).hover(s => s.bg(t.hover))
       .on_click((_event, cx) => { if (enabled) action(cx); });
   }
@@ -289,10 +302,10 @@ export default class SpiderPanel extends View {
    * fill); a command reads like markdown inline code.
    */
   pill(part, id) {
-    if (part.type === 'command') return div().id(id).flex_none().min_w(0).max_w(200).px(4).rounded(4).bg(CODE)
+    if (part.type === 'command') return div().id(id).flex_none().min_w(0).max_w(200).px(4).bg(CODE)
       .font_family(this.mono()).text_size(11.5).text_color(theme().foreground).truncate().tooltip(part.text).child(part.text);
     const icon = part.type === 'agent' ? (part.icon === 'subagent' ? `${OWN_ICONS}/bot.svg` : 'mods/workspace-chrome/terminal.svg') : 'mods/workspace-chrome/server.svg';
-    return h_flex().id(id).h(16).px(5).gap(3).flex_none().min_w(0).max_w(170).items_center().rounded(999).bg(PILL)
+    return h_flex().id(id).h(16).px(5).gap(3).flex_none().min_w(0).max_w(170).items_center().bg(PILL)
       .font_family(this.mono()).text_size(10.5).text_color(this.muted()).tooltip(part.text)
       .child(svg(icon).size(10).flex_none())
       .child(div().min_w(0).truncate().child(part.text));
@@ -365,18 +378,18 @@ export default class SpiderPanel extends View {
     const fire = cx => { const now = this.notificationAction(item, model); if (now?.enabled) now.act(cx); };
     const pressed = event => { const key = event?.keystroke?.key ?? event?.key; return key === 'enter' || key === 'space'; };
     // The card's body is the target; the dismiss control sits beside it, so it never runs the card's action.
-    const body = h_flex().id(`need-${item.key}`).flex_1().min_w(0).py(7).pl(8).gap(10).items_center().rounded(7).tooltip(action.tip)
+    const body = h_flex().id(`need-${item.key}`).flex_1().min_w(0).py(7).pl(8).gap(10).items_center().tooltip(action.tip)
       .when(on, e => e.cursor_pointer().hover(s => s.bg(t.hover)).tab_index(0)
         .on_click((_event, cx) => fire(cx))
         .on_key_down((event, cx) => { if (pressed(event)) fire(cx); }))
       .child(this.glyph(item))
       .child(h_flex().flex_1().min_w(0).flex_wrap().gap(5).items_center().accessibility_label(notificationText(item)).children(this.parts(item)));
-    const dismiss = div().id(`dismiss-${item.key}`).flex_none().mr(6).p(3).rounded(999).text_color(t.dim).cursor_pointer().tab_index(0).tooltip('Dismiss')
+    const dismiss = div().id(`dismiss-${item.key}`).flex_none().mr(6).p(3).text_color(t.dim).cursor_pointer().tab_index(0).tooltip('Dismiss')
       .hover(s => s.bg(t.hover).text_color(t.foreground))
       .on_click((_event, cx) => { cx.stop_propagation?.(); this.dismiss(item, cx); })
       .on_key_down((event, cx) => { if (pressed(event)) { cx.stop_propagation?.(); this.dismiss(item, cx); } })
       .child(svg('mods/workspace-chrome/x.svg').size(11));
-    return h_flex().id(`card-${item.key}`).w_full().gap(4).items_center().rounded(8).text_size(12.5)
+    return h_flex().id(`card-${item.key}`).w_full().gap(4).items_center().text_size(12.5)
       .child(body).child(dismiss);
   }
   sessionRow(row, cx) {
@@ -385,7 +398,7 @@ export default class SpiderPanel extends View {
     const FACT_ICONS = { live: `${OWN_ICONS}/bot.svg`, todos: 'mods/workspace-chrome/square.svg' };
     // The kind icon leads the row; status lives in the left sidebar. Clicking the icon focuses the session.
     const head = h_flex().id(`session-head-${row.id}`).w_full().py(8).gap(10).items_center().cursor_pointer().on_click((_event, cx) => toggle(cx))
-      .child(div().id(`focus-${row.id}`).flex_none().p(2).m(-2).rounded(999).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
+      .child(div().id(`focus-${row.id}`).flex_none().p(2).m(-2).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
         .tooltip(state === 'live' ? 'Focus the session' : `${state}: owner unavailable`)
         .on_click((_event, cx) => { cx.stop_propagation?.(); if (panelSessionState(feed, Date.now()) === 'live') run('pane.focus', { terminal: feed.owner.terminal.address }); })
         .child(svg('mods/workspace-chrome/terminal.svg').size(13)))
@@ -424,11 +437,11 @@ export default class SpiderPanel extends View {
     if (pace.state === 'unavailable') return footer.child(div().text_size(12).text_color(t.dim).tooltip(pace.reason).child('Usage unavailable'));
     const pct = f => `${(f * 100).toFixed(2)}%`, scaled = pace.state === 'ok', ink = scaled && pace.over ? danger : INK;
     const month = (pace.labels.month ?? 'Month').split(' ')[0];
-    const track = div().id('pace-track').relative().flex_1().h(6).rounded(999).bg(TRACK)
+    const track = div().id('pace-track').relative().flex_1().h(6).bg(TRACK)
       .when(scaled && pace.projectedFraction !== null && pace.projectedFraction > pace.usedFraction, e => e.child(
         h_flex().id('pace-projection').absolute().top(0).bottom(0).left(pct(pace.usedFraction)).w(pct(pace.projectedFraction - pace.usedFraction)).gap(3).overflow_hidden()
           .children(Array.from({ length: 80 }, () => div().w(1.5).h_full().flex_none().bg(scaled && pace.over ? danger : HATCH)))))
-      .when(scaled, e => e.child(div().id('pace-used').absolute().top(0).bottom(0).left(0).w(pct(pace.usedFraction)).rounded(999).bg(ink)))
+      .when(scaled, e => e.child(div().id('pace-used').absolute().top(0).bottom(0).left(0).w(pct(pace.usedFraction)).bg(ink)))
       .when(scaled && pace.todayFraction !== null, e => e.child(div().id('pace-today').absolute().top(-2).bottom(-2).left(pct(pace.todayFraction)).w(1.5).bg(TODAY)))
       // The dashboard's ring at the current point, drawn over the slim track.
       .when(scaled, e => e.child(div().id('pace-now').absolute().top(-3).left(pct(pace.usedFraction)).ml(-6).size(12).rounded(999).border(2).border_color(ink).bg('#161618')));
@@ -445,7 +458,7 @@ export default class SpiderPanel extends View {
       .child(div().text_size(12).text_color(this.muted()).child(label))
       .child(div().font_family(mono).text_size(12).text_color(value === 'unavailable' ? t.dim : t.foreground).child(value));
     const scaled = pace.state === 'ok';
-    return v_flex().id('pace-popover').absolute().bottom(46).left(12).right(12).p(14).gap(2).rounded(12).border(1).border_color(HAIRLINE).bg(POPOVER)
+    return v_flex().id('pace-popover').absolute().bottom(46).left(12).right(12).p(14).gap(2).border(1).border_color(HAIRLINE).bg(POPOVER)
       .child(div().mb(6).font_family(mono).text_size(13).font_semibold().text_color(t.foreground).child(pace.labels.month ?? 'This month'))
       .child(row('Used', pace.labels.used))
       .when(scaled, e => e.child(row('Projected month end', pace.labels.projected)).child(row('Budget', pace.labels.budget)).child(row('Remaining', pace.labels.remaining)))
@@ -512,7 +525,7 @@ export default class SpiderPanel extends View {
     const t = theme();
     const back = cx => this.showHome(cx);
     return h_flex().id(`${id}-header`).w_full().pb(10).gap(8).items_center()
-      .child(div().id(`${id === 'session-view' ? 'session' : id}-back`).flex_none().p(3).rounded(999).text_color(t.dim).cursor_pointer().tab_index(0).tooltip('Back')
+      .child(div().id(`${id === 'session-view' ? 'session' : id}-back`).flex_none().p(3).text_color(t.dim).cursor_pointer().tab_index(0).tooltip('Back')
         .hover(s => s.bg(t.hover).text_color(t.foreground))
         .on_click((_event, cx) => back(cx))
         .on_key_down((event, cx) => { const key = event?.keystroke?.key ?? event?.key; if (key === 'enter' || key === 'space') back(cx); })
@@ -530,7 +543,7 @@ export default class SpiderPanel extends View {
     return view.children(rows.map(row => {
       const full = review.text.get(row.key), busy = review.busy.has(row.key), failure = review.failures.get(row.key);
       const text = full ? full.content : row.preview;
-      return v_flex().id(`memory-${row.uuid}`).w_full().p(10).gap(8).rounded(8).border(1).border_color(CARD_BORDER)
+      return v_flex().id(`memory-${row.uuid}`).w_full().p(10).gap(8).border(1).border_color(CARD_BORDER)
         .child(h_flex().gap(8).items_center().text_size(11.5).text_color(this.muted())
           .child(div().flex_none().font_medium().child(row.category))
           .child(div().min_w(0).truncate().tooltip(row.scope === 'global' ? 'Global memory' : row.repoKey ?? 'Repo memory').child(row.scopeLabel)))
@@ -564,7 +577,7 @@ export default class SpiderPanel extends View {
         const source = feed.runs.rows.find(r => r.id === item.id);
         return row(`session-run-${item.id}`, this.runMark(item.status), div().flex_1().min_w(0).truncate().font_family(mono).child(item.name),
           div().flex_none().font_family(mono).text_size(11.5).text_color(t.dim).child(item.when))
-          .rounded(6).px(4).mx(-4).cursor_pointer().hover(s => s.bg(t.hover)).tab_index(0).tooltip('Open the output')
+          .px(4).mx(-4).cursor_pointer().hover(s => s.bg(t.hover)).tab_index(0).tooltip('Open the output')
           .on_click((_event, cx) => cx.spawn(cx => this.openRun(feed, source, cx)));
       }))
       .when(!model.runs.length, e => e.child(div().py(3).text_color(t.dim).child('No runs')))
@@ -575,27 +588,73 @@ export default class SpiderPanel extends View {
         .child(div().font_family(mono).text_color(fact.value === 'Unavailable' ? t.dim : t.foreground).child(fact.value))));
     return view.child(this.viewHeader('session-view', model.name, cx)).child(todos).child(runs).child(usage);
   }
+  statusSeen() {
+    const stored = shared(STATUS_SEEN_KEY);
+    return new Map((Array.isArray(stored) ? stored.slice(-STATUS_SEEN_LIMIT) : []).filter(entry =>
+      Array.isArray(entry) && typeof entry[0] === 'string' && Number.isSafeInteger(entry[1]) && entry[1] >= 0));
+  }
+  notifications(space, now, seen = this.statusSeen()) {
+    return projectSpaceNotifications({ feeds: this.feeds, space, panes: panes(), terminals: herdr.terminals(), now,
+      read: this.notificationRead, errors: this.notificationErrors, seen });
+  }
+  markVisibleStatuses() {
+    if (!panelIsShown(herdr.layout(), this.config.modId)) return;
+    const space = activeSpace(), selection = readDockSelection(space?.id ?? null, shared);
+    if (selection.view !== 'notifications' || selection.filter === 'decisions') return;
+    const seen = this.statusSeen();
+    const unread = this.notifications(space, Date.now(), seen).rows.filter(row => row.kind === 'status' && row.unread);
+    if (!unread.length) return;
+    // Keep the latest seen timestamp for each session, even when it moves spaces.
+    for (const row of unread) { seen.delete(row.sessionId); seen.set(row.sessionId, row.at); }
+    setShared(STATUS_SEEN_KEY, [...seen].slice(-STATUS_SEEN_LIMIT));
+  }
+  notificationsView(root, close, space, filter, now) {
+    const model = this.notifications(space, now);
+    const rows = model.rows.filter(row => filter === 'all' || row.kind === filter);
+    const muted = '#b4b4b5';
+    const icon = name => svg(`${NOTIFICATION_ICONS}/${name}.svg`).size(15).flex_none();
+    const tip = model.health === 'ready' ? rows.length ? null : NOTIFICATION_EMPTY[filter] : NOTIFICATION_HEALTH[model.health];
+    return root
+      .child(h_flex().id('notifications-header').h(32).flex_none().pl(8).pr(4).gap(8).items_center().border_b(1).border_color(CARD_BORDER)
+        .child(icon('notifications')).child(div().flex_1().min_w(0).truncate().text_size(12.5).font_semibold().child(NOTIFICATION_TITLE[filter])).child(close))
+      .child(v_flex().id('notifications-list').flex_1().min_h(0).overflow_y_scrollbar().px(8)
+        .when(Boolean(tip), el => el.child(div().py(11).text_color(muted).text_size(11.5).child(tip)))
+        .children(rows.map(row => h_flex().id(`notification-${row.key}`).w_full().py(11).gap(9).items_start().border_b(1).border_color('#38383ab3')
+          .child(icon(row.kind === 'decisions' ? 'balance' : 'route').mt(1).text_color(muted))
+          .child(v_flex().flex_1().min_w(0).gap(3)
+            .child(div().truncate().text_size(11.5).tooltip(row.title)
+              .when(row.unread === true, el => el.font_semibold().accessibility_label(`${row.title}, unread`)).child(row.title))
+            .when(Boolean(row.detail), el => el.child(div().truncate().text_color(muted).text_size(11.5).tooltip(row.detail).child(row.detail))))
+          .when(row.at !== null, el => el.child(div().flex_none().text_color(muted).text_size(11).child(relativeAge(now - row.at)))))));
+  }
   render(cx) {
     const t = theme(), now = Date.now(), mono = this.mono();
-    const close = div().id('panel-close').p(4).rounded(999).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground)).tooltip('Close panel')
-      .on_click(() => run('layout.hide', { id: 'panel' })).child(svg('mods/workspace-chrome/x.svg').size(14));
-    const root = v_flex().id('spider').relative().size_full().min_h(0).overflow_hidden().bg('#161618f0').text_color(t.foreground).text_size(13).track_focus(this.handle);
+    const hide = () => run('layout.hide', { id: 'panel' });
+    const close = div().id('panel-close').p(4).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground)).tooltip('Close panel')
+      .role('button').tab_index(0).accessibility_label('Close panel').focus(s => s.bg(t.hover)).on_click(hide)
+      .on_key_down((event, cx) => {
+        const key = event?.keystroke?.key ?? event?.key;
+        if (key === 'enter' || key === 'space') { cx.stop_propagation(); hide(); }
+      }).child(svg('mods/workspace-chrome/x.svg').size(14));
+    const root = v_flex().id('spider').relative().size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(13).track_focus(this.handle);
     // Nothing else can work without the layout's paths: no bell, sessions, doctor or usage.
     if (this.configProblem) return root
       .child(h_flex().h(40).flex_none().px(16).items_center().child(div().flex_1()).child(close))
       .child(v_flex().id('spider-scroll').flex_1().min_h(0).overflow_y_scrollbar().px(16).pb(12).child(this.configState(this.configProblem)));
-    let space = null; try { space = selectedSpace(spaces()); } catch { space = null; }
+    let space = null; try { space = activeSpace(); } catch { space = null; }
+    const selection = this.config?.rail ? readDockSelection(space?.id ?? null, shared) : null;
+    if (selection?.view === 'notifications') return this.notificationsView(root, close, space, selection.filter, now);
     const model = projectSpacePanel(this.feeds, space, now, { dismissed: this.dismissed ?? new Map() });
     const count = model.notifications.length, problems = describePanelProblems(this.errors);
     const home = this.view.kind === 'home';
     return root
       .child(h_flex().h(40).flex_none().px(16).gap(6).items_center()
-        // A bell and its count instead of a title; no space name (the sidebar shows it).
-        .child(h_flex().id('spider-bell').gap(6).items_center().text_color(count ? t.foreground : t.dim).tooltip(count ? `${count} to act on` : 'Nothing to act on')
+        .when(Boolean(selection), e => e.child(div().id('sessions-heading').text_size(12.5).font_semibold().child('Sessions')))
+        .when(!selection, header => header.child(h_flex().id('spider-bell').gap(6).items_center().text_color(count ? t.foreground : t.dim).tooltip(count ? `${count} to act on` : 'Nothing to act on')
           .child(svg(`${OWN_ICONS}/bell.svg`).size(14).flex_none())
-          .when(count > 0, e => e.child(div().id('spider-bell-count').font_family(mono).text_size(12).child(String(count)))))
+          .when(count > 0, e => e.child(div().id('spider-bell-count').font_family(mono).text_size(12).child(String(count))))))
         .child(div().flex_1())
-        .child(div().id('spider-memories-open').p(4).rounded(999).text_color(t.dim).cursor_pointer().tab_index(0).tooltip('Review memories')
+        .child(div().id('spider-memories-open').p(4).text_color(t.dim).cursor_pointer().tab_index(0).tooltip('Review memories')
           .hover(s => s.bg(t.hover).text_color(t.foreground)).on_click((_event, current) => this.showMemories(current))
           .on_key_down((event, current) => { const key = event?.keystroke?.key ?? event?.key; if (key === 'enter' || key === 'space') this.showMemories(current); })
           .child(svg('mods/workspace-chrome/file-text.svg').size(14)))
@@ -604,12 +663,13 @@ export default class SpiderPanel extends View {
         .when(problems.all.length > 0, e => e.child(this.problemsGroup(problems)))
         .when(this.view.kind === 'memories', e => e.child(this.memoriesView(cx)))
         .when(this.view.kind === 'session', e => e.child(this.sessionView(cx)))
-        // Cards with space between them, flush with the session column.
+        // Intentional notices retain their actions here; the rail's Notifications view never uses them.
         .when(home && count > 0, e => e.child(v_flex().id('spider-notifications').gap(6).pb(12)
+          .when(Boolean(selection), group => group.child(div().text_size(12).font_medium().text_color(this.muted()).child('Intentional notices')))
           .children(model.notifications.map(item => this.notificationRow(item, model, cx)))))
         .when(home, e => e.child(v_flex().id('spider-sessions').w_full().border_t(1).border_color(HAIRLINE).pt(12)
           .child(h_flex().w_full().pb(4).items_center().text_size(12).font_medium().text_color(this.muted())
-            .child(div().flex_1().child('Sessions'))
+            .child(div().flex_1().when(!selection, label => label.child('Sessions')))
             .when(model.sessions.length > 0, e => e.child(div().w(48).text_right().tooltip('Credits used this month').child('Credits')).child(div().w(21))))
           .child(this.sessionsBody(model, problems, cx)))))
       .child(this.paceBar(model.pace, cx))

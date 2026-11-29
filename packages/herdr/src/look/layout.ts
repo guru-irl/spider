@@ -3,7 +3,7 @@
 import edits from '../../assets/look/layout-edits.json' with { type: 'json' };
 import { HerdrError, object } from '../client/parse.js';
 import { hasNativeLookFeatures, isSpacesALookVersion } from './patches.js';
-export interface CloneNames { release?: string; menu?: string; windowBlur?: boolean; agents: string; spaces: string; pane: string; tabs: string; spider: string; chrome: string; toast?: string; bodyFont?: string; autoHideTabs?: boolean; props?: Partial<Record<'agents' | 'spaces' | 'pane' | 'tabs' | 'spider' | 'chrome', Readonly<Record<string, unknown>>>> }
+export interface CloneNames { release?: string; menu?: string; windowBlur?: boolean; agents: string; spaces: string; pane: string; tabs: string; spider: string; chrome: string; rail?: string; toast?: string; bodyFont?: string; autoHideTabs?: boolean; props?: Partial<Record<'agents' | 'spaces' | 'pane' | 'tabs' | 'spider' | 'chrome' | 'rail', Readonly<Record<string, unknown>>>> }
 export interface GlassLayout { [key: string]: unknown }
 
 const removedNodeIds: readonly string[] = edits.remove;
@@ -35,12 +35,15 @@ export function buildGlassLayout(currentMain: unknown, names: CloneNames, instal
   const panel = one('panel'), body = one('panel-body'), sidebar = one('sidebar'), work = one('work-body');
   if (body.type !== 'stack' || !Array.isArray(body.children) || !(panel.children as unknown[]).includes(body)) throw new HerdrError('layout-anchor-mismatch', 'panel-body must be the panel stack');
   for (const id of ['files', 'changes']) if (!(body.children as unknown[]).includes(one(id))) throw new HerdrError('layout-anchor-mismatch', `${id} must remain in panel-body`);
-  if (nodes.some(n => n.id === 'spider')) throw new HerdrError('layout-anchor-mismatch', 'New dock IDs already exist; stage from current main');
+  if (nodes.some(n => n.id === 'spider' || n.id === 'notification-rail')) throw new HerdrError('layout-anchor-mismatch', 'New dock IDs already exist; stage from current main');
   const active = nodes.filter(n => (n.content as Record<string, unknown> | undefined)?.tab === 'active');
   if (active.length !== 1) throw new HerdrError('layout-anchor-mismatch', 'Expected one active tab pane');
   const pane = object(object(active[0].content).pane), header = object(pane.header), headerContent = object(header.content);
   if (headerContent.mod !== 'pane') throw new HerdrError('layout-anchor-mismatch', 'Expected the current pane header mod');
-  for (const key of ['agents', 'spaces', 'pane', 'tabs', 'spider', 'chrome'] as const) if (!/^[a-z][a-z0-9-]*$/.test(names[key])) throw new HerdrError('invalid-clone-name', 'Clone names must be simple mod names');
+  for (const key of ['agents', 'spaces', 'pane', 'tabs', 'spider', 'chrome', 'rail'] as const) {
+    if (key === 'rail' && names[key] === undefined) continue;
+    if (!/^[a-z][a-z0-9-]*$/.test(names[key] ?? '')) throw new HerdrError('invalid-clone-name', 'Clone names must be simple mod names');
+  }
   for (const node of nodes) {
     delete node.divider; delete node.shadow;
     const content = node.content as Record<string, unknown> | undefined;
@@ -84,6 +87,15 @@ export function buildGlassLayout(currentMain: unknown, names: CloneNames, instal
     panel.background = pane.background = edits.blur.panel;
   }
   if (release && 'paneBackground' in release) panel.background = pane.background = release.paneBackground;
-  body.children.push({ id: 'spider', type: 'block', content: { mod: names.spider, props: { ...names.props?.spider } } });
+  body.children.push({ id: 'spider', type: 'block', content: { mod: names.spider, props: { ...names.props?.spider, ...(names.rail ? { rail: true } : {}) } } });
+  if (names.rail) {
+    const children = (root.children as Record<string, unknown>[] | undefined) ?? [];
+    const index = children.findIndex(child => child.id === 'work' || child === work);
+    if (index < 0) throw new HerdrError('layout-anchor-mismatch', 'Expected work at the root before adding notification-rail');
+    const width = 44;
+    root.resizable = false;
+    children.splice(index + 1, 0, { id: 'notification-rail', type: 'block', size: { px: width }, min: width, max: width, radius: 0,
+      content: { mod: names.rail, props: { ...names.props?.rail } } });
+  }
   return root;
 }

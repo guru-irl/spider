@@ -341,7 +341,7 @@ An audited admin command handles repairs that need SSH.
 
 The left sidebar lists sessions, subagent runs, consoles, and live commands, plus each configured machine's status.
 Each subagent run gets a viewer with a separate steering message box.
-The spider panel shows items that need your attention in the selected space, session todos, triggers, credits this month, and the month's credit pace.
+Use the right rail to open Files, Changes, Sessions, or Notifications. Sessions shows todos, triggers, and usage. Notifications shows decisions and status updates for the active space when session feeds include them. Hover at the top of the work area to reveal the tabs.
 
 Run setup once from a plain shell with a config file outside the repository. The supported setup uses `hc` `0.1.16` and `herdr-app` `0.1.11`.
 Run `/herdr-setup` in pi to print the exact commands.

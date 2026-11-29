@@ -58,7 +58,7 @@ export function validateInstalledLook(raw: unknown): InstalledLookReport {
   equal(panes[0].gap, 8, 'pane gap'); equal(panes[0].radius, 12, 'pane radius'); equal(panes[0].background, '#161618f0', 'text pane background');
   equal(panes[0].border, { width: 1, color: '#38383a' }, 'pane border');
   equal(panes[0].focus, { width: 1, color: 'accent' }, 'pane focus');
-  equal(panels[0].radius, 12, 'panel radius');
+  equal(panels[0].radius, 0, 'panel radius');
   equal(panels[0].border, { width: 1, color: '#38383a' }, 'panel border');
   equal(panels[0].padding, 5, 'panel padding');
   equal(panels[0].background, '#161618f0', 'panel background');

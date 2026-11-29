@@ -79,9 +79,7 @@ describe('glass layout', () => {
   it('frames the panel without changing the stack or its spacing', () => {
     const result = buildGlassLayout(layoutFixture(), names);
     const panel = findNode(result, 'panel')!;
-    expect(panel).toMatchObject({ radius: 12, border: { width: 1, color: '#38383a' }, padding: 5, background: '#161618f0' });
-    const radius = panel.radius as number, inset = panel.padding as number, border = (panel.border as { width: number }).width;
-    expect(Math.hypot(radius - inset, radius - inset)).toBeLessThan(radius - border);
+    expect(panel).toMatchObject({ radius: 0, border: { width: 1, color: '#38383a' }, padding: 5, background: '#161618f0' });
     expect(findNode(result, 'work-body')).toMatchObject({ padding: 8, gap: 8 });
     expect((findNode(result, 'panel-body')!.children as { id: string }[]).map(n => n.id)).toEqual(['files', 'changes', 'spider']);
   });

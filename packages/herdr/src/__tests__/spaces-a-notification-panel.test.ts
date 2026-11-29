@@ -124,7 +124,7 @@ describe('intentional notification projection', () => {
 
 function panelHost(options: { checking?: boolean; hidden?: boolean; parked?: boolean; configured?: boolean; storage?: Map<string, unknown>; panelSource?: string; navigation?: typeof projectNavigation; paneService?: typeof requestPaneService; hc?: (args: string[]) => Promise<{ code: number; stdout: string }> } = {}) {
   const source = feed('owner'); source.updatedAt = Date.now(); source.notifications = [notice(source, 'notice-1', 'attention', Date.now())];
-  const state: any = { feeds: [source], terms: [{ address: 'owner', parent: null, labels: {}, state: 'live', status: 'working' }],
+  const state: any = { feeds: [source], liveOwners: new Set(['owner']), spaces: [{ id: 'space-a', name: 'Work', index: 1, machine: null, active: true, tabs: [{ id: 'tab-a', name: 'Tab', active: true }] }], terms: [{ address: 'owner', parent: null, labels: {}, state: 'live', status: 'working' }],
     agents: options.parked ? [] : [{ address: 'owner', pane: 'pane-owner', space: 'space-a', tab: 'tab-a', title: 'Pi', program: { name: 'pi' }, status: 'working' }],
     panes: options.parked ? [] : [{ pane: 'pane-owner', terminal: 'owner', tab: 'tab-a' }], failRead: false, reply: null, layout: { id: 'panel', hidden: options.hidden ?? false, content: { mod: 'spider-panel' } } };
   const modules = createUiModules(), kit = modules['gpui-kit'], base = modules['gpui-base'], calls: any[] = [], tasks: any[] = [], timers: any[] = [];
@@ -134,7 +134,7 @@ function panelHost(options: { checking?: boolean; hidden?: boolean; parked?: boo
     spawn(fn: Function) { const task: any = Promise.resolve().then(() => fn(cx)); task.cancel = () => {}; task.catch(() => {}); tasks.push(task); return task; } };
   const herdr: any = { props: () => config, checking: options.checking ? () => true : undefined,
     theme: () => ({ foreground: '#eee', dim: '#aaa', muted: '#aaa', hover: '#ffffff12', ansi1: '#ff6b6b', blocked: '#f2c063' }),
-    spaces: () => [{ id: 'space-a', name: 'Work', index: 1, machine: null, active: true, tabs: [{ id: 'tab-a', name: 'Tab', active: true }] }],
+    spaces: () => state.spaces,
     agents: () => state.agents, terminals: () => state.terms, panes: () => state.panes, machines: () => [{ name: null, layout: 'ready' }], focused: () => ({ space: 'space-a', tab: 'tab-a', pane: 'pane-owner' }),
     layout: () => state.layout, shared: (key: string) => storage.get(key), setShared: (key: string, value: unknown) => { storage.set(key, value); calls.push(['setShared', key, value]); },
     setBadge: (value: string | null) => calls.push(['badge', value]), playSound: (value: string) => { calls.push(['playSound', value]); if (state.failSound) throw new Error('device unavailable'); }, run: (name: string, args: unknown) => calls.push(['run', name, args]),
@@ -146,7 +146,7 @@ function panelHost(options: { checking?: boolean; hidden?: boolean; parked?: boo
   };
   const createFeedReader = () => ({ read: async () => { calls.push(['read']); if (state.readGate) await state.readGate; if (state.failRead) throw new Error('offline');
     for (const feed of state.feeds) for (const notice of feed.notifications) feed.updatedAt = Math.max(feed.updatedAt, notice.createdAt);
-    return { feeds: structuredClone(state.feeds), errors: structuredClone(state.snapshotErrors ?? []) }; }, close: async () => { calls.push(['closeReader']); } });
+    return { feeds: structuredClone(state.feeds), liveOwners: new Set(state.liveOwners), errors: structuredClone(state.snapshotErrors ?? []) }; }, close: async () => { calls.push(['closeReader']); } });
   const api = { ...kit, ...base, ...data, ...sound, ...herdr, ...paneServiceState, herdr, createFeedReader, projectNavigation: options.navigation ?? projectNavigation, indexPaneNavigation, validatePaneSnapshot: indexPaneNavigation, describeOpenFailure, FEED_DISCONNECT_MS, FEED_REFRESH_MS, panelIpcArgv, parseSessionIpcReply, requestPaneService: options.paneService ?? requestPaneService };
   const text = (options.panelSource ?? readFileSync(resolve('packages/herdr/assets/mods/spider/main.js'), 'utf8')).replace(/^(?:\/\* spider-look:[a-z0-9-]+ \*\/)*import .*;\s*$/gm, '').replace('export default class SpiderPanel', 'class SpiderPanel');
   const Panel = new Function('api', `const { ${Object.keys(api).join(', ')} } = api; ${text}; return SpiderPanel;`)(api);
@@ -156,6 +156,28 @@ function panelHost(options: { checking?: boolean; hidden?: boolean; parked?: boo
 }
 function flatten(root: any): any[] { return root && typeof root === 'object' ? [root, ...(root.items ?? []).flatMap(flatten)] : []; }
 function byId(root: any, id: string): any { return flatten(root).find(item => item.styles?.id?.[0] === id); }
+
+it('shows only active-space sessions and notices and switches both lists', async () => {
+  const h = panelHost(), b = feed('other'); b.updatedAt = Date.now(); b.notifications = [notice(b, 'other-notice', 'attention', Date.now())];
+  h.state.feeds.push(b); h.state.liveOwners.add('other');
+  h.state.spaces.push({ id: 'space-b', name: 'Other', active: false, tabs: [{ id: 'tab-b' }] });
+  h.state.panes.push({ pane: 'pane-b', terminal: 'other', tab: 'tab-b' });
+  h.state.terms.push({ address: 'other', state: 'live', labels: {} });
+  try {
+    await h.ready; await h.drain();
+    let root = h.view.render(h.cx);
+    expect(byId(root, 'session-owner')).toBeDefined(); expect(byId(root, 'session-other')).toBeUndefined();
+    expect(byId(root, 'card-intentional:owner:notice-1')).toBeDefined(); expect(byId(root, 'card-intentional:other:other-notice')).toBeUndefined();
+    h.state.spaces[0].active = false; h.state.spaces[1].active = true;
+    h.timers.find(timer => timer.ms === 2000)!.fn(h.cx);
+    root = h.view.render(h.cx);
+    expect(byId(root, 'session-owner')).toBeUndefined(); expect(byId(root, 'session-other')).toBeDefined();
+    expect(byId(root, 'card-intentional:owner:notice-1')).toBeUndefined(); expect(byId(root, 'card-intentional:other:other-notice')).toBeDefined();
+    h.state.liveOwners.delete('other'); await h.view.reload(h.cx);
+    root = h.view.render(h.cx);
+    expect(byId(root, 'session-other')).toBeUndefined(); expect(byId(root, 'card-intentional:other:other-notice')).toBeUndefined();
+  } finally { await h.view.close(); }
+});
 
 it('explains a timed-out notification open without exposing raw codes', async () => {
   const h = panelHost({ parked: true }); await h.ready; await h.drain();

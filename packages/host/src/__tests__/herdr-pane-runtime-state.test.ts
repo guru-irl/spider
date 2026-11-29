@@ -15,9 +15,9 @@ import type { HerdrConfig, HcClient, TerminalSummary } from '../../../herdr/src/
 import type { PresentedAuxiliaryOptions, PresentedAuxiliaryPanes } from '../../../herdr/src/panes/auxiliary.js';
 import type { PaneAgentRow, PanePresentation, PaneTerminalFacts } from '../../../herdr/src/panes/types.js';
 import { createRoamPlacement, createRoamPresentationOperations } from '../../../herdr/src/roam-placement.js';
-const boundary = vi.hoisted(() => ({ client: null as HcClient | null, title: 'Example', facts: vi.fn(), app: {} as Record<string, unknown>, rows: [] as PaneAgentRow[], remote: vi.fn(), auxiliary: null as PresentedAuxiliaryOptions | null, auxiliaryActor: null as PresentedAuxiliaryPanes | null, terminals: new Map<string, TerminalSummary>(), layout: { spaces: [] } as unknown }));
+const boundary = vi.hoisted(() => ({ client: null as HcClient | null, title: 'Example', facts: vi.fn(), app: {} as Record<string, unknown>, rows: [] as PaneAgentRow[], machines: [] as unknown[], remote: vi.fn(), auxiliary: null as PresentedAuxiliaryOptions | null, auxiliaryActor: null as PresentedAuxiliaryPanes | null, terminals: new Map<string, TerminalSummary>(), layout: { spaces: [] } as unknown }));
 vi.mock('../../../herdr/src/client/hc.js', () => ({ createHcClient: () => boundary.client, invokeCli: vi.fn(async (_binary, args) => {
-  if (args[0] === 'machine') return { machines: [{ name: 'box-1.invalid', aliases: [], id: 'core-remote', machine_id: 'machine-1', state: 'connected' }, { name: 'box-2.invalid', aliases: [], id: 'core-second', machine_id: 'machine-2', state: 'connected' }] };
+  if (args[0] === 'machine') return { machines: boundary.machines };
   if (args[0] === 'read') return { text: 'Ready', how: 'screen', complete: true };
   if (args[0] === 'get') {
     const address = String(args[1]), terminal = boundary.terminals.get(address.split('/').at(-1)!);
@@ -43,7 +43,7 @@ const resources: { root: string; runtime: PaneRuntime }[] = [];
 afterEach(async () => { for (const ports of productionPorts.splice(0)) await ports.dispose(); for (const { root, runtime } of resources.splice(0)) { await runtime.dispose(); await rm(root, { recursive: true, force: true }); } vi.restoreAllMocks(); vi.clearAllMocks(); });
 async function fixture(spaces: HerdrConfig['spaces'] = []) {
   const base = join(paths.scratch('worktree', process.cwd()), 'pane-runtime-state'); await mkdir(base, { recursive: true }); const root = await mkdtemp(join(base, 'f-'));
-  boundary.title = 'Example'; boundary.rows = []; boundary.terminals.clear(); boundary.app = {}; boundary.layout = { spaces: [] }; boundary.remote.mockImplementation(async (_machine, request) => {
+  boundary.title = 'Example'; boundary.rows = []; boundary.machines = [{ name: 'box-1.invalid', aliases: [], id: 'core-remote', machine_id: 'machine-1', state: 'connected' }, { name: 'box-2.invalid', aliases: [], id: 'core-second', machine_id: 'machine-2', state: 'connected' }]; boundary.terminals.clear(); boundary.app = {}; boundary.layout = { spaces: [] }; boundary.remote.mockImplementation(async (_machine, request) => {
     if (request.op !== 'list') throw new Error('Unexpected remote effect');
     return { version: 1, op: 'list', page: { version: 1, rows: boundary.rows.filter(row => row.target?.coreId === _machine.coreId), complete: true, next: null } };
   });
@@ -65,6 +65,31 @@ async function fixture(spaces: HerdrConfig['spaces'] = []) {
   const runtime = createPaneRuntime(input), resource = { root, runtime };
   resources.push(resource); return { root, runtime, hc, config, restart: async () => { await resource.runtime.dispose(); resource.runtime = createPaneRuntime(input); return resource.runtime; } };
 }
+test('an opted-out malformed machine is silently excluded before parsing', async () => {
+  const { runtime, config, root } = await fixture();
+  config.machines[1].paneSource = false;
+  boundary.machines = [boundary.machines[0], { name: 'box-2.invalid', state: null, aliases: [42], id: '../private' }];
+  const service = runtime.createService();
+  const snapshot = await service.request({ version: 1, op: 'snapshot', operationId: 'opted-out-malformed' });
+  expect(snapshot).toMatchObject({ kind: 'snapshot', machines: [{ key: 'core-local' }, { key: 'box-1.invalid', state: 'connected' }] });
+  await expect(readFile(join(root, 'herdr/panes/errors.jsonl'), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+test('a malformed configured machine is unavailable without hiding a good machine', async () => {
+  const { runtime, root } = await fixture();
+  boundary.machines = [boundary.machines[0], { name: 'box-2.invalid', state: 'connected', id: '../private' }];
+  const service = runtime.createService();
+  const snapshot = await service.request({ version: 1, op: 'snapshot', operationId: 'configured-malformed' });
+  expect(snapshot).toMatchObject({ kind: 'snapshot', machines: [
+    { key: 'core-local' }, { key: 'box-1.invalid', state: 'connected', coreId: 'core-remote' },
+    { key: 'box-2.invalid', state: 'disconnected', coreId: null, machineId: null },
+  ] });
+  const log = await vi.waitFor(async () => readFile(join(root, 'herdr/panes/errors.jsonl'), 'utf8'));
+  expect(log.trim().split('\n').map(line => JSON.parse(line))).toEqual([{ at: expect.any(String), op: 'machine-list', code: 'invalid-pane-data' }]);
+  expect(log).not.toContain('box-2.invalid');
+  expect(log).not.toContain('../private');
+});
+
 function presentation(id: string, visibility: PanePresentation['visibility'] = 'visible'): PanePresentation {
   return parsePanePresentation({ id, revision: 1, mode: 'proxy', role: 'shell', target: { coreId: 'core-remote', terminalId: id, address: `core-remote/${id}`, createdMs: 17, identityLabels: { 'spider.pane-operation': id }, alias: 'box-1.invalid', machineId: 'machine-1', kind: 'terminal', sessionId: null, generation: null, homeEpoch: null, runId: null, consoleId: null, name: id, cwd: '/home/example' }, proxy: null, slot: null, visibility, launch: 'none', closeOperationId: null, conversion: null });
 }

@@ -74,6 +74,7 @@ describe('README contracts', () => {
     const images = new Map([...readme.matchAll(/!\[([^\]]*)\]\(docs\/assets\/readme\/([a-z]+\.png)\)/g)]
       .map(([, alt, file]) => [file, alt.trim()]));
     expect(readme.trimStart()).toMatch(/^(?:# )?!\[[^\]]+\]\(docs\/assets\/readme\/banner\.png\)/);
+    expect(images.get('banner.png')).toBe('SPIDER. Give pi a memory and a team.');
     for (const file of ['banner.png', 'transcript.png', 'subagents.png', 'herdr.png', 'roaming.png', 'skills.png']) {
       expect(images.get(file), file).toBeTruthy();
     }

@@ -11,10 +11,10 @@ const src = dirname(fileURLToPath(import.meta.url));
 const root = resolve(src, '../..');
 const files = ['banner.png', 'herdr.png', 'roaming.png', 'skills.png', 'subagents.png', 'transcript.png'];
 
-export function verifyRuns(runs) {
+export function verifyRuns(runs, selectedFiles = files) {
   assert.equal(runs.length, 4, 'Expected four complete render runs');
   for (const [index, run] of runs.entries()) {
-    for (const file of files) {
+    for (const file of selectedFiles) {
       assert.ok(run[file], `Run ${index + 1} is missing ${file}`);
       assert.equal(run[file], runs[0][file], `${file} differs in run ${index + 1}`);
     }
@@ -23,15 +23,16 @@ export function verifyRuns(runs) {
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const runs = [];
+  const selectedFiles = process.argv.includes('--banner-only') ? ['banner.png'] : files;
   for (let index = 0; index < 4; index++) {
     const render = spawnSync(process.execPath, [join(src, 'render.mjs'), ...process.argv.slice(2)], { cwd: root, stdio: 'inherit' });
     if (render.error) throw render.error;
     assert.equal(render.status, 0, `Render run ${index + 1} failed`);
-    const hashes = Object.fromEntries(files.map(file => [file,
+    const hashes = Object.fromEntries(selectedFiles.map(file => [file,
       createHash('sha256').update(readFileSync(join(root, 'docs/assets/readme', file))).digest('hex')]));
     runs.push(hashes);
-    for (const file of files) console.log(`run ${index + 1}  ${hashes[file]}  ${file}`);
+    for (const file of selectedFiles) console.log(`run ${index + 1}  ${hashes[file]}  ${file}`);
   }
-  verifyRuns(runs);
-  console.log('All six PNGs matched across four runs.');
+  verifyRuns(runs, selectedFiles);
+  console.log(`${selectedFiles.length} PNG(s) matched across four runs.`);
 }

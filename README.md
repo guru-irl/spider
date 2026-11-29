@@ -1,4 +1,4 @@
-# ![spider](docs/assets/readme/banner.png)
+# ![SPIDER. Give pi a memory and a team.](docs/assets/readme/banner.png)
 
 Spider is an extension for the [pi coding agent](https://github.com/earendil-works/pi). It helps you keep project knowledge between sessions, split work among agents, and see what each one is doing. Use it in your terminal or add [Herdr](docs/guide/herdr.md) for a workspace that shows your agents side by side.
 
@@ -98,5 +98,6 @@ Spider builds on these projects. [NOTICE.md](NOTICE.md) has the full notices and
 - [pi-copy-button](https://github.com/jonaslsaa/pi-copy-button) by Jonas Silva (MIT).
 - [Marked](https://github.com/markedjs/marked) (MIT, with a BSD-3-Clause notice for Markdown).
 - Google Sans Flex (SIL Open Font License 1.1) and the Dracula+ palette from [iTerm2 Color Schemes](https://github.com/mbadolato/iTerm2-Color-Schemes) (MIT), used in the Herdr theme.
+- Bebas Neue (SIL Open Font License 1.1, © 2010 Dharma Type) and CaskaydiaCove Nerd Font (Cascadia Code under SIL Open Font License 1.1, Nerd Fonts modifications under MIT), used in the banner.
 
 Spider's own code is licensed under [MIT](LICENSE). `packages/context`, and the parts of `dist/extension.js` built from it, use the [Elastic License 2.0](packages/context/LICENSE).

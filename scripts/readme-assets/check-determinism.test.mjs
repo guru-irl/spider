@@ -9,6 +9,13 @@ test('accepts four identical runs', () => {
   assert.doesNotThrow(() => verifyRuns([good(), good(), good(), good()]));
 });
 
+test('checks only the selected banner and rejects a changed or missing banner', () => {
+  const banner = { 'banner.png': 'same' };
+  assert.doesNotThrow(() => verifyRuns([banner, banner, banner, banner], ['banner.png']));
+  assert.throws(() => verifyRuns([banner, banner, { 'banner.png': 'different' }, banner], ['banner.png']), /banner\.png/);
+  assert.throws(() => verifyRuns([banner, banner, {}, banner], ['banner.png']), /banner\.png/);
+});
+
 test('rejects a changed or missing screenshot in any run', () => {
   for (const file of files) {
     const changed = good();

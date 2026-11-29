@@ -1,5 +1,6 @@
 // With the repo dependencies, Edge, and CaskaydiaCove Nerd Font installed:
-//   node scripts/readme-assets/render.mjs
+//   node scripts/readme-assets/render.mjs --display-font=<BebasNeue.woff2>
+// Add --banner-only to leave the other screenshots untouched.
 // Use --banner=filament for the centered variant, --tagline='…' to change the
 // copy, or --terminal-font=<ttf> if CaskaydiaCove lives outside ~/Library/Fonts.
 // Use --sheet-dir=<scratch-dir> to put both variants and the contact sheet there.
@@ -26,11 +27,14 @@ const { values } = parseArgs({ options: {
   tagline: { type: 'string', default: 'Give pi a memory and a team.' },
   'sheet-dir': { type: 'string', default: join(scratch, 'readme-assets') },
   'terminal-font': { type: 'string' },
+  'display-font': { type: 'string' },
+  'banner-only': { type: 'boolean', default: false },
   'demo-local': { type: 'string', default: 'laptop' },
 } });
 const directions = ['orbit', 'filament'];
 assert.ok(directions.includes(values.banner), 'Use --banner=orbit or --banner=filament');
 assert.ok(values.tagline.trim(), 'The banner tagline must not be empty');
+assert.ok(values['display-font'], 'Pass --display-font=<BebasNeue.woff2>');
 assert.match(values['demo-local'], /^[a-z0-9-]+$/, 'Use a simple demo machine name');
 const review = resolve(values['sheet-dir']);
 assert.ok(review.includes('/.spider/scratch/'), 'Put the contact sheet under .spider/scratch/');
@@ -55,11 +59,12 @@ const template = (html, fields) => html.replace(/{{(\w+)}}/g, (_, field) => fiel
 const readText = path => readFile(path, 'utf8');
 const readJson = async path => JSON.parse(await readText(path));
 const font = async path => `url(data:font/ttf;base64,${(await readFile(path)).toString('base64')}) format('truetype')`;
-const [css, bannerTemplate, windowTemplate, mark, herdrTheme, look, sans, mono] = await Promise.all([
+const [css, bannerTemplate, windowTemplate, mark, herdrTheme, look, sans, mono, display] = await Promise.all([
   readText(join(src, 'assets.css')), readText(join(src, 'banner.html')), readText(join(src, 'window.html')),
   readText(join(docs, 'spider-mark-dark.svg')), readJson(join(assets, 'themes/spider-glass.json')),
   readJson(join(assets, 'look/layout-edits.json')), font(join(assets, 'fonts/GoogleSansFlex.ttf')),
   font(values['terminal-font'] ?? join(process.env.HOME, 'Library/Fonts/CaskaydiaCoveNerdFont-Regular.ttf')),
+  readFile(values['display-font']).then(bytes => `url(data:font/woff2;base64,${bytes.toString('base64')}) format('woff2')`),
 ]);
 const color = { ...herdrTheme.colors, ...Object.fromEntries(herdrTheme.ansi.map((value, i) => [`ansi${i}`, value])) };
 const gradient = look.spacesA['0.1.18'].root.background;
@@ -70,6 +75,7 @@ const vars = {
 };
 const styles = `<style>@font-face{font-family:"README Sans";src:${sans};font-weight:100 900}
 @font-face{font-family:"README Mono";src:${mono}}
+@font-face{font-family:"README Display";src:${display}}
 :root{${Object.entries(vars).map(([key, val]) => `--${key}:${val}`).join(';')}}
 ${css}</style>`;
 const doc = (title, body, style = styles) => `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${escape(title)}</title>${style}</head><body>${body}</body></html>`;
@@ -385,8 +391,16 @@ try {
     }
     await page.evaluate(() => document.fonts.ready);
     const loadedFonts = await page.evaluate(() => [...document.fonts].filter(font => font.status === 'loaded').map(font => font.family));
-    assert.ok(loadedFonts.includes('README Sans'), 'Google Sans Flex did not load');
-    if (html.includes('terminal')) assert.ok(loadedFonts.includes('README Mono'), 'CaskaydiaCove did not load');
+    if (title.startsWith('Banner:')) {
+      assert.ok(loadedFonts.includes('README Display'), 'Bebas Neue did not load');
+      assert.ok(loadedFonts.includes('README Mono'), 'CaskaydiaCove did not load');
+      assert.equal(await page.locator('.wordmark h1').innerText(), 'SPIDER');
+      assert.match(await page.locator('.wordmark h1').evaluate(el => getComputedStyle(el).fontFamily), /README Display/);
+      assert.match(await page.locator('.lockup p').evaluate(el => getComputedStyle(el).fontFamily), /README Mono/);
+    } else {
+      assert.ok(loadedFonts.includes('README Sans'), 'Google Sans Flex did not load');
+      if (html.includes('terminal')) assert.ok(loadedFonts.includes('README Mono'), 'CaskaydiaCove did not load');
+    }
     const text = await page.locator('main').innerText();
     assert.doesNotMatch(text, /\b(?:AIC|credits?|budget|no-model|no model yet|gpt|claude|gemini|llama|mistral)\b|\$\d|\/(?:Users|home)\//i);
     const clipped = await page.locator('.row, .pane-body, .window, .lockup').evaluateAll(elements => elements
@@ -407,10 +421,10 @@ try {
     if (direction === values.banner) {
       assert.ok(png.length < 600_000, 'banner.png exceeds 600 KB');
       await writeFile(join(output, 'banner.png'), png);
-      sheet.push(['banner', 'spider', png]);
+      sheet.push(['banner', `SPIDER. ${values.tagline.trim()}`, png]);
     }
   }
-  for (const [name, html, w, h, alt] of captures) {
+  for (const [name, html, w, h, alt] of values['banner-only'] ? [] : captures) {
     const png = await capture(name, html, w, h, join(output, `${name}.png`));
     sheet.push([name, alt, png]);
   }

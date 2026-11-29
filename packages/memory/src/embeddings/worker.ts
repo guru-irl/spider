@@ -18,10 +18,12 @@ const watchdogSource = String.raw`
       }, 100);
 `;
 const source = String.raw`
-// Disconnect cancels async work immediately; the poll also covers a missed event
-// or a channel already disconnected before the listener was registered.
-process.on('disconnect', () => process.exit(0));
-setInterval(() => { if (!process.connected) process.exit(0); }, 100).unref();
+// After IPC closes, discard this worker without waiting for Node teardown.
+// process.exit() can block while Node shuts down its native threads.
+const cancel = () => process.kill(process.pid, 'SIGKILL');
+process.on('disconnect', cancel);
+// Also cover a missed event or a channel that already closed.
+setInterval(() => { if (!process.connected) cancel(); }, 100).unref();
 process.once('message', async workerData => {
   const { createRequire } = require('node:module');
   const { existsSync, mkdirSync } = require('node:fs');

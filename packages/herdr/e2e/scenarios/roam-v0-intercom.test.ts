@@ -1,0 +1,308 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Gurupungav Narayanan
+import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { lstat, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { expect } from 'vitest';
+import { openDb } from '@spider/db-core';
+import { listV0RelayLinks } from '@spider/intercom/broker/roam-relay-client';
+import { mark, parentTurns } from '../fixtures/child-scripts.js';
+import {
+  configureMachine, extraCore, launchFixturePi, observeV0Endpoints, observeV0Homes,
+  stageMachine, stageV0Homes, startFixtureBroker, viaRoute, type RelayEndpoint,
+} from '../fixtures/roam-relays.js';
+import { HarnessError } from '../harness/environment.js';
+import type { HcResult } from '../harness/hc.js';
+import { writeScript, type RpcDriver } from '../harness/pi.js';
+import type { OwnedProcess } from '../harness/processes.js';
+import { storyId, type ScenarioDefinition } from '../harness/scenario.js';
+import type { Suite } from '../harness/suite.js';
+import { deadline, waitFor } from '../harness/wait.js';
+
+const scope = 'private-fixture-scope';
+const secret = 'fixture-body-not-for-diagnostics-r22';
+const boxName = 'matching-helper';
+const quote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
+
+interface Message { id: string; content: { text: string } }
+interface Entry { type: string; customType?: string; details?: { message?: Message } }
+interface Call { kind: string; requestId: string; messageId?: string; targetId?: string; reply: string; correlatedDelivery: boolean; dropped: boolean }
+interface ToolResult { content: { text: string }[]; details: Record<string, unknown> }
+
+async function messages(file: string): Promise<Message[]> {
+  return (await readFile(file, 'utf8')).split('\n').slice(0, -1).filter(Boolean).map(line => JSON.parse(line) as Entry)
+    .flatMap(row => row.type === 'custom_message' && row.customType === 'intercom_message' && row.details?.message ? [row.details.message] : []);
+}
+
+function checkHc(result: HcResult): HcResult {
+  expect(result.exitCode, result.stderr).toBe(0);
+  return result;
+}
+
+function messageId(result: ToolResult): string {
+  const id = result.details.messageId;
+  if (typeof id !== 'string' || !id) throw new Error('intercom result has no message ID');
+  return id;
+}
+
+async function tool(suite: Suite, pi: RpcDriver, marker: string, args: Record<string, string>): Promise<ToolResult> {
+  await writeScript(suite.pi.scriptPath, { story: suite.story,
+    scripts: { [marker]: parentTurns({ steps: [{ tool: { id: marker, name: 'intercom', arguments: args } }] }) } });
+  expect((await pi.prompt(mark(marker))).type).toBe('agent_settled');
+  const result = (await pi.toolResult(marker, deadline(30_000))).result as ToolResult;
+  if (!result?.details || typeof result.content?.[0]?.text !== 'string') throw new Error(`missing ${marker} tool result`);
+  await suite.evidence(`R22-${marker}.json`, result);
+  return result;
+}
+
+/** Stop fixture Pi before its broker, but let the suite ledger retry any failed stop. */
+async function stopFixture(sessions: RpcDriver[], brokers: OwnedProcess[]): Promise<void> {
+  const errors: unknown[] = [];
+  for (const session of sessions.reverse()) try { await session.close(); } catch (error) { errors.push(error); }
+  for (const broker of brokers.reverse()) try { await broker.stop(); } catch (error) { errors.push(error); }
+  if (errors.length) throw new AggregateError(errors, 'could not close packed intercom fixtures');
+}
+
+async function direct(suite: Suite, logs: Set<string>): Promise<void> {
+  const cores = suite.cores!;
+  const remoteCore = await extraCore(suite, 'b', 'direct-target');
+  const [hub, first, second] = await Promise.all([
+    stageMachine(suite, cores.local, randomUUID(), 'mac.invalid', 'm0'),
+    stageMachine(suite, remoteCore, randomUUID(), 'first.invalid', 'm1'),
+    stageMachine(suite, cores.dest, randomUUID(), cores.machine, 'm2'),
+  ]);
+  const machines = [hub, first, second];
+  expect(new Set(machines.map(machine => machine.core.coreId)).size).toBe(3);
+  expect(new Set(machines.map(machine => machine.core.socket)).size).toBe(3);
+  for (const machine of machines) await configureMachine(suite, machine, machine === hub ? 'hub' : 'box', hub.machineId);
+
+  const sessionMachines = [hub, first, second, first];
+  const { ids, homes, files, cwds, placements } = await stageV0Homes(suite, 'direct', hub, machines, sessionMachines);
+  const [senderId, firstId, secondId, scopedId] = ids;
+  const route = await viaRoute(suite, remoteCore, 2);
+  const addRoute = async () => checkHc(await suite.hc(['machine', 'add', '--via', route, '--name', first.alias, '--session', remoteCore.namespace, '--json']));
+  const removeRoute = async () => {
+    const status = checkHc(await suite.hc(['server', 'status', '--json']));
+    expect(status.json).toMatchObject({ pid: cores.local.pid, core: { id: cores.local.coreId } });
+    return checkHc(await suite.hc(['machine', 'rm', first.alias, '--json']));
+  };
+  suite.ledger.update(ledger => { ledger.machines.push({ side: 'local', name: first.alias }); });
+  await addRoute();
+  const listing = async () => {
+    const result = checkHc(await suite.hc(['machine', 'ls', '--json']));
+    if (!Array.isArray((result.json as { machines?: unknown })?.machines)) throw new Error('fixture route list is malformed');
+    return (result.json as { machines: { name: string; id: string; state: string }[] }).machines;
+  };
+  const routes = await listing();
+  for (const machine of [first, second]) {
+    expect(routes).toContainEqual(expect.objectContaining({ name: machine.alias, id: machine.core.coreId }));
+    const identity = checkHc(await suite.hc(['exec', '--on', machine.alias, '--timeout', '15', '--', 'cat', '--', join(machine.root, 'roam', 'machine.json')]));
+    expect(identity.json).toEqual({ machineId: machine.machineId });
+  }
+
+  const fault = suite.ownPath(join(suite.root, 'ack'));
+  await mkdir(fault, { mode: 0o700 });
+  const faultLog = join(fault, 'agent-calls.jsonl'), control = join(fault, 'peer.json');
+  const node = suite.ownPath(join(suite.root, 'bin', 'ack-node'));
+  const program = fileURLToPath(new URL('../fixtures/roam-v0-ack.mjs', import.meta.url));
+  await writeFile(control, JSON.stringify({ cli: first.cli, root: first.root, machineId: first.machineId, targetId: firstId, agent: first.agent, directory: fault }), { mode: 0o600 });
+  await writeFile(node, `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(program)} ${quote(control)} "$@"\n`, { mode: 0o700 });
+  logs.add(faultLog);
+  const peer = (machine: typeof first) => ({ machineId: machine.machineId, alias: machine.alias, cli: machine.cli,
+    globalRoot: machine.root, agentDir: machine.agent, core: cores.wrapper, pi: suite.pi.launcher, node: machine === first ? node : process.execPath });
+  const configs = machines.map(machine => ({ version: 2, relays: [], linkTo: [],
+    sendTo: machine === hub ? [peer(first), peer(second)] : [],
+    acceptFrom: machine === hub ? [] : [{ machineId: hub.machineId, alias: hub.alias }],
+  }));
+  for (const [index, machine] of machines.entries()) {
+    await writeFile(join(machine.root, 'roam', 'intercom-v0.json'), JSON.stringify(configs[index]), { mode: 0o600 });
+  }
+  await suite.evidence('R22-routes.json', { routes, configs });
+  await suite.evidence('R22-homes.json', { homes, placements, observations: await observeV0Homes(hub, machines, ids, homes) });
+
+  const sessions: RpcDriver[] = [], brokers: OwnedProcess[] = [];
+  const send = (pi: RpcDriver, marker: string, to: string, message: string) => tool(suite, pi, marker, { action: 'send', to, message });
+  const refusedBodies: string[] = [];
+  const deliveries: { id: string; recipient: number; body: string }[] = [];
+  try {
+    for (const [index, machine] of machines.entries()) {
+      const broker = `R22-direct-broker-${index}`;
+      logs.add(join(suite.root, `${broker}.log`));
+      await startFixtureBroker(suite, machine.env, machine.agent, broker, brokers);
+    }
+    const names = ['coordinator', boxName, boxName, 'scoped-helper'];
+    const endpoints: RelayEndpoint[] = [];
+    for (const [index, machine] of sessionMachines.entries()) {
+      const label = `R22-direct-pi-${index}`;
+      logs.add(join(suite.root, 'logs', `${label}.err`));
+      const env = index === 3 ? { ...machine.env, PI_INTERCOM_SCOPE_ID: scope } : machine.env;
+      const pi = await launchFixturePi(suite, env, cwds[index], files[index], names[index], ids[index], label, sessions);
+      endpoints.push({ id: ids[index], machineId: machine.machineId, alias: machine.alias, pi, root: machine.root, agent: machine.agent, file: files[index] });
+    }
+    const live = await observeV0Endpoints(endpoints, homes, [null, null, null, scope]);
+    await suite.evidence('R22-live-endpoints.json', live);
+    expect(await listV0RelayLinks(hub.agent)).toEqual([]);
+    const sender = endpoints[0].pi;
+    const refuse = async (pi: RpcDriver, marker: string, to: string, code: string) => {
+      const body = `${marker} must not arrive`;
+      refusedBodies.push(body);
+      expect((await send(pi, marker, to, body)).details).toMatchObject({ error: true, code });
+    };
+    const accept = async (marker: string, to: string, recipient: number) => {
+      const body = `${marker} direct delivery`;
+      const result = await send(sender, marker, to, body);
+      expect(result.details).toMatchObject({ delivered: true, delivery: 'socket_delivered', path: 'direct', targetMachine: endpoints[recipient].alias });
+      deliveries.push({ id: messageId(result), recipient, body });
+    };
+
+    // Negative control: same Pi endpoints and config, but the verified sender
+    // route is absent. A relay or local fallback must not pass as direct.
+    await removeRoute();
+    try {
+      const without = await listing();
+      expect(without.some(row => row.id === remoteCore.coreId || row.name === first.alias)).toBe(false);
+      await suite.evidence('R22-missing-route.json', without);
+      await refuse(sender, 'no-direct-route', firstId, 'no-relay');
+    } finally { await addRoute(); }
+
+    await refuse(sender, 'ambiguous', boxName, 'ambiguous');
+    await refuse(sender, 'cross-scope', scopedId, 'offline');
+    await refuse(endpoints[1].pi, 'box-to-mac', senderId, 'reply-only');
+    await accept('qualified-name', `${first.alias}/${boxName}`, 1);
+    await accept('exact-id', secondId, 2);
+
+    // Only the recipient's replica is stale. The sender still routes to the
+    // registered endpoint and must not put this refusal into any local mailbox.
+    const db = openDb(join(first.root, 'spider.db'), { fileMustExist: true });
+    const epoch = homes[1].epoch;
+    const setEpoch = db.prepare('UPDATE session_homes SET epoch=? WHERE session_id=? AND epoch=?');
+    try {
+      expect(setEpoch.run(epoch + 1, firstId, epoch).changes).toBe(1);
+      try { await refuse(sender, 'stale-home', firstId, 'changed'); }
+      finally { expect(setEpoch.run(epoch, firstId, epoch + 1).changes).toBe(1); }
+    } finally { db.close(); }
+
+    await writeFile(join(fault, 'armed'), '', { flag: 'wx', mode: 0o600 });
+    const lost = await send(sender, 'lost-ack', firstId, secret);
+    expect(lost.details).toMatchObject({ error: true, delivered: false, delivery: 'unknown', outcomeKnown: false, retryable: false, path: 'direct' });
+    const lostId = messageId(lost);
+    deliveries.push({ id: lostId, recipient: 1, body: secret });
+    await accept('recovery', firstId, 1);
+
+    const attempts: Call[] = (await readFile(faultLog, 'utf8')).trim().split('\n').map(line => JSON.parse(line) as Call);
+    expect(attempts.filter(call => call.dropped)).toEqual([expect.objectContaining({
+      kind: 'deliver', targetId: firstId, messageId: lostId, reply: 'socket_delivered', correlatedDelivery: true,
+    })]);
+    expect(attempts.filter(call => call.messageId === lostId)).toHaveLength(1);
+    expect(await listV0RelayLinks(hub.agent)).toEqual([]);
+    await waitFor('all delivered IDs appear on disk', () => Promise.all(files.map(messages)),
+      rows => deliveries.every(({ id, recipient }) => rows[recipient].some(message => message.id === id)), deadline(30_000));
+  } finally {
+    await stopFixture(sessions, brokers);
+    await removeRoute();
+  }
+  for (const machine of machines) expect(existsSync(join(machine.agent, 'intercom', 'broker.sock'))).toBe(false);
+  const persisted = await Promise.all(files.map(messages));
+  expect(new Set(deliveries.map(delivery => delivery.id)).size).toBe(deliveries.length);
+  for (const [index, rows] of persisted.entries()) {
+    expect(rows.map(row => ({ id: row.id, body: row.content.text })).sort((a, b) => a.id.localeCompare(b.id)))
+      .toEqual(deliveries.filter(item => item.recipient === index).map(({ id, body }) => ({ id, body })).sort((a, b) => a.id.localeCompare(b.id)));
+    expect(rows.filter(row => refusedBodies.includes(row.content.text))).toEqual([]);
+  }
+  for (const machine of machines) expect(existsSync(join(machine.root, 'roam', 'intercom', 'queue.db'))).toBe(false);
+  await suite.evidence('R22-direct-receipts.json', { deliveries, persisted, refusedBodies });
+}
+
+async function ordinaryLocal(suite: Suite, logs: Set<string>): Promise<void> {
+  const root = suite.directories.SPIDER_GLOBAL_ROOT, agent = suite.directories.PI_CODING_AGENT_DIR;
+  const env = { ...suite.env, HC_SESSION: suite.cores!.local.namespace, HC_SOCKET: suite.cores!.local.socket };
+  const sessions: RpcDriver[] = [], brokers: OwnedProcess[] = [];
+  const body = 'ordinary offline replay';
+  expect(existsSync(join(root, 'roam', 'intercom-v0.json'))).toBe(false);
+  async function launch(label: string, cwd: string, args: string[]) {
+    logs.add(join(suite.root, 'logs', `${label}.err`));
+    const pi = await suite.launchPi({ mode: 'rpc', cwd, args, extraEnv: env, label });
+    if (pi.mode !== 'rpc') throw new Error('RPC driver required');
+    sessions.push(pi);
+    const start = await pi.waitEvent('session_start', () => true, deadline(30_000));
+    if (typeof start.sessionId !== 'string' || typeof start.sessionFile !== 'string') throw new Error('local Pi has no session identity');
+    return { pi, id: start.sessionId, file: suite.ownPath(start.sessionFile) };
+  }
+  try {
+    logs.add(join(suite.root, 'R22-local-broker.log'));
+    await startFixtureBroker(suite, env, agent, 'R22-local-broker', brokers);
+    const cwd = await suite.project('ordinary-local');
+    const sender = await launch('R22-local-sender', cwd, ['--name', 'local-sender']);
+    const target = await launch('R22-local-target', cwd, ['--name', 'local-recipient']);
+    const status = (pi: RpcDriver, marker: string) => tool(suite, pi, marker, { action: 'status' });
+    expect((await status(target.pi, 'local-target-status')).details).toMatchObject({ connected: true, sessionId: target.id });
+    expect((await status(sender.pi, 'local-sender-status')).details).toMatchObject({ connected: true, sessionId: sender.id });
+    const roster = await tool(suite, sender.pi, 'local-list', { action: 'list' });
+    expect(roster.content[0].text).toContain('local-sender');
+    expect(roster.content[0].text).toContain('local-recipient');
+    await target.pi.close();
+    let listAttempt = 0;
+    await waitFor('ordinary recipient is offline', () => tool(suite, sender.pi, `local-offline-${++listAttempt}`, { action: 'list' }),
+      result => !result.details.error && result.content[0].text.includes('No other sessions connected.'), deadline(30_000));
+    const queued = await tool(suite, sender.pi, 'local-queued', { action: 'send', to: target.id, message: body });
+    expect(queued.details).toMatchObject({ delivered: true, delivery: 'queued' });
+    const id = messageId(queued);
+    expect(await messages(target.file)).toEqual([]);
+    const reopen = async (label: string) => {
+      const receiver = await launch(label, cwd, ['--session', target.file, '--name', 'local-recipient']);
+      expect(receiver.id).toBe(target.id);
+      expect(receiver.file).toBe(target.file);
+      expect((await status(receiver.pi, `${label}-status`)).details).toMatchObject({ connected: true, sessionId: target.id });
+      return receiver.pi;
+    };
+    const reopened = await reopen('local-reopen');
+    await waitFor('ordinary queued message is written on reopen', () => messages(target.file), rows => rows.some(row => row.id === id), deadline(30_000));
+    await reopened.close();
+    const again = await reopen('local-reopen-again');
+    await again.close();
+    const persisted = await messages(target.file);
+    expect(persisted.map(row => ({ id: row.id, body: row.content.text }))).toEqual([{ id, body }]);
+    await suite.evidence('R22-local-receipt.json', { id, persisted });
+  } finally { await stopFixture(sessions, brokers); }
+  expect(existsSync(join(agent, 'intercom', 'broker.sock'))).toBe(false);
+}
+
+async function packedIntercom(suite: Suite): Promise<void> {
+  if (process.platform !== 'linux' || !suite.cores) throw new HarnessError('missing-prerequisite', 'R22 needs owned Linux cores');
+  const unrelated = suite.ownPath(join(suite.root, 'unrelated'));
+  await mkdir(unrelated, { mode: 0o700 });
+  const sentinel = join(unrelated, 'keep.txt');
+  await writeFile(sentinel, 'unrelated fixture bytes\n', { mode: 0o600 });
+  const snapshot = async () => ({ files: await readdir(unrelated), bytes: await readFile(sentinel, 'utf8'), mode: (await lstat(sentinel)).mode });
+  const before = await snapshot();
+  const terminal = checkHc(await suite.hc(['run', '--bg', '--no-notify', '--outlive-parent', '--keep', '--json', '--cwd', unrelated, '--', '/bin/sleep', '600']));
+  const address = (terminal.json as { address?: string } | null)?.address;
+  if (!address) throw new Error('unrelated fixture terminal did not start');
+  suite.ledger.update(ledger => { ledger.terminals.push({ side: 'local', address }); });
+  const terminalState = async () => checkHc(await suite.hc(['get', address, '--json'])).json;
+  expect(await terminalState()).toMatchObject({ address, state: 'live' });
+  const logs = new Set<string>([suite.cores.recordLog, suite.cores.viaLog]);
+  try {
+    await direct(suite, logs);
+    await ordinaryLocal(suite, logs);
+  } finally {
+    for (const [index, log] of [...logs].entries()) {
+      if (!existsSync(log)) continue;
+      const name = `R22-log-${index}-${log.split('/').at(-1)}`;
+      await suite.keepEvidence(log, name);
+      const containsBody = (await readFile(log, 'utf8')).includes(secret);
+      expect(containsBody, `${name} must not log the message body`).toBe(false);
+    }
+    const after = await snapshot(), state = await terminalState();
+    await suite.evidence('R22-isolation.json', { before, after, terminal: state });
+    expect(after).toEqual(before);
+    expect(state).toMatchObject({ address, state: 'live' });
+  }
+  console.log('R22: direct delivery and lost acknowledgement recorded once; ordinary offline replay recorded once; fixture isolation verified');
+}
+
+export const scenarios: readonly ScenarioDefinition[] = [
+  { id: storyId('R22'), title: 'packed direct intercom and ordinary local replay', tiers: ['headless'], run: packedIntercom },
+];

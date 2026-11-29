@@ -28,7 +28,9 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
-function session(initial = shippedTheme(), { columns = 100, rows = 10, cwd = paths.globalRoot, manager = SessionManager.inMemory(cwd), failSave = false } = {}) {
+function session(initial = shippedTheme(), {
+  columns = 100, rows = 10, cwd = paths.globalRoot, manager = SessionManager.inMemory(cwd), failSave = false, onAccent,
+}: { columns?: number; rows?: number; cwd?: string; manager?: SessionManager; failSave?: boolean; onAccent?: (ctx: ExtensionCommandContext, hex: string) => void } = {}) {
   let input: (data: string) => void = () => {};
   const noop = () => {};
   const terminal: Terminal = {
@@ -81,7 +83,7 @@ function session(initial = shippedTheme(), { columns = 100, rows = 10, cwd = pat
       if (failSave) throw new Error("Session save failed");
       manager.appendCustomEntry(type, data);
     },
-  } as Pick<ExtensionAPI, "on" | "registerCommand" | "appendEntry">);
+  } as Pick<ExtensionAPI, "on" | "registerCommand" | "appendEntry">, onAccent);
   tui.addChild({
     invalidate() {},
     render: width => [truncateToWidth(`${" ".repeat(45)}${theme.fg("accent", "Transcript stays visible")}`, width, "")],
@@ -194,6 +196,22 @@ it("reveals the current choice on a short terminal and fits a narrow overlay", a
   expect(screen.every(line => visibleWidth(line) <= 32)).toBe(true);
   s.input("\x1b");
   await done;
+});
+
+it("publishes saved accent changes and reset, never a canceled preview or failed save", async () => {
+  const published: string[] = [];
+  const onAccent = (_ctx: ExtensionCommandContext, hex: string) => { published.push(hex); };
+  const s = session(undefined, { onAccent });
+  const { done } = await s.open();
+  s.input("\x1b[B");
+  s.input("\x1b");
+  await done;
+  expect(published).toEqual([]);
+  await s.command("purple");
+  await s.command("reset");
+  const unsaved = session(undefined, { onAccent, failSave: true });
+  await unsaved.command("purple");
+  expect(published).toEqual(["#bd93f9", "#82aaff"]);
 });
 
 it("accepts named colors regardless of case, rejects unknown colors, and resets to Spider blue", async () => {

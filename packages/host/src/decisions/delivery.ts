@@ -126,8 +126,15 @@ export function installDecisionDelivery(
     const state = stateFor(ctx);
     if (!state || (!state.attempt && !settled)) return;
     if (state.attempt?.kind === "sending") {
-      try { reconcile(state); }
+      let head: AnsweredDecision | undefined;
+      try { [head] = reconcile(state); }
       catch { notifyFailure(state, "Could not read saved decision answers. Run /doctor."); return; }
+      // A live context hook can queue a steer before Pi polls for it again.
+      // Deferring that send lets the run settle and can start an extra turn.
+      if (!state.attempt && head && !settled && ctx.signal?.aborted === false) {
+        send(state, head, state.run);
+        return;
+      }
     }
     if (!state.attempt) wake();
     else if (settled && state.attempt.kind === "sending" && state.attempt.target === state.run) {

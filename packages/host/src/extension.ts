@@ -20,6 +20,7 @@ import { checkDecisionScope, DECISION_DB_UNAVAILABLE, DECISION_NO_UI, executeDec
 import { nativeDecisionCwd, registerDecisionSessions, type DecisionSessionPorts } from "./decisions/session";
 import { openDecisionStore } from "./decisions/store";
 import { installDecisionDelivery } from "./decisions/delivery";
+import { registerDecisionAnswerBand } from "./decisions/answer-band";
 import { HERDR_NOTICES, herdrErrorNotice } from '@spider/herdr/notices';
 import { HerdrError } from '@spider/herdr/client/parse';
 import { RemoteRuntimeError } from '@spider/herdr/remote/runtime';
@@ -1434,6 +1435,11 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   } catch {
     /* best-effort cutover; never break load */
   }
+
+  if (typeof pi.registerMessageRenderer === "function") registerDecisionAnswerBand(decisionApi, {
+    iconStyle,
+    inputBand: () => controlConfig("get", cwdOf(currentContext) ?? process.cwd(), "ui.inputBand") !== false,
+  });
 
   // Expand a completion card to see the full curated output.
   pi.registerMessageRenderer?.("spider.subagent_done", withClickExpansion((message, options, theme) =>

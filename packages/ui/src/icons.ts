@@ -60,6 +60,7 @@ const ICONS = {
   select: { text: "▸", nerd: "▸" },
   arrowLeft: { text: "←", nerd: "←" },
   prompt: { text: "❯", nerd: "❯" },
+  decision: { text: "⚖", nerd: "\u{F24E} " },
   pending: { text: "><", nerd: "\u{F051F} " },
   arrowRight: { text: "→", nerd: "→" },
   arrowUp: { text: "↑", nerd: "↑" },

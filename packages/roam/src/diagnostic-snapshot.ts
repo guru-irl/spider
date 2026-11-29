@@ -28,10 +28,12 @@ function register(directory: string): void {
   }
 }
 class Changed extends Error {
-  constructor(message = "Store changed while preparing a diagnostic snapshot", readonly code = "diagnostic-snapshot-changing") { super(message); }
+  readonly code: string;
+  constructor(message = "Store changed while preparing a diagnostic snapshot", code = "diagnostic-snapshot-changing") { super(message); this.code = code; }
 }
 class Unpublished extends Changed {
-  constructor(readonly fingerprint: string) { super("WAL frames beyond the published commit boundary are changing or need recovery", "diagnostic-snapshot-wal-unpublished"); }
+  readonly fingerprint: string;
+  constructor(fingerprint: string) { super("WAL frames beyond the published commit boundary are changing or need recovery", "diagnostic-snapshot-wal-unpublished"); this.fingerprint = fingerprint; }
 }
 class MissingIndex extends Changed {
   constructor() { super("WAL commit index is missing while the store is opening or closing", "diagnostic-snapshot-wal-index-missing"); }

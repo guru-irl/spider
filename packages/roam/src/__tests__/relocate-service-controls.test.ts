@@ -45,7 +45,8 @@ function fixture(role: "hub" | "box") {
   const calls: string[][] = [];
   const launchd = { plistDir: join(root, "LaunchAgents"), serviceHome: root, async launchctl(argv: readonly string[]) { calls.push([...argv]); } };
   const systemd = { unitDir: join(root, "units"), async run(argv: readonly string[]) { calls.push([...argv]); } };
-  const options = { resolveCli: () => cli, bundleUrl: pathToFileURL(release), launchd, systemd };
+  const options = { resolveCli: () => cli, bundleUrl: pathToFileURL(release), launchd, systemd,
+    inspectLegacyPairServices: async () => "legacy-upgrade-ready" as const };
   return { root, options, calls, launchd, systemd, cli, supervisor, coreUnit, hub, box, machineId,
     enabled: () => JSON.parse(readFileSync(configFile, "utf8")).enabled };
 }

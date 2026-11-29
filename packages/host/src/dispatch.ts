@@ -1,10 +1,11 @@
 // packages/host/src/dispatch.ts
 import type { Db, ProjectInfo } from "@spider/db-core";
 import type { InjectionSnapshot } from "./injection-snapshot";
+import type { DecisionAccess } from "./decisions/actions";
 
 export type SpiderAction =
   | "search" | "remember" | "recall" | "exec" | "exec_file" | "batch"
-  | "index" | "fetch" | "run" | "todo" | "skill" | "import" | "message" | "notify" | "control" | "kill" | "loop" | "schedule";
+  | "index" | "fetch" | "run" | "todo" | "skill" | "import" | "message" | "notify" | "control" | "kill" | "loop" | "schedule" | "ask" | "status";
 
 export interface SpiderArgs { action: SpiderAction; [k: string]: unknown; }
 
@@ -20,6 +21,7 @@ export interface ActionCtx {
   project: ProjectInfo;      // { projectKey, realPath, gitCommonDir?, repoKey?, dbPath, name? }
   sessionId: string;         // pi native session id, verbatim
   toolCallId?: string;       // pi's call identity, never supplied as a tool parameter
+  decisionAccess?: DecisionAccess; // Native session only, never resolved from tool scope.
   cwd: string;
   injectionCwd?: string;       // host cwd before action-context binding resolution; doctor mirrors the hook
   injectionSnapshot?: InjectionSnapshot; // captured before action context can migrate a broken DB
@@ -58,7 +60,7 @@ export type ActionHandler = (args: SpiderArgs, ctx: ActionCtx) => Promise<unknow
 
 const VALID: ReadonlySet<string> = new Set<SpiderAction>([
   "search", "remember", "recall", "exec", "exec_file", "batch",
-  "index", "fetch", "run", "todo", "skill", "import", "message", "notify", "control", "kill", "loop", "schedule",
+  "index", "fetch", "run", "todo", "skill", "import", "message", "notify", "control", "kill", "loop", "schedule", "ask", "status",
 ]);
 
 const handlers = new Map<string, { handler: ActionHandler; activationOwned: boolean }>();

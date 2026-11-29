@@ -658,6 +658,9 @@ function renderSpiderResultBody(
   }
 
   switch (action) {
+    case "ask":
+    case "status":
+      return textComponent(result, expanded);
     case "run":
       return renderRun(t, details, expanded, context?.formatRunCost);
     case "exec":
@@ -813,6 +816,8 @@ export function renderSpiderCall(args: any, theme: any, context: any): Component
     } else if (isExecAction(action) && typeof args?.on === "string") {
       // The command goes below the title; remote calls also name their destination.
       suffix = `${verb(action)} ${t.fg("toolTitle", `· on ${args.on}`)}`;
+    } else if ((action === "ask" || action === "status") && ["post", "update", "withdraw", "list", "set", "view"].includes(args?.op)) {
+      suffix = `${verb(action)} ${t.fg("toolTitle", `· ${args.op}`)}`;
     } else if (args?.sub || args?.command) {
       const subject = action === "control" && args.command === "memory" && args.sub ? `memory · ${args.sub}` : args.sub ?? args.command;
       suffix = `${verb(action)} ${t.fg("toolTitle", `· ${subject}`)}`;

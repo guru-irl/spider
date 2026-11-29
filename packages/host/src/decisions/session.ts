@@ -1,0 +1,91 @@
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { openProject, resolveProject } from "@spider/db-core";
+import { cwdOf, sessionIdOf } from "../session-context";
+import type { DecisionChange } from "./actions";
+import { openDecisionStore, type DecisionStore } from "./store";
+
+type OwnedStore = { store: DecisionStore; close(): void };
+export type DecisionSessionPorts = {
+  openStore?(cwd: string, sessionId: string): OwnedStore;
+  canPost?(): boolean;
+};
+
+export function nativeDecisionCwd(ctx: unknown): string | undefined {
+  const cwd = (ctx as Partial<ExtensionContext> | undefined)?.sessionManager?.getCwd?.();
+  return cwd || cwdOf(ctx);
+}
+
+export function hasDecisionUi(ctx: unknown): boolean {
+  const context = ctx as Partial<ExtensionContext> | undefined;
+  return context?.mode === "tui" && context.hasUI === true && typeof context.ui?.custom === "function";
+}
+
+export class DecisionSession {
+  private readonly listeners = new Set<(change: DecisionChange) => void>();
+  private closed = false;
+
+  constructor(
+    readonly sessionId: string,
+    readonly ctx: ExtensionContext,
+    private readonly ownedStore: OwnedStore,
+    private readonly ordinaryWorkAllowed: () => boolean,
+  ) {}
+
+  get store(): DecisionStore { return this.ownedStore.store; }
+  admitted(): boolean {
+    return !this.closed && process.env.PI_SUBAGENT_CHILD !== "1" && this.ordinaryWorkAllowed() && sessionIdOf(this.ctx) === this.sessionId;
+  }
+  subscribe(listener: (change: DecisionChange) => void): () => void {
+    if (this.admitted()) this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  }
+  notify(change: DecisionChange): void {
+    for (const listener of this.listeners) {
+      if (!this.admitted()) break;
+      // A broken view must not turn a committed write into a failed tool call.
+      try { listener(change); } catch { /* views can reread the committed state */ }
+    }
+  }
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.listeners.clear();
+    this.ownedStore.close();
+  }
+}
+
+function openNativeStore(cwd: string, sessionId: string): OwnedStore {
+  const project = resolveProject(cwd, { explicitCwd: true });
+  const db = openProject(project.projectKey);
+  return { store: openDecisionStore(db, sessionId), close: () => db.close() };
+}
+
+export function registerDecisionSessions(
+  pi: Pick<ExtensionAPI, "on" | "sendMessage">,
+  ordinaryWorkAllowed: () => boolean,
+  ports: DecisionSessionPorts = {},
+) {
+  let current: DecisionSession | undefined;
+  const close = () => {
+    const previous = current;
+    current = undefined;
+    previous?.close();
+  };
+  pi.on("session_start", (_event, ctx) => {
+    close();
+    if (!ordinaryWorkAllowed() || process.env.PI_SUBAGENT_CHILD === "1") return;
+    const sessionId = sessionIdOf(ctx);
+    const cwd = nativeDecisionCwd(ctx);
+    if (!sessionId || !cwd) return;
+    try {
+      const ownedStore = (ports.openStore ?? openNativeStore)(cwd, sessionId);
+      current = new DecisionSession(sessionId, ctx, ownedStore, ordinaryWorkAllowed);
+    } catch { /* Tool calls map database errors to the /doctor refusal. */ }
+  });
+  pi.on("session_shutdown", close);
+  return {
+    active: () => current?.admitted() ? current : undefined,
+    canPost: (ctx: unknown, sessionId: string) => current?.admitted() === true && current.sessionId === sessionId &&
+      hasDecisionUi(ctx) && typeof pi.sendMessage === "function" && ports.canPost?.() === true,
+  };
+}

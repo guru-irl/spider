@@ -15,7 +15,11 @@ Cadence pushes an annotated tag for the verified commit. It calls [Release](../.
 
 ## Write and review the notes
 
-Give each user-facing commit a [`Release-note:` trailer](../CONTRIBUTING.md#write-a-release-note). Write one plain sentence about what users can do or what works better. The workflow copies those sentences into Highlights. Conventional scopes group the rest of the user-facing changes. When GitHub identifies a merged pull request, the notes link to it as well as the commit.
+To write the opening and Highlights by hand, add `docs/releases/<tag>.md` before the release. Start with one opening paragraph, followed by a blank line and a list of `- ` highlight bullets. The file must be present in the released commit.
+
+Otherwise, the workflow uses [`Release-note:` trailers](../CONTRIBUTING.md#write-a-release-note) from the commit range. The first two become the opening and all appear in Highlights. If there are no trailers, the opening gives a neutral count of user-facing changes. Write each trailer as one plain sentence about what users can do or what works better.
+
+Conventional scopes group the rest of the user-facing changes. When GitHub identifies a merged pull request, the notes link to it as well as the commit. If the compact body has too many highlights to fit, it points to the full notes for the rest.
 
 Review the preview notes before the first release after a large batch. If the full notes are too large for the release page, that page shows the summary and section counts, and links to the full `release-notes.md` asset.
 

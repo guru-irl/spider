@@ -151,9 +151,8 @@ test('curated notes at the released commit win over trailers and working tree ch
   const head = git('rev-parse', 'HEAD');
   writeFileSync(path, 'Uncommitted opening.\n\n- Uncommitted highlight.\n');
   const curated = readCuratedReleaseNotes('v0.10.0', head, cwd);
-  const { full, body } = buildReleaseNotes({ tag: 'v0.10.0', repo, curated, commits: [
-    commit('feat(herdr): private subject', ['Trailer highlight.']),
-  ] }, 1_000);
+  const commits = Array.from({ length: 100 }, (_, i) => commit(`feat(herdr): private subject ${i}`, ['Trailer highlight.'], i.toString(16).padStart(40, 'a')));
+  const { full, body } = buildReleaseNotes({ tag: 'v0.10.0', repo, curated, commits }, 8_000);
   for (const markdown of [full, body]) {
     assert.match(markdown, /^# Spider v0\.10\.0\n\nA written opening\.\n\n## Highlights\n\n- First highlight\.\n- Second highlight\./);
     assert.doesNotMatch(markdown.split('## Highlights')[0], /private subject|Trailer highlight|Uncommitted/);
@@ -165,9 +164,9 @@ test('trailers supply the opening and all highlights when there is no curated fi
   const { renderNotes } = await notes();
   const markdown = renderNotes({ tag: 'v0.10.0', repo, commits: [
     commit('feat(herdr): secret first subject', ['First trailer.', 'Second trailer.']),
-    commit('fix: secret second subject', ['Third trailer.'], second),
+    commit('fix: secret second subject', ['Third trailer.', 'First trailer.'], second),
   ] });
-  assert.match(markdown, /^# Spider v0\.10\.0\n\nFirst trailer\. Second trailer\.\n\n## Highlights\n\n- First trailer\.\n- Second trailer\.\n- Third trailer\./);
+  assert.match(markdown, /^# Spider v0\.10\.0\n\nFirst trailer\. Second trailer\.\n\n## Highlights\n\n- First trailer\.\n- Second trailer\.\n- Third trailer\.\n- First trailer\./);
   assert.doesNotMatch(markdown.split('## Highlights')[0], /secret/);
 });
 
@@ -205,6 +204,15 @@ test('compact notes remain bounded when there are many long highlights', async (
   assert.match(body, /More highlights.*full release notes/i);
   assert.match(body, /## Changes\n/);
   assert.match(body, /## Install or update\n/);
+});
+
+test('compact notes remain well below the default release body limit', async () => {
+  const { buildReleaseNotes } = await notes();
+  const commits = Array.from({ length: 250 }, (_, i) => commit(`fix: private subject ${i}`, [`Highlight ${i} ${'é'.repeat(150)}.`], i.toString(16).padStart(40, 'a')));
+  const { full, body } = buildReleaseNotes({ tag: 'v0.10.0', repo, commits });
+  assert.ok(Buffer.byteLength(full) > 60_000);
+  assert.ok(Buffer.byteLength(body) <= 12_000);
+  assert.match(body, /More highlights.*full release notes/i);
 });
 
 test('stamp changes the root package and lock identity without altering dependency versions', async (t) => {

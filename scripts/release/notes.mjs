@@ -54,33 +54,48 @@ function noteData(commits) {
     if (!commit.userFacing) continue;
     const area = commit.type === 'perf' ? 'Performance' : scopes.get(commit.scope) ?? 'Fixes';
     const text = sentence(commit.detail, true) || 'See the commit for details.';
-    groups.get(area).push({ ...commit, text, summary: sentence(commit.trailers[0] ?? commit.detail, !commit.trailers.length) || text });
+    groups.get(area).push({ ...commit, text });
   }
-  return { groups, highlights: [...new Set(highlights)], maintenanceCount };
+  return { groups, highlights, maintenanceCount };
 }
 
-function paragraph(groups, highlights) {
-  const all = [...groups.values()].flat();
-  const breaking = all.filter(commit => commit.breaking);
-  const featureGroups = [...groups.values()]
-    .map(changes => changes.filter(commit => commit.type === 'feat'))
-    .filter(changes => changes.length)
-    .sort((a, b) => b.length - a.length);
-  const examples = featureGroups.map(changes => changes[0].summary);
-  const highlightsOrFeatures = [...new Set([...highlights, ...breaking.map(commit => commit.summary), ...examples, ...all.map(commit => commit.summary)])];
-  const first = highlightsOrFeatures[0] ?? 'This release has no user-facing changes.';
-  const second = highlightsOrFeatures[1] ?? (all.length ? 'See the change below for the commit and any linked pull request.' : 'See the install instructions below.');
-  return `${first} ${second}`;
+export function readCuratedReleaseNotes(tag, head, cwd) {
+  tagVersion(tag);
+  const path = `docs/releases/${tag}.md`;
+  if (!git(['ls-tree', head, '--', path], cwd)) return undefined;
+  const text = git(['show', `${head}:${path}`], cwd).trim();
+  const parts = text.split(/\r?\n\s*\r?\n/);
+  const opening = parts[0]?.split(/\r?\n/).join(' ').trim();
+  const bullets = parts.slice(1).join('\n').split(/\r?\n/).filter(line => line.trim());
+  if (!opening || opening.startsWith('#') || !bullets.length || bullets.some(line => !/^-\s+\S/.test(line))) {
+    throw new Error(`${path} must contain an opening paragraph followed by highlight bullets`);
+  }
+  return { opening, highlights: bullets.map(line => line.replace(/^-\s+/, '')) };
 }
 
-function render({ tag, repo, commits, prs = new Map(), roamingGuide = false }, compact = false) {
+function paragraph(groups, highlights, curated) {
+  if (curated) return curated.opening;
+  if (highlights.length) return highlights.slice(0, 2).join(' ');
+  const areas = [...groups].filter(([, changes]) => changes.length).map(([area]) => area);
+  const count = [...groups.values()].reduce((total, changes) => total + changes.length, 0);
+  if (!count) return 'This release has no user-facing changes.';
+  const names = areas.length === 1 ? areas[0] : `${areas.slice(0, -1).join(', ')} and ${areas.at(-1)}`;
+  return `This release has ${count} user-facing ${count === 1 ? 'change' : 'changes'} in ${names}.`;
+}
+
+function render({ tag, repo, commits, prs = new Map(), roamingGuide = false, curated }, compact = false, highlightLimit = Infinity) {
   const root = `https://github.com/${repo}`;
   const release = `${root}/releases/download/${tag}`;
   const source = `npm:@guru-irl/spider@${root}/releases/latest/download/${ASSET}`;
-  const { groups, highlights, maintenanceCount } = noteData(commits);
-  const lines = [`# Spider ${tag}`, '', paragraph(groups, highlights), ''];
-  if (highlights.length) {
-    lines.push('## Highlights', '', ...(compact ? highlights.slice(0, 5) : highlights).map(text => `- ${text}`), '');
+  const data = noteData(commits);
+  const { groups, maintenanceCount } = data;
+  const highlights = curated?.highlights ?? data.highlights;
+  const lines = [`# Spider ${tag}`, '', paragraph(groups, highlights, curated), ''];
+  if (highlights.length || compact) {
+    lines.push('## Highlights', '', ...highlights.slice(0, highlightLimit).map(text => `- ${text}`));
+    if (highlights.length > highlightLimit) lines.push('- More highlights are in the full release notes.');
+    if (!highlights.length) lines.push('- No highlights provided.');
+    lines.push('');
   }
   if (compact) lines.push('## Changes', '');
   for (const [area, changes] of groups) {
@@ -99,7 +114,7 @@ function render({ tag, repo, commits, prs = new Map(), roamingGuide = false }, c
     lines.push('');
   }
   if (compact) lines.push('', `[Download the full release notes](${release}/${NOTES_ASSET}).`, '');
-  if (maintenanceCount) lines.push(`Maintenance: ${maintenanceCount} ${maintenanceCount === 1 ? 'commit' : 'commits'}.`, '');
+  if (!compact && maintenanceCount) lines.push(`Maintenance: ${maintenanceCount} ${maintenanceCount === 1 ? 'commit' : 'commits'}.`, '');
   lines.push('## Install or update', '', 'Quit Pi before installing or updating Spider.', '',
     'On Linux x64, prefix the install and update commands with `ONNXRUNTIME_NODE_INSTALL_CUDA=skip` to skip the CUDA download.', '',
     'To install the latest release:', '',
@@ -115,7 +130,24 @@ export const renderNotes = options => render(options);
 
 export function buildReleaseNotes(options, bodyLimit = 60_000) {
   const full = renderNotes(options);
-  return { full, body: Buffer.byteLength(full) <= bodyLimit ? full : render(options, true) };
+  if (Buffer.byteLength(full) <= bodyLimit) return { full, body: full };
+  const highlights = options.curated?.highlights ?? noteData(options.commits).highlights;
+  const compactLimit = Math.min(bodyLimit, 12_000);
+  let body = render(options, true, highlights.length);
+  if (Buffer.byteLength(body) <= compactLimit) return { full, body };
+  body = render(options, true, 0);
+  if (Buffer.byteLength(body) > compactLimit) throw new Error('Release summary exceeds the body size limit');
+  let low = 0;
+  let high = highlights.length - 1;
+  while (low < high) {
+    const count = Math.ceil((low + high) / 2);
+    const candidate = render(options, true, count);
+    if (Buffer.byteLength(candidate) <= compactLimit) {
+      low = count;
+      body = candidate;
+    } else high = count - 1;
+  }
+  return { full, body };
 }
 
 export function mergedPullNumbers(objects, shas) {
@@ -154,7 +186,8 @@ function run() {
   const base = previousTag(head, tag);
   const commits = readHistory(base, head);
   const prs = associatedPullRequests(repo, commits);
-  const { full, body } = buildReleaseNotes({ tag, repo, commits, prs, roamingGuide: addsRoamingGuide(base, head) });
+  const curated = readCuratedReleaseNotes(tag, head);
+  const { full, body } = buildReleaseNotes({ tag, repo, commits, prs, curated, roamingGuide: addsRoamingGuide(base, head) });
   writeFileSync(fullPath, full);
   if (bodyPath) writeFileSync(bodyPath, body);
   console.log(`Release notes: ${commits.length} commits since ${base ?? 'the start of the repository'}, ${prs.size} linked to merged PRs.`);

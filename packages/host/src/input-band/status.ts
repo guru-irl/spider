@@ -10,7 +10,7 @@ const PATCH = Symbol.for("spider.status.moon");
 type Options = { theme: () => Theme; iconStyle: () => IconStyle; details?: () => Details };
 type Slot = { options?: Options };
 type Indicator = {
-  kind?: unknown; message?: unknown; render?: (width: number) => string[]; getRenderedIndicator?: () => string;
+  kind?: unknown; message?: unknown; render?: Component["render"]; getRenderedIndicator?: () => string;
   setIndicator?: (options: { frames: string[]; intervalMs: number }) => void;
 };
 type Mode = { showStatusIndicator: (indicator: Indicator) => void; statusContainer?: { children?: unknown[] }; [PATCH]?: Slot };

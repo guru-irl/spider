@@ -23,7 +23,7 @@ const host = { AssistantMessageComponent, BranchSummaryMessageComponent, Compact
   CustomEditor, CustomMessageComponent, InteractiveMode, SkillInvocationMessageComponent, ToolExecutionComponent, UserMessageComponent,
   Box, Markdown, Spacer, Text };
 const width = 90;
-const plain = (rows: string[]) => rows.map(row => stripTerminalSequences(row).trimEnd());
+const plain = (rows: readonly string[]) => rows.map(row => stripTerminalSequences(row).trimEnd());
 const report = { status: "completed", memoryStaged: 1, skillsQueued: 0, skillsStaged: 0, todosAdded: 4,
   errors: [], startedAt: 0, finishedAt: 1, modelCalls: 1, reason: "idle" };
 const response = { role: "assistant" as const, content: [{ type: "text" as const, text: "Assistant reply" }],
@@ -101,18 +101,20 @@ it.each(pairs)("joins %s to %s using only the upper bottom edge", (first, second
   f.add(second);
   const painted = f.chat.render(width);
   const rows = plain(painted);
-  const bottom = rows.findIndex(row => /^▝▀+$/u.test(row));
+  const cap = first === "user" ? "▝" : "▘";
+  const bar = second === "user" ? "▐" : "▌";
+  const bottom = rows.indexOf(cap + "▀".repeat(width - 1));
   expect(bottom).toBeGreaterThanOrEqual(0);
-  expect(rows[bottom + 1]).toMatch(/^▐ /u);
+  expect(rows[bottom + 1]).toMatch(new RegExp(`^${bar} `, "u"));
   const g = frame(); g.add(second);
   const secondAlone = g.chat.render(width);
   const coloredGlyph = (row: string, glyph: string) => row.match(new RegExp(`\\x1b\\[38;[\\d;]+m${glyph}\\x1b\\[39m`, "u"))?.[0];
-  const firstEdge = firstAlone.find(row => plain([row])[0]!.startsWith("▝"))!;
-  const secondBody = secondAlone.find(row => plain([row])[0]!.startsWith("▐"))!;
-  expect(coloredGlyph(firstEdge, "▝")).toBeDefined();
-  expect(coloredGlyph(secondBody, "▐")).toBeDefined();
-  expect(coloredGlyph(painted[bottom]!, "▝")).toBe(coloredGlyph(firstEdge, "▝"));
-  expect(coloredGlyph(painted[bottom + 1]!, "▐")).toBe(coloredGlyph(secondBody, "▐"));
+  const firstEdge = firstAlone.find(row => plain([row])[0]!.startsWith(cap))!;
+  const secondBody = secondAlone.find(row => plain([row])[0]!.startsWith(bar))!;
+  expect(coloredGlyph(firstEdge, cap)).toBeDefined();
+  expect(coloredGlyph(secondBody, bar)).toBeDefined();
+  expect(coloredGlyph(painted[bottom]!, cap)).toBe(coloredGlyph(firstEdge, cap));
+  expect(coloredGlyph(painted[bottom + 1]!, bar)).toBe(coloredGlyph(secondBody, bar));
 });
 
 it.each([["user", "assistant"], ["assistant", "user"]] as const)("uses the half edge between %s and %s", (first, second) => {
@@ -142,7 +144,7 @@ it("preserves sent-message OSC markers and mouse hits when its top edge is joine
   const painted = f.chat.render(width);
   const rows = plain(painted);
   const y = rows.findIndex(row => row.includes("User reply"));
-  expect(rows[y - 1]).toBe(`▝${"▀".repeat(width - 1)}`);
+  expect(rows[y - 1]).toBe(`▘${"▀".repeat(width - 1)}`);
   expect(painted[y]).toContain("\x1b]133;A\x07");
   expect(painted[y + 1]).toContain("\x1b]133;B\x07\x1b]133;C\x07");
   const click = (x: number): TuiMouseEvent => ({ type: "click", button: "left", x, y, width,
@@ -172,8 +174,8 @@ it("aligns the compaction icon, title and body with the tool card in both icon m
     const before = rows.find(row => row.includes("before"))!;
     const command = rows.find(row => row.includes("list project files"))!;
     const column = (row: string, text: string) => visibleWidth(row.slice(0, row.indexOf(text)));
-    expect(compaction.startsWith("▐ ")).toBe(true);
-    expect(tool.startsWith("▐ ")).toBe(true);
+    expect(compaction.startsWith("▌ ")).toBe(true);
+    expect(tool.startsWith("▌ ")).toBe(true);
     expect(visibleWidth(compaction.slice(0, 2))).toBe(2);
     expect(column(compaction, "compaction")).toBe(column(tool, "exec"));
     expect(column(before, "before")).toBe(column(command, "list project files"));
@@ -183,7 +185,7 @@ it("aligns the compaction icon, title and body with the tool card in both icon m
 it("puts the organism status and counts on the same row, with the review below", () => {
   const f = frame("text"); f.add("organism");
   const rows = plain(f.chat.render(width));
-  expect(rows).toContain("▐ ✓ completed · 1 memories · 0 skills queued · 4 todos");
+  expect(rows).toContain("▌ ✓ completed · 1 memories · 0 skills queued · 4 todos");
   expect(rows[rows.findIndex(row => row.includes("completed")) + 1]).toContain("Review:");
 });
 
@@ -194,8 +196,8 @@ it.each([...cards, "tool"] as const)("uses the half edge as the gap between text
   const second = rows.findLastIndex(row => row.includes("Assistant reply"));
   expect(first).toBeGreaterThanOrEqual(0);
   expect(second).toBeGreaterThan(first);
-  expect(rows[first + 1]).toBe(`▗${"▄".repeat(width - 1)}`);
-  expect(rows[second - 1]).toBe(`▝${"▀".repeat(width - 1)}`);
+  expect(rows[first + 1]).toBe(`▖${"▄".repeat(width - 1)}`);
+  expect(rows[second - 1]).toBe(`▘${"▀".repeat(width - 1)}`);
 });
 
 it.each([...cards, "tool"] as const)("uses the half edge as the gap from %s to thinking", kind => {
@@ -203,7 +205,7 @@ it.each([...cards, "tool"] as const)("uses the half edge as the gap from %s to t
   const rows = plain(f.chat.render(width));
   const thinking = rows.findIndex(row => row.includes("Consider the result"));
   expect(thinking).toBeGreaterThan(0);
-  expect(rows[thinking - 1]).toBe(`▝${"▀".repeat(width - 1)}`);
+  expect(rows[thinking - 1]).toBe(`▘${"▀".repeat(width - 1)}`);
 });
 
 it.each(["branch", "skill"] as const)("uses half edges around the %s summary and joins adjacent cards", kind => {
@@ -211,13 +213,13 @@ it.each(["branch", "skill"] as const)("uses half edges around the %s summary and
   const rows = plain(f.chat.render(width));
   const reply = rows.findIndex(row => row.includes("Assistant reply"));
   const thinking = rows.findIndex(row => row.includes("Consider the result"));
-  expect(rows[reply + 1]).toBe(`▗${"▄".repeat(width - 1)}`);
-  expect(rows[thinking - 1]).toBe(`▝${"▀".repeat(width - 1)}`);
+  expect(rows[reply + 1]).toBe(`▖${"▄".repeat(width - 1)}`);
+  expect(rows[thinking - 1]).toBe(`▘${"▀".repeat(width - 1)}`);
   for (const order of [["organism", kind], [kind, "organism"]] as const) {
     const g = frame(); for (const item of order) g.add(item);
     const joined = plain(g.chat.render(width));
-    const bottom = joined.findIndex(row => row.startsWith("▝"));
-    expect(joined[bottom + 1]).toMatch(/^▐ /u);
+    const bottom = joined.findIndex(row => row.startsWith("▘"));
+    expect(joined[bottom + 1]).toMatch(/^▌ /u);
   }
 });
 
@@ -225,7 +227,7 @@ it("keeps the thinking click target after removing its leading spacer", () => {
   const f = frame(); f.add("tool"); f.add("thinking");
   const rows = plain(f.chat.render(width));
   const y = rows.findIndex(row => row.includes("Consider the result"));
-  expect(rows[y - 1]).toBe(`▝${"▀".repeat(width - 1)}`);
+  expect(rows[y - 1]).toBe(`▘${"▀".repeat(width - 1)}`);
   expect(f.chat.handleMouse({ type: "click", button: "left", x: 2, y, width, height: rows.length,
     screenX: 2, screenY: y, shift: false, alt: false, ctrl: false })).toMatchObject({ handled: true });
   expect(plain(f.chat.render(width)).join("\n")).not.toContain("Consider the result");
@@ -238,8 +240,8 @@ it("keeps the assistant OSC zone and the compaction open target across the short
   const reply = rows.findIndex(row => row.includes("Assistant reply"));
   expect(painted[reply]).toContain("\x1b]133;A\x07");
   expect(painted[reply]).toContain("\x1b]133;B\x07\x1b]133;C\x07");
-  expect(rows[reply - 1]).toBe(`▝${"▀".repeat(width - 1)}`);
-  expect(rows[reply + 1]).toBe(`▗${"▄".repeat(width - 1)}`);
+  expect(rows[reply - 1]).toBe(`▘${"▀".repeat(width - 1)}`);
+  expect(rows[reply + 1]).toBe(`▖${"▄".repeat(width - 1)}`);
   const y = rows.findLastIndex(row => row.includes("compaction"));
   const x = visibleWidth(rows[y]!.slice(0, rows[y]!.indexOf("open ↗")));
   expect(f.chat.handleMouse({ type: "click", button: "left", x, y, width, height: rows.length,
@@ -260,7 +262,7 @@ it("joins foreign boxed and unboxed custom renderers to a card", () => {
     });
     f.chat.addChild(custom);
     const rows = plain(f.chat.render(width));
-    const bottom = rows.findIndex(row => /^▝▀+$/u.test(row));
+    const bottom = rows.findIndex(row => /^▘▀+$/u.test(row));
     expect(rows[bottom + 1]).toBe(boxed ? " Foreign notice" : "Unboxed notice");
   }
 });
@@ -269,8 +271,8 @@ it("does not remove intentional consecutive spacers between cards", () => {
   const f = frame(); f.add("organism");
   f.chat.addChild(new Spacer(1)); f.chat.addChild(new Spacer(1)); f.add("intercom");
   const rows = plain(f.chat.render(width));
-  const bottom = rows.findIndex(row => /^▝▀+$/u.test(row));
-  expect(rows.slice(bottom + 1, bottom + 5)).toEqual(["", "", "", `▗${"▄".repeat(width - 1)}`]);
+  const bottom = rows.findIndex(row => /^▘▀+$/u.test(row));
+  expect(rows.slice(bottom + 1, bottom + 5)).toEqual(["", "", "", `▖${"▄".repeat(width - 1)}`]);
 });
 
 it("joins cards across an invisible assistant turn", () => {
@@ -278,8 +280,8 @@ it("joins cards across an invisible assistant turn", () => {
   const invisible = new AssistantMessageComponent({ ...response, content: [{ type: "toolCall", id: "next", name: "tool", arguments: {} }], stopReason: "toolUse" }, false, undefined, "", 0);
   invisible.addChild(new Spacer(2)); f.chat.addChild(invisible); f.add("intercom");
   const rows = plain(f.chat.render(width));
-  const bottom = rows.findIndex(row => /^▝▀+$/u.test(row));
-  expect(rows[bottom + 1]).toMatch(/^▐ /u);
+  const bottom = rows.findIndex(row => /^▘▀+$/u.test(row));
+  expect(rows[bottom + 1]).toMatch(/^▌ /u);
 });
 
 it("keeps the compaction open action and Pi's expansion working after a join", () => {

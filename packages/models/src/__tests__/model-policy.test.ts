@@ -207,7 +207,8 @@ describe("real pi built-in provider fallbacks", () => {
   it.each(providerCases)("resolves shipped roles from the %s-only catalog", (provider, worker, basic, reviewer) => {
     const models = builtinCatalog(provider);
     const defaults = resolveRoleDefaults(models);
-    const wanted = { worker, planner: worker, researcher: worker, oracle: reviewer, reviewer, scout: basic, digest: basic, self_name: basic, upstream_watch: basic };
+    const reviewModel = provider === "openai" && models.some(m => m.id === "gpt-6.2-astra") ? "gpt-6.2-astra" : reviewer;
+    const wanted = { worker, planner: worker, researcher: worker, oracle: reviewModel, reviewer: reviewModel, scout: basic, digest: basic, self_name: basic, upstream_watch: basic };
     for (const [role, modelId] of Object.entries(wanted)) {
       const thinking = role === "oracle" ? "medium" : ["scout", "digest", "self_name", "upstream_watch"].includes(role) ? "low" : "high";
       expect(defaults[role]).toBe(`${provider}/${modelId}:${thinking}`);
@@ -231,7 +232,7 @@ describe("real pi built-in provider fallbacks", () => {
   });
 
   it("falls back from Astra to Sol for OpenAI-only review", () => {
-    const models = builtinCatalog("openai").filter(m => m.id !== "gpt-6-astra");
+    const models = builtinCatalog("openai").filter(m => !/^gpt-\d[\d.]*-astra(?:$|[-:])/.test(normalizeModelId(m.id)));
     expect(pick(models, { role: "reviewer" }).entry.id).toBe("gpt-6.1-sol");
   });
 });

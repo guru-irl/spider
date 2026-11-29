@@ -349,7 +349,9 @@ export function createPiRunView(options: PiRunViewOptions): PiRunView {
       subscription: false, totals: snapshot, counter: { availability: 'disabled', snapshot: null }, statuses: new Map(),
       calibration: factor == null ? undefined : { ...calibrationFallback(), status: 'calibrated', factor },
       inPane: true, iconStyle: runInfo?.iconStyle ?? 'text',
-      subagent: { contextTokens, creditsKnown: !partialHistory && snapshot.unpricedEntries === 0 },
+      // Before any model is known nothing is priced, so the footer drops AIC
+      // rather than claiming 0.0.
+      subagent: { contextTokens, creditsKnown: model !== null && !partialHistory && snapshot.unpricedEntries === 0 },
     };
   };
   const usageFooter = createUsageFooter(footerInput, theme, footerData, () => ui.requestRender());

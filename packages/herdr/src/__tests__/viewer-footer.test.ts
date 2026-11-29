@@ -225,6 +225,13 @@ test('recorded fallback events do not claim a complete run credit total', () => 
   expect(footer).not.toContain('AIC');
 });
 
+test('a viewer waiting for its run shows no AIC before any model is known', () => {
+  const view = make();
+  const footer = view.footerLines(120).map(stripTerminalSequences).join('\n');
+  expect(footer).toContain('no model yet');
+  expect(footer).not.toContain('AIC');
+});
+
 test('a newly opened idle RPC child starts with the idle moon', () => {
   vi.useFakeTimers(); vi.setSystemTime(0);
   try {

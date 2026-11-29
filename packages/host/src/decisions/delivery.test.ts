@@ -308,6 +308,51 @@ describe("decision delivery", () => {
     }
   });
 
+  it("does not send a pending answer in an RPC activation with dialog UI", async () => {
+    const manager = persisted();
+    const db = openDb();
+    try {
+      const store = openDecisionStore(db, manager.getSessionId());
+      store.post(fields);
+      store.answer(draft("D1"));
+    } finally { db.close(); }
+    const rpc = controlled(manager, "rpc");
+    rpc.emit("session_start", "startup");
+    await nextTick();
+    expect(rpc.sent).toEqual([]);
+    expect(rpc.active().store.pendingAnswers().map(answer => answer.id)).toEqual(["D1"]);
+  });
+
+  it("does not send a later answer after a throw until the failed head can be replayed", async () => {
+    const manager = persisted();
+    const failed = controlled(manager, "tui", false, true);
+    failed.emit("session_start", "startup");
+    failed.active().store.post(fields);
+    failed.active().store.post(fields);
+    failed.active().submit(draft("D1"));
+    await nextTick();
+    failed.active().submit(draft("D2"));
+    failed.emit("context");
+    failed.emit("agent_settled");
+    await nextTick();
+    expect(failed.sent.map(message => message.details.id)).toEqual(["D1"]);
+    expect(failed.active().store.pendingAnswers().map(answer => answer.id)).toEqual(["D1", "D2"]);
+    expect(failed.notices).toHaveLength(1);
+    failed.emit("session_shutdown", "resume");
+
+    const recovered = controlled(fromDisk(manager));
+    recovered.emit("session_start", "resume");
+    await nextTick();
+    expect(recovered.sent.map(message => message.details.id)).toEqual(["D1"]);
+    recovered.emit("context");
+    await nextTick();
+    recovered.emit("agent_settled");
+    await nextTick();
+    expect(recovered.sent.map(message => message.details.id)).toEqual(["D1", "D2"]);
+    expect(receipts(fromDisk(manager)).map(receipt => receipt.id)).toEqual(["D1", "D2"]);
+    expect(recovered.active().store.pendingAnswers()).toEqual([]);
+  });
+
   it("replays the head once in order and ignores inherited receipts", async () => {
     const manager = persisted();
     const headless = controlled(manager, "print");

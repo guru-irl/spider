@@ -9,7 +9,7 @@ import type { LegacyUpgradeInventory } from "./legacy-upgrade";
 import { isMachineId } from "./machine-id";
 import { readLocalIdentity } from "./runtime";
 
-export const LEGACY_JOURNAL_MAX_BYTES = 64 * 1024 * 1024;
+const LEGACY_JOURNAL_MAX_BYTES = 64 * 1024 * 1024;
 
 const stamp = (stat: BigIntStats): string =>
   [stat.dev, stat.ino, stat.mode, stat.uid, stat.nlink, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
@@ -207,8 +207,8 @@ class MarkerObservation {
           opened.snapshot = openDiagnosticSnapshot(file);
           if (!opened.snapshot) throw new Error("Journal disappeared");
           for (let index = 0; index < suffixes.length; index++) {
-            const after = this.stat(file + suffixes[index], `journal${suffixes[index]}/after`);
-            if ((before[index] === null) !== (after === null) || before[index] && after && stamp(before[index]) !== stamp(after))
+            const previous = before[index], after = this.stat(file + suffixes[index], `journal${suffixes[index]}/after`);
+            if ((previous === null) !== (after === null) || previous && after && stamp(previous) !== stamp(after))
               throw new EvidenceChanged();
           }
         });

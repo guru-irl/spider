@@ -51,7 +51,7 @@ Build and test jobs use Node `26.4.0`. On a pull request, `pr.yml` runs
 `select tests` once beside `compile`. After selection, five test runners receive
 its manifest as a job output. Each runner validates the manifest and runs its
 assigned group with three fork workers. The required `typecheck · test · build`
-check requires successful selection, compile, and all five groups.
+check requires successful selection, compile, all five groups, and R19 when selected.
 
 The workflow tests the PR merge commit and uses its first parent as the
 base for `select.mjs`, `run.mjs`, and `manifest.mjs`. Before main has the
@@ -91,7 +91,8 @@ an active or queued run. Merging does not require a manual full run.
 The non-required `selection audit` compares main failures with the merged PR's
 selection. On a miss, the audit fails and writes the changed files, failed
 tests, and their records to the job summary and log. Chrome, acceptance, and
-stories are not part of PR selection.
+stories are not part of PR test selection. R19 runs on PRs that change paths in
+`packages/herdr/e2e/controls/roam-story-gate.json`.
 
 To run full CI on a branch or commit explicitly, dispatch it:
 

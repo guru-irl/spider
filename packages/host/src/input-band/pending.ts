@@ -4,7 +4,8 @@ import { BAND_GLYPHS, foregroundFromBackground, icon, reopenBackground, type Ico
 import type { InputBandHost } from "./index.js";
 
 const LEGACY_PATCH = Symbol.for("spider.pending.bands");
-const PATCH = Symbol.for("spider.pending.bands.v2");
+const PREVIOUS_PATCH = Symbol.for("spider.pending.bands.v2");
+const PATCH = Symbol.for("spider.pending.bands.v3");
 type Options = { theme: () => Theme; iconStyle: () => IconStyle };
 type Slot = { options?: Options };
 type PendingMode = {
@@ -14,6 +15,7 @@ type PendingMode = {
   pendingMessagesContainer: { children: Component[] };
   pendingBashComponents: Component[];
   [PATCH]?: Slot;
+  [PREVIOUS_PATCH]?: Slot;
   [LEGACY_PATCH]?: Slot;
 };
 
@@ -24,15 +26,15 @@ export function installPendingBands(host: InputBandHost, theme: () => Theme, ico
   if (!prototype || typeof prototype.updatePendingMessagesDisplay !== "function" || !host.Spacer || !host.TruncatedText) return () => {};
   if (!Object.hasOwn(prototype, PATCH)) {
     const update = prototype.updatePendingMessagesDisplay;
-    const legacy = prototype[LEGACY_PATCH];
+    const olderSlots = [prototype[PREVIOUS_PATCH], prototype[LEGACY_PATCH]].filter((old): old is Slot => !!old);
     const slot: Slot = {};
     Object.defineProperty(prototype, PATCH, { value: slot });
     prototype.updatePendingMessagesDisplay = function (this: PendingMode) {
-      // The old decorator can outlive a reload. Bypass it so the shape guard
-      // sees Pi's original rows, and restore its slot even if Pi throws.
-      const previous = legacy?.options;
-      if (legacy) legacy.options = undefined;
-      try { update.call(this); } finally { if (legacy) legacy.options = previous; }
+      // Older decorators can outlive a reload. Bypass them so the shape guard
+      // sees Pi's original rows, and restore their slots even if Pi throws.
+      const previous = olderSlots.map(old => old.options);
+      for (const old of olderSlots) old.options = undefined;
+      try { update.call(this); } finally { olderSlots.forEach((old, i) => { old.options = previous[i]; }); }
       if (!slot.options || typeof this.getAllQueuedMessages !== "function" || typeof this.handleDequeue !== "function") return;
       const container = this.pendingMessagesContainer;
       const bash = this.pendingBashComponents;
@@ -55,38 +57,51 @@ export function installPendingBands(host: InputBandHost, theme: () => Theme, ico
         return !(child instanceof host.TruncatedText!) || row.paddingX !== 1 || row.paddingY !== 0 ||
           typeof row.text !== "string" || stripTerminalSequences(row.text) !== stripTerminalSequences(messages[i].label + messages[i].text);
       })) return;
+      const decoration = (width: number) => {
+        const opts = slot.options;
+        const current = opts?.theme();
+        const bg = current?.getBgAnsi("userMessageBg");
+        const ink = bg && foregroundFromBackground(bg);
+        const caret = opts && icon(opts.iconStyle(), "pending");
+        return current && bg && ink && caret && width >= visibleWidth(caret) + 4 ? { current, bg, ink, caret } : undefined;
+      };
+      // Width and theme can change after the queue is built. Keep Pi's spacer
+      // and hint available so all rows fall back together at render time.
+      for (const index of [start, children.length - 1]) {
+        const original = children[index];
+        children[index] = {
+          invalidate: () => original.invalidate?.(),
+          render: width => decoration(width) ? [] : original.render(width),
+        };
+      }
       originals.forEach((original, i) => {
         const message = messages[i].text;
         children[start + 1 + i] = {
           invalidate: () => original.invalidate?.(),
           handleMouse: event => {
-            if (!slot.options || event.button !== "left" || event.shift || event.alt || event.ctrl) return undefined;
+            if (!decoration(event.width) || event.button !== "left" || event.shift || event.alt || event.ctrl) return undefined;
             if (event.type === "press") return { handled: true };
             if (event.type !== "click") return undefined;
             this.handleDequeue();
             return { handled: true };
           },
           render(width) {
-            const opts = slot.options;
-            const current = opts?.theme();
-            const bg = current?.getBgAnsi("userMessageBg");
-            const ink = bg && foregroundFromBackground(bg);
-            const caret = opts && icon(opts.iconStyle(), "pending");
-            if (!current || !bg || !ink || !caret || width < visibleWidth(caret) + 4) {
-              return original.render(width).map(row => truncateToWidth(row, width, ""));
-            }
+            const style = decoration(width);
+            if (!style) return original.render(width);
+            const { current, bg, ink, caret } = style;
             const space = width - 3 - visibleWidth(caret);
             const content = truncateToWidth(message.split("\n", 1)[0], space);
             const pad = " ".repeat(Math.max(0, space - visibleWidth(content)));
             const bar = (glyph: string) => current.fg("dim", glyph);
-            return [bar(BAND_GLYPHS.barTop) + ink + BAND_GLYPHS.top.repeat(width - 1) + "\x1b[39m",
+            return [
+              ...(i === 0 ? [bar(BAND_GLYPHS.barTop) + ink + BAND_GLYPHS.top.repeat(width - 1) + "\x1b[39m"] : []),
               bar(BAND_GLYPHS.bar) + bg + " " + current.fg("dim", caret) + " " +
                 current.fg("dim", reopenBackground(content, bg)) + pad + "\x1b[49m",
-              bar(BAND_GLYPHS.barBottom) + ink + BAND_GLYPHS.bottom.repeat(width - 1) + "\x1b[39m"];
+              ...(i < messages.length - 1 ? [bar(BAND_GLYPHS.barBottom) + ink + BAND_GLYPHS.bottom.repeat(width - 1) + "\x1b[39m"] : []),
+            ];
           },
         };
       });
-      children.pop();
     };
   }
   const slot = prototype[PATCH]!;

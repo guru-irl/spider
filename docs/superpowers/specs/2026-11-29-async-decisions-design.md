@@ -25,7 +25,7 @@ The question format and option widgets are ported from [rpiv-ask-user-question](
 | Answer in the transcript | Looks like a sent message, with its own caret. |
 | Answered decisions | Disappear from the screen. There is no "change your answer": the user tells the agent in chat. Withdrawn decisions disappear too. |
 | Layout | A: a list on the left, the selected decision on the right. The right pane scrolls like spider's other panes. |
-| Icon | A balance scale, not a question mark, on the link and as the answer caret: Font Awesome `scale-balanced` (U+F24E) from the Nerd Font. It renders at the size of the subagent robot icon. The Material Design scale (U+F05D1) rendered too small in the user's terminal. |
+| Icon | A balance scale, not a question mark, on the link and as the answer caret: Font Awesome `scale-balanced` (U+F24E) from the Nerd Font. It renders at the size of the subagent robot icon. The Material Design scale (U+F05D1) rendered smaller in the design preview. |
 | Link text | "2 open decisions", or "1 open decision". |
 | Waiting text | None in the link or list. |
 | Status | Kept current by the agent, with a nudge when stale, written in ketchup's voice, and shown fullscreen. |
@@ -37,7 +37,7 @@ Below the docked subagent rows, right-aligned, up to two links appear. Each appe
 - ` 2 open decisions` (or `1 open decision`), in the session accent. It appears while at least one decision is open. Like spider's other Nerd icons, the glyph gets a pad cell so it can draw at full size.
 - ` status · 12m ago`, gray: the route icon (Font Awesome `route`, U+EDA6, with a pad cell) and the word in the muted colour, the age dim. It appears after the first report.
 
-Where the links sit (user, 2026-11-29):
+Where the links sit:
 
 - With one or two subagents, the links take their own row under the subagent rows.
 - With three or more, the dock shows two subagent rows and the `+N more` row, and the links sit on the right of that row, so they never add a line.
@@ -109,10 +109,10 @@ When the user submits an answer:
 1. Spider saves it. The decision leaves the screen.
 2. Spider sends a `spider.decision` message into the session through pi's message API:
    - when the agent is working, it is delivered as a steer, so the agent sees it after its current step;
-   - when the agent is idle, it starts a new turn;
+   - when the agent is idle, it starts a new turn. If manual compaction is running, the answer waits until compaction ends;
    - several answers produce one message each, in answer order.
 3. The model reads the decision's id, title and question, the choice or the user's own words, and the note. The message is marked as the user's decision, not chat.
-4. Pi's send call returns no receipt, so spider marks the answer delivered once the message appears in the session's saved entries. On the next session start, it compares saved answers with those entries and sends only the ones that never arrived. A reload or resume never duplicates an answer. If pi stops before saving the message, the answer is sent again on the next start.
+4. Pi's send call returns no receipt, so spider marks the answer delivered once the message appears in the session's saved entries. On the next session start, it compares saved answers with those entries and sends only the ones that never arrived. A reload or resume never duplicates an answer. If Escape interrupts delivery before Pi saves the message, the next prompt carries the answer without restarting the stopped turn. If Pi exits first, the answer is sent on the next session start.
 
 When the agent ends a turn with a `waiting` decision open, spider sets pi's program status to blocked (kind `question`, label "Waiting for your decision") and emits `herdr:blocked`, so Herdr flags the session the way it flags other sessions that need the user. An answer or a withdrawal clears the status. An open decision without `waiting` never sets it.
 
@@ -204,5 +204,5 @@ Three pull requests, in order. The implementation plan settles the exact split:
 - Questions from subagents or other sessions, and a shared list across sessions.
 - Showing open decisions in Herdr's Spider panel. The blocked flag is in scope; a list is a later step.
 - Changing an answer after submitting it.
-- Carrying decisions and status to another machine when a session moves. They stay with the machine where the session was when they were posted. A later step: if a session with an open decision moves, the decisions screen says the session moved instead of queueing an answer it will never see.
+- Carrying decisions and status to another machine when a session moves. They stay on the original host. A later step: if a session with an open decision moves, the decisions screen says the session moved instead of queueing an answer it will never see.
 - Localization.

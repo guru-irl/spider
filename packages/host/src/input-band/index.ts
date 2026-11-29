@@ -8,6 +8,8 @@ import { installCompactionCard } from "./compaction-card.js";
 import { compactionBill, compactionModel, openCompactionReader } from "./compaction-reader.js";
 import { installMoonStatus } from "./status.js";
 import { installReloadBand } from "./reload.js";
+import type { CompactionStatusState } from "../compaction/index.js";
+import { modelName } from "../model-name.js";
 
 type Pi = typeof import("@earendil-works/pi-coding-agent");
 type PiTui = typeof import("@earendil-works/pi-tui");
@@ -16,7 +18,8 @@ export type InputBandHost = Pick<Pi, "CustomEditor"> & Partial<Pick<Pi,
   "BranchSummaryMessageComponent" | "CompactionSummaryMessageComponent" | "SkillInvocationMessageComponent"> &
   Pick<PiTui, "Box" | "Text" | "Markdown" | "Spacer" | "TruncatedText">>;
 
-export function registerInputBand(pi: Pick<ExtensionAPI, "on">, host: InputBandHost, readConfig: (cwd: string) => Record<string, unknown>): void {
+export function registerInputBand(pi: Pick<ExtensionAPI, "on">, host: InputBandHost, readConfig: (cwd: string) => Record<string, unknown>,
+  compactionStatus?: CompactionStatusState): void {
   const BandEditor = createBandEditor(host.CustomEditor);
   let releaseTranscript: (() => void) | undefined;
   let releaseEditor: (() => void) | undefined;
@@ -78,7 +81,12 @@ export function registerInputBand(pi: Pick<ExtensionAPI, "on">, host: InputBandH
         }).catch(() => ctx.ui.notify("Could not open the compaction summary.", "error"));
       } : undefined,
     });
-    releaseStatus = installMoonStatus(host, theme, iconStyle);
+    releaseStatus = installMoonStatus(host, theme, iconStyle, () => {
+      const model = ctx.model;
+      const usage = ctx.getContextUsage();
+      return { label: model ? modelName(ctx.modelRegistry, `${model.provider}/${model.id}`) ?? model.id : undefined,
+        percent: usage?.percent ?? undefined, trigger: compactionStatus?.current };
+    });
     releaseTranscript = installTranscriptBands(host, { inputBand, theme, iconStyle });
     if (inputBand) {
       releasePending = installPendingBands(host, theme, iconStyle);

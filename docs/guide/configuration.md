@@ -149,6 +149,8 @@ context-window usage. Context paths come from the prompt's project instructions.
 The extension count is a lower bound: Pi only exposes paths for extensions
 that register commands or tools to this reader.
 
+The startup header shows pi version and package updates below **Loaded resources**. To hide them, run `/spider config set ui.updateNotice off` before the next startup. Set it back to `intro` to show the rows again.
+
 On normal quit, **Docked** summarizes the current visit, including time across
 `/reload`. Changes count net text lines from successful `edit` and `write`
 calls, not changes made by shell commands or other sessions. Credits and tokens

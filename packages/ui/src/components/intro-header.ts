@@ -3,11 +3,12 @@ import { BAND_GLYPHS, icon, REPLY_FRAME, type IconStyle } from "../icons.js";
 import { DEFAULT_INTRO_STYLE, type IntroStyle } from "../intro-style.js";
 import { COUNTERWEIGHT, hangingHinge, HINGE_RIG_HEIGHT, type ColorCells } from "./hinge.js";
 import { SPIN, WEAVE, type IntroArt } from "./intro-web.js";
+import { renderIntroUpdate, type StartupUpdateNotice } from "./intro-updates.js";
 
 export interface IntroTheme extends ColorCells {
   fg(role: "accent" | "borderMuted" | "dim" | "muted" | "text" | "toolTitle" | "success" | "error", text: string): string;
   bold(text: string): string;
-  colors: Readonly<{ customMessageBg: Color }>;
+  colors: Readonly<{ customMessageBg: Color; warning?: Color }>;
 }
 
 export interface StartupSessionStats {
@@ -148,6 +149,8 @@ export class StartupHeader implements Component {
   private hit?: { top: number; width: number };
   private cache?: { width: number; resources: StartupResourceCounts; lines: string[] };
   private disposed = false;
+  private releaseUpdate?: Extract<StartupUpdateNotice, { kind: "release" }>;
+  private packageUpdate?: Extract<StartupUpdateNotice, { kind: "packages" }>;
 
   constructor(private readonly theme: IntroTheme, private facts: StartupFacts,
     private readonly options: { requestRender(): void; openResources(): void; intro?: IntroStyle;
@@ -168,6 +171,12 @@ export class StartupHeader implements Component {
   }
 
   update(facts: StartupFacts): void { this.facts = facts; this.invalidate(); this.options.requestRender(); }
+  showUpdateNotice(notice: StartupUpdateNotice): void {
+    if (notice.kind === "release") this.releaseUpdate = notice;
+    else this.packageUpdate = notice;
+    this.invalidate();
+    this.options.requestRender();
+  }
   invalidate(): void { this.cache = undefined; }
   dispose(): void {
     for (const timer of this.timers) clearTimeout(timer);
@@ -185,6 +194,9 @@ export class StartupHeader implements Component {
     if (width >= 12) {
       if (!this.disposed) this.hit = { top: lines.length, width };
       lines.push(...renderResources(width, this.theme, resources, this.facts.iconStyle));
+      for (const notice of [this.releaseUpdate, this.packageUpdate]) {
+        if (notice) lines.push(renderIntroUpdate(width, this.theme, this.facts.iconStyle, notice));
+      }
     }
     this.cache = { width, resources, lines };
     return lines;

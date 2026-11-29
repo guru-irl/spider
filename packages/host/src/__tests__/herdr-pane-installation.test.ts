@@ -272,7 +272,7 @@ test('doctor warns when the staged endpoint predates the installed build', async
   await writeFile(source, (await readFile(source, 'utf8')) + '\n// newer build');
   const report = await inspectPaneInstallation('local', () => probeLocalPaneEndpoint(f.root, f.packageRoot));
   expect(report.failures).toEqual([]);
-  expect(report.warnings).toEqual([{ item: 'pane-installation', code: 'pane-endpoint-stale', message: expect.stringMatching(/pane endpoint.*older than the installed build/i), repair: expect.stringMatching(/rerun.*setup/i) }]);
+  expect(report.warnings).toEqual([{ item: 'pane-installation', code: 'pane-endpoint-stale', message: expect.stringMatching(/pane endpoint.*differs from the installed build/i), repair: expect.stringMatching(/rerun.*setup/i) }]);
   expect(await readFile(f.registry)).toEqual(before);
   expect(await readFile(f.marker).catch(() => null)).toBeNull();
 });

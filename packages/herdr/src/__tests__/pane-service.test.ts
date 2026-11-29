@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { connect } from 'node:net';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { paths } from '@spider/db-core';
 import { afterEach, expect, test, vi } from 'vitest';
 import { HerdrError } from '../client/parse.js';
 import { selectRemoteSessionSlot } from '../spaces/remote-placement.js';
+import { servePaneRequests } from '../panes/socket.js';
 import { createPaneService, type PaneServicePorts } from '../panes/service.js';
 import { createPaneInventoryCache } from '../panes/inventory.js';
 import { createPanePlacementStore } from '../panes/store.js';
-import { parseMachineChoice, parseMachineChoices, parsePanePresentation, parsePlacementState } from '../panes/codec.js';
+import { parseMachineChoice, parseMachineChoices, parsePanePresentation, parsePaneServiceReply, parsePlacementState } from '../panes/codec.js';
 import type { PanePlacementStore, PlacementState } from '../panes/types.js';
 import type { HcClient } from '../contracts.js';
 const roots: string[] = [];
@@ -789,4 +792,45 @@ test.each(['cli-timeout', 'missing-hc', 'owner-unplaced', 'unknown transport fai
     expect((await f.ports.store.read()).presentations[0]).toEqual(f.presentation);
     expect(f.hc.kill).not.toHaveBeenCalled();
   } finally { await service.stop(); }
+});
+
+// The doctor probe must identify the entry used to launch this process, not a package marker.
+test('doctor probe reports the launched entry build without contacting the core', async () => {
+  const f = await fixture();
+  const expected = createHash('sha256').update(await readFile(process.argv[1])).digest('hex');
+  const service = createPaneService(f.ports);
+  try {
+    const reply = await service.request({ version: 1, op: 'ready-outcome', operationId: 'spider-doctor-build-check', presentationId: 'spider-doctor-build-check' });
+    expect(parsePaneServiceReply(reply)).toMatchObject({ kind: 'outcome', serviceBuild: { entrySha256: expected, pid: process.pid, startedAt: expect.any(String) } });
+    expect(f.ports.coreAvailable).not.toHaveBeenCalled();
+  } finally { await service.stop(); }
+});
+
+test('service reply parser accepts an old reply without build identity', () => {
+  const old = { version: 1, kind: 'outcome', outcome: { status: 'pending', reason: 'operation-unknown', presentation: null } };
+  expect(parsePaneServiceReply(old)).toEqual(old);
+});
+
+test('socket probe reports the entry contents captured at service startup', async () => {
+  const f = await fixture();
+  const entry = join(f.ports.root, '..', '..', 'cli.mjs');
+  await writeFile(entry, 'original entry');
+  const expected = createHash('sha256').update('original entry').digest('hex');
+  const previous = process.argv[1];
+  let service: ReturnType<typeof createPaneService>;
+  try { process.argv[1] = entry; service = createPaneService(f.ports); }
+  finally { process.argv[1] = previous; }
+  const server = await servePaneRequests(f.ports.root, service);
+  try {
+    await writeFile(entry, 'replacement entry');
+    const answer = await new Promise<string>((resolve, reject) => {
+      const socket = connect(join(f.ports.root, 'service.sock'));
+      let reply = '';
+      socket.on('error', reject);
+      socket.on('connect', () => socket.write(JSON.stringify({ version: 1, op: 'ready-outcome', operationId: 'spider-doctor-build-check', presentationId: 'spider-doctor-build-check' }) + '\n'));
+      socket.on('data', chunk => { reply += chunk; });
+      socket.on('end', () => resolve(reply));
+    });
+    expect(parsePaneServiceReply(JSON.parse(answer))).toMatchObject({ kind: 'outcome', serviceBuild: { entrySha256: expected, pid: process.pid, startedAt: expect.any(String) } });
+  } finally { await server.close(); await service.stop(); }
 });

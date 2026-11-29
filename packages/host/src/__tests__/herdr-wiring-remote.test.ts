@@ -47,7 +47,13 @@ it('the launch checker rejects a recorded producer that omitted --no-notify', ()
 
 it.each(['observer', 'console'] as const)('closing a %s pane leaves the real payload running on fake hc', pane => closePaneScenario('fake', pane), 60000);
 
-it.each(['inventory', 'viewer-get', 'viewer-rm', 'payload-get'] as const)('forced removal at %s', order => closePaneScenario('fake', 'observer', undefined, order), 60000);
+it.each(['inventory', 'viewer-get', 'viewer-rm', 'actor-removes'] as const)('closing an observer survives %s', order => closePaneScenario('fake', 'observer', undefined, order), 60000);
+
+it('a missing payload remains an error with the hc command and address', async () => {
+  await expect(closePaneScenario('fake', 'observer', undefined, 'payload-get')).rejects.toMatchObject({
+    code: 'not_found', message: expect.stringMatching(/^No such terminal \(hc get remote\.invalid\/[^)]+\)$/),
+  });
+}, 60000);
 
 it('closing a console pane reports the first error after the payload starts', async () => {
   const firstError = new Error('Console metadata read failed');

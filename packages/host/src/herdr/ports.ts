@@ -10,7 +10,7 @@ import { handleRemotePaneRequest } from './pane-endpoint.js';
 import { spawn } from 'node:child_process';
 import { constants as fileFlags, readlinkSync } from 'node:fs';
 import { isDeepStrictEqual, stripVTControlCharacters } from 'node:util';
-import { realpath, stat, appendFile, open } from 'node:fs/promises';
+import { realpath, appendFile, open } from 'node:fs/promises';
 import { scrubSecrets } from '@spider/memory';
 import { ModelRuntime, ModelRegistry, getAgentDir, type CreateModelRuntimeOptions } from '@earendil-works/pi-coding-agent';
 import { createHcClient, invokeCli } from '@spider/herdr/client/hc';
@@ -40,8 +40,8 @@ import { inspectHerdrShortcutCollisions } from '@spider/herdr/shortcuts/register
 import { HerdrLabelContract, HERDR_KINDS, HERDR_LABELS } from '@spider/herdr';
 import { readLayer, configValues } from '../control.js';
 import { paths } from '@spider/db-core';
-import { doctorHerdr, checkNodeVersion, paneCoreVersionSupported, inspectPaneCommands, inspectPaneServiceState, checkManagedKeyBindings, probeLaunch, type DoctorParts, type DoctorItem, type DoctorFailure, type DoctorInformation, type RuntimeInventory } from '@spider/herdr/setup/doctor';
-import { feedWriterLiveness } from '@spider/herdr/feed/writer';
+import { doctorHerdr, checkNodeVersion, paneCoreVersionSupported, inspectPaneCommands, inspectPaneServiceState, checkManagedKeyBindings, probeLaunch, type DoctorParts, type DoctorItem, type DoctorFailure, type DoctorInformation, type LaunchObservation, type RuntimeInventory } from '@spider/herdr/setup/doctor';
+import { createDoctorFeedInspection } from './doctor-feeds.js';
 import { sessionFeedIsFresh } from '@spider/herdr/feed/freshness';
 import { snapshot, digest, managedProjection, rootNotesValue, readJournal, saveJournal, withSetupLock, validateFiles, prepareBackups, applyFiles, missingKeyMapMessage, type KeyBinding, type KeyFields, type KeySections } from '@spider/herdr/setup/backup';
 import { CoreOnlySetupError, runtimeInstallPath, standardHerdrConfigPath, type SetupRequest, type SetupParts, type SetupContext, type InstallFile, type RuntimeRootObservation } from '@spider/herdr/setup/installer';
@@ -797,7 +797,9 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
     return filesFor(files.map(file => ({ path: file.path, bytes: Buffer.from(file.content) })), context);
   };
   type FallbackLook = { selection: Awaited<ReturnType<typeof releaseLook>>; files: readonly InstallFile[]; skipped: ReadonlySet<string> };
-  const doctorParts = async (request: SetupRequest, fallback?: FallbackLook): Promise<DoctorParts> => ({ globalRoot, targets: () => targets(request), runtimeInventory,
+  const doctorParts = async (request: SetupRequest, fallback?: FallbackLook): Promise<DoctorParts> => {
+    const inspectFeeds = createDoctorFeedInspection(join(request.config.globalRoot, 'herdr'), request.config.core.binary, env, () => client(request).identity());
+    return { globalRoot, targets: () => targets(request), runtimeInventory,
     placementRepairInspection: async () => {
       const hc = client(request), identity = await hc.identity();
       const app = createAppClient({ binary: request.config.app.binary, env: appEnv(request) });
@@ -805,7 +807,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
         try { await hc.get(viewer); return await app.ownerPlacement(viewer); }
         catch (error) { if (error instanceof HerdrError && (error.code === 'not_found' || error.code === 'owner-unplaced')) return null; throw error; }
       } };
-    }, launchHistory: async () => {
+    }, launchHistory: async (_request, legacyCutover) => {
     const hc = createHcClient({ binary: request.config.core.binary, env });
     const stream = hc.events();
     try {
@@ -819,13 +821,23 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
         const unsubscribe = stream.subscribe(event => { if (event.type === 'snapshot' || event.type === 'missed') finish(undefined, event.terminals); });
         void stream.ready.catch(error => finish(error instanceof Error ? error : new Error(String(error))));
       });
-      const launches: { argv: string[] }[] = []; let unavailable = false;
-      for (const terminal of terminals.filter(t => t.labels[HERDR_LABELS.kind] || t.labels[HERDR_LABELS.space])) {
-        if (typeof terminal.notify !== 'boolean') { unavailable = true; continue; }
-        launches.push({ argv: terminal.notify ? ['run'] : ['run', '--no-notify'] });
+      const { coreId } = await hc.identity();
+      const cutoverAddresses = new Set<string>(legacyCutover);
+      const launches: LaunchObservation[] = [];
+      for (const { address, state, parent, notify, labels } of terminals) {
+        const slash = address.indexOf('/');
+        const machineOrCore = slash < 0 ? coreId : address.slice(0, slash);
+        const local = machineOrCore === coreId;
+        const terminalId = address.slice(slash + 1);
+        let provenance: LaunchObservation['provenance'];
+        if (labels[HERDR_LABELS.kind]) provenance = 'managed-kind';
+        // Local native pane creation also stamps an operation ID after launch.
+        else if (!local && labels[HERDR_LABELS.paneOperation]) provenance = 'managed-remote-pane';
+        else if (local && (cutoverAddresses.has(terminalId) || cutoverAddresses.has(`${coreId}/${terminalId}`))) provenance = 'legacy-cutover';
+        else continue;
+        launches.push({ address, machineOrCore, state, parent, notify, provenance });
       }
-      if (launches.some(launch => !launch.argv.includes('--no-notify'))) return launches;
-      return unavailable || !launches.length ? null : launches;
+      return launches.length ? launches : null;
     } finally { stream.dispose(); await hc.dispose(); }
   }, probeMachineNode: (_target, launch) => probe(request, launch),
     probeRuntimeRoot: (_target, launch) => probe(request, launch),
@@ -855,10 +867,30 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
         return terminal.state === 'live' && terminal.labels['spider.kind'] === 'pane-service' && terminal.labels['spider.pane-operation'] === claim.operationId;
       });
       if (item === 'pane-installation') {
-        const local = await inspectPaneInstallation('local', () => probeLocalPaneEndpoint(request.config.globalRoot, packageRoot));
+        const failures: DoctorFailure[] = [], warnings: DoctorFailure[] = [], information: DoctorInformation[] = [];
+        if (request.config.paneSource === false) information.push({ item, code: 'not-pane-source', message: 'local: not a pane source' });
+        else {
+          const local = await inspectPaneInstallation('local', () => probeLocalPaneEndpoint(request.config.globalRoot, packageRoot));
+          failures.push(...local.failures); warnings.push(...local.warnings ?? []);
+        }
+        const hc = client(request);
+        const nonSources = request.config.machines.filter(machine => machine.paneSource !== true);
+        if (nonSources.length) {
+          const machines = await hc.machines();
+          for (const configured of nonSources) {
+            const matches = machines.filter(machine => machine.name === configured.name || machine.aliases.includes(configured.name) || configured.aliases.includes(machine.name));
+            if (matches.length === 1 && matches[0].state === 'connected') information.push({ item, code: 'not-pane-source', message: `${configured.name}: not a pane source` });
+            else if (matches.length === 1) runtimeAvailability?.deferOnConnectivityFailure(configured.name, new HerdrError('unavailable', `Machine ${configured.name} disconnected during verification`));
+          }
+        }
+        const sources = request.config.machines.filter(machine => machine.paneSource === true);
+        if (!sources.length) return { failures, warnings, information };
         const bytes = await readFile(join(packageRoot, 'dist/herdr/pane-endpoint.mjs')).catch(() => null);
-        if (!bytes) return local;
-        const buildDigest = sha256(bytes), hc = client(request), transport = createArgvClient({ binary: request.config.core.binary, env });
+        if (!bytes) {
+          if (request.config.paneSource === false && sources.some(machine => !runtimeAvailability?.shouldSkip(machine.name))) failures.push({ item, code: 'pane-installation-missing', message: 'The local pane endpoint bundle needed to check remote sources is missing.', repair: 'Reinstall spider locally, then rerun doctor.' });
+          return { failures, warnings, information };
+        }
+        const buildDigest = sha256(bytes), transport = createArgvClient({ binary: request.config.core.binary, env });
         const diagnosticCore = async (configured: (typeof request.config.machines)[number], coreId?: CoreId) => {
           const matches = (await hc.machines()).filter(machine => (!coreId || machine.id === coreId) &&
             (machine.name === configured.name || machine.aliases.includes(configured.name) || configured.aliases.includes(machine.name)));
@@ -873,8 +905,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
           const coreId = await diagnosticCore(configured, destination.coreId);
           return { on: coreId, coreId, nodePath: configured.nodePath };
         } });
-        const failures = [...local.failures], warnings = [...local.warnings ?? []];
-        for (const configured of request.config.machines) {
+        for (const configured of sources) {
           if (runtimeAvailability?.shouldSkip(configured.name)) continue;
           const result = await inspectPaneInstallation(configured.name, async () => {
             try {
@@ -886,7 +917,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
           });
           failures.push(...result.failures); warnings.push(...result.warnings ?? []);
         }
-        return { failures, warnings };
+        return { failures, warnings, information };
       }
       if (item === 'baseline') return checkNodeVersion(process.version) ? { failures: [] } : failure('node-baseline', 'Host Node is too old');
       if (item === 'core-identity' || item === 'hc-json') { await client(request).identity(); return { failures: [] }; }
@@ -1076,40 +1107,11 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
         return { failures: [], information };
       }
       if (item === 'status-instance') return { failures: [], warnings: [{ item, code: 'inspection-unavailable', message: 'The native status instance cannot be inspected from a standalone shell', repair: 'Inspect an active interactive owner and rerun doctor.' }] };
-      if (['feed-permissions', 'feed-freshness', 'ipc-authentication'].includes(item)) {
-        const mappings = await createTerminalRegistry(join(request.config.globalRoot, 'herdr')).list();
-        if (!mappings.length) return { failures: [], warnings: [{ item, code: 'live-owner-unavailable', message: 'No fresh live owner is available for this check', repair: 'Start an installed interactive owner and rerun doctor.' }] };
-        const failures: DoctorFailure[] = [], information: DoctorInformation[] = [];
-        for (const mapping of mappings) {
-          const writer = await feedWriterLiveness(join(request.config.globalRoot, 'herdr'), mapping.owner.sessionId);
-          if (writer.kind === 'dead') {
-            if (item === 'feed-freshness') information.push({ item, code: 'feed-owner-ended', message: `Feed for ${mapping.owner.sessionId} was left by a session that ended without quitting; retained as information.` });
-            continue;
-          }
-          const path = join(request.config.globalRoot, 'herdr/sessions', mapping.owner.sessionId, 'session.json');
-          const missing = () => failures.push(...failure('feed-stale', `Owner feed for ${mapping.owner.sessionId} is missing`).failures);
-          let contents: string;
-          try { contents = await readFile(path, 'utf8'); }
-          catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; missing(); continue; }
-          const feed = parseFeed(contents);
-          if (!feed || feed.generation !== mapping.owner.generation || feed.owner.terminal.address !== mapping.owner.terminal.address || !await sessionFeedIsFresh(join(request.config.globalRoot, 'herdr'), feed, Date.now())) {
-            failures.push(...failure('feed-stale', `Owner feed for ${mapping.owner.sessionId} is stale or has a different generation`).failures); continue;
-          }
-          if (item === 'feed-freshness') continue;
-          if (item === 'feed-permissions') {
-            try { for (const file of [path, dirname(path)]) if ((await stat(file)).mode & 0o077) failures.push(...failure('feed-permissions', 'Owner feed permissions allow other users').failures); }
-            catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; missing(); }
-            continue;
-          }
-          if (!feed.ipc) { failures.push(...failure('ipc-unavailable', 'The owner has no authenticated IPC descriptor').failures); continue; }
-          const ipc = createSessionIpcClient({ version: 1, sessionId: feed.sessionId, generation: feed.generation, ...feed.ipc });
-          try { const ping = await ipc.ping(); if (!ping.ok) failures.push(...failure(ping.code, ping.message).failures); } finally { ipc.dispose(); }
-        }
-        return { failures, ...(information.length ? { information } : {}) };
-      }
+      if (item === 'feed-permissions' || item === 'feed-freshness' || item === 'ipc-authentication') return inspectFeeds(item);
       return { failures: [], warnings: [{ item, code: 'inspection-unavailable', message: `No live ${item} evidence is available`, repair: 'Start a configured owner and rerun doctor.' }] };
     },
-  });
+    };
+  };
   const readRequest = async (configPath?: string): Promise<SetupRequest<HerdrConfig>> => {
     const settings = configValues(process.cwd(), undefined, globalRoot);
     for (const warning of settings.warnings.filter(message => /^herdr\.(config|enabled) /.test(message))) {
@@ -1294,8 +1296,8 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
           return [...await filesFor([{ path: hookPath, bytes: await readFile(join(packageRoot, 'packages/herdr/assets/shell/resume.sh')) }], context), { path: request.config.shellRc, expected: current.hash, managed: { kind: 'resume' as const }, bytes: Buffer.from(block) }];
         },
         probeMachineNode: (_target, launch) => probe(request, launch),
-        paneEndpointPlan: request => planPaneEndpointInstallation(request.config.globalRoot, packageRoot),
-        stagePaneEndpoint: request => stagePaneEndpointInstallation(request.config.globalRoot, packageRoot),
+        paneEndpointPlan: request => request.config.paneSource === false ? Promise.resolve({ paths: [], changed: false }) : planPaneEndpointInstallation(request.config.globalRoot, packageRoot),
+        stagePaneEndpoint: request => request.config.paneSource === false ? Promise.resolve([]) : stagePaneEndpointInstallation(request.config.globalRoot, packageRoot),
         runtimeInventory,
         ensureRuntime: async request => {
           const bytes = await readFile(join(packageRoot, 'dist/herdr/remote-runtime.mjs')), hash = sha256(bytes);

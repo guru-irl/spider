@@ -1,4 +1,5 @@
 import { withPiEvents, hostUnitPorts } from './fixtures/pi-events';
+import { accentFixtureTheme } from './fixtures/accent-theme';
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { afterEach, expect, test, vi } from 'vitest';
@@ -69,7 +70,7 @@ async function fixture(failQuitDisposal: boolean) {
   const terminal = Object.create(ProcessTerminal.prototype); Reflect.set(terminal, 'programStatusSupported', false);
   const notices: string[] = [];
   const ctx = { cwd: h.directories.local, mode: 'tui', hasUI: true, isIdle: () => true, getContextUsage: () => undefined,
-    ui: { notify(message: string) { notices.push(message); }, setWidget(name: string, factory: unknown) { if (name === 'spider-herdr-status' && typeof factory === 'function') factory({ terminal }); }, setFooter() {}, setStatus() {} }, sessionManager: manager };
+    ui: { theme: accentFixtureTheme(), notify(message: string) { notices.push(message); }, setWidget(name: string, factory: unknown) { if (name === 'spider-herdr-status' && typeof factory === 'function') factory({ terminal }); }, setFooter() {}, setStatus() {} }, sessionManager: manager };
   const mounting = vi.spyOn(mountModule, 'mountHerdr').mockImplementation((api, options) => realMount(api, { ...options, packageRoot: h.root }));
   try { spiderExtension(withPiEvents(pi as never), hostUnitPorts); } finally { mounting.mockRestore(); }
   const emit = async (name: string, event = {}) => { for (const handler of [...hooks.get(name) ?? []]) await handler(event, ctx); };

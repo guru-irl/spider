@@ -235,13 +235,7 @@ const CAUSES = {
   "This computer's Herdr restarted; reopen the session": "This computer's Herdr restarted; reopen the session.",
   'Unknown notification': 'Spider no longer has that notice.', 'Action unavailable': 'The notice has no action.',
 };
-const RUNTIME = {
-  'Feed watch': "Spider can't watch for session changes. It rereads the feeds every 8 seconds instead.",
-  Notifications: "Spider couldn't post a Herdr notice.", 'Notification setup': "Spider can't post Herdr notices.",
-  'Notification commands': 'Spider stopped listening for clicks on its notices.',
-  'Notification sound': "Spider couldn't play a notification sound.",
-  Doctor: "Doctor didn't finish within 30 seconds. Run it in a shell for the full report.",
-};
+const SERVICE_HEALTH = new Set(['Feed watch', 'Notifications', 'Notification setup', 'Notification commands', 'Notification sound']);
 const feedCount = n => n === 1 ? 'a session feed' : `${n} session feeds`;
 const FEED_CODES = {
   'unsafe-feed-path': n => `Spider skipped ${feedCount(n)} that ${n === 1 ? 'is a link or a special file' : 'are links or special files'}.`,
@@ -251,9 +245,9 @@ const FEED_CODES = {
 const TRUNCATED = /^Snapshot truncated/;
 
 /**
- * The panel's runtime problems as one deduplicated list, in order of first
- * appearance. Failing to list the sessions at all is not a row; the Sessions
- * section reports it from `sessions`, with the technical reason.
+ * Action failures and missing feeds, in order of first appearance. Service
+ * health belongs in doctor, not the Agents list. A failed session listing is
+ * reported inside Sessions instead of as a separate problem row.
  */
 export function describePanelProblems(errors, options = {}) {
   const limit = options.limit ?? 3, groups = new Map();
@@ -271,9 +265,10 @@ export function describePanelProblems(errors, options = {}) {
         : kind === 'unreadable' ? `Spider couldn't read ${feedCount(n)}.` : FEED_CODES[kind](n);
       groups.set(key, group); continue;
     }
+    if (SERVICE_HEALTH.has(error.source)) continue;
     const named = error.source === 'Notification action' && (/^[A-Za-z0-9._-]{1,253} was rebuilt or can't be verified$/.test(message)
       || /^Owner on [A-Za-z0-9._ -]{1,253} is unreachable$/.test(message) || message === 'Run /reload to enable session reopening') ? `${message}.` : null;
-    const text = ACTIONS[error.source] ? [ACTIONS[error.source], CAUSES[message] ?? named].filter(Boolean).join(' ') : RUNTIME[error.source] ?? `${error.source} failed.`;
+    const text = ACTIONS[error.source] ? [ACTIONS[error.source], CAUSES[message] ?? named].filter(Boolean).join(' ') : `${error.source} failed.`;
     const key = `run:${text}`;
     if (!groups.has(key)) groups.set(key, { key, text, tips: [message], command: error.command ?? null });
   }

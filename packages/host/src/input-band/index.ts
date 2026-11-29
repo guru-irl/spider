@@ -1,4 +1,4 @@
-import { parseSkillBlock, type ExtensionAPI, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { isIconStyle } from "@spider/ui";
 import { createBandEditor } from "./editor.js";
 import { installSelectionHighlight } from "./selection.js";
@@ -25,17 +25,6 @@ export function registerInputBand(pi: Pick<ExtensionAPI, "on">, host: InputBandH
   let releaseStatus: (() => void) | undefined;
   let releaseReload: (() => void) | undefined;
   let releaseSelection: (() => void) | undefined;
-  const live: { pending?: { text: string; timestamp: number } } = {};
-  pi.on("message_start", event => {
-    live.pending = undefined;
-    if (event.message.role !== "user") return;
-    const { content, timestamp } = event.message;
-    const text = typeof content === "string" ? content : content.flatMap(block => block.type === "text" ? [block.text] : []).join("");
-    const skill = parseSkillBlock(text);
-    const displayed = skill ? skill.userMessage : text;
-    if (displayed && Number.isFinite(timestamp)) live.pending = { text: displayed, timestamp };
-  });
-  pi.on("message_end", () => { live.pending = undefined; });
   pi.on("session_start", (event, ctx) => {
     releaseEditor?.();
     releaseEditor = undefined;
@@ -77,22 +66,20 @@ export function registerInputBand(pi: Pick<ExtensionAPI, "on">, host: InputBandH
     releaseCompaction = installCompactionCard(host, {
       theme, iconStyle,
       model: (id, message) => compactionModel(ctx, compactionEntry(id, message)),
+      billing: (id, message) => {
+        const entry = compactionEntry(id, message);
+        return entry && { model: (entry.details as { summaryModel?: unknown } | undefined)?.summaryModel, timestamp: entry.timestamp };
+      },
       open: typeof ctx.ui.custom === "function" ? (id, message, bill) => {
         const entry = compactionEntry(id, message);
         void openCompactionReader(ctx.ui, { ...message,
           timestamp: entry?.timestamp ?? message.timestamp,
-          model: compactionModel(ctx, entry), bill: compactionBill(entry) ?? bill,
+          model: compactionModel(ctx, entry), bill: compactionBill(entry) ?? (bill ? { tokens: bill.tokens } : undefined),
         }).catch(() => ctx.ui.notify("Could not open the compaction summary.", "error"));
       } : undefined,
     });
     releaseStatus = installMoonStatus(host, theme, iconStyle);
-    releaseTranscript = installTranscriptBands(host, {
-      inputBand, theme, iconStyle, live,
-      timestamp: id => {
-        const entry = ctx.sessionManager?.getEntry(id);
-        return entry?.type === "message" && entry.message.role === "user" ? entry.message.timestamp : undefined;
-      },
-    });
+    releaseTranscript = installTranscriptBands(host, { inputBand, theme, iconStyle });
     if (inputBand) {
       releasePending = installPendingBands(host, theme, iconStyle);
       releaseReload = installReloadBand(host, theme, iconStyle);
@@ -119,7 +106,6 @@ export function registerInputBand(pi: Pick<ExtensionAPI, "on">, host: InputBandH
     };
   });
   pi.on("session_shutdown", () => {
-    live.pending = undefined;
     releaseEditor?.(); releaseEditor = undefined;
     releaseSelection?.(); releaseSelection = undefined;
     releaseTranscript?.(); releaseTranscript = undefined;

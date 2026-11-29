@@ -326,11 +326,13 @@ export class AgentDetail implements Component {
     let costText = a?.costText;
     try { if (a?.usageCosts && this.opts.formatRunCost) costText = this.opts.formatRunCost(a.usageCosts); }
     catch { /* retain the last formatted value */ }
+    if (costText === undefined && (a?.model?.startsWith("github-copilot/")
+      || a?.usageCosts?.some(item => item.provider === "github-copilot"))) costText = "";
     const role = a?.role ?? a?.agent;
     const roleLabel = role ? renderRoleAccent(this.theme, role, this.theme.italic?.(role) ?? role) : this.theme.fg("dim", "unknown");
     const header = [
       this.theme.fg("dim", `${model} · ${a?.thinking ?? "unknown"} · `) + roleLabel + this.theme.fg("dim", ` · ${turns}`),
-      this.theme.fg("dim", `${formatRunUsage(a?.tokenCount ?? 0, a?.cost ?? 0, a?.compactionCount, costText)} · ${formatDuration(elapsed)}`),
+      this.theme.fg("dim", `${formatRunUsage(a?.tokenCount ?? 0, a?.cost, a?.compactionCount, costText)} · ${formatDuration(elapsed)}`),
       this.theme.fg("dim", `Run: ${this.runId}`),
       this.theme.fg("dim", `Instructions: ${instructions}`),
     ];

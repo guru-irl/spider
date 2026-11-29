@@ -343,6 +343,13 @@ describe("AgentDetail cache and basic kill", () => {
     detail.dispose(); wrap.mockRestore();
   });
 
+  it("omits an attributed Copilot cost if no formatter is available", () => {
+    const detail = new AgentDetail("r1", plainTheme, { viewport: () => ({ safeHeight: 20 }), requestRender: () => {} });
+    detail.update({ kind: "loaded", run: run({ usageCosts: [{ provider: "github-copilot", cost: 0.3 }], cost: 0.3 }), events: [] });
+    expect(detail.render(96).join("\n")).not.toContain("$0.30");
+    detail.dispose();
+  });
+
   it("retains cached credit text when the in-memory formatter fails", () => {
     const formatter = vi.fn(() => { throw new Error("unavailable"); });
     const detail = new AgentDetail("r1", plainTheme, { viewport: () => ({ safeHeight: 20 }), requestRender: () => {}, formatRunCost: formatter });

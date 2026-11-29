@@ -62,7 +62,7 @@ it.each(["rpc", "print"] as const)("persists %s assistant usage, excludes other 
   expect(f.store.get(row.id)?.token_count).toBe(40);
   const rows = f.db.prepare("SELECT payload FROM run_events WHERE run_id=? AND type='spider_usage'").all(row.id) as any[];
   expect(rows.map(r => JSON.parse(r.payload))).toEqual([
-    { type: "spider_usage", provider: "fixture", model: "actual", usage }, { type: "spider_usage", provider: "fixture", model: "actual", usage },
+    { type: "spider_usage", provider: "fixture", model: "actual", usage, individual: true }, { type: "spider_usage", provider: "fixture", model: "actual", usage, individual: true },
   ]);
   f.finish({ exitCode: 0, result: "report" }); await tick();
 });
@@ -354,6 +354,32 @@ it.each([extras[0], extras[1]])("persists a warning run event for compaction wit
   f.finish({ exitCode: 0, result: "report" }); await tick();
 });
 
+it("keeps missing reported costs separate from priced calls across reconnect", () => {
+  const seen: any[] = [], gate = createEventGate();
+  gate.unbind();
+  gate.report({ type: "spider_usage", provider: "github-copilot", model: "gpt-6.2-sol", usage });
+  gate.report({ type: "spider_usage", provider: "github-copilot", model: "gpt-6.2-sol",
+    usage: { ...usage, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } });
+  gate.bind(event => seen.push(event));
+  expect(seen.filter(event => event.type === "spider_usage").map(event => event.usage.cost.total)).toEqual([usage.cost.total, 0]);
+});
+
+it("preserves the billing day of buffered usage across a UTC date boundary", () => {
+  vi.useFakeTimers();
+  try {
+    const seen: any[] = [], gate = createEventGate();
+    gate.unbind();
+    vi.setSystemTime(new Date("2026-11-16T23:59:59Z"));
+    gate.report({ type: "spider_usage", provider: "github-copilot", model: "gpt-6.2-sol", usage });
+    vi.setSystemTime(new Date("2026-11-17T00:00:01Z"));
+    gate.report({ type: "spider_usage", provider: "github-copilot", model: "gpt-6.2-sol", usage });
+    gate.bind(event => seen.push(event));
+    expect(seen.filter(event => event.type === "spider_usage").map(event => event.priceAt)).toEqual([
+      Date.parse("2026-11-16T23:59:59Z"), Date.parse("2026-11-17T00:00:01Z"),
+    ]);
+  } finally { vi.useRealTimers(); }
+});
+
 it("keeps every buffered usage group when other persisted events overflow", async () => {
   const f = fixture(), row = f.runner.runAsync({ agent: "worker", task: "fixture", context: "fresh" });
   await detachShared("owner");
@@ -376,7 +402,7 @@ it("unbinds a disposal replay sink before its DB closes so late events stay buff
   await disposeSessionRegistries("owner", "fixture shutdown");
   f.event(message);
   const seen: any[] = []; f.bind(e => seen.push(e));
-  expect(seen.filter(e => e.type === "spider_usage")).toEqual([{ type: "spider_usage", provider: "fixture", model: "actual", usage }]);
+  expect(seen.filter(e => e.type === "spider_usage")).toEqual([{ type: "spider_usage", provider: "fixture", model: "actual", usage, aggregate: true, priceAt: expect.any(Number) }]);
   expect(f.store.get(row.id)?.token_count).toBe(20);
 });
 
@@ -408,5 +434,5 @@ it("passes the run's requested model to the child usage gate before any assistan
   const f = fixture(), row = f.runner.runAsync({ agent: "worker", model: "fixture/requested", task: "fixture", context: "fresh" });
   f.event(extras[0]);
   expect(f.store.get(row.id)?.token_count).toBe(20);
-  expect(f.db.prepare("SELECT payload FROM run_events WHERE type='spider_usage'").get()).toEqual({ payload: JSON.stringify({ type: "spider_usage", provider: "fixture", model: "requested", usage, purpose: "compaction", compactionCount: 1 }) });
+  expect(f.db.prepare("SELECT payload FROM run_events WHERE type='spider_usage'").get()).toEqual({ payload: JSON.stringify({ type: "spider_usage", provider: "fixture", model: "requested", usage, purpose: "compaction", compactionCount: 1, individual: true }) });
 });

@@ -28,7 +28,7 @@ Spider bundles the superpowers workflow skills and 33 skills adapted from [pstac
 
 ## Requirements
 
-- Use Node 26 to install spider and run pi, so native modules use the same ABI. Development pins `26.4.0`, and all CI workflows use `26.x`. The package declares `>=22.19.0`, but CI does not test lower versions.
+- Use Node 26 to install spider and run pi, so native modules use the same ABI. Development pins `26.4.0`, and all CI workflows use `26.4.0`. The package declares `>=22.19.0`, but CI does not test lower versions.
 - Use pi `1.2.0` or later, including `@earendil-works/pi-coding-agent`, `@earendil-works/pi-ai`, and `@earendil-works/pi-tui`. Development and tests use `1.2.0`. Older hosts are not supported.
 - Spider uses `better-sqlite3`, a Node addon, and `sqlite-vec`, a platform library. Build the addon for pi's Node ABI.
 - If no native prebuild is available, `better-sqlite3` needs Python and a C or C++ toolchain for `node-gyp`.
@@ -208,7 +208,7 @@ Nothing fires while closed or asleep. Missed one-shot and cron triggers fire onc
 Intervals resume from their anchor without catch-up. Do not poll subagents with loops, because completion notices arrive on their own.
 
 Set `ui.footer=false` to turn off the agents widget and run selector starting with the next session. This does not turn off the usage footer.
-The [usage footer](docs/guide/usage.md) shows context percentage and window size, session credits, cache-hit rate as `CH`, and `month` as a whole percentage.
+The [usage footer](docs/guide/usage.md) shows context percentage and window size, session credits, the billing month as a whole percentage, and cache-hit rate as `CH`.
 It also shows input, output, cache-read, and cache-write tokens. Middle dots separate the fields.
 The usage guide covers the local ledger, account counter, collection health, and doctor diagnostics.
 
@@ -219,7 +219,7 @@ It shows credits by default. A switch changes the view to Tokens.
 
 To set a positive monthly credit budget, run `/spider config set usage.monthlyBudget <credits> --global`.
 To remove it, run `/spider config unset usage.monthlyBudget --global`.
-The footer's `month` field uses the budget when set, or the account allowance otherwise. It omits the field if neither is available.
+The footer's month field uses the budget when set, or the account allowance otherwise. It omits the field if neither is available.
 See [Usage dashboard](docs/guide/usage.md) for controls, correction, and recovery.
 
 ## Configuration
@@ -248,6 +248,14 @@ spider control command:"config" op:"set" key:"auxiliary.background_review.model"
 
 Common defaults include `organism.enabled:true`, `subagents.childMode:"rpc"`, and `ui.footer:true`.
 Both `memory.reviewer.enabled` and `skills.reviewer.enabled` default to `true`.
+
+`ui.intro` sets the opening animation when the startup header next appears:
+
+- `spin` (default): a tiny spider spins the web and climbs out.
+- `counterweight`: Hinge drops, swings, and settles on its thread.
+- `weave`: the web grows from its center without a spider.
+
+With reduced motion, the header shows the selected animation's final frame immediately.
 
 Usage keys are global only. `usage.footer` and `usage.counter.poll` default to `true`.
 `usage.alerts.sessionCredits` and `usage.alerts.runCredits` default to `0`, but alerts are not implemented.

@@ -542,7 +542,7 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar look on the curr
     expect(words.join(' ')).not.toMatch(/viewer|observer|console|\u21b3/i);
     for (const text of ['e2e-task1', 'planner']) expect(call(nodes.find(node => node.children.includes(text))!, 'font_family')).toEqual(['JetBrains Mono']);
     const pill = nodes.find(node => node.children.includes('planner'))!;
-    expect([call(pill, 'rounded'), call(pill, 'bg')]).toEqual([[999], ['#ffffff14']]);
+    expect([call(pill, 'rounded'), call(pill, 'bg')]).toEqual([[999], ['#82aaff33']]);
     const consoleNodes = all(render({ 'spider.kind': 'remote-console', 'spider.parent-name': 'planner' }, 'console'));
     const path = consoleNodes.find(node => node.children.includes('~/src/spider'))!;
     expect(call(path, 'tooltip')).toEqual(['~/src/spider']); expect(call(path, 'truncate')).toBeUndefined();

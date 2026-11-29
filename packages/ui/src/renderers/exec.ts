@@ -5,6 +5,10 @@ import type { ExecDetails, RenderCtx } from "./types.js";
 
 const CALL_CAP = 2;
 
+function lineCount(count: number): string {
+  return `${count} line${count === 1 ? "" : "s"}`;
+}
+
 function formatSize(bytes: number): string {
   return bytes < 1024 ? `${bytes}B` : bytes < 1024 * 1024
     ? `${(bytes / 1024).toFixed(1)}KB` : `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
@@ -76,7 +80,7 @@ export function renderExecResult(details: ExecDetails, ctx: RenderCtx): string[]
   // collapses multiple distinct failures down to just the first.
   if (details.failures && details.failures.length > 1) {
     const icon = statusIcon(theme, "fail");
-    const metaParts = [details.failures.join(", "), `${details.outLines} lines`];
+    const metaParts = [details.failures.join(", "), `${lineCount(details.outLines)}`];
     if (details.unknownCount) metaParts.push(`${details.unknownCount} unknown`);
     if (details.timedOutUnknown) metaParts.push("timed out · outcome unknown");
     out.push(trim(` ${icon} ${theme.fg("muted", metaParts.join(" · "))}`, width, ""));
@@ -100,8 +104,8 @@ export function renderExecResult(details: ExecDetails, ctx: RenderCtx): string[]
     const indeterminate = details.outcome === "unknown";
     out.push(trim(
       indeterminate
-        ? ` ${statusIcon(theme, "on")} ${theme.fg("muted", `${timeoutLabel("outcome unknown")} · ${details.outLines} lines`)}`
-        : ` ${statusIcon(theme, "on")} ${theme.fg("muted", `detached · pid ${d.pid ?? "?"} · exit unknown · ${details.outLines} lines so far`)}`,
+        ? ` ${statusIcon(theme, "on")} ${theme.fg("muted", `${timeoutLabel("outcome unknown")} · ${lineCount(details.outLines)}`)}`
+        : ` ${statusIcon(theme, "on")} ${theme.fg("muted", `detached · pid ${d.pid ?? "?"} · exit unknown · ${lineCount(details.outLines)} so far`)}`,
       width, ""));
     if (d.jobDir) out.push(trim(`${cardDetailIndent(theme.iconStyle)}${theme.fg("muted", `logs: ${d.jobDir}`)}`, width, ""));
     // m-1: both sinks now word this row's receipt disclosure identically —
@@ -132,7 +136,7 @@ export function renderExecResult(details: ExecDetails, ctx: RenderCtx): string[]
       details.outcome === "spawn-error" ? "spawn error" :
       details.outcome === "aborted" ? `aborted · exit ${details.exitCode}` :
       `exit ${details.exitCode}`;
-    const meta = [timeoutLabel(label), `${details.outLines} lines`];
+    const meta = [timeoutLabel(label), `${lineCount(details.outLines)}`];
     if (details.ms !== undefined) meta.push(`${details.ms}ms`);
     meta.push("logs retained");
     out.push(trim(` ${icon} ${theme.fg("muted", meta.join(" · "))}`, width, ""));
@@ -174,7 +178,7 @@ export function renderExecResult(details: ExecDetails, ctx: RenderCtx): string[]
     // F-1: a KNOWN signal/spawn-error batch failure that ALSO has at least one
     // genuinely unknown entry alongside it must disclose both facts — never
     // collapse the mix down to just the named failure.
-    const metaParts = [timeoutLabel(label), `${details.outLines} lines`];
+    const metaParts = [timeoutLabel(label), `${lineCount(details.outLines)}`];
     if (known && details.unknownCount) metaParts.push(`${details.unknownCount} unknown`);
     if (details.timedOutUnknown) metaParts.push("timed out · outcome unknown");
     out.push(trim(
@@ -187,7 +191,7 @@ export function renderExecResult(details: ExecDetails, ctx: RenderCtx): string[]
   }
 
   const icon = statusIcon(theme, details.ok ? "ok" : "fail");
-  const meta = [timeoutLabel(`exit ${details.exitCode}`), `${details.outLines} lines`];
+  const meta = [timeoutLabel(`exit ${details.exitCode}`), `${lineCount(details.outLines)}`];
   if (details.ms !== undefined) meta.push(`${details.ms}ms`);
   // M-c: mixed batch failure+unknown discloses BOTH facts, not just the
   // aggregate numeric failure.

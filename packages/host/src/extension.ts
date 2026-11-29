@@ -16,7 +16,7 @@ export { UsageRuntime } from "./usage/runtime.js";
 import { mountHerdr, effectiveHerdrConfigPath, standardHerdrConfigPath, type HerdrMount } from "./herdr/mount.js";
 import { routeKillAction } from "./herdr/kill-job.js";
 import { notifyHandler, parseNotificationInput } from "./notifications/action.js";
-import { checkDecisionScope, DECISION_DB_UNAVAILABLE, DECISION_NO_UI, executeDecisionAction, isDecisionDatabaseError } from "./decisions/actions";
+import { checkDecisionScope, DECISION_DB_UNAVAILABLE, DECISION_NO_UI, executeDecisionAction, isDecisionDatabaseError, presentDecisionArgs } from "./decisions/actions";
 import { nativeDecisionCwd, registerDecisionSessions, type DecisionSessionPorts } from "./decisions/session";
 import { DecisionDatabaseError, openDecisionStore } from "./decisions/store";
 import { installDecisionDelivery } from "./decisions/delivery";
@@ -865,12 +865,13 @@ async function dispatchWithDoctorSnapshot(
     const sessionId = sessionIdOf(ctx);
     const cwd = nativeDecisionCwd(ctx);
     if (!sessionId || !cwd) return { error: "Decisions and status require a native Pi session." };
-    const invalid = checkDecisionScope(params);
+    const local = presentDecisionArgs(params);
+    const invalid = checkDecisionScope(local);
     if (invalid) return invalid;
     const canPost = decisions?.canPost(ctx, sessionId) === true;
-    if (params.action === "ask" && params.op === "post" && !canPost) return { error: DECISION_NO_UI };
+    if (local.action === "ask" && local.op === "post" && !canPost) return { error: DECISION_NO_UI };
     let actionCtx: ActionCtx;
-    try { actionCtx = buildActionCtx(pi, { ...params, cwd }, sessionId, cwd); }
+    try { actionCtx = buildActionCtx(pi, { ...local, cwd }, sessionId, cwd); }
     catch (error) {
       if (isDecisionDatabaseError(error)) return { error: DECISION_DB_UNAVAILABLE };
       throw error;
@@ -883,7 +884,7 @@ async function dispatchWithDoctorSnapshot(
           if (active?.sessionId === sessionId) active.notify(change);
         },
       };
-      return await dispatch(params, actionCtx, ownedActions);
+      return await dispatch(local, actionCtx, ownedActions);
     } finally {
       for (const db of [actionCtx.db, actionCtx.repoDb, actionCtx.globalDb]) {
         try { db.close(); } catch { /* closing must not mask a committed write */ }

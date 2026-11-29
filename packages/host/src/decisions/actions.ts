@@ -25,6 +25,12 @@ export function isDecisionDatabaseError(error: unknown): boolean {
 const ASK_FIELDS = { post: DECISION_FIELD_NAMES, update: ["id", ...DECISION_FIELD_NAMES], withdraw: ["id", "reason"], list: [] } as const;
 const STATUS_FIELDS = { set: ["headline", "done", "now", "next", "risks"], view: [] } as const;
 
+export function presentDecisionArgs({ action, ...args }: SpiderArgs): SpiderArgs {
+  const clearsRecommendation = action === "ask" && args.op === "update";
+  return { action, ...Object.fromEntries(Object.entries(args).filter(([key, value]) =>
+    value != null || (clearsRecommendation && key === "recommended" && value === null))) };
+}
+
 /** Scope is checked before any project or accounting database can be opened. */
 export function checkDecisionScope(args: SpiderArgs): DecisionRefusal | undefined {
   const operations = args.action === "ask" ? ASK_FIELDS : STATUS_FIELDS;
@@ -33,8 +39,8 @@ export function checkDecisionScope(args: SpiderArgs): DecisionRefusal | undefine
     return { field: "op", error: `op: Choose ${Object.keys(operations).join(", ")}.` };
   }
   const allowed: readonly string[] = (operations as Record<string, readonly string[]>)[op];
-  for (const key of Object.keys(args)) {
-    if (key === "action" || key === "op" || allowed.includes(key)) continue;
+  for (const [key, value] of Object.entries(args)) {
+    if (value == null || key === "action" || key === "op" || allowed.includes(key)) continue;
     const field = /^[\w.-]+$/.test(key) ? key : "input";
     return { field, error: `${field}: Remove this field. This operation only uses the current session.` };
   }
@@ -95,7 +101,8 @@ function decisionFieldsOf(args: SpiderArgs): Record<string, unknown> {
     .filter(([, value]) => value !== undefined));
 }
 
-export function executeDecisionAction(args: SpiderArgs, access: DecisionAccess): DecisionToolResult {
+export function executeDecisionAction(input: SpiderArgs, access: DecisionAccess): DecisionToolResult {
+  const args = presentDecisionArgs(input);
   const invalid = checkDecisionScope(args);
   if (invalid) return invalid;
   const { store, canPost, onChange } = access;

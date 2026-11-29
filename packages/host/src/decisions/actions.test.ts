@@ -166,6 +166,29 @@ describe("registered decision actions", () => {
     expect(openProjectStore(h.id).list()).toHaveLength(8);
   });
 
+  it("treats nullish scope placeholders as absent", async () => {
+    const h = mounted();
+    await h.start();
+    expect((await h.run({ ...post, cwd: undefined, on: null, session: undefined, scope: null, extra: null })).details)
+      .toMatchObject({ id: "D1" });
+    expect((await h.run({ ...list, recommended: null, title: undefined })).details)
+      .toMatchObject({ open: [{ id: "D1" }], closed: [] });
+  });
+
+  it("treats nullish optional values as omitted except for clearing a recommendation on update", async () => {
+    const h = mounted();
+    await h.start();
+    expect((await h.run({ ...post, recommended: null, multiSelect: null, waiting: undefined })).details)
+      .toMatchObject({ id: "D1" });
+    expect((await h.run({ ...update, recommended: { label: "Write-through", reason: "Fresher counts." } })).isError).toBe(false);
+    expect((await h.run({ ...update, title: null, options: undefined, recommended: null })).isError).toBe(false);
+    const [row] = openProjectStore(h.id).list();
+    expect(row).toMatchObject({ title: post.title, options, multiSelect: false, waiting: false, revision: 3 });
+    expect(row.recommended).toBeUndefined();
+    expect((await h.run({ ...status, risks: null })).details).toMatchObject({ version: 1 });
+    expect(openProjectStore(h.id).viewStatus()?.report).not.toHaveProperty("risks");
+  });
+
   it("refuses invalid fields before saving", async () => {
     const h = mounted();
     await h.start();

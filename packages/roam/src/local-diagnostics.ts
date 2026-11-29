@@ -520,7 +520,7 @@ export function localPendingMoveDiagnostics(root: string): Diagnostic[] {
 }
 
 /** Relay diagnostics use only local, private observations. They never dial a peer. */
-export function localRelayDiagnostics(root: string, config: RoamConfig, nowMs: number = Date.now()): Diagnostic[] {
+export function localRelayDiagnostics(root: string, config: RoamConfig, atMs?: number): Diagnostic[] {
   if (!config.enabled || config.intercom.enabled) return [];
   let routes: V0Routes;
   try { routes = readV0Routes(root, config); }
@@ -532,9 +532,11 @@ export function localRelayDiagnostics(root: string, config: RoamConfig, nowMs: n
   }
   if (routes.version !== 2) return [];
   const known = [...routes.sendTo, ...routes.acceptFrom, ...config.peers];
-  const age = (time: number) => `${Math.max(0, nowMs - time)}ms`;
   function link(direction: "in" | "out", id: string): Diagnostic {
     const observed = readRelayObservation(root, direction, id);
+    // A snapshot published during the read is not a clock rollback.
+    const nowMs = atMs ?? Date.now();
+    const age = (time: number) => `${Math.max(0, nowMs - time)}ms`;
     const alias = known.find(peer => peer.machineId === id)?.alias ?? observed?.alias ?? id;
     const stale = observed?.expiresAtMs != null && (nowMs >= observed.expiresAtMs || nowMs < observed.observedAtMs);
     const state = stale ? "down" : observed?.state ?? "down";

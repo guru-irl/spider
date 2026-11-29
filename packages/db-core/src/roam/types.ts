@@ -16,6 +16,7 @@ export type Json = null | boolean | number | string | Json[] | { [key: string]: 
 export type JsonObject = { [key: string]: Json };
 export interface Hlc { ms: number; count: number; machine: MachineId; stream: string }
 export interface Home { sessionId: string; machineId: MachineId; epoch: number; moveId: string | null; updatedAt: number }
+export type ReplicationHome = Home | null | "conflict" | "unknown";
 export interface Change {
   changeId: string; entity: Entity; rowKey: string; op: "put" | "delete"; clock: Hlc;
   writerSession: string | null; writerEpoch: number | null; schema: 14; body: JsonObject | null;

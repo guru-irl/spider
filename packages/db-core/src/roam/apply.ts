@@ -9,7 +9,7 @@ import { DESCRIPTORS } from "./descriptors";
 import { compareHlc, observeHlc } from "./hlc";
 import { readLocal, writeLocal } from "./local-state";
 import { hubMayPublishHome, peerMayRecordOriginConflict, peerMayWrite, peerRowSkip, stagePeerMemoryBody } from "./row-authority";
-import type { ApplyReceipt, Change, Descriptor, Entity, Hlc, Home, JsonObject, MachineId, RecordChange, ReplicaEffects, ReplicaWriter, StoreKey, ValidatedBatch } from "./types";
+import type { ApplyReceipt, Change, Descriptor, Entity, Hlc, JsonObject, MachineId, RecordChange, ReplicaEffects, ReplicaWriter, ReplicationHome, StoreKey, ValidatedBatch } from "./types";
 
 const MAX_FUTURE_SKEW_MS = 5 * 60 * 1000;
 // Match the memory package's default without making replication enforce write limits.
@@ -65,7 +65,7 @@ interface StoredChange extends ClockRow {
   writer_epoch: number | null; schema_version: 14; portable_json: string | null;
 }
 type BaseRow = { rowid: number; body: JsonObject };
-type SessionHome = (sessionId: string) => Home | null | "unknown";
+type SessionHome = (sessionId: string) => ReplicationHome;
 
 /** Read the private snapshot again so replacement after validation cannot change the import. */
 function readChanges(batch: ValidatedBatch): RecordChange[] {
@@ -155,16 +155,17 @@ function authorizePeerChange(db: Db, change: Change, old: Version | undefined, s
   } : null;
   const sessionId = existing ? existing.sessionId : change.writerSession;
   const home = sessionId === null ? null : sessionHome(sessionId);
-  const unhomedSession = home === null && change.entity === "sessions" && change.op === "put";
-  if (!existing && sessionId !== null && home === null && change.op === "put") {
+  const unhomed = home === null || home === "conflict";
+  const unhomedSession = unhomed && change.entity === "sessions" && change.op === "put";
+  if (!existing && sessionId !== null && unhomed && change.op === "put") {
     if (unhomedSession) {
       if (change.body!.origin_machine !== sender) return false;
     } else {
       const session = db.prepare("SELECT origin_machine FROM sessions WHERE id=?").get(sessionId) as { origin_machine: string } | undefined;
-      if (session && session.origin_machine !== sender) return false;
+      if (session ? session.origin_machine !== sender : home === "conflict") return false;
     }
   }
-  if (peerMayWrite(sender, change, existing, home)) return true;
+  if (peerMayWrite(sender, change, existing, unhomed ? null : home)) return true;
   if (unhomedSession && before && typeof before.body.origin_machine === "string" &&
       peerMayRecordOriginConflict(sender, hub, change.body!.origin_machine as string,
         { origin: before.body.origin_machine, author: old?.origin_machine ?? null })) {
@@ -204,7 +205,7 @@ function clearTodoCollision(
   const tracked = db.prepare(`SELECT 1 FROM roam_changes WHERE entity = 'todos' AND row_key = ?
     UNION ALL SELECT 1 FROM roam_versions WHERE entity = 'todos' AND row_key = ? LIMIT 1`).get(collision.uuid, collision.uuid);
   const home = tracked ? null : sessionHome(sessionId);
-  const foreign = home !== null && home !== "unknown" && home.sessionId === sessionId &&
+  const foreign = home !== null && typeof home === "object" && home.sessionId === sessionId &&
     isRoamUuid(home.machineId) && home.machineId !== localMachine && (peer === null || home.machineId === peer);
   if (tracked || !foreign) throw new Error(`Roaming todo collision between ${collision.uuid} and ${change.rowKey}`);
   const before = baseRow(db, DESCRIPTORS.todos, collision.uuid);

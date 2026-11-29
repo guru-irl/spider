@@ -48,13 +48,13 @@ Roaming needs Herdr on each machine, and your Mac's Herdr must reach each machin
 
 Save project conventions and preferences so a new session doesn't have to rediscover them. Spider can propose new memories and skills from session activity. Background proposals wait for your approval before they take effect.
 
-![A pi transcript with spider tool results and a subagent completion card](docs/assets/readme/transcript.png)
+![A pi transcript with memory search results, a completed subagent, and an exec result](docs/assets/readme/transcript.png)
 
 ### Hand off independent work
 
 Give separate tasks to subagents that can work in parallel. For example, one can review a diff while another checks the docs. Each run reports its result to the parent session. Open `/agents` to see the runs.
 
-![Spider showing multiple subagent runs and their statuses](docs/assets/readme/subagents.png)
+![A pi transcript and agents footer showing running, completed, and failed subagents](docs/assets/readme/subagents.png)
 
 ### Find answers without loading whole files
 
@@ -64,7 +64,7 @@ Search project notes, indexed files and web pages, past sessions, and todos in o
 
 Spider ships two skill collections, adapted to pi and the `spider` tool. Spider's instructions ask the agent to load a matching skill before it acts, and you can run one yourself with `/skill:<name>`.
 
-![The why skill investigates a paging decision and answers with commit and issue citations](docs/assets/readme/skills.png)
+![The why skill investigates stock alert paging and answers with commit and issue citations](docs/assets/readme/skills.png)
 
 - [superpowers](https://github.com/obra/superpowers) by Jesse Vincent: 14 workflow skills, including brainstorming, writing plans, test-driven development, systematic debugging, and requesting and receiving code review. See the [skill list](packages/superpowers/README.md).
 - [pstack](https://github.com/cursor/plugins) by Lauren Tan, through Michael Denyer's [pstack-claude](https://github.com/michael-denyer/pstack-claude) port: 33 skills. `how`, `why`, and `teach` explain code and the decisions behind it, `unslop` and `technical-writing` tighten prose, `ketchup` catches you up on a long chat, and 24 short engineering principles guide everyday choices. See the [skill list](packages/pstack/README.md).

@@ -10,7 +10,7 @@ const OSC_START = "\x1b]133;A\x07";
 const OSC_END = "\x1b]133;B\x07\x1b]133;C\x07";
 type Container = Component & { children: Component[] };
 type Options = { inputBand: boolean; theme: () => Theme; iconStyle: () => IconStyle };
-type Decorator = (this: Container, render: Component["render"], width: number, options: Options) => string[];
+type Decorator = (this: Container, render: Component["render"], width: number, options: Options) => ReturnType<Component["render"]>;
 type Slot = { options?: Options; decorate: Decorator };
 
 function patch(prototype: Container | undefined, options: Options, decorate: Decorator): () => void {

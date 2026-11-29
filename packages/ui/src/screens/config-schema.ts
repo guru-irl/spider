@@ -41,19 +41,19 @@ export const CONFIG_SCHEMA: ConfigGroup[] = [
 	]},
 	{ id: "memory", label: "Memory", fields: [
 		{ key: "memory.snapshotCharCap", label: "Snapshot char cap", type: "number", default: "unlimited", min: 500, max: 40000, description: "Optional explicit snapshot body limit. By default inject all active memory; a lower cap may omit entries and reports their count." },
-		{ key: "memory.reviewer.enabled", label: "Review remembers", type: "boolean", default: true, description: "Review foreground memory proposals before saving. Failures store as requested." },
-		{ key: "memory.reviewer.model", label: "Reviewer model", type: "string", default: "github-copilot/gpt-6-luna", description: "Authenticated provider/model for the foreground memory reviewer." },
-		{ key: "memory.reviewer.thinking", label: "Reviewer thinking", type: "enum", default: "medium", enum: [], description: "Reasoning level for this reviewer, independent of learner and session thinking." },
-		{ key: "memory.reviewer.timeoutMs", label: "Reviewer timeout (ms)", type: "number", default: 45000, min: 1000, max: 120000, description: "Maximum wait before the proposed memory is stored as requested." },
+		{ key: "memory.reviewer.enabled", label: "Review remembers", type: "boolean", default: true, scope: "global", description: "Review foreground memory proposals before saving. Failures store as requested." },
+		{ key: "memory.reviewer.model", label: "Reviewer model", type: "string", default: "github-copilot/gpt-6-luna", scope: "global", description: "Authenticated provider/model for the foreground memory reviewer." },
+		{ key: "memory.reviewer.thinking", label: "Reviewer thinking", type: "enum", default: "medium", enum: [], scope: "global", description: "Reasoning level for this reviewer, independent of learner and session thinking." },
+		{ key: "memory.reviewer.timeoutMs", label: "Reviewer timeout (ms)", type: "number", default: 45000, min: 1000, max: 120000, scope: "global", description: "Maximum wait before the proposed memory is stored as requested." },
 	]},
 	{ id: "embeddings", label: "Embeddings", fields: [
 		{ key: "embeddings.drain", label: "Background drain", type: "boolean", default: true, description: "Drain repo and content embeddings in parent sessions using an off-thread model worker." },
 	] },
 	{ id: "skills", label: "Skill reviewer", fields: [
-		{ key: "skills.reviewer.enabled", label: "Review skill proposals", type: "boolean", default: true, description: "Gate skill proposals. When disabled, learner skill proposals are off; agent requests stage with review skipped." },
-		{ key: "skills.reviewer.model", label: "Reviewer model", type: "string", default: "github-copilot/gpt-6-luna", description: "Authenticated provider/model for skill review." },
-		{ key: "skills.reviewer.thinking", label: "Reviewer thinking", type: "enum", default: "xhigh", enum: [], description: "Reasoning level for this reviewer, independent of learner and session thinking." },
-		{ key: "skills.reviewer.timeoutMs", label: "Reviewer timeout (ms)", type: "number", default: 180000, min: 1000, max: 600000, description: "Maximum skill review wait. Deterministic failures always reject." },
+		{ key: "skills.reviewer.enabled", label: "Review skill proposals", type: "boolean", default: true, scope: "global", description: "Gate skill proposals. When disabled, learner skill proposals are off; agent requests stage with review skipped." },
+		{ key: "skills.reviewer.model", label: "Reviewer model", type: "string", default: "github-copilot/gpt-6-luna", scope: "global", description: "Authenticated provider/model for skill review." },
+		{ key: "skills.reviewer.thinking", label: "Reviewer thinking", type: "enum", default: "xhigh", enum: [], scope: "global", description: "Reasoning level for this reviewer, independent of learner and session thinking." },
+		{ key: "skills.reviewer.timeoutMs", label: "Reviewer timeout (ms)", type: "number", default: 180000, min: 1000, max: 600000, scope: "global", description: "Maximum skill review wait. Deterministic failures always reject." },
 	]},
 	{ id: "reload", label: "Reload", fields: [
 		{ key: "reload.auto", label: "Automatic reload", type: "boolean", default: true, description: "Reload idle interactive sessions after an update. Changes apply live." },

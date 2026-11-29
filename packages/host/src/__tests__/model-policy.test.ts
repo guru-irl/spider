@@ -89,7 +89,7 @@ describe("host model policy", () => {
 
   it("falls back to Luna xhigh for skill review when the configured model is not a string", async () => {
     toolFixture();
-    controlConfig("set", cwd, "skills.reviewer.model", null);
+    controlConfig("set", cwd, "skills.reviewer.model", null, "global");
     const handle = { provider: "github-copilot", id: "gpt-6-luna", reasoning: true, thinkingLevelMap: { xhigh: "xhigh" } };
     let requestedThinking: unknown;
     const reviewRegistry = {
@@ -104,7 +104,7 @@ describe("host model policy", () => {
       const response = await options.reviewer!({ name: "candidate", body: "body", origin: "agent" }, [], new AbortController().signal, "rubric");
       expect(response).toBe("review response");
       expect(requestedThinking).toBe("xhigh");
-    } finally { controlConfig("unset", cwd, "skills.reviewer.model"); }
+    } finally { controlConfig("unset", cwd, "skills.reviewer.model", undefined, "global"); }
   });
 
   it("offers exactly the shipped model-policy roles in the config UI", () => {

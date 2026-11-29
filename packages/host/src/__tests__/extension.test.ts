@@ -93,8 +93,8 @@ describe("control config scoped edits", () => {
   let globalFile: string;
   let localFile: string;
   let run: (args: Record<string, unknown>) => Promise<any>;
-  const globalConfig = { "ui.footer": true, "memory.reviewer.model": "provider/global", "memory.snapshotCharCap": 1000 };
-  const localConfig = { "ui.footer": false, "memory.reviewer.model": "provider/local", "memory.snapshotCharCap": 500 };
+  const globalConfig = { "ui.footer": true, "compaction.summaryModel": "provider/global", "memory.snapshotCharCap": 1000 };
+  const localConfig = { "ui.footer": false, "compaction.summaryModel": "provider/local", "memory.snapshotCharCap": 500 };
   const read = (file: string) => JSON.parse(readFileSync(file, "utf8"));
 
   beforeEach(() => {
@@ -120,18 +120,18 @@ describe("control config scoped edits", () => {
 
   it("writes a global set only to the global fixture and reports the local shadow", async () => {
     const localBefore = readFileSync(localFile, "utf8");
-    const result = await run({ op: "set", key: "memory.reviewer.model", value: "provider/new", scope: "global" });
-    expect(read(globalFile)).toEqual({ ...globalConfig, "memory.reviewer.model": "provider/new" });
+    const result = await run({ op: "set", key: "compaction.summaryModel", value: "provider/new", scope: "global" });
+    expect(read(globalFile)).toEqual({ ...globalConfig, "compaction.summaryModel": "provider/new" });
     expect(readFileSync(localFile, "utf8")).toBe(localBefore);
     expect(result.details).toMatchObject({ ok: true, scope: "global", file: globalFile, shadowedBy: "local" });
   });
 
   it("does not report a shadow when the local layer lacks the globally set key", async () => {
     writeFileSync(localFile, JSON.stringify({ "ui.footer": false }));
-    const result = await run({ op: "set", key: "memory.reviewer.model", value: "provider/new", scope: "global" });
+    const result = await run({ op: "set", key: "compaction.summaryModel", value: "provider/new", scope: "global" });
     expect(result.details).toMatchObject({ ok: true, scope: "global", file: globalFile });
     expect(result.details.shadowedBy).toBeUndefined();
-    expect((await run({ op: "get", key: "memory.reviewer.model" })).details).toMatchObject({ value: "provider/new", source: "global" });
+    expect((await run({ op: "get", key: "compaction.summaryModel" })).details).toMatchObject({ value: "provider/new", source: "global" });
   });
 
   it.each([undefined, "repo"])("keeps scope %s sets local and reports the destination", async (scope) => {
@@ -155,7 +155,7 @@ describe("control config scoped edits", () => {
 
   it("removes a non-limit key from global without changing local and reports the shadow", async () => {
     const localBefore = readFileSync(localFile, "utf8");
-    const result = await run({ op: "unset", key: "memory.reviewer.model", scope: "global" });
+    const result = await run({ op: "unset", key: "compaction.summaryModel", scope: "global" });
     expect(read(globalFile)).toEqual({ "ui.footer": true, "memory.snapshotCharCap": 1000 });
     expect(readFileSync(localFile, "utf8")).toBe(localBefore);
     expect(result.details).toMatchObject({ ok: true, op: "unset", scope: "global", file: globalFile, shadowedBy: "local" });
@@ -163,20 +163,20 @@ describe("control config scoped edits", () => {
 
   it.each([undefined, "repo"])("removes a non-limit key locally with scope %s instead of storing unlimited", async (scope) => {
     const globalBefore = readFileSync(globalFile, "utf8");
-    const result = await run({ op: "unset", key: "memory.reviewer.model", scope });
+    const result = await run({ op: "unset", key: "compaction.summaryModel", scope });
     expect(read(localFile)).toEqual({ "ui.footer": false, "memory.snapshotCharCap": 500 });
     expect(readFileSync(globalFile, "utf8")).toBe(globalBefore);
     expect(result.details).toMatchObject({ ok: true, op: "unset", scope: "local", file: localFile });
-    expect((await run({ op: "get", key: "memory.reviewer.model" })).details).toMatchObject({ value: "provider/global", source: "global" });
+    expect((await run({ op: "get", key: "compaction.summaryModel" })).details).toMatchObject({ value: "provider/global", source: "global" });
   });
 
   it("removes numeric keys that do not accept unlimited", async () => {
-    writeFileSync(globalFile, JSON.stringify({ "memory.reviewer.timeoutMs": 20000 }));
-    writeFileSync(localFile, JSON.stringify({ "memory.reviewer.timeoutMs": 30000 }));
-    const result = await run({ op: "unset", key: "memory.reviewer.timeoutMs" });
+    writeFileSync(globalFile, JSON.stringify({ "compaction.fileListCap": 20000 }));
+    writeFileSync(localFile, JSON.stringify({ "compaction.fileListCap": 30000 }));
+    const result = await run({ op: "unset", key: "compaction.fileListCap" });
     expect(result.details.ok).toBe(true);
     expect(read(localFile)).toEqual({});
-    expect((await run({ key: "memory.reviewer.timeoutMs" })).details).toMatchObject({ value: 20000, source: "global" });
+    expect((await run({ key: "compaction.fileListCap" })).details).toMatchObject({ value: 20000, source: "global" });
   });
 
   it.each([undefined, "repo", "global"])("preserves unlimited snapshot-cap unset behaviour with scope %s", async (scope) => {

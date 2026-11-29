@@ -110,15 +110,31 @@ it("journal pruning is bounded and respects retained sync references", () => {
   const start = performance.now(), cpuStart = process.cpuUsage();
   const { file } = fixture(), journal = openJournal(file);
   const setupMs = performance.now() - start;
-  let beginMs = 0, recordMs = 0;
-  for (let i = 0; i < 260; i++) { const id = `read-${i}`; let t = performance.now(); journal.begin({ ...operation, id, kind: "cursor", args: {} }); beginMs += performance.now() - t; t = performance.now(); journal.record(id, "done", { value: { lastSeq: 0 } }); recordMs += performance.now() - t; }
+  const seedStart = performance.now();
+  journal.begin({ ...operation, id: "read-0", kind: "cursor", args: {} });
+  journal.record("read-0", "done", { value: { lastSeq: 0 } });
+  // Copy a real completed operation in one transaction; this test targets pruning,
+  // not the cost of hundreds of individually durable journal writes.
+  const db = openDb(file);
+  try {
+    const copyOperation = db.prepare(`INSERT INTO roam_operations
+      (operation_id, machine_id, expected_epoch, kind, digest, result_json, references_json, released, completed_at)
+      SELECT ?, machine_id, expected_epoch, kind, digest, result_json, references_json, released, completed_at
+      FROM roam_operations WHERE operation_id = 'read-0'`);
+    const copyAction = db.prepare(`INSERT INTO roam_operation_actions (operation_id, action, result_json)
+      SELECT ?, action, result_json FROM roam_operation_actions WHERE operation_id = 'read-0'`);
+    db.raw.transaction(() => {
+      for (let i = 1; i < 260; i++) { copyOperation.run(`read-${i}`); copyAction.run(`read-${i}`); }
+    }).immediate();
+  } finally { db.close(); }
+  const seedMs = performance.now() - seedStart;
   const old = Date.now() + 2000;
   const pruneStart = performance.now();
   expect(journal.prune(old, 1000, id => id === "read-0")).toHaveLength(255);
   expect(journal.prune(old, 1000, id => id === "read-0")).toHaveLength(4);
   const pruneMs = performance.now() - pruneStart;
   expect(journal.read("read-0")).toHaveLength(1);
-  console.log("JOURNAL_PROFILE", JSON.stringify({setupMs, beginMs, recordMs, pruneMs, totalMs: performance.now() - start, cpu: process.cpuUsage(cpuStart)}));
+  console.log("JOURNAL_PROFILE", JSON.stringify({setupMs, seedMs, pruneMs, totalMs: performance.now() - start, cpu: process.cpuUsage(cpuStart)}));
 }, 5000);
 it("bounded journal sweeps advance past retained artifacts after reopening", () => {
   const { file } = fixture(), journal = openJournal(file);

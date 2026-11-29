@@ -55,7 +55,7 @@ function snapshotCall(options: CallOptions): CallOptions {
 }
 function privateProtocol(argv: readonly string[]): boolean {
   return argv[0] === 'roam' && (argv[1] === 'agent' || argv[1] === 'observe' || argv[1] === 'artifact' && argv[2] === 'receive' ||
-    argv[1] === 'intercom' && (argv[2] === 'exchange' || argv[2] === 'revoke-local' || argv[2] === 'setup-local' || argv[2] === 'observe-fence' || argv[2] === 'cleanup-local' || argv[2] === 'start-broker' || argv[2] === 'repair-units'));
+    argv[1] === 'intercom' && (argv[2] === 'exchange' || argv[2] === 'revoke-local' || argv[2] === 'setup-local' || argv[2] === 'observe-fence' || argv[2] === 'cleanup-local' || argv[2] === 'start-broker'));
 }
 function remoteArgs(peer: Peer, argv: readonly string[]): string[] {
   return ['/usr/bin/env', `SPIDER_ROAM_PI=${peer.pi}`, ...(peer.agentDir ? [`PI_CODING_AGENT_DIR=${peer.agentDir}`] : []),

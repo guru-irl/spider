@@ -19,7 +19,6 @@ import { provisionIntercomEnrollment } from "../intercom-enrollment";
 import { inspectLocalIntercomDoctor } from "../intercom-doctor";
 import { HELPER_EXCHANGE_FEATURE, FEDERATION_NOTICE_ACK_FEATURE } from "@spider/intercom/protocol";
 import { parseConfig } from "../config";
-import { main as roamMain } from "../cli";
 import { openDb, migrate } from "@spider/db-core";
 import { startHubControl } from "../control-socket";
 import * as controls from "../production-controls";
@@ -110,7 +109,6 @@ function fixture() {
       return { machineId: claimMachineIdentity(global, peer.machineId), coreId: "fixture-core" };
     } },
     transfer: {
-      async reconcilePairUnits(_peer: Peer) {},
       async repairAgentDirectory(_peer: Peer) {
         events.push("private-mode-repair");
         const repairs = inspectAgentPrivateModes(destination, true).map(entry => ({ ...entry, path: entry.path.replace(destination, virtual.agentDir) }));
@@ -235,10 +233,9 @@ it("legacy pair refusal rechecks state after consent before publishing an identi
 });
 
 it("clean provisioning installs without attempting to re-arm a pair service", async () => {
-  const f = fixture(); f.state.verified = true; let repairs = 0;
-  f.ports.transfer.reconcilePairUnits = async () => { repairs++; };
+  const f = fixture(); f.state.verified = true;
   const outcome = await provision!(f.request("clean-no-pair-repair", false, [], []), f.ports);
-  expect({ code: outcome.code, reason: outcome.reason, repairs }).toEqual({ code: 0, reason: "installed", repairs: 0 });
+  expect(outcome).toMatchObject({ code: 0, reason: "installed" });
   expect(f.events).toContain("identity");
   expect(f.events).toContain("release");
 });
@@ -283,28 +280,20 @@ it("reprovision refuses a stopped enrolled pair without changing either service"
       async executeProvision(_target: Peer, request: { enabled: boolean }) { return { enabled: request.enabled }; } } as never);
     const blocked = await controls.enableRoaming(f.root, () => process.execPath);
     expect(blocked).toMatchObject({ code: 1, reason: "preflight-failed:box-1.invalid:intercom-pair-unit-unavailable",
-      issues: [expect.objectContaining({ repairCommand: "spider roam provision box-1.invalid" })] });
+      issues: [expect.objectContaining({ repairCommand: "See docs/guide/roaming-upgrade.md" })] });
     expect(owned.state).toBe("inactive");
     f.state.verified = true; f.state.hubEnabled = false;
     f.value.legacyPairs = inspectLegacyPairUpgrade(pair.target.globalRoot).inventory.status;
     expect(f.value.legacyPairs).toBe("legacy-upgrade-blocked");
-    const transfer = { ...f.ports.transfer, async reconcilePairUnits(target: Peer) {
-      expect(target.machineId).toBe(pair.target.machineId);
-      let out = "";
-      expect(await roamMain(["--global-root", pair.target.globalRoot, "roam", "intercom", "repair-units"],
-        { out: text => { out += text; }, err: () => {} }, { pairPorts: local })).toBe(0);
-      const reply = JSON.parse(out);
-      if (!reply.ok) throw Object.assign(new Error("pair repair failed"), { code: reply.reason });
-    } };
     const request = { ...f.request("repair-pair", false, [], []), peer,
       operation: { ...f.request("repair-pair").operation, machineId: peer.machineId } };
-    expect(await provision!(request, { ...f.ports, transfer })).toMatchObject({ code: 1, reason: "legacy-pair-present" });
+    expect(await provision!(request, f.ports)).toMatchObject({ code: 1, reason: "legacy-pair-present" });
     expect(owned.state).toBe("inactive");
     expect(f.events).not.toContain("identity"); expect(f.events).not.toContain("release");
-    expect(await provision!(request, { ...f.ports, transfer })).toMatchObject({ code: 1, reason: "legacy-pair-present" });
+    expect(await provision!(request, f.ports)).toMatchObject({ code: 1, reason: "legacy-pair-present" });
     expect(owned.state).toBe("inactive");
     const fresh = { ...request, operation: { ...request.operation, id: "repair-pair-again" } };
-    expect(await provision!(fresh, { ...f.ports, transfer })).toMatchObject({ code: 1, reason: "legacy-pair-present" });
+    expect(await provision!(fresh, f.ports)).toMatchObject({ code: 1, reason: "legacy-pair-present" });
     expect(owned.state).toBe("inactive");
     expect(foreign).toEqual({ name: "foreign.service", file: "/home/fixture/foreign.service", pid: 0, state: "inactive", members: [] });
     expect(pair.calls.some(call => call.includes("foreign.service"))).toBe(false);
@@ -312,22 +301,12 @@ it("reprovision refuses a stopped enrolled pair without changing either service"
   } finally { await hubSocket?.close(); cleanupPairScenarios(); }
 }, 15000);
 
-it.each(["intercom-unit-mismatch", "revocation-pending"])("provisions cleanly without requesting pair-unit repair that would report %s", async code => {
-  const f = fixture(); f.state.verified = true; f.write(f.source, "settings.json", "{}");
-  f.ports.transfer.reconcilePairUnits = async () => { throw Object.assign(new Error("fixture refusal"), { code }); };
-  const outcome = await provision!(f.request(`pair-refusal-${code}`), f.ports);
-  expect(outcome).toMatchObject({ code: 0, reason: "installed" });
-  expect(f.systemctl).not.toContainEqual(["--user", "enable", "spider-roam-supervisor.service"]);
-  expect(f.state.boxEnabled).toBe(true);
-  expect(f.journal.read(`pair-refusal-${code}`).some(row => row.action === "done")).toBe(true);
-});
-
-it("declining consent does not attempt pair-unit repair", async () => {
-  const f = fixture(); let repairs = 0; f.write(f.source, "settings.json", "{}");
+it("declining consent does not change provisioning state", async () => {
+  const f = fixture(); f.write(f.source, "settings.json", "{}");
   f.ports.confirm = async () => false;
-  f.ports.transfer.reconcilePairUnits = async () => { repairs++; };
   expect(await provision!(f.request("pair-no-consent"), f.ports)).toMatchObject({ code: 1, reason: "consent-refused" });
-  expect(repairs).toBe(0);
+  expect(f.events).not.toContain("identity");
+  expect(f.events).not.toContain("release");
 });
 
 it("declining consent leaves repairable destination modes unchanged", async () => {

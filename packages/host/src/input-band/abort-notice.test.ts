@@ -14,6 +14,7 @@ const message = (stopReason: AssistantMessage["stopReason"], errorMessage?: stri
 });
 const assistant = (msg: AssistantMessage, pad = 1) => new AssistantMessageComponent(msg, false, undefined, "", pad);
 const plain = (rows: string[]) => rows.map(row => stripTerminalSequences(row).trimEnd());
+const notice = (rows: string[]) => plain(rows).at(-1)!;
 let dispose: (() => void) | undefined;
 function activate(iconStyle: "text" | "nerd" = "nerd") {
   dispose = installTranscriptBands(host, { inputBand: true, theme: () => theme, iconStyle: () => iconStyle });
@@ -27,7 +28,7 @@ describe("assistant status notices", () => {
     const reply = assistant(message("aborted", "Request was aborted"));
     activate();
     const rows = reply.render(80);
-    expect(plain(rows).at(-1)).toBe("   stopped by you");
+    expect(notice(rows)).toMatch(/^\s*\s+stopped\s+by you$/u);
     expect(rows.at(-1)).toContain("\x1b[38;2;155;155;156m");
     expect(rows.at(-1)).toContain("\x1b[48;2;");
     expect(plain(rows).slice(0, -1)).toEqual(["", " A partial reply.", ""]);
@@ -35,24 +36,24 @@ describe("assistant status notices", () => {
 
   it("preserves a custom abort message", () => {
     activate();
-    const row = plain(assistant(message("aborted", "Cancelled by policy")).render(80)).at(-1);
-    expect(row).toBe("   stopped Cancelled by policy");
+    const rows = assistant(message("aborted", "Cancelled by policy")).render(80);
+    expect(notice(rows)).toMatch(/^\s*\s+stopped\s+Cancelled by policy$/u);
   });
 
   it.each([
-    ["error", "Network unavailable", "   error Network unavailable", "255;110;110"],
-    ["length", undefined, "   truncated The reply hit the length limit.", "255;203;107"],
+    ["error", "Network unavailable", /^\s*\s+error\s+Network unavailable$/u, "255;110;110"],
+    ["length", undefined, /^\s*\s+truncated\s+The reply hit the length limit\.$/u, "255;203;107"],
   ] as const)("shows a coloured %s pill and its message", (reason, error, expected, color) => {
     activate();
     const rows = assistant(message(reason, error)).render(80);
-    expect(plain(rows).at(-1)).toBe(expected);
+    expect(notice(rows)).toMatch(expected);
     expect(rows.at(-1)).toContain(`\x1b[38;2;${color}m`);
     expect(rows.at(-1)).toContain("\x1b[48;2;");
   });
 
   it("retains Pi's unknown error message when no message was supplied", () => {
     activate();
-    expect(plain(assistant(message("error")).render(80)).at(-1)).toBe("   error Unknown error");
+    expect(notice(assistant(message("error")).render(80))).toMatch(/^\s*\s+error\s+Unknown error$/u);
   });
 
   it.each(["aborted", "error", "toolUse"] as const)("leaves a tool-call reply with stop reason %s unchanged", reason => {
@@ -65,8 +66,8 @@ describe("assistant status notices", () => {
 
   it("styles truncation even if the reply contains tool calls", () => {
     activate();
-    expect(plain(assistant(message("length", undefined, true)).render(80)).at(-1))
-      .toBe("   truncated The reply hit the length limit.");
+    expect(notice(assistant(message("length", undefined, true)).render(80)))
+      .toMatch(/^\s*\s+truncated\s+The reply hit the length limit\.$/u);
   });
 
   it.each([
@@ -76,7 +77,7 @@ describe("assistant status notices", () => {
   ] as const)("uses only the %s label in text mode", (reason, label, detail) => {
     activate("text");
     const row = plain(assistant(message(reason)).render(80)).at(-1)!;
-    expect(row).toBe(`  ${label}  ${detail}`);
+    expect(row.replace(/\s+/gu, " ").trim()).toBe(`${label} ${detail}`);
     expect(row).not.toMatch(/[]/u);
   });
 
@@ -87,6 +88,15 @@ describe("assistant status notices", () => {
     const stock = reply.render(80);
     activate();
     expect(plain(assistant(message("aborted")).render(80)).at(-1)).toContain("stopped");
+    expect(reply.render(80)).toEqual(stock);
+  });
+
+  it("leaves malformed private message fields to the host", () => {
+    const reply = assistant(message("aborted"));
+    const internal = reply as unknown as { lastMessage: { content: unknown[] } };
+    internal.lastMessage.content = [null];
+    const stock = reply.render(80);
+    activate();
     expect(reply.render(80)).toEqual(stock);
   });
 

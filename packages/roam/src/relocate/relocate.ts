@@ -1,6 +1,7 @@
 import type { Clock } from "../contracts";
 import { AwayHomeRecoveryRequired, MacSessionOccupied } from "./home-refusals";
 import { projectSessionStatus } from "./session-stop-store";
+import { installConfigChanges, type WorkspaceConfigHold } from "./project-config";
 import type { SessionStatus } from "./session-stop-types";
 import type {
   CapturedSession, HomeCasResult, InstalledSession, MovingHome, RelocateCheckpoint, RelocateHome, RelocateId, RelocateOutcome, RelocateSuccess,
@@ -74,7 +75,7 @@ interface Readiness { clock: Clock; timeoutMs: number }
 export interface StoppedPlacementPorts {
   verifyStoppedSource(home: StoppedHome): Promise<V0Result<void>>;
   installDestination(plan: RelocatePlan, captured: CapturedSession, home: StoppedHome): Promise<V0Result<InstalledSession>>;
-  commitStopped(expected: RelocateHome, home: StoppedHome): Promise<HomeCasResult>;
+  commitStopped(expected: RelocateHome, home: StoppedHome, hold?: WorkspaceConfigHold): Promise<HomeCasResult>;
 }
 
 export type StoppedRelocateSuccess = {
@@ -117,6 +118,7 @@ function waitForConfirmation<T>(attempt: () => Promise<V0Result<T>>, readiness: 
 export async function relocate(request: RelocateRequest, ports: RelocatePorts & Partial<PendingConfirmationPort & {
   stoppedStatus: (home: StoppedHome) => SessionStatus;
   stoppedPlacements: StoppedPlacementPorts;
+  requireWorkspaceConfigCheck: true;
 }>, readiness?: Readiness): Promise<SettledRelocateOutcome> {
   let home: RelocateHome | null = null;
   let moveId: RelocateId | null = null;
@@ -133,8 +135,8 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
     const stop = ports.stoppedStatus?.(home) ?? projectSessionStatus(home, null, home.sessionId, 0);
     return { ok: true, value: { home, moveId: home.moveId, disposition, stop } };
   }
-  const cas = async (expected: RelocateHome, next: RelocateHome) => {
-    const result = await (next.state === "stopped" ? requireStoppedPlacements().commitStopped(expected, next)
+  const cas = async (expected: RelocateHome, next: RelocateHome, hold?: WorkspaceConfigHold) => {
+    const result = await (next.state === "stopped" ? requireStoppedPlacements().commitStopped(expected, next, hold)
       : ports.homes.compareAndSwap(expected, next)).catch(async error => {
       // A lost reply may hide an applied CAS. Never report the cached prior home.
       try { home = await ports.homes.read(request.sessionId); } catch { home = null; }
@@ -211,6 +213,9 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
           moveId = home.moveId;
           const { placement, disposition } = recovery;
           step = "commit-home";
+          if (disposition === "relocated" && ports.requireWorkspaceConfigCheck && installConfigChanges(pending.installed!)?.length !== 0)
+            refuse("install-failed", "This move did not verify unchanged project config.",
+              `Check the destination's project config before running spider roam start ${request.sessionId}.`);
           value(await ports.publishHome(home, home.machineId));
           value(await ports.activate(home, placement));
           step = "start-destination";
@@ -328,22 +333,34 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
         await complete(step);
       }
       step = "install-destination";
-      const installed = checkpoint.installed ?? value(await (committed.state === "stopped"
-        ? requireStoppedPlacements().installDestination(plan, captured, committed)
-        : ports.installDestination(plan, captured, committed)));
+      let installed = checkpoint.installed;
+      if (!installed || ports.requireWorkspaceConfigCheck && installConfigChanges(installed) === undefined) {
+        installed = value(await (committed.state === "stopped"
+          ? requireStoppedPlacements().installDestination(plan, captured, committed)
+          : ports.installDestination(plan, captured, committed)));
+      }
+      const changes = installConfigChanges(installed);
+      if (ports.requireWorkspaceConfigCheck && changes === undefined)
+        refuse("install-failed", "The destination did not report its project config check.");
       if (!done(step)) await complete(step, { installed });
+      else if (installed !== checkpoint.installed) {
+        checkpoint = { ...checkpoint, installed };
+        await save(checkpoint);
+      }
+      const hold: WorkspaceConfigHold | undefined = changes?.length ? { reason: "workspace-config-changed", paths: changes } : undefined;
       step = "commit-home";
-      if (committed.state === "stopped") {
-        try { await cas(moving, committed); }
+      if (committed.state === "stopped" || hold) {
+        const stopped: StoppedHome = { ...committed, state: "stopped" };
+        try { await cas(moving, stopped, hold); }
         catch (error) {
           // The CAS read-back can prove commit even when its reply is lost.
-          if (home && sameHome(home, committed)) {
+          if (home && sameHome(home, stopped)) {
             try { await complete(step); } catch { /* Keep the original refusal. */ }
           }
           throw error;
         }
         await complete(step);
-        return stoppedReply(committed, "relocated");
+        return stoppedReply(stopped, "relocated");
       }
       await cas(moving, committed);
       value(await ports.publishHome(committed, committed.machineId));

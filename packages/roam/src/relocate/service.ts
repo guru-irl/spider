@@ -8,6 +8,7 @@ import type { Outcome } from "../contracts";
 import { isMachineId } from "../machine-id";
 import { privateDirectory } from "../staging";
 import { decodeManagedHome } from "./home";
+import { parseWorkspaceConfigHold } from "./project-config";
 import type { SettledRelocateOutcome } from "./relocate";
 import type { RelocateRequest, SessionId, SetHomeRequest, SettledHome, V0ControlServices, V0Result } from "./types";
 import type { SessionOutcome, SessionStatus, StartRequest, StopRequest } from "./session-stop-types";
@@ -135,19 +136,22 @@ function checkRelocateSuccess(value: Record<string, unknown>, request: RelocateR
   if (home.state !== "stopped" || home.sessionId !== request.sessionId || home.machineId !== request.destinationMachine ||
       Object.keys(value).length !== 4 || Object.hasOwn(value, "terminal") || value.moveId !== home.moveId ||
       (value.disposition !== "already-home" && value.disposition !== "relocated" && value.disposition !== "undone") ||
-      !object(stop) || Object.keys(stop).length !== 7 || stop.sessionId !== home.sessionId || stop.machineId !== home.machineId ||
+      !object(stop) || !exactKeys(stop, ["sessionId", "machineId", "homeEpoch", "homeState", "status", "reason", "observedAt",
+        ...(Object.hasOwn(stop, "workspaceConfigHold") ? ["workspaceConfigHold"] : [])]) ||
+      stop.sessionId !== home.sessionId || stop.machineId !== home.machineId ||
       stop.homeEpoch !== home.epoch || stop.homeState !== "stopped" ||
       (stop.status !== "stopped" && stop.status !== "stopping" && stop.status !== "stop-pending") ||
       (stop.reason !== null && !text(stop.reason)) ||
       (stop.observedAt !== null && (typeof stop.observedAt !== "number" || !Number.isSafeInteger(stop.observedAt) || stop.observedAt < 0)) ||
       (stop.status !== "stop-pending" && stop.observedAt === null)) throw invalid();
+  if (Object.hasOwn(stop, "workspaceConfigHold")) parseWorkspaceConfigHold(stop.workspaceConfigHold);
 }
 function parseSessionReply(result: unknown, request: Extract<Request, { kind: "stop" | "start" | "session-status" }>): SessionStatus | SessionOutcome {
   const invalid = () => new Error("Invalid v0 session reply");
   if (!object(result)) throw invalid();
-  const action = request.kind !== "session-status";
+  const action = request.kind !== "session-status", held = Object.hasOwn(result, "workspaceConfigHold");
   if (!exactKeys(result, ["sessionId", "machineId", "homeEpoch", "homeState", "status", "reason", "observedAt",
-    ...(action ? ["operationId", "outcome"] : [])]) || result.sessionId !== request.request.sessionId ||
+    ...(action ? ["operationId", "outcome"] : []), ...(held ? ["workspaceConfigHold"] : [])]) || result.sessionId !== request.request.sessionId ||
     result.reason !== null && (!validUnicode(result.reason) || !result.reason.trim() || /[\u0000-\u001f\u007f]/.test(result.reason)) ||
     result.observedAt !== null && (typeof result.observedAt !== "number" || !Number.isSafeInteger(result.observedAt) || result.observedAt < 0)) throw invalid();
   if (result.homeState === null) {
@@ -161,6 +165,10 @@ function parseSessionReply(result: unknown, request: Extract<Request, { kind: "s
     } else if (result.homeState !== "moving" || result.status !== "moving") throw invalid();
     if ((result.status === "running" || result.status === "stopped" || result.status === "stopping") && result.observedAt === null) throw invalid();
     if ((result.status === null || result.status === "starting" || result.status === "moving") && result.observedAt !== null) throw invalid();
+  }
+  if (held) {
+    if (result.homeState !== "stopped") throw invalid();
+    parseWorkspaceConfigHold(result.workspaceConfigHold);
   }
   if (action) {
     if (result.operationId !== request.request.operationId ||

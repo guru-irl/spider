@@ -6,7 +6,7 @@ import {
 } from "../render-result";
 import { toToolResult } from "../result";
 
-type Render = (width: number, expanded: boolean, iconStyle: IconStyle) => string[];
+type Render = (width: number, expanded: boolean, iconStyle: IconStyle) => readonly string[];
 interface CardFixture {
   name: string;
   verb: string;

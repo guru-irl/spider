@@ -261,13 +261,13 @@ function clearHover(state: State): void {
   state.options.requestRender();
 }
 
-type SpacingPatch = { suppress: (width: number, rows?: string[]) => boolean; skipped: boolean };
+type SpacingPatch = { suppress: (width: number, rows?: readonly string[]) => boolean; skipped: boolean };
 const SPACING = Symbol.for("spider.copy-buttons.spacing");
 type SpacedComponent = Component & { [SPACING]?: SpacingPatch };
 
 // Tools and Spider cards own leading spacers; Pi inserts a sibling spacer
 // before user messages. Suppress only the row already supplied by a reply.
-function patchFollowingSpace(component: SpacedComponent, suppress: (width: number, rows?: string[]) => boolean): void {
+function patchFollowingSpace(component: SpacedComponent, suppress: (width: number, rows?: readonly string[]) => boolean): void {
   const existing = component[SPACING];
   if (existing) { existing.suppress = suppress; return; }
   const patch: SpacingPatch = { suppress, skipped: false };

@@ -13,8 +13,8 @@ const message = (stopReason: AssistantMessage["stopReason"], errorMessage?: stri
   usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
 });
 const assistant = (msg: AssistantMessage, pad = 1) => new AssistantMessageComponent(msg, false, undefined, "", pad);
-const plain = (rows: string[]) => rows.map(row => stripTerminalSequences(row).trimEnd());
-const notice = (rows: string[]) => plain(rows).at(-1)!;
+const plain = (rows: readonly string[]) => rows.map(row => stripTerminalSequences(row).trimEnd());
+const notice = (rows: readonly string[]) => plain(rows).at(-1)!;
 let dispose: (() => void) | undefined;
 function activate(iconStyle: "text" | "nerd" = "nerd") {
   dispose = installTranscriptBands(host, { inputBand: true, theme: () => theme, iconStyle: () => iconStyle });

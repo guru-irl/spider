@@ -6,11 +6,11 @@ const theme = { fg: (_: string, text: string) => text, bg: (_: string, text: str
   bold: (text: string) => text, italic: (text: string) => text };
 const style = (iconStyle: "text" | "nerd") => ({ iconStyle });
 
-function expectFits(text: string[], nerd: string[]): void {
+function expectFits(text: readonly string[], nerd: readonly string[]): void {
   for (const line of [...text, ...nerd]) expect(visibleWidth(line)).toBeLessThanOrEqual(100);
 }
 
-function expectWidthDelta(text: string[], nerd: string[], content: string, delta: number): void {
+function expectWidthDelta(text: readonly string[], nerd: readonly string[], content: string, delta: number): void {
   const textRow = text.find(line => line.includes(content));
   const nerdRow = nerd.find(line => line.includes(content));
   expect(textRow, `text row containing ${content}`).toBeDefined();

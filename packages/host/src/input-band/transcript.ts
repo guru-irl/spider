@@ -140,7 +140,7 @@ export function installTranscriptBands(host: InputBandHost, options: Options): (
   const user = host.UserMessageComponent?.prototype as (Container & { [key: symbol]: { options?: unknown; mouse?: unknown } | undefined }) | undefined;
   const legacy = user?.[Symbol.for("spider.transcript.user-time")];
   if (legacy) { legacy.options = undefined; legacy.mouse = undefined; }
-  const sentCache = new WeakMap<Container, { rows: string[]; width: number; caret: string; output: string[] }>();
+  const sentCache = new WeakMap<Container, { rows: readonly string[]; width: number; caret: string; output: string[] }>();
   const mouseKey = Symbol.for("spider.transcript.user-band-mouse");
   type UserMouse = NonNullable<Component["handleMouse"]>;
   type MouseSlot = { translate?: (self: Container, event: Parameters<UserMouse>[0]) => Parameters<UserMouse>[0] };

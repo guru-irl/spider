@@ -12,7 +12,7 @@ const input: FooterInput = { cwd: "~/demo", branch: null, sessionName: "session"
   context: { percent: 30, contextWindow: 1000000 }, subscription: true,
   totals: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0, piCost: 0, aic: 0, unpricedEntries: 0, aggregateEntries: 0, estimated: false, latestCacheHitRate: null },
   counter: { availability: "disabled", snapshot: null }, statuses: new Map() };
-const plain = (rows: string[]) => rows.map(stripTerminalSequences);
+const plain = (rows: readonly string[]) => rows.map(stripTerminalSequences);
 let stop: (() => void) | undefined;
 beforeEach(() => { vi.stubEnv("COLORTERM", "truecolor"); initTheme("dark"); });
 afterEach(() => { stop?.(); stop = undefined; vi.unstubAllEnvs(); });

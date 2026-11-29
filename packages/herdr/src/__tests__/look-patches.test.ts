@@ -92,6 +92,16 @@ describe('glass layout', () => {
     expect(findNode(result, 'panel')!.radius).toBe(7);
     expect(findNode(result, 'work-body')).toMatchObject({ padding: [2, 9], gap: 10 });
   });
+  it('upgrades the former transparent pane borders', () => {
+    const source = layoutFixture();
+    const installed = buildGlassLayout(source, names);
+    const pane = (findNode(installed, 'main')!.content as any).pane;
+    pane.border = { width: 0, color: '#00000000' };
+    pane.focus = { width: 0, color: '#00000000' };
+    const result = (findNode(buildGlassLayout(source, names, installed), 'main')!.content as any).pane;
+    expect(result.border).toEqual({ width: 0.5, color: '#38383a' });
+    expect(result.focus).toEqual({ width: 0.5, color: 'accent' });
+  });
   it('balances outer and inner borders without resizing on focus', () => {
     const main = findNode(buildGlassLayout(layoutFixture(), names), 'main')!;
     const pane = (main.content as any).pane;

@@ -102,8 +102,9 @@ export function buildGlassLayout(currentMain: unknown, names: CloneNames, instal
   Object.assign(pane, structuredClone(edits.pane)); delete pane.shadow;
   pane.gap = retained(oldPane, 'gap', 8, edits.pane.gap);
   pane.radius = retained(oldPane, 'radius', 12, edits.pane.radius);
-  pane.border = retained(oldPane, 'border', { width: 1, color: '#38383a' }, edits.pane.border);
-  pane.focus = retained(oldPane, 'focus', { width: 1, color: 'accent' }, edits.pane.focus);
+  const invisible = { width: 0, color: '#00000000' };
+  pane.border = isDeepStrictEqual(oldPane?.border, invisible) ? structuredClone(edits.pane.border) : retained(oldPane, 'border', { width: 1, color: '#38383a' }, edits.pane.border);
+  pane.focus = isDeepStrictEqual(oldPane?.focus, invisible) ? structuredClone(edits.pane.focus) : retained(oldPane, 'focus', { width: 1, color: 'accent' }, edits.pane.focus);
   headerContent.mod = names.pane; headerContent.props = { ...object(headerContent.props ?? {}), ...names.props?.pane };
   Object.assign(panel, structuredClone(edits.dock));
   panel.radius = retained(oldPanel, 'radius', 12, edits.dock.radius);

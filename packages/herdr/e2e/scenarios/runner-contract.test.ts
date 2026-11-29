@@ -9,9 +9,6 @@ import { paths } from '@spider/db-core';
 // @ts-ignore JavaScript runner boundary is exercised at runtime.
 import { parseOptions, selectScenarios, buildMatrix, complete, renderMatrix, scenarioExports, runnerEnvironment, discoverScenarios, cleanupEntry, storyRunBudgetMs, profileIds, storyWorkerEnvironment, storyWorkers, command, finishCleanup, markStoryWorkComplete, runStoryWork, storyExecutionDeadline, runnerCleanupDeadline } from '../../../../scripts/herdr-e2e.mjs';
 import { runHc, verifyHcBinaryPin } from '../harness/hc.js';
-import { storyId } from '../harness/scenario.js';
-import { presentationInProgress } from '../fixtures/roam-presentation.js';
-import { effectJsonLines, moveRecoveryPending } from './roam-move.test.js';
 import { coldCliStartup } from './roam-intercom.test.js';
 
 vi.mock('../harness/scenario.js', async importOriginal => ({
@@ -304,67 +301,6 @@ describe('cold packed CLI startup measurement', () => {
   });
 });
 
-describe('structured move effect evidence', () => {
-  it('retains the mandatory conflict record beside plain service-manager effects', () => {
-    const conflict = JSON.stringify({ effect: 'participant-wake-conflict', intent: { epoch: 4 } });
-    expect(effectJsonLines(`--user start spider-roam-supervisor.service\n${conflict}\n`).map(line => JSON.parse(line))).toEqual([
-      { effect: 'participant-wake-conflict', intent: { epoch: 4 } },
-    ]);
-  });
-  it('does not silently discard a malformed JSON effect', () => {
-    expect(() => effectJsonLines('{broken').map(line => JSON.parse(line))).toThrow(SyntaxError);
-  });
-});
-
-describe('move fixture transport failures', () => {
-  it.each([
-    { fault: { offline: 'box-1.invalid' }, args: ['fixture-ingest', 'session-a'] },
-    { fault: { intercomDown: 'box-1.invalid' }, args: ['--global-root', '/fixture', 'roam', 'intercom', 'exchange'] },
-  ])('prints a structured refusal for $args', ({ fault, args }) => {
-    const source = readFileSync(new URL('./roam-move.test.ts', import.meta.url), 'utf8');
-    const start = source.indexOf('if (linkFault.offline === machine.id');
-    const end = source.indexOf('} else if (args.length === 5', start);
-    expect(start).toBeGreaterThan(0);
-    expect(end).toBeGreaterThan(start);
-    const output: string[] = [], process = { exitCode: 0, stdout: { write: (text: string) => output.push(text) } };
-    runInNewContext(source.slice(start, end).replaceAll('\\\\n', '\\n') + '}', { linkFault: fault, args, machine: { id: 'box-1.invalid' }, record: () => {}, process });
-    expect(process.exitCode).toBe(1);
-    expect(output).toHaveLength(1);
-    expect(JSON.parse(output[0])).toEqual({ code: 1, reason: 'fixture-machine-unavailable', machineId: 'box-1.invalid' });
-  });
-});
-
-describe('move launch observation command', () => {
-  it.each(['pending', 'exited', 'uncertain'] as const)('reports %s from the actual participant observation', async state => {
-    const source = readFileSync(new URL('./roam-move.test.ts', import.meta.url), 'utf8');
-    const start = source.indexOf("} else if (args[0] === 'fixture-observe')");
-    const end = source.indexOf("} else if (args[0] === 'fixture-baseline')", start);
-    expect(start).toBeGreaterThan(0); expect(end).toBeGreaterThan(start);
-    const home = { sessionId: 'session-a', machineId: 'box-a', epoch: 4, moveId: 'move-a' };
-    const receipt = state === 'pending' ? null : { kind: 'exited-without-adoption', launchId: 'launch-a', terminalId: 't1' };
-    const observed = { owner: { kind: state === 'uncertain' ? 'uncertain' : 'absent' }, readiness: null };
-    const observation = vi.fn(async () => observed), close = vi.fn(), stop = vi.fn(async () => {}), output: string[] = [];
-    const process = { exitCode: 0, stdout: { write: (text: string) => output.push(text) } };
-    const script = '(async () => {' + source.slice(start + 7, end).replaceAll('\\\\n', '\\n') + '}})()';
-    await runInNewContext(stripTypeScriptTypes(script), {
-      args: ['fixture-observe', 'session-a', 'move-a'], root: '/fixture', machine: { id: 'box-a' }, join: (...parts: string[]) => parts.join('/'), process,
-      openLocalCore: () => ({ db: {}, config: {}, close }), openFreezeJournal: () => ({}), sessionHome: () => home, existsSync: () => true, readFileSync: () => 'null',
-      moveFactory: async () => ({ bindings: { participant: { observation } }, close: stop }), readMoveLaunchAbsenceReceipt: () => receipt,
-    });
-    expect(observation).toHaveBeenCalledWith(home, expect.objectContaining({ kind: 'move-observation', expectedEpoch: 4 }));
-    expect(JSON.parse(output[0])).toMatchObject({ code: state === 'exited' ? 0 : 3, reason: state === 'exited' ? 'exited-without-adoption' : 'launch-outcome-pending', receipt });
-    expect(close).toHaveBeenCalledOnce(); expect(stop).toHaveBeenCalledOnce();
-  });
-});
-
-describe('documented move recovery states', () => {
-  it('keeps waiting for a named pending intercom endpoint without accepting a refusal as success', () => {
-    for (const reason of ['move-destination-pending', 'move-pending', 'intercom-endpoint-not-ready']) expect(moveRecoveryPending({ code: 3, reason })).toBe(true);
-    for (const value of [null, {}, { code: 0, reason: 'intercom-endpoint-not-ready' }, { code: 1, reason: 'intercom-endpoint-not-ready' },
-      { code: 3, reason: 'move-home-changed' }, { code: 3, reason: 'unknown' }, { code: '3', reason: 'intercom-endpoint-not-ready' }]) expect(moveRecoveryPending(value)).toBe(false);
-  });
-});
-
 describe('cross-machine pane story registration', () => {
   const ids = ['B01', 'B02', 'B03', 'B04', 'B05', 'B06', 'B07', 'B08'];
   it('selects every packed pane story serially in headless and app tiers', async () => {
@@ -407,6 +343,17 @@ describe('cross-machine pane story registration', () => {
 });
 
 describe('runner boundary and report', () => {
+  it.each(['R02', 'R06', 'R07', 'R08'].flatMap(id => [id, `R18,${id}`, `${id},R18`]))('rejects retired selection %s', input => {
+    expect(() => parseOptions(['--tier', 'headless', '--story', input], {})).toThrow(/unknown story/);
+  });
+  it.each(['R02', 'R06', 'R07', 'R08'])('excludes retired %s from discovery, profiles, tasks, and reports', async id => {
+    // @ts-ignore Vite provides import.meta.glob during test transformation.
+    const definitions = await discoverScenarios(import.meta.glob('./*.test.ts'));
+    expect(definitions.map((definition: { id: string }) => definition.id)).not.toContain(id);
+    expect(profileIds.headless).not.toContain(id);
+    expect(parseOptions(['--task', 'roam'], {}).ids).not.toContain(id);
+    expect(buildMatrix('headless', [], []).map((row: { id: string }) => row.id)).not.toContain(id);
+  });
   it('keeps the relay story out of the headless and roam defaults', () => {
     expect(profileIds.headless).not.toContain('R19');
     expect(parseOptions(['--task', 'roam'], {}).ids).not.toContain('R19');
@@ -476,9 +423,6 @@ describe('runner boundary and report', () => {
       expect(() => selectScenarios(definitions, { tier, ids })).not.toThrow();
     }
     expect(profileIds.remote).toContain('H-tier2-smoke');
-    const r02 = definitions.find((definition: { id: string }) => definition.id === 'R02');
-    expect(r02).toMatchObject({ tiers: ['headless'] });
-    expect(r02.title).toMatch(/admitted box readiness.*packaged hub/i);
   }, 5000);
   it('discovers the packaged hosting stories and reports missing or inapplicable results honestly', async () => {
     // @ts-ignore Vite provides import.meta.glob during test transformation.
@@ -500,33 +444,23 @@ describe('runner boundary and report', () => {
       expect(complete(missing, [id])).toBe(false);
     }
   }, 5000);
-  it('selects R10 and R02 in their own tiers and reports them unexercised in CI', () => {
-    expect(storyId('R10')).toBe('R10'); expect(storyId('R02')).toBe('R02');
+  it('selects R10 in headless and reports it unexercised in CI', () => {
     expect(parseOptions(['--tier', 'headless', '--story', 'R10'], {}).ids).toEqual(['R10']);
-    expect(parseOptions(['--tier', 'headless', '--story', 'R02'], {}).ids).toEqual(['R02']);
-    expect(profileIds.headless).toContain('R10'); expect(profileIds.headless).toContain('R02'); expect(profileIds.app).not.toContain('R02');
-    expect(profileIds.ci).not.toContain('R10'); expect(profileIds.ci).not.toContain('R02');
-    expect(parseOptions(['--tier', 'headless', '--task', 'roam'], {}).ids).toEqual(['R02', 'R04', 'R06', 'R07', 'R08', 'R10', 'R11', 'R12', 'R13', 'R14', 'R18']);
+    expect(profileIds.headless).toContain('R10');
+    expect(profileIds.ci).not.toContain('R10');
+    expect(parseOptions(['--tier', 'headless', '--task', 'roam'], {}).ids).toEqual(['R04', 'R10', 'R11', 'R12', 'R13', 'R14', 'R18']);
     expect(() => parseOptions(['--tier', 'app', '--task', 'roam'], { SPIDER_HERDR_APP_TESTS: '1', SPIDER_HERDR_TEST_DISPLAY_UUID: 'fixture' })).toThrow(/no stories/);
     expect(() => parseOptions(['--tier', 'ci', '--task', 'roam'], {})).toThrow(/no stories/);
     const matrix = buildMatrix('ci', profileIds.ci, []);
     expect(matrix.find((row: { id: string }) => row.id === 'R10').result).toBe('not exercised');
-    expect(matrix.find((row: { id: string }) => row.id === 'R02').result).toBe('not exercised');
     expect(storyWorkers({ tier: 'headless', ids: profileIds.headless })).toBe(1);
-    expect(storyWorkers({ tier: 'headless', ids: ['S01', 'R02'] })).toBe(2);
     expect(storyWorkers({ tier: 'headless', ids: ['S01'] })).toBe(2);
-    expect(storyWorkers({ tier: 'headless', ids: ['R02'] })).toBe(2);
     expect(storyWorkers({ tier: 'app', ids: ['S01'] })).toBe(1);
-    const passed = buildMatrix('headless', ['R02'], [{ id: 'R02', tier: 'headless', result: 'passed', evidence: 'R02.json' }]);
-    const r02 = passed.find((row: { id: string }) => row.id === 'R02');
-    expect(r02.reason).toMatch(/native app.*not exercised/i);
-    expect(r02.reason).toMatch(/packaged observer.*placement/i);
-    expect(renderMatrix(passed)).toContain(r02.reason);
   }, 5000);
-  it('discovers move and admission stories as serial headless work with explicit results', async () => {
+  it('discovers relocation and admission stories as serial headless work with explicit results', async () => {
     // @ts-ignore Vite provides import.meta.glob during test transformation.
     const definitions = await discoverScenarios(import.meta.glob('./*.test.ts'));
-    const ids = ['R06', 'R07', 'R08', 'R10', 'R18'];
+    const ids = ['R10', 'R18'];
     const selected = selectScenarios(definitions, parseOptions(['--tier', 'headless', '--story', ids.join(',')], {}));
     expect(selected.map((definition: { id: string }) => definition.id)).toEqual(ids);
     expect(selected.find((definition: { id: string }) => definition.id === 'R10').title).toBe('copied v0 away home refuses ordinary work');
@@ -648,7 +582,7 @@ describe('runner boundary and report', () => {
       { id: 'S54', tier: 'ci', result: 'blocked', evidence: 'S54.json', reason: 'native-input' },
       { id: 'S55', tier: 'ci', result: 'failed', evidence: 'S55.json', reason: 'cleanup failed' },
     ]);
-    expect(matrix).toHaveLength(78);
+    expect(matrix).toHaveLength(74);
     expect(matrix.find((x: { id: string }) => x.id === 'R14').result).toBe('not exercised');
     expect(matrix.find((x: { id: string }) => x.id === 'R18').result).toBe('not exercised');
     expect(matrix.find((x: { id: string }) => x.id === 'R20').result).toBe('not exercised');
@@ -664,15 +598,5 @@ describe('runner boundary and report', () => {
     expect(() => buildMatrix('ci', ['S52'], [{ id: 'S52', tier: 'app', result: 'passed', evidence: 'x' }])).toThrow(/tier/);
     const report = { id: 'S52', tier: 'ci', result: 'passed', evidence: 'x' };
     expect(() => buildMatrix('ci', ['S52'], [report, report])).toThrow(/duplicate/);
-  });
-});
-
-
-describe('roaming completion states', () => {
-  it.each([
-    ['pending', 'operation-in-progress', true], ['complete', 'native-view-converted', false], ['refused', 'operation-in-progress', false],
-    ['pending', 'presentation-unavailable', false], ['pending', 'target-changed', false], ['pending', 'unknown', false],
-  ] as const)('joins presentation status %s reason %s only for an existing operation', (status, reason, pending) => {
-    expect(presentationInProgress({ status, reason })).toBe(pending);
   });
 });

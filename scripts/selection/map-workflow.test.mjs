@@ -70,6 +70,39 @@ test('manual main maps share the main queue and record only the current commit',
   assert.equal(readFileSync(output, 'utf8'), 'record=true\nrecord=true\n');
 });
 
+test('the recorder wraps the same root shard runner and reduces only a complete report', t => {
+  const job = map.jobs.record;
+  assert.deepEqual(job.strategy.matrix.shard, workflow('ci.yml').jobs.test.strategy.matrix.shard);
+  const inventory = job.steps.find(step => step.name?.startsWith('Test recorder'));
+  assert.match(inventory.run, /vitest list --filesOnly --json/);
+  assert.doesNotMatch(inventory.run, /--shard|old-path/);
+  const record = job.steps.find(step => step.name === 'Record test shard');
+  const reduce = job.steps.find(step => step.name === 'Reduce process snapshots');
+  assert.match(reduce.run, /reduce\.mjs .*"\$SELECTION_WORK\/vitest\.json"/);
+
+  const scratch = resolve('.spider/scratch');
+  mkdirSync(scratch, { recursive: true });
+  const cwd = mkdtempSync(join(scratch, 'record-root-'));
+  t.after(() => rmSync(cwd, { force: true, recursive: true }));
+  mkdirSync(join(cwd, 'scripts/selection'), { recursive: true });
+  writeFileSync(join(cwd, 'scripts/selection/with-recorder.sh'), `
+    printf '%s\\n' "$@" > invocation
+    if [ "$RECORDER_RESULT" = case ]; then
+      printf '%s\\n' '{"numFailedTests":1,"numFailedTestSuites":1}' > "$SELECTION_WORK/vitest.json"
+      exit 1
+    fi
+    exit 1
+  `);
+  const run = result => spawnSync('bash', ['-e', '-o', 'pipefail', '-c', record.run.replaceAll('${{ matrix.shard }}', '2')], {
+    cwd, env: { ...process.env, SELECTION_WORK: cwd, RECORDER_RESULT: result }, encoding: 'utf8',
+  });
+  assert.equal(run('missing').status, 1);
+  const failedCase = run('case');
+  assert.equal(failedCase.status, 0, failedCase.stderr);
+  assert.deepEqual(readFileSync(join(cwd, 'invocation'), 'utf8').trimEnd().split('\n'),
+    [join(cwd, 'raw'), 'node', 'scripts/selection/run-root-shard.mjs', '2/6', join(cwd, 'vitest.json')]);
+});
+
 test('a scoreboard failure cannot stop a valid map from being published', () => {
   const steps = map.jobs['selection-map'].steps;
   const upload = steps.findIndex(step => step.with?.name === 'selection-map');

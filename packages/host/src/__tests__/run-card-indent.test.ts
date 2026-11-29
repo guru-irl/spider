@@ -54,7 +54,7 @@ for (const style of ["text", "nerd"] as const) {
 
     it("aligns the completion status, output and chain notice with its title", () => {
       const rows = plain(renderSubagentDone({ details: { name: "build", agent: "worker", status: "done", output: "one\ntwo\nthree", chain: { outcome: "complete" } } }, {}, theme, style).render(60));
-      const title = rows.find(line => line.includes("run · build"))!;
+      const title = rows.find(line => line.trimEnd().endsWith("run"))!;
       const column = visibleWidth(title.slice(0, title.indexOf("run")));
       for (const term of [icon(style, "success").trimEnd(), "one", "two", "… 1 more", "chain complete"]) {
         const row = rows.find(line => line.includes(term))!;

@@ -325,6 +325,10 @@ describe('CI acceptance contract', () => {
     expect(pr.on).toEqual({ pull_request: { branches: ['main'] } });
     expect(Object.keys(pr.jobs).sort()).toEqual(['checks', 'compile', 'save-selection', 'select', 'tests']);
     expect(pr.jobs.compile!.name).toBe('compile');
+    const oldPath = step(pr.jobs.compile!, 'Check old-path test inventory');
+    expect(oldPath?.run ?? '').toContain('scripts/selection/run-root-shard.mjs');
+    expect(oldPath.if).toBeUndefined();
+    expect(pr.jobs.compile!.if).toBeUndefined();
     expect(step(pr.jobs.compile!, 'Herdr acceptance typecheck')?.run ?? '').toContain('npm run typecheck:herdr:e2e');
     expect(step(pr.jobs.compile!, 'Check workflow contract')?.run ?? '').toContain('packages/herdr/e2e/controls/ci-contract.test.ts');
     expect(step(pr.jobs.compile!, 'Check workflow contract')?.run ?? '').toContain('--config packages/herdr/e2e/vitest.config.ts');
@@ -504,9 +508,8 @@ writeFileSync(output, JSON.stringify({ marker, base, head, changes, policy: read
     const matrix = job.strategy!.matrix;
     expect(matrix.shard).toEqual(Array.from({ length: 6 }, (_, index) => index + 1));
     const test = step(job, 'Test shard');
-    expect(test.run).toContain('vitest run --shard=${{ matrix.shard }}/6 --maxWorkers=2');
-    expect(test.run).toContain('--reporter=json');
-    expect(test.run).toContain('--outputFile=.spider/scratch/test-results/shard-${{ matrix.shard }}.json');
+    expect(test.run).toContain('node scripts/selection/run-root-shard.mjs "${{ matrix.shard }}/6"');
+    expect(test.run).toContain('.spider/scratch/test-results/shard-${{ matrix.shard }}.json');
     for (const key of ['PI_SUBAGENT_CHILD', 'PI_SUBAGENT_RUN_ID', 'PI_SPIDER_DB_PATH', 'PI_SPIDER_SESSION_ID', 'SPIDER_HERDR_E2E', 'SPIDER_HERDR_APP_TESTS', 'SPIDER_HERDR_APP_E2E', 'XDG_RUNTIME_DIR']) expect(test.run).toContain(`-u ${key}`);
     const removal = step(job, 'Remove runner runtime directory');
     expect(removal.run).toContain('"/run/user/$(id -u)"');
@@ -517,6 +520,8 @@ writeFileSync(output, JSON.stringify({ marker, base, head, changes, policy: read
     expect(artifact.with!.name).toBe('test-results-${{ matrix.shard }}');
     expect(artifact.with!.path).toContain('.spider/scratch/test-results/shard-${{ matrix.shard }}.json');
     expect(artifact.with!.path).toContain('.spider/scratch/test-results/shard-${{ matrix.shard }}.count');
+    expect(artifact.with!.path).toContain('.spider/scratch/test-results/ordinary-shard-${{ matrix.shard }}.json');
+    expect(artifact.with!.path).toContain('.spider/scratch/test-results/serial-shard-${{ matrix.shard }}.json');
     expect(step(job, 'Prepare isolated scratch').run).toContain('${{ strategy.job-total }}');
   });
 

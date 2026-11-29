@@ -2,6 +2,7 @@
 import { createHash } from 'node:crypto';
 
 export const groupCount = 5;
+export const prWorkers = 3;
 export const rootTest = /^packages\/[^/]+\/src\/.+\.test\.ts$/;
 export const sorted = values => [...new Set(values)].sort();
 const sha256 = /^[\da-f]{64}$/;

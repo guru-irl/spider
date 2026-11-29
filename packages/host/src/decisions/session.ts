@@ -74,7 +74,7 @@ export function registerDecisionSessions(
   ordinaryWorkAllowed: () => boolean,
   ports: DecisionSessionPorts = {},
   onAnswerSaved: () => void = () => {},
-) {
+): { active(): DecisionSession | undefined; canPost(ctx: unknown, sessionId: string): boolean } {
   let current: DecisionSession | undefined;
   const close = () => {
     const previous = current;

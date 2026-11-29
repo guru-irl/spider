@@ -145,7 +145,7 @@ function fieldParams(fields: DecisionFields) {
   };
 }
 
-export function openDecisionStore(db: Db, sessionId: string, now = Date.now): DecisionStore {
+export function openDecisionStore(db: Db, sessionId: string, now: () => number = Date.now): DecisionStore {
   const write = <T>(fn: () => T): T => db.withRetry(() => db.raw.transaction(fn).immediate());
   function expectOpen(id: DecisionId): OpenDecision {
     const row = db.prepare("SELECT * FROM decisions WHERE session_id = ? AND number = ? AND state = 'open'")

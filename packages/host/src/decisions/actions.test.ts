@@ -170,7 +170,7 @@ describe("registered decision actions", () => {
       [{ ...status, done: undefined }, "done"], [{ ...status, now: [] }, "now"], [{ ...status, next: [] }, "next"],
       [{ ...status, done: [" "] }, "done[0]"], [{ ...status, risks: ["two\nlines"] }, "risks[0]"],
       [{ ...status, headline: "two\nlines" }, "headline"], [{ ...status, waitingOnYou: [] }, "waitingOnYou"],
-      [{ ...post, cwd }, "cwd"], [{ ...status, on: "other" }, "on"], [{ ...list, session: "other" }, "session"],
+      [{ ...post, cwd }, "cwd"], [{ ...status, on: "other.invalid" }, "on"], [{ ...list, session: "other" }, "session"],
       [{ ...list, scope: "global" }, "scope"], [{ ...view, extra: true }, "extra"],
     ];
     for (const [args, field] of cases) {

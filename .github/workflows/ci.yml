@@ -2,6 +2,13 @@ name: CI
 
 on:
   workflow_call:
+    inputs:
+      release_tag:
+        type: string
+        default: ''
+      package_only:
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       force_full:
@@ -30,7 +37,7 @@ jobs:
     # Branch protection matches these exact middle-dot characters.
     name: typecheck · test · build
     needs: [compile, test, herdr-acceptance, chrome, stories]
-    if: always()
+    if: ${{ always() && !inputs.package_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
@@ -61,6 +68,15 @@ jobs:
           node scripts/check-lockfile-registry.mjs
           npm ls --package-lock-only @spider/herdr
 
+      # Build from the clean commit. Stamp the manifest only after the build.
+      - name: Select release build version
+        if: inputs.release_tag != ''
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          VERSION=$(node scripts/release/stamp.mjs version "$RELEASE_TAG")
+          echo "SPIDER_RELEASE_VERSION=$VERSION" >> "$GITHUB_ENV"
+
       # npm ci runs prepare, which builds and checks the bundle.
       - name: Install
         run: npm ci
@@ -81,8 +97,14 @@ jobs:
       - name: Verify bundle shape
         run: node scripts/assert-bundle.mjs
 
+      - name: Test release scripts
+        run: node --test scripts/release/release.test.mjs
+
       - name: Verify package contents
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
+          if [ -n "$RELEASE_TAG" ]; then node scripts/release/stamp.mjs apply "$RELEASE_TAG"; fi
           export TMPDIR="$PWD/.spider/scratch/tmp"
           export npm_config_foreground_scripts=false npm_config_pack_destination="$PWD/.spider/scratch/packaging"
           npm pack --json --ignore-scripts | node -e "require('./scripts/check-package-files.cjs')"
@@ -90,7 +112,7 @@ jobs:
           node scripts/assert-bundle.mjs --package ".spider/scratch/packaging/$TARBALL" --commit "$(git rev-parse --short HEAD)"
 
       - name: Save release package
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: inputs.release_tag != ''
         uses: actions/upload-artifact@v4
         with:
           name: release-package
@@ -99,6 +121,7 @@ jobs:
           if-no-files-found: error
 
   test:
+    if: ${{ !inputs.package_only }}
     name: test shard ${{ matrix.shard }}/6
     strategy:
       fail-fast: false
@@ -155,9 +178,11 @@ jobs:
           if-no-files-found: warn
 
   stories:
+    if: ${{ !inputs.package_only }}
     uses: ./.github/workflows/herdr-stories.yml
 
   herdr-acceptance:
+    if: ${{ !inputs.package_only }}
     name: herdr acceptance
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -207,6 +232,7 @@ jobs:
           if-no-files-found: ignore
 
   chrome:
+    if: ${{ !inputs.package_only }}
     # The three states-gallery tests take most of the browser time, so each runs in
     # its own job and the other tests share one. Keep the widths in step with
     # visual-acceptance.e2e.ts; playwright-config.test.ts checks that they match.
@@ -259,7 +285,7 @@ jobs:
   audit:
     name: selection audit
     needs: [test]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && !inputs.package_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

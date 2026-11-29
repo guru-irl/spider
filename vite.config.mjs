@@ -10,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { captureBuildId, formatBuildId } from "./scripts/build-id.mjs";
 import MagicString from "magic-string";
 
-const version = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")).version;
+const version = process.env.SPIDER_RELEASE_VERSION ?? JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")).version;
 const checkout = fileURLToPath(new URL(".", import.meta.url));
 // The watch-build fixture copies this config without the recorder. Under
 // recording, load the helper from the real checkout even for that copy.

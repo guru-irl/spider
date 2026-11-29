@@ -1,13 +1,29 @@
 name: Release
 
-# A version tag runs the complete CI gate before publishing an installable
-# GitHub release. The repository token is sufficient. npm stays manual.
+# Manual tag pushes still work. Cadence calls this workflow because its tag
+# push uses the repository token. npm publishing remains manual.
 on:
   push:
     tags: ['v*']
+  workflow_call:
+    inputs:
+      tag:
+        description: Version tag to package
+        type: string
+        required: true
+      dry_run:
+        description: Check the package and render notes without publishing
+        type: boolean
+        default: false
 
 permissions:
   contents: read
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+  ONNXRUNTIME_NODE_INSTALL: skip
+  # External npm installs do not apply the root repository's overrides.
+  ONNXRUNTIME_NODE_INSTALL_CUDA: skip
 
 jobs:
   verify:
@@ -16,31 +32,38 @@ jobs:
       contents: read
       actions: read
       pull-requests: read
+    with:
+      release_tag: ${{ inputs.tag || github.ref_name }}
+      package_only: ${{ inputs.dry_run == true }}
 
   release:
-    name: publish release
+    name: prepare release
     needs: verify
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
-      contents: write
+      contents: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
           node-version: '26.4.0'
           cache: npm
 
-      - name: Verify tag matches package.json version
+      - name: Resolve release version and commit
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
-          PKG=$(node -p "require('./package.json').version")
-          if [ "$GITHUB_REF_NAME" != "v$PKG" ]; then
-            echo "::error::Tag $GITHUB_REF_NAME does not match package.json version $PKG"
-            exit 1
+          VERSION=$(node scripts/release/stamp.mjs version "$RELEASE_TAG")
+          if [ "$DRY_RUN" != true ]; then
+            test "$(git rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}")" = "$(git rev-parse HEAD)"
           fi
+          echo "RELEASE_VERSION=$VERSION" >> "$GITHUB_ENV"
 
       - name: Download release package
         uses: actions/download-artifact@v4
@@ -48,19 +71,67 @@ jobs:
           name: release-package
           path: .spider/scratch/packaging
 
-      - name: Publish GitHub release
+      - name: Verify and checksum release assets
+        run: |
+          cd .spider/scratch/packaging
+          TARBALL="guru-irl-spider-$RELEASE_VERSION.tgz"
+          tar -xOzf "$TARBALL" package/package.json | jq -e --arg version "$RELEASE_VERSION" \
+            '.name == "@guru-irl/spider" and .version == $version' > /dev/null
+          cp "$TARBALL" guru-irl-spider.tgz
+          sha256sum "$TARBALL" guru-irl-spider.tgz > SHA256SUMS
+
+      - name: Smoke-test the package installed by pi
+        run: |
+          # Use the same pi version as CI, without rebuilding the checkout.
+          npm ci --ignore-scripts
+          CHECKOUT="$PWD"
+          TARBALL="$CHECKOUT/.spider/scratch/packaging/guru-irl-spider.tgz"
+          SMOKE=$(mktemp -d "$RUNNER_TEMP/spider-smoke.XXXXXX")
+          mkdir -p "$SMOKE/home" "$SMOKE/tmp" "$SMOKE/project"
+          export HOME="$SMOKE/home" TMPDIR="$SMOKE/tmp" PI_CODING_AGENT_DIR="$SMOKE/home/.pi/agent"
+          unset PI_SUBAGENT_CHILD
+          cd "$SMOKE/project"
+          "$CHECKOUT/node_modules/.bin/pi" install --no-approve "npm:@guru-irl/spider@file:$TARBALL"
+          node "$CHECKOUT/scripts/release/smoke.mjs"
+          PI_SUBAGENT_CHILD=1 node "$CHECKOUT/scripts/release/smoke.mjs"
+
+      - name: Render release notes
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          VERSION=$(node -p "require('./package.json').version")
-          TARBALL="guru-irl-spider-$VERSION.tgz"
-          (cd .spider/scratch/packaging && sha256sum "$TARBALL" > SHA256SUMS)
-          INSTALL="pi install npm:@guru-irl/spider@https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/$TARBALL"
-          printf '## Install\n\n```sh\n%s\n```\n\nSHA-256 is in the attached `SHA256SUMS` file.\n' "$INSTALL" > .spider/scratch/packaging/notes.md
-          gh release create "$GITHUB_REF_NAME" \
-            ".spider/scratch/packaging/$TARBALL" \
-            .spider/scratch/packaging/SHA256SUMS \
-            --title "$GITHUB_REF_NAME" \
-            --generate-notes \
-            --notes-file .spider/scratch/packaging/notes.md \
-            --verify-tag
+          PACK=.spider/scratch/packaging
+          node scripts/release/notes.mjs "$RELEASE_TAG" HEAD "$PACK/release-notes.md" "$PACK/notes.md"
+          # The full notes may be too long for the job summary.
+          printf '\n[Download the rendered notes](%s/%s/actions/runs/%s#artifacts).\n' \
+            "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save prepared release
+        uses: actions/upload-artifact@v4
+        with:
+          name: prepared-release
+          path: .spider/scratch/packaging/
+          include-hidden-files: true
+          if-no-files-found: error
+
+  publish:
+    name: publish release
+    needs: release
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: prepared-release
+          path: .spider/scratch/packaging
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd .spider/scratch/packaging
+          gh release create "$RELEASE_TAG" "guru-irl-spider-${RELEASE_TAG#v}.tgz" guru-irl-spider.tgz \
+            SHA256SUMS release-notes.md --title "Spider $RELEASE_TAG" --notes-file notes.md --verify-tag

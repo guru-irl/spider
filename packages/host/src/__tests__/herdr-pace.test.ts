@@ -45,9 +45,10 @@ describe.skipIf(!mods)('production pace feed', () => {
     }
     await mkdir(join(h.directories.app, 'layouts'), { recursive: true });
     await writeFile(join(h.directories.app, 'layouts/main.json'), JSON.stringify({ children: [
-      { id: 'brand', content: { mod: 'workspace-chrome' } }, { id: 'sidebar', content: { mod: 'agents' } }, { id: 'spaces', content: { mod: 'spaces' } }, { id: 'tabs', content: { mod: 'tabs' } },
-      { id: 'work-body', children: [{ id: 'main', content: { tab: 'active', pane: { header: { content: { mod: 'pane' } } } } },
-        { id: 'panel', children: [{ id: 'panel-body', type: 'stack', children: [{ id: 'files' }, { id: 'changes' }] }] }] },
+      { id: 'brand', content: { mod: 'workspace-chrome' } }, { id: 'sidebar', content: { mod: 'agents' } }, { id: 'spaces', content: { mod: 'spaces' } },
+      { id: 'work', type: 'column', children: [{ id: 'tabs', content: { mod: 'tabs' } },
+        { id: 'work-body', children: [{ id: 'main', content: { tab: 'active', pane: { header: { content: { mod: 'pane' } } } } },
+          { id: 'panel', children: [{ id: 'panel-body', type: 'stack', children: [{ id: 'files' }, { id: 'changes' }] }] }] }] },
     ] }));
     await writeFile(join(h.directories.app, 'settings.json'), '{"theme":"stock"}');
     await writeFile(join(h.directories.agent, 'settings.json'), '{"theme":"stock"}');

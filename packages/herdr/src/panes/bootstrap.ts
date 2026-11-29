@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Gurupungav Narayanan
 export const PANE_SETUP_REPAIR = 'Rerun spider herdr setup on the source machine.';
 const setupRepairCodes: readonly string[] = ['pane-installation-missing', 'pane-endpoint-build-mismatch'];
-export const paneEndpointNeedsSetup = (code: string) => setupRepairCodes.includes(code);
+export const paneEndpointNeedsSetup = (code: string): boolean => setupRepairCodes.includes(code);
 
 /** Only built-ins: verify the staged endpoint before importing it. */
 export const PANE_ENDPOINT_BOOTSTRAP: string = String.raw`

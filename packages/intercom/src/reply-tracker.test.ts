@@ -30,9 +30,8 @@ test("reply resolves from current triggered message context", () => {
   const from = createSession("planner-id", "planner");
   const message = createMessage("ask-1", "Need a decision");
 
-  const context = tracker.recordIncomingMessage(from, message, 1000);
-  tracker.queueTurnContext(context);
-  tracker.beginTurn(1001);
+  tracker.recordIncomingMessage(from, message, 1000);
+  tracker.observePrompt(new Set([message.id]), message.id);
 
   assert.equal(tracker.resolveReplyTarget({}, 1002).message.id, "ask-1");
   assert.equal(tracker.resolveReplyTarget({}, 1002).from.id, "planner-id");
@@ -41,6 +40,7 @@ test("reply resolves from current triggered message context", () => {
 test("reply resolves from single pending ask without current turn context", () => {
   const tracker = new ReplyTracker();
   tracker.recordIncomingMessage(createSession("planner-id", "planner"), createMessage("ask-1", "Need a decision"), 1000);
+  tracker.observePrompt(new Set(["ask-1"]));
 
   assert.equal(tracker.resolveReplyTarget({}, 1001).message.id, "ask-1");
 });
@@ -86,8 +86,7 @@ test("explicit to overrides the current turn context", () => {
   const tracker = new ReplyTracker();
   const current = tracker.recordIncomingMessage(createSession("planner-id", "planner"), createMessage("ask-1", "First"), 1000);
   tracker.recordIncomingMessage(createSession("reviewer-id", "reviewer"), createMessage("ask-2", "Second"), 1001);
-  tracker.queueTurnContext(current);
-  tracker.beginTurn(1002);
+  tracker.observePrompt(new Set([current.message.id]), current.message.id);
 
   assert.equal(tracker.resolveReplyTarget({ to: "reviewer" }, 1003).message.id, "ask-2");
   assert.throws(() => tracker.resolveReplyTarget({ to: "missing" }, 1003), /No pending ask from/);
@@ -96,8 +95,7 @@ test("explicit to overrides the current turn context", () => {
 test("active ask context flags non-reply sends to a different target", () => {
   const tracker = new ReplyTracker();
   const current = tracker.recordIncomingMessage(createSession("planner-id", "planner"), createMessage("ask-1", "Need a reply"), 1000);
-  tracker.queueTurnContext(current);
-  tracker.beginTurn(1001);
+  tracker.observePrompt(new Set([current.message.id]), current.message.id);
 
   assert.equal(tracker.findActiveReplyTargetMismatch("planner-id", 1002), null);
   assert.equal(tracker.findActiveReplyTargetMismatch("planner", 1002)?.message.id, "ask-1");
@@ -107,8 +105,7 @@ test("active ask context flags non-reply sends to a different target", () => {
 test("active ask context does not trust sender names as destination identity", () => {
   const tracker = new ReplyTracker();
   const current = tracker.recordIncomingMessage(createSession("asker-session", "root-session"), createMessage("ask-1", "Need a reply"), 1000);
-  tracker.queueTurnContext(current);
-  tracker.beginTurn(1001);
+  tracker.observePrompt(new Set([current.message.id]), current.message.id);
 
   assert.equal(tracker.findActiveReplyTargetMismatch("root-session", 1002)?.message.id, "ask-1");
 });
@@ -173,10 +170,10 @@ test("pending asks can be explicitly dismissed without removing retryable failur
 test("dismissing a pending ask removes queued turn context", () => {
   const tracker = new ReplyTracker();
   const context = tracker.recordIncomingMessage(createSession("planner-id", "planner"), createMessage("ask-1", "Need a decision"), 1000);
-  tracker.queueTurnContext(context);
+  tracker.observePrompt(new Set([context.message.id]), context.message.id);
 
   tracker.dismissPendingAsk("ask-1");
-  tracker.beginTurn(1001);
+  tracker.observePrompt(new Set([context.message.id]), context.message.id);
 
   assert.throws(() => tracker.resolveReplyTarget({}, 1002), /No active intercom context to reply to/);
 });

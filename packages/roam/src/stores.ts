@@ -42,8 +42,6 @@ export function replicationHome(openGlobalDb: () => Db, sessionId: string): Repl
 
 export interface StoreAdapter extends StorePort {
   openStore: AgentPorts["openStore"];
-  /** Only local worktree setup callers can select the staging mode. */
-  accept(key: StoreKey, artifact: BatchArtifact, mode?: "local-worktree"): Promise<ApplyReceipt>;
   receipt(key: StoreKey, artifact: BatchArtifact): ApplyReceipt | null;
   head(key: StoreKey): StoreBarrier;
   recoverCatalog(): void;
@@ -171,19 +169,13 @@ export function createStorePort(config: RoamConfig, globalDb: Db, options: { all
       if (row && (!Number.isSafeInteger(row.last_seq) || row.last_seq < 0)) throw new Error("Invalid committed cursor");
       return row?.last_seq ?? 0;
     },
-    async accept(key, artifact, mode) {
+    async accept(key, artifact) {
       if (artifact.header.storeKey !== key || artifact.header.count === 0) throw new Error("Invalid nonempty import");
       // Sync matches the export header to the enrolled peer before accepting it.
       const sender = artifact.header.senderMachine;
       const fromHub = sender === config.hubMachineId;
-      const localWorktree = mode === "local-worktree";
-      if (localWorktree) {
-        if (config.role !== "hub" || !fromHub || sender !== config.machineId || !key.startsWith("worktree:") || key !== options.unmappedWorktree)
-          throw new Error("Local staging requires a hub worktree snapshot");
-      } else if (config.role === "hub" ? fromHub : !fromHub) {
-        throw new Error("Unexpected roaming batch sender");
-      }
-      const peerToHub = !localWorktree && config.role === "hub";
+      const peerToHub = config.role === "hub";
+      if (peerToHub === fromHub) throw new Error("Unexpected roaming batch sender");
       const root = defaultStagingRoot();
       const already = batchReceipt(openStore(key).db, artifact);
       const staged = relative(join(root, "incoming", artifact.header.senderMachine, "artifacts"), artifact.file);

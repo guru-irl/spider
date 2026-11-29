@@ -4,7 +4,9 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { assertTestConfigPath, migrate, openDb, openDbReadOnly, validateRoamLayout, type Db } from "@spider/db-core";
+import { assertTestConfigPath, migrate, openDb, validateRoamLayout, type Db } from "@spider/db-core";
+// @ts-expect-error The shim is an executable JavaScript build helper.
+import { extensionShim } from "../../../scripts/extension-shim.mjs";
 import { loadMachineIdentity } from "@spider/db-core/roam/machine";
 import type { MachineId } from "@spider/db-core/roam/types";
 import { observeCoreIdentity } from "@spider/herdr/client/hc";
@@ -12,6 +14,7 @@ import { parseHerdrConfig } from "@spider/herdr/config";
 import { syncStateDirectory, withProcessLock, writePrivateJson } from "@spider/herdr/sessions/registry";
 import { parseConfig, readPeer } from "./config";
 import type { Outcome, RoamConfig } from "./contracts";
+import { openDiagnosticSnapshot } from "./diagnostic-snapshot";
 import { readSupervisorCorePin, supervisorCoreEnvironment } from "./enrollment";
 import { isMachineId } from "./machine-id";
 
@@ -25,7 +28,8 @@ type HerdrSelection = { binary?: string; configHome: string; agentDirectory: str
 const MAX_JSON = 1024 * 1024;
 const uuidKeys = ["machineId"];
 const boxKeys = ["version", "machineId", "hubMachineId", "coreId", "agentDir"];
-const pendingCodes = new Set(["lock-occupied", "lock-owner-uncertain", "process-identity-unavailable", "core-pin-busy", "SQLITE_BUSY", "SQLITE_LOCKED", "EEXIST"]);
+const pendingCodes = new Set(["lock-occupied", "lock-owner-uncertain", "process-identity-unavailable", "core-pin-busy", "SQLITE_BUSY", "SQLITE_LOCKED", "EEXIST",
+  "diagnostic-snapshot-changing", "diagnostic-snapshot-wal-unpublished", "diagnostic-snapshot-wal-index-missing"]);
 const refusal = () => new Error("setup-state-conflict");
 const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
 const owned = (stat: { uid: number }) => typeof process.getuid !== "function" || stat.uid === process.getuid();
@@ -57,6 +61,9 @@ async function createDirectory(path: string): Promise<void> {
   await syncStateDirectory(parent);
 }
 function privateFile(file: string, read?: { maximum: number; consume(bytes: Buffer): void }): boolean {
+  const parent = dirname(file);
+  try { if (realpathSync(parent) !== parent) throw refusal(); }
+  catch (error) { if (missing(error)) return false; throw error; }
   let fd: number;
   try { fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
   catch (error) { if (missing(error)) return false; throw error; }
@@ -119,7 +126,7 @@ function inspectDatabase(file: string, identity: MachineId | null): "absent" | "
   const wal = privateFile(`${file}-wal`), shm = privateFile(`${file}-shm`);
   if (privateFile(`${file}-journal`) || (!exists && (wal || shm))) throw refusal();
   if (!exists) return "absent";
-  const db = openDbReadOnly(file);
+  const db = openDiagnosticSnapshot(file);
   if (!db) throw refusal();
   try { return db.raw.transaction(() => dbLayout(db, identity)).deferred(); }
   finally { db.close(); }
@@ -226,8 +233,7 @@ function checkInstalledAgent(root: string, agent: string, home: string, bundleUr
       json(join(root, "roam", "active-release.json"), 16_384) !== release) throw refusal();
   // Switchover publishes this agent-local shim before setting active-release.json.
   const shim = text(join(agent, "extensions", "spider.ts"), MAX_JSON);
-  const loader = `  const bundle = ${JSON.stringify(join(release, "dist/extension.js"))};`;
-  if (!shim?.startsWith("// spider STABLE shim, generated from scripts/extension-shim.mjs.\n") || !shim.split("\n").includes(loader)) throw refusal();
+  if (shim !== extensionShim(join(release, "dist/extension.js"))) throw refusal();
 }
 export async function setupBox(root: string, input: unknown, options: { env?: Env; bundleUrl?: URL } = {}): Promise<BoxSetupResult> {
   const request = parseBox(input);

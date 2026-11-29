@@ -61,7 +61,7 @@
           "id": "b-pane-machine-pill",
           "file": "main.js",
           "anchor": "/* spider-look:style-2 */.when(Boolean(spiderParent)",
-          "replacement": ".when(Boolean(projected.machine), el => el.child(renderMachinePill(projected.machine, t, mono)))\n      /* spider-look:style-2 */.when(Boolean(spiderParent)"
+          "replacement": ".when(Boolean(projected.machine), el => el.child(renderMachinePill(projected.machine, t, mono, { pane: p.pane, header: headerFacts, binding, host: herdrApi })))\n      /* spider-look:style-2 */.when(Boolean(spiderParent)"
         },
         {
           "id": "b-pane-name-shrink",
@@ -415,7 +415,7 @@
           "id": "b-pane-machine-pill",
           "file": "main.js",
           "anchor": "/* spider-look:style-2 */.when(Boolean(spiderParent)",
-          "replacement": ".when(Boolean(projected.machine), el => el.child(renderMachinePill(projected.machine, t, mono)))\n      /* spider-look:style-2 */.when(Boolean(spiderParent)"
+          "replacement": ".when(Boolean(projected.machine), el => el.child(renderMachinePill(projected.machine, t, mono, { pane: p.pane, header: headerFacts, binding, host: herdrApi })))\n      /* spider-look:style-2 */.when(Boolean(spiderParent)"
         },
         {
           "id": "b-pane-name-shrink",
@@ -763,7 +763,7 @@
           "id": "b-pane-machine-pill",
           "file": "main.js",
           "anchor": "/* spider-look:style-2 */.when(Boolean(spiderParent)",
-          "replacement": ".when(Boolean(projected.machine), el => el.child(renderMachinePill(projected.machine, t, mono)))\n      /* spider-look:style-2 */.when(Boolean(spiderParent)"
+          "replacement": ".when(Boolean(projected.machine), el => el.child(renderMachinePill(projected.machine, t, mono, { pane: p.pane, header: headerFacts, binding, host: herdrApi })))\n      /* spider-look:style-2 */.when(Boolean(spiderParent)"
         },
         {
           "id": "b-pane-name-shrink",
@@ -1054,7 +1054,7 @@
   },
   "checks": {
     "0.1.13": {
-      "recordsHash": "738d297496b8d8bb27f33ac83d4a69ecd58bb8971736a3a8886c4adedb20040a",
+      "recordsHash": "c8e41220f153fc2ae7e49a67608b1833ef73978f56a8ca3f012151ab664f3bdc",
       "inputHashes": {
         "agents/main.js": "c342308b723da0a6ab8d2d93649370ceba1325b61061e317e0ee101985b884f2",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
@@ -1084,7 +1084,7 @@
         "new-menu/main.js": "6812b67392746317ae25f9f819d3ec6212ff151828f1284df6a17187c04157b5",
         "new-menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
         "pane/close.svg": "532eb25ce41976594b69b3735e1e2f892f18f39288da7e420832b9ee66dc4ff6",
-        "pane/main.js": "346afc69cb3b980a512cfed7f37b09dff34b02dc836af09e4a566c1848fc00e6",
+        "pane/main.js": "24f6c4eea48d08bc7fca109e72b40e68261c6f854681d4977c1cdd8d22e1f4c2",
         "pane/mod.json": "a10f79e972a197d0d51b37009180ac0e5518add50d601844b73cfb06539e2989",
         "pane/split-down.svg": "a9cbd394b0fe8bbb1881480dfb84072c2493f85e335b0b4c7de94b53d4a10d69",
         "pane/split-right.svg": "55b7bb600aad8463103f8848219ca8bcdc4cc620cdcb52325dde007f8275a637",
@@ -1099,13 +1099,13 @@
       },
       "helperHashes": {
         "pane/actions.js": "6a52fb639bae96b5eb784f1176266c8f7c75a827e822afce7bce83ed9fe13869",
-        "pane/machine.js": "d2153634ca28f94e4d735da50d36c2dbb0e9745b96e8f6bf9abd3fd6c25b4a31",
+        "pane/machine.js": "169124ed232febedd425a51224e07fce4029604d06a4b695c9860d0c5383d6fb",
         "machines/actions.js": "111323625688e2069b8317b701478512d5556d33bd97b8cd2b1afaf0a4481c1e",
         "machines/picker.js": "9a7461401a04fd0ea30807923ea7f0f5bafc9bc28563df070e24ac292ab9a0e8"
       }
     },
     "0.1.16": {
-      "recordsHash": "309e625c7d33a0810c94cd27f3afa3f80062afd6c097a0865bccd6548a9512c0",
+      "recordsHash": "fe0729f925f57594cb4dd919791ff3dab6089f95be376f5fad76b64d2ebd8566",
       "inputHashes": {
         "agents/main.js": "b46fbe0725c73a74f44d6a7499729c407e7e21f7c6254e11af4d4807537f7c09",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
@@ -1135,7 +1135,7 @@
         "new-menu/main.js": "84110b585e4de7546e21a99320d9c2c418ff70c950e5829b89ecc3bf124e03dd",
         "new-menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
         "pane/close.svg": "532eb25ce41976594b69b3735e1e2f892f18f39288da7e420832b9ee66dc4ff6",
-        "pane/main.js": "52ffe0424f5a1ec32446e42e7e368557bbbe08886681a98e7ae63b3364f702cd",
+        "pane/main.js": "f112b50ee2f1e6b72742fd780d5bdc19718c211f3b27943eee4ec08deb0907a8",
         "pane/mod.json": "a10f79e972a197d0d51b37009180ac0e5518add50d601844b73cfb06539e2989",
         "pane/split-down.svg": "a9cbd394b0fe8bbb1881480dfb84072c2493f85e335b0b4c7de94b53d4a10d69",
         "pane/split-right.svg": "55b7bb600aad8463103f8848219ca8bcdc4cc620cdcb52325dde007f8275a637",
@@ -1150,13 +1150,13 @@
       },
       "helperHashes": {
         "pane/actions.js": "6a52fb639bae96b5eb784f1176266c8f7c75a827e822afce7bce83ed9fe13869",
-        "pane/machine.js": "d2153634ca28f94e4d735da50d36c2dbb0e9745b96e8f6bf9abd3fd6c25b4a31",
+        "pane/machine.js": "169124ed232febedd425a51224e07fce4029604d06a4b695c9860d0c5383d6fb",
         "machines/actions.js": "111323625688e2069b8317b701478512d5556d33bd97b8cd2b1afaf0a4481c1e",
         "machines/picker.js": "9a7461401a04fd0ea30807923ea7f0f5bafc9bc28563df070e24ac292ab9a0e8"
       }
     },
     "0.1.18": {
-      "recordsHash": "9276929535abaa2384e7459c80b2497ba699164039dbc7a9b3fa2ca66875795f",
+      "recordsHash": "9aef6187bd65c1f6b935d4687426fd789446a594f64733592af61d029773d479",
       "inputHashes": {
         "agents/main.js": "0a24f3035b3cba2d1483fead7241080077566934c2e5b2df03a9c73272f9dbde",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
@@ -1186,7 +1186,7 @@
         "new-menu/main.js": "84110b585e4de7546e21a99320d9c2c418ff70c950e5829b89ecc3bf124e03dd",
         "new-menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
         "pane/close.svg": "532eb25ce41976594b69b3735e1e2f892f18f39288da7e420832b9ee66dc4ff6",
-        "pane/main.js": "f8d0aadb570f7ee840ca59009975b0c23d52b5ef8c522ab7fd029191f20bd162",
+        "pane/main.js": "d10d8e5ed145867044d953c500b3837dd4347b341040d13a401c33fe28d0d725",
         "pane/mod.json": "a10f79e972a197d0d51b37009180ac0e5518add50d601844b73cfb06539e2989",
         "pane/split-down.svg": "a9cbd394b0fe8bbb1881480dfb84072c2493f85e335b0b4c7de94b53d4a10d69",
         "pane/split-right.svg": "55b7bb600aad8463103f8848219ca8bcdc4cc620cdcb52325dde007f8275a637",
@@ -1201,7 +1201,7 @@
       },
       "helperHashes": {
         "pane/actions.js": "6a52fb639bae96b5eb784f1176266c8f7c75a827e822afce7bce83ed9fe13869",
-        "pane/machine.js": "d2153634ca28f94e4d735da50d36c2dbb0e9745b96e8f6bf9abd3fd6c25b4a31",
+        "pane/machine.js": "169124ed232febedd425a51224e07fce4029604d06a4b695c9860d0c5383d6fb",
         "machines/actions.js": "111323625688e2069b8317b701478512d5556d33bd97b8cd2b1afaf0a4481c1e",
         "machines/picker.js": "9a7461401a04fd0ea30807923ea7f0f5bafc9bc28563df070e24ac292ab9a0e8"
       }

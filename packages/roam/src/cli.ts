@@ -641,10 +641,13 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
   }
   if (argv[0] === "roam" && argv[1] === "status") {
     try {
-      if (existsSync(join(root, "roam", "config.json"))) readLocalIdentity(root);
-      else if ((await inspectLegacyUpgrade(root)).status !== "legacy-upgrade-ready") throw new Error("Roaming identity unavailable");
+      const identity = existsSync(join(root, "roam", "config.json")) ? readLocalIdentity(root) : null;
+      if (!identity && (await inspectLegacyUpgrade(root)).status !== "legacy-upgrade-ready") throw new Error("Roaming identity unavailable");
       const status = runLocalStatus({ root });
-      if (jsonOutput) io.out(`${JSON.stringify(status.enabled ? { ...status, code: 0, reason: "status-complete", operationId: "", home: null, epoch: null, repairCommand: null } : status)}\n`);
+      if (jsonOutput) {
+        const local = identity ? { role: identity.role, hubMachineId: identity.hubMachineId } : {};
+        io.out(`${JSON.stringify({ ...status, ...local, ...(status.enabled ? { code: 0, reason: "status-complete", operationId: "", home: null, epoch: null, repairCommand: null } : {}) })}\n`);
+      }
       else {
         const number = (value: number | null) => value === null ? "unknown" : String(value);
         const timestamp = (value: number | null) => value === null ? "unknown" : new Date(value).toISOString();

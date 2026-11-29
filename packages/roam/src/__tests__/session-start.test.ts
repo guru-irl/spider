@@ -449,6 +449,9 @@ it("rejects a stopped relocate reply that claims a running terminal", async () =
       return { ok: true, value: { home: f.stopped, moveId, disposition: "already-home", stop, terminal } };
     },
   });
-  try { await expect(requestV0Services(f.hub.root).relocate({ sessionId: id, destinationMachine: box })).rejects.toThrow(/invalid v0 relocate reply/i); }
-  finally { await server.close(); }
+  try {
+    await expect(requestV0Services(f.hub.root).relocate({ sessionId: id, destinationMachine: box })).rejects.toMatchObject({
+      submission: 'unknown', cause: expect.objectContaining({ message: expect.stringMatching(/invalid v0 relocate reply/i) }),
+    });
+  } finally { await server.close(); }
 });

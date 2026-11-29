@@ -282,6 +282,24 @@ for (const phaseAware of [true, false]) {
   });
 }
 
+test('full fallback weights serial files with the base PR worker count', t => {
+  const { put, commit, checkoutMerge, selection, select } = fixture(t);
+  putPhaseFixtures(put);
+  const manifest = readFileSync(new URL('./manifest.mjs', import.meta.url), 'utf8');
+  const setWorkers = workers => put('scripts/selection/manifest.mjs',
+    `${manifest.replace(/^export const prWorkers = .*\n/m, '')}\nexport const prWorkers = ${workers};\n`);
+  put('scripts/selection/select.mjs', 'throw new Error("base selector broke");');
+  setWorkers(5);
+  const base = commit();
+  setWorkers(1);
+  commit();
+  checkoutMerge(base);
+  const result = select();
+  assert.equal(result.status, 0, result.stderr);
+  assertFullSelection(selection(), 'base selector failed',
+    [[oldTest], [ordinary[0]], [ordinary[1]], [ordinary[2]], [ordinary[3], ordinary[4]]]);
+});
+
 test('oversized selections fall back to a compact full manifest without rerunning the selector', t => {
   const { put, commit, checkoutMerge, selection, select, published, summary } = fixture(t);
   put('scripts/selection/select.mjs', `

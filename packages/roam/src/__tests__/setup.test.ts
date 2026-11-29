@@ -117,7 +117,7 @@ it("does not create SQLite sidecars while verifying a closed database", async ()
 });
 
 it("prepares only the claimed box and verifies enabled replay without rewriting it", async () => {
-  const f = fixture(), release = join(f.home, "release"), bundle = join(release, "dist/roam/cli-main.mjs");
+  const f = fixture(), release = join(f.home, "release"), bundle = join(release, "dist", "roam", "cli-main.mjs");
   claimMachineIdentity(f.root, BOX);
   const pin = { binary: f.binary, coreId: "box-core", socket: join(f.home, "box.sock"), sessionNamespace: "box", stateHome: join(f.home, "state"), configHome: f.env.XDG_CONFIG_HOME };
   installBoxEnrollment(f.root, BOX, HUB, "herdr.service", { corePin: pin });
@@ -126,7 +126,7 @@ it("prepares only the claimed box and verifies enabled replay without rewriting 
   mkdirSync(join(bundle, ".."), { recursive: true, mode: 0o700 });
   writeFileSync(bundle, "", { mode: 0o600 }); save(f.file("roam/active-release.json"), release);
   mkdirSync(join(f.agent, "extensions"), { recursive: true, mode: 0o700 });
-  const shim = join(f.agent, "extensions/spider.ts"), rendered = extensionShim(join(release, "dist/extension.js"));
+  const shim = join(f.agent, "extensions/spider.ts"), rendered = extensionShim(join(release, "dist", "extension.js"));
   writeFileSync(shim, `${rendered}\nconst changed = true;\n`, { mode: 0o600 });
   const request = { version: 1, machineId: BOX, hubMachineId: HUB, coreId: pin.coreId, agentDir: f.agent };
   const options = { env: f.env, bundleUrl: pathToFileURL(bundle) };
@@ -136,7 +136,7 @@ it("prepares only the claimed box and verifies enabled replay without rewriting 
     { coreId: "different-core" }, { agentDir: join(f.home, "different-agent") }]) {
     expect(await setupBox(f.root, { ...request, ...wrong }, options)).toMatchObject({ ok: false, code: 1 });
   }
-  expect(await setupBox(f.root, request, { ...options, bundleUrl: pathToFileURL(join(f.home, "other", "dist/roam/cli-main.mjs")) })).toMatchObject({ ok: false, code: 1 });
+  expect(await setupBox(f.root, request, { ...options, bundleUrl: pathToFileURL(join(f.home, "other", "dist", "roam", "cli-main.mjs")) })).toMatchObject({ ok: false, code: 1 });
   expect(await setupBox(f.root, request, options)).toMatchObject({ ok: false, code: 1 });
   expect(existsSync(f.file("spider.db"))).toBe(false);
   writeFileSync(shim, rendered);

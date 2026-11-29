@@ -5,7 +5,7 @@ import { HERDR_LABELS } from '../contracts.js';
 import { localMachineLabel } from '../machine-label.js';
 import type { ConsoleId, CoreId, CoreIdentity, Generation, Owner, OwnerPlacement, PaneId, RunId, SessionId, SpaceId, TabId, TerminalAddress, TerminalId, TerminalSummary } from '../contracts.js';
 import { HerdrError, integer, object, parseTerminal } from '../client/parse.js';
-import type { LegacyPlacementState, PlacementState, PaneTargetLaunch, ManualPaneChoice, FolderChoice, MachineChoice, PaneActionOutcome, PaneAgentRow, PaneConsoleRow, PaneInventoryPage, PaneOpenIntent, PanePresentation, PaneServiceReply, PaneServiceRequest, PaneSlot, PaneTarget, PaneTerminalFacts, RemotePaneReply, RemotePaneRequest } from './types.js';
+import type { LegacyPlacementState, PlacementState, PaneTargetLaunch, ManualPaneChoice, FolderChoice, MachineChoice, PaneActionOutcome, PaneAgentRow, PaneConsoleRow, PaneInventoryPage, PaneOpenIntent, PanePresentation, PaneServiceErrorReply, PaneServiceReply, PaneServiceRequest, PaneSlot, PaneTarget, PaneTerminalFacts, RemotePaneReply, RemotePaneRequest } from './types.js';
 export const PANE_REPLY_LIMIT: number = 1024 * 1024;
 const invalid = (message: string): never => { throw new HerdrError('invalid-pane-data', message); };
 export function paneText(value: unknown, empty = false): string {
@@ -64,7 +64,9 @@ export function parseMachineChoices(value: unknown, configured: readonly string[
   const machines = list(rows, value => {
     const row = object(value); const name = paneText(row.name); const aliases = row.aliases === undefined ? [] : list(row.aliases, paneText);
     if (row.target && typeof row.target === 'string') aliases.push(paneText(row.target));
-    return { name, aliases, state: tag(row.state, ['connected', 'disconnected']), coreId: row.id == null ? null : paneId(row.id) as CoreId, machineId: row.machine_id == null && row.machineId == null ? null : paneId(row.machine_id ?? row.machineId) };
+    // Like the hc client, only treat a machine as routable when the core says it is connected.
+    const state: MachineChoice['state'] = paneText(row.state) === 'connected' ? 'connected' : 'disconnected';
+    return { name, aliases, state, coreId: row.id == null ? null : paneId(row.id) as CoreId, machineId: row.machine_id == null && row.machineId == null ? null : paneId(row.machine_id ?? row.machineId) };
   });
   for (const machine of machines) if (machine.state === 'connected' && machine.coreId === null) invalid('Connected machine has no core identity');
   const choices: MachineChoice[] = [{ key: coreId, alias: null, label: localMachineLabel(), coreId, machineId: null, state: 'connected' }];
@@ -222,6 +224,16 @@ export function parsePaneServiceReply(value: unknown): PaneServiceReply {
   const complete = bool(r.complete), omittedRows = paneNumber(r.omittedRows);
   if (complete && omittedRows !== 0) return invalid('Complete display snapshot cannot omit rows');
   return { version: 1, kind: r.kind, complete, omittedRows, revision: paneNumber(r.revision), machines: list(r.machines, parseMachineChoice), presentations: list(r.presentations, parsePanePresentation), rows: list(r.rows, parsePaneAgentRow), targetFacts };
+}
+export function isPaneServiceErrorCode(value: unknown): value is string {
+  return typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/.test(value);
+}
+export function parsePaneServiceWireReply(value: unknown): PaneServiceReply | PaneServiceErrorReply {
+  const r = object(value);
+  if (r.kind !== 'error') return parsePaneServiceReply(r);
+  paneRecord(r, ['version', 'kind', 'code']); version(r);
+  if (!isPaneServiceErrorCode(r.code)) return invalid('Invalid pane service error code');
+  return { version: 1, kind: 'error', code: r.code };
 }
 export function parseRemotePaneReply(value: unknown): RemotePaneReply {
   bounded(value); const r = object(value); version(r); const check = (...fields: string[]) => paneRecord(r, ['version', 'op', ...fields]);

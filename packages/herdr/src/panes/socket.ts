@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { chmod, lstat, unlink } from 'node:fs/promises';
-import { watch } from 'node:fs';
+import { chmod, lstat, open, rename, unlink } from 'node:fs/promises';
+import { constants, watch } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 import { connect, createServer, type Socket } from 'node:net';
 import { randomUUID } from 'node:crypto';
 import { isCoreAvailable } from '../client/liveness.js';
 import { HerdrError } from '../client/parse.js';
 import { privateDirectory, readPrivateJson, withProcessLock, writePrivateJson } from '../sessions/registry.js';
-import { encodePaneServiceReply, encodePaneServiceRequest, paneAddress, paneId, paneRecord, paneText, parsePaneServiceReply, parsePaneServiceRequest, PANE_REPLY_LIMIT } from './codec.js';
+import { encodePaneServiceReply, encodePaneServiceRequest, isPaneServiceErrorCode, paneAddress, paneId, paneRecord, paneText, parsePaneServiceWireReply, parsePaneServiceRequest, PANE_REPLY_LIMIT } from './codec.js';
 import type { PaneService } from './service.js';
-import type { PaneServiceConnectOptions, PaneServiceReply, PaneServiceRequest } from './types.js';
+import type { PaneServiceConnectOptions, PaneServiceErrorReply, PaneServiceReply, PaneServiceRequest } from './types.js';
 import type { TerminalAddress } from '../contracts.js';
 const code = (error: unknown) => (error as NodeJS.ErrnoException)?.code;
 async function safeRoot(root: string, create: boolean): Promise<void> {
@@ -32,6 +32,25 @@ async function safeSocket(path: string): Promise<boolean> {
     return true;
   } catch (error) { if (code(error) === 'ENOENT') return false; throw error; }
 }
+const ERROR_LOG_LIMIT = 32 * 1024;
+async function appendError(file: string, line: string): Promise<void> {
+  const flags = constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+  const append = async () => {
+    const handle = await open(file, flags, 0o600);
+    try {
+      const info = await handle.stat();
+      if (!info.isFile() || info.nlink !== 1 || info.size > ERROR_LOG_LIMIT ||
+          process.platform !== 'win32' && ((info.mode & 0o077) !== 0 || info.uid !== process.getuid?.())) return 'unsafe';
+      if (info.size + Buffer.byteLength(line) > ERROR_LOG_LIMIT) return 'full';
+      await handle.writeFile(line);
+      return 'appended';
+    } finally { await handle.close(); }
+  };
+  if (await append() === 'full') {
+    await rename(file, file + '.1');
+    await append();
+  }
+}
 function rpc(root: string, request: PaneServiceRequest): Promise<PaneServiceReply> {
   return new Promise((resolve, reject) => {
     const socket = connect(join(root, 'service.sock')); let bytes = Buffer.alloc(0); let settled = false;
@@ -46,7 +65,11 @@ function rpc(root: string, request: PaneServiceRequest): Promise<PaneServiceRepl
     socket.on('data', chunk => {
       if (bytes.length + chunk.length > PANE_REPLY_LIMIT) { finish(new HerdrError('service-too-large', 'Service reply exceeds 1 MiB')); return; }
       bytes = Buffer.concat([bytes, chunk]); const end = bytes.indexOf(10); if (end < 0) return;
-      try { finish(undefined, parsePaneServiceReply(JSON.parse(bytes.subarray(0, end).toString('utf8')))); } catch (error) { finish(error); }
+      try {
+        const reply = parsePaneServiceWireReply(JSON.parse(bytes.subarray(0, end).toString('utf8')));
+        if (reply.kind === 'error') finish(new HerdrError(reply.code, 'Presentation service request failed'));
+        else finish(undefined, reply);
+      } catch (error) { finish(error); }
     });
   });
 }
@@ -56,6 +79,23 @@ export async function servePaneRequests(root: string, service: PaneService): Pro
   // A stale endpoint is not permission to unlink a possibly active owner.
   if (await safeSocket(path)) throw new HerdrError('service-occupied', 'Presentation service socket already exists');
   const clients = new Set<Socket>();
+  const log = join(root, 'errors.jsonl');
+  let logging = Promise.resolve(), closing = false;
+  async function respond(socket: Socket, request: PaneServiceRequest): Promise<void> {
+    let encoded: string;
+    try { encoded = encodePaneServiceReply(await service.request(request)); }
+    catch (error) {
+      const errorCode = error instanceof HerdrError && isPaneServiceErrorCode(error.code) ? error.code : 'internal';
+      const reply: PaneServiceErrorReply = { version: 1, kind: 'error', code: errorCode };
+      encoded = JSON.stringify(reply);
+      if (!closing) {
+        const line = JSON.stringify({ at: new Date().toISOString(), op: request.op, code: errorCode }) + '\n';
+        // Serialize the size check and rotation. Diagnostics must not delay the reply.
+        logging = logging.then(() => appendError(log, line)).catch(() => {});
+      }
+    }
+    if (!socket.destroyed) socket.end(`${encoded}\n`);
+  }
   const server = createServer(socket => {
     clients.add(socket); socket.once('close', () => clients.delete(socket)); socket.on('error', () => {});
     socket.setTimeout(5000, () => socket.destroy()); let bytes = Buffer.alloc(0); let submitted = false;
@@ -66,14 +106,16 @@ export async function servePaneRequests(root: string, service: PaneService): Pro
       if (end !== bytes.length - 1) { socket.destroy(); return; }
       let request: PaneServiceRequest;
       try { request = parsePaneServiceRequest(JSON.parse(bytes.subarray(0, end).toString('utf8'))); } catch { socket.destroy(); return; }
-      void service.request(request).then(reply => socket.end(`${encodePaneServiceReply(reply)}\n`), () => socket.destroy());
+      void respond(socket, request);
     });
   });
   await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(path, resolve); });
   await chmod(path, 0o600); const owned = await lstat(path);
   return { async close() {
+    closing = true;
     for (const socket of clients) socket.destroy();
     await new Promise<void>(resolve => server.close(() => resolve()));
+    await logging;
     try { const now = await lstat(path); if (now.ino === owned.ino && now.dev === owned.dev) await unlink(path); } catch (error) { if (code(error) !== 'ENOENT') throw error; }
   } };
 }

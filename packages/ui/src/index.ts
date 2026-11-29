@@ -114,6 +114,7 @@ export type {
 export { card, kv, statusIcon, sectionRule, fitResultLines, cardDetailIndent, flushLeft } from "./renderers/types";
 export { renderErrorResult } from "./renderers/error";
 export { renderExecCall, renderExecResult } from "./renderers/exec";
+export { terminalOutput } from "./renderers/terminal-output";
 export { renderIndexResult } from "./renderers/index-fetch";
 export { renderMessageResult } from "./renderers/message";
 export { renderKillResult } from "./renderers/kill";

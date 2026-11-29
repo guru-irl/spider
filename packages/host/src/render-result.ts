@@ -4,7 +4,7 @@
 // renderResult renders only the BODY. `options.expanded` reflects the in-chat Ctrl+O toggle;
 // `context.args` are the call params; `result.details` is the structured payload.
 import { truncateToWidth, visibleWidth, stripTerminalSequences, wrapTextWithAnsi, type Component as PiComponent } from "@earendil-works/pi-tui";
-import { icon, reopenBackground, type Component, type IconStyle } from "@spider/ui";
+import { icon, reopenBackground, terminalOutput, type Component, type IconStyle } from "@spider/ui";
 import { isAgentModelRole, cachedLines, shortModel, renderRoleAccent, formatRunUsage, renderErrorResult, renderExecCall, renderExecResult, renderIndexResult, renderMessageResult, renderKillResult, renderTodoChecklist, renderStats, renderInsights, renderModels, renderConfig, renderBindResult, renderMigrateResult, renderEscalation, statusIcon, fitResultLines, cardDetailIndent, flushLeft, type ExecDetails, type ExecKind, type IndexDetails, type MessageDetails, type KillDetails, type TodoChecklistDetails, type BindDetails, type MigrateDetails, type StatsSummary, type InsightGraphView, type EscalationDetails, type ThemeAdapter, type RunUsageCosts, type RunCostFormatter } from "@spider/ui";
 import {
   renderRememberResult,
@@ -55,10 +55,11 @@ function restoreCardBackground(lines: string[], theme: any, background: string):
 
 function clip(s: string, w: number): string { return visibleWidth(s) > w ? truncateToWidth(s, w, "…") : s; }
 function nonblankLines(text: string): string[] { return text.split(/\r?\n/u).filter(line => stripTerminalSequences(line).trim()); }
-function textComponent(result: any, expanded = false): Component {
+function textComponent(result: any, expanded = false, cleanOutput = false): Component {
   const blocks: any[] = Array.isArray(result?.content) ? result.content : [];
-  const raw = blocks.filter((b) => b?.type === "text" && typeof b.text === "string").map((b) => b.text as string).join("\n");
-  const lines = nonblankLines((expanded ? raw : raw.replace(/\x1b\[[0-9;]*m/g, "")).trim());
+  const text = blocks.filter((b) => b?.type === "text" && typeof b.text === "string").map((b) => b.text as string).join("\n");
+  const raw = cleanOutput ? terminalOutput(text) : text;
+  const lines = nonblankLines((expanded || cleanOutput ? raw : raw.replace(/\x1b\[[0-9;]*m/g, "")).trim());
   if (lines.length) lines[0] = lines[0].replace(/^(?:[ \t]*\x1b\[[0-9;]*m)*[ \t]*/u, prefix => prefix.replace(/[ \t]/gu, ""));
   return {
     render: (w: number) => fitResultLines(lines.map(line => line.trim() ? ` ${line}` : ""), w, expanded, 3),
@@ -653,7 +654,7 @@ function renderSpiderResultBody(
     }
     const displayMessage = action === "todo"
       ? message.replace(/\bsession "[0-9a-f]{8}(?:(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})?"/giu, "the selected session")
-      : message;
+      : isExecAction(action) ? terminalOutput(message) : message;
     return { render: (width: number) => renderErrorResult(displayMessage, { theme: th, width, expanded }), invalidate() {} };
   }
 
@@ -672,9 +673,16 @@ function renderSpiderResultBody(
             : "")
         : undefined;
       const restored = isPartial ? { details, valid: true } : restoreExecDetails(details, result?.content);
-      if (!restored.valid) return textComponent(result, expanded);
-      const d = toExecDetails(action, context?.args, restored.details, partialText);
-      if (expanded && !isPartial) d.expandedOutput = expandedExecTail(action, restored.details);
+      if (!restored.valid) return textComponent(result, expanded, true);
+      // A control string can span lines, so filter each complete stream before splitting.
+      const cleanEntry = (entry: any) => entry && typeof entry === "object" ? {
+        ...entry,
+        ...(typeof entry.stdout === "string" ? { stdout: terminalOutput(entry.stdout) } : {}),
+        ...(typeof entry.stderr === "string" ? { stderr: terminalOutput(entry.stderr) } : {}),
+      } : entry;
+      const cleanDetails = Array.isArray(restored.details) ? restored.details.map(cleanEntry) : cleanEntry(restored.details);
+      const d = toExecDetails(action, context?.args, cleanDetails, partialText === undefined ? undefined : terminalOutput(partialText));
+      if (expanded && !isPartial) d.expandedOutput = expandedExecTail(action, cleanDetails);
       const th = adaptTheme(t);
       return { render: (w: number) => renderExecResult(d, { theme: th, width: w, expanded }), invalidate() {} };
     }

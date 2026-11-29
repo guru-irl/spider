@@ -15,7 +15,7 @@ import { assertBatchHeader, assertRecordChange, HARD_BATCH_BYTES, parseRoamJson,
 import { validUnicode } from "@spider/db-core/roam/hlc";
 import { exportBatch } from "@spider/db-core/roam/export";
 import { enableMemoryCapture } from "@spider/db-core/roam/seed";
-import type { ApplyReceipt, BatchArtifact, BatchHeader, Home, JsonObject, StoreKey } from "@spider/db-core/roam/types";
+import type { ApplyReceipt, BatchArtifact, BatchHeader, JsonObject, StoreKey } from "@spider/db-core/roam/types";
 import type { AgentPorts, ArtifactManifest, Limits, Operation, Outcome } from "./contracts";
 import { createManifestPages, handleArtifactRequest, stageArtifact } from "./artifacts";
 import { isMachineId } from "./machine-id";
@@ -183,9 +183,8 @@ function successBound(operation: Operation, request: Request, ports: AgentPorts)
     artifact: { id: operation.id, kind: "batch", byteLength: max, sha256: digest, manifestDigest: digest,
       head: digest, pageBytes: max, pageCount: max } };
 }
-function sessionHome(ports: AgentPorts, id: string): Home | null | "unknown" {
-  try { return replicationHome(openStore(ports, "global").db, id); }
-  catch { return "unknown"; }
+function sessionHome(ports: AgentPorts, id: string) {
+  return replicationHome(() => openStore(ports, "global").db, id);
 }
 function pageLimits(limits: Limits): Limits {
   const envelope = outcome(0, "complete", "x".repeat(128), { page: null });
@@ -510,7 +509,7 @@ async function dispatchAgentOperation(operation: Operation, ports: AgentPorts): 
       if (!config.enabled) return outcome(1, "roaming-disabled", id);
       if (!["moveId,sessionId,sourceMachine", "moveId,prefix,sessionId,sourceMachine"].includes(Object.keys(operation.args).sort().join()) || typeof operation.args.sessionId !== "string" || !operation.args.sessionId || !Number.isSafeInteger(operation.expectedEpoch)) return outcome(2, "recovery-request-invalid", id);
       const home = sessionHome(ports, operation.args.sessionId);
-      if (!home || home === "unknown" || home.machineId !== config.machineId || home.epoch !== operation.expectedEpoch || home.moveId !== operation.args.moveId) return outcome(1, "mirror-home-changed", id);
+      if (!home || home === "unknown" || home === "conflict" || home.machineId !== config.machineId || home.epoch !== operation.expectedEpoch || home.moveId !== operation.args.moveId) return outcome(1, "mirror-home-changed", id);
       const local = ports.openStore("global").db.prepare("SELECT file,cwd FROM roam_locations WHERE session_id=?").get(home.sessionId) as { file: string; cwd: string } | undefined;
       if (!local) return outcome(1, "participant-location-unavailable", id);
       const prior = ports.journal.begin(operation);

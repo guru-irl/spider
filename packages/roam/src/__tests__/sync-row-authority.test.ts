@@ -4,8 +4,9 @@ import { createReplica } from "@spider/db-core/testutil";
 import { exportBatch } from "@spider/db-core/roam/export";
 import { localEntries } from "@spider/db-core/roam/local-state";
 import { enableMemoryCapture, seedSession } from "@spider/db-core/roam/seed";
-import type { ExportPolicy, StoreKey } from "@spider/db-core/roam/types";
+import type { ExportPolicy, Home, StoreKey } from "@spider/db-core/roam/types";
 import { addMemory, approvePending, listActive, listPending, searchMemoryFts } from "@spider/memory";
+import { resolveInitialConflict } from "../homes";
 import { createHomeStore, readManagedHome } from "../relocate/home";
 import type { MovingHome, RelocateId, RunningHome, SessionId } from "../relocate/types";
 import * as staging from "../staging";
@@ -181,6 +182,67 @@ it("keeps independent peer origin observations when their unhomed copies share a
   expect(f.global.db.prepare("SELECT machine_id FROM session_homes WHERE session_id='shared-session'").get()).toEqual({ machine_id: "" });
   expect(f.stores.origins().get("shared-session")).toEqual(new Set([BOX, BOX2]));
   expect(f.stores.openStore(first.storeKey).db.prepare("SELECT uuid FROM todos WHERE session_id='shared-session'").all()).toHaveLength(1);
+});
+
+it("keeps a todo from the committed origin while first home is disputed", async () => {
+  const f = fixture([BOX, BOX2]);
+  f.seed(BOX);
+  f.seed(BOX2);
+  expect((await f.sync.sync()).filter(row => row.code !== 0)).toEqual([]);
+  const marker = f.global.db.prepare(`SELECT session_id AS sessionId, machine_id AS machineId,
+    epoch, move_id AS moveId, updated_at AS updatedAt FROM session_homes WHERE session_id='session-a'`).get() as Home;
+  expect(marker).toMatchObject({ machineId: "", epoch: 1 });
+
+  const { worktree } = f.remotes.get(BOX)!;
+  const target = f.stores.openStore(worktree.storeKey).db;
+  expect(target.prepare("SELECT origin_machine FROM sessions WHERE id='session-a'").get()).toEqual({ origin_machine: BOX });
+  worktree.db.prepare("INSERT INTO todos(uuid,session_id,seq,text,created_at) VALUES ('new-todo','session-a',2,'new item',1)").run();
+  expect((await f.sync.sync(BOX)).filter(row => row.code !== 0)).toEqual([]);
+  resolveInitialConflict(f.global.db, marker, BOX, HUB);
+  expect((await f.sync.sync(BOX)).filter(row => row.code !== 0)).toEqual([]);
+  expect(target.prepare("SELECT text FROM todos WHERE uuid='new-todo'").get()).toEqual({ text: "new item" });
+});
+
+it("does not acknowledge a batch if a home lookup fails during apply", async () => {
+  const f = fixture();
+  f.seed();
+  expect((await f.sync.sync()).filter(row => row.code !== 0)).toEqual([]);
+  const { worktree, stores: boxStores } = f.remotes.get(BOX)!;
+  const key = worktree.storeKey, target = f.stores.openStore(key).db;
+  const { stream, through: before } = boxStores.head(key);
+  expect(f.stores.cursor(key, BOX, stream)).toBe(before);
+  const todos = target.prepare("SELECT uuid FROM todos WHERE seq > 1 ORDER BY seq");
+  const receipts = target.prepare("SELECT count(*) AS n FROM roam_receipts WHERE peer_machine=?");
+  const receiptsBefore = receipts.get(BOX);
+  const addTodo = worktree.db.prepare("INSERT INTO todos(uuid,session_id,seq,text,created_at) VALUES (?,'session-a',?,'new item',1)");
+  addTodo.run("first-new-todo", 2);
+  addTodo.run("second-new-todo", 3);
+  const { through } = boxStores.head(key);
+  expect(through).toBe(before + 2);
+
+  let reads = 0;
+  const realPrepare = f.global.db.prepare.bind(f.global.db);
+  const readFault = vi.spyOn(f.global.db, "prepare").mockImplementation(sql => {
+    if (sql === "SELECT machine_id, epoch, move_id, updated_at FROM session_homes WHERE session_id=?" && ++reads === 2)
+      throw new Error("Temporary fixture database read failure");
+    return realPrepare(sql);
+  });
+  const firstCall = f.calls.length;
+  const failed = await f.sync.sync(BOX);
+  readFault.mockRestore();
+  expect(reads).toBe(2);
+  expect(failed).toContainEqual(expect.objectContaining({ code: 3 }));
+  expect(f.stores.cursor(key, BOX, stream)).toBe(before);
+  expect(todos.all()).toEqual([]);
+  expect(receipts.get(BOX)).toEqual(receiptsBefore);
+  const failedExport = f.calls.slice(firstCall).find(({ operation }) => operation.kind === "export" && operation.args.storeKey === key)!;
+  expect(f.calls.slice(firstCall).some(({ operation }) => operation.kind === "release-export" && operation.args.exportId === failedExport.operation.id)).toBe(false);
+
+  const retried = await f.sync.sync(BOX);
+  expect(retried.filter(row => row.code !== 0)).toEqual([]);
+  expect(retried).toContainEqual(expect.objectContaining({ code: 0, reason: "pulled", value: expect.objectContaining({ batchId: failedExport.operation.id }) }));
+  expect(f.stores.cursor(key, BOX, stream)).toBe(through);
+  expect(todos.all()).toEqual([{ uuid: "first-new-todo" }, { uuid: "second-new-todo" }]);
 });
 
 it("publishes a managed home round trip and accepts work from the current home", async () => {

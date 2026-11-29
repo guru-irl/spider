@@ -758,9 +758,10 @@ export function mountHerdr(pi: ExtensionAPI, options: HostHerdrOptions): HerdrMo
       openJob: async (id, signal) => { needAppConfig(); return (await need(panes).acquire('remote', id, current, { timeoutMs: 30_000, signal }))?.viewer ?? null; },
       killJob: async id => { await cancelJob(id, current); },
     }, join(need(config).globalRoot, 'herdr'), need(config).limits.completedHours);
-    source = createHerdrDataSource({ resolveRunDb: bindDb, openDecisionCount: options.dataSource?.openDecisionCount,
+    source = createHerdrDataSource({ resolveRunDb: bindDb,
       openApprovalDbs: options.dataSource?.openApprovalDbs ?? (o => { const project = resolveProject(o.cwd); return { global: openGlobal(), repo: project.repoKey ? { db: openRepo(project.repoKey), repoKey: project.repoKey } : null }; }),
       runEvents: bus,
+      needs: options.dataSource?.needs,
       scheduler: options.dataSource?.scheduler ?? { listTriggers: () => [], subscribe: () => () => {} },
       readUsage: options.dataSource?.readUsage ?? (async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null })),
       readConfig: () => need(config), clock: Date.now,

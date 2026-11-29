@@ -1,8 +1,9 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, matchesGlob, relative, resolve } from 'node:path';
+import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
 
@@ -265,6 +266,54 @@ for (const line of lines) {
 });
 
 describe('PR relay story gate', () => {
+  it('covers the R19 import closure', () => {
+    const root = process.cwd();
+    const configPath = join(root, 'packages/herdr/e2e/tsconfig.json');
+    const config = ts.readConfigFile(configPath, ts.sys.readFile);
+    if (config.error) throw new Error(ts.flattenDiagnosticMessageText(config.error.messageText, '\n'));
+    const parsed = ts.parseJsonConfigFileContent(config.config, ts.sys, join(root, 'packages/herdr/e2e'));
+    if (parsed.errors.length) throw new Error(ts.formatDiagnostics(parsed.errors, {
+      getCurrentDirectory: () => root, getCanonicalFileName: file => file, getNewLine: () => '\n',
+    }));
+    const pending = [
+      'packages/herdr/e2e/scenarios/roam-relays.test.ts',
+      // preparePi loads the observer through settings.json and invokes the launcher from its generated pi script.
+      'packages/herdr/e2e/fixtures/pi-observer.ts',
+      'packages/herdr/e2e/fixtures/pi-launch.mjs',
+    ].map(file => resolve(root, file));
+    const reached = new Set<string>();
+    while (pending.length) {
+      const file = pending.pop()!;
+      if (reached.has(file)) continue;
+      if (!existsSync(file)) throw new Error(`R19 closure file not found: ${relative(root, file)}`);
+      reached.add(file);
+      const sourceFile = ts.createSourceFile(file, readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true);
+      const visit = (node: ts.Node): void => {
+        let specifier: string | undefined;
+        if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
+          specifier = node.moduleSpecifier.text;
+        } else if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword && node.arguments.length > 0 && ts.isStringLiteral(node.arguments[0]!)) {
+          specifier = node.arguments[0]!.text;
+        } else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument) && ts.isStringLiteral(node.argument.literal)) {
+          specifier = node.argument.literal.text;
+        }
+        if (specifier?.startsWith('.') || specifier?.startsWith('@spider/')) {
+          const direct = specifier.startsWith('.') ? resolve(file, '..', specifier) : undefined;
+          const resolved = direct && ts.sys.fileExists(direct) ? direct : ts.resolveModuleName(specifier, file, parsed.options, ts.sys).resolvedModule?.resolvedFileName;
+          if (!resolved) throw new Error(`Cannot resolve ${specifier} imported by ${relative(root, file)}`);
+          // TypeScript prefers declarations, while Vitest loads the adjacent JavaScript source.
+          const runtime = resolved.replace(/\.d\.(ts|mts|cts)$/, (_, ext: string) => `.${ext === 'ts' ? 'js' : ext === 'mts' ? 'mjs' : 'cjs'}`);
+          pending.push(resolve(existsSync(runtime) ? runtime : resolved));
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(sourceFile);
+    }
+    const patterns = JSON.parse(readFileSync(join(root, 'packages/herdr/e2e/controls/roam-story-gate.json'), 'utf8')) as string[];
+    const uncovered = [...reached].map(file => relative(root, file)).filter(file => !patterns.some(pattern => matchesGlob(file, pattern))).sort();
+    expect(uncovered, `R19 files missing from the gate (${reached.size} reached)`).toEqual([]);
+  });
+
   const cases: [string, ...string[]][] = [
     ['packages/roam/**', 'packages/roam/top.ts', 'packages/roam/src/relay/index.ts'],
     ['packages/intercom/**', 'packages/intercom/top.ts', 'packages/intercom/src/broker/client.ts'],

@@ -5,6 +5,8 @@ import { mkdir, readFile, writeFile, readdir, chmod, stat } from 'node:fs/promis
 import { resolve, join } from 'node:path';
 import { setupHerdr } from '../../../herdr/src/setup/installer.js';
 import { doctorHerdr } from '../../../herdr/src/setup/doctor.js';
+import { readJournal, saveJournal } from '../../../herdr/src/setup/backup.js';
+import type { TerminalAddress } from '../../../herdr/src/contracts.js';
 import { createJobStore } from '../../../herdr/src/jobs/store.js';
 import { monitorFixture, on, program } from '../../../herdr/src/__tests__/herdr-monitor-fixture.js';
 import { cleanup, type SetupFixture } from './herdr-setup-fixture.js';
@@ -71,25 +73,83 @@ test('doctor job inspection preserves directory permissions when journals are ab
   expect(await readdir(directory)).toEqual([]);
 });
 
-async function addAuditTerminal(f: SetupFixture, address: string, notify: boolean | undefined) {
-  const terminal = { address, parent: null, labels: { 'spider.kind': 'subagent-viewer' }, state: 'finished', status: null, exit_code: 0, reason: 'exited', signal: null, finished_ms: 1, ...(notify === undefined ? {} : { notify }) };
-  await f.h.emitCore({ type: 'created', seq: 100, terminal: address, data: terminal });
-  await vi.waitFor(async () => expect(await f.h.cli(['get', address, '--json'])).toMatchObject(terminal));
-  // hc 0.1.17 omits labels and notify from list rows, but keeps them in events.
-  await f.h.scenario({ steps: [{ argvPrefix: ['ls'], reply: { terminals: [{ address, agent: 'node', cwd: '/fixture', state: 'finished', turn: 0 }] } }] });
+async function addAuditTerminal(f: SetupFixture, address: string, notify: boolean | undefined, options: {
+  labels?: Record<string, string>; state?: 'live' | 'finished'; parent?: string; side?: 'local' | 'remote';
+} = {}) {
+  const { labels = { 'spider.kind': 'subagent-viewer' }, state = 'finished', parent = null, side = 'local' } = options;
+  const terminal = { address, parent, labels, state, status: null, exit_code: state === 'finished' ? 0 : null, reason: state === 'finished' ? 'exited' : null, signal: null, finished_ms: state === 'finished' ? 1 : null, ...(notify === undefined ? {} : { notify }) };
+  await f.h.emitCore({ jsonrpc: '2.0', method: 'event', params: { type: 'created', seq: 100, terminal: address, data: terminal } }, side);
+  await vi.waitFor(async () => expect(await f.h.cli(['get', address, '--json'], side)).toMatchObject(terminal));
+  const routed = side === 'remote' ? `remote.invalid/${address}` : address;
+  if (side === 'remote') await vi.waitFor(async () => expect(await f.h.cli(['ls', '--json'])).toMatchObject({ terminals: expect.arrayContaining([expect.objectContaining({ address: routed })]) }));
+  return { address: routed, agent: 'node', cwd: '/fixture', state, turn: 0 };
 }
 
-test('production doctor reads native notification policy and can reject a launch', async () => {
-  const f = await processFixture(); await addAuditTerminal(f, 'unsafe', true);
+async function compactAuditList(f: SetupFixture, ...rows: Awaited<ReturnType<typeof addAuditTerminal>>[]) {
+  // hc 0.1.17 omits labels and notify from list rows, but keeps them in events.
+  await f.h.scenario({ steps: [{ argvPrefix: ['ls'], reply: { terminals: rows } }] });
+}
+
+async function recordLegacyCutover(f: SetupFixture, ...addresses: string[]) {
+  const journal = await readJournal(f.request.journalRoot);
+  journal.cutover = { terminals: addresses as TerminalAddress[], identities: {} };
+  await saveJournal(f.request.journalRoot, journal);
+  return join(f.request.journalRoot, 'journal.json');
+}
+
+const launchFindings = <T extends { item: string }>(rows: readonly T[]) => rows.filter(row => row.item === 'launches');
+
+test('doctor ignores native placement labels and warns only for an identified legacy cutover', async () => {
+  const f = await processFixture();
+  const labels = { 'herdr.space': 'space-a', 'herdr.tab': 'tab-a' };
+  const shell = await addAuditTerminal(f, 't91', true, { labels, state: 'live' });
+  const preview = await addAuditTerminal(f, 't92', true, { labels });
+  const legacy = await addAuditTerminal(f, 't93', true, { labels, state: 'live' });
+  const quiet = await addAuditTerminal(f, 't94', false);
+  const nativePane = await addAuditTerminal(f, 't95', true, { labels: { ...labels, 'spider.pane-operation': 'native-pane' }, state: 'live' });
+  const sameRemoteId = await addAuditTerminal(f, 't93', true, { labels, side: 'remote' });
+  const journalPath = await recordLegacyCutover(f, 't93');
+  const trackedFiles = [journalPath, f.request.config.core.config];
+  const before = await Promise.all(trackedFiles.map(path => readFile(path)));
+  await compactAuditList(f, shell, preview, legacy, quiet, nativePane, sameRemoteId);
+  const callsBefore = (await f.h.calls()).length;
   try {
     const report = await doctorHerdr(f.request, await f.ports.doctorParts(f.request));
-    expect(report.failures).toContainEqual(expect.objectContaining({ item: 'launches', code: 'launch-notify-enabled' }));
-    expect(report.warnings).not.toContainEqual(expect.objectContaining({ item: 'launches', code: 'inspection-unavailable' }));
+    expect.soft(launchFindings(report.failures)).toEqual([]);
+    expect(launchFindings(report.warnings)).toEqual([
+      expect.objectContaining({ code: 'legacy-cutover-notify-enabled', message: expect.stringContaining('t93') }),
+    ]);
+    expect(await Promise.all(trackedFiles.map(path => readFile(path)))).toEqual(before);
+    const calls = (await f.h.calls()).slice(callsBefore).map(call => call.argv);
+    expect(calls).toContainEqual(['events', '--json']);
+    expect(calls.filter(([command]) => ['run', 'kill', 'rm', 'label', 'keep', 'restart'].includes(command))).toEqual([]);
+  } finally { await f.h.scenario({}); }
+});
+
+test('doctor names the address and machine of managed launches that permit notifications', async () => {
+  const f = await processFixture();
+  const child = await addAuditTerminal(f, 't96', true, { parent: 't1', state: 'live' });
+  const finished = await addAuditTerminal(f, 't97', true);
+  const remotePane = await addAuditTerminal(f, 't98', true, { labels: { 'spider.pane-operation': 'remote-pane' }, side: 'remote' });
+  const unknown = await addAuditTerminal(f, 't99', undefined);
+  await recordLegacyCutover(f, 't97');
+  await compactAuditList(f, child, finished, remotePane, unknown);
+  try {
+    const report = await doctorHerdr(f.request, await f.ports.doctorParts(f.request));
+    const failures = launchFindings(report.failures);
+    expect.soft(failures).toHaveLength(3);
+    for (const [address, machine] of [['t96', f.h.localCoreId!], ['t97', f.h.localCoreId!], ['remote.invalid/t98', 'remote.invalid']]) {
+      expect.soft(failures).toContainEqual(expect.objectContaining({ code: 'launch-notify-enabled', message: expect.stringContaining(address) }));
+      expect.soft(failures.find(row => row.message.includes(address))?.message).toContain(machine);
+    }
+    expect(launchFindings(report.warnings)).toEqual([
+      expect.objectContaining({ code: 'inspection-unavailable', message: expect.stringContaining('t99') }),
+    ]);
   } finally { await f.h.scenario({}); }
 });
 
 test('doctor verifies quiet launches when the core list omits their labels and notification policy', async () => {
-  const f = await processFixture(); await addAuditTerminal(f, 'quiet', false);
+  const f = await processFixture(); await compactAuditList(f, await addAuditTerminal(f, 'quiet', false));
   try {
     const report = await doctorHerdr(f.request, await f.ports.doctorParts(f.request));
     expect(report.failures).not.toContainEqual(expect.objectContaining({ item: 'launches' }));
@@ -98,7 +158,7 @@ test('doctor verifies quiet launches when the core list omits their labels and n
 });
 
 test('doctor gives usable advice when a launch has no readable notification policy', async () => {
-  const f = await processFixture(); await addAuditTerminal(f, 'unknown', undefined);
+  const f = await processFixture(); await compactAuditList(f, await addAuditTerminal(f, 'unknown', undefined));
   try {
     const report = await doctorHerdr(f.request, await f.ports.doctorParts(f.request));
     expect(report.warnings).toContainEqual(expect.objectContaining({ item: 'launches', code: 'inspection-unavailable', repair: expect.stringMatching(/setup[\s\S]*doctor/i) }));

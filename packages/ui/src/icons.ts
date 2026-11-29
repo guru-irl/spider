@@ -30,7 +30,6 @@ const ICONS = {
   spider: { text: "◆", nerd: "\u{F0BCA} " },
   warning: { text: "▲", nerd: "\u{F002A} " },
   failure: { text: "×", nerd: "\u{F0156} " },
-  noticeStopped: { text: "", nerd: "\uF04D " },
   noticeError: { text: "", nerd: "\uF00D " },
   noticeTruncated: { text: "", nerd: "\uF071 " },
   success: { text: "✓", nerd: "\u{F012C} " },

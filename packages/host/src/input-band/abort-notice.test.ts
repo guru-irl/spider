@@ -24,20 +24,29 @@ beforeAll(() => { initTheme("dark", false); });
 afterEach(() => { dispose?.(); dispose = undefined; });
 
 describe("assistant status notices", () => {
-  it("shows a gray stopped pill and a dim by-you label for the default abort", () => {
-    const reply = assistant(message("aborted", "Request was aborted"));
+  it.each([undefined, "Request was aborted"])("keeps Pi's default abort message for %s", error => {
+    const reply = assistant(message("aborted", error), 3);
+    const stock = reply.render(80);
     activate();
     const rows = reply.render(80);
-    expect(notice(rows)).toMatch(/^\s*\s+stopped\s+by you$/u);
-    expect(rows.at(-1)).toContain("\x1b[38;2;155;155;156m");
-    expect(rows.at(-1)).toContain("\x1b[48;2;");
-    expect(plain(rows).slice(0, -1)).toEqual(["", " A partial reply.", ""]);
+    expect(notice(rows)).toBe("   \u{F0156}  Operation aborted");
+    expect(rows.at(-1)).toContain("\x1b[38;2;255;110;110m\u{F0156}");
+    expect(rows.at(-1)).toContain("\x1b[38;2;255;110;110mOperation aborted");
+    expect(rows.at(-1)).not.toContain("\x1b[48;2;");
+    expect(rows.slice(0, -1)).toEqual(stock.slice(0, -1));
   });
 
-  it("preserves a custom abort message", () => {
+  it("shows a custom abort message in red without a pill", () => {
     activate();
     const rows = assistant(message("aborted", "Cancelled by policy")).render(80);
-    expect(notice(rows)).toMatch(/^\s*\s+stopped\s+Cancelled by policy$/u);
+    expect(notice(rows)).toBe(" \u{F0156}  Cancelled by policy");
+    expect(rows.at(-1)).toContain("\x1b[38;2;255;110;110mCancelled by policy");
+    expect(rows.at(-1)).not.toContain("\x1b[48;2;");
+  });
+
+  it("uses the text cross in text icon mode", () => {
+    activate("text");
+    expect(notice(assistant(message("aborted")).render(80))).toBe(" × Operation aborted");
   });
 
   it.each([
@@ -60,7 +69,6 @@ describe("assistant status notices", () => {
     const reply = assistant(message(reason, "detail", true));
     const stock = reply.render(80);
     activate();
-    expect(plain(assistant(message("aborted")).render(80)).at(-1)).toContain("stopped");
     expect(reply.render(80)).toEqual(stock);
   });
 
@@ -71,14 +79,13 @@ describe("assistant status notices", () => {
   });
 
   it.each([
-    ["aborted", "stopped", "by you"],
     ["error", "error", "Unknown error"],
     ["length", "truncated", "The reply hit the length limit."],
   ] as const)("uses only the %s label in text mode", (reason, label, detail) => {
     activate("text");
     const row = plain(assistant(message(reason)).render(80)).at(-1)!;
     expect(row.replace(/\s+/gu, " ").trim()).toBe(`${label} ${detail}`);
-    expect(row).not.toMatch(/[]/u);
+    expect(row).not.toMatch(/[]/u);
   });
 
   it("leaves an unrecognized trailing component untouched", () => {
@@ -87,7 +94,6 @@ describe("assistant status notices", () => {
     (content.children.at(-1) as Text).setText("A host-specific notice");
     const stock = reply.render(80);
     activate();
-    expect(plain(assistant(message("aborted")).render(80)).at(-1)).toContain("stopped");
     expect(reply.render(80)).toEqual(stock);
   });
 
@@ -104,7 +110,7 @@ describe("assistant status notices", () => {
     const reply = assistant(message("aborted"));
     const stock = reply.render(80);
     const off = activate();
-    expect(plain(reply.render(80)).at(-1)).toContain("stopped");
+    expect(notice(reply.render(80))).toBe(" \u{F0156}  Operation aborted");
     off();
     expect(reply.render(80)).toEqual(stock);
   });

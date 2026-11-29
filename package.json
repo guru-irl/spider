@@ -146,7 +146,7 @@
     "scripts/intercom-switchover.mjs"
   ],
   "scripts": {
-    "build": "vite build && npm run build:dashboard && npm run build:herdr && npm run build:roam && npm run build:intercom && node scripts/assert-bundle.mjs",
+    "build": "vite build && npm run build:dashboard && npm run build:herdr && npm run build:roam && npm run build:intercom && node scripts/assert-bundle.mjs && node scripts/test-bundle-stamps.mjs",
     "build:dashboard": "vite build --config vite.dashboard.config.mjs",
     "dev:dashboard": "vite --config vite.dashboard.config.mjs",
     "test:e2e": "node scripts/usage-dashboard-playwright.mjs",

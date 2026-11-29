@@ -66,6 +66,7 @@ async function stopFixture(root: string, binary: string, fake: boolean): Promise
 }
 
 export async function teardown(): Promise<void> {
+  await import('./scripts/test-bundle-fixtures.mjs').then(({ cleanupLocalTestBundles }) => cleanupLocalTestBundles());
   const scratch = resolve('.spider/scratch/h');
   let entries: string[];
   try { entries = await readdir(scratch); } catch { return; }

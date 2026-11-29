@@ -10,6 +10,7 @@ import { main } from "../cli";
 import { parsePublicControl } from "../commands";
 import { installBoxEnrollment } from "../enrollment";
 import * as intercom from "../intercom-readiness";
+import * as pairUpgrade from "../legacy-pair-upgrade";
 import * as provision from "../provision-cli";
 import * as transport from "../transport";
 
@@ -21,6 +22,8 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 function fixture() {
+  // A clean box has no old pair services; the probe itself is covered by legacy-upgrade tests.
+  vi.spyOn(pairUpgrade, "inspectLegacyPairServices").mockReturnValue("legacy-upgrade-ready");
   const scratch = resolve(".spider/scratch"); mkdirSync(scratch, { recursive: true });
   const home = mkdtempSync(join(scratch, "sc-")), root = join(home, "roaming"), agentDir = join(home, "agent");
   const binary = join(home, "hc"), configHome = join(home, "config"), file = (name: string) => join(root, name);

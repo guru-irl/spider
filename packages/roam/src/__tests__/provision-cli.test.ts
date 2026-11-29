@@ -15,7 +15,7 @@ import { DEFAULT_LIMITS } from "../contracts";
 import { openJournal } from "../journal";
 import { confirmProvision, pinProvisionRelease, runProvisionCli, stageProvisionRelease, type ProvisionCliRequest } from "../provision-cli";
 import { healthyInventory, inventoryEnvelope } from "./bootstrap-fixture";
-import { BOOTSTRAP_HOME_SCRIPT, BOOTSTRAP_AGENT_DIRECTORY_SCRIPT, BOOTSTRAP_IDENTITY_SCRIPT, BOOTSTRAP_SCRIPT, BOOTSTRAP_SETTINGS_SCRIPT } from "../bootstrap-script";
+import { BOOTSTRAP_HOME_SCRIPT, BOOTSTRAP_AGENT_DIRECTORY_SCRIPT, BOOTSTRAP_IDENTITY_SCRIPT, BOOTSTRAP_LEGACY_PAIR_SCRIPT, BOOTSTRAP_SCRIPT, BOOTSTRAP_SETTINGS_SCRIPT } from "../bootstrap-script";
 import { getProvisionRemoteScript, UnsupportedProvisioningNodeError } from "../provision-remote-script";
 import { readFirstBoxReservation } from "../provision-first-box";
 import { readLocalIdentity } from "../runtime";
@@ -699,6 +699,7 @@ function firstBoxFixture(ordinary = false) {
     if (argv.includes(BOOTSTRAP_SETTINGS_SCRIPT)) return envelope({ version: 1, kind: "settings-preview", value: { fingerprint: "a".repeat(64), digests: [] } });
     if (argv.includes(BOOTSTRAP_SCRIPT)) return envelope(inventoryEnvelope({ ...healthyInventory(), pi: peer.pi,
       roaming: remote.claimed ? { rootExists: true, rootSafe: true, identityExists: true, machineId: remote.claimed } : healthyInventory().roaming }));
+    if (argv.includes(BOOTSTRAP_LEGACY_PAIR_SCRIPT)) return envelope({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-ready" });
     const request = JSON.parse(options.stdin!.toString("utf8"));
     if (argv.includes(BOOTSTRAP_IDENTITY_SCRIPT)) {
       remote.actions.push("claim"); remote.claimed ??= request.machineId;
@@ -728,11 +729,10 @@ function firstBoxFixture(ordinary = false) {
       case "release-prepare": remote.prepared = true; value = true; break;
       case "switchover": value = { status: "migration-pending" }; break;
       case "verify":
-        expect(request.inspectPairUnits === true).toBe(ordinary);
+        expect(request.inspectPairUnits).toBeUndefined();
         value = { piSignedIn: true, nativeSqlite: true, extensionLoaded: true, exactSession: true, privateModes: true, bundledIntercom: true,
           intercomUnique: true, legacyDrained: true, federation: true, corePin: "ready",
-          intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-private-agent", federation: "federation-v1", otherExtensions: [] },
-          ...(ordinary ? { pairUnitRepair: true } : {}) }; break;
+          intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-private-agent", federation: "federation-v1", otherExtensions: [] } }; break;
       case "roaming-enabled": remote.enabled = request.enabled; value = { enabled: remote.enabled }; break;
       case "permission-summary": value = { changed: 0 }; break;
       default: throw new Error(`unexpected provision action: ${request.action}`);
@@ -817,11 +817,11 @@ it("keeps the first reservation inert when the exact core changes before claim",
   expect(await readFirstBoxReservation(f.root)).toEqual(saved);
 });
 
-it("ordinary provision still runs pair repair and writes participation", async () => {
+it("ordinary provision writes participation without pair repair", async () => {
   const f = firstBoxFixture(true);
   const result = await f.run();
   expect(result, f.err.join("")).toMatchObject({ code: 0 });
-  expect(f.remote.actions).toContain("pair-unit-repair");
+  expect(f.remote.actions).not.toContain("pair-unit-repair");
   expect(f.remote.actions).toContain("roaming-enabled");
   expect(f.remote.actions).not.toContain("box-setup");
 });

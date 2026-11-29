@@ -24,7 +24,7 @@
 
 ## Linked shims
 
-- The [README](../../README.md#install-update-and-remove) covers stable installation and updates. [Contributing](../../CONTRIBUTING.md#setup) covers linking for watch builds.
+- The [installation reference](../reference.md#install-update-and-remove) covers release installation and updates. [Contributing](../../CONTRIBUTING.md#setup) covers linking for watch builds.
 - Do not load a linked shim and the package directly at the same time. Both activate spider, and the tool is registered twice.
 - `npm run link` writes the stable `spider.ts` shim, and `npm run dev:link` writes the development `spider-dev.ts` shim. Both point to the checkout where you ran the command. If you move the checkout, link again.
 - The shim uses `runInThisContext` and `USE_MAIN_CONTEXT_DEFAULT_LOADER` to import the bundle natively in the main context. This bypasses the way jiti rewrites dynamic imports.
@@ -77,7 +77,7 @@
 
 - `postinstall` loads `better-sqlite3`, opens an in-memory database, and checks a `sqlite-vec` `vec0` table.
 - Native failures print diagnostics to stderr but do not block installation. A completed install does not prove that the runtime is healthy. Run `/doctor`.
-- Follow [Requirements](../../README.md#requirements) and the [native module ABI reference](data-model.md#native-module-abi) for source-build prerequisites and rebuilds.
+- Follow [Requirements](../reference.md#requirements) and the [native module ABI reference](data-model.md#native-module-abi) for source-build prerequisites and rebuilds.
 - If SQLite fails to load, spider cannot use the database. A vector-extension failure is separate and can leave full-text search working.
 - The script creates the global database file but leaves schema creation and migration to db-core.
 - If `SPIDER_GLOBAL_ROOT` is unset or empty, spider uses `~/.pi/agent/spider`. An override must be absolute, which on Windows includes drive-qualified and UNC paths. Spider uses the override exactly as given.

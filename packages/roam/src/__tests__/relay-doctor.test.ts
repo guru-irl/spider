@@ -10,7 +10,7 @@ import { decodeRelayPoll, decodeRelayPollReply, encodeRelayPoll, encodeRelayPoll
   relayReady, type RelayPeer, type RelayPoll, type RelayPollReply, type RelayResult, type RelaySubmit } from "@spider/intercom/relay-protocol";
 import { startTestBroker, stopTestBroker, testBrokerEnv, testTmpDir } from "@spider/intercom/test-support";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
-import { buildIntercom } from "../../../../scripts/build-intercom.mjs";
+import { buildIntercomFixture as buildIntercom } from "../../../../scripts/test-bundle-fixtures.mjs";
 import { main } from "../cli";
 import type { Peer } from "../contracts";
 import * as doctor from "../local-diagnostics";

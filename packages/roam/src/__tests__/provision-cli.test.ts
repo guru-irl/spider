@@ -13,6 +13,7 @@ import * as hubModule from "../production-hub";
 import * as provisionModule from "../provision";
 import { DEFAULT_LIMITS } from "../contracts";
 import { openJournal } from "../journal";
+import * as journalModule from "../journal";
 import { confirmProvision, pinProvisionRelease, runProvisionCli, stageProvisionRelease, type ProvisionCliRequest } from "../provision-cli";
 import { healthyInventory, inventoryEnvelope } from "./bootstrap-fixture";
 import { BOOTSTRAP_HOME_SCRIPT, BOOTSTRAP_AGENT_DIRECTORY_SCRIPT, BOOTSTRAP_IDENTITY_SCRIPT, BOOTSTRAP_LEGACY_PAIR_SCRIPT, BOOTSTRAP_SCRIPT, BOOTSTRAP_SETTINGS_SCRIPT } from "../bootstrap-script";
@@ -682,7 +683,8 @@ function firstBoxFixture(ordinary = false) {
     core: { binary: "/fixture/hc", config: "/fixture/core.toml" }, globalRoot: f.root, agentDirectory: agent, shellRc: "/fixture/.zshrc", machines: [] }), { mode: 0o600 });
   vi.stubEnv("PI_CODING_AGENT_DIR", agent); vi.stubEnv("HC_SOCKET", join(process.env.SPIDER_GLOBAL_ROOT!, "first-box-hc.sock")); vi.stubEnv("HC_SESSION", "first-box");
   const remote = { claimed: ordinary ? f.request.machineId : null as string | null, coreId: "remote-core", connected: true, enabled: false,
-    prepared: false, installs: 0, loseSetup: false, afterSetup: (_machineId: string) => {}, actions: [] as string[] };
+    prepared: false, installs: 0, loseSetup: false, afterSetup: (_machineId: string) => {}, actions: [] as string[],
+    legacyPairs: "legacy-upgrade-ready" as string };
   const envelope = (value: unknown) => Buffer.from(JSON.stringify(value));
   vi.spyOn(liveness, "requireCoreAvailable").mockResolvedValue(undefined);
   vi.spyOn(coreClient, "invokeCli").mockImplementation(async (_binary, argv) => {
@@ -699,7 +701,7 @@ function firstBoxFixture(ordinary = false) {
     if (argv.includes(BOOTSTRAP_SETTINGS_SCRIPT)) return envelope({ version: 1, kind: "settings-preview", value: { fingerprint: "a".repeat(64), digests: [] } });
     if (argv.includes(BOOTSTRAP_SCRIPT)) return envelope(inventoryEnvelope({ ...healthyInventory(), pi: peer.pi,
       roaming: remote.claimed ? { rootExists: true, rootSafe: true, identityExists: true, machineId: remote.claimed } : healthyInventory().roaming }));
-    if (argv.includes(BOOTSTRAP_LEGACY_PAIR_SCRIPT)) return envelope({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-ready" });
+    if (argv.includes(BOOTSTRAP_LEGACY_PAIR_SCRIPT)) return envelope({ version: 1, kind: "legacy-pair", value: remote.legacyPairs });
     const request = JSON.parse(options.stdin!.toString("utf8"));
     if (argv.includes(BOOTSTRAP_IDENTITY_SCRIPT)) {
       remote.actions.push("claim"); remote.claimed ??= request.machineId;
@@ -864,6 +866,35 @@ it("refuses a changed first-box core without advising an impossible retry", asyn
   expect(f.err.join("")).not.toContain("Repeat first-box provision");
   await expect(f.abandon()).resolves.toBe(1);
   expect(await readFirstBoxReservation(f.root)).toEqual(saved);
+});
+
+it("refuses a first-box replay when old pair state appears on the box", async () => {
+  const f = firstBoxFixture();
+  const open = journalModule.openJournal;
+  const stop = vi.spyOn(journalModule, "openJournal").mockImplementation((...args: Parameters<typeof open>) => {
+    const journal = open(...args);
+    const record = journal.record.bind(journal);
+    journal.record = ((id, action, result) => {
+      if (action === "provision-completed") throw new Error("fixture stop before completion");
+      return record(id, action, result);
+    }) as typeof journal.record;
+    return journal;
+  });
+  const first = await f.run().catch((error: unknown) => error);
+  stop.mockRestore();
+  expect(first).not.toMatchObject({ code: 0 });
+  // The install finished without a completion record, so the next run is a first-box replay.
+  expect(f.journal.read("first-op-install").some(row => row.action === "done")).toBe(true);
+  expect(f.journal.read("first-op").some(row => row.action === "provision-completed")).toBe(false);
+  f.remote.legacyPairs = "legacy-upgrade-blocked";
+  const before = f.remote.actions.length;
+  await expect(f.run({ ...f.request, operationId: undefined, release: undefined }))
+    .resolves.toMatchObject({ code: 1, reason: "legacy-pair-present" });
+  expect(f.journal.read("first-op").some(row => row.action === "provision-completed")).toBe(false);
+  expect(f.remote.installs).toBe(1);
+  expect(f.remote.actions.slice(before)).not.toContain("box-setup");
+  expect(f.remote.actions.slice(before)).not.toContain("roaming-enabled");
+  expect(f.remote.enabled).toBe(false);
 });
 
 it("keeps first-box provisioning pending when it cannot verify the core", async () => {

@@ -371,6 +371,7 @@ describe('PR relay story gate', () => {
     ['packages/herdr/src/feed/publisher.ts', 'packages/herdr/src/feed/publisher.ts'],
     ['packages/herdr/src/feed/writer.ts', 'packages/herdr/src/feed/writer.ts'],
     ['packages/herdr/src/jobs/**', 'packages/herdr/src/jobs/top.ts', 'packages/herdr/src/jobs/nested/control.ts'],
+    ['packages/herdr/src/machine-label.ts', 'packages/herdr/src/machine-label.ts'],
     ['packages/herdr/src/notices.ts', 'packages/herdr/src/notices.ts'],
     ['packages/herdr/src/panes/codec.ts', 'packages/herdr/src/panes/codec.ts'],
     ['packages/herdr/src/panes/lifecycle.ts', 'packages/herdr/src/panes/lifecycle.ts'],

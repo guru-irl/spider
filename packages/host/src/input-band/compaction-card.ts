@@ -2,7 +2,7 @@ import { estimateTokens, type Theme } from "@earendil-works/pi-coding-agent";
 import {
   stripTerminalSequences, truncateToWidth, visibleWidth, type Component, type Container, type MarkdownOptions, type MarkdownTheme,
 } from "@earendil-works/pi-tui";
-import { ACTIVITY_FRAMES, bindHalfBox, type IconStyle } from "@spider/ui";
+import { ACTIVITY_FRAMES, bindHalfBox, cardDetailIndent, type IconStyle } from "@spider/ui";
 import { formatAic } from "../usage/aic-display.js";
 import { priceCall, summaryModelRef } from "../usage/price.js";
 import type { UsageTokens } from "../usage/types.js";
@@ -39,9 +39,9 @@ function moon(style: IconStyle): string {
 
 function renderReceipt({ before, summary, model, key, expanded, bill }: Receipt, width: number, theme: Theme, style: IconStyle, canOpen: boolean) {
   const mark = moon(style);
-  const indent = " ".repeat(visibleWidth(mark) + 1);
+  const indent = cardDetailIndent(style).slice(1);
   const dim = (text: string) => theme.fg("dim", text);
-  const title = theme.fg("accent", mark) + " " + theme.bold(theme.fg("customMessageText", "compaction"));
+  const title = theme.fg("accent", mark) + " ".repeat(Math.max(1, indent.length - visibleWidth(mark))) + theme.bold(theme.fg("customMessageText", "compaction"));
   const hint = key ? `${key} ${expanded ? "collapse" : "expand"}` : "";
   const name = model ? dim(` · ${model}`) : "";
   const openX = width - OPEN_WIDTH;
@@ -96,7 +96,7 @@ export function installCompactionCard(host: InputBandHost, options: Options): ()
         const transform = native?.options?.transform;
         if (!native?.theme || typeof transform !== "function") return undefined;
         const prefix = `**Compacted from ${current.tokensBefore.toLocaleString()} tokens**\n\n`;
-        const indent = visibleWidth(moon(opts.iconStyle())) + 1;
+        const indent = cardDetailIndent(opts.iconStyle()).length - 1;
         // Pi's transform runs extensions on the source, then adds a stock
         // heading. Remove just that heading, since the receipt has it.
         markdown = new Markdown(current.summary, indent, 0, native.theme, { color: text => opts.theme().fg("customMessageText", text) }, {

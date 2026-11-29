@@ -5,38 +5,51 @@ type MouseEntry = { component: Component; height: number };
 type MouseLayout = { width?: number; children?: MouseEntry[] };
 type CardEdge = (row: string, edge: "top" | "bottom", width: number) => boolean;
 type SpacerClass = abstract new (...args: never[]) => unknown;
+type Kind = "tool" | "card" | "user";
 
 export interface JoinToolCardOptions {
-  /** The host's Spacer class. A bundled Pi carries its own copy of pi-tui, so
-   *  spider's imported Spacer would never match the host's spacer rows. */
+  /** The active host's Spacer class (bundled Pi has its own pi-tui copy). */
   Spacer?: SpacerClass;
-  /** Rows a component draws without content, such as an assistant turn that
-   *  holds only tool calls. They are held and dropped when the next tool joins. */
+  /** Spider custom messages, entries, and the compaction card. */
+  isCard?: (component: Component) => boolean;
+  /** A styled user message with half edges. */
+  isUser?: (component: Component) => boolean;
+  /** Invisible assistant turns between cards. */
   isBlank?: (component: Component, rows: string[]) => boolean;
 }
 
-// Pi owns the layout and hit map. Only remove a known one-line tool spacer
-// when the visible cards on both sides have recognized edges.
+// Pi owns the layout and hit map. Drop only a known spacer between recognized
+// half edges, and keep the original local coordinates for mouse dispatch.
 export function joinToolCards(container: Container, rows: string[], width: number,
   isTool: (component: Component) => boolean, isEdge: CardEdge, options: JoinToolCardOptions = {}): string[] {
-  if (width < 1 || !container.children?.some(isTool)) return rows;
+  const kind = (component: Component): Kind | undefined => isTool(component) ? "tool"
+    : options.isCard?.(component) ? "card" : options.isUser?.(component) ? "user" : undefined;
+  if (width < 1 || !container.children?.some(child => {
+    const value = kind(child);
+    return value === "tool" || value === "card";
+  })) return rows;
   const layout = (container as Container & { mouseLayout?: MouseLayout }).mouseLayout;
   const entries = layout?.children;
   if (layout?.width !== width || !Array.isArray(entries) || entries.length !== container.children.length ||
     entries.some((entry, i) => entry.component !== container.children[i] || !Number.isInteger(entry.height) || entry.height < 0) ||
     entries.reduce((sum, entry) => sum + entry.height, 0) !== rows.length) return rows;
   const SpacerType = options.Spacer ?? Spacer;
+  const oneLineSpacer = (component: unknown) => component instanceof SpacerType &&
+    (component as { lines: unknown }).lines === 1;
   const output: string[] = [];
   const mouseChildren: MouseEntry[] = [];
   let offset = 0;
-  let previousTool = false;
-  let pending: { row: number; mouse: number } | undefined;
+  let previous: Kind | undefined;
+  let pending: { row: number; mouse: number; spacer: boolean } | undefined;
   for (const entry of entries) {
     const part = rows.slice(offset, offset + entry.height);
     offset += entry.height;
-    // Hold blank rows between two tools until the next tool shows it can join.
-    if (previousTool && options.isBlank?.(entry.component, part)) {
-      pending ??= { row: output.length, mouse: mouseChildren.length };
+    // Pi puts the compaction and user spacer beside the component, whereas
+    // tools, messages, and entries own their leading spacer inside it.
+    const externalSpacer = previous && !pending?.spacer && oneLineSpacer(entry.component) && part.length === 1 && part[0] === "";
+    if (previous && (externalSpacer || options.isBlank?.(entry.component, part))) {
+      pending ??= { row: output.length, mouse: mouseChildren.length, spacer: false };
+      if (externalSpacer) pending.spacer = true;
       output.push(...part);
       mouseChildren.push(entry);
       continue;
@@ -45,18 +58,19 @@ export function joinToolCards(container: Container, rows: string[], width: numbe
       mouseChildren.push(entry);
       continue;
     }
-    const tool = isTool(entry.component);
-    const leading = tool ? (entry.component as Container).children?.[0] : undefined;
-    const join = previousTool && tool && leading instanceof SpacerType && (leading as unknown as { lines: unknown }).lines === 1 &&
-      part.length > 1 && part[0] === "" && isEdge(part[1], "top", width);
-    const component = entry.component;
-    if (join) {
-      if (pending) {
-        output.length = pending.row;
-        for (let i = pending.mouse; i < mouseChildren.length; i++) mouseChildren[i] = { ...mouseChildren[i]!, height: 0 };
-      }
+    const current = kind(entry.component);
+    const leading = current && (entry.component as Container).children?.[0];
+    const internalSpacer = oneLineSpacer(leading) && part.length > 1 && part[0] === "";
+    const top = internalSpacer ? part[1] : part[0];
+    const join = previous && current && (previous === "card" || current === "card" || previous === "tool" && current === "tool") &&
+      (pending || internalSpacer) && top !== undefined && isEdge(top, "top", width);
+    if (join && pending) {
+      output.length = pending.row;
+      for (let i = pending.mouse; i < mouseChildren.length; i++) mouseChildren[i] = { ...mouseChildren[i]!, height: 0 };
+    }
+    if (join && internalSpacer) {
+      const component = entry.component;
       output.push(...part.slice(1));
-      // Forward clicks to Pi at the child's original local coordinates.
       const mouse: Component = {
         render: w => component.render(w).slice(1),
         invalidate: () => component.invalidate?.(),
@@ -67,7 +81,7 @@ export function joinToolCards(container: Container, rows: string[], width: numbe
       output.push(...part);
       mouseChildren.push(entry);
     }
-    if (part.length || pending) previousTool = tool && part.length > 0 && isEdge(part[part.length - 1]!, "bottom", width);
+    if (part.length || pending) previous = current && part.length > 0 && isEdge(part[part.length - 1]!, "bottom", width) ? current : undefined;
     pending = undefined;
   }
   layout.children = mouseChildren;

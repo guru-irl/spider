@@ -1,6 +1,6 @@
 import {
   AssistantMessageComponent, BranchSummaryMessageComponent, CompactionSummaryMessageComponent,
-  CustomMessageComponent, InteractiveMode, SkillInvocationMessageComponent, Theme,
+  CustomEditor, CustomMessageComponent, InteractiveMode, SkillInvocationMessageComponent, Theme,
   ToolExecutionComponent, UserMessageComponent, getMarkdownTheme, initTheme,
 } from "@earendil-works/pi-coding-agent";
 import {
@@ -14,12 +14,13 @@ import { withIntercomCards } from "../intercom-cards.js";
 import { withClickExpansion } from "../message-click-expansion.js";
 import { installCompactionCard } from "./compaction-card.js";
 import { installTranscriptBands } from "./transcript.js";
+import { createHalfBox } from "./box.js";
 import glass from "../../../herdr/assets/themes/dracula-plus-glass.json" with { type: "json" };
 
 const colors = Object.fromEntries(Object.entries(glass.colors).map(([role, value]) => [role, glass.vars[value as keyof typeof glass.vars] ?? value]));
 const theme = new Theme(colors as ConstructorParameters<typeof Theme>[0], colors as ConstructorParameters<typeof Theme>[1], "truecolor");
 const host = { AssistantMessageComponent, BranchSummaryMessageComponent, CompactionSummaryMessageComponent,
-  CustomMessageComponent, InteractiveMode, SkillInvocationMessageComponent, ToolExecutionComponent, UserMessageComponent,
+  CustomEditor, CustomMessageComponent, InteractiveMode, SkillInvocationMessageComponent, ToolExecutionComponent, UserMessageComponent,
   Box, Markdown, Spacer, Text };
 const width = 90;
 const plain = (rows: string[]) => rows.map(row => stripTerminalSequences(row).trimEnd());
@@ -35,8 +36,9 @@ afterEach(() => { for (const stop of dispose.splice(0).reverse()) stop(); });
 
 type Kind = "organism" | "intercom" | "compaction" | "done" | "command" | "escalation" | "tool" | "user" | "assistant";
 function frame(style: IconStyle = "nerd") {
+  const opens: unknown[] = [];
   dispose.push(installCompactionCard(host, { theme: () => theme, iconStyle: () => style, model: () => undefined,
-    billing: () => undefined, open: () => {} }));
+    billing: () => undefined, open: (...args) => { opens.push(args); } }));
   dispose.push(installTranscriptBands(host, { inputBand: true, theme: () => theme, iconStyle: () => style }));
   let incoming: any;
   withIntercomCards({ registerMessageRenderer: (_name: string, renderer: unknown) => { incoming = renderer; } } as never,
@@ -69,7 +71,7 @@ function frame(style: IconStyle = "nerd") {
       const tool = new ToolExecutionComponent("spider", "id", args, {}, {
         renderCall: () => flushLeft(renderSpiderCall(args, theme, { args, iconStyle: style })),
         renderResult: () => new Text("completed", 0, 0),
-      }, { requestRender() {} } as TUI, "/project");
+      }, { requestRender() {} } as unknown as TUI, "/project");
       tool.updateResult({ content: [], isError: false });
       chat.addChild(tool);
     } else {
@@ -81,7 +83,7 @@ function frame(style: IconStyle = "nerd") {
       mode.addMessageToChat({ role: "custom", customType: types[kind], content: "", details, display: true, timestamp: 0 });
     }
   };
-  return { chat, mode, add };
+  return { chat, mode, add, opens };
 }
 
 const cards: Kind[] = ["organism", "intercom", "compaction", "done", "command", "escalation"];
@@ -124,6 +126,62 @@ it.each(cards)("keeps Pi's assistant spacing around %s", kind => {
   expect(rows[first + 2]).toMatch(/^▄+$/u);
   expect(rows[second - 1]).toBe("");
   expect(rows[second - 2]).toMatch(/^▀+$/u);
+});
+
+it("keeps spacers around unrelated and unboxed custom renderers", () => {
+  for (const boxed of [true, false]) {
+    const f = frame("text"); f.add("organism");
+    const kind = boxed ? "foreign.notice" : "spider.command";
+    const message = { role: "custom" as const, customType: kind, content: "", display: true, timestamp: 0 };
+    const custom = new CustomMessageComponent(message, () => {
+      if (!boxed) return new Text("Unboxed notice", 0, 0);
+      const box = createHalfBox(1, text => theme.bg("customMessageBg", text));
+      box.addChild(new Text("Foreign notice", 0, 0));
+      return box;
+    });
+    f.chat.addChild(custom);
+    const rows = plain(f.chat.render(width));
+    const bottom = rows.findIndex(row => /^▀+$/u.test(row));
+    expect(rows[bottom + 1]).toBe("");
+    expect(rows[bottom + 2]).toBe(boxed ? "▄".repeat(width) : "Unboxed notice");
+  }
+});
+
+it("does not remove intentional consecutive spacers between cards", () => {
+  const f = frame(); f.add("organism");
+  f.chat.addChild(new Spacer(1)); f.chat.addChild(new Spacer(1)); f.add("intercom");
+  const rows = plain(f.chat.render(width));
+  const bottom = rows.findIndex(row => /^▀+$/u.test(row));
+  expect(rows.slice(bottom + 1, bottom + 5)).toEqual(["", "", "", "▄".repeat(width)]);
+});
+
+it("joins cards across an invisible assistant turn", () => {
+  const f = frame(); f.add("organism");
+  const invisible = new AssistantMessageComponent({ ...response, content: [{ type: "toolCall", id: "next", name: "tool", arguments: {} }], stopReason: "toolUse" }, false, undefined, "", 0);
+  invisible.addChild(new Spacer(2)); f.chat.addChild(invisible); f.add("intercom");
+  const rows = plain(f.chat.render(width));
+  const bottom = rows.findIndex(row => /^▀+$/u.test(row));
+  expect(rows[bottom + 1]).toBe("▄".repeat(width));
+});
+
+it("keeps the compaction open action and Pi's expansion working after a join", () => {
+  const f = frame(); f.add("organism"); f.add("compaction");
+  let rows = plain(f.chat.render(width));
+  const y = rows.findIndex(row => row.includes("compaction"));
+  const x = visibleWidth(rows[y]!.slice(0, rows[y]!.indexOf("open ↗")));
+  const click = (cx: number, cy: number): TuiMouseEvent => ({ type: "click", button: "left", x: cx, y: cy, width,
+    height: rows.length, screenX: cx, screenY: cy, shift: false, alt: false, ctrl: false });
+  expect(f.chat.handleMouse(click(x, y))).toMatchObject({ handled: true });
+  expect(f.opens).toHaveLength(1);
+  expect(rows.join("\n")).not.toContain("Release notes");
+  expect(f.chat.handleMouse(click(5, y + 1))).toMatchObject({ handled: true });
+  rows = plain(f.chat.render(width));
+  expect(rows.join("\n")).toContain("Release notes");
+  f.mode.toggleToolOutputExpansion();
+  rows = plain(f.chat.render(width));
+  expect(rows.join("\n")).toContain("Release notes");
+  f.mode.toggleToolOutputExpansion();
+  expect(plain(f.chat.render(width)).join("\n")).not.toContain("Release notes");
 });
 
 it("forwards clicks after removing a card spacer and leaves other clicks to Pi", () => {

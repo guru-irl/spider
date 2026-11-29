@@ -2,6 +2,7 @@ import type { Theme } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, truncateToWidth, type Component } from "@earendil-works/pi-tui";
 import { BAND_GLYPHS, bindHalfBox, bindToolCardShell, edgeInk, halfEdge, icon, isHalfEdge, isImageRow, joinToolCards, stripRow, type IconStyle } from "@spider/ui";
 import type { InputBandHost } from "./index.js";
+import { isSpiderMessageOrEntry } from "./card-identity.js";
 
 const PATCH = Symbol.for("spider.transcript.render");
 const OSC_START = "\x1b]133;A\x07";
@@ -69,8 +70,15 @@ export function installTranscriptBands(host: InputBandHost, options: Options): (
     const Tool = host.ToolExecutionComponent;
     if (!Tool) return rows;
     const Assistant = host.AssistantMessageComponent;
-    return joinToolCards(this, rows, width, child => child instanceof Tool, isHalfEdge, {
+    const User = host.UserMessageComponent;
+    const isCard = (child: Component) =>
+      !!(host.CompactionSummaryMessageComponent && child instanceof host.CompactionSummaryMessageComponent) || isSpiderMessageOrEntry(child);
+    const edge = (row: string, side: "top" | "bottom", cols: number) => isHalfEdge(row, side, cols) ||
+      stripTerminalSequences(row) === (side === "top" ? BAND_GLYPHS.barTop : BAND_GLYPHS.barBottom) + BAND_GLYPHS[side].repeat(cols - 1);
+    return joinToolCards(this, rows, width, child => child instanceof Tool, edge, {
       Spacer: host.Spacer,
+      isCard,
+      isUser: User ? child => child instanceof User : undefined,
       // Only reset sequences are stripped: colors, underlines and images draw.
       isBlank: Assistant ? (child, part) => child instanceof Assistant &&
         part.every(row => /^[ \t]*$/u.test(row.replace(/\x1b\[(?:(?:0|22|23|24|27|29|39|49)(?:;|(?=m)))*m/gu, ""))) : undefined,

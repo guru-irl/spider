@@ -6,7 +6,7 @@
 
 import { createHash, randomBytes } from "node:crypto";
 import {
-  closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync,
+  closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import type { Stats } from "node:fs";
 import { join, resolve } from "node:path";
@@ -63,13 +63,28 @@ function privateCacheDirectory(path: string): void {
   }
 }
 
-function prepareCacheDirectories(cacheRoot: string, cacheDir: string): void {
-  try { mkdirSync(paths.globalRoot, { recursive: true, mode: 0o700 }); }
-  catch (cause) { throw unsafeDirectory(paths.globalRoot, cause); }
-  try { assertDirectory(paths.globalRoot, lstatSync(paths.globalRoot)); }
-  catch (cause) { throw unsafeDirectory(paths.globalRoot, cause); }
+function prepareCacheDirectories(globalRoot: string, project: string): { root: string; cacheDir: string } {
+  let root: string;
+  try {
+    mkdirSync(globalRoot, { recursive: true, mode: 0o700 });
+    root = realpathSync(globalRoot);
+    if (process.platform === "win32") {
+      assertDirectory(root, lstatSync(root));
+    } else {
+      const fd = openSync(root, constants.O_RDONLY | constants.O_DIRECTORY | noFollowFlag());
+      try {
+        const info = fstatSync(fd);
+        const uid = process.getuid?.();
+        if (!info.isDirectory() || (uid !== undefined && info.uid !== uid)) throw unsafeDirectory(root);
+        if ((info.mode & 0o022) !== 0) fchmodSync(fd, (info.mode & 0o7777) & ~0o022);
+      } finally { closeSync(fd); }
+    }
+  } catch (cause) { throw unsafeDirectory(globalRoot, cause); }
+  const cacheRoot = join(root, "fetch-cache");
+  const cacheDir = join(cacheRoot, project);
   privateCacheDirectory(cacheRoot);
   privateCacheDirectory(cacheDir);
+  return { root, cacheDir };
 }
 
 function readCache(path: string, ttl: number, force: boolean): string | undefined {
@@ -138,9 +153,8 @@ export async function fetchAndConvert(
   opts?: { cwd?: string; ttl?: number; force?: boolean },
 ): Promise<FetchResult> {
   const project = resolve(paths.projectRoot(opts?.cwd ?? process.cwd()));
-  const cacheRoot = join(paths.globalRoot, "fetch-cache");
-  const cacheDir = join(cacheRoot, createHash("sha256").update(project).digest("hex"));
-  prepareCacheDirectories(cacheRoot, cacheDir);
+  const projectKey = createHash("sha256").update(project).digest("hex");
+  const { root, cacheDir } = prepareCacheDirectories(paths.globalRoot, projectKey);
   const key = composeFetchCacheKey(source, url);
   const cachePath = join(cacheDir, createHash("sha256").update(key).digest("hex") + ".md");
   const ttl = opts?.ttl ?? DEFAULT_TTL_MS;
@@ -162,7 +176,7 @@ export async function fetchAndConvert(
     markdown = body;
   }
 
-  prepareCacheDirectories(cacheRoot, cacheDir);
+  prepareCacheDirectories(root, projectKey);
   writeCache(cachePath, cacheDir, markdown);
   return { markdown, source: eff, cached: false };
 }

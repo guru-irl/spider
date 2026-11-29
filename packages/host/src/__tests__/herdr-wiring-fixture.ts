@@ -345,8 +345,11 @@ export async function installFixtureRuntime(f: Awaited<ReturnType<typeof mounted
   } finally { await ports.dispose(); }
 }
 
-export async function closePaneScenario(mode: 'fake' | 'hc', pane: 'observer' | 'console', beforeReadConsole?: () => void, forcedOrder?: 'inventory' | 'inventory-error' | 'viewer-get' | 'viewer-rm' | 'viewer-error' | 'payload-get' | 'actor-removes'): Promise<void> {
-  const f = await mountedFixture(mode, 'tui', true, false, true, true);
+export async function closePaneScenario(mode: 'fake' | 'hc', pane: 'observer' | 'console', beforeReadConsole?: () => void, forcedOrder?: 'inventory' | 'inventory-error' | 'viewer-get' | 'viewer-rm' | 'viewer-error' | 'payload-get' | 'actor-removes', hooks?: {
+  beforeStart?(h: import('@spider/herdr/__tests__/isolated').HerdrHarness): Promise<void>;
+  afterOpen?(): Promise<void>;
+}): Promise<void> {
+  const f = await mountedFixture(mode, 'tui', true, false, true, true, true, false, false, true, undefined, { beforeStart: hooks?.beforeStart });
   const { HerdrError } = await import('../../../herdr/src/client/parse.js');
   let removalStream: ReturnType<typeof f.h.hc.events> | undefined;
   let restoreFault: (() => void) | undefined;
@@ -428,6 +431,7 @@ export async function closePaneScenario(mode: 'fake' | 'hc', pane: 'observer' | 
       throw new Error(`openJob returned ${JSON.stringify(opened)}; reported ${JSON.stringify(reported)}`);
     }
     expect(opened).toMatchObject({ ok: true, op: 'openJob' });
+    await hooks?.afterOpen?.();
     const viewer = await get(opened.viewer);
     expect(viewer.labels).toMatchObject({ 'spider.kind': 'remote-observer', 'spider.machine': 'remote.invalid' });
     expect(viewer.parent).toBeNull();

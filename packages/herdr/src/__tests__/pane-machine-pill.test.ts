@@ -113,7 +113,10 @@ test('the pane renders progress and then one refusal notice with a code tooltip'
   const pill = byId(draw(), 'spider-machine-pill');
   expect(texts(pill)).toContain('Moving to build-box…');
   expect(pill.styles).toMatchObject({ px: [8], h: [18], rounded: [0], bg: ['#ffffff14'] });
-  expect(flat(pill).some(node => node.styles.frames?.length)).toBe(true);
+  const progress = flat(pill).find(node => node.styles.frames);
+  expect(progress?.styles).toMatchObject({
+    frames: [ACTIVITY_FRAMES.nerd.working, 1000 / 14], font_family: ['CaskaydiaCove Nerd Font'],
+  });
   expect(pill.events.on_click).toBeUndefined();
   feedback.set(key, { kind: 'refused', code: 'repo-unmapped', message: 'Repository is not mapped.', nextStep: 'Map it on build-box.' });
   const root = draw(), notice = byId(root, 'spider-agent-roam-notice');

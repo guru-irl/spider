@@ -56,7 +56,8 @@ export function resolvePaneHeaderFacts(pane, presentations, targetFacts, localMa
 
 const sessionToken = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(value);
 const feedbackKey = sessionId => `spider.agent-roam:${sessionId}`;
-const spinner = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+// Match the working moon in the pane status and Pi's activity indicator.
+const workingMoonFrames = Array.from({ length: 14 }, (_, i) => String.fromCodePoint(0xE3E3 - 2 * i));
 
 export function readAgentRoamFeedback(host, sessionId) {
   const feedback = host.shared(feedbackKey(sessionId));
@@ -106,7 +107,7 @@ export function renderMachinePill(fact, theme, font, control) {
         if (readAgentRoamFeedback(host, capture.sessionId)?.kind !== 'pending')
           host.openOverlay({ mod: 'spider-agent-machine-menu', kind: 'popup', frame: 'none', width: 310, props: capture });
       }))
-    .when(pending, el => el.child(div().flex_none().text_color(theme.working ?? theme.foreground).frames(spinner, 85)))
+    .when(pending, el => el.child(div().flex_none().text_color(theme.working ?? theme.foreground).font_family('CaskaydiaCove Nerd Font').frames(workingMoonFrames, 1000 / workingMoonFrames.length)))
     .child(div().min_w(0).truncate().child(label));
   const notice = renderAgentRoamNotice(feedback, theme, true);
   return notice ? div().flex().min_w(0).flex_shrink_1().items_center().gap(6).child(pill).child(notice) : pill;

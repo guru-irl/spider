@@ -210,7 +210,7 @@ To set a positive monthly credit budget, run `/spider config set usage.monthlyBu
 
 ## Configuration
 
-Keys are flat JSON properties with dots in their names, such as `"organism.enabled": false`. Values come from built-in defaults, then `~/.pi/agent/spider/config.json`, then `<worktree>/.spider/config.json`. Later values take precedence. The global-only keys are `subagents.extensions`, `subagents.profiles.reviewer.excludeTools`, `herdr.config`, `herdr.enabled`, and the usage keys.
+Keys are flat JSON properties with dots in their names, such as `"organism.enabled": false`. Values come from built-in defaults, then `~/.pi/agent/spider/config.json`, then `<worktree>/.spider/config.json`. Later values take precedence. The global-only keys are `subagents.extensions`, `subagents.profiles.reviewer.excludeTools`, `herdr.config`, `herdr.enabled`, and the usage keys. The `routing.secret_scrub` and `routing.injection_scan` settings default to `true`. A worktree can enable either setting, but only global config can disable it.
 
 `SPIDER_GLOBAL_ROOT` overrides the global root. Use an absolute path, drive-qualified or UNC on Windows. A relative value, including a Windows root-relative path, stops spider from loading with `paths: SPIDER_GLOBAL_ROOT must be absolute; received "<value>"`. Spider treats an empty value as unset.
 
@@ -276,7 +276,7 @@ Set `organism.enabled:false` to turn off automatic learning. Foreground reviewer
 
 ## Sandboxed execution
 
-Use `spider exec`, `exec_file`, or `batch`, and print only the output you need. Bash enforcement redirects the agent to spider execution. It is not an operating-system security boundary. See [Using spider](guide/using-spider.md#execution) for examples, background receipts, exit status, and cleanup cautions.
+Use `spider exec`, `exec_file`, or `batch`, and print only the output you need. Bash enforcement redirects the agent to spider execution. It is not an operating-system security boundary. If the background job path fails Spider's directory or file checks, Spider warns and runs the command in the foreground. The command keeps its requested timeout, but it does not produce a durable job handle. See [Using spider](guide/using-spider.md#execution) for examples, background receipts, exit status, and cleanup cautions.
 
 ## Herdr
 

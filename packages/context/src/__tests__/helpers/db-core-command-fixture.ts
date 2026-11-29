@@ -1,3 +1,4 @@
 export { paths } from "../../../../db-core/src/paths";
 export { commandEnv } from "../../../../db-core/src/command-env";
 export { sanitizeQuery, STOPWORDS } from "../../../../db-core/src/fts-query";
+export { appendPrivateWorktreeLog, assertOwnedDirectoryChain, ensurePrivateWorktreeDirectory } from "../../../../db-core/src/private-worktree-files";

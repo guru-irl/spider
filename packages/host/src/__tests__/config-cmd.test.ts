@@ -93,7 +93,9 @@ describe("applyConfigEdit round-trip", () => {
     const previous = paths.globalRoot;
     paths.globalRoot = join(dir, "global");
     try {
-      const scope = key.includes(".reviewer.") ? "global" : "local";
+      const routingSafety = ["routing.secret_scrub", "routing.injection_scan"].includes(key);
+      if (routingSafety) expect(applyConfigEdit(dir, key, "false")).toMatchObject({ ok: false });
+      const scope = key.includes(".reviewer.") || routingSafety ? "global" : "local";
       expect(applyConfigEdit(dir, key, raw, scope)).toMatchObject({ ok: true, scope, file: join(scope === "global" ? paths.globalRoot : join(dir, ".spider"), "config.json") });
       expect(controlConfig("get", dir, key)).toEqual((key.startsWith("auxiliary.") || key.endsWith(".thinking")) ? raw : JSON.parse(raw));
     } finally { paths.globalRoot = previous; }
@@ -107,7 +109,7 @@ describe("applyConfigEdit round-trip", () => {
       for (const key of productionReaders(resolve("packages"))) {
         expect(declared.has(key), key).toBe(true);
         const field = getField(key, UI_CONFIG_SCHEMA)!;
-        const raw = field.type === "model-ref" ? "fixture/model" : field.type === "model-map" ? "{}" : ["absolute-path-list", "tool-selector-list"].includes(field.type) ? "[]" : field.type === "number" ? String(field.exclusiveMin !== undefined ? field.exclusiveMin + 1 : field.min ?? field.default) : field.type === "enum" ? String(field.enum?.[0]) : field.type === "boolean" ? "false" : "example";
+        const raw = field.type === "model-ref" ? "fixture/model" : field.type === "model-map" ? "{}" : ["absolute-path-list", "tool-selector-list"].includes(field.type) ? "[]" : field.type === "number" ? String(field.exclusiveMin !== undefined ? field.exclusiveMin + 1 : field.min ?? field.default) : field.type === "enum" ? String(field.enum?.[0]) : field.type === "boolean" ? String(["routing.secret_scrub", "routing.injection_scan"].includes(key)) : "example";
         if (["exec.enforce", "subagents.extensions", "subagents.profiles.reviewer.excludeTools", "herdr.config", "herdr.enabled"].includes(key)) {
           expect(applyConfigEdit(dir, key, raw).ok, key).toBe(false);
           expect(applyConfigEdit(dir, key, raw, "global").ok, key).toBe(false);

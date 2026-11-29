@@ -22,6 +22,8 @@ import {
   readFileSync,
   renameSync,
   existsSync,
+  lstatSync,
+  unlinkSync,
 } from "node:fs";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -146,8 +148,16 @@ export function jobRef(paths: BackgroundJobPaths): BackgroundJobRef {
  *  write (M2: symmetry with the receipt, which was already atomic). */
 function atomicWriteJSON(path: string, value: unknown): void {
   const tmp = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  writeFileSync(tmp, JSON.stringify(value), "utf-8");
-  renameSync(tmp, path);
+  writeFileSync(tmp, JSON.stringify(value), { encoding: "utf-8", flag: "wx", mode: 0o600 });
+  try {
+    if (lstatSync(path, { throwIfNoEntry: false })) {
+      throw Object.assign(new Error(`Background manifest already exists: ${path}`), { code: "EEXIST" });
+    }
+    renameSync(tmp, path);
+  } catch (error) {
+    unlinkSync(tmp);
+    throw error;
+  }
 }
 
 /** Write the launch manifest atomically. Called once by executor.ts before the
@@ -301,18 +311,61 @@ const os = require("node:os");
 const { spawn } = require("node:child_process");
 
 const jobDir = process.argv[2];
+const worktree = process.argv[3] || jobDir;
 const manifestPath = path.join(jobDir, "job.json");
 const receiptPath = path.join(jobDir, "exit.json");
 const startedAt = new Date().toISOString();
 
+function owned(stat) {
+  return !process.getuid || stat.uid === process.getuid();
+}
+
+function checkDirectory(dir) {
+  const stat = fs.lstatSync(dir);
+  if (!stat.isDirectory() || !owned(stat)) throw new Error("Not an owned directory: " + dir);
+}
+
+function checkJobPath() {
+  const subpath = path.relative(worktree, jobDir);
+  const parts = subpath ? subpath.split(path.sep) : [];
+  if (path.isAbsolute(subpath) || parts.includes("..")) throw new Error("Job directory outside worktree");
+  let dir = worktree;
+  checkDirectory(dir);
+  for (const part of parts) {
+    dir = path.join(dir, part);
+    checkDirectory(dir);
+  }
+}
+
+function checkFile(filePath, stat) {
+  if (!stat.isFile() || !owned(stat) || stat.nlink !== 1) throw new Error("Not an owned regular file: " + filePath);
+}
+
 function atomicWriteJSON(filePath, value) {
+  checkJobPath();
+  const existing = fs.lstatSync(filePath, { throwIfNoEntry: false });
+  if (existing) checkFile(filePath, existing);
   const tmp = filePath + "." + process.pid + "." + Math.random().toString(16).slice(2) + ".tmp";
-  fs.writeFileSync(tmp, JSON.stringify(value), "utf-8");
-  fs.renameSync(tmp, filePath);
+  fs.writeFileSync(tmp, JSON.stringify(value), { encoding: "utf-8", flag: "wx", mode: 0o600 });
+  try { fs.renameSync(tmp, filePath); }
+  catch (error) {
+    fs.unlinkSync(tmp);
+    throw error;
+  }
 }
 
 function readManifest() {
-  return JSON.parse(fs.readFileSync(manifestPath, "utf-8"));
+  checkJobPath();
+  const before = fs.lstatSync(manifestPath);
+  checkFile(manifestPath, before);
+  const c = fs.constants;
+  const fd = fs.openSync(manifestPath, c.O_RDONLY | (c.O_NOFOLLOW || 0) | (c.O_NONBLOCK || 0));
+  try {
+    const opened = fs.fstatSync(fd);
+    checkFile(manifestPath, opened);
+    if (opened.dev !== before.dev || opened.ino !== before.ino) throw new Error("Background manifest changed");
+    return JSON.parse(fs.readFileSync(fd, "utf-8"));
+  } finally { fs.closeSync(fd); }
 }
 
 function recordChildPid(pid) {
@@ -321,9 +374,8 @@ function recordChildPid(pid) {
     m.childPid = pid;
     m.supervisorPid = process.pid;
     atomicWriteJSON(manifestPath, m);
-  } catch (e) {
-    /* best-effort — a caller reading childPid before this lands treats it as
-       "not known yet", never as an error (see readManifestSafe) */
+  } catch (error) {
+    console.warn("Spider skipped background manifest update: " + String(error));
   }
 }
 
@@ -337,9 +389,8 @@ function settle(partial, childForExit) {
   );
   try {
     atomicWriteJSON(receiptPath, receipt);
-  } catch (e) {
-    /* best-effort — an unwritable receipt is still honestly reflected by this
-       process's own exit code below (never a fabricated success) */
+  } catch (error) {
+    console.warn("Spider skipped background receipt: " + String(error));
   }
   let code;
   if (receipt.state === "spawn-error") {

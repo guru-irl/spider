@@ -18,6 +18,11 @@ import { ACCENT_KEY, SPIDER_BLUE, storedAccent } from "./accent/palette.js";
 
 export { controlMigrate } from "./control/migrate-cmd";
 
+const ROUTING_SAFETY_DEFAULTS = {
+  "routing.secret_scrub": true,
+  "routing.injection_scan": true,
+};
+
 // ── config (plain JSON; precedence defaults < global < project) ──
 export const DEFAULTS: Readonly<Record<string, unknown>> = {
   "herdr.enabled": "auto",
@@ -33,6 +38,7 @@ export const DEFAULTS: Readonly<Record<string, unknown>> = {
   "tools.structured": false,
   ...USAGE_DEFAULTS,
   ...COMPACTION_DEFAULTS,
+  ...ROUTING_SAFETY_DEFAULTS,
   "embeddings.drain": true,
   "subagents.childMode": "rpc",
   "subagents.keepCacheWarm": true,
@@ -60,6 +66,13 @@ export const GLOBAL_ONLY_CONFIG_KEYS: readonly string[] = Object.freeze([
   "subagents.extensions", "subagents.profiles.reviewer.excludeTools", "herdr.config", "herdr.enabled", ACCENT_KEY,
   ...REVIEWER_CONFIG_KEYS,
 ]);
+
+export function routingSafetyConfigError(key: string, value: unknown, scope: "local" | "global"): string | undefined {
+  if (!Object.hasOwn(ROUTING_SAFETY_DEFAULTS, key)) return undefined;
+  if (typeof value !== "boolean") return `${key} must be a boolean`;
+  if (scope === "local" && !value) return `Use scope:"global" to disable ${key}`;
+  return undefined;
+}
 
 function configFile(scopeRoot: string): string {
   return join(scopeRoot, "config.json");
@@ -221,6 +234,12 @@ export function configValues(cwd: string, localRoot?: string, globalRoot: string
     all[key] = Object.hasOwn(g, key) ? g[key] : DEFAULTS[key];
     sources[key] = Object.hasOwn(g, key) ? "global" : "default";
   }
+  for (const [key, fallback] of Object.entries(ROUTING_SAFETY_DEFAULTS)) {
+    const localEnables = p[key] === true;
+    const globalValue = g[key];
+    all[key] = localEnables ? true : typeof globalValue === "boolean" ? globalValue : fallback;
+    sources[key] = localEnables ? "local" : typeof globalValue === "boolean" ? "global" : "default";
+  }
   const globalAccent = storedAccent(g[ACCENT_KEY]);
   all[ACCENT_KEY] = globalAccent ? globalAccent.id : DEFAULTS[ACCENT_KEY];
   sources[ACCENT_KEY] = globalAccent ? "global" : "default";
@@ -281,8 +300,8 @@ export function controlConfig(op: "get" | "set" | "unset", cwd: string, key?: st
     const error = op === "set" ? usageConfigError(key, value) : undefined;
     if (error) throw new Error(error);
   }
-  const compactionError = op === "set" ? compactionConfigError(key, value) : undefined;
-  if (compactionError) throw new Error(compactionError);
+  const valueError = op === "set" ? compactionConfigError(key, value) ?? routingSafetyConfigError(key, value, scope) : undefined;
+  if (valueError) throw new Error(valueError);
   // Ordinary edits stay local unless the caller explicitly chooses global.
   const root = scope === "global" ? paths.globalRoot : paths.projectRoot(cwd);
   const file = configFile(root);
@@ -322,7 +341,11 @@ export function controlConfig(op: "get" | "set" | "unset", cwd: string, key?: st
     if (Object.hasOwn(global, key)) cur[key] = "unlimited";
     else delete cur[key];
   } else cur[key] = value;
-  const shadowed = !isUsageConfigKey(key) && !GLOBAL_ONLY_CONFIG_KEYS.includes(key) && scope === "global" && Object.hasOwn(readLayer(configFile(paths.projectRoot(cwd))).config, key);
+  let shadowed = false;
+  if (scope === "global" && !isUsageConfigKey(key) && !GLOBAL_ONLY_CONFIG_KEYS.includes(key)) {
+    const local = readLayer(configFile(paths.projectRoot(cwd))).config;
+    shadowed = Object.hasOwn(ROUTING_SAFETY_DEFAULTS, key) ? local[key] === true : Object.hasOwn(local, key);
+  }
   const temp = `${file}.${process.pid}.${randomUUID()}.tmp`;
   assertTestConfigPath(temp);
   try {

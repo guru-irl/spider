@@ -101,8 +101,8 @@ function decisionFieldsOf(args: SpiderArgs): Record<string, unknown> {
     .filter(([, value]) => value !== undefined));
 }
 
-export function executeDecisionAction(input: SpiderArgs, access: DecisionAccess): DecisionToolResult {
-  const args = presentDecisionArgs(input);
+export function executeDecisionAction(args: SpiderArgs, access: DecisionAccess): DecisionToolResult {
+  args = presentDecisionArgs(args);
   const invalid = checkDecisionScope(args);
   if (invalid) return invalid;
   const { store, canPost, onChange } = access;

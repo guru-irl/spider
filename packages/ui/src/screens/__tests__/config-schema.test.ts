@@ -24,9 +24,9 @@ describe("config schema", () => {
 	it("curator consolidation defaults to the runtime's disabled value", () => {
 		expect(getField("curator.consolidate")?.default).toBe(false);
 	});
-	it("lets the user turn off the Decisions shortcut on reload", () => {
-		const field = getField("decisions.openKey")!;
-		expect(field).toMatchObject({ type: "string", default: "alt+shift+d", restart: true });
+	it.each([["decisions.openKey", "alt+shift+d"], ["decisions.statusKey", "alt+shift+s"]])("lets the user turn off %s on reload", (key, shortcut) => {
+		const field = getField(key)!;
+		expect(field).toMatchObject({ type: "string", default: shortcut, restart: true });
 		expect(coerce(field, "off")).toEqual({ ok: true, value: "off" });
 	});
 	it("marks the agents footer as applying from the next session", () => {

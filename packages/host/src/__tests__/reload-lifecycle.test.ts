@@ -89,8 +89,8 @@ it.each([
   const expectedCommands = ["agents", "bind", "color", "compaction", "doctor", "exec-enforce", "herdr-setup", "insights", "learn", "loop", "memory", "search", "spider", "stats", "todos", "usage"];
   const expectedShortcuts = ["alt+shift+up"];
   if (!child) {
-    expectedCommands.push("decisions", "resources", "spider-reload");
-    expectedShortcuts.push("alt+shift+d", "alt+o");
+    expectedCommands.push("decisions", "resources", "spider-reload", "status");
+    expectedShortcuts.push("alt+shift+d", "alt+shift+s", "alt+o");
   }
   for (const pi of [first, second]) {
     expect([...pi.commands.keys()].sort()).toEqual(expectedCommands.sort());

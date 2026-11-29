@@ -31,7 +31,7 @@ test('an unplaced session stays visible in each active space without an automati
     for(const space of ['one','two']) {active=space;const tree=panel.render(cx);
       sessions.push(texts(byId(tree,'spider-sessions')));waiting.push(texts(byId(tree,'spider-notifications')));}
     panel.close();console.log(JSON.stringify({sessions,waiting}));`, panelFeed());
-  expect(result.sessions).toEqual([['Sessions', 'Credits', 'planner', '\u2013'], ['Sessions', 'Credits', 'planner', '\u2013']]);
+  expect(result.sessions).toEqual([['Sessions', 'AIC', 'planner', '\u2013'], ['Sessions', 'AIC', 'planner', '\u2013']]);
   expect(result.waiting).toEqual([[], []]);
 });
 

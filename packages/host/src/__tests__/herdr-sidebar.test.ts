@@ -15,6 +15,7 @@ import { setupHerdr } from '../../../herdr/src/setup/installer.js';
 import { HerdrLabelContract } from '../../../herdr/src/contracts.js';
 import { applyLookPatches, type HerdrClones, type LookPatchSet } from '../../../herdr/src/look/patches.js';
 import { readJournal, digest } from '../../../herdr/src/setup/backup.js';
+import { italicName } from '../../../herdr/assets/shared/italic.js';
 
 // A fenced setup must not inspect other pi sessions on this host.
 vi.mock('node:child_process', async importOriginal => {
@@ -173,7 +174,7 @@ function elements(root: Element): Element[] {
   return [value, ...value.children.filter(x => typeof x === 'object' && x !== null).flatMap(x => elements(x as Element))];
 }
 function loadView(supplied: Record<string, unknown>): any {
-  const dependencies = { ...children, ...sharedLook, machines: () => [], Scrollbar: { vertical: () => ui() }, ...supplied };
+  const dependencies = { ...children, ...sharedLook, italicName, SpiderItalicTextView: { html: (_id: string, html: string) => { const view = ui(); (view as any).child(html.replace(/^<i>|<\/i>$/g, '')); return view; } }, machines: () => [], Scrollbar: { vertical: () => ui() }, ...supplied };
   const code = source.replace(/^(?:\/\* spider-look:[a-z0-9-]+ \*\/)?import .*;\s*$/gm, '').replace('export default class ', 'class ').replaceAll('export function ', 'function ');
   const name = /class (\w+) extends View/.exec(code)![1];
   return new Function('dependencies', `const { ${Object.keys(dependencies).join(', ')} } = dependencies; ${code}; return ${name};`)(dependencies);

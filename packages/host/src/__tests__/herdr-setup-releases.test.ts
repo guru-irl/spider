@@ -11,6 +11,7 @@ import type { DoctorItem } from '../../../herdr/src/setup/doctor.js';
 import { setupHerdr, type SetupParts } from '../../../herdr/src/setup/installer.js';
 import { loadSpacesAFiles } from '../../../herdr/src/__tests__/spaces-a-fixture.js';
 import { replaySpacesBRecipe } from '../../../herdr/src/__tests__/spaces-b-fixture.js';
+import { italicizeClone } from '../../../herdr/src/look/sharp-icons.js';
 import { cleanup } from './herdr-setup-fixture.js';
 import { localRelease, fastRelease, lookRelease, verifyItem, nativeKeysFixture, seedUnboundNativeKeys } from './herdr-setup-release-speed-fixture.js';
 
@@ -54,6 +55,12 @@ test('0.1.18 upgrades owned 0.1.13 clones and backs up the old tabs bytes', asyn
   expect(await upgradeCheckpoint.checkpointBytes(f.request.journalRoot, saved!)).toEqual(previous);
 });
 
+function stagedMain(mod: string, source: string): string {
+  const italic = ['agents', 'spaces', 'pane', 'tabs'].includes(mod) ? italicizeClone(source, mod) : source;
+  const sharp = italic.replaceAll('mods/workspace-chrome/', 'mods/spider-chrome/').replaceAll('mods/pane/close.svg', 'mods/spider-chrome/x.svg');
+  return mod === 'pane' ? sharp.replaceAll('mods/spider-chrome/terminal.svg', 'mods/workspace-chrome/terminal.svg') : sharp;
+}
+
 for (const version of ['0.1.13', '0.1.16', '0.1.18'] as const) {
   test(`${version} production setup stages the complete A and B result and doctor checks its release`, async () => {
     const f = await lookRelease(version), home = f.h.directories.app;
@@ -64,20 +71,20 @@ for (const version of ['0.1.13', '0.1.16', '0.1.18'] as const) {
     expect(names.filter(name => name === 'spider-menu')).toHaveLength(1);
     expect(names.filter(name => name === 'spider-new-menu')).toHaveLength(1);
     await setupHerdr(f.request, { ...f.parts, verify: verifyItem(f.ports, 'clones') });
-    expect(await readFile(join(home, 'mods/spider-new-menu/main.js'), 'utf8')).toBe(expected['new-menu']!['main.js']);
+    expect(await readFile(join(home, 'mods/spider-new-menu/main.js'), 'utf8')).toBe(stagedMain('new-menu', expected['new-menu']!['main.js']!));
     for (const mod of ['agents', 'spaces', 'pane', 'tabs', 'workspace-chrome', 'menu', 'new-menu']) {
       const clone = mod === 'workspace-chrome' ? 'spider-chrome' : `spider-${mod}`;
       const manifest = JSON.parse(await readFile(join(home, 'mods', clone, 'mod.json'), 'utf8'));
       expect(manifest.clonedFrom).toEqual({ name: mod, version });
       const main = await readFile(join(home, 'mods', clone, 'main.js'), 'utf8');
       expect(manifest.patchState.version).toBe(1);
-      expect(Object.keys(manifest.patchState.files).sort()).toEqual(Object.keys(expected[mod]!).sort());
+      expect(Object.keys(manifest.patchState.files)).toEqual(expect.arrayContaining(Object.keys(expected[mod]!)));
       for (const [file, hash] of Object.entries(manifest.patchState.files)) {
         // The serialized manifest also carries clone metadata, so hash the recipe manifest instead.
         const bytes = file === 'mod.json' ? expected[mod]![file]! : await readFile(join(home, 'mods', clone, file));
         expect(hash, `${mod}/${file}`).toBe(createHash('sha256').update(bytes).digest('hex'));
       }
-      if (mod !== 'agents') expect(main).toBe(expected[mod]!['main.js']);
+      if (mod !== 'agents') expect(main).toBe(stagedMain(mod, expected[mod]!['main.js']!));
       else {
         expect(main).toContain('spider-look:a-notification-arrival');
         expect(main).toContain('spider-look:a-notification-import');

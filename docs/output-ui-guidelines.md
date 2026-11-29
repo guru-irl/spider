@@ -93,6 +93,12 @@ configured machine alias. A collapsed message shows a one-line preview aligned
 with the title text. An expanded message wraps the body at the same indent and
 adds dim details. Reply details do not show message IDs.
 
+### Decision and status receipts
+
+Align receipt bodies with the card's title text. A decision receipt shows its ID, action, and title, with `waiting` when set. Expanded receipts list the options and mark the recommendation. Decision lists show one row per decision.
+
+A status receipt shows the report number, headline, and counts for Done, Now, and Next. Status view also shows the age when known. Expanded status receipts use muted section headings and `·` bullets. Align wrapped lines with the bullet text.
+
 ### Organism card
 
 Put the status and the memory, skill, and todo counts on one summary row. Put

@@ -79,7 +79,7 @@ function decorateCompaction(indicator: Indicator, options: Options, slot: Slot):
   const hint = `${match[2]} to cancel`;
   const original = indicator.render;
   const spinner = indicator.getRenderedIndicator.bind(indicator);
-  const box = createHalfBox(1, text => options.theme().bg("customMessageBg", text));
+  const box = createHalfBox(1, text => options.theme().bg("customMessageBg", text), glyph => options.theme().fg("dim", glyph));
   const content: Component = {
     invalidate() {},
     render(width) {

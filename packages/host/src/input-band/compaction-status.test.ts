@@ -93,7 +93,12 @@ it("shows the trigger's model and threshold in one card without a notification",
     const detail = rows.find(row => row.includes("30.2%"))!;
     expect(detail.indexOf("Claude")).toBe(title.indexOf("compacting"));
     expect(f.view.statusContainer.render(width).every((row: string) => visibleWidth(row) <= width)).toBe(true);
-    expect(rows.some(row => row.startsWith("▄"))).toBe(true);
+    const raw = f.view.statusContainer.render(width);
+    expect(rows[0]).toBe(`▖${"▄".repeat(width - 1)}`);
+    expect(rows.at(-1)).toBe(`▘${"▀".repeat(width - 1)}`);
+    expect(raw[0]).toContain(theme.fg("dim", "▖"));
+    expect(raw[rows.indexOf(title)]).toContain(theme.fg("dim", "▌"));
+    expect(raw.at(-1)).toContain(theme.fg("dim", "▘"));
   }
 });
 

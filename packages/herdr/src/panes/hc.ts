@@ -4,10 +4,11 @@ import { invokeCli } from '../client/hc.js';
 import { HerdrError, parseCore, object } from '../client/parse.js';
 import { PANE_REPLY_LIMIT, parsePaneTerminal } from './codec.js';
 import type { PaneTarget, PaneTerminalFacts } from './types.js';
-export async function readPaneTerminal(target: PaneTarget, ports: { binary: string; env: Readonly<NodeJS.ProcessEnv>; signal?: AbortSignal }): Promise<PaneTerminalFacts> {
+export async function readPaneTerminal(target: PaneTarget, ports: { binary: string; env: Readonly<NodeJS.ProcessEnv>; signal?: AbortSignal; checkSource?(): Promise<void> }): Promise<PaneTerminalFacts> {
   const local = parseCore(await invokeCli(ports.binary, ['server', 'status', '--json'], ports.env, PANE_REPLY_LIMIT, undefined, { timeoutMs: 5000, signal: ports.signal }), ports.env);
   if (target.alias === null && target.coreId !== local.coreId) throw new HerdrError('core-mismatch', 'Local target core identity changed');
   const address = `${target.coreId}/${target.terminalId}`;
+  if (ports.checkSource) await ports.checkSource();
   const facts = parsePaneTerminal(await invokeCli(ports.binary, ['get', address, '--json'], ports.env, PANE_REPLY_LIMIT, undefined, { timeoutMs: 5000, signal: ports.signal }));
   let matchesAddress = facts.terminal.address === address;
   if (!matchesAddress && target.coreId === local.coreId && facts.terminal.address === String(target.terminalId)) {
@@ -24,5 +25,6 @@ export async function readPaneTerminal(target: PaneTarget, ports: { binary: stri
   }
   if (!matchesAddress || facts.createdMs !== target.createdMs || Object.entries(target.identityLabels).some(([key, value]) => facts.identityLabels[key] !== value))
     throw new HerdrError('target-mismatch', 'Terminal identity differs from the captured target');
+  if (ports.checkSource) await ports.checkSource();
   return { ...facts, terminal: { ...facts.terminal, address: address as PaneTarget['address'] } };
 }

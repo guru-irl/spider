@@ -62,16 +62,19 @@ for (const mode of ['fake', 'hc'] as const) {
         expect(oldStart).not.toBeNull();
         // Keep the old core's close callback pending until the replacement binds.
         const held = connect(f.h.localSocket);
+        let replacementPid: number;
         try {
           await once(held, 'connect');
           await f.h.cli(['server', 'stop', '--json']);
           if (original.pid && originalStart && processStartTime(original.pid) === originalStart) process.kill(-original.pid, 'SIGKILL');
           await until(async () => !existsSync(f.h.localSocket));
           const replacement = await f.h.cli(['server', 'start', '--json']) as { pid: number };
-          f.h.trackProcess(replacement.pid);
-          expect(replacement.pid).not.toBe(pid);
+          replacementPid = replacement.pid;
+          f.h.trackProcess(replacementPid);
+          expect(replacementPid).not.toBe(pid);
         } finally { held.destroy(); }
         await until(async () => processStartTime(pid) !== oldStart);
+        expect(await f.h.cli(['server', 'status', '--json'])).toMatchObject({ pid: replacementPid });
         await f.startTerminalShell(f.h.owner);
       }
       const offer = await (await f.runInTerminal(['resume-offer', '--config', f.request.configPath])).result; expect(offer.code, offer.stderr).toBe(0); expect(offer.stdout).toContain('spider_resume'); expect(offer.stdout).toContain('Selected');

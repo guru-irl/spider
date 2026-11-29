@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { verifyRuns } from './check-determinism.mjs';
 
-const files = ['banner.png', 'herdr.png', 'roaming.png', 'skills.png', 'subagents.png', 'transcript.png'];
+const files = ['banner.png', 'herdr.png', 'roaming.png', 'skills.png', 'subagents.png', 'transcript.png', 'decisions-status.png'];
 const good = () => Object.fromEntries(files.map((file, i) => [file, `hash-${i}`]));
 
 test('accepts four identical runs', () => {

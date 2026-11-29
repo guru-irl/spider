@@ -307,6 +307,7 @@
       "packages/herdr/src/__tests__/roam-transport.test.ts",
       "packages/herdr/src/__tests__/scenario-setup.ts",
       "packages/herdr/src/__tests__/setup-fixture.ts",
+      "packages/herdr/src/__tests__/setup-installation.test.ts",
       "packages/herdr/src/__tests__/spider-panel.test.ts",
       "packages/herdr/src/__tests__/ssh-admin-transport.test.ts",
       "packages/herdr/src/__tests__/ssh-core-loss.test.ts",

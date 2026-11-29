@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <!-- Web geometry matches docs/assets/spider-mark-dark.svg. -->
+  <path fill="#303438" d="M30.4 12.8H97.6A17.6 17.6 0 0 1 115.2 30.4V97.6A17.6 17.6 0 0 1 97.6 115.2H30.4A17.6 17.6 0 0 1 12.8 97.6V30.4A17.6 17.6 0 0 1 30.4 12.8Z"/>
+  <svg xmlns="http://www.w3.org/2000/svg" x="23.8056" y="23.8056" width="80.38879" height="80.38879" viewBox="0 0 56 56" fill="none" stroke="#f4f1e9" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"><path d="M28 3v50M3 28h50M10.32 10.32l35.36 35.36M45.68 10.32L10.32 45.68M28 19l6.36 2.64L37 28l-2.64 6.36L28 37l-6.36-2.64L19 28l2.64-6.36ZM28 11l12.02 4.98L45 28l-4.98 12.02L28 45l-12.02-4.98L11 28l4.98-12.02ZM28 3l17.68 7.32L53 28l-7.32 17.68L28 53l-17.68-7.32L3 28l7.32-17.68Z"/></svg>
+</svg>

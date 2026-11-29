@@ -71,7 +71,9 @@ for (const version of ['0.1.13', '0.1.16', '0.1.18'] as const) {
       expect(manifest.clonedFrom).toEqual({ name: mod, version });
       const main = await readFile(join(home, 'mods', clone, 'main.js'), 'utf8');
       expect(manifest.patchState.version).toBe(1);
-      expect(Object.keys(manifest.patchState.files).sort()).toEqual(Object.keys(expected[mod]!).sort());
+      const files = Object.keys(expected[mod]!);
+      if (mod === 'workspace-chrome') files.push('spider-mark.svg', 'spider-mark-light.svg', 'spider-wordmark.svg');
+      expect(Object.keys(manifest.patchState.files).sort()).toEqual(files.sort());
       for (const [file, hash] of Object.entries(manifest.patchState.files)) {
         // The serialized manifest also carries clone metadata, so hash the recipe manifest instead.
         const bytes = file === 'mod.json' ? expected[mod]![file]! : await readFile(join(home, 'mods', clone, file));

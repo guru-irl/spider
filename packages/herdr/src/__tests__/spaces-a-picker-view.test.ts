@@ -49,7 +49,7 @@ function inheritedStyle(root: any, matches: (node: any) => boolean): any {
 }
 const textStyle = (root: any, label: string) => inheritedStyle(root, node => node.items?.includes(label));
 
-function host(options: { checking?: boolean; configured?: boolean; config?: 'props' | 'file' | 'missing' | 'invalid'; parked?: boolean; feeds?: any[]; status?: string; snapshotGate?: Promise<void>; fonts?: { body: string; label: string; paths: string }; pickerSource?: string } = {}) {
+function host(options: { checking?: boolean; configured?: boolean; config?: 'props' | 'file' | 'missing' | 'invalid'; machinePicker?: boolean; parked?: boolean; feeds?: any[]; status?: string; snapshotGate?: Promise<void>; fonts?: { body: string; label: string; paths: string }; pickerSource?: string } = {}) {
   const modules = createUiModules(), kit = modules['gpui-kit'], base = modules['gpui-base'];
   const inputs: any[] = [], calls: any[] = [], timers = new Set<any>(), watches = new Set<any>();
   let closed!: () => void;
@@ -65,7 +65,11 @@ function host(options: { checking?: boolean; configured?: boolean; config?: 'pro
       : options.config === 'props' || !options.config ? { ...config, overlay: 'overlay' } : { overlay: 'overlay' },
     checking: options.checking ? () => true : undefined,
     openOverlay: (spec: unknown) => calls.push(['openOverlay', spec]),
-    appHome: () => '/fixture/app', readTextFile: async (path: string) => { calls.push(['readTextFile', path]); return options.config === 'file' ? JSON.stringify(config) : null; },
+    appHome: () => '/fixture/app', readTextFile: async (path: string) => {
+      calls.push(['readTextFile', path]);
+      if (path.endsWith('/mods/spider-machine-picker/mod.json')) return options.machinePicker === false ? null : '{"place":"none"}';
+      return options.config === 'file' ? JSON.stringify(config) : null;
+    },
     spaces: () => state.spaces, agents: () => state.agents, terminals: () => state.terms, panes: () => state.panes,
     machines: () => [{ name: null, layout: 'ready' }, { name: 'box-1.invalid', layout: 'ready' }], focused: () => state.focus,
     theme: () => ({ foreground: '#ececed', muted: '#b4b4b5', dim: '#969697', hover: '#262628', working: '#d0d0d2', blocked: '#ffcb6b', done: '#969697', ansi1: '#ff5555' }),
@@ -647,7 +651,7 @@ it('surfaces an uncertain IPC result without retrying it', async () => {
   await h.view.close();
 });
 
-it('opens the machine picker in a Mac space after remote focus and keeps new space local', async () => {
+it('opens the machine picker in a local space after remote focus and keeps new space local', async () => {
   const tab = host({ config: 'missing' }); await tab.view.ready;
   tab.state.spaces = [{ ...localSpace, active: false }, { ...remoteSpace, active: true }]; tab.state.focus = { space: remoteSpace.id, tab: remoteSpace.tabs[0].id, pane: 'remote-pane' };
   await tab.view.activate('new-tab');
@@ -657,6 +661,39 @@ it('opens the machine picker in a Mac space after remote focus and keeps new spa
   space.state.spaces = [{ ...localSpace, active: false }, { ...remoteSpace, active: true }]; space.state.focus = tab.state.focus;
   await space.view.activate('new-space');
   expect(space.calls).toContainEqual(['run', 'space.new', { machine: '' }]);
+});
+
+it('creates a local tab directly when the machine picker is absent', async () => {
+  const h = host({ config: 'missing', machinePicker: false }); await h.view.ready;
+  h.state.spaces = [{ ...localSpace, active: false }, { ...remoteSpace, active: true }];
+  h.state.focus = { space: remoteSpace.id, tab: remoteSpace.tabs[0].id, pane: 'remote-pane' };
+  await h.view.activate('new-tab');
+  expect(h.calls).toContainEqual(['run', 'tab.new', { space: 's1' }]);
+  expect(h.calls.filter(call => call[0] === 'openOverlay')).toEqual([]);
+  expect(h.calls).toContainEqual(['closeOverlay', 'overlay']);
+});
+
+it('does not open a tab if the picker closes or the local space disappears during the installation check', async () => {
+  for (const change of ['close', 'remove-space']) {
+    const h = host({ config: 'missing' }); await h.view.ready;
+    let finish!: (value: string | null) => void;
+    h.herdr.readTextFile = () => new Promise(resolve => { finish = resolve; });
+    const activation = h.view.activate('new-tab');
+    if (change === 'close') await h.view.close();
+    else h.state.spaces = [remoteSpace];
+    finish(null); await activation;
+    expect(h.calls.filter(call => call[0] === 'openOverlay' || call[0] === 'run' && call[1] === 'tab.new')).toEqual([]);
+    if (change === 'remove-space') { expect(h.view.problem).toBe('No local space is available'); await h.view.close(); }
+  }
+});
+
+it('reports an installation check error instead of assuming the picker is absent', async () => {
+  const h = host({ config: 'missing' }); await h.view.ready;
+  h.herdr.readTextFile = async () => { throw new Error('Cannot read mod manifest'); };
+  await h.view.activate('new-tab');
+  expect(h.view.problem).toBe('Cannot read mod manifest');
+  expect(h.calls.filter(call => call[0] === 'openOverlay' || call[0] === 'run' && call[1] === 'tab.new')).toEqual([]);
+  await h.view.close();
 });
 
 it('disables new tab with a reason when no local space exists', async () => {

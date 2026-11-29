@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 
 const src = dirname(fileURLToPath(import.meta.url));
 const root = resolve(src, '../..');
-const files = ['banner.png', 'herdr.png', 'roaming.png', 'skills.png', 'subagents.png', 'transcript.png'];
+const files = ['banner.png', 'herdr.png', 'roaming.png', 'skills.png', 'subagents.png', 'transcript.png', 'decisions-status.png'];
 
 export function verifyRuns(runs, selectedFiles = files) {
   assert.equal(runs.length, 4, 'Expected four complete render runs');

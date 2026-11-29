@@ -32,7 +32,7 @@ The Spider panel shows what needs your attention and what's still on each sessio
 
 Use the right rail to open Files, Changes, Sessions, or Notifications. Sessions shows todos, triggers, and usage. Notifications shows decisions and status updates for the active space when session feeds include them. Hover at the top of the work area to reveal the tabs.
 
-![Herdr workspace with agent panes, a subagent viewer, and the Agents sidebar](docs/assets/readme/herdr.png)
+![Herdr workspace with two agent panes, the Agents sidebar, and decision and status notifications](docs/assets/readme/herdr.png)
 
 To set it up, run `/herdr-setup` in pi and follow the [Herdr setup guide](docs/guide/herdr.md#set-up-the-integration). Herdr is optional.
 
@@ -42,7 +42,7 @@ Use `spider roam relocate` on your Mac (the roaming hub in this preview) to move
 
 Sessions on different machines can message one another. You can also stop a session that lives on another machine with `spider roam stop`; add `--now` to stop it immediately instead of gracefully, and run `spider roam start` to start it again.
 
-![Herdr showing sessions grouped by machine and a pane on another machine](docs/assets/readme/roaming.png)
+![Herdr showing agents grouped by machine, a remote pane, and the agent machine menu](docs/assets/readme/roaming.png)
 
 Roaming needs Herdr on each machine, and your Mac's Herdr must reach each machine over SSH. Upgrade all roaming machines together. If you have an older roaming setup, follow the [roaming upgrade guide](docs/guide/roaming-upgrade.md). If a move needs recovery, read the [roaming reference](docs/reference.md#roaming-preview) before using `spider roam set-home <session> <machine> --force`.
 
@@ -66,7 +66,7 @@ Search project notes, indexed files and web pages, past sessions, and todos in o
 
 In a session with a Decisions screen, the agent can post a question with the context and trade-offs you need to answer it. The agent keeps working unless the decision blocks its next step. Posting a decision or a status report sends a notice in Herdr.
 
-The agent keeps a short status report with what is done, what it is doing, and what comes next. Status shows the latest report for each session in the project, newest first. **Waiting on you** lists decisions for the current session only. Ketchup reads the report and open decisions before reading the chat. Spider quietly reminds the agent to refresh the report after 20 minutes of active work. Change the interval with `decisions.statusNudgeMinutes`.
+The agent keeps a short status report with what is done, what it is doing, and what comes next. Status shows the latest report for each session in the project, newest first. **Waiting on you** lists decisions for the current session only. The `ketchup` skill reads the report and open decisions before reading the chat. Spider quietly reminds the agent to refresh the report after 20 minutes of active work. Change the interval with `decisions.statusNudgeMinutes`.
 
 Open Decisions or Status from the dock, with `/decisions` or `/status`, or with Option+Shift+D or Option+Shift+S on macOS. Use Alt instead of Option on other systems. To remap or turn off either shortcut, set `decisions.openKey` or `decisions.statusKey` and reload.
 

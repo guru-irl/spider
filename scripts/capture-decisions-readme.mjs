@@ -1,4 +1,5 @@
 // Render the decorated 120-column rows exported by the staged screen test.
+import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui';
@@ -77,16 +78,18 @@ function terminalHtml(title, rows) {
   return `<figure aria-label="${title}">${rows.map(rowHtml).join('')}</figure>`;
 }
 
-const [input, output, mode] = process.argv.slice(2);
-if (!input || !output || (mode !== undefined && mode !== '--html')) {
-  throw new Error('Usage: node scripts/capture-decisions-readme.mjs <rows-json> <png> [--html]');
+const [input, output, mode, fontPath] = process.argv.slice(2);
+if (!input || !output || (mode !== undefined && mode !== '--html' && mode !== '--font') || (mode === '--font' && !fontPath)) {
+  throw new Error('Usage: node scripts/capture-decisions-readme.mjs <rows-json> <png> [--html | --font <ttf>]');
 }
 const rows = JSON.parse(await readFile(input, 'utf8'));
+const font = mode === '--font' ? `@font-face { font-family: "README Mono"; src: url(data:font/ttf;base64,${(await readFile(fontPath)).toString('base64')}); }` : '';
 const html = `<!doctype html><meta charset="utf-8"><title>Spider decisions and status</title><style>
+${font}
 body { margin: 0; background: #101012; }
 main { display: grid; gap: 14px; padding: 18px; width: max-content; }
-figure { margin: 0; padding: 14px; width: ${WIDTH}ch; background: #18181a; border: 1px solid #3b3b40; border-radius: 6px;
-  font: 14px/19px ui-monospace, Menlo, Consolas, monospace; font-variant-ligatures: none; }
+figure { margin: 0; padding: 14px; width: ${WIDTH}ch; background: #101012; border: 1px solid #3b3b40; border-radius: 0;
+  font: 14px/19px "README Mono", ui-monospace, Menlo, Consolas, monospace; font-variant-ligatures: none; }
 .row { white-space: pre; height: 19px; }
 .row span { display: inline-block; vertical-align: top; }
 </style><main>${terminalHtml('Decisions', rows.decisions)}${terminalHtml('Status', rows.status)}</main>`;
@@ -94,7 +97,7 @@ if (mode === '--html') {
   await writeFile(output, html);
 } else {
   const { chromium } = await import('@playwright/test');
-  const scratch = resolve(import.meta.dirname, '../.spider/scratch');
+  const scratch = process.env.SPIDER_README_SCRATCH ?? resolve(import.meta.dirname, '../.spider/scratch');
   await mkdir(scratch, { recursive: true });
   const profile = await mkdtemp(resolve(scratch, 'decision-capture-'));
   let browser;
@@ -107,7 +110,12 @@ if (mode === '--html') {
     const page = await browser.newPage();
     await page.setContent(html);
     await page.evaluate(() => document.fonts.ready);
-    await page.locator('main').screenshot({ path: output });
+    if (mode === '--font') assert.ok(await page.evaluate(() => [...document.fonts].some(font => font.family === 'README Mono' && font.status === 'loaded')));
+    assert.deepEqual(await page.locator('figure').evaluateAll(elements => elements.map(el => getComputedStyle(el).borderRadius)), ['0px', '0px']);
+    const png = await page.locator('main').screenshot({ path: output });
+    assert.ok(png.readUInt32BE(16) <= 4000, 'Decisions image exceeds 4000 pixels');
+    assert.ok(png.length < 600_000, 'Decisions image exceeds 600 KB');
+    console.log(`${output}: ${png.readUInt32BE(16)}×${png.readUInt32BE(20)}, ${png.length} bytes`);
   } finally {
     try { await browser?.close(); }
     finally { await rm(profile, { recursive: true, force: true }); }

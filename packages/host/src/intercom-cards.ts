@@ -195,7 +195,7 @@ export function withIntercomCards(pi: ExtensionAPI, iconStyle: () => IconStyle, 
       return target.registerMessageRenderer(name, withClickExpansion((message, options, theme) => {
         const details = message.details as IncomingDetails | undefined;
         if (!details) return undefined;
-        const box = createHalfBox(options.outputPad ?? 1, text => theme.bg("customMessageBg", text));
+        const box = createHalfBox(options.outputPad ?? 1, text => theme.bg("customMessageBg", text), glyph => theme.fg("dim", glyph));
         box.addChild(new IncomingIntercomCard(details, theme, !options.expanded, iconStyle(), localMachineName));
         return box;
       }));

@@ -853,7 +853,9 @@ export function renderSubagentDone(message: any, options: NotificationOptions, t
   const t = { ...mkTheme(theme, iconStyle), modelName };
   const run: RunLike = { name: d.name, agent: d.agent, model: d.model, thinking: d.thinking, status, result: d.output, token_count: d.tokenCount, cost: d.cost, costText: d.costText, compactionCount: d.compactionCount };
   const detail = renderRun(t, { run }, expanded);
-  const box = createHalfBox(options.outputPad ?? 1, text => t.bg(background, text));
+  const barColor = status === "failed" || status === "error" || (status === "done" && d.chain?.outcome === "stopped") ? "error"
+    : status === "done" && (!d.chain || d.chain.outcome === "complete") ? "success" : "dim";
+  const box = createHalfBox(options.outputPad ?? 1, text => t.bg(background, text), glyph => t.fg(barColor, glyph));
   box.addChild(flushLeft(renderSpiderCall({ action: "run" }, theme, {
     cardBackground: background, iconStyle,
   })));
@@ -891,7 +893,7 @@ export function renderCommandOutput(message: any, options: NotificationOptions, 
   );
   const context = { args, expanded, isError: normalized.isError, isPartial: !normalized.isError && (Boolean(details?.warning) || pendingMessage), iconStyle, modelName };
   const background = cardBackground(context);
-  const box = createHalfBox(options.outputPad ?? 1, text => mkTheme(theme).bg(background, text));
+  const box = createHalfBox(options.outputPad ?? 1, text => mkTheme(theme).bg(background, text), glyph => mkTheme(theme).fg("dim", glyph));
   const titleArgs = args.action ? args : { action: args.command ?? "command" };
   box.addChild(flushLeft(renderSpiderCall(titleArgs, theme, context)));
   if (d == null || (!args.action && typeof result.text === "string")) {
@@ -924,7 +926,7 @@ export function renderOrganismEntry(entry: unknown, options: NotificationOptions
   const failed = state === "failed";
   const completed = state === "completed";
   const background = failed ? "toolErrorBg" : completed ? "toolSuccessBg" : "toolPendingBg";
-  const box = createHalfBox(options.outputPad ?? 1, text => mkTheme(theme).bg(background, text));
+  const box = createHalfBox(options.outputPad ?? 1, text => mkTheme(theme).bg(background, text), glyph => mkTheme(theme).fg("dim", glyph));
   box.addChild(flushLeft(renderSpiderCall({ action: "organism" }, theme, { cardBackground: background, iconStyle })));
   box.addChild(flushLeft({
     render: (width: number) => {
@@ -957,7 +959,7 @@ export function renderEscalationMessage(message: any, options: NotificationOptio
   const escalationDetails: EscalationDetails = { severity, summary: typeof d.summary === "string" ? d.summary : "Escalation" };
   const background = severity === "blocked" ? "toolErrorBg" : "toolPendingBg";
   const th = adaptTheme(mkTheme(theme, iconStyle));
-  const box = createHalfBox(options.outputPad ?? 1, text => th.bg(background, text));
+  const box = createHalfBox(options.outputPad ?? 1, text => th.bg(background, text), glyph => th.fg(severity === "blocked" ? "error" : "warning", glyph));
   box.addChild(flushLeft(renderSpiderCall({ action: "escalation" }, theme, {
     iconStyle, cardBackground: background, titleDetails: runTitleDetails(d.name, d.agent),
   })));

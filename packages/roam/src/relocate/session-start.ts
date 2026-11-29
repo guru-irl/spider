@@ -48,7 +48,7 @@ export function createStartCommand(ports: StartCommandPorts): StartCommand {
   const { operations, store, homes, clock } = ports;
   const requests = new Map<string, { request: StartRequest; done: Promise<SessionOutcome> }>();
   const attempts = new Map<string, Promise<void>>();
-  const localChecks = new Map<string, () => void>();
+  const admissionChecks = new Map<string, () => void>();
   let closing: Promise<void> | undefined;
   const underLock = <T>(id: SessionId, run: () => Promise<T>) => operations.enqueue(id, () => ports.withSession(id, run));
 
@@ -169,16 +169,16 @@ export function createStartCommand(ports: StartCommandPorts): StartCommand {
     const verified = await ports.confirm(home, placement, true);
     await save(home, verified.ok ? clock.now() : null, verified.ok ? null : awaitingOwner);
   }
-  function checkLocalAdmission(home: RunningHome, key: string, until: number) {
+  function checkAdmission(home: RunningHome, key: string, until: number) {
     const left = until - clock.now();
-    if (closing || !ports.enabled() || left <= 0 || localChecks.has(key) || record(home)?.observedAt !== null) return;
-    // The Mac has no restart loop. For this explicit operation, observe late
-    // admission during its remaining budget without ever launching here.
-    localChecks.set(key, clock.later(Math.min(1_000, left), () => {
-      if (closing || clock.now() >= until) { localChecks.delete(key); return; }
+    if (closing || !ports.enabled() || left <= 0 || admissionChecks.has(key) || record(home)?.observedAt !== null) return;
+    // An exact launch can outlive its first admission check. Observe it within
+    // the remaining Start budget without publishing, syncing, or launching again.
+    admissionChecks.set(key, clock.later(Math.min(1_000, left), () => {
+      if (closing || clock.now() >= until) { admissionChecks.delete(key); return; }
       void reconcile(home, false).finally(() => {
-        localChecks.delete(key);
-        checkLocalAdmission(home, key, until);
+        admissionChecks.delete(key);
+        checkAdmission(home, key, until);
       }).catch(() => {});
     }));
   }
@@ -192,7 +192,7 @@ export function createStartCommand(ports: StartCommandPorts): StartCommand {
       // Contact errors leave the committed Start pending. No new grant on retry.
     }).finally(() => {
       attempts.delete(key);
-      if (canLaunch && home.machineId === ports.localMachineId) checkLocalAdmission(home, key, until);
+      if (canLaunch) checkAdmission(home, key, until);
     });
     attempts.set(key, done);
     return done;
@@ -247,8 +247,8 @@ export function createStartCommand(ports: StartCommandPorts): StartCommand {
   return Object.assign(start, { reconcile, close() {
     if (!closing) {
       closing = Promise.allSettled([...attempts.values(), ...[...requests.values()].map(item => item.done)]).then(() => {});
-      for (const cancel of localChecks.values()) cancel();
-      localChecks.clear();
+      for (const cancel of admissionChecks.values()) cancel();
+      admissionChecks.clear();
     }
     return closing;
   } });

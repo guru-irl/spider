@@ -27,7 +27,7 @@ describe("exec renderer", () => {
       { detached: { jobId: "job", jobDir: unsafe, receipt: unsafe } },
       { retained: { jobDir: unsafe, reason: unsafe, receipt: unsafe } },
     ]) {
-      const output = renderExecResult({ kind: "exec", commands: [], ok: false, exitCode: null, outLines: 0, ...extra }, { theme: id, width: 200, expanded: true }).join("\n");
+      const output = renderExecResult({ kind: "exec", commands: [], ok: false, exitCode: null, outLines: 0, preview: [], ...extra }, { theme: id, width: 200, expanded: true }).join("\n");
       expect(output).toContain("startend");
       expect(output).not.toContain("hidden");
       expect(output).not.toMatch(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/);

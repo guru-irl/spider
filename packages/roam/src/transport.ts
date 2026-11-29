@@ -75,7 +75,7 @@ function deadline(value: number): void {
   }
 }
 
-interface TransportOptions { binary: string; env: Readonly<NodeJS.ProcessEnv>; enrolled: readonly Peer[] }
+interface TransportOptions { binary: string; env: Readonly<NodeJS.ProcessEnv>; enrolled: readonly Peer[] | (() => readonly Peer[]) }
 export interface ProvisionTransport {
   transport: Transport;
   pinIntercomPeer(peer: Peer): Promise<{ handle: Peer; machineId: string; coreId: string }>;
@@ -146,7 +146,7 @@ function transportPorts(options: TransportOptions, journal?: Journal, reservatio
     }
   }
   function enrollment(peer: Peer): Peer {
-    const matches = enrolled.filter(candidate => candidate.alias === peer.alias);
+    const matches = (typeof enrolled === 'function' ? enrolled() : enrolled).filter(candidate => candidate.alias === peer.alias);
     if (matches.length !== 1 || !samePeer(matches[0], peer)) {
       throw new HerdrError('machine-not-enrolled', 'The requested machine is not enrolled');
     }
@@ -343,7 +343,7 @@ function transportPorts(options: TransportOptions, journal?: Journal, reservatio
     async executeProvision(peer, request) {
       const state = resolved(peer);
       if (!request || typeof request !== 'object' || typeof request.action !== 'string' || !isProvisionAction(request.action) ||
-          request.action === 'roaming-enabled' && Object.hasOwn(request, 'restoreAutostart') ||
+          request.action === 'roaming-enabled' && (firstBox || Object.hasOwn(request, 'restoreAutostart')) ||
           typeof request.operationId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(request.operationId) ||
           request.machineId !== state.peer.machineId || request.globalRoot !== state.peer.globalRoot || request.node !== state.peer.node ||
           request.pi !== state.peer.pi || request.cli !== state.peer.cli) throw new HerdrError('invalid-provision-request', 'Invalid provisioning request');

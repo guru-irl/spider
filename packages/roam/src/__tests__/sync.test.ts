@@ -729,3 +729,23 @@ it("a later peer sync reuses discovery while another peer is transferring", asyn
   release(); await Promise.all([first, second]);
   expect(overlapped).toBe(false);
 }, 5000);
+
+it("reconciles a newly published peer without duplicating timers or resetting backoff", async () => {
+  const f = fixture(), [peer] = f.peers, sync = service(f);
+  f.config.peers = [];
+  sync.start(); expect(f.timers).toEqual([]);
+  f.config.peers = [peer];
+  sync.start(); sync.start();
+  expect(f.timers.map(timer => timer.ms)).toEqual([0]);
+  const [immediate] = f.timers;
+  f.unavailable.add(BOX);
+  immediate.fn(); sync.start(); await sync.drain();
+  expect(f.timers.map(timer => timer.ms)).toEqual([0, 30_000]);
+  const backoff = f.timers[1];
+  sync.start(); sync.start();
+  expect(backoff.cancelled).toBe(false);
+  expect(f.timers).toHaveLength(2);
+  f.config.peers = []; sync.start();
+  expect(backoff.cancelled).toBe(true);
+  sync.stop();
+});

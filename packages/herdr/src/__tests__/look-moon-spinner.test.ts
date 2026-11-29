@@ -11,7 +11,7 @@ import { identityPill } from '../../assets/shared/look.js';
 import { applyLookPatches, selectLookPatches, type HerdrClones, type LookPatchSet } from '../look/patches.js';
 import { applyCrossMachinePatches, selectCrossMachinePatches } from '../look/cross-machine.js';
 import { loadSpacesAFiles, type SpacesAVersion } from './spaces-a-fixture.js';
-import { createUiModules } from './strict-mod-api.mjs';
+import { createUiModules, tabBarHeight } from './strict-mod-api.mjs';
 
 type Element = { items: (Element | string)[]; styles: Record<string, unknown[]>; asset?: string };
 function all(root: Element): Element[] {
@@ -63,6 +63,7 @@ function render(source: string, mod: 'agents' | 'tabs' | 'pane', status: string,
     ScrollHandle: { new: () => ({ scroll_to_item() {} }) }, herdrApi: {},
     openPickerFromHost: () => {}, parkFocusedTerminal: () => {},
   };
+  if (mod === 'tabs') ports.TAB_BAR_HEIGHT = tabBarHeight();
   const code = source.replace(/^(?:\/\* spider-look:[a-z0-9-]+ \*\/)*import .*;\s*$/gm, '').replace('export default class ', 'class ');
   const name = /class (\w+) extends View/.exec(code)![1];
   const View = new Function('ports', `const { ${Object.keys(ports).join(', ')} } = ports; ${code}; return ${name};`)(ports);
@@ -83,10 +84,10 @@ test('0.1.18 hides Pi icons in tab labels but still shows other program icons', 
   expect(assets({ key: 'shell', name: 'Shell', icon: 'shell.svg' })).toEqual(['shell.svg']);
 });
 
-test('0.1.18 uses a 6.5px tab gutter but makes more room when the traffic lights need it', async () => {
+test('0.1.18 keeps tabs flush unless the traffic lights need room', async () => {
   const source = (await sources('0.1.18')).tabs!;
   const program = { name: 'Shell', icon: 'shell.svg' };
-  expect.soft(render(source, 'tabs', 'idle', { program, sidebarWidth: 268 }).styles.pl).toEqual([6.5]);
+  expect.soft(render(source, 'tabs', 'idle', { program, sidebarWidth: 268 }).styles.pl).toEqual([0]);
   expect(render(source, 'tabs', 'idle', { program, sidebarWidth: 8, trafficLightsX: -40 }).styles.pl).toEqual([16]);
 });
 

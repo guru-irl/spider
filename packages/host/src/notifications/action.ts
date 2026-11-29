@@ -11,6 +11,10 @@ import type { ActionCtx, SpiderArgs } from '../dispatch.js';
 import { openSessionHistoryDb } from '../session-run-db.js';
 import { storeNotification } from './store.js';
 
+export function cleanNotificationText(message: string): string {
+  return scrubSecrets(stripVTControlCharacters(message).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069\u2028\u2029]/g, ' ')).text.trim();
+}
+
 export function parseNotificationInput(input: unknown): { message: string; urgency: NotificationUrgency } {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('notify requires a message');
   const value = input as Record<string, unknown>;
@@ -18,7 +22,7 @@ export function parseNotificationInput(input: unknown): { message: string; urgen
   const { action, message, urgency } = value;
   if (action !== undefined && action !== 'notify') throw new Error('invalid notify action');
   if (typeof message !== 'string') throw new Error('notify requires a message');
-  const cleaned = scrubSecrets(stripVTControlCharacters(message).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069\u2028\u2029]/g, ' ')).text.trim();
+  const cleaned = cleanNotificationText(message);
   if (!cleaned || !cleaned.replace(/\[REDACTED:[^\]]+\]/g, '').trim() || Array.from(cleaned).length > 500) throw new Error('notify message must contain 1 to 500 characters after scrubbing');
   if (urgency !== undefined && urgency !== 'low' && urgency !== 'attention' && urgency !== 'urgent') throw new Error('notify urgency must be low, attention, or urgent');
   return { message: cleaned, urgency: urgency ?? 'attention' };

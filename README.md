@@ -30,6 +30,8 @@ Group pi sessions in Herdr tabs and panes. The sidebar shows each session's suba
 
 The Spider panel shows what needs your attention and what's still on each session's todo list. When you send a command to a configured machine, its console appears under the agent that started it.
 
+Use the right rail to open Files, Changes, Sessions, or Notifications. Sessions shows todos, triggers, and usage. Notifications shows decisions and status updates for the active space when session feeds include them. Hover at the top of the work area to reveal the tabs.
+
 ![Herdr workspace with agent panes, a subagent viewer, and the Agents sidebar](docs/assets/readme/herdr.png)
 
 To set it up, run `/herdr-setup` in pi and follow the [Herdr setup guide](docs/guide/herdr.md#set-up-the-integration). Herdr is optional.
@@ -48,23 +50,33 @@ Roaming needs Herdr on each machine, and your Mac's Herdr must reach each machin
 
 Save project conventions and preferences so a new session doesn't have to rediscover them. Spider can propose new memories and skills from session activity. Background proposals wait for your approval before they take effect.
 
-![A pi transcript with spider tool results and a subagent completion card](docs/assets/readme/transcript.png)
+![A pi transcript with memory search results, a completed subagent, and an exec result](docs/assets/readme/transcript.png)
 
 ### Hand off independent work
 
 Give separate tasks to subagents that can work in parallel. For example, one can review a diff while another checks the docs. Each run reports its result to the parent session. Open `/agents` to see the runs.
 
-![Spider showing multiple subagent runs and their statuses](docs/assets/readme/subagents.png)
+![A pi transcript and agents footer showing running, completed, and failed subagents](docs/assets/readme/subagents.png)
 
 ### Find answers without loading whole files
 
 Search project notes, indexed files and web pages, past sessions, and todos in one place. Ask the agent to use sandboxed execution for noisy commands and return only the output it needs. Keep unfinished work in a per-session todo list you can reopen with `/todos`.
 
+### Ask for a decision without stopping work
+
+In a session with a Decisions screen, the agent can post a question with the context and trade-offs you need to answer it. The agent keeps working unless the decision blocks its next step. Posting a decision or a status report sends a notice in Herdr.
+
+The agent keeps a short status report with what is done, what it is doing, and what comes next. Status shows the latest report for each session in the project, newest first. **Waiting on you** lists decisions for the current session only. Ketchup reads the report and open decisions before reading the chat. Spider quietly reminds the agent to refresh the report after 20 minutes of active work. Change the interval with `decisions.statusNudgeMinutes`.
+
+Open Decisions or Status from the dock, with `/decisions` or `/status`, or with Option+Shift+D or Option+Shift+S on macOS. Use Alt instead of Option on other systems. To remap or turn off either shortcut, set `decisions.openKey` or `decisions.statusKey` and reload.
+
+![Decisions shows two questions about stock changes. Status shows both questions under Waiting on you and the latest progress for two sessions.](docs/assets/readme/decisions-status.png)
+
 ## Skills included with spider
 
 Spider ships two skill collections, adapted to pi and the `spider` tool. Spider's instructions ask the agent to load a matching skill before it acts, and you can run one yourself with `/skill:<name>`.
 
-![The why skill investigates a paging decision and answers with commit and issue citations](docs/assets/readme/skills.png)
+![The why skill investigates stock alert paging and answers with commit and issue citations](docs/assets/readme/skills.png)
 
 - [superpowers](https://github.com/obra/superpowers) by Jesse Vincent: 14 workflow skills, including brainstorming, writing plans, test-driven development, systematic debugging, and requesting and receiving code review. See the [skill list](packages/superpowers/README.md).
 - [pstack](https://github.com/cursor/plugins) by Lauren Tan, through Michael Denyer's [pstack-claude](https://github.com/michael-denyer/pstack-claude) port: 33 skills. `how`, `why`, and `teach` explain code and the decisions behind it, `unslop` and `technical-writing` tighten prose, `ketchup` catches you up on a long chat, and 24 short engineering principles guide everyday choices. See the [skill list](packages/pstack/README.md).
@@ -98,6 +110,7 @@ Spider builds on these projects. [NOTICE.md](NOTICE.md) has the full notices and
 - [pi-subagents](https://github.com/nicobailon/pi-subagents) and [pi-intercom](https://github.com/nicobailon/pi-intercom) by Nico Bailon (MIT).
 - [pi-hermes-memory](https://github.com/chandra447/pi-hermes-memory) by Chandra Teja (MIT).
 - [pi-copy-button](https://github.com/jonaslsaa/pi-copy-button) by Jonas Silva (MIT).
+- [rpiv-ask-user-question](https://github.com/juicesharp/rpiv-mono/tree/main/packages/rpiv-ask-user-question) by juicesharp (MIT), for the question format, validation rules, and option widgets.
 - [Marked](https://github.com/markedjs/marked) (MIT, with a BSD-3-Clause notice for Markdown).
 - Google Sans Flex (SIL Open Font License 1.1) and the Dracula+ palette from [iTerm2 Color Schemes](https://github.com/mbadolato/iTerm2-Color-Schemes) (MIT), used in the Herdr theme.
 - Bebas Neue (SIL Open Font License 1.1, © 2010 Dharma Type) and CaskaydiaCove Nerd Font (SIL Open Font License 1.1), used in the banner. Nerd Fonts source code uses MIT.

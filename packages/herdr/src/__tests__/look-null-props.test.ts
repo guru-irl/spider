@@ -27,7 +27,7 @@ async function load(mod: 'agents' | 'spaces', supplied: null | undefined | Recor
   const palette = { chrome: '#161618', foreground: '#ffffff', muted: '#aaaaaa', dim: '#888888', hover: '#ffffff14', background: '#161618', popover: '#161618f0', border: '#222222', unknown: '#aaaaaa' };
   const ports = {
     props: () => supplied, agents: () => [], terminals: () => [], panes: () => [], spaces: () => [], machines: () => [], focused: () => null,
-    shared: () => null, setShared: () => {}, setAgentOrder: () => {}, theme: () => palette, window: () => ({}), layout: () => ({ id: 'sidebar', size: { px: 268 } }),
+    shared: () => null, setShared: () => {}, setAgentOrder: () => {}, theme: () => palette, settings: () => ({ zoom: 1 }), window: () => ({}), layout: () => ({ id: 'sidebar', size: { px: 268 } }),
     hc: async () => ({ code: 0, stdout: '{"machines":[]}', stderr: '' }),
     exec: async (...args: unknown[]) => { calls.push(args); throw new Error('Unexpected external execution'); },
     readTextFile: async () => { throw new Error('Unexpected file read'); }, watchFolder: async () => { throw new Error('Unexpected watcher'); },
@@ -57,6 +57,8 @@ async function load(mod: 'agents' | 'spaces', supplied: null | undefined | Recor
   code = code.replace('"./move-menu.js"', JSON.stringify(url(menu)))
     .replace('"./spider-children.js"', JSON.stringify(url(childSource)))
     .replace('"./shared/feed.js"', JSON.stringify(new URL('../../assets/shared/feed.js', import.meta.url).href))
+    .replace('"./sidebar.js"', JSON.stringify(new URL('../../assets/spaces/sidebar.js', import.meta.url).href))
+    .replace('"./local.js"', JSON.stringify(new URL('../../assets/spaces/local.js', import.meta.url).href))
     .replace('"./shared/look.js"', JSON.stringify(new URL('../../assets/shared/look.js', import.meta.url).href));
   code = 'const localStorage = { removeItem: () => {}, getItem: () => null, setItem: () => {} };\n' + code;
   const cx: any = { notify() {}, timer: { every() {} }, spawn(fn: (cx: any) => unknown) { tasks.push(Promise.resolve().then(() => fn(cx))); } };
@@ -85,10 +87,8 @@ test.skipIf(!present)('native sort popup props without a root contract still ren
   expect(rendered.text).not.toContain('Agents unavailable');
 });
 
-test.skipIf(!present).each([null, undefined, {}])('standalone spaces props %j render a clear empty workspace', async props => {
+test.skipIf(!present).each([null, undefined, {}])('standalone spaces props %j render the New space action in an empty workspace', async props => {
   const rendered = await load('spaces', props);
-  expect(rendered.text).toContain('Spaces');
-  expect(rendered.text).not.toContain('SPACES');
-  expect(rendered.text).toContain('No spaces yet');
+  expect(rendered.text).toEqual(['New space']);
   expect(rendered.calls).toEqual([]);
 });

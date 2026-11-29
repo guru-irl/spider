@@ -167,7 +167,7 @@ describe('panel cards', () => {
       const afterClick={list:texts(byId(tree,'spider-notifications')),bell:texts(byId(tree,'spider-bell-count')),commands:[...commands],stored:persisted.get('spider.dismissed/spider-test')};
       byId(tree,'dismiss-intentional:planner:two').events.on_key_down({keystroke:{key:'enter'}},cx);tree=panel.render(cx);
       console.log(JSON.stringify({before,afterClick,afterKey:{list:byId(tree,'spider-notifications')??null,bell:byId(tree,'spider-bell-count')??null,execs:execs.filter(e=>e[0]!=='-e')}}));`, feed('planner'));
-    expect(output.before).toEqual({ card: [null, null, 8], gap: 6, tip: 'Dismiss', tab: 0, hover: true, bell: ['2'] });
+    expect(output.before).toEqual({ card: [null, null, null], gap: 6, tip: 'Dismiss', tab: 0, hover: true, bell: ['2'] });
     expect(output.afterClick).toEqual({ list: ['planner', 'Choose second'], bell: ['1'], commands: [], stored: [['intentional:planner:one', NOW + 7 * 86400000]] });
     expect(output.afterKey).toEqual({ list: null, bell: null, execs: [] });
   });

@@ -39,7 +39,7 @@ const h = {
     const imports = [...remote.matchAll(/\b(?:from\s*|import\s*\(|require\s*\()\s*["']([^"']+)["']/g)].map(match => match[1]);
     return {
       files,
-      frozenBuiltinMods: files.filter(path => /^packages\/herdr\/assets\/mods\/(?!spider\/)/.test(path)),
+      frozenBuiltinMods: files.filter(path => /^packages\/herdr\/assets\/mods\/(?!spider(?:-rail)?\/)/.test(path)),
       remoteNonBuiltinImports: imports.filter(name => !builtins.has(name)),
     };
   },
@@ -109,6 +109,7 @@ describe.sequential('published Herdr artifact', () => {
       'packages/herdr/assets/look/spaces-a-goto/menu-0.1.13.json', 'packages/herdr/assets/look/spaces-a-goto/menu-0.1.16.json',
       'packages/herdr/assets/tabs/spider.svg', 'packages/herdr/assets/tabs/autohide.js',
       'packages/herdr/assets/mods/spider/main.js',
+      'packages/herdr/assets/mods/spider-rail/main.js', 'packages/herdr/assets/mods/spider-rail/mod.json',
       'packages/herdr/assets/agents/children.js', 'packages/herdr/assets/agents/move.js', 'packages/herdr/assets/agents/move-menu.js', 'packages/herdr/assets/agents/bot.svg', 'packages/herdr/assets/agents/list.svg', 'packages/herdr/assets/agents/bell.svg', 'packages/herdr/assets/agents/chevron-up.svg',
       'packages/herdr/assets/look/patches.json', 'packages/herdr/assets/look/cross-machine-patches.json', 'packages/herdr/assets/look/layout-edits.json',
       'packages/herdr/assets/look/native-navigation-0.1.16.json', 'packages/herdr/assets/look/native-panel-0.1.16.json', 'packages/herdr/assets/look/native-picker-0.1.16.json',

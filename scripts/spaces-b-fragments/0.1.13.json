@@ -58,7 +58,7 @@
       "id": "b-pane-machine-pill",
       "file": "main.js",
       "anchor": "/* spider-look:style-2 */.when(Boolean(spiderParent)",
-      "replacement": ".when(Boolean(projected.machine), el => el.child(renderMachinePill(projected.machine, t, mono)))\n      /* spider-look:style-2 */.when(Boolean(spiderParent)"
+      "replacement": ".when(Boolean(projected.machine), el => el.child(renderMachinePill(projected.machine, t, mono, { pane: p.pane, header: headerFacts, binding, host: herdrApi })))\n      /* spider-look:style-2 */.when(Boolean(spiderParent)"
     },
     {
       "id": "b-pane-name-shrink",
@@ -119,8 +119,8 @@
     {
       "id": "b-tabs-entry-imports",
       "file": "main.js",
-      "anchor": "import { initTabAutoHide, renderTabAutoHide, closeTabAutoHide } from \"./autohide.js\";",
-      "replacement": "import { initTabAutoHide, renderTabAutoHide, closeTabAutoHide } from \"./autohide.js\";\nimport * as machineHerdr from \"herdr\";\nimport { openPickerFromHost } from \"./machines/actions.js\";"
+      "anchor": "import { initTabAutoHide, renderTabAutoHide, closeTabAutoHide, TAB_BAR_HEIGHT } from \"./autohide.js\";",
+      "replacement": "import { initTabAutoHide, renderTabAutoHide, closeTabAutoHide, TAB_BAR_HEIGHT } from \"./autohide.js\";\nimport * as machineHerdr from \"herdr\";\nimport { openPickerFromHost } from \"./machines/actions.js\";"
     },
     {
       "id": "b-tabs-plus-entry",

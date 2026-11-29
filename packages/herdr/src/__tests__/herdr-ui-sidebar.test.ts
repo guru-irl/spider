@@ -2,7 +2,9 @@
 // Copyright (c) 2026 Gurupungav Narayanan
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import * as sidebarApi from '../../assets/spaces/sidebar.js';
+import { localSpaceCreateArgs } from '../../assets/spaces/local.js';
 import shippedPatches from '../../assets/look/patches.json' with { type: 'json' };
 import theme from '../../assets/themes/spider-glass.json' with { type: 'json' };
 import { applyLookPatches, type HerdrClones, type LookPatchSet } from '../look/patches.js';
@@ -42,7 +44,7 @@ async function currentClones(): Promise<HerdrClones> {
   return result;
 }
 function loadView(source: string, supplied: Record<string, unknown>): any {
-  const ports = { FEED_REFRESH_MS, middlePath, identityPill, assignSpaceIdentities, threadKeylines, projectAgentChildren, filterTopLevelAgents, loadAgentFeeds, selectAgentChildren, agentRenderInputs, agentChildRows, machines: () => [], View: class {}, ...ui, localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} }, ...supplied };
+  const ports = { ...sidebarApi, localSpaceCreateArgs, settings: () => ({ zoom: 1 }), FEED_REFRESH_MS, middlePath, identityPill, assignSpaceIdentities, threadKeylines, projectAgentChildren, filterTopLevelAgents, loadAgentFeeds, selectAgentChildren, agentRenderInputs, agentChildRows, machines: () => [], View: class {}, ...ui, localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} }, ...supplied };
   const code = source.replace(/^(?:\/\* spider-look:[a-z0-9-]+ \*\/)?import .*;\s*$/gm, '').replace('export default class ', 'class ').replaceAll('export function ', 'function ');
   const name = /class (\w+) extends View/.exec(code)![1];
   return new Function('ports', `const { ${Object.keys(ports).join(', ')} } = ports; ${code}; return ${name};`)(ports);
@@ -64,6 +66,7 @@ describe('Herdr UI theme accents', () => {
 });
 
 describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar look on the current built-ins (requires SPIDER_HERDR_MOD_FIXTURE; no app window)', () => {
+  afterEach(() => vi.unstubAllGlobals());
   const props = { modId: 'spider-agents', labelContract: HerdrLabelContract, labelFont: 'Glass Label' };
 
   async function railFixture(colors = palette) {
@@ -74,14 +77,14 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar look on the curr
       { id: 'c', name: 'relay', machine: 'alpha.invalid', tabs: [] },
     ];
     const sidebar: any = { id: 'sidebar', size: { px: 44 }, children: [
-      { id: 'brand' }, { id: 'sidebar-lists', children: [{ id: 'spaces' }, { id: 'agents' }] }, { id: 'sidebar-footer' },
+      { id: 'brand', size: { px: 46 }, hidden: false }, { id: 'sidebar-lists', children: [{ id: 'spaces', size: { px: 43 } }, { id: 'agents', size: { weight: 1 }, min: 90, hidden: false }] }, { id: 'sidebar-footer', size: { px: 41 }, hidden: false },
     ] };
     const sharedValues = new Map<string, unknown>([['sidebar.width', 310]]);
     const stored = new Map<string, string>();
     const commands: unknown[][] = [];
     const run = (name: string, args: any) => {
       commands.push([name, args]);
-      if (name === 'layout.resize') sidebar.size.px = args.px;
+      if (name === 'layout.resize' && args.id === 'sidebar') sidebar.size.px = args.px;
       if (name === 'layout.hide' || name === 'layout.show') {
         const node = [sidebar.children[0], ...sidebar.children[1].children, sidebar.children[2]].find((n: any) => n.id === args.id);
         if (node) node.hidden = name === 'layout.hide';
@@ -94,32 +97,27 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar look on the curr
       agents: () => [{ address: 't1', pane: 'p1', space: 'a', space_name: 'space-00', status: 'working', seq: 1 }],
       terminals: () => [], focused: () => null, setAgentOrder: () => {}, openOverlay: () => {}, closeOverlay: () => {} };
     const Spaces = loadView(clones.spaces.files['main.js'], ports), Agents = loadView(clones.agents.files['main.js'], ports);
-    const makeSpaceView = () => Object.assign(new Spaces(), { shown: new Set(spaces.map(s => s.id)), git: {}, born: {}, machines: [{ name: 'alpha.invalid', state: 'connected' }], reconnecting: {}, folded: new Set([null, 'alpha.invalid']), pressed: null, over: null });
+    const Chrome = loadView(clones['workspace-chrome'].files['main.js'], { ...ports, props: () => ({}), updates: () => ({ app: { ready: false } }) });
+    const Footer = loadView(clones['workspace-chrome'].files['main.js'], { ...ports, props: () => ({ footer: true }), updates: () => ({ app: { ready: false } }) });
+    const makeSpaceView = () => Object.assign(new Spaces(), { shown: new Set(spaces.map(s => s.id)), git: {}, born: {}, machines: [{ name: 'alpha.invalid', state: 'connected' }], reconnecting: {}, folded: new Set(), pressed: null, over: null });
     const spaceView = makeSpaceView();
     const agentView = new Agents();
     Object.assign(agentView, { folded: new Set(), changed: {}, pendingPins: [], migratingPins: new Set(), spiderFeeds: [], listed: new Map() });
-    return { spaceView, agentView, sidebar, sharedValues, stored, commands, spaces, restart: () => { sharedValues.clear(); return makeSpaceView(); } };
+    return { spaceView, agentView, brandView: new Chrome(), footerView: new Footer(), sidebar, sharedValues, stored, commands, spaces, restart: () => { sharedValues.clear(); return makeSpaceView(); } };
   }
 
-  it('puts the expand control first and restores the expanded sidebar', async () => {
-    const { spaceView, agentView, sidebar, sharedValues, commands } = await railFixture();
-    const folded = spaceView.render();
-    const nodes = all(folded);
-    const expand = nodes.find(node => call(node, 'tooltip')?.[0] === 'Expand sidebar');
-    expect(expand).toBeDefined();
-    expect(texts(folded)).toEqual([]);
-    expect(nodes.indexOf(expand!)).toBeLessThan(nodes.findIndex(node => node.svg?.includes('space-')));
-    expect(sidebar.children[0].hidden).toBe(true);
-    expect(sidebar.children[1].children[1].hidden).toBe(true);
-    expect(sidebar.children[2].hidden).toBe(true);
-    expand!.click!();
+  it('expands from the mounted brand and restores the previous width', async () => {
+    const { spaceView, brandView, agentView, sidebar, sharedValues, commands } = await railFixture();
+    const folded = all(spaceView.render());
+    expect(folded.some(node => node.id === 'collapse' || node.id === 'rail-settings')).toBe(false);
+    expect([sidebar.children[0].hidden, sidebar.children[1].children[1].hidden, sidebar.children[2].hidden]).toEqual([false, true, false]);
+    const expand = all(brandView.render()).find(node => call(node, 'tooltip')?.[0] === 'Expand sidebar')!;
+    expand.click!();
     expect(commands).toContainEqual(['layout.resize', { id: 'sidebar', px: 310 }]);
     expect(sharedValues.get('sidebar.collapsed')).toBe(false);
-    const expanded = spaceView.render();
-    expect(texts(expanded)).toContain('Spaces');
+    expect(texts(spaceView.render())).not.toContain('Spaces');
     expect(texts(agentView.render({}))).toContain('Agents');
-    expect([sidebar.children[0].hidden, sidebar.children[1].children[1].hidden, sidebar.children[2].hidden]).toEqual([false, false, false]);
-    expect(all(expanded).some(node => call(node, 'tooltip')?.[0] === 'Expand sidebar')).toBe(false);
+    expect(sidebar.children[1].children[1].hidden).toBe(false);
   });
 
   it('shows Settings without an Add machine row in the footer', async () => {
@@ -148,85 +146,51 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar look on the curr
     expect(call(footer, 'border_color')).toEqual(['#38383a']);
   });
 
-  it('centres the folded buttons in the visible column without reserving scroll width', async () => {
-    const { spaceView, spaces, sidebar } = await railFixture();
-    for (let i = 0; i < 30; i++) spaces.push({ id: `extra-${i}`, name: `extra-${i}`, tabs: [] });
-    const root = spaceView.render(), nodes = all(root), outer = data.get(root)!;
-    const list = nodes.find(node => node.id === 'rail-spaces')!;
-    const bar = nodes.find(node => node.scrollbar === 'rail-spaces')!;
-    const inset = Number(call(outer, 'pl')?.[0]);
-    const expandedPadding = 8;
-    for (const width of [sidebar.size.px, 76]) expect((inset + width) / 2).toBe((width + expandedPadding) / 2);
-    const wrapper = nodes.find(node => node.children.some(child => data.get(child as object) === list))!;
-    expect(call(outer, 'items_center')).toEqual([]);
-    expect(call(wrapper, 'w_full')).toEqual([]);
-    expect(call(list, 'w_full')).toEqual([]);
-    expect(call(list, 'items_center')).toEqual([]);
-    expect(call(list, 'overflow_y_scroll')).toEqual([]);
-    expect(call(list, 'overflow_y_scrollbar')).toBeUndefined();
-    expect(call(bar, 'absolute')).toEqual([]);
-    expect(call(bar, 'mode')).toEqual(['scrolling']);
-    expect(nodes.filter(node => node.id?.startsWith('space-') && node.click)).toHaveLength(33);
+  it('fits grouped and pending rows using the same geometry in both widths', async () => {
+    vi.stubGlobal('window', { viewport_size: () => ({ width: 900, height: 600 }) });
+    const { spaceView, sidebar, commands } = await railFixture();
+    spaceView.shown.delete('c');
+    const seen: string[][] = [];
+    for (const width of [268, 44]) {
+      sidebar.size.px = width;
+      const root = spaceView.render(), nodes = all(root), outer = data.get(root)!;
+      const list = nodes.find(node => node.id === 'spaces-list')!;
+      const rows = list.children.map(node => data.get(node as object)!);
+      seen.push(rows.map(row => row.id!));
+      expect(rows.map(row => call(row, 'h')?.[0])).toEqual([30, 30, 30, 30, 30, 30]);
+      expect(call(outer, 'pt')).toEqual([4]);
+      expect(call(outer, 'pb')).toEqual([8]);
+      expect(call(outer, 'border_b')).toEqual([1]);
+      expect(call(outer, 'border_color')).toEqual(['#38383a']);
+    }
+    expect(seen).toEqual(Array(2).fill(['machine-local', 'space-a', 'space-b', 'machine-alpha.invalid', 'space-c', 'space-new']));
+    expect(commands.filter(([name]) => name === 'layout.resize')).toEqual([['layout.resize', { id: 'spaces', px: 193 }]]);
+    spaceView.folded.add('alpha.invalid');
+    spaceView.render();
+    expect(commands.filter(([name]) => name === 'layout.resize').at(-1)).toEqual(['layout.resize', { id: 'spaces', px: 163 }]);
   });
 
-  it.each(brandThemes)('keeps the $name theme tile in the same place folded and expanded', async ({ colors, mark: tile }) => {
-    const { spaceView } = await railFixture(colors);
-    const rail = data.get(spaceView.render())!;
-    const clones = await applyLookPatches(await currentClones(), shippedPatches as LookPatchSet);
-    const Chrome = loadView(clones['workspace-chrome'].files['main.js'], {
-      theme: () => colors, props: () => ({}), layout: () => ({ id: 'sidebar', size: { px: 268 } }),
-      updates: () => ({ app: { ready: false } }), run: () => {}, shared: () => null, setShared: () => {},
-    });
-    const brand = new Chrome().render();
-    const mark = all(brand).find(node => node.image === tile)!;
-    const wordmark = all(brand).find(node => node.svg === 'mods/spider-chrome/spider-wordmark.svg')!;
-    expect(mark).toBeDefined();
-    expect(call(mark, 'size')).toEqual([20]);
-    expect(call(wordmark, 'w')).toEqual([46]);
-    expect(call(wordmark, 'h')).toEqual([20]);
-    expect(call(mark, 'text_color')).toBeUndefined();
-    expect(call(wordmark, 'text_color')).toEqual([colors.foreground]);
-    const brandHeight = 46, railWidth = 44, logo = 20, target = 32;
-    // Expanded, the logo is the brand row's first item, vertically centred in the 46 px brand block.
-    const expanded = { x: Number(call(data.get(brand)!, 'pl')?.[0]) + logo / 2, y: brandHeight / 2 };
-    // Folded, the logo is centred in a 32 px target, centred in the rail after its left inset.
-    const inset = Number(call(rail, 'pl')?.[0]);
-    const folded = { x: inset + (railWidth - inset) / 2, y: Number(call(rail, 'pt')?.[0]) + target / 2 };
-    expect(folded).toEqual(expanded);
-  });
-
-  it('puts Settings at the bottom of the folded rail where the footer shows it', async () => {
-    const { spaceView, commands } = await railFixture();
-    const rail = spaceView.render();
-    const settings = all(rail).find(node => call(node, 'tooltip')?.[0] === 'Settings')!;
-    expect(settings).toBeDefined();
-    expect(data.get(data.get(rail)!.children.at(-1) as object)).toBe(settings);
-    expect(settings.children.flatMap(all).some(node => node.svg === 'mods/workspace-chrome/settings.svg')).toBe(true);
-    settings.click!();
-    expect(commands).toContainEqual(['app.settings', undefined]);
-    const clones = await applyLookPatches(await currentClones(), shippedPatches as LookPatchSet);
-    const Chrome = loadView(clones['workspace-chrome'].files['main.js'], {
-      theme: () => palette, props: () => ({ footer: true }), layout: () => ({ id: 'sidebar', size: { px: 268 } }),
-      updates: () => ({ app: { ready: false } }), run: () => {},
-    });
-    const footerRoot = new Chrome().render(), footer = data.get(footerRoot)!;
-    const row = all(footerRoot).find(node => node.id === 'settings')!;
-    const icon = 14, target = 32, railWidth = 44;
-    const footerIcon = {
-      x: Number(call(footer, 'px')?.[0]) + Number(call(row, 'pl')?.[0] ?? call(row, 'px')?.[0]) + icon / 2,
-      fromBottom: Number(call(footer, 'pb')?.[0]) + Number(call(row, 'h')?.[0]) / 2,
-    };
-    const inset = Number(call(data.get(rail)!, 'pl')?.[0]);
-    const railIcon = { x: inset + (railWidth - inset) / 2, fromBottom: Number(call(settings, 'mb')?.[0]) + target / 2 };
-    expect(railIcon).toEqual(footerIcon);
-  });
-
-  it('separates the folded logo and space buttons so neighbouring highlights never touch', async () => {
-    const { spaceView } = await railFixture();
-    const root = spaceView.render(), nodes = all(root), outer = data.get(root)!;
-    const list = nodes.find(node => node.id === 'rail-spaces')!;
-    expect(Number(call(outer, 'gap')?.[0])).toBe(8);
-    expect(Number(call(list, 'gap')?.[0])).toBe(4);
+  it.each(brandThemes)('centres the unchanged $name theme tile at 22 pt in both widths', async ({ colors, mark: tile }) => {
+    const { brandView, sidebar } = await railFixture(colors);
+    for (const width of [268, 44]) {
+      sidebar.size.px = width;
+      const brand = all(brandView.render());
+      const mark = brand.find(node => node.image === tile)!;
+      expect(mark).toBeDefined();
+      expect(call(mark, 'size')).toEqual([20]);
+      expect(call(mark, 'text_color')).toBeUndefined();
+      const slot = brand.find(node => node.children.some(child => data.get(child as object) === mark))!;
+      expect(call(slot, 'w')).toEqual([44]);
+      expect(call(slot, 'h_full')).toEqual([]);
+      expect(call(slot, 'justify_center')).toEqual([]);
+      const wordmark = brand.find(node => node.svg === 'mods/spider-chrome/spider-wordmark.svg');
+      if (width === 44) expect(wordmark).toBeUndefined();
+      else {
+        expect(call(wordmark!, 'w')).toEqual([46]);
+        expect(call(wordmark!, 'h')).toEqual([20]);
+        expect(call(wordmark!, 'text_color')).toEqual([colors.foreground]);
+      }
+    }
   });
 
   it.each([['spaces', 'spaces-list'], ['agents', 'ag-list']])('shows an overlay scrollbar only while %s scrolls', async (kind, id) => {
@@ -244,37 +208,37 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar look on the curr
     expect(nodes.some(node => call(node, 'mode')?.[0] === 'always')).toBe(false);
   });
 
-  it.each(brandThemes)('uses the $name theme tile for the folded expand control', async ({ colors, mark }) => {
-    const { spaceView } = await railFixture(colors);
-    const expand = all(spaceView.render()).find(node => call(node, 'tooltip')?.[0] === 'Expand sidebar')!;
-    const logo = expand.children.flatMap(all).find(node => node.image === mark)!;
-    expect(call(expand, 'size')).toEqual([32]);
-    expect(logo).toBeDefined();
-    expect(call(logo, 'size')).toEqual([20]);
-    expect(call(logo, 'text_color')).toBeUndefined();
-    expect(call(logo, 'rounded')).toEqual([5]);
+  it('opens the compact Settings button without drawing a second Settings control', async () => {
+    const { spaceView, footerView, commands } = await railFixture();
+    expect(all(spaceView.render()).some(node => node.id === 'settings' || node.id === 'rail-settings')).toBe(false);
+    const footer = all(footerView.render());
+    expect(call(footer[0]!, 'border_t')).toEqual([1]);
+    const settings = footer.find(node => node.id === 'settings')!;
+    expect(call(settings, 'tooltip')).toEqual(['Settings']);
+    expect(call(settings, 'rounded')).toBeUndefined();
+    settings.click!();
+    expect(commands).toContainEqual(['app.settings', undefined]);
   });
 
-  it('shows every folded-machine space as an ordered selectable shape', async () => {
+  it('shows compact spaces as ordered selectable shapes while honoring group folds', async () => {
     const { spaceView, commands } = await railFixture();
-    const root = spaceView.render(), nodes = all(root);
-    const buttons = nodes.filter(node => node.id?.startsWith('space-') && node.click);
+    const buttons = all(spaceView.render()).filter(node => /^space-[abc]$/.test(node.id ?? ''));
     expect(buttons.map(node => node.id)).toEqual(['space-a', 'space-b', 'space-c']);
     expect(buttons.map(node => call(node, 'tooltip')?.[0])).toEqual(['space-00', 'space-06', 'relay · alpha.invalid']);
-    expect(buttons.map(node => node.children.flatMap(all).find(child => child.svg)?.svg)).toEqual([
+    const icons = buttons.map(node => node.children.flatMap(all).find(child => child.svg)!);
+    expect(icons.map(node => node.svg)).toEqual([
       'mods/spider-agents/space-diamond.svg', 'mods/spider-agents/space-pentagon.svg', 'mods/spider-agents/space-triangle.svg',
     ]);
+    expect(icons.map(node => call(node, 'text_color')?.[0])).toEqual([palette.muted, palette.foreground, palette.muted]);
     expect(buttons.map(node => call(node, 'bg')?.[0] ?? null)).toEqual([null, palette.selected, null]);
-    expect(buttons.every(node => node.children.flatMap(all).some(child => child.svg && call(child, 'text_color')?.[0] === palette.muted))).toBe(true);
-    const hover = element(); buttons[0].hoverStyle!(hover);
+    const hover = element(); buttons[0]!.hoverStyle!(hover);
     expect(call(data.get(hover)!, 'bg')).toEqual([palette.hover]);
     for (const button of buttons) button.click!();
     expect(commands.filter(([name]) => name === 'space.select')).toEqual([
       ['space.select', { id: 'a' }], ['space.select', { id: 'b' }], ['space.select', { id: 'c' }],
     ]);
-    expect(texts(root)).toEqual([]);
-    expect(nodes.some(node => node.id?.startsWith('machine-'))).toBe(false);
-    expect(nodes.some(node => node.svg && /plus|chevron|server|monitor/.test(node.svg))).toBe(false);
+    spaceView.folded.add('alpha.invalid');
+    expect(all(spaceView.render()).some(node => node.id === 'space-c')).toBe(false);
   });
 
   it('keeps the expanded machine ordering for differently cased names', async () => {
@@ -282,7 +246,7 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar look on the curr
     spaces.push({ id: 'd', name: 'staging', machine: 'Beta.invalid', tabs: [] });
     spaceView.shown.add('d');
     spaceView.machines.push({ name: 'Beta.invalid', state: 'connected' });
-    expect(all(spaceView.render()).filter(node => node.id?.startsWith('space-') && node.click).map(node => node.id))
+    expect(all(spaceView.render()).filter(node => /^space-[abcd]$/.test(node.id ?? '')).map(node => node.id))
       .toEqual(['space-a', 'space-b', 'space-d', 'space-c']);
   });
 
@@ -312,19 +276,19 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar look on the curr
     expect([sidebar.children[0].hidden, sidebar.children[1].children[1].hidden, sidebar.children[2].hidden]).toEqual([false, false, false]);
   });
 
-  it('recovers folded blocks after both memory and saved state are lost', async () => {
+  it('restores Agents after it restarts while collapsed without saved fold state', async () => {
     const { spaceView, sidebar, stored, restart } = await railFixture();
     spaceView.render();
     stored.clear();
     const restarted = restart();
     restarted.render();
-    expect([sidebar.children[0].hidden, sidebar.children[1].children[1].hidden, sidebar.children[2].hidden]).toEqual([true, true, true]);
+    expect([sidebar.children[0].hidden, sidebar.children[1].children[1].hidden, sidebar.children[2].hidden]).toEqual([false, true, false]);
     sidebar.size.px = 268;
     restarted.render();
     expect([sidebar.children[0].hidden, sidebar.children[1].children[1].hidden, sidebar.children[2].hidden]).toEqual([false, false, false]);
   });
 
-  it('restores every block when saved state is missing at a wide restart', async () => {
+  it('does not undo a user-hidden footer when fold state is missing', async () => {
     const { spaceView, sidebar, stored, restart } = await railFixture();
     sidebar.size.px = 268;
     spaceView.render();
@@ -335,7 +299,7 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar look on the curr
     const restarted = restart();
     sidebar.size.px = 268;
     restarted.render();
-    expect([sidebar.children[0].hidden, sidebar.children[1].children[1].hidden, sidebar.children[2].hidden]).toEqual([false, false, false]);
+    expect([sidebar.children[0].hidden, sidebar.children[1].children[1].hidden, sidebar.children[2].hidden]).toEqual([false, true, true]);
   });
 
   it('keeps a block hidden by the user before folding across a restart', async () => {
@@ -347,7 +311,7 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar look on the curr
     spaceView.render();
     const restarted = restart();
     restarted.render();
-    expect([sidebar.children[0].hidden, sidebar.children[1].children[1].hidden, sidebar.children[2].hidden]).toEqual([true, true, true]);
+    expect([sidebar.children[0].hidden, sidebar.children[1].children[1].hidden, sidebar.children[2].hidden]).toEqual([false, true, true]);
     sidebar.size.px = 268;
     restarted.render();
     restarted.render();
@@ -409,7 +373,7 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar look on the curr
     expect(view.spiderFeedError).toBeNull();
   });
 
-  it('section titles are Herdr\'s own, not the bold condensed label face', async () => {
+  it('keeps the native Agents title and replaces the Spaces title with a row', async () => {
     const clones = await applyLookPatches(await currentClones(), shippedPatches as LookPatchSet);
     const Agents = loadView(clones.agents.files['main.js'], { agents: () => [], terminals: () => [], panes: () => [], focused: () => null, spaces: () => [], theme: () => palette,
       shared: () => null, setShared: () => {}, setAgentOrder: () => {}, openOverlay: () => {}, closeOverlay: () => {}, props: () => props, window: () => ({}),
@@ -418,7 +382,7 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar look on the curr
     const Spaces = loadView(clones.spaces.files['main.js'], { machines: () => [], spaces: () => [], panes: () => [], focused: () => null, theme: () => palette, shared: () => null, setShared: () => {},
       run: () => {}, props: () => props, window: () => ({}), layout: () => ({ id: 'sidebar', size: { px: 268 } }), openOverlay: () => {}, closeOverlay: () => {} });
     const spaces = new Spaces(); spaces.folded = new Set(); spaces.machines = []; spaces.reconnecting = {}; spaces.shown = new Set();
-    for (const [view, title] of [[agents.render({}), 'Agents'], [spaces.render(), 'Spaces']] as const) {
+    for (const [view, title] of [[agents.render({}), 'Agents'], [spaces.render(), 'New space']] as const) {
       const nodes = all(view);
       expect(texts(view)).toContain(title);
       expect(texts(view)).not.toContain(title.toUpperCase());
@@ -426,7 +390,7 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar look on the curr
     }
   });
 
-  it('space shapes stay muted grey whether or not the space is selected', async () => {
+  it('space shapes use the foreground ink only when selected', async () => {
     const clones = await applyLookPatches(await currentClones(), shippedPatches as LookPatchSet);
     const spaces = [{ id: 'a', name: 'space-00' }, { id: 'b', name: 'space-06' }];
     const colors = { ...palette, ansi5: '#c792ea', ansi6: '#8be9fd' };
@@ -436,7 +400,7 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar look on the curr
     const row = (active: boolean, i: number) => view.row({ w: { ...spaces[i], active }, i, g: null, tree: null }, colors);
     const off = row(false, 0), on = row(true, 1);
     expect(all(off).find(node => node.svg === 'mods/spider-agents/space-triangle.svg') && call(all(off).find(node => node.svg === 'mods/spider-agents/space-triangle.svg')!, 'text_color')).toEqual([colors.muted]);
-    expect(all(on).find(node => node.svg === 'mods/spider-agents/space-pentagon.svg') && call(all(on).find(node => node.svg === 'mods/spider-agents/space-pentagon.svg')!, 'text_color')).toEqual([colors.muted]);
+    expect(all(on).find(node => node.svg === 'mods/spider-agents/space-pentagon.svg') && call(all(on).find(node => node.svg === 'mods/spider-agents/space-pentagon.svg')!, 'text_color')).toEqual([colors.foreground]);
     expect(call(data.get(off)!, 'bg')).toBeUndefined();
     expect(call(data.get(on)!, 'bg')).toEqual([palette.selected]);
   });
@@ -454,9 +418,9 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar look on the curr
     expect(icon(row('native', 'idle', ['└'], { spider: false }))).toBe('mods/workspace-chrome/terminal.svg');
 
     // A continuing branch draws a full-height rail and an elbow; a passing rail has no elbow; the last child only an elbow.
-    const rails = row('remote', 'working', ['│', '├', '└']).filter(node => call(node, 'border_color')?.[0] === '#3a3a3d');
-    const elbows = rails.filter(node => call(node, 'rounded_bl'));
-    const fullRails = rails.filter(node => !call(node, 'rounded_bl') && call(node, 'bottom'));
+    const rails = row('remote', 'working', ['│', '├', '└']).filter(node => call(node, 'bg')?.[0] === '#3a3a3d');
+    const elbows = rails.filter(node => call(node, 'h')?.[0] === 1);
+    const fullRails = rails.filter(node => call(node, 'w')?.[0] === 1 && call(node, 'bottom'));
     expect(elbows).toHaveLength(2); expect(fullRails).toHaveLength(2);
 
     const done = row('subagent', 'done', ['└']);
@@ -474,13 +438,13 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar look on the curr
     expect(neutral((call(working, 'text_color') as string[])[0])).toBe(true);
   });
 
-  it('keeps Herdr\'s hairline between Spaces and Agents', async () => {
+  it('insets Agents without adding a second border under Spaces', async () => {
     const clones = await applyLookPatches(await currentClones(), shippedPatches as LookPatchSet);
     const Agents = loadView(clones.agents.files['main.js'], { agents: () => [], terminals: () => [], panes: () => [], focused: () => null, spaces: () => [], theme: () => ({ ...palette, border: '#00000000' }),
       shared: () => null, setShared: () => {}, setAgentOrder: () => {}, props: () => props, layout: () => ({ id: 'sidebar', size: { px: 268 } }), run: () => {}, localStorage: { removeItem: () => {}, getItem: () => null, setItem: () => {} } });
     const view = new Agents(); view.folded = new Set(); view.changed = {}; view.pendingPins = []; view.migratingPins = new Set(); view.spiderFeeds = []; view.listed = new Map();
     const root = data.get(view.render({}))!;
-    expect(call(root, 'border_t')).toEqual([1]); expect(call(root, 'border_color')).toEqual(['#2f2f32']);
+    expect(call(root, 'border_t')).toBeUndefined(); expect(call(root, 'pt')).toEqual([8]);
   });
 
   it('one priority list with no state headers; names are monospace and nothing says parked', async () => {
@@ -554,7 +518,7 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar look on the curr
     expect(words.join(' ')).not.toMatch(/viewer|observer|console|\u21b3/i);
     for (const text of ['e2e-task1', 'planner']) expect(call(nodes.find(node => node.children.includes(text))!, 'font_family')).toEqual(['CaskaydiaCove Nerd Font']);
     const pill = nodes.find(node => node.children.includes('planner'))!;
-    expect([call(pill, 'rounded'), call(pill, 'bg')]).toEqual([[999], ['#82aaff33']]);
+    expect([call(pill, 'rounded'), call(pill, 'bg')]).toEqual([[0], ['#82aaff33']]);
     const consoleNodes = all(render({ 'spider.kind': 'remote-console', 'spider.parent-name': 'planner' }, 'console'));
     const path = consoleNodes.find(node => node.children.includes('~/src/spider'))!;
     expect(call(path, 'tooltip')).toEqual(['~/src/spider']); expect(call(path, 'truncate')).toBeUndefined();

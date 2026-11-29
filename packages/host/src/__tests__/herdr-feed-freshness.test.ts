@@ -25,14 +25,14 @@ afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await c
 it('replays committed intentional notices into a later feed but ignores generic tool events', async () => {
   const scratch = join(paths.scratch('worktree', process.cwd()), 'intentional-feed'); mkdirSync(scratch, { recursive: true });
   const root = mkdtempSync(join(scratch, 'case-')), dbPath = join(root, 'runs.db'), approvals = join(root, 'global.db'), now = Date.now();
-  let current = now;
+  let current = now, openCount = 2;
   cleanup.push(async () => { rmSync(root, { recursive: true, force: true }); });
   const db = openDbAt(dbPath, 'worktree');
   appendEvent(db, { sessionId: 'owner', ts: now, phase: 'after', tool: 'notify', payload: { version: 1, kind: 'agent-notification', id: 'notice-1', toolCallId: 'call-1', message: 'Choose a fix', urgency: 'attention', runId: null } });
   appendEvent(db, { sessionId: 'owner', ts: now, phase: 'after', tool: 'exec', payload: { message: 'not a notice' } }); db.close();
   const source = createHerdrDataSource({
     resolveRunDb: () => ({ db: openDbAt(dbPath, 'worktree'), dbPath }), openApprovalDbs: () => ({ global: openDbAt(approvals, 'global'), repo: null }),
-    runEvents: bus, scheduler: { listTriggers: () => [], subscribe: () => () => {} },
+    needs: { read: () => ({ openDecisions: openCount, waiting: openCount > 0 }), subscribe: () => () => {} }, runEvents: bus, scheduler: { listTriggers: () => [], subscribe: () => () => {} },
     readUsage: async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null }),
     readConfig: () => ({ limits: { auxiliaryPanes: 2, completedRows: 50, completedHours: 24 } }), clock: () => current,
   });
@@ -47,6 +47,16 @@ it('replays committed intentional notices into a later feed but ignores generic 
   const next = await source.snapshot(owner);
   expect(next.notifications).toHaveLength(2);
   expect(next.notifications[0]).toMatchObject({ kind: 'intentional', id: 'notice-2', body: 'Review the child', urgency: 'urgent', runId: 'run-1', action: { kind: 'open-run', sessionId: 'owner', runId: 'run-1' } });
+  const noticesDb = openDbAt(dbPath, 'worktree');
+  appendEvent(noticesDb, { sessionId: 'owner', ts: ++current, phase: 'after', tool: 'notify', payload: {
+    version: 1, kind: 'agent-notification', id: 'decision', source: 'decision', title: 'Owner is waiting on 2 decisions', message: '', urgency: 'attention', runId: null,
+  } });
+  noticesDb.close();
+  expect((await source.snapshot(owner)).notifications[0]).toMatchObject({ id: 'decision', source: 'decision', title: 'Owner is waiting on 2 decisions' });
+  openCount = 1;
+  expect((await source.snapshot(owner)).notifications[0]).toMatchObject({ id: 'decision', source: 'decision', title: 'Owner is waiting on 1 decision' });
+  openCount = 0;
+  expect((await source.snapshot(owner)).notifications.map(item => item.id)).toEqual(['notice-2', 'notice-1']);
 });
 
 it.each([true, false])('doctor judges an unchanged owner by its generation-bound heartbeat (present: %s)', async present => {

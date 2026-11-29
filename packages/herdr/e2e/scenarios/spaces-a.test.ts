@@ -352,25 +352,28 @@ export const scenarios: readonly ScenarioDefinition[] = [
     if (fixture.owned.release === '0.1.16') await shotText(suite, fixture.app, 'folded-consoles');
     await suite.evidence('console-ipc-and-fold-state.json', { group, collapsed, expanded, folded });
   } },
-  { id: storyId('H-spaces-a-notifications'), title: 'Intentional parent and child arrivals retain dismissal and quiet native policy', tiers: ['app'], async run(suite) {
+  { id: storyId('H-spaces-a-notifications'), title: 'Status arrivals retain dismissal and quiet native policy', tiers: ['app'], async run(suite) {
     const fixture = await nativeFixture(suite), owner = await primary(suite, fixture);
     await fixture.app.command('layout.show', { id: 'panel' });
     await fixture.app.command('layout.select', { stack: 'panel-body', child: 'spider' });
     await toolCalls(suite, owner, 'notices', [
-      { action: 'notify', message: 'Choose a fix', urgency: 'attention' },
-      { action: 'run', agent: 'worker', name: 'notice-child', model: 'e2e-fixture/scripted', thinking: 'off', task: '[[e2e:child-notice]] Work inline. Do not start children.' },
-    ], { 'child-notice': [{ steps: [{ tool: { id: 'child-notice', name: 'spider', arguments: { action: 'notify', message: 'Child choose a fix', urgency: 'attention' } } }] }, { steps: [{ text: 'fixture child complete' }] }] });
-    const feed = await waitFor('real parent and child intentional notices', async () => parseFeed(await readFile(owner.feedPath, 'utf8')), value => Boolean(value?.notifications.some(notice => notice.kind === 'intentional' && notice.body === 'Choose a fix') && value.notifications.some(notice => notice.kind === 'intentional' && notice.body === 'Child choose a fix' && notice.runId)), deadline(20000));
-    if (!feed) throw new HarnessError('missing-prerequisite', 'Intentional parent and child feeds were not published');
+      { action: 'notify', message: 'This retired request must not produce an arrival.' },
+      { action: 'status', op: 'set', headline: 'Cache writes are ready', done: [], now: ['Test writes'], next: ['Review results'] },
+    ]);
+    const feed = await waitFor('real status notice', async () => parseFeed(await readFile(owner.feedPath, 'utf8')), value =>
+      Boolean(value?.notifications.some(notice => notice.kind === 'intentional' && notice.source === 'status' && notice.body === 'Cache writes are ready')), deadline(20000));
+    if (!feed) throw new HarnessError('missing-prerequisite', 'The status report did not reach the feed');
     const notices = projectNotifications([feed], Date.now());
-    expect(notificationBadge(notices, new Map())).toBe(2);
-    expect(notices.map(notificationText).join(' ')).toContain('Choose a fix');
+    expect(notices).toHaveLength(1);
+    expect(notificationBadge(notices, new Map())).toBe(0);
+    expect(notificationText(notices[0]!)).toContain('posted a status update');
+    expect(notificationText(notices[0]!)).toContain('Cache writes are ready');
     const settings = JSON.parse(await readFile(join(fixture.owned.appHome, 'settings.json'), 'utf8'));
     expect(settings.sounds.enabled).toBe(false);
-    await suite.evidence('intentional-notice-state.json', { notices, badge: 2, nativeSoundEnabled: settings.sounds.enabled, screenshot: fixture.owned.release === '0.1.13' ? 'pending, screen locked' : 'captured' });
+    await suite.evidence('status-notice-state.json', { notices, badge: 0, nativeSoundEnabled: settings.sounds.enabled, screenshot: fixture.owned.release === '0.1.13' ? 'pending, screen locked' : 'captured' });
     await fixture.app.command('spider-panel.refresh', {});
     if (fixture.owned.release === '0.1.16') {
-      const text = await shotText(suite, fixture.app, 'intentional-notice'); expect(text.join(' ')).toContain('Choose a fix');
+      const text = await shotText(suite, fixture.app, 'status-notice'); expect(text.join(' ')).toContain('Cache writes are ready');
     }
     try { await fixture.app.activate(`notification-dismiss:${notices[0]!.key}`); }
     catch (error) {

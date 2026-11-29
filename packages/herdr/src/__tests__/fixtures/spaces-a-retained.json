@@ -54,8 +54,6 @@
       ],
       "spaces": [
         "rail-space-button",
-        "workspace-empty-state",
-        "spaces-scrollbar",
         "space-badge",
         "space-identity",
         "mono-machine-name",
@@ -67,7 +65,10 @@
         "empty-machine-group-end",
         "thread-machine-heading",
         "thread-new-space-row",
-        "thread-loading-row"
+        "thread-loading-row",
+        "sidebar-show-pending",
+        "sidebar-group-rebuild",
+        "sidebar-spaces-render"
       ]
     },
     "originalFailures": [
@@ -153,9 +154,9 @@
       "tabs": [],
       "workspace-chrome": [
         {
-          "id": "footer-settings-only",
-          "anchor": ".when(Boolean(updates().app.ready), el => el.child(collapsed ? ready.absolute().top(5).right(6) : ready)))\n        .child(row(\"machine\", \"plus\", \"Add machine\", true, () => run(\"mod.open\", { name: \"machine-add\" })));",
-          "replacement": ".when(Boolean(updates().app.ready), el => el.child(div().size(6).rounded_full().bg(t.accent))));",
+          "id": "square-sidebar-chrome",
+          "anchor": "export default class WorkspaceChrome extends View {\n  button(id, label, action) {\n    const t = theme();\n    return div().id(id).size(26).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))\n      .on_mouse_down(\"left\", (_e, cx) => cx.stop_propagation()).on_click(action).child(label);\n  }\n  render() {\n    const t = theme();\n    const collapsed = narrow();\n    if (props()?.footer) {\n      const row = (id, icon, label, dim, action) => h_flex().id(id).h(28).px(8).gap(9).items_center().rounded(8)\n        .when(collapsed, el => el.relative().w(32).px(0).justify_center().tooltip(label))\n        .text_color(dim ? t.dim : t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()\n        .on_click(action).child(svg(`mods/workspace-chrome/${icon}.svg`).size(14))\n        .when(!collapsed, el => el.child(label));\n      const ready = div().size(6).rounded_full().bg(t.accent);\n      return v_flex().size_full().bg(t.chrome).border_t(1).border_color(t.border).px(8).pt(4).pb(8).text_size(13)\n        .when(collapsed, el => el.px(0).items_center())\n        .child(row(\"settings\", \"settings\", \"Settings\", false, () => run(\"app.settings\"))\n          .when(Boolean(updates().app.ready), el => el.child(collapsed ? ready.absolute().top(5).right(6) : ready)))\n        .child(row(\"machine\", \"plus\", \"Add machine\", true, () => run(\"mod.open\", { name: \"machine-add\" })));\n    }\n    return h_flex().size_full().bg(t.chrome).pl(collapsed ? 6 : 14).pr(10).gap(4).items_center().text_size(13.5)\n      .when(window()?.platform === \"macos\" && !window()?.fullscreen && !collapsed, el => el.pl(76))\n      .when(!collapsed, el => el.child(h_flex().flex_1().gap(8).items_center().child(image(\"frame/welcome/herdr.png\").size(20).rounded(5)).child(div().font_semibold().text_color(t.foreground).child(\"Herdr\"))))\n      .when(!collapsed, el => el.child(this.button(\"search\", svg(\"mods/workspace-chrome/search.svg\").size(15), () => run(\"mod.open\", { name: \"picker\" }))))\n      // On the macOS rail the traffic lights fill the row; the agents list's » unfolds it.\n      .when(!(collapsed && window()?.platform === \"macos\"), el => el.child(this.button(\"sidebar-toggle\", svg(\"mods/workspace-chrome/sidebar.svg\").size(15), toggleSidebar)));\n  }\n}",
+          "replacement": "export default class WorkspaceChrome extends View {\n  button(id, icon, action) {\n    const t = theme();\n    return div().id(id).size(26).flex_none().flex().items_center().justify_center().text_color(t.muted)\n      .hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()\n      .on_mouse_down(\"left\", (_e, cx) => cx.stop_propagation()).on_click(action).child(icon);\n  }\n  render() {\n    const t = theme();\n    const collapsed = narrow();\n    if (props()?.footer) {\n      return v_flex().size_full().bg(t.chrome).border_t(1).border_color(\"#38383a\").text_size(13)\n        .child(h_flex().id(\"settings\").relative().w_full().flex_1().min_h(0).items_center().text_color(t.muted)\n          .hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer().tooltip(\"Settings\").accessibility_label(\"Settings\")\n          .on_click(() => run(\"app.settings\"))\n          .child(h_flex().w(44).flex_none().items_center().justify_center().child(svg(\"mods/workspace-chrome/settings.svg\").size(14)))\n          .when(!collapsed, el => el.child(\"Settings\"))\n          .when(Boolean(updates().app.ready), el => el.child(div().size(6).flex_none().rounded_full().bg(t.accent)\n            .when(collapsed, dot => dot.absolute().right(4).top(4)).when(!collapsed, dot => dot.ml(9)))));\n    }\n    const mark = image(`mods/spider-chrome/spider-mark${[1, 3, 5].reduce((luma, i, channel) => luma + [0.2126, 0.7152, 0.0722][channel] * parseInt(t.background?.slice(i, i + 2), 16), 0) > 127.5 ? \"-light\" : \"\"}.svg`).size(20);\n    const slot = h_flex().w(44).h_full().flex_none().items_center().justify_center().child(mark);\n    return h_flex().size_full().bg(t.chrome).items_center()\n      .when(collapsed, el => el.child(this.button(\"sidebar-toggle\", slot, toggleSidebar)\n        .w(44).h_full().tooltip(\"Expand sidebar\").accessibility_label(\"Expand sidebar\")))\n      .when(!collapsed, el => el.pr(10).child(slot)\n        .child(h_flex().flex_1().min_w(0).child(svg(\"mods/spider-chrome/spider-wordmark.svg\").w(46).h(20).text_color(t.foreground)))\n        .child(this.button(\"search\", svg(\"mods/workspace-chrome/search.svg\").size(15), () => run(\"mod.open\", { name: \"picker\" })).tooltip(\"Search\"))\n        .child(this.button(\"sidebar-toggle\", svg(\"mods/workspace-chrome/sidebar.svg\").size(15), toggleSidebar).tooltip(\"Collapse sidebar\")));\n  }\n}",
           "file": "main.js"
         }
       ]
@@ -169,8 +170,6 @@
       ],
       "spaces": [
         "rail-space-button",
-        "workspace-empty-state",
-        "spaces-scrollbar",
         "space-badge",
         "space-identity",
         "mono-machine-name",
@@ -182,7 +181,10 @@
         "empty-machine-group-end",
         "thread-machine-heading",
         "thread-new-space-row",
-        "thread-loading-row"
+        "thread-loading-row",
+        "sidebar-show-pending",
+        "sidebar-group-rebuild",
+        "sidebar-spaces-render"
       ]
     },
     "originalFailures": [
@@ -192,8 +194,6 @@
       "spaces/rail-scrollbar-import",
       "spaces/rail-pending-filter",
       "spaces/rail-space-button",
-      "spaces/workspace-empty-state",
-      "spaces/spaces-scrollbar",
       "spaces/space-badge",
       "spaces/mono-space-name",
       "spaces/machine-fold-caret",
@@ -201,9 +201,11 @@
       "spaces/thread-machine-heading",
       "spaces/thread-new-space-row",
       "spaces/thread-loading-row",
+      "spaces/sidebar-group-rebuild",
+      "spaces/sidebar-spaces-render",
       "pane/style-1",
       "pane/style-4",
-      "workspace-chrome/footer-settings-only"
+      "workspace-chrome/square-sidebar-chrome"
     ]
   },
   "0.1.18": {
@@ -296,9 +298,9 @@
       ],
       "workspace-chrome": [
         {
-          "id": "footer-settings-only",
-          "anchor": ".when(Boolean(updates().app.ready), el => el.child(collapsed ? ready.absolute().top(5).right(6) : ready)))\n        .child(row(\"machine\", \"plus\", \"Add machine\", true, () => run(\"mod.open\", { name: \"machine-add\" })));",
-          "replacement": ".when(Boolean(updates().app.ready), el => el.child(div().size(6).rounded_full().bg(t.accent))));",
+          "id": "square-sidebar-chrome",
+          "anchor": "export default class WorkspaceChrome extends View {\n  button(id, label, action) {\n    const t = theme();\n    return div().id(id).size(26).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))\n      .on_mouse_down(\"left\", (_e, cx) => cx.stop_propagation()).on_click(action).child(label);\n  }\n  render() {\n    const t = theme();\n    const collapsed = narrow();\n    if (props()?.footer) {\n      const row = (id, icon, label, dim, action) => h_flex().id(id).h(28).px(8).gap(9).items_center().rounded(8)\n        .when(collapsed, el => el.relative().w(32).px(0).justify_center().tooltip(label))\n        .text_color(dim ? t.dim : t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()\n        .on_click(action).child(svg(`mods/workspace-chrome/${icon}.svg`).size(14))\n        .when(!collapsed, el => el.child(label));\n      const ready = div().size(6).rounded_full().bg(t.accent);\n      return v_flex().size_full().bg(t.chrome).border_t(1).border_color(t.border).px(8).pt(4).pb(8).text_size(13)\n        .when(collapsed, el => el.px(0).items_center())\n        .child(row(\"settings\", \"settings\", \"Settings\", false, () => run(\"app.settings\"))\n          .when(Boolean(updates().app.ready), el => el.child(collapsed ? ready.absolute().top(5).right(6) : ready)))\n        .child(row(\"machine\", \"plus\", \"Add machine\", true, () => run(\"mod.open\", { name: \"machine-add\" })));\n    }\n    return h_flex().size_full().bg(t.chrome).pl(collapsed ? 6 : 14).pr(10).gap(4).items_center().text_size(13.5)\n      .when(window()?.platform === \"macos\" && !window()?.fullscreen && !collapsed, el => el.pl(76))\n      .when(!collapsed, el => el.child(h_flex().flex_1().gap(8).items_center().child(image(\"frame/welcome/herdr.png\").size(20).rounded(5)).child(div().font_semibold().text_color(t.foreground).child(\"Herdr\"))))\n      .when(!collapsed, el => el.child(this.button(\"search\", svg(\"mods/workspace-chrome/search.svg\").size(15), () => run(\"mod.open\", { name: \"picker\" }))))\n      // On the macOS rail the traffic lights fill the row; the agents list's » unfolds it.\n      .when(!(collapsed && window()?.platform === \"macos\"), el => el.child(this.button(\"sidebar-toggle\", svg(\"mods/workspace-chrome/sidebar.svg\").size(15), toggleSidebar)));\n  }\n}",
+          "replacement": "export default class WorkspaceChrome extends View {\n  button(id, icon, action) {\n    const t = theme();\n    return div().id(id).size(26).flex_none().flex().items_center().justify_center().text_color(t.muted)\n      .hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()\n      .on_mouse_down(\"left\", (_e, cx) => cx.stop_propagation()).on_click(action).child(icon);\n  }\n  render() {\n    const t = theme();\n    const collapsed = narrow();\n    if (props()?.footer) {\n      return v_flex().size_full().bg(t.chrome).border_t(1).border_color(\"#38383a\").text_size(13)\n        .child(h_flex().id(\"settings\").relative().w_full().flex_1().min_h(0).items_center().text_color(t.muted)\n          .hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer().tooltip(\"Settings\").accessibility_label(\"Settings\")\n          .on_click(() => run(\"app.settings\"))\n          .child(h_flex().w(44).flex_none().items_center().justify_center().child(svg(\"mods/workspace-chrome/settings.svg\").size(14)))\n          .when(!collapsed, el => el.child(\"Settings\"))\n          .when(Boolean(updates().app.ready), el => el.child(div().size(6).flex_none().rounded_full().bg(t.accent)\n            .when(collapsed, dot => dot.absolute().right(4).top(4)).when(!collapsed, dot => dot.ml(9)))));\n    }\n    const mark = image(`mods/spider-chrome/spider-mark${[1, 3, 5].reduce((luma, i, channel) => luma + [0.2126, 0.7152, 0.0722][channel] * parseInt(t.background?.slice(i, i + 2), 16), 0) > 127.5 ? \"-light\" : \"\"}.svg`).size(20);\n    const slot = h_flex().w(44).h_full().flex_none().items_center().justify_center().child(mark);\n    return h_flex().size_full().bg(t.chrome).items_center()\n      .when(collapsed, el => el.child(this.button(\"sidebar-toggle\", slot, toggleSidebar)\n        .w(44).h_full().tooltip(\"Expand sidebar\").accessibility_label(\"Expand sidebar\")))\n      .when(!collapsed, el => el.pr(10).child(slot)\n        .child(h_flex().flex_1().min_w(0).child(svg(\"mods/spider-chrome/spider-wordmark.svg\").w(46).h(20).text_color(t.foreground)))\n        .child(this.button(\"search\", svg(\"mods/workspace-chrome/search.svg\").size(15), () => run(\"mod.open\", { name: \"picker\" })).tooltip(\"Search\"))\n        .child(this.button(\"sidebar-toggle\", svg(\"mods/workspace-chrome/sidebar.svg\").size(15), toggleSidebar).tooltip(\"Collapse sidebar\")));\n  }\n}",
           "file": "main.js"
         }
       ]
@@ -312,8 +314,6 @@
       ],
       "spaces": [
         "rail-space-button",
-        "workspace-empty-state",
-        "spaces-scrollbar",
         "space-badge",
         "space-identity",
         "mono-machine-name",
@@ -325,7 +325,10 @@
         "empty-machine-group-end",
         "thread-machine-heading",
         "thread-new-space-row",
-        "thread-loading-row"
+        "thread-loading-row",
+        "sidebar-show-pending",
+        "sidebar-group-rebuild",
+        "sidebar-spaces-render"
       ]
     },
     "originalFailures": [
@@ -336,8 +339,6 @@
       "spaces/rail-scrollbar-import",
       "spaces/rail-pending-filter",
       "spaces/rail-space-button",
-      "spaces/workspace-empty-state",
-      "spaces/spaces-scrollbar",
       "spaces/space-badge",
       "spaces/mono-space-name",
       "spaces/machine-fold-caret",
@@ -345,9 +346,11 @@
       "spaces/thread-machine-heading",
       "spaces/thread-new-space-row",
       "spaces/thread-loading-row",
+      "spaces/sidebar-group-rebuild",
+      "spaces/sidebar-spaces-render",
       "pane/style-1",
       "pane/style-4",
-      "workspace-chrome/footer-settings-only"
+      "workspace-chrome/square-sidebar-chrome"
     ]
   }
 }

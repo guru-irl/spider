@@ -32,6 +32,36 @@ export interface PanelScope {
   liveOwners: ReadonlySet<string>;
 }
 export interface PanelExtras { dismissed?: ReadonlyMap<string, number> | ReadonlySet<string>; scope?: PanelScope }
+export type NotificationFilter = 'all' | 'decisions' | 'status';
+export type DockButton = 'files' | 'changes' | 'sessions' | NotificationFilter;
+export type DockSelection = { view: 'sessions' } | { view: 'notifications'; filter: NotificationFilter };
+export function readDockSelection(spaceId: string | null, read: (key: string) => unknown): DockSelection;
+export function dockPressedButton(layout: unknown, selection: DockSelection): DockButton | null;
+export function pressDockButton(layout: unknown, spaceId: string | null, button: DockButton, ports: {
+  shared(key: string): unknown;
+  setShared(key: string, value: DockSelection): unknown;
+  run(command: string, args: Record<string, string>): unknown;
+}): void;
+export type NotificationFeedRead = 'pending' | 'ready' | 'failed';
+interface SpaceNotificationBase { key: string; sessionId: SessionId; title: string }
+export type SpaceNotification = SpaceNotificationBase & (
+  | { kind: 'decisions'; detail: string | null; at: number | null }
+  | { kind: 'status'; detail: string; at: number; unread: boolean }
+);
+export interface SpaceNotifications {
+  health: NotificationFeedRead | 'stale';
+  rows: SpaceNotification[];
+  counts: Record<NotificationFilter, number>;
+}
+export function ownerReadOptions(panes: PanelScope['panes'], terminals: readonly { address: string; state: string; pid?: number | null }[]): {
+  ownerTerminals: string[]; ownerPids: Record<string, number>;
+};
+export function projectSpaceNotifications(snapshot: {
+  feeds: readonly SessionFeed[];
+  space: PanelSpace | null;
+  scope: PanelScope;
+  now: number; read: NotificationFeedRead; errors: readonly { source: string }[]; seen?: ReadonlyMap<string, number>;
+}): SpaceNotifications;
 export interface MemoryReviewRow extends ApprovalSummary { key: string; scopeLabel: string }
 export interface SessionView {
   id: SessionId; name: string; state: 'live' | 'closed' | 'disconnected'; todos: TodoSummary[]; done: number; moreRuns: number;

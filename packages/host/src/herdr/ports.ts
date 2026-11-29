@@ -274,7 +274,7 @@ export interface HostHerdrOptions {
   actionContext(ctx: ExtensionContext): unknown;
   killAction?(ctx: ExtensionContext, id: string): Promise<unknown>;
   readConfig?(ctx: ExtensionContext): Promise<HerdrConfig | null>;
-  dataSource?: Pick<HostDataSourceOptions, 'resolveRunDb' | 'openApprovalDbs' | 'readUsage' | 'scheduler'>;
+  dataSource?: Pick<HostDataSourceOptions, 'resolveRunDb' | 'openApprovalDbs' | 'readUsage' | 'scheduler' | 'needs'>;
   viewerCreditFactor?(): number | null;
   reportError?(error: unknown, notice?: string): void;
   admitted?(): boolean;
@@ -392,7 +392,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
     ...(selected?.crossMachine || additionalFor(selected?.upstreamVersion)['new-menu'] ? ['spider-new-menu'] : []),
   ];
   const modNames = (selected: (LookPatchSet & { crossMachine?: CrossMachineLookRecipe }) | undefined, hasToast: boolean) => [
-    'agents', 'spaces', 'pane', 'tabs', 'panel', 'chrome', 'picker',
+    'agents', 'spaces', 'pane', 'tabs', 'panel', 'rail', 'chrome', 'picker',
     ...auxiliaryModIds(selected).map(name => name.slice('spider-'.length)),
     ...(hasToast ? ['toast'] : []),
   ];
@@ -408,6 +408,13 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
       main.bytes = Buffer.from(applyModPatches({ 'main.js': main.bytes.toString('utf8') }, patches, 'panel')['main.js']);
     }
     return files;
+  };
+  const railFiles = async (appHome: string): Promise<StagedFile[]> => {
+    const assets = join(packageRoot, 'packages/herdr/assets'), directory = join(appHome, 'mods/spider-rail');
+    const files = await assetFiles(join(assets, 'mods/spider-rail'));
+    files.push({ relative: 'data.js', bytes: await readFile(join(assets, 'mods/spider/data.js')) },
+      { relative: 'shared/feed.js', bytes: await readFile(join(assets, 'shared/feed.js')) });
+    return files.map(file => ({ path: join(directory, file.relative), bytes: file.bytes }));
   };
   const pickerFiles = async (request: SetupRequest, context: SetupContext, fonts: Awaited<ReturnType<typeof prepareFonts>>['families'], modIds: readonly string[], inspection = false, release?: string): Promise<{ path: string; bytes: Buffer; mode?: number }[]> => {
     const assets = join(packageRoot, 'packages/herdr/assets'), mods = join(request.config.app.home, 'mods');
@@ -461,7 +468,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
     const { localMachineName = localMachineLabel(), ...pickerProps } = picker.props;
     const config = { ...pickerProps, localMachineName, version: 1, fonts, machines: request.config.machines, ...(paneEnabled ? { paneServiceConfigured: true } : {}), retention: { completedRows: request.config.limits.completedRows, completedHours: request.config.limits.completedHours } };
     files.push({ path: configPath, mode: 0o600, bytes: Buffer.from(JSON.stringify(config, null, 2) + '\n') });
-    files.push(...await planPaneModFiles({ assetsRoot: assets, appHome: request.config.app.home, nodePath: picker.props.nodePath, cliPath: picker.props.cliPath, fonts, modIds }));
+    files.push(...await planPaneModFiles({ assetsRoot: assets, appHome: request.config.app.home, nodePath: picker.props.nodePath, cliPath: picker.props.cliPath, roamCliPath: join(packageRoot, 'dist/roam/cli.mjs'), fonts, modIds }));
     const available = new Set([...files.map(file => resolve(file.path)), ...['feed.js', 'look.js', 'italic.js', 'open-failure.js', 'presentations.js', ...(paneEnabled ? ['pane-service-state.js'] : [])].map(name => resolve(picker.directory, 'shared', name))]);
     for (const reference of references) {
       const target = resolve(dirname(reference.path), reference.specifier), root = resolve(reference.root);
@@ -745,10 +752,13 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
         if (!(error instanceof SyntaxError)) throw error;
       }
     }
-    const layout = buildGlassLayout(current, { release: appVersion, menu: patched.menu?.name, windowBlur: request.config.look?.windowBlur, agents: 'spider-agents', spaces: 'spider-spaces', pane: 'spider-pane', tabs: 'spider-tabs', spider: 'spider-panel', chrome: 'spider-chrome', toast: toast.length ? 'spider-toast' : undefined, bodyFont: fonts.families.body, autoHideTabs: request.config.look?.autoHideTabs, props: { ...props, spider: props.panel } }, previous);
+    const rail = 'spider-rail';
+    if (!context.modProps.some(copy => copy.props.modId === rail && resolve(copy.directory) === resolve(request.config.app.home, 'mods', rail))) throw new HerdrError('missing-mod-id', 'Rail needs validated installed mod props');
+    const layout = buildGlassLayout(current, { release: appVersion, menu: patched.menu?.name, windowBlur: request.config.look?.windowBlur, agents: 'spider-agents', spaces: 'spider-spaces', pane: 'spider-pane', tabs: 'spider-tabs', spider: 'spider-panel', rail, chrome: 'spider-chrome', toast: toast.length ? 'spider-toast' : undefined, bodyFont: fonts.families.body, autoHideTabs: request.config.look?.autoHideTabs, props: { ...props, spider: props.panel } }, previous);
     files.push({ path: layoutPath, bytes: Buffer.from(JSON.stringify(layout, null, 2)), observedTargetHash: installedLayout.hash });
+    files.push(...await railFiles(request.config.app.home));
     for (const font of fonts.files) files.push({ path: join(request.config.app.home, 'fonts', font.fileName), bytes: font.bytes });
-    for (const copy of context.modProps.filter(copy => copy.props.modId !== 'spider-toast')) for (const name of ['feed.js', 'look.js', 'italic.js', 'open-failure.js', 'presentations.js', ...(patches.crossMachine && ['spider-agents', 'spider-panel', 'spider-picker'].includes(copy.props.modId) ? ['pane-service-state.js'] : [])]) files.push({ path: join(copy.directory, 'shared', name), bytes: await readFile(join(assets, 'shared', name)) });
+    for (const copy of context.modProps.filter(copy => !['spider-toast', rail].includes(copy.props.modId))) for (const name of ['feed.js', 'look.js', 'italic.js', 'open-failure.js', 'presentations.js', ...(patches.crossMachine && ['spider-agents', 'spider-panel', 'spider-picker'].includes(copy.props.modId) ? ['pane-service-state.js'] : [])]) files.push({ path: join(copy.directory, 'shared', name), bytes: await readFile(join(assets, 'shared', name)) });
     const mods = join(request.config.app.home, 'mods');
     const panel = (await panelFiles(appVersion, Boolean(patches.crossMachine))).map(file => ({ path: join(mods, 'spider-panel', file.relative), bytes: file.bytes }));
     for (const [kind, records] of Object.entries(additional) as [LookModKind, readonly LookPatch[]][]) {
@@ -770,7 +780,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
       const pickerMods = ['spider-machine-picker', 'spider-machine-picker-right', 'spider-machine-picker-down'];
       const helperCopies = {
         'pane/actions.js': ['spider-pane/actions.js', 'spider-menu/actions.js'],
-        'pane/machine.js': ['spider-pane/machine.js', 'spider-menu/machine.js'],
+        'pane/machine.js': ['spider-pane/machine.js', 'spider-menu/machine.js', 'spider-agent-machine-menu/machine.js'],
         'machines/actions.js': [...['spider-pane', 'spider-tabs', 'spider-menu', 'spider-new-menu'].map(name => `${name}/machines/actions.js`), ...pickerMods.map(name => `${name}/actions.js`)],
         'machines/picker.js': pickerMods.map(name => `${name}/picker.js`),
       } as const;
@@ -975,7 +985,8 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
         const configPath = join(request.config.app.home, 'mods/spider-picker/config.json'), config = await snapshot(configPath);
         if (config.bytes !== null && config.mode !== 0o600) return failure('picker-config-insecure', 'Picker config must have mode 0600', `Set mode 0600 on ${configPath}, then rerun doctor.`);
         for (const file of await panelFiles(release, Boolean(selected?.crossMachine))) files.push({ path: join(request.config.app.home, 'mods/spider-panel', file.relative), bytes: file.bytes, expected: null });
-        for (const mod of context.modProps.filter(copy => copy.props.modId !== 'spider-toast')) for (const name of ['feed.js', 'look.js', 'italic.js', 'open-failure.js', 'presentations.js', ...(selected?.crossMachine && ['spider-agents', 'spider-panel', 'spider-picker'].includes(mod.props.modId) ? ['pane-service-state.js'] : [])]) files.push({ path: join(mod.directory, 'shared', name), bytes: await readFile(join(packageRoot, 'packages/herdr/assets/shared', name)), expected: null });
+        files.push(...(await railFiles(request.config.app.home)).map(file => ({ ...file, expected: null })));
+        for (const mod of context.modProps.filter(copy => !['spider-toast', 'spider-rail'].includes(copy.props.modId))) for (const name of ['feed.js', 'look.js', 'italic.js', 'open-failure.js', 'presentations.js', ...(selected?.crossMachine && ['spider-agents', 'spider-panel', 'spider-picker'].includes(mod.props.modId) ? ['pane-service-state.js'] : [])]) files.push({ path: join(mod.directory, 'shared', name), bytes: await readFile(join(packageRoot, 'packages/herdr/assets/shared', name)), expected: null });
         const toast = await planToastFiles(release!, request.config.app.home, join(packageRoot, 'packages/herdr/assets/toast'));
         files.push(...toast.map(file => ({ ...file, expected: null })));
         const fonts = await prepareFonts(request.config.fonts ?? {}, { bundledRoot: join(packageRoot, 'packages/herdr/assets/fonts'), readFile });
@@ -985,11 +996,11 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
         const effectiveFiles = files.filter(file => !fallback?.skipped.has(file.path)).map(file => staged.get(file.path) ?? file);
         const result = await compareFiles(effectiveFiles);
         if (result.failures.length) return result;
-        const managedRoots = ['spider-picker', ...auxiliaryModIds(selected), ...(toast.length ? ['spider-toast'] : [])].map(name => resolve(request.config.app.home, 'mods', name) + sep);
+        const managedRoots = ['spider-picker', 'spider-rail', ...auxiliaryModIds(selected), ...(toast.length ? ['spider-toast'] : [])].map(name => resolve(request.config.app.home, 'mods', name) + sep);
         for (const file of files) if (!fallback?.skipped.has(file.path) && managedRoots.some(root => resolve(file.path).startsWith(root)) && (await snapshot(file.path)).hash !== context.installed[file.path]) {
           const notice = installedModMismatchNotice(file.path); return failure('installed-artifact-changed', notice.message, notice.repair);
         }
-        return loadingUnavailable(['spider-panel', 'spider-picker', ...auxiliaryModIds(selected), ...(toast.length ? ['spider-toast'] : [])]);
+        return loadingUnavailable(['spider-panel', 'spider-rail', 'spider-picker', ...auxiliaryModIds(selected), ...(toast.length ? ['spider-toast'] : [])]);
       }
       if (item === 'clones') {
         const files = (fallback?.files ?? await stagedLook(request, context, undefined, true)).filter(file => /\/mods\/spider-(?:agents|spaces|pane|tabs|chrome|menu|new-menu|picker)\//.test(file.path));
@@ -1027,11 +1038,12 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
           walk(root as Parameters<typeof walk>[0]); return found;
         };
         const installed = contents(layout);
-        for (const name of ['agents', 'spaces', 'pane', 'tabs', 'panel', 'chrome']) if (!installed.has(`spider-${name}`)) return failure('layout-mod-mismatch', `Installed layout omits spider-${name}`);
+        const layoutMods = ['agents', 'spaces', 'pane', 'tabs', 'panel', 'rail', 'chrome'];
+        for (const name of layoutMods) if (!installed.has(`spider-${name}`)) return failure('layout-mod-mismatch', `Installed layout omits spider-${name}`);
         const expectedFile = (fallback?.files ?? await stagedLook(request, context, undefined, true)).find(file => file.path === path);
         if (!expectedFile) return failure('layout-props-mismatch', 'Cannot determine expected layout props');
         const expected = contents(JSON.parse(expectedFile.bytes.toString('utf8')));
-        for (const name of ['agents', 'spaces', 'pane', 'tabs', 'panel', 'chrome']) if (!isDeepStrictEqual(installed.get(`spider-${name}`), expected.get(`spider-${name}`))) return failure('layout-props-mismatch', `Installed spider-${name} props differ from the current configuration`);
+        for (const name of layoutMods) if (!isDeepStrictEqual(installed.get(`spider-${name}`), expected.get(`spider-${name}`))) return failure('layout-props-mismatch', `Installed spider-${name} props differ from the current configuration`);
         if (!(await snapshot(join(request.config.app.home, 'themes/spider-glass.json'))).bytes?.equals(await readFile(join(packageRoot, 'packages/herdr/assets/themes/spider-glass.json')))) return failure('app-theme-mismatch', 'Installed Herdr theme differs');
         const settings = JSON.parse((await snapshot(join(request.config.app.home, 'settings.json'))).bytes?.toString() ?? '{}');
         const { layout: activeLayout } = await readLayoutSelection(layoutSelectionPath(request.config.app.home));

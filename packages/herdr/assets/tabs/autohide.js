@@ -5,14 +5,6 @@ import { div, svg, image } from "gpui-kit";
 import { Popup, InputState, Input, h_flex, v_flex } from "gpui-base";
 import { spaces, panes, focused, run, openOverlay, theme, keys, knownAgents, window, shared, setShared } from "herdr";
 
-function activeSpaceId() {
-  return spaces().find(space => space.active)?.id ?? "";
-}
-function activeTab() {
-  const space = spaces().find(space => space.active);
-  return `${space?.id ?? ""}/${space?.tabs?.find(tab => tab.active)?.id ?? ""}`;
-}
-
 function shortcut(name) {
   const binding = keys().find(binding => binding.section === "global" && binding.action === name);
   if (!binding?.keys.trim()) return "";
@@ -31,25 +23,26 @@ function shortcut(name) {
 }
 
 const KNOWN = "new-menu.agents";
-const SLIDE = 140;
-const EDGE = "#38383a";
-// The bar rests a few pixels below the strip and starts slightly higher, so the motion is a short drop.
-const REST = 4, START = -2, INSET = 8;
+const FADE_MS = 140;
+const STRIP_HEIGHT = 6;
+export const TAB_BAR_HEIGHT = 36;
+// Switch to zero when Herdr's popup host can opt out of its 8 pt margin.
+const NATIVE_POPUP_TOP_OFFSET = 8;
 
 export function initTabAutoHide(view, cx) {
-  const state = view.tabAuto = { visible: false, slid: false, leaving: false, slideTimer: null, strip: false, row: false, width: 0, active: activeTab(), activeSpace: activeSpaceId(), flashUntil: 0, menu: null, rename: null, plus: false, agents: [], handle: cx.focus_handle() };
+  const state = view.tabAuto = { visible: false, opaque: false, leaving: false, fadeTimer: null, strip: false, row: false, width: 0, menu: null, rename: null, plus: false, agents: [], handle: cx.focus_handle() };
   const cancel = () => { state.timer?.cancel(); state.timer = null; };
   const held = () => state.strip || state.row || view.pressed !== null || state.menu || state.rename || state.plus;
-  // Leaving slides the bar up behind the strip first, and only then removes it.
-  const hide = (delay = 300) => {
+  // Leave time for the pointer to cross from the strip to the native popup.
+  const hide = () => {
     cancel();
     if (held()) return;
-    state.timer = cx.timer.after(Math.max(delay, state.flashUntil - Date.now()), cx => {
+    state.timer = cx.timer.after(300, cx => {
       state.timer = null;
       if (held()) return;
-      state.slid = false; state.leaving = true;
+      state.opaque = false; state.leaving = true;
       cx.notify();
-      state.timer = cx.timer.after(SLIDE, cx => {
+      state.timer = cx.timer.after(FADE_MS, cx => {
         state.timer = null; state.leaving = false;
         if (!held()) state.visible = false;
         cx.notify();
@@ -57,19 +50,17 @@ export function initTabAutoHide(view, cx) {
     });
   };
   const show = cx => {
-    cancel(); state.slideTimer?.cancel(); state.slideTimer = null;
-    state.visible = true; state.leaving = false; state.slideIn(); cx.notify();
-  };
-  state.show = show;
-  // A transition animates only later changes, so the bar is drawn once above the clip and moved down a frame later.
-  state.slideIn = () => {
-    if (state.slid || state.leaving || state.slideTimer) return;
-    state.slideTimer = cx.timer.after(16, cx => {
-      state.slideTimer = null;
+    cancel();
+    // A transition needs a first paint at zero opacity before it can animate.
+    if (state.leaving) state.opaque = true;
+    state.visible = true; state.leaving = false;
+    if (!state.opaque && !state.fadeTimer) state.fadeTimer = cx.timer.after(16, cx => {
+      state.fadeTimer = null;
       if (!state.visible || state.leaving) return;
-      state.slid = true;
+      state.opaque = true;
       cx.notify();
     });
+    cx.notify();
   };
   const rememberFocus = () => { state.focus = focused(); };
   const dismiss = cx => {
@@ -176,53 +167,42 @@ export function initTabAutoHide(view, cx) {
       if (state.plus && state.request === request) cx.notify();
     });
   };
-  state.wrapTab = (tab, pill) => Popup.new(`tabs-item-${tab.id}`, pill).anchor("top_left")
+  state.wrapTab = (tab, item) => Popup.new(`tabs-item-${tab.id}`, item).flex_none().h_full().anchor("top_left")
     .when(state.menu?.tab.id === tab.id, el => el.content(contextMenu()))
     .when(state.rename?.tab.id === tab.id, el => el.content(renameMenu()));
-  state.wrapNew = button => Popup.new("tabs-new-popup", button).anchor("top_right").when(state.plus, el => el.content(newMenu()));
+  state.wrapNew = button => Popup.new("tabs-new-popup", button).flex_none().h_full().anchor("top_right").when(state.plus, el => el.content(newMenu()));
   state.hover = (area, hovered, cx) => { state[area] = hovered; if (hovered) show(cx); else hide(); };
   state.hold = () => show(cx);
   state.release = () => { hide(); cx.notify(); };
-  state.hide = hide;
 }
 
-export function renderTabAutoHide(view, row, cx) {
-  const state = view.tabAuto, active = activeTab(), space = activeSpaceId();
-  if (state.active !== active) {
-    // Switching spaces changes the active tab too; only a tab change within one space flashes the bar.
-    const sameSpace = state.activeSpace === space;
-    state.active = active; state.activeSpace = space;
-    if (sameSpace && state.pointerTab !== active) { state.show(cx); state.flashUntil = Date.now() + 1500; state.hide(0); }
-    state.pointerTab = null;
-  }
-  const strip = div().id("tabs-strip").w_full().h(6).bg(theme().chrome)
+export function renderTabAutoHide(view, row) {
+  const state = view.tabAuto;
+  const strip = div().id("tabs-strip").w_full().h(STRIP_HEIGHT).bg(theme().chrome)
     .on_hover((hovered, cx) => state.hover("strip", hovered, cx))
     .on_size_change((size, cx) => { if (state.width !== size.width) { state.width = size.width; cx.notify(); } });
-  if (state.visible) state.slideIn();
-  // Move the anchor so the popup host has no transparent inset to occlude.
-  const width = Math.max(0, state.width - INSET * 2);
-  const motion = { duration: SLIDE, easing: "ease-out" };
-  const painted = state.slid || state.leaving;
-  const bar = row.id("tabs-revealed").relative().h(42).w(width).bg(theme().popover)
-    .border_1().border_color(EDGE).rounded(10)
+  const width = state.width;
+  const painted = state.opaque || state.leaving;
+  const bar = row.id("tabs-revealed").h(TAB_BAR_HEIGHT).w(width).bg(theme().popover)
     .when(!painted, el => el.invisible())
     .on_hover((hovered, cx) => state.hover("row", hovered, cx));
-  // A fade carries most of the motion, which stays smooth at any frame rate.
-  let content = div().id("tabs-slide").relative().w(painted ? width : 0).h(painted ? 42 : 0).opacity(state.slid ? 1 : 0).transition("opacity", motion).child(bar);
+  const paintWidth = painted ? width : 0, paintHeight = painted ? TAB_BAR_HEIGHT : 0;
+  let content = div().id("tabs-slide").relative().w(paintWidth).h(paintHeight).opacity(state.opaque ? 1 : 0)
+    .transition("opacity", { duration: FADE_MS, easing: "ease-out" }).child(bar);
   if (view.pressed !== null) {
     const viewport = globalThis.window.viewport_size();
     // The transparent capture covers the window from any tab's position.
     const capture = div().id("tabs-drag-capture").absolute().left(-viewport.width).top(-viewport.height).w(viewport.width * 3).h(viewport.height * 3)
       .on_mouse_up("left", (_event, cx) => { cx.stop_propagation(); view.pressed = null; state.release(); });
-    content = div().relative().w(painted ? width : 0).h(painted ? 42 : 0).child(capture).child(content);
+    content = div().relative().w(paintWidth).h(paintHeight).child(capture).child(content);
   }
-  const popup = Popup.new("tabs-popup", div().w(0).h(0)).absolute().left(INSET).top(6 + (state.slid ? REST : START)).w(0).h(0)
-    .transition("top", motion).anchor("top_left")
+  const popup = Popup.new("tabs-popup", div().w(0).h(0)).absolute().left(0).top(NATIVE_POPUP_TOP_OFFSET).w(0).h(0)
+    .anchor("top_left")
     .when(state.visible, el => el.content(content));
   return div().relative().size_full().child(strip).child(popup);
 }
 
 export function closeTabAutoHide(view) {
   view.tabAuto?.timer?.cancel();
-  view.tabAuto?.slideTimer?.cancel();
+  view.tabAuto?.fadeTimer?.cancel();
 }

@@ -49,9 +49,8 @@
               "id": "spaces",
               "type": "block",
               "size": {
-                "weight": 1
+                "px": 43
               },
-              "min": 90,
               "content": {
                 "mod": "spider-spaces",
                 "props": {}
@@ -69,7 +68,8 @@
                 "props": {}
               }
             }
-          ]
+          ],
+          "resizable": false
         },
         {
           "id": "sidebar-footer",

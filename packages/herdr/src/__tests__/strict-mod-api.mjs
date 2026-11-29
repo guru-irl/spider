@@ -31,6 +31,12 @@ function element(type = 'gpui-kit.NativeElement') {
   return result;
 }
 
+export function tabBarHeight() {
+  const source = readFileSync(new URL('../../assets/tabs/autohide.js', import.meta.url), 'utf8');
+  const code = source.replace(/^import .*;\s*$/gm, '').replace(/^export /gm, '');
+  return new Function(`${code}; return TAB_BAR_HEIGHT;`)();
+}
+
 export function createUiModules() {
   const modules = {};
   const adapters = {

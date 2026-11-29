@@ -111,6 +111,31 @@ describe('generated glass layout', () => {
     console.info('Blur contrast over white', JSON.stringify(report));
   });
 
+  it('keeps the fixed Spaces and Agents split inside the two chrome blocks', async () => {
+    const stock = await source();
+    const build = (installed?: unknown) => buildGlassLayout(stock, { ...names, release: '0.1.18' }, installed);
+    const result = build();
+    const find = (id: string) => nodes(result).find(node => node.id === id);
+    expect.soft(find('sidebar-lists')).toMatchObject({ resizable: false });
+    expect.soft(find('sidebar-lists')).not.toHaveProperty('divider');
+    expect.soft(find('spaces')).toMatchObject({ size: { px: 43 } });
+    expect.soft(find('spaces')).not.toHaveProperty('min');
+    expect.soft(find('agents')).toMatchObject({ size: { weight: 1 }, min: 90 });
+    expect.soft(find('brand')).toMatchObject({ size: { px: 46 }, window_drag: true });
+    expect.soft(find('sidebar-footer')).toMatchObject({ size: { px: 41 } });
+    expect(build(result)).toEqual(result);
+  });
+
+  it('leaves a custom sidebar without the stock split alone', async () => {
+    const stock = await source();
+    const sidebar = nodes(stock).find(node => node.id === 'sidebar');
+    const split = sidebar.children.find((node: { id: string }) => node.id === 'sidebar-lists');
+    sidebar.children.splice(sidebar.children.indexOf(split), 1, ...split.children);
+    const result = nodes(buildGlassLayout(stock, { ...names, release: '0.1.18' }));
+    expect(result.find(node => node.id === 'sidebar-lists')).toBeUndefined();
+    expect(result.find(node => node.id === 'spaces')).toMatchObject({ min: 90, size: { weight: 1 }, content: { mod: 'spider-spaces' } });
+  });
+
   it('reserves six pixels for tabs and keeps native window dragging', async () => {
     const result = buildGlassLayout(await source(), names);
     expect(nodes(result).find(node => node.id === 'tabs')).toMatchObject({ size: { px: 6 }, window_drag: true, content: { mod: 'spider-tabs', props: { autoHideTabs: true } } });
@@ -121,7 +146,20 @@ describe('generated glass layout', () => {
     const on = buildGlassLayout(await source(), names);
     const off = buildGlassLayout(await source(), { ...names, autoHideTabs: false });
     expect(nodes(on).find(node => node.id === 'tabs').size).not.toEqual(nodes(off).find(node => node.id === 'tabs').size);
-    expect(nodes(off).find(node => node.id === 'tabs')).toMatchObject({ size: { px: 42 }, window_drag: true, content: { props: { autoHideTabs: false } } });
+    expect(nodes(off).find(node => node.id === 'tabs')).toMatchObject({ size: { px: 36 }, window_drag: true, content: { props: { autoHideTabs: false } } });
+  });
+  it('places a fixed square rail after flexible work and keeps the existing dock stack', async () => {
+    const input = JSON.parse(await readFile(new URL('./fixtures/herdr-0.1.18/layouts/main.json', import.meta.url), 'utf8'));
+    const before = structuredClone(input), rail = { feedRoot: '/fixture/feeds', modId: 'spider-rail' };
+    const result = buildGlassLayout(input, { ...names, release: '0.1.18', rail: 'spider-rail', props: { rail } });
+    const children = result.children as { id: string; size?: unknown }[];
+    expect(children.map(child => child.id)).toEqual(['sidebar', 'work', 'notification-rail']);
+    expect(children[1]?.size).toBeUndefined();
+    expect(result.resizable).toBe(false);
+    expect(children[2]).toMatchObject({ id: 'notification-rail', type: 'block', size: { px: 44 }, min: 44, max: 44, radius: 0, content: { mod: 'spider-rail', props: rail } });
+    expect(nodes(result).find(node => node.id === 'panel')).toMatchObject({ hidden: true, radius: 0, size: { px: 368 }, background: '#16161833', padding: 5 });
+    expect(nodes(result).find(node => node.id === 'panel-body').children.map((child: { id: string }) => child.id)).toEqual(['files', 'changes', 'spider']);
+    expect(input).toEqual(before);
   });
   it('does not install the workspace status mod', async () => {
     const result = buildGlassLayout(await source(), names);

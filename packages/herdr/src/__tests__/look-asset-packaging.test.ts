@@ -31,7 +31,6 @@ it('packs the native, pane-enabled, and 0.1.18 look assets', () => {
     'packages/herdr/assets/shared/italic.js',
     'packages/herdr/assets/look/spaces-a-sidebar/agents-0.1.18.json',
     'packages/herdr/assets/look/spaces-a-sidebar/spaces-0.1.18.json',
-    'packages/herdr/assets/look/spaces-a-sidebar/tabs-0.1.18.json',
     'packages/herdr/assets/look/spaces-a-goto/menu-0.1.18.json',
     'packages/herdr/assets/toast/main-0.1.18.js',
     'packages/herdr/assets/look/native-navigation-0.1.16.json',
@@ -44,6 +43,11 @@ it('packs the native, pane-enabled, and 0.1.18 look assets', () => {
     'packages/herdr/assets/look/pane-panel-b.json',
     'packages/herdr/assets/look/pane-picker-b.json',
     'packages/herdr/assets/shared/pane-service-state.js',
+    'packages/herdr/assets/mods/spider-rail/main.js',
+    'packages/herdr/assets/mods/spider-rail/mod.json',
+    'packages/herdr/assets/mods/spider-rail/LICENSE-APACHE-2.0.txt',
+    ...['folder_open', 'compare_arrows', 'terminal', 'notifications', 'balance', 'route']
+      .map(icon => `packages/herdr/assets/mods/spider-rail/icons/${icon}.svg`),
   ];
   expect(required.filter(path => !files.includes(path))).toEqual([]);
 });

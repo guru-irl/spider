@@ -3,13 +3,9 @@ export const SPIDER_BLOCK_END = "<!-- spider:end -->";
 
 export const SPIDER_BLOCK_BODY = `# spider (managed — do not edit inside the markers)
 
-The **spider** pi extension rewrites this block on upgrade. Put your own notes
-outside the markers.
+Spider rewrites this block on upgrade. Put personal notes outside the markers.
 
-**spider is the single unified extension** — subagents, memory, unified search,
-todos, sandboxed exec, and web fetch on one shared SQLite DB. It **replaces** the
-legacy \`pi-subagents\`, \`context-mode\` (\`ctx_*\`), and standalone todo tools;
-use the \`spider\` verbs below.
+Spider replaces \`pi-subagents\`, \`context-mode\` (\`ctx_*\`), and standalone todo tools with one shared database.
 
 ## Skills first
 
@@ -44,17 +40,12 @@ superpowers skills above; they replace none of them.
 
 ## The spider tool
 
-Everything runs through the single \`spider\` tool. Prefer its verbs over raw
-built-ins:
+Prefer \`spider\` verbs over raw built-ins:
 
-- \`spider search\` — unified FTS+vector search over memory, content, sessions,
-  and todos. Reach for it before re-reading files.
-- \`spider exec\` / \`spider exec_file\` / \`spider batch\` — run commands or
-  analyze large files in a sandbox; only what you print/query enters context.
-  **\`bash\` is mechanically blocked** — \`spider exec\` is the shell. Use plain
-  \`read\` only when you will \`edit\` the file (so edits match exact text).
-- \`spider index\` / \`spider fetch\` — index files/dirs or fetch+index URLs into
-  the knowledge base for \`spider search\`.
+- \`spider ask\` with \`op: "post"\`: Post a decision instead of asking the same question in chat. Write \`why\` and each \`effect\` so the user can decide without scrolling. Keep working if you can. If not, set \`waiting\` and end your turn with one line saying what you are waiting on.
+- \`spider search\` — search memory, content, sessions and todos before re-reading files.
+- \`spider exec\` / \`spider exec_file\` / \`spider batch\` — sandboxed shell and file analysis. \`bash\` is blocked. Use \`read\` only to match exact text before \`edit\`.
+- \`spider index\` / \`spider fetch\` — make files and URLs searchable.
 - \`spider run\` — dispatch subagents (single / chain / parallel / pipeline,
   always async). Use one or two words that describe the job (e.g. fresh-weights),
   or a creative name (e.g. spiderman); never cryptic abbreviations (e.g. whst).
@@ -87,7 +78,7 @@ built-ins:
   Nothing fires while closed or asleep. Missed one-shot and cron triggers fire once, late.
   Intervals resume from their anchor without catch-up.
 - \`spider message\` — wake a specific peer/reviewer session directly.
-- \`spider notify\` — use only when a person must act, never for completion.
+- \`spider status\` with \`op: "set"\`: Update the status report when a long task starts, after each milestone, and when asked for progress. Answer progress questions from the report. Use plain words and short bullets, without hashes or jargon.
 - \`spider control <command>\` — admin: \`doctor\`, \`stats\`, \`insights\`,
   \`models\`, \`config\` (get/set), \`memory\`, \`migrate\`, \`bind\`, \`unbind\`,
   \`upstream-watch\`. Every result renders as a themed card, never raw JSON.
@@ -101,7 +92,7 @@ is NOT a failure — failing silently is worse.
 
 ## Slash commands
 
-\`/todos\` and \`/agents\` open live overlays. \`/spider\` \`/search\` \`/memory\`
+\`/todos\`, \`/agents\`, \`/decisions\`, and \`/status\` open live overlays. \`/spider\` \`/search\` \`/memory\`
 \`/insights\` \`/learn\` \`/doctor\` \`/stats\` forward to the matching spider action.
 
 ## Memory discipline

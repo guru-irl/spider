@@ -225,5 +225,13 @@ export async function runV0Control(control: V0PublicControl, config: RoamConfig,
     const confirmation = control.confirmation ?? await io.confirmation(`${forceWarning}\nType exactly: ${phrase}\n> `);
     if (confirmation !== phrase) return refuse({ code: "confirmation-required", message: "Home reassignment requires the exact typed confirmation.", nextStep: "Retry set-home --force interactively and type the requested phrase exactly." });
     return emit(await services.setHome({ sessionId, destinationMachine, force: true, confirmation }));
-  } catch { return refuse({ code: "home-unavailable", message: "The v0 home service is unavailable.", nextStep: "Start the v0 hub on the Mac, then retry this command." }); }
+  } catch (error) {
+    if (control.kind === "relocate" && error instanceof V0SessionCallError && error.submission === "unknown") {
+      const refusal = { code: "outcome-unknown", message: "The relocation outcome is unknown.", nextStep: "Run spider roam doctor before retrying." };
+      if (options.json) io.out(`${JSON.stringify({ ok: false, refusal })}\n`);
+      else io.err(`${refusal.message}\n${refusal.nextStep}\n`);
+      return 3;
+    }
+    return refuse({ code: "home-unavailable", message: "The v0 home service is unavailable.", nextStep: "Start the v0 hub on the Mac, then retry this command." });
+  }
 }

@@ -3,12 +3,12 @@
 import { randomUUID } from 'node:crypto';
 import { appendEvent, type Db } from '@spider/db-core';
 import type { NotificationUrgency, RunId, SessionId } from '../../../herdr/src/contracts.js';
-import type { parseNotificationInput } from './action.js';
 
 const LIFETIME_MS = 7 * 24 * 60 * 60 * 1000;
 const LIMIT = 64;
-type Input = ReturnType<typeof parseNotificationInput>;
-export interface StoredNotification { id: string; createdAt: number; message: string; urgency: NotificationUrgency; runId: RunId | null }
+type Presentation = { source: 'decision' | 'status'; title: string } | { source?: undefined; title?: undefined };
+type Input = { message: string; urgency: NotificationUrgency } & Presentation;
+export type StoredNotification = Input & { id: string; createdAt: number; runId: RunId | null };
 interface EventRecord { ts: number; payload: string }
 
 function fromEvent(row: EventRecord): StoredNotification | null {
@@ -17,10 +17,16 @@ function fromEvent(row: EventRecord): StoredNotification | null {
     if (!payload || typeof payload !== 'object') return null;
     const value = payload as Record<string, unknown>;
     if (value.version !== 1 || value.kind !== 'agent-notification' || typeof value.id !== 'string' || !value.id
-      || typeof value.message !== 'string' || !value.message.trim() || Array.from(value.message).length > 500
+      || typeof value.message !== 'string' || Array.from(value.message).length > 500
       || !['low', 'attention', 'urgent'].includes(value.urgency as string)
       || value.runId !== null && (typeof value.runId !== 'string' || !value.runId)) return null;
-    return { id: value.id, createdAt: row.ts, message: value.message, urgency: value.urgency as NotificationUrgency, runId: value.runId as RunId | null };
+    let presentation: Presentation;
+    if (value.source === undefined && value.message.trim()) presentation = {};
+    else if ((value.source === 'decision' || value.source === 'status') && value.runId === null &&
+      typeof value.title === 'string' && value.title.trim() && Array.from(value.title).length <= 500) {
+      presentation = { source: value.source, title: value.title };
+    } else return null;
+    return { id: value.id, createdAt: row.ts, message: value.message, urgency: value.urgency as NotificationUrgency, runId: value.runId as RunId | null, ...presentation };
   } catch { return null; }
 }
 
@@ -28,9 +34,10 @@ function fromEvent(row: EventRecord): StoredNotification | null {
 export function storeNotification(db: Db, caller: { sessionId: SessionId; runId: RunId | null }, toolCallId: string, input: Input, now: number): StoredNotification {
   if (!toolCallId.trim()) throw new Error('notify requires a tool call ID');
   return db.withRetry(() => db.transaction(() => {
-    const note: StoredNotification = { id: randomUUID(), createdAt: now, message: input.message, urgency: input.urgency, runId: caller.runId };
+    const note: StoredNotification = { id: randomUUID(), createdAt: now, ...input, runId: caller.runId };
     appendEvent(db, { sessionId: caller.sessionId, ts: now, phase: 'after', tool: 'notify', payload: {
       version: 1, kind: 'agent-notification', id: note.id, toolCallId, message: note.message, urgency: note.urgency, runId: note.runId,
+      ...(note.source ? { source: note.source, title: note.title } : {}),
     } });
     return note;
   })());
@@ -41,11 +48,14 @@ export function readNotifications(db: Db, sessionId: SessionId, now: number): St
   const rows = db.prepare(`SELECT ts, payload FROM events WHERE session_id=? AND phase='after' AND tool='notify'
     AND ts>=? AND ts<=? AND json_valid(payload) AND json_extract(payload, '$.version')=1
     AND json_extract(payload, '$.kind')='agent-notification'
-    ORDER BY ts DESC, json_extract(payload, '$.id') ASC`).iterate(sessionId, now - LIFETIME_MS, now) as Iterable<EventRecord>;
+    ORDER BY ts DESC, CASE WHEN json_extract(payload, '$.source')='decision' THEN id END DESC, json_extract(payload, '$.id') ASC`).iterate(sessionId, now - LIFETIME_MS, now) as Iterable<EventRecord>;
   const result: StoredNotification[] = [];
+  let hasDecisionNotice = false;
   for (const row of rows) {
     const note = fromEvent(row);
-    if (note) result.push(note);
+    if (!note || (note.source === 'decision' && hasDecisionNotice)) continue;
+    result.push(note);
+    hasDecisionNotice ||= note.source === 'decision';
     if (result.length === LIMIT) break;
   }
   return result;

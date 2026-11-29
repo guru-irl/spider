@@ -48,6 +48,10 @@ Unmodified 0.1.12 built-in sources and the stock layout are committed under
 `packages/herdr/src/__tests__/fixtures/herdr-0.1.12/` for compatibility tests.
 The recorded previous-look test assets retain excerpts from Herdr 0.1.11.
 
+### Material Symbols Sharp
+
+The Spider rail uses [Material Symbols Sharp](https://github.com/google/material-design-icons) by Google under the Apache License, Version 2.0. Spider converted the six outline glyphs to SVG and normalized their bounds. The [license](packages/herdr/assets/mods/spider-rail/LICENSE-APACHE-2.0.txt) ships beside the icons.
+
 ### iTerm2 Color Schemes
 
 ```text
@@ -106,6 +110,35 @@ SOFTWARE.
 This grant covers the original implementation. Attributed upstream prompt text
 in src/prompts.ts and bundled dependencies retain their respective rights;
 see THIRD_PARTY_NOTICES.md.
+```
+
+## rpiv-ask-user-question
+
+- Source: <https://github.com/juicesharp/rpiv-mono/tree/main/packages/rpiv-ask-user-question>.
+- Spider adapts the question format, validation rules, and option widgets.
+
+```text
+MIT License
+
+Copyright (c) 2026 juicesharp
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 ```
 
 ## Marked

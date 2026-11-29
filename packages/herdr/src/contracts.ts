@@ -270,6 +270,8 @@ export interface JobResultSummary {
 export type NotificationUrgency = 'low' | 'attention' | 'urgent';
 export type IntentionalNotification = {
   id: string; createdAt: number; title: string; body: string;
+  /** Decisions and reports use their own headline and native toast. Older notices omit this. */
+  source?: 'decision' | 'status';
   kind: 'intentional'; scope: 'session'; sessionId: SessionId; ownerAddress: TerminalAddress; urgency: NotificationUrgency;
 } & (
   | { runId: null; action: { kind: 'focus-owner'; sessionId: SessionId; address: TerminalAddress } }
@@ -287,6 +289,16 @@ export type PanelNotification = IntentionalNotification
       action: { kind: 'open-usage'; scope: 'shared' } };
 export type HerdrNotification = PanelNotification;
 export interface IpcDescriptor { version: 1; sessionId: SessionId; generation: Generation; address: string; capabilityFile: string }
+/** Phase 4 notification summary. Timestamps are nonnegative safe integers in Unix milliseconds. */
+export interface SessionNeeds {
+  /** Integer from 0 to 9999, inclusive. */
+  openDecisions: number;
+  waiting: boolean;
+  /** Newest open decision. ID: 128 UTF-8 bytes; preview: 320. Both nonempty and single-line. */
+  decision?: { id: string; at: number; preview: string };
+  /** Latest status. Headline: nonempty, single-line, at most 240 UTF-8 bytes. */
+  status?: { at: number; headline: string };
+}
 export interface SessionFeed {
   version: 1; sessionId: SessionId; generation: Generation; revision: number; updatedAt: number; owner: Owner;
   placement: SessionPlacement | null; lifecycle: 'live' | 'closed'; status: { native: ProgramState | null; effective: ProgramState | null; message: string | null };
@@ -295,6 +307,8 @@ export interface SessionFeed {
   ipc: { address: string; capabilityFile: string } | null; errors: { source: string; message: string }[];
   /** Absent in feeds written before month costs existed. */
   monthCost?: SessionMonthCost;
+  /** Absent in older feeds; contributes no Decisions or Status updates. */
+  needs?: SessionNeeds;
 }
 export interface SessionDataSource extends Disposable {
 	snapshot(owner: Owner): Promise<SessionFeed>;

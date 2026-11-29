@@ -248,7 +248,7 @@ declare namespace Wire {
     | { ok: false; code: Exclude<IpcErrorCode, 'refused'>; message: string; reason?: never }
     | { ok: false; code: 'refused'; message: string; reason?: SteerRefusal };
   export type NotificationUrgency = 'low' | 'attention' | 'urgent';
-  export type IntentionalNotification = { id: string; createdAt: number; title: string; body: string; kind: 'intentional'; scope: 'session'; sessionId: SessionId; ownerAddress: TerminalAddress; urgency: NotificationUrgency } & (
+  export type IntentionalNotification = { id: string; createdAt: number; title: string; body: string; source?: 'decision' | 'status'; kind: 'intentional'; scope: 'session'; sessionId: SessionId; ownerAddress: TerminalAddress; urgency: NotificationUrgency } & (
     | { runId: null; action: { kind: 'focus-owner'; sessionId: SessionId; address: TerminalAddress } }
     | { runId: RunId; action: { kind: 'open-run'; sessionId: SessionId; runId: RunId } }
   );

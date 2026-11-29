@@ -7,7 +7,7 @@ main { overflow: hidden; }
 
 .banner {
   position: relative; display: grid; align-items: center; width: 1280px; height: 360px;
-  isolation: isolate; overflow: hidden; border: 1px solid #38383a; border-radius: 22px;
+  isolation: isolate; overflow: hidden; border: 1px solid #38383a;
   background: #101012; color: #ececed;
 }
 .lockup { position: relative; margin-inline: 86px; }
@@ -32,6 +32,7 @@ main { overflow: hidden; }
   justify-content: center; color: var(--muted); font-size: 14px; letter-spacing: .01em;
   background: var(--canvas); border-bottom: 1px solid var(--pane-border);
 }
+.window.pi { background: var(--canvas); }
 .window:not(.herdr) .chrome .controls { position: absolute; left: 16px; display: flex; gap: 6px; }
 .window:not(.herdr) .controls i { width: 7px; height: 7px; border-radius: 50%; background: #5e5e62; }
 .terminal {

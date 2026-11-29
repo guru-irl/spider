@@ -254,7 +254,8 @@ export function requestV0Services(root: string): V0HubControlServices & V0Sessio
     const submission = { attempted: false };
     try { return await callInner(request, submission); }
     catch (error) {
-      if (request.kind === "stop" || request.kind === "start") throw new V0SessionCallError(submission.attempted ? "unknown" : "not-sent", error);
+      if (request.kind === "stop" || request.kind === "start" || request.kind === "relocate")
+        throw new V0SessionCallError(submission.attempted ? "unknown" : "not-sent", error);
       throw error;
     }
   }

@@ -368,6 +368,23 @@ function seedConsoles(test: ReturnType<typeof fixture>) {
 const consoleKey = (owner: string, parent: string | null = null) => `console-group:${JSON.stringify([owner, parent])}`;
 const consoleId = (owner: string, parent: string | null = null) => `console-group:${encodeURIComponent(consoleKey(owner, parent))}`;
 
+it('renders square agent and child fills, and keeps the idle moon', () => {
+  const test = fixture('0.1.18');
+  seedConsoles(test);
+  test.nativeAgents.find(agent => agent.address === 'local')!.focused = true;
+  test.nativeAgents.find(agent => agent.address === 'local')!.status = 'idle';
+  const rendered = test.view.render(test.cx);
+  const row = byId(rendered, 'ag-local')!;
+  const child = byId(rendered, 'sub-run-local')!;
+  expect(row).toBeDefined();
+  expect(child).toBeDefined();
+  expect(call(row, 'bg')).toEqual([palette.selected]);
+  expect(child.events.hover).toBeTypeOf('function');
+  expect.soft(call(row, 'rounded')).toBeUndefined();
+  expect.soft(call(child, 'rounded')).toBeUndefined();
+  expect(row.children.flatMap(all).some(node => node.children.includes('\uE3E3'))).toBe(true);
+});
+
 it('0.1.13: defers machine observation until the first tick while remote focus works', async () => {
   const test = fixture('0.1.13');
   expect(test.hcCalls).toEqual([]);
@@ -535,7 +552,7 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
       const group = byId(root, consoleId('local', parent))!, consoleRow = byId(root, `sub-${child}`)!;
       const continuation = group.children.flatMap(all).find(node => call(node, 'top')?.[0] === 20 && call(node, 'bottom')?.[0] === 0)!;
       expect(continuation).toBeDefined();
-      const branch = consoleRow.children.flatMap(all).find(node => call(node, 'border_b') !== undefined && call(node, 'left')?.[0] === call(continuation, 'left')?.[0]);
+      const branch = consoleRow.children.flatMap(all).find(node => call(node, 'h')?.[0] === 1 && call(node, 'bg')?.[0] === '#3a3a3d' && call(node, 'left')?.[0] === call(continuation, 'left')?.[0]);
       expect(branch).toBeDefined();
     }
     const shape = test.view.tree(test.nativeTerminals, 'local').map((entry: any) => [entry.group ? `group:${entry.group.parentKey}` : entry.t.key, entry.lines]);
@@ -1874,7 +1891,7 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     h.spaces[0].tabs.push({ id: 'tab-two', name: 'Two', active: false, named: true, status: null });
     const source = replaySpacesBRecipe(version, loadSpacesAFiles(version), JSON.parse(readFileSync(new URL('../../assets/look/cross-machine-patches.json', import.meta.url), 'utf8')).versions[version]).tabs['main.js'];
     const pending: unknown[] = [];
-    const ports = { ...h.host, presentationHost: h.host, ScrollHandle: { new: () => ({ scroll_to_item() {} }) }, settings: () => ({ zoom: 1 }) };
+    const ports = { ...h.host, presentationHost: h.host, TAB_BAR_HEIGHT: 36, ScrollHandle: { new: () => ({ scroll_to_item() {} }) }, settings: () => ({ zoom: 1 }) };
     if (!/import\s*\{[^}]*\bprops\b[^}]*\}\s*from\s*['"]herdr['"]/.test(source)) delete (ports as any).props;
     const Tabs = loadView(source, ports), tabs = new Tabs(); tabs.init();
     byId(h.view.render(h.cx), 'ag-core-1/unlisted')!.events['on_mouse_down:left']({}, h.cx);

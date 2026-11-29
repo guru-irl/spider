@@ -80,13 +80,7 @@ const styles = `<style>@font-face{font-family:"README Sans";src:${sans};font-wei
 ${css}</style>`;
 const doc = (title, body, style = styles) => `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${escape(title)}</title>${style}</head><body>${body}</body></html>`;
 
-// Pi draws the rows. Project its SGR styles into HTML without changing cell positions.
-// Desaturate terminal ink, leaving Herdr's identity pills and status dots as the color cues.
-function neutral(r, g, b) {
-  if (Math.max(r, g, b) - Math.min(r, g, b) < 10) return `rgb(${r},${g},${b})`;
-  const value = Math.round(r * .213 + g * .715 + b * .072);
-  return `rgb(${value},${value},${value})`;
-}
+// Pi draws the rows. Project its SGR styles into HTML without changing cell positions or colors.
 function ansiRow(row) {
   row = row.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
     .replaceAll(tui.CURSOR_MARKER, '').replaceAll('\x1b_pi:fc\x07', '\x1b[7m').replaceAll('\x1b_pi:/fc\x07', '\x1b[27m');
@@ -117,7 +111,7 @@ function ansiRow(row) {
         case 49: bg = 'transparent'; break;
         case 38: case 48: {
           assert.equal(codes[i + 1], 2, 'Expected truecolor terminal output');
-          const paint = neutral(...codes.slice(i + 2, i + 5));
+          const paint = `rgb(${codes.slice(i + 2, i + 5).join(',')})`;
           if (codes[i] === 38) fg = paint;
           else bg = paint;
           i += 4;
@@ -143,7 +137,7 @@ const local = values['demo-local'];
 const remote = 'build-box';
 const scout = { name: 'route map', agent: 'scout', status: 'done', token_count: 1900, task: 'Find the stock routes and their paging contract.' };
 const worker = { name: 'stock limits', agent: 'worker', status: 'running', task: 'Cover low, zero, and ample stock.' };
-const reviewer = { name: 'response check', agent: 'reviewer', status: 'running', task: 'Check the response shape against the API guide.' };
+const reviewer = { name: 'response check', agent: 'reviewer', status: 'failed', task: 'Check the response shape against the API guide.', result: 'Could not read the API guide.' };
 const assistant = text => ({ role: 'assistant', content: [{ type: 'text', text }], stopReason: 'stop', timestamp: 2 });
 const userMessage = text => new pi.UserMessageComponent(text, markdown, 1);
 const reply = text => new pi.AssistantMessageComponent(assistant(text), true, markdown, undefined, 1);
@@ -155,16 +149,17 @@ async function renderFrames() {
   const load = path => vite.ssrLoadModule(`/${path}`);
   let unmount;
   try {
-    const [cards, bands, editor, footer, viewer] = await Promise.all([
+    const [cards, bands, editor, footer, viewer, agentFooter, agentStore, agentTheme] = await Promise.all([
       load('packages/host/src/render-result.ts'), load('packages/host/src/input-band/transcript.ts'),
       load('packages/host/src/input-band/editor.ts'), load('packages/host/src/usage/footer.ts'),
-      load('packages/herdr/src/viewers/pi-app.ts'),
+      load('packages/herdr/src/viewers/pi-app.ts'), load('packages/ui/src/agents/footer.ts'),
+      load('packages/ui/src/agents/store.ts'), load('packages/host/src/agents/theme-adapter.ts'),
     ]);
     unmount = bands.installTranscriptBands({ ...pi, ...tui }, {
       inputBand: true, theme: () => theme, iconStyle: () => 'nerd', live: {}, timestamp: () => undefined,
     });
     const tool = (id, args, details) => {
-      const opts = { args, expanded: false, iconStyle: 'nerd' };
+      const opts = { args, expanded: false, iconStyle: 'nerd', state: {} };
       const component = new pi.ToolExecutionComponent('spider', id, args, { outputPad: 1 }, {
         renderCall: () => cards.renderSpiderCall(args, theme, opts),
         renderResult: (result, renderOptions) => cards.renderSpiderResult(result, renderOptions, theme, opts),
@@ -174,6 +169,10 @@ async function renderFrames() {
     };
     const recalled = () => tool('recall', { action: 'recall', query: 'paging' }, [
       { category: 'convention', content: 'Use cursor paging.' },
+    ]);
+    const search = () => tool('search', { action: 'search', query: 'paging' }, [
+      { kind: 'memory', title: 'convention', source: 'repo', snippet: 'Use cursor paging. Keep the existing cursor helper.' },
+      { kind: 'memory', title: 'insight', source: 'repo', snippet: 'Paging stays stable when stock changes.' },
     ]);
     const run = () => tool('run', runArgs, { runs: [scout, worker, reviewer] });
     const exec = (command, stdout) => tool('exec', { action: 'exec', code: command }, { stdout, stderr: '', exitCode: 0, outcome: 'exited' });
@@ -209,19 +208,35 @@ async function renderFrames() {
     };
     const transcript = frame(97, [
       userMessage('Add a low-stock endpoint. Keep the existing paging rules.'),
-      recalled(), done(),
+      search(), done(),
       exec('npm test -- stock', '8 tests passed'),
     ]);
     assert.match(plain(transcript), /Use cursor paging/);
+    assert.match(plain(transcript), /2 results/);
+    assert.match(plain(transcript), /convention/);
+    assert.match(plain(transcript), /insight/);
     assert.match(plain(transcript), /route map/);
     assert.match(plain(transcript), /8 tests passed/);
+    assert.ok(transcript.some(row => row.includes('\x1b[48;2;80;250;123m') && tui.stripTerminalSequences(row).includes('exec')), 'Exec title must have the success pill');
     const subagents = frame(97, [
       userMessage('Split the stock endpoint work and start the checks in parallel.'),
-      reply('I’ll map the routes, write tests, and check the response shape in parallel.'),
+      reply('The route map is done. Tests are running; the review could not read the API guide.'),
       run(),
     ]);
     assert.match(plain(subagents), /parallel · 3 started/);
     assert.ok([scout, worker, reviewer].every(agent => plain(subagents).includes(agent.name)));
+    const now = 30_000;
+    const runs = [scout, worker, reviewer].map((run, i) => ({
+      id: `demo-${i}`, session_id: owner, ...run, started_at: 1_000,
+      ended_at: run.status === 'running' ? null : 28_000, step_count: 3 + i, token_count: 0,
+    }));
+    const store = new agentStore.AgentStore({ listActive: () => runs, getRun: id => runs.find(run => run.id === id), subscribe: () => () => {} }, () => now);
+    store.start();
+    const agentsFooter = new agentFooter.AgentFooter(store, agentTheme.piTheme(theme, 'nerd'), { now: () => now }).render(97);
+    store.stop();
+    assert.ok([scout, worker, reviewer].every(agent => plain(agentsFooter).includes(agent.name)));
+    assert.ok(agentsFooter.some(row => row.includes('\x1b[38;2;255;110;110m') && tui.stripTerminalSequences(row).includes(reviewer.name)));
+    assert.ok(agentsFooter.some(row => row.includes('\x1b[38;2;80;250;123m') && tui.stripTerminalSequences(row).includes(scout.name)));
 
     // Pi renders an explicit /skill:why invocation before its accompanying user message.
     const skillBlock = pi.parseSkillBlock('<skill name="why" location="~/.pi/skills/why/SKILL.md">\nInvestigate the motivation behind a decision.\n</skill>\n\nWhy do stock alerts use cursor paging?');
@@ -269,7 +284,7 @@ async function renderFrames() {
     } finally { view.dispose(); }
     return {
       transcript: { rows: transcript, editor: composer(97), footer: usage(97) },
-      subagents: { rows: subagents },
+      subagents: { rows: subagents, widget: agentsFooter, editor: composer(97) },
       skills: { rows: skills },
       lead: { rows: frame(46, [userMessage('Add a low-stock endpoint.'), recalled(),
         reply('I’ll reuse the cursor helper.'),
@@ -287,8 +302,9 @@ async function renderFrames() {
 }
 
 const frames = await renderFrames();
-const frameHtml = ({ rows, editor, footer }) => rowsHtml('transcript-rows', rows) +
-  (editor ? rowsHtml('composer', editor) : '') + (footer ? rowsHtml('footer', footer) : '');
+const frameHtml = ({ rows, widget, editor, footer }) => rowsHtml('transcript-rows', rows) +
+  (widget ? rowsHtml('agent-widget', widget) : '') + (editor ? rowsHtml('composer', editor) : '') +
+  (footer ? rowsHtml('footer', footer) : '');
 
 const space = { id: 'shop', name: 'shop-api' };
 const shape = assignSpaceIdentities([space]).get(space.id).shape;
@@ -364,12 +380,12 @@ const banners = Object.fromEntries(directions.map(direction => [direction, templ
 })]));
 
 const terminalHeight = frame => 38 + 2 + 30 + (frame.editor ? 7 : 0) +
-  19 * (frame.rows.length + (frame.editor?.length ?? 0) + (frame.footer?.length ?? 0));
+  19 * (frame.rows.length + (frame.widget?.length ?? 0) + (frame.editor?.length ?? 0) + (frame.footer?.length ?? 0));
 const captures = [
   ['herdr', herdr, 1056, 540, 'Herdr workspace with two pi sessions and a subagent viewer'],
   ['roaming', roaming, 1056, 440, 'Herdr agents grouped by machine, a remote pane, and the machine picker'],
-  ['transcript', piWindow(frames.transcript, owner), 984, terminalHeight(frames.transcript), 'Pi transcript with memory recall, a completed subagent, and shell output'],
-  ['subagents', piWindow(frames.subagents, owner), 984, terminalHeight(frames.subagents), 'Pi transcript with three parallel subagents in one run card'],
+  ['transcript', piWindow(frames.transcript, owner), 984, terminalHeight(frames.transcript), 'Pi transcript with memory search results, a completed subagent, and shell output'],
+  ['subagents', piWindow(frames.subagents, owner), 984, terminalHeight(frames.subagents), 'Pi transcript and agents footer with running, completed, and failed subagents'],
   ['skills', piWindow(frames.skills, owner), 984, terminalHeight(frames.skills), 'Pi skill invocation with parallel investigators, a synthesizer, and a cited answer'],
 ];
 assert.ok(terminalHeight(frames.skills) <= terminalHeight(frames.transcript),
@@ -383,7 +399,7 @@ const context = await chromium.launchPersistentContext(join(work, 'edge'), {
 try {
   await context.route('**/*', route => route.abort()); // Capture is entirely offline.
   const page = context.pages()[0] ?? await context.newPage();
-  async function capture(title, html, width, height, file, style) {
+  async function capture(title, html, width, height, file, style, save = true) {
     await page.setViewportSize({ width, height });
     await page.setContent(doc(title, html, style));
     if (title === 'roaming') {
@@ -397,9 +413,13 @@ try {
       assert.equal(await page.locator('.wordmark h1').innerText(), 'SPIDER');
       assert.match(await page.locator('.wordmark h1').evaluate(el => getComputedStyle(el).fontFamily), /README Display/);
       assert.match(await page.locator('.lockup p').evaluate(el => getComputedStyle(el).fontFamily), /README Mono/);
+      assert.equal(await page.locator('.banner').evaluate(el => getComputedStyle(el).borderRadius), '0px');
     } else {
       assert.ok(loadedFonts.includes('README Sans'), 'Google Sans Flex did not load');
       if (html.includes('terminal')) assert.ok(loadedFonts.includes('README Mono'), 'CaskaydiaCove did not load');
+      if (html.includes('window pi')) {
+        assert.equal(await page.locator('.window').evaluate(el => getComputedStyle(el).backgroundColor), 'rgb(16, 16, 18)');
+      }
     }
     const text = await page.locator('main').innerText();
     assert.doesNotMatch(text, /\b(?:AIC|credits?|budget|no-model|no model yet|gpt|claude|gemini|llama|mistral)\b|\$\d|\/(?:Users|home)\//i);
@@ -411,13 +431,46 @@ try {
     assert.equal(png.readUInt32BE(16), width * 2);
     assert.equal(png.readUInt32BE(20), height * 2);
     assert.ok(file.startsWith(review + '/') || png.length < 600_000, `${file} exceeds 600 KB`);
-    await writeFile(file, png);
-    console.log(`${file}: ${width * 2}×${height * 2}, ${png.length} bytes`);
+    if (save) {
+      await writeFile(file, png);
+      console.log(`${file}: ${width * 2}×${height * 2}, ${png.length} bytes`);
+    }
     return png;
+  }
+  // A rounded clip changes SVG antialiasing across the whole banner in Chromium.
+  // Keep the original interior and use the square render only for the four corners.
+  async function squareBanner(square) {
+    const roundedClip = await page.addStyleTag({ content: '.banner { border-radius: 22px; }' });
+    const rounded = await page.screenshot({ omitBackground: true, animations: 'disabled' });
+    await roundedClip.evaluate(style => style.remove());
+    const data = await page.evaluate(async ({ square, rounded }) => {
+      const image = async data => {
+        const img = new Image();
+        img.src = `data:image/png;base64,${data}`;
+        await img.decode();
+        return img;
+      };
+      const [squareImage, roundedImage] = await Promise.all([image(square), image(rounded)]);
+      const canvas = document.createElement('canvas');
+      canvas.width = squareImage.width;
+      canvas.height = squareImage.height;
+      const context = canvas.getContext('2d');
+      context.drawImage(roundedImage, 0, 0);
+      const corner = 48; // 22 CSS pixels plus the border, at 2x scale.
+      for (const x of [0, canvas.width - corner]) for (const y of [0, canvas.height - corner]) {
+        context.drawImage(squareImage, x, y, corner, corner, x, y, corner, corner);
+      }
+      return canvas.toDataURL('image/png').split(',')[1];
+    }, { square: square.toString('base64'), rounded: rounded.toString('base64') });
+    return Buffer.from(data, 'base64');
   }
   const sheet = [];
   for (const direction of directions) {
-    const png = await capture(`Banner: ${direction}`, banners[direction], 1280, 360, join(review, `readme-banner-${direction}.png`));
+    const file = join(review, `readme-banner-${direction}.png`);
+    const square = await capture(`Banner: ${direction}`, banners[direction], 1280, 360, file, undefined, false);
+    const png = await squareBanner(square);
+    await writeFile(file, png);
+    console.log(`${file}: 2560×720, ${png.length} bytes`);
     if (direction === values.banner) {
       assert.ok(png.length < 600_000, 'banner.png exceeds 600 KB');
       await writeFile(join(output, 'banner.png'), png);

@@ -3,6 +3,8 @@
 import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import * as sidebarApi from '../../assets/spaces/sidebar.js';
+import { localSpaceCreateArgs } from '../../assets/spaces/local.js';
 import shippedPatches from '../../assets/look/patches.json' with { type: 'json' };
 import emptyRunName from './fixtures/empty-run-name.json' with { type: 'json' };
 import { applyLookPatches, type HerdrClones, type LookPatchSet } from '../look/patches.js';
@@ -49,7 +51,7 @@ async function currentClones(): Promise<HerdrClones> {
   return result;
 }
 function loadView(source: string, supplied: Record<string, unknown>): any {
-  const ports = { FEED_REFRESH_MS, middlePath, panelIpcArgv, parseSessionIpcReply, ...look, ...children, machines: () => [], View: class {}, ...ui, ...supplied };
+  const ports = { FEED_REFRESH_MS, middlePath, panelIpcArgv, parseSessionIpcReply, ...look, ...children, ...sidebarApi, localSpaceCreateArgs, settings: () => ({ zoom: 1 }), machines: () => [], View: class {}, ...ui, ...supplied };
   const code = source.replace(/^(?:\/\* spider-look:[a-z0-9-]+ \*\/)?import .*;\s*$/gm, '').replace('export default class ', 'class ').replaceAll('export function ', 'function ');
   const name = /class (\w+) extends View/.exec(code)![1];
   return new Function('ports', `const { ${Object.keys(ports).join(', ')} } = ports; ${code}; return ${name};`)(ports);
@@ -318,43 +320,56 @@ describe('space identity assignment', () => {
   });
 });
 
+const keyline = (node: Node) => call(node, 'absolute') !== undefined && call(node, 'bg')?.[0] === '#3a3a3d';
+const horizontal = (node: Node) => keyline(node) && call(node, 'h')?.[0] === 1;
+const vertical = (node: Node) => keyline(node) && call(node, 'w')?.[0] === 1;
+
 describe('thread geometry', () => {
   const draw = (lines: string[], height = 26, options = {}) => look.threadKeylines(ui.div, lines, height, options).flatMap(all);
   const number = (node: Node, name: string) => call(node, name)?.[0] as number;
-  const elbow = (nodes: Node[]) => nodes.find(node => call(node, 'border_b'))!;
+  const elbow = (nodes: Node[]) => nodes.find(node => number(node, 'h') === 1)!;
+  const end = (node: Node) => number(node, 'left') + number(node, 'w');
 
-  it('extends a rounded elbow to the icon when there is no caret', () => {
+  it('joins a terminating stem and horizontal connector at the same square pixel', () => {
     const nodes = draw(['└']), join = elbow(nodes);
-    expect(number(join, 'left') + number(join, 'w')).toBe(43);
-    expect(number(join, 'top') + number(join, 'h') - 0.5).toBe(13);
-    expect(number(join, 'rounded_bl')).toBe(6);
-    expect(number(join, 'border_l')).toBe(1);
-    expect(number(join, 'border_b')).toBe(1);
+    expect(join).toBeDefined();
+    const stem = nodes.find(node => number(node, 'w') === 1)!;
+    expect(end(join)).toBe(43);
+    expect(number(join, 'top')).toBe(12.5);
+    expect(number(stem, 'left')).toBe(number(join, 'left'));
+    expect(number(stem, 'top') + number(stem, 'h')).toBe(13.5);
+    expect(nodes.every(node => !call(node, 'rounded_bl'))).toBe(true);
     expect(nodes.some(node => call(node, 'bottom'))).toBe(false);
   });
 
   it('ends a caret connector at the same fixed slot at every depth', () => {
-    for (const [lines, end] of [[['└'], 30], [['│', '└'], 56], [['│', '', '└'], 82]] as const) {
+    for (const [lines, x] of [[['└'], 30], [['│', '└'], 56], [['│', '', '└'], 82]] as const) {
       const join = elbow(draw([...lines], 30, { first: 20 }));
-      expect(number(join, 'left') + number(join, 'w')).toBe(end);
-      expect(number(join, 'top') + number(join, 'h') - 0.5).toBe(15);
+      expect(join).toBeDefined();
+      expect(end(join)).toBe(x);
+      expect(number(join, 'top')).toBe(14.5);
     }
   });
 
-  it('continues earlier siblings past a nested subtree without extending the final stem', () => {
-    const nodes = draw(['│', '└']);
-    const stems = nodes.filter(node => call(node, 'bottom'));
-    expect(stems.map(node => number(node, 'left') + 0.5)).toEqual([24]);
-    expect(number(elbow(nodes), 'left') + 0.5).toBe(50);
-    expect(number(elbow(nodes), 'left') + number(elbow(nodes), 'w')).toBe(69);
-    expect(number(elbow(nodes), 'h')).toBe(13.5);
+  it('continues earlier and branching stems past the row but ends the final stem', () => {
+    for (const [lines, continued] of [[['│', '└'], [24]], [['│', '├'], [24, 50]]] as const) {
+      const nodes = draw([...lines]);
+      const stems = nodes.filter(node => call(node, 'bottom'));
+      expect(stems.map(node => number(node, 'left') + 0.5)).toEqual(continued);
+      const join = elbow(nodes);
+      expect(join).toBeDefined();
+      expect(number(join, 'left') + 0.5).toBe(50);
+      expect(end(join)).toBe(69);
+    }
   });
 
   it('joins a folded row at its toggle edge and starts below a parent icon', () => {
     const join = elbow(draw(['└'], 24, { first: 5 }));
-    expect(number(join, 'left') + number(join, 'w')).toBe(45);
-    expect(number(join, 'h') - 0.5).toBe(12);
-    const stem = draw(['│'], 30, { start: 22 }).find(node => call(node, 'border_l'))!;
+    expect(join).toBeDefined();
+    expect(end(join)).toBe(45);
+    expect(number(join, 'top')).toBe(11.5);
+    const stem = draw(['│'], 30, { start: 22 })[0]!;
+    expect(number(stem, 'w')).toBe(1);
     expect(number(stem, 'top')).toBe(22);
     expect(number(stem, 'bottom')).toBe(0);
   });
@@ -448,11 +463,11 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar without machine 
     for (const id of ['s1', 's2', 's3']) {
       const row = nodes.find(node => node.id === `space-${id}`)!;
       expect(row).toBeDefined();
-      expect(call(row, 'pl')).toEqual([17]);
+      expect(call(row, 'pl')).toBeUndefined();
       const shape = row.children.flatMap(all).find(node => node.svg?.includes('/space-'))!;
       expect(shape).toBeDefined();
       expect(call(shape, 'absolute')).toBeUndefined();
-      expect(row.children.flatMap(all).some(node => call(node, 'border_l'))).toBe(false);
+      expect(row.children.flatMap(all).some(vertical)).toBe(false);
     }
   });
 
@@ -520,16 +535,16 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar without machine 
     };
     const nodes = () => view.grouped(colors, false).flatMap(all) as Node[];
     const subtree = (id: string) => nodes().find(node => node.id === id)!.children.flatMap(all);
-    const lines = (id: string) => subtree(id).filter(node => call(node, 'border_l'));
+    const lines = (id: string) => subtree(id).filter(keyline);
     expect(lines('machine-local').length).toBeGreaterThan(0);
     expect(lines('space-s1').some(node => call(node, 'bottom')?.[0] === 0)).toBe(true);
-    expect(lines('space-s1').some(node => call(node, 'border_b'))).toBe(true);
-    expect(lines('space-s2').some(node => call(node, 'border_b'))).toBe(true);
+    expect(lines('space-s1').some(horizontal)).toBe(true);
+    expect(lines('space-s2').some(horizontal)).toBe(true);
     expect(lines('space-s2').some(node => call(node, 'bottom')?.[0] === 0)).toBe(false);
-    expect(lines('space-s3').some(node => call(node, 'border_b'))).toBe(true);
+    expect(lines('space-s3').some(horizontal)).toBe(true);
     expect(lines('space-s3').some(node => call(node, 'bottom')?.[0] === 0)).toBe(false);
     const linked = nodes().find(node => node.id === 'space-s2')!;
-    expect(call(linked, 'h')).toEqual([28]);
+    expect(call(linked, 'h')).toEqual([30]);
     expect(subtree('space-s2').some(node => node.svg === 'mods/workspace-chrome/branch.svg')).toBe(true);
     expect(subtree('space-s2').some(node => node.svg?.startsWith('mods/spider-agents/space-'))).toBe(true);
     const row = nodes().find(node => node.id === 'space-s1')!;
@@ -553,24 +568,24 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar without machine 
     expect(call(row('machine-beta.invalid'), 'pl')).toEqual([43]);
     expect(call(row('machine-fold-alpha.invalid'), 'left')).toEqual([30]);
     expect(call(row('machine-new-alpha.invalid'), 'pl')).toEqual([70]);
-    expect(call(row('machine-new-alpha.invalid'), 'h')).toEqual([28]);
-    const join = parts('machine-alpha.invalid').find(node => call(node, 'border_b'))!;
+    expect(call(row('machine-new-alpha.invalid'), 'h')).toEqual([30]);
+    const join = parts('machine-alpha.invalid').find(horizontal)!;
     expect((call(join, 'left')![0] as number) + (call(join, 'w')![0] as number)).toBe(30);
-    const emptyJoin = parts('machine-new-alpha.invalid').find(node => call(node, 'border_b'))!;
+    const emptyJoin = parts('machine-new-alpha.invalid').find(horizontal)!;
     expect((call(emptyJoin, 'left')![0] as number) + (call(emptyJoin, 'w')![0] as number)).toBe(70);
     expect(parts('machine-new-alpha.invalid').some(node => call(node, 'left')?.[0] === 23.5 && call(node, 'bottom')?.[0] === 0)).toBe(true);
     expect(parts('machine-new-beta.invalid').some(node => call(node, 'left')?.[0] === 23.5 && call(node, 'bottom')?.[0] === 0)).toBe(false);
   });
 
-  it('connects a loading child to its text without changing its row height', async () => {
+  it('connects a loading child to its text in a 30 pt row', async () => {
     const { view, colors } = await spacesView([{ id: 's1', name: 'bundler', tabs: [] }], inventory.slice(0, 1), [{ name: 'alpha.invalid', layout: 'loading' }]);
     const nodes = view.grouped(colors, false).flatMap(all) as Node[];
     const loading = nodes.find(node => node.id === 'machine-loading-alpha.invalid')!;
     expect(call(loading, 'pl')).toEqual([66]);
-    expect(call(loading, 'h')).toEqual([28]);
+    expect(call(loading, 'h')).toEqual([30]);
     expect(call(loading, 'items_center')).toEqual([]);
     expect(loading.children).toContain('Loading…');
-    const join = loading.children.flatMap(all).find(node => call(node, 'border_b'))!;
+    const join = loading.children.flatMap(all).find(horizontal)!;
     expect((call(join, 'left')![0] as number) + (call(join, 'w')![0] as number)).toBe(66);
     expect(loading.children.flatMap(all).some(node => call(node, 'bottom'))).toBe(false);
   });
@@ -676,6 +691,8 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar without machine 
       const find = (node: Node, x: number): number | undefined => {
         if (wanted(node)) return x;
         let cursor = x + (call(node, 'pl') ? val(node, 'pl') : val(node, 'px') || val(node, 'p'));
+        const only = node.children.length === 1 && data.get(node.children[0] as object);
+        if (only && width(node) && call(node, 'justify_center')) cursor += (width(node) - width(only)) / 2;
         let previous = false;
         for (const child of node.children) {
           const item = data.get(child as object); if (!item) continue;
@@ -692,7 +709,7 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar without machine 
     };
     const shape = (node: Node) => Boolean(node.svg?.startsWith('mods/spider-agents/space-'));
     const endpoint = (row: Node) => {
-      const segment = row.children.flatMap(all).find(node => call(node, 'border_b'))!;
+      const segment = row.children.flatMap(all).find(horizontal)!;
       return position(row, node => node === segment) + Number(call(segment, 'w')![0]);
     };
     expect(position(agentHeading, shape)).toBe(17);
@@ -702,7 +719,7 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar without machine 
     }
     const { view: localView, colors: localColors } = await spacesView(spaces, [], []);
     const local = localView.grouped(localColors, false).flatMap(all).find((node: Node) => node.id === 'space-s1')!;
-    expect(position(local, shape)).toBe(17);
+    expect(position(local, shape)).toBe(15);
   });
 
   it('paints continuous ancestor lines across mixed-height rows through the final elbow', async () => {
@@ -724,19 +741,14 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar without machine 
         if (row.id) bottoms.set(row.id, y + height);
         for (const child of row.children) {
           const part = data.get(child as object);
-          if (!part || !call(part, 'absolute') || num(part, 'left') !== left) continue;
-          const width = num(part, 'w') || num(part, 'size');
-          // At 1x the centre pixel of a one-pixel box selects its zero-width right border.
-          const hasPaint = call(part, 'bg')?.[0] === '#3a3a3d' ||
-            (call(part, 'border_color')?.[0] === '#3a3a3d' && Boolean(call(part, 'border_l')) && width > 1);
-          if (!hasPaint) continue;
+          if (!part || !vertical(part) || num(part, 'left') !== left) continue;
           const top = num(part, 'top');
           const h = call(part, 'h') ? num(part, 'h') : height - top - num(part, 'bottom');
-          segments.push([y + top, y + top + h - (call(part, 'border_b') ? 0.5 : 0)]);
+          segments.push([y + top, y + top + h]);
         }
         y += height + num(row, 'mb') + num(list, 'gap');
       }
-      const start = positions.get(startId)! + startOffset, end = positions.get(endId)! + endOffset;
+      const start = positions.get(startId)! + startOffset, end = positions.get(endId)! + endOffset + 0.5;
       expect(Number.isFinite(start) && Number.isFinite(end)).toBe(true);
       let reach = start;
       for (const [from, to] of segments.filter(([from, to]) => to > start && from < end).sort((a, b) => a[0] - b[0])) {
@@ -760,7 +772,7 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar without machine 
     coverage(foldedList, 23.5, 'sp-s1', 26, 'ag-t2', 15);
     view.folded.add('sp-s1');
     const foldedHeading = all(view.render({})).find(node => node.id === 'sp-s1')!;
-    expect(foldedHeading.children.flatMap(all).some(node => call(node, 'border_l'))).toBe(false);
+    expect(foldedHeading.children.flatMap(all).some(vertical)).toBe(false);
     const { view: spaceView, colors } = await spacesView([
       ...spaces, { id: 's2', name: 'two', folder: '/project/link', tabs: [] },
       { id: 's3', name: 'remote', tabs: [], machine: 'alpha.invalid' },
@@ -771,13 +783,13 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar without machine 
     };
     const spaceList = all(spaceView.render()).find(node => node.id === 'spaces-list')!;
     expect(spaceList).toBeDefined();
-    expect(num(all(spaceView.render()).find(node => node.id === 'space-s2')!, 'h')).toBe(28);
-    coverage(spaceList, 23.5, 'machine-local', 20, 'space-s2', 14);
+    expect(num(all(spaceView.render()).find(node => node.id === 'space-s2')!, 'h')).toBe(30);
+    coverage(spaceList, 5.5, 'machine-local', 20, 'space-s2', 15);
     spaceView.folded.add(null);
     const foldedSpaces = all(spaceView.render());
     expect(foldedSpaces.some(node => node.id === 'space-s1')).toBe(false);
     const foldedMachine = foldedSpaces.find(node => node.id === 'machine-local')!;
-    expect(foldedMachine.children.flatMap(all).some(node => call(node, 'border_l'))).toBe(false);
+    expect(foldedMachine.children.flatMap(all).some(vertical)).toBe(false);
   });
 
   it('uses equal icon steps and identical caret slots across both sections and all child kinds', async () => {
@@ -803,7 +815,7 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar without machine 
       ['sub-run-one', 'child-fold-run-one'], ['sub-t4', 'thread-icon-t4'],
       ['sub-console:alpha.invalid/c1', 'console-fold-console:alpha.invalid/c1'], ['sub-job-one', 'thread-icon-job-one'],
     ]) {
-      const join = at(rowId).children.flatMap(all).find(node => call(node, 'border_b'))!;
+      const join = at(rowId).children.flatMap(all).find(horizontal)!;
       expect((call(join, 'left')![0] as number) + (call(join, 'w')![0] as number)).toBe(left(firstId));
     }
     const rootIcon = nodes.find(node => node.svg?.includes('/space-') && call(node, 'left'))!;
@@ -813,7 +825,7 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar without machine 
     const machine = spaceNodes.find(node => node.id === 'machine-local')!;
     const space = spaceNodes.find(node => node.id === 'space-s1')!;
     expect(call(machine, 'pl')).toEqual([17]);
-    expect(call(space, 'pl')).toEqual([43]);
+    expect(call(space, 'pl')).toBeUndefined();
     const shape = space.children.flatMap(all).find(node => node.svg?.includes('/space-'))!;
     expect(shape).toBeDefined();
     expect(call(shape, 'absolute')).toBeUndefined();
@@ -843,7 +855,7 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar without machine 
     const nodes = all(view.render({}));
     const subtree = (id: string) => nodes.find(node => node.id === id)!.children.flatMap(all);
     expect(subtree('sub-console:alpha.invalid/c1').some(node => call(node, 'left')?.[0] === 49.5 && call(node, 'bottom')?.[0] === 0)).toBe(true);
-    const joins = subtree('finished-toggle-t1').filter(node => call(node, 'border_b'));
+    const joins = subtree('finished-toggle-t1').filter(horizontal);
     expect(joins).toHaveLength(1);
     expect((call(joins[0], 'left')![0] as number) + (call(joins[0], 'w')![0] as number)).toBe(71);
     expect(subtree('finished-toggle-t1').some(node => call(node, 'left')?.[0] === 49.5 && call(node, 'bottom'))).toBe(false);
@@ -873,11 +885,11 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar without machine 
     const heading = all(view.render({})).find(node => node.id === 'sp-s1')!;
     const connector = heading.children.flatMap(all).find(node => call(node, 'top')?.[0] === 26)!;
     expect(connector).toBeDefined();
-    expect(call(connector, 'border_l')).toEqual([1]);
+    expect(vertical(connector)).toBe(true);
     expect(call(connector, 'left')).toEqual([23.5]);
     view.folded.add('sp-s1');
     const folded = all(view.render({})).find(node => node.id === 'sp-s1')!;
-    expect(folded.children.flatMap(all).some(node => call(node, 'border_l'))).toBe(false);
+    expect(folded.children.flatMap(all).some(vertical)).toBe(false);
   });
 
   it('open group threads end at the last agent and continue around nested children', async () => {
@@ -886,15 +898,15 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar without machine 
     const nodes = all(view.render({}));
     const lines = (id: string) => {
       const row = nodes.find(node => node.id === id)!;
-      return [row, ...row.children.flatMap(all)].filter(node => call(node, 'border_l') && call(node, 'left')?.[0] === 23.5);
+      return [row, ...row.children.flatMap(all)].filter(node => keyline(node) && call(node, 'left')?.[0] === 23.5);
     };
     expect(lines('ag-t1').some(node => call(node, 'bottom')?.[0] === 0)).toBe(true);
-    expect(lines('ag-t1').some(node => call(node, 'border_b'))).toBe(true);
-    expect(lines('ag-t2').some(node => call(node, 'border_b'))).toBe(true);
+    expect(lines('ag-t1').some(horizontal)).toBe(true);
+    expect(lines('ag-t2').some(horizontal)).toBe(true);
     expect(lines('ag-t2').some(node => call(node, 'bottom')?.[0] === 0)).toBe(false);
     expect(lines('sub-run-one').some(node => call(node, 'bottom')?.[0] === 0)).toBe(true);
-    expect(lines('sub-run-one').some(node => call(node, 'border_b'))).toBe(false);
-    expect(nodes.find(node => node.id === 'sub-run-one')!.children.flatMap(all).some(node => call(node, 'border_b') && call(node, 'left')?.[0] === 49.5)).toBe(true);
+    expect(lines('sub-run-one').some(horizontal)).toBe(false);
+    expect(nodes.find(node => node.id === 'sub-run-one')!.children.flatMap(all).some(node => horizontal(node) && call(node, 'left')?.[0] === 49.5)).toBe(true);
   });
 
   it('group thread continues through a finished-child toggle', async () => {
@@ -903,7 +915,7 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar without machine 
     const { view } = await agentsView({ agents: () => mains, terminals: () => terminals, spaces: () => spaces }, new Map([['agents.sort', 'grouped']]));
     const toggle = all(view.render({})).find(node => node.id === 'finished-toggle-t1')!;
     expect(toggle).toBeDefined();
-    expect(toggle.children.flatMap(all).some(node => call(node, 'border_l') && call(node, 'bottom')?.[0] === 0)).toBe(true);
+    expect(toggle.children.flatMap(all).some(node => vertical(node) && call(node, 'bottom')?.[0] === 0)).toBe(true);
   });
 
   it('folded group counts match folded agent counts and pills open the group', async () => {
@@ -966,7 +978,7 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar without machine 
     expect(nodes.some(node => node.svg?.includes('/space-'))).toBe(false);
     expect(nodes.some(node => node.id?.startsWith('group-count-'))).toBe(false);
     const pinnedRow = all(view.render({})).find(node => node.id === 'ag-t1')!;
-    expect(pinnedRow.children.flatMap(all).some(node => call(node, 'border_b'))).toBe(true);
+    expect(pinnedRow.children.flatMap(all).some(horizontal)).toBe(true);
     heading().click!({}, { stop_propagation() {}, notify() {} }); nodes = heading().children.flatMap(all);
     expect(nodes.some(node => node.svg === 'mods/workspace-chrome/chevron-right.svg')).toBe(true);
     expect(nodes.find(node => node.id === 'group-count-agents-pinned')?.children).toContain('1');

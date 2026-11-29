@@ -156,6 +156,8 @@ Setup backs up every file it replaces before the first write and records each st
 
 On Herdr 0.1.13, 0.1.16, and 0.1.18, setup verifies the release's complete Spaces A result, applies all B records, and then adds notification hooks. It checks B's input, output, and record digests before writing any files or keys. A stale source, changed output, or missing record stops setup rather than installing a partial picker. The pane split controls, tab `+`, terminal context-menu split actions, and new-menu terminal and agent choices all use the machine picker. `--decline-native-keys` does not disable B or its Cmd-T, Cmd-D, and Cmd-Shift-D bindings.
 
+On the Mac hub, click a managed agent pane's machine pill to move the session to another configured machine. With roaming enabled, a running session also offers **Stop** and **Stop now**. A confirmed stopped session on a box offers **Start**. If Herdr removes the pane after a confirmed box Stop, you can still choose **Start** in the open menu. These actions change the session, not just its terminal pane. If the pill reports an unknown outcome, run `spider roam doctor` before trying again. Plain terminal panes keep the existing machine picker.
+
 Setup owns only these parts of each file. Edits you make elsewhere in the same files are kept when setup runs again. Setup compares the parts it owns by value, so a file that was saved again with different formatting but the same values is not rewritten. If you change a part that setup owns, such as the pi theme field or the resume block, setup stops with `managed-artifact-changed` and names the recorded value. Restore that value, then run setup again.
 
 Setup finishes local changes when a remote machine is unreachable. It lists the skipped machines in one warning and installs each pending runtime the next time you run setup while that machine is reachable. `setup --dry-run` lists machines the local core shows as disconnected without probing them. Doctor reports pending or unreachable runtimes as warnings. A configured machine missing from the local core inventory is an error, not a skipped runtime.
@@ -662,7 +664,7 @@ Herdr 0.1.13 uses an opaque window with a 176-degree gradient from `#18181a` to 
 
 Herdr 0.1.16 uses a clear root and canvas, 60 percent chrome, and 98 percent pane, sidebar, tab, and panel fills. Its popovers use 94 percent neutral black.
 
-Herdr 0.1.18 uses a 176-degree gradient from `#18181ab3` to `#22201eb3`, about 70 percent opacity. The sidebar, chrome, and tab strip are clear over that gradient. The pane and panel frames use `#16161833`, and pane headers are clear even when focused. The focus outline and coloured pills stay. Settings and other framed overlays use opaque `#161618` through the shared popover color. The revealed tab bar uses that same color and keeps its border.
+Herdr 0.1.18 uses a 176-degree gradient from `#18181ab3` to `#22201eb3`, about 70 percent opacity. The sidebar, chrome, and tab strip are clear over that gradient. The pane and panel frames use `#16161833`, and pane headers are clear even when focused. The focus outline and coloured pills stay. Settings and other framed overlays use opaque `#161618` through the shared popover color. The revealed tab bar uses the same color and has one bottom rule. The 36-point bar overlays the work area when you hover at the top. It does not move the panes.
 
 Setup enables window blur by default on Herdr 0.1.16 and 0.1.18. Set `"look": { "windowBlur": false }` to turn off blur without changing the paints.
 

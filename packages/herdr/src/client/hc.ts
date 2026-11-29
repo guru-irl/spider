@@ -7,7 +7,7 @@ import childProcess from 'node:child_process';
 import { requireCoreAvailable } from './liveness.js';
 import { realpathSync, existsSync } from 'node:fs';
 import { resolve, relative, dirname, basename, join, isAbsolute, sep } from 'node:path';
-import type { HcClient, HcClientOptions, HcCallOptions, TerminalId, HcEventStream, Disposable, MachineName, MachineSummary, CoreId, CoreIdentity } from '../contracts.js';
+import type { HcClient, HcClientOptions, HcCallOptions, TerminalAddress, TerminalId, TerminalSummary, HcEventStream, Disposable, MachineName, MachineSummary, CoreId, CoreIdentity } from '../contracts.js';
 import { HERDR_LABELS } from '../contracts.js';
 import { createHcEventStream } from './events.js';
 import { HerdrError, parseCore, parseTerminal, object, text, selectedSocket } from './parse.js';
@@ -76,7 +76,11 @@ export interface HcAvailabilitySource {
   /** Successful remote file operations, not cached machine metadata. */
   onMachineAvailable(listener: (machine: MachineName) => void): () => void;
 }
-export function createHcClient(options: HcClientOptions, available?: (key: string) => void): HcClient & Disposable & HcAvailabilitySource {
+export interface HcLiveTerminalLookup {
+  /** Resolve a live name on an exact core to an immutable core/terminal address. */
+  findLiveTerminalByName(coreId: CoreId, name: string): Promise<TerminalSummary | null>;
+}
+export function createHcClient(options: HcClientOptions, available?: (key: string) => void): HcClient & Disposable & HcAvailabilitySource & HcLiveTerminalLookup {
   guardTestSocket(options);
   const env = Object.freeze({ ...options.env, HC_SOCKET: selectedSocket(options.env) });
   let selectedCore: CoreId | undefined = options.isolationProof?.coreIds[options.isolationProof.sockets.indexOf(selectedSocket(env))];
@@ -212,8 +216,33 @@ export function createHcClient(options: HcClientOptions, available?: (key: strin
     }).catch(error => { if (machineValidations.get(on)?.promise === promise) machineValidations.delete(on); throw error; });
     machineValidations.set(on, { promise, expiresAt: null }); return promise;
   };
+  const terminalIdPattern = /^t[1-9][0-9bcdfghjkmnpqrstvwxyz]*$/;
   return {
     identity, get, machines,
+    findLiveTerminalByName: async (coreId, name) => {
+      if (!/^[a-z0-9][a-z0-9_.-]{0,31}$/.test(name) || terminalIdPattern.test(name))
+        throw new HerdrError('invalid-terminal-name', 'Expected a terminal name, not an address');
+      const local = (await identity()).coreId === coreId;
+      const routes = local ? [] : await machines();
+      const onCore = (rows: readonly MachineSummary[], prefix: string) => {
+        const matches = rows.filter(row => row.id === prefix || row.name === prefix);
+        return matches.some(row => row.state === 'connected') && matches.every(row => row.id === coreId);
+      };
+      if (!local && !onCore(routes, coreId)) throw new HerdrError('core-mismatch', 'Named terminal core is unavailable');
+      let reply: Record<string, unknown>;
+      try { reply = object(await call(['get', `${coreId}/${name}`, '--json'])); }
+      catch (error) { if (error instanceof HerdrError && error.code === 'not_found') return null; throw error; }
+      const terminal = parseTerminal(reply);
+      const parts = terminal.address.split('/'), id = parts.at(-1)!;
+      if (reply.name !== name || !terminalIdPattern.test(id))
+        throw new HerdrError('caller-mismatch', 'Named lookup returned a different terminal selector');
+      await identity();
+      const currentRoutes = local ? [] : await machines();
+      if (local ? parts.length !== 1 && (parts.length !== 2 || parts[0] !== coreId)
+        : parts.length !== 2 || !onCore(routes, parts[0]) || !onCore(currentRoutes, parts[0]) || !onCore(currentRoutes, coreId))
+        throw new HerdrError('core-mismatch', 'Named lookup returned a different terminal core');
+      return terminal.state === 'live' ? { ...terminal, address: `${coreId}/${id}` as TerminalAddress } : null;
+    },
     read: async (address, { lines }) => {
       const reply = object(await call(['read', address, '--json', '--lines', String(lines)]));
       if (typeof reply.text !== 'string') throw new HerdrError('invalid-reply', 'Expected a terminal screen'); return reply.text;

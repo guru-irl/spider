@@ -8,6 +8,7 @@ import { HERDR_KINDS, HERDR_LABELS, type ConsoleId, type CoreId, type Disposable
 import { atomicRuntimeFile, readBoundedFile, encodeRuntimePublication, parseRuntimePublication, type ConsoleCommand } from './runtime.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { HerdrError } from '../client/parse.js';
+import type { HcLiveTerminalLookup } from '../client/hc.js';
 import { createCleanupSweep, isCleanupConnectivityFailure } from '../jobs/cleanup.js';
 import { paneId, paneText, parseConsoleId, parsePaneTarget } from '../panes/codec.js';
 import type { PaneTarget, PaneTerminalFacts } from '../panes/types.js';
@@ -228,8 +229,9 @@ export function createPaneConsoleDiscovery(ports: PaneConsoleDiscoveryPorts): (o
     } catch { return null; }
   };
 }
+type ConsoleViewClient = HcClient & Partial<HcLiveTerminalLookup>;
 /** Reuse the same view operation on its selected source, without a self alias. */
-export async function openSourceAgentConsoleView(request: AgentConsoleLaunch & { displayLeaseFile: string }, hc: HcClient, expectedCoreId: CoreId, env: Readonly<NodeJS.ProcessEnv> = process.env): Promise<AgentConsoleHandle | null> {
+export async function openSourceAgentConsoleView(request: AgentConsoleLaunch & { displayLeaseFile: string }, hc: ConsoleViewClient, expectedCoreId: CoreId, env: Readonly<NodeJS.ProcessEnv> = process.env): Promise<AgentConsoleHandle | null> {
   const identity = await hc.identity();
   if (identity.coreId !== expectedCoreId) throw new HerdrError('console-core-mismatch', 'Console source core changed');
   const root = resolve(request.target.directory);
@@ -245,7 +247,7 @@ export async function openSourceAgentConsoleView(request: AgentConsoleLaunch & {
     }
     return path;
   };
-  const source: HcClient = { ...hc,
+  const source: ConsoleViewClient = { ...hc,
     // This is an explicit transport adapter for an already verified local core,
     // not a machine registry publication or an alias routing fallback.
     machines: async () => [{ id: identity.coreId, name: request.on, aliases: [], state: 'connected', sessionNamespace: identity.sessionNamespace, runtime: null }],
@@ -258,7 +260,7 @@ export async function openSourceAgentConsoleView(request: AgentConsoleLaunch & {
   };
   return openAgentConsoleView(request, source, env);
 }
-export async function openAgentConsoleView(request: AgentConsoleLaunch & { displayLeaseFile: string }, hc: HcClient, env: Readonly<NodeJS.ProcessEnv> = process.env): Promise<AgentConsoleHandle | null> {
+export async function openAgentConsoleView(request: AgentConsoleLaunch & { displayLeaseFile: string }, hc: ConsoleViewClient, env: Readonly<NodeJS.ProcessEnv> = process.env): Promise<AgentConsoleHandle | null> {
   const owner = consoleOwner(request, env); if (!owner) return null;
   if (!request.displayLeaseFile.startsWith('/') && !/^[A-Za-z]:[\\\\/]/.test(request.displayLeaseFile) || request.displayLeaseFile.includes('\0')) throw new HerdrError('console-lease-invalid', 'Console display lease must be absolute');
   const key = consoleKey(owner, request.on);
@@ -266,11 +268,31 @@ export async function openAgentConsoleView(request: AgentConsoleLaunch & { displ
     const store = await retainedStore({ ...request, job: undefined }, hc, env, owner, key);
     const candidates = (await snapshot(hc)).filter(terminal => ownsConsole(terminal, owner, request.on));
     if (candidates.length > 1) throw new HerdrError('console-identity-collision', 'Multiple source console views');
-    const found = candidates[0];
-    if (found && (found.labels['spider.console-id'] !== store.consoleId || found.labels['spider.console-key'] !== key
-      || found.labels[HERDR_LABELS.ownerCore] !== owner.terminal.coreId || found.labels[HERDR_LABELS.ownerTerminal] !== owner.terminal.terminalId))
-      throw new HerdrError('console-identity-mismatch', 'Console view does not match its source owner');
-    let existing: TerminalSummary | undefined = found;
+    const machine = (await hc.machines()).find(machine => machine.state === 'connected' && (machine.name === request.on || machine.aliases.includes(request.on)));
+    if (!machine) throw new HerdrError('machine-unavailable', 'Console execution machine is unavailable');
+    const assertConsoleIdentity = (terminal: TerminalSummary) => {
+      const labels = terminal.labels;
+      if (!ownsConsole(terminal, owner, request.on) || labels['spider.console-id'] !== store.consoleId || labels['spider.console-key'] !== key
+        || labels['spider.view-generation'] !== owner.generation || labels[HERDR_LABELS.ownerCore] !== owner.terminal.coreId || labels[HERDR_LABELS.ownerTerminal] !== owner.terminal.terminalId)
+        throw new HerdrError('console-identity-mismatch', 'Console view does not match its source owner');
+    };
+    const remember = (handle: TerminalHandle) => {
+      const view = { ...handle, ...store }; consoles.set(key, { owner, handle: view, directory: store.directory }); return view;
+    };
+    let existing: TerminalSummary | undefined = candidates[0];
+    let cachedAddress: TerminalAddress | undefined;
+    const cached = consoles.get(key)?.handle;
+    // The run reply can arrive before the next event snapshot contains the new terminal.
+    if (!existing && cached) {
+      if (cached.coreId !== machine.id) throw new HerdrError('console-core-mismatch', 'Cached console source core changed');
+      const address = `${machine.id}/${cached.address.split('/').at(-1)}` as TerminalAddress;
+      try {
+        existing = await hc.get(address);
+        if (existing.address !== address) throw new HerdrError('console-core-mismatch', 'Cached console lookup returned a different address');
+        cachedAddress = cached.address;
+      } catch (error) { if (!consoleMissing(error)) throw error; }
+    }
+    if (existing) assertConsoleIdentity(existing);
     if (existing && (existing.state !== 'live' || existing.labels[HERDR_LABELS.runtime] !== request.target.runtimeSha256)) {
       const retirement = await retireConsole(existing, request, owner, hc);
       if (retirement !== 'replace') throw new HerdrError('console-runtime-unavailable', 'Console runtime must be updated before opening a leased view');
@@ -280,19 +302,29 @@ export async function openAgentConsoleView(request: AgentConsoleLaunch & { displ
     }
     await hc.fileWrite(request.on, join(store.directory, 'view-lease.json'), encodeRuntimePublication({ version: 1, file: request.displayLeaseFile,
       sessionId: owner.sessionId, generation: owner.generation, consoleId: store.consoleId }));
-    const machine = (await hc.machines()).find(machine => machine.state === 'connected' && (machine.name === request.on || machine.aliases.includes(request.on)));
-    if (!machine) throw new HerdrError('machine-unavailable', 'Console execution machine is unavailable');
-    if (existing) { const handle = { ...store, address: existing.address, coreId: machine.id }; consoles.set(key, { owner, handle, directory: store.directory }); return handle; }
-    const handle = await hc.run({ name: 'console-' + createHash('sha256').update(key).digest('hex').slice(0, 20),
-      argv: [request.target.nodePath, request.target.runtimePath, '--console', store.directory, randomUUID(), '--display-lease', request.displayLeaseFile,
-        '--session', owner.sessionId, '--generation', owner.generation, '--console-id', store.consoleId], cwd: null, on: request.on, parent: null,
-      labels: { [HERDR_LABELS.kind]: HERDR_KINDS.remoteConsole, [HERDR_LABELS.session]: owner.sessionId, [HERDR_LABELS.ownerCore]: owner.terminal.coreId,
-        [HERDR_LABELS.ownerTerminal]: owner.terminal.terminalId, [HERDR_LABELS.machine]: request.on, [HERDR_LABELS.runtime]: request.target.runtimeSha256,
-        [HERDR_LABELS.displayName]: (owner.runId ? env.PI_SUBAGENT_RUN_NAME || owner.runId : owner.name || owner.sessionId).replace(/[\x00-\x1f\x7f-\x9f]/g, '').slice(0, Math.max(0, 512 - (' · ' + request.on).length)) + ' @ ' + request.on,
-        'spider.console-key': key, 'spider.console-id': store.consoleId, 'spider.view-generation': owner.generation, ...(owner.runId ? { [HERDR_LABELS.run]: owner.runId } : {}) },
-      background: true, outliveParent: true, noNotify: true });
+    if (existing) return remember({ address: cachedAddress ?? existing.address, coreId: machine.id });
+    const name = 'console-' + createHash('sha256').update(key).digest('hex').slice(0, 20);
+    let handle: TerminalHandle;
+    try {
+      handle = await hc.run({ name,
+        argv: [request.target.nodePath, request.target.runtimePath, '--console', store.directory, randomUUID(), '--display-lease', request.displayLeaseFile,
+          '--session', owner.sessionId, '--generation', owner.generation, '--console-id', store.consoleId], cwd: null, on: request.on, parent: null,
+        labels: { [HERDR_LABELS.kind]: HERDR_KINDS.remoteConsole, [HERDR_LABELS.session]: owner.sessionId, [HERDR_LABELS.ownerCore]: owner.terminal.coreId,
+          [HERDR_LABELS.ownerTerminal]: owner.terminal.terminalId, [HERDR_LABELS.machine]: request.on, [HERDR_LABELS.runtime]: request.target.runtimeSha256,
+          [HERDR_LABELS.displayName]: (owner.runId ? env.PI_SUBAGENT_RUN_NAME || owner.runId : owner.name || owner.sessionId).replace(/[\x00-\x1f\x7f-\x9f]/g, '').slice(0, Math.max(0, 512 - (' · ' + request.on).length)) + ' @ ' + request.on,
+          'spider.console-key': key, 'spider.console-id': store.consoleId, 'spider.view-generation': owner.generation, ...(owner.runId ? { [HERDR_LABELS.run]: owner.runId } : {}) },
+        background: true, outliveParent: true, noNotify: true });
+    } catch (error) {
+      if (!(error instanceof HerdrError) || error.code !== 'name_taken') throw error;
+      const winner = await hc.findLiveTerminalByName?.(machine.id, name);
+      if (!winner) throw error;
+      assertConsoleIdentity(winner);
+      if (winner.state !== 'live' || winner.labels[HERDR_LABELS.runtime] !== request.target.runtimeSha256)
+        throw new HerdrError('console-runtime-unavailable', 'Console runtime must be updated before opening a leased view');
+      handle = { address: winner.address, coreId: machine.id };
+    }
     if (handle.coreId !== machine.id) throw new HerdrError('console-core-mismatch', 'Console source core changed during launch');
-    const view = { ...handle, ...store }; consoles.set(key, { owner, handle: view, directory: store.directory }); return view;
+    return remember(handle);
   });
 }
 /** Console failure is optional; the payload is still launched once through the supervised job port. */

@@ -179,7 +179,9 @@ async function refreshIndex(root: string, ports: WorkspaceImportPorts, index?: s
   }
 }
 
-async function readWorktreeConfig(config: string, ports: WorkspaceImportPorts): Promise<{ key: string; value: string | null }[]> {
+type ConfigEntry = { key: string; value: string | null };
+
+async function readWorktreeConfig(config: string, ports: WorkspaceImportPorts): Promise<ConfigEntry[]> {
   privateDirectory(ports.scratch);
   const directory = mkdtempSync(join(ports.scratch, ".workspace-config-"));
   const file = join(directory, "config");
@@ -193,6 +195,35 @@ async function readWorktreeConfig(config: string, ports: WorkspaceImportPorts): 
     });
   } catch { throw new Error("workspace-config-invalid"); }
   finally { rmSync(directory, { recursive: true, force: true }); }
+}
+
+const portableConfigKeys = new Set(["core.sparsecheckout", "core.sparsecheckoutcone", "index.sparse", "core.filemode", "core.autocrlf", "core.eol"]);
+
+function portableEntries(entries: ConfigEntry[]): string {
+  return JSON.stringify(entries.filter(({ key, value }) => isAllowedWorktreeConfig(key, value))
+    .map(({ key, value }) => [key.toLowerCase(), value]).sort((a, b) => a[0]!.localeCompare(b[0]!)));
+}
+
+async function portableConfig(config: string | null, ports: WorkspaceImportPorts): Promise<string> {
+  return portableEntries(config === null ? [] : await readWorktreeConfig(config, ports));
+}
+
+async function mappedConfigEntries(settings: MappedSettings, ports: WorkspaceImportPorts): Promise<ConfigEntry[]> {
+  return settings.configEntries ??= settings.config.value === null ? [] : await readWorktreeConfig(settings.config.value, ports);
+}
+
+async function mergeWorktreeConfig(settings: MappedSettings, incoming: string | null, ports: WorkspaceImportPorts): Promise<string | null> {
+  const entries = await mappedConfigEntries(settings, ports);
+  if (!entries.some(({ key }) => !portableConfigKeys.has(key.toLowerCase()))) return incoming;
+  const escapeQuotes = (value: string): string => value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  const quoteValue = (value: string): string => `"${escapeQuotes(value)
+    .replace(/\n/g, "\\n").replace(/\t/g, "\\t").replace(/\x08/g, "\\b")}"`;
+  const retained = entries.filter(({ key }) => !portableConfigKeys.has(key.toLowerCase())).map(({ key, value }) => {
+    const first = key.indexOf("."), last = key.lastIndexOf(".");
+    const section = key.slice(0, first), subsection = first === last ? "" : ` "${escapeQuotes(key.slice(first + 1, last))}"`;
+    return `[${section}${subsection}]\n\t${key.slice(last + 1)}${value === null ? "" : ` = ${quoteValue(value)}`}\n`;
+  }).join("");
+  return retained + (incoming ?? "");
 }
 
 async function validateWorktreeConfig(snapshot: WorkspaceSnapshot, ports: WorkspaceImportPorts): Promise<void> {
@@ -654,7 +685,7 @@ async function applyTrees(root: string, before: WorkspaceSnapshot, after: Worksp
     chmodSync(index, 0o600);
     await refreshIndex(root, ports, index);
     if (transition) installSettings(transition.settings, transition.plan.temporary ?? transition.plan.target,
-      transition.plan.temporary ? undefined : transition.modes, transition.journal, transition.plan.temporary ? "temporary" : "target");
+      transition.modes, transition.journal, transition.plan.temporary ? "temporary" : "target");
     await git(ports, root, ["read-tree", "-m", "-u", before.workingTree, after.workingTree], index);
     if (transition?.plan.temporary) installSettings(transition.settings, transition.plan.target, transition.modes, transition.journal, "target");
     await finishTrees(root, after, ports);
@@ -663,7 +694,7 @@ async function applyTrees(root: string, before: WorkspaceSnapshot, after: Worksp
 
 type LocalSetting = { value: string | null; mode: number | null };
 type MappedSettings = { configPath: string; sparsePath: string; config: LocalSetting; sparse: LocalSetting;
-  effectiveSparse: { enabled: boolean; cone: boolean | null } };
+  configEntries?: ConfigEntry[]; effectiveSparse: { enabled: boolean; cone: boolean | null } };
 
 function readLocalSetting(path: string): LocalSetting {
   if (!isAbsolute(path) || resolve(path) !== path) throw new Error("workspace-config-unsafe");
@@ -718,6 +749,13 @@ function mappedSettingDifferences(actual: MappedSettings, expected: SettingValue
 function assertMappedSettings(actual: MappedSettings, expected: SettingValues & { sparse?: WorkspaceSnapshot["sparse"] }, reason = "workspace-config-diverged"): void {
   const differences = mappedSettingDifferences(actual, expected);
   if (differences.length) throw new Error(`${reason}: ${differences.join(", ")}`);
+}
+
+async function assertPortableMappedSettings(actual: MappedSettings, expected: SettingValues & { sparse?: WorkspaceSnapshot["sparse"] },
+  ports: WorkspaceImportPorts, reason = "workspace-config-diverged"): Promise<void> {
+  if (actual.config.value === expected.worktreeConfig) return assertMappedSettings(actual, expected, reason);
+  assertMappedSettings({ ...actual, config: { ...actual.config, value: portableEntries(await mappedConfigEntries(actual, ports)) } },
+    { ...expected, worktreeConfig: await portableConfig(expected.worktreeConfig, ports) }, reason);
 }
 
 function writeLocalSetting(path: string, value: string | null, mode: number | null, expected?: LocalSetting): void {
@@ -829,6 +867,7 @@ async function settingsPlan(snapshot: WorkspaceSnapshot, settings: MappedSetting
   if (setEnabled || setCone) {
     config = `${config ?? ""}\n[core]\n${setEnabled ? `\tsparseCheckout = ${targetSparse}\n` : ""}${setCone ? `\tsparseCheckoutCone = ${targetCone}\n` : ""}`;
   }
+  if (!exact) config = await mergeWorktreeConfig(settings, config, ports);
   const target = { worktreeConfig: config, sparsePatterns: snapshot.sparsePatterns };
   const original = { worktreeConfig: settings.config.value, sparsePatterns: settings.sparse.value };
   if (target.worktreeConfig === original.worktreeConfig && target.sparsePatterns === original.sparsePatterns) return null;
@@ -909,7 +948,7 @@ async function createCheckout(snapshot: WorkspaceSnapshot, destination: string, 
   if (plan) {
     journal = beginSettingsTransition(snapshot, destination, common, settings, plan, await treeEvidence(destination, ports), false, false, ports);
     ports.journal.record(snapshot.moveId, "workspace-config-target", { root: destination, digest: snapshotDigest(snapshot), ...plan.target });
-    installSettings(settings, plan.target, undefined, journal);
+    installSettings(settings, plan.target, plan.modes, journal);
   }
   await git(ports, destination, ["read-tree", "-m", "-u", snapshot.workingTree]);
   await finishTrees(destination, snapshot, ports);
@@ -1049,8 +1088,8 @@ function beginSettingsTransition(snapshot: WorkspaceSnapshot, root: string, comm
   if (beforeView?.sparse.enabled && beforeView.sparsePatterns === null) throw new Error("workspace-config-invalid: sparsePatterns");
   const t: SettingsJournal = { transitionId: randomUUID(), root, common: realpathSync(common), stage: snapshot.stage,
     digest: snapshotDigest(snapshot), snapshotJson: JSON.stringify(snapshot), snapshot,
-    original: settingState(plan.original, plan.modes), temporary: temporary && plan.temporary ? plannedState(plan.temporary) : null,
-    target: plannedState(plan.target), before, beforeApplied, beforeView };
+    original: settingState(plan.original, plan.modes), temporary: temporary && plan.temporary ? plannedState(plan.temporary, plan.modes) : null,
+    target: plannedState(plan.target, plan.modes), before, beforeApplied, beforeView };
   if (!sameSettings(readRecoveryState(settings), t.original)) throw new Error("workspace-config-diverged: settings changed");
   ports.journal.record(snapshot.moveId, "workspace-settings-transition", {
     version: 1, transitionId: t.transitionId, root: t.root, common: t.common, stage: t.stage, digest: t.digest,
@@ -1527,14 +1566,13 @@ export async function prepareWorkspace(snapshot: WorkspaceSnapshot, destination:
         await guardSparseExpansion(destination, base, snapshot, quarantine);
       }
       if (base && settings) {
-        assertMappedSettings(settings, expectedInstalled(started && resumeWorking && !recovered ? snapshot : base, destination, ports));
+        await assertPortableMappedSettings(settings, expectedInstalled(started && resumeWorking && !recovered ? snapshot : base, destination, ports), ports);
       }
       const headTree = text(await git(quarantine, repository, ["rev-parse", "--verify", `${snapshot.head}^{tree}`]));
       await verifyNormalization(snapshot, headTree, base, repository, exists ? destination : repository, quarantine);
       await verifyLfs([headTree, snapshot.indexTree, snapshot.workingTree], repository, repositoryCommon, quarantine);
     });
     if (base && !resumeWorking) assertTrees(await inspectTrees(destination, ports), base, divergence);
-    if (base) await validateWorktreeConfig(base, ports);
     const plan = settings ? await settingsPlan(snapshot, settings, destination, ports) : null;
     try {
       if (snapshot.stage === "pre") await git(ports, repository, ["fetch", "--quiet", "origin"]);
@@ -1580,10 +1618,10 @@ export async function prepareWorkspace(snapshot: WorkspaceSnapshot, destination:
       if (plan.target.worktreeConfig !== null) await enableWorktreeConfig(repository, snapshot.moveId, ports);
     }
     if (resumeWorking) {
-      if (plan && settings) installSettings(settings, plan.target, undefined, settingsJournal);
+      if (plan && settings) installSettings(settings, plan.target, plan.modes, settingsJournal);
       await finishTrees(destination, snapshot, ports);
     } else if (base) {
-      const transition = plan && settings ? { settings, plan, modes: { worktreeMode: 0o600, sparseMode: 0o600 }, journal: settingsJournal } : undefined;
+      const transition = plan && settings ? { settings, plan, modes: plan.modes, journal: settingsJournal } : undefined;
       await applyTrees(destination, base, snapshot, ports, transition);
     } else settingsJournal = await createCheckout(snapshot, destination, repository, repositoryCommon, ports, resumeEmpty);
     await restoreBranch(destination, snapshot, ports);
@@ -1623,7 +1661,7 @@ export async function abortWorkspace(prepared: PreparedWorkspace, ports: Workspa
     if (!aborted && recorded.previous && actions.some(entry => entry.action === "workspace-abort-start" && entry.result.root === prepared.root)) {
       let restored = false;
       try {
-        assertMappedSettings(await mappedSettings(prepared.root, ports), recorded.previous, "workspace-abort-diverged");
+        await assertPortableMappedSettings(await mappedSettings(prepared.root, ports), recorded.previous, ports, "workspace-abort-diverged");
         assertTrees(await inspectTrees(prepared.root, ports), recorded.previous, "workspace-abort-diverged");
         restored = true;
       } catch (error) { if (!(error instanceof Error) || !error.message.startsWith("workspace-abort-diverged")) throw error; }
@@ -1636,13 +1674,16 @@ export async function abortWorkspace(prepared: PreparedWorkspace, ports: Workspa
     if (recorded.previous) {
       const settings = await mappedSettings(prepared.root, ports);
       const expected = aborted ? recorded.previous : expectedInstalled(recorded.snapshot, prepared.root, ports);
-      assertMappedSettings(settings, expected, "workspace-abort-diverged");
+      if (aborted) await assertPortableMappedSettings(settings, expected, ports, "workspace-abort-diverged");
+      else assertMappedSettings(settings, expected, "workspace-abort-diverged");
       if (!aborted && originalRow) {
         const original = journalSettings(originalRow.result), modes = journalModes(originalRow.result);
-        if (original.worktreeConfig !== recorded.previous.worktreeConfig || original.sparsePatterns !== recorded.previous.sparsePatterns) {
+        if (original.worktreeConfig !== recorded.previous.worktreeConfig &&
+            await portableConfig(original.worktreeConfig, ports) !== await portableConfig(recorded.previous.worktreeConfig, ports) ||
+            original.sparsePatterns !== recorded.previous.sparsePatterns) {
           throw new Error("workspace-journal-invalid");
         }
-        const plan = await settingsPlan(recorded.previous, settings, prepared.root, ports, true);
+        const plan = await settingsPlan({ ...recorded.previous, worktreeConfig: original.worktreeConfig }, settings, prepared.root, ports, true);
         if (plan) transition = { settings, plan, modes };
       }
     }

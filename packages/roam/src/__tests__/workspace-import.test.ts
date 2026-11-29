@@ -63,7 +63,7 @@ type LfsVariant = { indexTree: string; workingTree: string; refs: readonly strin
 const lfsBytes = Buffer.from([0, 3, 255, 17, 0, 128, 12, 9]);
 const templateLfs = new Map<LfsLocation, LfsVariant>();
 let templateRoot: string, templateHead: string, templateTree: string;
-let templateSnapshot: WorkspaceSnapshot, templatePrevious: WorkspaceSnapshot, templateFinal: WorkspaceSnapshot, templateFinalArtifact: string;
+let templateSnapshot: WorkspaceSnapshot, templatePrevious: WorkspaceSnapshot, templateLocalPrevious: WorkspaceSnapshot, templateFinal: WorkspaceSnapshot, templateFinalArtifact: string;
 let templateSparse: WorkspaceSnapshot, templateSparseArtifact: string;
 let templateSparseFull: WorkspaceSnapshot, templateSparseFullArtifact: string;
 let templatePreparedDigest: string, templateSparsePreparedDigest: string;
@@ -99,6 +99,12 @@ beforeAll(async () => {
   templatePrevious = { ...await snapshotWorkspace({ root: destination, cwd: destination, repoKey: "fixture-repo",
     workspaceId: "fixture-workspace", moveId: "previous-move", stage: "final", writers: [] }, capturePorts),
     refs: [], bundle: { kind: "ready", artifactId: "previous-bundle", byteLength: 1 } };
+  const localDestination = join(templateRoot, "local-destination");
+  cpSync(destination, localDestination, { recursive: true });
+  git(localDestination, "sparse-checkout", "set", "--cone");
+  appendFileSync(join(localDestination, ".git", "config.worktree"), "\n[checkout]\n\tworkers = 8\n");
+  templateLocalPrevious = await snapshotWorkspace({ root: localDestination, cwd: localDestination, repoKey: templatePrevious.repoKey,
+    workspaceId: templatePrevious.workspaceId, moveId: "previous-move", stage: "final", writers: [] }, capturePorts);
   writeFileSync(join(source, "tracked.txt"), "unpushed\n");
   git(source, "commit", "-q", "-a", "-m", "unpushed");
   const head = git(source, "rev-parse", "HEAD");
@@ -521,6 +527,38 @@ function sparseSnapshot(f: Fixture): WorkspaceSnapshot {
   return { ...templateSparse, root: f.snapshot.root };
 }
 
+it("returns to an exported sparse checkout while preserving local-only config", async () => {
+  const f = fixture();
+  const local = join(templateRoot, "local-destination", ".git"), dest = join(f.destination, ".git");
+  for (const file of ["config.worktree", "info/sparse-checkout", "index"]) copyFileSync(join(local, file), join(dest, file));
+  appendFileSync(join(dest, "config"), "\n[extensions]\n\tworktreeConfig = true\n");
+  const previous = { ...templateLocalPrevious, root: f.destination };
+  expect(previous.worktreeConfig).not.toContain("workers");
+  expect(git(f.destination, "config", "--worktree", "--type=bool", "core.sparseCheckout")).toBe("true");
+  f.setPrevious(previous);
+  const { prepareWorkspace } = await import("../workspace-import");
+  await prepareWorkspace(f.snapshot, f.destination, f.ports);
+  expect(git(f.destination, "config", "--worktree", "checkout.workers")).toBe("8");
+  expect(git(f.destination, "config", "--worktree", "--type=bool", "core.sparseCheckout")).toBe("false");
+}, 5000);
+
+it("accepts a legacy base with local-only keys but refuses them in incoming config", async () => {
+  const f = fixture();
+  const local = '[checkout]\n\tworkers = 8\n[custom "a\\"b"]\n\tnote = "line\\nquote\\"value"\n\tnote\n[index]\n\tsparse = false\n';
+  withMappedConfig(f, local, null);
+  chmodSync(join(f.destination, ".git", "config.worktree"), 0o640);
+  const { prepareWorkspace } = await import("../workspace-import");
+  await expect(prepareWorkspace({ ...f.snapshot, worktreeConfig: local }, f.destination, f.ports))
+    .rejects.toThrow(/workspace-config-unsafe/);
+  expect(readFileSync(join(f.destination, ".git", "config.worktree"), "utf8")).toBe(local);
+  await prepareWorkspace(f.snapshot, f.destination, f.ports);
+  expect(git(f.destination, "config", "--worktree", "checkout.workers")).toBe("8");
+  expect(command(f.destination, ["git", "config", "--worktree", "--null", "--get-all", 'custom.a"b.note']))
+    .toEqual(Buffer.from('line\nquote"value\0\0'));
+  expect(statSync(join(f.destination, ".git", "config.worktree")).mode & 0o777).toBe(0o640);
+  expect(() => git(f.destination, "config", "--worktree", "index.sparse")).toThrow();
+}, 5000);
+
 it("refuses an invalid saved branch before touching the checkout", async () => {
   const f = fixture(), snapshot = { ...f.snapshot, branch: "refs/heads/bad..name" };
   const before = readFileSync(join(f.destination, ".git", "index"));
@@ -599,7 +637,7 @@ it("round-trips sparse checkout settings captured from a real Git worktree", asy
   const { prepareWorkspace } = await import("../workspace-import");
   await prepareWorkspace({ ...captured, prerequisites: [f.previous.head],
     bundle: { kind: "ready", artifactId: "incoming-bundle", byteLength: statSync(artifact).size } }, f.destination, f.ports);
-  expect(readFileSync(join(f.destination, ".git", "config.worktree"), "utf8")).toBe(sourceConfig);
+  expect(readFileSync(join(f.destination, ".git", "config.worktree"), "utf8")).toBe(captured.worktreeConfig);
   expect(git(f.destination, "config", "--worktree", "--type=bool", "--get", "index.sparse")).toBe("true");
   expect(readFileSync(join(f.destination, "keep", "item.txt"), "utf8")).toBe("keep item\n");
   expect(git(f.destination, "ls-files", "-t", "skip/item.txt")).toBe("S skip/item.txt");
@@ -758,13 +796,14 @@ it("requires Git 2.41 for non-cone sparse rules without mutating the checkout", 
   expect(existsSync(join(f.destination, "skip", "item.txt"))).toBe(false);
 }, 5000);
 
-it("abort restores prior mapped sparse and worktree config byte for byte", async () => {
-  const f = fixture(), oldConfig = "[core]\n\tsparseCheckout = false\n[index]\n\tsparse = false\n", oldSparse = "/*\n!/*/\n/old/\n";
+it("abort restores prior mapped sparse and local worktree config byte for byte", async () => {
+  const f = fixture(), oldConfig = "[checkout]\n\tworkers = 8\n[core]\n\tsparseCheckout = false\n[index]\n\tsparse = false\n", oldSparse = "/*\n!/*/\n/old/\n";
   withMappedConfig(f, oldConfig, oldSparse);
   const snapshot = sparseSnapshot(f);
   const { prepareWorkspace, abortWorkspace } = await import("../workspace-import");
   const prepared = await prepareWorkspace(snapshot, f.destination, f.ports);
-  expect(readFileSync(join(f.destination, ".git", "config.worktree"), "utf8")).toBe(snapshot.worktreeConfig);
+  expect(git(f.destination, "config", "--worktree", "checkout.workers")).toBe("8");
+  expect(git(f.destination, "config", "--worktree", "--type=bool", "core.sparseCheckout")).toBe("true");
   await abortWorkspace(prepared, f.ports);
   expect(readFileSync(join(f.destination, ".git", "config.worktree"), "utf8")).toBe(oldConfig);
   expect(readFileSync(join(f.destination, ".git", "info", "sparse-checkout"), "utf8")).toBe(oldSparse);
@@ -772,10 +811,10 @@ it("abort restores prior mapped sparse and worktree config byte for byte", async
 }, 5000);
 
 it.each(["worktreeConfig", "sparsePatterns"] as const)("refuses a mapped checkout with changed %s without listing values", async setting => {
-  const f = fixture(), oldConfig = "[core]\n\tsparseCheckout = false\n", oldSparse = "/*\n!/*/\n/old/\n";
+  const f = fixture(), oldConfig = "[core]\n\tsparseCheckout = false\n[index]\n\tsparse = false\n", oldSparse = "/*\n!/*/\n/old/\n";
   withMappedConfig(f, oldConfig, oldSparse);
   const file = setting === "worktreeConfig" ? join(f.destination, ".git", "config.worktree") : join(f.destination, ".git", "info", "sparse-checkout");
-  writeFileSync(file, setting === "worktreeConfig" ? "[core]\n\tsparseCheckout = false\n[fixture]\n\tmarker = PRIVATE-VALUE\n" : "/PRIVATE-VALUE/\n");
+  writeFileSync(file, setting === "worktreeConfig" ? "[core]\n\tsparseCheckout = false\n[index]\n\tsparse = true\n" : "/PRIVATE-VALUE/\n");
   const { prepareWorkspace } = await import("../workspace-import");
   let failure: unknown;
   try { await prepareWorkspace(f.snapshot, f.destination, f.ports); } catch (error) { failure = error; }

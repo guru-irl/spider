@@ -99,23 +99,6 @@ function reportedConfigKey(name: string): string {
   // Subsection names can contain arbitrary local or private data.
   return first === last ? name : `${name.slice(0, first)}.<redacted>.${name.slice(last + 1)}`;
 }
-function stripConfigComments(config: string): string {
-  let result = "", quoted = false, escaped = false, comment = false;
-  for (const char of config) {
-    if (comment) {
-      if (char === "\n") { comment = false; result += char; }
-    } else if (escaped) {
-      result += char; escaped = false;
-    } else if (char === "\\") {
-      result += char; escaped = true;
-    } else if (char === '"') {
-      result += char; quoted = !quoted;
-    } else if (!quoted && (char === "#" || char === ";")) {
-      comment = true;
-    } else result += char;
-  }
-  return result;
-}
 async function filteredWorktreeConfig(ports: GitPorts, root: string, source: string, privateDir: string): Promise<{ config: string | null; dropped: string[] }> {
   if (!(await present(source))) return { config: null, dropped: [] };
   const info = await lstat(source);
@@ -137,10 +120,7 @@ async function filteredWorktreeConfig(ports: GitPorts, root: string, source: str
     // Allowed names have no subsections and allowed values are simple literals.
     allowed.push(`[${section}]\n\t${key}${value === null ? "" : ` = ${value}`}\n`);
   }
-  // Keep the text of already-portable settings for mapped checkout comparisons.
-  // When filtering, render only the allowed entries in their original order.
-  const config = dropped.size ? allowed.join("") : stripConfigComments(await readFile(file, "utf8"));
-  return { config, dropped: [...dropped] };
+  return { config: allowed.join(""), dropped: [...dropped] };
 }
 interface Entry { mode: string; oid: string; path: string; stage: number }
 const decoder = new TextDecoder("utf-8", { fatal: true });

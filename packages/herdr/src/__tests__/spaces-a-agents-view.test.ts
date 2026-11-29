@@ -130,7 +130,7 @@ function fixture(version: SpacesAVersion, options: { presented?: boolean; checki
     spawn(fn: (cx: any) => unknown) { return fn(cx); },
   };
   if (options.clipboard === false) delete cx.write_to_clipboard;
-  const props = { modId: 'spider-agents', labelContract: HerdrLabelContract, retention: { completedHours: 24, completedRows: 50 }, machines: [{ name: 'box-5.invalid' }], nodePath: 'node', cliPath: 'cli', feedRoot: options.feedRoot ? '/fixture/feeds' : undefined, sortMenu: options.sortMenu ?? false };
+  const props = { modId: 'spider-agents', localMachineName: 'desk-fixture', labelContract: HerdrLabelContract, retention: { completedHours: 24, completedRows: 50 }, machines: [{ name: 'box-5.invalid' }], nodePath: 'node', cliPath: 'cli', feedRoot: options.feedRoot ? '/fixture/feeds' : undefined, sortMenu: options.sortMenu ?? false };
   const host = {
     ...children, ...look, ...feed, ...grouping, ...connections, ...consoleGroups, ...navigation, ...paneServiceState, ...moves, describeOpenFailure,
     createFeedReader: () => ({ read: async () => ({ feeds: [], errors: [] }), close: async () => { readerClosed++; } }),
@@ -1229,7 +1229,7 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     const localHeading = byId(root, 'machine:')!, remoteHeading = byId(root, 'machine:box-3.invalid')!;
     expect(localHeading.children.flatMap(all).some(node => node.svg === 'mods/workspace-chrome/monitor.svg')).toBe(true);
     expect(remoteHeading.children.flatMap(all).some(node => node.svg === 'mods/workspace-chrome/server.svg')).toBe(true);
-    expect(call(localHeading, 'tooltip')).toEqual(['This computer · connected']);
+    expect(call(localHeading, 'tooltip')).toEqual(['desk-fixture · connected']);
     expect(call(remoteHeading, 'tooltip')).toEqual(['box-3.invalid · needs login']);
     expect(byId(root, 'machine-reconnect-local')).toBeUndefined();
     byId(root, 'machine-login-copy-box-3.invalid')!.events.on_click({}, test.cx);

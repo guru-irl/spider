@@ -22,6 +22,11 @@ test('missing or unavailable foreground cwd is null', () => {
 test('remote Windows cwd remains a foreign absolute path', () => {
   for (const cwd of ['C:\\work\\project', '\\\\server.invalid\\share\\project', '/home/example/work']) expect(parsePaneTerminal({ ...terminalFixture, foreground: { cwd } }).currentCwd).toBe(cwd);
 });
+test('session accents are projected as display metadata, not pane identity', () => {
+  const facts = parsePaneTerminal({ ...terminalFixture, labels: { ...terminalFixture.labels, 'spider.session-accent': 'session-id:#86efac' } });
+  expect(facts.terminal.labels['spider.session-accent']).toBe('session-id:#86efac');
+  expect(facts.identityLabels).not.toHaveProperty('spider.session-accent');
+});
 test('disconnected configured machine remains a disabled choice', () => {
   const choices = parseMachineChoices({ machines: [] }, ['box-1.invalid'], local);
   expect(choices[0]).toMatchObject({ alias: null, label: 'This computer', coreId: 'core-local' });

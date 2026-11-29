@@ -96,6 +96,14 @@ const flippedMoon = [
 ];
 
 for (const version of ['0.1.12', '0.1.13', '0.1.16', '0.1.18'] as const) {
+  test(`${version} keeps the non-pi animation but hides it in a working pi pane`, async () => {
+    const source = (await sources(version)).pane;
+    const animations = (program: { key?: string; name: string; icon: string }) =>
+      all(render(source, 'pane', 'working', { program, sidebarWidth: 268 })).filter(node => node.styles.frames);
+    expect(animations({ key: 'pi', name: 'Pi', icon: 'pi.svg' })).toHaveLength(0);
+    expect(animations({ name: 'Pi', icon: 'pi.svg' })).toHaveLength(0);
+    expect(animations({ key: 'shell', name: 'Shell', icon: 'shell.svg' })).toHaveLength(1);
+  });
   for (const mod of ['agents', 'tabs', 'pane'] as const) {
     test(`${version} ${mod} shows Spider's moon only while working`, async () => {
       const source = (await sources(version))[mod];

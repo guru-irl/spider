@@ -6,7 +6,7 @@ import { expect, it, vi } from 'vitest';
 import { createUiModules, initView, strictInit } from './strict-mod-api.mjs';
 import { chooseMenuProgram, consumeMenuTicket, issueMenuTicket } from '../../assets/machines/actions.js';
 
-const local = { key: 'local', alias: null, label: 'This computer', coreId: 'core-local', machineId: null, state: 'connected' };
+const local = { key: 'local', alias: null, label: 'desk-fixture', coreId: 'core-local', machineId: null, state: 'connected' };
 const remote = { key: 'box-1.invalid', alias: 'box-1.invalid', label: 'box-1.invalid', coreId: 'core-remote', machineId: 'machine-1', state: 'connected' };
 const down = { key: 'box-2.invalid', alias: 'box-2.invalid', label: 'box-2.invalid', coreId: null, machineId: null, state: 'disconnected' };
 const target = { coreId: 'core-remote', terminalId: 't1', address: 'box-1.invalid/t1', createdMs: 1, identityLabels: {}, alias: 'box-1.invalid', machineId: 'machine-1', kind: 'terminal', sessionId: null, generation: null, homeEpoch: null, runId: null, consoleId: null, name: null, cwd: null };
@@ -99,7 +99,7 @@ it('picker defaults to focused execution machine', async () => {
   const h = host(); await h.view.ready;
   const root = h.view.render();
   expect(text(root)).toContain('Choose machine');
-  expect(text(root)).toContain('This computer');
+  expect(text(root)).toContain('desk-fixture');
   expect(byId(root, 'machine-box-1.invalid').styles.bg[0]).toBe('#ffffff14');
   expect(h.view.rows().find((row: any) => row.key === 'box-2.invalid').enabled).toBe(false);
 });
@@ -108,7 +108,7 @@ it('filter preserves the selectable default', async () => {
   const h = host(); await h.view.ready;
   h.inputs[0].valueText = 'box'; h.inputs[0].handlers.change({}, h.cx);
   expect(byId(h.view.render(), 'machine-box-1.invalid').styles.bg[0]).toBe('#ffffff14');
-  h.inputs[0].valueText = 'computer'; h.inputs[0].handlers.change({}, h.cx);
+  h.inputs[0].valueText = 'desk'; h.inputs[0].handlers.change({}, h.cx);
   expect(byId(h.view.render(), 'machine-local').styles.bg[0]).toBe('#ffffff14');
 });
 

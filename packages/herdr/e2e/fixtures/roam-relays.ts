@@ -13,9 +13,10 @@ import { writeLocal } from '@spider/db-core/roam/local-state';
 import { mapWorkspace } from '@spider/db-core/roam/repo-map';
 import { seedSession } from '@spider/db-core/roam/seed';
 import { requestV0Broker } from '@spider/intercom/broker/roam-v0-client';
+import type { V0Reply } from '@spider/intercom/roam-v0';
 import { DEFAULT_LIMITS } from '@spider/roam/contracts';
 import { createHomeStore } from '@spider/roam/relocate/home';
-import type { RelocateId, RunningHome, SessionId, SessionPlacement } from '@spider/roam/relocate/types';
+import type { RelocateHome, RelocateId, RunningHome, SessionId, SessionPlacement } from '@spider/roam/relocate/types';
 import { readLocalIdentity } from '@spider/roam/runtime';
 import { createStorePort } from '@spider/roam/stores';
 import { stageRoamDestination } from './roam-destination.js';
@@ -37,8 +38,8 @@ const SENDER_ALIAS = 'dest.invalid';
 const TARGET_ALIAS = 'target.invalid';
 const quote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
 
-interface Core { side: string; namespace: string; socket: string; env: Record<string, string>; coreId: string; pid: number }
-interface Machine { machineId: string; alias: string; core: Core; root: string; agent: string; cli: string; env: Record<string, string> }
+export interface V0FixtureCore { side: string; namespace: string; socket: string; env: Record<string, string>; coreId: string; pid: number }
+export interface V0FixtureMachine { machineId: string; alias: string; core: V0FixtureCore; root: string; agent: string; cli: string; env: Record<string, string> }
 export interface RelayEndpoint { id: string; machineId: string; alias: string; pi: RpcDriver; root: string; agent: string; file: string }
 interface DoctorObservation { result: InvokeResult; diagnostics: { reason: string }[] }
 type RelayStart = { kind: 'up'; doctor: DoctorObservation; reason: string };
@@ -61,7 +62,7 @@ function checked(result: HcResult, what: string): Record<string, unknown> {
   return result.json as Record<string, unknown>;
 }
 
-async function extraCore(suite: Suite, namespace: 'b' | 'c', side: 'relay-target' | 'relay-backup'): Promise<Core> {
+export async function extraCore(suite: Suite, namespace: 'b' | 'c', side: 'relay-target' | 'relay-backup' | 'direct-target'): Promise<V0FixtureCore> {
   const cores = suite.cores!;
   const env: Record<string, string> = { ...cores.dest.env, HC_SESSION: namespace, HOME: suite.ownPath(join(suite.root, `h${namespace}`)),
     TMPDIR: suite.ownPath(join(suite.root, `t${namespace}`)), XDG_CONFIG_HOME: suite.ownPath(join(suite.root, `c${namespace}`)) };
@@ -85,7 +86,7 @@ async function extraCore(suite: Suite, namespace: 'b' | 'c', side: 'relay-target
   return { side, namespace, socket, env, coreId: core.id, pid: status.pid };
 }
 
-async function viaRoute(suite: Suite, destination: Core, index: 2 | 3): Promise<string> {
+export async function viaRoute(suite: Suite, destination: V0FixtureCore, index: 2 | 3): Promise<string> {
   const descriptor = suite.ownPath(join(suite.root, `via-i${index}.json`));
   const via = suite.ownPath(join(suite.root, 'bin', `via-i${index}`));
   await writeFile(descriptor, JSON.stringify({ root: suite.root, env: destination.env, log: suite.cores!.viaLog,
@@ -95,7 +96,7 @@ async function viaRoute(suite: Suite, destination: Core, index: 2 | 3): Promise<
   return via;
 }
 
-async function stageMachine(suite: Suite, core: Core, machineId: string, alias: string, name: string): Promise<Machine> {
+export async function stageMachine(suite: Suite, core: V0FixtureCore, machineId: string, alias: string, name: string): Promise<V0FixtureMachine> {
   const base = suite.ownPath(join(suite.root, name)), root = suite.ownPath(join(base, 'g'));
   await mkdir(base, { recursive: true, mode: 0o700 });
   const staged = await stageRoamDestination({ root: base, sourceAgent: suite.directories.PI_CODING_AGENT_DIR,
@@ -110,11 +111,11 @@ async function stageMachine(suite: Suite, core: Core, machineId: string, alias: 
   return { machineId, alias, core, root, agent: staged.agent, cli: staged.cli, env };
 }
 
-async function configureMachine(suite: Suite, machine: Machine, role: 'hub' | 'box'): Promise<void> {
+export async function configureMachine(suite: Suite, machine: V0FixtureMachine, role: 'hub' | 'box', hubMachineId: string): Promise<void> {
   for (const directory of [join(machine.root, 'roam'), join(machine.root, 'herdr')]) await mkdir(directory, { recursive: true, mode: 0o700 });
   await writeFile(join(machine.root, 'roam', 'machine.json'), JSON.stringify({ machineId: machine.machineId }), { mode: 0o600 });
   await writeFile(join(machine.root, 'roam', 'config.json'), JSON.stringify({ enabled: true, role, machineId: machine.machineId,
-    hubMachineId: RELAY_ID, peers: [], discoveryRoots: [], coreUnit: 'fixture.service',
+    hubMachineId, peers: [], discoveryRoots: [], coreUnit: 'fixture.service',
     intercom: { enabled: false, machineAlias: machine.alias } }), { mode: 0o600 });
   await writeFile(join(machine.root, 'herdr', 'config.json'), JSON.stringify({ app: { binary: join(suite.root, 'closed-app'), home: suite.directories.HERDR_APP_HOME },
     core: { binary: suite.cores!.wrapper, config: join(suite.root, 'core.toml') }, globalRoot: machine.root,
@@ -126,6 +127,129 @@ async function configureMachine(suite: Suite, machine: Machine, role: 'hub' | 'b
   } finally { db.close(); }
 }
 
+export async function stageV0Homes(suite: Suite, label: string, hub: V0FixtureMachine,
+  machines: readonly V0FixtureMachine[], sessionMachines: readonly V0FixtureMachine[]): Promise<{
+    ids: SessionId[]; homes: RunningHome[]; files: string[]; cwds: string[]; placements: SessionPlacement[];
+  }> {
+  const ids = sessionMachines.map(() => randomUUID() as SessionId);
+  const homes: RunningHome[] = [];
+  const hubDb = openDb(join(hub.root, 'spider.db'));
+  try {
+    const store = createHomeStore({ db: hubDb, hubMachineId: hub.machineId, localMachineId: hub.machineId });
+    for (const [index, machine] of sessionMachines.entries()) {
+      const initial = await store.initialize(ids[index], hub.machineId);
+      if (machine === hub) { homes.push(initial); continue; }
+      const moving = { ...initial, state: 'moving', destination: machine.machineId, moveId: `v0-${randomUUID()}` as RelocateId, epoch: initial.epoch + 1 } as const;
+      const running: RunningHome = { ...moving, state: 'running', machineId: machine.machineId, destination: null, epoch: moving.epoch + 1 };
+      expect(await store.compareAndSwap(initial, moving)).toMatchObject({ kind: 'applied' });
+      expect(await store.compareAndSwap(moving, running)).toEqual({ kind: 'applied', home: running });
+      homes.push(running);
+    }
+  } finally { hubDb.close(); }
+  for (const machine of machines.filter(machine => machine !== hub)) {
+    const db = openDb(join(machine.root, 'spider.db'));
+    try {
+      const insert = db.prepare('INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at,state,destination) VALUES (?,?,?,?,?,?,?)');
+      for (const home of homes) insert.run(home.sessionId, home.machineId, home.epoch, home.moveId, home.updatedAt, home.state, home.destination);
+    } finally { db.close(); }
+  }
+  const files: string[] = [], cwds: string[] = [], placements: SessionPlacement[] = [];
+  for (const [index, machine] of sessionMachines.entries()) {
+    const cwd = await suite.project(`${label}-${index}`), file = suite.ownPath(join(machine.agent, 'sessions', `${ids[index]}.jsonl`));
+    await writeFile(file, [
+      { type: 'session', version: 3, id: ids[index], cwd, timestamp: '2026-01-01T00:00:00Z' },
+      { type: 'message', id: 'seed', parentId: null, timestamp: '2026-01-01T00:00:00Z', message: { role: 'user', content: 'fixture history', timestamp: 1 } },
+    ].map(row => JSON.stringify(row)).join('\n') + '\n', { mode: 0o600 });
+    const repoKey = randomUUID(), workspaceId = randomUUID();
+    const worktree = `worktree:${repoKey}:${workspaceId}` as const;
+    const placement: SessionPlacement = { sessionId: ids[index], machineId: machine.machineId, historyMachine: hub.machineId,
+      repoKey, workspaceId, repository: cwd, cwd, file, stores: ['global', worktree] };
+    const db = openDb(join(machine.root, 'spider.db'));
+    try {
+      // Seed the hub history and import it into each box before Pi claims its home.
+      const incoming = createStorePort(readLocalIdentity(machine.root), db, { unmappedWorktree: worktree });
+      try {
+        if (machine === hub) {
+          const { db: source } = incoming.openStore(worktree);
+          source.prepare('INSERT INTO sessions(id,started_at) VALUES (?,1)').run(ids[index]);
+          seedSession(source, ids[index], homes[index].epoch, worktree, DEFAULT_LIMITS.hardBatchBytes);
+        } else {
+          const source = openDb(suite.ownPath(join(suite.root, `origin-${label}-${index}.db`)));
+          try {
+            migrate(source, 'worktree', { machineId: hub.machineId, globalRoot: hub.root });
+            // Stand in for the source Pi's startup row (packages/host/src/hooks.ts:155).
+            source.prepare('INSERT INTO sessions(id,started_at) VALUES (?,1)').run(ids[index]);
+            seedSession(source, ids[index], 1, worktree, DEFAULT_LIMITS.hardBatchBytes);
+            const batch = await exportBatch(source, { after: 0, targetBytes: DEFAULT_LIMITS.targetBatchBytes, batchId: randomUUID() },
+              createExportPolicy((_file, machineId) => ({ machineId, reference: 'unavailable' })));
+            try {
+              await incoming.accept(worktree, batch);
+            } finally { await unlink(batch.file); }
+          } finally { source.close(); }
+        }
+      } finally { incoming.close(); }
+      await mapWorkspace(db, { repoKey, workspaceId, path: cwd });
+      writeLocal(db, 'relocate-managed', ids[index], placement);
+    } finally { db.close(); }
+    files.push(file); cwds.push(cwd); placements.push(placement);
+  }
+  return { ids, homes, files, cwds, placements };
+}
+
+export async function observeV0Homes(hub: V0FixtureMachine, machines: readonly V0FixtureMachine[], ids: readonly SessionId[],
+  homes: readonly RunningHome[]): Promise<{ machine: string; alias: string; homes: (RelocateHome | null)[] }[]> {
+  const homeObservations = [];
+  for (const machine of machines) {
+    const db = openDb(join(machine.root, 'spider.db'), { fileMustExist: true });
+    try {
+      const store = createHomeStore({ db, hubMachineId: hub.machineId, localMachineId: machine.machineId });
+      const observed = await Promise.all(ids.map(id => store.read(id)));
+      expect(observed).toEqual(homes);
+      homeObservations.push({ machine: machine.machineId, alias: machine.alias, homes: observed });
+    } finally { db.close(); }
+  }
+  return homeObservations;
+}
+
+export async function startFixtureBroker(suite: Suite, env: Record<string, string>, agent: string, label: string, brokers: OwnedProcess[]): Promise<void> {
+  const log = suite.ownPath(join(suite.root, `${label}.log`));
+  const broker = spawnOwned(suite.ledger, { label, command: process.execPath, args: [suite.packed.intercomBroker], env,
+    cwd: suite.root, stdio: { log } });
+  brokers.push(broker);
+  await waitFor('owned private intercom broker', () => {
+    if (broker.child.exitCode !== null || broker.child.signalCode !== null) throw new Error(`broker exited: ${log}`);
+    try { return lstatSync(join(agent, 'intercom', 'broker.sock')).isSocket(); } catch { return false; }
+  }, Boolean, deadline(30_000));
+}
+
+export async function launchFixturePi(suite: Suite, env: Record<string, string>, cwd: string, file: string,
+  name: string, id: string, label: string, sessions: RpcDriver[]): Promise<RpcDriver> {
+  const driver = await suite.launchPi({ mode: 'rpc', cwd, args: ['--session', file, '--name', name], extraEnv: env, label });
+  if (driver.mode !== 'rpc') throw new Error('RPC driver required');
+  sessions.push(driver);
+  const started = await driver.waitEvent('session_start', () => true, deadline(30_000));
+  expect(started.sessionId).toBe(id);
+  expect(started.sessionFile).toBe(file);
+  return driver;
+}
+
+export async function observeV0Endpoints(endpoints: readonly RelayEndpoint[], homes: readonly RunningHome[],
+  scopes: readonly (string | null)[] = []): Promise<{ machine: string; alias: string; found: V0Reply; otherScope: V0Reply }[]> {
+  const live = [];
+  for (const [index, endpoint] of endpoints.entries()) {
+    const scopeId = scopes[index] ?? null;
+    const lookup = () => requestV0Broker(endpoint.agent, { kind: 'lookup', scopeId, selector: { by: 'id', value: endpoint.id } });
+    const found = await waitFor(`live v0 endpoint ${endpoint.alias}`, lookup,
+      value => value.kind === 'matches' && value.targets.length === 1 && value.targets[0].address.sessionId === endpoint.id &&
+        value.targets[0].address.scopeId === scopeId && value.targets[0].homeEpoch === homes[index].epoch && Boolean(value.targets[0].endpointEpoch), deadline(30_000));
+    expect(found).toMatchObject({ kind: 'matches', targets: [{ address: { sessionId: endpoint.id, scopeId }, homeEpoch: homes[index].epoch, endpointEpoch: expect.any(String) }] });
+    const otherScope = await requestV0Broker(endpoint.agent, { kind: 'lookup', scopeId: 'other-scope', selector: { by: 'id', value: endpoint.id } });
+    expect(otherScope).toEqual({ kind: 'matches', targets: [] });
+    live.push({ machine: endpoint.machineId, alias: endpoint.alias, found, otherScope });
+  }
+  return live;
+}
+
 /** Set up private brokers and live v0 homes without starting the old federation. */
 export async function relayFixture(suite: Suite, options: { secondRelay?: boolean } = {}): Promise<RelayFixture> {
   if (!suite.cores || process.platform !== 'linux') throw new HarnessError('missing-prerequisite', 'relay story needs owned Linux cores');
@@ -133,12 +257,12 @@ export async function relayFixture(suite: Suite, options: { secondRelay?: boolea
   const brokers: OwnedProcess[] = [], sessions: RpcDriver[] = [], logs: { path: string; evidence: string }[] = [];
   const services = new Map<0 | 1, OwnedProcess>();
   let relayStart: RelayStart | undefined, relayCount = 0, closed = false;
-  const call = (core: Core, argv: readonly string[]) => runHc(cores.wrapper, argv,
+  const call = (core: V0FixtureCore, argv: readonly string[]) => runHc(cores.wrapper, argv,
     { ...core.env, HC_SESSION: core.namespace, HC_SOCKET: assertSocketPath(suite.root, core.socket) });
-  const addRoute = async (core: Core, destination: Core, alias: string, via: string) => {
+  const addRoute = async (core: V0FixtureCore, destination: V0FixtureCore, alias: string, via: string) => {
     checked(await call(core, ['machine', 'add', '--via', via, '--name', alias, '--session', destination.namespace, '--json']), `${core.side} route to ${alias}`);
   };
-  const linkRoute = async (core: Core, destination: Core, alias: string, via: string) => {
+  const linkRoute = async (core: V0FixtureCore, destination: V0FixtureCore, alias: string, via: string) => {
     suite.ledger.update(ledger => { ledger.machines.push({ side: core.side, name: alias }); });
     await addRoute(core, destination, alias, via);
   };
@@ -165,7 +289,7 @@ export async function relayFixture(suite: Suite, options: { secondRelay?: boolea
       await linkRoute(fourth, cores.dest, SENDER_ALIAS, await viaRoute(suite, cores.dest, 3));
       await linkRoute(fourth, third, TARGET_ALIAS, targetVia);
     }
-    const relayMachine: Machine = { machineId: RELAY_ID, alias: RELAY_ALIAS, core: cores.local,
+    const relayMachine: V0FixtureMachine = { machineId: RELAY_ID, alias: RELAY_ALIAS, core: cores.local,
       root: suite.directories.SPIDER_GLOBAL_ROOT, agent: suite.directories.PI_CODING_AGENT_DIR, cli: suite.packed.roamCli,
       env: { ...suite.env, ...cores.local.env, HC_SESSION: cores.local.namespace, HC_SOCKET: cores.local.socket,
         SPIDER_GLOBAL_ROOT: suite.directories.SPIDER_GLOBAL_ROOT, PI_CODING_AGENT_DIR: suite.directories.PI_CODING_AGENT_DIR,
@@ -176,9 +300,9 @@ export async function relayFixture(suite: Suite, options: { secondRelay?: boolea
     const carriers = [relayMachine, ...(backupMachine ? [backupMachine] : [])];
     const sessionMachines = [senderMachine, targetMachine];
     const machines = [...carriers, ...sessionMachines];
-    for (const machine of machines) await configureMachine(suite, machine, machine === relayMachine ? 'hub' : 'box');
+    for (const machine of machines) await configureMachine(suite, machine, machine === relayMachine ? 'hub' : 'box', RELAY_ID);
 
-    const peer = (machine: Machine) => ({ machineId: machine.machineId, alias: machine.alias, node: process.execPath,
+    const peer = (machine: V0FixtureMachine) => ({ machineId: machine.machineId, alias: machine.alias, node: process.execPath,
       pi: suite.pi.launcher, cli: machine.cli, core: cores.wrapper, globalRoot: machine.root, agentDir: machine.agent });
     const relays = carriers.map(machine => machine.machineId);
     const carrierConfig = { version: 2, sendTo: sessionMachines.map(peer), acceptFrom: [], relays, linkTo: [SENDER_ID, TARGET_ID] };
@@ -211,105 +335,21 @@ export async function relayFixture(suite: Suite, options: { secondRelay?: boolea
     const routes = { relays: relayLists, sender: senderList, identityReads, configs };
     await suite.evidence('R19-routes.json', routes);
 
-    const ids = [randomUUID() as SessionId, randomUUID() as SessionId];
-    const homes: RunningHome[] = [];
-    const hubDb = openDb(join(relayMachine.root, 'spider.db'));
-    try {
-      const store = createHomeStore({ db: hubDb, hubMachineId: RELAY_ID, localMachineId: RELAY_ID });
-      for (const [index, machine] of sessionMachines.entries()) {
-        const initial = await store.initialize(ids[index], RELAY_ID);
-        const moving = { ...initial, state: 'moving', destination: machine.machineId, moveId: `v0-${randomUUID()}` as RelocateId, epoch: initial.epoch + 1 } as const;
-        const running: RunningHome = { ...moving, state: 'running', machineId: machine.machineId, destination: null, epoch: moving.epoch + 1 };
-        expect(await store.compareAndSwap(initial, moving)).toMatchObject({ kind: 'applied' });
-        expect(await store.compareAndSwap(moving, running)).toEqual({ kind: 'applied', home: running });
-        homes.push(running);
-      }
-    } finally { hubDb.close(); }
-    for (const machine of machines.slice(1)) {
-      const db = openDb(join(machine.root, 'spider.db'));
-      try {
-        const insert = db.prepare('INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at,state,destination) VALUES (?,?,?,?,?,?,?)');
-        for (const home of homes) insert.run(home.sessionId, home.machineId, home.epoch, home.moveId, home.updatedAt, home.state, home.destination);
-      } finally { db.close(); }
-    }
-    const files: string[] = [], cwds: string[] = [], placements: SessionPlacement[] = [];
-    for (const [index, machine] of sessionMachines.entries()) {
-      const cwd = await suite.project(`relay-${index}`), file = suite.ownPath(join(machine.agent, 'sessions', `${ids[index]}.jsonl`));
-      await writeFile(file, [
-        { type: 'session', version: 3, id: ids[index], cwd, timestamp: '2026-01-01T00:00:00Z' },
-        { type: 'message', id: 'seed', parentId: null, timestamp: '2026-01-01T00:00:00Z', message: { role: 'user', content: 'fixture history', timestamp: 1 } },
-      ].map(row => JSON.stringify(row)).join('\n') + '\n', { mode: 0o600 });
-      const repoKey = randomUUID(), workspaceId = randomUUID();
-      const worktree = `worktree:${repoKey}:${workspaceId}` as const;
-      const placement: SessionPlacement = { sessionId: ids[index], machineId: machine.machineId, historyMachine: RELAY_ID,
-        repoKey, workspaceId, repository: cwd, cwd, file, stores: ['global', worktree] };
-      const db = openDb(join(machine.root, 'spider.db'));
-      try {
-        // R19 starts after relocation. Import the history machine's row and
-        // attach it to the destination checkout before Pi can claim the home.
-        const source = openDb(suite.ownPath(join(suite.root, `r19-source-${index}.db`)));
-        try {
-          migrate(source, 'worktree', { machineId: RELAY_ID, globalRoot: relayMachine.root });
-          // Stand in for the source Pi's startup row (packages/host/src/hooks.ts:155).
-          source.prepare('INSERT INTO sessions(id,started_at) VALUES (?,1)').run(ids[index]);
-          seedSession(source, ids[index], 1, worktree, DEFAULT_LIMITS.hardBatchBytes);
-          const batch = await exportBatch(source, { after: 0, targetBytes: DEFAULT_LIMITS.targetBatchBytes, batchId: randomUUID() },
-            createExportPolicy((_file, machineId) => ({ machineId, reference: 'unavailable' })));
-          try {
-            const incoming = createStorePort(readLocalIdentity(machine.root), db, { unmappedWorktree: worktree });
-            try { await incoming.accept(worktree, batch); }
-            finally { incoming.close(); }
-          } finally { await unlink(batch.file); }
-        } finally { source.close(); }
-        await mapWorkspace(db, { repoKey, workspaceId, path: cwd });
-        writeLocal(db, 'relocate-managed', ids[index], placement);
-      } finally { db.close(); }
-      files.push(file); cwds.push(cwd); placements.push(placement);
-    }
+    const { ids, homes, files, cwds, placements } = await stageV0Homes(suite, 'relay', relayMachine, machines, sessionMachines);
     await suite.evidence('R19-homes.json', { homes, placements });
 
     const endpoints: RelayEndpoint[] = [];
     for (const [index, machine] of sessionMachines.entries()) {
-      const brokerLog = join(suite.root, `R19-broker-${index}.log`);
-      logs.push({ path: brokerLog, evidence: `R19-broker-${index}.log` });
-      const broker = spawnOwned(suite.ledger, { label: `R19-broker-${index}`, command: process.execPath,
-        args: [suite.packed.intercomBroker], env: machine.env, cwd: suite.root, stdio: { log: brokerLog } });
-      brokers.push(broker);
-      await waitFor('owned private intercom broker', () => {
-        if (broker.child.exitCode !== null || broker.child.signalCode !== null) throw new Error(`broker exited: ${brokerLog}`);
-        try { return lstatSync(join(machine.agent, 'intercom', 'broker.sock')).isSocket(); } catch { return false; }
-      }, Boolean, deadline(30_000));
-      const driver = await suite.launchPi({ mode: 'rpc', cwd: cwds[index], args: ['--session', files[index], '--name', index === 0 ? 'relay-sender' : 'relay-target'],
-        extraEnv: machine.env, label: `R19-pi-${index}` });
-      if (driver.mode !== 'rpc') throw new Error('RPC driver required');
-      sessions.push(driver);
-      const started = await driver.waitEvent('session_start', () => true, deadline(30_000));
-      expect(started.sessionId).toBe(ids[index]);
-      expect(started.sessionFile).toBe(files[index]);
-      endpoints.push({ id: ids[index], machineId: machine.machineId, alias: machine.alias, pi: driver, root: machine.root, agent: machine.agent, file: files[index] });
+      const brokerLabel = `R19-broker-${index}`;
+      logs.push({ path: join(suite.root, `${brokerLabel}.log`), evidence: `${brokerLabel}.log` });
+      await startFixtureBroker(suite, machine.env, machine.agent, brokerLabel, brokers);
+      const pi = await launchFixturePi(suite, machine.env, cwds[index], files[index], index === 0 ? 'relay-sender' : 'relay-target',
+        ids[index], `R19-pi-${index}`, sessions);
+      endpoints.push({ id: ids[index], machineId: machine.machineId, alias: machine.alias, pi, root: machine.root, agent: machine.agent, file: files[index] });
     }
-    const live = [];
-    for (const [index, endpoint] of endpoints.entries()) {
-      const lookup = () => requestV0Broker(endpoint.agent, { kind: 'lookup', scopeId: null, selector: { by: 'id', value: endpoint.id } });
-      const found = await waitFor(`live v0 endpoint ${endpoint.alias}`, lookup,
-        value => value.kind === 'matches' && value.targets.length === 1 && value.targets[0].address.sessionId === endpoint.id &&
-          value.targets[0].address.scopeId === null && value.targets[0].homeEpoch === homes[index].epoch && Boolean(value.targets[0].endpointEpoch), deadline(30_000));
-      expect(found).toMatchObject({ kind: 'matches', targets: [{ address: { sessionId: endpoint.id, scopeId: null }, homeEpoch: homes[index].epoch, endpointEpoch: expect.any(String) }] });
-      const otherScope = await requestV0Broker(endpoint.agent, { kind: 'lookup', scopeId: 'other-scope', selector: { by: 'id', value: endpoint.id } });
-      expect(otherScope).toEqual({ kind: 'matches', targets: [] });
-      live.push({ machine: endpoint.machineId, alias: endpoint.alias, found, otherScope });
-    }
+    const live = await observeV0Endpoints(endpoints, homes);
     await suite.evidence('R19-live-endpoints.json', live);
-    const homeObservations = [];
-    for (const machine of machines) {
-      const db = openDb(join(machine.root, 'spider.db'), { fileMustExist: true });
-      try {
-        const store = createHomeStore({ db, hubMachineId: RELAY_ID, localMachineId: machine.machineId });
-        const observed = await Promise.all(ids.map(id => store.read(id)));
-        expect(observed).toEqual(homes);
-        homeObservations.push({ machine: machine.machineId, alias: machine.alias, homes: observed });
-      } finally { db.close(); }
-    }
+    const homeObservations = await observeV0Homes(relayMachine, machines, ids, homes);
     await suite.evidence('R19-home-controls.json', { homes, homeObservations, placements });
 
     const doctor = async (): Promise<DoctorObservation> => {

@@ -219,6 +219,27 @@ it("keeps Pi's display if the dequeue action is unavailable", () => {
   expect(plain(stock).join("\n")).toContain("↳ Option+Up to edit all queued messages");
 });
 
+it("upgrades a v2 queue decorator after reload", () => {
+  class PreviousMode extends InteractiveMode {}
+  const proto = PreviousMode.prototype as any;
+  const update = proto.updatePendingMessagesDisplay;
+  const previous = { options: {} as unknown };
+  Object.defineProperty(proto, Symbol.for("spider.pending.bands.v2"), { value: previous });
+  proto.updatePendingMessagesDisplay = function () {
+    update.call(this);
+    if (previous.options && this.pendingMessagesContainer.children.length > 2) {
+      this.pendingMessagesContainer.children[1] = new Text("old band", 0, 0);
+    }
+  };
+  stop = activate({}, PreviousMode);
+  const { instance } = mode(["Reloaded"], [], PreviousMode);
+  instance.updatePendingMessagesDisplay();
+  expect(plain(instance.pendingMessagesContainer.render(32))).toEqual([
+    `▖${"▄".repeat(31)}`, "▌ >< Reloaded",
+  ]);
+  expect(previous.options).toBeDefined();
+});
+
 it("upgrades an already installed queue display after reload", () => {
   class LegacyMode extends InteractiveMode {}
   const proto = LegacyMode.prototype as any;

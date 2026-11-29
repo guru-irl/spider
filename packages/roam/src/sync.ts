@@ -32,7 +32,11 @@ export interface SyncPorts {
   };
   onPeerSync?(peer: Peer, results: readonly Outcome<ApplyReceipt>[]): void | Promise<void>;
 }
-export interface SyncAdapter extends SyncService { drain(): Promise<void> }
+export interface SyncAdapter extends SyncService {
+  drain(): Promise<void>;
+  /** Schedule an enrolled peer now, or just after its current batch. */
+  requestPeerSync(machineId: string): void;
+}
 class SyncFailure extends Error {
   readonly code: 1 | 2 | 3;
   readonly operationId: string | null;
@@ -55,6 +59,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
   let running = false, active = 0;
   const inFlight = new Map<string, Promise<readonly Outcome<ApplyReceipt>[]>>();
   const timers = new Map<string, () => void>();
+  const requested = new Set<string>();
   const queue: (() => void)[] = [];
   const capacity = Math.min(2, config.limits.peerConcurrency);
   async function slot<T>(work: () => Promise<T>): Promise<T> {
@@ -451,9 +456,10 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     }).finally(() => {
       inFlight.delete(peer.machineId);
       if (!inFlight.size) inventoryRound = undefined;
+      const refresh = requested.delete(peer.machineId);
       if (running && config.enabled && config.peers.some(candidate => candidate.machineId === peer.machineId)) {
         const state = loadPeerState(globalDb, peer.machineId, config.limits.targetBatchBytes);
-        schedule(peer, state.failures ? [30_000, 60_000, 120_000][Math.min(2, state.failures - 1)] : config.syncMs);
+        schedule(peer, refresh ? 0 : state.failures ? [30_000, 60_000, 120_000][Math.min(2, state.failures - 1)] : config.syncMs);
       }
     });
     inFlight.set(peer.machineId, task); return task;
@@ -466,7 +472,14 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       for (const [machineId, cancel] of timers) if (!roster.has(machineId)) { cancel(); timers.delete(machineId); }
       for (const peer of peers) if (!timers.has(peer.machineId) && !inFlight.has(peer.machineId)) schedule(peer, 0);
     },
-    stop() { running = false; for (const cancel of timers.values()) cancel(); timers.clear(); },
+    requestPeerSync(machineId) {
+      if (!running || !config.enabled) return;
+      const peer = config.peers.find(candidate => candidate.machineId === machineId);
+      if (!peer) return;
+      if (inFlight.has(machineId)) requested.add(machineId);
+      else schedule(peer, 0);
+    },
+    stop() { running = false; for (const cancel of timers.values()) cancel(); timers.clear(); requested.clear(); },
     async drain() { while (inFlight.size) await Promise.allSettled([...inFlight.values()]); },
     async sync(machine) {
       if (!config.enabled || config.role !== "hub") return [outcome(1, "Hub synchronization is disabled", "")];

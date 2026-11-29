@@ -110,7 +110,7 @@ test('notes preserve highlight wording, group changes, and link to the merged PR
     commit('fix(memory): retain context'), commit('feat(agents): inspect runs'),
     commit('feat(ui): add a compact header'), commit('feat(search): find earlier replies'), commit('fix: keep the current mode'),
   ], prs, roamingGuide: true });
-  assert.match(markdown, /^# Spider v0\.10\.0\n\nOpen a saved pane with one key\. (?:[^\n]+)\.\n\n## Highlights/m);
+  assert.match(markdown, /^# Spider v0\.10\.0\n\nOpen a saved pane with one key\.\n\n## Highlights/m);
   assert.match(markdown, /## Highlights\n\n- Open a saved pane with one key\./);
   assert.match(markdown, /## Herdr\n\n- Open a saved pane\. \[Commit [a-f]+\]\(https:\/\/github\.com\/example\/spider\/commit\/a{40}\) · \[PR #42\]\(https:\/\/github\.com\/example\/spider\/pull\/42\)/);
   assert.match(markdown, /## Roaming \(preview\)\n\n- Restore the active session\./);
@@ -131,19 +131,80 @@ test('notes escape Markdown and omit emoji, absolute local paths, and host addre
     commit('fix: retain [mode] at /home/sample/private ☀️'),
     commit('feat: read https://private.example/path', ['Use the [local] mode at build-42.internal. 🔧']),
   ] });
-  assert.match(markdown, /Retain \\\[mode\\\] at \[omitted\]\. /);
+  assert.match(markdown, /Retain \\\[mode\\\] at \[omitted\]\./);
   assert.match(markdown, /Use the \\\[local\\\] mode at \[omitted\]\./);
   assert.doesNotMatch(markdown, /private\.example|build-42\.internal|\/home\/sample|☀|🔧/u);
 });
 
-test('long release notes keep the full grouped history available as an asset', async () => {
+test('curated notes at the released commit win over trailers and working tree changes', async (t) => {
+  const { cwd, git } = fixture(t);
+  const { readCuratedReleaseNotes, buildReleaseNotes } = await notes();
+  git('init', '-q');
+  git('commit', '--allow-empty', '-m', 'Initial commit');
+  const before = git('rev-parse', 'HEAD');
+  mkdirSync(join(cwd, 'docs/releases'), { recursive: true });
+  const path = join(cwd, 'docs/releases/v0.10.0.md');
+  writeFileSync(path, 'A written opening.\n\n- First highlight.\n- Second highlight.\n');
+  assert.equal(readCuratedReleaseNotes('v0.10.0', before, cwd), undefined);
+  git('add', 'docs/releases/v0.10.0.md');
+  git('commit', '-m', 'Add curated notes');
+  const head = git('rev-parse', 'HEAD');
+  writeFileSync(path, 'Uncommitted opening.\n\n- Uncommitted highlight.\n');
+  const curated = readCuratedReleaseNotes('v0.10.0', head, cwd);
+  const { full, body } = buildReleaseNotes({ tag: 'v0.10.0', repo, curated, commits: [
+    commit('feat(herdr): private subject', ['Trailer highlight.']),
+  ] }, 1_000);
+  for (const markdown of [full, body]) {
+    assert.match(markdown, /^# Spider v0\.10\.0\n\nA written opening\.\n\n## Highlights\n\n- First highlight\.\n- Second highlight\./);
+    assert.doesNotMatch(markdown.split('## Highlights')[0], /private subject|Trailer highlight|Uncommitted/);
+    assert.doesNotMatch(markdown, /Trailer highlight|Uncommitted/);
+  }
+});
+
+test('trailers supply the opening and all highlights when there is no curated file', async () => {
+  const { renderNotes } = await notes();
+  const markdown = renderNotes({ tag: 'v0.10.0', repo, commits: [
+    commit('feat(herdr): secret first subject', ['First trailer.', 'Second trailer.']),
+    commit('fix: secret second subject', ['Third trailer.'], second),
+  ] });
+  assert.match(markdown, /^# Spider v0\.10\.0\n\nFirst trailer\. Second trailer\.\n\n## Highlights\n\n- First trailer\.\n- Second trailer\.\n- Third trailer\./);
+  assert.doesNotMatch(markdown.split('## Highlights')[0], /secret/);
+});
+
+test('without curated notes or trailers the opening is neutral, not a subject', async () => {
+  const { renderNotes } = await notes();
+  const markdown = renderNotes({ tag: 'v0.10.0', repo, commits: [
+    commit('feat(herdr): secret first subject'), commit('fix: secret second subject', [], second),
+  ] });
+  assert.match(markdown, /^# Spider v0\.10\.0\n\nThis release has 2 user-facing changes in Herdr and Fixes\.\n/);
+  assert.doesNotMatch(markdown.split('\n\n')[1], /secret/);
+  const empty = renderNotes({ tag: 'v0.10.0', repo, commits: [] });
+  assert.match(empty, /This release has no user-facing changes\./);
+});
+
+test('long release notes use a compact body with highlights, counts, asset link, and install section', async () => {
   const { buildReleaseNotes } = await notes();
   const commits = Array.from({ length: 300 }, (_, i) => commit(`fix(herdr): keep the pane online after reconnecting to a session number ${i}`, [], i.toString(16).padStart(40, 'a')));
-  const { full, body } = buildReleaseNotes({ tag: 'v0.10.0', repo, commits }, 8000);
-  assert.ok(full.length > 8000);
-  assert.ok(body.length < 8000);
-  assert.match(body, /Herdr: 300 changes/);
+  const curated = { opening: 'A useful release.', highlights: ['One highlight.', 'Another highlight.'] };
+  const { full, body } = buildReleaseNotes({ tag: 'v0.10.0', repo, commits, curated }, 8000);
+  assert.ok(Buffer.byteLength(full) > 8000);
+  assert.ok(Buffer.byteLength(body) < 8000);
+  assert.match(body, /^# Spider v0\.10\.0\n\nA useful release\.\n\n## Highlights\n\n- One highlight\.\n- Another highlight\.\n\n## Changes\n\n- Herdr: 300 changes\n\n\[Download the full release notes\]/);
   assert.match(body, /releases\/download\/v0\.10\.0\/release-notes\.md/);
+  assert.match(body, /## Install or update\n/);
+  assert.equal(body.slice(body.indexOf('## Install or update')), full.slice(full.indexOf('## Install or update')));
+  assert.doesNotMatch(body, /Maintenance:|\[Commit /);
+});
+
+test('compact notes remain bounded when there are many long highlights', async () => {
+  const { buildReleaseNotes } = await notes();
+  const commits = Array.from({ length: 100 }, (_, i) => commit(`fix: private subject ${i}`, [`Highlight ${i} ${'x'.repeat(250)}.`], i.toString(16).padStart(40, 'a')));
+  const { full, body } = buildReleaseNotes({ tag: 'v0.10.0', repo, commits }, 8000);
+  assert.ok(Buffer.byteLength(full) > 8000);
+  assert.ok(Buffer.byteLength(body) <= 8000);
+  assert.match(body, /More highlights.*full release notes/i);
+  assert.match(body, /## Changes\n/);
+  assert.match(body, /## Install or update\n/);
 });
 
 test('stamp changes the root package and lock identity without altering dependency versions', async (t) => {

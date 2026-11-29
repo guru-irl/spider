@@ -45,6 +45,25 @@ describe("exec renderer", () => {
     expect(output.replace(/\x1b\[[0-9;]*m/g, "")).not.toMatch(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/);
   });
 
+  const detached = { pid: 123, jobId: "demo", jobDir: "/demo", receipt: "/demo/receipt" };
+  it.each([
+    ["completed", {}],
+    ["mixed failures", { failures: ["exit 1", "signal SIGTERM"] }],
+    ["detached", { detached, exitCode: null }],
+    ["detached unknown", { detached, exitCode: null, outcome: "unknown" as const }],
+    ["retained", { retained: { jobDir: "/demo" } }],
+    ["unknown", { exitCode: null }],
+  ])("uses singular and plural output counts for %s", (_state, extra) => {
+    for (const [outLines, expected] of [[0, "0 lines"], [1, "1 line"], [2, "2 lines"]] as const) {
+      const output = renderExecResult({
+        kind: "exec", commands: ["echo test"], ok: true, exitCode: 0,
+        preview: ["test"], ...extra, outLines,
+      }, { theme: id, width: 100 }).join("\n");
+      const suffix = _state === "detached" ? " so far" : "";
+      expect(output).toContain(`${expected}${suffix}`);
+      if (outLines === 1) expect(output).not.toContain("1 lines");
+    }
+  });
   it.each([false, true])("aligns under the command title, with a two-line collapsed preview (expanded=%s)", expanded => {
     const commands = Array.from({ length: 8 }, (_, i) => `echo line ${i + 1}`);
     const lines = renderExecCall({ kind: "batch", commands }, { theme: id, width: 40, expanded });

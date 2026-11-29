@@ -7,7 +7,7 @@ import { herdrPackageAssets } from "../../../../scripts/test-herdr-package-asset
 import roamEntries from "../../../../scripts/roam-entries.json" with { type: "json" };
 
 const root = resolve(import.meta.dirname, "../../../..");
-const skillDirs = ["packages/superpowers/skills", "packages/pstack/skills", "packages/intercom/skills", "skills/setup-spider"];
+const skillDirs = ["packages/superpowers/skills", "packages/pstack/skills", "packages/intercom/skills", "skills/setup-spider", "packages/superpowers/spider-skills"];
 function skillFiles(): string[] {
   return skillDirs.flatMap(dir => readdirSync(join(root, dir), { recursive: true, encoding: "utf8" })
     .filter(file => file === "SKILL.md" || file.endsWith("/SKILL.md"))
@@ -15,7 +15,7 @@ function skillFiles(): string[] {
 }
 
 describe("npm skill packaging", () => {
-  it("advertises bundled skill directories to pi", () => {
+  it("advertises all bundled skill directories to pi", () => {
     const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
     expect(manifest.pi.skills).toEqual(expect.arrayContaining(skillDirs.map(dir => `./${dir}`)));
   });
@@ -50,7 +50,7 @@ describe("release tarball check", () => {
     const result = check([...base, ...skillFiles()]);
     expect(result.status, result.stderr).toBe(0);
   });
-  it.each(["scripts/package-extension.ts", "packages/herdr/assets/shared/presentations.js", "dist/roam/cli-main.mjs", "dist/roam/intercom-helper.mjs", "dist/intercom/broker.mjs", "packages/intercom/LICENSE", "packages/intercom/skills/pi-intercom/SKILL.md", "skills/setup-spider/SKILL.md", "packages/superpowers/skills/using-superpowers/SKILL.md", "packages/pstack/skills/how/SKILL.md", "packages/pstack/LICENSE", "NOTICE.md", "packages/context/LICENSE", "dist/extension.js", "dist/extension.js.ready", "dist/dashboard/assets/index-abcdefgh.css"])("rejects a tarball missing %s", missing => {
+  it.each(["scripts/package-extension.ts", "packages/herdr/assets/shared/presentations.js", "dist/roam/cli-main.mjs", "dist/roam/intercom-helper.mjs", "dist/intercom/broker.mjs", "packages/intercom/LICENSE", "packages/intercom/skills/pi-intercom/SKILL.md", "skills/setup-spider/SKILL.md", "packages/superpowers/skills/using-superpowers/SKILL.md", "packages/pstack/skills/how/SKILL.md", "packages/superpowers/spider-skills/security-review/SKILL.md", "packages/pstack/LICENSE", "NOTICE.md", "packages/context/LICENSE", "dist/extension.js", "dist/extension.js.ready", "dist/dashboard/assets/index-abcdefgh.css"])("rejects a tarball missing %s", missing => {
     const result = check([...base, ...skillFiles()].filter(file => file !== missing));
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain(missing.endsWith(".css") ? "dashboard JS/CSS missing" : missing);

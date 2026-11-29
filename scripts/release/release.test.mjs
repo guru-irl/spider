@@ -306,7 +306,7 @@ test('the final notes reject unshipped model IDs but accept exact shipped defaul
   }
 });
 
-test('stamp changes the root package and lock identity without altering dependency versions', async (t) => {
+test('stamp changes the package version without changing the lockfile', async (t) => {
   const { cwd } = fixture(t);
   const { stampPackage } = await stamp();
   const write = (name, value) => writeFileSync(join(cwd, name), `${JSON.stringify(value, null, 2)}\n`);
@@ -317,5 +317,30 @@ test('stamp changes the root package and lock identity without altering dependen
   stampPackage('v0.2.0', cwd);
   stampPackage('v0.2.0', cwd);
   assert.deepEqual(read('package.json'), { version: '0.2.0', dependencies: { widget: '^1.2.0' } });
-  assert.deepEqual(read('package-lock.json'), { version: '0.2.0', packages: { '': { version: '0.2.0' }, 'node_modules/widget': { version: '1.2.3' } } });
+  assert.deepEqual(read('package-lock.json'), { version: '0.1.0', packages: { '': { version: '0.1.0' }, 'node_modules/widget': { version: '1.2.3' } } });
+});
+
+test('the installed runtime check catches a different hoisted version and a copied Pi peer', async (t) => {
+  const { cwd } = fixture(t);
+  const { assertInstalledRuntime } = await import('./runtime-lock.mjs');
+  const manifest = { name: 'extension', version: '1.0.0', dependencies: { widget: '^1.0.0' },
+    peerDependencies: { '@earendil-works/pi-tui': '*' }, overrides: { widget: '^1.0.0', helper: '^2.0.0' } };
+  const lock = { packages: {
+    'node_modules/widget': { version: '1.2.0', dependencies: { helper: '^1.0.0' } },
+    'node_modules/helper': { version: '2.1.0' },
+    'node_modules/dev-tool': { version: '1.0.0', dev: true },
+  } };
+  const install = (location, packageJson) => {
+    const path = join(cwd, 'node_modules', location);
+    mkdirSync(path, { recursive: true });
+    writeFileSync(join(path, 'package.json'), JSON.stringify(packageJson));
+  };
+  install('extension', manifest);
+  install('widget', { version: '1.2.0', dependencies: { helper: '^1.0.0' } });
+  install('helper', { version: '1.1.0' });
+  assert.throws(() => assertInstalledRuntime(cwd, manifest, lock), /helper.*1\.1\.0.*2\.1\.0/);
+  install('helper', { version: '2.1.0' });
+  assert.deepEqual(assertInstalledRuntime(cwd, manifest, lock), ['helper@2.1.0', 'widget@1.2.0']);
+  install('extension/node_modules/@earendil-works/pi-tui', { version: '1.5.2' });
+  assert.throws(() => assertInstalledRuntime(cwd, manifest, lock), /Pi peer @earendil-works\/pi-tui/);
 });

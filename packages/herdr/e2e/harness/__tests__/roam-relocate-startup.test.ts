@@ -1,59 +1,60 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import type { Suite } from '../suite.js';
+import { runRoamSetupCommands, type FixtureCommand, type RoamSetupInputs } from '../../fixtures/roam-setup.js';
 
-const started = vi.hoisted(() => [] as { label: string; command: string; args: string[]; env: Record<string, string> }[]);
-vi.mock('@spider/db-core', () => ({ migrate: () => {}, openDb: () => ({ close: () => {} }) }));
-vi.mock('@spider/db-core/roam/repo-map', () => ({ mapRepository: async () => {} }));
-vi.mock('@spider/db-core/roam/seed', () => ({ enableMemoryCapture: () => {} }));
-vi.mock('../wait.js', () => ({ deadline: () => 0, waitFor: async () => true }));
-vi.mock('../processes.js', () => ({ spawnOwned: (_ledger: unknown, options: typeof started[number]) => {
-  started.push(options);
-  return { child: { exitCode: null, signalCode: null }, stop: async () => {} };
-} }));
+const hubId = '00000000-0000-4000-8000-000000000001';
+const boxId = '00000000-0000-4000-8000-000000000002';
+const installed = '/fixture/box/runtime/installed/dist/roam/cli.mjs';
+const hub: FixtureCommand = { side: 'local', node: '/fixture/node', cli: '/fixture/dist/roam/cli.mjs', env: { HC_SESSION: 'hub' } };
+const input: RoamSetupInputs = { hub, hubCore: '/fixture/hc', alias: 'build-box', release: '/fixture/release.tgz', operationId: 'setup-provision',
+  repoKey: 'fixture-repo', source: '/fixture/source', destination: '/fixture/box/clone',
+  box: { node: '/fixture/box/node', core: '/fixture/box/hc', coreUnit: 'herdr-core.service', root: '/fixture/box/spider',
+    prefix: '/fixture/box/runtime', agent: '/fixture/box/agent', env: { HC_SESSION: 'box' } } };
 
-import { relocateFixture } from '../../fixtures/roam-relocate.js';
+describe('relocation fixture setup', () => {
+  it('uses the public commands, and both clones are mapped before Pi can start', async () => {
+    const calls: unknown[] = [];
+    const box: FixtureCommand = { side: 'dest', node: input.box.node, cli: installed, env: input.box.env };
+    const before = { pid: 12, start: 'before', inode: '42' };
+    const run = vi.fn(async (host: FixtureCommand, argv: readonly string[]) => {
+      calls.push([host, argv]);
+      if (argv[1] === 'setup') return { code: 0, reason: 'setup-complete', value: { machineId: hubId } };
+      if (argv[1] === 'provision') return { code: 0, reason: 'installed-hosting-disabled', value: { installedCli: installed } };
+      return { code: 0, reason: argv[1] === 'enable' ? 'roaming-enabled' : 'repository-mapped', value: null };
+    });
+    const result = await runRoamSetupCommands(input, { run,
+      async beforeProvision(id) { calls.push(['before provision', id]); return before; },
+      async afterProvision(id, destination, observed) { calls.push(['after provision', id, destination, observed]); return boxId; },
+    });
+    expect(result).toEqual({ hubId, boxId, box });
+    expect(calls).toEqual([
+      [hub, ['roam', 'setup', '--hc', '/fixture/hc', '--json']],
+      [hub, ['roam', 'enable', '--json']],
+      ['before provision', hubId],
+      [hub, ['roam', 'provision', 'build-box', '--enroll', '--node', '/fixture/box/node', '--hc', '/fixture/box/hc',
+        '--box-root', '/fixture/box/spider', '--npm-prefix', '/fixture/box/runtime', '--agent-dir', '/fixture/box/agent',
+        '--core-unit', 'herdr-core.service', '--release', '/fixture/release.tgz', '--operation-id', 'setup-provision',
+        '--use-destination-auth', '--yes', '--json']],
+      ['after provision', hubId, box, before],
+      [box, ['roam', 'enable', '--json']],
+      [hub, ['roam', 'repo', 'map', 'fixture-repo', '/fixture/source', '--json']],
+      [box, ['roam', 'repo', 'map', 'fixture-repo', '/fixture/box/clone', '--json']],
+    ]);
+  });
 
-describe('relocation fixture service startup', () => {
-  it('uses the node executable and launches packaged services without observation loaders', async () => {
-    const root = mkdtempSync(join(process.cwd(), '.spider/scratch/relocate-startup-'));
-    const agent = join(root, 'agent'), global = join(root, 'global'), source = join(root, 'source');
-    const previousPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
-    try {
-      Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
-      for (const dir of [agent, global, source, join(root, 'bin')]) mkdirSync(dir, { recursive: true });
-      for (const name of ['settings.json', 'models.json']) writeFileSync(join(agent, name), '{}');
-      writeFileSync(join(global, 'config.json'), '{}');
-      const ledger = { update: (fn: (value: object) => void) => fn({}) };
-      const suite = {
-        root, ledger, env: {},
-        directories: { SPIDER_GLOBAL_ROOT: global, PI_CODING_AGENT_DIR: agent, HERDR_APP_HOME: join(root, 'app') },
-        cores: { local: { env: {}, namespace: 'hub', socket: 'hub.sock' }, dest: { env: {}, namespace: 'box', socket: 'box.sock' },
-          machine: 'fixture.invalid', wrapper: 'hc', recordLog: 'hc.log', viaLog: 'via.log' },
-        packed: { root: 'package', roamCli: 'cli.mjs', roamSupervisor: 'supervisor.mjs' },
-        pi: { launcher: 'pi' }, project: async () => source, ownPath: (path: string) => path,
-        invoke: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
-        hc: async () => { throw new Error('stop before session launch'); },
-        keepEvidence: async () => {},
-      } as unknown as Suite;
-      started.length = 0;
-      await expect(relocateFixture(suite)).rejects.toThrow('stop before session launch');
-      const hubConfig = JSON.parse(readFileSync(join(global, 'roam', 'config.json'), 'utf8'));
-      expect(hubConfig.peers[0].node).toBe(process.execPath);
-      expect(hubConfig.syncMs).toBe(5_000);
-      expect(started.map(({ label, command, args }) => ({ label, command, args }))).toEqual([
-        { label: 'v0-supervisor', command: process.execPath, args: ['supervisor.mjs', '--v0'] },
-        { label: 'v0-hub', command: process.execPath, args: ['cli.mjs', 'roam', 'hub-v0'] },
-      ]);
-      for (const service of started) {
-        expect(Object.keys(service.env).filter(key => key.startsWith('SPIDER_HERDR_E2E_OWNER_') || key.startsWith('SPIDER_HERDR_E2E_SYNC_'))).toEqual([]);
-      }
-    } finally {
-      Object.defineProperty(process, 'platform', previousPlatform);
-      rmSync(root, { recursive: true, force: true });
-    }
+  it('does not provision if hub enable fails or invoke a relative CLI from a receipt', async () => {
+    const beforeProvision = vi.fn(async () => null), afterProvision = vi.fn(async () => boxId);
+    const setup = { code: 0, reason: 'setup-complete', value: { machineId: hubId } };
+    const run = vi.fn<(_host: FixtureCommand, _argv: readonly string[]) => Promise<{ code: number; reason: string; value: unknown }>>();
+    run.mockResolvedValueOnce(setup).mockResolvedValueOnce({ code: 1, reason: 'enable-unavailable', value: null });
+    await expect(runRoamSetupCommands(input, { run, beforeProvision, afterProvision })).rejects.toThrow('enable-unavailable');
+    expect(beforeProvision).not.toHaveBeenCalled();
+    expect(run).toHaveBeenCalledTimes(2);
+    run.mockClear().mockResolvedValueOnce(setup).mockResolvedValueOnce({ code: 0, reason: 'roaming-enabled', value: null })
+      .mockResolvedValueOnce({ code: 0, reason: 'installed', value: { installedCli: 'relative/cli.mjs' } });
+    await expect(runRoamSetupCommands(input, { run, beforeProvision, afterProvision })).rejects.toThrow('installed CLI');
+    expect(afterProvision).not.toHaveBeenCalled();
+    expect(run).toHaveBeenCalledTimes(3);
   });
 });

@@ -132,7 +132,7 @@ export function cardFixtures(): CardFixture[] {
     tool("todo view several sessions", { action: "todo", op: "view", session: "all" }, [listGroup, otherGroup], { runIds: [sessionId, otherSessionId], groups: 2, itemBoundary: /^ docs /u }),
     tool("todo sessions", { action: "todo", op: "sessions" }, [{ name: "release", session: sessionId, total: 2, done: 1, current: true }, { name: "docs", session: otherSessionId, total: 1, done: 0 }], { runIds: [sessionId, otherSessionId] }),
     tool("search", { action: "search", query: "packaging" }, [
-      { kind: "memory", title: "Check the manifest", source: "repo", snippet: memory.content },
+      { kind: "memory", title: "convention", source: "repo", snippet: memory.content },
       { kind: "content", title: "Release guide", source: "docs/release.md", snippet: "Check files before upload.\nThe release workflow verifies the manifest after building the package." },
     ], { groups: 2, itemBoundary: /^ 2\. /u }),
     tool("search paragraph breaks", { action: "search", query: "packaging" }, [{ kind: "content", title: "Release guide", source: "docs/release.md", snippet: "Check files before upload.\n\nCheck the manifest after building." }]),

@@ -246,26 +246,28 @@ describe("render-result exec/index wiring (Phase 8)", () => {
     expect((rendered.join("").match(/x{2,}/g) ?? []).join("").length).toBe(500);
   });
 
-  it("keeps a long search snippet dim on every wrapped row", () => {
-    const dimTheme = { ...theme, fg: (token: string, text: string) => token === "dim" ? `\x1b[2m${text}\x1b[22m` : text };
+  it("keeps a long search snippet in tool-output color under the title", () => {
+    const outputTheme = { ...theme, fg: (token: string, text: string) => token === "toolOutput" ? `\x1b[32m${text}\x1b[39m` : text };
     const rows = renderSpiderResult({ details: [{ kind: "content", title: "item", snippet: "x".repeat(180) }] },
-      { expanded: true }, dimTheme, { args: { action: "search" } }).render(30);
-    const snippet = rows.filter(row => /^   x/u.test(row.replace(/\x1b\[[0-9;]*m/g, "")));
+      { expanded: true }, outputTheme, { args: { action: "search" } }).render(30);
+    const snippet = rows.filter(row => /^ {14}x/u.test(row.replace(/\x1b\[[0-9;]*m/g, "")));
     expect(snippet.length).toBeGreaterThan(1);
-    expect(snippet.every((row) => row.includes("\x1b[2m"))).toBe(true);
-    expect(snippet.slice(1).every((row) => row.replace(/\x1b\[[0-9;]*m/g, "").startsWith("   x"))).toBe(true);
+    expect(snippet.every((row) => row.includes("\x1b[32m"))).toBe(true);
+    expect((snippet.join("").match(/x+/gu) ?? []).join("")).toBe("x".repeat(180));
   });
 
   it.each([
     ["recall", { action: "recall" }],
     ["pending", { action: "control", command: "memory", sub: "pending" }],
-  ] as const)("expanded %s hangs continuation at column 3 after a category label", (_name, args) => {
+  ] as const)("expanded %s aligns continuation under the pill's content", (name, args) => {
     const payload = "x".repeat(180);
     const rows = renderSpiderResult({ details: [{ category: "insight", content: payload, uuid: "record-1" }] },
       { expanded: true }, theme, { args }).render(30);
-    const start = rows.findIndex(row => /^ (?:○ )?\[insight\](?: |$)/u.test(row));
+    const column = name === "recall" ? 14 : 16;
+    const start = rows.findIndex(row => row.includes(" insight "));
     expect(start).toBeGreaterThanOrEqual(0);
-    expect(rows[start + 1]).toMatch(/^ {3}x/u);
+    expect(rows[start].indexOf("x")).toBe(column);
+    expect(rows[start + 1]).toMatch(new RegExp(`^ {${column}}x`, "u"));
     expect((rows.join("").match(/x+/gu) ?? []).join("")).toBe(payload);
     expect(rows.every(row => visibleWidth(row) <= 30)).toBe(true);
   });

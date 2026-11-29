@@ -68,15 +68,19 @@ describe("host icon rendering", () => {
     expectFits(text, nerd);
   });
 
-  it("uses the message search icon and preserves the snippet", () => {
+  it("uses a neutral message pill and aligns its snippet in both icon styles", () => {
     const result = { details: [{ kind: "message", title: "hello", snippet: "Some snippet" }] };
     const render = (iconStyle: "text" | "nerd") => renderSpiderResult(result, {}, theme, { args: { action: "search" }, iconStyle }).render(100);
     const text = render("text"), nerd = render("nerd");
-    expect(text.join("\n")).toContain("→ hello");
-    expect(nerd.join("\n")).toContain("\u{F01F0}  hello");
-    expect(nerd.join("\n")).toContain("    Some snippet");
-    expectWidthDelta(text, nerd, "hello", 1);
-    expectWidthDelta(text, nerd, "Some snippet", 1);
+    expect(text.join("\n")).toContain(" message  hello");
+    expect(nerd.join("\n")).toContain(" message  hello");
+    for (const rows of [text, nerd]) {
+      const title = rows.find(row => row.includes("hello"))!;
+      const snippet = rows.find(row => row.includes("Some snippet"))!;
+      expect(visibleWidth(title.slice(0, title.indexOf("hello")))).toBe(visibleWidth(snippet.slice(0, snippet.indexOf("Some snippet"))));
+    }
+    expectWidthDelta(text, nerd, "hello", 0);
+    expectWidthDelta(text, nerd, "Some snippet", 0);
     expectFits(text, nerd);
   });
 

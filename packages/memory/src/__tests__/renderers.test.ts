@@ -21,8 +21,9 @@ describe("renderRememberResult", () => {
     const text = out.join("\n");
     // the actual saved memory is shown
     expect(text).toContain("dark mode");
-    expect(text).toContain("category: preference");
-    expect(text).toContain("status: active");
+    expect(text).toMatch(/preference\s+repo stored/);
+    expect(text).not.toContain("category:");
+    expect(text).not.toContain("status:");
     // uuid is internal noise — it must NOT be shown to the user
     expect(text).not.toContain("uuid");
     expect(text).not.toContain("8578541f");
@@ -38,6 +39,7 @@ describe("renderRememberResult", () => {
   });
   it("omits the content line when nothing was passed (still renders status)", () => {
     const out = renderRememberResult({ status: "staged", uuid: "abcd1234" }).render(120);
-    expect(out.join("\n")).toContain("status: staged");
+    expect(out).toHaveLength(1);
+    expect(out[0]).toMatch(/○ staged/);
   });
 });

@@ -24,7 +24,14 @@ function bodyViolations(body: string[], fixture: Pick<Fixture, "name" | "verb" |
     const columns = style === "nerd" ? /^ {1}(?:\S| {2}\S| {3}\S)/u : /^ {1}(?:\S| {2}\S)/u;
     const detailIndent = " ".repeat(visibleWidth(` ${icon(style, "spider")} `));
     const runRow = fixture.verb === "run" && line.startsWith(detailIndent);
-    if (!columns.test(line) && !runRow) failures.push(["columns", line]);
+    const memoryIndent = fixture.verb === "recall" ? 14 : fixture.name === "control memory pending" ? 16 : 0;
+    const memoryRow = memoryIndent > 0 && (/^ {2}(?:preference|convention|tool-quirk|failure|correction|insight)(?:\s|…)/u.test(line)
+      || new RegExp(`^ {${memoryIndent}}\\S`, "u").test(line));
+    const searchHead = fixture.verb === "search" ? body.slice(0, i).findLast(row => /^ \d+\. /u.test(row)) : undefined;
+    const searchPrefix = searchHead?.match(/^ \d+\.  [^ ]+/u)?.[0];
+    const searchIndent = searchPrefix === undefined ? 0 : visibleWidth(searchPrefix) + 2;
+    const searchRow = searchIndent > 0 && new RegExp(`^ {${searchIndent}}\\S`, "u").test(line);
+    if (!columns.test(line) && !runRow && !memoryRow && !searchRow) failures.push(["columns", line]);
     if (fixture.verb === "run" && !runRow) failures.push(["run indent", line]);
     const marker = line.trimStart();
     const taskText = marker.startsWith("↳") ? marker.slice(1).trimStart().replace(/…$/u, "").trimEnd() : "";

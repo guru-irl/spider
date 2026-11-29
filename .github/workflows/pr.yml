@@ -83,6 +83,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       manifest: ${{ steps.selection.outputs.manifest }}
+      roam_story: ${{ steps.roam-story.outputs.needed }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -93,6 +94,12 @@ jobs:
         with:
           node-version: '26.4.0'
           cache: npm
+
+      - name: Select roam story
+        id: roam-story
+        run: |
+          needed=$(node scripts/roam-story-gate.mjs)
+          printf 'needed=%s\n' "$needed" >> "$GITHUB_OUTPUT"
 
       - name: Check for base selector
         id: base-selector
@@ -188,7 +195,7 @@ jobs:
 
   tests:
     needs: [select]
-    name: tests ${{ matrix.group }}/5
+    # The default name remains readable if selection fails before expansion.
     strategy:
       fail-fast: false
       matrix:
@@ -250,19 +257,29 @@ jobs:
             node "$judge_dir/scripts/selection/run.mjs" .spider/scratch/test-results/test-selection.json ${{ matrix.group }} \
             .spider/scratch/test-results/group-${{ matrix.group }}.json .spider/scratch/test-results/hash-${{ matrix.group }}.json
 
+  roam-story:
+    name: roam story R19
+    needs: select
+    if: needs.select.outputs.roam_story == 'true'
+    uses: ./.github/workflows/herdr-stories.yml
+    with:
+      stories: R19
+
   checks:
     name: typecheck · test · build
-    needs: [compile, select, tests]
+    needs: [compile, select, tests, roam-story]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Require selection, compile and tests to pass
+      - name: Require selection, compile, tests and selected story to pass
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
         run: |
-          if ! jq -e 'all(.compile, .select, .tests; .result == "success")' <<< "$NEEDS_JSON"; then
-            echo '::error::Selection, compile and every test runner must succeed.'
+          if ! jq -e 'all(.compile, .select, .tests; .result == "success") and
+            ((.select.outputs.roam_story == "true" and .["roam-story"].result == "success") or
+             (.select.outputs.roam_story == "false" and .["roam-story"].result == "skipped"))' <<< "$NEEDS_JSON"; then
+            echo '::error::Selection, compile, tests and the selected roam story must succeed.'
             exit 1
           fi
 

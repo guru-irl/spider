@@ -9,6 +9,7 @@ import { DASHBOARD_ROUTES } from "./api-routes.js";
 import type { ServerIngestOptions } from "./server-ingest.js";
 import { loadDashboardAssets, DashboardAssetsError } from "./dashboard-assets.js";
 import { startUsageHttpServerWithAssets } from "./server.js";
+import { modelNamesFile } from "./model-names.js";
 import type { DashboardReader, IngestHandle } from "./dashboard-contract.js";
 import { usageProcessIdentity, writeUsageServerCrashCode, type UsageServerLaunchOptions } from "./server-runtime.js";
 import { ensurePrivateServerDir, readServerRecord, removeOwnedUsageServerLock, removeServerRecord, validInstance, validSecret, writeServerRecord } from "./server-lock.js";
@@ -67,7 +68,7 @@ export async function bootUsageServer(options: UsageServerBootOptions, testHook:
     void writeUsageServerCrashCode(dir, "usage-server-crashed").then(close).catch(() => {});
   };
   const server = await startUsageHttpServerWithAssets({ instanceId: options.instanceId, serverBuild,
-    secret, reader, retryOpenReader: openReader, ingestStatus, now: testHook.now, idleMs: testHook.idleMs, routes: DASHBOARD_ROUTES, dashboardDir: options.dashboardDir,
+    secret, reader, retryOpenReader: openReader, ingestStatus, now: testHook.now, idleMs: testHook.idleMs, routes: DASHBOARD_ROUTES, dashboardDir: options.dashboardDir, modelNamesFile: modelNamesFile(options.roots.ledgerFile),
     onClose: async () => {
       process.off("SIGTERM", onSignal); process.off("SIGINT", onSignal);
       process.off("uncaughtException", onFatal); process.off("unhandledRejection", onFatal);

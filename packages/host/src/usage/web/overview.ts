@@ -3,7 +3,7 @@ import type { DashboardPage, DashboardPageContext, OverviewDataV4, RangeQuery, R
 import { action, element, sectionState } from "./dom.js";
 import { chartPair, niceAxis } from "./charts.js";
 import { renderTable } from "./tables.js";
-import { renderModelMarker } from "./model-style.js";
+import { modelDisplay, modelLabel, renderModelMarker, type ModelNames } from "./model-style.js";
 import { renderFlow } from "./flow.js";
 import { formatLocalTime, formatValue } from "./format.js";
 import { canRetry, errorCopy } from "./client.js";
@@ -35,7 +35,7 @@ export function mountOverview(ctx: DashboardPageContext): DashboardPage {
   const originalClass = root.className; root.className = `${originalClass} overview-page`.trim();
   const modelColors = observedModelColors.get(document) ?? new Map<string, string>(); observedModelColors.set(document, modelColors);
   let query = structuredClone(ctx.route.page === "overview" ? ctx.route.query : ctx.overview);
-  let data: OverviewDataV4 | undefined, revision = "", sessionData: SessionsData | undefined;
+  let data: OverviewDataV4 | undefined, revision = "", sessionData: SessionsData | undefined, modelNames: ModelNames = {};
   let disposed = false, generation = 0, sessionsGeneration = 0, controller: AbortController | undefined, sessionsController: AbortController | undefined;
   let paceNode: HTMLElement | undefined, sort: SessionSort = "credits", roving = 0, sessionsExpanded = false;
   let sessionsLoading = false;
@@ -133,7 +133,7 @@ export function mountOverview(ctx: DashboardPageContext): DashboardPage {
           g.append(svgNode("rect", { x, y, width: w, height, fill: /^#[0-9a-f]{6}$/i.test(color) ? color : "currentColor" }));
         }
         g.append(svgNode("rect", { x: x - 3, y: y - 3, width: w + 6, height: Math.max(0, baseline - y) + 6, class: "bucket-focus" }));
-        const tooltip = svgNode("title", {}, `${label}\n${bucket.models.map(m => `${m.model}: ${formatValue(m.value, query.unit)} ${query.unit}`).join("\n")}`); g.append(tooltip);
+        const tooltip = svgNode("title", {}, `${label}\n${bucket.models.map(m => { const name = modelDisplay(m.model, modelNames); return `${name === m.model ? name : `${name} (${m.model})`}: ${formatValue(m.value, query.unit)} ${query.unit}`; }).join("\n")}`); g.append(tooltip);
         if (!existing[index]) {
           g.addEventListener("click", e => { const event = e as MouseEvent; if (event.button && event.button !== 0) return; roving = index; groups.forEach((bar, i) => bar.setAttribute("tabindex", i === index ? "0" : "-1")); g.focus(); if (event.metaKey || event.ctrlKey) select(bucket.key); });
           g.addEventListener("keydown", e => { const event = e as KeyboardEvent;
@@ -160,10 +160,12 @@ export function mountOverview(ctx: DashboardPageContext): DashboardPage {
       viewCleanups.push(() => { observer?.disconnect(); document.defaultView?.removeEventListener("resize", position); document.defaultView?.cancelAnimationFrame(frame); });
     }
     const modelIds = [...new Set(d.buckets.flatMap(b => b.models.map(m => m.model)))];
-    const table = renderTable(document, { caption: `${title} by model`, columns: ["Bucket", ...modelIds, "Total"], rows: d.buckets.map(bucket => {
+    const table = renderTable(document, { caption: `${title} by model`, columns: ["Bucket", ...modelIds.map(id => modelDisplay(id, modelNames)), "Total"], rows: d.buckets.map(bucket => {
       const label = bucketLabel(bucket.key, query.tz, d.bucketSize === "hour"); const toggle = keyed(action(document, label, () => select(bucket.key)), `table-bucket-${bucket.key}`); toggle.setAttribute("data-bucket", String(bucket.key)); toggle.setAttribute("aria-pressed", String(query.buckets.includes(bucket.key)));
       return [toggle, ...modelIds.map(id => { const value = bucket.models.find(m => m.model === id)?.value; return value ? formatValue(value, query.unit) : "0"; }), formatValue(bucket.total, query.unit)];
     }) });
+    const headers = table.querySelector("thead")!.firstElementChild!.children;
+    modelIds.forEach((id, index) => headers[index + 1]!.setAttribute("title", id));
     const section = panel("daily", title, svg, table, summary);
     const instructions = element(document, "p", "Cmd/Ctrl-click to toggle buckets. Arrows move; Space or Cmd/Ctrl+Enter toggles. Escape clears.", "sr-only"); instructions.id = "overview-bucket-help"; svg.setAttribute("aria-describedby", instructions.id); section.append(instructions); return section;
   }
@@ -173,14 +175,16 @@ export function mountOverview(ctx: DashboardPageContext): DashboardPage {
   }
   function models(d: OverviewDataV4): HTMLElement {
     if (!d.models.length) { const empty = emptyPanel("models", "Models", "No calls in this selection."); if (d.unpriced.length) empty.append(element(document, "p", unpriced(d), "models-foot")); return empty; }
-    const summary = element(document, "div", undefined, "summary-chips"); summary.append(chip("Models", String(d.models.length)), chip(query.unit === "credits" ? "Credits" : "Tokens", formatValue(d.selectedTotal, query.unit)), chip("Top", `${d.models[0]!.id} · ${percent(d.models[0]!.share)}`));
+    const summary = element(document, "div", undefined, "summary-chips"), top = chip("Top", `${modelDisplay(d.models[0]!.id, modelNames)} · ${percent(d.models[0]!.share)}`);
+    top.children[1]!.setAttribute("title", d.models[0]!.id);
+    summary.append(chip("Models", String(d.models.length)), chip(query.unit === "credits" ? "Credits" : "Tokens", formatValue(d.selectedTotal, query.unit)), top);
     const list = element(document, "div", undefined, "model-list");
     for (const [i, model] of d.models.entries()) {
-      const row = element(document, "div", undefined, "model-row"); row.append(element(document, "span", String(i + 1), "rank mono"), renderModelMarker(document, model.style), element(document, "span", model.id, "model-name mono"), element(document, "span", formatValue(model.value, query.unit), "model-amount mono"));
+      const row = element(document, "div", undefined, "model-row"); row.append(element(document, "span", String(i + 1), "rank mono"), renderModelMarker(document, model.style), modelLabel(document, model.id, modelNames, "model-name mono"), element(document, "span", formatValue(model.value, query.unit), "model-amount mono"));
       const track = svgNode("svg", { viewBox: "0 0 100 4", preserveAspectRatio: "none", class: "model-share", "aria-hidden": "true" }); track.append(svgNode("rect", { x: 0, y: 0, width: 100, height: 4, class: "model-share-track" }), svgNode("rect", { x: 0, y: 0, width: model.share * 100, height: 4, fill: /^#[0-9a-f]{6}$/i.test(model.style.color) ? model.style.color : "currentColor" }));
       const note = element(document, "div", undefined, "model-note"); note.append(element(document, "span", model.note), element(document, "span", percent(model.share), "mono")); row.append(track, note); list.append(row);
     }
-    const table = renderTable(document, { caption: "Models in the selection", columns: ["Model", query.unit === "credits" ? "Credits" : "Tokens", "Share", "Main source"], rows: d.models.map(m => [m.id, formatValue(m.value, query.unit), percent(m.share), m.note]) });
+    const table = renderTable(document, { caption: "Models in the selection", columns: ["Model", query.unit === "credits" ? "Credits" : "Tokens", "Share", "Main source"], rows: d.models.map(m => [modelLabel(document, m.id, modelNames), formatValue(m.value, query.unit), percent(m.share), m.note]) });
     const section = panel("models", "Models", svgNode("svg"), table, summary), pair = section.children[0]!, graphic = pair.children[2]!; graphic.replaceChildren(list);
     scrollRegion(graphic as HTMLElement, "Models list", "models-list"); scrollRegion(pair.children[3]! as HTMLElement, "Models table", "models-table");
     if (d.unpriced.length) section.append(element(document, "p", unpriced(d), "models-foot")); return section;
@@ -288,7 +292,7 @@ export function mountOverview(ctx: DashboardPageContext): DashboardPage {
   function flow(d: OverviewDataV4): HTMLElement {
     if (!d.flow.edges.length) return emptyPanel("flow", "Where it went", "No calls in this selection.");
     const section = element(document, "section", undefined, "overview-panel"); section.setAttribute("data-panel", "flow");
-    const pair = renderFlow(document, d.flow, query.unit, "overview-flow"); nodes(pair.children[0]!).filter(n => n.tagName.toLowerCase() === "button").forEach((n, i) => keyed(n, `flow-view-${i}`)); section.append(pair); return section;
+    const pair = renderFlow(document, d.flow, query.unit, "overview-flow", modelNames); nodes(pair.children[0]!).filter(n => n.tagName.toLowerCase() === "button").forEach((n, i) => keyed(n, `flow-view-${i}`)); section.append(pair); return section;
   }
   function paint(): void {
     if (disposed || !data) return;
@@ -356,7 +360,7 @@ export function mountOverview(ctx: DashboardPageContext): DashboardPage {
         const sameRange = previousRange && previousRange.range === reply.data.range.range && previousRange.unit === reply.data.range.unit && previousRange.tz === reply.data.range.tz && JSON.stringify(previousRange.buckets) === JSON.stringify(reply.data.range.buckets) && (previousRange.range !== "custom" || previousRange.from === reply.data.range.from && previousRange.to === reply.data.range.to);
         if (!sameRange) sessionsExpanded = false;
         const previousSessions = sessionData;
-        data = reply.data; for (const model of [...data.models, ...data.flow.models]) modelColors.set(model.id, model.style.color); query = structuredClone(data.range); revision = reply.revision; sessionData = sort !== "credits" || sessionsExpanded ? previousSessions : undefined;
+        data = reply.data; modelNames = reply.modelNames ?? {}; for (const model of [...data.models, ...data.flow.models]) modelColors.set(model.id, model.style.color); query = structuredClone(data.range); revision = reply.revision; sessionData = sort !== "credits" || sessionsExpanded ? previousSessions : undefined;
         fromInput = localInput(query.from); toInput = localInput(query.to);
         ctx.navigate({ page: "overview", query }, { replace: true }); paint();
         if (sort !== "credits" || sessionsExpanded) await loadSessions(sessionsExpanded, true);

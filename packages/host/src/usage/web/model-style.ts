@@ -1,5 +1,14 @@
 import type { ModelStyle } from "../dashboard-v4-contract.js";
 import { element } from "./dom.js";
+export type ModelNames = Readonly<Record<string, string>>;
+export function modelDisplay(id: string, names: ModelNames = {}): string {
+  return Object.hasOwn(names, id) ? names[id]! : id;
+}
+export function modelLabel(document: Document, id: string, names: ModelNames = {}, className?: string): HTMLElement {
+  const label = element(document, "span", modelDisplay(id, names), className);
+  label.setAttribute("title", id);
+  return label;
+}
 /** The display catalogue is circle, diamond, square, triangle, matching every page. */
 export function modelShape(shape: ModelStyle["shape"]): ModelStyle["shape"] { return shape === "square" ? "diamond" : shape === "diamond" ? "square" : shape; }
 export function renderModelMarker(document: Document, style: ModelStyle): HTMLElement {

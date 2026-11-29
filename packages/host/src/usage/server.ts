@@ -2,13 +2,30 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { createHmac, randomBytes } from "node:crypto";
 import { DashboardQueryError, type ApiErrorCode, type HttpOptions } from "./dashboard-contract.js";
 import { COPILOT_RATE_VERSIONS } from "./rates.js";
-import { RESPONSE_CAPS_V4, type StatusData } from "./dashboard-v4-contract.js";
+import { RESPONSE_CAPS_V4, type CalibrationData, type OverviewDataV4, type SessionData, type StatusData } from "./dashboard-v4-contract.js";
+import { createModelNamesReader } from "./model-names.js";
 import { supportedDetailId } from "./dashboard-keys.js";
 import { validateParams } from "./dashboard-selection.js";
 import { equalCredential, hasMintBearer, hasSafeBrowserMetadata, isBrowserMint, parseUsageTarget, usageSecurityHeaders, validateTransport } from "./server-security.js";
 
 import { loadDashboardAssets } from "./dashboard-assets.js";
 import { USAGE_HTTP_DRAIN_MS } from "./server-lifecycle.js";
+
+function responseModels(path: string, data: unknown): string[] {
+  if (path === "/api/overview") {
+    const overview = data as OverviewDataV4;
+    return [...overview.models.map(row => row.id), ...overview.buckets.flatMap(bucket => bucket.models.map(row => row.model)), ...overview.flow.edges.map(edge => edge.model)];
+  }
+  if (path === "/api/session/<id>") {
+    const session = data as SessionData;
+    return [...session.models.map(row => row.id), ...session.runs.flatMap(run => run.model === null ? [] : [run.model]), ...session.flow.edges.map(edge => edge.model)];
+  }
+  if (path === "/api/calibration") {
+    const calibration = data as CalibrationData;
+    return [...calibration.rates.map(row => row.model), ...calibration.unpricedModels.flatMap(row => row.model === null ? [] : [row.model])];
+  }
+  return [];
+}
 
 const errors = {
   unauthorized: [401, "Unauthorized"], forbidden: [403, "Forbidden"], "invalid-query": [400, "Invalid query"],
@@ -50,6 +67,7 @@ export async function startUsageHttpServer(options: HttpOptions): Promise<{ pid:
 /** Boot loads assets before starting any reader or participant. */
 export async function startUsageHttpServerWithAssets(options: HttpOptions, assets: Awaited<ReturnType<typeof loadDashboardAssets>>): Promise<{ pid: number; port: number; close(): Promise<void> }> {
   const now = options.now ?? Date.now;
+  const modelNames = options.modelNamesFile ? createModelNamesReader(options.modelNamesFile) : undefined;
   // A random instance secret binds lookups even if options.instanceId and clocks are reused.
   const instanceKey = randomBytes(32);
   const hash = (value: string) => createHmac("sha256", instanceKey).update(value).digest("hex");
@@ -238,11 +256,18 @@ export async function startUsageHttpServerWithAssets(options: HttpOptions, asset
           const timestamp = ctx.now();
           const date = new Date(timestamp);
           const data = route.handle(ctx, target.searchParams, sessionId);
+          const ids = modelNames ? responseModels(route.path, data) : [];
+          const names = ids.length ? modelNames!(ids) : {};
           return { apiVersion: 1, revision: ctx.revision, generatedAt: timestamp,
             period: route.responsePeriod?.(ctx, target.searchParams, data) ?? { start: Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1), end: timestamp },
-            data };
+            ...(Object.keys(names).length ? { modelNames: names } : {}), data };
         });
-        if (send(res, JSON.stringify(envelope), maximum) && target.pathname !== "/api/status") activity();
+        let body = JSON.stringify(envelope);
+        if (Buffer.byteLength(body) > maximum && "modelNames" in envelope) {
+          const { modelNames: _names, ...withoutNames } = envelope;
+          body = JSON.stringify(withoutNames);
+        }
+        if (send(res, body, maximum) && target.pathname !== "/api/status") activity();
         return;
       } catch (error) {
         const code = error instanceof DashboardQueryError && Object.hasOwn(errors, error.code) ? error.code as keyof typeof errors : "internal";

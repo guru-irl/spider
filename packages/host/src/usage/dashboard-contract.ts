@@ -33,6 +33,8 @@ export type ApiEnvelope<T> = {
    * Endpoint cursors may freeze separate source generations. */
   revision: string;
   period: Period; generatedAt: number; data: T;
+  /** Presentation-only names for model IDs present in this response. */
+  modelNames?: Readonly<Record<string, string>>;
 };
 export type ApiErrorCode = "invalid-query" | "ledger-changed" | "ledger-unavailable" | "unsupported-schema" | "busy" | "not-found"
   | "identity-unavailable" | "unknown-filter-id" | "unauthorized" | "forbidden" | "method-not-allowed" | "response-limit" | "rate-limited" | "internal";
@@ -115,7 +117,7 @@ export type ReaderOptions = {
 };
 export type HttpOptions = {
   instanceId: string; serverBuild: string; reader: DashboardReader | undefined;
-  routes: readonly DashboardRoute[]; dashboardDir: string; secret: string;
+  routes: readonly DashboardRoute[]; dashboardDir: string; secret: string; modelNamesFile?: string;
   retryOpenReader?: () => DashboardReader | undefined; ingestStatus?: () => DashboardIngestState;
   onClose?: () => Promise<void>; now?: () => number; idleMs?: number;
 };

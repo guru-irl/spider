@@ -25,7 +25,7 @@ import { paneAddress, paneId, parsePaneTerminal, parsePaneTarget, parseMachineCh
 import { readPaneTerminal } from '../../../herdr/src/panes/hc.js';
 import { awaitPanePresented, convertNativePresentation, openPane, presentProxy, type PaneOpenPorts, type PaneScreen } from '../../../herdr/src/panes/open.js';
 import { createPaneProxyTty, runPaneProxy, type PaneProxyInput } from '../../../herdr/src/panes/proxy.js';
-import { createPaneService, type PaneService, type PrivatePaneInventory } from '../../../herdr/src/panes/service.js';
+import { createPaneService, type PaneService, type PaneSourceExcluded, type PaneSourceSelection, type PrivatePaneInventory } from '../../../herdr/src/panes/service.js';
 import { connectPaneService, servePaneRequests } from '../../../herdr/src/panes/socket.js';
 import { createPanePlacementStore, readPaneBinding } from '../../../herdr/src/panes/store.js';
 import type { PanePlacementStore, MachineChoice, PaneActionOutcome, PaneAgentRow, PanePresentation, PaneServiceRequest, PaneTarget } from '../../../herdr/src/panes/types.js';
@@ -42,35 +42,57 @@ export interface PaneRuntime {
   store: PanePlacementStore; createService(): PaneService; connect(startIfMissing?: boolean): Promise<PaneService>;
   serve(): Promise<void>; proxy(input: { id: string; bindingRoot: string; hcBinary: string }): Promise<number>; dispose(): Promise<void>;
 }
-export function createPaneRuntime(input: { config: HerdrConfig; hc: HcClient; packageRoot: string; env: Readonly<NodeJS.ProcessEnv>; endpointBytes: Buffer }): PaneRuntime {
+export function createPaneRuntime(input: {
+  config: HerdrConfig; hc: HcClient; packageRoot: string; env: Readonly<NodeJS.ProcessEnv>; endpointBytes: Buffer;
+  readSourceConfig?: () => Promise<HerdrConfig>;
+}): PaneRuntime {
   const { config, hc, packageRoot, env } = input;
   const root = join(config.globalRoot, 'herdr', 'panes'), store = createPanePlacementStore(join(config.globalRoot, 'roam', 'placement'));
   const app = config.mode === 'core-only' ? null : createAppClient({ binary: config.app.binary, env: { ...env, HERDR_APP_HOME: config.app.home } });
   const endpointDigest = createHash('sha256').update(input.endpointBytes).digest('hex');
-  const source = createProductionPaneEndpointPorts(endpointDigest, { ...env, SPIDER_GLOBAL_ROOT: config.globalRoot }, packageRoot);
+  const readSourceConfig = input.readSourceConfig ?? (async () => config);
+  const source = createProductionPaneEndpointPorts(endpointDigest, { ...env, SPIDER_GLOBAL_ROOT: config.globalRoot }, packageRoot, readSourceConfig);
   const argv = createArgvClient({ binary: config.core.binary, env });
   let local: CoreIdentity | null = null;
   const identity = async () => { const current = await hc.identity(); if (local && JSON.stringify(local) !== JSON.stringify(current)) throw new HerdrError('core-mismatch', 'Local presentation core changed'); return local ??= current; };
-  const machines = async (): Promise<readonly MachineChoice[]> => {
-    const current = await identity();
+  // Keep the last core ID for opt-out cleanup when a machine disconnects.
+  // It is never used to route a request.
+  const knownCores = new Map<string, string>();
+  const excludedSources = (settings: HerdrConfig, localCoreId: string): PaneSourceExcluded => {
+    const enabled = settings.machines.filter(machine => machine.paneSource === true);
+    const names = new Set<string>(enabled.map(machine => machine.name));
+    const aliases = new Set<string>(enabled.flatMap(machine => [machine.name, ...machine.aliases]));
+    const configuredNames = new Set<string>(settings.machines.map(machine => machine.name));
+    const activeCores = new Set([...knownCores].filter(([key]) => names.has(key)).map(([, coreId]) => coreId));
+    const disabledCores = new Set([...knownCores].filter(([key, coreId]) => !names.has(key) && (configuredNames.has(key) || !activeCores.has(coreId))).map(([, coreId]) => coreId));
+    return route => route.coreId === localCoreId ? settings.paneSource === false
+      : route.coreId !== null && disabledCores.has(route.coreId) || route.alias !== null && !aliases.has(route.alias);
+  };
+  const sourceSelection = async (): Promise<PaneSourceSelection> => {
+    const settings = await readSourceConfig(), current = await identity();
     const raw = object(await invokeCli(config.core.binary, ['machine', 'ls', '--json'], env, undefined, undefined, { timeoutMs: 5000 }));
     if (!Array.isArray(raw.machines)) throw new HerdrError('invalid-reply', 'Machine inventory is unavailable');
     const enrolled = raw.machines.map(value => {
       const row = object(value), aliases = Array.isArray(row.aliases) ? row.aliases : [];
-      const configured = config.machines.filter(machine => machine.name === row.name || aliases.includes(machine.name) || typeof row.name === 'string' && machine.aliases.includes(row.name));
+      const configured = settings.machines.filter(machine => machine.name === row.name || aliases.includes(machine.name) || typeof row.name === 'string' && machine.aliases.includes(row.name));
       return { ...row, aliases: [...aliases, ...configured.map(machine => machine.name).filter(name => name !== row.name && !aliases.includes(name))] };
     });
-    return parseMachineChoices({ machines: enrolled }, config.machines.map(machine => machine.name), current);
+    const choices = parseMachineChoices({ machines: enrolled }, settings.machines.map(machine => machine.name), current);
+    for (const choice of choices) if (choice.alias !== null && choice.coreId) knownCores.set(choice.key, choice.coreId);
+    const excluded = excludedSources(settings, current.coreId);
+    return { machines: choices.filter(choice => !excluded(choice)), excluded };
   };
+  const machines = async () => (await sourceSelection()).machines;
   const remote = createPaneRemoteRequest({ buildDigest: endpointDigest, exec: argv.exec, async resolveMachine(machine) {
     const selected = (await machines()).find(row => row.coreId === machine.coreId && row.alias === machine.alias && row.machineId === machine.machineId && row.state === 'connected');
-    const settings = config.machines.find(row => row.name === selected?.key);
+    const settings = (await readSourceConfig()).machines.find(row => row.name === selected?.key && row.paneSource === true);
     if (!selected?.coreId || !settings?.nodePath) throw new HerdrError('machine-changed', 'Configured pane endpoint route is unavailable');
     return { on: selected.coreId, coreId: selected.coreId, nodePath: settings.nodePath };
   } });
   const request = async (machine: { coreId: CoreIdentity['coreId']; alias: string | null; machineId: string | null }, value: Parameters<typeof handleRemotePaneRequest>[0]) => {
     if (machine.coreId === (await identity()).coreId) {
       if (machine.alias !== null) throw new HerdrError('machine-changed', 'Remote route became local');
+      if ((await readSourceConfig()).paneSource === false) throw new HerdrError('not-pane-source', 'Local pane source is disabled');
       return handleRemotePaneRequest(value, source);
     }
     return remote(machine, value);
@@ -81,13 +103,18 @@ export function createPaneRuntime(input: { config: HerdrConfig; hc: HcClient; pa
   };
   const inventory = async (machine: MachineChoice, cursor: string | null = null) => {
     if (!machine.coreId) throw new HerdrError('machine-changed', 'Execution source is unavailable');
-    const reply = await request({ ...machine, coreId: machine.coreId }, { version: 1, op: 'list', cursor });
-    if (reply.op !== 'list') throw new HerdrError('pane-reply-mismatch', 'Expected source inventory');
     const choices = await machines();
+    const consoleCores = [...new Set(choices.flatMap(choice => choice.coreId && choice.coreId !== machine.coreId && choice.state === 'connected' ? [choice.coreId] : []))];
+    const reply = await request({ ...machine, coreId: machine.coreId }, { version: 1, op: 'list', cursor, consoleCores });
+    if (reply.op !== 'list') throw new HerdrError('pane-reply-mismatch', 'Expected source inventory');
     return { ...reply.page, rows: reply.page.rows.map((sourceRow): PaneAgentRow => {
       if (sourceRow.machineKey !== machine.coreId || sourceRow.owner && sourceRow.owner.terminal.coreId !== machine.coreId || sourceRow.target && sourceRow.target.coreId !== machine.coreId) throw new HerdrError('pane-source-mismatch', 'Inventory source changed');
       if (sourceRow.unavailableReason !== null) return { ...sourceRow, machineKey: machine.key };
-      const row = { ...sourceRow, consoles: sourceRow.consoles.map(console => { const matches = console.target ? choices.filter(choice => choice.coreId === console.target!.coreId && choice.state === 'connected') : []; return { ...console, target: matches.length === 1 && console.target ? { ...console.target, alias: matches[0].alias, machineId: matches[0].machineId } : null }; }) };
+      const row = { ...sourceRow, consoles: sourceRow.consoles.flatMap(console => {
+        const matches = choices.filter(choice => console.target ? choice.coreId === console.target.coreId : choice.coreId === console.machineKey || choice.key === console.machineKey);
+        if (matches.length !== 1) return [];
+        return [{ ...console, target: console.target && matches[0].state === 'connected' ? { ...console.target, alias: matches[0].alias, machineId: matches[0].machineId } : null }];
+      }) };
       if (row.machineKey !== machine.coreId || row.target && row.target.coreId !== machine.coreId) throw new HerdrError('pane-source-mismatch', 'Inventory source changed');
       return row.target ? { ...row, machineKey: machine.key, target: { ...row.target, alias: machine.alias, machineId: machine.machineId } } : { ...row, machineKey: machine.key };
     }) };
@@ -147,12 +174,18 @@ export function createPaneRuntime(input: { config: HerdrConfig; hc: HcClient; pa
   const launchProxy = async (p: PanePresentation, waitingClaim?: PaneProxyInput['waitingClaim']): Promise<TerminalAddress> => (await hc.run({ argv: [process.execPath, join(packageRoot, 'dist/herdr/cli.mjs'), 'panes', 'proxy', '--id', p.id, '--binding-root', root, '--hc', config.core.binary, ...(waitingClaim ? ['--waiting-operation', waitingClaim.operationId, '--waiting-generation', waitingClaim.generation] : [])], cwd: null, parent: null, outliveParent: true, background: true, noNotify: true,
     labels: { 'spider.kind': 'pane-proxy', 'spider.pane-id': p.id, 'spider.target-core': p.target.coreId, 'spider.target-terminal': p.target.terminalId, 'spider.pane-operation': waitingClaim?.operationId ?? p.proxyOperationId ?? p.id, ...(waitingClaim ? { 'spider.owner-generation': waitingClaim.generation } : p.target.generation ? { 'spider.owner-generation': p.target.generation } : {}) } })).address;
   const readScreen = (address: TerminalAddress): Promise<PaneScreen> => readPaneScreen(address, {
-    get: async terminal => { const coreId = terminal.includes('/') ? terminal.split('/')[0] : (await identity()).coreId; const target = await readTarget(terminal, await findMachine(coreId)); const facts = await readPaneTerminal(target, { binary: config.core.binary, env }); return { address: terminal, created_ms: facts.createdMs, cols: facts.terminal.cols, rows: facts.terminal.rows }; },
+    get: async terminal => {
+      const current = await identity(), coreId = terminal.includes('/') ? terminal.split('/')[0] : current.coreId;
+      // A Mac display is not a local execution source.
+      const machine = coreId === current.coreId ? parseMachineChoices([], [], current)[0] : await findMachine(coreId);
+      const target = await readTarget(terminal, machine), facts = await readPaneTerminal(target, { binary: config.core.binary, env });
+      return { address: terminal, created_ms: facts.createdMs, cols: facts.terminal.cols, rows: facts.terminal.rows };
+    },
     read: terminal => invokeCli(config.core.binary, ['read', terminal, '--lines', '0', '--json'], env, undefined, undefined, { timeoutMs: 5000 }),
   });
   const openPorts: PaneOpenPorts = {
     store, hc, app, placeholderMod: 'spider-pane-waiting', validateTarget, launchProxy,
-    readNativeTarget: async address => readTarget(address, (await machines())[0]),
+    readNativeTarget: async address => readTarget(address, await findMachine((await identity()).coreId)),
     awaitPresented: async (proxy, target, slot) => {
       if (!app) throw new HerdrError('view-on-mac', 'View on Mac');
       return awaitPanePresented(proxy, target, slot, { app, readScreen, clock: Date.now, timeoutMs: 5000, delay: () => delay(25) });
@@ -199,6 +232,7 @@ export function createPaneRuntime(input: { config: HerdrConfig; hc: HcClient; pa
     if (config.mode === 'core-only') throw new HerdrError('view-on-mac', 'View on Mac');
     return withProcessLock(root, `${config.app.home}:${(await identity()).coreId}:focus`, () => presentExistingPane(p, slot, operationId, openPorts, reserveExistingSlot), { timeoutMs: 20000 });
   };
+  const removeWaitingClaim = (path: string) => unlink(path).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; });
   const withWaitingClaim = async <T>(kind: 'subagent' | 'console', id: RunId | ConsoleId, owner: Owner, work: (operationId: string, path: string, inspect: () => Promise<TerminalHandle | 'absent'>) => Promise<T>): Promise<T> => {
     const operationId = 'aux-' + hash(JSON.stringify([kind, id, owner.sessionId, owner.generation]));
     await privateDirectory(join(root, 'waiting'));
@@ -233,14 +267,14 @@ export function createPaneRuntime(input: { config: HerdrConfig; hc: HcClient; pa
               if (Date.now() >= deadline) throw new HerdrError('auxiliary-launch-uncertain', 'Legacy waiting display retirement is pending');
               await delay(25);
             }
-            await unlink(path).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; });
+            await removeWaitingClaim(path);
             return 'absent';
           }
           if (!row || row.coreId !== selected.coreId || row.operationId !== operationId || row.generation !== owner.generation || row.proxyOperationId !== display.labels['spider.pane-operation'] || display.labels['spider.owner-generation'] !== owner.generation) throw new HerdrError('auxiliary-launch-uncertain', 'Waiting display launch identity is unproved');
           return { address: display.address, coreId: selected.coreId };
         }
         for (const terminal of found) await hc.rm(terminal.address);
-        await unlink(path).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; });
+        await removeWaitingClaim(path);
         return 'absent';
       };
       return work(operationId, path, inspect);
@@ -275,10 +309,16 @@ export function createPaneRuntime(input: { config: HerdrConfig; hc: HcClient; pa
     observed: async reservation => { try { const placement = await app.ownerPlacement(reservation.viewer); return placement.pane === reservation.pane; } catch (error) { return error instanceof HerdrError && error.code === 'owner-unplaced' ? false : null; } },
     targetIsLive: async target => { try { await validateTarget(target, 'open'); return (await hc.get(target.address)).state === 'live'; } catch { return null; } },
     leaseMachine: owner => owner.terminal.coreId,
+    async sourceEnabled(owner, target) {
+      const excluded = excludedSources(await readSourceConfig(), (await identity()).coreId);
+      return !excluded({ coreId: owner.terminal.coreId, alias: null }) && (!target || !excluded(target));
+    },
     async launchTarget(kind, id, owner, leaseId) {
       const machine = await findMachine(owner.terminal.coreId);
       const console = kind === 'console' ? (await allRows(machine)).find(row => row.sessionId === owner.sessionId && row.generation === owner.generation)?.consoles.find(console => console.consoleId === id) : null;
       if (kind === 'console' && !console) throw new HerdrError('console-identity-mismatch', 'Source console is unavailable');
+      if (console && !(await machines()).some(choice => choice.state === 'connected' && (choice.coreId === (console.target?.coreId ?? console.machineKey) || choice.key === console.machineKey)))
+        throw new HerdrError('not-pane-source', 'Console core is not a pane source');
       const reply = await request({ ...machine, coreId: owner.terminal.coreId }, kind === 'subagent'
         ? { version: 1, op: 'launch-viewer', sessionId: owner.sessionId, generation: owner.generation, runId: id as never, leaseId }
         : { version: 1, op: 'open-console', sessionId: owner.sessionId, generation: owner.generation, machineKey: console!.machineKey, consoleId: id as import('../../../herdr/src/contracts.js').ConsoleId, leaseId });
@@ -304,7 +344,13 @@ export function createPaneRuntime(input: { config: HerdrConfig; hc: HcClient; pa
     stop: async (key, leaseId) => { const machine = await findMachine(key); await request({ ...machine, coreId: machine.coreId! }, { version: 1, op: 'stop-viewer', leaseId }); },
   }) : null;
   let service: PaneService | null = null;
-  const createService = () => service ??= createPaneService({ root, store, hc, app, coreAvailable: () => isCoreAvailable(env), clock: Date.now, machines,
+  const createService = () => service ??= createPaneService({ root, store, hc, app, coreAvailable: () => isCoreAvailable(env), clock: Date.now, machines, sourceSelection,
+    async releaseLocalSources(excluded, retired) {
+      auxiliary?.forgetSources((owner, target) => excluded({ coreId: owner.terminal.coreId, alias: null }) || !!target && excluded(target));
+      for (const p of retired) if (p.role === 'console' || p.role === 'subagent') {
+        await withProcessLock(root, p.id, () => removeWaitingClaim(join(root, 'waiting', `${p.id}.json`)));
+      }
+    },
     reconcileInventory: async inventory => { if (app) await reconcilePaneRegistrations({ store, localCoreId: (await identity()).coreId, rows: inventory.rows, nativePlacement: target => app.ownerPlacement(paneAddress(target.terminalId)).catch(() => null) }); },
     inventory: (machine, _signal, cursor) => inventory(machine, cursor), validateTarget,
     async closeSession(target, operationId) {
@@ -315,7 +361,8 @@ export function createPaneRuntime(input: { config: HerdrConfig; hc: HcClient; pa
     },
     async targetFacts(presentations, signal) {
       const facts: Record<string, Awaited<ReturnType<typeof readPaneTerminal>>> = {};
-      const targets = [...new Map(presentations.filter(p => p.visibility === 'visible').map(p => [`${p.target.coreId}/${p.target.terminalId}`, p.target])).values()];
+      const excluded = excludedSources(await readSourceConfig(), (await identity()).coreId);
+      const targets = [...new Map(presentations.filter(p => p.visibility === 'visible' && !excluded(p.target)).map(p => [`${p.target.coreId}/${p.target.terminalId}`, p.target])).values()];
       let index = 0;
       const cancellation = new AbortController(), timer = setTimeout(() => cancellation.abort(), 5000);
       const budget = AbortSignal.any([signal, cancellation.signal]);
@@ -336,14 +383,16 @@ export function createPaneRuntime(input: { config: HerdrConfig; hc: HcClient; pa
     async dispatch(value, beforeLaunch, privateInventory) {
       if (!app) return refused('view-on-mac');
       if (value.op === 'open') {
-        const machine = (await machines()).find(row => row.key === value.machineKey)!;
+        const choices = await machines();
+        const machine = choices.find(row => row.key === value.machineKey);
+        if (!machine || machine.state !== 'connected' || machine.coreId !== value.coreId || machine.machineId !== value.machineId) return refused('machine-changed');
         const command = value.intent.program.kind === 'agent' ? await openPorts.agentArgv(machine, value.intent.program.key) : [];
         const focusedPlacement = await app.focusedPane(); let focused: PaneTarget | null = null;
         if (focusedPlacement) {
           const pane = (await app.tabPanes(focusedPlacement)).find(row => row.pane === focusedPlacement.pane);
           const presented = pane && (await store.read()).presentations.find(p => p.proxy === pane.terminal || p.mode === 'native' && String(p.target.terminalId) === String(pane.terminal));
-          if (presented) focused = await validateTarget(presented.target, 'open');
-          else if (pane) focused = await openPorts.readNativeTarget(pane.terminal);
+          if (presented && choices.some(choice => choice.coreId === presented.target.coreId)) focused = await validateTarget(presented.target, 'open');
+          else if (!presented && pane && choices.some(choice => choice.alias === null)) focused = await openPorts.readNativeTarget(pane.terminal);
         }
         const map = createPaneFolderMap(createPaneFolderPorts({ local: await identity(), localFolders: createSourcePaneFolderPorts(() => openDbReadOnly(join(config.globalRoot, 'spider.db'))), request }));
         const folder = await choosePaneFolder({ focused, chosen: machine }, map);
@@ -447,9 +496,10 @@ export function createPaneRuntime(input: { config: HerdrConfig; hc: HcClient; pa
     },
     async serve() {
       if (!app) throw new HerdrError('view-on-mac', 'View on Mac');
-      const server = await servePaneRequests(root, createService());
+      const service = createService(), server = await servePaneRequests(root, service);
+      void service.reconcile().catch(() => {});
       try { await new Promise<void>(resolve => { const stop = () => { for (const name of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.off(name, stop); resolve(); }; for (const name of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.on(name, stop); }); }
-      finally { await server.close(); await service?.stop(); await auxiliary?.dispose(); }
+      finally { await server.close(); await service.stop(); await auxiliary?.dispose(); }
     },
     async proxy(input: PaneProxyInput) {
       if (resolve(input.bindingRoot) !== resolve(root) || resolve(input.hcBinary) !== resolve(config.core.binary)) throw new HerdrError('invalid-proxy-root', 'Proxy configuration differs from its installation');
@@ -458,7 +508,11 @@ export function createPaneRuntime(input: { config: HerdrConfig; hc: HcClient; pa
       const tty = createPaneProxyTty({ env: { ...env } });
       try { return await runPaneProxy(input, { ...tty, signal: cancellation.signal, clock: Date.now,
         readBinding: async id => { let p = await readPaneBinding(root, id); while (!p && !input.waitingClaim && !cancellation.signal.aborted) { await delay(50, undefined, { signal: cancellation.signal }); p = await readPaneBinding(root, id); } return p; },
-        probe: target => readPaneTerminal(target, { binary: config.core.binary, env }),
+        probe: async target => {
+          const excluded = excludedSources(await readSourceConfig(), (await identity()).coreId);
+          if (excluded(target)) throw new HerdrError('not-pane-source', 'Pane source is disabled');
+          return readPaneTerminal(target, { binary: config.core.binary, env });
+        },
         verifyAttachedCore: async target => { const machine = await findMachine(target.coreId); return machine.alias === target.alias && machine.machineId === target.machineId; },
         watchBinding: (id, changed) => { const watcher = watch(join(root, 'bindings'), () => { void readPaneBinding(root, id).then(p => changed(p)).catch(() => {}); }); return () => watcher.close(); },
         delay: async (ms, signal) => { await delay(ms, undefined, { signal }); }, status: async text => { process.stdout.write(text + '\r\n'); },

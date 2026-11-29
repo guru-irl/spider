@@ -13,17 +13,16 @@ test.each([true, false])('compaction notices use display names when known: regis
   await f.handlers.get('agent_end')({}, f.ctx);
   expect(f.notices.map((notice: any) => notice.text)).toEqual([
     `Auto-compacting ${known ? 'Session' : 'session-model'} at 60.0% (threshold 50%)`,
-    `Compaction complete (summary by ${known ? 'Summary' : 'summary-model'})`,
   ]);
 });
 
-test('an unmanaged completion uses the session display name', async () => {
+test('an unmanaged completion emits no success notice', async () => {
   const f = setup();
   const model = f.ctx.model;
   f.registry.find = () => model;
   f.ctx.compact = (options: any) => options.onComplete({ details: {} });
   await f.handlers.get('agent_end')({}, f.ctx);
-  expect(f.notices.at(-1).text).toBe('Compaction complete (Session)');
+  expect(f.notices.map((notice: any) => notice.text)).toEqual(['Auto-compacting Session at 60.0% (threshold 50%)']);
 });
 
 test('managed-summary failure names the configured model', async () => {

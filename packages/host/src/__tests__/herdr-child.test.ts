@@ -35,7 +35,8 @@ async function childFixture(location: 'standard' | 'relative' = 'standard') {
   await mkdir(join(config.globalRoot, 'herdr'), { recursive: true, mode: 0o700 });
   await mkdir(join(config.globalRoot, 'herdr/setup'), { recursive: true, mode: 0o700 });
   await writeFile(configPath, JSON.stringify(config), { mode: 0o600 });
-  await stagePaneEndpointInstallation(config.globalRoot, h.root);
+  const endpointFiles = await stagePaneEndpointInstallation(config.globalRoot, h.root);
+  const endpointBaseline = await Promise.all(endpointFiles.map(async path => ({ path, bytes: await readFile(path) })));
   await mkdir(config.machines[0].runtime.directory, { recursive: true, mode: 0o700 });
   await writeFile(runtimeInstallPath(config.machines[0].runtime.directory, runtime), runtime);
   if (location === 'relative') globalConfig.set('herdr.config', relative(paths.globalRoot, configPath));
@@ -53,7 +54,7 @@ async function childFixture(location: 'standard' | 'relative' = 'standard') {
   const consoleRequest: AgentConsoleLaunch = { owner: h.owner!, on,
     target: { ...config.machines[0].runtime, on, environment: {}, nodePath: process.execPath, runtimePath: runtimeInstallPath(config.machines[0].runtime.directory, runtime), runtimeSha256: sha256(runtime) },
     source: { kind: 'code', language: 'javascript', code: 'explicit console view' } };
-  return { h, mount, ctx, pi, hooks, config, globalConfig, configPath, consoleRequest, runtimePath: runtimeInstallPath(config.machines[0].runtime.directory, runtime), setupCallCount, sent, widgets, errors, protectedFiles, emit, async close() { await emit('session_shutdown', { reason: 'quit' }); await mount.dispose(); globalConfig.restore(); await h.close(); expect(await h.remainingOwnedResources()).toEqual([]); } };
+  return { h, mount, ctx, pi, hooks, config, globalConfig, configPath, consoleRequest, runtimePath: runtimeInstallPath(config.machines[0].runtime.directory, runtime), setupCallCount, sent, widgets, errors, protectedFiles, endpointBaseline, emit, async close() { await emit('session_shutdown', { reason: 'quit' }); await mount.dispose(); globalConfig.restore(); await h.close(); expect(await h.remainingOwnedResources()).toEqual([]); } };
 }
 it('child host starts only its own remote execution and job monitor, never parent resources', async () => {
   const f = await childFixture();
@@ -70,7 +71,8 @@ it('child host starts only its own remote execution and job monitor, never paren
     expect(f.widgets).toEqual([]); expect(f.sent).toEqual([]); expect(f.errors).toEqual([]);
     for (const path of f.protectedFiles) expect(await readFile(path, 'utf8')).toBe('parent-owned bytes');
     const herdrFiles = await readdir(join(f.h.directories.global, 'herdr'));
-    expect(herdrFiles.sort()).toEqual(['config.json', 'installation.json', 'jobs', 'locks', 'processes', 'sessions', 'setup']);
+    expect(herdrFiles.sort()).toEqual(['config.json', 'endpoints', 'installation.json', 'jobs', 'locks', 'processes', 'sessions', 'setup']);
+    for (const { path, bytes } of f.endpointBaseline) expect(await readFile(path)).toEqual(bytes);
     const calls = (await f.h.calls()).slice(f.setupCallCount);
     expect(calls.filter(c => ['label', 'set-labels'].includes(c.argv[0]))).toEqual([]);
     const launches = calls.filter(call => call.argv[0] === 'run' && call.argv.includes('--on'));
@@ -197,7 +199,7 @@ it('the parent opens a child job from its run journal with session and owner che
   const { RunStore } = await import('../../../subagents/src/run-store.js');
   const { createSessionIpcClient } = await import('../../../herdr/src/feed/ipc-client.js');
   const { createJobStore } = await import('../../../herdr/src/jobs/store.js');
-  const { build } = await import('vite');
+  const { buildViteFixture: build } = await import('../../../../scripts/test-fixture-build.js');
   const dbPath = join(f.h.root, 'runs.db'), globalPath = join(f.h.root, 'global.db'), db = openDbAt(dbPath, 'worktree'), store = new RunStore(db);
   const foreignPath = join(f.h.root, 'foreign-runs.db');
   let resolvedPath = dbPath;

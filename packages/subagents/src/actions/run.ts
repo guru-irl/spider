@@ -32,7 +32,7 @@ function formatCompactionCount(compactionCount?: number): string {
 }
 
 /** Inject a completion message; retain UI notifications outside the TUI. Best-effort. */
-export function makeAsyncNotifier(ctx: { formatRunCost?: (costs: readonly { provider?: string; cost: number }[]) => string; [key: string]: any }): (run: any, status: string, result?: string) => void {
+export function makeAsyncNotifier(ctx: { formatRunCost?: (costs: readonly { provider?: string; model?: string; cost: number; usage?: import("../usage").UsageLike; at?: number }[]) => string; [key: string]: any }): (run: any, status: string, result?: string) => void {
   return (run, status, result) => {
     const local = (row: any): boolean => {
       if (row && hasOwnership(row)) return true;
@@ -98,10 +98,11 @@ export function makeAsyncNotifier(ctx: { formatRunCost?: (costs: readonly { prov
       try {
         const usage = runUsageSummary(ctx.db, run.id);
         cost = sumUsage(usage.usage.map(item => item.usage)).cost.total;
-        costText = ctx.formatRunCost?.(usage.usage.map(item => ({ provider: item.provider, cost: item.usage.cost.total })));
+        costText = ctx.formatRunCost ? ctx.formatRunCost(usage.costs)
+          : usage.costs.some(item => item.provider === "github-copilot") || !cost ? "" : undefined;
         compactionCount = usage.compactionCount;
       } catch { /* optional usage cannot suppress a completion or cancellation cause */ }
-      const usageLine = `${tokenCount.toLocaleString("en-US")} tokens${costText !== undefined ? ` · ${costText}` : cost === undefined ? "" : ` · $${cost.toFixed(2)}`}${formatCompactionCount(compactionCount)}`;
+      const usageLine = `${tokenCount.toLocaleString("en-US")} tokens${costText !== undefined ? costText ? ` · ${costText}` : "" : cost === undefined ? "" : ` · $${cost.toFixed(2)}`}${formatCompactionCount(compactionCount)}`;
       const content = `${headline}\n${usageLine}\n\n${output || "(no output)"}`;
       if (!ctx.pi?.sendMessage) return;
       const delivery = shutdown ? { triggerTurn: false, deliverAs: "nextTurn" } : { triggerTurn: true };

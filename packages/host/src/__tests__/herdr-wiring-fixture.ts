@@ -248,9 +248,23 @@ export async function heldObserverScenario(mode: 'fake' | 'hc', timing: 'before'
     expect((await f.h.hc.get(reply.viewer)).state).toBe('live');
     const { createAppClient } = await import('../../../herdr/src/client/app.js');
     expect(await createAppClient({ binary: f.config.app.binary, env: { ...process.env } }).ownerPlacement(reply.viewer)).toMatchObject({ space: 's1', tab: 'tb1' });
-    await f.h.hc.kill(reply.viewer);
-    await vi.waitFor(async () => expect(await f.h.hc.get(reply.viewer)).toMatchObject({ state: 'finished', exitCode: 0 }), { timeout: 5000 });
-    await f.h.hc.rm(reply.viewer); expect(f.errors).toEqual([]);
+    const events = f.h.hc.events();
+    try {
+      let resolveRemoved!: (exitCode: number | null | undefined) => void;
+      const removed = new Promise<number | null | undefined>(resolve => { resolveRemoved = resolve; });
+      let exitCode: number | null | undefined;
+      events.subscribe(event => {
+        if (!('terminal' in event) || event.terminal !== reply.viewer) return;
+        if (event.type === 'finished') exitCode = event.data.exitCode;
+        else if (event.type === 'removed') resolveRemoved(exitCode);
+      });
+      // The pane actor removes the finished viewer once it leaves the layout.
+      // Subscribe before kill so we can check the exit code even if the row is gone.
+      await events.ready;
+      await f.h.hc.kill(reply.viewer);
+      expect(await removed).toBe(0);
+    } finally { await events.dispose(); }
+    expect(f.errors).toEqual([]);
   } finally { await writeFile(finish, 'done').catch(() => {}); await ports.dispose(); await f.close(); await executing?.catch(() => {}); }
   expect(await f.h.remainingOwnedResources()).toEqual([]);
   expect(f.h.cleanupProof).toMatchObject({ remaining: [], defaultCoreUnchanged: true });

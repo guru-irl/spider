@@ -1,6 +1,6 @@
-import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { Theme, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, type ExtensionUIContext, type KeybindingsManager as PiKeybindingsManager, type SessionStartEvent } from "@earendil-works/pi-coding-agent";
+import { SessionManager, Theme, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, type ExtensionUIContext, type KeybindingsManager as PiKeybindingsManager, type SessionStartEvent } from "@earendil-works/pi-coding-agent";
 import { colorToHex, Container, KeybindingsManager, stripTerminalSequences, TUI_KEYBINDINGS, TuiAltScreen, truncateToWidth, visibleWidth, type Terminal } from "@earendil-works/pi-tui";
 import { paths } from "@spider/db-core";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -28,7 +28,7 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
-function session(initial = shippedTheme(), { columns = 100, rows = 10, cwd = paths.globalRoot } = {}) {
+function session(initial = shippedTheme(), { columns = 100, rows = 10, cwd = paths.globalRoot, manager = SessionManager.inMemory(cwd), failSave = false } = {}) {
   let input: (data: string) => void = () => {};
   const noop = () => {};
   const terminal: Terminal = {
@@ -71,13 +71,17 @@ function session(initial = shippedTheme(), { columns = 100, rows = 10, cwd = pat
       }).catch(reject);
     }),
   };
-  const ctx = { cwd, mode: "tui", hasUI: true, ui } as ExtensionCommandContext;
+  const ctx = { cwd, mode: "tui", hasUI: true, ui, sessionManager: manager } as unknown as ExtensionCommandContext;
   const start: Array<(event: SessionStartEvent, ctx: ExtensionContext) => unknown> = [];
   const commands = new Map<string, (args: string, ctx: ExtensionCommandContext) => unknown>();
   registerAccentPicker({
     on: (event: string, handler: never) => { if (event === "session_start") start.push(handler); },
     registerCommand: (name: string, definition: { handler: never }) => { commands.set(name, definition.handler); },
-  } as Pick<ExtensionAPI, "on" | "registerCommand">);
+    appendEntry: (type: string, data: unknown) => {
+      if (failSave) throw new Error("Session save failed");
+      manager.appendCustomEntry(type, data);
+    },
+  } as Pick<ExtensionAPI, "on" | "registerCommand" | "appendEntry">);
   tui.addChild({
     invalidate() {},
     render: width => [truncateToWidth(`${" ".repeat(45)}${theme.fg("accent", "Transcript stays visible")}`, width, "")],
@@ -142,11 +146,13 @@ it("previews keyboard movement and restores the accent on Esc without saving", a
   s.input("\x1b[A");
   expect(s.color()).toBe("#ff79c6");
   s.input("\x1b[B");
-  expect(stored()).toEqual({ "ui.icons": "nerd", "ui.accent": "pink" });
+  expect(stored()).toEqual({ "ui.icons": "nerd" });
   s.input("\x1b");
   await done;
   expect(s.color()).toBe("#ff79c6");
-  expect(stored()["ui.accent"]).toBe("pink");
+  expect(stored()).toEqual({ "ui.icons": "nerd" });
+  await s.start("reload");
+  expect(s.color()).toBe("#ff79c6");
 });
 
 it("uses Pi hit testing for clicks and wheel, keeps off-panel input out of the picker, and saves on Enter", async () => {
@@ -173,7 +179,9 @@ it("uses Pi hit testing for clicks and wheel, keeps off-panel input out of the p
   expect(s.color()).toBe("#8be9fd");
   s.input("\r");
   await done;
-  expect(stored()["ui.accent"]).toBe("cyan");
+  expect(stored()).toEqual({ "ui.icons": "nerd" });
+  await s.start("reload");
+  expect(s.color()).toBe("#8be9fd");
   expect(s.screen().map(stripTerminalSequences).join("\n")).not.toContain("Spider Blue");
 });
 
@@ -195,7 +203,7 @@ it("accepts named colors regardless of case, rejects unknown colors, and resets 
   await s.command("not a color");
   expect(s.notices.at(-1)).toMatch(/unknown/i);
   expect(s.color()).toBe("#c792ea");
-  expect(stored()["ui.accent"]).toBe("plus-purple");
+  expect(stored()).toEqual({ "ui.icons": "nerd" });
   await s.command("reset");
   expect(s.color()).toBe("#82aaff");
   expect(stored()).toEqual({ "ui.icons": "nerd" });
@@ -204,31 +212,97 @@ it("accepts named colors regardless of case, rejects unknown colors, and resets 
   expect(other.color()).toBe("#82aaff");
 });
 
-it.each(["startup", "new", "resume", "reload", "fork"] as const)("reapplies the saved accent on %s after the installed theme is refreshed", async reason => {
-  const original = session();
+it.each(["startup", "resume", "reload", "fork"] as const)("reapplies the session accent on %s after the installed theme is refreshed", async reason => {
+  const manager = SessionManager.inMemory(paths.globalRoot);
+  const original = session(undefined, { manager });
   await original.command("green");
-  vi.stubEnv("PI_SUBAGENT_CHILD", "1");
-  const differentProject = join(paths.globalRoot, "different-project");
-  mkdirSync(join(differentProject, ".spider"), { recursive: true });
-  writeFileSync(join(differentProject, ".spider/config.json"), '{"ui.accent":"red"}');
-  const next = session(shippedTheme(), { cwd: differentProject });
-  expect(next.color()).toBe("#82aaff");
+  const next = session(shippedTheme(), { manager });
   await next.start(reason);
   expect(next.color()).toBe("#50fa7b");
 });
 
-it("keeps a second terminal open and adopts the new shared accent on its own reload", async () => {
-  const writer = session();
-  await writer.command("pink");
+it("keeps two sessions independent across reload, restart, and reset", async () => {
+  const dir = join(paths.globalRoot, "sessions");
+  const manager = SessionManager.create(paths.globalRoot, dir);
+  manager.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
+  const writer = session(undefined, { manager });
   const reader = session();
-  await reader.start();
-  expect(reader.color()).toBe("#ff79c6");
-
+  const config = readFileSync(file(), "utf8");
   await writer.command("green");
   expect(writer.color()).toBe("#50fa7b");
-  expect(reader.color()).toBe("#ff79c6");
   await reader.start("reload");
-  expect(reader.color()).toBe("#50fa7b");
+  expect(reader.color()).toBe("#82aaff");
+  await writer.start("reload");
+  expect(writer.color()).toBe("#50fa7b");
+  const resumed = session(undefined, { manager: SessionManager.open(manager.getSessionFile()!) });
+  await resumed.start("startup");
+  expect(resumed.color()).toBe("#50fa7b");
+  await reader.command("pink");
+  await resumed.command("reset");
+  expect(resumed.color()).toBe("#82aaff");
+  await resumed.start("reload");
+  expect(resumed.color()).toBe("#82aaff");
+  const resetResume = session(undefined, { manager: SessionManager.open(manager.getSessionFile()!) });
+  await resetResume.start("startup");
+  expect(resetResume.color()).toBe("#82aaff");
+  await reader.start("reload");
+  expect(reader.color()).toBe("#ff79c6");
+  expect(readFileSync(file(), "utf8")).toBe(config);
+});
+
+it("inherits the accent from the forked branch, not abandoned entries", async () => {
+  const dir = join(paths.globalRoot, "sessions");
+  const manager = SessionManager.create(paths.globalRoot, dir);
+  manager.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
+  const original = session(undefined, { manager });
+  await original.command("green");
+  const greenLeaf = manager.getLeafId()!;
+  await original.command("pink");
+  manager.branch(greenLeaf);
+  const branched = session(undefined, { manager });
+  await branched.start("resume");
+  expect(branched.color()).toBe("#50fa7b");
+  const fork = SessionManager.open(manager.createBranchedSession(greenLeaf)!);
+  const forked = session(undefined, { manager: fork });
+  await forked.start("fork");
+  expect(forked.color()).toBe("#50fa7b");
+  const newSession = session(original.theme());
+  await newSession.start("new");
+  expect(newSession.color()).toBe("#82aaff");
+});
+
+it("uses a hand-set global default for new and reset sessions without changing it", async () => {
+  writeFileSync(file(), '{"ui.icons":"nerd","ui.accent":"pink"}');
+  const config = readFileSync(file(), "utf8");
+  const s = session();
+  await s.start();
+  expect(s.color()).toBe("#ff79c6");
+  await s.command("green");
+  await s.command("reset");
+  expect(s.color()).toBe("#ff79c6");
+  await s.start("reload");
+  expect(s.color()).toBe("#ff79c6");
+  expect(readFileSync(file(), "utf8")).toBe(config);
+  writeFileSync(file(), '{"ui.icons":"nerd","ui.accent":"cyan"}');
+  await s.start("reload");
+  expect(s.color()).toBe("#8be9fd");
+  await s.command("blue");
+  await s.start("reload");
+  expect(s.color()).toBe("#82aaff");
+});
+
+it("retains an empty session's accent on reload until Pi persists its first message", async () => {
+  const dir = join(paths.globalRoot, "sessions");
+  const manager = SessionManager.create(paths.globalRoot, dir);
+  const s = session(undefined, { manager });
+  await s.command("green");
+  expect(existsSync(manager.getSessionFile()!)).toBe(false);
+  await s.start("reload");
+  expect(s.color()).toBe("#50fa7b");
+  manager.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
+  const resumed = session(undefined, { manager: SessionManager.open(manager.getSessionFile()!) });
+  await resumed.start("startup");
+  expect(resumed.color()).toBe("#50fa7b");
 });
 
 it("keeps the neutral row fill and derives a darker rail from the live accent", async () => {
@@ -263,16 +337,15 @@ it("changes accent foregrounds but preserves terminal defaults, semantic colors 
   expect(after.bg("selectedBg", "x")).toBe(before.bg("selectedBg", "x"));
 });
 
-it("restores the preview when the config cannot be saved", async () => {
-  const s = session();
+it("restores the preview when the session entry cannot be saved", async () => {
+  const s = session(undefined, { failSave: true });
   const { done } = await s.open();
   s.screen();
   s.input("\x1b[B");
   expect(s.color()).toBe("#bd93f9");
-  writeFileSync(file(), "not JSON");
   s.input("\r");
   await done;
   expect(s.color()).toBe("#82aaff");
-  expect(readFileSync(file(), "utf8")).toBe("not JSON");
+  expect(stored()).toEqual({ "ui.icons": "nerd" });
   expect(s.notices.at(-1)).toMatch(/save/i);
 });

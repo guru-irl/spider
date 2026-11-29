@@ -1,4 +1,5 @@
 import { withPiEvents, hostUnitPorts } from './fixtures/pi-events';
+import { accentFixtureTheme } from './fixtures/accent-theme';
 import { afterEach, expect, it, vi } from 'vitest';
 import spiderExtension from '../extension.js';
 import { renderCommandOutput } from '../render-result.js';
@@ -117,7 +118,7 @@ it.each(['explicit', 'standard'] as const)('starts the production session feed f
   const shortcuts = new Map<string, { handler(ctx: unknown): Promise<void> }>();
   const notifications: string[] = [], sendMessage = vi.fn(), steer = vi.fn(), followUp = vi.fn();
   const pi = { getSessionName: () => undefined, registerTool() {}, registerCommand() {}, registerShortcut(key: string, command: { handler(ctx: unknown): Promise<void> }) { shortcuts.set(key, command); }, on(name: string, callback: Function) { hooks.set(name, [...hooks.get(name) ?? [], callback]); return () => {}; }, sendMessage, steer, followUp };
-  const ctx = { cwd: h.directories.local, mode: 'tui', hasUI: true, getContextUsage: () => undefined, isIdle: () => true, ui: { notify(_message: string) {}, setWidget() {}, setFooter() {}, setStatus() {} }, sessionManager: { getSessionId: () => h.owner!.sessionId, getEntries: () => [], getBranch: () => [], getSessionFile: () => undefined, getSessionName: () => undefined } };
+  const ctx = { cwd: h.directories.local, mode: 'tui', hasUI: true, getContextUsage: () => undefined, isIdle: () => true, ui: { theme: accentFixtureTheme(), notify(_message: string) {}, setWidget() {}, setFooter() {}, setStatus() {} }, sessionManager: { getSessionId: () => h.owner!.sessionId, getEntries: () => [], getBranch: () => [], getSessionFile: () => undefined, getSessionName: () => undefined } };
   try {
     mountedExtension(withPiEvents(pi), hostUnitPorts);
     for (const callback of hooks.get('session_start') ?? []) await callback({ reason: 'startup' }, ctx);

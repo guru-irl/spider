@@ -176,8 +176,9 @@ test('setup rejects an unsupported remote Node version', async () => {
   await expect(apply(f)).rejects.toMatchObject({ code: 'remote-node-unavailable', message: expect.stringContaining('Unsupported or missing Node version') });
 });
 
-test('setup defers a machine that disconnects at final pane verification', async () => {
+test.each([false, true])('setup defers a machine with paneSource=%s that disconnects at final pane verification', async paneSource => {
   const f = await fixture();
+  f.request.config.machines[0].paneSource = paneSource;
   const parts = await f.ports.setupParts(f.request), warnings: string[] = [];
   parts.warn = message => warnings.push(message);
   const verify = parts.verify;

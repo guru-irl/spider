@@ -1,0 +1,45 @@
+name: Remote console view proof
+
+on:
+  push:
+    branches: [proof/remote-console-view]
+
+permissions:
+  contents: read
+
+env:
+  ONNXRUNTIME_NODE_INSTALL: skip
+
+jobs:
+  proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26.4.0'
+          cache: npm
+      - run: sudo apt-get update && sudo apt-get install -y sqlite3
+      - run: npm ci
+      - name: Check types
+        run: npm run typecheck
+      - name: Run all seeds on one runner
+        run: |
+          set -euo pipefail
+          file=packages/herdr/src/__tests__/agent-consoles.test.ts
+          failed=0
+          for seed in 17 91 307; do
+            for trial in {1..5}; do
+              echo "::group::seed $seed trial $trial of 5"
+              if env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID -u SPIDER_HERDR_E2E -u SPIDER_HERDR_APP_TESTS -u SPIDER_HERDR_APP_E2E -u XDG_RUNTIME_DIR NO_COLOR=1 \
+                npx --no-install vitest run "$file" --maxWorkers=1 --sequence.shuffle --sequence.seed="$seed"; then
+                echo "seed $seed trial $trial passed"
+              else
+                echo "seed $seed trial $trial failed"
+                failed=1
+              fi
+              echo '::endgroup::'
+            done
+          done
+          exit "$failed"

@@ -115,7 +115,7 @@ export function createSnapshots(root: string) {
       let tree: ReturnType<typeof processTree> | undefined;
       const processes = () => { if (tree === undefined) tree = processTree(); return tree; };
       await Promise.all(selected.map(async ({ source, value: { feed } }) => {
-        const terminal = feed.owner.terminal, local = terminal.address === terminal.terminalId || terminal.address === `${terminal.coreId}/${terminal.terminalId}`;
+        const terminal = feed.owner.terminal, local = String(terminal.address) === terminal.terminalId || terminal.address === `${terminal.coreId}/${terminal.terminalId}`;
         const addressed = requestedTerminals.has(terminal.address) || local && requestedTerminals.has(terminal.terminalId);
         if (!addressed || feed.lifecycle !== 'live') return;
         const mapped = (await registry.get(terminal).catch(() => null))?.owner, registered = mapped?.terminal;

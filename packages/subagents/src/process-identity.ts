@@ -1,4 +1,4 @@
-import { commandEnv } from "@spider/db-core/command-env";
+import { commandEnv } from "../../db-core/src/command-env.js";
 import { execFileSync } from "node:child_process";
 import { readFileSync, realpathSync } from "node:fs";
 import { findPiPackageRootFromEntry } from "./pi-spawn";

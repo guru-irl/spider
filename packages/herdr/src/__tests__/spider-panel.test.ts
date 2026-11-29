@@ -304,13 +304,13 @@ describe('Spider panel', () => {
     expect(output.ids).toContain('z-live-0'); expect(output.ids).toContain('z-live-1');
     expect(output.errors).toMatchObject([{message:expect.stringContaining('truncated')}]);
   });
-  test('loads only validated feed-root files without SPIDER_GLOBAL_ROOT', async () => {
+  test('loads validated feed-root files without displaying an unregistered owner', async () => {
     const output = await nativeScene<{ids: string[]; text: string[]}>(`delete process.env.SPIDER_GLOBAL_ROOT;
       props.feedRoot=path.join(path.dirname(m.identifier),'feeds'); await fs.mkdir(path.join(props.feedRoot,'sessions','fixture'),{recursive:true});
       await fs.writeFile(path.join(props.feedRoot,'sessions','fixture','session.json'),files[0]);
       const {execFile}=await import('node:child_process'); api.exec=(cmd,args)=>args.length?new Promise((resolve,reject)=>execFile(cmd,args,{maxBuffer:8*1024*1024,env:{...process.env,TMPDIR:path.dirname(m.identifier)}},(error,stdout,stderr)=>error?reject(error):resolve({code:0,stdout,stderr}))):Promise.resolve({code:0,stdout:'{"feeds":[],"errors":[]}',stderr:''});
       initView(panel,cx);await tasks[0];await panel.close();console.log(JSON.stringify({ids:panel.feeds.map(f=>f.sessionId),text:texts(panel.render(cx)),errors:panel.errors}));`);
-    expect(output.ids, JSON.stringify(output)).toEqual(['fixture']); expect(output.text.join(' ')).toContain('fixture');
+    expect(output.ids, JSON.stringify(output)).toEqual(['fixture']); expect(output.text.join(' ')).not.toContain('fixture');
   });
   test('missing usage says so, draws no bar, and shared memories need review', async () => {
     const output = await scene(`const f = JSON.parse(files[0]); f.runs.total=14; f.runs.truncated=true; f.todos.total=9; f.todos.truncated=true;

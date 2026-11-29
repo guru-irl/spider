@@ -12,8 +12,9 @@ export function ownerPresence(owner: Owner, records: readonly PresenceRecord[]):
     p.sessionFile === owner.sessionFile && p.hcAddress === owner.terminal.address);
 }
 
+export interface ProcessTree { idleShell(pid: number): boolean; contains(root: number, pid: number): boolean }
 /** A failed or partial probe does not establish an idle shell or process ancestry. */
-export function processTree() {
+export function processTree(): ProcessTree | null {
   try {
     const rows = new Map<number, { parent: number; command: string }>();
     const parents = new Set<number>();

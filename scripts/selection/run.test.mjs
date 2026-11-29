@@ -198,7 +198,7 @@ for (const [label, change, error] of [
           writeFileSync(outputFile, JSON.stringify(report));
           return result;
         },
-        logger: { error() {} }, close: async () => {},
+        config: { teardownTimeout: 100 }, logger: { error() {} }, close: async () => {},
       });
     `);
     writeFileSync(join(root, 'report.json'), 'stale');
@@ -218,6 +218,23 @@ test('rejects a phase whose global teardown failed after the cases ran', t => {
   assert.notEqual(result.status, 0, result.stdout + result.stderr);
   assert.match(result.stderr, /incomplete teardown/);
   assert.ok(!existsSync(join(root, 'report.json')));
+});
+
+test('does not publish complete evidence when a handle outlives Vitest teardown', t => {
+  const { root, head } = setup(t, simplePass);
+  writeFileSync(join(root, 'vitest.config.mjs'), `export default { test: {
+    globalSetup: './global.mjs', teardownTimeout: 100,
+  } };`);
+  // Leak in the Vitest coordinator, not a worker that close() shuts down.
+  // The timer clears itself so a regression fails the assertion rather than hanging this test.
+  writeFileSync(join(root, 'global.mjs'), `export function teardown() { setTimeout(() => {}, 1_500); }`);
+  const result = invoke(root, manifest(head, [testFile]));
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.stderr, /Vitest did not exit within its teardown timeout \(100 ms\)/);
+  assert.match(result.stderr, /ordinary phase did not complete/);
+  assert.ok(!existsSync(join(root, 'report.json')));
+  assert.ok(!existsSync(join(root, 'ordinary-report.json')));
+  assert.ok(!existsSync(join(root, 'hash.json')));
 });
 
 test('does not attest a failed test or a group Vitest did not report', t => {

@@ -4,7 +4,7 @@ import { renderSpiderResult, renderCommandOutput, renderSubagentDone, renderEsca
 
 const payload = "z".repeat(500);
 const theme = { fg: (_: string, text: string) => text, bg: (_: string, text: string) => text, bold: (s: string) => s, italic: (s: string) => s };
-const check = (rows: string[], width: number) => {
+const check = (rows: readonly string[], width: number) => {
   expect(rows.every((row) => visibleWidth(row) <= width)).toBe(true);
   expect((rows.join("").match(/z{2,}/g) ?? []).join("").length).toBe(500);
 };

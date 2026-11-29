@@ -23,7 +23,7 @@ const host = { AssistantMessageComponent, BranchSummaryMessageComponent, Compact
   CustomEditor, CustomMessageComponent, InteractiveMode, SkillInvocationMessageComponent, ToolExecutionComponent, UserMessageComponent,
   Box, Markdown, Spacer, Text };
 const width = 90;
-const plain = (rows: string[]) => rows.map(row => stripTerminalSequences(row).trimEnd());
+const plain = (rows: readonly string[]) => rows.map(row => stripTerminalSequences(row).trimEnd());
 const report = { status: "completed", memoryStaged: 1, skillsQueued: 0, skillsStaged: 0, todosAdded: 4,
   errors: [], startedAt: 0, finishedAt: 1, modelCalls: 1, reason: "idle" };
 const response = { role: "assistant" as const, content: [{ type: "text" as const, text: "Assistant reply" }],

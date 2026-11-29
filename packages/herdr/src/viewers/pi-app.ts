@@ -360,7 +360,7 @@ export function createPiRunView(options: PiRunViewOptions): PiRunView {
     if (working === active) return;
     working = active; usageFooter.setWorking(active ? Date.now() : undefined);
   };
-  const footer: Component = {
+  const footer = {
     render(width: number): string[] {
       const sep = theme.fg('dim', ' • ');
       const identity = [theme.fg('dim', runName), theme.fg('dim', ownerName ? `from ${ownerName}` : 'owner unknown')].join(sep);
@@ -379,7 +379,7 @@ export function createPiRunView(options: PiRunViewOptions): PiRunView {
       return [first, ...usageFooter.render(width)];
     },
     invalidate() { usageFooter.invalidate(); },
-  };
+  } satisfies Component;
   const footerBox = new Container(); footerBox.addChild(new Spacer(1)); footerBox.addChild(footer);
   const root = new Container();
   root.addChild(hiddenNotice); root.addChild(chat); root.addChild(pending); root.addChild(editorSlot); root.addChild(footerBox);
@@ -389,7 +389,7 @@ export function createPiRunView(options: PiRunViewOptions): PiRunView {
     root,
     get editor() { return editor; },
     set editor(value) { editor = value; },
-    render: width => root.render(width),
+    render: width => root.render(width).slice(),
     footerLines: width => footer.render(width),
     addEntries(entries) {
       let list = entries as readonly Json[];

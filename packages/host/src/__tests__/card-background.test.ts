@@ -38,7 +38,7 @@ function cells(line: string): Array<{ text: string; bg: string | undefined }> {
   return result;
 }
 
-function checkCard(rows: string[], width: number, background = BG) {
+function checkCard(rows: readonly string[], width: number, background = BG) {
   for (const row of rows) {
     expect(visibleWidth(row)).toBe(width);
     const halfEdge = /^(?:[▄▀]+|▗▄+|▝▀+)$/u.test(stripTerminalSequences(row));

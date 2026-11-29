@@ -196,6 +196,7 @@ jobs:
             .spider/scratch/e2/_evidence/${{ matrix.story }}/
           include-hidden-files: true
           if-no-files-found: error
+          retention-days: 7
 
       - name: Archive failure artifacts
         if: failure()

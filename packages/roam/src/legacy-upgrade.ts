@@ -11,6 +11,7 @@ import { inspectIdLock, listPendingIdLocks, localBootId } from "@spider/herdr/se
 import { createSessionLeases, type ProcessProbe } from "@spider/herdr/sessions/lease";
 import type { Diagnostic, WorkspaceSnapshot } from "./contracts";
 import { openDiagnosticSnapshot } from "./diagnostic-snapshot";
+import { inspectLegacyPairJournal, inspectLegacyPairRouteLedger, inspectLegacyPairUpgrade, openLegacyJournalSnapshot, type LegacyPairObservation } from "./legacy-pair-upgrade";
 import { snapshotPrivateRefs } from "./git-bundle";
 import { inspectIntentViews } from "./intent";
 import { inspectAdoptedOwner } from "./launcher";
@@ -98,7 +99,20 @@ async function readLegacyEvidence(root: string): Promise<{ inventory: LegacyUpgr
   };
   const readRows = <T>(db: Db, sql: string, ...args: unknown[]) => record(db.prepare(sql).all(...args) as T[]);
   const readRow = <T>(db: Db, sql: string, ...args: unknown[]) => record(db.prepare(sql).get(...args) as T | undefined);
+  const addPair = (observation: LegacyPairObservation): void => {
+    record([observation.fingerprint, observation.inventory]);
+    if (observation.inventory.status === "legacy-upgrade-unverified") unknown.push(...observation.inventory.findings);
+    else if (observation.inventory.status === "legacy-upgrade-blocked") findings.push(...observation.inventory.findings);
+  };
+  const routeParents = new Set([root]);
+  const inspectStoreRoutes = (file: string): void => {
+    const parent = dirname(file);
+    if (routeParents.has(parent)) return;
+    routeParents.add(parent);
+    addPair(inspectLegacyPairRouteLedger(file));
+  };
   try {
+    addPair(inspectLegacyPairUpgrade(root));
     const snapshot = openDiagnosticSnapshot;
     const journalKinds = new Map<string, string>(), revokedMachines: string[] = [];
     const activeFreezes = new Set<string>(), completedFreezes = new Set<string>(), requiredStores = new Set<string>();
@@ -109,9 +123,10 @@ async function readLegacyEvidence(root: string): Promise<{ inventory: LegacyUpgr
     const configured = present(configFile), config = configured ? readLocalIdentity(root) : null;
     record(config?.machineId);
     if (!configured && present(identityFile)) unknown.push("roaming configuration unavailable");
-    const db = snapshot(join(root, "roam", "journal.db"));
+    const db = openLegacyJournalSnapshot(root);
     record(!!db);
     if (db) try {
+      addPair(inspectLegacyPairJournal(db));
       const operations = readRows<{ operation_id: unknown; machine_id: unknown; kind: string; result_json: unknown }>(db,
         "SELECT operation_id,machine_id,kind,result_json FROM roam_operations WHERE kind IN ('move','move-session','move-abort-cleanup','exact-session-launch','forget-machine','restore-destroyed-home') ORDER BY operation_id");
       for (const operation of operations) {
@@ -405,10 +420,14 @@ async function readLegacyEvidence(root: string): Promise<{ inventory: LegacyUpgr
       }
       const projects = readRows<{ project_key: string; db_path: string; git_common_dir: string | null }>(global,
         "SELECT project_key,db_path,git_common_dir FROM projects ORDER BY project_key");
-      for (const project of projects) if (typeof project.project_key !== "string" || typeof project.db_path !== "string" ||
-          !isAbsolute(project.db_path) || resolve(project.db_path) !== project.db_path ||
-          !(project.git_common_dir === null || typeof project.git_common_dir === "string" && isAbsolute(project.git_common_dir) && resolve(project.git_common_dir) === project.git_common_dir))
-        throw new Error("Invalid project registration");
+      for (const project of projects) {
+        if (typeof project.project_key !== "string" || typeof project.db_path !== "string" ||
+            !isAbsolute(project.db_path) || resolve(project.db_path) !== project.db_path ||
+            !(project.git_common_dir === null || typeof project.git_common_dir === "string" && isAbsolute(project.git_common_dir) && resolve(project.git_common_dir) === project.git_common_dir))
+          throw new Error("Invalid project registration");
+        inspectStoreRoutes(project.db_path);
+        if (project.git_common_dir) inspectStoreRoutes(join(project.git_common_dir, "spider", "repo.db"));
+      }
       const prefix = "spider-local:mapping-redirect:";
       const catalog: RoamCatalog = {
         globalPath: join(root, "spider.db"), machine: meta.machine_id, projects,
@@ -424,6 +443,7 @@ async function readLegacyEvidence(root: string): Promise<{ inventory: LegacyUpgr
         replicaNames = readdirSync(replicaDir).filter(name => /^[a-f0-9]{64}\.db$/.test(name)).sort();
       }
       for (const name of record(replicaNames)) {
+        inspectStoreRoutes(join(replicaDir, name));
         const replica = openRoamPathReadOnly(join(replicaDir, name), snapshot);
         if (!replica) { unknown.push("replica unavailable"); continue; }
         try {
@@ -443,6 +463,8 @@ async function readLegacyEvidence(root: string): Promise<{ inventory: LegacyUpgr
       }
       for (const key of keys) {
         if (key !== "global") {
+          try { inspectStoreRoutes(roamStorePath(catalog, key, storeOptions)); }
+          catch { unknown.push("legacy intercom route ledger unavailable"); }
           const file = join(root, "roam", "stores", `${createHash("sha256").update(key).digest("hex")}.db`);
           if (present(file)) {
             const replica = openRoamPathReadOnly(file, snapshot);
@@ -571,7 +593,8 @@ async function readLegacyEvidence(root: string): Promise<{ inventory: LegacyUpgr
     }
     if (!configured && (db || present(join(root, "roam", "intents")) || present(join(root, "roam", "stores")) || findings.length || unknown.length))
       unknown.unshift("roaming identity unavailable");
-  } catch { unknown.unshift("local evidence unavailable"); }
+  } catch (error) { unknown.unshift((error as NodeJS.ErrnoException).code === "legacy-evidence-changed"
+    ? "local evidence changed during inspection" : "local evidence unavailable"); }
   const inventory: LegacyUpgradeInventory = unknown.length ? { status: "legacy-upgrade-unverified", findings: [...unknown, ...findings] }
     : findings.length ? { status: "legacy-upgrade-blocked", findings } : { status: "legacy-upgrade-ready", findings: [] };
   record(inventory);
@@ -582,7 +605,7 @@ async function readLegacyEvidence(root: string): Promise<{ inventory: LegacyUpgr
 export async function inspectLegacyUpgrade(root: string): Promise<LegacyUpgradeInventory> {
   const first = await readLegacyEvidence(root), second = await readLegacyEvidence(root);
   if (first.digest === second.digest) return second.inventory;
-  const findings = [...new Set([...first.inventory.findings, ...second.inventory.findings])];
+  const findings = [...new Set([...first.inventory.findings, ...second.inventory.findings])].filter(item => item !== "local evidence changed during inspection");
   return { status: "legacy-upgrade-unverified", findings: ["local evidence changed during inspection", ...findings] };
 }
 

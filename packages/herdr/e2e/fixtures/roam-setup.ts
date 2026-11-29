@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { existsSync } from 'node:fs';
-import { chmod, mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { expect } from 'vitest';
@@ -100,7 +100,6 @@ export async function prepareRoamingFixture(suite: Suite, input: { source: strin
   const boxEnv = { ...suite.env, ...cores.dest.env, HC_SESSION: cores.dest.namespace, HC_SOCKET: cores.dest.socket, SPIDER_GLOBAL_ROOT: boxRoot,
     PATH: [bin, dirname(pi), suite.env.PATH].join(':'), PI_CODING_AGENT_DIR: boxAgent, PI_CODING_AGENT_SESSION_DIR: join(boxAgent, 'sessions'), SPIDER_ROAM_PI: pi };
   for (const dir of [join(hubAgent, 'sessions'), join(boxAgent, 'sessions'), unitDir, bin]) await mkdir(dir, { recursive: true, mode: 0o700 });
-  await chmod(join(hubRoot, 'config.json'), 0o600); // Existing fixture Pi settings, not roaming state.
   await writeFile(coreUnit, 'existing fixture core service\n', { mode: 0o600 });
   const auth = '{"fixture":{"type":"api_key","key":"fixture-only"}}\n';
   await writeFile(join(boxAgent, 'auth.json'), auth, { mode: 0o600 });

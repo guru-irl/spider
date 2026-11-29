@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { afterEach, expect, test } from 'vitest';
+import { afterEach, expect, test, vi } from 'vitest';
 import { projectNavigation } from '../../../herdr/assets/shared/navigation.js';
 import { createHerdrHarness, type FakeStep } from '../../../herdr/src/__tests__/isolated.js';
 import { parseHerdrConfig } from '../../../herdr/src/config.js';
@@ -13,12 +13,14 @@ import { createPaneInventoryCache } from '../../../herdr/src/panes/inventory.js'
 import { readPaneBinding } from '../../../herdr/src/panes/store.js';
 import type { PaneAgentRow, PanePresentation, PaneServiceSnapshot, RemotePaneReply, RemotePaneRequest } from '../../../herdr/src/panes/types.js';
 import { createPaneRuntime } from '../herdr/pane-runtime.js';
+import type { PaneSourceInventoryPorts } from '../herdr/pane-endpoint.js';
+import { createPaneSourceEffects } from '../herdr/pane-source.js';
 
 const endpointBytes = Buffer.from('fake pane endpoint');
 const buildDigest = createHash('sha256').update(endpointBytes).digest('hex');
 const machineKey = 'remote.invalid';
 const cleanup: Array<() => Promise<void>> = [];
-afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
+afterEach(async () => { vi.restoreAllMocks(); for (const close of cleanup.splice(0).reverse()) await close(); });
 
 async function fixture(paneSource: boolean) {
   const h = await createHerdrHarness('fake');
@@ -30,7 +32,7 @@ async function fixture(paneSource: boolean) {
     machines: [{ name: machineKey, paneSource, nodePath: process.execPath, runtime: { directory: h.directories.remote, commands: {} } }], spaces: [] });
   const configPath = join(config.globalRoot, 'herdr/config.json');
   await mkdir(join(config.globalRoot, 'herdr'), { recursive: true });
-  const setSource = (enabled: boolean) => writeFile(configPath, JSON.stringify({ ...config, machines: [{ ...config.machines[0], paneSource: enabled }] }));
+  const setSource = (enabled: boolean, localSource = true) => writeFile(configPath, JSON.stringify({ ...config, paneSource: localSource, machines: [{ ...config.machines[0], paneSource: enabled }] }));
   await setSource(paneSource);
   const helperDir = join(h.root, 'dist', 'herdr');
   await mkdir(helperDir, { recursive: true });
@@ -66,15 +68,16 @@ async function fixture(paneSource: boolean) {
   function reply(request: RemotePaneRequest, response: RemotePaneReply): FakeStep {
     return { argvPrefix: ['exec'], argvIncludes: [encodeRemotePaneRequest(request)], reply: response };
   }
-  const list = (name = row.name) => [
+  const listRequest = { version: 1, op: 'list', cursor: null, consoleCores: [h.localCoreId!] } as const;
+  const list = (name = row.name, consoles = row.consoles) => [
     reply({ version: 1, op: 'handshake', protocol: 1, buildDigest }, { version: 1, op: 'handshake', protocol: 1, buildDigest }),
-    reply({ version: 1, op: 'list', cursor: null }, { version: 1, op: 'list', page: { version: 1, rows: [{ ...row, name }], next: null, complete: true } }),
+    reply(listRequest, { version: 1, op: 'list', page: { version: 1, rows: [{ ...row, name, consoles }], next: null, complete: true } }),
   ];
   await h.scenario({ steps: list() });
   const remoteCalls = async () => (await h.calls()).filter(({ argv }) => argv.some(arg => arg === remoteCore || arg === machineKey || arg.startsWith('--on=' + remoteCore) || arg.startsWith(remoteCore + '/') || arg.startsWith(machineKey + '/')));
   const panel = (paneSnapshot: PaneServiceSnapshot) => projectNavigation({ paneSnapshot, coreId: h.localCoreId!, destination: null,
     agents: [], terminals: [], panes: [], spaces: [], feeds: [], contract: HerdrLabelContract, machines: [], now: Date.now(), completedRows: 10, completedHours: 24 });
-  return { h, config, setSource, start, remoteCalls, remoteCore, row, paneRoot, list, reply, run, panel };
+  return { h, config, setSource, start, remoteCalls, remoteCore, row, paneRoot, list, listRequest, reply, run, panel };
 }
 
 test('an opted-out remote gets no pane calls across multiple passes', async () => {
@@ -83,6 +86,27 @@ test('an opted-out remote gets no pane calls across multiple passes', async () =
   for (let i = 0; i < 3; i++) await service.reconcile();
   expect((await f.remoteCalls()).slice(before)).toEqual([]);
   expect((await snapshot()).machines.map(machine => machine.key)).not.toContain(machineKey);
+});
+
+test('the local source does not probe retained consoles on an opted-out destination', async () => {
+  const f = await fixture(false);
+  const owner = f.h.owner!;
+  await writeFile(join(f.h.root, 'dist', 'herdr', 'remote-runtime.mjs'), 'synthetic runtime');
+  const source = { readFeed: async () => null } as PaneSourceInventoryPorts;
+  const effects = createPaneSourceEffects({ config: f.config, source, hc: f.h.hc, resolveOwner: async () => owner, packageRoot: f.h.root, env: f.h.localEnv });
+  const before = (await f.remoteCalls()).length;
+  expect(await effects.readConsoles(owner)).toEqual([]);
+  expect((await f.remoteCalls()).slice(before).map(({ argv }) => argv.slice(0, 4))).toEqual([]);
+});
+
+test('a remote source honors the caller’s console core selection before probing', async () => {
+  const f = await fixture(true), owner = f.h.owner!;
+  await writeFile(join(f.h.root, 'dist', 'herdr', 'remote-runtime.mjs'), 'synthetic runtime');
+  const source = { readFeed: async () => null } as PaneSourceInventoryPorts;
+  const effects = createPaneSourceEffects({ config: f.config, source, hc: f.h.hc, resolveOwner: async () => owner, packageRoot: f.h.root, env: f.h.localEnv });
+  const before = (await f.remoteCalls()).length;
+  expect(await effects.readConsoles(owner, [])).toEqual([]);
+  expect((await f.remoteCalls()).slice(before).map(({ argv }) => argv.slice(0, 4))).toEqual([]);
 });
 
 test('the first opt-out pass drops cached inventory and the panel row, then opt-in reads fresh inventory', async () => {
@@ -105,8 +129,30 @@ test('the first opt-out pass drops cached inventory and the panel row, then opt-
   const calls = (await f.remoteCalls()).length;
   await f.setSource(true);
   await service.reconcile();
-  expect((await f.remoteCalls()).slice(calls).some(({ argv }) => argv.includes(encodeRemotePaneRequest({ version: 1, op: 'list', cursor: null })))).toBe(true);
+  expect((await f.remoteCalls()).slice(calls).some(({ argv }) => argv.includes(encodeRemotePaneRequest(f.listRequest)))).toBe(true);
   expect((await snapshot()).rows).toMatchObject([{ name: 'Fresh session' }]);
+});
+
+test('local opt-out hides cached consoles from a still-enabled source whose refresh fails', async () => {
+  const f = await fixture(true), { service, snapshot } = f.start();
+  const coreId = f.h.localCoreId!, terminalId = f.h.owner!.terminal.terminalId;
+  const consoleId = ('console-' + 'a'.repeat(64)) as never;
+  const console = { machineKey: coreId, consoleId, name: 'Local console', target: { ...f.row.target, coreId, terminalId,
+    address: `${coreId}/${terminalId}` as never, kind: 'console' as const, consoleId } };
+  await f.h.scenario({ steps: f.list(f.row.name, [console]) });
+  await service.reconcile();
+  expect((await snapshot()).rows[0].consoles).toMatchObject([{ consoleId }]);
+  const cache = createPaneInventoryCache(f.paneRoot);
+  expect(await cache.readCache(coreId)).not.toBeNull();
+
+  await f.setSource(true, false);
+  await f.h.scenario({ steps: [{ argvPrefix: ['exec'], exitCode: 1, stderr: 'fixture endpoint unavailable' }] });
+  await service.reconcile();
+  const after = await snapshot();
+  expect(after.rows).toMatchObject([{ machineKey, status: 'unreachable', consoles: [] }]);
+  expect(f.panel(after).some(target => target.kind === 'console')).toBe(false);
+  expect(await cache.readCache(coreId)).toBeNull();
+  expect(after.machines.map(machine => machine.key)).toEqual([machineKey]);
 });
 
 test('startup with an opt-out drops the previous helper’s cache and owner binding', async () => {
@@ -130,6 +176,9 @@ test('startup with an opt-out drops the previous helper’s cache and owner bind
 });
 
 test('opt-out releases a live display’s local owner and lease without remote cleanup or renewal', async () => {
+  const now = Date.now.bind(Date);
+  let advance = 0;
+  vi.spyOn(Date, 'now').mockImplementation(() => now() + advance);
   const f = await fixture(true), { service, runtime } = f.start();
   await service.reconcile();
   const [registration] = (await runtime.store.read()).presentations;
@@ -162,13 +211,23 @@ test('opt-out releases a live display’s local owner and lease without remote c
     f.reply({ version: 1, op: 'renew-viewers', leases: [{ leaseId, generation: f.row.generation }] }, { version: 1, op: 'renew-viewers', outcome: ready }),
     f.reply({ version: 1, op: 'stop-viewer', leaseId }, { version: 1, op: 'stop-viewer', outcome: ready }),
   ] });
+  advance += 6000;
+  await service.reconcile();
+  advance += 6000;
+  await service.reconcile();
+  const remoteOps = (await f.remoteCalls()).map(({ argv }) => argv[0] === 'exec' ? JSON.parse(argv.at(-1)!).op : argv[0]);
+  expect(remoteOps).toContain('renew-viewers');
+
   await f.setSource(false);
   const calls = (await f.remoteCalls()).length;
+  advance += 6000;
   await service.reconcile();
+  advance += 6000;
   await service.reconcile();
   await runtime.dispose();
   expect.soft((await f.remoteCalls()).slice(calls)).toEqual([]);
   expect.soft((await runtime.store.read()).presentations).toEqual([]);
   expect.soft(await readPaneBinding(f.paneRoot, auxiliary.id)).toBeNull();
+  expect.soft(await readdir(join(f.paneRoot, 'waiting'))).toEqual([]);
   expect.soft(await f.h.remoteHc.get(viewer.address)).toMatchObject({ state: 'live' });
 });

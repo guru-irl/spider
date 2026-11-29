@@ -681,13 +681,13 @@ function firstBoxFixture(ordinary = false) {
   writeFileSync(join(herdr, "config.json"), JSON.stringify({ mode: "core-only", enabled: true,
     core: { binary: "/fixture/hc", config: "/fixture/core.toml" }, globalRoot: f.root, agentDirectory: agent, shellRc: "/fixture/.zshrc", machines: [] }), { mode: 0o600 });
   vi.stubEnv("PI_CODING_AGENT_DIR", agent); vi.stubEnv("HC_SOCKET", join(process.env.SPIDER_GLOBAL_ROOT!, "first-box-hc.sock")); vi.stubEnv("HC_SESSION", "first-box");
-  const remote = { claimed: ordinary ? f.request.machineId : null as string | null, coreId: "remote-core", enabled: false,
+  const remote = { claimed: ordinary ? f.request.machineId : null as string | null, coreId: "remote-core", connected: true, enabled: false,
     prepared: false, installs: 0, loseSetup: false, afterSetup: (_machineId: string) => {}, actions: [] as string[] };
   const envelope = (value: unknown) => Buffer.from(JSON.stringify(value));
   vi.spyOn(liveness, "requireCoreAvailable").mockResolvedValue(undefined);
   vi.spyOn(coreClient, "invokeCli").mockImplementation(async (_binary, argv) => {
     if (argv[0] === "server") return { core: { id: "local-core" }, version: "0.1.16" };
-    if (argv[0] === "machine") return { machines: [{ name: target, state: "connected", id: remote.coreId }] };
+    if (argv[0] === "machine") return { machines: [{ name: target, state: remote.connected ? "connected" : "disconnected", id: remote.coreId }] };
     if (argv[0] === "file") return { ok: true };
     if (argv[0] === "run") { remote.installs++; remote.actions.push("install-release"); return { address: "build-box/t1" }; }
     throw new Error("unexpected Herdr command");
@@ -864,6 +864,14 @@ it("refuses a changed first-box core without advising an impossible retry", asyn
   expect(f.err.join("")).not.toContain("Repeat first-box provision");
   await expect(f.abandon()).resolves.toBe(1);
   expect(await readFirstBoxReservation(f.root)).toEqual(saved);
+});
+
+it("keeps first-box provisioning pending when it cannot verify the core", async () => {
+  const f = firstBoxFixture();
+  await expect(f.run(f.request, { tty: true, async ask() { f.remote.connected = false; return "yes"; } }))
+    .resolves.toMatchObject({ code: 3, reason: "provision-core-unverified" });
+  expect(existsSync(f.reservationFile)).toBe(true);
+  expect(f.remote.actions).toEqual([]);
 });
 
 it("ordinary provision writes participation without pair repair", async () => {

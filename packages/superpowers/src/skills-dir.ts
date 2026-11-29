@@ -58,8 +58,25 @@ export function intercomSkillsDir(): string {
   return candidates[0];
 }
 
+/** Resolve spider-owned skills in source checkouts and npm bundles. */
+export function spiderSkillsDir(): string {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.resolve(here, "..", "spider-skills"),
+    path.resolve(here, "..", "packages", "superpowers", "spider-skills"),
+  ];
+  for (const candidate of candidates) {
+    try {
+      if (fs.statSync(path.join(candidate, "security-review", "SKILL.md")).isFile()) return candidate;
+    } catch {
+      /* try next candidate */
+    }
+  }
+  return candidates[0];
+}
+
 export interface BundledSkillCollection {
-  source: "bundled superpowers" | "bundled pstack";
+  source: "bundled superpowers" | "bundled pstack" | "bundled spider";
   directory: string;
   skills: { name: string; path: string }[];
 }
@@ -69,6 +86,7 @@ export function bundledSkillCollections(): BundledSkillCollection[] {
   const collections: BundledSkillCollection[] = [
     { source: "bundled superpowers", directory: baselineSkillsDir(), skills: [] },
     { source: "bundled pstack", directory: pstackSkillsDir(), skills: [] },
+    { source: "bundled spider", directory: spiderSkillsDir(), skills: [] },
   ];
   for (const collection of collections) {
     try {
@@ -98,7 +116,7 @@ export function contributeSkillPaths(cwd: string): string[] {
   // path from an unexpected bundle layout). Spider usually loads as an extension
   // file, so pi never reads the package manifest's skills list.
   const setupSkill = path.resolve(baselineSkillsDir(), "..", "..", "..", "skills", "setup-spider");
-  for (const baseline of [baselineSkillsDir(), pstackSkillsDir(), intercomSkillsDir(), setupSkill]) {
+  for (const baseline of [baselineSkillsDir(), pstackSkillsDir(), intercomSkillsDir(), setupSkill, spiderSkillsDir()]) {
     try {
       if (fs.statSync(baseline).isDirectory()) out.push(baseline);
     } catch {

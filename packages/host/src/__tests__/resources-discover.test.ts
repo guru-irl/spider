@@ -64,5 +64,6 @@ describe("resources_discover", () => {
     // package manifest's skills list. The intercom skill must come from this hook.
     expect(paths).toContain(resolve("packages/intercom/skills"));
     expect(paths).toContain(resolve("skills/setup-spider"));
+    expect(paths).toContain(resolve("packages/superpowers/spider-skills"));
   });
 });

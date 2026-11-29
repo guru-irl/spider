@@ -29,7 +29,8 @@
       "./packages/superpowers/skills",
       "./packages/pstack/skills",
       "./packages/intercom/skills",
-      "./skills/setup-spider"
+      "./skills/setup-spider",
+      "./packages/superpowers/spider-skills"
     ]
   },
   "files": [
@@ -42,6 +43,7 @@
     "scripts/package-extension.ts",
     "scripts/pi-agent-dir.mjs",
     "packages/superpowers/skills",
+    "packages/superpowers/spider-skills",
     "packages/pstack/skills",
     "skills/setup-spider",
     "packages/pstack/LICENSE",

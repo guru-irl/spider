@@ -35,6 +35,18 @@ describe("bundled skill inventory", () => {
     expect(new SkillStore(deps.db).list()).toEqual([]);
   });
 
+  it("lists and views the spider-owned security skill without storing it", async () => {
+    const deps = fixture();
+    const list = await skillAction(deps, { op: "list" });
+    const skillPath = resolve("packages/superpowers/spider-skills/security-review/SKILL.md");
+    expect(list.details).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: "security-review", source: "bundled spider", tier: "baseline", path: skillPath }),
+    ]));
+    const view = await skillAction(deps, { op: "view", name: "security-review" });
+    expect(view.details).toMatchObject({ name: "security-review", source: "bundled spider", candidateBody: readFileSync(skillPath, "utf8") });
+    expect(new SkillStore(deps.db).list()).toEqual([]);
+  });
+
   it.each(["using-superpowers", "how"])("views the full bundled %s instructions without storing them", async name => {
     const deps = fixture();
     const result = await skillAction(deps, { op: "view", name });

@@ -947,9 +947,11 @@ test.each(['', '\n', ' box-1.invalid '])('refuses invalid remote destination %j 
 test('a one-MiB reply is accepted and a larger reply is refused', async () => {
   const fixture = await createClientFixture();
   try {
-    const payload = Buffer.alloc(1024 * 1024, 0xa5);
+    // A non-repeating byte pattern, so a dropped, duplicated or reordered chunk also differs.
+    const payload = Buffer.alloc(1024 * 1024);
+    for (let i = 0, x = 0x9e3779b9; i < payload.length; i++) { x = (Math.imul(x, 1103515245) + 12345) >>> 0; payload[i] = x >>> 24; }
     await fixture.configure({ rawReplyBase64: payload.toString('base64') });
-    expect(await invokeBytes(fixture.hcBinary, ['fixture-bytes'], fixture.localEnv, { timeoutMs: 3000, maxBytes: payload.length })).toEqual(payload);
+    expectSameBytes(await invokeBytes(fixture.hcBinary, ['fixture-bytes'], fixture.localEnv, { timeoutMs: 3000, maxBytes: payload.length }), payload);
     await fixture.configure({ rawReplyBase64: Buffer.concat([payload, Buffer.from([1])]).toString('base64') });
     await expect(invokeBytes(fixture.hcBinary, ['fixture-bytes'], fixture.localEnv, { timeoutMs: 3000, maxBytes: payload.length }))
       .rejects.toMatchObject({ code: 'reply-too-large', details: { limit: 1024 * 1024 } });
@@ -957,6 +959,21 @@ test('a one-MiB reply is accepted and a larger reply is refused', async () => {
     await fixture.close();
   }
 }, 5000);
+
+/** Byte-exact check that reports lengths and the first differing offset instead of dumping both buffers. */
+function expectSameBytes(actual: Buffer, expected: Buffer): void {
+  const same = actual.length === expected.length && actual.equals(expected);
+  let message = '';
+  if (!same) {
+    const shared = Math.min(actual.length, expected.length);
+    let offset = 0;
+    while (offset < shared && actual[offset] === expected[offset]) offset++;
+    const near = (bytes: Buffer) => bytes.subarray(Math.max(0, offset - 8), offset + 8).toString('hex') || '(none)';
+    message = `reply bytes differ: length ${actual.length}, expected ${expected.length}; first difference at offset ${offset}; `
+      + `actual ${near(actual)}; expected ${near(expected)}`;
+  }
+  expect(same, message).toBe(true);
+}
 
 test('raw stdout above the configured limit is refused instead of truncated', async () => {
   const fixture = await createClientFixture();

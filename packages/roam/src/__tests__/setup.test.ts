@@ -2,7 +2,9 @@ import { afterEach, expect, it, vi } from "vitest";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { openDb, openDbReadOnly } from "@spider/db-core";
+import { migrate, openDb, openDbReadOnly } from "@spider/db-core";
+// @ts-expect-error The shim is an executable JavaScript build helper.
+import { extensionShim } from "../../../../scripts/extension-shim.mjs";
 import { claimMachineIdentity, loadMachineIdentity } from "@spider/db-core/roam/machine";
 import * as hc from "@spider/herdr/client/hc";
 import type { CoreIdentity } from "@spider/herdr/contracts";
@@ -75,7 +77,7 @@ it.each(["old DB", "future DB", "populated schema-0 DB", "unsafe mode", "link", 
       } else {
         writeFileSync(sentinel, "", { mode: 0o600 });
         const db = openDb(sentinel);
-        db.exec("CREATE TABLE original (value TEXT); INSERT INTO original VALUES ('kept')");
+        if (kind !== "unsafe mode") db.exec("CREATE TABLE original (value TEXT); INSERT INTO original VALUES ('kept')");
         db.pragma(`user_version = ${kind === "old DB" ? 13 : kind === "future DB" ? 15 : 0}`); db.close();
         if (kind === "unsafe mode") chmodSync(sentinel, 0o644);
       }
@@ -97,6 +99,23 @@ it.each(["old DB", "future DB", "populated schema-0 DB", "unsafe mode", "link", 
     if (kind === "missing published routes") expect(existsSync(f.file("roam/intercom-v0.json"))).toBe(false);
   });
 
+it("does not create SQLite sidecars while verifying a closed database", async () => {
+  const f = fixture(), machineId = loadMachineIdentity(f.root), file = f.file("spider.db");
+  writeFileSync(file, "", { mode: 0o600 });
+  const db = openDb(file);
+  try {
+    migrate(db, "global", { globalRoot: f.root, machineId });
+    db.prepare("INSERT INTO message_mirror (to_session, body, created_at) VALUES (?, ?, ?)").run("recipient", "keep this mail", 1);
+  } finally { db.close(); }
+  const before = readFileSync(file);
+  const sidecars = [`${file}-wal`, `${file}-shm`];
+  expect(sidecars.map(existsSync)).toEqual([false, false]);
+  expect(await setupHub(f.root, { hc: f.binary }, f.env)).toMatchObject({ code: 0, value: { machineId } });
+  expect(await setupHub(f.root, {}, f.env)).toMatchObject({ code: 0, value: { machineId } });
+  expect(sidecars.map(existsSync)).toEqual([false, false]);
+  expect(readFileSync(file)).toEqual(before);
+});
+
 it("prepares only the claimed box and verifies enabled replay without rewriting it", async () => {
   const f = fixture(), release = join(f.home, "release"), bundle = join(release, "dist/roam/cli-main.mjs");
   claimMachineIdentity(f.root, BOX);
@@ -107,7 +126,8 @@ it("prepares only the claimed box and verifies enabled replay without rewriting 
   mkdirSync(join(bundle, ".."), { recursive: true, mode: 0o700 });
   writeFileSync(bundle, "", { mode: 0o600 }); save(f.file("roam/active-release.json"), release);
   mkdirSync(join(f.agent, "extensions"), { recursive: true, mode: 0o700 });
-  writeFileSync(join(f.agent, "extensions/spider.ts"), `// spider STABLE shim, generated from scripts/extension-shim.mjs.\n  const bundle = ${JSON.stringify(join(release, "dist/extension.js"))};\n`, { mode: 0o600 });
+  const shim = join(f.agent, "extensions/spider.ts"), rendered = extensionShim(join(release, "dist/extension.js"));
+  writeFileSync(shim, `${rendered}\nconst changed = true;\n`, { mode: 0o600 });
   const request = { version: 1, machineId: BOX, hubMachineId: HUB, coreId: pin.coreId, agentDir: f.agent };
   const options = { env: f.env, bundleUrl: pathToFileURL(bundle) };
   expect(await setupBox(f.root, { ...request, extra: true }, options)).toMatchObject({ ok: false, code: 2 });
@@ -117,6 +137,9 @@ it("prepares only the claimed box and verifies enabled replay without rewriting 
     expect(await setupBox(f.root, { ...request, ...wrong }, options)).toMatchObject({ ok: false, code: 1 });
   }
   expect(await setupBox(f.root, request, { ...options, bundleUrl: pathToFileURL(join(f.home, "other", "dist/roam/cli-main.mjs")) })).toMatchObject({ ok: false, code: 1 });
+  expect(await setupBox(f.root, request, options)).toMatchObject({ ok: false, code: 1 });
+  expect(existsSync(f.file("spider.db"))).toBe(false);
+  writeFileSync(shim, rendered);
   observe.mockResolvedValueOnce({ ...observation, coreId: "replaced-core" } as CoreIdentity);
   expect(await setupBox(f.root, request, options)).toMatchObject({ ok: false, code: 1 });
   expect(existsSync(f.file("spider.db"))).toBe(false);

@@ -43,7 +43,8 @@ test('undo restores the stock layout and leaves its Herdr brand untouched', asyn
   expect(JSON.parse(await readFile(join(home, 'shared.json'), 'utf8')).layout).toBe('Spider');
   expect(await readFile(join(chrome(home), 'main.js'), 'utf8')).toContain('mods/spider-chrome/spider-wordmark.svg');
   const rail = join(home, 'mods/spider-spaces/main.js');
-  expect(await readFile(rail, 'utf8')).toContain('mods/spider-chrome/spider-mark');
+  expect(await readFile(rail, 'utf8')).not.toContain('frame/welcome/herdr.png');
+  expect(await readFile(rail, 'utf8')).not.toContain('mods/spider-chrome/spider-mark');
   await rollbackHerdr(f.request, f.parts);
   expect(JSON.parse(await readFile(join(home, 'shared.json'), 'utf8')).layout).toBe('main');
   expect(await readFile(stock)).toEqual(original);

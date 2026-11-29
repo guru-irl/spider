@@ -321,40 +321,49 @@ describe('space identity assignment', () => {
 describe('thread geometry', () => {
   const draw = (lines: string[], height = 26, options = {}) => look.threadKeylines(ui.div, lines, height, options).flatMap(all);
   const number = (node: Node, name: string) => call(node, name)?.[0] as number;
-  const elbow = (nodes: Node[]) => nodes.find(node => call(node, 'border_b'))!;
+  const elbow = (nodes: Node[]) => nodes.find(node => number(node, 'h') === 1)!;
+  const end = (node: Node) => number(node, 'left') + number(node, 'w');
 
-  it('extends a rounded elbow to the icon when there is no caret', () => {
+  it('joins a terminating stem and horizontal connector at the same square pixel', () => {
     const nodes = draw(['└']), join = elbow(nodes);
-    expect(number(join, 'left') + number(join, 'w')).toBe(43);
-    expect(number(join, 'top') + number(join, 'h') - 0.5).toBe(13);
-    expect(number(join, 'rounded_bl')).toBe(6);
-    expect(number(join, 'border_l')).toBe(1);
-    expect(number(join, 'border_b')).toBe(1);
+    expect(join).toBeDefined();
+    const stem = nodes.find(node => number(node, 'w') === 1)!;
+    expect(end(join)).toBe(43);
+    expect(number(join, 'top')).toBe(12.5);
+    expect(number(stem, 'left')).toBe(number(join, 'left'));
+    expect(number(stem, 'top') + number(stem, 'h')).toBe(13.5);
+    expect(nodes.every(node => !call(node, 'rounded_bl'))).toBe(true);
     expect(nodes.some(node => call(node, 'bottom'))).toBe(false);
   });
 
   it('ends a caret connector at the same fixed slot at every depth', () => {
-    for (const [lines, end] of [[['└'], 30], [['│', '└'], 56], [['│', '', '└'], 82]] as const) {
+    for (const [lines, x] of [[['└'], 30], [['│', '└'], 56], [['│', '', '└'], 82]] as const) {
       const join = elbow(draw([...lines], 30, { first: 20 }));
-      expect(number(join, 'left') + number(join, 'w')).toBe(end);
-      expect(number(join, 'top') + number(join, 'h') - 0.5).toBe(15);
+      expect(join).toBeDefined();
+      expect(end(join)).toBe(x);
+      expect(number(join, 'top')).toBe(14.5);
     }
   });
 
-  it('continues earlier siblings past a nested subtree without extending the final stem', () => {
-    const nodes = draw(['│', '└']);
-    const stems = nodes.filter(node => call(node, 'bottom'));
-    expect(stems.map(node => number(node, 'left') + 0.5)).toEqual([24]);
-    expect(number(elbow(nodes), 'left') + 0.5).toBe(50);
-    expect(number(elbow(nodes), 'left') + number(elbow(nodes), 'w')).toBe(69);
-    expect(number(elbow(nodes), 'h')).toBe(13.5);
+  it('continues earlier and branching stems past the row but ends the final stem', () => {
+    for (const [lines, continued] of [[['│', '└'], [24]], [['│', '├'], [24, 50]]] as const) {
+      const nodes = draw([...lines]);
+      const stems = nodes.filter(node => call(node, 'bottom'));
+      expect(stems.map(node => number(node, 'left') + 0.5)).toEqual(continued);
+      const join = elbow(nodes);
+      expect(join).toBeDefined();
+      expect(number(join, 'left') + 0.5).toBe(50);
+      expect(end(join)).toBe(69);
+    }
   });
 
   it('joins a folded row at its toggle edge and starts below a parent icon', () => {
     const join = elbow(draw(['└'], 24, { first: 5 }));
-    expect(number(join, 'left') + number(join, 'w')).toBe(45);
-    expect(number(join, 'h') - 0.5).toBe(12);
-    const stem = draw(['│'], 30, { start: 22 }).find(node => call(node, 'border_l'))!;
+    expect(join).toBeDefined();
+    expect(end(join)).toBe(45);
+    expect(number(join, 'top')).toBe(11.5);
+    const stem = draw(['│'], 30, { start: 22 })[0]!;
+    expect(number(stem, 'w')).toBe(1);
     expect(number(stem, 'top')).toBe(22);
     expect(number(stem, 'bottom')).toBe(0);
   });

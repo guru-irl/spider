@@ -33,13 +33,15 @@ test('disconnected configured machine remains a disabled choice', () => {
   expect(choices[0]).toMatchObject({ alias: null, label: hostname().split('.')[0], coreId: 'core-local' });
   expect(choices[1]).toMatchObject({ key: 'box-1.invalid', state: 'disconnected', coreId: null });
 });
-test('connected machine without identity refuses', () => {
-  expect(() => parseMachineChoices({ machines: [{ name: 'box-1.invalid', state: 'connected', id: null }] }, ['box-1.invalid'], local)).toThrow();
+const unavailableChoice = { key: 'box-1.invalid', alias: 'box-1.invalid', label: 'box-1.invalid', state: 'disconnected', coreId: null, machineId: null };
+test('connected machine without identity has no route', () => {
+  expect(parseMachineChoices({ machines: [{ name: 'box-1.invalid', state: 'connected', id: null }] }, ['box-1.invalid'], local).slice(1))
+    .toEqual([unavailableChoice]);
 });
-test('machine aliases resolve once and ambiguous mappings refuse', () => {
+test('machine aliases resolve once and ambiguous mappings have no route', () => {
   const row = { name: 'route-1.invalid', aliases: ['box-1.invalid'], id: 'core-remote', machine_id: 'machine-1', state: 'connected' };
   expect(parseMachineChoices({ machines: [row] }, ['box-1.invalid'], local)[1]).toMatchObject({ key: 'box-1.invalid', alias: 'box-1.invalid', coreId: 'core-remote', machineId: 'machine-1' });
-  expect(() => parseMachineChoices({ machines: [row, { ...row, id: 'core-other' }] }, ['box-1.invalid'], local)).toThrow();
+  expect(parseMachineChoices({ machines: [row, { ...row, id: 'core-other' }] }, ['box-1.invalid'], local).slice(1)).toEqual([unavailableChoice]);
 });
 test('qualified get never falls back locally', async () => {
   vi.mocked(invokeCli).mockResolvedValueOnce({ version: '0.1.18', core: { id: 'core-local' } }).mockResolvedValueOnce(terminalFixture);

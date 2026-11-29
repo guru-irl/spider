@@ -370,7 +370,9 @@ assert.ok(terminalHeight(frames.skills) <= terminalHeight(frames.transcript),
   `Skills image exceeds transcript height (${terminalHeight(frames.skills)} > ${terminalHeight(frames.transcript)}):\n${plain(frames.skills.rows)}`);
 const context = await chromium.launchPersistentContext(join(work, 'edge'), {
   channel: 'msedge', headless: true, deviceScaleFactor: 2, reducedMotion: 'reduce',
-  args: ['--use-mock-keychain', '--password-store=basic', '--no-first-run', '--disable-sync'],
+  // Use software rasterization to avoid differences between GPU compositor runs.
+  args: ['--use-mock-keychain', '--password-store=basic', '--no-first-run', '--disable-sync',
+    '--disable-gpu', '--disable-gpu-compositing', '--force-color-profile=srgb'],
 });
 try {
   await context.route('**/*', route => route.abort()); // Capture is entirely offline.

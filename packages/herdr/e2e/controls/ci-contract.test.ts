@@ -5,8 +5,8 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
 
-type Step = { name?: string; uses?: string; run?: string; if?: string; env?: Record<string, string>; with?: Record<string, string>; 'timeout-minutes'?: number | string };
-type Job = { name?: string; uses?: string; needs?: string[] | string; permissions?: Record<string, string>; if?: string; outputs?: Record<string, string>; steps: Step[]; 'timeout-minutes'?: number | string; strategy?: { matrix: any; 'fail-fast'?: boolean } };
+type Step = { id?: string; name?: string; uses?: string; run?: string; if?: string; env?: Record<string, string>; with?: Record<string, string>; 'timeout-minutes'?: number | string };
+type Job = { name?: string; uses?: string; with?: Record<string, string>; needs?: string[] | string; permissions?: Record<string, string>; if?: string; outputs?: Record<string, string>; steps: Step[]; 'timeout-minutes'?: number | string; strategy?: { matrix: any; 'fail-fast'?: boolean } };
 type Workflow = { on: Record<string, unknown>; permissions?: Record<string, string>; env?: Record<string, string>; jobs: Record<string, Job>; concurrency?: unknown };
 const source = (name: string): string => readFileSync(join(process.cwd(), '.github/workflows', `${name}.yml`), 'utf8');
 const workflow = (name: string): Workflow => parse(source(name)) as Workflow;
@@ -109,12 +109,12 @@ describe('headless story matrix', () => {
     return (JSON.parse(result.stdout) as { include: { story: string; timeout: number }[] }).include;
   };
 
-  it('selects the relay story explicitly with the unmeasured timeout', () => {
-    expect(matrixFor('R19')).toEqual([{ story: 'R19', timeout: 5 }]);
+  it('selects the relay story explicitly with its measured timeout', () => {
+    expect(matrixFor('R19')).toEqual([{ story: 'R19', timeout: 3 }]);
   });
 
-  it('keeps the relay story out of the default CI matrix', () => {
-    expect(matrixFor('')).not.toContainEqual(expect.objectContaining({ story: 'R19' }));
+  it('includes the relay story in the default CI matrix', () => {
+    expect(matrixFor('')).toContainEqual({ story: 'R19', timeout: 3 });
   });
 
   it('runs each default or explicitly requested story exactly once', () => {
@@ -137,7 +137,7 @@ describe('headless story matrix', () => {
     const defaults = select('');
     expect(defaults.status, defaults.stderr).toBe(0);
     const matrix = JSON.parse(defaults.stdout) as { include: { story: string; timeout: number }[] };
-    expect(matrix.include.map(row => row.story)).toEqual(['R18', 'R10', 'R11']);
+    expect(matrix.include.map(row => row.story)).toEqual(['R18', 'R10', 'R11', 'R19']);
     expect(matrix.include).toContainEqual({ story: 'R18', timeout: 3 });
     const requested = select('R12');
     expect(requested.status, requested.stderr).toBe(0);
@@ -236,6 +236,7 @@ for (const line of lines) {
     const definition = workflow('herdr-stories'), prepare = definition.jobs.prepare!, story = definition.jobs.stories!;
     expect(definition.on).not.toHaveProperty('pull_request');
     expect(definition.on).toHaveProperty('workflow_call');
+    expect(definition.on.workflow_call).toMatchObject({ inputs: { stories: { type: 'string', required: false, default: '' } } });
     expect(definition.on).toHaveProperty('workflow_dispatch');
     expect(prepare.outputs?.matrix).toBe('${{ steps.selection.outputs.matrix }}');
     expect(step(prepare, 'Select stories').run).toContain('ci-matrix.mjs');
@@ -255,6 +256,167 @@ for (const line of lines) {
     const artifacts = step(story, 'Upload failure artifacts');
     expect(artifacts.if).toBe('failure()');
     expect(artifacts.with?.name).toBe('herdr-headless-failures-${{ matrix.story }}');
+  });
+});
+
+describe('PR relay story gate', () => {
+  const cases: [string, ...string[]][] = [
+    ['packages/roam/**', 'packages/roam/top.ts', 'packages/roam/src/relay/index.ts'],
+    ['packages/intercom/**', 'packages/intercom/top.ts', 'packages/intercom/src/broker/client.ts'],
+    ['packages/host/src/roam/**', 'packages/host/src/roam/top.ts', 'packages/host/src/roam/nested/control.ts'],
+    ['packages/db-core/src/roam/**', 'packages/db-core/src/roam/top.ts', 'packages/db-core/src/roam/nested/state.ts'],
+    ['packages/herdr/src/client/**', 'packages/herdr/src/client/top.ts', 'packages/herdr/src/client/nested/transport.ts'],
+    ['scripts/roam-entries.json', 'scripts/roam-entries.json'],
+    ['scripts/build-roam.mjs', 'scripts/build-roam.mjs'],
+    ['scripts/check-package-files.cjs', 'scripts/check-package-files.cjs'],
+    ['scripts/check-roam-bundle.mjs', 'scripts/check-roam-bundle.mjs'],
+    ['scripts/herdr-e2e.mjs', 'scripts/herdr-e2e.mjs'],
+    ['packages/herdr/e2e/fixtures/roam-relays.ts', 'packages/herdr/e2e/fixtures/roam-relays.ts'],
+    ['packages/herdr/e2e/scenarios/roam-relays.test.ts', 'packages/herdr/e2e/scenarios/roam-relays.test.ts'],
+    ['packages/herdr/e2e/scenarios/runner-contract.test.ts', 'packages/herdr/e2e/scenarios/runner-contract.test.ts'],
+    ['packages/herdr/e2e/controls/ci-contract.test.ts', 'packages/herdr/e2e/controls/ci-contract.test.ts'],
+    ['packages/herdr/e2e/controls/ci-matrix.mjs', 'packages/herdr/e2e/controls/ci-matrix.mjs'],
+    ['packages/herdr/e2e/controls/ci-stories.json', 'packages/herdr/e2e/controls/ci-stories.json'],
+    ['scripts/roam-story-gate.mjs', 'scripts/roam-story-gate.mjs'],
+    ['packages/herdr/e2e/controls/roam-story-gate.json', 'packages/herdr/e2e/controls/roam-story-gate.json'],
+    ['.github/workflows/herdr-stories.yml', '.github/workflows/herdr-stories.yml'],
+  ];
+  const gate = join(process.cwd(), 'scripts/roam-story-gate.mjs');
+  const scratch = join(process.cwd(), '.spider/scratch');
+
+  it('selects every listed path and rejects unrelated changes', () => {
+    mkdirSync(scratch, { recursive: true });
+    const root = mkdtempSync(join(scratch, 'roam-gate-paths-'));
+    try {
+      gitAt(root, 'init', '-qb', 'main');
+      writeFileSync(join(root, 'initial.txt'), 'initial');
+      gitAt(root, 'add', '--', 'initial.txt');
+      gitAt(root, 'commit', '-qm', 'Initial');
+      const base = gitAt(root, 'rev-parse', 'HEAD');
+      const changed = (file: string): ReturnType<typeof spawnSync> => {
+        gitAt(root, 'checkout', '-q', '--detach', base);
+        mkdirSync(join(root, file, '..'), { recursive: true });
+        writeFileSync(join(root, file), 'changed');
+        gitAt(root, 'add', '--', file);
+        gitAt(root, 'commit', '-qm', 'Topic change');
+        const topic = gitAt(root, 'rev-parse', 'HEAD');
+        const merge = gitAt(root, 'commit-tree', `${topic}^{tree}`, '-p', base, '-p', topic, '-m', 'Tested merge');
+        gitAt(root, 'checkout', '-q', '--detach', merge);
+        return spawnSync(process.execPath, [gate], { cwd: root, encoding: 'utf8' });
+      };
+      for (const [, ...files] of cases) for (const file of files) {
+        const result = changed(file);
+        expect(result.status, `${file}: ${result.stderr}`).toBe(0);
+        expect(result.stdout, file).toBe('true\n');
+      }
+      for (const file of ['docs/guide.md', 'packages/memory/src/index.ts', 'packages/roamish/src/index.ts',
+        'packages/host/src/roamer/control.ts', 'packages/herdr/e2e/controls/unrelated.test.ts']) {
+        const result = changed(file);
+        expect(result.status, `${file}: ${result.stderr}`).toBe(0);
+        expect(result.stdout, file).toBe('false\n');
+      }
+      const listed = JSON.parse(readFileSync(join(process.cwd(), 'packages/herdr/e2e/controls/roam-story-gate.json'), 'utf8'));
+      expect(listed).toEqual(cases.map(([pattern]) => pattern));
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('compares the tested merge with its first parent and includes deletions', () => {
+    mkdirSync(scratch, { recursive: true });
+    const root = mkdtempSync(join(scratch, 'roam-gate-base-'));
+    const put = (file: string): void => {
+      mkdirSync(join(root, file, '..'), { recursive: true });
+      writeFileSync(join(root, file), file);
+      gitAt(root, 'add', '--', file);
+    };
+    const commit = (): string => { gitAt(root, 'commit', '-qm', 'Fixture change'); return gitAt(root, 'rev-parse', 'HEAD'); };
+    const run = () => spawnSync(process.execPath, [gate], { cwd: root, encoding: 'utf8' });
+    try {
+      gitAt(root, 'init', '-qb', 'main');
+      put('initial.txt'); put('packages/roam/src/deleted.ts');
+      const opened = commit();
+      gitAt(root, 'checkout', '-qb', 'topic');
+      put('docs/topic.md'); commit();
+      gitAt(root, 'checkout', '-q', 'main');
+      put('packages/roam/src/base-only.ts');
+      const firstParent = commit();
+      gitAt(root, 'checkout', '-qb', 'tested');
+      gitAt(root, 'merge', '--no-ff', '-qm', 'Tested merge', 'topic');
+      gitAt(root, 'checkout', '-q', 'main');
+      put('packages/roam/src/later-base-only.ts');
+      const laterBase = commit();
+      gitAt(root, 'update-ref', 'refs/remotes/origin/main', laterBase);
+      gitAt(root, 'checkout', '-q', 'tested');
+      const unchanged = run();
+      expect(unchanged.status, unchanged.stderr).toBe(0);
+      expect(unchanged.stdout).toBe('false\n');
+
+      gitAt(root, 'checkout', '-qb', 'deletion', firstParent);
+      gitAt(root, 'rm', '-q', '--', 'packages/roam/src/deleted.ts');
+      commit();
+      gitAt(root, 'checkout', '-q', 'tested');
+      gitAt(root, 'merge', '--no-ff', '-qm', 'Tested deletion', 'deletion');
+      const deleted = run();
+      expect(deleted.status, deleted.stderr).toBe(0);
+      expect(deleted.stdout).toBe('true\n');
+
+      gitAt(root, 'checkout', '-q', '--detach', opened);
+      const missingParent = run();
+      expect(missingParent.status).not.toBe(0);
+      expect(missingParent.stdout).not.toBe('false\n');
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('runs only R19 when selected and exposes the gate result', () => {
+    const pr = workflow('pr'), select = pr.jobs.select!, story = pr.jobs['roam-story']!;
+    expect(select.outputs?.roam_story).toBe('${{ steps.roam-story.outputs.needed }}');
+    const gateStep = step(select, 'Select roam story');
+    expect(gateStep.id).toBe('roam-story');
+    expect(story).toMatchObject({ name: 'roam story R19', needs: 'select',
+      if: "needs.select.outputs.roam_story == 'true'", uses: './.github/workflows/herdr-stories.yml', with: { stories: 'R19' } });
+    expect(story.name).not.toContain('${{');
+
+    mkdirSync(scratch, { recursive: true });
+    const root = mkdtempSync(join(scratch, 'roam-gate-step-'));
+    try {
+      mkdirSync(join(root, 'bin'));
+      writeFileSync(join(root, 'bin/node'), '#!/bin/sh\nprintf "%s\\n" "$*" > "$CAPTURE"\n[ "$NODE_EXIT" = 0 ] || exit "$NODE_EXIT"\nprintf "%s\\n" "$GATE_VALUE"\n', { mode: 0o700 });
+      const output = join(root, 'output'), capture = join(root, 'capture');
+      const run = (value: string, exit = '0') => {
+        writeFileSync(output, '');
+        return spawnSync('bash', ['-e', '-o', 'pipefail', '-c', gateStep.run!], { cwd: root, encoding: 'utf8',
+          env: { ...process.env, PATH: `${join(root, 'bin')}:${process.env.PATH}`, GITHUB_OUTPUT: output, CAPTURE: capture, GATE_VALUE: value, NODE_EXIT: exit } });
+      };
+      for (const value of ['true', 'false']) {
+        const result = run(value);
+        expect(result.status, result.stderr).toBe(0);
+        expect(readFileSync(capture, 'utf8')).toBe('scripts/roam-story-gate.mjs\n');
+        expect(readFileSync(output, 'utf8')).toBe(`needed=${value}\n`);
+      }
+      expect(run('', '17').status).toBe(17);
+      expect(readFileSync(output, 'utf8')).toBe('');
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('requires the story to pass when selected and to be skipped otherwise', () => {
+    const checks = workflow('pr').jobs.checks!;
+    const script = checks.steps[0]!.run!;
+    const run = (value: string, storyResult: string, override?: string, result = 'success') => {
+      const needs: Record<string, { result: string; outputs?: Record<string, string> }> = {
+        compile: { result: 'success' }, select: { result: 'success', outputs: { roam_story: value } },
+        tests: { result: 'success' }, 'roam-story': { result: storyResult },
+      };
+      if (override) needs[override]!.result = result;
+      return spawnSync('bash', ['-e', '-o', 'pipefail', '-c', script],
+        { env: { ...process.env, NEEDS_JSON: JSON.stringify(needs) }, encoding: 'utf8' }).status;
+    };
+    for (const flag of ['true', 'false']) for (const result of ['success', 'failure', 'cancelled', 'skipped']) {
+      const expected = flag === 'true' ? result === 'success' : result === 'skipped';
+      expect(run(flag, result), `${flag}/${result}`).toBe(expected ? 0 : 1);
+    }
+    for (const job of ['compile', 'select', 'tests']) for (const result of ['failure', 'cancelled', 'skipped']) {
+      expect(run('true', 'success', job, result), `${job}/${result}`).not.toBe(0);
+    }
+    for (const invalid of ['', 'other']) expect(run(invalid, 'skipped')).not.toBe(0);
   });
 });
 
@@ -323,7 +485,7 @@ describe('CI acceptance contract', () => {
   it('runs five PR test groups from a shared selection and keeps the audit upload out of the required check', () => {
     const pr = workflow('pr');
     expect(pr.on).toEqual({ pull_request: { branches: ['main'] } });
-    expect(Object.keys(pr.jobs).sort()).toEqual(['checks', 'compile', 'save-selection', 'select', 'tests']);
+    expect(Object.keys(pr.jobs).sort()).toEqual(['checks', 'compile', 'roam-story', 'save-selection', 'select', 'tests']);
     expect(pr.jobs.compile!.name).toBe('compile');
     const oldPath = step(pr.jobs.compile!, 'Check old-path test inventory');
     expect(oldPath?.run ?? '').toContain('scripts/selection/run-root-shard.mjs');
@@ -336,12 +498,12 @@ describe('CI acceptance contract', () => {
     expect(pr.jobs.tests!.if).toBeUndefined();
     expect(pr.jobs.tests!.needs).toEqual(['select']);
     expect(pr.jobs.checks!.name).toBe('typecheck · test · build');
-    expect(pr.jobs.checks!.needs).toEqual(['compile', 'select', 'tests']);
+    expect(pr.jobs.checks!.needs).toEqual(['compile', 'select', 'tests', 'roam-story']);
     expect(pr.jobs.checks!.if).toBe('always()');
     expect(pr.jobs.checks!.steps).toHaveLength(1);
     expect(pr.jobs.checks!.steps[0]!.uses).toBeUndefined();
     expect(pr.jobs['save-selection']!.needs).toEqual(['select', 'tests']);
-    for (const job of Object.values(pr.jobs)) for (const item of job.steps) {
+    for (const job of Object.values(pr.jobs)) for (const item of job.steps ?? []) {
       expect(item.run ?? '').not.toMatch(/npm run (?:-s )?(?:test:e2e|test:herdr:e2e:ci)/);
       if (item.name !== 'Check workflow contract') expect(item.run ?? '').not.toContain('--config packages/herdr/e2e/vitest.config.ts');
     }

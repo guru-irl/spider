@@ -36,6 +36,12 @@ it('keeps native stories in full CI instead of extra PR workflows', () => {
     return 'pull_request' in events || 'pull_request_target' in events;
   });
   expect(prWorkflows).toEqual(['pr.yml']);
+  const pr = parse(readFileSync('.github/workflows/pr.yml', 'utf8'));
+  const callers = Object.entries(pr.jobs as Record<string, { uses?: string }>).filter(([, job]) =>
+    job.uses === './.github/workflows/herdr-stories.yml');
+  expect(callers.map(([id]) => id)).toEqual(['roam-story']);
+  expect(pr.jobs['roam-story']).toMatchObject({ name: 'roam story R19', needs: 'select',
+    if: "needs.select.outputs.roam_story == 'true'", with: { stories: 'R19' } });
 });
 const upstream = ['broker/client-liveness.test.ts', 'broker/client.test.ts', 'broker/extension.test.ts',
   'broker/framing.test.ts', 'broker/paths.test.ts', 'broker/runtime-claim.test.ts', 'broker/spawn.test.ts',

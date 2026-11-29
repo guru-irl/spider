@@ -57,7 +57,7 @@ it("renders one sent line as three band rows at rest and on hover", () => {
   const message = app.live("Hello there");
   const before = message.render(48);
   const plain = before.map(stripTerminalSequences);
-  expect(plain).toEqual([`▗${"▄".repeat(47)}`, `▐ ❯ Hello there${" ".repeat(33)}`, `▝${"▀".repeat(47)}`]);
+  expect(plain).toEqual([`▖${"▄".repeat(47)}`, `▌ ❯ Hello there${" ".repeat(33)}`, `▘${"▀".repeat(47)}`]);
   expect(before[0]).toContain(START);
   expect(before.at(-1)).toContain(END);
   app.move("Hello there");
@@ -72,12 +72,12 @@ it("adds only text rows for wrapped sent messages", () => {
   const before = message.render(48);
   const plain = before.map(stripTerminalSequences);
   expect(plain).toHaveLength(5);
-  expect(plain[0]).toBe(`▗${"▄".repeat(47)}`);
-  expect(plain[1]).toMatch(/^▐ ❯ A long message/u);
-  expect(plain.slice(2, -1).every(row => row.startsWith("▐   "))).toBe(true);
+  expect(plain[0]).toBe(`▖${"▄".repeat(47)}`);
+  expect(plain[1]).toMatch(/^▌ ❯ A long message/u);
+  expect(plain.slice(2, -1).every(row => row.startsWith("▌   "))).toBe(true);
   expect(plain.slice(1, -1).map(row => row.slice(1).trim()).join(" ").replace(/^❯ /u, ""))
     .toBe("A long message that wraps across multiple rows and keeps all the words in the sent band.");
-  expect(plain[4]).toBe(`▝${"▀".repeat(47)}`);
+  expect(plain[4]).toBe(`▘${"▀".repeat(47)}`);
   expect(plain.every(row => visibleWidth(row) === 48)).toBe(true);
   app.move("A long message");
   expect(message.render(48)).toEqual(before);
@@ -88,7 +88,7 @@ it("keeps Pi's narrow sent-message fallback without painting a band", () => {
   const rows = app.live("Slim").render(5);
   expect(rows.every(row => visibleWidth(row) <= 5)).toBe(true);
   const plain = rows.map(stripTerminalSequences).join("\n");
-  expect(plain).not.toMatch(/[▗▐▝❯]/u);
+  expect(plain).not.toMatch(/[▖▌▘❯]/u);
   expect(plain.replace(/\s/gu, "")).toBe("Slim");
 });
 

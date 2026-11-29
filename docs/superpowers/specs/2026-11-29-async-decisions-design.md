@@ -37,7 +37,7 @@ Below the docked subagent rows, right-aligned, up to two links appear. Each appe
 - ` 2 open decisions` (or `1 open decision`), in the session accent. It appears while at least one decision is open. Like spider's other Nerd icons, the glyph gets a pad cell so it can draw at full size.
 - `󰈙 status · 12m ago`, dim. It appears after the first report.
 
-A click on a link, or a key (Alt+D for decisions, Alt+S for status, both configurable), opens that screen fullscreen. Esc returns to the chat. Opening a screen never touches the chat bar's text or cursor.
+A click on a link, a key (Alt+Shift+D for decisions, Alt+Shift+S for status, both configurable), or `/decisions` and `/status` opens that screen fullscreen. Plain Alt+D stays pi's delete-word-forward. Esc returns to the chat. Opening a screen never touches the chat bar's text or cursor.
 
 When the user answers, the answer appears in the transcript as a sent-message band, with the balance-scale caret in place of `❯`. The decision title follows, dimmed, then the chosen option or the user's own words, and the note on the next line if there is one.
 
@@ -104,7 +104,7 @@ When the user submits an answer:
    - when the agent is idle, it starts a new turn;
    - several answers produce one message each, in answer order.
 3. The model reads the decision's id, title and question, the choice or the user's own words, and the note. The message is marked as the user's decision, not chat.
-4. Spider marks the answer delivered only after pi accepts the message. On the next session start, it resends any undelivered answer exactly once.
+4. Pi's send call returns no receipt, so spider marks the answer delivered once the message appears in the session's saved entries. On the next session start, it compares saved answers with those entries and sends only the ones that never arrived. A reload or resume never duplicates an answer. If pi stops before saving the message, the answer is sent again on the next start.
 
 When the agent ends a turn with a `waiting` decision open, spider sets pi's program status to blocked (kind `question`, label "Waiting for your decision") and emits `herdr:blocked`, so Herdr flags the session the way it flags other sessions that need the user. An answer or a withdrawal clears the status. An open decision without `waiting` never sets it.
 
@@ -165,7 +165,7 @@ A resumed session sees its own rows. A new or forked session starts empty.
 | Invalid input | Refuses with the field and the fix. Nothing is saved. |
 | Database unavailable | Refuses and points to `/doctor`. |
 | More than 8 open | Refuses: withdraw or wait for answers first. |
-| pi reloads between save and delivery | The answer is resent once on the next start. |
+| pi reloads between save and delivery | The answer is sent on the next start, unless the session's entries already have it. |
 | The screen is open during a reload | It closes. Drafts are not kept across a reload. |
 
 ## Testing
@@ -196,4 +196,5 @@ Three pull requests, in order. The implementation plan settles the exact split:
 - Questions from subagents or other sessions, and a shared list across sessions.
 - Showing open decisions in Herdr's Spider panel. The blocked flag is in scope; a list is a later step.
 - Changing an answer after submitting it.
+- Carrying decisions and status to another machine when a session moves. They stay with the machine where the session was when they were posted.
 - Localization.

@@ -82,7 +82,7 @@ function safeReason(error: unknown): string {
     "missing-switchover-backup", "peer-invalidated", "process-identity-unavailable", "release-launch-uncertain", "reply-too-large", "selection-not-allowed",
     "spawn-error", "stdin-error", "too-large", "unresolved-peer", "unsafe-context", "unsafe-path", "unsafe-release", "unsafe-staging", "invalid-operation",
     "invalid-provision-options", "invalid-provision-request", "staging-cleanup-pending", "invalid-bootstrap-reply", "invalid-bootstrap-request", "invalid-bootstrap-kind",
-    "invalid-byte-limit", "invalid-cli-deadline", "invalid-reply", "bootstrap-probe-failed", "agent-directory-probe-failed", "provision-transport-failed", "invalid-release-request",
+    "invalid-byte-limit", "invalid-cli-deadline", "invalid-reply", "bootstrap-probe-failed", "agent-directory-probe-failed", "provision-transport-failed", "provision-first-box-conflict", "invalid-release-request",
     "destination-permissions-unsafe", "invalid-limits", "invalid-staging-name", "unknown-provision-action", "intercom-unit-unavailable",
     "intercom-unit-mismatch", "connector-not-pair-scoped", "revocation-pending", "intercom-unit-repair-unavailable"]);
   if (typeof code === "string" && allowed.has(code)) return code;

@@ -4,7 +4,8 @@ import { link, unlink } from "node:fs/promises";
 import { isAbsolute, join, posix, resolve } from "node:path";
 import { assertTestConfigPath } from "@spider/db-core";
 import type { MachineId } from "@spider/db-core/roam/types";
-import { withProcessLock, writePrivateJson } from "@spider/herdr/sessions/registry";
+import { syncStateDirectory, withProcessLock, writePrivateJson } from "@spider/herdr/sessions/registry";
+import { openJournal } from "./journal";
 import { isMachineId } from "./machine-id";
 import type { CoreFence } from "./provision-contracts";
 import { readLocalIdentity } from "./runtime";
@@ -93,6 +94,43 @@ export async function readFirstBoxReservation(root: string): Promise<FirstBoxRes
   const core = fence(value.core), destination = paths(value.paths);
   if (!core || !destination) throw new Error("provision-reservation-invalid");
   return { version: 1, hubMachineId: value.hubMachineId, machineId: value.machineId, alias: value.alias, core, paths: destination, operationId: value.operationId };
+}
+
+export function firstBoxClaimState(root: string, saved: FirstBoxReservation): "confirmed" | "unconfirmed" | "not started" {
+  const file = join(reservationDirectory(root), "journal.db");
+  try { lstatSync(file); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return "not started"; throw error; }
+  const journal = openJournal(file), installId = `${saved.operationId}-install`, install = journal.read(installId);
+  if (install.some(row => row.action === "provision-identity-claimed" && row.result.machineId === saved.machineId) ||
+      install.some(row => row.action === "done" && row.result.code === 0) &&
+      journal.lookupOperation(installId)?.machineId === saved.machineId) return "confirmed";
+  if (install.some(row => row.action === "provision-consent") ||
+      journal.read(saved.operationId).some(row => row.action === "human-consent")) return "unconfirmed";
+  return "not started";
+}
+
+// Keep the interactive prompt outside the configuration lock. Only commit
+// consent if the reservation that the user approved still exists.
+export async function recordFirstBoxConsent(root: string, saved: FirstBoxReservation, recordConsent: () => void): Promise<void> {
+  await withProcessLock(reservationDirectory(root), "roam-configuration", async () => {
+    const current = await readFirstBoxReservation(root);
+    if (current?.machineId !== saved.machineId) throw Object.assign(new Error("provision-first-box-conflict"), { code: "provision-first-box-conflict" });
+    recordConsent();
+  });
+}
+
+export async function abandonFirstBox(root: string, alias: string): Promise<string> {
+  const directory = reservationDirectory(root);
+  return withProcessLock(directory, "roam-configuration", async () => {
+    const saved = await readFirstBoxReservation(root);
+    if (!saved) throw new Error("provision-reservation-missing");
+    const hub = readLocalIdentity(root);
+    if (saved.alias !== alias || hub.role !== "hub" || hub.machineId !== saved.hubMachineId) throw new Error("provision-first-box-conflict");
+    if (hub.peers.length || firstBoxClaimState(root, saved) !== "not started") throw new Error("provision-abandon-refused");
+    await unlink(join(directory, FILE));
+    await syncStateDirectory(directory);
+    return saved.operationId;
+  });
 }
 
 export async function reserveFirstBox(root: string, request: { alias: string; paths: FirstBoxPaths; core: CoreFence; operationId?: string }): Promise<FirstBoxReservation> {

@@ -708,7 +708,10 @@ function firstBoxFixture(ordinary = false) {
     const journal = openDb(join(f.root, "roam", "journal.db"));
     try { revokeMachine(journal, machineId); } finally { journal.close(); }
   }
-  return { ...f, paths, installedCli, peer, remote, request, routeFile, writeRoutes, out, err, forget,
+  const reservationFile = join(f.root, "roam", "setup-peer.json");
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.root);
+  return { ...f, paths, installedCli, peer, remote, request, routeFile, reservationFile, writeRoutes, out, err, forget,
+    abandon: (target = request.target) => main(["roam", "provision", target, "--enroll", "--abandon"], io),
     run: (input: ProvisionCliRequest = request, options: Parameters<typeof runProvisionCli>[2] = { tty: false }) => runProvisionCli(input, io, options) };
 }
 
@@ -768,14 +771,60 @@ it.each(["lost receipt", "conflicting route", "failed route write"] as const)("r
   expect(f.remote.actions).toEqual(snapshot);
 });
 
-it("keeps the first reservation inert when the exact core changes before claim", async () => {
+it("abandons the named unconsented reservation and accepts corrected paths", async () => {
+  const f = firstBoxFixture();
+  await expect(f.run({ ...f.request, enroll: { ...f.paths, node: "/home/demo/wrong-node" } }, { tty: true, async ask() { return "no"; } }))
+    .resolves.toMatchObject({ code: 1, reason: "consent-refused" });
+  await expect(f.run({ ...f.request, target: "other-box" })).resolves.toMatchObject({ code: 1, reason: "provision-first-box-conflict" });
+  expect(f.err.join("")).toContain("Reserved box: build-box");
+  expect(f.err.join("")).toContain("/home/demo/wrong-node");
+  expect(f.err.join("")).toContain("Box identity claim: not started");
+  await expect(f.abandon("other-box")).resolves.toBe(1);
+  expect(existsSync(f.reservationFile)).toBe(true);
+  await expect(f.abandon()).resolves.toBe(0);
+  expect(existsSync(f.reservationFile)).toBe(false);
+  expect(f.remote.actions).toEqual([]);
+  await expect(f.run({ ...f.request, operationId: "corrected-op" })).resolves.toMatchObject({ code: 0 });
+  expect(readLocalIdentity(f.root).peers).toHaveLength(1);
+});
+
+it("does not claim after another command abandons its pending consent prompt", async () => {
+  const f = firstBoxFixture();
+  const result = await f.run(f.request, { tty: true, async ask() {
+    expect(await f.abandon()).toBe(0);
+    return "yes";
+  } });
+  expect(result).toMatchObject({ code: 1, reason: "provision-first-box-conflict" });
+  expect(f.remote.actions).toEqual([]);
+  expect(existsSync(f.reservationFile)).toBe(false);
+});
+
+it("refuses to abandon a claimed reservation even before the peer is published", async () => {
+  const f = firstBoxFixture();
+  f.remote.loseSetup = true;
+  await expect(f.run()).resolves.toMatchObject({ code: 3 });
+  expect(f.remote.claimed).not.toBeNull();
+  expect(readLocalIdentity(f.root).peers).toEqual([]);
+  const before = readFileSync(f.reservationFile);
+  await expect(f.abandon()).resolves.toBe(1);
+  expect(readFileSync(f.reservationFile)).toEqual(before);
+  expect(f.err.join("")).toContain("Box identity claim: confirmed");
+  expect(f.err.join("")).toMatch(/remove the claimed roaming root on the box/i);
+  expect(f.err.join("")).not.toContain(f.remote.claimed);
+});
+
+it("refuses a changed first-box core without advising an impossible retry", async () => {
   const f = firstBoxFixture();
   await expect(f.run(f.request, { tty: true, async ask() { f.remote.coreId = "replacement-core"; return "yes"; } }))
-    .resolves.toMatchObject({ code: 3, operationId: "first-op" });
+    .resolves.toMatchObject({ code: 1, reason: "provision-core-changed", operationId: "first-op" });
   const saved = await readFirstBoxReservation(f.root);
   expect(saved?.core.remote).toBe("remote-core");
   expect(f.remote.actions).toEqual([]);
-  await expect(f.run()).resolves.toMatchObject({ code: 3, operationId: "first-op" });
+  await expect(f.run()).resolves.toMatchObject({ code: 1, reason: "provision-core-changed", operationId: "first-op" });
+  expect(f.err.join("")).toContain("Reserved box: build-box");
+  expect(f.err.join("")).toContain("Box identity claim: unconfirmed");
+  expect(f.err.join("")).not.toContain("Repeat first-box provision");
+  await expect(f.abandon()).resolves.toBe(1);
   expect(await readFirstBoxReservation(f.root)).toEqual(saved);
 });
 

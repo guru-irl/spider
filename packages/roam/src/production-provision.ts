@@ -75,7 +75,12 @@ export function createProductionProvisionPorts(input: ProductionProvisionOptions
       return input.transport.previewSettings(peer, home, entries, maximum, core, selectedPaths);
     }, async claimIdentity(peer, operationId, core) {
       if (!samePeer(input.peer, peer) || operationId !== input.operationId) throw new Error("Provision target changed");
-      return input.transport.claimIdentity(peer, operationId, core);
+      const claimed = await input.transport.claimIdentity(peer, operationId, core);
+      if (input.firstBox && claimed.machineId === peer.machineId && claimed.coreId === core.remote &&
+          !input.journal.read(operationId).some(row => row.action === "provision-identity-claimed" && row.result.machineId === peer.machineId)) {
+        input.journal.record(operationId, "provision-identity-claimed", { machineId: peer.machineId });
+      }
+      return claimed;
     } },
     async persistPeer(peer) {
       if (!samePeer(input.peer, peer)) throw new Error("Provision target changed");

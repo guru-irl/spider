@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { FEED_REFRESH_MS, createFeedReader, parseFeed, panelIpcArgv, parsePanelIpcArgv, parseSessionIpcReply } from '../../assets/shared/feed.js';
 import shippedPatches from '../../assets/look/patches.json' with { type: 'json' };
 import glassTheme from '../../assets/themes/spider-glass.json' with { type: 'json' };
-import { applyLookPatches, type HerdrClones, type LookPatchSet } from '../look/patches.js';
+import { applyLookPatches, applyModPatches, selectLookPatches, type HerdrClones, type LookPatchSet } from '../look/patches.js';
 import { projectAgentChildren, filterTopLevelAgents, loadAgentFeeds, selectAgentChildren, agentRenderInputs, agentChildRows } from '../../assets/agents/children.js';
 import { buildGlassLayout } from '../look/layout.js';
 import { restoreLayout } from '../setup/layout-undo.js';
@@ -15,6 +15,7 @@ import type { AgentTerminal } from '../../assets/agents/children.js';
 import type { Owner, RunSummary, SessionFeed } from '../contracts.js';
 import { middlePath } from '../../assets/shared/feed.js';
 import { identityPill, assignSpaceIdentities, threadKeylines } from '../../assets/shared/look.js';
+import { projectSessionFacts, projectSessionView } from '../../assets/mods/spider/data.js';
 
 const contract = HerdrLabelContract;
 const owner = { sessionId: 'session-one', generation: 'generation-one', terminal: { address: 't1', coreId: 'core-one', terminalId: 't1', socket: '/fixture/socket', sessionNamespace: 'fixture' }, cwd: '/fixture', sessionFile: null, name: 'Fixture' } as Owner;
@@ -211,6 +212,7 @@ function ui(): Element {
     if (key === 'on_mouse_down') return (button: string, fn: Function) => { o[`mouse_${button}`] = fn; return proxy; };
     if (key === 'bg') return (value: string) => { o.background = value; return proxy; };
     if (key === 'font_family') return (value: string) => { o.family = value; return proxy; };
+    if (key === 'size' || key === 'mx' || key === 'text_size' || key === 'line_height' || key === 'text_color') return (value: unknown) => { o[String(key)] = value; return proxy; };
     if (key === 'frames') return (values: string[], ms: number) => { o.frames = [values, ms]; return proxy; };
     return () => proxy;
   } });
@@ -231,10 +233,64 @@ async function currentClones(): Promise<HerdrClones> {
 }
 function loadView(source: string, supplied: Record<string, unknown>): any {
   const ports = { FEED_REFRESH_MS, identityPill, assignSpaceIdentities, threadKeylines, projectAgentChildren, filterTopLevelAgents, loadAgentFeeds, selectAgentChildren, agentRenderInputs, agentChildRows, createFeedReader, machines: () => [], Scrollbar: { vertical: () => ui() }, exec: async () => { throw new Error('Unexpected reader process'); }, ...supplied };
-  const code = source.replace(/^(?:\/\* spider-look:[a-z0-9-]+ \*\/)?import .*;\s*$/gm, '').replace('export default class ', 'class ').replaceAll('export function ', 'function ');
+  const code = source.replace(/^(?:\/\* spider-look:[a-z0-9-]+ \*\/)*import .*;\s*$/gm, '').replace('export default class ', 'class ').replaceAll('export function ', 'function ');
   const name = /class (\w+) extends View/.exec(code)![1];
   return new Function('ports', `const { ${Object.keys(ports).join(', ')} } = ports; ${code}; return ${name};`)(ports);
 }
+it.each(['0.1.12', '0.1.13', '0.1.16', '0.1.18'])('renders idle and working moons in the same sidebar box on %s', async version => {
+  const stock = await readFile(resolve(`packages/herdr/src/__tests__/fixtures/herdr-${version}/mods/agents/main.js`), 'utf8');
+  const recipe = selectLookPatches(shippedPatches as LookPatchSet, version);
+  const patched = applyModPatches({ 'main.js': stock }, recipe.mods.agents);
+  const svgIcon = (src: string) => { const element = ui(); uiData.get(element)!.src = src; return element; };
+  const Agents = loadView(patched['main.js'], { View: class {}, div: ui, h_flex: ui, svg: svgIcon, terminals: () => [], props: () => ({}) });
+  const view = new Agents(), theme = { dim: '#969697', working: '#d0d0d2', blocked: '#ff0', ansi1: '#f00' };
+  const idle = uiData.get(view.status(theme, { status: 'idle' }, false))!;
+  const working = uiData.get(view.status(theme, { status: 'working' }, false))!;
+  expect(idle.children).toEqual(['\uE3E3']);
+  expect(idle).toMatchObject({ family: 'CaskaydiaCove Nerd Font', size: 12, mx: 1, text_size: 12, line_height: 1, text_color: '#969697' });
+  expect(working).toMatchObject({ family: idle.family, size: idle.size, mx: idle.mx, text_size: idle.text_size, line_height: idle.line_height });
+  expect(working.frames).toBeDefined();
+  expect(idle.frames).toBeUndefined();
+  expect(uiData.get(view.status(theme, { status: 'done' }, false))).toMatchObject({ src: 'mods/workspace-chrome/check.svg', size: 12, text_color: '#969697' });
+  expect(elements(view.status(theme, { status: 'blocked' }, false)).some(el => el.children.includes('Needs you'))).toBe(true);
+  expect(elements(view.status(theme, { status: 'error' }, false)).some(el => el.children.includes('Error'))).toBe(true);
+  const idlePatch = recipe.mods.agents.find(p => p.id === 'moon-idle');
+  expect(idlePatch).toBeDefined();
+  const isolated = applyModPatches({ 'main.js': stock }, [idlePatch!]);
+  expect(applyModPatches(isolated, [idlePatch!])).toEqual(isolated);
+  const marker = `/* spider-look:moon-idle */${idlePatch!.replacement}`;
+  expect(isolated['main.js'].split(marker)).toHaveLength(2);
+  expect(isolated['main.js'].replace(marker, idlePatch!.anchor)).toBe(stock);
+});
+
+it('keeps idle pane and tab headers blank while working headers animate', async () => {
+  const recipe = selectLookPatches(shippedPatches as LookPatchSet, '0.1.12');
+  const source = async (name: 'pane' | 'tabs') => applyModPatches({ 'main.js': await readFile(resolve(`packages/herdr/src/__tests__/fixtures/herdr-0.1.12/mods/${name}/main.js`), 'utf8') }, recipe.mods[name])['main.js'];
+  let status = 'idle';
+  const pane = { pane: 'p1', terminal: 't1', title: 'Shell', cwd: '/fixture', status };
+  const Pane = loadView(await source('pane'), { middlePath, View: class {}, div: ui, h_flex: ui, svg: ui, image: ui, panes: () => [{ ...pane, status }], props: () => ({ pane: 'p1' }), run: () => {}, theme: () => ({ dim: '#969697', working: '#d0d0d2' }), home: () => '/home', terminals: () => [] });
+  const view = new Pane(); view.init();
+  const paneIdle = elements(view.render({}));
+  expect(paneIdle.some(el => el.frames || el.children.includes('\uE3E3'))).toBe(false);
+  status = 'working';
+  expect(elements(view.render({})).some(el => el.frames)).toBe(true);
+
+  const Tabs = loadView(await source('tabs'), { View: class {}, div: ui, h_flex: ui, svg: ui, image: ui, spaces: () => [{ id: 's1', active: true, tabs: [{ id: 't1', name: 'Shell', status }] }], panes: () => [], run: () => {}, openOverlay: () => {}, theme: () => ({ dim: '#969697', working: '#d0d0d2' }), window: () => ({}), shared: () => null, layout: () => ({ id: 'root', children: [] }), settings: () => ({ zoom: 1 }), localStorage: { getItem: () => null, setItem: () => {} } });
+  const tabs = new Tabs(); tabs.init(); status = 'idle';
+  const tabIdle = elements(tabs.render({})).find(el => el.id === 'tab-t1')!;
+  expect(elements(tabIdle).some(el => el.frames || el.children.includes('\uE3E3'))).toBe(false);
+  status = 'working';
+  const tabWorking = elements(tabs.render({})).find(el => el.id === 'tab-t1')!;
+  expect(elements(tabWorking).some(el => el.frames)).toBe(true);
+});
+
+it('shows running children and counts independently of an idle parent', () => {
+  const content = { ...feed([{ ...run(), viewer: null }, { ...run('run-two'), viewer: null }]), status: { native: 'idle' as const, effective: 'idle' as const, message: '2 subagents running' } };
+  expect(projectSessionFacts(content, 2000)).toMatchObject({ state: 'idle', live: 2, facts: [{ kind: 'live', count: 2 }] });
+  expect(projectSessionView(content, 2000).runs.map((r: { status: string }) => r.status)).toEqual(['running', 'running']);
+  expect(projectAgentChildren([], [content], 't1', contract, { now: 2000 }).map(row => row.status)).toEqual(['working', 'working']);
+});
+
 it('keeps owner actions and running rows live for twenty seconds, then disconnects them', () => {
   const content = { ...feed(), updatedAt: 1000 };
   const terminals = [terminal('t4', 't1', HERDR_KINDS.subagentViewer, 'run-one'), terminal('alpha.invalid/t2', 't1', HERDR_KINDS.exec, 'job-one')];

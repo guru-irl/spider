@@ -27,7 +27,7 @@ import type { OwnerGeneration } from "@spider/roam/relocate/session-stop-types";
 import { consumeManagedLaunch, type ManagedLaunch } from "@spider/roam/relocate/launch-environment";
 import { createV0Runtime } from "@spider/roam/relocate/runtime";
 import { createLocalSessionMachinePorts } from "@spider/roam/relocate/local";
-import { loadRelocateAdmission, prepareRelocateAdmission, type LocalHomeAdmission } from "./relocate-admission";
+import { loadRelocateAdmission, prepareRelocateAdmission, RelocateLaunchRefused, type LocalHomeAdmission } from "./relocate-admission";
 import { serveRelocateShutdown } from "./relocate-control";
 import { inspectLiveOwner } from "./live-owner";
 
@@ -271,9 +271,9 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts): Admi
               handoffRequired = false; freeze = undefined; admitted = true;
               publishResult("ordinary", home);
               if (!late) watchSignals();
-            } catch {
+            } catch (error) {
               await closeV0Control(); await release();
-              publishResult("blocked", home, v0Message);
+              publishResult("blocked", home, error instanceof RelocateLaunchRefused ? error.message : v0Message);
             }
             return;
           }
@@ -667,9 +667,10 @@ export function createAdmissionPorts(options: ParticipantLockOptions = {}): Admi
       return { pid, startIdentity: startTime, bootId };
     },
     async v0Ready(id, file, home, admittedOwner) {
+      if (!context) throw new Error("Session context unavailable");
       const runtime = createV0Runtime(paths.globalRoot);
       try {
-        await prepareRelocateAdmission(home, file, createLocalSessionMachinePorts(runtime.options));
+        await prepareRelocateAdmission(home, file, createLocalSessionMachinePorts(runtime.options), context.cwd);
         const control = await serveRelocateShutdown({ sessionId: id, runtimeRoot: join(paths.globalRoot, "roam", "s"),
           machineId: runtime.options.config.machineId, home: () => runtime.homes.read(id), admittedEpoch: home.epoch, admittedOwner,
           async shutdown() { if (!context) throw new Error("Session context unavailable"); context.shutdown(); } });

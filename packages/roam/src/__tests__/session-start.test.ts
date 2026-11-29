@@ -1,10 +1,13 @@
 import * as processApi from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
+import { openDb } from "@spider/db-core";
 import { createReplica } from "@spider/db-core/testutil";
-import { recordLocation } from "@spider/db-core/roam/catalog";
-import { writeLocal } from "@spider/db-core/roam/local-state";
+import { createExportPolicy } from "@spider/db-core/roam/event-policy";
+import { exportBatch } from "@spider/db-core/roam/export";
+import { mapRepository, mapWorkspace } from "@spider/db-core/roam/repo-map";
+import { enableMemoryCapture, seedSession } from "@spider/db-core/roam/seed";
 import * as hc from "@spider/herdr/client/hc";
 import type { CoreIdentity } from "@spider/herdr/contracts";
 import * as handoff from "@spider/herdr/jobs/handoff";
@@ -16,6 +19,7 @@ import { serveRelocateShutdown } from "../../../host/src/roam/relocate-control";
 import { DEFAULT_LIMITS, disabledIntercom, type Clock, type Peer, type RoamConfig, type Transport } from "../contracts";
 import { readAwayHomeFence } from "../relocate/away-home";
 import { runV0Control } from "../relocate/cli";
+import { recordInstalledSession } from "../relocate/journal";
 import * as processes from "../relocate/local-process";
 import { handleRelocateAgent, type RelocateAgentRequest } from "../relocate/remote";
 import { createV0Runtime } from "../relocate/runtime";
@@ -23,8 +27,11 @@ import { requestV0Services, serveV0Control } from "../relocate/service";
 import { createSessionStopStore } from "../relocate/session-stop-store";
 import type { StartRequest, StopObservation } from "../relocate/session-stop-types";
 import { createHomeSupervisor } from "../relocate/supervisor";
+import { beginLocalMove, stagingRoot } from "../relocate/transfer";
 import type { RelocateHome, RelocateId, SessionId, SessionPlacement, StoppedHome, V0Result } from "../relocate/types";
+import { inspectSession, installSession, stageSession } from "../session-file";
 import * as sessionSocket from "../session-socket";
+import { createStorePort } from "../stores";
 import { deferred } from "./relocate-fakes";
 
 const mac = "11111111-1111-4111-8111-111111111111";
@@ -47,8 +54,8 @@ afterEach(async () => {
 async function fixture({ at = box, adopted = false }: { at?: string; adopted?: boolean } = {}) {
   const hub = createReplica("global", mac), replica = createReplica("global", box);
   const target = at === box ? replica : hub;
-  const checkout = createReplica("worktree", at), key = checkout.storeKey;
-  cleanups.push(hub.close, replica.close, checkout.close);
+  const source = createReplica("worktree", mac), key = source.storeKey;
+  cleanups.push(hub.close, replica.close, source.close);
   let now = 100_000, launched = false, admitted = false;
   const timers = new Map<() => void, number>();
   const clock: Clock = { now: () => now, later(ms, fn) { timers.set(fn, now + ms); return () => { timers.delete(fn); }; } };
@@ -57,26 +64,22 @@ async function fixture({ at = box, adopted = false }: { at?: string; adopted?: b
     for (const [run, when] of [...timers]) if (when <= now && timers.delete(run)) run();
   }
   const cwd = join(target.root, "checkout"), file = join(target.root, "exact.jsonl");
+  const sourceFile = adopted ? file : join(source.root, "original.jsonl");
   const stamp = "2020-01-01T00:00:00Z";
   const transcript = [
-    { type: "session", version: 3, id, cwd, timestamp: stamp },
+    { type: "session", version: 3, id, cwd: adopted ? cwd : source.root, timestamp: stamp },
     { type: "message", id: "entry", parentId: null, timestamp: stamp, message: { role: "user", content: [{ type: "text", text: "same session" }] } },
   ].map(row => JSON.stringify(row)).join("\n") + "\n";
+  // Stand in for the Pi source file read by packages/roam/src/relocate/transfer.ts:49-55.
+  writeFileSync(sourceFile, transcript, { mode: 0o600 });
   mkdirSync(cwd);
-  writeFileSync(file, transcript);
+  realExecFileSync("git", ["init", "-q"], { cwd });
   const placement: SessionPlacement = { sessionId: id, machineId: at, file, cwd, repository: cwd, historyMachine: mac,
     repoKey: "fixture-repo", workspaceId: "fixture-workspace", stores: ["global", key] };
-  target.db.prepare("INSERT INTO roam_repo_maps(repo_key,path,worktree_command_json) VALUES ('fixture-repo',?,NULL)").run(cwd);
-  target.db.prepare("INSERT INTO roam_workspace_maps(repo_key,workspace_id,path) VALUES ('fixture-repo','fixture-workspace',?)").run(cwd);
-  writeLocal(target.db, "mapping-redirect", key, checkout.db.raw.name);
-  for (const node of [hub, replica]) node.db.exec("UPDATE roam_meta SET capture_enabled=1");
-  recordLocation(target.db, { sessionId: id, stores: placement.stores, file, cwd, home: null });
-  writeLocal(target.db, "relocate-managed", id, placement);
-  checkout.db.prepare("INSERT INTO sessions(id,started_at) VALUES (?,1)").run(id);
-  checkout.db.prepare("INSERT INTO roam_sessions(session_id,epoch,state) VALUES (?,7,'active')").run(id);
+  for (const node of [hub, replica]) enableMemoryCapture(node.db, "global");
+  // Seed the already-published epoch 7 home; the production writer is packages/roam/src/relocate/home.ts:113-162.
   hub.db.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,updated_at,state,move_id) VALUES (?,?,7,7,?,?)")
     .run(id, at, adopted ? null : "running", adopted ? null : moveId);
-  const member = () => checkout.db.prepare("SELECT state,epoch FROM roam_sessions WHERE session_id=?").get(id);
   const launches: { argv: readonly string[]; membership: ReturnType<typeof member>; replica: RelocateHome | null }[] = [];
   let verifiedReplica: RelocateHome | null = null;
   const activations: { home: RelocateHome; replica: RelocateHome | null; verifiedReplica: RelocateHome | null }[] = [];
@@ -105,6 +108,21 @@ async function fixture({ at = box, adopted = false }: { at?: string; adopted?: b
   const hubConfig: RoamConfig = { enabled: true, role: "hub", machineId: mac, hubMachineId: mac, peers: [peer], discoveryRoots: [],
     coreUnit: "fixture", syncMs: 120_000, limits: { ...DEFAULT_LIMITS, retryDelaysMs: [] }, intercom: disabledIntercom() };
   const boxConfig: RoamConfig = { ...hubConfig, machineId: box, role: "box", peers: [] };
+  // Stand in for the Mac Pi's startup upsert (packages/host/src/hooks.ts:149-158).
+  source.db.prepare("INSERT INTO sessions(id,started_at) VALUES (?,1)").run(id);
+  seedSession(source.db, id, 7, key, DEFAULT_LIMITS.hardBatchBytes);
+  const batch = await exportBatch(source.db, { after: 0, targetBytes: DEFAULT_LIMITS.targetBatchBytes, batchId: "session-start-source" },
+    createExportPolicy((_file, machineId) => ({ machineId, reference: "unavailable" })));
+  try {
+    const incoming = createStorePort(at === box ? boxConfig : hubConfig, target.db, { unmappedWorktree: key });
+    try { await incoming.accept(key, batch); }
+    finally { incoming.close(); }
+  } finally { unlinkSync(batch.file); }
+  await mapRepository(target.db, { repoKey: placement.repoKey, path: cwd });
+  await mapWorkspace(target.db, { repoKey: placement.repoKey, workspaceId: placement.workspaceId, path: cwd });
+  const checkout = openDb(join(cwd, ".spider", "project.db"), { fileMustExist: true });
+  cleanups.push(() => checkout.close());
+  const member = () => checkout.prepare("SELECT state,epoch FROM roam_sessions WHERE session_id=?").get(id);
   vi.stubEnv("SPIDER_GLOBAL_ROOT", hub.root);
   vi.stubEnv("SPIDER_ROAM_PI", process.execPath); // The fake Core observes argv; it never runs the executable.
   vi.stubEnv("HC_SOCKET", join(target.root, "fixture-hc.sock"));
@@ -159,6 +177,22 @@ async function fixture({ at = box, adopted = false }: { at?: string; adopted?: b
   const runtime = createV0Runtime(hub.root, { clock, transport, gitRun, liveHub: true, openCore: () => ({ config: hubConfig, root: hub.root, db: hub.db, close() {} }) });
   const targetRuntime = at === box ? agent : runtime;
   cleanups.push(() => agent.close(), () => runtime.close());
+  async function installFixtureSession() {
+    if (adopted) return null;
+    beginLocalMove({ moveId, startedAt: now,
+      source: { sessionId: id, machineId: mac, state: "running", destination: null, moveId: null, epoch: 5, updatedAt: 5 },
+      sourcePlacement: { ...placement, machineId: mac, repository: source.root, cwd: source.root, file: sourceFile },
+      destinationPlacement: placement, destinationPrerequisites: [],
+    }, targetRuntime.options);
+    const staged = await stageSession({ source: await inspectSession(sourceFile, id), destinationCwd: cwd,
+      destinationParent: null, preserveBody: true, segment: { version: 1, moveId, epoch: 7, previousMachine: mac,
+        nextMachine: at, historyMachine: mac, parentRef: null } }, stagingRoot(targetRuntime.options));
+    // The setup has no competing owners. The tests exercise Start's actual leases after installation.
+    await installSession(staged, file, { journal: targetRuntime.options.journal, preserveBody: true,
+      ownership: async () => ({ kind: "absent" }), withBothLocks: (_id, run) => run() });
+    return { placement, session: { ...staged, file } };
+  }
+  const installed = await installFixtureSession();
   const socket = await serveRelocateShutdown({ sessionId: id, machineId: at, runtimeRoot: ownerSocketRoot, admittedEpoch: 9,
     home: () => targetRuntime.homes.read(id), admittedOwner: async () => admitted && launched && await leases.get(file) ? generation : null,
     shutdown: async () => { throw new Error("Start inspection cannot shut down pi"); } });
@@ -167,6 +201,10 @@ async function fixture({ at = box, adopted = false }: { at?: string; adopted?: b
   const cache = createSessionStopStore(hub.db);
   const running = adopted ? await runtime.homes.initialize(id, at) : await runtime.homes.read(id);
   if (running?.state !== "running") throw new Error("Expected initial running home");
+  if (at === box) await runtime.sync.sync(box);
+  const activated = await targetRuntime.adapters.ports.activate(running, placement);
+  if (!activated.ok) throw new Error(activated.refusal.message);
+  if (installed) recordInstalledSession(targetRuntime.options.journal, moveId, installed);
   const stopped: StoppedHome = { ...running, state: "stopped", epoch: 8, updatedAt: now };
   expect(await runtime.homes.compareAndSwap(running, stopped)).toEqual({ kind: "applied", home: stopped });
   if (at === box) await runtime.sync.sync(box);

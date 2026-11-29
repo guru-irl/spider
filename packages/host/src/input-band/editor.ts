@@ -1,5 +1,5 @@
 import type { CustomEditor, KeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
-import { truncateToWidth, visibleWidth, type EditorTheme, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
+import { CURSOR_MARKER, truncateToWidth, visibleWidth, type EditorTheme, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { BAND_GLYPHS, foregroundFromBackground, icon, reopenBackground } from "@spider/ui";
 
 type Edge = { original: string; hidden: number };
@@ -36,7 +36,9 @@ export function createBandEditor(Base: typeof CustomEditor): new (
     private edges?: { top?: Edge; bottom?: Edge };
     private renderWidth = 0;
     private inset = 0;
-    private menuRows?: { start: number; end: number };
+    private menuRows = 0;
+    private bandRows = 0;
+    private cursorRow = -1;
     private requestedPadding = 0;
     private unsupportedBorders = false;
 
@@ -77,7 +79,8 @@ export function createBandEditor(Base: typeof CustomEditor): new (
       const fg = foregroundFromBackground(bg);
       const stock = () => {
         this.inset = 0;
-        this.menuRows = undefined;
+        this.menuRows = 0;
+        this.bandRows = 0;
         // Pi reserves a cursor cell. Give its wrap routine room for a wide grapheme.
         this.renderWidth = Math.max(3, width);
         super.setPaddingX(Math.min(this.requestedPadding, Math.floor((this.renderWidth - 2) / 2)));
@@ -99,17 +102,24 @@ export function createBandEditor(Base: typeof CustomEditor): new (
       }
       this.inset = INSET;
       this.renderWidth = inner;
-      this.menuRows = bottom + 1 < rows.length ? { start: bottom + 1, end: rows.length } : undefined;
+      this.bandRows = bottom + 1;
+      this.menuRows = rows.length - this.bandRows;
 
       const color = this.getText().trimStart().startsWith("!") ? "bashMode" : "accent";
       const band = renderInputBand(theme, width, rows.slice(1, bottom), color, edges.top.hidden, edges.bottom.hidden);
-      return [...band!, ...rows.slice(bottom + 1).map(row => truncateToWidth("  " + row, width, ""))];
+      const result = [...rows.slice(this.bandRows).map(row => truncateToWidth("  " + row, width, "")), ...band!];
+      this.cursorRow = result.findIndex(row => row.includes(CURSOR_MARKER));
+      return result;
     }
 
     override handleMouse(event: TuiMouseEvent) {
-      const menu = this.menuRows;
-      if (event.type === "click" && event.x < this.inset && menu && event.y >= menu.start && event.y < menu.end) return undefined;
-      return super.handleMouse({ ...event, x: Math.max(0, event.x - this.inset), width: this.renderWidth || event.width });
+      // Pi clips a short fullscreen component just far enough to keep its cursor visible.
+      const offset = this.inset && this.cursorRow >= event.height ? this.cursorRow - event.height + 1 : 0;
+      const row = event.y + offset;
+      const inMenu = row >= 0 && row < this.menuRows;
+      if (event.type === "click" && event.x < this.inset && inMenu) return undefined;
+      const y = inMenu ? row + this.bandRows : row - this.menuRows;
+      return super.handleMouse({ ...event, x: Math.max(0, event.x - this.inset), y, width: this.renderWidth || event.width });
     }
   };
 }

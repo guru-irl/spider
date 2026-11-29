@@ -149,9 +149,12 @@ describe("input band", () => {
     expect(e.getCursor()).toEqual({ line: 0, col: 1 });
   });
 
-  async function showMenu(e: CustomEditor) {
+  async function showMenu(e: CustomEditor, extra = false) {
     e.setAutocompleteProvider({
-      getSuggestions: async () => ({ prefix: "/te", items: [{ value: "/test", label: "/test" }, { value: "/temp", label: "/temp" }] }),
+      getSuggestions: async () => ({ prefix: "/te", items: [
+        { value: "/test", label: "/test" }, { value: "/temp", label: "/temp" },
+        ...(extra ? ["/team", "/term", "/text", "/tell"].map(value => ({ value, label: value })) : []),
+      ] }),
       applyCompletion: (_lines, _line, _col, entry) => ({ lines: [entry.value], cursorLine: 0, cursorCol: entry.value.length }),
     });
     e.handleInput("\t");
@@ -181,6 +184,7 @@ describe("input band", () => {
     await showMenu(e);
     const rows = e.render(40);
     expect(e.handleMouse(click(0, 1, 40, rows.length))).toBeUndefined();
+    expect(e.handleMouse(click(1, 1, 40, rows.length))).toBeUndefined();
     expect(e.getText()).toBe("/te");
     expect(e.handleMouse(click(3, 3, 40, rows.length))).toMatchObject({ focus: true });
     expect(e.getCursor()).toEqual({ line: 0, col: 1 });
@@ -193,7 +197,7 @@ describe("input band", () => {
 
   it("keeps the stock fallback menu below the editor", async () => {
     const Band = createBandEditor(CustomEditor);
-    const e = new Band(tui, editorTheme, keys, () => ({ getBgAnsi: () => "\x1b[49m" }) as Theme);
+    const e = new Band(tui, editorTheme, keys, () => ({ getBgAnsi: () => "\x1b[49m" }) as unknown as Theme);
     e.focused = true; e.setText("/te");
     await showMenu(e);
     const rows = plain(e.render(40));
@@ -202,10 +206,11 @@ describe("input band", () => {
     expect(rows.findIndex(row => row.includes("/test"))).toBeGreaterThan(bottom);
   });
 
-  it("keeps the band at the same screen rows in a mounted fullscreen TUI", async () => {
+  it.each([18, 8])("renders the band in a %i-row fullscreen TUI", async (height) => {
+    let input: (data: string) => void = () => {};
     const terminal: Terminal = {
-      columns: 40, rows: 18, kittyProtocolActive: false,
-      start() {}, stop() {}, write() {}, hideCursor() {}, showCursor() {}, moveBy() {}, clearLine() {},
+      columns: 40, rows: height, kittyProtocolActive: false,
+      start(onInput) { input = onInput; }, stop() {}, write() {}, hideCursor() {}, showCursor() {}, moveBy() {}, clearLine() {},
       clearFromCursor() {}, clearScreen() {}, setTitle() {}, setProgress() {}, setProgramStatus() {}, drainInput: async () => {},
     };
     const screen = new TuiAltScreen(terminal, false);
@@ -227,14 +232,30 @@ describe("input band", () => {
       screen.setFocus(e); e.setText("/te");
       screen.renderNow();
       const closed = plain(screen.getScreenLines());
-      await showMenu(e);
+      await showMenu(e, true);
       screen.renderNow();
       const open = plain(screen.getScreenLines());
       const positions = (rows: string[]) => rows.flatMap((row, i) => /^[▖▌▘]/u.test(row) ? [i] : []);
       expect(positions(closed)).toHaveLength(3);
-      expect(positions(open)).toEqual(positions(closed));
-      expect(open.findIndex(row => row.includes("/test"))).toBeLessThan(positions(open)[0]);
       expect(open.findIndex(row => row.includes("footer"))).toBe(closed.findIndex(row => row.includes("footer")));
+      if (height === 18) {
+        expect(positions(open)).toEqual(positions(closed));
+        expect(open.findIndex(row => row.includes("/test"))).toBeLessThan(positions(open)[0]);
+      } else {
+        // Pi clips around the cursor when the full dock does not fit.
+        const cursorRow = open.findIndex(row => row.startsWith("▌ /te"));
+        expect(cursorRow).toBeGreaterThanOrEqual(0);
+        expect(e.render(40).find(row => row.includes(CURSOR_MARKER))).toContain("/te");
+        input(`\x1b[<0;4;${cursorRow + 1}M`);
+        input(`\x1b[<0;4;${cursorRow + 1}m`);
+        expect(e.getCursor()).toEqual({ line: 0, col: 1 });
+        screen.renderNow();
+        const optionRow = plain(screen.getScreenLines()).findIndex(row => row.includes("/text"));
+        expect(optionRow).toBeGreaterThanOrEqual(0);
+        input(`\x1b[<0;5;${optionRow + 1}M`);
+        input(`\x1b[<0;5;${optionRow + 1}m`);
+        expect(e.getText()).toBe("/text");
+      }
     } finally { screen.stop({ preserveScreen: true }); }
   });
 

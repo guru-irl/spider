@@ -460,7 +460,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
     const { localMachineName = localMachineLabel(), ...pickerProps } = picker.props;
     const config = { ...pickerProps, localMachineName, version: 1, fonts, machines: request.config.machines, ...(paneEnabled ? { paneServiceConfigured: true } : {}), retention: { completedRows: request.config.limits.completedRows, completedHours: request.config.limits.completedHours } };
     files.push({ path: configPath, mode: 0o600, bytes: Buffer.from(JSON.stringify(config, null, 2) + '\n') });
-    files.push(...await planPaneModFiles({ assetsRoot: assets, appHome: request.config.app.home, nodePath: picker.props.nodePath, cliPath: picker.props.cliPath, fonts, modIds }));
+    files.push(...await planPaneModFiles({ assetsRoot: assets, appHome: request.config.app.home, nodePath: picker.props.nodePath, cliPath: picker.props.cliPath, roamCliPath: join(packageRoot, 'dist/roam/cli.mjs'), fonts, modIds }));
     const available = new Set([...files.map(file => resolve(file.path)), ...['feed.js', 'look.js', 'open-failure.js', 'presentations.js', ...(paneEnabled ? ['pane-service-state.js'] : [])].map(name => resolve(picker.directory, 'shared', name))]);
     for (const reference of references) {
       const target = resolve(dirname(reference.path), reference.specifier), root = resolve(reference.root);
@@ -759,7 +759,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
       const pickerMods = ['spider-machine-picker', 'spider-machine-picker-right', 'spider-machine-picker-down'];
       const helperCopies = {
         'pane/actions.js': ['spider-pane/actions.js', 'spider-menu/actions.js'],
-        'pane/machine.js': ['spider-pane/machine.js', 'spider-menu/machine.js'],
+        'pane/machine.js': ['spider-pane/machine.js', 'spider-menu/machine.js', 'spider-agent-machine-menu/machine.js'],
         'machines/actions.js': [...['spider-pane', 'spider-tabs', 'spider-menu', 'spider-new-menu'].map(name => `${name}/machines/actions.js`), ...pickerMods.map(name => `${name}/actions.js`)],
         'machines/picker.js': pickerMods.map(name => `${name}/picker.js`),
       } as const;

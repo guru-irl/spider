@@ -21,7 +21,7 @@ const byId = (root: any, id: string) => flat(root).find(node => node.styles?.id?
 const source = (path: string) => readFileSync(`${assetsRoot}/${path}`, 'utf8').replace(/^import .*;\s*$/gm, '').replace(/export (default )?/g, '');
 
 function adapterModule() {
-  return new Function(`${source('agent-machine/roam-actions.js')}; return { createAgentRoamActions };`)();
+  return new Function(`${source('agent-machine/roam-actions.js')}; return { createAgentRoamActions, AGENT_ROAM_ACTION_TIMEOUT_MS };`)();
 }
 function fixture(options: { projected?: ReturnType<typeof home>; enabled?: boolean; response?: Promise<ReturnType<typeof result>>; checking?: boolean } = {}) {
   const ui = createUiModules();

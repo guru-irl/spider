@@ -96,7 +96,7 @@ test.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s opens session controls fo
   expect(openOverlay).toHaveBeenCalledWith(expect.objectContaining({ mod: 'spider-agent-machine-menu', kind: 'popup', props: { pane: 'pane-1', terminal: 'proxy-1', sessionId: 'session-1', labels: proxyLabels } }));
 });
 
-test('a plain shell proxy keeps its machine label and routes its split through the existing picker', () => {
+test('a plain shell proxy keeps its passive machine label', () => {
   const openOverlay = vi.fn();
   const row = { ...presentation, role: 'shell', target: { ...target, kind: 'terminal', sessionId: null } };
   const root = render('0.1.18', { presentations: [row], openOverlay, hover: true });

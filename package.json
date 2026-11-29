@@ -57,6 +57,8 @@
     "packages/herdr/assets/shared/presentations.js",
     "packages/herdr/assets/machines/picker.js",
     "packages/herdr/assets/machines/actions.js",
+    "packages/herdr/assets/agent-machine/main.js",
+    "packages/herdr/assets/agent-machine/roam-actions.js",
     "packages/herdr/assets/picker/model.js",
     "packages/herdr/assets/picker/main.js",
     "packages/herdr/assets/picker/mod.json",

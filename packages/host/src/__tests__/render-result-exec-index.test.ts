@@ -67,9 +67,10 @@ describe("render-result exec/index wiring (Phase 8)", () => {
       expect(rows.every((row) => visibleWidth(row) <= 80), name).toBe(true);
       expect(rows.some((row) => visible(row).endsWith("…")), name).toBe(true);
     }
+    expect(visible(run[1])).toBe("   ↳ " + "x".repeat(75));
     expect(run.filter((row) => visible(row).endsWith("…"))).toHaveLength(2);
     expect(run.filter((row) => visible(row).endsWith("…")).map((row) => visible(row))).toEqual([
-      "   → " + "x".repeat(74) + "…",
+      "     " + "x".repeat(74) + "…",
       "   ↑ " + "x".repeat(74) + "…",
     ]);
     expect(fallback.map(visible)).toEqual([" " + "x".repeat(78) + "…"]);

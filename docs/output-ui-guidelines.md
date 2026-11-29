@@ -49,7 +49,9 @@ host selection method is not recognized, leave Pi's selection unchanged.
 2. A title is `<logo> <bold command>[ · details]`. Do not add `spider` to the
    title. Italics identify agent roles only, including roles in rows and overlays.
 3. Align status markers under the logo. Align detail rows under the title text,
-   including the Nerd Font pad cell. Do not draw a gutter glyph.
+   including the Nerd Font pad cell. Run cards are an exception: align all run
+   body rows, including status markers, under the title text. Align the running
+   exec status there too. Do not draw a gutter glyph.
 4. Start the body on the next line after a bare title. If the call has detail
    rows, put one blank line between those rows and the result. Separate
    multi-item blocks such as parallel runs with one blank line.
@@ -66,7 +68,10 @@ host selection method is not recognized, leave Pi's selection unchanged.
    `accent`.
 8. Use `sectionRule` only when the body has more than one group.
 
-Fit every line to the available display width. Respect Ctrl+O expansion without
+Fit every line to the available display width. A collapsed run shows up to two
+wrapped instruction lines, with an ellipsis when text remains. Expanded runs
+show all instructions. Do not add Ctrl+O hints to run or search cards; retain
+counts for hidden output lines. Respect Ctrl+O expansion without
 repeating call details in the result. In fullscreen, click an incoming intercom,
 run completion, or slash command card to toggle that card. Ctrl+O resets the
 card to Pi's global expansion state. Escalations always show the full summary
@@ -159,6 +164,7 @@ stay the same.
 | prompt | ❯ U+276F | ❯ U+276F |
 | pending | >< | 󰔟 U+F051F |
 | task | → U+2192 | 󰘍 U+F060D |
+| runTask | ↳ U+21B3 | ↳ U+21B3 |
 | result | ↑ U+2191 | 󰁜 U+F005C |
 | message | → U+2192 | 󰇰 U+F01F0 |
 | reply | ← U+2190 | 󰼠 U+F0F20 |

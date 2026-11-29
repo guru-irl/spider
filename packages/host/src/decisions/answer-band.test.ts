@@ -50,8 +50,8 @@ it("uses the scale caret and renders title, choice and note without a chat promp
     expect(titleX).toBe(5);
     expect(noteX).toBe(titleX);
     expect(nerdRows.every(row => visibleWidth(row) <= width)).toBe(true);
-    expect(plain(nerdRows)).toContain(`▗${"▄".repeat(width - 1)}`);
-    expect(plain(nerdRows)).toContain(`▝${"▀".repeat(width - 1)}`);
+    expect(plain(nerdRows)).toContain(`▖${"▄".repeat(width - 1)}`);
+    expect(plain(nerdRows)).toContain(`▘${"▀".repeat(width - 1)}`);
   }
   f.icons("text");
   expect(plain(f.message().render(80))).toContain("⚖ Cache strategy: Write-through");
@@ -59,7 +59,7 @@ it("uses the scale caret and renders title, choice and note without a chat promp
   const unboxed = plain(f.message().render(80));
   expect(unboxed).toContain("⚖ Cache strategy: Write-through");
   expect(unboxed).toContain("Note: Keep counts fresh.");
-  expect(unboxed).not.toMatch(/[▗▐▝❯]/u);
+  expect(unboxed).not.toMatch(/[▖▌▘❯]/u);
 });
 
 it("wraps long custom answers and notes with the same continuation indent", () => {
@@ -70,9 +70,9 @@ it("wraps long custom answers and notes with the same continuation indent", () =
   for (const width of [80, 120]) {
     const rows = long.render(width);
     expect(rows.every(row => visibleWidth(row) <= width)).toBe(true);
-    const body = rows.map(stripTerminalSequences).filter(row => row.startsWith("▐"));
+    const body = rows.map(stripTerminalSequences).filter(row => row.startsWith("▌"));
     expect(body[0] ?? "").toMatch(/Cache strategy: First line\./);
-    expect(body.slice(1).every(row => row.search(/[^▐ ]/u) === 5)).toBe(true);
+    expect(body.slice(1).every(row => row.search(/[^▌ ]/u) === 5)).toBe(true);
     const joined = body.map(row => row.slice(1).trim()).join(" ");
     expect(joined).toContain("Last word.");
     expect(joined).toContain("Last note.");
@@ -82,8 +82,8 @@ it("wraps long custom answers and notes with the same continuation indent", () =
 
 it("reserves a blank cell at the right edge when wrapping beside the caret", () => {
   const rows = fixture().message({ title: "Plan", answer: { kind: "custom", text: "1234567890123 ok" } }).render(24);
-  const body = rows.map(stripTerminalSequences).filter(row => row.startsWith("▐"));
-  expect(body.map(row => row.trimEnd())).toEqual(["▐ \uF24E  Plan:", "▐    1234567890123 ok"]);
+  const body = rows.map(stripTerminalSequences).filter(row => row.startsWith("▌"));
+  expect(body.map(row => row.trimEnd())).toEqual(["▌ \uF24E  Plan:", "▌    1234567890123 ok"]);
 });
 
 it("keeps Pi's native message when legacy answer details cannot be read", () => {
@@ -109,7 +109,7 @@ it.each(["nerd", "text"] as const)("aligns the decision icon with the sent caret
     const answerRow = decision.find(row => row.includes("Cache strategy:"))!;
     expect(textColumn(answerRow, style === "nerd" ? "\uF24E" : "⚖")).toBe(sentX);
     expect(message.render(80)).toEqual(before);
-    expect(plain(before)).toContain(`▐ ❯ Keep the release flag off.${" ".repeat(50)}`);
+    expect(plain(before)).toContain(`▌ ❯ Keep the release flag off.${" ".repeat(50)}`);
     expect(before[0]).toContain("\x1b]133;A\x07");
     expect(before.at(-1)).toContain("\x1b]133;B\x07\x1b]133;C\x07");
   } finally { dispose(); }
@@ -156,15 +156,15 @@ it("uses the same session-start project config for decision and chat bands", asy
     const rows = () => plain(renderMessage(renderer).render(80));
     const chat = () => plain(new UserMessageComponent("Keep the release flag off.").render(80));
     expect(rows()).toContain("\u{F24E}  Cache strategy: Write-through");
-    expect(rows()).not.toContain("▐");
-    expect(chat()).not.toContain("▐");
+    expect(rows()).not.toContain("▌");
+    expect(chat()).not.toContain("▌");
     config(true);
-    expect(chat()).not.toContain("▐");
-    expect(rows()).not.toContain("▐");
+    expect(chat()).not.toContain("▌");
+    expect(rows()).not.toContain("▌");
     await emit("session_shutdown", "resume");
     await emit("session_start", "resume");
-    expect(rows()).toContain("▐");
-    expect(chat()).toContain("▐");
+    expect(rows()).toContain("▌");
+    expect(chat()).toContain("▌");
   } finally {
     try { if (mounted) await emit("session_shutdown", "quit"); }
     finally { rmSync(cwd, { force: true, recursive: true }); }

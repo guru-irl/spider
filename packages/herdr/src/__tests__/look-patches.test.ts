@@ -263,7 +263,7 @@ it.each(['0.1.12', '0.1.13', '0.1.16', '0.1.18'])('renders idle and working moon
   expect(isolated['main.js'].replace(marker, idlePatch!.anchor)).toBe(stock);
 });
 
-it.each(['0.1.13', '0.1.16', '0.1.18'])('renders unreachable as an accessible idle moon on %s', async version => {
+it.each(['0.1.12', '0.1.13', '0.1.16', '0.1.18'])('renders unreachable as an accessible idle moon on %s', async version => {
   const stock = await readFile(resolve(`packages/herdr/src/__tests__/fixtures/herdr-${version}/mods/agents/main.js`), 'utf8');
   const recipe = selectLookPatches(shippedPatches as LookPatchSet, version);
   const patched = applyModPatches({ 'main.js': stock }, recipe.mods.agents);
@@ -273,6 +273,10 @@ it.each(['0.1.13', '0.1.16', '0.1.18'])('renders unreachable as an accessible id
   const unreachable = uiData.get(view.status(theme, { status: 'unreachable' }, false))!;
   expect(unreachable).toMatchObject({ children: ['\uE3E3'], family: idle.family, size: idle.size, mx: idle.mx, text_size: idle.text_size, line_height: idle.line_height, text_color: idle.text_color, tooltip: 'Unreachable', accessibility_label: 'Unreachable' });
   expect(unreachable.frames).toBeUndefined();
+  const patch = recipe.mods.agents.find(p => p.id === (version === '0.1.12' ? 'moon-unreachable' : 'a-agents-unreachable-icon'))!;
+  const isolated = applyModPatches({ 'main.js': patch.anchor }, [patch]);
+  expect(applyModPatches(isolated, [patch])).toEqual(isolated);
+  expect(isolated['main.js'].replace(`/* spider-look:${patch.id} */${patch.replacement}`, patch.anchor)).toBe(patch.anchor);
 });
 
 it('keeps idle pane and tab headers blank while working headers animate', async () => {

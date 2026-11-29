@@ -1,5 +1,5 @@
 import type { SpiderArgs } from "../dispatch";
-import { DECISION_FIELD_NAMES, DecisionInputError, decisionText, validateDecisionFields, type DecisionStore } from "./store";
+import { DECISION_FIELD_NAMES, DecisionDatabaseError, DecisionInputError, decisionText, validateDecisionFields, type DecisionStore } from "./store";
 import type { AnsweredDecision, Decision, DecisionAnswer, DecisionId, DecisionPatch, OpenDecision, StatusReport, StoredStatus, WithdrawnDecision } from "./types";
 
 export type DecisionChange =
@@ -18,6 +18,10 @@ export type DecisionToolResult = DecisionRefusal | { text: string; details: Deci
 
 export const DECISION_NO_UI = "Nobody can answer a decision here. Ask in your final reply instead.";
 export const DECISION_DB_UNAVAILABLE = "Session database unavailable. Run /doctor.";
+export function isDecisionDatabaseError(error: unknown): boolean {
+  return error instanceof DecisionDatabaseError || (error instanceof Error &&
+    (error.name === "SqliteError" || /^SQLITE_BUSY after \d+ retries:/.test(error.message)));
+}
 const ASK_FIELDS = { post: DECISION_FIELD_NAMES, update: ["id", ...DECISION_FIELD_NAMES], withdraw: ["id", "reason"], list: [] } as const;
 const STATUS_FIELDS = { set: ["headline", "done", "now", "next", "risks"], view: [] } as const;
 
@@ -133,6 +137,7 @@ export function executeDecisionAction(args: SpiderArgs, access: DecisionAccess):
     }
   } catch (error) {
     if (error instanceof DecisionInputError) return { error: error.message, field: error.field };
-    return { error: DECISION_DB_UNAVAILABLE };
+    if (isDecisionDatabaseError(error)) return { error: DECISION_DB_UNAVAILABLE };
+    throw error;
   }
 }

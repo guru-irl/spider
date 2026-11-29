@@ -9,6 +9,7 @@ import { stripVTControlCharacters } from "node:util";
 import spiderExtension from "../extension";
 import { createHostSessionFixture, hostUnitPorts } from "../__tests__/fixtures/pi-events";
 import { accentFixtureTheme } from "../__tests__/fixtures/accent-theme";
+import { executeDecisionAction } from "./actions";
 import { openDecisionStore } from "./store";
 
 const options = [
@@ -212,6 +213,37 @@ describe("registered decision actions", () => {
     expect(store.list()[2]).toMatchObject({ title: "😀".repeat(60), revision: 2 });
     expect(store.list()[2].recommended).toBeUndefined();
     expect((await h.run({ ...status, risks: [] })).isError).toBe(false);
+  });
+
+  it("does not give database advice for an unexpected action error", async () => {
+    const h = mounted("print", false);
+    expect((await h.run(status)).details).toMatchObject({ version: 1 });
+    const db = openDbAt(projectDbPath(), "worktree");
+    try {
+      db.prepare("UPDATE status_reports SET report_json = ?").run(JSON.stringify({ headline: "Cache planning", done: { length: 1 } }));
+    } finally { db.close(); }
+    await expect(h.run(view)).rejects.toThrow(/items\.map is not a function/);
+  });
+
+  it("keeps a native project resolution error distinct from a database-open failure", async () => {
+    const h = mounted("print", false);
+    const ctx = { ...h.ctx, sessionManager: { ...h.ctx.sessionManager, getCwd: () => join(cwd, "missing-project") } };
+    await expect(h.run(view, ctx)).rejects.toThrow(/ENOENT|no such file or directory/i);
+  });
+
+  it("points to /doctor when the project database cannot be opened", async () => {
+    const h = mounted("print", false);
+    mkdirSync(projectDbPath());
+    expect(text(await h.run(view))).toContain("Session database unavailable. Run /doctor.");
+  });
+
+  it("points to /doctor for a SQLite read error on an open connection", () => {
+    const db = openDbAt(projectDbPath(), "worktree");
+    try {
+      db.exec("DROP TABLE status_reports");
+      const access = { store: openDecisionStore(db, "sqlite-error"), canPost: false, onChange: () => {} };
+      expect(executeDecisionAction({ action: "status", op: "view" }, access)).toEqual({ error: "Session database unavailable. Run /doctor." });
+    } finally { db.close(); }
   });
 
   it("uses native scope even after a binding, and maps storage failures to /doctor", async () => {

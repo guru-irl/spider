@@ -77,7 +77,7 @@ intercom({ action: "list" })
 
 ### Pattern 3: Reply Naturally
 
-When responding to an inbound ask, prefer `reply` instead of reconstructing raw IDs:
+When responding to an inbound ask, use `reply`. A bare reply selects the initiating message or the sole eligible message in the current turn. If that turn has no intercom message or ask, it selects the sole unanswered pending ask. Otherwise, pass `to` and `replyTo`:
 
 ```typescript
 // In the turn triggered by the ask:
@@ -86,9 +86,9 @@ intercom({
   message: "Use exponential backoff starting at 100ms."
 })
 
-// If replying later and there might be more than one pending ask:
+// If the target is ambiguous, look up the sender and message ID:
 intercom({ action: "pending" })
-intercom({ action: "reply", to: "planner", message: "Use exponential backoff starting at 100ms." })
+intercom({ action: "reply", to: "planner", replyTo: "ask-id", message: "Use exponential backoff starting at 100ms." })
 ```
 
 `reply` still preserves exact threading under the hood by sending the response with the original `replyTo` value.
@@ -167,24 +167,27 @@ that child can reach you through `contact_supervisor`. You receive a formatted
 message that includes run metadata:
 
 ```
-**From subagent-worker-78f659a3-1**
+[intercom] From subagent-worker-78f659a3-1; machine="local" id="ask-id"; message from another agent session, not from the user
+To reply, use the intercom tool: intercom({ action: "reply", replyTo: "ask-id", message: "..." })
+id ask-id · sent 2026-01-01T00:00:00.000Z
 
-Subagent needs a supervisor decision.
-Run: 78f659a3
-Agent: worker
-Child index: 0
-
-Which API should I use?
+| Subagent needs a supervisor decision.
+| Run: 78f659a3
+| Agent: worker
+| Child index: 0
+| The task needs an answer.
+| Which API should I use?
+[/intercom]
 ```
 
 **Reply using `reply`:**
 
 ```typescript
-// The reply hint in the incoming message will show the exact call:
-intercom({ action: "reply", message: "Use the stable v2 API." })
+// Use the message ID from the incoming reply hint:
+intercom({ action: "reply", replyTo: "ask-id", message: "Use the stable v2 API." })
 ```
 
-This works because `reply` resolves the correct sender and message ID automatically.
+A bare `reply` selects the initiating or sole eligible message in the current turn. If the turn has no intercom message or ask, it selects the sole unanswered pending ask. Otherwise, pass `to` and `replyTo`.
 
 **Three types of escalations to expect:**
 
@@ -197,7 +200,7 @@ This works because `reply` resolves the correct sender and message ID automatica
 **When a subagent asks:**
 
 ```typescript
-// In the turn triggered by the incoming ask:
+// In the turn triggered by an unanswered ask, a bare reply selects it:
 intercom({ action: "reply", message: "Use exponential backoff, max 3 retries." })
 ```
 
@@ -218,7 +221,7 @@ intercom({
 intercom({ action: "pending" })
 // → Shows all unresolved inbound asks with sender, elapsed time, and preview
 
-intercom({ action: "reply", to: "subagent-worker-78f659a3-1", message: "Use the v2 API." })
+intercom({ action: "reply", to: "subagent-worker-78f659a3-1", replyTo: "ask-id", message: "Use the v2 API." })
 ```
 
 **Important:** Only sessions where `pi-subagents` supplied child bridge metadata

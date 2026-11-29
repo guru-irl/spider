@@ -4,16 +4,127 @@
  * Modified for spider. See ../LICENSE for the license terms.
  */
 
-import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync, existsSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { createHash, randomBytes } from "node:crypto";
+import {
+  closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync,
+} from "node:fs";
+import type { Stats } from "node:fs";
+import { join, resolve } from "node:path";
 import { paths } from "@spider/db-core";
+import { privateBatchDirectory } from "@spider/db-core/roam/codec";
 
 export function composeFetchCacheKey(source: string | undefined, url: string): string {
   return source === undefined ? url : `${source}::${url}`;
 }
 
 const DEFAULT_TTL_MS = 24 * 60 * 60 * 1000;
+
+function noFollowFlag(): number {
+  return process.platform === "win32" ? 0 : (constants.O_NOFOLLOW ?? 0);
+}
+
+function unsafeDirectory(path: string, cause?: unknown): Error {
+  return new Error(`Unsafe fetch cache directory: ${path}`, { cause });
+}
+
+function assertDirectory(path: string, info: Stats): void {
+  const uid = process.getuid?.();
+  if (!info.isDirectory() || info.isSymbolicLink() ||
+      (process.platform !== "win32" && ((uid !== undefined && info.uid !== uid) || (info.mode & 0o022) !== 0))) {
+    throw unsafeDirectory(path);
+  }
+}
+
+function privateCacheDirectory(path: string): void {
+  if (process.platform === "win32") {
+    try {
+      try { mkdirSync(path, { mode: 0o700 }); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+      assertDirectory(path, lstatSync(path));
+    } catch (cause) { throw unsafeDirectory(path, cause); }
+    return;
+  }
+  try {
+    privateBatchDirectory(path);
+    return;
+  } catch (error) {
+    // Existing directories may be non-writable by others without being 0700.
+    let info: Stats;
+    try { info = lstatSync(path); } catch { throw unsafeDirectory(path, error); }
+    assertDirectory(path, info);
+    let fd: number | undefined;
+    try {
+      fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | noFollowFlag());
+      assertDirectory(path, fstatSync(fd));
+      fchmodSync(fd, 0o700);
+    } catch (cause) { throw unsafeDirectory(path, cause); }
+    finally { if (fd !== undefined) closeSync(fd); }
+    try { privateBatchDirectory(path); } catch (cause) { throw unsafeDirectory(path, cause); }
+  }
+}
+
+function prepareCacheDirectories(cacheRoot: string, cacheDir: string): void {
+  try { mkdirSync(paths.globalRoot, { recursive: true, mode: 0o700 }); }
+  catch (cause) { throw unsafeDirectory(paths.globalRoot, cause); }
+  try { assertDirectory(paths.globalRoot, lstatSync(paths.globalRoot)); }
+  catch (cause) { throw unsafeDirectory(paths.globalRoot, cause); }
+  privateCacheDirectory(cacheRoot);
+  privateCacheDirectory(cacheDir);
+}
+
+function readCache(path: string, ttl: number, force: boolean): string | undefined {
+  if (process.platform === "win32") {
+    try {
+      const info = lstatSync(path);
+      if (!info.isFile() || info.isSymbolicLink()) throw new Error(`Unsafe fetch cache file: ${path}`);
+    } catch (cause) {
+      if ((cause as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw new Error(`Unsafe fetch cache file: ${path}`, { cause });
+    }
+  }
+  let fd: number;
+  try { fd = openSync(path, constants.O_RDONLY | noFollowFlag() | (constants.O_NONBLOCK ?? 0)); }
+  catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw new Error(`Unsafe fetch cache file: ${path}`, { cause });
+  }
+  try {
+    const info = fstatSync(fd);
+    const uid = process.getuid?.();
+    if (!info.isFile() || (process.platform !== "win32" && uid !== undefined && info.uid !== uid)) {
+      throw new Error(`Unsafe fetch cache file: ${path}`);
+    }
+    if (!force && Date.now() - info.mtimeMs < ttl) return readFileSync(fd, "utf-8");
+    return undefined;
+  } finally { closeSync(fd); }
+}
+
+function writeCache(path: string, cacheDir: string, markdown: string): void {
+  const temporary = join(cacheDir, `.${randomBytes(16).toString("hex")}.tmp`);
+  let fd: number | undefined;
+  let created = false;
+  try {
+    fd = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | noFollowFlag(), 0o600);
+    created = true;
+    const info = fstatSync(fd);
+    const uid = process.getuid?.();
+    if (!info.isFile() || (process.platform !== "win32" && uid !== undefined && info.uid !== uid)) {
+      throw new Error(`Unsafe fetch cache file: ${temporary}`);
+    }
+    if (process.platform !== "win32") fchmodSync(fd, 0o600);
+    writeFileSync(fd, markdown, "utf-8");
+    closeSync(fd);
+    fd = undefined;
+    readCache(path, 0, true);
+    renameSync(temporary, path);
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+    if (created) {
+      try { unlinkSync(temporary); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    }
+  }
+}
 
 export interface FetchResult {
   markdown: string;
@@ -26,16 +137,16 @@ export async function fetchAndConvert(
   source?: string,
   opts?: { cwd?: string; ttl?: number; force?: boolean },
 ): Promise<FetchResult> {
-  const cacheDir = join(paths.scratch("project", opts?.cwd ?? process.cwd()), "fetch-cache");
-  mkdirSync(cacheDir, { recursive: true });
+  const project = resolve(paths.projectRoot(opts?.cwd ?? process.cwd()));
+  const cacheRoot = join(paths.globalRoot, "fetch-cache");
+  const cacheDir = join(cacheRoot, createHash("sha256").update(project).digest("hex"));
+  prepareCacheDirectories(cacheRoot, cacheDir);
   const key = composeFetchCacheKey(source, url);
   const cachePath = join(cacheDir, createHash("sha256").update(key).digest("hex") + ".md");
   const ttl = opts?.ttl ?? DEFAULT_TTL_MS;
   const eff = source ?? url;
-
-  if (!opts?.force && existsSync(cachePath) && Date.now() - statSync(cachePath).mtimeMs < ttl) {
-    return { markdown: readFileSync(cachePath, "utf-8"), source: eff, cached: true };
-  }
+  const cached = readCache(cachePath, ttl, opts?.force ?? false);
+  if (cached !== undefined) return { markdown: cached, source: eff, cached: true };
 
   const res = await fetch(url);
   const ct = res.headers.get("content-type") ?? "";
@@ -51,6 +162,7 @@ export async function fetchAndConvert(
     markdown = body;
   }
 
-  writeFileSync(cachePath, markdown, "utf-8");
+  prepareCacheDirectories(cacheRoot, cacheDir);
+  writeCache(cachePath, cacheDir, markdown);
   return { markdown, source: eff, cached: false };
 }

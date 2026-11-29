@@ -368,7 +368,7 @@ function seedConsoles(test: ReturnType<typeof fixture>) {
 const consoleKey = (owner: string, parent: string | null = null) => `console-group:${JSON.stringify([owner, parent])}`;
 const consoleId = (owner: string, parent: string | null = null) => `console-group:${encodeURIComponent(consoleKey(owner, parent))}`;
 
-it('renders square agent and child fills, without squaring status dots', () => {
+it('renders square agent and child fills, and keeps the idle moon', () => {
   const test = fixture('0.1.18');
   seedConsoles(test);
   test.nativeAgents.find(agent => agent.address === 'local')!.focused = true;
@@ -382,7 +382,7 @@ it('renders square agent and child fills, without squaring status dots', () => {
   expect(child.events.hover).toBeTypeOf('function');
   expect.soft(call(row, 'rounded')).toBeUndefined();
   expect.soft(call(child, 'rounded')).toBeUndefined();
-  expect(row.children.flatMap(all).some(node => call(node, 'size')?.[0] === 7 && call(node, 'rounded'))).toBe(true);
+  expect(row.children.flatMap(all).some(node => node.children.includes('\uE3E3'))).toBe(true);
 });
 
 it('0.1.13: defers machine observation until the first tick while remote focus works', async () => {

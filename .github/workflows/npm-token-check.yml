@@ -1,0 +1,36 @@
+name: npm token check
+
+# Checks that the NPM_TOKEN secret still signs in to npm, so an expired
+# or revoked token shows up the day before a release cadence slot instead
+# of inside Publish to npm. It runs no repository code and never publishes.
+on:
+  schedule:
+    - cron: '0 16 * * 1,4'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  check:
+    name: npm token check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26.4.0'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Check the token signs in
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "::error::The NPM_TOKEN secret is not set. Add it before the next npm publish."
+            exit 1
+          fi
+          if ! npm whoami --registry=https://registry.npmjs.org >/dev/null 2>&1; then
+            echo "::error::NPM_TOKEN no longer signs in to npm. Create a new token with publish access to @guru-irl/spider and update the secret before the next npm publish."
+            exit 1
+          fi
+          echo "NPM_TOKEN signs in to npm."

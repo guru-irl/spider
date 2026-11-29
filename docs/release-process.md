@@ -55,6 +55,8 @@ On macOS, use `shasum -a 256 -c SHA256SUMS` instead.
 3. Configure the `NPM_TOKEN` secret and publishing permission for `@guru-irl/spider`.
 4. Dispatch **Publish to npm** with the released tag, then approve the deployment.
 
+[npm token check](../.github/workflows/npm-token-check.yml) signs in to npm with `NPM_TOKEN` every Monday and Thursday at 16:00 UTC, the day before each cadence slot. It fails when the token is missing, expired or revoked, so you can replace it before a publish. Dispatch it by hand after you replace the token. It runs no repository code and never publishes.
+
 The workflow builds the root package and tests the exact tarball against a loopback registry. It verifies the tarball's checksum before publishing and refuses to publish without a release shrinkwrap. Older tags such as `v0.1.0` lack the shrinkwrap script, so the workflow stops rather than publishing an unchecked package. It also refuses a version that is already on npm.
 
 The protected job publishes once under the `next` dist-tag. It waits up to two minutes for the public registry's install metadata for that version to report `_hasShrinkwrap: true`. Only then does the job move `latest`. If the check fails, the workflow reports an error and does not change `latest` itself. Inspect the npm dist-tags and deprecate the version if npm did not set the flag. Keep the GitHub tarball instructions and their CUDA workaround available. Fix the issue and release a new version instead of retrying the npm publish.

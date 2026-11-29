@@ -47,7 +47,11 @@ function loadView(source: string, supplied: Record<string, unknown>): any {
   const name = /class (\w+) extends View/.exec(code)![1];
   return new Function('ports', `const { ${Object.keys(ports).join(', ')} } = ports; ${code}; return ${name};`)(ports);
 }
-const palette = { chrome: '#101012', foreground: '#ececed', muted: '#b4b4b5', dim: '#969697', hover: '#262628', selected: '#29292a', raised: '#303031', input: '#242426', ansi1: '#ff5555', blocked: '#ffcb6b', working: '#ececed', idle: '#969697', done: '#969697' };
+const palette = { background: '#161618', chrome: '#101012', foreground: '#ececed', muted: '#b4b4b5', dim: '#969697', hover: '#262628', selected: '#29292a', raised: '#303031', input: '#242426', ansi1: '#ff5555', blocked: '#ffcb6b', working: '#ececed', idle: '#969697', done: '#969697' };
+const brandThemes = [
+  { name: 'dark', colors: palette, mark: 'mods/spider-chrome/spider-mark.svg' },
+  { name: 'light', colors: { ...palette, background: '#e8ede8', chrome: '#eeedef', foreground: '#262628' }, mark: 'mods/spider-chrome/spider-mark-light.svg' },
+];
 const neutral = (hex: string) => { const [r, g, b] = [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16)); return Math.max(r, g, b) - Math.min(r, g, b) <= 8; };
 
 describe('Herdr UI theme accents', () => {
@@ -62,7 +66,7 @@ describe('Herdr UI theme accents', () => {
 describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar look on the current built-ins (requires SPIDER_HERDR_MOD_FIXTURE; no app window)', () => {
   const props = { modId: 'spider-agents', labelContract: HerdrLabelContract, labelFont: 'Glass Label' };
 
-  async function railFixture() {
+  async function railFixture(colors = palette) {
     const clones = await applyLookPatches(await currentClones(), shippedPatches as LookPatchSet);
     const spaces = [
       { id: 'a', name: 'space-00', tabs: [] },
@@ -84,7 +88,7 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar look on the curr
       }
     };
     const ports = { spaces: () => spaces, machines: () => [{ name: 'alpha.invalid', layout: 'ready' }], panes: () => [],
-      theme: () => palette, props: () => props, shared: (key: string) => sharedValues.get(key) ?? null,
+      theme: () => colors, props: () => props, shared: (key: string) => sharedValues.get(key) ?? null,
       setShared: (key: string, value: unknown) => sharedValues.set(key, value), layout: () => sidebar,
       window: () => ({ platform: 'macos' }), run, localStorage: { getItem: (key: string) => stored.get(key) ?? null, setItem: (key: string, value: string) => stored.set(key, value), removeItem: (key: string) => stored.delete(key) },
       agents: () => [{ address: 't1', pane: 'p1', space: 'a', space_name: 'space-00', status: 'working', seq: 1 }],
@@ -165,23 +169,23 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar look on the curr
     expect(nodes.filter(node => node.id?.startsWith('space-') && node.click)).toHaveLength(33);
   });
 
-  it('keeps the web mark in the same place folded and expanded', async () => {
-    const { spaceView } = await railFixture();
+  it.each(brandThemes)('keeps the $name theme tile in the same place folded and expanded', async ({ colors, mark: tile }) => {
+    const { spaceView } = await railFixture(colors);
     const rail = data.get(spaceView.render())!;
     const clones = await applyLookPatches(await currentClones(), shippedPatches as LookPatchSet);
     const Chrome = loadView(clones['workspace-chrome'].files['main.js'], {
-      theme: () => palette, props: () => ({}), layout: () => ({ id: 'sidebar', size: { px: 268 } }),
+      theme: () => colors, props: () => ({}), layout: () => ({ id: 'sidebar', size: { px: 268 } }),
       updates: () => ({ app: { ready: false } }), run: () => {}, shared: () => null, setShared: () => {},
     });
     const brand = new Chrome().render();
-    const mark = all(brand).find(node => node.image === 'mods/spider-chrome/spider-mark.svg')!;
+    const mark = all(brand).find(node => node.image === tile)!;
     const wordmark = all(brand).find(node => node.svg === 'mods/spider-chrome/spider-wordmark.svg')!;
     expect(mark).toBeDefined();
     expect(call(mark, 'size')).toEqual([20]);
     expect(call(wordmark, 'w')).toEqual([46]);
     expect(call(wordmark, 'h')).toEqual([20]);
     expect(call(mark, 'text_color')).toBeUndefined();
-    expect(call(wordmark, 'text_color')).toEqual([palette.foreground]);
+    expect(call(wordmark, 'text_color')).toEqual([colors.foreground]);
     const brandHeight = 46, railWidth = 44, logo = 20, target = 32;
     // Expanded, the logo is the brand row's first item, vertically centred in the 46 px brand block.
     const expanded = { x: Number(call(data.get(brand)!, 'pl')?.[0]) + logo / 2, y: brandHeight / 2 };
@@ -240,10 +244,10 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar look on the curr
     expect(nodes.some(node => call(node, 'mode')?.[0] === 'always')).toBe(false);
   });
 
-  it('uses the full-colour tile for the folded expand control', async () => {
-    const { spaceView } = await railFixture();
+  it.each(brandThemes)('uses the $name theme tile for the folded expand control', async ({ colors, mark }) => {
+    const { spaceView } = await railFixture(colors);
     const expand = all(spaceView.render()).find(node => call(node, 'tooltip')?.[0] === 'Expand sidebar')!;
-    const logo = expand.children.flatMap(all).find(node => node.image === 'mods/spider-chrome/spider-mark.svg')!;
+    const logo = expand.children.flatMap(all).find(node => node.image === mark)!;
     expect(call(expand, 'size')).toEqual([32]);
     expect(logo).toBeDefined();
     expect(call(logo, 'size')).toEqual([20]);

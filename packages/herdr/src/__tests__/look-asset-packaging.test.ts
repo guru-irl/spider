@@ -4,16 +4,19 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
 
-it('ships the exact README web geometry in the Herdr look', () => {
-  const mark = readFileSync(new URL('../../assets/look/brand/spider-mark.svg', import.meta.url), 'utf8');
+it.each([
+  { file: 'spider-mark.svg', ink: '#303438', tile: '#f4f1e9' },
+  { file: 'spider-mark-light.svg', ink: '#f4f1e9', tile: '#303438' },
+])('ships the exact README web geometry in $file', ({ file, ink, tile }) => {
+  const mark = readFileSync(new URL(`../../assets/look/brand/${file}`, import.meta.url), 'utf8');
   const dark = readFileSync(new URL('../../../../docs/assets/spider-mark-dark.svg', import.meta.url), 'utf8');
   const light = readFileSync(new URL('../../../../docs/assets/spider-mark-light.svg', import.meta.url), 'utf8');
   const web = mark.match(/<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg"[^>]+viewBox="0 0 56 56"[^>]*><path d="[^"]+"\/><\/svg>/)?.[0];
-  expect(web).toContain('stroke="#303438"');
+  expect(web).toContain(`stroke="${ink}"`);
   const geometry = (svg: string) => svg.trim().replace(/\s(?:x|y|width|height)="[^"]*"/g, '').replace(/stroke="#[a-f0-9]+"/, 'stroke="ink"');
   expect(geometry(web!)).toBe(geometry(dark));
   expect(geometry(web!)).toBe(geometry(light));
-  expect(mark).toContain('fill="#f4f1e9"');
+  expect(mark).toContain(`fill="${tile}"`);
 });
 
 it('packs the native, pane-enabled, and 0.1.18 look assets', () => {
@@ -29,6 +32,7 @@ it('packs the native, pane-enabled, and 0.1.18 look assets', () => {
     'packages/herdr/assets/look/native-panel-0.1.16.json',
     'packages/herdr/assets/look/native-picker-0.1.16.json',
     'packages/herdr/assets/look/brand/spider-mark.svg',
+    'packages/herdr/assets/look/brand/spider-mark-light.svg',
     'packages/herdr/assets/look/brand/spider-wordmark.svg',
     'packages/herdr/assets/look/pane-navigation-b.json',
     'packages/herdr/assets/look/pane-panel-b.json',

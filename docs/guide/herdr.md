@@ -437,7 +437,7 @@ To keep the full bar visible, add `"look": { "autoHideTabs": false }` to your He
 
 ## The left sidebar
 
-In the `Spider` layout, the expanded sidebar shows the Spider web and wordmark. When the sidebar is collapsed, click the web to expand it.
+In the `Spider` layout, the expanded sidebar shows the Spider web tile and wordmark. The tile is light in dark themes and dark in light themes. When the sidebar is collapsed, click the tile to expand it.
 
 The left sidebar is Herdr's agents list, extended by setup. It lists each live pi session. Under a session, it lists active subagent runs by display name and the session's consoles. Under a run, it lists that run's consoles. Expand a console to see its live commands. Parked runs remain visible while they are active. A finished command leaves the list, and finished runs stay for `limits.completedHours`, up to `limits.completedRows` rows.
 

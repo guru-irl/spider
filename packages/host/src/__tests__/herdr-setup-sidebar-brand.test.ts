@@ -14,10 +14,10 @@ vi.mock('node:child_process', async importOriginal => {
 });
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); vi.restoreAllMocks(); });
 
-const art = ['spider-mark.svg', 'spider-wordmark.svg'];
+const art = ['spider-mark.svg', 'spider-mark-light.svg', 'spider-wordmark.svg'];
 const chrome = (app: string) => join(app, 'mods/spider-chrome');
 
-test('setup stages both path-only SVGs and records their hashes in the chrome manifest', async () => {
+test('setup stages the path-only brand SVGs and records their hashes in the chrome manifest', async () => {
   const f = await fastRelease('0.1.18');
   const directory = chrome(f.h.directories.app);
   const result = await setupHerdr(f.request, f.parts);
@@ -43,7 +43,7 @@ test('undo restores the stock layout and leaves its Herdr brand untouched', asyn
   expect(JSON.parse(await readFile(join(home, 'shared.json'), 'utf8')).layout).toBe('Spider');
   expect(await readFile(join(chrome(home), 'main.js'), 'utf8')).toContain('mods/spider-chrome/spider-wordmark.svg');
   const rail = join(home, 'mods/spider-spaces/main.js');
-  expect(await readFile(rail, 'utf8')).toContain('mods/spider-chrome/spider-mark.svg');
+  expect(await readFile(rail, 'utf8')).toContain('mods/spider-chrome/spider-mark');
   await rollbackHerdr(f.request, f.parts);
   expect(JSON.parse(await readFile(join(home, 'shared.json'), 'utf8')).layout).toBe('main');
   expect(await readFile(stock)).toEqual(original);

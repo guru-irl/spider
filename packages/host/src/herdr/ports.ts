@@ -707,7 +707,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
     }
     // Brand artwork is ours, not part of the verified upstream source inventory.
     const chrome = patched['workspace-chrome'];
-    const brand = await Promise.all(['spider-mark.svg', 'spider-wordmark.svg'].map(async name =>
+    const brand = await Promise.all(['spider-mark.svg', 'spider-mark-light.svg', 'spider-wordmark.svg'].map(async name =>
       [name, await readFile(join(assets, 'look', 'brand', name), 'utf8')] as const));
     chrome.files = { ...chrome.files, ...Object.fromEntries(brand) };
     chrome.patchState = { version: 1, files: Object.fromEntries(Object.entries(chrome.files).map(([name, source]) => [name, digest(Buffer.from(source))])) };

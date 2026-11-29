@@ -122,6 +122,15 @@ the overview. Use Tab to switch sections and Esc to close. When content
 scrolls, the reader shows Pi's auto-hiding track and draggable thumb. Pi still
 owns Ctrl+O and clicks elsewhere on the card.
 
+### Exit card
+
+On normal quit, the card shows the final spin web, the session name or
+`Session ended`, and the visit duration. Changes are always shown. Token rows
+appear when the visit has assistant usage. The credit row is omitted when no
+calls were priced, and uses a lower bound when some calls were unpriced.
+Compactions appear only when the visit has any. Usage and compaction counts
+include work on branches visited before tree navigation.
+
 ### Intercom route results
 
 A relayed ask, send, or reply shows its route and any skipped relays in dim rows

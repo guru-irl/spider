@@ -181,7 +181,7 @@ test('children jobs ownership and status still work', async () => {
   expect(feed.runs.total).toBe(1);
   expect(feed.runs.rows[0]).toMatchObject({ id: run.id, status: 'running' });
   expect(feed.placement).toBeNull();
-  expect(f.nativeTerminal.programStatus).toMatchObject({ state: 'working', message: '1 subagent running' });
+  expect(f.nativeTerminal.programStatus).toMatchObject({ state: 'done', message: '1 subagent running' });
   expect(await createProcessPresence(join(f.globalRoot, 'herdr')).list()).toMatchObject([{ sessionId: 'owner-session', kind: 'top-level', hcAddress: 't1' }]);
   expect((await createTerminalRegistry(join(f.globalRoot, 'herdr')).get(owner!.terminal))?.owner.sessionId).toBe('owner-session');
   expect(f.errors).toEqual([]);

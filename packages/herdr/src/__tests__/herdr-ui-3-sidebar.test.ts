@@ -1041,9 +1041,10 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar without machine 
       const row = nodes.find(node => node.id === id)!;
       expect(row).toBeDefined();
       const contents = row.children.flatMap(all);
-      const chip = contents.find(node => node.children.includes('Unreachable'))!;
+      const chip = contents.find(node => node.children.includes('\uE3E3') && call(node, 'accessibility_label')?.[0] === 'Unreachable')!;
       expect(chip).toBeDefined();
-      expect(call(chip, 'text_color')).toEqual([palette.muted]);
+      expect(call(chip, 'text_color')).toEqual([palette.dim]);
+      expect(call(chip, 'tooltip')).toEqual(['Unreachable']);
       expect(row.click).toBeUndefined();
       expect(call(row, 'on_mouse_down')).toBeUndefined();
       row.click?.({}, { spawn: (fn: Function) => fn({ notify() {} }), notify() {} });
@@ -1051,7 +1052,7 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar without machine 
     expect(commands).toEqual([]);
     expect(nodes.some(node => node.children.includes('alpha.invalid') && String(call(node, 'tooltip')?.[0]).includes('Agent console on alpha.invalid'))).toBe(true);
     state = 'ready'; nodes = render();
-    expect(nodes.filter(node => node.children.includes('Unreachable'))).toHaveLength(0);
+    expect(nodes.filter(node => call(node, 'accessibility_label')?.[0] === 'Unreachable')).toHaveLength(0);
     for (const id of ['sub-console:alpha.invalid/c1', 'sub-job', 'sub-run-one']) {
       const row = nodes.find(node => node.id === id)!;
       expect(row.click).toBeTypeOf('function');

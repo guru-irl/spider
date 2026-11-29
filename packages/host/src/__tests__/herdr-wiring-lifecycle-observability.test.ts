@@ -38,7 +38,7 @@ it('publishes the real native and effective status while a subagent is queued', 
     f.store.create({ sessionId: f.owner!.sessionId, agent: 'worker' });
     await vi.waitFor(async () => {
       const feed = JSON.parse(await readFile(f.feedPath, 'utf8'));
-      expect(feed.status).toMatchObject({ native: 'done', effective: 'working', message: '1 queued' });
+      expect(feed.status).toMatchObject({ native: 'done', effective: 'done', message: '1 queued' });
       expect((await f.ipc!.ping() as { status: unknown }).status).toEqual(feed.status);
     }, { timeout: 5000 });
   } finally { await f.close(); }

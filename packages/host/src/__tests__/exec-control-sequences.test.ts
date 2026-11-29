@@ -28,6 +28,14 @@ describe("exec output terminal controls", () => {
     expect(output).not.toMatch(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/);
   });
 
+  it.each([false, true])("filters a memory result's category label (expanded=%s)", expanded => {
+    const unsafe = "start\x9b2J\x9dhidden\x9cend";
+    const output = render("search", { details: [{ kind: "memory", category: unsafe, title: "note", snippet: "text" }] }, expanded);
+    expect(output.toLowerCase()).toContain("startend");
+    expect(output).not.toContain("hidden");
+    expect(output.replace(/\x1b\[[0-9;]*m/g, "")).not.toMatch(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/);
+  });
+
   it("filters a non-exec error card", () => {
     const output = renderSpiderResult({ content: [{ type: "text", text: input }] },
       { expanded: true }, theme, { args: { action: "search" }, isError: true }).render(200).join("\n");

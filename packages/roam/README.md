@@ -24,7 +24,7 @@ To replace a core pin, finish or undo moves and move homes off the box first.
 Disable roaming on the hub and locally on the box. If an owned legacy supervisor
 is still active, follow the approved stop procedure before retrying
 `spider roam provision <machine> --replace-core-pin` on the hub with the same
-authentication options. See [Replace an enrolled core pin](../../docs/architecture/roaming.md#replace-an-enrolled-core-pin).
+authentication options. See [Roaming core units](../../docs/guide/configuration.md#roaming-core-units).
 Re-enable v0 locally on the box when ready.
 
 If a box disables roaming before it receives the Mac's moving home, relocate
@@ -827,7 +827,7 @@ drop-ins, or pending reload. The retained main process identity must have
 exited, and its recorded control group must be empty. Missing files alone,
 unknown process evidence, or a cached live unit cannot prove closure. Cleanup
 keeps all fence checks and never recreates a unit. See
-[Pair revocation](../../docs/architecture/roaming.md#pair-revocation).
+[Retire old pair connections](../../docs/guide/roaming-upgrade.md#retire-old-pair-connections-before-choosing-the-release).
 
 ## Intercom initialization
 

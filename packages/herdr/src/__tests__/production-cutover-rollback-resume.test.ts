@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 import { expect, it } from 'vitest';
 import { writeFile, chmod, access } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { once } from 'node:events';
+import { connect } from 'node:net';
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -49,10 +52,28 @@ for (const mode of ['fake', 'hc'] as const) {
       const originalStart = original.pid ? processStartTime(original.pid) : null;
       await writeFile(f.request.config.core.config, 'notes = false\nshell = ' + JSON.stringify(f.shellArgv) + '\n');
       await delay(1200);
-      if (mode === 'hc') { await f.h.cli(['keep', identity.address, '--json']); await f.h.cli(['server', 'restart', '--json']); }
-      else { await f.h.cli(['server', 'stop', '--json']); }
-      if (original.pid && originalStart && processStartTime(original.pid) === originalStart) process.kill(mode === 'fake' ? -original.pid : original.pid, 'SIGKILL');
-      if (mode === 'fake') { await f.h.cli(['server', 'start', '--json']); await f.startTerminalShell(f.h.owner); }
+      if (mode === 'hc') {
+        await f.h.cli(['keep', identity.address, '--json']);
+        await f.h.cli(['server', 'restart', '--json']);
+        if (original.pid && originalStart && processStartTime(original.pid) === originalStart) process.kill(original.pid, 'SIGKILL');
+      } else {
+        const { pid } = await f.h.cli(['server', 'status', '--json']) as { pid: number };
+        const oldStart = processStartTime(pid);
+        expect(oldStart).not.toBeNull();
+        // Keep the old core's close callback pending until the replacement binds.
+        const held = connect(f.h.localSocket);
+        try {
+          await once(held, 'connect');
+          await f.h.cli(['server', 'stop', '--json']);
+          if (original.pid && originalStart && processStartTime(original.pid) === originalStart) process.kill(-original.pid, 'SIGKILL');
+          await until(async () => !existsSync(f.h.localSocket));
+          const replacement = await f.h.cli(['server', 'start', '--json']) as { pid: number };
+          f.h.trackProcess(replacement.pid);
+          expect(replacement.pid).not.toBe(pid);
+        } finally { held.destroy(); }
+        await until(async () => processStartTime(pid) !== oldStart);
+        await f.startTerminalShell(f.h.owner);
+      }
       const offer = await (await f.runInTerminal(['resume-offer', '--config', f.request.configPath])).result; expect(offer.code, offer.stderr).toBe(0); expect(offer.stdout).toContain('spider_resume'); expect(offer.stdout).toContain('Selected');
       await expect(access(join(f.root, 'launches.jsonl'))).rejects.toMatchObject({ code: 'ENOENT' });
       const command = await f.runInTerminal(['resume', '--config', f.request.configPath, '--file', f.file, '--session-id', 'selected', '--cwd', f.root]);

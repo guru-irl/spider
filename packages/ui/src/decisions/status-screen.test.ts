@@ -1,0 +1,192 @@
+import { stripTerminalSequences, visibleWidth, type TuiMouseEvent } from "@earendil-works/pi-tui";
+import { afterEach, expect, it } from "vitest";
+import { writeFileSync } from "node:fs";
+import type { ThemeAdapter } from "../agents/types.js";
+import { DecisionScreen, type DecisionId, type DecisionView } from "./decision-screen.js";
+import { StatusScreen, type StatusSeenSnapshot, type StatusView } from "./status-screen.js";
+
+const now = 72 * 60_000;
+const report: StatusView = {
+  sessionId: "stock", sessionName: "spiderman", createdAt: now - 12 * 60_000,
+  report: {
+    headline: "Stock API changes are underway; release is on hold.",
+    done: ["Profiled the endpoint."], now: ["Check the release path.", "Compare cache reads."],
+    next: ["Finish stock alerts."], risks: ["Counts may be stale."],
+  },
+};
+const peer: StatusView = {
+  sessionId: "alerts", sessionName: "stock alerts", createdAt: now - 2 * 60_000,
+  report: { headline: "The alert tests are ready.", done: [], now: ["Review alert coverage."], next: ["Send the draft."] },
+};
+const waiting = [{ id: "D1" as const, title: "Cache strategy" }, { id: "D2" as const, title: "Release timing" }];
+const cleanups: (() => void)[] = [];
+afterEach(() => { for (const dispose of cleanups.splice(0)) dispose(); });
+
+function fixture(options: { reports?: readonly StatusView[]; previousView?: StatusSeenSnapshot; height?: number } = {}) {
+  let reports = options.reports ?? [report];
+  let decisions: readonly { id: DecisionId; title: string }[] = waiting;
+  const height = options.height ?? 38;
+  const effects: string[] = [];
+  const screen = new StatusScreen({
+    readStatus: () => reports, readOpen: () => decisions, currentSessionId: "stock", previousView: options.previousView,
+    openDecision: id => effects.push(id), close: () => effects.push("closed"), height: () => height, now: () => now, requestRender() {},
+    theme: { fg: (_, text) => text, bg: (_, text) => text, bold: text => text, glyph: "*" },
+    projectPath: "~/code/shop-api", sessionName: "spiderman", shortcutHint: "Option+Shift+S",
+  });
+  cleanups.push(() => screen.dispose());
+  const rows = (width = 80) => screen.render(width).map(stripTerminalSequences);
+  return {
+    rows, effects, key: (data: string) => screen.handleInput(data),
+    change(next: readonly StatusView[], open: { id: DecisionId; title: string }[]) {
+      reports = next;
+      decisions = open;
+      screen.refresh();
+    },
+    mouse(type: TuiMouseEvent["type"], x: number, y: number, wheelDelta?: number) {
+      return screen.handleMouse({ type, button: type === "wheel" ? "none" : "left", x, y, width: 80, height,
+        screenX: x, screenY: y, shift: false, alt: false, ctrl: false, wheelDelta });
+    },
+  };
+}
+
+it("shows the current report and new items since the last view", () => {
+  const app = fixture({ previousView: {
+    reports: [{ sessionId: "stock", report: { ...report.report, done: ["Profiled the endpoint.", "Check the release path."], now: ["Compare cache reads."] } }],
+    waiting,
+  } });
+  for (const width of [80, 120]) {
+    const rows = app.rows(width).map(row => row.trim());
+    expect(rows[0]).toBe("Status · updated 12m ago");
+    expect(rows[2]).toBe("~/code/shop-api · spiderman");
+    const order = ["Done", "Now", "Next", "Waiting on you", "Risks"].map(label => rows.indexOf(label));
+    expect(order[0]).toBeGreaterThan(0);
+    expect(order).toEqual([...order].sort((a, b) => a - b));
+    expect(rows.filter(row => row.endsWith("new"))).toEqual(["• Check the release path.  new"]);
+    expect(rows.at(-2)).toContain("Open from chat: Option+Shift+S");
+    expect(rows.at(-1)).toContain("Esc close");
+    expect(rows.every(row => visibleWidth(row) <= width)).toBe(true);
+  }
+  expect(fixture().rows().join("\n")).not.toMatch(/  new\b/u);
+});
+
+it("shows peer reports newest first with a current-session mark and only one Waiting on you section", () => {
+  const app = fixture({ reports: [peer, report] });
+  const text = app.rows().join("\n");
+  expect(text.indexOf(peer.report.headline)).toBeLessThan(text.indexOf(report.report.headline));
+  expect(text).toContain(peer.sessionName);
+  expect(text).toMatch(/spiderman.*current session/u);
+  expect(text.match(/Waiting on you/g)).toHaveLength(1);
+  expect(text).toContain("Cache strategy");
+  expect(text).toContain("Release timing");
+  app.change([peer], [waiting[0]!]);
+  const emptyLocal = app.rows().join("\n");
+  expect(emptyLocal).toContain("No status report yet.");
+  expect(emptyLocal).toContain(peer.report.headline);
+  expect(emptyLocal).not.toContain("Release timing");
+});
+
+it("shows only populated sections in the current and peer reports", () => {
+  const empty = { ...report, report: { headline: report.report.headline, done: [], now: [], next: [], risks: [] } };
+  const app = fixture();
+  app.change([peer, empty], []);
+  const rows = app.rows(120).map(row => row.trim());
+  expect(rows).toContain(peer.report.headline);
+  expect(rows).toContain(report.report.headline);
+  const headings = new Set(["Done", "Now", "Next", "Waiting on you", "Risks"]);
+  expect(rows.filter(row => headings.has(row))).toEqual(["Now", "Next"]);
+});
+
+it("does not show an empty waiting section before the first report", () => {
+  const app = fixture();
+  app.change([], []);
+  const rows = app.rows(120).map(row => row.trim());
+  expect(rows).toContain("No status report yet.");
+  expect(rows).not.toContain("Waiting on you");
+});
+
+it("opens the selected waiting decision by key and only clicks the painted label", () => {
+  const keyboard = fixture();
+  keyboard.rows();
+  keyboard.key("\x1b[B");
+  expect(keyboard.rows().join("\n")).toContain("▸ Release timing");
+  keyboard.key("\r");
+  expect(keyboard.effects).toEqual(["closed", "D2"]);
+
+  const mouse = fixture();
+  const rows = mouse.rows();
+  const y = rows.findIndex(row => row.includes("Release timing"));
+  const x = rows[y]!.indexOf("Release timing");
+  expect(mouse.mouse("press", x + 24, y)).toBeUndefined();
+  expect(mouse.mouse("click", x + 24, y)).toBeUndefined();
+  expect(mouse.mouse("press", x, y)?.handled).toBe(true);
+  expect(mouse.effects).toEqual([]);
+  expect(mouse.mouse("click", x, y)?.handled).toBe(true);
+  expect(mouse.effects).toEqual(["closed", "D2"]);
+});
+
+it("scrolls long reports without moving the frame, and reveals waiting items by keyboard", () => {
+  const long = { ...report, report: { ...report.report, done: Array.from({ length: 28 }, (_, i) => `Done item ${i + 1}.`) } };
+  const app = fixture({ reports: [long], height: 18 });
+  const initial = app.rows();
+  expect(initial.join("\n")).toContain("Done item 1.");
+  expect(initial.join("\n")).not.toContain("Done item 28.");
+  expect(app.mouse("wheel", 16, 8, 5)?.handled).toBe(true);
+  const wheeled = app.rows();
+  expect(wheeled).not.toEqual(initial);
+  app.key("\x1b[6~");
+  expect(app.rows()).not.toEqual(wheeled);
+  app.key("\x1b[5~");
+  expect(app.rows().map(row => row.trim())).toEqual(wheeled.map(row => row.trim()));
+  app.key("\x1b[B");
+  const focused = app.rows();
+  expect(focused[0]).toBe(initial[0]);
+  expect(focused.at(-1)).toBe(initial.at(-1));
+  expect(focused.join("\n")).toContain("▸ Release timing");
+});
+
+it("captures the staged README decisions demo", () => {
+  const [cache, release] = waiting;
+  const questions: DecisionView[] = [
+    {
+      ...cache!, why: "Stock reads are slow during inventory refresh. The cache policy determines how fresh the displayed counts stay.",
+      question: "Which cache policy should the stock API use?",
+      options: [
+        { label: "Write-through", effect: "Refresh counts on each write. Reads stay current, but writes do more work." },
+        { label: "Short TTL", effect: "Let counts expire after 30 seconds. Writes stay fast, but counts can lag." },
+      ],
+      recommended: { label: "Write-through", reason: "Stock counts need to stay current during checkout." },
+      multiSelect: false, revision: 1, seenRevision: 0,
+    },
+    {
+      ...release!, why: "The alert tests are ready, but the stock tests still need a full pass before release.",
+      question: "When should the release go out?",
+      options: [{ label: "Wait", effect: "Ship both changes after the stock tests pass." }, { label: "Split", effect: "Ship alerts first and stock changes later." }],
+      multiSelect: false, revision: 1, seenRevision: 0,
+    },
+  ];
+  const ink: Record<string, number> = { accent: 81, muted: 250, dim: 244, text: 255, success: 120, error: 203 };
+  const theme: ThemeAdapter = {
+    fg: (token, text) => `\x1b[38;5;${ink[token] ?? 255}m${text}\x1b[39m`,
+    bg: (_, text) => `\x1b[48;5;235m${text}\x1b[49m`, bold: text => `\x1b[1m${text}\x1b[22m`, glyph: "*", iconStyle: "text",
+  };
+  const frame = { theme, projectPath: "~/code/shop-api", sessionName: "spiderman" };
+  const decisions = new DecisionScreen({
+    ...frame, height: () => 28, shortcutHint: "Option+Shift+D", readOpen: () => questions, markSeen() {}, submit() {},
+    takeWithdrawal: () => undefined, drafts: new Map(), close() {}, requestRender() {}, renderMarkdown: source => [source],
+  });
+  const status = new StatusScreen({
+    ...frame, height: () => 38, shortcutHint: "Option+Shift+S", readStatus: () => [report, { ...peer, createdAt: now - 13 * 60_000 }],
+    readOpen: () => waiting, currentSessionId: "stock", openDecision() {}, close() {}, now: () => now, requestRender() {},
+  });
+  cleanups.push(() => decisions.dispose(), () => status.dispose());
+  const rows = { decisions: decisions.render(120), status: status.render(120) };
+  const plain = (lines: string[]) => lines.map(stripTerminalSequences).join("\n");
+  for (const decision of waiting) {
+    expect(plain(rows.decisions)).toContain(decision.title);
+    expect(plain(rows.status)).toContain(decision.title);
+  }
+  expect(plain(rows.status)).toContain("Status · updated 12m ago");
+  expect(plain(rows.status).match(/^\s*Risks\s*$/gm)).toHaveLength(1);
+  const path = process.env.SPIDER_DECISIONS_CAPTURE;
+  if (path) writeFileSync(path, JSON.stringify(rows));
+});

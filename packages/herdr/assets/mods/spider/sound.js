@@ -20,7 +20,7 @@ export function soundNotifications(feeds, now) {
 }
 
 /** Observe once, including while muted; initial history is always silent. */
-export function observeNotificationSounds(notices, previous, enabled, now, mountedAt = -Infinity) {
+function observeArrivals(notices, previous, now, mountedAt) {
   const valid = previous && Number.isFinite(previous.baselineAt) && previous.baselineAt <= now && Array.isArray(previous.observed);
   const baselineAt = valid ? previous.baselineAt : now;
   const seen = new Map();
@@ -28,7 +28,7 @@ export function observeNotificationSounds(notices, previous, enabled, now, mount
     if (entry && typeof entry.token === 'string' && entry.token && Number.isFinite(entry.createdAt)
       && entry.createdAt <= now && now - entry.createdAt < LIFETIME_MS) seen.set(entry.token, entry.createdAt);
   }
-  const sounds = [];
+  const arrivals = [];
   for (const notice of notices) {
     if (notice?.kind !== 'intentional' || typeof notice.key !== 'string' || !notice.key
       || !['attention', 'urgent', 'low'].includes(notice.urgency) || !Number.isFinite(notice.createdAt)
@@ -37,9 +37,40 @@ export function observeNotificationSounds(notices, previous, enabled, now, mount
     if (age < 0 || age >= LIFETIME_MS) continue;
     const localCreatedAt = now - age;
     seen.set(notice.key, localCreatedAt);
-    if (valid && enabled && localCreatedAt >= baselineAt && localCreatedAt >= mountedAt && age <= SOUND_RECENCY_MS) sounds.push(notificationSound(notice.urgency));
+    if (valid && localCreatedAt >= baselineAt && localCreatedAt >= mountedAt && age <= SOUND_RECENCY_MS) arrivals.push(notice);
   }
-  return { state: { baselineAt, observed: [...seen].map(([token, createdAt]) => ({ token, createdAt })) }, sounds };
+  return { state: { baselineAt, observed: [...seen].map(([token, createdAt]) => ({ token, createdAt })) }, arrivals };
+}
+
+export function observeNotificationSounds(notices, previous, enabled, now, mountedAt = -Infinity) {
+  const { state, arrivals } = observeArrivals(notices, previous, now, mountedAt);
+  return { state, sounds: enabled ? arrivals.map(notice => notificationSound(notice.urgency)) : [] };
+}
+
+/** Both views claim a new decision or report before displaying it. Never replay old feed history. */
+export function createDecisionToasts({ shared, setShared, notify, report }) {
+  const key = 'spider.notifications.toasted';
+  const mountedAt = Date.now();
+  let ready = false;
+  return {
+    observe(snapshot) {
+      if (snapshot.errors.some(error => error.source === 'sessions')) return;
+      try {
+        const now = Date.now();
+        const notices = soundNotifications(snapshot.feeds, now).filter(n => n.source === 'decision' || n.source === 'status');
+        const saved = shared(key);
+        // Observe the first snapshot but don't replay its history. If another view
+        // is already serving notices, don't claim its first arrivals from here.
+        if (!ready && saved) { ready = true; return; }
+        const { state, arrivals } = observeArrivals(notices, saved, now, mountedAt);
+        if (JSON.stringify(saved) !== JSON.stringify(state)) setShared(key, state);
+        if (ready) for (const notice of arrivals) {
+          notify({ title: notice.title, ...(notice.body ? { body: notice.body } : {}), level: notice.source === 'decision' ? 'warning' : 'info' });
+        }
+        ready = true;
+      } catch { report('Decision and status toasts are unavailable'); }
+    },
+  };
 }
 
 /** Each Agents mount ignores its initial history and claims later arrivals synchronously. */

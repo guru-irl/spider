@@ -93,6 +93,15 @@ describe("pstack skills: shipped set", () => {
     for (const name of EXPECTED_33) expect(fs.existsSync(path.join(skillsDir, name, "SKILL.md")), name).toBe(true);
   });
 
+  it("reads status and decisions before gathering chat in Ketchup", () => {
+    const text = fs.readFileSync(path.join(skillsDir, "ketchup/SKILL.md"), "utf8");
+    const gather = text.split("## Gather what changed\n")[1]?.split("\n## ")[0];
+    const firstGatherStep = gather?.trim().split("\n\n")[0];
+    expect(firstGatherStep).toMatch(/action: "status", op: "view".*action: "ask", op: "list"/);
+    expect(gather).toMatch(/if there is no report|if no report/i);
+    expect(gather).not.toMatch(/op: "set"/);
+  });
+
   it("keeps each frontmatter name equal to its directory, with a description pi accepts", () => {
     for (const name of EXPECTED_33) {
       const fm = frontmatter(fs.readFileSync(path.join(skillsDir, name, "SKILL.md"), "utf8"));

@@ -270,6 +270,8 @@ export interface JobResultSummary {
 export type NotificationUrgency = 'low' | 'attention' | 'urgent';
 export type IntentionalNotification = {
   id: string; createdAt: number; title: string; body: string;
+  /** Decisions and reports use their own headline and native toast. Older notices omit this. */
+  source?: 'decision' | 'status';
   kind: 'intentional'; scope: 'session'; sessionId: SessionId; ownerAddress: TerminalAddress; urgency: NotificationUrgency;
 } & (
   | { runId: null; action: { kind: 'focus-owner'; sessionId: SessionId; address: TerminalAddress } }

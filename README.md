@@ -62,6 +62,16 @@ Give separate tasks to subagents that can work in parallel. For example, one can
 
 Search project notes, indexed files and web pages, past sessions, and todos in one place. Ask the agent to use sandboxed execution for noisy commands and return only the output it needs. Keep unfinished work in a per-session todo list you can reopen with `/todos`.
 
+### Ask for a decision without stopping work
+
+In a session with a Decisions screen, the agent can post a question with the context and trade-offs you need to answer it. The agent keeps working unless the decision blocks its next step. Posting a decision or a status report sends a notice in Herdr.
+
+The agent keeps a short status report with what is done, what it is doing, and what comes next. Status shows the latest report for each session in the project, newest first. **Waiting on you** lists decisions for the current session only. Ketchup reads the report and open decisions before reading the chat. Spider quietly reminds the agent to refresh the report after 20 minutes of active work. Change the interval with `decisions.statusNudgeMinutes`.
+
+Open Decisions or Status from the dock, with `/decisions` or `/status`, or with Option+Shift+D or Option+Shift+S on macOS. Use Alt instead of Option on other systems. To remap or turn off either shortcut, set `decisions.openKey` or `decisions.statusKey` and reload.
+
+![Decisions shows two questions about stock changes. Status shows both questions under Waiting on you and the latest progress for two sessions.](docs/assets/readme/decisions-status.png)
+
 ## Skills included with spider
 
 Spider ships two skill collections, adapted to pi and the `spider` tool. Spider's instructions ask the agent to load a matching skill before it acts, and you can run one yourself with `/skill:<name>`.
@@ -98,6 +108,7 @@ Spider builds on these projects. [NOTICE.md](NOTICE.md) has the full notices and
 - [pi-subagents](https://github.com/nicobailon/pi-subagents) and [pi-intercom](https://github.com/nicobailon/pi-intercom) by Nico Bailon (MIT).
 - [pi-hermes-memory](https://github.com/chandra447/pi-hermes-memory) by Chandra Teja (MIT).
 - [pi-copy-button](https://github.com/jonaslsaa/pi-copy-button) by Jonas Silva (MIT).
+- [rpiv-ask-user-question](https://github.com/juicesharp/rpiv-mono/tree/main/packages/rpiv-ask-user-question) by juicesharp (MIT), for the question format, validation rules, and option widgets.
 - [Marked](https://github.com/markedjs/marked) (MIT, with a BSD-3-Clause notice for Markdown).
 - Google Sans Flex (SIL Open Font License 1.1) and the Dracula+ palette from [iTerm2 Color Schemes](https://github.com/mbadolato/iTerm2-Color-Schemes) (MIT), used in the Herdr theme.
 - Bebas Neue (SIL Open Font License 1.1, © 2010 Dharma Type) and CaskaydiaCove Nerd Font (SIL Open Font License 1.1), used in the banner. Nerd Fonts source code uses MIT.

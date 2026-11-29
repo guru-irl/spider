@@ -120,7 +120,44 @@ CREATE TABLE IF NOT EXISTS curator_state (
 );
 `;
 
-export const WORKTREE_SCHEMA = `
+// Local to the worktree. Roam does not capture either table.
+export const DECISIONS_SCHEMA: string = `
+CREATE TABLE IF NOT EXISTS decisions (
+  session_id TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  title TEXT NOT NULL,
+  why TEXT NOT NULL,
+  question TEXT NOT NULL,
+  options_json TEXT NOT NULL,
+  recommended_json TEXT,
+  multi_select INTEGER NOT NULL DEFAULT 0 CHECK (multi_select IN (0, 1)),
+  waiting INTEGER NOT NULL DEFAULT 0 CHECK (waiting IN (0, 1)),
+  state TEXT NOT NULL DEFAULT 'open' CHECK (state IN ('open', 'answered', 'withdrawn')),
+  revision INTEGER NOT NULL DEFAULT 1,
+  seen_revision INTEGER NOT NULL DEFAULT 0,
+  answer_json TEXT,
+  note TEXT,
+  withdraw_reason TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  answer_seq INTEGER,
+  answered_at INTEGER,
+  delivered_at INTEGER,
+  PRIMARY KEY (session_id, number)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_decisions_session_answer_seq
+  ON decisions (session_id, answer_seq) WHERE answer_seq IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS status_reports (
+  session_id TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  report_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (session_id, version)
+);
+`;
+
+export const WORKTREE_SCHEMA: string = `
 CREATE TABLE IF NOT EXISTS sessions (
   id TEXT PRIMARY KEY,
   parent_session_id TEXT,
@@ -181,4 +218,4 @@ CREATE TABLE IF NOT EXISTS embed_queue (
   text TEXT NOT NULL, enqueued_at INTEGER NOT NULL, tries INTEGER DEFAULT 0
 );
 
-`;
+${DECISIONS_SCHEMA}`;

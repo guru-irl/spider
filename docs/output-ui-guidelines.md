@@ -113,6 +113,10 @@ the overview. Use Tab to switch sections and Esc to close. When content
 scrolls, the reader shows Pi's auto-hiding track and draggable thumb. Pi still
 owns Ctrl+O and clicks elsewhere on the card.
 
+### Pi update notices
+
+On recognized pi builds, show the update notice as a warning card with a square `update` pill. Keep pi's update command and changelog link. Wrap any release note to four rows, then direct the reader to the changelog if more text remains. On unrecognized builds, leave pi's notice unchanged.
+
 ### Memory cards
 
 Pills are square highlights with one space on each side and no Powerline caps. The tint variant uses bold colored text on a background mixed 22% toward that color from the card background. The solid variant uses the color as its background with bold `#101012` text; muted and gray use a 35% gray background with the theme's foreground text. Both icon styles use the same highlight; without theme colors, the padded label remains plain.
@@ -187,6 +191,7 @@ stay the same.
 | arrowLeft | ← U+2190 | ← U+2190 |
 | arrowRight | → U+2192 | → U+2192 |
 | arrowUp | ↑ U+2191 | ↑ U+2191 |
+| update | ↑ U+2191 |  U+F0AA |
 | arrowDown | ↓ U+2193 | ↓ U+2193 |
 
 ## Activity marks

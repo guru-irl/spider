@@ -9,6 +9,7 @@ import { installCacheWarmNotice } from "./cache-warm.js";
 import { compactionBill, compactionModel, openCompactionReader } from "./compaction-reader.js";
 import { installMoonStatus, installQuietCompactionQueue } from "./status.js";
 import { installReloadBand } from "./reload.js";
+import { installUpdateCard } from "./update-card.js";
 import type { CompactionStatusState } from "../compaction/index.js";
 import { modelName } from "../model-name.js";
 
@@ -30,6 +31,7 @@ export function registerInputBand(pi: Pick<ExtensionAPI, "on">, host: InputBandH
   let releaseStatus: (() => void) | undefined;
   let releaseQueueStatus: (() => void) | undefined;
   let releaseReload: (() => void) | undefined;
+  let releaseUpdateCard: (() => void) | undefined;
   let releaseSelection: (() => void) | undefined;
   pi.on("session_start", (event, ctx) => {
     releaseEditor?.();
@@ -50,6 +52,8 @@ export function registerInputBand(pi: Pick<ExtensionAPI, "on">, host: InputBandH
     releaseQueueStatus = undefined;
     releaseReload?.();
     releaseReload = undefined;
+    releaseUpdateCard?.();
+    releaseUpdateCard = undefined;
     if (ctx.mode !== "tui" || !ctx.hasUI) return;
     if (typeof ctx.ui.setWidget === "function") {
       ctx.ui.setWidget("spider-selection-highlight", tui => {
@@ -74,6 +78,7 @@ export function registerInputBand(pi: Pick<ExtensionAPI, "on">, host: InputBandH
       if (entry?.type === "compaction" && entry.summary === message.summary && entry.tokensBefore === message.tokensBefore) return entry;
     };
     releaseCacheWarm = installCacheWarmNotice(host, theme);
+    releaseUpdateCard = installUpdateCard(host, { theme, iconStyle });
     releaseCompaction = installCompactionCard(host, {
       theme, iconStyle,
       model: (id, message) => compactionModel(ctx, compactionEntry(id, message)),
@@ -132,5 +137,6 @@ export function registerInputBand(pi: Pick<ExtensionAPI, "on">, host: InputBandH
     releaseStatus?.(); releaseStatus = undefined;
     releaseQueueStatus?.(); releaseQueueStatus = undefined;
     releaseReload?.(); releaseReload = undefined;
+    releaseUpdateCard?.(); releaseUpdateCard = undefined;
   });
 }

@@ -83,11 +83,38 @@ describe("solid tool title pills", () => {
       const column = (row: string, marker: string) => row.includes(marker) ? visibleWidth(row.slice(0, row.indexOf(marker))) : -1;
       const titleGlyph = /^\S  (\S)/u.exec(card[1])?.[1] ?? "missing glyph";
       expect([column(card[1], titleGlyph), column(pending[1], "\u{F051F}"), column(input[1], "Draft")]).toEqual([3, 2, 2]);
-      expect(column(card[1], "exec")).toBe(column(card[2], "true"));
+      expect(column(card[1], "exec")).toBe(column(card.find(row => row.includes("true"))!, "true"));
       expect([card[0][0], pending[0][0], input[0][0]]).toEqual(["▖", "▖", "▖"]);
       expect([card[1][0], pending[1][0], input[1][0]]).toEqual(["▌", "▌", "▌"]);
       expect([card.at(-1)?.[0], input.at(-1)?.[0]]).toEqual(["▘", "▘"]);
     } finally { restoreQueue(); }
+  });
+
+  it.each([false, true])("leaves one blank row below a tool title with expansion %s", expanded => {
+    const card = execCard();
+    update(card, { exitCode: 0 });
+    card.setExpanded(expanded);
+    const rows = card.render(64).map(row => stripTerminalSequences(row).trimEnd());
+    const header = rows.findIndex(row => row.includes("$ exec"));
+    expect(rows.slice(header + 1, header + 3)).toEqual(["▌", "▌    true"]);
+    const answer = rows.findIndex(row => row.includes("exit 0"));
+    expect(rows[answer - 1]).toBe("▌");
+  });
+
+  it("does not add a gap to a header-only card", () => {
+    const card = tool("spider", { action: "todo", op: "list" });
+    const rows = card.render(64).map(row => stripTerminalSequences(row).trimEnd());
+    const header = rows.findIndex(row => row.includes("spider"));
+    expect(rows[header + 1]).toBe(`▘${"▀".repeat(63)}`);
+  });
+
+  it.each(["read", "third_party"])("keeps the plain title and tight body for %s", name => {
+    const card = tool(name, {});
+    update(card, {});
+    const rows = card.render(64).map(row => stripTerminalSequences(row).trimEnd());
+    const header = rows.findIndex(row => row.includes(name));
+    expect(rows[header]).toBe(`▌ ${name}`);
+    expect(rows[header + 1]).toBe("▌ collapsed");
   });
 
   it("uses the gray bar color on a running subagent and an unfinished exec", () => {

@@ -28,15 +28,13 @@ Cache misses show a warning icon and `Cache miss` label. Dim details show Pi's r
 
 ## Card layout
 
-1. Pi owns the transcript spacer and the default tool box. Notification renderers return their box without another spacer. Between adjacent tinted cards or sent-message bands, remove the spacer and the lower block's top edge; the upper block's bottom edge is the whole half-line gap, including across empty assistant turns. A tinted block's half edge is also the whole gap to adjacent plain or unboxed content; remove Pi's spacer on either side. In fullscreen, a reply's copy outline shares its seam with the next Spider card. Use Pi's `outputPad` when supplied. The fallback is one column. Replace blank top and bottom padding with half edges. Remove blank content rows next to the edges. Draw a status bar with `▖`, `▌`, and `▘` in the left half of column zero, matching the editor and queue. Leave column one blank before the content. Use `dim` for ordinary cards, `accent` for compaction, `warning` for warning and question escalations, and `error` for blocked escalations. Exec and subagent run cards use `dim` while running, `success` on success, and `error` on failure. Cancelled or killed runs stay `dim`. The sent-message band uses right-half glyphs in the accent. Keep one cell of fill on the right by default, with no outline.
-2. Spider tool titles include their icon and tool name in the same square pill. The title details follow the pill. Pi and third-party tools keep their own titles. Spider tool titles and the compaction title put the command in a square pill with bold `#101012` text on the bar color and one space on each side. Do not add `spider` to the title. Italics identify agent roles only, including roles in rows and overlays.
+1. Pi owns the transcript spacer and the default tool box. Notification renderers return their box without another spacer. Between adjacent tinted cards or sent-message bands, join the two padding halves into one row, including across empty assistant turns. Between a tinted block and plain text, keep the half edge and remove the spacer. In fullscreen, a reply's copy outline shares its seam with the next Spider card. Use Pi's `outputPad` when supplied and one column otherwise. Draw the status bar with `▖`, `▌`, and `▘` in the left half of column zero, matching the editor and queue. Leave column one blank before the content. Use `dim` for ordinary cards and running compaction, `accent` for a compaction receipt, `warning` for warning and question escalations, and `error` for blocked escalations. Exec and subagent run cards use `dim` while running, `success` on success, and `error` on failure. Cancelled or killed runs stay `dim`. The sent-message band uses right-half glyphs in the accent. Keep one cell of fill on the right by default, with no outline.
+2. Put each Spider or intercom icon and its title in the same square pill with one space on each side. The title details follow the pill. Pi and third-party tools keep their own titles. The solid pill uses bold `#101012` text on the bar color. The compaction receipt keeps its moon next to its title pill. Do not add `spider` to the title. Italics identify agent roles only, including roles in rows and overlays.
 3. Align status markers with the left content column. Align detail rows under the title text,
    including the space between the icon and the tool name. Run cards are an exception: align all run
    body rows, including status markers, under the title text. Align the running
    exec status there too. Do not draw a gutter glyph.
-4. Start the body on the next line after a bare title. If the call has detail
-   rows, put one blank line between those rows and the result. Separate
-   multi-item blocks such as parallel runs with one blank line.
+4. Leave one blank row after a Spider or intercom title if there is a body. Do not add a row to a title-only card. Keep one blank row between call details and their result, and between items such as parallel runs.
 5. Show run and session names where available. Keep internal IDs in model-facing
    results rather than display rows. The message card falls back to the typed
    target if the result has no name.
@@ -64,7 +62,8 @@ claim only their own targets and return `{ handled: true }` only there.
 The following example uses text icons. The command is bold in the UI.
 
 ```text
- $  exec
+ $ exec
+
     sqlite3 project.db 'SELECT seq, done, text FROM todos'
     date '+%H:%M:%S'
     … +6 more lines
@@ -79,7 +78,8 @@ The following example uses text icons. The command is bold in the UI.
 The command is bold and `worker` is italic in the UI.
 
 ```text
- ◆  escalation · tia-3 · worker
+ ◆ escalation · tia-3 · worker
+
  ▲ warning · The rebuild found two missing manifest entries. I will check
    the packaging logs before trying another build.
 ```

@@ -3,7 +3,8 @@ import { stripTerminalSequences, truncateToWidth, visibleWidth, type Component }
 import { BAND_GLYPHS, bindHalfBox, bindToolCardShell, edgeInk, halfEdge, icon, isHalfEdge, isImageRow, joinToolCards, statusIcon, stripRow, type IconStyle } from "@spider/ui";
 import type { InputBandHost } from "./index.js";
 import { piTheme } from "../agents/theme-adapter.js";
-import { renderHighlightPill, toolCardBarColor } from "../render-result.js";
+import { toolCardBarColor } from "../render-result.js";
+import { isShippedToolCard, renderHighlightPill } from "./card-title.js";
 import { isSpiderMessageOrEntry } from "./card-identity.js";
 
 const PATCH = Symbol.for("spider.transcript.render");
@@ -111,7 +112,9 @@ export function installTranscriptBands(host: InputBandHost, options: Options): (
   }
   const tool = host.ToolExecutionComponent?.prototype;
   off.push(patch(tool, options, function (render, width) {
-    bindToolCardShell(this, padded, () => active(tool), glyph => options.theme().fg(toolCardBarColor(field(this, "toolName"), field(this, "args"), field(this, "result"), field(this, "isPartial")), glyph));
+    const name = field(this, "toolName");
+    bindToolCardShell(this, padded, () => active(tool), glyph => options.theme().fg(toolCardBarColor(name, field(this, "args"), field(this, "result"), field(this, "isPartial")), glyph),
+      isShippedToolCard(name));
     return render.call(this, width);
   }));
   // Pi's chat container owns the layout and its mouse hit map. Work on its

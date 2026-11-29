@@ -161,6 +161,44 @@ test('the temporary serial list is a nonempty, sorted subset of the original old
   }
 });
 
+test('regroups affected old-path tests without changing selection keys or reasons', async () => {
+  const { files: oldPath } = JSON.parse(readFileSync(new URL('./old-path-tests.json', import.meta.url), 'utf8'));
+  const ports = 'packages/roam/src/__tests__/move-ports.test.ts';
+  const faults = 'packages/roam/src/__tests__/move-faults.test.ts';
+  const v0 = 'packages/roam/src/__tests__/relocate-service-controls.test.ts';
+  const suite = [...oldPath, a, b, c, d, v0];
+  const weights = { [ports]: 6, [faults]: 4, [a]: 50, [b]: 40, [c]: 30, [d]: 20, [v0]: 10 };
+  const records = Object.fromEntries(suite.map(file => [file, row({ ms: weights[file] ?? 1 })]));
+  const select = (changes, extra = {}) => fixture({ inventory: suite, changes, records, ...extra });
+
+  const unrelated = await select([changed('unrelated.txt')]);
+  assert.deepEqual(unrelated.selected, {});
+  assert.deepEqual(unrelated.groups, [[], [], [], [], []]);
+  const one = await select([changed(ports)]);
+  assert.deepEqual(one.selected, { [ports]: ['changed test'] });
+  assert.deepEqual(one.groups, [[ports], [], [], [], []]);
+  const all = await select(oldPath.map(file => changed(file)));
+  assert.deepEqual(all.selected, Object.fromEntries(oldPath.map(file => [file, ['changed test']])));
+  assert.deepEqual(all.groups.flat().sort(), oldPath);
+
+  const legacySource = 'packages/roam/src/move-ports.ts';
+  const readers = [ports, a, b, c, d, v0];
+  const affected = await select([changed(legacySource)], {
+    files: [legacySource], unmapped: { [legacySource]: [faults] },
+    records: { ...records, ...Object.fromEntries(readers.map(file => [file, row({ ...records[file], reads: [0] })])) },
+  });
+  assert.deepEqual(affected.selected, { ...Object.fromEntries(readers.map(file => [file, [`recorded input: ${legacySource}`]])),
+    [faults]: ['static import graph'] });
+  assert.deepEqual(affected.groups, [[ports, v0], [faults, d], [a], [b], [c]]);
+  assert.equal(affected.selectionHash, manifest.selectionHash(affected));
+
+  const fallback = await select([], { map: null, fallbackDurations: Object.fromEntries(suite.map(file => [file, records[file].ms])) });
+  assert.deepEqual(fallback.selected, Object.fromEntries(suite.map(file => [file, ['full fallback: no usable selection map']])));
+  assert.deepEqual(fallback.groups.flat().sort(), [...suite].sort());
+  assert.equal(fallback.groups[0][0], ports);
+  assert.equal(fallback.groups[1][0], faults);
+});
+
 test('runs the complete inventory on toolchain changes', async () => {
   for (const file of ['package.json', 'packages/one/package.json', 'package-lock.json', 'tsconfig.build.json', 'vitest.config.ts', '.nvmrc', '.node-version', '.tool-versions']) {
     const result = await fixture({ changes: [changed(file)] });

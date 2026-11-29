@@ -12,7 +12,7 @@ function nodes(root: any): any[] {
   return [root, ...(root.items ?? []).flatMap(nodes), ...['content', 'trigger'].flatMap(key => nodes(root.styles?.[key]?.[0]))];
 }
 function compile(source: string, ports: Record<string, unknown>, result: string) {
-  const code = source.replace(/^(?:\/\* spider-look:[a-z0-9-]+ \*\/)?import .*;\s*$/gm, '').replaceAll('export default class ', 'class ').replaceAll('export function ', 'function ');
+  const code = source.replace(/^(?:\/\* spider-look:[a-z0-9-]+ \*\/)?import .*;\s*$/gm, '').replaceAll('export default class ', 'class ').replaceAll('export function ', 'function ').replaceAll('export const ', 'const ');
   return new Function('api', `const { ${Object.keys(ports).join(',')} } = api; ${code}; return ${result};`)(ports);
 }
 async function scene(autoHideTabs = true, buttons = false) {
@@ -23,7 +23,7 @@ async function scene(autoHideTabs = true, buttons = false) {
   const space = { id: 'one', name: 'Example', active: true, machine: undefined as string | undefined, tabs: [{ id: 'a', name: 'First', active: true }, { id: 'b', name: 'Second', active: false }] };
   const calls: unknown[] = [], overlays: unknown[] = [], storage = new Map<string, string>(), sharedValues = new Map<string, unknown>();
   let agentSource = async (): Promise<any[]> => [];
-  const props = { autoHideTabs }, tabBlock = { id: 'tabs', window_drag: true, size: { px: autoHideTabs ? 6 : 42 } };
+  const props = { autoHideTabs }, tabBlock = { id: 'tabs', window_drag: true, size: { px: autoHideTabs ? 6 : 36 } };
   const ports: Record<string, any> = { ...kit, ...base, globalThis: { window: { viewport_size: () => ({ width: 1200, height: 800 }) } },
     Popup: { new: (id: string, trigger: any) => kit.div().id(id).child(trigger) }, Popover: { new: (id: string) => kit.div().id(id) },
     InputState: { new: ({ value }: { value: string }) => ({ text: value, handlers: {} as Record<string, Function>, value() { return this.text; }, on(name: string, handler: Function) { this.handlers[name] = handler; }, focus() {}, set_selected_range() {} }) }, Input: { new: (input: unknown) => Object.assign(kit.div(), { input }) },
@@ -32,7 +32,7 @@ async function scene(autoHideTabs = true, buttons = false) {
       theme: () => colors, keys: () => [], knownAgents: () => agentSource(), run: (name: string, args: unknown) => calls.push([name, args]), openOverlay: (spec: unknown) => overlays.push(spec), closeOverlay() {}, setShared(key: string, value: unknown) { sharedValues.set(key, value); },
     }), localStorage: { getItem: (key: string) => storage.get(key) ?? null, setItem: (key: string, value: string) => storage.set(key, value) } };
   delete ports.Tabs;
-  try { Object.assign(ports, compile(await readFile(new URL('../../assets/tabs/autohide.js', import.meta.url), 'utf8'), ports, '({ initTabAutoHide, renderTabAutoHide, closeTabAutoHide })')); } catch (error: any) { if (error.code !== 'ENOENT') throw error; }
+  try { Object.assign(ports, compile(await readFile(new URL('../../assets/tabs/autohide.js', import.meta.url), 'utf8'), ports, '({ initTabAutoHide, renderTabAutoHide, closeTabAutoHide, TAB_BAR_HEIGHT })')); } catch (error: any) { if (error.code !== 'ENOENT') throw error; }
   const cx: any = { notify: vi.fn(), stop_propagation() {}, focus_handle: () => ({ focus() {} }), spawn: (fn: Function) => fn(cx), timer: { after: (ms: number, fn: Function) => { const id = setTimeout(() => fn(cx), ms); return { cancel: () => clearTimeout(id) }; } } };
   const Tabs = compile(source, ports, 'Tabs'), view = initView(new Tabs(), cx);
   const render = () => view.render(cx);
@@ -56,47 +56,56 @@ test('the resting strip replaces the tab row without resizing any terminal', asy
   expect(s.byId('tabs-popup')?.styles.content).toBeUndefined();
   expect(s.calls).toEqual([]);
 });
-test('enter reveals a 42 pixel anchored row without a layout command', async () => {
+test('enter reveals a 36 point anchored row without a layout command', async () => {
   const s = await scene(); s.enter();
-  expect(s.byId('tabs-revealed')?.styles.h).toEqual([42]);
+  expect(s.byId('tabs-revealed')?.styles.h).toEqual([36]);
   expect(s.byId('tab-a')).toBeDefined();
   expect(s.byId('tabs-popup')?.styles.anchor).toEqual(['top_left']);
   expect(s.calls).toEqual([]);
 });
-test('the overlay leaves room at the right edge instead of shifting over the sidebar', async () => {
+test('the overlay matches the entire measured work strip', async () => {
   vi.useFakeTimers(); const s = await scene(); s.event('tabs-strip', 'on_size_change', { width: 792, height: 6 }); s.enter(); vi.advanceTimersByTime(16);
-  expect(s.byId('tabs-slide')?.styles.w).toEqual([776]);
+  expect(s.byId('tabs-slide')?.styles.w).toEqual([792]);
   s.event('tabs-strip', 'on_size_change', { width: 592, height: 6 });
-  expect(s.byId('tabs-slide')?.styles.w).toEqual([576]); expect(s.byId('tabs-revealed')?.styles.w).toEqual([576]);
+  expect(s.byId('tabs-slide')?.styles.w).toEqual([592]); expect(s.byId('tabs-revealed')?.styles.w).toEqual([592]);
   expect(s.calls).toEqual([]);
 });
 
-test('the bar fades in with a short drop and floats as a rounded bordered panel', async () => {
+test('the bar fades in at a fixed native offset with square full-height controls', async () => {
   vi.useFakeTimers(); const s = await scene(); s.event('tabs-strip', 'on_size_change', { width: 792, height: 6 }); s.enter();
   const holder = () => s.byId('tabs-slide'), bar = () => s.byId('tabs-revealed');
   expect(holder()?.items.map((item: any) => item.styles.id?.[0])).toEqual(['tabs-revealed']);
   expect(holder()?.styles.opacity).toEqual([0]); expect(holder()?.styles.transition).toEqual(['opacity', { duration: SLIDE, easing: 'ease-out' }]);
-  expect(s.byId('tabs-popup')?.styles.absolute).toBeDefined(); expect(s.byId('tabs-popup')?.styles.top).toEqual([4]);
-  expect(s.byId('tabs-popup')?.styles.transition).toEqual(['top', { duration: SLIDE, easing: 'ease-out' }]);
+  expect(s.byId('tabs-popup')?.styles.absolute).toBeDefined(); expect(s.byId('tabs-popup')?.styles.top).toEqual([8]);
+  expect(s.byId('tabs-popup')?.styles.transition).toBeUndefined();
   expect(holder()?.styles.w).toEqual([0]); expect(holder()?.styles.h).toEqual([0]); expect(bar()?.styles.invisible).toBeDefined();
   vi.advanceTimersByTime(16);
-  expect(holder()?.styles.opacity).toEqual([1]); expect(s.byId('tabs-popup')?.styles.top).toEqual([10]);
-  expect(bar()?.styles.rounded).toEqual([10]); expect(bar()?.styles.border_1).toBeDefined(); expect(bar()?.styles.border_color).toEqual(['#38383a']);
-  // Eight pixels clear on both sides, so every corner shows.
-  expect(s.byId('tabs-popup')?.styles.left).toEqual([8]); expect(bar()?.styles.w).toEqual([776]); expect(holder()?.styles.w).toEqual([776]);
-  expect(bar()?.styles.h).toEqual([42]); expect(holder()?.styles.h).toEqual([42]);
+  expect(holder()?.styles.opacity).toEqual([1]); expect(s.byId('tabs-popup')?.styles.top).toEqual([8]);
+  expect(s.byId('tabs-popup')?.styles.left).toEqual([0]); expect(holder()?.styles.w).toEqual([792]);
+  expect(bar()?.styles.rounded).toBeUndefined(); expect(bar()?.styles.border_1).toBeUndefined();
+  expect(bar()?.styles.h).toEqual([36]); expect(holder()?.styles.h).toEqual([36]);
+  const first = s.byId('tab-a'), last = s.byId('tab-b'), add = s.byId('tab-new');
+  expect(first?.styles).toMatchObject({ h_full: [], border_r: [1], border_color: ['#38383a'], bg: ['#ffffff19'] });
+  expect(first?.styles.rounded).toBeUndefined();
+  expect(s.byId('tab-accent-a')?.styles).toMatchObject({ top: [0], h: [2], bg: [colors.accent] });
+  expect(s.byId('tab-accent-b')).toBeUndefined(); expect(last?.styles.bg).toEqual([colors.chrome]);
+  expect(add?.styles.size).toEqual([36]); expect(add?.styles.rounded).toBeUndefined();
+  const tabIds = nodes(s.byId('tab-scroll')).map(node => node.styles.id?.[0]).filter(id => id === 'tab-a' || id === 'tab-b' || id === 'tab-new');
+  expect(tabIds).toEqual(['tab-a', 'tab-b', 'tab-new']);
+  expect(s.byId('tabs-bottom-rule')?.styles).toMatchObject({ bottom: [0], h: [1], bg: ['#38383a'] });
+  for (const id of ['panel-files', 'panel-changes', 'panel-spider']) expect(s.byId(id)).toBeUndefined();
 });
 test('the popup hit area follows only the visible bar through fade-out', async () => {
   vi.useFakeTimers(); const s = await scene(); s.event('tabs-strip', 'on_size_change', { width: 792, height: 6 });
   expect(s.byId('tabs-popup')?.styles.content).toBeUndefined();
   s.enter(); vi.advanceTimersByTime(16);
-  expect(s.byId('tabs-slide')?.styles.w).toEqual([776]);
-  expect(s.byId('tabs-slide')?.styles.h).toEqual([42]);
+  expect(s.byId('tabs-slide')?.styles.w).toEqual([792]);
+  expect(s.byId('tabs-slide')?.styles.h).toEqual([36]);
   expect(s.byId('tabs-revealed')?.styles.left ?? [0]).toEqual([0]);
   expect(s.byId('tabs-revealed')?.styles.top ?? [0]).toEqual([0]);
   s.leave(); vi.advanceTimersByTime(300);
-  expect(s.byId('tabs-slide')?.styles.w).toEqual([776]);
-  expect(s.byId('tabs-slide')?.styles.h).toEqual([42]);
+  expect(s.byId('tabs-slide')?.styles.w).toEqual([792]);
+  expect(s.byId('tabs-slide')?.styles.h).toEqual([36]);
   vi.advanceTimersByTime(SLIDE);
   expect(s.byId('tabs-popup')?.styles.content).toBeUndefined();
   expect(s.byId('tab-a')).toBeUndefined();
@@ -106,7 +115,7 @@ test('leaving fades the bar out before removing it and re-entry brings it back',
   vi.advanceTimersByTime(300); expect(s.leaving()).toBe(true);
   vi.advanceTimersByTime(SLIDE - 1); expect(s.full()).toBe(true);
   s.enter(); vi.advanceTimersByTime(SLIDE); expect(s.full()).toBe(true); expect(s.leaving()).toBe(false);
-  vi.advanceTimersByTime(16); expect(s.byId('tabs-popup')?.styles.top).toEqual([10]);
+  vi.advanceTimersByTime(16); expect(s.byId('tabs-popup')?.styles.top).toEqual([8]);
   s.leave(); vi.advanceTimersByTime(300 + SLIDE); expect(s.full()).toBe(false);
 });
 test('leaving waits 300 milliseconds and re-entry cancels the pending hide', async () => {
@@ -197,31 +206,20 @@ test('releasing a drag over a terminal dismisses the bar without selecting a tab
   expect(s.calls).toEqual([]);
 });
 
-test('an external tab change flashes for 1.5 seconds and rapid changes restart it', async () => {
+test('neither a keyboard tab switch nor changing spaces reveals the bar', async () => {
   vi.useFakeTimers(); const s = await scene(); s.render();
   s.space.tabs[0]!.active = false; s.space.tabs[1]!.active = true; s.render();
-  expect(s.full()).toBe(true); vi.advanceTimersByTime(1000);
-  s.space.tabs[0]!.active = true; s.space.tabs[1]!.active = false; s.render();
-  vi.advanceTimersByTime(1499); expect(s.full()).toBe(true);
-  vi.advanceTimersByTime(1); expect(s.leaving()).toBe(true); vi.advanceTimersByTime(SLIDE); expect(s.full()).toBe(false);
-});
-test('switching spaces does not flash the bar, and a tab change in the new space still does', async () => {
-  vi.useFakeTimers(); const s = await scene(); s.render();
-  s.space.id = 'two'; s.space.tabs = [{ id: 'c', name: 'Third', active: true }, { id: 'd', name: 'Fourth', active: false }]; s.render();
-  vi.advanceTimersByTime(16); expect(s.full()).toBe(false);
+  expect(s.full()).toBe(false); vi.advanceTimersByTime(16); expect(s.full()).toBe(false);
+  s.space.id = 'two'; s.space.tabs = [{ id: 'c', name: 'Third', active: true }]; s.render();
   vi.advanceTimersByTime(2000); expect(s.full()).toBe(false);
-  s.space.tabs[0]!.active = false; s.space.tabs[1]!.active = true; s.render();
-  expect(s.full()).toBe(true);
-  vi.advanceTimersByTime(1500); expect(s.leaving()).toBe(true); vi.advanceTimersByTime(SLIDE); expect(s.full()).toBe(false);
 });
-test('a tab change during fade-out reveals the flash and hides after it ends', async () => {
+test('a keyboard switch cannot interrupt fade-out, but entering the bar can', async () => {
   vi.useFakeTimers(); const s = await scene(); s.enter(); vi.advanceTimersByTime(16); s.leave();
   vi.advanceTimersByTime(350); expect(s.leaving()).toBe(true);
   s.space.tabs[0]!.active = false; s.space.tabs[1]!.active = true; s.render();
+  vi.advanceTimersByTime(16); expect(s.leaving()).toBe(true);
+  s.event('tabs-revealed', 'on_hover', true);
   vi.advanceTimersByTime(16); expect(s.byId('tabs-slide')?.styles.opacity).toEqual([1]);
-  vi.advanceTimersByTime(1483); expect(s.byId('tabs-slide')?.styles.opacity).toEqual([1]);
-  vi.advanceTimersByTime(1); expect(s.leaving()).toBe(true);
-  vi.advanceTimersByTime(SLIDE); expect(s.full()).toBe(false);
 });
 test.each(['context', 'newMenu', 'renameTab', 'hold'] as const)('%s during fade-out reveals and holds the bar', async action => {
   vi.useFakeTimers(); const s = await scene(); s.enter(); vi.advanceTimersByTime(16); s.leave();

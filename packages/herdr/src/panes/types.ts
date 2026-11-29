@@ -113,7 +113,7 @@ export type ResolvedPaneFolder =
   | { status: 'mapped'; cwd: string; exists: true };
 export type RemotePaneRequest =
   | { version: 1; op: 'handshake'; protocol: number; buildDigest: string }
-  | { version: 1; op: 'list'; cursor: string | null }
+  | { version: 1; op: 'list'; cursor: string | null; consoleCores?: readonly CoreId[] }
   | { version: 1; op: 'locate-folder'; cwd: string }
   | { version: 1; op: 'resolve-folder'; repoKey: string; workspaceId: string; relativeCwd: string }
   | { version: 1; op: 'launch-viewer'; sessionId: SessionId; generation: Generation; runId: RunId; leaseId: string }

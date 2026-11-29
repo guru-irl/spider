@@ -10,6 +10,24 @@ export interface CliRequestOptions {
   processObserver?: { started(pid: number): void; exited(pid: number): void };
 }
 
+function hcErrorContext(argv: readonly string[]): { command?: string; address?: string } {
+  const command = argv[0];
+  switch (command) {
+    case 'get': case 'read': case 'kill': case 'rm': case 'label': case 'keep': case 'send': {
+      let index = 1;
+      if (command === 'send') {
+        while (argv[index] === '--json' || argv[index] === '--force') index++;
+      }
+      const address = argv[index];
+      return address && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}(?:\/[A-Za-z0-9][A-Za-z0-9._:-]{0,255})?$/.test(address)
+        ? { command, address } : { command };
+    }
+    // These commands do not address an existing terminal. Do not inspect their operands.
+    case 'run': case 'server': case 'machine': case 'file': case 'exec': case 'ls': return { command };
+    default: return {};
+  }
+}
+
 export async function invokeCli(binary: string, argv: readonly string[], env: Readonly<NodeJS.ProcessEnv>, maxBytes: number = cliReplyByteLimit(argv), input?: Buffer, options: CliRequestOptions = {}): Promise<unknown> {
   const timeoutMs = options.timeoutMs ?? 15_000;
   if (!Number.isFinite(timeoutMs) || timeoutMs < 0 || timeoutMs > 2_147_483_647) throw new HerdrError('invalid-cli-deadline', 'CLI deadline must be a finite nonnegative timer duration');
@@ -61,7 +79,7 @@ export async function invokeCli(binary: string, argv: readonly string[], env: Re
         }
         try {
           const error = object(object(parseJson(Buffer.concat(stderr))).error);
-          reject(new HerdrError(text(error.kind), text(error.message), { exitCode: code, signal, hint: error.hint }));
+          reject(new HerdrError(text(error.kind), text(error.message), { exitCode: code, signal, hint: error.hint, ...hcErrorContext(argv) }));
         } catch { reject(new HerdrError('cli-exit', `CLI exited with ${code ?? signal}`, { exitCode: code, signal, stderr: Buffer.concat(stderr).toString('utf8'), stdout: Buffer.concat(stdout).toString('utf8') })); }
         return;
       }

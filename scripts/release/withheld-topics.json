@@ -1,0 +1,12 @@
+[
+  "\\bsoak\\b",
+  "\\bprovision(?:ing|ed|s)?\\b",
+  "\\bhub\\b",
+  "\\bmirror\\b",
+  "\\bsync\\b",
+  "\\bpair(?:ing|ed|s)?\\b",
+  "\\b(?:remote|hosted)[\\s-]+subagents?\\b",
+  "\\bdevtunnel\\b",
+  "\\bcodespaces?\\b",
+  "\\bdev[\\s-]+box(?:es)?\\b"
+]

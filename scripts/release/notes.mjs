@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
+import ts from 'typescript';
 import { addsRoamingGuide, describeCommit, git, previousTag, readHistory, tagVersion } from './history.mjs';
 
 const AREAS = new Map([
@@ -17,6 +18,46 @@ const scopes = new Map([...AREAS].flatMap(([area, aliases]) => aliases.map(scope
 const maintenance = new Set(['test', 'ci', 'chore', 'docs']);
 const ASSET = 'guru-irl-spider.tgz';
 const NOTES_ASSET = 'release-notes.md';
+const withheld = JSON.parse(readFileSync(new URL('./withheld-topics.json', import.meta.url), 'utf8'))
+  .map(pattern => new RegExp(pattern, 'i'));
+const hasWithheldTopic = text => withheld.some(pattern => pattern.test(text));
+
+// The catalog is the source of the shipped model preferences. Fail closed if
+// its declaration stops being a literal object of literal string arrays.
+function shippedModelIds() {
+  const path = new URL('../../packages/models/src/catalog.ts', import.meta.url);
+  const source = ts.createSourceFile('catalog.ts', readFileSync(path, 'utf8'), ts.ScriptTarget.Latest, true);
+  const declarations = source.statements.filter(ts.isVariableStatement)
+    .flatMap(statement => statement.declarationList.declarations)
+    .filter(declaration => ts.isIdentifier(declaration.name) && declaration.name.text === 'TIER_PREFERENCE');
+  const initializer = declarations[0]?.initializer;
+  if (declarations.length !== 1 || !initializer || !ts.isObjectLiteralExpression(initializer) || !initializer.properties.length) {
+    throw new Error('Cannot read shipped model preferences');
+  }
+  const ids = new Set();
+  for (const property of initializer.properties) {
+    if (!ts.isPropertyAssignment(property) || !ts.isArrayLiteralExpression(property.initializer) || !property.initializer.elements.length) {
+      throw new Error('Cannot read shipped model preferences');
+    }
+    for (const element of property.initializer.elements) {
+      if (!ts.isStringLiteral(element)) throw new Error('Cannot read shipped model preferences');
+      ids.add(element.text.split('/').at(-1).toLowerCase());
+    }
+  }
+  return ids;
+}
+
+function checkPublicText(text) {
+  const allowedModels = shippedModelIds();
+  for (const line of text.split(/\r?\n/)) {
+    const tokens = line.match(/[a-z0-9][a-z0-9._-]*/gi) ?? [];
+    const unsafeModel = tokens.map(token => token.replace(/\.+$/, '').toLowerCase()).some(token =>
+      (/gpt-6\./.test(token) || /claude-/.test(token) || /-(?:terra|sol|luna)/.test(token)) && !allowedModels.has(token));
+    if (hasWithheldTopic(line) || /\/Users\//i.test(line) || /\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.local\b/i.test(line) || unsafeModel) {
+      throw new Error(`Unsafe public release text: ${line}`);
+    }
+  }
+}
 
 function clean(text) {
   return text.replace(/(?:\s*\(#\d+\))+$/, '')
@@ -40,9 +81,18 @@ function sentence(text, fromSubject = false) {
 function noteData(commits) {
   const groups = new Map([...AREAS.keys()].map(area => [area, []]));
   const highlights = [];
+  const withheldCounts = new Map([...AREAS.keys()].map(area => [area, 0]));
   let maintenanceCount = 0;
   for (const raw of commits) {
     const commit = describeCommit(raw);
+    if (hasWithheldTopic(commit.subject)) {
+      if (!commit.breaking && maintenance.has(commit.type)) maintenanceCount++;
+      else if (commit.userFacing) {
+        const area = commit.type === 'perf' ? 'Performance' : scopes.get(commit.scope) ?? 'Fixes';
+        withheldCounts.set(area, withheldCounts.get(area) + 1);
+      }
+      continue;
+    }
     for (const trailer of commit.trailers) {
       const text = sentence(trailer);
       if (text) highlights.push(text);
@@ -56,7 +106,7 @@ function noteData(commits) {
     const text = sentence(commit.detail, true) || 'See the commit for details.';
     groups.get(area).push({ ...commit, text });
   }
-  return { groups, highlights, maintenanceCount };
+  return { groups, highlights, maintenanceCount, withheldCounts };
 }
 
 export function readCuratedReleaseNotes(tag, head, cwd) {
@@ -73,11 +123,11 @@ export function readCuratedReleaseNotes(tag, head, cwd) {
   return { opening, highlights: bullets.map(line => line.replace(/^-\s+/, '')) };
 }
 
-function paragraph(groups, highlights, curated) {
+function paragraph(groups, highlights, curated, withheldCounts) {
   if (curated) return curated.opening;
   if (highlights.length) return highlights.slice(0, 2).join(' ');
-  const areas = [...groups].filter(([, changes]) => changes.length).map(([area]) => area);
-  const count = [...groups.values()].reduce((total, changes) => total + changes.length, 0);
+  const areas = [...groups].filter(([area, changes]) => changes.length || withheldCounts.get(area)).map(([area]) => area);
+  const count = [...groups].reduce((total, [area, changes]) => total + changes.length + withheldCounts.get(area), 0);
   if (!count) return 'This release has no user-facing changes.';
   const names = areas.length === 1 ? areas[0] : `${areas.slice(0, -1).join(', ')} and ${areas.at(-1)}`;
   return `This release has ${count} user-facing ${count === 1 ? 'change' : 'changes'} in ${names}.`;
@@ -87,10 +137,11 @@ function render({ tag, repo, commits, prs = new Map(), roamingGuide = false, cur
   const root = `https://github.com/${repo}`;
   const release = `${root}/releases/download/${tag}`;
   const source = `npm:@guru-irl/spider@${root}/releases/latest/download/${ASSET}`;
+  if (curated) checkPublicText([curated.opening, ...curated.highlights].join('\n'));
   const data = noteData(commits);
-  const { groups, maintenanceCount } = data;
+  const { groups, maintenanceCount, withheldCounts } = data;
   const highlights = curated?.highlights ?? data.highlights;
-  const lines = [`# Spider ${tag}`, '', paragraph(groups, highlights, curated), ''];
+  const lines = [`# Spider ${tag}`, '', paragraph(groups, highlights, curated, withheldCounts), ''];
   if (highlights.length || compact) {
     lines.push('## Highlights', '', ...highlights.slice(0, highlightLimit).map(text => `- ${text}`));
     if (highlights.length > highlightLimit) lines.push('- More highlights are in the full release notes.');
@@ -99,9 +150,11 @@ function render({ tag, repo, commits, prs = new Map(), roamingGuide = false, cur
   }
   if (compact) lines.push('## Changes', '');
   for (const [area, changes] of groups) {
-    if (!changes.length) continue;
+    const hidden = withheldCounts.get(area);
+    const count = changes.length + hidden;
+    if (!count) continue;
     if (compact) {
-      lines.push(`- ${area}: ${changes.length} ${changes.length === 1 ? 'change' : 'changes'}`);
+      lines.push(`- ${area}: ${count} ${count === 1 ? 'change' : 'changes'}`);
       continue;
     }
     lines.push(`## ${area}`, '');
@@ -111,6 +164,7 @@ function render({ tag, repo, commits, prs = new Map(), roamingGuide = false, cur
       if (pr) links.push(`[PR #${pr}](${root}/pull/${pr})`);
       lines.push(`- ${text} ${links.join(' · ')}`);
     }
+    if (hidden) lines.push(`- and ${hidden} internal roaming ${hidden === 1 ? 'change' : 'changes'}.`);
     lines.push('');
   }
   if (compact) lines.push('', `[Download the full release notes](${release}/${NOTES_ASSET}).`, '');
@@ -123,7 +177,9 @@ function render({ tag, repo, commits, prs = new Map(), roamingGuide = false, cur
     `To pin this release, install \`npm:@guru-irl/spider@${release}/guru-irl-spider-${tagVersion(tag)}.tgz\` instead.`, '',
     'Verify either tarball against `SHA256SUMS`.', '', 'If you use roaming, upgrade every machine together.');
   if (roamingGuide) lines.push('', `[Read the roaming upgrade guide](${root}/blob/${tag}/docs/guide/roaming-upgrade.md) before upgrading.`);
-  return `${lines.join('\n')}\n`;
+  const text = `${lines.join('\n')}\n`;
+  checkPublicText(text);
+  return text;
 }
 
 export const renderNotes = options => render(options);

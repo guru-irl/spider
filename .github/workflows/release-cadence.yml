@@ -1,0 +1,91 @@
+name: Release cadence
+
+on:
+  schedule:
+    - cron: '0 17 * * 2,5'
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Override the version bump
+        type: choice
+        options: [auto, patch, minor]
+        default: auto
+      dry_run:
+        description: Build, smoke-test, and render notes without creating a tag or release
+        type: boolean
+        default: true
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      sha: ${{ steps.plan.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26.4.0'
+      - name: Plan release
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUMP: ${{ inputs.bump }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: node scripts/release/plan.mjs
+
+  tag:
+    needs: plan
+    if: needs.plan.outputs.tag != '' && !inputs.dry_run && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+      - name: Push annotated tag for the verified commit
+        id: push
+        env:
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+          RELEASE_SHA: ${{ needs.plan.outputs.sha }}
+        run: |
+          MAIN_SHA=$(git ls-remote --exit-code origin refs/heads/main | cut -f1)
+          if [ "$MAIN_SHA" != "$RELEASE_SHA" ]; then
+            echo 'Skipped: main advanced after the release plan.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            tag -a "$RELEASE_TAG" "$RELEASE_SHA" -m "Spider $RELEASE_TAG"
+          git push origin "refs/tags/$RELEASE_TAG"
+          echo 'tagged=true' >> "$GITHUB_OUTPUT"
+    outputs:
+      tagged: ${{ steps.push.outputs.tagged }}
+
+  release:
+    needs: [plan, tag]
+    # The repository-token tag push does not start workflows. Call Release here.
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.tag != '' && (inputs.dry_run || needs.tag.outputs.tagged == 'true') }}
+    uses: ./.github/workflows/release.yml
+    permissions:
+      contents: write
+      actions: read
+      pull-requests: read
+    with:
+      tag: ${{ needs.plan.outputs.tag }}
+      dry_run: ${{ inputs.dry_run == true }}

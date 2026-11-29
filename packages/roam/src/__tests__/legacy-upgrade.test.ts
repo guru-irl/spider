@@ -25,6 +25,16 @@ import { revokeMachine } from "../revocation";
 import type { Peer, Transport } from "../contracts";
 import { MessageStore, type MessageRoute } from "../../../subagents/src/message-store";
 
+const serviceFixture = vi.hoisted(() => ({ loaded: false }));
+vi.mock("node:child_process", async importOriginal => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  return { ...actual, spawnSync: (...args: Parameters<typeof actual.spawnSync>) => {
+    if (args[0] === "/usr/bin/systemctl") return { status: 0, stderr: "", stdout: serviceFixture.loaded && args[1]?.includes("list-units")
+      ? "spider-pair-pair-1-host.service loaded active running old pair\n" : "", signal: null };
+    return Reflect.apply(actual.spawnSync, undefined, args);
+  } };
+});
+
 const pairPathFault = vi.hoisted(() => ({ file: null as string | null, queue: null as string | null, queueReads: 0,
   beforeReadDirectory: null as null | { path: string; run: () => void },
   afterStat: null as null | { path: string; run: () => void }, order: null as null | { path: string; count: number } }));
@@ -65,6 +75,7 @@ const roots: string[] = [];
 const hub = "11111111-1111-4111-8111-111111111111";
 const box = "22222222-2222-4222-8222-222222222222";
 afterEach(() => {
+  serviceFixture.loaded = false;
   pairPathFault.file = null; pairPathFault.queue = null; pairPathFault.queueReads = 0; pairPathFault.order = null;
   pairPathFault.beforeReadDirectory = null; pairPathFault.afterStat = null;
   vi.unstubAllEnvs();
@@ -95,6 +106,19 @@ function replica(root: string, key: string) {
   } finally { db.close(); }
   return file;
 }
+
+it("box doctor reports a loaded pair service even without a unit file", async () => {
+  const f = fixture();
+  vi.stubEnv("HOME", f.root);
+  writeFileSync(join(f.root, "roam", "config.json"), JSON.stringify({ enabled: false, role: "box", machineId: hub,
+    hubMachineId: box, coreUnit: "fixture.service" }), { mode: 0o600 });
+  serviceFixture.loaded = true;
+  const io = { out: vi.fn(), err: vi.fn() };
+  expect(await main(["roam", "doctor", "--json"], io)).toBe(1);
+  expect(JSON.parse(io.out.mock.calls.at(-1)![0]).value.diagnostics).toEqual(expect.arrayContaining([
+    expect.objectContaining({ severity: "block", reason: expect.stringMatching(/legacy-upgrade-blocked.*legacy intercom pair unit/) }),
+  ]));
+});
 
 it("reports an invalid home-action cancellation state as unverified", async () => {
   const f = fixture(), global = openDb(join(f.root, "spider.db"));

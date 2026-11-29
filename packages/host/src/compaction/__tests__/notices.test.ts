@@ -1,19 +1,13 @@
 import { expect, test } from 'vitest';
 import { setup } from './harness.js';
 
-// A registry miss must leave a readable id, not a provider prefix or an exception.
-test.each([true, false])('compaction notices use display names when known: registry=%s', async known => {
+test('auto-compaction starts without a separate notification', async () => {
   const f = setup();
-  const session = f.ctx.model;
-  const originalFind = f.registry.find;
-  f.registry.find = (provider: string, id: string) => known
-    ? (id === session.id && provider === session.provider ? session : originalFind(provider, id))
-    : undefined;
-  f.ctx.compact = (options: any) => options.onComplete({ details: { summaryModel: 'fixture-provider/summary-model' } });
+  let started = false;
+  f.ctx.compact = (options: any) => { started = true; options.onComplete({ details: { summaryModel: 'fixture-provider/summary-model' } }); };
   await f.handlers.get('agent_end')({}, f.ctx);
-  expect(f.notices.map((notice: any) => notice.text)).toEqual([
-    `Auto-compacting ${known ? 'Session' : 'session-model'} at 60.0% (threshold 50%)`,
-  ]);
+  expect(started).toBe(true);
+  expect(f.notices).toEqual([]);
 });
 
 test('an unmanaged completion emits no success notice', async () => {
@@ -22,7 +16,7 @@ test('an unmanaged completion emits no success notice', async () => {
   f.registry.find = () => model;
   f.ctx.compact = (options: any) => options.onComplete({ details: {} });
   await f.handlers.get('agent_end')({}, f.ctx);
-  expect(f.notices.map((notice: any) => notice.text)).toEqual(['Auto-compacting Session at 60.0% (threshold 50%)']);
+  expect(f.notices).toEqual([]);
 });
 
 test('managed-summary failure names the configured model', async () => {

@@ -293,8 +293,9 @@ function npmStructuredFields() {
 }
 async function npmCommand(step: NpmDiagnostic["step"], file: string, argv: string[], env: NodeJS.ProcessEnv, timeout: number): Promise<void> {
   const capture = npmStructuredFields();
+  const ionice = spawnSync("/bin/sh", ["-c", "command -v ionice >/dev/null 2>&1"], { env, stdio: "ignore", timeout: 5000 }).status === 0;
   let child: ReturnType<typeof spawn>;
-  try { child = spawn(file, argv, { env, stdio: ["ignore", "ignore", "pipe"], detached: process.platform !== "win32" }); }
+  try { child = spawn("nice", ["-n", "19", ...(ionice ? ["ionice", "-c3"] : []), file, ...argv], { env, stdio: ["ignore", "ignore", "pipe"], detached: process.platform !== "win32" }); }
   catch { throw new NpmInstallFailure({ step, exitCode: null, signal: null, npmCode: null, packageName: null }); }
   let streamError = false, timedOut = false;
   child.stderr?.on("data", (chunk: Buffer) => capture.write(chunk));
@@ -333,7 +334,7 @@ async function npmCommand(step: NpmDiagnostic["step"], file: string, argv: strin
     });
   });
   const fields = capture.finish();
-  if (result.error && ["ENOENT", "ENOTDIR"].includes(result.error.code ?? "")) {
+  if (result.status === 127 || result.error && ["ENOENT", "ENOTDIR"].includes(result.error.code ?? "")) {
     try { realpathSync(file); } catch (error) {
       if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) bad("npm-not-found");
     }

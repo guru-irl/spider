@@ -43,6 +43,7 @@ function fixture({ short = false, chunkBytes = DEFAULT_LIMITS.chunkBytes, spawnC
   const root = mkdtempSync(join(scratch, short ? "pa-" : "provision-adapter-")); roots.push(root);
   const home = join(root, "home"), globalRoot = join(home, "global"), agentDir = join(home, "agent"), npmPrefix = join(home, "prefix"), unitDir = join(home, "units"), bin = join(home, "bin");
   for (const dir of [home, globalRoot, agentDir, npmPrefix, unitDir, bin]) mkdirSync(dir, { recursive: true, mode: 0o700 });
+  symlinkSync("/usr/bin/nice", join(bin, "nice"));
   mkdirSync(join(globalRoot, "roam"), { mode: 0o700 });
   writeFileSync(join(globalRoot, "roam", "machine.json"), JSON.stringify({ version: 1, machineId: "11111111-1111-4111-8111-111111111111", label: "box-1.invalid" }), { mode: 0o600 });
   const releaseSha = createHash("sha256").update("fixture archive").digest("hex");
@@ -159,6 +160,25 @@ function releaseNpm(f: ReturnType<typeof fixture>, requireCpu = false, output?: 
   writeFileSync(join(f.bin, "npm"), npm, { mode: 0o700 });
   return log;
 }
+
+it.each([false, true])("runs both npm installs at low priority (ionice available: %s)", async hasIonice => {
+  const f = fixture(), npmLog = releaseNpm(f), priorityLog = join(f.root, "priority-calls");
+  unlinkSync(join(f.bin, "nice"));
+  writeFileSync(join(f.bin, "nice"), `#!/bin/sh\nprintf 'nice:%s:%s:%s\\n' "$1" "$2" "$3" >> '${priorityLog}'\nshift 2\nexec "$@"\n`, { mode: 0o700 });
+  if (hasIonice) writeFileSync(join(f.bin, "ionice"), `#!/bin/sh\nprintf 'ionice:%s:%s\\n' "$1" "$2" >> '${priorityLog}'\nshift\nexec "$@"\n`, { mode: 0o700 });
+  await expect(create!(f.options).installRelease(f.peer, f.input)).resolves.toMatchObject({ pi: f.peer.pi, cli: f.peer.cli });
+  const npm = readFileSync(npmLog, "utf8").trim().split("\n").map(line => JSON.parse(line));
+  expect(npm.map(call => call.args)).toEqual([
+    ["install", "--global", "--prefix", f.npmPrefix, "--no-audit", "--no-fund", "@earendil-works/pi-coding-agent@1.2.0"],
+    ["install", "--prefix", join(f.npmPrefix, "spider-releases", f.input.sha256), "--no-audit", "--no-fund", join(f.globalRoot, "roam/provision/op-1/release-release.tgz")],
+  ]);
+  expect(npm.map(call => [call.root, call.cuda, call.color, call.loglevel])).toEqual(Array(2).fill([f.globalRoot, "skip", "false", "notice"]));
+  const executable = join(f.bin, "npm");
+  expect(existsSync(priorityLog)).toBe(true);
+  expect(readFileSync(priorityLog, "utf8").trim().split("\n")).toEqual(hasIonice
+    ? ["nice:-n:19:ionice", `ionice:-c3:${executable}`, "nice:-n:19:ionice", `ionice:-c3:${executable}`]
+    : [`nice:-n:19:${executable}`, `nice:-n:19:${executable}`]);
+}, 10_000);
 
 function releaseNpmWithDefaultModes(f: ReturnType<typeof fixture>, oldUmask = false) {
   const log = join(f.root, "npm-calls"), mask = join(f.root, "pi-umask");
@@ -689,7 +709,7 @@ it("reports an npm launch failure when npm exists but its interpreter is missing
   await expect(adapter.installRelease(f.peer, f.input)).rejects.toMatchObject({ code: "npm-install-failed" });
   const receipt = JSON.parse(readFileSync(join(f.globalRoot, "roam", "provision", "op-1", "release-receipt.json"), "utf8"));
   expect(receipt).toMatchObject({ state: "failed", reason: "npm-install-failed", diagnostic: {
-    step: "pi", exitCode: null, signal: null, npmCode: null, packageName: null,
+    step: "pi", exitCode: 127, signal: null, npmCode: null, packageName: null,
   } });
   expect(receipt).not.toHaveProperty("stderrTail");
 }, 10_000);

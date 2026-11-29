@@ -40,7 +40,9 @@ const environment: NodeJS.ProcessEnv = {
 };
 for (const key of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_CONFIG", "GIT_CONFIG_COUNT"]) delete environment[key];
 
+let gitCommandCount = 0;
 function command(cwd: string, argv: readonly string[], options?: { env?: Readonly<NodeJS.ProcessEnv>; stdin?: Buffer }): Buffer {
+  if (argv[0] === "git") gitCommandCount++;
   return execFileSync(argv[0], argv.slice(1), {
     cwd, env: { ...environment, ...options?.env }, input: options?.stdin, stdio: [options?.stdin ? "pipe" : "ignore", "pipe", "pipe"],
   });
@@ -68,6 +70,8 @@ let templateSparse: WorkspaceSnapshot, templateSparseArtifact: string;
 let templateSparseFull: WorkspaceSnapshot, templateSparseFullArtifact: string;
 let templatePreparedDigest: string, templateSparsePreparedDigest: string;
 let sparseInstalled: Awaited<ReturnType<typeof interruptedInstalledFixture>>;
+let nonSparseInstalled: Awaited<ReturnType<typeof interruptedInstalledFixture>>;
+let nonSparseRun: WorkspaceImportPorts["run"];
 beforeAll(async () => {
   templateRoot = mkdtempSync(join(dirname(scratchDbPath("workspace-template")), "workspace-template-"));
   const source = join(templateRoot, "source"), origin = join(templateRoot, "origin.git");
@@ -123,9 +127,11 @@ beforeAll(async () => {
   buildSparseTemplate();
   await buildPreparedTemplate();
   await buildSparsePreparedTemplate();
+  await buildNonSparseInstalledTemplate();
 }, 60000);
 afterAll(() => {
   if (sparseInstalled) rmSync(sparseInstalled.f.root, { recursive: true, force: true });
+  if (nonSparseInstalled) rmSync(nonSparseInstalled.f.root, { recursive: true, force: true });
   if (templateRoot) rmSync(templateRoot, { recursive: true, force: true });
 });
 
@@ -237,6 +243,24 @@ async function buildSparsePreparedTemplate(): Promise<void> {
   writeFileSync(config, readFileSync(config, "utf8").replaceAll(join(f.root, "origin.git"), join(templateRoot, "origin.git")));
   roots.splice(roots.indexOf(f.root), 1);
   sparseInstalled = installed;
+}
+
+async function buildNonSparseInstalledTemplate(): Promise<void> {
+  const f = fixture(), snapshot = { ...f.snapshot, worktreeConfig: "[core]\n\tsparseCheckout = false\n" };
+  nonSparseInstalled = await interruptedInstalledFixture(f, snapshot);
+  nonSparseRun = f.ports.run;
+  cpSync(f.root, join(templateRoot, "non-sparse-installed"), { recursive: true });
+  roots.splice(roots.indexOf(f.root), 1);
+}
+
+function restoredNonSparseInstalledFixture(): typeof nonSparseInstalled {
+  // Journal checksums include the checkout path, so restore the backup in place.
+  const f = nonSparseInstalled.f;
+  rmSync(f.root, { recursive: true, force: true });
+  cpSync(join(templateRoot, "non-sparse-installed"), f.root, { recursive: true });
+  f.ports.run = nonSparseRun;
+  f.calls.length = 0;
+  return nonSparseInstalled;
 }
 
 interface Fixture {
@@ -1090,9 +1114,10 @@ it("restores an installed checkout when a hidden sparse path loses its skip bit"
   expect(recovery?.result.workingApplied).toBe(true);
 }, 5000);
 
-it("restores an installed non-sparse checkout when a skip bit was set", async () => {
-  const f = fixture(), target = { ...f.snapshot, worktreeConfig: "[core]\n\tsparseCheckout = false\n" };
-  const { snapshot, prepareWorkspace } = await interruptedInstalledFixture(f, target);
+it.sequential("restores an installed non-sparse checkout when a skip bit was set", async () => {
+  const beforeFixture = gitCommandCount;
+  const { f, snapshot, prepareWorkspace } = restoredNonSparseInstalledFixture();
+  expect(gitCommandCount - beforeFixture).toBe(0);
   git(f.destination, "update-index", "--skip-worktree", "--", "tracked.txt");
   expect(git(f.destination, "ls-files", "-t", "--", "tracked.txt")).toBe("S tracked.txt");
   expect(git(f.destination, "rev-parse", "HEAD")).toBe(snapshot.head);
@@ -1106,12 +1131,17 @@ it("restores an installed non-sparse checkout when a skip bit was set", async ()
   expect(recovery?.result.workingApplied).toBe(true);
 }, 5000);
 
-it.each(["non-cone", "defaulted-cone", "non-sparse"] as const)("resumes a verified %s checkout without fetching", async kind => {
-  const f = fixture(), base = kind === "non-sparse" ? f.snapshot : sparseSnapshot(f);
-  const snapshot = kind === "non-sparse" ? { ...base, worktreeConfig: "[core]\n\tsparseCheckout = false\n" }
-    : kind === "defaulted-cone" ? { ...base, worktreeConfig: "[core]\n\tsparseCheckout = true\n", sparse: { enabled: true, cone: null } }
-    : { ...base, worktreeConfig: "[core]\n\tsparseCheckout = true\n\tsparseCheckoutCone = false\n", sparse: { enabled: true, cone: false } };
-  const { prepareWorkspace } = await interruptedInstalledFixture(f, snapshot);
+it.sequential.each(["non-cone", "defaulted-cone", "non-sparse"] as const)("resumes a verified %s checkout without fetching", async kind => {
+  let installed: Awaited<ReturnType<typeof interruptedInstalledFixture>>;
+  if (kind === "non-sparse") {
+    installed = restoredNonSparseInstalledFixture();
+  } else {
+    const f = fixture(), base = sparseSnapshot(f);
+    const snapshot = kind === "defaulted-cone" ? { ...base, worktreeConfig: "[core]\n\tsparseCheckout = true\n", sparse: { enabled: true, cone: null } }
+      : { ...base, worktreeConfig: "[core]\n\tsparseCheckout = true\n\tsparseCheckoutCone = false\n", sparse: { enabled: true, cone: false } };
+    installed = await interruptedInstalledFixture(f, snapshot);
+  }
+  const { f, snapshot, prepareWorkspace } = installed;
   const run = f.ports.run;
   f.ports.run = async (cwd, argv, options) => {
     if (argv[0] === "git" && (argv[1] === "fetch" || argv[1] === "bundle")) throw new Error("import source offline");

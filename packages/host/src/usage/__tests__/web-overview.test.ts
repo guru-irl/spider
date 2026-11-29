@@ -38,6 +38,24 @@ function setup(get?: (path: string, params: URLSearchParams) => Promise<ApiEnvel
 }
 function fire(node: PlainElement | PlainDocument, type: string, props: Record<string, unknown> = {}) { const event = new Event(type, { cancelable: true }); for (const [k, v] of Object.entries(props)) Object.defineProperty(event, k, { value: v }); node.dispatchEvent(event); }
 describe("Overview v4", () => {
+  it("shows model names and keeps IDs in tooltips across the overview", async () => {
+    const id = "gpt-6.1-sol", name = "GPT 6.1 <Sol>";
+    const original = overviewFixture();
+    const d = JSON.parse(JSON.stringify(original).replaceAll(original.models[0]!.id, id)) as OverviewDataV4;
+    const s = setup(async () => ({ ...envelope(d), modelNames: { [id]: name } }), d); await settle();
+    const models = s.nodes().find(n => n.getAttribute("data-panel") === "models")!;
+    const label = descendants(models).find(n => n.className === "model-name mono" && n.textContent === name)!;
+    expect(label.getAttribute("title")).toBe(id);
+    expect(descendants(models).some(n => n.tagName === "Sol")).toBe(false);
+    expect(descendants(models).find(n => n.className === "stat-chip" && n.children[0]!.textContent === "Top")!.textContent).toContain(name);
+    const flow = s.nodes().find(n => n.getAttribute("data-panel") === "flow")!;
+    const node = descendants(flow).find(n => n.getAttribute("data-flow-node-model") === id)!;
+    expect(node.textContent).toContain(name);
+    expect(node.getAttribute("title")).toBe(id);
+    const daily = s.nodes().find(n => n.getAttribute("data-panel") === "daily")!;
+    expect(descendants(daily).some(n => n.textContent === name && n.getAttribute("title") === id)).toBe(true);
+    s.page.dispose();
+  });
   it("renders full-range chips, models as the legend and same-value chart tables", async () => {
     const s = setup(); await settle();
     expect(s.root.children[0]!.className).toBe("month-pace");

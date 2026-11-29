@@ -36,6 +36,30 @@ test('setup verifies a connected remote runtime without contacting its unconfigu
   expect(calls.filter(call => call.argv.includes('--on') && call.argv.some(arg => arg.includes('pane-installation-missing')))).toEqual([]);
 });
 
+test('doctor passes an old core that is only a remote runtime destination', async () => {
+  const f = await fixture();
+  const inventory = await f.h.cli(['machine', 'ls', '--json']) as { machines: Array<{ name: string; version: string }> };
+  inventory.machines.find(machine => machine.name === 'remote.invalid')!.version = '0.1.15';
+  await setupHerdr(f.request, f.parts);
+  await f.h.scenario({ steps: [{ argvPrefix: ['machine', 'ls'], reply: inventory }] });
+  try {
+    expect((await doctorHerdr(f.request, await f.ports.doctorParts(f.request))).failures).toEqual([]);
+    f.request.config.machines[0] = { ...f.request.config.machines[0], paneSource: true };
+    expect((await (await f.ports.doctorParts(f.request)).inspect('pane-core', f.request)).failures).toContainEqual(
+      expect.objectContaining({ code: 'pane-core-version' }));
+  } finally { await f.h.scenario({}); }
+});
+
+test('the pane floor ignores an old local core when the local source is disabled', async () => {
+  const f = await focusedSetupFixture({ coreTransport: 'socket', localOnly: true });
+  await f.h.scenario({ steps: [{ argvPrefix: ['server', 'status'], reply: { version: '0.1.15', core: { id: f.h.localCoreId } } }] });
+  const parts = await f.ports.doctorParts(f.request);
+  f.request.config.paneSource = false;
+  expect((await parts.inspect('pane-core', f.request)).failures).toEqual([]);
+  f.request.config.paneSource = true;
+  expect((await parts.inspect('pane-core', f.request)).failures).toContainEqual(expect.objectContaining({ code: 'pane-core-version' }));
+});
+
 test('a local opt-out skips endpoint planning, staging, and doctor probing', async () => {
   const f = await focusedSetupFixture({ coreTransport: 'socket', localOnly: true });
   f.request.config.paneSource = false;

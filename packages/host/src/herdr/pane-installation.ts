@@ -58,8 +58,8 @@ async function inspectPackage(root: string, allowMissingBuild = false): Promise<
   }
   if (writable.length) throw new PaneInstallationPermissionsError(writable);
 }
-async function ensurePrivateDirectory(path: string): Promise<void> {
-  try { await privateDirectory(path); await owned(path, true, 0o700); }
+async function ensureStateDirectory(path: string, mode?: number): Promise<void> {
+  try { await privateDirectory(path); await owned(path, true, mode); }
   catch { throw new HerdrError('pane-installation-unsafe', 'Installation state directory is not safely owned'); }
 }
 function checkRegistryFile(info: Stats): void {
@@ -89,7 +89,7 @@ export async function recordPaneInstallation(globalRoot: string, packageRoot: st
   try {
     const canonical = await realpath(packageRoot); await owned(canonical, true);
     const root = join(globalRoot, 'herdr');
-    await ensurePrivateDirectory(root);
+    await ensureStateDirectory(root);
     await withProcessLock(root, 'pane-installation', async () => {
       const registry = join(root, 'installation.json'), current = await readInstallation(registry);
       if (!current) await writePrivateJson(registry, { version: 1, packageRoot: canonical });
@@ -118,12 +118,12 @@ export async function stagePaneEndpointInstallation(globalRoot: string, packageR
   const canonical = await realpath(packageRoot), source = sourceEndpoint(canonical);
   await inspectPackage(canonical);
   const root = join(globalRoot, 'herdr'), registry = join(root, 'installation.json'), directory = join(root, 'endpoints');
-  await ensurePrivateDirectory(root);
+  await ensureStateDirectory(root);
   return withProcessLock(root, 'pane-installation', async () => {
     const current = await readInstallation(registry);
     const bytes = await readFile(source), digest = sha256(bytes), staged = join(root, endpointFile(digest));
     const next = nextInstallation(current, canonical, digest), writes: string[] = [];
-    await ensurePrivateDirectory(directory);
+    await ensureStateDirectory(directory, 0o700);
     let exists = true;
     try { await owned(staged, false, 0o600); } catch (error) { if (!isMissing(error)) throw error; exists = false; }
     // All publishers hold this lock. Rename a synced private temp only when this digest is absent.
@@ -157,7 +157,7 @@ export async function probeLocalPaneEndpoint(globalRoot: string, packageRoot: st
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw missingInstallation(); throw error; }
   await inspectPackage(canonical, true);
   const root = join(globalRoot, 'herdr');
-  await owned(root, true, 0o700);
+  await owned(root, true);
   const current = await readInstallation(join(root, 'installation.json'));
   if (!current?.endpoint) throw missingInstallation();
   const digest = recordedDigest(current);

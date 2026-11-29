@@ -147,6 +147,18 @@ describe("relocate", () => {
     expect(s.snapshots.size).toBe(2); expect(s.segments.size).toBe(2);
   });
 
+  it("queues the committed return home for the former source without waiting for it", async () => {
+    const s = state(), p = ports(s);
+    expect(await relocate(request, p)).toMatchObject({ ok: true, value: { home: { machineId: destination, epoch: 3 } } });
+    const requested: unknown[] = [];
+    const returning = { ...p, queueSourceSync(machineId: string) { requested.push({ machineId, home: s.home }); } };
+    expect(await relocate({ sessionId, destinationMachine: source }, returning)).toMatchObject({ ok: true, value: {
+      home: { machineId: source, epoch: 5, state: "running" }, disposition: "relocated",
+    } });
+    expect(requested).toEqual([{ machineId: destination, home: s.home }]);
+    expect(s.processes).toEqual(new Set([source]));
+  });
+
   it("retries a pending start only when exact confirmation is available", async () => {
     const s = state(), p = ports(s), start = p.start;
     p.start = async (...args) => {

@@ -1,7 +1,8 @@
 import { buildRuntimeArtifact } from '../../../herdr/src/__tests__/runtime-artifact.js';
 // SPDX-License-Identifier: MIT
 import { afterEach, expect, it, vi } from 'vitest';
-import { mkdir, readFile, writeFile, readdir, chmod, access } from 'node:fs/promises';
+import { cp, mkdir, readFile, writeFile, readdir, chmod, access } from 'node:fs/promises';
+import { cacheFixture, testBundleOptions } from '../../../../scripts/test-bundle-fixtures.mjs';
 import { join, relative } from 'node:path';
 import { paths } from '@spider/db-core';
 import { globalConfigForTest } from '../../../db-core/src/__tests__/global-config.testutil.js';
@@ -222,7 +223,11 @@ it('the parent opens a child job from its run journal with session and owner che
     const journal = createJobStore(join(f.config.globalRoot, 'herdr/jobs'), f.h.owner!.sessionId, run.id as never), before = await readFile(journal.path, 'utf8');
     store.finish(run.id, { status: 'done', result: 'child journal output' });
     vi.stubEnv('PI_SUBAGENT_CHILD', '0');
-    await build({ define: { 'import.meta.spiderHerdrRuntimeEntry': 'false', 'import.meta.spiderPaneEndpointEntry': 'false' }, configFile: false, logLevel: 'silent', ssr: { noExternal: [/^@spider\//] }, build: { ssr: fileURLToPath(new URL('../../../herdr/src/bin/cli.ts', import.meta.url)), outDir: join(f.h.root, 'dist/herdr'), emptyOutDir: false, minify: false, rollupOptions: { external: [/^@earendil-works\//, 'better-sqlite3', 'sqlite-vec'], output: { entryFileNames: 'cli.mjs' } } } });
+    const options = await testBundleOptions('herdr-child-cli');
+    const cached = await cacheFixture({ ...options, build: async outDir => {
+      await build({ define: { 'import.meta.spiderHerdrRuntimeEntry': 'false', 'import.meta.spiderPaneEndpointEntry': 'false' }, configFile: false, logLevel: 'silent', ssr: { noExternal: [/^@spider\//] }, build: { ssr: fileURLToPath(new URL('../../../herdr/src/bin/cli.ts', import.meta.url)), outDir, emptyOutDir: false, minify: false, rollupOptions: { external: [/^@earendil-works\//, 'better-sqlite3', 'sqlite-vec'], output: { entryFileNames: 'cli.mjs' } } } });
+    } });
+    await cp(cached, join(f.h.root, 'dist/herdr'), { recursive: true });
     parent = mountHerdr(pi as never, { packageRoot: f.h.root, actionContext: () => ({}), reportError: error => f.errors.push(error),
       views: { agents: { open: async () => {} }, todos: { handler: async () => {} }, usage: { handler: async () => {} }, memory: async () => {}, loop: { handler: async () => {} } },
       dataSource: { resolveRunDb: () => ({ db: openDbAt(resolvedPath, 'worktree'), dbPath: resolvedPath }), openApprovalDbs: () => ({ global: openDbAt(globalPath, 'global'), repo: null }), readUsage: async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null }), scheduler: { listTriggers: () => [], subscribe: () => () => {} } },

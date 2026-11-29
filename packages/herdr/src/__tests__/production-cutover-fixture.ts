@@ -9,6 +9,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { buildViteFixture as build } from '../../../../scripts/test-fixture-build.js';
+import { cacheFixture, testBundleOptions } from '../../../../scripts/test-bundle-fixtures.mjs';
 import { createHerdrHarness } from './isolated.js';
 import { writeFixturePaneEndpoint } from './endpoint-fixture.js';
 import { writePrivateJson } from '../sessions/registry.js';
@@ -32,7 +33,7 @@ async function buildFixturePrograms(): Promise<string> {
   const scratch = resolve('.spider/scratch');
   await mkdir(scratch, { recursive: true });
   const root = fixtureBuildRoot = await mkdtemp(join(scratch, 'cutover-build-'));
-  const source = join(root, 'entry.ts'), out = join(root, 'programs');
+  const source = join(root, 'entry.ts');
   const module = (path: string) => JSON.stringify(fileURLToPath(new URL(path, import.meta.url)));
   // The generated entry uses the real composition. Only the external app and pi are substituted.
   await writeFile(source, `
@@ -139,6 +140,8 @@ if(a[0]==='terminal-shell') {
       const value = JSON.parse(await fs.readFile(file, 'utf8'));
       if (value.kind === __KIND__) { value.seen = (value.seen ?? 0) + 1; await fs.writeFile(file, JSON.stringify(value)); if (value.seen === value.at) { value.kind = 'spent'; await fs.writeFile(file, JSON.stringify(value)); process.kill(process.pid, 'SIGKILL'); } }
     }`;
+  const options = await testBundleOptions('cutover', await readFile(source, 'utf8'));
+  return cacheFixture({ ...options, build: async out => {
   await build({ configFile: false, logLevel: 'silent', define: { 'import.meta.spiderHerdrRuntimeEntry': 'false', 'import.meta.spiderPaneEndpointEntry': 'false' }, ssr: { noExternal: true }, plugins: [{ name: 'journal-faults', transform(code, id) {
     if (id.endsWith('/host/src/herdr/ports.ts')) {
       const site = "const child = spawn(spawnRequest.argv[0], spawnRequest.argv.slice(1),";
@@ -169,7 +172,7 @@ if(a[0]==='terminal-shell') {
       return code.replace(site, match => match + fault.replace('__KIND__', "'installer'"));
     }
   } }], build: { ssr: source, outDir: out, emptyOutDir: false, rollupOptions: { external: id => id.startsWith('node:') || ['@earendil-works/', 'better-sqlite3', 'sqlite-vec', 'onnxruntime-', 'fastembed', '@huggingface/', '@xenova/', 'turndown', 'typebox'].some(prefix => id.startsWith(prefix)), output: { entryFileNames: 'cli.mjs' } } } });
-  return out;
+  } });
 }
 function sharedFixturePrograms(): Promise<string> { return fixturePrograms ??= buildFixturePrograms(); }
 afterAll(async () => { if (fixtureBuildRoot) await rm(fixtureBuildRoot, { recursive: true, force: true }); });

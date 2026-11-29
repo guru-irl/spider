@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile, utimes } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile, utimes } from "node:fs/promises";
 import { dirname as dirnameFixture, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFile, spawn } from "node:child_process";
@@ -35,12 +35,17 @@ export async function processFixtures() {
   const built = join(buildRoot, "bundle.mjs");
   async function buildBundle(outDir, buildId) {
   await mkdir(outDir, { recursive: true });
-  const { buildViteFixture: build } = await import("../../../../../../scripts/test-fixture-build.ts");
-  await build({ configFile: false, logLevel: "silent", define: { __SPIDER_BUILD__: JSON.stringify({ sha: buildId.split("@")[0], builtAt: buildId.split("@")[1], dirty: false, version: "test" }) }, ssr: { noExternal: true }, build: {
-    ssr: fileURLToPath(new URL(import.meta.url)), target: "node22", minify: false, outDir, emptyOutDir: false,
-    rollupOptions: { external: id => id.startsWith("node:") || ["better-sqlite3", "sqlite-vec", "vite"].includes(id),
-      output: { format: "es", entryFileNames: "bundle.mjs", codeSplitting: false } },
+  const { cacheFixture, testBundleOptions } = await import(/* @vite-ignore */ new URL("../../../../../../scripts/test-bundle-fixtures.mjs", import.meta.url).href);
+  const options = await testBundleOptions('usage-ssr', buildId);
+  const cached = await cacheFixture({ ...options, build: async out => {
+    const { buildViteFixture: build } = await import("../../../../../../scripts/test-fixture-build.ts");
+    await build({ configFile: false, logLevel: "silent", define: { __SPIDER_BUILD__: JSON.stringify({ sha: buildId.split("@")[0], builtAt: buildId.split("@")[1], dirty: false, version: "test" }) }, ssr: { noExternal: true }, build: {
+      ssr: fileURLToPath(new URL(import.meta.url)), target: "node22", minify: false, outDir: out, emptyOutDir: false,
+      rollupOptions: { external: id => id.startsWith("node:") || ["better-sqlite3", "sqlite-vec", "vite"].includes(id),
+        output: { format: "es", entryFileNames: "bundle.mjs", codeSplitting: false } },
+    } });
   } });
+  await cp(join(cached, "bundle.mjs"), join(outDir, "bundle.mjs"));
   createFixtureDashboard(undefined, join(outDir, "dashboard"));
   return join(outDir, "bundle.mjs");
   }

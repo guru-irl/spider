@@ -64,6 +64,7 @@ jobs:
         run: |
           node --test scripts/selection/test-bundle-cache.test.mjs
           node --test scripts/selection/test-bundles.test.mjs
+          node --test scripts/selection/generated-fixture-source.test.mjs
 
       - name: Check generated roaming SQL
         run: npm run check:roam-sql

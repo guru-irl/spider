@@ -4,7 +4,7 @@ import type { ExtensionAPI, MessageRenderer, Theme } from "@earendil-works/pi-co
 import { Text, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component } from "@earendil-works/pi-tui";
 import { intercomTerminalText } from "@spider/intercom/terminal-text";
 import type { Message, SessionInfo } from "@spider/intercom/types";
-import { cardDetailIndent, fitResultLines, flushLeft, icon, type IconStyle } from "@spider/ui";
+import { cardDetailIndent, cardTitleIcon, fitResultLines, flushLeft, icon, type IconStyle } from "@spider/ui";
 
 export { localMachineLabel } from "../../herdr/src/machine-label.js";
 
@@ -35,9 +35,9 @@ function callCard(
   const count = Array.isArray(args.attachments) ? args.attachments.length : 0;
   if (command === "intercom" && count) details += ` (${count} attachment${count === 1 ? "" : "s"})`;
   const preview = previewText(args.message);
-  const logo = icon(style, "spider");
-  const rows = [` ${theme.fg("toolTitle", logo)} ${theme.fg("toolTitle", theme.bold(command))} · ${theme.fg("muted", details)}`];
-  const indent = cardDetailIndent(style);
+  const titleIcon = cardTitleIcon(style, command);
+  const rows = [` ${theme.fg("toolTitle", titleIcon)} ${theme.fg("toolTitle", theme.bold(command))} · ${theme.fg("muted", details)}`];
+  const indent = cardDetailIndent();
   if (preview) rows.push(indent + theme.fg("dim", preview));
   return { render: width => fitResultLines(rows, width, true, indent.length), invalidate() {} };
 }
@@ -110,9 +110,8 @@ function resultCard(
     ? ` ${theme.fg(color, `${marker} `)}${theme.fg(failed ? "error" : "text", line)}`
     : `${indent}${theme.fg(failed ? "error" : "text", line)}`);
   if (strippedRoute && route?.alias) {
-    const detailIndent = cardDetailIndent(style);
-    rows.push(detailIndent + theme.fg("dim", `${icon(style, "arrowRight")} ${failed ? "tried" : routeVerb} via ${intercomTerminalText(route.alias)}`));
-    for (const skip of route.skips) rows.push(detailIndent + theme.fg("dim", intercomTerminalText(`${skip.relay} skipped: ${skip.reason}`)));
+    rows.push(indent + theme.fg("dim", `${icon(style, "arrowRight")} ${failed ? "tried" : routeVerb} via ${intercomTerminalText(route.alias)}`));
+    for (const skip of route.skips) rows.push(indent + theme.fg("dim", intercomTerminalText(`${skip.relay} skipped: ${skip.reason}`)));
   }
   if (parseWarning) rows.push(`${indent}${theme.fg("warning", `Structured reply parse issue: ${intercomTerminalText(parseMessage)}`)}`);
   if (command === "intercom" && expanded && details?.reason) {
@@ -138,12 +137,12 @@ class IncomingIntercomCard implements Component {
 
   render(width: number): string[] {
     const { from, message, replyCommand } = this.details;
-    const logo = icon(this.style, "spider");
-    const prefix = cardDetailIndent(this.style).slice(1);
+    const titleIcon = cardTitleIcon(this.style, "intercom");
+    const prefix = cardDetailIndent().slice(1);
     const bodyWidth = Math.max(1, width - prefix.length);
     const sender = from.name || from.id.slice(0, 8);
     const machine = from.remote ? from.machineAlias : this.localMachineName;
-    const title = `${this.theme.fg("toolTitle", logo)} ${this.theme.fg("toolTitle", this.theme.bold("intercom"))} · ${this.theme.fg("muted", intercomTerminalText(`from ${sender} · ${machine}`))}`;
+    const title = `${this.theme.fg("toolTitle", titleIcon)} ${this.theme.fg("toolTitle", this.theme.bold("intercom"))} · ${this.theme.fg("muted", intercomTerminalText(`from ${sender} · ${machine}`))}`;
     const lines = [truncateToWidth(title, width, "")];
     if (this.collapsed) {
       this.collapsedPreview ??= this.bodyText.replace(/\s+/g, " ").trim();

@@ -53,22 +53,23 @@ const remote = { remote: true, id: "remote-session", address: { sessionId: "remo
 const message = { id: "msg-id", timestamp: 0, replyTo: "parent-id", provenance: { type: "extension_outbox", extensionId: "ext-id", extensionName: "Notifier", requestId: "req-id" }, content: { text: "First line\nSecond line", attachments: [{ type: "snippet", name: "note.txt", content: "details" }] } };
 
 describe.each(["text", "nerd"] as const)("registered intercom cards in %s style", style => {
-  const logo = style === "nerd" ? "\u{F0BCA}  " : "◆ ";
+  const titleIcon = style === "nerd" ? "\uF1D8  " : "◆  ";
   const success = style === "nerd" ? "\u{F012C}  " : "✓ ";
   const failure = style === "nerd" ? "\u{F0156}  " : "× ";
   const warning = style === "nerd" ? "\u{F002A}  " : "▲ ";
-  const indent = style === "nerd" ? "    " : "   ";
+  const indent = "    ";
   const toolIndent = indent.slice(1);
+  const resultIndent = style === "nerd" ? "   " : "  ";
 
   it("renders send, ask, reply, and list calls with a bold title", async () => {
     const h = await fixture(style);
     const tool = h.tools.find(tool => tool.name === "intercom");
     for (const action of ["send", "ask", "reply"]) {
-      expect(call(tool, { action, to: "planner", message: "hello\nthere" })).toBe(`${logo}intercom · ${action} → planner\n${toolIndent}hello there`);
+      expect(call(tool, { action, to: "planner", message: "hello\nthere" })).toBe(`${titleIcon}intercom · ${action} → planner\n${toolIndent}hello there`);
     }
-    expect(call(tool, { action: "list" })).toBe(`${logo}intercom · list`);
+    expect(call(tool, { action: "list" })).toBe(`${titleIcon}intercom · list`);
     const title = call(tool, { action: "send", to: "planner" }, marked);
-    expect(title).toContain(`<toolTitle>${style === "nerd" ? "\u{F0BCA} " : "◆"}</toolTitle>`);
+    expect(title).toContain(`<toolTitle>${style === "nerd" ? "\uF1D8 " : "◆ "}</toolTitle>`);
     expect(title).toContain("<bold>intercom</bold>");
     expect(title).toContain("<muted>send → planner</muted>");
   });
@@ -94,7 +95,7 @@ describe.each(["text", "nerd"] as const)("registered intercom cards in %s style"
     expect(styled.every((line: string) => visibleWidth(line) <= width)).toBe(true);
     const output = tool.renderResult({ content: [{ type: "text", text: "alpha beta gamma delta epsilon zeta\nmore alpha beta gamma delta" }], details: {} },
       { isPartial: false, expanded: true }, plain, { args: { action: "send" }, isError: false, expanded: true }).render(width);
-    expect(output.slice(1).every((line: string) => line.startsWith(toolIndent))).toBe(true);
+    expect(output.slice(1).every((line: string) => line.startsWith(resultIndent))).toBe(true);
     expect(output.every((line: string) => visibleWidth(line) <= width)).toBe(true);
   });
 
@@ -136,7 +137,7 @@ describe.each(["text", "nerd"] as const)("registered intercom cards in %s style"
     const tool = h.tools.find(tool => tool.name === "intercom");
     const value = { content: [{ type: "text", text: "Message sent to planner\nsecond line" }], details: { delivered: true, path: "relay box", targetMachine: "box", relaySkips: ["other"] } };
     const before = structuredClone(value);
-    expect(result(tool, value, "send")).toBe(`${success}Message sent to planner\n${toolIndent}second line`);
+    expect(result(tool, value, "send")).toBe(`${success}Message sent to planner\n${resultIndent}second line`);
     expect(result(tool, { content: [{ type: "text", text: "not delivered" }], details: { delivered: false } }, "send")).toBe(`${failure}not delivered`);
     expect(result(tool, value, "list", false, true)).toBe("Intercom working...");
     expect(value).toEqual(before);
@@ -170,10 +171,10 @@ describe.each(["text", "nerd"] as const)("registered intercom cards in %s style"
     for (const expanded of [false, true]) {
       expect(result(tool, value, "ask", expanded, false, theme).split("\n")).toEqual([
         `${success}Reply from Alex:`,
-        `${toolIndent}First reply line`,
-        `${toolIndent}Second reply line`,
-        `${toolIndent}${dim("→ asked via ridge")}`,
-        `${toolIndent}${dim("summit skipped: busy")}`,
+        `${resultIndent}First reply line`,
+        `${resultIndent}Second reply line`,
+        `${resultIndent}${dim("→ asked via ridge")}`,
+        `${resultIndent}${dim("summit skipped: busy")}`,
       ]);
     }
     expect(value).toEqual(before);
@@ -189,7 +190,7 @@ describe.each(["text", "nerd"] as const)("registered intercom cards in %s style"
       "Path: relay ridge.\nsummit: busy.\nFinal reply line.",
     ]) {
       const output = result(tool, { content: [{ type: "text", text: `Reply from Alex:\n${body}` }], details }, "ask");
-      for (const line of body.replaceAll("**", "").split("\n")) expect(output).toContain(`${toolIndent}${line}`);
+      for (const line of body.replaceAll("**", "").split("\n")) expect(output).toContain(`${resultIndent}${line}`);
       expect(output).not.toContain("asked via ridge");
       expect(output).not.toContain("summit skipped: busy");
     }
@@ -260,7 +261,7 @@ describe.each(["text", "nerd"] as const)("registered intercom cards in %s style"
       content: [{ type: "text", text: `Reply from Alex:\nNo updates.\nPath: ${path}.` }],
       details: { delivery: "replied", path },
     };
-    expect(result(tool, value, "ask")).toBe(`${success}Reply from Alex:\n${toolIndent}No updates.`);
+    expect(result(tool, value, "ask")).toBe(`${success}Reply from Alex:\n${resultIndent}No updates.`);
   });
 
   it("shows a too-short relay ask timeout as an error without a route row", async () => {
@@ -277,7 +278,7 @@ describe.each(["text", "nerd"] as const)("registered intercom cards in %s style"
     const id = "12345678-abcdef";
     const value = { content: [{ type: "text", text: `Queued (ID ${id}) for planner\n(ID ${id}) still pending` }], details: { delivered: true, messageId: id, path: "direct", targetMachine: "box", relaySkips: ["skip"] } };
     const before = structuredClone(value);
-    expect(result(tool, value, "ask")).toBe(`${success}Queued for planner\n${toolIndent}still pending`);
+    expect(result(tool, value, "ask")).toBe(`${success}Queued for planner\n${resultIndent}still pending`);
     expect(result(tool, value, "ask", true)).toContain(id);
     expect(value).toEqual(before);
     const uncertain = { content: [{ type: "text", text: `Delivery could not be confirmed (ID ${id}). Check the recipient.` }], details: { delivered: false, messageId: id } };
@@ -293,9 +294,9 @@ describe.each(["text", "nerd"] as const)("registered intercom cards in %s style"
   it("renders the supervisor call, warning and multiline reply with aligned rows", async () => {
     const h = await fixture(style);
     const tool = h.tools.find(tool => tool.name === "contact_supervisor");
-    expect(call(tool, { reason: "need_decision", message: "please decide" })).toBe(`${logo}contact_supervisor · need_decision → planner\n${toolIndent}please decide`);
+    expect(call(tool, { reason: "need_decision", message: "please decide" })).toBe(`${titleIcon}contact_supervisor · need_decision → planner\n${toolIndent}please decide`);
     const warningResult = { content: [{ type: "text", text: "Reply from supervisor:\nUse stable API" }], details: { structuredReplyParseError: "invalid" } };
-    expect(result(tool, warningResult, "contact_supervisor")).toBe(`${warning}Reply from supervisor:\n${toolIndent}Use stable API\n${toolIndent}Structured reply parse issue: invalid`);
+    expect(result(tool, warningResult, "contact_supervisor")).toBe(`${warning}Reply from supervisor:\n${resultIndent}Use stable API\n${resultIndent}Structured reply parse issue: invalid`);
     expect(result(tool, warningResult, "contact_supervisor", false, true)).toBe("Waiting for supervisor...");
   });
 
@@ -318,13 +319,13 @@ describe.each(["text", "nerd"] as const)("registered intercom cards in %s style"
       const details = { from, message, replyCommand: "intercom reply" };
       const before = structuredClone(details);
       const collapsed = messageLines(render({ details }, { expanded: false }, plain));
-      expect(collapsed).toEqual([` ${logo}intercom · from ben · ${machine}`, `${indent}First line Second line`]);
+      expect(collapsed).toEqual([` ${titleIcon}intercom · from ben · ${machine}`, `${indent}First line Second line`]);
       const expanded = messageLines(render({ details }, { expanded: true }, plain));
-      expect(expanded[0]).toBe(` ${logo}intercom · from ben · ${machine}`);
+      expect(expanded[0]).toBe(` ${titleIcon}intercom · from ben · ${machine}`);
       for (const text of ["First line", "Second line", "To reply: intercom reply", "Attachment: note.txt", "Via extension: Notifier", "In reply to a message"]) expect(expanded).toContain(`${indent}${text}`);
       expect(expanded.join("\n")).not.toMatch(/msg-id|parent-id|ext-id|req-id|[╭╮╰╯│]/);
       const styledTitle = messageLines(render({ details }, { expanded: false }, marked))[0];
-      expect(styledTitle).toContain(`<toolTitle>${style === "nerd" ? "\u{F0BCA} " : "◆"}</toolTitle>`);
+      expect(styledTitle).toContain(`<toolTitle>${style === "nerd" ? "\uF1D8 " : "◆ "}</toolTitle>`);
       expect(styledTitle).toContain("<bold>intercom</bold>");
       expect(details).toEqual(before);
     }
@@ -366,8 +367,8 @@ it("draws half edges in the custom-message color without a filled edge row", asy
   const theme = { ...plain, bg: (_: string, value: string) => `\x1b[48;2;16;16;18m${value}\x1b[49m` };
   const rows = render({ details: { from: local, message } }, { expanded: false, outputPad: 1 }, theme).render(42);
   expect(rows[0]).toBe(`▗\x1b[38;2;16;16;18m${"▄".repeat(41)}\x1b[39m`);
-  expect(rows[1]).toMatch(/^\x1b\[48;2;16;16;18m▐\x1b\[48;2;16;16;18m ◆ intercom/u);
-  expect(rows[2]).toMatch(/^\x1b\[48;2;16;16;18m▐\x1b\[48;2;16;16;18m {3}First line Second line/u);
+  expect(rows[1]).toMatch(/^\x1b\[48;2;16;16;18m▐\x1b\[48;2;16;16;18m ◆  intercom/u);
+  expect(rows[2]).toMatch(/^\x1b\[48;2;16;16;18m▐\x1b\[48;2;16;16;18m {4}First line Second line/u);
   expect(rows.at(-1)).toBe(`▝\x1b[38;2;16;16;18m${"▀".repeat(41)}\x1b[39m`);
 });
 
@@ -382,11 +383,11 @@ it("uses the current icon style for registered tool and incoming-message rendere
   const render = h.renderers.get("intercom_message")!;
   const tool = h.tools.find(tool => tool.name === "intercom");
   const details = { from: local, message };
-  expect(call(tool, { action: "list" })).toBe("◆ intercom · list");
-  expect(messageLines(render({ details }, { expanded: false }, plain))[0]).toBe(" ◆ intercom · from ben · Desk-Mac");
+  expect(call(tool, { action: "list" })).toBe("◆  intercom · list");
+  expect(messageLines(render({ details }, { expanded: false }, plain))[0]).toBe(" ◆  intercom · from ben · Desk-Mac");
   h.setStyle("nerd");
-  expect(call(tool, { action: "list" })).toBe("\u{F0BCA}  intercom · list");
-  expect(messageLines(render({ details }, { expanded: false }, plain))[0]).toBe(" \u{F0BCA}  intercom · from ben · Desk-Mac");
+  expect(call(tool, { action: "list" })).toBe("\uF1D8  intercom · list");
+  expect(messageLines(render({ details }, { expanded: false }, plain))[0]).toBe(" \uF1D8  intercom · from ben · Desk-Mac");
   expect(render({}, { expanded: false }, plain)).toBeUndefined();
 });
 

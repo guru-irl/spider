@@ -27,11 +27,8 @@ Cache warms between user prompts share one dim notice. Move it below intervening
 ## Card layout
 
 1. Pi owns the transcript spacer and the default tool box. Notification renderers return their box without another spacer. Between adjacent tinted cards or sent-message bands, remove the spacer and the lower block's top edge; the upper block's bottom edge is the whole half-line gap, including across empty assistant turns. A tinted block's half edge is also the whole gap to adjacent plain or unboxed content; remove Pi's spacer on either side. In fullscreen, a reply's copy outline shares its seam with the next Spider card. Use Pi's `outputPad` when supplied. The fallback is one column. Replace blank top and bottom padding with half edges. Remove blank content rows next to the edges. Draw a status bar with `▗`, `▐`, and `▝` in the right half of column zero and leave one full cell before the content. Use `dim` for ordinary cards, `accent` for compaction, `warning` for warning and question escalations, and `error` for blocked escalations. Exec and subagent run cards use `dim` while running, `success` on success, and `error` on failure. Cancelled or killed runs stay `dim`. The sent-message band uses the same bar glyphs in the accent. Keep one cell of fill on the right by default, with no outline.
-2. A title is `<logo> <bold command>[ · details]`. Spider tool titles and the compaction title put the command in a square pill with bold `#101012` text on the bar color and one space on each side. Do not add `spider` to the title. Italics identify agent roles only, including roles in rows and overlays.
-3. Align status markers under the logo. Align detail rows under the title text,
-   including the Nerd Font pad cell. Run cards are an exception: align all run
-   body rows, including status markers, under the title text. Align the running
-   exec status there too. Do not draw a gutter glyph.
+2. A title is `<icon> <bold command>[ · details]`. Each tool uses its own icon, with one trailing blank cell in both icon styles. Exec uses `$` and slash-command cards use `/`. The spider web remains the brand mark. Spider tool titles and the compaction title put the command in a square pill with bold `#101012` text on the bar color and one space on each side. Do not add `spider` to the title. Italics identify agent roles only, including roles in rows and overlays.
+3. Align status markers under the title icon. Align detail rows under the title text, after the two-cell icon slot. Run cards are an exception: align all run body rows, including status markers, under the title text. Align the running exec status there too. Do not draw a gutter glyph.
 4. Start the body on the next line after a bare title. If the call has detail
    rows, put one blank line between those rows and the result. Separate
    multi-item blocks such as parallel runs with one blank line.
@@ -63,14 +60,14 @@ claim only their own targets and return `{ handled: true }` only there.
 The following example uses text icons. The command is bold in the UI.
 
 ```text
- ◆ exec
-   sqlite3 project.db 'SELECT seq, done, text FROM todos'
-   date '+%H:%M:%S'
-   … +6 more lines
+ $  exec
+    sqlite3 project.db 'SELECT seq, done, text FROM todos'
+    date '+%H:%M:%S'
+    … +6 more lines
 
  ✓ exit 0 · 4 lines
-   935|0|Check the packaging job with a fresh build directory.
-   … 3 more
+    935|0|Check the packaging job with a fresh build directory.
+    … 3 more
 ```
 
 ### Escalation example
@@ -78,7 +75,7 @@ The following example uses text icons. The command is bold in the UI.
 The command is bold and `worker` is italic in the UI.
 
 ```text
- ◆ escalation · tia-3 · worker
+ ◆  escalation · tia-3 · worker
  ▲ warning · The rebuild found two missing manifest entries. I will check
    the packaging logs before trying another build.
 ```
@@ -98,8 +95,7 @@ the review instruction below the summary when there is staged work.
 
 ### Compaction cards
 
-Use the moon in place of the spider logo. Align the title and body with the
-other cards, including the Nerd Font pad cell. Show the context before compaction
+Use the moon in the same two-cell slot as the tool icons. Align the title and body with the other cards. Show the context before compaction
 and Pi's estimate for the summary alone as two bars on the same scale. Round to
 an eighth of a cell so a small summary does not fill a whole cell. The summary
 estimate does not include the retained conversation. Show billing in a dim row

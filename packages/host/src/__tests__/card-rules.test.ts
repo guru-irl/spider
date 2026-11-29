@@ -1,6 +1,6 @@
 import { writeFileSync } from "node:fs";
 import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
-import { icon, type IconStyle } from "@spider/ui";
+import { cardTitleIcon, icon, type IconStyle } from "@spider/ui";
 import { expect, test } from "vitest";
 import { cardFixtures } from "./card-fixtures";
 
@@ -21,8 +21,8 @@ function bodyViolations(body: string[], fixture: Pick<Fixture, "name" | "verb" |
       if (!callGap && !itemGap && fixture.verb !== "escalation") failures.push(["blank inside item", `${i}: ${body[i + 1] ?? "<end>"}`]);
       continue;
     }
-    const columns = style === "nerd" ? /^ {1}(?:\S| {2}\S| {3}\S)/u : /^ {1}(?:\S| {2}\S)/u;
-    const detailIndent = " ".repeat(visibleWidth(` ${icon(style, "spider")} `));
+    const columns = /^ {1}(?:\S| {2}\S| {3}\S)/u;
+    const detailIndent = "    ";
     const runRow = fixture.verb === "run" && line.startsWith(detailIndent);
     const memoryIndent = fixture.verb === "recall" ? 14 : fixture.name === "control memory pending" ? 16 : 0;
     const memoryRow = memoryIndent > 0 && (/^ {2}(?:preference|convention|tool-quirk|failure|correction|insight)(?:\s|…)/u.test(line)
@@ -58,9 +58,9 @@ test("layout checks reject misplaced glyphs and invalid blank rows", () => {
       expect(bodyViolations([`   ${glyph} misplaced`], single, style)).toContainEqual(["glyph column", `   ${glyph} misplaced`]);
     }
   }
-  expect(bodyViolations(["    continuation"], single, "text")).toContainEqual(["columns", "    continuation"]);
+  expect(bodyViolations(["     continuation"], single, "text")).toContainEqual(["columns", "     continuation"]);
   expect(bodyViolations(["    continuation"], single, "nerd")).toEqual([]);
-  expect(bodyViolations(["   ✓ completed"], { ...single, verb: "run" }, "text")).toEqual([]);
+  expect(bodyViolations(["    ✓ completed"], { ...single, verb: "run" }, "text")).toEqual([]);
   expect(bodyViolations([" ✓ misplaced"], { ...single, verb: "run" }, "text")).toContainEqual(["run indent", " ✓ misplaced"]);
   expect(bodyViolations([" item", "", " detail"], single, "text").map(([rule]) => rule)).toContain("blank inside item");
   expect(bodyViolations([" item", "", "", " next"], single, "text").map(([rule]) => rule)).toContain("doubled spacer");
@@ -157,7 +157,8 @@ for (const fixture of fixtures) {
           const titleIndex = fixture.notification ? 1 : plain.findIndex(Boolean);
           // Raw tool fixtures use their own lead cell; notifications get it from the box.
           const title = plain[titleIndex]?.slice(1) ?? "";
-          const titlePrefix = `${icon(style, "spider")} ${fixture.verb}`;
+          const tool = fixture.name === "notification: command" || fixture.name === "notification: herdr-setup" ? "command" : fixture.verb;
+          const titlePrefix = `${cardTitleIcon(style, tool)} ${fixture.verb}`;
           // The full escalation title cannot fit in 20 columns even without its subject.
           if (width >= 30) {
             check("title", title === titlePrefix || title.startsWith(`${titlePrefix} `), title);
@@ -182,7 +183,7 @@ for (const fixture of fixtures) {
             const gap = body.indexOf("");
             check("call separator", fixture.callOnly ? gap === -1 : gap > 0 && Boolean(body[gap + 1]));
             const commandRows = gap === -1 ? body : body.slice(0, gap);
-            check("command indent", commandRows[0]?.startsWith(" ".repeat(visibleWidth(` ${icon(style, "spider")} `))) === true, commandRows[0]);
+            check("command indent", commandRows[0]?.startsWith("    ") === true, commandRows[0]);
           }
           for (const [rule, sample] of bodyViolations(body, fixture, style)) check(rule, false, sample);
           for (const line of plain) {

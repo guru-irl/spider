@@ -5,7 +5,7 @@
 // `context.args` are the call params; `result.details` is the structured payload.
 import { mixColors, parseColor, truncateToWidth, visibleWidth, stripTerminalSequences, wrapTextWithAnsi, type Component as PiComponent } from "@earendil-works/pi-tui";
 import type { Theme, ThemeToken } from "@earendil-works/pi-coding-agent";
-import { icon, reopenBackground, terminalOutput, type Component, type IconStyle } from "@spider/ui";
+import { cardTitleIcon, icon, reopenBackground, terminalOutput, type Component, type IconStyle } from "@spider/ui";
 import { isAgentModelRole, cachedLines, shortModel, renderRoleAccent, formatRunUsage, renderErrorResult, renderExecCall, renderExecResult, renderIndexResult, renderMessageResult, renderKillResult, renderTodoChecklist, renderStats, renderInsights, renderModels, renderConfig, renderBindResult, renderMigrateResult, renderEscalation, statusIcon, fitResultLines, cardDetailIndent, flushLeft, type ExecDetails, type ExecKind, type IndexDetails, type MessageDetails, type KillDetails, type TodoChecklistDetails, type BindDetails, type MigrateDetails, type StatsSummary, type InsightGraphView, type EscalationDetails, type ThemeAdapter, type PillVariant, type RunUsageCosts, type RunCostFormatter } from "@spider/ui";
 import {
   renderRememberResult,
@@ -116,7 +116,7 @@ function runBlock(t: T, r: RunLike, width: number, expanded: boolean, formatRunC
     if (r.name && r.name !== agent) subjects.push(t.bold(r.name));
     subjects.push(t.italic(renderRoleAccent(adaptTheme(t), agent, agent)));
   }
-  const indent = cardDetailIndent(t.iconStyle);
+  const indent = cardDetailIndent();
   const base = indent + glyph + (subjects.length ? ` ${subjects.join(sep)}` : "");
   const costText = r.costText ?? (r.usageCosts ? formatRunCost(r.usageCosts)
     : r.model?.startsWith("github-copilot/") ? "" : undefined);
@@ -170,7 +170,7 @@ function renderRun(t: T, details: any, expanded: boolean, formatRunCost: RunCost
   const runs: RunLike[] = Array.isArray(details?.runs) ? details.runs : details?.run ? [details.run] : [];
   return {
     render(width: number): string[] {
-      const indent = cardDetailIndent(t.iconStyle);
+      const indent = cardDetailIndent();
       const lines = runs.length ? [] : [indent + t.fg("muted", "(no runs)")];
       for (const [i, run] of runs.entries()) {
         if (i > 0) lines.push("");
@@ -281,9 +281,9 @@ function renderDoctor(t: T, details: any, expanded: boolean): Component {
         if (idx > 0) {
           const label = t.bold(c.slice(0, idx));
           const rest = t.fg("muted", c.slice(idx + 1).trim());
-          out.push(clipDoctor(`${cardDetailIndent(t.iconStyle)}${label}${t.fg("dim", ":")} ${rest}`, width));
+          out.push(clipDoctor(`${cardDetailIndent()}${label}${t.fg("dim", ":")} ${rest}`, width));
         } else {
-          out.push(clipDoctor(`${cardDetailIndent(t.iconStyle)}${t.fg("muted", c)}`, width));
+          out.push(clipDoctor(`${cardDetailIndent()}${t.fg("muted", c)}`, width));
         }
       }
       return fitResultLines(out, width, expanded, 3);
@@ -334,7 +334,7 @@ function renderControlModels(t: T, details: any, expanded: boolean): Component {
 }
 
 function detailRow(t: T, text: string, color = "toolOutput"): string {
-  return `${cardDetailIndent(t.iconStyle)}${t.fg(color, text)}`;
+  return `${cardDetailIndent()}${t.fg(color, text)}`;
 }
 
 function renderConfigErrors(t: T, details: any): string[] {
@@ -792,7 +792,7 @@ function renderSpiderResultBody(
       const publication = details.presentation === "panel-feed" ? " · panel feed" : "";
       return { render: w => fitResultLines([` ${t.fg("success", icon(t.iconStyle, "success"))} Notification stored${publication}`], w, expanded, 3), invalidate() {} };
     }
-    case "import": return wrapBespoke(renderImportResult(details as any, expanded, t.iconStyle));
+    case "import": return wrapBespoke(renderImportResult(details as any, expanded));
     case "control":
       if (sub === "pending") return wrapBespoke(renderPending((details as MemoryRecord[]).map(record => ({ ...record, content: nonblankLines(record.content).join(expanded ? "\n" : " ") })), expanded, adaptTheme(t)));
       if (sub === "doctor") return renderDoctor(t, details, expanded);
@@ -945,7 +945,7 @@ export function renderSpiderCall(args: any, theme: any, context: any, barColor?:
         suffix += t.fg("toolTitle", color && suffix === verb ? "· " : " · ") + (detail.agent ? t.italic(renderRoleAccent(adaptTheme(t), detail.text, detail.text)) : t.fg("toolTitle", detail.text));
       }
     }
-    const line = ` ${t.fg("toolTitle", icon(t.iconStyle, "spider"))}${color ? "" : " "}${suffix}`;
+    const line = ` ${t.fg("toolTitle", cardTitleIcon(t.iconStyle, context?.titleTool ?? label))}${color ? "" : " "}${suffix}`;
 
     // The call is visible before a result exists. Keep the commands here in both modes.
     const lines = isExecAction(action)
@@ -988,7 +988,7 @@ export function renderSubagentDone(message: any, options: NotificationOptions, t
       if (d.chain?.outcome === "complete" || d.chain?.outcome === "stopped") {
         const headline = d.chain.outcome === "complete" ? "chain complete"
           : `chain stopped at step ${d.chain.step} of ${d.chain.total}: ${d.chain.cause}`;
-        lines.push(...cardRow(cardDetailIndent(iconStyle), t.fg("toolTitle", headline), width, expanded));
+        lines.push(...cardRow(cardDetailIndent(), t.fg("toolTitle", headline), width, expanded));
       }
       return restoreCardBackground(lines, theme, background);
     },
@@ -999,10 +999,9 @@ export function renderSubagentDone(message: any, options: NotificationOptions, t
 }
 
 /** Transcript renderer for the `spider.command` message a slash command emits. Renders the
- *  SAME title + body a real spider tool call produces — renderSpiderCall + renderSpiderResult over
- *  the dispatch result normalized via toToolResult (so control's {ok,lines}/{details} shapes both
- *  populate result.details) — wrapped in the tool box, so /spider, /stats, /doctor look
- *  identical to the tool result. ctrl+o (options.expanded) expands. */
+ *  Same title and body as a tool call, with the slash prefix. Normalize the dispatch
+ *  result via toToolResult so both control result shapes populate result.details.
+ *  Ctrl+O (options.expanded) expands. */
 export function renderCommandOutput(message: any, options: NotificationOptions, theme: any, iconStyle?: IconStyle, modelName?: T["modelName"]): PiComponent {
   const d = message?.details;
   const args = d?.args ?? { action: "command" };
@@ -1014,7 +1013,7 @@ export function renderCommandOutput(message: any, options: NotificationOptions, 
     ["queued", "child-accepted", "accepted but not confirmed", "no reply yet, delivery unknown"].includes(details?.delivery ?? "")
     || details?.delivery === "broker-accepted" && details.recipientAcknowledged !== true
   );
-  const context = { args, expanded, isError: normalized.isError, isPartial: !normalized.isError && (Boolean(details?.warning) || pendingMessage), iconStyle, modelName };
+  const context = { args, expanded, isError: normalized.isError, isPartial: !normalized.isError && (Boolean(details?.warning) || pendingMessage), iconStyle, modelName, titleTool: "command" };
   const background = cardBackground(context);
   const box = createHalfBox(options.outputPad ?? 1, text => mkTheme(theme).bg(background, text), glyph => mkTheme(theme).fg("dim", glyph));
   const titleArgs = args.action ? args : { action: args.command ?? "command" };
@@ -1057,7 +1056,7 @@ export function renderOrganismEntry(entry: unknown, options: NotificationOptions
       const marker = icon(iconStyle, failed ? "failure" : state === "partial" ? "warning" : completed ? "success" : "open");
       const color = failed ? "error" : state === "partial" ? "warning" : completed ? "success" : "muted";
       const lines = [` ${t.fg(color, marker)} ${state}`];
-      const detail = (text: string) => `${cardDetailIndent(iconStyle)}${t.fg("toolOutput", text)}`;
+      const detail = (text: string) => `${cardDetailIndent()}${t.fg("toolOutput", text)}`;
       if (report) {
         lines[0] += t.fg("toolOutput", ` · ${report.memoryStaged} memories · ${report.skillsQueued === undefined && report.skillsStaged > 0 ? `${report.skillsStaged} skills staged` : `${report.skillsQueued ?? 0} skills queued`} · ${report.todosAdded} todos`);
         if (report.skipReason) lines.push(detail(report.skipReason));

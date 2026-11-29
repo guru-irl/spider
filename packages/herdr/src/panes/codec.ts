@@ -5,8 +5,9 @@ import { HERDR_LABELS } from '../contracts.js';
 import { localMachineLabel } from '../machine-label.js';
 import type { ConsoleId, CoreId, CoreIdentity, Generation, Owner, OwnerPlacement, PaneId, RunId, SessionId, SpaceId, TabId, TerminalAddress, TerminalId, TerminalSummary } from '../contracts.js';
 import { HerdrError, integer, object, parseTerminal } from '../client/parse.js';
-import type { LegacyPlacementState, PlacementState, PaneTargetLaunch, ManualPaneChoice, FolderChoice, MachineChoice, PaneActionOutcome, PaneAgentRow, PaneConsoleRow, PaneInventoryPage, PaneOpenIntent, PanePresentation, PaneServiceErrorReply, PaneServiceReply, PaneServiceRequest, PaneSlot, PaneTarget, PaneTerminalFacts, RemotePaneReply, RemotePaneRequest } from './types.js';
+import type { LegacyPlacementState, PlacementState, PaneTargetLaunch, ManualPaneChoice, FolderChoice, MachineChoice, PaneActionOutcome, PaneAgentRow, PaneConsoleRow, PaneInventoryPage, PaneOpenIntent, PanePresentation, PaneRoamOutcome, PaneRoamSessionRow, PaneRoamStatus, PaneServiceErrorReply, PaneServiceReply, PaneServiceRequest, PaneSlot, PaneTarget, PaneTerminalFacts, RemotePaneReply, RemotePaneRequest } from './types.js';
 export const PANE_REPLY_LIMIT: number = 1024 * 1024;
+export const PANE_ROAM_ROW_LIMIT = 128;
 const invalid = (message: string): never => { throw new HerdrError('invalid-pane-data', message); };
 export function paneText(value: unknown, empty = false): string {
   if (typeof value !== 'string' || (!empty && !value) || /[\x00-\x1f\x7f-\x9f]/.test(value) || Buffer.byteLength(value) > 16384) return invalid('Invalid pane text');
@@ -164,6 +165,20 @@ function cursor(value: unknown): string { const s = paneText(value); if (Buffer.
 function digest(value: unknown): string { const s = paneText(value); return /^[a-f0-9]{64}$/.test(s) ? s : invalid('Invalid build digest'); }
 function relativeCwd(value: unknown): string { const s = paneText(value, true); if (posix.isAbsolute(s) || win32.isAbsolute(s) || /^[A-Za-z]:/.test(s) || s.split(/[\\/]/).includes('..')) return invalid('Invalid checkout-relative folder'); return s; }
 function verifiedTarget(value: unknown): PaneTarget { const target = parsePaneTarget(value); if (target.kind !== 'terminal' && target.generation === null) return invalid('Unverified generation cannot authorize mutation'); return target; }
+function roamHomeEpoch(value: unknown): number {
+  const epoch = paneNumber(value);
+  return epoch > 0 ? epoch : invalid('Expected a positive home epoch');
+}
+const roamHomeState = (value: unknown): NonNullable<PaneRoamOutcome['homeState']> => tag(value, ['running', 'moving', 'stopped']);
+const roamStatus = (value: unknown): PaneRoamStatus => tag(value, ['running', 'stopping', 'stopped', 'stop-pending', 'starting', 'crash-loop', 'moving', 'owner-unverified']);
+const roamObservationFields = ['sessionId', 'status', 'reason', 'observedAt'] as const;
+function roamObservation(r: Record<string, unknown>) {
+  return { sessionId: paneId(r.sessionId), status: nullable(r.status, roamStatus), reason: nullable(r.reason, v => paneText(v, true)), observedAt: nullable(r.observedAt, paneNumber) };
+}
+function roamSessionRow(value: unknown): PaneRoamSessionRow {
+  const r = paneRecord(value, [...roamObservationFields, 'name', 'machineId', 'homeEpoch', 'homeState']);
+  return { ...roamObservation(r), name: nullable(r.name, v => paneText(v, true)), machineId: paneId(r.machineId), homeEpoch: roamHomeEpoch(r.homeEpoch), homeState: roamHomeState(r.homeState) };
+}
 export function parsePaneServiceRequest(value: unknown): PaneServiceRequest {
   bounded(value); const r = object(value); version(r); const base = { version: 1 as const, operationId: paneId(r.operationId) };
   const fields = ['version', 'operationId', 'op'];
@@ -172,6 +187,14 @@ export function parsePaneServiceRequest(value: unknown): PaneServiceRequest {
   switch (r.op) {
     case 'snapshot': check(); return { ...base, op: r.op };
     case 'ready-outcome': check('presentationId'); return { ...base, op: r.op, presentationId: paneId(r.presentationId) };
+    case 'roam-session-status': check('sessionId'); return { ...base, op: r.op, sessionId: paneId(r.sessionId) };
+    case 'roam-session-action': {
+      check('sessionId', 'action', 'machineId', 'homeEpoch', 'presentationId', 'expectedRevision');
+      const hasPresentation = 'presentationId' in r, hasRevision = 'expectedRevision' in r;
+      if (hasPresentation !== hasRevision) return invalid('Roaming presentation binding requires both ID and revision');
+      return { ...(hasPresentation ? bound() : base), op: r.op, sessionId: paneId(r.sessionId),
+        action: tag(r.action, ['stop', 'kill-now', 'start']), machineId: paneId(r.machineId), homeEpoch: roamHomeEpoch(r.homeEpoch) };
+    }
     case 'open': { check('intent', 'machineKey', 'coreId', 'machineId'); const intent = parsePaneOpenIntent(r.intent); if (intent.operationId !== base.operationId) return invalid('Creation operation differs'); return { ...base, op: r.op, intent, machineKey: paneText(r.machineKey), coreId: paneId(r.coreId) as CoreId, machineId: nullable(r.machineId, paneId) }; }
     case 'open-existing':
       if ('presentationId' in r) {
@@ -213,8 +236,14 @@ export function parseRemotePaneRequest(value: unknown): RemotePaneRequest {
 export function parsePaneServiceReply(value: unknown): PaneServiceReply {
   bounded(value); const r = object(value); version(r);
   if (r.kind === 'outcome') { paneRecord(r, ['version', 'kind', 'outcome']); return { version: 1, kind: r.kind, outcome: outcome(r.outcome) }; }
+  if (r.kind === 'roam-session-outcome') {
+    paneRecord(r, [...roamObservationFields, 'version', 'kind', 'operationId', 'machineId', 'homeEpoch', 'homeState', 'outcome']);
+    return { version: 1, kind: r.kind, operationId: paneId(r.operationId), ...roamObservation(r),
+      machineId: nullable(r.machineId, paneId), homeEpoch: nullable(r.homeEpoch, roamHomeEpoch), homeState: nullable(r.homeState, roamHomeState),
+      outcome: tag(r.outcome, ['complete', 'pending', 'refused']) };
+  }
   if (r.kind !== 'snapshot') return invalid('Unknown pane reply');
-  paneRecord(r, ['version', 'kind', 'revision', 'machines', 'presentations', 'rows', 'targetFacts', 'complete', 'omittedRows']);
+  paneRecord(r, ['version', 'kind', 'revision', 'machines', 'presentations', 'rows', 'targetFacts', 'complete', 'omittedRows', 'roamSessions']);
   const targetFacts: Record<string, PaneTerminalFacts> = Object.create(null);
   for (const [key, value] of Object.entries(object(r.targetFacts))) {
     if (!key.includes('/')) return invalid('Facts key must be core-qualified'); paneAddress(key);
@@ -223,7 +252,8 @@ export function parsePaneServiceReply(value: unknown): PaneServiceReply {
   }
   const complete = bool(r.complete), omittedRows = paneNumber(r.omittedRows);
   if (complete && omittedRows !== 0) return invalid('Complete display snapshot cannot omit rows');
-  return { version: 1, kind: r.kind, complete, omittedRows, revision: paneNumber(r.revision), machines: list(r.machines, parseMachineChoice), presentations: list(r.presentations, parsePanePresentation), rows: list(r.rows, parsePaneAgentRow), targetFacts };
+  return { version: 1, kind: r.kind, complete, omittedRows, revision: paneNumber(r.revision), machines: list(r.machines, parseMachineChoice), presentations: list(r.presentations, parsePanePresentation), rows: list(r.rows, parsePaneAgentRow), targetFacts,
+    ...('roamSessions' in r ? { roamSessions: list(r.roamSessions, roamSessionRow, PANE_ROAM_ROW_LIMIT) } : {}) };
 }
 export function isPaneServiceErrorCode(value: unknown): value is string {
   return typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/.test(value);

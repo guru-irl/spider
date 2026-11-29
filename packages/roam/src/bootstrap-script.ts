@@ -513,7 +513,9 @@ try {
       return { safe: fs.realpathSync(expected) === expected };
     } catch { return { safe: false }; }
   }
-  if (input.home !== home || !isDefault(process.env.PI_CODING_AGENT_DIR, process.cwd())) reply('custom');
+  const execOverride = process.env.PI_CODING_AGENT_DIR;
+  const execMatches = (input.agentDir !== undefined && !execOverride) || isDefault(execOverride, process.cwd());
+  if (input.home !== home || !execMatches) reply('custom');
   else {
     const status = configuredDirectoryStatus();
     if (status.failure) process.stdout.write(JSON.stringify({ version: 1, kind: 'agent-directory', error: 'unsafe-destination', details: status.failure }) + '\n');

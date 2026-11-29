@@ -209,7 +209,7 @@ describe("Startup artwork options", () => {
     expect(requestRender).toHaveBeenCalledTimes(updates);
   });
 
-  it("drops, spins a progressively larger logo web and leaves no spider at rest by default", () => {
+  it("drops, spins a progressively larger web and rests at the hub by default", () => {
     vi.useFakeTimers({ now: 0 });
     const { view, requestRender } = makeHeader({ reducedMotion: false });
     const sample = () => {
@@ -222,28 +222,28 @@ describe("Startup artwork options", () => {
     requestRender.mockImplementation(() => { frames.push(sample()); });
     vi.runAllTimers();
     const rest = sample();
-    const originalDuration = 2_952;
-    expect(rest.at).toBeGreaterThanOrEqual(originalDuration * 0.9);
-    expect(rest.at).toBeLessThanOrEqual(originalDuration * 1.1);
+    expect(rest.at).toBe(2_952);
+    expect(rest.art).not.toBe(frames.at(-2)?.art);
     expect(frames.slice(1).every(({ at }, i) => at - frames[i]!.at >= 1_000 / 14)).toBe(true);
     const spider = frames.filter(frame => frame.spiderCells > 0);
     expect(spider[0]?.spiderRow).toBeLessThan(3);
     expect(spider.some(frame => frame.spiderRow >= 7)).toBe(true);
-    expect(spider.at(-1)?.spiderRow).toBeLessThan(3);
     expect(spider.every(frame => frame.spiderCells <= 2)).toBe(true);
-    expect(rest.spiderCells).toBe(0);
+    expect(rest.spiderRow).toBe(7);
+    expect(rest.spiderCells).toBe(2);
     expect(frames.some(({ ink }) => ink > first.ink + 10 && ink < rest.ink - 10)).toBe(true);
     expect(rest.ink).toBeGreaterThan(first.ink + 30);
     expect(rest.art).not.toMatch(/[▀▄]/u);
   });
 
-  it("weaves the same web without showing a spider", () => {
+  it("weaves the web before revealing the resting spider in the last frame", () => {
     vi.useFakeTimers();
     const { view, requestRender } = makeHeader({ intro: "weave", reducedMotion: false });
-    const noSpider = () => expect(view.render(120).join("\n")).not.toContain(purpleSprite);
-    noSpider();
-    requestRender.mockImplementation(() => { noSpider(); });
+    const frames = [view.render(120).join("\n")];
+    requestRender.mockImplementation(() => { frames.push(view.render(120).join("\n")); });
     vi.runAllTimers();
+    expect(frames.slice(0, -1).every(frame => !frame.includes(purpleSprite))).toBe(true);
+    expect(frames.at(-1)).toContain(purpleSprite);
     expect(view.render(120)).toEqual(makeHeader({ intro: "spin" }).view.render(120));
   });
 
@@ -309,6 +309,8 @@ describe("Exit receipt", () => {
     const exit = ui.renderDocked(120, theme, { changes: { added: 0, removed: 0, partial: false }, timeMs: 0, compactions: 0 });
     expect(web(intro)?.length).toBeGreaterThan(30);
     expect(web(exit)).toEqual(web(intro));
+    expect(web(exit)).toContain(`${purpleSprite}⡵`);
+    expect(web(exit)).toContain(`${purpleSprite}⢮`);
     expect(vi.getTimerCount()).toBe(0);
   });
 });

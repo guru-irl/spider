@@ -47,11 +47,16 @@ export function validIntercomReadiness(value: unknown): value is IntercomReadine
     value.federation === (federation === "federation-v1") && (!value.legacyDrained || value.federation);
 }
 /** Diagnose each prerequisite independently; callers validate the evidence before using it. */
-export function intercomReadinessDiagnostics(value: IntercomReadiness): Array<{ severity: "warning" | "block"; reason: string; repairCommand: null }> {
+export function intercomReadinessDiagnostics(value: IntercomReadiness, options?: { allowDrainedOffline?: true }): Array<{ severity: "warning" | "block"; reason: string; repairCommand: null }> {
   const result: Array<{ severity: "warning" | "block"; reason: string; repairCommand: null }> = [];
   if (!value.intercomUnique) result.push({ severity: "block", reason: `intercom-settings-unique: ${value.intercomEvidence.settings}; global settings only; project-local settings are not checked.`, repairCommand: null });
   else result.push({ severity: "warning", reason: INTERCOM_UNIQUENESS_DESCRIPTION, repairCommand: null });
   for (const name of value.intercomEvidence.otherExtensions) result.push({ severity: "warning", reason: `intercom-other-extension: ${name} (not classified for intercom).`, repairCommand: null });
+  if (options?.allowDrainedOffline && value.intercomEvidence.settings === "settings-unique" &&
+      value.intercomEvidence.legacy === "legacy-drained-offline" && value.intercomEvidence.federation === "intercom-broker-unavailable") {
+    result.push({ severity: "warning", reason: "intercom-broker-offline: No active broker; no old pending asks were found.", repairCommand: null });
+    return result;
+  }
   if (!value.legacyDrained) result.push({ severity: "block", reason: `intercom-legacy-drained: ${value.intercomEvidence.legacy} (protocol-validated within the private agent directory).`, repairCommand: null });
   if (!value.federation) result.push({ severity: "block", reason: `intercom-federation: ${value.intercomEvidence.federation}.`, repairCommand: null });
   return result;

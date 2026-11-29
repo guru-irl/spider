@@ -3,6 +3,7 @@
   "files": [
     "packages/roam/src/__tests__/barriers.test.ts",
     "packages/roam/src/__tests__/freeze-journal.test.ts",
+    "packages/roam/src/__tests__/intercom-revocation-recovery.test.ts",
     "packages/roam/src/__tests__/machine-move-socket.test.ts",
     "packages/roam/src/__tests__/move-agent-guards.test.ts",
     "packages/roam/src/__tests__/move-checkout.test.ts",

@@ -33,6 +33,7 @@ import * as hubRuntime from "../hub";
 import * as intercomRuntime from "../intercom-runtime";
 import * as localDiagnostics from "../local-diagnostics";
 import * as upgradeInventory from "../legacy-upgrade";
+import * as pairUpgrade from "../legacy-pair-upgrade";
 import * as appModule from "@spider/herdr/client/app";
 import * as hcModule from "@spider/herdr/client/hc";
 import { createClientFixture } from "../../../herdr/src/__tests__/testutil";
@@ -744,6 +745,7 @@ it("disabled local doctor adds only real peer flag mismatches", async () => {
 }, 5000);
 
 it.each(["blocked", "unverified"] as const)("remote doctor shows a disabled peer's %s upgrade", async status => {
+  vi.spyOn(pairUpgrade, "inspectLegacyPairServices").mockReturnValue("legacy-upgrade-ready");
   const f = await fixture(HUB, undefined, false), remote = join(f.root, "peer");
   mkdirSync(join(remote, "roam"), { recursive: true, mode: 0o700 });
   writeFileSync(join(remote, "roam", "config.json"), JSON.stringify({ enabled: false, role: "box", machineId: BOX,

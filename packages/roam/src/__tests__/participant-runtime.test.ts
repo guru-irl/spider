@@ -10,6 +10,7 @@ import * as runtimeModule from "../runtime";
 import * as hubModule from "../production-hub";
 import * as localDiagnostics from "../local-diagnostics";
 import * as compatibility from "../diagnostics";
+import * as pairUpgrade from "../legacy-pair-upgrade";
 import { configureV0Service } from "../production-controls";
 import * as intercomRuntime from "../intercom-runtime";
 import * as intercomProduction from "../intercom-production";
@@ -648,6 +649,7 @@ it.each([
 }, 5000);
 
 it("resumes a stopped participant on a box with a different live legacy session", async () => {
+  vi.spyOn(pairUpgrade, "inspectLegacyPairServices").mockReturnValue("legacy-upgrade-ready");
   const f = fixture(false), root = f.global.root, authority = createRunningIntentAuthority(f.global.db);
   const location = f.global.db.prepare("SELECT file,cwd FROM roam_locations WHERE session_id='s-1'").get() as { file: string; cwd: string };
   await authority.set({ sessionId: "s-1", epoch: 2, desired: "stopped", suspended: null, ...location, moveId: "move-1" }, "stop-1",

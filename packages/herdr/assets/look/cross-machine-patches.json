@@ -122,8 +122,8 @@
         {
           "id": "b-tabs-entry-imports",
           "file": "main.js",
-          "anchor": "import { initTabAutoHide, renderTabAutoHide, closeTabAutoHide } from \"./autohide.js\";",
-          "replacement": "import { initTabAutoHide, renderTabAutoHide, closeTabAutoHide } from \"./autohide.js\";\nimport * as machineHerdr from \"herdr\";\nimport { openPickerFromHost } from \"./machines/actions.js\";"
+          "anchor": "import { initTabAutoHide, renderTabAutoHide, closeTabAutoHide, TAB_BAR_HEIGHT } from \"./autohide.js\";",
+          "replacement": "import { initTabAutoHide, renderTabAutoHide, closeTabAutoHide, TAB_BAR_HEIGHT } from \"./autohide.js\";\nimport * as machineHerdr from \"herdr\";\nimport { openPickerFromHost } from \"./machines/actions.js\";"
         },
         {
           "id": "b-tabs-plus-entry",
@@ -476,8 +476,8 @@
         {
           "id": "b-tabs-entry-imports",
           "file": "main.js",
-          "anchor": "import { initTabAutoHide, renderTabAutoHide, closeTabAutoHide } from \"./autohide.js\";",
-          "replacement": "import { initTabAutoHide, renderTabAutoHide, closeTabAutoHide } from \"./autohide.js\";\nimport * as machineHerdr from \"herdr\";\nimport { openPickerFromHost } from \"./machines/actions.js\";"
+          "anchor": "import { initTabAutoHide, renderTabAutoHide, closeTabAutoHide, TAB_BAR_HEIGHT } from \"./autohide.js\";",
+          "replacement": "import { initTabAutoHide, renderTabAutoHide, closeTabAutoHide, TAB_BAR_HEIGHT } from \"./autohide.js\";\nimport * as machineHerdr from \"herdr\";\nimport { openPickerFromHost } from \"./machines/actions.js\";"
         },
         {
           "id": "b-tabs-plus-entry",
@@ -824,8 +824,8 @@
         {
           "id": "b-tabs-entry-imports",
           "file": "main.js",
-          "anchor": "import { initTabAutoHide, renderTabAutoHide, closeTabAutoHide } from \"./autohide.js\";",
-          "replacement": "import { initTabAutoHide, renderTabAutoHide, closeTabAutoHide } from \"./autohide.js\";\nimport * as machineHerdr from \"herdr\";\nimport { openPickerFromHost } from \"./machines/actions.js\";"
+          "anchor": "import { initTabAutoHide, renderTabAutoHide, closeTabAutoHide, TAB_BAR_HEIGHT } from \"./autohide.js\";",
+          "replacement": "import { initTabAutoHide, renderTabAutoHide, closeTabAutoHide, TAB_BAR_HEIGHT } from \"./autohide.js\";\nimport * as machineHerdr from \"herdr\";\nimport { openPickerFromHost } from \"./machines/actions.js\";"
         },
         {
           "id": "b-tabs-plus-entry",
@@ -1054,7 +1054,7 @@
   },
   "checks": {
     "0.1.13": {
-      "recordsHash": "2c67b748c10fc63844aa8420a0dd07962748466fa57cb799dd5cbddd82143c1d",
+      "recordsHash": "738d297496b8d8bb27f33ac83d4a69ecd58bb8971736a3a8886c4adedb20040a",
       "inputHashes": {
         "agents/main.js": "b0eca7d735a8bedce82462c789c4e3b9f39514861758a851bb40ba41136a2bdf",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
@@ -1069,7 +1069,7 @@
         "pane/split-right.svg": "55b7bb600aad8463103f8848219ca8bcdc4cc620cdcb52325dde007f8275a637",
         "pane/unzoom.svg": "a061af514f83278f3b5f0bea6388b116ce66969897b202cd5709f4970b8750c6",
         "pane/zoom.svg": "e2d29d06235819c0b617029291adc8a9f4d31dc59264a50e97e55470e9ad2823",
-        "tabs/main.js": "3d4c39cd0b76d0bc989e2df1ed2c2e3deb031cfed3e7de7e73a95d89ee71b141",
+        "tabs/main.js": "ffccd1720988e650cde7abf4fa46b574adb1aafc7a456c9645c02b0fc2daf5cd",
         "tabs/mod.json": "bd2a09edf56933dd318e75ce134b2c48aed56010b825f3c936f92a995e686c4d",
         "tabs/win-close.svg": "bc46f314ea68818459856618e10f694e53cccd947b3069286f1988927e8a1fac",
         "tabs/win-max.svg": "d8f2df2b1c3b3416ab765be0ad0b6f453f4c89e0c01ac01e4e10bd12e01b109a",
@@ -1090,7 +1090,7 @@
         "pane/split-right.svg": "55b7bb600aad8463103f8848219ca8bcdc4cc620cdcb52325dde007f8275a637",
         "pane/unzoom.svg": "a061af514f83278f3b5f0bea6388b116ce66969897b202cd5709f4970b8750c6",
         "pane/zoom.svg": "e2d29d06235819c0b617029291adc8a9f4d31dc59264a50e97e55470e9ad2823",
-        "tabs/main.js": "65ecb2e97ab54674ed190ddd104683f1720712b86db9aac8c064afeaebb05cf1",
+        "tabs/main.js": "a7a7b37d267394909cacf12f333d5751909fb192bbee9c3f38e7304852dfa370",
         "tabs/mod.json": "bd2a09edf56933dd318e75ce134b2c48aed56010b825f3c936f92a995e686c4d",
         "tabs/win-close.svg": "bc46f314ea68818459856618e10f694e53cccd947b3069286f1988927e8a1fac",
         "tabs/win-max.svg": "d8f2df2b1c3b3416ab765be0ad0b6f453f4c89e0c01ac01e4e10bd12e01b109a",
@@ -1105,7 +1105,7 @@
       }
     },
     "0.1.16": {
-      "recordsHash": "4c80c09f9c59b536d6c7d3b1d84a706e0bf24f9c1fdb0ef225a72a4fe96d2f30",
+      "recordsHash": "309e625c7d33a0810c94cd27f3afa3f80062afd6c097a0865bccd6548a9512c0",
       "inputHashes": {
         "agents/main.js": "5cdc692aaf721c445a62faebcdfa6bf62311640d95576e79e1442cadc0cf4eab",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
@@ -1120,7 +1120,7 @@
         "pane/split-right.svg": "55b7bb600aad8463103f8848219ca8bcdc4cc620cdcb52325dde007f8275a637",
         "pane/unzoom.svg": "a061af514f83278f3b5f0bea6388b116ce66969897b202cd5709f4970b8750c6",
         "pane/zoom.svg": "e2d29d06235819c0b617029291adc8a9f4d31dc59264a50e97e55470e9ad2823",
-        "tabs/main.js": "18dc46fdd7e4d28032d1c3fee6bfb170b9f04ceba3e3064152ce6f8ae88f455a",
+        "tabs/main.js": "2d0c3da8559a21c3e73cbf3a5d44732e89872ae940eda8a8094b51cade8c1284",
         "tabs/mod.json": "bd2a09edf56933dd318e75ce134b2c48aed56010b825f3c936f92a995e686c4d",
         "tabs/win-close.svg": "bc46f314ea68818459856618e10f694e53cccd947b3069286f1988927e8a1fac",
         "tabs/win-max.svg": "d8f2df2b1c3b3416ab765be0ad0b6f453f4c89e0c01ac01e4e10bd12e01b109a",
@@ -1141,7 +1141,7 @@
         "pane/split-right.svg": "55b7bb600aad8463103f8848219ca8bcdc4cc620cdcb52325dde007f8275a637",
         "pane/unzoom.svg": "a061af514f83278f3b5f0bea6388b116ce66969897b202cd5709f4970b8750c6",
         "pane/zoom.svg": "e2d29d06235819c0b617029291adc8a9f4d31dc59264a50e97e55470e9ad2823",
-        "tabs/main.js": "c3bb52e007c1107ae33898950cfaf2977b070b348ee5288dd5e451153b9c02b5",
+        "tabs/main.js": "254edb537ee08698c3c9dea17c2cbb35e14aad30f05ec82083434f9e5018b4f3",
         "tabs/mod.json": "bd2a09edf56933dd318e75ce134b2c48aed56010b825f3c936f92a995e686c4d",
         "tabs/win-close.svg": "bc46f314ea68818459856618e10f694e53cccd947b3069286f1988927e8a1fac",
         "tabs/win-max.svg": "d8f2df2b1c3b3416ab765be0ad0b6f453f4c89e0c01ac01e4e10bd12e01b109a",
@@ -1156,7 +1156,7 @@
       }
     },
     "0.1.18": {
-      "recordsHash": "44f45418416fe8c4b2953319a576403966d904296fa21a8b50b88d9f75c5bc24",
+      "recordsHash": "9276929535abaa2384e7459c80b2497ba699164039dbc7a9b3fa2ca66875795f",
       "inputHashes": {
         "agents/main.js": "0dc1c46fb145512b5d517440193ec833451fae327ff7a0a6cb6277f4532486b6",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
@@ -1171,7 +1171,7 @@
         "pane/split-right.svg": "55b7bb600aad8463103f8848219ca8bcdc4cc620cdcb52325dde007f8275a637",
         "pane/unzoom.svg": "a061af514f83278f3b5f0bea6388b116ce66969897b202cd5709f4970b8750c6",
         "pane/zoom.svg": "e2d29d06235819c0b617029291adc8a9f4d31dc59264a50e97e55470e9ad2823",
-        "tabs/main.js": "c17c24356c7e80bd810656d4aa652c99c38f32b32ba6cdc0b9a4bf716cee6d18",
+        "tabs/main.js": "6cfc29c1b2051383d7776c2be601242cc432b20bf2ea547ac42938f30224db52",
         "tabs/mod.json": "bd2a09edf56933dd318e75ce134b2c48aed56010b825f3c936f92a995e686c4d",
         "tabs/win-close.svg": "bc46f314ea68818459856618e10f694e53cccd947b3069286f1988927e8a1fac",
         "tabs/win-max.svg": "d8f2df2b1c3b3416ab765be0ad0b6f453f4c89e0c01ac01e4e10bd12e01b109a",
@@ -1192,7 +1192,7 @@
         "pane/split-right.svg": "55b7bb600aad8463103f8848219ca8bcdc4cc620cdcb52325dde007f8275a637",
         "pane/unzoom.svg": "a061af514f83278f3b5f0bea6388b116ce66969897b202cd5709f4970b8750c6",
         "pane/zoom.svg": "e2d29d06235819c0b617029291adc8a9f4d31dc59264a50e97e55470e9ad2823",
-        "tabs/main.js": "193e8e31aca792a7f71bb264026fbdcd3c77d1686bd4942a55c46e5de589eac2",
+        "tabs/main.js": "be5735bf0a9ac00c7bd4bf3473450c32c885c3f50d5dabe2fd386a1378537022",
         "tabs/mod.json": "bd2a09edf56933dd318e75ce134b2c48aed56010b825f3c936f92a995e686c4d",
         "tabs/win-close.svg": "bc46f314ea68818459856618e10f694e53cccd947b3069286f1988927e8a1fac",
         "tabs/win-max.svg": "d8f2df2b1c3b3416ab765be0ad0b6f453f4c89e0c01ac01e4e10bd12e01b109a",

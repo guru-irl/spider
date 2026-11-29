@@ -20,7 +20,7 @@
     "panel": "#161618fa"
   },
   "remove": ["status"],
-  "tabs": { "stripPx": 6, "fullPx": 42 },
+  "tabs": { "stripPx": 6, "fullPx": 36 },
   "root": {
     "theme": "spider-glass",
     "ui_font": "CaskaydiaCove Nerd Font",

@@ -119,8 +119,8 @@
     {
       "id": "b-tabs-entry-imports",
       "file": "main.js",
-      "anchor": "import { initTabAutoHide, renderTabAutoHide, closeTabAutoHide } from \"./autohide.js\";",
-      "replacement": "import { initTabAutoHide, renderTabAutoHide, closeTabAutoHide } from \"./autohide.js\";\nimport * as machineHerdr from \"herdr\";\nimport { openPickerFromHost } from \"./machines/actions.js\";"
+      "anchor": "import { initTabAutoHide, renderTabAutoHide, closeTabAutoHide, TAB_BAR_HEIGHT } from \"./autohide.js\";",
+      "replacement": "import { initTabAutoHide, renderTabAutoHide, closeTabAutoHide, TAB_BAR_HEIGHT } from \"./autohide.js\";\nimport * as machineHerdr from \"herdr\";\nimport { openPickerFromHost } from \"./machines/actions.js\";"
     },
     {
       "id": "b-tabs-plus-entry",

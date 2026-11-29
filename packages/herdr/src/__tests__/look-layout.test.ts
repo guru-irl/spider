@@ -121,7 +121,7 @@ describe('generated glass layout', () => {
     const on = buildGlassLayout(await source(), names);
     const off = buildGlassLayout(await source(), { ...names, autoHideTabs: false });
     expect(nodes(on).find(node => node.id === 'tabs').size).not.toEqual(nodes(off).find(node => node.id === 'tabs').size);
-    expect(nodes(off).find(node => node.id === 'tabs')).toMatchObject({ size: { px: 42 }, window_drag: true, content: { props: { autoHideTabs: false } } });
+    expect(nodes(off).find(node => node.id === 'tabs')).toMatchObject({ size: { px: 36 }, window_drag: true, content: { props: { autoHideTabs: false } } });
   });
   it('does not install the workspace status mod', async () => {
     const result = buildGlassLayout(await source(), names);

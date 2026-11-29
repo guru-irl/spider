@@ -56,8 +56,14 @@ export const DEFAULTS: Readonly<Record<string, unknown>> = {
 
 const INPUT_APPEARANCE_BOOLEAN_KEYS: readonly string[] = ["ui.inputBand", "ui.spiderGlyphs"];
 
+export const REVIEWER_CONFIG_KEYS: readonly string[] = Object.freeze([
+  "memory.reviewer.enabled", "memory.reviewer.model", "memory.reviewer.timeoutMs", "memory.reviewer.thinking",
+  "skills.reviewer.enabled", "skills.reviewer.model", "skills.reviewer.timeoutMs", "skills.reviewer.thinking",
+]);
+
 export const GLOBAL_ONLY_CONFIG_KEYS: readonly string[] = Object.freeze([
   "subagents.extensions", "subagents.profiles.reviewer.excludeTools", "herdr.config", "herdr.enabled", ACCENT_KEY,
+  ...REVIEWER_CONFIG_KEYS,
 ]);
 
 function configFile(scopeRoot: string): string {

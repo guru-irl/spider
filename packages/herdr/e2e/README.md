@@ -130,11 +130,9 @@ Use `StoryId` as required by the foundation's type declarations. `scenario` and 
 
 Selection is dynamic by tier and ID. `--story S52,S54` and `--task setup|remote|subagents|lifecycle|panels|ssh|runner|roam|panes` select stories; a missing requested ID, duplicate ID, wrong-tier selection, or malformed export fails. `--shuffle --seed fixture` changes execution order reproducibly. `--harness` also runs foundation, native utility, confidence, and `fixtures/**/*.test.ts` tests. Configuration fails with the filename if a harness test falls outside those include patterns.
 
-The headless workflow runs one story per job.
+## Run relocation and admission stories
 
-## Run move and admission stories
-
-Run R10 in the GitHub Linux stories job. The job builds and packs the release before this command:
+Run R10 in the GitHub Linux headless workflow. The workflow runs one story per job and builds and packs the release before this command:
 
 ```sh
 npm run test:herdr:e2e -- --built --tier headless --story R10

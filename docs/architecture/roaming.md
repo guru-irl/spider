@@ -1,8 +1,6 @@
 # Roaming replication
 
-Roaming is disabled by default. The package includes the hub, box supervisor,
-sync transport, and intercom bridges for isolated testing. Production replication,
-hosting, and remote intercom stay disabled until phase 4 acceptance succeeds.
+Roaming is disabled by default. When enabled, the Mac hub assigns session homes and replicates portable records. A destination supervisor runs sessions whose homes name that machine.
 
 ## Portable and local state
 
@@ -23,10 +21,7 @@ The Herdr sidebar uses the owner feed for run activity. See the [Herdr guide](..
 A first foreign import creates retired membership. Ordinary writes to a frozen
 or retired participant fail, including writes through function-free SQLite
 connections. Admission blocks ordinary work on known non-owner or uncertain
-copies. Pi may still append its own metadata to the local session file. A
-source-file change after freeze aborts a move before home commit, and appends to
-a retired source are discarded after commit. Third-party extensions are
-outside these fences and can bypass them or override cache warming.
+copies. Third-party extensions are outside these fences and can bypass them or override cache warming.
 
 ## Compatibility and rollout
 
@@ -36,11 +31,7 @@ migrated store. Compatible consumers use core schema 14. A newer core schema is 
 queries. Migration backs up each existing core database before changing it and
 refuses migration if the backup fails.
 
-Deploy schema and guard-compatible consumers with roaming disabled. Before
-replication is enabled, reload every consumer, including detached usage workers.
-The enable check refuses older or unmarked live top-level builds. Keep hosting
-disabled until the full phase 4 acceptance gate passes. Interrupted
-rollout must retain the admission and origin guards.
+Deploy schema and guard-compatible consumers with roaming disabled. Before enabling replication, reload every consumer, including detached usage workers. Enable refuses older or unmarked live top-level builds. Follow the [roaming upgrade procedure](../guide/roaming-upgrade.md) for a pre-cut installation. An interrupted upgrade must retain the admission and origin guards.
 
 Before the v0 home migration, stop older hub and Pi processes that open the
 same global store. Upgrade every peer before the first v0 home write, including
@@ -71,99 +62,23 @@ a copy from an older database.
 Only moves made by a version that writes fences leave them. Upgrading
 does not add fences to earlier moves.
 
-## Shell command
+## Shell commands
 
-The installed `spider roam` command provides status, doctor, sync, enable,
-disable, provisioning, repository mapping, memory tagging, and session controls.
-The hub also provides `spider move`, `roam recover`, `roam cancel`, `roam claim`,
-and `roam forget`. Add `--json` at the end for machine-readable output. For a
-machine alias starting with a dash, use `spider roam sync -- <alias>` or
-`spider roam sync --machine <alias>`. Doctor supports the same forms. On a box,
-only local status, doctor, store pruning, and repository mapping run locally. Repository mapping
-also requires the box participation flag. Other controls direct the user to the hub.
+Run `spider roam --help` for the installed commands. Add `--json` at the end for machine-readable output. On the Mac, use `relocate`, `set-home`, `sync`, `stop`, `start`, `provision`, and confirmed `forget`. Each machine controls its own service with `enable` and `disable`. Local `status`, `doctor`, and `stores prune` also work when roaming is disabled. Local repository mapping requires roaming to be enabled.
 
-While roaming is disabled, status, doctor, enable, disable, provision, and
-`stores prune`, `stop <session>`, and confirmed `forget <box>` remain available. Stop addresses a
-session, not a box. Disabled forget takes the hub single-instance lock and runs
-recovery without enabling roaming or starting the hub. It refuses if the hub is
-running or roaming becomes enabled. Ownership recovery can finish while pane
-presentation remains pending. A disabled provision does not enable the box, start
-its broker, or start hosting. Enable completes read-only preflight on every
-box before starting services. The box startup command resolves settings and
-completes the other doctor checks before starting Spider's broker when needed.
-It then waits for a protocol-valid health reply with federation support and
-returns the final doctor report. Enable consumes that report without another
-doctor pass, which could outlive a sessionless broker's idle shutdown.
+Run `spider roam sync` on the Mac to request a round through the running v0 hub's `relocate.sock`. Omit the machine to sync all eligible peers. With a machine alias or UUID, only that peer exchanges rows and artifacts. The hub may still read other peers' store inventories to check first-home safety. For a dash-prefixed alias, use `spider roam sync -- <alias>` or `spider roam sync --machine <alias>`. Doctor accepts the same forms. Sync does not enable roaming or start a service.
 
-Startup uses the existing control deadline and adds no retry loop. A startup
-failure or blocking readiness report leaves enable pending before capture or
-participation flags change. Text and JSON retain a bounded cause, such as
-`broker-start-timeout`, `unsupported-broker`, or `intercom-broker-unavailable`.
-Malformed replies or mismatched machine identities report `invalid-reply`.
-Reload open Pi
-sessions with `/reload` to update `/move`. A command left over from an enabled
-session still refuses after roaming is disabled.
+`spider roam forget <machine> --confirm "destroyed <machine UUID or alias>"` records revocation. It does not change homes or restore files. Use it only after confirming the machine is destroyed. If it can still run, stop its supervisor before reassigning any home. A running copy on the old machine can overlap with the new one.
 
-On macOS, the default global root keeps the `com.spider.roam.hub` LaunchAgent
-label. Other roots use that label with a suffix derived from the canonical root,
-so separate roots do not share a plist or service. Disable removes a plist only
-after its definition proves it belongs to the selected root. A missing service
-is safe to remove; after a failed bootout, a service-specific `launchctl print`
-can confirm absence. An unrelated error does not prove absence.
+On macOS, the installed `dist/roam/cli.mjs` starts the service with `roam hub-v0`. The default launchd label is `com.spider.roam.hub-v0`. Other roots use a suffix derived from the canonical root. Disable removes only a service definition it can prove belongs to that root. It does not clear captured data or change another machine's participation. Disable refuses if this machine is the source or destination of a known moving v0 home.
 
-Enable resolves the current `hc` session and socket before contacting peers. It
-pins non-default selections in the hub service, including sockets selected by
-`HC_SOCKET`, `HC_SESSION`, XDG settings, or the core config. The service uses
-the scoped global root as its working directory, not the enabling checkout.
-The unconfigured default keeps the existing service environment. At startup,
-`hub-core-selection` logs the socket selection class, not the socket path.
-Doctor compares the installed selection, including older service definitions,
-with the current environment. If they differ, run `spider roam enable` again
-from the environment that should select the hub's core. If doctor cannot inspect
-the service definition, it reports that the selection is unavailable.
+Enable resolves the current `hc` session and socket before contacting peers. It pins non-default selections in the hub service, including sockets selected by `HC_SOCKET`, `HC_SESSION`, XDG settings, or the core config. The service uses the scoped global root as its working directory. Doctor compares the installed selection with the current environment. If they differ, run `spider roam enable` from the environment that should select the hub's core.
 
-If the Mac is disabled but box participation flags cannot be confirmed,
-`spider roam disable` returns `roaming-disabled-partial` with exit code `3`.
-The result names the unconfirmed boxes and the exact retry command,
-`spider roam disable`. Captures and homes remain intact. A retry reuses each
-box's latest matching pending disable operation ID and its consent record.
-A newer enable decision prevents replay of an older pending disable operation.
-Code `0` means both local disable and every box flag are confirmed. Both
-outcomes tell open pi sessions to use `/reload` to pick up the local change.
+An enabled flag does not prove that the hub started. Doctor gives service metadata and its read-only readiness probe a combined two-second deadline. A socket file alone does not prove readiness. `hub-startup-pending` means the service is stopped or a running service did not answer the probe within that bound. Unknown service metadata produces a `hub-startup-unverified` warning. Doctor does not start a service or change the enabled flag.
 
-Enable checks the local role before resolving `dist/roam/cli.mjs` from the
-installed package and using it for `roam hub`. A box returns `mac-hub-required`.
-An unavailable installed entry on a hub returns `enable-unavailable` without
-changing configuration. The imported `cli-main.mjs` module is not an executable
-service entry. Runtime and pane endpoint libraries never execute their CLI on import.
-Their dedicated entries retain the packaged remote runtime and pane commands.
-The packaged box supervisor compares real paths at startup, so file or directory
-symlinks to a release still run its executable entry.
-Hubs enabled on an earlier release must run `spider roam enable` again after
-upgrading, to reinstall the service with the correct entry.
+Enable refuses unfinished or unverified pre-cut work. Doctor retains pending operation IDs and steps without suggesting retired commands. Follow the [pre-cut release procedure](../guide/roaming-upgrade.md#settle-old-work-only-after-approval) before retrying enable. Status shows cached evidence and leaves unreadable evidence unknown.
 
-An enabled flag does not prove that the hub started. Doctor uses the same
-read-only status probe as enable. Service metadata and readiness checks share a
-two-second deadline. If service state is unknown and the socket is absent, doctor
-reports immediately instead of retrying. A starting service can become ready in
-the remaining time; a socket file alone does not prove readiness. Control request
-deadlines also apply while a peer sends an incomplete reply.
-Doctor reports `hub-startup-pending` when the service is not running, or when a
-running service still does not answer a ready status probe after the bound.
-Unknown service metadata produces a `hub-startup-unverified` warning, not a block.
-The diagnostic includes the service's last exit code, or `unknown`, and its
-error log path without reading the log. Check the hub service and that error
-log on the Mac hub before retrying. Doctor never changes the enabled flag,
-starts a service, or prescribes a restart for a slow startup.
-
-When enable or disable needs reconciliation, text and JSON include a bounded
-`causeCode`. Sync agent refusals and intercom enrollment pending results also
-report bounded causes, using `unexpected-<step>` when the error has no known
-code. Sync failures identify the operation kind and ID; answered recovery
-refusals such as `roaming-disabled` stay distinct from transport failures.
-Cause and operation-kind fields never copy exception text or paths. Resolve the
-cause and retry the same operation rather than relying on a doctor result with
-no finding.
+Sync refusals can report a bounded cause and identify the operation kind and ID. `roaming-disabled` from an enrolled peer is a refusal, not a transport failure or a successful sync. Other eligible peers can still finish. Cause and operation-kind fields do not copy exception text or paths.
 
 Pair enrollment retries a native `unreachable` route-add failure with bounded
 backoff, at most eight attempts within a 40-second add deadline. A new attempt
@@ -196,19 +111,14 @@ backoff when the enrolled peer answers and no result reports a connectivity
 failure. Ungathered and refused stores keep their own diagnostics but do not
 block the reset. An identity mismatch cannot prove the enrolled peer answered.
 
-Sync gathers every enrolled box's inventory before transferring store batches.
+Sync gathers eligible enrolled boxes' inventories before transferring store batches.
 An ungathered mapped key cannot receive imports, exports, or an initial session
 home on any box. Other keys keep syncing. When a registered project store has no
 readable identity, initial worktree homes wait conservatively until its identity
 can be established. Existing homes do not become unassigned. Placement retains
 unconfirmed session slots while any registered or mapped store is ungathered.
 
-When a relevant unreadable worktree or replica prevents the first home, a move
-still refuses with `move-source-home-mismatch`. It adds the cause
-`move-first-home-withheld`, the responsible machine ID, and the store kind.
-The retained evidence contains no store key or path. Use the store-inventory
-diagnostics to find and restore the store, then sync and retry the move. A new
-inventory replaces the old evidence without changing the home assignment gate.
+An unreadable worktree or replica can prevent first-home assignment. Cached evidence names the responsible machine ID and store kind, without recording the store path or key. Use the store inventory diagnostics to find and restore the store, then sync and retry relocation. A new inventory replaces stale evidence without changing the home assignment rule.
 
 Enable succeeds with warnings that name each ungathered scope and path. Doctor
 reports `store-missing:<scope>:enoent` or
@@ -459,14 +369,7 @@ Box doctor resolves the pi SDK from the active release's npm prefix.
 Without `agentDir`, only the default `.local/bin/pi` layout is inferred. Other
 layouts refuse with `provision-agent-directory-required` rather than guessing.
 
-Anyone with the user's shell access can run provisioning. Before `roam forget`,
-confirm that the machine is destroyed. A live forgotten machine can run a second
-copy until reconnection. Conversation after the last mirror and unsent workspace
-edits will be lost.
-
-Enable refuses while a usage worker is starting or being replaced; retry after
-it settles. If the hub socket is unavailable, disable requires the hub lock and
-a journal proving no home change is pending. A missing journal is unknown.
+Anyone with the user's shell access can run provisioning. Enable refuses while a usage worker is starting or being replaced. Retry after it settles.
 
 Exit code `0` means complete, `1` means refused, `2` means invalid arguments,
 and `3` means durable pending work or reconciliation is needed.
@@ -512,71 +415,11 @@ an unavailable observation never authorizes clearing a fence.
 
 ## Box hosting and recovery
 
-The hub treats native `disconnected`, plain `unreachable`, and `stopped`
-machine states as unreachable. The exception is native `unreachable` with
-the exact reason `a different core answers there ("<core-id>")`. That means
-a remote core was replaced, not that transport was lost. The hub and machine
-UI use one shared classifier for this case. A local core identity change
-during inventory also remains unknown. Generic unknown observations retain an
-already scheduled outage alert, existing outage state and delivered alerts.
-A replaced remote core cancels the pending alert timer. Neither observation
-schedules move recovery. A replaced remote core discards the old
-peer's pending reconnect trigger. Its next connected observation is not a
-reconnect. A later plain unreachable observation
-resumes the retained outage. A machine with hosted sessions gets one hosting alert
-after ten minutes. `needs_login`, `needs-login`, and other uncertain states
-neither start an outage nor clear one. Literal `connected` clears the hosting
-outage alert even when the peer refuses sync content. Sync refusals retain
-their own diagnostics. An answered round without a connectivity failure resets
-an established sync backoff.
-Hosting checks, placement and suspension warnings still run when the native
-state is `connected` and the enrolled peer answered, even with ungathered or
-refused stores. A mid-round peer command exit does not remove an answered
-peer from hosting checks. A code-3 connectivity failure makes the reply
-uncertain and suppresses those checks for that round.
-Live move recovery requires a separate proof: literal `connected` plus an
-answer from the enrolled peer without a connectivity failure in the current
-round. Session mirror export and copy failures also count as connectivity
-failures when the transport stops answering. An answered mirror refusal does
-not block connectivity proof. Ungathered or refused stores do not block this proof. Recovery still
-checks the move's own journal and ownership evidence before making progress.
+Run `spider roam provision <machine>` on the Mac to install and verify the release without changing the box's roaming service or the running Herdr core. An installed release and an enabled participation flag do not prove the supervisor is running. Run `spider roam enable` locally on the destination to install and start `spider-roam-supervisor-v0.service`. If doctor reports disabled autostart, run enable on the box, not the hub. On a pre-cut installation, follow the [upgrade procedure](../guide/roaming-upgrade.md) first.
 
-Machine-intercom initialization retries failed setup after 1, 2, 5, 10, and
-then 30 seconds. Its status stays pending during the outage. Successful setup
-resets that backoff and becomes ready without restarting the hub. Shutdown
-cancels pending setup retries and waits for the current attempt to drain.
+A managed session can run only on the machine named by its `running` home. The box supervisor and Mac admission both enforce that rule. The session-ID lock prevents a second owner on the same machine. An already running box home can continue when the Mac is unreachable. The Mac must be reachable for relocation and manual sync.
 
-
-Provisioning installs and verifies the release on the box, including
-`supervisor.mjs`. It does not create, change, reload, or toggle the roaming
-supervisor. It leaves the running core and its terminals unchanged.
-Reprovisioning a box set up by an older release leaves its legacy unit running
-the previous release; `spider roam enable` run locally on the destination
-replaces it. With a disabled hub, provisioning keeps box participation disabled. `installed`,
-`hostingReady`, and the `enabled` participation flag do not report service
-status.
-
-Only `spider roam enable` run locally on the destination installs and starts
-`spider-roam-supervisor-v0.service`. If doctor reports disabled autostart, run
-enable on the box, not the hub. If doctor cannot verify autostart, check the
-unit and the systemd user service. Follow the [legacy upgrade procedure](../guide/roaming-upgrade.md)
-before replacing an old service.
-
-The v0 unit has `Restart=on-failure`, `RestartSec=10s`, `StartLimitIntervalSec=0`,
-and a private umask. Persistent startup failures retry without a start-rate
-lockout. The unit has no `After=`, `Requires=`, or `PartOf=` dependency on the
-core unit.
-
-Enrollment saves the peer's absolute `core` executable, core identity, socket,
-session namespace, and state and config directories in private `roam/core.json`.
-At startup, the legacy supervisor uses that pin to run `hc server start --json`.
-This attaches to a running core or starts a stopped one, including at login.
-The supervisor never selects an `hc` from `PATH`. It refuses `core-pin-changed`
-if the core identity differs from enrollment. A missing pin refuses
-`core-pin-required`. Reprovision an existing box to add its missing pin.
-Enrollment verifies the executable, socket, namespace, and XDG directories with
-`server status --json` before saving the pin. The core identity and PID must
-match the enrolled core. Terminal-specific hc variables are removed for this check.
+The v0 supervisor unit uses `Restart=on-failure`, `RestartSec=10s`, `StartLimitIntervalSec=0`, and a private umask. It does not declare `After=`, `Requires=`, or `PartOf=` dependencies on the core unit. Provisioning verifies and saves the peer's selected core executable, identity, socket, namespace, and state and config directories in `roam/core.json`. Doctor reports the configured core unit for inspection.
 
 ### Replace an enrolled core pin
 
@@ -605,403 +448,28 @@ Repeat the same operation ID and options after a lost reply. Ordinary
 provisioning never replaces a conflicting pin. A changed identity is
 `core-pin-changed`; changed pin settings are `core-pin-conflict`.
 
-### Legacy supervisor behavior
+### Stop or start a managed session
 
-After `server start`, the supervisor takes its baseline PID from the first
-`server status` reply. Both commands use the pin's environment without inherited
-`HC_TERMINAL_*`, `HC_SCOPE`, or other per-terminal hc settings.
+Run `spider roam stop <session>` on the Mac to record a stopped home. Add `--now` to skip graceful shutdown. Stop stays pending until the home machine confirms that the session and its owned work have exited. If a local background job holds Stop, wait for the job or end it by hand. Its PIDs are in `job.json`. Quitting Pi does not record a stopped home.
 
-While running, the supervisor checks core availability and process identity
-every ten seconds. Three consecutive unavailable checks stop hosting and exit
-with a diagnostic so systemd can restart the supervisor and ensure the core
-again. A successful check clears the failure count. A confirmed PID or core
-identity change stops hosting immediately.
+Check cached `spider roam status`, then run `spider roam start <session>` after confirmation. A lost action reply leaves the result unknown. Check status before retrying. Neither command repairs legacy intent. Use the [pre-cut release procedure](../guide/roaming-upgrade.md#settle-old-work-only-after-approval) for unfinished pre-cut work.
 
-The legacy supervisor restarts a stopped pinned core. Follow the approved
-[legacy stop procedure](../guide/roaming-upgrade.md#stop-an-owned-legacy-supervisor) before stopping that
-core. The hub's enable switch does not control the box's systemd service.
+## Relocate a session
 
-Doctor blocks hosting for a missing, unsafe, unreadable, or changed pin. A
-missing pin requires reprovisioning. A changed identity requires the explicit
-replacement procedure above. An unreachable pinned core is a warning because
-the supervisor starts it. Doctor reports the core unit as information, not as a
-hosting prerequisite.
+1. Provision the destination and run `spider roam enable` locally there. The destination needs its own Pi sign-in and a mapped Git repository. Use `spider roam repo map <repo-key> <path>` on the machine with the checkout.
+2. On the Mac, run `spider roam relocate <session> <machine>`. Use the session ID or an unambiguous selector. Use `mac` to return the session to the Mac. Keep the source and destination reachable.
+3. If interrupted, retry with the same destination. Before the new home is committed, retry with the source as the destination to undo the partial relocation. After commit, a move back is a new relocation. Do not start a copied transcript to bypass a moving or away home.
 
-Authentication is never copied by default. Copying selected Pi credentials
-requires explicit consent for each target and provider. A missing Pi sign-in
-blocks hosting but does not prevent installation. Missing tool authentication is
-a warning; sign in to the affected tool separately if it is needed. Provisioning
-installs the pinned runtime at the configured pi path, replacing an existing installation there.
-Use `--no-settings` to omit the local `settings.json` from the copy.
+The hub records a moving home, stops the source, and waits for the source ID lock to be free. It transfers the session and Git work to the mapped checkout before committing the destination home. A dirty unrelated checkout refuses. For a running home, completion confirms the destination owns the same session ID. Relocation of a stopped home leaves it stopped. A relocation leaves the source files in place. Replication does not continuously copy the transcript.
 
-For a managed v0 session, run `spider roam stop <session>` on the Mac hub.
-Add `--now` to skip graceful shutdown. Stop saves a stopped home, but is pending
-until the home machine confirms that the session and its owned work have exited.
-If a local background job holds Stop, Stop stays pending until the job exits.
-Wait for the job or end it by hand. Its PIDs are in the job's `job.json`.
-A quit does not save Stop. Check cached `spider roam status`, then use
-`spider roam start <session>` after confirmation. A lost action reply is unknown;
-check status before retrying. Neither command repairs legacy intent. For legacy
-work, follow the [upgrade procedure](../guide/roaming-upgrade.md#settle-old-work-only-after-approval).
+If the source cannot be recovered, verify the transcript and mapped workspace at the intended destination. Ensure the old machine cannot run the session. On the Mac, run `spider roam set-home <session> <machine> --force` and type the confirmation. The command verifies the destination copy before assigning home, but cannot restore files or conversation that existed only on the lost source. See [recover a v0 home after global database loss](#recover-a-v0-home-after-global-database-loss) if the current global database is missing.
 
-Doctor reports resource repairs, such as file limits and inotify settings, for
-an administrator to apply. Provisioning does not make those repairs or restart
-the core. The legacy supervisor restores eligible running sessions from their
-exact files. Repeated legacy crashes suspend the session.
-
-A launch exception after three consecutive failed hosting checks produces a
-hosting warning. It includes an allowlisted error code or `launch-unavailable`.
-If the recorded terminal for that launch has finished before readiness, the warning
-can include its exit code or signal. A confirmed adopted-owner exit before
-readiness reports `participant-exited-before-readiness` immediately. The
-warning survives backoff and supervisor restarts, and clears after a successful
-launch or a deliberate stop. Crash backoff and suspension limits do not change.
-Doctor reports the same cause without exception text or terminal output.
-Immediate warnings travel in the optional `earlyWarnings` observation field.
-Older hubs ignore that field and continue to receive readiness and the existing
-three-check warnings. Current hubs validate and combine both warning lists.
-
-Launch prerequisites run while the reservation remains `reserved`. The launcher
-durably prepares the exact operation's ID-lock handoff and launch handoff before
-the supervisor changes the reservation to `invoking`. Spawn requires that change
-to succeed. This boundary prevents new invoking reservations without handoff
-evidence when a prerequisite fails.
-
-A pending exact launch blocks doctor and enable even when roaming is disabled.
-Doctor names the launch operation and points to the legacy upgrade procedure.
-The private legacy stop operation clears an uninvoked reservation with no ID
-lock without a restart proof. An invoking reservation with no ID lock is not
-proof that its adopted owner exited.
-
-If a released adoption record names the session and launch operation, stop can
-settle that reservation after positive exit proof. The recorded boot must match
-the current boot, and the recorded PID must be absent. PID reuse, a different
-boot, or an unavailable process probe refuses this settlement. The file lease
-must be absent or its holder must also be absent on the same boot. Stop checks
-that file against the durable intent authority. It never infers exit from an
-hc-client exit, an empty handoff directory, or a matching core ID.
-
-The released-owner proof and journal settlement run under the same session-ID
-mutex as adoption. A child claims the ID lock before the file lease. With no
-pending ID lock, a late child cannot reuse the consumed handoff. Stop retains
-the released adoption record and launch history. It records
-`exact-adopted-owner-ended` and `exact-launch-settled`, completes the launch with
-`launch-ended`, and then sets supervision idle. The desired state remains
-stopped. Stop finishes an interrupted journal completion before clearing the
-reservation. A failed intent compare-and-swap can retry without duplicating the
-settlement. Repeated stop does not relaunch the session.
-
-Doctor distinguishes a live adopted owner from unavailable owner status. For a
-live owner, close that session through its supported shutdown path, then stop
-again. For unavailable status, restore local process and boot identity
-inspection before retrying. If adoption evidence is missing, doctor checks the
-actual pin and core and names the missing evidence. It prescribes core startup
-or pin repair when needed, not another doctor command.
-
-For a pending legacy handoff, doctor points to the upgrade procedure, not the
-v0 Stop command. The private legacy stop preserves the stopped intent and never
-relaunches the session. It refuses to settle a handoff whose operation differs from the
-session's launch reservation, including a move's launch. It releases the pending
-ID lock, launch handoff, and file lease only when both checks succeed:
-
-- The recorded launcher has exited, using its boot ID and PID probe. PID reuse
-  must have a different process start identity.
-- The exact-launch reconciler proves that no terminal started, that the
-  operation's terminal exited without adopting the session ID lock, or that a
-  recorded start has since ended without adoption.
-
-The journal records `exact-launch-prepared` before any ownership handoff write.
-That record does not permit spawn. After the handoffs are durable, a successful
-invoking update permits `exact-invocation-admitted` and then spawn. If a restart interrupts that update,
-reconciliation retains the prepared handoff for stop without another spawn.
-A matching prepared record with no admission or spawn attempt proves
-`prepared-not-invoked`. Stop still requires the recorded launcher to have exited
-and the pending ID lock to match the session, operation, file, boot, and core.
-Canceled authorization lets the launcher release its own uninvoked preparation.
-It records `launch-not-invoked` after that cleanup.
-
-The pending record belongs to the launcher, usually the supervisor, before
-adoption. Its exit alone does not prove that the Pi child exited. A live launcher,
-a live terminal, missing boot evidence, or an uncertain terminal keeps the launch
-blocking. Stop returns `launch-reconciliation-required` and points to doctor.
-On the destination, inspect the recorded launcher PID, boot ID, ID lock, file
-lease, and the terminal labelled `spider.roam.operation=<operation>`, using the
-pinned core. The pinned core must be running to inspect its terminal evidence.
-An absent terminal row alone is not exit proof. Stop can settle a recorded start
-whose terminal history disappeared after a restart of the same pinned core.
-This `started-launch-ended` proof requires all of these facts:
-
-- The launcher's boot ID is unchanged, and its PID is absent or has a different
-  process start identity.
-- The file lease is absent or still names that exited launcher. A child-owned
-  lease or a `ready-durable` journal record prevents settlement.
-- Every recorded `exact-core` and every current core observation matches the
-  handoff's `pendingCoreId`. The core is reachable throughout the listings.
-- Two complete finished-inclusive listing samples, at least 250 milliseconds
-  apart, show no live terminal with the operation, latest attempt, or session
-  label. Each sample combines three `hc ls --all --json --label` queries because
-  multiple labels in one query select their intersection, not their union.
-
-Finished history for other terminals does not block settlement. If the recorded
-terminal appears finished, its existing terminal-exit proof applies instead.
-Failed or incomplete listings, a changed core or boot, or uncertain process
-ownership preserve the pending handoff. The journal records
-`exact-started-launch-ended` with identities and sample times, without session
-contents or launch environment values. Its outcome is `launch-ended`, not
-`launch-not-started`. Ordinary launch reconciliation does not use this proof to
-retry a launch. Stop retains the stopped intent and applies the existing ended
-launch cleanup without starting another session.
-
-When disabled doctor has not probed the core, it reports an unchecked identity
-rather than an unavailable identity. A probe still distinguishes an unavailable core from a changed core.
-Do not delete ownership files or launch another copy to repair it.
-Reconciliation waits at most 60 seconds while holding the session ID lock.
-Timeout preserves pending ownership and returns a doctor repair command.
-After the private legacy stop settles the handoff, follow the upgrade procedure.
-A repeated stop also finishes a cleanup interrupted after the lease or handoff
-was released. The launch journal retains the failed outcome. Stop records the
-existing restart proof before clearing an invoked reservation, so a later resume
-uses a new launch operation rather than reusing the completed one.
-Stop re-reads the intent version after settlement. If another intent update
-still races with that write, the private stop returns `intent-reconciliation-required`
-and points to `spider roam doctor`.
-
-A stopped box-local origin remains stopped even if a replacement native process
-has a different PID or core. A local home does not grant that replacement launch
-authority. If the origin has no assigned home yet, first run
-`spider roam sync <machine>` on the hub to assign its initial home.
-Close the blocked copy and follow the legacy upgrade procedure. The private
-legacy resume verifies the exact file and doctor checks before it creates
-running intent. It does not change the home or bypass a live or uncertain owner.
-
-Move setup failures retain a safe stage and cause in admission and doctor.
-The stages are `preparation`, `ownership`, `move-bindings`, `live-freeze`, and
-`socket-publication`. Doctor reads one latest machine-local failure snapshot.
-New snapshots include a safe session ID and the first and last occurrence times
-for the same session, stage, and cause. A successful setup clears that snapshot
-only for the session that recorded it. Local doctor and remote doctor on the hub
-show the retained failure even while roaming is disabled. The diagnostic includes
-a repair but excludes exception text, paths, and prompts. A never-homed ordinary
-session can keep working after setup fails. A known participant or exact handoff
-still requires verified ownership and readiness.
-
-Preparation names an unfinished freeze as `participant-freeze-unfinished` and
-a missing cwd as `participant-cwd-unavailable`. An unreadable or mismatched
-session header reports `participant-header-invalid` or
-`participant-header-mismatch`. Store mapping, store access, and seeding report
-`participant-store-mapping-failed`, `participant-stores-unavailable`, and
-`participant-seed-failed`, respectively. Unknown errors remain
-`setup-unavailable`.
-
-Initial admission failures name the stage, such as
-`admission-readiness-failed`, and an allowlisted participant reason when available.
-`participant-stopped` and `participant-hub-intent-required` point to the legacy
-upgrade procedure. A refused private legacy resume includes the blocking doctor
-diagnostics and `spider roam doctor <machine>`. Restarting services does not
-clear a deliberate stop. This follows the stopped-intent and doctor requirements in the
-[supervisor design](../superpowers/specs/2026-11-11-roaming-agents-design.md#supervisor-and-availability).
-
-Windows updates can silently restart WSL. After a WSL restart, the supervisor
-relaunches eligible running sessions. Once it proves an owner is gone, it counts
-that loss once toward crash suspension. After a Windows restart, agents stay stopped
-until someone signs in to that machine's desktop. The tunnel and WSL logon tasks
-also wait for that sign-in. Supervisor recovery cannot power on a machine or
-sign in its host. Remote upgrade and uninstall orchestration are deferred; do not
-assume provisioning performs either.
-
-The headless acceptance stories use a packaged extension and owned cores. R04
-installs the v0 supervisor unit through the packed CLI and runs its command
-against an owned core. It checks the exact owner, ID lock, file lease, core-only
-feed, child status, two launches, and one restored trigger across a core restart.
-R18 covers the outward and return move. R03 and R05 are retired. The default set
-is R18, R10, and R11; R12 remains selectable by ID. These stories do not prove
-actual systemd or real-box behavior; phase 4 owns those checks.
-
-## Idle moves
-
-On the Mac, `/move box-1.invalid` moves the current persistent top-level
-session. `spider move <session> box-1.invalid` also accepts an unambiguous
-session name or ID prefix. Use `mac` as the destination to return home.
-Box-side commands direct you to the Mac without creating a move request.
-Children, transient sessions, and busy sessions cannot move.
-Roaming requires the transcript to be inside the agent's `sessions` folder, including paths that resolve there through a symlink.
-A transcript outside that folder refuses preflight with `move-session-dir-unsupported` before seeding, assigning a home or freezing; restart the session without `--session-dir`.
-
-`/move` keeps one footer status while it waits, rather than posting periodic
-progress notices. The start and result notices remain. A lost control reply
-returns code `3`, preserves the known operation ID, and prints the exact
-`spider roam recover <operation-id>` command. The outcome stays unknown until
-recovery checks the journal. The pending text covers both a request that never
-reached the hub and a reply that was lost. The progress status clears when the
-request ends.
-
-The destination needs its own Pi sign-in and a mapped common Git repository.
-An existing workspace mapping selects its checkout. Without that mapping,
-pre-stage creates a detached worktree with `git worktree add --detach --no-checkout`
-and installs the incoming snapshot. An unrelated native workspace stays unchanged.
-If the repository is also unmapped, preflight refuses with
-`move-workspace-unmapped` and the repair `spider roam repo map <repo> <path>`.
-No workspace-mapping command is needed.
-
-New checkouts use the destination's private layout:
-
-```text
-<globalRoot>/roam/checkouts/<repo-name>-<repo-key-hash>/<source-checkout-name>-<workspace-prefix>
-```
-
-`repo-name` is the mapped repository directory's basename. The source checkout's
-basename travels as a validated field in the mapping check. Both names retain
-only `[A-Za-z0-9._-]`, stop at 40 characters, and use `repo` or `checkout` when
-empty. `repo-key-hash` is the first 12 hexadecimal characters of SHA-256 of the
-repository key. `workspace-prefix` is the first eight characters of its workspace
-ID. The parent directories are created with mode `0700`.
-
-An occupied or unsafe path refuses with `move-checkout-conflict`. Reuse requires
-the same repository and workspace identity, Git worktree registration, and a
-mapping or a matching preparation snapshot. Pre-stage records the mapping through
-`mapWorkspace`. Abort retains a newly created checkout and records
-`workspace-aborted` with `retained: true`. A retry reuses the mapping and verifies
-its snapshot before applying changes. Existing mappings keep their absolute paths
-after a global-root change. No directory migration runs.
-
-Successful move JSON includes `value.destinationRoot`. Text prints the checkout
-path with the destination and intercom address. Mapped workspace paths also remain
-available in doctor's existing store-inventory diagnostics.
-
-The move preserves the session ID, selected conversation branch, triggers,
-HEAD, staged changes, working changes, and nonignored untracked files. It maps
-the session's working directory to the destination checkout. Historical usage
-stays on its execution machine, and each machine charges only its local segment.
-Missing tool sign-ins produce warnings rather than permission to copy credentials.
-The result includes the new machine-qualified intercom address and actual route
-warnings. If source cleanup is pending, the destination line and warnings still
-appear first, followed by the cleanup reason and `spider roam status`.
-
-Catalog discovery can record a worktree-only session location. Before a move,
-source composition completes that list with the mapped current worktree,
-`global`, and a repository store for every required worktree. Separately bound
-worktrees remain in the roster, and duplicate keys are removed. Live activation
-and dormant composition record that complete location. On every role, session
-admission opens only existing stores. Move-only stores remain deferred until
-preflight, seed, or freeze needs them, including stores received after activation.
-A missing roster store refuses the move with `participant-stores-unavailable`
-before seeding membership or closing admission. Moves never create missing stores.
-The first-move seed creates worktree membership. Freeze records a barrier for
-every roster key, but freezes session state only in worktree stores. Missing
-required barriers still refuse the move.
-
-The hub freezes the source before it changes the home. A timeout does not
-unfreeze the source or prove that the destination never started. Use
-`spider roam recover <operation-id>` to reconcile a pending move. Cancellation
-cannot return ownership after destination readiness. Rollback requires proved
-launch failure and retirement, then a higher home epoch.
-
-After startup reconciliation, peers still involved in pending moves wait for
-their first verified sync. This catches a peer reconnecting before the first
-sync observation. When an unreachable peer becomes connected and completes a
-verified sync round, the running hub schedules one full recovery pass for pending moves involving
-that peer. Ungathered and refused stores do not prevent connectivity proof,
-even when the round returned no apply results. The pass runs after sync, not
-inside its callback. A peer pass skips `move-lock-pending` without recording
-a warning only for a real lock wait. Journal I/O, lock inspection, and power
-assertion failures keep their own warning and recovery command.
-A quiet skip arms one pass on the peer's next verified sync round if the
-skipped move remains pending. No timer retries the occupied lock, and a move
-that finishes before that round does not trigger a pass. Terminal
-recovery clears the move's saved recovery diagnostic, including a terminal
-refusal. An unfinished move keeps its warning and exact recovery command.
-Full recovery and
-cleanup share one writer. Requests for the same peer during a running pass
-coalesce into one follow-up pass with a new snapshot. Successful-sync cleanup
-is deferred with one coalesced
-timer and one flight. Disable and shutdown cancel queued cleanup and drain the
-active flight before closing stores. Sync callbacks never wait on recovery,
-because recovery can request a sync barrier. Repeated reachable observations
-do not start more full passes unless a prior pass quietly skipped a still-pending
-move lock. Each pass uses finite snapshots of retained journal work and does
-not retry failed moves in a loop. Unknown login or identity state cannot trigger recovery.
-An unknown launch outcome stays pending until the existing ownership and
-readiness proofs permit progress. Recovery never grants a second launch or
-retirement from connectivity alone.
-
-Opening a copied
-participating transcript never grants ordinary work to a nonowner.
-
-A local agent stays native. Outward moves convert its remembered Mac space and
-tab to a remote presentation, and return moves convert that tab back to native.
-An unfocused pane waits for safe conversion instead of moving focus. A remote
-retarget retains its proxy identity. Machine text is `This computer` locally
-and the destination alias remotely. An unavailable app delays presentation,
-not the ownership change.
-
-Confirmed destroyed-machine recovery restores only the last validated mirrored
-prefix at a higher epoch. It keeps the remembered Mac slot and visible or parked
-intent. A reused routing alias cannot claim the restored presentation or turn a
-stale close into permission to stop its new owner. Revocation remains permanent.
-Conversation and workspace changes absent from the mirror are not recovered.
-
-Version 1 does not transfer running tools or in-flight work, copy authentication
-implicitly, enqueue box-side move requests, synchronize skills continuously,
-or orchestrate remote upgrades and uninstallations. Moves and sync require an
-awake Mac. An already active box home can continue offline.
-
-### Isolated move acceptance
-
-The Linux headless stories use the packaged CLI, extension, supervisor, and real
-Pi on owned cores. An injected host adapter supplies fake power, service, and
-limit effects. A synthetic app document observes the real presentation service
-and terminal identities. Presentation-only proxy terminals do not certify
-attach rendering or native window behavior.
+### Isolated relocation and admission checks
 
 | Story | Required observations |
 | --- | --- |
-| R06 | Outward identity, mapped cwd, one active owner, equal Git trees, source index bytes, local usage, deferred same-tab conversion, and remote machine text. |
-| R07 | Return to the original checkout and file, higher epoch, retained history, native same-tab conversion, and local machine text. |
-| R08 | Busy-source exclusion, dropped readiness replies without unsafe rollback, same-operation recovery, and rollback only after proved launch failure. |
-| R10 | A copy of a v0 away-homed session refuses prompts and tools without acquiring ownership. |
-
-Native window appearance and real-box survival remain separate observations.
-A blocked observation is not a pass and does not authorize enablement.
-
-## Move launch and cleanup
-
-Move participants launch one exact session with `wake({ sessionId, operationId })`.
-The returned `launchId` is participant-local and differs from the hub operation
-ID. Retrying the request returns the same launch. Readiness is a separate,
-guarded query for `{ sessionId, launchId, epoch }`. Pending readiness never
-starts a second launch. The Mac resolves `SPIDER_ROAM_PI` or an executable `pi`
-on `PATH`, then pins its absolute path in the hub service environment. A missing
-executable reports `participant-pi-unavailable`.
-
-Remote agent commands carry the enrolled peer's absolute Pi path as
-`SPIDER_ROAM_PI`. Exact terminal commands export the absolute Pi they execute
-inside the child command. Neither boundary depends on the core's ambient
-`PATH` or on environment variables supplied only to the hc client.
-A validated move request whose adapter cannot start returns code `1` and a
-bounded cause, not malformed-input code `2`. Workspace preflight preserves
-that cause in its move refusal and gives the repair command. For
-`participant-pi-unavailable`, install Pi or set `SPIDER_ROAM_PI` to its
-executable, then run `spider roam doctor` and retry the move.
-
-The source broker owns intake inspection, generation checks, and readiness.
-Its saved session endpoint and closure survive a bridge restart. A broker
-restart cannot bypass the persisted fence for a session without a home epoch.
-
-Destination presentation precedes source view removal. An absent app does not
-prevent ownership from completing. A separate durable `move-presentation` task
-retains the source view and retries presentation and terminal cleanup later.
-A box source reads presentation proof from the hub, not its local journal.
-Source cleanup verifies its own exact ID-lock claim, including the process
-start identity and the unexposed lock token.
-
-Destination cleanup does not take the live session lock. It removes only
-verified move-scoped staging and exact snapshot refs. Ref deletion uses a
-creation-time expected OID and bounded retries on Git lock contention. The
-snapshot creator or verified bundle importer records each OID before publishing
-the ref. Refs without that proof remain untouched. Changed refs
-are retained. Named cleanup warnings do not turn a completed move into a
-failure. Cleanup never rewrites the destination transcript, checkout, index,
-configuration, leases, or session state.
+| R10 | A copy of an away-homed session refuses prompts and tools while the box keeps the only owner. |
+| R18 | A session relocates out and back with its ID, transcript, and Git trees preserved and one ID-lock owner at each arrival. |
 
 ## Intercom across machines
 

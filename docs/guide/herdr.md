@@ -203,16 +203,9 @@ After setup finishes placing a session, it treats the session as closed by hand 
 
 ### Exact roaming sessions
 
-An exact roaming launch exports its configured absolute Pi executable as
-`SPIDER_ROAM_PI` inside the terminal command. Pi does not need to be on the
-core's `PATH` for move setup. The terminal must adopt its reserved ownership
-and publish durable readiness before the launch is ready.
+A v0 relocation launches Pi with the checked absolute executable and the exact installed session file. It does not rely on the core's `PATH` to find Pi. For a running home, relocation confirms that Pi holds the session-ID lock on the destination.
 
-If move setup fails, run `spider roam doctor`. Doctor reports a safe setup stage
-and cause with a repair. For `participant-pi-unavailable`, install Pi or set
-`SPIDER_ROAM_PI` to its executable, then retry the move. A never-homed ordinary
-session can keep working after setup fails. Do not open another copy of a
-participating session or remove its ownership records to bypass the refusal.
+Run relocation from the Mac with `spider roam relocate <session> <machine>`. If it is interrupted, retry the same command. Run `spider roam doctor` to inspect prerequisites. Do not open a second copy of the session or remove its ownership records to bypass a refusal. See [relocate a session](../architecture/roaming.md#relocate-a-session).
 
 ### Undo an upgrade
 

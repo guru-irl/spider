@@ -1,13 +1,13 @@
-import { CustomMessageComponent, initTheme, UserMessageComponent, type ExtensionAPI, type MessageRenderer } from "@earendil-works/pi-coding-agent";
+import { CustomEditor, CustomMessageComponent, initTheme, SessionManager, UserMessageComponent, type ExtensionAPI, type MessageRenderer } from "@earendil-works/pi-coding-agent";
 import { Markdown, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { expect, it, vi } from "vitest";
+import { expect, it } from "vitest";
 import { paths } from "@spider/db-core";
 import type { IconStyle } from "@spider/ui";
 import { accentFixtureTheme } from "../__tests__/fixtures/accent-theme";
-import { hostUnitPorts, withPiEvents } from "../__tests__/fixtures/pi-events";
+import { createHostSessionFixture, hostUnitPorts, withPiEvents } from "../__tests__/fixtures/pi-events";
 import spiderExtension from "../extension";
 import { installTranscriptBands } from "../input-band/transcript";
 import { registerDecisionAnswerBand } from "./answer-band";
@@ -104,23 +104,58 @@ it("does not alter ordinary sent rows when it renders a decision", () => {
   } finally { dispose(); }
 });
 
-it("registers the answer renderer in the production extension", () => {
+it("lets Pi render the answer when the host does not supply the input-band port", () => {
   initTheme("dark");
   let renderer: MessageRenderer | undefined;
   const pi = withPiEvents({ on: () => () => {}, registerTool() {},
     registerMessageRenderer(type: string, render: MessageRenderer) { if (type === "spider.decision") renderer = render; } });
   spiderExtension(pi as never, hostUnitPorts);
-  expect(renderer).toBeTypeOf("function");
+  expect(renderer).toBeUndefined();
+  expect(plain(renderMessage(renderer).render(80))).toContain("Fallback decision content.");
+});
+
+it("uses the same session-start project config for decision and chat bands", async () => {
+  initTheme("dark");
   const cwd = mkdtempSync(join(paths.globalRoot, "decisions-band-"));
+  const manager = SessionManager.inMemory(cwd);
+  const f = createHostSessionFixture({ cwd, sessionId: manager.getSessionId(), sessionManager: manager });
+  const ctx = { ...f.ctx, mode: "tui", model: undefined, getContextUsage: () => undefined,
+    ui: { ...f.ctx.ui, custom: async () => undefined,
+      theme: accentFixtureTheme(), setTheme: () => ({ success: true }), setWidget() {}, setFooter() {}, getEditorText: () => "" } };
+  let renderer: MessageRenderer | undefined;
+  type RendererRegistration = (type: string, render: MessageRenderer) => void;
+  (f.pi as unknown as { registerMessageRenderer: RendererRegistration }).registerMessageRenderer = (type, render) => {
+    if (type === "spider.decision") renderer = render;
+  };
+  const emit = async (type: string, reason: string) => {
+    for (const handler of f.hooks.get(type) ?? []) await handler({ type, reason }, ctx);
+  };
+  const config = (inputBand: boolean) => writeFileSync(join(cwd, ".spider", "config.json"), JSON.stringify({
+    "ui.icons": "nerd", "ui.inputBand": inputBand, "organism.enabled": false, "reload.auto": false,
+  }));
+  let mounted = false;
   try {
     execFileSync("git", ["init", "-q", cwd]);
     mkdirSync(join(cwd, ".spider"));
-    writeFileSync(join(cwd, ".spider", "config.json"), JSON.stringify({ "ui.icons": "nerd", "ui.inputBand": false }));
-    const processCwd = vi.spyOn(process, "cwd").mockReturnValue(cwd);
-    try {
-      const rows = plain(renderMessage(renderer).render(80));
-      expect(rows).toContain("\u{F24E}  Cache strategy: Write-through");
-      expect(rows).not.toMatch(/[▖▌▘❯]/u);
-    } finally { processCwd.mockRestore(); }
-  } finally { rmSync(cwd, { force: true, recursive: true }); }
+    config(false);
+    spiderExtension(f.pi as never, { ...hostUnitPorts, inputBand: { CustomEditor, UserMessageComponent, Markdown } });
+    mounted = true;
+    await emit("session_start", "startup");
+    expect(renderer).toBeTypeOf("function");
+    const rows = () => plain(renderMessage(renderer).render(80));
+    const chat = () => plain(new UserMessageComponent("Keep the release flag off.").render(80));
+    expect(rows()).toContain("\u{F24E}  Cache strategy: Write-through");
+    expect(rows()).not.toContain("▌");
+    expect(chat()).not.toContain("▌");
+    config(true);
+    expect(chat()).not.toContain("▌");
+    expect(rows()).not.toContain("▌");
+    await emit("session_shutdown", "resume");
+    await emit("session_start", "resume");
+    expect(rows()).toContain("▌");
+    expect(chat()).toContain("▌");
+  } finally {
+    try { if (mounted) await emit("session_shutdown", "quit"); }
+    finally { rmSync(cwd, { force: true, recursive: true }); }
+  }
 });

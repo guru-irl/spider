@@ -1010,10 +1010,17 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   const activity = trackReloadActivity(hostPi as unknown as ExtensionAPI);
   const pi = protectAdmissionApi(activity.pi, admission) as unknown as PiToolAPI;
   registerCompactionReader(pi as unknown as ExtensionAPI);
-  if (ports.inputBand) registerInputBand(pi as unknown as ExtensionAPI, ports.inputBand, cwd => {
-    const values = configValues(cwd);
-    return { "ui.inputBand": values.config["ui.inputBand"], "ui.icons": values.config["ui.icons"] };
-  });
+  if (ports.inputBand) {
+    let bandConfig: Record<string, unknown> | undefined;
+    registerInputBand(pi as unknown as ExtensionAPI, ports.inputBand, cwd => {
+      const { config } = configValues(cwd);
+      return bandConfig = { "ui.inputBand": config["ui.inputBand"], "ui.icons": config["ui.icons"] };
+    });
+    if (typeof pi.registerMessageRenderer === "function") registerDecisionAnswerBand(pi as unknown as ExtensionAPI, {
+      iconStyle: () => bandConfig?.["ui.icons"] === "nerd" ? "nerd" : "text",
+      inputBand: () => bandConfig?.["ui.inputBand"] !== false,
+    });
+  }
   if (ports.copyButtons) registerCopyButtons(pi as unknown as ExtensionAPI, ports.copyButtons.host,
     cwd => {
       const values = configValues(cwd);
@@ -1452,11 +1459,6 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   } catch {
     /* best-effort cutover; never break load */
   }
-
-  if (typeof pi.registerMessageRenderer === "function") registerDecisionAnswerBand(decisionApi, {
-    iconStyle,
-    inputBand: () => controlConfig("get", cwdOf(currentContext) ?? process.cwd(), "ui.inputBand") !== false,
-  });
 
   // Expand a completion card to see the full curated output.
   pi.registerMessageRenderer?.("spider.subagent_done", withClickExpansion((message, options, theme) =>

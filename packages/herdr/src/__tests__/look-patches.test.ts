@@ -47,16 +47,16 @@ function findNode(value: unknown, id: string): Record<string, unknown> | undefin
 }
 
 describe('glass layout', () => {
-  it('uses six pixels of terminal padding on every side in a fresh layout', () => {
-    expect(buildGlassLayout(layoutFixture(), names).terminal_padding).toEqual([6, 6]);
+  it('uses thirteen pixels of terminal padding on every side in a fresh layout', () => {
+    expect(buildGlassLayout(layoutFixture(), names).terminal_padding).toEqual([13, 13]);
   });
   it('keeps the reduced padding and layout unchanged on a repeat', () => {
     const source = layoutFixture();
     const first = buildGlassLayout(source, names);
-    expect(first.terminal_padding).toEqual([6, 6]);
+    expect(first.terminal_padding).toEqual([13, 13]);
     expect(buildGlassLayout(source, names, first)).toEqual(first);
   });
-  it.each([[22, 9], [14, 6], [0, 0]])('preserves custom terminal padding %j in the installed layout', (...padding) => {
+  it.each([[22, 9], [14, 6], [6, 6], [0, 0]])('preserves custom terminal padding %j in the installed layout', (...padding) => {
     const installed = { ...buildGlassLayout(layoutFixture(), names), terminal_padding: padding };
     expect(buildGlassLayout(layoutFixture(), names, installed).terminal_padding).toEqual(padding);
   });
@@ -64,7 +64,7 @@ describe('glass layout', () => {
     const source = layoutFixture();
     const before = { ...buildGlassLayout(source, names), terminal_padding: [14, 12] };
     const after = buildGlassLayout(source, names, before);
-    expect(after.terminal_padding).toEqual([6, 6]);
+    expect(after.terminal_padding).toEqual([13, 13]);
     const bytes = (value: unknown) => Buffer.from(JSON.stringify(value));
     const restored = restoreLayout(bytes(after), bytes(before), bytes(after), 'Spider.json', false);
     expect(JSON.parse(restored!.toString()).terminal_padding).toEqual([14, 12]);
@@ -82,12 +82,24 @@ describe('glass layout', () => {
     const installed = buildGlassLayout(source, names);
     const pane = (findNode(installed, 'main')!.content as any).pane;
     pane.gap = 3; pane.radius = 4;
+    pane.border = { width: 2, color: '#222222' }; pane.focus = { width: 2, color: 'accent' };
+    findNode(installed, 'main')!.border = { width: 2, color: '#222222' };
     findNode(installed, 'panel')!.radius = 7;
     Object.assign(findNode(installed, 'work-body')!, { padding: [2, 9], gap: 10 });
     const result = buildGlassLayout(source, names, installed);
-    expect((findNode(result, 'main')!.content as any).pane).toMatchObject({ gap: 3, radius: 4 });
+    expect((findNode(result, 'main')!.content as any).pane).toMatchObject({ gap: 3, radius: 4, border: { width: 2, color: '#222222' }, focus: { width: 2, color: 'accent' } });
+    expect(findNode(result, 'main')!.border).toEqual({ width: 2, color: '#222222' });
     expect(findNode(result, 'panel')!.radius).toBe(7);
     expect(findNode(result, 'work-body')).toMatchObject({ padding: [2, 9], gap: 10 });
+  });
+  it('balances outer and inner borders without resizing on focus', () => {
+    const main = findNode(buildGlassLayout(layoutFixture(), names), 'main')!;
+    const pane = (main.content as any).pane;
+    expect(main.border).toEqual({ width: 0.5, color: '#38383a' });
+    expect(pane.border).toEqual({ width: 0.5, color: '#38383a' });
+    expect(pane.focus).toEqual({ width: 0.5, color: 'accent' });
+    expect(pane.focus.width).toBe(pane.border.width);
+    expect((main.border as any).width + pane.border.width).toBe(2 * pane.border.width);
   });
   it('preserves files and changes and the hidden dock bounds', () => {
     const source = layoutFixture(); const before = JSON.stringify(source);
@@ -115,7 +127,7 @@ describe('glass layout', () => {
   });
   it('frames all panes with a neutral border and focused panes with the theme accent', () => {
     const result = buildGlassLayout(layoutFixture(), names);
-    expect(findNode(result, 'main')).toMatchObject({ content: { pane: { border: { width: 1, color: '#38383a' }, focus: { width: 1, color: 'accent' } } } });
+    expect(findNode(result, 'main')).toMatchObject({ content: { pane: { border: { width: 0.5, color: '#38383a' }, focus: { width: 0.5, color: 'accent' } } } });
     expect(result.colors).toMatchObject({ border: '#00000000' });
     expect(glassTheme.colors.accent).toBe('#d9d9db');
   });

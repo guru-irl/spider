@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
+import { isDeepStrictEqual } from 'node:util';
 import edits from '../../assets/look/layout-edits.json' with { type: 'json' };
 import { HerdrError, object } from '../client/parse.js';
 import { hasNativeLookFeatures, isSpacesALookVersion } from './patches.js';
@@ -44,7 +45,7 @@ export function buildGlassLayout(currentMain: unknown, names: CloneNames, instal
     return typeof id === 'string' ? find(installed) : undefined;
   };
   const retained = (node: Record<string, unknown> | undefined, key: string, previous: unknown, fallback: unknown): unknown =>
-    node && Object.hasOwn(node, key) && JSON.stringify(node[key]) !== JSON.stringify(previous) ? structuredClone(node[key]) : fallback;
+    structuredClone(node && Object.hasOwn(node, key) && !isDeepStrictEqual(node[key], previous) ? node[key] : fallback);
   if (body.type !== 'stack' || !Array.isArray(body.children) || !(panel.children as unknown[]).includes(body)) throw new HerdrError('layout-anchor-mismatch', 'panel-body must be the panel stack');
   for (const id of ['files', 'changes']) if (!(body.children as unknown[]).includes(one(id))) throw new HerdrError('layout-anchor-mismatch', `${id} must remain in panel-body`);
   if (nodes.some(n => n.id === 'spider')) throw new HerdrError('layout-anchor-mismatch', 'New dock IDs already exist; stage from current main');
@@ -77,7 +78,7 @@ export function buildGlassLayout(currentMain: unknown, names: CloneNames, instal
     root.terminal_padding = structuredClone(installed.terminal_padding);
   }
   if (Array.isArray(root.terminal_padding) && root.terminal_padding.length === 2 && root.terminal_padding[0] === 14 && root.terminal_padding[1] === 12) {
-    root.terminal_padding = [6, 6];
+    root.terminal_padding = [13, 13];
   }
   delete root.window_blur;
   const release = isSpacesALookVersion(names.release) ? edits.spacesA[names.release] : undefined;
@@ -97,9 +98,12 @@ export function buildGlassLayout(currentMain: unknown, names: CloneNames, instal
   work.padding = retained(oldWork, 'padding', 8, [0, 6]);
   work.gap = retained(oldWork, 'gap', 8, 6);
   column.children.push({ id: 'work-foot', type: 'row', size: { px: 6 }, children: [] });
+  active[0].border = retained(oldActive, 'border', undefined, retained(active[0], 'border', undefined, edits.main.border));
   Object.assign(pane, structuredClone(edits.pane)); delete pane.shadow;
   pane.gap = retained(oldPane, 'gap', 8, edits.pane.gap);
   pane.radius = retained(oldPane, 'radius', 12, edits.pane.radius);
+  pane.border = retained(oldPane, 'border', { width: 1, color: '#38383a' }, edits.pane.border);
+  pane.focus = retained(oldPane, 'focus', { width: 1, color: 'accent' }, edits.pane.focus);
   headerContent.mod = names.pane; headerContent.props = { ...object(headerContent.props ?? {}), ...names.props?.pane };
   Object.assign(panel, structuredClone(edits.dock));
   panel.radius = retained(oldPanel, 'radius', 12, edits.dock.radius);

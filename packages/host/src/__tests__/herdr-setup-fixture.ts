@@ -46,9 +46,10 @@ export async function fixture(mode: 'fake' | 'hc' = 'fake', requireAppBackup = f
   await mkdir(join(h.directories.app, 'layouts'), { recursive: true });
   await writeFile(join(h.directories.app, 'layouts/main.json'), JSON.stringify({ children: [
     { id: 'brand', content: { mod: 'workspace-chrome' } }, { id: 'footer', content: { mod: 'workspace-chrome', props: { footer: true } } },
-    { id: 'sidebar', content: { mod: 'agents' } }, { id: 'spaces', content: { mod: 'spaces' } }, { id: 'tabs', content: { mod: 'tabs' } },
-    { id: 'work-body', children: [ { id: 'main', content: { tab: 'active', pane: { header: { content: { mod: 'pane' } } } } },
-      { id: 'panel', children: [{ id: 'panel-body', type: 'stack', children: [{ id: 'files' }, { id: 'changes' }] }] } ] },
+    { id: 'sidebar', content: { mod: 'agents' } }, { id: 'spaces', content: { mod: 'spaces' } },
+    { id: 'work', type: 'column', children: [{ id: 'tabs', content: { mod: 'tabs' } },
+      { id: 'work-body', children: [ { id: 'main', content: { tab: 'active', pane: { header: { content: { mod: 'pane' } } } } },
+        { id: 'panel', children: [{ id: 'panel-body', type: 'stack', children: [{ id: 'files' }, { id: 'changes' }] }] } ] }] },
   ] }));
   await writeFile(join(h.directories.app, 'settings.json'), '{"zoom":1.25,"theme":"stock"}\n');
   await writeFile(join(h.directories.app, 'shared.json'), '{"layout":"main","fixture.mod":"keep"}\n');

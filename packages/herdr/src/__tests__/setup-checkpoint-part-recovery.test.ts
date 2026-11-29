@@ -25,7 +25,9 @@ test.each(['upgrade undo', 'full rollback'])('%s restores the saved base termina
   const work = nodes(before).find(node => node.id === 'work');
   work.children = work.children.filter((node: any) => node.id !== 'work-foot');
   Object.assign(nodes(before).find(node => node.id === 'work-body'), { padding: 8, gap: 8 });
-  Object.assign(nodes(before).find(node => node.id === 'main').content.pane, { gap: 8, radius: 12 });
+  const oldMain = nodes(before).find(node => node.id === 'main');
+  delete oldMain.border;
+  Object.assign(oldMain.content.pane, { gap: 8, radius: 12, border: { width: 1, color: '#38383a' }, focus: { width: 1, color: 'accent' } });
   nodes(before).find(node => node.id === 'panel').radius = 12;
   await put(f.paths.layout, JSON.stringify(before));
   const stage = f.parts.stageLook;
@@ -34,9 +36,11 @@ test.each(['upgrade undo', 'full rollback'])('%s restores the saved base termina
     : file);
   await setupHerdr({ ...f.request, replaceChanged: true }, f.parts);
   const installed = JSON.parse(await fs.readFile(f.paths.layout, 'utf8'));
-  expect(installed.terminal_padding).toEqual([6, 6]);
+  expect(installed.terminal_padding).toEqual([13, 13]);
   expect(nodes(installed).find(node => node.id === 'work-foot')).toMatchObject({ size: { px: 6 } });
-  expect(nodes(installed).find(node => node.id === 'main').content.pane).toMatchObject({ gap: 0, radius: 0 });
+  const main = nodes(installed).find(node => node.id === 'main');
+  expect(main.border).toEqual({ width: 0.5, color: '#38383a' });
+  expect(main.content.pane).toMatchObject({ gap: 0, radius: 0, border: { width: 0.5, color: '#38383a' }, focus: { width: 0.5, color: 'accent' } });
   if (method === 'upgrade undo') await undoHerdrUpgrade(f.request, f.parts);
   else await rollbackHerdr(f.request, f.parts);
   expect(JSON.parse(await fs.readFile(f.paths.layout, 'utf8'))).toEqual(before);

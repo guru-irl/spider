@@ -14,8 +14,8 @@
     "angle": 176
   },
   "terminal_padding": [
-    6,
-    6
+    13,
+    13
   ],
   "children": [
     {
@@ -125,11 +125,11 @@
                   "background": "#161618f0",
                   "lone": true,
                   "border": {
-                    "width": 1,
+                    "width": 0.5,
                     "color": "#38383a"
                   },
                   "focus": {
-                    "width": 1,
+                    "width": 0.5,
                     "color": "accent"
                   },
                   "header": {
@@ -142,6 +142,10 @@
                     "reveal": "always"
                   }
                 }
+              },
+              "border": {
+                "width": 0.5,
+                "color": "#38383a"
               }
             },
             {

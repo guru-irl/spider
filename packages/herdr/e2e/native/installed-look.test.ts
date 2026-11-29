@@ -6,7 +6,7 @@ function observations(): Record<string, unknown> {
   return {
     appSettings: { theme: 'spider-glass' }, piSettings: { theme: 'dracula-plus-glass' },
     appTheme: { colors: { accent: '#d9d9db' }, background: '#161618', foreground: '#f8f8f2', cursor: '#eceff4', ansi: ['#21222c','#ff5555','#50fa7b','#ffcb6b','#82aaff','#c792ea','#8be9fd','#f8f8f2','#545454','#ff6e6e','#69ff94','#ffcb6b','#d6acff','#ff92df','#a4ffff','#f8f8f2'] },
-    layout: { theme: 'spider-glass', ui_font: 'Google Sans Flex', terminal_opacity: 0, terminal_padding: [6, 6], colors: { chrome: '#00000000', canvas: '#00000000', hover: '#ffffff12', selected: '#ffffff14', raised: '#ffffff1c', border: '#00000000', popover: '#161618f0', surface: '#161618f0' }, children: [{ id: 'work-body', gap: 6, padding: [0, 6], content: { tab: 'active', pane: { gap: 0, radius: 0, background: '#161618f0', border: { width: 1, color: '#38383a' }, focus: { width: 1, color: 'accent' } } }, children: [{ id: 'panel', radius: 0, border: { width: 1, color: '#38383a' }, padding: 5, background: '#161618f0' }] }, { id: 'work-foot', type: 'row', size: { px: 6 }, children: [] }] },
+    layout: { theme: 'spider-glass', ui_font: 'Google Sans Flex', terminal_opacity: 0, terminal_padding: [13, 13], colors: { chrome: '#00000000', canvas: '#00000000', hover: '#ffffff12', selected: '#ffffff14', raised: '#ffffff1c', border: '#00000000', popover: '#161618f0', surface: '#161618f0' }, children: [{ id: 'work-body', gap: 6, padding: [0, 6], border: { width: 0.5, color: '#38383a' }, content: { tab: 'active', pane: { gap: 0, radius: 0, background: '#161618f0', border: { width: 0.5, color: '#38383a' }, focus: { width: 0.5, color: 'accent' } } }, children: [{ id: 'panel', radius: 0, border: { width: 1, color: '#38383a' }, padding: 5, background: '#161618f0' }] }, { id: 'work-foot', type: 'row', size: { px: 6 }, children: [] }] },
     piTheme: { name: 'dracula-plus-glass', vars: { base: '#161618', strip: '#101012' }, colors: { text: '', muted: '#a6a6a7', border: '#656567', borderMuted: '#49494b', scrollbarTrack: '#49494b', selectedBg: '#29292a', searchMatchBg: '#303031', userMessageBg: 'strip', customMessageBg: 'strip', toolPendingBg: 'strip', toolSuccessBg: 'strip', toolErrorBg: 'strip', thinkingLow: '#8be9fd' } },
     keys: { terminal: { 'cmd-shift-a': 'send:\u001b[97;6u', 'cmd-shift-o': 'send:\u001b[111;6u', 'cmd-shift-u': 'send:\u001b[117;6u', 'cmd-shift-m': 'send:\u001b[109;6u', 'cmd-shift-k': 'send:\u001b[107;6u', 'ctrl-v': 'original-paste' } },
     previousKeys: { terminal: { 'ctrl-v': 'original-paste' } },
@@ -66,7 +66,7 @@ describe('installed look observations', () => {
     expect(() => validateInstalledLook(inset)).toThrow(/panel padding/);
     const backing = observations(); (backing.layout as any).children[0].children[0].background = '#00000000';
     expect(() => validateInstalledLook(backing)).toThrow(/panel background/);
-    const unrelated = observations(); (unrelated.layout as any).children[0].border = { width: 1, color: '#ffffff' };
+    const unrelated = observations(); (unrelated.layout as any).children.push({ id: 'unrelated', border: { width: 1, color: '#ffffff' } });
     expect(() => validateInstalledLook(unrelated)).toThrow(/app border width/);
   });
   it('rejects palette substitutions, unreadable text, pane shadows and malformed observations', () => {

@@ -55,9 +55,10 @@ beforeAll(async () => {
   }
   await mkdir(join(h.directories.app, 'layouts'), { recursive: true });
   await writeFile(join(h.directories.app, 'layouts/main.json'), JSON.stringify({ children: [
-    { id: 'brand', content: { mod: 'workspace-chrome' } }, { id: 'sidebar', content: { mod: 'agents' } }, { id: 'spaces', content: { mod: 'spaces' } }, { id: 'tabs', content: { mod: 'tabs' } },
-    { id: 'work-body', children: [{ id: 'main', content: { tab: 'active', pane: { header: { content: { mod: 'pane' } } } } },
-      { id: 'panel', children: [{ id: 'panel-body', type: 'stack', children: [{ id: 'files' }, { id: 'changes' }] }] }] },
+    { id: 'brand', content: { mod: 'workspace-chrome' } }, { id: 'sidebar', content: { mod: 'agents' } }, { id: 'spaces', content: { mod: 'spaces' } },
+    { id: 'work', type: 'column', children: [{ id: 'tabs', content: { mod: 'tabs' } },
+      { id: 'work-body', children: [{ id: 'main', content: { tab: 'active', pane: { header: { content: { mod: 'pane' } } } } },
+        { id: 'panel', children: [{ id: 'panel-body', type: 'stack', children: [{ id: 'files' }, { id: 'changes' }] }] }] }] },
     { id: 'status', type: 'block', size: { px: 28 }, content: { mod: 'workspace-status' } },
   ] }));
   await writeFile(join(h.directories.app, 'settings.json'), '{"theme":"stock"}');
@@ -260,7 +261,8 @@ describe('installed agents sidebar', () => {
     for (const path of paths) expect(old.writes).toContain(join(appHome, path));
     expect(old.probes).toEqual([]);
     const installed = JSON.parse(await readFile(join(appHome, 'layouts/Spider.json'), 'utf8'));
-    expect(find(installed, 'main').content.pane.border).toEqual({ width: 1, color: '#38383a' });
+    expect(find(installed, 'main').border).toEqual({ width: 0.5, color: '#38383a' });
+    expect(find(installed, 'main').content.pane.border).toEqual({ width: 0.5, color: '#38383a' });
     expect(find(installed, 'panel')).toMatchObject({ radius: 0, border: { width: 1, color: '#38383a' }, padding: 5, background: '#161618f0' });
     expect(find(installed, 'status')).toBeUndefined();
     expect(await readFile(join(appHome, 'mods/spider-agents/main.js'), 'utf8')).not.toContain('filterControls');

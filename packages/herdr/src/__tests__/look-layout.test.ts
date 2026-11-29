@@ -42,8 +42,9 @@ describe('generated glass layout', () => {
     expect.soft(nodes(result).find(node => node.id === 'tabs')).not.toHaveProperty('background');
     const border = { width: 1, color: '#38383a' };
     expect.soft(nodes(result).find(node => node.id === 'panel')).toMatchObject({ background: '#16161833', border });
-    expect.soft(nodes(result).find(node => node.content?.tab === 'active').content.pane)
-      .toMatchObject({ background: '#16161833', border, focus: { width: 1, color: 'accent' } });
+    const main = nodes(result).find(node => node.content?.tab === 'active');
+    expect.soft(main.border).toEqual({ width: 0.5, color: '#38383a' });
+    expect.soft(main.content.pane).toMatchObject({ background: '#16161833', border: { width: 0.5, color: '#38383a' }, focus: { width: 0.5, color: 'accent' } });
   });
 
   it('defaults to neutral window blur only for 0.1.16 and retains readable translucent chrome', async () => {

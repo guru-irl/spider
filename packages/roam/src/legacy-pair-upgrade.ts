@@ -299,14 +299,16 @@ export function inspectLegacyPairUpgrade(root: string, home?: string): LegacyPai
 }
 
 /** Classify pair units reported by the user service manager without starting or changing them. */
-export function inspectLegacyPairServices(run: (args: readonly string[]) => { status: number | null; stdout: string; error?: unknown; signal?: string | null }): LegacyUpgradeInventory["status"] {
+export function inspectLegacyPairServices(run: (args: readonly string[]) => { status: number | null; stdout: string; stderr: string; error?: unknown; signal?: string | null }): LegacyUpgradeInventory["status"] {
   try {
     for (const command of ["list-units", "list-unit-files"]) {
       const args = ["--user", command, ...(command === "list-units" ? ["--all"] : []), "--plain", "--no-legend", "--no-pager", "spider-pair-*.service"];
       const child = run(args);
-      if (child.error || child.signal || child.status !== 0 || typeof child.stdout !== "string") return "legacy-upgrade-unverified";
+      if (child.error || child.signal || typeof child.stdout !== "string" || child.stderr !== "" ||
+          !(child.status === 0 || command === "list-unit-files" && child.status === 1 && child.stdout === ""))
+        return "legacy-upgrade-unverified";
       const lines = child.stdout.split("\n").map(line => line.trim()).filter(Boolean);
-      if (lines.some(line => !/^spider-pair-[^\s]+\.service(?:\s|$)/.test(line))) return "legacy-upgrade-unverified";
+      if (lines.some(line => !/^(?:[●*]\s+)?spider-pair-[^\s]+\.service(?:\s|$)/.test(line))) return "legacy-upgrade-unverified";
       if (lines.length) return "legacy-upgrade-blocked";
     }
     return "legacy-upgrade-ready";

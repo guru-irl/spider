@@ -135,7 +135,7 @@ try {
   const first = inspectPairEvidence(input.globalRoot, input.home), second = inspectPairEvidence(input.globalRoot, input.home);
   let value = first.fingerprint === second.fingerprint && first.status === second.status ? second.status : "legacy-upgrade-unverified";
   if (value === "legacy-upgrade-ready") value = inspectLegacyPairServices(args => spawnSync("systemctl", args,
-    { encoding: "utf8", timeout: 5000, maxBuffer: 65536, stdio: ["ignore", "pipe", "ignore"] }));
+    { encoding: "utf8", timeout: 5000, maxBuffer: 65536, stdio: ["ignore", "pipe", "pipe"] }));
   process.stdout.write(JSON.stringify({ version: 1, kind: "legacy-pair", value }));
 } catch { process.stdout.write(JSON.stringify({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-unverified" })); }
 `;

@@ -10,9 +10,13 @@ import { parse } from 'yaml';
 const workflow = parse(readFileSync(new URL('../../.github/workflows/pr.yml', import.meta.url), 'utf8'));
 const tests = ['packages/example/src/a.test.ts', 'packages/example/src/b.test.ts'];
 const selectionPath = '.spider/scratch/test-results/test-selection.json';
+const oldTest = 'packages/roam/src/__tests__/move-ports.test.ts';
+const ordinary = ['a', 'b', 'c', 'd', 'e'].map(name => `packages/example/src/${name}.test.ts`);
+const phasedGroups = [[oldTest, ordinary[4]], ...ordinary.slice(0, 4).map(file => [file])];
+const legacyGroups = [...ordinary.slice(0, 4).map(file => [file]), [ordinary[4], oldTest]];
 const good = { result: 'success' };
 
-function fixture(t) {
+function fixture(t, { phaseAware = true } = {}) {
   const scratch = resolve('.spider/scratch');
   mkdirSync(scratch, { recursive: true });
   const root = mkdtempSync(join(scratch, 'pr-workflow-'));
@@ -32,15 +36,20 @@ function fixture(t) {
     return git('rev-parse', 'HEAD');
   };
   git('init', '-q');
-  for (const file of ['test-shards.ts', 'test-resources.json', 'roam-entries.json']) {
+  for (const file of ['test-resources.json', 'roam-entries.json']) {
     put(`scripts/${file}`, readFileSync(new URL(`../${file}`, import.meta.url)));
   }
+  const partitioner = readFileSync(new URL('../test-shards.ts', import.meta.url), 'utf8');
+  put('scripts/test-shards.ts', partitioner.split('\nexport function partitionFilesByPhase')[0]);
   put('scripts/test-durations.json', JSON.stringify({ [tests[0]]: 120 }));
   put(tests[0], 'export {};');
   const legacy = commit();
-  for (const file of ['select', 'run', 'manifest', 'fixture-bundles', 'github']) {
-    put(`scripts/selection/${file}.mjs`, readFileSync(new URL(`./${file}.mjs`, import.meta.url)));
+  for (const file of ['select.mjs', 'run.mjs', 'manifest.mjs', 'fixture-bundles.mjs', 'github.mjs',
+    'artifact-routing.mjs', 'bundle-keys.mjs', 'bundle-consumers.mjs', 'old-path.mjs', 'old-path-tests.json',
+    'run-exact.mjs', 'run-phases.mjs']) {
+    put(`scripts/selection/${file}`, readFileSync(new URL(`./${file}`, import.meta.url)));
   }
+  if (phaseAware) put('scripts/test-shards.ts', partitioner);
   const base = commit();
 
   put('bin/gh', `#!/bin/sh
@@ -219,6 +228,59 @@ for (const [label, body] of [
   });
 }
 
+function putPhaseFixtures(put) {
+  for (const file of [...ordinary, oldTest]) put(file, 'import { it } from "vitest"; it("passes", () => {});');
+  put('scripts/test-durations.json', JSON.stringify({
+    ...Object.fromEntries(ordinary.map((file, i) => [file, 25 - i])), [oldTest]: 6,
+  }));
+}
+
+function assertFullSelection(result, fallback, groups) {
+  assert.equal(result.fallback, fallback);
+  assert.equal(result.mode, 'full');
+  assert.deepEqual(result.selected, Object.fromEntries([...ordinary, oldTest].map(file => [file, [`full fallback: ${fallback}`]])));
+  assert.deepEqual(result.groups, groups);
+}
+
+test('no-map PR fallback and execution both use the base old-path policy, not the head list', t => {
+  const { put, commit, checkoutMerge, selection, select, published, restore, run, root } = fixture(t);
+  putPhaseFixtures(put);
+  const base = commit();
+  put('scripts/selection/old-path-tests.json', JSON.stringify({ files: [ordinary[4]] }));
+  commit();
+  const head = checkoutMerge(base);
+  const selected = select();
+  assert.equal(selected.status, 0, selected.stderr);
+  assert.equal(selection().head, head);
+  assertFullSelection(selection(), 'no usable ancestor selection map', phasedGroups);
+  assert.equal(restore('tests', published()).status, 0);
+  const tested = run('tests', 'Test selected group');
+  assert.equal(tested.status, 0, tested.stdout + tested.stderr);
+  for (const [phase, file] of [['ordinary', ordinary[4]], ['serial', oldTest]]) {
+    const report = JSON.parse(readFileSync(join(root, dirname(selectionPath), `${phase}-group-1.json`), 'utf8'));
+    assert.deepEqual(report.testResults.map(row => row.name.slice(root.length + 1)), [file]);
+  }
+});
+
+for (const phaseAware of [true, false]) {
+  test(`selector-error fallback uses only the pinned ${phaseAware ? 'phase-aware' : 'pre-phase'} partitioner`, t => {
+    const { put, commit, checkoutMerge, selection, select, root } = fixture(t, { phaseAware });
+    putPhaseFixtures(put);
+    put('scripts/selection/select.mjs', 'throw new Error("base selector broke");');
+    if (!phaseAware) {
+      // A base from before the bridge contains neither policy nor phase helper.
+      for (const file of ['old-path.mjs', 'old-path-tests.json']) rmSync(join(root, 'scripts/selection', file));
+    }
+    const base = commit();
+    put('scripts/selection/old-path-tests.json', JSON.stringify({ files: [ordinary[4]] }));
+    put('scripts/test-shards.ts', 'throw new Error("head partitioner ran");');
+    commit();
+    checkoutMerge(base);
+    const result = select();
+    assert.equal(result.status, 0, result.stderr);
+    assertFullSelection(selection(), 'base selector failed', phaseAware ? phasedGroups : legacyGroups);
+  });
+}
 
 test('oversized selections fall back to a compact full manifest without rerunning the selector', t => {
   const { put, commit, checkoutMerge, selection, select, published, summary } = fixture(t);
@@ -229,16 +291,15 @@ test('oversized selections fall back to a compact full manifest without rerunnin
     writeFileSync(process.argv[3], JSON.stringify({ reasons: payload }));
     appendFileSync(process.env.GITHUB_STEP_SUMMARY, 'Oversized scoped selection');
   `);
+  putPhaseFixtures(put);
   const base = commit();
-  put(tests[1], 'export {};');
+  put('scripts/selection/old-path-tests.json', JSON.stringify({ files: [ordinary[4]] }));
   commit();
   checkoutMerge(base);
   const result = select({ BASE_SHA: base });
   assert.equal(result.status, 0, result.stderr);
   const manifest = JSON.parse(gunzipSync(Buffer.from(published(), 'base64')));
   assert.deepEqual(manifest, selection());
-  assert.equal(manifest.mode, 'full');
-  assert.equal(manifest.fallback, 'selection exceeds the job output limit');
-  assert.deepEqual(manifest.groups, [[tests[0]], [tests[1]], [], [], []]);
+  assertFullSelection(manifest, 'selection exceeds the job output limit', phasedGroups);
   assert.doesNotMatch(readFileSync(summary, 'utf8'), /Oversized scoped selection/);
 });

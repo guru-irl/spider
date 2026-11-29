@@ -240,6 +240,44 @@ test('pair, hosted subagent, and sync variants are also withheld', async () => {
   assert.doesNotMatch(markdown, /\bpair\b|\bhosted subagents\b|\bsync\b/i);
 });
 
+test('history folds commits confined to plumbing paths but keeps mixed changes', async (t) => {
+  const { cwd, git } = fixture(t);
+  const { readHistory } = await history();
+  const { renderNotes } = await notes();
+  git('init', '-q');
+  git('commit', '--allow-empty', '-m', 'Initial commit');
+  git('tag', 'v0.9.4');
+  const files = [
+    'packages/roam/src/hub.ts',
+    'packages/roam/src/__tests__/sync.test.ts',
+    'packages/roam/src/mirrors.ts',
+    'packages/roam/src/provision-remote-script.ts',
+    'packages/roam/src/relocate/relay-soak.ts',
+    'packages/roam/src/legacy-pair-upgrade.ts',
+    'packages/subagents/src/roam-origin.ts',
+  ];
+  for (const [i, file] of files.entries()) {
+    mkdirSync(join(cwd, file, '..'), { recursive: true });
+    writeFileSync(join(cwd, file), 'content');
+    git('add', file);
+    git('commit', '-m', `fix(roam): Internal update ${i}`);
+  }
+  writeFileSync(join(cwd, files[0]), 'changed');
+  writeFileSync(join(cwd, 'public.txt'), 'public');
+  git('add', files[0], 'public.txt');
+  git('commit', '-m', 'fix(roam): Mixed visible change');
+  git('mv', files[1], 'moved.txt');
+  git('commit', '-m', 'fix(roam): Moved data');
+  git('commit', '--allow-empty', '-m', 'fix(roam): Empty visible change');
+  const commits = readHistory('v0.9.4', 'HEAD', cwd);
+  const markdown = renderNotes({ tag: 'v0.10.0', repo, commits });
+  assert.match(markdown, /Mixed visible change/);
+  assert.match(markdown, /Moved data/);
+  assert.match(markdown, /Empty visible change/);
+  assert.match(markdown, /and 7 internal roaming changes\./);
+  assert.doesNotMatch(markdown, /Internal update [0-6]/);
+});
+
 test('curated text rejects withheld topics, local paths and local hostnames with the offending line', async () => {
   const { renderNotes } = await notes();
   for (const bad of ['SOAK kit', 'provisioning', 'hub', 'mirror', 'sync proof', 'pairing', 'remote subagents',

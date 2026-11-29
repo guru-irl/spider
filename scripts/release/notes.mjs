@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
+import { matchesGlob } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import ts from 'typescript';
 import { addsRoamingGuide, describeCommit, git, previousTag, readHistory, tagVersion } from './history.mjs';
@@ -21,6 +22,8 @@ const NOTES_ASSET = 'release-notes.md';
 const withheld = JSON.parse(readFileSync(new URL('./withheld-topics.json', import.meta.url), 'utf8'))
   .map(pattern => new RegExp(pattern, 'i'));
 const hasWithheldTopic = text => withheld.some(pattern => pattern.test(text));
+const withheldPaths = JSON.parse(readFileSync(new URL('./withheld-paths.json', import.meta.url), 'utf8'));
+const onlyWithheldPaths = files => files?.length > 0 && files.every(file => withheldPaths.some(pattern => matchesGlob(file, pattern)));
 
 // The catalog is the source of the shipped model preferences. Fail closed if
 // its declaration stops being a literal object of literal string arrays.
@@ -85,7 +88,7 @@ function noteData(commits) {
   let maintenanceCount = 0;
   for (const raw of commits) {
     const commit = describeCommit(raw);
-    if (hasWithheldTopic(commit.subject)) {
+    if (hasWithheldTopic(commit.subject) || onlyWithheldPaths(commit.files)) {
       if (!commit.breaking && maintenance.has(commit.type)) maintenanceCount++;
       else if (commit.userFacing) {
         const area = commit.type === 'perf' ? 'Performance' : scopes.get(commit.scope) ?? 'Fixes';

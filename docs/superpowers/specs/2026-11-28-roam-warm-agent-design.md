@@ -20,10 +20,13 @@ used Spider's transport with fake `hc`, not a network hop. All warm runs missed 
 The spike did not measure relocation.
 
 The warm sync spent about 207 ms in the handlers, 216 ms on execution brackets, and 320
-ms on identity reads and other hub work. Another 611 ms covered fake `hc`, the
-forwarder, socket I/O, and process teardown combined. The spike did not isolate those
-costs. The 22 ms median before the cold entry's first timer is evidence of a Node
-startup floor on this runner, not a pure startup sample or a savings estimate.
+ms on identity reads and other hub work. The packaged round trips spent another
+611 ms outside the handlers. The direct fixture launched the same forwarder without
+fake `hc`, `/usr/bin/env`, or the hub transport and spent 595 ms outside the handlers.
+The 16 ms difference is an approximate split of the two measured totals. Most of the
+cost is spawning the forwarder, starting Node, using the socket, and exiting. The
+first cold-entry timer fired at about 22 ms per call, before importing the CLI. This
+includes Node and entry setup, not just VM startup.
 
 ## Keep the existing peer invocation
 
@@ -54,49 +57,75 @@ envelope. Malformed input and actual command failures keep their original bytes 
 codes.
 
 No new capability or route is needed. Old hubs work with new peers, and hubs keep
-invoking old peers as before. Linux peers with the packaged helper and a supervised unit
-can use the warm path. Other platforms, unmanaged installations, and installations
-without a compatible helper keep one-shot behavior. The v0 hub's local requests remain
-in-process (`packages/roam/src/relocate/adapters.ts:23-35`).
+invoking old peers as before. Scope the warm agent to managed Linux peers with the
+supervised unit. macOS peers and unmanaged installations stay one-shot. A future
+macOS agent needs its own credential check, such as `getpeereid` or `LOCAL_PEERCRED`.
+The v0 hub's local requests remain in-process
+(`packages/roam/src/relocate/adapters.ts:23-35`). Base the implementation on the Stop
+build. Include ordinary v0 `ensure-stopped`, `session-observation`, and the `hello`
+reply with `sessionStopVersion` in the same parity tests as other v0 requests.
 
-## Use a native socket helper inside the Node entry
+## Measure forwarders under the enrolled Node entry
 
-| Forwarder | Startup and deployment |
-| --- | --- |
-| Minimal Node with built-in modules | Node is already installed on the boxes. This is close to the spike, which already imported only `node:fs` and `node:net` in the forwarder. A binary frame would remove the JSON conversion of stdout and stderr but keep Node and JavaScript socket setup. Node's public socket API does not expose Unix peer credentials, so this still needs native support. |
-| Node entry with a small Node-API socket helper | Keeps the Node startup floor. The native helper handles socket validation, credentials, framing, and raw reads and writes in the same process, without loading the CLI bundle, `node:net`, or a second executable. Ship the helper in the tarball for managed Linux architectures. The box needs no compiler, new runtime, or replacement for its enrolled Node. |
-| Standalone static helper | Avoids Node startup only if `hc` starts it instead of the enrolled Node. The hub does not do that today. Starting it from Node pays both launches. Replacing the enrolled Node with a command shim would also affect provisioning, which uses that executable as Node (`packages/roam/src/transport.ts:302-345`, `packages/roam/src/provision-remote-script.ts:775-782`). Do not change that contract. |
+[CI run 46211333088](https://github.com/guru-irl/spider/actions/runs/46211333088)
+compared three forwarders that need only the enrolled Node executable. Each ran once
+in each of five blocks on the same Ubuntu x64 runner, using Node 26.13.1 and the same
+three-worker fixture load as the spike. The packed hub used fake `hc`, which ran the
+enrolled `cli.mjs` unchanged. The direct fixture launched the same entry without `hc`.
+Every sample completed the same 13 operations and the packaged samples made 109 `hc`
+calls. The fixtures checked home, journal, and receipt; the packaged case also checked
+cursor and restart. The cold packaged control was 1.983 s (1.814 to 2.244 s).
 
-Choose the in-process Node-API helper. Keep the JavaScript entry to exact command
-selection, the helper call, and a lazy import on the one-shot path. Use the same native
-socket code on the agent end to check credentials and watch for cancellation. Build and
-verify the native artifacts with the peer release, not on the destination at first use.
-Check the service entry and helper in the tarball layout and release verification
-alongside the current CLI and supervisor entries
-(`packages/roam/src/provision-remote-script.ts:775-789`). A missing or incompatible
-artifact selects one-shot before it sends any request.
+| Forwarder | Packaged sync, median (range) | Direct outside handler, per call | Direct outside handler, per sync |
+| --- | ---: | ---: | ---: |
+| Spike: `node:fs`, `node:net`, JSON reply | 1.192 s (1.172 to 1.218 s) | 33.6 ms (28.5 to 44.6 ms) | 446.4 ms (423.8 to 462.7 ms) |
+| `node:net` only, input only when needed, JSON reply | **1.091 s** (1.023 to 1.104 s) | 31.4 ms (27.0 to 44.5 ms) | 420.7 ms (399.3 to 432.1 ms) |
+| Same `node:net` entry with a binary reply | 1.146 s (1.013 to 1.173 s) | 33.0 ms (27.4 to 45.4 ms) | 448.4 ms (410.2 to 469.7 ms) |
 
-The packaged sync gate is a **median of at most 1.20 s**, with no warm timing sample at
-or above 1.30 s. The median has 100 ms of margin against the original target. Relative
-to the spike median, this needs a net saving of about 153 ms, or 12 ms per invocation,
-after paying for credentials, admission, and release checks. If the rest of the measured
-work stays flat, the combined 611 ms bucket needs to shrink to about 460 ms. These are
-budgets, not measured savings. Isolate Node entry, helper load, socket round trip, fake
-`hc`, and process exit time on the same runner before assuming the helper can meet the
-budget. The packaged gate is decisive. If the helper misses it, do not ship D on the
-strength of the spike or change the hub to make the benchmark pass. If any safety gate
-needs a change to the hub protocol or a weaker check, stop and report the conflict.
+Choose the `node:net`-only JSON forwarder. Keep the one-shot entry lazy. Frame JSON
+messages by length. Encode output chunks as base64 within the frames so arbitrary
+stdout and stderr bytes round-trip without text conversion. The prototype sent plain
+strings and did not verify a terminal frame. Measure the lossless framing in the
+protected entry and do not copy the prototype's EOF-based admission.
+The JSON variant beat the original spike forwarder in all five blocks. It saved a
+median 101 ms in packaged sync and 40 ms outside the handler in the direct fixture,
+using paired differences. Binary framing alone did not improve the result. The gap
+between this run and the historical spike is not a forwarder saving: this run's cold
+control was also faster, and its first cold-entry timer fired at about 15 ms per call
+rather than 22 ms.
+
+Fresh runtime opens are a second place to look for savings. The original warm
+handlers took 207 ms per sync. In this run the selected arm spent 168 ms in handlers.
+Legacy core and identity opens and journal opens together accounted for 47 ms
+(43 to 50 ms). That is measured work, not a removable 47 ms. Keep fresh config,
+identity, authorization, and stores. Measure any change to how they open before
+crediting it with a saving. Do not cache the runtime or weaken freshness.
+
+Set the protected packaged gate to a median of at most **1.25 s**, with every warm
+sample below **1.30 s**. The chosen prototype leaves about 159 ms to the median gate
+and at least 196 ms to the per-sample ceiling. It did not pay for the full admission,
+release, cleanup, and reply verification checks, or measure a network hop. Rerun the
+packaged gate with those checks before rolling out D. If it misses, stop and report
+the timings rather than dropping a check.
+
+A standalone Python, shell, or static executable would replace the enrolled Node
+invocation or add a second process under it. Neither gives a comparison of a lighter
+entry under the unchanged hub contract. Keep `node cli.mjs` as enrolled. Do not select
+a native forwarder or change the hub protocol to pass the timing gate.
 
 ## Admit exactly one invocation over a private socket
 
-The agent listens on a short Unix socket name under `<enrolled-root>/roam/`. The parent
-directory is owned by the account and has mode `0700`. The socket has mode `0600`; the
-listener creates it with a restrictive umask. Both ends verify canonical paths, types,
-ownership, and permissions without following untrusted symlinks. Reject path
-substitution and overlong paths. There is no global socket, abstract name, TCP listener,
-or alternate root. Both ends check the other endpoint's effective UID using the kernel's
-`SO_PEERCRED`, not an asserted UID in a message. The unit runs as the same unprivileged
-user as `hc exec`.
+The agent listens at `<enrolled-root>/roam/w.sock`, distinct from the participant
+socket at `roam/s` (`packages/roam/src/relocate/local.ts:139-145`). The roaming
+directory belongs to the account and has mode `0700`. The socket has mode `0600`.
+Verify canonical paths, types, ownership, and permissions without following untrusted
+symlinks. Reject path substitution and overlong paths. There is no global socket,
+abstract name, TCP listener, or alternate root. The forwarder uses `lstat` to verify
+that it is connecting to the account's socket in that private directory. No other
+unprivileged UID can bind there. The agent checks the caller UID once per connection
+with Linux `SO_PEERCRED`, before reading the offer. Never trust a UID in a message.
+The unit runs as the same unprivileged user as `hc exec`. If any required check is
+unavailable, warm admission is unavailable.
 
 The local socket protocol is internal to one peer release. It carries the original argv
 and stdin bytes, including the distinction between absent and empty stdin, and a bounded
@@ -104,8 +133,9 @@ invocation context. One connection carries one request. The server verifies the 
 CLI entry, root, release, and supported command before it offers to run anything. Bind
 the listener to the root's filesystem identity and the machine ID at startup. Reread the
 local identity before admission. Do not serve from a replaced root or under an identity
-from another enrollment. A socket client cannot select an executable, use a shell, or
-route an invocation to another root.
+from another enrollment. A socket client cannot ask the agent to execute a shell
+command or route an invocation to another root. It cannot select an executable beyond
+what the same UID can already select through the one-shot environment.
 
 1. The forwarder sends a bounded offer. The agent validates the socket caller, framing,
    route, release, and capacity. It responds `READY` or declines. `READY` reserves only
@@ -114,26 +144,33 @@ route an invocation to another root.
 2. The forwarder sends `RUN` on the same connection only after a valid `READY`. It never
    falls back once it starts to send `RUN`, even if the write fails or it sees no
    acknowledgment. The agent accepts only a complete `RUN` for the offer on that
-   connection, rechecks the release and local admission switch, and admits it at most
-   once. EOF before `RUN` discards the offer. Keep the connection open through
-   completion so EOF is cancellation, not request framing.
-3. The agent calls the shared entry. It sends stdout and stderr in length-delimited byte
-   frames with a terminal exit-status frame. The forwarder copies only the original
-   bytes to the named channel. It exits with the returned status only after it verifies
-   the terminal frame and the complete preceding frames. If the socket breaks
-   mid-output, the forwarder fails the command rather than returning success with a
-   partial reply. Private frames and service diagnostics never reach `hc`.
+   connection. It rechecks release, root identity, and the admission switch before
+   dispatch and admits the request at most once. If a recheck fails after `RUN`, the
+   agent does not call the handler and the forwarder returns command loss. There is no
+   post-`RUN` decline that permits fallback. EOF before `RUN` discards the offer. Keep
+   the connection open through completion so EOF is cancellation, not request framing.
+3. The agent calls the shared entry. It sends stdout and stderr bytes in length-delimited
+   JSON frames and ends with an exit-status frame. The forwarder verifies the full reply
+   before emitting any handler bytes, then copies the original bytes to their channels
+   and returns the exit status. If the socket breaks mid-reply, the forwarder returns
+   command loss without emitting partial handler output. Private frames and service
+   diagnostics never reach `hc`.
 
-Forward only invocation context that the handlers use. Use request-scoped inputs for the
-exact root, working directory, Pi executable and agent directory, pinned Herdr
-selection, and inherited environment of child commands. Apply the same existing
-environment filters. Do not edit the server's `process.env`, change its working
-directory, or borrow the unit's defaults when they differ from the remote command. If
-the entry cannot reproduce a process-level input, such as launch flags or startup hooks,
-keep that invocation one-shot before `RUN`. Keep the context in memory and out of logs.
-Tests must compare the production `hc exec` environment, not infer equivalence from the
-fake transport. The existing local launch context is assembled in
-`packages/roam/src/relocate/local.ts:77-104,187-193`.
+Do not pass a new environment through the handlers or mutate the agent's process
+state. Existing handlers and their children read `process.env`, `cwd`, and the umask
+(`packages/roam/src/cli.ts:147,325,513`,
+`packages/roam/src/relocate/local.ts:77-104,187-193`). The offer carries a digest of a
+canonical, sorted encoding of the effective environment after the existing launch
+filters. Include the canonical working directory, umask, Node executable identity, and
+startup options in the comparison. The agent compares those inputs against its own live
+process inputs before `READY`. Any mismatch or unverifiable startup hook selects
+one-shot. The unit takes the same Pi, agent directory, `PATH`, and core settings as the
+supervisor unit, but has its own verified `WorkingDirectory` and `UMask` matching the
+one-shot launch. Use the same startup environment filters on both paths. Do not drop
+variables from the comparison to make the gate pass unless both paths already remove
+them before the handlers and their children can see them. Never log environment values
+or the digest. Verify actual warm admissions under pinned `hc exec` and equivalent
+workspace and transcript file modes. A profile that does not match stays one-shot.
 
 ## Keep runtime, authority, and work scoped to the request
 
@@ -145,6 +182,23 @@ or cancellation. `runV0Agent` already opens and closes a runtime for every reque
 (`packages/roam/src/relocate/runtime.ts:53-80,169-177`). Do not persist a runtime, peer
 handle, writer, or operation lock between requests.
 
+One-shot gets stale-owner cleanup when its PID exits. Keep the existing PID and start
+identity on claims, and record each resource in the request that acquired it. Release
+resources in `finally`. Before sending the reply or reopening admission, verify that
+the agent owns no session ID lock, lease, or process-lock ticket in `<root>/herdr`,
+`<root>/roam/v0-locks`, or `<root>/roam/intents`. Check the on-disk records against the
+agent's identity, not just the request ledger. Drain request-owned children and clear
+request entries from `activePeers`, `running`, and diagnostic snapshot cleanup state
+instead of leaving cleanup for process exit. If cleanup cannot be verified or leaves a
+record behind, stop admission and exit with failure without sending a completion. Do
+the same on an uncaught exception or unhandled rejection. The unit reaps the agent and
+its request children. A subsequent claimant can then use the existing stale-owner
+checks. Never unlink another owner's claim to pass this check
+(`packages/roam/src/relocate/transfer.ts:83-95`,
+`packages/roam/src/relocate/local.ts:132-136`,
+`packages/herdr/src/sessions/id-lock.ts:187-213`,
+`packages/herdr/src/sessions/registry.ts:237-318`).
+
 A successful socket check is not an authorization result for an operation. The existing
 validators still check sender, target, request shape, and incoming worktree plan and
 home as applicable (`packages/roam/src/relocate/remote.ts:77-97,139-183`). Keep the v0
@@ -155,23 +209,37 @@ and brackets each launch with core and route checks
 (`packages/roam/src/transport.ts:119-218,248-254`). A warm reply never overrides a
 failed outer check.
 
-Keep the original request, chunk, manifest, and reply limits, including the 4 MiB v0
-input cap and the legacy argv and stdin limits
-(`packages/roam/src/cli.ts:126-138,190-197,479-537`). Bound argv, invocation context,
-and input before allocation. The local protocol allows up to 64 KiB of invocation
-context, 1 MiB per legacy JSON argument, and 4 MiB of stdin. A custom legacy input limit
-above that capacity selects one-shot before `RUN`; it does not gain a smaller public
-limit. A malformed request within the supported envelope reaches the original error
-path. Never truncate an input into a valid request. If the forwarder reads stdin before
-falling back, give the shared one-shot entry the original bytes and input state, with no
-second read of consumed bytes.
+Keep the existing request, chunk, manifest, and reply limits. Bound the offer before
+allocation: at most 64 KiB of invocation context, 1 MiB per legacy JSON argument, and
+4 MiB of stdin. A custom legacy input limit above that capacity selects one-shot. It
+does not gain a smaller public limit.
 
-Use output frames of at most 64 KiB and backpressure, not a local aggregate reply limit
-that could be smaller than the hub's. Let the existing Herdr caller enforce its exact
-stdout and stderr limits. Keep one admitted command and at most one offer, with no
-waiting queue. Allow at most 50 ms for local admission after the forwarder has read the
-input. The limit covers connection setup through `READY`, not command execution. A
-remote timeout or abort still takes precedence.
+Share the one-shot input classifier. Only ordinary `roam agent --v0` and legacy
+`roam artifact receive` `page` and `chunk` need stdin on the warm routes
+(`packages/roam/src/cli.ts:126-138,190-197,512-537`). Hosting, legacy agent operations,
+and other artifact actions send an absent-input tag and never read or wait on fd 0.
+Classify the full argv and, for legacy input, apply the same parse, box-role, and
+limit checks before reading. If classification is uncertain, go one-shot without
+reading. Leave TTY rejection to the original path before reading. Distinguish an empty
+non-TTY stream from absent input. If warm admission fails after a read, give one-shot
+the bytes and original input state in the same invocation. If the read hit the warm
+cap, replay only the consumed prefix to the one-shot input reader followed by the
+unread tail, under its original limit. Never truncate input into a valid request.
+
+The synchronous `io.out` and `io.err` callbacks never wait for the socket. Buffer each
+channel in bounded memory and spill larger replies to request-private mode-`0600`
+files opened without following symlinks. Unlink the spool files once open so a crash
+does not leave output behind. The forwarder uses the same buffering rule while it
+validates the reply. Do not add a smaller aggregate reply limit: `replyBytes` can be
+configured above its default (`packages/roam/src/config.ts:34-59`). Send output in
+frames of at most 64 KiB. Let Herdr enforce its existing limits and return
+`reply-too-large`. A spool I/O failure is command loss, not an overflow reply or a
+reason to replay.
+
+Keep one admitted command and at most one offer, with no waiting queue. Allow at most
+50 ms for local admission after the forwarder has read any required input. The limit
+covers connection setup through `READY`, not command execution. A remote timeout or
+abort still takes precedence.
 
 The hub's deadline, cancellation, byte limits, and after-call checks still apply. The
 peer does not receive a new deadline field. Herdr already gives the remote command
@@ -180,54 +248,59 @@ peer does not receive a new deadline field. Herdr already gives the remote comma
 `packages/herdr/src/client/cli-transport.ts:13-45`). The forwarder stays attached for
 the lifetime of the command. Forwarder termination, socket loss, or a broken output pipe
 must cancel the accepted command rather than let it run as a background job. Use a
-request-local abort and the same child ownership boundaries as one-shot. An independent
-native watchdog observes the active connection even if the Node event loop is blocked.
-If the handler cannot stop within the existing termination grace, terminate the
-single-flight agent and let its user unit reap the request's children before restart
-(`KillMode=control-group`). Never kill a Pi session owned by Herdr as part of this
-cleanup. Prove the cancel and timeout behavior through real `hc`, including a blocked
+request-local abort and the same child ownership boundaries as one-shot. A watchdog
+independent of the handler event loop observes the active connection. On loss, request
+cancellation immediately. If work has not stopped after 1 s, use `SIGKILL` for the agent
+and remaining request children. Allow up to 2 s to prove reap before readmitting work,
+following the termination budget in `packages/herdr/src/client/cli-transport.ts:24-35`.
+Keep warm admission closed if reap is unproven. The user unit uses
+`KillMode=control-group`. Never kill a Pi session owned by Herdr as part of this cleanup. Prove the cancel and timeout behavior through real `hc`, including a blocked
 event loop. Do not assume that killing the hub's local `hc` always kills the remote
 child immediately.
 
 ## Start, drain, and stop the agent independently
 
 Install a sibling systemd user unit on a managed Linux peer. Reuse the peer's existing
-Node and release installation; follow the user service pattern in
-`packages/roam/src/systemd.ts:17-44` and
-`packages/roam/src/relocate/service-install.ts:82-98`. Do not modify the existing
-supervisor unit's work, start order, or dependencies. The agent unit has a separate
-process and cgroup, no elevated privileges, and a restrictive umask. Keep inherited file
-and process limits. Do not raise them to accommodate concurrent work. Limit warm
-execution to one request with bounded buffers and no waiting queue. Restart on failure
-after one second, at most five starts per minute. A crash loop leaves new invocations on
-one-shot until the unit is repaired. Clean up a stale socket only after proving the old
-listener is gone and the socket belongs to this root and account.
+Node and release installation. Follow `packages/roam/src/systemd.ts:17-44` and
+`packages/roam/src/relocate/service-install.ts:82-98`. Do not change the existing
+supervisor unit's work, start order, or dependencies. The agent has its own cgroup,
+no elevated privileges, and the verified one-shot umask. Bind inside the mode-`0700`
+directory and apply mode `0600` explicitly before reporting readiness or serving any
+offer. Keep inherited file and process limits. Use `Restart=on-failure`, `RestartSec=10s`, and
+`StartLimitIntervalSec=0`, like the supervisor. After 1,000 handled requests, close
+admission, finish the active reply, and exit with a logged recycle status that causes
+restart. Clean up a stale socket only after proving the old listener is gone and the
+socket belongs to this root and account. `spider roam doctor` reports service state,
+loaded digest, opt-in state, and bounded admission or recycle reasons.
 
-Use an owner-only peer-local opt-in switch at `<enrolled-root>/roam/warm-agent.enabled`.
-Its absence, invalid ownership, or unsafe mode means one-shot. Removing the switch stops
-new warm admissions without changing roaming `enabled` or any session intent. Drain
-accepted work within its existing deadline before stopping the unit. Do not treat the
-switch as a way to interrupt or retry a mutation that has already started. A box can be
-disabled for v0 replication while the agent is present. The same handlers, not the unit
-or switch, decide which commands the disabled box can run.
+The peer operator creates the regular, owner-only mode-`0600` opt-in file
+`<enrolled-root>/roam/warm-agent.enabled` as part of an approved rollout. Provisioning
+never creates or reinstates that file. Missing or unsafe means one-shot. When the
+operator removes it, new warm admissions stop. Drain already dispatched work within
+its deadline before stopping the unit. Do not use the switch to interrupt or retry a
+mutation. The switch does not change roaming `enabled` or any session intent.
 
-Use the immutable installed tarball digest and a packaged entry manifest as the release
-identity. Provision already installs into a digest-named directory and publishes an
-active release record (`packages/roam/src/provision-remote-script.ts:768-789,915-947`).
-The forwarder derives its identity from the executing verified release, not a
-caller-supplied environment variable. The agent captures the identity of the code it
-loaded at startup and checks it against the offer and the current active release at
-admission, including after `RUN` and before dispatch. Do not reread a new marker and
-advertise it as the old process's identity. Installations without an immutable identity
-stay one-shot.
+Use the immutable installed tarball digest and a verified packaged entry manifest as
+release identity. The forwarder derives its digest from its own executing `cli.mjs`
+under the verified install directory. The agent records the digest of the code it
+loaded at startup and requires exact equality with the forwarder's digest. Pin the
+agent's release directory identity and recheck it at admission, including after
+`RUN`. Do not use `roam/active-release.json`: `switchover` writes that record for the
+Pi extension, not for the CLI the hub calls
+(`packages/roam/src/provision-remote-script.ts:768-789,915-947`). A mutable,
+missing, replaced, or unverifiable install cannot serve warm commands.
 
-Before switching or rolling back releases, stop admission and drain or cancel the old
-agent. Reap it before starting a replacement or moving the active release record. Take
-no request or session lock to drain. The switch and release checks still protect an
-invocation that races the service change. If a new forwarder reaches a stale agent, the
-old agent does not serve it. The new forwarder may run its own one-shot entry only
-before `RUN`. A peer reached through an old enrolled CLI path continues to use that
-release as it does today. A reply is never fetched from another release generation.
+The new remote provisioning code installs or re-points the unit to the exact verified
+release in the release-finish step, before returning the enrolled `cli` path. Reconcile
+this step on provisioning retry as well. If the optional unit cannot start, retain
+one-shot service and report the failure through doctor. Before changing the unit's
+release, close admission, drain or cancel active work within its deadline, and reap
+before starting the replacement. Do not take a session or request lock to drain. If a
+hub using old provisioning rolls back, it cannot stop a unit it does not know about.
+An old CLI still runs one-shot. A warm CLI from a different release gets a pre-`RUN`
+decline or discovers the service unavailable. The leftover agent checks its directory while
+idle too. It exits cleanly and stays stopped if its release disappears. An agent never serves another digest or
+adopts another release's identity from a marker.
 
 ### Stop still belongs to the box supervisor
 
@@ -241,47 +314,36 @@ Release them before writing the result to the socket. A failed, saturated, or di
 agent cannot hold up the supervisor's scheduling. Admission, draining, and reply
 delivery never run on the supervisor's event loop. Stress tests must also show that an
 interrupted command releases its locks and that an independently enforced Stop still
-wins the existing ownership races. Stopping a session never stops the agent or changes
-its eligibility to serve other sessions.
+wins the existing ownership races. Inject a leaked ID-lock claim with the agent's PID
+and start identity. Require the agent to recycle without admitting another request,
+the existing stale-owner check to reclaim the claim, and the supervisor to confirm Stop
+without operator action. Stop itself never stops the agent or changes its eligibility
+to serve other sessions.
 
 ## Handle a lost reply without running the request again
 
-Fallback is an execution choice for the **same invocation** before `RUN`, not a retry
-policy. On a missing or dead agent, verified pre-dispatch decline, admission timeout, or
-incompatible socket, use the existing one-shot CLI path in the forwarder's process.
-Reject an unsafe socket before sending any bytes to it. One-shot still performs its full
-validation and uses the original Herdr budget. Do not start it if the invocation was
-already canceled.
+Fallback is an execution choice for the **same invocation** before any `RUN` byte
+is sent. If the agent is absent, unavailable, incompatible, declines the offer, or
+misses the admission deadline, run the existing one-shot CLI in the forwarder process.
+Reject an unsafe socket before sending any bytes to it. One-shot still performs its
+full validation and uses the original Herdr budget. Do not start it after cancellation.
 
-Once `RUN` might have reached the agent, there is no fallback, even if the agent crashed
-before it updated the journal. If the invocation is still live, reconcile using a
-bounded, read-only inspection of the existing operation journal and durable evidence.
-Open the journal read-only without initializing it or taking a writer lock. Inspect by
-the original operation ID and expected identity, digest, and action. Report only a
-bounded local classification of the evidence. Do not extend the invocation or block the
-failure result to get a journal read. A transfer ID can cover several actions: a prior
-action's row is not evidence that the missing action ran. Use the existing receipt and
-staging checks for export, import, and transfer (`packages/roam/src/journal.ts:198-242`,
-`packages/roam/src/sync.ts:200-238,241-281`). Use the move ID and captured or installed
-evidence for relocation (`packages/roam/src/relocate/transfer.ts:47-79,130-200`,
-`packages/roam/src/relocate/journal.ts:77-109`). For operations without a committed
-journal result, preserve uncertainty. A missing row does not prove a mutation did not
-run. In particular, keep the existing exact owner, home, and launch confirmation checks
-for an uncertain `stop` or `start`
-(`packages/roam/src/relocate/adapters.ts:129-145,150-164`).
-
-Only a complete verified reply is an answered command. Do not turn evidence of a commit
-into synthetic success or return earlier stdout bytes as a new reply. If there is no
-complete reply, return command loss. The hub's next normal attempt uses its existing
-checkpoints, journals, and receipts to reconcile or resume; the forwarder never
-resubmits an accepted operation. Read-only calls also do not replay within the failed
-invocation. No new journal ID, apply receipt, retry, or backoff is introduced.
+Once the forwarder starts to send `RUN`, only a complete verified reply is an answer.
+Nothing permits one-shot fallback, including a failed write, a rejected dispatch, or
+loss before a journal update. The forwarder does not inspect journals or emit private
+classifications. If diagnostics are useful, the agent can record a bounded phase and a
+validated operation ID in its own service log. The hub's next normal attempt uses its
+existing checkpoints, journals, and receipts to reconcile or resume. A missing row is
+not evidence that a command did not run, and a prior action's row does not answer the
+current action. Preserve exact owner, home, and launch checks for uncertain `stop` or
+`start` (`packages/roam/src/relocate/adapters.ts:129-145,150-164`). Do not add a journal
+ID, receipt, retry, or backoff.
 
 | Event | What the hub receives |
 | --- | --- |
 | Pre-`RUN` warm path skipped or unavailable | Exactly the result of the one-shot path. The local warm refusal is not a peer health result. |
 | Invalid request, application refusal, pending result, or command error with a complete reply | The original bytes and exit status. In particular, a valid refusal is not a disconnected route. |
-| Local socket breaks, result framing fails, or the agent dies after `RUN` | The existing command-failure path if the forwarder can exit: `Roaming command failed.\n` on stderr and exit 1, never a successful reply even if some output already reached `hc`. If Herdr loses the execution or times out, preserve the actual Herdr result instead. Never emit a fabricated Herdr `error.kind` or report the peer as unreachable on the strength of a local socket failure. |
+| Recheck fails, socket breaks, framing fails, or the agent dies after `RUN` | If the forwarder can exit, return `Roaming command failed.\n` on stderr and exit 1, like a one-shot crash. Do not emit a fabricated Herdr `error.kind`. If Herdr loses the execution or times out, preserve that result instead. |
 | Actual Herdr loss, timeout, abort, core or enrollment change, or reply limit failure | The existing transport class. No local recovery can make the hub accept a reply from an invalidated route or extend its deadline. |
 
 Raw CLI exit and actual transport loss are different today. The caller uses raw mode
@@ -289,9 +351,11 @@ Raw CLI exit and actual transport loss are different today. The caller uses raw 
 `packages/herdr/src/client/cli-transport.ts:37-69` distinguishes `reply-too-large`,
 deadline errors, and nonzero command exit. `packages/roam/src/peer-errors.ts:63-97` and
 `packages/roam/src/sync.ts:386-408,440-451` map those errors to the existing failure,
-pending reconciliation, and backoff classes. Keep those mappings. A local command exit
-maps as the same one-shot exit would. Uncertain Herdr loss is not converted into an
-answered refusal.
+pending reconciliation, and backoff classes. Exit 1 from command loss becomes
+`Peer command failed (exit 1)`. Sync counts it as a connectivity failure and schedules
+30 s backoff after the first failure, then 60 s and 120 s. That is the same result as a
+one-shot crash, not proof that the route is disconnected. Uncertain Herdr loss is not
+converted into an answered refusal.
 
 ## Evidence required before rollout
 
@@ -302,9 +366,10 @@ answered refusal.
    successful hosting, 702-byte chunk, and home, cursor, journal, receipt, and restart
    checks. Report medians and ranges for sync, paired savings, whole case, and the
    component times. Report daemon readiness separately and do not subtract overlapped
-   startup from the measured sync window. Require the 1.20 s median and every warm
-   sample below 1.30 s. Keep failed or mismatched runs visible as gate failures, not
-   timing samples.
+   startup from the measured sync window. Require a median at or below 1.25 s and
+   every warm sample below 1.30 s. Require 13 of 13 warm
+   hits and zero post-`RUN` losses per warm sample. Keep failed or mismatched runs
+   visible as gate failures, not timing samples.
 2. **Restore the skipped test.** Re-enable
    `packages/roam/src/__tests__/hub-entry.test.ts:629-671` at its unchanged 5 s limit.
    Keep the fixture semantics and assertions, including the disabled box and restart.
@@ -317,11 +382,14 @@ answered refusal.
    replacement sockets, malformed frames, and saturation. Test output against a caller
    limit smaller than the peer's and require the same `reply-too-large` result. Cut the
    socket before `READY`, while sending `RUN`, after acceptance, during a write, after
-   commit, and during reply. Check when one-shot ran, that no accepted command ran twice, that the
-   next normal request resumes from durable evidence, and that canceled commands and
-   children are gone. Inject agent crash, restart, upgrade, rollback, and switch removal
-   while the supervisor enforces Stop. Compare with real `hc` on the pinned version and
-   verify that the launch gate remains intact.
+   commit, and during reply. Check when one-shot ran, that no accepted command ran
+   twice, that the next request resumes from durable evidence, and that canceled
+   commands and children are gone. Inject agent crash, leaked claims, restart, upgrade, rollback, and
+   switch removal while the supervisor enforces Stop. Count post-`RUN` losses and
+   require zero outside injected faults. Compare with real `hc` on the pinned version.
+   Run hosting and a legacy agent operation without `--stdin`. They must finish
+   without waiting for fd 0. Check an input-bearing request, empty stdin, TTY
+   refusal, and the original size limits. Verify that the launch gate remains intact.
 4. **Time packed relocation on CI.** Use the move measurement below. Report outward and
    return separately. Do not claim a move speedup unless the actual command timings show
    one. Preserve all existing owner, transcript, workspace, and Stop assertions.
@@ -339,11 +407,21 @@ assertions (`packages/herdr/e2e/fixtures/roam-relocate.ts:204-217`). Keep the ou
 and return story separate from later Stop and Start controls
 (`packages/herdr/e2e/scenarios/roam-relocate.test.ts:15-64`). Use at least five
 alternating pairs on the same packed CI story, with fresh fixtures and the same pins,
-artifacts, worker load, and supervisor and sync intervals. Compare the packed base at
-`origin/main` with the packed candidate using D. Run the candidate with the switch off
-as a control if one-shot performance changes. Use the same fixture-only instrumentation
-in both arms. Record both commits and package digests. Do not change the production hub
-protocol to attach trace IDs.
+artifacts, worker load, and supervisor and sync intervals. Land an opt-in phase span
+hook in its own PR before D. The hook is off by default and writes to a separate local
+trace file, never to command output. Compare the packed base at main with Stop and the
+hook against the packed candidate with D on the same base. Enable the same hook in
+both arms. Run the candidate with the switch off as a control if one-shot performance
+changes. Record both commits and package digests. Do not change the hub protocol to
+attach trace IDs.
+
+In the warm arm, `packages/herdr/e2e/fixtures/roam-relocate.ts` starts the packaged
+agent for the remote box with `spawnOwned`, next to its existing owned supervisor. Use
+the enrolled release and verified context of the box's real `hc exec`. Create the switch
+in the fixture root, wait for the agent to be ready, and reap it through the fixture
+ledger. Require warm hits on the remote destination during the outward move and on the
+remote source during the return. Report local in-process calls separately. They do not
+count as warm hits.
 
 | Phase | Measure and distinguish |
 | --- | --- |

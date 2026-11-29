@@ -76,10 +76,60 @@ jobs:
           FILES: ${{ inputs.files }}
           REPEAT: ${{ inputs.repeat }}
         run: |
-          status=0
-          for i in $(seq 1 "$REPEAT"); do
-            echo "::group::run $i of $REPEAT"
-            env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID -u SPIDER_HERDR_E2E -u SPIDER_HERDR_APP_TESTS -u SPIDER_HERDR_APP_E2E -u XDG_RUNTIME_DIR TMPDIR="$PWD/.spider/scratch/tmp" npx vitest run $FILES --maxWorkers=3 --reporter=verbose || status=1
-            echo "::endgroup::"
-          done
-          exit $status
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          import re
+          import subprocess
+
+          path = 'packages/herdr/src/__tests__/production-cutover-rollback-resume.test.ts'
+          assert os.environ['FILES'] == path and os.environ['REPEAT'] == '1'
+          command = ['npx', 'vitest', 'run', path, '--maxWorkers=1', '--reporter=verbose']
+          env = os.environ.copy()
+          for key in ('PI_SUBAGENT_CHILD', 'PI_SUBAGENT_RUN_ID', 'PI_SPIDER_DB_PATH', 'PI_SPIDER_SESSION_ID',
+                      'SPIDER_HERDR_E2E', 'SPIDER_HERDR_APP_TESTS', 'SPIDER_HERDR_APP_E2E', 'XDG_RUNTIME_DIR'):
+              env.pop(key, None)
+          env['TMPDIR'] = str(Path('.spider/scratch/tmp').resolve())
+
+          def check(label, args, expected=None):
+              print(f'::group::{label}', flush=True)
+              print(' '.join(command + args), flush=True)
+              result = subprocess.run(command + args, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+              text = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', result.stdout)
+              print(text, end='')
+              if expected is None:
+                  ok = result.returncode == 0 and re.search(r'Tests\s+2 passed\s*\|\s*2 skipped', text)
+              else:
+                  ok = (result.returncode == 1 and re.search(r'Tests\s+1 failed\s*\|\s*3 skipped', text)
+                        and re.search(expected, text) and 'HerdrError: connect ENOENT' not in text)
+              print(f'{label}: {"verified" if ok else "unexpected result"}', flush=True)
+              print('::endgroup::', flush=True)
+              return bool(ok)
+
+          results = [check(f'shuffle {seed}', ['--sequence.shuffle', '--sequence.seed', str(seed)])
+                     for seed in (17, 91, 307)]
+          resume = Path('packages/herdr/src/sessions/resume.ts')
+          register = Path('packages/herdr/src/sessions/register.ts')
+          for label, source, before, after, expected in (
+              ('suppress eligible offer', resume,
+               '    return { terminal: identity, sessionFile: file, sessionId: header.id, cwd: mapping.owner.cwd, name: mapping.owner.name, argv, environment: mapping.environment };',
+               '    return null;', r"AssertionError: .*to contain 'Selected'"),
+              ('offer before restart', resume,
+               ' || restartedAt <= mapping.recordedAt || restartedAt <= mapping.coreStartedAt', '',
+               r"AssertionError: expected 'Resume Selected:.*to be ''"),
+              ('publish wrong address', register,
+               'owner: { ...owner, sessionFile: current.sessionFile, name: current.sessionName }',
+               "owner: { ...owner, terminal: { ...owner.terminal, address: 't999' as Owner['terminal']['address'] }, sessionFile: current.sessionFile, name: current.sessionName }",
+               r"AssertionError: expected 't999' to be 't2'"),
+          ):
+              original = source.read_bytes()
+              assert original.count(before.encode()) == 1, (label, source)
+              try:
+                  source.write_bytes(original.replace(before.encode(), after.encode()))
+                  results.append(check(label, ['-t', r'production resume offer declines without launching and reuses the kept address \(fake\)'], expected))
+              finally:
+                  source.write_bytes(original)
+              subprocess.run(['git', 'diff', '--exit-code', '--', str(source)], check=True)
+          subprocess.run(['git', 'diff', '--exit-code'], check=True)
+          raise SystemExit(0 if all(results) else 1)
+          PY

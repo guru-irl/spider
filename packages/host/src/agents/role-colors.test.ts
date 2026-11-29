@@ -8,7 +8,7 @@ import { renderSpiderCall, renderSpiderResult, renderSubagentDone } from "../ren
 
 const colors = Object.fromEntries(Object.entries(glass.colors).map(([role, value]) => [role, glass.vars[value as keyof typeof glass.vars] ?? value]));
 function theme(mode: "truecolor" | "256color" = "truecolor", accent = "#82aaff") {
-  const values = { ...colors, accent };
+  const values: Record<string, string> = { ...colors, accent };
   const adapter = piTheme(new Theme(values as ConstructorParameters<typeof Theme>[0], values as ConstructorParameters<typeof Theme>[1], mode), "nerd", true);
   // Chalk disables attributes when Vitest has no TTY; color output still uses the real Pi theme.
   return { ...adapter, bold: (text: string) => `\x1b[1m${text}\x1b[22m`, italic: (text: string) => `\x1b[3m${text}\x1b[23m` };
@@ -55,7 +55,7 @@ describe("agent role presentation", () => {
   ])("renders %s accent for %s across the dock, selector, grid, detail, and cards", (accent, role, rgb) => {
     const a = snapshot(role);
     const rendered = views(a, "truecolor", accent);
-    const cardColors = { ...colors, accent };
+    const cardColors: Record<string, string> = { ...colors, accent };
     const pi = new Theme(cardColors as ConstructorParameters<typeof Theme>[0], cardColors as ConstructorParameters<typeof Theme>[1], "truecolor");
     const result = renderSpiderResult({ details: { run: { agent: role, name: "raven", status: "running" } } }, {}, pi, { args: { action: "run" } }).render(180);
     const title = renderSpiderCall({ action: "run" }, pi, { titleDetails: [{ text: role, agent: true }] }).render(180);
@@ -85,7 +85,7 @@ describe("agent role presentation", () => {
     const rendered = () => components.flatMap(component => component.render(180)).join("\n");
     const invalidate = () => components.forEach(component => component.invalidate?.());
     expect(rendered().split("\x1b[38;2;130;170;255mworker")).toHaveLength(5);
-    const red = { ...colors, accent: "#ff5555" };
+    const red: Record<string, string> = { ...colors, accent: "#ff5555" };
     current = new Theme(red as ConstructorParameters<typeof Theme>[0], red as ConstructorParameters<typeof Theme>[1], "truecolor");
     invalidate();
     expect(rendered().split("\x1b[38;2;255;85;85mworker")).toHaveLength(5);

@@ -1,4 +1,6 @@
 import { describe, it, expect } from "vitest";
+import { Theme } from "@earendil-works/pi-coding-agent";
+import glass from "../../../herdr/assets/themes/dracula-plus-glass.json" with { type: "json" };
 import { Box, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { flushLeft } from "@spider/ui";
 import { renderSpiderResult, renderSpiderCall, renderSubagentDone, renderCommandOutput, renderEscalationMessage } from "../render-result";
@@ -348,22 +350,20 @@ describe("run block colors", () => {
 });
 
 describe("run status rows", () => {
+  const colors = Object.fromEntries(Object.entries(glass.colors).map(([role, value]) => [role, glass.vars[value as keyof typeof glass.vars] ?? value]));
+  const colorTheme = () => new Theme(colors as ConstructorParameters<typeof Theme>[0], colors as ConstructorParameters<typeof Theme>[1], "truecolor");
   const layoutRun = { name: "audit", agent: "worker", model: "provider/Super Long Model", thinking: "high", token_count: 13616326, costText: "0.0 credits" };
   const renderRow = (status: string, width: number, expanded = false) =>
     stripTerminalSequences(renderSpiderResult({ details: { run: { ...layoutRun, status } } }, { expanded }, theme, mkCtx({ action: "run" })).render(width)[0]);
 
   it("uses the agent-row role palette with a real color-capable theme", () => {
-    const colorTheme = { fg: (_: string, value: string) => value, bold: (value: string) => value,
-      italic: (value: string) => `\x1b[3m${value}\x1b[23m`, colors: { dim: { r: 0, g: 0, b: 0 } }, getColorMode: () => "truecolor" };
-    const render = (agent: string) => renderSpiderResult({ details: { run: { name: "audit", agent, status: "running" } } }, {}, colorTheme, mkCtx({ action: "run" })).render(120)[0];
+    const render = (agent: string) => renderSpiderResult({ details: { run: { name: "audit", agent, status: "running" } } }, {}, colorTheme(), mkCtx({ action: "run" })).render(120)[0];
     expect(render("worker")).toContain("\x1b[38;2;130;170;255mworker");
     expect(render("reviewer")).toContain("\x1b[38;2;255;184;108mreviewer");
   });
 
   it("colors the role in the completion status row like the agent rows", () => {
-    const colorTheme = { fg: (_: string, value: string) => value, bg: (_: string, value: string) => value, bold: (value: string) => value,
-      italic: (value: string) => `\x1b[3m${value}\x1b[23m`, colors: { dim: { r: 0, g: 0, b: 0 } }, getColorMode: () => "truecolor" };
-    const row = (agent: string) => renderSubagentDone({ details: { name: "rcard", agent, status: "done" } }, {}, colorTheme)
+    const row = (agent: string) => renderSubagentDone({ details: { name: "rcard", agent, status: "done" } }, {}, colorTheme())
       .render(120).find(line => stripTerminalSequences(line).includes("✓ rcard"))!;
     expect(row("worker")).toContain("\x1b[38;2;130;170;255mworker");
     expect(row("reviewer")).toContain("\x1b[38;2;255;184;108mreviewer");

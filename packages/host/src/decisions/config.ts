@@ -2,7 +2,7 @@ import type { KeyId } from "@earendil-works/pi-tui";
 
 export const DEFAULT_DECISION_SHORTCUT = "alt+shift+d";
 export const DEFAULT_STATUS_SHORTCUT = "alt+shift+s";
-export const DECISION_SHORTCUT_DEFAULTS = {
+export const DECISION_SHORTCUT_DEFAULTS: Readonly<Record<"decisions.openKey" | "decisions.statusKey", KeyId>> = {
   "decisions.openKey": DEFAULT_DECISION_SHORTCUT,
   "decisions.statusKey": DEFAULT_STATUS_SHORTCUT,
 };

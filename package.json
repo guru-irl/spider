@@ -51,6 +51,7 @@
     "packages/context/LICENSE",
     "packages/herdr/LICENSE",
     "packages/herdr/assets/spaces/local.js",
+    "packages/herdr/assets/spaces/sidebar.js",
     "packages/herdr/assets/sharp",
     "packages/herdr/assets/look/spaces-a-sidebar/agents-mod.json",
     "packages/herdr/assets/agents/grouping.js",

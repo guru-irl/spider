@@ -26,7 +26,7 @@ import { readPaneTerminal } from '../../../herdr/src/panes/hc.js';
 import { awaitPanePresented, convertNativePresentation, openPane, presentProxy, type PaneOpenPorts, type PaneScreen } from '../../../herdr/src/panes/open.js';
 import { createPaneProxyTty, runPaneProxy, type PaneProxyInput } from '../../../herdr/src/panes/proxy.js';
 import { createPaneService, type PaneService, type PaneSourceExcluded, type PaneSourceSelection, type PrivatePaneInventory } from '../../../herdr/src/panes/service.js';
-import { connectPaneService, servePaneRequests } from '../../../herdr/src/panes/socket.js';
+import { connectPaneService, createPaneErrorLogger, servePaneRequests } from '../../../herdr/src/panes/socket.js';
 import { createPanePlacementStore, readPaneBinding } from '../../../herdr/src/panes/store.js';
 import type { PanePlacementStore, MachineChoice, PaneActionOutcome, PaneAgentRow, PanePresentation, PaneServiceRequest, PaneTarget } from '../../../herdr/src/panes/types.js';
 import { hash, privateDirectory, readPrivateJson, withProcessLock, writePrivateJson } from '../../../herdr/src/sessions/registry.js';
@@ -48,6 +48,7 @@ export function createPaneRuntime(input: {
 }): PaneRuntime {
   const { config, hc, packageRoot, env } = input;
   const root = join(config.globalRoot, 'herdr', 'panes'), store = createPanePlacementStore(join(config.globalRoot, 'roam', 'placement'));
+  const errors = createPaneErrorLogger(root);
   const app = config.mode === 'core-only' ? null : createAppClient({ binary: config.app.binary, env: { ...env, HERDR_APP_HOME: config.app.home } });
   const endpointDigest = createHash('sha256').update(input.endpointBytes).digest('hex');
   const readSourceConfig = input.readSourceConfig ?? (async () => config);
@@ -96,12 +97,22 @@ export function createPaneRuntime(input: {
     const settings = await readSourceConfig(), current = await identity();
     const raw = object(await invokeCli(config.core.binary, ['machine', 'ls', '--json'], env, undefined, undefined, { timeoutMs: 5000 }));
     if (!Array.isArray(raw.machines)) throw new HerdrError('invalid-reply', 'Machine inventory is unavailable');
-    const enrolled = raw.machines.map(value => {
-      const row = object(value), aliases = Array.isArray(row.aliases) ? row.aliases : [];
-      const configured = settings.machines.filter(machine => machine.name === row.name || aliases.includes(machine.name) || typeof row.name === 'string' && machine.aliases.includes(row.name));
-      return { ...row, aliases: [...aliases, ...configured.map(machine => machine.name).filter(name => name !== row.name && !aliases.includes(name))] };
+    const enabled = settings.machines.filter(machine => machine.paneSource === true);
+    const enrolled = raw.machines.flatMap(value => {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return [value];
+      const row = value as Record<string, unknown>, aliases = Array.isArray(row.aliases) ? row.aliases : [];
+      const names = [row.name, row.target, ...aliases, ...(typeof row.aliases === 'string' ? [row.aliases] : [])];
+      const configured = settings.machines.filter(machine => [machine.name, ...machine.aliases].some(name => names.includes(name)));
+      const active = configured.filter(machine => machine.paneSource === true);
+      const named = configured.find(machine => machine.name === row.name);
+      if (named?.paneSource === false || configured.length && !active.length) {
+        // Retain a safe core ID only for opt-out cleanup, never for routing.
+        try { const id = paneId(row.id); for (const machine of named ? [named] : configured) knownCores.set(machine.name, id); } catch { /* The opted-out row needs no strict parsing. */ }
+        return [];
+      }
+      return [{ ...row, aliases: [...aliases, ...(row.aliases === undefined || Array.isArray(row.aliases) ? [] : [null]), ...active.map(machine => machine.name).filter(name => name !== row.name && !aliases.includes(name))] }];
     });
-    const choices = parseMachineChoices({ machines: enrolled }, settings.machines.map(machine => machine.name), current);
+    const choices = parseMachineChoices({ machines: enrolled }, enabled.map(machine => machine.name), current, error => errors.log('machine-list', error));
     for (const choice of choices) if (choice.alias !== null && choice.coreId) knownCores.set(choice.key, choice.coreId);
     const excluded = excludedSources(settings, current.coreId);
     return { machines: choices.filter(choice => !excluded(choice)), excluded };
@@ -521,7 +532,7 @@ export function createPaneRuntime(input: {
     },
     async serve() {
       if (!app) throw new HerdrError('view-on-mac', 'View on Mac');
-      const service = createService(), server = await servePaneRequests(root, service);
+      const service = createService(), server = await servePaneRequests(root, service, errors);
       void service.reconcile().catch(() => {});
       try { await new Promise<void>(resolve => { const stop = () => { for (const name of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.off(name, stop); resolve(); }; for (const name of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.on(name, stop); }); }
       finally { await server.close(); await service.stop(); await auxiliary?.dispose(); }
@@ -539,6 +550,6 @@ export function createPaneRuntime(input: {
         delay: async (ms, signal) => { await delay(ms, undefined, { signal }); }, status: async text => { process.stdout.write(text + '\r\n'); },
       }); } finally { await tty.close(); for (const name of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.off(name, stop); }
     },
-    async dispose() { await service?.stop(); await auxiliary?.dispose(); await source.dispose?.(); },
+    async dispose() { await service?.stop(); await auxiliary?.dispose(); await source.dispose?.(); await errors.flush(); },
   };
 }

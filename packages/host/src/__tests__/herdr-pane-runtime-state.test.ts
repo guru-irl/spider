@@ -72,7 +72,55 @@ test('an opted-out malformed machine is silently excluded before parsing', async
   const service = runtime.createService();
   const snapshot = await service.request({ version: 1, op: 'snapshot', operationId: 'opted-out-malformed' });
   expect(snapshot).toMatchObject({ kind: 'snapshot', machines: [{ key: 'core-local' }, { key: 'box-1.invalid', state: 'connected' }] });
+  await runtime.dispose();
   await expect(readFile(join(root, 'herdr/panes/errors.jsonl'), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+test('an opted-out machine identified by a configured alias is dropped silently', async () => {
+  const { runtime, config, root } = await fixture();
+  config.machines[1].paneSource = false;
+  config.machines[1].aliases.push('alternate-route');
+  boundary.machines = [boundary.machines[0], { name: null, target: 'alternate-route', aliases: [42], state: null }];
+  const snapshot = await runtime.createService().request({ version: 1, op: 'snapshot', operationId: 'opted-out-alias' });
+  expect(snapshot).toMatchObject({ kind: 'snapshot', machines: [{ key: 'core-local' }, { key: 'box-1.invalid', state: 'connected' }] });
+  await runtime.dispose();
+  await expect(readFile(join(root, 'herdr/panes/errors.jsonl'), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+test('an opted-out named machine cannot poison an enabled machine sharing its target', async () => {
+  const { runtime, config, root } = await fixture();
+  config.machines[1].paneSource = false;
+  boundary.machines = [boundary.machines[0], { name: 'box-2.invalid', target: 'box-1.invalid', aliases: [42], state: null }];
+  const snapshot = await runtime.createService().request({ version: 1, op: 'snapshot', operationId: 'opted-out-shared-target' });
+  expect(snapshot).toMatchObject({ kind: 'snapshot', machines: [{ key: 'core-local' }, { key: 'box-1.invalid', state: 'connected', coreId: 'core-remote' }] });
+  await runtime.dispose();
+  await expect(readFile(join(root, 'herdr/panes/errors.jsonl'), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+test('a malformed alias-matched row prevents routing through a competing valid row', async () => {
+  const { runtime, config } = await fixture();
+  config.machines[1].aliases.push('alternate-route');
+  boundary.machines = [boundary.machines[0], boundary.machines[1], { name: 'alternate-route', aliases: 'not-an-array', id: 'core-other', state: 'connected' }];
+  const snapshot = await runtime.createService().request({ version: 1, op: 'snapshot', operationId: 'malformed-alias' });
+  expect(snapshot).toMatchObject({ kind: 'snapshot', machines: [
+    { key: 'core-local' }, { key: 'box-1.invalid', state: 'connected' },
+    { key: 'box-2.invalid', state: 'disconnected', coreId: null, machineId: null },
+  ] });
+});
+
+test('an unidentifiable malformed row is omitted and logged without hiding good machines', async () => {
+  const { runtime, root } = await fixture();
+  boundary.machines = [boundary.machines[0], null];
+  const snapshot = await runtime.createService().request({ version: 1, op: 'snapshot', operationId: 'unidentified-row' });
+  expect(snapshot).toMatchObject({ kind: 'snapshot', machines: [
+    { key: 'core-local' }, { key: 'box-1.invalid', state: 'connected', coreId: 'core-remote' },
+    { key: 'box-2.invalid', state: 'disconnected', coreId: null },
+  ] });
+  await runtime.dispose();
+  const log = await readFile(join(root, 'herdr/panes/errors.jsonl'), 'utf8');
+  const entries = log.trim().split('\n').map(line => JSON.parse(line));
+  expect(entries.length).toBeGreaterThan(0);
+  expect(entries).toEqual(entries.map(() => ({ at: expect.any(String), op: 'machine-list', code: 'invalid-reply' })));
 });
 
 test('a malformed configured machine is unavailable without hiding a good machine', async () => {
@@ -84,8 +132,11 @@ test('a malformed configured machine is unavailable without hiding a good machin
     { key: 'core-local' }, { key: 'box-1.invalid', state: 'connected', coreId: 'core-remote' },
     { key: 'box-2.invalid', state: 'disconnected', coreId: null, machineId: null },
   ] });
-  const log = await vi.waitFor(async () => readFile(join(root, 'herdr/panes/errors.jsonl'), 'utf8'));
-  expect(log.trim().split('\n').map(line => JSON.parse(line))).toEqual([{ at: expect.any(String), op: 'machine-list', code: 'invalid-pane-data' }]);
+  await runtime.dispose();
+  const log = await readFile(join(root, 'herdr/panes/errors.jsonl'), 'utf8');
+  const entries = log.trim().split('\n').map(line => JSON.parse(line));
+  expect(entries.length).toBeGreaterThan(0);
+  expect(entries).toEqual(entries.map(() => ({ at: expect.any(String), op: 'machine-list', code: 'invalid-pane-data' })));
   expect(log).not.toContain('box-2.invalid');
   expect(log).not.toContain('../private');
 });

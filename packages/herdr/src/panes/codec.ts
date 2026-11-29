@@ -58,24 +58,39 @@ export function parsePaneTerminal(value: unknown): PaneTerminalFacts {
   return { terminal, currentCwd: foreground?.cwd == null ? null : panePath(foreground.cwd), createdMs: paneNumber(raw.created_ms),
     title: raw.title == null ? '' : paneText(raw.title, true), app: raw.app == null ? null : paneText(raw.app), status: terminal.status?.state ?? null, identityLabels };
 }
-export function parseMachineChoices(value: unknown, configured: readonly string[], local: CoreIdentity): MachineChoice[] {
+export function parseMachineChoices(value: unknown, configured: readonly string[], local: CoreIdentity, onInvalidRow: (error: HerdrError) => void = () => {}): MachineChoice[] {
   const coreId = paneId(local.coreId) as CoreId;
-  const rows = Array.isArray(value) ? value : object(value).machines;
-  const machines = list(rows, value => {
-    const row = object(value); const name = paneText(row.name); const aliases = row.aliases === undefined ? [] : list(row.aliases, paneText);
-    if (row.target && typeof row.target === 'string') aliases.push(paneText(row.target));
-    // Like the hc client, only treat a machine as routable when the core says it is connected.
-    const state: MachineChoice['state'] = paneText(row.state) === 'connected' ? 'connected' : 'disconnected';
-    return { name, aliases, state, coreId: row.id == null ? null : paneId(row.id) as CoreId, machineId: row.machine_id == null && row.machineId == null ? null : paneId(row.machine_id ?? row.machineId) };
-  });
-  for (const machine of machines) if (machine.state === 'connected' && machine.coreId === null) invalid('Connected machine has no core identity');
+  const rows = list(Array.isArray(value) ? value : object(value).machines, value => value);
+  const machines: { name: string; aliases: string[]; state: MachineChoice['state']; coreId: CoreId | null; machineId: string | null }[] = [];
+  const invalidKeys = new Set<string>();
+  for (const value of rows) {
+    try {
+      const row = object(value); const name = paneText(row.name); const aliases = row.aliases === undefined ? [] : list(row.aliases, paneText);
+      if (row.target != null) aliases.push(paneText(row.target));
+      // Like the hc client, only treat a machine as routable when the core says it is connected.
+      const state: MachineChoice['state'] = paneText(row.state) === 'connected' ? 'connected' : 'disconnected';
+      const machineCore = row.id == null ? null : paneId(row.id) as CoreId;
+      const machineId = row.machine_id == null && row.machineId == null ? null : paneId(row.machine_id ?? row.machineId);
+      if (state === 'connected' && machineCore === null) invalid('Connected machine has no core identity');
+      machines.push({ name, aliases, state, coreId: machineCore, machineId });
+    } catch (error) {
+      if (!(error instanceof HerdrError)) throw error;
+      onInvalidRow(error);
+      if (value && typeof value === 'object' && !Array.isArray(value)) {
+        const row = value as Record<string, unknown>;
+        const names = [row.name, row.target, ...(Array.isArray(row.aliases) ? row.aliases : [])];
+        for (const key of configured) if (names.includes(key)) invalidKeys.add(key);
+      }
+    }
+  }
   const choices: MachineChoice[] = [{ key: coreId, alias: null, label: localMachineLabel(), coreId, machineId: null, state: 'connected' }];
   const keys = new Set<string>([coreId]);
   for (const configuredKey of configured) {
     const key = paneText(configuredKey); if (keys.has(key)) return invalid('Duplicate machine key'); keys.add(key);
     const matching = machines.filter(row => row.name === key || row.aliases.includes(key));
-    if (matching.length > 1) return invalid('Ambiguous machine alias');
-    const machine = matching[0]; if (machine?.coreId === coreId) continue;
+    if (matching.length > 1) onInvalidRow(new HerdrError('invalid-pane-data', 'Ambiguous machine alias'));
+    const machine = invalidKeys.has(key) || matching.length > 1 ? undefined : matching[0];
+    if (machine?.coreId === coreId) continue;
     choices.push({ key, alias: key, label: key, coreId: machine?.coreId ?? null, machineId: machine?.machineId ?? null, state: machine?.state ?? 'disconnected' });
   }
   return choices;

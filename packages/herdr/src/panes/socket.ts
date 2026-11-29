@@ -51,6 +51,22 @@ async function appendError(file: string, line: string): Promise<void> {
     await append();
   }
 }
+export interface PaneErrorLogger {
+  log(op: string, error: unknown): void;
+  flush(): Promise<void>;
+}
+export function createPaneErrorLogger(root: string): PaneErrorLogger {
+  let logging = Promise.resolve();
+  return {
+    log(op, error) {
+      const errorCode = error instanceof HerdrError && isPaneServiceErrorCode(error.code) ? error.code : 'internal';
+      const line = JSON.stringify({ at: new Date().toISOString(), op, code: errorCode }) + '\n';
+      // Serialize rotation and keep diagnostics off the request path.
+      logging = logging.then(async () => { await safeRoot(root, true); await appendError(join(root, 'errors.jsonl'), line); }).catch(() => {});
+    },
+    flush: () => logging,
+  };
+}
 function rpc(root: string, request: PaneServiceRequest): Promise<PaneServiceReply> {
   return new Promise((resolve, reject) => {
     const socket = connect(join(root, 'service.sock')); let bytes = Buffer.alloc(0); let settled = false;
@@ -73,14 +89,13 @@ function rpc(root: string, request: PaneServiceRequest): Promise<PaneServiceRepl
     });
   });
 }
-export async function servePaneRequests(root: string, service: PaneService): Promise<{ close(): Promise<void> }> {
+export async function servePaneRequests(root: string, service: PaneService, logger: PaneErrorLogger = createPaneErrorLogger(root)): Promise<{ close(): Promise<void> }> {
   await safeRoot(root, true); const path = join(root, 'service.sock');
   if (Buffer.byteLength(path) > 103) throw new HerdrError('unsafe-socket', 'Service socket path is too long');
   // A stale endpoint is not permission to unlink a possibly active owner.
   if (await safeSocket(path)) throw new HerdrError('service-occupied', 'Presentation service socket already exists');
   const clients = new Set<Socket>();
-  const log = join(root, 'errors.jsonl');
-  let logging = Promise.resolve(), closing = false;
+  let closing = false;
   async function respond(socket: Socket, request: PaneServiceRequest): Promise<void> {
     let encoded: string;
     try { encoded = encodePaneServiceReply(await service.request(request)); }
@@ -88,11 +103,7 @@ export async function servePaneRequests(root: string, service: PaneService): Pro
       const errorCode = error instanceof HerdrError && isPaneServiceErrorCode(error.code) ? error.code : 'internal';
       const reply: PaneServiceErrorReply = { version: 1, kind: 'error', code: errorCode };
       encoded = JSON.stringify(reply);
-      if (!closing) {
-        const line = JSON.stringify({ at: new Date().toISOString(), op: request.op, code: errorCode }) + '\n';
-        // Serialize the size check and rotation. Diagnostics must not delay the reply.
-        logging = logging.then(() => appendError(log, line)).catch(() => {});
-      }
+      if (!closing) logger.log(request.op, error);
     }
     if (!socket.destroyed) socket.end(`${encoded}\n`);
   }
@@ -115,7 +126,7 @@ export async function servePaneRequests(root: string, service: PaneService): Pro
     closing = true;
     for (const socket of clients) socket.destroy();
     await new Promise<void>(resolve => server.close(() => resolve()));
-    await logging;
+    await logger.flush();
     try { const now = await lstat(path); if (now.ino === owned.ino && now.dev === owned.dev) await unlink(path); } catch (error) { if (code(error) !== 'ENOENT') throw error; }
   } };
 }

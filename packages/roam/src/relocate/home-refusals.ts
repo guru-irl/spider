@@ -10,7 +10,7 @@ export class MacSessionOccupied extends Error {
 
   refusal(retry: string): V0Refusal {
     return {
-      code: "stop-timeout",
+      code: "session-busy",
       message: `${this.message}.`,
       nextStep: `Close the session on the Mac, then retry ${retry}. If it is already closed, run spider roam doctor on the Mac.`,
     };

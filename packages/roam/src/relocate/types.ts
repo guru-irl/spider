@@ -41,7 +41,7 @@ export type V0RefusalCode =
   | "destination-not-provisioned" | "repo-unmapped"
   | "unsupported-workspace" | "destination-dirty"
   | "confirmation-required" | "destination-copy-missing"
-  | "stop-timeout" | "sync-failed" | "transfer-failed"
+  | "stop-timeout" | "stop-check-failed" | "stop-pending" | "sync-failed" | "transfer-failed"
   | "install-failed" | "start-pending" | "journal-unavailable"
   // lane 3: entry-C1
   | "machine-revoked"

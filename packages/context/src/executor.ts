@@ -871,7 +871,13 @@ export class PolyglotExecutor {
             startedAt: new Date().toISOString(),
             ...(needsShell ? { shellCommand: buildFullShellCommand() } : { argv: [spawnCmd, ...spawnArgs] }),
           });
-          proc = this.#spawnProcess(process.execPath, [job!.supervisorScript, job!.dir], commonOpts);
+          // Herdr reaps the closing terminal's HC_SCOPE even across setsid.
+          // The supervisor and payload must not claim the closing terminal.
+          const backgroundEnv = { ...commonOpts.env };
+          delete backgroundEnv.HC_SCOPE;
+          delete backgroundEnv.HC_TERMINAL_ID;
+          delete backgroundEnv.HC_TERMINAL_SOCKET;
+          proc = this.#spawnProcess(process.execPath, [job!.supervisorScript, job!.dir], { ...commonOpts, env: backgroundEnv });
         } else if (needsShell) {
           proc = this.#spawnProcess(buildFullShellCommand(), [], { ...commonOpts, shell: true });
         } else {

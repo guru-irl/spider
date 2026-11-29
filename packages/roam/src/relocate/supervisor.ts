@@ -1,10 +1,15 @@
-import type { HomeSupervisor, HomeSupervisorPorts, SessionId, V0Refusal } from "./types";
-
-const TICK_MS = 10_000;
+import type { StopObservation } from "./session-stop-types";
+import type { HomeSupervisor, HomeSupervisorPorts, SessionId, StoppedHome, V0Refusal } from "./types";
 
 export type LocalHomeSupervisorPorts = HomeSupervisorPorts & { clearRefusal?(sessionId: SessionId): void };
 
-export function createHomeSupervisor(ports: LocalHomeSupervisorPorts, warn: (line: string) => void = line => { process.stderr.write(`${line}\n`); }): HomeSupervisor {
+export type StopSupervisorPorts = LocalHomeSupervisorPorts & {
+  stopStopped(home: StoppedHome): Promise<StopObservation>;
+};
+
+const TICK_MS = 10_000;
+
+export function createHomeSupervisor(ports: StopSupervisorPorts, warn: (line: string) => void = line => { process.stderr.write(`${line}\n`); }): HomeSupervisor {
   const managed = new Set<SessionId>();
   const reported = new Map<SessionId | null, string>();
   let inFlight: Promise<void> | null = null;
@@ -33,9 +38,9 @@ export function createHomeSupervisor(ports: LocalHomeSupervisorPorts, warn: (lin
     try {
       const result = await ports.stop(sessionId);
       if (!result.ok) report(sessionId, result.refusal);
-      else reported.delete(sessionId);
+      else clearRefusal(sessionId);
     } catch {
-      report(sessionId, { code: "stop-timeout", message: "The managed session could not be stopped.", nextStep: "Stop the local session before trying again." });
+      report(sessionId, { code: "stop-check-failed", message: "The managed session could not be stopped.", nextStep: "Stop the local session before trying again." });
     }
   }
 
@@ -53,6 +58,15 @@ export function createHomeSupervisor(ports: LocalHomeSupervisorPorts, warn: (lin
       managed.add(entry.sessionId);
       seen.add(entry.sessionId);
       const { home, placement, sessionId, placementRefusal } = entry;
+      if (home?.state === "stopped") {
+        try {
+          const { evidence } = await ports.stopStopped(home);
+          if (evidence.kind === "pending") report(sessionId, { code: "stop-pending", message: evidence.reason,
+            nextStep: "Check the Stop status on the Mac before starting this session." });
+          else clearRefusal(sessionId);
+        } catch { report(sessionId, unavailable()); }
+        continue;
+      }
       if (!home || home.machineId !== ports.machineId || home.state !== "running") {
         await stopSession(sessionId);
         continue;

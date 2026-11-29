@@ -132,8 +132,8 @@ it("guide matches controls, units, budget, footer and the dashboard development 
   expect(text).not.toMatch(/Explorer|Reconciliation|\bcal\b|\best\b|—|\/Users\//);
   expect(text.replace(/## Terminal footer[\s\S]*?(?=## Collection)/, "")).not.toMatch(/\bAIC\b/);
 });
-it("public README usage links describe the replacement dashboard and footer", () => {
-  for (const file of ["README.md", "docs/README.md"]) {
+it("public usage docs describe the replacement dashboard and footer", () => {
+  for (const file of ["docs/reference.md", "docs/README.md"]) {
     const text = readFileSync(new URL(`../../../../../${file}`, import.meta.url), "utf8");
     expect(text).not.toMatch(/AIC footer|usage\.md#dashboard|attribution filters|cache observations|call timelines/);
     for (const name of Object.values(pageNames)) expect(text).toContain(name);

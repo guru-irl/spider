@@ -75,7 +75,7 @@ router once per dispatch, then hands control to those packages.
 Pi saves the injected global and repo memory section in session files. An
 unchanged section does not add another patch. Changes and compaction
 checkpoints can save more memory text. HTML and JSONL exports can include it.
-See [Data and privacy](../../README.md#data-and-privacy) before you share
+See [Data and privacy](../../docs/reference.md#data-and-privacy) before you share
 transcripts.
 
 ## Public surface

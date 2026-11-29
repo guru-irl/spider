@@ -221,6 +221,7 @@ describe.sequential('published Herdr artifact', () => {
         cpSync(join(root, 'scripts', file), join(checkout, 'scripts', file));
       }
       for (const collection of ['superpowers', 'pstack', 'intercom']) cpSync(join(root, `packages/${collection}/skills`), join(checkout, `packages/${collection}/skills`), { recursive: true });
+      cpSync(join(root, 'skills/setup-spider'), join(checkout, 'skills/setup-spider'), { recursive: true });
       const recorder = join(checkout, 'npm-events.jsonl');
       const npmPath = join(checkout, 'bin/npm');
       writeFileSync(npmPath, `#!${process.execPath}\nimport fs from 'node:fs'; import path from 'node:path'; import crypto from 'node:crypto';

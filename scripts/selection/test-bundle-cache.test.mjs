@@ -253,19 +253,21 @@ test('the optional build log counts a cache miss once', async () => {
   const parent = resolve('.spider/scratch');
   await mkdir(parent, { recursive: true });
   const root = await mkdtemp(join(parent, 'bundle-cache-test-'));
-  const previous = process.env.SPIDER_TEST_BUNDLE_LOG;
+  const previous = process.env.SPIDER_TEST_BUNDLE_LOG, previousScope = process.env.SPIDER_TEST_BUNDLE_SCOPE;
   try {
     const git = (...args) => execFileSync('git', args, { cwd: root, stdio: 'ignore' });
     git('init', '-q'); await mkdir(join(root, 'src')); await writeFile(join(root, 'src', 'entry.ts'), 'source'); git('add', 'src');
     process.env.SPIDER_TEST_BUNDLE_LOG = join(root, 'builds.jsonl');
+    process.env.SPIDER_TEST_BUNDLE_SCOPE = 'verification';
     const options = { root, paths: ['src'], run: 'one', extra: 'mode', kind: 'fixture', cacheRoot: join(root, 'cache'),
       build: out => writeFile(join(out, 'bundle'), 'complete') };
     await cacheFixture(options); await cacheFixture(options);
     assert.ok(existsSync(process.env.SPIDER_TEST_BUNDLE_LOG), 'the build log is written');
     const rows = (await readFile(process.env.SPIDER_TEST_BUNDLE_LOG, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
-    assert.deepEqual(rows.map(row => [row.kind, row.action]), [['fixture', 'build']]);
+    assert.deepEqual(rows.map(row => [row.kind, row.action, row.scope]), [['fixture', 'build', 'verification']]);
   } finally {
     if (previous === undefined) delete process.env.SPIDER_TEST_BUNDLE_LOG; else process.env.SPIDER_TEST_BUNDLE_LOG = previous;
+    if (previousScope === undefined) delete process.env.SPIDER_TEST_BUNDLE_SCOPE; else process.env.SPIDER_TEST_BUNDLE_SCOPE = previousScope;
     await rm(root, { recursive: true, force: true });
   }
 });

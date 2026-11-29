@@ -4,12 +4,6 @@ import { formatAic } from "./usage/aic-display.js";
 
 type RunUsageSnapshot = { calibration?: { status?: string; factor?: number | null } };
 
-function lowerBound(value: number): string {
-  if (value < 0.1) return "0";
-  if (value + 1e-9 < 10) return (Math.floor(value * 10 + 1e-9) / 10).toFixed(1);
-  return Math.floor(value + 1e-9).toLocaleString("en-US");
-}
-
 /** Reads the footer's existing worker snapshot, never the usage ledger. */
 export function makeRunCostFormatter(snapshot: () => RunUsageSnapshot | undefined): RunCostFormatter {
   return costs => {
@@ -44,7 +38,7 @@ export function makeRunCostFormatter(snapshot: () => RunUsageSnapshot | undefine
     const parts: string[] = [];
     if (hasCopilot && (!incomplete || copilot > 0)) {
       const amount = copilot * factor;
-      parts.push(`${incomplete ? `≥${lowerBound(amount)}` : formatAic(amount)} AIC`);
+      parts.push(`${formatAic(amount)} AIC`);
     }
     if (hasOther) parts.push(`$${other.toFixed(2)}`);
     return parts.join(" + ");

@@ -131,11 +131,7 @@ function stats(input: FooterInput, width: number, theme?: Theme): string {
   const amount = display.primaryAic ?? 0;
   const items = [contextText];
   if (!partial || amount > 0) {
-    // Never round a lower bound upward, including at a unit boundary.
-    const lower = amount < 0.1 ? "0" : amount + 1e-9 < 10
-      ? (Math.floor(amount * 10 + 1e-9) / 10).toFixed(1)
-      : Math.floor(amount + 1e-9).toLocaleString("en-US");
-    items.push(`${partial ? `≥${lower}` : formatAic(amount)} AIC`);
+    items.push(`${formatAic(amount)} AIC`);
   }
   let cacheIndex: number | undefined;
   if ((totals.cacheRead > 0 || totals.cacheWrite > 0) && totals.latestCacheHitRate !== null) {

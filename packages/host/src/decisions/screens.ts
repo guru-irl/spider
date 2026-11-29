@@ -9,7 +9,7 @@ import { piTheme } from "../agents/theme-adapter";
 import { DECISION_DB_UNAVAILABLE } from "./actions";
 import { decisionShortcut, DEFAULT_DECISION_SHORTCUT, DEFAULT_STATUS_SHORTCUT } from "./config";
 import { hasDecisionUi, nativeDecisionCwd, type DecisionSession } from "./session";
-import { projectStatusRows, recordStatusView } from "./status-screen";
+import { sessionStatusView, recordStatusView } from "./status-screen";
 import { DecisionInputError } from "./store";
 import type { DecisionId } from "./types";
 
@@ -35,14 +35,14 @@ type Activation = {
   session: DecisionSession;
   drafts: Map<DecisionId, ScreenDraft>;
   openCount: number;
-  reports: readonly StatusView[];
+  status?: StatusView;
   ageTimer?: ReturnType<typeof setTimeout>;
   unsubscribe(): void;
   overlay?: Overlay;
 };
 
 const readOpen = (session: DecisionSession) => session.store.list().filter(row => row.state === "open");
-const PEER_REFRESH_MS = 60_000;
+const STATUS_REFRESH_MS = 60_000;
 
 export function registerDecisionScreens(
   pi: ExtensionAPI, active: () => DecisionSession | undefined, options: DecisionScreenOptions,
@@ -72,21 +72,20 @@ export function registerDecisionScreens(
   function armAge(state: Activation): void {
     if (state.ageTimer) clearTimeout(state.ageTimer);
     state.ageTimer = undefined;
-    const visible = state.overlay?.kind === "status" ? state.reports : state.reports.slice(0, 1);
     const now = Date.now();
-    const next = visible.reduce((first, report) => Math.min(first, statusAge(report.createdAt, now).nextAt), Infinity);
-    // Native writes notify this activation immediately. Other Pi processes share SQLite but not that event.
+    const next = state.status ? statusAge(state.status.createdAt, now).nextAt : Infinity;
+    // Writes in this process notify the activation. A second process can open the same session.
     state.ageTimer = setTimeout(() => {
       if (activation !== state || !ready()) return;
-      const previous = state.reports;
-      try { state.reports = projectStatusRows(state.session); } catch { /* Leave the last view intact. */ }
+      const previous = state.status;
+      try { state.status = sessionStatusView(state.session); } catch { /* Leave the last view intact. */ }
       const ageChanged = Date.now() >= next;
-      if (state.overlay?.kind === "status" && (ageChanged || !isDeepStrictEqual(previous, state.reports))) {
+      if (state.overlay?.kind === "status" && (ageChanged || !isDeepStrictEqual(previous, state.status))) {
         state.overlay.screen?.refresh();
       }
-      if (ageChanged || previous[0]?.createdAt !== state.reports[0]?.createdAt) repaintDock();
+      if (ageChanged || previous?.createdAt !== state.status?.createdAt) repaintDock();
       armAge(state);
-    }, Math.min(PEER_REFRESH_MS, Math.max(1, next - now)));
+    }, Math.min(STATUS_REFRESH_MS, Math.max(1, next - now)));
     state.ageTimer.unref();
   }
 
@@ -130,11 +129,11 @@ export function registerDecisionScreens(
           sessionName: ctx.sessionManager.getSessionName() || "Untitled session",
         };
         if (overlay.kind === "status") {
-          state.reports = projectStatusRows(session);
-          const previousView = recordStatusView(pi, session, state.reports, readOpen(session).map(({ id, title }) => ({ id, title })));
+          state.status = sessionStatusView(session);
+          const previousView = recordStatusView(pi, session, state.status, readOpen(session).map(({ id, title }) => ({ id, title })));
           const screen = new StatusScreen({
             ...frame, shortcutHint: statusHint, currentSessionId: session.sessionId, previousView,
-            readStatus: () => state.reports, readOpen: () => readOpen(session), openDecision, now: Date.now,
+            readStatus: () => state.status ? [state.status] : [], readOpen: () => readOpen(session), openDecision, now: Date.now,
           });
           overlay.screen = screen;
           repaintDock();
@@ -171,7 +170,7 @@ export function registerDecisionScreens(
 
   // Keep the commands and dock usable even if Pi rejects a configured shortcut.
   const decisionDescription = "Open the session's Decisions screen";
-  const statusDescription = "Open the project's Status screen";
+  const statusDescription = "Open the session's Status screen";
   if (process.env.PI_SUBAGENT_CHILD !== "1" && typeof pi.registerCommand === "function") {
     pi.registerCommand("decisions", { description: decisionDescription, handler: async () => openDecision() });
     pi.registerCommand("status", { description: statusDescription, handler: async () => openStatus() });
@@ -197,9 +196,9 @@ export function registerDecisionScreens(
     if (!installed || !session || !hasDecisionUi(session.ctx)) return;
     let openCount: number;
     try { openCount = readOpen(session).length; } catch { return; }
-    const state: Activation = { session, drafts: new Map(), openCount, reports: [], unsubscribe: () => {} };
+    const state: Activation = { session, drafts: new Map(), openCount, unsubscribe: () => {} };
     activation = state;
-    try { state.reports = projectStatusRows(session); } catch { /* Decisions can still open. */ }
+    try { state.status = sessionStatusView(session); } catch { /* Decisions can still open. */ }
     armAge(state);
     if (collision && !warned) {
       warned = true;
@@ -208,7 +207,7 @@ export function registerDecisionScreens(
     state.unsubscribe = session.subscribe(change => {
       if (activation !== state) return;
       if (change.kind === "status") {
-        state.reports = projectStatusRows(session);
+        state.status = sessionStatusView(session);
         armAge(state);
         repaintDock();
         if (state.overlay?.kind === "status") state.overlay.screen?.refresh();
@@ -229,7 +228,7 @@ export function registerDecisionScreens(
       const state = activation;
       if (!state || !ready()) return [];
       const links: DockLink[] = [];
-      const { openCount: count, reports: [latest] } = state;
+      const { openCount: count, status: latest } = state;
       if (count) links.push({ id: "decisions", label: `${count} open decision${count === 1 ? "" : "s"}`, open: openDecision });
       if (latest) links.push({ id: "status", label: `status · ${statusAge(latest.createdAt, Date.now()).label}`, open: openStatus });
       return links;

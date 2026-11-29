@@ -39,9 +39,13 @@ test.each([false, true])('adjacent viewer cards have chat half-edges with hidden
   expect(rows[firstCall - 1]).toBe('▄'.repeat(40));
   expect(rows.slice(first + 1, second)).toEqual(['▀'.repeat(40)]);
   expect(rows[secondResult + 1]).toBe('▀'.repeat(40));
-  for (const index of [firstCall - 1, first + 1, secondResult + 1]) {
-    expect(rendered[index]).toMatch(/^\x1b\[(?:38;2;\d+;\d+;\d+|38;5;\d+|3[0-7]|9[0-7])m[▄▀]{40}\x1b\[39m$/);
-  }
+  const edge = /^\x1b\[(38;2;\d+;\d+;\d+|38;5;\d+|3[0-7]|9[0-7])m[▄▀]{40}\x1b\[39m$/u;
+  const top = edge.exec(rendered[firstCall - 1]!)?.[1];
+  const bottom = edge.exec(rendered[secondResult + 1]!)?.[1];
+  expect(top).toBeDefined();
+  expect(bottom).toBeDefined();
+  const lowerBg = top!.startsWith('38;') ? `48${top!.slice(2)}` : String(Number(top) + 10);
+  expect(rendered[first + 1]).toBe(`\x1b[${bottom}m\x1b[${lowerBg}m${'▀'.repeat(40)}\x1b[39m\x1b[49m`);
 });
 
 test('generic fallback and native edit headers use half-edges', () => {

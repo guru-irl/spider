@@ -4,12 +4,16 @@ import {
 } from "@earendil-works/pi-tui";
 import { installPiDockGeometry, type DockGeometryAdapter } from "../../agents/pi-dock-geometry";
 
-/** A cell screen for the cursor, erase and scroll sequences emitted by pi. */
+interface ImagePlacement { row: number; col: number; columns: number; rows: number; }
+
+/** A cell screen for the cursor, erase, scroll and Kitty sequences emitted by Pi. */
 export class FakeTerminal implements Terminal {
   columns: number;
   rows: number;
   readonly kittyProtocolActive = false;
   readonly writes: string[] = [];
+  readonly kittyPlacements = new Map<number, ImagePlacement>();
+  private readonly kittyUploads = new Set<number>();
   private cells: string[][];
   private row = 0;
   private col = 0;
@@ -61,6 +65,23 @@ export class FakeTerminal implements Terminal {
       for (let i = 0; i < first; i++) { this.cells.shift(); this.cells.push(Array(this.columns).fill(" ")); }
     }
   }
+  private applyKitty(header: string): void {
+    const params = new URLSearchParams(header.replaceAll(",", "&"));
+    const id = Number(params.get("i"));
+    const action = params.get("a");
+    if (action === "d") {
+      switch (params.get("d")) {
+        case "A": this.kittyUploads.clear(); this.kittyPlacements.clear(); break;
+        case "a": this.kittyPlacements.clear(); break;
+        case "I": this.kittyUploads.delete(id); this.kittyPlacements.delete(id); break;
+      }
+      return;
+    }
+    if (action === "T" || action === "t") this.kittyUploads.add(id);
+    if ((action === "T" || action === "p") && this.kittyUploads.has(id)) {
+      this.kittyPlacements.set(id, { row: this.row, col: this.col, columns: Number(params.get("c")), rows: Number(params.get("r")) });
+    }
+  }
   write(data: string): void {
     this.writes.push(data);
     for (let i = 0; i < data.length;) {
@@ -71,6 +92,7 @@ export class FakeTerminal implements Terminal {
       if (data[i] === "\x1b" && (data[i + 1] === "]" || data[i + 1] === "_")) {
         let end = i + 2;
         while (end < data.length && data[end] !== "\x07" && !(data[end] === "\x1b" && data[end + 1] === "\\")) end++;
+        if (data.startsWith("\x1b_G", i)) this.applyKitty(data.slice(i + 3, end).split(";", 1)[0]!);
         i = Math.min(data.length, end + (data[end] === "\x07" ? 1 : 2));
         continue;
       }

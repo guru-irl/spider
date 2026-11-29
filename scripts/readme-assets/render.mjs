@@ -214,6 +214,35 @@ async function renderFrames() {
     assert.match(plain(subagents), /parallel · 3 started/);
     assert.ok([scout, worker, reviewer].every(agent => plain(subagents).includes(agent.name)));
 
+    // Pi renders an explicit /skill:why invocation before its accompanying user message.
+    const skillBlock = pi.parseSkillBlock('<skill name="why" location="~/.pi/skills/why/SKILL.md">\nInvestigate the motivation behind a decision.\n</skill>\n\nWhy do stock alerts use cursor paging?');
+    assert.ok(skillBlock?.userMessage);
+    const investigators = [
+      { name: 'git history', agent: 'scout', status: 'done', task: 'Trace the paging decision in commits.' },
+      { name: 'github issues', agent: 'scout', status: 'done', task: 'Find the original alert bug.' },
+      { name: 'past sessions', agent: 'scout', status: 'done', task: 'Check earlier discussions.' },
+    ];
+    const synthesis = { name: 'synthesizer', agent: 'scout', status: 'done', task: 'Cross-check the evidence and explain why.' };
+    const skillRun = runs => tool('run', { action: 'run', tasks: runs.map(({ name, agent, task }) => ({ name, agent, task })) }, { runs });
+    const synthRun = () => tool('run', { action: 'run', agent: synthesis.agent, task: synthesis.task, name: synthesis.name }, { run: synthesis });
+    const { KeybindingsManager } = await import(new URL('./core/keybindings.js', import.meta.resolve('@earendil-works/pi-coding-agent')));
+    const priorKeys = tui.getKeybindings();
+    tui.setKeybindings(KeybindingsManager.create(piDir));
+    const invocation = new pi.SkillInvocationMessageComponent(skillBlock, markdown, 1);
+    tui.setKeybindings(priorKeys);
+    const skills = frame(97, [
+      invocation, new tui.Spacer(1), userMessage(skillBlock.userMessage),
+      skillRun(investigators), synthRun(),
+      reply('Cursor paging avoids duplicate alerts when stock changes between pages. Commit `7c4e2a1` adds the cursor; issue #42 records the duplicate-alert bug.'),
+    ]);
+    const skillsText = plain(skills).replace(/\s+/g, ' ');
+    for (const text of ['[skill] why (ctrl+o to expand)', 'Why do stock alerts use cursor paging?', 'parallel · 3 started',
+      ...investigators.flatMap(run => [run.name, run.task]), synthesis.name, synthesis.task,
+      'Cursor paging avoids duplicate alerts when stock changes between pages.',
+      'Commit 7c4e2a1 adds the cursor; issue #42 records the duplicate-alert bug.']) {
+      assert.ok(skillsText.includes(text), `Skills image is missing ${text}`);
+    }
+
     const view = viewer.createPiRunView({ ui: nonInteractive, cwd: '/demo/shop-api', runName: worker.name, ownerName: owner, themeName: piTheme });
     let runView, runFooter;
     try {
@@ -232,6 +261,7 @@ async function renderFrames() {
     return {
       transcript: { rows: transcript, editor: composer(97), footer: usage(97) },
       subagents: { rows: subagents },
+      skills: { rows: skills },
       lead: { rows: frame(46, [userMessage('Add a low-stock endpoint.'), recalled(),
         reply('I’ll reuse the cursor helper.'),
         exec('npm test -- stock', '8 tests passed')]), editor: composer(46), footer: usage(46, true) },
@@ -331,7 +361,10 @@ const captures = [
   ['roaming', roaming, 1056, 440, 'Herdr agents grouped by machine, a remote pane, and the machine picker'],
   ['transcript', piWindow(frames.transcript, owner), 984, terminalHeight(frames.transcript), 'Pi transcript with memory recall, a completed subagent, and shell output'],
   ['subagents', piWindow(frames.subagents, owner), 984, terminalHeight(frames.subagents), 'Pi transcript with three parallel subagents in one run card'],
+  ['skills', piWindow(frames.skills, owner), 984, terminalHeight(frames.skills), 'Pi skill invocation with parallel investigators, a synthesizer, and a cited answer'],
 ];
+assert.ok(terminalHeight(frames.skills) <= terminalHeight(frames.transcript),
+  `Skills image exceeds transcript height (${terminalHeight(frames.skills)} > ${terminalHeight(frames.transcript)}):\n${plain(frames.skills.rows)}`);
 const context = await chromium.launchPersistentContext(join(work, 'edge'), {
   channel: 'msedge', headless: true, deviceScaleFactor: 2, reducedMotion: 'reduce',
   args: ['--use-mock-keychain', '--password-store=basic', '--no-first-run', '--disable-sync'],

@@ -52,8 +52,9 @@ async function mount(options: { mode?: "rpc" | "tui"; showFooter?: boolean } = {
   type Widget = Component & { dispose?(): void };
   let currentWidget: Widget | undefined;
   let input: (data: string) => void = () => {};
+  let columns = 80;
   const terminal: Terminal = {
-    columns: 80, rows: 34, kittyProtocolActive: false,
+    get columns() { return columns; }, rows: 34, kittyProtocolActive: false,
     start: handler => { input = handler; }, stop() {}, write() {}, hideCursor() {}, showCursor() {},
     moveBy() {}, clearLine() {}, clearFromCursor() {}, clearScreen() {}, setTitle() {}, setProgress() {}, setProgramStatus() {}, drainInput: async () => {},
   };
@@ -110,7 +111,7 @@ async function mount(options: { mode?: "rpc" | "tui"; showFooter?: boolean } = {
   return {
     overlays, keys, commands, editor, fixture, tool, stop, send: (data: string) => input(data),
     run: (args: Record<string, unknown>) => tool.execute("decision-fixture", args, undefined, undefined, ctx),
-    rawScreen(width = 80) { terminal.columns = width; tui.renderNow(); return tui.getScreenLines(); },
+    rawScreen(width = 80) { columns = width; tui.renderNow(); return tui.getScreenLines(); },
     screen() { tui.renderNow(); return tui.getScreenLines().map(stripTerminalSequences); },
     mouse(x: number, y: number, release = false, code = 0) { input(`\x1b[<${code};${x + 1};${y + 1}${release ? "m" : "M"}`); },
     offTarget() { return currentWidget?.handleMouse?.({ type: "press", button: "left", x: 2, y: 0, screenX: 2, screenY: 0, width: 80, height: 1, shift: false, alt: false, ctrl: false }); },

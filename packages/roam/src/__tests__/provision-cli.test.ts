@@ -333,6 +333,17 @@ it("a completed provisioning replay refuses newly observed pair state", async ()
   expect(await main([...args, "--json"], io)).toBe(1);
   expect(JSON.parse(out)).toMatchObject({ code: 1, reason: "legacy-pair-present" });
   expect(err).toContain("docs/guide/roaming-upgrade.md#retire-old-pair-connections-before-choosing-the-release");
+  for (const [status, reason] of [
+    ["legacy-upgrade-unverified-store-size-limit-256-mib", "legacy-pair-unverified-store-size-limit-256-mib"],
+    ["legacy-upgrade-unverified-catalog-entry-limit-1024", "legacy-pair-unverified-catalog-entry-limit-1024"],
+    ["legacy-upgrade-unverified-mapped-repository-unavailable", "legacy-pair-unverified-mapped-repository-unavailable"],
+  ]) {
+    inventory.legacyPairs = status; out = ""; err = "";
+    expect(await main([...args, "--json"], io)).toBe(1);
+    expect(JSON.parse(out)).toMatchObject({ code: 1, reason });
+    expect(err).toContain(reason);
+    expect(err).toContain("docs/guide/roaming-upgrade.md");
+  }
 });
 
 it.each(["core-pin-changed", "core-pin-in-use"])("explains how to replace a %s pin safely", async reason => {

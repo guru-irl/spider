@@ -1,6 +1,6 @@
 import { afterEach, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { migrate, openDb } from "@spider/db-core";
 import { writeLocal } from "@spider/db-core/roam/local-state";
@@ -167,7 +167,26 @@ it("remote pair inventory refuses an unavailable mapped repository", () => {
     db.prepare("INSERT INTO roam_repo_maps(repo_key,path) VALUES (?,?)").run("repo", join(f.root, "missing"));
   } finally { db.close(); }
   chmodSync(file, 0o600);
-  expect(f.inspect()).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-unverified" });
+  expect(f.inspect()).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-unverified-mapped-repository-unavailable" });
+});
+
+it("names the 256 MiB global-store size limit", () => {
+  const f = fixture(), file = join(f.globalRoot, "spider.db");
+  writeFileSync(file, "", { mode: 0o600 }); truncateSync(file, 256 * 1024 * 1024 + 1);
+  expect(f.inspect()).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-unverified-store-size-limit-256-mib" });
+});
+
+it("names the 1024 catalog-entry limit", () => {
+  const f = fixture(), file = join(f.globalRoot, "spider.db"), db = openDb(file);
+  try {
+    migrate(db, "global", { machineId: "00000000-0000-4000-8000-000000000002", globalRoot: f.globalRoot });
+    const insert = db.prepare("INSERT INTO projects(project_key,real_path,db_path,created_at,last_seen_at) VALUES (?,?,?,1,1)");
+    db.exec("BEGIN");
+    for (let i = 0; i < 1025; i++) insert.run(`project-${i}`, join(f.root, `project-${i}`), join(f.root, `project-${i}`, "project.db"));
+    db.exec("COMMIT");
+  } finally { db.close(); }
+  chmodSync(file, 0o600);
+  expect(f.inspect()).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-unverified-catalog-entry-limit-1024" });
 });
 
 it.each([

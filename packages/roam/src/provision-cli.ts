@@ -282,7 +282,7 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: { out(text
       reportDestinationEnable(peer.alias, io.err);
     }
     if (result.reason === "core-pin-check-unavailable") io.err("Cannot inspect the hub configuration or global store. Run spider roam doctor on the hub before retrying.\n");
-    if (result.reason === "legacy-pair-present" || result.reason === "legacy-pair-unverified") reportLegacyPairRefusal(result.reason, io.err);
+    if (result.reason === "legacy-pair-present" || result.reason === "legacy-pair-unverified" || result.reason.startsWith("legacy-pair-unverified-")) reportLegacyPairRefusal(result.reason, io.err);
     if (result.reason === "destination-permissions-unsafe" && result.repairCommand) {
       io.err(`Unsafe permissions on ${safe(peer.alias)}. On the box, run ${result.repairCommand}.\n`);
     }

@@ -19,7 +19,12 @@ export type RoamingInventory =
   | { rootExists: true; rootSafe: false; identityExists: true | null; machineId: null }
   | { rootExists: true; rootSafe: true; identityExists: false; machineId: null }
   | { rootExists: true; rootSafe: true; identityExists: true; machineId: Peer["machineId"] | null };
-export type LegacyPairStatus = "legacy-upgrade-ready" | "legacy-upgrade-blocked" | "legacy-upgrade-unverified";
+export const LEGACY_PAIR_INVENTORY_FAILURES = {
+  "legacy-upgrade-unverified-store-size-limit-256-mib": "legacy-pair-unverified-store-size-limit-256-mib",
+  "legacy-upgrade-unverified-catalog-entry-limit-1024": "legacy-pair-unverified-catalog-entry-limit-1024",
+  "legacy-upgrade-unverified-mapped-repository-unavailable": "legacy-pair-unverified-mapped-repository-unavailable",
+} as const;
+export type LegacyPairStatus = "legacy-upgrade-ready" | "legacy-upgrade-blocked" | "legacy-upgrade-unverified" | keyof typeof LEGACY_PAIR_INVENTORY_FAILURES;
 export interface Inventory {
   /** Present when provisioning requests the destination's read-only pair inventory. */
   legacyPairs?: LegacyPairStatus;

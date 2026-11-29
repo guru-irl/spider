@@ -1,115 +1,58 @@
 # Release process
 
-Publish a GitHub release so people can install spider with pi. No npm account or npm token is needed for this path.
-The workflow uses the repository token, with read access for verification and write access only for the release job.
+[Release cadence](../.github/workflows/release-cadence.yml) checks `main` every Tuesday and Friday at 17:00 UTC. It skips if there are no unreleased user-facing commits or if the latest `CI` push run for the exact `main` commit has not succeeded. Read the run summary for the reason.
 
-## Cut a release
+A feature or breaking change bumps the minor version. A fix, performance change, or revert bumps the patch version. Cadence starts from the latest stable `vMAJOR.MINOR.PATCH` tag on `main`. It does not push a version commit to `main`.
 
-1. Change the version in `package.json` and `package-lock.json` in a PR. For example, run `npm version 0.1.1 --no-git-tag-version --ignore-scripts`. The first release already has version `0.1.0`.
-2. Merge the PR after CI passes.
-3. Switch to `main` and update it. Confirm the working tree is clean and the version is the one you intend to release.
-4. Tag that merge commit as `v<version>` and push the tag.
+## Preview or release off-cycle
 
-For the first release, run these commands after the release setup PR merges:
+1. Open **Actions** and select **Release cadence**.
+2. Select **Run workflow** and choose `main`. You can also select a branch for a dry run.
+3. Leave **dry_run** on to preview. The run reports the version and whether live release eligibility passed. It builds and checks the package, installs it in an isolated Pi home, and loads it in parent and child mode. Download `prepared-release` from the run for the rendered notes and checksums. A dry run never creates a tag or release.
+4. To publish, dispatch on `main` with **dry_run** off. Leave **bump** at `auto` unless you need to choose `patch` or `minor`. The override does not bypass eligibility checks.
 
-```bash
-git switch main
-git pull --ff-only origin main
-git diff --quiet
-git diff --cached --quiet
-test "$(node -p "require('./package.json').version")" = 0.1.0
-git tag v0.1.0
-git push origin refs/tags/v0.1.0
-```
+Cadence pushes an annotated tag for the verified commit. It calls [Release](../.github/workflows/release.yml) within the same run because a tag push by the repository token does not start workflows. A manual push of a stable version tag still starts Release directly. If you need that path, tag only a verified commit on `main`.
 
-Stop if any command fails. Do not tag a feature branch or a commit that has not merged to `main`.
-Watch the [Release workflow](../.github/workflows/release.yml), then check [GitHub releases](https://github.com/guru-irl/spider/releases).
+## Write and review the notes
 
-The tag starts the same verification as [CI](../.github/workflows/ci.yml) through `workflow_call`.
-It includes typechecks, six test shards, Herdr acceptance, Chrome checks, headless stories, the lockfile registry guard, and bundle and package-content checks.
-The release job runs only after every CI job succeeds. It also checks that the tag equals `v` followed by the version in `package.json`.
+Give each user-facing commit a [`Release-note:` trailer](../CONTRIBUTING.md#write-a-release-note). Write one plain sentence about what users can do or what works better. The workflow copies those sentences into Highlights. Conventional scopes group the rest of the user-facing changes. When GitHub identifies a merged pull request, the notes link to it as well as the commit.
 
-CI uploads the checked tarball as `release-package`. The release job downloads those bytes rather than building a different package.
-It publishes the GitHub release directly with generated notes, the version's pi install command, the tarball, and `SHA256SUMS`.
-There is no draft to publish by hand. Creating this release does not start npm publishing.
+Review the preview notes before the first release after a large batch. If the full notes are too large for the release page, that page shows the summary and section counts, and links to the full `release-notes.md` asset.
 
 ## Install or verify the release
 
-The command in the release notes pins both the version and the package identity:
+Follow the [install and update commands](../README.md#install-update-and-remove) in the README. Each release has a versioned tarball and a `guru-irl-spider.tgz` alias with identical bytes. GitHub redirects the latest-release URL to that alias in the newest stable release.
+
+Pi treats a named tarball URL as an unpinned npm source. `pi update <source>` checks that configured URL for a newer package version and reinstalls it when the version increases. Bare `pi update` updates Pi itself. If you installed from a version-specific URL, run `pi install` with the latest-release URL to switch sources. Pi matches the two sources by package name.
+
+To check the downloaded assets on Linux:
 
 ```bash
-pi install npm:@guru-irl/spider@https://github.com/guru-irl/spider/releases/download/v0.1.0/guru-irl-spider-0.1.0.tgz
-```
-
-Keep `@guru-irl/spider@` before the URL. Without the name, pi installs the tarball but does not find its extension.
-Use `pi list` to inspect the configured source. Start pi and run `/doctor` to check the installation.
-See the [README](../README.md#install-update-and-remove) for update and removal commands.
-
-To verify a downloaded asset on Linux:
-
-```bash
-gh release download v0.1.0 --repo guru-irl/spider --pattern '*.tgz' --pattern SHA256SUMS
+gh release download --repo guru-irl/spider --pattern '*.tgz' --pattern SHA256SUMS
 sha256sum -c SHA256SUMS
 ```
 
 On macOS, use `shasum -a 256 -c SHA256SUMS` instead.
 
-## Recover from a failed release run
+## Recover from a failed run
 
-If verification fails before publication, fix the problem in a PR and merge the fix to `main`.
-A packaging failure can mean a missing license, skill, runtime, dashboard asset, or a stale build identity.
-Do not bypass the checks or upload a hand-built replacement.
-
-To retry after a transient failure without changing the commit, rerun the failed workflow.
-If the run created a partial release, delete that release before rerunning, because `gh release create` does not replace one.
-
-If the commit needs a fix, delete any partial release and the failed tag, then tag the fixed merge commit.
-Only reuse a version that has not been installed or distributed. For an already used release, publish a new version instead.
-Tag deletion changes the public ref. Confirm the failed version is safe to remove before running these commands.
-
-```bash
-TAG=v0.1.0
-# Run this only if a partial release exists.
-gh release delete "$TAG" --repo guru-irl/spider --yes
-git push origin --delete "$TAG"
-git tag -d "$TAG"
-# Merge the fix, then repeat the release commands on updated main.
-```
-
-Never force-update a release tag in place.
+- If the cadence skipped, fix main CI or wait for the next user-facing change. Run a dry run to check packaging without passing live eligibility.
+- If the tag exists but the release failed, inspect the run and the release page. For a transient failure, rerun the failed jobs in the original run. Starting a new cadence run does not retry the old tag. If an incomplete draft remains, remove the draft before retrying. Keep the tag for a retry of the same commit.
+- If the tagged commit needs a fix, merge it to `main` and dispatch again for a new version. Never move a tag that users may have installed. Do not upload a hand-built tarball to bypass the checks.
 
 ## Keep npm publishing manual
 
-[Publish to npm](../.github/workflows/publish.yml) runs only through `workflow_dispatch` with a tag input.
-It does not run when a GitHub release is created or published.
-The npm token and deployment environment are not set up by this repository. Leave this workflow unused until they are configured.
+[Publish to npm](../.github/workflows/publish.yml) runs only through `workflow_dispatch`. A GitHub release does not trigger it. Before the first npm publish:
 
-Before the first npm publish:
+1. Create a GitHub environment named `npm-publish` in the repository settings.
+2. Add required reviewers. GitHub creates a missing environment without protection rules when the job first runs.
+3. Configure the `NPM_TOKEN` secret and publishing permission for `@guru-irl/spider`.
+4. Dispatch **Publish to npm** with the released tag, then approve the deployment.
 
-1. Create a GitHub environment named `npm-publish` under the repository's settings.
-2. Add required reviewers. GitHub otherwise creates a missing environment without protection rules when the job first runs.
-3. Configure the `NPM_TOKEN` secret and the npm account's publishing permissions for `@guru-irl/spider`.
-4. Run `publish.yml` manually with the released tag, then approve the environment deployment.
+The job builds and checks only the root package. It refuses to publish a version that is already on npm.
 
-The workflow verifies the tag against `package.json`, rebuilds and checks the package, and refuses a version already on npm.
-It publishes only the root package, not the workspace packages. Most workspaces are not marked private, so do not replace this with a workspace-wide publish.
+## What the release jobs verify
 
-## Build and verification reference
+The tag supplies the version for the build identity. After the build, CI stamps the package manifest and root lockfile entries in its checkout. It checks the resulting tarball's contents, commit SHA, and version, then passes those bytes to Release. Live releases require the full CI gate. A dry run uses the same compile and package checks without the full test matrix.
 
-`npm ci` runs `prepare`, which builds the extension, dashboard, and Herdr runtimes, then runs `scripts/assert-bundle.mjs`.
-The extension is `dist/extension.js`. The dashboard has `dist/dashboard/index.html` and hashed JavaScript and CSS assets.
-The build keeps each component's output and refuses unexpected or stale files.
-
-`scripts/check-package-files.cjs` checks the file list from `npm pack --json --ignore-scripts`.
-It requires the extension, dashboard assets, README, license notices, and every `SKILL.md` in both bundled skill collections.
-The tarball also includes the Herdr runtimes and their required assets and notices.
-`scripts/assert-bundle.mjs --package <tarball> --commit <sha>` verifies the packed bytes and clean build identity.
-Source maps and the development dashboard states page must not appear in the tarball.
-The README web marks in `docs/assets/` are documentation assets and do not ship in the package.
-
-All verification jobs use Node `26.4.0` on Linux. The declared `>=22.19.0` engine floor is not a tested version range.
-Real Herdr core, remote, and native-window stories remain opt-in and do not run in CI.
-
-The required branch-protection check is exactly `typecheck · test · build`, with U+00B7 middle dots and no workflow-name prefix.
-Its aggregate job requires success from `compile`, all six test shards, Herdr acceptance, Chrome, and headless stories, including after a failure or cancellation.
-Configure that exact check under the branch protection rule for `main`.
+Release checks the tarball version against the tag and loads the package Pi installed. It publishes only after both smoke modes succeed. The [`typecheck · test · build`](../.github/workflows/ci.yml) check retains its exact name for branch protection.

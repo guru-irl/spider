@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { describe, it, expect, afterAll } from 'vitest';
-import { cpSync, rmSync, mkdirSync, existsSync, readlinkSync, lstatSync, symlinkSync } from 'node:fs';
+import { cpSync, rmSync, mkdirSync, existsSync, readFileSync, readdirSync, readlinkSync, lstatSync, symlinkSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { createFixtureRoot, checkoutRoot } from '../environment.js';
 import { stagePackedBuild, verifyPackedRoot, PACKED_ENTRIES, PACKED_ROOT_ENV } from '../pack.js';
@@ -23,6 +24,27 @@ describe('packed build staging', () => {
     const link = join(staged.root, 'node_modules', '@earendil-works', 'pi-ai');
     expect(lstatSync(link).isSymbolicLink()).toBe(true);
     expect(readlinkSync(link)).not.toMatch(/\/packages\//);
+  });
+
+  it('runs cold packed CLI help without changing the owned home, agent, or global roots', async () => {
+    const root = await createFixtureRoot(); roots.push(root);
+    const directories = ['home', 'agent', 'global', 'config', 'data', 'state', 'cache', 'tmp'];
+    for (const name of directories) {
+      mkdirSync(join(root, name));
+      writeFileSync(join(root, name, 'sentinel'), `unchanged ${name}`);
+    }
+    const snapshot = () => readdirSync(root, { recursive: true, encoding: 'utf8' }).sort().map(name => {
+      const file = join(root, name), stat = lstatSync(file);
+      return { name, mode: stat.mode, bytes: stat.isFile() ? readFileSync(file, 'utf8') : null };
+    });
+    const before = snapshot();
+    const env = { PATH: process.env.PATH, HOME: join(root, 'home'), PI_CODING_AGENT_DIR: join(root, 'agent'),
+      SPIDER_GLOBAL_ROOT: join(root, 'global'), XDG_CONFIG_HOME: join(root, 'config'), XDG_DATA_HOME: join(root, 'data'),
+      XDG_STATE_HOME: join(root, 'state'), XDG_CACHE_HOME: join(root, 'cache'), TMPDIR: join(root, 'tmp') };
+    const result = spawnSync(process.execPath, [staged.roamCli, '--help'], { cwd: root, env, encoding: 'utf8' });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toMatch(/^Usage: spider /);
+    expect(snapshot()).toEqual(before);
   });
 
   it('reuses the same staged root for the same build', () => {

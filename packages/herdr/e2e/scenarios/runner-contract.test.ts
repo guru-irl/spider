@@ -5,73 +5,19 @@ import { runInNewContext } from 'node:vm';
 import { stripTypeScriptTypes } from 'node:module';
 import { describe, expect, it, vi } from 'vitest';
 import { paths } from '@spider/db-core';
+import { createReplica } from '@spider/db-core/testutil';
+import type { MachineId } from '@spider/db-core/roam/types';
+import { createHomeStore } from '@spider/roam/relocate/home';
+import type { RelocateId, RunningHome, SessionId } from '@spider/roam/relocate/types';
+import * as relayFixtureHelpers from '../fixtures/roam-relays.js';
 // The runner is also importable; importing it must not launch a suite.
 // @ts-ignore JavaScript runner boundary is exercised at runtime.
 import { parseOptions, selectScenarios, buildMatrix, complete, renderMatrix, scenarioExports, runnerEnvironment, discoverScenarios, cleanupEntry, storyRunBudgetMs, profileIds, storyWorkerEnvironment, storyWorkers, command, finishCleanup, markStoryWorkComplete, runStoryWork, storyExecutionDeadline, runnerCleanupDeadline } from '../../../../scripts/herdr-e2e.mjs';
 import { runHc, verifyHcBinaryPin } from '../harness/hc.js';
-import { coldCliStartup } from './roam-intercom.test.js';
 
 vi.mock('../harness/scenario.js', async importOriginal => ({
   ...await importOriginal<typeof import('../harness/scenario.js')>(), registerScenarios: () => {},
 }));
-describe('controllable intercom clock', () => {
-  it('can be imported without starting a machine service', async () => {
-    // @ts-ignore The same ESM adapter is loaded by the fixture processes.
-    await expect(import('../fixtures/roam-hub-clock.mjs')).resolves.toHaveProperty('createFixtureClock', expect.any(Function));
-  });
-  it('expires a passive route without waiting in wall time and retains its offset', async () => {
-    // @ts-ignore The same ESM adapter is loaded by the fixture processes.
-    const { createFixtureClock } = await import('../fixtures/roam-hub-clock.mjs');
-    vi.useFakeTimers(); vi.setSystemTime(1_000);
-    const controlled = createFixtureClock(2_000);
-    try {
-      const expired: number[] = [];
-      controlled.clock.later(35_000, () => expired.push(controlled.clock.now()));
-      controlled.advance(34_999);
-      await vi.advanceTimersByTimeAsync(0);
-      expect(expired).toEqual([]);
-      const advanced = controlled.advance(1);
-      await vi.advanceTimersByTimeAsync(0);
-      expect(expired).toEqual([38_000]);
-      expect(advanced.offset).toBe(37_000);
-      const restarted = createFixtureClock(advanced.offset);
-      try { expect(restarted.clock.now()).toBe(38_000); } finally { restarted.close(); }
-    } finally { controlled.close(); vi.useRealTimers(); }
-  });
-  it('stops clock requests before service shutdown without cancelling its pending work', async () => {
-    // @ts-ignore The same ESM adapter is loaded by the fixture processes.
-    const { serveFixtureClock } = await import('../fixtures/roam-hub-clock.mjs');
-    const root = mkdtempSync(resolve(paths.scratch('worktree', process.cwd()), 'clock-stop-'));
-    const socket = resolve(root, 'c.sock');
-    const controlled = await serveFixtureClock(socket);
-    vi.useFakeTimers();
-    try {
-      let finished = false;
-      controlled.clock.later(100, () => { finished = true; });
-      controlled.stopAccepting();
-      expect(existsSync(socket)).toBe(false);
-      await vi.advanceTimersByTimeAsync(100);
-      expect(finished).toBe(true);
-    } finally { controlled.close(); vi.useRealTimers(); rmSync(root, { recursive: true, force: true }); }
-  });
-  it('does not resurrect cancelled timers when advancing or closing', async () => {
-    // @ts-ignore The same ESM adapter is loaded by the fixture processes.
-    const { createFixtureClock } = await import('../fixtures/roam-hub-clock.mjs');
-    vi.useFakeTimers();
-    const controlled = createFixtureClock();
-    try {
-      const fired: string[] = [];
-      const cancel = controlled.clock.later(35_000, () => fired.push('cancelled'));
-      cancel();
-      controlled.advance(35_000);
-      controlled.clock.later(1, () => fired.push('closed'));
-      controlled.close();
-      await vi.runAllTimersAsync();
-      expect(fired).toEqual([]);
-    } finally { controlled.close(); vi.useRealTimers(); }
-  });
-});
-
 describe('final runner cleanup budget', () => {
   it('bounds cleanup and reconciliation by one absolute deadline', async () => {
     const root = mkdtempSync(resolve(paths.scratch('worktree', process.cwd()), 'cleanup-budget-'));
@@ -283,24 +229,6 @@ describe('overall runner deadline', () => {
   });
 });
 
-describe('cold packed CLI startup measurement', () => {
-  it('times one fresh successful help process through the packed entry', async () => {
-    vi.useFakeTimers(); vi.setSystemTime(1_000);
-    try {
-      const invoke = vi.fn(async () => { vi.setSystemTime(1_250); return { exitCode: 0, stdout: 'Usage: spider <command>\n', stderr: '' }; });
-      const env = { HOME: '/fixture/home' };
-      expect(await coldCliStartup(invoke, '/packed/roam-cli.mjs', env)).toBe(250);
-      expect(invoke).toHaveBeenCalledExactlyOnceWith(process.execPath, ['/packed/roam-cli.mjs', '--help'], env);
-    } finally { vi.useRealTimers(); }
-  });
-  it.each([
-    { exitCode: 1, stdout: 'Usage: spider <command>\n', stderr: 'failed' },
-    { exitCode: 0, stdout: '', stderr: '' },
-  ])('does not report an unsuccessful or missing help response: $exitCode', async result => {
-    await expect(coldCliStartup(async () => result, '/packed/roam-cli.mjs', {})).rejects.toThrow('cold-cli-help-unavailable');
-  });
-});
-
 describe('cross-machine pane story registration', () => {
   const ids = ['B01', 'B02', 'B03', 'B04', 'B05', 'B06', 'B07', 'B08'];
   it('selects every packed pane story serially in headless and app tiers', async () => {
@@ -342,11 +270,37 @@ describe('cross-machine pane story registration', () => {
   });
 });
 
+describe('v0 intercom fixture homes', () => {
+  it('advances the hub through a round trip while the box replica stays behind', async () => {
+    const hubId = '11111111-1111-4111-8111-111111111111' as MachineId;
+    const boxId = '22222222-2222-4222-8222-222222222222' as MachineId;
+    const otherId = '33333333-3333-4333-8333-333333333333' as MachineId;
+    const sessionId = 'fixture-session' as SessionId;
+    const hub = createReplica('global', hubId), box = createReplica('global', boxId);
+    try {
+      const store = createHomeStore({ db: hub.db, hubMachineId: hubId, localMachineId: hubId });
+      const boxStore = createHomeStore({ db: box.db, hubMachineId: hubId, localMachineId: boxId });
+      const initial = await store.initialize(sessionId, hubId);
+      const moving = { ...initial, state: 'moving', destination: boxId, moveId: 'v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' as RelocateId, epoch: 2 } as const;
+      const running: RunningHome = { ...moving, state: 'running', machineId: boxId, destination: null, epoch: 3 };
+      expect(await store.compareAndSwap(initial, moving)).toEqual({ kind: 'applied', home: moving });
+      expect(await store.compareAndSwap(moving, running)).toEqual({ kind: 'applied', home: running });
+      box.db.prepare('INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at,state,destination) VALUES (?,?,?,?,?,?,?)')
+        .run(running.sessionId, running.machineId, running.epoch, running.moveId, running.updatedAt, running.state, running.destination);
+      expect(relayFixtureHelpers.advanceV0HomeRoundTrip).toBeTypeOf('function');
+      const advanced = await relayFixtureHelpers.advanceV0HomeRoundTrip(store, running, otherId);
+      expect(advanced).toMatchObject({ sessionId, machineId: boxId, epoch: 7, state: 'running' });
+      expect(await store.read(sessionId)).toEqual(advanced);
+      expect(await boxStore.read(sessionId)).toEqual(running);
+    } finally { box.close(); hub.close(); }
+  });
+});
+
 describe('runner boundary and report', () => {
-  it.each(['R02', 'R06', 'R07', 'R08'].flatMap(id => [id, `R18,${id}`, `${id},R18`]))('rejects retired selection %s', input => {
+  it.each(['R02', 'R06', 'R07', 'R08', 'R11', 'R12', 'R13'].flatMap(id => [id, `R19,${id}`, `${id},R19`]))('rejects retired selection %s', input => {
     expect(() => parseOptions(['--tier', 'headless', '--story', input], {})).toThrow(/unknown story/);
   });
-  it.each(['R02', 'R06', 'R07', 'R08'])('excludes retired %s from discovery, profiles, tasks, and reports', async id => {
+  it.each(['R02', 'R06', 'R07', 'R08', 'R11', 'R12', 'R13'])('excludes retired %s from discovery, profiles, tasks, and reports', async id => {
     // @ts-ignore Vite provides import.meta.glob during test transformation.
     const definitions = await discoverScenarios(import.meta.glob('./*.test.ts'));
     expect(definitions.map((definition: { id: string }) => definition.id)).not.toContain(id);
@@ -354,9 +308,17 @@ describe('runner boundary and report', () => {
     expect(parseOptions(['--task', 'roam'], {}).ids).not.toContain(id);
     expect(buildMatrix('headless', [], []).map((row: { id: string }) => row.id)).not.toContain(id);
   });
-  it('keeps the relay story out of the headless and roam defaults', () => {
-    expect(profileIds.headless).not.toContain('R19');
-    expect(parseOptions(['--task', 'roam'], {}).ids).not.toContain('R19');
+  it.each(['R19', 'R22'])('includes %s in the headless profile and roam task with one worker', id => {
+    expect(profileIds.headless).toContain(id);
+    expect(parseOptions(['--task', 'roam'], {}).ids).toContain(id);
+    expect(storyWorkers({ tier: 'headless', ids: [id], workers: 4 })).toBe(1);
+  });
+  it.each(['R04', 'R14', 'R14local', 'H-relay-poll', 'B08'])('keeps %s explicitly selectable in headless', async id => {
+    // @ts-ignore Vite provides import.meta.glob during test transformation.
+    const definitions = await discoverScenarios(import.meta.glob('./*.test.ts'));
+    const options = parseOptions(['--tier', 'headless', '--story', id], {});
+    expect(selectScenarios(definitions, options).map((definition: { id: string }) => definition.id)).toEqual([id]);
+    expect(storyWorkers(options)).toBe(1);
   });
   it('discovers and selects the relay story explicitly with one worker', async () => {
     const options = parseOptions(['--tier', 'headless', '--story', 'R19'], {});
@@ -372,8 +334,8 @@ describe('runner boundary and report', () => {
     const options = parseOptions(['--tier', 'headless', '--story', 'R22'], {});
     expect(options.ids).toEqual(['R22']);
     expect(storyWorkers(options)).toBe(1);
-    expect(profileIds.headless).not.toContain('R22');
-    expect(parseOptions(['--tier', 'headless', '--task', 'roam'], {}).ids).not.toContain('R22');
+    expect(profileIds.headless).toContain('R22');
+    expect(parseOptions(['--tier', 'headless', '--task', 'roam'], {}).ids).toContain('R22');
     // @ts-ignore Vite provides import.meta.glob during test transformation.
     const definitions = await discoverScenarios(import.meta.glob('./roam-v0-intercom.test.ts'));
     expect(selectScenarios(definitions, options).map(({ id, tiers }: { id: string; tiers: string[] }) => ({ id, tiers })))
@@ -391,9 +353,8 @@ describe('runner boundary and report', () => {
       sha256: '58d6861176dc6fe905b58880d5bff07a9959be613a98e5d66b4583b04b6cfa45',
       binarySha256: '8c4c0930974e2b31978cbbb14b892cd29d5ace917f4c04ce6dfdd5573e1fe193',
     });
-    // R04 is an explicit restart check; R12 remains available by ID.
-    // R19 is selectable in headless but excluded from the broad profile.
-    expect(config.stories).toEqual(['R18', 'R10', 'R11', 'R19']);
+    // R04 is an explicit restart check; R19 and R22 cover v0 intercom.
+    expect(config.stories).toEqual(['R18', 'R10', 'R19', 'R22']);
     expect(new Set(config.stories).size).toBe(config.stories.length);
     // @ts-ignore Vite provides import.meta.glob during test transformation.
     const definitions = await discoverScenarios(import.meta.glob('./*.test.ts'));
@@ -459,7 +420,7 @@ describe('runner boundary and report', () => {
     expect(parseOptions(['--tier', 'headless', '--story', 'R10'], {}).ids).toEqual(['R10']);
     expect(profileIds.headless).toContain('R10');
     expect(profileIds.ci).not.toContain('R10');
-    expect(parseOptions(['--tier', 'headless', '--task', 'roam'], {}).ids).toEqual(['R04', 'R10', 'R11', 'R12', 'R13', 'R14', 'R18']);
+    expect(parseOptions(['--tier', 'headless', '--task', 'roam'], {}).ids).toEqual(['R04', 'R10', 'R14', 'R18', 'R19', 'R22']);
     expect(() => parseOptions(['--tier', 'app', '--task', 'roam'], { SPIDER_HERDR_APP_TESTS: '1', SPIDER_HERDR_TEST_DISPLAY_UUID: 'fixture' })).toThrow(/no stories/);
     expect(() => parseOptions(['--tier', 'ci', '--task', 'roam'], {})).toThrow(/no stories/);
     const matrix = buildMatrix('ci', profileIds.ci, []);
@@ -593,7 +554,7 @@ describe('runner boundary and report', () => {
       { id: 'S54', tier: 'ci', result: 'blocked', evidence: 'S54.json', reason: 'native-input' },
       { id: 'S55', tier: 'ci', result: 'failed', evidence: 'S55.json', reason: 'cleanup failed' },
     ]);
-    expect(matrix).toHaveLength(75);
+    expect(matrix).toHaveLength(72);
     expect(matrix.find((x: { id: string }) => x.id === 'R14').result).toBe('not exercised');
     expect(matrix.find((x: { id: string }) => x.id === 'R18').result).toBe('not exercised');
     expect(matrix.find((x: { id: string }) => x.id === 'R20').result).toBe('not exercised');

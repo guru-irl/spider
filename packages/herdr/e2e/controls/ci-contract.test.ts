@@ -140,7 +140,7 @@ describe('headless story matrix', () => {
     return (JSON.parse(result.stdout) as { include: { story: string; timeout: number }[] }).include;
   };
 
-  it.each(['R02', 'R06', 'R07', 'R08'].flatMap(id => [id, `R18,${id}`, `${id},R18`].map(input => ({ input, id }))))(
+  it.each(['R02', 'R06', 'R07', 'R08', 'R11', 'R12', 'R13'].flatMap(id => [id, `R19,${id}`, `${id},R19`].map(input => ({ input, id }))))(
     'rejects retired selection $input', ({ input, id }) => {
       const result = select(input);
       expect(result.status, input).not.toBe(0);
@@ -153,10 +153,10 @@ describe('headless story matrix', () => {
   });
 
   it('selects R22 and the relay poll probe in the same explicit dispatch', () => {
-    expect(matrixFor('R10,R11,R12,R18,R19,R22,H-relay-poll').map(row => row.story))
-      .toEqual(['R10', 'R11', 'R12', 'R18', 'R19', 'R22', 'H-relay-poll']);
+    expect(matrixFor('R04,R14,R14local,R19,R22,H-relay-poll,B08').map(row => row.story))
+      .toEqual(['R04', 'R14', 'R14local', 'R19', 'R22', 'H-relay-poll', 'B08']);
     expect(matrixFor('R22')).toEqual([{ story: 'R22', timeout: 5 }]);
-    expect(matrixFor('').map(row => row.story)).not.toContain('R22');
+    expect(matrixFor('').map(row => row.story)).toContain('R22');
   });
 
   it('includes the relay story in the default CI matrix', () => {
@@ -171,23 +171,22 @@ describe('headless story matrix', () => {
     expect(matrix.include.map(row => row.story)).toEqual(config.stories);
     expect(new Set(matrix.include.map(row => row.story)).size).toBe(config.stories.length);
     expect(matrix.include.every(row => Number.isInteger(row.timeout) && row.timeout > 0 && row.timeout <= 5)).toBe(true);
-    const selected = select(' R04, S01, R13 ');
+    const selected = select(' R04, S01, R22 ');
     expect(selected.status, selected.stderr).toBe(0);
     const explicit = JSON.parse(selected.stdout) as typeof matrix;
-    expect(explicit.include.map(row => row.story)).toEqual(['R04', 'S01', 'R13']);
-    expect(explicit.include.find(row => row.story === 'R13')!.timeout).toBe(config.timeouts.R13);
-    for (const invalid of ['R10,,R13', 'R10,R10', 'R99', 'R10;echo']) expect(select(invalid).status).not.toBe(0);
+    expect(explicit.include.map(row => row.story)).toEqual(['R04', 'S01', 'R22']);
+    expect(explicit.include.find(row => row.story === 'R22')!.timeout).toBe(5);
+    for (const invalid of ['R10,,R22', 'R10,R10', 'R99', 'R10;echo']) expect(select(invalid).status).not.toBe(0);
   });
 
-  it('defaults to relocation and keeps R12 available only by explicit selection', () => {
+  it('defaults to relocation and v0 intercom with unchanged measured deadlines', () => {
     const defaults = select('');
     expect(defaults.status, defaults.stderr).toBe(0);
     const matrix = JSON.parse(defaults.stdout) as { include: { story: string; timeout: number }[] };
-    expect(matrix.include.map(row => row.story)).toEqual(['R18', 'R10', 'R11', 'R19']);
+    expect(matrix.include.map(row => row.story)).toEqual(['R18', 'R10', 'R19', 'R22']);
     expect(matrix.include).toContainEqual({ story: 'R18', timeout: 3 });
-    const requested = select('R12');
-    expect(requested.status, requested.stderr).toBe(0);
-    expect(JSON.parse(requested.stdout).include).toEqual([{ story: 'R12', timeout: 2 }]);
+    expect(matrix.include).toContainEqual({ story: 'R19', timeout: 3 });
+    expect(matrix.include).toContainEqual({ story: 'R22', timeout: 5 });
   });
 
   it('rejects the retired hosting story IDs', () => {
@@ -560,13 +559,13 @@ describe('PR relay story gate', () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
-  it('runs only R19 when selected and exposes the gate result', () => {
+  it('runs R19 and R22 when selected and exposes the gate result', () => {
     const pr = workflow('pr'), select = pr.jobs.select!, story = pr.jobs['roam-story']!;
     expect(select.outputs?.roam_story).toBe('${{ steps.roam-story.outputs.needed }}');
     const gateStep = step(select, 'Select roam story');
     expect(gateStep.id).toBe('roam-story');
-    expect(story).toMatchObject({ name: 'roam story R19', needs: 'select',
-      if: "needs.select.outputs.roam_story == 'true'", uses: './.github/workflows/herdr-stories.yml', with: { stories: 'R19' } });
+    expect(story).toMatchObject({ name: 'roam stories R19 and R22', needs: 'select',
+      if: "needs.select.outputs.roam_story == 'true'", uses: './.github/workflows/herdr-stories.yml', with: { stories: 'R19,R22' } });
     expect(story.name).not.toContain('${{');
 
     const root = mkdtempSync(join(scratch, 'roam-gate-step-'));

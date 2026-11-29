@@ -13,6 +13,21 @@ import { installPiAuth } from "../auth";
 import { inspectDestinationSettings, inspectAgentPrivateModes, installSelectedFiles } from "../selected-files";
 import type { SelectedFile, SettingsKeyDigest } from "../selected-files";
 import * as provisionModule from "../provision";
+import { inspectLegacyPairUpgrade } from "../legacy-pair-upgrade";
+import { scenario as pairScenario, cleanupPairScenarios } from "./intercom-pair-fixture";
+import { provisionIntercomEnrollment } from "../intercom-enrollment";
+import { inspectLocalIntercomDoctor } from "../intercom-doctor";
+import { HELPER_EXCHANGE_FEATURE, FEDERATION_NOTICE_ACK_FEATURE } from "@spider/intercom/protocol";
+import { parseConfig } from "../config";
+import { main as roamMain } from "../cli";
+import { openDb, migrate } from "@spider/db-core";
+import { startHubControl } from "../control-socket";
+import * as controls from "../production-controls";
+import * as productionHub from "../production-hub";
+import * as transport from "../transport";
+import * as diagnostics from "../diagnostics";
+import * as observations from "../remote-observations";
+import * as launchd from "../launchd";
 import { bootstrapPeer, healthyInventory } from "./bootstrap-fixture";
 
 type Provision = (input: { operation: { id: string; machineId: string; expectedEpoch: null; kind: string; args: Record<string, never> }; peer: Peer;
@@ -39,7 +54,7 @@ function fixture() {
     coreId: "fixture-core", replaceCoreOnConfirm: false, supervisorEnabled: false, permissionTightenings: 0, repairModes: false };
   const events: string[] = [], confirmations: { target: string; providers: readonly string[] }[] = [], persisted: Peer[] = [];
   const preview: unknown[] = [], diagnostics: unknown[] = [], systemctl: string[][] = [], secretCollectionCalls: string[] = [];
-  const value = healthyInventory();
+  const value = Object.assign(healthyInventory(), { legacyPairs: "legacy-upgrade-ready" as string });
   const transport: Transport = {
     async bootstrapProbe(_peer, _kind, options) {
       if (options?.expectedCore && options.expectedCore.remote !== state.coreId) throw Object.assign(new Error("changed"), { code: "core-changed" });
@@ -168,20 +183,72 @@ it("reprovisioning repairs sign-in modes with no settings selected and records e
   expect(await provision!(request, f.ports)).toMatchObject({ code: 0, value: { privateModeRepairs: expected } });
 });
 
-it("reprovision repairs a stopped enrolled pair so enable succeeds", async () => {
-  const f = fixture(), { scenario, cleanupPairScenarios } = await import("./intercom-pair-fixture");
-  const pair = await scenario();
+it("legacy pair refusal leaves retained pair material untouched before consent", async () => {
+  const f = fixture();
+  const directory = join(f.global, "roam", "intercom", "pairs", "pair-1");
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const marker = f.write(directory, "key", "retained pair material");
+  f.value.legacyPairs = inspectLegacyPairUpgrade(f.global).inventory.status;
+  expect(f.value.legacyPairs).toBe("legacy-upgrade-blocked");
+  f.state.verified = true;
+  const outcome = await provision!(f.request("refuse-pair-material", false, [], []), f.ports);
+  expect({ code: outcome.code, reason: outcome.reason, consent: f.confirmations.length,
+    identityClaimed: f.events.includes("identity"), content: readFileSync(marker, "utf8") }).toEqual({
+    code: 1, reason: "legacy-pair-present", consent: 0, identityClaimed: false, content: "retained pair material",
+  });
+});
+
+it.each(["unit", "authorized-key"] as const)("legacy pair refusal detects an orphaned %s", async artifact => {
+  const f = fixture();
+  const home = join(f.root, "box-home"); mkdirSync(home, { mode: 0o700 });
+  const file = artifact === "unit" ? join(home, ".config/systemd/user/spider-pair-pair-1-host.service") : join(home, ".ssh/authorized_keys");
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  const content = artifact === "unit" ? "[Unit]\nDescription=old pair\n" : "ssh-ed25519 fixture-key spider-intercom:pair-1\n";
+  writeFileSync(file, content, { mode: 0o600 });
+  const inspect = inspectLegacyPairUpgrade as unknown as (root: string, home: string) => ReturnType<typeof inspectLegacyPairUpgrade>;
+  f.value.legacyPairs = inspect(f.global, home).inventory.status;
+  f.state.verified = true;
+  const outcome = await provision!(f.request(`orphan-${artifact}`, false, [], []), f.ports);
+  expect({ code: outcome.code, reason: outcome.reason, consent: f.confirmations.length,
+    identityClaimed: f.events.includes("identity"), content: readFileSync(file, "utf8") }).toEqual({
+    code: 1, reason: "legacy-pair-present", consent: 0, identityClaimed: false, content,
+  });
+});
+
+it("legacy pair refusal treats an unverifiable destination as unverified", async () => {
+  const f = fixture(); f.value.legacyPairs = "legacy-upgrade-unverified";
+  f.state.verified = true;
+  const outcome = await provision!(f.request("unverified-pair", false, [], []), f.ports);
+  expect(outcome).toMatchObject({ code: 1, reason: "legacy-pair-unverified" });
+  expect(f.confirmations).toEqual([]);
+  expect(f.events).not.toContain("identity");
+  expect(f.events).not.toContain("release");
+});
+
+it("legacy pair refusal rechecks state after consent before publishing an identity", async () => {
+  const f = fixture(); f.state.verified = true;
+  f.ports.confirm = async () => { f.value.legacyPairs = "legacy-upgrade-blocked"; return true; };
+  const outcome = await provision!(f.request("pair-during-consent", false, [], []), f.ports);
+  expect(outcome).toMatchObject({ code: 1, reason: "legacy-pair-present" });
+  expect(f.events).not.toContain("identity");
+  expect(f.events).not.toContain("release");
+});
+
+it("clean provisioning installs without attempting to re-arm a pair service", async () => {
+  const f = fixture(); f.state.verified = true; let repairs = 0;
+  f.ports.transfer.reconcilePairUnits = async () => { repairs++; };
+  const outcome = await provision!(f.request("clean-no-pair-repair", false, [], []), f.ports);
+  expect({ code: outcome.code, reason: outcome.reason, repairs }).toEqual({ code: 0, reason: "installed", repairs: 0 });
+  expect(f.events).toContain("identity");
+  expect(f.events).toContain("release");
+});
+
+it("reprovision refuses a stopped enrolled pair without changing either service", async () => {
+  const f = fixture(), pair = await pairScenario();
   let hubSocket: { close(): Promise<void> } | undefined;
   try {
-    const { provisionIntercomEnrollment } = await import("../intercom-enrollment");
-    const { inspectLocalIntercomDoctor } = await import("../intercom-doctor");
-    const { HELPER_EXCHANGE_FEATURE, FEDERATION_NOTICE_ACK_FEATURE } = await import("@spider/intercom/protocol");
-    const { parseConfig } = await import("../config"), { main } = await import("../cli");
-    const { openDb, migrate } = await import("@spider/db-core"), { startHubControl } = await import("../control-socket");
-    const controls = await import("../production-controls"), productionHub = await import("../production-hub");
-    const transport = await import("../transport"), diagnostics = await import("../diagnostics");
-    const observations = await import("../remote-observations"), launchd = await import("../launchd");
-    expect((await provisionIntercomEnrollment(pair.request, pair.enrollment)).code).toBe(0);
+    const enrollment = await provisionIntercomEnrollment(pair.request, pair.enrollment);
+    expect(enrollment.code, enrollment.reason).toBe(0);
     const local = pair.locals.get(pair.target.machineId)!, name = "spider-pair-pair-1-host.service";
     await local.run(["/fixture/systemctl", "--user", "stop", name], { timeoutMs: 1000, maxBytes: 4096 });
     const owned = pair.units.get(`${pair.target.machineId}/${name}`)!;
@@ -219,38 +286,40 @@ it("reprovision repairs a stopped enrolled pair so enable succeeds", async () =>
       issues: [expect.objectContaining({ repairCommand: "spider roam provision box-1.invalid" })] });
     expect(owned.state).toBe("inactive");
     f.state.verified = true; f.state.hubEnabled = false;
+    f.value.legacyPairs = inspectLegacyPairUpgrade(pair.target.globalRoot).inventory.status;
+    expect(f.value.legacyPairs).toBe("legacy-upgrade-blocked");
     const transfer = { ...f.ports.transfer, async reconcilePairUnits(target: Peer) {
       expect(target.machineId).toBe(pair.target.machineId);
       let out = "";
-      expect(await main(["--global-root", pair.target.globalRoot, "roam", "intercom", "repair-units"],
+      expect(await roamMain(["--global-root", pair.target.globalRoot, "roam", "intercom", "repair-units"],
         { out: text => { out += text; }, err: () => {} }, { pairPorts: local })).toBe(0);
       const reply = JSON.parse(out);
       if (!reply.ok) throw Object.assign(new Error("pair repair failed"), { code: reply.reason });
     } };
     const request = { ...f.request("repair-pair", false, [], []), peer,
       operation: { ...f.request("repair-pair").operation, machineId: peer.machineId } };
-    expect(await provision!(request, { ...f.ports, transfer })).toMatchObject({ code: 0 });
-    expect(owned.state).toBe("active");
-    await local.run(["/fixture/systemctl", "--user", "stop", name], { timeoutMs: 1000, maxBytes: 4096 });
-    expect(await provision!(request, { ...f.ports, transfer })).toMatchObject({ code: 0 });
-    expect(owned.state).toBe("inactive"); // A completed operation replays without repeating its effects.
+    expect(await provision!(request, { ...f.ports, transfer })).toMatchObject({ code: 1, reason: "legacy-pair-present" });
+    expect(owned.state).toBe("inactive");
+    expect(f.events).not.toContain("identity"); expect(f.events).not.toContain("release");
+    expect(await provision!(request, { ...f.ports, transfer })).toMatchObject({ code: 1, reason: "legacy-pair-present" });
+    expect(owned.state).toBe("inactive");
     const fresh = { ...request, operation: { ...request.operation, id: "repair-pair-again" } };
-    expect(await provision!(fresh, { ...f.ports, transfer })).toMatchObject({ code: 0 });
-    expect(owned.state).toBe("active");
+    expect(await provision!(fresh, { ...f.ports, transfer })).toMatchObject({ code: 1, reason: "legacy-pair-present" });
+    expect(owned.state).toBe("inactive");
     expect(foreign).toEqual({ name: "foreign.service", file: "/home/fixture/foreign.service", pid: 0, state: "inactive", members: [] });
     expect(pair.calls.some(call => call.includes("foreign.service"))).toBe(false);
-    expect(await controls.enableRoaming(f.root, () => process.execPath)).toMatchObject({ code: 0, reason: "roaming-enabled" });
+    expect(await controls.enableRoaming(f.root, () => process.execPath)).toMatchObject({ code: 1, reason: "preflight-failed:box-1.invalid:intercom-pair-unit-unavailable" });
   } finally { await hubSocket?.close(); cleanupPairScenarios(); }
-}, 5000);
+}, 15000);
 
-it.each(["intercom-unit-mismatch", "revocation-pending"])("keeps provisioning incomplete when pair-unit repair reports %s", async code => {
+it.each(["intercom-unit-mismatch", "revocation-pending"])("provisions cleanly without requesting pair-unit repair that would report %s", async code => {
   const f = fixture(); f.state.verified = true; f.write(f.source, "settings.json", "{}");
   f.ports.transfer.reconcilePairUnits = async () => { throw Object.assign(new Error("fixture refusal"), { code }); };
   const outcome = await provision!(f.request(`pair-refusal-${code}`), f.ports);
-  expect(outcome).toMatchObject({ code: 3, reason: code });
+  expect(outcome).toMatchObject({ code: 0, reason: "installed" });
   expect(f.systemctl).not.toContainEqual(["--user", "enable", "spider-roam-supervisor.service"]);
-  expect(f.state.boxEnabled).toBe(false);
-  expect(f.journal.read(`pair-refusal-${code}`).some(row => row.action === "done")).toBe(false);
+  expect(f.state.boxEnabled).toBe(true);
+  expect(f.journal.read(`pair-refusal-${code}`).some(row => row.action === "done")).toBe(true);
 });
 
 it("declining consent does not attempt pair-unit repair", async () => {

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { lstatSync, readdirSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { Db } from "@spider/db-core";
 import { storeScope } from "@spider/db-core/roam/codec";
@@ -112,7 +113,6 @@ async function readLegacyEvidence(root: string): Promise<{ inventory: LegacyUpgr
     addPair(inspectLegacyPairRouteLedger(file));
   };
   try {
-    addPair(inspectLegacyPairUpgrade(root));
     const snapshot = openDiagnosticSnapshot;
     const journalKinds = new Map<string, string>(), revokedMachines: string[] = [];
     const activeFreezes = new Set<string>(), completedFreezes = new Set<string>(), requiredStores = new Set<string>();
@@ -122,6 +122,7 @@ async function readLegacyEvidence(root: string): Promise<{ inventory: LegacyUpgr
     const configFile = join(root, "roam", "config.json"), identityFile = join(root, "roam", "machine.json");
     const configured = present(configFile), config = configured ? readLocalIdentity(root) : null;
     record(config?.machineId);
+    addPair(inspectLegacyPairUpgrade(root, config?.role === "box" ? homedir() : undefined));
     if (!configured && present(identityFile)) unknown.push("roaming configuration unavailable");
     const db = openLegacyJournalSnapshot(root);
     record(!!db);

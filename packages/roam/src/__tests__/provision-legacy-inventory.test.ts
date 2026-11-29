@@ -1,0 +1,184 @@
+import { afterEach, expect, it } from "vitest";
+import { spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { migrate, openDb } from "@spider/db-core";
+import { writeLocal } from "@spider/db-core/roam/local-state";
+import * as bootstrap from "../bootstrap-script";
+import { openJournal } from "../journal";
+
+const roots: string[] = [];
+afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+
+function fixture() {
+  const scratch = resolve(".spider/scratch"); mkdirSync(scratch, { recursive: true });
+  const root = mkdtempSync(join(scratch, "legacy-pair-bootstrap-")); roots.push(root);
+  const home = join(root, "home"), globalRoot = join(home, "spider"), bin = join(home, "bin");
+  for (const dir of [home, globalRoot, bin]) mkdirSync(dir, { mode: 0o700 });
+  const systemctl = join(bin, "systemctl");
+  writeFileSync(systemctl, `#!/bin/sh
+if [ "$FIXTURE_MANAGER" = unavailable ]; then exit 1; fi
+if [ "$FIXTURE_MANAGER" = active ] && [ "$2" = list-units ]; then
+  printf '%s\\n' 'spider-pair-pair-1-host.service loaded active running old pair'
+fi
+`, { mode: 0o700 });
+  function write(relative: string, value: string): string {
+    const file = join(home, relative); mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    writeFileSync(file, value, { mode: 0o600 }); return file;
+  }
+  function inspect(manager = "ready") {
+    const source = (bootstrap as { BOOTSTRAP_LEGACY_PAIR_SCRIPT?: string }).BOOTSTRAP_LEGACY_PAIR_SCRIPT;
+    expect(source).toBeTypeOf("string");
+    const result = spawnSync(process.execPath, ["--input-type=module-typescript", "-e", source!], {
+      input: JSON.stringify({ home, globalRoot }), encoding: "utf8", timeout: 5000,
+      env: { ...process.env, HOME: home, PATH: bin, FIXTURE_MANAGER: manager },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).not.toContain(root);
+    expect(result.stdout).not.toContain("fixture-secret");
+    return JSON.parse(result.stdout);
+  }
+  return { root, home, globalRoot, write, inspect };
+}
+
+it("the destination inventory fits in one Linux command argument", () => {
+  expect(Buffer.byteLength(bootstrap.BOOTSTRAP_LEGACY_PAIR_SCRIPT)).toBeLessThan(128 * 1024);
+});
+
+it("remote pair inventory rejects an orphaned pair unit", () => {
+  const f = fixture(), content = "[Unit]\nDescription=old pair fixture-secret\n";
+  const file = f.write(".config/systemd/user/spider-pair-pair-1-host.service", content);
+  expect(f.inspect()).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-blocked" });
+  expect(readFileSync(file, "utf8")).toBe(content);
+});
+
+it("remote pair inventory rejects an orphaned tagged authorization", () => {
+  const f = fixture(), content = "ssh-ed25519 fixture-secret spider-intercom:pair-1\n";
+  const file = f.write(".ssh/authorized_keys", content);
+  expect(f.inspect()).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-blocked" });
+  expect(readFileSync(file, "utf8")).toBe(content);
+});
+
+it("remote pair inventory rejects retained roaming-root material", () => {
+  const f = fixture(), content = "fixture-secret";
+  const directory = join(f.globalRoot, "roam/intercom/pairs/pair-1");
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const file = join(directory, "key"); writeFileSync(file, content, { mode: 0o600 });
+  expect(f.inspect()).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-blocked" });
+  expect(readFileSync(file, "utf8")).toBe(content);
+});
+
+it.each([false, true])("remote pair inventory reads a valid box configuration (old pair mode: %s)", legacy => {
+  const f = fixture(), directory = join(f.globalRoot, "roam"); mkdirSync(directory, { mode: 0o700 });
+  const machineId = "00000000-0000-4000-8000-000000000002", hubMachineId = "00000000-0000-4000-8000-000000000001";
+  writeFileSync(join(directory, "machine.json"), JSON.stringify({ machineId }), { mode: 0o600 });
+  writeFileSync(join(directory, "config.json"), JSON.stringify({ enabled: false, role: "box", machineId, hubMachineId, coreUnit: "fixture.service",
+    ...(legacy ? { intercom: { enabled: true, mode: "peers", machineAlias: "build-box", routes: [] } } : {}) }), { mode: 0o600 });
+  expect(f.inspect()).toEqual({ version: 1, kind: "legacy-pair", value: legacy ? "legacy-upgrade-blocked" : "legacy-upgrade-ready" });
+});
+
+it.each(["pending", "historical", "malformed"] as const)("remote pair inventory checks %s enrollment journal evidence", state => {
+  const f = fixture(), directory = join(f.globalRoot, "roam"); mkdirSync(directory, { mode: 0o700 });
+  const hub = "11111111-1111-4111-8111-111111111111", box = "22222222-2222-4222-8222-222222222222", third = "33333333-3333-4333-8333-333333333333";
+  const id = "pair-operation", pairId = "pair-fixture", graph = "a".repeat(64), journal = openJournal(join(directory, "journal.db"));
+  journal.begin({ id, machineId: hub, expectedEpoch: null, kind: "intercom-enrollment", args: { graphDigest: graph } });
+  journal.record(id, "intercom-peer-consent", state === "malformed" ? { approved: true, graphDigest: graph, pairs: [pairId] } :
+    { approved: true, graphDigest: graph, actor: "fixture", at: 1, fences: { [pairId]: null }, pairs: [{ pairId, edgeEpoch: "edge-fixture",
+      source: { machineId: box, alias: "first.invalid" }, target: { machineId: third, alias: "second.invalid" },
+      connector: { tunnelId: "tunnel-fixture", session: "fixture", remotePort: 2222 } }] });
+  if (state === "historical") journal.record(id, "done", { code: 0, reason: "intercom-enrolled", operationId: id,
+    home: null, epoch: null, repairCommand: null, value: { pairs: [pairId] } });
+  const journalFile = join(directory, "journal.db"), suffixes = ["", "-wal", "-shm", "-journal"];
+  const before = suffixes.map(suffix => existsSync(journalFile + suffix) ? readFileSync(journalFile + suffix) : null);
+  expect(f.inspect()).toEqual({ version: 1, kind: "legacy-pair", value: state === "pending" ? "legacy-upgrade-blocked" :
+    state === "malformed" ? "legacy-upgrade-unverified" : "legacy-upgrade-ready" });
+  expect(suffixes.map(suffix => existsSync(journalFile + suffix) ? readFileSync(journalFile + suffix) : null)).toEqual(before);
+});
+
+it("remote pair inventory reads a live journal WAL from private snapshots only", () => {
+  const f = fixture(), directory = join(f.globalRoot, "roam"); mkdirSync(directory, { mode: 0o700 });
+  const file = join(directory, "journal.db"), held = openDb(file), hub = "11111111-1111-4111-8111-111111111111";
+  try {
+    chmodSync(file, 0o600); held.pragma("journal_mode = WAL"); held.exec("CREATE TABLE fixture_wal(value INTEGER)");
+    const journal = openJournal(file), graph = "a".repeat(64), pairId = "pair-fixture";
+    journal.begin({ id: "pending-wal", machineId: hub, expectedEpoch: null, kind: "intercom-enrollment", args: { graphDigest: graph } });
+    journal.record("pending-wal", "intercom-peer-consent", { approved: true, graphDigest: graph, actor: "fixture", at: 1,
+      fences: { [pairId]: null }, pairs: [{ pairId, edgeEpoch: "edge-fixture",
+        source: { machineId: "22222222-2222-4222-8222-222222222222", alias: "first.invalid" },
+        target: { machineId: "33333333-3333-4333-8333-333333333333", alias: "second.invalid" },
+        connector: { tunnelId: "tunnel-fixture", session: "fixture", remotePort: 2222 } }] });
+    expect(existsSync(`${file}-wal`)).toBe(true); expect(existsSync(`${file}-shm`)).toBe(true);
+    const suffixes = ["", "-wal", "-shm"], before = suffixes.map(suffix => readFileSync(file + suffix));
+    expect(f.inspect()).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-blocked" });
+    expect(suffixes.map(suffix => readFileSync(file + suffix))).toEqual(before);
+  } finally { held.close(); }
+});
+
+it.each([false, true])("remote pair inventory checks registered project route ledgers (present: %s)", present => {
+  const f = fixture(), workspace = join(f.root, "project"), project = join(workspace, ".spider"), projectDb = join(project, "project.db");
+  mkdirSync(project, { recursive: true, mode: 0o700 });
+  if (present) { const routes = join(project, "intercom-routes"); mkdirSync(routes, { mode: 0o700 }); writeFileSync(join(routes, "route"), "old route", { mode: 0o600 }); }
+  const machineId = "00000000-0000-4000-8000-000000000002", db = openDb(join(f.globalRoot, "spider.db"));
+  try { migrate(db, "global", { machineId, globalRoot: f.globalRoot });
+    db.prepare("INSERT INTO projects(project_key,real_path,db_path,created_at,last_seen_at) VALUES (?,?,?,1,1)").run("fixture-project", workspace, projectDb);
+  } finally { db.close(); }
+  const file = join(f.globalRoot, "spider.db"); chmodSync(file, 0o600);
+  const before = readFileSync(file);
+  expect(f.inspect()).toEqual({ version: 1, kind: "legacy-pair", value: present ? "legacy-upgrade-blocked" : "legacy-upgrade-ready" });
+  expect(readFileSync(file)).toEqual(before);
+});
+
+it.each(["worktree", "repository", "redirect", "replica"] as const)("remote pair inventory checks a %s route ledger", kind => {
+  const f = fixture(), workspace = join(f.root, "workspace"), common = join(f.root, "git-common"), redirected = join(f.root, "redirected");
+  mkdirSync(workspace, { mode: 0o700 }); mkdirSync(common, { mode: 0o700 }); mkdirSync(redirected, { mode: 0o700 });
+  const parent = kind === "worktree" ? join(workspace, ".spider") : kind === "repository" ? join(common, "spider") :
+    kind === "redirect" ? redirected : join(f.globalRoot, "roam", "stores");
+  const routes = join(parent, "intercom-routes"); mkdirSync(routes, { recursive: true, mode: 0o700 });
+  const marker = join(routes, "route"); writeFileSync(marker, "fixture-secret", { mode: 0o600 });
+  const file = join(f.globalRoot, "spider.db"), db = openDb(file);
+  try { migrate(db, "global", { machineId: "00000000-0000-4000-8000-000000000002", globalRoot: f.globalRoot });
+    if (kind === "worktree") db.prepare("INSERT INTO roam_workspace_maps(repo_key,workspace_id,path) VALUES (?,?,?)").run("repo", "workspace", workspace);
+    if (kind === "repository") db.prepare("INSERT INTO roam_repo_maps(repo_key,path) VALUES (?,?)").run("repo", workspace);
+    if (kind === "redirect") writeLocal(db, "mapping-redirect", "worktree:repo:workspace", join(redirected, "project.db"));
+  } finally { db.close(); }
+  chmodSync(file, 0o600);
+  writeFileSync(join(f.home, "bin", "git"), `#!/bin/sh\nprintf '%s\\n' '${common}'\n`, { mode: 0o700 });
+  const before = readFileSync(file);
+  expect(f.inspect()).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-blocked" });
+  expect(readFileSync(file)).toEqual(before); expect(readFileSync(marker, "utf8")).toBe("fixture-secret");
+});
+
+it("remote pair inventory refuses an unavailable mapped repository", () => {
+  const f = fixture(), file = join(f.globalRoot, "spider.db"), db = openDb(file);
+  try { migrate(db, "global", { machineId: "00000000-0000-4000-8000-000000000002", globalRoot: f.globalRoot });
+    db.prepare("INSERT INTO roam_repo_maps(repo_key,path) VALUES (?,?)").run("repo", join(f.root, "missing"));
+  } finally { db.close(); }
+  chmodSync(file, 0o600);
+  expect(f.inspect()).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-unverified" });
+});
+
+it("remote pair inventory detects a loaded pair service without a unit file", () => {
+  const f = fixture();
+  expect(f.inspect("active")).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-blocked" });
+});
+
+it("remote pair inventory permits unrelated authorized keys and services", () => {
+  const f = fixture(), key = f.write(".ssh/authorized_keys", "ssh-ed25519 fixture-secret other-key\n");
+  const unit = f.write(".config/systemd/user/unrelated.service", "unrelated fixture-secret\n");
+  expect(f.inspect()).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-ready" });
+  expect(readFileSync(key, "utf8")).toBe("ssh-ed25519 fixture-secret other-key\n");
+  expect(readFileSync(unit, "utf8")).toBe("unrelated fixture-secret\n");
+});
+
+it("remote pair inventory fails closed when host resources cannot be inspected", () => {
+  const f = fixture();
+  expect(f.inspect("unavailable")).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-unverified" });
+});
+
+it("remote pair inventory fails closed on a symlinked authorization file", () => {
+  const f = fixture(), target = f.write("other-key", "fixture-secret\n");
+  mkdirSync(join(f.home, ".ssh"), { mode: 0o700 });
+  symlinkSync(target, join(f.home, ".ssh/authorized_keys"));
+  expect(f.inspect()).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-unverified" });
+  expect(readFileSync(target, "utf8")).toBe("fixture-secret\n");
+});

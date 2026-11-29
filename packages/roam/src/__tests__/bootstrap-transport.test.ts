@@ -13,7 +13,7 @@ afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 function fixture(peers: readonly Peer[] = [bootstrapPeer], enrolled: readonly Peer[] = peers) {
   const cores = new Map(peers.map((peer, index) => [peer.alias, `remote-core-${index + 1}`]));
   const calls: { argv: readonly string[]; maxBytes: number; stdin?: Buffer }[] = [], events: string[] = [];
-  const state = { reply: Buffer.from(JSON.stringify(inventoryEnvelope())), changeIdentity: false, hang: false, failure: null as HerdrError | null, observationFailure: null as HerdrError | null,
+  const state = { reply: Buffer.from(JSON.stringify(inventoryEnvelope())), pairReply: Buffer.from(JSON.stringify({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-ready" })), pairFailure: null as HerdrError | null, changeIdentity: false, hang: false, failure: null as HerdrError | null, observationFailure: null as HerdrError | null,
     observationAfterFailure: null as HerdrError | null, identityMissing: false, identityOverride: null as string | null };
   vi.spyOn(liveness, "requireCoreAvailable").mockResolvedValue(undefined);
   vi.spyOn(coreClient, "invokeCli").mockImplementation(async (_binary, argv) => {
@@ -37,8 +37,11 @@ function fixture(peers: readonly Peer[] = [bootstrapPeer], enrolled: readonly Pe
     if (state.hang) return new Promise((_resolve, reject) => options.signal?.addEventListener("abort", () => reject(new HerdrError("cli-aborted", "aborted")), { once: true }));
     if (state.failure) throw state.failure;
     if (state.changeIdentity && on) cores.set(on, "replacement-core");
-    if (state.reply.length > options.maxBytes) throw new HerdrError("reply-too-large", "reply exceeds cap");
-    return Buffer.from(state.reply);
+    const pair = command.includes("--input-type=module-typescript");
+    if (pair && state.pairFailure) throw state.pairFailure;
+    const response = pair ? state.pairReply : state.reply;
+    if (response.length > options.maxBytes) throw new HerdrError("reply-too-large", "reply exceeds cap");
+    return Buffer.from(response);
   });
   const fixtureRoot = process.env.SPIDER_GLOBAL_ROOT;
   if (!fixtureRoot) throw new Error("Fixture global root is required");
@@ -171,6 +174,37 @@ it.each([
   await expect(test.transport.bootstrapProbe(target, "inventory")).rejects.toMatchObject({ code: "invalid-bootstrap-request" });
   expect(test.events).toEqual([]);
 }, 5000);
+
+it("includes the destination pair inventory in a core-fenced bootstrap", async () => {
+  const test = fixture();
+  test.state.pairReply = Buffer.from(JSON.stringify({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-blocked" }));
+  const value = await test.transport.bootstrapProbe(bootstrapPeer, "inventory", { legacyHome: "/home/fixture" } as never);
+  expect(value).toEqual({ ...healthyInventory(), legacyPairs: "legacy-upgrade-blocked" });
+  expect(test.calls).toHaveLength(2);
+  expect(test.events).toEqual(["server", "machine", "probe", "probe", "server", "machine"]);
+  const pairCall = test.calls[1];
+  expect(pairCall.argv).toContain("--input-type=module-typescript");
+  expect(JSON.parse(pairCall.stdin!.toString())).toEqual({ home: "/home/fixture", globalRoot: bootstrapPeer.globalRoot });
+});
+
+it("a failed destination pair probe returns an unverified inventory without its private error", async () => {
+  const test = fixture(); test.state.pairFailure = new HerdrError("cli-exit", "fixture-secret");
+  const value = await test.transport.bootstrapProbe(bootstrapPeer, "inventory", { legacyHome: "/home/fixture" });
+  expect(value.legacyPairs).toBe("legacy-upgrade-unverified");
+  expect(JSON.stringify(value)).not.toContain("fixture-secret");
+});
+
+it.each([
+  { version: 1, kind: "legacy-pair", value: "ready" },
+  { version: 1, kind: "legacy-pair", value: ["legacy-upgrade-ready"] },
+  { version: 1, kind: "legacy-pair", value: "legacy-upgrade-ready", extra: "fixture-secret" },
+  { version: 1, kind: "inventory", value: "legacy-upgrade-ready" },
+])("treats an invalid destination pair reply as unverified", async reply => {
+  const test = fixture(); test.state.pairReply = Buffer.from(JSON.stringify(reply));
+  const value = await test.transport.bootstrapProbe(bootstrapPeer, "inventory", { legacyHome: "/home/fixture" });
+  expect(value.legacyPairs).toBe("legacy-upgrade-unverified");
+  expect(JSON.stringify(value)).not.toContain("fixture-secret");
+});
 
 it("rejects a reply for a different configured core unit", async () => {
   const test = fixture();

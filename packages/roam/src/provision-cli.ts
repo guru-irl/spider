@@ -14,7 +14,8 @@ import { readLocalIdentity } from "./runtime";
 import { loadHerdrConfig } from "./production-hub";
 import { createProvisionTransport } from "./transport";
 import { createProductionProvisionPorts, setProvisionParticipation } from "./production-provision";
-import { provision, provisionSelectionDigest } from "./provision";
+import { legacyPairRefusal, provision, provisionSelectionDigest } from "./provision";
+import { inventory } from "./inventory";
 import { RELEASE_ENTRIES } from "./release-request";
 import { parseBuildId } from "../../../scripts/build-id.mjs";
 import { describeSelectedFiles, prepareSelectedFiles, readPrivateBytes, SelectedFilesError } from "./selected-files";
@@ -132,6 +133,10 @@ async function removeProvisionSource(root: string, operationId: string): Promise
   } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
 }
 const safe = (text: string) => text.replace(/[\u0000-\u001f\u007f]/g, "?");
+const legacyPairGuide = "docs/guide/roaming-upgrade.md#retire-old-pair-connections-before-choosing-the-release";
+function reportLegacyPairRefusal(reason: string, err: (text: string) => void): void {
+  err(`${reason}. Follow the retirement steps in ${legacyPairGuide}.\n`);
+}
 function reportPermissionTightening(count: number | null, out: (text: string) => void): void {
   out(count === null ? "Installer permission tightenings: unavailable for this saved operation.\n"
     : `Installer permission tightenings: ${count === MAX_PERMISSION_TIGHTENINGS ? "at least " : ""}${count} entries.\n`);
@@ -230,6 +235,13 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: { out(text
     journal.begin(consentOperation(request));
     if (completed && completed.contextDigest !== contextDigest) throw new Error("Operation ID already has different arguments");
     if (completed) {
+      let pairReason: ReturnType<typeof legacyPairRefusal>;
+      try {
+        const observed = await inventory(peer, transport.transport, { timeoutMs: config.limits.controlMs, maxBytes: config.limits.replyBytes,
+          legacyHome: home, ...(peer.coreUnit ? { coreUnit: peer.coreUnit } : {}) });
+        pairReason = legacyPairRefusal(observed.legacyPairs);
+      } catch { pairReason = "legacy-pair-unverified"; }
+      if (pairReason) { reportLegacyPairRefusal(pairReason, io.err); return refused(1, pairReason); }
       const repairs = (done!.value as Record<string, unknown>).privateModeRepairs;
       if (repairs !== undefined && !isAgentModeRepairs(repairs, home, agentDir)) throw new Error("invalid-journal-result");
       try { await setProvisionParticipation({ root: input.root, hubMachineId: config.machineId, peer, ready: null, journal, transport }); }
@@ -270,6 +282,7 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: { out(text
       reportDestinationEnable(peer.alias, io.err);
     }
     if (result.reason === "core-pin-check-unavailable") io.err("Cannot inspect the hub configuration or global store. Run spider roam doctor on the hub before retrying.\n");
+    if (result.reason === "legacy-pair-present" || result.reason === "legacy-pair-unverified") reportLegacyPairRefusal(result.reason, io.err);
     if (result.reason === "destination-permissions-unsafe" && result.repairCommand) {
       io.err(`Unsafe permissions on ${safe(peer.alias)}. On the box, run ${result.repairCommand}.\n`);
     }

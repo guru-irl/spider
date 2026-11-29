@@ -125,7 +125,7 @@ it.each(["missing feature", "private error"] as const)("reports %s safely throug
   vi.stubEnv("PI_CODING_AGENT_DIR", agent); vi.stubEnv("SPIDER_GLOBAL_ROOT", f.root);
   vi.spyOn(hubModule, "loadHerdrConfig").mockReturnValue({ core: { binary: "/fixture/hc" } } as never);
   const remote = {
-    transport: { async resolve(peer: unknown) { return peer; }, async bootstrapProbe() { return healthyInventory(); } },
+    transport: { async resolve(peer: unknown) { return peer; }, async bootstrapProbe() { return { ...healthyInventory(), legacyPairs: "legacy-upgrade-ready" }; } },
     async probeAgentDirectory() { return { status: "default", core: { local: "local-core", remote: "remote-core" } }; },
     async previewSettings() { return { fingerprint: "a".repeat(64), changedKeys: [] }; },
     async claimIdentity() { return { machineId: f.request.machineId, coreId: "remote-core" }; },
@@ -243,7 +243,8 @@ it("retains private-mode repair evidence in initial and completed CLI JSON", asy
     peers: [{ machineId: f.request.machineId, alias: f.request.target, node: "/home/fixture/node", pi: "/home/fixture/.local/bin/pi", cli: "/home/fixture/cli", core: "/home/fixture/hc", globalRoot: "/home/fixture/.pi/agent/spider" }], coreUnit: "fixture.service" }), { mode: 0o600 });
   vi.stubEnv("PI_CODING_AGENT_DIR", agent); vi.stubEnv("SPIDER_GLOBAL_ROOT", f.root);
   vi.spyOn(hubModule, "loadHerdrConfig").mockReturnValue({ core: { binary: "/fixture/hc" } } as never);
-  vi.spyOn(transportModule, "createProvisionTransport").mockReturnValue({ transport: { async resolve(peer: unknown) { return peer; } } } as never);
+  vi.spyOn(transportModule, "createProvisionTransport").mockReturnValue({ transport: { async resolve(peer: unknown) { return peer; },
+    async bootstrapProbe() { return { ...healthyInventory(), legacyPairs: "legacy-upgrade-ready" }; } } } as never);
   const privateModeRepairs = [{ path: "/home/fixture/.pi/agent/settings.json", uid: 1000, before: 0o664, after: 0o600 as const }];
   const install = vi.spyOn(provisionModule, "provision").mockImplementation(async (request, ports) => {
     await ports.confirm(request.peer.alias, request.confirmedProviders); await ports.persistPeer(request.peer);
@@ -271,7 +272,8 @@ it("prunes the completed source snapshot and safely replays without repacking", 
   vi.stubEnv("PI_CODING_AGENT_DIR", agent); vi.stubEnv("SPIDER_GLOBAL_ROOT", f.root);
   vi.spyOn(hubModule, "loadHerdrConfig").mockReturnValue({ core: { binary: "/fixture/hc" } } as never);
   const remoteFlag = vi.fn(), resolvePeer = vi.fn(async (peer: unknown) => peer);
-  const transport = vi.spyOn(transportModule, "createProvisionTransport").mockReturnValue({ transport: { resolve: resolvePeer }, executeProvision: remoteFlag } as never);
+  const transport = vi.spyOn(transportModule, "createProvisionTransport").mockReturnValue({ transport: { resolve: resolvePeer,
+    async bootstrapProbe() { return { ...healthyInventory(), legacyPairs: "legacy-upgrade-ready" }; } }, executeProvision: remoteFlag } as never);
   const install = vi.spyOn(provisionModule, "provision").mockImplementation(async (request, ports) => {
     await ports.confirm(request.peer.alias, request.confirmedProviders);
     await ports.persistPeer(request.peer);
@@ -307,6 +309,31 @@ it("prunes the completed source snapshot and safely replays without repacking", 
   expect(readFileSync(join(unrelated, "prune-done", "keep"), "utf8")).toBe("unrelated");
   expect(install).toHaveBeenCalledTimes(1);
 }, 5000);
+
+it("a completed provisioning replay refuses newly observed pair state", async () => {
+  const f = fixture(), agent = join(f.root, "agent"); mkdirSync(agent, { mode: 0o700 });
+  writeFileSync(join(f.root, "roam", "machine.json"), JSON.stringify({ machineId: HUB }), { mode: 0o600 });
+  writeFileSync(join(f.root, "roam", "config.json"), JSON.stringify({ enabled: true, role: "hub", machineId: HUB, hubMachineId: HUB,
+    peers: [{ machineId: f.request.machineId, alias: f.request.target, node: "/home/fixture/bin/node", pi: "/home/fixture/.local/bin/pi", cli: "/home/fixture/cli", core: "/home/fixture/hc", globalRoot: "/home/fixture/.pi/agent/spider" }], coreUnit: "fixture.service" }), { mode: 0o600 });
+  vi.stubEnv("PI_CODING_AGENT_DIR", agent); vi.stubEnv("SPIDER_GLOBAL_ROOT", f.root);
+  vi.spyOn(hubModule, "loadHerdrConfig").mockReturnValue({ core: { binary: "/fixture/hc" } } as never);
+  const inventory = { ...healthyInventory(), legacyPairs: "legacy-upgrade-blocked" };
+  vi.spyOn(transportModule, "createProvisionTransport").mockReturnValue({ transport: { async bootstrapProbe() { return inventory; } } } as never);
+  vi.spyOn(provisionModule, "provision").mockImplementation(async (request, ports) => {
+    await ports.confirm(request.peer.alias, request.confirmedProviders); await ports.persistPeer(request.peer);
+    const outcome = { code: 0 as const, reason: "installed", operationId: request.operation.id, home: null, epoch: null, repairCommand: null,
+      value: { hostingReady: true, permissionTightenings: 0 } };
+    ports.journal.begin({ ...request.operation, args: { fixture: true } }); ports.journal.record(request.operation.id, "done", outcome as never);
+    return outcome;
+  });
+  const args = ["roam", "provision", f.request.target, "--yes", "--use-destination-auth", "--operation-id", "pair-replay"];
+  let out = "", err = ""; const io = { out(text: string) { out += text; }, err(text: string) { err += text; } };
+  expect(await main([...args, "--release", f.release], io)).toBe(0);
+  out = ""; err = "";
+  expect(await main([...args, "--json"], io)).toBe(1);
+  expect(JSON.parse(out)).toMatchObject({ code: 1, reason: "legacy-pair-present" });
+  expect(err).toContain("docs/guide/roaming-upgrade.md#retire-old-pair-connections-before-choosing-the-release");
+});
 
 it.each(["core-pin-changed", "core-pin-in-use"])("explains how to replace a %s pin safely", async reason => {
   const f = fixture(), agent = join(f.root, "agent"); mkdirSync(agent, { mode: 0o700 });

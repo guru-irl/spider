@@ -27,7 +27,9 @@ function fixture(explicit = true) {
       ...(explicit ? { agentDir: "/home/fixture/install/agent" } : {}) }], coreUnit: "fixture.service" }), { mode: 0o600 });
   vi.stubEnv("PI_CODING_AGENT_DIR", agent); vi.stubEnv("SPIDER_GLOBAL_ROOT", f.root);
   vi.spyOn(hubModule, "loadHerdrConfig").mockReturnValue({ core: { binary: "/fixture/hc" } } as never);
-  vi.spyOn(transportModule, "createProvisionTransport").mockReturnValue({ transport: {}, probeHome: async () => "/home/fixture" } as never);
+  vi.spyOn(transportModule, "createProvisionTransport").mockReturnValue({ transport: { async bootstrapProbe() {
+    return { ...healthyInventory(), legacyPairs: "legacy-upgrade-ready" };
+  } }, probeHome: async () => "/home/fixture" } as never);
   const reads = vi.spyOn(selectedModule, "readPrivateBytes");
   let output = "", errors = "";
   const io = { out(text: string) { output += text; }, err(text: string) { errors += text; } };
@@ -96,7 +98,7 @@ for(const key of ['openSync','readFileSync']){const original=fs[key];fs[key]=fun
   const verified: Record<string, unknown>[] = [];
   vi.mocked(transportModule.createProvisionTransport).mockImplementation(({ enrolled }) => {
     const peer = enrolled[0];
-    const inventory = healthyInventory(); inventory.core.unit = "fixture.service"; inventory.pi = peer.pi;
+    const inventory = { ...healthyInventory(), legacyPairs: "legacy-upgrade-ready" as const }; inventory.core.unit = "fixture.service"; inventory.pi = peer.pi;
     return { transport: { resolve: async () => peer, bootstrapProbe: async () => structuredClone(inventory) },
       probeHome: async () => "/home/fixture", probeAgentDirectory: async () => ({ status: "default", core: { local: "local-core", remote: "remote-core" } }),
       previewSettings: async () => ({ fingerprint: "a".repeat(64), changedKeys: [] }),
@@ -132,7 +134,7 @@ it.each(["hc-serve-0a1b2c3d.service", undefined])("provisions with the peer unit
   writeFileSync(file, JSON.stringify(config), { mode: 0o600 });
   const probes: unknown[] = [], enrollments: unknown[] = [], serviceRequests: unknown[] = [];
   vi.mocked(transportModule.createProvisionTransport).mockImplementation(({ enrolled }) => {
-    const peer = enrolled[0], inventory = healthyInventory(); inventory.core.unit = unit; inventory.pi = peer.pi;
+    const peer = enrolled[0], inventory = { ...healthyInventory(), legacyPairs: "legacy-upgrade-ready" as const }; inventory.core.unit = unit; inventory.pi = peer.pi;
     return { transport: { resolve: async () => peer, bootstrapProbe: async (_peer: unknown, _kind: unknown, options: unknown) => {
       probes.push(options); return structuredClone(inventory);
     } }, probeHome: async () => "/home/fixture",

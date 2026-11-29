@@ -62,6 +62,36 @@ it("publishes a peer observation only after that peer's sync has committed", asy
   expect(observations[0].codes.every(code => code === 0)).toBe(true);
 }, 5000);
 
+it("flushes a newly committed home after an in-flight sync has already sent the previous epoch", async () => {
+  const f = fixture();
+  let release!: () => void, markSent!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const sent = new Promise<void>(resolve => { markSent = resolve; });
+  let first = true;
+  const sync = createSync({ config: f.config, globalDb: f.global.db, transport: f.transport, journal: f.journal, clock: f.clock, stores: f.stores,
+    onPeerSync() { if (first) { first = false; markSent(); return held; } } });
+  const local = f.global.db, remote = f.remotes.get(BOX)!.global.db;
+  const home = () => remote.prepare("SELECT machine_id, epoch, state FROM session_homes WHERE session_id='returning'").get();
+  local.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,updated_at,move_id,state,destination) VALUES ('returning',?,4,1,?,'moving',?)")
+    .run(BOX, "v0-11111111-1111-4111-8111-111111111111", HUB);
+  sync.start();
+  try {
+    const running = sync.sync(BOX);
+    await sent;
+    expect(home()).toEqual({ machine_id: BOX, epoch: 4, state: "moving" });
+    local.prepare("UPDATE session_homes SET machine_id=?, epoch=5, state='running', destination=NULL WHERE session_id='returning'").run(HUB);
+    sync.requestPeerSync(BOX);
+    release();
+    await running;
+    const active = f.timers.filter(timer => !timer.cancelled);
+    expect(active.map(timer => timer.ms)).toEqual([0]);
+    active[0].fn();
+    await sync.drain();
+    expect(home()).toEqual({ machine_id: HUB, epoch: 5, state: "running" });
+    expect(f.timers.at(-1)?.ms).toBe(f.config.syncMs);
+  } finally { release(); sync.stop(); await sync.drain(); }
+});
+
 it("caches observed peer cursors and last sync without inventing connectivity after failure", async () => {
   const f = fixture(); f.seed();
   const sync = service(f);

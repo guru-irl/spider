@@ -117,6 +117,7 @@ function waitForConfirmation<T>(attempt: () => Promise<V0Result<T>>, readiness: 
 export async function relocate(request: RelocateRequest, ports: RelocatePorts & Partial<PendingConfirmationPort & {
   stoppedStatus: (home: StoppedHome) => SessionStatus;
   stoppedPlacements: StoppedPlacementPorts;
+  queueSourceSync(machineId: string): void;
 }>, readiness?: Readiness): Promise<SettledRelocateOutcome> {
   let home: RelocateHome | null = null;
   let moveId: RelocateId | null = null;
@@ -211,6 +212,7 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
           moveId = home.moveId;
           const { placement, disposition } = recovery;
           step = "commit-home";
+          if (disposition === "relocated") ports.queueSourceSync?.(pending.plan.source.machineId);
           value(await ports.publishHome(home, home.machineId));
           value(await ports.activate(home, placement));
           step = "start-destination";
@@ -346,6 +348,9 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
         return stoppedReply(committed, "relocated");
       }
       await cas(moving, committed);
+      // The former source is already stopped. Refresh its replica without
+      // making the destination launch depend on another trip to the source.
+      ports.queueSourceSync?.(moving.machineId);
       value(await ports.publishHome(committed, committed.machineId));
       await complete(step);
       step = "start-destination";

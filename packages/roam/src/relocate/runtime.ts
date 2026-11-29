@@ -153,6 +153,7 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
     const adapters=createRelocateAdapters(options);
     const relocatePorts = {
       ...adapters.ports,
+      queueSourceSync: sync.requestPeerSync,
       async unlabelledLocalRunner(home: RunningHome) {
         if (home.machineId !== config.machineId) return null;
         const owner = await adapters.supervisor.owner(home.sessionId);

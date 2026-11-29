@@ -185,9 +185,11 @@ export async function v0HostingFixture(suite: Suite): Promise<V0HostingFixture> 
   // Transport uses the enrolled peer executable for bootstrap, stdin requests, and the detached installer.
   const env: Record<string, string> = { ...suite.env, ...box.env, HC_SESSION: box.namespace, HC_SOCKET: box.socket,
     PATH: [bin, dirname(pi), suite.env.PATH].join(':'), SPIDER_GLOBAL_ROOT: root,
-    PI_CODING_AGENT_DIR: agent, PI_CODING_AGENT_SESSION_DIR: join(agent, 'sessions'), SPIDER_ROAM_PI: pi };
+    PI_CODING_AGENT_DIR: agent, PI_CODING_AGENT_SESSION_DIR: join(agent, 'sessions'), SPIDER_ROAM_PI: pi,
+    SPIDER_TEST_ROAM_SYSTEMCTL: join(bin, 'systemctl') };
   await stageOfflineNode(node, env);
   // Observe only the fixture core. Any attempted service mutation is recorded and refused.
+  // A real box has a user systemd: old-pair queries get systemd 255's no-match answers.
   await writeFile(join(bin, 'systemctl'), `#!${process.execPath}
 import { appendFileSync } from 'node:fs';
 const args = process.argv.slice(2).join(' ');
@@ -195,6 +197,8 @@ if (args === '--user is-system-running') console.log('running');
 else if (args === '--user show-environment') console.log(${JSON.stringify(`PI_CODING_AGENT_DIR=${agent}`)});
 else if (args === '--user show --property=Transient,FragmentPath,MainPID herdr-core.service')
   console.log(${JSON.stringify(`Transient=no\nFragmentPath=${coreUnit}\nMainPID=${box.pid}`)});
+else if (args === '--user list-units --all --plain --no-legend --no-pager spider-pair-*.service') process.exitCode = 0;
+else if (args === '--user list-unit-files --plain --no-legend --no-pager spider-pair-*.service') process.exitCode = 1;
 else {
   appendFileSync(${JSON.stringify(systemctlLog)}, args + '\\n', { mode: 0o600 });
   process.exitCode = 1;

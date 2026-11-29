@@ -1241,10 +1241,13 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     const sessionId = decisions.active()?.sessionId;
     if (sessionId) queueDecisionNotice(sessionId);
   });
-  let decisionKey: unknown;
-  try { decisionKey = controlConfig("get", process.cwd(), "decisions.openKey"); }
-  catch { /* The slash command and default shortcut remain available. */ }
-  const decisionScreens = registerDecisionScreens(decisionApi, decisions.active, { shortcut: decisionKey, iconStyle });
+  let decisionKey: unknown, statusKey: unknown;
+  try {
+    const cwd = process.cwd();
+    decisionKey = controlConfig("get", cwd, "decisions.openKey");
+    statusKey = controlConfig("get", cwd, "decisions.statusKey");
+  } catch { /* The commands and default shortcuts remain available. */ }
+  const decisionScreens = registerDecisionScreens(decisionApi, decisions.active, { shortcut: decisionKey, statusShortcut: statusKey, iconStyle });
   const decisionDelivery = installDecisionDelivery(decisionApi, decisions.active);
   // Register after delivery reconciles saved answers. The invisible placeholder
   // uses Pi's raw UI, so it does not count as a visible overlay for Move or reload.

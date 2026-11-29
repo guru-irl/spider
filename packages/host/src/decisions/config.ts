@@ -1,7 +1,11 @@
 import type { KeyId } from "@earendil-works/pi-tui";
 
-export const DECISIONS_OPEN_KEY = "decisions.openKey";
 export const DEFAULT_DECISION_SHORTCUT = "alt+shift+d";
+export const DEFAULT_STATUS_SHORTCUT = "alt+shift+s";
+export const DECISION_SHORTCUT_DEFAULTS = {
+  "decisions.openKey": DEFAULT_DECISION_SHORTCUT,
+  "decisions.statusKey": DEFAULT_STATUS_SHORTCUT,
+};
 export const DECISION_SHORTCUT_FORMAT = "an alt+letter or alt+shift+letter shortcut, or off";
 
 export function decisionShortcut(value: unknown): KeyId | "off" | undefined {

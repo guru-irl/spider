@@ -3,7 +3,7 @@ import {
   type Component, type MarkdownTheme, type TuiMouseEvent, type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
 import { ReaderPane } from "../components/reader.js";
-import type { ThemeAdapter } from "../agents/types.js";
+import { renderDecisionFrame, type DecisionFramePorts, type FrameBody } from "./screen-frame.js";
 
 export type DecisionId = `D${number}`;
 export interface DecisionView {
@@ -30,7 +30,7 @@ export interface ScreenDraft {
   note: string;
   review?: boolean;
 }
-export interface DecisionScreenPorts {
+export interface DecisionScreenPorts extends DecisionFramePorts {
   readOpen(): readonly DecisionView[];
   markSeen(id: DecisionId, revision: number): void;
   submit(draft: AnswerDraft): void;
@@ -38,12 +38,7 @@ export interface DecisionScreenPorts {
   drafts: Map<DecisionId, ScreenDraft>;
   close(): void;
   requestRender(): void;
-  height(): number;
-  theme: ThemeAdapter;
-  projectPath: string;
-  sessionName: string;
   initialId?: DecisionId;
-  shortcutHint?: string;
   renderMarkdown(text: string, width: number): string[];
 }
 
@@ -373,23 +368,22 @@ export class DecisionScreen implements Component {
   }
 
   render(width: number): string[] {
-    const height = this.ports.height();
-    const { theme, projectPath, sessionName } = this.ports;
     this.listHits = [];
     this.viewport = undefined;
-    if (height <= 0 || width <= 0) return [];
-    const margin = width >= 16 ? 2 : 0;
-    const header = theme.bold(theme.fg("accent", "Decisions")) + theme.fg("muted", ` · ${this.rows.length} open`);
-    const rows = [fit(" ".repeat(margin) + header, width)];
-    if (height >= 6) rows.push("", fit(" ".repeat(margin) + theme.fg("muted", [projectPath, sessionName].filter(Boolean).join(" · ")), width), "");
-    const top = rows.length;
-    const footerHeight = height >= 8 ? 2 : height >= 3 ? 1 : 0;
-    const bodyHeight = Math.max(0, height - top - footerHeight);
+    const keys: [string, string][] = [["Tab", "decision"], ["↑↓", "option"]];
+    if (this.active?.multiSelect) keys.push(["Space", "toggle"]);
+    keys.push(["Enter", "answer"], [this.editor === "custom" ? "Alt+n" : "n", "note"], ["Esc", "close"]);
+    return renderDecisionFrame(width, this.ports, "Decisions", `${this.rows.length} open`, keys, rect => this.renderBody(width, rect));
+  }
+
+  private renderBody(width: number, { top, height: bodyHeight, margin }: FrameBody): string[] {
+    const { theme } = this.ports;
+    const rows: string[] = [];
     const rail = width >= 72 ? Math.max(28, Math.floor(width * 0.26)) : width >= 50 ? Math.floor(width / 3) : 0;
     if (!rail && bodyHeight >= 3 && this.active) rows.push(fit(theme.fg("accent", `▸ ${this.active.title}  ·  Tab decisions`), width));
     const x = rail + margin;
     const paneWidth = width - x;
-    this.viewport = { x, y: rows.length, width: paneWidth, height: bodyHeight - (rows.length - top) };
+    this.viewport = { x, y: top + rows.length, width: paneWidth, height: bodyHeight - rows.length };
     if (this.wide !== (width >= 110)) { this.wide = width >= 110; this.pane.invalidate(); }
     let content = this.pane.render(paneWidth, this.viewport.height);
     if (this.reveal) {
@@ -422,17 +416,6 @@ export class DecisionScreen implements Component {
     if (active && content.length && active.revision > Math.max(active.seenRevision, this.viewed.get(active.id) ?? 0)) {
       this.ports.markSeen(active.id, active.revision);
       this.viewed.set(active.id, active.revision);
-    }
-    if (footerHeight === 2) {
-      const hint = this.ports.shortcutHint;
-      const label = "Open from chat: ";
-      rows.push(hint && margin + label.length + hint.length <= width
-        ? " ".repeat(margin) + theme.fg("dim", label) + theme.fg("accent", hint)
-        : "");
-    }
-    if (footerHeight) {
-      const hints = [["Tab", "decision"], ["↑↓", "option"], ...(active?.multiSelect ? [["Space", "toggle"]] : []), ["Enter", "answer"], [this.editor === "custom" ? "Alt+n" : "n", "note"], ["Esc", "close"]];
-      rows.push(fit(" ".repeat(margin) + hints.map(([key, hint]) => theme.fg("accent", key!) + theme.fg("dim", ` ${hint}`)).join("   "), width));
     }
     return rows;
   }

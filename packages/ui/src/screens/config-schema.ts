@@ -91,6 +91,7 @@ export const CONFIG_SCHEMA: ConfigGroup[] = [
 	{ id: "decisions", label: "Decisions and status", fields: [
 		{ key: "decisions.statusNudgeMinutes", label: "Status reminder (active minutes)", type: "number", default: 20, exclusiveMin: 0, description: "Remind the agent to update its status after this much active work. Idle time does not count." },
 		{ key: "decisions.openKey", label: "Decisions shortcut", type: "string", default: "alt+shift+d", description: "Use alt+letter, alt+shift+letter, or off. Applies on reload; /decisions and the dock link still work.", restart: true },
+		{ key: "decisions.statusKey", label: "Status shortcut", type: "string", default: "alt+shift+s", description: "Use alt+letter, alt+shift+letter, or off. Applies on reload; /status and the dock link still work.", restart: true },
 	]},
 	{ id: "ui", label: "UI", fields: [
 		{ key: "ui.intro", label: "Startup animation", type: "enum", default: DEFAULT_INTRO_STYLE, enum: INTRO_STYLES, description: "Choose a spider spinning its web, the hanging Hinge, or a self-weaving web. Changes apply when the startup header is next shown.", restart: true },

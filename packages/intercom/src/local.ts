@@ -7,6 +7,7 @@ import { randomUUID } from "crypto";
 import { existsSync } from "node:fs";
 import { Type } from "typebox";
 import { Text } from "@earendil-works/pi-tui";
+import { coverTranscript } from "@spider/ui";
 import { IntercomClient, type SendResult } from "./broker/client.js";
 import { spawnBrokerIfNeeded } from "./broker/spawn.js";
 import { SessionListOverlay } from "./ui/session-list.js";
@@ -3502,7 +3503,7 @@ Usage:
     }
 
     const selectedSession = await ctx.ui.custom<SessionInfo | undefined>(
-      (_tui, theme, keybindings, done) => new SessionListOverlay(theme, keybindings, currentSession, sessions, done),
+      (tui, theme, keybindings, done) => coverTranscript(tui, new SessionListOverlay(theme, keybindings, currentSession, sessions, done)),
       { overlay: true, overlayOptions: { width: 88 } }
     ).catch(() => undefined);
 
@@ -3519,7 +3520,7 @@ Usage:
     const targetLabel = formatSessionLabel(selectedSession, duplicates);
 
     const result = await ctx.ui.custom<ComposeResult>(
-      (tui, theme, keybindings, done) => new ComposeOverlay(tui, theme, keybindings, selectedSession, targetLabel, overlayClient, done),
+      (tui, theme, keybindings, done) => coverTranscript(tui, new ComposeOverlay(tui, theme, keybindings, selectedSession, targetLabel, overlayClient, done)),
       { overlay: true, overlayOptions: { width: 72 } }
     ).catch(() => undefined);
 

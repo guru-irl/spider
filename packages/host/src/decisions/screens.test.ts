@@ -6,12 +6,12 @@ import {
   CustomEditor, InteractiveMode, SessionManager, getSelectListTheme, initTheme,
   type ExtensionAPI, type ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
-import { Container, Image, Text, TuiAltScreen, VStack, getCapabilities, getKeybindings, matchesKey, setCapabilities, stripTerminalSequences, visibleWidth, type Component, type KeyId } from "@earendil-works/pi-tui";
+import { Container, Text, TuiAltScreen, TuiMainScreen, VStack, getCapabilities, getKeybindings, matchesKey, setCapabilities, stripTerminalSequences, visibleWidth, type Component, type KeyId } from "@earendil-works/pi-tui";
 import { openProject, paths, resolveProject } from "@spider/db-core";
-import { AgentFooter, AgentStore, type DockLink, type RunRow, type ThemeAdapter } from "@spider/ui";
+import { AgentFooter, AgentStore, coverTranscript, type DockLink, type RunRow, type ThemeAdapter } from "@spider/ui";
 import { afterEach, expect, it, vi } from "vitest";
 import { accentFixtureTheme } from "../__tests__/fixtures/accent-theme";
-import { FakeTerminal } from "../__tests__/fixtures/agents-tui";
+import { FakeTerminal, transcriptTestImage } from "../__tests__/fixtures/agents-tui";
 import { createHostSessionFixture, hostUnitPorts } from "../__tests__/fixtures/pi-events";
 import { configValues, controlConfig } from "../control";
 import spiderExtension from "../extension";
@@ -83,9 +83,8 @@ async function mount(
   const transcript = new Container();
   transcript.addChild(new Text("Transcript", 0, 0));
   if (options.images !== undefined) {
-    const pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZsAAAAASUVORK5CYII=";
     transcript.addChild(new Text("\n\n\nA pasted image:", 0, 0));
-    transcript.addChild(new Image(pixel, "image/png", { fallbackColor: identity }, { maxWidthCells: 34, maxHeightCells: 7, imageId: 42 }));
+    transcript.addChild(transcriptTestImage());
   }
   tui.setLayoutRoot(new VStack([
     { component: transcript, basis: 0, grow: 1, shrink: 1, minSize: 1 },
@@ -133,7 +132,7 @@ async function mount(
   cleanups.push(stop);
   await emit("session_start", previous ? "reload" : "startup");
   return {
-    overlays, keys, commands, editor, fixture, tool, stop, notices, cwd, session, terminal, send: (data: string) => terminal.send(data),
+    overlays, keys, commands, editor, fixture, tool, stop, notices, cwd, session, terminal, tui, transcript, send: (data: string) => terminal.send(data),
     run: (args: Record<string, unknown>) => tool.execute("decision-fixture", args, undefined, undefined, ctx),
     rawScreen(width = 80) { if (terminal.columns !== width) terminal.resize(width, terminal.rows); tui.renderNow(); return tui.getScreenLines(); },
     screen() { tui.renderNow(); return tui.getScreenLines().map(stripTerminalSequences); },
@@ -146,6 +145,7 @@ it.each([["status", "Status"], ["decisions", "Decisions"]] as const)(
   "hides a transcript image while /%s covers it and restores it on close", async (command, title) => {
     const app = await mount({ images: "kitty" });
     const { terminal } = app;
+    if (command === "status") expect((await app.run(setStatus)).isError).toBe(false);
     app.rawScreen();
     const originalPlacement = terminal.kittyPlacements.get(42);
     expect(originalPlacement).toMatchObject({ col: 0, rows: 7 });
@@ -164,6 +164,55 @@ it.each([["status", "Status"], ["decisions", "Decisions"]] as const)(
     expect(terminal.screen().join("\n")).toContain("A pasted image:");
   },
 );
+
+it("keeps new images hidden until the last visible cover is gone", async () => {
+  const app = await mount({ images: "kitty" });
+  const panel = () => coverTranscript(app.tui, { render: () => ["A covering view"], invalidate() {} });
+  const first = app.tui.showOverlay(panel());
+  const second = app.tui.showOverlay(panel());
+  app.rawScreen();
+  expect(app.terminal.kittyPlacements.size).toBe(0);
+
+  first.setHidden(true);
+  app.transcript.addChild(transcriptTestImage(43, 2));
+  app.rawScreen();
+  expect(app.terminal.kittyPlacements.size).toBe(0);
+
+  second.hide();
+  app.rawScreen();
+  expect([...app.terminal.kittyPlacements.keys()]).toEqual([42, 43]);
+  first.setHidden(false);
+  app.rawScreen();
+  expect(app.terminal.kittyPlacements.size).toBe(0);
+  first.hide();
+  app.rawScreen();
+  expect([...app.terminal.kittyPlacements.keys()]).toEqual([42, 43]);
+});
+
+it("hides images that extend down into the regular viewport from scrollback", () => {
+  const caps = getCapabilities();
+  setCapabilities({ ...caps, images: "kitty" });
+  cleanups.push(() => setCapabilities(caps));
+  const terminal = new FakeTerminal(80, 10);
+  const tui = new TuiMainScreen(terminal);
+  tui.addChild(transcriptTestImage(41, 2));
+  tui.addChild(transcriptTestImage(42));
+  tui.addChild(new Text("1\n2\n3\n4\n5", 0, 0));
+  tui.start();
+  cleanups.push(() => tui.stop({ preserveScreen: true }));
+  tui.renderNow();
+  const original = { ...terminal.kittyPlacements.get(42) };
+  expect(original).toMatchObject({ row: -2, rows: 7 });
+  expect(terminal.kittyPlacements.has(41)).toBe(false);
+
+  const handle = tui.showOverlay(coverTranscript(tui, { render: () => ["A covering view"], invalidate() {} }));
+  tui.renderNow();
+  expect(terminal.kittyPlacements.size).toBe(0);
+  expect(terminal.screen().join("\n")).toContain("A covering view");
+  handle.hide();
+  tui.renderNow();
+  expect(terminal.kittyPlacements.get(42)).toEqual(original);
+});
 
 it("opens and closes covering views without sending image commands to a text-only terminal", async () => {
   const app = await mount({ images: null });

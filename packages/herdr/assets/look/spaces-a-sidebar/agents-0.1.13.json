@@ -146,7 +146,7 @@
   {
     "id": "a-agents-unreachable-icon",
     "anchor": "    const deferred = { queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", unreachable: \"Unreachable\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];",
-    "replacement": "    if (a.status === \"unreachable\") return svg(`mods/${spiderProps().modId ?? \"spider-agents\"}/unreachable.svg`).size(12).mx(1).flex_none().text_color(t.dim).tooltip(\"Unreachable\").accessibility_label(\"Unreachable\");\n    const deferred = { queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];",
+    "replacement": "    if (a.status === \"unreachable\") return div().size(12).mx(1).flex_none().font_family(\"CaskaydiaCove Nerd Font\").text_size(12).line_height(1).text_color(t.dim).tooltip(\"Unreachable\").accessibility_label(\"Unreachable\").child(\"\\uE3E3\");\n    const deferred = { queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];",
     "file": "main.js"
   },
   {

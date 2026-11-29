@@ -8,7 +8,7 @@ export interface DisabledCapability { disabled: true; reason: string }
 function merge(native: ProgramStatus, counts: PendingCounts): ProgramStatus {
   if ((native.state !== 'idle' && native.state !== 'done') || !(counts.running + counts.queued + counts.paused)) return native;
   const message = [counts.running ? `${counts.running} subagent${counts.running === 1 ? '' : 's'} running` : '', counts.queued ? `${counts.queued} queued` : '', counts.paused ? `${counts.paused} paused` : ''].filter(Boolean).join(', ');
-  return { ...native, state: 'working', message };
+  return { ...native, message };
 }
 function validCache(value: unknown): value is ProgramStatus | undefined {
   if (value === undefined) return true;

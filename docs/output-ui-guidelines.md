@@ -2,17 +2,7 @@
 
 ## Input, transcript, and replies
 
-Draw the editor and sent messages on the theme's `userMessageBg`. In
-`dracula-plus-glass` it is `#101012`, darker than the surrounding Herdr glass.
-Use `▄` and `▀` for the half-row edges, with no background behind the
-unfilled half. Draw the bar in the left half of column zero for the full band
-height: `▖` on the top edge, `▌` on text rows, and `▘` on the bottom edge.
-The rest of column zero uses the default background, leaving a half-cell gap
-before the strip starts in column one. The bar uses the current `accent` or
-`bashMode`, regardless of thinking level. Spider blue (`#82aaff`) is the default
-accent in `dracula-plus-glass`. The remaining edge cells use the strip
-color. Scrolled edges show a dim hidden-line count beside the half-cell bar.
-Keep Pi's cursor, completion menu, and keys.
+Draw the editor and sent messages on the theme's `userMessageBg`. In `dracula-plus-glass` it is `#101012`, darker than the surrounding Herdr glass. Use `▄` and `▀` for the half-row edges, with no background behind the unfilled half. Draw the bar in the left half of column zero for the full band height: `▖` on the top edge, `▌` on text rows, and `▘` on the bottom edge. The rest of column zero uses the default background, leaving a half-cell gap before the strip starts in column one. The bar uses the current `accent` or `bashMode`, regardless of thinking level. Spider blue (`#82aaff`) is the default accent in `dracula-plus-glass`. The remaining edge cells use the strip color. Scrolled edges show a dim hidden-line count beside the half-cell bar. Keep Pi's cursor and completion keys. Show the completion menu above the band so the band stays in place when the dock fits. If the dock does not fit in the terminal, Pi clips around the cursor and can move the input row or hide the band's bottom edge.
 
 Sent messages use the same accent bar as the editor, without an outline or
 timestamp. A one-line message takes one text row with a half-row edge above and

@@ -41,6 +41,7 @@ const ICONS = {
   todoFailed: { text: "×", nerd: "\u{F015A} " },
   todoPending: { text: "○", nerd: "\u{F0766} " },
   task: { text: "→", nerd: "\u{F060D} " },
+  runTask: { text: "↳", nerd: "↳" },
   result: { text: "↑", nerd: "\u{F005C} " },
   message: { text: "→", nerd: "\u{F01F0} " },
   reply: { text: "←", nerd: "\u{F0F20} " },

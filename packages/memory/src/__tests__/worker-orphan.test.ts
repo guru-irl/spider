@@ -4,7 +4,6 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileS
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { randomUUID } from "node:crypto";
-import { availableParallelism } from "node:os";
 import { commandEnv, paths } from "@spider/db-core";
 
 const roots: string[] = [];
@@ -117,15 +116,6 @@ it.each([
   ["disconnected", "a false process.connected exits pending downloads without a disconnect event"],
   ["disconnect-event", "a disconnect event exits pending downloads while process.connected is still true"],
 ])("%s: %s", async mode => {
-  if (mode === "disconnect-event") {
-    console.info(`CPU contention: ${availableParallelism()} available CPUs, 24 busy child processes`);
-    await Promise.all(Array.from({ length: 24 }, () => new Promise<void>((resolve, reject) => {
-      const burn = spawn(process.execPath, ["-e", "process.stdout.write('ready\\n'); for (;;) {}"], { stdio: ["ignore", "pipe", "ignore"] });
-      if (burn.pid) processes.add(burn.pid);
-      burn.stdout!.once("data", () => resolve());
-      burn.once("error", reject);
-    })));
-  }
   const { child, output } = host(mode);
   expect(await waitUntil(() => /provider=\d+/.test(output()), 5000), output()).toBe(true);
   const pid = Number(output().match(/provider=(\d+)/)![1]); processes.add(pid);

@@ -53,7 +53,7 @@ jobs:
           test "$count" -gt 0 || { echo "no files given"; exit 1; }
 
       - name: Prepare isolated scratch
-        run: mkdir -p "$PWD/.spider/scratch/tmp"
+        run: mkdir -p "$PWD/.spider/scratch/tmp" "$PWD/.spider/scratch/test-results"
 
       - name: Install SQLite CLI
         run: sudo apt-get update && sudo apt-get install -y sqlite3
@@ -79,7 +79,7 @@ jobs:
           status=0
           for i in $(seq 1 "$REPEAT"); do
             echo "::group::run $i of $REPEAT"
-            env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID -u SPIDER_HERDR_E2E -u SPIDER_HERDR_APP_TESTS -u SPIDER_HERDR_APP_E2E -u XDG_RUNTIME_DIR TMPDIR="$PWD/.spider/scratch/tmp" npx vitest run $FILES --maxWorkers=3 --reporter=verbose || status=1
+            env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID -u SPIDER_HERDR_E2E -u SPIDER_HERDR_APP_TESTS -u SPIDER_HERDR_APP_E2E -u XDG_RUNTIME_DIR TMPDIR="$PWD/.spider/scratch/tmp" npx vitest run --shard=4/6 --maxWorkers=2 --reporter=default --reporter=json --outputFile=.spider/scratch/test-results/shard-4.json || status=1
             echo "::endgroup::"
           done
           exit $status

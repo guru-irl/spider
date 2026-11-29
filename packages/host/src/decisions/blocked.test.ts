@@ -36,9 +36,9 @@ function fixture(options: { mode?: string; piVersion?: string; supported?: boole
   const custom: ExtensionUIContext["custom"] = (factory, opts) => new Promise(resolve => {
     const source = Symbol();
     let closed = false;
-    function done(value: Parameters<Parameters<typeof factory>[0]>[0]) {
+    const done: Parameters<typeof factory>[3] = value => {
       closed = true; sources.delete(source); resolve(value);
-    }
+    };
     void Promise.resolve(factory({} as never, {} as never, {} as never, done)).then(component => {
       if (closed) return;
       expect(opts?.overlay).toBe(true);

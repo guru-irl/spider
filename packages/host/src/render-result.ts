@@ -4,8 +4,9 @@
 // renderResult renders only the BODY. `options.expanded` reflects the in-chat Ctrl+O toggle;
 // `context.args` are the call params; `result.details` is the structured payload.
 import { mixColors, parseColor, truncateToWidth, visibleWidth, stripTerminalSequences, wrapTextWithAnsi, type Component as PiComponent } from "@earendil-works/pi-tui";
+import type { Theme, ThemeToken } from "@earendil-works/pi-coding-agent";
 import { icon, reopenBackground, type Component, type IconStyle } from "@spider/ui";
-import { isAgentModelRole, cachedLines, shortModel, renderRoleAccent, formatRunUsage, renderErrorResult, renderExecCall, renderExecResult, renderIndexResult, renderMessageResult, renderKillResult, renderTodoChecklist, renderStats, renderInsights, renderModels, renderConfig, renderBindResult, renderMigrateResult, renderEscalation, statusIcon, fitResultLines, cardDetailIndent, flushLeft, type ExecDetails, type ExecKind, type IndexDetails, type MessageDetails, type KillDetails, type TodoChecklistDetails, type BindDetails, type MigrateDetails, type StatsSummary, type InsightGraphView, type EscalationDetails, type ThemeAdapter, type RunUsageCosts, type RunCostFormatter } from "@spider/ui";
+import { isAgentModelRole, cachedLines, shortModel, renderRoleAccent, formatRunUsage, renderErrorResult, renderExecCall, renderExecResult, renderIndexResult, renderMessageResult, renderKillResult, renderTodoChecklist, renderStats, renderInsights, renderModels, renderConfig, renderBindResult, renderMigrateResult, renderEscalation, statusIcon, fitResultLines, cardDetailIndent, flushLeft, type ExecDetails, type ExecKind, type IndexDetails, type MessageDetails, type KillDetails, type TodoChecklistDetails, type BindDetails, type MigrateDetails, type StatsSummary, type InsightGraphView, type EscalationDetails, type ThemeAdapter, type PillVariant, type RunUsageCosts, type RunCostFormatter } from "@spider/ui";
 import {
   renderRememberResult,
   renderRecallResult,
@@ -25,6 +26,20 @@ import { restoreExecDetails } from "./exec-session-storage";
 import { piTheme } from "./agents/theme-adapter";
 
 interface T { fg(tok: string, s: string): string; bold(s: string): string; italic(s: string): string; bg(tok: string, s: string): string; strong(s: string, color?: string): string; iconStyle?: IconStyle; modelName?: (model: string) => string | undefined; roleTint?: ThemeAdapter["roleTint"]; pill?: ThemeAdapter["pill"]; }
+
+/** A square highlight, padded by one terminal cell on each side. */
+export function renderHighlightPill(theme: Partial<Pick<Theme, "colors" | "style">> | undefined, color: string, text: string, variant: PillVariant = "tint", background = "toolSuccessBg"): string {
+  const label = ` ${text} `;
+  if (!theme?.colors || typeof theme.style !== "function") return label;
+  try {
+    const neutral = color === "muted" || color === "gray" || color === "grey";
+    const fg = color.startsWith("#") ? parseColor(color) : theme.colors[(neutral ? "muted" : color) as ThemeToken];
+    const bg = variant === "tint" ? mixColors(theme.colors[background as ThemeToken], fg, 0.22, "srgb")
+      : neutral ? mixColors(theme.colors[background as ThemeToken], fg, 0.35, "srgb") : fg;
+    return theme.style(label, { fg: variant === "tint" ? fg : neutral ? theme.colors.text : parseColor("#101012"), bg, bold: true });
+  } catch { return label; }
+}
+
 function mkTheme(theme: any, iconStyle?: IconStyle, background = "toolSuccessBg"): T {
   // Theme.fg/bg THROW on a token the active theme lacks; swallow it so one unknown token never
   // aborts a whole render (pi's CustomMessageComponent would silently fall back to raw content).
@@ -42,15 +57,7 @@ function mkTheme(theme: any, iconStyle?: IconStyle, background = "toolSuccessBg"
         return color ? guard(theme?.fg?.bind(theme), color, bold) : bold;
       } catch { return s; }
     },
-    pill: (color, text) => {
-      if (!theme?.colors || typeof theme.style !== "function") return iconStyle === "nerd" ? `${text}` : ` ${text} `;
-      try {
-        const fg = color.startsWith("#") ? parseColor(color) : theme.colors[color];
-        const tint = mixColors(theme.colors[background], fg, 0.22, "srgb");
-        const body = theme.style(iconStyle === "nerd" ? text : ` ${text} `, { fg, bg: tint, bold: true });
-        return iconStyle === "nerd" ? theme.style("", { fg: tint }) + body + theme.style("", { fg: tint }) : body;
-      } catch { return iconStyle === "nerd" ? `${text}` : ` ${text} `; }
-    },
+    pill: (color, text, variant) => renderHighlightPill(theme, color, text, variant, background),
     roleTint: roleTint ? (hex, s, strength) => { try { return roleTint(hex, s, strength); } catch { return guard(theme?.fg?.bind(theme), "accent", s); } } : undefined,
     fg: (tok, s) => guard(theme?.fg?.bind(theme), tok, s),
     bold: (s) => { try { return typeof theme?.bold === "function" ? theme.bold(s) : s; } catch { return s; } },

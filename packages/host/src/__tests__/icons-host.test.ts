@@ -73,7 +73,7 @@ describe("host icon rendering", () => {
     const render = (iconStyle: "text" | "nerd") => renderSpiderResult(result, {}, theme, { args: { action: "search" }, iconStyle }).render(100);
     const text = render("text"), nerd = render("nerd");
     expect(text.join("\n")).toContain(" message  hello");
-    expect(nerd.join("\n")).toContain("message hello");
+    expect(nerd.join("\n")).toContain(" message  hello");
     for (const rows of [text, nerd]) {
       const title = rows.find(row => row.includes("hello"))!;
       const snippet = rows.find(row => row.includes("Some snippet"))!;

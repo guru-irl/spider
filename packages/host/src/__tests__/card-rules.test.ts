@@ -28,8 +28,8 @@ function bodyViolations(body: string[], fixture: Pick<Fixture, "name" | "verb" |
     const memoryRow = memoryIndent > 0 && (/^ {2}(?:preference|convention|tool-quirk|failure|correction|insight)(?:\s|…)/u.test(line)
       || new RegExp(`^ {${memoryIndent}}\\S`, "u").test(line));
     const searchHead = fixture.verb === "search" ? body.slice(0, i).findLast(row => /^ \d+\. /u.test(row)) : undefined;
-    const searchPrefix = searchHead?.match(/^ \d+\. (?:[^]+| [^ ]+)/u)?.[0];
-    const searchIndent = searchPrefix === undefined ? 0 : visibleWidth(searchPrefix) + (searchPrefix.includes("") ? 1 : 2);
+    const searchPrefix = searchHead?.match(/^ \d+\.  [^ ]+/u)?.[0];
+    const searchIndent = searchPrefix === undefined ? 0 : visibleWidth(searchPrefix) + 2;
     const searchRow = searchIndent > 0 && new RegExp(`^ {${searchIndent}}\\S`, "u").test(line);
     if (!columns.test(line) && !runRow && !memoryRow && !searchRow) failures.push(["columns", line]);
     if (fixture.verb === "run" && !runRow) failures.push(["run indent", line]);

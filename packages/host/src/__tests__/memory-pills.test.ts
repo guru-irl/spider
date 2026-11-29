@@ -21,10 +21,10 @@ describe("memory category cards", () => {
     const rows = render({ action: "recall" }, categories.map((c, i) => record(c, `content${i}`, i === 2 ? "https://example.org" : null)));
     expect(rows).toHaveLength(8);
     for (let i = 0; i < categories.length; i++) {
-      expect(plain(rows[i])).toContain(`${categories[i]}`);
+      expect(plain(rows[i])).toContain(` ${categories[i]} `);
       expect(rows[i]).toContain(`\x1b[38;2;${colors[i]}m`);
       expect(rows[i]).toMatch(/\x1b\[48;2;\d+;\d+;\d+m/);
-      expect(rows[i]).toContain(`\x1b[1m${categories[i]}\x1b[22m`);
+      expect(rows[i]).toContain(`\x1b[1m ${categories[i]} \x1b[22m`);
       expect(visibleWidth(plain(rows[i]).split(`content${i}`)[0])).toBe(14);
     }
     expect(rows[0]).toContain("\x1b[48;2;56;45;66m");
@@ -107,7 +107,7 @@ describe("memory category cards", () => {
   it("uses the same pills in pending control cards and restores the shell background", () => {
     const rows = render({ action: "control", command: "memory", sub: "pending" }, [record("tool-quirk", "Pending fact")]);
     const row = rows.find(row => plain(row).includes("Pending fact"))!;
-    expect(plain(row)).toContain("tool-quirk");
+    expect(plain(row)).toContain(" tool-quirk ");
     expect(row).toContain("\x1b[38;2;255;184;108m");
     const bg = "\x1b[48;2;16;16;18m";
     const boxed = stripRow(row, bg, 90);

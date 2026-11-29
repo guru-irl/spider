@@ -18,22 +18,22 @@ const accent = "\x1b[38;2;130;170;255m";
 describe("search result pills", () => {
   it("uses a category pill for memory and neutral kind pills for other results", () => {
     const out = render();
-    const memory = out.find(row => plain(row).includes("preference")) ?? "";
-    const content = out.find(row => plain(row).includes("content")) ?? "";
-    expect(plain(memory)).toContain("preference");
+    const memory = out.find(row => plain(row).includes(" preference ")) ?? "";
+    const content = out.find(row => plain(row).includes(" content ")) ?? "";
+    expect(plain(memory)).toContain(" preference ");
     expect(memory).toContain("\x1b[38;2;199;146;234m");
     expect(memory).toContain("\x1b[48;2;56;45;66m");
     expect(content).toContain("\x1b[38;2;166;166;167m");
     expect(content).toContain("\x1b[48;2;49;49;51m");
-    expect(out.map(plain).join("\n")).toContain("session");
-    expect(out.map(plain).join("\n")).toContain("todo");
+    expect(out.map(plain).join("\n")).toContain(" session ");
+    expect(out.map(plain).join("\n")).toContain(" todo ");
     expect(out[0]).toContain("\x1b[38;2;155;155;156m");
     expect(content).toContain("\x1b[38;2;155;155;156m");
   });
 
   it("derives a memory title from its first sentence and keeps the remaining text as a snippet", () => {
     const out = render();
-    const header = out.findIndex(row => plain(row).includes("preference"));
+    const header = out.findIndex(row => plain(row).includes(" preference "));
     expect(header).toBeGreaterThanOrEqual(0);
     expect(plain(out[header])).toContain("Render cache safely.");
     expect(plain(out[header])).not.toContain("Memory");
@@ -69,7 +69,7 @@ describe("search result pills", () => {
 
   it("does not highlight a fragment cut from a longer memory word", () => {
     const out = render([{ kind: "memory", title: "preference", snippet: "prefix prerender ends. Rest of the memory." }], "render", true, "nerd", 28);
-    expect(out.map(plain).join("\n")).toContain("preference");
+    expect(out.map(plain).join("\n")).toContain(" preference ");
     expect(out.join("\n")).not.toContain(`${accent}\x1b[1mrender\x1b[22m`);
     expect(out.map(plain).join(" ")).toContain("prerender");
   });
@@ -86,7 +86,7 @@ describe("search result pills", () => {
     const snippet = "First render cache segment followed by several additional terms and the final sentinel.";
     const hit = [{ kind: "content", title: "Guide", snippet }];
     const collapsed = render(hit, "render cache", false, "nerd", 36);
-    expect(plain(collapsed[1])).toContain("content");
+    expect(plain(collapsed[1])).toContain(" content ");
     expect(plain(collapsed[2])).toMatch(/…$/u);
     expect(collapsed.map(plain).join(" ")).not.toContain("sentinel");
     const expanded = render(hit, "render cache", true, "nerd", 36);
@@ -96,7 +96,7 @@ describe("search result pills", () => {
 
   it("keeps part of a memory title visible when its source is long", () => {
     const out = render([{ kind: "memory", title: "preference", source: "long-source", snippet: "Render cache clearly. The rest." }], "render", false, "nerd", 30);
-    expect(plain(out[1])).toContain("preference");
+    expect(plain(out[1])).toContain(" preference ");
     expect(plain(out[1])).toContain("Render");
     expect(out.every(row => visibleWidth(row) <= 30)).toBe(true);
   });

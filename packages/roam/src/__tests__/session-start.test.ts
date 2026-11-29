@@ -392,14 +392,15 @@ it("starts on the Mac at the next epoch and only explicit Start restarts that ep
   expect(f.localImportReceipts()).toEqual([]);
 });
 
-it("a pending Mac Start records late admission without another launch or request", async () => {
-  const f = await fixture({ at: mac, adopted: true });
+it.each(["Mac", "box"] as const)("a pending %s Start caches late admission without another launch, request, or sync", async machine => {
+  const f = await fixture(machine === "Mac" ? { at: mac, adopted: true } : {});
   expect(await f.runtime.startSession(f.request)).toMatchObject({ status: "starting", outcome: "pending" });
   expect(f.launches).toHaveLength(1);
+  const before = f.calls.length;
   f.admit(); f.advance(1_000);
   await vi.waitFor(async () => expect(await f.runtime.sessionStatus(id)).toMatchObject({ status: "running", observedAt: f.clock.now() }));
   expect(f.launches).toHaveLength(1);
-  expect(f.calls).toEqual([]);
+  expect(f.calls.slice(before).map(request => request.kind)).toEqual(machine === "Mac" ? [] : ["locate", "confirm"]);
 });
 
 it.each(["file", "lease", "home", "terminal"] as const)("checks the exact %s again before the native spawn", async changes => {

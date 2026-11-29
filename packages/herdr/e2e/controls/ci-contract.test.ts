@@ -266,7 +266,41 @@ for (const line of lines) {
 });
 
 describe('PR relay story gate', () => {
-  it('covers the R19 import closure', () => {
+  // preparePi (harness/pi.ts) writes [packed.root, providerPath, observerPath] into every R19 pi's
+  // settings packages and generates a pi launcher that runs pi-launch.mjs, so the provider, the observer
+  // and the launcher are runtime starts even where roam-relays.test.ts imports them only for types.
+  //
+  // Scope decision: the walk does not follow packed.root. That root loads the whole packaged spider
+  // extension (host, ui, memory, context) into R19's pi sessions, so following it would put nearly every
+  // PR in scope. General extension breakage is caught by every PR's unit tests and by main's default
+  // stories. The gate covers only the roam build inputs that shape the packaged entries R19 runs, plus
+  // the story runner and the gate itself (nonImportInputs below).
+  const starts = [
+    'packages/herdr/e2e/scenarios/roam-relays.test.ts',
+    'packages/herdr/e2e/fixtures/scripted-provider.ts',
+    'packages/herdr/e2e/fixtures/pi-observer.ts',
+    'packages/herdr/e2e/fixtures/pi-launch.mjs',
+  ];
+  // Inputs R19 depends on without importing them. Every other gate pattern must match a file in the
+  // runtime import closure, so a pattern can't outlive the code it covered.
+  const nonImportInputs = [
+    'packages/host/src/roam/**',
+    'scripts/roam-entries.json',
+    'scripts/build-roam.mjs',
+    'scripts/check-package-files.cjs',
+    'scripts/check-roam-bundle.mjs',
+    'scripts/herdr-e2e.mjs',
+    'packages/herdr/e2e/scenarios/runner-contract.test.ts',
+    'packages/herdr/e2e/controls/ci-contract.test.ts',
+    'packages/herdr/e2e/controls/ci-matrix.mjs',
+    'scripts/roam-story-gate.mjs',
+    'packages/herdr/e2e/controls/roam-story-gate.json',
+    '.github/workflows/herdr-stories.yml',
+  ];
+  const gatePatterns = (): string[] => JSON.parse(readFileSync(join(process.cwd(), 'packages/herdr/e2e/controls/roam-story-gate.json'), 'utf8')) as string[];
+
+  /** Files R19 runs: static imports, re-exports and literal dynamic imports, minus erased type-only edges. */
+  function runtimeClosure(): string[] {
     const root = process.cwd();
     const configPath = join(root, 'packages/herdr/e2e/tsconfig.json');
     const config = ts.readConfigFile(configPath, ts.sys.readFile);
@@ -275,12 +309,7 @@ describe('PR relay story gate', () => {
     if (parsed.errors.length) throw new Error(ts.formatDiagnostics(parsed.errors, {
       getCurrentDirectory: () => root, getCanonicalFileName: file => file, getNewLine: () => '\n',
     }));
-    const pending = [
-      'packages/herdr/e2e/scenarios/roam-relays.test.ts',
-      // preparePi loads the observer through settings.json and invokes the launcher from its generated pi script.
-      'packages/herdr/e2e/fixtures/pi-observer.ts',
-      'packages/herdr/e2e/fixtures/pi-launch.mjs',
-    ].map(file => resolve(root, file));
+    const pending = starts.map(file => resolve(root, file));
     const reached = new Set<string>();
     while (pending.length) {
       const file = pending.pop()!;
@@ -290,34 +319,44 @@ describe('PR relay story gate', () => {
       const sourceFile = ts.createSourceFile(file, readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true);
       const visit = (node: ts.Node): void => {
         let specifier: string | undefined;
-        let typeOnly = false;
         if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
-          specifier = node.moduleSpecifier.text;
-          typeOnly = ts.isImportDeclaration(node) ? Boolean(node.importClause?.isTypeOnly) : node.isTypeOnly;
+          // `import type` and `export type` are erased. Imports with type-only elements
+          // (`{ type A, B }` or `{ type A }`) count as runtime: the safe over-approximation.
+          const typeOnly = ts.isImportDeclaration(node) ? Boolean(node.importClause?.isTypeOnly) : node.isTypeOnly;
+          if (!typeOnly) specifier = node.moduleSpecifier.text;
         } else if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword && node.arguments.length > 0 && ts.isStringLiteral(node.arguments[0]!)) {
           specifier = node.arguments[0]!.text;
-        } else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument) && ts.isStringLiteral(node.argument.literal)) {
-          specifier = node.argument.literal.text;
-          typeOnly = true;
         }
+        // `import("x").T` type nodes are erased too, so ImportTypeNode adds no edge.
         if (specifier?.startsWith('.') || specifier?.startsWith('@spider/')) {
           const direct = specifier.startsWith('.') ? resolve(file, '..', specifier) : undefined;
           const resolved = direct && ts.sys.fileExists(direct) ? direct : ts.resolveModuleName(specifier, file, parsed.options, ts.sys).resolvedModule?.resolvedFileName;
           if (!resolved) throw new Error(`Cannot resolve ${specifier} imported by ${relative(root, file)}`);
           // TypeScript prefers declarations, while Vitest loads the adjacent JavaScript source.
           const runtime = resolved.replace(/\.d\.(ts|mts|cts)$/, (_, ext: string) => `.${ext === 'ts' ? 'js' : ext === 'mts' ? 'mjs' : 'cjs'}`);
-          if (runtime !== resolved && !ts.sys.fileExists(runtime) && !typeOnly) {
+          if (runtime !== resolved && !ts.sys.fileExists(runtime)) {
             throw new Error(`Cannot resolve runtime source for ${specifier} imported by ${relative(root, file)}`);
           }
-          pending.push(resolve(ts.sys.fileExists(runtime) ? runtime : resolved));
+          pending.push(resolve(runtime));
         }
         ts.forEachChild(node, visit);
       };
       visit(sourceFile);
     }
-    const patterns = JSON.parse(readFileSync(join(root, 'packages/herdr/e2e/controls/roam-story-gate.json'), 'utf8')) as string[];
-    const uncovered = [...reached].map(file => relative(root, file)).filter(file => !patterns.some(pattern => matchesGlob(file, pattern))).sort();
-    expect(uncovered, `R19 files missing from the gate (${reached.size} reached)`).toEqual([]);
+    return [...reached].map(file => relative(root, file)).sort();
+  }
+
+  it('covers the R19 runtime import closure', () => {
+    const reached = runtimeClosure(), patterns = gatePatterns();
+    const uncovered = reached.filter(file => !patterns.some(pattern => matchesGlob(file, pattern)));
+    expect(uncovered, `R19 files missing from the gate (${reached.length} reached)`).toEqual([]);
+  });
+
+  it('lists only closure patterns and declared non-import inputs', () => {
+    const reached = runtimeClosure(), patterns = gatePatterns();
+    expect(nonImportInputs.filter(pattern => !patterns.includes(pattern)), 'declared inputs missing from the gate').toEqual([]);
+    const stale = patterns.filter(pattern => !nonImportInputs.includes(pattern) && !reached.some(file => matchesGlob(file, pattern)));
+    expect(stale, 'gate patterns that match no R19 runtime file').toEqual([]);
   });
 
   const cases: [string, ...string[]][] = [
@@ -331,13 +370,11 @@ describe('PR relay story gate', () => {
     ['packages/herdr/src/feed/cleanup.ts', 'packages/herdr/src/feed/cleanup.ts'],
     ['packages/herdr/src/feed/publisher.ts', 'packages/herdr/src/feed/publisher.ts'],
     ['packages/herdr/src/feed/writer.ts', 'packages/herdr/src/feed/writer.ts'],
-    ['packages/herdr/src/index.ts', 'packages/herdr/src/index.ts'],
     ['packages/herdr/src/jobs/**', 'packages/herdr/src/jobs/top.ts', 'packages/herdr/src/jobs/nested/control.ts'],
     ['packages/herdr/src/notices.ts', 'packages/herdr/src/notices.ts'],
     ['packages/herdr/src/panes/codec.ts', 'packages/herdr/src/panes/codec.ts'],
     ['packages/herdr/src/panes/lifecycle.ts', 'packages/herdr/src/panes/lifecycle.ts'],
     ['packages/herdr/src/panes/store.ts', 'packages/herdr/src/panes/store.ts'],
-    ['packages/herdr/src/panes/types.ts', 'packages/herdr/src/panes/types.ts'],
     ['packages/herdr/src/remote/console.ts', 'packages/herdr/src/remote/console.ts'],
     ['packages/herdr/src/remote/runtime.ts', 'packages/herdr/src/remote/runtime.ts'],
     ['packages/herdr/src/roam-placement.ts', 'packages/herdr/src/roam-placement.ts'],
@@ -345,18 +382,8 @@ describe('PR relay story gate', () => {
     ['packages/herdr/src/viewers/identity.ts', 'packages/herdr/src/viewers/identity.ts'],
     ['packages/herdr/assets/agents/move.js', 'packages/herdr/assets/agents/move.js'],
     ['packages/herdr/assets/shared/feed.js', 'packages/herdr/assets/shared/feed.js'],
-    ['packages/context/src/*.ts', 'packages/context/src/example.ts'],
-    ['packages/context/src/actions/**', 'packages/context/src/actions/top.ts', 'packages/context/src/actions/nested/control.ts'],
-    ['packages/memory/src/*.ts', 'packages/memory/src/example.ts'],
-    ['packages/memory/src/embeddings/**', 'packages/memory/src/embeddings/top.ts', 'packages/memory/src/embeddings/nested/control.ts'],
-    ['packages/models/src/*.ts', 'packages/models/src/example.ts'],
     ['packages/subagents/src/pi-spawn.ts', 'packages/subagents/src/pi-spawn.ts'],
     ['packages/subagents/src/process-identity.ts', 'packages/subagents/src/process-identity.ts'],
-    ['packages/ui/src/*.ts', 'packages/ui/src/example.ts'],
-    ['packages/ui/src/agents/**', 'packages/ui/src/agents/top.ts', 'packages/ui/src/agents/nested/control.ts'],
-    ['packages/ui/src/components/**', 'packages/ui/src/components/top.ts', 'packages/ui/src/components/nested/control.ts'],
-    ['packages/ui/src/renderers/**', 'packages/ui/src/renderers/top.ts', 'packages/ui/src/renderers/nested/control.ts'],
-    ['packages/ui/src/screens/**', 'packages/ui/src/screens/top.ts', 'packages/ui/src/screens/nested/control.ts'],
     ['scripts/roam-entries.json', 'scripts/roam-entries.json'],
     ['scripts/build-roam.mjs', 'scripts/build-roam.mjs'],
     ['scripts/check-package-files.cjs', 'scripts/check-package-files.cjs'],
@@ -420,7 +447,10 @@ describe('PR relay story gate', () => {
         expect(result.stdout, file).toBe('true\n');
       }
       for (const file of ['docs/guide.md', 'packages/todo/src/index.ts', 'packages/roamish/src/index.ts',
-        'packages/host/src/roamer/control.ts', 'packages/herdr/e2e/controls/unrelated.test.ts']) {
+        'packages/host/src/roamer/control.ts', 'packages/herdr/e2e/controls/unrelated.test.ts',
+        // Reached only through erased type imports or through packed.root, which the gate doesn't follow.
+        'packages/ui/src/components/card.ts', 'packages/memory/src/store.ts', 'packages/context/src/index.ts',
+        'packages/models/src/index.ts', 'packages/herdr/src/index.ts', 'packages/herdr/src/panes/types.ts']) {
         const result = changed(file);
         expect(result.status, `${file}: ${result.stderr}`).toBe(0);
         expect(result.stdout, file).toBe('false\n');

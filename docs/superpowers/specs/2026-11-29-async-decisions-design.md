@@ -172,7 +172,7 @@ A resumed session sees its own rows. A new or forked session starts empty. Both 
 | Called from a subagent | Refuses: put the question or status in your report to the parent. |
 | Invalid input | Refuses with the field and the fix. Nothing is saved. |
 | Database unavailable | Refuses and points to `/doctor`. |
-| More than 8 open | Refuses: withdraw or wait for answers first. |
+| Posting with 8 already open | Refuses with field `decisions`. Withdraw one or wait for an answer before posting. |
 | pi reloads between save and delivery | The answer is sent on the next start, unless the session's entries already have it. |
 | The screen is open during a reload | It closes. Drafts are not kept across a reload. |
 

@@ -164,7 +164,7 @@ export function openDecisionStore(db: Db, sessionId: string, now: () => number =
       return write(() => {
         const { number, open } = db.prepare(`SELECT COALESCE(max(number), 0) + 1 AS number,
           count(*) FILTER (WHERE state = 'open') AS open FROM decisions WHERE session_id = ?`).get(sessionId) as { number: number; open: number };
-        if (open >= OPEN_LIMIT) throw new DecisionInputError("options", `There are already ${OPEN_LIMIT} open decisions. Withdraw one or wait for an answer.`);
+        if (open >= OPEN_LIMIT) throw new DecisionInputError("decisions", `There are already ${OPEN_LIMIT} open decisions. Withdraw one or wait for an answer.`);
         const time = now();
         db.prepare(`INSERT INTO decisions
           (session_id, number, title, why, question, options_json, recommended_json, multi_select, waiting, created_at, updated_at)

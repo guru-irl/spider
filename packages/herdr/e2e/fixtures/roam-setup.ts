@@ -108,7 +108,7 @@ export async function prepareRoamingFixture(suite: Suite, input: { source: strin
   const cores = suite.cores;
   if (!cores || process.platform !== 'linux') throw new Error('roaming fixture setup requires the two owned Linux cores');
   const hubRoot = suite.directories.SPIDER_GLOBAL_ROOT, hubAgent = suite.directories.PI_CODING_AGENT_DIR;
-  const boxHome = cores.dest.env.HOME, boxRoot = suite.ownPath(join(boxHome, 'g')), boxAgent = suite.ownPath(join(boxHome, '.pi/agent'));
+  const boxHome = cores.dest.env.HOME, boxRoot = suite.ownPath(join(boxHome, 'g')), boxAgent = suite.ownPath(join(boxHome, 'roam-agent'));
   const prefix = suite.ownPath(join(boxHome, '.local')), bin = suite.ownPath(join(boxHome, 'bin')), node = join(bin, 'node'), pi = join(prefix, 'bin/pi');
   const plistDir = suite.ownPath(join(cores.local.env.HOME, 'Library/LaunchAgents'));
   const unitDir = suite.ownPath(join(boxHome, '.config/systemd/user')), coreUnit = join(unitDir, CORE_UNIT);
@@ -131,11 +131,11 @@ export async function prepareRoamingFixture(suite: Suite, input: { source: strin
   const { tarball, sha256 } = await packOfflineRelease(suite);
   const expectedRelease = join(prefix, 'spider-releases', sha256, 'node_modules', '@guru-irl/spider');
   await stageOfflineNpm(suite, bin, boxRoot, prefix, sha256, INSTALL);
-  await stageOfflineNode(node, boxEnv);
+  await stageOfflineNode(node, boxEnv, hubAgent);
   await writeFile(join(bin, 'systemctl'), `#!${process.execPath}
 const args = process.argv.slice(2).join(' ');
 if (args === '--user is-system-running') console.log('running');
-else if (args === '--user show-environment') console.log(${JSON.stringify(`PI_CODING_AGENT_DIR=${boxAgent}`)});
+else if (args === '--user show-environment') process.exitCode = 0;
 else if (args === '--user show --property=Transient,FragmentPath,MainPID ${CORE_UNIT}')
   console.log(${JSON.stringify(`Transient=no\nFragmentPath=${coreUnit}\nMainPID=${cores.dest.pid}`)});
 else if (args === '--user list-units --all --plain --no-legend --no-pager spider-pair-*.service') process.exitCode = 0;

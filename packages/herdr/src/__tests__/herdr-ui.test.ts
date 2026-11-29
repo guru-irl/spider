@@ -33,7 +33,7 @@ test('unplaced sessions follow their actual panes between spaces without an auto
     for(const space of ['one','two']) {active=space;const tree=panel.render(cx);
       sessions.push(texts(byId(tree,'spider-sessions')));waiting.push(texts(byId(tree,'spider-notifications')));}
     panel.close();console.log(JSON.stringify({sessions,waiting}));`, panelFeed());
-  expect(result.sessions).toEqual([['Sessions', 'Credits', 'planner', '\u2013'], ['Sessions', 'Credits', 'reviewer', '\u2013']]);
+  expect(result.sessions).toEqual([['Sessions', 'AIC', 'planner', '\u2013'], ['Sessions', 'AIC', 'reviewer', '\u2013']]);
   expect(result.waiting).toEqual([[], []]);
 });
 

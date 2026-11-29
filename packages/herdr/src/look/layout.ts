@@ -61,6 +61,12 @@ export function buildGlassLayout(currentMain: unknown, names: CloneNames, instal
     cell_background_opacity: cellBackgroundOpacity(installed) ?? cellBackgroundOpacity(root) ?? edits.root.cell_background_opacity,
     colors: { ...object(root.colors ?? {}), ...edits.root.colors },
   });
+  if (installed && typeof installed === 'object' && 'terminal_padding' in installed) {
+    root.terminal_padding = structuredClone(installed.terminal_padding);
+  }
+  if (Array.isArray(root.terminal_padding) && root.terminal_padding.length === 2 && root.terminal_padding[0] === 14 && root.terminal_padding[1] === 12) {
+    root.terminal_padding = [14, 6];
+  }
   delete root.window_blur;
   const release = isSpacesALookVersion(names.release) ? edits.spacesA[names.release] : undefined;
   if (release) {

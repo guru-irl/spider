@@ -99,9 +99,9 @@ function resultText(content: unknown): string {
 
 export function renderDecisionResult(
   action: "ask" | "status", op: unknown, details: unknown, content: unknown, expanded: boolean,
-  theme: Pick<ThemeAdapter, "fg" | "iconStyle">,
+  theme: Pick<ThemeAdapter, "fg">,
 ): Component {
-  const indent = cardDetailIndent(theme.iconStyle);
+  const indent = cardDetailIndent();
   const muted = (text: string) => theme.fg("muted", text);
   const bullet = (text: string) => `${muted("·")} ${text}`;
   const text = resultText(content);

@@ -47,13 +47,36 @@ describe("solid tool title pills", () => {
     // The card reopens its own background immediately after the pill's reset.
     expect(rows.join("\n")).toContain(pill.slice(0, -"\x1b[39m".length));
   }
-  function execCard(outputPad = 1) {
-    const args = { action: "exec", code: "true" };
+  function spiderCard(args: object, outputPad = 1, iconStyle?: "nerd" | "text") {
     return new ToolExecutionComponent("spider", "id", args, { outputPad }, {
-      renderCall: (args, _theme, ctx) => flushLeft(renderSpiderCall(args, theme, ctx)),
-      renderResult: (result, options, _theme, ctx) => flushLeft(renderSpiderResult(result, options, theme, ctx)),
+      renderCall: (args, _theme, ctx) => flushLeft(renderSpiderCall(args, theme, { ...ctx, iconStyle })),
+      renderResult: (result, options, _theme, ctx) => flushLeft(renderSpiderResult(result, options, theme, { ...ctx, iconStyle })),
     }, tui, "/project");
   }
+  const execCard = (outputPad = 1) => spiderCard({ action: "exec", code: "true" }, outputPad);
+
+  it.each(["nerd", "text"] as const)("puts the %s ask and status receipts under their title pills", style => {
+    const fixtures = [
+      { action: "ask", op: "post", glyph: style === "nerd" ? "\uF24E" : "⚖", text: "D1 posted · Release notes", more: "Publish: Include package changes.",
+        details: { id: "D1", title: "Release notes", state: "open", options: [{ label: "Publish", effect: "Include package changes." }] } },
+      { action: "status", op: "set", glyph: style === "nerd" ? "\uEDA6" : "◆", text: "report 1 · Release notes", more: "Check the manifest",
+        details: { version: 1, report: { headline: "Release notes", done: [], now: ["Check the manifest"], next: ["Publish"] } } },
+    ];
+    for (const { action, op, glyph, text, more, details } of fixtures) {
+      const card = spiderCard({ action, op }, 1, style);
+      update(card, details);
+      for (const expanded of [false, true]) {
+        card.setExpanded(expanded);
+        const rendered = card.render(64);
+        expectTitle(rendered, "dim", `${glyph} ${action}`);
+        const rows = rendered.map(row => stripTerminalSequences(row).trimEnd());
+        const header = rows.findIndex(row => row.includes(`${action} · ${op}`));
+        expect(rows.slice(header + 1, header + 3)).toEqual(["▌", `▌    ${text}`]);
+        expect(rows.some(row => row.includes(more))).toBe(expanded);
+      }
+    }
+  });
+
   it.each([0, 1])("aligns the tool card, queued hourglass, and editor on one grid with Pi padding %i", outputPad => {
     const restoreQueue = installPendingBands({ ...host, InteractiveMode, TruncatedText }, () => theme, () => "nerd");
     try {

@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: MIT
 import { expect, it } from 'vitest';
-import { writeFile, chmod, access } from 'node:fs/promises';
+import { writeFile, access } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { once } from 'node:events';
 import { connect } from 'node:net';
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { createTerminalRegistry, writePrivateJson } from '../sessions/registry.js';
-import { shellQuote } from '../sessions/resume.js';
 import { fixture, until, realCoreAvailable } from './production-cutover-fixture.js';
 
 if (process.env.SPIDER_HERDR_E2E === '1' && !realCoreAvailable) console.warn('Skipping isolated core acceptance: hc is not installed');
@@ -17,9 +15,7 @@ for (const mode of ['fake', 'hc'] as const) {
   test(`production resume never overwrites pi's authoritative mapping (${mode})`, async () => {
     const f = await fixture(mode, true);
     try {
-      const binary = join(f.root, 'bin/slow-hc');
-      await writeFile(binary, `#!/bin/sh\nif [ "$1 $2" = 'server status' ]; then sleep 2; fi\nexec ${shellQuote(f.h.hcBinary)} "$@"\n`); await chmod(binary, 0o700);
-      await writeFile(f.request.configPath, JSON.stringify({ ...f.request.config, core: { ...f.request.config.core, binary } }));
+      await writeFile(join(f.root, 'resume-gate-enabled'), 'enabled');
       await writePrivateJson(f.control, { activationDelay: 0 });
       const registry = createTerminalRegistry(join(f.request.config.globalRoot, 'herdr'));
       await registry.record({ owner: { ...f.h.owner!, sessionId: 'selected' as never, generation: 'offered' as never, sessionFile: f.file, cwd: f.root, name: 'Selected' },
@@ -32,10 +28,12 @@ for (const mode of ['fake', 'hc'] as const) {
         if (earlyExit) throw new Error(`Resume exited before readiness (${earlyExit.code}): ${earlyExit.stderr}`);
         try { await access(join(f.root, 'ready')); return true; } catch { return false; }
       });
-      await delay(3000);
+      await until(async () => existsSync(join(f.root, 'resume-gate-paused')));
+      await writeFile(join(f.root, 'resume-gate-release'), 'release');
+      await until(async () => existsSync(join(f.root, 'resume-gate-finished')));
       expect((await registry.list())[0].owner).toMatchObject({ generation: 'authoritative', name: 'Selected' });
       await writePrivateJson(f.control, { exit: true }); const result = await command.result; expect(result.code, result.stderr).toBe(0);
-    } finally { await f.h.close(); }
+    } finally { await writeFile(join(f.root, 'resume-gate-release'), 'release').catch(() => {}); await f.h.close(); }
   }, 60000);
   test(`production resume offer declines without launching and reuses the kept address (${mode})`, async () => {
     const f = await fixture(mode, true);
@@ -51,7 +49,9 @@ for (const mode of ['fake', 'hc'] as const) {
       const original = await f.h.cli(['get', identity.address, '--json']) as { pid?: number }, { processStartTime } = await import('../../../subagents/src/process-identity.js');
       const originalStart = original.pid ? processStartTime(original.pid) : null;
       await writeFile(f.request.config.core.config, 'notes = false\nshell = ' + JSON.stringify(f.shellArgv) + '\n');
-      await delay(1200);
+      // POSIX process birth timestamps have one-second precision. Restart only
+      // after the old core's epoch has passed that boundary.
+      await until(async () => Date.now() >= epoch + 1000);
       if (mode === 'hc') {
         await f.h.cli(['keep', identity.address, '--json']);
         await f.h.cli(['server', 'restart', '--json']);

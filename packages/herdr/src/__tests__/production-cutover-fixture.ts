@@ -146,6 +146,22 @@ if(a[0]==='terminal-shell') {
       const guard = `if (spawnRequest.argv[0] !== 'pi' || spawnRequest.env.PATH?.split(':')[0] !== join(packageRoot, 'bin') || spawnRequest.env.PI_CODING_AGENT_DIR !== join(packageRoot, 'p')) throw new Error('Unexpected session launcher'); `;
       return code.replace(site, guard + site);
     }
+    if (id.endsWith('/sessions/launcher.ts')) {
+      const site = 'await ports.publishMapping?.(result, { ...request, sessionFile: file, environment }); return result;';
+      if (!code.includes(site)) throw new Error('Resume publication site not found');
+      return code.replace(site, `
+        const gateFs = await import('node:fs/promises');
+        const gateRoot = request.cwd;
+        const gateEnabled = await gateFs.access(join(gateRoot, 'resume-gate-enabled')).then(() => true, () => false);
+        if (gateEnabled) {
+          await gateFs.writeFile(join(gateRoot, 'resume-gate-paused'), 'paused');
+          while (!await gateFs.access(join(gateRoot, 'resume-gate-release')).then(() => true, () => false))
+            await new Promise(resolve => setTimeout(resolve, 25));
+        }
+        await ports.publishMapping?.(result, { ...request, sessionFile: file, environment });
+        if (gateEnabled) await gateFs.writeFile(join(gateRoot, 'resume-gate-finished'), 'finished');
+        return result;`);
+    }
     if (id.endsWith('/sessions/registry.ts')) return code.replace('await rename(temporary, path);', `await rename(temporary, path); if(path.endsWith('/spaces.json')) {${fault.replace('__KIND__', "'spaces'")}}`);
     if (id.endsWith('/setup/backup.ts')) {
       const site = /await atomicWrite\(path, bytes, (?:0o600|384), current.hash\);/;

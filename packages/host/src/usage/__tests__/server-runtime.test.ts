@@ -12,9 +12,9 @@ async function helpers() {
   const h = await import(/* @vite-ignore */ fixtureUrl);
   fixtures ??= await h.processFixtures(); return { module: module!, h };
 }
-async function launchIsolated(m: any, f: any, options = f.options) {
+async function launchIsolated(m: any, f: any, options = f.options, policy?: { deadlineMs?: number }) {
   for (const key of ["HOME", "SPIDER_GLOBAL_ROOT", "PI_CODING_AGENT_DIR", "SPIDER_FIXTURE_OBSERVED"]) vi.stubEnv(key, f.env[key]);
-  return m.ensureUsageServer(options);
+  return m.ensureUsageServer(options, policy);
 }
 afterEach(async () => { vi.restoreAllMocks(); vi.unstubAllEnvs(); await fixtures?.cleanup(); });
 afterAll(async () => { await fixtures?.dispose(); });
@@ -205,15 +205,15 @@ it("launcher returns promptly when the child exits and removes its secret", asyn
 });
 
 it("guard wait and readiness share a single five-second deadline", async () => {
-  const { module: m, h } = await helpers(); const f = await fixtures.fixture({ SPIDER_FIXTURE_DELAY: "4000" });
-  vi.stubEnv("SPIDER_FIXTURE_DELAY", "4000");
+  const { module: m, h } = await helpers(); const f = await fixtures.fixture({ SPIDER_FIXTURE_DELAY: "2400" });
+  vi.stubEnv("SPIDER_FIXTURE_DELAY", "2400");
   const guard = `${f.options.lockFile}.guard`;
   await writeFile(guard, JSON.stringify({ version: 1, instanceId: "c".repeat(32), pid: process.pid, createdAt: Date.now() }), { mode: 0o600 });
-  const timer = setTimeout(() => { void rm(guard); }, 2500);
+  const timer = setTimeout(() => { void rm(guard); }, 1500);
   const started = Date.now();
-  try { await expect(launchIsolated(m, f)).rejects.toThrow("usage-server-not-ready"); }
+  try { await expect(launchIsolated(m, f, f.options, { deadlineMs: 3000 })).rejects.toThrow("usage-server-not-ready"); }
   finally { clearTimeout(timer); }
-  expect(Date.now() - started).toBeLessThan(5400);
+  expect(Date.now() - started).toBeLessThan(3400);
   await h.waitFor(f.observed); // register even a child that failed before lock publication
   await expect(access(join(f.privateDir, "startup.json"))).rejects.toThrow();
 });

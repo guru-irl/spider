@@ -6,11 +6,11 @@ import { isHandledPrompt, ownRpcChild } from "../rpc-child";
 
 const fixtures: Array<{ child: EventEmitter & { stdin: PassThrough; stdout: PassThrough; stderr: PassThrough } }> = [];
 afterEach(() => { vi.useRealTimers(); for (const f of fixtures.splice(0)) { f.child.emit("exit", 0); f.child.stdin.destroy(); f.child.stdout.destroy(); f.child.stderr.destroy(); } });
-function fixture(promptDisposition?: unknown, start = true) {
+function fixture(promptDisposition?: unknown, start = true, testTiming?: { steerReplyTimeoutMs?: number }) {
   const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
   const commands: any[] = [], events: any[] = [];
   child.stdin.on("data", c => commands.push(JSON.parse(String(c))));
-  const rpc = ownRpcChild(child as unknown as ChildProcess, "initial task", e => events.push(e));
+  const rpc = ownRpcChild(child as unknown as ChildProcess, "initial task", e => events.push(e), undefined, testTiming);
   const out = (e: any) => child.stdout.write(JSON.stringify(e) + "\n");
   out({ type: "response", command: "prompt", id: commands[0].id, success: true, ...(promptDisposition === undefined ? {} : { data: { disposition: promptDisposition } }) });
   if (start) out({ type: "agent_start" });
@@ -296,10 +296,10 @@ describe("truthful RPC steering", () => {
   });
   // Round-2 W1/W2: an input handler can outlive both its deadline and the agent.
   it("finalizes unanswered written steers and refuses waiters when the run settles", async () => {
-    vi.useFakeTimers(); const f = fixture();
+    vi.useFakeTimers(); const f = fixture(undefined, true, { steerReplyTimeoutMs: 500 });
     const first = f.rpc.steer("hung handler");
-    await vi.advanceTimersByTimeAsync(10_000);
-    expect(await first).toMatchObject({ delivery: "no reply yet, delivery unknown" });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(await Promise.race([first, Promise.resolve("deadline did not settle")])).toMatchObject({ delivery: "no reply yet, delivery unknown" });
     const second = f.rpc.steer("correction");
     f.out({ type: "agent_end" }); f.out({ type: "agent_settled" });
     expect(f.child.stdin.writableEnded).toBe(true);

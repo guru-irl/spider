@@ -16,6 +16,8 @@ import { controlConfig } from '../control.js';
 import { mountHerdr, type HerdrMount } from '../herdr/mount.js';
 import { installFastCoreTransport } from './herdr-setup-fast-core.js';
 
+const coreWatchIntervalMs = 250;
+
 async function until(check: () => Promise<boolean>, description: string, timeout = 15000) {
   const end = Date.now() + timeout;
   while (!await check()) { if (Date.now() > end) throw new Error(description); await delay(25); }
@@ -83,7 +85,7 @@ async function fixture(mode: 'fake' | 'hc' = 'fake', install = false) {
       views: { agents: { open() {} }, todos: { handler() {} }, usage: { handler() {} }, memory() {}, loop: { handler() {} } },
       dataSource: { resolveRunDb: () => { if (storageError) { storageFailures++; throw storageError; } return { db: openDbAt(dbPath, 'worktree'), dbPath }; },
         openApprovalDbs: () => ({ global: openDbAt(globalPath, 'global'), repo: null }),
-        readUsage: async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null }), scheduler: { listTriggers: () => [], subscribe: () => () => {} } } });
+        readUsage: async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null }), scheduler: { listTriggers: () => [], subscribe: () => () => {} } } }, { coreWatchIntervalMs });
     cleanup.push(async () => { await mount.dispose(); }); return mount;
   };
   const start = async () => { for (const hook of [...hooks.get('session_start') ?? []]) await hook({ reason: 'reload' }, ctx); };
@@ -118,7 +120,7 @@ for (const mode of ['fake', 'hc'] as const) test.skipIf(mode === 'hc' && !realHc
     expect(f.errors.filter(error => error instanceof HerdrError && error.code === 'core-unavailable').length).toBeGreaterThanOrEqual(2);
     expect(f.notices).toEqual([expect.stringContaining("Herdr stopped responding")]);
     // Match the reported outage duration; repeated guards must not add notices.
-    for (let i = 0; i < 5; i++) { await delay(2000); await m.guard({ toolName: 'bash', input: { command: 'true' } }); }
+    for (let i = 0; i < 5; i++) { await delay(coreWatchIntervalMs); await m.guard({ toolName: 'bash', input: { command: 'true' } }); }
     expect(f.notices).toHaveLength(1);
     // An inactive session still reports unrelated bookkeeping failures once.
     const sessionFile = f.ctx.sessionManager.getSessionFile;

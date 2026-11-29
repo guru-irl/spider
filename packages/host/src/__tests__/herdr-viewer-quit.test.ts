@@ -106,6 +106,7 @@ async function quitCase(failQuitDisposal: boolean) {
   const subscription = await f.ipc.subscribeRun(id as RunId, null, frame => frames.push(frame));
   const feeds = createViewerFeedSource(join(f.h.directories.global, 'herdr'), sessionId);
   const viewer = runViewer({ runId: id as RunId, sessionId, feedRoot: join(f.h.directories.global, 'herdr'), stdin: input, stdout: output, signal: abort.signal,
+    testTiming: { reconcileIntervalMs: 100, reconnectMaxMs: 100 },
     createClient: descriptor => createSessionIpcClient(descriptor),
     submitSteer: async () => { throw new Error('A closed viewer must refuse steering'); },
   }).finally(() => { viewerExited = true; });
@@ -125,7 +126,7 @@ async function quitCase(failQuitDisposal: boolean) {
     expect(finalFeed?.lifecycle).toBe('closed');
     expect(finalFeed?.runs.rows.find(run => run.id === id)?.status).toBe('cancelled');
     await expect.poll(() => text, { timeout: 2000, interval: 10 }).toContain('Owning session closed. Saved log is read-only.');
-    await new Promise(resolve => setTimeout(resolve, 2200));
+    await new Promise(resolve => setTimeout(resolve, 350));
     expect(viewerExited).toBe(false);
     input.write('do not deliver this draft\n'); await expect.poll(() => text).toContain('[refused]');
     expect(text).not.toContain('Owning session unavailable for 30 seconds.');

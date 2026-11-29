@@ -93,6 +93,7 @@ async function prove(story: Story) {
   let running: Promise<void> | undefined;
   try {
     running = runViewer({ runId, sessionId, feedRoot: f.root, stdin: input, stdout: output, statusOutput: status, signal: abort.signal, clock: () => now,
+      testTiming: { reconcileIntervalMs: 100, reconnectMaxMs: 100 },
       feedSource: { read: async () => { reads++; return parseFeed(JSON.stringify(value)); }, subscribe: listener => { changed = listener; return () => { changed = () => {}; }; } },
       createClient: descriptor => { const client = createSessionIpcClient(descriptor); clients.push(client); return client; }, submitSteer: (client, value) => submitViewerSteer(client, runId, value),
       wait: async ms => { backoffs.push(ms); if (ms === 2000 && ending) { graceReached(); await grace; } else await delay(ms); } });
@@ -122,11 +123,11 @@ async function prove(story: Story) {
     if (resumedOwnerProcess?.connected) resumedOwnerProcess.send({ type: 'tail', text: tail });
     for (const emit of publishers) emit({ runId, cursor: tailCursor, kind: 'event', data: { text: tail, events: [] } });
     if (foreign) {
-      await delay(1200); input.write('A disconnected draft\n');
+      await delay(350); input.write('A disconnected draft\n');
       await expect.poll(() => diagnostics).toContain('[refused]');
       expect(diagnostics.slice(diagnostics.lastIndexOf('[refused]'))).toContain('read-only');
       expect(clients).toHaveLength(beforeClients); expect(text).not.toContain('UNKNOWN_STEER_APPLIED');
-      value = { ...feed(oldOwner, oldEndpoint), revision: 3 }; changed(); await delay(1200);
+      value = { ...feed(oldOwner, oldEndpoint), revision: 3 }; changed(); await delay(350);
       expect(clients).toHaveLength(beforeClients); expect(steers).toEqual([instruction]);
     } else {
       await expect.poll(() => text, { timeout: 5000 }).toContain('UNKNOWN_STEER_APPLIED');
@@ -137,7 +138,7 @@ async function prove(story: Story) {
       if (story === 'same-session-new-endpoint') expect(resumedOwnerProcess!.pid).not.toBe(process.pid);
       ending = true; if (resumedOwnerProcess?.connected) resumedOwnerProcess.send({ type: 'finish' });
       for (const emit of publishers) emit({ runId, cursor: tailCursor, kind: 'end', data: { reason: 'finished' } });
-      await inGrace; const endedReads = reads; changed(); await delay(1100); expect(reads).toBe(endedReads);
+      await inGrace; const endedReads = reads; changed(); await delay(350); expect(reads).toBe(endedReads);
       releaseGrace(); await running;
     }
     expect(steers).toEqual([instruction]); expect(resumedOwnerSteers).toEqual([]); expect(childText.match(/"count":1/g)).toHaveLength(1);
@@ -146,7 +147,7 @@ async function prove(story: Story) {
   } finally {
     release(); releaseGrace(); abort.abort(); await running;
     let closedReads: number | null = null;
-    if (running && !ending) { closedReads = reads; changed(); await delay(1100); }
+    if (running && !ending) { closedReads = reads; changed(); await delay(350); }
     const finalReads = reads; spy.mockRestore();
     for (const client of clients) client.dispose(); for (const ep of endpoints) await ep.dispose();
     child.stdin.end(); await Promise.race([childClosed, delay(1000)]); if (child.exitCode === null) { child.kill('SIGKILL'); await childClosed; }

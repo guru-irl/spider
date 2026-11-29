@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
+import { asyncSpan, span } from '../../../roam/src/__tests__/intercom-pair-profile';
 import { constants } from 'node:fs';
 import { mkdir, realpath, lstat, open, rename, unlink, readdir, rm, type FileHandle } from 'node:fs/promises';
 import { dirname, basename, join, isAbsolute, resolve } from 'node:path';
@@ -37,6 +38,7 @@ export async function privateDirectory(path: string): Promise<void> {
   const info = await lstat(path); if (!info.isDirectory() || info.isSymbolicLink()) throw new HerdrError('unsafe-state-path', 'State directories cannot be symlinks');
 }
 export async function readPrivateJson(path: string, inspect?: (handle: FileHandle) => Promise<void>, maximumBytes: number = 1024 * 1024): Promise<unknown | null> {
+  return asyncSpan("json-read", async () => {
   let parent = dirname(path);
   for (;;) {
     try { const info = await lstat(parent); if (!info.isDirectory() || info.isSymbolicLink()) throw new HerdrError('unsafe-state-path', 'State readers cannot traverse symlinked directories'); }
@@ -51,25 +53,30 @@ export async function readPrivateJson(path: string, inspect?: (handle: FileHandl
     const info = await handle.stat(); if (!info.isFile() || info.size > maximumBytes || process.platform !== 'win32' && (info.mode & 0o077) !== 0) throw new HerdrError('invalid-state-file', 'State must be a private regular file within the size limit');
     return JSON.parse(await handle.readFile('utf8')) as unknown;
   } finally { await handle.close(); }
+  });
 }
 export async function writePrivateJson(path: string, value: unknown, publish?: (source: string, destination: string) => Promise<void>, maximumBytes: number = 1024 * 1024): Promise<void> {
+  return asyncSpan("json-write", async () => {
   await privateDirectory(dirname(path));
   try { const info = await lstat(path); if (!info.isFile() || info.isSymbolicLink()) throw new HerdrError('unsafe-state-path', 'Refusing a non-regular state destination'); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
   const bytes = JSON.stringify(value); if (Buffer.byteLength(bytes) > maximumBytes) throw new HerdrError('state-too-large', 'State exceeds its size limit');
   const temporary = `${path}.${randomBytes(8).toString('hex')}.new`;
-  try { const handle = await open(temporary, 'wx', 0o600); try { await handle.writeFile(bytes); await handle.sync(); } finally { await handle.close(); } if (publish) await publish(temporary, path); else { await rename(temporary, path); } await syncStateDirectory(dirname(path)); }
+  try { const handle = await open(temporary, 'wx', 0o600); try { await handle.writeFile(bytes); await asyncSpan("file-sync", () => handle.sync()); } finally { await handle.close(); } if (publish) await publish(temporary, path); else { await rename(temporary, path); } await syncStateDirectory(dirname(path)); }
   finally { await unlink(temporary).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }); }
+  });
 }
 export async function syncStateDirectory(path: string): Promise<void> {
   const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
-  try { await handle.sync(); } finally { await handle.close(); }
+  try { await asyncSpan("dir-sync", () => handle.sync()); } finally { await handle.close(); }
 }
 export async function jsonFiles(directory: string): Promise<string[]> {
+  return asyncSpan("read-dir", async () => {
   try {
     if (await realpath(directory) !== resolve(directory)) throw new HerdrError('unsafe-state-path', 'State readers cannot traverse symlinked directories');
     return (await readdir(directory)).filter(f => f.endsWith('.json')).sort().map(f => join(directory, f));
   } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []; throw error; }
+  });
 }
 export function recordedExtensionArguments(value: readonly string[]): readonly string[] {
   if (!Array.isArray(value) || value.some(v => typeof v !== 'string' || !v || v.includes('\0'))) throw new HerdrError('launch-environment-invalid', 'Recorded extension arguments are invalid');
@@ -269,6 +276,9 @@ export async function withProcessLock<T>(root: string, key: string, operation: (
 }
 /** Each contender owns a unique ticket, so reclamation cannot unlink a new owner's ticket. */
 async function acquireProcessLock<T>(root: string, key: string, operation: () => Promise<T>, options: ProcessLockOptions, deadline: number): Promise<T> {
+  const ticketKind = key.startsWith("intercom-peer:") ? "peer-ticket" : key === "intercom-enrollment-registry" ? "registry-ticket" : "other-ticket";
+  const endTicket = span(ticketKind);
+  const endEnter = span("lock-enter");
   const identity = options.identity ?? { pid: process.pid, startIdentity: processStartTime(process.pid) ?? '' };
   if (!identity.startIdentity) throw new HerdrError('process-identity-unavailable', 'Cannot acquire a lock without a process start identity');
   const verified = new Map<string, string>();
@@ -302,17 +312,17 @@ async function acquireProcessLock<T>(root: string, key: string, operation: () =>
     return rows;
   }
   try {
-    await writePrivateJson(path, { version: 1, ...identity, number: null });
+    await asyncSpan(ticketKind + ':write', () => writePrivateJson(path, { version: 1, ...identity, number: null }));
     const number = Math.max(0, ...(await tickets()).map(r => r.ticket.number ?? 0)) + 1;
     if (!Number.isSafeInteger(number)) throw new HerdrError('invalid-lock-ticket', 'Lock ticket sequence is exhausted');
-    await writePrivateJson(path, { version: 1, ...identity, number });
+    await asyncSpan(ticketKind + ':write', () => writePrivateJson(path, { version: 1, ...identity, number }));
     for (;;) {
       if (options.signal?.aborted) throw new HerdrError('aborted', 'Lock acquisition aborted');
       const rows = await tickets();
       const blocked = rows.some(r => r.name !== name && (r.ticket.number === null || r.ticket.number < number || r.ticket.number === number && r.name < name));
-      if (!blocked) return await operation();
+      if (!blocked) { endEnter(); endTicket(); return await operation(); }
       if (Date.now() >= deadline) throw new HerdrError('lock-occupied', 'The operation lock is busy');
-      await delay(10, undefined, { signal: options.signal });
+      await asyncSpan("lock-poll", () => delay(10, undefined, { signal: options.signal }));
     }
-  } finally { await unlink(path).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }); }
+  } finally { await asyncSpan('lock-leave', () => unlink(path).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; })); }
 }

@@ -66,13 +66,16 @@ function prepareFile(file: string): void {
   checkSidecar(`${file}-shm`);
 }
 
+import { sync as profileSync } from "./__tests__/intercom-pair-profile";
 function withDatabase<T>(file: string, fn: (db: Db) => T): T {
+  return profileSync("journal", () => {
   prepareFile(file);
   const db = withRetry(() => openDb(file, { fileMustExist: true, checkpointOnClose: false }));
   try {
     db.pragma("synchronous = FULL");
     return fn(db);
   } finally { db.close(); }
+  });
 }
 
 function canonical(value: unknown, visiting: Set<object> = new Set()): string {

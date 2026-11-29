@@ -1,3 +1,4 @@
+import { asyncSpan, finish, start } from "./intercom-pair-profile";
 import { afterEach, expect, it } from "vitest";
 import { readFileSync, writeFileSync } from "node:fs";
 import { createProductionIntercomEnrollmentPorts } from "../intercom-production";
@@ -6,19 +7,20 @@ import { createIntercomRegistry } from "../intercom-registry";
 import { provisionIntercomEnrollment, revokeIntercomPair } from "../intercom-enrollment";
 import { scenario, cleanupPairScenarios } from "./intercom-pair-fixture";
 const B = "00000000-0000-4000-8000-000000000003";
-afterEach(cleanupPairScenarios);
+afterEach(() => { finish(); cleanupPairScenarios(); });
 
 it("enrolls pair-owned units and revokes a live connection before removing only its reserved route", async () => {
-  const f = await scenario();
-  expect(await provisionIntercomEnrollment(f.request, f.enrollment)).toMatchObject({ code: 0, reason: "intercom-enrolled" });
+  start();
+  const f = await asyncSpan("fixture", scenario);
+  expect(await asyncSpan("enroll-1", () => provisionIntercomEnrollment(f.request, f.enrollment))).toMatchObject({ code: 0, reason: "intercom-enrolled" });
   expect(f.calls).toContain(`${B}:-T 5 -t ed25519,ecdsa,rsa -p 22 127.0.0.1`);
   const secondRequest = { operation: { ...f.request.operation, id: "enroll-2" }, pairs: [{ ...f.request.pairs[0], pairId: "pair-2", source: f.otherSource, edgeEpoch: "edge-2", connector: { ...f.request.pairs[0].connector, tunnelId: "tunnel-2" } }] };
   const second = createProductionIntercomEnrollmentPorts({ root: f.root, journal: f.journal, transport: f.transport, request: secondRequest, actor: "fixture", now: () => 1000,
     present: async () => {}, approve: async () => true, notify: async () => {}, warn: async () => {} });
-  expect((await provisionIntercomEnrollment(secondRequest, second)).code).toBe(0);
+  expect((await asyncSpan("enroll-2", () => provisionIntercomEnrollment(secondRequest, second))).code).toBe(0);
   const otherHost = structuredClone(f.units.get(`${B}/spider-pair-pair-2-host.service`)), otherConnect = structuredClone(f.units.get(`${f.otherSource.machineId}/spider-pair-pair-2-connect.service`)), otherRoute = structuredClone(f.otherMachines());
   const otherKey = readFileSync(join(f.locals.get(B)!.home, ".ssh", "authorized_keys"), "utf8").split("\n").find(row => row.endsWith(" spider-intercom:pair-2")); f.connect();
-  expect(await revokeIntercomPair("pair-1", f.revokePorts)).toMatchObject({ code: 0, value: { cleanupReason: null } });
+  expect(await asyncSpan("revoke-1", () => revokeIntercomPair("pair-1", f.revokePorts))).toMatchObject({ code: 0, value: { cleanupReason: null } });
   expect(f.connected()).toBe(false); expect(f.machines()).toEqual([]);
   expect(f.units.get(`${B}/spider-pair-pair-2-host.service`)).toEqual(otherHost);
   expect(f.units.get(`${f.otherSource.machineId}/spider-pair-pair-2-connect.service`)).toEqual(otherConnect); expect(f.otherMachines()).toEqual(otherRoute);

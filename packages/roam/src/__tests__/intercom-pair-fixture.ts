@@ -1,3 +1,4 @@
+import { asyncSpan, sync } from "./intercom-pair-profile";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { paths } from "@spider/db-core";
@@ -45,8 +46,8 @@ export async function scenario(): Promise<PairScenario> {
     writeFileSync(join(roam, "machine.json"), JSON.stringify({ machineId: peer.machineId }), { mode: 0o600 });
     writeFileSync(join(roam, "config.json"), JSON.stringify({ enabled: false, role: "box", machineId: peer.machineId, hubMachineId: HUB, coreUnit: "fixture.service", peers: [],
       intercom: { enabled: true, mode: "peers", machineAlias: peer.alias, routes: [], connector: recipe } }), { mode: 0o600 });
-    const queue = openIntercomStore({ file: join(roam, "intercom", "queue.db"), machineId: peer.machineId, clock }); queues.set(peer.machineId, queue); closes.push(() => queues.get(peer.machineId)!.close());
-    const run = async (argv: readonly string[]) => {
+    const queue = sync("queue-open", () => openIntercomStore({ file: join(roam, "intercom", "queue.db"), machineId: peer.machineId, clock })); queues.set(peer.machineId, queue); closes.push(() => queues.get(peer.machineId)!.close());
+    const run = async (argv: readonly string[]) => asyncSpan("fake-command", async () => {
       calls.push(`${peer.machineId}:${argv.slice(1).join(" ")}`);
       if (argv[0] === "/fixture/connector") return { code: 0, stdout: JSON.stringify({ connector: "ready", login: "ready", tunnel: "hosted", peerPort: "reachable" }) };
       if (argv[0] === "/fixture/ssh-keyscan") {
@@ -73,7 +74,7 @@ export async function scenario(): Promise<PairScenario> {
         address: peer.machineId === B ? row.address.replace(/^spider-pair-pair-1\//, "") : row.address })), machines: routes.get(peer.machineId), hidden_finished: 0 }) }; }
       if (argv[1] === "exec") return { code: 0, stdout: JSON.stringify({ version: 1, kind: "doctor", machineId: B, value: {} }) };
       throw new Error("unexpected fixture command");
-    };
+    });
     const systemSshFiles = systemSshFixture(peer.globalRoot, [{ type: "ssh-ed25519", base64: blob.toString("base64") }]).filesystem;
     locals.set(peer.machineId, { machineId: peer.machineId, root: peer.globalRoot, home, node: process.execPath, ssh: "/fixture/ssh", keygen: "/fixture/keygen", keyscan: "/fixture/ssh-keyscan", sshUser: "fixture", systemctl: "/fixture/systemctl", recipe, run, systemSshFiles,
       process: pid => [...units.entries()].some(([key, unit]) => key.startsWith(`${peer.machineId}/`) && unit.members.includes(pid)) ? { kind: "live", startIdentity: `linux:${pid}` } : { kind: "absent" },
@@ -81,7 +82,7 @@ export async function scenario(): Promise<PairScenario> {
       inspectFence: async input => { const peerId = (input as { peer: string }).peer; return { machineId: peer.machineId, peer: peerId, fence: queues.get(peer.machineId)!.pairFence(peerId) }; },
       inspectBridge: async input => ({ ...(input as { machineId: string; peer: string; edgeEpoch: string }), status: "live", reason: null }),
       enrollBridge: async input => { const value = input as { peer: string; edgeEpoch: string; operationId: string; graphDigest: string; expectedFenceId: string | null };
-        queues.get(peer.machineId)!.approvePair(value.peer, value); return { ...value, applied: true }; } });
+        sync("queue-write", () => queues.get(peer.machineId)!.approvePair(value.peer, value)); return { ...value, applied: true }; } });
   }
   const request = { operation: { id: "enroll-1", machineId: HUB, kind: "intercom-enrollment", expectedEpoch: null, args: {} }, pairs: [{ pairId: "pair-1", source, target, edgeEpoch: "edge-1", connector: { tunnelId: "tunnel-1", remotePort: 22, session: "default" } }] };
   const journal = openJournal(join(root, "journal.db"));
@@ -90,7 +91,7 @@ export async function scenario(): Promise<PairScenario> {
       (record.pair.source.machineId === machine.machineId && record.pair.target.machineId === peer || record.pair.target.machineId === machine.machineId && record.pair.source.machineId === peer));
     const id = requested ?? records.find(record => record.state === "revoking" || record.state === "revoked")?.fenceId ?? randomUUID();
     for (const record of records) await registry.beginRevocation(record.pair.pairId, id);
-    const { fence } = queues.get(machine.machineId)!.fencePair(peer, epoch, id);
+    const { fence } = sync("queue-write", () => queues.get(machine.machineId)!.fencePair(peer, epoch, id));
     if (fence.edgeEpoch !== epoch || fence.fenceId !== id) throw new Error("intercom-fence-mismatch");
     return { machineId: machine.machineId, peer, edgeEpoch: fence.edgeEpoch, fenceId: fence.fenceId, exchanges: "closed" as const, inFlight: 0 as const };
   });
@@ -102,9 +103,9 @@ export async function scenario(): Promise<PairScenario> {
       let kind = "intercom-setup", value: unknown;
       if (["observe-fence", "setup-local", "cleanup-local"].includes(argv[2])) {
         let output = "";
-        const code = await main(["--global-root", peer.globalRoot, "roam", "intercom", argv[2]], { out: text => { output += text; }, err: () => {} }, { stdin: options.stdin, pairPorts: ports,
+        const code = await asyncSpan(`helper:${input.action}`, () => main(["--global-root", peer.globalRoot, "roam", "intercom", argv[2]], { out: text => { output += text; }, err: () => {} }, { stdin: options.stdin, pairPorts: ports,
           fencePort: async (_root, value) => { const query = parseHelperFence(value), fence = queues.get(peer.machineId)!.pairFence(query.peer);
-            return { machineId: peer.machineId, peer: query.peer, fence: fence ? { edgeEpoch: fence.edgeEpoch, fenceId: fence.fenceId } : null }; } });
+            return { machineId: peer.machineId, peer: query.peer, fence: fence ? { edgeEpoch: fence.edgeEpoch, fenceId: fence.fenceId } : null }; } }));
         if (code !== 0) throw new Error("private fixture call failed"); if (!pairPathLive(peer)) throw new Error("Foreground exec lost its pair path");
         return Buffer.from(output);
       }

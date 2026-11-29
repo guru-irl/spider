@@ -35,6 +35,7 @@ type Handle = { handle: Peer; machineId: string; coreId: string };
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 
 /** The CLI calls this only from its TTY-owned approval path. Machine operations require its journaled graph proof. */
+import { asyncSpan as profile } from "./__tests__/intercom-pair-profile";
 export function createProductionIntercomEnrollmentPorts(input: EnrollmentOptions): IntercomEnrollmentPorts {
   const request = structuredClone(input.request), registry = createIntercomRegistry(input.root), handles = new Map<string, Handle>();
   const retry = input.retry ?? { now: () => performance.now(), sleep: (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)) };
@@ -166,7 +167,7 @@ export function createProductionIntercomEnrollmentPorts(input: EnrollmentOptions
           if (enrollmentCauseCode(error) !== "unreachable" || attempt >= 7) throw error;
           const backoff = Math.min(100 * 2 ** attempt, 2000);
           if (deadline - retry.now() < backoff + minimumAttemptMs) throw error;
-          await retry.sleep(backoff);
+          await profile("route-backoff", () => retry.sleep(backoff));
         }
       }
     },

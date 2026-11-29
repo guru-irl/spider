@@ -1,3 +1,4 @@
+import { asyncSpan, sync } from "./__tests__/intercom-pair-profile";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { constants, lstatSync, openSync, closeSync, fsyncSync } from "node:fs";
 import { isAbsolute, join, posix, resolve } from "node:path";
@@ -158,7 +159,7 @@ export function createIntercomRegistry(root: string, live?: LiveFenceReader) {
     if (scope && obligation(scope.source.machineId, scope.target.machineId)) return { pending: true };
     const queue = join(base, "queue.db");
     if (live && !checkPrivateFile(queue)) return { pending: false };
-    const snapshot = live ? undefined : openDiagnosticSnapshot(queue); if (!live && !snapshot) return { pending: false };
+    const snapshot = live ? undefined : sync("snapshot-open", () => openDiagnosticSnapshot(queue)); if (!live && !snapshot) return { pending: false };
     try {
       let machineId = live?.machineId;
       if (snapshot) {
@@ -205,8 +206,8 @@ export function createIntercomRegistry(root: string, live?: LiveFenceReader) {
   };
   const save = async (item: IntercomPairRecord): Promise<void> => {
     const path = file(item.pair.pairId); checkPrivateFile(path);
-    await writePrivateJson(path, validate(item, item.pair.pairId));
-    if (process.platform !== "win32") { const fd = openSync(directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW); try { fsyncSync(fd); } finally { closeSync(fd); } }
+    await asyncSpan("receipt-write", () => writePrivateJson(path, validate(item, item.pair.pairId)));
+    if (process.platform !== "win32") { const fd = openSync(directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW); try { sync("registry-extra-dir-sync", () => fsyncSync(fd)); } finally { closeSync(fd); } }
   };
   const locked = <T>(work: () => Promise<T>): Promise<T> => withProcessLock(base, "intercom-enrollment-registry", work);
   return {

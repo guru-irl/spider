@@ -1,15 +1,24 @@
 import type { Db } from "@spider/db-core";
+import { parseLocationStores } from "@spider/db-core/roam/catalog";
 import { isRoamUuid } from "@spider/db-core/roam/codec";
 import { validUnicode } from "@spider/db-core/roam/hlc";
 import { localEntries, readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import type { MachineId } from "@spider/db-core/roam/types";
 import { decodeManagedHome, readManagedHome, sameManagedHome } from "./home";
-import { parseWorkspaceConfigHold } from "./project-config";
+import { clearCheckoutConfigReview, configWorktree, isConfigReviewGeneration, parseWorkspaceConfigHold,
+  readCheckoutConfigReview, rememberCheckoutConfigChanges, type WorkspaceConfigHold } from "./project-config";
 import { decodeStopBlocker, type OperationBinding, type SessionStatus, type SessionStopStore, type SessionTransition, type StopBlocker, type StopMode, type StopObservation } from "./session-stop-types";
-import type { RelocateHome, SessionId, StoppedHome } from "./types";
+import type { RelocateHome, SessionId, SessionPlacement, StoppedHome } from "./types";
 
 const TRANSITION = "session-transition";
 const OPERATION = "session-transition-operation";
+const CONFIG_LOCATION = "workspace-config-location";
+
+/** Write the hub's review view atomically with the held home. The install owns the destination copy. */
+export function cacheWorkspaceConfigHold(db: Db, placement: SessionPlacement, generation: string, hold: WorkspaceConfigHold): void {
+  rememberCheckoutConfigChanges(db, placement, generation, hold.paths);
+  writeLocal(db, CONFIG_LOCATION, placement.sessionId, configWorktree(placement));
+}
 
 function invalid(): never {
   throw new Error("Invalid stored session transition or operation binding");
@@ -90,7 +99,10 @@ function parseBinding(value: unknown, key: string): OperationBinding {
   const homeEpoch = integer(r.homeEpoch, 1);
   if (operationId !== key || r.sessionId !== committed.sessionId || homeEpoch > committed.epoch) invalid();
   const request = { operationId, sessionId: committed.sessionId, machineId: machine(r.machineId), homeEpoch };
-  if (b.action === "start" && committed.state === "running") return { action: b.action, request, committed };
+  if (b.action === "start" && committed.state === "running") {
+    if (r.configReview !== undefined && !isConfigReviewGeneration(r.configReview)) invalid();
+    return { action: b.action, request: { ...request, ...(r.configReview && { configReview: r.configReview }) }, committed };
+  }
   if (b.action === "stop" && committed.state === "stopped") return { action: b.action, request: { ...request, mode: mode(r.mode) }, committed };
   return invalid();
 }
@@ -98,7 +110,8 @@ function sameBinding(a: OperationBinding, b: OperationBinding): boolean {
   return a.action === b.action && a.request.operationId === b.request.operationId &&
     a.request.sessionId === b.request.sessionId && a.request.machineId === b.request.machineId &&
     a.request.homeEpoch === b.request.homeEpoch && sameManagedHome(a.committed, b.committed) &&
-    (a.action === "start" || (b.action === "stop" && a.request.mode === b.request.mode));
+    (a.action === "start" ? b.action === "start" && a.request.configReview === b.request.configReview
+      : b.action === "stop" && a.request.mode === b.request.mode);
 }
 
 interface ObservableStopStore extends SessionStopStore {
@@ -126,6 +139,16 @@ export function createSessionStopStore(db: Db): ObservableStopStore {
       });
     },
     operation,
+    configReview(home, placement) {
+      if (placement) return readCheckoutConfigReview(db, home.machineId, configWorktree(placement));
+      const known = readLocal<unknown>(db, CONFIG_LOCATION, home.sessionId);
+      if (typeof known === "string") return readCheckoutConfigReview(db, home.machineId, known);
+      const row = db.prepare("SELECT stores_json FROM roam_locations WHERE session_id=?").get(home.sessionId) as { stores_json: string } | undefined;
+      if (!row) return undefined;
+      const worktrees = parseLocationStores(JSON.parse(row.stores_json), { allowEmpty: true }).filter(key => key.startsWith("worktree:"));
+      if (worktrees.length === 1) return readCheckoutConfigReview(db, home.machineId, worktrees[0]);
+    },
+    clearConfigReview: (placement, generation) => clearCheckoutConfigReview(db, placement, generation),
     subscribe(id, changed) {
       let group = listeners.get(id);
       if (!group) listeners.set(id, group = new Set());
@@ -179,8 +202,9 @@ export function displacedByForce(expected: RelocateHome, home: StoppedHome, reco
 export function readCachedSessionStatus(db: Db, sessionId: SessionId, now: number): SessionStatus {
   return db.raw.transaction(() => {
     const home = readManagedHome(db, sessionId);
-    const record = createSessionStopStore(db).current(sessionId);
-    const status = projectSessionStatus(home, record, sessionId, now);
+    const store = createSessionStopStore(db);
+    const record = store.current(sessionId);
+    const status = projectSessionStatus(home, record, sessionId, now, home?.state === "stopped" ? store.configReview?.(home)?.hold : undefined);
     if (!home) {
       const placement = readLocal<unknown>(db, "relocate-managed", sessionId);
       // The shared home decoder recognizes legacy rows by state alone. Check
@@ -218,7 +242,8 @@ function describeBlocker(blocker: StopBlocker, machineId: MachineId): string {
   return blocker.cancelFromOwner ? `${job} Run \`spider kill id:${JSON.stringify(blocker.id)}\` from the owning session.` : job;
 }
 
-export function projectSessionStatus(home: RelocateHome | null, record: SessionTransition | null, id: SessionId, now: number): SessionStatus {
+export function projectSessionStatus(home: RelocateHome | null, record: SessionTransition | null, id: SessionId, now: number,
+  checkoutHold?: WorkspaceConfigHold): SessionStatus {
   const base: SessionStatus = {
     sessionId: id,
     machineId: home?.machineId ?? null,
@@ -237,7 +262,8 @@ export function projectSessionStatus(home: RelocateHome | null, record: SessionT
       ? { ...base, status: "starting", reason: matching.contactReason }
       : { ...base, status: "running", observedAt: matching.observedAt };
   }
-  if (matching?.action === "relocate" && matching.workspaceConfigHold) base.workspaceConfigHold = matching.workspaceConfigHold;
+  const hold = checkoutHold ?? (matching?.action === "relocate" ? matching.workspaceConfigHold : undefined);
+  if (hold) base.workspaceConfigHold = hold;
   const pending: SessionStatus = { ...base, status: "stop-pending", reason: "Exit has not been confirmed." };
   if (!matching || matching.action === "start") return pending;
 

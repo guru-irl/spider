@@ -19,6 +19,7 @@ import { openStaging } from "../staging";
 import type { ArtifactManifest } from "../contracts";
 import { beginLocalMove, captureLocalSession, installLocalSession, resolveVerifiedArtifact } from "../relocate/transfer";
 import { handleRelocateAgent } from "../relocate/remote";
+import { clearCheckoutConfigReview } from "../relocate/project-config";
 import { createRelocateAdapters } from "../relocate/adapters";
 import type { RelocateAdapterOptions, RelocateId, RelocatePlan, RunningHome } from "../relocate/types";
 import { createLocalIO, createLocalRuntime, probeLocalProcess, stopLocalSession, type LocalIO } from "../relocate/local";
@@ -98,6 +99,34 @@ async function receiveArtifactLocally(manifest:ArtifactManifest,source:RelocateA
  if(result.code!==0)throw new Error(JSON.stringify(result));
 }
 describe("v0 real transfer",()=>{
+ it.each([false, true])("returns to an unchanged checkout with config review acknowledged=%s", async acknowledged => {
+  const f = transferFixture(false, true);
+  const path = ".pi/settings.json";
+  writeFileSync(join(f.sourceRoot, path), '{"quietStartup":true}\n');
+  writeFileSync(join(f.sourceRoot, "sub/source.txt"), "Fixture source.\n");
+  async function relocateToBackup(plan: RelocatePlan, home: RunningHome) {
+   const moving = { ...plan.source, state: "moving" as const, epoch: plan.source.epoch + 1,
+    moveId: plan.moveId, destination: home.machineId, updatedAt: plan.startedAt };
+   f.options.homes.read = f.destination.homes.read = async () => moving;
+   const capture = await captureLocalSession(plan, f.options, async () => ({kind: "free"}));
+   if (!capture.ok) throw new Error(JSON.stringify(capture));
+   for (const artifact of [capture.value.transcriptArtifact, capture.value.bundleArtifact]) {
+    await receiveArtifactLocally(artifact, f.options, f.destination);
+   }
+   const installed = await installLocalSession(plan, capture.value, home, f.destination, undefined, async () => ({kind: "free"}));
+   if (!installed.ok) throw new Error(JSON.stringify(f.destination.journal.read(plan.moveId).findLast(row => row.action === "relocate-install-error")?.result ?? installed.refusal));
+   return { workspace: capture.value.workspace, changes: installed.value.workspaceConfigChanges };
+  }
+  const initial = await relocateToBackup(f.plan, f.home);
+  expect(initial.changes).toEqual([path]);
+  // The destination is now an unchanged export backup and is no longer the home.
+  f.destination.workspaceImport.lastExportedSnapshot = async () => ({...initial.workspace, root: f.checkout});
+  expect(clearCheckoutConfigReview(f.destination.globalDb, f.plan.destinationPlacement, "v0-older-move")).toBe(false);
+  if (acknowledged) expect(clearCheckoutConfigReview(f.destination.globalDb, f.plan.destinationPlacement, f.plan.moveId)).toBe(true);
+  const moveId = "v0-return" as RelocateId;
+  const returned = await relocateToBackup({ ...f.plan, source: { ...f.plan.source, epoch: 5 }, moveId }, { ...f.home, epoch: 7, moveId });
+  expect(returned.changes).toEqual(acknowledged ? [] : [path]);
+ });
  it.each([true, false])("reports only changed project config on a returning checkout (changed=%s)", async changed => {
   const f = transferFixture(false, true);
   f.git(f.plan.destinationPlacement.repository, "worktree", "add", "--detach", f.checkout);

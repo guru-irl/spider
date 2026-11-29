@@ -52,7 +52,8 @@ export function createStopCommand(ports: StopCommandPorts): StopCommand {
   let closing: Promise<void> | undefined;
 
   function statusFor(request: StopRequest, home: RelocateHome | null) {
-    return projectSessionStatus(home, home ? store.current(home.sessionId) : null, request.sessionId, clock.now());
+    return projectSessionStatus(home, home ? store.current(home.sessionId) : null, request.sessionId, clock.now(),
+      home?.state === "stopped" ? store.configReview?.(home)?.hold : undefined);
   }
 
   function reply(request: StopRequest, outcome: SessionOutcome["outcome"], reason: string, home: RelocateHome | null = null): SessionOutcome {

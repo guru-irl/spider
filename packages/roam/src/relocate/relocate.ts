@@ -75,7 +75,7 @@ interface Readiness { clock: Clock; timeoutMs: number }
 export interface StoppedPlacementPorts {
   verifyStoppedSource(home: StoppedHome): Promise<V0Result<void>>;
   installDestination(plan: RelocatePlan, captured: CapturedSession, home: StoppedHome): Promise<V0Result<InstalledSession>>;
-  commitStopped(expected: RelocateHome, home: StoppedHome, hold?: WorkspaceConfigHold): Promise<HomeCasResult>;
+  commitStopped(expected: RelocateHome, home: StoppedHome, review?: { hold: WorkspaceConfigHold; placement: SessionPlacement }): Promise<HomeCasResult>;
 }
 
 export type StoppedRelocateSuccess = {
@@ -135,8 +135,8 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
     const stop = ports.stoppedStatus?.(home) ?? projectSessionStatus(home, null, home.sessionId, 0);
     return { ok: true, value: { home, moveId: home.moveId, disposition, stop } };
   }
-  const cas = async (expected: RelocateHome, next: RelocateHome, hold?: WorkspaceConfigHold) => {
-    const result = await (next.state === "stopped" ? requireStoppedPlacements().commitStopped(expected, next, hold)
+  const cas = async (expected: RelocateHome, next: RelocateHome, review?: { hold: WorkspaceConfigHold; placement: SessionPlacement }) => {
+    const result = await (next.state === "stopped" ? requireStoppedPlacements().commitStopped(expected, next, review)
       : ports.homes.compareAndSwap(expected, next)).catch(async error => {
       // A lost reply may hide an applied CAS. Never report the cached prior home.
       try { home = await ports.homes.read(request.sessionId); } catch { home = null; }
@@ -215,7 +215,7 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
           step = "commit-home";
           if (disposition === "relocated" && ports.requireWorkspaceConfigCheck && installConfigChanges(pending.installed!)?.length !== 0)
             refuse("install-failed", "This move did not verify unchanged project config.",
-              `Check the destination's project config before running spider roam start ${request.sessionId}.`);
+              `Run spider roam stop ${request.sessionId}, review the destination's project config, then run spider roam start ${request.sessionId}.`);
           value(await ports.publishHome(home, home.machineId));
           value(await ports.activate(home, placement));
           step = "start-destination";
@@ -351,7 +351,7 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
       step = "commit-home";
       if (committed.state === "stopped" || hold) {
         const stopped: StoppedHome = { ...committed, state: "stopped" };
-        try { await cas(moving, stopped, hold); }
+        try { await cas(moving, stopped, hold && { hold, placement: installed.placement }); }
         catch (error) {
           // The CAS read-back can prove commit even when its reply is lost.
           if (home && sameHome(home, stopped)) {

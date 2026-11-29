@@ -8,7 +8,7 @@ import type { Outcome } from "../contracts";
 import { isMachineId } from "../machine-id";
 import { privateDirectory } from "../staging";
 import { decodeManagedHome } from "./home";
-import { parseWorkspaceConfigHold } from "./project-config";
+import { isConfigReviewGeneration, parseWorkspaceConfigHold } from "./project-config";
 import type { SettledRelocateOutcome } from "./relocate";
 import type { RelocateRequest, SessionId, SetHomeRequest, SettledHome, V0ControlServices, V0Result } from "./types";
 import type { SessionOutcome, SessionStatus, StartRequest, StopRequest } from "./session-stop-types";
@@ -98,10 +98,13 @@ function parse(bytes: Buffer): Request {
     return value as Request;
   }
   if (value.kind === "stop" || value.kind === "start") {
-    const keys = ["operationId", "sessionId", "machineId", "homeEpoch", ...(value.kind === "stop" ? ["mode"] : [])];
+    const keys = ["operationId", "sessionId", "machineId", "homeEpoch", ...(value.kind === "stop" ? ["mode"] : []),
+      ...(value.kind === "start" && Object.hasOwn(r, "configReview") ? ["configReview"] : [])];
     if (!exactKeys(r, keys) || !text(r.operationId) || !r.operationId.trim() || !sessionId(r.sessionId) || !isMachineId(r.machineId) ||
         typeof r.homeEpoch !== "number" || !Number.isSafeInteger(r.homeEpoch) || r.homeEpoch < 1 ||
-        value.kind === "stop" && r.mode !== "graceful" && r.mode !== "hard") throw new Error("Invalid session action request");
+        value.kind === "stop" && r.mode !== "graceful" && r.mode !== "hard" ||
+        value.kind === "start" && Object.hasOwn(r, "configReview") && !isConfigReviewGeneration(r.configReview))
+      throw new Error("Invalid session action request");
     return value as Request;
   }
   if (value.kind !== "relocate" && value.kind !== "set-home") throw new Error("Invalid v0 control");

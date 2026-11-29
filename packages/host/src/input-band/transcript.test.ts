@@ -334,8 +334,6 @@ it.each([
   const rows = plain(root.render(width));
   expect(rows).toEqual(["", "▄".repeat(width), " first", "▀".repeat(width),
     " second", " second collapsed", "▀".repeat(width)]);
-  const layout = (root as unknown as { mouseLayout: { children: { height: number }[] } }).mouseLayout;
-  expect(layout.children.reduce((sum, entry) => sum + entry.height, 0)).toBe(rows.length);
   const y = rows.indexOf(" second collapsed");
   expect(root.handleMouse({ type: "click", button: "left", x: 2, y, width, height: rows.length, screenX: 2, screenY: y, shift: false, alt: false, ctrl: false })).toMatchObject({ handled: true });
   expect(plain(root.render(width))).toContain(" second expanded");

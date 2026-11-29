@@ -219,46 +219,53 @@ describe("Startup artwork options", () => {
   });
 });
 
-describe("Docked receipt", () => {
-  it("shows cached usage beside credits and retains the unpriced warning", () => {
-    const text = plain(ui.renderDocked(120, theme, {
-      changes: { added: 0, removed: 0, partial: false }, timeMs: 920_000, compactions: 0,
-      usage: { credits: 7.29, calls: 5, unpricedCalls: 1, input: 20, cacheRead: 30, cacheWrite: 10, output: 9, reasoning: null },
-    })).join("\n");
-    expect(text).toMatch(/AI credits\s+~7\.29 \(15m 20s, cached\)/);
-    expect(text).toMatch(/some calls unpriced/i);
-    expect(text).not.toContain("Cached usage");
-  });
-
-  it.each([120, 80, 60, 34])("shows visit numbers without duplicating Pi's resume hint at %i columns", width => {
-    expect(ui.renderDocked).toBeTypeOf("function");
+describe("Exit receipt", () => {
+  it.each([120, 80, 60, 34, 20, 10])("fits and shows the named session and observed usage at %i columns", width => {
     const rows = ui.renderDocked(width, theme, {
-      changes: { added: 42, removed: 8, partial: false }, timeMs: 920_000, compactions: 3,
+      sessionName: "Example session", creditLabel: "≥7.3 AIC", changes: { added: 42, removed: 8, partial: false }, timeMs: 920_000, compactions: 3,
       usage: { credits: 7.29, calls: 5, unpricedCalls: 1, input: 20, cacheRead: 46_900, cacheWrite: 25_100, output: 531, reasoning: 53 },
     });
     expect(rows.every(line => visibleWidth(line) <= width)).toBe(true);
     const text = plain(rows).join("\n");
-    expect(text).toContain("Docked");
-    expect(text).toMatch(/Changes\s+\+42 −8/);
-    expect(text).toMatch(/AI credits\s+~7\.29/);
-    expect(text).toMatch(/15m 20s/);
-    expect(text).toMatch(/Tokens in\s+72\.0k/);
-    expect(text).toMatch(/46\.9k cached, 25\.1k\s+written/);
-    expect(text).toMatch(/Tokens out\s+531\s+\(53 reasoning\)/);
-    expect(text).not.toMatch(/[↑↓]/u);
-    expect(text).toMatch(/Compactions\s+3/);
-    expect(text).not.toMatch(/pi --session|[\u2801-\u28ff]/u);
-    expect(rows.join("").split(highlight)).toHaveLength(3);
+    expect(text).not.toMatch(/Docked|unavailable|\?/u);
+    if (width >= 60) {
+      expect(text).toContain("Example session");
+      expect(text).toMatch(/Changes\s+\+42 −8/);
+      expect(text).toMatch(/AI credits\s+≥7\.3 AIC/);
+      expect(text).toMatch(/15m 20s/);
+      expect(text).toMatch(/Tokens in\s+72\.0k/);
+      expect(text).toMatch(/Tokens out\s+531/);
+      expect(text).toMatch(/Compactions\s+3/);
+    }
   });
 
-  it("distinguishes partial edits and unavailable usage from zero", () => {
-    expect(ui.renderDocked).toBeTypeOf("function");
+  it("shows only duration and changes when there were no calls or compactions", () => {
     const text = plain(ui.renderDocked(80, theme, {
-      changes: { added: 0, removed: 0, partial: true }, timeMs: 0, compactions: 0,
+      changes: { added: 0, removed: 0, partial: true }, timeMs: 60_000, compactions: 0,
     })).join("\n");
+    expect(text).toContain("Session ended");
+    expect(text).toContain("1m 0s");
     expect(text).toMatch(/Changes\s+\+0 −0 \(partial\)/);
-    expect(text).toMatch(/AI credits\s+unavailable \(0s\)/);
-    expect(text).toMatch(/Tokens in\s+unavailable/);
-    expect(text).toMatch(/Tokens out\s+unavailable/);
+    expect(text).not.toMatch(/AI credits|Tokens in|Tokens out|Compactions|Docked|unavailable|\?/u);
+  });
+
+  it("omits credits when all calls are unpriced but retains token totals", () => {
+    const text = plain(ui.renderDocked(80, theme, {
+      changes: { added: 0, removed: 0, partial: false }, timeMs: 1000, compactions: 0,
+      usage: { credits: null, calls: 1, unpricedCalls: 1, input: 4, cacheRead: 0, cacheWrite: 0, output: 8, reasoning: null },
+    })).join("\n");
+    expect(text).not.toMatch(/AI credits|unavailable|\?/u);
+    expect(text).toMatch(/Tokens in\s+4/);
+    expect(text).toMatch(/Tokens out\s+8/);
+  });
+
+  it("uses the same colored web as the final intro frame without starting timers", () => {
+    vi.useFakeTimers();
+    const web = (rows: string[]) => rows.join("").match(/\x1b\[38;2;\d+;\d+;\d+m[\u2801-\u28ff]/gu);
+    const intro = makeHeader({ intro: "spin" }).view.render(120).slice(0, 15);
+    const exit = ui.renderDocked(120, theme, { changes: { added: 0, removed: 0, partial: false }, timeMs: 0, compactions: 0 });
+    expect(web(intro)?.length).toBeGreaterThan(30);
+    expect(web(exit)).toEqual(web(intro));
+    expect(vi.getTimerCount()).toBe(0);
   });
 });

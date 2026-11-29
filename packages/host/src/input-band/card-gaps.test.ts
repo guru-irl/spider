@@ -97,17 +97,19 @@ it.each(pairs)("joins %s to %s with one visible row between cards", (first, seco
   expect(rows[bottom + 1]).toMatch(/^▄+$|^▖▄+$/u);
 });
 
-it.each(["text", "nerd"] as const)("aligns the compaction icon, title and body with the tool card in %s mode", style => {
-  const f = frame(style); f.add("compaction"); f.add("tool");
-  const rows = plain(f.chat.render(width));
-  const compaction = rows.find(row => row.includes("compaction"))!;
-  const tool = rows.find(row => row.includes("exec"))!;
-  const before = rows.find(row => row.includes("before"))!;
-  const command = rows.find(row => row.includes("list project files"))!;
-  const column = (row: string, text: string) => visibleWidth(row.slice(0, row.indexOf(text)));
-  expect(column(compaction, compaction.trimStart()[0]!)).toBe(column(tool, tool.trimStart()[0]!));
-  expect(column(compaction, "compaction")).toBe(column(tool, "exec"));
-  expect(column(before, "before")).toBe(column(command, "list project files"));
+it("aligns the compaction icon, title and body with the tool card in both icon modes", () => {
+  for (const style of ["text", "nerd"] as const) {
+    const f = frame(style); f.add("compaction"); f.add("tool");
+    const rows = plain(f.chat.render(width));
+    const compaction = rows.find(row => row.includes("compaction"))!;
+    const tool = rows.find(row => row.includes("exec"))!;
+    const before = rows.find(row => row.includes("before"))!;
+    const command = rows.find(row => row.includes("list project files"))!;
+    const column = (row: string, text: string) => visibleWidth(row.slice(0, row.indexOf(text)));
+    expect(column(compaction, compaction.trimStart()[0]!)).toBe(column(tool, tool.trimStart()[0]!));
+    expect(column(compaction, "compaction")).toBe(column(tool, "exec"));
+    expect(column(before, "before")).toBe(column(command, "list project files"));
+  }
 });
 
 it("puts the organism status and counts on the same row, with the review below", () => {

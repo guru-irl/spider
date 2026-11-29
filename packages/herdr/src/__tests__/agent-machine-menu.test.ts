@@ -26,11 +26,11 @@ function adapterModule() {
 function fixture(options: { projected?: ReturnType<typeof home>; enabled?: boolean; response?: Promise<ReturnType<typeof result>>; checking?: boolean } = {}) {
   const ui = createUiModules();
   const state = { projected: options.projected ?? home(), enabled: options.enabled ?? true,
-    pane: { ...capture }, labels: { ...labels } as Record<string, string> };
+    pane: { ...capture } as typeof capture | null, labels: { ...labels } as Record<string, string>, response: options.response };
   const shared = new Map<string, unknown>();
   const calls: string[][] = [], closed: string[] = [];
   const host = { props: () => ({ ...capture, overlay: 'agent-menu' }), appHome: () => '/fixture/app', checking: () => options.checking ?? false,
-    panes: () => [{ pane: 'focused-pane', terminal: 'other', focused: true }, state.pane], terminals: () => [{ address: capture.terminal, labels: state.labels }],
+    panes: () => [{ pane: 'focused-pane', terminal: 'other', focused: true }, ...(state.pane ? [state.pane] : [])], terminals: () => [{ address: capture.terminal, labels: state.labels }],
     readTextFile: async () => JSON.stringify(config), shared: (key: string) => shared.get(key), setShared: (key: string, value: unknown) => { shared.set(key, value); },
     theme: () => ({ foreground: '#eeeeee', muted: '#aaaaaa', hover: '#ffffff12', selected: '#ffffff14', popover: '#161618', working: '#eeeeee', blocked: '#f2c063', border: '#555555' }),
     closeOverlay: (overlay: string) => closed.push(overlay),
@@ -39,7 +39,7 @@ function fixture(options: { projected?: ReturnType<typeof home>; enabled?: boole
       calls.push(args);
       if (args[2] === 'status') return result(0, { enabled: state.enabled, role: 'hub', hubMachineId: hub, cached: true, available: true, complete: true,
         homes: [], peers: [{ machineId: box, alias: 'build-box' }], sessions: [state.projected] });
-      return options.response ?? result(0, moved);
+      return state.response ?? result(0, moved);
     },
   };
   const jobs: Promise<unknown>[] = [];
@@ -104,6 +104,23 @@ test('moving keeps one request in flight across two menus and publishes the conf
   finish(result(0, moved)); await Promise.all(h.jobs);
   expect(h.shared.get(`spider.agent-roam:${sessionId}`)).toMatchObject({ kind: 'complete', machineId: box, label: 'build-box', epoch: 6 });
   expect(h.closed).toContain('agent-menu');
+});
+
+test('a confirmed box Stop leaves Start in the open menu even if Herdr removes the finished pane', async () => {
+  let finish!: (r: ReturnType<typeof result>) => void;
+  const h = await readyMenu({ projected: home(box), response: new Promise(resolve => { finish = resolve; }) });
+  h.click('stop');
+  await vi.waitFor(() => expect(h.mutationCalls()).toHaveLength(1));
+  h.state.pane = null;
+  h.state.projected = home(box, 'stopped', 'stopped');
+  finish(result(0, success('stopped'))); await Promise.all(h.jobs);
+  expect(h.closed).toEqual([]);
+  expect(text(h.draw())).toContain('Start');
+  expect(text(h.draw())).not.toContain('Move agent to This computer');
+  h.state.response = Promise.resolve(result(0, success('running')));
+  h.click('start'); await Promise.all(h.jobs);
+  expect(h.mutationCalls().at(-1)).toEqual([config.roamCliPath, 'roam', 'start', sessionId, '--json']);
+  expect(h.closed).toEqual(['agent-menu']);
 });
 
 test('refuses to act after the clicked pane changes session', async () => {

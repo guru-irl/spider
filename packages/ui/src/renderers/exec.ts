@@ -39,7 +39,7 @@ export function renderExecCall(
 ): string[] {
   const verb = theme.fg("toolTitle", theme.bold(details.kind));
   const head = title ?? ` ${theme.fg("toolTitle", uiIcon(theme.iconStyle, "spider"))} ${verb}`;
-  const all = (details.commands ?? []).flatMap(command => command.split(/\r?\n/u));
+  const all = (details.commands ?? []).flatMap(command => terminalOutput(command).split("\n"));
   const preview = all.filter(command => command.trim());
   const shown = expanded && preview.length ? all : preview.slice(0, CALL_CAP);
   const indent = cardDetailIndent(theme.iconStyle);
@@ -104,7 +104,7 @@ export function renderExecResult(details: ExecDetails, ctx: RenderCtx): string[]
         ? ` ${statusIcon(theme, "on")} ${theme.fg("muted", `${timeoutLabel("outcome unknown")} · ${details.outLines} lines`)}`
         : ` ${statusIcon(theme, "on")} ${theme.fg("muted", `detached · pid ${d.pid ?? "?"} · exit unknown · ${details.outLines} lines so far`)}`,
       width, ""));
-    if (d.jobDir) out.push(trim(`${cardDetailIndent(theme.iconStyle)}${theme.fg("muted", `logs: ${d.jobDir}`)}`, width, ""));
+    if (d.jobDir) out.push(trim(`${cardDetailIndent(theme.iconStyle)}${theme.fg("muted", `logs: ${terminalOutput(d.jobDir)}`)}`, width, ""));
     // m-1: both sinks now word this row's receipt disclosure identically —
     // the model-facing text (actions/exec.ts's `shape()`) already says
     // "receipt: <path>  (recorded outcome when available)" for BOTH the
@@ -112,7 +112,7 @@ export function renderExecResult(details: ExecDetails, ctx: RenderCtx): string[]
     // different ("status: <path> (appears when it exits)") for `timeout`
     // only, even though the underlying uncertainty is the same shape.
     if (d.receipt) out.push(trim(
-      `${cardDetailIndent(theme.iconStyle)}${theme.fg("muted", `receipt: ${d.receipt}  (recorded outcome when available)`)}`,
+      `${cardDetailIndent(theme.iconStyle)}${theme.fg("muted", `receipt: ${terminalOutput(d.receipt)}  (recorded outcome when available)`)}`,
       width, ""));
     const preview = details.preview ?? [];
     const shown = expanded ? preview : preview.slice(-1);
@@ -138,11 +138,11 @@ export function renderExecResult(details: ExecDetails, ctx: RenderCtx): string[]
     meta.push("logs retained");
     out.push(trim(` ${icon} ${theme.fg("muted", meta.join(" · "))}`, width, ""));
     out.push(trim(
-      `${cardDetailIndent(theme.iconStyle)}${theme.fg("muted", `job dir: ${details.retained.jobDir}${details.retained.reason ? ` — ${details.retained.reason}` : ""}`)}`,
+      `${cardDetailIndent(theme.iconStyle)}${theme.fg("muted", `job dir: ${terminalOutput(details.retained.jobDir)}${details.retained.reason ? ` — ${terminalOutput(details.retained.reason)}` : ""}`)}`,
       width, ""));
     if (details.retained.receipt) {
       out.push(trim(
-        `${cardDetailIndent(theme.iconStyle)}${theme.fg("muted", `receipt: ${details.retained.receipt}  (recorded outcome when available)`)}`,
+        `${cardDetailIndent(theme.iconStyle)}${theme.fg("muted", `receipt: ${terminalOutput(details.retained.receipt)}  (recorded outcome when available)`)}`,
         width, ""));
     }
     const preview = details.preview ?? [];

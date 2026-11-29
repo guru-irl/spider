@@ -82,7 +82,7 @@ function nonblankLines(text: string): string[] { return text.split(/\r?\n/u).fil
 function textComponent(result: any, expanded = false, cleanOutput = false): Component {
   const blocks: any[] = Array.isArray(result?.content) ? result.content : [];
   const text = blocks.filter((b) => b?.type === "text" && typeof b.text === "string").map((b) => b.text as string).join("\n");
-  const raw = cleanOutput ? terminalOutput(text) : text;
+  const raw = terminalOutput(text);
   const lines = nonblankLines((expanded || cleanOutput ? raw : raw.replace(/\x1b\[[0-9;]*m/g, "")).trim());
   if (lines.length) lines[0] = lines[0].replace(/^(?:[ \t]*\x1b\[[0-9;]*m)*[ \t]*/u, prefix => prefix.replace(/[ \t]/gu, ""));
   return {
@@ -222,15 +222,15 @@ function renderSearch(t: T, rows: any, expanded: boolean, query: unknown): Compo
       const lines = [t.fg("dim", ` ${list.length} result${list.length === 1 ? "" : "s"}`)];
       for (const [i, hit] of list.entries()) {
         if (i > 0) lines.push("");
-        const kind = String(hit?.kind ?? "");
+        const kind = terminalOutput(String(hit?.kind ?? ""));
         const memory = kind === "memory";
-        const label = memory ? renderMemoryCategoryPill(adaptTheme(t), String(hit?.category ?? hit?.title ?? "memory"))
+        const label = memory ? renderMemoryCategoryPill(adaptTheme(t), terminalOutput(String(hit?.category ?? hit?.title ?? "memory")))
           : t.pill?.("muted", kind) ?? ` ${kind} `;
         const prefix = ` ${t.fg("dim", `${i + 1}.`)} ${label} `;
         const column = visibleWidth(prefix);
-        const source = hit?.source ? t.fg("dim", ` · ${String(hit.source)}`) : "";
-        let title = String(hit?.title || "untitled");
-        let snippet = String(hit?.snippet ?? "");
+        const source = hit?.source ? t.fg("dim", ` · ${terminalOutput(String(hit.source))}`) : "";
+        let title = terminalOutput(String(hit?.title || "untitled"));
+        let snippet = terminalOutput(String(hit?.snippet ?? ""));
         if (memory) ({ title, rest: snippet } = memorySearchText(snippet));
         let styledTitle = highlightSearch(t, title, terms, true);
         const available = Math.max(0, width - column);
@@ -710,12 +710,12 @@ function renderSpiderResultBody(
       || "Call failed (no error message)";
     const th = adaptTheme(t);
     if (action === "message" && ["queued", "broker-accepted", "unavailable", "refused"].includes(details?.delivery)) {
-      const d = toMessageDetails(context?.args, details, message);
+      const d = toMessageDetails(context?.args, details, terminalOutput(message));
       return { render: (width: number) => renderMessageResult(d, { theme: th, width, expanded }), invalidate() {} };
     }
-    const displayMessage = action === "todo"
+    const displayMessage = terminalOutput(action === "todo"
       ? message.replace(/\bsession "[0-9a-f]{8}(?:(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})?"/giu, "the selected session")
-      : isExecAction(action) ? terminalOutput(message) : message;
+      : message);
     return { render: (width: number) => renderErrorResult(displayMessage, { theme: th, width, expanded }), invalidate() {} };
   }
 

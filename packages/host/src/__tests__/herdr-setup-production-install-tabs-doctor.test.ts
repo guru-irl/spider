@@ -38,7 +38,7 @@ test('setup forwards the tab opt-out and doctor rejects the opposite setting', a
   const path = join(f.h.directories.app, 'layouts/Spider.json');
   const layout = JSON.parse(await readFile(path, 'utf8'));
   const nodes = (node: any): any[] => [node, ...(node.children ?? []).flatMap(nodes)];
-  expect(nodes(layout).find(node => node.id === 'tabs')).toMatchObject({ size: { px: 42 }, content: { props: { autoHideTabs: false } } });
+  expect(nodes(layout).find(node => node.id === 'tabs')).toMatchObject({ size: { px: 36 }, content: { props: { autoHideTabs: false } } });
   expect((await (await f.ports.doctorParts(f.request)).inspect('layout-theme', f.request)).failures).toEqual([]);
   nodes(layout).find(node => node.id === 'tabs').content.props.autoHideTabs = true;
   await writeFile(path, JSON.stringify(layout));

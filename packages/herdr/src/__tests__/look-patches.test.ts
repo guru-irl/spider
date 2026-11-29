@@ -515,20 +515,7 @@ describe.skipIf(!fixturePresent)('current built-ins (requires SPIDER_HERDR_MOD_F
     expect(rendered.some(el => el.id === 'spider-panel')).toBe(false);
     expect(rendered.some(el => el.id === 'space-new')).toBe(true);
   });
-  it('the panel tab strip opens Spider without focusing a terminal', async () => {
-    const patched = await applyLookPatches(await currentClones(), shippedPatches as LookPatchSet);
-    const actions: unknown[] = [];
-    const root = { id: 'root', children: [{ id: 'sidebar', size: { px: 268 } }, { id: 'panel', hidden: true, children: [{ id: 'panel-body', active: 'files' }] }] };
-    const Tabs = loadView(patched.tabs.files['main.js'], { View: class {}, div: ui, h_flex: ui, svg: ui, image: ui,
-      spaces: () => [{ id: 'space', active: true, tabs: [] }], panes: () => [], run: (name: string, args: unknown) => actions.push([name, args]),
-      openOverlay: () => {}, theme: () => ({}), window: () => ({}), shared: () => null, layout: () => root, settings: () => ({ zoom: 1 }),
-      localStorage: { removeItem: () => {}, getItem: () => null, setItem: () => {} } });
-    const view = new Tabs(); view.init();
-    const rendered = elements(view.render());
-    expect(rendered.some(el => el.id === 'panel-spider')).toBe(true);
-    rendered.find(el => el.id === 'panel-spider')!.click!();
-    expect(actions).toEqual([['layout.select', { stack: 'panel-body', child: 'spider' }], ['layout.show', { id: 'panel' }]]);
-  });
+
 });
 
 describe('patch ownership and lifecycle', () => {

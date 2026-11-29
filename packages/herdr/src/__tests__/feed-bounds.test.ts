@@ -50,6 +50,25 @@ it('accepts matching parent and run actions but rejects foreign or mismatched in
   for (const notice of invalid) expect(parseFeed(JSON.stringify({ ...feed, notifications: [notice] }))).toBeNull();
 });
 
+it('accepts legacy feeds without needs and the bounded phase 4 payload', async () => {
+  const feed = await fixture();
+  expect(parseFeed(JSON.stringify(feed))).not.toHaveProperty('needs');
+  for (const needs of [
+    { openDecisions: 0, waiting: false },
+    { openDecisions: 9999, waiting: true, decision: { id: 'd'.repeat(128), at: 1000, preview: '界'.repeat(106) + 'ab' }, status: { at: 2000, headline: '界'.repeat(80) } },
+  ]) expect(parseFeed(JSON.stringify({ ...feed, needs }))?.needs).toEqual(needs);
+});
+
+it('rejects oversized or malformed needs data rather than reporting a fresh zero', async () => {
+  const feed = await fixture(), base = { openDecisions: 2, waiting: true };
+  for (const needs of [null, [], {}, { ...base, openDecisions: 10000 }, { ...base, openDecisions: -1 }, { ...base, openDecisions: 1.5 },
+    { ...base, waiting: 'true' }, { ...base, unexpected: [] }, { ...base, decision: { id: 'd'.repeat(129), at: 1, preview: 'Preview' } },
+    { ...base, decision: { id: 'd', at: 1, preview: '界'.repeat(107) } }, { ...base, decision: { id: 'd', at: 1, preview: 'line\nbreak' } },
+    { ...base, decision: { id: '', at: 1, preview: 'Preview' } }, { ...base, decision: { id: 'd', at: 'now', preview: 'Preview' } },
+    { ...base, status: { at: 1, headline: '界'.repeat(81) } }, { ...base, status: { at: -1, headline: 'Headline' } }, { ...base, status: null },
+  ]) expect(parseFeed(JSON.stringify({ ...feed, needs })), JSON.stringify(needs)).toBeNull();
+});
+
 it('publishes the latest 64 job notices, not retired notices, without changing its input', async () => {
   const feed = await fixture();
   feed.notifications = Array.from({ length: 200 }, (_, i) => notice(feed, i));

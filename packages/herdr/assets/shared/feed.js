@@ -63,6 +63,16 @@ function utf8Size(text) {
   }
   return bytes;
 }
+const boundedLine = bytes => v => str(v) && utf8Size(v) <= bytes && !/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(v);
+const exactShape = (v, fields) => shape(v, fields) && Object.keys(v).every(key => Object.hasOwn(fields, key));
+const optional = check => v => v === undefined || check(v);
+const needs = optional(v => exactShape(v, {
+  openDecisions: n => count(n) && n <= 9999,
+  waiting: bool,
+  decision: optional(v => exactShape(v, { id: boundedLine(128), at: count, preview: boundedLine(320) })),
+  status: optional(v => exactShape(v, { at: count, headline: boundedLine(240) })),
+}));
+
 export function parseFeed(text) {
   if (typeof text !== 'string' || utf8Size(text) > 1024 * 1024) return null;
   try {
@@ -70,7 +80,7 @@ export function parseFeed(text) {
     if (!shape(feed, { version: v => v === 1, sessionId: str, generation: str, revision: count, updatedAt: count, owner,
       placement: nullable(placement), lifecycle: one(['live', 'closed']), status: v => shape(v, { native: state, effective: state, message: nullable(string) }),
       runs: rows(run), todos: rows(todo), triggers: array(trigger), pace, approvals: array(approval), notifications: array(notification),
-      ipc: nullable(v => shape(v, { address: str, capabilityFile: str })), errors: array(v => shape(v, { source: str, message: string })), monthCost })) return null;
+      ipc: nullable(v => shape(v, { address: str, capabilityFile: str })), errors: array(v => shape(v, { source: str, message: string })), monthCost, needs })) return null;
     if (feed.owner.sessionId !== feed.sessionId || feed.owner.generation !== feed.generation) return null;
     if (feed.runs.rows.some(r => r.ownerSessionId !== feed.sessionId) || feed.todos.rows.some(t => t.sessionId !== feed.sessionId)) return null;
     if (feed.notifications.some(n => n.kind === 'intentional' && (n.sessionId !== feed.sessionId || n.ownerAddress !== feed.owner.terminal.address))) return null;

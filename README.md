@@ -30,6 +30,8 @@ Group pi sessions in Herdr tabs and panes. The sidebar shows each session's suba
 
 The Spider panel shows what needs your attention and what's still on each session's todo list. When you send a command to a configured machine, its console appears under the agent that started it.
 
+Use the right rail to open Files, Changes, Sessions, or Notifications. Sessions shows todos, triggers, and usage. Notifications shows decisions and status updates for the active space when session feeds include them. Hover at the top of the work area to reveal the tabs.
+
 ![Herdr workspace with agent panes, a subagent viewer, and the Agents sidebar](docs/assets/readme/herdr.png)
 
 To set it up, run `/herdr-setup` in pi and follow the [Herdr setup guide](docs/guide/herdr.md#set-up-the-integration). Herdr is optional.

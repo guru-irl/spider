@@ -123,6 +123,19 @@ describe('generated glass layout', () => {
     expect(nodes(on).find(node => node.id === 'tabs').size).not.toEqual(nodes(off).find(node => node.id === 'tabs').size);
     expect(nodes(off).find(node => node.id === 'tabs')).toMatchObject({ size: { px: 36 }, window_drag: true, content: { props: { autoHideTabs: false } } });
   });
+  it('places a fixed square rail after flexible work and keeps the existing dock stack', async () => {
+    const input = JSON.parse(await readFile(new URL('./fixtures/herdr-0.1.18/layouts/main.json', import.meta.url), 'utf8'));
+    const before = structuredClone(input), rail = { feedRoot: '/fixture/feeds', modId: 'spider-rail' };
+    const result = buildGlassLayout(input, { ...names, release: '0.1.18', rail: 'spider-rail', props: { rail } });
+    const children = result.children as { id: string; size?: unknown }[];
+    expect(children.map(child => child.id)).toEqual(['sidebar', 'work', 'notification-rail']);
+    expect(children[1]?.size).toBeUndefined();
+    expect(result.resizable).toBe(false);
+    expect(children[2]).toMatchObject({ id: 'notification-rail', type: 'block', size: { px: 44 }, min: 44, max: 44, radius: 0, content: { mod: 'spider-rail', props: rail } });
+    expect(nodes(result).find(node => node.id === 'panel')).toMatchObject({ hidden: true, radius: 0, size: { px: 368 }, background: '#16161833', padding: 5 });
+    expect(nodes(result).find(node => node.id === 'panel-body').children.map((child: { id: string }) => child.id)).toEqual(['files', 'changes', 'spider']);
+    expect(input).toEqual(before);
+  });
   it('does not install the workspace status mod', async () => {
     const result = buildGlassLayout(await source(), names);
     expect(nodes(result).map(node => node.content?.mod).filter(Boolean)).not.toContain('workspace-status');

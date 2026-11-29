@@ -48,6 +48,10 @@ Unmodified 0.1.12 built-in sources and the stock layout are committed under
 `packages/herdr/src/__tests__/fixtures/herdr-0.1.12/` for compatibility tests.
 The recorded previous-look test assets retain excerpts from Herdr 0.1.11.
 
+### Material Symbols Sharp
+
+The Spider rail uses [Material Symbols Sharp](https://github.com/google/material-design-icons) by Google under the Apache License, Version 2.0. Spider converted the six outline glyphs to SVG and normalized their bounds. The [license](packages/herdr/assets/mods/spider-rail/LICENSE-APACHE-2.0.txt) ships beside the icons.
+
 ### iTerm2 Color Schemes
 
 ```text

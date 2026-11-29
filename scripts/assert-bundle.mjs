@@ -172,7 +172,7 @@ try {
   const assets = [
     'spaces/local.js', 'look/spaces-a-sidebar/agents-mod.json', 'agents/grouping.js', 'agents/connections.js', 'agents/console-groups.js',
     'shared/navigation.js', 'shared/presentations.js', 'shared/open-failure.js', 'picker/model.js', 'pane/park.js', 'pane/machine.js', 'pane/actions.js',
-    'machines/picker.js', 'machines/actions.js',
+    'machines/picker.js', 'machines/actions.js', 'agent-machine/main.js', 'agent-machine/roam-actions.js',
     'picker/main.js', 'picker/mod.json', 'picker/NOTICE', 'mods/spider/sound.js', 'toast/main.js', 'toast/main-0.1.18.js', 'toast/mod.json', 'toast/filter.js', 'toast/NOTICE',
     'look/spaces-a-sidebar/agents-0.1.13.json', 'look/spaces-a-sidebar/agents-0.1.16.json', 'look/spaces-a-sidebar/agents-0.1.18.json',
     'look/spaces-a-sidebar/spaces-0.1.13.json', 'look/spaces-a-sidebar/spaces-0.1.16.json', 'look/spaces-a-sidebar/spaces-0.1.18.json',

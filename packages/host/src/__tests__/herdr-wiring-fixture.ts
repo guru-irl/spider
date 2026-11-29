@@ -345,10 +345,11 @@ export async function installFixtureRuntime(f: Awaited<ReturnType<typeof mounted
   } finally { await ports.dispose(); }
 }
 
-export async function closePaneScenario(mode: 'fake' | 'hc', pane: 'observer' | 'console', beforeReadConsole?: () => void, forcedOrder?: 'inventory' | 'viewer-get' | 'viewer-rm' | 'payload-get' | 'actor-removes'): Promise<void> {
+export async function closePaneScenario(mode: 'fake' | 'hc', pane: 'observer' | 'console', beforeReadConsole?: () => void, forcedOrder?: 'inventory' | 'inventory-error' | 'viewer-get' | 'viewer-rm' | 'viewer-error' | 'payload-get' | 'actor-removes'): Promise<void> {
   const f = await mountedFixture(mode, 'tui', true, false, true, true);
   const { HerdrError } = await import('../../../herdr/src/client/parse.js');
   let removalStream: ReturnType<typeof f.h.hc.events> | undefined;
+  let restoreFault: (() => void) | undefined;
   const { writeFile, access } = await import('node:fs/promises');
   const gate = join(f.h.directories.remote, 'finish-payload');
   const started = join(f.h.directories.remote, 'payload-started');
@@ -405,12 +406,20 @@ export async function closePaneScenario(mode: 'fake' | 'hc', pane: 'observer' | 
       expect(target).toBeDefined();
     }, { timeout: 10000 });
     await vi.waitFor(() => access(started), { timeout: 10000 });
-    const transient = forcedOrder === 'inventory' ? await f.h.hc.run({ argv: [process.execPath, '-e', 'setInterval(() => {}, 1000)'], cwd: f.h.root, labels: {}, parent: null, outliveParent: true, background: true, noNotify: true }) : undefined;
+    const transient = forcedOrder === 'inventory' || forcedOrder === 'inventory-error' ? await hcCall('run', '', () => f.h.hc.run({ argv: [process.execPath, '-e', 'setInterval(() => {}, 1000)'], cwd: f.h.root, labels: {}, parent: null, outliveParent: true, background: true, noNotify: true })) : undefined;
     const original = (await inventory(transient ? async addresses => {
       expect(addresses).toContain(transient.address);
-      await kill(transient.address);
-      await remove(transient.address);
-    } : undefined)).find(t => t.labels['spider.kind'] === 'exec')!;
+      if (forcedOrder === 'inventory-error') {
+        await f.h.scenario({ steps: [{ argvPrefix: ['get', transient.address], once: true, exitCode: 3, stderr: { error: { kind: 'fixture-error', message: 'Injected inventory error' } } }] });
+      } else {
+        await kill(transient.address);
+        await remove(transient.address);
+      }
+    } : undefined)).find(t => t.labels['spider.kind'] === 'exec');
+    if (!original) {
+      if (pane === 'observer') await get(target!.address);
+      throw new Error('Exec terminal missing from inventory');
+    }
     expect((await get(original.address)).state).toBe('live');
     const id = (pane === 'console' ? `console:${target!.address}` : target!.labels['spider.job']) as never;
     const opened = await f.ipc!.openJob(id);
@@ -437,6 +446,11 @@ export async function closePaneScenario(mode: 'fake' | 'hc', pane: 'observer' | 
       if (current) expect(current.state).toBe('finished');
     }, { timeout: 5000 });
     if (forcedOrder === 'viewer-rm') await ifPresent(() => remove(opened.viewer));
+    if (forcedOrder === 'viewer-error') {
+      const realRemove = f.h.hc.rm.bind(f.h.hc);
+      const spy = vi.spyOn(f.h.hc, 'rm').mockImplementation(address => address === opened.viewer ? Promise.reject(new HerdrError('fixture-error', 'Injected viewer error')) : realRemove(address));
+      restoreFault = () => spy.mockRestore();
+    }
     await ifPresent(() => remove(opened.viewer));
     if (forcedOrder === 'payload-get') {
       await kill(original.address);
@@ -451,10 +465,12 @@ export async function closePaneScenario(mode: 'fake' | 'hc', pane: 'observer' | 
     // Cancellation needs the job monitor and cores to stay up until execution settles.
     abort.abort();
     await executing.catch(() => {});
+    restoreFault?.();
     await removalStream?.dispose().catch(() => {});
     await f.close().catch(() => {}); // Preserve the first scenario error.
     throw error;
   }
+  restoreFault?.();
   await removalStream?.dispose();
   await f.close();
   expect(await f.h.remainingOwnedResources()).toEqual([]);

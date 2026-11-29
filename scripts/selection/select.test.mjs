@@ -142,6 +142,25 @@ const fixture = ({ changes = [], files, records, unmapped, names, ...options } =
 const selected = result => Object.keys(result.selected).sort();
 const assertSelected = (result, ...files) => assert.deepEqual(selected(result), files.sort());
 
+test('the temporary serial list is a nonempty, sorted subset of the original old-path tests', () => {
+  // Frozen at introduction. Deletion PRs shrink the JSON; they do not add to this allowlist.
+  const original = new Set([
+    'barriers', 'freeze-journal', 'machine-move-socket', 'move-agent-guards', 'move-checkout',
+    'move-control-port', 'move-failure-detail', 'move-faults', 'move-finalization', 'move-ports',
+    'move-preflight-cause', 'move-recovery-refusal', 'move-runtime-service', 'move',
+    'prestage-diagnostics', 'private-transfer-diagnostics', 'pushed-move-evidence', 'unfrozen-move',
+  ].map(name => `packages/roam/src/__tests__/${name}.test.ts`));
+  const { _comment, files } = JSON.parse(readFileSync(new URL('./old-path-tests.json', import.meta.url), 'utf8'));
+  assert.match(_comment, /Temporary routing for old-path tests\. Deletion PRs shrink this list\. Step 4C deletes the list and the phase routing\./);
+  assert.ok(files.length > 0);
+  assert.deepEqual(files, [...new Set(files)].sort());
+  const rootFiles = new Set(selector.testInventory(process.cwd()));
+  for (const file of files) {
+    assert.ok(original.has(file), `${file} was not in the original old-path set`);
+    assert.ok(rootFiles.has(file), `${file} no longer exists in the root test inventory`);
+  }
+});
+
 test('runs the complete inventory on toolchain changes', async () => {
   for (const file of ['package.json', 'packages/one/package.json', 'package-lock.json', 'tsconfig.build.json', 'vitest.config.ts', '.nvmrc', '.node-version', '.tool-versions']) {
     const result = await fixture({ changes: [changed(file)] });

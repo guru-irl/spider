@@ -52,6 +52,10 @@ An unreadable global database or journal, or an unavailable store needed by
 unfinished work, prevents clearance. A missing or corrupt project store that no
 unfinished record names remains a warning; investigate it separately.
 
+Doctor reports two counts for recognized local entries in the global `intercom-routes` directory. **Attached** means the proof matches its mail row. **Detached** means the proof has no corresponding row, so it cannot authorize delivery. Neither count blocks the upgrade. Leave the proofs in place so Pi can deliver proved local mail when the recipient returns.
+
+A bridge proof, a record that does not match its row, changing evidence, or a nonempty ledger beside a non-global store still prevents clearance. There is no supported command to purge a live ledger. If you find real old pair state, use the saved pre-cut release's authorized pair revocation where applicable, prove closure on every affected endpoint, and follow the approved offline archive procedure above.
+
 If doctor cannot read the local identity, JSON reports `enabled: null`. This
 means **unknown**, not disabled. `spider roam status` reports unavailable in
 that case. An `enabled` flag alone does not prove that a service is running.

@@ -3,6 +3,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync
 import { join } from "node:path";
 import { paths } from "@spider/db-core";
 import { parseConfig } from "../config";
+import { runLocalDoctor } from "../local-diagnostics";
+import type { IntercomReadiness } from "../intercom-readiness";
 import { createIntercomRegistry } from "../intercom-registry";
 
 import { scenario, cleanupPairScenarios } from "./intercom-pair-fixture";
@@ -58,7 +60,7 @@ it("reports connector, host-key, legacy extension, broker feature and link issue
   }
   expect(calls).toEqual([["/fixture/connector", "check"]]); expect(readFileSync(settings, "utf8")).toBe(before);
   mkdirSync(join(root, "roam"), { recursive: true, mode: 0o700 }); writeFileSync(join(root, "roam", "config.json"), JSON.stringify(config), { mode: 0o600 });
-  const { runLocalDoctor } = await import("../local-diagnostics"); let explicit = 0;
+  let explicit = 0;
   const inspector = async () => { explicit++; return diagnostics; };
   await runLocalDoctor({ root, intercomDoctor: inspector }); expect(explicit).toBe(0);
   const report = await runLocalDoctor({ root, inspectIntercomDoctor: true, intercomDoctor: inspector });
@@ -156,7 +158,6 @@ it("reports failed positive intercom evidence during box preflight even while ro
   mkdirSync(join(root, "roam"), { recursive: true, mode: 0o700 });
   writeFileSync(join(root, "roam", "config.json"), JSON.stringify({ enabled: false, role: "box", machineId: B, hubMachineId: A,
     coreUnit: "fixture.service" }), { mode: 0o600 });
-  const { runLocalDoctor } = await import("../local-diagnostics");
   let calls = 0;
   const input = { root, inspectIntercomDoctor: true, async intercomReadiness() {
     calls++;
@@ -167,3 +168,44 @@ it("reports failed positive intercom evidence during box preflight even while ro
   expect(calls).toBe(1);
   expect(report.diagnostics).toContainEqual(expect.objectContaining({ severity: "block", reason: expect.stringContaining("intercom-legacy-drained: legacy-pending-asks") }));
 }, 5000);
+
+function offlineBox() {
+  const root = mkdtempSync(join(paths.scratch("worktree", process.cwd()), "icv0-")); roots.push(root);
+  mkdirSync(join(root, "roam"), { mode: 0o700 }); mkdirSync(join(root, "herdr"), { mode: 0o700 });
+  const save = (path: string, value: unknown) => writeFileSync(join(root, path), JSON.stringify(value), { mode: 0o600 });
+  save("roam/config.json", { enabled: true, role: "box", machineId: B, hubMachineId: A, coreUnit: "fixture.service" });
+  save("roam/intercom-v0.json", { version: 1, sendTo: [], acceptFrom: [{ machineId: A, alias: "hub" }] });
+  save("herdr/config.json", { mode: "core-only", enabled: true, globalRoot: root, agentDirectory: process.env.PI_CODING_AGENT_DIR ?? join(root, "agent"),
+    core: { binary: join(root, "hc"), config: join(root, "herdr.toml") }, shellRc: join(root, ".bashrc"), machines: [] });
+  const offline: IntercomReadiness = { intercomUnique: true, legacyDrained: false, federation: false,
+    intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-offline", federation: "intercom-broker-unavailable", otherExtensions: [] } };
+  return { root, save, offline, input: { root, inspectIntercomDoctor: true, supervisorAutostart: async () => "enabled" as const,
+    intercomReadiness: async () => offline } };
+}
+
+it("public v0 doctor warns on a drained offline box", async () => {
+  const { input, save } = offlineBox();
+  const report = await runLocalDoctor({ ...input, publicV0: true });
+  const intercom = report.diagnostics.filter(item => item.reason.startsWith("intercom-"));
+  expect(intercom).toContainEqual(expect.objectContaining({ severity: "warning", reason: expect.stringMatching(/^intercom-broker-offline:/) }));
+  expect(intercom.some(item => item.severity === "block")).toBe(false);
+  const legacy = await runLocalDoctor(input);
+  expect(legacy.diagnostics).toContainEqual(expect.objectContaining({ severity: "block", reason: expect.stringMatching(/^intercom-legacy-drained:/) }));
+  save("roam/intercom-v0.json", { version: 1, sendTo: [], acceptFrom: "invalid" });
+  const invalidRoutes = await runLocalDoctor({ ...input, publicV0: true });
+  expect(invalidRoutes.diagnostics).toContainEqual(expect.objectContaining({ severity: "block", reason: expect.stringMatching(/^intercom-legacy-drained:/) }));
+});
+
+it.each([
+  { legacy: "legacy-pending-asks", federation: "intercom-broker-unavailable", settings: "settings-unique" },
+  { legacy: "legacy-pending-asks-unavailable", federation: "intercom-broker-unavailable", settings: "settings-unique" },
+  { legacy: "intercom-socket-unsafe", federation: "intercom-socket-unsafe", settings: "settings-unique" },
+  { legacy: "legacy-drained-offline", federation: "intercom-broker-unavailable", settings: "settings-spider-duplicate" },
+])("public v0 doctor still blocks on unproved legacy drain: $legacy / $settings", async evidence => {
+  const { input, offline } = offlineBox();
+  const report = await runLocalDoctor({ ...input, publicV0: true, async intercomReadiness() {
+    return { ...offline, intercomUnique: evidence.settings === "settings-unique", intercomEvidence: { ...evidence, otherExtensions: [] } };
+  } });
+  expect(report.diagnostics.some(item => item.severity === "block" && item.reason.startsWith("intercom-"))).toBe(true);
+  expect(report.diagnostics.some(item => item.reason.startsWith("intercom-broker-offline:"))).toBe(false);
+});

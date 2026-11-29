@@ -95,10 +95,17 @@ export function buildGlassLayout(currentMain: unknown, names: CloneNames, instal
   const oldContent = oldActive?.content as Record<string, unknown> | undefined;
   const oldPane = oldContent?.pane as Record<string, unknown> | undefined;
   sidebar.background = '#00000000';
-  Object.assign(one('sidebar-lists'), edits.sidebarLists);
-  const spaces = one('spaces');
-  spaces.size = structuredClone(edits.spaces.size);
-  delete spaces.min;
+  // Custom layouts need not use the stock sidebar split. Only change the
+  // slots that the Spaces view can size and reconcile at runtime.
+  const child = (parent: Record<string, unknown> | undefined, id: string) =>
+    (parent?.children as Record<string, unknown>[] | undefined)?.find(node => node.id === id);
+  const lists = child(sidebar, 'sidebar-lists');
+  const spaces = child(lists, 'spaces');
+  if (lists && spaces && child(lists, 'agents')) {
+    Object.assign(lists, edits.sidebarLists);
+    spaces.size = structuredClone(edits.spaces.size);
+    delete spaces.min;
+  }
   work.padding = retained(oldWork, 'padding', 8, [0, 6]);
   work.gap = retained(oldWork, 'gap', 8, 6);
   column.children.push({ id: 'work-foot', type: 'row', size: { px: 6 }, children: [] });

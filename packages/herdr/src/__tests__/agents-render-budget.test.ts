@@ -261,18 +261,23 @@ it('can resolve parked owners without projecting their children', () => {
   void h.view.close();
 });
 
-it('0.1.18 sidebar draws the Agents separator and a child branch line', async () => {
+it('0.1.18 sidebar insets Agents and draws a square child branch', async () => {
   const h = fixture('0.1.18', 1, 0);
   const nodes = (node: any): any[] => node && typeof node === 'object' ? [node, ...(node.items ?? []).flatMap(nodes)] : [];
   try {
     await h.ready();
     const root = h.render();
-    expect(root.styles.border_t).toEqual([1]);
-    expect(root.styles.border_color).toEqual(['#2f2f32']);
+    expect(root.styles.pt).toEqual([8]);
+    expect(root.styles.border_t).toBeUndefined();
     const child = nodes(root).find(node => node.styles.id?.[0] === 'sub-live0');
     expect(child).toBeDefined();
-    expect(nodes(child).some(node => node.styles.border_l?.[0] === 1 && node.styles.border_b?.[0] === 1
-      && node.styles.border_color?.[0] === '#3a3a3d')).toBe(true);
+    const parts = nodes(child).filter(node => node.styles.bg?.[0] === '#3a3a3d');
+    const horizontal = parts.find(node => node.styles.h?.[0] === 1);
+    const vertical = parts.find(node => node.styles.w?.[0] === 1);
+    expect(horizontal).toBeDefined();
+    expect(vertical).toBeDefined();
+    expect(horizontal.styles.left).toEqual(vertical.styles.left);
+    expect(horizontal.styles.rounded_bl).toBeUndefined();
   } finally { await h.view.close(); }
 });
 

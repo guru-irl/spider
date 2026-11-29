@@ -126,6 +126,16 @@ describe('generated glass layout', () => {
     expect(build(result)).toEqual(result);
   });
 
+  it('leaves a custom sidebar without the stock split alone', async () => {
+    const stock = await source();
+    const sidebar = nodes(stock).find(node => node.id === 'sidebar');
+    const split = sidebar.children.find((node: { id: string }) => node.id === 'sidebar-lists');
+    sidebar.children.splice(sidebar.children.indexOf(split), 1, ...split.children);
+    const result = nodes(buildGlassLayout(stock, { ...names, release: '0.1.18' }));
+    expect(result.find(node => node.id === 'sidebar-lists')).toBeUndefined();
+    expect(result.find(node => node.id === 'spaces')).toMatchObject({ min: 90, size: { weight: 1 }, content: { mod: 'spider-spaces' } });
+  });
+
   it('reserves six pixels for tabs and keeps native window dragging', async () => {
     const result = buildGlassLayout(await source(), names);
     expect(nodes(result).find(node => node.id === 'tabs')).toMatchObject({ size: { px: 6 }, window_drag: true, content: { mod: 'spider-tabs', props: { autoHideTabs: true } } });

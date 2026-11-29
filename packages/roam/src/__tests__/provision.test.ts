@@ -203,8 +203,7 @@ it.each(["unit", "authorized-key"] as const)("legacy pair refusal detects an orp
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
   const content = artifact === "unit" ? "[Unit]\nDescription=old pair\n" : "ssh-ed25519 fixture-key spider-intercom:pair-1\n";
   writeFileSync(file, content, { mode: 0o600 });
-  const inspect = inspectLegacyPairUpgrade as unknown as (root: string, home: string) => ReturnType<typeof inspectLegacyPairUpgrade>;
-  f.value.legacyPairs = inspect(f.global, home).inventory.status;
+  f.value.legacyPairs = inspectLegacyPairUpgrade(f.global, { home }).inventory.status;
   f.state.verified = true;
   const outcome = await provision!(f.request(`orphan-${artifact}`, false, [], []), f.ports);
   expect({ code: outcome.code, reason: outcome.reason, consent: f.confirmations.length,

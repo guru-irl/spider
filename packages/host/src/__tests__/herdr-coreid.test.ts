@@ -127,7 +127,8 @@ test('a same-ID core return notifies once but stays inactive until reload', asyn
   try {
     const m = f.mounted(); await f.start(); const oldFeed = await readFile(f.feed, 'utf8');
     let outage = await crashFakeCore(f.h);
-    await m.guard({ toolName: 'bash', input: { command: 'true' } }); expect(m.enabled()).toBe(false);
+    await m.guard({ toolName: 'bash', input: { command: 'true' } });
+    await until(async () => !m.enabled(), 'core loss was not observed'); expect(m.enabled()).toBe(false);
     const calls = (await f.h.calls()).length;
     await delay(coreWatchIntervalMs + 200); expect((await f.h.calls()).length).toBe(calls); // Socket-only while absent: no hc autostart.
     await outage.recover();
@@ -138,6 +139,7 @@ test('a same-ID core return notifies once but stays inactive until reload', asyn
     expect(await m.guard({ toolName: 'bash', input: { command: 'ssh remote.invalid true' } })).toBeUndefined();
     await f.start(); expect(m.enabled(), f.notices.join('\n')).toBe(true);
     outage = await crashFakeCore(f.h); await m.guard({ toolName: 'bash', input: { command: 'true' } });
+    await until(async () => !m.enabled(), 'second core loss was not observed');
     await outage.recover();
     await until(async () => f.notices.filter(message => message === "Herdr is running again. Run /reload to reconnect this session to the sidebar and panes.").length === 2, 'no second recovery notice', 2500);
     // One recovery notice per outage: the reload reactivated Herdr, so the second outage notifies again.
@@ -151,10 +153,12 @@ test('after a recovery notice, session shutdown cancels the next inactive watche
   try {
     const m = f.mounted(); await f.start();
     let outage = await crashFakeCore(f.h); await m.guard({ toolName: 'bash', input: { command: 'true' } });
+    await until(async () => !m.enabled(), 'first core loss was not observed');
     await outage.recover();
     await until(async () => f.notices.includes("Herdr is running again. Run /reload to reconnect this session to the sidebar and panes."), 'no first recovery notice');
     f.nextSession(); await f.start(); expect(m.enabled(), f.notices.join('\n')).toBe(true);
     outage = await crashFakeCore(f.h); await m.guard({ toolName: 'bash', input: { command: 'true' } });
+    await until(async () => !m.enabled(), 'second core loss was not observed');
     await f.shutdown(); await outage.recover(); const calls = (await f.h.calls()).length;
     await delay(coreWatchIntervalMs + 500);
     expect(f.notices.filter(message => message === "Herdr is running again. Run /reload to reconnect this session to the sidebar and panes.")).toHaveLength(1);

@@ -1846,3 +1846,32 @@ it("explicit authenticated provisioning toggles only the enrolled hub's box flag
   await adapter.setEnabled(f.peer, hub, false);
   expect(JSON.parse(readFileSync(file, "utf8")).enabled).toBe(false);
 }, 5000);
+
+it.each([
+  { extra: { machineId: "33333333-3333-4333-8333-333333333333" }, valid: false },
+  { extra: { hubMachineId: "33333333-3333-4333-8333-333333333333" }, valid: false },
+  { extra: { coreId: "another-core" }, valid: false },
+  { extra: { unexpected: true }, valid: false },
+  { extra: {}, valid: true },
+])("requires the exact receipt after first-box switchover: $extra", async ({ extra, valid }) => {
+  const f = fixture(), hubMachineId = "22222222-2222-4222-8222-222222222222";
+  const peer = { ...f.peer, agentDir: f.agentDir }, events: string[] = [];
+  const firstBox = { version: 1 as const, alias: peer.alias, hubMachineId, machineId: peer.machineId, operationId: "op",
+    core: { local: "other-core", remote: "fixture-core" }, paths: { node: peer.node, core: peer.core, globalRoot: peer.globalRoot,
+      agentDir: f.agentDir, npmPrefix: f.npmPrefix } };
+  const adapter = create!({ ...f.options, peer, firstBox, transport: {
+    ...f.remote, async executeProvision(_target: Peer, request: Record<string, unknown>) {
+      events.push(String(request.action)); return { status: "migration-pending" };
+    },
+    transport: { ...f.remote.transport, async exec(_target: Peer, argv: readonly string[], options: { stdin: Buffer }) {
+      expect(argv).toEqual(["roam", "agent", "--v0", "setup"]);
+      expect(JSON.parse(options.stdin.toString("utf8"))).toEqual({ version: 1, machineId: peer.machineId, hubMachineId, coreId: "fixture-core", agentDir: f.agentDir });
+      events.push("setup");
+      return Buffer.from(JSON.stringify({ version: 1, kind: "v0-setup", machineId: peer.machineId, hubMachineId, coreId: "fixture-core", ...extra }));
+    } },
+  } });
+  const switched = adapter.switchover(peer, "op-1");
+  if (valid) await expect(switched).resolves.toEqual({ status: "migration-pending" });
+  else await expect(switched).rejects.toMatchObject({ code: "invalid-provision-reply" });
+  expect(events).toEqual(["switchover", "setup"]);
+});

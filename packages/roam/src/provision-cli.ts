@@ -6,13 +6,15 @@ import { homedir, userInfo } from "node:os";
 import { dirname, isAbsolute, join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline/promises";
-import type { Journal, Outcome } from "./contracts";
+import type { Journal, Outcome, Peer } from "./contracts";
 import { privateDirectory } from "@spider/herdr/sessions/registry";
 import { assertTestConfigPath } from "@spider/db-core";
 import { openJournal } from "./journal";
 import { readLocalIdentity } from "./runtime";
 import { loadHerdrConfig } from "./production-hub";
-import { createProvisionTransport } from "./transport";
+import { createProvisionTransport, observeProvisionRoute } from "./transport";
+import { readFirstBoxReservation, reserveFirstBox, type FirstBoxPaths, type FirstBoxReservation } from "./provision-first-box";
+import { assertFirstBoxNotRevoked, verifyFirstBoxPublication } from "./provision-config";
 import { createProductionProvisionPorts, setProvisionParticipation } from "./production-provision";
 import { provision, provisionSelectionDigest } from "./provision";
 import { RELEASE_ENTRIES } from "./release-request";
@@ -24,7 +26,7 @@ import { isPermissionTighteningCount, MAX_PERMISSION_TIGHTENINGS, isAgentModeRep
 
 interface ConsentRequest { operationId: string; target: string; machineId: string; hubMachineId: string;
   files: readonly { path: string; size: number; mode: number }[]; releaseHash: string; providers?: readonly string[]; selectionDigest?: string;
-  settingsFingerprint?: string | null; settingsKeys?: readonly string[]; useDestinationAuth?: boolean; replaceCorePin?: boolean }
+  settingsFingerprint?: string | null; settingsKeys?: readonly string[]; useDestinationAuth?: boolean; replaceCorePin?: boolean; firstBoxContext?: string }
 interface ConsentPorts { tty: boolean; yes: boolean; consent: string | null; consentedProviders?: readonly string[];
   actor: string; now(): number; ask(text: string): Promise<string> }
 function consentOperation(request: ConsentRequest) {
@@ -33,7 +35,8 @@ function consentOperation(request: ConsentRequest) {
       providers.some(name => !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(name))) throw new Error("provision-provider-invalid");
   return { id: request.operationId, kind: "provision-cli", machineId: request.machineId, expectedEpoch: null,
     args: { target: request.target, hubMachineId: request.hubMachineId, files: request.files.map(row => ({ ...row })), releaseHash: request.releaseHash, providers, ...(request.useDestinationAuth ? { useDestinationAuth: true } : {}), ...(request.replaceCorePin ? { replaceCorePin: true } : {}),
-      ...(request.selectionDigest ? { selectionDigest: request.selectionDigest } : {}) } };
+      ...(request.selectionDigest ? { selectionDigest: request.selectionDigest } : {}),
+      ...(request.firstBoxContext ? { firstBoxContext: request.firstBoxContext } : {}) } };
 }
 export async function confirmProvision(journal: Journal, request: ConsentRequest, ports: ConsentPorts): Promise<boolean> {
   const operation = consentOperation(request), providers = operation.args.providers;
@@ -51,7 +54,12 @@ export async function confirmProvision(journal: Journal, request: ConsentRequest
   }
   const extra = providers.filter(name => name !== "github-copilot");
   const supplied = [...(ports.consentedProviders ?? [])].sort();
-  const approved = ports.tty ? /^(?:y|yes)$/i.test((await ports.ask(request.useDestinationAuth ? `Use the destination sign-in on ${request.target} without copying hub authentication and install this release? This permits box roaming participation when the hub is enabled. [y/N] ` : `Copy copilot-auth${extra.length ? ` and credentials for ${extra.join(", ")}` : ""} to ${request.target} and install this release? This permits box roaming participation when the hub is enabled. [y/N] `)).trim())
+  const install = request.useDestinationAuth
+    ? `Use the destination sign-in on ${request.target} without copying hub authentication and install this release?`
+    : `Copy copilot-auth${extra.length ? ` and credentials for ${extra.join(", ")}` : ""} to ${request.target} and install this release?`;
+  const participation = request.firstBoxContext ? "Run enable locally on the box as a separate step."
+    : "This permits box roaming participation when the hub is enabled.";
+  const approved = ports.tty ? /^(?:y|yes)$/i.test((await ports.ask(`${install} ${participation} [y/N] `)).trim())
     : ports.yes && (request.useDestinationAuth || ports.consent === "copilot-auth") && JSON.stringify(supplied) === JSON.stringify(extra);
   if (!approved) return false;
   journal.record(request.operationId, "human-consent", { actor: ports.actor, at: ports.now(), operationId: request.operationId,
@@ -148,19 +156,45 @@ function presentInventory(preview: ProvisionPreview, out: (text: string) => void
   for (const warning of preview.warnings) out(`${safe(warning)}\n`);
 }
 export interface ProvisionCliRequest { root: string; target: string; release?: string; yes: boolean; consent: string | null; operationId?: string;
-  skills?: readonly string[]; consentedProviders?: readonly string[]; noSettings?: boolean; useDestinationAuth?: boolean; replaceCorePin?: boolean }
+  skills?: readonly string[]; consentedProviders?: readonly string[]; noSettings?: boolean; useDestinationAuth?: boolean; replaceCorePin?: boolean; enroll?: FirstBoxPaths }
 export async function runProvisionCli(input: ProvisionCliRequest, io: { out(text: string): void; err(text: string): void }, options: {
   bundleUrl?: URL; tty?: boolean; ask?(text: string): Promise<string>;
 } = {}): Promise<Outcome<ProvisionResult>> {
   let operationId = input.operationId ?? "";
-  const refused = (code: 1 | 3, reason: string): Outcome<ProvisionResult> => ({ code, reason, operationId, home: null, epoch: null, repairCommand: null, value: null });
+  const refused = (code: 1 | 2 | 3, reason: string): Outcome<ProvisionResult> => ({ code, reason, operationId, home: null, epoch: null, repairCommand: null, value: null });
+  const retryEnrollment = () => io.err("Repeat first-box provision with the original --enroll options and operation ID.\n");
   try {
     const config = readLocalIdentity(input.root); if (config.role !== "hub") throw new Error("provision-requires-hub");
     io.out(`Provisioning installs and verifies the release without changing the box's roaming service.${config.enabled ? "" : " The hub is disabled, so provisioning leaves box participation disabled."}\n`);
     const configured = config.peers.find(peer => peer.alias === input.target || peer.machineId === input.target);
-    if (!configured) throw new Error("provision-target-unavailable");
+    if (!input.enroll && !configured) throw new Error("provision-target-unavailable");
     const tty = options.tty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY);
     if (!tty && !(input.yes && (input.useDestinationAuth || input.consent === "copilot-auth"))) throw new Error("provision-consent-required");
+    let firstBox: FirstBoxReservation | undefined, herdr: ReturnType<typeof loadHerdrConfig> | undefined;
+    if (input.enroll) {
+      if (!input.useDestinationAuth || input.consent !== null || input.skills?.length || input.consentedProviders?.length || input.noSettings || input.replaceCorePin) {
+        return refused(2, "invalid-provision-arguments");
+      }
+      if (!config.enabled) throw new Error("provision-enroll-requires-enabled-hub");
+      const saved = await readFirstBoxReservation(input.root);
+      if (saved && saved.alias !== input.target || !saved && config.peers.length) throw new Error("provision-first-box-conflict");
+      if (saved) {
+        operationId = saved.operationId;
+        assertFirstBoxNotRevoked(input.root, saved.machineId);
+      }
+      herdr = loadHerdrConfig(input.root);
+      let core: FirstBoxReservation["core"];
+      try { core = await observeProvisionRoute({ binary: herdr.core.binary, env: process.env }, input.target); }
+      catch (error) {
+        const code = error && typeof error === "object" && "code" in error ? error.code : null;
+        const known = typeof code === "string" && ["machine-not-found", "machine-ambiguous", "machine-disconnected", "machine-is-local"].includes(code);
+        if (!saved && known) throw new Error("provision-target-unavailable");
+        throw new Error("provision-core-unverified");
+      }
+      firstBox = await reserveFirstBox(input.root, { alias: input.target, paths: input.enroll, core, operationId: input.operationId });
+      operationId = firstBox.operationId;
+      assertFirstBoxNotRevoked(input.root, firstBox.machineId);
+    }
     const agentRoot = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
     let size: number | undefined;
     if (!input.useDestinationAuth) {
@@ -191,16 +225,17 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: { out(text
       io.err(`Provider consent required: ${extra.map(safe).join(", ") || "none"}.\n`);
       throw new Error("provision-provider-consent-required");
     }
-    operationId = input.operationId ?? randomUUID();
+    operationId = firstBox?.operationId ?? input.operationId ?? randomUUID();
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(operationId)) throw new Error("invalid-provision-operation");
     const journal = openJournal(join(input.root, "roam", "journal.db"));
     const completed = journal.read(operationId).find(row => row.action === "provision-completed")?.result;
     const done = journal.read(`${operationId}-install`).find(row => row.action === "done")?.result;
     const consent = journal.read(operationId).find(row => row.action === "human-consent")?.result;
+    const replay = !!completed || !!firstBox && !!done;
     if (completed && (typeof completed.releaseHash !== "string" || !/^[a-f0-9]{64}$/.test(completed.releaseHash) ||
         typeof completed.contextDigest !== "string" || !/^[a-f0-9]{64}$/.test(completed.contextDigest) ||
-        completed.installOperationId !== `${operationId}-install` || consent?.releaseHash !== completed.releaseHash ||
-        done?.code !== 0 || done.operationId !== `${operationId}-install` || !["installed", "installed-hosting-disabled"].includes(String(done.reason)) ||
+        completed.installOperationId !== `${operationId}-install` || consent?.releaseHash !== completed.releaseHash) ||
+        replay && (done?.code !== 0 || done.operationId !== `${operationId}-install` || !["installed", "installed-hosting-disabled"].includes(String(done.reason)) ||
         !done.value || typeof done.value !== "object" || Array.isArray(done.value) || typeof done.value.hostingReady !== "boolean" ||
         done.value.permissionTightenings != null && !isPermissionTighteningCount(done.value.permissionTightenings))) throw new Error("invalid-journal-result");
     const pinned = completed ? { file: join(input.root, "roam", "provision-source", operationId, "release.tgz"), sha256: completed.releaseHash as string }
@@ -210,41 +245,53 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: { out(text
       try { if (supplied.sha256 !== pinned.sha256) throw new Error("release-arguments-changed"); }
       finally { supplied.bytes.fill(0); }
     }
-    const npmPrefix = posix.dirname(posix.dirname(configured.pi));
-    if (configured.pi !== posix.join(npmPrefix, "bin", "pi")) throw new Error("provision-destination-unavailable");
-    if (!configured.agentDir && posix.basename(npmPrefix) !== ".local") throw new Error("provision-agent-directory-required");
+    const npmPrefix = firstBox?.paths.npmPrefix ?? posix.dirname(posix.dirname(configured!.pi));
+    if (configured && !firstBox && configured.pi !== posix.join(npmPrefix, "bin", "pi")) throw new Error("provision-destination-unavailable");
+    if (!firstBox && !configured?.agentDir && posix.basename(npmPrefix) !== ".local") throw new Error("provision-agent-directory-required");
     const releaseRoot = posix.join(npmPrefix, "spider-releases", pinned.sha256, "node_modules", "@guru-irl", "spider");
-    const peer = { ...configured, cli: posix.join(releaseRoot, "dist", "roam", "cli.mjs") };
-    const herdr = loadHerdrConfig(input.root);
-    const transport = createProvisionTransport({ binary: herdr.core.binary, env: process.env, enrolled: [peer] }, journal);
-    const home = configured.agentDir ? await transport.probeHome(peer) : posix.dirname(npmPrefix);
-    const agentDir = configured.agentDir ?? posix.join(home, ".pi", "agent");
+    const cli = posix.join(releaseRoot, "dist", "roam", "cli.mjs");
+    const peer: Peer = firstBox ? { machineId: firstBox.machineId, alias: firstBox.alias, node: firstBox.paths.node, core: firstBox.paths.core,
+      globalRoot: firstBox.paths.globalRoot, agentDir: firstBox.paths.agentDir, pi: posix.join(npmPrefix, "bin", "pi"), cli,
+      ...(firstBox.paths.coreUnit ? { coreUnit: firstBox.paths.coreUnit } : {}) } : { ...configured!, cli };
+    herdr ??= loadHerdrConfig(input.root);
+    const transport = createProvisionTransport({ binary: herdr.core.binary, env: process.env, enrolled: [peer] }, journal, firstBox);
+    let home: string;
+    try { home = peer.agentDir ? await transport.probeHome(peer) : posix.dirname(npmPrefix); }
+    catch (error) { if (firstBox) throw new Error("provision-core-unverified"); throw error; }
+    const agentDir = peer.agentDir ?? posix.join(home, ".pi", "agent");
     const destination = { home, agentDir, npmPrefix, supervisor: posix.join(releaseRoot, "dist", "roam", "supervisor.mjs") };
     const contextDigest = createHash("sha256").update(JSON.stringify({ peer, destination, hubMachineId: config.machineId,
-      agentRoot, limits: config.limits, coreUnit: peer.coreUnit, ...(input.replaceCorePin ? { replaceCorePin: true } : {}) })).digest("hex");
+      agentRoot, limits: config.limits, coreUnit: peer.coreUnit, ...(firstBox ? { core: firstBox.core } : {}), ...(input.replaceCorePin ? { replaceCorePin: true } : {}) })).digest("hex");
     const files = [...(size === undefined ? [] : [{ path: "auth.json", size, mode: 0o600 }]), ...selectedFiles];
     io.out(`Operation: ${operationId}\nRelease SHA-256: ${pinned.sha256}\n`);
     for (const file of files) io.out(`Selected ${safe(file.path)}: ${file.size} bytes, mode ${file.mode.toString(8)}. Destination: ${safe(posix.join(agentDir, file.path))}\n`);
-    const request: ConsentRequest = { operationId, target: peer.alias, machineId: peer.machineId, hubMachineId: config.machineId, files, releaseHash: pinned.sha256, providers, selectionDigest, useDestinationAuth: input.useDestinationAuth, replaceCorePin: input.replaceCorePin };
+    const request: ConsentRequest = { operationId, target: peer.alias, machineId: peer.machineId, hubMachineId: config.machineId, files, releaseHash: pinned.sha256, providers, selectionDigest, useDestinationAuth: input.useDestinationAuth, replaceCorePin: input.replaceCorePin,
+      ...(firstBox ? { firstBoxContext: contextDigest } : {}) };
     // Reserve the byte identity before any remote observation. Consent itself is recorded after inventory.
     journal.begin(consentOperation(request));
     if (completed && completed.contextDigest !== contextDigest) throw new Error("Operation ID already has different arguments");
-    if (completed) {
+    if (replay) {
       const repairs = (done!.value as Record<string, unknown>).privateModeRepairs;
       if (repairs !== undefined && !isAgentModeRepairs(repairs, home, agentDir)) throw new Error("invalid-journal-result");
-      try { await setProvisionParticipation({ root: input.root, hubMachineId: config.machineId, peer, ready: null, journal, transport }); }
-      catch { io.err("provision-participation-unconfirmed. Retry provisioning or run spider roam disable.\n"); return refused(3, "provision-participation-unconfirmed"); }
+      if (firstBox) {
+        try { await verifyFirstBoxPublication(input.root, peer, firstBox); }
+        catch { throw new Error("provision-peer-publication-unconfirmed"); }
+        if (!completed) journal.record(operationId, "provision-completed", { installOperationId: `${operationId}-install`, releaseHash: pinned.sha256, contextDigest });
+      } else {
+        try { await setProvisionParticipation({ root: input.root, hubMachineId: config.machineId, peer, ready: null, journal, transport }); }
+        catch { io.err("provision-participation-unconfirmed. Retry provisioning or run spider roam disable.\n"); return refused(3, "provision-participation-unconfirmed"); }
+      }
       await removeProvisionSource(input.root, operationId);
       const saved = done!.value as { hostingReady: boolean; permissionTightenings?: number | null };
       const permissionTightenings = saved.permissionTightenings ?? null;
       reportPermissionTightening(permissionTightenings, io.out);
       io.out(`${safe(done!.reason as string)}\n`);
       reportDestinationEnable(peer.alias, io.out);
-      return { code: 0, reason: done!.reason as string, operationId: done!.operationId as string, home: null, epoch: null, repairCommand: null,
-        value: { hostingReady: saved.hostingReady, permissionTightenings, ...(repairs !== undefined ? { privateModeRepairs: repairs } : {}) } };
+      return { code: 0, reason: done!.reason as string, operationId: firstBox ? operationId : done!.operationId as string, home: null, epoch: null, repairCommand: null,
+        value: { hostingReady: saved.hostingReady, permissionTightenings, ...(firstBox ? { installedCli: peer.cli } : {}), ...(repairs !== undefined ? { privateModeRepairs: repairs } : {}) } };
     }
     let shownSettings: { fingerprint: string | null; keys: readonly string[] } = { fingerprint: null, keys: [] };
-    const ports = createProductionProvisionPorts({ root: input.root, hubMachineId: config.machineId, peer, operationId: `${operationId}-install`, transport, journal, limits: config.limits,
+    const ports = createProductionProvisionPorts({ firstBox, root: input.root, hubMachineId: config.machineId, peer, operationId: `${operationId}-install`, transport, journal, limits: config.limits,
       source: { agentRoot, releaseFile: pinned.file, piProviders: input.useDestinationAuth ? [] : ["github-copilot"] }, destination,
       release: { pi: "1.2.0", intercom: "spider-owned", spiderSha256: pinned.sha256, nodeRange: "22.23.4 || 26.4.0" },
       async present(preview) { shownSettings = { fingerprint: preview.settingsFingerprint, keys: [...preview.settingsKeys] }; presentInventory(preview, io.out); },
@@ -262,7 +309,7 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: { out(text
       io.out(`Core pin replaced. Previous identity SHA-256: ${hash(replaced.oldCoreId)}. New identity SHA-256: ${hash(replaced.newCoreId)}.\n`);
     }
     const target = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,255}$/.test(peer.alias) ? peer.alias : peer.machineId;
-    if (["core-pin-changed", "core-pin-conflict", "core-pin-in-use"].includes(result.reason)) {
+    if (!firstBox && ["core-pin-changed", "core-pin-conflict", "core-pin-in-use"].includes(result.reason)) {
       const retry = result.repairCommand ?? `spider roam provision ${target} --replace-core-pin`;
       io.err("Finish or undo moves and move homes off the box first. Run spider roam disable on the hub and locally on the box.\n");
       io.err("If an owned legacy supervisor is still active, follow the approved old-release stop procedure in docs/guide/roaming-upgrade.md#stop-an-owned-legacy-supervisor.\n");
@@ -277,18 +324,24 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: { out(text
       journal.record(operationId, "provision-completed", { installOperationId: `${operationId}-install`, releaseHash: pinned.sha256, contextDigest });
       await removeProvisionSource(input.root, operationId);
     }
-    if (result.reason === "release-pending") {
+    if (result.reason === "release-pending" && !firstBox) {
       const repairCommand = `spider roam provision ${target} --operation-id ${operationId}`;
       io.err(`Installation is still finishing on ${safe(peer.alias)}. Rerun ${repairCommand} with the same options to confirm.\n`);
       return { ...result, repairCommand };
     }
     if (result.reason === "npm-not-found") io.err(`Cannot find npm at ${safe(posix.join(posix.dirname(peer.node), "npm"))} on ${safe(peer.alias)}. Install npm next to the configured Node executable, or update the peer's node path. Retry with a new operation ID.\n`);
     if (result.reason === "npm-install-failed") io.err(`The destination's ${safe(posix.join(peer.globalRoot, "roam", "provision", `${operationId}-install`, "release-receipt.json"))} contains structured npm failure details. Fix the installation error, then retry with a new operation ID.\n`);
-    if (["peer-core-unit-required", "peer-core-unit-ambiguous"].includes(result.reason)) io.err("Set coreUnit on this destination's peer entry in the hub roaming config, then retry.\n");
+    if (!firstBox && ["peer-core-unit-required", "peer-core-unit-ambiguous"].includes(result.reason)) io.err("Set coreUnit on this destination's peer entry in the hub roaming config, then retry.\n");
     if (result.code === 0 && result.value) reportPermissionTightening(result.value.permissionTightenings, io.out);
     (result.code === 0 ? io.out : io.err)(`${safe(result.reason)}\n`);
     if (result.code === 0) reportDestinationEnable(peer.alias, io.out);
-    return result;
+    if (!firstBox) return result;
+    const uncertain = result.code === 3 || ["core-unavailable", "machine-not-found", "machine-ambiguous", "cli-timeout", "cli-aborted",
+      "cli-exit", "spawn-error", "reply-too-large", "invalid-reply", "provision-lock-unavailable"].includes(result.reason);
+    if (uncertain) retryEnrollment();
+    return { ...result, code: uncertain ? 3 : result.code, operationId,
+      repairCommand: result.reason === "destination-permissions-unsafe" ? result.repairCommand : null,
+      value: result.code === 0 && result.value ? { ...result.value, installedCli: peer.cli } : null };
   } catch (error) {
     if (error instanceof SelectedFilesError) {
       const files = error.files.filter(file => file.length <= 4096 && !/[\u0000-\u001f\u007f]/.test(file));
@@ -298,6 +351,13 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: { out(text
     const message = error instanceof Error ? error.message : "";
     const named = /^(?:provision-|copilot-auth-|release-|installed-build-|invalid-provision-)[a-z-]+$/.test(message) ? message
       : message === "Operation ID already has different arguments" ? "provision-operation-arguments-changed" : "provision-unavailable";
-    io.err(`${named}.${named === "provision-requires-hub" ? " Run this command on the Mac hub." : ""}\n`); return refused(1, named);
+    const lockCode = error && typeof error === "object" && "code" in error && typeof error.code === "string" ? error.code : "";
+    const lockPending = /^lock-/.test(lockCode) || lockCode === "invalid-lock-ticket";
+    const uncertain = !!input.enroll && (lockPending || ["provision-core-unverified", "provision-core-changed", "provision-revocations-unverified",
+      "provision-peer-publication-unconfirmed"].includes(named));
+    const reason = input.enroll && lockPending ? "provision-lock-unavailable" : input.enroll && message === "machine-revoked" ? message : named;
+    io.err(`${reason}.${reason === "provision-requires-hub" ? " Run this command on the Mac hub." : ""}\n`);
+    if (uncertain && operationId) retryEnrollment();
+    return refused(uncertain ? 3 : 1, reason);
   }
 }

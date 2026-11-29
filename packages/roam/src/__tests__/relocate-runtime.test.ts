@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, delimiter } from "node:path";
+import * as bytesClient from "../../../herdr/src/client/bytes";
+import * as liveness from "../../../herdr/src/client/liveness";
 import * as hcApi from "@spider/herdr/client/hc";
 import type { CoreIdentity } from "@spider/herdr/contracts";
 import { processStartIdentity } from "@spider/herdr/jobs/handoff";
@@ -18,7 +20,12 @@ import { recordLocation } from "@spider/db-core/roam/catalog";
 import * as seedApi from "@spider/db-core/roam/seed";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import type { InstalledSession, RelocateAdapterOptions, RelocateHome, RelocatePlan, RunningHome, SessionId, SessionPlacement } from "../relocate/types";
+import type { Peer, RoamConfig } from "../contracts";
 import { DEFAULT_LIMITS, disabledIntercom } from "../contracts";
+import { readLocalIdentity } from "../runtime";
+import { startV0Hub } from "../relocate/runtime";
+import { requestV0Services } from "../relocate/service";
+import { revokeMachine } from "../revocation";
 import { openJournal } from "../journal";
 import { createLocalRuntime, createLocalIO, localLaunchEnvironment, seedLocalPlacement, type LocalIO } from "../relocate/local";
 import { createRelocateAdapters } from "../relocate/adapters";
@@ -845,4 +852,72 @@ describe("v0 local runtime",()=>{
   f.setLock({identity:{pid:42,startIdentity:"pi-42"},bootId:"boot",pendingOperationId:null,pendingFile:null,pendingCoreId:null,operationId:null});f.setProbe({kind:"live",startIdentity:"other",pi:true});
   expect((await local.confirm(f.home,f.placement)).ok).toBe(false);
  });
+});
+
+it("live hub resolves the first peer without restarting its listener", async () => {
+  const local = createReplica("global", hub); fixtures.push(local);
+  const scratch = join(process.cwd(), ".spider/scratch");
+  mkdirSync(scratch, { recursive: true });
+  const root = mkdtempSync(join(scratch, "r")), roam = join(root, "roam"), configFile = join(roam, "config.json");
+  fixtures.push({ close: () => rmSync(root, { recursive: true, force: true }) });
+  mkdirSync(roam, { mode: 0o700 });
+  const config: RoamConfig = { enabled: true, role: "hub", machineId: hub, hubMachineId: hub, peers: [], coreUnit: "launchd",
+    discoveryRoots: [], syncMs: 120_000, limits: DEFAULT_LIMITS, intercom: disabledIntercom() };
+  const writeConfig = (value: unknown) => {
+    writeFileSync(`${configFile}.new`, JSON.stringify(value), { mode: 0o600 }); renameSync(`${configFile}.new`, configFile);
+  };
+  writeFileSync(join(roam, "machine.json"), JSON.stringify({ machineId: hub }), { mode: 0o600 });
+  writeConfig(config);
+  const peer: Peer = { machineId: box, alias: "build-box", node: "/home/demo/bin/node", pi: "/home/demo/bin/pi",
+    cli: "/home/demo/cli.mjs", core: "/home/demo/bin/hc", globalRoot: "/home/demo/spider", agentDir: "/home/demo/agent" };
+  vi.stubEnv("HC_SOCKET", join(root, "hc.sock")); vi.stubEnv("HC_SESSION", "live-roster");
+  vi.spyOn(liveness, "requireCoreAvailable").mockResolvedValue(undefined);
+  vi.spyOn(hcApi, "invokeCli").mockImplementation(async (_binary, argv) => argv[0] === "server"
+    ? { core: { id: "local-core" }, version: "0.1.16" }
+    : { machines: [{ name: "build-box", id: "box-core", state: "connected" }] });
+  let removeDuringResolve = false;
+  const calls: string[] = [];
+  vi.spyOn(bytesClient, "invokeBytes").mockImplementation(async (_binary, argv, _env, options) => {
+    expect(argv.slice(0, 3)).toEqual(["exec", "--on", "build-box"]);
+    if (argv.includes("cat")) {
+      calls.push("identity");
+      if (removeDuringResolve) writeConfig(config);
+      return Buffer.from(JSON.stringify({ machineId: box }));
+    }
+    expect(argv.slice(-3)).toEqual(["roam", "agent", "--v0"]);
+    const request = JSON.parse(options.stdin!.toString("utf8"));
+    calls.push(request.operation.kind);
+    return Buffer.from(JSON.stringify({ ok: true, value: { version: 1, outcome: { code: 1, reason: "box-not-ready",
+      operationId: request.operation.id, home: null, epoch: null, repairCommand: null, value: null } } }));
+  });
+  const ticks = new Map<() => void, number>();
+  const running = await startV0Hub(root, { openCore: () => ({ root, config, db: local.db, close() {} }), readConfig: readLocalIdentity,
+    clock: { now: Date.now, later(ms, fn) { ticks.set(fn, ms); return () => { ticks.delete(fn); }; } } });
+  const tickConfig = () => {
+    const tick = [...ticks].find(([, ms]) => ms === 1000)?.[0];
+    expect(tick).toBeDefined(); ticks.delete(tick!); tick!();
+  };
+  const listener = join(roam, "relocate.sock"), inode = lstatSync(listener).ino, client = requestV0Services(root);
+  try {
+    await expect(client.sync({ machineId: box })).resolves.toMatchObject({ code: 2, reason: "machine-not-enrolled" });
+    expect(calls).toEqual([]);
+    writeConfig({ ...config, peers: [peer] });
+    tickConfig(); tickConfig();
+    expect([...ticks.values()].filter(ms => ms === 0)).toEqual([0]);
+    await expect(client.sync({ machineId: box })).resolves.toMatchObject({ reason: "Synchronization needs attention" });
+    expect(calls).toEqual(["identity", "stores"]);
+    expect(lstatSync(listener).ino).toBe(inode);
+    removeDuringResolve = true;
+    await expect(client.sync({ machineId: box })).resolves.toMatchObject({ reason: "Synchronization needs attention" });
+    expect(calls).toEqual(["identity", "stores", "identity"]);
+    await expect(client.sync({ machineId: box })).resolves.toMatchObject({ code: 2, reason: "machine-not-enrolled" });
+    const journal = openDb(join(roam, "journal.db"));
+    try { revokeMachine(journal, box); } finally { journal.close(); }
+    writeConfig({ ...config, peers: [peer] });
+    await expect(client.sync({ machineId: box })).resolves.toMatchObject({ code: 1, reason: "machine-revoked" });
+    writeConfig({ ...config, peers: [peer], coreUnit: false });
+    await expect(client.sync({})).resolves.toMatchObject({ code: 1, reason: "roaming-disabled" });
+    expect(calls).toEqual(["identity", "stores", "identity"]);
+    expect(lstatSync(listener).ino).toBe(inode);
+  } finally { await running.stop(); }
 });

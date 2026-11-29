@@ -8,6 +8,7 @@ import { MISSING_NODE_TYPE_STRIPPING_MESSAGE } from "./provision-contracts";
 import { UnsupportedProvisioningNodeError } from "./provision-remote-script";
 import type { SelectedFile } from "./selected-files";
 import { assertCredentialSelectedFile, assertPublicSelectedFile } from "./selected-files";
+import type { FirstBoxReservation } from "./provision-first-box";
 import type { ProvisionTransport } from "./transport";
 import type { InstalledRelease, ReleaseReason } from "./release-receipt";
 import { destinationPermissionPath, isPermissionTighteningCount, permissionTreeRoot, isAgentModeFailure, isInstallModeFailure, isAgentModeRepairs, agentModeRefusal } from "./provision-permissions";
@@ -16,7 +17,7 @@ export { getProvisionRemoteScript } from "./provision-remote-script";
 interface Chunk { name: string; size: number; sha256: string }
 export interface AdapterOptions {
   peer: Peer; operationId: string; destination: ProvisionDestination;
-  limits: Limits; transport: ProvisionTransport; piProviders: readonly string[];
+  limits: Limits; transport: ProvisionTransport; piProviders: readonly string[]; firstBox?: FirstBoxReservation;
 }
 export type HcProvisionAdapter = ProvisionPorts["transfer"] & { verifyPeer(): Promise<ProvisionVerification>;
   permissionTightening: ProvisionPorts["permissionTightening"] };
@@ -179,7 +180,7 @@ export function createHcProvisionAdapter(options: AdapterOptions): HcProvisionAd
   return {
     async reconcilePairUnits(target) {
       if (!samePeer(peer, target)) throw new HerdrError("machine-mismatch", "Provision target changed");
-      if (pairUnitRepairNeeded === false) return;
+      if (options.firstBox || pairUnitRepairNeeded === false) return;
       if (await action(target, "pair-unit-repair", { timeout: Math.min(limits.controlMs, 60_000) }) !== true)
         throw new HerdrError("invalid-provision-reply", "Invalid pair-unit repair reply");
       pairUnitRepairNeeded = false;
@@ -252,14 +253,35 @@ export function createHcProvisionAdapter(options: AdapterOptions): HcProvisionAd
     async verifyPeer() {
       const files = [...installedFiles].map(([path, mode]) => ({ path, mode }));
       pairUnitRepairNeeded = false;
-      const value = await action(peer, "verify", { providers: options.piProviders, files, inspectPairUnits: true }) as ProvisionVerification & { pairUnitRepair?: boolean | null };
+      const value = await action(peer, "verify", { providers: options.piProviders, files, ...(!options.firstBox ? { inspectPairUnits: true } : {}) }) as ProvisionVerification & { pairUnitRepair?: boolean | null };
       const { pairUnitRepair, ...verification } = value;
       pairUnitRepairNeeded = pairUnitRepair === true;
       return verification;
     },
     async switchover(target: Peer, requestedOperationId: string) {
       if (requestedOperationId !== operationId) throw new HerdrError("invalid-operation", "Provisioning operation changed");
-      return await action(target, "switchover") as { status: "applied" | "already" | "migration-pending" };
+      const switched = await action(target, "switchover") as { status: "applied" | "already" | "migration-pending" };
+      const firstBox = options.firstBox;
+      if (firstBox) {
+        // The switch activates the release even when old broker drain is still
+        // pending. The installed writer independently checks that active release.
+        const expected = { version: 1, kind: "v0-setup", machineId: peer.machineId,
+          hubMachineId: firstBox.hubMachineId, coreId: firstBox.core.remote };
+        const stdin = Buffer.from(JSON.stringify({ version: 1, machineId: expected.machineId, hubMachineId: expected.hubMachineId,
+          coreId: expected.coreId, agentDir: destination.agentDir }));
+        const invalid = () => new HerdrError("invalid-provision-reply", "Cannot verify first box setup");
+        if (stdin.length > 16 * 1024) throw invalid();
+        let receipt: unknown;
+        try {
+          const bytes = await transport.transport.exec(await handle(target), ["roam", "agent", "--v0", "setup"],
+            { timeoutMs: limits.controlMs, maxBytes: 16 * 1024, stdin });
+          if (bytes.length > 16 * 1024) throw invalid();
+          receipt = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+        } catch { throw invalid(); }
+        if (!receipt || typeof receipt !== "object" || Array.isArray(receipt) || Object.keys(receipt).length !== Object.keys(expected).length ||
+            Object.entries(expected).some(([key, value]) => !Object.hasOwn(receipt, key) || (receipt as Record<string, unknown>)[key] !== value)) throw invalid();
+      }
+      return switched;
     },
   };
 }

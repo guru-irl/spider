@@ -173,6 +173,7 @@ function render({ tag, repo, commits, prs = new Map(), roamingGuide = false, cur
   if (compact) lines.push('', `[Download the full release notes](${release}/${NOTES_ASSET}).`, '');
   if (!compact && maintenanceCount) lines.push(`Maintenance: ${maintenanceCount} ${maintenanceCount === 1 ? 'commit' : 'commits'}.`, '');
   lines.push('## Install or update', '', 'Quit Pi before installing or updating Spider.', '',
+    'On Linux x64, prefix the GitHub tarball install and update commands below with `ONNXRUNTIME_NODE_INSTALL_CUDA=skip`.', '',
     'To install the latest release:', '',
     '```sh', `pi install ${source}`, '```', '', 'If you already installed from the latest-release URL, update with:', '',
     '```sh', `pi update ${source}`, '```', '',

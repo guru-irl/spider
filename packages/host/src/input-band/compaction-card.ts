@@ -119,9 +119,11 @@ export function installCompactionCard(host: InputBandHost, options: Options): ()
           let bill = state.bill;
           const attribution = opts.billing(id, current);
           const model = summaryModelRef(attribution?.model);
-          if (bill && model && fields(state.usage) && attribution) {
-            const price = priceCall(model, state.usage as UsageTokens, Date.parse(attribution.timestamp));
-            if (price.status === "priced") bill = { ...bill, cost: `~${formatAic(price.aic)} AIC` };
+          // Copilot bills in AIC, so its compaction never shows Pi's dollar
+          // estimate: the AIC price when the token buckets price, else no cost.
+          if (bill && model?.provider === "github-copilot" && attribution) {
+            const price = fields(state.usage) ? priceCall(model, state.usage as UsageTokens, Date.parse(attribution.timestamp)) : undefined;
+            bill = price?.status === "priced" ? { ...bill, cost: `~${formatAic(price.aic)} AIC` } : { tokens: bill.tokens };
           }
           const { rows, openX, openY } = renderReceipt({ ...receipt, bill }, cols, opts.theme(), opts.iconStyle(), !!open);
           target = openY === undefined ? undefined : { x: openX, y: openY, width: cols };

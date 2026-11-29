@@ -81,15 +81,20 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
     }
     const forgotten = (machine: string) => machine !== core.config.machineId && !!revocationDb && isRevoked(revocationDb, machine);
     const readConfig = overrides.readConfig ?? (overrides.openCore ? () => core.config : readLocalIdentity);
+    const currentConfig = () => {
+      try {
+        const current = readConfig(root);
+        if (current.machineId === core.config.machineId && current.hubMachineId === core.config.hubMachineId && current.role === core.config.role) return current;
+      } catch { /* An invalid reread cannot authorize work. */ }
+      return null;
+    };
     const config = {
       ...core.config,
-      get enabled() {
-        try {
-          const current = readConfig(root);
-          return current.machineId === core.config.machineId && current.hubMachineId === core.config.hubMachineId && current.role === core.config.role && current.enabled;
-        } catch { return false; }
+      get enabled() { return currentConfig()?.enabled === true; },
+      get peers() {
+        try { return (currentConfig()?.peers ?? []).filter(peer => !forgotten(peer.machineId)); }
+        catch { return []; } // An unavailable revocation check cannot authorize a peer.
       },
-      get peers() { return core.config.peers.filter(peer => !forgotten(peer.machineId)); },
     };
     stores=createStorePort(config,core.db);
     const homeStore=createHomeStore({db:core.db,hubMachineId:config.hubMachineId,localMachineId:config.machineId});
@@ -112,7 +117,7 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
         });
       },
     };
-    const raw=guardV0PeerTransport(overrides.transport ?? createTransport({...localHerdrConnection(root),enrolled:core.config.peers}), machine => {
+    const raw=guardV0PeerTransport(overrides.transport ?? createTransport({...localHerdrConnection(root),enrolled:() => config.peers}), machine => {
       if (forgotten(machine)) throw new Error("V0 peer was forgotten");
       if (config.role === "hub" && !config.enabled) throw new Error("Hub synchronization is disabled");
     });
@@ -380,11 +385,11 @@ async function startLockedV0Hub(root: string, overrides: V0RuntimeOverrides): Pr
     let enabled: boolean | undefined;
     const checkConfig = () => {
       const next = runtime.options.config.enabled;
-      if (enabled !== next) {
-        enabled = next;
-        if (next) { runtime.sync.start(); runtime.resumeSessionStops(); }
-        else runtime.sync.stop();
-      }
+      if (next) {
+        runtime.sync.start();
+        if (!enabled) runtime.resumeSessionStops();
+      } else if (enabled !== false) runtime.sync.stop();
+      enabled = next;
       cancelConfigCheck = runtime.options.clock.later(1_000, checkConfig);
     };
     checkConfig();

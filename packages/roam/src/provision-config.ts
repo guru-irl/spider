@@ -1,14 +1,19 @@
-import { closeSync, constants, fsyncSync, openSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { closeSync, constants, fsyncSync, lstatSync, openSync, readFileSync } from "node:fs";
+import { join, posix } from "node:path";
+import { openDbReadOnly } from "@spider/db-core";
 import { withProcessLock, writePrivateJson, type ProcessLockOptions } from "@spider/herdr/sessions/registry";
-import { parseConfig } from "./config";
+import { parseConfig, readPeer } from "./config";
 import type { Peer } from "./contracts";
+import { loadHerdrConfig } from "./host-config";
+import { readFirstBoxFile, readFirstBoxReservation, type FirstBoxReservation } from "./provision-first-box";
+import { isRevoked } from "./revocation";
 import { readLocalIdentity } from "./runtime";
 import { createIntercomRegistry } from "./intercom-registry";
 import type { IntercomEnrollmentPair } from "./provision-contracts";
 
 /** Store the destination's absolute launcher paths without replacing another identity. */
-export async function persistProvisionPeer(root: string, peer: Peer, options: ProcessLockOptions = {}): Promise<void> {
+export async function persistProvisionPeer(root: string, peer: Peer, options: ProcessLockOptions = {}, firstBox?: FirstBoxReservation): Promise<void> {
+  if (firstBox) return firstBoxPublication(root, peer, firstBox, true, options);
   const initial = readLocalIdentity(root);
   if (initial.role !== "hub") throw new Error("Peer configuration requires the hub");
   const directory = join(root, "roam"), file = join(directory, "config.json");
@@ -26,6 +31,62 @@ export async function persistProvisionPeer(root: string, peer: Peer, options: Pr
     await writePrivateJson(file, next);
     const saved = readLocalIdentity(root);
     if (JSON.stringify(saved) !== JSON.stringify(validated)) throw new Error("Cannot verify peer configuration");
+  }, options);
+}
+
+/** An enabled hub already has a journal. Missing evidence is not an empty revocation list. */
+export function assertFirstBoxNotRevoked(root: string, machineId: string): void {
+  const file = join(root, "roam", "journal.db");
+  let revoked: boolean;
+  try {
+    for (const suffix of ["", "-wal", "-shm"]) {
+      let stat;
+      try { stat = lstatSync(file + suffix); }
+      catch (error) { if (suffix && (error as NodeJS.ErrnoException).code === "ENOENT") continue; throw error; }
+      if (!stat.isFile() || stat.uid !== process.getuid?.() || stat.nlink !== 1 || (stat.mode & 0o7777) !== 0o600) throw new Error("Unsafe hub journal");
+    }
+    const db = openDbReadOnly(file);
+    if (!db) throw new Error("Missing hub journal");
+    try { revoked = isRevoked(db, machineId); } finally { db.close(); }
+  } catch { throw new Error("provision-revocations-unverified"); }
+  if (revoked) throw new Error("machine-revoked");
+}
+
+export async function verifyFirstBoxPublication(root: string, peer: Peer, firstBox: FirstBoxReservation): Promise<void> {
+  return firstBoxPublication(root, peer, firstBox, false, {});
+}
+
+async function firstBoxPublication(root: string, peer: Peer, firstBox: FirstBoxReservation, publish: boolean, options: ProcessLockOptions): Promise<void> {
+  const directory = join(root, "roam"), configFile = join(directory, "config.json"), routeFile = join(directory, "intercom-v0.json");
+  // Validate the root before handing it to the process-lock writer.
+  readLocalIdentity(root);
+  await withProcessLock(directory, "roam-configuration", async () => {
+    const conflict = () => new Error("provision-first-box-conflict");
+    const saved = await readFirstBoxReservation(root), config = readLocalIdentity(root);
+    if (!saved || JSON.stringify(saved) !== JSON.stringify(firstBox) || config.role !== "hub" ||
+        config.machineId !== saved.hubMachineId || !config.enabled || config.intercom.enabled) throw conflict();
+    assertFirstBoxNotRevoked(root, saved.machineId);
+    const { paths } = saved;
+    if (peer.alias !== saved.alias || peer.machineId !== saved.machineId || peer.agentDir !== paths.agentDir || peer.globalRoot !== paths.globalRoot ||
+        peer.core !== paths.core || peer.node !== paths.node || peer.coreUnit !== paths.coreUnit || peer.pi !== posix.join(paths.npmPrefix, "bin", "pi")) throw conflict();
+    const prefix = posix.join(paths.npmPrefix, "spider-releases") + "/";
+    if (!peer.cli.startsWith(prefix) || !/^[a-f0-9]{64}\/node_modules\/@guru-irl\/spider\/dist\/roam\/cli\.mjs$/.test(peer.cli.slice(prefix.length))) throw conflict();
+    const raw = readFirstBoxFile(configFile, 1024 * 1024), active = parseConfig(raw);
+    if (JSON.stringify(active) !== JSON.stringify(config)) throw conflict();
+    const routes = readFirstBoxFile(routeFile, 64 * 1024);
+    if (!routes || typeof routes !== "object" || Array.isArray(routes) || !("version" in routes) || routes.version !== 1 ||
+        !("sendTo" in routes) || !Array.isArray(routes.sendTo) || !("acceptFrom" in routes) || !Array.isArray(routes.acceptFrom) || routes.acceptFrom.length ||
+        Object.keys(routes).length !== 3) throw conflict();
+    const sendTo = routes.sendTo.map(readPeer), pinnedPeer = readPeer(peer), encoded = JSON.stringify(pinnedPeer);
+    const matches = (peers: readonly Peer[]) => peers.length === 1 && JSON.stringify(peers[0]) === encoded;
+    const enrolled = matches(active.peers), routed = matches(sendTo);
+    if (active.peers.length && !enrolled || sendTo.length && !routed || !publish && !(enrolled && routed)) throw conflict();
+    const herdr = loadHerdrConfig(root);
+    if (process.env.PI_CODING_AGENT_DIR !== undefined && process.env.PI_CODING_AGENT_DIR !== herdr.agentDirectory) throw conflict();
+    const next = { ...raw as Record<string, unknown>, peers: [pinnedPeer] };
+    parseConfig(next);
+    if (!enrolled) await writePrivateJson(configFile, next);
+    if (!routed) await writePrivateJson(routeFile, { version: 1, sendTo: [pinnedPeer], acceptFrom: [] }, undefined, 64 * 1024);
   }, options);
 }
 

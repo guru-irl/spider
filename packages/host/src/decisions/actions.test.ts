@@ -134,6 +134,17 @@ describe("registered decision actions", () => {
     expect(existsSync(projectDbPath())).toBe(false);
   });
 
+  it("refuses an active RPC client with dialog UI and a ready answer controller", async () => {
+    const h = mounted("rpc", true);
+    await h.start();
+    expect(h.ctx.hasUI).toBe(true);
+    expect(h.openStore).toHaveBeenCalledOnce();
+    const refused = await h.run(post);
+    expect(refused.isError).toBe(true);
+    expect(text(refused)).toMatch(/nobody can answer.*final reply/i);
+    expect(openProjectStore(h.id).list()).toEqual([]);
+  });
+
   it.each(["rpc", "print", "tui"])("keeps posting refused and still saves and reads status in a production %s activation", async mode => {
     const h = mounted(mode, false);
     await h.start();

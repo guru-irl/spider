@@ -9,6 +9,15 @@ import { parse } from 'yaml';
 const workflow = file => parse(readFileSync(new URL(`../../.github/workflows/${file}`, import.meta.url), 'utf8'));
 const map = workflow('selection-map.yml');
 
+test('skippable CI matrix jobs have literal names and preserve the required check', () => {
+  const jobs = workflow('ci.yml').jobs;
+  for (const id of ['test', 'chrome']) {
+    assert.ok(jobs[id].if);
+    assert.doesNotMatch(jobs[id].name ?? id, /\$\{\{/);
+  }
+  assert.equal(jobs.checks.name, 'typecheck · test · build');
+});
+
 test('automatic maps wait for main CI, use its commit, and share its runner lock', () => {
   const ci = workflow('ci.yml');
   assert.equal(map.on.push, undefined);

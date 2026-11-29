@@ -264,6 +264,15 @@ test('the shell CLI validates absolute config arguments and invokes setup or doc
   expect(errors.join('')).toContain('usage');
 });
 
+test('CLI setup shows verification warnings and their repair', async () => {
+  const f = await fixture(), output: string[] = [], errors: string[] = [];
+  f.parts.verify = async () => ({ failures: [], warnings: [{ item: 'pane-installation', code: 'pane-endpoint-stale', message: 'Pane endpoint is older than the installed build.', repair: 'Rerun setup.' }], probes: [] });
+  const ports: HerdrCliPorts = { request: async () => f.request, setupParts: async () => f.parts, doctorParts: async () => f.doctorParts, stdout: text => output.push(text), stderr: text => errors.push(text) };
+  expect(await runHerdrCli(['setup'], ports), errors.join('')).toBe(0);
+  expect(output.join('') + errors.join('')).toContain('Pane endpoint is older than the installed build.');
+  expect(output.join('') + errors.join('')).toContain('Rerun setup.');
+});
+
 test('CLI doctor has a nonzero exit for an unavailable role and reports its repair', async () => {
   const f = await fixture();
   const output: string[] = [];

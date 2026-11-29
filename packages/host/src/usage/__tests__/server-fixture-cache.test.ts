@@ -13,7 +13,7 @@ vi.mock('vite', async importOriginal => {
 test('usage process fixtures share one SSR build but own separate copies', async () => {
   vi.stubEnv('GITHUB_RUN_ID', '');
   vi.stubEnv('SPIDER_HERDR_TEST_RUN_ID', randomUUID());
-  vi.stubEnv('SPIDER_TEST_BUNDLE_LOG', '');
+  vi.stubEnv('SPIDER_TEST_BUNDLE_SCOPE', 'verification');
   try {
     const h = await import(/* @vite-ignore */ new URL('./fixtures/dashboard-process.mjs', import.meta.url).href);
     const first = await h.processFixtures();

@@ -19,7 +19,7 @@ test('independent generated writers with the same source reuse a build', async (
   const root = await mkdtemp(join(scratch, 'shared-writer-'));
   vi.stubEnv('GITHUB_RUN_ID', '');
   vi.stubEnv('SPIDER_HERDR_TEST_RUN_ID', randomUUID());
-  vi.stubEnv('SPIDER_TEST_BUNDLE_LOG', '');
+  vi.stubEnv('SPIDER_TEST_BUNDLE_SCOPE', 'verification');
   try {
     const first = join(root, 'first'), second = join(root, 'second');
     await mkdir(first); await mkdir(second);

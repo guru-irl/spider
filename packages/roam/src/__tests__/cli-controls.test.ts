@@ -339,13 +339,48 @@ it("enable pending retains the real peer agent cause after broker startup", asyn
   } finally { db.close(); }
 }, 5000);
 
-it("help explains recovery, JSON, non-interactive consent and the forget warning", async () => {
+it.each([["--help"], ["roam", "--help"]])("help keeps current controls and omits retired controls: %j", async (...args) => {
   const f = await fixture(HUB, undefined, false);
-  expect(await f.invoke(["--help"])).toBe(0);
+  expect(await f.invoke(args)).toBe(0);
   const help = f.out.join("");
-  for (const word of ["recover", "cancel", "forget", "claim", "--json", "--yes --consent copilot-auth"]) expect(help).toContain(word);
-  expect(help).toMatch(/shell access/i); expect(help).toMatch(/two copies can run/i); expect(help).toMatch(/last copied transcript/i);
+  for (const command of ["relocate", "set-home", "sync", "forget", "intercom cancel"]) expect(help).toContain(`spider roam ${command} `);
+  expect(help).not.toMatch(/spider roam (?:recover|cancel|claim)\b/);
+  for (const word of ["--json", "--yes --consent copilot-auth"]) expect(help).toContain(word);
+  expect(help).toMatch(/shell access/i);
+  expect(help).toMatch(/two copies can run/i);
+  expect(help).toMatch(/records revocation.*does not change homes or restore files/i);
   expect(help).toMatch(/disabled.*not.*(hosting|enable)/i);
+}, 5000);
+
+it.each([
+  ["recover", "move-a"], ["cancel", "move-a"], ["claim", "session-a", "mac"],
+].flatMap(args => [false, true].map(json => ({ command: args[0], args, json }))))(
+"rejects retired $command without touching the old hub or stores (JSON: $json)", async ({ args, json }) => {
+  const f = await fixture(HUB, undefined, false), socketPath = join(f.root, "roam", "hub.sock");
+  let connections = 0;
+  const decoy = createServer(socket => {
+    connections++;
+    socket.once("data", () => socket.end('{"code":0,"reason":"decoy-replied","value":null}\n'));
+  });
+  await new Promise<void>((ready, reject) => decoy.once("error", reject).listen(socketPath, ready));
+  sockets.push({ close: () => new Promise<void>(done => decoy.close(() => done())) });
+  chmodSync(socketPath, 0o600);
+  const globalFile = join(f.root, "spider.db"), journalFile = join(f.root, "roam", "journal.db");
+  const db = openDb(globalFile);
+  try { migrate(db, "global", { machineId: HUB, globalRoot: f.root }); } finally { db.close(); }
+  const journal = openJournal(journalFile);
+  journal.begin({ id: "move-a", machineId: HUB, expectedEpoch: 1, kind: "move", args: { sessionId: "session-a" } });
+  const storeFiles = [globalFile, journalFile].flatMap(file => [file, `${file}-wal`, `${file}-shm`]);
+  const snapshot = () => storeFiles.map(file => existsSync(file) ? createHash("sha256").update(readFileSync(file)).digest("hex") : null);
+  const before = snapshot(), code = await f.invoke(["roam", ...args, ...(json ? ["--json"] : [])]);
+  expect.soft(code).toBe(2);
+  if (json) expect.soft(JSON.parse(f.out.join(""))).toMatchObject({ code: 2, reason: "invalid-arguments" });
+  else {
+    expect.soft(f.err.join("")).toMatch(/invalid arguments/i);
+    expect.soft(f.out).toEqual([]);
+  }
+  expect.soft(connections).toBe(0);
+  expect(snapshot()).toEqual(before);
 }, 5000);
 
 async function sessionActionFixture() {
@@ -785,7 +820,9 @@ it.each([["roam", "forget", "box-1.invalid"], ["roam", "forget", "box-1.invalid"
   const f = await fixture(HUB, undefined, true), file = join(f.root, "roam/config.json"), config = JSON.parse(readFileSync(file, "utf8"));
   config.peers[0].alias = "box-1.invalid"; writeFileSync(file, JSON.stringify(config), { mode: 0o600 });
   expect(await f.invoke(args)).toBe(2);
-  expect(f.err.join("")).toMatch(/two copies can run/i); expect(f.err.join("")).toMatch(/last copied transcript/i);
+  expect(f.err.join("")).toMatch(/two copies can run/i);
+  expect(f.err.join("")).toMatch(/records revocation.*does not change homes or restore files/i);
+  expect(f.err.join("")).not.toMatch(/last copied transcript/i);
   expect(f.calls).toEqual([]);
 }, 5000);
 
@@ -793,6 +830,7 @@ it("normalizes an explicitly confirmed box alias to the enrolled UUID before for
   const f = await fixture(), file = join(f.root, "roam/config.json"), config = JSON.parse(readFileSync(file, "utf8"));
   config.peers[0].alias = "box-1.invalid"; writeFileSync(file, JSON.stringify(config), { mode: 0o600 });
   expect(await f.invoke(["roam", "forget", "box-1.invalid", "--confirm", "destroyed box-1.invalid"])).toBe(0);
+  expect(f.out.join("")).toMatch(/recorded revocation.*did not change.*homes or restore files/i);
   expect(f.calls).toEqual([]);
   const journal = openDb(join(f.root, "roam", "journal.db"), { fileMustExist: true });
   try { expect(isRevoked(journal, BOX)).toBe(true); } finally { journal.close(); }

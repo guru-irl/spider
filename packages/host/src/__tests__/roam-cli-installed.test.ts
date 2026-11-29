@@ -65,12 +65,14 @@ it("the published tarball runs both link commands with their shipped imports", (
   }
 }, 5000);
 
-it("installed spider help is side-effect free", () => {
+it.each([["--help"], ["roam", "--help"]])("installed help is current and side-effect free: %j", (...args) => {
   const f = fixture();
   expect(f.link("link").status).toBe(0);
-  const result = spawnSync(f.executable, ["--help"], { cwd: f.root, env: f.env, encoding: "utf8", timeout: 3000 });
+  const result = spawnSync(f.executable, args, { cwd: f.root, env: f.env, encoding: "utf8", timeout: 3000 });
   expect(result.status, result.stderr).toBe(0);
   expect(result.stdout).toMatch(/usage:/i);
+  for (const command of ["relocate", "set-home", "sync", "forget", "intercom cancel"]) expect(result.stdout).toContain(`spider roam ${command} `);
+  expect(result.stdout).not.toMatch(/spider roam (?:recover|cancel|claim)\b/);
   expect(result.stderr).toBe("");
   expect(existsSync(f.globalRoot)).toBe(false);
 }, 5000);

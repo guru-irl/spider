@@ -191,14 +191,6 @@ it('an unidentified live process gets a quit repair rather than cancel or recove
   expect(readMoveReservation('session-a', f.journal)?.moveId).toBe('move-a');
 });
 
-it.each([false, true])('cancel with unavailable move control names enable in JSON and text output: json=%s', async json => {
-  const f = fixture(); vi.stubEnv('SPIDER_GLOBAL_ROOT', f.root);
-  const out: string[] = [], err: string[] = [];
-  expect(await main(['roam', 'cancel', 'move-a', ...(json ? ['--json'] : [])], { out: text => out.push(text), err: text => err.push(text) })).toBe(1);
-  if (json) expect(JSON.parse(out.join(''))).toMatchObject({ reason: 'move-control-unavailable', repairCommand: 'spider roam enable' });
-  else expect(err.join('')).toContain('spider roam enable');
-});
-
 it("cancel retains the adapter cause instead of an empty preflight refusal", async () => {
   const f = fixture(); f.ports.freeze = async () => { throw new MoveAdapterError("session-control-refused"); };
   await moveSession(f.request, f.ports);
@@ -206,18 +198,18 @@ it("cancel retains the adapter cause instead of an empty preflight refusal", asy
   expect(await cancelMove("move-a", f.ports)).toMatchObject({ code: 3, refusal: { blockers: ["ownership-unavailable"] } });
 });
 
-it("doctor lists every pending move with its failed step and safe repair", async () => {
+it("doctor lists pending moves with their failed steps and the upgrade guide", async () => {
   const a = fixture(), b = fixture();
   a.ports.freeze = async () => { throw new MoveAdapterError("session-control-refused"); };
   await moveSession(a.request, a.ports); await moveSession(b.request, b.ports);
-  for (const [f, step, command] of [[a, "freeze", "cancel"], [b, "transfer", "recover"]] as const) {
+  for (const [f, step] of [[a, "freeze"], [b, "transfer"]] as const) {
     const report = await runLocalDoctor({ root: f.root, hubService: async () => ({ running: true, socketAvailable: true, lastExitCode: null }) });
-    expect(report.diagnostics).toContainEqual(expect.objectContaining({ reason: expect.stringMatching(new RegExp(`move-a.*${step}`)), repairCommand: `spider roam ${command} move-a` }));
+    expect(report.diagnostics).toContainEqual(expect.objectContaining({ reason: expect.stringMatching(new RegExp(`move-a.*${step}.*pre-cut release`)), repairCommand: null }));
     await cancelMove("move-a", f.ports);
   }
 });
 
-it.each([false, true])("disable names the pending move and cancel repair after frozen=%s", async frozen => {
+it.each([false, true])("disable keeps pending evidence after frozen=%s without exposing the private repair", async frozen => {
   vi.spyOn(localDiagnostics, "createLocalDiagnosticPorts").mockReturnValue({ async probeProcess() { return { kind: "live", startIdentity: "process-a" }; } } as never);
   const f = fixture();
   if (!frozen) f.ports.freeze = async () => { throw new MoveAdapterError("session-control-refused"); };
@@ -232,10 +224,12 @@ it.each([false, true])("disable names the pending move and cancel repair after f
   const options = { v0: { lifecycle: { launchd: { plistDir: join(f.root, "LaunchAgents"), serviceHome: f.root, async launchctl() {} } } } };
   expect(await main(["roam", "disable", "--json"], io, options)).toBe(0);
   expect(JSON.parse(out.join(""))).toMatchObject({ reason: "roaming-disabled", value: { issues: [
-    { severity: "warning", reason: "legacy-move-pending:move-a", repairCommand: "spider roam cancel move-a" },
+    { severity: "warning", reason: "legacy-move-pending:move-a", repairCommand: "spider roam doctor",
+      detail: expect.stringMatching(/pre-cut release.*roaming-upgrade\.md/) },
   ] } });
   expect(await main(["roam", "disable"], io, options)).toBe(0);
-  expect(out.at(-1)).toMatch(/Warning:.*move-a.*spider roam cancel move-a/);
+  expect(out.at(-1)).toMatch(/Warning:.*move-a.*pre-cut release.*spider roam doctor/);
+  expect(out.at(-1)).not.toMatch(/spider roam (?:recover|cancel|claim)\b/);
   expect(err).toEqual([]);
 });
 
@@ -279,7 +273,7 @@ it("disabled public doctor still lists pending moves", async () => {
   const out: string[] = [], err: string[] = [];
   expect(await main(["roam", "doctor", "--json"], { out: text => out.push(text), err: text => err.push(text) })).toBe(1);
   expect(JSON.parse(out.join('')).reason).toBe('doctor-blocked');
-  expect(JSON.parse(out.join("")).value.diagnostics).toContainEqual(expect.objectContaining({ severity: 'block', reason: expect.stringMatching(/move-a.*freeze/), repairCommand: "spider roam cancel move-a" }));
+  expect(JSON.parse(out.join("")).value.diagnostics).toContainEqual(expect.objectContaining({ severity: 'block', reason: expect.stringMatching(/move-a.*freeze/), repairCommand: null }));
 });
 
 it("doctor lists two pending moves and removes only the completed one", async () => {
@@ -289,11 +283,11 @@ it("doctor lists two pending moves and removes only the completed one", async ()
   f.journal.record("move-b", "move-action-start", { action: "transfer" });
   const report = () => runLocalDoctor({ root: f.root, hubService: async () => ({ running: true, socketAvailable: true, lastExitCode: null }) });
   expect((await report()).diagnostics.filter(row => row.reason.startsWith("move-pending:"))).toEqual([
-    expect.objectContaining({ reason: expect.stringMatching(/move-a.*freeze/), repairCommand: "spider roam cancel move-a" }),
-    expect.objectContaining({ reason: expect.stringMatching(/move-b.*transfer/), repairCommand: "spider roam recover move-b" }),
+    expect.objectContaining({ reason: expect.stringMatching(/move-a.*freeze/), repairCommand: null }),
+    expect.objectContaining({ reason: expect.stringMatching(/move-b.*transfer/), repairCommand: null }),
   ]);
   await cancelMove("move-a", f.ports);
   expect((await report()).diagnostics.filter(row => row.reason.startsWith("move-pending:"))).toEqual([
-    expect.objectContaining({ reason: expect.stringMatching(/move-b.*transfer/), repairCommand: "spider roam recover move-b" }),
+    expect.objectContaining({ reason: expect.stringMatching(/move-b.*transfer/), repairCommand: null }),
   ]);
 });

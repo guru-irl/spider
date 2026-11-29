@@ -486,7 +486,7 @@ it.each(["outcome", "throw"] as const)("source cleanup exposes its %s reason in 
   const reason = mode === "outcome" ? "move-journal-invalid" : "fixture-transport-unavailable";
   expect(readLocal(f.global.db, "recovery-diagnostic", operation.id)).toEqual({ reason });
   const status = readStatus(f.ports.config, { globalDb: f.global.db, journalDb: f.db, stores: [], now: 10, observations: [] });
-  expect(status.diagnostics).toContainEqual({ severity: "warning", reason: `Move recovery pending: ${reason}.`, repairCommand: `spider roam recover ${operation.id}` });
+  expect(status.diagnostics).toContainEqual({ severity: "warning", reason: expect.stringContaining(`Move recovery pending: ${operation.id}: ${reason}.`), repairCommand: null });
 }, 5000);
 
 it("cleanup does not lose a request at the final microtask boundary of its flight", async () => {

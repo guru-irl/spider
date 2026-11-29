@@ -373,7 +373,8 @@ it("disable is a no-op without v0 work, but still requires proof the hub is stop
   journal.begin({ id: "pending-home", machineId: HUB, expectedEpoch: 1, kind: "move", args: {} });
   const warned = await command(f, ["roam", "disable"]);
   expect(warned.code).toBe(0);
-  expect(warned.out).toMatch(/Warning:.*spider roam cancel pending-home/);
+  expect(warned.out).toMatch(/Warning:.*pending-home.*pre-cut release.*spider roam doctor/);
+  expect(warned.out).not.toMatch(/spider roam (?:recover|cancel|claim)\b/);
   journal.record("pending-home", "done", { complete: true });
   expect((await command(f, ["roam", "disable"])).code).toBe(0);
   // An absent socket and plist do not prove that the old hub stopped scheduling.
@@ -424,7 +425,8 @@ it("disable retries retain the service definition until the hub stops and warn a
     const resumed = await command(f, ["roam", "disable"]);
     expect(resumed.code, resumed.err).toBe(0);
     expect(resumed.out).toContain("Roaming v0 hub disabled");
-    expect(resumed.out).toMatch(/Warning:.*spider roam cancel pending-home/);
+    expect(resumed.out).toMatch(/Warning:.*pending-home.*pre-cut release.*spider roam doctor/);
+    expect(resumed.out).not.toMatch(/spider roam (?:recover|cancel|claim)\b/);
     expect(journal.lookupOperation("pending-home")).toMatchObject({ state: "pending" });
     expect(existsSync(plist)).toBe(false);
     const db = openDb(join(f.root, "spider.db"));
@@ -498,10 +500,11 @@ it.each([false, true])("box controls preserve disabled-first and Mac-only guards
     f.env.HOME = box; f.env.SPIDER_GLOBAL_ROOT = box;
     const configFile = join(box, "roam", "config.json");
     writeFileSync(configFile, JSON.stringify({ ...JSON.parse(readFileSync(configFile, "utf8")), enabled }), { mode: 0o600 });
-    // Retired: move, recover, cancel, claim, stop and resume. They are old-path
-    // commands that roam steps 3D and 4 delete (old-path inventory line 145);
-    // cli-package.test.ts still asserts move's "replaced by spider roam relocate".
-    // provision and forget survive the deletion, so their box-side guard stays.
+    for (const args of [["recover", "move-a"], ["cancel", "move-a"], ["claim", "session-a", "mac"]]) {
+      const result = await command(f, ["roam", ...args, "--json"]);
+      expect(result.code, args.join(" ")).toBe(2);
+      expect(JSON.parse(result.out)).toMatchObject({ code: 2, reason: "invalid-arguments" });
+    }
     for (const args of [["roam", "memory", "tag", "global", "box-note", "all"], ["roam", "provision", "box-1.invalid"],
       ["roam", "forget", "box-1.invalid", "--confirm", "destroyed box-1.invalid"]]) {
       const result = await command(f, args);

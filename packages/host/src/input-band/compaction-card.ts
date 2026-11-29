@@ -3,6 +3,7 @@ import {
   stripTerminalSequences, truncateToWidth, visibleWidth, type Component, type Container, type MarkdownOptions, type MarkdownTheme,
 } from "@earendil-works/pi-tui";
 import { ACTIVITY_FRAMES, bindHalfBox, cardDetailIndent, type IconStyle } from "@spider/ui";
+import { renderHighlightPill } from "../render-result.js";
 import { formatAic } from "../usage/aic-display.js";
 import { priceCall, summaryModelRef } from "../usage/price.js";
 import type { UsageTokens } from "../usage/types.js";
@@ -41,9 +42,9 @@ function renderReceipt({ before, summary, model, key, expanded, bill }: Receipt,
   const mark = moon(style);
   const indent = cardDetailIndent(style).slice(1);
   const dim = (text: string) => theme.fg("dim", text);
-  const title = theme.fg("accent", mark) + " ".repeat(Math.max(1, indent.length - visibleWidth(mark))) + theme.bold(theme.fg("customMessageText", "compaction"));
+  const title = theme.fg("accent", mark) + " ".repeat(Math.max(0, indent.length - visibleWidth(mark) - 1)) + renderHighlightPill(theme, "accent", "compaction", "solid");
   const hint = key ? `${key} ${expanded ? "collapse" : "expand"}` : "";
-  const name = model ? dim(` · ${model}`) : "";
+  const name = model ? dim(`· ${model}`) : "";
   const openX = width - OPEN_WIDTH;
   // Preserve the model and key hint when they fit. On narrow cards the action
   // keeps its own row rather than turning a clipped word into a hit target.

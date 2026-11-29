@@ -1,9 +1,8 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, truncateToWidth, type Component } from "@earendil-works/pi-tui";
 import { BAND_GLYPHS, bindHalfBox, bindToolCardShell, edgeInk, halfEdge, icon, isHalfEdge, isImageRow, joinToolCards, stripRow, type IconStyle } from "@spider/ui";
-import { foregroundTimedOut, isKnownFailureOutcome } from "@spider/context";
 import type { InputBandHost } from "./index.js";
-import { renderHighlightPill } from "../render-result.js";
+import { renderHighlightPill, toolCardBarColor } from "../render-result.js";
 import { isSpiderMessageOrEntry } from "./card-identity.js";
 
 const PATCH = Symbol.for("spider.transcript.render");
@@ -35,45 +34,6 @@ function patch(prototype: Container | undefined, options: Options, decorate: Dec
 // and the painted padding rows have to match before we change any output.
 function field(value: unknown, key: string): unknown {
   return value !== null && typeof value === "object" ? (value as Record<string, unknown>)[key] : undefined;
-}
-
-function toolBar(component: unknown): "dim" | "success" | "error" {
-  const name = field(component, "toolName");
-  const args = field(component, "args");
-  const action = field(args, "action");
-  if (name !== "bash" && (name !== "spider" || !["exec", "exec_file", "batch", "run"].includes(String(action)))) return "dim";
-  const result = field(component, "result");
-  const details = field(result, "details");
-  if (field(component, "isPartial") === true) return "dim";
-  if (name === "spider" && action === "run") {
-    const listed = field(details, "runs");
-    const single = field(details, "run");
-    const runs = Array.isArray(listed) ? listed : single ? [single] : [];
-    const statuses = runs.map(run => field(run, "status"));
-    if (statuses.some(status => status === "failed" || status === "error")) return "error";
-    if (statuses.some(status => status === "cancelled" || status === "killed")) return "dim";
-    if (field(result, "isError") === true) return "error";
-    const tasks = field(args, "tasks");
-    const requested = [tasks, field(args, "chain"), field(args, "pipeline")].find(Array.isArray) as unknown[] | undefined;
-    const count = requested === tasks ? requested?.reduce<number>((total, task) => {
-      const n = field(task, "count");
-      return total + (typeof n === "number" && Number.isInteger(n) && n > 0 ? n : 1);
-    }, 0) : requested?.length;
-    return runs.length > 0 && (count === undefined || runs.length >= count) && statuses.every(status => status === "done") ? "success" : "dim";
-  }
-  if (field(result, "isError") === true) return "error";
-  if (name === "bash") return result ? "success" : "dim";
-  const entries = action === "batch" ? (Array.isArray(details) ? details : []) : [details];
-  const failed = entries.some(entry => {
-    const exit = field(entry, "exitCode");
-    const outcome = field(entry, "outcome");
-    return (typeof exit === "number" && exit !== 0) || isKnownFailureOutcome(typeof outcome === "string" ? outcome : undefined)
-      || foregroundTimedOut({ timedOut: field(entry, "timedOut") === true, backgrounded: field(entry, "backgrounded") === true, outcome: typeof outcome === "string" ? outcome : undefined });
-  });
-  if (failed) return "error";
-  const commands = field(args, "commands");
-  const complete = action !== "batch" || !Array.isArray(commands) || entries.length >= commands.length;
-  return complete && entries.length > 0 && entries.every(entry => field(entry, "exitCode") === 0) ? "success" : "dim";
 }
 
 export function installTranscriptBands(host: InputBandHost, options: Options): () => void {
@@ -133,7 +93,7 @@ export function installTranscriptBands(host: InputBandHost, options: Options): (
   }
   const tool = host.ToolExecutionComponent?.prototype;
   off.push(patch(tool, options, function (render, width) {
-    bindToolCardShell(this, padded, () => active(tool), glyph => options.theme().fg(toolBar(this), glyph));
+    bindToolCardShell(this, padded, () => active(tool), glyph => options.theme().fg(toolCardBarColor(field(this, "toolName"), field(this, "args"), field(this, "result"), field(this, "isPartial")), glyph));
     return render.call(this, width);
   }));
   // Pi's chat container owns the layout and its mouse hit map. Work on its

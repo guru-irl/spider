@@ -562,7 +562,7 @@
       {
         "id": "moon-working",
         "anchor": ".when(st === \"working\", el => el.child(svg(\"mods/workspace-chrome/spinner.svg\").size(12).flex_none().text_color(t.working).spin(900)))",
-        "replacement": ".when(st === \"working\" && !paneIsPi, el => el.child(div().size(12).flex_none().font_family(\"CaskaydiaCove Nerd Font\").text_size(12).line_height(1).text_color(t.working).frames([\"\\uE3E3\", \"\\uE3E1\", \"\\uE3DF\", \"\\uE3DD\", \"\\uE3DB\", \"\\uE3D9\", \"\\uE3D7\", \"\\uE3D5\", \"\\uE3D3\", \"\\uE3D1\", \"\\uE3CF\", \"\\uE3CD\", \"\\uE3CB\", \"\\uE3C9\"], 1000 / 14)))"
+        "replacement": ".when(st === \"working\" && !paneIsPi && spiderKind !== \"subagent-viewer\", el => el.child(div().size(12).flex_none().font_family(\"CaskaydiaCove Nerd Font\").text_size(12).line_height(1).text_color(t.working).frames([\"\\uE3E3\", \"\\uE3E1\", \"\\uE3DF\", \"\\uE3DD\", \"\\uE3DB\", \"\\uE3D9\", \"\\uE3D7\", \"\\uE3D5\", \"\\uE3D3\", \"\\uE3D1\", \"\\uE3CF\", \"\\uE3CD\", \"\\uE3CB\", \"\\uE3C9\"], 1000 / 14)))"
       }
     ],
     "tabs": [
@@ -1620,7 +1620,7 @@
           {
             "id": "moon-working",
             "anchor": ".when(st === \"working\", el => el.child(svg(\"mods/workspace-chrome/spinner.svg\").size(12).flex_none().text_color(t.working).spin(900)))",
-            "replacement": ".when(st === \"working\" && !paneIsPi, el => el.child(div().size(12).flex_none().font_family(\"CaskaydiaCove Nerd Font\").text_size(12).line_height(1).text_color(t.working).frames([\"\\uE3E3\", \"\\uE3E1\", \"\\uE3DF\", \"\\uE3DD\", \"\\uE3DB\", \"\\uE3D9\", \"\\uE3D7\", \"\\uE3D5\", \"\\uE3D3\", \"\\uE3D1\", \"\\uE3CF\", \"\\uE3CD\", \"\\uE3CB\", \"\\uE3C9\"], 1000 / 14)))",
+            "replacement": ".when(st === \"working\" && !paneIsPi && spiderKind !== \"subagent-viewer\", el => el.child(div().size(12).flex_none().font_family(\"CaskaydiaCove Nerd Font\").text_size(12).line_height(1).text_color(t.working).frames([\"\\uE3E3\", \"\\uE3E1\", \"\\uE3DF\", \"\\uE3DD\", \"\\uE3DB\", \"\\uE3D9\", \"\\uE3D7\", \"\\uE3D5\", \"\\uE3D3\", \"\\uE3D1\", \"\\uE3CF\", \"\\uE3CD\", \"\\uE3CB\", \"\\uE3C9\"], 1000 / 14)))",
             "file": "main.js"
           },
           {
@@ -1830,7 +1830,7 @@
         "new-menu/main.js": "394ec4218f24263735083b90dc7a7c5f607ab58f9a7a74b823707509e806cb1a",
         "new-menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
         "pane/close.svg": "532eb25ce41976594b69b3735e1e2f892f18f39288da7e420832b9ee66dc4ff6",
-        "pane/main.js": "e8e2a2b2503bd7fec89fc8b8e655237029fc34dc2a15b06b0a8072ee2ebfd445",
+        "pane/main.js": "449417957c71bb46e3a8cb06e6f75a2e2f906c3d7f5a48f172c972ae7d7f9bb4",
         "pane/mod.json": "a10f79e972a197d0d51b37009180ac0e5518add50d601844b73cfb06539e2989",
         "pane/split-down.svg": "a9cbd394b0fe8bbb1881480dfb84072c2493f85e335b0b4c7de94b53d4a10d69",
         "pane/split-right.svg": "55b7bb600aad8463103f8848219ca8bcdc4cc620cdcb52325dde007f8275a637",
@@ -3111,7 +3111,7 @@
           {
             "id": "moon-working",
             "anchor": ".when(st === \"working\", el => el.child(svg(\"mods/workspace-chrome/spinner.svg\").size(12).flex_none().text_color(t.working).spin(900)))",
-            "replacement": ".when(st === \"working\" && !paneIsPi, el => el.child(div().size(12).flex_none().font_family(\"CaskaydiaCove Nerd Font\").text_size(12).line_height(1).text_color(t.working).frames([\"\\uE3E3\", \"\\uE3E1\", \"\\uE3DF\", \"\\uE3DD\", \"\\uE3DB\", \"\\uE3D9\", \"\\uE3D7\", \"\\uE3D5\", \"\\uE3D3\", \"\\uE3D1\", \"\\uE3CF\", \"\\uE3CD\", \"\\uE3CB\", \"\\uE3C9\"], 1000 / 14)))",
+            "replacement": ".when(st === \"working\" && !paneIsPi && spiderKind !== \"subagent-viewer\", el => el.child(div().size(12).flex_none().font_family(\"CaskaydiaCove Nerd Font\").text_size(12).line_height(1).text_color(t.working).frames([\"\\uE3E3\", \"\\uE3E1\", \"\\uE3DF\", \"\\uE3DD\", \"\\uE3DB\", \"\\uE3D9\", \"\\uE3D7\", \"\\uE3D5\", \"\\uE3D3\", \"\\uE3D1\", \"\\uE3CF\", \"\\uE3CD\", \"\\uE3CB\", \"\\uE3C9\"], 1000 / 14)))",
             "file": "main.js"
           },
           {
@@ -3339,7 +3339,7 @@
         "new-menu/main.js": "2fcc80ed1486c35816f662db2a619cdee1ec1d82997991ca4feb64c1212d2688",
         "new-menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
         "pane/close.svg": "532eb25ce41976594b69b3735e1e2f892f18f39288da7e420832b9ee66dc4ff6",
-        "pane/main.js": "d47ccf111ae3c720ac6e207c6a44b5bfe758fa9b02b4a4062073704554d9ccb4",
+        "pane/main.js": "da0d3da451ecf56e0c7e836a1356d48cd8eb766ddf67f640d95c0282e24fa9fb",
         "pane/mod.json": "a10f79e972a197d0d51b37009180ac0e5518add50d601844b73cfb06539e2989",
         "pane/split-down.svg": "a9cbd394b0fe8bbb1881480dfb84072c2493f85e335b0b4c7de94b53d4a10d69",
         "pane/split-right.svg": "55b7bb600aad8463103f8848219ca8bcdc4cc620cdcb52325dde007f8275a637",
@@ -4641,7 +4641,7 @@
           {
             "id": "moon-working",
             "anchor": ".when(st === \"working\", el => el.child(svg(\"mods/workspace-chrome/spinner.svg\").size(12).flex_none().text_color(t.working).spin(900)))",
-            "replacement": ".when(st === \"working\" && !paneIsPi, el => el.child(div().size(12).flex_none().font_family(\"CaskaydiaCove Nerd Font\").text_size(12).line_height(1).text_color(t.working).frames([\"\\uE3E3\", \"\\uE3E1\", \"\\uE3DF\", \"\\uE3DD\", \"\\uE3DB\", \"\\uE3D9\", \"\\uE3D7\", \"\\uE3D5\", \"\\uE3D3\", \"\\uE3D1\", \"\\uE3CF\", \"\\uE3CD\", \"\\uE3CB\", \"\\uE3C9\"], 1000 / 14)))",
+            "replacement": ".when(st === \"working\" && !paneIsPi && spiderKind !== \"subagent-viewer\", el => el.child(div().size(12).flex_none().font_family(\"CaskaydiaCove Nerd Font\").text_size(12).line_height(1).text_color(t.working).frames([\"\\uE3E3\", \"\\uE3E1\", \"\\uE3DF\", \"\\uE3DD\", \"\\uE3DB\", \"\\uE3D9\", \"\\uE3D7\", \"\\uE3D5\", \"\\uE3D3\", \"\\uE3D1\", \"\\uE3CF\", \"\\uE3CD\", \"\\uE3CB\", \"\\uE3C9\"], 1000 / 14)))",
             "file": "main.js"
           },
           {
@@ -4875,7 +4875,7 @@
         "new-menu/main.js": "2fcc80ed1486c35816f662db2a619cdee1ec1d82997991ca4feb64c1212d2688",
         "new-menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
         "pane/close.svg": "532eb25ce41976594b69b3735e1e2f892f18f39288da7e420832b9ee66dc4ff6",
-        "pane/main.js": "b950ae7edebcb036e69b24e4ae012766fdc3c7d1038d84062870c76314fcefcd",
+        "pane/main.js": "50343d15be363032905aa2662e80c2dd9f2c7db7578214e6ba0f31ad58df785c",
         "pane/mod.json": "a10f79e972a197d0d51b37009180ac0e5518add50d601844b73cfb06539e2989",
         "pane/split-down.svg": "a9cbd394b0fe8bbb1881480dfb84072c2493f85e335b0b4c7de94b53d4a10d69",
         "pane/split-right.svg": "55b7bb600aad8463103f8848219ca8bcdc4cc620cdcb52325dde007f8275a637",

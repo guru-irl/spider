@@ -154,15 +154,18 @@ jobs:
           # Build a full manifest without executing the selector again or
           # reading policy from the head.
           mkdir "$base_dir/full"
+          if git cat-file -e "$base_sha:scripts/selection/old-path.mjs" 2>/dev/null; then
+            weights+=(scripts/selection/old-path.mjs scripts/selection/old-path-tests.json scripts/selection/manifest.mjs)
+          fi
           git archive "$base_sha" "${weights[@]}" | tar -xf - -C "$base_dir/full"
           node --input-type=module - "$base_dir/full" "$output" "$fallback" <<'JS'
           import { execFileSync } from 'node:child_process';
           import { createHash } from 'node:crypto';
-          import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+          import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
           import { join } from 'node:path';
           import { pathToFileURL } from 'node:url';
           const [baseDir, output, fallback] = process.argv.slice(2);
-          const { partitionFiles } = await import(pathToFileURL(join(baseDir, 'scripts/test-shards.ts')));
+          const { partitionFiles, partitionFilesByPhase } = await import(pathToFileURL(join(baseDir, 'scripts/test-shards.ts')));
           const durations = JSON.parse(readFileSync(join(baseDir, 'scripts/test-durations.json'), 'utf8'));
           const git = (...args) => execFileSync('git', args, { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
           const head = git('rev-parse', 'HEAD').trim();
@@ -170,7 +173,10 @@ jobs:
             .filter(file => /^packages\/[^/]+\/src\/.+\.test\.ts$/.test(file)).sort();
           if (!files.length) throw new Error('Empty root test inventory');
           const selected = Object.fromEntries(files.map(file => [file, [`full fallback: ${fallback}`]]));
-          const groups = partitionFiles(files, durations, 5);
+          const phasePolicy = join(baseDir, 'scripts/selection/old-path.mjs');
+          const groups = partitionFilesByPhase && existsSync(phasePolicy)
+            ? partitionFilesByPhase(files, durations, 5, (await import(pathToFileURL(phasePolicy))).readOldPathTests(), 3)
+            : partitionFiles(files, durations, 5);
           const selection = { version: 1, head, mode: 'full', fallback, mapRunId: null, mapCommit: null,
             changedFiles: [], selected, groups };
           const selectionHash = createHash('sha256').update(JSON.stringify(selection)).digest('hex');

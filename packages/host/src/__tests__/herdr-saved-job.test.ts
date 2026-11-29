@@ -25,9 +25,16 @@ it('opens a released job from another terminal of the same session and core', as
       originalOwner: { generation: job.owner.generation, terminal: job.owner.terminal },
       leaseState: {
         feedWriter: await observeFeedWriter(join(f.config.globalRoot, 'herdr'), job.owner.sessionId),
-        phase: job.phase, terminalReleased: job.terminalReleased, terminalExpired: job.terminalExpired,
-        releaseDeadlineAt: job.releaseDeadlineAt, notice: job.notice, outputComplete: job.output?.complete,
+        asWritten: {
+          phase: job.phase, terminalReleased: job.terminalReleased, terminalExpired: job.terminalExpired,
+          releaseDeadlineAt: job.releaseDeadlineAt, notice: job.notice, outputComplete: job.output?.complete,
+        },
       },
+      // Read at failure through the same store, so a replaced or rewritten journal shows here.
+      journalAtFailure: await store.read().then(
+        now => ({ version: now.version, revision: now.revision, updatedAt: now.updatedAt, jobCount: now.jobs.length, writer: now.writer ?? null, job: now.jobs.find(entry => entry.id === job.id) ?? 'absent' }),
+        (error: unknown) => ({ readError: error instanceof Error ? { name: error.name, message: error.message, code: (error as { code?: unknown }).code } : String(error) }),
+      ),
       runtimeErrors: f.errors.map(error => error instanceof Error ? { ...error, message: error.message, stack: error.stack } : error),
     }, null, 2);
     expect(opened, refusal).toMatchObject({ ok: true, op: 'openJob' });

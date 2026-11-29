@@ -5,6 +5,7 @@ import { installSelectionHighlight } from "./selection.js";
 import { installTranscriptBands } from "./transcript.js";
 import { installPendingBands } from "./pending.js";
 import { installCompactionCard } from "./compaction-card.js";
+import { installCacheWarmNotice } from "./cache-warm.js";
 import { compactionBill, compactionModel, openCompactionReader } from "./compaction-reader.js";
 import { installMoonStatus, installQuietCompactionQueue } from "./status.js";
 import { installReloadBand } from "./reload.js";
@@ -25,6 +26,7 @@ export function registerInputBand(pi: Pick<ExtensionAPI, "on">, host: InputBandH
   let releaseEditor: (() => void) | undefined;
   let releasePending: (() => void) | undefined;
   let releaseCompaction: (() => void) | undefined;
+  let releaseCacheWarm: (() => void) | undefined;
   let releaseStatus: (() => void) | undefined;
   let releaseQueueStatus: (() => void) | undefined;
   let releaseReload: (() => void) | undefined;
@@ -40,6 +42,8 @@ export function registerInputBand(pi: Pick<ExtensionAPI, "on">, host: InputBandH
     releasePending = undefined;
     releaseCompaction?.();
     releaseCompaction = undefined;
+    releaseCacheWarm?.();
+    releaseCacheWarm = undefined;
     releaseStatus?.();
     releaseStatus = undefined;
     releaseQueueStatus?.();
@@ -69,6 +73,7 @@ export function registerInputBand(pi: Pick<ExtensionAPI, "on">, host: InputBandH
       const entry = id ? ctx.sessionManager?.getEntry(id) : ctx.sessionManager?.buildContextEntries()[0];
       if (entry?.type === "compaction" && entry.summary === message.summary && entry.tokensBefore === message.tokensBefore) return entry;
     };
+    releaseCacheWarm = installCacheWarmNotice(host, theme);
     releaseCompaction = installCompactionCard(host, {
       theme, iconStyle,
       model: (id, message) => compactionModel(ctx, compactionEntry(id, message)),
@@ -123,6 +128,7 @@ export function registerInputBand(pi: Pick<ExtensionAPI, "on">, host: InputBandH
     releaseTranscript?.(); releaseTranscript = undefined;
     releasePending?.(); releasePending = undefined;
     releaseCompaction?.(); releaseCompaction = undefined;
+    releaseCacheWarm?.(); releaseCacheWarm = undefined;
     releaseStatus?.(); releaseStatus = undefined;
     releaseQueueStatus?.(); releaseQueueStatus = undefined;
     releaseReload?.(); releaseReload = undefined;

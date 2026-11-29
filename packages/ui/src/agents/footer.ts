@@ -1,4 +1,5 @@
 import { truncateToWidth, visibleWidth, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
+import { DecisionLinks, type DockLink } from "../decisions/links.js";
 import { icon } from "../icons.js";
 import type { Component } from "../component";
 import { buildFooterModel, orderFooterAgents } from "./footer-model";
@@ -47,12 +48,22 @@ export class AgentFooter implements Component {
   private cachedLines: string[] = [];
   private offset = 0;
   private lastSelectedRunId?: string;
+  private readonly links: DecisionLinks | undefined;
+  private readonly linksSource: (() => readonly DockLink[]) | undefined;
+  private readonly showAgents: boolean;
+  private frameLinks: readonly DockLink[] = [];
+  private linkStart: number | undefined;
+  private agentRows = 0;
+  private visibleCapacity = 0;
 
   constructor(private store: AgentStore, theme: ThemeAdapter,
-    opts: { maxVisible?: number; now?: () => number } = {}) {
+    opts: { maxVisible?: number; now?: () => number; decisionLinks?: () => readonly DockLink[]; showAgents?: boolean } = {}) {
     this.theme = theme;
     this.maxVisible = Math.max(2, Math.min(3, opts.maxVisible ?? 3));
     this.now = opts.now ?? Date.now;
+    this.showAgents = opts.showAgents !== false;
+    this.linksSource = opts.decisionLinks;
+    if (opts.decisionLinks) this.links = new DecisionLinks(theme, () => this.frameLinks);
   }
 
   private agentLine(a: AgentSnapshot, width: number, selecting: boolean, selected?: string): string {
@@ -80,20 +91,39 @@ export class AgentFooter implements Component {
   }
 
   handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
-    if (event.type !== "wheel" || !event.wheelDelta || event.x < 0 || event.y < 0 ||
-        event.x >= event.width || event.y >= event.height) return undefined;
+    if (event.x < 0 || event.y < 0 || event.x >= event.width || event.y >= event.height) return;
+    if (event.type !== "wheel") {
+      if (this.linkStart === undefined || this.store.isSelecting()) return;
+      return this.links?.handleMouse({ ...event, y: event.y - this.linkStart, height: event.height - this.linkStart });
+    }
+    if (!event.wheelDelta || event.y >= this.agentRows) return;
     const count = this.store.snapshot().length;
-    if (count <= this.maxVisible) return undefined;
-    const limit = count - (this.maxVisible - 1);
+    if (!this.visibleCapacity || count <= this.visibleCapacity) return;
+    const limit = count - this.visibleCapacity;
     const previous = this.offset;
     this.offset = Math.max(0, Math.min(limit, this.offset + event.wheelDelta));
     return { handled: true, render: this.offset !== previous };
   }
 
   private build(width: number): string[] {
-    const agents = this.store.snapshot();
-    if (agents.length === 0) { this.offset = 0; this.lastSelectedRunId = undefined; return []; }
-    const visibleCount = agents.length > this.maxVisible ? this.maxVisible - 1 : this.maxVisible;
+    const agents = this.showAgents ? this.store.snapshot() : [];
+    this.linkStart = undefined;
+    this.frameLinks = this.linksSource?.() ?? [];
+    const selecting = this.store.isSelecting();
+    const linkRow = !selecting && this.frameLinks.length > 0 ? this.links : undefined;
+    if (!linkRow) this.links?.invalidate();
+    if (agents.length === 0) {
+      this.offset = 0; this.lastSelectedRunId = undefined;
+      this.agentRows = this.visibleCapacity = 0;
+      if (!linkRow) return [];
+      this.linkStart = 0;
+      return linkRow.render(width);
+    }
+    // With links, exactly three agents also need the overflow row. With no links
+    // keep the existing three-agent dock, and retain the picker row while selecting.
+    const maxRows = this.frameLinks.length > 0 ? 2 : this.maxVisible;
+    const visibleCount = agents.length > maxRows ? Math.min(2, this.maxVisible - 1) : maxRows;
+    this.visibleCapacity = visibleCount;
     this.offset = Math.max(0, Math.min(this.offset, Math.max(0, agents.length - visibleCount)));
     const selected = this.store.selectedRunId();
     if (selected !== this.lastSelectedRunId && selected) {
@@ -103,7 +133,6 @@ export class AgentFooter implements Component {
     }
     this.lastSelectedRunId = selected;
     const model = buildFooterModel(agents, visibleCount, this.offset);
-    const selecting = this.store.isSelecting();
     const lines = model.visible.map((a) => this.agentLine(a, width, selecting, selected));
     if (model.overflow && selecting) {
       const direction = this.offset + visibleCount < agents.length ? "arrowDown" : "arrowUp";
@@ -115,7 +144,18 @@ export class AgentFooter implements Component {
       const padding = " ".repeat(Math.max(1, width - visibleWidth(left) - visibleWidth(right)));
       lines.push(truncateToWidth(left + this.theme.fg("muted", padding + right), width, "…"));
     } else if (model.overflow) {
-      lines.push(truncateToWidth(this.theme.fg("muted", `${agentGlyph(this.theme)} +${model.overflow.hidden} more`), width, "…"));
+      const overflow = truncateToWidth(this.theme.fg("muted", `${agentGlyph(this.theme)} +${model.overflow.hidden} more`), width, "…");
+      this.agentRows = lines.length + 1;
+      if (linkRow) {
+        this.linkStart = lines.length;
+        lines.push(...linkRow.render(width, overflow));
+      } else lines.push(overflow);
+      return lines;
+    }
+    this.agentRows = lines.length;
+    if (linkRow) {
+      this.linkStart = lines.length;
+      lines.push(...linkRow.render(width));
     }
     return lines.map((l) => (visibleWidth(l) > width ? truncateToWidth(l, width, "…") : l));
   }
@@ -138,5 +178,5 @@ export class AgentFooter implements Component {
     return this.cachedLines;
   }
 
-  invalidate(): void { this.cachedWidth = undefined; this.cachedLines = []; }
+  invalidate(): void { this.cachedWidth = undefined; this.cachedLines = []; this.links?.invalidate(); }
 }

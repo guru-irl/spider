@@ -3,13 +3,9 @@ export const SPIDER_BLOCK_END = "<!-- spider:end -->";
 
 export const SPIDER_BLOCK_BODY = `# spider (managed — do not edit inside the markers)
 
-The **spider** pi extension rewrites this block on upgrade. Put your own notes
-outside the markers.
+Spider rewrites this block on upgrade. Put personal notes outside the markers.
 
-**spider is the single unified extension** — subagents, memory, unified search,
-todos, sandboxed exec, and web fetch on one shared SQLite DB. It **replaces** the
-legacy \`pi-subagents\`, \`context-mode\` (\`ctx_*\`), and standalone todo tools;
-use the \`spider\` verbs below.
+Spider replaces \`pi-subagents\`, \`context-mode\` (\`ctx_*\`), and standalone todo tools with one shared database.
 
 ## Skills first
 
@@ -44,9 +40,9 @@ superpowers skills above; they replace none of them.
 
 ## The spider tool
 
-Everything runs through the single \`spider\` tool. Prefer its verbs over raw
-built-ins:
+Prefer \`spider\` verbs over raw built-ins:
 
+- \`spider ask\` with \`op: "post"\`: Post a decision instead of asking the same question in chat. Write \`why\` and each \`effect\` so the user can decide without scrolling. Keep working if you can. If not, set \`waiting\` and end your turn with one line saying what you are waiting on.
 - \`spider search\` — unified FTS+vector search over memory, content, sessions,
   and todos. Reach for it before re-reading files.
 - \`spider exec\` / \`spider exec_file\` / \`spider batch\` — run commands or
@@ -101,7 +97,7 @@ is NOT a failure — failing silently is worse.
 
 ## Slash commands
 
-\`/todos\` and \`/agents\` open live overlays. \`/spider\` \`/search\` \`/memory\`
+\`/todos\`, \`/agents\` and \`/decisions\` open live overlays. \`/spider\` \`/search\` \`/memory\`
 \`/insights\` \`/learn\` \`/doctor\` \`/stats\` forward to the matching spider action.
 
 ## Memory discipline

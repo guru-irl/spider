@@ -40,7 +40,7 @@ describe("registered decision actions", () => {
   const shutdown: (() => Promise<void>)[] = [];
   const handles: Db[] = [];
   const projectDbPath = () => join(cwd, ".spider", "project.db");
-  function mounted(mode = "tui", answerController = true) {
+  function mounted(mode = "tui", answerController = true, canPost = true) {
     const manager = SessionManager.inMemory(cwd);
     const fixture = createHostSessionFixture({ cwd, sessionId: manager.getSessionId(), sessionManager: manager, hasUI: mode !== "print" });
     const ctx = { ...fixture.ctx, mode, model: undefined, getContextUsage: () => undefined,
@@ -55,7 +55,7 @@ describe("registered decision actions", () => {
       const db = openDbAt(projectDbPath(), "worktree");
       return { store: openDecisionStore(db, sessionId), close: () => db.close() };
     });
-    spiderExtension(fixture.pi as never, answerController ? { ...hostUnitPorts, decisions: { openStore, canPost: () => true } } : hostUnitPorts);
+    spiderExtension(fixture.pi as never, answerController ? { ...hostUnitPorts, decisions: { openStore, canPost: () => canPost } } : hostUnitPorts);
     const emit = async (type: string, reason: string) => {
       for (const handler of fixture.hooks.get(type) ?? []) await handler({ type, reason }, ctx);
     };
@@ -146,16 +146,19 @@ describe("registered decision actions", () => {
     expect(openProjectStore(h.id).list()).toEqual([]);
   });
 
-  it.each(["rpc", "print", "tui"])("keeps posting refused and still saves and reads status in a production %s activation", async mode => {
-    const h = mounted(mode, false);
+  it("explains when a TUI has no ready decision answer controller", async () => {
+    const h = mounted("tui", true, false);
     await h.start();
     const refused = text(await h.run(post));
-    if (mode === "tui") {
-      expect(refused).toMatch(/decisions are not available yet.*final reply/i);
-      expect(refused).not.toContain("Nobody can answer");
-    } else {
-      expect(refused).toMatch(/nobody can answer.*final reply/i);
-    }
+    expect(refused).toMatch(/decisions are not available yet.*final reply/i);
+    expect(refused).not.toContain("Nobody can answer");
+    expect(openProjectStore(h.id).list()).toEqual([]);
+  });
+
+  it.each(["rpc", "print"])("keeps posting refused and still saves and reads status in a production %s activation", async mode => {
+    const h = mounted(mode, false);
+    await h.start();
+    expect(text(await h.run(post))).toMatch(/nobody can answer.*final reply/i);
     expect((await h.run(status)).details).toMatchObject({ version: 1 });
     expect((await h.run(view)).details).toMatchObject({ version: 1, report: { headline: status.headline } });
     expect((await h.run(list)).details).toEqual({ open: [], closed: [] });

@@ -17,6 +17,8 @@ import { mountHerdr, effectiveHerdrConfigPath, standardHerdrConfigPath, type Her
 import { routeKillAction } from "./herdr/kill-job.js";
 import { notifyHandler, parseNotificationInput } from "./notifications/action.js";
 import { checkDecisionScope, DECISION_DB_UNAVAILABLE, DECISION_NO_UI, executeDecisionAction, isDecisionDatabaseError, presentDecisionArgs } from "./decisions/actions";
+import { DECISIONS_OPEN_KEY } from "./decisions/config";
+import { registerDecisionScreens } from "./decisions/screens";
 import { hasDecisionUi, nativeDecisionCwd, registerDecisionSessions, type DecisionSessionPorts } from "./decisions/session";
 import { DecisionDatabaseError, openDecisionStore } from "./decisions/store";
 import { installDecisionDelivery } from "./decisions/delivery";
@@ -1224,9 +1226,16 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   // todos (ctx-native): dispatch always supplies ctx.db + ctx.sessionId, so the
   // action needs no closure deps; the /todos command resolves db+session per call.
   registerAction("todo", makeTodo());
-  // No answer screen is installed yet. In production canPost stays false.
   const decisionApi = pi as unknown as ExtensionAPI;
-  const decisions = registerDecisionSessions(decisionApi, ordinaryWorkAllowed, ports.decisions, () => decisionDelivery.wake());
+  let disposeAgentsUI: (() => void) | undefined;
+  const decisions = registerDecisionSessions(decisionApi, ordinaryWorkAllowed, {
+    ...ports.decisions,
+    canPost: () => ports.decisions?.canPost?.() ?? (decisionScreens.ready() && disposeAgentsUI !== undefined),
+  }, () => decisionDelivery.wake());
+  let decisionKey: unknown;
+  try { decisionKey = controlConfig("get", process.cwd(), DECISIONS_OPEN_KEY); }
+  catch { /* The slash command and default shortcut remain available. */ }
+  const decisionScreens = registerDecisionScreens(decisionApi, decisions.active, { shortcut: decisionKey, iconStyle });
   const decisionDelivery = installDecisionDelivery(decisionApi, decisions.active);
   const decisionHandler: ActionHandler = (args, ctx) => ctx.decisionAccess
     ? executeDecisionAction(args, ctx.decisionAccess) : { error: "Decisions and status require a native Pi session." };
@@ -1388,7 +1397,8 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     name: "spider",
     label: "spider",
     description:
-      "spider: unified memory, context/search, todos, and subagents on one shared DB. Set `action` to the verb. Key params by action: search/recall→query; exec→{on,copy:{direction,local,remote}} for file transfer; remember→content+category+required justification, optional supersedes:[uuid or unique prefix] for atomic same-scope replacement with cap credit (foreground only; reviewer still checks durability, usefulness and scope and may skip storage, change scope or archive replaced entries); run→ SINGLE {agent,task} · PARALLEL {tasks:[{agent,task}]} · CHAIN {chain:[{agent,task}]}; subagents ALWAYS run in the background and report back when done; message→{to,message} (owned RPC run: delivered only after observed conversation entry, otherwise accepted but not confirmed, no reply yet with delivery unknown, or refused; slash-prefixed steers are refused); notify→{message,urgency?} only when a person must act, never for completion; kill→{id} for an owned remote job or subagent; loop→{name?,interval?|cron?,tz?,prompt} (no definition lists all triggers), schedule→{name?,delaySeconds|at,prompt,reason?,noop?}; independent names replace only themselves (defaults loop and wakeup); stop:true affects only the named kind; exact named self-paced re-arms retain origin; loop/schedule wait on external work (CI, deploys, timers), not for polling subagents or remote spider jobs whose completion notices arrive automatically; top-level persistent sessions only; triggers survive /reload and same-session resume, new and fork start empty; cron uses a captured IANA zone and has no immediate first prompt; nothing fires while closed or asleep; todo→op:add/list/toggle/remove/clear/sessions/view(+text, id or session); control→command('doctor'|'config'|'memory'|'bind'|'unbind'). Every `run` needs a concrete `task` string; never call run without one.",
+      "spider: unified memory, context/search, todos, and subagents on one shared DB. Set `action` to the verb. Key params by action: search/recall→query; exec→{on,copy:{direction,local,remote}} for file transfer; remember→content+category+required justification, optional supersedes:[uuid or unique prefix] for atomic same-scope replacement with cap credit (foreground only; reviewer still checks durability, usefulness and scope and may skip storage, change scope or archive replaced entries); run→ SINGLE {agent,task} · PARALLEL {tasks:[{agent,task}]} · CHAIN {chain:[{agent,task}]}; subagents ALWAYS run in the background and report back when done; message→{to,message} (owned RPC run: delivered only after observed conversation entry, otherwise accepted but not confirmed, no reply yet with delivery unknown, or refused; slash-prefixed steers are refused); notify→{message,urgency?} only when a person must act, never for completion; kill→{id} for an owned remote job or subagent; loop→{name?,interval?|cron?,tz?,prompt} (no definition lists all triggers), schedule→{name?,delaySeconds|at,prompt,reason?,noop?}; independent names replace only themselves (defaults loop and wakeup); stop:true affects only the named kind; exact named self-paced re-arms retain origin; loop/schedule wait on external work (CI, deploys, timers), not for polling subagents or remote spider jobs whose completion notices arrive automatically; top-level persistent sessions only; triggers survive /reload and same-session resume, new and fork start empty; cron uses a captured IANA zone and has no immediate first prompt; nothing fires while closed or asleep; todo→op:add/list/toggle/remove/clear/sessions/view(+text, id or session); control→command('doctor'|'config'|'memory'|'bind'|'unbind'). Every `run` needs a concrete `task` string; never call run without one." +
+      " Use `ask post` to leave a decision for the user. Post a decision instead of asking the same question in chat. Write `why` and each `effect` so the user can decide without scrolling. Keep working if you can. If not, set `waiting` and end your turn with one line saying what you are waiting on.",
     parameters: SPIDER_PARAMETERS,
     renderCall: (args: any, theme: any, context: any) => flushLeft(renderSpiderCall(args, theme, { ...context, iconStyle: iconStyle() })),
     renderResult: (result: any, options: any, theme: any, context: any) => flushLeft(renderSpiderResult(result, options, theme,
@@ -1541,11 +1551,10 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   // Mount the agents UI (configured footer + Alt+Shift+Up selector + /agents) on session_start.
   // pi.on chains, so this runs alongside the currentSessionId updater above. The
   // mount is best-effort — never break the session if the UI can't initialize.
-  let disposeAgentsUI: (() => void) | undefined;
   pi.on("session_start", (_event: any, ctx: any) => {
     try {
       disposeAgentsUI?.(); disposeAgentsUI = undefined;
-      if (!ordinaryWorkAllowed() || !ctx?.hasUI || process.env.PI_SUBAGENT_CHILD === "1") return undefined;
+      if (!ordinaryWorkAllowed() || !ctx?.hasUI || typeof ctx.ui?.setWidget !== "function" || process.env.PI_SUBAGENT_CHILD === "1") return undefined;
       const cwd = cwdOf(ctx) ?? process.cwd();
       const sessionId = sessionIdOf(ctx) || currentSessionId;
       const { db } = openSessionRunDb(cwd, sessionId);
@@ -1554,6 +1563,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
         sessionId,
         cwd,
         registration: agentsUI,
+        decisionDock: decisionScreens.ready() && typeof ctx.ui?.setWidget === "function" ? decisionScreens : undefined,
         admitted: ordinaryWorkAllowed,
         piVersion: ports.piVersion,
         formatRunCost: makeRunCostFormatter(() => usageServices.get(pi)?.snapshot()),

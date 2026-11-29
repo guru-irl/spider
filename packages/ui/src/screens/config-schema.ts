@@ -91,6 +91,7 @@ export const CONFIG_SCHEMA: ConfigGroup[] = [
 	{ id: "ui", label: "UI", fields: [
 		{ key: "ui.intro", label: "Startup animation", type: "enum", default: DEFAULT_INTRO_STYLE, enum: INTRO_STYLES, description: "Choose a spider spinning its web, the hanging Hinge, or a self-weaving web. Changes apply when the startup header is next shown.", restart: true },
 		{ key: "ui.footer", label: "Agents footer", type: "boolean", default: true, description: "Show the agents footer from the next session.", restart: true },
+		{ key: "decisions.openKey", label: "Decisions shortcut", type: "string", default: "alt+shift+d", description: "Use alt+letter, alt+shift+letter, or off. Applies on reload; /decisions and the dock link still work.", restart: true },
 		{ key: "ui.inputBand", label: "Input band", type: "boolean", default: true, description: "Draw the input band and sent-message caret. Changes apply on reload.", restart: true },
 		{ key: "ui.spiderGlyphs", label: "Patched Spider glyphs", type: "boolean", default: false, description: "Enable robot eye animation with a patched Nerd Font. Changes apply next session.", restart: true },
 		{ key: "ui.icons", label: "Icon style", type: "enum", default: "text", enum: ICON_STYLES, description: "Choose text or Nerd Font icons. New messages update immediately; footer and copy buttons update next session, command descriptions on reload.", restart: true },

@@ -100,7 +100,8 @@ export type { DetailRead, DetailBackTarget, DetailOptions } from "./agents/agent
 export { MOON_CYCLE_MS, moonFrame } from "./components/spinner";
 export { renderProgressBar } from "./components/progress-bar";
 export { FULLSCREEN_READER_OVERLAY, ReaderPane, TabbedReader, type ReaderDocument, type ReaderEnvironment, type ReaderTab } from "./components/reader.js";
-export { DecisionScreen, type DecisionScreenPorts, type DecisionView, type ScreenDraft } from "./decisions/decision-screen.js";
+export { DecisionScreen, renderDecisionPreview, type DecisionScreenPorts, type DecisionView, type ScreenDraft } from "./decisions/decision-screen.js";
+export { DecisionLinks, type DockLink } from "./decisions/links.js";
 export { renderDiffView } from "./components/diff-view";
 export { renderTable } from "./components/table";
 export { StartupHeader, type IntroTheme, type StartupFacts, type StartupResourceCounts, type StartupSessionStats } from "./components/intro-header.js";

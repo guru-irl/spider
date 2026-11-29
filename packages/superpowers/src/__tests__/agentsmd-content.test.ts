@@ -57,6 +57,13 @@ superpowers skills above; they replace none of them.
     expect(runBullet).toContain("Use one or two words that describe the job (e.g. fresh-weights), or a creative name (e.g. spiderman); never cryptic abbreviations (e.g. whst).");
   });
 
+  it("guides asynchronous decisions in the tool section", () => {
+    const tools = buildSpiderBlock().split("## The spider tool")[1]?.split("## Escalation")[0]?.replace(/\s+/g, " ");
+    expect(tools).toContain("Post a decision instead of asking the same question in chat.");
+    expect(tools).toMatch(/Write .*why.* and each .*effect.* so the user can decide without scrolling/u);
+    expect(tools).toMatch(/Keep working if you can\. If not, set .*waiting.* and end your turn with one line/u);
+  });
+
   it("reserves notify for a person who must act, not completion", () => {
     expect(SPIDER_BLOCK_BODY).toContain("spider notify");
     expect(SPIDER_BLOCK_BODY.replace(/\s+/g, " ")).toMatch(/only when a person must act, never for completion/i);

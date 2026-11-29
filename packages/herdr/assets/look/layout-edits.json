@@ -23,7 +23,7 @@
   "tabs": { "stripPx": 6, "fullPx": 42 },
   "root": {
     "theme": "spider-glass",
-    "ui_font": "Google Sans Flex",
+    "ui_font": "CaskaydiaCove Nerd Font",
     "terminal_opacity": 0,
     "cell_background_opacity": 0.6,
     "traffic_lights": [-60, -60],
@@ -31,7 +31,7 @@
     "colors": {
       "chrome": "#00000000", "canvas": "#00000000", "hover": "#ffffff12",
       "selected": "#ffffff14", "raised": "#ffffff1c", "input": "#ffffff0f",
-      "border": "#00000000", "popover": "#161618f0", "surface": "#161618f0"
+      "border": "#00000000", "popover": "#161618", "surface": "#161618"
     }
   },
   "footer": { "size": { "px": 41 } },

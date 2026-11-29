@@ -132,7 +132,7 @@
         {
           "id": "mono-space-name",
           "anchor": ".child(div().flex_initial().min_w(SIDE_MIN).truncate().text_color(t.foreground).child(w.name))",
-          "replacement": ".child(div().flex_initial().min_w(SIDE_MIN).font_family(props()?.fonts?.paths ?? \"JetBrains Mono\").truncate().text_color(t.foreground).child(w.name))",
+          "replacement": ".child(div().flex_initial().min_w(SIDE_MIN).font_family(props()?.fonts?.paths ?? \"CaskaydiaCove Nerd Font\").truncate().text_color(t.foreground).child(w.name))",
           "file": "main.js"
         }
       ],
@@ -268,7 +268,7 @@
         {
           "id": "mono-space-name",
           "anchor": ".child(div().flex_initial().min_w(SIDE_MIN).truncate().text_color(t.foreground).child(w.name))",
-          "replacement": ".child(div().flex_initial().min_w(SIDE_MIN).font_family(props()?.fonts?.paths ?? \"JetBrains Mono\").truncate().text_color(t.foreground).child(w.name))",
+          "replacement": ".child(div().flex_initial().min_w(SIDE_MIN).font_family(props()?.fonts?.paths ?? \"CaskaydiaCove Nerd Font\").truncate().text_color(t.foreground).child(w.name))",
           "file": "main.js"
         }
       ],

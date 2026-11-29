@@ -14,3 +14,5 @@ cross-machine-patches.json and the versioned records in spaces-a-sidebar
 and spaces-a-goto contain modified portions of the built-in mods of Herdr
 0.1.13, 0.1.16, and 0.1.18 under the same Apache-2.0 licence.
 Herdr 0.1.18 source: https://github.com/herdrdev/herdr-app/tree/v0.1.18/defaults/mods
+
+The SVGs in packages/herdr/assets/sharp are Material Symbols Sharp by Google, licensed under Apache License 2.0: https://github.com/google/material-design-icons/tree/10ecc14790612ca8fd164e3f4ffe9c16fc50d5b7/symbols/web. The Apache 2.0 license is shipped at licenses/herdr-apache-2.0.txt.

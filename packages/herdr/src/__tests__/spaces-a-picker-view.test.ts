@@ -10,6 +10,7 @@ import { pickerRows, selectPickerRow } from '../../assets/picker/model.js';
 import { indexPaneNavigation, projectNavigation } from '../../assets/shared/navigation.js';
 import { describeOpenFailure } from '../../assets/shared/open-failure.js';
 import { assignSpaceIdentities } from '../../assets/shared/look.js';
+import { italicName } from '../../assets/shared/italic.js';
 import { FEED_DISCONNECT_MS, FEED_REFRESH_MS, createFeedReader, panelIpcArgv, parseSessionIpcReply, requestPaneService } from '../../assets/shared/feed.js';
 import * as paneServiceState from '../../assets/shared/pane-service-state.js';
 
@@ -95,7 +96,7 @@ function host(options: { checking?: boolean; configured?: boolean; config?: 'pro
     const entries = state.feeds.map((item: any) => ({ source: item.sessionId, stamp: item.generation, updatedAt: Date.now() }));
     return { ok: true, json: async () => ({ version: 1, entries, changes: state.feeds.map((item: any) => ({ source: item.sessionId, stamp: item.generation, feed: item })), errors: [] }) };
   };
-  const api = { ...kit, ...base, ...paneServiceState, svg: (path: string) => Object.assign(kit.svg(), { svgPath: path }), InputState: inputState, Input: { new: () => Object.assign(kit.div(), { inputElement: true }) }, herdr, fetch, pickerRows, selectPickerRow, projectNavigation, indexPaneNavigation, validatePaneSnapshot: indexPaneNavigation, describeOpenFailure, assignSpaceIdentities, FEED_DISCONNECT_MS, FEED_REFRESH_MS, createFeedReader, panelIpcArgv, parseSessionIpcReply, requestPaneService };
+  const api = { ...kit, ...base, ...paneServiceState, svg: (path: string) => Object.assign(kit.svg(), { svgPath: path }), InputState: inputState, Input: { new: () => Object.assign(kit.div(), { inputElement: true }) }, herdr, fetch, pickerRows, selectPickerRow, projectNavigation, indexPaneNavigation, validatePaneSnapshot: indexPaneNavigation, describeOpenFailure, assignSpaceIdentities, italicName, FEED_DISCONNECT_MS, FEED_REFRESH_MS, createFeedReader, panelIpcArgv, parseSessionIpcReply, requestPaneService };
   const body = (options.pickerSource ?? readFileSync(source, 'utf8')).replace(/^(?:\/\* spider-look:[a-z0-9-]+ \*\/)*import .*;\s*$/gm, '').replace(/export default class Picker/, 'class Picker').replace(/export class Picker/, 'class Picker').replace(/export default Picker;?/g, '');
   const Picker = new Function('api', `const { ${Object.keys(api).join(', ')} } = api; ${body}; return Picker;`)(api);
   const view = new Picker(); view.init({}, cx);
@@ -185,8 +186,8 @@ it('keeps source-owned names and child actions without a local feed or remote ap
     expect(text(root)).toContain('Source writer');
     expect(text(root)).toContain('Source child');
     expect(text(root)).not.toContain('Pi · Pi · Pi');
-    expect(textStyle(root, 'Source writer')).toMatchObject({ font_family: 'JetBrains Mono', text_size: 13, weight: 400 });
-    expect(root.styles.bg?.[0]).toBe('#161618fe');
+    expect(textStyle(root, 'Source writer')).toMatchObject({ font_family: 'CaskaydiaCove Nerd Font', text_size: 13, weight: 400 });
+    expect(root.styles.bg?.[0]).toBe('#161618');
     await h.view.activate('session:remote-session');
     const requests = h.calls.filter(call => call[0] === 'exec' && call[2].includes('panes')).map(call => JSON.parse(call[2].at(-1)));
     expect(requests.filter(request => request.op === 'snapshot')).toHaveLength(2);
@@ -252,7 +253,8 @@ it('hides an unnamed source owner and its children rather than using a generic a
 it('renders neutral shape rows and named sessions without an input border or shadow', async () => {
   const h = host(); await h.view.ready;
   const root = h.view.render();
-  expect(root.styles.rounded?.[0]).toBe(12); expect(root.styles.bg?.[0]).toBe('#161618fe');
+  expect(root.styles.rounded?.[0]).toBe(12); expect(root.styles.bg?.[0]).toBe('#161618');
+  expect(flatten(root).some(node => node.svgPath === 'mods/spider-chrome/search.svg')).toBe(true);
   expect(text(root)).toContain('Writer'); expect(text(root)).not.toContain('Pi · Pi · Pi');
   expect(flatten(root).some(node => Object.keys(node.styles ?? {}).some(key => key.startsWith('border') || key.startsWith('shadow')))).toBe(false);
   expect(flatten(root).some(node => node.svgPath === 'mods/spider-picker/space-triangle.svg')).toBe(true);
@@ -281,6 +283,16 @@ it('uses the shared space identity even when filtering changes row positions', a
   await h.view.close();
 });
 
+it('renders space and session names in italic, leaving machine text upright', async () => {
+  const h = host(); await h.view.ready;
+  const root = h.view.render();
+  expect.soft(flatten(root).some(node => node.richHtml === '<i>Work</i>')).toBe(true);
+  expect.soft(flatten(root).some(node => node.richHtml === '<i>Writer</i>')).toBe(true);
+  expect.soft(flatten(root).some(node => node.richHtml?.includes('box-1.invalid'))).toBe(false);
+  expect.soft(flatten(root).find(node => node.richHtml === '<i>Writer</i>')?.styles.text_color?.[0]).toBe('#ececed');
+  await h.view.close();
+});
+
 it('indents child identities and uses the sidebar body and name fonts', async () => {
   const value = feed(); (value.runs.rows as any[]).push({ id: 'run-a', ownerSessionId: 'session', name: 'Child', status: 'running', childMode: 'rpc', canSteer: true, startedAt: Date.now(), finishedAt: null, viewer: null, result: null }); value.runs.total = 1;
   const h = host({ feeds: [value] }); await h.view.ready; const root = h.view.render();
@@ -288,8 +300,8 @@ it('indents child identities and uses the sidebar body and name fonts', async ()
   expect(parent).toBeDefined(); expect(child).toBeDefined();
   expect(parent.styles.pl?.[0]).toBe(10); expect(child.styles.pl?.[0]).toBe(26);
   expect(flatten(child).some(node => node.svgPath === 'mods/spider-agents/bot.svg')).toBe(true);
-  expect(root.styles.font_family?.[0]).toBe('Google Sans Flex');
-  expect(flatten(parent).find(node => node.items?.includes('Writer'))?.styles.font_family?.[0]).toBe('JetBrains Mono');
+  expect(root.styles.font_family?.[0]).toBe('CaskaydiaCove Nerd Font');
+  expect(textStyle(parent, 'Writer').font_family).toBe('CaskaydiaCove Nerd Font');
   await h.view.close();
 });
 
@@ -333,7 +345,7 @@ it.each([1, 25])('covers all picker content with the near-solid neutral surface 
   const h = host({ config: 'missing' }); await h.view.ready;
   h.state.spaces = [{ ...localSpace, tabs: Array.from({ length: count }, (_, index) => ({ id: `tab-${index}`, name: `Tab ${index}`, active: index === 0 })) }];
   const root = h.view.render();
-  expect(root.styles.bg?.[0]).toBe('#161618fe');
+  expect(root.styles.bg?.[0]).toBe('#161618');
   expect(root.styles.w_full).toBeDefined();
   expect(id(root, 'pk-list')).toBeDefined();
   expect(flatten(root).some(node => node.styles?.opacity)).toBe(false);

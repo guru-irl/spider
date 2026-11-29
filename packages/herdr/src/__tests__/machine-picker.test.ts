@@ -43,7 +43,7 @@ function host(options: { place?: string; checking?: boolean; legacyCheck?: boole
   const actionsSource = readFileSync(resolve('packages/herdr/assets/machines/actions.js'), 'utf8').replace(/^import .*;\s*$/gm, '').replace(/export /g, '');
   const actions = new Function(`${actionsSource}; return { capturePaneIntent, selectMachine, issueMenuTicket };`)();
   const source = readFileSync(resolve('packages/herdr/assets/machines/picker.js'), 'utf8').replace(/^import .*;\s*$/gm, '').replace(/export default [^;]+;?/g, '').replace(/export /g, '');
-  const api = { ...ui['gpui-kit'], ...ui['gpui-base'], InputState, Input: { new: () => ui['gpui-kit'].div() }, herdr, ...actions };
+  const api = { ...ui['gpui-kit'], ...ui['gpui-base'], svg: (asset: string) => Object.assign(ui['gpui-kit'].svg(), { asset }), InputState, Input: { new: () => ui['gpui-kit'].div() }, herdr, ...actions };
   const factory = new Function('api', `const { ${Object.keys(api).join(', ')} } = api; ${source}; return machinePickerView;`)(api);
   const view = strictInit(new (factory(options.place ?? 'tab'))()); initView(view, cx);
   return { view, cx, state, inputs, calls, requests: () => calls.filter(c => c[0] === 'request').map(c => c[1]), herdr };
@@ -93,6 +93,22 @@ it('tab plus selects a machine before opening a one-use new menu', async () => {
   expect(overlay.mod).toBe('spider-new-menu');
   expect(consumeMenuTicket(overlay.props.machineTicket, h.herdr)).toMatchObject({ operationId: 'menu-operation', machineKey: 'box-1.invalid', alias: 'box-1.invalid' });
   expect(consumeMenuTicket(overlay.props.machineTicket, h.herdr)).toBeNull();
+});
+
+it('uses an opaque surface and picker typography for the machine list', async () => {
+  const h = host(); await h.view.ready;
+  const root = h.view.render();
+  const title = flat(root).find(node => node.items?.includes('Choose machine'));
+  const label = flat(byId(root, 'machine-local')).find(node => node.items?.includes('desk-fixture'));
+  expect.soft(root.styles.bg[0]).toBe('#161618');
+  expect.soft(root.styles.font_family[0]).toBe('CaskaydiaCove Nerd Font');
+  expect.soft(title.styles.text_size[0]).toBe(11.5);
+  expect.soft(label.styles.font_family[0]).toBe('CaskaydiaCove Nerd Font');
+});
+
+it('shows the sharp search icon in the machine filter', async () => {
+  const h = host(); await h.view.ready;
+  expect(flat(h.view.render()).some(node => node.asset === 'mods/spider-chrome/search.svg')).toBe(true);
 });
 
 it('picker defaults to focused execution machine', async () => {

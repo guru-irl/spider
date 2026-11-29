@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // Derived from Herdr's picker. See NOTICE for upstream provenance.
 import { View, div, svg } from 'gpui-kit';
-import { v_flex, h_flex, InputState, Input } from 'gpui-base';
+import { v_flex, h_flex, InputState, Input, TextView } from 'gpui-base';
 import * as herdr from 'herdr';
 import { pickerRows, selectPickerRow } from './model.js';
 import { projectNavigation } from '../shared/navigation.js';
 import { describeOpenFailure } from '../shared/open-failure.js';
 import { assignSpaceIdentities } from '../shared/look.js';
+import { italicName } from '../shared/italic.js';
 import { FEED_REFRESH_MS, createFeedReader, panelIpcArgv, parseSessionIpcReply, requestPaneService } from '../shared/feed.js';
 
-const BG = '#161618fe', SELECTED = '#ffffff14', HOVER = '#ffffff12', FAINT = '#ffffff0d';
+const BG = '#161618', SELECTED = '#ffffff14', HOVER = '#ffffff12', FAINT = '#ffffff0d';
 const absolute = value => typeof value === 'string' && (/^\//.test(value) || /^[a-zA-Z]:[\\/]/.test(value)) && !value.includes('\0');
 function validConfig(value) {
   const contract = value?.labelContract, labels = contract?.labels, kinds = contract?.kinds;
@@ -225,11 +226,11 @@ export class Picker extends View {
       if (tops[selectedIndex] + heights[selectedIndex] > this.scroll + height) this.scroll = tops[selectedIndex] + heights[selectedIndex] - height;
     }
     this.followKey = followKey;
-    const mono = this.config?.fonts?.paths ?? 'JetBrains Mono', body = this.config?.fonts?.body ?? 'Google Sans Flex', t = herdr.theme();
+    const mono = this.config?.fonts?.paths ?? 'CaskaydiaCove Nerd Font', body = this.config?.fonts?.body ?? 'CaskaydiaCove Nerd Font', t = herdr.theme();
     const rowView = (row, index) => {
       const status = row.kind === 'target' ? row.target.status : null;
       const shape = row.kind === 'space' ? svg(`mods/spider-picker/space-${this.spaceIdentities.get(row.space)?.shape ?? 'triangle'}.svg`).size(14).text_color(t.muted)
-        : row.kind === 'target' ? svg(row.target.kind === 'subagent' ? 'mods/spider-agents/bot.svg' : 'mods/workspace-chrome/terminal.svg').size(14).text_color(t.muted)
+        : row.kind === 'target' ? svg(row.target.kind === 'subagent' ? 'mods/spider-agents/bot.svg' : 'mods/spider-chrome/terminal.svg').size(14).text_color(t.muted)
         : div().w(14).text_color(t.muted).child(row.kind === 'new-tab' || row.kind === 'new-space' ? '+' : '');
       const item = h_flex().id(`pk-${row.id}`).mx(4).px(10).pl(10 + (row.kind === 'target' ? row.depth * 16 : 0)).h(32).rounded(7).gap(8).items_center()
         .when(row.id === this.selectedId, element => element.bg(SELECTED))
@@ -241,7 +242,8 @@ export class Picker extends View {
         .child(shape).child(div().flex_1().min_w(0).truncate()
           .when(row.kind === 'heading', element => element.font_family(body).text_size(11.5).font_medium().text_color(t.dim))
           .when(row.kind !== 'heading', element => element.font_family(mono).text_size(13).font_normal().text_color(row.enabled ? t.foreground : t.muted))
-          .child(row.label));
+          .child(row.kind === 'space' || row.kind === 'target' && ['agent', 'subagent'].includes(row.target.kind)
+            ? italicName(TextView, `picker-${row.id}`, row.label, row.enabled ? t.foreground : t.muted) : row.label));
       if (row.kind === 'target' && row.target.path) item.child(div().max_w(140).truncate().font_family(mono).font_normal().text_size(10).text_color(t.dim).child(row.target.path));
       if (status === 'blocked') item.child(div().font_family(body).text_size(10.5).font_semibold().text_color(t.blocked).child('needs you'));
       if (status === 'error') item.child(div().font_family(mono).font_normal().text_size(10.5).text_color(t.ansi1).child('error'));
@@ -260,7 +262,7 @@ export class Picker extends View {
       .child(h_flex().items_center().child(div().flex_1().text_size(11.5).font_medium().text_color(t.dim).child('Go to…'))
         .child(div().id('picker-esc').px(6).py(2).rounded(5).text_size(11).text_color(t.dim).cursor_pointer().hover(style => style.bg(HOVER)).on_click(() => { void this.close(); }).child('Esc')))
       .child(h_flex().h(36).flex_none().px(10).gap(8).items_center().rounded(9).bg(FAINT)
-        .child(svg('mods/workspace-chrome/search.svg').size(15).text_color(t.dim))
+        .child(svg('mods/spider-chrome/search.svg').size(15).text_color(t.dim))
         .child(Input.new(this.input).flex_1().h_full().font_family(body).font_normal().text_size(13).text_color(t.foreground)))
       .when(Boolean(this.problem), element => element.child(div().text_size(11).text_color(t.ansi1).child(this.problem)))
       .when(this.pending.size > 0, element => element.child(div().text_size(11).text_color(t.dim).child('Opening…')))

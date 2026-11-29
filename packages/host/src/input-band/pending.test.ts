@@ -14,10 +14,10 @@ let stop: (() => void) | undefined;
 beforeEach(() => { vi.stubEnv("COLORTERM", "truecolor"); initTheme("dark"); });
 afterEach(() => { stop?.(); stop = undefined; vi.unstubAllEnvs(); });
 
-function activate(config: Record<string, unknown> = {}, Interactive = InteractiveMode) {
+function activate(config: Record<string, unknown> = {}, Interactive = InteractiveMode, currentTheme: () => Theme | undefined = () => theme) {
   const handlers = new Map<string, (event: unknown, ctx: unknown) => void>();
   const pi = { on: (event: string, handler: (event: unknown, ctx: unknown) => void) => handlers.set(event, handler) } as unknown as ExtensionAPI;
-  const ctx = { cwd: "/project", mode: "tui", hasUI: true, ui: { theme, setEditorComponent() {}, getEditorComponent: () => undefined } };
+  const ctx = { cwd: "/project", mode: "tui", hasUI: true, ui: { get theme() { return currentTheme(); }, setEditorComponent() {}, getEditorComponent: () => undefined } };
   registerInputBand(pi, { CustomEditor, InteractiveMode: Interactive, Spacer, TruncatedText }, () => config);
   handlers.get("session_start")?.({ reason: "startup" }, ctx);
   return () => handlers.get("session_shutdown")?.({ reason: "reload" }, ctx);
@@ -39,20 +39,54 @@ function mode(steering = ["Check the result"], followUp = ["Summarize it"], Inte
   return { instance, getText: () => text };
 }
 
-it("draws steering and follow-up bands without the dequeue hint", () => {
+it("draws steering and follow-up bands with one half-row between them", () => {
   stop = activate({ "ui.icons": "nerd" });
   const { instance } = mode();
   instance.updatePendingMessagesDisplay();
   const rows = instance.pendingMessagesContainer.render(32) as string[];
   expect(plain(rows)).toEqual([
-    "", `▖${"▄".repeat(31)}`, "▌ \u{F051F}  Check the result", `▘${"▀".repeat(31)}`,
-    `▖${"▄".repeat(31)}`, "▌ \u{F051F}  Summarize it", `▘${"▀".repeat(31)}`,
+    `▖${"▄".repeat(31)}`, "▌ \u{F051F}  Check the result",
+    `▖${"▄".repeat(31)}`, "▌ \u{F051F}  Summarize it",
   ]);
-  expect(rows[1]).toContain(`${dim}▖`);
-  expect(rows[2]).toContain(`${dim}▌`);
-  expect(rows[2]).toContain(`${dim}\u{F051F} `);
-  expect(rows[2]).toContain(strip);
+  expect(rows[0]).toContain(`${dim}▖`);
+  expect(rows[1]).toContain(`${dim}▌`);
+  expect(rows[1]).toContain(`${dim}\u{F051F} `);
+  expect(rows[1]).toContain(strip);
   expect(rows.every(row => visibleWidth(row) <= 32)).toBe(true);
+});
+
+it.each([
+  { steering: ["Only one"], followUp: [], expected: [`▖${"▄".repeat(31)}`, "▌ >< Only one"] },
+  { steering: ["First", "Second"], followUp: [], expected: [`▖${"▄".repeat(31)}`, "▌ >< First", `▖${"▄".repeat(31)}`, "▌ >< Second"] },
+])("renders exact rows for $steering", ({ steering, followUp, expected }) => {
+  stop = activate();
+  const { instance } = mode(steering, followUp);
+  instance.updatePendingMessagesDisplay();
+  expect(plain(instance.pendingMessagesContainer.render(32))).toEqual(expected);
+});
+
+it("keeps Pi's exact rows at narrow widths", () => {
+  const { instance } = mode();
+  instance.updatePendingMessagesDisplay();
+  const stock = instance.pendingMessagesContainer.render(3);
+  stop = activate();
+  instance.updatePendingMessagesDisplay();
+  expect(instance.pendingMessagesContainer.render(3)).toEqual(stock);
+});
+
+it("restores Pi's exact rows when the theme disappears and decorates again when it returns", () => {
+  const { instance } = mode();
+  instance.updatePendingMessagesDisplay();
+  const stock = instance.pendingMessagesContainer.render(32);
+  let current: Theme | undefined = theme;
+  stop = activate({}, InteractiveMode, () => current);
+  instance.updatePendingMessagesDisplay();
+  current = undefined;
+  expect(instance.pendingMessagesContainer.render(32)).toEqual(stock);
+  current = theme;
+  expect(plain(instance.pendingMessagesContainer.render(32))).toEqual([
+    `▖${"▄".repeat(31)}`, "▌ >< Check the result", `▖${"▄".repeat(31)}`, "▌ >< Summarize it",
+  ]);
 });
 
 it.each(["Check the result", "Summarize it"])("clicking %s restores the entire queue and Pi's status", message => {
@@ -99,7 +133,7 @@ it("does not handle clicks outside a queued band", () => {
   instance.updatePendingMessagesDisplay();
   const container = instance.pendingMessagesContainer as Container;
   const rows = container.render(80);
-  const click = { type: "click" as const, button: "left" as const, x: 2, y: 0, screenX: 2, screenY: 0, width: 80, height: rows.length, shift: false, alt: false, ctrl: false };
+  const click = { type: "click" as const, button: "left" as const, x: 2, y: rows.length, screenX: 2, screenY: rows.length, width: 80, height: rows.length, shift: false, alt: false, ctrl: false };
   expect(container.handleMouse(click)).toBeUndefined();
   expect(getText()).toBe("draft");
   expect(instance.getAllQueuedMessages()).toEqual({ steering: ["Check the result"], followUp: ["Summarize it"] });
@@ -112,7 +146,7 @@ it("does not handle clicks outside a queued band", () => {
   expect(getText()).toBe("draft");
 });
 
-it.each([1, 2, 3])("clicking row %i of a single queued band uses Pi's dequeue status", y => {
+it.each([0, 1])("clicking row %i of a single queued band uses Pi's dequeue status", y => {
   stop = activate();
   const { instance, getText } = mode(["Only one"], []);
   const chat = new Container();
@@ -186,6 +220,27 @@ it("keeps Pi's display if the dequeue action is unavailable", () => {
   expect(plain(stock).join("\n")).toContain("↳ Option+Up to edit all queued messages");
 });
 
+it("upgrades a v2 queue decorator after reload", () => {
+  class PreviousMode extends InteractiveMode {}
+  const proto = PreviousMode.prototype as any;
+  const update = proto.updatePendingMessagesDisplay;
+  const previous = { options: {} as unknown };
+  Object.defineProperty(proto, Symbol.for("spider.pending.bands.v2"), { value: previous });
+  proto.updatePendingMessagesDisplay = function () {
+    update.call(this);
+    if (previous.options && this.pendingMessagesContainer.children.length > 2) {
+      this.pendingMessagesContainer.children[1] = new Text("old band", 0, 0);
+    }
+  };
+  stop = activate({}, PreviousMode);
+  const { instance } = mode(["Reloaded"], [], PreviousMode);
+  instance.updatePendingMessagesDisplay();
+  expect(plain(instance.pendingMessagesContainer.render(32))).toEqual([
+    `▖${"▄".repeat(31)}`, "▌ >< Reloaded",
+  ]);
+  expect(previous.options).toBeDefined();
+});
+
 it("upgrades an already installed queue display after reload", () => {
   class LegacyMode extends InteractiveMode {}
   const proto = LegacyMode.prototype as any;
@@ -208,7 +263,7 @@ it("upgrades an already installed queue display after reload", () => {
   const rows = container.render(80);
   expect(plain(rows).join("\n")).toContain("Reloaded");
   expect(plain(rows).join("\n")).not.toContain("Option+Up");
-  const click = { type: "click" as const, button: "left" as const, x: 2, y: 2, screenX: 2, screenY: 2, width: 80, height: rows.length, shift: false, alt: false, ctrl: false };
+  const click = { type: "click" as const, button: "left" as const, x: 2, y: 1, screenX: 2, screenY: 1, width: 80, height: rows.length, shift: false, alt: false, ctrl: false };
   expect(container.handleMouse(click)).toMatchObject({ handled: true });
   expect(getText()).toBe("Reloaded\n\ndraft");
   stop(); stop = undefined;

@@ -230,8 +230,8 @@ export function registerDecisionScreens(
       if (!state || !ready()) return [];
       const links: DockLink[] = [];
       const { openCount: count, reports: [latest] } = state;
-      if (count) links.push({ id: "decisions", label: `${count} open decision${count === 1 ? "" : "s"}`, shortcutHint: decisionHint, open: openDecision });
-      if (latest) links.push({ id: "status", label: `status · ${statusAge(latest.createdAt, Date.now()).label}`, shortcutHint: statusHint, open: openStatus });
+      if (count) links.push({ id: "decisions", label: `${count} open decision${count === 1 ? "" : "s"}`, open: openDecision });
+      if (latest) links.push({ id: "status", label: `status · ${statusAge(latest.createdAt, Date.now()).label}`, open: openStatus });
       return links;
     },
     subscribe(listener) { listeners.add(listener); return () => { listeners.delete(listener); }; },

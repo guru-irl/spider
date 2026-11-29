@@ -163,11 +163,11 @@ it("opens the same Decisions overlay from CSI-u and the dock link", async () => 
   await Promise.resolve();
   expect(app.screen()).toEqual(overlay);
   expect(app.overlays).toHaveLength(2);
-  expect(dock[y]?.trimEnd()).toContain(`1 open decision (${hint})`);
+  expect(dock[y]?.trimEnd()).toMatch(/1 open decision$/u);
   expect(overlay.at(-2)?.trimEnd()).toContain(`Open from chat: ${hint}`);
 });
 
-it.each(["alt+k", "off"])("keeps dock and screen hints in sync with %s", async shortcut => {
+it.each(["alt+k", "off"])("shows the configured Decisions hint only inside the screen (%s)", async shortcut => {
   const app = await mount({ shortcut });
   expect((await app.run(post)).isError).toBe(false);
   const dock = app.screen().find(row => row.includes("1 open decision"));
@@ -178,13 +178,11 @@ it.each(["alt+k", "off"])("keeps dock and screen hints in sync with %s", async s
   await Promise.resolve();
   const screen = app.screen();
   expect(screen.join("\n")).toContain("Decisions · 1 open");
-  expect(dock).not.toContain(`${alt}+Shift+D`);
+  expect(dock?.trimEnd()).toMatch(/1 open decision$/u);
   expect(screen.join("\n")).not.toContain(`${alt}+Shift+D`);
   if (shortcut === "off") {
-    expect(dock?.trimEnd()).toMatch(/1 open decision$/u);
     expect(screen.join("\n")).not.toContain("Open from chat:");
   } else {
-    expect(dock).toContain(`1 open decision (${alt}+K)`);
     expect(screen.at(-2)?.trimEnd()).toContain(`Open from chat: ${alt}+K`);
   }
 });
@@ -196,7 +194,7 @@ it("clicks only the right-aligned link and keeps the editor", async () => {
   expect(app.keys.has("alt+d")).toBe(false);
   expect(app.tool.description).toMatch(/Post a decision instead of asking the same question in chat/u);
   expect((await app.run(post)).details).toMatchObject({ id: "D1" });
-  expect(app.screen().find(row => row.includes("1 open decision"))).toContain(`1 open decision (${alt}+Shift+D)`);
+  expect(app.screen().find(row => row.includes("1 open decision"))?.trimEnd()).toMatch(/1 open decision$/u);
   expect((await app.run({ ...post, title: "Release timing" })).details).toMatchObject({ id: "D2" });
   let rows = app.screen();
   const y = rows.findIndex(row => row.includes("2 open decisions"));
@@ -266,7 +264,7 @@ it("opens identical Status frames via the dock, /status, and Option+Shift+S CSI-
   expect(app.screen().join("\n")).toContain("Decisions · 1 open");
   app.send("\x1b");
   const dock = app.screen().find(row => row.includes("status ·"));
-  expect(dock?.trimEnd()).toMatch(/1 open decision.*\u{EDA6} {2}status · 12m ago \((?:Option|Alt)\+Shift\+S\)$/u);
+  expect(dock?.trimEnd()).toMatch(/1 open decision +\u{EDA6} {2}status · 12m ago$/u);
   await click(app, "status ·");
   const status = app.screen();
   expect(status[0]).toContain("Status · updated 12m ago");
@@ -424,13 +422,9 @@ it.each(["alt+k", "off"])("keeps Status available with decisions.statusKey set t
   await app.run(setStatus);
   expect(app.keys.has("alt+shift+s")).toBe(false);
   const dock = app.screen().find(row => row.includes("status ·"));
-  if (statusKey === "off") {
-    expect(dock?.trimEnd()).toMatch(/status · just now$/u);
-    void app.commands.get("status")?.();
-  } else {
-    expect(dock).toContain(`${alt}+K`);
-    app.send("\x1b[107;3u");
-  }
+  expect(dock?.trimEnd()).toMatch(/status · just now$/u);
+  if (statusKey === "off") void app.commands.get("status")?.();
+  else app.send("\x1b[107;3u");
   await Promise.resolve();
   expect(app.screen()[0]).toContain("Status · updated");
   expect(app.screen().at(-2)?.trim()).toBe(statusKey === "off" ? "" : `Open from chat: ${alt}+K`);

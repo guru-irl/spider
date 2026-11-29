@@ -242,6 +242,7 @@ export async function runHerdrCli(argv: readonly string[], ports?: HerdrCliPorts
       stdout('Plan only. No files or sessions changed.\n'); return 0;
     }
     stdout(`Setup verified: ${result.writes.length} file writes, ${result.probes.length} visible probes${result.journalChanged ? ', setup journal updated' : ''}\n`);
+    for (const issue of result.doctor.warnings) stdout(`[${issue.item}] ${issue.code}: ${issue.message}\nRepair: ${issue.repair}\n`);
     return 0;
   }
   catch (e) {

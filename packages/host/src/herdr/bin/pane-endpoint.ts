@@ -30,20 +30,24 @@ export async function runPaneEndpointCli(args: readonly string[], ports: () => P
 }
 
 /** Source effects remain lazy so handshake and malformed input need no source resources. */
-export function createProductionPaneEndpointPorts(buildDigest: string, env: Readonly<NodeJS.ProcessEnv> = process.env, packageRoot: string = resolve(dirname(fileURLToPath(import.meta.url)), '../..')): PaneEndpointPorts {
+export function createProductionPaneEndpointPorts(buildDigest: string, env: Readonly<NodeJS.ProcessEnv> = process.env, packageRoot: string = resolve(dirname(fileURLToPath(import.meta.url)), '../..'), readSourceConfig?: () => Promise<ReturnType<typeof parseHerdrConfig>>): PaneEndpointPorts {
+  const globalRoot = env.SPIDER_GLOBAL_ROOT ?? join(homedir(), '.pi', 'agent', 'spider');
+  const readConfig = async () => {
+    if (!isAbsolute(globalRoot)) throw new HerdrError('invalid-pane-root', 'Source root must be absolute');
+    const config = await (readSourceConfig ? readSourceConfig() : readFile(join(globalRoot, 'herdr/config.json'), 'utf8').then(json => parseHerdrConfig(JSON.parse(json))));
+    if (resolve(config.globalRoot) !== resolve(globalRoot)) throw new HerdrError('invalid-pane-root', 'Source config belongs to another root');
+    return config;
+  };
   let sourcePromise: Promise<PaneSourceInventoryPorts> | undefined;
   let ownedClient: ReturnType<typeof createHcClient> | undefined;
   let effectsPromise: Promise<ReturnType<typeof createPaneSourceEffects>> | undefined;
   const effects = (): Promise<ReturnType<typeof createPaneSourceEffects>> => effectsPromise ??= (async () => {
     const p = await source();
-    const config = parseHerdrConfig(JSON.parse(await readFile(join(env.SPIDER_GLOBAL_ROOT ?? join(homedir(), '.pi', 'agent', 'spider'), 'herdr/config.json'), 'utf8')));
-    return createPaneSourceEffects({ config, source: p, hc: ownedClient ??= createHcClient({ binary: config.core.binary, env }), resolveOwner, packageRoot, env });
+    const config = await readConfig();
+    return createPaneSourceEffects({ config, readSourceConfig: readConfig, source: p, hc: ownedClient ??= createHcClient({ binary: config.core.binary, env }), resolveOwner, packageRoot, env });
   })();
   const source = (): Promise<PaneSourceInventoryPorts> => sourcePromise ??= (async () => {
-    const globalRoot = env.SPIDER_GLOBAL_ROOT ?? join(homedir(), '.pi', 'agent', 'spider');
-    if (!isAbsolute(globalRoot)) throw new HerdrError('invalid-pane-root', 'Source root must be absolute');
-    const config = parseHerdrConfig(JSON.parse(await readFile(join(globalRoot, 'herdr/config.json'), 'utf8')) as unknown);
-    if (resolve(config.globalRoot) !== resolve(globalRoot)) throw new HerdrError('invalid-pane-root', 'Source config belongs to another root');
+    const config = await readConfig();
     const root = join(globalRoot, 'herdr'), presence = createProcessPresence(root), registry = createTerminalRegistry(root);
     const identity = () => observeCoreIdentity(config.core.binary, env, { timeoutMs: 5000 });
     return {
@@ -74,14 +78,14 @@ export function createProductionPaneEndpointPorts(buildDigest: string, env: Read
         return parsePaneTerminal(await invokeCli(config.core.binary, ['get', address, '--json'], env, PANE_REPLY_LIMIT, undefined, { timeoutMs: 5000 }));
       },
       // Unknown is different from an observed empty list.
-      async readConsoles(owner) { return (await effects()).readConsoles(owner); }, clock: Date.now,
+      async readConsoles(owner, consoleCores) { return (await effects()).readConsoles(owner, consoleCores); }, clock: Date.now,
     } satisfies PaneSourceInventoryPorts;
   })();
   const resolveOwner: PaneEndpointPorts['resolveOwner'] = async (sessionId, generation) => resolvePaneSourceOwner(sessionId, generation, await source());
   return {
     protocol: 1, buildDigest, resolveOwner,
     async dispose() { await ownedClient?.dispose(); },
-    async listRows(cursor) { return readPaneSourceInventory(cursor, await source()); },
+    async listRows(cursor, consoleCores) { return readPaneSourceInventory(cursor, await source(), true, consoleCores); },
     locateFolder: async cwd => (await effects()).locateFolder(cwd),
     resolveFolder: async (...args) => (await effects()).resolveFolder(...args),
     launchViewer: async (...args) => (await effects()).launchViewer(...args),

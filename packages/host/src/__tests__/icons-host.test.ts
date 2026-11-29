@@ -58,13 +58,13 @@ describe("host icon rendering", () => {
     const text = render("text"), nerd = render("nerd");
     expect(text.join("\n")).toContain("× scribe");
     expect(nerd.join("\n")).toContain("\u{F0156}  scribe");
-    expect(text.join("\n")).toContain("→ read");
-    expect(nerd.join("\n")).toContain("\u{F060D}  read");
+    expect(text.join("\n")).toContain("↳ read");
+    expect(nerd.join("\n")).toContain("↳ read");
     expect(text).toContain("   ↑ done");
-    expect(nerd).toContain("   \u{F005C}  done");
-    expect(visibleWidth(nerd[0].split("scribe")[0]) - visibleWidth(text[0].split("scribe")[0])).toBe(1);
+    expect(nerd).toContain("    \u{F005C}  done");
+    expect(visibleWidth(nerd[0].split("scribe")[0]) - visibleWidth(text[0].split("scribe")[0])).toBe(2);
     expectWidthDelta(text, nerd, "read", 1);
-    expectWidthDelta(text, nerd, "done", 1);
+    expectWidthDelta(text, nerd, "done", 2);
     expectFits(text, nerd);
   });
 

@@ -291,7 +291,7 @@ The file is JSON. Every path must be absolute. Keep the configuration outside an
 | `layout` | `"panes"` | Default session layout for new space tabs. `"panes"` or `"tabs"`. A space can override it. |
 | `spaces` | Required | Ordered spaces. See [Spaces](#spaces). |
 | `machines` | Required | Remote machines. See [Machines](#machines). |
-| `paneSource` | `true` | Whether setup and doctor treat the local machine as a pane source. |
+| `paneSource` | `true` | Whether the local machine supplies sessions and terminals to the pane service. A Mac can still display panes from other sources when this is `false`. |
 | `look.autoHideTabs` | `true` | Hide the tab bar until you hover over its top strip. Set to `false` to keep the full bar visible. |
 | `look.windowBlur` | `true` | Window blur on verified Herdr 0.1.16 and 0.1.18. Set to `false` to turn off blur without changing the paints. Older releases never receive `window_blur`. |
 | `fonts.body`, `fonts.label`, `fonts.paths` | Bundled body and label fonts, and Herdr's path font | Optional replacement fonts. Each has a `path` and a `license` file. |
@@ -340,14 +340,14 @@ Each machine has these keys:
 | `name` | The configured machine name. You can pass it as `on`. |
 | `aliases` | Other names for the machine. You can pass these as `on`, and the SSH rule refuses them. |
 | `nodePath` | Optional absolute Node path on the machine. Without it, spider uses `node` from the machine's `PATH`. |
-| `paneSource` | `false` by default. Set to `true` to check this machine's pane endpoint during setup and doctor. |
+| `paneSource` | `false` by default. Set to `true` to use this machine as a pane source and check its endpoint during setup and doctor. |
 | `runtime.directory` | A private absolute directory on the machine for consoles and job files. Setup installs the runtime file in its parent directory. |
 | `runtime.cwd` | The working directory for remote commands, or `null`. With `null`, commands start in the machine's home directory. |
 | `runtime.commands` | Interpreter commands by language, such as `"shell": ["/bin/sh"]`. |
 
-A pane source needs a compatible spider pane endpoint. For a remote source, set `nodePath` to its absolute Node path and install spider on that machine. Doctor reports a connected machine without `paneSource: true` as `not a pane source`. Offline machines remain deferred.
+A pane source needs `hc` 0.1.16 or newer and a compatible spider pane endpoint. For a remote source, set `nodePath` to its absolute Node path and install spider on that machine. Doctor reports a connected machine without `paneSource: true` as `not a pane source`. Offline machines remain deferred.
 
-These settings control setup and doctor endpoint checks. They do not yet change the pane service's remote inventory or existing owners.
+On the next refresh after you turn off a pane source, the pane service removes its cached rows and local presentation records. It sends no cleanup to the source. Remote display leases expire without renewal. Turning the source back on starts a fresh inventory. The setting does not disable jobs or other uses of the machine as an execution destination.
 
 Spider ignores other keys in a machine entry.
 

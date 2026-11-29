@@ -45,11 +45,11 @@ export function cardDetailIndent(style: IconStyle | undefined): string {
 const LEAD = /^((?:\x1b\[[0-9;:]*m)*) /u;
 
 /** Drop the card's lead cell when the enclosing Pi box supplies the padding. */
-export function flushLeft(component: { render(width: number): string[]; invalidate?(): void }): Component {
+export function flushLeft(component: { render(width: number): string[]; invalidate?(): void }, reclaimLead = false): Component {
   let last: { input: string[]; output: string[] } | undefined;
   return {
     render: width => {
-      const input = component.render(width);
+      const input = component.render(width + (reclaimLead ? 1 : 0));
       if (last?.input === input) return last.output;
       const output = input.map(row => row.replace(LEAD, "$1"));
       last = { input, output };

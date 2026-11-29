@@ -1,6 +1,6 @@
 import { afterEach, expect, it } from "vitest";
 import { spawn, execFileSync, type ChildProcess } from "node:child_process";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { randomUUID } from "node:crypto";
@@ -26,20 +26,40 @@ function alive(pid: number): boolean {
 }
 async function waitUntil(test: () => boolean, bound: number): Promise<boolean> {
   const deadline = Date.now() + bound;
-  while (!test() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
+  while (Date.now() < deadline) {
+    if (test()) return true;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  // Give pending I/O a poll turn even if the sleep resumed after the deadline.
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
   return test();
 }
-function host(mode: string): { child: ChildProcess; output: () => string } {
+function host(mode: string): { child: ChildProcess; output: () => string; disconnectTimestamp: string; exitTimestamp: string } {
   const root = join(paths.globalRoot, `orphan-${randomUUID()}`); roots.push(root);
+  const disconnectTimestamp = join(root, "disconnect-time");
+  const exitTimestamp = join(root, "host-exit-time");
   const provider = join(root, "node_modules", "fastembed"); mkdirSync(provider, { recursive: true });
   writeFileSync(join(provider, "index.js"), `
+    const mode = ${JSON.stringify(mode)};
+    const recordDisconnect = () => require('node:fs').writeFileSync(
+      ${JSON.stringify(disconnectTimestamp)}, String(performance.timeOrigin + performance.now()));
     exports.EmbeddingModel = {BGESmallENV15: 'fixture'};
     exports.FlagEmbedding = {async init() {
       process.send({type: 'phase', pid: process.pid});
-      if (${JSON.stringify(mode)} === 'disconnected') Object.defineProperty(process, 'connected', {value: false});
-      if (${JSON.stringify(mode)} === 'disconnect-event') process.emit('disconnect');
-      if (['download', 'disconnected', 'disconnect-event'].includes(${JSON.stringify(mode)})) await new Promise(resolve => setTimeout(resolve, 20000));
-      if (${JSON.stringify(mode)} === 'load') { const until = Date.now() + 20000; while (Date.now() < until) {} }
+      if (mode === 'disconnected') {
+        recordDisconnect();
+        Object.defineProperty(process, 'connected', {value: false});
+      }
+      if (['download', 'disconnected', 'disconnect-event'].includes(mode)) {
+        const download = new Promise(resolve => setTimeout(resolve, 20000));
+        if (mode === 'disconnect-event') {
+          recordDisconnect();
+          process.emit('disconnect');
+        }
+        await download;
+      }
+      if (mode === 'load') { const until = Date.now() + 20000; while (Date.now() < until) {} }
       return {async *embed() {await new Promise(resolve => setTimeout(resolve, 200)); yield [Float32Array.from([42, ...Array(383).fill(0)])]}};
     }};
   `);
@@ -57,7 +77,10 @@ function host(mode: string): { child: ChildProcess; output: () => string } {
   const entry = join(root, "host.mjs");
   writeFileSync(entry, `
     import * as cp from 'node:child_process';
+    import {writeFileSync} from 'node:fs';
     import {syncBuiltinESMExports} from 'node:module';
+    // Synchronous, so the time survives on platforms where stdout pipes are async.
+    process.on('exit', () => writeFileSync(${JSON.stringify(exitTimestamp)}, String(performance.timeOrigin + performance.now())));
     const {ChildProcess} = cp;
     if (${JSON.stringify(mode)}.startsWith('watchdog-')) {
       const spawn = cp.default.spawn;
@@ -72,7 +95,7 @@ function host(mode: string): { child: ChildProcess; output: () => string } {
     };
     const hold = setInterval(() => {}, 1000);
     const worker = await createWorkerEmbedder(${JSON.stringify(join(root, "models"))}, f => console.error(f.error), ${JSON.stringify(pathToFileURL(join(root, "entry.js")).href)}, message => console.log('diagnostic=' + message));
-    if (!worker) { clearInterval(hold); console.log('unavailable'); }
+    if (!worker) { clearInterval(hold); console.log('unavailable=' + (performance.timeOrigin + performance.now())); }
     if (worker && (${JSON.stringify(mode)} === 'inflight' || ${JSON.stringify(mode)}.startsWith('watchdog-'))) {
       if (${JSON.stringify(mode)} === 'inflight') clearInterval(hold);
       console.log('vector=' + (await worker.embed(['query']))[0][0]);
@@ -84,7 +107,7 @@ function host(mode: string): { child: ChildProcess; output: () => string } {
   const child = spawn(process.execPath, [entry], { env: commandEnv(), stdio: ["ignore", "pipe", "pipe"], detached: true });
   if (typeof child.pid === "number" && Number.isInteger(child.pid) && child.pid > 0) processes.add(child.pid);
   let output = ""; child.stdout!.on("data", data => { output += data; }); child.stderr!.on("data", data => { output += data; });
-  return { child, output: () => output };
+  return { child, output: () => output, disconnectTimestamp, exitTimestamp };
 }
 it.each(["download", "load"])("SIGKILL of the parent during %s leaves no live provider within 2 seconds", async mode => {
   const { child, output } = host(mode);
@@ -100,14 +123,26 @@ it.each([
   ["disconnected", "a false process.connected exits pending downloads without a disconnect event"],
   ["disconnect-event", "a disconnect event exits pending downloads while process.connected is still true"],
 ])("%s: %s", async mode => {
-  const { child, output } = host(mode);
+  const { child, output, disconnectTimestamp, exitTimestamp } = host(mode);
+  const exited = new Promise<number | null>(resolve => child.once("exit", resolve));
+  const closed = new Promise<void>(resolve => child.once("close", () => resolve()));
   expect(await waitUntil(() => /provider=\d+/.test(output()), 5000), output()).toBe(true);
   const pid = Number(output().match(/provider=(\d+)/)![1]); processes.add(pid);
-  const start = Date.now();
-  expect(await waitUntil(() => child.exitCode !== null, 1900), output()).toBe(true);
-  expect(child.exitCode, output()).toBe(0); expect(output()).toContain("unavailable");
+  const code = await exited;
+  await closed; // The exit event can arrive before stdout is drained.
+  expect(code, output()).toBe(0);
+  const unavailable = output().match(/^unavailable=(\d+(?:\.\d+)?)$/m);
+  expect(unavailable, output()).not.toBeNull();
+  const disconnectedAt = Number(readFileSync(disconnectTimestamp, "utf8"));
+  const elapsed = Number(unavailable![1]) - disconnectedAt;
+  expect(elapsed, "disconnect to unavailable (ms)").toBeGreaterThanOrEqual(0);
+  expect(elapsed, "disconnect to unavailable (ms)").toBeLessThan(1900);
+  // The host itself must also be gone within the bound: a prompt "unavailable"
+  // with a handle still holding the host open is the orphan this case guards.
+  const hostExit = Number(readFileSync(exitTimestamp, "utf8")) - disconnectedAt;
+  expect(hostExit, "disconnect to host exit (ms)").toBeGreaterThanOrEqual(elapsed);
+  expect(hostExit, "disconnect to host exit (ms)").toBeLessThan(1900);
   expect(await waitUntil(() => !alive(pid), 100)).toBe(true);
-  expect(Date.now() - start).toBeLessThan(2000);
 });
 it.each(["watchdog-throw", "watchdog-error"])("%s keeps the embedder available and logs once", async mode => {
   const { child, output } = host(mode);
@@ -115,7 +150,7 @@ it.each(["watchdog-throw", "watchdog-error"])("%s keeps the embedder available a
   const pid = Number(output().match(/provider=(\d+)/)?.[1]); if (pid > 0) processes.add(pid);
   expect(code, output()).toBe(0);
   expect(output()).toContain("vector=42"); expect(output()).toContain("vector2=42");
-  expect(output().split('\n')).not.toContain("unavailable");
+  expect(output()).not.toMatch(/^unavailable=/m);
   expect(output().split('\n').filter(line => line.startsWith('diagnostic=') && line.includes('watchdog'))).toHaveLength(1);
   expect(await waitUntil(() => !alive(pid), 1000)).toBe(true);
 });

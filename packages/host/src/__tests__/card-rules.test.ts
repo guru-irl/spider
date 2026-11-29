@@ -22,14 +22,16 @@ function bodyViolations(body: string[], fixture: Pick<Fixture, "name" | "verb" |
       continue;
     }
     const columns = style === "nerd" ? /^ {1}(?:\S| {2}\S| {3}\S)/u : /^ {1}(?:\S| {2}\S)/u;
-    // Raw run headers fill the box's content width; the enclosing box adds their lead cell.
-    const runHeader = fixture.verb === "run" && !fixture.notification && statusGlyphs.some(glyph => line === glyph || line.startsWith(`${glyph} `));
-    if (!columns.test(line) && !runHeader) failures.push(["columns", line]);
+    const detailIndent = " ".repeat(visibleWidth(` ${icon(style, "spider")} `));
+    const runRow = fixture.verb === "run" && line.startsWith(detailIndent);
+    if (!columns.test(line) && !runRow) failures.push(["columns", line]);
+    if (fixture.verb === "run" && !runRow) failures.push(["run indent", line]);
     const marker = line.trimStart();
-    const taskText = marker.startsWith(icon(style, "task")) ? marker.slice(icon(style, "task").length).trimStart().replace(/…$/u, "").trimEnd() : "";
+    const taskText = marker.startsWith("↳") ? marker.slice(1).trimStart().replace(/…$/u, "").trimEnd() : "";
     const nerdTask = fixture.verb === "run" && style === "nerd" && taskText && fixture.taskStarts?.some(task => task.startsWith(taskText));
     const restartAnnotation = fixture.name === "control config list" && marker.startsWith(`${icon(style, "warning")}restart`);
-    if (line.startsWith("   ") && !nerdTask && !restartAnnotation && statusGlyphs.some(glyph => marker === glyph || marker.startsWith(`${glyph} `))) failures.push(["glyph column", line]);
+    const detailStatus = fixture.verb === "run" || fixture.name === "exec running" && marker.startsWith("● running");
+    if (line.startsWith("   ") && !detailStatus && !nerdTask && !restartAnnotation && statusGlyphs.some(glyph => marker === glyph || marker.startsWith(`${glyph} `))) failures.push(["glyph column", line]);
   }
   return failures;
 }
@@ -43,7 +45,7 @@ if (galleryPath) {
 }
 
 test("layout checks reject misplaced glyphs and invalid blank rows", () => {
-  const single = { name: "probe", verb: "run", groups: 1, callDetails: false };
+  const single = { name: "probe", verb: "exec", groups: 1, callDetails: false };
   for (const style of styles) {
     for (const glyph of ["✓", icon(style, "warning"), icon(style, "failure")]) {
       expect(bodyViolations([`   ${glyph} misplaced`], single, style)).toContainEqual(["glyph column", `   ${glyph} misplaced`]);
@@ -51,6 +53,8 @@ test("layout checks reject misplaced glyphs and invalid blank rows", () => {
   }
   expect(bodyViolations(["    continuation"], single, "text")).toContainEqual(["columns", "    continuation"]);
   expect(bodyViolations(["    continuation"], single, "nerd")).toEqual([]);
+  expect(bodyViolations(["   ✓ completed"], { ...single, verb: "run" }, "text")).toEqual([]);
+  expect(bodyViolations([" ✓ misplaced"], { ...single, verb: "run" }, "text")).toContainEqual(["run indent", " ✓ misplaced"]);
   expect(bodyViolations([" item", "", " detail"], single, "text").map(([rule]) => rule)).toContain("blank inside item");
   expect(bodyViolations([" item", "", "", " next"], single, "text").map(([rule]) => rule)).toContain("doubled spacer");
   expect(bodyViolations([" item", ""], single, "text").map(([rule]) => rule)).toContain("doubled spacer");

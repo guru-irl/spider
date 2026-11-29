@@ -15,6 +15,7 @@ export interface PresentedAuxiliaryOptions extends AuxiliaryPaneOptions {
   launchTarget(kind: 'subagent' | 'console', id: RunId | ConsoleId, owner: Owner, leaseId: string): Promise<PaneTarget>;
   bindTarget(reservation: PaneReservation, target: PaneTarget, options: { observe: boolean }): Promise<void>;
   leaseMachine?(owner: Owner, target: PaneTarget | null): string;
+  sourceEnabled?(owner: Owner, target: PaneTarget | null): Promise<boolean>;
   renew(machineKey: string, leases: { leaseId: string; generation: Generation }[]): Promise<void>;
   stop(machineKey: string, leaseId: string): Promise<void>;
   /** Console machine can differ from the owner's source machine. */
@@ -23,6 +24,7 @@ export interface PresentedAuxiliaryOptions extends AuxiliaryPaneOptions {
 export interface PresentedAuxiliaryPanes extends AuxiliaryPaneActor {
   openPresented(kind: 'subagent' | 'console', id: RunId | ConsoleId, owner: Owner, request: PaneAcquireOptions): Promise<PaneReservation | null>;
   tick(): Promise<void>;
+  forgetSources(excluded: (owner: Owner, target: PaneTarget | null) => boolean): void;
 }
 interface Display {
   reservation: PaneReservation; kind: 'subagent' | 'console'; id: RunId | ConsoleId; owner: Owner;
@@ -33,10 +35,22 @@ export function createPresentedAuxiliaryPanes(options: PresentedAuxiliaryOptions
   let disposed = false, ticking: Promise<void> | null = null;
   const key = (kind: string, id: string, owner: Owner) => JSON.stringify([kind, id, owner.sessionId, owner.generation, owner.terminal.coreId, owner.terminal.terminalId]);
   const machine = (display: Display) => options.leaseMachine?.(display.owner, display.target) ?? display.target?.coreId ?? display.machine;
+  const displayKey = (display: Display) => key(display.kind, display.id, display.owner);
+  const enabled = (display: Display) => options.sourceEnabled?.(display.owner, display.target) ?? Promise.resolve(true);
+  function forgetSources(excluded: (owner: Owner, target: PaneTarget | null) => boolean): void {
+    const forgotten = new Set<PaneReservation>();
+    for (const [id, display] of displays) if (excluded(display.owner, display.target)) {
+      forgotten.add(display.reservation);
+      displays.delete(id);
+    }
+    actor.forgetPresented((owner, reservation) => reservation !== null && forgotten.has(reservation) || excluded(owner, null));
+  }
   async function retire(display: Display): Promise<void> {
-    await options.stop(machine(display), display.leaseId);
+    const sourceEnabled = await enabled(display);
+    if (displays.get(displayKey(display)) !== display) return;
+    if (sourceEnabled) await options.stop(machine(display), display.leaseId);
     await actor.release(display.reservation);
-    displays.delete(key(display.kind, display.id, display.owner));
+    displays.delete(displayKey(display));
   }
   async function bind(display: Display): Promise<void> {
     // Recheck presence after reservation and before every launch or relaunch.
@@ -54,6 +68,7 @@ export function createPresentedAuxiliaryPanes(options: PresentedAuxiliaryOptions
     const idKey = key(kind, id, owner), previous = pending.get(idKey); if (previous) return previous;
     const opening = (async () => {
       let display = displays.get(idKey);
+      if (options.sourceEnabled && !await options.sourceEnabled(owner, display?.target ?? null)) return null;
       if (display && await options.observed(display.reservation) === false) { await retire(display); display = undefined; }
       if (!display) {
         const reservation = await actor.reservePresented(kind, id, owner, request); if (!reservation) return null;
@@ -71,27 +86,35 @@ export function createPresentedAuxiliaryPanes(options: PresentedAuxiliaryOptions
   const tick = (): Promise<void> => {
     if (disposed) return Promise.resolve(); if (ticking) return ticking;
     ticking = (async () => {
-      const batches = new Map<string, {leaseId: string; generation: Generation}[]>();
+      const batches = new Map<string, Display[]>();
       for (const display of [...displays.values()]) {
-        if (pending.has(key(display.kind, display.id, display.owner))) continue;
+        if (pending.has(displayKey(display))) continue;
         try {
+          if (!await enabled(display) || displays.get(displayKey(display)) !== display) continue;
           const observed = await options.observed(display.reservation);
           if (observed === false) { await retire(display); continue; } if (observed !== true) continue;
           if (display.target && await options.targetIsLive(display.target) === false) {
             await options.stop(machine(display), display.leaseId); display.target = null; display.leaseId = randomUUID();
           }
           if (!display.target) await bind(display);
-          if (!display.target || !displays.has(key(display.kind, display.id, display.owner))) continue;
+          if (!display.target || displays.get(displayKey(display)) !== display) continue;
           const name = machine(display), batch = batches.get(name) ?? [];
-          batch.push({ leaseId: display.leaseId, generation: display.owner.generation }); batches.set(name, batch);
+          batch.push(display); batches.set(name, batch);
         } catch (error) { options.reportError?.(error); }
       }
-      await Promise.all([...batches].map(async ([name, leases]) => { try { await options.renew(name, leases); } catch (error) { options.reportError?.(error); } }));
+      await Promise.all([...batches].map(async ([name, batch]) => {
+        try {
+          const leases = [];
+          for (const display of batch) if (await enabled(display) && displays.get(displayKey(display)) === display)
+            leases.push({ leaseId: display.leaseId, generation: display.owner.generation });
+          if (leases.length) await options.renew(name, leases);
+        } catch (error) { options.reportError?.(error); }
+      }));
     })().finally(() => { ticking = null; });
     return ticking;
   };
   const timer = setInterval(() => { void tick(); }, DISPLAY_RENEWAL_MS); timer.unref();
-  return { ...actor, openPresented, tick,
+  return { ...actor, openPresented, tick, forgetSources,
     async release(reservation) {
       const display = [...displays.values()].find(display => display.reservation === reservation);
       if (display) await retire(display); else await actor.release(reservation);

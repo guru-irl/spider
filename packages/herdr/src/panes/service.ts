@@ -8,9 +8,10 @@ import { withHcOperation } from '../client/operation.js';
 import { paneSnapshot } from './snapshot.js';
 import { prunePaneHistory } from './retention.js';
 import { encodePaneServiceRequest, parsePaneServiceRequest, parsePaneServiceReply, parsePanePresentation } from './codec.js';
-import { createPaneServiceInventory } from './inventory.js';
+import { createPaneInventoryCache, createPaneServiceInventory, filterInventoryConsoles } from './inventory.js';
+import { HERDR_LABELS } from '../contracts.js';
 import { confirmPresentationClose, parkPresentation, reconcilePendingClose, reconcilePresentationExit, samePaneTarget, type PaneLifecyclePorts } from './lifecycle.js';
-import type { AppPaneCapabilities, FolderMapPort, MachineChoice, PaneActionOutcome, PaneAgentRow, PaneInventoryPage, PanePlacementStore, PanePresentation, PaneServiceReply, PaneServiceRequest, PaneTerminalFacts } from './types.js';
+import type { AppPaneCapabilities, FolderMapPort, MachineChoice, PaneActionOutcome, PaneAgentRow, PaneConsoleRow, PaneInventoryPage, PanePlacementStore, PanePresentation, PaneServiceReply, PaneServiceRequest, PaneTerminalFacts } from './types.js';
 export interface PaneService {
   request(input: PaneServiceRequest): Promise<PaneServiceReply>;
   reconcile(): Promise<void>;
@@ -18,12 +19,19 @@ export interface PaneService {
 }
 export type PaneMutation = Exclude<PaneServiceRequest, { op: 'snapshot' | 'ready-outcome' }>;
 export interface PrivatePaneInventory { rows: readonly PaneAgentRow[]; complete: boolean; stale: boolean }
+export type PaneSourceExcluded = (route: { coreId: string | null; alias: string | null }) => boolean;
+export interface PaneSourceSelection {
+  machines: readonly MachineChoice[];
+  excluded: PaneSourceExcluded;
+}
 export interface PaneServicePorts extends Pick<PaneLifecyclePorts, 'validateTarget' | 'closeSession'> {
   root: string; store: PanePlacementStore; hc: HcClient; app: AppClient | null;
   folderMap?: FolderMapPort;
   coreAvailable(): Promise<boolean>;
   clock(): number;
   machines(): Promise<readonly MachineChoice[]>;
+  sourceSelection?(): Promise<PaneSourceSelection>;
+  releaseLocalSources?(excluded: PaneSourceExcluded, retired: readonly PanePresentation[]): Promise<void>;
   inventory(machine: MachineChoice, signal: AbortSignal, cursor?: string | null): Promise<PaneInventoryPage>;
   reconcileInventory?(inventory: PrivatePaneInventory): Promise<void>;
   targetFacts(presentations: readonly PanePresentation[], signal: AbortSignal): Promise<Readonly<Record<string, PaneTerminalFacts>>>;
@@ -38,6 +46,7 @@ const outcome = (reason: string): PaneServiceReply => ({ version: 1, kind: 'outc
 export function createPaneService(ports: PaneServicePorts): PaneService {
   let stopped = false;
   let machines: readonly MachineChoice[] = [];
+  let sourceSelection: PaneSourceSelection | undefined;
   let facts: Readonly<Record<string, PaneTerminalFacts>> = {};
   const inventories = new Map<string, PrivatePaneInventory & Pick<MachineChoice, 'coreId' | 'machineId'>>();
   const retry = new Map<string, { after: number; failures: number }>();
@@ -59,7 +68,9 @@ export function createPaneService(ports: PaneServicePorts): PaneService {
   const renewing = new Map<string, Promise<void>>();
   let renewalSweep: Promise<void> | null = null;
   const abort = new AbortController();
-  const readInventory = createPaneServiceInventory({ root: ports.root, readPage: ports.inventory, clock: ports.clock });
+  const cache = createPaneInventoryCache(ports.root);
+  const inventoryOptions = { root: ports.root, readPage: ports.inventory, clock: ports.clock };
+  let readInventory = createPaneServiceInventory(inventoryOptions);
   const lifecycle: PaneLifecyclePorts = { store: ports.store, hc: ports.hc, app: ports.app, validateTarget: ports.validateTarget, closeSession: ports.closeSession };
   async function live() {
     if (stopped) throw new HerdrError('service-stopped', 'Presentation service stopped');
@@ -103,6 +114,34 @@ export function createPaneService(ports: PaneServicePorts): PaneService {
     })();
     pending.set(machine.key, operation); return operation;
   }
+  const excludedPresentation = (p: PanePresentation, excluded: PaneSourceExcluded): boolean => {
+    const ownerCore = p.target.identityLabels[HERDR_LABELS.ownerCore];
+    return excluded(p.target) || !!p.conversion?.destination && excluded(p.conversion.destination)
+      || (p.role === 'subagent' || p.role === 'console') && !!ownerCore && excluded({ coreId: ownerCore, alias: null });
+  };
+  async function synchronizeSources() {
+    if (!ports.sourceSelection) { machines = await ports.machines(); return; }
+    const selection = await ports.sourceSelection();
+    const keys = new Set(selection.machines.map(machine => machine.key));
+    if (machines.some(machine => !keys.has(machine.key))) readInventory = createPaneServiceInventory(inventoryOptions);
+    machines = selection.machines;
+    sourceSelection = selection;
+    const includesConsole = (console: PaneConsoleRow) => machines.some(machine => console.target
+      ? machine.coreId === console.target.coreId : machine.key === console.machineKey || machine.coreId === console.machineKey);
+    for (const [key, page] of inventories) {
+      if (!keys.has(key)) inventories.delete(key);
+      else inventories.set(key, { ...page, rows: filterInventoryConsoles(page.rows, includesConsole) });
+    }
+    for (const key of retry.keys()) if (!keys.has(key)) retry.delete(key);
+    for (const key of leaseTicks.keys()) if (!keys.has(key)) leaseTicks.delete(key);
+    await cache.retainSources(keys, includesConsole);
+
+    const state = await ports.store.read();
+    const keep = (p: PanePresentation) => !excludedPresentation(p, selection.excluded);
+    const retired = state.presentations.filter(p => !keep(p));
+    await ports.releaseLocalSources?.(selection.excluded, retired);
+    if (retired.length) await ports.store.update(current => ({ ...current, presentations: current.presentations.filter(keep) }));
+  }
   function loadInventory(): InventoryLoad {
     if (loading) return loading;
     // Lease renewal can follow each machine's refresh without waiting for the others.
@@ -113,7 +152,7 @@ export function createPaneService(ports: PaneServicePorts): PaneService {
     loading = flight;
     flight.done = withHcOperation(async () => {
       try {
-        machines = await ports.machines();
+        await serialize(synchronizeSources);
         const entries = machines.map(machine => ({ machine, refreshed: refresh(machine) }));
         resolveReady(entries);
         await Promise.all(entries.map(entry => entry.refreshed));
@@ -215,7 +254,7 @@ export function createPaneService(ports: PaneServicePorts): PaneService {
   }
   const privateInventory = (): PrivatePaneInventory => {
     const active = machines.map(machine => inventories.get(machine.key));
-    const complete = machines.length > 0 && machines.every(authoritative);
+    const complete = (sourceSelection !== undefined || machines.length > 0) && machines.every(authoritative);
     return { rows: active.flatMap(page => page?.rows ?? []), complete, stale: !complete || active.some(page => page?.stale) };
   };
   function ownerLookupReady(request: Extract<PaneServiceRequest, { sessionId: unknown }>, inventory: PrivatePaneInventory): boolean {
@@ -263,10 +302,15 @@ export function createPaneService(ports: PaneServicePorts): PaneService {
     if (deadline && lookupExpired(deadline)) return inventoryUnavailable();
     await live();
     if (request.op === 'snapshot') {
-      if (!machines.length) machines = await ports.machines();
+      if (ports.sourceSelection) {
+        if (!sourceSelection) await serialize(() => sourceSelection ? Promise.resolve() : synchronizeSources());
+      } else if (!machines.length) machines = await ports.machines();
       const state = await ports.store.read();
+      // A concurrent refresh may have selected new sources before retiring their bindings.
+      const selection = sourceSelection;
+      const visible = selection ? { ...state, presentations: state.presentations.filter(p => !excludedPresentation(p, selection.excluded)) } : state;
       requestRefresh();
-      return paneSnapshot(state, machines, privateInventory(), facts);
+      return paneSnapshot(visible, machines, privateInventory(), facts);
     }
     const state = await ports.store.read();
     if (request.op === 'present-ready') {

@@ -4,10 +4,11 @@ import { sep } from "node:path";
 import { VERSION, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
 import { FULLSCREEN_READER_OVERLAY, isIntroStyle, renderDocked, StartupHeader, TabbedReader,
-  type DockedUsage, type IconStyle, type IntroTheme, type StartupFacts } from "@spider/ui";
+  type IconStyle, type IntroTheme, type StartupFacts } from "@spider/ui";
 import { controlConfig } from "../control.js";
 import { modelName } from "../model-name.js";
 import { openSessionHistoryDb } from "../session-run-db.js";
+import { formatVisitCredits, readVisitUsage } from "./visit-usage.js";
 import { beginChange, finishChange, newVisitChanges, summarizeChanges } from "./changes.js";
 import { countVisitCompactions, readIntroStats, readSpiderStats } from "./stats.js";
 import { createResourceCountReader, observeResources, resourcesDocument } from "./resources.js";
@@ -22,7 +23,6 @@ interface IntroOptions {
   admitted(): boolean;
   piVersion?: string;
   iconStyle?(cwd: string): IconStyle | undefined;
-  readVisitUsage?(sessionId: string, from: number, to: number): Promise<DockedUsage | undefined>;
   terminal?: QuitTerminal;
 }
 const tty: QuitTerminal = {
@@ -183,12 +183,13 @@ export function registerIntro(pi: ExtensionAPI, options: IntroOptions): void {
     if (!previous?.theme || ctx?.mode !== "tui" || event?.reason !== "quit" || !terminal.isRestored()) return;
     const { visit, theme } = previous;
     const timeMs = performance.now() - visit.openedAt;
-    const to = Math.max(visit.from + 1, Date.now() + 1);
-    let usage: DockedUsage | undefined;
-    try { usage = await options.readVisitUsage?.(visit.sessionId, visit.from, to); }
-    catch { /* Cached usage may be unavailable; the other visit statistics still print. */ }
+    const usage = readVisitUsage(ctx.sessionManager, visit.from);
+    const creditLabel = usage?.credits !== null && usage?.credits !== undefined
+      ? formatVisitCredits(usage.credits) : undefined;
+    const sessionName = oneLine(ctx.sessionManager.getSessionName() ?? "").trim() || undefined;
     const lines = renderDocked(terminal.width(), theme, {
-      timeMs, usage, changes: summarizeChanges(visit.changes), compactions: countVisitCompactions(ctx.sessionManager, visit.from),
+      sessionName, creditLabel, timeMs, usage, changes: summarizeChanges(visit.changes),
+      compactions: countVisitCompactions(ctx.sessionManager, visit.from),
     });
     // Pi emits its own persisted-session resume command immediately after this hook.
     if (lines.length > 0) terminal.write(`\n${lines.join("\n")}\n`);

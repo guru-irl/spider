@@ -73,7 +73,7 @@ it.each([["--hc"], ["--hc", "relative"], ["--hc", "/bin/hc", "--hc", "/bin/hc"],
 
 function boxFixture() {
   const f = fixture(), release = join(f.home, "runtime/spider-releases", "a".repeat(64), "node_modules/@guru-irl/spider");
-  const bundle = join(release, "dist/roam/cli-main.mjs");
+  const bundle = join(release, "dist", "roam", "cli-main.mjs");
   const pin = { binary: f.binary, coreId: "box-core", socket: join(f.home, "hc.sock"), sessionNamespace: "setup-box",
     stateHome: join(f.home, "state"), configHome: f.configHome };
   claimMachineIdentity(f.root, BOX);
@@ -81,7 +81,7 @@ function boxFixture() {
   mkdirSync(dirname(bundle), { recursive: true, mode: 0o700 }); writeFileSync(bundle, "", { mode: 0o600 });
   save(f.file("roam/active-release.json"), release);
   mkdirSync(join(f.agentDir, "extensions"), { recursive: true, mode: 0o700 });
-  writeFileSync(join(f.agentDir, "extensions/spider.ts"), `// spider STABLE shim, generated from scripts/extension-shim.mjs.\n  const bundle = ${JSON.stringify(join(release, "dist/extension.js"))};\n`, { mode: 0o600 });
+  writeFileSync(join(f.agentDir, "extensions/spider.ts"), `// spider STABLE shim, generated from scripts/extension-shim.mjs.\n  const bundle = ${JSON.stringify(join(release, "dist", "extension.js"))};\n`, { mode: 0o600 });
   const observe = vi.spyOn(hc, "observeCoreIdentity").mockResolvedValue({ coreId: pin.coreId, socket: pin.socket,
     sessionNamespace: pin.sessionNamespace } as CoreIdentity);
   const input = { version: 1, machineId: BOX, hubMachineId: HUB, coreId: pin.coreId, agentDir: f.agentDir };
@@ -169,7 +169,7 @@ it("returns the first provision's exact installed CLI path without remote diagno
   mkdirSync(f.file("roam"), { recursive: true, mode: 0o700 });
   save(f.file("roam/machine.json"), { machineId: HUB });
   save(f.file("roam/config.json"), { role: "hub", enabled: true, peers: [], coreUnit: "launchd", machineId: HUB, hubMachineId: HUB });
-  const installedCli = `/home/demo/runtime/spider-releases/${"a".repeat(64)}/node_modules/@guru-irl/spider/dist/roam/cli.mjs`;
+  const installedCli = join("/home/demo/runtime/spider-releases", "a".repeat(64), "node_modules/@guru-irl/spider", "dist", "roam", "cli.mjs");
   let response = installedCli;
   const run = vi.spyOn(provision, "runProvisionCli").mockImplementation(async (_request, io) => {
     io.out("Provision preview\n");

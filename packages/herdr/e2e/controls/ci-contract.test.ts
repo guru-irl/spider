@@ -140,6 +140,10 @@ describe('headless story matrix', () => {
     return (JSON.parse(result.stdout) as { include: { story: string; timeout: number }[] }).include;
   };
 
+  it.each(['R02', 'R06', 'R07', 'R08'].flatMap(id => [id, `R18,${id}`, `${id},R18`]))('rejects retired selection %s', input => {
+    expect(select(input).status, input).not.toBe(0);
+  });
+
   it('selects the relay story explicitly with its measured timeout', () => {
     expect(matrixFor('R19')).toEqual([{ story: 'R19', timeout: 3 }]);
   });
@@ -179,13 +183,9 @@ describe('headless story matrix', () => {
     for (const id of ['R03', 'R05']) expect(select(id).status, id).not.toBe(0);
   });
 
-  it('keeps move story budgets and leaves the flaky ones out of the default set', () => {
-    const defaults = JSON.parse(select('').stdout) as { include: { story: string; timeout: number }[] };
-    // R06 to R08 are flaky in CI and stay out of the default set until fixed.
-    expect(defaults.include).toContainEqual({ story: 'R10', timeout: 5 });
-    for (const story of ['R06', 'R07', 'R08']) expect(defaults.include.map(row => row.story)).not.toContain(story);
-    for (const story of ['R06', 'R07', 'R08', 'R10'])
-      expect(JSON.parse(select(story).stdout).include).toEqual([{ story, timeout: 5 }]);
+  it('keeps the R10 story budget for default and explicit selection', () => {
+    expect(matrixFor('')).toContainEqual({ story: 'R10', timeout: 5 });
+    expect(matrixFor('R10')).toEqual([{ story: 'R10', timeout: 5 }]);
   });
 
   it('uses the matrix timeout for the story step and preserves the overall deadline', () => {

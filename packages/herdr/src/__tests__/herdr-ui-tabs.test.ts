@@ -15,7 +15,7 @@ function compile(source: string, ports: Record<string, unknown>, result: string)
   const code = source.replace(/^(?:\/\* spider-look:[a-z0-9-]+ \*\/)?import .*;\s*$/gm, '').replaceAll('export default class ', 'class ').replaceAll('export function ', 'function ').replaceAll('export const ', 'const ');
   return new Function('api', `const { ${Object.keys(ports).join(',')} } = api; ${code}; return ${result};`)(ports);
 }
-async function scene(autoHideTabs = true, buttons = false) {
+async function scene(autoHideTabs = true, buttons = false, options: { deferLayout?: boolean; savedHeight?: number; zoom?: number } = {}) {
   const clones = {} as HerdrClones;
   for (const kind of ['agents', 'spaces', 'pane', 'tabs', 'workspace-chrome'] as const) clones[kind] = { name: `spider-${kind}`, clonedFrom: { name: kind, version: '0.1.12' }, files: { 'main.js': await readFile(new URL(`${kind}/main.js`, fixture), 'utf8'), 'mod.json': await readFile(new URL(`${kind}/mod.json`, fixture), 'utf8') } };
   const source = (await applyLookPatches(clones, patches as LookPatchSet)).tabs.files['main.js'];
@@ -23,19 +23,33 @@ async function scene(autoHideTabs = true, buttons = false) {
   const space = { id: 'one', name: 'Example', active: true, machine: undefined as string | undefined, tabs: [{ id: 'a', name: 'First', active: true }, { id: 'b', name: 'Second', active: false }] };
   const calls: unknown[] = [], overlays: unknown[] = [], storage = new Map<string, string>(), sharedValues = new Map<string, unknown>();
   let agentSource = async (): Promise<any[]> => [];
-  const props = { autoHideTabs }, tabBlock = { id: 'tabs', window_drag: true, size: { px: autoHideTabs ? 6 : 36 } };
+  const props = { autoHideTabs, ...(autoHideTabs ? { autoHideTabsBlock: 'tabs' } : {}) };
+  const tabBlock = { id: 'tabs', window_drag: true, size: { px: options.savedHeight ?? (autoHideTabs ? 6 : 36) } };
+  const resizeCalls: unknown[] = [];
+  const queue: number[] = [];
+  const applyLayout = () => { const px = queue.shift(); if (px !== undefined) tabBlock.size = { px }; };
   const ports: Record<string, any> = { ...kit, ...base, globalThis: { window: { viewport_size: () => ({ width: 1200, height: 800 }) } },
     Popup: { new: (id: string, trigger: any) => kit.div().id(id).child(trigger) }, Popover: { new: (id: string) => kit.div().id(id) },
     InputState: { new: ({ value }: { value: string }) => ({ text: value, handlers: {} as Record<string, Function>, value() { return this.text; }, on(name: string, handler: Function) { this.handlers[name] = handler; }, focus() {}, set_selected_range() {} }) }, Input: { new: (input: unknown) => Object.assign(kit.div(), { input }) },
     ...createHostModule({ props: () => props, spaces: () => [space], panes: () => [], focused: () => ({ pane: 'p1', terminal: 't1' }),
-      layout: () => ({ traffic_lights: [-60, -60], children: [tabBlock, { id: 'sidebar', size: { px: 44 } }] }), window: () => ({ platform: buttons ? 'windows' : 'macos', buttons, titlebar: 'none', fullscreen: false }), settings: () => ({ zoom: 1 }), shared: (key: string) => sharedValues.get(key) ?? null,
-      theme: () => colors, keys: () => [], knownAgents: () => agentSource(), run: (name: string, args: unknown) => calls.push([name, args]), openOverlay: (spec: unknown) => overlays.push(spec), closeOverlay() {}, setShared(key: string, value: unknown) { sharedValues.set(key, value); },
+      layout: () => ({ id: 'root', traffic_lights: [-60, -60], children: [{ ...tabBlock }, { id: 'sidebar', size: { px: 44 } }] }), window: () => ({ platform: buttons ? 'windows' : 'macos', buttons, titlebar: 'none', fullscreen: false }), settings: () => ({ zoom: options.zoom ?? 1 }), shared: (key: string) => sharedValues.get(key) ?? null,
+      theme: () => colors, keys: () => [], knownAgents: () => agentSource(), run: (name: string, args: unknown) => {
+        if (name !== 'layout.resize') { calls.push([name, args]); return; }
+        resizeCalls.push(args);
+        const { id, px } = args as { id: string; px: number };
+        if (id === tabBlock.id) queue.push(px);
+      }, openOverlay: (spec: unknown) => overlays.push(spec), closeOverlay() {}, setShared(key: string, value: unknown) { sharedValues.set(key, value); },
     }), localStorage: { getItem: (key: string) => storage.get(key) ?? null, setItem: (key: string, value: string) => storage.set(key, value) } };
   delete ports.Tabs;
   try { Object.assign(ports, compile(await readFile(new URL('../../assets/tabs/autohide.js', import.meta.url), 'utf8'), ports, '({ initTabAutoHide, renderTabAutoHide, closeTabAutoHide, TAB_BAR_HEIGHT })')); } catch (error: any) { if (error.code !== 'ENOENT') throw error; }
   const cx: any = { notify: vi.fn(), stop_propagation() {}, focus_handle: () => ({ focus() {} }), spawn: (fn: Function) => fn(cx), timer: { after: (ms: number, fn: Function) => { const id = setTimeout(() => fn(cx), ms); return { cancel: () => clearTimeout(id) }; } } };
   const Tabs = compile(source, ports, 'Tabs'), view = initView(new Tabs(), cx);
-  const render = () => view.render(cx);
+  const render = () => {
+    const frame = view.render(cx);
+    if (options.deferLayout || !queue.length) return frame;
+    applyLayout();
+    return view.render(cx);
+  };
   const byId = (id: string) => nodes(render()).find(node => node.styles.id?.[0] === id);
   const event = (id: string, key: string, ...args: unknown[]) => { const node = byId(id); const style = node?.styles[key]; const handler = node?.mouseEvents?.[`${key}:${args[0]}`] ?? style?.find((value: unknown) => typeof value === 'function'); if (!handler) throw new Error(`Missing ${key} on ${id}`); handler(...(key === 'on_mouse_down' || key === 'on_mouse_up' ? args.slice(1) : args), cx); };
   const enter = () => event('tabs-strip', 'on_hover', true);
@@ -44,7 +58,7 @@ async function scene(autoHideTabs = true, buttons = false) {
   // The bar is fading away: still drawn, already transparent.
   const leaving = () => full() && byId('tabs-slide')?.styles.opacity?.[0] === 0;
   const typeIn = (id: string, text: string) => { const input = nodes(byId(id)).find(node => Object.hasOwn(node, 'input')).input; input.text = text; input.handlers.change({}, cx); };
-  return { view, cx, space, props, calls, overlays, sharedValues, render, byId, event, enter, leave, full, leaving, typeIn, setAgentSource(source: () => Promise<any[]>) { agentSource = source; } };
+  return { view, cx, space, props, calls, resizeCalls, tabBlock, applyLayout, overlays, sharedValues, render, byId, event, enter, leave, full, leaving, typeIn, setAgentSource(source: () => Promise<any[]>) { agentSource = source; } };
 }
 const SLIDE = 140;
 afterEach(() => vi.useRealTimers());
@@ -54,16 +68,46 @@ test('the resting strip replaces the tab row without resizing any terminal', asy
   expect(s.byId('tabs-strip')?.styles.h).toEqual([6]);
   expect(s.byId('tab-a')).toBeUndefined();
   expect(s.byId('tabs-popup')?.styles.content).toBeUndefined();
-  expect(s.calls).toEqual([]);
+  expect(s.resizeCalls).toEqual([]);
 });
-test('enter reveals a 36 point anchored row without a layout command', async () => {
-  const s = await scene(); s.enter();
+test('hover resizes once before painting, then restores the six pixel strip after the fade', async () => {
+  vi.useFakeTimers(); const s = await scene(); s.enter();
   expect(s.byId('tabs-revealed')?.styles.h).toEqual([36]);
-  expect(s.byId('tab-a')).toBeDefined();
-  expect(s.byId('tabs-popup')?.styles.anchor).toEqual(['top_left']);
-  expect(s.calls).toEqual([]);
+  expect(s.tabBlock.size.px).toBe(52);
+  s.event('tabs-revealed', 'on_hover', true);
+  vi.advanceTimersByTime(16); s.render();
+  s.leave(); vi.advanceTimersByTime(300 + SLIDE - 1);
+  expect(s.leaving()).toBe(true);
+  expect(s.tabBlock.size.px).toBe(52);
+  expect(s.resizeCalls).toEqual([{ id: 'tabs', px: 52 }]);
+  vi.advanceTimersByTime(1);
+  expect(s.full()).toBe(false);
+  expect(s.tabBlock.size.px).toBe(6);
+  expect(s.resizeCalls).toEqual([{ id: 'tabs', px: 52 }, { id: 'tabs', px: 6 }]);
 });
-test('the overlay matches the entire measured work strip', async () => {
+test('waiting for the host to make room cannot paint over a terminal or repeat the request', async () => {
+  vi.useFakeTimers(); const s = await scene(true, false, { deferLayout: true }); s.enter();
+  expect(s.full()).toBe(false);
+  vi.advanceTimersByTime(16);
+  expect(s.full()).toBe(false);
+  expect(s.full()).toBe(false);
+  expect(s.resizeCalls).toEqual([{ id: 'tabs', px: 52 }]);
+  s.applyLayout();
+  expect(s.full()).toBe(true);
+});
+test('restores a previously saved open height when a fresh view starts hidden', async () => {
+  const s = await scene(true, false, { savedHeight: 52 });
+  expect(s.full()).toBe(false);
+  expect(s.tabBlock.size.px).toBe(6);
+  s.render();
+  expect(s.resizeCalls).toEqual([{ id: 'tabs', px: 6 }]);
+});
+test('reserves room for the same popup at half zoom', async () => {
+  const s = await scene(true, false, { zoom: 0.5 }); s.enter();
+  expect(s.full()).toBe(true);
+  expect(s.resizeCalls).toEqual([{ id: 'tabs', px: 104 }]);
+});
+test('the bar matches the entire measured work strip', async () => {
   vi.useFakeTimers(); const s = await scene(); s.event('tabs-strip', 'on_size_change', { width: 792, height: 6 }); s.enter(); vi.advanceTimersByTime(16);
   expect(s.byId('tabs-slide')?.styles.w).toEqual([792]);
   s.event('tabs-strip', 'on_size_change', { width: 592, height: 6 });
@@ -128,6 +172,7 @@ test('a context menu keeps the bar open until dismissal', async () => {
   vi.useFakeTimers(); const s = await scene(); s.enter();
   s.event('tab-a', 'on_mouse_down', 'right', {}); s.leave();
   vi.advanceTimersByTime(2000); expect(s.full()).toBe(true);
+  expect(s.resizeCalls).toEqual([{ id: 'tabs', px: 52 }]);
   expect(s.byId('tabs-context-menu')).toBeDefined();
   s.event('tabs-context-menu', 'on_key_down', { key: 'escape', modifiers: {}, stop_propagation() {} });
   vi.advanceTimersByTime(300); expect(s.leaving()).toBe(true); vi.advanceTimersByTime(SLIDE); expect(s.full()).toBe(false);
@@ -212,6 +257,7 @@ test('neither a keyboard tab switch nor changing spaces reveals the bar', async 
   expect(s.full()).toBe(false); vi.advanceTimersByTime(16); expect(s.full()).toBe(false);
   s.space.id = 'two'; s.space.tabs = [{ id: 'c', name: 'Third', active: true }]; s.render();
   vi.advanceTimersByTime(2000); expect(s.full()).toBe(false);
+  expect(s.resizeCalls).toEqual([]);
 });
 test('a keyboard switch cannot interrupt fade-out, but entering the bar can', async () => {
   vi.useFakeTimers(); const s = await scene(); s.enter(); vi.advanceTimersByTime(16); s.leave();
@@ -243,6 +289,7 @@ test('the opt-out keeps the original row, stock menus and window buttons', async
   const on = await scene(), off = await scene(false, true);
   expect(Boolean(on.byId('tab-a'))).not.toBe(Boolean(off.byId('tab-a')));
   expect(off.byId('tabs-strip')).toBeUndefined();
+  expect(off.resizeCalls).toEqual([]);
   off.event('tab-a', 'on_mouse_down', 'right', {});
   expect(off.overlays).toContainEqual({ mod: 'menu', kind: 'popup', width: 200, props: { tab: 'tab', target: { id: 'a', space: 'one' } } });
   off.overlays.length = 0;

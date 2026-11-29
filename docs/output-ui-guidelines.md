@@ -218,9 +218,12 @@ rows. In `/agents`, the up and down keys move the selection in display order
 and reveal hidden rows. The summary stays visible as the rows scroll. While
 selecting, it shows `↓ view more` on the left and the total number of subagents
 on the right. At the end of the list, the arrow points up.
-The `/agents` views use the same role colors: worker `#82aaff`, reviewer
-`#ffb86c`, scout `#8be9fd`, planner `#c792ea`, watcher `#ff92df`, and all
-other roles `#d6acff`. The role word and running mark use that color; finished
+The `/agents` views and run cards use the same role colors. Worker uses the
+session accent, which defaults to Spider blue (`#82aaff`). The default colors
+for the other roles are reviewer `#ffb86c`, scout `#8be9fd`, planner `#c792ea`,
+watcher `#ff92df`, and all other roles `#d6acff`. When a non-blue session accent
+matches or is perceptually close to another role's color, that role uses Spider
+blue instead. The role word and running mark use the resolved color; finished
 marks keep their status colors. The stock robot pulses from dim to the role
 color and back in 1.8 seconds. With `ui.spiderGlyphs` enabled, a patched font
 shows eyes looking left and right, then blinking. Run IDs stagger the motion.
@@ -235,8 +238,9 @@ key hints. The `card()` frame is for standalone views only.
 `/color` previews the accent in a full-height left overlay. Use an `██` swatch,
 name, and hex value on each row. Highlight the selected row with 8% white over
 `#161618`. Use Pi's `│` track and `┃` thumb when the palette needs to scroll.
-The picker changes `accent`, `borderAccent`, and `customMessageLabel`. Status,
-thinking, role, syntax, and neutral background colors stay unchanged.
+The picker changes `accent`, `borderAccent`, and `customMessageLabel`. Role
+colors follow the preview as described above. Status, thinking, syntax, and
+neutral background colors stay unchanged.
 
 ## Tests
 

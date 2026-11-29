@@ -15,12 +15,12 @@ function skillFiles(): string[] {
 }
 
 describe("npm skill packaging", () => {
-  it("advertises both bundled skill directories to pi", () => {
+  it("advertises bundled skill directories to pi", () => {
     const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
     expect(manifest.pi.skills).toEqual(expect.arrayContaining(skillDirs.map(dir => `./${dir}`)));
   });
 
-  it("packs every SKILL.md in both collections and the pstack license", () => {
+  it("packs every bundled SKILL.md and the pstack license", () => {
     const cache = testScratchPath(`npm-pack-${crypto.randomUUID()}`);
     mkdirSync(cache, { recursive: true });
     const output = execFileSync("npm", ["pack", "--dry-run", "--json", "--ignore-scripts"], {

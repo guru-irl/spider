@@ -12,6 +12,12 @@ Spider is an extension for the [pi coding agent](https://github.com/earendil-wor
 
 2. Start pi and run `/doctor`.
 
+Or let your agent do it:
+
+```text
+Read https://raw.githubusercontent.com/guru-irl/spider/main/skills/setup-spider/SKILL.md and follow it to set up spider.
+```
+
 See the [full install, update, and removal instructions](docs/reference.md#install-update-and-remove).
 
 ## What spider does

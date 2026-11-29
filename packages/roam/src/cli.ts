@@ -64,6 +64,7 @@ const HELP = `Usage: spider <command>
   spider roam provision <machine> --enroll --node <path> --hc <path> --box-root <path>
     --npm-prefix <path> --agent-dir <path> --use-destination-auth [--core-unit <name>]
     [--release <tarball>] [--yes] [--operation-id <id>] [--json]
+  spider roam provision <machine> --enroll --abandon [--json]
   spider roam provision <machine> --use-destination-auth [--release <tarball>] [--yes] [--operation-id <id>]
   spider roam provision <machine> [--release <tarball>] [--no-settings] [--skill <name>]... [--yes --consent copilot-auth] [--consent-provider <name>]... [--operation-id <id>]
   spider roam provision <machine> --replace-core-pin [other provision options]

@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, existsSync, readdirSync, readFileSync, writeFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { paths } from "@spider/db-core";
@@ -45,6 +45,26 @@ function bgDirs(scratch: string): string[] | undefined {
 }
 
 describe("background job directory — stable, caller-owned home (never a throwaway .ctx-* sandbox)", () => {
+  it("creates a private retained directory and private output files", async () => {
+    const { root } = makeFixture();
+    const previousUmask = process.umask(0);
+    try {
+      const exec = new PolyglotExecutor({ projectRoot: () => root });
+      const result = await exec.execute({ language: "shell", code: "sleep 1; echo done", background: true, timeout: 100 });
+      expect(result.backgrounded).toBe(true);
+      expect(result.backgroundJob).toBeDefined();
+      await sleep(1200);
+      if (process.platform !== "win32") {
+        expect(statSync(result.backgroundJob!.dir).mode & 0o777).toBe(0o700);
+        expect(statSync(result.backgroundLogs!.stdout).mode & 0o777).toBe(0o600);
+        expect(statSync(result.backgroundLogs!.stderr).mode & 0o777).toBe(0o600);
+      }
+      expect(readFileSync(result.backgroundLogs!.stdout, "utf8")).toContain("done");
+    } finally {
+      process.umask(previousUmask);
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  });
   it("a handed-off background job's logs live under <scratch>/bg/<id>, not .ctx-*", async () => {
     const { root, scratch } = makeFixture();
     try {

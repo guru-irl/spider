@@ -70,7 +70,7 @@ export function parsePublicControl(input: readonly string[]): PublicControl | nu
 }
 const firstBoxFlags = ["--node", "--hc", "--box-root", "--npm-prefix", "--agent-dir", "--core-unit"];
 const copyFlags = ["--skill", "--consent-provider", "--no-settings", "--consent"];
-const provisionSwitches = new Set(["--yes", "--replace-core-pin", "--use-destination-auth", "--no-settings", "--enroll"]);
+const provisionSwitches = new Set(["--yes", "--replace-core-pin", "--use-destination-auth", "--no-settings", "--enroll", "--abandon"]);
 const provisionValues = new Set(["--release", "--operation-id", "--consent", "--skill", "--consent-provider", ...firstBoxFlags]);
 
 export function parseProvisionOptions(target: string, args: readonly string[]): Omit<ProvisionCliRequest, "root"> | null {
@@ -92,6 +92,7 @@ export function parseProvisionOptions(target: string, args: readonly string[]): 
   if (release !== undefined && !isAbsolute(release)) return null;
   const input = { target, release, operationId, yes: seen.has("--yes"), consent: values.get("--consent") ?? null, skills, consentedProviders,
     noSettings: seen.has("--no-settings"), useDestinationAuth: seen.has("--use-destination-auth"), replaceCorePin: seen.has("--replace-core-pin") };
+  if (seen.has("--abandon")) return seen.has("--enroll") && seen.size === 2 && validFirstBoxAlias(target) ? { ...input, abandon: true } : null;
   if (!seen.has("--enroll")) return firstBoxFlags.some(flag => seen.has(flag)) ? null : input;
   if (!validFirstBoxAlias(target) || !input.useDestinationAuth || copyFlags.some(flag => seen.has(flag)) || input.replaceCorePin ||
       release !== undefined && !validFirstBoxPath(release) || operationId !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(operationId)) return null;

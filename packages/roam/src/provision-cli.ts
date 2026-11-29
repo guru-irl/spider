@@ -13,7 +13,7 @@ import { openJournal } from "./journal";
 import { readLocalIdentity } from "./runtime";
 import { loadHerdrConfig } from "./production-hub";
 import { createProvisionTransport, observeProvisionRoute } from "./transport";
-import { readFirstBoxReservation, reserveFirstBox, type FirstBoxPaths, type FirstBoxReservation } from "./provision-first-box";
+import { abandonFirstBox, firstBoxClaimState, readFirstBoxReservation, recordFirstBoxConsent, reserveFirstBox, type FirstBoxPaths, type FirstBoxReservation } from "./provision-first-box";
 import { assertFirstBoxNotRevoked, verifyFirstBoxPublication } from "./provision-config";
 import { createProductionProvisionPorts, setProvisionParticipation } from "./production-provision";
 import { legacyPairRefusal, provision, provisionSelectionDigest } from "./provision";
@@ -29,7 +29,7 @@ interface ConsentRequest { operationId: string; target: string; machineId: strin
   files: readonly { path: string; size: number; mode: number }[]; releaseHash: string; providers?: readonly string[]; selectionDigest?: string;
   settingsFingerprint?: string | null; settingsKeys?: readonly string[]; useDestinationAuth?: boolean; replaceCorePin?: boolean; firstBoxContext?: string }
 interface ConsentPorts { tty: boolean; yes: boolean; consent: string | null; consentedProviders?: readonly string[];
-  actor: string; now(): number; ask(text: string): Promise<string> }
+  actor: string; now(): number; ask(text: string): Promise<string>; recordConsent?(record: () => void): Promise<void> }
 function consentOperation(request: ConsentRequest) {
   const providers = [...(request.providers ?? (request.useDestinationAuth ? [] : ["github-copilot"]))].sort();
   if ((!request.useDestinationAuth && !providers.includes("github-copilot")) || providers.length > 64 || new Set(providers).size !== providers.length ||
@@ -63,9 +63,11 @@ export async function confirmProvision(journal: Journal, request: ConsentRequest
   const approved = ports.tty ? /^(?:y|yes)$/i.test((await ports.ask(`${install} ${participation} [y/N] `)).trim())
     : ports.yes && (request.useDestinationAuth || ports.consent === "copilot-auth") && JSON.stringify(supplied) === JSON.stringify(extra);
   if (!approved) return false;
-  journal.record(request.operationId, "human-consent", { actor: ports.actor, at: ports.now(), operationId: request.operationId,
+  const record = () => journal.record(request.operationId, "human-consent", { actor: ports.actor, at: ports.now(), operationId: request.operationId,
     target: request.target, machineId: request.machineId, consent: request.useDestinationAuth ? "destination-auth" : "copilot-auth", providers, files: request.files.map(row => ({ ...row })), releaseHash: request.releaseHash,
     settingsFingerprint, settingsKeys });
+  if (ports.recordConsent) await ports.recordConsent(record);
+  else record();
   return true;
 }
 export async function pinProvisionRelease(file: string, maximum: number): Promise<{ file: string; sha256: string; bytes: Buffer }> {
@@ -160,8 +162,28 @@ function presentInventory(preview: ProvisionPreview, out: (text: string) => void
   out(`Settings keys changing: ${preview.settingsKeys.map(safe).join(", ") || "none"}\n`);
   for (const warning of preview.warnings) out(`${safe(warning)}\n`);
 }
+function reportFirstBoxRecovery(root: string, saved: FirstBoxReservation, reason: string, err: (text: string) => void): void {
+  const { alias, paths } = saved;
+  err(`Reserved box: ${alias}\nRoaming root: ${paths.globalRoot}\nNpm prefix: ${paths.npmPrefix}\nAgent directory: ${paths.agentDir}\nNode: ${paths.node}\nHerdr CLI: ${paths.core}\n`);
+  if (paths.coreUnit) err(`Herdr unit: ${paths.coreUnit}\n`);
+  let claim;
+  try { claim = firstBoxClaimState(root, saved); }
+  catch { err("Box identity claim: journal unavailable. Do not remove the reservation or box root.\n"); return; }
+  err(`Box identity claim: ${claim}.\n`);
+  if (claim === "not started" && reason !== "provision-abandon-refused") {
+    err(`To start over, run spider roam provision ${alias} --enroll --abandon, then retry with corrected options and a new or omitted operation ID.\n`);
+  } else if (claim === "confirmed") {
+    err("Do not delete the hub reservation. If enrollment never completed and the root is unused, remove the claimed roaming root on the box before retrying. Do not remove an active root.\n");
+    err("Retry only with the original enrollment options and original Herdr core.\n");
+  } else if (claim === "unconfirmed") {
+    err("Consent was recorded, but the journal cannot confirm the claim. Inspect the box before cleaning up. Do not remove the hub reservation.\n");
+    if (reason === "provision-core-changed") err("Restore the original Herdr core before retrying enrollment.\n");
+  } else {
+    err("The hub already has a peer. Do not remove the reservation or box root.\n");
+  }
+}
 export interface ProvisionCliRequest { root: string; target: string; release?: string; yes: boolean; consent: string | null; operationId?: string;
-  skills?: readonly string[]; consentedProviders?: readonly string[]; noSettings?: boolean; useDestinationAuth?: boolean; replaceCorePin?: boolean; enroll?: FirstBoxPaths }
+  skills?: readonly string[]; consentedProviders?: readonly string[]; noSettings?: boolean; useDestinationAuth?: boolean; replaceCorePin?: boolean; enroll?: FirstBoxPaths; abandon?: true }
 export async function runProvisionCli(input: ProvisionCliRequest, io: { out(text: string): void; err(text: string): void }, options: {
   bundleUrl?: URL; tty?: boolean; ask?(text: string): Promise<string>;
 } = {}): Promise<Outcome<ProvisionResult>> {
@@ -170,6 +192,11 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: { out(text
   const retryEnrollment = () => io.err("Repeat first-box provision with the original --enroll options and operation ID.\n");
   try {
     const config = readLocalIdentity(input.root); if (config.role !== "hub") throw new Error("provision-requires-hub");
+    if (input.abandon) {
+      operationId = await abandonFirstBox(input.root, input.target);
+      io.out("First-box reservation removed. Retry with corrected options and a new or omitted operation ID.\n");
+      return { code: 0, reason: "provision-reservation-abandoned", operationId, home: null, epoch: null, repairCommand: null, value: null };
+    }
     io.out(`Provisioning installs and verifies the release without changing the box's roaming service.${config.enabled ? "" : " The hub is disabled, so provisioning leaves box participation disabled."}\n`);
     const configured = config.peers.find(peer => peer.alias === input.target || peer.machineId === input.target);
     if (!input.enroll && !configured) throw new Error("provision-target-unavailable");
@@ -182,11 +209,11 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: { out(text
       }
       if (!config.enabled) throw new Error("provision-enroll-requires-enabled-hub");
       const saved = await readFirstBoxReservation(input.root);
-      if (saved && saved.alias !== input.target || !saved && config.peers.length) throw new Error("provision-first-box-conflict");
       if (saved) {
         operationId = saved.operationId;
+        if (saved.alias !== input.target) throw new Error("provision-first-box-conflict");
         assertFirstBoxNotRevoked(input.root, saved.machineId);
-      }
+      } else if (config.peers.length) throw new Error("provision-first-box-conflict");
       herdr = loadHerdrConfig(input.root);
       let core: FirstBoxReservation["core"];
       try { core = await observeProvisionRoute({ binary: herdr.core.binary, env: process.env }, input.target); }
@@ -262,7 +289,10 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: { out(text
     const transport = createProvisionTransport({ binary: herdr.core.binary, env: process.env, enrolled: [peer] }, journal, firstBox);
     let home: string;
     try { home = peer.agentDir ? await transport.probeHome(peer) : posix.dirname(npmPrefix); }
-    catch (error) { if (firstBox) throw new Error("provision-core-unverified"); throw error; }
+    catch (error) {
+      if (!firstBox) throw error;
+      throw new Error(error && typeof error === "object" && "code" in error && error.code === "core-changed" ? "provision-core-changed" : "provision-core-unverified");
+    }
     const agentDir = peer.agentDir ?? posix.join(home, ".pi", "agent");
     const destination = { home, agentDir, npmPrefix, supervisor: posix.join(releaseRoot, "dist", "roam", "supervisor.mjs") };
     const contextDigest = createHash("sha256").update(JSON.stringify({ peer, destination, hubMachineId: config.machineId,
@@ -309,12 +339,15 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: { out(text
       async present(preview) { shownSettings = { fingerprint: preview.settingsFingerprint, keys: [...preview.settingsKeys] }; presentInventory(preview, io.out); },
       async confirm() { return confirmProvision(journal, { ...request, settingsFingerprint: shownSettings.fingerprint, settingsKeys: shownSettings.keys },
         { tty, yes: input.yes, consent: input.consent, consentedProviders: input.consentedProviders, actor: userInfo().username, now: Date.now,
+        ...(firstBox ? { recordConsent: (record: () => void) => recordFirstBoxConsent(input.root, firstBox!, record) } : {}),
         async ask(text) { if (options.ask) return options.ask(text); const readline = createInterface({ input: process.stdin, output: process.stdout }); try { return await readline.question(text); } finally { readline.close(); } } }); },
       async report(rows) { for (const row of rows) io.out(`${safe(row.reason)}\n`); },
       async resources() { throw new Error("Local resource probes are not used for provisioning"); }, async bootId() { throw new Error("Local boot probes are not used for provisioning"); },
     });
     const result = await provision({ operation: { id: `${operationId}-install`, kind: "provision", machineId: peer.machineId, expectedEpoch: null, args: {} },
       peer, selected, replaceCorePin: input.replaceCorePin, includeAuth: !input.useDestinationAuth, requireDestinationAuth: input.useDestinationAuth, confirmedProviders: providers, expectedAuthBytes: size, expectedFiles: selectedFiles, expectedSelectionDigest: selectionDigest }, ports);
+    if (firstBox && result.reason === "core-changed") throw new Error("provision-core-changed");
+    if (firstBox && result.reason === "provision-first-box-conflict") throw new Error(result.reason);
     const replaced = journal.read(`${operationId}-install`).find(row => row.action === "core-pin-replaced")?.result;
     if (replaced && typeof replaced.oldCoreId === "string" && typeof replaced.newCoreId === "string") {
       const hash = (id: string) => createHash("sha256").update(id).digest("hex");
@@ -366,11 +399,19 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: { out(text
       : message === "Operation ID already has different arguments" ? "provision-operation-arguments-changed" : "provision-unavailable";
     const lockCode = error && typeof error === "object" && "code" in error && typeof error.code === "string" ? error.code : "";
     const lockPending = /^lock-/.test(lockCode) || lockCode === "invalid-lock-ticket";
-    const uncertain = !!input.enroll && (lockPending || ["provision-core-unverified", "provision-core-changed", "provision-revocations-unverified",
+    const enrollAction = !!input.enroll || !!input.abandon;
+    const uncertain = enrollAction && (lockPending || ["provision-core-unverified", "provision-revocations-unverified",
       "provision-peer-publication-unconfirmed"].includes(named));
-    const reason = input.enroll && lockPending ? "provision-lock-unavailable" : input.enroll && message === "machine-revoked" ? message : named;
+    const reason = enrollAction && lockPending ? "provision-lock-unavailable" : input.enroll && message === "machine-revoked" ? message : named;
     io.err(`${reason}.${reason === "provision-requires-hub" ? " Run this command on the Mac hub." : ""}\n`);
-    if (uncertain && operationId) retryEnrollment();
+    if (enrollAction && ["provision-first-box-conflict", "provision-core-changed", "provision-abandon-refused"].includes(reason)) {
+      let saved;
+      try { saved = await readFirstBoxReservation(input.root); }
+      catch { /* Do not print an unverified reservation. */ }
+      if (saved) reportFirstBoxRecovery(input.root, saved, reason, io.err);
+      else if (reason === "provision-first-box-conflict") io.err("Check the hub's peer list or retry enrollment if the reservation was removed.\n");
+    }
+    if (uncertain && input.enroll && operationId) retryEnrollment();
     return refused(uncertain ? 3 : 1, reason);
   }
 }

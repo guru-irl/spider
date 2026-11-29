@@ -27,8 +27,8 @@ it.each([
   const diagnostics = await inspectLocalIntercomDoctor({ root: local.globalRoot, config, agentDir: ports.home, resourcePorts: ports, run: ports.run,
     features: async () => [], inspectSsh: async () => ({ targetMachineId: local.machineId, sshUser: "fixture", hostKeys: [] }),
     link: async () => ({ status: "down", reason: "link-down" }) });
-  expect(diagnostics).toContainEqual({ severity: "block", reason: `intercom-pair-unit-missing: The ${side} unit for pair-1 is missing. Run the repair on the hub.`,
-    repairCommand: state === "pending" ? 'spider roam intercom enroll --graph "$GRAPH_FILE" --operation enroll-1' : "spider roam intercom revoke pair-1" });
+  expect(diagnostics).toContainEqual({ severity: "block", reason: `intercom-pair-unit-missing: The ${side} unit for pair-1 is missing. ${state === "pending" ? "See the retirement steps in docs/guide/roaming-upgrade.md." : "Run the repair on the hub."}`,
+    repairCommand: state === "pending" ? "See docs/guide/roaming-upgrade.md" : "spider roam intercom revoke pair-1" });
   expect(diagnostics.some(item => item.reason.startsWith("intercom-pair-unit-unavailable"))).toBe(false);
   expect(safeCauseCode("intercom-pair-unit-missing")).toBe("intercom-pair-unit-missing");
   expect(safeCauseCode("intercom-pair-unit-missing: private detail")).toBeUndefined();

@@ -27,21 +27,53 @@ const header: any = { address: 'proxy-1', programIsAgent: false, nativeTitle: 'N
 const facts = (status = 'working', patch: any = {}) => ({ terminal: { address: 'core-remote/t7', labels: { 'spider.session': 'session-1' } }, createdMs: 42, title: 'π - Planner - project', app: 'pi', status, currentCwd: '/home/example/work', identityLabels: { 'spider.session': 'session-1' }, ...patch });
 const keyed = (row: any) => ({ 'core-remote/t7': row });
 
-function render(version: SpacesAVersion, options: { p?: any; labels?: any; presentations?: any[]; targetFacts?: any; bottom?: boolean; hover?: boolean } = {}) {
+type RenderOptions = { p?: any; labels?: any; otherTerminals?: any[]; presentations?: any[]; targetFacts?: any; bottom?: boolean; hover?: boolean };
+function makeHeader(version: SpacesAVersion, options: RenderOptions = {}) {
   const m = machine();
   const patches = JSON.parse(readFileSync(new URL('../../assets/look/cross-machine-patches.json', import.meta.url), 'utf8'));
   const source = replaySpacesBRecipe(version, loadSpacesAFiles(version), patches.versions[version]).pane!['main.js']!;
   const p = { pane: 'pane-1', tab: 'tab-1', terminal: 'proxy-1', title: 'Node attach', cwd: '/mac/wrong', status: null, program: { name: 'node', icon: 'node.svg' }, focused: true, ...options.p };
   const labels = options.labels ?? proxyLabels;
-  const host: any = { panes: () => [p], props: () => ({ pane: 'pane-1' }), terminals: () => [{ address: p.terminal, labels }], theme: () => ({ ...colors, ansi2: '#aaddff', ansi4: '#aaddff', ansi5: '#aaddff', ansi6: '#aaddff', ansi12: '#aaddff', ansi13: '#aaddff' }), home: () => '/not-home', run() {}, openOverlay() {}, nextCommand: () => new Promise(() => {}),
+  const host: any = { panes: () => [p], props: () => ({ pane: 'pane-1', localMachineName: 'desk-fixture' }), terminals: () => [{ address: p.terminal, labels }, ...(options.otherTerminals ?? [])], theme: () => ({ ...colors, ansi2: '#aaddff', ansi4: '#aaddff', ansi5: '#aaddff', ansi6: '#aaddff', ansi12: '#aaddff', ansi13: '#aaddff' }), home: () => '/not-home', run() {}, openOverlay() {}, nextCommand: () => new Promise(() => {}),
     layout: () => ({ content: { tab: 'active', pane: { header: { position: options.bottom ? 'bottom' : 'top' } } } }) };
   const ports: any = { ...ui['gpui-kit'], ...ui['gpui-base'], ...host, herdrApi: host, middlePath, identityPill, ...m, openPickerFromHost() {}, parkFocusedTerminal() {} };
   const code = source.replace(/^(?:(?:\/\* spider-look:[a-z0-9-]+ \*\/)\s*)*import .*;\s*$/gm, '').replace('export default class ', 'class ');
   const Pane = new Function('ports', `const {${Object.keys(ports).join(',')}}=ports;${code};return Pane;`)(ports);
   const pane = new Pane(); pane.init({}, cx); pane.hovered = !!options.hover;
   pane.machineSnapshot = { presentations: options.presentations ?? [presentation], targetFacts: options.targetFacts ?? keyed(facts()) };
-  return pane.render(cx);
+  return () => pane.render(cx);
 }
+const render = (version: SpacesAVersion, options?: RenderOptions) => makeHeader(version, options)();
+const pi = { key: 'pi', name: 'Pi', agent: true };
+const namePill = (root: any, name: string) => flat(root).find(node => node.styles.tooltip?.[0] === name)?.styles;
+
+test.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s keeps host labels local and accents each pi session on re-render', version => {
+  const labels = { 'spider.session': 'planner-id', 'spider.session-accent': 'planner-id:#f2c063' };
+  const local = makeHeader(version, { p: { terminal: 'planner', title: 'π - Planner - project', program: pi }, labels, presentations: [] });
+  const second = makeHeader(version, { p: { terminal: 'writer', title: 'π - Writer - project', program: pi }, labels: {}, presentations: [] });
+  const remote = render(version, { targetFacts: keyed(facts('working', { terminal: { address: 'core-remote/t7', labels: { 'spider.session': 'session-1', 'spider.session-accent': 'session-1:#86efac' } } })) });
+  expect.soft(texts(byId(local(), 'spider-machine-pill'))).toEqual(['desk-fixture']);
+  expect.soft(texts(byId(remote, 'spider-machine-pill'))).toEqual(['box-1.invalid']);
+  expect.soft(namePill(local(), 'Planner')).toMatchObject({ bg: ['#f2c06333'], text_color: ['#f2c063'] });
+  expect.soft(namePill(second(), 'Writer')).toMatchObject({ bg: ['#82aaff33'], text_color: ['#82aaff'] });
+  expect.soft(namePill(remote, 'Planner')).toMatchObject({ bg: ['#86efac33'], text_color: ['#86efac'] });
+  labels['spider.session-accent'] = 'planner-id:#111111';
+  expect.soft(namePill(local(), 'Planner')).toMatchObject({ bg: ['#11111133'], text_color: [colors.foreground] });
+  expect.soft(namePill(second(), 'Writer')).toMatchObject({ bg: ['#82aaff33'] });
+});
+
+test('a viewer uses the live parent session accent, not the viewer color or a reused owner terminal', () => {
+  const ownerLabels = { 'spider.session-accent': 'parent-id:#f2c063' };
+  const render = makeHeader('0.1.18', { p: { terminal: 'viewer', title: 'Review' }, presentations: [], labels: {
+    'spider.kind': 'subagent-viewer', 'spider.display-name': 'Review', 'spider.parent-name': 'Writer',
+    'spider.session': 'parent-id', 'spider.owner-terminal': 'owner', 'spider.owner-core': 'core-local',
+  }, otherTerminals: [{ address: 'owner', labels: ownerLabels }] });
+  expect.soft(namePill(render(), 'Started by Writer')).toMatchObject({ bg: ['#f2c06333'] });
+  ownerLabels['spider.session-accent'] = 'parent-id:#86efac';
+  expect.soft(namePill(render(), 'Started by Writer')).toMatchObject({ bg: ['#86efac33'] });
+  ownerLabels['spider.session-accent'] = 'new-session:#f2c063';
+  expect(namePill(render(), 'Started by Writer')).toMatchObject({ bg: ['#82aaff33'] });
+});
 
 test('0.1.16 pane header is filled only while focused', () => {
   expect(render('0.1.16', { p: { focused: true } }).styles.bg).toEqual(['#ffffff14']);

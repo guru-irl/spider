@@ -1,0 +1,23 @@
+{
+  "_comment": "Temporary routing for old-path tests. Deletion PRs shrink this list. Step 4C deletes the list and the phase routing.",
+  "files": [
+    "packages/roam/src/__tests__/barriers.test.ts",
+    "packages/roam/src/__tests__/freeze-journal.test.ts",
+    "packages/roam/src/__tests__/machine-move-socket.test.ts",
+    "packages/roam/src/__tests__/move-agent-guards.test.ts",
+    "packages/roam/src/__tests__/move-checkout.test.ts",
+    "packages/roam/src/__tests__/move-control-port.test.ts",
+    "packages/roam/src/__tests__/move-failure-detail.test.ts",
+    "packages/roam/src/__tests__/move-faults.test.ts",
+    "packages/roam/src/__tests__/move-finalization.test.ts",
+    "packages/roam/src/__tests__/move-ports.test.ts",
+    "packages/roam/src/__tests__/move-preflight-cause.test.ts",
+    "packages/roam/src/__tests__/move-recovery-refusal.test.ts",
+    "packages/roam/src/__tests__/move-runtime-service.test.ts",
+    "packages/roam/src/__tests__/move.test.ts",
+    "packages/roam/src/__tests__/prestage-diagnostics.test.ts",
+    "packages/roam/src/__tests__/private-transfer-diagnostics.test.ts",
+    "packages/roam/src/__tests__/pushed-move-evidence.test.ts",
+    "packages/roam/src/__tests__/unfrozen-move.test.ts"
+  ]
+}

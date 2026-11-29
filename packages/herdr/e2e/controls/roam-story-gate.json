@@ -10,6 +10,7 @@
   "packages/herdr/src/feed/publisher.ts",
   "packages/herdr/src/feed/writer.ts",
   "packages/herdr/src/jobs/**",
+  "packages/herdr/src/machine-label.ts",
   "packages/herdr/src/notices.ts",
   "packages/herdr/src/panes/codec.ts",
   "packages/herdr/src/panes/lifecycle.ts",

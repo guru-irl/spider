@@ -16,6 +16,8 @@ import { HERDR_NOTICES } from '../../../herdr/src/notices.js';
 import { isCoreAvailable } from '../../../herdr/src/client/liveness.js';
 import { setTimeout as delay } from 'node:timers/promises';
 
+const coreWatchIntervalMs = 250;
+
 async function until(check: () => Promise<boolean>, description: string, timeout = 15000) {
   const end = Date.now() + timeout;
   while (!await check()) { if (Date.now() > end) throw new Error(description); await delay(25); }
@@ -66,7 +68,7 @@ async function fixture(mode: 'fake' | 'hc' = 'fake') {
       const mount = mountHerdr(pi as never, { packageRoot: h.root, actionContext: () => ({}), reportError: error => errors.push(error),
         views: { agents: { open() {} }, todos: { handler() {} }, usage: { handler() {} }, memory() {}, loop: { handler() {} } },
         dataSource: { resolveRunDb: () => ({ db: openDbAt(dbPath, 'worktree'), dbPath }), openApprovalDbs: () => ({ global: openDbAt(globalPath, 'global'), repo: null }),
-          readUsage: async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null }), scheduler: { listTriggers: () => [], subscribe: () => () => {} } } });
+          readUsage: async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null }), scheduler: { listTriggers: () => [], subscribe: () => () => {} } } }, { coreWatchIntervalMs });
       mounts.push(mount); return mount;
     };
     const start = async () => { for (const hook of [...hooks.get('session_start') ?? []]) await hook({ reason: 'reload' }, ctx); };
@@ -127,7 +129,7 @@ test('a same-ID core return notifies once but stays inactive until reload', asyn
     let outage = await crashFakeCore(f.h);
     await m.guard({ toolName: 'bash', input: { command: 'true' } }); expect(m.enabled()).toBe(false);
     const calls = (await f.h.calls()).length;
-    await delay(2200); expect((await f.h.calls()).length).toBe(calls); // Socket-only while absent: no hc autostart.
+    await delay(coreWatchIntervalMs + 200); expect((await f.h.calls()).length).toBe(calls); // Socket-only while absent: no hc autostart.
     await outage.recover();
     await until(async () => f.notices.includes("Herdr is running again. Run /reload to reconnect this session to the sidebar and panes."), 'no recovery notice');
     expect(m.enabled()).toBe(false); expect(m.owner()).toBeNull();
@@ -154,7 +156,7 @@ test('after a recovery notice, session shutdown cancels the next inactive watche
     f.nextSession(); await f.start(); expect(m.enabled(), f.notices.join('\n')).toBe(true);
     outage = await crashFakeCore(f.h); await m.guard({ toolName: 'bash', input: { command: 'true' } });
     await f.shutdown(); await outage.recover(); const calls = (await f.h.calls()).length;
-    await delay(2500);
+    await delay(coreWatchIntervalMs + 500);
     expect(f.notices.filter(message => message === "Herdr is running again. Run /reload to reconnect this session to the sidebar and panes.")).toHaveLength(1);
     expect((await f.h.calls()).length).toBe(calls);
     expect(m.enabled()).toBe(false);

@@ -1,4 +1,3 @@
-import { USAGE_LAUNCH_DEADLINE_MS } from "../server-lifecycle.js";
 import { afterAll, afterEach, expect, it, vi } from "vitest";
 import { readFile, writeFile, stat, access } from "node:fs/promises";
 import { unlinkSync } from "node:fs";
@@ -9,6 +8,7 @@ import * as runtime from "../server-runtime.js";
 import * as lock from "../server-lock.js";
 vi.mock("node:child_process", async original => ({ ...await original<typeof import("node:child_process")>() }));
 let fixtures: any;
+const TEST_LAUNCH_DEADLINE_MS = 1800;
 async function setup(env = {}) {
   const h = await import(/* @vite-ignore */ new URL("./fixtures/dashboard-process.mjs", import.meta.url).href);
   fixtures ??= await h.processFixtures();
@@ -135,11 +135,11 @@ it("a stalled identity-matched owner fails busy without starting a second server
   const { f } = await setup(); const first = await launched(f);
   process.kill(first.pid, "SIGSTOP");
   try {
-    const result = await f.start("launch", { launchDeadlineMs: USAGE_LAUNCH_DEADLINE_MS }).exited;
+    const result = await f.start("launch", { launchDeadlineMs: TEST_LAUNCH_DEADLINE_MS }).exited;
     expect(result.code).toBe(1); expect(result.stderr).toContain("usage-server-busy");
     const elapsed = Number(/fixtureLaunchElapsedMs=(\d+)/.exec(result.stderr)?.[1]);
-    expect(elapsed).toBeGreaterThanOrEqual(USAGE_LAUNCH_DEADLINE_MS - 100);
-    expect(elapsed).toBeLessThan(USAGE_LAUNCH_DEADLINE_MS + 3000);
+    expect(elapsed).toBeGreaterThanOrEqual(TEST_LAUNCH_DEADLINE_MS - 100);
+    expect(elapsed).toBeLessThan(TEST_LAUNCH_DEADLINE_MS + 3000);
     expect(JSON.parse(await readFile(f.options.lockFile, "utf8")).pid).toBe(first.pid);
     expect(await runtime.readUsageServerCrashCodes(f.privateDir)).toEqual(["usage-server-busy"]);
   } finally { process.kill(first.pid, "SIGCONT"); }
@@ -153,7 +153,7 @@ it.skipIf(process.platform === "linux")("unavailable final birth probe never per
     if (args[1] === String(first.pid) && ++probes >= 2) return Promise.resolve({ stdout: "", stderr: "" });
     return custom(file, args, options);
   } });
-  await expect(runtime.ensureUsageServer({ ...f.options, bundleUrl, serverBuild: h.NEW_BUILD })).rejects.toThrow("usage-server-busy");
+  await expect(runtime.ensureUsageServer({ ...f.options, bundleUrl, serverBuild: h.NEW_BUILD }, { deadlineMs: TEST_LAUNCH_DEADLINE_MS })).rejects.toThrow("usage-server-busy");
   expect(JSON.parse(await readFile(f.options.lockFile, "utf8")).pid).toBe(first.pid);
 });
 
@@ -179,7 +179,7 @@ it("lock build must match the authenticated self-reported build", async () => {
   const { h, f } = await setup(); const first = await launched(f);
   const record = JSON.parse(await readFile(f.options.lockFile, "utf8"));
   await writeFile(f.options.lockFile, JSON.stringify({ ...record, serverBuild: h.NEW_BUILD }), { mode: 0o600 });
-  const result = await f.start("launch", { launchDeadlineMs: USAGE_LAUNCH_DEADLINE_MS }).exited;
+  const result = await f.start("launch", { launchDeadlineMs: TEST_LAUNCH_DEADLINE_MS }).exited;
   expect(result.code).toBe(1); expect(result.stderr).toContain("usage-server-busy");
   expect(JSON.parse(await readFile(f.options.lockFile, "utf8")).pid).toBe(first.pid);
 });

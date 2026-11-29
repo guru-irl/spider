@@ -4,7 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { openDbAt } from "@spider/db-core";
 import { Runner, type ChildHandle } from "../runner";
-import { defaultSpawner } from "../spawn-default";
+import { directSpawner } from "../spawn-direct";
 import { makeMessageHandler } from "../actions/message";
 import { makeAsyncNotifier } from "../actions/run";
 import { RunStore } from "../run-store";
@@ -29,8 +29,8 @@ async function launch() {
     spawn: spec => {
       const env: Record<string, string | undefined> = { ...process.env, HOME: home, PI_CODING_AGENT_DIR: agentDir, SPIDER_GLOBAL_ROOT: join(root, "global"), STEER_RELEASE_FILE: release, PI_TELEMETRY: "0", PI_OFFLINE: "1" };
       for (const key of ["PI_SUBAGENT_CHILD", "PI_SUBAGENT_RUN_ID", "PI_SPIDER_DB_PATH", "PI_SPIDER_SESSION_ID"]) delete env[key];
-      handle = defaultSpawner({ ...spec, env: env as Record<string, string>, cwd: root, argv: [process.execPath, join(piRoot, "dist/cli.js"), "--offline", "--mode", "rpc", "--no-session", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-themes", "--no-builtin-tools", "--provider", "spider-offline", "--model", "fixture", "-e", fileURLToPath(new URL("./helpers/offline-steer-extension.ts", import.meta.url))],
-        onRpcEvent: e => { events.push({ t: Date.now(), ...e }); spec.onRpcEvent?.(e); if (e.type === "message_start" && e.message?.role === "assistant") ready(); } });
+      handle = directSpawner({ ...spec, env: env as Record<string, string>, cwd: root, argv: [process.execPath, join(piRoot, "dist/cli.js"), "--offline", "--mode", "rpc", "--no-session", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-themes", "--no-builtin-tools", "--provider", "spider-offline", "--model", "fixture", "-e", fileURLToPath(new URL("./helpers/offline-steer-extension.ts", import.meta.url))],
+        onRpcEvent: e => { events.push({ t: Date.now(), ...e }); spec.onRpcEvent?.(e); if (e.type === "message_start" && e.message?.role === "assistant") ready(); } }, { steerReplyTimeoutMs: 500 });
       const child = handle;
       return { ...child, wait: async () => {
         const outcome = await child.wait();

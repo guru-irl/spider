@@ -14,6 +14,8 @@ import { writeFixturePaneEndpoint } from '../../../herdr/src/__tests__/endpoint-
 import { controlConfig } from '../control.js';
 import { mountHerdr, type HerdrMount } from '../herdr/mount.js';
 
+const coreWatchIntervalMs = 250;
+
 async function until(check: () => Promise<boolean>, description: string, timeout = 15000) {
   const end = Date.now() + timeout;
   while (!await check()) { if (Date.now() > end) throw new Error(description); await delay(25); }
@@ -63,7 +65,7 @@ async function fixture(mode: 'fake' | 'hc' = 'fake') {
       views: { agents: { open() {} }, todos: { handler() {} }, usage: { handler() {} }, memory() {}, loop: { handler() {} } },
       dataSource: { resolveRunDb: () => { if (storageError) { storageFailures++; throw storageError; } return { db: openDbAt(dbPath, 'worktree'), dbPath }; },
         openApprovalDbs: () => ({ global: openDbAt(globalPath, 'global'), repo: null }),
-        readUsage: async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null }), scheduler: { listTriggers: () => [], subscribe: () => () => {} } } });
+        readUsage: async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null }), scheduler: { listTriggers: () => [], subscribe: () => () => {} } } }, { coreWatchIntervalMs });
     cleanup.push(async () => { await mount.dispose(); }); return mount;
   };
   const start = async () => { for (const hook of [...hooks.get('session_start') ?? []]) await hook({ reason: 'reload' }, ctx); };
@@ -80,7 +82,7 @@ async function outage(f: Awaited<ReturnType<typeof fixture>>, m: HerdrMount) {
 async function back(f: Awaited<ReturnType<typeof fixture>>, count: number) {
   await f.h.cli(['server', 'start', '--json']);
   await until(async () => f.notices.length === count, 'missing core-back notice');
-  await delay(2100);
+  await delay(coreWatchIntervalMs + 100);
   expect(f.notices).toHaveLength(count);
 }
 
@@ -94,7 +96,7 @@ test('an inactive session stays silent on later outages without reload', async (
   expect(m.enabled()).toBe(false);
   await outage(f, m);
   await f.h.cli(['server', 'start', '--json']);
-  await delay(2100);
+  await delay(coreWatchIntervalMs + 100);
   expect(m.enabled()).toBe(false);
   expect(f.notices).toHaveLength(2);
 }, 60000);

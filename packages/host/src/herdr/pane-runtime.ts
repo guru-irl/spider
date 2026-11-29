@@ -35,6 +35,7 @@ import { createProductionPaneEndpointPorts } from './bin/pane-endpoint.js';
 import { handleRemotePaneRequest } from './pane-endpoint.js';
 import { choosePaneFolder, createPaneFolderMap, createPaneFolderPorts, createSourcePaneFolderPorts } from './pane-folders.js';
 import { resolvePaneAgentProgram } from './pane-program.js';
+import { createPaneRoamSessionPorts } from './pane-roam-session.js';
 import { createPaneRemoteRequest } from './pane-transport.js';
 
 const refused = (reason: string): PaneActionOutcome => ({ status: 'refused', reason, presentation: null });
@@ -370,6 +371,7 @@ export function createPaneRuntime(input: {
   }) : null;
   let service: PaneService | null = null;
   const createService = () => service ??= createPaneService({ root, store, hc: serviceHc, app, coreAvailable: () => isCoreAvailable(env), clock: Date.now, machines, sourceSelection,
+    ...createPaneRoamSessionPorts(config.globalRoot),
     async releaseLocalSources(excluded, retired) {
       auxiliary?.forgetSources((owner, target) => excluded({ coreId: owner.terminal.coreId, alias: null }) || !!target && excluded(target));
       for (const p of retired) if (p.role === 'console' || p.role === 'subagent') {

@@ -28,7 +28,6 @@ import { isAbsolute, join, resolve } from "node:path";
 import { roamingCliEntry } from "./package-layout";
 import { inspectLocalConsumers, isPendingLaunchDiagnostic, localHubServiceDiagnostics, localPendingMoveDiagnostics, localPendingLaunchDiagnostics, localStoreInventoryDiagnostics, localHostingWarningDiagnostics, localMoveSetupDiagnostics, localPublicationDiagnostics, localPrivateTransferDiagnostics, runLocalDoctor, runLocalStatus } from "./local-diagnostics";
 import { inspectLegacyUpgrade, legacyUpgradeDiagnostic } from "./legacy-upgrade";
-import { requestHubControl } from "./control-socket";
 import { parseRoamJson, storeScope } from "@spider/db-core/roam/codec";
 import { mapRepository } from "@spider/db-core/roam/repo-map";
 import type { MachineId, StoreKey } from "@spider/db-core/roam/types";
@@ -67,8 +66,6 @@ const HELP = `Usage: spider <command>
   spider roam intercom revoke <pair-id> [--fence-epoch <historical-epoch>] [--json]
   spider roam stop <session> [--now] [--json]
   spider roam start <session> [--json]
-  spider roam recover|cancel <operation-id>
-  spider roam claim <session> <machine>
   spider roam forget <machine> --confirm "destroyed <machine UUID or alias>"
   spider roam stores prune [--confirm]
   spider roam repo map <repo-key> <path>
@@ -84,7 +81,7 @@ This mode selects no hub agent files, including auth, models, settings, and skil
 The destination manages those files. Copy-selection and copy-consent flags apply only to the other provision mode.
 Anyone with the user's shell access can invoke it. While disabled, provision does not enable the box or start hosting.
 Before forget, confirm the machine is destroyed. If it can still run, stop its supervisor before reassigning any homes, or two copies can run.
-You can recover only the last copied transcript and workspace.
+Forget records revocation. It does not change homes or restore files.
 Exit codes: 0 complete, 1 refused, 2 invalid arguments, 3 durable pending, reconciliation needed, or outcome unknown.
 `;
 
@@ -116,8 +113,7 @@ function valid(args: readonly string[], literalFrom: number): boolean {
     case "status": return args.length === 2 || args.length === 3 && args[2] === "--json" && literalFrom > 2;
     case "enable": case "disable": return args.length === 2;
     case "sync": case "doctor": return args.length === 2 || args.length === 3 && item(2);
-    case "provision": case "recover": case "cancel": case "forget": case "claim": case "stop": case "resume":
-      return args.length === (args[1] === "claim" ? 4 : 3) && args.slice(2).every((_value, index) => item(index + 2));
+    case "provision": case "forget": case "stop": case "resume": return args.length === 3 && item(2);
     case "stores": return args[2] === "prune" && (args.length === 3 || args.length === 4 && args[3] === "--confirm");
     case "repo": return args[2] === "map" && args.length === 5 && item(3) && item(4);
     case "memory": return args[2] === "tag" && args.length === 6 && item(3) && item(4) && item(5);
@@ -278,9 +274,9 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
   const publicInput = argv[0] === "roam" && !["agent", "artifact", "observe", "intercom", "hub"].includes(argv[1]);
   const jsonOutput = publicInput && argv.at(-1) === "--json";
   if (publicInput) {
-    let control = parsePublicControl(argv);
+    const control = parsePublicControl(argv);
     const forgetWarning = (machine: string | null) =>
-      `Confirm the box is destroyed. If it can still run, stop its supervisor before reassigning any homes, or two copies can run. You can recover only the last copied transcript and workspace. Pass --confirm "destroyed ${machine ?? "<machine>"}" to proceed.`;
+      `Confirm the box is destroyed. If it can still run, stop its supervisor before reassigning any homes, or two copies can run. Forget records revocation. It does not change homes or restore files. Pass --confirm "destroyed ${machine ?? "<machine>"}" to proceed.`;
     if (!control) {
       if (argv[0] === "roam" && argv[1] === "forget") {
         let machine: string | null = null;
@@ -308,7 +304,6 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
         io.err(`${forgetWarning(machine)}\n`);
         return emitOutcome(io, outcome(2, "destroyed-machine-confirmation-required"), jsonOutput);
       }
-      control = { ...control, confirmation: `destroyed ${machine}` };
       if (!publicConfig.enabled && options?.runDisabledForget) {
         try {
           const result = await options.runDisabledForget({ machine, confirmed: true });
@@ -323,15 +318,6 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
       }
       const result = await forgetV0Peer(root, machine);
       return emitOutcome(io, outcome(result.code, result.reason), jsonOutput, `${result.message}\n`);
-    }
-    if (["recover", "cancel", "claim"].includes(control.kind)) {
-      try {
-        const { kind, ...args } = control;
-        const request = { op: kind, ...args } as import("./move-control").MoveControlRequest;
-        const reply = await requestHubControl(join(root, "roam", "hub.sock"), request);
-        const result = { ...reply, operationId: reply.operationId ?? "", home: reply.home ?? null, epoch: reply.epoch ?? null, repairCommand: reply.repairCommand ?? null };
-        return emitOutcome(io, result, jsonOutput);
-      } catch { return emitOutcome(io, { ...outcome(1, "move-control-unavailable"), repairCommand: 'spider roam enable' }, jsonOutput); }
     }
     if (jsonOutput) argv = argv.slice(0, -1);
   }

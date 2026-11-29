@@ -8,6 +8,8 @@ import { parseBuildId } from "../../../scripts/build-id.mjs";
 import type { ProcessProbe } from "@spider/herdr/sessions/lease";
 import type { Diagnostic, Peer, RoamConfig } from "./contracts";
 
+export const LEGACY_MOVE_UPGRADE_ADVICE = "See the pre-cut release procedure in docs/guide/roaming-upgrade.md#settle-old-work-only-after-approval.";
+
 export interface DiagnosticStore { key: string; scope: Scope; db: Db }
 export interface DiagnosticMachine { machineId: string; label: string; peer: Peer | null }
 export interface UsageWorker { pid: number; processIdentity: string | null; serverBuild: string | null }
@@ -275,9 +277,10 @@ export function readStatus(config: RoamConfig, ports: StatusPorts): RoamStatus {
     if (localEntries(ports.globalDb, "catalog-diagnostic").length) diagnostics.push({ severity: "warning", reason: "Session catalog pending: invalid location stores.", repairCommand: null });
     for (const { key, value } of localEntries<{ reason?: unknown }>(ports.globalDb, "recovery-diagnostic")) {
       const reason = typeof value?.reason === "string" && /^[a-z][a-z0-9:-]{0,80}$/.test(value.reason) ? value.reason : "recovery-unavailable";
-      diagnostics.push({ severity: "warning", reason: `Move recovery pending: ${reason}.`, repairCommand: /^[A-Za-z0-9._-]+$/.test(key) ? `spider roam recover ${key}` : null });
+      const operation = /^[A-Za-z0-9._-]{1,256}$/.test(key) ? `${key}: ` : "";
+      diagnostics.push({ severity: "warning", reason: `Move recovery pending: ${operation}${reason}. ${LEGACY_MOVE_UPGRADE_ADVICE}`, repairCommand: null });
     }
-  } catch { diagnostics.push({ severity: "warning", reason: "Move recovery diagnostics are unavailable.", repairCommand: null }); }
+  } catch { diagnostics.push({ severity: "warning", reason: `Move recovery diagnostics are unavailable. ${LEGACY_MOVE_UPGRADE_ADVICE}`, repairCommand: null }); }
   let sourceCleanups: RoamStatus['sourceCleanups'] = ports.journalAvailable === false ? null : [];
   let incompleteOperations: RoamStatus["incompleteOperations"] = ports.journalAvailable === false ? null : [];
   if (ports.journalDb) try {

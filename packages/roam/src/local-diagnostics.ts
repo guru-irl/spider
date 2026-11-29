@@ -28,7 +28,7 @@ import type { ProcessProbe } from "@spider/herdr/sessions/lease";
 import { parseBuildId } from "../../../scripts/build-id.mjs";
 import { loadConfig } from "./config";
 import { DEFAULT_LIMITS, disabledIntercom, type Diagnostic, type RoamConfig } from "./contracts";
-import { doctorLocal, inspectStore, localCaptureRequired, readStatus, type DiagnosticMachine, type DiagnosticPorts, type DiagnosticStore, type LoadedConsumer, type PeerObservation, type RoamStatus, type UsageWorker } from "./diagnostics";
+import { LEGACY_MOVE_UPGRADE_ADVICE, doctorLocal, inspectStore, localCaptureRequired, readStatus, type DiagnosticMachine, type DiagnosticPorts, type DiagnosticStore, type LoadedConsumer, type PeerObservation, type RoamStatus, type UsageWorker } from "./diagnostics";
 import { listStoreKeys, StoreInventoryError, storeInventoryDiagnostic } from "./store-inventory";
 import { openDiagnosticSnapshot } from "./diagnostic-snapshot";
 import { readPendingMoves } from "./pending-moves";
@@ -546,8 +546,8 @@ export function localHubServiceDiagnostics(root: string, launchd?: Pick<LaunchdP
 
 export function localPendingMoveDiagnostics(root: string): Diagnostic[] {
   const inventory: Diagnostic[] = [], moves = readPendingMoves(join(root, "roam", "journal.db"));
-  if (moves === null) inventory.push({ severity: "warning", reason: "pending-moves-unavailable: Cannot inspect pending moves.", repairCommand: "spider roam doctor" });
-  else for (const move of moves) inventory.push({ severity: "block", reason: `move-pending: Move ${move.operationId} is pending at ${move.step}.${move.detail ? ` ${move.detail}` : ''}`, repairCommand: move.repairCommand });
+  if (moves === null) inventory.push({ severity: "warning", reason: `pending-moves-unavailable: Cannot inspect pending moves. ${LEGACY_MOVE_UPGRADE_ADVICE}`, repairCommand: null });
+  else for (const move of moves) inventory.push({ severity: "block", reason: `move-pending: Move ${move.operationId} is pending at ${move.step}.${move.detail ? ` ${move.detail}` : ''} ${LEGACY_MOVE_UPGRADE_ADVICE}`, repairCommand: null });
   return inventory;
 }
 

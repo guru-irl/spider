@@ -1,6 +1,7 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
@@ -232,6 +233,10 @@ for (const line of lines) {
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
+  it('uses the story job ID when the matrix is not available', () => {
+    expect(workflow('herdr-stories').jobs.stories!.name).toBeUndefined();
+  });
+
   it('shares one build and keeps each matrix story independently bounded', () => {
     const definition = workflow('herdr-stories'), prepare = definition.jobs.prepare!, story = definition.jobs.stories!;
     expect(definition.on).not.toHaveProperty('pull_request');
@@ -282,10 +287,9 @@ describe('PR relay story gate', () => {
     ['.github/workflows/herdr-stories.yml', '.github/workflows/herdr-stories.yml'],
   ];
   const gate = join(process.cwd(), 'scripts/roam-story-gate.mjs');
-  const scratch = join(process.cwd(), '.spider/scratch');
+  const scratch = tmpdir();
 
   it('selects every listed path and rejects unrelated changes', () => {
-    mkdirSync(scratch, { recursive: true });
     const root = mkdtempSync(join(scratch, 'roam-gate-paths-'));
     try {
       gitAt(root, 'init', '-qb', 'main');
@@ -293,11 +297,13 @@ describe('PR relay story gate', () => {
       gitAt(root, 'add', '--', 'initial.txt');
       gitAt(root, 'commit', '-qm', 'Initial');
       const base = gitAt(root, 'rev-parse', 'HEAD');
-      const changed = (file: string): ReturnType<typeof spawnSync> => {
+      const changed = (...files: string[]): ReturnType<typeof spawnSync> => {
         gitAt(root, 'checkout', '-q', '--detach', base);
-        mkdirSync(join(root, file, '..'), { recursive: true });
-        writeFileSync(join(root, file), 'changed');
-        gitAt(root, 'add', '--', file);
+        for (const file of files) {
+          mkdirSync(join(root, file, '..'), { recursive: true });
+          writeFileSync(join(root, file), 'changed');
+        }
+        gitAt(root, 'add', '--', ...files);
         gitAt(root, 'commit', '-qm', 'Topic change');
         const topic = gitAt(root, 'rev-parse', 'HEAD');
         const merge = gitAt(root, 'commit-tree', `${topic}^{tree}`, '-p', base, '-p', topic, '-m', 'Tested merge');
@@ -315,13 +321,17 @@ describe('PR relay story gate', () => {
         expect(result.status, `${file}: ${result.stderr}`).toBe(0);
         expect(result.stdout, file).toBe('false\n');
       }
+      for (const files of [['docs/guide.md', 'packages/roam/src/mixed.ts'], ['packages/roam/src/mixed.ts', 'zz/notes.md']]) {
+        const result = changed(...files);
+        expect(result.status, String(result.stderr)).toBe(0);
+        expect(result.stdout).toBe('true\n');
+      }
       const listed = JSON.parse(readFileSync(join(process.cwd(), 'packages/herdr/e2e/controls/roam-story-gate.json'), 'utf8'));
       expect(listed).toEqual(cases.map(([pattern]) => pattern));
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
   it('compares the tested merge with its first parent and includes deletions', () => {
-    mkdirSync(scratch, { recursive: true });
     const root = mkdtempSync(join(scratch, 'roam-gate-base-'));
     const put = (file: string): void => {
       mkdirSync(join(root, file, '..'), { recursive: true });
@@ -375,7 +385,6 @@ describe('PR relay story gate', () => {
       if: "needs.select.outputs.roam_story == 'true'", uses: './.github/workflows/herdr-stories.yml', with: { stories: 'R19' } });
     expect(story.name).not.toContain('${{');
 
-    mkdirSync(scratch, { recursive: true });
     const root = mkdtempSync(join(scratch, 'roam-gate-step-'));
     try {
       mkdirSync(join(root, 'bin'));
@@ -495,6 +504,7 @@ describe('CI acceptance contract', () => {
     expect(step(pr.jobs.compile!, 'Check workflow contract')?.run ?? '').toContain('packages/herdr/e2e/controls/ci-contract.test.ts');
     expect(step(pr.jobs.compile!, 'Check workflow contract')?.run ?? '').toContain('--config packages/herdr/e2e/vitest.config.ts');
     expect(pr.jobs.tests!.strategy!.matrix.group).toEqual([1, 2, 3, 4, 5]);
+    expect(pr.jobs.tests!.name).toBeUndefined();
     expect(pr.jobs.tests!.if).toBeUndefined();
     expect(pr.jobs.tests!.needs).toEqual(['select']);
     expect(pr.jobs.checks!.name).toBe('typecheck · test · build');

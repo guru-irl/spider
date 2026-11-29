@@ -2,6 +2,12 @@ name: Herdr headless stories
 
 on:
   workflow_call:
+    inputs:
+      stories:
+        description: Comma-separated story IDs; leave empty for the default set
+        required: false
+        default: ''
+        type: string
   workflow_dispatch:
     inputs:
       stories:
@@ -103,7 +109,8 @@ jobs:
           if-no-files-found: error
 
   stories:
-    name: Headless story ${{ matrix.story }}
+    # GitHub prints a matrix-based name literally if prepare fails before the
+    # matrix exists. The default name keeps that skipped check readable.
     needs: prepare
     runs-on: ubuntu-latest
     timeout-minutes: ${{ matrix.timeout }}

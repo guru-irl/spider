@@ -141,12 +141,12 @@ test('all PR shards and the audit receive one selection without transferring tes
   assert.equal(restore('save-selection', shared).status, 0);
   assert.deepEqual(selection().groups, paths.map(file => [file]));
   assert.equal(readFileSync(join(root, 'selector-calls'), 'utf8'), 'called\n');
-  const uploads = Object.entries(workflow.jobs).flatMap(([job, { steps }]) => steps
+  const uploads = Object.entries(workflow.jobs).flatMap(([job, { steps = [] }]) => steps
     .filter(step => step.uses?.startsWith('actions/upload-artifact@'))
     .map(step => [job, step.with.name, step.with.path]));
   assert.deepEqual(uploads, [['save-selection', 'test-selection', selectionPath]]);
   assert.ok(Object.values(workflow.jobs).every(job => !Object.hasOwn(job, 'continue-on-error') &&
-    job.steps.every(step => !Object.hasOwn(step, 'continue-on-error') && !step.uses?.startsWith('actions/download-artifact@'))));
+    (job.steps ?? []).every(step => !Object.hasOwn(step, 'continue-on-error') && !step.uses?.startsWith('actions/download-artifact@'))));
 });
 
 test('the pinned bootstrap runner accepts the fallback fifth group when the base has no selector', t => {
@@ -182,15 +182,21 @@ test('PR compile rejects a deleted old-path test even when the policy did not ch
   assert.match(stale.stderr, /Remove deleted tests from old-path-tests\.json: packages\/example\/src\/a\.test\.ts/);
 });
 
-test('the required PR check accepts success and rejects any failed, cancelled or skipped job', t => {
+test('the required PR check accepts the selected story and its skip path', t => {
   const { run } = fixture(t);
-  assert.deepEqual(workflow.jobs.checks.needs, ['compile', 'select', 'tests']);
-  const required = Object.fromEntries(workflow.jobs.checks.needs.map(job => [job, good]));
-  const check = needs => run('checks', 'Require selection, compile and tests to pass', { NEEDS_JSON: JSON.stringify(needs) });
+  assert.deepEqual(workflow.jobs.checks.needs, ['compile', 'select', 'tests', 'roam-story']);
+  const required = { compile: good, select: { ...good, outputs: { roam_story: 'true' } }, tests: good, 'roam-story': good };
+  const check = needs => run('checks', 'Require selection, compile, tests and selected story to pass', { NEEDS_JSON: JSON.stringify(needs) });
   assert.equal(check(required).status, 0);
   for (const job of Object.keys(required)) for (const result of ['failure', 'cancelled', 'skipped']) {
     assert.notEqual(check({ ...required, [job]: { result } }).status, 0, `${job}: ${result}`);
   }
+  const notNeeded = { ...required, select: { ...good, outputs: { roam_story: 'false' } }, 'roam-story': { result: 'skipped' } };
+  assert.equal(check(notNeeded).status, 0);
+  for (const result of ['success', 'failure', 'cancelled']) {
+    assert.notEqual(check({ ...notNeeded, 'roam-story': { result } }).status, 0, `unselected: ${result}`);
+  }
+  assert.notEqual(check({ ...notNeeded, select: { ...good, outputs: { roam_story: '' } } }).status, 0);
 });
 
 test('PR runner rejects an invalid selection even when the head runner and manifest accept it', t => {

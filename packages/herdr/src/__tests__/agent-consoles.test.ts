@@ -46,11 +46,19 @@ async function fixture(mode: 'fake' | 'hc' = 'fake', coreTransport: 'process' | 
   const remoteConsoles = async () => (await h.calls()).filter(call => call.argv[0] === 'run' && call.argv.includes('spider.kind=remote-console'));
   return { h, launch, remoteConsoles, remote };
 }
-// Disabled 2026-11-25: flaky in CI (two consoles created instead of one).
-it.skip('creates one named, labelled remote console under parallel command launches', async () => {
+function withStaleConsoleSnapshots(hc: HcClient): HcClient {
+  return { ...hc, events: () => {
+    const stream = hc.events();
+    // The run reply is visible through direct CLI calls before the event snapshot catches up.
+    return { ...stream, subscribe: listener => stream.subscribe(event => listener(event.type === 'snapshot' || event.type === 'missed'
+      ? { ...event, terminals: event.terminals.filter(terminal => terminal.labels['spider.kind'] !== 'remote-console') } : event)) };
+  } };
+}
+it('creates one named, labelled remote console under parallel command launches', async () => {
   const { h, launch, remoteConsoles } = await fixture(); const module = api();
+  const hc = withStaleConsoleSnapshots(h.hc);
   const requests = await Promise.all(Array.from({ length: 8 }, () => launch({ ...h.owner!, name: 'Builder' })));
-  const consoles = await Promise.all(requests.map(request => module.ensureAgentConsole(request, h.hc, h.localEnv)));
+  const consoles = await Promise.all(requests.map(request => module.ensureAgentConsole(request, hc, h.localEnv)));
   expect(new Set(consoles.map(console => console?.address)).size).toBe(1);
   const calls = await remoteConsoles(); expect(calls).toHaveLength(1); const argv = calls[0].argv;
   expect(argv).toContain('--on'); expect(argv[argv.indexOf('--on') + 1]).toBe('remote.invalid'); expect(argv).toContain('--bg'); expect(argv).toContain('--no-notify'); expect(argv).toContain('--outlive-parent');
@@ -66,6 +74,37 @@ it.skip('creates one named, labelled remote console under parallel command launc
     expect(command.command).toBe(`echo job-${index}`); expect(command.jobId).toBe(`job-${index}`);
   }
 }, 20000);
+
+it.each(['matching', 'foreign'] as const)('handles a %s console name collision without a cached handle', async identity => {
+  const { h, launch, remoteConsoles } = await fixture('fake', 'socket');
+  const request = await launch(), { owner, on } = request;
+  const key = JSON.stringify([JSON.stringify([owner.sessionId, null]), on]);
+  const digest = createHash('sha256').update(key).digest('hex');
+  // Model a launch by another process: it exists at the remote core but not in this client's snapshot or cache.
+  const winner = await h.hc.run({ name: `console-${digest.slice(0, 20)}`, on, cwd: null, parent: null,
+    argv: [h.nodeBinary, '-e', 'setInterval(()=>{},1000)'], background: true, noNotify: true, outliveParent: true,
+    labels: { 'spider.kind': 'remote-console', 'spider.session': owner.sessionId, 'spider.machine': on,
+      'spider.owner-core': owner.terminal.coreId, 'spider.owner-terminal': identity === 'matching' ? owner.terminal.terminalId : 'other-terminal',
+      'spider.view-generation': owner.generation, 'spider.runtime': request.target.runtimeSha256,
+      'spider.console-id': `console-${digest}`, 'spider.console-key': key } });
+  const view = openRetainedConsole(request, withStaleConsoleSnapshots(h.hc), h.localEnv);
+  if (identity === 'matching') await expect(view).resolves.toMatchObject(winner);
+  else await expect(view).rejects.toMatchObject({ code: 'console-identity-mismatch' });
+  expect(await remoteConsoles()).toHaveLength(2); // The original launch and one rejected launcher, no retry.
+  expect((await h.hc.get(winner.address)).state).toBe('live');
+}, 20000);
+
+it('rejects duplicate live terminal names and allows reuse after exit', async () => {
+  const { h, launch } = await fixture('fake', 'socket');
+  const { on } = await launch();
+  const input = { name: 'one-live-terminal', on, cwd: null, parent: null, labels: {},
+    argv: [h.nodeBinary, '-e', 'setInterval(()=>{},1000)'], background: true, noNotify: true as const, outliveParent: true };
+  const first = await h.hc.run(input);
+  await expect(h.hc.run(input)).rejects.toMatchObject({ code: 'name_taken' });
+  await h.hc.kill(first.address);
+  expect((await h.hc.run(input)).address).not.toBe(first.address);
+}, 20000);
+
 it.each(['batch', 'exec_file'] as const)('publishes the %s tool for the console header', async tool => {
   const { h, launch } = await fixture('fake', tool === 'batch' ? 'process' : 'socket'); const request = await launch();
   const withTool = tool === 'batch'

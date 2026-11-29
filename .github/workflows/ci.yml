@@ -122,7 +122,7 @@ jobs:
 
   test:
     if: ${{ !inputs.package_only }}
-    name: test shard ${{ matrix.shard }}/6
+    name: test shard
     strategy:
       fail-fast: false
       matrix:
@@ -236,7 +236,7 @@ jobs:
     # The three states-gallery tests take most of the browser time, so each runs in
     # its own job and the other tests share one. Keep the widths in step with
     # visual-acceptance.e2e.ts; playwright-config.test.ts checks that they match.
-    name: chrome ${{ matrix.part }}
+    name: chrome
     strategy:
       fail-fast: false
       matrix:

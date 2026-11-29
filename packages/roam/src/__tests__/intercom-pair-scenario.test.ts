@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { readFileSync, writeFileSync } from "node:fs";
 import { createProductionIntercomEnrollmentPorts } from "../intercom-production";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { createIntercomRegistry } from "../intercom-registry";
 import { provisionIntercomEnrollment, revokeIntercomPair } from "../intercom-enrollment";
 import { scenario, cleanupPairScenarios, pairScenarioOwnsPath } from "./intercom-pair-fixture";
@@ -17,6 +17,30 @@ vi.mock("node:fs/promises", async importOriginal => {
       // locks, and atomic renames, but skip async fsync on fixture paths.
       if (typeof file === "string" && pairScenarioOwnsPath(file)) handle.sync = async () => {};
       return handle;
+    },
+  };
+});
+
+vi.mock("node:fs", async importOriginal => {
+  const fs = await importOriginal<typeof import("node:fs")>();
+  const fixtureRegistryDirs = new Set<number>();
+  return {
+    ...fs,
+    openSync(...args: Parameters<typeof fs.openSync>) {
+      const fd = fs.openSync(...args);
+      const [file] = args;
+      if (typeof file === "string" && basename(file) === "enrollments" && pairScenarioOwnsPath(file)) {
+        fixtureRegistryDirs.add(fd);
+      }
+      return fd;
+    },
+    fsyncSync(fd: number) {
+      // The registry syncs this directory again after publishing the JSON.
+      if (!fixtureRegistryDirs.has(fd)) fs.fsyncSync(fd);
+    },
+    closeSync(fd: number) {
+      fixtureRegistryDirs.delete(fd);
+      fs.closeSync(fd);
     },
   };
 });

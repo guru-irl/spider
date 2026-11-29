@@ -705,6 +705,12 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
       }
       patched = await applyLookPatches(patched, { version: 1, upstreamVersion: appVersion, mods: { agents: notificationAgentPatches, spaces: [], pane: [], tabs: [] } });
     }
+    // Brand artwork is ours, not part of the verified upstream source inventory.
+    const chrome = patched['workspace-chrome'];
+    const brand = await Promise.all(['spider-mark.svg', 'spider-wordmark.svg'].map(async name =>
+      [name, await readFile(join(assets, 'look', 'brand', name), 'utf8')] as const));
+    chrome.files = { ...chrome.files, ...Object.fromEntries(brand) };
+    chrome.patchState = { version: 1, files: Object.fromEntries(Object.entries(chrome.files).map(([name, source]) => [name, digest(Buffer.from(source))])) };
     const fonts = await prepareFonts(request.config.fonts ?? {}, { bundledRoot: join(assets, 'fonts'), readFile });
     const files: StagedFile[] = [];
     for (const kind of kinds) for (const [name, source] of Object.entries(patched[kind]!.files)) files.push({ path: join(request.config.app.home, 'mods', patched[kind]!.name, name), bytes: Buffer.from(name === 'mod.json' ? JSON.stringify({ ...JSON.parse(source), clonedFrom: patched[kind]!.clonedFrom, patchState: patched[kind]!.patchState }) : source) });

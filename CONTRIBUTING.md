@@ -57,6 +57,9 @@ The workflow tests the PR merge commit and uses its first parent as the
 base for `select.mjs`, `run.mjs`, and `manifest.mjs`. Before main has the
 runner scripts, the workflow uses a pinned, reviewed revision instead.
 
+Dispatch `lockfile.yml` on the default branch to produce lockfile changes and
+audit reports as a `lockfile` artifact. It does not push changes.
+
 The selector finds the newest usable main map whose commit is an ancestor
 of the tested merge's first parent. It reports the PR's changes against that
 parent. Selection also covers changes from the map commit to the tested merge

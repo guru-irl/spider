@@ -1,0 +1,105 @@
+name: Generate lockfile
+
+on:
+  workflow_dispatch:
+    inputs:
+      install:
+        description: npm install arguments, such as packages and workspace flags
+        type: string
+        required: false
+      overrides:
+        description: JSON object to merge into the root package overrides
+        type: string
+        required: false
+      audit_fix:
+        description: Run npm audit fix after install
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  lockfile:
+    runs-on: ubuntu-latest
+    env:
+      INSTALL: ${{ inputs.install }}
+      OVERRIDES: ${{ inputs.overrides }}
+      AUDIT_FIX: ${{ inputs.audit_fix }}
+      npm_config_registry: https://registry.npmjs.org/
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26.x'
+
+      - name: Record audit before
+        run: |
+          mkdir -p "$RUNNER_TEMP/lockfile"
+          npm audit --json > "$RUNNER_TEMP/lockfile/audit-before.json" || audit_status=$?
+          if [ "${audit_status:-0}" -gt 1 ]; then exit "$audit_status"; fi
+          node -e 'const a = require(process.argv[1]); if (a.error || !a.metadata?.vulnerabilities) process.exit(1)' "$RUNNER_TEMP/lockfile/audit-before.json"
+
+      - name: Apply overrides and update lockfile
+        run: |
+          if [ -n "$OVERRIDES" ]; then
+            node <<'NODE'
+          const fs = require('node:fs');
+          const overrides = JSON.parse(process.env.OVERRIDES);
+          if (!overrides || typeof overrides !== 'object' || Array.isArray(overrides)) {
+            throw new Error('overrides must be a JSON object');
+          }
+          const file = 'package.json';
+          const manifest = JSON.parse(fs.readFileSync(file, 'utf8'));
+          manifest.overrides = { ...manifest.overrides, ...overrides };
+          fs.writeFileSync(file, JSON.stringify(manifest, null, 2) + '\n');
+          NODE
+          fi
+          read -r -a install_args <<< "$INSTALL"
+          npm install "${install_args[@]}" --package-lock-only --ignore-scripts --no-audit --no-fund
+
+      - name: Apply audit fixes
+        id: audit-fix
+        if: inputs.audit_fix
+        continue-on-error: true
+        run: npm audit fix --package-lock-only --ignore-scripts --no-fund
+
+      - name: Record audit after
+        if: always() && hashFiles('package-lock.json') != ''
+        run: |
+          npm audit --json > "$RUNNER_TEMP/lockfile/audit-after.json" || audit_status=$?
+          if [ "${audit_status:-0}" -gt 1 ]; then exit "$audit_status"; fi
+          node -e 'const a = require(process.argv[1]); if (a.error || !a.metadata?.vulnerabilities) process.exit(1)' "$RUNNER_TEMP/lockfile/audit-after.json"
+
+      - name: Check lockfile registry and Herdr workspace
+        run: |
+          node scripts/check-lockfile-registry.mjs
+          npm ls --package-lock-only @spider/herdr
+
+      - name: Collect changed manifests and lockfile
+        if: always() && hashFiles('package-lock.json') != ''
+        run: |
+          node <<'NODE'
+          const { execFileSync } = require('node:child_process');
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const dest = path.join(process.env.RUNNER_TEMP, 'lockfile');
+          const changed = execFileSync('git', ['ls-files', '--modified', '--others', '--exclude-standard', '-z'], { encoding: 'utf8' }).split('\0');
+          for (const file of ['package-lock.json', ...changed.filter(f => path.basename(f) === 'package.json')]) {
+            fs.mkdirSync(path.dirname(path.join(dest, file)), { recursive: true });
+            fs.copyFileSync(file, path.join(dest, file));
+          }
+          NODE
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lockfile
+          path: ${{ runner.temp }}/lockfile/
+          if-no-files-found: error
+
+      - name: Report audit fix failure
+        if: steps.audit-fix.outcome == 'failure'
+        run: exit 1

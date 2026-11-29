@@ -4,17 +4,21 @@ import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { recordLocation } from "@spider/db-core/roam/catalog";
 import { writeLocal } from "@spider/db-core/roam/local-state";
+import { mapWorkspace } from "@spider/db-core/roam/repo-map";
 import { createReplica } from "@spider/db-core/testutil";
 import * as hc from "@spider/herdr/client/hc";
 import { DEFAULT_LIMITS, disabledIntercom, type Peer, type RoamConfig, type Transport } from "../contracts";
+import { runSessionAction, runV0Control } from "../relocate/cli";
 import { createRelocateJournal } from "../relocate/journal";
 import { seedLocalPlacement } from "../relocate/local";
 import * as processes from "../relocate/local-process";
 import { handleRelocateAgent, type RelocateAgentRequest } from "../relocate/remote";
 import { createV0Runtime, type V0Runtime } from "../relocate/runtime";
+import { requestV0Services, serveV0Control } from "../relocate/service";
 import { createSessionStopStore } from "../relocate/session-stop-store";
 import type { StopObservation } from "../relocate/session-stop-types";
-import type { RelocateAdapterOptions, RelocateId, SessionId, SessionPlacement, StoppedHome } from "../relocate/types";
+import { captureLocalSession } from "../relocate/transfer";
+import type { RelocateAdapterOptions, RelocateId, RelocatePlan, SessionId, SessionPlacement, StoppedHome } from "../relocate/types";
 import { createStorePort } from "../stores";
 
 const mac = "11111111-1111-4111-8111-111111111111";
@@ -37,16 +41,23 @@ const runGit: RelocateAdapterOptions["git"]["run"] = async (cwd, argv, options) 
     ...options?.env },
 });
 
-async function fixture() {
-  const hub = createReplica("global", mac), from = createReplica("global", source), to = createReplica("global", destination);
-  const worktree = createReplica("worktree", source), sourceRepo = createReplica("repo", source), targetRepo = createReplica("repo", destination);
-  cleanup.push(hub.close, from.close, to.close, worktree.close, sourceRepo.close, targetRepo.close);
+async function fixture({ startRunning = false, targetMachine = destination, existingCheckout = targetMachine === mac }:
+  { startRunning?: boolean; targetMachine?: string; existingCheckout?: boolean } = {}) {
+  const hub = createReplica("global", mac), from = createReplica("global", source);
+  const to = targetMachine === mac ? hub : createReplica("global", destination);
+  const worktree = createReplica("worktree", source), sourceRepo = createReplica("repo", source), targetRepo = createReplica("repo", targetMachine);
+  cleanup.push(hub.close, from.close, worktree.close, sourceRepo.close, targetRepo.close);
+  if (to !== hub) cleanup.push(to.close);
   const checkout = join(from.root, "checkout"), repository = join(to.root, "repo"), file = join(from.root, "exact.jsonl");
   mkdirSync(checkout);
   const git = (cwd: string, ...args: string[]) => runGit(cwd, ["git", ...args]);
   await git(checkout, "init", "-b", "main");
   writeFileSync(join(checkout, "fixture.txt"), "base\n");
-  await git(checkout, "add", "fixture.txt");
+  if (existingCheckout) {
+    mkdirSync(join(checkout, ".pi"));
+    writeFileSync(join(checkout, ".pi/settings.json"), "{}\n");
+  }
+  await git(checkout, "add", ".");
   await git(checkout, "commit", "-m", "base");
   await git(to.root, "clone", checkout, repository);
   writeFileSync(join(checkout, "fixture.txt"), "stopped work\n");
@@ -63,13 +74,14 @@ async function fixture() {
     replica.db.prepare("INSERT INTO roam_repo_maps(repo_key,path,worktree_command_json) VALUES (?,?,NULL)").run(repoKey, path);
     writeLocal(replica.db, "mapping-redirect", repo.storeKey, repo.db.raw.name);
   }
-  for (const replica of [hub, from, to]) replica.db.exec("UPDATE roam_meta SET capture_enabled=1");
+  for (const replica of new Set([hub, from, to])) replica.db.exec("UPDATE roam_meta SET capture_enabled=1");
   from.db.prepare("INSERT INTO roam_workspace_maps(repo_key,workspace_id,path) VALUES (?,?,?)").run(repoKey, workspaceId, checkout);
   writeLocal(from.db, "mapping-redirect", key, worktree.db.raw.name);
-  recordLocation(from.db, { sessionId: id, stores: placement.stores, file, cwd: checkout, home: stopped });
+  const initial = startRunning ? { ...running, epoch: 8 } : running;
+  recordLocation(from.db, { sessionId: id, stores: placement.stores, file, cwd: checkout, home: startRunning ? initial : stopped });
   worktree.db.prepare("INSERT INTO sessions(id,started_at) VALUES (?,1)").run(id);
   worktree.db.prepare("INSERT INTO roam_sessions(session_id,epoch,state) VALUES (?,8,'active')").run(id);
-  hub.db.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,updated_at,state) VALUES (?,?,7,99,'running')").run(id, source);
+  hub.db.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,updated_at,state) VALUES (?,?,?,?,'running')").run(id, source, initial.epoch, initial.updatedAt);
 
   const calls: { machine: string; input: RelocateAgentRequest }[] = [];
   const launchEffects: string[] = [];
@@ -88,9 +100,22 @@ async function fixture() {
       const machine = peer.machineId, agent = nodes.get(machine)!;
       const input = JSON.parse(options.stdin!.toString()) as RelocateAgentRequest;
       calls.push({ machine, input });
-      if (input.kind === "start") return Buffer.from(JSON.stringify({ ok: false,
-        refusal: { code: "home-conflict", message: "The fixture does not launch pi.", nextStep: "Inspect the saved home." } }));
       const home = await agent.homes.read(id);
+      if (input.kind === "start") {
+        expect(home).toEqual(input.home);
+        if (startRunning) {
+          launchEffects.push("fixture-terminal");
+          return Buffer.from(JSON.stringify({ ok: true, value: { version: 1, terminal: "fixture-terminal" } }));
+        }
+        return Buffer.from(JSON.stringify({ ok: false,
+          refusal: { code: "home-conflict", message: "The fixture does not launch pi.", nextStep: "Inspect the saved home." } }));
+      }
+      if (startRunning && input.kind === "confirm") {
+        expect(home).toEqual(input.home);
+        expect(launchEffects).toEqual(["fixture-terminal"]);
+        return Buffer.from(JSON.stringify({ ok: true, value: { version: 1, terminal: "fixture-terminal",
+          ...(input.exact && { exact: true }), ...(input.admitted && { admitted: true }) } }));
+      }
       if (failMovingRead && machine === source && input.kind === "home" && home?.state === "moving") {
         failMovingRead = false;
         throw new Error("lost moving publication acknowledgement");
@@ -111,7 +136,7 @@ async function fixture() {
   };
   const peer = (machineId: string, globalRoot: string): Peer => ({ machineId, globalRoot, alias: machineId, node: "node", pi: "pi", cli: "spider", core: "core" });
   const config: RoamConfig = { enabled: true, role: "hub", machineId: mac, hubMachineId: mac,
-    peers: [peer(source, from.root), peer(destination, to.root)], discoveryRoots: [], coreUnit: "fixture", syncMs: 120_000,
+    peers: [peer(source, from.root), ...(to === hub ? [] : [peer(destination, to.root)])], discoveryRoots: [], coreUnit: "fixture", syncMs: 120_000,
     limits: { ...DEFAULT_LIMITS, retryDelaysMs: [] }, intercom: disabledIntercom() };
   const clock = { now: () => now, later: () => () => {} };
   vi.stubEnv("PI_CODING_AGENT_DIR", join(to.root, "agent"));
@@ -132,20 +157,39 @@ async function fixture() {
     return runtime;
   };
   const src = make(from, { ...config, role: "box", machineId: source, peers: [] }, false);
-  const target = make(to, { ...config, role: "box", machineId: destination, peers: [] }, false);
   const runtime = make(hub, config, true);
+  const target = targetMachine === mac ? runtime : make(to, { ...config, role: "box", machineId: destination, peers: [] }, false);
+  let originalCheckout: string | undefined;
+  if (existingCheckout) {
+    const cwd = join(to.root, "original-checkout"), savedFile = join(to.root, "prior.jsonl");
+    originalCheckout = cwd;
+    await git(repository, "worktree", "add", "--detach", cwd);
+    writeFileSync(savedFile, JSON.stringify({ type: "session", version: 3, id, cwd, timestamp: stamp }) + "\n" + body);
+    const unmapped = createStorePort(target.options.config, to.db, { unmappedWorktree: key });
+    try { unmapped.openStore(key); } finally { unmapped.close(); }
+    await mapWorkspace(to.db, { repoKey, workspaceId, path: cwd });
+    const savedHome = { ...running, machineId: targetMachine, epoch: 5 };
+    const savedMove: RelocatePlan = { moveId: "v0-44444444-4444-4444-8444-444444444444" as RelocateId, startedAt: now,
+      source: savedHome, sourcePlacement: { ...placement, machineId: targetMachine, repository, cwd, file: savedFile },
+      destinationPlacement: placement, destinationPrerequisites: [] };
+    const moving = { ...savedHome, state: "moving" as const, epoch: 6, destination: source, moveId: savedMove.moveId };
+    const capture = await captureLocalSession(savedMove, { ...target.options, homes: { ...target.homes, read: async () => moving } },
+      async () => ({ kind: "free" }));
+    if (!capture.ok) throw new Error(capture.refusal.message);
+  }
   const cache = createSessionStopStore(hub.db);
   await seedLocalPlacement(placement, 8, src.options);
-  expect(await runtime.homes.compareAndSwap(running, stopped)).toEqual({ kind: "applied", home: stopped });
+  if (!startRunning) expect(await runtime.homes.compareAndSwap(running, stopped)).toEqual({ kind: "applied", home: stopped });
   await runtime.sync.sync(source);
-  const proof = await src.adapters.stop.enforceLocal(stopped);
-  expect(proof.evidence).toEqual({ kind: "confirmed", owner: null });
+  const proof: StopObservation = startRunning ? { sessionId: id, machineId: source, home: initial,
+    bootId: null, observedAt: null, evidence: { kind: "checking" } } : await src.adapters.stop.enforceLocal(stopped);
+  if (!startRunning) expect(proof.evidence).toEqual({ kind: "confirmed", owner: null });
   function saveStop(observations: readonly StopObservation[], displaced: readonly string[] = []) {
     cache.write({ action: displaced.length ? "force" : "stop", operationId: "fixture-stop",
       expected: { ...running, machineId: displaced[0] ?? running.machineId },
       committed: stopped, mode: "hard", displaced, observations, contactReason: null });
   }
-  saveStop([proof]);
+  if (!startRunning) saveStop([proof]);
   calls.length = 0;
   const moveJournal = createRelocateJournal(runtime.options.journal, mac);
   function membership(runtime: V0Runtime) {
@@ -153,8 +197,8 @@ async function fixture() {
     try { return stores.openStore(key).db.prepare("SELECT epoch,state FROM roam_sessions WHERE session_id=?").get(id); }
     finally { stores.close(); }
   }
-  return { runtime, src, target, cache, proof, stopped, calls, body, saveStop, membership, moveJournal,
-    async relocate(machine = destination) { return runtime.services.relocate({ ...request, destinationMachine: machine }); },
+  return { runtime, src, target, hub, config, checkout, originalCheckout, cache, proof, stopped, calls, body, saveStop, membership, moveJournal,
+    async relocate(machine = targetMachine) { return runtime.services.relocate({ ...request, destinationMachine: machine }); },
     failMovingPublication() { failMovingRead = true; },
     faultAtCommit(fault: "before" | "after") {
       const compare = runtime.homes.compareAndSwap;
@@ -183,6 +227,72 @@ async function fixture() {
     get recordAtPublication() { return cachedAtPublication; },
   };
 }
+
+it("returns a session to its existing Mac checkout without starting it when config changed", async () => {
+  const f = await fixture({ startRunning: true, targetMachine: mac });
+  const paths = [".pi/settings.json"];
+  const originalSettings = join(f.originalCheckout!, paths[0]);
+  expect(readFileSync(originalSettings, "utf8")).toBe("{}\n");
+  writeFileSync(join(f.checkout, paths[0]), '{"quietStartup":true}\n');
+  const hold = { reason: "workspace-config-changed", paths };
+  const reply = await f.relocate();
+  expect(reply, JSON.stringify(f.cache.current(id))).toMatchObject({ ok: true, value: { disposition: "relocated", home: { machineId: mac, state: "stopped", epoch: 10 },
+    stop: { status: "stopped", workspaceConfigHold: hold } } });
+  expect(readFileSync(originalSettings, "utf8")).toBe('{"quietStartup":true}\n');
+  expect(await f.runtime.sessionStatus(id)).toMatchObject({ status: "stopped", workspaceConfigHold: hold });
+  expect(f.membership(f.target)).toEqual({ epoch: 10, state: "frozen" });
+  expect(f.activationOrLaunchEffects).toEqual([]);
+});
+
+it.each([true, false])("automatically starts an ordinary workspace edit on another box (existing config=%s)", async existingCheckout => {
+  const f = await fixture({ startRunning: true, existingCheckout });
+  expect(await f.relocate()).toMatchObject({ ok: true, value: { disposition: "relocated", terminal: "fixture-terminal",
+    home: { machineId: destination, epoch: 10, state: "running" } } });
+  expect(f.membership(f.target)).toEqual({ epoch: 10, state: "active" });
+  expect(f.activationOrLaunchEffects).toEqual(["fixture-terminal", "start"]);
+});
+
+it("leaves a running move stopped when the destination gets new project config", async () => {
+  const f = await fixture({ startRunning: true });
+  const paths = [".pi/settings.json"];
+  mkdirSync(join(f.checkout, ".pi"));
+  writeFileSync(join(f.checkout, paths[0]), '{"quietStartup":true}\n');
+  const workspaceConfigHold = { reason: "workspace-config-changed", paths };
+  f.observeDestinationExit();
+  const server = await serveV0Control(f.hub.root, f.runtime.services);
+  try {
+    const client = requestV0Services(f.hub.root);
+    const out: string[] = [], err: string[] = [];
+    const io = { out: (line: string) => out.push(line), err: (line: string) => err.push(line), confirmation: async () => null };
+    expect(await runV0Control({ kind: "relocate", session: id, machine: destination }, f.config, [{ id, name: null }], client, io,
+      { json: true })).toBe(0);
+    const reply = JSON.parse(out.join(""));
+    expect(reply).toMatchObject({ ok: true, value: { disposition: "relocated", home: { machineId: destination, state: "stopped", epoch: 10 },
+      stop: { status: "stopped", workspaceConfigHold } } });
+    expect(reply.value).not.toHaveProperty("terminal");
+    expect(await f.runtime.homes.read(id)).toEqual(reply.value.home);
+    expect(await client.sessionStatus({ sessionId: id })).toMatchObject({ status: "stopped", workspaceConfigHold });
+    expect(f.membership(f.target)).toEqual({ epoch: 10, state: "frozen" });
+    expect(f.activationOrLaunchEffects).toEqual([]);
+    const saved = await f.moveJournal.load(reply.value.moveId);
+    expect(readFileSync(join(saved!.installed!.placement.cwd, paths[0]), "utf8")).toBe('{"quietStartup":true}\n');
+
+    out.length = 0;
+    expect(await runV0Control({ kind: "relocate", session: id, machine: destination }, f.config, [{ id, name: null }], client, io)).toBe(0);
+    expect(out.join("")).toMatch(/Stopped[\s\S]*\.pi\/settings\.json[\s\S]*spider roam start/);
+    expect(f.activationOrLaunchEffects).toEqual([]);
+
+    out.length = 0;
+    expect(await runSessionAction({ kind: "start", session: id }, f.config, f.hub.db, client, io, false)).toBe(0);
+    expect(out.join("")).toMatch(/Project config changed[\s\S]*\.pi\/settings\.json[\s\S]*Running/);
+    expect(err).toEqual([]);
+    const status = await client.sessionStatus({ sessionId: id });
+    expect(status).toMatchObject({ status: "running", homeEpoch: 11 });
+    expect(status).not.toHaveProperty("workspaceConfigHold");
+    expect(f.membership(f.target)).toEqual({ epoch: 11, state: "active" });
+    expect(f.activationOrLaunchEffects).toEqual(["fixture-terminal", "activate", "start"]);
+  } finally { await server.close(); }
+});
 
 it.each(["install", "lost commit reply", "undo", "rollback"] as const)("keeps stopped through install, undo, and rollback: %s", async action => {
   const f = await fixture();

@@ -6,7 +6,7 @@ import * as handoff from "@spider/herdr/jobs/handoff";
 import * as hcApi from "@spider/herdr/client/hc";
 import { claimIdLock, inspectIdLock, localBootId } from "@spider/herdr/sessions/id-lock";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { openDbReadOnly } from "@spider/db-core";
 import { createReplica } from "@spider/db-core/testutil";
@@ -48,13 +48,19 @@ function stopFixture() {
 const fixtures: {close():void}[]=[];
 afterEach(()=>{lockRead.after=undefined;vi.restoreAllMocks();for(const f of fixtures.splice(0).reverse())f.close();});
 const hub="11111111-1111-4111-8111-111111111111",box="22222222-2222-4222-8222-222222222222";
-function transferFixture(linked=false) {
+function transferFixture(linked=false, withProjectConfig=false) {
  const global=createReplica("global",hub),target=createReplica("global",box);fixtures.push(global,target);
  const base=join(global.root,"source"),repository=join(target.root,"repo");mkdirSync(base);mkdirSync(repository);
  const env={...process.env,GIT_CONFIG_NOSYSTEM:"1",GIT_CONFIG_GLOBAL:"/dev/null",GIT_AUTHOR_NAME:"Fixture",GIT_AUTHOR_EMAIL:"fixture@example.invalid",GIT_COMMITTER_NAME:"Fixture",GIT_COMMITTER_EMAIL:"fixture@example.invalid"};
  const run:RelocateAdapterOptions["git"]["run"]=async(cwd,argv,opts)=>execFileSync(argv[0],[...argv.slice(1)],{cwd,env:{...env,...opts?.env},input:opts?.stdin});
  const git=(cwd:string,...args:string[])=>execFileSync("git",args,{cwd,env}).toString().trim();
- git(base,"init","-b","main");writeFileSync(join(base,"file.txt"),"base\n");git(base,"add",".");git(base,"commit","-m","base");git(repository,"clone",base,".");
+ git(base,"init","-b","main");writeFileSync(join(base,"file.txt"),"base\n");
+ if (withProjectConfig) {
+  mkdirSync(join(base, ".pi"));
+  writeFileSync(join(base, ".pi/settings.json"), "{}\n");
+  writeFileSync(join(base, ".pi/APPEND_SYSTEM.md"), "Fixture notes.\n");
+ }
+ git(base,"add",".");git(base,"commit","-m","base");git(repository,"clone",base,".");
  let sourceRoot=base;
  if(linked){sourceRoot=join(global.root,"linked");git(base,"worktree","add","-b","feature",sourceRoot);}
  mkdirSync(join(sourceRoot,"sub"));writeFileSync(join(sourceRoot,"file.txt"),"staged\n");git(sourceRoot,"add","file.txt");writeFileSync(join(sourceRoot,"file.txt"),"unstaged\n");writeFileSync(join(sourceRoot,"untracked.txt"),"untracked\n");
@@ -92,6 +98,39 @@ async function receiveArtifactLocally(manifest:ArtifactManifest,source:RelocateA
  if(result.code!==0)throw new Error(JSON.stringify(result));
 }
 describe("v0 real transfer",()=>{
+ it.each([true, false])("reports only changed project config on a returning checkout (changed=%s)", async changed => {
+  const f = transferFixture(false, true);
+  f.git(f.plan.destinationPlacement.repository, "worktree", "add", "--detach", f.checkout);
+  const baseline = f.git(f.checkout, "write-tree");
+  writeFileSync(join(f.sourceRoot, "sub/source.txt"), "Fixture source.\n");
+  const localSkill = join(f.checkout, ".spider/skills/local/SKILL.md");
+  mkdirSync(join(f.checkout, ".spider/skills/local"), { recursive: true });
+  writeFileSync(localSkill, "Local fixture notes.\n");
+  if (changed) {
+   mkdirSync(join(f.sourceRoot, ".pi/extensions"));
+   writeFileSync(join(f.sourceRoot, ".pi/extensions/example.ts"), "// fixture only\n");
+   writeFileSync(join(f.sourceRoot, ".pi/settings.json"), '{"quietStartup":true}\n');
+   unlinkSync(join(f.sourceRoot, ".pi/APPEND_SYSTEM.md"));
+  }
+  const capture = await captureLocalSession(f.plan, f.options, async () => ({kind: "free"}));
+  if (!capture.ok) throw new Error(JSON.stringify(capture));
+  f.destination.workspaceImport.lastExportedSnapshot = async () => ({
+   ...capture.value.workspace, root: f.checkout, indexTree: baseline, workingTree: baseline,
+  });
+  for (const artifact of [capture.value.transcriptArtifact, capture.value.bundleArtifact]) {
+   await receiveArtifactLocally(artifact, f.options, f.destination);
+  }
+  const install = (hubCanHold = true) => installLocalSession(f.plan, capture.value, f.home, f.destination, undefined, async () => ({kind: "free"}), hubCanHold);
+  if (changed) {
+   expect(await install(false)).toMatchObject({ok: false, refusal: {code: "destination-not-provisioned"}});
+  }
+  const expected = changed ? [".pi/APPEND_SYSTEM.md", ".pi/extensions/example.ts", ".pi/settings.json"] : [];
+  const result = await install();
+  expect(result, result.ok ? undefined : JSON.stringify(result.refusal)).toMatchObject({ok: true, value: {workspaceConfigChanges: expected}});
+  expect(await install()).toEqual(result);
+  expect(readFileSync(localSkill, "utf8")).toBe("Local fixture notes.\n");
+  expect(readFileSync(join(f.checkout, "file.txt"), "utf8")).toBe("unstaged\n");
+ });
  it.each(["authorize", "install"] as const)("a box disabled before moving-home replication refuses %s", async kind => {
   const f = transferFixture(), captured = await captureLocalSession(f.plan, f.options, async () => ({ kind: "free" }));
   if (!captured.ok) throw new Error(JSON.stringify(captured));

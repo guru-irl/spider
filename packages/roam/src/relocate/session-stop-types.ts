@@ -1,6 +1,7 @@
 import { validUnicode } from "@spider/db-core/roam/hlc";
 import type { MachineId } from "@spider/db-core/roam/types";
 import type { RelocateHome, RunningHome, SessionId, StoppedHome } from "./types";
+import type { WorkspaceConfigHold } from "./project-config";
 
 export type StopMode = "graceful" | "hard";
 export type OwnerGeneration = { pid: number; startIdentity: string; bootId: string };
@@ -47,6 +48,7 @@ export type SessionStatus = {
   status: CoreStatus | null;
   reason: string | null;
   observedAt: number | null;
+  workspaceConfigHold?: WorkspaceConfigHold;
 };
 export type SessionOutcome = SessionStatus & { operationId: string; outcome: "complete" | "pending" | "refused" };
 
@@ -62,6 +64,7 @@ export type SessionTransition = {
     mode: StopMode;
     displaced: readonly MachineId[];
     observations: readonly StopObservation[];
+    workspaceConfigHold?: WorkspaceConfigHold;
   }
   | { action: "start"; committed: RunningHome; observedAt: number | null }
 );

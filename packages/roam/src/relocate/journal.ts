@@ -3,6 +3,7 @@ import type { MachineId, JsonObject } from "@spider/db-core/roam/types";
 import { storeScope } from "@spider/db-core/roam/codec";
 import { isMachineId } from "../machine-id";
 import type { Journal } from "../contracts";
+import { parseWorkspaceConfigChanges } from "./project-config";
 import type { InstalledSession, RelocateCheckpoint, RelocateId, RelocateHome, RelocateJournal, RelocatePlan, RelocateStep, SessionPlacement } from "./types";
 
 function hasPrivateDiagnostic(text: string): boolean {
@@ -93,7 +94,10 @@ export function parseCheckpoint(value: unknown): RelocateCheckpoint {
   const c = object(value), p = parsePlan(c.plan);
   if (!Array.isArray(c.completed) || c.completed.some((s, i) => s !== steps[i])) throw new Error("Invalid checkpoint order");
   if (c.captured !== null) { const captured = parseCaptured(c.captured); if (captured.workspace.moveId !== p.moveId || captured.session.sessionId !== p.source.sessionId) throw new Error("Mismatched capture"); }
-  if (c.installed !== null) { const installed = object(c.installed); parsePlacement(installed.placement); manifest(installed.session); }
+  if (c.installed !== null) {
+    const installed = object(c.installed); parsePlacement(installed.placement); manifest(installed.session);
+    if (installed.workspaceConfigChanges !== undefined) parseWorkspaceConfigChanges(installed.workspaceConfigChanges);
+  }
   nullableText(c.terminal);
   if (c.result !== null) { const r = object(c.result); const h = parseHome(r.home); parsePlacement(r.placement); nullableText(r.moveId); text(r.terminal); if (h.state !== "running" || h.sessionId !== p.source.sessionId || !["relocated", "already-home", "undone"].includes(r.disposition as string)) throw new Error("Invalid relocate result"); }
   return value as RelocateCheckpoint;

@@ -43,6 +43,12 @@ jobs:
           node scripts/check-lockfile-registry.mjs
           npm ls --package-lock-only @spider/herdr
 
+      - name: Check old-path test inventory
+        run: >-
+          node --input-type=module -e
+          "import { planRootShards } from './scripts/selection/run-root-shard.mjs';
+          planRootShards(process.cwd(), 1)"
+
       # npm ci runs prepare, which builds and checks the bundle.
       - name: Install
         run: npm ci

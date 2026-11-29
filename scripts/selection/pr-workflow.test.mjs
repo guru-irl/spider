@@ -46,7 +46,7 @@ function fixture(t, { phaseAware = true } = {}) {
   const legacy = commit();
   for (const file of ['select.mjs', 'run.mjs', 'manifest.mjs', 'fixture-bundles.mjs', 'github.mjs',
     'artifact-routing.mjs', 'bundle-keys.mjs', 'bundle-consumers.mjs', 'old-path.mjs', 'old-path-tests.json',
-    'run-exact.mjs', 'run-phases.mjs']) {
+    'run-exact.mjs', 'run-phases.mjs', 'run-root-shard.mjs']) {
     put(`scripts/selection/${file}`, readFileSync(new URL(`./${file}`, import.meta.url)));
   }
   if (phaseAware) put('scripts/test-shards.ts', partitioner);
@@ -164,6 +164,22 @@ test('the pinned bootstrap runner accepts the fallback fifth group when the base
   const tested = run('tests', 'Test selected group', { SELECTION_BOOTSTRAP_SHA: base }, 5);
   assert.equal(tested.status, 0, tested.stdout + tested.stderr);
   assert.match(tested.stdout, /Group 5\/5 is empty/);
+});
+
+test('PR compile rejects a deleted old-path test even when the policy did not change', t => {
+  const { put, commit, checkoutMerge, run, root } = fixture(t);
+  put(tests[1], 'export {};');
+  put('scripts/selection/old-path-tests.json', JSON.stringify({ files: [tests[0]] }));
+  const base = commit();
+  const check = () => run('compile', 'Check old-path test inventory');
+  const clean = check();
+  assert.equal(clean.status, 0, clean.stderr);
+  rmSync(join(root, tests[0]));
+  commit();
+  checkoutMerge(base);
+  const stale = check();
+  assert.equal(stale.status, 1, stale.stdout + stale.stderr);
+  assert.match(stale.stderr, /Remove deleted tests from old-path-tests\.json: packages\/example\/src\/a\.test\.ts/);
 });
 
 test('the required PR check accepts success and rejects any failed, cancelled or skipped job', t => {

@@ -2,7 +2,7 @@ import { isMessage, isSessionInfo, isSessionEndpoint } from "./broker/protocol.j
 import { getIntercomScopeId } from "./config.js";
 import { INTERCOM_HOST_EVENT, INTERCOM_RESOLVE_EVENT, type IntercomHostRequest, type IntercomResolveRequest } from "./host-api.js";
 import { FEDERATION_FEATURE, createIntercomDeliveryObserver, receiptReleasesPayload, sessionAddress, sameAddress, resolveSessionTarget as resolveRosterTarget, qualifiedName, type SessionAddress } from "./protocol.js";
-import { defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { defineTool, type ContextEvent, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "crypto";
 import { existsSync } from "node:fs";
 import { Type } from "typebox";
@@ -605,6 +605,11 @@ function firstTextContent(result: { content?: Array<{ type: string; text?: strin
   const raw = result.content?.find((item) => item.type === "text" && typeof item.text === "string")?.text ?? "";
   return intercomTerminalText(raw).replace(/\*\*/g, "");
 }
+function inboundPromptMessageId(message: ContextEvent["messages"][number]): string | undefined {
+  if (message.role !== "custom" || message.customType !== "intercom_message") return undefined;
+  const id = (message.details as Partial<InboundMessageEntry> | undefined)?.message?.id;
+  return typeof id === "string" ? id : undefined;
+}
 function promptSingleLine(text: string): string {
   return text.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, char => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
 }
@@ -676,6 +681,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
   let hostContext: IntercomHostRequest | undefined;
   let initialHomeRefresh: Promise<void> | undefined;
   let agentRunning = false;
+  let initiatingIntercomId: string | undefined;
   const activeTools = new Map<string, string>();
   const replyTracker = new ReplyTracker();
 
@@ -1348,11 +1354,8 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
     }
     const injectedMessage = { ...entry.message, injectedAt: Date.now() };
     if (!deliveryObserver?.snapshot(injectedMessage.id)) deliveryObserver?.register(injectedMessage.id);
-    const replyCommand = delivery === "steer" && entry.replyCommand && entry.message.expectsReply
-      ? `intercom({ action: "reply", replyTo: ${JSON.stringify(entry.message.id)}, message: "..." })`
-      : entry.replyCommand;
-    const deliveredEntry = { ...entry, message: injectedMessage, replyCommand, intercom: { sessionId: currentSessionId, activationEpoch } };
-    replyTracker.queueTurnContext({ from: entry.from, message: injectedMessage, receivedAt: Date.now() });
+    const { replyCommand } = entry;
+    const deliveredEntry = { ...entry, message: injectedMessage, intercom: { sessionId: currentSessionId, activationEpoch } };
     const machine = entry.from.remote ? entry.from.machineAlias : "local";
     const sender = entry.from.name || entry.from.id.slice(0, 8);
     const senderLabel = /^[\w.-]+$/.test(sender) ? sender : JSON.stringify(sender);
@@ -1442,7 +1445,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
       : "";
     const bodyText = `${receivedMessage.content.text}${attachmentText}`;
     const replyCommand = config.replyHint && receivedMessage.expectsReply
-      ? `intercom({ action: "reply", message: "..." })`
+      ? `intercom({ action: "reply", replyTo: ${JSON.stringify(receivedMessage.id)}, message: "..." })`
       : undefined;
     replyTracker.recordIncomingMessage(from, receivedMessage, receiverReceivedAt);
     emitMessageReceipt(receivedMessage.id, "acknowledged", "accepted by receiver");
@@ -1875,6 +1878,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
     v0AskInFlight?.abort.abort();
     v0AskInFlight = null;
     replyTracker.reset();
+    initiatingIntercomId = undefined;
     if (previousClient) {
       client = null;
       void previousClient.disconnect().catch(() => undefined);
@@ -2170,6 +2174,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
     v0AskInFlight?.abort.abort();
     v0AskInFlight = null;
     replyTracker.reset();
+    initiatingIntercomId = undefined;
     agentRunning = false;
     activeTools.clear();
     if (client) {
@@ -2184,7 +2189,25 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
     if (!refreshRuntimeContext(ctx)) {
       return;
     }
-    replyTracker.endTurn();
+    replyTracker.clearPrompt();
+  });
+  pi.on("before_agent_start", (event, ctx) => {
+    if (!getLiveContext(ctx)) return;
+    initiatingIntercomId = event.messageType === "custom" ? inboundPromptMessageId(event.message) : undefined;
+  });
+  pi.on("context", (event, ctx) => {
+    if (!getLiveContext(ctx)) return;
+    const ids = new Set<string>();
+    // Exclude completed exchanges. Keep the initiating message through tool
+    // turns, but do not use it after a user steer or if it left the prompt.
+    for (let index = event.messages.length - 1; index >= 0; index--) {
+      const message = event.messages[index]!;
+      if (message.role === "assistant" && message.stopReason !== "toolUse") break;
+      if (initiatingIntercomId !== undefined && message.role === "user") break;
+      const id = inboundPromptMessageId(message);
+      if (id !== undefined) ids.add(id);
+    }
+    replyTracker.observePrompt(ids, initiatingIntercomId);
   });
   pi.on("agent_start", (_event, ctx) => {
     if (!refreshRuntimeContext(ctx)) {
@@ -2212,6 +2235,8 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
     if (!refreshRuntimeContext(ctx)) {
       return;
     }
+    initiatingIntercomId = undefined;
+    replyTracker.clearPrompt();
     retryReadyIncoming();
     agentRunning = false;
     activeTools.clear();
@@ -2224,14 +2249,14 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
         return;
       }
       startSessionRuntime(ctx);
-      replyTracker.beginTurn();
+      replyTracker.clearPrompt();
       return;
     }
     if (!refreshRuntimeContext(ctx)) {
       return;
     }
     syncPresenceIdentity(sessionId);
-    replyTracker.beginTurn();
+    replyTracker.clearPrompt();
   });
   pi.on("input", (_event, ctx) => { refreshRuntimeContext(ctx); });
   pi.on("session_tree", (_event, ctx) => { refreshRuntimeContext(ctx); });
@@ -2571,7 +2596,7 @@ Usage:
   intercom({ action: "send", cwd: "/path", openProjectPaneIfMissing: true, message: "..." }) → Open a visible Herdr project pane when needed, then send
   intercom({ action: "ask", to: "name-or-id", message: "..." })   → Ask and wait for reply
   intercom({ action: "cancel", messageId: "..." })                 → Request cancellation of a sent message
-  intercom({ action: "reply", message: "..." })                      → Reply to the active/single pending ask
+  intercom({ action: "reply", message: "..." })                      → Reply when the prompt identifies one message unambiguously
   intercom({ action: "pending" })                                      → List unresolved inbound asks
   intercom({ action: "status" })                  → Show connection status`,
     promptSnippet: advertiseV0

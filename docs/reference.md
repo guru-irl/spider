@@ -38,7 +38,13 @@ Spider bundles the superpowers workflow skills and 33 skills adapted from [pstac
 
 Spider distributes tarballs through [GitHub releases](https://github.com/guru-irl/spider/releases). You do not need an npm account. Quit pi before installing or changing its native dependencies.
 
-If the release is available on npm, install it with `pi install npm:@guru-irl/spider`. For releases that carry a shrinkwrap, this command does not need a CUDA environment variable.
+If the release is available on npm, install it with `pi install npm:@guru-irl/spider`. The registry install uses the tested dependency tree without a CUDA skip variable only if npm advertises the shrinkwrap for that version. To check a specific version, replace `0.2.0` below. Use the GitHub tarball instructions if the check does not return `true`.
+
+```bash
+VERSION=0.2.0
+curl -fsS -H 'Accept: application/vnd.npm.install-v1+json' 'https://registry.npmjs.org/@guru-irl%2fspider' |
+  jq -e --arg version "$VERSION" '.versions[$version]._hasShrinkwrap == true'
+```
 
 For the GitHub tarball commands below, Linux x64 users still need to prefix `pi install` and `pi update` with `ONNXRUNTIME_NODE_INSTALL_CUDA=skip`. npm does not use a dependency's shrinkwrap when you give it a tarball URL. Spider uses CPU inference.
 

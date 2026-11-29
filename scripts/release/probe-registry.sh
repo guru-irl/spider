@@ -3,14 +3,17 @@ set -euo pipefail
 
 checkout=$1
 tarball=$2
-scratch=$3
+scratch=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/spider-registry-smoke.XXXXXX")
+mkdir -p "$scratch/home" "$scratch/tmp" "$scratch/project"
+export HOME="$scratch/home" TMPDIR="$scratch/tmp" PI_CODING_AGENT_DIR="$scratch/home/.pi/agent"
+unset PI_SUBAGENT_CHILD ONNXRUNTIME_NODE_INSTALL ONNXRUNTIME_NODE_INSTALL_CUDA
 registry=http://127.0.0.1:4873
 package_url=$registry/@guru-irl%2fspider
 version=$(tar -xOzf "$tarball" package/package.json | jq -er 'select(.publishConfig.registry == null) | .version')
 tar -xOzf "$tarball" package/npm-shrinkwrap.json > /dev/null
 
 cd "$scratch"
-verdaccio=$(npm exec --yes --registry=https://registry.npmjs.org --package=verdaccio@6.2.0 -- sh -c 'command -v verdaccio')
+verdaccio=$(npm exec --yes --ignore-scripts --registry=https://registry.npmjs.org --package=verdaccio@6.2.0 -- sh -c 'command -v verdaccio')
 cat > registry.yml <<'YAML'
 storage: ./registry-storage
 auth:

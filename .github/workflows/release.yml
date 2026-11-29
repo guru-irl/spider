@@ -11,10 +11,6 @@ on:
         description: Version to build without creating a tag or release (e.g. v0.2.0)
         type: string
         required: true
-      dry_run:
-        description: Run a release preview (direct dispatch never publishes)
-        type: boolean
-        default: true
   workflow_call:
     inputs:
       tag:
@@ -105,14 +101,7 @@ jobs:
           PI_SUBAGENT_CHILD=1 node "$CHECKOUT/scripts/release/smoke.mjs"
 
       - name: Smoke-test Pi's registry install
-        if: inputs.preview_tag != ''
-        run: |
-          TARBALL="$PWD/.spider/scratch/packaging/guru-irl-spider.tgz"
-          SMOKE=$(mktemp -d "$RUNNER_TEMP/spider-registry-smoke.XXXXXX")
-          mkdir -p "$SMOKE/home" "$SMOKE/tmp" "$SMOKE/project"
-          export HOME="$SMOKE/home" TMPDIR="$SMOKE/tmp" PI_CODING_AGENT_DIR="$SMOKE/home/.pi/agent"
-          unset PI_SUBAGENT_CHILD ONNXRUNTIME_NODE_INSTALL ONNXRUNTIME_NODE_INSTALL_CUDA
-          bash scripts/release/probe-registry.sh "$PWD" "$TARBALL" "$SMOKE"
+        run: bash scripts/release/probe-registry.sh "$PWD" "$PWD/.spider/scratch/packaging/guru-irl-spider.tgz"
 
       - name: Render release notes
         env:
@@ -135,7 +124,7 @@ jobs:
   publish:
     name: publish release
     needs: release
-    if: ${{ !inputs.dry_run && (inputs.tag != '' || github.event_name == 'push') }}
+    if: ${{ !inputs.preview_tag && !inputs.dry_run && (inputs.tag != '' || github.event_name == 'push') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

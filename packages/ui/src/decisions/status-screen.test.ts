@@ -83,6 +83,25 @@ it("shows peer reports newest first with a current-session mark and only one Wai
   expect(emptyLocal).not.toContain("Release timing");
 });
 
+it("shows only populated sections in the current and peer reports", () => {
+  const empty = { ...report, report: { headline: report.report.headline, done: [], now: [], next: [], risks: [] } };
+  const app = fixture();
+  app.change([peer, empty], []);
+  const rows = app.rows(120).map(row => row.trim());
+  expect(rows).toContain(peer.report.headline);
+  expect(rows).toContain(report.report.headline);
+  const headings = new Set(["Done", "Now", "Next", "Waiting on you", "Risks"]);
+  expect(rows.filter(row => headings.has(row))).toEqual(["Now", "Next"]);
+});
+
+it("does not show an empty waiting section before the first report", () => {
+  const app = fixture();
+  app.change([], []);
+  const rows = app.rows(120).map(row => row.trim());
+  expect(rows).toContain("No status report yet.");
+  expect(rows).not.toContain("Waiting on you");
+});
+
 it("opens the selected waiting decision by key and only clicks the painted label", () => {
   const keyboard = fixture();
   keyboard.rows();

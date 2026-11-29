@@ -143,11 +143,13 @@ export class StatusScreen implements Component {
       return lines;
     };
     const section = (title: string, bullets: readonly string[], previous: readonly string[] = [], bullet = "• "): void => {
+      if (bullets.length === 0) return;
       rows.push("", theme.fg("muted", title));
       const seen = new Set(previous);
       for (const text of bullets) write(marked(theme.fg("text", text), !seen.has(text)), theme.fg("dim", `  ${bullet}`));
     };
     const renderWaiting = () => {
+      if (this.waiting.length === 0) return;
       rows.push("", theme.fg("muted", "Waiting on you"));
       for (const row of this.waiting) {
         const wasSeen = previousView?.waiting.some(old => old.id === row.id && old.title === row.title);

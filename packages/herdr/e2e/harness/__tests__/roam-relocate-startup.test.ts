@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import { runRoamSetupCommands, type FixtureCommand, type RoamSetupInputs } from '../../fixtures/roam-setup.js';
+import { main } from '../../../../roam/src/cli.js';
+import { enterHostingEnvironment } from '../../fixtures/roam-hosting.js';
+import { invokeFixtureEnable, runRoamSetupCommands, type FixtureCommand, type RoamSetupInputs } from '../../fixtures/roam-setup.js';
 
 const hubId = '00000000-0000-4000-8000-000000000001';
 const boxId = '00000000-0000-4000-8000-000000000002';
@@ -13,6 +17,37 @@ const input: RoamSetupInputs = { hub, hubCore: '/fixture/hc', alias: 'build-box'
     prefix: '/fixture/box/runtime', agent: '/fixture/box/agent', env: { HC_SESSION: 'box' } } };
 
 describe('relocation fixture setup', () => {
+  it('enables a fresh hub using the build identity in the packed extension', async () => {
+    const dir = await mkdtemp(resolve('.spider/scratch/setup-'));
+    try {
+      const release = join(dir, 'package'), root = join(dir, 'spider'), agent = join(dir, 'agent');
+      const dist = join(release, 'dist'), cli = join(dist, 'roam', 'cli.mjs');
+      await mkdir(join(dist, 'roam'), { recursive: true });
+      await mkdir(agent, { mode: 0o700 });
+      await writeFile(join(release, 'package.json'), '{"name":"@guru-irl/spider"}');
+      await writeFile(cli, '');
+      await writeFile(join(dist, 'roam', 'cli-main.mjs'), '');
+      await writeFile(join(dist, 'extension.js'), '// SPIDER_BUILD_ID=01234567@2026-01-01T00:00:00.000Z v0.1.0\n');
+      const node = process.execPath;
+      const env = { HOME: dir, TMPDIR: dir, PATH: process.env.PATH ?? '', SPIDER_GLOBAL_ROOT: root, PI_CODING_AGENT_DIR: agent,
+        SPIDER_ROAM_PI: node, HC_SESSION: 'setup-hub', HC_SOCKET: join(dir, 'hc.sock'), SPIDER_TEST_FIXTURE_CHECKOUT: resolve('.') };
+      const restore = enterHostingEnvironment(env);
+      try {
+        let output = '';
+        const code = await main(['roam', 'setup', '--hc', node, '--json'], { out: line => { output += line; }, err: line => { output += line; } });
+        expect(code, output).toBe(0);
+      } finally { restore(); }
+      const calls: string[] = [];
+      const result = await invokeFixtureEnable(main, { side: 'local', node, cli, env }, ['roam', 'enable', '--json'], {
+        launchd: { plistDir: join(dir, 'LaunchAgents'), serviceHome: dir, async launchctl([action]) { calls.push(action); } },
+      });
+      expect(result.code, result.diagnostic).toBe(0);
+      expect(JSON.parse(result.out)).toMatchObject({ reason: 'roaming-enabled' });
+      expect(JSON.parse(await readFile(join(root, 'roam/config.json'), 'utf8'))).toMatchObject({ enabled: true });
+      expect(calls).toEqual(['bootout', 'bootstrap']);
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+
   it('uses the public commands, and both clones are mapped before Pi can start', async () => {
     const calls: unknown[] = [];
     const box: FixtureCommand = { side: 'dest', node: input.box.node, cli: installed, env: input.box.env };

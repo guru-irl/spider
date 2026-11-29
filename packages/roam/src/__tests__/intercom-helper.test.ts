@@ -6,7 +6,7 @@ import { once } from "node:events";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
-import { buildRoamEntries } from "../../../../scripts/build-roam.mjs";
+import { buildRoamFixture as buildRoamEntries } from "../../../../scripts/test-bundle-fixtures.mjs";
 import { createMessageReader, writeMessage } from "../../../intercom/src/broker/framing";
 
 const A = "00000000-0000-4000-8000-000000000001", B = "00000000-0000-4000-8000-000000000002";

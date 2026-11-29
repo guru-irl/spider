@@ -4,7 +4,7 @@ import { open, type FileHandle } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
-import { buildRoamEntries } from "../../../../scripts/build-roam.mjs";
+import { buildRoamFixture as buildRoamEntries } from "../../../../scripts/test-bundle-fixtures.mjs";
 import { paths } from "@spider/db-core";
 import { decodeRelayPoll, encodeRelayPollReply, type RelayPoll, type RelaySubmit, type RelayResult } from "@spider/intercom/relay-protocol";
 import type { Clock, Peer, RoamConfig } from "../contracts";

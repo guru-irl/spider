@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
 import { migrate, openDb } from "@spider/db-core";
-import { buildRoamEntries } from "../../../../scripts/build-roam.mjs";
+import { buildRoamFixture as buildRoamEntries } from "../../../../scripts/test-bundle-fixtures.mjs";
 import { stageArtifact, transferArtifact } from "../artifacts";
 import { DEFAULT_LIMITS, type Peer, type Transport } from "../contracts";
 import { openJournal } from "../journal";

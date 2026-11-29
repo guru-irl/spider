@@ -8,7 +8,7 @@ import { decodeRelayPollReply, RELAY_PROTOCOL_VERSION, type RelaySubmit } from "
 import type { V0RelayAgentRequest } from "@spider/intercom/roam-v0";
 import { startTestBroker, stopTestBroker, testBrokerEnv, testTmpDir } from "@spider/intercom/test-support";
 import type { Message, SessionInfo } from "@spider/intercom/types";
-import { buildIntercom } from "../../../../scripts/build-intercom.mjs";
+import { buildIntercomFixture as buildIntercom } from "../../../../scripts/test-bundle-fixtures.mjs";
 import { main } from "../cli";
 import type { Peer, Transport } from "../contracts";
 import * as intercom from "../relocate/intercom";

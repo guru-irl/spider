@@ -169,6 +169,16 @@ describe("usage footer layout", () => {
     expect(renderUsageFooter({ ...pane, totals: totals.snapshot() }, 120)[0]).toContain("≥2.0 AIC");
   });
 
+  it("omits an unknown AIC amount for total-only token usage", () => {
+    const totals = new FooterAccumulator();
+    totals.append([{ type: "message", timestamp: "2026-11-28T00:00:00Z", message: {
+      role: "assistant", provider: "github-copilot", model: "gpt-6.2-sol",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 10000 },
+    } }]);
+    const pane = input({ inPane: true, totals: totals.snapshot(), subagent: { contextTokens: 10000, creditsKnown: false } });
+    expect(renderUsageFooter(pane, 120)[0]).not.toContain("AIC");
+  });
+
   it("retains nonzero fractional AIC rather than presenting estimated zero", () => {
     const variant = input();
     variant.totals.aic = 0.0323;

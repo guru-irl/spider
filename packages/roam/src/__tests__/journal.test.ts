@@ -108,7 +108,22 @@ it("cancelling a superseded operation releases pending evidence but never replac
 }, 5000);
 it("journal pruning is bounded and respects retained sync references", () => {
   const { file } = fixture(), journal = openJournal(file);
-  for (let i = 0; i < 260; i++) { const id = `read-${i}`; journal.begin({ ...operation, id, kind: "cursor", args: {} }); journal.record(id, "done", { value: { lastSeq: 0 } }); }
+  journal.begin({ ...operation, id: "read-0", kind: "cursor", args: {} });
+  journal.record("read-0", "done", { value: { lastSeq: 0 } });
+  // Copy a real completed operation in one transaction; this test targets pruning,
+  // not the cost of hundreds of individually durable journal writes.
+  const db = openDb(file);
+  try {
+    const copyOperation = db.prepare(`INSERT INTO roam_operations
+      (operation_id, machine_id, expected_epoch, kind, digest, result_json, references_json, released, completed_at)
+      SELECT ?, machine_id, expected_epoch, kind, digest, result_json, references_json, released, completed_at
+      FROM roam_operations WHERE operation_id = 'read-0'`);
+    const copyAction = db.prepare(`INSERT INTO roam_operation_actions (operation_id, action, result_json)
+      SELECT ?, action, result_json FROM roam_operation_actions WHERE operation_id = 'read-0'`);
+    db.raw.transaction(() => {
+      for (let i = 1; i < 260; i++) { copyOperation.run(`read-${i}`); copyAction.run(`read-${i}`); }
+    }).immediate();
+  } finally { db.close(); }
   const old = Date.now() + 2000;
   expect(journal.prune(old, 1000, id => id === "read-0")).toHaveLength(255);
   expect(journal.prune(old, 1000, id => id === "read-0")).toHaveLength(4);

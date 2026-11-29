@@ -60,7 +60,8 @@ async function createDirectory(path: string): Promise<void> {
   if (!directory(path, true)) throw refusal();
   await syncStateDirectory(parent);
 }
-function privateFile(file: string, read?: { maximum: number; consume(bytes: Buffer): void }): boolean {
+type FileMode = "private" | "existing";
+function checkedFile(file: string, mode: FileMode, read?: { maximum: number; consume(bytes: Buffer): void }): boolean {
   const parent = dirname(file);
   try { if (realpathSync(parent) !== parent) throw refusal(); }
   catch (error) { if (missing(error)) return false; throw error; }
@@ -69,7 +70,8 @@ function privateFile(file: string, read?: { maximum: number; consume(bytes: Buff
   catch (error) { if (missing(error)) return false; throw error; }
   try {
     const stat = fstatSync(fd);
-    if (!stat.isFile() || !owned(stat) || stat.nlink !== 1 || (stat.mode & 0o7777) !== 0o600 || realpathSync(file) !== file) throw refusal();
+    const safeMode = mode === "private" ? (stat.mode & 0o7777) === 0o600 : (stat.mode & 0o022) === 0;
+    if (!stat.isFile() || !owned(stat) || stat.nlink !== 1 || !safeMode || realpathSync(file) !== file) throw refusal();
     if (read) {
       if (stat.size > read.maximum) throw refusal();
       const bytes = Buffer.alloc(stat.size + 1);
@@ -87,14 +89,14 @@ function privateFile(file: string, read?: { maximum: number; consume(bytes: Buff
     return true;
   } finally { closeSync(fd); }
 }
-function text(file: string, maximum: number): string | undefined {
+function text(file: string, maximum: number, mode: FileMode = "private"): string | undefined {
   assertTestConfigPath(file);
   let value: string | undefined;
-  privateFile(file, { maximum, consume(bytes) { value = new TextDecoder("utf-8", { fatal: true }).decode(bytes); } });
+  checkedFile(file, mode, { maximum, consume(bytes) { value = new TextDecoder("utf-8", { fatal: true }).decode(bytes); } });
   return value;
 }
-function json(file: string, maximum = MAX_JSON): unknown {
-  const value = text(file, maximum);
+function json(file: string, maximum = MAX_JSON, mode: FileMode = "private"): unknown {
+  const value = text(file, maximum, mode);
   return value === undefined ? undefined : JSON.parse(value) as unknown;
 }
 function publish(file: string, value: unknown): Promise<void> {
@@ -122,9 +124,9 @@ function dbLayout(db: Db, identity: MachineId | null): "fresh" | "prepared" {
   return "prepared";
 }
 function inspectDatabase(file: string, identity: MachineId | null): "absent" | "fresh" | "prepared" {
-  const exists = privateFile(file);
-  const wal = privateFile(`${file}-wal`), shm = privateFile(`${file}-shm`);
-  if (privateFile(`${file}-journal`) || (!exists && (wal || shm))) throw refusal();
+  const exists = checkedFile(file, "existing");
+  const wal = checkedFile(`${file}-wal`, "existing"), shm = checkedFile(`${file}-shm`, "existing");
+  if (checkedFile(`${file}-journal`, "existing") || (!exists && (wal || shm))) throw refusal();
   if (!exists) return "absent";
   const db = openDiagnosticSnapshot(file);
   if (!db) throw refusal();
@@ -145,7 +147,7 @@ async function initDatabase(file: string, root: string, machineId: MachineId, ab
   } finally { db.close(); }
 }
 function herdrState(root: string, desired: HerdrSelection, box: boolean) {
-  const global = json(join(root, "config.json"));
+  const global = json(join(root, "config.json"), MAX_JSON, "existing");
   if (global !== undefined && !record(global)) throw refusal();
   const configured = global?.["herdr.config"];
   if (configured !== undefined && (typeof configured !== "string" || !configured || /[\u0000-\u001f\u007f]/.test(configured))) throw refusal();

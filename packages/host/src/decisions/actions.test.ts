@@ -153,16 +153,16 @@ describe("registered decision actions", () => {
     const body = (result: Result, args: Record<string, unknown>, expanded = false) =>
       plain(renderSpiderResult(result, { expanded }, theme, { args, iconStyle: "text" }).render(90));
     const posted = await h.run(args);
-    expect(body(posted, args)).toBe("   D1 posted · Cache strategy · waiting");
+    expect(body(posted, args)).toBe("    D1 posted · Cache strategy · waiting");
     expect(body(posted, args, true)).toBe([
-      "   D1 posted · Cache strategy · waiting", "   · Write-through (recommended): Update the cache on each write.",
-      "   · No cache: Read the current value on every request.",
+      "    D1 posted · Cache strategy · waiting", "    · Write-through (recommended): Update the cache on each write.",
+      "    · No cache: Read the current value on every request.",
     ].join("\n"));
     const revised = { ...update, title: "Revised strategy" };
-    expect(body(await h.run(revised), revised, true)).toContain("D1 updated · Revised strategy · waiting\n   · Write-through (recommended)");
+    expect(body(await h.run(revised), revised, true)).toContain("D1 updated · Revised strategy · waiting\n    · Write-through (recommended)");
     await h.run({ ...post, title: "Separate decision" });
-    expect(body(await h.run({ ...withdraw, id: "D2" }), withdraw, true)).toBe("   D2 withdrawn");
-    expect(body(await h.run(list), list, true)).toBe("   D1 open · Revised strategy · waiting\n   D2 withdrawn · Separate decision");
+    expect(body(await h.run({ ...withdraw, id: "D2" }), withdraw, true)).toBe("    D2 withdrawn");
+    expect(body(await h.run(list), list, true)).toBe("    D1 open · Revised strategy · waiting\n    D2 withdrawn · Separate decision");
   });
 
   it("refuses child and no-answer UI without writing", async () => {

@@ -80,7 +80,7 @@ export interface HcLiveTerminalLookup {
   /** Resolve a live name on an exact core to an immutable core/terminal address. */
   findLiveTerminalByName(coreId: CoreId, name: string): Promise<TerminalSummary | null>;
 }
-export function createHcClient(options: HcClientOptions, available?: (key: string) => void): HcClient & Disposable & HcAvailabilitySource & HcLiveTerminalLookup {
+export function createHcClient(options: HcClientOptions, available?: (key: string) => void): HcClient & Disposable & HcAvailabilitySource & Partial<HcLiveTerminalLookup> {
   guardTestSocket(options);
   const env = Object.freeze({ ...options.env, HC_SOCKET: selectedSocket(options.env) });
   let selectedCore: CoreId | undefined = options.isolationProof?.coreIds[options.isolationProof.sockets.indexOf(selectedSocket(env))];

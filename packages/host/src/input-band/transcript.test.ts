@@ -359,7 +359,7 @@ it("restores assistant rows as streaming content becomes visible", () => {
   expect(initial[end + 1]).toBe("▄".repeat(24));
   middle.updateContent(response([{ type: "text", text: "Now visible" }, toolCall]));
   const updated = plain(root.render(24));
-  expect(updated.slice(end + 1, end + 4)).toEqual(["", "Now visible", ""]);
+  expect(updated.slice(end + 1, end + 4)).toEqual(["Now visible", "▄".repeat(24), " second"]);
 });
 
 it.each([
@@ -367,13 +367,13 @@ it.each([
   ["visible thinking", response([{ type: "thinking", thinking: "Visible reasoning" }, toolCall]), false, "Visible reasoning"],
   ["thinking label", response([{ type: "thinking", thinking: "Reasoning" }, toolCall]), true, "Thinking..."],
   ["error", response([], "error"), false, "Error:"],
-] as const)("keeps spacing around assistant %s", (_name, message, hidden, text) => {
+] as const)("uses card half edges around assistant %s", (_name, message, hidden, text) => {
   stop = activate();
   const middle = assistant(message, hidden, text === "Thinking..." ? text : "");
   const first = card("first"), second = card("second");
   const root = chat(first, middle, second);
   const rows = plain(root.render(32));
-  expect(rows).toEqual([...plain(first.render(32)), ...plain(middle.render(32)), ...plain(second.render(32))]);
+  expect(rows).toEqual([...plain(first.render(32)), ...plain(middle.render(32)).slice(1), ...plain(second.render(32)).slice(1)]);
   expect(rows.join("\n")).toContain(text);
 });
 
@@ -392,7 +392,7 @@ it("does not remove blank assistant rows when the next tool is unboxed", () => {
   const middle = withBlankRows(response([toolCall]));
   const raw = new ToolExecutionComponent("raw", "raw", {}, {}, { renderShell: "self", renderCall: () => new Text("raw", 0, 0) }, tui, "/project");
   const first = card("first");
-  expect(plain(chat(first, middle, raw).render(24))).toEqual([...plain(first.render(24)), ...plain(middle.render(24)), ...plain(raw.render(24))]);
+  expect(plain(chat(first, middle, raw).render(24))).toEqual([...plain(first.render(24)), ...plain(middle.render(24)), ...plain(raw.render(24)).slice(1)]);
 });
 
 it.each([
@@ -463,14 +463,14 @@ it("keeps spacing around non-tool and hidden tool components", () => {
   expect(rows.slice(last - 2, last)).toEqual(["", "▄".repeat(24)]);
 });
 
-it("retains one separator after non-tool text when an intervening tool is hidden", () => {
+it("uses the half edge after non-tool text when an intervening tool is hidden", () => {
   stop = activate();
   const hidden = card("hidden");
   Object.assign(hidden, { hideComponent: true });
   const root = chat(card("first"), new Text("Assistant reply", 0, 0), hidden, card("second"));
   const rows = plain(root.render(24));
   const reply = rows.indexOf("Assistant reply");
-  expect(rows.slice(reply, reply + 4)).toEqual(["Assistant reply", "", "▄".repeat(24), " second"]);
+  expect(rows.slice(reply, reply + 4)).toEqual(["Assistant reply", "▄".repeat(24), " second", "▀".repeat(24)]);
 });
 
 it.each(["first", "second"])("joins the native self-shell edit as the %s card", position => {
@@ -491,11 +491,11 @@ it("leaves a tool with an unknown leading component unchanged", () => {
   expect(rows.slice(3, 6)).toEqual(["▀".repeat(24), "", "▄".repeat(24)]);
 });
 
-it("retains stock spacing if a self-shell lacks half edges", () => {
+it("uses adjacent card edges around a self-shell without half edges", () => {
   stop = activate();
   const raw = new ToolExecutionComponent("raw", "raw", {}, {}, { renderShell: "self", renderCall: () => new Text("raw", 0, 0) }, tui, "/project");
   const rows = plain(chat(card("first"), raw, card("last")).render(24));
-  expect(rows).toEqual(["", "▄".repeat(24), " first", "▀".repeat(24), "", "raw", "", "▄".repeat(24), " last", "▀".repeat(24)]);
+  expect(rows).toEqual(["", "▄".repeat(24), " first", "▀".repeat(24), "raw", "▄".repeat(24), " last", "▀".repeat(24)]);
 });
 
 it("restores stock spacing when the transcript patch is disabled", () => {

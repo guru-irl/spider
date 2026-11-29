@@ -119,6 +119,9 @@ export function installTranscriptBands(host: InputBandHost, options: Options): (
       Spacer: host.Spacer,
       isCard,
       isUser: User ? child => child instanceof User : undefined,
+      isGapCard: child => !!(host.CustomMessageComponent && child instanceof host.CustomMessageComponent)
+        || !!(host.BranchSummaryMessageComponent && child instanceof host.BranchSummaryMessageComponent)
+        || !!(host.SkillInvocationMessageComponent && child instanceof host.SkillInvocationMessageComponent),
       // Only reset sequences are stripped: colors, underlines and images draw.
       isBlank: Assistant ? (child, part) => child instanceof Assistant &&
         part.every(row => /^[ \t]*$/u.test(row.replace(/\x1b\[(?:(?:0|22|23|24|27|29|39|49)(?:;|(?=m)))*m/gu, ""))) : undefined,

@@ -193,7 +193,7 @@ it.each([
   "legacy-upgrade-unverified-mapped-repository-unavailable",
 ] as const)("preserves the specific pair inventory refusal %s", async status => {
   const test = fixture(); test.state.pairReply = Buffer.from(JSON.stringify({ version: 1, kind: "legacy-pair", value: status }));
-  const value = await test.transport.bootstrapProbe(bootstrapPeer, "inventory", { legacyHome: "/home/fixture" });
+  const value = await test.transport.bootstrapProbe(bootstrapPeer, "inventory", { legacyHome: "/home/fixture", timeoutMs: 30_000, maxBytes: 65_536 });
   expect(value.legacyPairs).toBe(status);
 });
 

@@ -9,7 +9,7 @@ import { bundleDigest } from './bundle-keys.mjs';
 import { reviewedBundleConsumers } from './bundle-consumers.mjs';
 import { fixtureBuilders, fixtureEntries, fixtureScope } from './fixture-bundles.mjs';
 import { github } from './github.mjs';
-import { groupCount, rootTest, safePath, selectionHash, sorted } from './manifest.mjs';
+import { groupCount, prWorkers, rootTest, safePath, selectionHash, sorted } from './manifest.mjs';
 import { readOldPathTests } from './old-path.mjs';
 
 const commitId = /^[\da-f]{40}$/;
@@ -310,7 +310,7 @@ export async function selectTests({ head, inventory, changes, mapChanges = [], m
     version: 1, head, mode: fallback ? 'full' : 'scoped', fallback,
     mapRunId: map?.runId ?? null, mapCommit: map?.commit ?? null, changedFiles,
     selected: Object.fromEntries(files.map(file => [file, sorted(reasons.get(file))])),
-    groups: partitionFilesByPhase(files, durations, groupCount, readOldPathTests(), 3),
+    groups: partitionFilesByPhase(files, durations, groupCount, readOldPathTests(), prWorkers),
   };
   return { ...selection, selectionHash: selectionHash(selection) };
 }

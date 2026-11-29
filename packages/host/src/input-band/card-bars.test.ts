@@ -17,7 +17,7 @@ let stop: () => void;
 beforeEach(() => { vi.stubEnv("COLORTERM", "truecolor"); initTheme("dark", false); stop = installTranscriptBands(host, { inputBand: true, theme: () => theme, iconStyle: () => "text" }); });
 afterEach(() => { stop(); vi.unstubAllEnvs(); });
 
-function check(rows: string[], color: "dim" | "success" | "error" | "warning" | "accent", width = 64) {
+function check(rows: readonly string[], color: "dim" | "success" | "error" | "warning" | "accent", width = 64) {
   const start = rows.findIndex(row => stripTerminalSequences(row).startsWith("▗"));
   expect(start).toBeGreaterThanOrEqual(0);
   const end = rows.findIndex((row, i) => i > start && stripTerminalSequences(row).startsWith("▝"));
@@ -39,7 +39,7 @@ function update(component: ToolExecutionComponent, details: unknown, isError = f
 }
 
 describe("solid tool title pills", () => {
-  function expectTitle(rows: string[], color: "dim" | "success" | "error" | "warning" | "accent", title: string) {
+  function expectTitle(rows: readonly string[], color: "dim" | "success" | "error" | "warning" | "accent", title: string) {
     check(rows, color);
     const pill = theme.style(` ${title} `, { fg: parseColor("#101012"), bg: theme.colors[color], bold: true });
     // The card reopens its own background immediately after the pill's reset.

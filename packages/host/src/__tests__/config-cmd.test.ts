@@ -93,6 +93,13 @@ describe("applyConfigEdit round-trip", () => {
     expect(applyConfigEdit(dir, key, raw)).toMatchObject({ ok: true, scope: "local", file: join(dir, ".spider", "config.json") });
     expect(controlConfig("get", dir, key)).toEqual((key.startsWith("auxiliary.") || key.endsWith(".thinking")) ? raw : JSON.parse(raw));
   });
+  it("remaps and disables the Decisions shortcut through config set", () => {
+    const dir = fixture();
+    expect(applyConfigEdit(dir, "decisions.openKey", "ALT+SHIFT+K").ok).toBe(true);
+    expect(controlConfig("get", dir, "decisions.openKey")).toBe("alt+shift+k");
+    expect(applyConfigEdit(dir, "decisions.openKey", "off").ok).toBe(true);
+    expect(controlConfig("get", dir, "decisions.openKey")).toBe("off");
+  });
   it("every reachable production reader has a schema field accepted by config set except user-only security settings", () => {
     const dir = fixture();
     const previous = paths.globalRoot;
@@ -102,7 +109,7 @@ describe("applyConfigEdit round-trip", () => {
       for (const key of productionReaders(resolve("packages"))) {
         expect(declared.has(key), key).toBe(true);
         const field = getField(key, UI_CONFIG_SCHEMA)!;
-        const raw = field.type === "model-ref" ? "fixture/model" : field.type === "model-map" ? "{}" : ["absolute-path-list", "tool-selector-list"].includes(field.type) ? "[]" : field.type === "number" ? String(field.exclusiveMin !== undefined ? field.exclusiveMin + 1 : field.min ?? field.default) : field.type === "enum" ? String(field.enum?.[0]) : field.type === "boolean" ? "false" : "example";
+        const raw = field.type === "model-ref" ? "fixture/model" : field.type === "model-map" ? "{}" : ["absolute-path-list", "tool-selector-list"].includes(field.type) ? "[]" : field.type === "number" ? String(field.exclusiveMin !== undefined ? field.exclusiveMin + 1 : field.min ?? field.default) : field.type === "enum" ? String(field.enum?.[0]) : field.type === "boolean" ? "false" : typeof field.default === "string" && field.default ? field.default : "example";
         if (["exec.enforce", "subagents.extensions", "subagents.profiles.reviewer.excludeTools", "herdr.config", "herdr.enabled"].includes(key)) {
           expect(applyConfigEdit(dir, key, raw).ok, key).toBe(false);
           expect(applyConfigEdit(dir, key, raw, "global").ok, key).toBe(false);

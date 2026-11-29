@@ -174,9 +174,14 @@ jobs:
           if (!files.length) throw new Error('Empty root test inventory');
           const selected = Object.fromEntries(files.map(file => [file, [`full fallback: ${fallback}`]]));
           const phasePolicy = join(baseDir, 'scripts/selection/old-path.mjs');
-          const groups = partitionFilesByPhase && existsSync(phasePolicy)
-            ? partitionFilesByPhase(files, durations, 5, (await import(pathToFileURL(phasePolicy))).readOldPathTests(), 3)
-            : partitionFiles(files, durations, 5);
+          let groups;
+          if (partitionFilesByPhase && existsSync(phasePolicy)) {
+            const { readOldPathTests } = await import(pathToFileURL(phasePolicy));
+            const { prWorkers } = await import(pathToFileURL(join(baseDir, 'scripts/selection/manifest.mjs')));
+            groups = partitionFilesByPhase(files, durations, 5, readOldPathTests(), prWorkers);
+          } else {
+            groups = partitionFiles(files, durations, 5);
+          }
           const selection = { version: 1, head, mode: 'full', fallback, mapRunId: null, mapCommit: null,
             changedFiles: [], selected, groups };
           const selectionHash = createHash('sha256').update(JSON.stringify(selection)).digest('hex');

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 import { execFileSync } from 'node:child_process';
 import { readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { groupCount, validateSelection } from './manifest.mjs';
+import { groupCount, prWorkers, validateSelection } from './manifest.mjs';
 import { readOldPathTests } from './old-path.mjs';
 import { runPhases } from './run-phases.mjs';
 
@@ -15,7 +15,7 @@ const head = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).tr
 const selection = validateSelection(JSON.parse(readFileSync(file, 'utf8')), head);
 const files = selection.groups[group - 1];
 if (!files.length) console.log(`Group ${group}/${groupCount} is empty, as recorded in the verified selection.`);
-const passed = runPhases(files, readOldPathTests(), { maxWorkers: 3, reportFile });
+const passed = runPhases(files, readOldPathTests(), { maxWorkers: prWorkers, reportFile });
 if (!passed) process.exitCode = 1;
 else writeFileSync(hashFile, `${JSON.stringify({ group, selectionHash: selection.selectionHash,
   mapRunId: selection.mapRunId, fallback: selection.fallback })}\n`);

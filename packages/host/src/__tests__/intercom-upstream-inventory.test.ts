@@ -58,8 +58,9 @@ it('all fifteen upstream tests are present and selected by the CI Vitest configu
   const testShard = full.steps.find((step: { name?: string }) => step.name === 'Test shard');
   expect(testShard?.run).toContain('run-root-shard.mjs "${{ matrix.shard }}/' + shardIds.length + '"');
   // Planning also guards stale old-path entries when this test runs in PR CI.
-  const { shards } = planRootShards(root, shardIds.length);
+  const { shards, maxWorkers } = planRootShards(root, shardIds.length);
   expect(shards).toHaveLength(shardIds.length);
+  expect(maxWorkers).toBe(2);
   const tracked = new Set(execFileSync('git', ['ls-files', '-z', '--', 'packages'], { cwd: root, encoding: 'utf8' }).split('\0'));
   expect(shards.flat().sort()).toEqual([...selected].filter(name => tracked.has(name)).sort());
   const pr = parse(readFileSync(resolve(root, '.github/workflows/pr.yml'), 'utf8')).jobs;

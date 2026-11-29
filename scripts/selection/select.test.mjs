@@ -161,6 +161,10 @@ test('the temporary serial list is a nonempty, sorted subset of the original old
   }
 });
 
+test('keeps three ordinary workers for PR test groups', () => {
+  assert.equal(manifest.prWorkers, 3);
+});
+
 test('regroups affected old-path tests without changing selection keys or reasons', async () => {
   const { files: oldPath } = JSON.parse(readFileSync(new URL('./old-path-tests.json', import.meta.url), 'utf8'));
   const ports = 'packages/roam/src/__tests__/move-ports.test.ts';

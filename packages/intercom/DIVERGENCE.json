@@ -111,9 +111,15 @@
       "upstreamHash": null
     },
     {
+      "path": "reply-tracker.test.ts",
+      "task": "3.6d",
+      "reason": "Supply observed prompt messages instead of queued deliveries, with the original reply assertions unchanged.",
+      "upstreamHash": "8d9f0087fca133965a6691768eadc6e6267cb8103e067dc15bde45fdaabbb68b"
+    },
+    {
       "path": "reply-tracker.ts",
       "task": "3.6d",
-      "reason": "Retain explicit reply threads after a live waiter expires.",
+      "reason": "Retain explicit reply threads after a live waiter expires. Infer replies from the observed prompt rather than the delivery queue.",
       "upstreamHash": "3782886bdb143ae11bbf68c87803153078d66d321858cc4d53c4e39b9704dbc2"
     },
     {

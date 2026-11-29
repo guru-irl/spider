@@ -93,12 +93,12 @@ describe("applyConfigEdit round-trip", () => {
     expect(applyConfigEdit(dir, key, raw)).toMatchObject({ ok: true, scope: "local", file: join(dir, ".spider", "config.json") });
     expect(controlConfig("get", dir, key)).toEqual((key.startsWith("auxiliary.") || key.endsWith(".thinking")) ? raw : JSON.parse(raw));
   });
-  it("remaps and disables the Decisions shortcut through config set", () => {
+  it.each(["decisions.openKey", "decisions.statusKey"])("remaps and disables %s through config set", (key) => {
     const dir = fixture();
-    expect(applyConfigEdit(dir, "decisions.openKey", "ALT+SHIFT+K").ok).toBe(true);
-    expect(controlConfig("get", dir, "decisions.openKey")).toBe("alt+shift+k");
-    expect(applyConfigEdit(dir, "decisions.openKey", "off").ok).toBe(true);
-    expect(controlConfig("get", dir, "decisions.openKey")).toBe("off");
+    expect(applyConfigEdit(dir, key, "ALT+SHIFT+K").ok).toBe(true);
+    expect(controlConfig("get", dir, key)).toBe("alt+shift+k");
+    expect(applyConfigEdit(dir, key, "off").ok).toBe(true);
+    expect(controlConfig("get", dir, key)).toBe("off");
   });
   it("every reachable production reader has a schema field accepted by config set except user-only security settings", () => {
     const dir = fixture();

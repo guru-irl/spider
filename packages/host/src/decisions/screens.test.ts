@@ -7,7 +7,7 @@ import {
   type ExtensionAPI, type ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
 import { Text, TuiAltScreen, VStack, getKeybindings, matchesKey, stripTerminalSequences, visibleWidth, type Component, type KeyId, type Terminal } from "@earendil-works/pi-tui";
-import { paths } from "@spider/db-core";
+import { openProject, paths, resolveProject } from "@spider/db-core";
 import { AgentFooter, AgentStore, type DockLink, type RunRow, type ThemeAdapter } from "@spider/ui";
 import { afterEach, expect, it, vi } from "vitest";
 import { accentFixtureTheme } from "../__tests__/fixtures/accent-theme";
@@ -16,6 +16,7 @@ import { configValues, controlConfig } from "../control";
 import spiderExtension from "../extension";
 import { trackReloadActivity } from "../reload-activity";
 import { registerDecisionScreens } from "./screens";
+import { openDecisionStore } from "./store";
 
 const identity = (text: string) => text;
 const post = {
@@ -28,6 +29,8 @@ const post = {
 const cleanups: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
   for (const stop of cleanups.splice(0).reverse()) await stop();
+  vi.useRealTimers();
+  vi.restoreAllMocks();
   vi.unstubAllEnvs();
 });
 function fixtureFolder(): string {
@@ -39,12 +42,14 @@ function fixtureFolder(): string {
 }
 
 type Tool = { name: string; description: string; execute(id: string, args: Record<string, unknown>, signal: undefined, update: undefined, ctx: unknown): Promise<{ details: unknown; isError: boolean }> };
-async function mount(options: { mode?: "rpc" | "tui"; showFooter?: boolean; shortcut?: string } = {}) {
+async function mount(options: { mode?: "rpc" | "tui"; showFooter?: boolean; shortcut?: string; statusKey?: string } = {}) {
   vi.stubEnv("PI_SUBAGENT_CHILD", "");
   const cwd = fixtureFolder();
-  writeFileSync(join(cwd, ".spider", "config.json"), JSON.stringify({ "organism.enabled": false, "reload.auto": false, "ui.footer": options.showFooter ?? true, "ui.icons": "nerd", "decisions.openKey": options.shortcut }));
+  writeFileSync(join(cwd, ".spider", "config.json"), JSON.stringify({ "organism.enabled": false, "reload.auto": false, "ui.footer": options.showFooter ?? true, "ui.icons": "nerd", "decisions.openKey": options.shortcut, "decisions.statusKey": options.statusKey }));
   const session = SessionManager.inMemory(cwd);
-  const fixture = createHostSessionFixture({ cwd, sessionId: session.getSessionId(), sessionManager: session, sessionName: "stock" });
+  const notices: string[] = [];
+  const fixture = createHostSessionFixture({ cwd, sessionId: session.getSessionId(), sessionManager: session, sessionName: "stock", notify: message => notices.push(message) });
+  fixture.pi.appendEntry = session.appendCustomEntry.bind(session) as typeof fixture.pi.appendEntry;
   const keys = new Map<KeyId, () => unknown>();
   const commands = new Map<string, () => unknown>();
   const overlays: unknown[] = [];
@@ -118,7 +123,8 @@ async function mount(options: { mode?: "rpc" | "tui"; showFooter?: boolean; shor
   cleanups.push(stop);
   await emit("session_start", "startup");
   return {
-    overlays, keys, commands, editor, fixture, tool, stop, send: (data: string) => input(data),
+    overlays, keys, commands, editor, fixture, tool, stop, notices, cwd, session, send: (data: string) => input(data),
+    async reload() { await emit("session_shutdown", "reload"); await emit("session_start", "reload"); },
     run: (args: Record<string, unknown>) => tool.execute("decision-fixture", args, undefined, undefined, ctx),
     rawScreen(width = 80) { columns = width; tui.renderNow(); return tui.getScreenLines(); },
     screen() { tui.renderNow(); return tui.getScreenLines().map(stripTerminalSequences); },
@@ -134,9 +140,7 @@ it("opens the same Decisions overlay from CSI-u and the dock link", async () => 
   const hint = `${alt}+Shift+D`;
   expect((await app.run(post)).isError).toBe(false);
   expect(app.keys.has("alt+shift+d")).toBe(true);
-  expect(app.keys.has("alt+shift+s")).toBe(false);
   app.send("\x1bD"); // Pi does not match the legacy escape-prefixed capital D.
-  app.send("\x1b[115:83;4u"); // Status is not wired in this phase.
   expect(app.overlays).toHaveLength(0);
   const dock = app.screen();
   const y = dock.findIndex(row => row.includes("1 open decision"));
@@ -223,6 +227,175 @@ it("clicks only the right-aligned link and keeps the editor", async () => {
   expect(app.fixture.sent.find(row => row.customType === "spider.decision")?.details).toMatchObject({ id: "D1", answer: { labels: ["Write-through"] } });
   await app.stop();
   expect(app.screen().join("\n")).not.toContain("Decisions ·");
+});
+
+const report = {
+  headline: "Stock API changes are underway; release is on hold.", done: ["Profiled the endpoint."],
+  now: ["Compare cache reads."], next: ["Finish stock alerts."], risks: ["Counts may be stale."],
+};
+const setStatus = { action: "status", op: "set", ...report };
+type App = Awaited<ReturnType<typeof mount>>;
+const click = (app: App, label: string) => {
+  const rows = app.screen();
+  const y = rows.findIndex(row => row.includes(label));
+  expect(y, label).toBeGreaterThanOrEqual(0);
+  const x = rows[y]!.indexOf(label);
+  app.mouse(x, y); app.mouse(x, y, true);
+};
+
+it("opens identical Status frames via the dock, /status, and Option+Shift+S CSI-u", async () => {
+  const app = await mount({ showFooter: false });
+  const hint = `${alt}+Shift+S`;
+  const now = vi.spyOn(Date, "now").mockReturnValue(3_600_000);
+  expect(app.screen().join("\n")).not.toContain("status ·");
+  expect((await app.run(post)).isError).toBe(false);
+  void app.commands.get("status")?.();
+  expect(app.screen().join("\n")).toMatch(/No status report yet\.[\s\S]*Waiting on you[\s\S]*Cache strategy/u);
+  app.send("\x1b");
+  expect((await app.run(setStatus)).isError).toBe(false);
+  now.mockReturnValue(3_600_000 + 12 * 60_000);
+  void app.commands.get("status")?.(); // Establish the report baseline for the frame comparison.
+  app.screen();
+  app.send("\x1b");
+  click(app, "open decision");
+  expect(app.screen().join("\n")).toContain("Decisions · 1 open");
+  app.send("\x1b");
+  const dock = app.screen().find(row => row.includes("status ·"));
+  expect(dock?.trimEnd()).toMatch(/1 open decision.*\u{EDA6} {2}status · 12m ago \((?:Option|Alt)\+Shift\+S\)$/u);
+  click(app, "status ·");
+  const status = app.screen();
+  expect(status[0]).toContain("Status · updated 12m ago");
+  expect(status.join("\n")).toContain(report.headline);
+  expect(status.at(-2)).toContain(`Open from chat: ${hint}`);
+  app.send("\x1b");
+  expect(app.keys.has("alt+shift+s")).toBe(true);
+  expect(matchesKey("\x1bS", "alt+shift+s")).toBe(false);
+  app.send("\x1b[115:83;4u");
+  expect(app.screen()).toEqual(status);
+  app.send("\x1b");
+  void app.commands.get("status")?.();
+  expect(app.screen()).toEqual(status);
+  app.send("\x1b");
+  expect({ text: app.editor.getText(), cursor: app.editor.getCursor().col }).toEqual({ text: "unfinished reply", cursor: 4 });
+});
+
+it("opens a waiting item in Decisions, answers it, and removes it from Status", async () => {
+  const app = await mount();
+  await app.run(post);
+  await app.run({ ...post, title: "Release timing", waiting: true });
+  await app.run(setStatus);
+  app.send("\x1b[115;4u");
+  const waiting = app.screen().join("\n");
+  expect(waiting).toMatch(/Waiting on you[\s\S]*Cache strategy[\s\S]*Release timing/u);
+  click(app, "Release timing");
+  expect(app.screen().join("\n")).toMatch(/Decisions · 2 open[\s\S]*▸ Release timing/u);
+  app.send("1"); app.send("\r");
+  await setImmediate();
+  expect(app.fixture.sent.find(row => row.customType === "spider.decision")?.details).toMatchObject({ id: "D2" });
+  app.send("\x1b");
+  app.send("\x1b[115:83;4u");
+  expect(app.screen().join("\n")).toContain("Cache strategy");
+  expect(app.screen().join("\n")).not.toContain("Release timing");
+  app.send("\x1b");
+  expect({ text: app.editor.getText(), cursor: app.editor.getCursor().col }).toEqual({ text: "unfinished reply", cursor: 4 });
+});
+
+it("uses the previous view after reload even when its report version was pruned", async () => {
+  const app = await mount();
+  await app.run(setStatus);
+  void app.commands.get("status")?.();
+  expect(app.screen().join("\n")).not.toMatch(/  new\b/u);
+  app.send("\x1b");
+  for (let version = 2; version <= 8; version++) {
+    await app.run({ ...setStatus, now: [...report.now, `Review batch ${version}.`] });
+  }
+  app.session.appendCustomEntry("spider.status-seen", { sessionId: "another-session", snapshot: { reports: [], waiting: [] } });
+  await app.reload();
+  void app.commands.get("status")?.();
+  const lines = app.screen();
+  expect(lines.filter(line => /  new\s*$/u.test(line)).map(line => line.trim())).toEqual(["• Review batch 8.  new"]);
+  expect(lines.join("\n")).not.toContain("Review batch 7.");
+  await app.run({ ...setStatus, headline: "A live update after reload." });
+  expect(app.screen().join("\n")).toContain("A live update after reload.");
+  await app.stop();
+  expect(app.screen().join("\n")).not.toContain("Status · updated");
+});
+
+it("reads only the latest version per native project session and orders them by time", async () => {
+  const app = await mount();
+  const now = vi.spyOn(Date, "now").mockReturnValue(1_200_000);
+  await app.run(setStatus);
+  const db = openProject(resolveProject(app.cwd, { explicitCwd: true }).projectKey);
+  const otherDb = openProject(resolveProject(fixtureFolder(), { explicitCwd: true }).projectKey);
+  try {
+    db.prepare("INSERT INTO sessions (id, name, started_at) VALUES (?, ?, ?)").run("peer-id", "alert worker", Date.now());
+    const peer = openDecisionStore(db, "peer-id", Date.now);
+    // Simulate a clock step: the older version has a timestamp later than its replacement.
+    now.mockReturnValue(1_320_000);
+    peer.setStatus({ ...report, headline: "Superseded peer report." });
+    now.mockReturnValue(1_260_000);
+    peer.setStatus({ ...report, headline: "The alert tests are ready." });
+    peer.post({ ...post, title: "A peer decision that must not be shown", multiSelect: false, waiting: true });
+    openDecisionStore(otherDb, "unrelated").setStatus({ ...report, headline: "Different project." });
+  } finally { db.close(); otherDb.close(); }
+  now.mockReturnValue(1_320_000);
+  void app.commands.get("status")?.();
+  const text = app.screen().join("\n");
+  expect(text.indexOf("The alert tests are ready.")).toBeGreaterThan(0);
+  expect(text.indexOf("The alert tests are ready.")).toBeLessThan(text.indexOf(report.headline));
+  expect(text).toContain("alert worker");
+  expect(text).toMatch(/stock.*current session/u);
+  expect(text).not.toMatch(/Superseded peer report|Different project|A peer decision/u);
+  expect((await app.run({ action: "status", op: "view" })).details).toMatchObject({ report: { headline: report.headline } });
+});
+
+it("repaints the dock and the open report at age boundaries and cancels the timer on shutdown", async () => {
+  const app = await mount();
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  vi.setSystemTime(3_600_000);
+  await app.run(setStatus);
+  expect(app.screen().join("\n")).toContain("status · just now");
+  void app.commands.get("status")?.();
+  expect(app.screen()[0]).toContain("Status · updated just now");
+  vi.advanceTimersByTime(60_000);
+  expect(app.screen()[0]).toContain("Status · updated 1m ago");
+  app.send("\x1b");
+  expect(app.screen().join("\n")).toContain("status · 1m ago");
+  await app.stop();
+  expect(app.screen().join("\n")).not.toContain("status ·");
+});
+
+it("keeps Decisions on a colliding chord and leaves both Status fallbacks usable", async () => {
+  const app = await mount({ statusKey: "ALT+SHIFT+D" });
+  expect(app.notices.filter(text => text.includes("decisions.statusKey"))).toHaveLength(1);
+  await app.run(post);
+  await app.run(setStatus);
+  app.send("\x1b[100:68;4u");
+  expect(app.screen()[0]).toContain("Decisions · 1 open");
+  app.send("\x1b");
+  const dock = app.screen().find(row => row.includes("status ·"));
+  expect(dock?.trimEnd()).toMatch(/status · just now$/u);
+  click(app, "status ·");
+  expect(app.screen()[0]).toContain("Status · updated");
+  app.send("\x1b");
+  void app.commands.get("status")?.();
+  expect(app.screen()[0]).toContain("Status · updated");
+});
+
+it.each(["alt+k", "off"])("keeps Status available with decisions.statusKey set to %s", async statusKey => {
+  const app = await mount({ statusKey });
+  await app.run(setStatus);
+  expect(app.keys.has("alt+shift+s")).toBe(false);
+  const dock = app.screen().find(row => row.includes("status ·"));
+  if (statusKey === "off") {
+    expect(dock?.trimEnd()).toMatch(/status · just now$/u);
+    void app.commands.get("status")?.();
+  } else {
+    expect(dock).toContain(`${alt}+K`);
+    app.send("\x1b[107;3u");
+  }
+  expect(app.screen()[0]).toContain("Status · updated");
+  expect(app.screen().at(-2)?.trim()).toBe(statusKey === "off" ? "" : `Open from chat: ${alt}+K`);
 });
 
 it("highlights fenced Markdown previews without printing the fences", async () => {
@@ -321,22 +494,22 @@ it.each([undefined, "ALT+SHIFT+K", "off", "reserved"])("keeps the command availa
   const activity = trackReloadActivity(pi as unknown as ExtensionAPI);
   const screens = registerDecisionScreens(activity.pi, () => undefined, { shortcut: value === "reserved" ? undefined : value });
   cleanups.push(() => screens.dispose());
-  expect(commands).toEqual(["decisions"]);
-  expect(keys).toEqual(value === "off" || value === "reserved" ? [] : [value ? "alt+shift+k" : "alt+shift+d"]);
+  expect(commands).toEqual(["decisions", "status"]);
+  expect(keys).toEqual(value === "reserved" ? [] : [...(value === "off" ? [] : [value ? "alt+shift+k" : "alt+shift+d"]), "alt+shift+s"]);
 });
 
-it("validates stored and edited decision shortcuts with layer fallback", () => {
+it.each(["decisions.openKey", "decisions.statusKey"])("validates stored and edited %s with layer fallback", key => {
   const cwd = fixtureFolder();
   const global = join(cwd, "global");
   const local = join(cwd, ".spider");
   mkdirSync(global);
-  writeFileSync(join(global, "config.json"), JSON.stringify({ "decisions.openKey": " ALT+K " }));
-  writeFileSync(join(local, "config.json"), JSON.stringify({ "decisions.openKey": "ctrl+k" }));
+  writeFileSync(join(global, "config.json"), JSON.stringify({ [key]: " ALT+K " }));
+  writeFileSync(join(local, "config.json"), JSON.stringify({ [key]: "ctrl+k" }));
   const values = configValues(cwd, local, global);
-  expect(values.config["decisions.openKey"]).toBe("alt+k");
-  expect(values.sources["decisions.openKey"]).toBe("global");
-  expect(values.errors.join(" ")).toContain("invalid decisions.openKey");
-  expect(() => controlConfig("set", cwd, "decisions.openKey", "control+j")).toThrow(/decisions.openKey.*alt/u);
-  controlConfig("set", cwd, "decisions.openKey", "off");
-  expect(controlConfig("get", cwd, "decisions.openKey")).toBe("off");
+  expect(values.config[key]).toBe("alt+k");
+  expect(values.sources[key]).toBe("global");
+  expect(values.errors.join(" ")).toContain(`invalid ${key}`);
+  expect(() => controlConfig("set", cwd, key, "control+j")).toThrow(`${key} must be an alt`);
+  controlConfig("set", cwd, key, "off");
+  expect(controlConfig("get", cwd, key)).toBe("off");
 });

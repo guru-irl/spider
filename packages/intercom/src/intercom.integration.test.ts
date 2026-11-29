@@ -3159,9 +3159,8 @@ test("full ask/reply round-trip works with reply target resolved from current tu
     assert.equal(delivered.delivered, true);
 
     const [from, message] = await askPromise;
-    const context = replyTracker.recordIncomingMessage(from, message, Date.now());
-    replyTracker.queueTurnContext(context);
-    replyTracker.beginTurn(Date.now());
+    replyTracker.recordIncomingMessage(from, message, Date.now());
+    replyTracker.observePrompt(new Set([message.id]), message.id);
 
     const target = replyTracker.resolveReplyTarget({}, Date.now());
     const sent = await orchestrator.send(target.from.id, {
@@ -3231,6 +3230,7 @@ test("intercom reply sends attachments", { concurrency: false }, async () => {
     const intercomTool = harness.tools.find((tool) => tool.name === "intercom")!;
     const attachments = [{ type: "snippet" as const, name: "details.md", content: "attached details", language: "md" }];
     const replyReceived = waitForReply(planner, askId);
+    await harness.emitLifecycle("context", { messages: harness.sentMessages.map(({ message }) => ({ role: "custom", ...message })) });
     const result = await intercomTool.execute("reply-with-attachment", {
       action: "reply",
       message: "Here are details.",
@@ -3272,6 +3272,7 @@ test("intercom send refuses a different target during an active inbound ask turn
     await harness.emitLifecycle("turn_start");
 
     const intercomTool = harness.tools.find((tool) => tool.name === "intercom")!;
+    await harness.emitLifecycle("context", { messages: harness.sentMessages.map(({ message }) => ({ role: "custom", ...message })) });
     const result = await intercomTool.execute("misdirected-send", {
       action: "send",
       to: "orchestrator",
@@ -3935,6 +3936,7 @@ test("async ask can be replied to later from the single pending ask fallback", {
 
     const [from, message] = await askPromise;
     replyTracker.recordIncomingMessage(from, message, Date.now());
+    replyTracker.observePrompt(new Set([message.id]));
 
     const target = replyTracker.resolveReplyTarget({}, Date.now());
     const sent = await orchestrator.send(target.from.id, {

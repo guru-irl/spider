@@ -48,8 +48,7 @@ function resolvePendingSender(pending: IntercomContext[], to: string): IntercomC
 export class ReplyTracker {
   private readonly pendingAsks = new Map<string, IntercomContext>();
   private readonly threads = new Map<string, IntercomContext>();
-  private readonly pendingTurnContexts: IntercomContext[] = [];
-  private currentTurnContext: IntercomContext | null = null;
+  private promptTarget: IntercomContext | undefined;
 
   constructor(private readonly askTimeoutMs: number = getAskTimeoutMs()) {}
 
@@ -62,24 +61,23 @@ export class ReplyTracker {
     return context;
   }
 
-  queueTurnContext(context: IntercomContext): void {
-    this.pendingTurnContexts.push(context);
+  observePrompt(messageIds: ReadonlySet<string>, initiatingId?: string): void {
+    // Do not fall back to another sender if an initiating message is no longer visible.
+    const id = initiatingId !== undefined
+      ? messageIds.has(initiatingId) ? initiatingId : undefined
+      : messageIds.size === 1 ? messageIds.values().next().value : undefined;
+    const target = id === undefined ? undefined : this.threads.get(id);
+    this.promptTarget = target?.message.expectsReply && !this.pendingAsks.has(target.message.id) ? undefined : target;
   }
 
-  beginTurn(now: number = Date.now()): void {
-    this.pruneExpired(now);
-    this.currentTurnContext = this.pendingTurnContexts.shift() ?? null;
-  }
-
-  endTurn(): void {
-    this.currentTurnContext = null;
+  clearPrompt(): void {
+    this.promptTarget = undefined;
   }
 
   reset(): void {
     this.pendingAsks.clear();
     this.threads.clear();
-    this.pendingTurnContexts.length = 0;
-    this.currentTurnContext = null;
+    this.clearPrompt();
   }
 
   resolveReplyTarget(options: { to?: string; replyTo?: string }, now: number = Date.now()): IntercomContext {
@@ -101,18 +99,12 @@ export class ReplyTracker {
       return resolvePendingSender(pending, options.to);
     }
 
-    if (this.currentTurnContext) {
-      return this.currentTurnContext;
+    if (this.promptTarget) {
+      return this.promptTarget;
     }
 
-    if (pending.length === 1) {
-      return pending[0]!;
-    }
-    if (pending.length === 0) {
-      throw new Error("No active intercom context to reply to");
-    }
-
-    throw new Error("Multiple pending asks \u2014 specify `to`");
+    const reason = pending.length > 1 ? "Multiple pending asks \u2014 specify `to` or" : "No active intercom context to reply to unambiguously;";
+    throw new Error(`${reason} specify the message ID with \`replyTo\`.`);
   }
 
   findUniquePendingAskFrom(to: string, now: number = Date.now()): IntercomContext | null {
@@ -127,10 +119,10 @@ export class ReplyTracker {
 
   findActiveReplyTargetMismatch(to: string, now: number = Date.now()): IntercomContext | null {
     this.pruneExpired(now);
-    if (!this.currentTurnContext?.message.expectsReply) {
+    if (!this.promptTarget?.message.expectsReply) {
       return null;
     }
-    return this.currentTurnContext.from.id === to ? null : this.currentTurnContext;
+    return this.promptTarget.from.id === to ? null : this.promptTarget;
   }
 
   markReplied(replyTo: string): void {
@@ -139,13 +131,8 @@ export class ReplyTracker {
 
   dismissPendingAsk(replyTo: string): void {
     this.pendingAsks.delete(replyTo);
-    for (let index = this.pendingTurnContexts.length - 1; index >= 0; index -= 1) {
-      if (this.pendingTurnContexts[index]?.message.id === replyTo) {
-        this.pendingTurnContexts.splice(index, 1);
-      }
-    }
-    if (this.currentTurnContext?.message.id === replyTo) {
-      this.currentTurnContext = null;
+    if (this.promptTarget?.message.id === replyTo) {
+      this.clearPrompt();
     }
   }
 

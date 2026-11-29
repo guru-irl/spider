@@ -154,6 +154,83 @@ it("escapes line breaks in sender metadata and delivers ordinary multiline text"
   expect(f.messages[0].details.bodyText).toBe(body);
 });
 
+const anotherSender: RemoteSessionInfo = { ...remote, id: "second", name: "reviewer", address: { sessionId: "second", scopeId: null } };
+const received = (id: string, expectsReply = false) => ({ id, expectsReply, timestamp: 1, content: { text: "Fixture text" } });
+
+function shown(f: Awaited<ReturnType<typeof fixture>>, indexes: number[]) {
+  const messages = indexes.map(index => ({ role: "custom", ...f.messages[index] }));
+  f.handlers.get("context")?.({ type: "context", messages }, f.ctx);
+  return messages;
+}
+
+it("keeps an implicit reply on the ask that started the run after another sender steers it", async () => {
+  const f = await fixture();
+  state.sessions.push(anotherSender);
+  const sent: [string, string][] = [];
+  f.client.on("send", (to: string, options: { replyTo: string }) => sent.push([to, options.replyTo]));
+  f.client.emit("message", remote, received("opening-ask", true));
+  f.handlers.get("before_agent_start")?.({ messageType: "custom", message: { role: "custom", ...f.messages[0] } }, f.ctx);
+  f.handlers.get("agent_start")({}, f.ctx);
+  f.handlers.get("turn_start")({}, f.ctx);
+  shown(f, [0]);
+
+  f.ctx.hasUI = true; f.ctx.isIdle = () => false;
+  f.client.emit("message", anotherSender, received("steer"));
+  f.handlers.get("turn_end")({}, f.ctx);
+  f.handlers.get("turn_start")({}, f.ctx);
+  shown(f, [0, 1]);
+
+  await f.execute({ action: "reply", message: "Fixture reply" });
+  expect(sent).toEqual([["peer", "opening-ask"]]);
+});
+
+it("routes a reply to the sole intercom message shown in the prompt rather than a queued message", async () => {
+  const f = await fixture();
+  state.sessions.push(anotherSender);
+  const sent: [string, string][] = [];
+  f.client.on("send", (to: string, options: { replyTo: string }) => sent.push([to, options.replyTo]));
+  f.ctx.hasUI = true; f.ctx.isIdle = () => false;
+  f.client.emit("message", remote, received("queued"));
+  f.client.emit("message", anotherSender, received("shown"));
+  f.handlers.get("turn_start")({}, f.ctx);
+  shown(f, [1]);
+  await f.execute({ action: "reply", message: "Fixture reply" });
+  expect(sent).toEqual([["second", "shown"]]);
+});
+
+it("asks for a message ID instead of routing an implicit reply to one of two visible messages", async () => {
+  const f = await fixture();
+  state.sessions.push(anotherSender);
+  const sent: [string, string][] = [];
+  f.client.on("send", (to: string, options: { replyTo: string }) => sent.push([to, options.replyTo]));
+  f.ctx.hasUI = true; f.ctx.isIdle = () => false;
+  f.client.emit("message", remote, received("first"));
+  f.client.emit("message", anotherSender, received("second"));
+  f.handlers.get("turn_start")({}, f.ctx);
+  shown(f, [0, 1]);
+  const bare = await f.execute({ action: "reply", message: "Fixture reply" });
+  expect(sent).toEqual([]);
+  expect(bare.details.error).toBe(true);
+  expect(bare.content[0].text).toContain("specify the message ID with `replyTo`");
+
+  await f.execute({ action: "reply", replyTo: "second", message: "Fixture reply" });
+  expect(sent).toEqual([["second", "second"]]);
+});
+
+it("does not infer a reply thread from an ask kept out of the prompt", async () => {
+  const f = await fixture();
+  const sent: string[] = [];
+  f.client.on("send", (to: string) => sent.push(to));
+  f.ctx.hasUI = true; f.ctx.isIdle = () => false;
+  f.client.emit("message", remote, received("waiting", true));
+  expect(f.messages).toEqual([]);
+  f.handlers.get("turn_start")({}, f.ctx);
+  shown(f, []);
+  const bare = await f.execute({ action: "reply", message: "Fixture reply" });
+  expect(sent).toEqual([]);
+  expect(bare.content[0].text).toContain("specify the message ID with `replyTo`");
+});
+
 it("the fork confirms only its physical message entry after message_end", async () => {
   const f = await fixture(), receipts: any[] = [];
   f.client.on("receipt", (value: any) => receipts.push(value));

@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { configDefaults } from 'vitest/config';
 import { loadConfigFromFile } from 'vite';
 import { parse } from 'yaml';
+import { planRootShards } from '../../../../scripts/selection/run-root-shard.mjs';
 it('declares the intercom workspace dependency consistently', () => {
   const host = JSON.parse(readFileSync(resolve('packages/host/package.json'), 'utf8'));
   const lock = JSON.parse(readFileSync(resolve('package-lock.json'), 'utf8'));
@@ -52,14 +53,12 @@ it('all fifteen upstream tests are present and selected by the CI Vitest configu
   expect(expected.filter(name => !selected.has(name))).toEqual([]);
   // The selector's approved root roster must stay equal to full Vitest discovery.
   expect([...selected].sort()).toEqual(globSync('packages/**/src/**/*.test.ts', { cwd: root, exclude: configDefaults.exclude }).sort());
-  const workflow = readFileSync(resolve(root, '.github/workflows/ci.yml'), 'utf8');
-  const jobs = parse(workflow).jobs;
-  const full = jobs.test;
+  const full = parse(readFileSync(resolve(root, '.github/workflows/ci.yml'), 'utf8')).jobs.test;
   expect(full.if).toBeUndefined();
-  const command = full.steps.find((step: { name?: string }) => step.name === 'Test shard').run;
-  const args = command.split('npx vitest run ')[1].replace(/\$\{\{[^}]+\}\}/g, 'shard').trim().split(/\s+/);
-  // Main still discovers all upstream files, not a PR selection or test-name filter.
-  expect(args.every((arg: string) => /^--(?:shard|maxWorkers|reporter|outputFile)=/.test(arg))).toBe(true);
+  const shardIds: number[] = full.strategy.matrix.shard;
+  const { shards } = planRootShards(root, shardIds.length);
+  const fullFiles = new Set(shardIds.flatMap(id => shards[id - 1] ?? []));
+  expect(expected.filter(name => !fullFiles.has(name))).toEqual([]);
   const pr = parse(readFileSync(resolve(root, '.github/workflows/pr.yml'), 'utf8')).jobs;
   const groups: number[] = pr.tests.strategy.matrix.group;
   expect(groups.length).toBeGreaterThan(0);

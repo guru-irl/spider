@@ -1875,7 +1875,7 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     h.spaces[0].tabs.push({ id: 'tab-two', name: 'Two', active: false, named: true, status: null });
     const source = replaySpacesBRecipe(version, loadSpacesAFiles(version), JSON.parse(readFileSync(new URL('../../assets/look/cross-machine-patches.json', import.meta.url), 'utf8')).versions[version]).tabs['main.js'];
     const pending: unknown[] = [];
-    const ports = { ...h.host, presentationHost: h.host, ScrollHandle: { new: () => ({ scroll_to_item() {} }) }, settings: () => ({ zoom: 1 }) };
+    const ports = { ...h.host, presentationHost: h.host, TAB_BAR_HEIGHT: 36, ScrollHandle: { new: () => ({ scroll_to_item() {} }) }, settings: () => ({ zoom: 1 }) };
     if (!/import\s*\{[^}]*\bprops\b[^}]*\}\s*from\s*['"]herdr['"]/.test(source)) delete (ports as any).props;
     const Tabs = loadView(source, ports), tabs = new Tabs(); tabs.init();
     byId(h.view.render(h.cx), 'ag-core-1/unlisted')!.events['on_mouse_down:left']({}, h.cx);

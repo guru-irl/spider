@@ -665,7 +665,7 @@ Herdr 0.1.13 uses an opaque window with a 176-degree gradient from `#18181a` to 
 
 Herdr 0.1.16 uses a clear root and canvas, 60 percent chrome, and 98 percent pane, sidebar, tab, and panel fills. Its popovers use 94 percent neutral black.
 
-Herdr 0.1.18 uses a 176-degree gradient from `#18181ab3` to `#22201eb3`, about 70 percent opacity. The sidebar, chrome, and tab strip are clear over that gradient. The pane and panel frames use `#16161833`, and pane headers are clear even when focused. The focus outline and coloured pills stay. Settings and other framed overlays use opaque `#161618` through the shared popover color. The revealed tab bar uses that same color and keeps its border.
+Herdr 0.1.18 uses a 176-degree gradient from `#18181ab3` to `#22201eb3`, about 70 percent opacity. The sidebar, chrome, and tab strip are clear over that gradient. The pane and panel frames use `#16161833`, and pane headers are clear even when focused. The focus outline and coloured pills stay. Settings and other framed overlays use opaque `#161618` through the shared popover color. The revealed tab bar uses the same color and has one bottom rule. The 36-point bar overlays the work area when you hover at the top. It does not move the panes.
 
 Setup enables window blur by default on Herdr 0.1.16 and 0.1.18. Set `"look": { "windowBlur": false }` to turn off blur without changing the paints.
 

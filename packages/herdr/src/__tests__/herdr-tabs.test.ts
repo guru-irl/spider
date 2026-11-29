@@ -1,44 +1,42 @@
 // SPDX-License-Identifier: MIT
 import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
-import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import patches from '../../assets/look/patches.json' with { type: 'json' };
 import { applyLookPatches, type HerdrClones, type LookPatchSet } from '../look/patches.js';
 import { buildGlassLayout } from '../look/layout.js';
 import { createUiModules, createHostModule } from './strict-mod-api.mjs';
 
-const fixtureRoot = process.env.SPIDER_HERDR_MOD_FIXTURE;
+const fixtureRoot = new URL('./fixtures/herdr-0.1.12/mods/', import.meta.url);
 async function clones(): Promise<HerdrClones> {
   const result = {} as HerdrClones;
   for (const name of ['agents', 'spaces', 'pane', 'tabs', 'workspace-chrome'] as const) result[name] = {
     name: `spider-${name}`, clonedFrom: { name, version: '0.1.12' },
-    files: { 'main.js': await readFile(join(fixtureRoot!, name, 'main.js'), 'utf8'), 'mod.json': await readFile(join(fixtureRoot!, name, 'mod.json'), 'utf8') },
+    files: { 'main.js': await readFile(new URL(`${name}/main.js`, fixtureRoot), 'utf8'), 'mod.json': await readFile(new URL(`${name}/mod.json`, fixtureRoot), 'utf8') },
   };
   return result;
 }
 const colors = { chrome: '#161618', selected: '#ffffff14', foreground: '#eeeeee', muted: '#aaaaaa', dim: '#777777', hover: '#ffffff1a', border: '#00000000' };
 function nodes(root: any): any[] { return root && typeof root === 'object' ? [root, ...(root.items ?? []).flatMap(nodes)] : []; }
-function scene(source: string, enabled: string[] | null = null) {
+function scene(source: string) {
   const panel = { id: 'panel', hidden: true }, body = { id: 'panel-body', active: 'files' };
   const space = { id: 'one', active: true, tabs: [] as { id: string; name: string; active: boolean }[] };
   const panes: { tab: string; program: Record<string, unknown> }[] = [];
   const calls: unknown[] = [], saved = new Map<string, string>();
   const ui = createUiModules();
-  const ports = { spaces: () => [space], panes: () => panes, theme: () => colors, window: () => ({}), shared: () => enabled,
+  const ports = { spaces: () => [space], panes: () => panes, theme: () => colors, window: () => ({}),
     layout: () => ({ children: [panel, body] }), settings: () => ({ zoom: 1 }), openOverlay() {},
     run: (name: string, args: any) => { calls.push([name, args]); if (name === 'layout.select') body.active = args.child; if (name === 'layout.show') panel.hidden = false; if (name === 'layout.hide') panel.hidden = true; },
   };
-  const imports = { View: ui['gpui-kit'].View, div: ui['gpui-kit'].div, svg: (asset: string) => Object.assign(ui['gpui-kit'].svg(), { asset }), image: (asset: string) => Object.assign(ui['gpui-kit'].image(), { asset }), h_flex: ui['gpui-base'].h_flex, ...createHostModule(ports), localStorage: { getItem: (key: string) => saved.get(key) ?? null, setItem: (key: string, value: string) => saved.set(key, value) } };
+  const imports = { TAB_BAR_HEIGHT: 36, View: ui['gpui-kit'].View, div: ui['gpui-kit'].div, svg: (asset: string) => Object.assign(ui['gpui-kit'].svg(), { asset }), image: (asset: string) => Object.assign(ui['gpui-kit'].image(), { asset }), h_flex: ui['gpui-base'].h_flex, ...createHostModule(ports), localStorage: { getItem: (key: string) => saved.get(key) ?? null, setItem: (key: string, value: string) => saved.set(key, value) } };
   const code = source.replace(/^(?:\/\* spider-look:[a-z0-9-]+ \*\/)?import .*;\s*$/gm, '').replace('export default class ', 'class ');
   const Tabs = new Function('api', `const { ${Object.keys(imports).join(',')} } = api; ${code}; return Tabs;`)(imports);
   const view = new Tabs(); view.init();
   const render = () => nodes(view.render());
-  const button = (id: string) => render().find(node => node.styles.id?.[0] === `panel-${id}`);
-  return { view, panel, body, space, panes, calls, saved, render, button };
+  return { panel, body, space, panes, calls, saved, render };
 }
 
-describe.skipIf(!fixtureRoot)('Spider top-bar button against shipped Herdr 0.1.12', () => {
+describe('Spider tabs against shipped Herdr 0.1.12', () => {
   test('tab icons use the spider mark for pi and keep other programs', async () => {
     const patched = await applyLookPatches(await clones(), patches as LookPatchSet);
     const s = scene(patched.tabs.files['main.js']);
@@ -52,40 +50,27 @@ describe.skipIf(!fixtureRoot)('Spider top-bar button against shipped Herdr 0.1.1
     expect(nodes(node).find(item => item.asset === 'node.svg')).toBeDefined();
   });
 
-  test('renders after Changes and toggles the same panel using the strict mod API', async () => {
+  test('leaves dock buttons to the rail but remains the only per-space layout restore owner', async () => {
     const patched = await applyLookPatches(await clones(), patches as LookPatchSet);
     const s = scene(patched.tabs.files['main.js']);
-    expect(s.render().filter(n => n.styles.id?.[0]?.startsWith('panel-')).map(n => n.styles.id[0])).toEqual(['panel-files', 'panel-changes', 'panel-spider']);
-    const spider = s.button('spider'), changes = s.button('changes');
-    expect(spider.items).toContain('Spider');
-    for (const key of ['h', 'px', 'gap', 'rounded', 'text_size', 'bg', 'text_color']) expect(spider.styles[key]).toEqual(changes.styles[key]);
-    spider.events.on_click();
-    expect(s.calls).toEqual([['layout.select', { stack: 'panel-body', child: 'spider' }], ['layout.show', { id: 'panel' }]]);
-    expect(s.button('spider').styles.bg).toEqual([colors.selected]);
-    expect(s.button('spider').styles.text_color).toEqual([colors.foreground]);
-    expect(s.button('changes').styles.bg).toEqual([colors.chrome]);
-    s.button('spider').events.on_click();
-    expect(s.calls.at(-1)).toEqual(['layout.hide', { id: 'panel' }]);
-    expect(s.button('spider').styles.bg).toEqual([colors.chrome]);
-  });
-
-  test.each([{ enabled: [] }, { enabled: ['files'] }, { enabled: ['spider', 'changes'] }])('Spider is always enabled and remembered per space with $enabled configured', async ({ enabled }) => {
-    const patched = await applyLookPatches(await clones(), patches as LookPatchSet);
-    const s = scene(patched.tabs.files['main.js'], enabled);
-    expect(s.button('spider')).toBeDefined();
-    s.button('spider').events.on_click(); s.render();
+    expect(s.render().filter(n => n.styles.id?.[0]?.startsWith('panel-'))).toEqual([]);
+    // The rail has selected Spider in this space. Tabs observes and remembers the native layout.
+    s.body.active = 'spider'; s.panel.hidden = false; s.render();
     expect(JSON.parse(s.saved.get('panels')!).one).toBe('spider');
+    expect(s.calls).toEqual([]);
     s.space.id = 'two'; s.render(); s.render();
+    expect(s.calls.splice(0)).toEqual([['layout.hide', { id: 'panel' }]]);
     expect(s.panel.hidden).toBe(true);
     s.space.id = 'one'; s.render(); s.render();
+    expect(s.calls.splice(0)).toEqual([['layout.select', { stack: 'panel-body', child: 'spider' }], ['layout.show', { id: 'panel' }]]);
     expect(s.body.active).toBe('spider'); expect(s.panel.hidden).toBe(false);
-    s.button('spider').events.on_click(); s.render();
+    s.panel.hidden = true; s.render();
     expect(JSON.parse(s.saved.get('panels')!).one).toBeNull();
   });
 
   test('a moved or repeated tabs anchor refuses pure staging without changing inputs', async () => {
     const original = await clones();
-    for (const source of [original.tabs.files['main.js'].replace('const enabled =', 'const allowed ='), original.tabs.files['main.js'] + '\n' + 'const enabled = shared("workspace.panels") ?? ["files", "changes"];']) {
+    for (const source of [original.tabs.files['main.js'].replace('const enabled =', 'const allowed ='), original.tabs.files['main.js'] + '\n' + patches.mods.tabs.find(patch => patch.id === 'tab-dock-restore')!.anchor]) {
       const changed = structuredClone(original); changed.tabs.files = { ...changed.tabs.files, 'main.js': source };
       const before = structuredClone(changed);
       // A hypothetical recognized source can still have an invalid patch anchor.

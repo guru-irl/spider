@@ -3,6 +3,7 @@ import { colorToHex } from "@earendil-works/pi-tui";
 import { join } from "node:path";
 import { paths } from "@spider/db-core";
 import { safeError } from "@spider/organism";
+import { coverTranscript } from "@spider/ui";
 import { readLayer } from "../control.js";
 import { ACCENT_KEY, ACCENTS, SPIDER_BLUE, storedAccent, type Accent } from "./palette.js";
 import { accentPicker } from "./picker.js";
@@ -102,8 +103,8 @@ export function registerAccentPicker(
         let getColumns = () => 80;
         const selected = requested ?? await ui.custom<Accent | undefined>((tui, _theme, keys, done) => {
           getColumns = () => tui.terminal.columns;
-          return accentPicker({ initial, theme: () => ui.theme, height: () => tui.terminal.rows,
-            keys, preview, done, requestRender: () => tui.requestRender() });
+          return coverTranscript(tui, accentPicker({ initial, theme: () => ui.theme, height: () => tui.terminal.rows,
+            keys, preview, done, requestRender: () => tui.requestRender() }));
         }, {
           overlay: true,
           overlayOptions: () => ({ anchor: "top-left", width: Math.min(33, Math.max(12, Math.floor(getColumns() * 0.45))), maxHeight: "100%" }),

@@ -127,7 +127,7 @@ function sameGeometry(left: DockGeometry, right: DockGeometry): boolean {
 /** Install only for inspected pi versions and renderer shapes. */
 export function installPiDockGeometry(tui: TUI, piVersion?: string): DockGeometryAdapter {
   if (piVersion === undefined) return inert("Pi host version is unavailable");
-  if (piVersion !== "1.2.0" && piVersion !== "1.5.2") return inert(`Unsupported pi version: ${piVersion}`);
+  if (piVersion !== "1.2.0" && piVersion !== "1.5.2" && piVersion !== "1.6.0") return inert(`Unsupported pi version: ${piVersion}`);
   const raw = resolveReceiver(tui);
   if (!raw) return inert("Unrecognized pi renderer");
   const shape = inspectShape(raw);

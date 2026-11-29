@@ -15,6 +15,15 @@ on:
         required: false
         default: '1'
         type: string
+      diagnostic_patch:
+        description: Optional base64 test patch for this run
+        required: false
+        type: string
+      cpu_pressure:
+        description: Run five additional trials with CPU pressure
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -71,15 +80,34 @@ jobs:
           test ! -e "$rundir"
           echo "XDG_RUNTIME_DIR=" >> "$GITHUB_ENV"
 
+      - name: Apply dispatch-only diagnostic patch
+        if: inputs.diagnostic_patch != ''
+        env:
+          PATCH: ${{ inputs.diagnostic_patch }}
+        run: printf '%s' "$PATCH" | base64 --decode | git apply --include='packages/memory/src/__tests__/worker-orphan.test.ts' --include='packages/memory/src/embeddings/worker.ts'
+
       - name: Run test files
         env:
           FILES: ${{ inputs.files }}
           REPEAT: ${{ inputs.repeat }}
+          PRESSURE: ${{ inputs.cpu_pressure }}
         run: |
           status=0
+          run_trials() {
           for i in $(seq 1 "$REPEAT"); do
-            echo "::group::run $i of $REPEAT"
+            echo "::group::$1 run $i of $REPEAT"
             env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID -u SPIDER_HERDR_E2E -u SPIDER_HERDR_APP_TESTS -u SPIDER_HERDR_APP_E2E -u XDG_RUNTIME_DIR TMPDIR="$PWD/.spider/scratch/tmp" npx vitest run $FILES --maxWorkers=3 --reporter=verbose || status=1
             echo "::endgroup::"
           done
+          }
+          run_trials ordinary
+          if [ "$PRESSURE" = true ]; then
+            pids=()
+            for i in $(seq 1 "$((8 * $(nproc)))"); do
+              yes > /dev/null &
+              pids+=("$!")
+            done
+            trap 'kill "${pids[@]}" 2>/dev/null || true' EXIT
+            run_trials pressured
+          fi
           exit $status

@@ -434,13 +434,14 @@ describe('runner boundary and report', () => {
       binarySha256: '8c4c0930974e2b31978cbbb14b892cd29d5ace917f4c04ce6dfdd5573e1fe193',
     });
     // R04 is an explicit restart check; R12 remains available by ID.
-    expect(config.stories).toEqual(['R18', 'R10', 'R11']);
+    // R19 is selectable in headless but excluded from the broad profile.
+    expect(config.stories).toEqual(['R18', 'R10', 'R11', 'R19']);
     expect(new Set(config.stories).size).toBe(config.stories.length);
-    expect(config.stories.every(id => profileIds.headless.includes(id))).toBe(true);
     // @ts-ignore Vite provides import.meta.glob during test transformation.
     const definitions = await discoverScenarios(import.meta.glob('./*.test.ts'));
     const selected = selectScenarios(definitions, parseOptions(['--tier', 'headless', '--story', config.stories.join(',')], {}));
     expect(selected.map((definition: { id: string }) => definition.id)).toEqual([...config.stories].sort());
+    expect(selected.every((definition: { tiers: readonly string[] }) => definition.tiers.includes('headless'))).toBe(true);
   }, 5000);
   it('accepts the pinned Linux hc executable and rejects unknown binaries', () => {
     expect(verifyHcBinaryPin('0.1.16', '8c4c0930974e2b31978cbbb14b892cd29d5ace917f4c04ce6dfdd5573e1fe193')).toBe('0.1.16');

@@ -60,7 +60,7 @@ export function renderExecResult(details: ExecDetails, ctx: RenderCtx): string[]
   // looks like success. Show a running marker and every line streamed so far — the whole
   // point of streaming is watching it arrive, so the collapsed 1-line preview is wrong here.
   if (details.running) {
-    out.push(trim(` ${theme.fg("muted", `${uiIcon(theme.iconStyle, "running")} running…`)}`, width, ""));
+    out.push(trim(`${cardDetailIndent(theme.iconStyle)}${theme.fg("muted", `${uiIcon(theme.iconStyle, "running")} running…`)}`, width, ""));
     for (const p of details.preview ?? []) {
       out.push(trim(`${cardDetailIndent(theme.iconStyle)}${theme.fg("toolOutput", p)}`, width, ""));
     }

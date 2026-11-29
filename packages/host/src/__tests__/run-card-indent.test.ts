@@ -23,6 +23,13 @@ for (const style of ["text", "nerd"] as const) {
       expect(rows.join("\n")).not.toMatch(/ctrl\+o/iu);
     });
 
+    it("shows short and two-line tasks without a false ellipsis", () => {
+      const short = result({ run: { ...run, task: "Short task" } }, false, style);
+      expect(short.slice(1)).toEqual([`${indent}↳ Short task`]);
+      const two = result({ run: { ...run, task: "First instruction\nSecond instruction" } }, false, style);
+      expect(two.slice(1)).toEqual([`${indent}↳ First instruction`, `${indent}  Second instruction`]);
+    });
+
     it("shows all wrapped and newline-separated instructions when expanded", () => {
       const rows = result({ run: { ...run, task: `${longTask}\nFinally check the logs.` } }, true, style);
       expect(rows[1]).toMatch(new RegExp(`^${indent}↳ `));
@@ -73,6 +80,19 @@ for (const style of ["text", "nerd"] as const) {
     });
   });
 }
+
+it.each([
+  { args: { action: "todo", op: "add" }, details: { seq: 1, text: "Check the manifest\n\nThen read the logs", done: false } },
+  { args: { action: "recall" }, details: [{ category: "fact", content: "Check the manifest\n\nThen read the logs" }] },
+  { args: { action: "control", command: "memory", sub: "pending" }, details: [{ category: "fact", content: "Check the manifest\n\nThen read the logs" }] },
+])("keeps $args.action paragraphs inside the card", ({ args, details }) => {
+  for (const expanded of [false, true]) {
+    const rows = plain(renderSpiderResult({ details }, { expanded }, theme, { args }).render(80));
+    expect(rows.join(" ")).toContain("Check the manifest");
+    expect(rows.join(" ")).toContain("Then read the logs");
+    expect(rows.filter(row => row && (row.includes("\n") || !row.startsWith(" ")))).toEqual([]);
+  }
+});
 
 it("does not show an expansion hint for search results", () => {
   const rows = renderSpiderResult({ details: [{ kind: "content", title: "Guide", snippet: "Read the guide" }] }, {}, theme, { args: { action: "search" } }).render(80);

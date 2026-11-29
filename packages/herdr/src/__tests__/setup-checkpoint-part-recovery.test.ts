@@ -21,16 +21,25 @@ test.each(['upgrade undo', 'full rollback'])('%s restores the saved base termina
   const source = JSON.parse(await fs.readFile(new URL('./fixtures/herdr-0.1.12/layouts/main.json', import.meta.url), 'utf8'));
   const names = { agents: 'spider-agents', spaces: 'spider-spaces', pane: 'spider-pane', tabs: 'spider-tabs', spider: 'spider-panel', chrome: 'spider-chrome' };
   const before = { ...buildGlassLayout(source, names), terminal_padding: [14, 12] };
+  const nodes = (node: any): any[] => [node, ...(node.children ?? []).flatMap(nodes)];
+  const work = nodes(before).find(node => node.id === 'work');
+  work.children = work.children.filter((node: any) => node.id !== 'work-foot');
+  Object.assign(nodes(before).find(node => node.id === 'work-body'), { padding: 8, gap: 8 });
+  Object.assign(nodes(before).find(node => node.id === 'main').content.pane, { gap: 8, radius: 12 });
+  nodes(before).find(node => node.id === 'panel').radius = 12;
   await put(f.paths.layout, JSON.stringify(before));
   const stage = f.parts.stageLook;
   f.parts.stageLook = async (request, context, mode) => (await stage(request, context, mode)).map(file => file.path === f.paths.layout
     ? { ...file, bytes: Buffer.from(JSON.stringify(buildGlassLayout(source, names, JSON.parse(context.previousLayout!.toString())))) }
     : file);
   await setupHerdr({ ...f.request, replaceChanged: true }, f.parts);
-  expect(JSON.parse(await fs.readFile(f.paths.layout, 'utf8')).terminal_padding).toEqual([14, 6]);
+  const installed = JSON.parse(await fs.readFile(f.paths.layout, 'utf8'));
+  expect(installed.terminal_padding).toEqual([6, 6]);
+  expect(nodes(installed).find(node => node.id === 'work-foot')).toMatchObject({ size: { px: 6 } });
+  expect(nodes(installed).find(node => node.id === 'main').content.pane).toMatchObject({ gap: 0, radius: 0 });
   if (method === 'upgrade undo') await undoHerdrUpgrade(f.request, f.parts);
   else await rollbackHerdr(f.request, f.parts);
-  expect(JSON.parse(await fs.readFile(f.paths.layout, 'utf8')).terminal_padding).toEqual([14, 12]);
+  expect(JSON.parse(await fs.readFile(f.paths.layout, 'utf8'))).toEqual(before);
 });
 
 test('N3 layout undo removes new mod references while retaining unrelated layout edits', async () => {

@@ -38,6 +38,10 @@ it("joins cards and routes clicks on repeated cached pi 1.6 layouts", () => {
   expect(container.handleMouse({ type: "click", button: "left", x: 0, y: 3, width: 10, height: 6 })).toEqual({ handled: true });
   expect(clicks).toEqual(["second:0"]);
   expect(childLines.lines).toEqual(["top", "first", "bottom", "", "top", "second", "bottom"]);
+  clicks.length = 0;
+  container.render(); // A later render can bypass the card decorator after reload.
+  container.handleMouse({ type: "click", button: "left", x: 0, y: 4, width: 10, height: 7 });
+  expect(clicks).toEqual(["second:0"]);
 });
 
 it("preserves child mouse coordinates when a cached card owns its spacer", () => {

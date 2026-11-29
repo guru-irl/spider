@@ -96,7 +96,7 @@ beforeAll(() => {
   cpSync(join(piPackage, "package.json"), join(pi, "package.json"));
   const nestedDependencies = join(piPackage, "node_modules");
   if (existsSync(nestedDependencies)) symlinkSync(nestedDependencies, join(pi, "node_modules"), "dir");
-  if (existsSync(patch)) execFileSync("python3", [patch, "--root", dist, "--backup-dir", backup]);
+  execFileSync("python3", [patch, "--root", dist, "--backup-dir", backup]);
   const file = join(root, "probe.mjs");
   writeFileSync(file, probe);
   results = JSON.parse(execFileSync(process.execPath, [file, JSON.stringify(cases)], {
@@ -164,7 +164,7 @@ it("backs up stock Pi and reports that the patch is applied without rewriting on
 it("refuses an unknown Pi layout before changing any target or creating a backup", () => {
   const unsupported = join(root, "unsupported");
   const backupDir = join(root, "unsupported-backup");
-  cpSync(join(piPackage, "dist"), unsupported, { recursive: true });
+  cpSync(backup, unsupported, { recursive: true });
   writeFileSync(join(unsupported, "cli/session-picker.js"), "unsupported Pi picker");
   const result = spawnSync("python3", [patch, "--root", unsupported, "--backup-dir", backupDir], { encoding: "utf8" });
   expect(result.status).toBe(1);

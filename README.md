@@ -349,6 +349,8 @@ See [Herdr integration](docs/guide/herdr.md) for setup, configuration, the sideb
 
 ## Troubleshooting
 
+If you use Pi 1.5.2, an [optional local patch](docs/guide/pi-resume-by-name.md) lets `pi --resume <name>` open a session by display name instead of sending the name as a prompt.
+
 If native modules fail or report a Node ABI mismatch, check [Requirements](#requirements).
 For a linked clone, run `npm rebuild better-sqlite3` inside the clone, restart pi, and run `/doctor`.
 A later `npm ci` replaces the manual rebuild, so keep the Node version consistent.

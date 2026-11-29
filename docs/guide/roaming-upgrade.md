@@ -4,6 +4,30 @@ The v0 service cannot finish work left by the old roaming service. Do not
 replace a service while that work is pending or its state cannot be verified.
 This procedure does not authorize a rollout or a repair.
 
+## Retire old pair connections before choosing the release
+
+Use the saved pre-cut release and each machine owner to inventory the affected
+endpoints and roots before selecting the new release.
+
+1. Quiesce old pair work. Account for pending messages, unknown outcomes, and
+   revoked generations on every affected endpoint.
+2. Verify that no old pair routes, pair-owned units or processes, or authorized
+   pair keys remain. A process, route, or key on another machine can outlive the
+   local files.
+3. Record closure before any approved archive. Preserve the old queue, route
+   ledger, operation journal, and SQLite sidecars in an owned offline backup.
+   Use a consistent storage snapshot after the writers are quiescent.
+4. If you cannot prove retirement on either endpoint or verify its host
+   resources, defer the affected set. Recheck every affected root before a
+   later cut.
+
+The new release blocks on retained pair state even when the old flag is disabled
+or the queue is empty or contains only terminal records. The upgrade guard does
+not open the queue, erase the state, or migrate it. Existing doctor diagnostics
+may read a private queue snapshot. An unverified inventory is not clearance.
+Do not clear a flag, move files, start an old service, or use `forget` to make the
+check pass. Archive work requires separate approval.
+
 ## Inspect every affected machine
 
 1. Keep the Mac and affected peers reachable. Keep a copy of the pre-cut

@@ -280,7 +280,7 @@ it("reports cli-timeout when the fixed probe exceeds its deadline", async () => 
   expect(vi.getTimerCount()).toBe(0);
 }, 5000);
 
-const exactBox = { name: "build-box", id: "box-core", state: "connected", host: "build-box", target: "demo@build-box" };
+const exactBox = { name: "build-box.invalid", id: "box-core", state: "connected", host: "build-box.invalid", target: "demo@build-box.invalid" };
 it.each([
   { rows: [exactBox], error: null },
   { rows: [{ ...exactBox, name: "other-box" }], error: "machine-not-found" },
@@ -292,7 +292,7 @@ it.each([
   vi.mocked(coreClient.invokeCli).mockImplementation(async (_binary, argv) => argv[0] === "server"
     ? { core: { id: "local-core" }, version: "0.1.16" } : { machines: rows });
   expect(observeProvisionRoute).toBeTypeOf("function");
-  const observation = observeProvisionRoute({ binary: "/fixture/hc", env: f.env }, "build-box");
+  const observation = observeProvisionRoute({ binary: "/fixture/hc", env: f.env }, "build-box.invalid");
   if (error) await expect(observation).rejects.toMatchObject({ code: error });
   else await expect(observation).resolves.toEqual({ local: "local-core", remote: "box-core" });
   expect(f.calls).toEqual([]);

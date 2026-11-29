@@ -156,7 +156,7 @@ it("only public doctor accepts drained-offline evidence for an enabled v0 box", 
   expect(legacy).not.toContainEqual(expect.objectContaining({ reason: expect.stringMatching(/^intercom-broker-offline:/) }));
 });
 
-const base = ["roam", "provision", "build-box"];
+const base = ["roam", "provision", "build-box.invalid"];
 const paths = ["--node", "/home/demo/bin/node", "--hc", "/home/demo/bin/hc", "--box-root", "/home/demo/roaming",
   "--npm-prefix", "/home/demo/runtime", "--agent-dir", "/home/demo/agent"];
 const enroll = [...base, "--enroll", ...paths, "--use-destination-auth", "--operation-id", "first-op", "--core-unit", "herdr-core.service", "--yes"];
@@ -197,7 +197,7 @@ it("reports the first provision's installed CLI in JSON and gives a box command 
     return { code: 0, reason: "installed-hosting-disabled", operationId: "first-op", home: null, epoch: null,
       repairCommand: null, value: { hostingReady: false, permissionTightenings: 0, installedCli: response, remoteDiagnostics: "private trace" } };
   });
-  expect(parsePublicControl(enroll)).toEqual({ kind: "provision", machine: "build-box", options: enroll.slice(3) });
+  expect(parsePublicControl(enroll)).toEqual({ kind: "provision", machine: "build-box.invalid", options: enroll.slice(3) });
   const good = await invoke([...enroll, "--json"]);
   expect(good.code).toBe(0);
   expect(oneJson(good.out)).toMatchObject({ operationId: "first-op", value: { hostingReady: false, installedCli } });
@@ -209,7 +209,7 @@ it("reports the first provision's installed CLI in JSON and gives a box command 
   expect(text.out.join("").split("\n")).toContain(`SPIDER_GLOBAL_ROOT=/home/demo/roaming SPIDER_ROAM_PI=/home/demo/runtime/bin/pi /home/demo/bin/node ${installedCli} roam enable`);
   expect(text.out.join("")).toMatch(/from a terminal of the box's enrolled Herdr core/);
   expect(text.out.join("")).not.toContain("private trace");
-  expect(run.mock.calls[0][0]).toMatchObject({ root: f.root, target: "build-box", operationId: "first-op", useDestinationAuth: true, yes: true,
+  expect(run.mock.calls[0][0]).toMatchObject({ root: f.root, target: "build-box.invalid", operationId: "first-op", useDestinationAuth: true, yes: true,
     enroll: { node: "/home/demo/bin/node", core: "/home/demo/bin/hc", globalRoot: "/home/demo/roaming", npmPrefix: "/home/demo/runtime",
       agentDir: "/home/demo/agent", coreUnit: "herdr-core.service" } });
   for (const unsafe of ["relative/cli.mjs", "/home/demo/cli.mjs\nprivate", `/${"x".repeat(4096)}`]) {

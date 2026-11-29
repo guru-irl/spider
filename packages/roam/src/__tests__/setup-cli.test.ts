@@ -76,6 +76,13 @@ it("prints a fixed next step when setup needs an hc path", async () => {
   expect(oneJson(structured.out)).toMatchObject({ reason: "setup-hc-required", value: null });
 });
 
+it("documents that --json must come last for setup", async () => {
+  const f = fixture();
+  expect((await invoke(["roam", "--help"])).out.join("")).toMatch(/--json must come last/);
+  expect((await invoke(["roam", "setup", "--json", "--hc", f.binary])).code).toBe(2);
+  expect(existsSync(f.root)).toBe(false);
+});
+
 it.each([["--hc"], ["--hc", "relative"], ["--hc", "/bin/hc", "--hc", "/bin/hc"], ["extra"], ["--json"]])(
   "refuses malformed public setup without touching the root: %j", async (...args) => {
     const f = fixture();

@@ -83,8 +83,8 @@ const HELP = `Usage: spider <command>
   spider roam relocate <session> <machine>
   spider roam set-home <session> <machine> --force
 
-For other controls, add --json at the end for machine-readable output.
-Stop and Start accept their flags in any order. Use -- before a session name starting with a dash.
+For machine-readable output, --json must come last except with stop and start.
+Stop and start accept their flags in any order. Use -- before a session name starting with a dash.
 For sync or doctor, use -- <machine> or --machine <machine> for names starting with a dash.
 Prefer --use-destination-auth --yes for a destination that is already signed in.
 This mode selects no hub agent files, including auth, models, settings, and skills.

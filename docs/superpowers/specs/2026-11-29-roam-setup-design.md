@@ -8,24 +8,27 @@ All source line numbers below refer to `70ce40fca288d8684fb6c9196b0849e3e5a3771d
 
 ```sh
 # On the Mac, in the same Herdr core context throughout.
-# Omit --hc if this Spider root already has a matching Herdr config.
-spider roam setup --hc /opt/herdr/bin/hc --json
+# If the root has no Herdr config, use: spider roam setup --hc /opt/herdr/bin/hc --json
+spider roam setup --json
 spider roam doctor --json
 spider roam enable --json
 spider roam provision build-box --enroll --node /opt/node/bin/node --hc /opt/herdr/bin/hc \
   --box-root /home/box-user/spider-roam --npm-prefix /home/box-user/spider-runtime \
-  --agent-dir /home/box-user/.pi/agent --use-destination-auth --yes --json
+  --agent-dir /home/box-user/.pi/agent --use-destination-auth --yes
 
-# On build-box, in the enrolled core context. Set installed_cli to
-# value.installedCli from the Mac's provision output.
+# On the box, run these from a terminal of its enrolled Herdr core.
+# Set installed_cli to the path on the Installed CLI line from provision.
+# If you added --json to provision, use value.installedCli instead.
 export SPIDER_GLOBAL_ROOT=/home/box-user/spider-roam
 export SPIDER_ROAM_PI=/home/box-user/spider-runtime/bin/pi
 /opt/node/bin/node "$installed_cli" roam enable --json
 /opt/node/bin/node "$installed_cli" roam doctor --json
 
-# Map existing Git checkouts of the same repository on each machine.
+# Map existing Git checkouts on both machines. These commands print text unless you add --json.
 /opt/node/bin/node "$installed_cli" roam repo map demo-repo /path/to/box/checkout
-# Back on the Mac:
+# Back on the Mac after box enable:
+# Optional. Without it, doctor may report sync failures for up to 2 minutes.
+spider roam sync build-box
 spider roam repo map demo-repo /path/to/mac/checkout
 spider roam doctor --json
 # Select a running Pi session from the Mac checkout.
@@ -64,7 +67,7 @@ An `add` command that writes a normal peer before installation makes `enable` tr
 2. **`enable` on the Mac.** Use the existing service and capture writers. Full 952B still runs before participation or service changes. On a clean root there are no peers during this enable. Do not use old Intercom or call provision from enable.
 3. **`provision <box> --enroll` on the Mac.** Select the exact connected name and verify distinct local and remote core IDs with the existing transport. Under `roam-configuration`, reserve the first box in `roam/setup-peer.json` at `0600`. Record version 1, hub UUID, alias, both core IDs, approved destination paths and optional unit, a new box UUID, and the supplied or generated operation ID. This is not an enrolled peer. Identical retries reuse the reservation. Refuse changed inputs or a second box. A known missing or ambiguous route is refused; changing or unavailable evidence is unknown. Reuse the per-UUID provision lock and journal. Bind inventory, approval, claim and installer calls to the same core pair and operation. At claim, accept only an absent or empty private root, a partial identity creation with only the claim writer's private temporary state, or an already matching identity. Do not adopt occupied roots or replace a core pin. Keep the existing restrictions on home, paths and sign-in.
 4. **Finish box state within provision.** Reuse the claim and enrollment writers for `machine.json`, box `config.json`, and `core.json`. After the pinned release and shim have switched over, use the same resolved, fenced provision transport to execute that release's private `--global-root <root> roam agent --v0 setup`. Use at most 16 KiB of exact JSON on stdin: `{version:1,machineId,hubMachineId,coreId,agentDir}`. Check both UUIDs, the observed core and existing pin, the installed release and agent directory. Under the box's `roam-configuration` lock, initialize or verify the DB as above and create the matching core-only Herdr config and box route. Use the pin's config home and the destination home's `.bashrc` reference. Return `{version:1,kind:"v0-setup",machineId,hubMachineId,coreId}` only after verifying the state. An interrupted switchover replay also repeats this step. Do not repair pair units, start a broker or supervise the box during provision. Leave its enabled flag alone, including on an already completed retry. Keep existing install verification and readiness reporting. An install without a running Pi can still return `installed-hosting-disabled`. Provision without `--enroll` keeps its participation behavior (`packages/roam/src/provision-adapter.ts:248-263`, `packages/roam/src/provision.ts:198-247`, `packages/roam/src/production-provision.ts:24-35,79-86`).
-5. **Publish the peer.** After verifying the box receipt, `persistProvisionPeer` rechecks the reservation, revocation and both hub files under `roam-configuration`. Write the peer to `roam/config.json`, then add its direct route. Only an empty or already matching hub route is valid. Do not overwrite another route or touch the Mac enabled flag. A crash between writes leaves a prepared peer without an Intercom route. Retry fills that route before reporting success. Report the first-provision operation ID and `value.installedCli`, derived from the verified release, not arbitrary remote output. A completed retry still verifies the publication and never re-enrolls a forgotten peer. Ordinary traffic uses only validated, non-revoked config peers. The live hub must reread them for control and transport and schedule sync for a new peer on its existing config tick. Today both the roster and the transport are pinned at startup and an empty roster schedules nothing (`packages/roam/src/relocate/runtime.ts:83-118,374-389`, `packages/roam/src/transport.ts:119-133,159-184`, `packages/roam/src/sync.ts:440-464`). Keep existing route and core checks. Do not restart the hub or change the home protocol.
+5. **Publish the peer.** After verifying the box receipt, `persistProvisionPeer` rechecks the reservation, revocation and both hub files under `roam-configuration`. Write the peer to `roam/config.json`, then add its direct route. Only an empty or already matching hub route is valid. Do not overwrite another route or touch the Mac enabled flag. A crash between writes leaves a prepared peer without an Intercom route. Retry fills that route before reporting success. Report the first-provision operation ID and `value.installedCli`, derived from the verified release, not arbitrary remote output. A completed retry still verifies the publication and never re-enrolls a forgotten peer. Ordinary traffic uses only validated, non-revoked config peers. The live hub must reread them for control and transport and schedule sync for a new peer on its existing config tick. The runtime supplies `get enrolled()` to the transport so each lookup reads the current roster. `TransportOptions.enrolled` remains a read-only peer array (`packages/roam/src/relocate/runtime.ts:83-118,374-389`, `packages/roam/src/transport.ts:119-133,159-184`, `packages/roam/src/sync.ts:440-464`). Keep existing route and core checks. Do not restart the hub or change the home protocol.
 6. **`enable` on the box.** Run it locally with the installed CLI, Node, root, Pi path and pinned core context. The existing service installer runs the full legacy inventory and enables capture before starting the v0 unit. Provision and setup retries never start or restart that unit. Use `doctor` to check the core pin and service, then map the repository and relocate. A setup result or enabled flag does not prove a running service.
 
 New owned directories are `0700`. New JSON, DB, and SQLite sidecars are `0600`; keep the DB privately created before opening SQLite, including when npm did not create it. Validate existing file type, owner, mode, single hard link, canonical ancestry, and bounds before using or replacing data. Refuse symlinks, special files, and conflicting configuration rather than repairing them silently. Use private same-directory exclusive temps, file and directory `fsync`, and atomic link for first publish or rename for a checked update (`packages/herdr/src/sessions/registry.ts:34-66,236-285`). Revalidate under the existing `roam-configuration` lock. Provision holds its per-UUID lock around install and takes the hub config lock only for short publication. Don't hold the config lock across remote I/O. Use a single private box writer under the box lock; the existing target-bound remote intent covers its provisioning call. `enable` does not use a pending reservation.
@@ -81,7 +84,7 @@ A bridge proof, unclassified entry, unsafe directory, changing snapshot or nonem
 
 ## Doctor, outputs, and scope
 
-Public local `doctor` adds `intercom-move-port-unavailable` as a block whenever enabled roaming has old `intercom.enabled=false`. V0 requires exactly that value. Remove the obsolete v0 blocker. Keep the full legacy inventory, DB/identity, core-pin, service, and consumer checks. Keep v0 route parsing and report absent or invalid optional Intercom routes as its existing information or warning, not as a request to enable federation. For v0 box doctor, an otherwise safe root with unique installed settings, proved empty/absent old pending asks, and no active broker is an offline warning. Keep blocks for unsafe or incompatible brokers, duplicate settings, unknown pending asks, and real legacy state. Doctor does not start a broker; do not change legacy-private startup or the provision verifier (`packages/roam/src/cli.ts:749-767`, `packages/roam/src/local-diagnostics.ts:554-565,765-794`, `packages/roam/src/intercom-readiness.ts:156-205`).
+Public local `doctor` no longer reports `intercom-move-port-unavailable` as a blocker when roaming is enabled with legacy Intercom disabled. V0 does not use the legacy move port.
 
 | Status | New setup and first-provision behavior |
 | --- | --- |

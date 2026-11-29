@@ -14,11 +14,7 @@ accent in `dracula-plus-glass`. The remaining edge cells use the strip
 color. Scrolled edges show a dim hidden-line count beside the half-cell bar.
 Keep Pi's cursor, completion menu, and keys.
 
-Sent messages use the same accent bar as the editor, without an outline or
-timestamp. A one-line message takes one text row with a half-row edge above and
-below, at rest and on hover. Place the accent `❯` before the first text row and
-align wrapped text under that row's text. Keep Pi's Markdown and OSC 133
-markers. `ui.inputBand: false` restores Pi's editor and message styling.
+Sent messages use the accent in the right half of column zero: `▗`, `▐`, and `▝`. Leave one full cell between the bar and the accent `❯`, and align wrapped text under the first row's text. A one-line message takes one text row with a half-row edge above and below, at rest and on hover. Keep Pi's Markdown and OSC 133 markers. `ui.inputBand: false` restores Pi's editor and message styling. The editor retains its left-half bar.
 
 Queued steering and follow-up messages use the same strip and half-cell bar as input, with a dim bar and hourglass in place of the sent-message caret. Render every queued band as a top half-edge followed by a content row, with no bottom edge. The top edge separates adjacent queued bands by half a row and leaves half a row after plain content. Leave one blank row before the dock. Keep Pi's queue ordering and truncation. Hide the edit hint for the recognized queue display, and preserve Pi's spacer and hint in the fallback. In fullscreen, a click on any queued band runs Pi's dequeue action, restoring all queued messages to the editor. The keyboard dequeue shortcut remains available. Do not add a transcript status line when a message is queued during compaction.
 
@@ -40,15 +36,7 @@ Cache warms between user prompts share one dim notice. Move it below intervening
 
 ## Card layout
 
-1. Pi owns the transcript spacer and the default tool box. Notification renderers
-   return their box without another spacer. Join adjacent half edges of tool,
-   Spider notification, organism, and compaction cards, including across empty
-   assistant turns. Join a Spider card to the half-edged sent-message band too.
-   Keep Pi's spacing around plain or unboxed content. In fullscreen, a reply's
-   copy outline shares its seam with the next Spider card. Use Pi's `outputPad`
-   when supplied. The fallback is one column. Replace blank top and bottom
-   padding with half edges. Remove blank content rows next to the edges. Keep
-   one cell of fill on each side by default, with no outline.
+1. Pi owns the transcript spacer and the default tool box. Notification renderers return their box without another spacer. Between adjacent tinted cards or sent-message bands, remove the spacer and the lower block's top edge; the upper block's bottom edge is the whole half-line gap, including across empty assistant turns. A tinted block's half edge is also the whole gap to adjacent plain or unboxed content; remove Pi's spacer on either side. In fullscreen, a reply's copy outline shares its seam with the next Spider card. Use Pi's `outputPad` when supplied. The fallback is one column. Replace blank top and bottom padding with half edges. Remove blank content rows next to the edges. Draw a status bar with `▗`, `▐`, and `▝` in the right half of column zero and leave one full cell before the content. Use `dim` for ordinary cards, `accent` for compaction, `warning` for warning and question escalations, and `error` for blocked escalations. Exec and subagent run cards use `dim` while running, `success` on success, and `error` on failure. Cancelled or killed runs stay `dim`. The sent-message band uses the same bar glyphs in the accent. Keep one cell of fill on the right by default, with no outline.
 2. A title is `<logo> <bold command>[ · details]`. Do not add `spider` to the
    title. Italics identify agent roles only, including roles in rows and overlays.
 3. Align status markers under the logo. Align detail rows under the title text,

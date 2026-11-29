@@ -161,7 +161,7 @@ export function installCompactionCard(host: InputBandHost, options: Options): ()
       if (state.layout) {
         states.set(this, state);
         state.layout.container.children = state.layout.styled;
-        if (bindHalfBox(this, () => !!slot.options && states.get(this)?.layout?.owner === slot.options)) return this.render(width);
+        if (bindHalfBox(this, () => !!slot.options && states.get(this)?.layout?.owner === slot.options, glyph => opts!.theme().fg("accent", glyph))) return this.render(width);
       }
       return nativeRender.call(this, width);
     };

@@ -37,9 +37,9 @@ test.each([false, true])('adjacent viewer cards have chat half-edges with hidden
   expect(second).toBeGreaterThan(first);
   expect(secondResult).toBeGreaterThan(second);
   expect(rows[firstCall - 1]).toBe('▄'.repeat(40));
-  expect(rows.slice(first + 1, second)).toEqual(['▀'.repeat(40), '▄'.repeat(40)]);
+  expect(rows.slice(first + 1, second)).toEqual(['▀'.repeat(40)]);
   expect(rows[secondResult + 1]).toBe('▀'.repeat(40));
-  for (const index of [firstCall - 1, first + 1, first + 2, secondResult + 1]) {
+  for (const index of [firstCall - 1, first + 1, secondResult + 1]) {
     expect(rendered[index]).toMatch(/^\x1b\[(?:38;2;\d+;\d+;\d+|38;5;\d+|3[0-7]|9[0-7])m[▄▀]{40}\x1b\[39m$/);
   }
 });
@@ -57,8 +57,7 @@ test('generic fallback and native edit headers use half-edges', () => {
   const rows = plain(view.render(40));
   const edit = rows.findIndex(row => row.includes('edit a.txt'));
   expect(edit).toBeGreaterThan(1);
-  expect(rows[edit - 2]).toBe('▀'.repeat(40));
-  expect(rows[edit - 1]).toBe('▄'.repeat(40));
+  expect(rows[edit - 1]).toBe('▀'.repeat(40));
   expect(rows[edit + 1]).toBe('▀'.repeat(40));
 });
 
@@ -74,7 +73,7 @@ test('clicking the joined second card expands that card, not the first', () => {
   expect(after).toContain(' second expanded');
 });
 
-test('visible non-tool content keeps its separator before the next tool', () => {
+test('visible non-tool content uses the next tool half-edge as its gap', () => {
   const view = viewer(false);
   view.notice('Status update');
   view.live({ type: 'tool_execution_start', toolCallId: 'third', toolName: 'third', args: {} });
@@ -82,10 +81,10 @@ test('visible non-tool content keeps its separator before the next tool', () => 
   const note = rows.findIndex(row => row.includes('Status update'));
   const third = rows.indexOf(' third');
   expect(note).toBeGreaterThanOrEqual(0);
-  expect(rows.slice(note + 1, third)).toEqual(['', '▄'.repeat(40)]);
+  expect(rows.slice(note + 1, third)).toEqual(['▄'.repeat(40)]);
 });
 
-test('a self-rendered tool without card edges keeps its separators', () => {
+test('a self-rendered tool without card edges uses adjacent half-edges', () => {
   const view = createPiRunView({
     ui: { requestRender() {} } as never, runName: 'test', ownerName: null, cwd: '/work/project', themeName: 'dark',
     builtInRenderers: name => name === 'raw' ? { renderShell: 'self', renderCall: () => new Text('raw output', 0, 0) }
@@ -97,7 +96,7 @@ test('a self-rendered tool without card edges keeps its separators', () => {
   const rows = plain(view.render(40));
   const raw = rows.indexOf('raw output');
   expect(raw).toBeGreaterThanOrEqual(0);
-  expect(rows.slice(raw - 2, raw + 4)).toEqual(['▀'.repeat(40), '', 'raw output', '', '▄'.repeat(40), ' last']);
+  expect(rows.slice(raw - 1, raw + 3)).toEqual(['▀'.repeat(40), 'raw output', '▄'.repeat(40), ' last']);
 });
 
 test('joined cards forward child clicks at original coordinates and leave off-target clicks to Pi', () => {

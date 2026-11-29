@@ -23,7 +23,8 @@ test('setup owns and verifies the brand clone, repeats without writes and restor
   const installed = await readFile(path, 'utf8');
   expect(JSON.parse(await readFile(join(f.h.directories.app, 'mods/spider-chrome/mod.json'), 'utf8')).clonedFrom).toEqual({ name: 'workspace-chrome', version: '0.1.12' });
   expect(installed).not.toContain('window()?.platform === "macos"');
-  expect((installed.match(/false/g) ?? []).length).toBeGreaterThanOrEqual(3);
+  expect(installed).toContain('tooltip("Expand sidebar")');
+  expect(installed).toContain('mods/spider-chrome/spider-wordmark.svg');
   expect(await readFile(join(f.h.directories.app, 'mods/workspace-chrome/main.js'))).toEqual(original);
   expect((await setupHerdr(f.request, f.parts)).writes).toEqual([]);
   const doctor = await f.ports.doctorParts(f.request);

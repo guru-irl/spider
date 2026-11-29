@@ -6,6 +6,16 @@ import { visibleWidth } from "@earendil-works/pi-tui";
 const id: ThemeAdapter = { fg: (_t, s) => s, bg: (_t, s) => s, bold: (s) => s, glyph: "🕸" };
 
 describe("exec renderer", () => {
+  it.each(["running", "collapsed", "expanded"])("filters %s output while retaining SGR", mode => {
+    const text = "before\x1b]52;c;dGVzdA==\x07\x1b[2J\x1b[31mred\x1b[0m\x1b";
+    const details = { kind: "exec" as const, commands: [], ok: true, exitCode: 0, outLines: 1, preview: [text],
+      running: mode === "running", expandedOutput: { rows: [{ stream: "stdout" as const, text }], hidden: 0 } };
+    const output = renderExecResult(details, { theme: id, width: 100, expanded: mode === "expanded" }).join("\n");
+    expect(output).toContain("before\x1b[31mred\x1b[0m");
+    expect(output).not.toContain("dGVzdA==");
+    expect(output.replace(/\x1b\[[0-9;]*m/g, "")).not.toMatch(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/);
+  });
+
   it.each([false, true])("aligns under the command title, with a two-line collapsed preview (expanded=%s)", expanded => {
     const commands = Array.from({ length: 8 }, (_, i) => `echo line ${i + 1}`);
     const lines = renderExecCall({ kind: "batch", commands }, { theme: id, width: 40, expanded });

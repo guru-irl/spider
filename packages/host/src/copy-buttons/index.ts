@@ -6,7 +6,7 @@
 import type { ToolExecutionComponent, AssistantMessageComponent, ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { type Spacer, type Component, type Markdown, type TUI, type TuiMouseEvent, type TuiMouseEventResult, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import type { Token } from "marked";
-import { icon, isHalfEdge, REPLY_FRAME as FRAME, type IconStyle } from "@spider/ui";
+import { icon, isHalfEdge, terminalOutput, REPLY_FRAME as FRAME, type IconStyle } from "@spider/ui";
 import { layoutBlocks, markBlockEnd, replyTarget, sourceBoundaries, stripBlockMarkers, type BlockLayout, type CopyTarget } from "./block-layout.js";
 import { formatMessageTime } from "../message-time.js";
 import { isSpiderMessageOrEntry } from "../input-band/card-identity.js";
@@ -176,7 +176,7 @@ function handleMarkdownMouse(slot: MarkdownBinding, state: State, event: TuiMous
   const { target, format } = hit;
   const done: Copied = { target, format };
   try {
-    void state.options.copy(format === "md" ? target.md : target.text()).then(() => {
+    void state.options.copy(terminalOutput(format === "md" ? target.md : target.text(), false)).then(() => {
       if (!state.enabled || slot.content !== content) return;
       slot.copied = done;
       state.options.requestRender();

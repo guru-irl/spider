@@ -34,7 +34,7 @@ export interface Inventory {
 }
 
 /** Null means an older completed operation did not record the count. */
-export interface ProvisionResult { hostingReady: boolean; permissionTightenings: number | null; privateModeRepairs?: readonly AgentPrivateModeRepair[] }
+export interface ProvisionResult { installedCli?: string; hostingReady: boolean; permissionTightenings: number | null; privateModeRepairs?: readonly AgentPrivateModeRepair[] }
 export type ProvisionRequest = {
   operation: Operation; peer: Peer; selected: readonly string[]; includeAuth: boolean; requireDestinationAuth?: boolean; confirmedProviders: readonly string[];
   expectedAuthBytes?: number; expectedFiles?: readonly SelectedFileMetadata[]; expectedSelectionDigest?: string; replaceCorePin?: boolean;

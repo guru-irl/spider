@@ -5,6 +5,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { RELEASE_ENTRIES, releaseRequestDigest, type ReleaseArguments } from "../release-request";
 import { beginRelease, finishRelease, inspectRelease } from "../release-receipt";
+import { openDb } from "@spider/db-core";
 import { createReplica } from "@spider/db-core/testutil";
 import { main } from "../cli";
 import * as transportModule from "../transport";
@@ -12,10 +13,16 @@ import * as hubModule from "../production-hub";
 import * as provisionModule from "../provision";
 import { DEFAULT_LIMITS } from "../contracts";
 import { openJournal } from "../journal";
-import { confirmProvision, pinProvisionRelease, stageProvisionRelease } from "../provision-cli";
+import { confirmProvision, pinProvisionRelease, runProvisionCli, stageProvisionRelease, type ProvisionCliRequest } from "../provision-cli";
 import { healthyInventory, inventoryEnvelope } from "./bootstrap-fixture";
-import { BOOTSTRAP_AGENT_DIRECTORY_SCRIPT, BOOTSTRAP_IDENTITY_SCRIPT, BOOTSTRAP_SCRIPT, BOOTSTRAP_SETTINGS_SCRIPT } from "../bootstrap-script";
+import { BOOTSTRAP_HOME_SCRIPT, BOOTSTRAP_AGENT_DIRECTORY_SCRIPT, BOOTSTRAP_IDENTITY_SCRIPT, BOOTSTRAP_SCRIPT, BOOTSTRAP_SETTINGS_SCRIPT } from "../bootstrap-script";
 import { getProvisionRemoteScript, UnsupportedProvisioningNodeError } from "../provision-remote-script";
+import { readFirstBoxReservation } from "../provision-first-box";
+import { readLocalIdentity } from "../runtime";
+import { readV0Routes } from "../relocate/intercom-routes";
+import { revokeMachine } from "../revocation";
+import { HerdrError } from "@spider/herdr/client/parse";
+import * as registry from "@spider/herdr/sessions/registry";
 import * as bytesClient from "../../../herdr/src/client/bytes";
 import * as coreClient from "../../../herdr/src/client/hc";
 import * as liveness from "../../../herdr/src/client/liveness";
@@ -618,3 +625,176 @@ it("pins the release hash across retry and refuses a symlink override", async ()
   const link = join(f.root, "linked.tgz"); symlinkSync(f.release, link);
   await expect(pinProvisionRelease(link, 1024)).rejects.toThrow("release");
 }, 5000);
+
+function firstBoxFixture(ordinary = false) {
+  const f = fixture(), agent = join(f.root, "agent"), herdr = join(f.root, "herdr"), routeFile = join(f.root, "roam", "intercom-v0.json");
+  mkdirSync(herdr, { mode: 0o700 }); mkdirSync(agent, { mode: 0o700 });
+  const paths = { node: "/home/demo/bin/node", core: "/home/demo/bin/hc", globalRoot: "/home/demo/spider",
+    agentDir: "/home/demo/agent", npmPrefix: "/home/demo/runtime", coreUnit: "herdr-core.service" };
+  const target = "build-box", releaseHash = createHash("sha256").update("release-one").digest("hex");
+  const installedCli = `${paths.npmPrefix}/spider-releases/${releaseHash}/node_modules/@guru-irl/spider/dist/roam/cli.mjs`;
+  const peer = { machineId: f.request.machineId, alias: target, node: paths.node, core: paths.core, globalRoot: paths.globalRoot,
+    agentDir: paths.agentDir, coreUnit: paths.coreUnit, pi: `${paths.npmPrefix}/bin/pi`, cli: installedCli };
+  writeFileSync(join(f.root, "roam", "machine.json"), JSON.stringify({ machineId: HUB }), { mode: 0o600 });
+  writeFileSync(join(f.root, "roam", "config.json"), JSON.stringify({ enabled: true, role: "hub", machineId: HUB, hubMachineId: HUB,
+    peers: ordinary ? [peer] : [], coreUnit: "launchd" }), { mode: 0o600 });
+  const writeRoutes = (value: unknown = { version: 1, sendTo: [], acceptFrom: [] }) => writeFileSync(routeFile, JSON.stringify(value), { mode: 0o600 });
+  writeRoutes();
+  writeFileSync(join(herdr, "config.json"), JSON.stringify({ mode: "core-only", enabled: true,
+    core: { binary: "/fixture/hc", config: "/fixture/core.toml" }, globalRoot: f.root, agentDirectory: agent, shellRc: "/fixture/.zshrc", machines: [] }), { mode: 0o600 });
+  vi.stubEnv("PI_CODING_AGENT_DIR", agent); vi.stubEnv("HC_SOCKET", join(process.env.SPIDER_GLOBAL_ROOT!, "first-box-hc.sock")); vi.stubEnv("HC_SESSION", "first-box");
+  const remote = { claimed: ordinary ? f.request.machineId : null as string | null, coreId: "remote-core", enabled: false,
+    prepared: false, installs: 0, loseSetup: false, afterSetup: (_machineId: string) => {}, actions: [] as string[] };
+  const envelope = (value: unknown) => Buffer.from(JSON.stringify(value));
+  vi.spyOn(liveness, "requireCoreAvailable").mockResolvedValue(undefined);
+  vi.spyOn(coreClient, "invokeCli").mockImplementation(async (_binary, argv) => {
+    if (argv[0] === "server") return { core: { id: "local-core" }, version: "0.1.16" };
+    if (argv[0] === "machine") return { machines: [{ name: target, state: "connected", id: remote.coreId }] };
+    if (argv[0] === "file") return { ok: true };
+    if (argv[0] === "run") { remote.installs++; remote.actions.push("install-release"); return { address: "build-box/t1" }; }
+    throw new Error("unexpected Herdr command");
+  });
+  vi.spyOn(bytesClient, "invokeBytes").mockImplementation(async (_binary, argv, _env, options) => {
+    if (argv.includes("cat")) return envelope({ machineId: remote.claimed });
+    if (argv.includes(BOOTSTRAP_HOME_SCRIPT)) return envelope("/home/demo");
+    if (argv.includes(BOOTSTRAP_AGENT_DIRECTORY_SCRIPT)) return envelope({ version: 1, kind: "agent-directory", value: "default" });
+    if (argv.includes(BOOTSTRAP_SETTINGS_SCRIPT)) return envelope({ version: 1, kind: "settings-preview", value: { fingerprint: "a".repeat(64), digests: [] } });
+    if (argv.includes(BOOTSTRAP_SCRIPT)) return envelope(inventoryEnvelope({ ...healthyInventory(), pi: peer.pi,
+      roaming: remote.claimed ? { rootExists: true, rootSafe: true, identityExists: true, machineId: remote.claimed } : healthyInventory().roaming }));
+    const request = JSON.parse(options.stdin!.toString("utf8"));
+    if (argv.includes(BOOTSTRAP_IDENTITY_SCRIPT)) {
+      remote.actions.push("claim"); remote.claimed ??= request.machineId;
+      expect(request.machineId).toBe(remote.claimed);
+      if (!ordinary) expect(request.fresh).toBe(true);
+      return envelope({ version: 1, kind: "identity", machineId: remote.claimed, coreId: remote.coreId });
+    }
+    if (argv.at(-1) === "setup") {
+      remote.actions.push("box-setup");
+      expect(argv.slice(argv.indexOf("--") + 1)).toEqual(["/usr/bin/env", `SPIDER_ROAM_PI=${peer.pi}`, `PI_CODING_AGENT_DIR=${paths.agentDir}`,
+        paths.node, installedCli, "--global-root", paths.globalRoot, "roam", "agent", "--v0", "setup"]);
+      expect(request).toEqual({ version: 1, machineId: remote.claimed, hubMachineId: HUB, coreId: "remote-core", agentDir: paths.agentDir });
+      expect(remote.installs).toBe(1);
+      expect(remote.actions.at(-2)).toBe("switchover");
+      if (remote.loseSetup) throw new HerdrError("cli-timeout", "private remote diagnostics");
+      remote.afterSetup(request.machineId);
+      return envelope({ version: 1, kind: "v0-setup", machineId: remote.claimed, hubMachineId: HUB, coreId: "remote-core" });
+    }
+    remote.actions.push(request.action);
+    let value: unknown;
+    switch (request.action) {
+      case "enrollment": value = "enrolled"; break;
+      case "prepare": case "clear-secrets": case "pair-unit-repair": value = true; break;
+      case "release-observe": value = remote.installs
+        ? { state: "finished", value: { pi: peer.pi, cli: installedCli, supervisor: installedCli.replace(/cli\.mjs$/, "supervisor.mjs") } }
+        : { state: "absent", prepared: remote.prepared }; break;
+      case "release-prepare": remote.prepared = true; value = true; break;
+      case "switchover": value = { status: "migration-pending" }; break;
+      case "verify":
+        expect(request.inspectPairUnits === true).toBe(ordinary);
+        value = { piSignedIn: true, nativeSqlite: true, extensionLoaded: true, exactSession: true, privateModes: true, bundledIntercom: true,
+          intercomUnique: true, legacyDrained: true, federation: true, corePin: "ready",
+          intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-private-agent", federation: "federation-v1", otherExtensions: [] },
+          ...(ordinary ? { pairUnitRepair: true } : {}) }; break;
+      case "roaming-enabled": remote.enabled = request.enabled; value = { enabled: remote.enabled }; break;
+      case "permission-summary": value = { changed: 0 }; break;
+      default: throw new Error(`unexpected provision action: ${request.action}`);
+    }
+    return envelope({ version: 1, kind: "provision", value });
+  });
+  const request = { root: f.root, target, yes: true, useDestinationAuth: true, consent: null, operationId: "first-op",
+    release: f.release, ...(ordinary ? {} : { enroll: paths }) };
+  const out: string[] = [], err: string[] = [], io = { out: (text: string) => out.push(text), err: (text: string) => err.push(text) };
+  function forget(machineId: string) {
+    const journal = openDb(join(f.root, "roam", "journal.db"));
+    try { revokeMachine(journal, machineId); } finally { journal.close(); }
+  }
+  return { ...f, paths, installedCli, peer, remote, request, routeFile, writeRoutes, out, err, forget,
+    run: (input: ProvisionCliRequest = request, options: Parameters<typeof runProvisionCli>[2] = { tty: false }) => runProvisionCli(input, io, options) };
+}
+
+it("first-box consent refusal never claims or installs", async () => {
+  const f = firstBoxFixture();
+  const prompts: string[] = [];
+  await expect(f.run(f.request, { tty: true, async ask(text) { prompts.push(text); return "no"; } }))
+    .resolves.toMatchObject({ code: 1, reason: "consent-refused", operationId: "first-op" });
+  expect(prompts[0]).toMatch(/enable.*separate|enable.*locally/i);
+  expect(f.remote.actions).toEqual([]);
+  expect(readLocalIdentity(f.root).peers).toEqual([]);
+  expect(await readFirstBoxReservation(f.root)).toMatchObject({ alias: "build-box", operationId: "first-op" });
+});
+
+it.each(["lost receipt", "conflicting route", "failed route write"] as const)("reconciles first provision after a %s without another install or participation write", async failure => {
+  const f = firstBoxFixture();
+  const other = { ...f.peer, alias: "other-box" };
+  if (failure === "lost receipt") f.remote.loseSetup = true;
+  if (failure === "conflicting route") f.writeRoutes({ version: 1, sendTo: [other], acceptFrom: [] });
+  const write = registry.writePrivateJson;
+  const writer = vi.spyOn(registry, "writePrivateJson").mockImplementation(async (file, ...args) => {
+    if (failure === "failed route write" && file === f.routeFile) throw new Error("fixture write failed");
+    return write(file, ...args);
+  });
+  const before = readFileSync(f.routeFile);
+  await expect(f.run()).resolves.toMatchObject({ code: 3, operationId: "first-op", repairCommand: null });
+  writer.mockRestore();
+  expect(readLocalIdentity(f.root).peers).toHaveLength(failure === "failed route write" ? 1 : 0);
+  expect(readFileSync(f.routeFile)).toEqual(before);
+  expect(f.remote.actions).toContain("box-setup");
+  const reserved = await readFirstBoxReservation(f.root);
+  expect(reserved?.machineId).toBe(f.remote.claimed);
+  expect(f.remote.installs).toBe(1);
+  expect(f.err.join("")).not.toContain("private remote diagnostics");
+  if (failure === "lost receipt") f.remote.loseSetup = false;
+  if (failure === "conflicting route") f.writeRoutes();
+  const result = await f.run({ ...f.request, operationId: undefined, release: undefined });
+  expect(result).toMatchObject({ code: 0, operationId: "first-op", value: { installedCli: f.installedCli } });
+  const config = readLocalIdentity(f.root);
+  expect(config).toMatchObject({ enabled: true, peers: [{ ...f.peer, machineId: reserved!.machineId }] });
+  expect(readV0Routes(f.root, config)).toMatchObject({ version: 1, sendTo: config.peers, acceptFrom: [] });
+  const snapshot = [...f.remote.actions];
+  expect(f.remote.enabled).toBe(false);
+  expect(snapshot).not.toContain("roaming-enabled"); expect(snapshot).not.toContain("pair-unit-repair");
+  f.remote.enabled = true; // An explicit local enable after successful install.
+  const replay = await f.run({ ...f.request, operationId: undefined, release: undefined });
+  expect(replay).toEqual(result);
+  expect(f.remote.enabled).toBe(true);
+  expect(f.remote.actions).toEqual(snapshot);
+  expect(f.remote.installs).toBe(1);
+  await expect(f.run({ ...f.request, enroll: { ...f.paths, node: "/home/demo/another-node" } })).resolves.toMatchObject({ code: 1 });
+  f.writeRoutes();
+  await expect(f.run()).resolves.toMatchObject({ code: 3, reason: "provision-peer-publication-unconfirmed" });
+  expect(readV0Routes(f.root, readLocalIdentity(f.root)).sendTo).toEqual([]);
+  f.forget(reserved!.machineId);
+  await expect(f.run()).resolves.toMatchObject({ code: 1, reason: "machine-revoked" });
+  expect(f.remote.actions).toEqual(snapshot);
+});
+
+it("keeps the first reservation inert when the exact core changes before claim", async () => {
+  const f = firstBoxFixture();
+  await expect(f.run(f.request, { tty: true, async ask() { f.remote.coreId = "replacement-core"; return "yes"; } }))
+    .resolves.toMatchObject({ code: 3, operationId: "first-op" });
+  const saved = await readFirstBoxReservation(f.root);
+  expect(saved?.core.remote).toBe("remote-core");
+  expect(f.remote.actions).toEqual([]);
+  await expect(f.run()).resolves.toMatchObject({ code: 3, operationId: "first-op" });
+  expect(await readFirstBoxReservation(f.root)).toEqual(saved);
+});
+
+it("ordinary provision still runs pair repair and writes participation", async () => {
+  const f = firstBoxFixture(true);
+  const result = await f.run();
+  expect(result, f.err.join("")).toMatchObject({ code: 0 });
+  expect(f.remote.actions).toContain("pair-unit-repair");
+  expect(f.remote.actions).toContain("roaming-enabled");
+  expect(f.remote.actions).not.toContain("box-setup");
+});
+
+it("does not publish a now-revoked box even after a valid setup receipt", async () => {
+  const f = firstBoxFixture();
+  f.remote.afterSetup = f.forget;
+  await expect(f.run()).resolves.toMatchObject({ code: 3, operationId: "first-op" });
+  const config = readLocalIdentity(f.root);
+  expect(config.peers).toEqual([]);
+  expect(readV0Routes(f.root, config).sendTo).toEqual([]);
+  expect(f.remote.actions).toContain("box-setup");
+  expect(f.remote.enabled).toBe(false);
+});

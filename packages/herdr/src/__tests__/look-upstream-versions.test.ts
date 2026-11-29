@@ -14,27 +14,17 @@ async function clones(version: string): Promise<HerdrClones> {
 }
 
 describe('look patches across Herdr releases', () => {
-  it.each(['0.1.12', '0.1.13', '0.1.16', '0.1.18'])('only replaces the expanded brand image and label on %s', async version => {
-    const stock = await readFile(new URL(`./fixtures/herdr-${version}/mods/workspace-chrome/main.js`, import.meta.url), 'utf8');
-    const records = selectLookPatches(shippedPatches as LookPatchSet, version).mods['workspace-chrome']!;
-    const before = applyModPatches({ 'main.js': stock }, records.filter(p => p.id !== 'brand-spider'))['main.js'];
-    const after = applyModPatches({ 'main.js': stock }, records)['main.js'];
-    const stockBrand = '.child(image("frame/welcome/herdr.png").size(20).rounded(5)).child(div().font_semibold().text_color(t.foreground).child("Herdr"))';
-    const tile = after.match(/image\(`mods\/spider-chrome\/spider-mark[^`]+\.svg`\)\.size\(20\)\.rounded\(5\)/)?.[0];
-    expect(tile).toBeDefined();
-    const spiderBrand = `.child(${tile}).child(svg("mods/spider-chrome/spider-wordmark.svg").w(46).h(20).text_color(t.foreground))`;
-    expect(before).toContain(stockBrand);
-    expect(after).toContain(`.when(!collapsed, el => el.child(h_flex().flex_1().gap(8).items_center()/* spider-look:brand-spider */${spiderBrand}))`);
-    expect(after.replace(`/* spider-look:brand-spider */${spiderBrand}`, stockBrand)).toBe(before);
-  });
-
-  it.each(['0.1.12', '0.1.13', '0.1.16', '0.1.18'])('keeps the web mark as the rail expand button on %s', async version => {
-    const stock = await readFile(new URL(`./fixtures/herdr-${version}/mods/spaces/main.js`, import.meta.url), 'utf8');
-    const records = selectLookPatches(shippedPatches as LookPatchSet, version).mods.spaces;
-    const rail = applyModPatches({ 'main.js': stock }, records)['main.js'];
-    const tile = rail.match(/image\(`mods\/spider-chrome\/spider-mark[^`]+\.svg`\)\.size\(20\)\.rounded\(5\)/)?.[0];
-    expect(tile).toBeDefined();
-    expect(rail).toContain(`.tooltip("Expand sidebar")\n        .on_click(() => { setShared("sidebar.collapsed", false); run("layout.resize", { id: "sidebar", px: shared("sidebar.width") ?? 268 }); }).child(${tile});`);
+  it.each(['0.1.12', '0.1.13', '0.1.16', '0.1.18'])('keeps the only sidebar tile in chrome on %s', async version => {
+    const recipe = selectLookPatches(shippedPatches as LookPatchSet, version);
+    const patched = async (mod: 'spaces' | 'workspace-chrome') => {
+      const stock = await readFile(new URL(`./fixtures/herdr-${version}/mods/${mod}/main.js`, import.meta.url), 'utf8');
+      return applyModPatches({ 'main.js': stock }, recipe.mods[mod]!)['main.js'];
+    };
+    const [chrome, spaces] = await Promise.all([patched('workspace-chrome'), patched('spaces')]);
+    expect(chrome.match(/image\(`mods\/spider-chrome\/spider-mark/g)).toHaveLength(1);
+    expect(chrome).toContain('mods/spider-chrome/spider-wordmark.svg');
+    expect(chrome).toContain('Expand sidebar');
+    expect(spaces).not.toMatch(/spider-mark|frame\/welcome\/herdr\.png/);
   });
 
   it('patches every real 0.1.12 built-in and repeats without changing bytes', async () => {

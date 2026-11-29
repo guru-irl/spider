@@ -146,7 +146,7 @@ const userMessage = text => new pi.UserMessageComponent(text, markdown, 1);
 const reply = text => new pi.AssistantMessageComponent(assistant(text), true, markdown, undefined, 1);
 const runArgs = { action: 'run', tasks: [scout, worker, reviewer].map(({ name, agent, task }) => ({ name, agent, task })) };
 
-async function renderFrames() {
+async function renderFrames(paneColumns = { herdr: [46, 39], roaming: [43, 43] }) {
   const vite = await createServer({ root, cacheDir: join(work, 'vite'), configFile: false,
     server: { middlewareMode: true, hmr: false }, appType: 'custom' });
   const load = path => vite.ssrLoadModule(`/${path}`);
@@ -194,7 +194,8 @@ async function renderFrames() {
       const input = {
         cwd, branch: 'stock-alerts', sessionName: owner, modelId: null, thinking: 'off',
         context: { percent: 8.7, contextWindow: 128_000 }, subscription: false, inPane, iconStyle: 'nerd',
-        totals: { input: 4100, output: 920, cacheRead: 7600, cacheWrite: 0, aic: 0, unpricedEntries: 1, latestCacheHitRate: null },
+        // Keep the pane footer's visible statistics unchanged at the wider width.
+        totals: { input: 4100, output: 920, cacheRead: inPane ? 0 : 7600, cacheWrite: 0, aic: 0, unpricedEntries: 1, latestCacheHitRate: null },
         counter: { availability: 'disabled', snapshot: null }, statuses: new Map(),
       };
       const component = footer.createUsageFooter(() => input, theme, {
@@ -280,8 +281,8 @@ async function renderFrames() {
         { type: 'message', message: assistant('The low and zero cases pass.\nI’m checking ample stock next.') },
       ]);
       view.editor.setText('Check the threshold edge.');
-      const rendered = view.render(39);
-      runFooter = view.footerLines(39);
+      const rendered = view.render(paneColumns.herdr[1]);
+      runFooter = view.footerLines(paneColumns.herdr[1]);
       runView = trimBottom(rendered.slice(0, -runFooter.length));
       runFooter = runFooter.slice(0, 1); // The next row contains model and thinking text.
       assert.match(plain(runView), /low and zero cases pass/);
@@ -320,14 +321,14 @@ async function renderFrames() {
       transcript: { rows: transcript, editor: composer(97), footer: usage(97) },
       subagents: { rows: subagents, widget: agentsFooter, editor: composer(97) },
       skills: { rows: skills },
-      lead: { rows: frame(46, [userMessage('Add a low-stock endpoint.'), recalled(),
+      lead: { rows: frame(paneColumns.herdr[0], [userMessage('Add a low-stock endpoint.'), recalled(),
         reply('I’ll reuse the cursor helper.'),
-        exec('npm test -- stock', '8 tests passed')]), editor: composer(46), footer: usage(46, true) },
+        exec('npm test -- stock', '8 tests passed')]), editor: composer(paneColumns.herdr[0]), footer: usage(paneColumns.herdr[0], true) },
       teammate: { rows: frame(39, [userMessage('Update the API guide.'), reply('I’ve added a low-stock example.')]), editor: composer(39) },
       viewer: { rows: runView, footer: runFooter },
-      roamLocal: { rows: frame(43, [userMessage('Check the API examples.'), reply('The example now includes the threshold.')]), editor: composer(43) },
-      roamRemote: { rows: frame(43, [userMessage('Run the stock tests.'),
-        reply('All 8 stock tests pass.')]), editor: composer(43), footer: usage(43, true) },
+      roamLocal: { rows: frame(paneColumns.roaming[0], [userMessage('Check the API examples.'), reply('The example now includes the threshold.')]), editor: composer(paneColumns.roaming[0]) },
+      roamRemote: { rows: frame(paneColumns.roaming[1], [userMessage('Run the stock tests.'),
+        reply('All 8 stock tests pass.')]), editor: composer(paneColumns.roaming[1]), footer: usage(paneColumns.roaming[1], true) },
     };
   } finally {
     unmount?.();
@@ -335,7 +336,7 @@ async function renderFrames() {
   }
 }
 
-const frames = await renderFrames();
+let frames = await renderFrames();
 const frameHtml = ({ rows, widget, editor, footer }) => rowsHtml('transcript-rows', rows) +
   (widget ? rowsHtml('agent-widget', widget) : '') + (editor ? rowsHtml('composer', editor) : '') +
   (footer ? rowsHtml('footer', footer) : '');
@@ -507,7 +508,6 @@ function shell(roaming) {
     : pane(owner, frames.lead, { focused: true }) + pane(worker.name, frames.viewer, { parent: owner });
   return `<main class="window herdr ${roaming ? 'roaming' : ''}">${sidebar(roaming)}<div class="work">${tabs}<div class="work-body ${roaming ? 'no-panel' : ''}"><div class="panes">${panes}</div>${roaming ? '' : `<div class="notice-panel">${panelHtml}</div>`}</div></div>${rail(!roaming)}</main>${geometryStyle}`;
 }
-const herdr = shell(false), roaming = shell(true);
 const piWindow = (frame, name) => template(windowTemplate, {
   kind: 'pi', chrome: `<div class="controls" aria-hidden="true"><i></i><i></i><i></i></div><span>pi · ${name} · shop-api</span>`,
   workspace: `<div class="terminal terminal-frame">${frameHtml(frame)}</div>`,
@@ -527,13 +527,6 @@ const banners = Object.fromEntries(directions.map(direction => [direction, templ
 
 const terminalHeight = frame => 38 + 2 + 30 + (frame.editor ? 7 : 0) +
   19 * (frame.rows.length + (frame.widget?.length ?? 0) + (frame.editor?.length ?? 0) + (frame.footer?.length ?? 0));
-const captures = [
-  ['herdr', herdr, 1512, 530, 'Herdr workspace with two agent panes and Notifications open'],
-  ['roaming', roaming, 1320, 500, 'Herdr agents grouped by machine with the agent machine menu open'],
-  ['transcript', piWindow(frames.transcript, owner), 984, terminalHeight(frames.transcript), 'Pi transcript with memory search results, a completed subagent, and shell output'],
-  ['subagents', piWindow(frames.subagents, owner), 984, terminalHeight(frames.subagents), 'Pi transcript and agents footer with running, completed, and failed subagents'],
-  ['skills', piWindow(frames.skills, owner), 984, terminalHeight(frames.skills), 'Pi skill invocation with parallel investigators, a synthesizer, and a cited answer'],
-];
 assert.ok(terminalHeight(frames.skills) <= terminalHeight(frames.transcript),
   `Skills image exceeds transcript height (${terminalHeight(frames.skills)} > ${terminalHeight(frames.transcript)}):\n${plain(frames.skills.rows)}`);
 if (!values['banner-only']) {
@@ -552,6 +545,31 @@ const context = await chromium.launchPersistentContext(join(work, 'edge'), {
 try {
   await context.route('**/*', route => route.abort()); // Capture is entirely offline.
   const page = context.pages()[0] ?? await context.newPage();
+  if (!values['banner-only']) {
+    const paneColumns = {};
+    for (const [name, roaming, width, height] of [['herdr', false, 1512, 530], ['roaming', true, 1320, 500]]) {
+      await page.setViewportSize({ width, height });
+      await page.setContent(doc(name, shell(roaming)));
+      await page.evaluate(() => document.fonts.ready);
+      paneColumns[name] = await page.locator('.pane-body').evaluateAll(panes => panes.map(pane => {
+        const ruler = document.createElement('span');
+        ruler.style.cssText = 'display:inline-block;width:1ch';
+        pane.append(ruler);
+        const cellWidth = ruler.getBoundingClientRect().width;
+        ruler.remove();
+        return Math.floor(pane.querySelector('.row').getBoundingClientRect().width / cellWidth);
+      }));
+    }
+    console.log(`Pane columns: ${JSON.stringify(paneColumns)}`);
+    frames = await renderFrames(paneColumns);
+  }
+  const captures = [
+    ['herdr', shell(false), 1512, 530, 'Herdr workspace with two agent panes and Notifications open'],
+    ['roaming', shell(true), 1320, 500, 'Herdr agents grouped by machine with the agent machine menu open'],
+    ['transcript', piWindow(frames.transcript, owner), 984, terminalHeight(frames.transcript), 'Pi transcript with memory search results, a completed subagent, and shell output'],
+    ['subagents', piWindow(frames.subagents, owner), 984, terminalHeight(frames.subagents), 'Pi transcript and agents footer with running, completed, and failed subagents'],
+    ['skills', piWindow(frames.skills, owner), 984, terminalHeight(frames.skills), 'Pi skill invocation with parallel investigators, a synthesizer, and a cited answer'],
+  ];
   async function capture(title, html, width, height, file, style, save = true) {
     await page.setViewportSize({ width, height });
     await page.setContent(doc(title, html, style));
@@ -580,6 +598,35 @@ try {
       assert.equal((await page.locator('.tabs').boundingBox()).height, geometry.tabs);
       assert.equal((await page.locator('.rail').boundingBox()).width, geometry.rail);
       assert.equal(await page.locator('.pane').count(), 2);
+      const paneWidths = await page.locator('.pane-body').evaluateAll(panes => panes.map(pane => {
+        const style = getComputedStyle(pane);
+        const right = pane.getBoundingClientRect().right - parseFloat(style.paddingRight);
+        const cell = document.createElement('span');
+        cell.style.width = '1ch'; cell.style.display = 'inline-block';
+        pane.append(cell);
+        const cellWidth = cell.getBoundingClientRect().width;
+        cell.remove();
+        const groups = [...pane.children].filter(group => ['transcript-rows', 'composer'].includes(group.className)).map(group => {
+          const rows = [...group.querySelectorAll('.row')].map(row => {
+            const cells = [...row.querySelectorAll('.cell')];
+            return {
+              right: cells.at(-1)?.getBoundingClientRect().right,
+              wideBackground: cells.some(cell => cell.style.background !== 'transparent' && cell.getBoundingClientRect().width >= 10 * cellWidth),
+            };
+          }).filter(row => row.wideBackground);
+          return { name: group.className, rows };
+        });
+        return { right, cellWidth, groups };
+      }));
+      for (const pane of paneWidths) {
+        for (const group of pane.groups) {
+          assert.ok(group.rows.length, `${title} ${group.name} has no wide bands`);
+          for (const row of group.rows) {
+            assert.ok(pane.right - row.right >= -0.1 && pane.right - row.right < pane.cellWidth + 0.1,
+              `${title} ${group.name} does not fill the pane: ${JSON.stringify(pane)}`);
+          }
+        }
+      }
       assert.equal(await page.locator('.brand-mark > svg').count(), 1);
       assert.equal(await page.locator('[data-mod-id="settings"]').innerText(), 'Settings');
       assert.ok((await page.locator('.tab, .pill, [data-mod-id="spider-machine-pill"]').evaluateAll(elements => elements.map(el => getComputedStyle(el).borderRadius))).every(radius => radius === '0px'));

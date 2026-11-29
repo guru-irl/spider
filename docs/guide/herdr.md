@@ -152,6 +152,7 @@ Setup backs up every file it replaces before the first write and records each st
 9. The remote runtime on each reachable configured machine. Setup checks its Node version with a visible probe.
 10. The spaces and tabs for your sessions.
 11. A private `herdr/sessions` folder under `<globalRoot>`, where each session publishes the state that the panel and the sidebar read. Rollback leaves this folder in place.
+12. A private pane endpoint in `<globalRoot>/herdr/endpoints/`. Setup names the file by its SHA-256 digest and records it in `<globalRoot>/herdr/installation.json`. Rebuilding `dist/` does not remove this copy.
 
 On Herdr 0.1.13, 0.1.16, and 0.1.18, setup verifies the release's complete Spaces A result, applies all B records, and then adds notification hooks. It checks B's input, output, and record digests before writing any files or keys. A stale source, changed output, or missing record stops setup rather than installing a partial picker. The pane split controls, tab `+`, terminal context-menu split actions, and new-menu terminal and agent choices all use the machine picker. `--decline-native-keys` does not disable B or its Cmd-T, Cmd-D, and Cmd-Shift-D bindings.
 
@@ -164,6 +165,8 @@ A second run with nothing changed writes nothing, makes no backup, changes no fo
 ### Upgrade
 
 After you update spider, run setup again with the same configuration file. Each runtime version is installed under a file name derived from its content, so a new version goes next to the old one instead of replacing it. Setup probes Node again on a machine whose runtime changed. When only spider's installed files change, setup does not close and reopen your sessions. Then run the doctor.
+
+One setup run moves an old pane endpoint registration out of `dist/`. Setup keeps the current and previous staged digests and removes older copies after it publishes the new registry. If the registered endpoint is missing or fails the digest check, rerun setup on the source machine. Pane requests and the doctor never substitute another copy.
 
 Setup upgrades `layouts/spider-glass.json` to `layouts/Spider.json` and moves the layout's keys to `layout:Spider` in Herdr's `keys.json`. It also updates `layout.switch` bindings that name `spider-glass`. If `spider-glass` was selected, setup switches to `Spider`. If another layout was selected, setup leaves it active. Setup saves the old layout in the upgrade checkpoint before removing it. The theme is still named `spider-glass`.
 

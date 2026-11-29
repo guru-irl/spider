@@ -158,6 +158,7 @@ test('a second setup writes nothing and preserves unrelated settings', async () 
     paneId: 'spider.pane-id', paneOperation: 'spider.pane-operation', targetCore: 'spider.target-core', targetTerminal: 'spider.target-terminal',
     paneRole: 'spider.pane-role', ownerGeneration: 'spider.owner-generation',
     parentName: 'spider.parent-name', steer: 'spider.steer', displayName: 'spider.display-name', viewerLifetime: 'spider.viewer-lifetime',
+    sessionAccent: 'spider.session-accent',
   }, kinds: HERDR_KINDS });
   expect(JSON.parse(await readFile(f.paths.props, 'utf8')).mods.map((mod: { props: { appBinary: string } }) => mod.props.appBinary)).toEqual(Array(5).fill(f.request.config.app.binary));
   expect(JSON.parse(await readFile(f.paths.props, 'utf8')).mods.map((mod: { props: { localMachineName: string } }) => mod.props.localMachineName)).toEqual(Array(5).fill(hostname().split('.')[0]));

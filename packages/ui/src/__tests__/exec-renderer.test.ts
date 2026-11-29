@@ -16,6 +16,7 @@ describe("exec renderer", () => {
     expect(terminalOutput("\x1b[8mvisible \x1b[1;8;31mred\x1b[0m")).toBe("visible \x1b[1;31mred\x1b[0m");
     expect(terminalOutput("\x1b[38;2;8;20;30mcolor\x1b[0m")).toBe("\x1b[38;2;8;20;30mcolor\x1b[0m");
     expect(terminalOutput("\x1b[38:2::8:20:30mcolor\x1b[0m")).toBe("\x1b[38:2::8:20:30mcolor\x1b[0m");
+    expect(terminalOutput("\x1b[38;2;8mvisible")).toBe("visible");
   });
 
   it("filters command previews and retained or detached paths before rendering", () => {

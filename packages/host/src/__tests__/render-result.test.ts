@@ -360,14 +360,14 @@ describe("run status rows", () => {
     expect(render("reviewer")).toContain("\x1b[38;2;255;184;108mreviewer");
   });
 
-  it("colors the role in the completion card title like the agent rows", () => {
+  it("colors the role in the completion status row like the agent rows", () => {
     const colorTheme = { fg: (_: string, value: string) => value, bg: (_: string, value: string) => value, bold: (value: string) => value,
       italic: (value: string) => `\x1b[3m${value}\x1b[23m`, colors: { dim: { r: 0, g: 0, b: 0 } }, getColorMode: () => "truecolor" };
-    const title = (agent: string) => renderSubagentDone({ details: { name: "rcard", agent, status: "done" } }, {}, colorTheme)
-      .render(120).find(line => stripTerminalSequences(line).includes("run · rcard"))!;
-    expect(title("worker")).toContain("\x1b[38;2;130;170;255mworker");
-    expect(title("reviewer")).toContain("\x1b[38;2;255;184;108mreviewer");
-    expect(stripTerminalSequences(title("worker"))).toContain("run · rcard · worker");
+    const row = (agent: string) => renderSubagentDone({ details: { name: "rcard", agent, status: "done" } }, {}, colorTheme)
+      .render(120).find(line => stripTerminalSequences(line).includes("✓ rcard"))!;
+    expect(row("worker")).toContain("\x1b[38;2;130;170;255mworker");
+    expect(row("reviewer")).toContain("\x1b[38;2;255;184;108mreviewer");
+    expect(stripTerminalSequences(row("worker"))).toContain("✓ rcard · worker");
   });
 
   it.each([72, 120])("right-aligns running and done metadata at %i columns", width => {
@@ -420,7 +420,7 @@ describe("run status rows", () => {
     const row = renderSpiderResult({ details }, {}, theme, mkCtx({ action: "run" })).render(120)[0];
     expect(row).toMatch(/^   ● worker +—$/u);
     const msg = { details: { agent: "worker", status: "done", severity: "warning", summary: "Check the logs" } };
-    expect(renderSubagentDone(msg, {}, theme).render(120).map(line => line.trimEnd()).join("\n")).toContain("run · worker\n");
+    expect(renderSubagentDone(msg, {}, theme).render(120).map(line => line.trimEnd()).join("\n")).toMatch(/\n ◆ run\n   ✓ worker +—\n/u);
     expect(renderEscalationMessage(msg, {}, theme).render(120).map(line => line.trimEnd()).join("\n")).toContain("escalation · worker\n");
   });
 
@@ -743,12 +743,26 @@ describe("run block output truncation (ctrl+o)", () => {
 describe("renderSubagentDone transcript renderer (ctrl+o)", () => {
   const th = { fg: (_t: string, s: string) => s, bold: (s: string) => s, italic: (s: string) => `«${s}»`, bg: (tok: string, s: string) => `[${tok}]${s}` };
   const msg = { customType: "spider.subagent_done", details: { name: "bravo-worker", agent: "worker", model: "github-copilot/claude-opus-4.8", status: "done", output: "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8" } };
+  it.each([
+    ["done", "✓", undefined],
+    ["failed", "×", undefined],
+    ["done", "✓", { outcome: "complete", step: 3, total: 3, notStarted: [] }],
+  ])("shows a %s completion status, subject, and model on one row", (status, glyph, chain) => {
+    const details = { name: "build", agent: "worker", model: "github-copilot/gpt-6.2-sol", thinking: "high", status, output: "Package built successfully.", chain };
+    const rows = renderSubagentDone({ details }, {}, theme).render(100).map(line => stripTerminalSequences(line).trimEnd());
+    expect(rows).toContain(" ◆ run");
+    expect(rows).not.toContain(" ◆ run · build · worker");
+    expect(rows).toContainEqual(expect.stringMatching(new RegExp(`^   ${glyph} build · worker +gpt-6\\.2-sol · high$`, "u")));
+    expect(rows).not.toContain(`   ${glyph}`);
+    expect(rows).toContain("   ↑ Package built successfully.");
+    if (chain) expect(rows).toContain("   chain complete");
+  });
   it("shows a completion title, status, and two hanging output lines", () => {
     const msg = { details: { name: "tia-2", agent: "worker", model: "github-copilot/gpt-6.2-sol", thinking: "high", status: "failed", tokenCount: 13616326, costText: "0.0 credits", output: "line one\nline two\nline three" } };
     const rows = renderSubagentDone(msg, {}, theme).render(120).map(line => line.trimEnd());
     expect(rows).toEqual([
-      "", " ◆ run · tia-2 · worker",
-      expect.stringMatching(/^   × 13\.6M tokens · 0\.0 credits +gpt-6\.2-sol · high$/u),
+      "", " ◆ run",
+      expect.stringMatching(/^   × tia-2 · worker · 13\.6M tokens · 0\.0 credits +gpt-6\.2-sol · high$/u),
       "   ↑ line one", "   line two", "   … 1 more line", "",
     ]);
     const expanded = renderSubagentDone(msg, { expanded: true }, theme).render(120).map(line => line.trimEnd());

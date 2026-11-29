@@ -280,10 +280,10 @@ it("reports cli-timeout when the fixed probe exceeds its deadline", async () => 
   expect(vi.getTimerCount()).toBe(0);
 }, 5000);
 
-const exactBox = { name: "build-box", id: "box-core", state: "connected" };
+const exactBox = { name: "build-box", id: "box-core", state: "connected", host: "build-box", target: "demo@build-box" };
 it.each([
   { rows: [exactBox], error: null },
-  { rows: [{ ...exactBox, name: "other-box", host: "build-box" }], error: "machine-not-found" },
+  { rows: [{ ...exactBox, name: "other-box" }], error: "machine-not-found" },
   { rows: [exactBox, { ...exactBox, id: "other-core" }], error: "machine-ambiguous" },
   { rows: [{ ...exactBox, state: "disconnected" }], error: "machine-disconnected" },
   { rows: [{ ...exactBox, id: "local-core" }], error: "machine-is-local" },

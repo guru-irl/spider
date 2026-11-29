@@ -3,6 +3,7 @@ import { withProcessLock, type ProcessLockOptions } from "@spider/herdr/sessions
 import type { Journal, Limits, Peer } from "./contracts";
 import type { ProvisionPorts } from "./provision-contracts";
 import { createHcProvisionAdapter } from "./provision-adapter";
+import type { FirstBoxReservation } from "./provision-first-box";
 import { persistProvisionPeer } from "./provision-config";
 import { createProvisionLock } from "./provision-lock";
 import type { ProvisionTransport } from "./transport";
@@ -14,7 +15,7 @@ export interface ProductionProvisionOptions {
   source: ProvisionPorts["source"]; destination: ProvisionPorts["destination"];
   release: ProvisionPorts["release"]; configuredClis?: ProvisionPorts["configuredClis"];
   present: ProvisionPorts["present"]; confirm: ProvisionPorts["confirm"]; report: ProvisionPorts["report"];
-  resources: ProvisionPorts["resources"]; bootId: ProvisionPorts["bootId"]; lockOptions?: ProcessLockOptions;
+  resources: ProvisionPorts["resources"]; bootId: ProvisionPorts["bootId"]; lockOptions?: ProcessLockOptions; firstBox?: FirstBoxReservation;
 }
 function samePeer(a: Peer, b: Peer): boolean {
   return a.machineId === b.machineId && a.alias === b.alias && a.node === b.node && a.pi === b.pi &&
@@ -38,7 +39,7 @@ export async function setProvisionParticipation(input: Pick<ProductionProvisionO
 /** Bind production effects to one peer and operation; UI and resource probes stay injected. */
 export function createProductionProvisionPorts(input: ProductionProvisionOptions): ProvisionPorts {
   const adapter = createHcProvisionAdapter({ peer: input.peer, operationId: input.operationId, destination: input.destination,
-    limits: input.limits, transport: input.transport, piProviders: input.source.piProviders });
+    limits: input.limits, transport: input.transport, piProviders: input.source.piProviders, firstBox: input.firstBox });
   const lock = createProvisionLock(input.root, input.lockOptions);
   return {
     hubMachineId: input.hubMachineId, transport: input.transport.transport, journal: input.journal, limits: input.limits, ...(input.peer.coreUnit ? { coreUnit: input.peer.coreUnit } : {}),
@@ -78,11 +79,11 @@ export function createProductionProvisionPorts(input: ProductionProvisionOptions
     } },
     async persistPeer(peer) {
       if (!samePeer(input.peer, peer)) throw new Error("Provision target changed");
-      await persistProvisionPeer(input.root, peer, input.lockOptions);
+      await persistProvisionPeer(input.root, peer, input.lockOptions, input.firstBox);
     },
     async setParticipation(peer, ready) {
       if (!samePeer(input.peer, peer)) throw new Error("Provision target changed");
-      await setProvisionParticipation({ ...input, peer, ready });
+      if (!input.firstBox) await setProvisionParticipation({ ...input, peer, ready });
     },
   };
 }

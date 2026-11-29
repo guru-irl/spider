@@ -15,7 +15,7 @@ type Request<Op extends RemotePaneRequest['op']> = Extract<RemotePaneRequest, { 
 export interface PaneEndpointPorts {
   protocol: number; buildDigest: string; dispose?(): Promise<void>;
   resolveOwner(sessionId: SessionId, generation: Generation): Promise<Owner>;
-  listRows(cursor: string | null): Promise<PaneInventoryPage>;
+  listRows(cursor: string | null, consoleCores?: readonly string[]): Promise<PaneInventoryPage>;
   locateFolder(cwd: string): Promise<{ repoKey: string; workspaceId: string; relativeCwd: string } | null>;
   resolveFolder(repoKey: string, workspaceId: string, relativeCwd: string): Promise<{ cwd: string | null; exists: boolean | null }>;
   launchViewer(owner: Owner, request: Request<'launch-viewer'>): Promise<PaneTarget | null>;
@@ -33,7 +33,7 @@ export interface PaneSourceInventoryPorts {
   readFeed(sessionId: SessionId): Promise<SessionFeed | null>;
   readTerminal(owner: Owner): Promise<PaneTerminalFacts>;
   /** Null means console inventory is unavailable, not empty. */
-  readConsoles(owner: Owner): Promise<readonly PaneConsoleRow[] | null>;
+  readConsoles(owner: Owner, consoleCores?: readonly string[]): Promise<readonly PaneConsoleRow[] | null>;
   readHomeEpoch?(sessionId: SessionId): Promise<number>;
   clock(): number;
 }
@@ -51,15 +51,15 @@ function sourceSnapshot(ports: PaneSourceInventoryPorts) {
   });
 }
 /** Build a page once per operation, retaining fresh feed and process checks at launch. */
-export function readPaneSourceInventory(cursor: string | null, ports: PaneSourceInventoryPorts, includeConsoles = true): Promise<PaneInventoryPage> {
+export function readPaneSourceInventory(cursor: string | null, ports: PaneSourceInventoryPorts, includeConsoles = true, consoleCores?: readonly string[]): Promise<PaneInventoryPage> {
   return sourceSnapshot(ports).then(snapshot => {
-    const page = JSON.stringify([cursor, includeConsoles]);
+    const page = JSON.stringify([cursor, includeConsoles, consoleCores]);
     let result = snapshot.pages.get(page);
-    if (!result) { result = buildPaneSourceInventory(cursor, ports, includeConsoles, snapshot); snapshot.pages.set(page, result); }
+    if (!result) { result = buildPaneSourceInventory(cursor, ports, includeConsoles, snapshot, consoleCores); snapshot.pages.set(page, result); }
     return result;
   });
 }
-async function buildPaneSourceInventory(cursor: string | null, ports: PaneSourceInventoryPorts, includeConsoles: boolean, snapshot: Awaited<ReturnType<typeof sourceSnapshot>>): Promise<PaneInventoryPage> {
+async function buildPaneSourceInventory(cursor: string | null, ports: PaneSourceInventoryPorts, includeConsoles: boolean, snapshot: Awaited<ReturnType<typeof sourceSnapshot>>, consoleCores?: readonly string[]): Promise<PaneInventoryPage> {
   const { identity, presence, mappings } = snapshot;
   let complete = true;
   const live: PresenceRecord[] = [];
@@ -95,7 +95,7 @@ async function buildPaneSourceInventory(cursor: string | null, ports: PaneSource
       const target: PaneTarget = { coreId: identity.coreId, terminalId: owner.terminal.terminalId, address: terminalAddress(identity, owner.terminal.terminalId) as PaneTarget['address'], createdMs: facts.createdMs, identityLabels: facts.identityLabels, alias: null, machineId: null, kind: 'session', sessionId, generation: owner.generation, homeEpoch: await ports.readHomeEpoch?.(sessionId) ?? 0, runId: null, consoleId: null, name: item.sessionName, cwd: facts.currentCwd };
       if (feed.runs.truncated) complete = false;
       let consoles: readonly PaneConsoleRow[] | null;
-      try { consoles = includeConsoles ? await ports.readConsoles(owner) : []; } catch { consoles = null; }
+      try { consoles = includeConsoles ? await ports.readConsoles(owner, consoleCores) : []; } catch { consoles = null; }
       if (consoles === null) complete = false;
       if (consoles?.some(console => console.target && (console.target.kind !== 'console' || console.target.sessionId !== sessionId || console.target.generation !== owner.generation || console.target.consoleId !== console.consoleId))) throw new HerdrError('invalid-pane-console', 'Console does not belong to the source session');
       rows.push({ sessionId, generation: owner.generation, name: item.sessionName, owner, target, status: feed.status.effective ?? feed.status.native ?? 'unknown', updatedAt: feed.updatedAt, machineKey: identity.coreId, unavailableReason: null, children: feed.runs.rows.map(run => ({ runId: run.id, name: run.name, status: run.status })), consoles: consoles ?? [] });
@@ -164,7 +164,7 @@ async function applyRemotePaneRequest(input: RemotePaneRequest, ports: PaneEndpo
     case 'handshake':
       if (request.protocol !== ports.protocol || request.buildDigest !== ports.buildDigest) throw new HerdrError('pane-build-mismatch', 'Pane endpoint build or protocol differs');
       reply = { version: 1, op: request.op, protocol: ports.protocol, buildDigest: ports.buildDigest }; break;
-    case 'list': reply = { version: 1, op: request.op, page: await ports.listRows(request.cursor) }; break;
+    case 'list': reply = { version: 1, op: request.op, page: await ports.listRows(request.cursor, request.consoleCores) }; break;
     case 'launch-viewer': reply = { version: 1, op: request.op, target: await ports.launchViewer(await ownerFor(request, ports), request) }; break;
     case 'open-console': reply = { version: 1, op: request.op, target: await ports.openConsole(await ownerFor(request, ports), request) }; break;
     case 'close-session': reply = { version: 1, op: request.op, outcome: await ports.closeSession(await ownerFor(request, ports), request) }; break;

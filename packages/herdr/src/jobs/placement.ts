@@ -76,7 +76,9 @@ export async function placePaneWithoutFocus(hc: HcClient, app: AppClient, viewer
   await hc.setLabels(viewer, { [HERDR_LABELS.space]: placement.space, [HERDR_LABELS.tab]: placement.tab });
   return app.awaitPane(viewer, placement, displayOptions);
 }
-export function createAuxiliaryPanes(options: AuxiliaryPaneOptions): AuxiliaryPaneActor {
+export function createAuxiliaryPanes(options: AuxiliaryPaneOptions): AuxiliaryPaneActor & {
+  forgetPresented(matches: (owner: Owner, reservation: PaneReservation | null) => boolean): void;
+} {
   const operation = new AsyncLocalStorage<AbortSignal | undefined>();
   const callerSignals = new WeakMap<AbortSignal, AbortSignal | undefined>();
   const app = new Proxy(options.app, {
@@ -685,6 +687,9 @@ export function createAuxiliaryPanes(options: AuxiliaryPaneOptions): AuxiliaryPa
   }
   return {
     reservePresented,
+    forgetPresented(matches) {
+      for (const [id, slot] of slots) if (slot.presentationOwner && matches(slot.owner, slot.reservation)) slots.delete(id);
+    },
     reconcile: async (owner, signal) => {
       await stream.ready; check(signal);
       for (const candidate of [...terminals.values()]) {

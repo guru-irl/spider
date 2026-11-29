@@ -60,6 +60,11 @@ jobs:
             node scripts/selection/sweep.mjs
           fi
 
+      - name: Test bundle cache and recording
+        run: |
+          node --test scripts/selection/test-bundle-cache.test.mjs
+          node --test scripts/selection/test-bundles.test.mjs
+
       - name: Check generated roaming SQL
         run: npm run check:roam-sql
 

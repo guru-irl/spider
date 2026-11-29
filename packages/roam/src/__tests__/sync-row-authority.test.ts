@@ -47,6 +47,30 @@ it("receipts a box's re-export of a hub home without writing the home again", as
   expect(warnings).toHaveBeenCalledWith(`Roaming skipped rows from ${BOX}: relayed=1, home=0, unauthorized=0`);
 });
 
+it("skips a box's own home change at the hub and advances past it", async () => {
+  const f = fixture();
+  f.seed();
+  expect((await f.sync.sync()).every(row => row.code === 0)).toBe(true);
+  const box = f.remotes.get(BOX)!;
+  const hubHome = f.global.db.prepare("SELECT * FROM session_homes").all();
+  expect(hubHome).toHaveLength(1);
+  box.global.db.prepare("UPDATE session_homes SET machine_id=?, epoch=epoch+1, updated_at=updated_at+1").run(HUB);
+  expect(box.global.db.prepare("SELECT origin_machine FROM roam_versions WHERE entity='session_homes'").get())
+    .toEqual({ origin_machine: BOX });
+  const { stream, through } = box.stores.head("global");
+  expect(through).toBe(2);
+  const hubHead = f.stores.head("global").through;
+  const warnings = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+  expect((await f.sync.sync()).every(row => row.code === 0)).toBe(true);
+  expect(f.stores.cursor("global", BOX, stream)).toBe(through);
+  expect(f.global.db.prepare("SELECT * FROM session_homes").all()).toEqual(hubHome);
+  expect(f.global.db.prepare("SELECT count(*) AS n FROM roam_changes WHERE entity='session_homes' AND origin_machine=?").get(BOX))
+    .toEqual({ n: 0 });
+  expect(f.stores.head("global").through).toBe(hubHead);
+  expect(warnings).toHaveBeenCalledWith(`Roaming skipped rows from ${BOX}: relayed=1, home=1, unauthorized=0`);
+});
+
 it("keeps peer authority when a batch includes a hub-authored row", async () => {
   const f = fixture();
   f.seed();

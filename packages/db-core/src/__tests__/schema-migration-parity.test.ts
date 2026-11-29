@@ -20,8 +20,7 @@ import { openDbAt } from "../registry";
 import { openDb } from "../db";
 import { migrate, SCHEMA_VERSION } from "../migrate";
 import { validateRoamLayout } from "../roam/layout";
-import { DECISIONS_SCHEMA } from "../schema";
-import { V10, V11, V12 } from "./fixtures/historical-schemas";
+import { V10, V11, V12, V13 } from "./fixtures/historical-schemas";
 import { migrate as migrateV13 } from "./fixtures/historical-v13-migrate";
 import DatabaseConstructor from "better-sqlite3";
 
@@ -123,6 +122,27 @@ function featureTables(db: ReturnType<typeof openDb>) {
   return db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('decisions', 'status_reports') ORDER BY name")
     .pluck().all();
 }
+
+it("adds both decision tables and the partial answer index in a single v13 worktree migration", () => {
+  const db = openDb(join(scratch, "deployed-v13-worktree.db"));
+  try {
+    db.exec(V13.worktree);
+    db.raw.pragma("user_version = 13");
+    expect(featureTables(db)).toEqual([]);
+
+    migrate(db, "worktree");
+
+    // Inspect the same connection. A second open would repair missing v14 objects.
+    expect(db.pragma("user_version")).toBe(14);
+    expect(featureTables(db)).toEqual(["decisions", "status_reports"]);
+    expect(db.prepare("SELECT name, [unique], partial FROM pragma_index_list('decisions')").all())
+      .toContainEqual({ name: "idx_decisions_session_answer_seq", unique: 1, partial: 1 });
+    expect(db.prepare("SELECT name FROM pragma_index_info('idx_decisions_session_answer_seq') ORDER BY seqno").pluck().all())
+      .toEqual(["session_id", "answer_seq"]);
+    expect(db.prepare("SELECT sql FROM sqlite_master WHERE name = 'idx_decisions_session_answer_seq'").pluck().get())
+      .toMatch(/\bWHERE\s+answer_seq\s+IS\s+NOT\s+NULL\b/i);
+  } finally { db.close(); }
+});
 
 it("adds decisions to a deployed worktree v14 without a new wire version", () => {
   const path = join(scratch, "deployed.db");
@@ -239,6 +259,10 @@ const GRANDFATHERED = new Set([
   "sessions", "sessions_fts", "todos", "todos_fts", "upstream_refs", "vector_map",
 ]);
 
+// The real single-call worktree v13 and deployed v14 fixtures above cover
+// these shared-DDL tables. Do not copy their definitions into the source scan.
+const CHECKED_BY_WORKTREE_MIGRATIONS = new Set(["decisions", "status_reports"]);
+
 function createdTableNames(src: string): string[] {
   return [
     ...new Set(
@@ -258,11 +282,10 @@ describe("fresh vs migrated schema parity", () => {
     const migrateSrc = readFileSync(join(here, "..", "migrate.ts"), "utf8");
 
     const schemaTables = createdTableNames(schemaSrc);
-    // The deployed-v14 test above checks that migrate actually executes this shared DDL.
-    const migrationTables = new Set(createdTableNames(`${migrateSrc}\n${DECISIONS_SCHEMA}`));
+    const migrationTables = new Set(createdTableNames(migrateSrc));
 
     const unreachable = schemaTables.filter(
-      (t) => !migrationTables.has(t) && !GRANDFATHERED.has(t),
+      (t) => !migrationTables.has(t) && !GRANDFATHERED.has(t) && !CHECKED_BY_WORKTREE_MIGRATIONS.has(t),
     );
 
     expect(

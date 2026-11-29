@@ -52,6 +52,15 @@ Give separate tasks to subagents that can work in parallel. For example, one can
 
 Search project notes, indexed files and web pages, past sessions, and todos in one place. Ask the agent to use sandboxed execution for noisy commands and return only the output it needs. Keep unfinished work in a per-session todo list you can reopen with `/todos`.
 
+## Skills included with spider
+
+Spider ships two skill collections, adapted to pi and the `spider` tool. Spider's instructions ask the agent to load a matching skill before it acts, and you can run one yourself with `/skill:<name>`.
+
+- [superpowers](https://github.com/obra/superpowers) by Jesse Vincent: 14 workflow skills, including brainstorming, writing plans, test-driven development, systematic debugging, and requesting and receiving code review. See the [skill list](packages/superpowers/README.md).
+- [pstack](https://github.com/cursor/plugins) by Lauren Tan, through Michael Denyer's [pstack-claude](https://github.com/michael-denyer/pstack-claude) port: 33 skills. `how`, `why`, and `teach` explain code and the decisions behind it, `unslop` and `technical-writing` tighten prose, `ketchup` catches you up on a long chat, and 24 short engineering principles guide everyday choices. See the [skill list](packages/pstack/README.md).
+
+Both collections keep upstream's wording except where it names another host's tools: subagents start through `spider run` and commands run through `spider exec`. The pstack copies also name model roles instead of model IDs and drop references to pstack skills that spider doesn't ship. [UPSTREAM.md](packages/pstack/UPSTREAM.md) records each pstack file as kept, changed, or removed. `spider control upstream-watch` checks both upstreams for new commits and files them as todos to review; nothing merges on its own.
+
 ## First five minutes
 
 1. Run `/doctor` and fix any checks that fail.
@@ -64,4 +73,20 @@ Search project notes, indexed files and web pages, past sessions, and todos in o
 - [Docs index](docs/README.md) and [reference](docs/reference.md)
 - [Guides](docs/README.md#guides) and [Herdr integration](docs/guide/herdr.md)
 - [Architecture](docs/architecture/README.md) and [contributing](CONTRIBUTING.md)
-- [License](LICENSE) and [third-party notices](NOTICE.md)
+
+## Credits and licenses
+
+Spider builds on these projects. [NOTICE.md](NOTICE.md) has the full notices and license texts.
+
+- [pi](https://github.com/earendil-works/pi), the coding agent that spider extends.
+- [Herdr](https://herdr.dev), the optional workspace. Parts of spider's Herdr look are adapted from Herdr's built-in mods (Apache-2.0).
+- [superpowers](https://github.com/obra/superpowers) by Jesse Vincent (MIT).
+- [pstack](https://github.com/cursor/plugins) by Lauren Tan and [pstack-claude](https://github.com/michael-denyer/pstack-claude) by Michael Denyer (MIT).
+- [context-mode](https://github.com/mksglu/context-mode) by Mert Koseoglu (Elastic License 2.0), the basis of spider's sandboxed execution, content index, and search.
+- [pi-subagents](https://github.com/nicobailon/pi-subagents) and [pi-intercom](https://github.com/nicobailon/pi-intercom) by Nico Bailon (MIT).
+- [pi-hermes-memory](https://github.com/chandra447/pi-hermes-memory) by Chandra Teja (MIT).
+- [pi-copy-button](https://github.com/jonaslsaa/pi-copy-button) by Jonas Silva (MIT).
+- [Marked](https://github.com/markedjs/marked) (MIT, with a BSD-3-Clause notice for Markdown).
+- Google Sans Flex (SIL Open Font License 1.1) and the Dracula+ palette from [iTerm2 Color Schemes](https://github.com/mbadolato/iTerm2-Color-Schemes) (MIT), used in the Herdr theme.
+
+Spider's own code is licensed under [MIT](LICENSE). `packages/context`, and the parts of `dist/extension.js` built from it, use the [Elastic License 2.0](packages/context/LICENSE).

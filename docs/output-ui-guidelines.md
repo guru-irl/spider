@@ -29,6 +29,8 @@ so hover does not move the reply. Omit the timestamp if it does not fit. Replies
 keep their copy actions at the right of the bottom edge. Keep the copy label's
 one-space pad and let Pi handle clicks outside the actions.
 
+Stopped, failed, and truncated assistant replies show a gray, red, or yellow labelled pill followed by the detail; text mode omits the icon.
+
 In fullscreen, mouse selection uses a blue background (`#264f78`) while keeping
 text foregrounds. Hide selected block and bar glyphs so the highlight stays
 rectangular. Keep the original characters for Pi's clipboard copy. If the

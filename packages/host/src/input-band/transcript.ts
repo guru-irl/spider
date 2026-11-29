@@ -2,6 +2,7 @@ import type { Theme } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, truncateToWidth, type Component } from "@earendil-works/pi-tui";
 import { BAND_GLYPHS, bindHalfBox, bindToolCardShell, edgeInk, halfEdge, icon, isHalfEdge, isImageRow, joinToolCards, stripRow, type IconStyle } from "@spider/ui";
 import type { InputBandHost } from "./index.js";
+import { renderHighlightPill } from "../render-result.js";
 import { isSpiderMessageOrEntry } from "./card-identity.js";
 
 const PATCH = Symbol.for("spider.transcript.render");
@@ -37,6 +38,40 @@ function field(value: unknown, key: string): unknown {
 
 export function installTranscriptBands(host: InputBandHost, options: Options): () => void {
   const off: Array<() => void> = [];
+  off.push(patch(host.AssistantMessageComponent?.prototype, options, function (render, width, opts) {
+    const message = field(this, "lastMessage") as { role?: string; content?: { type?: string }[]; stopReason?: string; errorMessage?: string } | undefined;
+    const content = field(this, "contentContainer") as Container | undefined;
+    const padding = field(this, "outputPad");
+    if (!message || message.role !== "assistant" || !Array.isArray(message.content) || !content ||
+      message.content.some(block => typeof field(block, "type") !== "string") ||
+      (message.errorMessage !== undefined && typeof message.errorMessage !== "string") ||
+      this.children?.length !== 1 || this.children[0] !== content || !Array.isArray(content.children) ||
+      typeof padding !== "number" || !Number.isInteger(padding) || padding < 0 || !host.Spacer || !host.Text) return render.call(this, width);
+    const hasTools = message.content.some(block => block.type === "toolCall");
+    let original: string, label: string, detail: string, color: "dim" | "error" | "warning", glyph: "noticeStopped" | "noticeError" | "noticeTruncated";
+    let dimDetail = false;
+    if (message.stopReason === "length") {
+      original = "Response was truncated before completion.";
+      label = "truncated"; detail = "The reply hit the length limit."; color = "warning"; glyph = "noticeTruncated";
+    } else if (!hasTools && message.stopReason === "aborted") {
+      const custom = message.errorMessage && message.errorMessage !== "Request was aborted" ? message.errorMessage : undefined;
+      original = custom ?? "Operation aborted";
+      label = "stopped"; detail = custom ?? "by you"; color = "dim"; glyph = "noticeStopped"; dimDetail = !custom;
+    } else if (!hasTools && message.stopReason === "error") {
+      detail = message.errorMessage || "Unknown error";
+      original = `Error: ${detail}`; label = "error"; color = "error"; glyph = "noticeError";
+    } else return render.call(this, width);
+    const children = content.children;
+    const notice = children.at(-1), spacer = children.at(-2);
+    if (!(notice instanceof host.Text) || !(spacer instanceof host.Spacer) || field(spacer, "lines") !== 1 ||
+      field(notice, "paddingX") !== padding || field(notice, "paddingY") !== 0 || field(notice, "customBgFn") !== undefined ||
+      typeof field(notice, "text") !== "string" || stripTerminalSequences(field(notice, "text") as string) !== stripTerminalSequences(original)) return render.call(this, width);
+    const current = opts.theme(), style = opts.iconStyle();
+    const title = style === "nerd" ? `${icon(style, glyph)} ${label}` : label;
+    const line = renderHighlightPill(current, color, title) + " " + current.fg(dimDetail ? "dim" : "text", detail);
+    children[children.length - 1] = new host.Text(line, padding, 0);
+    try { return render.call(this, width); } finally { children[children.length - 1] = notice; }
+  }));
   const padded = (component: unknown): component is Component => {
     const known = (host.Box && component instanceof host.Box) || (host.Text && component instanceof host.Text);
     return !!known && field(component, "paddingY") === 1 && typeof field(component, "paddingX") === "number";

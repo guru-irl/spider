@@ -12,11 +12,7 @@ resolutions, change reconnect timing (tracked separately), or change the launch 
 
 ## Goal: re-enable the packaged hub sync case at 5 s
 
-Re-enable `packages/roam/src/__tests__/hub-entry.test.ts:629-671`, skipped by #379,
-at its unchanged 5 s limit. The case must pass all five `test-files.yml` repetitions
-and normal `force_full` sharding. Do not raise the timeout, retry failures, or skip the
-case. The earlier roughly 1.30 s sync target was a planning estimate, not the goal
-or a CI pass line.
+Re-enable `packages/roam/src/__tests__/hub-entry.test.ts:629-671`, skipped by #379, at its unchanged 5 s limit. The case must pass all five `test-files.yml` repetitions and normal `force_full` sharding. Do not raise the timeout, retry failures, or skip the case. The restored case must exercise the warm path: today's one-shot code already passes it, so a pass on the one-shot path proves nothing (see evidence item 2). The earlier roughly 1.30 s sync target was a planning estimate, not the goal or a CI pass line.
 
 ## What the spike established
 
@@ -166,24 +162,7 @@ and watchdog need no new native helper or addon.
 
 ## Admit exactly one invocation over a private socket
 
-The agent listens at `<enrolled-root>/roam/w.sock`, distinct from the participant
-socket at `roam/s` (`packages/roam/src/relocate/local.ts:139-145`). The roaming
-directory belongs to the account and has mode `0700`. The socket has mode `0600`.
-Verify canonical paths, types, ownership, and permissions without following untrusted
-symlinks. Reject path substitution and overlong paths. There is no global socket,
-abstract name, TCP listener, or alternate root. The forwarder uses `lstat` to verify
-that it is connecting to the account's socket in that private directory. On Linux,
-connecting to a pathname stream socket requires search permission on the directories
-and write permission on the socket. The kernel admits only the owning UID or root.
-The unit runs as the same unprivileged user as `hc exec`. At startup, the agent uses
-`lstat` to verify the directory's owner, type, and exact mode before binding. Verify
-the socket the same way after setting its mode and before accepting requests. Repeat
-both checks before each request and compare the directory and socket device and inode
-with those recorded at startup. If any check fails or
-cannot run, do not admit the request. This does not authenticate a UID from the wire
-or distinguish `hc exec` from another process running as the same UID or as root.
-Those processes can connect and issue requests. The usual operation validators still
-apply.
+The agent listens at `<enrolled-root>/roam/w.sock`, distinct from the participant socket at `roam/s` (`packages/roam/src/relocate/local.ts:139-145`). The roaming directory belongs to the account and has mode `0700`. The socket has mode `0600`. Verify canonical paths, types, ownership, and permissions without following untrusted symlinks. `<enrolled-root>` and each of its ancestors must be a real directory, not a symlink, owned by the account or root and not writable by group or others. `makeDirectoryPrivate` (`packages/roam/src/journal.ts:21-38`) already rejects symlinked and non-directory components on its walk; add the owner and write-bit checks to that walk rather than writing a second one. Reject path substitution and overlong paths. There is no global socket, abstract name, TCP listener, or alternate root. The forwarder uses `lstat` to verify that it is connecting to the account's socket in that private directory. On Linux, connecting to a pathname stream socket requires search permission on the directories and write permission on the socket. The kernel admits only the owning UID or root. The unit runs as the same unprivileged user as `hc exec`. At startup, the agent uses `lstat` to verify the directory's owner, type, and exact mode before binding. Verify the socket the same way after setting its mode and before accepting requests. Repeat both checks before each request and compare the directory and socket device and inode with those recorded at startup. If any check fails or cannot run, do not admit the request. This does not authenticate a UID from the wire or distinguish `hc exec` from another process running as the same UID or as root. Those processes can connect and issue requests. The usual operation validators still apply.
 
 The local socket protocol is internal to one peer release. It carries the original argv
 and stdin bytes, including the distinction between absent and empty stdin, and a bounded
@@ -316,7 +295,7 @@ the main event loop. On loss, the worker signals the request's abort and starts 
 cleanup is verified. Otherwise the worker calls
 `process.kill(process.pid, "SIGKILL")`. The systemd unit's `KillMode=control-group`
 reaps remaining request children. Allow up to 2 s to prove reap before readmitting work,
-following the termination budget in `packages/herdr/src/client/cli-transport.ts:24-35`.
+following the termination budget in `packages/herdr/src/client/cli-transport.ts:24-35`. Worker diagnostics must write straight to a file descriptor with `fs.writeSync`, never `console`: worker console output goes through the main thread, which is blocked in exactly the case the watchdog exists for.
 Keep warm admission closed if reap is unproven. Never kill a Pi session owned by Herdr
 as part of this cleanup. Prove cancellation and timeout behavior through real `hc`,
 including a blocked handler event loop. Do not assume that killing the hub's local `hc`
@@ -452,20 +431,8 @@ On Linux CI, include the `lscpu` model in `SYNC_RUNNER` with both Node versions.
    the actual peer CLI and both daemons use the pinned binary and can open the box
    database before taking timing samples. The cold peer uses that binary as well.
 
-   The guarded sync median must be at most **1.146 ×** the reference median. In
-   every block the guarded sync must be at most **1.19 ×** that block's reference and
-   faster than that block's cold sync. Require 13 of 13 warm hits and no lost replies
-   in every warm sample. In particular, the guarded arm must report zero post-`RUN`
-   losses. Report absolute medians and ranges for sync, whole case, paired savings,
-   and components. Keep 1.30 s as a reported target, not a pass line. Report daemon
-   readiness separately without subtracting any startup that overlaps the sync.
-   Keep failed or mismatched blocks visible as gate failures, not timing samples.
-2. **Restore the skipped test.** Run `hub-entry.test.ts:629-671` at its unchanged 5 s
-   limit. Keep the disabled box, the offline restart, and all fixture assertions.
-   Require the restored case to pass in every `test-files.yml` repetition (`repeat=5`,
-   with the regular four-file, three-worker mix) and in `ci.yml` with `force_full=true`
-   under its normal shard mix. No timeout increases, retries, or skips. Check
-   one-shot fallback separately so it cannot hide a missed warm admission.
+   The guarded sync median must be at most **1.146 ×** the reference median. In every block the guarded sync must be faster than that block's cold sync, and at most one block may exceed **1.19 ×** that block's reference. A cap on every block would be stricter than it looks: in run 46211333088 the paired spike-to-JSON ratios spread about ±0.06 around the median, so an every-block 1.19 × cap would hold the median to about 1.10–1.12 × and fail good candidates. Require 13 of 13 warm hits and no lost replies in every warm sample. In particular, the guarded arm must report zero post-`RUN` losses. Report absolute medians and ranges for sync, whole case, paired savings, and components. Keep 1.30 s as a reported target, not a pass line. Report daemon readiness separately without subtracting any startup that overlaps the sync. Keep failed or mismatched blocks visible as gate failures, not timing samples.
+2. **Restore the skipped test.** Run `hub-entry.test.ts:629-671` at its unchanged 5 s limit. Keep the disabled box, the offline restart, and all fixture assertions. Start the warm agent inside the case's timed body, so the 5 s limit covers its startup, and assert 13 of 13 warm hits in the case itself. Today's one-shot code already passes the unchanged case, so without both the test shows no regression but can't show the fix. Report each repetition's case time. Require the restored case to pass in every `test-files.yml` repetition (`repeat=5`, with the regular four-file, three-worker mix) and in `ci.yml` with `force_full=true` under its normal shard mix. No timeout increases, retries, or skips. Check one-shot fallback separately so it cannot hide a missed warm admission. The margin holds at the observed tail: on the one-shot path, five main full-shard runs took 2.57–3.25 s for this case, and the failure in run 46134221839 took 5.04 s with three workers on a selected shard, about 1.55–1.96 × typical. That factor applied to the projected guarded case (1.56–1.91 s) gives about 2.4–3.7 s, under 5 s.
 3. **Prove the boundaries.** Compare packed warm and cold argv, stdin, stdout, stderr,
    status, and durable state for legacy and v0. Exercise old hub/new peer, new hub/old
    peer, and mixed peers. Change config, identity, revocation, release, and core while

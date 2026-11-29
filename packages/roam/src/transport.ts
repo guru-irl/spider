@@ -12,6 +12,7 @@ import { isMachineId } from './machine-id';
 import { normalizeConfiguredClis, normalizeCoreUnit, parseBootstrapInventory, sanitizeBootstrapError } from './bootstrap-reply';
 import type { BootstrapPeer, CallOptions, Journal, Peer, Transport } from './contracts';
 import type { AgentDirectoryProbe, CoreFence, LegacyPairStatus } from './provision-contracts';
+import { LEGACY_PAIR_INVENTORY_FAILURES } from './provision-contracts';
 import { validSettingsDigests, validSelectedPaths } from './selected-files';
 import { destinationPermissionPath, isPermissionTighteningCount, permissionTreeRoot, isAgentModeFailure, isInstallModeFailure, isAgentModeRepairs, isAgentModePreview, agentModeRefusal } from './provision-permissions';
 import type { SettingsDestinationPreview, SettingsKeyDigest } from './selected-files';
@@ -77,7 +78,7 @@ function parseLegacyPairReply(bytes: Buffer): LegacyPairStatus {
     throw new HerdrError('invalid-bootstrap-reply', 'Invalid pair inventory reply');
   const row = value as Record<string, unknown>;
   if (row.version !== 1 || row.kind !== 'legacy-pair' || typeof row.value !== 'string' ||
-      !['legacy-upgrade-ready', 'legacy-upgrade-blocked', 'legacy-upgrade-unverified'].includes(row.value))
+      !['legacy-upgrade-ready', 'legacy-upgrade-blocked', 'legacy-upgrade-unverified'].includes(row.value) && !Object.hasOwn(LEGACY_PAIR_INVENTORY_FAILURES, row.value))
     throw new HerdrError('invalid-bootstrap-reply', 'Invalid pair inventory reply');
   return row.value as LegacyPairStatus;
 }

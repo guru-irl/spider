@@ -1,10 +1,12 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { afterEach, expect, it, vi } from "vitest";
-import { migrate, openDb } from "@spider/db-core";
+import { migrate, openDb, paths } from "@spider/db-core";
 import { writeLocal } from "@spider/db-core/roam/local-state";
 import { claimIdLock, localBootId } from "@spider/herdr/sessions/id-lock";
 import { createSessionLeases } from "@spider/herdr/sessions/lease";
@@ -17,11 +19,16 @@ import { openFreezeJournal, openJournal } from "../journal";
 import { installLocalV0Supervisor } from "../relocate/service-install";
 import { main } from "../cli";
 import { createIntentStore } from "../intent";
+import { revokeMachine } from "../revocation";
+import * as snapshots from "../diagnostic-snapshot";
+import * as pairRegistry from "../intercom-registry";
+import * as legacyUpgrade from "../legacy-upgrade";
+import { runLocalDoctor } from "../local-diagnostics";
 
 const roots: string[] = [];
 afterEach(() => { vi.unstubAllEnvs(); for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 function fixture(role: "hub" | "box") {
-  const root = mkdtempSync(join(resolve(".spider/scratch"), "vsc-")); roots.push(root);
+  const root = mkdtempSync(join(paths.scratch("worktree", process.cwd()), "vsc-")); roots.push(root);
   mkdirSync(join(root, "roam"), { mode: 0o700 });
   const hub = "11111111-1111-4111-8111-111111111111", box = "22222222-2222-4222-8222-222222222222";
   const machineId = role === "hub" ? hub : box;
@@ -508,4 +515,231 @@ it("retired legacy CLI move aliases name relocate before trying to contact a hub
     expect(io.err.mock.calls.flat().join("")).toContain("spider roam relocate");
   }
   expect(f.calls).toEqual([]);
+});
+
+it.each(["ready", "blocked", "unverified"] as const)("adds only the upgrade verdict to existing %s diagnostics", async state => {
+  const f = fixture("hub"), configFile = join(f.root, "roam", "config.json"), directory = join(f.root, "roam", "intercom"), queue = join(directory, "queue.db");
+  const config = JSON.parse(readFileSync(configFile, "utf8")); config.enabled = true;
+  if (state !== "ready") {
+    config.intercom = { enabled: true, mode: "peers", machineAlias: "fixture.invalid" };
+    mkdirSync(directory, { mode: 0o700 });
+    if (state === "blocked") writeFileSync(queue, "retained private queue", { mode: 0o600 });
+    else symlinkSync(join(f.root, "missing-queue"), queue);
+  }
+  writeFileSync(configFile, JSON.stringify(config), { mode: 0o600 });
+  const inspector = vi.fn(async () => [{ severity: "warning" as const, reason: "existing-pair-diagnostic", repairCommand: null }]);
+  const options = { root: f.root, inspectIntercomDoctor: true, intercomDoctor: inspector, hubLaunchd: f.launchd };
+  const before = await runLocalDoctor(options), after = await runLocalDoctor({ ...options, inspectUpgrade: true });
+  expect(after.diagnostics.filter(row => !row.reason.startsWith("legacy-upgrade-"))).toEqual(before.diagnostics);
+  expect(after.diagnostics).toEqual(expect.arrayContaining([
+    expect.objectContaining({ reason: expect.stringMatching(new RegExp(`^legacy-upgrade-${state}:`)) }),
+  ]));
+  expect(after.enabled).toBe(before.enabled); expect(after.consumers).toEqual(before.consumers);
+  if (state !== "ready") expect(inspector).toHaveBeenCalledTimes(2);
+});
+
+it("retains the existing readiness diagnostics on a clean box", async () => {
+  const f = fixture("box"), readiness = vi.fn(async () => ({ intercomUnique: true, legacyDrained: true, federation: true,
+    intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-private-agent", federation: "federation-v1", otherExtensions: [] } }));
+  const options = { root: f.root, inspectIntercomDoctor: true, intercomReadiness: readiness };
+  const before = await runLocalDoctor(options), after = await runLocalDoctor({ ...options, inspectUpgrade: true });
+  expect(after.diagnostics.filter(row => !row.reason.startsWith("legacy-upgrade-ready:"))).toEqual(before.diagnostics);
+  expect(readiness).toHaveBeenCalledTimes(2);
+});
+
+type PairEvidence = "enabled block" | "disabled routes" | "disabled peer mode" | "disabled connector" | "enrollment" | "orphan pair" | "empty queue" | "terminal queue" |
+  "corrupt queue" | "queue sidecars" | "runtime marker" | "route ledger";
+
+function seedPairEvidence(f: ReturnType<typeof fixture>, kind: PairEvidence): string[] {
+  const config = join(f.root, "roam", "config.json"), state = join(f.root, "roam", "intercom"), files: string[] = [];
+  if (["enabled block", "disabled routes", "disabled peer mode", "disabled connector"].includes(kind)) {
+    const value = JSON.parse(readFileSync(config, "utf8"));
+    const peer = { machineId: f.box, alias: "peer.invalid", node: "/fixture/node", pi: "/fixture/pi", cli: "/fixture/cli",
+      core: "/fixture/hc", globalRoot: "/fixture/global" };
+    value.intercom = kind === "enabled block" ? { enabled: true, machineAlias: "hub.invalid" }
+      : kind === "disabled routes" ? { enabled: false, machineAlias: "hub.invalid", routes: [{ kind: "direct", peer, edgeEpoch: "edge-fixture" }] }
+      : kind === "disabled peer mode" ? { enabled: false, mode: "peers", machineAlias: "hub.invalid" }
+      : { enabled: false, machineAlias: "hub.invalid", connector: { check: ["/fixture/check"], host: ["/fixture/host"], connect: ["/fixture/connect"], localPort: 2222 } };
+    writeFileSync(config, JSON.stringify(value), { mode: 0o600 });
+    return files;
+  }
+  if (kind === "route ledger") {
+    const directory = join(f.root, "intercom-routes"); mkdirSync(directory, { mode: 0o700 });
+    const file = join(directory, "route.json"); writeFileSync(file, "private fixture body", { mode: 0o600 });
+    return [directory, file];
+  }
+  mkdirSync(state, { mode: 0o700 }); files.push(state);
+  if (kind === "enrollment" || kind === "orphan pair") {
+    const directory = join(state, kind === "enrollment" ? "enrollments" : "pairs"); mkdirSync(directory, { mode: 0o700 });
+    const file = join(directory, "retained.json"); writeFileSync(file, "private fixture body", { mode: 0o600 });
+    return [...files, directory, file];
+  }
+  if (kind === "runtime marker") {
+    const file = join(state, "helper.json"); writeFileSync(file, "private fixture body", { mode: 0o600 });
+    return [...files, file];
+  }
+  const queue = join(state, "queue.db");
+  if (kind === "corrupt queue") writeFileSync(queue, "not a database", { mode: 0o600 });
+  else {
+    // Build a synthetic historical database; the upgrade itself must not open it.
+    const db = new DatabaseSync(queue);
+    try {
+      db.exec(readFileSync(join(process.cwd(), "packages", "roam", "src", "__tests__", "fixtures", "e1304471-intercom.sql"), "utf8"));
+      db.prepare("INSERT INTO intercom_meta(id,machine_id,version,last_clock) VALUES (1,?,7,0)").run(f.machineId);
+      if (kind === "terminal queue") {
+        const from = { sessionId: "sender", scopeId: null }, to = { sessionId: "recipient", scopeId: null }, messageDigest = "a".repeat(64);
+        const identity = { id: "terminal", from, to, digest: messageDigest, sequence: 1, askId: null, originMachineId: f.machineId };
+        const endpoint = { address: to, machineId: f.box, homeEpoch: 1, activationEpoch: "activation" };
+        db.prepare("INSERT INTO intercom_messages(id,from_key,to_key,digest,pair_sequence,identity_json,is_ask,ask_state) VALUES (?,?,?,?,1,?,0,?)")
+          .run("terminal", JSON.stringify([f.machineId, JSON.stringify([null, "sender"])]), JSON.stringify([null, "recipient"]), messageDigest, JSON.stringify(identity), "none");
+        db.prepare("INSERT INTO intercom_copies(direction,id,endpoint_json,peer,payload_json,payload_bytes,state,deadline_at,last_clock,ack_kind,transmitted) VALUES (?,?,?,?,NULL,0,?,1,1,?,1)")
+          .run("outbound", "terminal", JSON.stringify(endpoint), f.box, "cancelled", "tombstone");
+      }
+    } finally { db.close(); }
+    chmodSync(queue, 0o600);
+  }
+  files.push(queue);
+  if (kind === "queue sidecars") for (const suffix of ["-wal", "-shm"]) {
+    const file = `${queue}${suffix}`; writeFileSync(file, `private fixture ${suffix}`, { mode: 0o600 }); files.push(file);
+  }
+  return files;
+}
+
+type EvidenceBytes = { file: string; kind: string; mode?: number; value?: Buffer | string | null };
+function evidenceBytes(files: readonly string[]): EvidenceBytes[] {
+  return files.map(file => {
+    try {
+      const stat = lstatSync(file), mode = stat.mode & 0o7777;
+      return { file, mode, kind: stat.isSymbolicLink() ? "link" : stat.isFile() ? "file" : stat.isDirectory() ? "directory" : stat.isSocket() ? "socket" : "other",
+        value: stat.isSymbolicLink() ? readlinkSync(file) : stat.isFile() && (mode & 0o400) !== 0 ? readFileSync(file) : null };
+    } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return { file, kind: "absent" }; throw error; }
+  });
+}
+
+async function expectPairRefusal(f: ReturnType<typeof fixture>, expected: "legacy-upgrade-blocked" | "legacy-upgrade-unverified", extra: readonly string[]) {
+  const config = join(f.root, "roam", "config.json"), journal = join(f.root, "roam", "journal.db"), global = join(f.root, "spider.db");
+  const legacy = hubServiceFile(f.root, f.launchd.plistDir);
+  await installHubService({ node: process.execPath, cli: f.cli, globalRoot: f.root, pi: process.execPath }, f.launchd);
+  f.calls.length = 0;
+  openJournal(journal);
+  const files = [config, join(f.root, "roam", "machine.json"), global, `${global}-wal`, `${global}-shm`, journal, `${journal}-wal`, `${journal}-shm`, legacy, ...extra];
+  const before = evidenceBytes(files), io = { out: vi.fn(), err: vi.fn() }, queue = join(f.root, "roam", "intercom", "queue.db");
+  const registry = vi.spyOn(pairRegistry, "createIntercomRegistry"), snapshot = vi.spyOn(snapshots, "openDiagnosticSnapshot");
+  const resolveCli = vi.spyOn(f.options, "resolveCli"), intercomDoctor = vi.fn(async () => []);
+  try {
+    const options = { v0: { lifecycle: f.options }, intercomDoctor };
+    expect((await legacyUpgrade.inspectLegacyUpgrade(f.root)).status).toBe(expected);
+    expect(registry).not.toHaveBeenCalled();
+    expect(snapshot.mock.calls.some(([file]) => file === queue)).toBe(false);
+    expect(await main(["roam", "doctor", "--json"], io, options)).toBe(1);
+    const report = JSON.parse(io.out.mock.calls.at(-1)![0]);
+    expect(report.value.diagnostics).toEqual(expect.arrayContaining([
+      expect.objectContaining({ severity: "block", reason: expect.stringMatching(new RegExp(`^${expected}`)) }),
+    ]));
+    expect(JSON.stringify(report)).not.toContain("private fixture body");
+    registry.mockClear(); snapshot.mockClear(); intercomDoctor.mockClear();
+    expect(await main(["roam", "enable", "--json"], io, options)).toBe(1);
+    expect(JSON.parse(io.out.mock.calls.at(-1)![0])).toMatchObject({ code: 1, reason: expected });
+    const after = evidenceBytes(files);
+    for (let index = 0; index < before.length; index++) {
+      const prior = before[index], current = after[index];
+      expect(current.kind, prior.file).toBe(prior.kind);
+      expect(current.mode, prior.file).toBe(prior.mode);
+      const unchanged = Buffer.isBuffer(prior.value) ? Buffer.isBuffer(current.value) && current.value.equals(prior.value) : current.value === prior.value;
+      expect(unchanged, `Evidence changed: ${prior.file}`).toBe(true);
+    }
+    expect(f.calls).toEqual([]);
+    expect(resolveCli).not.toHaveBeenCalled();
+    expect(intercomDoctor).not.toHaveBeenCalled();
+    expect(registry).not.toHaveBeenCalled();
+    expect(snapshot.mock.calls.some(([file]) => file === queue)).toBe(false);
+  } finally { registry.mockRestore(); snapshot.mockRestore(); resolveCli.mockRestore(); }
+}
+
+it.each<PairEvidence>(["enabled block", "disabled routes", "disabled peer mode", "disabled connector", "enrollment", "orphan pair", "empty queue", "terminal queue",
+  "corrupt queue", "queue sidecars", "runtime marker", "route ledger"])(
+  "doctor and enable refuse %s while preserving the evidence", async kind => {
+    const f = fixture("hub"), evidence = seedPairEvidence(f, kind);
+    await expectPairRefusal(f, "legacy-upgrade-blocked", evidence);
+    expect(f.enabled()).toBe(false);
+  },
+);
+
+it("an already-enabled root with pair evidence refuses without starting old intercom", async () => {
+  const f = fixture("hub"), evidence = seedPairEvidence(f, "terminal queue"), config = join(f.root, "roam", "config.json");
+  const value = JSON.parse(readFileSync(config, "utf8")); value.enabled = true;
+  value.intercom = { enabled: true, machineAlias: "hub.invalid" }; writeFileSync(config, JSON.stringify(value), { mode: 0o600 });
+  await expectPairRefusal(f, "legacy-upgrade-blocked", evidence);
+  expect(f.enabled()).toBe(true);
+});
+
+it.each(["symlink", "orphan sidecar", "inaccessible directory", "malformed config", "unreadable config"] as const)(
+  "doctor and enable refuse an unverified %s without changing evidence", async kind => {
+    const f = fixture("hub"), state = join(f.root, "roam", "intercom"), config = join(f.root, "roam", "config.json"), files: string[] = [];
+    const originalConfig = readFileSync(config);
+    if (kind === "malformed config") writeFileSync(config, "{broken", { mode: 0o600 });
+    else if (kind === "unreadable config") chmodSync(config, 0o000);
+    else {
+      mkdirSync(state, { mode: 0o700 }); files.push(state);
+      if (kind === "symlink") {
+        const target = join(f.root, "unrelated"); mkdirSync(target, { mode: 0o700 });
+        writeFileSync(join(target, "sentinel"), "unrelated data", { mode: 0o600 });
+        symlinkSync(target, join(state, "pairs"), "dir"); files.push(join(state, "pairs"), join(target, "sentinel"));
+      } else if (kind === "orphan sidecar") {
+        writeFileSync(join(state, "queue.db-shm"), "orphan sidecar", { mode: 0o600 }); files.push(join(state, "queue.db-shm"));
+      } else chmodSync(state, 0o000);
+    }
+    try { await expectPairRefusal(f, "legacy-upgrade-unverified", files); }
+    finally {
+      if (kind === "unreadable config") { chmodSync(config, 0o600); expect(readFileSync(config)).toEqual(originalConfig); }
+      if (kind === "inaccessible directory") chmodSync(state, 0o700);
+    }
+  },
+);
+
+it.each(["empty legacy directory", "v0 routes", "alias only", "local mailbox and v0 revocation"] as const)(
+  "doctor and enable allow %s without the guard opening the old pair registry", async kind => {
+    const f = fixture("hub"), config = join(f.root, "roam", "config.json"), agent = join(f.root, "agent");
+    const value = JSON.parse(readFileSync(config, "utf8"));
+    if (kind === "empty legacy directory") mkdirSync(join(f.root, "roam", "intercom"), { mode: 0o700 });
+    if (kind === "v0 routes") writeFileSync(join(f.root, "roam", "intercom-v0.json"),
+      JSON.stringify({ version: 2, sendTo: [], acceptFrom: [], relays: [], linkTo: [] }), { mode: 0o600 });
+    if (kind === "alias only") { value.intercom = { enabled: false, machineAlias: "hub.invalid" }; writeFileSync(config, JSON.stringify(value), { mode: 0o600 }); }
+    if (kind === "local mailbox and v0 revocation") {
+      mkdirSync(join(agent, "intercom"), { recursive: true, mode: 0o700 });
+      writeFileSync(join(agent, "intercom", "local-mailbox.db"), "ordinary local mailbox", { mode: 0o600 });
+      vi.stubEnv("PI_CODING_AGENT_DIR", agent);
+      const journal = join(f.root, "roam", "journal.db"); openJournal(journal);
+      const db = openDb(journal);
+      try { revokeMachine(db, f.box); } finally { db.close(); }
+    }
+    const io = { out: vi.fn(), err: vi.fn() }, registry = vi.spyOn(pairRegistry, "createIntercomRegistry");
+    try {
+      expect((await legacyUpgrade.inspectLegacyUpgrade(f.root)).status).toBe("legacy-upgrade-ready");
+      expect(registry).not.toHaveBeenCalled();
+      expect(await main(["roam", "doctor", "--json"], io, { v0: { lifecycle: f.options } })).toBe(0);
+      expect(JSON.parse(io.out.mock.calls.at(-1)![0]).value.diagnostics).toEqual(expect.arrayContaining([
+        expect.objectContaining({ severity: "info", reason: expect.stringMatching(/^legacy-upgrade-ready/) }),
+      ]));
+      registry.mockClear();
+      const result = await configureV0Service(f.root, true, f.options);
+      expect(registry).not.toHaveBeenCalled();
+      expect(result.code, result.message).toBe(0);
+      expect(f.enabled()).toBe(true);
+      expect(f.calls.some(call => call[0] === "bootstrap")).toBe(true);
+      if (kind === "local mailbox and v0 revocation") expect(readFileSync(join(agent, "intercom", "local-mailbox.db"), "utf8")).toBe("ordinary local mailbox");
+    } finally { registry.mockRestore(); }
+  },
+);
+
+it("refuses an owned legacy move socket without connecting to or unlinking it", async () => {
+  const f = fixture("hub"), file = join(f.root, "roam", "move.sock"), connections = vi.fn();
+  const server = createServer(socket => { connections(); socket.destroy(); });
+  await new Promise<void>((done, reject) => { server.once("error", reject); server.listen(file, () => { server.off("error", reject); done(); }); });
+  chmodSync(file, 0o600);
+  try {
+    await expectPairRefusal(f, "legacy-upgrade-blocked", [file]);
+    expect(connections).not.toHaveBeenCalled();
+    expect(lstatSync(file).isSocket()).toBe(true);
+  } finally { await new Promise<void>(done => server.close(() => done())); }
 });

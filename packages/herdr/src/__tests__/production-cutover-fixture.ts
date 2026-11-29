@@ -147,8 +147,8 @@ if(a[0]==='terminal-shell') {
       return code.replace(site, guard + site);
     }
     if (id.endsWith('/sessions/launcher.ts')) {
-      const site = 'await ports.publishMapping?.(result, { ...request, sessionFile: file, environment }); return result;';
-      if (!code.includes(site)) throw new Error('Resume publication site not found');
+      const site = /await ports\.publishMapping\?\.\(result,\s*\{\s*\.\.\.request,\s*sessionFile:\s*file,\s*environment\s*\}\);\s*return result;/;
+      if (!site.test(code)) throw new Error('Resume publication site not found');
       return code.replace(site, `
         const gateFs = await import('node:fs/promises');
         const gateRoot = request.cwd;

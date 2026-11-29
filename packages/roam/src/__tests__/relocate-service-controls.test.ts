@@ -23,11 +23,13 @@ import { revokeMachine } from "../revocation";
 import * as snapshots from "../diagnostic-snapshot";
 import * as pairRegistry from "../intercom-registry";
 import * as legacyUpgrade from "../legacy-upgrade";
+import * as pairUpgrade from "../legacy-pair-upgrade";
 import { runLocalDoctor } from "../local-diagnostics";
 
 const roots: string[] = [];
-afterEach(() => { vi.unstubAllEnvs(); for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 function fixture(role: "hub" | "box") {
+  vi.spyOn(pairUpgrade, "inspectLegacyPairServices").mockReturnValue("legacy-upgrade-ready");
   const root = mkdtempSync(join(paths.scratch("worktree", process.cwd()), "vsc-")); roots.push(root);
   mkdirSync(join(root, "roam"), { mode: 0o700 });
   const hub = "11111111-1111-4111-8111-111111111111", box = "22222222-2222-4222-8222-222222222222";

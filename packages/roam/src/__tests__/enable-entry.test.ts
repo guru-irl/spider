@@ -5,10 +5,12 @@ import { migrate, openDb } from "@spider/db-core";
 import { main } from "../cli";
 import { configureV0Service, enableRoaming } from "../production-controls";
 import * as diagnostics from "../diagnostics";
+import * as pairUpgrade from "../legacy-pair-upgrade";
 
 const roots: string[] = [];
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 function fixture(role: "hub" | "box") {
+  vi.spyOn(pairUpgrade, "inspectLegacyPairServices").mockReturnValue("legacy-upgrade-ready");
   const root = mkdtempSync(join(resolve(".spider/scratch"), "enab-")); roots.push(root);
   mkdirSync(join(root, "roam"), { mode: 0o700 });
   const hub = "00000000-0000-4000-8000-000000000001", box = "00000000-0000-4000-8000-000000000002";

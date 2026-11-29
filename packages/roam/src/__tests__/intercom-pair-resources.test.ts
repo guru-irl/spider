@@ -7,7 +7,6 @@ import type { NativeProcess } from "../intercom-exclusion";
 import type { IntercomEnrollmentPair } from "../provision-contracts";
 import { main } from "../cli";
 import { inspectLocalIntercomDoctor } from "../intercom-doctor";
-import { openIntercomStore } from "../intercom-store";
 import { parseConfig } from "../config";
 import { FEDERATION_NOTICE_ACK_FEATURE, HELPER_EXCHANGE_FEATURE } from "@spider/intercom/protocol";
 
@@ -141,7 +140,7 @@ it.each(["host", "connect"] as const)("inspects a stopped or running owned %s un
   const before = f.calls.length;
   expect(await inspect()).toEqual({ version: 1, kind: "intercom-unit-inspect", ok: true, machineId: f.ports.machineId, needsRepair: true });
   expect(f.calls.slice(before).some(argv => ["enable", "start", "stop"].includes(argv[2]))).toBe(false);
-  expect((await f.runRepair()).code).toBe(0);
+  expect(await f.api.ensurePairUnit(f.pair, side, f.ports)).toEqual({ status: "ready" });
   const after = f.calls.length;
   expect(await inspect()).toEqual({ version: 1, kind: "intercom-unit-inspect", ok: true, machineId: f.ports.machineId, needsRepair: false });
   expect(f.calls.slice(after).some(argv => ["enable", "start", "stop"].includes(argv[2]))).toBe(false);
@@ -158,32 +157,20 @@ it("reports an unverified unit as unknown without changing it", async () => {
   expect(f.calls.slice(before).some(argv => ["enable", "start", "stop"].includes(argv[2]))).toBe(false);
 }, 5000);
 
-it.each(["host", "connect"] as const)("repairs a stopped owned %s unit and keeps doctor blocking until it is active", async side => {
+it.each(["host", "connect"] as const)("refuses to repair a stopped owned %s unit", async side => {
   const f = await stoppedFixture(side), foreign = join(f.home, ".config/systemd/user/foreign.service");
   writeFileSync(foreign, "foreign unit", { mode: 0o600 });
   expect(await f.api.inspectPairUnit(f.pair, side, f.ports)).toBe(false);
   expect(await f.doctor()).toContainEqual(expect.objectContaining({ severity: "block", reason: expect.stringContaining("intercom-pair-unit-unavailable") }));
-  const first = await f.runRepair();
-  expect(first.code, first.out + first.err).toBe(0);
-  expect(JSON.parse(first.out)).toMatchObject({ version: 1, kind: "intercom-unit-repair", ok: true, machineId: f.ports.machineId });
-  expect(await f.api.inspectPairUnit(f.pair, side, f.ports)).toBe(true);
-  expect((await f.doctor()).some(row => row.reason.startsWith("intercom-pair-unit-unavailable"))).toBe(false);
-  const starts = f.calls.filter(argv => argv[2] === "start").length;
-  const second = await f.runRepair();
-  expect(second.code, second.out + second.err).toBe(0);
-  expect(JSON.parse(second.out)).toMatchObject({ ok: true });
-  expect(f.calls.filter(argv => argv[2] === "start")).toHaveLength(starts);
+  const before = f.calls.length, unit = readFileSync(f.file);
+  const result = await f.runRepair();
+  expect(result.code).toBe(1);
+  expect(result.err).toContain("docs/guide/roaming-upgrade.md");
+  expect(await f.api.inspectPairUnit(f.pair, side, f.ports)).toBe(false);
+  expect(f.calls.slice(before).some(argv => ["enable", "start"].includes(argv[2]))).toBe(false);
+  expect(readFileSync(f.file)).toEqual(unit);
   expect(readFileSync(foreign, "utf8")).toBe("foreign unit");
   expect(f.calls.some(argv => argv.includes("foreign.service"))).toBe(false);
-}, 5000);
-
-it("refuses a foreign loaded unit before enabling or starting it", async () => {
-  const f = await stoppedFixture(); f.mismatch(); const before = f.calls.length;
-  const result = await f.runRepair();
-  expect(result.code, result.out + result.err).toBe(0);
-  expect(JSON.parse(result.out)).toMatchObject({ version: 1, kind: "intercom-unit-repair", ok: false });
-  expect(f.calls.slice(before).some(argv => ["enable", "start"].includes(argv[2]))).toBe(false);
-  expect(f.connected()).toBe(false);
 }, 5000);
 
 it("does not enable a foreign loaded unit when ensuring the recorded pair", async () => {
@@ -193,57 +180,13 @@ it("does not enable a foreign loaded unit when ensuring the recorded pair", asyn
   expect(f.connected()).toBe(false);
 }, 5000);
 
-it("does not restart a pair being revoked", async () => {
+it("refuses retired repair while a pair is being revoked", async () => {
   const f = await stoppedFixture(); await f.registry.beginRevocation("pair-1", FENCE); const before = f.calls.length;
   const result = await f.runRepair();
-  expect(result.code, result.out + result.err).toBe(0);
-  expect(JSON.parse(result.out)).toMatchObject({ ok: true });
+  expect(result.code).toBe(1);
+  expect(result.err).toContain("docs/guide/roaming-upgrade.md");
   expect(f.calls.slice(before).some(argv => ["enable", "start"].includes(argv[2]))).toBe(false);
   expect(f.connected()).toBe(false);
-}, 5000);
-
-it("refuses a missing recorded unit rather than recreating it during repair", async () => {
-  const f = await stoppedFixture(); unlinkSync(f.file); const before = f.calls.length;
-  const result = await f.runRepair();
-  expect(result.code, result.out + result.err).toBe(0);
-  expect(JSON.parse(result.out)).toMatchObject({ ok: false });
-  expect(existsSync(f.file)).toBe(false);
-  expect(f.calls.slice(before).some(argv => ["enable", "start"].includes(argv[2]))).toBe(false);
-}, 5000);
-
-it("does not adopt a unit without its recorded ownership metadata", async () => {
-  const f = await stoppedFixture(), file = join(f.root, "roam/intercom/enrollments/pair-1.json");
-  const record = JSON.parse(readFileSync(file, "utf8")); delete record.unit; writeFileSync(file, JSON.stringify(record), { mode: 0o600 });
-  const before = f.calls.length, result = await f.runRepair();
-  expect(result.code, result.out + result.err).toBe(0);
-  expect(JSON.parse(result.out)).toMatchObject({ ok: false });
-  expect(f.calls.slice(before).some(argv => ["enable", "start"].includes(argv[2]))).toBe(false);
-  expect(f.connected()).toBe(false);
-}, 5000);
-
-it("ignores a pair record belonging to another machine root", async () => {
-  const f = await stoppedFixture(), other = { ...f.pair, pairId: "pair-2", edgeEpoch: "edge-2",
-    target: { ...f.pair.target, globalRoot: join(f.root, "foreign") } };
-  await f.registry.register(other, "enroll-2", "b".repeat(64)); await f.registry.bind(other, "enroll-2");
-  await f.registry.bindResources("pair-2", "enroll-2", f.api.pairResources(other, "core-b")); await f.registry.activate("pair-2", "enroll-2");
-  const result = await f.runRepair();
-  expect(result.code, result.out + result.err).toBe(0);
-  expect(JSON.parse(result.out)).toMatchObject({ ok: true });
-  expect(f.calls.some(argv => argv.includes("spider-pair-pair-2-host.service"))).toBe(false);
-  expect(existsSync(join(f.home, ".config/systemd/user/spider-pair-pair-2-host.service"))).toBe(false);
-}, 5000);
-
-it("does not restart an active registry entry with a durable revocation fence", async () => {
-  const f = await stoppedFixture(), queue = openIntercomStore({ file: join(f.root, "roam", "intercom", "queue.db"), machineId: B,
-    clock: { now: () => 1000 } });
-  try {
-    queue.fencePair(A, "edge-1", FENCE); const before = f.calls.length;
-    const result = await f.runRepair();
-    expect(result.code, result.out + result.err).toBe(0);
-    expect(JSON.parse(result.out)).toMatchObject({ ok: false, reason: "revocation-pending" });
-    expect(f.calls.slice(before).some(argv => ["enable", "start"].includes(argv[2]))).toBe(false);
-    expect(f.connected()).toBe(false);
-  } finally { queue.close(); }
 }, 5000);
 
 it("substitutes the approved remote port into the host command", async () => {

@@ -26,7 +26,7 @@ import { readPaneTerminal } from '../../../herdr/src/panes/hc.js';
 import { awaitPanePresented, convertNativePresentation, openPane, presentProxy, type PaneOpenPorts, type PaneScreen } from '../../../herdr/src/panes/open.js';
 import { createPaneProxyTty, runPaneProxy, type PaneProxyInput } from '../../../herdr/src/panes/proxy.js';
 import { createPaneService, type PaneService, type PaneSourceExcluded, type PaneSourceSelection, type PrivatePaneInventory } from '../../../herdr/src/panes/service.js';
-import { connectPaneService, createPaneErrorLogger, servePaneRequests } from '../../../herdr/src/panes/socket.js';
+import { connectPaneService, createPaneErrorLogger, serveExplicitPaneRequests, servePaneRequests } from '../../../herdr/src/panes/socket.js';
 import { createPanePlacementStore, readPaneBinding } from '../../../herdr/src/panes/store.js';
 import type { PanePlacementStore, MachineChoice, PaneActionOutcome, PaneAgentRow, PanePresentation, PaneServiceRequest, PaneTarget } from '../../../herdr/src/panes/types.js';
 import { hash, privateDirectory, readPrivateJson, withProcessLock, writePrivateJson } from '../../../herdr/src/sessions/registry.js';
@@ -35,7 +35,7 @@ import { createProductionPaneEndpointPorts } from './bin/pane-endpoint.js';
 import { handleRemotePaneRequest } from './pane-endpoint.js';
 import { choosePaneFolder, createPaneFolderMap, createPaneFolderPorts, createSourcePaneFolderPorts } from './pane-folders.js';
 import { resolvePaneAgentProgram } from './pane-program.js';
-import { createPaneRoamSessionPorts } from './pane-roam-session.js';
+import { classifyPaneHome, createPaneRoamSessionPorts } from './pane-roam-session.js';
 import { createPaneRemoteRequest } from './pane-transport.js';
 
 const refused = (reason: string): PaneActionOutcome => ({ status: 'refused', reason, presentation: null });
@@ -384,8 +384,11 @@ export function createPaneRuntime(input: {
     stop: async (key, leaseId) => { const machine = await findMachine(key); await request({ ...machine, coreId: machine.coreId! }, { version: 1, op: 'stop-viewer', leaseId }); },
   }) : null;
   let service: PaneService | null = null;
+  let serving: Promise<void> | undefined;
+  const stopServing = new AbortController();
   const createService = () => service ??= createPaneService({ root, store, hc: serviceHc, app, coreAvailable: () => isCoreAvailable(env), clock: Date.now, machines, sourceSelection,
     ...createPaneRoamSessionPorts(config.globalRoot),
+    ...(!app && { coreOnly: { classifyHome: (id: string) => classifyPaneHome(config.globalRoot, id) } }),
     async releaseLocalSources(excluded, retired) {
       auxiliary?.forgetSources((owner, target) => excluded({ coreId: owner.terminal.coreId, alias: null }) || !!target && excluded(target));
       for (const p of retired) if (p.role === 'console' || p.role === 'subagent') {
@@ -530,17 +533,27 @@ export function createPaneRuntime(input: {
   return {
     store, createService,
     async connect(startIfMissing = true) {
-      const selected = await identity(); await privateDirectory(root);
-      return connectPaneService({ root, identity: selected, startIfMissing,
+      const selected = await identity(); if (app) await privateDirectory(root);
+      return connectPaneService({ root, identity: selected, startIfMissing: startIfMissing && app !== null,
         launchHelper: async operationId => (await hc.run({ argv: [process.execPath, join(packageRoot, 'dist/herdr/cli.mjs'), 'panes', 'serve'], cwd: null, parent: null, outliveParent: true, background: true, noNotify: true, labels: { 'spider.kind': 'pane-service', 'spider.pane-operation': operationId } })).address,
         probeHelper: address => hc.get(address) });
     },
-    async serve() {
-      if (!app) throw new HerdrError('view-on-mac', 'View on Mac');
-      const service = createService(), server = await servePaneRequests(root, service, errors);
-      void service.reconcile().catch(() => {});
-      try { await new Promise<void>(resolve => { const stop = () => { for (const name of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.off(name, stop); resolve(); }; for (const name of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.on(name, stop); }); }
-      finally { await server.close(); await service.stop(); await auxiliary?.dispose(); await errors.flush(); }
+    serve() {
+      return serving ??= (async () => {
+        const service = createService();
+        const server = app ? await servePaneRequests(root, service, errors)
+          : await serveExplicitPaneRequests(root, await identity(), service, errors);
+        void service.reconcile().catch(() => {});
+        const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
+        const stop = () => stopServing.abort();
+        for (const name of signals) process.on(name, stop);
+        try {
+          if (!stopServing.signal.aborted) await new Promise<void>(resolve => stopServing.signal.addEventListener('abort', () => resolve(), { once: true }));
+        } finally {
+          for (const name of signals) process.off(name, stop);
+          await server.close(); await service.stop(); await auxiliary?.dispose(); await errors.flush();
+        }
+      })();
     },
     async proxy(input: PaneProxyInput) {
       if (resolve(input.bindingRoot) !== resolve(root) || resolve(input.hcBinary) !== resolve(config.core.binary)) throw new HerdrError('invalid-proxy-root', 'Proxy configuration differs from its installation');
@@ -555,6 +568,6 @@ export function createPaneRuntime(input: {
         delay: async (ms, signal) => { await delay(ms, undefined, { signal }); }, status: async text => { process.stdout.write(text + '\r\n'); },
       }); } finally { await tty.close(); for (const name of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.off(name, stop); }
     },
-    async dispose() { await service?.stop(); await auxiliary?.dispose(); await source.dispose?.(); await errors.flush(); },
+    async dispose() { stopServing.abort(); await serving?.catch(() => {}); await service?.stop(); await auxiliary?.dispose(); await source.dispose?.(); await errors.flush(); },
   };
 }

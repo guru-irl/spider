@@ -11,7 +11,7 @@ import { privateDirectory, readPrivateJson, withProcessLock, writePrivateJson } 
 import { encodePaneServiceReply, encodePaneServiceRequest, isPaneServiceErrorCode, paneAddress, paneId, paneRecord, paneText, parsePaneServiceWireReply, parsePaneServiceRequest, PANE_REPLY_LIMIT } from './codec.js';
 import type { PaneService } from './service.js';
 import type { PaneServiceConnectOptions, PaneServiceErrorReply, PaneServiceReply, PaneServiceRequest } from './types.js';
-import type { TerminalAddress } from '../contracts.js';
+import type { CoreIdentity, TerminalAddress } from '../contracts.js';
 const code = (error: unknown) => (error as NodeJS.ErrnoException)?.code;
 async function safeRoot(root: string, create: boolean): Promise<void> {
   if (!isAbsolute(root)) throw new HerdrError('unsafe-state-path', 'Service root must be absolute');
@@ -135,6 +135,26 @@ function claim(value: unknown): Claim {
   if (row.version !== 1 || !['claimed', 'uncertain', 'acknowledged'].includes(String(row.state))) throw new HerdrError('invalid-service-claim', 'Invalid service claim');
   return { version: 1, coreId: paneId(row.coreId), socket: paneText(row.socket), sessionNamespace: paneText(row.sessionNamespace), operationId: paneId(row.operationId), state: row.state as Claim['state'], address: row.address === null ? null : paneAddress(row.address) };
 }
+/** Publish a claim for a directly started listener, without replacing an app helper's claim. */
+export async function serveExplicitPaneRequests(root: string, identity: CoreIdentity, service: PaneService, logger: PaneErrorLogger): Promise<{ close(): Promise<void> }> {
+  await safeRoot(root, true);
+  const file = join(root, 'service.json');
+  const record: Claim = { version: 1, coreId: identity.coreId, socket: identity.socket, sessionNamespace: identity.sessionNamespace,
+    operationId: randomUUID(), state: 'acknowledged', address: null };
+  return withProcessLock(root, 'pane-service', async () => {
+    const prior = await lstat(file).catch(error => { if (code(error) !== 'ENOENT') throw error; return null; });
+    if (prior) throw new HerdrError('service-occupied', 'Presentation service claim already exists');
+    const server = await servePaneRequests(root, service, logger);
+    try { await writePrivateJson(file, record); }
+    catch (error) { await server.close(); throw error; }
+    return { close: () => withProcessLock(root, 'pane-service', async () => {
+      await server.close();
+      const saved = await readPrivateJson(file);
+      if (saved !== null && claim(saved).operationId === record.operationId) await unlink(file);
+    }) };
+  });
+}
+
 export async function connectPaneService(options: PaneServiceConnectOptions): Promise<PaneService> {
   const { root, identity } = options;
   const qualify = (address: TerminalAddress) => address.includes('/') ? address : `${identity.coreId}/${address}`;
@@ -158,7 +178,7 @@ export async function connectPaneService(options: PaneServiceConnectOptions): Pr
       if (address !== qualify(row.address) || !address.startsWith(`${identity.coreId}/`) || helper.labels['spider.kind'] !== 'pane-service' || helper.parent !== null) throw new HerdrError('service-identity', 'Service helper identity does not match');
       if (helper.state === 'finished') return false;
     }
-    // The private claim and live helper establish ownership; a listener proves readiness.
+    // A private claim binds the listener to this core. Check helper identity when it was launched through hc.
     const socket = join(root, 'service.sock');
     if (!await safeSocket(socket)) return false;
     return isCoreAvailable({ HC_SOCKET: socket });

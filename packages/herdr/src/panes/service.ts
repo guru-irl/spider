@@ -29,6 +29,7 @@ export interface PaneSourceSelection {
 }
 export interface PaneServicePorts extends Pick<PaneLifecyclePorts, 'validateTarget' | 'closeSession'> {
   root: string; store: PanePlacementStore; hc: HcClient; app: AppClient | null;
+  coreOnly?: { classifyHome(sessionId: string): Promise<'managed' | 'unmanaged' | 'unknown'> };
   folderMap?: FolderMapPort;
   coreAvailable(): Promise<boolean>;
   clock(): number;
@@ -151,6 +152,7 @@ export function createPaneService(ports: PaneServicePorts): PaneService {
     for (const key of retry.keys()) if (!keys.has(key)) retry.delete(key);
     for (const key of leaseTicks.keys()) if (!keys.has(key)) leaseTicks.delete(key);
     await cache.retainSources(keys, includesConsole);
+    if (ports.coreOnly) return;
 
     const state = await ports.store.read();
     const keep = (p: PanePresentation) => !excludedPresentation(p, selection.excluded);
@@ -233,7 +235,8 @@ export function createPaneService(ports: PaneServicePorts): PaneService {
     if (refreshing) return refreshing;
     initialized = true;
     refreshing = withHcOperation(async () => {
-      await live(); await serialize(() => pruneHistory(false));
+      await live();
+      if (!ports.coreOnly) await serialize(() => pruneHistory(false));
       const inventory = loadInventory(), entries = await inventory.ready;
       await Promise.all([inventory.done, ...entries.map(async ({ machine, refreshed }) => {
         await refreshed;
@@ -242,6 +245,8 @@ export function createPaneService(ports: PaneServicePorts): PaneService {
       await serialize(async () => {
         await ports.reconcileInventory?.(privateInventory());
         try { facts = await ports.targetFacts((await ports.store.read()).presentations.filter(p => p.visibility === 'visible'), abort.signal); } catch { /* Keep the last verified display facts. */ }
+        // Watching the core may refresh the snapshot, but cannot replay or update placements.
+        if (ports.coreOnly) return;
         const before = await ports.store.read();
         for (const p of before.presentations) {
           if (p.visibility === 'closing' || p.visibility === 'ended' || p.target.createdMs > 0 && (p.target.kind === 'terminal' || p.target.generation !== null)) continue;
@@ -451,26 +456,33 @@ export function createPaneService(ports: PaneServicePorts): PaneService {
   async function prepareClose(request: ConfirmedClose): Promise<{ reply: PaneServiceReply | Promise<PaneServiceReply> }> {
     if (stopped) return { reply: outcome('service-stopped') };
     const read = async () => (await ports.store.read()).presentations.find(p => p.id === request.presentationId);
+    const { coreOnly } = ports;
+    const appRequired = () => outcome('view-on-mac');
+    const legacy = async () => coreOnly ? appRequired() : applyOperation(request);
     const captured = await read();
-    if (!captured || captured.revision !== request.expectedRevision) return { reply: outcome('stale-presentation') };
-    if (!samePaneTarget(captured.target, request.target)) return { reply: { version: 1, kind: 'outcome', outcome: staleClose(captured) } };
+    if (!captured || captured.revision !== request.expectedRevision) return { reply: coreOnly ? appRequired() : outcome('stale-presentation') };
+    if (!samePaneTarget(captured.target, request.target)) return { reply: coreOnly ? appRequired() : { version: 1, kind: 'outcome', outcome: staleClose(captured) } };
     const { kind, sessionId, machineId, homeEpoch } = captured.target;
     // Persisted closing rows belong to the legacy reconciler, never the Stop path.
     if (!ports.roamSessionAction || kind !== 'session' || !sessionId || captured.visibility === 'closing' || captured.visibility === 'ended')
-      return { reply: await applyOperation(request) };
+      return { reply: await legacy() };
 
     const statusRequest = { version: 1, op: 'roam-session-status', operationId: request.operationId, sessionId } as const;
     const unavailable = () => roamOutcome(statusRequest, 'refused', 'hub-unavailable');
-    const status = replyWithin(submitRoam(statusRequest).catch(unavailable), 1000, unavailable);
+    const query = async () => {
+      if (coreOnly && await coreOnly.classifyHome(sessionId) !== 'managed') return roamOutcome(statusRequest, 'refused', 'view-on-mac');
+      return submitRoam(statusRequest);
+    };
+    const status = replyWithin(query().catch(unavailable), 1000, unavailable);
     return { reply: status.then(cached => serialize(async () => {
       if (stopped) return { reply: outcome('service-stopped') };
       const current = await read();
       if (!current || current.revision !== captured.revision || !samePaneTarget(current.target, captured.target) || current.target.machineId !== machineId ||
-          current.visibility === 'closing' || current.visibility === 'ended') return { reply: outcome('stale-presentation') };
+          current.visibility === 'closing' || current.visibility === 'ended') return { reply: coreOnly ? appRequired() : outcome('stale-presentation') };
       if (cached.outcome !== 'complete') return { reply: outcome(cached.reason ?? 'home-unverified') };
       if (cached.homeState === null) return cached.reason === 'unmanaged-session'
-        ? { reply: await applyOperation(request) } : { reply: outcome(cached.reason ?? 'home-unverified') };
-      if (machineId === null || homeEpoch === null || homeEpoch < 1) return { reply: outcome('home-unverified') };
+        ? { reply: await legacy() } : { reply: outcome(cached.reason ?? 'home-unverified') };
+      if (machineId === null || homeEpoch === null || homeEpoch < 1) return { reply: coreOnly ? appRequired() : outcome('home-unverified') };
 
       // The hub fences against what the user saw, not whatever status just read.
       // Wrap the outstanding reply so neither cache nor mutation waits hold the queue.
@@ -514,6 +526,8 @@ export function createPaneService(ports: PaneServicePorts): PaneService {
     request(input) {
       const arrival = Date.now();
       const request = parsePaneServiceRequest(input); const bytes = encodePaneServiceRequest(request);
+      if (ports.coreOnly && request.op !== 'snapshot' && request.op !== 'roam-session-action' && request.op !== 'roam-session-status' && request.op !== 'close-confirmed')
+        return Promise.resolve(outcome('view-on-mac'));
       if (request.op === 'ready-outcome') return queryReady(request);
       if (request.op === 'snapshot') return applyOperation(request);
       const roaming = request.op === 'roam-session-action' || request.op === 'roam-session-status';

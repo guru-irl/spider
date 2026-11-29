@@ -7,6 +7,7 @@ import { cleanupScratch, scratchDbPath } from "@spider/db-core/testutil";
 import spiderExtension from "../extension";
 import { openSessionRunDb } from "../session-run-db";
 import { agentsHostFixture } from "./fixtures/agents-host";
+import { accentFixtureTheme } from "./fixtures/accent-theme";
 import { hostUnitPorts, withPiEvents } from "./fixtures/pi-events";
 
 const notice = "spider shim is out of date: run npm run link (or npm run dev:link) and restart pi";
@@ -48,7 +49,7 @@ function fixture(piVersion?: string) {
   const h = agentsHostFixture();
   const ctx = {
     cwd: root, mode: "tui", hasUI: true, getContextUsage: () => undefined,
-    ui: { ...h.ui, setStatus() {}, setFooter() {} },
+    ui: { ...h.ui, theme: { ...h.ui.theme, colors: accentFixtureTheme().colors }, setStatus() {}, setFooter() {} },
     sessionManager: { getSessionId: () => "shim-session", getSessionFile: () => null, getEntries: () => [], getBranch: () => [] },
   };
   spiderExtension(pi as never, { ...hostUnitPorts, piVersion });

@@ -35,7 +35,15 @@ The question format and option widgets are ported from [rpiv-ask-user-question](
 Below the docked subagent rows, right-aligned, up to two links appear. Each appears only once it has content:
 
 - ` 2 open decisions` (or `1 open decision`), in the session accent. It appears while at least one decision is open. Like spider's other Nerd icons, the glyph gets a pad cell so it can draw at full size.
-- `󰈙 status · 12m ago`, dim. It appears after the first report.
+- ` status · 12m ago`, gray: the route icon (Font Awesome `route`, U+EDA6, with a pad cell) and the word in the muted colour, the age dim. It appears after the first report.
+
+Where the links sit (user, 2026-11-29):
+
+- With one or two subagents, the links take their own row under the subagent rows.
+- With three or more, the dock shows two subagent rows and the `+N more` row, and the links sit on the right of that row, so they never add a line.
+- With no subagents, the links get a row of their own.
+- While the user picks a subagent (Alt+Shift+Up), that row keeps its picker text and the links are hidden until the picker closes.
+- If both links don't fit beside `+N more`, the status link drops first. If the decisions link still doesn't fit, it moves to its own row.
 
 A click on a link, a key (Alt+Shift+D for decisions, Alt+Shift+S for status, both configurable), or `/decisions` and `/status` opens that screen fullscreen. Plain Alt+D stays pi's delete-word-forward. Esc returns to the chat. Opening a screen never touches the chat bar's text or cursor.
 

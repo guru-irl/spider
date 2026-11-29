@@ -1,6 +1,6 @@
 import { UI_CONFIG_SCHEMA } from "../ui-thinking.js";
 import { coerce, getField } from "@spider/ui";
-import { controlConfig, GLOBAL_ONLY_CONFIG_KEYS, REVIEWER_CONFIG_KEYS, type ConfigWriteResult } from "../control.js";
+import { controlConfig, GLOBAL_ONLY_CONFIG_KEYS, REVIEWER_CONFIG_KEYS, routingSafetyConfigError, type ConfigWriteResult } from "../control.js";
 import { isUsageConfigKey } from "../usage/config.js";
 import { ACCENT_KEY } from "../accent/palette.js";
 
@@ -25,6 +25,8 @@ export function applyConfigEdit(cwd: string, key: string, raw: string, scope: "l
 	if (error) return { ok: false, error };
 	const c = coerce(getField(key, UI_CONFIG_SCHEMA)!, raw);
 	if (!c.ok) return { ok: false, error: c.error ?? "invalid value" };
+	const safetyError = routingSafetyConfigError(key, c.value, scope);
+	if (safetyError) return { ok: false, error: safetyError };
 	if ((key === "memory.snapshotCharCap" || getField(key, UI_CONFIG_SCHEMA)?.optional) && c.value === undefined) return controlConfig("unset", cwd, key, undefined, scope);
 	return controlConfig("set", cwd, key, c.value, scope);
 }

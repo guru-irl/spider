@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, lstatSync, statSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -196,6 +196,31 @@ describe("deriveTrueExit — the executor's close path can never resolve exitCod
  * mechanism itself is correct before executor.ts is wired to use it.
  */
 describe("BACKGROUND_SUPERVISOR_SOURCE — the emitted supervisor process", () => {
+  it("leaves a linked receipt untouched and keeps the command's real exit code", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "bgjob-linked-receipt-"));
+    try {
+      const supervisorPath = join(dir, "supervisor.cjs");
+      writeFileSync(supervisorPath, BACKGROUND_SUPERVISOR_SOURCE, "utf-8");
+      writeManifest(join(dir, "job.json"), {
+        schema: 1, id: "fixture", cwd: dir, argv: [process.execPath, "-e", "process.exit(7)"],
+        windowsHide: true, startedAt: "fixture",
+      });
+      const target = join(dir, "fixture-target");
+      const receipt = join(dir, "exit.json");
+      writeFileSync(target, "original\n", { mode: 0o644 });
+      const mode = statSync(target).mode;
+      symlinkSync(target, receipt, "file");
+      const child = spawn(process.execPath, [supervisorPath, dir], { stdio: ["ignore", "ignore", "pipe"] });
+      let stderr = "";
+      child.stderr!.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
+      const code = await new Promise((resolve, reject) => child.once("error", reject).once("close", resolve));
+      expect(code).toBe(7);
+      expect(readFileSync(target, "utf8")).toBe("original\n");
+      expect(statSync(target).mode).toBe(mode);
+      expect.soft(lstatSync(receipt).isSymbolicLink()).toBe(true);
+      expect(stderr.trim().split("\n")).toEqual([expect.stringContaining("exit.json")]);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
   function fixture(): string {
     return mkdtempSync(join(tmpdir(), "bgjob-supervisor-"));
   }

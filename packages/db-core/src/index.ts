@@ -2,6 +2,7 @@
 export type { Db } from "./db";
 export { openDb, openDbReadOnly, withRetry, assertTestConfigPath, assertTestDbPath, backupBeforeMigration, snapshotCoreDb } from "./db";
 export { paths, projectRoot, repoRoot } from "./paths";
+export { appendPrivateWorktreeLog, assertOwnedDirectoryChain, ensurePrivateWorktreeDirectory } from "./private-worktree-files";
 export type { Scope } from "./paths";
 export { migrate, SCHEMA_VERSION } from "./migrate";
 export { validateRoamLayout, repairTodoSequenceIndex } from "./roam/layout";

@@ -20,7 +20,7 @@ describe('look patches across Herdr releases', () => {
     const before = applyModPatches({ 'main.js': stock }, records.filter(p => p.id !== 'brand-spider'))['main.js'];
     const after = applyModPatches({ 'main.js': stock }, records)['main.js'];
     const stockBrand = '.child(image("frame/welcome/herdr.png").size(20).rounded(5)).child(div().font_semibold().text_color(t.foreground).child("Herdr"))';
-    const spiderBrand = '.child(svg("mods/spider-chrome/spider-mark.svg").size(20).text_color(t.foreground)).child(svg("mods/spider-chrome/spider-wordmark.svg").w(46).h(20).text_color(t.foreground))';
+    const spiderBrand = '.child(image("mods/spider-chrome/spider-mark.svg").size(20).rounded(5)).child(svg("mods/spider-chrome/spider-wordmark.svg").w(46).h(20).text_color(t.foreground))';
     expect(before).toContain(stockBrand);
     expect(after).toContain(`.when(!collapsed, el => el.child(h_flex().flex_1().gap(8).items_center()/* spider-look:brand-spider */${spiderBrand}))`);
     expect(after.replace(`/* spider-look:brand-spider */${spiderBrand}`, stockBrand)).toBe(before);
@@ -30,7 +30,7 @@ describe('look patches across Herdr releases', () => {
     const stock = await readFile(new URL(`./fixtures/herdr-${version}/mods/spaces/main.js`, import.meta.url), 'utf8');
     const records = selectLookPatches(shippedPatches as LookPatchSet, version).mods.spaces;
     const rail = applyModPatches({ 'main.js': stock }, records)['main.js'];
-    expect(rail).toContain('.tooltip("Expand sidebar")\n        .on_click(() => { setShared("sidebar.collapsed", false); run("layout.resize", { id: "sidebar", px: shared("sidebar.width") ?? 268 }); }).child(svg("mods/spider-chrome/spider-mark.svg").size(20).text_color(t.foreground));');
+    expect(rail).toContain('.tooltip("Expand sidebar")\n        .on_click(() => { setShared("sidebar.collapsed", false); run("layout.resize", { id: "sidebar", px: shared("sidebar.width") ?? 268 }); }).child(image("mods/spider-chrome/spider-mark.svg").size(20).rounded(5));');
   });
 
   it('patches every real 0.1.12 built-in and repeats without changing bytes', async () => {

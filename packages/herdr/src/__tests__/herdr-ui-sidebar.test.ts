@@ -174,12 +174,14 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar look on the curr
       updates: () => ({ app: { ready: false } }), run: () => {}, shared: () => null, setShared: () => {},
     });
     const brand = new Chrome().render();
-    const mark = all(brand).find(node => node.svg === 'mods/spider-chrome/spider-mark.svg')!;
+    const mark = all(brand).find(node => node.image === 'mods/spider-chrome/spider-mark.svg')!;
     const wordmark = all(brand).find(node => node.svg === 'mods/spider-chrome/spider-wordmark.svg')!;
+    expect(mark).toBeDefined();
     expect(call(mark, 'size')).toEqual([20]);
     expect(call(wordmark, 'w')).toEqual([46]);
     expect(call(wordmark, 'h')).toEqual([20]);
-    expect([mark, wordmark].map(node => call(node, 'text_color'))).toEqual([[palette.foreground], [palette.foreground]]);
+    expect(call(mark, 'text_color')).toBeUndefined();
+    expect(call(wordmark, 'text_color')).toEqual([palette.foreground]);
     const brandHeight = 46, railWidth = 44, logo = 20, target = 32;
     // Expanded, the logo is the brand row's first item, vertically centred in the 46 px brand block.
     const expanded = { x: Number(call(data.get(brand)!, 'pl')?.[0]) + logo / 2, y: brandHeight / 2 };
@@ -238,14 +240,15 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar look on the curr
     expect(nodes.some(node => call(node, 'mode')?.[0] === 'always')).toBe(false);
   });
 
-  it('uses a tile-free web mark for the folded expand control', async () => {
+  it('uses the full-colour tile for the folded expand control', async () => {
     const { spaceView } = await railFixture();
     const expand = all(spaceView.render()).find(node => call(node, 'tooltip')?.[0] === 'Expand sidebar')!;
-    const logo = expand.children.flatMap(all).find(node => node.svg === 'mods/spider-chrome/spider-mark.svg')!;
+    const logo = expand.children.flatMap(all).find(node => node.image === 'mods/spider-chrome/spider-mark.svg')!;
     expect(call(expand, 'size')).toEqual([32]);
+    expect(logo).toBeDefined();
     expect(call(logo, 'size')).toEqual([20]);
-    expect(call(logo, 'text_color')).toEqual([palette.foreground]);
-    expect(call(logo, 'rounded')).toBeUndefined();
+    expect(call(logo, 'text_color')).toBeUndefined();
+    expect(call(logo, 'rounded')).toEqual([5]);
   });
 
   it('shows every folded-machine space as an ordered selectable shape', async () => {

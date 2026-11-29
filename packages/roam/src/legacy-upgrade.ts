@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { spawnSync } from "node:child_process";
 import { lstatSync, readdirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -12,7 +13,7 @@ import { inspectIdLock, listPendingIdLocks, localBootId } from "@spider/herdr/se
 import { createSessionLeases, type ProcessProbe } from "@spider/herdr/sessions/lease";
 import type { Diagnostic, WorkspaceSnapshot } from "./contracts";
 import { openDiagnosticSnapshot } from "./diagnostic-snapshot";
-import { inspectLegacyPairJournal, inspectLegacyPairRouteLedger, inspectLegacyPairUpgrade, openLegacyJournalSnapshot, type LegacyPairObservation } from "./legacy-pair-upgrade";
+import { inspectLegacyPairJournal, inspectLegacyPairRouteLedger, inspectLegacyPairServices, inspectLegacyPairUpgrade, openLegacyJournalSnapshot, type LegacyPairObservation } from "./legacy-pair-upgrade";
 import { snapshotPrivateRefs } from "./git-bundle";
 import { inspectIntentViews } from "./intent";
 import { inspectAdoptedOwner } from "./launcher";
@@ -127,6 +128,12 @@ async function readLegacyEvidence(root: string): Promise<{ inventory: LegacyUpgr
     const configured = present(configFile), config = configured ? readLocalIdentity(root) : null;
     record(config?.machineId);
     addPair(inspectLegacyPairUpgrade(root, { skipGlobalLedger: true, ...(config?.role === "box" ? { home: homedir() } : {}) }));
+    if (config?.role === "box") {
+      const services = record(inspectLegacyPairServices(args => spawnSync("/usr/bin/systemctl", args,
+        { encoding: "utf8", timeout: 5000, maxBuffer: 65536, stdio: ["ignore", "pipe", "pipe"] })));
+      if (services === "legacy-upgrade-blocked") findings.push("legacy intercom pair unit");
+      else if (services === "legacy-upgrade-unverified") unknown.push("legacy intercom pair units unavailable");
+    }
     if (!configured && present(identityFile)) unknown.push("roaming configuration unavailable");
     const db = openLegacyJournalSnapshot(root);
     record(!!db);

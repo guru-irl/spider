@@ -94,10 +94,9 @@ export function installPendingBands(host: InputBandHost, theme: () => Theme, ico
             const pad = " ".repeat(Math.max(0, space - visibleWidth(content)));
             const bar = (glyph: string) => current.fg("dim", glyph);
             return [
-              ...(i === 0 ? [bar(BAND_GLYPHS.barTop) + ink + BAND_GLYPHS.top.repeat(width - 1) + "\x1b[39m"] : []),
+              bar(BAND_GLYPHS.barTop) + ink + BAND_GLYPHS.top.repeat(width - 1) + "\x1b[39m",
               bar(BAND_GLYPHS.bar) + bg + " " + current.fg("dim", caret) + " " +
                 current.fg("dim", reopenBackground(content, bg)) + pad + "\x1b[49m",
-              ...(i < messages.length - 1 ? [bar(BAND_GLYPHS.barBottom) + ink + BAND_GLYPHS.bottom.repeat(width - 1) + "\x1b[39m"] : []),
             ];
           },
         };

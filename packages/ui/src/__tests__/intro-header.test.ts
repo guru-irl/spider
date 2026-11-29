@@ -222,7 +222,7 @@ describe("Startup artwork options", () => {
 describe("Exit receipt", () => {
   it.each([120, 80, 60, 34, 20, 10])("fits and shows the named session and observed usage at %i columns", width => {
     const rows = ui.renderDocked(width, theme, {
-      sessionName: "Example session", creditLabel: "≥7.3 AIC", changes: { added: 42, removed: 8, partial: false }, timeMs: 920_000, compactions: 3,
+      sessionName: "Example session", creditLabel: "7.3 AIC", changes: { added: 42, removed: 8, partial: false }, timeMs: 920_000, compactions: 3,
       usage: { credits: 7.29, calls: 5, unpricedCalls: 1, input: 20, cacheRead: 46_900, cacheWrite: 25_100, output: 531, reasoning: 53 },
     });
     expect(rows.every(line => visibleWidth(line) <= width)).toBe(true);
@@ -231,7 +231,7 @@ describe("Exit receipt", () => {
     if (width >= 60) {
       expect(text).toContain("Example session");
       expect(text).toMatch(/Changes\s+\+42 −8/);
-      expect(text).toMatch(/AI credits\s+≥7\.3 AIC/);
+      expect(text).toMatch(/AI credits\s+7\.3 AIC/);
       expect(text).toMatch(/15m 20s/);
       expect(text).toMatch(/Tokens in\s+72\.0k/);
       expect(text).toMatch(/Tokens out\s+531/);

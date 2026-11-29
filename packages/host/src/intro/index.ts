@@ -185,7 +185,7 @@ export function registerIntro(pi: ExtensionAPI, options: IntroOptions): void {
     const timeMs = performance.now() - visit.openedAt;
     const usage = readVisitUsage(ctx.sessionManager, visit.from);
     const creditLabel = usage?.credits !== null && usage?.credits !== undefined
-      ? formatVisitCredits(usage.credits, usage.unpricedCalls) : undefined;
+      ? formatVisitCredits(usage.credits) : undefined;
     const sessionName = oneLine(ctx.sessionManager.getSessionName() ?? "").trim() || undefined;
     const lines = renderDocked(terminal.width(), theme, {
       sessionName, creditLabel, timeMs, usage, changes: summarizeChanges(visit.changes),

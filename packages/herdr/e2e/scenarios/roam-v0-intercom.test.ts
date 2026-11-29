@@ -8,9 +8,10 @@ import { fileURLToPath } from 'node:url';
 import { expect } from 'vitest';
 import { openDb } from '@spider/db-core';
 import { listV0RelayLinks } from '@spider/intercom/broker/roam-relay-client';
+import { createHomeStore } from '@spider/roam/relocate/home';
 import { mark, parentTurns } from '../fixtures/child-scripts.js';
 import {
-  configureMachine, extraCore, launchFixturePi, observeV0Endpoints, observeV0Homes,
+  advanceV0HomeRoundTrip, configureMachine, extraCore, launchFixturePi, observeV0Endpoints, observeV0Homes,
   stageMachine, stageV0Homes, startFixtureBroker, viaRoute, type RelayEndpoint,
 } from '../fixtures/roam-relays.js';
 import { HarnessError } from '../harness/environment.js';
@@ -175,23 +176,25 @@ async function direct(suite: Suite, logs: Set<string>): Promise<void> {
     await accept('qualified-name', `${first.alias}/${boxName}`, 1);
     await accept('exact-id', secondId, 2);
 
-    // Only the recipient's replica is stale. The sender still routes to the
-    // registered endpoint and must not put this refusal into any local mailbox.
-    const db = openDb(join(first.root, 'spider.db'), { fileMustExist: true });
-    const epoch = homes[1].epoch;
-    const setEpoch = db.prepare('UPDATE session_homes SET epoch=? WHERE session_id=? AND epoch=?');
-    try {
-      expect(setEpoch.run(epoch + 1, firstId, epoch).changes).toBe(1);
-      try { await refuse(sender, 'stale-home', firstId, 'changed'); }
-      finally { expect(setEpoch.run(epoch, firstId, epoch + 1).changes).toBe(1); }
-    } finally { db.close(); }
-
     await writeFile(join(fault, 'armed'), '', { flag: 'wx', mode: 0o600 });
     const lost = await send(sender, 'lost-ack', firstId, secret);
     expect(lost.details).toMatchObject({ error: true, delivered: false, delivery: 'unknown', outcomeKnown: false, retryable: false, path: 'direct' });
     const lostId = messageId(lost);
     deliveries.push({ id: lostId, recipient: 1, body: secret });
     await accept('recovery', firstId, 1);
+
+    // Advance the authoritative home away and back. The first box still has
+    // the old replica and endpoint, as it can while replication is behind.
+    const hubDb = openDb(join(hub.root, 'spider.db'), { fileMustExist: true });
+    const boxDb = openDb(join(first.root, 'spider.db'), { fileMustExist: true });
+    try {
+      const store = createHomeStore({ db: hubDb, hubMachineId: hub.machineId, localMachineId: hub.machineId });
+      const boxStore = createHomeStore({ db: boxDb, hubMachineId: hub.machineId, localMachineId: first.machineId });
+      const current = await advanceV0HomeRoundTrip(store, homes[1], second.machineId);
+      expect(await store.read(firstId)).toEqual(current);
+      expect(await boxStore.read(firstId)).toEqual(homes[1]);
+      await refuse(sender, 'stale-home', firstId, 'changed');
+    } finally { boxDb.close(); hubDb.close(); }
 
     const attempts: Call[] = (await readFile(faultLog, 'utf8')).trim().split('\n').map(line => JSON.parse(line) as Call);
     expect(attempts.filter(call => call.dropped)).toEqual([expect.objectContaining({
@@ -263,9 +266,15 @@ async function ordinaryLocal(suite: Suite, logs: Set<string>): Promise<void> {
     await waitFor('ordinary queued message is written on reopen', () => messages(target.file), rows => rows.some(row => row.id === id), deadline(30_000));
     await reopened.close();
     const again = await reopen('local-reopen-again');
+    const markerBody = 'ordinary fresh marker';
+    const marker = await tool(suite, sender.pi, 'local-replay-marker', { action: 'send', to: target.id, message: markerBody });
+    expect(marker.details).toMatchObject({ delivered: true });
+    const markerId = messageId(marker);
+    await waitFor('fresh marker is written after the second reopen', () => messages(target.file),
+      rows => rows.some(row => row.id === markerId), deadline(30_000));
     await again.close();
     const persisted = await messages(target.file);
-    expect(persisted.map(row => ({ id: row.id, body: row.content.text }))).toEqual([{ id, body }]);
+    expect(persisted.map(row => ({ id: row.id, body: row.content.text }))).toEqual([{ id, body }, { id: markerId, body: markerBody }]);
     await suite.evidence('R22-local-receipt.json', { id, persisted });
   } finally { await stopFixture(sessions, brokers); }
   expect(existsSync(join(agent, 'intercom', 'broker.sock'))).toBe(false);

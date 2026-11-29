@@ -275,12 +275,12 @@ jobs:
             .spider/scratch/test-results/group-${{ matrix.group }}.json .spider/scratch/test-results/hash-${{ matrix.group }}.json
 
   roam-story:
-    name: roam story R19
+    name: roam stories R19 and R22
     needs: select
     if: needs.select.outputs.roam_story == 'true'
     uses: ./.github/workflows/herdr-stories.yml
     with:
-      stories: R19
+      stories: R19,R22
 
   checks:
     name: typecheck · test · build

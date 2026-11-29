@@ -171,6 +171,7 @@ export async function stageV0Homes(suite: Suite, label: string, hub: V0FixtureMa
       try {
         if (machine === hub) {
           const { db: source } = incoming.openStore(worktree);
+          // Stand in for the source Pi's startup row (packages/host/src/hooks.ts:155).
           source.prepare('INSERT INTO sessions(id,started_at) VALUES (?,1)').run(ids[index]);
           seedSession(source, ids[index], homes[index].epoch, worktree, DEFAULT_LIMITS.hardBatchBytes);
         } else {
@@ -194,6 +195,18 @@ export async function stageV0Homes(suite: Suite, label: string, hub: V0FixtureMa
     files.push(file); cwds.push(cwd); placements.push(placement);
   }
   return { ids, homes, files, cwds, placements };
+}
+
+export async function advanceV0HomeRoundTrip(store: ReturnType<typeof createHomeStore>, home: RunningHome, otherMachineId: string): Promise<RunningHome> {
+  let current = home;
+  for (const destination of [otherMachineId, home.machineId]) {
+    const moving = { ...current, state: 'moving', destination, moveId: `v0-${randomUUID()}` as RelocateId, epoch: current.epoch + 1 } as const;
+    const running: RunningHome = { ...moving, state: 'running', machineId: destination, destination: null, epoch: moving.epoch + 1 };
+    expect(await store.compareAndSwap(current, moving)).toEqual({ kind: 'applied', home: moving });
+    expect(await store.compareAndSwap(moving, running)).toEqual({ kind: 'applied', home: running });
+    current = running;
+  }
+  return current;
 }
 
 export async function observeV0Homes(hub: V0FixtureMachine, machines: readonly V0FixtureMachine[], ids: readonly SessionId[],

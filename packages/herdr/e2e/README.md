@@ -14,13 +14,13 @@ The runner builds once, packs once, and supplies `SPIDER_HERDR_E2E_PACKED_ROOT` 
 
 ## Run a headless story on GitHub Actions
 
-The `Herdr headless stories` workflow accepts a `stories` input for manual runs. Pull requests run R19 when they change paths in `controls/roam-story-gate.json`. Once the workflow is on the default branch, use the Actions page or run:
+The `Herdr headless stories` workflow accepts a `stories` input for manual runs. Pull requests run R19 and R22 when they change paths in `controls/roam-story-gate.json`. Once the workflow is on the default branch, use the Actions page or run:
 
 ```sh
 gh workflow run herdr-stories.yml --ref <branch> -f stories=R04
 ```
 
-Separate multiple story IDs with commas. Leave `stories` empty to run R18, R10, R11, and R19. R04 explicitly checks v0 hosting across a core restart. R12 remains selectable by ID but is outside the default set because of a known late-reply race. A preparation job installs dependencies and builds once, verifies the pinned Linux core, and shares the build with one job per selected story. The jobs run in parallel and report independently. The harness requires an owned `hc` executable rather than a symbolic link. On failure, download the `herdr-headless-failures-<story>` artifact and extract `e2.tar.gz`.
+Separate multiple story IDs with commas. Leave `stories` empty to run R18, R10, R19, and R22. R04 explicitly checks v0 hosting across a core restart. A preparation job installs dependencies and builds once, verifies the pinned Linux core, and shares the build with one job per selected story. The jobs run in parallel and report independently. The harness requires an owned `hc` executable rather than a symbolic link. On failure, download the `herdr-headless-failures-<story>` artifact and extract `e2.tar.gz`.
 
 The preparation job has a five-minute limit. Initial measured limits use a successful job time plus 40 seconds, rounded up to a minute. Unmeasured jobs retain the five-minute limit. Later near-limit runs require investigation, not an automatic limit increase. The job limits are in `controls/ci-stories.json`.
 
@@ -28,9 +28,9 @@ The workflow sets an absolute runner deadline twenty seconds before the job limi
 
 The workflow exercises the packed extension and real, isolated local cores without a display. It does not certify the native app, native windows, SSH, or real remote machines. R14local needs separately supplied local fixtures.
 
-R19 is a Linux-only story for relay delivery, refusal, failover, and recovery. Run it alone with `-f stories=R19`. It uses one worker and a three-minute timeout. R19 runs in the default CI matrix and in gated pull requests. It remains excluded from the headless profile and `--task roam`.
+R19 is a Linux-only story for relay delivery, refusal, failover, and recovery. Run it alone with `-f stories=R19`. It uses one worker and a three-minute timeout. R19 runs in the default CI matrix, gated pull requests, the headless profile, and `--task roam`.
 
-Run `-f stories=R22` in Linux CI to test direct delivery between owned cores and offline replay on an ordinary local broker. R22 checks that a missing route or a stale home cannot deliver, and that losing the reply to a successful delivery does not cause a resend. It uses one worker and the existing five-minute limit. R22 is excluded from all defaults. Download `herdr-headless-evidence-R22` or `herdr-headless-evidence-R19` after a successful run.
+Run `-f stories=R22` in Linux CI to test direct delivery between owned cores and offline replay on an ordinary local broker. R22 checks that a missing route or a stale home cannot deliver, and that losing the reply to a successful delivery does not cause a resend. It uses one worker and the existing five-minute limit. R22 runs in the default CI matrix, gated pull requests, the headless profile, and `--task roam`. Download `herdr-headless-evidence-R22` or `herdr-headless-evidence-R19` after a successful run.
 
 Run `-f stories=R20` in Linux CI to test the packaged `roam stop`, `roam start`, and `roam stop --now` commands. R20 uses two owned cores and cuts only the route between them. It checks that Stop persists across two supervisor passes, Start preserves the transcript and checkout, a detached job delays exit confirmation, and reconnect confirms Stop without another mutation. R20 uses one worker and the existing five-minute limit. It is excluded from the default CI matrix, the headless profile, and `--task roam`.
 

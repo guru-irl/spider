@@ -930,30 +930,15 @@ The adoption and delivery checks are in `packages/roam/src/intercom-first-home.t
 
 ## Isolated intercom acceptance
 
-The headless stories use the packaged extension, broker, helper, hub, supervisor,
-and bridges with separate roots and real isolated Herdr cores. They use a
-scripted model provider, an intercom clock, and per-edge transport faults.
-The box service manager, process-start ports, SSH command, and pair connector
-are fixture-owned OS boundaries. They do not prove systemd, SSH, or real-box
-behavior.
+The v0 headless stories use the packed extension and broker with separate roots and isolated Herdr cores. They use synthetic transport and do not prove SSH, systemd, or real-machine behavior.
 
 | Story | Evidence and limit |
 | --- | --- |
-| R11 | Three-machine actions, collisions, local mailbox replay, unknown delivery, ordered progress, and same-ID retry after process exclusion. A separate local RPC case keeps Pi's queued message across an abort and reload. The rolling-adoption fixture is fork-derived, not the installed upstream package. |
-| R12 | A ten-minute simulated link outage, a separate box-supervisor restart, queued and cancelled mail, an expired undelivered ask, same-ID reconciliation after a lost reply, sender return, and a late answer after reload. |
-| R13 | Operator-approved pair enrollment, hub-custody drain before switching, and source-held mail rebound with its original ID, origin, receipt, audit, and exactly one injection. Original sessions adopt their first home without reload and consume pre-adoption mail. Original and fresh sessions send and ask in both directions with the hub stopped. Each ask/reply finishes within five seconds, responder health stays live, and its reverse exchange count is zero. Returning hub edges are live in both directions without relay presence. |
-| R14 | An RPC child receives owner steering across the fork switchover, while peer steering follows the child's admission rules. The separate installed-upstream rolling-reload case is optional and is not evidence from R14 alone. |
+| R19 | Relay delivery, ask and reply, outage refusal, failover, and recovery. |
+| R22 | Direct delivery, qualified and exact targets, ambiguity and scope refusal, lost acknowledgements, and ordinary local mailbox replay. |
+| R14 | An RPC child receives owner steering across the fork switchover. The story is currently skipped and does not count as executed coverage. R14local is a separate opt-in installed-upstream case. |
 
-The reload case aborts the active turn before reload. Pi refuses reload during
-streaming, so that unreachable sequence is not counted as passed. Queue and
-first-home units also verify restart and replay, original receipt ownership,
-missing records, changed machines, activations and epochs, attested outbound
-pair continuity, malformed presence, and unauthorized edges.
-
-Task 4.7 still owns actual SSH, systemd, connector connectivity, and Mac-off
-receipts on real machines. Keep peer mode disabled until phase 4 acceptance succeeds. The stories are in
-`packages/herdr/e2e/scenarios/roam-intercom.test.ts` and
-`packages/herdr/e2e/scenarios/intercom-fork.test.ts`.
+The v0 stories are in `packages/herdr/e2e/scenarios/roam-relays.test.ts` and `packages/herdr/e2e/scenarios/roam-v0-intercom.test.ts`. The fork stories are in `packages/herdr/e2e/scenarios/intercom-fork.test.ts`.
 
 ## Diagnosed duplicate todos
 

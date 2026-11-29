@@ -5,13 +5,21 @@ import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import type { Suite } from '../suite.js';
 
-const state = vi.hoisted(() => ({ source: '', file: '', session: '00000000-0000-4000-8000-000000000004' }));
-vi.mock('@spider/db-core', () => ({ migrate: () => {}, openDb: () => ({
+const state = vi.hoisted(() => ({ source: '', file: '', ready: false,
+  hub: '00000000-0000-4000-8000-000000000001', box: '00000000-0000-4000-8000-000000000002', session: '00000000-0000-4000-8000-000000000004' }));
+vi.mock('../../fixtures/roam-setup.js', () => ({ prepareRoamingFixture: async (suite: Suite) => {
+  state.ready = true;
+  return { hub: { id: state.hub, root: suite.directories.SPIDER_GLOBAL_ROOT, agent: suite.directories.PI_CODING_AGENT_DIR,
+    env: suite.env, side: 'local', node: process.execPath, cli: suite.packed.roamCli },
+    box: { id: state.box, root: join(suite.root, 'bg'), agent: join(suite.root, 'ba'), env: suite.env, side: 'dest',
+      node: process.execPath, cli: join(suite.root, 'installed-cli.mjs') }, close: async () => {} };
+} }));
+vi.mock('@spider/db-core', () => ({ migrate: () => { throw new Error('fixture must not migrate roaming state'); }, openDb: () => ({
   close: () => {}, prepare: (sql: string) => ({ get: () => sql.includes('SELECT origin_machine')
-    ? { origin_machine: '00000000-0000-4000-8000-000000000001' } : undefined }),
+    ? { origin_machine: state.hub } : undefined }),
 }) }));
-vi.mock('@spider/db-core/roam/repo-map', () => ({ mapRepository: async () => {} }));
-vi.mock('@spider/db-core/roam/seed', () => ({ enableMemoryCapture: () => {} }));
+vi.mock('@spider/db-core/roam/repo-map', () => ({ mapRepository: async () => { throw new Error('fixture must use the repo map command'); } }));
+vi.mock('@spider/db-core/roam/seed', () => ({ enableMemoryCapture: () => { throw new Error('fixture must use the enable command'); } }));
 vi.mock('../wait.js', () => ({ deadline: () => 0, waitFor: async (_name: string, observe: () => unknown) => observe() }));
 vi.mock('../processes.js', () => ({ spawnOwned: () => ({ child: { exitCode: null, signalCode: null }, stop: async () => {} }) }));
 vi.mock('../resources.js', () => ({ identityOf: (pid: number) => ({ pid, start: '1' }) }));
@@ -29,7 +37,7 @@ describe('relocation fixture without diagnostics', () => {
   it('still invokes relocate when source process-tree observation is unavailable', async () => {
     const root = mkdtempSync(join(process.cwd(), '.spider/scratch/relocate-nodiag-'));
     const agent = join(root, 'agent'), global = join(root, 'global');
-    state.source = join(root, 'source'); state.file = join(agent, 'sessions', 'session.jsonl');
+    state.source = join(root, 'source'); state.file = join(agent, 'sessions', 'session.jsonl'); state.ready = false;
     const previousPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
     try {
       Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
@@ -49,7 +57,13 @@ describe('relocation fixture without diagnostics', () => {
           machine: 'fixture.invalid', wrapper: 'hc', recordLog: 'hc.log', viaLog: 'via.log' },
         packed: { roamCli: 'cli.mjs', roamSupervisor: 'supervisor.mjs' },
         pi: { launcher: 'pi', observerDir: root }, project: async () => state.source, ownPath: (path: string) => path,
-        invoke, hc: async (args: readonly string[]) => ({ exitCode: 0, stderr: '', stdout: '', json: args[0] === 'run' ? { address: 't1' } : null }),
+        invoke, hc: async (args: readonly string[]) => {
+          if (args[0] === 'run') {
+            expect(state.ready).toBe(true);
+            expect(args).not.toContain('--session');
+          }
+          return { exitCode: 0, stderr: '', stdout: '', json: args[0] === 'run' ? { address: 't1' } : null };
+        },
         evidence: async () => {}, keepEvidence: async () => {},
       } as unknown as Suite;
       const fixture = await relocateFixture(suite);

@@ -1,29 +1,20 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { existsSync } from 'node:fs';
-import { copyFile, mkdir, readFile, readlink, writeFile } from 'node:fs/promises';
+import { readFile, readlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { expect } from 'vitest';
-import { migrate, openDb } from '@spider/db-core';
-import { mapRepository } from '@spider/db-core/roam/repo-map';
-import { enableMemoryCapture } from '@spider/db-core/roam/seed';
+import { openDb } from '@spider/db-core';
 import { processStartIdentity } from '../../src/jobs/handoff.js';
 import { inspectIdLock } from '../../src/sessions/id-lock.js';
 import { createSessionLeases } from '../../src/sessions/lease.js';
 import { readObserved } from '../harness/pi.js';
-import { spawnOwned, type OwnedProcess } from '../harness/processes.js';
 import { identityOf } from '../harness/resources.js';
-import type { Side } from '../harness/hc.js';
 import type { Suite } from '../harness/suite.js';
 import { deadline, waitFor } from '../harness/wait.js';
 import { mark } from './child-scripts.js';
 import { assertNativeLaunch } from './relocate-assertions.js';
+import { prepareRoamingFixture, type RoamingFixtureMachine as Machine } from './roam-setup.js';
 
-const HUB = '00000000-0000-4000-8000-000000000001';
-const BOX = '00000000-0000-4000-8000-000000000002';
-const REPO = '00000000-0000-4000-8000-000000000003';
-
-interface Machine { id: string; side: Side; root: string; agent: string; env: Record<string, string> }
 export interface RelocateOwner { pid: number; terminal: string; sessionId: string; file: string; cwd: string }
 interface HomeRow { session_id: string; machine_id: string; epoch: number; state: string; destination: string | null; move_id: string | null }
 interface GitState { head: string; status: string; staged: string; working: string; untracked: string }
@@ -55,66 +46,8 @@ export async function relocateFixture(suite: Suite, { hubCoreWrapper }: { hubCor
   await git(source, ['commit', '-qm', 'fixture content']);
   await git(suite.root, ['clone', '-q', source, destination]);
 
-  const hubRoot = suite.directories.SPIDER_GLOBAL_ROOT, hubAgent = suite.directories.PI_CODING_AGENT_DIR;
-  const boxRoot = suite.ownPath(join(suite.root, 'bg')), boxAgent = suite.ownPath(join(suite.root, 'ba'));
-  const hub: Machine = { id: HUB, side: 'local', root: hubRoot, agent: hubAgent,
-    env: { ...suite.env, ...cores.local.env, HC_SESSION: cores.local.namespace, HC_SOCKET: cores.local.socket,
-      SPIDER_GLOBAL_ROOT: hubRoot, PI_CODING_AGENT_DIR: hubAgent, PI_CODING_AGENT_SESSION_DIR: join(hubAgent, 'sessions'), SPIDER_ROAM_PI: suite.pi.launcher } };
-  const box: Machine = { id: BOX, side: 'dest', root: boxRoot, agent: boxAgent,
-    env: { ...suite.env, ...cores.dest.env, HC_SESSION: cores.dest.namespace, HC_SOCKET: cores.dest.socket,
-      SPIDER_GLOBAL_ROOT: boxRoot, PI_CODING_AGENT_DIR: boxAgent, PI_CODING_AGENT_SESSION_DIR: join(boxAgent, 'sessions'), SPIDER_ROAM_PI: suite.pi.launcher } };
-  for (const dir of [join(hubAgent, 'sessions'), boxAgent, join(boxAgent, 'sessions'), join(boxRoot, 'roam')]) await mkdir(dir, { recursive: true, mode: 0o700 });
-  for (const name of ['settings.json', 'models.json']) await copyFile(join(hubAgent, name), join(boxAgent, name));
-  await copyFile(join(hubRoot, 'config.json'), join(boxRoot, 'config.json'));
-  suite.ledger.update(ledger => { (ledger.intercomDirectories ??= []).push(join(boxAgent, 'intercom')); });
-  const peer = { machineId: BOX, alias: cores.machine, node: process.execPath, pi: suite.pi.launcher,
-    cli: suite.packed.roamCli, core: cores.wrapper, globalRoot: boxRoot, agentDir: boxAgent };
-  for (const [machine, cwd] of [[hub, source], [box, destination]] as const) {
-    await mkdir(join(machine.root, 'roam'), { recursive: true, mode: 0o700 });
-    await mkdir(join(machine.root, 'herdr'), { recursive: true, mode: 0o700 });
-    await writeFile(join(machine.root, 'roam', 'machine.json'), JSON.stringify({ machineId: machine.id }), { mode: 0o600 });
-    await writeFile(join(machine.root, 'roam', 'config.json'), JSON.stringify({ enabled: true, role: machine === hub ? 'hub' : 'box',
-      machineId: machine.id, hubMachineId: HUB, peers: machine === hub ? [peer] : [], discoveryRoots: [], coreUnit: 'fixture.service',
-      syncMs: 5_000 }), { mode: 0o600 });
-    await writeFile(join(machine.root, 'herdr', 'config.json'), JSON.stringify({ app: { binary: join(suite.root, 'closed-app'), home: suite.directories.HERDR_APP_HOME },
-      core: { binary: machine === hub && hubCoreWrapper ? suite.ownPath(hubCoreWrapper) : cores.wrapper, config: join(suite.root, 'core.toml') }, globalRoot: machine.root, agentDirectory: machine.agent,
-      shellRc: join(suite.root, 'shellrc'), spaces: [], machines: [] }), { mode: 0o600 });
-    const db = openDb(join(machine.root, 'spider.db'));
-    try {
-      migrate(db, 'global', { machineId: machine.id, globalRoot: machine.root });
-      enableMemoryCapture(db, 'global');
-      await mapRepository(db, { repoKey: REPO, path: cwd });
-    } finally { db.close(); }
-  }
-
-  const logs = [join(suite.root, 'v0-hub.log'), join(suite.root, 'v0-supervisor.log')];
-  const services: OwnedProcess[] = [];
-  const close = async () => {
-    for (const service of services.splice(0).reverse()) await service.stop();
-    for (const [i, file] of logs.entries()) if (existsSync(file)) await suite.keepEvidence(file, `v0-service-${i}.log`);
-    await suite.keepEvidence(cores.recordLog, 'v0-hc.jsonl');
-    await suite.keepEvidence(cores.viaLog, 'v0-via.jsonl');
-  };
+  const { hub, box, close } = await prepareRoamingFixture(suite, { source, destination, hubCoreWrapper });
   try {
-    const supervisor = spawnOwned(suite.ledger, { label: 'v0-supervisor', command: process.execPath,
-      args: [suite.packed.roamSupervisor, '--v0'],
-      env: box.env,
-      cwd: suite.root, stdio: { log: logs[1] } });
-    services.push(supervisor);
-    await waitFor('v0 supervisor opens its journal', async () => {
-      if (supervisor.child.exitCode !== null || supervisor.child.signalCode !== null) throw new Error(await readFile(logs[1], 'utf8'));
-      return existsSync(join(box.root, 'roam', 'journal.db'));
-    }, Boolean, deadline(20_000));
-    const hubService = spawnOwned(suite.ledger, { label: 'v0-hub', command: process.execPath,
-      args: [suite.packed.roamCli, 'roam', 'hub-v0'],
-      env: hub.env,
-      cwd: suite.root, stdio: { log: logs[0] } });
-    services.push(hubService);
-    await waitFor('v0 hub control socket', async () => {
-      if (hubService.child.exitCode !== null || hubService.child.signalCode !== null) throw new Error(await readFile(logs[0], 'utf8'));
-      return existsSync(join(hub.root, 'roam', 'relocate.sock'));
-    }, Boolean, deadline(20_000));
-
     // No --session, ID, transcript, membership or home is provided here.
     const launch = await suite.hc(['run', '--bg', '--no-notify', '--outlive-parent', '--keep', '--json', '--cwd', source, '--',
       '/usr/bin/env', '-u', 'PI_CODING_AGENT_SESSION_DIR', `PI_CODING_AGENT_DIR=${hub.agent}`,
@@ -150,7 +83,7 @@ export async function relocateFixture(suite: Suite, { hubCoreWrapper }: { hubCor
       expect(before.prepare('SELECT * FROM session_homes WHERE session_id=?').get(sessionId)).toBeUndefined();
       expect(before.prepare('SELECT * FROM roam_locations WHERE session_id=?').get(sessionId)).toBeUndefined();
       expect(project.prepare('SELECT * FROM roam_sessions WHERE session_id=?').get(sessionId)).toBeUndefined();
-      expect(project.prepare('SELECT origin_machine FROM sessions WHERE id=?').get(sessionId)).toEqual({ origin_machine: HUB });
+      expect(project.prepare('SELECT origin_machine FROM sessions WHERE id=?').get(sessionId)).toEqual({ origin_machine: hub.id });
     } finally { project.close(); before.close(); }
     await writeFile(join(source, 'tracked.txt'), 'staged\n'); await git(source, ['add', 'tracked.txt']);
     await writeFile(join(source, 'tracked.txt'), 'working\n'); await writeFile(join(source, 'untracked.txt'), 'untracked fixture\n');
@@ -204,7 +137,7 @@ export async function relocateFixture(suite: Suite, { hubCoreWrapper }: { hubCor
     let calls = 0;
     const relocate: RelocateFixture['relocate'] = async (id, target) => {
       const call = ++calls;
-      const result = await suite.invoke(process.execPath, [suite.packed.roamCli, 'roam', 'relocate', id, target, '--json'], hub.env);
+      const result = await suite.invoke(hub.node, [hub.cli, 'roam', 'relocate', id, target, '--json'], hub.env);
       await suite.evidence(`v0-relocate-${call}.json`, result);
       expect(result.exitCode, result.stderr + result.stdout).toBe(0);
       const reply = JSON.parse(result.stdout) as { ok?: boolean; value?: { terminal?: string; placement?: { file?: string; cwd?: string; sessionId?: string } } };

@@ -118,7 +118,7 @@ hand. New sessions use that default.
 - When several writers run at once, give each its own worktree and its own dependencies.
 - Use `/agents` to inspect results. Use `message` only when the run's mode and delivery state allow it. A completed run cannot resume.
 - [Subagents](subagents.md) covers examples, model resolution, shutdown, survival across reloads, escalation and evidence of message delivery.
-- Inside [Herdr](herdr.md#watch-and-steer-subagents), each run also gets a viewer terminal, and the session's Herdr status stays working while its runs are pending.
+- Inside [Herdr](herdr.md#watch-and-steer-subagents), each run gets a viewer terminal and its own status. The parent session's status follows pi even while its runs are pending.
 
 ## Loops and scheduled wakeups
 

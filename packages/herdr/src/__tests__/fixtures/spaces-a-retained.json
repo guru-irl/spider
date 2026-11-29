@@ -44,7 +44,8 @@
         "space-heading-icon",
         "group-folded-pills",
         "group-heading-padding",
-        "group-heading-counts"
+        "group-heading-counts",
+        "moon-unreachable"
       ],
       "spaces": [
         "rail-space-button",
@@ -153,7 +154,8 @@
         "space-heading-icon",
         "group-folded-pills",
         "group-heading-padding",
-        "group-heading-counts"
+        "group-heading-counts",
+        "moon-unreachable"
       ],
       "spaces": [
         "rail-space-button",
@@ -290,7 +292,8 @@
         "space-heading-icon",
         "group-folded-pills",
         "group-heading-padding",
-        "group-heading-counts"
+        "group-heading-counts",
+        "moon-unreachable"
       ],
       "spaces": [
         "rail-space-button",

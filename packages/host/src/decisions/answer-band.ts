@@ -29,6 +29,8 @@ export function registerDecisionAnswerBand(
     if (!details) return undefined;
     const caret = theme.fg("accent", icon(options.iconStyle(), "decision"));
     const caretWidth = visibleWidth(caret);
+    const bandCaret = ` ${caret}`;
+    const bandCaretWidth = caretWidth + 1;
     const bg = theme.getBgAnsi("userMessageBg");
     const ink = foregroundFromBackground(bg);
     const band = options.inputBand();
@@ -36,9 +38,9 @@ export function registerDecisionAnswerBand(
     const content = details.note === undefined ? titleAndAnswer : `${titleAndAnswer}\n${theme.fg("dim", `Note: ${details.note}`)}`;
     return cachedLines(width => {
       if (width <= 0) return [];
-      if (band && ink && width >= caretWidth + 6) {
-        const rows = wrapTextWithAnsi(content, width - caretWidth - 3).map(line => ` ${line}`);
-        return renderSentBand({ width, rows, colors: { bg, ink }, bar: glyph => theme.fg("accent", glyph), caret, osc: false });
+      if (band && ink && width >= bandCaretWidth + 6) {
+        const rows = wrapTextWithAnsi(content, width - bandCaretWidth - 3).map(line => ` ${line}`);
+        return renderSentBand({ width, rows, colors: { bg, ink }, bar: glyph => theme.fg("accent", glyph), caret: bandCaret, osc: false });
       }
       const indent = Math.min(caretWidth + 1, Math.max(0, width - 2));
       return wrapTextWithAnsi(content, width - indent).map((line, i) =>

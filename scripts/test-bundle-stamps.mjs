@@ -8,6 +8,7 @@ if (process.env.GITHUB_RUN_ID) {
   for (const [kind, path] of [
     ['roam', 'dist/roam'],
     ['intercom', 'dist/intercom'],
+    ['runtime', 'dist/herdr/remote-runtime.mjs'],
   ]) {
     const options = await testBundleOptions(kind);
     await stampFixture({ ...options, prebuilt: join(options.root, path) });

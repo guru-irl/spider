@@ -19,7 +19,6 @@ const handlers: Array<[string, string, string]> = [
   ["run", "packages/subagents/src/actions/run.ts", "runHandler"],
   ["kill", "packages/subagents/src/actions/kill.ts", "killHandler"],
   ["message", "packages/subagents/src/actions/message.ts", "messageHandler"],
-  ["notify", "packages/host/src/notifications/action.ts", "notifyHandler"],
   ["todo", "packages/todo/src/actions.ts", "makeTodo"],
   ["skill", "packages/organism/src/actions.ts", "skillAction"],
   ["loop", "packages/host/src/loop/index.ts", "loop"],
@@ -54,7 +53,7 @@ describe("model-facing control and run parameters", () => {
 
   it("declares reads from all action handlers and argument-receiving helpers", () => {
     const declared = new Set(Object.keys(SPIDER_PARAMETERS.properties));
-    expect(handlers.map(([action]) => action).sort()).toEqual([...SPIDER_PARAMETERS.properties.action.enum].sort());
+    expect(handlers.map(([action]) => action).sort()).toEqual(SPIDER_PARAMETERS.properties.action.enum.filter(action => action !== "notify").sort());
     const missing: string[] = [];
     for (const [action, path, handler] of handlers) {
       const file = fileURLToPath(new URL(path, root));

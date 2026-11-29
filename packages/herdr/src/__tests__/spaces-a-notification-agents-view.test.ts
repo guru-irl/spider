@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Gurupungav Narayanan
 import { expect, it, vi } from 'vitest';
 import { loadPublishedSpacesARecipe, loadSpacesAFiles, replaySpacesARecipe, type SpacesAVersion } from './spaces-a-fixture.js';
-import { createNotificationSound } from '../../assets/mods/spider/sound.js';
+import * as sound from '../../assets/mods/spider/sound.js';
 import { notificationAgentPatches } from '../look/notification-patches.js';
 
 function fixture(version: SpacesAVersion, sharedState = new Map<string, unknown>(), checking = false) {
@@ -13,13 +13,14 @@ function fixture(version: SpacesAVersion, sharedState = new Map<string, unknown>
     source = source.replace(patch.anchor, `/* spider-look:${patch.id} */${patch.replacement}`);
   }
   source = source.replace(/^(?:\/\* spider-look:[a-z0-9-]+ \*\/)*import .*;\s*$/gm, '').replace('export default class ', 'class ').replaceAll('export function ', 'function ');
+  const toasts: unknown[] = [];
   const calls: string[] = [], props: any = { feedRoot: '/fixture/feeds', nodePath: '/fixture/node', notifications: { sound: true } };
   const state: any = { feeds: [{ sessionId: 'owner', updatedAt: Date.now(), notifications: [] }], errors: [], reads: 0, clockOffset: 0 };
   const timer = { every: () => ({ cancel() {} }), after: () => ({ cancel() {} }) };
   const cx: any = { timer, notify() {}, spawn(fn: Function) { const result = Promise.resolve().then(() => fn(cx)); result.catch(() => {}); return result; } };
-  const herdr: any = { checking: () => checking, playSound: (sound: string) => { calls.push(sound); if (state.failSound) throw new Error('device unavailable'); } };
+  const herdr: any = { checking: () => checking, notify: (payload: unknown) => toasts.push(payload), playSound: (sound: string) => { calls.push(sound); if (state.failSound) throw new Error('device unavailable'); } };
   const ports: any = {
-    View: class {}, createNotificationSound, spiderPlaySound: herdr.playSound, props: () => props, herdr, shared: (key: string) => sharedState.get(key), setShared: (key: string, value: unknown) => sharedState.set(key, value),
+    View: class {}, ...sound, spiderPlaySound: herdr.playSound, spiderPostToast: herdr.notify, props: () => props, herdr, shared: (key: string) => sharedState.get(key), setShared: (key: string, value: unknown) => sharedState.set(key, value),
     createFeedReader: () => ({ read: async () => { state.reads++; return structuredClone(state); }, close: async () => {} }),
     watchFolder: () => { const p: any = new Promise(() => {}); p.cancel = () => {}; return p; },
     exec: async () => ({}), fetch: async () => ({}), FEED_REFRESH_MS: 5000,
@@ -31,7 +32,7 @@ function fixture(version: SpacesAVersion, sharedState = new Map<string, unknown>
   const Agents = new Function('ports', `const { ${Object.keys(ports).join(', ')} } = ports; ${source}; return ${name};`)(ports);
   const view = new Agents(); view.init({}, cx);
   const refresh = async () => { for (const feed of state.feeds) feed.updatedAt = Date.now() + state.clockOffset; view.spiderReloadAt = -Infinity; await view.reloadSpiderFeeds(); };
-  return { view, cx, state, props, calls, sharedState, refresh, ready: async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); } };
+  return { view, cx, state, props, calls, toasts, sharedState, refresh, ready: async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); } };
 }
 const notice = (id: string, urgency: string) => ({ id, kind: 'intentional', urgency, createdAt: Date.now() });
 
@@ -142,5 +143,25 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     expect([...a.calls, ...b.calls]).toEqual(['blocked']);
     expect((shared.get('spider.notifications.sounded') as any).observed).toContainEqual(expect.objectContaining({ token: 'intentional:owner:during-mount' }));
     await a.view.close(); await b.view.close();
+  });
+}
+
+for (const version of ['0.1.13', '0.1.16'] as const) {
+  it(`${version}: one exact toast per decision or report and no toast for an internal notice`, async () => {
+    const shared = new Map<string, unknown>(), a = fixture(version, shared), b = fixture(version, shared);
+    a.props.notifications.sound = b.props.notifications.sound = false;
+    await a.ready(); await b.ready();
+    a.state.feeds[0].notifications.push(notice('internal', 'urgent'),
+      { ...notice('decision', 'attention'), source: 'decision', title: 'spiderman is waiting on 2 decisions', body: '' },
+      { ...notice('report', 'low'), source: 'status', title: 'spiderman posted a status update', body: 'Cache writes are ready' });
+    b.state.feeds = structuredClone(a.state.feeds);
+    try {
+      await a.refresh(); await b.refresh(); await a.refresh();
+      expect([...a.toasts, ...b.toasts]).toEqual([
+        { title: 'spiderman is waiting on 2 decisions', level: 'warning' },
+        { title: 'spiderman posted a status update', body: 'Cache writes are ready', level: 'info' },
+      ]);
+      expect([...a.calls, ...b.calls]).toEqual([]);
+    } finally { await a.view.close(); await b.view.close(); }
   });
 }

@@ -109,7 +109,8 @@ export function projectNotifications(feeds, now) {
     const sender = notice.runId ? (feed.runs.rows.find(run => run.id === notice.runId)?.name || `Run ${notice.runId.slice(0, 8)}`) : null;
     items.set(key, { kind: 'intentional', key, tokens: [key], sessionId: feed.sessionId, runId: notice.runId,
       urgency: notice.urgency, createdAt: notice.createdAt, expiresAt: notice.createdAt + NOTICE_LIFETIME_MS,
-      parts: [agent(nameOf(feed)), ...(sender ? [agent(sender, 'subagent')] : []), words(notice.body)], action: 'Open' });
+      parts: notice.source ? [words(notice.title), ...(notice.body ? [words(notice.body)] : [])]
+        : [agent(nameOf(feed)), ...(sender ? [agent(sender, 'subagent')] : []), words(notice.body)], action: 'Open' });
   }
   return [...items.values()].sort((a, b) => urgencyOrder[a.urgency] - urgencyOrder[b.urgency] || b.createdAt - a.createdAt || compare(a.key, b.key));
 }

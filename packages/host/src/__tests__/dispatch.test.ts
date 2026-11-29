@@ -26,8 +26,8 @@ describe("action dispatch", () => {
   });
 
   it("routes intentional notification requests to the registered handler", async () => {
-    registerAction("notify", (args, context) => ({ ok: true, message: args.message, toolCallId: context.toolCallId }));
-    const res = await dispatch({ action: "notify" as never, message: "Choose a fix" }, { ...ctx, toolCallId: "call-1" } as ActionCtx);
+    registerAction("message", (args, context) => ({ ok: true, message: args.message, toolCallId: context.toolCallId }));
+    const res = await dispatch({ action: "message", message: "Choose a fix" }, { ...ctx, toolCallId: "call-1" } as ActionCtx);
     expect(res).toEqual({ ok: true, message: "Choose a fix", toolCallId: "call-1" });
   });
 

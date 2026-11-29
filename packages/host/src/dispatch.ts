@@ -82,9 +82,12 @@ export function clearActions(owned?: ReadonlyMap<string, ActionHandler>): void {
   }
 }
 
+export const RETIRED_NOTIFY = "spider notify is retired. Use ask post for a decision or status set for an update.";
+
 export async function dispatch(args: SpiderArgs, ctx: ActionCtx, owned?: ReadonlyMap<string, ActionHandler>): Promise<unknown> {
   const name = args?.action;
   if (!name || !VALID.has(name)) return { error: `unknown action: ${String(name)}` };
+  if (name === "notify") return { error: RETIRED_NOTIFY };
   const registered = handlers.get(name);
   // A live activation never borrows another activation's closures. Direct
   // callers without an activation map retain the global dispatcher contract.

@@ -13,18 +13,32 @@ export function sortByDuration(files: readonly string[], durations: Durations): 
     || (a < b ? -1 : a > b ? 1 : 0));
 }
 
-export function partitionFiles(files: readonly string[], durations: Durations, count: number): string[][] {
+function placeInShards(files: readonly string[], count: number, weightOf: (file: string) => number): string[][] {
   if (!Number.isInteger(count) || count < 1) throw new Error('shard count must be a positive integer');
   const shards: string[][] = Array.from({ length: count }, () => []);
   const totals = Array<number>(count).fill(0);
-  const fallback = medianDuration(durations);
-  for (const file of sortByDuration(files, durations)) {
+  for (const file of files) {
     let lightest = 0;
     for (let index = 1; index < count; index++) {
       if (totals[index]! < totals[lightest]!) lightest = index;
     }
     shards[lightest]!.push(file);
-    totals[lightest]! += durations[file] ?? fallback;
+    totals[lightest]! += weightOf(file);
   }
   return shards;
+}
+
+export function partitionFiles(files: readonly string[], durations: Durations, count: number): string[][] {
+  const fallback = medianDuration(durations);
+  return placeInShards(sortByDuration(files, durations), count, file => durations[file] ?? fallback);
+}
+
+export function partitionFilesByPhase(files: readonly string[], durations: Durations, count: number,
+  serialFiles: ReadonlySet<string>, ordinaryWorkers: number): string[][] {
+  const serial = files.filter(file => serialFiles.has(file));
+  if (!serial.length) return partitionFiles(files, durations, count);
+  const ordinary = files.filter(file => !serialFiles.has(file));
+  const ordered = [...sortByDuration(serial, durations), ...sortByDuration(ordinary, durations)];
+  const fallback = medianDuration(durations);
+  return placeInShards(ordered, count, file => (durations[file] ?? fallback) * (serialFiles.has(file) ? ordinaryWorkers : 1));
 }

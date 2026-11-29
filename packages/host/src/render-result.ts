@@ -25,7 +25,7 @@ import { restoreExecDetails } from "./exec-session-storage";
 import { piTheme } from "./agents/theme-adapter";
 
 interface T { fg(tok: string, s: string): string; bold(s: string): string; italic(s: string): string; bg(tok: string, s: string): string; strong(s: string, color?: string): string; iconStyle?: IconStyle; modelName?: (model: string) => string | undefined; roleTint?: ThemeAdapter["roleTint"]; pill?: ThemeAdapter["pill"]; }
-function mkTheme(theme: any, iconStyle?: IconStyle, background = "toolSuccessBg"): T {
+export function mkTheme(theme: any, iconStyle?: IconStyle, background = "toolSuccessBg"): T {
   // Theme.fg/bg THROW on a token the active theme lacks; swallow it so one unknown token never
   // aborts a whole render (pi's CustomMessageComponent would silently fall back to raw content).
   const guard = (fn: any, tok: string, s: string): string => {

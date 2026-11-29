@@ -357,7 +357,7 @@ it.each([
   ["text", response([{ type: "text", text: "Visible reply" }, toolCall]), false, "Visible reply"],
   ["visible thinking", response([{ type: "thinking", thinking: "Visible reasoning" }, toolCall]), false, "Visible reasoning"],
   ["thinking label", response([{ type: "thinking", thinking: "Reasoning" }, toolCall]), true, "Thinking..."],
-  ["error", response([], "error"), false, "Error:"],
+  ["error", response([], "error"), false, "Unknown error"],
 ] as const)("keeps spacing around assistant %s", (_name, message, hidden, text) => {
   stop = activate();
   const middle = assistant(message, hidden, text === "Thinking..." ? text : "");

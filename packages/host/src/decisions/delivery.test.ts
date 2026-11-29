@@ -153,6 +153,44 @@ describe("decision delivery", () => {
     expect(receipts(fromDisk(idleManager)).map(r => r.id)).toEqual(["D1"]);
   });
 
+  it("carries an answer discarded by Escape into the next prompt before later answers", async () => {
+    const manager = persisted();
+    const entered = deferred();
+    const release = deferred();
+    const requests: Parameters<FauxResponseFactory>[0][] = [];
+    const { session, active, customStarts, errors } = await scripted(manager, async context => {
+      requests.push(structuredClone(context));
+      if (requests.length === 1) { entered.resolve(); await release.promise; }
+      return fauxAssistantMessage("OK");
+    });
+    active().store.post(fields);
+    active().store.post(fields);
+    const running = session.prompt("First step");
+    let aborting: Promise<void> | undefined;
+    try {
+      await entered.promise;
+      active().submit(draft("D1"));
+      await nextTick();
+      expect(session.agent.hasQueuedMessages()).toBe(true);
+      // The interactive Escape handler clears the steering queue before aborting.
+      session.clearQueue();
+      aborting = session.abort();
+    } finally { release.resolve(); await running; await aborting; }
+
+    active().submit(draft("D2"));
+    await nextTick();
+    expect(requests).toHaveLength(1);
+    expect(receipts(fromDisk(manager))).toEqual([]);
+    await session.prompt("Continue the cache plan");
+    await nextTick();
+    await session.waitForIdle();
+    expect(requests[1]?.messages).toContainEqual(expect.objectContaining({ role: "user", content: [{ type: "text", text: modelAnswer }] }));
+    expect(receipts(fromDisk(manager)).map(receipt => receipt.id)).toEqual(["D1", "D2"]);
+    expect(active().store.pendingAnswers()).toEqual([]);
+    expect(customStarts).toEqual([]);
+    expect(errors).toEqual([]);
+  });
+
   it("records only Pi entries as receipts", async () => {
     const manager = persisted();
     const first = controlled(manager, "tui", false, true);

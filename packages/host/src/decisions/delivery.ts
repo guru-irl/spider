@@ -90,14 +90,19 @@ export function installDecisionDelivery(
       drive(state);
     });
   }
-  function boundary(ctx: ExtensionContext, settled: boolean): void {
+  function boundary(ctx: ExtensionContext, settled: boolean, aborted = false): void {
     const state = activation;
     if (!state || !current(state) || sessionIdOf(ctx) !== state.session.sessionId || state.attempt?.kind !== "sending") return;
     const { decision } = state.attempt;
     try { reconcile(state); }
     catch { fail(state, decision); return; }
     if (!state.attempt) wake();
-    else if (settled) fail(state, decision);
+    else if (aborted) {
+      // Escape clears Pi's steer queue. Preserve the user's stop and carry the answer
+      // with the next prompt instead of starting another turn here.
+      try { pi.sendMessage(makeDecisionMessage(decision), { deliverAs: "nextTurn" }); }
+      catch { fail(state, decision); }
+    } else if (settled) fail(state, decision);
   }
   const unsubscribe = [
     pi.on("session_start", (_event, ctx) => {
@@ -111,7 +116,7 @@ export function installDecisionDelivery(
     }),
     pi.on("session_shutdown", reset),
     pi.on("context", (_event, ctx) => { boundary(ctx, false); }),
-    pi.on("agent_settled", (_event, ctx) => { boundary(ctx, true); }),
+    pi.on("agent_settled", (event, ctx) => { boundary(ctx, true, event.aborted); }),
   ];
   return {
     wake,

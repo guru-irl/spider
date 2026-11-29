@@ -19,7 +19,7 @@ import { createSessionOperations, type SessionOperations } from "./session-opera
 import { createSessionReconciler, type SessionReconciler } from "./session-reconcile";
 import { createStopCommand } from "./session-stop";
 import { createStartCommand } from "./session-start";
-import { createSessionStopStore, displacedByForce, hasStopProof, projectSessionStatus, readCachedSessionStatus } from "./session-stop-store";
+import { createSessionStopStore, displacedByForce, hasStopProof, projectSessionStatus, readCachedSessionStatus, readCachedSessionStatuses } from "./session-stop-store";
 import type { SessionOutcome, SessionStatus, StartRequest, StopRequest } from "./session-stop-types";
 import { createRelocateAdapters } from "./adapters";
 import { createV0SyncTransport, createV0ArtifactTransport, guardV0PeerTransport, handleRelocateAgent, refusal } from "./remote";
@@ -223,6 +223,7 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
         return start(request);
       },
       async sessionStatus({ sessionId }) { return readCachedSessionStatus(core.db, sessionId, localClock.now()); },
+      async sessionStatuses({ limit }) { return readCachedSessionStatuses(core.db, limit, localClock.now()); },
       async sync({ machineId }) {
         if (config.role !== "hub" || config.machineId !== config.hubMachineId) return syncRefusal(1, "mac-hub-required");
         if (!config.enabled) return syncRefusal(1, "roaming-disabled");

@@ -16,8 +16,17 @@ function measure(label: string) {
   const timingEnabled = process.env.SPARSE_INSPECTION_TIMING === "1";
   const started = timingEnabled ? performance.now() : 0;
   const timings: Array<[string, string, number]> = [];
+  const spans: Array<[string, string, number]> = [];
+  const phases: Array<[string, number]> = [];
   let count = 0;
   let phase = "fixture";
+  let phaseStarted = started;
+  const elapsed = (start: number) => Math.round((performance.now() - start) * 100) / 100;
+  const time = <T>(name: string, operation: () => T): T => {
+    if (!timingEnabled) return operation();
+    const start = performance.now();
+    try { return operation(); } finally { spans.push([phase, name, elapsed(start)]); }
+  };
   const run = (cwd: string, argv: readonly string[], options?: { env?: Readonly<NodeJS.ProcessEnv>; stdin?: Buffer }) => {
     const start = timingEnabled ? performance.now() : 0;
     count++;
@@ -27,15 +36,25 @@ function measure(label: string) {
         let index = 1;
         while (argv[index] === "-c") index += 2;
         const command = argv[index] + (["sparse-checkout", "bundle", "worktree"].includes(argv[index]) ? ` ${argv[index + 1]}` : "");
-        timings.push([phase, command, Math.round((performance.now() - start) * 100) / 100]);
+        timings.push([phase, command, elapsed(start)]);
       }
     }
   };
   return {
     run,
     git: (cwd: string, ...args: string[]) => run(cwd, ["git", ...args]).toString().trim(),
-    phase: (value: string) => { phase = value; },
-    report: () => { if (timingEnabled) console.log(`SPARSE_TIMING ${JSON.stringify({ version: label, caseMs: Math.round(performance.now() - started), timings })}`); },
+    time,
+    phase: (value: string) => {
+      if (timingEnabled) { phases.push([phase, elapsed(phaseStarted)]); phaseStarted = performance.now(); }
+      phase = value;
+    },
+    report: () => {
+      if (timingEnabled) {
+        phases.push([phase, elapsed(phaseStarted)]);
+        console.log(`SPARSE_TIMING ${JSON.stringify({ version: label, caseMs: Math.round(performance.now() - started), timings })}`);
+        console.log(`SPARSE_AUX ${JSON.stringify({ version: label, phases, spans })}`);
+      }
+    },
     count: () => count,
   };
 }
@@ -87,7 +106,7 @@ it.each([{ version: "2.54.0.vfs.0.4", ignoreCase: false }, { version: "2.56.1", 
   const { run, git } = measured;
   const root = mkdtempSync(join(dirname(scratchDbPath("sparse-inspection")), "si-")); roots.push(root);
   const destination = join(root, "destination"), scratch = join(root, "scratch");
-  cpSync(fixture.destination, destination, { recursive: true });
+  measured.time("copy destination", () => cpSync(fixture.destination, destination, { recursive: true }));
   git(destination, "config", "core.ignoreCase", String(ignoreCase));
   // The two source snapshots differ only in the case of this cone pattern.
   const patterns = (snapshot: WorkspaceSnapshot) => ignoreCase ? snapshot.sparsePatterns!.replace("/keep/", "/KEEP/") : snapshot.sparsePatterns;
@@ -104,7 +123,7 @@ it.each([{ version: "2.54.0.vfs.0.4", ignoreCase: false }, { version: "2.56.1", 
     if (argv.includes("check-rules")) throw new Error("unsupported git command");
     importGitCalls++;
     const result = run(cwd, argv, options);
-    copiedBlobs = Math.max(copiedBlobs, readdirSync(scratch, { recursive: true, withFileTypes: true }).filter(file => file.isFile() && file.name.endsWith(".txt")).length);
+    copiedBlobs = Math.max(copiedBlobs, measured.time("scan scratch", () => readdirSync(scratch, { recursive: true, withFileTypes: true }).filter(file => file.isFile() && file.name.endsWith(".txt")).length));
     return result;
   }, resolveCommonRepository: async () => destination, lastExportedSnapshot: async () => previous, verifiedArtifactPath: async () => fixture.artifact };
   measured.phase("sparse import");

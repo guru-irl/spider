@@ -39,32 +39,28 @@ Spider bundles the superpowers workflow skills and 33 skills adapted from [pstac
 
 ### Install a release
 
-Install a versioned tarball from [GitHub releases](https://github.com/guru-irl/spider/releases). You do not need an npm account.
-The example requires a published `v0.1.0` release.
+Install the latest stable package from [GitHub releases](https://github.com/guru-irl/spider/releases). You do not need an npm account.
 
-Quit pi before installing or changing its native dependencies. Run this command in your terminal, then start pi again:
+Quit Pi before installing or changing its native dependencies. Run this command in your terminal, then start Pi again:
 
 ```bash
-pi install npm:@guru-irl/spider@https://github.com/guru-irl/spider/releases/download/v0.1.0/guru-irl-spider-0.1.0.tgz
+pi install npm:@guru-irl/spider@https://github.com/guru-irl/spider/releases/latest/download/guru-irl-spider.tgz
 ```
 
-Keep `@guru-irl/spider@` before the URL. Pi needs the package name to find the installed extension.
-Run `pi list` to see the configured source, then `/doctor` in pi to check the installation.
-Each release includes `SHA256SUMS` for its tarball.
+Keep `@guru-irl/spider@` before the URL. Pi needs the package name to find the installed extension. Run `pi list` to see the source, then `/doctor` in Pi to check the installation. Each release includes `SHA256SUMS`.
 
-The URL pins the version. To refresh the installation without choosing another release, quit pi and run:
+To pick up a newer release from the same URL, quit Pi and run:
 
 ```bash
-pi update npm:@guru-irl/spider@https://github.com/guru-irl/spider/releases/download/v0.1.0/guru-irl-spider-0.1.0.tgz
+pi update npm:@guru-irl/spider@https://github.com/guru-irl/spider/releases/latest/download/guru-irl-spider.tgz
 ```
 
-This does not select a newer release. To change versions, run `pi install` with the new release's command. Pi replaces the entry for the same package name.
-Start pi again after either change.
+A version-specific URL stays on that release. If you already installed from one, run the `pi install` command above to switch to the latest-release URL. If the latest release has no alias yet, use the version-specific command on its release page.
 
-To remove the release package, quit pi and run:
+To remove the release package, quit Pi and run:
 
 ```bash
-pi remove npm:@guru-irl/spider@https://github.com/guru-irl/spider/releases/download/v0.1.0/guru-irl-spider-0.1.0.tgz
+pi remove npm:@guru-irl/spider@https://github.com/guru-irl/spider/releases/latest/download/guru-irl-spider.tgz
 ```
 
 ### Install a clone for development

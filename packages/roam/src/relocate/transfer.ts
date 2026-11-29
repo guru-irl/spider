@@ -18,8 +18,9 @@ import { openOutgoingStaging, openStaging, privateDirectory, readPrivate, source
 import { sameManagedHome } from "./home";
 import { createLocalRuntime, digestIdentity, exactHome, probeLocalProcess } from "./local";
 import { errorDiagnostic, json, parseCaptured, parsePlan, parsePlacement, recordInstalledSession } from "./journal";
+import { changedProjectConfig, inspectProjectConfig, parseProjectConfigInventory, type ConfigCheckedInstall } from "./project-config";
 import { refusal } from "./remote";
-import type { CapturedSession, InstalledSession, MovingHome, RelocateAdapterOptions, RelocatePlan, SettledHome, SessionOwner, V0Result } from "./types";
+import type { CapturedSession, MovingHome, RelocateAdapterOptions, RelocatePlan, SettledHome, SessionOwner, V0Result } from "./types";
 
 export const stagingRoot = (options: RelocateAdapterOptions): string => join(options.root,"roam","staging");
 export function beginLocalMove(plan: RelocatePlan, options: RelocateAdapterOptions): void {
@@ -109,7 +110,7 @@ async function initialImportSnapshot(snapshot:CapturedSession["workspace"],bundl
   const manifest=await stageArtifact(file,"workspace",options.limits,{root:stagingRoot(options),artifactId:`${snapshot.bundle.artifactId}-initial`});
   return {snapshot:{...snapshot,stage:"pre",refs:newRefs,bundle:{kind:"ready",artifactId:manifest.id,byteLength:manifest.byteLength}},file};
 }
-export async function installLocalSession(plan:RelocatePlan,captured:CapturedSession,home:SettledHome,options:RelocateAdapterOptions,withBothLocks?:<T>(id:string,run:()=>Promise<T>)=>Promise<T>,owner?:()=>Promise<SessionOwner>):Promise<V0Result<InstalledSession>> {
+export async function installLocalSession(plan:RelocatePlan,captured:CapturedSession,home:SettledHome,options:RelocateAdapterOptions,withBothLocks?:<T>(id:string,run:()=>Promise<T>)=>Promise<T>,owner?:()=>Promise<SessionOwner>,hubCanHold=true):Promise<V0Result<ConfigCheckedInstall>> {
   let lastCompleted = "none";
   try {
     beginLocalMove(plan,options);
@@ -146,7 +147,14 @@ export async function installLocalSession(plan:RelocatePlan,captured:CapturedSes
       resolveCommonRepository:async()=>repo.path,
       verifiedArtifactPath:async(id:string)=>id===captured.workspace.bundle.artifactId?bundle:initial.snapshot.bundle.kind==="ready" && id===initial.snapshot.bundle.artifactId?initial.file:options.workspaceImport.verifiedArtifactPath(id),
     };
-    const prior=options.journal.read(plan.moveId).some(row=>row.action==="workspace-prepared" && row.result.root===checkout && row.result.stage==="final");
+    const actions = options.journal.read(plan.moveId).filter(row => row.result.root === checkout);
+    const baseline = actions.find(row => row.action === "relocate-project-config-baseline");
+    // Do not mistake already-imported files for the original checkout after a restart or upgrade.
+    if (!baseline && actions.some(row => row.action === "workspace-prepare-start" || row.action === "workspace-prepared"))
+      return refusal("install-failed", "This move started without a project config baseline.", "Undo the move by relocating to the source machine, then retry with the updated version.");
+    const before = baseline ? parseProjectConfigInventory(baseline.result.inventory) : await inspectProjectConfig(checkout, placement.cwd);
+    if (!baseline) options.journal.record(plan.moveId, "relocate-project-config-baseline", json({ root: checkout, inventory: before }));
+    const prior=actions.some(row=>row.action==="workspace-prepared" && row.result.stage==="final");
     if(!prior){
       const prepared=await prepareWorkspace(initial.snapshot,checkout,imports);
       lastCompleted = "initial-workspace-prepared";
@@ -157,6 +165,11 @@ export async function installLocalSession(plan:RelocatePlan,captured:CapturedSes
     lastCompleted = "workspace-prepared";
     await verifyWorkspace(prepared,imports);
     lastCompleted = "workspace-verified";
+    const workspaceConfigChanges = changedProjectConfig(before, await inspectProjectConfig(checkout, placement.cwd));
+    if (workspaceConfigChanges.length && !hubCanHold) {
+      return refusal("destination-not-provisioned", "The hub cannot hold a move for project config changes.", "Update roaming on the hub, then retry relocation.");
+    }
+    const installedHome = workspaceConfigChanges.length ? { ...home, state: "stopped" as const } : home;
     const branchDetached = captured.workspace.branch !== null &&
       (await options.workspaceImport.run(checkout, ["git", "rev-parse", "--abbrev-ref", "HEAD"])).toString().trim() === "HEAD";
     lastCompleted = "branch-checked";
@@ -173,12 +186,12 @@ export async function installLocalSession(plan:RelocatePlan,captured:CapturedSes
     });
     lastCompleted = "session-installed";
     const local=createLocalRuntime(options);
-    const membership = home.state === "stopped" ? await local.freezeStoppedPlacement(home,placement,moving) : await local.activate(home,placement);
+    const membership = installedHome.state === "stopped" ? await local.freezeStoppedPlacement(installedHome,placement,moving) : await local.activate(installedHome,placement);
     if(!membership.ok)return membership;
-    lastCompleted = home.state === "stopped" ? "membership-frozen" : "membership-activated";
+    lastCompleted = installedHome.state === "stopped" ? "membership-frozen" : "membership-activated";
     writeLocal(options.globalDb,"relocate-incoming",`worktree:${placement.repoKey}:${placement.workspaceId}`,undefined);
     lastCompleted = "incoming-cleared";
-    const installed: InstalledSession={placement,session:{...staged,file:placement.file}, ...(branchDetached ? { branchDetached: true } : {})};
+    const installed: ConfigCheckedInstall={placement,session:{...staged,file:placement.file},workspaceConfigChanges, ...(branchDetached ? { branchDetached: true } : {})};
     recordInstalledSession(options.journal,plan.moveId,installed);
     return {ok:true,value:installed};
   } catch(error) {

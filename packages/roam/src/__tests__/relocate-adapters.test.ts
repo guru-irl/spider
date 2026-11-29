@@ -229,6 +229,14 @@ describe("relocate adapters", () => {
     expect(await adapters.ports.check({sessionId:id,destinationMachine:box},checkpoint().plan.source,"v0-check" as RelocateId)).toMatchObject({ok:false,refusal:{code:"destination-unreachable"}});
     f.options.transport.resolve=async p=>p;f.options.transport.exec=async()=>Buffer.from(JSON.stringify({ok:true,value:{version:1,machineId:box,pi:false,spider:true}}));
     expect(await adapters.ports.check({sessionId:id,destinationMachine:box},checkpoint().plan.source,"v0-check" as RelocateId)).toMatchObject({ok:false,refusal:{code:"destination-not-provisioned"}});
+    const calls: string[] = [];
+    f.options.transport.exec = async (_peer, _argv, options) => {
+      calls.push(JSON.parse(options.stdin!.toString()).kind);
+      return Buffer.from(JSON.stringify({ok:true,value:{version:1,machineId:box,pi:true,spider:true}}));
+    };
+    expect(await adapters.ports.check({sessionId:id,destinationMachine:box},checkpoint().plan.source,"v0-check" as RelocateId))
+      .toMatchObject({ok:false,refusal:{code:"destination-not-provisioned",nextStep:expect.stringContaining("Update roaming on the destination")}});
+    expect(calls).toEqual(["hello"]);
     expect(f.options.journal.read("v0-check")).toEqual([]);await adapters.dispose();
   });
   it("v0 sync uses data-only private dispatch", async () => {

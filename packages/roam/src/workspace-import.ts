@@ -6,7 +6,7 @@ import { withProcessLock } from "@spider/herdr/sessions/registry";
 import type { PreparedWorkspace, RestoreAdjustment, WorkspaceImportPorts, WorkspaceSnapshot } from "./contracts";
 import { bundleHeads, snapshotPrivateRefs, verifySnapshotObjects } from "./git-bundle";
 import { artifactId, privateDirectory } from "./staging";
-import { isUnsafeWorktreeConfig, recordMoveSnapshotRefs } from "./workspace";
+import { isAllowedWorktreeConfig, parseWorktreeConfigBoolean, recordMoveSnapshotRefs } from "./workspace";
 
 type Trees = { head: string; indexTree: string; workingTree: string };
 // A globbed dot keeps ignored directories from becoming explicit add inputs.
@@ -179,25 +179,29 @@ async function refreshIndex(root: string, ports: WorkspaceImportPorts, index?: s
   }
 }
 
-async function validateWorktreeConfig(snapshot: WorkspaceSnapshot, ports: WorkspaceImportPorts): Promise<void> {
-  if (snapshot.worktreeConfig === null) return;
-  if (typeof snapshot.worktreeConfig !== "string") throw new Error("workspace-config-invalid");
+async function readWorktreeConfig(config: string, ports: WorkspaceImportPorts): Promise<{ key: string; value: string | null }[]> {
   privateDirectory(ports.scratch);
   const directory = mkdtempSync(join(ports.scratch, ".workspace-config-"));
   const file = join(directory, "config");
   try {
-    writeFileSync(file, snapshot.worktreeConfig, { flag: "wx", mode: 0o600 });
-    let contents: Buffer;
-    try { contents = await git(ports, ports.scratch, ["config", "--null", "--file", file, "--list"]); }
-    catch { throw new Error("workspace-config-invalid"); }
-    for (const entry of nulFields(contents)) {
+    writeFileSync(file, config, { flag: "wx", mode: 0o600 });
+    const contents = await git(ports, ports.scratch, ["config", "--null", "--file", file, "--no-includes", "--list"]);
+    return nulFields(contents).map(entry => {
       const separator = entry.indexOf(10);
-      if (separator <= 0) throw new Error("workspace-config-invalid");
-      if (isUnsafeWorktreeConfig(entry.subarray(0, separator).toString("utf8"), entry.subarray(separator + 1).toString("utf8"))) {
-        throw new Error("workspace-config-unsafe: remove sensitive or executable worktree settings");
-      }
-    }
-  } finally { rmSync(directory, { recursive: true, force: true }); }
+      return { key: (separator < 0 ? entry : entry.subarray(0, separator)).toString("utf8"),
+        value: separator < 0 ? null : entry.subarray(separator + 1).toString("utf8") };
+    });
+  } catch { throw new Error("workspace-config-invalid"); }
+  finally { rmSync(directory, { recursive: true, force: true }); }
+}
+
+async function validateWorktreeConfig(snapshot: WorkspaceSnapshot, ports: WorkspaceImportPorts): Promise<void> {
+  const config = snapshot.worktreeConfig;
+  if (config === null) return;
+  if (typeof config !== "string" || config.includes("\0")) throw new Error("workspace-config-invalid");
+  if ((await readWorktreeConfig(config, ports)).some(({ key, value }) => !isAllowedWorktreeConfig(key, value))) {
+    throw new Error("workspace-config-unsafe: remove unsupported worktree settings");
+  }
 }
 
 function nulFields(bytes: Buffer): Buffer[] {
@@ -691,12 +695,14 @@ function readLocalSetting(path: string): LocalSetting {
 async function mappedSettings(root: string, ports: WorkspaceImportPorts): Promise<MappedSettings> {
   const configPath = text(await git(ports, root, ["rev-parse", "--path-format=absolute", "--git-path", "config.worktree"]));
   const sparsePath = text(await git(ports, root, ["rev-parse", "--path-format=absolute", "--git-path", "info/sparse-checkout"]));
-  const missing = "__spider_roam_missing_sparse_setting__";
   const read = async (key: string): Promise<boolean | null> => {
     try {
-      const value = text(await git(ports, root, ["config", "--get", `--default=${missing}`, key]));
-      return value === missing ? null : gitBoolean(value);
-    } catch { throw new Error("workspace-config-invalid"); }
+      const value = text(await git(ports, root, ["config", "--type=bool", "--get", key]));
+      if (value === "true" || value === "false") return value === "true";
+    } catch (error) {
+      if (missingConfig(error)) return null;
+    }
+    throw new Error("workspace-config-invalid");
   };
   const enabled = await read("core.sparseCheckout"), cone = await read("core.sparseCheckoutCone");
   return { configPath, sparsePath, config: readLocalSetting(configPath), sparse: readLocalSetting(sparsePath),
@@ -786,32 +792,18 @@ function journalModes(result: Record<string, unknown>): SettingModes {
   return { worktreeMode: result.worktreeMode, sparseMode: result.sparseMode };
 }
 
-function gitBoolean(value: string): boolean {
-  const normalized = value.trim().toLowerCase();
-  if (["true", "yes", "on"].includes(normalized)) return true;
-  if (["", "false", "no", "off"].includes(normalized)) return false;
-  if (/^[+-]?\d+$/.test(normalized)) return BigInt(normalized) !== 0n;
-  throw new Error("workspace-config-invalid");
-}
-
 async function sparseFlags(contents: string | null, ports: WorkspaceImportPorts): Promise<{ enabled: boolean | null; cone: boolean | null }> {
   if (contents === null) return { enabled: null, cone: null };
-  privateDirectory(ports.scratch);
-  const directory = mkdtempSync(join(ports.scratch, ".workspace-sparse-config-")), file = join(directory, "config");
-  try {
-    writeFileSync(file, contents, { flag: "wx", mode: 0o600 });
-    const entries = nulFields(await git(ports, ports.scratch, ["config", "--null", "--file", file, "--list"]));
-    let enabled: boolean | null = null, cone: boolean | null = null;
-    for (const entry of entries) {
-      const separator = entry.indexOf(10);
-      if (separator <= 0) throw new Error("workspace-config-invalid");
-      const key = entry.subarray(0, separator).toString("utf8").toLowerCase();
-      if (key === "core.sparsecheckout") enabled = gitBoolean(entry.subarray(separator + 1).toString("utf8"));
-      else if (key === "core.sparsecheckoutcone") cone = gitBoolean(entry.subarray(separator + 1).toString("utf8"));
-    }
-    return { enabled, cone };
-  } catch { throw new Error("workspace-config-invalid"); }
-  finally { rmSync(directory, { recursive: true, force: true }); }
+  let enabled: boolean | null = null, cone: boolean | null = null;
+  for (const { key, value } of await readWorktreeConfig(contents, ports)) {
+    const name = key.toLowerCase();
+    if (name !== "core.sparsecheckout" && name !== "core.sparsecheckoutcone") continue;
+    const flag = parseWorktreeConfigBoolean(value);
+    if (flag === undefined) throw new Error("workspace-config-invalid");
+    if (name === "core.sparsecheckout") enabled = flag;
+    else cone = flag;
+  }
+  return { enabled, cone };
 }
 
 async function settingsPlan(snapshot: WorkspaceSnapshot, settings: MappedSettings, root: string, ports: WorkspaceImportPorts, exact = false): Promise<SettingPlan | null> {

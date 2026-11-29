@@ -1627,6 +1627,14 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       },
       dataSource: {
         resolveRunDb: owner => openSessionHistoryDb(owner.cwd, owner.sessionId),
+        needs: {
+          read(sessionId) {
+            // Run history can use a bound project or a roaming replica. Needs is local to Pi's native worktree.
+            const session = decisions.active();
+            if (session?.sessionId === sessionId) return session.store.readNeeds();
+          },
+          subscribe: listener => decisions.active()?.subscribe(listener) ?? (() => {}),
+        },
         openApprovalDbs: owner => { const project = resolveProject(owner.cwd); return { global: openGlobal(), repo: project.repoKey ? { db: openRepo(project.repoKey), repoKey: project.repoKey } : null }; },
         scheduler: sessionSchedulers.get(pi)!,
         readUsage: async (now, owner) => {

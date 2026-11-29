@@ -272,7 +272,7 @@ export interface HostHerdrOptions {
   actionContext(ctx: ExtensionContext): unknown;
   killAction?(ctx: ExtensionContext, id: string): Promise<unknown>;
   readConfig?(ctx: ExtensionContext): Promise<HerdrConfig | null>;
-  dataSource?: Pick<HostDataSourceOptions, 'resolveRunDb' | 'openApprovalDbs' | 'readUsage' | 'scheduler'>;
+  dataSource?: Pick<HostDataSourceOptions, 'resolveRunDb' | 'openApprovalDbs' | 'readUsage' | 'scheduler' | 'needs'>;
   viewerCreditFactor?(): number | null;
   reportError?(error: unknown, notice?: string): void;
   admitted?(): boolean;

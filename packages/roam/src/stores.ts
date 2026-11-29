@@ -9,7 +9,7 @@ import { createExportPolicy } from "@spider/db-core/roam/event-policy";
 import { exportBatch } from "@spider/db-core/roam/export";
 import { localEntries, writeLocal } from "@spider/db-core/roam/local-state";
 import { openRoamPathReadOnly, openRoamStoreReadOnly, roamStorePath } from "@spider/db-core/roam/reads";
-import type { ApplyReceipt, BatchArtifact, Home, StoreBarrier, StoreKey } from "@spider/db-core/roam/types";
+import type { ApplyReceipt, BatchArtifact, ReplicationHome, StoreBarrier, StoreKey } from "@spider/db-core/roam/types";
 import type { AgentPorts, RoamConfig, StorePort } from "./contracts";
 import { enableMemoryCapture } from "@spider/db-core/roam/seed";
 import { listStoreKeys, StoreInventoryError } from "./store-inventory";
@@ -26,14 +26,18 @@ export function batchReceipt(db: Db, batch: BatchArtifact): ApplyReceipt | null 
   return { batchId: h.batchId, stream: h.senderStream, through: h.through, sha256: batch.sha256, applyMs: null };
 }
 /** Replication uses the committed owner for both legacy and managed homes. */
-export function replicationHome(globalDb: Db, sessionId: string): Home | null | "unknown" {
+export function replicationHome(openGlobalDb: () => Db, sessionId: string): ReplicationHome {
   try {
-    const row = globalDb.prepare("SELECT machine_id, epoch, move_id, updated_at FROM session_homes WHERE session_id=?")
+    const row = openGlobalDb().prepare("SELECT machine_id, epoch, move_id, updated_at FROM session_homes WHERE session_id=?")
       .get(sessionId) as { machine_id: string; epoch: number; move_id: string | null; updated_at: number } | undefined;
     if (!row) return null;
+    if (row.machine_id === "") return "conflict";
     if (!isRoamUuid(row.machine_id)) return "unknown";
     return { sessionId, machineId: row.machine_id, epoch: row.epoch, moveId: row.move_id, updatedAt: row.updated_at };
-  } catch { return "unknown"; }
+  } catch (cause) {
+    // An unavailable read is not an authorization decision. Roll back so the peer can retry.
+    throw Object.assign(new Error("Roaming home lookup failed", { cause }), { retryable: true });
+  }
 }
 
 export interface StoreAdapter extends StorePort {
@@ -218,7 +222,7 @@ export function createStorePort(config: RoamConfig, globalDb: Db, options: { all
               db = openStore(key).db;
               try {
                 committed = applyBatch(db, { ...valid, file: validFile }, { hubMachine: config.hubMachineId, effects,
-                  now: Date.now(), sessionHome: id => replicationHome(globalDb, id) });
+                  now: Date.now(), sessionHome: id => replicationHome(() => globalDb, id) });
                 break;
               }
               catch (error) { if (!(error instanceof MappingFenceError) || attempt >= 1) throw error; }

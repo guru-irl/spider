@@ -73,11 +73,12 @@ function packageWithIdentity(sha: string, missingViewer = false, release = false
   } finally { rmSync(join(directory, 'package'), { recursive: true, force: true }); }
 }
 
-function publishCommands(): string {
+function publishCommands(name: string): string {
   const workflow = readFileSync(join(root, '.github/workflows/publish.yml'), 'utf8');
-  const publish = workflow.split('      - name: Publish\n')[1];
-  const run = publish.match(/        run: (.*)\n/)!;
-  return run[1] === '|' ? publish.split('        run: |\n')[1].split('        env:')[0].split('\n').map(line => line.slice(10)).join('\n') : run[1];
+  const step = workflow.split(/^      - /m).find(text => text.startsWith(`name: ${name}\n`));
+  const run = step?.match(/^        run: \|\n((?: {10}[^\n]*\n)+)/m);
+  if (!run) throw new Error(`Missing publish workflow script: ${name}`);
+  return run[1];
 }
 
 describe.sequential('published Herdr artifact', () => {
@@ -212,13 +213,14 @@ describe.sequential('published Herdr artifact', () => {
     if (kind !== 'clean commit') expect(result.stderr).toContain('packed build identity does not match clean commit');
   });
 
-  it.each(['clean commit', 'different commit', 'dirty build', 'missing runtime', 'missing shrinkwrap'])('publish verifies its exact tarball before uploading: %s', kind => {
+  it.each(['clean commit', 'different commit', 'dirty build', 'missing runtime', 'missing shrinkwrap', 'failed probe', 'changed after probe'])('publish verifies its exact tarball before uploading: %s', kind => {
     const commit = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
     const artifact = packageWithIdentity(kind === 'different commit' ? '0000000' : kind === 'dirty build' ? `${commit}-dirty` : commit, kind === 'missing runtime', kind !== 'missing shrinkwrap');
     const releaseFiles = execFileSync('tar', ['-tzf', artifact], { encoding: 'utf8' }).trim().split('\n').map(path => path.replace(/^package\//, ''));
     const checkout = mkdtempSync(join(packedRoot, 'publish-'));
     try {
-      mkdirSync(join(checkout, 'scripts'), { recursive: true });
+      mkdirSync(join(checkout, 'scripts/release'), { recursive: true });
+      writeFileSync(join(checkout, 'scripts/release/probe-registry.sh'), 'npm probe "$2"\n');
       mkdirSync(join(checkout, 'bin'), { recursive: true });
       for (const file of ['assert-bundle.mjs', 'build-id.mjs', 'check-package-files.cjs', 'check-roam-bundle.mjs', 'roam-entries.json']) {
         cpSync(join(root, 'scripts', file), join(checkout, 'scripts', file));
@@ -235,15 +237,32 @@ if (args[0] === 'pack') {
   fs.mkdirSync(destination, { recursive: true });
   const artifact = path.join(destination, 'fixture.tgz'); fs.copyFileSync(process.env.PACK_ARTIFACT, artifact); event('pack', artifact);
   console.log(JSON.stringify([{ filename: 'fixture.tgz', files: JSON.parse(process.env.PACK_FILES).map(path => ({ path })) }]));
-} else if (args[0] === 'publish' && args[1] && fs.existsSync(args[1])) event('publish', args[1]);
-else { console.error('Publish requires a checked tarball path'); process.exit(1); }\n`);
+} else if (args[0] === 'probe') {
+  event('probe', args[1]);
+  if (process.env.FAIL_PROBE === 'true') process.exit(1);
+} else if (args[0] === 'publish' && args[2] === '--tag' && args[3] === 'next') event('publish', args[1]);
+else { console.error('Expected a checked tarball with the staging tag'); process.exit(1); }\n`);
       chmodSync(npmPath, 0o755);
-      const result = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', publishCommands()], { cwd: checkout, env: { ...env, PATH: `${join(checkout, 'bin')}${delimiter}${process.env.PATH}`, PACK_RECORD: recorder, PACK_ARTIFACT: artifact, PACK_FILES: JSON.stringify(releaseFiles) }, encoding: 'utf8', timeout: 30_000 });
-      const events = existsSync(recorder) ? readFileSync(recorder, 'utf8').trim().split('\n').map(line => JSON.parse(line)) : [];
-      expect(result.status, result.stderr).toBe(kind === 'clean commit' ? 0 : 1);
-      expect(events.map(event => event.kind)).toEqual(kind === 'clean commit' ? ['pack', 'publish'] : ['pack']);
-      if (kind === 'clean commit') expect(events[1]).toEqual({ ...events[0], kind: 'publish' });
-      if (kind === 'missing shrinkwrap') expect(result.stderr).toContain('missing from tarball: npm-shrinkwrap.json');
+      const pack = join(checkout, '.spider/scratch/packaging');
+      const releaseVersion = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version;
+      const runStep = (name: string, cwd: string) => spawnSync('bash', ['-e', '-o', 'pipefail', '-c', publishCommands(name)], {
+        cwd, env: { ...env, PATH: `${join(checkout, 'bin')}${delimiter}${process.env.PATH}`, PACK_RECORD: recorder,
+          PACK_ARTIFACT: artifact, PACK_FILES: JSON.stringify(releaseFiles), SPIDER_RELEASE_VERSION: releaseVersion,
+          FAIL_PROBE: String(kind === 'failed probe') }, encoding: 'utf8', timeout: 30_000,
+      });
+      const prepared = runStep('Pack and probe', checkout);
+      const shouldStage = kind === 'clean commit' || kind === 'changed after probe';
+      expect(prepared.status, prepared.stderr).toBe(shouldStage ? 0 : 1);
+      if (shouldStage) {
+        if (kind === 'changed after probe') writeFileSync(join(pack, 'package.tgz'), 'changed bytes', { flag: 'a' });
+        const staged = runStep('Publish under next', pack);
+        expect(staged.status, staged.stderr).toBe(kind === 'clean commit' ? 0 : 1);
+      }
+      const events = readFileSync(recorder, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+      expect(events.map(event => event.kind)).toEqual(kind === 'clean commit' ? ['pack', 'probe', 'publish']
+        : shouldStage || kind === 'failed probe' ? ['pack', 'probe'] : ['pack']);
+      for (const event of events) expect(event.digest).toBe(events[0].digest);
+      if (kind === 'missing shrinkwrap') expect(prepared.stderr).toContain('missing from tarball: npm-shrinkwrap.json');
     } finally { rmSync(checkout, { recursive: true, force: true }); }
   });
 

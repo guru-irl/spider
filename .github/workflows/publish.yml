@@ -12,49 +12,51 @@ on:
 
 permissions:
   contents: read
-  id-token: write   # required for npm provenance
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: npm-publish
+  cancel-in-progress: false
 
 env:
   # CI never uses onnxruntime's CUDA provider; skip its NuGet download.
   ONNXRUNTIME_NODE_INSTALL: skip
 
 jobs:
-  publish:
-    name: npm publish
+  prepare:
+    name: Build and verify npm package
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    # Requires a repo Settings -> Environments entry literally named
-    # "npm-publish" with required reviewers configured BEFORE the first release,
-    # or GitHub auto-creates it with no protection rules on first use and this
-    # runs unattended. Nothing in this repo can assert the protection rules
-    # exist from inside the workflow; see docs/release-process.md for the exact
-    # steps. Remove this line entirely if unattended publishing is intended.
-    environment: npm-publish
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag }}
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
           node-version: '26.4.0'
           cache: npm
-          registry-url: 'https://registry.npmjs.org'
-
-      - name: Check lockfile registry
-        run: node scripts/check-lockfile-registry.mjs
 
       - name: Select release build version
         env:
           REL_TAG: ${{ inputs.tag }}
         run: |
           test "$(git rev-parse --verify "refs/tags/$REL_TAG^{commit}")" = "$(git rev-parse HEAD)"
-          PKG=$(node -p "require('./package.json').version")
-          # Older tags already have the right version and may lack the stamper.
-          if [ "$REL_TAG" != "v$PKG" ]; then
-            VERSION=$(node scripts/release/stamp.mjs version "$REL_TAG")
-            echo "SPIDER_RELEASE_VERSION=$VERSION" >> "$GITHUB_ENV"
-          fi
+          for file in scripts/release/{stamp.mjs,shrinkwrap.mjs,probe-registry.sh}; do
+            if [[ ! -f $file ]]; then
+              echo "::error::Refusing npm publish: $REL_TAG lacks $file. Select a release tag with shrinkwrap generation and verification."
+              exit 1
+            fi
+          done
+          VERSION=$(node scripts/release/stamp.mjs version "$REL_TAG")
+          echo "SPIDER_RELEASE_VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Check lockfile registry
+        run: node scripts/check-lockfile-registry.mjs
 
       - name: Install
         run: npm ci
@@ -69,7 +71,6 @@ jobs:
         run: npm run build
 
       - name: Stamp the package version
-        if: env.SPIDER_RELEASE_VERSION != ''
         env:
           REL_TAG: ${{ inputs.tag }}
         run: node scripts/release/stamp.mjs apply "$REL_TAG"
@@ -80,7 +81,7 @@ jobs:
         run: |
           NAME=$(node -p "require('./package.json').name")
           VER=$(node -p "require('./package.json').version")
-          if npm view "$NAME@$VER" version >/dev/null 2>&1; then
+          if npm view "$NAME@$VER" version --registry=https://registry.npmjs.org >/dev/null 2>&1; then
             echo "::error::$NAME@$VER is already published"
             exit 1
           fi
@@ -89,14 +90,74 @@ jobs:
       - name: Generate the release shrinkwrap
         run: node scripts/release/shrinkwrap.mjs
 
-      - name: Publish
+      - name: Pack and probe
         run: |
-          mkdir -p "$PWD/.spider/scratch/tmp" "$PWD/.spider/scratch/packaging"
+          PACK="$PWD/.spider/scratch/packaging"
+          mkdir -p "$PWD/.spider/scratch/tmp" "$PACK"
           export TMPDIR="$PWD/.spider/scratch/tmp"
-          export npm_config_foreground_scripts=false npm_config_pack_destination="$PWD/.spider/scratch/packaging"
+          export npm_config_foreground_scripts=false npm_config_pack_destination="$PACK"
           npm pack --json --ignore-scripts | REQUIRE_RELEASE_SHRINKWRAP=true node -e "require('./scripts/check-package-files.cjs')"
           TARBALL=$(node -e "process.stdout.write(JSON.parse(require('node:fs').readFileSync('.spider/scratch/packaging/pack.json', 'utf8'))[0].filename)")
-          node scripts/assert-bundle.mjs --package ".spider/scratch/packaging/$TARBALL" --commit "$(git rev-parse --short HEAD)"
-          npm publish ".spider/scratch/packaging/$TARBALL" --ignore-scripts --access public --provenance
+          mv "$PACK/$TARBALL" "$PACK/package.tgz"
+          node scripts/assert-bundle.mjs --package "$PACK/package.tgz" --commit "$(git rev-parse --short HEAD)"
+          tar -xOzf "$PACK/package.tgz" package/package.json | jq -e --arg version "$SPIDER_RELEASE_VERSION" \
+            '.name == "@guru-irl/spider" and .version == $version and .tag == null and .publishConfig.tag == null and .publishConfig.registry == null' > /dev/null
+          (cd "$PACK" && sha256sum package.tgz > SHA256SUMS)
+          bash scripts/release/probe-registry.sh "$PWD" "$PACK/package.tgz"
+
+      - name: Save probed npm package
+        uses: actions/upload-artifact@v4
+        with:
+          name: probed-npm-package
+          path: |
+            .spider/scratch/packaging/package.tgz
+            .spider/scratch/packaging/SHA256SUMS
+          include-hidden-files: true
+          if-no-files-found: error
+
+  publish:
+    name: npm publish
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write   # required for npm provenance
+    # Configure required reviewers before the first release. GitHub otherwise
+    # creates this environment with no protection rules. See docs/release-process.md.
+    environment: npm-publish
+    env:
+      REL_TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/release/verify-registry-shrinkwrap.mjs
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26.4.0'
+          registry-url: 'https://registry.npmjs.org'
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: probed-npm-package
+          path: staged
+
+      - name: Publish under next
+        working-directory: staged
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          sha256sum --check SHA256SUMS
+          npm publish ./package.tgz --tag next --registry=https://registry.npmjs.org --fetch-retries=0 --ignore-scripts --access public --provenance
+
+      - name: Verify the public registry's shrinkwrap flag
+        run: node scripts/release/verify-registry-shrinkwrap.mjs '@guru-irl/spider' "${REL_TAG#v}"
+
+      - name: Move latest to the verified version
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm dist-tag add "@guru-irl/spider@${REL_TAG#v}" latest --registry=https://registry.npmjs.org

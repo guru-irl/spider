@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -42,6 +43,13 @@ export function releaseShrinkwrap(manifest, lock) {
   }
   walk('', root);
   return { name, version, lockfileVersion: lock.lockfileVersion, requires: true, packages };
+}
+
+export function assertSameReleaseResolution(seed, result) {
+  const identities = ({ packages }) => Object.fromEntries(Object.entries(packages).map(
+    ([path, { version, resolved, integrity }]) => [path, { version, resolved, integrity }],
+  ));
+  assert.deepEqual(identities(result), identities(seed), 'Release dependency resolution differs from CI');
 }
 
 export function assertInstalledRuntime(installRoot, manifest, { packages }) {

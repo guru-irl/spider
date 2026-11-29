@@ -263,6 +263,48 @@ describe("decision delivery", () => {
     expect(active().store.pendingAnswers()).toEqual([]);
   });
 
+  it("recovers an idle send whose Pi preflight failed before the agent started", async () => {
+    const manager = persisted();
+    const entered = deferred();
+    const release = deferred();
+    const requests: Parameters<FauxResponseFactory>[0][] = [];
+    const { session, active, errors, notices } = await scripted(manager, async context => {
+      requests.push(structuredClone(context));
+      if (requests.length === 1) { entered.resolve(); await release.promise; }
+      return fauxAssistantMessage("OK");
+    });
+    const runner = session.extensionRunner;
+    const prepare = runner.emitBeforeAgentStart.bind(runner);
+    // Fail in Pi's preparation, after the trigger is identified but before any
+    // agent_start or agent_settled can fire. The void extension API only logs it.
+    vi.spyOn(runner, "emitBeforeAgentStart").mockImplementationOnce(async (...args) => {
+      await prepare(...args);
+      throw new Error("Test preflight failed");
+    });
+    active().store.post(fields);
+    active().store.post(fields);
+    active().submit(draft("D1"));
+    await nextTick();
+    await session.waitForIdle();
+    expect(errors).toEqual(["Test preflight failed"]);
+    expect(receipts(manager)).toEqual([]);
+    active().submit(draft("D2"));
+    await nextTick();
+    expect(requests).toEqual([]);
+
+    const running = session.prompt("Continue with a valid model");
+    try {
+      await entered.promise;
+      await nextTick();
+      expect(session.agent.hasQueuedMessages()).toBe(true);
+    } finally { release.resolve(); await running; }
+    await nextTick();
+    await session.waitForIdle();
+    expect(receipts(fromDisk(manager)).map(receipt => receipt.id)).toEqual(["D1", "D2"]);
+    expect(active().store.pendingAnswers()).toEqual([]);
+    expect(notices).toEqual([]);
+  });
+
   it("records only Pi entries as receipts", async () => {
     const manager = persisted();
     const first = controlled(manager, "tui", false, true);

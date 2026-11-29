@@ -21,9 +21,9 @@ export function makeDecisionMessage(decision: AnsweredDecision): DecisionMessage
   };
 }
 
-type SendTarget = "triggeredTurn" | "nextTurn" | number;
+type SendTarget = "triggeredTurn" | number;
 type Attempt = { kind: "sending"; decision: AnsweredDecision; target: SendTarget }
-  | { kind: "failed"; decision: AnsweredDecision };
+  | { kind: "nextPrompt" | "failed"; decision: AnsweredDecision };
 type Activation = { session: DecisionSession; run: number; attempt?: Attempt; scheduled?: ReturnType<typeof setImmediate> };
 const receiptKey = (id: string, answerSeq: number) => `${id}:${answerSeq}`;
 
@@ -75,8 +75,7 @@ export function installDecisionDelivery(
     const message = makeDecisionMessage(decision);
     state.attempt = { kind: "sending", decision, target };
     try {
-      pi.sendMessage(message, target === "triggeredTurn" ? { triggerTurn: true }
-        : { deliverAs: target === "nextTurn" ? "nextTurn" : "steer" });
+      pi.sendMessage(message, target === "triggeredTurn" ? { triggerTurn: true } : { deliverAs: "steer" });
     } catch { fail(state, decision); }
   }
   function drive(state: Activation): void {
@@ -115,7 +114,7 @@ export function installDecisionDelivery(
     else if (settled && state.attempt.kind === "sending" && state.attempt.target === state.run) {
       // The carrying run ended without a receipt (for example, Escape cleared
       // Pi's steer queue). Wait for the next prompt instead of restarting here.
-      send(state, state.attempt.decision, "nextTurn");
+      state.attempt = { kind: "nextPrompt", decision: state.attempt.decision };
     }
   }
   const unsubscribe = [
@@ -134,15 +133,31 @@ export function installDecisionDelivery(
       if (!state) return;
       ++state.run;
       const attempt = state.attempt;
-      if (attempt?.kind !== "sending") return;
+      if (attempt?.kind === "nextPrompt" && event.messageType === "user") {
+        // Return a message for this run only. A failed preflight cannot leave a
+        // second copy in Pi's nextTurn queue for the next recovery to race with.
+        state.attempt = { kind: "sending", decision: attempt.decision, target: state.run };
+        return { message: makeDecisionMessage(attempt.decision) };
+      }
+      if (attempt?.kind !== "sending" || attempt.target !== "triggeredTurn" ||
+        event.messageType !== "custom" || event.message.customType !== DECISION_MESSAGE_TYPE) return;
       // Pi can defer a triggered turn while emitting the previous run's settle.
       // Claim it by its own trigger, not whichever agent event arrives next.
-      const details = event.messageType === "custom" && event.message.customType === DECISION_MESSAGE_TYPE
-        ? event.message.details as Partial<DecisionMessageDetails> | undefined : undefined;
-      if (attempt.target === "nextTurn" || (attempt.target === "triggeredTurn" &&
-        details?.sessionId === state.session.sessionId && details.id === attempt.decision.id && details.answerSeq === attempt.decision.answerSeq)) {
+      const details = event.message.details as Partial<DecisionMessageDetails> | undefined;
+      if (details?.sessionId === state.session.sessionId && details.id === attempt.decision.id && details.answerSeq === attempt.decision.answerSeq) {
         attempt.target = state.run;
       }
+    }),
+    pi.on("agent_start", (_event, ctx) => {
+      const state = stateFor(ctx);
+      const attempt = state?.attempt;
+      if (!state || attempt?.kind !== "sending" || typeof attempt.target !== "number" || attempt.target >= state.run) return;
+      // No settle after a failed preflight. Reconcile before releasing the
+      // stale attempt, and never release a trigger Pi hasn't started yet.
+      try { reconcile(state); }
+      catch { notifyFailure(state, "Could not read saved decision answers. Run /doctor."); return; }
+      state.attempt = undefined;
+      wake();
     }),
     pi.on("context", (_event, ctx) => { boundary(ctx, false); }),
     pi.on("agent_settled", (_event, ctx) => { boundary(ctx, true); }),

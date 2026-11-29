@@ -62,6 +62,7 @@ export interface JobMonitorOptions {
   recordCleanupError?(error: unknown): void;
   reportConsoleError?(error: unknown): void;
   onMachineAvailable?(listener: (machine: MachineName) => void): () => void;
+  testTiming?: { finalOutputHoldMs?: number };
 }
 export interface JobMonitor extends JobPort {
   activate(owner: Owner, signal?: AbortSignal): Promise<void>;
@@ -174,7 +175,7 @@ export function createJobMonitor(options: JobMonitorOptions, sharedCleanup?: Cle
   }
   function holdFinal(job: JournalJob): void {
     if (holds.has(job.id)) return;
-    holds.set(job.id, setTimeout(() => { holds.delete(job.id); queueRelease(job); }, 2000));
+    holds.set(job.id, setTimeout(() => { holds.delete(job.id); queueRelease(job); }, options.testTiming?.finalOutputHoldMs ?? 2000));
   }
   const cleanup = sharedCleanup ?? createCleanupSweep(options.clock, error => { if (!lifetime.signal.aborted) options.recordCleanupError?.(error); });
   const cleanupKeys = new Set<string>();

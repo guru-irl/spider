@@ -174,7 +174,7 @@ export function createEventGate(initial?: (event: Record<string, any>) => void, 
   };
 }
 
-export function ownRpcChild(child: ChildProcess, prompt: string, onEvent?: (event: Record<string, any>) => void, requestedModel?: string) {
+export function ownRpcChild(child: ChildProcess, prompt: string, onEvent?: (event: Record<string, any>) => void, requestedModel?: string, testTiming: { steerReplyTimeoutMs?: number } = {}) {
   let closed = false, settled = false, stopping = false, discardAfterSettle = false;
   let steering: string[] = [], followUp: string[] = [];
   let promptAccepted = false, failureReason: string | undefined, stderrTail = "", warnedDisposition = false;
@@ -437,7 +437,7 @@ export function ownRpcChild(child: ChildProcess, prompt: string, onEvent?: (even
       return Promise.resolve(refused(message, error));
     }
     steerBusy = true;
-    const ack = request({ type: "steer", message }, 10_000);
+    const ack = request({ type: "steer", message }, testTiming.steerReplyTimeoutMs ?? 10_000);
     return ack;
   };
   return {

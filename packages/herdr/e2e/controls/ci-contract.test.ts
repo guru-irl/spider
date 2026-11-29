@@ -148,6 +148,13 @@ describe('headless story matrix', () => {
     expect(matrixFor('R19')).toEqual([{ story: 'R19', timeout: 3 }]);
   });
 
+  it('selects R22 and the relay poll probe in the same explicit dispatch', () => {
+    expect(matrixFor('R10,R11,R12,R18,R19,R22,H-relay-poll').map(row => row.story))
+      .toEqual(['R10', 'R11', 'R12', 'R18', 'R19', 'R22', 'H-relay-poll']);
+    expect(matrixFor('R22')).toEqual([{ story: 'R22', timeout: 5 }]);
+    expect(matrixFor('').map(row => row.story)).not.toContain('R22');
+  });
+
   it('includes the relay story in the default CI matrix', () => {
     expect(matrixFor('')).toContainEqual({ story: 'R19', timeout: 3 });
   });
@@ -291,6 +298,11 @@ for (const line of lines) {
     const artifacts = step(story, 'Upload failure artifacts');
     expect(artifacts.if).toBe('failure()');
     expect(artifacts.with?.name).toBe('herdr-headless-failures-${{ matrix.story }}');
+    const evidence = step(story, 'Upload intercom evidence');
+    expect(evidence.if).toBe("success() && (matrix.story == 'R19' || matrix.story == 'R22')");
+    expect(evidence.with).toMatchObject({ name: 'herdr-headless-evidence-${{ matrix.story }}', 'if-no-files-found': 'error' });
+    expect(evidence.with?.path).toContain('.spider/scratch/e2/*/stories/${{ matrix.story }}.json');
+    expect(evidence.with?.path).toContain('.spider/scratch/e2/_evidence/${{ matrix.story }}/');
   });
 });
 
@@ -306,6 +318,8 @@ describe('PR relay story gate', () => {
   // the story runner and the gate itself (nonImportInputs below).
   const starts = [
     'packages/herdr/e2e/scenarios/roam-relays.test.ts',
+    'packages/herdr/e2e/scenarios/roam-v0-intercom.test.ts',
+    'packages/herdr/e2e/fixtures/roam-v0-ack.mjs',
     'packages/herdr/e2e/fixtures/scripted-provider.ts',
     'packages/herdr/e2e/fixtures/pi-observer.ts',
     'packages/herdr/e2e/fixtures/pi-launch.mjs',
@@ -328,7 +342,7 @@ describe('PR relay story gate', () => {
   ];
   const gatePatterns = (): string[] => JSON.parse(readFileSync(join(process.cwd(), 'packages/herdr/e2e/controls/roam-story-gate.json'), 'utf8')) as string[];
 
-  /** Files R19 runs: static imports, re-exports and literal dynamic imports, minus erased type-only edges. */
+  /** Files the roaming stories run: imports, re-exports, and literal dynamic imports, minus erased type-only edges. */
   function runtimeClosure(): string[] {
     const root = process.cwd();
     const configPath = join(root, 'packages/herdr/e2e/tsconfig.json');
@@ -343,7 +357,7 @@ describe('PR relay story gate', () => {
     while (pending.length) {
       const file = pending.pop()!;
       if (reached.has(file)) continue;
-      if (!existsSync(file)) throw new Error(`R19 closure file not found: ${relative(root, file)}`);
+      if (!existsSync(file)) throw new Error(`Roaming story closure file not found: ${relative(root, file)}`);
       reached.add(file);
       const sourceFile = ts.createSourceFile(file, readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true);
       const visit = (node: ts.Node): void => {
@@ -375,17 +389,17 @@ describe('PR relay story gate', () => {
     return [...reached].map(file => relative(root, file)).sort();
   }
 
-  it('covers the R19 runtime import closure', () => {
+  it('covers the roaming story runtime import closure', () => {
     const reached = runtimeClosure(), patterns = gatePatterns();
     const uncovered = reached.filter(file => !patterns.some(pattern => matchesGlob(file, pattern)));
-    expect(uncovered, `R19 files missing from the gate (${reached.length} reached)`).toEqual([]);
+    expect(uncovered, `Roaming story files missing from the gate (${reached.length} reached)`).toEqual([]);
   });
 
   it('lists only closure patterns and declared non-import inputs', () => {
     const reached = runtimeClosure(), patterns = gatePatterns();
     expect(nonImportInputs.filter(pattern => !patterns.includes(pattern)), 'declared inputs missing from the gate').toEqual([]);
     const stale = patterns.filter(pattern => !nonImportInputs.includes(pattern) && !reached.some(file => matchesGlob(file, pattern)));
-    expect(stale, 'gate patterns that match no R19 runtime file').toEqual([]);
+    expect(stale, 'gate patterns that match no roaming story runtime file').toEqual([]);
   });
 
   const cases: [string, ...string[]][] = [
@@ -435,9 +449,11 @@ describe('PR relay story gate', () => {
     ['packages/herdr/e2e/fixtures/remote-install-inputs.ts', 'packages/herdr/e2e/fixtures/remote-install-inputs.ts'],
     ['packages/herdr/e2e/fixtures/roam-destination.ts', 'packages/herdr/e2e/fixtures/roam-destination.ts'],
     ['packages/herdr/e2e/fixtures/roam-relays.ts', 'packages/herdr/e2e/fixtures/roam-relays.ts'],
+    ['packages/herdr/e2e/fixtures/roam-v0-ack.mjs', 'packages/herdr/e2e/fixtures/roam-v0-ack.mjs'],
     ['packages/herdr/e2e/fixtures/scripted-provider.ts', 'packages/herdr/e2e/fixtures/scripted-provider.ts'],
     ['packages/herdr/e2e/harness/**', 'packages/herdr/e2e/harness/top.ts', 'packages/herdr/e2e/harness/nested/control.ts'],
     ['packages/herdr/e2e/scenarios/roam-relays.test.ts', 'packages/herdr/e2e/scenarios/roam-relays.test.ts'],
+    ['packages/herdr/e2e/scenarios/roam-v0-intercom.test.ts', 'packages/herdr/e2e/scenarios/roam-v0-intercom.test.ts'],
     ['packages/herdr/e2e/scenarios/runner-contract.test.ts', 'packages/herdr/e2e/scenarios/runner-contract.test.ts'],
     ['packages/herdr/e2e/controls/ci-contract.test.ts', 'packages/herdr/e2e/controls/ci-contract.test.ts'],
     ['packages/herdr/e2e/controls/ci-matrix.mjs', 'packages/herdr/e2e/controls/ci-matrix.mjs'],

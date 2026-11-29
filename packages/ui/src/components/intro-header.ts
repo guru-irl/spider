@@ -8,6 +8,7 @@ import { renderIntroUpdate, type StartupUpdateNotice } from "./intro-updates.js"
 export interface IntroTheme extends ColorCells {
   fg(role: "accent" | "borderMuted" | "dim" | "muted" | "text" | "toolTitle" | "success" | "error", text: string): string;
   bold(text: string): string;
+  style(text: string, options: { fg?: Color; bg?: Color; bold?: boolean }): string;
   colors: Readonly<{ customMessageBg: Color; warning?: Color }>;
 }
 

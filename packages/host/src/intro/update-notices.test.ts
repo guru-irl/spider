@@ -41,8 +41,9 @@ afterEach(async () => { for (const stop of shutdowns.splice(0)) await stop(); })
 async function fixture(build: "module" | "bundle", options: ShellOptions = {}) {
   const { pi: agent, pt: tui } = await loadPi(build);
   agent.initTheme("dark", false);
-  tui.setCapabilities({ images: null, trueColor: true, hyperlinks: true });
-  shutdowns.push(tui.resetCapabilitiesCache);
+  const capabilities = (hyperlinks: boolean) => pt.setCapabilities({ images: null, trueColor: true, hyperlinks });
+  capabilities(true);
+  shutdowns.push(pt.resetCapabilitiesCache);
   const cwd = mkdtempSync(testScratchPath("update-row-"));
   execFileSync("git", ["init", "-q", cwd]);
   if (options.off) controlConfig("set", cwd, "ui.updateNotice", "off");
@@ -85,7 +86,7 @@ async function fixture(build: "module" | "bundle", options: ShellOptions = {}) {
     header: (width = 80) => mode.headerContainer.render(width),
     transcript: (width = 80) => mode.chatContainer.render(width),
     notify: () => { mode[methods.release](release); mode[methods.packages](packages); },
-    capabilities: (hyperlinks: boolean) => tui.setCapabilities({ images: null, trueColor: true, hyperlinks }),
+    capabilities,
   };
 }
 
@@ -104,7 +105,7 @@ describe.each(["module", "bundle"] as const)("pi %s", build => {
     const [versionRow, packageRow] = after.slice(-2);
     expect(plain(versionRow!)).toMatch(/^ +\uF0AA +update +pi 1\.7\.0\b/u);
     expect(plain(packageRow!)).toMatch(/^ +\uF0AA +update +2 (?:package updates|pkgs)/u);
-    expect(versionRow).toMatch(/\x1b\[48;[\d;]+m(?:\x1b\[1m)? +\uF0AA +update/u);
+    expect(versionRow).toMatch(/\x1b\[48;[\d;]+m\x1b\[1m +\uF0AA +update/u);
     expect(plain(versionRow!)).toContain("pi update");
     if (width >= 80) {
       expect(plain(versionRow!)).toContain("pi 1.7.0 available · pi update · changelog");
@@ -192,7 +193,6 @@ it("reflows the package summary, counts whole omitted names, and never wraps", a
 it("shows the plain changelog URL if the terminal disables hyperlinks", async () => {
   const f = await fixture("module");
   f.capabilities(false);
-  pt.setCapabilities({ images: null, trueColor: true, hyperlinks: false });
   f.start();
   f.mode[methods.release](release);
   for (const width of [80, 100]) {

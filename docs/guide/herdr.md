@@ -501,7 +501,7 @@ do not cancel an already scheduled outage alert.
 
 ## Cross-machine panes
 
-The tab plus action, split actions, Go to → New terminal and agent creation actions choose a machine before starting a program. **This computer** is the local choice. The focused agent's machine is preferred when known. Unreachable machines remain visible but disabled. A pane-menu selection carries its original destination and machine choice into the next action; it cannot start the same program twice by reusing that selection.
+The tab plus action, split actions, Go to → New terminal and agent creation actions choose a machine before starting a program. **This computer** is the local choice. The focused agent's machine is preferred when known. Unreachable or connecting pane sources remain visible but disabled. Machines that opt out of pane sources stay hidden. A pane-menu selection carries its original destination and machine choice into the next action; it cannot start the same program twice by reusing that selection.
 
 The program runs on the chosen core. A remote program appears through a local proxy in a local space and tab, not through a remote app space. Its header uses the target's title, status and current folder, with a neutral machine pill. Local agents, viewers and consoles show **This computer**; an ordinary local shell has no machine pill.
 
@@ -526,6 +526,8 @@ Agents discovers named pi sessions on configured machines even when they were st
 A remote subagent view opens relative to its parent's local presentation. If that view cannot fit at 60 columns by 8 rows, it uses an owner-relative tab instead of shrinking the parent. Its display lease lasts 20 seconds and renews while displayed. Closing the display, losing its helper or letting the lease expire may stop that viewer process, never the subagent. Reopening starts a new view of the same run. Consoles are read-only and keep one identity per agent and machine; removing their display does not cancel jobs.
 
 When execution moves between this computer and another machine, presentation readiness preserves the saved local space and tab and changes between a native pane and a proxy. Ownership and display readiness are separate. If the original tab is unfocused and a focus-safe placeholder cannot be proved, conversion remains pending without moving focus or rolling ownership back. The native moved placeholder on 0.1.13 is not implemented.
+
+If the pane service rejects a request, `panes request` prints the error code. The helper records the time, operation, and code in `herdr/panes/errors.jsonl` under the configured global root. It keeps the current file and one rotated file, up to 32 KiB each. It does not record request data or error messages.
 
 The [B01–B08 acceptance checklist](../../packages/herdr/e2e/README.md#cross-machine-panes-b01b08) separates packed checks from blocked native keyboard, clipboard, resize and continuous-visibility observations. A headless result does not certify those interactions.
 

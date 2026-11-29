@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Gurupungav Narayanan
 import { afterEach, expect, test, vi } from 'vitest';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:net';
 import { join } from 'node:path';
 import { paths } from '@spider/db-core';
@@ -88,5 +88,27 @@ test('production doctor includes the running service warning', async () => {
     const result = await (await ports.doctorParts(request)).inspect('pane-helper', request);
     expect(result.failures).toEqual([]);
     expect(result.warnings).toContainEqual(expect.objectContaining({ code: 'pane-service-build-stale' }));
+  } finally { await ports.dispose(); }
+});
+
+test('an absent service keeps the existing helper warning without adding a build warning', async () => {
+  const f = await buildFixture('no-socket');
+  const request = { config: { globalRoot: f.globalRoot, core: { binary: 'unused' } } } as unknown as SetupRequest;
+  const ports = createProductionHerdrCliPorts(f.packageRoot, {});
+  try {
+    const result = await (await ports.doctorParts(request)).inspect('pane-helper', request);
+    expect(result.failures).toEqual([]);
+    expect(result.warnings).toEqual([{ item: 'pane-helper', code: 'pane-helper-missing', message: 'Presentation helper has not been started.', repair: 'Open the machine picker to request a presentation explicitly.' }]);
+  } finally { await ports.dispose(); }
+});
+
+test('an absent service does not hide unsafe presentation cache permissions', async () => {
+  const f = await buildFixture('no-socket');
+  await chmod(f.root, 0o755);
+  const request = { config: { globalRoot: f.globalRoot, core: { binary: 'unused' } } } as unknown as SetupRequest;
+  const ports = createProductionHerdrCliPorts(f.packageRoot, {});
+  try {
+    const result = await (await ports.doctorParts(request)).inspect('pane-helper', request);
+    expect(result.failures).toContainEqual(expect.objectContaining({ code: 'pane-cache-unsafe' }));
   } finally { await ports.dispose(); }
 });

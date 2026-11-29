@@ -248,10 +248,15 @@ async function summarize(
   };
 }
 
+export interface CompactionStatusState {
+  current?: { label: string; percent: number; threshold: number };
+}
+
 export interface CompactionDeps {
   readConfig: (cwd: string) => Record<string, unknown>;
   /** Inject a fixture path in tests instead of an environment override. */
   modelsPath?: string;
+  status?: CompactionStatusState;
 }
 
 /** Parent and child paths share the single pi summary call. Registration is inert. */
@@ -270,6 +275,7 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): void
   let cache: { mtimeMs: number; map: ThresholdMap } | null = null;
   let warnedParseError = false;
   let compacting = false;
+  let parentAttempt: object | undefined;
 
   // Disk removal does not unload a parent extension; only registration/reload does.
   const latchedLegacy = isChild ? undefined : legacyCompactionPath({});
@@ -301,7 +307,13 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): void
     }
     return true;
   }
-  pi.on('session_start', (_event, ctx) => { inactive(ctx); });
+  const clearSession = () => {
+    compacting = false;
+    parentAttempt = undefined;
+    if (deps.status) deps.status.current = undefined;
+  };
+  pi.on('session_start', (_event, ctx) => { clearSession(); inactive(ctx); });
+  pi.on('session_shutdown', clearSession);
 
   function loadThresholds(ctx: ExtensionContext): ThresholdMap {
     let mtimeMs: number;
@@ -527,12 +539,13 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): void
     compacting = true;
     const registry = ctx.modelRegistry;
     const sessionLabel = modelName(registry, `${model.provider}/${model.id}`) ?? model.id;
-    if (ctx.hasUI) {
-      ctx.ui.notify(
-        `Auto-compacting ${sessionLabel} at ${usage.percent.toFixed(1)}% (threshold ${threshold}%)`,
-        "info",
-      );
-    }
+    const current = { label: sessionLabel, percent: usage.percent, threshold };
+    parentAttempt = current;
+    if (deps.status) deps.status.current = current;
+    const finish = () => {
+      if (parentAttempt === current) { compacting = false; parentAttempt = undefined; }
+      if (deps.status?.current === current) deps.status.current = undefined;
+    };
     // The callbacks run after this turn has ended. A reload or session switch in between retires ctx, and pi
     // then throws on any access to it, so a notice must never be allowed to escape as an uncaught exception.
     const notifyLater = (message: string, level: "info" | "error") => {
@@ -542,12 +555,17 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): void
         // The session that asked for this compaction is gone; there is nobody left to tell.
       }
     };
-    ctx.compact({
-      onComplete: () => { compacting = false; },
-      onError: (error) => {
-        compacting = false;
-        notifyLater(`Compaction failed: ${error.message}`, "error");
-      },
-    });
+    try {
+      ctx.compact({
+        onComplete: finish,
+        onError: (error) => {
+          finish();
+          notifyLater(`Compaction failed: ${error.message}`, "error");
+        },
+      });
+    } catch (error) {
+      finish();
+      notifyLater(`Compaction failed: ${error instanceof Error ? error.message : String(error)}`, "error");
+    }
   });
 }

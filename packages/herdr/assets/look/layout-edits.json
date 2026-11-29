@@ -34,6 +34,8 @@
       "border": "#00000000", "popover": "#161618", "surface": "#161618"
     }
   },
+  "sidebarLists": { "resizable": false },
+  "spaces": { "size": { "px": 43 } },
   "footer": { "size": { "px": 41 } },
   "main": { "border": { "width": 0.5, "color": "#38383a" } },
   "pane": {

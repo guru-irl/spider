@@ -3,6 +3,8 @@
 import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import * as sidebarApi from '../../assets/spaces/sidebar.js';
+import { localSpaceCreateArgs } from '../../assets/spaces/local.js';
 import { FEED_REFRESH_MS, createFeedReader, parseFeed, panelIpcArgv, parsePanelIpcArgv, parseSessionIpcReply } from '../../assets/shared/feed.js';
 import shippedPatches from '../../assets/look/patches.json' with { type: 'json' };
 import glassTheme from '../../assets/themes/spider-glass.json' with { type: 'json' };
@@ -38,7 +40,7 @@ afterEach(async () => { vi.restoreAllMocks(); for (const root of cleanup.splice(
 
 const names = { agents: 'glass-agents', spaces: 'glass-spaces', pane: 'glass-pane', tabs: 'glass-tabs', spider: 'spider', chrome: 'spider-chrome' };
 const layoutFixture = () => ({ id: 'root', type: 'row', cloned_from: { name: 'main', version: '0.1.12' }, terminal_padding: [14, 12], divider: { width: 1 }, children: [
-  { id: 'sidebar', content: { mod: 'spaces' }, children: [{ id: 'agents', content: { mod: 'agents' } }] },
+  { id: 'sidebar', children: [{ id: 'sidebar-lists', children: [{ id: 'spaces', content: { mod: 'spaces' } }, { id: 'agents', content: { mod: 'agents' } }] }] },
   { id: 'work', type: 'column', children: [{ id: 'tabs', content: { mod: 'tabs' } }, { id: 'work-body', children: [{ id: 'main', content: { tab: 'active', pane: { lone: true, header: { content: { mod: 'pane' }, height: 30 } } } }, { id: 'panel', hidden: true, size: { px: 368 }, min: 280, max: 900, children: [{ id: 'panel-body', type: 'stack', active: 'files', children: [{ id: 'files', content: { mod: 'files', props: { keep: true } } }, { id: 'changes', content: { mod: 'changes' } }] }] }] }] }
 ] });
 function findNode(value: unknown, id: string): Record<string, unknown> | undefined {
@@ -69,6 +71,22 @@ describe('glass layout', () => {
     const restored = restoreLayout(bytes(after), bytes(before), bytes(after), 'Spider.json', false);
     expect(JSON.parse(restored!.toString()).terminal_padding).toEqual([14, 12]);
   });
+  it('undoes the fixed split without replacing a user-edited sidebar width', () => {
+    const stock = layoutFixture();
+    const after = buildGlassLayout(stock, names);
+    const before = structuredClone(after);
+    delete findNode(before, 'sidebar-lists')!.resizable;
+    Object.assign(findNode(before, 'spaces')!, { min: 90, size: { weight: 1 } });
+    const current = structuredClone(after);
+    findNode(current, 'sidebar')!.size = { px: 303 };
+    const bytes = (value: unknown) => Buffer.from(JSON.stringify(value));
+    const restored = restoreLayout(bytes(current), bytes(before), bytes(after), 'Spider.json', false);
+    const undone = JSON.parse(restored!.toString());
+    expect(findNode(undone, 'sidebar-lists')).not.toHaveProperty('resizable');
+    expect(findNode(undone, 'spaces')).toMatchObject({ min: 90, size: { weight: 1 } });
+    expect(findNode(undone, 'sidebar')).toMatchObject({ size: { px: 303 } });
+  });
+
   it.each([true, false])('keeps the bottom spacer with autoHideTabs=%s', autoHideTabs => {
     const result = buildGlassLayout(layoutFixture(), { ...names, autoHideTabs });
     const work = findNode(result, 'work')!;
@@ -230,7 +248,7 @@ async function currentClones(): Promise<HerdrClones> {
   return result;
 }
 function loadView(source: string, supplied: Record<string, unknown>): any {
-  const ports = { FEED_REFRESH_MS, identityPill, assignSpaceIdentities, threadKeylines, projectAgentChildren, filterTopLevelAgents, loadAgentFeeds, selectAgentChildren, agentRenderInputs, agentChildRows, createFeedReader, machines: () => [], Scrollbar: { vertical: () => ui() }, exec: async () => { throw new Error('Unexpected reader process'); }, ...supplied };
+  const ports = { ...sidebarApi, localSpaceCreateArgs, settings: () => ({ zoom: 1 }), FEED_REFRESH_MS, identityPill, assignSpaceIdentities, threadKeylines, projectAgentChildren, filterTopLevelAgents, loadAgentFeeds, selectAgentChildren, agentRenderInputs, agentChildRows, createFeedReader, machines: () => [], Scrollbar: { vertical: () => ui() }, exec: async () => { throw new Error('Unexpected reader process'); }, ...supplied };
   const code = source.replace(/^(?:\/\* spider-look:[a-z0-9-]+ \*\/)?import .*;\s*$/gm, '').replace('export default class ', 'class ').replaceAll('export function ', 'function ');
   const name = /class (\w+) extends View/.exec(code)![1];
   return new Function('ports', `const { ${Object.keys(ports).join(', ')} } = ports; ${code}; return ${name};`)(ports);
@@ -566,7 +584,7 @@ describe.skipIf(!fixturePresent)('current built-ins (requires SPIDER_HERDR_MOD_F
     expect(elements(root).some(el => el.family === 'CaskaydiaCove Nerd Font')).toBe(true);
     expect(elements(root).some(el => el.children.includes('Error'))).toBe(true);
   });
-  it('the Spaces header keeps the new-space control but has no Spider panel button', async () => {
+  it('keeps New space in the list and leaves the Spaces header out', async () => {
     const patched = await applyLookPatches(await currentClones(), shippedPatches as LookPatchSet);
     const Spaces = loadView(patched.spaces.files['main.js'], { View: class {}, div: ui, h_flex: ui, v_flex: ui, svg: ui, image: ui,
       machines: () => [], spaces: () => [], panes: () => [], focused: () => null, theme: () => ({}), shared: () => null, setShared: () => {},
@@ -574,7 +592,8 @@ describe.skipIf(!fixturePresent)('current built-ins (requires SPIDER_HERDR_MOD_F
       localStorage: { removeItem: () => {}, getItem: () => null, setItem: () => {} } });
     const view = new Spaces(); view.folded = new Set(); view.machines = []; view.reconnecting = {}; view.shown = new Set();
     const rendered = elements(view.render());
-    expect(rendered.some(el => el.children.includes('Spaces'))).toBe(true);
+    expect(rendered.some(el => el.children.includes('Spaces'))).toBe(false);
+    expect(rendered.some(el => el.children.includes('New space'))).toBe(true);
     expect(rendered.some(el => el.id === 'spider-panel')).toBe(false);
     expect(rendered.some(el => el.id === 'space-new')).toBe(true);
   });

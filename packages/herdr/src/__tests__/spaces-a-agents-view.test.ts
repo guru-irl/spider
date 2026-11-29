@@ -553,7 +553,7 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
       const group = byId(root, consoleId('local', parent))!, consoleRow = byId(root, `sub-${child}`)!;
       const continuation = group.children.flatMap(all).find(node => call(node, 'top')?.[0] === 20 && call(node, 'bottom')?.[0] === 0)!;
       expect(continuation).toBeDefined();
-      const branch = consoleRow.children.flatMap(all).find(node => call(node, 'border_b') !== undefined && call(node, 'left')?.[0] === call(continuation, 'left')?.[0]);
+      const branch = consoleRow.children.flatMap(all).find(node => call(node, 'h')?.[0] === 1 && call(node, 'bg')?.[0] === '#3a3a3d' && call(node, 'left')?.[0] === call(continuation, 'left')?.[0]);
       expect(branch).toBeDefined();
     }
     const shape = test.view.tree(test.nativeTerminals, 'local').map((entry: any) => [entry.group ? `group:${entry.group.parentKey}` : entry.t.key, entry.lines]);

@@ -5,6 +5,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { localSpaceCreateArgs, localSpaceRows, localSpaces } from '../../assets/spaces/local.js';
 import { assignSpaceIdentities, threadKeylines } from '../../assets/shared/look.js';
 import { loadSpacesAFiles, loadPublishedSpacesARecipe, replaySpacesARecipe, type SpacesAPatch, type SpacesAVersion } from './spaces-a-fixture.js';
+import * as sidebarApi from '../../assets/spaces/sidebar.js';
 import { modApi } from './strict-mod-api.mjs';
 import { italicizeClone } from '../look/sharp-icons.js';
 
@@ -92,18 +93,21 @@ const palette = { chrome: '#161618', foreground: '#ededed', muted: '#b8b8ba', di
   hover: '#262628', selected: '#29292a', raised: '#303031', accent: '#ededed', ansi1: '#ff5555',
   ansi2: '#50fa7b', blocked: '#ffcb6b', working: '#ededed', idle: '#88888b', done: '#88888b', unknown: '#88888b' };
 
-function renderFixture(version: SpacesAVersion, options: { width?: number; checking?: boolean; spaces?: any[]; hidden?: string[]; published?: boolean; pathFont?: string; italics?: boolean } = {}) {
+function renderFixture(version: SpacesAVersion, options: { width?: number; checking?: boolean; spaces?: any[]; hidden?: string[]; published?: boolean; pathFont?: string; italics?: boolean; zoom?: number } = {}) {
   const spaces = options.spaces ?? [
     { ...remoteA, folder: '/fixture/remote', status: null },
     { ...localB, folder: '/fixture/branch-b', status: null },
     { ...remoteB, folder: '/fixture/remote-two', status: null },
     { ...localA, folder: '/fixture/branch-a', status: null },
   ];
-  const blocks = ['brand', 'agents', 'sidebar-footer'].map((id, i) => ({ id, hidden: options.hidden?.includes(id) ?? false, size: i === 1 ? undefined : { px: i === 0 ? 46 : 41 } }));
+  const block = (id: string) => ({ id, hidden: options.hidden?.includes(id) ?? false });
+  const brand = { ...block('brand'), size: { px: 46 } };
+  const footer = { ...block('sidebar-footer'), size: { px: 41 } };
   const fit = { id: 'spaces', size: { px: 124 } };
-  const agents = Object.assign(blocks[1]!, { min: 90, size: { px: 157 } as { px: number } | { weight: number } });
+  const agents = { ...block('agents'), min: 90, size: { px: 157 } as { px: number } | { weight: number } };
+  const blocks = [brand, agents, footer];
   const sidebar = { id: 'sidebar', size: { px: options.width ?? 268 }, children: [
-    blocks[0]!, { id: 'sidebar-lists', children: [fit, agents] }, blocks[2]!,
+    brand, { id: 'sidebar-lists', children: [fit, agents] }, footer,
   ] };
   const stored = new Map<string, string>([['machines.folded', JSON.stringify([null, 'box-1.invalid'])]]);
   const shared = new Map<string, unknown>([['sidebar.width', 268]]);
@@ -135,10 +139,11 @@ function renderFixture(version: SpacesAVersion, options: { width?: number; check
     run, openOverlay: (value: unknown) => overlays.push(value), exec: async (...args: unknown[]) => { execCalls.push(args); return { code: 1, stdout: '', stderr: '' }; },
     hc: async (...args: unknown[]) => { hcCalls.push(args); return { code: 0, stdout: '{"machines":[]}', stderr: '' }; },
     theme: () => palette, shared: (key: string) => shared.get(key) ?? null, setShared: (key: string, value: unknown) => shared.set(key, value),
-    watchFolder: () => Promise.resolve([]), window: () => ({ active: false, platform: 'macos' }), layout: () => sidebar,
+    watchFolder: () => Promise.resolve([]), window: () => options.checking ? null : ({ active: false, platform: 'macos' }), layout: () => sidebar,
     localStorage: { getItem: (key: string) => { reads.push(key); return stored.get(key) ?? null; }, setItem: (key: string, value: string) => stored.set(key, value) },
     checking: () => options.checking ?? false, herdr: version === '0.1.13' && !options.checking ? {} : { checking: () => options.checking ?? false },
-    localSpaces, localSpaceRows, localSpaceCreateArgs, assignSpaceIdentities, threadKeylines,
+    settings: () => ({ zoom: options.zoom ?? 1 }),
+    ...sidebarApi, localSpaces, localSpaceRows, localSpaceCreateArgs, assignSpaceIdentities, threadKeylines,
     SpiderItalicTextView: {}, italicName: (_view: unknown, id: string, name: string, color: string) => { italicNames.push([id, name, color]); return element().child(name); },
   };
   const recipe = options.published ? loadPublishedSpacesARecipe(version) : null;
@@ -356,6 +361,8 @@ it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s keeps 30 pt rows and 22 pt 
     expect.soft(text(root).includes('New space')).toBe(width === 268);
     add!.events.on_click({}, fixture.cx);
     expect(fixture.commands.at(-1)).toEqual(['space.new', { machine: '' }]);
+    add!.events.on_key_down({ keystroke: { key: 'enter' } }, fixture.cx);
+    expect(fixture.commands.slice(-2)).toEqual(Array(2).fill(['space.new', { machine: '' }]));
   }
   expect(fixture.blocks.map(block => block.hidden)).toEqual([false, true, false]);
 });
@@ -385,6 +392,14 @@ it('fits actual rows once, caps overflow at the viewport, and clears only a stal
   fixture.spaces.splice(0);
   fixture.view.render();
   expect(sizes().at(-1)).toEqual({ id: 'spaces', px: 43 });
+});
+
+it('preserves the Agents minimum when Herdr zooms both cells and layout spans', () => {
+  vi.stubGlobal('window', { viewport_size: () => ({ height: 640, width: 1400 }) });
+  const spaces = Array.from({ length: 10 }, (_, index) => ({ ...localA, id: `extra-${index}`, index }));
+  const fixture = renderFixture('0.1.18', { published: true, zoom: 2, spaces });
+  fixture.view.render();
+  expect(fixture.commands).toContainEqual(['layout.resize', { id: 'spaces', px: 143 }]);
 });
 
 it('shares the 44 pt brand and Settings icon slots and keeps the footer rule in both widths', () => {

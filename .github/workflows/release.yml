@@ -22,6 +22,8 @@ permissions:
 env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
   ONNXRUNTIME_NODE_INSTALL: skip
+  # External npm installs do not apply the root repository's overrides.
+  ONNXRUNTIME_NODE_INSTALL_CUDA: skip
 
 jobs:
   verify:

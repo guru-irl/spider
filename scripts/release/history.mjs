@@ -46,7 +46,10 @@ export function readHistory(base, head, cwd) {
 }
 
 export function addsRoamingGuide(base, head, cwd) {
-  return Boolean(git(['log', '--diff-filter=A', '--format=%H', range(base, head), '--', 'docs/guide/roaming-upgrade.md'], cwd));
+  const guide = 'docs/guide/roaming-upgrade.md';
+  const guard = 'packages/roam/src/legacy-upgrade.ts';
+  return Boolean(git(['ls-tree', head, '--', guide], cwd) &&
+    git(['log', '--diff-filter=A', '--format=%H', range(base, head), '--', guide, guard], cwd));
 }
 
 export function describeCommit(commit) {

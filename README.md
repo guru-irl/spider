@@ -41,7 +41,9 @@ Spider bundles the superpowers workflow skills and 33 skills adapted from [pstac
 
 Install the latest stable package from [GitHub releases](https://github.com/guru-irl/spider/releases). You do not need an npm account.
 
-Quit Pi before installing or changing its native dependencies. Run this command in your terminal, then start Pi again:
+Quit Pi before installing or changing its native dependencies. On Linux x64, prefix the `pi install` and `pi update` commands below with `ONNXRUNTIME_NODE_INSTALL_CUDA=skip` to skip the CUDA download. Spider uses CPU inference.
+
+Run this command in your terminal, then start Pi again:
 
 ```bash
 pi install npm:@guru-irl/spider@https://github.com/guru-irl/spider/releases/latest/download/guru-irl-spider.tgz

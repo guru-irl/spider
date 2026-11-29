@@ -88,6 +88,11 @@ test('Git extracts real trailers, excludes the candidate tag, and finds the adde
   assert.equal(changes[1].breaking, true);
   assert.equal(addsRoamingGuide('v0.9.4', 'HEAD', cwd), true);
   assert.equal(addsRoamingGuide('v0.10.0', 'HEAD', cwd), false);
+  mkdirSync(join(cwd, 'packages/roam/src'), { recursive: true });
+  writeFileSync(join(cwd, 'packages/roam/src/legacy-upgrade.ts'), 'export {};\n');
+  git('add', 'packages/roam/src/legacy-upgrade.ts');
+  git('commit', '-m', 'feat(roam): add the upgrade guard');
+  assert.equal(addsRoamingGuide('v0.10.0', 'HEAD', cwd), true);
 });
 
 test('notes preserve highlight wording, group changes, and link to the merged PR when GitHub has one', async () => {

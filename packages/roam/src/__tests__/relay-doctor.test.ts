@@ -1,12 +1,13 @@
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import * as hc from "@spider/herdr/client/hc";
 import { HerdrError } from "@spider/herdr/client/parse";
 import { createRelayLinks } from "@spider/intercom/broker/relay-links";
+import * as observations from "@spider/intercom/broker/relay-observations";
 import { listV0RelayLinks } from "@spider/intercom/broker/roam-relay-client";
 import { decodeRelayPoll, decodeRelayPollReply, encodeRelayPoll, encodeRelayPollReply,
-  relayReady, type RelayPeer, type RelayPoll, type RelayResult, type RelaySubmit } from "@spider/intercom/relay-protocol";
+  relayReady, type RelayPeer, type RelayPoll, type RelayPollReply, type RelayResult, type RelaySubmit } from "@spider/intercom/relay-protocol";
 import { startTestBroker, stopTestBroker, testBrokerEnv, testTmpDir } from "@spider/intercom/test-support";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { buildIntercom } from "../../../../scripts/build-intercom.mjs";
@@ -99,6 +100,41 @@ it("reports a held call up after 10 seconds and down by the call deadline withou
     expect(expired[0].reason).toMatch(/relay-1\.invalid down; state age .*; last call age .*; last error poll-expired; messages carried 0/);
     expect(linkRows(m)[0].reason).toContain("relay-1.invalid up;");
   } finally { abort.abort(); await held; links.close(); }
+});
+
+it("keeps a relay up when the broker refreshes its observation during a doctor read", async () => {
+  const { m, links } = inbound();
+  const file = join(m.root, "roam", "relay", "in", `${relay.machineId}.json`);
+  let receive!: (value: RelayPollReply) => void, endWrite!: () => void;
+  const ready = new Promise<RelayPollReply>(resolve => { receive = resolve; });
+  const writeEnded = new Promise<void>(resolve => { endWrite = resolve; });
+  const finished = links.poll(poll("normal", 0), undefined, value => {
+    receive(value);
+    return writeEnded;
+  });
+  try {
+    expect((await ready).ready.ok).toBe(true);
+    renameSync(file, `${file}.active`);
+    vi.setSystemTime(START + 1);
+    endWrite();
+    await finished;
+
+    // Stage the broker's refresh, then publish it as doctor opens the observation.
+    renameSync(file, `${file}.refresh`);
+    renameSync(`${file}.active`, file);
+    vi.setSystemTime(START);
+    const read = observations.readRelayObservation;
+    vi.spyOn(observations, "readRelayObservation").mockImplementationOnce((...args) => {
+      vi.setSystemTime(START + 1);
+      renameSync(`${file}.refresh`, file);
+      return read(...args);
+    });
+    expect(linkRows(m)[0]).toMatchObject({ severity: "info", reason: expect.stringContaining("up; state age 1ms; last call age 1ms; last error none") });
+    // A real clock rollback or reaching the grace deadline still expires the row.
+    for (const now of [START, START + 10_001]) {
+      expect(linkRows(m, now)[0], `at ${now}`).toMatchObject({ severity: "warning", reason: expect.stringContaining("last error poll-expired") });
+    }
+  } finally { endWrite(); links.close(); await finished; }
 });
 
 it("reports a link down when the clock is behind its observation", async () => {

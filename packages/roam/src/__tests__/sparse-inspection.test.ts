@@ -21,7 +21,9 @@ it.each([{ version: "2.54.0.vfs.0.4", ignoreCase: false }, { version: "2.56.1", 
     const start = performance.now();
     try { return execFileSync(argv[0], argv.slice(1), { cwd, env: { ...env, ...options?.env }, input: options?.stdin, stdio: ["pipe", "pipe", "pipe"] }); }
     finally {
-      const command = argv[1] + (["sparse-checkout", "bundle", "worktree"].includes(argv[1]) ? ` ${argv[2]}` : "");
+      let index = 1;
+      while (argv[index] === "-c") index += 2;
+      const command = argv[index] + (["sparse-checkout", "bundle", "worktree"].includes(argv[index]) ? ` ${argv[index + 1]}` : "");
       timings.push([phase, command, Math.round((performance.now() - start) * 100) / 100]);
     }
   };

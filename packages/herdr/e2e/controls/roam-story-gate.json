@@ -1,0 +1,21 @@
+[
+  "packages/roam/**",
+  "packages/intercom/**",
+  "packages/host/src/roam/**",
+  "packages/db-core/src/roam/**",
+  "packages/herdr/src/client/**",
+  "scripts/roam-entries.json",
+  "scripts/build-roam.mjs",
+  "scripts/check-package-files.cjs",
+  "scripts/check-roam-bundle.mjs",
+  "scripts/herdr-e2e.mjs",
+  "packages/herdr/e2e/fixtures/roam-relays.ts",
+  "packages/herdr/e2e/scenarios/roam-relays.test.ts",
+  "packages/herdr/e2e/scenarios/runner-contract.test.ts",
+  "packages/herdr/e2e/controls/ci-contract.test.ts",
+  "packages/herdr/e2e/controls/ci-matrix.mjs",
+  "packages/herdr/e2e/controls/ci-stories.json",
+  "scripts/roam-story-gate.mjs",
+  "packages/herdr/e2e/controls/roam-story-gate.json",
+  ".github/workflows/herdr-stories.yml"
+]

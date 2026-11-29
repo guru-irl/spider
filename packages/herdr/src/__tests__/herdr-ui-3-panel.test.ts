@@ -77,10 +77,10 @@ describe('panel rendering', () => {
     expect(output.text).toEqual(['!', 'planner', 'Choose a fix']);
     expect(output.text.join(' ')).not.toMatch(/\u00b7|Approve push|exit 2|Focus|Output|Review/);
     expect(output.buttons).toBe(0);
-    // Cards are separated by space and their own border, not by rules.
+    // Cards are separated by space, not by rules.
     expect(output.lines).toEqual([false]);
-    // Inline code: text only, monospace, a subtle fill and a small radius; no border, no pill.
-    expect(output.code).toEqual([1, 4, 'JetBrains Mono', '#ffffff12', false]);
+    // Inline code: text only, monospace, subtle fill, no rounding or border.
+    expect(output.code).toEqual([1, null, 'JetBrains Mono', '#ffffff12', false]);
     expect(output.pill).toEqual([16, 10.5, '#ffffff0d', false]);
   });
   test('an intentional row focuses its owner and the Memories control opens its view', async () => {

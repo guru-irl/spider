@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { afterEach, expect, test, vi } from 'vitest';
-import { readFile, mkdir, writeFile, chmod } from 'node:fs/promises';
+import { readFile, mkdir, writeFile, chmod, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { mergeKeys, readJournal, validateFiles, prepareBackups, applyFiles, rollbackFiles, digest } from '../setup/backup.js';
 import { checkManagedKeyBindings } from '../setup/doctor.js';
@@ -111,10 +111,16 @@ test('production setup endpoint staging is local and idempotent', async () => {
   try {
     const before = await f.h.calls(), remoteBefore = await f.h.calls('remote');
     const writes = await f.parts.stagePaneEndpoint!(f.request);
-    expect(writes.some(path => path.startsWith(join(f.root, 'dist/herdr/pane-endpoint-')))).toBe(true);
+    expect(writes.some(path => path.startsWith(join(f.request.config.globalRoot, 'herdr/endpoints/pane-endpoint-')))).toBe(true);
     expect(await f.parts.stagePaneEndpoint!(f.request)).toEqual([]);
     expect(await f.h.calls()).toEqual(before); expect(await f.h.calls('remote')).toEqual(remoteBefore);
     expect((await (await f.ports.doctorParts(f.request)).inspect('pane-installation', f.request)).failures).toEqual([]);
+    await rm(join(f.root, 'dist'), { recursive: true });
+    await mkdir(join(f.root, 'dist'));
+    expect(await (await f.ports.doctorParts(f.request)).inspect('pane-installation', f.request)).toEqual({
+      failures: [], warnings: [],
+      information: [{ code: 'not-pane-source', item: 'pane-installation', message: 'remote.invalid: not a pane source' }],
+    });
   } finally { for (const close of cleanup.splice(0).reverse()) await close(); }
 });
 

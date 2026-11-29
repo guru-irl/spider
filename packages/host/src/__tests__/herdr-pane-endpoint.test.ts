@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { expect, test, vi } from 'vitest';
-import { mkdir, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import { createReplica } from '@spider/db-core/testutil';
 import { openDbReadOnly } from '@spider/db-core';
 import { mapWorkspace } from '@spider/db-core/roam/repo-map';
@@ -14,6 +16,7 @@ import { processStartTime } from '../../../subagents/src/process-identity.js';
 import type { CoreIdentity, Owner, SessionFeed } from '../../../herdr/src/contracts.js';
 import type { PaneTerminalFacts } from '../../../herdr/src/panes/types.js';
 import { createSourcePaneFolderPorts, handleRemotePaneRequest, readPaneSourceInventory, resolvePaneSourceOwner, type PaneEndpointPorts, type PaneSourceInventoryPorts } from '../herdr/pane-endpoint.js';
+import { PANE_ENDPOINT_BOOTSTRAP, stagePaneEndpointInstallation } from '../herdr/pane-installation.js';
 
 const identity = { coreId: 'core-1', socket: '/home/example/core.sock', sessionNamespace: 'fixture' } as CoreIdentity;
 const owner = { sessionId: 'session-1', generation: 'gen-1', terminal: { ...identity, terminalId: 't7', address: 't7' }, cwd: '/home/example/start', sessionFile: '/home/example/session.jsonl', name: 'Old name' } as Owner;
@@ -99,6 +102,37 @@ test('endpoint handshake rejects incompatible build', async () => {
   expect(p.listRows).not.toHaveBeenCalled();
   expect(await handleRemotePaneRequest({ version: 1, op: 'handshake', protocol: 1, buildDigest: digest }, p)).toEqual({ version: 1, op: 'handshake', protocol: 1, buildDigest: digest });
 });
+test('the relocated endpoint resolves package assets and native dependencies from the admitted package', async () => {
+  const scratch = resolve('.spider/scratch/pane-endpoint-tests');
+  await mkdir(scratch, { recursive: true });
+  const root = await mkdtemp(join(scratch, 'endpoint-'));
+  try {
+    const packageRoot = join(root, 'package'), globalRoot = join(root, 'global');
+    const dependency = join(packageRoot, 'node_modules/better-sqlite3');
+    await mkdir(dependency, { recursive: true });
+    await writeFile(join(dependency, 'index.js'), 'module.exports = "package dependency";');
+    await writeFile(join(packageRoot, 'asset'), 'package asset');
+    await mkdir(join(packageRoot, 'dist/herdr'), { recursive: true });
+    const code = `
+      import { createRequire } from 'node:module';
+      import { readFileSync } from 'node:fs';
+      import { join } from 'node:path';
+      const require = createRequire(import.meta.url);
+      export const createProductionPaneEndpointPorts = (digest, env, root) => ({ protocol: 1, buildDigest: digest, root });
+      export const runPaneEndpointCli = async (args, create) => {
+        const { protocol, buildDigest, root } = await create();
+        if (JSON.parse(args[1]).op === 'handshake') return JSON.stringify({ version: 1, op: 'handshake', protocol, buildDigest });
+        return JSON.stringify({ asset: readFileSync(join(root, 'asset'), 'utf8'), dependency: require('better-sqlite3') });
+      };`;
+    await writeFile(join(packageRoot, 'dist/herdr/pane-endpoint.mjs'), code);
+    await stagePaneEndpointInstallation(globalRoot, packageRoot);
+    const buildDigest = createHash('sha256').update(code).digest('hex');
+    const result = spawnSync(process.execPath, ['-e', PANE_ENDPOINT_BOOTSTRAP, buildDigest, '1', JSON.stringify({ version: 1, op: 'list', cursor: null })], { env: { ...process.env, SPIDER_GLOBAL_ROOT: globalRoot }, encoding: 'utf8', timeout: 5000 });
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({ asset: 'package asset', dependency: 'package dependency' });
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
 test('source owner checks reuse one inventory but recheck the live feed and process', async () => {
   const p = source(); p.readTerminal = vi.fn(p.readTerminal); p.listPresence = vi.fn(p.listPresence);
   let current = feed;

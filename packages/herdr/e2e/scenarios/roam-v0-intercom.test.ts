@@ -127,14 +127,16 @@ async function direct(suite: Suite, logs: Set<string>): Promise<void> {
   const refusedBodies: string[] = [];
   const deliveries: { id: string; recipient: number; body: string }[] = [];
   try {
-    for (const [index, machine] of machines.entries()) {
-      const broker = `R22-direct-broker-${index}`;
-      logs.add(join(suite.root, `${broker}.log`));
-      await startFixtureBroker(suite, machine.env, machine.agent, broker, brokers);
-    }
     const names = ['coordinator', boxName, boxName, 'scoped-helper'];
     const endpoints: RelayEndpoint[] = [];
     for (const [index, machine] of sessionMachines.entries()) {
+      // An empty broker exits on its idle timer. Start it just before the
+      // first Pi on that machine rather than before the other Pi startups.
+      if (sessionMachines.indexOf(machine) === index) {
+        const broker = `R22-direct-broker-${index}`;
+        logs.add(join(suite.root, `${broker}.log`));
+        await startFixtureBroker(suite, machine.env, machine.agent, broker, brokers);
+      }
       const label = `R22-direct-pi-${index}`;
       logs.add(join(suite.root, 'logs', `${label}.err`));
       const env = index === 3 ? { ...machine.env, PI_INTERCOM_SCOPE_ID: scope } : machine.env;

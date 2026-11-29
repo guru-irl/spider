@@ -40,6 +40,7 @@ const notification = v => {
     && shape(v.action, { kind: one(['open-usage']), scope: one(['shared']) });
   if (v.kind === 'intentional') return v.scope === 'session' && str(v.sessionId) && str(v.ownerAddress)
     && one(['low', 'attention', 'urgent'])(v.urgency) && v.job === undefined
+    && (v.source === undefined || (v.runId === null && one(['decision', 'status'])(v.source)))
     && (v.runId === null
       ? shape(v.action, { kind: one(['focus-owner']), sessionId: str, address: str }) && v.action.sessionId === v.sessionId && v.action.address === v.ownerAddress
       : str(v.runId) && shape(v.action, { kind: one(['open-run']), sessionId: str, runId: str }) && v.action.sessionId === v.sessionId && v.action.runId === v.runId);

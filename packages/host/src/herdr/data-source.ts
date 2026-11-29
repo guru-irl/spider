@@ -12,10 +12,12 @@ import { computePace } from '../usage/billing-pace.js';
 import { PANEL_USAGE_INTERVAL_MS, type PanelUsage } from '../usage/protocol.js';
 import { formatCompact, formatExact, formatMonthTitle, formatLocalTime } from '../usage/web/format.js';
 import type { IntentionalNotification, PaceLabels, SessionMonthCost } from '../../../herdr/src/contracts.js';
+import { decisionNoticeTitle } from '../decisions/notifications';
 import { readNotifications, type StoredNotification } from '../notifications/store.js';
 export interface HostDataSourceOptions {
   /** Each opener transfers a fresh handle; the adapter closes it after its read. */
   resolveRunDb(owner: Owner): { db: Db; dbPath: string };
+  openDecisionCount?(owner: Owner): number | undefined;
   openApprovalDbs(owner: Owner): { global: Db; repo: { db: Db; repoKey: string } | null };
   runEvents: { on(listener: (event: RunEvent) => void): () => void };
   scheduler: Pick<SessionScheduler, 'listTriggers' | 'subscribe'>;
@@ -134,9 +136,15 @@ export function createHerdrDataSource(options: HostDataSourceOptions): HostSessi
       let live: Awaited<ReturnType<NonNullable<HostDataSourceOptions['readOwnerFacts']>>> | undefined;
       try { live = await options.readOwnerFacts?.(owner); } catch { errors.push({ source: 'placement', message: 'Observed owner placement is unavailable.' }); }
       if (disposed) throw new Error('data-source-disposed');
-      const notifications: IntentionalNotification[] = facts.notifications.map(note => {
-        const common = { id: note.id, createdAt: note.createdAt, title: owner.name ?? 'Spider', body: note.message, kind: 'intentional' as const,
-          scope: 'session' as const, sessionId: owner.sessionId, ownerAddress: owner.terminal.address, urgency: note.urgency };
+      const notifications = facts.notifications.flatMap<IntentionalNotification>(note => {
+        let title = note.title ?? owner.name ?? 'Spider';
+        if (note.source === 'decision') {
+          const count = options.openDecisionCount?.(owner);
+          if (count === 0) return [];
+          if (count !== undefined) title = decisionNoticeTitle(owner.name || owner.sessionId, count);
+        }
+        const common = { id: note.id, createdAt: note.createdAt, title, body: note.message, kind: 'intentional' as const,
+          ...(note.source ? { source: note.source } : {}), scope: 'session' as const, sessionId: owner.sessionId, ownerAddress: owner.terminal.address, urgency: note.urgency };
         return note.runId === null ? { ...common, runId: null, action: { kind: 'focus-owner', sessionId: owner.sessionId, address: owner.terminal.address } }
           : { ...common, runId: note.runId, action: { kind: 'open-run', sessionId: owner.sessionId, runId: note.runId } };
       });

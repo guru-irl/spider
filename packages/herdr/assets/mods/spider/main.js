@@ -8,7 +8,7 @@ import { FEED_REFRESH_MS, createFeedReader, panelIpcArgv, parseSessionIpcReply, 
 import { panelSessionState, projectSpacePanel, projectNotifications, pruneDismissed, readDismissed, notificationBadge, panelIsShown, projectMemoryReview, projectSessionView, selectedSpace, notificationText, panelConfigProblem, soundPreference, describePanelProblems, describeFeedError, doctorCommand } from './data.js';
 import { projectNavigation } from './shared/navigation.js';
 import { describeOpenFailure } from './shared/open-failure.js';
-import { observeNotificationSounds, soundNotifications } from './sound.js';
+import { createDecisionToasts, observeNotificationSounds, soundNotifications } from './sound.js';
 
 // Neutral chrome: colour only marks failure (danger) and needs-you (amber).
 const HAIRLINE = '#2f2f32', FAINT = '#232325', RAIL = '#3a3a3d', TRACK = '#242426', HATCH = '#55555a', TODAY = '#8a8a8e', INK = '#e6e6e8', DANGER = '#ff6b6b', AMBER = '#f2c063';
@@ -215,6 +215,10 @@ export default class SpiderPanel extends View {
       const ownerPids = Object.fromEntries(herdr.terminals().filter(terminal => terminal.state === 'live' && Number.isSafeInteger(terminal.pid) && terminal.pid > 0).map(terminal => [terminal.address, terminal.pid]));
       const snapshot = await this.reader.read({ ownerTerminals, ownerPids });
       if (this.closed) return false;
+      if (typeof herdr.notify === 'function') {
+        this.decisionToasts ??= createDecisionToasts({ shared, setShared, notify: herdr.notify, report: message => this.unavailable('Notifications', message, cx) });
+        this.decisionToasts.observe(snapshot);
+      }
       this.feeds = snapshot.feeds; this.liveOwners = snapshot.liveOwners ?? new Set(); this.soundSnapshotReady = !snapshot.errors.some(error => error.source === 'sessions');
       this.errors = [...snapshot.errors.map(error => ({...error,scope:error.source === 'sessions' ? 'sessions' : 'feed',updatedAt:Date.now()})), ...this.runtimeErrors()];
       this.syncDismissed(); this.syncSoundProblem(cx);

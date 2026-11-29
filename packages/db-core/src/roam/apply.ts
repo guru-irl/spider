@@ -7,7 +7,7 @@ import type { Db } from "../db";
 import { assertRecordChange, isRoamUuid, normalizeHomeProjection } from "./codec";
 import { DESCRIPTORS } from "./descriptors";
 import { compareHlc, observeHlc } from "./hlc";
-import { readLocal, writeLocal } from "./local-state";
+import { localEntries, readLocal, writeLocal } from "./local-state";
 import { hubMayPublishHome, peerMayRecordOriginConflict, peerMayWrite, peerRowSkip, stagePeerMemoryBody } from "./row-authority";
 import type { ApplyReceipt, Change, Descriptor, Entity, Hlc, JsonObject, MachineId, RecordChange, ReplicaEffects, ReplicaWriter, ReplicationHome, StoreKey, ValidatedBatch } from "./types";
 
@@ -21,6 +21,24 @@ export const FENCE_STREAM = "mapping-fence";
 export const FENCE_TARGET = "mapping-fence-target";
 export const PEER_ORIGIN_CONFLICT = "peer-origin-conflict";
 export interface MappingFenceTarget { file: string; device: string; inode: string; clearOnCancel: boolean }
+
+const PEER_ROW_SKIPS = "peer-row-skips";
+export interface RowSkipCounts { relayed: number; home: number; unauthorized: number }
+
+export function addRowSkips(a: RowSkipCounts, b: RowSkipCounts): RowSkipCounts {
+  const add = (x: number, y: number) => Math.min(x + y, Number.MAX_SAFE_INTEGER);
+  return { relayed: add(a.relayed, b.relayed), home: add(a.home, b.home), unauthorized: add(a.unauthorized, b.unauthorized) };
+}
+
+export function readPeerRowSkips(db: Db): ReadonlyMap<MachineId, RowSkipCounts> {
+  const result = new Map<MachineId, RowSkipCounts>();
+  const valid = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+  for (const { key, value } of localEntries<Partial<RowSkipCounts> | null>(db, PEER_ROW_SKIPS)) {
+    if (!isRoamUuid(key) || !value || !valid(value.relayed) || !valid(value.home) || !valid(value.unauthorized)) continue;
+    result.set(key, { relayed: value.relayed, home: value.home, unauthorized: value.unauthorized });
+  }
+  return result;
+}
 
 export class CursorMismatchError extends Error {
   constructor() { super("Roaming cursor does not match the batch sequence"); this.name = "CursorMismatchError"; }
@@ -280,7 +298,7 @@ function apply(db: Db, batch: ValidatedBatch, options: ApplyOptions, unassignedT
     if (meta.roamable !== 1 || meta.problem !== null || meta.importing !== 0) throw new Error("Roaming destination store is not ready for this batch");
     const receivingOnHub = !unassignedTarget && meta.machine_id === options.hubMachine;
     const peer = receivingOnHub && header.senderMachine !== options.hubMachine ? header.senderMachine : null;
-    const skipped = { relayed: 0, home: 0, unauthorized: 0 };
+    const skipped: RowSkipCounts = { relayed: 0, home: 0, unauthorized: 0 };
     const applicable = changes.filter(change => {
       const skip = peer !== null ? peerRowSkip(peer, change.clock.machine, change.entity)
         : receivingOnHub && change.entity === "session_homes" ? "home" : null;
@@ -356,6 +374,14 @@ function apply(db: Db, batch: ValidatedBatch, options: ApplyOptions, unassignedT
       .run(header.senderMachine, header.senderStream, header.through);
     db.prepare("INSERT INTO roam_receipts(peer_machine, batch_id, peer_stream, after_seq, through_seq, sha256, applied_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
       .run(header.senderMachine, header.batchId, header.senderStream, header.after, header.through, batch.sha256, options.now);
+    if (peer !== null && (skipped.relayed || skipped.home || skipped.unauthorized)) {
+      try {
+        db.raw.transaction(() => {
+          const previous = readPeerRowSkips(db).get(peer);
+          writeLocal(db, PEER_ROW_SKIPS, peer, previous ? addRowSkips(previous, skipped) : skipped);
+        })();
+      } catch { /* The diagnostic savepoint must not block synchronization. */ }
+    }
     const table = header.storeKey === "global" ? "global_memory" : header.storeKey.startsWith("repo:") ? "memory" : null;
     const memoryChars = changedMemory && table
       ? (db.prepare(`SELECT coalesce(sum(length(content)), 0) AS total FROM ${table} WHERE status = 'active'`).get() as { total: number }).total : null;

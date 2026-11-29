@@ -145,7 +145,8 @@ for (const fixture of fixtures) {
           };
           const rendered = fixture.render(width, expanded, style);
           for (const line of rendered) check("width", visibleWidth(line) <= width, stripTerminalSequences(line));
-          const plain = rendered.map(line => stripTerminalSequences(line).trimEnd());
+          const visible = rendered.map(line => stripTerminalSequences(line).trimEnd());
+          const plain = fixture.notification ? visible.map((line, i) => i > 0 && i < visible.length - 1 ? line.replace(/^▐/u, "").trimEnd() : line) : visible;
           const titleIndex = fixture.notification ? 1 : plain.findIndex(Boolean);
           // Raw tool fixtures use their own lead cell; notifications get it from the box.
           const title = plain[titleIndex]?.slice(1) ?? "";
@@ -164,7 +165,7 @@ for (const fixture of fixtures) {
             }
           }
           if (fixture.notification) {
-            check("half edges", plain[0] === "▄".repeat(width) && plain.at(-1) === "▀".repeat(width));
+            check("half edges", plain[0] === `▗${"▄".repeat(width - 1)}` && plain.at(-1) === `▝${"▀".repeat(width - 1)}`);
             check("title follows top edge", Boolean(title));
           }
           else check("title starts at top", titleIndex === 0, `${titleIndex} blank rows`);

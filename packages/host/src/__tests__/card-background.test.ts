@@ -41,7 +41,7 @@ function cells(line: string): Array<{ text: string; bg: string | undefined }> {
 function checkCard(rows: string[], width: number, background = BG) {
   for (const row of rows) {
     expect(visibleWidth(row)).toBe(width);
-    const halfEdge = /^[▄▀]+$/u.test(stripTerminalSequences(row));
+    const halfEdge = /^(?:[▄▀]+|▗▄+|▝▀+)$/u.test(stripTerminalSequences(row));
     expect(cells(row).map((cell) => cell.bg)).toEqual(Array(width).fill(halfEdge ? undefined : background));
   }
 }
@@ -110,8 +110,8 @@ describe("card background through the right edge", () => {
       checkCard(rows, 30, backgrounds[token]);
     }
     const failed = renderCommandOutput({ details: { args: { action: "unknown" }, result: { isError: true, details: { error: "failure\x1b[0m " + "details ".repeat(20) } } } }, {}, distinct).render(30);
-    expect(failed[0]).toBe(`\x1b[38;5;162m${"▄".repeat(30)}\x1b[39m`);
-    expect(failed.at(-1)).toBe(`\x1b[38;5;162m${"▀".repeat(30)}\x1b[39m`);
+    expect(failed[0]).toBe(`${distinct.fg("dim", "▗")}\x1b[38;5;162m${"▄".repeat(29)}\x1b[39m`);
+    expect(failed.at(-1)).toBe(`${distinct.fg("dim", "▝")}\x1b[38;5;162m${"▀".repeat(29)}\x1b[39m`);
     checkCard(failed, 30, backgrounds.toolErrorBg);
     for (const [severity, marker, token] of [
       ["blocked", "× blocked", "toolErrorBg"],
@@ -122,7 +122,7 @@ describe("card background through the right edge", () => {
       const message = { details: { runId: "beb58fc6-193f-4247-bb38-c59612f6985d", severity, name: "tia-3", agent: "worker", summary: "short" } };
       const rows = renderEscalationMessage(message, {}, distinct).render(80);
       checkCard(rows, 80, backgrounds[token]);
-      const plain = rows.map(row => stripTerminalSequences(row).trimEnd());
+      const plain = rows.map(row => stripTerminalSequences(row).replace(/^▐/u, "").trimEnd());
       expect(plain[1]).toBe(" ◆ escalation · tia-3 · worker");
       expect(plain[2]).toBe(` ${marker} · short`);
       expect(plain.join("\n")).not.toContain("beb58fc6");
@@ -155,8 +155,8 @@ describe("card background through the right edge", () => {
     for (const component of renderers) {
       const rows = component.render(60);
       checkCard(rows, 60);
-      const firstText = rows.slice(1, -1).map(stripTerminalSequences).find(line => line.trim())!;
-      expect(firstText.match(/^ */)?.[0].length).toBe(outputPad);
+      const firstText = rows.slice(1, -1).map(row => stripTerminalSequences(row).replace(/^▐/u, "")).find(line => line.trim())!;
+      expect(firstText.match(/^ */)?.[0].length).toBe(Math.max(1, outputPad));
     }
   });
 
@@ -165,7 +165,7 @@ describe("card background through the right edge", () => {
     for (const expanded of [false, true]) {
       const rows = renderEscalationMessage({ details: { runId: "identifier-" + "x".repeat(100), severity: "warning", name: "worker-" + "n".repeat(100), summary } }, { expanded }, theme).render(width);
       checkCard(rows, width);
-      const text = rows.map((row) => stripTerminalSequences(row).trim());
+      const text = rows.map((row) => stripTerminalSequences(row).replace(/^▐/u, "").trim());
       expect(text[2]).toMatch(/^▲ warning · /u);
       const body = text.slice(2, -1).join(" ").replace(/^▲ warning · /u, "");
       expect(body.replace(/\s+/gu, " ").trim()).toBe(summary.replace(/\s+/gu, " "));
@@ -177,7 +177,7 @@ describe("card background through the right edge", () => {
     const summary = "界🙂".repeat(80);
     const rows = renderEscalationMessage({ details: { runId: "id", severity: "question", name: "worker", summary } }, {}, theme).render(width);
     checkCard(rows, width);
-    const visible = rows.map((row) => row.replace(/\x1b\[[0-9;]*m/g, "").trim());
+    const visible = rows.map((row) => row.replace(/\x1b\[[0-9;]*m/g, "").replace(/^▐/u, "").trim());
     const body = visible.slice(2, -1).join("").replace(/^\? question · /u, "");
     expect(body).toBe(summary);
   });

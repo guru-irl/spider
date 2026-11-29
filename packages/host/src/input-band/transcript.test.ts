@@ -19,7 +19,14 @@ const BG = "\x1b[48;2;16;16;18m";
 const INK = "\x1b[38;2;16;16;18m";
 const START = "\x1b]133;A\x07";
 const END = "\x1b]133;B\x07\x1b]133;C\x07";
-const plain = (rows: string[]) => rows.map(stripTerminalSequences).map(row => row.trimEnd());
+// These tests compare the old padding geometry; card-bars.test.ts checks the actual glyphs and colours.
+const plain = (rows: string[]) => rows.map(row => {
+  const text = stripTerminalSequences(row);
+  if (row.includes(theme.fg("dim", "▗")) && text.startsWith("▗")) return `▄${text.slice(1)}`.trimEnd();
+  if (row.includes(theme.fg("dim", "▝")) && text.startsWith("▝")) return `▀${text.slice(1)}`.trimEnd();
+  if (row.includes(theme.fg("dim", "▐")) && text.startsWith("▐")) return text.slice(1).trimEnd();
+  return text.trimEnd();
+});
 const editTool = () => {
   type RegisteredTool = Parameters<ExtensionAPI["registerTool"]>[0];
   const overrides = new Map<string, RegisteredTool>();
@@ -75,8 +82,10 @@ function activate(config: Record<string, unknown> = {}, currentTheme: () => Them
   return () => handlers.get("session_shutdown")?.({ reason: "reload" }, ctx);
 }
 function verifyEdges(rows: string[], width: number, start = "", end = "") {
-  expect(rows[0]).toBe(`${start}${INK}${"▄".repeat(width)}\x1b[39m`);
-  expect(rows.at(-1)).toBe(`${end}${INK}${"▀".repeat(width)}\x1b[39m`);
+  const color = rows[0].includes(theme.fg("accent", "▗")) ? "accent" : "dim";
+  const barred = rows[0].includes(theme.fg(color, "▗"));
+  expect(rows[0]).toBe(barred ? `${start}${theme.fg(color, "▗")}${INK}${"▄".repeat(width - 1)}\x1b[39m` : `${start}${INK}${"▄".repeat(width)}\x1b[39m`);
+  expect(rows.at(-1)).toBe(barred ? `${end}${theme.fg(color, "▝")}${INK}${"▀".repeat(width - 1)}\x1b[39m` : `${end}${INK}${"▀".repeat(width)}\x1b[39m`);
   expect(rows.every(row => visibleWidth(row) <= width)).toBe(true);
 }
 
@@ -99,19 +108,19 @@ it("reuses sent-message rows until Pi's Markdown changes", () => {
   const first = message.render(32);
   expect(message.render(32)).toBe(first);
   const resized = message.render(24);
-  expect(plain(resized)[0]).toBe(`▖${"▄".repeat(23)}`);
-  expect(plain(resized).at(-1)).toBe(`▘${"▀".repeat(23)}`);
+  expect(plain(resized)[0]).toBe(`▗${"▄".repeat(23)}`);
+  expect(plain(resized).at(-1)).toBe(`▝${"▀".repeat(23)}`);
   expect(message.render(24)).toBe(resized);
   (message.children[0] as Markdown).setText("New");
-  expect(plain(message.render(24))).toContain("▌❯ New");
+  expect(plain(message.render(24))).toContain("▐ ❯ New");
 });
 
 it.each([
-  ["one line", "Please check the test results.", 3, ["▌❯ Please check the test results."]],
+  ["one line", "Please check the test results.", 3, ["▐ ❯ Please check the test results."]],
   ["wrapped", "Please include the test names, their failure messages, and the relevant details so I can see what needs attention without opening each log individually.", 5, [
-    "▌❯ Please include the test names, their failure messages,",
-    "▌  and the relevant details so I can see what needs",
-    "▌  attention without opening each log individually.",
+    "▐ ❯ Please include the test names, their failure messages,",
+    "▐   and the relevant details so I can see what needs",
+    "▐   attention without opening each log individually.",
   ]],
 ] as const)("draws the accent bar on a %s sent message", (_name, text, count, body) => {
   stop = activate({ "ui.icons": "nerd" });
@@ -120,11 +129,11 @@ it.each([
   expect(rows).toHaveLength(count);
   expect(rows.every(row => visibleWidth(row) === width)).toBe(true);
   expect(plain(rows).slice(1, -1)).toEqual(body);
-  expect(rows[0].startsWith(`${START}\x1b[38;2;130;170;255m▖\x1b[39m`)).toBe(true);
+  expect(rows[0].startsWith(`${START}\x1b[38;2;130;170;255m▗\x1b[39m`)).toBe(true);
   for (const row of rows.slice(1, -1)) {
-    expect(row.startsWith("\x1b[38;2;130;170;255m▌\x1b[39m")).toBe(true);
+    expect(row.startsWith("\x1b[38;2;130;170;255m▐\x1b[39m")).toBe(true);
   }
-  expect(rows.at(-1)?.startsWith(`${END}\x1b[38;2;130;170;255m▘\x1b[39m`)).toBe(true);
+  expect(rows.at(-1)?.startsWith(`${END}\x1b[38;2;130;170;255m▝\x1b[39m`)).toBe(true);
 });
 
 it("repaints cached sent rows when the accent changes", () => {
@@ -134,23 +143,23 @@ it("repaints cached sent rows when the accent changes", () => {
   let current = theme;
   stop = activate({}, () => current);
   const message = new UserMessageComponent("Read the guide");
-  expect(message.render(32)[0]).toContain("\x1b[38;2;130;170;255m▖\x1b[39m");
+  expect(message.render(32)[0]).toContain("\x1b[38;2;130;170;255m▗\x1b[39m");
   current = alternative;
   const after = message.render(32);
-  expect(after[0]).toContain("\x1b[38;2;208;112;48m▖\x1b[39m");
-  expect(after[1]).toContain("\x1b[38;2;208;112;48m▌\x1b[39m");
+  expect(after[0]).toContain("\x1b[38;2;208;112;48m▗\x1b[39m");
+  expect(after[1]).toContain("\x1b[38;2;208;112;48m▐\x1b[39m");
   expect(after[1]).toContain("\x1b[38;2;208;112;48m❯\x1b[39m");
-  expect(after[2]).toContain("\x1b[38;2;208;112;48m▘\x1b[39m");
+  expect(after[2]).toContain("\x1b[38;2;208;112;48m▝\x1b[39m");
 });
 
 it("uses the strip color in a sent message and keeps its OSC zones", () => {
   stop = activate({ "ui.icons": "nerd" });
   const width = 32;
   const rows = new UserMessageComponent("Read the guide").render(width);
-  expect(rows[0]).toBe(`${START}\x1b[38;2;130;170;255m▖\x1b[39m${INK}${"▄".repeat(width - 1)}\x1b[39m`);
-  expect(rows.at(-1)).toBe(`${END}\x1b[38;2;130;170;255m▘\x1b[39m${INK}${"▀".repeat(width - 1)}\x1b[39m`);
-  expect(plain(rows)[1]).toBe("▌❯ Read the guide");
-  expect(rows[1]).toContain(`${BG}\x1b[38;2;130;170;255m❯\x1b[39m `);
+  expect(rows[0]).toBe(`${START}\x1b[38;2;130;170;255m▗\x1b[39m${INK}${"▄".repeat(width - 1)}\x1b[39m`);
+  expect(rows.at(-1)).toBe(`${END}\x1b[38;2;130;170;255m▝\x1b[39m${INK}${"▀".repeat(width - 1)}\x1b[39m`);
+  expect(plain(rows)[1]).toBe("▐ ❯ Read the guide");
+  expect(rows[1]).toContain(`${BG} \x1b[38;2;130;170;255m❯\x1b[39m `);
   expect(visibleWidth(rows[1])).toBe(width);
 });
 
@@ -158,10 +167,10 @@ it.each(["A longer line that wraps into several rows", "# Heading\n\nBody", "3. 
   const message = new UserMessageComponent(source);
   const stock = plain(message.render(24)).slice(1, -1);
   stop = activate({ "ui.icons": "nerd" });
-  const rows = plain(message.render(26)).slice(1, -1);
-  expect(rows[0]).toMatch(/^▌❯ /u);
-  expect(rows.slice(1).every(row => row === "▌" || row.startsWith("▌  "))).toBe(true);
-  expect(rows.map((row, i) => (i === 0 ? row.replace("▌❯", "  ") : ` ${row.slice(1)}`).slice(2))).toEqual(stock);
+  const rows = plain(message.render(27)).slice(1, -1);
+  expect(rows[0]).toMatch(/^▐ ❯ /u);
+  expect(rows.slice(1).every(row => row === "▐" || row.startsWith("▐   "))).toBe(true);
+  expect(rows.map(row => row.length > 3 ? row.slice(3) : "")).toEqual(stock);
 });
 
 it("keeps narrow messages within their supplied width and leaves unknown shapes alone", () => {
@@ -198,7 +207,7 @@ it("changes the registered edit override and default custom message padding into
     expect(spacer.trim()).toBe("");
     verifyEdges(rows, 64);
     expect(plain(rows)[1]).toMatch(new RegExp(`^ ${title.replace("[", "\\[").replace("]", "\\]")}`));
-    expect(rows[1].startsWith(`${BG} `)).toBe(true);
+    expect(rows[1].startsWith(`${BG}${theme.fg("dim", "▐")}${BG} `)).toBe(true);
     expect(plain(rows).at(-2)).not.toBe("");
   }
 });
@@ -213,9 +222,9 @@ it.each([
   const width = 64;
   const rows = box.render(width);
   verifyEdges(rows, width);
-  expect(plain(rows)[1]).toMatch(new RegExp(`^ \\[${label}\\]`));
+  expect(plain(rows)[1].replace(/^▐/u, "")).toMatch(new RegExp(`^ \\[${label}\\]`));
   expect(plain(rows).join("\n")).not.toContain(detail);
-  const clicked = box.handleMouse({ type: "click", button: "left", x: 1, y: 1, width, height: rows.length, screenX: 1, screenY: 1, shift: false, alt: false, ctrl: false });
+  const clicked = box.handleMouse({ type: "click", button: "left", x: 2, y: 1, width, height: rows.length, screenX: 2, screenY: 1, shift: false, alt: false, ctrl: false });
   expect(clicked).toMatchObject({ handled: true });
   expect(plain(box.render(width)).join("\n")).toContain(detail);
   stop();
@@ -252,9 +261,9 @@ it("removes only outer blank content rows and keeps Pi's mouse dispatch", () => 
   const rows = tool.render(width);
   expect(plain(rows).slice(2, -1)).toEqual([" Title", "", " Detail", " Result"]);
   const click = (x: number) => tool.handleMouse({ type: "click", button: "left", x, y: 5, width, height: rows.length, screenX: x, screenY: 5, shift: false, alt: false, ctrl: false });
-  expect(click(1)).toMatchObject({ handled: true });
-  expect(resultClicks).toBe(1);
   expect(click(2)).toMatchObject({ handled: true });
+  expect(resultClicks).toBe(1);
+  expect(click(3)).toMatchObject({ handled: true });
   expect(plain(tool.render(width))).toContain(" Expanded");
 });
 

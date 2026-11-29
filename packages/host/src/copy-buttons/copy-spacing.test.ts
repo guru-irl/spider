@@ -90,12 +90,12 @@ describe("fullscreen reply seams", () => {
       const before = plain(app.chat);
       const reply = before.findIndex(line => line.includes("Reply"));
       expect(before[reply + 1]).toBe(" ".repeat(60));
-      expect(before[reply + 2]).toBe("▄".repeat(60));
+      expect(before[reply + 2]).toBe(`▗${"▄".repeat(59)}`);
       app.move("Reply"); app.screen();
       const after = plain(app.chat);
       expect(after).toHaveLength(before.length);
       expect(after[reply + 1]).toMatch(/^╰.*╯$/u);
-      expect(after[reply + 2]).toBe("▄".repeat(60));
+      expect(after[reply + 2]).toBe(`▗${"▄".repeat(59)}`);
       expect(after.join("\n")).not.toContain("Expanded line");
       app.click("command");
       expect(app.screen().join("\n")).toContain("Expanded line");
@@ -128,13 +128,14 @@ describe("fullscreen reply seams", () => {
       app.screen();
       const before = plain(app.chat);
       const reply = before.findIndex(line => line.includes("Reply"));
+      const edge = kind === "spider.organism" ? `▗${"▄".repeat(59)}` : "▄".repeat(60);
       expect(before[reply + 1]).toBe(" ".repeat(60));
-      expect(before[reply + 2]).toBe("▄".repeat(60));
+      expect(before[reply + 2]).toBe(edge);
       app.move("Reply"); app.screen();
       const after = plain(app.chat);
       expect(after).toHaveLength(before.length);
       expect(after[reply + 1]).toMatch(/^╰.*╯$/u);
-      expect(after[reply + 2]).toBe("▄".repeat(60));
+      expect(after[reply + 2]).toBe(edge);
     } finally { stop(); app.shutdown(); }
   });
 

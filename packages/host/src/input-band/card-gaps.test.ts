@@ -90,11 +90,23 @@ const cards: Kind[] = ["organism", "intercom", "compaction", "done", "command", 
 const boxed: Kind[] = [...cards, "tool", "user"];
 const pairs = boxed.flatMap(first => boxed.filter(second => cards.includes(first) || cards.includes(second)).map(second => [first, second] as const));
 it.each(pairs)("joins %s to %s with one visible row between cards", (first, second) => {
-  const f = frame(); f.add(first); f.add(second);
-  const rows = plain(f.chat.render(width));
-  const bottom = rows.findIndex(row => /^▀+$|^▘▀+$/u.test(row));
+  const f = frame(); f.add(first);
+  const firstAlone = f.chat.render(width);
+  f.add(second);
+  const painted = f.chat.render(width);
+  const rows = plain(painted);
+  const bottom = rows.findIndex(row => /^▝▀+$/u.test(row));
   expect(bottom).toBeGreaterThanOrEqual(0);
-  expect(rows[bottom + 1]).toMatch(/^▄+$|^▖▄+$/u);
+  expect(rows[bottom + 1]).toBe(`▗${"▄".repeat(width - 1)}`);
+  const g = frame(); g.add(second);
+  const secondAlone = g.chat.render(width);
+  const coloredGlyph = (row: string, glyph: string) => row.match(new RegExp(`\\x1b\\[38;[\\d;]+m${glyph}\\x1b\\[39m`, "u"))?.[0];
+  const firstEdge = firstAlone.find(row => plain([row])[0]!.startsWith("▝"))!;
+  const secondEdge = secondAlone.find(row => plain([row])[0]!.startsWith("▗"))!;
+  expect(coloredGlyph(firstEdge, "▝")).toBeDefined();
+  expect(coloredGlyph(secondEdge, "▗")).toBeDefined();
+  expect(coloredGlyph(painted[bottom]!, "▝")).toBe(coloredGlyph(firstEdge, "▝"));
+  expect(coloredGlyph(painted[bottom + 1]!, "▗")).toBe(coloredGlyph(secondEdge, "▗"));
 });
 
 it("aligns the compaction icon, title and body with the tool card in both icon modes", () => {
@@ -106,7 +118,9 @@ it("aligns the compaction icon, title and body with the tool card in both icon m
     const before = rows.find(row => row.includes("before"))!;
     const command = rows.find(row => row.includes("list project files"))!;
     const column = (row: string, text: string) => visibleWidth(row.slice(0, row.indexOf(text)));
-    expect(column(compaction, compaction.trimStart()[0]!)).toBe(column(tool, tool.trimStart()[0]!));
+    expect(compaction.startsWith("▐ ")).toBe(true);
+    expect(tool.startsWith("▐ ")).toBe(true);
+    expect(visibleWidth(compaction.slice(0, 2))).toBe(2);
     expect(column(compaction, "compaction")).toBe(column(tool, "exec"));
     expect(column(before, "before")).toBe(column(command, "list project files"));
   }
@@ -115,7 +129,7 @@ it("aligns the compaction icon, title and body with the tool card in both icon m
 it("puts the organism status and counts on the same row, with the review below", () => {
   const f = frame("text"); f.add("organism");
   const rows = plain(f.chat.render(width));
-  expect(rows).toContain(" ✓ completed · 1 memories · 0 skills queued · 4 todos");
+  expect(rows).toContain("▐ ✓ completed · 1 memories · 0 skills queued · 4 todos");
   expect(rows[rows.findIndex(row => row.includes("completed")) + 1]).toContain("Review:");
 });
 
@@ -125,9 +139,9 @@ it.each(cards)("keeps Pi's assistant spacing around %s", kind => {
   const first = rows.findIndex(row => row.includes("Assistant reply"));
   const second = rows.findLastIndex(row => row.includes("Assistant reply"));
   expect(rows[first + 1]).toBe("");
-  expect(rows[first + 2]).toMatch(/^▄+$/u);
+  expect(rows[first + 2]).toBe(`▗${"▄".repeat(width - 1)}`);
   expect(rows[second - 1]).toBe("");
-  expect(rows[second - 2]).toMatch(/^▀+$/u);
+  expect(rows[second - 2]).toBe(`▝${"▀".repeat(width - 1)}`);
 });
 
 it("keeps spacers around unrelated and unboxed custom renderers", () => {
@@ -143,7 +157,7 @@ it("keeps spacers around unrelated and unboxed custom renderers", () => {
     });
     f.chat.addChild(custom);
     const rows = plain(f.chat.render(width));
-    const bottom = rows.findIndex(row => /^▀+$/u.test(row));
+    const bottom = rows.findIndex(row => /^▝▀+$/u.test(row));
     expect(rows[bottom + 1]).toBe("");
     expect(rows[bottom + 2]).toBe(boxed ? "▄".repeat(width) : "Unboxed notice");
   }
@@ -153,8 +167,8 @@ it("does not remove intentional consecutive spacers between cards", () => {
   const f = frame(); f.add("organism");
   f.chat.addChild(new Spacer(1)); f.chat.addChild(new Spacer(1)); f.add("intercom");
   const rows = plain(f.chat.render(width));
-  const bottom = rows.findIndex(row => /^▀+$/u.test(row));
-  expect(rows.slice(bottom + 1, bottom + 5)).toEqual(["", "", "", "▄".repeat(width)]);
+  const bottom = rows.findIndex(row => /^▝▀+$/u.test(row));
+  expect(rows.slice(bottom + 1, bottom + 5)).toEqual(["", "", "", `▗${"▄".repeat(width - 1)}`]);
 });
 
 it("joins cards across an invisible assistant turn", () => {
@@ -162,8 +176,8 @@ it("joins cards across an invisible assistant turn", () => {
   const invisible = new AssistantMessageComponent({ ...response, content: [{ type: "toolCall", id: "next", name: "tool", arguments: {} }], stopReason: "toolUse" }, false, undefined, "", 0);
   invisible.addChild(new Spacer(2)); f.chat.addChild(invisible); f.add("intercom");
   const rows = plain(f.chat.render(width));
-  const bottom = rows.findIndex(row => /^▀+$/u.test(row));
-  expect(rows[bottom + 1]).toBe("▄".repeat(width));
+  const bottom = rows.findIndex(row => /^▝▀+$/u.test(row));
+  expect(rows[bottom + 1]).toBe(`▗${"▄".repeat(width - 1)}`);
 });
 
 it("keeps the compaction open action and Pi's expansion working after a join", () => {

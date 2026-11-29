@@ -24,6 +24,7 @@ import { parseCheckpoint, parseHome, parsePlacement, parsePlan } from "./relocat
 import { listStoreKeys, type UngatheredStore } from "./store-inventory";
 import { artifactId } from "./staging";
 import type { RelocatePlan, SessionPlacement } from "./relocate/types";
+import { systemctlBinary } from "./service-manager";
 
 export type LegacyUpgradeInventory = (
   | { status: "legacy-upgrade-ready"; findings: readonly [] }
@@ -129,7 +130,7 @@ async function readLegacyEvidence(root: string): Promise<{ inventory: LegacyUpgr
     record(config?.machineId);
     addPair(inspectLegacyPairUpgrade(root, { skipGlobalLedger: true, ...(config?.role === "box" ? { home: homedir() } : {}) }));
     if (config?.role === "box") {
-      const services = record(inspectLegacyPairServices(args => spawnSync("/usr/bin/systemctl", args,
+      const services = record(inspectLegacyPairServices(args => spawnSync(systemctlBinary(), args,
         { encoding: "utf8", timeout: 5000, maxBuffer: 65536, stdio: ["ignore", "pipe", "pipe"] })));
       if (services === "legacy-upgrade-blocked") findings.push("legacy intercom pair unit");
       else if (services === "legacy-upgrade-unverified") unknown.push("legacy intercom pair units unavailable");

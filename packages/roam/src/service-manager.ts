@@ -14,3 +14,14 @@ export function launchctlBinary(): string {
   if (!stat.isFile() || stat.isSymbolicLink()) throw new Error("Unsafe launchctl fixture");
   return file;
 }
+
+/** The systemd control binary. Only a fixture checkout may name a validated isolated replacement. */
+export function systemctlBinary(): string {
+  const file = process.env.SPIDER_TEST_FIXTURE_CHECKOUT ? process.env.SPIDER_TEST_ROAM_SYSTEMCTL : undefined;
+  if (!file) return "/usr/bin/systemctl";
+  if (!isAbsolute(file)) throw new Error("No isolated systemctl fixture");
+  assertTestConfigPath(file);
+  const stat = lstatSync(file);
+  if (!stat.isFile() || stat.isSymbolicLink()) throw new Error("Unsafe systemctl fixture");
+  return file;
+}

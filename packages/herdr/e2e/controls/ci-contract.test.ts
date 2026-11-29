@@ -300,7 +300,7 @@ for (const line of lines) {
     expect(artifacts.with?.name).toBe('herdr-headless-failures-${{ matrix.story }}');
     const evidence = step(story, 'Upload intercom evidence');
     expect(evidence.if).toBe("success() && (matrix.story == 'R19' || matrix.story == 'R22')");
-    expect(evidence.with).toMatchObject({ name: 'herdr-headless-evidence-${{ matrix.story }}', 'if-no-files-found': 'error' });
+    expect(evidence.with).toMatchObject({ name: 'herdr-headless-evidence-${{ matrix.story }}', 'if-no-files-found': 'error', 'retention-days': 7 });
     expect(evidence.with?.path).toContain('.spider/scratch/e2/*/stories/${{ matrix.story }}.json');
     expect(evidence.with?.path).toContain('.spider/scratch/e2/_evidence/${{ matrix.story }}/');
   });

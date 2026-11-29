@@ -12,6 +12,7 @@ import { createRelocateJournal, parseCaptured, parseHome, parsePlacement, parseP
 import { callV0, createV0ArtifactTransport, decodeStopObservation, handleRelocateAgent, refusal } from "./remote";
 import { createLocalRuntime, exactHome, inspectLocalSource, inspectLocalDestination, seedLocalPlacement, captureOrdinarySource, requestLocalStop, SessionSeedBusy, seedBusyRefusal, type LocalSource } from "./local";
 import { captureLocalSession, installLocalSession, stagingRoot } from "./transfer";
+import { parseWorkspaceConfigChanges, type ConfigCheckedInstall } from "./project-config";
 import { legacyRecordedHomeRefusal, sameManagedHome } from "./home";
 import type { StartMachinePorts } from "./session-start";
 import type { StopMode, StopObservation } from "./session-stop-types";
@@ -21,7 +22,8 @@ import type { RelocateAdapterOptions, RelocateAdapters, RelocateId, RelocatePort
 export interface ExactRelocatePorts extends RelocatePorts {
   confirm(home: RunningHome, placement: SessionPlacement, exact?: true, admitted?: true): Promise<V0Result<{terminal:string}>>;
   confirmPending: RelocatePorts["confirm"];
-  installDestination(plan: RelocatePlan, captured: CapturedSession, home: SettledHome): Promise<V0Result<InstalledSession>>;
+  installDestination(plan: RelocatePlan, captured: CapturedSession, home: SettledHome): Promise<V0Result<ConfigCheckedInstall>>;
+  requireWorkspaceConfigCheck: true;
 }
 
 export interface StopMachinePorts {
@@ -87,6 +89,8 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
     try {
       const reply=await rpc(machineId,{version:1,kind:"hello"});if(!reply.ok)return reply;
       if(reply.value.machineId!==machineId || reply.value.pi!==true || reply.value.spider!==true)return refusal("destination-not-provisioned",`The ${source?"source":"destination"} needs executable pi and spider with v0 support.`,"Install pi and spider on that machine before retrying.");
+      if (!source && reply.value.projectConfigCheck !== 1)
+        return refusal("destination-not-provisioned", "The destination cannot check project config changes.", "Update roaming on the destination, then retry relocation.");
       if (requireStopControl && reply.value.sessionStopVersion !== 1)
         return refusal("destination-not-provisioned", "The box does not support Start and Stop controls.", "Update roaming on the box, then retry Start.");
       return {ok:true,value:undefined};
@@ -236,7 +240,7 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
   const shared={homes:options.homes,newMoveId:()=>`v0-${randomUUID()}` as RelocateId,withSession:async<T>(id:SessionId,run:()=>Promise<T>):Promise<T>=>{
     if(!hub)throw new Error("Only the hub may mutate a v0 home");return withProcessLock(join(options.root,"roam","v0-locks"),id,run,{timeoutMs:options.limits.controlMs});
   },...machines};
-  const ports:ExactRelocatePorts={...shared,journal,initialSource,check,
+  const ports:ExactRelocatePorts={...shared,journal,initialSource,check,requireWorkspaceConfigCheck:true,
     confirmPending:(home,placement)=>machines.confirm(home,placement,true),
     async stopSource(plan,moving){
       if(plan.source.machineId===options.config.machineId){
@@ -274,9 +278,17 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
         return {ok:true,value:undefined};
       }catch{return refusal("transfer-failed","The destination rows and artifacts could not be pushed.");}
     },
-    async installDestination(plan,captured,home):Promise<V0Result<InstalledSession>>{
+    async installDestination(plan,captured,home):Promise<V0Result<ConfigCheckedInstall>>{
       if(home.machineId===options.config.machineId)return installLocalSession(plan,captured,home,options);
-      try{const result=await rpc(home.machineId,{version:1,kind:"install",plan,captured,home});if(!result.ok)return result;const installed=object(result.value.installed);parsePlacement(installed.placement);object(installed.session);return {ok:true,value:installed as unknown as InstalledSession};}catch{return refusal("install-failed","The destination install acknowledgement is unavailable.");}
+      try {
+        const result = await rpc(home.machineId, { version:1, kind:"install", plan, captured, home, projectConfigCheck:1 });
+        if (!result.ok) return result;
+        const installed = object(result.value.installed);
+        parsePlacement(installed.placement);
+        object(installed.session);
+        const workspaceConfigChanges = parseWorkspaceConfigChanges(installed.workspaceConfigChanges);
+        return { ok:true, value:{ ...installed as unknown as InstalledSession, workspaceConfigChanges } };
+      } catch { return refusal("install-failed","The destination install acknowledgement or project config check is unavailable."); }
     },
   };
   const supervisor: StopSupervisorPorts = {

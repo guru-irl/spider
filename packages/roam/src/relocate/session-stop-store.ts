@@ -4,6 +4,7 @@ import { validUnicode } from "@spider/db-core/roam/hlc";
 import { localEntries, readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import type { MachineId } from "@spider/db-core/roam/types";
 import { decodeManagedHome, readManagedHome, sameManagedHome } from "./home";
+import { parseWorkspaceConfigHold } from "./project-config";
 import { decodeStopBlocker, type OperationBinding, type SessionStatus, type SessionStopStore, type SessionTransition, type StopBlocker, type StopMode, type StopObservation } from "./session-stop-types";
 import type { RelocateHome, SessionId, StoppedHome } from "./types";
 
@@ -64,6 +65,7 @@ function parseTransition(value: unknown, key: string): SessionTransition {
   const committed = decodeManagedHome(object(r.committed));
   if (committed.sessionId !== key || expected.sessionId !== key || expected.epoch > committed.epoch) invalid();
   const fields = { operationId: text(r.operationId), expected, contactReason: r.contactReason === null ? null : text(r.contactReason) };
+  if (r.workspaceConfigHold !== undefined && r.action !== "relocate") invalid();
   if (r.action === "start" && committed.state === "running") {
     return { ...fields, action: r.action, committed, observedAt: timestamp(r.observedAt) };
   }
@@ -75,7 +77,9 @@ function parseTransition(value: unknown, key: string): SessionTransition {
     // Force can return the home to a machine that has not yet proved exit.
     unseenObservers.add(committed.machineId);
     if (observations.some(o => !unseenObservers.delete(o.machineId))) invalid();
-    return { ...fields, action: r.action, committed, mode: mode(r.mode), displaced, observations };
+    const hold = r.workspaceConfigHold === undefined ? undefined : parseWorkspaceConfigHold(r.workspaceConfigHold);
+    return { ...fields, action: r.action, committed, mode: mode(r.mode), displaced, observations,
+      ...(hold && { workspaceConfigHold: hold }) };
   }
   return invalid();
 }
@@ -233,6 +237,7 @@ export function projectSessionStatus(home: RelocateHome | null, record: SessionT
       ? { ...base, status: "starting", reason: matching.contactReason }
       : { ...base, status: "running", observedAt: matching.observedAt };
   }
+  if (matching?.action === "relocate" && matching.workspaceConfigHold) base.workspaceConfigHold = matching.workspaceConfigHold;
   const pending: SessionStatus = { ...base, status: "stop-pending", reason: "Exit has not been confirmed." };
   if (!matching || matching.action === "start") return pending;
 

@@ -9,6 +9,8 @@ import { forceWarning, setHomeReplicationRefusal } from "./set-home";
 import type { StoppedRelocateSuccess } from "./relocate";
 import { V0SessionCallError, type V0PlacementControlServices, type V0SessionControlServices } from "./service";
 import { readManagedHome } from "./home";
+import { readCachedSessionStatus } from "./session-stop-store";
+import type { WorkspaceConfigHold } from "./project-config";
 import { managedSessionCatalog } from "./session-catalog";
 import type { SessionOutcome, SessionStatus, StopMode } from "./session-stop-types";
 import type { RelocateSuccess, SessionId, SettledHome, V0CommandIO, V0PublicControl, V0Refusal, V0RefusalCode, V0Result } from "./types";
@@ -20,6 +22,14 @@ type HomeDetails = Pick<SessionStatus, "machineId" | "homeState" | "homeEpoch">;
 const unknownOutcome = "The action outcome is unknown. Read spider roam status before retrying.";
 const pendingHint = "Check spider roam status for confirmation.";
 const clean = (text: string) => text.replace(/[\u0000-\u001f\u007f]/g, "?");
+function workspaceConfigNotice(hold: WorkspaceConfigHold): string {
+  const quoted = (path: string) => JSON.stringify(path).replace(/[\p{C}\u2028\u2029]/gu,
+    char => `\\u{${char.codePointAt(0)!.toString(16)}}`);
+  return `Project config changed in the destination checkout:\n${hold.paths.map(path => `  ${quoted(path)}\n`).join("")}`;
+}
+function workspaceConfigHoldText(status: SessionStatus): string {
+  return status.workspaceConfigHold ? `${workspaceConfigNotice(status.workspaceConfigHold)}Review these paths before running spider roam start ${clean(status.sessionId)}.\n` : "";
+}
 const changedHome = (home: HomeDetails | null) => {
   const where = home?.homeState && home.machineId && home.homeEpoch !== null
     ? ` to ${home.homeState} on ${home.machineId}, epoch ${home.homeEpoch}` : "";
@@ -95,7 +105,7 @@ export function sessionStatusText(status: SessionStatus, now: number = Date.now(
     ? ` (${Math.max(0, Math.floor((now - status.observedAt) / 1000))} seconds ago)` : "";
   const reason = status.reason ? ` ${clean(sessionReasonText(status.reason, status))}` : "";
   const hint = "outcome" in status && status.outcome === "pending" && !reason.includes(pendingHint) ? ` ${pendingHint}` : "";
-  return `Session ${clean(status.sessionId)}: ${label}. Home ${clean(status.machineId ?? "unknown")}, state ${status.homeState ?? "unknown"}, epoch ${status.homeEpoch ?? "unknown"}. Last observation ${status.observedAt === null ? "unknown" : new Date(status.observedAt).toISOString()}${age}.${unchecked ? " No Stop or Start observation is recorded for this home yet." : ""}${reason}${hint}\n`;
+  return `Session ${clean(status.sessionId)}: ${label}. Home ${clean(status.machineId ?? "unknown")}, state ${status.homeState ?? "unknown"}, epoch ${status.homeEpoch ?? "unknown"}. Last observation ${status.observedAt === null ? "unknown" : new Date(status.observedAt).toISOString()}${age}.${unchecked ? " No Stop or Start observation is recorded for this home yet." : ""}${reason}${hint}\n${workspaceConfigHoldText(status)}`;
 }
 
 export async function runSessionAction(control: { kind: "stop"; session: string; mode: StopMode } | { kind: "start"; session: string }, config: RoamConfig,
@@ -104,19 +114,25 @@ export async function runSessionAction(control: { kind: "stop"; session: string;
   if (config.role !== "hub" || config.machineId !== config.hubMachineId) return refuse("mac-hub-required");
   if (!config.enabled) return refuse("roaming-disabled");
   let home: ReturnType<typeof readManagedHome>;
+  let workspaceConfigHold: WorkspaceConfigHold | undefined;
   try {
     const resolved = resolveControlSession(control.session, managedSessionCatalog(db));
     if ("reason" in resolved) return refuse(resolved.reason, resolved.candidates.length
       ? `Session matches multiple candidates: ${resolved.candidates.map(clean).join(", ")}. Retry with one full session ID.` : undefined);
     home = readManagedHome(db, resolved.sessionId as SessionId);
+    if (control.kind === "start" && home?.state === "stopped") {
+      const status = readCachedSessionStatus(db, home.sessionId, Date.now());
+      if (status.homeEpoch === home.epoch && status.machineId === home.machineId) workspaceConfigHold = status.workspaceConfigHold;
+    }
   } catch { return refuse("home-unavailable"); }
   if (!home) return refuse("home-unavailable");
   const operationId = randomUUID();
   const request = { operationId, sessionId: home.sessionId, machineId: home.machineId, homeEpoch: home.epoch };
+  if (!json && workspaceConfigHold) io.out(workspaceConfigNotice(workspaceConfigHold));
   try {
     const result = control.kind === "stop" ? await services.stop({ ...request, mode: control.mode }) : await services.start(request);
     const code = result.outcome === "complete" ? 0 : result.outcome === "pending" ? 3 : 1;
-    if (json) io.out(`${JSON.stringify({ ...result, code })}\n`);
+    if (json) io.out(`${JSON.stringify({ ...result, code, ...(workspaceConfigHold && { workspaceConfigHold }) })}\n`);
     else (code === 0 ? io.out : io.err)(`Operation ${operationId}. ${sessionStatusText(result)}`);
     return code;
   } catch (error) {
@@ -160,6 +176,7 @@ export async function runV0Control(control: V0PublicControl, config: RoamConfig,
       const status = stop.status === "stopped" ? "Stopped" : stop.status === "stopping" ? "Stopping" : "Stop pending";
       io.out(`Session is at ${home.machineId}; ${status}.\n`);
       if (stop.reason) io.out(`${stop.reason}\n`);
+      if (stop.workspaceConfigHold) io.out(workspaceConfigHoldText(stop));
     }
     else if ("home" in result.value) {
       if (result.value.localPid) io.out(`Session is already running on the Mac (pi PID ${result.value.localPid}). Use the terminal where you started it.\n`);

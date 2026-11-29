@@ -189,7 +189,7 @@ it("includes the destination pair inventory in a core-fenced bootstrap", async (
 
 it("a failed destination pair probe returns an unverified inventory without its private error", async () => {
   const test = fixture(); test.state.pairFailure = new HerdrError("cli-exit", "fixture-secret");
-  const value = await test.transport.bootstrapProbe(bootstrapPeer, "inventory", { legacyHome: "/home/fixture" });
+  const value = await test.transport.bootstrapProbe(bootstrapPeer, "inventory", { legacyHome: "/home/fixture", timeoutMs: 30_000, maxBytes: 65_536 });
   expect(value.legacyPairs).toBe("legacy-upgrade-unverified");
   expect(JSON.stringify(value)).not.toContain("fixture-secret");
 });
@@ -201,7 +201,7 @@ it.each([
   { version: 1, kind: "inventory", value: "legacy-upgrade-ready" },
 ])("treats an invalid destination pair reply as unverified", async reply => {
   const test = fixture(); test.state.pairReply = Buffer.from(JSON.stringify(reply));
-  const value = await test.transport.bootstrapProbe(bootstrapPeer, "inventory", { legacyHome: "/home/fixture" });
+  const value = await test.transport.bootstrapProbe(bootstrapPeer, "inventory", { legacyHome: "/home/fixture", timeoutMs: 30_000, maxBytes: 65_536 });
   expect(value.legacyPairs).toBe("legacy-upgrade-unverified");
   expect(JSON.stringify(value)).not.toContain("fixture-secret");
 });

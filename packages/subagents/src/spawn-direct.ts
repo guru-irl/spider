@@ -9,7 +9,7 @@ import { finalChildEnvironment } from "@spider/herdr/ssh/shim";
 const isWin = process.platform === "win32";
 
 /** Real child-process spawner (production). NOT exercised in unit tests, which inject a fake. */
-export const directSpawner: Spawner = (spec) => {
+export function directSpawner(spec: Parameters<Spawner>[0], testTiming: { steerReplyTimeoutMs?: number } = {}): ChildHandle {
   const child = spawn(spec.argv[0], spec.argv.slice(1), {
     cwd: spec.cwd,
     env: { ...finalChildEnvironment(process.env, spec.env) },
@@ -43,7 +43,7 @@ export const directSpawner: Spawner = (spec) => {
     settle({ exitCode, ...(result ? { result } : {}) });
   });
   child.on("error", (error) => settle({ exitCode: 1, ...(spec.childMode === "rpc" ? { result: `Child launch failed: ${error.message}` } : {}) }));
-  rpc = spec.childMode === "rpc" ? ownRpcChild(child, spec.prompt ?? "", spec.onRpcEvent, spec.model) : undefined;
+  rpc = spec.childMode === "rpc" ? ownRpcChild(child, spec.prompt ?? "", spec.onRpcEvent, spec.model, testTiming) : undefined;
   if (!rpc) {
     if (child.stdout) attachRpcReader(child.stdout, printGate.report, error => warn({ type: "warning", message: `Invalid child JSONL record: ${error.message}` }));
     child.stderr?.setEncoding("utf8");
@@ -94,4 +94,4 @@ export const directSpawner: Spawner = (spec) => {
     },
     detach() { child.unref(); },
   } as ChildHandle;
-};
+}

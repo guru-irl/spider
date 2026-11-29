@@ -43,6 +43,7 @@ export interface ViewerOptions<Client extends ViewerStreamClient = ViewerStreamC
   submitSteer?: (client: Client, text: string) => Promise<SteerReply>;
   feedSource?: ViewerFeedSource; statusOutput?: Writable; signal?: AbortSignal; presenter?: ViewerPresenter;
   wait?: (ms: number) => Promise<void>; clock?: () => number; release?: () => Promise<void>;
+  testTiming?: { reconcileIntervalMs?: number; reconnectMaxMs?: number; probeTimeoutMs?: number; responseWindowMs?: number };
 }
 export function createViewerFeedSource(feedRoot: string, sessionId: SessionId): ViewerFeedSource {
   if (!sessionId || /[/\\\0]/.test(sessionId) || sessionId === '.' || sessionId === '..') throw new Error('Invalid viewer session ID');
@@ -92,6 +93,10 @@ export async function readViewerDisplayLease(file: string, expected: { sessionId
 }
 export async function runViewer<Client extends ViewerStreamClient>(options: ViewerOptions<Client>): Promise<void> {
   const wait = options.wait ?? (ms => delay(ms)); const clock = options.clock ?? Date.now;
+  const reconcileIntervalMs = options.testTiming?.reconcileIntervalMs ?? 1000;
+  const reconnectMaxMs = options.testTiming?.reconnectMaxMs ?? 2000;
+  const probeTimeoutMs = options.testTiming?.probeTimeoutMs ?? 3000;
+  const responseWindowMs = options.testTiming?.responseWindowMs ?? 3000;
   const status = options.statusOutput ?? options.stdout;
   const presenter = options.presenter;
   // A line the user needs: the transcript in the pi view, the status stream in text.
@@ -102,7 +107,7 @@ export async function runViewer<Client extends ViewerStreamClient>(options: View
   let cursor: RunCursor | null = null; let lastResult: string | null = null;
   let finished = false; let closed = false; let userClosed = false; let sawUnfinished = options.initialStatus === 'queued' || options.initialStatus === 'running' || options.initialStatus === 'paused'; let savedFinished = false;
   let canSteer = false; let canCompose = false; let feedAvailable = false; let reconnecting = false; let ownerClosed = false;
-  let reconnectDelay = 250; let nextDiscovery = 0; let ownerReplaced = false;
+  let reconnectDelay = Math.min(250, reconnectMaxMs); let nextDiscovery = 0; let ownerReplaced = false;
   let unavailableSince: number | null = null; let finalReadOnly = false;
   const showReconnect = () => {
     // Reconnects are silent. The footer reports an owner that stays unreachable.
@@ -112,7 +117,7 @@ export async function runViewer<Client extends ViewerStreamClient>(options: View
   let currentFeed: SessionFeed | null = null; let lastRun: RunSummary | null = null; let streamActive = false;
   let lastReplyAt: number | null = null; let probePending = false; let compatible = false;
   let runDb: Db | undefined; let ownerlessFinalStatus: RunSummary['status'] | null = null;
-  const responsive = () => streamActive && (!connectionState.client?.ping || lastReplyAt !== null && clock() - lastReplyAt < 3000);
+  const responsive = () => streamActive && (!connectionState.client?.ping || lastReplyAt !== null && clock() - lastReplyAt < responseWindowMs);
   const finalStatus = (status: RunSummary['status'] | null) => status === 'done' || status === 'failed' || status === 'cancelled';
   const liveRpc = (run: RunSummary) => run.status === 'running' && run.childMode === 'rpc' && run.canSteer;
   const updateSteering = () => {
@@ -191,7 +196,7 @@ export async function runViewer<Client extends ViewerStreamClient>(options: View
     if (finished || savedFinished && !lifecycleEvent || ownerReplaced || closed || userClosed || options.signal?.aborted) return;
     const discoveryNow = Date.now();
     if (!lifecycleEvent && !savedFinished && (!feedAvailable || !streamActive || finalReadOnly || ownerClosed) && discoveryNow < nextDiscovery) return;
-    nextDiscovery = discoveryNow + 1000;
+    nextDiscovery = discoveryNow + reconcileIntervalMs;
     const feed = await feeds.read();
     if (finished || closed || userClosed || options.signal?.aborted) return;
     if (!feed) {
@@ -294,7 +299,7 @@ export async function runViewer<Client extends ViewerStreamClient>(options: View
     if (!selected?.ping || !streamActive || probePending || ownerClosed || finished || savedFinished) return;
     probePending = true;
     try {
-      const reply = await selected.ping({ timeoutMs: 3000 });
+      const reply = await selected.ping({ timeoutMs: probeTimeoutMs });
       if (version === connectionVersion && selected === connectionState.client && reply.ok && reply.op === 'ping') lastReplyAt = clock();
     } catch { /* The age of the last reply drives the footer, not a feed heartbeat. */ }
     finally { probePending = false; updateSteering(); pushState(); }
@@ -318,7 +323,7 @@ export async function runViewer<Client extends ViewerStreamClient>(options: View
   };
   const leaseTimer = options.displayLeaseFile ? setInterval(() => { void checkLease(); }, 1000) : undefined;
   leaseTimer?.unref?.();
-  const timer = setInterval(() => { void refresh(); void probe(); checkOwnerlessRun(); }, 1000); timer.unref?.();
+  const timer = setInterval(() => { void refresh(); void probe(); checkOwnerlessRun(); }, reconcileIntervalMs); timer.unref?.();
   const stateTimer = presenter ? setInterval(pushState, 250) : undefined; stateTimer?.unref?.();
   try {
     await checkLease();
@@ -329,7 +334,7 @@ export async function runViewer<Client extends ViewerStreamClient>(options: View
     while (!finished && !closed && !userClosed && !options.signal?.aborted) {
       const version = connectionVersion; const selected = connectionState.client;
       const changed = new Promise<void>(resolve => { wake = resolve; });
-      if (!selected || !feedAvailable || savedFinished || refusedVersion === version) { await Promise.race([changed, stopped, delay(1000)]); await Promise.race([refresh(), stopped]); continue; }
+      if (!selected || !feedAvailable || savedFinished || refusedVersion === version) { await Promise.race([changed, stopped, delay(reconcileIntervalMs)]); await Promise.race([refresh(), stopped]); continue; }
       let connection: Awaited<ReturnType<ViewerStreamClient['subscribeRun']>> | undefined;
       try {
         const subscribing = selected.subscribeRun(options.runId, cursor, frame => {
@@ -347,7 +352,7 @@ export async function runViewer<Client extends ViewerStreamClient>(options: View
               if (feedAvailable) {
                 reconnecting = false; finalReadOnly = false; ownerClosed = false; unavailableSince = null; handoff = null;
               }
-              reconnectDelay = 250;
+              reconnectDelay = Math.min(250, reconnectMaxMs);
               updateSteering();
               const line = `[${safe(run.status)} · ${run.childMode}]`;
               if (presenter) { presenter.snapshot(run, frame.data.view ?? null); checkVersion(frame.data.view); pushState(); }
@@ -406,7 +411,7 @@ export async function runViewer<Client extends ViewerStreamClient>(options: View
       if (!finished && !closed && !userClosed && !options.signal?.aborted) {
         if (version === connectionVersion) {
           const changed = new Promise<void>(resolve => { wake = resolve; });
-          await Promise.race([wait(reconnectDelay), changed, stopped]); reconnectDelay = Math.min(2000, reconnectDelay * 2);
+          await Promise.race([wait(reconnectDelay), changed, stopped]); reconnectDelay = Math.min(reconnectMaxMs, reconnectDelay * 2);
         }
         await Promise.race([refresh(), stopped]);
       }

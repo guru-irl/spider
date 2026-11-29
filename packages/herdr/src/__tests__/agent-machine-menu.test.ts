@@ -10,8 +10,8 @@ const config = { version: 1, nodePath: '/release/node', roamCliPath: '/release/d
 const hub = 'laptop-id', box = 'build-box-id', sessionId = 'session-1';
 const labels = { 'spider.kind': 'session', 'spider.session': sessionId };
 const capture = { pane: 'clicked-pane', terminal: 'clicked-terminal', sessionId, labels };
-const home = (machineId = hub, homeState = 'running', status: string | null = null) => ({ sessionId, machineId, homeState, status, homeEpoch: 5, reason: null, observedAt: null });
-const success = (state: string) => ({ ...home(box, state, state), code: 0, outcome: 'complete', operationId: 'operation-1' });
+const home = (machineId = hub, homeState = 'running', status: string | null = null, homeEpoch = 5) => ({ sessionId, machineId, homeState, status, homeEpoch, reason: null, observedAt: null });
+const success = (state: string, epoch = 5) => ({ ...home(box, state, state, epoch), code: 0, outcome: 'complete', operationId: 'operation-1' });
 const moved = { ok: true, value: { home: { sessionId, machineId: box, state: 'running', epoch: 6 }, terminal: 'core:terminal', moveId: 'move-1' } };
 const refusal = { ok: false, refusal: { code: 'repo-unmapped', message: 'Repository is not mapped.', nextStep: 'Map it on build-box.' } };
 const result = (code: number, reply: unknown) => ({ code, stdout: JSON.stringify(reply), stderr: '' });
@@ -112,12 +112,12 @@ test('a confirmed box Stop leaves Start in the open menu even if Herdr removes t
   h.click('stop');
   await vi.waitFor(() => expect(h.mutationCalls()).toHaveLength(1));
   h.state.pane = null;
-  h.state.projected = home(box, 'stopped', 'stopped');
-  finish(result(0, success('stopped'))); await Promise.all(h.jobs);
+  h.state.projected = home(box, 'stopped', 'stopped', 6);
+  finish(result(0, success('stopped', 6))); await Promise.all(h.jobs);
   expect(h.closed).toEqual([]);
   expect(text(h.draw())).toContain('Start');
   expect(text(h.draw())).not.toContain('Move agent to This computer');
-  h.state.response = Promise.resolve(result(0, success('running')));
+  h.state.response = Promise.resolve(result(0, success('running', 7)));
   h.click('start'); await Promise.all(h.jobs);
   expect(h.mutationCalls().at(-1)).toEqual([config.roamCliPath, 'roam', 'start', sessionId, '--json']);
   expect(h.closed).toEqual(['agent-menu']);

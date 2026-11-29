@@ -24,10 +24,12 @@ function items(status) {
   return status.home.selector === 'mac' ? moves : [...moves, { id: 'start', label: 'Start', progress: 'Starting…', action: { kind: 'start' } }];
 }
 
-function stillSamePane(target) {
-  const pane = herdr.panes().find(row => row.pane === target.pane && row.terminal === target.terminal);
-  const labels = pane && herdr.terminals().find(row => row.address === pane.terminal)?.labels;
-  return labels && target.labels && Object.entries(target.labels).every(([key, value]) => labels[key] === value);
+function paneIdentity(target) {
+  const pane = herdr.panes().find(row => row.pane === target.pane);
+  if (!pane) return 'gone';
+  if (pane.terminal !== target.terminal) return 'changed';
+  const labels = herdr.terminals().find(row => row.address === pane.terminal)?.labels;
+  return labels && target.labels && Object.entries(target.labels).every(([key, value]) => labels[key] === value) ? 'same' : 'changed';
 }
 
 export default class AgentMachineMenu extends View {
@@ -39,7 +41,7 @@ export default class AgentMachineMenu extends View {
     this.handle.focus();
     cx.spawn(async current => {
       try {
-        if (!stillSamePane(this.target)) { this.problem = 'The agent pane changed.'; return; }
+        if (paneIdentity(this.target) !== 'same') { this.problem = 'The agent pane changed.'; return; }
         const config = JSON.parse(await herdr.readTextFile(`${herdr.appHome()}/mods/${MOD}/config.json`));
         this.font = config?.fonts?.label;
         this.roam = createAgentRoamActions(config, herdr.exec);
@@ -49,11 +51,20 @@ export default class AgentMachineMenu extends View {
     });
   }
 
+  mayAct(id, status) {
+    const pane = paneIdentity(this.target), proof = this.stopProof;
+    if (pane === 'same') return true;
+    // Herdr can remove the finished terminal. Only the menu that confirmed
+    // this box Stop may Start the same stopped home without a pane.
+    return pane === 'gone' && id === 'start' && proof && status.kind === 'ready' && status.state === 'stopped' &&
+      status.epoch === proof.epoch && status.home.id === proof.machineId;
+  }
+
   activate(id, cx) {
     const { sessionId } = this.target, previous = this.status;
     const choice = items(previous).find(item => item.id === id);
     if (!choice || this.feedback?.kind === 'unknown' || readAgentRoamFeedback(herdr, sessionId)?.kind === 'pending') return;
-    if (!stillSamePane(this.target)) { this.problem = 'The agent pane changed.'; cx.notify(); return; }
+    if (!this.mayAct(id, previous)) { this.problem = 'The agent pane changed.'; cx.notify(); return; }
     const operation = `${Date.now()}-${Math.random()}`;
     writeAgentRoamFeedback(herdr, sessionId, {
       kind: 'pending', label: choice.progress, operation, expiresAt: Date.now() + AGENT_ROAM_ACTION_TIMEOUT_MS + 30_000,
@@ -64,9 +75,9 @@ export default class AgentMachineMenu extends View {
       // A second popup or an external CLI may have changed the home after this menu opened.
       const status = await this.roam.status(sessionId);
       this.status = status;
-      if (!stillSamePane(this.target) || status.kind !== 'ready' || status.epoch !== previous.epoch || status.home.id !== previous.home.id ||
+      if (!this.mayAct(id, status) || status.kind !== 'ready' || status.epoch !== previous.epoch || status.home.id !== previous.home.id ||
           !items(status).some(item => item.id === id)) {
-        this.problem = !stillSamePane(this.target) ? 'The agent pane changed.' : 'The session home changed. Choose an action again.';
+        this.problem = paneIdentity(this.target) === 'changed' ? 'The agent pane changed.' : 'The session home changed. Choose an action again.';
         if (readAgentRoamFeedback(herdr, sessionId)?.operation === operation) writeAgentRoamFeedback(herdr, sessionId, null);
         current.notify();
         return;
@@ -77,14 +88,19 @@ export default class AgentMachineMenu extends View {
       this.feedback = machine ? { ...outcome, label: machine.label, expiresAt: Date.now() + 30_000 }
         : outcome.kind === 'complete' ? { kind: 'unknown' } : outcome;
       writeAgentRoamFeedback(herdr, sessionId, this.feedback);
-      if (machine && this.target.overlay) herdr.closeOverlay(this.target.overlay);
+      if (choice.action.kind === 'stop' && machine && machine.selector !== 'mac') {
+        this.stopProof = { machineId: machine.id, epoch: outcome.epoch };
+        this.status = { ...status, home: machine, epoch: outcome.epoch, state: 'stopped' };
+        this.selected = 0;
+        current.notify();
+      } else if (machine && this.target.overlay) herdr.closeOverlay(this.target.overlay);
       else current.notify();
     });
   }
 
   render() {
     const t = herdr.theme(), status = this.status;
-    const rows = items(status);
+    const rows = items(status).filter(item => !this.stopProof || this.mayAct(item.id, status));
     const feedback = readAgentRoamFeedback(herdr, this.target.sessionId);
     const pending = feedback?.kind === 'pending';
     const disabled = pending || this.feedback?.kind === 'unknown';

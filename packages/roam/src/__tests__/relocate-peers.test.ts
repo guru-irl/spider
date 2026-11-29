@@ -3,7 +3,7 @@ import { join, resolve } from "node:path";
 import { expect, it, vi } from "vitest";
 import { testTmpDir } from "@spider/intercom/test-support";
 import { openDb } from "@spider/db-core";
-import { writeLocal } from "@spider/db-core/roam/local-state";
+import { seedSession } from "@spider/db-core/roam/seed";
 import type { ApplyReceipt } from "@spider/db-core/roam/types";
 import { createReplica } from "@spider/db-core/testutil";
 import { DEFAULT_LIMITS, disabledIntercom, type Clock, type Operation, type RoamConfig, type Transport } from "../contracts";
@@ -31,6 +31,7 @@ async function manualSyncFixture(machines = [box, other]) {
   const root = mkdtempSync(join(testTmpDir(), "ms-"));
   const replicas = new Map([mac, ...machines].map(machine => [machine, createReplica("global", machine)]));
   const local = replicas.get(mac)!;
+  const worktrees: ReturnType<typeof createReplica>[] = [];
   const peers = machines.map((machineId, i) => ({ machineId, alias: `box-${i}.invalid`, node: "/node", pi: "/pi", cli: "/spider",
     core: "/core", globalRoot: replicas.get(machineId)!.root }));
   const config: RoamConfig = { enabled: true, role: "hub", machineId: mac, hubMachineId: mac, peers,
@@ -84,7 +85,7 @@ async function manualSyncFixture(machines = [box, other]) {
     try { await hub?.stop(); }
     finally {
       for (const runtime of network.values()) await runtime.close();
-      for (const replica of replicas.values()) replica.close();
+      for (const replica of [...worktrees, ...replicas.values()]) replica.close();
       rmSync(root, { recursive: true, force: true }); vi.unstubAllEnvs();
     }
   };
@@ -112,6 +113,14 @@ async function manualSyncFixture(machines = [box, other]) {
   } catch (error) { await close(); throw error; }
   return { root, close, forget, local, calls, resolved, setBoxEnabled, staging, unavailable, replicas,
     stopHub: () => hub!.stop(),
+    seedLocalSession(id: string) {
+      const worktree = createReplica("worktree", mac);
+      worktrees.push(worktree);
+      worktree.db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES(?,1,?)").run(id, mac);
+      local.db.prepare("INSERT INTO projects(project_key,real_path,db_path,created_at,last_seen_at) VALUES(?,?,?,1,1)")
+        .run(id, worktree.root, worktree.db.raw.name);
+      seedSession(worktree.db, id, 1, worktree.storeKey, config.limits.hardBatchBytes);
+    },
     marker(machine: string, id: string) { replicas.get(machine)!.db.prepare("INSERT INTO global_memory(uuid,category,content,created_at) VALUES (?,'insight',?,1)").run(id, id); },
     markers(machine: string) { return replicas.get(machine)!.db.prepare("SELECT uuid FROM global_memory ORDER BY uuid").all().map(row => (row as { uuid: string }).uuid); },
     onResolve(fn: typeof onResolve) { onResolve = fn; }, onRequest(fn: typeof onRequest) { onRequest = fn; },
@@ -231,7 +240,7 @@ it("all-peers sync reports a disabled box and excludes a forgotten box without s
   try {
     f.marker(mac, "on-mac"); f.marker(box, "on-box"); f.marker(other, "on-other");
     f.marker(disabled, "on-disabled"); f.marker(forgotten, "on-forgotten");
-    writeLocal(f.local.db, "observed-origin", "unassigned", { id: "unassigned", origin: mac });
+    f.seedLocalSession("unassigned");
     expect(await f.command()).toMatchObject({ code: 1, result: { reason: "Synchronization needs attention", value: { outcomes:
       expect.arrayContaining([expect.objectContaining({ code: 1, reason: "roaming-disabled", operationKind: "stores" })]),
     } } });
@@ -345,7 +354,7 @@ it("an unreachable peer is not a successful sync and its inventory cannot author
   try {
     f.unavailable.add(other);
     f.marker(mac, "on-mac"); f.marker(box, "on-box");
-    writeLocal(f.local.db, "observed-origin", "unassigned", { id: "unassigned", origin: mac });
+    f.seedLocalSession("unassigned");
     const result = await f.command();
     expect(result).toMatchObject({ code: 3, result: { value: { outcomes: expect.arrayContaining([
       expect.objectContaining({ code: 3, reason: "Peer operation is pending reconciliation" }),

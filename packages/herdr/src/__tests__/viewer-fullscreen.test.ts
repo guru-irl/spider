@@ -133,7 +133,8 @@ test('invalid saved records mark the viewer credits as incomplete', async () => 
   await vi.waitFor(() => {
     expect(plain()).toContain('Some saved session records could not be shown.');
     expect(plain()).toContain('partial totals');
-    expect(plain()).toContain('≥3.0 AIC');
+    expect(plain()).toContain('3.0 AIC');
+    expect(plain()).not.toContain('≥');
     expect(plain()).not.toContain('? AIC');
   });
 });

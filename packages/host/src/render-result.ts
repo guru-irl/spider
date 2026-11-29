@@ -3,7 +3,7 @@
 // pi paints the standard tool shell and renderCall supplies its title, so
 // renderResult renders only the BODY. `options.expanded` reflects the in-chat Ctrl+O toggle;
 // `context.args` are the call params; `result.details` is the structured payload.
-import { truncateToWidth, visibleWidth, stripTerminalSequences, type Component as PiComponent } from "@earendil-works/pi-tui";
+import { truncateToWidth, visibleWidth, stripTerminalSequences, wrapTextWithAnsi, type Component as PiComponent } from "@earendil-works/pi-tui";
 import { icon, reopenBackground, type Component, type IconStyle } from "@spider/ui";
 import { isAgentModelRole, cachedLines, shortModel, renderRoleAccent, formatRunUsage, renderErrorResult, renderExecCall, renderExecResult, renderIndexResult, renderMessageResult, renderKillResult, renderTodoChecklist, renderStats, renderInsights, renderModels, renderConfig, renderBindResult, renderMigrateResult, renderEscalation, statusIcon, fitResultLines, cardDetailIndent, flushLeft, type ExecDetails, type ExecKind, type IndexDetails, type MessageDetails, type KillDetails, type TodoChecklistDetails, type BindDetails, type MigrateDetails, type StatsSummary, type InsightGraphView, type EscalationDetails, type ThemeAdapter, type RunUsageCosts, type RunCostFormatter } from "@spider/ui";
 import {
@@ -91,8 +91,8 @@ function runBlock(t: T, r: RunLike, width: number, expanded: boolean, formatRunC
     if (r.name && r.name !== agent) subjects.push(t.bold(r.name));
     subjects.push(t.italic(renderRoleAccent(adaptTheme(t), agent, agent)));
   }
-  // Unlike the indented detail rows, this full-width row gets its lead cell from the box.
-  const base = glyph + (subjects.length ? ` ${subjects.join(sep)}` : "");
+  const indent = cardDetailIndent(t.iconStyle);
+  const base = indent + glyph + (subjects.length ? ` ${subjects.join(sep)}` : "");
   const costText = r.costText ?? (r.usageCosts ? formatRunCost(r.usageCosts)
     : r.model?.startsWith("github-copilot/") ? "" : undefined);
   const usage = ["done", "failed", "cancelled"].includes(status) && ((r.token_count ?? 0) > 0 || (r.compactionCount ?? 0) > 0)
@@ -109,9 +109,15 @@ function runBlock(t: T, r: RunLike, width: number, expanded: boolean, formatRunC
   const lines = cardRow("", header, width, expanded);
   const taskLines = nonblankLines((r.task ?? "").trim());
   if (taskLines.length) {
-    const [first, ...rest] = taskLines;
-    lines.push(...cardRow(`   ${t.fg("muted", icon(t.iconStyle, "task"))} `, t.fg("muted", first), width, expanded));
-    if (expanded) for (const line of rest) lines.push(...cardRow("   ", t.fg("muted", line), width, true));
+    const textWidth = Math.max(1, width - visibleWidth(indent) - 2);
+    const wrapped = taskLines.flatMap(line => wrapTextWithAnsi(line, textWidth));
+    const shown = expanded ? wrapped : wrapped.slice(0, 2);
+    if (!expanded && wrapped.length > shown.length) {
+      shown[shown.length - 1] = truncateToWidth(shown[shown.length - 1], Math.max(0, textWidth - 1), "") + "…";
+    }
+    for (const [i, line] of shown.entries()) {
+      lines.push(indent + (i === 0 ? t.fg("muted", icon(t.iconStyle, "runTask")) + " " : "  ") + t.fg("muted", line));
+    }
   }
   const out = (r.result ?? "").trim();
   if (out) {
@@ -119,35 +125,33 @@ function runBlock(t: T, r: RunLike, width: number, expanded: boolean, formatRunC
     const shown = expanded ? outLines : outLines.slice(0, 2);
     for (const [i, line] of shown.entries()) {
       const marker = i === 0 ? `${t.fg("dim", icon(t.iconStyle, "result"))} ` : "";
-      lines.push(...cardRow(`   ${marker}`, t.fg("dim", line), width, expanded));
+      lines.push(...cardRow(`${indent}${marker}`, t.fg("dim", line), width, expanded));
     }
     const remaining = outLines.length - shown.length;
-    if (remaining > 0) lines.push(clip(`   ${t.fg("dim", `… ${remaining} more line${remaining === 1 ? "" : "s"}`)}`, width));
+    if (remaining > 0) lines.push(clip(`${indent}${t.fg("dim", `… ${remaining} more line${remaining === 1 ? "" : "s"}`)}`, width));
   }
   return lines;
 }
 
 /** Caps and unverified/off levels are visible, not hidden in serialized details. */
-function thinkingNoticeLines(t: T, details: any, width: number, expanded: boolean): string[] {
+function thinkingNoticeLines(t: T, details: any, width: number, expanded: boolean, indent = " "): string[] {
   const diagnostics: any[] = Array.isArray(details?.thinkingDiagnostics) ? details.thinkingDiagnostics : [];
   return [...new Set(diagnostics.filter(info => info?.effective === "off" || info?.requested !== info?.effective)
     .map(info => info?.notice).filter((notice): notice is string => typeof notice === "string"))]
-    .flatMap(notice => cardRow(" ", t.fg("muted", notice), width, expanded));
+    .flatMap(notice => cardRow(indent, t.fg("muted", notice), width, expanded));
 }
 
 function renderRun(t: T, details: any, expanded: boolean, formatRunCost: RunCostFormatter = makeRunCostFormatter(() => undefined), includeSubject = true): Component {
   const runs: RunLike[] = Array.isArray(details?.runs) ? details.runs : details?.run ? [details.run] : [];
   return {
     render(width: number): string[] {
-      const lines = runs.length ? [] : [t.fg("muted", " (no runs)")];
+      const indent = cardDetailIndent(t.iconStyle);
+      const lines = runs.length ? [] : [indent + t.fg("muted", "(no runs)")];
       for (const [i, run] of runs.entries()) {
         if (i > 0) lines.push("");
         lines.push(...runBlock(t, run, width, expanded, formatRunCost, includeSubject));
       }
-      lines.push(...thinkingNoticeLines(t, details, width, expanded));
-      const anyTask = runs.some((r) => nonblankLines(r.task ?? "").length > 0);
-      const anyOut = runs.some((r) => nonblankLines(r.result ?? "").length > 2);
-      if (!expanded && (anyTask || anyOut)) lines.push(t.fg("dim", ` ctrl+o to expand${anyOut ? " output" : " instructions"}`));
+      lines.push(...thinkingNoticeLines(t, details, width, expanded, indent));
       return fitResultLines(lines, width, expanded, 3);
     },
     invalidate() {},
@@ -186,7 +190,6 @@ function renderSearch(t: T, rows: any, expanded: boolean): Component {
         const snippet = nonblankLines(String(hit?.snippet ?? "")).join("\n");
         if (snippet) lines.push(indent + t.fg("dim", expanded ? snippet : snippet.replace(/\s+/gu, " ").trim()));
       }
-      if (!expanded && list.some(hit => hit?.snippet)) lines.push(t.fg("dim", " ctrl+o to expand"));
       return fitResultLines(lines, width, expanded, 3);
     },
     invalidate() {},
@@ -591,8 +594,8 @@ function toMessageDetails(args: any, details: any, diagnostic = details?.error):
 }
 
 /** Convert session metadata into labels; the stored IDs belong to the agent payload. */
-function toTodoDetails(args: any, details: any): TodoChecklistDetails {
-  const item = (x: any) => ({ id: Number(x?.seq ?? x?.id ?? 0), text: nonblankLines(String(x?.text ?? "")).join("\n"), done: x?.done === true });
+function toTodoDetails(args: any, details: any, expanded: boolean): TodoChecklistDetails {
+  const item = (x: any) => ({ id: Number(x?.seq ?? x?.id ?? 0), text: nonblankLines(String(x?.text ?? "")).join(expanded ? "\n" : " "), done: x?.done === true });
   const label = (x: any) => x?.name || (x?.current ? "Current session" : "Unnamed session");
   const rows: any[] = Array.isArray(details) ? details : [];
   switch (args?.op) {
@@ -698,9 +701,9 @@ function renderSpiderResultBody(
       const body = wrapBespoke(renderRememberResult(details as StageResult, expanded, adaptTheme(t)));
       return { render: (width: number) => fitResultLines([...body.render(width).filter(line => stripTerminalSequences(line).trim()), ...thinkingNoticeLines(t, details, width, expanded)], width, expanded, 3), invalidate: () => body.invalidate?.() };
     }
-    case "recall": return wrapBespoke(renderRecallResult((details as MemoryRecord[]).map(record => ({ ...record, content: nonblankLines(record.content).join("\n") })), expanded));
+    case "recall": return wrapBespoke(renderRecallResult((details as MemoryRecord[]).map(record => ({ ...record, content: nonblankLines(record.content).join(expanded ? "\n" : " ") })), expanded));
     case "todo": {
-      const d = toTodoDetails(context?.args, details);
+      const d = toTodoDetails(context?.args, details, expanded);
       const th = adaptTheme(t);
       return { render: (w: number) => renderTodoChecklist(d, { theme: th, width: w, expanded }), invalidate() {} };
     }
@@ -719,7 +722,7 @@ function renderSpiderResultBody(
     }
     case "import": return wrapBespoke(renderImportResult(details as any, expanded, t.iconStyle));
     case "control":
-      if (sub === "pending") return wrapBespoke(renderPending(details as MemoryRecord[], expanded, adaptTheme(t)));
+      if (sub === "pending") return wrapBespoke(renderPending((details as MemoryRecord[]).map(record => ({ ...record, content: nonblankLines(record.content).join(expanded ? "\n" : " ") })), expanded, adaptTheme(t)));
       if (sub === "doctor") return renderDoctor(t, details, expanded);
       if (sub === "stats") return renderControlStats(t, details, expanded);
       if (sub === "models") return renderControlModels(t, details, expanded);
@@ -865,7 +868,7 @@ export function renderSubagentDone(message: any, options: NotificationOptions, t
       return restoreCardBackground(lines, theme, background);
     },
     invalidate: () => detail.invalidate?.(),
-  }));
+  }, true));
   return cachedLines(width => box.render(width), () => box.invalidate(),
     modelName && run.model ? () => modelName(run.model!) : undefined);
 }
@@ -905,7 +908,7 @@ export function renderCommandOutput(message: any, options: NotificationOptions, 
       invalidate() {},
     }));
   } else {
-    box.addChild(flushLeft(renderSpiderResult(normalized, { expanded }, theme, context)));
+    box.addChild(flushLeft(renderSpiderResult(normalized, { expanded }, theme, context), args.action === "run"));
   }
   const runDetails = normalized.details as { runs?: RunLike[]; run?: RunLike } | undefined;
   const runs: RunLike[] = args.action === "run" ? Array.isArray(runDetails?.runs) ? runDetails.runs

@@ -2,14 +2,19 @@
 // Copyright (c) 2026 Gurupungav Narayanan
 import { createHash } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
+import * as fs from 'node:fs/promises';
 import { chmod, cp, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { afterEach, expect, test } from 'vitest';
+import { afterEach, expect, test, vi } from 'vitest';
 import * as installation from '../herdr/pane-installation.js';
 import { PANE_ENDPOINT_BOOTSTRAP, stagePaneEndpointInstallation, recordPaneInstallation, probeLocalPaneEndpoint } from '../herdr/pane-installation.js';
 import { inspectPaneInstallation } from '../herdr/pane-doctor.js';
 import { createRemotePaneInventoryReader } from '../../../herdr/src/panes/inventory.js';
 import { createPaneFolderRemoteRequest } from '../herdr/pane-folders.js';
+vi.mock('node:fs/promises', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return { ...actual, rename: vi.fn(actual.rename) };
+});
 const endpointFile = (digest: string) => `endpoints/pane-endpoint-${digest}.mjs`;
 const newStagedPath = (f: { root: string; digest: string }) => join(f.root, 'herdr', endpointFile(f.digest));
 const legacyStagedPath = (f: { packageRoot: string; digest: string }) => join(f.packageRoot, 'dist/herdr', `pane-endpoint-${f.digest}.mjs`);
@@ -166,7 +171,77 @@ test('explicit local setup stages from its owned installation and records a veri
   await expect((await import('node:fs/promises')).stat(f.registry).then(s => s.mode & 0o777)).resolves.toBe(0o600);
   expect(await stagePaneEndpointInstallation(f.root, f.packageRoot)).toEqual([]);
   expect(await readFile(f.marker).catch(() => null)).toBeNull();
-  await writeFile(staged, 'tampered'); await expect(stagePaneEndpointInstallation(f.root, f.packageRoot)).rejects.toMatchObject({ code: 'pane-endpoint-build-mismatch' });
+});
+
+test('setup quarantines a corrupted staged file and publishes a private verified replacement', async () => {
+  const f = await fixture(), staged = newStagedPath(f), directory = join(f.root, 'herdr/endpoints');
+  await writeFile(staged, 'corrupted endpoint');
+  expect(await stagePaneEndpointInstallation(f.root, f.packageRoot)).toContain(staged);
+  expect(await readFile(staged)).toEqual(await readFile(join(f.packageRoot, 'dist/herdr/pane-endpoint.mjs')));
+  const quarantined = (await readdir(directory)).filter(name => name !== `pane-endpoint-${f.digest}.mjs`);
+  expect(quarantined).toHaveLength(1);
+  expect(await readFile(join(directory, quarantined[0]), 'utf8')).toBe('corrupted endpoint');
+  expect((await stat(join(directory, quarantined[0]))).mode & 0o777).toBe(0o600);
+  expect((await stat(staged)).mode & 0o777).toBe(0o600);
+  expect((await stat(directory)).mode & 0o777).toBe(0o700);
+  await expect(probeLocalPaneEndpoint(f.root, f.packageRoot)).resolves.toBeUndefined();
+  await expect(stagePaneEndpointInstallation(f.root, f.packageRoot)).resolves.toEqual([]);
+});
+
+test('setup resumes if publication fails after quarantine', async () => {
+  const f = await fixture(), staged = newStagedPath(f), actual = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+  await writeFile(staged, 'corrupted endpoint');
+  vi.mocked(fs.rename).mockImplementation(async (from, to) => {
+    if (to === staged) throw Object.assign(new Error('publication failed'), { code: 'EIO' });
+    return actual.rename(from, to);
+  });
+  try { await expect(stagePaneEndpointInstallation(f.root, f.packageRoot)).rejects.toThrow('publication failed'); }
+  finally { vi.mocked(fs.rename).mockImplementation(actual.rename); }
+  await expect(readFile(staged)).rejects.toMatchObject({ code: 'ENOENT' });
+  const quarantine = (await readdir(join(f.root, 'herdr/endpoints'))).find(name => name.includes('.quarantine-'));
+  expect(quarantine).toBeDefined();
+  expect(await readFile(join(f.root, 'herdr/endpoints', quarantine!), 'utf8')).toBe('corrupted endpoint');
+  expect(await stagePaneEndpointInstallation(f.root, f.packageRoot)).toContain(staged);
+  await expect(probeLocalPaneEndpoint(f.root, f.packageRoot)).resolves.toBeUndefined();
+});
+
+test('doctor names the corrupted file when setup cannot quarantine it', async () => {
+  const f = await fixture(), staged = newStagedPath(f), actual = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+  await writeFile(staged, 'corrupted endpoint');
+  vi.mocked(fs.rename).mockImplementation(async (from, to) => {
+    if (from === staged) throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+    return actual.rename(from, to);
+  });
+  try {
+    await expect(stagePaneEndpointInstallation(f.root, f.packageRoot)).rejects.toMatchObject({ code: 'pane-endpoint-build-mismatch', message: expect.stringContaining(staged) });
+    const report = await inspectPaneInstallation('local', () => probeLocalPaneEndpoint(f.root, f.packageRoot));
+    expect(report.failures).toHaveLength(1);
+    expect(report.failures[0].repair).toContain(staged);
+    expect(report.failures[0].repair).toMatch(/remove/i);
+    expect(await readFile(staged, 'utf8')).toBe('corrupted endpoint');
+  } finally { vi.mocked(fs.rename).mockImplementation(actual.rename); }
+});
+
+test('doctor names a corrupted new-build file even when the registered endpoint is older', async () => {
+  const f = await fixture(), source = join(f.packageRoot, 'dist/herdr/pane-endpoint.mjs');
+  const newer = (await readFile(source, 'utf8')) + '\n// newer build';
+  await writeFile(source, newer);
+  const digest = createHash('sha256').update(newer).digest('hex'), staged = newStagedPath({ ...f, digest });
+  await writeFile(staged, 'corrupted new endpoint', { mode: 0o600 });
+  const report = await inspectPaneInstallation('local', () => probeLocalPaneEndpoint(f.root, f.packageRoot));
+  expect(report.failures).toHaveLength(1);
+  expect(report.failures[0].repair).toContain(staged);
+  expect(report.failures[0].repair).toMatch(/remove/i);
+});
+
+test('doctor names a corrupted build file before the first endpoint is registered', async () => {
+  const f = await fixture(), staged = newStagedPath(f);
+  await writeFile(f.registry, JSON.stringify({ version: 1, packageRoot: f.packageRoot }));
+  await writeFile(staged, 'corrupted endpoint');
+  const report = await inspectPaneInstallation('local', () => probeLocalPaneEndpoint(f.root, f.packageRoot));
+  expect(report.failures).toHaveLength(1);
+  expect(report.failures[0].repair).toContain(staged);
+  expect(report.failures[0].repair).toMatch(/remove/i);
 });
 
 test('endpoint planning lists publication paths without writing and recognizes an unchanged installation', async () => {
@@ -188,6 +263,18 @@ test('endpoint planning lists publication paths without writing and recognizes a
     { path: staged, bytes: source, expected: f.digest, mode: 0o600 },
     { path: f.registry, bytes: registry, expected: createHash('sha256').update(registry).digest('hex'), mode: 0o600 },
   ] });
+});
+
+test('doctor warns when the staged endpoint predates the installed build', async () => {
+  const f = await fixture(), source = join(f.packageRoot, 'dist/herdr/pane-endpoint.mjs');
+  const before = await readFile(f.registry);
+  expect(await inspectPaneInstallation('local', () => probeLocalPaneEndpoint(f.root, f.packageRoot))).toEqual({ failures: [] });
+  await writeFile(source, (await readFile(source, 'utf8')) + '\n// newer build');
+  const report = await inspectPaneInstallation('local', () => probeLocalPaneEndpoint(f.root, f.packageRoot));
+  expect(report.failures).toEqual([]);
+  expect(report.warnings).toEqual([{ item: 'pane-installation', code: 'pane-endpoint-stale', message: expect.stringMatching(/pane endpoint.*differs from the installed build/i), repair: expect.stringMatching(/rerun.*setup/i) }]);
+  expect(await readFile(f.registry)).toEqual(before);
+  expect(await readFile(f.marker).catch(() => null)).toBeNull();
 });
 
 test('local installation probe handshakes without source effects or registry writes', async () => {

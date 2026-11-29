@@ -22,12 +22,16 @@ import { createSourcePaneFolderPorts, type PaneEndpointPorts, type PaneSourceInv
 import { launchPaneViewer, openPaneConsole, renewPaneViewers, stopPaneViewer, type PaneViewPorts } from './pane-views.js';
 
 export function createPaneSourceEffects(input: {
-  config: HerdrConfig; hc: HcClient; source: PaneSourceInventoryPorts;
+  config: HerdrConfig; hc: HcClient; source: Pick<PaneSourceInventoryPorts, 'readFeed' | 'readHomeEpoch'>;
+  readSourceConfig?: () => Promise<HerdrConfig>;
   resolveOwner: PaneEndpointPorts['resolveOwner']; packageRoot: string; env: Readonly<NodeJS.ProcessEnv>;
 }): Pick<PaneEndpointPorts, 'locateFolder' | 'resolveFolder' | 'launchViewer' | 'renewViewers' | 'stopViewer' | 'openConsole' | 'closeSession'> & { readConsoles: PaneSourceInventoryPorts['readConsoles'] } {
   const { config, hc, source, resolveOwner, packageRoot, env } = input;
   const root = join(config.globalRoot, 'herdr'), argv = createArgvClient({ binary: config.core.binary, env });
   const folders = createSourcePaneFolderPorts(() => openDbReadOnly(join(config.globalRoot, 'spider.db')));
+  const paneMachines = async () => (await (input.readSourceConfig?.() ?? config)).machines.filter(machine => machine.paneSource === true);
+  const matchesMachine = (machine: HerdrConfig['machines'][number], row: Awaited<ReturnType<HcClient['machines']>>[number]) =>
+    row.name === machine.name || row.aliases.includes(machine.name) || machine.aliases.includes(row.name);
   const currentOwner = async (owner: Owner) => {
     const current = await resolveOwner(owner.sessionId, owner.generation);
     if (current.terminal.coreId !== owner.terminal.coreId || current.terminal.terminalId !== owner.terminal.terminalId || current.sessionFile !== owner.sessionFile) throw new HerdrError('stale-pane-owner', 'Source session changed');
@@ -39,7 +43,8 @@ export function createPaneSourceEffects(input: {
   };
   const targetRoute = async (coreId: string) => {
     const local = await hc.identity(); if (coreId === local.coreId) return { coreId: local.coreId, alias: null };
-    const matches = (await hc.machines()).filter(machine => machine.id === coreId && machine.state === 'connected');
+    const allowed = await paneMachines();
+    const matches = (await hc.machines()).filter(machine => machine.id === coreId && machine.state === 'connected' && allowed.some(configured => matchesMachine(configured, machine)));
     if (matches.length !== 1) throw new HerdrError('core-mismatch', 'Source view core is unavailable');
     return { coreId: matches[0].id, alias: matches[0].name };
   };
@@ -65,7 +70,8 @@ export function createPaneSourceEffects(input: {
   const runtimeBytes = () => readFile(join(packageRoot, 'dist/herdr/remote-runtime.mjs'));
   const consoleEnv = (owner: Owner, runId: RunId | null): Readonly<NodeJS.ProcessEnv> => ({ ...env, HC_TERMINAL_ID: owner.terminal.terminalId, PI_SUBAGENT_CHILD: runId ? '1' : '0', PI_SUBAGENT_RUN_ID: runId ?? undefined });
   const configuredRoute = async (machine: HerdrConfig['machines'][number]) => {
-    const matches = (await hc.machines()).filter(row => row.state === 'connected' && (row.name === machine.name || row.aliases.includes(machine.name) || machine.aliases.includes(row.name)));
+    if (!(await paneMachines()).some(source => source.name === machine.name)) throw new HerdrError('not-pane-source', 'Console core is not a pane source');
+    const matches = (await hc.machines()).filter(row => row.state === 'connected' && matchesMachine(machine, row));
     if (matches.length !== 1) throw new HerdrError('machine-changed', 'Console machine is unavailable');
     return matches[0];
   };
@@ -74,14 +80,25 @@ export function createPaneSourceEffects(input: {
     async run(value) { const selected = await configuredRoute(machine); if (selected.id !== coreId) throw new HerdrError('machine-changed', 'Console route changed'); return hc.run({ ...value, on: coreId as MachineName }); },
     fileRead: (_on, path) => hc.fileRead(coreId as MachineName, path), fileWrite: (_on, path, bytes) => hc.fileWrite(coreId as MachineName, path, bytes),
   });
-  const retainedConsoles = async (owner: Owner) => {
-    await currentOwner(owner); const feed = await source.readFeed(owner.sessionId);
+  const retainedConsoles = async (owner: Owner, scope?: { coreIds: readonly string[] } | { machineKey: string }) => {
+    await currentOwner(owner);
+    if (scope && 'coreIds' in scope && !scope.coreIds.length) return [];
+    const inScope = (machine: HerdrConfig['machines'][number], coreId: string): boolean => !scope ||
+      ('coreIds' in scope ? scope.coreIds.includes(coreId) : scope.machineKey === machine.name || scope.machineKey === coreId);
+    let candidates = await paneMachines();
+    if (scope && candidates.length) {
+      const enrolled = await hc.machines();
+      candidates = candidates.filter(machine => enrolled.some(row => matchesMachine(machine, row) && inScope(machine, row.id)));
+    }
+    if (!candidates.length) return [];
+    const feed = await source.readFeed(owner.sessionId);
     const ids: Array<RunId | null> = [null, ...(feed?.runs.rows.map(run => run.id) ?? [])];
-    if (!config.machines.length) return [];
     const bytes = await runtimeBytes(), found = [];
-    if (ids.length * config.machines.length > 256) throw new HerdrError('console-inventory-limit', 'Console inventory exceeded its bound');
-    for (const machine of config.machines) {
-      const route = await configuredRoute(machine), client = boundConsoleClient(machine, route.id);
+    if (ids.length * candidates.length > 256) throw new HerdrError('console-inventory-limit', 'Console inventory exceeded its bound');
+    for (const machine of candidates) {
+      const route = await configuredRoute(machine);
+      if (!inScope(machine, route.id)) continue;
+      const client = boundConsoleClient(machine, route.id);
       for (const runId of ids) {
         if (runId && !await ownsRun(owner, runId)) continue;
         const request = { owner, on: machine.name, target: { ...machine.runtime, on: machine.name, environment: {}, nodePath: machine.nodePath ?? '', runtimePath: runtimeInstallPath(machine.runtime.directory, bytes), runtimeSha256: createHash('sha256').update(bytes).digest('hex') }, source: { kind: 'code' as const, language: 'shell' as const, code: '' } };
@@ -92,7 +109,7 @@ export function createPaneSourceEffects(input: {
     await currentOwner(owner); return found;
   };
   const findConsole = async (owner: Owner, consoleId: ConsoleId, machineKey?: string) => {
-    const matches = (await retainedConsoles(owner)).filter(console => console.consoleId === consoleId && (machineKey === undefined || console.machine.name === machineKey || console.route.id === machineKey));
+    const matches = (await retainedConsoles(owner, machineKey === undefined ? undefined : { machineKey })).filter(console => console.consoleId === consoleId);
     if (matches.length !== 1) throw new HerdrError('console-identity-mismatch', 'Source console is unavailable'); return matches[0];
   };
   const mirrorLease = async (console: Pick<Awaited<ReturnType<typeof findConsole>>, 'machine' | 'route'>, lease: { leaseId: string }, bytes: Buffer) => {
@@ -160,25 +177,33 @@ export function createPaneSourceEffects(input: {
     },
     async publishLease(lease) {
       if (!lease.consoleId) return;
+      const coreId = lease.target?.coreId;
       if (lease.state === 'stopped' || lease.expiresAt === 0) {
-        for (const machine of config.machines) {
-          const route = await configuredRoute(machine);
-          if (!lease.target || route.id === lease.target.coreId) await mirrorLease({ machine, route }, lease, Buffer.from(JSON.stringify(lease)));
+        if (!coreId) return; // An unbound launch cannot authorize cleanup on any remote core.
+        const route = await targetRoute(coreId);
+        const enrolled = (await hc.machines()).find(row => row.id === route.coreId && row.state === 'connected');
+        const candidates = enrolled ? (await paneMachines()).filter(machine => matchesMachine(machine, enrolled)) : [];
+        if (candidates.length === 1) {
+          const machine = candidates[0], selected = await configuredRoute(machine);
+          if (selected.id === coreId) await mirrorLease({ machine, route: selected }, lease, Buffer.from(JSON.stringify(lease)));
         }
         return;
       }
-      const owner = await resolveOwner(lease.sessionId, lease.generation), console = await findConsole(owner, lease.consoleId);
+      if (!coreId) return;
+      const owner = await resolveOwner(lease.sessionId, lease.generation), console = await findConsole(owner, lease.consoleId, coreId);
       await mirrorLease(console, lease, Buffer.from(JSON.stringify(lease)));
     },
   };
   return {
     ...folders,
-    async readConsoles(owner) {
+    async readConsoles(owner, consoleCores) {
       try {
-        const retained = await retainedConsoles(owner);
-        const live = await createPaneConsoleDiscovery({ hc, validateOwner: owner => currentOwner(owner).then(() => true, () => false), ownsRun, readFacts })(owner);
+        const retained = await retainedConsoles(owner, consoleCores === undefined ? undefined : { coreIds: consoleCores });
+        if (!retained.length) return [];
+        const names = new Set(retained.map(console => console.machine.name));
+        const live = await createPaneConsoleDiscovery({ hc, validateOwner: owner => currentOwner(owner).then(() => true, () => false), includesMachine: name => names.has(name), ownsRun, readFacts })(owner);
         if (!live) return null;
-        return retained.map(console => ({ consoleId: console.consoleId, machineKey: console.machineKey, name: console.name, target: live.find(target => target.consoleId === console.consoleId) ?? null } satisfies PaneConsoleRow));
+        return retained.map(console => ({ consoleId: console.consoleId, machineKey: console.route.id, name: console.name, target: live.find(target => target.consoleId === console.consoleId) ?? null } satisfies PaneConsoleRow));
       } catch { return null; }
     },
     launchViewer: (_owner, request) => launchPaneViewer(request, views),

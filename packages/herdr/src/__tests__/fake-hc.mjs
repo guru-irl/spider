@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { readFileSync, appendFileSync, statSync, watchFile, unwatchFile, writeFileSync, mkdirSync, existsSync, renameSync, openSync, closeSync, unlinkSync, realpathSync } from 'node:fs';
+import { readFileSync, appendFileSync, statSync, watchFile, unwatchFile, writeFileSync, mkdirSync, existsSync, renameSync, openSync, closeSync, realpathSync } from 'node:fs';
 import { StringDecoder } from 'node:string_decoder';
 import { spawn } from 'node:child_process';
 import { createServer, connect } from 'node:net';
@@ -305,8 +305,7 @@ async function daemonMode() {
     if (argv[0] !== 'events' && argv[0] !== 'attach') { const chunks = []; for await (const c of process.stdin) chunks.push(c); input = Buffer.concat(chunks); }
     if (argv[0] === 'server' && argv[1] === 'start') {
       const deadline = Date.now() + 5000; let spawned = false;
-      // bind creates the inode before listen can accept a connection. An old
-      // stopping daemon can also leave its inode here until shutdown completes.
+      // bind creates the inode before listen can accept a connection.
       while (!await listening() && Date.now() < deadline) {
         if (!existsSync(socketPath) && !spawned) {
           const log = openSync(`${root}/daemon.log`, 'a');
@@ -426,9 +425,12 @@ async function daemonMode() {
         }
         if (args[0] === 'server') {
           if (args[1] === 'stop') {
+            // Node unlinks the socket when closing the listener, before the
+            // connections drain. The path may belong to a new daemon by then.
+            server.close(() => process.exit(0));
             reply(s, {}); unwatchFile(`${root}/events.jsonl`); for (const c of remoteChannels.values()) c.destroy();
             for (const child of payloads.values()) { try { process.kill(-child.pid, 'SIGHUP'); } catch {} }
-            for (const sub of subscribers) sub.end(); server.close(() => { try { unlinkSync(socketPath); } catch {} process.exit(0); });
+            for (const sub of subscribers) sub.end();
           } else reply(s, { core: { id: state.coreId, name: 'fixture' }, version: '0.1.16', pid: process.pid, holders: [] });
         } else if (args[0] === 'events') {
           subscribers.add(s); s.on('close', () => subscribers.delete(s)); s.write(JSON.stringify({ channel: null, seq: state.seq, terminals: state.terminals }) + '\n');
@@ -493,6 +495,6 @@ async function daemonMode() {
   });
   const heartbeat = setInterval(() => { for (const s of subscribers) s.write(JSON.stringify({ jsonrpc: '2.0', method: 'heartbeat', params: { seq: state.seq } }) + '\n'); }, 15000);
   server.on('close', () => { clearInterval(heartbeat); clearInterval(watchdog); }); mkdirSync(dirname(socketPath), { recursive: true }); server.listen(socketPath);
-  process.on('SIGTERM', () => { for (const child of payloads.values()) { try { process.kill(-child.pid, 'SIGHUP'); } catch {} } try { unlinkSync(socketPath); } catch {} process.exit(0); });
+  process.on('SIGTERM', () => { for (const child of payloads.values()) { try { process.kill(-child.pid, 'SIGHUP'); } catch {} } server.close(); process.exit(0); });
   await new Promise(() => {});
 }

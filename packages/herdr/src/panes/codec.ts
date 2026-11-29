@@ -189,7 +189,11 @@ export function parseRemotePaneRequest(value: unknown): RemotePaneRequest {
   const base = { version: 1 as const };
   switch (r.op) {
     case 'handshake': check('protocol', 'buildDigest'); return { ...base, op: r.op, protocol: paneNumber(r.protocol), buildDigest: digest(r.buildDigest) };
-    case 'list': check('cursor'); return { ...base, op: r.op, cursor: nullable(r.cursor, cursor) };
+    case 'list': {
+      check('cursor', 'consoleCores');
+      const consoleCores = r.consoleCores === undefined ? undefined : list(r.consoleCores, core => paneId(core) as CoreId);
+      return { ...base, op: r.op, cursor: nullable(r.cursor, cursor), ...(consoleCores === undefined ? {} : { consoleCores }) };
+    }
     case 'locate-folder': check('cwd'); return { ...base, op: r.op, cwd: panePath(r.cwd) };
     case 'resolve-folder': check('repoKey', 'workspaceId', 'relativeCwd'); return { ...base, op: r.op, repoKey: paneText(r.repoKey), workspaceId: paneText(r.workspaceId), relativeCwd: relativeCwd(r.relativeCwd) };
     case 'launch-viewer': check('sessionId', 'generation', 'runId', 'leaseId'); return { ...base, op: r.op, ...session(), runId: paneId(r.runId) as RunId, leaseId: paneId(r.leaseId) };

@@ -25,5 +25,5 @@ export function readSpiderStats(sessionId: string, fresh: boolean, db?: Db): Pic
 }
 
 export function countVisitCompactions(session: Session, since: number): number {
-  return session.getBranch().filter(entry => entry.type === "compaction" && Date.parse(entry.timestamp) >= since).length;
+  return session.getEntries().filter(entry => entry.type === "compaction" && Date.parse(entry.timestamp) >= since).length;
 }

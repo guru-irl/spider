@@ -106,9 +106,7 @@ function fixture(options: { cwd?: string; session?: SessionManager; mode?: Exten
     },
   } as unknown as ExtensionContext;
   const terminal = { restored: false, width: () => 120, isRestored: () => terminal.restored, write: (text: string) => printed.push(text) };
-  const readVisitUsage = vi.fn(async () => ({ credits: 1.53, calls: 2, unpricedCalls: 0,
-    input: 10, cacheRead: 20, cacheWrite: 30, output: 9, reasoning: null }));
-  registerIntro(pi, { admitted: () => options.admitted ?? true, piVersion: "1.5.2", terminal, readVisitUsage });
+  registerIntro(pi, { admitted: () => options.admitted ?? true, piVersion: "1.5.2", terminal });
   const emit = (type: string, details: object) => handlers.get(type)?.({ type, ...details }, ctx);
   const start = (reason = "startup") => emit("session_start", { reason });
   const shutdown = (reason = "quit") => emit("session_shutdown", { reason });
@@ -118,7 +116,7 @@ function fixture(options: { cwd?: string; session?: SessionManager; mode?: Exten
     if (!isError) writeFileSync(join(cwd, path), content);
     await emit("tool_result", { toolName, toolCallId, input, isError });
   }
-  return { cwd, session, terminal, printed, readVisitUsage, commands, shortcuts,
+  return { cwd, session, terminal, printed, commands, shortcuts,
     get header() { return component; }, get overlay() { return overlay; }, start, shutdown, change,
     setPrompt(value: string) { prompt = value; },
     discoverSkill() { contributedSkills = true; prompt += "\nPlugin skill details."; },
@@ -127,6 +125,79 @@ function fixture(options: { cwd?: string; session?: SessionManager; mode?: Exten
     pressResources: () => shortcuts.get("alt+o")?.(ctx),
   };
 }
+
+function addAssistant(session: SessionManager, model: string, input: number, output: number) {
+  session.appendMessage({ role: "assistant", content: [{ type: "text", text: "Fixture" }], api: "openai-responses",
+    provider: "github-copilot", model, usage: { input, output, cacheRead: 0, cacheWrite: 0, totalTokens: input + output,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "stop", timestamp: Date.now() });
+}
+
+it("prints only this visit's assistant usage without relying on cached totals", async () => {
+  const f = fixture();
+  addAssistant(f.session, "gpt-6.1-sol", 100_000, 0);
+  for (const entry of f.session.getEntries()) entry.timestamp = "2000-01-01T00:00:00.000Z";
+  f.session.appendSessionInfo("Visit title");
+  await f.start("resume");
+  addAssistant(f.session, "gpt-6.1-sol", 10_000, 0); // 2 AIC at the public rate.
+  addAssistant(f.session, "unknown-model", 500, 20);
+  f.terminal.restored = true;
+  await f.shutdown();
+  const text = stripTerminalSequences(f.printed[0]!);
+  expect(text).toContain("Visit title");
+  expect(text).toMatch(/AI credits\s+2\.0 AIC/);
+  expect(text).not.toMatch(/[~≥]\S* AIC/u);
+  expect(text).toMatch(/Tokens in\s+10\.5k/);
+  expect(text).toMatch(/Tokens out\s+20/);
+  expect(text).not.toMatch(/Docked|unavailable|\?/u);
+});
+
+it.each([
+  [36_450, "7.3 AIC"], // 7.29 AIC with one unpriced call: the same compact value the footer shows.
+  [1, "<0.1 AIC"], // A positive partial amount is not an invented zero.
+])("shows a plain compact amount for a partly priced visit with %i priced input tokens", async (input, expected) => {
+  const f = fixture();
+  await f.start();
+  addAssistant(f.session, "gpt-6.1-sol", input, 0);
+  addAssistant(f.session, "unknown-model", 1, 0);
+  f.terminal.restored = true; await f.shutdown();
+  const text = stripTerminalSequences(f.printed[0]!);
+  expect(text).toMatch(new RegExp(`AI credits\\s+${expected.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")}`, "u"));
+  expect(text).not.toMatch(/[~≥]\S* AIC/u);
+});
+
+it("counts compactions and assistant calls on branches visited before tree navigation", async () => {
+  const f = fixture();
+  await f.start();
+  const root = addTurn(f.session, "Before branching");
+  addAssistant(f.session, "gpt-6.1-sol", 10_000, 0);
+  f.session.appendCompaction("An abandoned summary", root, 10);
+  f.session.branch(root);
+  addAssistant(f.session, "gpt-6.1-sol", 10_000, 0);
+  f.terminal.restored = true; await f.shutdown();
+  const text = stripTerminalSequences(f.printed[0]!);
+  expect(text).toMatch(/AI credits\s+4\.0 AIC/);
+  expect(text).toMatch(/Tokens in\s+20\.0k/);
+  expect(text).toMatch(/Compactions\s+1/);
+});
+
+it("keeps observed token counts but omits credits for entirely unpriced calls", async () => {
+  const f = fixture();
+  await f.start(); addAssistant(f.session, "unknown-model", 500, 20);
+  f.terminal.restored = true; await f.shutdown();
+  const text = stripTerminalSequences(f.printed[0]!);
+  expect(text).not.toMatch(/AI credits|unavailable|\?/u);
+  expect(text).toMatch(/Tokens in\s+500/);
+  expect(text).toMatch(/Tokens out\s+20/);
+});
+
+it("omits usage and compactions for a zero-call visit", async () => {
+  const f = fixture();
+  await f.start(); f.terminal.restored = true; await f.shutdown();
+  const text = stripTerminalSequences(f.printed[0]!);
+  expect(text).toContain("Session ended");
+  expect(text).toMatch(/Changes\s+\+0 −0/);
+  expect(text).not.toMatch(/AI credits|Tokens in|Tokens out|Compactions|Docked|unavailable|\?/u);
+});
 
 it("offers spin, counterweight and weave in the config picker and defaults to spin", () => {
   const field = getField("ui.intro");
@@ -195,7 +266,6 @@ describe("interactive intro lifecycle", () => {
     expect(f.overlay).toBeUndefined();
     if (kind === "child") { expect(f.commands.has("resources")).toBe(false); expect(f.shortcuts.has("alt+o")).toBe(false); }
     expect(f.printed).toEqual([]);
-    expect(f.readVisitUsage).not.toHaveBeenCalled();
   });
 
   it("opens the shared reader from the box, Alt+O and /resources without taking Ctrl+O", async () => {
@@ -254,7 +324,6 @@ describe("interactive intro lifecycle", () => {
     await f.start(); f.terminal.restored = reason !== "signal";
     await f.shutdown(reason === "signal" ? "quit" : reason);
     expect(f.printed).toEqual([]);
-    expect(f.readVisitUsage).not.toHaveBeenCalled();
     if (reason === "reload") { await f.start("reload"); await f.shutdown("new"); }
   });
 
@@ -272,19 +341,19 @@ describe("interactive intro lifecycle", () => {
     await f.change("write", "c", "new.txt", "two\nmore\n");
     await f.change("write", "d", "failed.txt", "ignored\n", true);
     await f.change("bash", "e", "shell.txt", "ignored\n");
+    addAssistant(f.session, "gpt-6.1-sol", 60, 9);
     f.terminal.restored = true;
     await f.shutdown(); await f.shutdown();
     expect(f.printed).toHaveLength(1);
     const text = stripTerminalSequences(f.printed[0]!);
     expect(text).toMatch(/Changes\s+\+3 −1/);
-    expect(text).toMatch(/AI credits\s+~1\.53 \(\d+s, cached\)/);
-    expect(text).toMatch(/Tokens in\s+60 \(20 cached, 30 written\)/);
+    expect(text).toMatch(/AI credits\s+<0\.1 AIC/);
+    expect(text).toMatch(/Tokens in\s+60 \(0 cached, 0 written\)/);
     expect(text).toMatch(/Tokens out\s+9/);
     expect(text).not.toMatch(/[↑↓]/u);
     expect(text).not.toContain("reasoning");
     expect(text).toMatch(/Compactions\s+1/);
     expect(text).not.toMatch(/pi --session/);
-    expect(f.readVisitUsage).toHaveBeenCalledExactlyOnceWith(f.session.getSessionId(), expect.any(Number), expect.any(Number));
   });
 
   it("continues the visit across reload and excludes a file edited outside the tracked tools", async () => {

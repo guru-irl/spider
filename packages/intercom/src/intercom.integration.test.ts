@@ -3918,7 +3918,7 @@ test("subagent result intercom events wake the current orchestrator session", as
   assert.deepEqual(deliveryAcks, [{ requestId: "result-1", delivered: true }]);
 });
 
-test("async ask can be replied to later from the single pending ask fallback", { concurrency: false }, async () => {
+test("async ask can be replied to from its current prompt message", { concurrency: false }, async () => {
   const { planner, orchestrator, cleanup } = await setupClients();
   const replyTracker = new ReplyTracker();
 

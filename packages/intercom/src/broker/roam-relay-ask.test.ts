@@ -4,7 +4,7 @@ import net from "node:net";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
-import { buildIntercom } from "../../../../scripts/build-intercom.mjs";
+import { buildIntercomFixture as buildIntercom } from "../../../../scripts/test-bundle-fixtures.mjs";
 import type { RelayTarget } from "../relay-protocol.js";
 import { v0BrokerOrigin, type V0AgentRequest, type V0Delivery, type V0Endpoint, type V0Text } from "../roam-v0.js";
 import { startTestBroker, stopTestBroker, testBrokerEnv, testTmpDir } from "../test-support.js";

@@ -16,7 +16,7 @@ import { registerIntercomOnce } from "@spider/intercom/single-instance";
 import { startTestBroker, stopTestBroker, testBrokerEnv, testTmpDir } from "@spider/intercom/test-support";
 import type { LocalSessionInfo } from "@spider/intercom/types";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
-import { buildIntercom } from "../../../../scripts/build-intercom.mjs";
+import { buildIntercomFixture as buildIntercom } from "../../../../scripts/test-bundle-fixtures.mjs";
 import type { Peer, Transport } from "../contracts";
 import { createV0Intercom, createV0RelayForwarder } from "../relocate/intercom";
 import { routeV0Relay } from "../relocate/intercom-relay-route";

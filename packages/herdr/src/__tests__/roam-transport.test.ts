@@ -9,7 +9,7 @@ import { posix, join } from 'node:path';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { migrate, openDb } from '@spider/db-core';
-import { buildRoamEntries } from '../../../../scripts/build-roam.mjs';
+import { buildRoamFixture as buildRoamEntries } from '../../../../scripts/test-bundle-fixtures.mjs';
 import { openJournal } from '../../../roam/src/journal.js';
 import { createByteDaemonFixture, createClientFixture } from './testutil.js';
 

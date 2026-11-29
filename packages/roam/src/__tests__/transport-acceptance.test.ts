@@ -7,7 +7,7 @@ import { migrate, openDb } from "@spider/db-core";
 import { createExportPolicy } from "@spider/db-core/roam/event-policy";
 import { exportBatch } from "@spider/db-core/roam/export";
 import { enableMemoryCapture } from "@spider/db-core/roam/seed";
-import { buildRoamEntries } from "../../../../scripts/build-roam.mjs";
+import { buildRoamFixture as buildRoamEntries } from "../../../../scripts/test-bundle-fixtures.mjs";
 import { stageArtifact, transferArtifact } from "../artifacts";
 import { DEFAULT_LIMITS, type Operation, type Peer } from "../contracts";
 import { openJournal } from "../journal";

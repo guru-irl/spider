@@ -1,5 +1,6 @@
 import { truncateToWidth } from "@earendil-works/pi-tui";
 import { icon as uiIcon } from "../icons.js";
+import { terminalOutput } from "./terminal-output.js";
 import { cardDetailIndent, fitResultLines, resultTrimmer, statusIcon } from "./types.js";
 import type { ExecDetails, RenderCtx } from "./types.js";
 
@@ -14,13 +15,13 @@ function outputRows(details: ExecDetails, ctx: RenderCtx, collapsed: string[]): 
   const { theme, width } = ctx;
   const indent = cardDetailIndent(theme.iconStyle);
   const full = ctx.expanded ? details.expandedOutput : undefined;
-  if (!full) return collapsed.map((p) => truncateToWidth(`${indent}${theme.fg("toolOutput", p)}`, width, ""));
+  if (!full) return collapsed.map((p) => truncateToWidth(`${indent}${theme.fg("toolOutput", terminalOutput(p))}`, width, ""));
   const rows: string[] = [];
   if (full.hidden) rows.push(`${indent}${theme.fg("muted", `… ${full.hidden} earlier output line${full.hidden === 1 ? "" : "s"} hidden`)}`);
   let stream: "stdout" | "stderr" | undefined;
   for (const entry of full.rows) {
     if (entry.stream === "stderr" && stream !== "stderr") rows.push(indent + theme.fg("muted", "stderr:"));
-    rows.push(indent + theme.fg("toolOutput", entry.text));
+    rows.push(indent + theme.fg("toolOutput", terminalOutput(entry.text)));
     stream = entry.stream;
   }
   if (full.partial) {
@@ -62,7 +63,7 @@ export function renderExecResult(details: ExecDetails, ctx: RenderCtx): string[]
   if (details.running) {
     out.push(trim(`${cardDetailIndent(theme.iconStyle)}${theme.fg("muted", `${uiIcon(theme.iconStyle, "running")} running…`)}`, width, ""));
     for (const p of details.preview ?? []) {
-      out.push(trim(`${cardDetailIndent(theme.iconStyle)}${theme.fg("toolOutput", p)}`, width, ""));
+      out.push(trim(`${cardDetailIndent(theme.iconStyle)}${theme.fg("toolOutput", terminalOutput(p))}`, width, ""));
     }
     return fitResultLines(out, width, expanded, 3);
   }

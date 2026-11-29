@@ -81,6 +81,7 @@ export interface PaneServiceSnapshot {
   targetFacts: Readonly<Record<string, PaneTerminalFacts>>;
 }
 export type PaneServiceReply = PaneServiceSnapshot | { version: 1; kind: 'outcome'; outcome: PaneActionOutcome };
+export interface PaneServiceErrorReply { version: 1; kind: 'error'; code: string }
 export interface LegacySlot { session: string; space: string; tab: string }
 export interface LegacyLaunchFailure { attempts: number; retryable: boolean }
 export interface LegacyAttempt {

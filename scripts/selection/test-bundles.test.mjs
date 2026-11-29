@@ -175,7 +175,7 @@ test('publishes pre-tree-shake inputs, direct reads, and renamed executable byte
   assert.deepEqual(Object.keys(relocated.selected), [aliasTest, testFile, inventoryTest]);
 });
 
-test('npm-prepared roam and intercom match Vitest builds and reuse their stamps', t => {
+test('npm-prepared fixtures match Vitest builds and reuse their stamps', t => {
   const scratch = resolve('.spider/scratch'); mkdirSync(scratch, { recursive: true });
   const root = mkdtempSync(join(scratch, 'selection-env-'));
   t.after(() => rmSync(root, { force: true, recursive: true }));
@@ -219,8 +219,25 @@ test('npm-prepared roam and intercom match Vitest builds and reuse their stamps'
           build: () => { throw new Error('prepared artifact was not reused'); } });`, vitest);
       assert.deepEqual(tree(compared), tree(built), `${kind} output differs between build environments`);
     }
+    const preparedRuntime = join(root, 'prepare/runtime'), comparedRuntime = join(root, 'vitest/runtime');
+    const preparedFile = join(preparedRuntime, 'remote-runtime.mjs'), comparedFile = join(comparedRuntime, 'remote-runtime.mjs');
+    mkdirSync(comparedRuntime, { recursive: true });
+    const herdrPrepare = { ...prepare, npm_lifecycle_event: 'build:herdr', npm_lifecycle_script: 'node scripts/build-herdr.mjs' };
+    execute(`const { build } = await import('vite'), h = await import(${JSON.stringify(helper)});
+      await build({ configFile: ${JSON.stringify(resolve('vite.herdr.config.mjs'))}, mode: 'remote-runtime',
+        build: { outDir: ${JSON.stringify(preparedRuntime)}, emptyOutDir: false } });
+      await h.stampFixture({ ...await h.testBundleOptions('runtime'), prebuilt: ${JSON.stringify(preparedFile)} });`, herdrPrepare);
+    execute(`const { build } = await import('vite'), { writeFile } = await import('node:fs/promises'), h = await import(${JSON.stringify(helper)});
+      const built = await build({ configFile: ${JSON.stringify(resolve('vite.herdr.config.mjs'))}, mode: 'remote-runtime',
+        logLevel: 'error', build: { write: false, emptyOutDir: false } });
+      const entry = (Array.isArray(built) ? built : [built]).flatMap(result => result.output).find(chunk => chunk.type === 'chunk' && chunk.isEntry);
+      if (!entry) throw new Error('Runtime build returned no entry');
+      await writeFile(${JSON.stringify(comparedFile)}, entry.code);
+      await h.cacheFixture({ ...await h.testBundleOptions('runtime'), prebuilt: ${JSON.stringify(preparedFile)},
+        build: () => { throw new Error('prepared runtime was not reused'); } });`, vitest);
+    assert.deepEqual(tree(comparedRuntime), tree(preparedRuntime), 'runtime output differs between build environments');
     const events = readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-    assert.deepEqual(events.map(event => [event.kind, event.action]), [['roam', 'prebuilt'], ['intercom', 'prebuilt']]);
+    assert.deepEqual(events.map(event => [event.kind, event.action]), [['roam', 'prebuilt'], ['intercom', 'prebuilt'], ['runtime', 'prebuilt']]);
   } finally {
     execute(`const { cleanupLocalTestBundles } = await import(${JSON.stringify(helper)}); await cleanupLocalTestBundles();`, vitest);
   }

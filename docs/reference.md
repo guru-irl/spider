@@ -241,11 +241,11 @@ Common defaults include `organism.enabled:true`, `subagents.childMode:"rpc"`, an
 
 `ui.intro` sets the opening animation when the startup header next appears:
 
-- `spin` (default): a tiny spider spins the web and climbs out.
+- `spin` (default): a tiny purple spider spins a white web and climbs out.
 - `counterweight`: Hinge drops, swings, and settles on its thread.
-- `weave`: the web grows from its center without a spider.
+- `weave`: the white web grows from its center without a spider.
 
-With reduced motion, the header shows the selected animation's final frame immediately.
+The animation appears to the right of the intro text, or below it in narrow terminals. With reduced motion, the header shows the selected animation's final frame immediately.
 
 `ui.updateNotice` controls update notices in the startup header. `intro` (default) puts pi version and package updates below **Loaded resources** instead of in the transcript. `off` hides both notices without stopping the checks. The setting applies the next time Spider mounts the header. If the header is unavailable or Spider does not recognize pi's notification method, pi keeps its stock notice.
 

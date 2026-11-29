@@ -1,8 +1,8 @@
 import * as processApi from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import { openDb } from "@spider/db-core";
+import { migrate, openDb } from "@spider/db-core";
 import { createReplica } from "@spider/db-core/testutil";
 import { createExportPolicy } from "@spider/db-core/roam/event-policy";
 import { exportBatch } from "@spider/db-core/roam/export";
@@ -108,25 +108,28 @@ async function fixture({ at = box, adopted = false }: { at?: string; adopted?: b
   const hubConfig: RoamConfig = { enabled: true, role: "hub", machineId: mac, hubMachineId: mac, peers: [peer], discoveryRoots: [],
     coreUnit: "fixture", syncMs: 120_000, limits: { ...DEFAULT_LIMITS, retryDelaysMs: [] }, intercom: disabledIntercom() };
   const boxConfig: RoamConfig = { ...hubConfig, machineId: box, role: "box", peers: [] };
-  // Stand in for the Mac Pi's startup upsert (packages/host/src/hooks.ts:149-158).
-  source.db.prepare("INSERT INTO sessions(id,started_at) VALUES (?,1)").run(id);
-  seedSession(source.db, id, 7, key, DEFAULT_LIMITS.hardBatchBytes);
-  const batch = await exportBatch(source.db, { after: 0, targetBytes: DEFAULT_LIMITS.targetBatchBytes, batchId: "session-start-source" },
-    createExportPolicy((_file, machineId) => ({ machineId, reference: "unavailable" })));
-  try {
-    const incoming = createStorePort(at === box ? boxConfig : hubConfig, target.db, { unmappedWorktree: key });
+  const projectFile = join(cwd, ".spider", "project.db");
+  if (at === mac) {
+    // Stand in for Pi's startup upsert. Local activation seeds the mapped checkout below.
+    mkdirSync(dirname(projectFile), { mode: 0o700 });
+    const project = openDb(projectFile);
     try {
-      if (at === mac) {
-        await expect(incoming.accept(key, batch)).rejects.toThrow("Unexpected roaming batch sender");
-        await incoming.accept(key, batch, "local-worktree");
-      } else {
-        await incoming.accept(key, batch);
-      }
-    } finally { incoming.close(); }
-  } finally { unlinkSync(batch.file); }
+      migrate(project, "worktree", { machineId: mac, globalRoot: hub.root });
+      project.prepare("INSERT INTO sessions(id,started_at) VALUES (?,1)").run(id);
+    } finally { project.close(); }
+  } else {
+    source.db.prepare("INSERT INTO sessions(id,started_at) VALUES (?,1)").run(id);
+    seedSession(source.db, id, 7, key, DEFAULT_LIMITS.hardBatchBytes);
+    const batch = await exportBatch(source.db, { after: 0, targetBytes: DEFAULT_LIMITS.targetBatchBytes, batchId: "session-start-source" },
+      createExportPolicy((_file, machineId) => ({ machineId, reference: "unavailable" })));
+    try {
+      const incoming = createStorePort(boxConfig, target.db, { unmappedWorktree: key });
+      try { await incoming.accept(key, batch); } finally { incoming.close(); }
+    } finally { unlinkSync(batch.file); }
+  }
   await mapRepository(target.db, { repoKey: placement.repoKey, path: cwd });
   await mapWorkspace(target.db, { repoKey: placement.repoKey, workspaceId: placement.workspaceId, path: cwd });
-  const checkout = openDb(join(cwd, ".spider", "project.db"), { fileMustExist: true });
+  const checkout = openDb(projectFile, { fileMustExist: true });
   cleanups.push(() => checkout.close());
   const member = () => checkout.prepare("SELECT state,epoch FROM roam_sessions WHERE session_id=?").get(id);
   vi.stubEnv("SPIDER_GLOBAL_ROOT", hub.root);
@@ -223,6 +226,7 @@ async function fixture({ at = box, adopted = false }: { at?: string; adopted?: b
   advance(0); // Drain the setup sync's contact snapshot (which had no pending operation).
   const request: StartRequest = { operationId: "start-8", sessionId: id, machineId: at, homeEpoch: 8 };
   return { runtime, targetRuntime, hub, hubConfig, cache, stopped, request, clock, advance, member, calls, activations, launches, inspections, proof, saveStop, placement, terminalRecord,
+    localImportReceipts: () => checkout.prepare("SELECT batch_id FROM roam_receipts WHERE peer_machine=?").all(mac),
     rpc(fn: typeof beforeRpc) { beforeRpc = fn; },
     beforeSpawn(fn: typeof beforeSpawnCheck) { beforeSpawnCheck = fn; },
     admit() { admitted = true; },
@@ -384,6 +388,8 @@ it("starts on the Mac at the next epoch and only explicit Start restarts that ep
   expect(await f.runtime.startSession({ ...f.request, operationId: "start-9", homeEpoch: 9 })).toMatchObject({ outcome: "complete", homeEpoch: 9 });
   expect(f.launches).toHaveLength(2);
   expect(f.calls).toEqual([]);
+  expect(f.launches.map(launch => launch.membership)).toEqual([{ state: "active", epoch: 9 }, { state: "active", epoch: 9 }]);
+  expect(f.localImportReceipts()).toEqual([]);
 });
 
 it("a pending Mac Start records late admission without another launch or request", async () => {

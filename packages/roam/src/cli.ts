@@ -94,7 +94,7 @@ Exit codes: 0 complete, 1 refused, 2 invalid arguments, 3 durable pending, recon
 `;
 
 function clean(value: string): string { return value.replace(/[\u0000-\u001f\u007f]/g, "?"); }
-type CommandIO = { out(text: string): void; err(text: string): void };
+type CommandIO = { out(text: string): void; err(text: string): void; diagnostic?(message: string): void };
 function outcome(code: 0 | 1 | 2 | 3, reason: string, value: unknown = null): Outcome<unknown> {
   return { code, reason, operationId: "", home: null, epoch: null, repairCommand: null, value };
 }
@@ -286,8 +286,11 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
       return result.code;
     }
     const value = result.information || result.issues ? { information: result.information, issues: result.issues } : null;
+    const message = result.message.split("\n").map(clean).join("\n");
+    // In-process callers can capture the local text without widening the public JSON outcome.
+    if (json && result.code !== 0) io.diagnostic?.(message);
     return emitOutcome(io, { ...outcome(result.code, result.reason, value),
-      ...(result.repairCommand ? { repairCommand: result.repairCommand } : {}) }, json, `${result.message.split("\n").map(clean).join("\n")}\n`);
+      ...(result.repairCommand ? { repairCommand: result.repairCommand } : {}) }, json, `${message}\n`);
   }
   if (argv[0] === "roam" && (argv[1] === "stop" || argv[1] === "start")) {
     const { json, control } = parseSessionAction(argv);

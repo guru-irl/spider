@@ -23,7 +23,7 @@ import { withProcessLock, writePrivateJson } from "@spider/herdr/sessions/regist
 import { shellQuote } from "@spider/herdr/sessions/launch-environment";
 import type { Diagnostic, Operation, Peer, RoamConfig, Transport } from "./contracts";
 import { requestHubControl } from "./control-socket";
-import { assertCompatibleConsumers } from "./diagnostics";
+import { LEGACY_MOVE_UPGRADE_ADVICE, assertCompatibleConsumers } from "./diagnostics";
 import { hubCoreSelection, hubServiceExists, hubServiceFile, installHubService, removeHubService, type LaunchdPorts } from "./launchd";
 import { createLocalDiagnosticPorts, isPendingLaunchDiagnostic, localPendingLaunchDiagnostics } from "./local-diagnostics";
 import { homeChangeInProgress, loadHerdrConfig } from "./production-hub";
@@ -221,8 +221,8 @@ export async function configureV0Service(root: string, enabled: boolean, options
       } else if (config.role === "hub") {
         const pending = readPendingMoves(join(root, "roam", "journal.db"));
         issues = pending?.map(({ operationId }) => ({ severity: "warning", reason: `legacy-move-pending:${operationId}`,
-          detail: `Legacy move ${operationId} is still recorded as pending.`, repairCommand: `spider roam cancel ${operationId}` })) ?? [
-          { severity: "warning", reason: "legacy-move-check-unavailable", detail: "Could not check for pending legacy moves.", repairCommand: "spider roam doctor" },
+          detail: `Legacy move ${operationId} is still recorded as pending. ${LEGACY_MOVE_UPGRADE_ADVICE}`, repairCommand: "spider roam doctor" })) ?? [
+          { severity: "warning", reason: "legacy-move-check-unavailable", detail: `Could not check for pending legacy moves. ${LEGACY_MOVE_UPGRADE_ADVICE}`, repairCommand: "spider roam doctor" },
         ];
       }
       if (!enabled) {
@@ -298,7 +298,7 @@ export async function forgetV0Peer(root: string, machineId: string): Promise<Con
       openJournal(file);
       const db = openDb(file, { fileMustExist: true, checkpointOnClose: false });
       try { revokeMachine(db, machineId); } finally { db.close(); }
-      return { code: 0, reason: "machine-forgotten", message: `Forgot ${clean(peer.alias)}. Its session homes were not changed. If you have a Mac copy, use spider roam set-home <session> mac --force to recover it.` };
+      return { code: 0, reason: "machine-forgotten", message: `Recorded revocation for ${clean(peer.alias)}. Forget did not change homes or restore files.` };
     });
   } catch {
     return { code: 3, reason: "forget-pending", message: "Could not confirm the box was forgotten. Check spider roam doctor and retry forget." };

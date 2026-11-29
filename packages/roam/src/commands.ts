@@ -1,7 +1,7 @@
 import { copyHostingWarning, hostingWarningText, validHostingWarning, type HostingWarning } from "./hosting-warning";
 import { safeAgentOperationKind, safeCauseCode } from "./cause-codes";
 import { moveFailureRepair, safeMoveCause, parseMoveFailure } from "./move-failure";
-import type { RoamStatus } from "./diagnostics";
+import { LEGACY_MOVE_UPGRADE_ADVICE, type RoamStatus } from "./diagnostics";
 import { isAbsolute } from "node:path";
 import { MOVE_REFUSAL_MESSAGES, type MoveRefusal, type MoveRefusalCode, type SourceCleanup, type Outcome, type RoamConfig } from "./contracts";
 import { validateBlockerId, parseSourceCleanup } from "./move";
@@ -13,8 +13,7 @@ import { parseFirstHomeWithheld } from "./first-home-diagnostics";
 
 export type PublicControl =
   | { kind: "status" | "sync" | "doctor" | "enable" | "disable"; machine?: string }
-  | { kind: "move" | "claim"; session: string; machine: string }
-  | { kind: "recover" | "cancel"; operationId: string }
+  | { kind: "move"; session: string; machine: string }
   | { kind: "stop"; session: string; mode: "graceful" | "hard" }
   | { kind: "start"; session: string }
   | { kind: "forget"; machine: string; confirmation: string }
@@ -51,8 +50,6 @@ export function parsePublicControl(input: readonly string[]): PublicControl | nu
     if (args.length === 3 && plain(a)) return { kind: command, machine: a };
     if (args.length === 4 && ["--", "--machine"].includes(a) && b && b.length <= 1024 && !/[\u0000-\u0020\u007f]/.test(b)) return { kind: command, machine: b };
   }
-  if ((command === "recover" || command === "cancel") && args.length === 3 && plain(a)) return { kind: command, operationId: a };
-  if (command === "claim" && args.length === 4 && plain(a) && plain(b)) return { kind: command, session: a, machine: b };
   if (command === "forget" && args.length === 5 && plain(a) && b === "--confirm" && /^destroyed [A-Za-z0-9._-]+$/.test(c)) return { kind: command, machine: a, confirmation: c };
   if (command === "stores" && a === "prune" && (args.length === 3 || args.length === 4 && b === "--confirm")) return { kind: "stores-prune", confirm: b === "--confirm" };
   if (command === "repo" && a === "map" && args.length === 5 && plain(b) && plain(c) && isAbsolute(c)) return { kind: "repo-map", repoKey: b, path: c };
@@ -127,7 +124,7 @@ export function safeControlOutcome(result: Outcome<unknown> & { refusal?: unknow
   const moveCause = candidate === "move-first-home-withheld" && !withheld ? undefined : candidate;
   const causeCode = moveCause ?? safeCauseCode(result.causeCode);
   // provision.ts is the sole producer of permission repairs and binds them to the destination home.
-  const safeRepair = (value: unknown): string | null => typeof value === "string" && (moveCause === "move-workspace-unmapped" && value === "spider roam repo map <repo> <path>" || /^spider roam (?:recover|doctor|cancel|claim|provision|forget|disable|enable)(?: [A-Za-z0-9._-]+)?$/.test(value) ||
+  const safeRepair = (value: unknown): string | null => typeof value === "string" && (moveCause === "move-workspace-unmapped" && value === "spider roam repo map <repo> <path>" || /^spider roam (?:doctor|provision|forget|disable|enable)(?: [A-Za-z0-9._-]+)?$/.test(value) ||
     /^spider roam provision [A-Za-z0-9._-]+ --operation-id [A-Za-z0-9._-]+$/.test(value) ||
     result.reason === "destination-permissions-unsafe" && isPermissionRepairCommand(value)) ? value : null;
   const repair = safeRepair(result.repairCommand);
@@ -210,9 +207,11 @@ export function safeControlOutcome(result: Outcome<unknown> & { refusal?: unknow
         /^(?:legacy-move-pending:[A-Za-z0-9._-]+|legacy-move-check-unavailable)$/.test(reason ?? "");
       return reason && repairCommand ? [{ reason, repairCommand, ...(cause ? { causeCode: cause } : {}),
         ...(legacyLaunchWarning || legacyMoveWarning ? { severity: "warning" } : {}),
-        ...(legacyLaunchWarning && typeof issue.detail === "string" && issue.detail.includes("roaming-upgrade.md#settle-old-work-only-after-approval")
-          ? { detail: "For legacy work, see docs/guide/roaming-upgrade.md#settle-old-work-only-after-approval." }
-          : pairDetail || issue.detail === "Start Herdr or check hc on this machine." ? { detail: issue.detail } : {}) }] : [];
+        ...(legacyMoveWarning && typeof issue.detail === "string" && issue.detail.endsWith(LEGACY_MOVE_UPGRADE_ADVICE)
+          ? { detail: LEGACY_MOVE_UPGRADE_ADVICE }
+          : legacyLaunchWarning && typeof issue.detail === "string" && issue.detail.includes("roaming-upgrade.md#settle-old-work-only-after-approval")
+            ? { detail: "For legacy work, see docs/guide/roaming-upgrade.md#settle-old-work-only-after-approval." }
+            : pairDetail || issue.detail === "Start Herdr or check hc on this machine." ? { detail: issue.detail } : {}) }] : [];
     });
   }
   const sourceCleanup = value.sourceCleanup as SourceCleanup | undefined;

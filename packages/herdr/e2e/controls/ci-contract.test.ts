@@ -140,9 +140,13 @@ describe('headless story matrix', () => {
     return (JSON.parse(result.stdout) as { include: { story: string; timeout: number }[] }).include;
   };
 
-  it.each(['R02', 'R06', 'R07', 'R08'].flatMap(id => [id, `R18,${id}`, `${id},R18`]))('rejects retired selection %s', input => {
-    expect(select(input).status, input).not.toBe(0);
-  });
+  it.each(['R02', 'R06', 'R07', 'R08'].flatMap(id => [id, `R18,${id}`, `${id},R18`].map(input => ({ input, id }))))(
+    'rejects retired selection $input', ({ input, id }) => {
+      const result = select(input);
+      expect(result.status, input).not.toBe(0);
+      expect(result.stderr).toContain(`unknown story: ${id}`);
+    },
+  );
 
   it('selects the relay story explicitly with its measured timeout', () => {
     expect(matrixFor('R19')).toEqual([{ story: 'R19', timeout: 3 }]);

@@ -262,6 +262,48 @@ it("does not present malformed cached observations as a healthy connection", asy
   } finally { global.close(); }
 }, 5000);
 
+it.each(["known", "unreadable"] as const)("keeps %s old move evidence without suggesting retired repairs", async evidence => {
+  const root = fixture(); configure(root, false);
+  const global = openDb(join(root, "spider.db")), journalFile = join(root, "roam", "journal.db");
+  try {
+    migrate(global, "global", { machineId: HUB, globalRoot: root });
+    writeLocal(global, "recovery-diagnostic", "move-a", { reason: "move-destination-pending" });
+    if (evidence === "known") openJournal(journalFile).begin({ id: "move-a", machineId: HUB, expectedEpoch: 1, kind: "move", args: {} });
+    else writeFileSync(journalFile, "unreadable journal", { mode: 0o600 });
+    const before = snapshot(root), out: string[] = [], err: string[] = [];
+    const invoke = async (...args: string[]) => {
+      out.length = err.length = 0;
+      return main(["roam", ...args], { out: text => out.push(text), err: text => err.push(text) });
+    };
+    const retired = /spider roam (?:recover|cancel|claim)\b/;
+    const upgrade = evidence === "known" ? "legacy-upgrade-blocked" : "legacy-upgrade-unverified";
+    expect(await invoke("doctor", "--json")).toBe(1);
+    expect.soft(JSON.parse(out.join("")).value.diagnostics).toEqual(expect.arrayContaining([
+      expect.objectContaining({ severity: "block", reason: expect.stringContaining(upgrade) }),
+      evidence === "known"
+        ? expect.objectContaining({ severity: "block", reason: expect.stringMatching(/move-pending:.*move-a.*preflight/), repairCommand: null })
+        : expect.objectContaining({ severity: "warning", reason: expect.stringContaining("pending-moves-unavailable"), repairCommand: null }),
+    ]));
+    expect.soft(out.join("")).not.toMatch(retired);
+    expect(await invoke("doctor")).toBe(1);
+    expect.soft(out.join("")).toMatch(/pre-cut release.*roaming-upgrade\.md/);
+    expect.soft(out.join("")).not.toMatch(retired);
+    expect(await invoke("status", "--json")).toBe(0);
+    const status = JSON.parse(out.join(""));
+    expect(status.incompleteOperations).toEqual(evidence === "known" ? [expect.objectContaining({ id: "move-a", kind: "move" })] : null);
+    expect.soft(status.diagnostics).toContainEqual({ severity: "warning",
+      reason: expect.stringMatching(/Move recovery pending:.*move-a.*move-destination-pending.*pre-cut release.*roaming-upgrade\.md/), repairCommand: null });
+    expect.soft(out.join("")).not.toMatch(retired);
+    expect(await invoke("status")).toBe(0);
+    expect.soft(out.join("")).toMatch(/Move recovery pending:.*move-a.*pre-cut release/);
+    expect.soft(out.join("")).not.toMatch(retired);
+    expect(await invoke("enable", "--json")).toBe(1);
+    expect(JSON.parse(out.join(""))).toMatchObject({ code: 1, reason: upgrade });
+    expect(err).toEqual([]);
+    expect(snapshot(root)).toEqual(before);
+  } finally { global.close(); }
+}, 5000);
+
 it("reports incomplete operations as unknown when the journal cannot be read", async () => {
   const root = fixture(); configure(root); const global = openDb(join(root, "spider.db"));
   try {

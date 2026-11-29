@@ -12,10 +12,10 @@ import { controlRefusal, controlText, parsePublicControl, resolveControlMachine,
 const HUB = "00000000-0000-4000-8000-000000000001", BOX = "00000000-0000-4000-8000-000000000002";
 const controls = [
   ["status", ["roam", "status"]], ["sync", ["roam", "sync"]], ["enable", ["roam", "enable"]], ["disable", ["roam", "disable"]],
-  ["provision", ["roam", "provision", "box-1.invalid"]], ["doctor", ["roam", "doctor"]], ["recover", ["roam", "recover", "move-a"]],
-  ["cancel", ["roam", "cancel", "move-a"]], ["forget", ["roam", "forget", "box-1.invalid", "--confirm", `destroyed ${BOX}`]],
+  ["provision", ["roam", "provision", "box-1.invalid"]], ["doctor", ["roam", "doctor"]],
+  ["forget", ["roam", "forget", "box-1.invalid", "--confirm", `destroyed ${BOX}`]],
   ["stop", ["roam", "stop", "session-a"]], ["start", ["roam", "start", "session-a"]],
-  ["repo map", ["roam", "repo", "map", "repo-a", "/fixture/repo"]], ["claim", ["roam", "claim", "session-a", "mac"]],
+  ["repo map", ["roam", "repo", "map", "repo-a", "/fixture/repo"]],
   ["memory tag", ["roam", "memory", "tag", "global", "memory-a", "all"]],
 ] as const;
 const config = (enabled = true, role: "hub" | "box" = "hub"): RoamConfig => ({ enabled, role, machineId: role === "hub" ? HUB : BOX, hubMachineId: HUB,
@@ -41,6 +41,12 @@ it.each([
   ["roam", "memory", "tag", "worktree:repo-a:workspace-a", "memory-a", "all"],
   ["roam", "provision", "box-1.invalid", "--consent"], ["roam", "enable", "extra"], ["roam", "recover", "--bad"], ["roam", "resume", "session-a"],
 ])("rejects invalid arguments %j", (...argv) => expect(parsePublicControl(argv)).toBeNull());
+
+it.each([
+  ["recover", "move-a"], ["cancel", "move-a"], ["claim", "session-a", "mac"],
+].flatMap(args => [args, [...args, "--json"]]))("does not parse the retired control %j", (...args) => {
+  expect(parsePublicControl(["roam", ...args])).toBeNull();
+});
 
 it("parses an explicit core-pin replacement once", () => {
   const args = ["roam", "provision", "box-1.invalid", "--replace-core-pin", "--use-destination-auth", "--yes"];
@@ -75,7 +81,7 @@ it("retains typed authority and drops arbitrary participant data", () => {
   const safe = safeControlOutcome({ code: 3, reason: "destination-unknown", operationId: "move-a", home, epoch: 2,
     repairCommand: "spider roam recover move-a", value: { conversation: "PRIVATE-CONTENT", uncommitted: "PRIVATE-EDIT", warnings: ["tool-auth-unverified", "PRIVATE CONTENT"] } });
   expect(safe).toEqual({ code: 3, reason: "destination-unknown", operationId: "move-a", home, epoch: 2,
-    repairCommand: "spider roam recover move-a", value: { warnings: ["tool-auth-unverified"] } });
+    repairCommand: null, value: { warnings: ["tool-auth-unverified"] } });
   expect(controlText(safe)).toContain("The source is paused to avoid running two copies.");
 });
 it.each([
@@ -156,8 +162,7 @@ it("ambiguous name refuses with candidates", () => {
 it("the mac alias resolves to the hub identity", () => {
   expect(resolveControlMachine("mac", config())).toBe(HUB);
 });
-it("the public parser has fourteen roam controls and move", () => {
-  expect(controls).toHaveLength(14);
+it("still parses the move alias for the replacement notice", () => {
   expect(parsePublicControl(["move", "session-a", "mac"])).toMatchObject({ kind: "move" });
 });
 

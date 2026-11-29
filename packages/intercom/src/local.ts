@@ -12,6 +12,7 @@ import { spawnBrokerIfNeeded } from "./broker/spawn.js";
 import { SessionListOverlay } from "./ui/session-list.js";
 import { ComposeOverlay, type ComposeResult } from "./ui/compose.js";
 import { InlineMessageComponent } from "./ui/inline-message.js";
+import { intercomTerminalText } from "./terminal-text.js";
 import { getAskTimeoutMs, loadConfig, type IntercomConfig } from "./config.js";
 import { EXTENSION_BUS_FEATURE } from "./types.js";
 import type { Attachment, BrokerMessage, LocalSessionInfo, Message, MessageControl, MessageReceipt, MessageReceiptStatus, SessionInfo, SessionRegistration } from "./types.js";
@@ -594,14 +595,15 @@ function previewText(value: unknown, maxLength = 72): string | undefined {
   if (typeof value !== "string") {
     return undefined;
   }
-  const normalized = value.replace(/\s+/g, " ").trim();
+  const normalized = intercomTerminalText(value).replace(/\s+/g, " ").trim();
   if (!normalized) {
     return undefined;
   }
   return normalized.length > maxLength ? `${normalized.slice(0, maxLength - 1)}…` : normalized;
 }
 function firstTextContent(result: { content?: Array<{ type: string; text?: string }> }): string {
-  return result.content?.find((item) => item.type === "text" && typeof item.text === "string")?.text?.replace(/\*\*/g, "") ?? "";
+  const raw = result.content?.find((item) => item.type === "text" && typeof item.text === "string")?.text ?? "";
+  return intercomTerminalText(raw).replace(/\*\*/g, "");
 }
 function formatMessageTimestamp(timestamp: number | undefined): string | undefined {
   return typeof timestamp === "number" && Number.isFinite(timestamp) ? new Date(timestamp).toISOString() : undefined;
@@ -2521,15 +2523,15 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
         const details = result.details as { delivered?: boolean; error?: boolean; messageId?: string; reason?: string; structuredReplyParseError?: string } | undefined;
         const textContent = firstTextContent(result);
         const failed = Boolean(context.isError || details?.error === true || details?.delivered === false);
-        const parseWarning = typeof details?.structuredReplyParseError === "string";
+        const parseWarning = details?.structuredReplyParseError;
         let text = failed
           ? theme.fg("error", "❌ ")
-          : parseWarning
+          : typeof parseWarning === "string"
             ? theme.fg("warning", "⚠️ ")
             : theme.fg("success", "✓ ");
         text += theme.fg(failed ? "error" : "text", textContent);
-        if (parseWarning) {
-          text += "\n" + theme.fg("warning", `Structured reply parse issue: ${details.structuredReplyParseError}`);
+        if (typeof parseWarning === "string") {
+          text += "\n" + theme.fg("warning", `Structured reply parse issue: ${intercomTerminalText(parseWarning)}`);
         }
         return new Text(text, 0, 0);
       },
@@ -3292,7 +3294,7 @@ Usage:
 
           const now = Date.now();
           const lines = pendingAsks.map(({ from, message, receivedAt }) => {
-            const preview = message.content.text.replace(/\s+/g, " ").slice(0, 80);
+            const preview = intercomTerminalText(message.content.text).replace(/\s+/g, " ").slice(0, 80);
             const elapsedSeconds = Math.max(0, Math.floor((now - receivedAt) / 1000));
             return `- ${from.name || from.id} · ${message.id} · ${elapsedSeconds}s ago · ${preview}`;
           });
@@ -3336,10 +3338,10 @@ Usage:
       let text = failed ? theme.fg("error", "❌ ") : theme.fg("success", "✓ ");
       text += theme.fg(failed ? "error" : "text", firstTextContent(result));
       if (details?.messageId && !context.expanded) {
-        text += theme.fg("dim", ` (${details.messageId.slice(0, 8)})`);
+        text += theme.fg("dim", ` (${intercomTerminalText(details.messageId).slice(0, 8)})`);
       }
       if (details?.reason && context.expanded) {
-        text += "\n" + theme.fg("dim", `Reason: ${details.reason}`);
+        text += "\n" + theme.fg("dim", `Reason: ${intercomTerminalText(details.reason)}`);
       }
       return new Text(text, 0, 0);
     },

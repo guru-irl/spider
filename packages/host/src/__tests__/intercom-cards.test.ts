@@ -331,6 +331,35 @@ describe.each(["text", "nerd"] as const)("registered intercom cards in %s style"
   });
 });
 
+const cleanBody = "First line\nSecond\tline";
+const bodyWithControls = "First\x1b]52;!;!\x07 line\x1b[99J\x1b\nSecond\x1bPfixture\x1b\\\x9b0m\x00\tline";
+
+it("does not pass incoming message body controls to the terminal", async () => {
+  const h = await fixture("text");
+  const render = h.renderers.get("intercom_message")!;
+  for (const expanded of [false, true]) {
+    for (const override of [false, true]) {
+      const details = { from: local, message: { ...message, content: { text: override ? "Fallback" : bodyWithControls } }, bodyText: override ? bodyWithControls : undefined };
+      const clean = { from: local, message: { ...message, content: { text: cleanBody } } };
+      const before = JSON.stringify(details);
+      expect(JSON.stringify(messageLines(render({ details }, { expanded }, plain)))).toBe(JSON.stringify(messageLines(render({ details: clean }, { expanded }, plain))));
+      expect(JSON.stringify(details)).toBe(before);
+    }
+  }
+});
+
+it("does not pass message controls through the tool call or result renderer", async () => {
+  const h = await fixture("text");
+  for (const name of ["intercom", "contact_supervisor"]) {
+    const tool = h.tools.find(tool => tool.name === name);
+    expect(JSON.stringify(call(tool, { action: "reply", message: bodyWithControls }))).toBe(JSON.stringify(call(tool, { action: "reply", message: cleanBody })));
+    const value = { content: [{ type: "text", text: bodyWithControls }], details: {} };
+    const clean = { content: [{ type: "text", text: cleanBody }], details: {} };
+    expect(JSON.stringify(result(tool, value, "ask", true))).toBe(JSON.stringify(result(tool, clean, "ask", true)));
+    expect(value.content[0].text === bodyWithControls).toBe(true);
+  }
+});
+
 it("draws half edges in the custom-message color without a filled edge row", async () => {
   const h = await fixture("text");
   const render = h.renderers.get("intercom_message")!;

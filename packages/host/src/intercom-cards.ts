@@ -2,6 +2,7 @@ import { createHalfBox } from "./input-band/box.js";
 import { withClickExpansion } from "./message-click-expansion.js";
 import type { ExtensionAPI, MessageRenderer, Theme } from "@earendil-works/pi-coding-agent";
 import { Text, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component } from "@earendil-works/pi-tui";
+import { intercomTerminalText } from "@spider/intercom/terminal-text";
 import type { Message, SessionInfo } from "@spider/intercom/types";
 import { cardDetailIndent, fitResultLines, flushLeft, icon, type IconStyle } from "@spider/ui";
 
@@ -9,7 +10,7 @@ export { localMachineLabel } from "../../herdr/src/machine-label.js";
 
 function previewText(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
-  const text = value.replace(/\s+/g, " ").trim();
+  const text = intercomTerminalText(value).replace(/\s+/g, " ").trim();
   return text.length > 96 ? `${text.slice(0, 95)}…` : text || undefined;
 }
 
@@ -74,7 +75,8 @@ function resultCard(
   }
   const details = result.details as ResultDetails | undefined;
   const failed = isError || details?.error === true || details?.delivered === false;
-  const parseWarning = typeof details?.structuredReplyParseError === "string";
+  const parseMessage = details?.structuredReplyParseError;
+  const parseWarning = typeof parseMessage === "string";
   const role = failed ? "failure" : parseWarning ? "warning" : "success";
   const color = failed ? "error" : parseWarning ? "warning" : "success";
   const routeVerb = action === "ask" ? "asked" : action === "send" ? "sent" : action === "reply" ? "replied" : undefined;
@@ -82,7 +84,7 @@ function resultCard(
   let content = result.content?.find(item => item.type === "text" && typeof item.text === "string")?.text ?? "";
   const strippedRoute = route !== undefined && content.endsWith(route.suffix);
   if (strippedRoute) content = content.slice(0, -route.suffix.length);
-  content = content.replace(/\*\*/g, "");
+  content = intercomTerminalText(content).replace(/\*\*/g, "");
   if (!expanded) {
     // Change the display copy only; the original result remains model-facing.
     content = content.replace(/(^|[ \t]+)\(ID [^)]+\)([ \t]*)/gm, (_match, before: string, after: string) => before && after ? " " : "");
@@ -109,12 +111,12 @@ function resultCard(
     : `${indent}${theme.fg(failed ? "error" : "text", line)}`);
   if (strippedRoute && route?.alias) {
     const detailIndent = cardDetailIndent(style);
-    rows.push(detailIndent + theme.fg("dim", `${icon(style, "arrowRight")} ${failed ? "tried" : routeVerb} via ${route.alias}`));
-    for (const skip of route.skips) rows.push(detailIndent + theme.fg("dim", `${skip.relay} skipped: ${skip.reason}`));
+    rows.push(detailIndent + theme.fg("dim", `${icon(style, "arrowRight")} ${failed ? "tried" : routeVerb} via ${intercomTerminalText(route.alias)}`));
+    for (const skip of route.skips) rows.push(detailIndent + theme.fg("dim", intercomTerminalText(`${skip.relay} skipped: ${skip.reason}`)));
   }
-  if (parseWarning) rows.push(`${indent}${theme.fg("warning", `Structured reply parse issue: ${details.structuredReplyParseError}`)}`);
+  if (parseWarning) rows.push(`${indent}${theme.fg("warning", `Structured reply parse issue: ${intercomTerminalText(parseMessage)}`)}`);
   if (command === "intercom" && expanded && details?.reason) {
-    rows.push(`${indent}${theme.fg("dim", `Reason: ${details.reason}`)}`);
+    rows.push(`${indent}${theme.fg("dim", `Reason: ${intercomTerminalText(details.reason)}`)}`);
   }
   return { render: width => fitResultLines(rows, width, true, indent.length), invalidate() {} };
 }
@@ -122,31 +124,34 @@ function resultCard(
 interface IncomingDetails { from: SessionInfo; message: Message; replyCommand?: string; bodyText?: string }
 
 class IncomingIntercomCard implements Component {
+  private readonly bodyText: string;
   private collapsedPreview?: string;
   private wrappedBody?: { width: number; lines: string[] };
 
   constructor(
     private details: IncomingDetails, private theme: Theme, private collapsed: boolean,
     private style: IconStyle, private localMachineName: string,
-  ) {}
+  ) {
+    this.bodyText = intercomTerminalText(details.bodyText || details.message.content.text);
+  }
   invalidate(): void {}
 
   render(width: number): string[] {
-    const { from, message, replyCommand, bodyText } = this.details;
+    const { from, message, replyCommand } = this.details;
     const logo = icon(this.style, "spider");
     const prefix = cardDetailIndent(this.style).slice(1);
     const bodyWidth = Math.max(1, width - prefix.length);
     const sender = from.name || from.id.slice(0, 8);
     const machine = from.remote ? from.machineAlias : this.localMachineName;
-    const title = `${this.theme.fg("toolTitle", logo)} ${this.theme.fg("toolTitle", this.theme.bold("intercom"))} · ${this.theme.fg("muted", `from ${sender} · ${machine}`)}`;
+    const title = `${this.theme.fg("toolTitle", logo)} ${this.theme.fg("toolTitle", this.theme.bold("intercom"))} · ${this.theme.fg("muted", intercomTerminalText(`from ${sender} · ${machine}`))}`;
     const lines = [truncateToWidth(title, width, "")];
     if (this.collapsed) {
-      this.collapsedPreview ??= (bodyText || message.content.text).replace(/\s+/g, " ").trim();
+      this.collapsedPreview ??= this.bodyText.replace(/\s+/g, " ").trim();
       lines.push(truncateToWidth(prefix + this.theme.fg("text", this.collapsedPreview), width, ""));
       return lines;
     }
     if (this.wrappedBody?.width !== bodyWidth) {
-      this.wrappedBody = { width: bodyWidth, lines: wrapTextWithAnsi(bodyText || message.content.text, bodyWidth) };
+      this.wrappedBody = { width: bodyWidth, lines: wrapTextWithAnsi(this.bodyText, bodyWidth) };
     }
     for (const line of this.wrappedBody.lines) lines.push(truncateToWidth(prefix + this.theme.fg("text", line), width, ""));
     const details: string[] = [];
@@ -158,7 +163,7 @@ class IncomingIntercomCard implements Component {
     if (message.provenance?.type === "extension_outbox") details.push(`Via extension: ${message.provenance.extensionName}`);
     if (message.replyTo && !message.expectsReply) details.push("In reply to a message");
     for (const detail of details) {
-      for (const line of wrapTextWithAnsi(detail, bodyWidth)) {
+      for (const line of wrapTextWithAnsi(intercomTerminalText(detail), bodyWidth)) {
         lines.push(truncateToWidth(prefix + this.theme.fg("dim", line), width, ""));
       }
     }

@@ -478,6 +478,13 @@ async function twoNodeFixture(capture = true, intercomReady = false, brokerRunni
     hubMachineId: HUB, peers: [peer], discoveryRoots: [], coreUnit: "fixture" }), { mode: 0o600 });
   writeFileSync(join(f.root, "bin", "sqlite3"), `#!${process.execPath}\nconsole.log('3.45.0');\n`, { mode: 0o700 });
   f.env.PATH = join(f.root, "bin");
+  // A real box always has a user systemd. Answer the old-pair queries as systemd 255 does when no unit matches.
+  const systemctl = join(f.root, "bin", "systemctl");
+  writeFileSync(systemctl, `#!${process.execPath}\nconst args = process.argv.slice(2).join(' ');\n` +
+    `if (args === '--user list-units --all --plain --no-legend --no-pager spider-pair-*.service') process.exitCode = 0;\n` +
+    `else if (args === '--user list-unit-files --plain --no-legend --no-pager spider-pair-*.service') process.exitCode = 1;\n` +
+    `else { process.stderr.write('unexpected fixture systemctl call\\n'); process.exitCode = 1; }\n`, { mode: 0o700 });
+  f.env.SPIDER_TEST_ROAM_SYSTEMCTL = systemctl;
   writeFileSync(join(box, "hc"), `#!${process.execPath}\nconsole.log(JSON.stringify({core:{id:'remote-core'},pid:4321,version:'0.1.16'}));\n`, { mode: 0o700 });
   installSupervisorCorePin(box, { binary: peer.core, coreId: "remote-core", socket: join(box, "core.sock"), sessionNamespace: "fixture",
     stateHome: join(box, "state"), configHome: join(box, "config") });

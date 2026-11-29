@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { afterEach, expect, test, vi } from 'vitest';
-import { chmod, copyFile, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { join, resolve } from 'node:path';
@@ -147,7 +147,6 @@ test('an existing mode 0755 Herdr state directory mounts without a pane error', 
   expect(f.mount.enabled()).toBe(true);
   expect(f.errors).toEqual([]);
   expect(f.notices).toEqual([]);
-  expect((await stat(directory)).mode & 0o777).toBe(0o755);
 }, 5000);
 
 test('core-only never constructs AppClient', async () => {

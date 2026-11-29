@@ -17,7 +17,7 @@ const uid=process.getuid?.(),safe=(p,directory,mode,optional=false)=>{
 };
 const root=process.env.SPIDER_GLOBAL_ROOT||path.join(os.homedir(),'.pi','agent','spider');
 if(!path.isAbsolute(root))fail('pane-installation-unsafe');
-const dir=path.join(root,'herdr'),registry=path.join(dir,'installation.json');safe(dir,true,0o700);safe(registry,false,0o600);
+const dir=path.join(root,'herdr'),registry=path.join(dir,'installation.json');safe(dir,true);safe(registry,false,0o600);
 let entry;try{const fd=fs.openSync(registry,fs.constants.O_RDONLY|(fs.constants.O_NOFOLLOW||0));try{const s=fs.fstatSync(fd);if(!s.isFile()||s.nlink!==1||s.size>16384||uid!==undefined&&(s.uid!==uid||(s.mode&0o777)!==0o600))fail('pane-installation-unsafe');entry=JSON.parse(fs.readFileSync(fd,'utf8'))}finally{fs.closeSync(fd)}}catch(e){if(e.paneCode)throw e;if(e.code==='ENOENT')fail('pane-installation-missing');fail('pane-installation-unsafe')}
 if(!entry||entry.version!==1||typeof entry.packageRoot!=='string'||!path.isAbsolute(entry.packageRoot))fail('pane-installation-unsafe');
 safe(entry.packageRoot,true);safe(path.join(entry.packageRoot,'dist'),true,undefined,true);safe(path.join(entry.packageRoot,'dist','herdr'),true,undefined,true);

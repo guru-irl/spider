@@ -22,9 +22,9 @@ const END = "\x1b]133;B\x07\x1b]133;C\x07";
 // These tests compare the old padding geometry; card-bars.test.ts checks the actual glyphs and colours.
 const plain = (rows: readonly string[]) => rows.map(row => {
   const text = stripTerminalSequences(row);
-  if (row.includes(theme.fg("dim", "▗")) && text.startsWith("▗")) return `▄${text.slice(1)}`.trimEnd();
-  if (row.includes(theme.fg("dim", "▝")) && text.startsWith("▝")) return `▀${text.slice(1)}`.trimEnd();
-  if (row.includes(theme.fg("dim", "▐")) && text.startsWith("▐")) return text.slice(1).trimEnd();
+  if (row.includes(theme.fg("dim", "▖")) && text.startsWith("▖")) return `▄${text.slice(1)}`.trimEnd();
+  if (row.includes(theme.fg("dim", "▘")) && text.startsWith("▘")) return `▀${text.slice(1)}`.trimEnd();
+  if (row.includes(theme.fg("dim", "▌")) && text.startsWith("▌")) return text.slice(1).trimEnd();
   return text.trimEnd();
 });
 const editTool = () => {
@@ -82,10 +82,12 @@ function activate(config: Record<string, unknown> = {}, currentTheme: () => Them
   return () => handlers.get("session_shutdown")?.({ reason: "reload" }, ctx);
 }
 function verifyEdges(rows: readonly string[], width: number, start = "", end = "") {
-  const color = rows[0].includes(theme.fg("accent", "▗")) ? "accent" : "dim";
-  const barred = rows[0].includes(theme.fg(color, "▗"));
-  expect(rows[0]).toBe(barred ? `${start}${theme.fg(color, "▗")}${INK}${"▄".repeat(width - 1)}\x1b[39m` : `${start}${INK}${"▄".repeat(width)}\x1b[39m`);
-  expect(rows.at(-1)).toBe(barred ? `${end}${theme.fg(color, "▝")}${INK}${"▀".repeat(width - 1)}\x1b[39m` : `${end}${INK}${"▀".repeat(width)}\x1b[39m`);
+  const color = (rows[0].includes(theme.fg("accent", "▗")) || rows[0].includes(theme.fg("accent", "▖"))) ? "accent" : "dim";
+  const top = stripTerminalSequences(rows[0])[0];
+  const barred = top === "▖" || top === "▗";
+  const bottom = top === "▖" ? "▘" : "▝";
+  expect(rows[0]).toBe(barred ? `${start}${theme.fg(color, top)}${INK}${"▄".repeat(width - 1)}\x1b[39m` : `${start}${INK}${"▄".repeat(width)}\x1b[39m`);
+  expect(rows.at(-1)).toBe(barred ? `${end}${theme.fg(color, bottom)}${INK}${"▀".repeat(width - 1)}\x1b[39m` : `${end}${INK}${"▀".repeat(width)}\x1b[39m`);
   expect(rows.every(row => visibleWidth(row) <= width)).toBe(true);
 }
 
@@ -207,7 +209,7 @@ it("changes the registered edit override and default custom message padding into
     expect(spacer.trim()).toBe("");
     verifyEdges(rows, 64);
     expect(plain(rows)[1]).toMatch(new RegExp(`^ ${title.replace("[", "\\[").replace("]", "\\]")}`));
-    expect(rows[1].startsWith(`${BG}${theme.fg("dim", "▐")}${BG} `)).toBe(true);
+    expect(rows[1].startsWith(`${theme.fg("dim", "▌")}${BG} `)).toBe(true);
     expect(plain(rows).at(-2)).not.toBe("");
   }
 });
@@ -222,7 +224,7 @@ it.each([
   const width = 64;
   const rows = box.render(width);
   verifyEdges(rows, width);
-  expect(plain(rows)[1].replace(/^▐/u, "")).toMatch(new RegExp(`^ \\[${label}\\]`));
+  expect(plain(rows)[1].replace(/^▌/u, "")).toMatch(new RegExp(`^ \\[${label}\\]`));
   expect(plain(rows).join("\n")).not.toContain(detail);
   const clicked = box.handleMouse({ type: "click", button: "left", x: 2, y: 1, width, height: rows.length, screenX: 2, screenY: 1, shift: false, alt: false, ctrl: false });
   expect(clicked).toMatchObject({ handled: true });

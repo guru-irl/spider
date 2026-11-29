@@ -18,6 +18,8 @@ import { createSessionIpcClient } from '../../../herdr/src/feed/ipc-client.js';
 import type { HcClient, HerdrConfig, Owner, RunId, ConsoleId, MachineName, TerminalAddress } from '../../../herdr/src/contracts.js';
 import type { PaneTarget, PaneConsoleRow } from '../../../herdr/src/panes/types.js';
 import { openSessionHistoryDb } from '../session-run-db.js';
+import { classifyPaneHome } from './pane-roam-session.js';
+import { requireLegacyPaneHome } from './pane-stop.js';
 import { createSourcePaneFolderPorts, type PaneEndpointPorts, type PaneSourceInventoryPorts } from './pane-endpoint.js';
 import { launchPaneViewer, openPaneConsole, renewPaneViewers, stopPaneViewer, type PaneViewPorts } from './pane-views.js';
 
@@ -211,6 +213,7 @@ export function createPaneSourceEffects(input: {
     openConsole: (_owner, request) => openPaneConsole(request, views),
     async closeSession(owner, request) {
       await currentOwner(owner);
+      requireLegacyPaneHome(await classifyPaneHome(config.globalRoot, owner.sessionId));
       if ((await source.readHomeEpoch?.(owner.sessionId) ?? 0) !== request.homeEpoch) throw new HerdrError('stale-pane-home', 'Session home changed');
       const feed = await source.readFeed(owner.sessionId);
       if (!feed?.ipc || feed.generation !== owner.generation) throw new HerdrError('pane-session-unavailable', 'Source session endpoint is unavailable');

@@ -15,7 +15,7 @@ export function samePaneTarget(a: PaneTarget, b: PaneTarget): boolean {
     Object.keys(a.identityLabels).length === Object.keys(b.identityLabels).length && Object.entries(a.identityLabels).every(([key, value]) => b.identityLabels[key] === value);
 }
 const result = (status: PaneActionOutcome['status'], reason: string, presentation: PanePresentation | null): PaneActionOutcome => ({ status, reason, presentation });
-const stale = (presentation: PanePresentation | null) => result('refused', 'Session changed. Close again.', presentation);
+export const staleClose = (presentation: PanePresentation | null): PaneActionOutcome => result('refused', 'Session changed. Close again.', presentation);
 async function read(id: string, ports: PaneLifecyclePorts): Promise<PanePresentation | null> { return (await ports.store.read()).presentations.find(p => p.id === id) ?? null; }
 async function transition(p: PanePresentation, fields: Partial<PanePresentation>, ports: PaneLifecyclePorts): Promise<PanePresentation | null> {
   let updated: PanePresentation | null = null;
@@ -31,41 +31,42 @@ async function validate(target: PaneTarget, ports: PaneLifecyclePorts): Promise<
 }
 export async function confirmPresentationClose(input: { id: string; expectedRevision: number; operationId: string; target: PaneTarget }, ports: PaneLifecyclePorts): Promise<PaneActionOutcome> {
   const p = await read(input.id, ports);
-  if (!p || p.revision !== input.expectedRevision || !samePaneTarget(p.target, input.target)) return stale(p);
+  if (!p || p.revision !== input.expectedRevision || !samePaneTarget(p.target, input.target)) return staleClose(p);
   if (p.mode !== 'proxy' || p.visibility === 'ended') return result('refused', 'native-close-required', p);
-  if (p.visibility === 'closing') return p.closeOperationId === input.operationId ? reconcilePendingClose(p.id, ports) : stale(p);
-  try { if (!await validate(p.target, ports)) return stale(p); }
+  if (p.visibility === 'closing') return p.closeOperationId === input.operationId ? reconcilePendingClose(p.id, ports) : staleClose(p);
+  try { if (!await validate(p.target, ports)) return staleClose(p); }
   catch { return result('pending', 'target-validation-unavailable', p); }
   const closing = await transition(p, { visibility: 'closing', closeOperationId: input.operationId, conversion: null }, ports);
-  if (!closing) return stale(await read(input.id, ports));
+  if (!closing) return staleClose(await read(input.id, ports));
   return reconcilePendingClose(input.id, ports);
 }
+/** Replays only legacy Close intent. This journal cannot authorize a roaming Stop. */
 export async function reconcilePendingClose(id: string, ports: PaneLifecyclePorts): Promise<PaneActionOutcome> {
   const p = await read(id, ports);
   if (!p || p.visibility !== 'closing' || !p.closeOperationId) return result('refused', 'no-confirmed-close-intent', p);
   try {
-    if (!await validate(p.target, ports)) return stale(p);
+    if (!await validate(p.target, ports)) return staleClose(p);
     if (p.target.kind === 'session') {
       const observed = await ports.hc.get(p.target.address);
-      if (observed.address !== p.target.address || !Object.entries(p.target.identityLabels).every(([key, value]) => observed.labels[key] === value)) return stale(p);
+      if (observed.address !== p.target.address || !Object.entries(p.target.identityLabels).every(([key, value]) => observed.labels[key] === value)) return staleClose(p);
       const outcome = observed.state === 'finished' ? 'ended' : await ports.closeSession(p.target, p.closeOperationId);
-      if (outcome === 'stale') return stale(p);
+      if (outcome === 'stale') return staleClose(p);
       if (outcome === 'pending') return result('pending', 'close-pending', p);
     } else {
       // Each get/kill uses the captured qualified address, never its routing alias.
       const terminal = await ports.hc.get(p.target.address);
-      if (terminal.address !== p.target.address || !Object.entries(p.target.identityLabels).every(([key, value]) => terminal.labels[key] === value)) return stale(p);
+      if (terminal.address !== p.target.address || !Object.entries(p.target.identityLabels).every(([key, value]) => terminal.labels[key] === value)) return staleClose(p);
       if (terminal.state !== 'finished') {
-        if (!await validate(p.target, ports)) return stale(p);
+        if (!await validate(p.target, ports)) return staleClose(p);
         await ports.hc.kill(p.target.address);
-        if (!await validate(p.target, ports)) return stale(p);
+        if (!await validate(p.target, ports)) return staleClose(p);
         const after = await ports.hc.get(p.target.address);
         if (after.address !== p.target.address || after.state !== 'finished' || !Object.entries(p.target.identityLabels).every(([key, value]) => after.labels[key] === value)) return result('pending', 'close-pending', p);
       }
     }
     const ended = await transition(p, { visibility: 'ended' }, ports);
     if (ended && p.target.kind === 'terminal') await ports.hc.rm(p.target.address);
-    return ended ? result('complete', 'target-ended', ended) : stale(await read(id, ports));
+    return ended ? result('complete', 'target-ended', ended) : staleClose(await read(id, ports));
   } catch { return result('pending', 'close-pending', await read(id, ports)); }
 }
 async function ownedProxy(p: PanePresentation, ports: PaneLifecyclePorts): Promise<TerminalSummary | 'absent' | null> {
@@ -84,7 +85,7 @@ async function ownedProxy(p: PanePresentation, ports: PaneLifecyclePorts): Promi
 export async function parkPresentation(id: string, expectedRevision: number, ports: PaneLifecyclePorts): Promise<PaneActionOutcome> {
   const p = await read(id, ports);
   if (!p || p.revision !== expectedRevision) return result('refused', 'stale-presentation', p);
-  if (p.visibility === 'closing') return stale(p);
+  if (p.visibility === 'closing') return staleClose(p);
   const parked = p.visibility === 'parked' ? p : await transition(p, { visibility: 'parked', conversion: null }, ports);
   if (!parked) return result('refused', 'stale-presentation', await read(id, ports));
   if (!p.proxy || p.mode === 'native') return result('complete', 'parked', parked);

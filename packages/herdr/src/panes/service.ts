@@ -10,7 +10,7 @@ import { prunePaneHistory } from './retention.js';
 import { encodePaneServiceRequest, parsePaneServiceRequest, parsePaneServiceReply, parsePanePresentation, PANE_ROAM_ROW_LIMIT } from './codec.js';
 import { createPaneInventoryCache, createPaneServiceInventory, filterInventoryConsoles } from './inventory.js';
 import { HERDR_LABELS } from '../contracts.js';
-import { confirmPresentationClose, parkPresentation, reconcilePendingClose, reconcilePresentationExit, samePaneTarget, type PaneLifecyclePorts } from './lifecycle.js';
+import { confirmPresentationClose, parkPresentation, reconcilePendingClose, reconcilePresentationExit, samePaneTarget, staleClose, type PaneLifecyclePorts } from './lifecycle.js';
 import type { AppPaneCapabilities, FolderMapPort, MachineChoice, PaneActionOutcome, PaneAgentRow, PaneConsoleRow, PaneInventoryPage, PanePlacementStore, PanePresentation, PaneRoamOutcome, PaneRoamRequest, PaneRoamSessionList, PaneServiceReply, PaneServiceRequest, PaneTerminalFacts } from './types.js';
 export interface PaneService {
   request(input: PaneServiceRequest): Promise<PaneServiceReply>;
@@ -19,6 +19,7 @@ export interface PaneService {
 }
 export type PaneMutation = Exclude<PaneServiceRequest, PaneRoamRequest | { op: 'snapshot' | 'ready-outcome' }>;
 type PaneApplyRequest = Exclude<PaneServiceRequest, PaneRoamRequest | { op: 'ready-outcome' }>;
+type ConfirmedClose = Extract<PaneMutation, { op: 'close-confirmed' }>;
 type OwnerLookupRequest = Extract<PaneMutation, { op: 'open-existing' | 'open-auxiliary'; sessionId: string }>;
 export interface PrivatePaneInventory { rows: readonly PaneAgentRow[]; complete: boolean; stale: boolean }
 export type PaneSourceExcluded = (route: { coreId: string | null; alias: string | null }) => boolean;
@@ -315,20 +316,20 @@ export function createPaneService(ports: PaneServicePorts): PaneService {
     }
     return { version: 1, kind: 'outcome', outcome: { status: 'pending', reason: 'operation-unknown', presentation: null } };
   }
+  async function submitRoam(request: PaneRoamRequest): Promise<PaneRoamOutcome> {
+    if (stopped) return roamOutcome(request, 'refused', 'service-stopped');
+    if (!ports.roamSessionAction) return roamOutcome(request, 'refused', 'hub-unavailable');
+    return ports.roamSessionAction(request);
+  }
   function applyRoam(request: PaneRoamRequest): Promise<PaneRoamOutcome> {
-    const submit = async () => {
-      if (stopped) return roamOutcome(request, 'refused', 'service-stopped');
-      if (!ports.roamSessionAction) return roamOutcome(request, 'refused', 'hub-unavailable');
-      return ports.roamSessionAction(request);
-    };
-    if (request.op === 'roam-session-status' || request.presentationId === undefined) return submit();
+    if (request.op === 'roam-session-status' || request.presentationId === undefined) return submitRoam(request);
     return serialize(async () => {
       const current = (await ports.store.read()).presentations.find(p => p.id === request.presentationId);
       if (!current || current.revision !== request.expectedRevision || current.target.sessionId !== request.sessionId) {
         return { reply: roamOutcome(request, 'refused', 'stale-presentation') };
       }
       // Submit after the binding check, but release the pane queue before waiting for the hub.
-      return { reply: submit() };
+      return { reply: submitRoam(request) };
     }).then(({ reply }) => reply);
   }
   async function readRoamSessions(): Promise<PaneRoamSessionList | undefined> {
@@ -447,9 +448,43 @@ export function createPaneService(ports: PaneServicePorts): PaneService {
     try { return await withHcOperation(() => apply(request, deadline)); }
     finally { activeRequests--; kickRefresh(); }
   };
+  async function prepareClose(request: ConfirmedClose): Promise<{ reply: PaneServiceReply | Promise<PaneServiceReply> }> {
+    if (stopped) return { reply: outcome('service-stopped') };
+    const read = async () => (await ports.store.read()).presentations.find(p => p.id === request.presentationId);
+    const captured = await read();
+    if (!captured || captured.revision !== request.expectedRevision) return { reply: outcome('stale-presentation') };
+    if (!samePaneTarget(captured.target, request.target)) return { reply: { version: 1, kind: 'outcome', outcome: staleClose(captured) } };
+    const { kind, sessionId, machineId, homeEpoch } = captured.target;
+    // Persisted closing rows belong to the legacy reconciler, never the Stop path.
+    if (!ports.roamSessionAction || kind !== 'session' || !sessionId || captured.visibility === 'closing' || captured.visibility === 'ended')
+      return { reply: await applyOperation(request) };
+
+    const statusRequest = { version: 1, op: 'roam-session-status', operationId: request.operationId, sessionId } as const;
+    const unavailable = () => roamOutcome(statusRequest, 'refused', 'hub-unavailable');
+    const status = replyWithin(submitRoam(statusRequest).catch(unavailable), 1000, unavailable);
+    return { reply: status.then(cached => serialize(async () => {
+      if (stopped) return { reply: outcome('service-stopped') };
+      const current = await read();
+      if (!current || current.revision !== captured.revision || !samePaneTarget(current.target, captured.target) || current.target.machineId !== machineId ||
+          current.visibility === 'closing' || current.visibility === 'ended') return { reply: outcome('stale-presentation') };
+      if (cached.outcome !== 'complete') return { reply: outcome(cached.reason ?? 'home-unverified') };
+      if (cached.homeState === null) return cached.reason === 'unmanaged-session'
+        ? { reply: await applyOperation(request) } : { reply: outcome(cached.reason ?? 'home-unverified') };
+      if (machineId === null || homeEpoch === null || homeEpoch < 1) return { reply: outcome('home-unverified') };
+
+      // The hub fences against what the user saw, not whatever status just read.
+      // Wrap the outstanding reply so neither cache nor mutation waits hold the queue.
+      const stop = { ...statusRequest, op: 'roam-session-action', action: 'stop', machineId, homeEpoch,
+        presentationId: captured.id, expectedRevision: captured.revision } as const;
+      return { reply: submitRoam(stop).then(({ outcome: status, reason }) => ({
+        version: 1, kind: 'outcome', outcome: { status, reason: reason ?? (status === 'complete' ? 'stopped' : 'stop-' + status), presentation: current },
+      } satisfies PaneServiceReply)) };
+    })).then(({ reply }) => reply) };
+  }
   function enqueue(request: PaneMutation, deadline?: LookupDeadline): Promise<PaneServiceReply> {
     queuedRequests++;
-    return serialize(() => applyOperation(request, deadline)).finally(() => { queuedRequests--; kickRefresh(); });
+    return serialize(async () => request.op === 'close-confirmed' ? prepareClose(request) : { reply: await applyOperation(request, deadline) })
+      .finally(() => { queuedRequests--; kickRefresh(); }).then(({ reply }) => reply);
   }
   function prepareOwner(request: OwnerLookupRequest, arrival: number): Promise<PaneServiceReply> {
     if (ownerLookupReady(request, privateInventory())) return enqueue(request);

@@ -8,7 +8,7 @@ export async function inspectPaneInstallation(machine: string, probe: () => Prom
   try { await probe(); return { failures: [] }; }
   catch (error) {
     const code = error instanceof HerdrError ? error.code : '';
-    if (code === 'pane-endpoint-stale') return { failures: [], warnings: [{ item: 'pane-installation', code, message: `Pane endpoint on ${machine} is older than the installed build.`, repair: `rerun spider herdr setup on ${machine}` }] };
+    if (code === 'pane-endpoint-stale') return { failures: [], warnings: [{ item: 'pane-installation', code, message: `Pane endpoint on ${machine} differs from the installed build.`, repair: `rerun spider herdr setup on ${machine}` }] };
     if (error instanceof PaneInstallationCorruptError) return { failures: [{ item: 'pane-installation', code, message: `Pane endpoint on ${machine} has an incorrect digest.`, repair: error.repair }] };
     if (error instanceof PaneInstallationPermissionsError) return { failures: [{ item: 'pane-installation', code, message: `Pane endpoint on ${machine} has writable package permissions.`, repair: error.repair }] };
     if (PANE_INSTALLATION_REFUSALS.includes(code as never)) return { failures: [{ item: 'pane-installation', code, message: `Pane endpoint on ${machine} is unavailable or incompatible.`, repair: paneEndpointNeedsSetup(code) ? `rerun spider herdr setup on ${machine}` : `redeploy spider on ${machine}` }] };

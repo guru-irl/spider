@@ -287,10 +287,10 @@ test('setup checkpoints and repairs a corrupted staged pane endpoint', async () 
 
 test('CLI setup shows verification warnings and their repair', async () => {
   const f = await fixture(), output: string[] = [], errors: string[] = [];
-  f.parts.verify = async () => ({ failures: [], warnings: [{ item: 'pane-installation', code: 'pane-endpoint-stale', message: 'Pane endpoint is older than the installed build.', repair: 'Rerun setup.' }], probes: [] });
+  f.parts.verify = async () => ({ failures: [], warnings: [{ item: 'pane-installation', code: 'pane-endpoint-stale', message: 'Pane endpoint differs from the installed build.', repair: 'Rerun setup.' }], probes: [] });
   const ports: HerdrCliPorts = { request: async () => f.request, setupParts: async () => f.parts, doctorParts: async () => f.doctorParts, stdout: text => output.push(text), stderr: text => errors.push(text) };
   expect(await runHerdrCli(['setup'], ports), errors.join('')).toBe(0);
-  expect(output.join('') + errors.join('')).toContain('Pane endpoint is older than the installed build.');
+  expect(output.join('') + errors.join('')).toContain('Pane endpoint differs from the installed build.');
   expect(output.join('') + errors.join('')).toContain('Rerun setup.');
 });
 

@@ -21,8 +21,10 @@ export function makeDecisionMessage(decision: AnsweredDecision): DecisionMessage
   };
 }
 
-type Attempt = { kind: "sending" | "failed"; decision: AnsweredDecision };
-type Activation = { session: DecisionSession; attempt?: Attempt; scheduled?: ReturnType<typeof setImmediate> };
+type SendTarget = "triggeredTurn" | "nextTurn" | number;
+type Attempt = { kind: "sending"; decision: AnsweredDecision; target: SendTarget }
+  | { kind: "failed"; decision: AnsweredDecision };
+type Activation = { session: DecisionSession; run: number; attempt?: Attempt; scheduled?: ReturnType<typeof setImmediate> };
 const receiptKey = (id: string, answerSeq: number) => `${id}:${answerSeq}`;
 
 export function installDecisionDelivery(
@@ -69,6 +71,14 @@ export function installDecisionDelivery(
     if (attempted && accepted.has(receiptKey(attempted.id, attempted.answerSeq))) state.attempt = undefined;
     return unaccepted;
   }
+  function send(state: Activation, decision: AnsweredDecision, target: SendTarget): void {
+    const message = makeDecisionMessage(decision);
+    state.attempt = { kind: "sending", decision, target };
+    try {
+      pi.sendMessage(message, target === "triggeredTurn" ? { triggerTurn: true }
+        : { deliverAs: target === "nextTurn" ? "nextTurn" : "steer" });
+    } catch { fail(state, decision); }
+  }
   function drive(state: Activation): void {
     if (!current(state) || state.attempt) return;
     const ctx = state.session.ctx;
@@ -79,9 +89,7 @@ export function installDecisionDelivery(
     try { [head] = reconcile(state); }
     catch { notifyFailure(state, "Could not read saved decision answers. Run /doctor."); return; }
     if (!head) return;
-    state.attempt = { kind: "sending", decision: head };
-    try { pi.sendMessage(makeDecisionMessage(head), running ? { deliverAs: "steer" } : { triggerTurn: true }); }
-    catch { fail(state, head); }
+    send(state, head, running ? state.run : "triggeredTurn");
   }
   function wake(): void {
     const state = activation;
@@ -96,35 +104,48 @@ export function installDecisionDelivery(
     const state = activation;
     if (state && current(state) && sessionIdOf(ctx) === state.session.sessionId) return state;
   }
-  function boundary(ctx: ExtensionContext, settled: boolean, aborted = false): void {
+  function boundary(ctx: ExtensionContext, settled: boolean): void {
     const state = stateFor(ctx);
-    if (!state) return;
-    if (!state.attempt && settled) wake();
-    if (state.attempt?.kind !== "sending") return;
-    const { decision } = state.attempt;
-    try { reconcile(state); }
-    catch { fail(state, decision); return; }
+    if (!state || (!state.attempt && !settled)) return;
+    if (state.attempt?.kind === "sending") {
+      try { reconcile(state); }
+      catch { notifyFailure(state, "Could not read saved decision answers. Run /doctor."); return; }
+    }
     if (!state.attempt) wake();
-    else if (aborted) {
-      // Escape clears Pi's steer queue. Preserve the user's stop and carry the answer
-      // with the next prompt instead of starting another turn here.
-      try { pi.sendMessage(makeDecisionMessage(decision), { deliverAs: "nextTurn" }); }
-      catch { fail(state, decision); }
-    } else if (settled) fail(state, decision);
+    else if (settled && state.attempt.kind === "sending" && state.attempt.target === state.run) {
+      // The carrying run ended without a receipt (for example, Escape cleared
+      // Pi's steer queue). Wait for the next prompt instead of restarting here.
+      send(state, state.attempt.decision, "nextTurn");
+    }
   }
   const unsubscribe = [
     pi.on("session_start", (_event, ctx) => {
       reset();
       const session = active();
       if (disposed || !session || session.sessionId !== sessionIdOf(ctx) || !session.admitted()) return;
-      const state = activation = { session };
+      const state = activation = { session, run: 0 };
       // Even a headless activation can acknowledge messages already in the transcript.
       try { if (reconcile(state).length > 0) wake(); }
       catch { notifyFailure(state, "Could not read saved decision answers. Run /doctor."); }
     }),
     pi.on("session_shutdown", reset),
+    pi.on("before_agent_start", (event, ctx) => {
+      const state = stateFor(ctx);
+      if (!state) return;
+      ++state.run;
+      const attempt = state.attempt;
+      if (attempt?.kind !== "sending") return;
+      // Pi can defer a triggered turn while emitting the previous run's settle.
+      // Claim it by its own trigger, not whichever agent event arrives next.
+      const details = event.messageType === "custom" && event.message.customType === DECISION_MESSAGE_TYPE
+        ? event.message.details as Partial<DecisionMessageDetails> | undefined : undefined;
+      if (attempt.target === "nextTurn" || (attempt.target === "triggeredTurn" &&
+        details?.sessionId === state.session.sessionId && details.id === attempt.decision.id && details.answerSeq === attempt.decision.answerSeq)) {
+        attempt.target = state.run;
+      }
+    }),
     pi.on("context", (_event, ctx) => { boundary(ctx, false); }),
-    pi.on("agent_settled", (event, ctx) => { boundary(ctx, true, event.aborted); }),
+    pi.on("agent_settled", (_event, ctx) => { boundary(ctx, true); }),
     pi.on("session_compact", (_event, ctx) => {
       const state = stateFor(ctx);
       if (!state) return;

@@ -54,14 +54,15 @@ describe("decision delivery", () => {
     cleanup.push(() => delivery.dispose());
     return () => sessions.active()!;
   }
-  async function scripted(manager: SessionManager, capture: FauxResponseFactory) {
+  async function scripted(manager: SessionManager, capture: FauxResponseFactory, beforeWiring?: (pi: ExtensionAPI) => void) {
     const faux = fauxProvider({ models: [{ id: "decisions-test" }], tokensPerSecond: 100000 });
     faux.setResponses([capture, capture, capture]);
     const runtime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsStore: new InMemoryModelsStore(), modelsPath: null, allowModelNetwork: false, refreshOnCreate: false });
     runtime.registerNativeProvider(faux.provider);
     const settings = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false }, cacheWarming: "off" });
     let active!: () => DecisionSession;
-    const ui = { notify: vi.fn(), custom: async () => undefined } as unknown as ExtensionUIContext;
+    const notices: string[] = [];
+    const ui = { notify: (message: string) => notices.push(message), custom: async () => undefined } as unknown as ExtensionUIContext;
     const customStarts: string[] = [];
     const errors: string[] = [];
     const agentDir = join(cwd, "agent");
@@ -70,6 +71,7 @@ describe("decision delivery", () => {
       cwd, agentDir, settingsManager: settings, noExtensions: true, noSkills: true,
       noContextFiles: true, noThemes: true, noPromptTemplates: true, systemPromptOverride: () => "Test decision delivery.",
       extensionFactories: [pi => {
+        beforeWiring?.(pi);
         active = wire(pi);
         pi.on("before_agent_start", event => {
           if (event.messageType === "custom") customStarts.push(event.message.customType);
@@ -81,7 +83,7 @@ describe("decision delivery", () => {
       model: faux.getModel(), settingsManager: settings, sessionManager: manager, noTools: "all" });
     cleanSession(session);
     await session.bindExtensions({ mode: "tui", uiContext: ui, onError: error => errors.push(error.error) });
-    return { session, active, customStarts, errors };
+    return { session, active, customStarts, errors, notices };
   }
   function cleanSession(session: AgentSession) {
     cleanup.push(async () => {
@@ -234,6 +236,33 @@ describe("decision delivery", () => {
     expect(errors).toEqual([]);
   });
 
+  it("does not judge a deferred send at the previous run's settle", async () => {
+    const manager = persisted();
+    const settling = deferred();
+    const release = deferred();
+    const { session, active, customStarts, notices, errors } = await scripted(manager, () => fauxAssistantMessage("OK"), pi => {
+      pi.on("agent_settled", () => { settling.resolve(); return release.promise; });
+    });
+    active().store.post(fields);
+    active().store.post(fields);
+    const running = session.prompt("First step");
+    try {
+      await settling.promise;
+      expect(session.isIdle).toBe(true);
+      active().submit(draft("D1"));
+      await nextTick();
+      active().submit(draft("D2"));
+      expect(receipts(manager)).toEqual([]);
+    } finally { release.resolve(); await running; }
+    await nextTick();
+    await session.waitForIdle();
+    expect(notices).toEqual([]);
+    expect(errors).toEqual([]);
+    expect(customStarts).toContain("spider.decision");
+    expect(receipts(fromDisk(manager)).map(receipt => receipt.id)).toEqual(["D1", "D2"]);
+    expect(active().store.pendingAnswers()).toEqual([]);
+  });
+
   it("records only Pi entries as receipts", async () => {
     const manager = persisted();
     const first = controlled(manager, "tui", false, true);
@@ -256,7 +285,7 @@ describe("decision delivery", () => {
     pending.emit("agent_settled");
     await nextTick();
     expect(pending.sent.map(message => message.details.id)).toEqual(["D1"]);
-    expect(pending.notices.join("\n")).toMatch(/saved.*not delivered/i);
+    expect(pending.notices).toEqual([]); // The prior run's settle says nothing about this send.
     expect(pending.active().store.pendingAnswers()[0].deliveredAt).toBeNull();
     pending.emit("session_shutdown", "reload");
 

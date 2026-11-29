@@ -1,6 +1,6 @@
 import { UI_CONFIG_SCHEMA } from "../ui-thinking.js";
 import { coerce, getField } from "@spider/ui";
-import { controlConfig, GLOBAL_ONLY_CONFIG_KEYS, type ConfigWriteResult } from "../control.js";
+import { controlConfig, GLOBAL_ONLY_CONFIG_KEYS, REVIEWER_CONFIG_KEYS, type ConfigWriteResult } from "../control.js";
 import { isUsageConfigKey } from "../usage/config.js";
 import { ACCENT_KEY } from "../accent/palette.js";
 
@@ -11,10 +11,10 @@ function keyError(key: string, scope: "local" | "global", op: "set" | "unset"): 
 	if (key === "exec.enforce") {
 		return "exec.enforce is protected and can only be changed by the user via the /exec-enforce slash command";
 	}
-	if (GLOBAL_ONLY_CONFIG_KEYS.includes(key) && key !== ACCENT_KEY) {
+	if (GLOBAL_ONLY_CONFIG_KEYS.includes(key) && key !== ACCENT_KEY && !REVIEWER_CONFIG_KEYS.includes(key)) {
 		return `${key} is protected and can only be changed by the user in ~/.pi/agent/spider/config.json, or config.json under SPIDER_GLOBAL_ROOT`;
 	}
-	if (getField(key, UI_CONFIG_SCHEMA)?.scope === "global" && scope !== "global" && !(op === "unset" && isUsageConfigKey(key))) return `${key} is global-only; use scope:"global"`;
+	if ((REVIEWER_CONFIG_KEYS.includes(key) || getField(key, UI_CONFIG_SCHEMA)?.scope === "global") && scope !== "global" && !(op === "unset" && (isUsageConfigKey(key) || REVIEWER_CONFIG_KEYS.includes(key)))) return `${key} is global-only; use scope:"global"`;
 	if (!getField(key, UI_CONFIG_SCHEMA)) return `unknown key ${key}`;
 	return undefined;
 }

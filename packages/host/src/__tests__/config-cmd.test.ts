@@ -90,8 +90,13 @@ describe("applyConfigEdit round-trip", () => {
     ["auxiliary.background_review.model", "model"],
   ])("accepts production reader %s through control config set", (key, raw) => {
     const dir = fixture();
-    expect(applyConfigEdit(dir, key, raw)).toMatchObject({ ok: true, scope: "local", file: join(dir, ".spider", "config.json") });
-    expect(controlConfig("get", dir, key)).toEqual((key.startsWith("auxiliary.") || key.endsWith(".thinking")) ? raw : JSON.parse(raw));
+    const previous = paths.globalRoot;
+    paths.globalRoot = join(dir, "global");
+    try {
+      const scope = key.includes(".reviewer.") ? "global" : "local";
+      expect(applyConfigEdit(dir, key, raw, scope)).toMatchObject({ ok: true, scope, file: join(scope === "global" ? paths.globalRoot : join(dir, ".spider"), "config.json") });
+      expect(controlConfig("get", dir, key)).toEqual((key.startsWith("auxiliary.") || key.endsWith(".thinking")) ? raw : JSON.parse(raw));
+    } finally { paths.globalRoot = previous; }
   });
   it("every reachable production reader has a schema field accepted by config set except user-only security settings", () => {
     const dir = fixture();

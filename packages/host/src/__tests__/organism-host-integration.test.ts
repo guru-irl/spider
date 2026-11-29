@@ -10,7 +10,7 @@ import {
   DefaultResourceLoader, ExtensionRunner, ModelRegistry, ModelRuntime, keyText, keyHint,
   SessionManager, SettingsManager, type SessionBeforeCompactEvent,
 } from "@earendil-works/pi-coding-agent";
-import { openGlobal, openProject, openRepo, resolveProject, setGlobalDbPathForTests, type Db } from "@spider/db-core";
+import { openGlobal, openProject, openRepo, resolveProject, setGlobalDbPathForTests, paths, type Db } from "@spider/db-core";
 import { addMemory, getEmbedderState, listActive, listPending } from "@spider/memory";
 import spiderExtension, { SPIDER_PARAMETERS, buildActionCtx } from "../extension";
 import { dispatch } from "../dispatch";
@@ -28,6 +28,7 @@ vi.mock("@spider/memory", async (original) => ({
   resolveEmbedder: async () => null,
 }));
 const scratch = resolve(".spider/scratch/organism-host-integration");
+const originalGlobalRoot = paths.globalRoot;
 const roots: string[] = [];
 const handles: Db[] = [];
 const cleanups: Array<() => Promise<void>> = [];
@@ -40,6 +41,7 @@ afterEach(async () => {
   vi.unstubAllEnvs();
   for (const db of handles.splice(0)) db.close();
   setGlobalDbPathForTests(null);
+  paths.globalRoot = originalGlobalRoot;
   for (const dir of roots.splice(0)) rmSync(dir, { recursive: true, force: true });
   // A real provider that starts here can fail and leave process-wide state that later doctor checks report.
   expect(getEmbedderState().state, "a real embedding provider started during this test").toBe("uninitialized");
@@ -58,10 +60,11 @@ async function setup(opts?: { noParentModel?: boolean; child?: boolean; noLuna?:
     execFileSync("git", ["init", "-q", dir]);
   }
   setGlobalDbPathForTests(join(root, "global.db"));
+  paths.globalRoot = join(root, "global-config");
   vi.spyOn(process, "cwd").mockReturnValue(unrelated);
   controlConfig("set", cwd, "organism.passes.reflection", false);
   controlConfig("set", cwd, "organism.passes.insights", false);
-  controlConfig("set", cwd, "skills.reviewer.model", "fixture-provider/fixture-model");
+  controlConfig("set", cwd, "skills.reviewer.model", "fixture-provider/fixture-model", "global");
   const session = opts?.persisted ? SessionManager.create(cwd, join(root, "sessions")) : SessionManager.inMemory(cwd);
   session.appendMessage({ role: "user", content: "Use deterministic tests and record the failing assertion before a fix.", timestamp: 1 });
   const project = resolveProject(cwd, { sessionId: session.getSessionId(), explicitCwd: false });
@@ -646,10 +649,11 @@ describe("F3 \u2014 a FRESH runtime + the REAL doctor reads a prior real receipt
     const other = join(root, "wt-b");
     for (const d of [cwd, other]) { mkdirSync(d); execFileSync("git", ["init", "-q", d]); }
     setGlobalDbPathForTests(join(root, "global.db"));
+    paths.globalRoot = join(root, "global-config");
     vi.spyOn(process, "cwd").mockReturnValue(other);
     controlConfig("set", cwd, "organism.passes.reflection", false);
     controlConfig("set", cwd, "organism.passes.insights", false);
-  controlConfig("set", cwd, "skills.reviewer.model", "fixture-provider/fixture-model");
+    controlConfig("set", cwd, "skills.reviewer.model", "fixture-provider/fixture-model", "global");
 
     // Session A: a real drain that fails and persists a real receipt.
     const a = await freshHost(root, cwd, "F3 probe session A seed message");
@@ -717,7 +721,7 @@ describe("F2 \u2014 doctor's receipt fallback and pending counts survive a resol
 
 it("organism queued reviewer includes pi-loaded catalog and doctor shows queue and recent results", async () => {
   const f = await setup();
-  controlConfig("set", f.cwd, "skills.reviewer.thinking", "medium");
+  controlConfig("set", f.cwd, "skills.reviewer.thinking", "medium", "global");
   vi.spyOn(f.piApi, "getCommands").mockReturnValue([{ name: "skill:external-reference", source: "skill", description: "Use when tracing external writers" }]);
   f.complete.mockImplementation(async (_m, context) => context.systemPrompt?.startsWith("Review a skill candidate.")
     ? { ...f.answer, content: [{ type: "text", text: '{"verdict":"duplicate","existing_name":"external-reference","reason":"same method"}' }] } : f.answer);

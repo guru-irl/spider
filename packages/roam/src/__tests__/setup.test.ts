@@ -67,8 +67,22 @@ it("uses the same UUID after interruption with a schema-0 postinstall DB", async
   assertDb(f.file("spider.db"), machineId);
 });
 
-it.each(["old DB", "future DB", "populated schema-0 DB", "unsafe mode", "link", "foreign Herdr config", "wrong identity", "missing published routes"])(
-  "refuses unsafe or conflicting state: %s", async kind => {
+it("asks for hc when no Herdr config exists", async () => {
+  const f = fixture();
+  expect(await setupHub(f.root, {}, f.env)).toMatchObject({ code: 1, reason: "setup-hc-required" });
+  expect(existsSync(f.file("roam/machine.json"))).toBe(false);
+});
+
+it.each([
+  ["old DB", "setup-db-incompatible"],
+  ["future DB", "setup-db-incompatible"],
+  ["populated schema-0 DB", "setup-db-incompatible"],
+  ["unsafe mode", "setup-file-unsafe"],
+  ["link", "setup-file-unsafe"],
+  ["foreign Herdr config", "setup-herdr-config-mismatch"],
+  ["wrong identity", "setup-state-conflict"],
+  ["missing published routes", "setup-published-state-missing"],
+])("refuses unsafe or conflicting state: %s", async (kind, reason) => {
     const f = fixture(); let sentinel = f.file("spider.db"), identityWasPublished = false;
     if (["old DB", "future DB", "populated schema-0 DB", "unsafe mode", "link"].includes(kind)) {
       mkdirSync(f.root, { mode: 0o700 });
@@ -92,7 +106,7 @@ it.each(["old DB", "future DB", "populated schema-0 DB", "unsafe mode", "link", 
       else unlinkSync(f.file("roam/intercom-v0.json"));
     }
     const before = readFileSync(sentinel), mode = lstatSync(sentinel).mode;
-    expect(await setupHub(f.root, { hc: f.binary }, f.env)).toMatchObject({ code: 1 });
+    expect(await setupHub(f.root, { hc: f.binary }, f.env)).toMatchObject({ code: 1, reason });
     expect(readFileSync(sentinel)).toEqual(before);
     expect(lstatSync(sentinel).mode).toBe(mode);
     expect(existsSync(f.file("roam/machine.json"))).toBe(identityWasPublished);
@@ -163,6 +177,6 @@ it("prepares only the claimed box and verifies enabled replay without rewriting 
   expect(await setupBox(f.root, request, options)).toEqual(completed);
   expect(files.map(name => [readFileSync(f.file(name)), lstatSync(f.file(name)).ino])).toEqual(before);
   unlinkSync(f.file("herdr/config.json"));
-  expect(await setupBox(f.root, request, options)).toMatchObject({ ok: false, code: 1 });
+  expect(await setupBox(f.root, request, options)).toMatchObject({ ok: false, code: 1, reason: "setup-published-state-missing" });
   expect(existsSync(f.file("herdr/config.json"))).toBe(false);
 });

@@ -64,6 +64,18 @@ it("runs public setup with the selected hc but no service writer", async () => {
   expect(await invoke(["roam", "setup", "--json"], options)).toEqual(result);
 });
 
+it("prints a fixed next step when setup needs an hc path", async () => {
+  const f = fixture();
+  const result = await invoke(["roam", "setup"]);
+  expect(result.code).toBe(1);
+  expect(result.out).toEqual([]);
+  expect(result.err.join("")).toMatch(/^setup-hc-required\. .*--hc[^\n]*\n$/);
+  expect(result.err.join("")).not.toContain(f.root);
+  const structured = await invoke(["roam", "setup", "--json"]);
+  expect(structured.code).toBe(1);
+  expect(oneJson(structured.out)).toMatchObject({ reason: "setup-hc-required", value: null });
+});
+
 it.each([["--hc"], ["--hc", "relative"], ["--hc", "/bin/hc", "--hc", "/bin/hc"], ["extra"], ["--json"]])(
   "refuses malformed public setup without touching the root: %j", async (...args) => {
     const f = fixture();

@@ -21,7 +21,7 @@ import { ReadinessParseError } from "@spider/db-core/roam/readiness";
 import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { spawnBrokerIfNeeded } from "@spider/intercom/broker/spawn";
-import { setupBox, setupHub } from "./setup";
+import { setupBox, setupFailureText, setupHub } from "./setup";
 import { validFirstBoxPath } from "./provision-first-box";
 import { runProvisionCli } from "./provision-cli";
 import { observeLocalHosting } from "./production-supervisor";
@@ -175,7 +175,7 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
     }
     const result = await setupHub(root, { hc: args[1] });
     const text = result.code === 0 ? "Roaming setup complete. Run spider roam doctor before enabling.\n"
-      : result.code === 2 ? use : `${result.reason}. Check the local roaming state and retry setup.\n`;
+      : result.code === 2 ? use : setupFailureText(result.reason);
     return emitOutcome(io, result, json, text, "setup");
   }
   if (argv[0] === "roam" && argv[1] === "agent" && argv[2] === "--v0" && argv[3] === "setup") {
@@ -185,7 +185,7 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
     try { input = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(await readArtifactInput(16 * 1024, options?.stdin))); }
     catch { return invalid(); }
     const result = await setupBox(root, input, { bundleUrl: options?.bundleUrl });
-    if (!result.ok) { io.err(`${result.reason}\n`); return result.code; }
+    if (!result.ok) { io.err(setupFailureText(result.reason)); return result.code; }
     const { version, kind, machineId, hubMachineId, coreId } = result.receipt;
     io.out(`${JSON.stringify({ version, kind, machineId, hubMachineId, coreId })}\n`);
     return 0;

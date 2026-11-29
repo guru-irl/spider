@@ -200,5 +200,5 @@ export async function probeLocalPaneEndpoint(globalRoot: string, packageRoot: st
     if (PANE_INSTALLATION_REFUSALS.includes(code as never)) throw new HerdrError(String(code), `Installed endpoint admission refused. ${PANE_SETUP_REPAIR}`);
     throw new HerdrError('pane-endpoint-inspection-unavailable', 'Endpoint admission could not be inspected');
   }
-  if (buildDigest && buildDigest !== digest) throw new HerdrError('pane-endpoint-stale', 'Pane endpoint is older than the installed build');
+  if (buildDigest && buildDigest !== digest) throw new HerdrError('pane-endpoint-stale', 'Pane endpoint differs from the installed build');
 }

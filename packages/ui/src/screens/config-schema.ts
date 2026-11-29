@@ -63,8 +63,8 @@ export const CONFIG_SCHEMA: ConfigGroup[] = [
 	]},
 	{ id: "routing", label: "Routing / safety", fields: [
 		{ key: "routing.tracking", label: "Universal tracking", type: "boolean", default: true, description: "Log all tool intents/results." },
-		{ key: "routing.secret_scrub", label: "Secret scrub", type: "boolean", default: true, description: "Scrub secrets from tool results." },
-		{ key: "routing.injection_scan", label: "Injection scan", type: "boolean", default: true, description: "Scan tool results for prompt injection." },
+		{ key: "routing.secret_scrub", label: "Secret scrub", type: "boolean", default: true, description: "Scrub secrets from tool results. Disable only in global config." },
+		{ key: "routing.injection_scan", label: "Injection scan", type: "boolean", default: true, description: "Scan tool results for prompt injection. Disable only in global config." },
 		{ key: "routing.auto_index_threshold", label: "Auto-index threshold (bytes)", type: "number", default: 10000, min: 0, max: 1000000, description: "Large-output auto-index cutoff." },
 	]},
 	{ id: "models", label: "Model routing", fields: [

@@ -20,10 +20,12 @@
 // intentionally NOT registered here to avoid double-registration.
 import { openGlobal, openGlobalReadOnly, getBinding, appendEvent, type Db } from "@spider/db-core";
 import { openSessionRunDb } from "./session-run-db";
+import * as piHost from "@earendil-works/pi-coding-agent";
 import type { BeforeAgentStartEvent, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { statSync } from "node:fs";
 import { cwdOf, sessionIdOf } from "./session-context";
 import { readInjectionSnapshot } from "./injection-snapshot";
-import { contributeSkillPaths } from "@spider/superpowers";
+import { contributeSkillPaths, projectSkillsDir } from "@spider/superpowers";
 import { reapOrphanRuns, pollPendingMessages } from "@spider/subagents";
 import { execEnforcement } from "./control";
 import type { HerdrToolGuard } from "@spider/herdr/ssh/register";
@@ -55,6 +57,38 @@ function memoryTargetOf(cwd: string, sessionId: string): string | undefined {
   } finally {
     db?.close();
   }
+}
+
+function trustsRepositorySkills(cwd: string, ctx: Partial<ExtensionContext> | undefined): boolean {
+  try {
+    if (piHost.hasTrustRequiringProjectResources(cwd)) return ctx?.isProjectTrusted?.() === true;
+    // Pi can report true without making a decision for a Spider-only project.
+    const override = piHost.parseArgs(process.argv.slice(2)).projectTrustOverride;
+    if (override !== undefined) return override;
+    const agentDir = piHost.getAgentDir();
+    const decision = new piHost.ProjectTrustStore(agentDir).get(cwd);
+    if (decision !== null) return decision;
+    return piHost.SettingsManager.create(cwd, agentDir, { projectTrusted: false }).getDefaultProjectTrust() === "always";
+  } catch {
+    // Missing or unreadable Pi trust information must not enable project skills.
+    return false;
+  }
+}
+
+const SKIPPED_SKILLS_NOTICES = Symbol.for("spider.skipped-skills-notices.v1");
+const hostGlobal = globalThis as typeof globalThis & { [SKIPPED_SKILLS_NOTICES]?: WeakMap<object, Set<string>> };
+const skippedSkillsNotices = hostGlobal[SKIPPED_SKILLS_NOTICES] ??= new WeakMap<object, Set<string>>();
+
+function notifySkippedSkills(cwd: string, ctx: Partial<ExtensionContext> | undefined, fallback: object): void {
+  const manager = ctx?.sessionManager ?? fallback;
+  const sessionId = sessionIdOf(ctx);
+  const sessions = skippedSkillsNotices.get(manager) ?? new Set<string>();
+  if (sessions.has(sessionId)) return;
+  sessions.add(sessionId);
+  skippedSkillsNotices.set(manager, sessions);
+  const notice = `Spider skipped repository skills in ${cwd}. Use Pi's /trust command to trust this folder.`;
+  if (ctx?.hasUI && ctx.ui?.notify) ctx.ui.notify(notice, "warning");
+  else console.warn(notice);
 }
 
 export function registerHooks(pi: PiLikeAPI, herdrGuard?: HerdrToolGuard, admitted: () => boolean = () => true): void {
@@ -178,9 +212,14 @@ export function registerHooks(pi: PiLikeAPI, herdrGuard?: HerdrToolGuard, admitt
       pi.on(name, (event: any, ctx?: unknown) => {
         try {
           const cwd = cwdOf(ctx) ?? String(event?.cwd ?? process.cwd());
+          const context = ctx as Partial<ExtensionContext> | undefined;
           let trusted = false;
-          try { trusted = (ctx as Partial<ExtensionContext> | undefined)?.isProjectTrusted?.() === true; }
-          catch { /* Missing trust information must not enable project skills. */ }
+          try {
+            if (statSync(projectSkillsDir(cwd), { throwIfNoEntry: false })?.isDirectory()) {
+              trusted = trustsRepositorySkills(cwd, context);
+              if (!trusted) notifySkippedSkills(cwd, context, pi);
+            }
+          } catch { /* Never let the optional repository tier block bundled skills. */ }
           return { skillPaths: contributeSkillPaths(cwd, trusted) };
         } catch {
           return undefined;

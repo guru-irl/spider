@@ -1,8 +1,8 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, existsSync, readdirSync, readFileSync, writeFileSync, statSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, existsSync, readdirSync, readFileSync, writeFileSync, statSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, sep } from "node:path";
+import { dirname, join, sep } from "node:path";
 import { paths } from "@spider/db-core";
 import { PolyglotExecutor } from "../executor";
 import { detectRuntimes } from "../runtime";
@@ -45,6 +45,35 @@ function bgDirs(scratch: string): string[] | undefined {
 }
 
 describe("background job directory — stable, caller-owned home (never a throwaway .ctx-* sandbox)", () => {
+  it.each([".spider", ".spider/scratch", ".spider/scratch/bg"])("does not write through a linked %s", async component => {
+    const { root } = makeFixture();
+    const destination = join(root, component);
+    const target = join(root, "fixture-target");
+    mkdirSync(dirname(destination), { recursive: true });
+    mkdirSync(target);
+    const sentinel = join(target, "sentinel");
+    writeFileSync(sentinel, "original\n", { mode: 0o644 });
+    const targetMode = statSync(target).mode;
+    const fileMode = statSync(sentinel).mode;
+    symlinkSync(target, destination, "dir");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const exec = new PolyglotExecutor({ projectRoot: root });
+      const result = await exec.execute({ language: "shell", code: "echo done", background: true });
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout).toContain("done");
+      expect(result.backgroundJob).toBeUndefined();
+      expect.soft(readdirSync(target)).toEqual(["sentinel"]);
+      expect.soft(statSync(target).mode).toBe(targetMode);
+      expect.soft(statSync(sentinel).mode).toBe(fileMode);
+      expect.soft(readFileSync(sentinel, "utf8")).toBe("original\n");
+      expect(warn).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("background"));
+    } finally {
+      warn.mockRestore();
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  });
+
   it("creates a private retained directory and private output files", async () => {
     const { root } = makeFixture();
     const previousUmask = process.umask(0);
@@ -58,6 +87,8 @@ describe("background job directory — stable, caller-owned home (never a throwa
         expect(statSync(result.backgroundJob!.dir).mode & 0o777).toBe(0o700);
         expect(statSync(result.backgroundLogs!.stdout).mode & 0o777).toBe(0o600);
         expect(statSync(result.backgroundLogs!.stderr).mode & 0o777).toBe(0o600);
+        expect(statSync(result.backgroundJob!.manifest).mode & 0o777).toBe(0o600);
+        expect(statSync(result.backgroundJob!.receipt).mode & 0o777).toBe(0o600);
       }
       expect(readFileSync(result.backgroundLogs!.stdout, "utf8")).toContain("done");
     } finally {

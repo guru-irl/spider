@@ -26,6 +26,8 @@ It replaces `pi-subagents`, `context-mode`, and the standalone todo tool.
 
 Spider bundles the superpowers workflow skills and 33 skills adapted from [pstack](packages/pstack/README.md). The pstack set includes `how`, `why`, `teach`, `ketchup`, `ketchup-video`, writing guidance and decision principles. `spider skill` lists and views both collections next to project skills, and shows each skill's source even when names overlap. Background curation never touches bundled skills.
 
+Spider loads `.spider/skills` only when Pi trusts the project. If Pi does not protect any resources in the folder, Spider requires a saved trust decision, `--approve`, or a global `defaultProjectTrust` of `"always"`. A saved refusal takes precedence over that default. If Spider skips the folder, it shows a notice once per session. Use Pi's `/trust` command to save a decision.
+
 ## Requirements
 
 - Use Node 26 to install spider and run pi, so native modules use the same ABI. Development pins `26.4.0`, and all CI workflows use `26.4.0`. The package declares `>=22.19.0`, but CI does not test lower versions.
@@ -224,7 +226,7 @@ See [Usage dashboard](docs/guide/usage.md) for controls, correction, and recover
 
 Keys are flat JSON properties with dots in their names, such as `"organism.enabled": false`.
 Values come from built-in defaults, then `~/.pi/agent/spider/config.json`, then `<worktree>/.spider/config.json`. Later values take precedence.
-The global-only keys are `subagents.extensions`, `subagents.profiles.reviewer.excludeTools`, `herdr.config`, `herdr.enabled`, and the usage keys.
+The global-only keys are `subagents.extensions`, `subagents.profiles.reviewer.excludeTools`, `herdr.config`, `herdr.enabled`, and the usage keys. The `routing.secret_scrub` and `routing.injection_scan` settings default to `true`. A worktree can enable either setting, but only global config can disable it.
 
 `SPIDER_GLOBAL_ROOT` overrides the global root. Use an absolute path, drive-qualified or UNC on Windows.
 A relative value, including a Windows root-relative path, stops spider from loading with `paths: SPIDER_GLOBAL_ROOT must be absolute; received "<value>"`.
@@ -328,6 +330,7 @@ See [Memory and learning](docs/guide/memory-and-learning.md) for model defaults,
 
 Use `spider exec`, `exec_file`, or `batch`, and print only the output you need.
 Bash enforcement redirects the agent to spider execution. It is not an operating-system security boundary.
+If the background job path fails Spider's directory or file checks, Spider warns and runs the command in the foreground. The command keeps its requested timeout, but it does not produce a durable job handle.
 See [Using spider](docs/guide/using-spider.md#execution) for examples, background receipts, exit status, and cleanup cautions.
 
 ## Herdr

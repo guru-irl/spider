@@ -17,18 +17,20 @@ import {
   existsSync,
   openSync,
   closeSync,
+  constants,
   readSync,
   readFileSync,
   statSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { tmpdir } from "node:os";
 import {
   detectRuntimes,
   buildCommand,
   type RuntimeMap,
   type Language,
 } from "./runtime";
-import { paths, commandEnv } from "@spider/db-core";
+import { paths, commandEnv, assertOwnedDirectoryChain, ensurePrivateWorktreeDirectory } from "@spider/db-core";
 import { tailLogs, type LogTail } from "./log-tail";
 import {
   newJobId,
@@ -43,6 +45,28 @@ import {
   type BackgroundJobPaths,
   type BackgroundJobRef,
 } from "./background-job";
+
+type LocalBackgroundJob = BackgroundJobPaths & { worktree: string };
+
+class BackgroundStorageError extends Error {
+  constructor(cause: unknown) { super(String(cause), { cause }); }
+}
+
+function checkJobDirectory(job: LocalBackgroundJob): void {
+  try { assertOwnedDirectoryChain(job.worktree, job.tmpDir); }
+  catch (error) { throw new BackgroundStorageError(error); }
+}
+
+function writeJobFile<T>(job: LocalBackgroundJob, write: () => T): T {
+  checkJobDirectory(job);
+  try { return write(); }
+  catch (error) {
+    if (["EEXIST", "ELOOP", "ENOTDIR", "ENOENT"].includes((error as NodeJS.ErrnoException).code ?? "")) {
+      throw new BackgroundStorageError(error);
+    }
+    throw error;
+  }
+}
 
 /**
  * Structured terminal-state discriminator — the SINGLE thing callers (this
@@ -550,9 +574,9 @@ export class PolyglotExecutor {
 
   async execute(opts: ExecuteOptions): Promise<ExecResult> {
     if (opts.on !== undefined) return this.#executeRemote({ kind: "code", language: opts.language, code: opts.code }, opts);
-    const { language, code, timeout, background = false, cwd: cwdOverride } = opts;
-    const scratchBase = paths.scratch("project", this.#projectRoot);
-    mkdirSync(scratchBase, { recursive: true });
+    const { language, code, timeout, cwd: cwdOverride } = opts;
+    const projectRoot = this.#projectRoot;
+    const scratchBase = paths.scratch("project", projectRoot);
 
     // R1 (background-brief): a background run gets a STABLE, caller-owned job
     // directory under `<scratch>/bg/<id>` — never the throwaway `mkdtemp(".ctx-")`
@@ -574,68 +598,61 @@ export class PolyglotExecutor {
     // pre-existing gap, just as a throwaway sandbox dir instead of a durable,
     // caller-facing one) while never allocating the durable namespace entry.
     let tmpDir: string;
-    let job: BackgroundJobPaths | undefined;
-    if (background && language !== "rust") {
-      job = backgroundJobPaths(scratchBase, newJobId());
-      // The child's own TMPDIR lives one level below the job root (see
-      // BackgroundJobPaths.tmpDir jsdoc) so it can never collide with the script
-      // file, job.json, or exit.json sitting at the job root.
-      mkdirSync(dirname(job.dir), { recursive: true, mode: 0o700 });
-      mkdirSync(job.dir, { mode: 0o700 });
+    let job: LocalBackgroundJob | undefined;
+    const foregroundFallback = (error: unknown) => {
+      console.warn(`Spider skipped background job storage; running in the foreground: ${String(error)}`);
+      return mkdtempSync(join(tmpdir(), "spider-exec-"));
+    };
+    if (opts.background && language !== "rust") {
       try {
-        mkdirSync(job.tmpDir, { mode: 0o700 });
+        ensurePrivateWorktreeDirectory(projectRoot, "scratch", "bg");
+        const candidate = { ...backgroundJobPaths(scratchBase, newJobId()), worktree: dirname(paths.projectRoot(projectRoot)) };
+        // Exclusive mkdir: never reuse an existing job directory.
+        mkdirSync(candidate.dir, { mode: 0o700 });
+        try {
+          mkdirSync(candidate.tmpDir, { mode: 0o700 });
+        } catch (error) {
+          cleanupTmpDir(candidate.dir);
+          throw error;
+        }
+        job = candidate;
+        tmpDir = job.dir;
       } catch (error) {
-        cleanupTmpDir(job.dir);
-        throw error;
+        tmpDir = foregroundFallback(error);
       }
-      tmpDir = job.dir;
     } else {
+      mkdirSync(scratchBase, { recursive: true });
       tmpDir = mkdtempSync(join(scratchBase, ".ctx-"));
     }
 
-    try {
-      const environment = this.#buildSafeEnv(job ? job.tmpDir : tmpDir);
-      const filePath = this.#writeScript(tmpDir, code, language, environment.PATH);
-      const cmd = buildCommand(this.#runtimes, language, filePath);
+    const run = async (dir: string, job?: LocalBackgroundJob): Promise<ExecResult> => {
+      try {
+        const environment = this.#buildSafeEnv(job?.tmpDir ?? dir);
+        const writeScript = () => this.#writeScript(dir, code, language, environment.PATH);
+        const filePath = job ? writeJobFile(job, writeScript) : writeScript();
+        const cmd = buildCommand(this.#runtimes, language, filePath);
 
-      // Rust: compile then run
-      if (cmd[0] === "__rust_compile_run__") {
-        return await this.#compileAndRun(filePath, tmpDir, timeout);
+        // Rust: compile then run.
+        if (cmd[0] === "__rust_compile_run__") return await this.#compileAndRun(filePath, dir, timeout);
+
+        // The script uses an absolute path, so every runtime can use the project cwd.
+        const result = await this.#spawn(
+          cmd, cwdOverride ?? projectRoot, job?.tmpDir ?? dir, timeout, opts.onData, opts.signal, job, environment,
+        );
+        // A handed-off job or one with live descendants is now caller-owned.
+        if (!result.backgrounded && !result.retained) cleanupTmpDir(dir);
+        return result;
+      } catch (error) {
+        // Don't recursively clean a job path that failed a safety check.
+        if (!(error instanceof BackgroundStorageError)) cleanupTmpDir(dir);
+        throw error;
       }
-
-      // Every language runs in the project directory so git, relative paths,
-      // and other project-aware tools resolve naturally. The script FILE lives
-      // in the sandbox tmpDir and is passed to the runtime by absolute path
-      // (see buildCommand), so cwd is free to be the project root.
-      //
-      // Issue #788 — previously only `shell` used the project root; non-shell
-      // runtimes (python/js/ts/…) used tmpDir, so repo-relative checks like
-      // `pathlib.Path("package.json").exists()` silently failed depending on
-      // the chosen language. Unifying cwd removes that surprise.
-      // Issue #45 — `cwdOverride` lets per-call sites (Codex MCP handlers) pin
-      // cwd without mutating process-wide state.
-      const cwd = cwdOverride ?? this.#projectRoot;
-      const result = await this.#spawn(
-        cmd, cwd, job ? job.tmpDir : tmpDir, timeout, background, opts.onData, opts.signal, job, environment,
-      );
-
-      // Skip cleanup if the process was actually handed off (backgrounded) OR its
-      // directory was retained for a verified-finished command with possible live
-      // descendants (I-3: `retained` is a separate concept from `backgrounded` —
-      // see the close handler below) — the job directory is now caller-owned and
-      // returned in the result; nothing here deletes it again, ever (see README.md
-      // "Background execution"). A background run that finished before any timeout
-      // with a provably-empty process group is NEITHER backgrounded NOR retained,
-      // so it is cleaned up exactly like a plain `.ctx-*` sandbox — nothing external
-      // could reference a path that was never returned.
-      if (!result.backgrounded && !result.retained) {
-        cleanupTmpDir(tmpDir);
-      }
-
-      return result;
-    } catch (err) {
-      cleanupTmpDir(tmpDir);
-      throw err;
+    };
+    try { return await run(tmpDir, job); }
+    catch (error) {
+      // Storage checks run before spawn, so this cannot repeat a command.
+      if (job && error instanceof BackgroundStorageError) return run(foregroundFallback(error));
+      throw error;
     }
   }
 
@@ -688,10 +705,10 @@ export class PolyglotExecutor {
       writeFileSync(
         fp,
         buildShellScriptContent(shellCode, inheritedPath, process.platform),
-        { encoding: "utf-8", mode: 0o700 },
+        { encoding: "utf-8", flag: "wx", mode: 0o700 },
       );
     } else {
-      writeFileSync(fp, code, "utf-8");
+      writeFileSync(fp, code, { encoding: "utf-8", flag: "wx", mode: 0o600 });
     }
     return fp;
   }
@@ -734,12 +751,12 @@ export class PolyglotExecutor {
     cwd: string,
     sandboxTmpDir: string,
     timeout: number | undefined,
-    background = false,
     onData?: (chunk: string) => void,
     signal?: AbortSignal,
-    job?: BackgroundJobPaths,
+    job?: LocalBackgroundJob,
     environment?: Readonly<NodeJS.ProcessEnv>,
   ): Promise<ExecResult> {
+    const background = job !== undefined;
     // Escape (or any other abort source) may already have fired before we get here —
     // e.g. the user hit it while the tool call was still being dispatched. Never spawn
     // in that case: there is nothing yet to kill, and spawning anyway would start a
@@ -824,8 +841,9 @@ export class PolyglotExecutor {
         // O3 (background-brief): guard the fd ACQUISITION itself — a second-open
         // failure after the first fd is already open must not leak it.
         try {
-          outFd = openSync(stdoutLogPath, "wx", 0o600);
-          errFd = openSync(stderrLogPath, "wx", 0o600);
+          const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
+          outFd = writeJobFile(job!, () => openSync(job!.stdout, flags, 0o600));
+          errFd = writeJobFile(job!, () => openSync(job!.stderr, flags, 0o600));
         } catch (err) {
           if (outFd !== undefined) closeSync(outFd);
           throw err;
@@ -868,8 +886,10 @@ export class PolyglotExecutor {
           // the supervisor exists — the supervisor may update it exactly once
           // more (recording childPid); this process never writes it again, so
           // there is no writer race between parent and child.
-          writeFileSync(job!.supervisorScript, BACKGROUND_SUPERVISOR_SOURCE, "utf-8");
-          writeManifest(job!.manifest, {
+          writeJobFile(job!, () => writeFileSync(job!.supervisorScript, BACKGROUND_SUPERVISOR_SOURCE, {
+            encoding: "utf-8", flag: "wx", mode: 0o600,
+          }));
+          writeJobFile(job!, () => writeManifest(job!.manifest, {
             schema: 1,
             id: job!.id,
             cwd,
@@ -877,14 +897,14 @@ export class PolyglotExecutor {
             windowsHide: buildSpawnOptions(process.platform).windowsHide,
             startedAt: new Date().toISOString(),
             ...(needsShell ? { shellCommand: buildFullShellCommand() } : { argv: [spawnCmd, ...spawnArgs] }),
-          });
+          }));
           // Herdr reaps the closing terminal's HC_SCOPE even across setsid.
           // The supervisor and payload must not claim the closing terminal.
           const backgroundEnv = { ...commonOpts.env };
           delete backgroundEnv.HC_SCOPE;
           delete backgroundEnv.HC_TERMINAL_ID;
           delete backgroundEnv.HC_TERMINAL_SOCKET;
-          proc = this.#spawnProcess(process.execPath, [job!.supervisorScript, job!.dir], { ...commonOpts, env: backgroundEnv });
+          proc = this.#spawnProcess(process.execPath, [job!.supervisorScript, job!.dir, job!.worktree], { ...commonOpts, env: backgroundEnv });
         } else if (needsShell) {
           proc = this.#spawnProcess(buildFullShellCommand(), [], { ...commonOpts, shell: true });
         } else {

@@ -1,6 +1,6 @@
 import { withPiEvents, hostUnitPorts } from './fixtures/pi-events';
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
-import { mkdirSync, rmSync, readFileSync, writeFileSync, existsSync } from "node:fs";
+import { mkdirSync, rmSync, readFileSync, writeFileSync, existsSync, statSync, symlinkSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { paths, setGlobalDbPathForTests, openDbReadOnlyAt } from "@spider/db-core";
@@ -449,6 +449,39 @@ it.each(["memory", "skill"])("%s reviewer reports caps instead of claiming max w
   await (reviewer as any)({ content: "fixture", name: "fixture", body: "fixture", origin: "agent" }, [], new AbortController().signal);
   expect(options.reasoning).toBe("xhigh");
   expect(diagnostics[0].notice).toMatch(/thinking capped: requested max.*xhigh/);
+});
+
+it.each(["directory", "file"])("keeps reviewing when the thinking log has a %s link", async kind => {
+  const dir = fixture();
+  const { skillReviewOptions } = await import("../skill-reviewer");
+  controlConfig("set", dir, "skills.reviewer.model", "acme/model", "global");
+  const registry = simpleRegistry({
+    find: () => ({ reasoning: false }),
+    complete: async () => ({ stopReason: "stop", content: [{ type: "text", text: '{"verdict":"new","reason":"reusable"}' }] }),
+  });
+  const logDir = paths.logs("worktree", dir);
+  mkdirSync(join(dir, ".spider"));
+  const targetDir = join(dir, "fixture-target");
+  mkdirSync(targetDir);
+  const file = join(targetDir, "reviewer-thinking.jsonl");
+  writeFileSync(file, "original\n", { mode: 0o644 });
+  const fileMode = statSync(file).mode;
+  const dirMode = statSync(targetDir).mode;
+  if (kind === "directory") symlinkSync(targetDir, logDir, "dir");
+  else {
+    mkdirSync(logDir);
+    symlinkSync(file, join(logDir, "reviewer-thinking.jsonl"), "file");
+  }
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    const reviewer = skillReviewOptions(dir, registry).reviewer!;
+    const reply = await reviewer({ name: "fixture", body: "fixture", origin: "agent" } as any, [], new AbortController().signal, "fixture rubric");
+    expect(reply).toContain('"verdict":"new"');
+    expect.soft(readFileSync(file, "utf8")).toBe("original\n");
+    expect.soft(statSync(file).mode).toBe(fileMode);
+    expect.soft(statSync(targetDir).mode).toBe(dirMode);
+    expect(warn).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("reviewer-thinking.jsonl"));
+  } finally { warn.mockRestore(); }
 });
 
 it("production skill reviewer writes effective thinking diagnostics to fixture logs", async () => {

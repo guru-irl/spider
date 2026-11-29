@@ -4,6 +4,7 @@
 import type { Db } from "@spider/db-core";
 import { installAgentsUI, type AgentsUIRegistration } from "./agents-ui";
 import { createAgentActions } from "./actions";
+import type { DecisionScreens } from "../decisions/screens";
 import { controlConfig } from "../control.js";
 
 interface HostUi {
@@ -22,6 +23,7 @@ export interface MountOpts {
   sessionId: string;
   cwd: string;
   registration?: AgentsUIRegistration;
+  decisionDock?: Pick<DecisionScreens, "dockLinks" | "subscribe">;
   formatRunCost?: import("@spider/ui").RunCostFormatter;
   modelName?: (model: string) => string | undefined;
   piVersion?: string;
@@ -53,6 +55,7 @@ export function mountAgentsUI(
     iconStyle: controlConfig("get", opts.cwd, "ui.icons") === "nerd" ? "nerd" : "text",
     spiderGlyphs: controlConfig("get", opts.cwd, "ui.spiderGlyphs") === true,
     registration: opts.registration,
+    decisionDock: opts.decisionDock,
     formatRunCost: opts.formatRunCost,
     modelName: opts.modelName,
     piVersion: opts.piVersion,

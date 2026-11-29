@@ -8,8 +8,11 @@ import { appendEvent, bus, openDbAt, paths, setGlobalDbPathForTests } from '@spi
 import * as mountModule from '../herdr/mount.js';
 import { RunStore } from '../../../subagents/src/run-store.js';
 import type { RunId, SessionId } from '../../../herdr/src/contracts.js';
+import type { ActionCtx } from '../dispatch';
+import { notifyHandler } from '../notifications/action.js';
 import { readNotifications, storeNotification } from '../notifications/store.js';
 import spiderExtension, { SPIDER_PARAMETERS } from '../extension.js';
+import { accentFixtureTheme } from './fixtures/accent-theme';
 import { withPiEvents, hostUnitPorts } from './fixtures/pi-events.js';
 
 const roots: string[] = [];
@@ -27,18 +30,80 @@ function fixture(child = false) {
     execution: () => ({ environmentPolicy: (env: unknown) => env }), guard: async () => undefined, dispose: async () => {} } as never);
   const tools: any[] = [], hooks = new Map<string, Function[]>();
   const pi = { on(name: string, handler: Function) { hooks.set(name, [...hooks.get(name) ?? [], handler]); return () => {}; },
-    registerTool: (tool: any) => tools.push(tool), registerCommand() {}, sendMessage: appLaunches };
-  const ctx = { cwd: root, mode: 'rpc', hasUI: false, ui: { notify: appLaunches }, sessionManager: { getSessionId: () => 'parent-session', getSessionFile: () => undefined } };
-  spiderExtension(withPiEvents(pi as never), hostUnitPorts);
+    registerTool: (tool: any) => tools.push(tool), registerCommand() {}, sendMessage: appLaunches, getSessionName: () => 'spiderman' };
+  const ctx = { cwd: root, mode: 'rpc', hasUI: false, ui: { notify: appLaunches }, sessionManager: { getSessionId: () => 'parent-session', getSessionFile: () => undefined, getEntries: () => [], getBranch: () => [] } };
+  spiderExtension(withPiEvents(pi as never), { ...hostUnitPorts, decisions: { canPost: () => true } });
   const tool = tools.find(item => item.name === 'spider')!;
   const call = (id: string, args: Record<string, unknown>, context = ctx) => tool.execute(id, { action: 'notify', ...args }, undefined, undefined, context);
   const db = () => openDbAt(join(root, '.spider', 'project.db'), 'worktree');
-  return { root, tool, call, ctx, db, hooks, appLaunches, queue };
+  const internal = async (toolCallId: string, args: Record<string, unknown>, context = ctx) => {
+    if (!child) db().close();
+    const details = notifyHandler({ action: 'notify', ...args },
+      { cwd: context.cwd, sessionId: context.sessionManager.getSessionId(), toolCallId } as ActionCtx, queue);
+    return { details };
+  };
+  return { root, tool, call, internal, ctx, db, hooks, appLaunches, queue };
 }
+
+const decision = {
+  title: 'Cache strategy', why: 'The write path depends on which cache consistency rule we choose.',
+  question: 'Which cache strategy should we use?',
+  options: [{ label: 'No cache', effect: 'Read the current value on every request.' }, { label: 'Write-through', effect: 'Update the cache on each write.' }],
+};
+
+it('publishes one session-level decision notice per post and coalesces the feed', async () => {
+  const f = fixture();
+  const ctx = { ...f.ctx, mode: 'tui', hasUI: true, model: undefined, getContextUsage: () => undefined,
+    ui: { ...f.ctx.ui, custom: async () => undefined, theme: accentFixtureTheme(), setTheme: () => ({ success: true }),
+      setWidget() {}, setFooter() {}, getEditorText: () => '', setStatus() {} } };
+  for (const hook of f.hooks.get('session_start') ?? []) await hook({ type: 'session_start', reason: 'startup' }, ctx);
+  try {
+    await f.call('ask-1', { action: 'ask', op: 'post', ...decision }, ctx);
+    expect(f.queue.mock.calls).toEqual([['parent-session']]);
+    const db = f.db();
+    try {
+      const notices = () => readNotifications(db, 'parent-session' as SessionId, Date.now());
+      expect(notices()).toMatchObject([{ source: 'decision', title: 'spiderman is waiting on 1 decision', message: '', urgency: 'attention' }]);
+      await f.call('ask-2', { action: 'ask', op: 'post', ...decision, title: 'Release timing' }, ctx);
+      expect(f.queue.mock.calls).toEqual([['parent-session'], ['parent-session']]);
+      expect(notices()).toMatchObject([{ source: 'decision', title: 'spiderman is waiting on 2 decisions', message: '', urgency: 'attention' }]);
+      expect(db.prepare("SELECT id FROM events WHERE tool='notify'").all()).toHaveLength(2);
+      await f.call('ask-list', { action: 'ask', op: 'list' }, ctx);
+      await f.call('invalid', { action: 'ask', op: 'post', ...decision, why: 'Not enough context' }, ctx);
+      expect(f.queue).toHaveBeenCalledTimes(2);
+      expect(notices()).toHaveLength(1);
+    } finally { db.close(); }
+  } finally {
+    for (const hook of f.hooks.get('session_shutdown') ?? []) await hook({ type: 'session_shutdown', reason: 'quit' }, ctx);
+  }
+});
+
+it('publishes the status headline once, never the report bullets or a read', async () => {
+  const f = fixture();
+  const result = await f.call('status-set', { action: 'status', op: 'set', headline: 'Cache writes are ready', done: ['Add the guard'], now: ['Test writes'], next: ['Review results'] });
+  expect(result.details).toMatchObject({ version: 1 });
+  const db = f.db();
+  try {
+    expect(readNotifications(db, 'parent-session' as SessionId, Date.now())).toMatchObject([
+      { source: 'status', title: 'spiderman posted a status update', message: 'Cache writes are ready', urgency: 'low' },
+    ]);
+    await f.call('status-view', { action: 'status', op: 'view' });
+    await f.call('invalid-status', { action: 'status', op: 'set', headline: 'Invalid', done: [], now: [], next: [] });
+    expect(f.queue.mock.calls).toEqual([['parent-session']]);
+    expect(f.appLaunches).not.toHaveBeenCalled();
+  } finally { db.close(); }
+});
+
+it.each([false, true])('refuses arbitrary notifications and points to ask/status (child: %s)', async child => {
+  const f = fixture(child);
+  const note = await f.call('retired', { action: 'notify', message: 'Choose a fix', urgency: 'attention', cwd: '/nonexistent/unsafe-cwd' });
+  expect(note).toMatchObject({ isError: true, content: [{ type: 'text', text: expect.stringMatching(/retired.*ask post.*status set/i) }] });
+  expect(f.queue).not.toHaveBeenCalled();
+});
 
 it('stores with no app and no Herdr activation', async () => {
   const f = fixture();
-  const result = await f.call('call-1', { message: 'Choose a fix' });
+  const result = await f.internal('call-1', { message: 'Choose a fix' });
   expect(result.details).toMatchObject({ ok: true, presentation: 'stored' });
   expect(f.appLaunches).not.toHaveBeenCalled();
   const db = f.db();
@@ -48,9 +113,9 @@ it('stores with no app and no Herdr activation', async () => {
 
 it('stores a distinct occurrence for each call even when the provider reuses its ID', async () => {
   const f = fixture();
-  const first = await f.call('call-1', { message: 'Choose a fix' });
-  const again = await f.call('call-1', { message: 'Choose a fix' });
-  const second = await f.call('call-1', { message: 'Choose another fix' });
+  const first = await f.internal('call-1', { message: 'Choose a fix' });
+  const again = await f.internal('call-1', { message: 'Choose a fix' });
+  const second = await f.internal('call-1', { message: 'Choose another fix' });
   expect(again.details.id).not.toBe(first.details.id); expect(second.details.id).not.toBe(again.details.id);
   const db = f.db();
   try { expect(db.prepare("SELECT id FROM events WHERE session_id=? AND tool='notify'").all('parent-session')).toHaveLength(3); }
@@ -59,7 +124,7 @@ it('stores a distinct occurrence for each call even when the provider reuses its
 
 it('removes bidirectional and line separator controls from stored text', async () => {
   const f = fixture();
-  await f.call('bidi', { message: 'start\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\u2028\u2029end' });
+  await f.internal('bidi', { message: 'start\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\u2028\u2029end' });
   const db = f.db();
   try {
     const rows = readNotifications(db, 'parent-session' as SessionId, Date.now());
@@ -72,11 +137,11 @@ it('explains why nested and inaccessible remote subagents cannot notify', async 
   const f = fixture(true);
   vi.stubEnv('PI_SPIDER_SESSION_ID', 'child-session'); vi.stubEnv('PI_SPIDER_TOP_SESSION_ID', 'parent-session');
   vi.stubEnv('PI_SUBAGENT_RUN_ID', 'nested'); vi.stubEnv('PI_SPIDER_DB_PATH', join(f.root, 'missing.db'));
-  await expect(f.call('nested', { message: 'Choose a fix' })).rejects.toThrow(/nested or remote subagents/i);
+  await expect(f.internal('nested', { message: 'Choose a fix' })).rejects.toThrow(/nested or remote subagents/i);
   vi.stubEnv('PI_SPIDER_SESSION_ID', 'parent-session');
-  await expect(f.call('remote', { message: 'Choose a fix' })).rejects.toThrow(/nested or remote subagents/i);
+  await expect(f.internal('remote', { message: 'Choose a fix' })).rejects.toThrow(/nested or remote subagents/i);
   vi.stubEnv('PI_SPIDER_DB_PATH', '');
-  await expect(f.call('missing-remote', { message: 'Choose a fix' })).rejects.toThrow(/nested or remote subagents/i);
+  await expect(f.internal('missing-remote', { message: 'Choose a fix' })).rejects.toThrow(/nested or remote subagents/i);
 });
 
 it('explains when a recorded subagent run belongs to another machine', async () => {
@@ -86,31 +151,31 @@ it('explains when a recorded subagent run belongs to another machine', async () 
   db.prepare('UPDATE roam_meta SET machine_id=? WHERE id=1').run('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'); db.close();
   vi.stubEnv('PI_SPIDER_DB_PATH', join(f.root, '.spider', 'project.db')); vi.stubEnv('PI_SPIDER_SESSION_ID', 'parent-session');
   vi.stubEnv('PI_SPIDER_TOP_SESSION_ID', 'parent-session'); vi.stubEnv('PI_SUBAGENT_RUN_ID', run.id);
-  await expect(f.call('remote-run', { message: 'Choose a fix' })).rejects.toThrow(/nested or remote subagents/i);
+  await expect(f.internal('remote-run', { message: 'Choose a fix' })).rejects.toThrow(/nested or remote subagents/i);
 });
 
 it('validates input before resolving caller-supplied storage or focus parameters', async () => {
   const f = fixture();
   for (const extra of [{ cwd: '/nonexistent/unsafe-cwd' }, { on: 'elsewhere.invalid' }, { toolCallId: 'spoofed' }, { sessionId: 'other' }, { focus: true }]) {
-    await expect(f.call('invalid', { message: 'Choose a fix', ...extra })).rejects.toThrow(/unsupported.*parameter/i);
+    await expect(f.internal('invalid', { message: 'Choose a fix', ...extra })).rejects.toThrow(/unsupported.*parameter/i);
   }
   const secretOnly = ['ghp_', 'fixture123456789012345678901234567890'].join('');
   for (const args of [{}, { message: '  ' }, { message: secretOnly }, { message: 'x', urgency: 'loud' }, { message: '🚀'.repeat(501) }, { message: 42 }]) {
-    await expect(f.call('invalid', args)).rejects.toThrow();
+    await expect(f.internal('invalid', args)).rejects.toThrow();
   }
-  await expect(f.call('', { message: 'Choose a fix' })).rejects.toThrow(/tool call ID/i);
+  await expect(f.internal('', { message: 'Choose a fix' })).rejects.toThrow(/tool call ID/i);
   expect(f.queue).not.toHaveBeenCalled(); expect(f.appLaunches).not.toHaveBeenCalled();
 });
 
 it('accepts all urgencies and counts Unicode code points after scrubbing', async () => {
   const f = fixture();
   for (const urgency of ['low', 'attention', 'urgent']) {
-    const result = await f.call(urgency, { message: '  Choose a fix  ', urgency });
+    const result = await f.internal(urgency, { message: '  Choose a fix  ', urgency });
     expect(result.details).toMatchObject({ ok: true, presentation: 'stored' });
   }
-  const max = await f.call('max', { message: '🚀'.repeat(500) }); expect(max.details.ok).toBe(true);
+  const max = await f.internal('max', { message: '🚀'.repeat(500) }); expect(max.details.ok).toBe(true);
   const secret = ['ghp_', 'fixture123456789012345678901234567890'].join('');
-  await f.call('secret', { message: `Review credential ${secret}` });
+  await f.internal('secret', { message: `Review credential ${secret}` });
   const db = f.db();
   try {
     const rows = db.prepare("SELECT payload FROM events WHERE tool='notify' ORDER BY id").all() as { payload: string }[];
@@ -128,7 +193,7 @@ it('attributes a child notice to its verified parent despite a different cwd', a
   vi.stubEnv('PI_SPIDER_DB_PATH', join(f.root, '.spider', 'project.db'));
   vi.stubEnv('PI_SPIDER_SESSION_ID', 'parent-session'); vi.stubEnv('PI_SPIDER_TOP_SESSION_ID', 'parent-session'); vi.stubEnv('PI_SUBAGENT_RUN_ID', run.id);
   const ctx = { ...f.ctx, cwd: childCwd, sessionManager: { ...f.ctx.sessionManager, getSessionId: () => 'child-session' } };
-  const result = await f.call('child-call', { message: 'Choose a fix' }, ctx);
+  const result = await f.internal('child-call', { message: 'Choose a fix' }, ctx);
   expect(result.details).toMatchObject({ ok: true, presentation: 'stored' });
   const check = f.db();
   try {
@@ -144,15 +209,15 @@ it('refuses missing or mismatched inherited child ownership', async () => {
   const f = fixture(true), db = f.db(), run = new RunStore(db).create({ sessionId: 'another-owner', agent: 'worker' });
   new RunStore(db).setPid(run.id, process.pid, process.pid); db.close();
   vi.stubEnv('PI_SPIDER_DB_PATH', ''); vi.stubEnv('PI_SPIDER_SESSION_ID', ''); vi.stubEnv('PI_SUBAGENT_RUN_ID', '');
-  await expect(f.call('missing', { message: 'Choose a fix' })).rejects.toThrow(/owner|ownership/i);
+  await expect(f.internal('missing', { message: 'Choose a fix' })).rejects.toThrow(/owner|ownership/i);
   vi.stubEnv('PI_SPIDER_DB_PATH', join(f.root, '.spider', 'project.db')); vi.stubEnv('PI_SPIDER_SESSION_ID', 'parent-session'); vi.stubEnv('PI_SPIDER_TOP_SESSION_ID', 'parent-session'); vi.stubEnv('PI_SUBAGENT_RUN_ID', run.id);
-  await expect(f.call('mismatch', { message: 'Choose a fix' })).rejects.toThrow(/owner|ownership/i);
+  await expect(f.internal('mismatch', { message: 'Choose a fix' })).rejects.toThrow(/owner|ownership/i);
   const check = f.db();
   try {
     const foreign = new RunStore(check).create({ sessionId: 'parent-session', agent: 'worker' });
     new RunStore(check).setPid(foreign.id, process.pid + 10000, process.pid);
     vi.stubEnv('PI_SUBAGENT_RUN_ID', foreign.id);
-    await expect(f.call('foreign-pid', { message: 'Choose a fix' })).rejects.toThrow(/owner|ownership/i);
+    await expect(f.internal('foreign-pid', { message: 'Choose a fix' })).rejects.toThrow(/owner|ownership/i);
     expect(check.prepare("SELECT id FROM events WHERE tool='notify'").all()).toEqual([]);
   } finally { check.close(); }
 });
@@ -199,9 +264,9 @@ it('does not publish an occurrence when its surrounding transaction rolls back',
 it('returns panel-feed only after commit and never queues a failed write', async () => {
   const f = fixture();
   f.queue.mockImplementation(() => { const db = f.db(); try { expect(db.prepare("SELECT id FROM events WHERE tool='notify'").all()).toHaveLength(1); } finally { db.close(); } return true; });
-  const result = await f.call('queued', { message: 'Choose a fix' }); expect(result.details.presentation).toBe('panel-feed');
+  const result = await f.internal('queued', { message: 'Choose a fix' }); expect(result.details.presentation).toBe('panel-feed');
   const db = f.db(); db.exec("CREATE TRIGGER reject_notice BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT, 'fixture commit failure'); END"); db.close();
-  await expect(f.call('failed', { message: 'Choose another fix' })).rejects.toThrow(/fixture commit failure/i);
+  await expect(f.internal('failed', { message: 'Choose another fix' })).rejects.toThrow(/fixture commit failure/i);
   expect(f.queue).toHaveBeenCalledTimes(1); expect(f.appLaunches).not.toHaveBeenCalled();
 });
 
@@ -211,15 +276,16 @@ it('does not queue or announce a notification when SQLite rejects commit', async
     CREATE TABLE deferred_ref (parent INTEGER REFERENCES parent_key(id) DEFERRABLE INITIALLY DEFERRED);
     CREATE TRIGGER reject_notice_on_commit AFTER INSERT ON events BEGIN INSERT INTO deferred_ref(parent) VALUES (999); END`); db.close();
   try {
-    await expect(f.call('commit-failure', { message: 'Choose a fix' })).rejects.toThrow(/foreign key constraint/i);
+    await expect(f.internal('commit-failure', { message: 'Choose a fix' })).rejects.toThrow(/foreign key constraint/i);
     expect(f.queue).not.toHaveBeenCalled(); expect(observed).toEqual([]);
     const check = f.db(); try { expect(check.prepare("SELECT id FROM events WHERE tool='notify'").all()).toEqual([]); } finally { check.close(); }
   } finally { off(); }
 });
 
-it('declares notify, urgency, and the human-action-only rule to the model', () => {
+it('keeps the notify compatibility refusal without advertising it as a tool', () => {
   const f = fixture();
   expect(SPIDER_PARAMETERS.properties.action.enum).toContain('notify');
-  expect((SPIDER_PARAMETERS.properties as any).urgency).toMatchObject({ type: 'string', enum: ['low', 'attention', 'urgent'] });
-  expect(f.tool.description).toMatch(/notify.*only when a person must act, never for completion/i);
+  expect(SPIDER_PARAMETERS.properties.action.description).toMatch(/notify verb is retired/i);
+  expect(SPIDER_PARAMETERS.properties).not.toHaveProperty('urgency');
+  expect(f.tool.description).toMatch(/ask post.*status set.*automatically/);
 });

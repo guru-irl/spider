@@ -9,7 +9,7 @@ import { panelSessionState, projectSpacePanel, projectNotifications, pruneDismis
 import { projectNavigation } from './shared/navigation.js';
 import { describeOpenFailure } from './shared/open-failure.js';
 import { italicName } from './shared/italic.js';
-import { observeNotificationSounds, soundNotifications } from './sound.js';
+import { createDecisionToasts, observeNotificationSounds, soundNotifications } from './sound.js';
 
 // Neutral chrome: colour only marks failure (danger) and needs-you (amber).
 const HAIRLINE = '#2f2f32', FAINT = '#232325', RAIL = '#3a3a3d', TRACK = '#242426', HATCH = '#55555a', TODAY = '#8a8a8e', INK = '#e6e6e8', DANGER = '#ff6b6b', AMBER = '#f2c063';
@@ -223,6 +223,10 @@ export default class SpiderPanel extends View {
     try {
       const snapshot = await this.reader.read(ownerReadOptions(panes(), herdr.terminals()));
       if (this.closed) return false;
+      if (typeof herdr.notify === 'function') {
+        this.decisionToasts ??= createDecisionToasts({ shared, setShared, notify: herdr.notify, report: message => this.unavailable('Notifications', message, cx) });
+        this.decisionToasts.observe(snapshot);
+      }
       this.feeds = snapshot.feeds; this.liveOwners = snapshot.liveOwners ?? new Set(); this.soundSnapshotReady = !snapshot.errors.some(error => error.source === 'sessions');
       this.notificationRead = 'ready'; this.notificationErrors = snapshot.errors;
       this.errors = [...snapshot.errors.map(error => ({...error,scope:error.source === 'sessions' ? 'sessions' : 'feed',updatedAt:Date.now()})), ...this.runtimeErrors()];

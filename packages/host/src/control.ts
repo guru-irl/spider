@@ -14,7 +14,10 @@ import { isUsageConfigKey, readUsageConfig, USAGE_DEFAULTS, usageConfigError } f
 import { usageDoctorLines } from "./usage/doctor.js";
 import { COMPACTION_DEFAULTS, compactionConfigError } from "./compaction/config.js";
 import { legacyCompactionPath, legacyCompactionWarning } from "./compaction/legacy.js";
+import { DECISION_SHORTCUT_DEFAULTS, DECISION_SHORTCUT_FORMAT, decisionShortcut } from "./decisions/config.js";
 import { ACCENT_KEY, SPIDER_BLUE, storedAccent } from "./accent/palette.js";
+
+import { DEFAULT_STATUS_NUDGE_MINUTES, STATUS_NUDGE_KEY, statusNudgeMinutes } from "./decisions/config";
 
 export { controlMigrate } from "./control/migrate-cmd";
 
@@ -23,6 +26,7 @@ export const DEFAULTS: Readonly<Record<string, unknown>> = {
   "herdr.enabled": "auto",
   "herdr.config": "",
   "ui.footer": true,
+  ...DECISION_SHORTCUT_DEFAULTS,
   "ui.icons": "text",
   "ui.intro": DEFAULT_INTRO_STYLE,
   "ui.accent": SPIDER_BLUE.id,
@@ -33,6 +37,7 @@ export const DEFAULTS: Readonly<Record<string, unknown>> = {
   "tools.structured": false,
   ...USAGE_DEFAULTS,
   ...COMPACTION_DEFAULTS,
+  [STATUS_NUDGE_KEY]: DEFAULT_STATUS_NUDGE_MINUTES,
   "embeddings.drain": true,
   "subagents.childMode": "rpc",
   "subagents.keepCacheWarm": true,
@@ -104,6 +109,9 @@ function configLayers(cwd: string, localRoot = paths.projectRoot(cwd), globalRoo
       const error = compactionConfigError(key, layer.config[key]);
       if (error) errors.push(`invalid ${key} in ${file}: ${error}`);
     }
+    if (Object.hasOwn(layer.config, STATUS_NUDGE_KEY) && statusNudgeMinutes(layer.config[STATUS_NUDGE_KEY]) === undefined) {
+      errors.push(`invalid ${STATUS_NUDGE_KEY} in ${file}: expected positive finite minutes`);
+    }
     const value = layer.config["models.defaults"];
     if (value !== undefined && (!value || typeof value !== "object" || Array.isArray(value))) {
       errors.push(`invalid models.defaults in ${file}: expected an object`);
@@ -117,6 +125,11 @@ function configLayers(cwd: string, localRoot = paths.projectRoot(cwd), globalRoo
     if (Object.hasOwn(layer.config, "subagents.profiles.reviewer.excludeTools")) {
       if (!isToolSelectorList(layer.config["subagents.profiles.reviewer.excludeTools"])) {
         errors.push(`invalid subagents.profiles.reviewer.excludeTools in ${file}: expected a JSON array of nonempty tool selectors without whitespace or commas`);
+      }
+    }
+    for (const key of Object.keys(DECISION_SHORTCUT_DEFAULTS)) {
+      if (Object.hasOwn(layer.config, key) && !decisionShortcut(layer.config[key])) {
+        errors.push(`invalid ${key} in ${file}: expected ${DECISION_SHORTCUT_FORMAT}`);
       }
     }
     if (Object.hasOwn(layer.config, "ui.icons") && !isIconStyle(layer.config["ui.icons"])) {
@@ -211,6 +224,10 @@ export function configValues(cwd: string, localRoot?: string, globalRoot: string
     all[key] = localValid ? p[key] : globalValid ? g[key] : fallback;
     sources[key] = localValid ? "local" : globalValid ? "global" : "default";
   }
+  const localNudge = statusNudgeMinutes(p[STATUS_NUDGE_KEY]);
+  const globalNudge = statusNudgeMinutes(g[STATUS_NUDGE_KEY]);
+  all[STATUS_NUDGE_KEY] = localNudge ?? globalNudge ?? DEFAULT_STATUS_NUDGE_MINUTES;
+  sources[STATUS_NUDGE_KEY] = localNudge !== undefined ? "local" : globalNudge !== undefined ? "global" : "default";
   for (const key of GLOBAL_ONLY_CONFIG_KEYS) {
     all[key] = Object.hasOwn(g, key) ? g[key] : DEFAULTS[key];
     sources[key] = Object.hasOwn(g, key) ? "global" : "default";
@@ -218,6 +235,12 @@ export function configValues(cwd: string, localRoot?: string, globalRoot: string
   const globalAccent = storedAccent(g[ACCENT_KEY]);
   all[ACCENT_KEY] = globalAccent ? globalAccent.id : DEFAULTS[ACCENT_KEY];
   sources[ACCENT_KEY] = globalAccent ? "global" : "default";
+  for (const [key, fallback] of Object.entries(DECISION_SHORTCUT_DEFAULTS)) {
+    const localKey = decisionShortcut(p[key]);
+    const globalKey = decisionShortcut(g[key]);
+    all[key] = localKey ?? globalKey ?? fallback;
+    sources[key] = localKey ? "local" : globalKey ? "global" : "default";
+  }
   const localIcons = isIconStyle(p["ui.icons"]);
   const globalIcons = isIconStyle(g["ui.icons"]);
   all["ui.icons"] = localIcons ? p["ui.icons"] : globalIcons ? g["ui.icons"] : DEFAULTS["ui.icons"];
@@ -275,8 +298,15 @@ export function controlConfig(op: "get" | "set" | "unset", cwd: string, key?: st
     const error = op === "set" ? usageConfigError(key, value) : undefined;
     if (error) throw new Error(error);
   }
+  if (op === "set" && Object.hasOwn(DECISION_SHORTCUT_DEFAULTS, key)) {
+    value = decisionShortcut(value);
+    if (!value) throw new Error(`${key} must be ${DECISION_SHORTCUT_FORMAT}`);
+  }
   const compactionError = op === "set" ? compactionConfigError(key, value) : undefined;
   if (compactionError) throw new Error(compactionError);
+  if (op === "set" && key === STATUS_NUDGE_KEY && statusNudgeMinutes(value) === undefined) {
+    throw new Error(`${STATUS_NUDGE_KEY} must be a positive finite number of minutes`);
+  }
   // Ordinary edits stay local unless the caller explicitly chooses global.
   const root = scope === "global" ? paths.globalRoot : paths.projectRoot(cwd);
   const file = configFile(root);

@@ -1,0 +1,202 @@
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { sessionIdOf } from "../session-context";
+import { answerText } from "./actions";
+import { hasDecisionUi, type DecisionSession } from "./session";
+import type { AnsweredDecision, DecisionAnswer, DecisionId } from "./types";
+
+export const DECISION_MESSAGE_TYPE = "spider.decision";
+export type DecisionMessageDetails = {
+  sessionId: string; id: DecisionId; answerSeq: number; title: string; answer: DecisionAnswer; note?: string;
+};
+type DecisionMessage = Omit<Parameters<ExtensionAPI["sendMessage"]>[0], "details"> & { details: DecisionMessageDetails };
+
+export function makeDecisionMessage(decision: AnsweredDecision): DecisionMessage {
+  const { sessionId, id, answerSeq, title, question, answer, note } = decision;
+  return {
+    customType: DECISION_MESSAGE_TYPE,
+    content: [`User decision ${id}: ${title}`, `Question: ${question}`, `Answer: ${answerText(answer)}`,
+      ...(note === undefined ? [] : [`Note: ${note}`])].join("\n"),
+    display: true,
+    details: { sessionId, id, answerSeq, title, answer, ...(note === undefined ? {} : { note }) },
+  };
+}
+
+type SendTarget = "triggeredTurn" | number;
+type Attempt = { kind: "sending"; decision: AnsweredDecision; target: SendTarget }
+  | { kind: "nextPrompt" | "failed"; decision: AnsweredDecision };
+type Activation = {
+  session: DecisionSession;
+  run: number;
+  attempt?: Attempt;
+  cancelWake?: () => void;
+  manualCompactionFinishing?: boolean;
+};
+const receiptKey = (id: string, answerSeq: number) => `${id}:${answerSeq}`;
+
+export function installDecisionDelivery(
+  pi: Pick<ExtensionAPI, "on" | "sendMessage">,
+  active: () => DecisionSession | undefined,
+): { wake(): void; dispose(): void } {
+  let activation: Activation | undefined;
+  let disposed = false;
+
+  function current(state: Activation): boolean {
+    return !disposed && activation === state && active() === state.session && state.session.admitted();
+  }
+  function reset(): void {
+    activation?.cancelWake?.();
+    activation = undefined;
+  }
+  function notifyFailure(state: Activation, message: string): void {
+    if (!current(state)) return;
+    try { if (state.session.ctx.hasUI) state.session.ctx.ui.notify(message, "warning"); } catch { /* the answer remains pending */ }
+  }
+  function fail(state: Activation, decision: AnsweredDecision): void {
+    state.attempt = { kind: "failed", decision };
+    notifyFailure(state, `Answer ${decision.id} was saved but not delivered. Spider can try again when you reopen the session.`);
+  }
+  function reconcile(state: Activation): AnsweredDecision[] {
+    const { session } = state;
+    const pending = session.store.pendingAnswers();
+    if (pending.length === 0 && !state.attempt) return pending;
+    const accepted = new Set<string>();
+    // getEntries includes messages on branches other than the session's current leaf.
+    for (const entry of session.ctx.sessionManager.getEntries()) {
+      if (entry.type !== "custom_message" || entry.customType !== DECISION_MESSAGE_TYPE) continue;
+      const details = entry.details as Partial<DecisionMessageDetails> | null | undefined;
+      if (details?.sessionId === session.sessionId && typeof details.id === "string" && typeof details.answerSeq === "number") {
+        accepted.add(receiptKey(details.id, details.answerSeq));
+      }
+    }
+    const unaccepted = pending.filter(decision => {
+      if (!accepted.has(receiptKey(decision.id, decision.answerSeq))) return true;
+      session.store.markDelivered(decision.id);
+      return false;
+    });
+    const attempted = state.attempt?.decision;
+    if (attempted && accepted.has(receiptKey(attempted.id, attempted.answerSeq))) state.attempt = undefined;
+    return unaccepted;
+  }
+  function send(state: Activation, decision: AnsweredDecision, target: SendTarget): void {
+    const message = makeDecisionMessage(decision);
+    state.attempt = { kind: "sending", decision, target };
+    try {
+      pi.sendMessage(message, target === "triggeredTurn" ? { triggerTurn: true } : { deliverAs: "steer" });
+    } catch { fail(state, decision); }
+  }
+  function drive(state: Activation): void {
+    if (!current(state) || state.attempt) return;
+    const ctx = state.session.ctx;
+    if (!hasDecisionUi(ctx) || typeof pi.sendMessage !== "function" || typeof ctx.isIdle !== "function") return;
+    const running = ctx.signal !== undefined;
+    if (!running && !ctx.isIdle()) {
+      // Pi emits successful session_compact before awaiting the remaining hooks
+      // and exposes no later extension event. Wait for idle without sending yet.
+      if (state.manualCompactionFinishing) wake(true);
+      return;
+    }
+    state.manualCompactionFinishing = false;
+    let head: AnsweredDecision | undefined;
+    try { [head] = reconcile(state); }
+    catch { notifyFailure(state, "Could not read saved decision answers. Run /doctor."); return; }
+    if (!head) return;
+    send(state, head, running ? state.run : "triggeredTurn");
+  }
+  function wake(waitForCompaction = false): void {
+    const state = activation;
+    if (!state || !current(state) || state.cancelWake || state.attempt || !hasDecisionUi(state.session.ctx)) return;
+    const run = () => {
+      state.cancelWake = undefined;
+      drive(state);
+    };
+    // Never call a turn-starting API on the session-start or context event stack.
+    if (waitForCompaction) {
+      const timer = setTimeout(run, 50).unref();
+      state.cancelWake = () => clearTimeout(timer);
+    } else {
+      const immediate = setImmediate(run);
+      state.cancelWake = () => clearImmediate(immediate);
+    }
+  }
+  function stateFor(ctx: ExtensionContext): Activation | undefined {
+    const state = activation;
+    if (state && current(state) && sessionIdOf(ctx) === state.session.sessionId) return state;
+  }
+  function boundary(ctx: ExtensionContext, settled: boolean): void {
+    const state = stateFor(ctx);
+    if (!state || (!state.attempt && !settled)) return;
+    if (state.attempt?.kind === "sending") {
+      try { reconcile(state); }
+      catch { notifyFailure(state, "Could not read saved decision answers. Run /doctor."); return; }
+    }
+    if (!state.attempt) wake();
+    else if (settled && state.attempt.kind === "sending" && state.attempt.target === state.run) {
+      // The carrying run ended without a receipt (for example, Escape cleared
+      // Pi's steer queue). Wait for the next prompt instead of restarting here.
+      state.attempt = { kind: "nextPrompt", decision: state.attempt.decision };
+    }
+  }
+  const unsubscribe = [
+    pi.on("session_start", (_event, ctx) => {
+      reset();
+      const session = active();
+      if (disposed || !session || session.sessionId !== sessionIdOf(ctx) || !session.admitted()) return;
+      const state = activation = { session, run: 0 };
+      // Even a headless activation can acknowledge messages already in the transcript.
+      try { if (reconcile(state).length > 0) wake(); }
+      catch { notifyFailure(state, "Could not read saved decision answers. Run /doctor."); }
+    }),
+    pi.on("session_shutdown", reset),
+    pi.on("before_agent_start", (event, ctx) => {
+      const state = stateFor(ctx);
+      if (!state) return;
+      ++state.run;
+      const attempt = state.attempt;
+      if (attempt?.kind === "nextPrompt" && event.messageType === "user") {
+        // Return a message for this run only. A failed preflight cannot leave a
+        // second copy in Pi's nextTurn queue for the next recovery to race with.
+        state.attempt = { kind: "sending", decision: attempt.decision, target: state.run };
+        return { message: makeDecisionMessage(attempt.decision) };
+      }
+      if (attempt?.kind !== "sending" || attempt.target !== "triggeredTurn" ||
+        event.messageType !== "custom" || event.message.customType !== DECISION_MESSAGE_TYPE) return;
+      // Pi can defer a triggered turn while emitting the previous run's settle.
+      // Claim it by its own trigger, not whichever agent event arrives next.
+      const details = event.message.details as Partial<DecisionMessageDetails> | undefined;
+      if (details?.sessionId === state.session.sessionId && details.id === attempt.decision.id && details.answerSeq === attempt.decision.answerSeq) {
+        attempt.target = state.run;
+      }
+    }),
+    pi.on("agent_start", (_event, ctx) => {
+      const state = stateFor(ctx);
+      const attempt = state?.attempt;
+      if (!state || attempt?.kind !== "sending" || typeof attempt.target !== "number" || attempt.target >= state.run) return;
+      // No settle after a failed preflight. Reconcile before releasing the
+      // stale attempt, and never release a trigger Pi hasn't started yet.
+      try { reconcile(state); }
+      catch { notifyFailure(state, "Could not read saved decision answers. Run /doctor."); return; }
+      state.attempt = undefined;
+      wake();
+    }),
+    pi.on("context", (_event, ctx) => { boundary(ctx, false); }),
+    pi.on("agent_settled", (_event, ctx) => { boundary(ctx, true); }),
+    pi.on("session_compact", (event, ctx) => {
+      const state = stateFor(ctx);
+      if (!state) return;
+      try {
+        if (reconcile(state).length === 0) return;
+      } catch { notifyFailure(state, "Could not read saved decision answers. Run /doctor."); return; }
+      state.manualCompactionFinishing = event.reason === "manual";
+      wake();
+    }),
+    pi.on("session_compact_failed", (_event, ctx) => { if (stateFor(ctx)) wake(); }),
+  ];
+  return {
+    wake,
+    dispose() {
+      disposed = true;
+      reset();
+      for (const remove of unsubscribe) remove?.();
+    },
+  };
+}

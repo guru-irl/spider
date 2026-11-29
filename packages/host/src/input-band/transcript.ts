@@ -1,5 +1,5 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
-import { stripTerminalSequences, truncateToWidth, type Component } from "@earendil-works/pi-tui";
+import { stripTerminalSequences, truncateToWidth, visibleWidth, type Component } from "@earendil-works/pi-tui";
 import { BAND_GLYPHS, bindHalfBox, bindToolCardShell, edgeInk, halfEdge, icon, isHalfEdge, isImageRow, joinToolCards, stripRow, type IconStyle } from "@spider/ui";
 import type { InputBandHost } from "./index.js";
 import { renderHighlightPill, toolCardBarColor } from "../render-result.js";
@@ -34,6 +34,19 @@ function patch(prototype: Container | undefined, options: Options, decorate: Dec
 // and the painted padding rows have to match before we change any output.
 function field(value: unknown, key: string): unknown {
   return value !== null && typeof value === "object" ? (value as Record<string, unknown>)[key] : undefined;
+}
+
+export function renderSentBand({ width, rows, colors, bar, caret, osc }: {
+  width: number; rows: string[]; colors: { bg: string; ink: string };
+  bar(glyph: string): string; caret: string; osc: boolean;
+}): string[] {
+  const caretWidth = visibleWidth(caret);
+  const inner = width - 1 - caretWidth;
+  const first = rows.findIndex(row => stripTerminalSequences(row).trim() !== "");
+  const indent = " ".repeat(caretWidth);
+  return [(osc ? OSC_START : "") + bar(BAND_GLYPHS.barTopRight) + halfEdge(colors.ink, width - 1, "top"),
+    ...rows.map((row, i) => bar(BAND_GLYPHS.barRight) + stripRow(row, colors.bg, inner, i === first ? caret : indent)),
+    (osc ? OSC_END : "") + bar(BAND_GLYPHS.barBottomRight) + halfEdge(colors.ink, width - 1, "bottom")];
 }
 
 export function installTranscriptBands(host: InputBandHost, options: Options): () => void {
@@ -159,8 +172,7 @@ export function installTranscriptBands(host: InputBandHost, options: Options): (
     const outerWidth = width;
     if (!opts.inputBand || padding < 1) return stock();
     if (width < 2 * padding + 5) return stock().map(row => isImageRow(row) ? row : truncateToWidth(row, outerWidth, ""));
-    const inner = width - 3;
-    const contentWidth = inner;
+    const contentWidth = width - 3;
     // Pi's UserMessageComponent allocates an array for the OSC markers on every
     // render; the underlying Markdown returns a stable array until invalidated.
     const markdownRows = markdown.render(contentWidth);
@@ -174,12 +186,8 @@ export function installTranscriptBands(host: InputBandHost, options: Options): (
       const top = rows[0].slice(OSC_START.length);
       const colors = edgeInk(top, contentWidth);
       if (!colors || rows.at(-1)?.slice(OSC_END.length) !== top) return stock();
-      const text = rows.slice(1, -1);
-      const first = text.findIndex(row => stripTerminalSequences(row).trim() !== "");
       const bar = (glyph: string) => opts.theme().fg("accent", glyph);
-      output = [OSC_START + bar(BAND_GLYPHS.barTopRight) + halfEdge(colors.ink, width - 1, "top"),
-        ...text.map((row, i) => bar(BAND_GLYPHS.barRight) + stripRow(row, colors.bg, inner, i === first ? ` ${caret}` : "  ")),
-        OSC_END + bar(BAND_GLYPHS.barBottomRight) + halfEdge(colors.ink, width - 1, "bottom")];
+      output = renderSentBand({ width, rows: rows.slice(1, -1), colors, bar, caret: ` ${caret}`, osc: true });
       sentCache.set(this, { rows: markdownRows, width, caret, output });
     }
     return output;

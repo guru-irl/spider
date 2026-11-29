@@ -21,40 +21,44 @@ function mountAndGetTool() {
   return tool;
 }
 
+function mountContextHandlers() {
+  type Result = { messages: unknown[] } | undefined;
+  const handlers: Array<(event: unknown) => Result | Promise<Result>> = [];
+  const pi = withPiEvents({
+    registerTool() {},
+    on(name: string, handler: (typeof handlers)[number]) {
+      if (name === "context") handlers.push(handler);
+      return () => {};
+    },
+  });
+  spiderExtension(pi as never, hostUnitPorts);
+  expect(handlers.length).toBeGreaterThan(0);
+  return async (event: unknown): Promise<Result> => {
+    let updated: Result;
+    for (const handler of handlers) {
+      const result = await handler(updated ? { type: "context", messages: updated.messages } : event);
+      if (result) updated = result;
+    }
+    return updated;
+  };
+}
+
 describe("exec streaming is wired into the real tool", () => {
   it("registers a context handler that repairs historic blank built-in tool errors", async () => {
-    let contextHandler: ((event: any) => unknown) | undefined;
-    const pi: any = {
-      registerTool: () => {}, registerCommand: () => {}, registerMessageRenderer: () => {},
-      registerShortcut: () => {}, on: (name: string, handler: (event: any) => unknown) => {
-        if (name === "context") contextHandler = handler;
-        return () => {};
-      },
-    };
-    spiderExtension(withPiEvents(pi), hostUnitPorts);
-    expect(contextHandler).toBeTypeOf("function");
+    const emitContext = mountContextHandlers();
     const bad = { role: "toolResult", toolName: "bash", toolCallId: "old",
       content: [{ type: "text", text: "" }], isError: true, timestamp: 1 };
-    const result: any = await contextHandler!({ type: "context", messages: [bad] });
-    expect(result.messages[0].content).toEqual([{ type: "text", text: "(tool error with no message)" }]);
-    expect(await contextHandler!({ type: "context", messages: [
+    const result = await emitContext({ type: "context", messages: [bad] });
+    expect(result?.messages[0]).toMatchObject({ content: [{ type: "text", text: "(tool error with no message)" }] });
+    expect(await emitContext({ type: "context", messages: [
       { ...bad, content: [{ type: "text", text: "ok" }] },
     ] })).toBeUndefined();
   });
   it("does not throw when a malformed context event cannot expose its messages", async () => {
-    let contextHandler: ((event: any) => unknown) | undefined;
-    const pi: any = {
-      registerTool: () => {}, registerCommand: () => {}, registerMessageRenderer: () => {},
-      registerShortcut: () => {}, on: (name: string, handler: (event: any) => unknown) => {
-        if (name === "context") contextHandler = handler;
-        return () => {};
-      },
-    };
-    spiderExtension(withPiEvents(pi), hostUnitPorts);
-    expect(contextHandler).toBeTypeOf("function");
+    const emitContext = mountContextHandlers();
     const malformed = { get messages(): never { throw new Error("unreadable event"); } };
-    expect(() => contextHandler!(malformed)).not.toThrow();
-    expect(contextHandler!(null)).toBeUndefined();
+    await expect(emitContext(malformed)).resolves.toBeUndefined();
+    await expect(emitContext(null)).resolves.toBeUndefined();
   });
 
   it("returns a model-facing error with exit code for a silent failed exec", async () => {

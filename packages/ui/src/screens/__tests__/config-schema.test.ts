@@ -4,7 +4,13 @@ import { CONFIG_SCHEMA, createConfigSchema, getField, coerce } from "../config-s
 describe("config schema", () => {
 	it("declares groups with working or explicitly reserved settings", () => {
 		const ids = CONFIG_SCHEMA.map((g) => g.id).sort();
-		expect(ids).toEqual(["auxiliary", "compaction", "copyButtons", "curator", "embeddings", "exec", "herdr", "memory", "models", "organism", "reload", "routing", "skills", "subagents", "tools", "ui", "usage"]);
+		expect(ids).toEqual(["auxiliary", "compaction", "copyButtons", "curator", "decisions", "embeddings", "exec", "herdr", "memory", "models", "organism", "reload", "routing", "skills", "subagents", "tools", "ui", "usage"]);
+	});
+	it("accepts positive active minutes for status reminders", () => {
+		const field = getField("decisions.statusNudgeMinutes")!;
+		expect(field).toMatchObject({ type: "number", default: 20, exclusiveMin: 0 });
+		expect(coerce(field, "5.5")).toEqual({ ok: true, value: 5.5 });
+		for (const raw of ["0", "-1", "Infinity", "NaN"]) expect(coerce(field, raw).ok).toBe(false);
 	});
 	it("coerces Herdr activation to booleans or auto and exposes its config path", () => {
 		const enabled = getField("herdr.enabled")!;
@@ -23,6 +29,11 @@ describe("config schema", () => {
 	});
 	it("curator consolidation defaults to the runtime's disabled value", () => {
 		expect(getField("curator.consolidate")?.default).toBe(false);
+	});
+	it.each([["decisions.openKey", "alt+shift+d"], ["decisions.statusKey", "alt+shift+s"]])("lets the user turn off %s on reload", (key, shortcut) => {
+		const field = getField(key)!;
+		expect(field).toMatchObject({ type: "string", default: shortcut, restart: true });
+		expect(coerce(field, "off")).toEqual({ ok: true, value: "off" });
 	});
 	it("marks the agents footer as applying from the next session", () => {
 		expect(getField("ui.footer")?.restart).toBe(true);

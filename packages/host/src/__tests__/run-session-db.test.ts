@@ -189,7 +189,7 @@ describe("session-owned run records with an explicit child cwd", () => {
     await f.invoke({ action: "run", agent: "worker", task: "inspect" });
     vi.stubEnv("PI_SUBAGENT_CHILD", child);
     const setWidget = vi.fn();
-    const ctx = { cwd: f.repoA, sessionManager: { getSessionFile: () => undefined, getSessionId: () => f.sessionId }, hasUI: true, mode: "rpc",
+    const ctx = { cwd: f.repoA, sessionManager: { getSessionFile: () => undefined, getSessionId: () => f.sessionId, getEntries: () => [] }, hasUI: true, mode: "rpc",
       ui: { setWidget, custom: vi.fn(), notify: vi.fn() } };
     try {
       // Hook order varies with organism wiring. Always invoke every registered hook.
@@ -215,7 +215,7 @@ describe("session-owned run records with an explicit child cwd", () => {
     expect(dbFile(actionCtx.db)).toBe(dbFile(mountDb.db));
     await dispatch(args, actionCtx);
     const setWidget = vi.fn();
-    const ctx = { cwd: f.repoA, sessionManager: { getSessionFile: () => undefined, getSessionId: () => f.sessionId }, hasUI: true,
+    const ctx = { cwd: f.repoA, sessionManager: { getSessionFile: () => undefined, getSessionId: () => f.sessionId, getEntries: () => [] }, hasUI: true,
       ui: { setWidget, custom: vi.fn(), notify: vi.fn() } };
     // The agents session_start handler mounts the production view, which reads
     // existing runs immediately and creates a widget only when it sees one.

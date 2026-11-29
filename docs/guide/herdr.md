@@ -288,6 +288,7 @@ The file is JSON. Every path must be absolute. Keep the configuration outside an
 | `layout` | `"panes"` | Default session layout for new space tabs. `"panes"` or `"tabs"`. A space can override it. |
 | `spaces` | Required | Ordered spaces. See [Spaces](#spaces). |
 | `machines` | Required | Remote machines. See [Machines](#machines). |
+| `paneSource` | `true` | Whether setup and doctor treat the local machine as a pane source. |
 | `look.autoHideTabs` | `true` | Hide the tab bar until you hover over its top strip. Set to `false` to keep the full bar visible. |
 | `look.windowBlur` | `true` | Window blur on verified Herdr 0.1.16 and 0.1.18. Set to `false` to turn off blur without changing the paints. Older releases never receive `window_blur`. |
 | `fonts.body`, `fonts.label`, `fonts.paths` | Bundled body and label fonts, and Herdr's path font | Optional replacement fonts. Each has a `path` and a `license` file. |
@@ -336,9 +337,14 @@ Each machine has these keys:
 | `name` | The configured machine name. You can pass it as `on`. |
 | `aliases` | Other names for the machine. You can pass these as `on`, and the SSH rule refuses them. |
 | `nodePath` | Optional absolute Node path on the machine. Without it, spider uses `node` from the machine's `PATH`. |
+| `paneSource` | `false` by default. Set to `true` to check this machine's pane endpoint during setup and doctor. |
 | `runtime.directory` | A private absolute directory on the machine for consoles and job files. Setup installs the runtime file in its parent directory. |
 | `runtime.cwd` | The working directory for remote commands, or `null`. With `null`, commands start in the machine's home directory. |
 | `runtime.commands` | Interpreter commands by language, such as `"shell": ["/bin/sh"]`. |
+
+A pane source needs a compatible spider pane endpoint. For a remote source, set `nodePath` to its absolute Node path and install spider on that machine. Doctor reports a connected machine without `paneSource: true` as `not a pane source`. Offline machines remain deferred.
+
+These settings control setup and doctor endpoint checks. They do not yet change the pane service's remote inventory or existing owners.
 
 Spider ignores other keys in a machine entry.
 
@@ -768,7 +774,15 @@ The spider panel's **Run doctor** button runs the same command.
 | `runtime-root-invalid` | A machine's runtime directory is missing, is not a private directory owned by you, or the runtime cannot run there. | Fix the directory's owner and mode, then run setup again. |
 | `runtime-not-installed` | A remote call found the machine's runtime missing or outdated. | Run setup again. |
 | `native-notes-enabled` | The core's root `notes` key is not exactly `false`. | Fix the root `notes` key, then run setup again from a plain shell. |
-| `launch-notify-enabled` | A spider launch permits native notifications. | Update spider, then run setup and the doctor again. |\n| `launch-history-unavailable` | The doctor could not read the core's terminal event snapshot. | Check that Herdr is running, then run the doctor again. |\n| `inspection-unavailable` | The doctor could not inspect a check, including a launch with no readable notification policy. | Follow the repair line for that check. For launch policy, run setup, start a spider pane or remote command, then run the doctor again. |\n| `installed-artifact-changed` | An installed spider mod or another checked file differs from this spider version. | For a mod, run setup again. For another file, follow the repair line. |\n| `upstream-source-unknown` | A built-in Herdr mod differs from the supported source. | Update spider or restore an unmodified supported Herdr release, then run setup again. |\n| `upstream-version-mismatch` | The installed Herdr app version is not supported. | Update spider, or use a verified supported Herdr release. |\n| `doctor-inspection-failed` | The doctor could not complete a check, including when a built-in source is not recognized. | Follow the message and repair line. |\n| `duplicate-live-session` | Two terminals hold the same session ID. Setup left both alone and continued with the other sessions. | Close one of the sessions, then run setup again. |
+| `launch-notify-enabled` | A managed launch permits native notifications. The message names the terminal and its machine or core. | Update spider, then run setup and the doctor again. |
+| `legacy-cutover-notify-enabled` | A recorded legacy cutover terminal has notifications enabled. It has no parent and root `notes` is disabled, so this is a warning. | Leave the existing terminal in place. |
+| `launch-history-unavailable` | The doctor could not read the core's terminal event snapshot. | Check that Herdr is running, then run the doctor again. |
+| `inspection-unavailable` | The doctor could not inspect a check, including a launch with no readable notification policy. | Follow the repair line for that check. The launch audit reads the core event snapshot and ignores native placement labels. |
+| `installed-artifact-changed` | An installed spider mod or another checked file differs from this spider version. | For a mod, run setup again. For another file, follow the repair line. |
+| `upstream-source-unknown` | A built-in Herdr mod differs from the supported source. | Update spider or restore an unmodified supported Herdr release, then run setup again. |
+| `upstream-version-mismatch` | The installed Herdr app version is not supported. | Update spider, or use a verified supported Herdr release. |
+| `doctor-inspection-failed` | The doctor could not complete a check, including when a built-in source is not recognized. | Follow the message and repair line. |
+| `duplicate-live-session` | Two terminals hold the same session ID. Setup left both alone and continued with the other sessions. | Close one of the sessions, then run setup again. |
 | `key-binding-conflict` | A Herdr key is bound to something spider does not own. | Restore stock for the four strict picker keys, or use `--overwrite-unowned-keys` for other keys. |
 | `legacy-picker-binding` | An unsupported release has previously installed picker files or bindings. | Run the rollback command in the message, then restore stock bindings or remove any remaining custom picker shortcuts. |
 | `managed-artifact-changed` | A part of a file that setup owns was edited. | Restore the recorded value that the message names, then run setup again. |

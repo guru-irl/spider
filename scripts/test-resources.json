@@ -341,6 +341,7 @@
       "packages/host/src/__tests__/herdr-pace.test.ts",
       "packages/host/src/__tests__/herdr-packed-digests.test.ts",
       "packages/host/src/__tests__/herdr-pane-installation.test.ts",
+      "packages/host/src/__tests__/herdr-pane-source-setup.test.ts",
       "packages/host/src/__tests__/herdr-presence.test.ts",
       "packages/host/src/__tests__/herdr-remote-file.test.ts",
       "packages/host/src/__tests__/herdr-runtime-seed.testutil.ts",

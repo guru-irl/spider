@@ -22,33 +22,43 @@ export function sumUsage(items: readonly UsageLike[]): UsageLike {
   for (const usage of items) {
     for (const key of ["input", "output", "cacheRead", "cacheWrite", "totalTokens"] as const) total[key] += usage[key];
     for (const key of ["cacheWrite1h", "reasoning"] as const) if (usage[key] !== undefined) total[key] = (total[key] ?? 0) + usage[key];
-    for (const key of ["input", "output", "cacheRead", "cacheWrite", "total"] as const) total.cost[key] += usage.cost[key];
+    for (const key of ["input", "output", "cacheRead", "cacheWrite", "total"] as const) {
+      const value = usage.cost?.[key];
+      if (typeof value === "number" && Number.isFinite(value)) total.cost[key] += value;
+    }
   }
   return total;
 }
 
-export interface RunUsageSummary { usage: ModelUsage[]; compactionCount?: number }
+export interface RunUsageSummary {
+  usage: ModelUsage[];
+  costs: { provider: string; model: string; cost: number; usage: UsageLike; at: number; aggregate: boolean }[];
+  compactionCount?: number;
+}
 
 /** Count and pricing share one event scan. Missing compaction evidence stays undefined. */
 export function runUsageSummary(db: Db, runId: string): RunUsageSummary {
   const grouped = new Map<string, { provider: string; model: string; items: UsageLike[] }>();
-  const events = db.prepare("SELECT payload, type FROM run_events WHERE run_id=? AND type IN ('spider_usage','spider_compaction') ORDER BY id").all(runId) as Array<{ payload: string; type: string }>;
+  const events = db.prepare("SELECT payload, type, ts FROM run_events WHERE run_id=? AND type IN ('spider_usage','spider_compaction') ORDER BY id").all(runId) as Array<{ payload: string; type: string; ts: number }>;
+  const costs: RunUsageSummary["costs"] = [];
   let compactionCount: number | undefined;
   for (const event of events) {
-    let record: ModelUsage & { purpose?: string; compactionCount?: number; count?: number };
+    let record: ModelUsage & { purpose?: string; compactionCount?: number; count?: number; individual?: boolean; priceAt?: number };
     try { record = JSON.parse(event.payload); } catch { continue; }
     if (event.type === "spider_compaction") {
       if (Number.isSafeInteger(record?.count) && record.count! > 0) compactionCount = (compactionCount ?? 0) + record.count!;
       continue;
     }
     if (!record?.provider || !record.model || !record.usage) continue;
+    costs.push({ provider: record.provider, model: record.model, cost: record.usage.cost?.total ?? 0, usage: record.usage,
+      at: typeof record.priceAt === "number" && Number.isFinite(record.priceAt) ? record.priceAt : event.ts, aggregate: record.individual !== true });
     if (record.purpose === "compaction" && record.compactionCount !== undefined) compactionCount = (compactionCount ?? 0) + record.compactionCount;
     const key = JSON.stringify([record.provider, record.model]);
     let group = grouped.get(key);
     if (!group) { group = { provider: record.provider, model: record.model, items: [] }; grouped.set(key, group); }
     group.items.push(record.usage);
   }
-  return { usage: [...grouped.values()].map(({ provider, model, items }) => ({ provider, model, usage: sumUsage(items) })), compactionCount };
+  return { usage: [...grouped.values()].map(({ provider, model, items }) => ({ provider, model, usage: sumUsage(items) })), costs, compactionCount };
 }
 
 export function runUsage(db: Db, runId: string): ModelUsage[] {
@@ -74,7 +84,7 @@ export function reportRunUsage(db: Db, run: RunRow, sink: (run: RunRow, usage: M
     })();
   } catch (error) { if (error === refused) return false; throw error; }
 }
-export function recordRunUsage(db: Db, runId: string, record: ModelUsage, purpose?: string, compactionCount?: number): void {
+export function recordRunUsage(db: Db, runId: string, record: ModelUsage, purpose?: string, compactionCount?: number, aggregate = false, priceAt?: number): void {
   if (!isLocalRun(db, runId)) return;
   db.transaction(() => {
     // Write first so a concurrent child reporter cannot turn a read lock into a failed upgrade.
@@ -83,7 +93,9 @@ export function recordRunUsage(db: Db, runId: string, record: ModelUsage, purpos
     if (!changed) return;
     const run = db.prepare("SELECT session_id FROM runs WHERE id=?").get(runId) as { session_id: string };
     appendRunEvent(db, { runId, sessionId: run.session_id, ts: Date.now(), type: "spider_usage",
-      payload: { type: "spider_usage", ...record, ...(purpose ? { purpose } : {}), ...(compactionCount === undefined ? {} : { compactionCount }) } });
+      payload: { type: "spider_usage", ...record, ...(purpose ? { purpose } : {}), ...(compactionCount === undefined ? {} : { compactionCount }),
+        ...(!aggregate && purpose !== "subagent" ? { individual: true } : {}),
+        ...(typeof priceAt === "number" && Number.isFinite(priceAt) ? { priceAt } : {}) } });
   })();
 }
 

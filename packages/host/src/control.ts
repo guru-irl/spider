@@ -9,7 +9,7 @@ import { embeddingRepoPath, getEmbeddingRuntimeErrors } from "./embedding-runtim
 import { bundledSkillCollections } from "@spider/superpowers";
 import { diagnoseDurableChildren } from '@spider/subagents';
 
-import { isAbsolutePathList, isIconStyle, isToolSelectorList } from "@spider/ui";
+import { DEFAULT_INTRO_STYLE, isAbsolutePathList, isIconStyle, isIntroStyle, isToolSelectorList } from "@spider/ui";
 import { isUsageConfigKey, readUsageConfig, USAGE_DEFAULTS, usageConfigError } from "./usage/config.js";
 import { usageDoctorLines } from "./usage/doctor.js";
 import { COMPACTION_DEFAULTS, compactionConfigError } from "./compaction/config.js";
@@ -24,6 +24,7 @@ export const DEFAULTS: Readonly<Record<string, unknown>> = {
   "herdr.config": "",
   "ui.footer": true,
   "ui.icons": "text",
+  "ui.intro": DEFAULT_INTRO_STYLE,
   "ui.accent": SPIDER_BLUE.id,
   "ui.inputBand": true,
   "ui.spiderGlyphs": false,
@@ -221,6 +222,10 @@ export function configValues(cwd: string, localRoot?: string, globalRoot: string
   const globalIcons = isIconStyle(g["ui.icons"]);
   all["ui.icons"] = localIcons ? p["ui.icons"] : globalIcons ? g["ui.icons"] : DEFAULTS["ui.icons"];
   sources["ui.icons"] = localIcons ? "local" : globalIcons ? "global" : "default";
+  if (!isIntroStyle(all["ui.intro"])) {
+    all["ui.intro"] = DEFAULT_INTRO_STYLE;
+    sources["ui.intro"] = "default";
+  }
   for (const key of INPUT_APPEARANCE_BOOLEAN_KEYS) {
     const localValid = typeof p[key] === "boolean", globalValid = typeof g[key] === "boolean";
     all[key] = localValid ? p[key] : globalValid ? g[key] : DEFAULTS[key];

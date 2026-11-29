@@ -4,6 +4,7 @@ import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { createHostSessionFixture } from './fixtures/pi-events';
+import { accentFixtureTheme } from './fixtures/accent-theme';
 import { SessionManager } from '@earendil-works/pi-coding-agent';
 
 const scratch = resolve('.spider/scratch/i');
@@ -47,10 +48,11 @@ it('blocked admission gates intercom calls but never acknowledges a dropped inbo
   });
   const fixture = createHostSessionFixture({ cwd: root, sessionId, sessionName: 'blocked-target', sessionManager });
   const { pi, ctx, hooks, sent } = fixture;
+  Object.assign(ctx.ui, { theme: accentFixtureTheme() });
   const sender = new IntercomClient();
   try {
     spiderExtension(pi as never);
-    for (const handler of hooks.get('session_start') ?? []) await handler({}, ctx);
+    for (const handler of hooks.get('session_start') ?? []) await handler({ reason: 'startup' }, ctx);
     const gateResults = await Promise.all((hooks.get('tool_call') ?? []).map(handler => handler({ toolName: 'intercom', input: { action: 'list' } }, ctx)));
     expect(gateResults).toContainEqual(expect.objectContaining({ block: true }));
     const now = Date.now();

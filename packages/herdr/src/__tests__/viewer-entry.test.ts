@@ -59,7 +59,8 @@ test('the actual viewer entry renders the saved task and markdown with the spide
   expect(viewer.output()).toContain('REPLAY_MARKDOWN');
   expect(viewer.output()).not.toContain('**MARKDOWN**');
   expect(viewer.output()).toContain('repair retry'); expect(viewer.output()).toContain('planner');
-  expect(viewer.output()).toContain('1.3k context'); expect(viewer.output()).toContain('? AIC');
+  expect(viewer.output()).toContain('1.3k context'); expect(viewer.output()).not.toContain('? AIC');
+  expect(viewer.output()).not.toContain('0.0 AIC');
   expect(viewer.output()).toContain('model-one');
   expect(viewer.output()).not.toContain('↑1.2k');
   expect(viewer.error()).toBe('');

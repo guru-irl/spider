@@ -309,11 +309,13 @@ export interface HerdrConfigBase {
   resume?: 'offer' | 'auto';
   layout?: 'panes' | 'tabs';
   automaticSubagentPanes?: boolean;
+  /** Local pane source, enabled by default. */
+  paneSource?: boolean;
   look?: { autoHideTabs: boolean; windowBlur?: boolean };
   /** Intentional notification sounds default to true when this setting is absent. */
   notifications?: { sound: boolean };
   spaces: { name: string; layout?: 'panes' | 'tabs'; sessions: ({ file: string } | { name: string; sessionId?: string })[] }[];
-  machines: { name: MachineName; aliases: string[]; runtime: MachineRuntime; nodePath?: string }[];
+  machines: { name: MachineName; aliases: string[]; runtime: MachineRuntime; nodePath?: string; paneSource?: boolean }[];
   fonts?: { body?: { path: string; license: string }; label?: { path: string; license: string }; paths?: { path: string; license: string } };
   limits: { auxiliaryPanes: number; completedRows: number; completedHours: number };
   retention: { foregroundDays: number }; admin: { wrappers: { path: string; sha256: string }[] };

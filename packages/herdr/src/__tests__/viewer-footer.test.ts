@@ -148,7 +148,7 @@ test('viewer footer does not claim zero credits or context when usage is unprice
   view.setRunInfo({ protocol: 2, model: 'unknown/model', thinking: 'high' });
   view.addEntries([{ ...entry, message: { ...message, provider: 'unknown', model: 'model' } }]);
   const footer = view.footerLines(120).map(stripTerminalSequences).join('\n');
-  expect(footer).toContain('? AIC');
+  expect(footer).not.toContain('AIC');
   expect(footer).toContain('42k context');
   view.addEntries([{ type: 'compaction', summary: 'Earlier turns', firstKeptEntryId: 'x', tokensBefore: 41540 }]);
   expect(view.footerLines(120).map(stripTerminalSequences).join('\n')).toContain('context unknown');
@@ -204,7 +204,17 @@ test('viewer labels missing transcript history rather than claiming the tail is 
   view.setHistoryTruncated();
   const footer = view.footerLines(120).map(stripTerminalSequences).join('\n');
   expect(footer).toContain('partial totals');
-  expect(footer).toContain('? AIC');
+  expect(footer).toContain('≥0.9 AIC');
+});
+
+test('viewer keeps the priced subtotal when another call is unpriced', () => {
+  const view = make();
+  view.setRunInfo({ protocol: 2, model: 'github-copilot/gpt-6.1-sol', contextWindow: 200000 });
+  view.addEntries([entry, { ...entry, timestamp: '2026-10-02T12:00:01Z', message: { ...message,
+    timestamp: message.timestamp + 1000, model: 'unknown-model' } }]);
+  const footer = view.footerLines(120).map(stripTerminalSequences).join('\n');
+  expect(footer).toContain('≥0.9 AIC');
+  expect(footer).not.toContain('? AIC');
 });
 
 test('recorded fallback events do not claim a complete run credit total', () => {
@@ -212,7 +222,14 @@ test('recorded fallback events do not claim a complete run credit total', () => 
   view.text('A saved tool event without its session transcript.');
   const footer = view.footerLines(120).map(stripTerminalSequences).join('\n');
   expect(footer).toContain('partial totals');
-  expect(footer).toContain('? AIC');
+  expect(footer).not.toContain('AIC');
+});
+
+test('a viewer waiting for its run shows no AIC before any model is known', () => {
+  const view = make();
+  const footer = view.footerLines(120).map(stripTerminalSequences).join('\n');
+  expect(footer).toContain('no model yet');
+  expect(footer).not.toContain('AIC');
 });
 
 test('a newly opened idle RPC child starts with the idle moon', () => {

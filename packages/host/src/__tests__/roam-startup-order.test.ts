@@ -1,4 +1,5 @@
 import { withPiEvents, hostUnitPorts } from './fixtures/pi-events';
+import { accentFixtureTheme } from './fixtures/accent-theme';
 import { afterEach, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -93,7 +94,7 @@ it("blocked startup calls no reaper usage trigger feed or organism", async () =>
     registerShortcut() {}, registerMessageRenderer() {}, registerEntryRenderer() {},
     sendMessage(message: unknown) { sent.push(message); }, sendUserMessage() {}, appendEntry() { trace.startupCalls.push("trigger"); },
   };
-  const ctx = { cwd, mode: "tui", hasUI: true, ui: { notify(text: string) { notices.push(text); } }, abort() {}, isIdle: () => true,
+  const ctx = { cwd, mode: "tui", hasUI: true, ui: { theme: accentFixtureTheme(), setWidget() {}, notify(text: string) { notices.push(text); } }, abort() {}, isIdle: () => true,
     sessionManager: { getSessionId: () => "session-1", getSessionFile: () => file, getSessionName: () => null, getEntries: () => [], getBranch: () => [], getLeafId: () => null } };
   vi.spyOn(HostEmbeddingRuntime.prototype, "start").mockImplementation(() => { trace.startupCalls.push("embedding"); });
   const createPorts = admission.createAdmissionPorts;

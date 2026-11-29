@@ -7,7 +7,9 @@ export type AgentStatus = "queued" | "running" | "paused" | "done" | "failed" | 
 /** An event read from run_events, distinct from an unpersisted bus notification. */
 export type StoredRunEvent = RunEvent & { id: number };
 
-export type RunUsageCosts = readonly { provider?: string; cost: number }[];
+export type RunUsageCosts = readonly { provider?: string; model?: string; cost: number;
+  usage?: { input: number; output: number; cacheRead: number; cacheWrite: number; cacheWrite1h?: number; reasoning?: number; totalTokens?: number };
+  at?: number; aggregate?: boolean }[];
 export type RunCostFormatter = (costs: RunUsageCosts) => string;
 
 export interface RunRow {

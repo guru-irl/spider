@@ -26,7 +26,7 @@ async function fixture(cols = 120, rows = 40) {
   const terminal = (address: TerminalAddress, labels: Record<string, string> = {}): TerminalSummary => ({ address, parent: null, labels, state: 'live', status: null, exitCode: null, reason: null, signal: null, finishedAt: null, cols, rows });
   const terminals = new Map<TerminalAddress, TerminalSummary>(displays.map(address => [address, terminal(address, { 'spider.kind': 'pane-proxy' })]));
   const lookups: TerminalAddress[] = [], killed: TerminalAddress[] = [], timeline: string[] = [];
-  const launches: { owner: Owner; id: RunId | ConsoleId; lease: string }[] = [], stopped: string[] = [];
+  const launches: { owner: Owner; id: RunId | ConsoleId; lease: string }[] = [], stopped: string[] = [], remoteCalls: string[] = [];
   const listeners = new Set<(event: HcEvent) => void>(), actors: ReturnType<typeof createPresentedAuxiliaryPanes>[] = [];
   let focused = placement, sequence = 0, hold: (() => Promise<void>) | undefined;
   const insert = (address: TerminalAddress, target: OwnerPlacement, after?: TerminalAddress) => {
@@ -98,26 +98,27 @@ async function fixture(cols = 120, rows = 40) {
     events: () => ({ ready: Promise.resolve(), lookup: async (address: TerminalAddress) => terminals.get(address) ?? null,
       subscribe: (listener: (event: HcEvent) => void) => { listeners.add(listener); return () => listeners.delete(listener); }, dispose: async () => {} }),
   } as unknown as HcClient;
-  const makeActor = (automaticSubagentPanes = true) => {
+  const makeActor = (automaticSubagentPanes = true, sourceEnabled: () => boolean = () => true) => {
     const actor = createPresentedAuxiliaryPanes({ hc, app, placementRoot: files.root, appIdentity: 'mac-app', limit: 1, automaticSubagentPanes, clock: Date.now,
       subagentViewer: async () => { throw new Error('Legacy source launch is forbidden'); }, discardSubagentViewer: async () => {},
       ownerPresentation: async owner => displays[owners.findIndex(actual => actual.sessionId === owner.sessionId)] ?? null,
       waitingPresentation: async (_kind, _id, owner) => hc.run({ argv: ['waiting-display'], cwd: null, parent: null, background: true, noNotify: true, outliveParent: true,
         labels: { 'spider.kind': 'pane-proxy', 'spider.session': owner.sessionId } }),
       observed: async reservation => layout.get(reservation.viewer)?.pane === reservation.pane,
-      targetIsLive: async () => true,
+      sourceEnabled: async () => sourceEnabled(),
+      targetIsLive: async () => { remoteCalls.push('targetIsLive'); return true; },
       async launchTarget(kind, id, owner, leaseId) {
-        launches.push({ owner, id, lease: leaseId }); timeline.push(`launch:${id}`);
+        remoteCalls.push('launch'); launches.push({ owner, id, lease: leaseId }); timeline.push(`launch:${id}`);
         return { coreId: owner.terminal.coreId, terminalId: `view-${id}`, address: `${owner.terminal.coreId}/view-${id}`, createdMs: 1,
           identityLabels: {}, alias: `box-${owners.indexOf(owner) + 1}.invalid`, machineId: null, kind, sessionId: owner.sessionId,
           generation: owner.generation, homeEpoch: null, runId: kind === 'subagent' ? id : null, consoleId: kind === 'console' ? id : null, name: null, cwd: null } as PaneTarget;
       },
       bindTarget: async reservation => { timeline.push(`bound:${reservation.viewer}`); },
-      renew: async () => {}, stop: async (_machine, lease) => { stopped.push(lease); },
+      renew: async () => { remoteCalls.push('renew'); }, stop: async (_machine, lease) => { remoteCalls.push('stop'); stopped.push(lease); },
     });
     actors.push(actor); return actor;
   };
-  return { files, owners, displays, placement, layout, terminals, tabs, lookups, killed, timeline, launches, stopped, app, hc, insert, makeActor,
+  return { files, owners, displays, placement, layout, terminals, tabs, lookups, killed, timeline, launches, stopped, remoteCalls, app, hc, insert, makeActor,
     holdAcknowledgement(wait: (() => Promise<void>) | undefined) { hold = wait; },
     async close() { for (const actor of actors) await actor.dispose(); await files.close(); },
   };
@@ -172,6 +173,27 @@ test('two box owners sharing a Mac tab reserve capacity once', async () => {
     expect(f.lookups).not.toContain(f.owners[1].terminal.address);
     expect(f.displays.every(address => f.layout.has(address))).toBe(true);
   } finally { release(); await first.catch(() => {}); await f.close(); }
+});
+
+test('release after source opt-out frees the local pane without remote calls', async () => {
+  const f = await fixture();
+  let enabled = true;
+  const panes = f.makeActor(true, () => enabled);
+  try {
+    const first = await panes.openPresented('subagent', run1, f.owners[0], { timeoutMs: 2000, automatic: true });
+    expect(first).not.toBeNull();
+    expect(f.remoteCalls).toContain('launch');
+    enabled = false;
+    f.remoteCalls.length = 0;
+    await panes.release(first!);
+    expect(f.remoteCalls).toEqual([]);
+    expect(f.layout.has(first!.viewer)).toBe(false);
+    expect(f.terminals.has(first!.viewer)).toBe(false);
+    enabled = true;
+    const next = await panes.openPresented('subagent', run1, f.owners[0], { timeoutMs: 2000, automatic: true });
+    expect(next).not.toBeNull();
+    expect(next!.viewer).not.toBe(first!.viewer);
+  } finally { await f.close(); }
 });
 
 test('view launch follows acknowledged presentation', async () => {

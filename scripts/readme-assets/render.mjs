@@ -3,6 +3,7 @@
 // Use --banner=filament for the centered variant, --tagline='…' to change the
 // copy, or --terminal-font=<ttf> if CaskaydiaCove lives outside ~/Library/Fonts.
 // Use --sheet-dir=<scratch-dir> to put both variants and the contact sheet there.
+// Use --demo-local=<name> to set the local machine's demo label.
 import assert from 'node:assert/strict';
 import { copyFile, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
@@ -25,10 +26,12 @@ const { values } = parseArgs({ options: {
   tagline: { type: 'string', default: 'Give pi a memory and a team.' },
   'sheet-dir': { type: 'string', default: join(scratch, 'readme-assets') },
   'terminal-font': { type: 'string' },
+  'demo-local': { type: 'string', default: 'laptop' },
 } });
 const directions = ['orbit', 'filament'];
 assert.ok(directions.includes(values.banner), 'Use --banner=orbit or --banner=filament');
 assert.ok(values.tagline.trim(), 'The banner tagline must not be empty');
+assert.match(values['demo-local'], /^[a-z0-9-]+$/, 'Use a simple demo machine name');
 const review = resolve(values['sheet-dir']);
 assert.ok(review.includes('/.spider/scratch/'), 'Put the contact sheet under .spider/scratch/');
 await Promise.all([scratch, review, output].map(path => mkdir(path, { recursive: true })));
@@ -130,7 +133,7 @@ const nonInteractive = { terminal: { rows: 24 }, requestRender() {}, setFocus() 
 const cwd = '~/code/shop-api';
 const owner = 'spiderman';
 const teammate = 'peter';
-const local = 'laptop';
+const local = values['demo-local'];
 const remote = 'build-box';
 const scout = { name: 'route map', agent: 'scout', status: 'done', token_count: 1900, task: 'Find the stock routes and their paging contract.' };
 const worker = { name: 'stock limits', agent: 'worker', status: 'running', task: 'Cover low, zero, and ample stock.' };
@@ -301,7 +304,7 @@ const sideTitle = (label, glyph) => `<div class="side-title"><h2>${label}</h2>${
 function sidebar(roaming) {
   const agents = [session(owner, 'pi-1', !roaming), session(teammate, roaming ? `${remote}/pi-2` : 'pi-2', roaming)];
   const list = roaming
-    ? groupAgentsByMachine(agents, [], { labels: { kind: 'spider.kind' } }, [{ name: remote }]).map(group =>
+    ? groupAgentsByMachine(agents, [], { labels: { kind: 'spider.kind' } }, [{ name: remote }], undefined, local).map(group =>
       `<div class="grouped"><div class="group">${icon('down', 'chevron')}${icon(group.machine ? 'server' : 'monitor')}${escape(group.label)}</div>${group.members.map(entry => agent(entry)).join('')}</div>`).join('')
     : agent(agents[0]) + agent({ name: worker.name }, true) + agent(agents[1]);
   return `<aside class="sidebar">${sideTitle('Spaces', 'plus')}<div class="space-row">${icon('shape')}${space.name}</div>
@@ -375,6 +378,9 @@ try {
   async function capture(title, html, width, height, file, style) {
     await page.setViewportSize({ width, height });
     await page.setContent(doc(title, html, style));
+    if (title === 'roaming') {
+      assert.deepEqual(await page.locator('.group').allTextContents(), [local, remote]);
+    }
     await page.evaluate(() => document.fonts.ready);
     const loadedFonts = await page.evaluate(() => [...document.fonts].filter(font => font.status === 'loaded').map(font => font.family));
     assert.ok(loadedFonts.includes('README Sans'), 'Google Sans Flex did not load');

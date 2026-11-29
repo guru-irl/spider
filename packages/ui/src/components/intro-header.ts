@@ -1,6 +1,8 @@
 import { truncateToWidth, visibleWidth, type Color, type Component, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
-import { icon, REPLY_FRAME, type IconStyle } from "../icons.js";
-import { COUNTERWEIGHT, hangingHinge, HINGE_RIG_HEIGHT, REST_POSE, type ColorCells } from "./hinge.js";
+import { BAND_GLYPHS, icon, REPLY_FRAME, type IconStyle } from "../icons.js";
+import { DEFAULT_INTRO_STYLE, type IntroStyle } from "../intro-style.js";
+import { COUNTERWEIGHT, hangingHinge, HINGE_RIG_HEIGHT, type ColorCells } from "./hinge.js";
+import { SPIN, WEAVE, type IntroArt } from "./intro-web.js";
 
 export interface IntroTheme extends ColorCells {
   fg(role: "accent" | "borderMuted" | "dim" | "muted" | "text" | "toolTitle" | "success" | "error", text: string): string;
@@ -52,7 +54,13 @@ export function compactCount(n: number): string {
 
 export const knownCount = (n: number | undefined): string => n === undefined ? "—" : String(n);
 
-function renderBody(width: number, theme: IntroTheme, facts: StartupFacts, pose: number): string[] {
+const ARTWORK: Record<IntroStyle, IntroArt> = {
+  spin: SPIN,
+  counterweight: { frames: COUNTERWEIGHT, draw: hangingHinge },
+  weave: WEAVE,
+};
+
+function renderBody(width: number, theme: IntroTheme, facts: StartupFacts, art: IntroArt, pose: number): string[] {
   const wide = width >= 108, beside = width >= 58;
   const rig = wide ? 40 : width >= 74 ? 30 : width >= 27 ? 25 : 0;
   const columns = beside ? width >= 74 ? rig + 4 : rig + 3 : 1;
@@ -63,7 +71,7 @@ function renderBody(width: number, theme: IntroTheme, facts: StartupFacts, pose:
   const right = width - (wide ? 4 : width > 4 ? 2 : 0);
   const height = beside ? HINGE_RIG_HEIGHT : commandsTop + 3;
   const rows = Array<string>(height).fill("");
-  if (rig) hangingHinge(theme, rig, pose).forEach((line, y) => { rows[y] = " " + line; });
+  if (rig) art.draw(theme, rig, pose).forEach((line, y) => { rows[y] = " " + line; });
   function put(y: number, x: number, text: string, end = right): void {
     const row = rows[y]!;
     if (x >= end) return;
@@ -107,7 +115,7 @@ function renderBody(width: number, theme: IntroTheme, facts: StartupFacts, pose:
 }
 
 function renderResources(width: number, theme: IntroTheme, resources: StartupResourceCounts, iconStyle: IconStyle | undefined): string[] {
-  const inner = width - 2;
+  const inner = width;
   const { context, skills, extensions, prompts, promptTokens } = resources;
   const counts = [knownCount(context), String(skills), `≥${extensions}`, String(prompts), promptTokens === undefined ? "—" : `~${compactCount(promptTokens)}`];
   const labels = ["Context", "Skills", "Extensions", "Prompts", "System prompt"];
@@ -128,35 +136,42 @@ function renderResources(width: number, theme: IntroTheme, resources: StartupRes
   const actionWidth = visibleWidth(action);
   const summary = theme.bold(title) + (visibleCounts ? " ".repeat(pad) + fg("muted", visibleCounts) : "");
   const row = " ".repeat(pad) + fit(summary, Math.max(0, inner - pad - endPad - actionWidth - 1)) + " " + fg("accent", theme.bold(action)) + " ".repeat(endPad);
-  const { topLeft, topRight, bottomLeft, bottomRight, top, left, right } = REPLY_FRAME;
-  const border = (text: string) => fg("borderMuted", text);
-  return [border(topLeft + top.repeat(inner) + topRight),
-    border(left) + theme.style(truncateToWidth(row, inner, "", true), { bg: theme.colors.customMessageBg }) + border(right),
-    border(bottomLeft + top.repeat(inner) + bottomRight)];
+  const bg = theme.colors.customMessageBg;
+  const edge = (glyph: string) => theme.style(glyph.repeat(width), { fg: bg });
+  return [edge(BAND_GLYPHS.top), theme.style(truncateToWidth(row, inner, "", true), { bg }), edge(BAND_GLYPHS.bottom)];
 }
 
 export class StartupHeader implements Component {
+  private readonly art: IntroArt;
   private pose: number;
-  private readonly timers: ReturnType<typeof setTimeout>[] = [];
+  private readonly timers = new Set<ReturnType<typeof setTimeout>>();
   private hit?: { top: number; width: number };
   private cache?: { width: number; resources: StartupResourceCounts; lines: string[] };
   private disposed = false;
 
   constructor(private readonly theme: IntroTheme, private facts: StartupFacts,
-    private readonly options: { requestRender(): void; openResources(): void; reducedMotion?: boolean; readResources?(): StartupResourceCounts }) {
-    this.pose = options.reducedMotion ? REST_POSE : 0;
+    private readonly options: { requestRender(): void; openResources(): void; intro?: IntroStyle;
+      reducedMotion?: boolean; readResources?(): StartupResourceCounts }) {
+    this.art = ARTWORK[options.intro ?? DEFAULT_INTRO_STYLE];
+    this.pose = options.reducedMotion ? this.art.frames.length - 1 : 0;
     if (options.reducedMotion) return;
-    COUNTERWEIGHT.slice(1).forEach(({ at }, i) => {
-      const timer = setTimeout(() => { this.pose = i + 1; this.invalidate(); options.requestRender(); }, at);
+    this.art.frames.slice(1).forEach(({ at }, i) => {
+      const timer = setTimeout(() => {
+        this.timers.delete(timer);
+        this.pose = i + 1;
+        this.invalidate();
+        options.requestRender();
+      }, at);
       timer.unref?.();
-      this.timers.push(timer);
+      this.timers.add(timer);
     });
   }
 
   update(facts: StartupFacts): void { this.facts = facts; this.invalidate(); this.options.requestRender(); }
   invalidate(): void { this.cache = undefined; }
   dispose(): void {
-    for (const timer of this.timers.splice(0)) clearTimeout(timer);
+    for (const timer of this.timers) clearTimeout(timer);
+    this.timers.clear();
     this.hit = undefined;
     if (this.cache) this.facts = { ...this.facts, resources: this.cache.resources };
     this.disposed = true;
@@ -165,11 +180,11 @@ export class StartupHeader implements Component {
   render(width: number): string[] {
     const resources = (!this.disposed && width >= 12 ? this.options.readResources?.() : undefined) ?? this.facts.resources;
     if (this.cache?.width === width && this.cache.resources === resources) return this.cache.lines;
-    const lines = renderBody(width, this.theme, this.facts, this.pose);
+    const lines = renderBody(width, this.theme, this.facts, this.art, this.pose);
     this.hit = undefined;
     if (width >= 12) {
-      if (!this.disposed) this.hit = { top: lines.length, width: width - 2 };
-      lines.push(...renderResources(width - 2, this.theme, resources, this.facts.iconStyle).map(line => " " + line));
+      if (!this.disposed) this.hit = { top: lines.length, width };
+      lines.push(...renderResources(width, this.theme, resources, this.facts.iconStyle));
     }
     this.cache = { width, resources, lines };
     return lines;
@@ -177,7 +192,7 @@ export class StartupHeader implements Component {
 
   handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
     const hit = this.hit;
-    if (hit && event.type === "click" && event.button === "left" && event.x >= 1 && event.x <= hit.width
+    if (hit && event.type === "click" && event.button === "left" && event.x >= 0 && event.x < hit.width
       && event.y >= hit.top && event.y < hit.top + 3) {
       this.options.openResources();
       return { handled: true };

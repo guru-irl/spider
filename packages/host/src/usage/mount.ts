@@ -1,6 +1,7 @@
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { paths } from "@spider/db-core";
 import { watchFile, unwatchFile } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import { controlConfig } from "../control.js";
 import { makeConfigReloader } from "../config-reload.js";
 import { readUsageConfig } from "./config.js";
@@ -112,7 +113,7 @@ export function mountUsage(pi: ExtensionAPI, ctx: ExtensionContext, runtime: Usa
       cwd: displayCwd(current.cwd), branch: null, statuses: new Map(), sessionName: pi.getSessionName() ?? null, inPane: appearance.inPane,
       modelId: model?.id ?? null, modelName: model?.name?.trim() || null, thinking: model?.reasoning ? (pi.getThinkingLevel?.() ?? current.thinkingLevel ?? "off") : "off",
       context: current.getContextUsage() ?? { percent: 0, contextWindow: model?.contextWindow ?? 0 },
-      subscription, totals: totals.snapshot(), monthlyBudget: settings.monthlyBudget, monthUsed: pace.used,
+      subscription, totals: totals.snapshot(), monthlyBudget: settings.monthlyBudget, monthUsed: pace.used, monthPeriodStart: pace.period.start,
       calibration: settings.calibration === "off" ? calibrationFallback("off") : runtimeSnapshot.calibration ?? calibrationFallback(),
       counter: { availability: snapshot?.availability === "available" ? "available" : snapshot?.availability === "disabled" ? "disabled" : "unavailable", snapshot: snapshot?.latest ?? null },
     };
@@ -207,9 +208,11 @@ export function registerUsage(pi: ExtensionAPI, bundleUrl: string | URL, admitte
     mounted = mountUsage(pi, ctx, runtime, config, admitted);
     reloader = makeConfigReloader(ctx.cwd, merged => {
       if (!admitted()) return;
-      config = readUsageConfig(merged as Record<string, unknown>, {}).value;
-      if (ctx.mode === "tui") mounted?.configure(config);
-      else runtime?.configure(config.counterPoll, config.calibration);
+      const next = readUsageConfig(merged as Record<string, unknown>, {}).value;
+      if (isDeepStrictEqual(config, next)) return;
+      if (ctx.mode === "tui") mounted?.configure(next);
+      else runtime?.configure(next.counterPoll, next.calibration);
+      config = next;
     });
     watchedFile = join(paths.globalRoot, "config.json");
     // Config I/O is separate from rendering. This also catches edits in another parent.

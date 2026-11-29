@@ -3,18 +3,19 @@
 import { afterEach, expect, test, vi } from 'vitest';
 import { chmod, cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { parseHerdrConfig } from '../../../herdr/src/config.js';
-import { doctorHerdr, type DoctorItem, type DoctorParts } from '../../../herdr/src/setup/doctor.js';
+import { doctorHerdr, type DoctorFailure, type DoctorItem, type DoctorParts } from '../../../herdr/src/setup/doctor.js';
 import type { SetupRequest } from '../../../herdr/src/setup/installer.js';
-import { HerdrLabelContract, type Owner } from '../../../herdr/src/contracts.js';
+import { HerdrLabelContract } from '../../../herdr/src/contracts.js';
 import { applyModPatches } from '../../../herdr/src/look/patches.js';
-import { createTerminalRegistry } from '../../../herdr/src/sessions/registry.js';
 import { createProductionHerdrCliPorts, rewriteImportPrefix } from '../herdr/ports.js';
 import { PANE_ENTRY_MODS } from '../../../herdr/src/setup/pane-assets.js';
 import * as children from '../../../herdr/assets/agents/children.js';
 import { FEED_DISCONNECT_MS } from '../../../herdr/assets/shared/feed.js';
 import { projectPanePresentations } from '../../../herdr/assets/shared/presentations.js';
+import { cleanup } from './herdr-setup-fixture.js';
+import { feedChecks, feedItems } from './herdr-setup-doctor-feed-fixture.js';
 
 const probe = vi.hoisted(() => ({ fail: false, version: '0.1.16' }));
 vi.mock('node:child_process', async importOriginal => {
@@ -30,6 +31,7 @@ vi.mock('node:child_process', async importOriginal => {
 const roots: string[] = [];
 const disposals: (() => Promise<void>)[] = [];
 afterEach(async () => {
+  for (const close of cleanup.splice(0).reverse()) await close();
   probe.fail = false; probe.version = '0.1.16';
   for (const dispose of disposals.splice(0)) await dispose();
   for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true });
@@ -50,31 +52,40 @@ async function fixture() {
     const doctor: DoctorParts = { ...parts, inspect: (...args) => items.includes(args[0]) ? parts.inspect(...args) : Promise.resolve({ failures: [] }), targets: async () => [], launchHistory: async () => [], probeRuntimeRoot: undefined };
     return doctorHerdr(request, doctor);
   };
-  const owner = async (session: string) => {
-    const value = { sessionId: session, generation: 'generation', terminal: { coreId: 'core', terminalId: session, address: session, socket: join(root, 'core.sock'), sessionNamespace: 'fixture' }, cwd: root, name: null, sessionFile: null } as Owner;
-    await createTerminalRegistry(join(globalRoot, 'herdr')).record({ owner: value, recordedAt: 1, coreStartedAt: 1, environment: { agentDirectory, extensionArguments: [] } });
-  };
-  return { root, appHome, globalRoot, packageRoot, request, ports, parts, report, owner };
+  return { root, appHome, globalRoot, packageRoot, request, ports, parts, report };
 }
 
-const feedItems: DoctorItem[] = ['feed-permissions', 'feed-freshness', 'ipc-authentication'];
-test('missing owner feeds are classified per owner and do not hide other stale feeds', async () => {
-  const f = await fixture();
-  await f.owner('missing'); await f.owner('malformed');
-  const directory = join(f.globalRoot, 'herdr/sessions/malformed');
-  await mkdir(directory, { recursive: true }); await writeFile(join(directory, 'session.json'), '{}');
-  const report = await f.report(feedItems);
-  for (const item of feedItems) {
-    const failures = report.failures.filter(failure => failure.item === item);
-    expect(failures).toHaveLength(2);
-    expect(failures).toContainEqual(expect.objectContaining({ code: 'feed-stale', message: expect.stringContaining('missing') }));
-    expect(failures).toContainEqual(expect.objectContaining({ code: 'feed-stale', message: expect.stringContaining('malformed') }));
-    expect(failures).not.toContainEqual(expect.objectContaining({ code: 'doctor-inspection-failed' }));
+test.each(['missing', 'malformed', 'unreadable', 'expired', 'wrong-generation', 'wrong-terminal', 'insecure', 'unauthorized'] as const)('doctor reports a %s feed for a proven live owner', async kind => {
+  const f = await feedChecks();
+  const { feed, path } = await f.activate(f.owner('t1', `session-${kind}`));
+  if (kind === 'missing' || kind === 'unreadable') await rm(path);
+  if (kind === 'unreadable') await mkdir(path);
+  if (kind === 'malformed') await writeFile(path, '{}');
+  if (kind === 'expired') {
+    await writeFile(path, JSON.stringify({ ...feed, updatedAt: 0 }));
+    await rm(join(dirname(path), 'heartbeat.json'));
   }
-  const unreadable = await fixture(); await unreadable.owner('bad-read');
-  await mkdir(join(unreadable.globalRoot, 'herdr/sessions/bad-read/session.json'), { recursive: true });
-  const failed = await unreadable.report(feedItems);
-  for (const item of feedItems) expect(failed.failures).toContainEqual(expect.objectContaining({ item, code: 'doctor-inspection-failed' }));
+  if (kind === 'wrong-generation') await writeFile(path, JSON.stringify({ ...feed, generation: 'previous', owner: { ...feed.owner, generation: 'previous' } }));
+  if (kind === 'wrong-terminal') await writeFile(path, JSON.stringify({ ...feed, owner: { ...feed.owner, terminal: { ...feed.owner.terminal, socket: join(f.hc.root, 'foreign.sock') } } }));
+  if (kind === 'insecure') await chmod(path, 0o644);
+  if (kind === 'unauthorized') await writeFile(feed.ipc.capabilityFile, '0'.repeat(64));
+  const parts = await f.ports.doctorParts(f.request);
+  const selected: readonly DoctorItem[] = feedItems;
+  let failures: DoctorFailure[];
+  try {
+    const report = await doctorHerdr(f.request, { ...parts, inspect: (...args) => selected.includes(args[0]) ? parts.inspect(...args) : Promise.resolve({ failures: [] }), targets: async () => [], launchHistory: async () => [] });
+    failures = report.failures.filter(failure => selected.some(item => item === failure.item));
+  } finally {
+    // Endpoint disposal checks for a final closed publication using a private read.
+    if (kind === 'unreadable') await rm(path, { recursive: true });
+    if (kind === 'insecure') await chmod(path, 0o600);
+  }
+  const codes = feedItems.map(item => failures.filter(failure => failure.item === item).map(failure => failure.code));
+  if (kind === 'insecure') expect(codes).toEqual([['feed-permissions'], [], []]);
+  else if (kind === 'unauthorized') expect(codes).toEqual([[], [], ['unauthorized']]);
+  else if (kind === 'unreadable') expect(codes).toEqual(Array.from({ length: 3 }, () => ['doctor-inspection-failed']));
+  else expect(codes).toEqual(Array.from({ length: 3 }, () => ['feed-stale']));
+  for (const failure of failures) expect(failure.message).toMatch(/\bt1\b/);
 });
 
 test('0.1.16 generated navigation keeps native remote actions until a snapshot is available', async () => {

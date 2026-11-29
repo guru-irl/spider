@@ -1,16 +1,14 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { chmod, readFile, rm, writeFile } from 'node:fs/promises';
-import { randomUUID } from 'node:crypto';
-import { join, resolve } from 'node:path';
-import { createBundledFixture } from './herdr-setup-bundled-writer.js';
-import { runHerdrCli } from '../../../herdr/src/setup/cli.js';
+import { readFile, rm } from 'node:fs/promises';
+import { join } from 'node:path';
 import { setupHerdr } from '../../../herdr/src/setup/installer.js';
-import type { Owner, SessionFeed, SessionId, Generation } from '../../../herdr/src/contracts.js';
-import { cleanup, type SetupFixture } from './herdr-setup-fixture.js';
+import { readRecordedLaunch } from '../../../herdr/src/sessions/registry.js';
+import { processStartTime } from '../../../subagents/src/process-identity.js';
+import { cleanup } from './herdr-setup-fixture.js';
 import { focusedSetupFixture } from './herdr-setup-focused-fixture.js';
-import { doctor, stop, writer } from './herdr-setup-doctor-feed-fixture.js';
+import { doctor, feedChecks, stop, writer } from './herdr-setup-doctor-feed-fixture.js';
 
 vi.mock('node:child_process', async importOriginal => {
   const actual = await importOriginal<typeof import('node:child_process')>();
@@ -47,3 +45,53 @@ it('information about an ended owner does not conceal another stale live owner',
   expect(allEnded.output.match(/left by a session that ended without quitting/g)).toHaveLength(2);
   expect(allEnded.output).not.toContain('Run setup from a plain shell');
 }, 60000);
+
+it('audits current owners without changing superseded or inactive terminal history', async () => {
+  const f = await feedChecks();
+  // Keep the shell at the terminal root with no pi or other descendants.
+  const shell = spawn('/bin/sh', ['-s'], { cwd: f.hc.root, env: f.hc.localEnv, stdio: ['pipe', 'pipe', 'ignore'] });
+  cleanup.push(() => stop(shell));
+  const ready = once(shell.stdout, 'data'); shell.stdin.write('echo ready\n'); await ready;
+  await f.hc.configure({ terminals: [f.terminal('current'), { ...f.terminal('shell'), pid: shell.pid }, f.hc.finishedTerminal('finished', 0)] });
+  const current = f.owner('current', 'same-session'), previous = f.owner('old', 'same-session');
+  const activityId = 'a'.repeat(32), launch = { program: process.execPath, cwd: f.hc.root, argv: [], variables: { FIXTURE_ONLY: 'value' } };
+  const startIdentity = processStartTime(process.pid)!;
+  // Make the older terminal's mapping newer by timestamp to rule out sorting as ownership proof.
+  await f.registry.record({ ...f.mapping(previous), recordedAt: 2, activityId, launch }, { pid: process.pid, startIdentity });
+  await f.registry.record(f.mapping(f.owner('shell', 'shell-session')));
+  await f.registry.record(f.mapping(f.owner('finished', 'finished-session')));
+  const live = await f.activate(current);
+  const before = await f.registry.list(), old = (await f.registry.get(previous.terminal))!, currentMapping = await f.registry.get(current.terminal);
+  const feedBytes = await readFile(live.path);
+
+  const beforeChecks = (await f.hc.calls()).length;
+  const results = await f.inspect();
+  expect(results.flatMap(result => result.failures)).toEqual([]);
+  // The three checks must agree on one terminal observation, even if hc changes later.
+  const terminalReads = (await f.hc.calls()).slice(beforeChecks).filter(call => call.argv[0] === 'get');
+  expect(terminalReads.filter(call => call.argv[1] === 'current')).toHaveLength(1);
+  expect(results.flatMap(result => result.warnings ?? [])).toEqual([]);
+  const information = results.flatMap(result => result.information ?? []);
+  expect(information).toEqual(expect.arrayContaining([
+    expect.objectContaining({ code: 'feed-owner-superseded', message: expect.stringContaining('old') }),
+    expect.objectContaining({ code: 'feed-owner-inactive', message: expect.stringContaining('shell') }),
+    expect.objectContaining({ code: 'feed-owner-inactive', message: expect.stringContaining('finished') }),
+  ]));
+  expect(await f.registry.list()).toEqual(before);
+  expect(await f.registry.get(current.terminal)).toEqual(currentMapping);
+  expect(await f.registry.get(previous.terminal)).toEqual(old);
+  expect(await f.registry.live(previous.terminal, activityId)).toBe(true);
+  expect(await readRecordedLaunch(old)).toEqual(launch);
+  expect(await readFile(live.path)).toEqual(feedBytes);
+});
+
+it('still checks a missing feed when its current owner replaces an older generation', async () => {
+  const f = await feedChecks();
+  await f.hc.configure({ terminals: [f.terminal('current')] });
+  await f.registry.record(f.mapping(f.owner('old', 'same-session')));
+  const { path } = await f.activate(f.owner('current', 'same-session'));
+  await rm(path);
+  for (const result of await f.inspect()) {
+    expect(result.failures).toEqual([expect.objectContaining({ code: 'feed-stale', message: expect.stringMatching(/current.*missing/i) })]);
+  }
+});

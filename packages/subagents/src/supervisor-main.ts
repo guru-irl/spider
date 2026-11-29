@@ -58,7 +58,7 @@ const send = (client: Socket, value: unknown) => {
 };
 const persist = (event: Record<string, any>) => {
   if (!PERSISTED_EVENT_TYPES.includes(event.type)) return;
-  if (event.type === 'spider_usage') recordRunUsage(db, runId, { provider: event.provider, model: event.model, usage: event.usage }, event.purpose, event.compactionCount);
+  if (event.type === 'spider_usage') recordRunUsage(db, runId, { provider: event.provider, model: event.model, usage: event.usage }, event.purpose, event.compactionCount, event.aggregate === true, event.priceAt);
   else appendRunEvent(db, { runId, sessionId, ts: Date.now(), type: event.type,
     summary: event.message ?? event.error ?? (event.type === 'spider_compaction' ? 'Child compacted.' : 'Child pending queue changed.'), payload: event });
 };

@@ -226,7 +226,7 @@ test('the footer shows run, owner, model, thinking, context, cache and status', 
   const footer = plain(view.footerLines(100));
   expect(footer).toContain('fix flaky test'); expect(footer).toContain('planner'); expect(footer).toContain('◐');
   expect(footer).toContain('model-one'); expect(footer).toContain('high');
-  expect(footer).toContain('CH97.1%'); expect(footer).toContain('R40k W0'); expect(footer).toContain('? AIC');
+  expect(footer).toContain('CH97.1%'); expect(footer).toContain('R40k W0'); expect(footer).not.toContain('AIC');
   expect(footer).not.toMatch(/↑|↓|\$|running/);
   expect(footer).toContain('20.8%/200k');
   view.setState({ status: 'done', steerable: false, reachable: true, readOnlyReason: 'This run is done.' });

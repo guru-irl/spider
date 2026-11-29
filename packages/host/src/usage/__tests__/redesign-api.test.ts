@@ -18,6 +18,8 @@ import { createFixtureDashboard, cleanupFixtureDashboards } from "./fixtures/das
 import { createDashboardFixture, dashboardBatch, dashboardCall, DASHBOARD_NOW as NOW, DASHBOARD_MONTH as S, DASHBOARD_DAY as D, type DashboardFixture } from "./fixtures/dashboard-ledger.js";
 
 const H = "parent-session", M = 60000;
+const rateVersions = ["copilot-public-2026-10-04", "copilot-public-2026-11-11", "copilot-public-2026-11-13",
+  "copilot-public-2026-11-17", "copilot-public-2026-11-18", "copilot-public-2026-12-01", "copilot-public-2027-05-17"];
 const human = (id = H, ownerSessionId: string | null = null): SessionMeta => ({ id, ownerSessionId, name: `Name ${id}`, nameSource: "name", project: "synthetic", firstActivity: null, lastActivity: null, nameOrder: 1 });
 const run = (id: string, extras: Partial<RunMeta> = {}): RunMeta => ({ id, dbPath: "synthetic/runs.db", project: null, repo: null, sessionId: H, parentRunId: null, agent: null, role: "worker", name: id, model: null, thinking: null, phase: null, startedAt: null, endedAt: null, status: null, ...extras });
 let f: DashboardFixture;
@@ -53,7 +55,7 @@ function data(response: { status: number; body: string }) { expect(response.stat
 it("five authenticated route envelopes expose complete new shapes and resolved periods", async () => {
   seed(); const server = await start(), Cookie = await server.cookie();
   const status = data(await reply(server.port, "/api/status", { Cookie }));
-  expect(status.data).toEqual({ lastIngestAt: null, collector: "none", latestCounterAt: null, serverBuild: "fixture-build", rateVersions: ["copilot-public-2026-10-04", "copilot-public-2026-11-11"] });
+  expect(status.data).toEqual({ lastIngestAt: null, collector: "none", latestCounterAt: null, serverBuild: "fixture-build", rateVersions });
   const overview = data(await reply(server.port, "/api/overview?tz=Not%2FAZone", { Cookie }));
   expect(overview.data).toMatchObject({ range: { range: "7d", from: NOW - 7 * D, to: NOW, tz: "UTC", unit: "credits", buckets: [] }, total: { credits: 1, calls: 1 }, sessions: { limit: 10 } });
   expect(overview.period).toEqual({ start: NOW - 7 * D, end: NOW });
@@ -150,7 +152,7 @@ it("budget callback is evaluated live for the next Overview response", async () 
 
 it("status is complete without a ledger and invalid queries still fail", async () => {
   const server = await start({ reader: undefined }), Cookie = await server.cookie();
-  expect(data(await reply(server.port, "/api/status", { Cookie })).data).toEqual({ lastIngestAt: null, collector: "none", latestCounterAt: null, serverBuild: "fixture-build", rateVersions: ["copilot-public-2026-10-04", "copilot-public-2026-11-11"] });
+  expect(data(await reply(server.port, "/api/status", { Cookie })).data).toEqual({ lastIngestAt: null, collector: "none", latestCounterAt: null, serverBuild: "fixture-build", rateVersions });
   expect((await reply(server.port, "/api/status?extra=1", { Cookie })).status).toBe(400);
   expect((await reply(server.port, "/api/overview", { Cookie })).status).toBe(503);
 });

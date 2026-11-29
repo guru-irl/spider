@@ -4,6 +4,7 @@ import { spawn } from 'node:child_process';
 import { Writable, Readable } from 'node:stream';
 import { isAbsolute } from 'node:path';
 import { HerdrError } from '../client/parse.js';
+import { localMachineLabel } from '../machine-label.js';
 import type { PanePresentation, PaneTarget, PaneTerminalFacts } from './types.js';
 export interface PaneProxyInput { id: string; bindingRoot: string; hcBinary: string; waitingClaim?: { operationId: string; generation: string } }
 export interface AttachEnd { kind: 'proved-detach' | 'stream-loss'; exitCode: number | null }
@@ -83,7 +84,7 @@ export async function runPaneProxy(input: PaneProxyInput, ports: PaneProxyPorts)
       let attached: Promise<AttachEnd> | null = null, completion: Promise<boolean> | null = null;
       try {
         if (gated) {
-          await status(current.mode === 'proxy' ? 'moved to This computer; focus to reconnect' : `Opening presentation on ${target.alias ?? 'Machine unavailable'}`);
+          await status(current.mode === 'proxy' ? `moved to ${localMachineLabel()}; focus to reconnect` : `Opening presentation on ${target.alias ?? 'Machine unavailable'}`);
         } else {
           const facts = await ports.probe(target);
           if (!matches(target, facts)) throw new HerdrError('target-changed', 'Execution target identity changed');

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
+import { hostname } from 'node:os';
 import { afterEach, expect, test, vi } from 'vitest';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -19,9 +20,9 @@ async function fixture(coreOnly = false, mode: 'fake' | 'hc' = 'fake') {
 }
 test('production service snapshots use the already selected core and start no target', async () => {
   const { h, service } = await fixture(); const before = h.mutations().length;
-  expect(await service.request({ version: 1, op: 'snapshot', operationId: 'snapshot-1' })).toMatchObject({ kind: 'snapshot', complete: false, omittedRows: 0, rows: [], machines: [{ coreId: h.localCoreId, alias: null, label: 'This computer' }] });
+  expect(await service.request({ version: 1, op: 'snapshot', operationId: 'snapshot-1' })).toMatchObject({ kind: 'snapshot', complete: false, omittedRows: 0, rows: [], machines: [{ coreId: h.localCoreId, alias: null, label: hostname().split('.')[0] }] });
   await service.reconcile();
-  expect(await service.request({ version: 1, op: 'snapshot', operationId: 'snapshot-2' })).toMatchObject({ kind: 'snapshot', complete: true, omittedRows: 0, rows: [], machines: [{ coreId: h.localCoreId, alias: null, label: 'This computer' }] });
+  expect(await service.request({ version: 1, op: 'snapshot', operationId: 'snapshot-2' })).toMatchObject({ kind: 'snapshot', complete: true, omittedRows: 0, rows: [], machines: [{ coreId: h.localCoreId, alias: null, label: hostname().split('.')[0] }] });
   expect(h.mutations()).toHaveLength(before);
 });
 test('production unknown agent key refuses before target or app mutation', async () => {

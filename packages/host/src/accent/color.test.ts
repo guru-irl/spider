@@ -30,7 +30,7 @@ afterEach(() => {
 
 function session(initial = shippedTheme(), {
   columns = 100, rows = 10, cwd = paths.globalRoot, manager = SessionManager.inMemory(cwd), failSave = false, onAccent,
-}: { columns?: number; rows?: number; cwd?: string; manager?: SessionManager; failSave?: boolean; onAccent?: (ctx: ExtensionCommandContext, hex: string) => void } = {}) {
+}: { columns?: number; rows?: number; cwd?: string; manager?: SessionManager; failSave?: boolean; onAccent?: (ctx: ExtensionContext, hex: string) => void } = {}) {
   let input: (data: string) => void = () => {};
   const noop = () => {};
   const terminal: Terminal = {
@@ -200,7 +200,7 @@ it("reveals the current choice on a short terminal and fits a narrow overlay", a
 
 it("publishes saved accent changes and reset, never a canceled preview or failed save", async () => {
   const published: string[] = [];
-  const onAccent = (_ctx: ExtensionCommandContext, hex: string) => { published.push(hex); };
+  const onAccent = (_ctx: ExtensionContext, hex: string) => { published.push(hex); };
   const s = session(undefined, { onAccent });
   const { done } = await s.open();
   s.input("\x1b[B");

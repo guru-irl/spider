@@ -3,6 +3,7 @@
 import type { HcClient, HcRunRequest, CoreOnlyHerdrConfig, FullHerdrConfig, HerdrConfig, MachineName, TerminalAddress, CoreIdentity } from '../contracts.js';
 import { basename, dirname, join, resolve, relative, isAbsolute } from 'node:path';
 import { HerdrLabelContract } from '../contracts.js';
+import { localMachineLabel } from '../machine-label.js';
 import { HerdrError } from '../client/parse.js';
 import { isHerdrConnectivityFailure } from '../client/availability.js';
 import { VIEW_ON_MAC_MESSAGE } from '../notices.js';
@@ -121,6 +122,7 @@ export interface ModCopy {
 }
 export interface InstalledModProps extends Readonly<Record<string, unknown>> {
   modId: string;
+  localMachineName?: string;
   feedRoot: string;
   cliPath: string;
   nodePath: string;
@@ -232,7 +234,7 @@ async function installedModProps(request: SetupRequest, copies: readonly ModCopy
     if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(modId) || directory !== join(resolve(request.config.app.home), 'mods', modId) || copy.props?.modId !== undefined && copy.props.modId !== modId)
       throw new HerdrError('invalid-mod-id', 'Every installed modId must equal its direct mod-directory name');
     await rejectSymlinks(directory);
-    result.push({ directory, props: { ...copy.props, modId, feedRoot: join(request.config.globalRoot, 'herdr'),
+    result.push({ directory, props: { ...copy.props, modId, localMachineName: localMachineLabel(), feedRoot: join(request.config.globalRoot, 'herdr'),
         cliPath: join(request.packageRoot, 'dist/herdr/cli.mjs'), nodePath: process.execPath, appBinary: request.config.app.binary, configPath: request.configPath, labelContract: HerdrLabelContract } });
   }
   return result;

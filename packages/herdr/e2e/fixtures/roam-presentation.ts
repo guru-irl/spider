@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
+import { hostname } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:net';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
@@ -184,8 +185,8 @@ export async function storyPresentation(suite: Suite, machines: readonly MoveMac
     if (!address) return null;
     const header = { address, programIsAgent: p.mode === 'native', labels: (await hc.get(address as TerminalAddress)).labels };
     const code = (await readFile(new URL('../../assets/pane/machine.js', import.meta.url), 'utf8')).replace(/^import .*;\s*$/gm, '').replace(/export /g, '');
-    const paneMachineFact = new Function(`${code}; return paneMachineFact;`)() as (header: object, presentations: PanePresentation[]) => { label: string } | null;
-    return paneMachineFact(header, presentations)?.label ?? null;
+    const paneMachineFact = new Function(`${code}; return paneMachineFact;`)() as (header: object, presentations: PanePresentation[], localMachineName: string) => { label: string } | null;
+    return paneMachineFact(header, presentations, hostname().split('.')[0])?.label ?? null;
   };
   return { socket, store, slot, events, placements, prepare, present, machineText, readyTarget: target => operations.presentReadyTarget(target), sourceFocused: value => { focused = value; },
     async park() {

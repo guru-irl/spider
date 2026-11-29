@@ -100,6 +100,6 @@ export async function chooseMenuProgram(ticket, program, space, host) {
 export function selectMachine(rows, filter, preferredKey) {
   const query = filter.trim().toLocaleLowerCase();
   const available = rows.filter(row => row.state === 'connected' && row.coreId && row.enabled !== false &&
-    `${row.alias ?? 'This computer'} ${row.label}`.toLocaleLowerCase().includes(query));
+    `${row.alias ?? ''} ${row.label}`.toLocaleLowerCase().includes(query));
   return available.find(row => row.key === preferredKey)?.key ?? available[0]?.key ?? null;
 }

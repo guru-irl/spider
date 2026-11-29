@@ -1,4 +1,3 @@
-import { hostname } from "node:os";
 import { createHalfBox } from "./input-band/box.js";
 import { withClickExpansion } from "./message-click-expansion.js";
 import type { ExtensionAPI, MessageRenderer, Theme } from "@earendil-works/pi-coding-agent";
@@ -6,9 +5,7 @@ import { Text, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component }
 import type { Message, SessionInfo } from "@spider/intercom/types";
 import { cardDetailIndent, fitResultLines, flushLeft, icon, type IconStyle } from "@spider/ui";
 
-export function localMachineLabel(readHostname: () => string = hostname): string {
-  return readHostname().split(".")[0] || "(unknown machine)";
-}
+export { localMachineLabel } from "../../herdr/src/machine-label.js";
 
 function previewText(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;

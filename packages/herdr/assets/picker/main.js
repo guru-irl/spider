@@ -130,7 +130,7 @@ export class Picker extends View {
     const machines = herdr.machines().map(machine => ({ ...machine, ...(this.machineIds.has(machine.name) ? { coreId: this.machineIds.get(machine.name) } : {}) }));
     if (this.targetSource === 'pending') return pickerRows(spaces, [], this.filter).filter(row => row.kind === 'space');
     let targets = this.targetSource === 'feed' ? projectNavigation({ spaces, agents, terminals, panes, feeds: this.feeds, coreId: this.coreId,
-      destination, paneSnapshot: this.paneSnapshot, machines, contract: this.config.labelContract, now: Date.now(), completedHours: this.config.retention?.completedHours ?? 24,
+      destination, localMachineName: this.config.localMachineName, paneSnapshot: this.paneSnapshot, machines, contract: this.config.labelContract, now: Date.now(), completedHours: this.config.retention?.completedHours ?? 24,
       completedRows: this.config.retention?.completedRows ?? 50 }) : nativeTargets(agents, terminals, panes);
     if (this.targetSource === 'feed') {
       const labels = this.config.labelContract.labels, visible = new Set();

@@ -331,7 +331,9 @@ const MOD_LABELS = {
   kind: 'spider.kind', job: 'spider.job', run: 'spider.run', space: 'herdr.space', tab: 'herdr.tab', machine: 'spider.machine',
   parentName: 'spider.parent-name', steer: 'spider.steer', displayName: 'spider.display-name', viewerLifetime: 'spider.viewer-lifetime',
 } as const;
-export const HERDR_LABELS: typeof MOD_LABELS & { readonly runtime: 'spider.runtime' } = { ...MOD_LABELS, runtime: 'spider.runtime' };
+export const HERDR_LABELS: typeof MOD_LABELS & { readonly runtime: 'spider.runtime'; readonly sessionAccent: 'spider.session-accent' } = {
+  ...MOD_LABELS, runtime: 'spider.runtime', sessionAccent: 'spider.session-accent',
+};
 export const HERDR_KINDS = {
   paneProxy: 'pane-proxy', paneService: 'pane-service', exec: 'exec', execFile: 'exec-file', batch: 'batch', remoteObserver: 'remote-observer',
   subagentViewer: 'subagent-viewer', setupProbe: 'setup-probe', session: 'session', remoteConsole: 'remote-console',

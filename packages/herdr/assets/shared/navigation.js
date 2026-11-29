@@ -87,6 +87,7 @@ export function indexPaneNavigation(snapshot) {
 export function projectNavigation(snapshot) {
   if (snapshot.paneSnapshot) return presentedNavigation(snapshot);
   const { labels } = snapshot.contract;
+  const localMachineName = snapshot.localMachineName ?? '(unknown machine)';
   const feeds = snapshot.feeds.map(feed => verifiedFeed(feed, snapshot)).filter(Boolean);
   const top = filterTopLevelAgents(snapshot.agents, snapshot.terminals, snapshot.contract);
   const agents = new Map(top.map(agent => [agent.address, agent]));
@@ -123,14 +124,14 @@ export function projectNavigation(snapshot) {
     const target = { id, kind: 'agent', ownerId: null, sessionId: feed.sessionId, terminal: feed.owner.terminal.address,
       pane, space, tab, name: sessionDisplayName(fallback, shown, [feed]), path: feed.owner.cwd,
       status: feed.status.effective ?? visibleAgent?.status ?? statusOf(shown), machine, retained: false, action,
-      ...(!action ? { disabledReason: !available(machine) ? `Owner on ${machine ?? 'This computer'} is unreachable` : 'Owning session unavailable' } : {}) };
+      ...(!action ? { disabledReason: !available(machine) ? `Owner on ${machine ?? localMachineName} is unreachable` : 'Owning session unavailable' } : {}) };
     claimedSessions.add(feed.sessionId);
     for (const match of matches) claimedAgents.add(match.address);
     targets.push(target);
     if (snapshot.includeChildren === false) return;
 
     const children = projectAgentChildren(snapshot.terminals, [feed], feed.owner.terminal.address, snapshot.contract,
-      { now: snapshot.now, completedHours: snapshot.completedHours, completedRows: snapshot.completedRows, machines: snapshot.machines });
+      { now: snapshot.now, localMachineName, completedHours: snapshot.completedHours, completedRows: snapshot.completedRows, machines: snapshot.machines });
     const childIds = new Map();
     for (const child of children) {
       if (child.kind !== 'subagent' && child.kind !== 'console' && child.kind !== 'native') continue;
@@ -158,7 +159,7 @@ export function projectNavigation(snapshot) {
         name: child.kind === 'console' ? `${parent.name} console` : nativeAgent ? sessionDisplayName(nativeAgent, child.terminal, []) : child.name,
         path: feed.owner.cwd, status: child.status,
         machine: childMachine, retained: child.retained, action: childAction,
-        ...(!childAction ? { disabledReason: !ownerAvailable ? `Owner on ${machine ?? 'This computer'} is unreachable` : !childAvailable ? `Machine ${childMachine ?? 'This computer'} is unreachable` : 'Owning session unavailable' } : {}) });
+        ...(!childAction ? { disabledReason: !ownerAvailable ? `Owner on ${machine ?? localMachineName} is unreachable` : !childAvailable ? `Machine ${childMachine ?? localMachineName} is unreachable` : 'Owning session unavailable' } : {}) });
     }
   }
 
@@ -202,6 +203,7 @@ function presentedNavigation(snapshot) {
       labels: terminal?.labels ?? {}, space: space?.id ?? null, tab: pane?.tab ?? agent.tab ?? null };
   });
   const projected = projectPanePresentations({ agents: service.rows, presentations: service.presentations, native, localCoreId: snapshot.coreId,
+    localMachineName: snapshot.localMachineName ?? service.machines?.find(machine => machine.alias === null)?.label,
     includeChildren: snapshot.includeChildren, includeRetained: snapshot.includeRetained });
   const targets = [];
   function add(row, parent = null) {
@@ -226,7 +228,7 @@ function presentedNavigation(snapshot) {
     const target = { id, kind: row.kind === 'session' ? 'agent' : row.kind, ownerId: parent?.id ?? null, sessionId: row.sessionId,
       generation, presentationId: p?.id ?? null, expectedRevision: p?.revision ?? null,
       terminal: row.execution?.address ?? row.displayTerminal, pane: paneId, space: row.space, tab: row.tab, name: row.name, path: row.cwd,
-      status: row.status, machine: row.machineLabel === 'This computer' ? null : row.machineLabel,
+      status: row.status, machine: row.machine,
       retained: row.kind === 'subagent' && ['done', 'failed', 'cancelled'].includes(row.status), action,
       disabledReason: row.unavailableReason === 'not-in-hc' ? 'Not in an hc terminal' : row.unavailableReason || (!action ? 'Owning session unavailable' : undefined) };
     targets.push(target);

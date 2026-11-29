@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
+import { hostname } from 'node:os';
 import { expect } from 'vitest';
 import { copyFile, readFile, readdir, mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -40,7 +41,7 @@ async function machineText(f: PaneFixture, p: PanePresentation): Promise<string>
   const module = await paneHeaderFunctions(f.packageRoot);
   const address = p.mode === 'native' ? p.target.terminalId : p.proxy!;
   const terminal = await f.terminal(address);
-  return module.paneMachineFact({ address, labels: terminal.labels, programIsAgent: true }, [p])?.label;
+  return module.paneMachineFact({ address, labels: terminal.labels, programIsAgent: true }, [p], hostname().split('.')[0])?.label;
 }
 
 async function viewStopped(f: PaneFixture, view: PanePresentation, identity: ProcessIdentity): Promise<boolean> {
@@ -217,7 +218,7 @@ async function handoff(suite: Suite): Promise<void> {
   }, text => text.includes('Session saved.'), deadline(5000));
   const first = await ownerPresentation(f, local);
   expect(first.mode).toBe('native'); expect(first.proxy).toBeNull();
-  expect(await machineText(f, first)).toBe('This computer');
+  expect(await machineText(f, first)).toBe(hostname().split('.')[0]);
   const sourceSlot = first.slot!;
   await f.app('pane.focus', { pane: sourceSlot.pane });
   const prepared = await f.request({ version: 1, op: 'prepare-handoff', operationId: randomUUID(), presentationId: first.id, expectedRevision: first.revision, sessionId: local.row.sessionId, generation: local.row.generation, homeEpoch: local.row.target.homeEpoch! });
@@ -236,7 +237,7 @@ async function handoff(suite: Suite): Promise<void> {
   await f.app('pane.focus', { pane: toRemote.slot!.pane });
   const toLocal = await ready(f, toRemote, returning.row.target);
   expect(toLocal.mode).toBe('native'); expect(toLocal.proxy).toBeNull();
-  expect(await machineText(f, toLocal)).toBe('This computer');
+  expect(await machineText(f, toLocal)).toBe(hostname().split('.')[0]);
   const localWorld = presentationRows(await f.app('ls', {}) as PresentationDocument);
   expect(localWorld.filter(row => row.terminal === returning.pi.terminal)).toEqual([{ ...toLocal.slot, terminal: returning.pi.terminal }]);
   expect(localWorld.some(row => row.terminal === toRemote.proxy)).toBe(false);

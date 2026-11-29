@@ -44,18 +44,18 @@ test('child and console use owner Mac space', () => {
 });
 test('all sorting modes use real execution machine', () => {
   const source = agent(); const p = presentation(); const original = JSON.stringify({ source, p });
-  const rows = projectPanePresentations({ agents: [source], presentations: [p], native: [native('t-local'), native('t-proxy')] });
+  const rows = projectPanePresentations({ localMachineName: 'desk-fixture', agents: [source], presentations: [p], native: [native('t-local'), native('t-proxy')] });
   for (const mode of ['name','status','machineLabel','space'] as const) {
     const sorted = [...rows].sort((a,b) => String(a[mode]).localeCompare(String(b[mode])));
     expect(sorted.find(row => row.sessionId === sessionId)?.machineLabel).toBe('box-1.invalid');
     expect(sorted.find(row => row.sessionId === sessionId)?.displayTerminal).toBe('t-proxy');
-    expect(sorted.find(row => row.displayTerminal === 't-local')?.machineLabel).toBe('This computer');
+    expect(sorted.find(row => row.displayTerminal === 't-local')?.machineLabel).toBe('desk-fixture');
   }
   expect(JSON.stringify({ source, p })).toBe(original);
 });
 test('ordinary native local agents need no proxy', () => {
-  const rows = projectPanePresentations({ agents: [], presentations: [], native: [native('t-local', { labels: { 'spider.session': 'local-session' } })] });
-  expect(rows).toHaveLength(1); expect(rows[0]).toMatchObject({ kind: 'session', sessionId: 'local-session', displayTerminal: 't-local', machineLabel: 'This computer', space: 'native-space' });
+  const rows = projectPanePresentations({ localMachineName: 'desk-fixture', agents: [], presentations: [], native: [native('t-local', { labels: { 'spider.session': 'local-session' } })] });
+  expect(rows).toHaveLength(1); expect(rows[0]).toMatchObject({ kind: 'session', sessionId: 'local-session', displayTerminal: 't-local', machineLabel: 'desk-fixture', space: 'native-space' });
 });
 test('stale feed and native titles cannot replace newer source names and status', () => {
   const newest = agent(); const old = agent({ name: 'Stale name', updatedAt: 1, status: 'working' });
@@ -86,9 +86,9 @@ test('not-in-hc rows remain visible but disabled and unplaced', () => {
   const row = projectPanePresentations({ agents: [unavailable], presentations: [presentation()], native: [] })[0];
   expect(row).toMatchObject({ execution: null, unavailableReason: 'not-in-hc', displayTerminal: null, machineLabel: 'box-1.invalid', space: null, tab: null });
 });
-test.each([['local-core','This computer'],[null,'local-core']] as const)('display-only local row uses selected local core %s', (localCoreId, machineLabel) => {
+test.each([['local-core','desk-fixture'],[null,'local-core']] as const)('display-only local row uses selected local core %s', (localCoreId, machineLabel) => {
   const row: PaneAgentRow = { sessionId, generation: null, name: 'Outside hc', status: 'working', updatedAt: 1, machineKey: 'local-core', owner: null, target: null, unavailableReason: 'not-in-hc', children: [], consoles: [] };
-  expect(projectPanePresentations({ agents: [row], presentations: [], native: [], localCoreId: localCoreId as import('../contracts.js').CoreId | null })[0].machineLabel).toBe(machineLabel);
+  expect(projectPanePresentations({ agents: [row], presentations: [], native: [], localMachineName: 'desk-fixture', localCoreId: localCoreId as import('../contracts.js').CoreId | null })[0].machineLabel).toBe(machineLabel);
 });
 test('parked remote shell stays reopenable in sidebar and Go to', () => {
   const shell = target({ kind: 'terminal', sessionId: null, generation: null, name: 'Untrusted title' });

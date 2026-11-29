@@ -46,8 +46,9 @@ export function createPresentedAuxiliaryPanes(options: PresentedAuxiliaryOptions
     actor.forgetPresented((owner, reservation) => reservation !== null && forgotten.has(reservation) || excluded(owner, null));
   }
   async function retire(display: Display): Promise<void> {
-    if (!await enabled(display) || displays.get(displayKey(display)) !== display) return;
-    await options.stop(machine(display), display.leaseId);
+    const sourceEnabled = await enabled(display);
+    if (displays.get(displayKey(display)) !== display) return;
+    if (sourceEnabled) await options.stop(machine(display), display.leaseId);
     await actor.release(display.reservation);
     displays.delete(displayKey(display));
   }

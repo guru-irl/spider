@@ -9,7 +9,10 @@ if os.environ.get('GITHUB_ACTIONS') != 'true' or len(sys.argv) < 2:
     raise SystemExit('Run this diagnostic only on GitHub Actions')
 
 scratch = Path('.spider/scratch/tmp')
-ready = threading.Barrier(3)
+writer_count = int(os.environ.get('PAIR_WRITERS', '2'))
+if writer_count not in (1, 2):
+    raise SystemExit('Expected one or two writeback workers')
+ready = threading.Barrier(writer_count + 1)
 stop = threading.Event()
 payload = b'x' * (512 * 1024)
 
@@ -33,7 +36,7 @@ def writer(number):
         path.unlink()
         print(f'PAIR_PRESSURE writer={number} flushes={counter} mean_ms={total / max(1, counter) / 1e6:.2f} max_ms={longest / 1e6:.2f}', flush=True)
 
-writers = [threading.Thread(target=writer, args=(i,)) for i in range(2)]
+writers = [threading.Thread(target=writer, args=(i,)) for i in range(writer_count)]
 for thread in writers:
     thread.start()
 try:

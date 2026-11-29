@@ -19,6 +19,11 @@ on:
         description: Run the pair timing diagnostic under concurrent workspace fsyncs
         default: false
         type: boolean
+      pair_writers:
+        description: Number of concurrent workspace fsync writers
+        default: '2'
+        type: choice
+        options: ['1', '2']
 
 permissions:
   contents: read
@@ -80,6 +85,7 @@ jobs:
           FILES: ${{ inputs.files }}
           REPEAT: ${{ inputs.repeat }}
           PRESSURE: ${{ inputs.pair_pressure }}
+          PAIR_WRITERS: ${{ inputs.pair_writers }}
         run: |
           prefix=()
           filter=()

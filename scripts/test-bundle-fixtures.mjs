@@ -51,7 +51,8 @@ export async function cacheFixture(options) {
   return cachedBuild({ cacheRoot: options.cacheRoot, key, build: async out => {
     const source = options.prebuilt && options.stamp && await stampedBuild(options.stamp, options.prebuilt, key);
     if (process.env.SPIDER_TEST_BUNDLE_LOG) {
-      await appendFile(process.env.SPIDER_TEST_BUNDLE_LOG, JSON.stringify({ kind: options.kind, key, action: source ? 'prebuilt' : 'build' }) + '\n', { mode: 0o600 });
+      const scope = process.env.SPIDER_TEST_BUNDLE_SCOPE === 'verification' ? 'verification' : 'behavior';
+      await appendFile(process.env.SPIDER_TEST_BUNDLE_LOG, JSON.stringify({ kind: options.kind, key, action: source ? 'prebuilt' : 'build', scope }) + '\n', { mode: 0o600 });
     }
     if (!source) return options.build(out);
     const info = await stat(source);

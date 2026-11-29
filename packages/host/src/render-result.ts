@@ -852,10 +852,10 @@ export function renderSubagentDone(message: any, options: NotificationOptions, t
   const expanded = options?.expanded === true;
   const t = { ...mkTheme(theme, iconStyle), modelName };
   const run: RunLike = { name: d.name, agent: d.agent, model: d.model, thinking: d.thinking, status, result: d.output, token_count: d.tokenCount, cost: d.cost, costText: d.costText, compactionCount: d.compactionCount };
-  const detail = renderRun(t, { run }, expanded, undefined, false);
+  const detail = renderRun(t, { run }, expanded);
   const box = createHalfBox(options.outputPad ?? 1, text => t.bg(background, text));
   box.addChild(flushLeft(renderSpiderCall({ action: "run" }, theme, {
-    cardBackground: background, iconStyle, titleDetails: runTitleDetails(d.name, d.agent),
+    cardBackground: background, iconStyle,
   })));
   box.addChild(flushLeft({
     render: (width: number) => {

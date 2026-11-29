@@ -10,6 +10,14 @@ resolutions, change reconnect timing (tracked separately), or change the launch 
 #411. Source line references are at `origin/main` as of worktree creation
 (`4e3912b2e8ca39e88658cea4600477f5fb46ded1`).
 
+## Goal: re-enable the packaged hub sync case at 5 s
+
+Re-enable `packages/roam/src/__tests__/hub-entry.test.ts:629-671`, skipped by #379,
+at its unchanged 5 s limit. The case must pass all five `test-files.yml` repetitions
+and normal `force_full` sharding. Do not raise the timeout, retry failures, or skip the
+case. The earlier roughly 1.30 s sync target was a planning estimate, not the goal
+or a CI pass line.
+
 ## What the spike established
 
 [CI run 46202476139](https://github.com/guru-irl/spider/actions/runs/46202476139)
@@ -58,9 +66,8 @@ codes.
 
 No new capability or route is needed. Old hubs work with new peers, and hubs keep
 invoking old peers as before. Scope the warm agent to managed Linux peers with the
-supervised unit. macOS peers and unmanaged installations stay one-shot. A future
-macOS agent needs its own credential check, such as `getpeereid` or `LOCAL_PEERCRED`.
-The v0 hub's local requests remain in-process
+supervised unit. macOS peers and unmanaged installations stay one-shot. The v0 hub's
+local requests remain in-process
 (`packages/roam/src/relocate/adapters.ts:23-35`). Base the implementation on the Stop
 build. Include ordinary v0 `ensure-stopped`, `session-observation`, and the `hello`
 reply with `sessionStopVersion` in the same parity tests as other v0 requests.
@@ -82,17 +89,21 @@ cursor and restart. The cold packaged control was 1.983 s (1.814 to 2.244 s).
 | `node:net` only, input only when needed, JSON reply | **1.091 s** (1.023 to 1.104 s) | 31.4 ms (27.0 to 44.5 ms) | 420.7 ms (399.3 to 432.1 ms) |
 | Same `node:net` entry with a binary reply | 1.146 s (1.013 to 1.173 s) | 33.0 ms (27.4 to 45.4 ms) | 448.4 ms (410.2 to 469.7 ms) |
 
-Choose the `node:net`-only JSON forwarder. Keep the one-shot entry lazy. Frame JSON
-messages by length. Encode output chunks as base64 within the frames so arbitrary
-stdout and stderr bytes round-trip without text conversion. The prototype sent plain
-strings and did not verify a terminal frame. Measure the lossless framing in the
-protected entry and do not copy the prototype's EOF-based admission.
-The JSON variant beat the original spike forwarder in all five blocks. It saved a
-median 101 ms in packaged sync and 40 ms outside the handler in the direct fixture,
-using paired differences. Binary framing alone did not improve the result. The gap
-between this run and the historical spike is not a forwarder saving: this run's cold
-control was also faster, and its first cold-entry timer fired at about 15 ms per call
-rather than 22 ms.
+Choose the JSON forwarder based on the `node:net` prototype. The guarded forwarder
+also uses `node:fs` for path checks and spooling and `node:crypto` for the live launch
+context digest. Keep the one-shot entry lazy. Frame JSON messages by length and encode
+output chunks as base64 so arbitrary stdout and stderr bytes round-trip. The prototype
+sent plain strings and did not verify a terminal frame. Do not copy its EOF-based
+admission.
+
+The JSON variant beat the original spike forwarder in all five packaged blocks. It
+saved a median 101 ms in packaged sync and 40 ms outside the handler in the direct
+fixture, using paired differences. Whole direct sync improved in three blocks. The
+other two were within 2 ms. Binary framing alone did not improve the result. The later
+runner was faster: on the same image and Node version, cold CLI import CPU time fell
+38%, from 1,283 to 801 ms per sync. Vitest spent 25–33% less time transforming and
+importing the same files. Neither run logged its CPU model. Compare forwarders
+within a run, not across the two runners.
 
 Fresh runtime opens are a second place to look for savings. The original warm
 handlers took 207 ms per sync. In this run the selected arm spent 168 ms in handlers.
@@ -101,17 +112,57 @@ Legacy core and identity opens and journal opens together accounted for 47 ms
 identity, authorization, and stores. Measure any change to how they open before
 crediting it with a saving. Do not cache the runtime or weaken freshness.
 
-Set the protected packaged gate to a median of at most **1.25 s**, with every warm
-sample below **1.30 s**. The chosen prototype leaves about 159 ms to the median gate
-and at least 196 ms to the per-sample ceiling. It did not pay for the full admission,
-release, cleanup, and reply verification checks, or measure a network hop. Rerun the
-packaged gate with those checks before rolling out D. If it misses, stop and report
-the timings rather than dropping a check.
+Budget about 30 ms per sync for the forwarder's added startup and check work before
+the extra local round trip. The re-review's macOS probe added `node:fs`,
+`node:crypto`, two `lstat` calls, and two SHA-256 digests to the prototype. That cost
+about 2–2.5 ms per launch, or 26–33 ms across 13 launches. The design moves release
+hashing and the agent's expected context digest to startup. The forwarder still
+checks live paths and hashes its own invocation context. Keep the 30 ms allowance
+until measured on Linux with Node 22. Measure the rest separately: 13 extra local
+`READY` round trips, agent checks and worker handoffs, cleanup verification, base64
+framing, full reply verification, and spooling when needed. The 30 ms estimate does
+not include these costs or a network hop.
+
+### Project the whole case on both CI runners
+
+The skipped case makes **one** explicit sync request. It also sets up and seeds both
+fixture stores, starts the hub and waits for status, checks the replicated home,
+capture, receipt and cursor, stops and restarts the hub with the peer offline, checks
+the persisted cursor and call log, and tears down the hub and fake server. The restart
+does not run a second sync. Both prototype fixtures timed those steps but subtracted
+their daemon readiness time. Add readiness back for a serial fixture setup. Neither
+estimate includes changes to non-sync work, such as slower agent startup or teardown.
+
+| CI runner, five blocks each | JSON prototype sync, median | Other case work, median, including readiness | Projected guarded case before unmeasured extras | Margin to 5 s before unmeasured extras |
+| --- | ---: | ---: | ---: | ---: |
+| Faster, [46211333088](https://github.com/guru-irl/spider/actions/runs/46211333088) | 1.091 s measured | 0.440 s | 1.56 s (1.47–1.60 s) | 3.44 s (at least 3.40 s across these blocks) |
+| Slower, [46202476139](https://github.com/guru-irl/spider/actions/runs/46202476139) | 1.239 s projected | 0.641 s | 1.91 s (1.91–1.93 s) | 3.09 s (at least 3.07 s across these blocks) |
+
+For each block, add the sync estimate, measured non-sync work, daemon readiness, and
+the 30 ms allowance before taking medians. On the slower runner, scale the spike
+forwarder's sync by the faster runner's JSON-to-spike ratio (`1.091 / 1.192`). Keep
+the slower runner's own non-sync and readiness times. The independent component
+estimate in the re-review gives 1.232 s instead of 1.239 s for the slower sync.
+These are runner-specific estimates, not measurements of the guarded candidate.
+
+D alone is expected to clear 5 s on the slower runner. If sync spends the full
+per-block relative allowance of 1.19 × the reference, the slowest projected cases
+are 1.78 s and 2.14 s, leaving 3.22 s and 2.86 s on the faster and slower runners,
+respectively. This covers the guarded sync work within the allowance, not a change
+to the measured non-sync work. Only the restored test under both CI mixes can prove
+reliability. The relative sync gate is tighter: after the 30 ms allowance, the
+remaining median sync budget is about 129 ms on the faster runner and 151 ms on the
+slower one. If either gate fails, profile the failing blocks before changing the
+design. First move any remaining repeated static setup to agent start where safe.
+If starting the forwarder still dominates, measure a smaller peer entry under the
+same enrolled Node before proposing more work.
+Neither step may remove a validation or weaken the test.
 
 A standalone Python, shell, or static executable would replace the enrolled Node
 invocation or add a second process under it. Neither gives a comparison of a lighter
 entry under the unchanged hub contract. Keep `node cli.mjs` as enrolled. Do not select
-a native forwarder or change the hub protocol to pass the timing gate.
+a native forwarder or change the hub protocol to pass the timing gate. The forwarder
+and watchdog need no new native helper or addon.
 
 ## Admit exactly one invocation over a private socket
 
@@ -121,11 +172,18 @@ directory belongs to the account and has mode `0700`. The socket has mode `0600`
 Verify canonical paths, types, ownership, and permissions without following untrusted
 symlinks. Reject path substitution and overlong paths. There is no global socket,
 abstract name, TCP listener, or alternate root. The forwarder uses `lstat` to verify
-that it is connecting to the account's socket in that private directory. No other
-unprivileged UID can bind there. The agent checks the caller UID once per connection
-with Linux `SO_PEERCRED`, before reading the offer. Never trust a UID in a message.
-The unit runs as the same unprivileged user as `hc exec`. If any required check is
-unavailable, warm admission is unavailable.
+that it is connecting to the account's socket in that private directory. On Linux,
+connecting to a pathname stream socket requires search permission on the directories
+and write permission on the socket. The kernel admits only the owning UID or root.
+The unit runs as the same unprivileged user as `hc exec`. At startup, the agent uses
+`lstat` to verify the directory's owner, type, and exact mode before binding. Verify
+the socket the same way after setting its mode and before accepting requests. Repeat
+both checks before each request and compare the directory and socket device and inode
+with those recorded at startup. If any check fails or
+cannot run, do not admit the request. This does not authenticate a UID from the wire
+or distinguish `hc exec` from another process running as the same UID or as root.
+Those processes can connect and issue requests. The usual operation validators still
+apply.
 
 The local socket protocol is internal to one peer release. It carries the original argv
 and stdin bytes, including the distinction between absent and empty stdin, and a bounded
@@ -137,10 +195,10 @@ from another enrollment. A socket client cannot ask the agent to execute a shell
 command or route an invocation to another root. It cannot select an executable beyond
 what the same UID can already select through the one-shot environment.
 
-1. The forwarder sends a bounded offer. The agent validates the socket caller, framing,
-   route, release, and capacity. It responds `READY` or declines. `READY` reserves only
-   a short-lived admission slot. It does not open a write transaction or start the
-   command.
+1. The forwarder sends a bounded offer. The agent checks the socket path as above and
+   validates framing, route, release, and capacity. It responds `READY` or declines.
+   `READY` reserves only a short-lived admission slot. It does not open a write
+   transaction or start the command.
 2. The forwarder sends `RUN` on the same connection only after a valid `READY`. It never
    falls back once it starts to send `RUN`, even if the write fails or it sees no
    acknowledgment. The agent accepts only a complete `RUN` for the offer on that
@@ -159,11 +217,12 @@ what the same UID can already select through the one-shot environment.
 Do not pass a new environment through the handlers or mutate the agent's process
 state. Existing handlers and their children read `process.env`, `cwd`, and the umask
 (`packages/roam/src/cli.ts:147,325,513`,
-`packages/roam/src/relocate/local.ts:77-104,187-193`). The offer carries a digest of a
-canonical, sorted encoding of the effective environment after the existing launch
-filters. Include the canonical working directory, umask, Node executable identity, and
-startup options in the comparison. The agent compares those inputs against its own live
-process inputs before `READY`. Any mismatch or unverifiable startup hook selects
+`packages/roam/src/relocate/local.ts:77-104,187-193`). The forwarder hashes a canonical,
+sorted encoding of its live environment after the existing launch filters, canonical
+working directory, umask, Node executable identity, and startup options. The agent
+computes its expected digest once at startup. Before `READY`, check that the handler's
+live inputs on the main thread still match that startup snapshot and that the offer's
+digest equals the cached digest. Any mismatch or unverifiable startup hook selects
 one-shot. The unit takes the same Pi, agent directory, `PATH`, and core settings as the
 supervisor unit, but has its own verified `WorkingDirectory` and `UMask` matching the
 one-shot launch. Use the same startup environment filters on both paths. Do not drop
@@ -248,15 +307,20 @@ peer does not receive a new deadline field. Herdr already gives the remote comma
 `packages/herdr/src/client/cli-transport.ts:13-45`). The forwarder stays attached for
 the lifetime of the command. Forwarder termination, socket loss, or a broken output pipe
 must cancel the accepted command rather than let it run as a background job. Use a
-request-local abort and the same child ownership boundaries as one-shot. A watchdog
-independent of the handler event loop observes the active connection. On loss, request
-cancellation immediately. If work has not stopped after 1 s, use `SIGKILL` for the agent
-and remaining request children. Allow up to 2 s to prove reap before readmitting work,
+request-local abort and the same child ownership boundaries as one-shot. A
+`node:worker_threads` worker owns the listener, connections, framing, and watchdog.
+Keep socket and spool I/O on the worker asynchronous. The handler runs on the main
+thread. The worker sees premature EOF or socket loss even while the handler blocks
+the main event loop. On loss, the worker signals the request's abort and starts a
+1 s timer on its own event loop. Disarm it only after the handler has stopped and
+cleanup is verified. Otherwise the worker calls
+`process.kill(process.pid, "SIGKILL")`. The systemd unit's `KillMode=control-group`
+reaps remaining request children. Allow up to 2 s to prove reap before readmitting work,
 following the termination budget in `packages/herdr/src/client/cli-transport.ts:24-35`.
-Keep warm admission closed if reap is unproven. The user unit uses
-`KillMode=control-group`. Never kill a Pi session owned by Herdr as part of this cleanup. Prove the cancel and timeout behavior through real `hc`, including a blocked
-event loop. Do not assume that killing the hub's local `hc` always kills the remote
-child immediately.
+Keep warm admission closed if reap is unproven. Never kill a Pi session owned by Herdr
+as part of this cleanup. Prove cancellation and timeout behavior through real `hc`,
+including a blocked handler event loop. Do not assume that killing the hub's local `hc`
+always kills the remote child immediately.
 
 ## Start, drain, and stop the agent independently
 
@@ -280,15 +344,23 @@ operator removes it, new warm admissions stop. Drain already dispatched work wit
 its deadline before stopping the unit. Do not use the switch to interrupt or retry a
 mutation. The switch does not change roaming `enabled` or any session intent.
 
-Use the immutable installed tarball digest and a verified packaged entry manifest as
-release identity. The forwarder derives its digest from its own executing `cli.mjs`
-under the verified install directory. The agent records the digest of the code it
-loaded at startup and requires exact equality with the forwarder's digest. Pin the
-agent's release directory identity and recheck it at admission, including after
-`RUN`. Do not use `roam/active-release.json`: `switchover` writes that record for the
-Pi extension, not for the CLI the hub calls
-(`packages/roam/src/provision-remote-script.ts:768-789,915-947`). A mutable,
-missing, replaced, or unverifiable install cannot serve warm commands.
+Use the installed tarball digest and the verified packaged entry manifest as release
+identity. Give each packaged CLI build an ID embedded in the executing `cli.mjs` and
+bind that ID to the entry digest in the manifest. Provisioning verifies the tarball and
+publishes the installed release under its digest without modifying a published release
+in place. At startup, the agent verifies the manifest and hashes the CLI entry and
+agent code against it before serving. It pins the release and entry identities.
+
+The forwarder sends its embedded build ID, its executing entry's canonical path and
+observed file identity, and the digest from the enclosing release path. It does not
+rehash `cli.mjs` on every launch. The agent compares these values with the verified
+startup values and checks the live release and entry metadata, including device,
+inode, change time, owner, and mode. Recheck the pins at admission and after `RUN`.
+Do not use `roam/active-release.json`: `switchover` writes that record for the Pi
+extension, not for the CLI the hub calls
+(`packages/roam/src/provision-remote-script.ts:768-789,915-947`). A mutable, missing,
+replaced, or unverifiable install cannot serve warm commands. This check is not a
+security boundary against the owning UID or root.
 
 The new remote provisioning code installs or re-points the unit to the exact verified
 release in the release-finish step, before returning the enrolled `cli` path. Reconcile
@@ -359,22 +431,41 @@ converted into an answered refusal.
 
 ## Evidence required before rollout
 
-1. **Packaged sync on CI.** Run at least five alternating cold/warm pairs on the same
-   runner, using the same build, worker mix, fake `hc`, data, and existing hub entry.
-   Cold selects the one-shot path. Warm uses the packaged forwarder and real agent, not
-   a fake-`hc` redirect around the CLI. Keep the 13 operations, 109 calls including
-   successful hosting, 702-byte chunk, and home, cursor, journal, receipt, and restart
-   checks. Report medians and ranges for sync, paired savings, whole case, and the
-   component times. Report daemon readiness separately and do not subtract overlapped
-   startup from the measured sync window. Require a median at or below 1.25 s and
-   every warm sample below 1.30 s. Require 13 of 13 warm
-   hits and zero post-`RUN` losses per warm sample. Keep failed or mismatched runs
-   visible as gate failures, not timing samples.
-2. **Restore the skipped test.** Re-enable
-   `packages/roam/src/__tests__/hub-entry.test.ts:629-671` at its unchanged 5 s limit.
-   Keep the fixture semantics and assertions, including the disabled box and restart.
-   Require every candidate invocation to pass. Check one-shot fallback separately; a
-   warm benchmark full of silent fallbacks does not pass.
+Log the CPU model and `node --version` for the hub and box in every measurement.
+On Linux CI, include the `lscpu` model in `SYNC_RUNNER` with both Node versions.
+
+1. **Packaged sync on CI.** Run at least five rotated three-arm blocks in the same job:
+   one-shot cold, the frozen `ff3576d8e` `sync-spike-forward-net.mjs` JSON entry with
+   its prototype daemon, and the guarded candidate. Keep the hub build, worker mix,
+   fake `hc`, and data fixed. Run the enrolled peer CLI in each arm, without a
+   fake-`hc` redirect. Keep all 13 operations, 109 calls, successful hosting, the
+   702-byte chunk, and the home, cursor, journal, receipt, and restart checks.
+
+   Keep the hub on CI Node. For the box, verify the SHA-256 of the official
+   `node-v22.23.4-linux-x64` tarball against the published checksum before extracting
+   it. Use that binary for `SPIDER_TEST_HC_NODE`
+   (`packages/roam/src/__tests__/hub-entry.test.ts:485`), the enrolled `peer.node`
+   (`packages/roam/src/transport.ts:62`), and both warm daemons. Both fake-`hc`
+   matchers must accept the enrolled Node path and its Pi override. Give the box a
+   separate packaged dependency tree installed under Node 22, with a working
+   `better-sqlite3` for that ABI. Do not share the hub's Node 26 addon. Verify that
+   the actual peer CLI and both daemons use the pinned binary and can open the box
+   database before taking timing samples. The cold peer uses that binary as well.
+
+   The guarded sync median must be at most **1.146 ×** the reference median. In
+   every block the guarded sync must be at most **1.19 ×** that block's reference and
+   faster than that block's cold sync. Require 13 of 13 warm hits and no lost replies
+   in every warm sample. In particular, the guarded arm must report zero post-`RUN`
+   losses. Report absolute medians and ranges for sync, whole case, paired savings,
+   and components. Keep 1.30 s as a reported target, not a pass line. Report daemon
+   readiness separately without subtracting any startup that overlaps the sync.
+   Keep failed or mismatched blocks visible as gate failures, not timing samples.
+2. **Restore the skipped test.** Run `hub-entry.test.ts:629-671` at its unchanged 5 s
+   limit. Keep the disabled box, the offline restart, and all fixture assertions.
+   Require the restored case to pass in every `test-files.yml` repetition (`repeat=5`,
+   with the regular four-file, three-worker mix) and in `ci.yml` with `force_full=true`
+   under its normal shard mix. No timeout increases, retries, or skips. Check
+   one-shot fallback separately so it cannot hide a missed warm admission.
 3. **Prove the boundaries.** Compare packed warm and cold argv, stdin, stdout, stderr,
    status, and durable state for legacy and v0. Exercise old hub/new peer, new hub/old
    peer, and mixed peers. Change config, identity, revocation, release, and core while
@@ -387,17 +478,21 @@ converted into an answered refusal.
    commands and children are gone. Inject agent crash, leaked claims, restart, upgrade, rollback, and
    switch removal while the supervisor enforces Stop. Count post-`RUN` losses and
    require zero outside injected faults. Compare with real `hc` on the pinned version.
+   Block the handler's main thread and drop the connection. Require the worker to
+   enforce the 1 s grace, and verify that systemd reaps children before readmission.
    Run hosting and a legacy agent operation without `--stdin`. They must finish
    without waiting for fd 0. Check an input-bearing request, empty stdin, TTY
    refusal, and the original size limits. Verify that the launch gate remains intact.
 4. **Time packed relocation on CI.** Use the move measurement below. Report outward and
    return separately. Do not claim a move speedup unless the actual command timings show
    one. Preserve all existing owner, transcript, workspace, and Stop assertions.
-5. **Measure on a real box in the next live run.** With the same enrolled peer, fixture,
-   and route, capture one-shot and warm sync and relocation where the run permits.
-   Report the actual command wall times, network route, warm hit or fallback, and phase
-   breakdown. Keep this separate from fake-`hc` CI. Do not change a live unit or
-   enrollment outside the approved run.
+5. **Measure on a real box in the next live run.** Pair one-shot and warm sync on the
+   same box, using the same enrolled peer, fixture, and route. Record `node --version`
+   from both the hub and the enrolled box executable, and report absolute command wall
+   times, network route, warm hits or fallbacks, and phase breakdown. Require the warm
+   sync median to beat the one-shot median on that box. Capture paired relocation
+   timings where the run permits. Keep these results separate from fake-`hc` CI. Do not
+   change a live unit or enrollment outside the approved run.
 
 ### Attribute move time to the phase that spends it
 

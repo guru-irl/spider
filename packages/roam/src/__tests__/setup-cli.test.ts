@@ -3,6 +3,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { openDbReadOnly } from "@spider/db-core";
+// @ts-expect-error The shim is an executable JavaScript build helper.
+import { extensionShim } from "../../../../scripts/extension-shim.mjs";
 import { claimMachineIdentity } from "@spider/db-core/roam/machine";
 import * as hc from "@spider/herdr/client/hc";
 import type { CoreIdentity } from "@spider/herdr/contracts";
@@ -84,7 +86,7 @@ function boxFixture() {
   mkdirSync(dirname(bundle), { recursive: true, mode: 0o700 }); writeFileSync(bundle, "", { mode: 0o600 });
   save(f.file("roam/active-release.json"), release);
   mkdirSync(join(f.agentDir, "extensions"), { recursive: true, mode: 0o700 });
-  writeFileSync(join(f.agentDir, "extensions/spider.ts"), `// spider STABLE shim, generated from scripts/extension-shim.mjs.\n  const bundle = ${JSON.stringify(join(release, "dist", "extension.js"))};\n`, { mode: 0o600 });
+  writeFileSync(join(f.agentDir, "extensions/spider.ts"), extensionShim(join(release, "dist", "extension.js")), { mode: 0o600 });
   const observe = vi.spyOn(hc, "observeCoreIdentity").mockResolvedValue({ coreId: pin.coreId, socket: pin.socket,
     sessionNamespace: pin.sessionNamespace } as CoreIdentity);
   const input = { version: 1, machineId: BOX, hubMachineId: HUB, coreId: pin.coreId, agentDir: f.agentDir };
@@ -167,7 +169,7 @@ it.each([
   expect(existsSync(f.root)).toBe(false);
 });
 
-it("returns the first provision's exact installed CLI path without remote diagnostics in JSON", async () => {
+it("reports the first provision's installed CLI in JSON and gives a box command in text mode", async () => {
   const f = fixture();
   mkdirSync(f.file("roam"), { recursive: true, mode: 0o700 });
   save(f.file("roam/machine.json"), { machineId: HUB });
@@ -185,6 +187,12 @@ it("returns the first provision's exact installed CLI path without remote diagno
   expect(oneJson(good.out)).toMatchObject({ operationId: "first-op", value: { hostingReady: false, installedCli } });
   expect(oneJson(good.out).value).toEqual({ hostingReady: false, permissionTightenings: 0, installedCli });
   expect(good.out.join("")).not.toContain("private trace");
+  const text = await invoke(enroll);
+  expect(text.code).toBe(0);
+  expect(text.out.join("").split("\n")).toContain(`Installed CLI: ${installedCli}`);
+  expect(text.out.join("").split("\n")).toContain(`SPIDER_GLOBAL_ROOT=/home/demo/roaming SPIDER_ROAM_PI=/home/demo/runtime/bin/pi /home/demo/bin/node ${installedCli} roam enable`);
+  expect(text.out.join("")).toMatch(/from a terminal of the box's enrolled Herdr core/);
+  expect(text.out.join("")).not.toContain("private trace");
   expect(run.mock.calls[0][0]).toMatchObject({ root: f.root, target: "build-box", operationId: "first-op", useDestinationAuth: true, yes: true,
     enroll: { node: "/home/demo/bin/node", core: "/home/demo/bin/hc", globalRoot: "/home/demo/roaming", npmPrefix: "/home/demo/runtime",
       agentDir: "/home/demo/agent", coreUnit: "herdr-core.service" } });

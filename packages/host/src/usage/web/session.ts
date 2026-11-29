@@ -8,14 +8,14 @@ import { renderTable, tableRegion } from "./tables.js";
 import { chartPair } from "./charts.js";
 import { renderFlow } from "./flow.js";
 import { renderRangePicker, type RangePicker } from "./range-picker.js";
-import { renderModelMarker } from "./model-style.js";
+import { modelLabel, renderModelMarker, type ModelNames } from "./model-style.js";
 import { disposeSessionRoute, formatDuration, pinSessionRun, renderSessionRoute, sessionActivitySpan } from "./session-route.js";
 
 const rangeFocus = new WeakMap<Document, string>();
 export function mountSession(ctx: DashboardPageContext): DashboardPage {
   const { document, root } = ctx, route = ctx.route;
   root.className = `${root.className} session-page`.trim();
-  let unit: Unit = route.page === "session" ? route.unit : "credits", data: SessionData | undefined;
+  let unit: Unit = route.page === "session" ? route.unit : "credits", data: SessionData | undefined, modelNames: ModelNames = {};
   let disposed = false, generation = 0, controller: AbortController | undefined, graphic: HTMLElement | undefined, pinned: string | null = null;
   let sort = "Start", descending = false;
   let picker: RangePicker | undefined, range: SessionRange | undefined = route.page === "session" ? route.range : undefined;
@@ -42,7 +42,7 @@ export function mountSession(ctx: DashboardPageContext): DashboardPage {
   const runCells = (run: SessionRun, interactive: boolean) => {
     const name = interactive ? action(document, run.name, () => pinSessionRun(graphic!, run.id)) : element(document, "span", run.name);
     if (interactive) name.setAttribute("data-run-name", run.id ?? "");
-    const model = element(document, "span", undefined, "run-model mono"); if (run.style) model.append(renderModelMarker(document, run.style)); model.append(element(document, "span", run.model ?? "unavailable"));
+    const model = element(document, "span", undefined, "run-model mono"); if (run.style) model.append(renderModelMarker(document, run.style)); model.append(run.model === null ? element(document, "span", "unavailable") : modelLabel(document, run.model, modelNames));
     const role = element(document, "span", run.role, "run-role"); role.setAttribute("data-role-group", run.roleGroup);
     return [run.start === null ? "unavailable" : formatLocalTime(run.start, tz), name, role, model, run.thinking ?? "unavailable", creditCell(run.value), formatTokens(run.value.tokens.total), formatDuration(run.durationMs), status(run)];
   };
@@ -114,7 +114,7 @@ export function mountSession(ctx: DashboardPageContext): DashboardPage {
     if (!data.total.calls) { const empty = element(document, "div", undefined, "session-range-empty"); empty.setAttribute("role", "status"); empty.append(element(document, "p", "No activity in this range.", "notice"), action(document, "Whole session", () => changeRange({ from: data!.span!.first, to: data!.span!.last + 1 }))); root.append(empty); return; }
     const activity = sessionActivitySpan(data), duration = activity ? activity.end - activity.start : 0;
     const routeSection = element(document, "section", undefined, "session-route-section");
-    graphic = renderSessionRoute(document, data, unit, select, tz, data.runs.length ? () => runRows[0]?.querySelector<HTMLButtonElement>("button")?.focus() : undefined);
+    graphic = renderSessionRoute(document, data, unit, select, tz, data.runs.length ? () => runRows[0]?.querySelector<HTMLButtonElement>("button")?.focus() : undefined, modelNames);
     const svg = graphic.firstElementChild as SVGElement;
     const table = renderTable(document, { caption: "Session route data", columns, rows: [
       ...data.runs.map(r => runCells(r, false)),
@@ -134,14 +134,14 @@ export function mountSession(ctx: DashboardPageContext): DashboardPage {
     summary.append(chip("Subagent runs", formatTokens(data.stats.runs)), chip("Span", formatDuration(duration)), chip(`${unit === "credits" ? "Credits" : "Tokens"} per run`, `0 to ${new Intl.NumberFormat("en-US", { maximumSignificantDigits: 3 }).format(max)}`));
     pair.replaceChildren(pair.firstElementChild!, summary, ...Array.from(pair.children).slice(1)); routeSection.append(pair);
     const legend = element(document, "div", undefined, "session-legend");
-    for (const m of data.models) { const key = element(document, "span", undefined, "fact-chip"); key.append(renderModelMarker(document, m.style), element(document, "span", m.id, "mono")); legend.append(key); } routeSection.append(legend); root.append(routeSection);
+    for (const m of data.models) { const key = element(document, "span", undefined, "fact-chip"); key.append(renderModelMarker(document, m.style), modelLabel(document, m.id, modelNames, "mono")); legend.append(key); } routeSection.append(legend); root.append(routeSection);
     const flow = element(document, "section", undefined, "session-flow-section"); const unitFlow = unit === "credits" ? data.flow : { ...data.flow,
       edges: data.flow.edges.map(e => ({ ...e, share: data!.flow.total.tokens.total > 0 ? e.value.tokens.total / data!.flow.total.tokens.total : 0 })),
       models: data.flow.models.map(m => ({ ...m, share: data!.flow.total.tokens.total > 0 ? m.value.tokens.total / data!.flow.total.tokens.total : 0 })),
-    }; flow.append(renderFlow(document, unitFlow, unit, `session-flow-${id}`)); root.append(flow);
+    }; flow.append(renderFlow(document, unitFlow, unit, `session-flow-${id}`, modelNames)); root.append(flow);
     const runs = element(document, "section", undefined, "session-runs-section"); root.append(runs); drawRuns(runs);
     const models = element(document, "section", undefined, "session-models-section"); models.append(element(document, "h2", "Models in this session"));
-    const modelTable = renderTable(document, { caption: "Models in this session", columns: ["Model", "Calls", "Credits", "Tokens", "Share"], rows: data.models.map(m => { const name = element(document, "span", undefined, "run-model mono"); name.append(renderModelMarker(document, m.style), element(document, "span", m.id)); return [name, formatTokens(m.value.calls), creditCell(m.value), formatTokens(m.value.tokens.total), `${new Intl.NumberFormat("en-US", { maximumFractionDigits: 1 }).format((unit === "tokens" ? data!.total.tokens.total > 0 ? m.value.tokens.total / data!.total.tokens.total : 0 : m.share) * 100)}%`]; }) }); models.append(tableRegion(document, modelTable)); root.append(models);
+    const modelTable = renderTable(document, { caption: "Models in this session", columns: ["Model", "Calls", "Credits", "Tokens", "Share"], rows: data.models.map(m => { const name = element(document, "span", undefined, "run-model mono"); name.append(renderModelMarker(document, m.style), modelLabel(document, m.id, modelNames)); return [name, formatTokens(m.value.calls), creditCell(m.value), formatTokens(m.value.tokens.total), `${new Intl.NumberFormat("en-US", { maximumFractionDigits: 1 }).format((unit === "tokens" ? data!.total.tokens.total > 0 ? m.value.tokens.total / data!.total.tokens.total : 0 : m.share) * 100)}%`]; }) }); models.append(tableRegion(document, modelTable)); root.append(models);
     if (pinned) pinSessionRun(graphic, pinned);
     if (focusedRun) {
       const target = Array.from(graphic.firstElementChild!.children).find(n => n.getAttribute("data-run-id") === focusedRun) as SVGElement | undefined;
@@ -155,7 +155,7 @@ export function mountSession(ctx: DashboardPageContext): DashboardPage {
     try {
       const reply = await ctx.client.get<SessionData>(`/api/session/${encodeURIComponent(id)}`, sessionRequestParams({ tz, range }), controller.signal);
       if (disposed || gen !== generation || ctx.signal.aborted || controller.signal.aborted) return;
-      data = reply.data; if (range === undefined) { range = data.range; ctx.navigate({ page: "session", id, unit, tz, range }, { replace: true }); } if (pinned !== null && !data.runs.some(run => run.id === pinned)) pinned = null; render();
+      data = reply.data; modelNames = reply.modelNames ?? {}; if (range === undefined) { range = data.range; ctx.navigate({ page: "session", id, unit, tz, range }, { replace: true }); } if (pinned !== null && !data.runs.some(run => run.id === pinned)) pinned = null; render();
     } catch (error) {
       if (disposed || gen !== generation || ctx.signal.aborted || controller.signal.aborted) return;
       if (error instanceof DashboardClientError && error.code === "not-found") notFound(); else state("error", errorCopy(error), canRetry(error) ? () => { void refresh(); } : undefined);

@@ -15,6 +15,8 @@ Overview opens with the last 7 days and Credits selected. You can pick 24 h, 7 d
 
 The Credits | Tokens switch changes the charts and tables. The pace bar always uses credits. Every chart has a Chart | Table control that shows the same values as a table.
 
+The dashboard shows model names from pi's model registry. Hover over a name to see its model ID. If a name is unavailable or an unqualified ID matches different names, the dashboard shows the ID instead.
+
 To select or deselect a bucket, Cmd-click it on macOS, or Ctrl-click it on other systems. Selected buckets do not have to be next to each other. Models, sessions and the flow follow the selection. The range total and the monthly pace do not change. Use the arrow keys to move between buckets, and Cmd/Ctrl+Enter or Space to select or deselect one. Escape clears the selection, and so does a click outside the bars and controls.
 
 The URL keeps the Overview range, the unit and the selected buckets, so Reload, Back and Forward restore the view. If a rolling range moves past a selected bucket, the bucket drops out of the selection.

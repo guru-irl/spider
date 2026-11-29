@@ -20,6 +20,16 @@ const rows = (root: PlainElement, cls: string) => elements(find(root, cls), "tbo
 const values = (row: PlainElement) => row.children.map(cellText);
 
 describe("Calibration & data", () => {
+  it("shows model names with ID tooltips in rates and unpriced rows", async () => {
+    const id = "gpt-6.1-sol", name = "GPT 6.1 Sol", data = calibrationFixture();
+    data.rates[0]!.model = id;
+    data.unpricedModels = [{ model: id, calls: 1, reason: "unknown model" }];
+    const get: DashboardClient["get"] = async <T>() => ({ ...envelope(data), modelNames: { [id]: name } }) as unknown as ApiEnvelope<T>;
+    const s = setup(data, get); await s.page.refresh();
+    expect(descendants(find(s.root, "rates-table")).some(n => n.textContent === name && n.getAttribute("title") === id)).toBe(true);
+    expect(descendants(find(s.root, "unpriced-table")).some(n => n.textContent === name && n.getAttribute("title") === id)).toBe(true);
+    s.page.dispose();
+  });
   it("requests only Calibration, with no inherited Overview filters", async () => {
     const s = setup(); await s.page.refresh();
     expect(s.requests.length).toBeGreaterThan(0);

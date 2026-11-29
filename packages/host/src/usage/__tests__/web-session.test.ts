@@ -17,6 +17,22 @@ function setup(data: SessionData = sessionFixture(), id = data.id, unit: "credit
 }
 const runNodes = (root: Parameters<typeof descendants>[0]) => descendants(root).filter(n => n.getAttribute("data-run-id") !== null && n.tagName === "g");
 function key(node: ReturnType<typeof runNodes>[number], name: string) { const event = new Event("keydown"); Object.assign(event, { key: name }); node.dispatchEvent(event); }
+it("shows model names with ID tooltips in session details and the route card", async () => {
+  const id = "gpt-6.1-sol", name = "GPT 6.1 Sol";
+  const original = sessionFixture();
+  const data = JSON.parse(JSON.stringify(original).replaceAll(original.runs[0]!.model!, id)) as SessionData;
+  const s = setup(data);
+  s.get.mockImplementation(async () => ({ ...envelope(data), modelNames: { [id]: name } }));
+  const page = mountSession(s.ctx); await page.refresh();
+  const labels = descendants(s.doc.body).filter(n => n.textContent === name && n.getAttribute("title") === id);
+  expect(labels.length).toBeGreaterThanOrEqual(3);
+  const branch = runNodes(s.doc.body).find(n => n.getAttribute("data-run-id") === "run-build")!;
+  branch.dispatchEvent(new Event("focus"));
+  const card = descendants(s.doc.body).find(n => n.className === "route-card")!;
+  expect(descendants(card).some(n => n.textContent === name && n.getAttribute("title") === id)).toBe(true);
+  page.dispose();
+});
+
 it("Session state examples include every mark, own-only, no-calls and fresh isolated responses", () => {
   const cases = sessionStateCases(fixtureStateCases()); expect(cases.some(c => c.name === "Session run marks")).toBe(true);
   const get = (name: string) => (cases.find(c => c.name === name)!.responses[`/api/session/${sessionFixture().id}`]!.body as { data: SessionData }).data;

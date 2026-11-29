@@ -5,6 +5,7 @@ import { chartPair, creditStep } from "./charts.js";
 import { renderTable, tableRegion } from "./tables.js";
 import { formatUtcTime } from "./format.js";
 import { canRetry, errorCopy, shouldStopPolling } from "./client.js";
+import { modelLabel, type ModelNames } from "./model-style.js";
 import "./calibration.css";
 
 const numbers = new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 });
@@ -135,15 +136,15 @@ function correction(document: Document, data: CalibrationData, empty: boolean, r
   }
   paint(); const tableNote = element(document, "div", undefined, "table-note"); if (intervals.length > 10) tableNote.append(more); tableNote.append(note); node.append(holder, tableNote); return node;
 }
-function rates(document: Document, data: CalibrationData, empty: boolean): HTMLElement {
+function rates(document: Document, data: CalibrationData, empty: boolean, modelNames: ModelNames): HTMLElement {
   const node = section(document, "Rates", "rates-section");
   if (empty) { bodyEmpty(document, node, "No usage data yet."); return node; }
   node.firstElementChild!.append(chip(document, "Unit", "Credits per 1M tokens"));
-  if (data.rates.length) node.append(tableRegion(document, evidenceTable(document, "rates-table", "Published rates in credits per 1M tokens", ["Model", "Tier", "Above prompt tokens", "Input", "Cache read", "Cache write", "Output", "Source date"], data.rates.map(r => [r.model, r.tier, amount(r.abovePromptTokens), amount(r.input), amount(r.cacheRead), amount(r.cacheWrite), amount(r.output), r.sourceDate]))));
+  if (data.rates.length) node.append(tableRegion(document, evidenceTable(document, "rates-table", "Published rates in credits per 1M tokens", ["Model", "Tier", "Above prompt tokens", "Input", "Cache read", "Cache write", "Output", "Source date"], data.rates.map(r => [modelLabel(document, r.model, modelNames), r.tier, amount(r.abovePromptTokens), amount(r.input), amount(r.cacheRead), amount(r.cacheWrite), amount(r.output), r.sourceDate]))));
   else bodyEmpty(document, node, "No published rates available.");
   const unpriced = element(document, "div", undefined, "unpriced-models"); unpriced.append(element(document, "h3", "Unpriced models"));
   if (!data.unpricedModels.length) unpriced.append(element(document, "p", "No unpriced models.", "muted"));
-  else unpriced.append(tableRegion(document, evidenceTable(document, "unpriced-table", "Unpriced models", ["Model", "Calls", "Reason"], data.unpricedModels.map(m => [m.model ?? "unavailable", `${amount(m.calls)} ${m.calls === 1 ? "call" : "calls"}`, m.reason]))));
+  else unpriced.append(tableRegion(document, evidenceTable(document, "unpriced-table", "Unpriced models", ["Model", "Calls", "Reason"], data.unpricedModels.map(m => [m.model === null ? "unavailable" : modelLabel(document, m.model, modelNames), `${amount(m.calls)} ${m.calls === 1 ? "call" : "calls"}`, m.reason]))));
   node.append(unpriced); return node;
 }
 function ingestion(document: Document, data: CalibrationData, empty: boolean): HTMLElement {
@@ -188,7 +189,7 @@ export function mountCalibration(ctx: DashboardPageContext): DashboardPage {
       const days = Math.max(0, response.period.end - response.period.start) / 86400000;
       facts.append(chip(document, "Source", data.source), chip(document, "Window", `${headline(days)} ${days === 1 ? "day" : "days"}`));
       heading.replaceChildren(element(document, "h1", "Calibration & data"), facts);
-      updateEvidence(root, heading, correction(document, data, empty, root, expansion, response.period), rates(document, data, empty), ingestion(document, data, empty)); painted = true;
+      updateEvidence(root, heading, correction(document, data, empty, root, expansion, response.period), rates(document, data, empty, response.modelNames ?? {}), ingestion(document, data, empty)); painted = true;
     } catch (failure) {
       if (disposed || ctx.signal.aborted || controller.signal.aborted || generation !== gen) return;
       const error = element(document, "div", undefined, "calibration-error"); sectionState(error, "error", errorCopy(failure), canRetry(failure) && !shouldStopPolling(failure) ? () => { void refresh(); } : undefined); root.replaceChildren(heading, error); painted = false;

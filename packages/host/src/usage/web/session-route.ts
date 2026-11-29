@@ -1,7 +1,7 @@
 import type { Period } from "../dashboard-contract.js";
 import type { SessionData, SessionRun, Unit } from "../dashboard-v4-contract.js";
 import { niceAxis } from "./charts.js";
-import { modelShape } from "./model-style.js";
+import { modelLabel, modelShape, type ModelNames } from "./model-style.js";
 import { element } from "./dom.js";
 import { formatValue, formatTokens, formatLocalTime } from "./format.js";
 
@@ -98,7 +98,7 @@ export function layoutSessionRoute(data: SessionData, unit: Unit, width: number)
 const controls = new WeakMap<HTMLElement, { pin(id: string | null): void; dispose(): void }>();
 export function pinSessionRun(route: HTMLElement, id: string | null): void { controls.get(route)?.pin(id); }
 export function disposeSessionRoute(route: HTMLElement): void { controls.get(route)?.dispose(); controls.delete(route); }
-export function renderSessionRoute(document: Document, data: SessionData, unit: Unit, selectRun: (id: string | null) => void, tz: string = Intl.DateTimeFormat().resolvedOptions().timeZone, leaveRoute?: () => void): HTMLElement {
+export function renderSessionRoute(document: Document, data: SessionData, unit: Unit, selectRun: (id: string | null) => void, tz: string = Intl.DateTimeFormat().resolvedOptions().timeZone, leaveRoute?: () => void, modelNames: ModelNames = {}): HTMLElement {
   const box = element(document, "div", undefined, "route-box"), svg = document.createElementNS(NS, "svg");
   svg.setAttribute("class", "session-route"); svg.setAttribute("role", "group"); svg.setAttribute("aria-label", "Session route. Arrows move between runs and events; Tab leaves the route; Enter pins a run; Escape clears.");
   const card = element(document, "div", undefined, "route-card"); card.setAttribute("role", "status"); card.setAttribute("aria-live", "polite"); card.hidden = true; const cardFrame = document.createElementNS(NS, "foreignObject"); cardFrame.setAttribute("width", "310"); cardFrame.setAttribute("height", "300"); cardFrame.append(card); box.append(svg);
@@ -116,7 +116,9 @@ export function renderSessionRoute(document: Document, data: SessionData, unit: 
     card.hidden = !run;
     if (run) {
       const dl = element(document, "dl"); field(dl, "Role", run.role); field(dl, "Thinking", run.thinking ?? "unavailable"); field(dl, "Credits", formatValue(run.value, "credits")); if (run.value.unpricedCalls) field(dl, "Unpriced calls", formatTokens(run.value.unpricedCalls)); field(dl, "Tokens", formatTokens(run.value.tokens.total)); field(dl, "Duration", formatDuration(run.durationMs)); field(dl, "Status", run.status ?? "unavailable");
-      card.replaceChildren(element(document, "h3", run.name), element(document, "p", run.model ?? "unavailable", "card-model mono"), dl);
+      const model = element(document, "p", undefined, "card-model mono");
+      model.append(run.model === null ? element(document, "span", "unavailable") : modelLabel(document, run.model, modelNames));
+      card.replaceChildren(element(document, "h3", run.name), model, dl);
       const branch = groups.find(g => g.run === run)?.branch;
       if (branch) {
         const width = 310, height = document.defaultView ? card.getBoundingClientRect().height || 270 : 270;

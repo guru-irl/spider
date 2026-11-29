@@ -3,6 +3,7 @@ import { chartPair } from "./charts.js";
 import { renderTable } from "./tables.js";
 import { element } from "./dom.js";
 import { formatValue } from "./format.js";
+import { modelDisplay, modelLabel, type ModelNames } from "./model-style.js";
 
 const names: Record<FlowRole, string> = { own: "Own calls", workers: "Workers", reviewers: "Reviewers", scouts: "Scouts", "other-runs": "Other runs", compaction: "Compaction", background: "Background" };
 const standardRoles: FlowRole[] = ["own", "workers", "reviewers", "scouts", "compaction", "background"];
@@ -19,7 +20,7 @@ function sumValues(rows: readonly FlowEdge[]): Value {
   };
 }
 
-export function renderFlow(document: Document, flow: FlowData, unit: Unit, id: string): HTMLElement {
+export function renderFlow(document: Document, flow: FlowData, unit: Unit, id: string, modelNames: ModelNames = {}): HTMLElement {
   const ns = "http://www.w3.org/2000/svg";
   const node = <K extends keyof SVGElementTagNameMap>(tag: K, attrs: Record<string, string | number>, text?: string): SVGElementTagNameMap[K] => {
     const n = document.createElementNS(ns, tag); for (const [key, value] of Object.entries(attrs)) n.setAttribute(key, String(value)); if (text !== undefined) n.textContent = text; return n;
@@ -50,7 +51,7 @@ export function renderFlow(document: Document, flow: FlowData, unit: Unit, id: s
     }
     chartEdges = retained;
   }
-  const models = modelIds.map(model => ({ id: model, name: groupedCount && model === groupedId ? `${groupedCount} other models` : model, style: flow.models.find(m => m.id === model)?.style ?? { color: "#c4b7a8", shape: "circle" } }));
+  const models = modelIds.map(model => ({ id: model, name: groupedCount && model === groupedId ? `${groupedCount} other models` : modelDisplay(model, modelNames), style: flow.models.find(m => m.id === model)?.style ?? { color: "#c4b7a8", shape: "circle" } }));
   const ordered = [...chartEdges].sort((a, b) => roles.indexOf(a.role) - roles.indexOf(b.role) || modelIds.indexOf(a.model) - modelIds.indexOf(b.model));
   const total = amount(sumValues(edges)) ?? 0, scale = total > 0 ? 300 / total : 0;
   // Both endpoints sum the exact same widths, including the floor for tiny nonzero flows.
@@ -82,11 +83,12 @@ export function renderFlow(document: Document, flow: FlowData, unit: Unit, id: s
   const paths: { edge: FlowEdge; path: SVGPathElement }[] = [];
   const detail = (label: string, value: Value, fraction: number) => `${label}, ${formatValue(value, unit)} ${unit}, ${share(fraction)} of total, ${value.calls} calls${value.unpricedCalls ? `, ${value.unpricedCalls} unpriced calls` : ""}`;
   const hide = () => { tooltip.hidden = true; frame.setAttribute("visibility", "hidden"); paths.forEach(({ path }) => path.setAttribute("opacity", "1")); };
-  function interact(target: SVGElement, matches: (edge: FlowEdge) => boolean, label: string, value: Value, fraction: number) {
+  function interact(target: SVGElement, matches: (edge: FlowEdge) => boolean, label: string, value: Value, fraction: number, modelId?: string) {
+    if (modelId && target.tagName.toLowerCase() !== "path") { target.setAttribute("title", modelId); target.append(node("title", {}, modelId)); }
     target.setAttribute("tabindex", "0"); target.setAttribute("role", "img"); target.setAttribute("aria-label", detail(label, value, fraction));
     const show = () => {
       paths.forEach(({ edge, path }) => path.setAttribute("opacity", matches(edge) ? "1" : "0.16"));
-      tooltip.replaceChildren(element(document, "strong", label), element(document, "p", `${formatValue(value, unit)} ${unit} · ${share(fraction)} of total`, "mono"), element(document, "p", `${value.calls} calls${value.unpricedCalls ? ` · ${value.unpricedCalls} unpriced calls` : ""}`, "mono"));
+      tooltip.replaceChildren(element(document, "strong", label), ...(modelId ? [element(document, "p", modelId, "mono")] : []), element(document, "p", `${formatValue(value, unit)} ${unit} · ${share(fraction)} of total`, "mono"), element(document, "p", `${value.calls} calls${value.unpricedCalls ? ` · ${value.unpricedCalls} unpriced calls` : ""}`, "mono"));
       tooltip.hidden = false; frame.setAttribute("visibility", "visible");
     };
     target.addEventListener("pointerenter", show); target.addEventListener("focus", show);
@@ -102,7 +104,7 @@ export function renderFlow(document: Document, flow: FlowData, unit: Unit, id: s
     g.append(node("rect", { x: isRole ? x1 - 8 : x2, y: station.y, width: 8, height: station.height, rx: Math.min(4, station.height / 2), fill: isRole ? `var(--usage-role-${roleTokens[key as FlowRole]})` : color(key), [isRole ? "data-role-node" : "data-model-node"]: key }));
     g.append(node("text", { x, y: centre - 5, "text-anchor": anchor, class: isRole ? "flow-role-label" : "flow-model-label numeric" }, name));
     g.append(node("text", { x, y: centre + 15, "text-anchor": anchor, class: "flow-value numeric" }, valueLine(station)));
-    interact(g, edge => isRole ? edge.role === key : edge.model === key, name, station.value, station.share); return g;
+    interact(g, edge => isRole ? edge.role === key : edge.model === key, name, station.value, station.share, !isRole && !(groupedCount && key === groupedId) ? key : undefined); return g;
   }
   // Tab order follows the chart: left nodes, bands in role/model order, right nodes.
   for (const role of roles) svg.append(label(left.get(role)!, names[role], role, true));
@@ -111,12 +113,12 @@ export function renderFlow(document: Document, flow: FlowData, unit: Unit, id: s
     const source = left.get(edge.role)!, target = right.get(edge.model)!;
     const a = source.cursor, b = target.cursor, mid = (x1 + x2) / 2; source.cursor += w; target.cursor += w;
     const path = node("path", { class: "flow-band", d: `M ${x1} ${a} C ${mid} ${a} ${mid} ${b} ${x2} ${b} L ${x2} ${b + w} C ${mid} ${b + w} ${mid} ${a + w} ${x1} ${a + w} Z`, fill: color(edge.model), opacity: 1, "data-flow-role": edge.role, "data-flow-model": edge.model });
-    paths.push({ edge, path }); interact(path, e => e === edge, `${names[edge.role]} to ${models.find(m => m.id === edge.model)!.name}`, edge.value, edge.share); svg.append(path);
+    paths.push({ edge, path }); interact(path, e => e === edge, `${names[edge.role]} to ${models.find(m => m.id === edge.model)!.name}`, edge.value, edge.share, groupedCount && edge.model === groupedId ? undefined : edge.model); svg.append(path);
   }
   for (const model of models) svg.append(label(right.get(model.id)!, model.name, model.id, false));
   svg.append(frame);
   // Preserve the table's wire order and values, independently of band stacking and node sums.
-  const table = renderTable(document, { caption: "Where it went", columns: ["Role", "Model", unit === "credits" ? "Credits" : "Tokens", "Share"], rows: edges.map(edge => [names[edge.role], edge.model, formatValue(edge.value, unit), share(edge.share)]) });
+  const table = renderTable(document, { caption: "Where it went", columns: ["Role", "Model", unit === "credits" ? "Credits" : "Tokens", "Share"], rows: edges.map(edge => [names[edge.role], modelLabel(document, edge.model, modelNames), formatValue(edge.value, unit), share(edge.share)]) });
   const pair = chartPair(document, { id, title: "Where it went", svg, table }); pair.className += " flow-panel";
   return pair;
 }

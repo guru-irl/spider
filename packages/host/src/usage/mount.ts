@@ -16,6 +16,7 @@ import { FooterAccumulator } from "./footer-state.js";
 import { createUsageFooter, inHerdrPane, type FooterInput } from "./footer.js";
 import { UsageRuntime } from "./runtime.js";
 import type { UsageRoots } from "./discovery.js";
+import { modelNamesFile, writeModelNames } from "./model-names.js";
 
 /** Pi and the detached dashboard must consume the same ledger and discovery roots. */
 export function resolveUsageRoots(): UsageRoots {
@@ -137,8 +138,12 @@ export function mountUsage(pi: ExtensionAPI, ctx: ExtensionContext, runtime: Usa
     component?.refresh();
   }
   const tickRefresh = guarded(() => refresh(), "footer tick", message => current.ui?.notify?.(message, "warning"));
+  function saveModelNames(): void {
+    if (eligible()) writeModelNames(modelNamesFile(resolveUsageRoots().ledgerFile), current.modelRegistry);
+  }
   function configure(next: UsageConfig): void {
     if (disposed || child) return;
+    saveModelNames();
     const changed = settings.footer !== next.footer;
     settings = next;
     runtime.configure(next.counterPoll, next.calibration);
@@ -165,12 +170,12 @@ export function mountUsage(pi: ExtensionAPI, ctx: ExtensionContext, runtime: Usa
       workingSince = undefined;
       component?.setWorking();
     }), pi.on("message_end", update), pi.on("turn_end", update), pi.on("agent_settled", update),
-      pi.on("session_compact", update), pi.on("session_info_changed", update), pi.on("model_select", update), pi.on("thinking_level_select", update),
+      pi.on("session_compact", update), pi.on("session_info_changed", update), pi.on("model_select", (event, next) => { current = next; saveModelNames(); update(event, next); }), pi.on("thinking_level_select", update),
       pi.on("session_tree", (_event, next) => { current = next; refresh(true); }),
       pi.on("session_start", (_event, next) => {
         // Same-instance hosts can replace contexts without a shutdown. Release the old UI first.
         workingSince = undefined; appearance = undefined;
-        releaseFooter(); footerOwnership = "unclaimed"; current = next; refresh(true);
+        releaseFooter(); footerOwnership = "unclaimed"; current = next; saveModelNames(); refresh(true);
       }), pi.on("session_shutdown", dispose));
     configure(config);
   }

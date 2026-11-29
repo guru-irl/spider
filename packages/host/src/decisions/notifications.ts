@@ -22,13 +22,13 @@ export function publishDecisionNotification(change: DecisionChange, store: Decis
   if (change.kind !== "posted" && change.kind !== "status") return false;
   const { cwd, toolCallId, sessionName, sessionId } = caller;
   const name = sessionName || sessionId;
-  const input = change.kind === "posted" ? {
-    source: "decision" as const, urgency: "attention" as const, message: "",
-    title: decisionNoticeTitle(name, store.list().filter(row => row.state === "open").length),
-  } : {
+  const input = change.kind === "status" ? {
     source: "status" as const, urgency: "low" as const,
     title: `${noticeLine(name, 140) || "Spider"} posted a status update`,
     message: noticeLine(change.status.report.headline, 500),
+  } : {
+    source: "decision" as const, urgency: "attention" as const, message: "",
+    title: decisionNoticeTitle(name, store.list().filter(row => row.state === "open").length),
   };
   const history = openSessionHistoryDb(cwd, sessionId);
   const dbPath = history.dbPath;

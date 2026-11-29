@@ -41,7 +41,7 @@ import { dispatch, registerAction as registerGlobalAction, clearActions, type Ac
 import { registerSlashCommands } from "./slash";
 import { removeLegacyTools } from "./legacy-removal";
 import { registerHooks } from "./hooks";
-import { registerCompaction } from "./compaction/index.js";
+import { registerCompaction, type CompactionStatusState } from "./compaction/index.js";
 import { registerCopyButtons, type CopyButtonsHost } from "./copy-buttons/index.js";
 import { registerInputBand, type InputBandHost } from "./input-band/index.js";
 import { registerCompactionReader } from "./input-band/compaction-reader.js";
@@ -936,11 +936,12 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   const ordinaryWorkAllowed = () => isOrdinaryWorkAllowed(admission.inspect());
   const activity = trackReloadActivity(hostPi as unknown as ExtensionAPI);
   const pi = protectAdmissionApi(activity.pi, admission) as unknown as PiToolAPI;
+  const compactionStatus: CompactionStatusState = {};
   registerCompactionReader(pi as unknown as ExtensionAPI);
   if (ports.inputBand) registerInputBand(pi as unknown as ExtensionAPI, ports.inputBand, cwd => {
     const values = configValues(cwd);
     return { "ui.inputBand": values.config["ui.inputBand"], "ui.icons": values.config["ui.icons"] };
-  });
+  }, compactionStatus);
   if (ports.copyButtons) registerCopyButtons(pi as unknown as ExtensionAPI, ports.copyButtons.host,
     cwd => {
       const values = configValues(cwd);
@@ -1568,7 +1569,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
 
   // Pi keeps the last truthy before-compact result. The organism returns undefined;
   // register the managed summary after it, for both parent and child activations.
-  registerCompaction(pi as unknown as ExtensionAPI, { readConfig: cwd => configValues(cwd).config });
+  registerCompaction(pi as unknown as ExtensionAPI, { readConfig: cwd => configValues(cwd).config, status: compactionStatus });
   // Registered LAST: shutdown awaits the worker before closing its resources.
   pi.on("session_shutdown", async (event: any) => {
     try {

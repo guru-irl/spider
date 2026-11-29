@@ -46,9 +46,12 @@ describe('relocation fixture setup', () => {
   it('does not provision if hub enable fails or invoke a relative CLI from a receipt', async () => {
     const beforeProvision = vi.fn(async () => null), afterProvision = vi.fn(async () => boxId);
     const setup = { code: 0, reason: 'setup-complete', value: { machineId: hubId } };
-    const run = vi.fn<(_host: FixtureCommand, _argv: readonly string[]) => Promise<{ code: number; reason: string; value: unknown }>>();
-    run.mockResolvedValueOnce(setup).mockResolvedValueOnce({ code: 1, reason: 'enable-unavailable', value: null });
-    await expect(runRoamSetupCommands(input, { run, beforeProvision, afterProvision })).rejects.toThrow('enable-unavailable');
+    const run = vi.fn<(_host: FixtureCommand, _argv: readonly string[]) => Promise<{ code: number; reason: string; value: unknown; message?: string }>>();
+    const explanation = 'Cannot verify the control process identity. ';
+    run.mockResolvedValueOnce(setup).mockResolvedValueOnce({ code: 1, reason: 'enable-unavailable', value: null, message: explanation.repeat(100) });
+    await expect(runRoamSetupCommands(input, { run, beforeProvision, afterProvision })).rejects.toThrow(
+      new Error(`roam enable failed: enable-unavailable: ${explanation.repeat(100).slice(0, 2000)}`),
+    );
     expect(beforeProvision).not.toHaveBeenCalled();
     expect(run).toHaveBeenCalledTimes(2);
     run.mockClear().mockResolvedValueOnce(setup).mockResolvedValueOnce({ code: 0, reason: 'roaming-enabled', value: null })

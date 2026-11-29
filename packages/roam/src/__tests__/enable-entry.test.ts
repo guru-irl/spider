@@ -25,11 +25,15 @@ it.each([
   { role: "hub" as const, reason: "enable-unavailable" },
 ])("enable returns a structured $reason with an unavailable installed entry", async ({ role, reason }) => {
   const root = fixture(role), config = join(root, "roam/config.json"), before = readFileSync(config, "utf8");
-  const out: string[] = [], err: string[] = [];
-  await expect(main(["roam", "enable", "--json"], { out: text => out.push(text), err: text => err.push(text) },
+  const out: string[] = [], err: string[] = [], diagnostics: string[] = [];
+  const io = { out: (text: string) => out.push(text), err: (text: string) => err.push(text),
+    diagnostic: (message: string) => diagnostics.push(message) };
+  await expect(main(["roam", "enable", "--json"], io,
     { bundleUrl: new URL("file:///home/fixture/missing-package/dist/roam/cli-main.mjs") })).resolves.toBe(1);
   expect(JSON.parse(out.join(""))).toMatchObject({ code: 1, reason });
+  expect(JSON.parse(out.join(""))).not.toHaveProperty("message");
   expect(err.join("")).toBe("");
+  expect(diagnostics).toEqual([expect.stringContaining("installed-cli-entry-unavailable")]);
   expect(readFileSync(config, "utf8")).toBe(before);
 });
 

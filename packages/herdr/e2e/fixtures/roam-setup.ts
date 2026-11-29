@@ -20,7 +20,7 @@ export interface RoamSetupInputs {
   source: string; destination: string;
   box: { node: string; core: string; coreUnit: string; root: string; prefix: string; agent: string; env: Record<string, string> };
 }
-interface CommandResult { code: number; reason: string; value: unknown }
+interface CommandResult { code: number; reason: string; value: unknown; message?: string }
 interface CommandPorts<HubObservation> {
   run(host: FixtureCommand, argv: readonly string[]): Promise<CommandResult>;
   beforeProvision(hubId: string): Promise<HubObservation>;
@@ -33,7 +33,10 @@ const field = (value: unknown, key: string): unknown => value && typeof value ==
 export async function runRoamSetupCommands<T>(input: RoamSetupInputs, ports: CommandPorts<T>): Promise<{ hubId: string; boxId: string; box: FixtureCommand }> {
   const run = async (target: FixtureCommand, argv: readonly string[], reasons: readonly string[]): Promise<unknown> => {
     const result = await ports.run(target, ['roam', ...argv, '--json']);
-    if (result.code !== 0 || !reasons.includes(result.reason)) throw new Error(`roam ${argv[0]} failed: ${result.reason}`);
+    if (result.code !== 0 || !reasons.includes(result.reason)) {
+      const message = result.message?.slice(0, 2000);
+      throw new Error(`roam ${argv[0]} failed: ${result.reason}${message ? `: ${message}` : ''}`);
+    }
     return result.value;
   };
   const { hub, box, hubCore, alias, release, operationId, repoKey, source, destination } = input;
@@ -62,12 +65,13 @@ const CORE_UNIT = 'herdr-core.service';
 const V0_UNIT = 'spider-roam-supervisor-v0.service';
 const readJson = async (file: string): Promise<unknown> => JSON.parse(await readFile(file, 'utf8'));
 
-function commandResult(suite: Suite, name: string, code: number, stdout: string, stderr: string): Promise<CommandResult> {
-  return suite.evidence(`roam-setup-${name}.json`, { code, stdout, stderr }).then(() => {
+function commandResult(suite: Suite, name: string, code: number, stdout: string, stderr: string, diagnostic?: string): Promise<CommandResult> {
+  return suite.evidence(`roam-setup-${name}.json`, { code, stdout, stderr, diagnostic }).then(() => {
     const value: unknown = JSON.parse(stdout);
     const reported = field(value, 'code'), reason = field(value, 'reason');
     if (reported !== code || typeof reason !== 'string') throw new Error(`invalid ${name} command result`);
-    return { code, reason, value: field(value, 'value') };
+    const message = field(value, 'message');
+    return { code, reason, value: field(value, 'value'), message: diagnostic || (typeof message === 'string' ? message : stderr.trim()) };
   });
 }
 function managedPlist(text: string): { command: string; args: string[]; env: Record<string, string>; cwd: string } {
@@ -175,13 +179,14 @@ else process.exitCode = 1;
     const mainPath = join(dirname(host.cli), 'cli-main.mjs');
     const { main } = await import(/* @vite-ignore */ pathToFileURL(mainPath).href) as typeof import('../../../roam/src/cli.js');
     const restore = enterHostingEnvironment(host.env);
-    let out = '', err = '', code: number;
+    let out = '', err = '', diagnostic: string | undefined, code: number;
     try {
-      code = await main(argv, { out: line => { out += line; }, err: line => { err += line; } }, {
+      code = await main(argv, { out: line => { out += line; }, err: line => { err += line; },
+        diagnostic: message => { diagnostic = message.slice(0, 2000); } }, {
         bundleUrl: pathToFileURL(mainPath), v0: { lifecycle },
       });
     } finally { restore(); }
-    return commandResult(suite, name, code, out, err);
+    return commandResult(suite, name, code, out, err, diagnostic);
   };
   const hubGeneration = async () => {
     if (!hubService) throw new Error('enable did not launch the hub');

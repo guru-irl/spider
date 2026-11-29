@@ -101,12 +101,18 @@ it("invalid arguments exit two", async () => {
   }
 }, 5000);
 
-it("future commands refuse without attempting work", async () => {
-  for (const args of [["roam", "sync"], ["move", "session-1", "box-1.invalid"]]) {
-    const output = capture();
-    expect(await main(args, output.io)).toBe(1);
-    expect(output.err.join("")).toMatch(args[0] === "move" ? /was replaced by spider roam relocate/i : /unavailable/i);
-  }
+it("sync refuses when roaming is unavailable", async () => {
+  const output = capture();
+  expect(await main(["roam", "sync"], output.io)).toBe(1);
+  expect(output.err.join("")).toMatch(/unavailable/i);
+}, 5000);
+
+it.each([["move"], ["roam", "move"]])("the %j alias still points callers to relocate", async (...alias) => {
+  const args = [...alias, "session-1", "box-1.invalid"], output = capture();
+  expect(await main(args, output.io)).toBe(1);
+  expect(output.err.join("")).toMatch(/was replaced by spider roam relocate/i);
+  expect(await main([...args, "--json"], output.io)).toBe(1);
+  expect(JSON.parse(output.out.join(""))).toMatchObject({ code: 1, reason: "move-replaced", message: expect.stringContaining("spider roam relocate") });
 }, 5000);
 
 it("uses fixed transfer defaults and permits explicit raises", () => {

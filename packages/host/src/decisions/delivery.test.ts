@@ -58,7 +58,7 @@ describe("decision delivery", () => {
     beforeDelivery?(pi: ExtensionAPI): void; afterDelivery?(pi: ExtensionAPI): void;
   } = {}) {
     const faux = fauxProvider({ models: [{ id: "decisions-test" }], tokensPerSecond: 100000 });
-    faux.setResponses([capture, capture, capture]);
+    faux.setResponses([capture, capture, capture, capture]);
     const runtime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsStore: new InMemoryModelsStore(), modelsPath: null, allowModelNetwork: false, refreshOnCreate: false });
     runtime.registerNativeProvider(faux.provider);
     const settings = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false }, cacheWarming: "off" });
@@ -164,6 +164,7 @@ describe("decision delivery", () => {
     ["carries a later answer into another prompt if Escape discards its steer too", "escapeAgain"],
   ])("%s", async (_title, schedule) => {
     const manager = persisted();
+    const laterAnswers = schedule === "holdWake" ? ["D3", "D2"] as const : ["D2"] as const;
     const entered = deferred();
     const release = deferred();
     const requests: Parameters<FauxResponseFactory>[0][] = [];
@@ -175,7 +176,7 @@ describe("decision delivery", () => {
       return fauxAssistantMessage("OK");
     });
     active().store.post(fields);
-    active().store.post(fields);
+    for (const _id of laterAnswers) active().store.post(fields);
     const running = session.prompt("First step");
     let aborting: Promise<void> | undefined;
     try {
@@ -188,7 +189,7 @@ describe("decision delivery", () => {
       aborting = session.abort();
     } finally { release.resolve(); await running; await aborting; }
 
-    active().submit(draft("D2"));
+    for (const id of laterAnswers) active().submit(draft(id));
     await nextTick();
     expect(requests).toHaveLength(1);
     expect(receipts(fromDisk(manager))).toEqual([]);
@@ -198,12 +199,13 @@ describe("decision delivery", () => {
       abortingResumed = session.abort();
     };
     // Let Pi settle the resumed run before Spider's deferred wake can run.
-    if (schedule !== "normal") vi.useFakeTimers({ toFake: ["setImmediate", "clearImmediate"] });
+    const holdWake = schedule !== "normal";
+    if (holdWake) vi.useFakeTimers({ toFake: ["setImmediate", "clearImmediate"] });
     try {
       await session.prompt("Continue the cache plan");
       if (abortingResumed) await abortingResumed;
-      if (schedule !== "normal") vi.runOnlyPendingTimers();
-    } finally { if (schedule !== "normal") vi.useRealTimers(); }
+      if (holdWake) vi.runOnlyPendingTimers();
+    } finally { if (holdWake) vi.useRealTimers(); }
     await nextTick();
     await session.waitForIdle();
     if (schedule === "escapeAgain") {
@@ -212,9 +214,9 @@ describe("decision delivery", () => {
       await session.prompt("Finish the cache plan");
     }
     expect(requests[1]?.messages).toContainEqual(expect.objectContaining({ role: "user", content: [{ type: "text", text: modelAnswer }] }));
-    expect(receipts(fromDisk(manager)).map(receipt => receipt.id)).toEqual(["D1", "D2"]);
-    expect(active().store.pendingAnswers()).toEqual([]);
     expect(customStarts).toEqual([]);
+    expect(receipts(fromDisk(manager)).map(receipt => receipt.id)).toEqual(["D1", ...laterAnswers]);
+    expect(active().store.pendingAnswers()).toEqual([]);
     expect(errors).toEqual([]);
   });
 

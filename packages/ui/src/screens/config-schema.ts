@@ -15,9 +15,6 @@ export const CONFIG_SCHEMA: ConfigGroup[] = [
 		{ key: "herdr.enabled", label: "Enable Herdr", type: "enum", default: "auto", enum: ["auto", "true", "false"], description: "Auto activates inside Herdr only when the installed assets are present. Changes apply on the next session.", restart: true },
 		{ key: "herdr.config", label: "Herdr user config", type: "string", default: "", description: "Absolute path to the user-owned Herdr configuration file. Changes apply on the next session.", restart: true },
 	]},
-	{ id: "decisions", label: "Decisions and status", fields: [
-		{ key: "decisions.statusNudgeMinutes", label: "Status reminder (active minutes)", type: "number", default: 20, exclusiveMin: 0, description: "Remind the agent to update its status after this much active work. Idle time does not count." },
-	]},
 	{ id: "compaction", label: "Compaction", fields: [
 		{ key: "compaction.summaryModel", label: "Summary model", type: "model-ref", default: null, description: "Optional provider/model for parent summaries. Null leaves pi in charge. Changes apply on the next compaction." },
 		{ key: "compaction.summaryThinking", label: "Summary thinking", type: "enum", default: "high", enum: [], description: "Reasoning level for managed parent summaries. Children retain their own thinking." },
@@ -91,7 +88,8 @@ export const CONFIG_SCHEMA: ConfigGroup[] = [
 		{ key: "usage.alerts.sessionCredits", label: "Session alert credits", type: "number", default: 0, min: 0, scope: "global", description: "Global-only threshold. Reserved, alerts are not implemented." },
 		{ key: "usage.alerts.runCredits", label: "Run alert credits", type: "number", default: 0, min: 0, scope: "global", description: "Global-only threshold. Reserved, alerts are not implemented." },
 	]},
-	{ id: "decisions", label: "Decisions", fields: [
+	{ id: "decisions", label: "Decisions and status", fields: [
+		{ key: "decisions.statusNudgeMinutes", label: "Status reminder (active minutes)", type: "number", default: 20, exclusiveMin: 0, description: "Remind the agent to update its status after this much active work. Idle time does not count." },
 		{ key: "decisions.openKey", label: "Decisions shortcut", type: "string", default: "alt+shift+d", description: "Use alt+letter, alt+shift+letter, or off. Applies on reload; /decisions and the dock link still work.", restart: true },
 	]},
 	{ id: "ui", label: "UI", fields: [

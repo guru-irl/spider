@@ -26,6 +26,13 @@ describe('look patches across Herdr releases', () => {
     expect(after.replace(`/* spider-look:brand-spider */${spiderBrand}`, stockBrand)).toBe(before);
   });
 
+  it.each(['0.1.12', '0.1.13', '0.1.16', '0.1.18'])('keeps the web mark as the rail expand button on %s', async version => {
+    const stock = await readFile(new URL(`./fixtures/herdr-${version}/mods/spaces/main.js`, import.meta.url), 'utf8');
+    const records = selectLookPatches(shippedPatches as LookPatchSet, version).mods.spaces;
+    const rail = applyModPatches({ 'main.js': stock }, records)['main.js'];
+    expect(rail).toContain('.tooltip("Expand sidebar")\n        .on_click(() => { setShared("sidebar.collapsed", false); run("layout.resize", { id: "sidebar", px: shared("sidebar.width") ?? 268 }); }).child(svg("mods/spider-chrome/spider-mark.svg").size(20).text_color(t.foreground));');
+  });
+
   it('patches every real 0.1.12 built-in and repeats without changing bytes', async () => {
     const patched = await applyLookPatches(await clones('0.1.12'), shippedPatches as LookPatchSet);
     expect(patched.agents.clonedFrom).toEqual({ name: 'agents', version: '0.1.12' });

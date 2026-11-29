@@ -165,7 +165,7 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar look on the curr
     expect(nodes.filter(node => node.id?.startsWith('space-') && node.click)).toHaveLength(33);
   });
 
-  it('keeps the Herdr logo in the same place folded and expanded', async () => {
+  it('keeps the web mark in the same place folded and expanded', async () => {
     const { spaceView } = await railFixture();
     const rail = data.get(spaceView.render())!;
     const clones = await applyLookPatches(await currentClones(), shippedPatches as LookPatchSet);
@@ -174,7 +174,12 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar look on the curr
       updates: () => ({ app: { ready: false } }), run: () => {}, shared: () => null, setShared: () => {},
     });
     const brand = new Chrome().render();
-    expect(all(brand).some(node => node.image === 'frame/welcome/herdr.png' && call(node, 'size')?.[0] === 20)).toBe(true);
+    const mark = all(brand).find(node => node.svg === 'mods/spider-chrome/spider-mark.svg')!;
+    const wordmark = all(brand).find(node => node.svg === 'mods/spider-chrome/spider-wordmark.svg')!;
+    expect(call(mark, 'size')).toEqual([20]);
+    expect(call(wordmark, 'w')).toEqual([46]);
+    expect(call(wordmark, 'h')).toEqual([20]);
+    expect([mark, wordmark].map(node => call(node, 'text_color'))).toEqual([[palette.foreground], [palette.foreground]]);
     const brandHeight = 46, railWidth = 44, logo = 20, target = 32;
     // Expanded, the logo is the brand row's first item, vertically centred in the 46 px brand block.
     const expanded = { x: Number(call(data.get(brand)!, 'pl')?.[0]) + logo / 2, y: brandHeight / 2 };
@@ -233,14 +238,14 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar look on the curr
     expect(nodes.some(node => call(node, 'mode')?.[0] === 'always')).toBe(false);
   });
 
-  it('uses the Herdr logo for the folded expand control', async () => {
+  it('uses a tile-free web mark for the folded expand control', async () => {
     const { spaceView } = await railFixture();
     const expand = all(spaceView.render()).find(node => call(node, 'tooltip')?.[0] === 'Expand sidebar')!;
-    const logo = expand.children.flatMap(all).find(node => node.image === 'frame/welcome/herdr.png');
+    const logo = expand.children.flatMap(all).find(node => node.svg === 'mods/spider-chrome/spider-mark.svg')!;
     expect(call(expand, 'size')).toEqual([32]);
-    expect(logo).toBeDefined();
-    expect(call(logo!, 'size')).toEqual([20]);
-    expect(call(logo!, 'rounded')).toEqual([5]);
+    expect(call(logo, 'size')).toEqual([20]);
+    expect(call(logo, 'text_color')).toEqual([palette.foreground]);
+    expect(call(logo, 'rounded')).toBeUndefined();
   });
 
   it('shows every folded-machine space as an ordered selectable shape', async () => {

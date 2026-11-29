@@ -1,7 +1,16 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
+
+it('ships the exact README web geometry in the Herdr look', () => {
+  const mark = readFileSync(new URL('../../assets/look/brand/spider-mark.svg', import.meta.url), 'utf8');
+  const dark = readFileSync(new URL('../../../../docs/assets/spider-mark-dark.svg', import.meta.url), 'utf8');
+  const light = readFileSync(new URL('../../../../docs/assets/spider-mark-light.svg', import.meta.url), 'utf8');
+  expect(mark).toBe(dark);
+  expect(mark.replace(/stroke="#[a-f0-9]+"/, 'stroke="ink"')).toBe(light.replace(/stroke="#[a-f0-9]+"/, 'stroke="ink"'));
+});
 
 it('packs the native, pane-enabled, and 0.1.18 look assets', () => {
   const [pack] = JSON.parse(execFileSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], { encoding: 'utf8' }));

@@ -5,13 +5,14 @@ import { VERSION, type ExtensionAPI, type ExtensionContext } from "@earendil-wor
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
 import { FULLSCREEN_READER_OVERLAY, isIntroStyle, renderDocked, StartupHeader, TabbedReader,
   type IconStyle, type IntroTheme, type StartupFacts } from "@spider/ui";
-import { controlConfig } from "../control.js";
+import { configValues } from "../control.js";
 import { modelName } from "../model-name.js";
 import { openSessionHistoryDb } from "../session-run-db.js";
 import { formatVisitCredits, readVisitUsage } from "./visit-usage.js";
 import { beginChange, finishChange, newVisitChanges, summarizeChanges } from "./changes.js";
 import { countVisitCompactions, readIntroStats, readSpiderStats } from "./stats.js";
 import { createResourceCountReader, observeResources, resourcesDocument } from "./resources.js";
+import { installUpdateNotices } from "./update-notices.js";
 export { readIntroStats } from "./stats.js";
 
 interface QuitTerminal {
@@ -24,6 +25,7 @@ interface IntroOptions {
   piVersion?: string;
   iconStyle?(cwd: string): IconStyle | undefined;
   terminal?: QuitTerminal;
+  interactiveMode?: { readonly prototype: object };
 }
 const tty: QuitTerminal = {
   // In Pi 1.5.2 normal quit restores cooked input before session_shutdown.
@@ -52,6 +54,7 @@ interface Mount {
   branchRead?: AbortController;
   readingResources?: boolean;
   closeResources?: () => void;
+  restoreUpdateNotices?: () => void;
 }
 
 const oneLine = (text: string) => stripTerminalSequences(text).replace(/[\x00-\x1f\x7f-\x9f]/gu, " ");
@@ -77,6 +80,7 @@ export function registerIntro(pi: ExtensionAPI, options: IntroOptions): void {
     mount = undefined;
     if (previous?.statsRead) clearImmediate(previous.statsRead);
     previous?.branchRead?.abort();
+    previous?.restoreUpdateNotices?.();
     previous?.header?.dispose();
     previous?.closeResources?.();
     if (previous && !keepVisit) processState[visitsKey]?.delete(previous.visit.sessionId);
@@ -136,16 +140,21 @@ export function registerIntro(pi: ExtensionAPI, options: IntroOptions): void {
     };
     const current: Mount = { visit, context: ctx, facts };
     mount = current;
+    const { config } = configValues(ctx.cwd);
     ctx.ui.setHeader((tui, theme) => {
       current.theme = theme;
       const reducedMotion = process.env.PI_REDUCED_MOTION === "1" || process.env.NO_ANIMATION === "1"
         || ("reducedMotion" in tui.terminal && tui.terminal.reducedMotion === true);
-      const intro = controlConfig("get", ctx.cwd, "ui.intro");
+      const intro = config["ui.intro"];
       return current.header = new StartupHeader(theme, current.facts, {
         requestRender: () => tui.requestRender(), openResources: () => { void openResources(current.context); },
         intro: isIntroStyle(intro) ? intro : undefined, reducedMotion, readResources,
       });
     });
+    if (options.interactiveMode && current.header) {
+      current.restoreUpdateNotices = installUpdateNotices(options.interactiveMode,
+        () => mount === current && options.admitted() ? current.header : undefined, config["ui.updateNotice"] === "off");
+    }
     readDbLater(current);
     const branchRead = current.branchRead = new AbortController();
     execFile("git", ["branch", "--show-current"], { cwd: ctx.cwd, timeout: 500, signal: branchRead.signal, maxBuffer: 4096 }, (err, output) => {

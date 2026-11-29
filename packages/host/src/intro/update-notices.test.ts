@@ -6,14 +6,12 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getField } from "@spider/ui";
-import { accentFixtureTheme } from "../__tests__/fixtures/accent-theme.js";
 import { testScratchPath } from "../__tests__/testutil.js";
 import { controlConfig } from "../control.js";
 import { registerIntro } from "./index.js";
 
 type Pi = typeof pi;
 type PiTui = typeof pt;
-const theme = accentFixtureTheme();
 const url = "https://pi.dev/changelog";
 const release = { version: "1.7.0", note: "This text belongs in the changelog." };
 const packages = ["name-a", "name-b"];
@@ -65,7 +63,7 @@ async function fixture(build: "module" | "bundle", options: ShellOptions = {}) {
     const descriptor = Object.getOwnPropertyDescriptor(interactive, methods[kind])!;
     const original = descriptor.value;
     Object.defineProperty(Shell.prototype, methods[kind], { ...descriptor,
-      value: options.unknown === kind ? function (input: unknown) { original.call(this, input); } : original });
+      value: options.unknown === kind ? function (this: Shell, input: unknown) { original.call(this, input); } : original });
   }
   const mode = new Shell();
   mode.headerContainer.addChild(mode.builtInHeader);
@@ -76,7 +74,7 @@ async function fixture(build: "module" | "bundle", options: ShellOptions = {}) {
   const api = { on: (name: string, fn: Handler) => handlers.set(name, fn) } as unknown as pi.ExtensionAPI;
   const ctx = { cwd, mode: options.mode ?? "tui", hasUI: !options.mode,
     sessionManager: agent.SessionManager.inMemory(cwd), getSystemPrompt: () => "Demo system prompt",
-    ui: { theme, setHeader: options.noHeader ? undefined : setHeader },
+    ui: { setHeader: options.noHeader ? undefined : setHeader },
   } as unknown as pi.ExtensionContext;
   const opt = { admitted: options.admitted ?? (() => true), interactiveMode: Shell, iconStyle: () => options.style ?? "nerd" as const };
   registerIntro(api, opt);
@@ -106,7 +104,7 @@ describe.each(["module", "bundle"] as const)("pi %s", build => {
     const [versionRow, packageRow] = after.slice(-2);
     expect(plain(versionRow!)).toMatch(/^ +\uF0AA +update +pi 1\.7\.0\b/u);
     expect(plain(packageRow!)).toMatch(/^ +\uF0AA +update +2 (?:package updates|pkgs)/u);
-    expect(versionRow).toMatch(/\x1b\[48;[^m]+m[^\x1b]*\uF0AA +update/u);
+    expect(versionRow).toMatch(/\x1b\[48;[\d;]+m(?:\x1b\[1m)? +\uF0AA +update/u);
     expect(plain(versionRow!)).toContain("pi update");
     if (width >= 80) {
       expect(plain(versionRow!)).toContain("pi 1.7.0 available · pi update · changelog");
@@ -162,11 +160,11 @@ describe.each(["module", "bundle"] as const)("pi %s", build => {
     const transcript = f.transcript().map(plain).join("\n");
     expect(transcript).toContain("Package Updates Available");
     expect(transcript).not.toContain("Update Available");
-    expect(f.header().map(plain).join("\n")).not.toContain("pkg updates");
+    expect(f.header().map(plain).join("\n")).not.toContain("package update");
   });
 });
 
-it.each(["unadmitted", "revoked", "rpc", "no header", "replaced", "shutdown"])('leaves both notices stock when the intro is unavailable: %s', async why => {
+it.each(["unadmitted", "revoked", "rpc", "no header", "replaced", "shutdown"])("leaves both notices stock when the intro is unavailable: %s", async why => {
   let admitted = why !== "unadmitted";
   const f = await fixture("module", { admitted: () => admitted, mode: why === "rpc" ? "rpc" : undefined, noHeader: why === "no header" });
   f.start();
@@ -191,15 +189,17 @@ it("reflows the package summary, counts whole omitted names, and never wraps", a
   expect(wide).not.toContain("界");
 });
 
-it("keeps the changelog label without escape codes if the terminal disables hyperlinks", async () => {
+it("shows the plain changelog URL if the terminal disables hyperlinks", async () => {
   const f = await fixture("module");
   f.capabilities(false);
   pt.setCapabilities({ images: null, trueColor: true, hyperlinks: false });
   f.start();
   f.mode[methods.release](release);
-  const row = f.header().at(-1)!;
-  expect(plain(row)).toContain("changelog");
-  expect(pt.getOsc8LinkAtColumn(row, plain(row).indexOf("changelog"))).toBeUndefined();
+  for (const width of [80, 100]) {
+    const row = f.header(width).at(-1)!;
+    expect(plain(row)).toContain(url);
+    expect(pt.getOsc8LinkAtColumn(row, plain(row).indexOf(url))).toBeUndefined();
+  }
 });
 
 it("offers and accepts only intro and off, defaulting to intro", () => {

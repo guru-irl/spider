@@ -247,6 +247,8 @@ Common defaults include `organism.enabled:true`, `subagents.childMode:"rpc"`, an
 
 With reduced motion, the header shows the selected animation's final frame immediately.
 
+`ui.updateNotice` controls update notices in the startup header. `intro` (default) puts pi version and package updates below **Loaded resources** instead of in the transcript. `off` hides both notices without stopping the checks. The setting applies the next time Spider mounts the header. If the header is unavailable or Spider does not recognize pi's notification method, pi keeps its stock notice.
+
 Usage keys are global only. `usage.footer` and `usage.counter.poll` default to `true`. `usage.alerts.sessionCredits` and `usage.alerts.runCredits` default to `0`, but alerts are not implemented. `usage.calibration` defaults to `auto`, which uses counter evidence when enough is available. With `off`, it shows published estimates and keeps no factor history. `usage.monthlyBudget` is an optional positive credit budget, unset by default. Changes to the footer, polling, calibration, and budget take effect immediately.
 
 `models.defaults` maps roles to model references. Spider checks the explicit model, local override, global default, then the role default bundled with spider. For unknown roles, or when the catalog has no eligible model, it uses the parent's model.

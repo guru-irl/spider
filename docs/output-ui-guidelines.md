@@ -123,6 +123,10 @@ Align recall and pending content after the widest category and indent expanded c
 
 Search uses the memory category pill for memory results and neutral muted pills for other kinds. The first sentence or line of a memory is its title. Any remaining text is the snippet. Put each snippet under its title, and highlight whole query words in the title and snippet with bold accent color. Show source paths and the result count in dim text.
 
+### Startup update notices
+
+Put pi version and package updates directly below the loaded resources band, with one row per kind. Put the update icon inside a square `warning` pill, and use `accent` for the update command and changelog link. When package names do not fit, omit whole names and show `+N more`.
+
 ### Exit card
 
 On normal quit, the card shows the final spin web, the session name or
@@ -172,6 +176,7 @@ stay the same.
 | task | → U+2192 | 󰘍 U+F060D |
 | runTask | ↳ U+21B3 | ↳ U+21B3 |
 | result | ↑ U+2191 | 󰁜 U+F005C |
+| update | ↑ U+2191 |  U+F0AA |
 | message | → U+2192 | 󰇰 U+F01F0 |
 | reply | ← U+2190 | 󰼠 U+F0F20 |
 | broadcast | » U+00BB | 󰬣 U+F0B23 |

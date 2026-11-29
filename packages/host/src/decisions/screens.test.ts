@@ -6,11 +6,12 @@ import {
   CustomEditor, InteractiveMode, SessionManager, getSelectListTheme, initTheme,
   type ExtensionAPI, type ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
-import { Text, TuiAltScreen, VStack, getKeybindings, matchesKey, stripTerminalSequences, visibleWidth, type Component, type KeyId, type Terminal } from "@earendil-works/pi-tui";
+import { Container, Image, Text, TuiAltScreen, VStack, getCapabilities, getKeybindings, matchesKey, setCapabilities, stripTerminalSequences, visibleWidth, type Component, type KeyId } from "@earendil-works/pi-tui";
 import { openProject, paths, resolveProject } from "@spider/db-core";
 import { AgentFooter, AgentStore, type DockLink, type RunRow, type ThemeAdapter } from "@spider/ui";
 import { afterEach, expect, it, vi } from "vitest";
 import { accentFixtureTheme } from "../__tests__/fixtures/accent-theme";
+import { FakeTerminal } from "../__tests__/fixtures/agents-tui";
 import { createHostSessionFixture, hostUnitPorts } from "../__tests__/fixtures/pi-events";
 import { configValues, controlConfig } from "../control";
 import spiderExtension from "../extension";
@@ -43,7 +44,7 @@ function fixtureFolder(): string {
 
 type Tool = { name: string; description: string; execute(id: string, args: Record<string, unknown>, signal: undefined, update: undefined, ctx: unknown): Promise<{ details: unknown; isError: boolean }> };
 async function mount(
-  options: { mode?: "rpc" | "tui"; showFooter?: boolean; shortcut?: string; statusKey?: string } = {},
+  options: { mode?: "rpc" | "tui"; showFooter?: boolean; shortcut?: string; statusKey?: string; images?: "kitty" | null } = {},
   previous?: { cwd: string; session: SessionManager },
 ) {
   vi.stubEnv("PI_SUBAGENT_CHILD", "");
@@ -59,13 +60,12 @@ async function mount(
   const widget = new VStack([]);
   type Widget = Component & { dispose?(): void };
   let currentWidget: Widget | undefined;
-  let input: (data: string) => void = () => {};
-  let columns = 80;
-  const terminal: Terminal = {
-    get columns() { return columns; }, rows: 34, kittyProtocolActive: false,
-    start: handler => { input = handler; }, stop() {}, write() {}, hideCursor() {}, showCursor() {},
-    moveBy() {}, clearLine() {}, clearFromCursor() {}, clearScreen() {}, setTitle() {}, setProgress() {}, setProgramStatus() {}, drainInput: async () => {},
-  };
+  if (options.images !== undefined) {
+    const caps = getCapabilities();
+    setCapabilities({ ...caps, images: options.images });
+    cleanups.push(() => setCapabilities(caps));
+  }
+  const terminal = new FakeTerminal(80, 34);
   const tui = new TuiAltScreen(terminal, false);
   initTheme("dark", false);
   const theme = accentFixtureTheme();
@@ -80,8 +80,15 @@ async function mount(
   editor.setText("unfinished reply");
   editor.handleInput("\x1b[H");
   for (let column = 0; column < 4; column++) editor.handleInput("\x1b[C");
+  const transcript = new Container();
+  transcript.addChild(new Text("Transcript", 0, 0));
+  if (options.images !== undefined) {
+    const pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZsAAAAASUVORK5CYII=";
+    transcript.addChild(new Text("\n\n\nA pasted image:", 0, 0));
+    transcript.addChild(new Image(pixel, "image/png", { fallbackColor: identity }, { maxWidthCells: 34, maxHeightCells: 7, imageId: 42 }));
+  }
   tui.setLayoutRoot(new VStack([
-    { component: new Text("Transcript", 0, 0), basis: 0, grow: 1, shrink: 1, minSize: 1 },
+    { component: transcript, basis: 0, grow: 1, shrink: 1, minSize: 1 },
     { component: widget, basis: "auto", grow: 0, shrink: 1, minSize: 0 },
     { component: editor, basis: "auto", grow: 0, shrink: 1, minSize: 3 },
   ]));
@@ -126,14 +133,50 @@ async function mount(
   cleanups.push(stop);
   await emit("session_start", previous ? "reload" : "startup");
   return {
-    overlays, keys, commands, editor, fixture, tool, stop, notices, cwd, session, send: (data: string) => input(data),
+    overlays, keys, commands, editor, fixture, tool, stop, notices, cwd, session, terminal, send: (data: string) => terminal.send(data),
     run: (args: Record<string, unknown>) => tool.execute("decision-fixture", args, undefined, undefined, ctx),
-    rawScreen(width = 80) { columns = width; tui.renderNow(); return tui.getScreenLines(); },
+    rawScreen(width = 80) { if (terminal.columns !== width) terminal.resize(width, terminal.rows); tui.renderNow(); return tui.getScreenLines(); },
     screen() { tui.renderNow(); return tui.getScreenLines().map(stripTerminalSequences); },
-    mouse(x: number, y: number, release = false, code = 0) { input(`\x1b[<${code};${x + 1};${y + 1}${release ? "m" : "M"}`); },
+    mouse(x: number, y: number, release = false, code = 0) { terminal.send(`\x1b[<${code};${x + 1};${y + 1}${release ? "m" : "M"}`); },
     offTarget() { return currentWidget?.handleMouse?.({ type: "press", button: "left", x: 2, y: 0, screenX: 2, screenY: 0, width: 80, height: 1, shift: false, alt: false, ctrl: false }); },
   };
 }
+
+it.each([["status", "Status"], ["decisions", "Decisions"]] as const)(
+  "hides a transcript image while /%s covers it and restores it on close", async (command, title) => {
+    const app = await mount({ images: "kitty" });
+    const { terminal } = app;
+    app.rawScreen();
+    const originalPlacement = terminal.kittyPlacements.get(42);
+    expect(originalPlacement).toMatchObject({ col: 0, rows: 7 });
+    void app.commands.get(command)!();
+    await Promise.resolve();
+    const rows = app.rawScreen();
+    const openPlacements = [...terminal.kittyPlacements.values()];
+    if (command === "status" && process.env.SPIDER_SCREEN_IMAGE_FRAMES) {
+      writeFileSync(process.env.SPIDER_SCREEN_IMAGE_FRAMES, JSON.stringify({ rows, placements: openPlacements, width: terminal.columns }));
+    }
+    expect(openPlacements).toEqual([]);
+    expect(terminal.screen().join("\n")).toContain(title);
+    app.send("\x1b");
+    app.rawScreen();
+    expect(terminal.kittyPlacements.get(42)).toEqual(originalPlacement);
+    expect(terminal.screen().join("\n")).toContain("A pasted image:");
+  },
+);
+
+it("opens and closes covering views without sending image commands to a text-only terminal", async () => {
+  const app = await mount({ images: null });
+  expect(app.screen().join("\n")).toContain("image/png");
+  for (const command of ["status", "decisions"]) {
+    void app.commands.get(command)!();
+    await Promise.resolve();
+    app.rawScreen();
+    app.send("\x1b");
+    app.rawScreen();
+  }
+  expect(app.terminal.writes.join("")).not.toMatch(/\x1b(?:_G|\]1337;File=)/u);
+});
 
 const alt = process.platform === "darwin" ? "Option" : "Alt";
 

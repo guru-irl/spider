@@ -176,7 +176,7 @@ describe("assert-bundle marker gate", () => {
     if (valid) expect(build.parseBuildId(readFileSync(stamp, "utf8"))).toEqual(loaded);
     else expect(result.stderr).toContain("default export is not a function");
   });
-  it.each(["matching", "missing", "mismatched"] as const)("verifies a %s ready stamp inside the actual tarball", state => {
+  it.each(["matching", "missing", "mismatched", "missing-skill"] as const)("verifies the %s case inside the actual tarball", state => {
     const directory = join(scratch, `pack-ready-${state}`);
     const checkout = join(directory, "package");
     const dist = join(checkout, "dist");
@@ -185,7 +185,7 @@ describe("assert-bundle marker gate", () => {
     createFixtureHerdr(checkout);
     createFixtureRoam(checkout);
     writeFileSync(join(dist, "extension.js"), `// ${marker}\n${fixtureHerdrBoundary}export default function spiderExtension() {}\n`);
-    if (state !== "missing") writeFileSync(join(dist, "extension.js.ready"), `${state === "matching" ? marker : marker.replace("bbe9f61", "abcdef0")}\n`);
+    if (state !== "missing") writeFileSync(join(dist, "extension.js.ready"), `${state === "mismatched" ? marker.replace("bbe9f61", "abcdef0") : marker}\n`);
     for (const file of ["README.md", "scripts/postinstall.mjs", "packages/context/LICENSE", "packages/pstack/LICENSE"]) {
       mkdirSync(dirname(join(checkout, file)), { recursive: true });
       cpSync(join(root, file), join(checkout, file));
@@ -193,6 +193,11 @@ describe("assert-bundle marker gate", () => {
     for (const collection of ["superpowers", "pstack"]) {
       const skill = join(checkout, "packages", collection, "skills", "fixture", "SKILL.md");
       mkdirSync(dirname(skill), { recursive: true }); writeFileSync(skill, "fixture\n");
+    }
+    if (state !== "missing-skill") {
+      const skill = join(checkout, "packages/superpowers/spider-skills/security-review/SKILL.md");
+      mkdirSync(dirname(skill), { recursive: true });
+      cpSync(join(root, "packages/superpowers/spider-skills/security-review/SKILL.md"), skill);
     }
     const assets = join(checkout, "packages/herdr/assets");
     for (const file of readdirSync(assets, { recursive: true, encoding: "utf8" })) {
@@ -204,7 +209,8 @@ describe("assert-bundle marker gate", () => {
     execFileSync("tar", ["-czf", tarball, "-C", directory, ...walk(checkout, "package")], { env: { ...process.env, COPYFILE_DISABLE: "1" } });
     const result = spawnSync(process.execPath, [join(root, "scripts/assert-bundle.mjs"), "--package", tarball], { cwd: directory, encoding: "utf8" });
     expect(result.status, result.stderr).toBe(state === "matching" ? 0 : 1);
-    if (state !== "matching") expect(result.stderr).toContain("ready stamp");
+    if (state === "missing-skill") expect(result.stderr).toContain("missing spider-owned skill in tarball");
+    else if (state !== "matching") expect(result.stderr).toContain("ready stamp");
   });
 
   it.each([

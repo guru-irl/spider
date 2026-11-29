@@ -5,7 +5,7 @@ let input = '';
 process.stdin.on('data', chunk => { input += chunk; }).on('end', () => {
   const [pack] = JSON.parse(input);
   const files = pack.files.map(file => file.path);
-  const skillDirs = ['packages/superpowers/skills', 'packages/pstack/skills', 'packages/intercom/skills', 'skills/setup-spider'];
+  const skillDirs = ['packages/superpowers/skills', 'packages/pstack/skills', 'packages/intercom/skills', 'skills/setup-spider', 'packages/superpowers/spider-skills'];
   const skills = skillDirs.flatMap(dir => fs.readdirSync(dir, { recursive: true })
     .filter(file => file === 'SKILL.md' || file.endsWith('/SKILL.md')).map(file => `${dir}/${file}`));
   const required = ['dist/extension.js', 'dist/extension.js.ready', 'dist/intercom/broker.mjs', 'dist/dashboard/index.html',

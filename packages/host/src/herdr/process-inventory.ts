@@ -4,6 +4,7 @@ import { lstat, realpath } from 'node:fs/promises';
 import { assertTestConfigPath } from '@spider/db-core';
 import { join, resolve } from "node:path";
 import { createProcessPresence } from "@spider/herdr/sessions/presence";
+import { probeOwnerProcess } from '@spider/herdr/feed/owner-liveness';
 import { createSessionLeases, type ProcessInventoryPorts } from "@spider/herdr/sessions/lease";
 import { processStartTime } from "../../../subagents/src/process-identity";
 import { fixtureProcessDomain } from "./fixture-process-domain";
@@ -38,11 +39,7 @@ export function createProcessInventory(root: string, readOnly = false, additiona
       return records;
     },
   };
-  const probe: ProcessInventoryPorts['probe'] = async pid => {
-    try { process.kill(pid, 0); } catch (error) { return (error as NodeJS.ErrnoException).code === 'ESRCH' ? { kind: 'absent' } : { kind: 'unknown' }; }
-    const startIdentity = processStartTime(pid);
-    return startIdentity ? { kind: 'live', startIdentity } : { kind: 'unknown' };
-  };
+  const probe: ProcessInventoryPorts['probe'] = probeOwnerProcess;
   return { presence, leases, probe, async processes() {
     if (domain) return domain.processes();
     // Same-user inventory remains read-only. An unreadable process is blocking, not absent.

@@ -46,7 +46,8 @@ describe('session cost this month', () => {
   test('rows carry the dashboard\'s label, and older feeds carry none', () => {
     expect(projectSessionFacts(feed('a', { monthCost: { credits: 1284.36, label: '1.3k' } }), NOW).cost).toBe('1.3k');
     expect(projectSessionFacts(feed('a'), NOW).cost).toBeNull();
-    const panel = projectSpacePanel([feed('a', { monthCost: { credits: 0, label: '0' } })], { id: 'space-3', name: 'three' }, NOW);
+    const scope = { spaces: [{ id: 'space-3', tabs: [{ id: 'tab' }] }], panes: [{ terminal: 'a', tab: 'tab' }], terminals: [{ address: 'a', state: 'live', labels: {} }], liveOwners: new Set(['a']) };
+    const panel = projectSpacePanel([feed('a', { monthCost: { credits: 0, label: '0' } })], { id: 'space-3', name: 'three' }, NOW, { scope });
     expect(panel.sessions.map(s => s.cost)).toEqual(['0']);
   });
 });

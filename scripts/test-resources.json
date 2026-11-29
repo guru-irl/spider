@@ -66,6 +66,13 @@
       "reason": "Build configuration changes affect generated bundles."
     },
     {
+      "id": "pi-resume-patch",
+      "inputs": ["scripts/patch-pi-resume-by-name.py"],
+      "tests": ["packages/host/src/__tests__/pi-resume-by-name.test.ts"],
+      "related": [],
+      "reason": "The Pi startup regression applies the local patch to a copy of the dependency."
+    },
+    {
       "id": "herdr-assets",
       "inputs": [
         "packages/herdr/assets/**",
@@ -366,6 +373,7 @@
       "packages/host/src/__tests__/intercom-admission.test.ts",
       "packages/host/src/__tests__/licence-notices.test.ts",
       "packages/host/src/__tests__/models-catalog.test.ts",
+      "packages/host/src/__tests__/pi-resume-by-name.test.ts",
       "packages/host/src/__tests__/roam-cli-installed.test.ts",
       "packages/host/src/__tests__/roam-intercom-v0-tool.test.ts",
       "packages/host/src/__tests__/sync-copilot-models.test.ts",

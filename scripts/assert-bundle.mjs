@@ -170,6 +170,7 @@ try {
   const entries = ['cli.mjs', 'feed-reader.mjs', 'pane-endpoint.mjs', 'remote-runtime.mjs', 'subagent-supervisor.mjs', 'viewer-pi.mjs', 'viewer.mjs'];
   if (!lstatSync('dist/herdr').isDirectory() || readdirSync('dist/herdr').sort().join() !== entries.join()) throw new Error('Herdr entries missing or unexpected runtime chunk');
   const assets = [
+    'look/brand/spider-mark.svg', 'look/brand/spider-mark-light.svg', 'look/brand/spider-wordmark.svg',
     'spaces/local.js', 'look/spaces-a-sidebar/agents-mod.json', 'agents/grouping.js', 'agents/connections.js', 'agents/console-groups.js',
     'shared/navigation.js', 'shared/presentations.js', 'shared/open-failure.js', 'picker/model.js', 'pane/park.js', 'pane/machine.js', 'pane/actions.js',
     'machines/picker.js', 'machines/actions.js',

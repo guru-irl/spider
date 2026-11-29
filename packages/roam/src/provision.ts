@@ -3,7 +3,7 @@ import { basename, dirname, posix } from "node:path";
 import type { JsonObject } from "@spider/db-core/roam/types";
 import type { Outcome, Peer } from "./contracts";
 import type { AgentDirectoryProbe, ProvisionPorts, ProvisionRequest, ProvisionResult } from "./provision-contracts";
-import { MISSING_NODE_TYPE_STRIPPING_MESSAGE } from "./provision-contracts";
+import { LEGACY_PAIR_INVENTORY_FAILURES, MISSING_NODE_TYPE_STRIPPING_MESSAGE } from "./provision-contracts";
 import { AuthError, copyPiAuth, hasProvisionConsent, previewPiAuthBytes } from "./auth";
 import { inventory } from "./inventory";
 import { isMachineId } from "./machine-id";
@@ -22,8 +22,10 @@ export function provisionSelectionDigest(selected: PreparedFiles): string {
 function result(operationId: string, code: 0 | 1 | 2 | 3, reason: string, value: ProvisionResult | null): Outcome<ProvisionResult> {
   return { code, reason, operationId, home: null, epoch: null, repairCommand: null, value };
 }
-export function legacyPairRefusal(status: unknown): "legacy-pair-present" | "legacy-pair-unverified" | null {
+export function legacyPairRefusal(status: unknown): "legacy-pair-present" | "legacy-pair-unverified" | typeof LEGACY_PAIR_INVENTORY_FAILURES[keyof typeof LEGACY_PAIR_INVENTORY_FAILURES] | null {
   if (status === "legacy-upgrade-ready") return null;
+  if (typeof status === "string" && Object.hasOwn(LEGACY_PAIR_INVENTORY_FAILURES, status))
+    return LEGACY_PAIR_INVENTORY_FAILURES[status as keyof typeof LEGACY_PAIR_INVENTORY_FAILURES];
   return status === "legacy-upgrade-blocked" ? "legacy-pair-present" : "legacy-pair-unverified";
 }
 function inside(home: string, path: string): boolean {

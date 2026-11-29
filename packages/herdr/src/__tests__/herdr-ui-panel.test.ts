@@ -35,18 +35,21 @@ describe('space panel projection', () => {
   test('lists only the selected space\'s sessions and their needs-you items', () => {
     const here = feed('planner', 'space-3', { status: { native: 'blocked', effective: 'blocked', message: 'Approve push to origin?' } });
     const other = feed('elsewhere', 'space-1', { status: { native: 'blocked', effective: 'blocked', message: 'Other space' } });
-    other.notifications = [notice(other)];
-    const model = projectSpacePanel([here, other], { id: 'space-3', name: 'spider · tools' }, NOW);
+    here.notifications = [notice(here)]; other.notifications = [notice(other)];
+    const scope = { spaces: [{ id: 'space-3', tabs: [{ id: 'tab-3' }] }, { id: 'space-1', tabs: [{ id: 'tab-1' }] }],
+      panes: [{ terminal: 'planner', tab: 'tab-3' }, { terminal: 'elsewhere', tab: 'tab-1' }],
+      terminals: [{ address: 'planner', state: 'live', labels: {} }, { address: 'elsewhere', state: 'live', labels: {} }], liveOwners: new Set(['planner', 'elsewhere']) };
+    const model = projectSpacePanel([here, other], { id: 'space-3', name: 'spider · tools' }, NOW, { scope });
     expect(model.space).toEqual({ id: 'space-3', name: 'spider · tools' });
     expect(model.sessions.map(s => s.id)).toEqual(['planner']);
-    expect(model.notifications.map(notificationText)).toEqual(['elsewhere Choose a fix']);
-    expect(model.notifications[0]).toMatchObject({ kind: 'intentional', action: 'Open', sessionId: 'elsewhere',
-      parts: [{ type: 'agent', icon: 'session', text: 'elsewhere' }, { type: 'text', text: 'Choose a fix' }] });
+    expect(model.notifications.map(notificationText)).toEqual(['planner Choose a fix']);
+    expect(model.notifications[0]).toMatchObject({ kind: 'intentional', action: 'Open', sessionId: 'planner',
+      parts: [{ type: 'agent', icon: 'session', text: 'planner' }, { type: 'text', text: 'Choose a fix' }] });
   });
-  test('without a selected space shows every session under an all-spaces context', () => {
+  test('without a selected space hides sessions rather than guessing', () => {
     const model = projectSpacePanel([feed('a', 'space-1'), feed('b', null)], null, NOW);
     expect(model.space).toBeNull();
-    expect(model.sessions.map(s => s.id)).toEqual(['a', 'b']);
+    expect(model.sessions.map(s => s.id)).toEqual([]);
   });
   test('memories count only this space\'s sessions plus unattributed shared ones', () => {
     const mine = feed('mine', 'space-3', { approvals: [
@@ -153,7 +156,7 @@ describe('panel demarcations (rendered by the strict mod API)', () => {
   test('a failed command gets no card; an intentional card renders its agent as a slim pill', async () => {
     const output = await runPanelScene<{ job: boolean; pill: unknown[]; text: string[] }>(`const a=JSON.parse(files[0]);a.updatedAt=Date.now();a.status={native:'blocked',effective:'blocked',message:null};
       files[0]=JSON.stringify(a);props.labelContract={version:1,labels:{job:'spider.job',kind:'spider.kind',session:'spider.session',run:'spider.run',machine:'spider.machine',displayName:'spider.display-name'},kinds:{exec:'exec',execFile:'exec-file',batch:'batch'}};
-      a.notifications=[{id:'job-result:j1',kind:'job-result',scope:'session',sessionId:a.sessionId,ownerAddress:a.owner.terminal.address,createdAt:Date.now()-60000,title:'Job j1',body:'Exit 1',action:{kind:'focus-owner',sessionId:a.sessionId,address:a.owner.terminal.address},job:{id:'j1',runId:null,commandPreview:'make test build',machine:'build.invalid',address:'build.invalid/t9',exitCode:1,signal:null,finishedAt:Date.now()-60000}},{id:'notice-1',kind:'intentional',scope:'session',sessionId:a.sessionId,ownerAddress:a.owner.terminal.address,createdAt:Date.now(),title:'Owner',body:'Choose a fix',urgency:'attention',runId:null,action:{kind:'focus-owner',sessionId:a.sessionId,address:a.owner.terminal.address}}];files[0]=JSON.stringify(a);api.terminals=()=>[];
+      a.notifications=[{id:'job-result:j1',kind:'job-result',scope:'session',sessionId:a.sessionId,ownerAddress:a.owner.terminal.address,createdAt:Date.now()-60000,title:'Job j1',body:'Exit 1',action:{kind:'focus-owner',sessionId:a.sessionId,address:a.owner.terminal.address},job:{id:'j1',runId:null,commandPreview:'make test build',machine:'build.invalid',address:'build.invalid/t9',exitCode:1,signal:null,finishedAt:Date.now()-60000}},{id:'notice-1',kind:'intentional',scope:'session',sessionId:a.sessionId,ownerAddress:a.owner.terminal.address,createdAt:Date.now(),title:'Owner',body:'Choose a fix',urgency:'attention',runId:null,action:{kind:'focus-owner',sessionId:a.sessionId,address:a.owner.terminal.address}}];files[0]=JSON.stringify(a);
       initView(panel,cx);await tasks[0];const tree=panel.render(cx);const row=byId(tree,'need-intentional:first:notice-1');const p=byId(row,'pill-intentional:first:notice-1-0');
       console.log(JSON.stringify({job:Boolean(byId(tree,'need-job:j1')),pill:[texts(p),p.items.length,p.styles.rounded[0],p.styles.bg[0],p.styles.font_family[0]],text:texts(byId(tree,'spider-notifications'))}));`, feed('first', 'space-3'));
     expect(output.job).toBe(false);

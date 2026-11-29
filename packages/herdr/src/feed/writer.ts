@@ -5,6 +5,7 @@ import { rm } from 'node:fs/promises';
 import { processStartTime } from '../../../subagents/src/process-identity.js';
 import { withProcessLock } from '../sessions/registry.js';
 import type { Disposable, Owner } from '../contracts.js';
+import type { PresenceRecord } from '../sessions/presence.js';
 import { atomicPrivateWrite, feedError, MAX_FEED_BYTES, privateDirectory, readPrivateText } from './publisher.js';
 import { parseFeed } from '../../assets/shared/feed.js';
 interface Writer { pid: number; startIdentity: string; generation: string }
@@ -34,7 +35,13 @@ async function readWriter(root: string, sessionId: string): Promise<Writer | nul
   } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; }
 }
 export type FeedWriterLiveness = { kind: 'alive' } | { kind: 'dead' } | { kind: 'unknown' };
-type FeedWriterObservation = ({ kind: 'alive' | 'dead' } & Writer) | { kind: 'unknown' };
+export type FeedWriterObservation = ({ kind: 'alive' | 'dead' } & Writer) | { kind: 'unknown' };
+/** A live writer must be the registered top-level process for this exact owner. */
+export function writerOwnsFeed(owner: Owner, writer: FeedWriterObservation, records: readonly PresenceRecord[]): boolean {
+  return writer.kind === 'alive' && writer.generation === owner.generation && records.some(record =>
+    record.kind === 'top-level' && record.sessionId === owner.sessionId && record.sessionFile === owner.sessionFile &&
+    record.hcAddress === owner.terminal.address && record.pid === writer.pid && record.startIdentity === writer.startIdentity);
+}
 /** Missing, unreadable or uncertain provenance cannot prove that a writer ended. */
 export async function observeFeedWriter(root: string, sessionId: string): Promise<FeedWriterObservation> {
   if (!/^[A-Za-z0-9_-]{1,160}$/.test(sessionId)) return { kind: 'unknown' };

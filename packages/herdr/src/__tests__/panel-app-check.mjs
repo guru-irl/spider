@@ -25,12 +25,19 @@ export async function checkSpiderPanel({ appBinary, appHome, feed }) {
   await writeFile(join(probe, 'shared/feed.js'), await readFile(new URL('../../assets/shared/feed.js', import.meta.url), 'utf8'));
   await writeFile(join(probe, 'mod.json'), JSON.stringify({ place: 'none' }));
   await writeFile(join(probe, 'main.js'), `import Spider from './spider.js';
+import { projectSpacePanel } from './data.js';
 export default class Probe extends Spider {
   init(_props, cx) {
     this.config = {}; this.feeds = [${JSON.stringify(feed)}];
     this.feeds[0].updatedAt = Date.now(); this.feeds[0].lifecycle = 'live';
     this.errors = []; this.expanded = new Set([this.feeds[0].sessionId]); this.closed = false; this.view = { kind: 'home' }; this.dismissed = new Set();
     this.handle = cx.focus_handle(); this.actions = { openRun: async () => null };
+  }
+  panelModel(now) {
+    const feed = this.feeds[0], address = feed.owner.terminal.address;
+    return projectSpacePanel(this.feeds, { id: 'check', name: 'Check' }, now, { dismissed: this.dismissed,
+      scope: { spaces: [{ id: 'check', tabs: [{ id: 'tab' }] }], panes: [{ tab: 'tab', terminal: address }],
+        terminals: [{ address, state: 'live', labels: {} }], liveOwners: new Set([feed.sessionId]) } });
   }
 }
 `);

@@ -91,10 +91,11 @@ describe('dismissal', () => {
     const all = projectNotifications([planner], NOW);
     expect(pruneDismissed(new Map(all.flatMap(item => item.tokens.map(token => [token, item.expiresAt] as const))), all, NOW).size).toBeLessThanOrEqual(512);
   });
-  test('the space panel counts globally shown intentional items', () => {
+  test('the space panel counts undismissed items for its active owners', () => {
     const feeds = sources(), items = projectNotifications(feeds, NOW);
-    const model = projectSpacePanel(feeds, null, NOW, { dismissed: new Map([[items[0].tokens[0], items[0].expiresAt]]) });
-    expect(model.notifications.map(notificationText)).toEqual(['planner Choose B', 'tester Choose C']);
+    const scope = { spaces: [{ id: 'space-3', tabs: [{ id: 'tab' }] }], panes: [{ terminal: 'planner', tab: 'tab' }], terminals: [{ address: 'planner', state: 'live', labels: {} }], liveOwners: new Set(['planner', 'tester']) };
+    const model = projectSpacePanel(feeds, { id: 'space-3', name: 'three' }, NOW, { scope, dismissed: new Map([[items[0].tokens[0], items[0].expiresAt]]) });
+    expect(model.notifications.map(notificationText)).toEqual(['planner Choose B']);
   });
 });
 

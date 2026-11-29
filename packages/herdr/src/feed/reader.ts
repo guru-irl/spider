@@ -8,10 +8,14 @@ import { spawn } from 'node:child_process';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import type { SessionFeed } from '../contracts.js';
 import { FEED_DISCONNECT_MS, applyFeedHeartbeat, parseFeed } from '../../assets/shared/feed.js';
+import { createProcessPresence } from '../sessions/presence.js';
+import { createTerminalRegistry } from '../sessions/registry.js';
+import { observeFeedWriter, writerOwnsFeed } from './writer.js';
+import { liveOwnerPresence, ownerPresence, probeOwnerProcess, processTree } from './owner-liveness.js';
 
 const MAX_FILE = 1024 * 1024, MAX_REPLY = 6 * 1024 * 1024, MAX_SESSIONS = 4096;
 interface CachedFeed { stamp: string; feed: SessionFeed; size: number }
-interface Entry { source: string; stamp: string; updatedAt: number }
+interface Entry { source: string; stamp: string; updatedAt: number; ownerLive?: boolean }
 interface Snapshot { version: 1; entries: Entry[]; changes: { source: string; stamp: string; feed: SessionFeed }[]; errors: { source: string; message: string }[] }
 export interface FeedReaderConnection { version: 1; port: number; token: string; pid: number }
 const signature = (s: Awaited<ReturnType<typeof lstat>>) => `${s.dev}:${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}`;
@@ -59,7 +63,7 @@ async function heartbeat(root: string, feed: SessionFeed): Promise<number> {
 /** The cache belongs to one reader, and retains no more than the reply byte budget. */
 export function createSnapshots(root: string) {
   let cache = new Map<string, CachedFeed>();
-  return async (known: Record<string, unknown>): Promise<Snapshot> => {
+  return async (known: Record<string, unknown>, ownerTerminals?: readonly string[], ownerPids: Readonly<Record<string, number>> = {}): Promise<Snapshot> => {
     const errors: Snapshot['errors'] = [], candidates: { source: string; file: string; stamp: string; mtime: number }[] = [];
     let truncated = false;
     const fail = (source: string, error: unknown) => {
@@ -105,8 +109,26 @@ export function createSnapshots(root: string) {
       } catch (error) { fail(candidate.source, error); }
     }
     cache = new Map(selected.map(row => [row.source, row.value]));
+    const requestedTerminals = new Set(ownerTerminals ?? []), liveOwners = new Set<string>();
+    if (requestedTerminals.size) {
+      const records = await createProcessPresence(root).list().catch(() => []), registry = createTerminalRegistry(root);
+      let tree: ReturnType<typeof processTree> | undefined;
+      const processes = () => { if (tree === undefined) tree = processTree(); return tree; };
+      await Promise.all(selected.map(async ({ source, value: { feed } }) => {
+        const terminal = feed.owner.terminal, local = String(terminal.address) === terminal.terminalId || terminal.address === `${terminal.coreId}/${terminal.terminalId}`;
+        const addressed = requestedTerminals.has(terminal.address) || local && requestedTerminals.has(terminal.terminalId);
+        if (!addressed || feed.lifecycle !== 'live') return;
+        const mapped = (await registry.get(terminal).catch(() => null))?.owner, registered = mapped?.terminal;
+        if (!mapped || mapped.sessionId !== feed.sessionId || mapped.generation !== feed.generation || mapped.sessionFile !== feed.owner.sessionFile ||
+            !registered || registered.coreId !== terminal.coreId || registered.terminalId !== terminal.terminalId || registered.address !== terminal.address ||
+            registered.socket !== terminal.socket || registered.sessionNamespace !== terminal.sessionNamespace) return;
+        const owned = ownerPresence(feed.owner, records), writer = await observeFeedWriter(root, source);
+        const pid = local ? ownerPids[terminal.address] ?? ownerPids[terminal.terminalId] : undefined;
+        if (writerOwnsFeed(feed.owner, writer, owned) || typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 0 && await liveOwnerPresence(pid, owned, probeOwnerProcess, processes)) liveOwners.add(source);
+      }));
+    }
     if (truncated) errors.push({ source: 'sessions', message: 'Snapshot truncated: feed total exceeds reply limit' });
-    return { version: 1, entries: selected.map(row => ({ source: row.source, stamp: row.value.stamp, updatedAt: row.updatedAt })),
+    return { version: 1, entries: selected.map(row => ({ source: row.source, stamp: row.value.stamp, updatedAt: row.updatedAt, ...(ownerTerminals ? { ownerLive: liveOwners.has(row.source) } : {}) })),
       changes: selected.filter(row => known[row.source] !== row.value.stamp).map(row => ({ source: row.source, stamp: row.value.stamp, feed: row.value.feed })), errors };
   };
 }
@@ -137,9 +159,11 @@ async function serve(root: string): Promise<void> {
       for await (const chunk of request) { const data = Buffer.from(chunk); bytes += data.length; if (bytes > MAX_FILE) { reply(response, 413, { error: 'too-large' }); return; } chunks.push(data); }
       let body: unknown;
       try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { reply(response, 400, { error: 'invalid-request' }); return; }
-      const known = (body as { known?: unknown })?.known;
-      if (!known || typeof known !== 'object' || Array.isArray(known) || Object.keys(known).length > MAX_SESSIONS) { reply(response, 400, { error: 'invalid-request' }); return; }
-      reply(response, 200, await snapshot(known as Record<string, unknown>));
+      const { known, ownerTerminals, ownerPids } = (body ?? {}) as { known?: unknown; ownerTerminals?: unknown; ownerPids?: unknown };
+      if (!known || typeof known !== 'object' || Array.isArray(known) || Object.keys(known).length > MAX_SESSIONS ||
+          ownerTerminals !== undefined && (!Array.isArray(ownerTerminals) || ownerTerminals.length > MAX_SESSIONS || ownerTerminals.some(value => typeof value !== 'string' || value.length > 1024)) ||
+          ownerPids !== undefined && (!ownerPids || typeof ownerPids !== 'object' || Array.isArray(ownerPids) || Object.keys(ownerPids).length > MAX_SESSIONS || Object.entries(ownerPids).some(([address, pid]) => address.length > 1024 || !Number.isSafeInteger(pid) || (pid as number) <= 0))) { reply(response, 400, { error: 'invalid-request' }); return; }
+      reply(response, 200, await snapshot(known as Record<string, unknown>, ownerTerminals as string[] | undefined, ownerPids as Record<string, number> | undefined));
     })().catch(() => { if (!response.headersSent) reply(response, 500, { error: 'reader-unavailable' }); else response.destroy(); });
   });
   await new Promise<void>((ready, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', ready); });

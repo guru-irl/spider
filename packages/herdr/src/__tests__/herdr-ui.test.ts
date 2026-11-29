@@ -21,17 +21,19 @@ export const panelFeed = (id = 'planner'): SessionFeed => ({
   approvals: [], notifications: [], ipc: { address: '/fixture/ipc', capabilityFile: '/fixture/capability' }, errors: [],
 });
 
-test('an unplaced session stays visible in each active space without an automatic card', async () => {
+test('unplaced sessions follow their actual panes between spaces without an automatic card', async () => {
   const result = await runPanelScene<{ sessions: string[][]; waiting: string[][] }>(`
     const a=JSON.parse(files[0]);a.updatedAt=Date.now();files[0]=JSON.stringify(a);
     const b=JSON.parse(files[0]);b.sessionId=b.owner.sessionId='reviewer';b.owner.name='reviewer';
-    b.placement={spaceId:'other',spaceName:'other',spaceOrder:0,tabId:null};files.push(JSON.stringify(b));
-    let active='one';api.spaces=()=>[{id:active,active:true}];initView(panel,cx);await tasks[0];
+    b.owner.terminal.address=b.owner.terminal.terminalId='t2';b.placement={spaceId:'other',spaceName:'other',spaceOrder:0,tabId:null};files.push(JSON.stringify(b));
+    let active='one';api.spaces=()=>[{id:'one',active:active==='one',tabs:[{id:'tab-one'}]},{id:'two',active:active==='two',tabs:[{id:'tab-two'}]}];
+    api.panes=()=>[{pane:'one-pane',terminal:'t1',tab:'tab-one'},{pane:'two-pane',terminal:'t2',tab:'tab-two'}];
+    api.terminals=()=>[{address:'t1',state:'live',labels:{}},{address:'t2',state:'live',labels:{}}];initView(panel,cx);await tasks[0];
     const sessions=[],waiting=[];
     for(const space of ['one','two']) {active=space;const tree=panel.render(cx);
       sessions.push(texts(byId(tree,'spider-sessions')));waiting.push(texts(byId(tree,'spider-notifications')));}
     panel.close();console.log(JSON.stringify({sessions,waiting}));`, panelFeed());
-  expect(result.sessions).toEqual([['Sessions', 'Credits', 'planner', '\u2013'], ['Sessions', 'Credits', 'planner', '\u2013']]);
+  expect(result.sessions).toEqual([['Sessions', 'Credits', 'planner', '\u2013'], ['Sessions', 'Credits', 'reviewer', '\u2013']]);
   expect(result.waiting).toEqual([[], []]);
 });
 

@@ -282,11 +282,22 @@ export function describeFeedError(error) {
   return FEED_SOURCES[error.source] ?? (/[.!?]$/.test(error.message) ? error.message : `${error.message}.`);
 }
 
-/** The panel for the shown space; with no known space, every session. */
+/** The panel for the shown space; missing or unverified owners stay hidden. */
 export function projectSpacePanel(feeds, space, now, extra = {}) {
-  const ordered = projectSpiderPanel(feeds).sessions.map(row => row.feed);
-  const mine = space ? ordered.filter(feed => !feed.placement || feed.placement.spaceId === space.id) : ordered;
+  const scope = extra.scope, active = scope?.spaces.find(item => item.id === space?.id);
+  const tabs = new Set(active?.tabs.map(tab => tab.id) ?? []);
+  const panes = new Set((scope?.panes ?? []).filter(pane => tabs.has(pane.tab) && pane.terminal).map(pane => pane.terminal));
+  const terminals = new Map((scope?.terminals ?? []).filter(terminal => terminal.state === 'live' && panes.has(terminal.address)).map(terminal => [terminal.address, terminal]));
+  const mine = projectSpiderPanel(feeds).sessions.map(row => row.feed).filter(feed => {
+    if (!scope?.liveOwners.has(feed.sessionId)) return false;
+    const owner = feed.owner.terminal;
+    const address = owner.address === `${owner.coreId}/${owner.terminalId}` ? owner.terminalId : owner.address;
+    const terminal = terminals.get(owner.address) ?? terminals.get(address), labels = terminal?.labels ?? {};
+    return Boolean(terminal && (!labels['spider.session'] || labels['spider.session'] === feed.sessionId)
+      && (!labels['spider.owner-core'] || labels['spider.owner-core'] === owner.coreId)
+      && (!labels['spider.owner-terminal'] || [owner.terminalId, owner.address].includes(labels['spider.owner-terminal'])));
+  });
   const pace = projectPace(feeds, now);
-  const notifications = visibleNotifications(projectNotifications(feeds, now), extra.dismissed ?? new Map());
+  const notifications = visibleNotifications(projectNotifications(mine, now), extra.dismissed ?? new Map());
   return { space, pace, notifications, sessions: mine.map(feed => ({ ...projectSessionFacts(feed, now), feed })) };
 }

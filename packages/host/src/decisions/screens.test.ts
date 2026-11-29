@@ -3,10 +3,10 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import {
-  InteractiveMode, SessionManager, getSelectListTheme, initTheme,
+  CustomEditor, InteractiveMode, SessionManager, getSelectListTheme, initTheme,
   type ExtensionAPI, type ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
-import { Editor, Text, TuiAltScreen, VStack, stripTerminalSequences, visibleWidth, type Component, type Terminal } from "@earendil-works/pi-tui";
+import { Text, TuiAltScreen, VStack, getKeybindings, matchesKey, stripTerminalSequences, visibleWidth, type Component, type KeyId, type Terminal } from "@earendil-works/pi-tui";
 import { paths } from "@spider/db-core";
 import { AgentFooter, AgentStore, type DockLink, type RunRow, type ThemeAdapter } from "@spider/ui";
 import { afterEach, expect, it, vi } from "vitest";
@@ -39,13 +39,13 @@ function fixtureFolder(): string {
 }
 
 type Tool = { name: string; description: string; execute(id: string, args: Record<string, unknown>, signal: undefined, update: undefined, ctx: unknown): Promise<{ details: unknown; isError: boolean }> };
-async function mount(options: { mode?: "rpc" | "tui"; showFooter?: boolean } = {}) {
+async function mount(options: { mode?: "rpc" | "tui"; showFooter?: boolean; shortcut?: string } = {}) {
   vi.stubEnv("PI_SUBAGENT_CHILD", "");
   const cwd = fixtureFolder();
-  writeFileSync(join(cwd, ".spider", "config.json"), JSON.stringify({ "organism.enabled": false, "reload.auto": false, "ui.footer": options.showFooter ?? true, "ui.icons": "nerd" }));
+  writeFileSync(join(cwd, ".spider", "config.json"), JSON.stringify({ "organism.enabled": false, "reload.auto": false, "ui.footer": options.showFooter ?? true, "ui.icons": "nerd", "decisions.openKey": options.shortcut }));
   const session = SessionManager.inMemory(cwd);
   const fixture = createHostSessionFixture({ cwd, sessionId: session.getSessionId(), sessionManager: session, sessionName: "stock" });
-  const keys = new Map<string, () => unknown>();
+  const keys = new Map<KeyId, () => unknown>();
   const commands = new Map<string, () => unknown>();
   const overlays: unknown[] = [];
   const widget = new VStack([]);
@@ -61,7 +61,14 @@ async function mount(options: { mode?: "rpc" | "tui"; showFooter?: boolean } = {
   const tui = new TuiAltScreen(terminal, false);
   initTheme("dark", false);
   const theme = accentFixtureTheme();
-  const editor = new Editor(tui, { borderColor: identity, selectList: getSelectListTheme() });
+  const editor = new CustomEditor(tui, { borderColor: identity, selectList: getSelectListTheme() }, getKeybindings() as ConstructorParameters<typeof CustomEditor>[2]);
+  editor.onExtensionShortcut = data => {
+    // Mirror InteractiveMode's dispatch against the shortcuts captured by the fixture.
+    for (const [key, handler] of keys) {
+      if (matchesKey(data, key)) { void handler(); return true; }
+    }
+    return false;
+  };
   editor.setText("unfinished reply");
   editor.handleInput("\x1b[H");
   for (let column = 0; column < 4; column++) editor.handleInput("\x1b[C");
@@ -98,9 +105,11 @@ async function mount(options: { mode?: "rpc" | "tui"; showFooter?: boolean } = {
   };
   let tool!: Tool;
   fixture.pi.registerTool = ((definition: Tool) => { if (definition.name === "spider") tool = definition; }) as typeof fixture.pi.registerTool;
-  fixture.pi.registerShortcut = ((key: string, def: { handler(ctx: unknown): unknown }) => { keys.set(key, () => def.handler(ctx)); }) as typeof fixture.pi.registerShortcut;
+  fixture.pi.registerShortcut = ((key: KeyId, def: { handler(ctx: unknown): unknown }) => { keys.set(key, () => def.handler(ctx)); }) as typeof fixture.pi.registerShortcut;
   fixture.pi.registerCommand = ((name: string, def: { handler(args: string, ctx: unknown): unknown }) => { commands.set(name, () => def.handler("", ctx)); }) as typeof fixture.pi.registerCommand;
-  spiderExtension(fixture.pi as never, hostUnitPorts);
+  const startupCwd = vi.spyOn(process, "cwd").mockReturnValue(cwd);
+  try { spiderExtension(fixture.pi as never, hostUnitPorts); }
+  finally { startupCwd.mockRestore(); }
   const emit = async (type: string, reason: string) => {
     for (const handler of fixture.hooks.get(type) ?? []) await handler({ type, reason }, ctx);
   };
@@ -118,6 +127,62 @@ async function mount(options: { mode?: "rpc" | "tui"; showFooter?: boolean } = {
   };
 }
 
+const alt = process.platform === "darwin" ? "Option" : "Alt";
+
+it("opens the same Decisions overlay from CSI-u and the dock link", async () => {
+  const app = await mount();
+  const hint = `${alt}+Shift+D`;
+  expect((await app.run(post)).isError).toBe(false);
+  expect(app.keys.has("alt+shift+d")).toBe(true);
+  expect(app.keys.has("alt+shift+s")).toBe(false);
+  app.send("\x1bD"); // Pi does not match the legacy escape-prefixed capital D.
+  app.send("\x1b[115:83;4u"); // Status is not wired in this phase.
+  expect(app.overlays).toHaveLength(0);
+  const dock = app.screen();
+  const y = dock.findIndex(row => row.includes("1 open decision"));
+  const narrowDock = app.rawScreen(28).map(stripTerminalSequences).join("\n");
+  expect(narrowDock).toContain("1 open decision");
+  expect(narrowDock).not.toContain(hint);
+  app.rawScreen();
+  app.send("\x1b[100:68;4u");
+  await Promise.resolve();
+  const overlay = app.screen();
+  expect(overlay.join("\n")).toContain("Decisions · 1 open");
+  expect(overlay.join("\n")).toContain("Write-through");
+  app.send("\x1b");
+  await Promise.resolve();
+  app.screen();
+  const x = dock[y]!.indexOf("open decision");
+  app.mouse(x, y); app.mouse(x, y, true);
+  await Promise.resolve();
+  expect(app.screen()).toEqual(overlay);
+  expect(app.overlays).toHaveLength(2);
+  expect(dock[y]?.trimEnd()).toContain(`1 open decision (${hint})`);
+  expect(overlay.at(-2)?.trimEnd()).toContain(`Open from chat: ${hint}`);
+});
+
+it.each(["alt+k", "off"])("keeps dock and screen hints in sync with %s", async shortcut => {
+  const app = await mount({ shortcut });
+  expect((await app.run(post)).isError).toBe(false);
+  const dock = app.screen().find(row => row.includes("1 open decision"));
+  expect(dock).toBeDefined();
+  expect(app.commands.get("decisions")).toBeDefined();
+  if (shortcut === "off") void app.commands.get("decisions")?.();
+  else app.send("\x1b[107;3u");
+  await Promise.resolve();
+  const screen = app.screen();
+  expect(screen.join("\n")).toContain("Decisions · 1 open");
+  expect(dock).not.toContain(`${alt}+Shift+D`);
+  expect(screen.join("\n")).not.toContain(`${alt}+Shift+D`);
+  if (shortcut === "off") {
+    expect(dock?.trimEnd()).toMatch(/1 open decision$/u);
+    expect(screen.join("\n")).not.toContain("Open from chat:");
+  } else {
+    expect(dock).toContain(`1 open decision (${alt}+K)`);
+    expect(screen.at(-2)?.trimEnd()).toContain(`Open from chat: ${alt}+K`);
+  }
+});
+
 it("clicks only the right-aligned link and keeps the editor", async () => {
   const app = await mount();
   expect(app.screen().join("\n")).not.toMatch(/open decisions?/u);
@@ -125,7 +190,7 @@ it("clicks only the right-aligned link and keeps the editor", async () => {
   expect(app.keys.has("alt+d")).toBe(false);
   expect(app.tool.description).toMatch(/Post a decision instead of asking the same question in chat/u);
   expect((await app.run(post)).details).toMatchObject({ id: "D1" });
-  expect(app.screen().find(row => row.includes("1 open decision"))?.trimEnd()).toMatch(/1 open decision$/u);
+  expect(app.screen().find(row => row.includes("1 open decision"))).toContain(`1 open decision (${alt}+Shift+D)`);
   expect((await app.run({ ...post, title: "Release timing" })).details).toMatchObject({ id: "D2" });
   let rows = app.screen();
   const y = rows.findIndex(row => row.includes("2 open decisions"));
@@ -225,17 +290,19 @@ it("drops status before moving Decisions onto its own row and clicks only painte
   store.start();
   cleanups.push(() => store.stop());
   const links: DockLink[] = [
-    { id: "decisions", label: "2 open decisions", open: () => clicked.push("decisions") },
+    { id: "decisions", label: "2 open decisions", shortcutHint: "Option+Shift+D", open: () => clicked.push("decisions") },
     { id: "status", label: "status · 12m ago", open: () => clicked.push("status") },
   ];
   const footer = new AgentFooter(store, theme, { decisionLinks: () => links });
   const rows = footer.render(80).map(stripTerminalSequences);
+  expect(rows[2]).toContain("2 open decisions (Option+Shift+D)");
   const statusX = rows[2]!.indexOf("status");
   const statusPress = { type: "press" as const, button: "left" as const, x: statusX, y: 2, width: 80, height: 3, screenX: statusX, screenY: 2, shift: false, alt: false, ctrl: false };
   expect(footer.handleMouse(statusPress)?.handled).toBe(true);
   expect(clicked).toEqual([]);
   expect(footer.handleMouse({ ...statusPress, type: "click" })?.handled).toBe(true);
   expect(clicked).toEqual(["status"]);
+  expect(footer.render(54).map(stripTerminalSequences).at(-1)).toMatch(/\+3 more +.*2 open decisions +.*status · 12m ago$/u);
   expect(footer.render(33).map(stripTerminalSequences).at(-1)).toMatch(/\+3 more +.*2 open decisions$/u);
   expect(footer.render(24).map(stripTerminalSequences).slice(-2)).toEqual([expect.stringMatching(/\+3 more$/u), expect.stringMatching(/2 open decisions$/u)]);
   expect(footer.handleMouse({ ...statusPress, type: "click" })).toBeUndefined();

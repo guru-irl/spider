@@ -445,10 +445,14 @@ async function daemonMode() {
             state.machines.push(m); save(); mirror(m); const { socket: ignored, ...result } = m; reply(s, result);
           } else { const name = args[2]; state.machines = state.machines.filter(m => m.name !== name); state.terminals = state.terminals.filter(t => !t.address.startsWith(name + '/')); remoteChannels.get(name)?.destroy(); remoteChannels.delete(name); save(); reply(s, {}); }
         } else if (args[0] === 'run') {
+          const name = nameArgument(args);
+          if (name && state.terminals.some(t => t.name === name && t.state === 'live')) {
+            s.end(JSON.stringify({ stderr: { error: { kind: 'name_taken', message: `a live terminal is already named ${JSON.stringify(name)}`, hint: 'pick another name, or kill the one holding it' } }, exitCode: 3 }) + '\n'); return;
+          }
           const address = `t${state.next++}`; const index = args.indexOf('--'); const program = index >= 0 ? args.slice(index + 1) : [];
           const labels = {}; args.forEach((v, i) => { if (v === '--label') { const kv = args[i + 1], at = kv.indexOf('='); labels[kv.slice(0, at)] = kv.slice(at + 1); } });
           const parent = args.includes('--no-parent') ? null : option('--parent') || env.HC_TERMINAL_ID || null;
-          const t = { address, name: nameArgument(args) ?? null, parent, labels, state: 'live', status: null, exit_code: null, reason: null, signal: null, finished_ms: null, created_ms: Date.now(), cols: 80, rows: 24, title: basename(program[0] || 'shell'), app: null, foreground: null, argv: program, cwd: option('--cwd') || root, screenText: '' };
+          const t = { address, name: name ?? null, parent, labels, state: 'live', status: null, exit_code: null, reason: null, signal: null, finished_ms: null, created_ms: Date.now(), cols: 80, rows: 24, title: basename(program[0] || 'shell'), app: null, foreground: null, argv: program, cwd: option('--cwd') || root, screenText: '' };
           state.terminals.push(t); save(); emit('created', address, t);
           const child = spawn(program[0] || process.execPath, program.length ? program.slice(1) : ['-e', 'setInterval(()=>{},1000)'], { cwd: t.cwd, env: { ...process.env, ...env, XDG_STATE_HOME: process.env.XDG_STATE_HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, HC_SESSION: process.env.HC_SESSION, HERDR_FAKE_ROOT: root, HERDR_FAKE_SCENARIO: scenarioPath, HC_TERMINAL_ID: address, HC_TERMINAL_SOCKET: socketPath }, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
           payloads.set(address, child); t.pid = child.pid; save();

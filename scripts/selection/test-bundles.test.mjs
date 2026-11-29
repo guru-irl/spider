@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import ts from 'typescript';
 import { bundleDigest } from './bundle-keys.mjs';
 import { buildSelectionMap } from './map.mjs';
@@ -172,6 +173,84 @@ test('publishes pre-tree-shake inputs, direct reads, and renamed executable byte
   symlinkSync('../../.spider/scratch/renamed.mjs', other);
   const relocated = await selectTests(options);
   assert.deepEqual(Object.keys(relocated.selected), [aliasTest, testFile, inventoryTest]);
+});
+
+test('npm-prepared roam and intercom match Vitest builds and reuse their stamps', t => {
+  const scratch = resolve('.spider/scratch'); mkdirSync(scratch, { recursive: true });
+  const root = mkdtempSync(join(scratch, 'selection-env-'));
+  t.after(() => rmSync(root, { force: true, recursive: true }));
+  const runId = randomUUID(), log = join(root, 'builds.jsonl');
+  const npmEnv = { ...process.env };
+  let npmOutput;
+  try { npmOutput = execFileSync('npm', ['run', 'env', '--silent'], { encoding: 'utf8' }); }
+  catch { throw new Error('Could not inspect npm lifecycle environment'); }
+  for (const line of npmOutput.split('\n')) {
+    const index = line.indexOf('=');
+    if (index > 0) { const key = line.slice(0, index); if (key.startsWith('npm_') || key === 'PATH') npmEnv[key] = line.slice(index + 1); }
+  }
+  const common = { GITHUB_RUN_ID: '', SPIDER_HERDR_TEST_RUN_ID: runId, SPIDER_TEST_BUNDLE_LOG: log,
+    SPIDER_SELECTION_DIR: '', SPIDER_BUILD_SOURCEMAP: '', SPIDER_SELECTION_MAPS: '' };
+  const clean = env => { for (const key of ['NODE_ENV', 'TEST', 'VITEST']) delete env[key]; return Object.assign(env, common); };
+  const prepare = clean(npmEnv), vitest = Object.assign(clean({ ...process.env }), { NODE_ENV: 'test', TEST: 'true', VITEST: 'true' });
+  const helper = new URL('../test-bundle-fixtures.mjs', import.meta.url).href;
+  const execute = (script, env) => execFileSync(process.execPath, ['--input-type=module', '-e', script], { cwd: resolve('.'), env, stdio: 'pipe' });
+  const tree = dir => {
+    const result = [];
+    function visit(path, name = '') {
+      for (const entry of readdirSync(path, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+        const file = join(path, entry.name), relative = name ? `${name}/${entry.name}` : entry.name;
+        if (entry.isDirectory()) visit(file, relative);
+        else result.push([relative, statSync(file).mode & 0o777, createHash('sha256').update(readFileSync(file)).digest('hex')]);
+      }
+    }
+    visit(dir); return result;
+  };
+  try {
+    for (const [kind, builder, method] of [['roam', '../build-roam.mjs', 'buildRoamEntries'], ['intercom', '../build-intercom.mjs', 'buildIntercom']]) {
+      const built = join(root, 'prepare', kind), compared = join(root, 'vitest', kind);
+      const build = new URL(builder, import.meta.url).href;
+      const prepareEnv = { ...prepare, npm_lifecycle_event: `build:${kind}`, npm_lifecycle_script: `node scripts/build-${kind}.mjs` };
+      execute(`const b = await import(${JSON.stringify(build)}), h = await import(${JSON.stringify(helper)});
+        await b[${JSON.stringify(method)}](${JSON.stringify(built)});
+        await h.stampFixture({ ...await h.testBundleOptions(${JSON.stringify(kind)}), prebuilt: ${JSON.stringify(built)} });`, prepareEnv);
+      execute(`const b = await import(${JSON.stringify(build)}), h = await import(${JSON.stringify(helper)});
+        await b[${JSON.stringify(method)}](${JSON.stringify(compared)});
+        await h.cacheFixture({ ...await h.testBundleOptions(${JSON.stringify(kind)}), prebuilt: ${JSON.stringify(built)},
+          build: () => { throw new Error('prepared artifact was not reused'); } });`, vitest);
+      assert.deepEqual(tree(compared), tree(built), `${kind} output differs between build environments`);
+    }
+    const events = readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.deepEqual(events.map(event => [event.kind, event.action]), [['roam', 'prebuilt'], ['intercom', 'prebuilt']]);
+  } finally {
+    execute(`const { cleanupLocalTestBundles } = await import(${JSON.stringify(helper)}); await cleanupLocalTestBundles();`, vitest);
+  }
+});
+
+test('a shared roam fixture keeps source maps available to the recorder', t => {
+  const scratch = resolve('.spider/scratch'); mkdirSync(scratch, { recursive: true });
+  const root = mkdtempSync(join(scratch, 'selection-cache-'));
+  t.after(() => rmSync(root, { force: true, recursive: true }));
+  const raw = join(root, 'raw'), log = join(root, 'builds.jsonl');
+  const fixture = { NODE_OPTIONS: '', GITHUB_RUN_ID: '', SPIDER_HERDR_TEST_RUN_ID: randomUUID(),
+    SPIDER_SELECTION_DIR: raw, SPIDER_SELECTION_TEST: '', SPIDER_TEST_BUNDLE_LOG: log };
+  const helper = new URL('../test-bundle-fixtures.mjs', import.meta.url).href;
+  const run = script => execFileSync('env', [...Object.entries(fixture).map(([key, value]) => `${key}=${value}`),
+    process.execPath, '--input-type=module', '-e', script], { cwd: resolve('.'), stdio: 'pipe' });
+  try {
+    for (const dir of ['one', 'two']) run(`const { buildRoamFixture } = await import(${JSON.stringify(helper)}); await buildRoamFixture(${JSON.stringify(join(root, dir))});`);
+    const first = readFileSync(join(root, 'one/cli.mjs')), second = readFileSync(join(root, 'two/cli.mjs'));
+    assert.deepEqual(first, second);
+    const hash = createHash('sha256').update(second).digest('hex');
+    const archived = JSON.parse(readFileSync(join(raw, 'fixture-maps', `${hash}.json`), 'utf8'));
+    const base = pathToFileURL(dirname(archived.compiled) + '/');
+    const sourceRoot = archived.map.sourceRoot ? new URL(archived.map.sourceRoot.replace(/\/?$/, '/'), base) : base;
+    const sources = archived.map.sources.map(source => fileURLToPath(new URL(source, sourceRoot)));
+    assert.ok(sources.includes(resolve('packages/roam/src/cli-entry.ts')));
+    const events = readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.deepEqual(events.map(event => [event.kind, event.action]), [['roam', 'build']]);
+  } finally {
+    run(`const { cleanupLocalTestBundles } = await import(${JSON.stringify(helper)}); await cleanupLocalTestBundles();`);
+  }
 });
 
 test('all test code and fixtures use recorder-aware bundle helpers', () => {

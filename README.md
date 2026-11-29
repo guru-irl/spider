@@ -1,7 +1,5 @@
 # ![spider](docs/assets/readme/banner.png)
 
-**Give pi a memory and a team.**
-
 Spider is an extension for the [pi coding agent](https://github.com/earendil-works/pi).
 It helps you keep project knowledge between sessions, split work among agents,
 and see what each one is doing. Use it in your terminal or add
@@ -40,17 +38,20 @@ Herdr is optional.
 
 ### Move a running session between machines (preview)
 
-Use `spider roam relocate` to move a running pi session to another machine and
-back. If you started a session on your laptop and want it to run on another
-machine, you can move the session instead of opening a new chat.
+Use `spider roam relocate` on your Mac (the roaming hub in this preview) to
+move a running pi session to another machine and back. If you started a
+session on your laptop and want it to run on another machine, you can move the
+session instead of opening a new chat.
 
 Sessions on different machines can message one another. You can also stop a
-session that lives on another machine with `spider roam stop`.
+session that lives on another machine with `spider roam stop`; add `--now` to
+stop it immediately instead of gracefully, and run `spider roam start` to
+start it again.
 
 ![Herdr showing sessions grouped by machine and a pane on another machine](docs/assets/readme/roaming.png)
 
-Roaming needs Herdr on each machine and SSH connectivity between machines.
-Upgrade all roaming machines together. If a move needs recovery, read the
+Roaming needs Herdr on each machine, and your Mac's Herdr must reach each
+machine over SSH. Upgrade all roaming machines together. If a move needs recovery, read the
 [roaming reference](docs/reference.md#roaming-preview) before using
 `spider roam set-home <session> <machine> --force`.
 

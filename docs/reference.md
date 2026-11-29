@@ -363,13 +363,13 @@ See the [Herdr requirements](guide/herdr.md#requirements) for supported `hc` and
 
 ### Roaming preview
 
-Roaming is disabled by default. It requires Herdr on each machine and SSH connectivity between machines. Upgrade all roaming machines together.
+Roaming is disabled by default; `spider roam enable` turns it on. It requires Herdr on each machine, and your Mac's Herdr must reach each machine over SSH. Upgrade all roaming machines together.
 
-Use `spider roam relocate <session> <machine>` from the Mac to move a running session. To bring it back, use the same command with `mac` as the destination. Herdr switches between a native pane and a remote view as described under [Cross-machine panes](guide/herdr.md#hand-started-agents-and-remote-views). If a move pauses, follow its recovery instructions rather than copying the transcript or opening a second copy.
+Use `spider roam relocate <session> <machine>` on your Mac (the roaming hub in this preview) to move a running session. To bring it back, use the same command with `mac` as the destination. Herdr switches between a native pane and a remote view as described under [Cross-machine panes](guide/herdr.md#hand-started-agents-and-remote-views). If a move pauses, follow its recovery instructions rather than copying the transcript or opening a second copy.
 
 `spider roam set-home <session> <machine> --force` is a recovery command, not a way to move a running session. Follow the diagnostic guidance first. Confirm which machine owns the session and that no competing copy can run before reassigning its home.
 
-Sessions on different machines can message one another. `spider roam stop <session>` stops a session on another machine. Run `spider roam --help` for the shell controls or `spider roam doctor` for diagnostics. See the [roaming upgrade guide](guide/roaming-upgrade.md) before upgrading an existing deployment.
+Sessions on different machines can message one another. `spider roam stop <session>` stops a session on another machine gracefully; add `--now` to stop it immediately. `spider roam start <session>` starts it again. Run `spider roam --help` for the shell controls or `spider roam doctor` for diagnostics. See the [roaming upgrade guide](guide/roaming-upgrade.md) before upgrading an existing deployment.
 
 ## Troubleshooting
 

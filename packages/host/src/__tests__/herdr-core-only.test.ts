@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { afterEach, expect, test, vi } from 'vitest';
-import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { join, resolve } from 'node:path';
@@ -138,6 +138,15 @@ test('malformed full-mode app configuration never falls back to core-only', asyn
   expect(f.mount.execution().remote).toBeUndefined();
   expect(app.mock.calls.length).toBe(0);
   expect(f.notices).toHaveLength(1);
+}, 5000);
+
+test('an existing mode 0755 Herdr state directory mounts without a pane error', async () => {
+  const f = await fixture(), directory = join(f.globalRoot, 'herdr');
+  await chmod(directory, 0o755);
+  await f.emit('session_start', { reason: 'startup' });
+  expect(f.mount.enabled()).toBe(true);
+  expect(f.errors).toEqual([]);
+  expect(f.notices).toEqual([]);
 }, 5000);
 
 test('core-only never constructs AppClient', async () => {

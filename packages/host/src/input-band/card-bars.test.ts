@@ -174,9 +174,9 @@ describe("solid tool title pills", () => {
 describe("transcript card bars", () => {
   it("aligns the sent-message bar and caret with card content", () => {
     const rows = new UserMessageComponent("Hello").render(64);
-    expect(rows[0]).toContain(theme.fg("accent", "▗"));
-    expect(stripTerminalSequences(rows[1]).trimEnd()).toBe("▐ ❯ Hello");
-    expect(rows[2]).toContain(theme.fg("accent", "▝"));
+    expect(rows[0]).toContain(theme.fg("accent", "▖"));
+    expect(stripTerminalSequences(rows[1]).trimEnd()).toBe("▌ ❯ Hello");
+    expect(rows[2]).toContain(theme.fg("accent", "▘"));
     expect(rows.every(row => visibleWidth(row) === 64)).toBe(true);
   });
   it("translates sent-message clicks to the rendered Markdown and leaves other clicks unhandled", () => {

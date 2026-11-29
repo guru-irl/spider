@@ -1,18 +1,25 @@
 import {
   AssistantMessageComponent, BranchSummaryMessageComponent, CompactionSummaryMessageComponent,
   CustomEditor, CustomMessageComponent, InteractiveMode, SkillInvocationMessageComponent, Theme,
-  ToolExecutionComponent, UserMessageComponent, getMarkdownTheme, initTheme,
+  ToolExecutionComponent, UserMessageComponent, getMarkdownTheme, getSelectListTheme, initTheme,
+  type MessageRenderer,
 } from "@earendil-works/pi-coding-agent";
 import {
-  Box, Container, Markdown, Spacer, Text, stripTerminalSequences, visibleWidth,
+  Box, Container, KeybindingsManager, Markdown, Spacer, Text, TruncatedText, TUI_KEYBINDINGS,
+  getKeybindings, setKeybindings, stripTerminalSequences, visibleWidth,
   type Component, type TUI, type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { flushLeft, type IconStyle } from "@spider/ui";
 import { renderCommandOutput, renderEscalationMessage, renderOrganismEntry, renderSpiderCall, renderSubagentDone } from "../render-result.js";
 import { withIntercomCards } from "../intercom-cards.js";
+import { registerDecisionAnswerBand } from "../decisions/answer-band.js";
 import { withClickExpansion } from "../message-click-expansion.js";
 import { installCompactionCard } from "./compaction-card.js";
+import { installCacheMissNotice } from "./cache-miss.js";
+import { createBandEditor } from "./editor.js";
+import { installPendingBands } from "./pending.js";
+import { installMoonStatus } from "./status.js";
 import { installTranscriptBands } from "./transcript.js";
 import { createHalfBox } from "./box.js";
 import glass from "../../../herdr/assets/themes/dracula-plus-glass.json" with { type: "json" };
@@ -21,7 +28,7 @@ const colors = Object.fromEntries(Object.entries(glass.colors).map(([role, value
 const theme = new Theme(colors as ConstructorParameters<typeof Theme>[0], colors as ConstructorParameters<typeof Theme>[1], "truecolor");
 const host = { AssistantMessageComponent, BranchSummaryMessageComponent, CompactionSummaryMessageComponent,
   CustomEditor, CustomMessageComponent, InteractiveMode, SkillInvocationMessageComponent, ToolExecutionComponent, UserMessageComponent,
-  Box, Markdown, Spacer, Text };
+  Box, Markdown, Spacer, Text, TruncatedText };
 const width = 90;
 const plain = (rows: readonly string[]) => rows.map(row => stripTerminalSequences(row).trimEnd());
 const report = { status: "completed", memoryStaged: 1, skillsQueued: 0, skillsStaged: 0, todosAdded: 4,
@@ -34,7 +41,7 @@ let dispose: (() => void)[] = [];
 beforeEach(() => { initTheme("dark", false); });
 afterEach(() => { for (const stop of dispose.splice(0).reverse()) stop(); });
 
-type Kind = "organism" | "intercom" | "compaction" | "done" | "command" | "escalation" | "tool" | "user" | "assistant" | "thinking" | "branch" | "skill";
+type Kind = "organism" | "intercom" | "compaction" | "done" | "command" | "escalation" | "tool" | "read" | "user" | "assistant" | "thinking" | "branch" | "skill" | "decision";
 function frame(style: IconStyle = "nerd") {
   const opens: unknown[] = [];
   dispose.push(installCompactionCard(host, { theme: () => theme, iconStyle: () => style, model: () => undefined,
@@ -49,6 +56,8 @@ function frame(style: IconStyle = "nerd") {
     "spider.command": withClickExpansion((message, options, t) => renderCommandOutput(message, options, t, style)),
     "spider.escalation": (message: any, options: any, t: any) => renderEscalationMessage(message, options, t, style),
   };
+  registerDecisionAnswerBand({ registerMessageRenderer: (name: string, render: MessageRenderer) => { renderers[name] = render; } },
+    { inputBand: () => true, iconStyle: () => style });
   const chat = new Container();
   const mode = Object.assign(Object.create(InteractiveMode.prototype), {
     runtimeHost: { session: { extensionRunner: { getEntryRenderer: () => (entry: unknown, options: any, t: unknown) => renderOrganismEntry(entry, options, t, style),
@@ -72,13 +81,23 @@ function frame(style: IconStyle = "nerd") {
       chat.addChild(new AssistantMessageComponent(message, false, undefined, "", 0));
     } else if (kind === "user") {
       mode.addMessageToChat({ role: "user", content: "User reply", timestamp: 0 });
+    } else if (kind === "decision") {
+      mode.addMessageToChat({ role: "custom", customType: "spider.decision", content: "", display: true, timestamp: 0,
+        details: { title: "Release plan", answer: { kind: "options", labels: ["Publish"] } } });
     } else if (kind === "tool") {
       const args = { action: "exec", language: "shell", code: "list project files" };
       const tool = new ToolExecutionComponent("spider", "id", args, {}, {
         renderCall: () => flushLeft(renderSpiderCall(args, theme, { args, iconStyle: style })),
         renderResult: () => new Text("completed", 0, 0),
       }, { requestRender() {} } as unknown as TUI, "/project");
-      tool.updateResult({ content: [], isError: false });
+      tool.updateResult({ content: [], details: { exitCode: 0 }, isError: false });
+      chat.addChild(tool);
+    } else if (kind === "read") {
+      const tool = new ToolExecutionComponent("read", "read", { path: "guide.md" }, {}, {
+        renderCall: () => new Text("read guide.md", 0, 0),
+        renderResult: () => new Text("Release checklist", 0, 0),
+      }, { requestRender() {} } as unknown as TUI, "/project");
+      tool.updateResult({ content: [], details: undefined, isError: false });
       chat.addChild(tool);
     } else {
       const types = { intercom: "intercom_message", done: "spider.subagent_done", command: "spider.command", escalation: "spider.escalation" } as const;
@@ -92,7 +111,62 @@ function frame(style: IconStyle = "nerd") {
   return { chat, mode, add, opens };
 }
 
-const cards: Kind[] = ["organism", "intercom", "compaction", "done", "command", "escalation"];
+it("paints every existing transcript and input bar on the left half of column zero", async () => {
+  const { chat, mode, add } = frame();
+  dispose.push(installCacheMissNotice(host, { theme: () => theme, iconStyle: () => "nerd", model: () => undefined }));
+  dispose.push(installPendingBands(host, () => theme, () => "nerd"));
+  dispose.push(installMoonStatus(host, () => theme, () => "nerd", () => ({ label: "Test model" })));
+  const tui = { terminal: { rows: 24 }, requestRender() {} } as unknown as TUI;
+  const editorTheme = { borderColor: (text: string) => text, selectList: getSelectListTheme() };
+  const storedKeys = getKeybindings();
+  const keys = new KeybindingsManager({ ...TUI_KEYBINDINGS, "app.interrupt": { defaultKeys: "escape" } });
+  setKeybindings(keys);
+  dispose.push(() => setKeybindings(storedKeys));
+  const editor = new (createBandEditor(CustomEditor))(tui, editorTheme, keys as unknown as ConstructorParameters<typeof CustomEditor>[2], () => theme);
+  editor.setText("Draft prompt");
+  Object.assign(mode, {
+    isInitialized: true, ui: tui, options: { tuiMode: "fullscreen" }, programStatus: { handleEvent() {} }, footer: { invalidate() {} },
+    defaultEditor: editor, editor, statusContainer: new Container(), getAppKeyDisplay: () => "alt+up",
+    pendingBashComponents: [], compactionQueuedMessages: [],
+  });
+  Object.assign(mode.runtimeHost.session, { getSteeringMessages: () => ["Queued prompt"], getFollowUpMessages: () => [] });
+  Object.assign(mode.runtimeHost.session.settingsManager, { getShowTerminalProgress: () => false });
+  mode.updatePendingMessagesDisplay();
+  dispose.push(() => mode.activeStatusIndicator?.dispose());
+  await mode.handleEvent({ type: "compaction_start", reason: "manual" });
+
+  const kinds = ["tool", "user", "read", "intercom", "organism", "done", "escalation", "command", "decision", "compaction", "branch", "skill"] as const;
+  for (const kind of kinds) add(kind);
+  chat.addChild(new CustomMessageComponent({ role: "custom", customType: "notice", content: "Pi custom notice", display: true, timestamp: 0 }, undefined));
+  chat.addChild(new AssistantMessageComponent({ ...response, stopReason: "aborted" }, false, undefined, "", 1));
+  mode.addCacheMissNotice({ missedTokens: 240_000, missedCost: 1.23, idleMs: 90 * 60_000, modelChanged: false });
+
+  const queueAndEditor = new Container();
+  queueAndEditor.addChild(mode.pendingMessagesContainer);
+  queueAndEditor.addChild(editor);
+  const transcript = chat.render(width);
+  const running = (mode.statusContainer as Container).render(width);
+  const input = queueAndEditor.render(width);
+  const rows = [...transcript, ...running, ...input];
+  const titles = ["exec", "User reply", "read guide.md", "intercom", "completed · 1 memories", "Build completed.", "escalation", "Command completed.",
+    "Release plan:", "compaction", "Branch summary", "[skill]", "Pi custom notice", "compacting", "Queued prompt", "Draft prompt"];
+  const prefixes = titles.map(title => {
+    const row = rows.find(row => stripTerminalSequences(row).includes(title));
+    // The first cell paints only the left half. The background starts at cell
+    // one, whose blank keeps the first content cell at column two or later.
+    const painted = row?.replace(/^\x1b\]133;A\x07/u, "");
+    return [title, painted ? /^\x1b\[38;2;\d+;\d+;\d+m(.)\x1b\[39m\x1b\[48;2;\d+;\d+;\d+m /u.exec(painted)?.[1] : "missing"];
+  });
+  expect(prefixes).toEqual(titles.map(title => [title, "▌"]));
+  expect(plain(input).slice(1, 5)).toEqual([
+    "▌ \u{F051F}  Queued prompt", `▘${"▀".repeat(width - 1)}`, `▖${"▄".repeat(width - 1)}`, "▌ Draft prompt",
+  ]);
+  expect(plain(transcript).filter(row => /Operation aborted|Cache miss/u.test(row))).toEqual([
+    " \u{F0156}  Operation aborted", " \u{F1640}  Cache miss · 90m idle · 240k tokens re-billed",
+  ]);
+});
+
+const cards: Kind[] = ["organism", "intercom", "compaction", "done", "command", "escalation", "decision"];
 const boxed: Kind[] = [...cards, "tool", "user"];
 const pairs = boxed.flatMap(first => boxed.map(second => [first, second] as const));
 it.each(pairs)("joins %s to %s in one row using both padding halves", (first, second) => {
@@ -101,24 +175,20 @@ it.each(pairs)("joins %s to %s in one row using both padding halves", (first, se
   f.add(second);
   const painted = f.chat.render(width);
   const rows = plain(painted);
-  const cap = first === "user" ? "▝" : "▘";
-  const lip = second === "user" ? "▗" : "▖";
-  const seam = first === "user" ? second === "user" ? "▐" : "▞" : second === "user" ? "▚" : "▌";
-  const bar = second === "user" ? "▐" : "▌";
-  const bottom = rows.indexOf(seam + "▀".repeat(width - 1));
+  const bottom = rows.indexOf(`▌${"▀".repeat(width - 1)}`);
   expect(bottom).toBeGreaterThanOrEqual(0);
-  expect(rows[bottom + 1]).toMatch(new RegExp(`^${bar} `, "u"));
+  expect(rows[bottom + 1]).toMatch(/^▌ /u);
   const g = frame(); g.add(second);
   const secondAlone = g.chat.render(width);
   const ink = (row: string, glyph: string) => row.match(new RegExp(`\\x1b\\[(38;[\\d;]+)m${glyph}`, "u"))?.[1];
   const edge = (rows: readonly string[], glyph: string) => rows.find(row => plain([row])[0]!.startsWith(glyph))!;
-  const upperInk = ink(edge(firstAlone, cap), "▀");
-  const lowerInk = ink(edge(secondAlone, lip), "▄");
+  const upperInk = ink(edge(firstAlone, "▘"), "▀");
+  const lowerInk = ink(edge(secondAlone, "▖"), "▄");
   expect(upperInk).toBeDefined();
   expect(lowerInk).toBeDefined();
   expect(painted[bottom]).toContain(`\x1b[${upperInk}m\x1b[48${lowerInk!.slice(2)}m▀`);
-  expect(ink(painted[bottom]!, seam)).toBe(ink(edge(firstAlone, cap), cap));
-  expect(ink(painted[bottom + 1]!, bar)).toBe(ink(edge(secondAlone, bar), bar));
+  expect(ink(painted[bottom]!, "▌")).toBe(ink(edge(firstAlone, "▘"), "▘"));
+  expect(ink(painted[bottom + 1]!, "▌")).toBe(ink(edge(secondAlone, "▌"), "▌"));
 });
 
 it.each([["user", "assistant"], ["assistant", "user"]] as const)("uses the half edge between %s and %s", (first, second) => {
@@ -130,11 +200,11 @@ it.each([["user", "assistant"], ["assistant", "user"]] as const)("uses the half 
   expect(band).toBeGreaterThanOrEqual(0);
   expect(text).toBeGreaterThanOrEqual(0);
   if (first === "user") {
-    expect(rows.slice(band + 1, text)).toEqual([`▝${"▀".repeat(width - 1)}`]);
+    expect(rows.slice(band + 1, text)).toEqual([`▘${"▀".repeat(width - 1)}`]);
   } else {
-    expect(rows.slice(text + 1, band)).toEqual([`▗${"▄".repeat(width - 1)}`]);
+    expect(rows.slice(text + 1, band)).toEqual([`▖${"▄".repeat(width - 1)}`]);
   }
-  expect(painted[band]).toContain(theme.fg("accent", "▐"));
+  expect(painted[band]).toContain(theme.fg("accent", "▌"));
 });
 
 it("preserves sent-message OSC markers and mouse hits when its top edge is joined", () => {
@@ -148,7 +218,7 @@ it("preserves sent-message OSC markers and mouse hits when its top edge is joine
   const painted = f.chat.render(width);
   const rows = plain(painted);
   const y = rows.findIndex(row => row.includes("User reply"));
-  expect(rows[y - 1]).toBe(`▚${"▀".repeat(width - 1)}`);
+  expect(rows[y - 1]).toBe(`▌${"▀".repeat(width - 1)}`);
   expect(painted[y]).toContain("\x1b]133;A\x07");
   expect(painted[y + 1]).toContain("\x1b]133;B\x07\x1b]133;C\x07");
   const click = (x: number): TuiMouseEvent => ({ type: "click", button: "left", x, y, width,
@@ -163,7 +233,7 @@ it("keeps the compaction open action after a joined sent-message band", () => {
   const rows = plain(f.chat.render(width));
   const y = rows.findIndex(row => row.includes("compaction"));
   const x = visibleWidth(rows[y]!.slice(0, rows[y]!.indexOf("open ↗")));
-  expect(rows[y - 1]).toBe(`▞${"▀".repeat(width - 1)}`);
+  expect(rows[y - 1]).toBe(`▌${"▀".repeat(width - 1)}`);
   expect(f.chat.handleMouse({ type: "click", button: "left", x, y, width, height: rows.length,
     screenX: x, screenY: y, shift: false, alt: false, ctrl: false })).toMatchObject({ handled: true });
   expect(f.opens).toHaveLength(1);

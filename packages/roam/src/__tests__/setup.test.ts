@@ -79,7 +79,7 @@ it.each(["old DB", "future DB", "populated schema-0 DB", "unsafe mode", "link", 
         const db = openDb(sentinel);
         if (kind !== "unsafe mode") db.exec("CREATE TABLE original (value TEXT); INSERT INTO original VALUES ('kept')");
         db.pragma(`user_version = ${kind === "old DB" ? 13 : kind === "future DB" ? 15 : 0}`); db.close();
-        if (kind === "unsafe mode") chmodSync(sentinel, 0o644);
+        if (kind === "unsafe mode") chmodSync(sentinel, 0o664);
       }
     } else if (kind === "foreign Herdr config") {
       mkdirSync(f.file("herdr"), { recursive: true, mode: 0o700 });
@@ -99,7 +99,7 @@ it.each(["old DB", "future DB", "populated schema-0 DB", "unsafe mode", "link", 
     if (kind === "missing published routes") expect(existsSync(f.file("roam/intercom-v0.json"))).toBe(false);
   });
 
-it("does not create SQLite sidecars while verifying a closed database", async () => {
+it("preserves existing Pi settings, machine identity, and a populated 0644 database", async () => {
   const f = fixture(), machineId = loadMachineIdentity(f.root), file = f.file("spider.db");
   writeFileSync(file, "", { mode: 0o600 });
   const db = openDb(file);
@@ -107,13 +107,21 @@ it("does not create SQLite sidecars while verifying a closed database", async ()
     migrate(db, "global", { globalRoot: f.root, machineId });
     db.prepare("INSERT INTO message_mirror (to_session, body, created_at) VALUES (?, ?, ?)").run("recipient", "keep this mail", 1);
   } finally { db.close(); }
-  const before = readFileSync(file);
+  chmodSync(file, 0o644);
+  const settings = f.file("config.json");
+  save(settings, { theme: "dark" });
+  chmodSync(settings, 0o644);
+  const existing = [file, settings, f.file("roam/machine.json")];
+  const modes = () => existing.map(path => lstatSync(path).mode & 0o7777);
+  const bytes = () => existing.map(path => readFileSync(path));
+  const before = bytes();
   const sidecars = [`${file}-wal`, `${file}-shm`];
   expect(sidecars.map(existsSync)).toEqual([false, false]);
-  expect(await setupHub(f.root, { hc: f.binary }, f.env)).toMatchObject({ code: 0, value: { machineId } });
-  expect(await setupHub(f.root, {}, f.env)).toMatchObject({ code: 0, value: { machineId } });
+  expect(await setupHub(f.root, { hc: f.binary }, f.env)).toMatchObject({ code: 0, reason: "setup-complete", value: { machineId } });
+  expect(await setupHub(f.root, {}, f.env)).toMatchObject({ code: 0, reason: "setup-complete", value: { machineId } });
   expect(sidecars.map(existsSync)).toEqual([false, false]);
-  expect(readFileSync(file)).toEqual(before);
+  expect(bytes()).toEqual(before);
+  expect(modes()).toEqual([0o644, 0o644, 0o600]);
 });
 
 it("prepares only the claimed box and verifies enabled replay without rewriting it", async () => {

@@ -508,17 +508,23 @@ it("uses the replicated global home to resolve an unlogged todo collision", asyn
   expect(destination.db.prepare("SELECT uuid, text FROM todos").all()).toEqual([{ uuid: "todo-a", text: "portable" }]);
 }, 5000);
 
-it("an unavailable global home quarantines an unlogged todo collision", async () => {
-  const { destination, request } = await stagedImport();
+it.each([
+  { readable: true, code: 1, reason: "Roaming todo collision between local-todo and todo-a" },
+  { readable: false, code: 3, reason: "Agent operation failed" },
+])("keeps an unlogged todo collision intact when the home is absent or unreadable (readable: $readable)", async ({ readable, code, reason }) => {
+  const { destination, request, installedFile } = await stagedImport();
+  if (readable) {
+    const global = fixture("global");
+    const open = destination.ports.openStore;
+    destination.ports.openStore = key => key === "global" ? global.ports.openStore(key) : open(key);
+  }
   const row = destination.db.prepare("INSERT INTO todos(uuid, session_id, seq, text, created_at) VALUES ('local-todo', 'session-a', 1, 'local', 1)").run();
   destination.db.prepare("INSERT INTO todos_fts(rowid, text) VALUES (?, 'local')").run(row.lastInsertRowid);
-  const result = await handleAgentOperation(request, destination.ports);
-  expect(result.code).toBe(1);
-  expect(result.reason).toContain("local-todo");
-  expect(result.reason).toContain("todo-a");
+  expect(await handleAgentOperation(request, destination.ports)).toMatchObject({ code, reason });
   expect(destination.db.prepare("SELECT uuid, text FROM todos").all()).toEqual([{ uuid: "local-todo", text: "local" }]);
   expect(destination.db.prepare("SELECT * FROM roam_cursors").all()).toEqual([]);
   expect(destination.db.prepare("SELECT * FROM roam_receipts").all()).toEqual([]);
+  expect(existsSync(installedFile)).toBe(true);
 }, 5000);
 
 it("a batch near the peer quota is refused before validation", async () => {

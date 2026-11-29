@@ -10,9 +10,29 @@ import { isMachineId } from "./machine-id";
 import { readLocalIdentity } from "./runtime";
 
 const LEGACY_JOURNAL_MAX_BYTES = 64 * 1024 * 1024;
+const MAX_EVIDENCE_ENTRIES = 1024;
 
+const directoryIdentity = (stat: BigIntStats): string =>
+  [stat.dev, stat.ino, stat.mode & 0o170000n, stat.uid].join(":");
 const stamp = (stat: BigIntStats): string =>
   [stat.dev, stat.ino, stat.mode, stat.uid, stat.nlink, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
+
+function statIfPresent(file: string): BigIntStats | null {
+  try { return lstatSync(file, { bigint: true }); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
+}
+
+function readEntryNames(file: string, limit: number): string[] {
+  const directory = opendirSync(file, { bufferSize: 1 }), names: string[] = [];
+  try {
+    let entry;
+    while ((entry = directory.readSync()) !== null) {
+      if (names.length >= limit) throw new Error("Evidence entry limit");
+      names.push(entry.name);
+    }
+  } finally { directory.closeSync(); }
+  return names.sort();
+}
 
 class EvidenceChanged extends Error {
   readonly code = "legacy-evidence-changed";
@@ -40,11 +60,17 @@ function verifyMissingLegacyDirectory(file: string): void {
   }
 }
 
-/** Pin and recheck all ancestors around path-based reads; never create or repair them. */
+/**
+ * Pin directory identity around path-based reads. An unrelated child can change
+ * the directory's metadata without replacing it. This guards concurrent
+ * legitimate processes, such as an old agent moving its own files. It does not
+ * defend against a hostile local user swapping and restoring an ancestor
+ * outside Spider's control between checks.
+ */
 function withPinnedLegacyDirectory<T>(file: string, expected: BigIntStats, observe: () => T): T {
   const root = parse(file).root, parts = file.slice(root.length).split(sep).filter(Boolean);
   if (parts.length > 128) throw new Error("Evidence ancestor limit");
-  const anchors: Array<{ path: string; fd: number; info: BigIntStats }> = [];
+  const anchors: Array<{ path: string; fd: number; identity: string }> = [];
   try {
     let current = root;
     for (const part of ["", ...parts]) {
@@ -52,23 +78,15 @@ function withPinnedLegacyDirectory<T>(file: string, expected: BigIntStats, obser
       const info = lstatSync(current, { bigint: true });
       if (!info.isDirectory() || info.isSymbolicLink() || realpathSync(current) !== current) throw new Error("Unsafe evidence ancestor");
       const fd = openSync(current, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-      anchors.push({ path: current, fd, info });
-      if (stamp(fstatSync(fd, { bigint: true })) !== stamp(info)) throw new EvidenceChanged();
+      anchors.push({ path: current, fd, identity: directoryIdentity(info) });
     }
-    if (stamp(anchors[anchors.length - 1].info) !== stamp(expected)) throw new EvidenceChanged();
+    if (anchors[anchors.length - 1].identity !== directoryIdentity(expected)) throw new EvidenceChanged();
     const verify = () => {
-      for (const anchor of anchors) if (stamp(fstatSync(anchor.fd, { bigint: true })) !== stamp(anchor.info) ||
-          stamp(lstatSync(anchor.path, { bigint: true })) !== stamp(anchor.info) || realpathSync(anchor.path) !== anchor.path)
+      for (const { path, fd, identity } of anchors) if (directoryIdentity(fstatSync(fd, { bigint: true })) !== identity ||
+          directoryIdentity(lstatSync(path, { bigint: true })) !== identity || realpathSync(path) !== path)
         throw new EvidenceChanged();
     };
-    if (process.platform === "linux") {
-      // Linux can coalesce timestamps within one tick; age the initial stamps
-      // before observing so a swap-and-restore cannot retain the same tick.
-      const newest = anchors.reduce((latest, { info }) => [latest, info.mtimeNs, info.ctimeNs].reduce((a, b) => a > b ? a : b), 0n);
-      const age = Number(BigInt(Date.now()) * 1_000_000n - newest) / 1_000_000;
-      if (age < -1000) throw new Error("Evidence timestamp unavailable");
-      if (age < 50) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(50, Math.ceil(50 - age))); verify(); }
-    }
+    verify();
     const result = observe(); verify(); return result;
   } finally { for (const anchor of anchors.reverse()) closeSync(anchor.fd); }
 }
@@ -88,22 +106,40 @@ class MarkerObservation {
   private readonly hash = createHash("sha256");
   private readonly findings = new Set<string>();
   private readonly unknown = new Set<string>();
+  private readonly evidence = new Map<string, string | null>();
+  private readonly directoryEntries = new Map<string, string[]>();
   private count = 0;
 
   private record(label: string, value: string): void { this.hash.update(label).update("\0").update(value).update("\n"); }
-  private stat(file: string, label: string, contentStable = true): BigIntStats | null {
+  private stat(file: string, label: string, kind: "evidence" | "ancestor" = "evidence"): BigIntStats | null {
+    const stat = statIfPresent(file);
+    const value = stat ? (kind === "ancestor" ? directoryIdentity(stat) : stamp(stat)) : null;
+    if (kind === "evidence") {
+      const before = this.evidence.get(file);
+      if (before !== undefined && before !== value) throw new EvidenceChanged();
+      this.evidence.set(file, value);
+    }
+    this.record(label, value ?? "absent");
+    return stat;
+  }
+  private withStableEvidence(observe: () => void): void {
     try {
-      const stat = lstatSync(file, { bigint: true });
-      this.record(label, contentStable ? stamp(stat) : [stat.dev, stat.ino, stat.mode, stat.uid].join(":"));
-      return stat;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      this.record(label, "absent");
-      return null;
+      observe();
+      for (const [file, before] of this.evidence) {
+        const after = statIfPresent(file);
+        if ((after ? stamp(after) : null) !== before) throw new EvidenceChanged();
+        const names = this.directoryEntries.get(file);
+        if (!names) continue;
+        const afterNames = readEntryNames(file, names.length);
+        if (names.length !== afterNames.length || names.some((name, i) => name !== afterNames[i])) throw new EvidenceChanged();
+      }
+    } finally {
+      this.evidence.clear();
+      this.directoryEntries.clear();
     }
   }
-  private directory(file: string, label: string, privateMode: boolean, contentStable = true): BigIntStats | null {
-    const stat = this.stat(file, label, contentStable);
+  private directory(file: string, label: string, privateMode: boolean, kind: "evidence" | "ancestor" = "evidence"): BigIntStats | null {
+    const stat = this.stat(file, label, kind);
     if (!stat) { verifyMissingLegacyDirectory(file); return null; }
     const mode = stat.mode & 0o7777n;
     if (!stat.isDirectory() || stat.isSymbolicLink() || !owned(stat) || realpathSync(file) !== file ||
@@ -123,18 +159,12 @@ class MarkerObservation {
       if (queue && (!queue.isFile() || queue.isSymbolicLink() || !owned(queue) || queue.nlink !== 1n ||
           process.platform !== "win32" && (queue.mode & 0o022n) !== 0n)) throw new Error("Unsafe pair queue");
       if (queue) this.findings.add("legacy intercom pair state");
-      const entries = opendirSync(file, { bufferSize: 1 }), names: string[] = [];
-      try {
-        let entry;
-        while ((entry = entries.readSync()) !== null) {
-          if (++this.count > 1024) throw new Error("Evidence entry limit");
-          names.push(entry.name);
-        }
-      } finally { entries.closeSync(); }
-      for (const name of names.sort()) {
+      const names = readEntryNames(file, MAX_EVIDENCE_ENTRIES - this.count);
+      this.count += names.length;
+      this.directoryEntries.set(file, names);
+      for (const name of names) {
         const child = join(file, name), childLabel = `${label}/${name}`, current = this.stat(child, childLabel);
         if (!current) throw new Error("Evidence entry disappeared");
-        if (pairRoot && name === "queue.db" && (!queue || stamp(queue) !== stamp(current))) throw new Error("Pair queue changed");
         if (pairRoot && ["queue.db-wal", "queue.db-shm", "queue.db-journal"].includes(name) && !queue)
           this.unknown.add("legacy intercom queue sidecar without queue");
         this.findings.add(pairNamespace ? "legacy intercom pair state" : "legacy intercom route ledger");
@@ -143,25 +173,22 @@ class MarkerObservation {
           throw new Error("Unsafe evidence entry");
         if (current.isDirectory()) this.scan(child, childLabel, privateMode, false, depth + 1, pairNamespace);
       }
-      const after = this.stat(file, `${label}/after`);
-      if (!after || stamp(after) !== stamp(before) || stamp(fstatSync(fd, { bigint: true })) !== stamp(before))
-        throw new Error("Evidence directory changed");
+      if (stamp(fstatSync(fd, { bigint: true })) !== stamp(before)) throw new EvidenceChanged();
     } finally { closeSync(fd); }
   }
   root(root: string): void {
     if (!isAbsolute(root) || resolve(root) !== root) { this.unknown.add("legacy intercom root unavailable"); return; }
     try {
-      const rootBefore = this.directory(root, "root", false, false);
+      const rootBefore = this.directory(root, "root", false, "ancestor");
       if (!rootBefore) return;
       withPinnedLegacyDirectory(root, rootBefore, () => {
-        const roam = join(root, "roam"), roamBefore = this.directory(roam, "roam", true, false);
-        if (roamBefore) withPinnedLegacyDirectory(roam, roamBefore, () => {
+        const roam = join(root, "roam"), roamBefore = this.directory(roam, "roam", true, "ancestor");
+        if (roamBefore) withPinnedLegacyDirectory(roam, roamBefore, () => this.withStableEvidence(() => {
           const configFile = join(roam, "config.json"), before = this.stat(configFile, "config");
           if (before) {
             if (!before.isFile() || before.isSymbolicLink() || !owned(before) || before.nlink !== 1n || before.size > 1_048_576n ||
                 process.platform !== "win32" && (before.mode & 0o7777n) !== 0o600n) throw new Error("Unsafe roaming configuration");
-            const config = readLocalIdentity(root), after = this.stat(configFile, "config/after");
-            if (!after || stamp(after) !== stamp(before)) throw new Error("Roaming configuration changed");
+            const config = readLocalIdentity(root);
             if (config.intercom.enabled || config.intercom.routes.length > 0 || config.intercom.mode === "peers" || config.intercom.connector)
               this.findings.add("legacy intercom configuration");
             this.record("intercom-config", JSON.stringify([config.intercom.enabled, config.intercom.mode, config.intercom.routes.length, !!config.intercom.connector]));
@@ -173,7 +200,7 @@ class MarkerObservation {
                 process.platform !== "win32" && (socket.mode & 0o7777n) !== 0o600n) throw new Error("Unsafe pair socket");
             this.findings.add("legacy intercom move socket");
           }
-        });
+        }));
       });
     } catch { this.unknown.add("legacy intercom paths or configuration unavailable"); }
     this.routeLedger(root);
@@ -181,21 +208,23 @@ class MarkerObservation {
   routeLedger(parent: string): void {
     try {
       if (!isAbsolute(parent) || resolve(parent) !== parent) throw new Error("Unsafe route root");
-      const before = this.directory(parent, "route-root", false, false);
+      const before = this.directory(parent, "route-root", false, "ancestor");
       if (!before) return;
-      withPinnedLegacyDirectory(parent, before, () => this.scan(join(parent, "intercom-routes"), "intercom-routes", false, false));
+      withPinnedLegacyDirectory(parent, before, () => this.withStableEvidence(() => {
+        this.scan(join(parent, "intercom-routes"), "intercom-routes", false, false);
+      }));
     } catch { this.unknown.add("legacy intercom route ledger unavailable"); }
   }
   journal(root: string): Db | undefined {
     if (!isAbsolute(root) || resolve(root) !== root) throw new Error("Unsafe journal root");
     const opened: { snapshot?: Db } = {};
     try {
-      const rootBefore = this.directory(root, "journal-root", false, false);
+      const rootBefore = this.directory(root, "journal-root", false, "ancestor");
       if (!rootBefore) return undefined;
       withPinnedLegacyDirectory(root, rootBefore, () => {
-        const roam = join(root, "roam"), roamBefore = this.directory(roam, "journal-directory", true, false);
+        const roam = join(root, "roam"), roamBefore = this.directory(roam, "journal-directory", true, "ancestor");
         if (!roamBefore) return;
-        withPinnedLegacyDirectory(roam, roamBefore, () => {
+        withPinnedLegacyDirectory(roam, roamBefore, () => this.withStableEvidence(() => {
           const file = join(roam, "journal.db"), suffixes = ["", "-wal", "-shm", "-journal"];
           const before = suffixes.map(suffix => this.stat(file + suffix, `journal${suffix}`));
           for (const info of before) if (info && (!info.isFile() || info.isSymbolicLink() || !owned(info) || info.nlink !== 1n ||
@@ -206,12 +235,7 @@ class MarkerObservation {
           if (!before[0]) return;
           opened.snapshot = openDiagnosticSnapshot(file);
           if (!opened.snapshot) throw new Error("Journal disappeared");
-          for (let index = 0; index < suffixes.length; index++) {
-            const previous = before[index], after = this.stat(file + suffixes[index], `journal${suffixes[index]}/after`);
-            if ((previous === null) !== (after === null) || previous && after && stamp(previous) !== stamp(after))
-              throw new EvidenceChanged();
-          }
-        });
+        }));
       });
       return opened.snapshot;
     } catch (error) {

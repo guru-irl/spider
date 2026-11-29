@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { chmodSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { chmodSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmdirSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { migrate, openDb, paths } from "@spider/db-core";
@@ -16,7 +16,7 @@ import { openFreezeJournal, openJournal } from "../journal";
 import * as intents from "../intent";
 import { createIntentStore } from "../intent";
 import { inspectLegacyUpgrade } from "../legacy-upgrade";
-import { inspectLegacyPairRouteLedger } from "../legacy-pair-upgrade";
+import { inspectLegacyPairRouteLedger, inspectLegacyPairUpgrade } from "../legacy-pair-upgrade";
 import { parseDoctorReport } from "../remote-observations";
 import * as snapshots from "../diagnostic-snapshot";
 import { peerEnabledDiagnostics } from "../peer-enabled";
@@ -25,12 +25,18 @@ import { revokeMachine } from "../revocation";
 import type { Peer, Transport } from "../contracts";
 
 const pairPathFault = vi.hoisted(() => ({ file: null as string | null, queue: null as string | null, queueReads: 0,
-  swap: null as null | { path: string; ancestor: string; decoy: string; count: number }, order: null as null | { path: string; count: number } }));
+  beforeReadDirectory: null as null | { path: string; run: () => void },
+  afterStat: null as null | { path: string; run: () => void }, order: null as null | { path: string; count: number } }));
 vi.mock("node:fs", async importOriginal => {
   const actual = await importOriginal<typeof import("node:fs")>();
   return { ...actual, lstatSync: (...args: Parameters<typeof actual.lstatSync>) => {
     if (args[0] === pairPathFault.file) throw Object.assign(new Error("synthetic path observation failure"), { code: "EACCES" });
-    return Reflect.apply(actual.lstatSync, undefined, args);
+    const result = Reflect.apply(actual.lstatSync, undefined, args), change = pairPathFault.afterStat;
+    if (change && args[0] === change.path) {
+      pairPathFault.afterStat = null;
+      change.run();
+    }
+    return result;
   }, openSync: (...args: Parameters<typeof actual.openSync>) => {
     if (args[0] === pairPathFault.queue) pairPathFault.queueReads++;
     return Reflect.apply(actual.openSync, undefined, args);
@@ -38,6 +44,11 @@ vi.mock("node:fs", async importOriginal => {
     if (args[0] === pairPathFault.queue) pairPathFault.queueReads++;
     return Reflect.apply(actual.readFileSync, undefined, args);
   }, opendirSync: (...args: Parameters<typeof actual.opendirSync>) => {
+    const change = pairPathFault.beforeReadDirectory;
+    if (change && args[0] === change.path) {
+      pairPathFault.beforeReadDirectory = null;
+      change.run();
+    }
     const order = pairPathFault.order;
     if (order && args[0] === order.path) {
       const directory = Reflect.apply(actual.opendirSync, undefined, args) as ReturnType<typeof actual.opendirSync>, entries: import("node:fs").Dirent[] = [];
@@ -45,12 +56,7 @@ vi.mock("node:fs", async importOriginal => {
       if (++order.count % 2 === 0) entries.reverse();
       return { readSync: () => entries.shift() ?? null, closeSync: () => {} };
     }
-    const swap = pairPathFault.swap;
-    if (!swap || args[0] !== swap.path) return Reflect.apply(actual.opendirSync, undefined, args);
-    const held = `${swap.ancestor}.held`;
-    actual.renameSync(swap.ancestor, held); actual.symlinkSync(swap.decoy, swap.ancestor, "dir");
-    try { swap.count++; return Reflect.apply(actual.opendirSync, undefined, args); }
-    finally { actual.unlinkSync(swap.ancestor); actual.renameSync(held, swap.ancestor); }
+    return Reflect.apply(actual.opendirSync, undefined, args);
   } };
 });
 
@@ -58,7 +64,8 @@ const roots: string[] = [];
 const hub = "11111111-1111-4111-8111-111111111111";
 const box = "22222222-2222-4222-8222-222222222222";
 afterEach(() => {
-  pairPathFault.file = null; pairPathFault.queue = null; pairPathFault.queueReads = 0; pairPathFault.swap = null; pairPathFault.order = null;
+  pairPathFault.file = null; pairPathFault.queue = null; pairPathFault.queueReads = 0; pairPathFault.order = null;
+  pairPathFault.beforeReadDirectory = null; pairPathFault.afterStat = null;
   vi.unstubAllEnvs();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
@@ -1036,45 +1043,69 @@ it("reports stable pair evidence regardless of directory enumeration order", asy
   writeFileSync(join(state, "helper.json"), "first private marker", { mode: 0o600 });
   writeFileSync(join(state, "runtime.json"), "second private marker", { mode: 0o600 });
   const order = { path: state, count: 0 }; pairPathFault.order = order;
-  try { expect((await inspectLegacyUpgrade(root)).status).toBe("legacy-upgrade-blocked"); expect(order.count).toBe(2); }
+  try { expect((await inspectLegacyUpgrade(root)).status).toBe("legacy-upgrade-blocked"); expect(order.count).toBeGreaterThan(1); }
   finally { pairPathFault.order = null; }
 });
 
-it("treats a restored ancestor swap during both pair scans as unverified", async () => {
-  const { root } = fixture(), ancestor = join(root, "roam"), state = join(ancestor, "intercom"), decoy = join(root, "empty-decoy");
-  mkdirSync(state, { mode: 0o700 }); mkdirSync(join(decoy, "intercom"), { recursive: true, mode: 0o700 });
-  writeFileSync(join(state, "helper.json"), "private fixture body", { mode: 0o600 });
-  expect((await inspectLegacyUpgrade(root)).status).toBe("legacy-upgrade-blocked");
-  const swap = { path: state, ancestor, decoy, count: 0 }; pairPathFault.swap = swap;
-  try {
-    const result = await inspectLegacyUpgrade(root);
-    expect(swap.count).toBe(2);
-    expect(result.status).toBe("legacy-upgrade-unverified");
-    expect(result.findings.join(" ")).not.toContain("private fixture body");
-  } finally { pairPathFault.swap = null; }
+it.each((["parent", "grandparent", "global root", "roam root"] as const).flatMap(location =>
+  (["absent", "present"] as const).map(evidence => ({ location, evidence })),
+))("keeps $evidence pair evidence unchanged during sibling churn in the $location", ({ location, evidence }) => {
+  const { root: grandparent } = fixture(), parent = join(grandparent, "parent"), root = join(parent, "global"), roam = join(root, "roam");
+  const state = join(roam, "intercom");
+  mkdirSync(state, { recursive: true, mode: 0o700 });
+  if (evidence === "present") writeFileSync(join(state, "queue.db"), "retained queue", { mode: 0o600 });
+  const directory = { parent, grandparent, "global root": root, "roam root": roam }[location];
+  pairPathFault.beforeReadDirectory = { path: state, run: () => rmdirSync(mkdtempSync(join(directory, "unrelated-"))) };
+  const result = inspectLegacyPairUpgrade(root).inventory;
+  expect(pairPathFault.beforeReadDirectory).toBeNull();
+  expect(result).toEqual(evidence === "present"
+    ? { status: "legacy-upgrade-blocked", findings: ["legacy intercom pair state"] }
+    : { status: "legacy-upgrade-ready", findings: [] });
 });
 
-it.each(["pair", "route"] as const)("detects a restored root-parent swap while scanning %s evidence", async kind => {
-  const { root: fixtureRoot } = fixture(), ancestor = join(fixtureRoot, "parent"), root = join(ancestor, "global"), decoy = join(fixtureRoot, "decoy-parent");
-  const relative = kind === "pair" ? "roam/intercom" : "intercom-routes", state = join(root, relative);
-  mkdirSync(state, { recursive: true, mode: 0o700 }); mkdirSync(join(root, "roam"), { recursive: true, mode: 0o700 });
-  mkdirSync(join(decoy, "global", relative), { recursive: true, mode: 0o700 });
-  writeFileSync(join(state, "marker.json"), "private fixture body", { mode: 0o600 });
-  writeFileSync(join(root, "roam", "config.json"), JSON.stringify({ enabled: false, role: "hub", machineId: hub,
-    hubMachineId: hub, coreUnit: "herdr-core.service" }), { mode: 0o600 });
-  writeFileSync(join(root, "roam", "machine.json"), JSON.stringify({ machineId: hub }), { mode: 0o600 });
-  const db = openDb(join(root, "spider.db"));
-  try { migrate(db, "global", { machineId: hub, globalRoot: root }); } finally { db.close(); }
-  openJournal(join(root, "roam", "journal.db"));
-  expect((await inspectLegacyUpgrade(root)).status).toBe("legacy-upgrade-blocked");
-  const swap = { path: state, ancestor, decoy, count: 0 }; pairPathFault.swap = swap;
-  try {
-    const result = await inspectLegacyUpgrade(root);
-    expect(swap.count).toBe(2);
-    expect(result.status).toBe("legacy-upgrade-unverified");
-    expect(result.findings.join(" ")).not.toContain("private fixture body");
-  } finally { pairPathFault.swap = null; }
+it.each(["roam root", "pair parent", "route parent"] as const)("treats a replaced %s as unverified during the scan", location => {
+  const { root: fixtureRoot } = fixture(), parent = join(fixtureRoot, "parent"), root = join(parent, "global");
+  const roam = join(root, "roam"), state = location === "route parent" ? join(root, "intercom-routes") : join(roam, "intercom");
+  mkdirSync(state, { recursive: true, mode: 0o700 });
+  const marker = join(state, "marker.json");
+  writeFileSync(marker, "private fixture body", { mode: 0o600 });
+  expect(inspectLegacyPairUpgrade(root).inventory.status).toBe("legacy-upgrade-blocked");
+  const ancestor = location === "roam root" ? roam : parent, held = `${ancestor}.held`;
+  const child = location === "roam root" ? "intercom" : "global";
+  pairPathFault.beforeReadDirectory = { path: state, run: () => {
+    renameSync(ancestor, held);
+    mkdirSync(ancestor, { mode: 0o700 });
+    // Keep the evidence itself at the same path and inode.
+    renameSync(join(held, child), join(ancestor, child));
+  } };
+  const result = inspectLegacyPairUpgrade(root).inventory;
+  expect(pairPathFault.beforeReadDirectory).toBeNull();
+  expect(readFileSync(marker, "utf8")).toBe("private fixture body");
+  expect(result.status).toBe("legacy-upgrade-unverified");
+  expect(result.findings.join(" ")).not.toContain("private fixture body");
 });
+
+it.each(["add a route", "remove a route", "rewrite a route", "rewrite a queue"] as const)(
+  "reports unverified when an old process tries to %s during the scan", change => {
+    const { root } = fixture(), queue = change === "rewrite a queue";
+    const state = queue ? join(root, "roam", "intercom") : join(root, "intercom-routes");
+    const entry = join(state, queue ? "queue.db" : "route.json");
+    mkdirSync(state, { mode: 0o700 });
+    writeFileSync(entry, "first version", { mode: 0o600 });
+    // Queue presence is checked early. Change it after the scan has also visited
+    // it in the sorted directory entries.
+    const trigger = queue ? join(state, "z-marker.json") : entry;
+    if (queue) writeFileSync(trigger, "second marker", { mode: 0o600 });
+    pairPathFault.afterStat = { path: trigger, run: () => {
+      if (change === "add a route") writeFileSync(join(state, "new-route.json"), "new route", { mode: 0o600 });
+      else if (change === "remove a route") rmSync(entry);
+      else writeFileSync(entry, "a longer second version", { mode: 0o600 });
+    } };
+    const result = inspectLegacyPairUpgrade(root).inventory;
+    expect(pairPathFault.afterStat).toBeNull();
+    expect(result.status).toBe("legacy-upgrade-unverified");
+  },
+);
 
 it("reports a pair directory that changes between the two inventory passes as unverified", async () => {
   const { root } = fixture(), state = join(root, "roam", "intercom");

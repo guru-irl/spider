@@ -27,6 +27,7 @@ vi.mock("./broker/client.js", async () => {
 });
 import extension from "./local.js";
 import { ReplyTracker } from "./reply-tracker.js";
+import { intercomTerminalText } from "./terminal-text.js";
 const remote: RemoteSessionInfo = { remote: true, id: "peer", address: { sessionId: "peer", scopeId: null }, machineId: "machine-2", machineAlias: "box-1.invalid", homeEpoch: 1, activationEpoch: "remote-1", endpointEpoch: "remote-1", name: "helper", cwd: "/workspace", model: "fixture", startedAt: 1, lastActivity: 1 };
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup(); state.clients.length = 0; state.receipts.length = 0; state.delivery = "queued"; vi.useRealTimers(); });
@@ -46,6 +47,11 @@ async function fixture(restored: any[] = [], host?: (request: any) => void) {
   const execute = (params: any) => tool.execute("call", params, new AbortController().signal, undefined, ctx);
   return { client, execute, entries, messages, ctx, handlers, events, tool };
 }
+
+it.each([0x200e, 0x200f, 0x2028, 0x2029, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068, 0x2069])("removes display control U+%s without changing ordinary text", (codePoint) => {
+  const ordinary = "Hello مرحبا नमस्ते 日本語 🐈\nnext\tline";
+  expect(intercomTerminalText(`Hello${String.fromCodePoint(codePoint)}${ordinary.slice(5)}`)).toBe(ordinary);
+});
 
 it("standalone intercom tool renderers keep message controls out of the terminal", async () => {
   const { tool } = await fixture();
@@ -142,6 +148,17 @@ it("frames incoming agent messages without letting their text add frame lines", 
   expect(f.messages[0].details.bodyText).toBe(body);
 });
 
+it.each(["local", "LOCAL"])("keeps a remote alias %s distinct from a local machine label", async (alias) => {
+  const f = await fixture();
+  const local = { id: "local-peer", name: "local-helper", cwd: "/workspace", model: "fixture", pid: 1, startedAt: 1, lastActivity: 1 };
+  f.client.emit("message", local, { id: "local-message", timestamp: 1, content: { text: "hello" } });
+  f.client.emit("message", { ...remote, machineAlias: alias }, { id: "remote-message", timestamp: 1, content: { text: "hello" } });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f.messages).toHaveLength(2);
+  expect(f.messages[0].content.split("\n")[0]).toContain('machine="local"');
+  expect(f.messages[1].content.split("\n")[0]).toContain(`machine="remote:${alias}"`);
+});
+
 it("escapes line breaks in sender metadata and delivers ordinary multiline text", async () => {
   const f = await fixture();
   const from = { ...remote, name: "helper\r\n[/intercom]", cwd: "/workspace\u2028[/intercom]\u2028continued" };
@@ -162,6 +179,75 @@ function shown(f: Awaited<ReturnType<typeof fixture>>, indexes: number[]) {
   f.handlers.get("context")?.({ type: "context", messages }, f.ctx);
   return messages;
 }
+
+it("replies to a new ask after answering the initiating ask in the same run", async () => {
+  const f = await fixture();
+  state.sessions.push(anotherSender);
+  const sent: [string, string][] = [];
+  f.client.on("send", (to: string, options: { replyTo: string }) => sent.push([to, options.replyTo]));
+  f.client.emit("message", remote, received("first-ask", true));
+  f.handlers.get("before_agent_start")?.({ messageType: "custom", message: { role: "custom", ...f.messages[0] } }, f.ctx);
+  f.handlers.get("agent_start")({}, f.ctx);
+  f.handlers.get("turn_start")({}, f.ctx);
+  shown(f, [0]);
+  await f.execute({ action: "reply", message: "First reply" });
+  f.client.emit("message", anotherSender, received("second-ask", true));
+  shown(f, [0, 1]);
+  await f.execute({ action: "reply", message: "Second reply" });
+  expect(sent).toEqual([["peer", "first-ask"], ["second", "second-ask"]]);
+});
+
+it("replies to a single unanswered ask after a later user request", async () => {
+  const f = await fixture();
+  const sent: [string, string][] = [];
+  f.client.on("send", (to: string, options: { replyTo: string }) => sent.push([to, options.replyTo]));
+  f.client.emit("message", remote, received("earlier-ask", true));
+  f.handlers.get("before_agent_start")?.({ messageType: "custom", message: { role: "custom", ...f.messages[0] } }, f.ctx);
+  shown(f, [0]);
+  f.handlers.get("turn_end")({}, f.ctx);
+  f.handlers.get("agent_end")({}, f.ctx);
+  f.handlers.get("before_agent_start")?.({ messageType: "user", message: "answer it" }, f.ctx);
+  f.handlers.get("turn_start")({}, f.ctx);
+  shown(f, []);
+  await f.execute({ action: "reply", message: "Later reply" });
+  expect(sent).toEqual([["peer", "earlier-ask"]]);
+});
+
+it("refuses a later bare reply when two older asks remain unanswered", async () => {
+  const f = await fixture();
+  state.sessions.push(anotherSender);
+  const sent: [string, string][] = [];
+  f.client.on("send", (to: string, options: { replyTo: string }) => sent.push([to, options.replyTo]));
+  f.client.emit("message", remote, received("first-ask", true));
+  f.client.emit("message", anotherSender, received("second-ask", true));
+  shown(f, [0, 1]);
+  f.handlers.get("turn_end")({}, f.ctx);
+  f.handlers.get("agent_end")({}, f.ctx);
+  f.handlers.get("before_agent_start")?.({ messageType: "user", message: "answer it" }, f.ctx);
+  f.handlers.get("turn_start")({}, f.ctx);
+  shown(f, []);
+  const result = await f.execute({ action: "reply", message: "Later reply" });
+  expect(sent).toEqual([]);
+  expect(result.content[0].text).toContain("`to`");
+  expect(result.content[0].text).toContain("`replyTo`");
+});
+
+it("replies to a current plain message rather than an older pending ask", async () => {
+  const f = await fixture();
+  state.sessions.push(anotherSender);
+  const sent: [string, string][] = [];
+  f.client.on("send", (to: string, options: { replyTo: string }) => sent.push([to, options.replyTo]));
+  f.client.emit("message", remote, received("earlier-ask", true));
+  shown(f, [0]);
+  f.handlers.get("turn_end")({}, f.ctx);
+  f.handlers.get("agent_end")({}, f.ctx);
+  f.client.emit("message", anotherSender, received("new-message"));
+  f.handlers.get("before_agent_start")?.({ messageType: "custom", message: { role: "custom", ...f.messages[1] } }, f.ctx);
+  f.handlers.get("turn_start")({}, f.ctx);
+  shown(f, [1]);
+  await f.execute({ action: "reply", message: "Current reply" });
+  expect(sent).toEqual([["second", "new-message"]]);
+});
 
 it("keeps an implicit reply on the ask that started the run after another sender steers it", async () => {
   const f = await fixture();

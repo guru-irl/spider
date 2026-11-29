@@ -6,8 +6,8 @@ import { createUiModules, initView, strictInit } from './strict-mod-api.mjs';
 import { planPaneModFiles } from '../setup/pane-assets.js';
 
 const assetsRoot = new URL('../../assets/', import.meta.url).pathname;
-const config = { version: 1, nodePath: '/release/node', roamCliPath: '/release/dist/roam/cli.mjs', fonts: { label: 'CaskaydiaCove Nerd Font' } };
-const hub = 'laptop-id', box = 'build-box-id', sessionId = 'session-1';
+const config = { version: 1, nodePath: '/release/node', roamCliPath: '/fixture/roam-cli.mjs', fonts: { label: 'CaskaydiaCove Nerd Font' } };
+const hub = 'laptop-id', box = 'build-box-id', sessionId = 'session-1', macSelector = 'mac';
 const labels = { 'spider.kind': 'session', 'spider.session': sessionId };
 const capture = { pane: 'clicked-pane', terminal: 'clicked-terminal', sessionId, labels };
 const home = (machineId = hub, homeState = 'running', status: string | null = null, homeEpoch = 5) => ({ sessionId, machineId, homeState, status, homeEpoch, reason: null, observedAt: null });
@@ -61,7 +61,7 @@ async function readyMenu(options?: Parameters<typeof fixture>[0]) {
 }
 
 test('setup stages the popup and absolute local CLI configuration with the existing picker', async () => {
-  const files = await planPaneModFiles({ assetsRoot, appHome: '/fixture/agent-machine-test', nodePath: config.nodePath, cliPath: '/release/dist/herdr/cli.mjs',
+  const files = await planPaneModFiles({ assetsRoot, appHome: '/fixture/agent-machine-test', nodePath: config.nodePath, cliPath: '/fixture/herdr-cli.mjs',
     roamCliPath: config.roamCliPath, modIds: ['spider-machine-picker', 'spider-agent-machine-menu'], fonts: config.fonts });
   const installed = files.filter(({ path }) => path.includes('/spider-agent-machine-menu/'));
   expect(installed.map(({ path }) => path.split('/').at(-1)).sort()).toEqual(['config.json', 'machine.js', 'main.js', 'mod.json', 'roam-actions.js']);
@@ -140,7 +140,7 @@ test('a lost or pending reply never resubmits the action', async () => {
 });
 
 test.each([
-  [{ kind: 'move', machine: 'mac' }, result(0, { ...moved, value: { ...moved.value, home: { ...moved.value.home, machineId: hub } } }), ['relocate', sessionId, 'mac'], { kind: 'complete', machineId: hub, epoch: 6 }],
+  [{ kind: 'move', machine: macSelector }, result(0, { ...moved, value: { ...moved.value, home: { ...moved.value.home, machineId: hub } } }), ['relocate', sessionId, 'mac'], { kind: 'complete', machineId: hub, epoch: 6 }],
   [{ kind: 'stop', now: true }, result(0, success('stopped')), ['stop', sessionId, '--now'], { kind: 'complete', machineId: box, epoch: 5 }],
   [{ kind: 'start' }, result(0, success('running')), ['start', sessionId], { kind: 'complete', machineId: box, epoch: 5 }],
   [{ kind: 'move', machine: box }, result(1, refusal), ['relocate', sessionId, box], { kind: 'refused', ...refusal.refusal }],

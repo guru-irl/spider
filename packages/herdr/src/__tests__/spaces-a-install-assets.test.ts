@@ -103,6 +103,7 @@ test.each([
     if (source === toast) return 'spider-toast/main.js';
     if (source === 'agents/children.js') return 'spider-agents/spider-children.js';
     if (group === 'machines') return `spider-machine-picker/${rest.join('/')}`;
+    if (group === 'agent-machine') return `spider-agent-machine-menu/${rest.join('/')}`;
     if (group === 'shared') return `spider-picker/shared/${rest.join('/')}`;
     if (group === 'mods') return `spider-panel/${rest.slice(1).join('/')}`;
     return `spider-${group === 'spaces' ? 'spaces' : group}/${rest.join('/')}`;

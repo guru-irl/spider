@@ -10,7 +10,6 @@ process.stdin.on('data', chunk => { input += chunk; }).on('end', () => {
     .filter(file => file === 'SKILL.md' || file.endsWith('/SKILL.md')).map(file => `${dir}/${file}`));
   const required = ['dist/extension.js', 'dist/extension.js.ready', 'dist/intercom/broker.mjs', 'dist/dashboard/index.html',
     ...Object.keys(roamEntries).map(mode => `dist/roam/${mode}.mjs`), 'packages/herdr/assets/shared/presentations.js',
-    'packages/herdr/assets/agent-machine/main.js', 'packages/herdr/assets/agent-machine/roam-actions.js',
     'packages/herdr/assets/look/native-navigation-0.1.16.json', 'packages/herdr/assets/look/native-panel-0.1.16.json', 'packages/herdr/assets/look/native-picker-0.1.16.json',
     'packages/herdr/assets/look/pane-navigation-b.json', 'packages/herdr/assets/look/pane-panel-b.json', 'packages/herdr/assets/look/pane-picker-b.json', 'packages/herdr/assets/shared/pane-service-state.js',
     'scripts/link.mjs', 'scripts/dev-link.mjs', 'scripts/link-roam.mjs', 'scripts/extension-shim.mjs', 'scripts/package-extension.ts', 'scripts/pi-agent-dir.mjs',

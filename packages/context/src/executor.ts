@@ -21,7 +21,7 @@ import {
   readFileSync,
   statSync,
 } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import {
   detectRuntimes,
   buildCommand,
@@ -580,7 +580,14 @@ export class PolyglotExecutor {
       // The child's own TMPDIR lives one level below the job root (see
       // BackgroundJobPaths.tmpDir jsdoc) so it can never collide with the script
       // file, job.json, or exit.json sitting at the job root.
-      mkdirSync(job.tmpDir, { recursive: true });
+      mkdirSync(dirname(job.dir), { recursive: true, mode: 0o700 });
+      mkdirSync(job.dir, { mode: 0o700 });
+      try {
+        mkdirSync(job.tmpDir, { mode: 0o700 });
+      } catch (error) {
+        cleanupTmpDir(job.dir);
+        throw error;
+      }
       tmpDir = job.dir;
     } else {
       tmpDir = mkdtempSync(join(scratchBase, ".ctx-"));
@@ -817,8 +824,8 @@ export class PolyglotExecutor {
         // O3 (background-brief): guard the fd ACQUISITION itself — a second-open
         // failure after the first fd is already open must not leak it.
         try {
-          outFd = openSync(stdoutLogPath, "w");
-          errFd = openSync(stderrLogPath, "w");
+          outFd = openSync(stdoutLogPath, "wx", 0o600);
+          errFd = openSync(stderrLogPath, "wx", 0o600);
         } catch (err) {
           if (outFd !== undefined) closeSync(outFd);
           throw err;

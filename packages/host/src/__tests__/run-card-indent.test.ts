@@ -1,0 +1,81 @@
+import { describe, expect, it } from "vitest";
+import { Box, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
+import { flushLeft, icon, type IconStyle } from "@spider/ui";
+import { renderSpiderCall, renderSpiderResult, renderSubagentDone } from "../render-result";
+
+const theme = {};
+const longTask = "Read the release instructions and check the package manifest against all generated files before reporting missing entries and the paths needed to repair the build.";
+const run = { name: "build", agent: "worker", status: "running", task: longTask };
+const plain = (lines: string[]) => lines.map(line => stripTerminalSequences(line).trimEnd());
+const result = (details: unknown, expanded = false, style: IconStyle = "text") =>
+  plain(renderSpiderResult({ details }, { expanded }, theme, { args: { action: "run" }, iconStyle: style }).render(50));
+
+for (const style of ["text", "nerd"] as const) {
+  const indent = " ".repeat(visibleWidth(` ${icon(style, "spider")} `));
+  describe(`${style} run cards`, () => {
+    it("aligns the header and two collapsed visual task lines under the title", () => {
+      const rows = result({ run }, false, style);
+      expect(rows).toHaveLength(3);
+      expect(rows[0]).toMatch(new RegExp(`^${indent}● build`));
+      expect(rows[1]).toMatch(new RegExp(`^${indent}↳ `));
+      expect(rows[2]).toMatch(new RegExp(`^${indent}  \\S.*…$`));
+      expect(rows.every(line => visibleWidth(line) <= 50)).toBe(true);
+      expect(rows.join("\n")).not.toMatch(/ctrl\+o/iu);
+    });
+
+    it("shows all wrapped and newline-separated instructions when expanded", () => {
+      const rows = result({ run: { ...run, task: `${longTask}\nFinally check the logs.` } }, true, style);
+      expect(rows[1]).toMatch(new RegExp(`^${indent}↳ `));
+      for (const row of rows.slice(2)) expect(row).toMatch(new RegExp(`^${indent}  \\S`));
+      expect(rows.join(" ")).toContain("Finally check the logs.");
+      expect(rows.every(line => visibleWidth(line) <= 50)).toBe(true);
+    });
+
+    it("indents both parallel headers, output, counts and thinking notices", () => {
+      const rows = result({ runs: [
+        { ...run, task: "", status: "done", result: "one\ntwo\nthree" },
+        { name: "review", agent: "reviewer", status: "running" },
+      ], thinkingDiagnostics: [{ requested: "max", effective: "high", notice: "thinking capped to high" }] }, false, style);
+      expect(rows[0].startsWith(`${indent}${icon(style, "success")} build`)).toBe(true);
+      expect(rows).toContain("");
+      expect(rows.find(line => line.includes("review"))).toMatch(new RegExp(`^${indent}● review`));
+      expect(rows.find(line => line.includes("one"))).toMatch(new RegExp(`^${indent}`));
+      expect(rows.find(line => line.includes("2 more") || line.includes("1 more"))).toMatch(new RegExp(`^${indent}…`));
+      expect(rows.find(line => line.includes("thinking capped"))).toMatch(new RegExp(`^${indent}`));
+      expect(rows.join("\n")).not.toMatch(/ctrl\+o/iu);
+    });
+
+    it("aligns the completion status, output and chain notice with its title", () => {
+      const rows = plain(renderSubagentDone({ details: { name: "build", agent: "worker", status: "done", output: "one\ntwo\nthree", chain: { outcome: "complete" } } }, {}, theme, style).render(60));
+      const title = rows.find(line => line.includes("run · build"))!;
+      const column = visibleWidth(title.slice(0, title.indexOf("run")));
+      for (const term of [icon(style, "success").trimEnd(), "one", "two", "… 1 more", "chain complete"]) {
+        const row = rows.find(line => line.includes(term))!;
+        expect(visibleWidth(row.slice(0, row.search(/\S/u)))).toBe(column);
+      }
+      expect(rows.join("\n")).not.toMatch(/ctrl\+o/iu);
+    });
+
+    it.each(["exec", "exec_file", "batch"])("aligns running %s with the command and preview", action => {
+      const args = action === "exec_file" ? { action, path: "script.sh" }
+        : action === "batch" ? { action, commands: [{ code: "echo hello" }] } : { action, code: "echo hello" };
+      const box = new Box(1, 0);
+      const context = { args, iconStyle: style };
+      box.addChild(flushLeft(renderSpiderCall(args, theme, context)));
+      box.addChild(flushLeft(renderSpiderResult({ content: [{ type: "text", text: "hello" }] }, { isPartial: true }, theme, context)));
+      const rows = plain(box.render(80));
+      const title = rows[0];
+      const column = visibleWidth(title.slice(0, title.indexOf(action)));
+      for (const text of [action === "exec_file" ? "script.sh" : "echo hello", "running…", "hello"]) {
+        const row = rows.find(line => line.trimStart().startsWith(text === "running…" ? "● running…" : text))!;
+        expect(visibleWidth(row.slice(0, row.search(/\S/u)))).toBe(column);
+      }
+    });
+  });
+}
+
+it("does not show an expansion hint for search results", () => {
+  const rows = renderSpiderResult({ details: [{ kind: "content", title: "Guide", snippet: "Read the guide" }] }, {}, theme, { args: { action: "search" } }).render(80);
+  expect(rows.join("\n")).toContain("Read the guide");
+  expect(rows.join("\n")).not.toMatch(/ctrl\+o/iu);
+});

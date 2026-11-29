@@ -3,6 +3,10 @@ import { Spacer, type Component } from "@earendil-works/pi-tui";
 type Container = Component & { children: Component[] };
 type MouseEntry = { component: Component; height: number };
 type MouseLayout = { width?: number; children?: MouseEntry[] };
+type ChildLines = { width: number; children: readonly Component[]; parts: readonly (readonly string[])[]; lines: readonly string[] };
+type CachedContainer = { childLines?: ChildLines; handleMouse?: Component["handleMouse"]; [MOUSE_PATCH]?: MousePatch };
+type MousePatch = { layout?: ChildLines };
+const MOUSE_PATCH = Symbol.for("spider.tool-card-join.mouse");
 type CardEdge = (row: string, edge: "top" | "bottom", width: number) => boolean;
 type SpacerClass = abstract new (...args: never[]) => unknown;
 type Kind = "tool" | "card" | "user";
@@ -20,17 +24,21 @@ export interface JoinToolCardOptions {
 
 // Pi owns the layout and hit map. Drop only a known spacer between recognized
 // half edges, and keep the original local coordinates for mouse dispatch.
-export function joinToolCards(container: Container, rows: string[], width: number,
-  isTool: (component: Component) => boolean, isEdge: CardEdge, options: JoinToolCardOptions = {}): string[] {
+export function joinToolCards<T extends readonly string[]>(container: { children: Component[]; handleMouse?: Component["handleMouse"] }, rows: T, width: number,
+  isTool: (component: Component) => boolean, isEdge: CardEdge, options: JoinToolCardOptions = {}): T | string[] {
+  const cached = container as CachedContainer;
+  if (cached[MOUSE_PATCH]) cached[MOUSE_PATCH]!.layout = undefined;
   const kind = (component: Component): Kind | undefined => isTool(component) ? "tool"
     : options.isCard?.(component) ? "card" : options.isUser?.(component) ? "user" : undefined;
   if (width < 1 || !container.children?.some(child => {
     const value = kind(child);
     return value === "tool" || value === "card";
   })) return rows;
-  const layout = (container as Container & { mouseLayout?: MouseLayout }).mouseLayout;
-  const entries = layout?.children;
-  if (layout?.width !== width || !Array.isArray(entries) || entries.length !== container.children.length ||
+  const layout = (container as { mouseLayout?: MouseLayout }).mouseLayout;
+  const childLines = cached.childLines;
+  const entries = layout?.children ?? (childLines && childLines.parts.length === childLines.children.length
+    ? childLines.children.map((component, i) => ({ component, height: childLines.parts[i].length })) : undefined);
+  if ((layout?.width ?? childLines?.width) !== width || !Array.isArray(entries) || entries.length !== container.children.length ||
     entries.some((entry, i) => entry.component !== container.children[i] || !Number.isInteger(entry.height) || entry.height < 0) ||
     entries.reduce((sum, entry) => sum + entry.height, 0) !== rows.length) return rows;
   const SpacerType = options.Spacer ?? Spacer;
@@ -40,6 +48,7 @@ export function joinToolCards(container: Container, rows: string[], width: numbe
   const mouseChildren: MouseEntry[] = [];
   let offset = 0;
   let previous: Kind | undefined;
+  let joined = false;
   let pending: { row: number; mouse: number; spacer: boolean } | undefined;
   for (const entry of entries) {
     const part = rows.slice(offset, offset + entry.height);
@@ -65,10 +74,12 @@ export function joinToolCards(container: Container, rows: string[], width: numbe
     const join = previous && current && (previous === "card" || current === "card" || previous === "tool" && current === "tool") &&
       (pending || internalSpacer) && top !== undefined && isEdge(top, "top", width);
     if (join && pending) {
+      joined = true;
       output.length = pending.row;
       for (let i = pending.mouse; i < mouseChildren.length; i++) mouseChildren[i] = { ...mouseChildren[i]!, height: 0 };
     }
     if (join && internalSpacer) {
+      joined = true;
       const component = entry.component;
       output.push(...part.slice(1));
       const mouse: Component = {
@@ -84,6 +95,25 @@ export function joinToolCards(container: Container, rows: string[], width: numbe
     if (part.length || pending) previous = current && part.length > 0 && isEdge(part[part.length - 1]!, "bottom", width) ? current : undefined;
     pending = undefined;
   }
-  layout.children = mouseChildren;
+  if (layout) layout.children = mouseChildren;
+  else if (childLines && joined && cached.handleMouse) {
+    let patch = cached[MOUSE_PATCH];
+    if (!patch) {
+      patch = {};
+      const originalMouse = cached.handleMouse;
+      Object.defineProperty(cached, MOUSE_PATCH, { value: patch });
+      cached.handleMouse = function (this: CachedContainer, event) {
+        const translated = patch!.layout;
+        if (!translated || translated.width !== event.width) return originalMouse.call(this, event);
+        // Leave Pi's cached render inputs intact. Swap only for mouse dispatch.
+        const previous = cached.childLines;
+        cached.childLines = translated;
+        try { return originalMouse.call(this, event); }
+        finally { if (cached.childLines === translated) cached.childLines = previous; }
+      };
+    }
+    patch.layout = { width, children: mouseChildren.map(entry => entry.component),
+      parts: mouseChildren.map(entry => Array<string>(entry.height).fill("")), lines: output };
+  }
   return output;
 }

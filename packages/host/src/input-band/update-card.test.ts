@@ -10,7 +10,7 @@ import { registerInputBand, type InputBandHost } from "./index.js";
 const theme = accentFixtureTheme();
 const url = "https://pi.dev/changelog";
 const release = { version: "1.7.0" };
-const plain = (rows: string[]) => rows.map(row => pt.stripTerminalSequences(row).trimEnd());
+const plain = (rows: readonly string[]) => rows.map(row => pt.stripTerminalSequences(row).trimEnd());
 type Release = { version: string; note?: string };
 type Notice = (release: Release) => void;
 

@@ -27,9 +27,9 @@ Cache warms between user prompts share one dim notice. Move it below intervening
 ## Card layout
 
 1. Pi owns the transcript spacer and the default tool box. Notification renderers return their box without another spacer. Between adjacent tinted cards or sent-message bands, remove the spacer and the lower block's top edge; the upper block's bottom edge is the whole half-line gap, including across empty assistant turns. A tinted block's half edge is also the whole gap to adjacent plain or unboxed content; remove Pi's spacer on either side. In fullscreen, a reply's copy outline shares its seam with the next Spider card. Use Pi's `outputPad` when supplied. The fallback is one column. Replace blank top and bottom padding with half edges. Remove blank content rows next to the edges. Draw a status bar with `▖`, `▌`, and `▘` in the left half of column zero, matching the editor and queue. Leave column one blank before the content. Use `dim` for ordinary cards, `accent` for compaction, `warning` for warning and question escalations, and `error` for blocked escalations. Exec and subagent run cards use `dim` while running, `success` on success, and `error` on failure. Cancelled or killed runs stay `dim`. The sent-message band uses right-half glyphs in the accent. Keep one cell of fill on the right by default, with no outline.
-2. A title is `<logo> <bold command>[ · details]`. Spider tool titles and the compaction title put the command in a square pill with bold `#101012` text on the bar color and one space on each side. Do not add `spider` to the title. Italics identify agent roles only, including roles in rows and overlays.
-3. Align status markers under the logo. Align detail rows under the title text,
-   including the Nerd Font pad cell. Run cards are an exception: align all run
+2. Spider tool titles include their icon and tool name in the same square pill. The title details follow the pill. Pi and third-party tools keep their own titles. Spider tool titles and the compaction title put the command in a square pill with bold `#101012` text on the bar color and one space on each side. Do not add `spider` to the title. Italics identify agent roles only, including roles in rows and overlays.
+3. Align status markers with the left content column. Align detail rows under the title text,
+   including the space between the icon and the tool name. Run cards are an exception: align all run
    body rows, including status markers, under the title text. Align the running
    exec status there too. Do not draw a gutter glyph.
 4. Start the body on the next line after a bare title. If the call has detail
@@ -44,8 +44,7 @@ Cache warms between user prompts share one dim notice. Move it below intervening
    for warnings, questions, and running work. Use `toolSuccessBg` for success.
    Pi chooses the background for default tool shells. These tokens and
    `customMessageBg` share the strip color in `dracula-plus-glass`. Status and
-   error text still carry their colors. The spider logo uses `toolTitle`, not
-   `accent`.
+   error text still carry their colors. Title details use `toolTitle`, not `accent`.
 8. Use `sectionRule` only when the body has more than one group.
 
 Fit every line to the available display width. A collapsed run shows up to two
@@ -63,14 +62,14 @@ claim only their own targets and return `{ handled: true }` only there.
 The following example uses text icons. The command is bold in the UI.
 
 ```text
- ◆ exec
-   sqlite3 project.db 'SELECT seq, done, text FROM todos'
-   date '+%H:%M:%S'
-   … +6 more lines
+ $  exec
+    sqlite3 project.db 'SELECT seq, done, text FROM todos'
+    date '+%H:%M:%S'
+    … +6 more lines
 
  ✓ exit 0 · 4 lines
-   935|0|Check the packaging job with a fresh build directory.
-   … 3 more
+    935|0|Check the packaging job with a fresh build directory.
+    … 3 more
 ```
 
 ### Escalation example
@@ -78,7 +77,7 @@ The following example uses text icons. The command is bold in the UI.
 The command is bold and `worker` is italic in the UI.
 
 ```text
- ◆ escalation · tia-3 · worker
+ ◆  escalation · tia-3 · worker
  ▲ warning · The rebuild found two missing manifest entries. I will check
    the packaging logs before trying another build.
 ```
@@ -99,7 +98,7 @@ the review instruction below the summary when there is staged work.
 ### Compaction cards
 
 Use the moon in place of the spider logo. Align the title and body with the
-other cards, including the Nerd Font pad cell. Show the context before compaction
+other cards, including the space between the icon and the tool name. Show the context before compaction
 and Pi's estimate for the summary alone as two bars on the same scale. Round to
 an eighth of a cell so a small summary does not fill a whole cell. The summary
 estimate does not include the retained conversation. Show billing in a dim row

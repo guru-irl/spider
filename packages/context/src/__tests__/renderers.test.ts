@@ -22,6 +22,11 @@ describe("renderSearchResult", () => {
     expect(text).toContain("[memory]");
   });
 
+  it("uses one search glyph in the standalone title", () => {
+    expect(renderSearchResult([], "nerd").render(80)[0]).toMatch(/^ \uF002  search \(0\) /u);
+    expect(renderSearchResult([], "text").render(80)[0]).toMatch(/^ ◆  search \(0\) /u);
+  });
+
   it("renders an empty state for no hits", () => {
     const text = assertComponent(renderSearchResult([]));
     expect(text).toContain("search (0)");

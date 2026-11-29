@@ -10,7 +10,7 @@ export interface BindDetails {
 export function renderBindResult(details: BindDetails, { theme, width, expanded = false }: RenderCtx): string[] {
   const status = details.ok ? details.path ? "Session bound" : "Session unbound" : "Failed";
   const rows = [` ${statusIcon(theme, details.ok ? "ok" : "fail")} ${theme.fg(details.ok ? "success" : "error", status)}`];
-  const indent = cardDetailIndent(theme.iconStyle);
+  const indent = cardDetailIndent();
   if (details.path) rows.push(indent + theme.fg("muted", `path: ${details.path}`));
   for (const line of details.message?.split("\n") ?? []) {
     if (line.trim()) rows.push(indent + theme.fg("muted", line.trim()));

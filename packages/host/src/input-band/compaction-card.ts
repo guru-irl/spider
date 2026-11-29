@@ -40,7 +40,7 @@ function moon(style: IconStyle): string {
 
 function renderReceipt({ before, summary, model, key, expanded, bill }: Receipt, width: number, theme: Theme, style: IconStyle, canOpen: boolean) {
   const mark = moon(style);
-  const indent = cardDetailIndent(style).slice(1);
+  const indent = cardDetailIndent().slice(1);
   const dim = (text: string) => theme.fg("dim", text);
   const title = theme.fg("accent", mark) + " ".repeat(Math.max(0, indent.length - visibleWidth(mark) - 1)) + renderHighlightPill(theme, "accent", "compaction", "solid");
   const hint = key ? `${key} ${expanded ? "collapse" : "expand"}` : "";
@@ -97,7 +97,7 @@ export function installCompactionCard(host: InputBandHost, options: Options): ()
         const transform = native?.options?.transform;
         if (!native?.theme || typeof transform !== "function") return undefined;
         const prefix = `**Compacted from ${current.tokensBefore.toLocaleString()} tokens**\n\n`;
-        const indent = cardDetailIndent(opts.iconStyle()).length - 1;
+        const indent = cardDetailIndent().length - 1;
         // Pi's transform runs extensions on the source, then adds a stock
         // heading. Remove just that heading, since the receipt has it.
         markdown = new Markdown(current.summary, indent, 0, native.theme, { color: text => opts.theme().fg("customMessageText", text) }, {

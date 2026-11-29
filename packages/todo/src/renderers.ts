@@ -1,8 +1,6 @@
 import type { Component } from "@spider/ui";
-import { icon, Panel, StatusLine, type Component as UIComponent } from "@spider/ui";
+import { Panel, StatusLine, type Component as UIComponent } from "@spider/ui";
 import type { SessionGroup, SessionSummary, Todo } from "./types";
-
-const GLYPH = icon("text", "spider");
 
 function todoLine(t: Todo): string {
   return `${t.done ? "[x]" : "[ ]"} #${t.seq} ${t.text}`;
@@ -10,7 +8,7 @@ function todoLine(t: Todo): string {
 
 export function renderTodos(todos: Todo[]): Component {
   const body = todos.length ? todos.map(todoLine) : ["(no todos)"];
-  return Panel({ title: `${GLYPH} todos (${todos.length})`, body });
+  return Panel({ title: `todos (${todos.length})`, body, tool: "todo" });
 }
 
 export function renderSessions(summaries: SessionSummary[]): Component {
@@ -20,7 +18,7 @@ export function renderSessions(summaries: SessionSummary[]): Component {
           `${s.current ? "*" : " "} ${s.name ?? s.session} — ${s.done}/${s.total} done`
       )
     : ["(no sessions)"];
-  return Panel({ title: `${GLYPH} sessions (${summaries.length})`, body });
+  return Panel({ title: `sessions (${summaries.length})`, body, tool: "todo" });
 }
 
 export function renderView(groups: SessionGroup[]): Component {
@@ -37,7 +35,7 @@ export function renderView(groups: SessionGroup[]): Component {
       }
     }
   }
-  return Panel({ title: `${GLYPH} view (${groups.length})`, body });
+  return Panel({ title: `view (${groups.length})`, body, tool: "todo" });
 }
 
 // Small helper reused by the command viewer to compose a status footer.

@@ -1,7 +1,144 @@
 import machineIdentitySource from "../../db-core/src/roam/machine.ts?raw";
+import pairUpgradeSource from "./legacy-pair-upgrade.ts?raw";
+import diagnosticSnapshotSource from "./diagnostic-snapshot.ts?raw";
+import publicationSource from "./intercom-publication.ts?raw";
+import causeCodeSource from "./cause-codes.ts?raw";
+import helperErrorSource from "../../intercom/src/helper-errors.ts?raw";
+import fixtureGuardSource from "../../db-core/src/db.ts?raw";
+import localStateSource from "../../db-core/src/roam/local-state.ts?raw";
+import runtimeSource from "./runtime.ts?raw";
+import configSource from "./config.ts?raw";
+import machineIdSource from "./machine-id.ts?raw";
+import { DEFAULT_INTERCOM_LIMITS, DEFAULT_LIMITS } from "./contracts";
 import { selectedRemoteSource } from "./selected-remote-source";
 
 export const BOOTSTRAP_HOME_SCRIPT = `process.stdout.write(JSON.stringify(require("node:fs").realpathSync(require("node:os").homedir())));`;
+
+// A fresh box may not have Spider installed. Send the same read-only pair inventory
+// used by doctor rather than depending on the destination's previous release.
+const pairStart = pairUpgradeSource.indexOf("const LEGACY_JOURNAL_MAX_BYTES");
+const snapshotStart = diagnosticSnapshotSource.indexOf("// SQLite's ordinary");
+const publicationStart = publicationSource.indexOf("export function parsePublicationFailure");
+const publicationEnd = publicationSource.indexOf("\nexport function publicationText", publicationStart);
+const causeStart = causeCodeSource.indexOf("const nativeHcCodes");
+const causeEnd = causeCodeSource.indexOf("const revocationGateNames", causeStart);
+const guardStart = fixtureGuardSource.indexOf("function assertTestFixturePath");
+const guardEnd = fixtureGuardSource.indexOf("\nfunction isWindows", guardStart);
+const localStart = localStateSource.indexOf("const machine =");
+const localEnd = localStateSource.indexOf("\nfunction localValue", localStart);
+const identityStart = runtimeSource.indexOf("export function readLocalIdentity(");
+const identityEnd = runtimeSource.indexOf("/** This never creates a replacement identity", identityStart);
+const remoteConfig = configSource
+  .replace('import { readFileSync } from "node:fs";', "")
+  .replace('import { basename, isAbsolute, resolve } from "node:path";', "")
+  .replace('import { DEFAULT_INTERCOM_LIMITS, DEFAULT_LIMITS } from "./contracts";', "")
+  .replace('import { isMachineId } from "./machine-id";', "")
+  .replace('import type { IntercomConfig, IntercomConnectorRecipe, IntercomLimits, IntercomRoute, Limits, Peer, RoamConfig } from "./contracts";', "")
+  .replace(/^export /gm, "");
+const remoteIdentity = runtimeSource.slice(identityStart, identityEnd);
+if ([pairStart, snapshotStart, publicationStart, publicationEnd, causeStart, causeEnd, guardStart, guardEnd, localStart, localEnd,
+  identityStart, identityEnd].some(offset => offset < 0) || identityEnd <= identityStart || remoteConfig.includes("import "))
+  throw new Error("Cannot assemble legacy pair inventory");
+
+export const BOOTSTRAP_LEGACY_PAIR_SCRIPT: string = `
+import { createHash } from "node:crypto";
+import { closeSync, constants, fstatSync, lstatSync, mkdtempSync, openSync, opendirSync, readFileSync, readSync, realpathSync, rmSync, statSync, truncateSync, writeSync } from "node:fs";
+import { constants as osConstants, endianness, homedir, tmpdir } from "node:os";
+import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
+import { spawnSync } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
+${machineIdSource.replace(/^export /gm, "")}
+const parseConfig = (() => {
+const DEFAULT_LIMITS = ${JSON.stringify(DEFAULT_LIMITS)};
+const DEFAULT_INTERCOM_LIMITS = ${JSON.stringify(DEFAULT_INTERCOM_LIMITS)};
+${remoteConfig}
+return parseConfig;
+})();
+${fixtureGuardSource.slice(guardStart, guardEnd)}
+${remoteIdentity}
+${helperErrorSource}
+${causeCodeSource.slice(causeStart, causeEnd)}
+${publicationSource.slice(publicationStart, publicationEnd)}
+function openDbReadOnly(file) {
+  const raw = new DatabaseSync(file, { readOnly: true });
+  return { prepare: sql => raw.prepare(sql), pragma: sql => Object.values(raw.prepare("PRAGMA " + sql).get())[0], close: () => raw.close() };
+}
+const openDiagnosticSnapshot = (() => {
+${diagnosticSnapshotSource.slice(snapshotStart).replace("export function openDiagnosticSnapshot", "function openDiagnosticSnapshot")}
+  return openDiagnosticSnapshot;
+})();
+const localEntries = (() => {
+${localStateSource.slice(localStart, localEnd).replace("export function localEntries", "function localEntries")}
+  return localEntries;
+})();
+${pairUpgradeSource.slice(pairStart)}
+function catalogRoutes(root) {
+  const file = join(root, "spider.db"), suffixes = ["", "-wal", "-shm", "-journal"];
+  const info = suffixes.map(suffix => { try { return lstatSync(file + suffix, { bigint: true }); }
+    catch (error) { if (error.code === "ENOENT") return null; throw error; } });
+  if (!info[0]) { if (info.slice(1).some(Boolean)) throw new Error("Orphan store sidecar"); return { files: [], rows: [] }; }
+  if (info[3] || info.some(stat => stat && (!stat.isFile() || stat.isSymbolicLink() || !owned(stat) || stat.nlink !== 1n ||
+      (stat.mode & 0o022n) !== 0n || stat.size > 268435456n))) throw new Error("Unsafe global store");
+  const db = openDiagnosticSnapshot(file);
+  if (!db) throw new Error("Missing global snapshot");
+  try {
+    const bounded = sql => { const rows = db.prepare(sql + " LIMIT 1025").all(); if (rows.length > 1024) throw new Error("Catalog limit"); return rows; };
+    const projects = bounded("SELECT project_key,db_path,git_common_dir FROM projects ORDER BY project_key");
+    const worktrees = bounded("SELECT repo_key,workspace_id,path FROM roam_workspace_maps ORDER BY repo_key,workspace_id");
+    const repos = bounded("SELECT repo_key,path FROM roam_repo_maps ORDER BY repo_key");
+    const redirects = localEntries({ prepare: sql => db.prepare(sql + " LIMIT 1025") }, "mapping-redirect");
+    if (redirects.length > 1024) throw new Error("Redirect limit");
+    const files = [];
+    const path = value => {
+      if (typeof value !== "string" || value.length > 4096 || !isAbsolute(value) || resolve(value) !== value || /[\\u0000-\\u001f\\u007f]/.test(value))
+        throw new Error("Invalid catalog path");
+      return value;
+    };
+    for (const project of projects) {
+      files.push(path(project.db_path));
+      if (project.git_common_dir !== null) files.push(join(path(project.git_common_dir), "spider", "repo.db"));
+    }
+    for (const worktree of worktrees) files.push(join(path(worktree.path), ".spider", "project.db"));
+    for (const repo of repos) {
+      const directory = path(repo.path), child = spawnSync("git", ["-C", directory, "rev-parse", "--git-common-dir"],
+        { encoding: "utf8", timeout: 5000, maxBuffer: 65536, stdio: ["ignore", "pipe", "pipe"] });
+      if (child.error || child.signal || child.status === null || typeof child.stdout !== "string" || typeof child.stderr !== "string") throw new Error("Git unavailable");
+      if (child.status !== 0 && !child.stderr.startsWith("fatal: not a git repository") || child.status === 0 && !child.stdout.trim()) throw new Error("Repository unavailable");
+      const common = child.status === 0 ? path(realpathSync(resolve(directory, child.stdout.trim()))) : null;
+      files.push(common ? join(common, "spider", "repo.db") : join(directory, ".spider", "repo.db"));
+    }
+    for (const redirect of redirects) files.push(path(redirect.value));
+    return { files, rows: [projects, worktrees, repos, redirects] };
+  } finally { db.close(); }
+}
+function inspectPairEvidence(root, home) {
+  const observations = [inspectLegacyPairUpgrade(root, { home })];
+  const journal = openLegacyJournalSnapshot(root);
+  if (journal) try { observations.push(inspectLegacyPairJournal(journal)); } finally { journal.close(); }
+  const catalog = catalogRoutes(root), parents = new Set([root]);
+  for (const file of [join(root, "roam", "stores", "replica.db"), ...catalog.files]) {
+    const parent = dirname(file);
+    if (!parents.has(parent)) { parents.add(parent); observations.push(inspectLegacyPairRouteLedger(file)); }
+  }
+  const status = observations.some(item => item.inventory.status === "legacy-upgrade-unverified") ? "legacy-upgrade-unverified" :
+    observations.some(item => item.inventory.status === "legacy-upgrade-blocked") ? "legacy-upgrade-blocked" : "legacy-upgrade-ready";
+  return { status, fingerprint: createHash("sha256").update(JSON.stringify([catalog.rows, observations])).digest("hex") };
+}
+try {
+  const request = readFileSync(0, "utf8");
+  if (request.length > 16384) throw new Error("Invalid request");
+  const input = JSON.parse(request);
+  const valid = value => typeof value === "string" && value.length <= 4096 && isAbsolute(value) && resolve(value) === value && !/[\\u0000-\\u001f\\u007f]/.test(value);
+  if (!input || typeof input !== "object" || Array.isArray(input) || Object.keys(input).sort().join() !== "globalRoot,home" ||
+      !valid(input.home) || !valid(input.globalRoot) || input.home !== realpathSync(homedir()) ||
+      !(input.globalRoot === input.home || input.globalRoot.startsWith(input.home + sep))) throw new Error("Invalid request");
+  const first = inspectPairEvidence(input.globalRoot, input.home), second = inspectPairEvidence(input.globalRoot, input.home);
+  let value = first.fingerprint === second.fingerprint && first.status === second.status ? second.status : "legacy-upgrade-unverified";
+  if (value === "legacy-upgrade-ready") value = inspectLegacyPairServices(args => spawnSync("systemctl", args,
+    { encoding: "utf8", timeout: 5000, maxBuffer: 65536, stdio: ["ignore", "pipe", "ignore"] }));
+  process.stdout.write(JSON.stringify({ version: 1, kind: "legacy-pair", value }));
+} catch { process.stdout.write(JSON.stringify({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-unverified" })); }
+`;
 
 // Settings values stay on their respective machines. The probe receives only key paths.
 export const BOOTSTRAP_SETTINGS_SCRIPT: string = selectedRemoteSource + String.raw`

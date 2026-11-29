@@ -7,9 +7,10 @@ import { openJournal } from "./journal";
 import { isRevoked, revokeMachine } from "./revocation";
 import { readPendingMoves } from "./pending-moves";
 import { inspectLegacyUpgrade, legacyUpgradeDiagnostic, type LegacyUpgradeInventory } from "./legacy-upgrade";
+import { inspectLegacyPairServices } from "./legacy-pair-upgrade";
 import { parseDoctorReport, remoteDoctor } from "./remote-observations";
 import { INTERCOM_UNIQUENESS_DESCRIPTION } from "./intercom-readiness";
-import { execFile } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
@@ -104,6 +105,7 @@ export interface V0ServiceOptions {
   bundleUrl?: URL;
   launchd?: LaunchdPorts;
   systemd?: SupervisorInstallPorts;
+  inspectLegacyPairServices?(): Promise<LegacyUpgradeInventory["status"]>;
 }
 
 function v0EnablePeers(root: string, config: RoamConfig): readonly Peer[] {
@@ -202,6 +204,14 @@ export async function configureV0Service(root: string, enabled: boolean, options
       if (enabled && !pi) return { code: 1, reason: "participant-pi-unavailable",
         message: "participant-pi-unavailable: Install pi or set SPIDER_ROAM_PI, then rerun spider roam enable." };
       if (enabled && (!cli || !statSync(cli).isFile())) throw new Error("Install the Spider CLI first, then retry spider roam enable.");
+      if (enabled && config.role === "box") {
+        let state: LegacyUpgradeInventory["status"];
+        try { state = options.inspectLegacyPairServices ? await options.inspectLegacyPairServices() : inspectLegacyPairServices(args =>
+          spawnSync("/usr/bin/systemctl", args, { encoding: "utf8", timeout: 5000, maxBuffer: 65536, stdio: ["ignore", "pipe", "ignore"] })); }
+        catch { state = "legacy-upgrade-unverified"; }
+        if (state !== "legacy-upgrade-ready") return upgradeRefusal({ status: state === "legacy-upgrade-blocked" ? state : "legacy-upgrade-unverified",
+          findings: [state === "legacy-upgrade-blocked" ? "legacy intercom pair unit" : "legacy intercom pair units unavailable"] });
+      }
       const connection = enabled ? localHerdrConnection(root) : undefined;
       const hc = connection && isAbsolute(connection.binary) ? connection.binary : undefined;
       if (hc) {

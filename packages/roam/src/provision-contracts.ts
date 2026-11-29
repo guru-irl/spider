@@ -12,14 +12,17 @@ export interface ExecutableStatus extends FileStatus { executable: boolean }
 export interface ConfiguredCli { name: string; executable: string; authFile: string | null }
 export interface CoreFence { local: string; remote: string }
 export interface AgentDirectoryProbe { status: "default" | "custom" | "unknown"; core: CoreFence }
-export interface BootstrapOptions { timeoutMs: number; maxBytes: number; configuredClis?: readonly ConfiguredCli[]; coreUnit?: string; expectedCore?: CoreFence }
+export interface BootstrapOptions { timeoutMs: number; maxBytes: number; configuredClis?: readonly ConfiguredCli[]; coreUnit?: string; expectedCore?: CoreFence; legacyHome?: string }
 export type RoamingInventory =
   | { rootExists: null; rootSafe: false; identityExists: null; machineId: null }
   | { rootExists: false; rootSafe: true; identityExists: false; machineId: null }
   | { rootExists: true; rootSafe: false; identityExists: true | null; machineId: null }
   | { rootExists: true; rootSafe: true; identityExists: false; machineId: null }
   | { rootExists: true; rootSafe: true; identityExists: true; machineId: Peer["machineId"] | null };
+export type LegacyPairStatus = "legacy-upgrade-ready" | "legacy-upgrade-blocked" | "legacy-upgrade-unverified";
 export interface Inventory {
+  /** Present when provisioning requests the destination's read-only pair inventory. */
+  legacyPairs?: LegacyPairStatus;
   platform: string; kernel: string; nodeVersion: string; nodeAbi: string; gitVersion: string | null;
   /** rootSafe covers existing path components and modes; null existence means inspection was unsafe. */
   roaming: RoamingInventory;

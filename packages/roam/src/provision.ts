@@ -22,6 +22,10 @@ export function provisionSelectionDigest(selected: PreparedFiles): string {
 function result(operationId: string, code: 0 | 1 | 2 | 3, reason: string, value: ProvisionResult | null): Outcome<ProvisionResult> {
   return { code, reason, operationId, home: null, epoch: null, repairCommand: null, value };
 }
+export function legacyPairRefusal(status: unknown): "legacy-pair-present" | "legacy-pair-unverified" | null {
+  if (status === "legacy-upgrade-ready") return null;
+  return status === "legacy-upgrade-blocked" ? "legacy-pair-present" : "legacy-pair-unverified";
+}
 function inside(home: string, path: string): boolean {
   return typeof path === "string" && path.length <= 4096 && posix.isAbsolute(path) && posix.normalize(path) === path &&
     !/[\u0000-\u001f\u007f]/.test(path) && (path === home || path.startsWith(`${home}/`));
@@ -146,9 +150,12 @@ async function provisionLocked(input: ProvisionRequest, ports: ProvisionPorts): 
     try { release = readPrivateBytes(dirname(ports.source.releaseFile), basename(ports.source.releaseFile), ports.limits.agentBytes); }
     catch { throw new Error("invalid-release"); }
     if (!release || createHash("sha256").update(release).digest("hex") !== ports.release.spiderSha256) throw new Error("release-digest-mismatch");
-    const observed = await inventory(peer, ports.transport, { timeoutMs: ports.limits.controlMs, maxBytes: ports.limits.replyBytes,
-      expectedCore: agentDirectory.core, ...(ports.configuredClis ? { configuredClis: ports.configuredClis } : {}),
+    const inspectPeer = () => inventory(peer, ports.transport, { timeoutMs: ports.limits.controlMs, maxBytes: ports.limits.replyBytes,
+      expectedCore: agentDirectory.core, legacyHome: ports.destination.home, ...(ports.configuredClis ? { configuredClis: ports.configuredClis } : {}),
       ...(ports.coreUnit ? { coreUnit: ports.coreUnit } : {}) });
+    const observed = await inspectPeer();
+    const pairRefusal = legacyPairRefusal(observed.legacyPairs);
+    if (pairRefusal) return result(operationId, 1, pairRefusal, null);
     if (input.requireDestinationAuth && (checkedSettings.agentModes ? !checkedSettings.agentModes.authPresent :
         !observed.auth.pi.present || !observed.auth.pi.readable || !observed.auth.pi.modeSafe)) {
       throw Object.assign(new Error("Destination sign-in required"), { code: observed.auth.pi.present ? "destination-auth-unsafe" : "destination-auth-missing" });
@@ -211,6 +218,8 @@ async function provisionLocked(input: ProvisionRequest, ports: ProvisionPorts): 
       throw new Error("settings-preview-changed");
     }
     if (selectedAuthSize !== null && authSize() !== selectedAuthSize) throw new AuthError("auth-preview-changed");
+    const currentPairs = legacyPairRefusal((await inspectPeer()).legacyPairs);
+    if (currentPairs) return result(operationId, 1, currentPairs, null);
     const identity = await ports.bootstrap.claimIdentity(peer, operationId, agentDirectory.core);
     if (identity.machineId !== peer.machineId) throw Object.assign(new Error("Identity mismatch"), { code: "machine-mismatch" });
     if (identity.coreId !== agentDirectory.core.remote) throw Object.assign(new Error("Core changed"), { code: "core-changed" });
@@ -238,7 +247,6 @@ async function provisionLocked(input: ProvisionRequest, ports: ProvisionPorts): 
     await ports.transfer.switchover(peer, operationId);
     await ports.persistPeer(peer);
     const diagnostics = await doctorPeer(peer, ports);
-    await ports.transfer.reconcilePairUnits(peer);
     await ports.report(diagnostics);
     const hostingReady = diagnostics.every(item => item.severity !== "block");
     await ports.setParticipation(peer, hostingReady);

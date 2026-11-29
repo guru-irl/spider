@@ -149,7 +149,13 @@ describe("registered decision actions", () => {
   it.each(["rpc", "print", "tui"])("keeps posting refused and still saves and reads status in a production %s activation", async mode => {
     const h = mounted(mode, false);
     await h.start();
-    expect(text(await h.run(post))).toMatch(/nobody can answer.*final reply/i);
+    const refused = text(await h.run(post));
+    if (mode === "tui") {
+      expect(refused).toMatch(/decisions are not available yet.*final reply/i);
+      expect(refused).not.toContain("Nobody can answer");
+    } else {
+      expect(refused).toMatch(/nobody can answer.*final reply/i);
+    }
     expect((await h.run(status)).details).toMatchObject({ version: 1 });
     expect((await h.run(view)).details).toMatchObject({ version: 1, report: { headline: status.headline } });
     expect((await h.run(list)).details).toEqual({ open: [], closed: [] });

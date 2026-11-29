@@ -17,7 +17,7 @@ import { mountHerdr, effectiveHerdrConfigPath, standardHerdrConfigPath, type Her
 import { routeKillAction } from "./herdr/kill-job.js";
 import { notifyHandler, parseNotificationInput } from "./notifications/action.js";
 import { checkDecisionScope, DECISION_DB_UNAVAILABLE, DECISION_NO_UI, executeDecisionAction, isDecisionDatabaseError, presentDecisionArgs } from "./decisions/actions";
-import { nativeDecisionCwd, registerDecisionSessions, type DecisionSessionPorts } from "./decisions/session";
+import { hasDecisionUi, nativeDecisionCwd, registerDecisionSessions, type DecisionSessionPorts } from "./decisions/session";
 import { DecisionDatabaseError, openDecisionStore } from "./decisions/store";
 import { installDecisionDelivery } from "./decisions/delivery";
 import { registerDecisionAnswerBand } from "./decisions/answer-band";
@@ -869,7 +869,11 @@ async function dispatchWithDoctorSnapshot(
     const invalid = checkDecisionScope(local);
     if (invalid) return invalid;
     const canPost = decisions?.canPost(ctx, sessionId) === true;
-    if (local.action === "ask" && local.op === "post" && !canPost) return { error: DECISION_NO_UI };
+    if (local.action === "ask" && local.op === "post" && !canPost) {
+      const capable = hasDecisionUi(ctx) && "sendMessage" in pi && typeof pi.sendMessage === "function" &&
+        decisions?.active()?.sessionId === sessionId;
+      return { error: capable ? "Decisions are not available yet. Ask in your final reply instead." : DECISION_NO_UI };
+    }
     let actionCtx: ActionCtx;
     try { actionCtx = buildActionCtx(pi, { ...local, cwd }, sessionId, cwd); }
     catch (error) {

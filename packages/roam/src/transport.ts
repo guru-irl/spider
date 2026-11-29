@@ -75,7 +75,7 @@ function deadline(value: number): void {
   }
 }
 
-interface TransportOptions { binary: string; env: Readonly<NodeJS.ProcessEnv>; enrolled: readonly Peer[] | (() => readonly Peer[]) }
+interface TransportOptions { binary: string; env: Readonly<NodeJS.ProcessEnv>; readonly enrolled: readonly Peer[] }
 export interface ProvisionTransport {
   transport: Transport;
   pinIntercomPeer(peer: Peer): Promise<{ handle: Peer; machineId: string; coreId: string }>;
@@ -122,7 +122,6 @@ function transportPorts(options: TransportOptions, journal?: Journal, reservatio
   const binary = options.binary;
   const client = createArgvClient({ binary, env: options.env });
   const env = Object.freeze({ ...options.env, HC_SOCKET: selectedSocket(options.env) });
-  const enrolled = options.enrolled;
   const current = new Map<string, Resolved>();
   const handles = new WeakMap<Peer, Resolved>();
   const provisionCores = new Map<string, CoreObservation>();
@@ -146,7 +145,7 @@ function transportPorts(options: TransportOptions, journal?: Journal, reservatio
     }
   }
   function enrollment(peer: Peer): Peer {
-    const matches = (typeof enrolled === 'function' ? enrolled() : enrolled).filter(candidate => candidate.alias === peer.alias);
+    const matches = options.enrolled.filter(candidate => candidate.alias === peer.alias);
     if (matches.length !== 1 || !samePeer(matches[0], peer)) {
       throw new HerdrError('machine-not-enrolled', 'The requested machine is not enrolled');
     }

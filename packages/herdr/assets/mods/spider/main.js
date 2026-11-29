@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { View, div, svg } from 'gpui-kit';
-import { v_flex, h_flex, Button } from 'gpui-base';
+import { v_flex, h_flex, Button, TextView } from 'gpui-base';
 import { exec, run, theme, watchFolder, panes, spaces, shared, setShared, props } from 'herdr';
 import * as herdr from 'herdr';
 import { FEED_REFRESH_MS, createFeedReader, panelIpcArgv, parseSessionIpcReply, requestPaneService } from './shared/feed.js';
 import { panelSessionState, projectSpacePanel, projectNotifications, pruneDismissed, readDismissed, notificationBadge, panelIsShown, projectMemoryReview, projectSessionView, selectedSpace, notificationText, panelConfigProblem, soundPreference, describePanelProblems, describeFeedError, doctorCommand } from './data.js';
 import { projectNavigation } from './shared/navigation.js';
 import { describeOpenFailure } from './shared/open-failure.js';
+import { italicName } from './shared/italic.js';
 import { observeNotificationSounds, soundNotifications } from './sound.js';
 
 // Neutral chrome: colour only marks failure (danger) and needs-you (amber).
@@ -276,7 +277,7 @@ export default class SpiderPanel extends View {
     review.busy.delete(row.key);
     if (!this.closed && this.review === review) cx.notify();
   }
-  mono() { return this.config?.fonts?.paths ?? 'JetBrains Mono'; }
+  mono() { return this.config?.fonts?.paths ?? 'CaskaydiaCove Nerd Font'; }
   muted() { const t = theme(); return t.muted ?? t.dim; }
   button(id, label, enabled, action, reason = '') {
     const t = theme();
@@ -291,11 +292,11 @@ export default class SpiderPanel extends View {
   pill(part, id) {
     if (part.type === 'command') return div().id(id).flex_none().min_w(0).max_w(200).px(4).rounded(4).bg(CODE)
       .font_family(this.mono()).text_size(11.5).text_color(theme().foreground).truncate().tooltip(part.text).child(part.text);
-    const icon = part.type === 'agent' ? (part.icon === 'subagent' ? `${OWN_ICONS}/bot.svg` : 'mods/workspace-chrome/terminal.svg') : 'mods/workspace-chrome/server.svg';
+    const icon = part.type === 'agent' ? (part.icon === 'subagent' ? `${OWN_ICONS}/bot.svg` : 'mods/spider-chrome/terminal.svg') : 'mods/spider-chrome/server.svg';
     return h_flex().id(id).h(16).px(5).gap(3).flex_none().min_w(0).max_w(170).items_center().rounded(999).bg(PILL)
       .font_family(this.mono()).text_size(10.5).text_color(this.muted()).tooltip(part.text)
       .child(svg(icon).size(10).flex_none())
-      .child(div().min_w(0).truncate().child(part.text));
+      .child(div().min_w(0).truncate().child(part.type === 'agent' ? italicName(TextView, `panel-${id}`, part.text, this.muted()) : part.text));
   }
   // Plain phrases with word spacing: "[agent] `command` failed on [machine]".
   parts(item) {
@@ -311,7 +312,7 @@ export default class SpiderPanel extends View {
       const color = item.urgency === 'urgent' ? danger : amber;
       return div().size(14).flex_none().rounded(999).bg(color + '26').text_size(10.5).font_bold().text_color(color).flex().items_center().justify_center().tooltip('Needs you').child('!');
     }
-    return svg('mods/workspace-chrome/file-text.svg').size(13).flex_none().text_color(this.muted());
+    return svg('mods/spider-chrome/file-text.svg').size(13).flex_none().text_color(this.muted());
   }
   navigationTargets() {
     if (!this.config?.labelContract || !this.coreId) return [];
@@ -375,42 +376,42 @@ export default class SpiderPanel extends View {
       .hover(s => s.bg(t.hover).text_color(t.foreground))
       .on_click((_event, cx) => { cx.stop_propagation?.(); this.dismiss(item, cx); })
       .on_key_down((event, cx) => { if (pressed(event)) { cx.stop_propagation?.(); this.dismiss(item, cx); } })
-      .child(svg('mods/workspace-chrome/x.svg').size(11));
+      .child(svg('mods/spider-chrome/x.svg').size(11));
     return h_flex().id(`card-${item.key}`).w_full().gap(4).items_center().rounded(8).text_size(12.5)
       .child(body).child(dismiss);
   }
   sessionRow(row, cx) {
     const t = theme(), feed = row.feed, mono = this.mono(), state = panelSessionState(feed, Date.now()), expanded = this.expanded.has(row.id);
     const toggle = cx => { expanded ? this.expanded.delete(row.id) : this.expanded.add(row.id); cx.notify(); };
-    const FACT_ICONS = { live: `${OWN_ICONS}/bot.svg`, todos: 'mods/workspace-chrome/square.svg' };
+    const FACT_ICONS = { live: `${OWN_ICONS}/bot.svg`, todos: 'mods/spider-chrome/square.svg' };
     // The kind icon leads the row; status lives in the left sidebar. Clicking the icon focuses the session.
     const head = h_flex().id(`session-head-${row.id}`).w_full().py(8).gap(10).items_center().cursor_pointer().on_click((_event, cx) => toggle(cx))
       .child(div().id(`focus-${row.id}`).flex_none().p(2).m(-2).rounded(999).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
         .tooltip(state === 'live' ? 'Focus the session' : `${state}: owner unavailable`)
         .on_click((_event, cx) => { cx.stop_propagation?.(); if (panelSessionState(feed, Date.now()) === 'live') run('pane.focus', { terminal: feed.owner.terminal.address }); })
-        .child(svg('mods/workspace-chrome/terminal.svg').size(13)))
-      .child(div().flex_1().min_w(0).truncate().font_family(mono).text_color(state === 'live' ? t.foreground : t.dim).tooltip(state === 'live' ? row.name : `${row.name}: ${state}`).child(row.name))
+        .child(svg('mods/spider-chrome/terminal.svg').size(13)))
+      .child(div().flex_1().min_w(0).truncate().font_family(mono).text_color(state === 'live' ? t.foreground : t.dim).tooltip(state === 'live' ? row.name : `${row.name}: ${state}`).child(italicName(TextView, `panel-session-${row.id}`, row.name, state === 'live' ? t.foreground : t.dim)))
       .child(h_flex().id(`facts-${row.id}`).flex_none().gap(8).items_center().font_family(mono).text_size(11).text_color(t.dim)
         .children(row.facts.map(fact => h_flex().gap(3).items_center().tooltip(fact.label)
           .child(svg(FACT_ICONS[fact.kind]).size(11).flex_none()).child(String(fact.count)))))
       // Credits this month, labelled by the usage dashboard: a right-aligned monospace column.
-      .child(div().id(`cost-${row.id}`).flex_none().w(48).text_right().font_family(mono).text_size(12)
+      .child(div().id(`cost-${row.id}`).flex_none().w(48).truncate().text_right().font_family(mono).text_size(12)
         .text_color(row.cost === null || row.cost === 'unavailable' ? t.dim : t.foreground)
-        .tooltip(row.cost === null ? 'Credits this month unavailable' : 'Credits this month').child(row.cost ?? '\u2013'))
-      .child(svg(`mods/workspace-chrome/chevron-${expanded ? 'down' : 'right'}.svg`).size(11).flex_none().text_color(t.dim));
+        .tooltip(row.cost === null || row.cost === 'unavailable' ? 'Credits this month unavailable' : `Credits this month: ${row.cost}`).child(row.cost === 'unavailable' ? 'n/a' : row.cost ?? '\u2013'))
+      .child(svg(`mods/spider-chrome/chevron-${expanded ? 'down' : 'right'}.svg`).size(11).flex_none().text_color(t.dim));
     const link = (id, label) => h_flex().id(id).gap(4).items_center().text_size(12).text_color(t.dim)
       .cursor_pointer().hover(s => s.text_color(t.foreground)).tab_index(0).tooltip('Show todos, runs and usage')
       .on_click((_event, cx) => this.showSession(row.id, cx))
       .on_key_down((event, cx) => { const key = event?.keystroke?.key ?? event?.key; if (key === 'enter' || key === 'space') this.showSession(row.id, cx); })
-      .child(label).child(svg('mods/workspace-chrome/chevron-right.svg').size(10));
+      .child(label).child(svg('mods/spider-chrome/chevron-right.svg').size(10));
     // The session's own items hang off a rail, like the sidebar's thread keylines.
     const detail = v_flex().ml(6).pl(14).mb(8).gap(6).border_l(1.5).border_color(RAIL)
       .children(row.todos.map(todo => h_flex().gap(8).items_center().min_w(0)
-        .child(svg('mods/workspace-chrome/square.svg').size(12).flex_none().text_color(t.dim))
+        .child(svg('mods/spider-chrome/square.svg').size(12).flex_none().text_color(t.dim))
         .child(div().flex_1().min_w(0).truncate().tooltip(todo.text).child(todo.text))))
       .when(row.moreTodos > 0, e => e.child(link(`more-todos-${row.id}`, `+${row.moreTodos} more`)))
       .children(row.triggers.map(trigger => h_flex().gap(8).items_center().min_w(0)
-        .child(svg('mods/workspace-chrome/clock.svg').size(12).flex_none().text_color(t.dim))
+        .child(svg('mods/spider-chrome/clock.svg').size(12).flex_none().text_color(t.dim))
         .child(div().flex_1().min_w(0).truncate().font_family(mono).child(trigger.name))
         .child(div().flex_none().font_family(mono).text_size(11.5).text_color(t.dim).child(trigger.next))))
       .children(feed.errors.map(error => this.problemLine(describeFeedError(error), `${error.source}: ${error.message}`)))
@@ -458,7 +459,7 @@ export default class SpiderPanel extends View {
   problemLine(text, tip, command = null, id = null) {
     const t = theme(), danger = t.ansi1 ?? DANGER;
     return h_flex().when(Boolean(id), e => e.id(id)).w_full().gap(8).items_start().text_size(12.5).tooltip(tip || text)
-      .child(svg('mods/workspace-chrome/x.svg').mt(3).size(11).flex_none().text_color(danger))
+      .child(svg('mods/spider-chrome/x.svg').mt(3).size(11).flex_none().text_color(danger))
       .child(h_flex().flex_1().min_w(0).flex_wrap().gap(5).items_center()
         .child(div().text_color(t.foreground).child(text))
         .when(Boolean(command), e => e.child(this.pill({ type: 'command', text: command }, `${id ?? 'problem'}-command`))));
@@ -478,7 +479,7 @@ export default class SpiderPanel extends View {
     const t = theme(), danger = t.ansi1 ?? DANGER;
     return v_flex().id('spider-config').w_full().pt(24).gap(10)
       .child(div().size(28).rounded(999).bg(danger + '1f').flex().items_center().justify_center()
-        .child(svg('mods/workspace-chrome/x.svg').size(14).text_color(danger)))
+        .child(svg('mods/spider-chrome/x.svg').size(14).text_color(danger)))
       .child(div().text_size(14).font_medium().text_color(t.foreground).child(problem.title))
       .child(div().text_size(12.5).text_color(t.foreground).child(problem.text))
       .child(h_flex().id('spider-config-fix').w_full().flex_wrap().gap(5).items_center().text_size(12.5)
@@ -508,7 +509,7 @@ export default class SpiderPanel extends View {
   showSession(id, cx) { this.view = { kind: 'session', id }; cx.notify(); }
   showHome(cx) { this.view = { kind: 'home' }; this.review = null; cx.notify(); }
   /** A view's header: a back control and the title. */
-  viewHeader(id, title, cx) {
+  viewHeader(id, title, cx, identity = false) {
     const t = theme();
     const back = cx => this.showHome(cx);
     return h_flex().id(`${id}-header`).w_full().pb(10).gap(8).items_center()
@@ -516,8 +517,8 @@ export default class SpiderPanel extends View {
         .hover(s => s.bg(t.hover).text_color(t.foreground))
         .on_click((_event, cx) => back(cx))
         .on_key_down((event, cx) => { const key = event?.keystroke?.key ?? event?.key; if (key === 'enter' || key === 'space') back(cx); })
-        .child(svg('mods/workspace-chrome/chevron-left.svg').size(12)))
-      .child(div().flex_1().min_w(0).truncate().text_size(13.5).font_medium().text_color(t.foreground).child(title));
+        .child(svg('mods/spider-chrome/chevron-left.svg').size(12)))
+      .child(div().flex_1().min_w(0).truncate().text_size(13.5).font_medium().text_color(t.foreground).child(identity ? italicName(TextView, `panel-header-${id}`, title, t.foreground) : title));
   }
   sectionTitle(text) { return div().w_full().pt(10).pb(4).text_size(12).font_medium().text_color(this.muted()).child(text); }
   /** Pending memories with their full text, and Approve and Reject for each. */
@@ -546,7 +547,7 @@ export default class SpiderPanel extends View {
   runMark(status) {
     const t = theme();
     const icon = { running: 'spinner', queued: 'clock', paused: 'clock', done: 'check', failed: 'x', cancelled: 'minus' }[status] ?? 'square';
-    return svg(`mods/workspace-chrome/${icon}.svg`).size(12).flex_none().text_color(status === 'failed' ? t.ansi1 ?? DANGER : t.dim).tooltip(status);
+    return svg(`mods/spider-chrome/${icon}.svg`).size(12).flex_none().text_color(status === 'failed' ? t.ansi1 ?? DANGER : t.dim).tooltip(status);
   }
   /** One session's todos, runs and usage, from its feed. */
   sessionView(cx) {
@@ -555,14 +556,14 @@ export default class SpiderPanel extends View {
     if (!feed) return view.child(this.viewHeader('session-view', 'Session', cx)).child(div().text_color(t.dim).child('This session is gone'));
     const model = projectSessionView(feed, Date.now()), row = (id, ...children) => h_flex().id(id).w_full().py(3).gap(8).items_center().min_w(0).children(children);
     const todos = v_flex().id('session-view-todos').w_full().child(this.sectionTitle('Todos'))
-      .children(model.todos.map(todo => row(`session-todo-${todo.seq}`, svg('mods/workspace-chrome/square.svg').size(12).flex_none().text_color(t.dim),
+      .children(model.todos.map(todo => row(`session-todo-${todo.seq}`, svg('mods/spider-chrome/square.svg').size(12).flex_none().text_color(t.dim),
         div().flex_1().min_w(0).whitespace_normal().child(todo.text))))
       .when(!model.todos.length, e => e.child(div().py(3).text_color(t.dim).child('No open todos')))
       .when(model.done > 0, e => e.child(div().py(3).text_size(12).text_color(t.dim).child(`${model.done} done`)));
     const runs = v_flex().id('session-view-runs').w_full().child(this.sectionTitle('Runs'))
       .children(model.runs.map(item => {
         const source = feed.runs.rows.find(r => r.id === item.id);
-        return row(`session-run-${item.id}`, this.runMark(item.status), div().flex_1().min_w(0).truncate().font_family(mono).child(item.name),
+        return row(`session-run-${item.id}`, this.runMark(item.status), div().flex_1().min_w(0).truncate().font_family(mono).child(italicName(TextView, `panel-run-${item.id}`, item.name, t.foreground)),
           div().flex_none().font_family(mono).text_size(11.5).text_color(t.dim).child(item.when))
           .rounded(6).px(4).mx(-4).cursor_pointer().hover(s => s.bg(t.hover)).tab_index(0).tooltip('Open the output')
           .on_click((_event, cx) => cx.spawn(cx => this.openRun(feed, source, cx)));
@@ -573,12 +574,12 @@ export default class SpiderPanel extends View {
       .children(model.usage.map(fact => h_flex().w_full().py(3).justify_between().items_center()
         .child(div().text_color(this.muted()).child(fact.label))
         .child(div().font_family(mono).text_color(fact.value === 'Unavailable' ? t.dim : t.foreground).child(fact.value))));
-    return view.child(this.viewHeader('session-view', model.name, cx)).child(todos).child(runs).child(usage);
+    return view.child(this.viewHeader('session-view', model.name, cx, true)).child(todos).child(runs).child(usage);
   }
   render(cx) {
     const t = theme(), now = Date.now(), mono = this.mono();
     const close = div().id('panel-close').p(4).rounded(999).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground)).tooltip('Close panel')
-      .on_click(() => run('layout.hide', { id: 'panel' })).child(svg('mods/workspace-chrome/x.svg').size(14));
+      .on_click(() => run('layout.hide', { id: 'panel' })).child(svg('mods/spider-chrome/x.svg').size(14));
     const root = v_flex().id('spider').relative().size_full().min_h(0).overflow_hidden().bg('#161618f0').text_color(t.foreground).text_size(13).track_focus(this.handle);
     // Nothing else can work without the layout's paths: no bell, sessions, doctor or usage.
     if (this.configProblem) return root
@@ -598,7 +599,7 @@ export default class SpiderPanel extends View {
         .child(div().id('spider-memories-open').p(4).rounded(999).text_color(t.dim).cursor_pointer().tab_index(0).tooltip('Review memories')
           .hover(s => s.bg(t.hover).text_color(t.foreground)).on_click((_event, current) => this.showMemories(current))
           .on_key_down((event, current) => { const key = event?.keystroke?.key ?? event?.key; if (key === 'enter' || key === 'space') this.showMemories(current); })
-          .child(svg('mods/workspace-chrome/file-text.svg').size(14)))
+          .child(svg('mods/spider-chrome/file-text.svg').size(14)))
         .child(close))
       .child(v_flex().id('spider-scroll').flex_1().min_h(0).overflow_y_scrollbar().px(16).pb(12)
         .when(problems.all.length > 0, e => e.child(this.problemsGroup(problems)))
@@ -610,7 +611,7 @@ export default class SpiderPanel extends View {
         .when(home, e => e.child(v_flex().id('spider-sessions').w_full().border_t(1).border_color(HAIRLINE).pt(12)
           .child(h_flex().w_full().pb(4).items_center().text_size(12).font_medium().text_color(this.muted())
             .child(div().flex_1().child('Sessions'))
-            .when(model.sessions.length > 0, e => e.child(div().w(48).text_right().tooltip('Credits used this month').child('Credits')).child(div().w(21))))
+            .when(model.sessions.length > 0, e => e.child(div().w(48).text_right().tooltip('Credits used this month').child('AIC')).child(div().w(21))))
           .child(this.sessionsBody(model, problems, cx)))))
       .child(this.paceBar(model.pace, cx))
       .when(Boolean(this.paceOpen) && model.pace.state !== 'unavailable', e => e.child(this.pacePopover(model.pace)));

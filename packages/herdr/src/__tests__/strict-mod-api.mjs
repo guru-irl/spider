@@ -36,6 +36,11 @@ export function createUiModules() {
   const adapters = {
     View: class {}, div: () => element(), svg: () => element(), image: () => element(),
     v_flex: () => element(), h_flex: () => element(), Button: { new: id => element().id(id) },
+    TextView: { html: (id, html) => {
+      const view = element('gpui-base.TextViewElement').id(id); view.richHtml = html;
+      view.items.push(html.replace(/^<i>|<\/i>$/g, '').replace(/&(?:amp|lt|gt|quot|#39);/g, value => ({ '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"', '&#39;': "'" })[value]));
+      return view;
+    } },
     Scrollbar: { vertical: () => element(), horizontal: () => element(), new: () => element() },
   };
   for (const [module, names] of Object.entries(modApi.modules)) {

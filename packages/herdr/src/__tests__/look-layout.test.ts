@@ -25,10 +25,15 @@ describe('generated glass layout', () => {
     expect(buildGlassLayout(layout, { ...names, release: '0.1.18' }).cell_background_opacity).toBe(0);
   });
 
-  it('gives 0.1.18 Settings an opaque popover without making the surface token opaque', async () => {
-    const input = await source();
-    expect(buildGlassLayout(input, { ...names, release: '0.1.16' }).colors).toMatchObject({ popover: '#161618f0', surface: '#161618f0' });
-    expect(buildGlassLayout(input, { ...names, release: '0.1.18' }).colors).toMatchObject({ popover: '#161618', surface: '#161618f0' });
+  it.each(['0.1.13', '0.1.16', '0.1.18'])('uses opaque overlay tokens on %s', async release => {
+    const result = buildGlassLayout(await source(), { ...names, release });
+    expect(result.colors).toMatchObject({ popover: '#161618', surface: '#161618' });
+  });
+
+  it('defaults the UI to CaskaydiaCove while preserving an explicit override', async () => {
+    const { bodyFont: _bodyFont, ...defaults } = names;
+    expect(buildGlassLayout(await source(), defaults).ui_font).toBe('CaskaydiaCove Nerd Font');
+    expect(buildGlassLayout(await source(), { ...defaults, bodyFont: 'Custom Face' }).ui_font).toBe('Custom Face');
   });
 
   it.each([true, false])('uses the 0.1.18 shared glass gradient and keeps pane outlines with blur=%s', async windowBlur => {

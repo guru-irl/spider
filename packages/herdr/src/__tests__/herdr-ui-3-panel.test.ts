@@ -80,7 +80,7 @@ describe('panel rendering', () => {
     // Cards are separated by space and their own border, not by rules.
     expect(output.lines).toEqual([false]);
     // Inline code: text only, monospace, a subtle fill and a small radius; no border, no pill.
-    expect(output.code).toEqual([1, 4, 'JetBrains Mono', '#ffffff12', false]);
+    expect(output.code).toEqual([1, 4, 'CaskaydiaCove Nerd Font', '#ffffff12', false]);
     expect(output.pill).toEqual([16, 10.5, '#ffffff0d', false]);
   });
   test('an intentional row focuses its owner and the Memories control opens its view', async () => {
@@ -113,10 +113,10 @@ describe('panel rendering', () => {
       const facts=byId(head,'facts-'+a.sessionId);
       console.log(JSON.stringify({lead:[icons(head.items[0]),'spin' in head.items[0].styles],tail:head.items.slice(2).flatMap(icons),
         facts:facts.items.map(f=>[icons(f),texts(f),f.styles.tooltip?.[0]]),text:texts(head)}));`, feed('planner'), tagIcons);
-    expect(output.lead).toEqual([['mods/workspace-chrome/terminal.svg'], false]);
+    expect(output.lead).toEqual([['mods/spider-chrome/terminal.svg'], false]);
     // Right side: the fact icons, then the chevron; no terminal icon there.
-    expect(output.tail).toEqual(['mods/spider-agents/bot.svg', 'mods/workspace-chrome/square.svg', 'mods/workspace-chrome/chevron-right.svg']);
-    expect(output.facts).toEqual([[['mods/spider-agents/bot.svg'], ['1'], '1 live subagent'], [['mods/workspace-chrome/square.svg'], ['2'], '2 open todos']]);
+    expect(output.tail).toEqual(['mods/spider-agents/bot.svg', 'mods/spider-chrome/square.svg', 'mods/spider-chrome/chevron-right.svg']);
+    expect(output.facts).toEqual([[['mods/spider-agents/bot.svg'], ['1'], '1 live subagent'], [['mods/spider-chrome/square.svg'], ['2'], '2 open todos']]);
     expect(output.text).toEqual(['planner', '1', '2', '12']);
   });
 });

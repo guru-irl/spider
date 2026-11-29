@@ -50,6 +50,23 @@ test('production installs each theme where its consumer reads it', async () => {
   expect(files.some(file => file.path === join(f.h.directories.app, 'themes/dracula-plus-glass.json'))).toBe(false);
 });
 
+test('production installs italic identities and sharp chrome in owned clones', async () => {
+  const f = await focusedSetupFixture();
+  const mods = join(f.h.directories.app, 'mods');
+  const originalSearch = await readFile(join(mods, 'workspace-chrome/search.svg'));
+  await setupHerdr(f.request, f.parts);
+  expect(await readFile(join(mods, 'workspace-chrome/search.svg'))).toEqual(originalSearch);
+  expect(await readFile(join(mods, 'spider-chrome/search.svg'))).toEqual(await readFile(join(f.root, 'packages/herdr/assets/sharp/search.svg')));
+  for (const name of ['agents', 'spaces', 'pane', 'tabs']) {
+    const directory = join(mods, `spider-${name}`), main = await readFile(join(directory, 'main.js'));
+    const manifest = JSON.parse(await readFile(join(directory, 'mod.json'), 'utf8'));
+    expect(main.toString()).toContain('import { italicName } from "./shared/italic.js"');
+    expect(await readFile(join(directory, 'shared/italic.js'))).toEqual(await readFile(join(f.root, 'packages/herdr/assets/shared/italic.js')));
+    expect(manifest.patchState.files['main.js']).toBe(digest(main));
+  }
+  for (const name of ['panel', 'picker']) expect(await readFile(join(mods, `spider-${name}/shared/italic.js`))).toEqual(await readFile(join(f.root, 'packages/herdr/assets/shared/italic.js')));
+});
+
 test('production layout passes selected font families and retention to the consuming mods', async () => {
   const f = await focusedSetupFixture();
   const fonts = join(f.root, 'packages/herdr/assets/fonts');

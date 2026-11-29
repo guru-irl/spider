@@ -154,8 +154,8 @@ export function initTabAutoHide(view, cx) {
         .when(!state.agents.length, el => el.child(div().px(9).py(6).text_color(t.dim).child(state.failed ? "Could not load agents" : "Checking installed agents..."))))
       .child(div().h(1).mx(4).my(5).bg(t.border))
       .child(row("tabs-new-space", div().w(14).child("+"), "New space", cx => activate(() => run("space.new"), cx), shortcut("space.new")))
-      .child(row("tabs-new-worktree", svg("mods/workspace-chrome/branch.svg").size(14), "New worktree...", cx => activate(() => openOverlay({ mod: "worktree", kind: "dialog", width: 460, height: 280, props: { space: space?.id, folder: panes().find(pane => pane.focused)?.cwd, action: "new" } }), cx), "", Boolean(space)))
-      .child(row("tabs-open-worktree", svg("mods/workspace-chrome/branch.svg").size(14), "Open worktree...", cx => activate(() => openOverlay({ mod: "worktree", kind: "dialog", width: 560, height: 480, props: { space: space?.id, folder: panes().find(pane => pane.focused)?.cwd, action: "open" } }), cx), "", Boolean(space)));
+      .child(row("tabs-new-worktree", svg("mods/spider-chrome/branch.svg").size(14), "New worktree...", cx => activate(() => openOverlay({ mod: "worktree", kind: "dialog", width: 460, height: 280, props: { space: space?.id, folder: panes().find(pane => pane.focused)?.cwd, action: "new" } }), cx), "", Boolean(space)))
+      .child(row("tabs-open-worktree", svg("mods/spider-chrome/branch.svg").size(14), "Open worktree...", cx => activate(() => openOverlay({ mod: "worktree", kind: "dialog", width: 560, height: 480, props: { space: space?.id, folder: panes().find(pane => pane.focused)?.cwd, action: "open" } }), cx), "", Boolean(space)));
   };
   state.context = (tab, space, cx) => { show(cx); rememberFocus(); state.rename = null; state.plus = false; state.menu = { tab, space }; state.selected = 0; state.handle.focus(); cx.notify(); };
   state.newMenu = cx => {

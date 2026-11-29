@@ -118,7 +118,7 @@ describe('Spider panel', () => {
     // No space line: neither the space's name nor "this space" appears.
     for (const text of [output.first, output.second]) expect(text.join(' ')).not.toMatch(/alpha|beta|[Tt]his space|All spaces/);
     expect(output.second).toContain('Sessions'); expect(output.second.join(' ')).not.toMatch(/Space \d|Unplaced/);
-    expect(output.mono).toEqual(['none', 'JetBrains Mono']);
+    expect(output.mono).toEqual(['none', 'CaskaydiaCove Nerd Font']);
   });
   test('close cancels the mod-owned clock timer as well as watch and commands', async () => {
     const output = await scene(`const canceled=[];cx.timer.every=(n,f)=>{timers.push({n,f});return {cancel:()=>canceled.push(n)};};

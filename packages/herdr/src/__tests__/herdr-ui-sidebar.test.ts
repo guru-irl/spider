@@ -483,12 +483,12 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar look on the curr
     expect(rendered.filter(node => node.id && /^(sec-|pinned$)/.test(node.id))).toEqual([]);
     for (const word of ['Needs you', 'Working', 'Idle', 'Done', 'Pinned', 'parked']) expect(texts(view.render({}))).not.toContain(word);
     expect(order.at(-1)).toEqual(['t9', 'edge.invalid/t3', 't1']);
-    const mono = (text: string) => rendered.find(node => node.children.includes(text) && call(node, 'font_family')?.[0] === 'JetBrains Mono');
+    const mono = (text: string) => rendered.find(node => node.children.includes(text) && call(node, 'font_family')?.[0] === 'CaskaydiaCove Nerd Font');
     for (const name of ['spider', 'tools', 'remote', 'edge.invalid', 'helper']) expect([name, Boolean(mono(name))]).toEqual([name, true]);
 
     const Spaces = loadView(clones.spaces.files['main.js'], { machines: () => [], spaces: () => [], panes: () => [], theme: () => palette, props: () => props, shared: () => null, setShared: () => {}, run: () => {} });
     const space = all(new Spaces().row({ w: { id: 's', name: 'docs · build tools', active: false }, i: 0, g: null, tree: null }, palette));
-    expect(call(space.find(node => node.children.includes('docs · build tools'))!, 'font_family')).toEqual(['JetBrains Mono']);
+    expect(call(space.find(node => node.children.includes('docs · build tools'))!, 'font_family')).toEqual(['CaskaydiaCove Nerd Font']);
   });
 
   it('names each shared-tab agent from its own session or terminal while preserving a lone tab label', async () => {
@@ -540,7 +540,7 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar look on the curr
     const at = (text: string) => words.indexOf(text);
     expect([at('e2e-task1') >= 0, at('e2e-task1') < at('planner'), at('~/src/spider') === -1, at('Can steer') === -1]).toEqual([true, true, true, true]);
     expect(words.join(' ')).not.toMatch(/viewer|observer|console|\u21b3/i);
-    for (const text of ['e2e-task1', 'planner']) expect(call(nodes.find(node => node.children.includes(text))!, 'font_family')).toEqual(['JetBrains Mono']);
+    for (const text of ['e2e-task1', 'planner']) expect(call(nodes.find(node => node.children.includes(text))!, 'font_family')).toEqual(['CaskaydiaCove Nerd Font']);
     const pill = nodes.find(node => node.children.includes('planner'))!;
     expect([call(pill, 'rounded'), call(pill, 'bg')]).toEqual([[999], ['#82aaff33']]);
     const consoleNodes = all(render({ 'spider.kind': 'remote-console', 'spider.parent-name': 'planner' }, 'console'));

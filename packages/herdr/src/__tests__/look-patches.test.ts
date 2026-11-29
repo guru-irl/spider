@@ -52,7 +52,7 @@ describe('glass layout', () => {
     expect(findNode(result, 'panel')).toMatchObject({ hidden: true, size: { px: 368 }, min: 280, max: 900 });
     expect((findNode(result, 'panel-body')!.children as { id: string }[]).map(n => n.id)).toEqual(['files', 'changes', 'spider']);
     expect(findNode(result, 'files')).toMatchObject({ content: { mod: 'files', props: { keep: true } } });
-    expect(result).toMatchObject({ theme: 'spider-glass', ui_font: 'Google Sans Flex', terminal_opacity: 0, colors: { surface: '#161618f0', popover: '#161618f0', selected: '#ffffff14', border: '#00000000' } });
+    expect(result).toMatchObject({ theme: 'spider-glass', ui_font: 'CaskaydiaCove Nerd Font', terminal_opacity: 0, colors: { surface: '#161618', popover: '#161618', selected: '#ffffff14', border: '#00000000' } });
     expect(findNode(result, 'main')).toMatchObject({ content: { pane: { lone: true, radius: 12, gap: 8, header: { content: { mod: 'glass-pane' }, height: 30 } } } });
     expect(JSON.stringify(source)).toBe(before);
   });
@@ -238,7 +238,7 @@ describe.skipIf(!fixturePresent)('current built-ins (requires SPIDER_HERDR_MOD_F
     view.spiderFeeds = [{ ...feed([{ ...run(), viewer: null, startedAt: Date.now() - 1000 }]), updatedAt: Date.now() }]; view.listed = new Map();
     expect(view.tree(all, 't1').map((r: { t: { key: string } }) => r.t.key)).toEqual(['job-one', 'run-one']);
     const rendered = elements(view.render({})); expect(order).toEqual(['t1']);
-    expect(rendered.filter(el => el.family && el.family !== 'JetBrains Mono' && !(el.family === 'CaskaydiaCove Nerd Font' && el.frames))).toEqual([]);
+    expect(rendered.filter(el => el.family && el.family !== 'CaskaydiaCove Nerd Font' && !(el.family === 'CaskaydiaCove Nerd Font' && el.frames))).toEqual([]);
     const error = view.status({ ansi1: '#ff5555' }, { status: 'error' }, false);
     expect(elements(error).some(el => el.children.includes('Error'))).toBe(true);
   });
@@ -500,7 +500,7 @@ describe.skipIf(!fixturePresent)('current built-ins (requires SPIDER_HERDR_MOD_F
     const Pane = loadView(patched.pane.files['main.js'], { middlePath, View: class {}, div: ui, h_flex: ui, svg: ui, image: ui, panes: () => [{ pane: 'p1', terminal: 't1', focused: true, status: 'blocked', cwd: '/fixture/path' }], props: () => ({ pane: 'p1' }), run: () => {}, theme: () => ({ ansi1: '#ff5555' }), home: () => '/fixture/home', terminals: () => [{ address: 't1', status: { state: 'error' } }] });
     const view = new Pane(); view.init(); const root = view.render({});
     expect(uiData.get(root)!.background).toBe('#ffffff14');
-    expect(elements(root).some(el => el.family === 'JetBrains Mono')).toBe(true);
+    expect(elements(root).some(el => el.family === 'CaskaydiaCove Nerd Font')).toBe(true);
     expect(elements(root).some(el => el.children.includes('Error'))).toBe(true);
   });
   it('the Spaces header keeps the new-space control but has no Spider panel button', async () => {

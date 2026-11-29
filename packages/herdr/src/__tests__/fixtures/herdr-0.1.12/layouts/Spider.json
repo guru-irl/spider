@@ -101,7 +101,8 @@
           "content": {
             "mod": "spider-tabs",
             "props": {
-              "autoHideTabs": true
+              "autoHideTabs": true,
+              "autoHideTabsBlock": "tabs"
             }
           }
         },

@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join, matchesGlob, relative, resolve } from 'node:path';
@@ -414,67 +414,41 @@ describe('PR relay story gate', () => {
     expect(stale, 'gate patterns that match no roaming story runtime file').toEqual([]);
   });
 
-  const cases: [string, ...string[]][] = [
-    ['packages/roam/**', 'packages/roam/top.ts', 'packages/roam/src/relay/index.ts'],
-    ['packages/intercom/**', 'packages/intercom/top.ts', 'packages/intercom/src/broker/client.ts'],
-    ['packages/host/src/roam/**', 'packages/host/src/roam/top.ts', 'packages/host/src/roam/nested/control.ts'],
-    ['packages/db-core/src/**', 'packages/db-core/src/top.ts', 'packages/db-core/src/nested/control.ts'],
-    ['packages/herdr/src/client/**', 'packages/herdr/src/client/top.ts', 'packages/herdr/src/client/nested/transport.ts'],
-    ['packages/herdr/src/config.ts', 'packages/herdr/src/config.ts'],
-    ['packages/herdr/src/contracts.ts', 'packages/herdr/src/contracts.ts'],
-    ['packages/herdr/src/feed/cleanup.ts', 'packages/herdr/src/feed/cleanup.ts'],
-    ['packages/herdr/src/feed/publisher.ts', 'packages/herdr/src/feed/publisher.ts'],
-    ['packages/herdr/src/feed/writer.ts', 'packages/herdr/src/feed/writer.ts'],
-    ['packages/herdr/src/jobs/**', 'packages/herdr/src/jobs/top.ts', 'packages/herdr/src/jobs/nested/control.ts'],
-    ['packages/herdr/src/machine-label.ts', 'packages/herdr/src/machine-label.ts'],
-    ['packages/herdr/src/notices.ts', 'packages/herdr/src/notices.ts'],
-    ['packages/herdr/src/panes/codec.ts', 'packages/herdr/src/panes/codec.ts'],
-    ['packages/herdr/src/panes/lifecycle.ts', 'packages/herdr/src/panes/lifecycle.ts'],
-    ['packages/herdr/src/panes/store.ts', 'packages/herdr/src/panes/store.ts'],
-    ['packages/herdr/src/remote/console.ts', 'packages/herdr/src/remote/console.ts'],
-    ['packages/herdr/src/remote/runtime.ts', 'packages/herdr/src/remote/runtime.ts'],
-    ['packages/herdr/src/roam-placement.ts', 'packages/herdr/src/roam-placement.ts'],
-    ['packages/herdr/src/sessions/**', 'packages/herdr/src/sessions/top.ts', 'packages/herdr/src/sessions/nested/control.ts'],
-    ['packages/herdr/src/viewers/identity.ts', 'packages/herdr/src/viewers/identity.ts'],
-    ['packages/herdr/assets/agents/move.js', 'packages/herdr/assets/agents/move.js'],
-    ['packages/herdr/assets/shared/feed.js', 'packages/herdr/assets/shared/feed.js'],
-    ['packages/subagents/src/pi-spawn.ts', 'packages/subagents/src/pi-spawn.ts'],
-    ['packages/subagents/src/process-identity.ts', 'packages/subagents/src/process-identity.ts'],
-    ['scripts/roam-entries.json', 'scripts/roam-entries.json'],
-    ['scripts/build-roam.mjs', 'scripts/build-roam.mjs'],
-    ['scripts/check-package-files.cjs', 'scripts/check-package-files.cjs'],
-    ['scripts/check-roam-bundle.mjs', 'scripts/check-roam-bundle.mjs'],
-    ['scripts/herdr-e2e.mjs', 'scripts/herdr-e2e.mjs'],
-    ['scripts/build-id.mjs', 'scripts/build-id.mjs'],
-    ['scripts/intercom-switchover.mjs', 'scripts/intercom-switchover.mjs'],
-    ['scripts/selection/artifact-build.mjs', 'scripts/selection/artifact-build.mjs'],
-    ['scripts/selection/artifact-routing.mjs', 'scripts/selection/artifact-routing.mjs'],
-    ['scripts/selection/build-maps.mjs', 'scripts/selection/build-maps.mjs'],
-    ['scripts/selection/bundle-keys.mjs', 'scripts/selection/bundle-keys.mjs'],
-    ['scripts/selection/manifest.mjs', 'scripts/selection/manifest.mjs'],
-    ['scripts/test-fixture-build.ts', 'scripts/test-fixture-build.ts'],
-    ['packages/herdr/e2e/fixtures/child-scripts.ts', 'packages/herdr/e2e/fixtures/child-scripts.ts'],
-    ['packages/herdr/e2e/fixtures/install-inputs.ts', 'packages/herdr/e2e/fixtures/install-inputs.ts'],
-    ['packages/herdr/e2e/fixtures/payloads/index.ts', 'packages/herdr/e2e/fixtures/payloads/index.ts'],
-    ['packages/herdr/e2e/fixtures/pi-launch.mjs', 'packages/herdr/e2e/fixtures/pi-launch.mjs'],
-    ['packages/herdr/e2e/fixtures/pi-observer.ts', 'packages/herdr/e2e/fixtures/pi-observer.ts'],
-    ['packages/herdr/e2e/fixtures/remote-install-inputs.ts', 'packages/herdr/e2e/fixtures/remote-install-inputs.ts'],
-    ['packages/herdr/e2e/fixtures/roam-destination.ts', 'packages/herdr/e2e/fixtures/roam-destination.ts'],
-    ['packages/herdr/e2e/fixtures/roam-relays.ts', 'packages/herdr/e2e/fixtures/roam-relays.ts'],
-    ['packages/herdr/e2e/fixtures/roam-v0-ack.mjs', 'packages/herdr/e2e/fixtures/roam-v0-ack.mjs'],
-    ['packages/herdr/e2e/fixtures/scripted-provider.ts', 'packages/herdr/e2e/fixtures/scripted-provider.ts'],
-    ['packages/herdr/e2e/harness/**', 'packages/herdr/e2e/harness/top.ts', 'packages/herdr/e2e/harness/nested/control.ts'],
-    ['packages/herdr/e2e/scenarios/roam-relays.test.ts', 'packages/herdr/e2e/scenarios/roam-relays.test.ts'],
-    ['packages/herdr/e2e/scenarios/roam-v0-intercom.test.ts', 'packages/herdr/e2e/scenarios/roam-v0-intercom.test.ts'],
-    ['packages/herdr/e2e/scenarios/runner-contract.test.ts', 'packages/herdr/e2e/scenarios/runner-contract.test.ts'],
-    ['packages/herdr/e2e/controls/ci-contract.test.ts', 'packages/herdr/e2e/controls/ci-contract.test.ts'],
-    ['packages/herdr/e2e/controls/ci-matrix.mjs', 'packages/herdr/e2e/controls/ci-matrix.mjs'],
-    ['packages/herdr/e2e/controls/ci-stories.json', 'packages/herdr/e2e/controls/ci-stories.json'],
-    ['packages/herdr/e2e/controls/packed.ts', 'packages/herdr/e2e/controls/packed.ts'],
-    ['scripts/roam-story-gate.mjs', 'scripts/roam-story-gate.mjs'],
-    ['packages/herdr/e2e/controls/roam-story-gate.json', 'packages/herdr/e2e/controls/roam-story-gate.json'],
-    ['.github/workflows/herdr-stories.yml', '.github/workflows/herdr-stories.yml'],
-  ];
+  // Literal paths are their own examples. Globs need real files as examples.
+  const exampleFiles = new Map<string, string[]>([
+    ['packages/roam/**', ['packages/roam/src/intercom-delivery.ts']],
+    ['packages/intercom/**', ['packages/intercom/src/project-agent.ts']],
+    ['packages/host/src/roam/**', ['packages/host/src/roam/move-runtime.ts']],
+    ['packages/db-core/src/**', ['packages/db-core/src/schema.ts']],
+    ['packages/herdr/src/client/**', ['packages/herdr/src/client/cli-transport.ts']],
+    ['packages/herdr/src/jobs/**', ['packages/herdr/src/jobs/identity.ts']],
+    ['packages/herdr/src/sessions/**', ['packages/herdr/src/sessions/lease.ts']],
+    ['packages/herdr/e2e/harness/**', ['packages/herdr/e2e/harness/native-run.ts']],
+  ]);
+  const examplesFor = (pattern: string): string[] => exampleFiles.get(pattern)
+    ?? (existsSync(join(process.cwd(), pattern)) ? [pattern] : []);
+
+  it('has real, matching examples for every gate pattern and no stale examples', () => {
+    const patterns = gatePatterns();
+    for (const pattern of patterns) {
+      const files = examplesFor(pattern);
+      expect(files.length, `Missing example for ${pattern}: add an existing matching file to the exampleFiles map in ci-contract.test.ts`).toBeGreaterThan(0);
+      for (const file of files) {
+        expect(existsSync(join(process.cwd(), file)), `Example file does not exist for ${pattern}: ${file}`).toBe(true);
+        expect(statSync(join(process.cwd(), file)).isFile(), `Example is not a file for ${pattern}: ${file}`).toBe(true);
+        expect(matchesGlob(file, pattern), `Example file does not match ${pattern}: ${file}`).toBe(true);
+      }
+    }
+    for (const pattern of exampleFiles.keys()) {
+      expect(patterns, `Stale example in the exampleFiles map for ${pattern}`).toContain(pattern);
+    }
+  });
+
+  // Exercise top-level and nested synthetic paths for every recursive glob.
+  const syntheticExamples = (patterns: string[]): string[] => patterns
+    .filter(pattern => pattern.endsWith('/**'))
+    .flatMap(pattern => ['top.ts', 'src/relay/index.ts', 'src/broker/client.ts', 'nested/control.ts', 'nested/transport.ts']
+      .map(suffix => `${pattern.slice(0, -2)}${suffix}`));
   const gate = join(process.cwd(), 'scripts/roam-story-gate.mjs');
   const scratch = tmpdir();
 
@@ -499,7 +473,8 @@ describe('PR relay story gate', () => {
         gitAt(root, 'checkout', '-q', '--detach', merge);
         return spawnSync(process.execPath, [gate], { cwd: root, encoding: 'utf8' });
       };
-      for (const [, ...files] of cases) for (const file of files) {
+      const patterns = gatePatterns();
+      for (const file of [...patterns.flatMap(examplesFor), ...syntheticExamples(patterns)]) {
         const result = changed(file);
         expect(result.status, `${file}: ${result.stderr}`).toBe(0);
         expect(result.stdout, file).toBe('true\n');
@@ -518,8 +493,6 @@ describe('PR relay story gate', () => {
         expect(result.status, String(result.stderr)).toBe(0);
         expect(result.stdout).toBe('true\n');
       }
-      const listed = JSON.parse(readFileSync(join(process.cwd(), 'packages/herdr/e2e/controls/roam-story-gate.json'), 'utf8'));
-      expect(listed).toEqual(cases.map(([pattern]) => pattern));
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 

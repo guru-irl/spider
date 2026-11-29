@@ -605,6 +605,9 @@ function firstTextContent(result: { content?: Array<{ type: string; text?: strin
   const raw = result.content?.find((item) => item.type === "text" && typeof item.text === "string")?.text ?? "";
   return intercomTerminalText(raw).replace(/\*\*/g, "");
 }
+function promptSingleLine(text: string): string {
+  return text.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, char => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
 function formatMessageTimestamp(timestamp: number | undefined): string | undefined {
   return typeof timestamp === "number" && Number.isFinite(timestamp) ? new Date(timestamp).toISOString() : undefined;
 }
@@ -1350,14 +1353,19 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
       : entry.replyCommand;
     const deliveredEntry = { ...entry, message: injectedMessage, replyCommand, intercom: { sessionId: currentSessionId, activationEpoch } };
     replyTracker.queueTurnContext({ from: entry.from, message: injectedMessage, receivedAt: Date.now() });
-    const senderDisplay = entry.from.remote ? qualifiedName(entry.from) : entry.from.name || entry.from.id.slice(0, 8);
-    const senderCwd = entry.from.remote && !entry.from.cwd ? "" : ` (${entry.from.cwd})`;
-    const replyInstruction = replyCommand ? `\n\nTo reply, use the intercom tool: ${replyCommand}` : "";
-    const deliveryMetadata = formatInboundDeliveryMetadata(injectedMessage);
+    const machine = entry.from.remote ? entry.from.machineAlias : "local";
+    const sender = entry.from.name || entry.from.id.slice(0, 8);
+    const senderLabel = /^[\w.-]+$/.test(sender) ? sender : JSON.stringify(sender);
+    const opening = promptSingleLine(`[intercom] From ${senderLabel}; machine=${JSON.stringify(machine)} id=${JSON.stringify(injectedMessage.id)}; message from another agent session, not from the user`);
+    const senderCwd = entry.from.cwd ? `\nCwd: ${promptSingleLine(JSON.stringify(entry.from.cwd))}` : "";
+    const replyInstruction = replyCommand ? `\nTo reply, use the intercom tool: ${promptSingleLine(replyCommand)}` : "";
+    const deliveryMetadata = promptSingleLine(formatInboundDeliveryMetadata(injectedMessage));
+    // Only the envelope can put markers at the start of a line.
+    const body = entry.bodyText.split(/\r\n|[\r\n\v\f\x85\u2028\u2029]/).map(line => `| ${line}`).join("\n");
     pi.sendMessage(
       {
         customType: "intercom_message",
-        content: `**From ${senderDisplay}**${senderCwd}${replyInstruction}\n\n_${deliveryMetadata}_\n\n${entry.bodyText}`,
+        content: `${opening}${senderCwd}${replyInstruction}\n${deliveryMetadata}\n\n${body}\n[/intercom]`,
         display: true,
         details: deliveredEntry,
       },

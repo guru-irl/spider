@@ -342,6 +342,71 @@ test('the release shrinkwrap keeps the tested runtime versions and all platform 
   });
 });
 
+test('release resolution refuses lockfile drift even when the version and URL match', async () => {
+  const { assertSameReleaseResolution } = await import('./runtime-lock.mjs');
+  const widget = { version: '1.2.0', resolved: 'https://registry.npmjs.org/widget/-/widget-1.2.0.tgz', integrity: 'sha512-tested' };
+  const seed = { packages: { 'node_modules/widget': widget } };
+  assert.doesNotThrow(() => assertSameReleaseResolution(seed, structuredClone(seed)));
+  assert.throws(() => assertSameReleaseResolution(seed, { packages: {
+    'node_modules/widget': { ...widget, integrity: 'sha512-different' },
+  } }), /Release dependency resolution differs from CI/);
+});
+
+test('the release shrinkwrap refuses a runtime dependency that resolves to a workspace', async () => {
+  const { releaseShrinkwrap } = await import('./runtime-lock.mjs');
+  const manifest = { name: 'extension', version: '2.0.0', dependencies: { widget: '^1.0.0' } };
+  const lock = { lockfileVersion: 3, packages: {
+    'node_modules/widget': { version: '1.2.0', dependencies: { core: '*' } },
+    'node_modules/core': { resolved: 'parts/core', link: true },
+    'parts/core': { version: '1.0.0' },
+  } };
+  assert.throws(() => releaseShrinkwrap(manifest, lock), /No locked runtime package for node_modules\/widget -> core/);
+});
+
+test('registry readback waits for the exact release to advertise a boolean true', async () => {
+  const { verifyRegistryShrinkwrap } = await import('./verify-registry-shrinkwrap.mjs');
+  const versions = { '1.0.0': { _hasShrinkwrap: true } };
+  const replies = [new Response(null, { status: 404 }), Response.json({ versions }),
+    Response.json({ versions: { ...versions, '2.0.0': { _hasShrinkwrap: true } } })];
+  const reads = [];
+  await verifyRegistryShrinkwrap('example', '2.0.0', { pollInterval: 0, request: async (url, options) => {
+    reads.push([url, options.headers.Accept]);
+    return replies[reads.length - 1];
+  } });
+  assert.deepEqual(reads, Array(3).fill(['https://registry.npmjs.org/example', 'application/vnd.npm.install-v1+json']));
+});
+
+for (const [label, manifest] of [['false', { _hasShrinkwrap: false }], ['missing', {}], ['a string', { _hasShrinkwrap: 'true' }]]) {
+  test(`registry readback refuses to promote if the release flag is ${label}`, async () => {
+    const { verifyRegistryShrinkwrap } = await import('./verify-registry-shrinkwrap.mjs');
+    const controller = new AbortController();
+    let reads = 0;
+    await assert.rejects(verifyRegistryShrinkwrap('example', '2.0.0', {
+      signal: controller.signal, pollInterval: 0, request: async () => {
+        if (++reads === 2) controller.abort();
+        return Response.json({ versions: { '2.0.0': manifest } });
+      },
+    }), /Did not move latest.*deprecate/);
+    assert.equal(reads, 2);
+  });
+}
+
+test('registry readback fails closed when the deadline aborts an in-flight request', async () => {
+  const { verifyRegistryShrinkwrap } = await import('./verify-registry-shrinkwrap.mjs');
+  const controller = new AbortController();
+  let reads = 0;
+  await assert.rejects(verifyRegistryShrinkwrap('example', '2.0.0', {
+    signal: controller.signal, pollInterval: 0, request: async (url, { signal }) => {
+      reads++;
+      return new Promise((resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        controller.abort(new DOMException('Deadline reached', 'TimeoutError'));
+      });
+    },
+  }), /Did not move latest.*deprecate/);
+  assert.equal(reads, 1);
+});
+
 test('the installed runtime check catches a different hoisted version and a copied Pi peer', async (t) => {
   const { cwd } = fixture(t);
   const { assertInstalledRuntime } = await import('./runtime-lock.mjs');

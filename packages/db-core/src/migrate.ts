@@ -1,6 +1,6 @@
 import { backupBeforeMigration, type Db } from "./db";
 import { paths } from "./paths";
-import { GLOBAL_SCHEMA, REPO_SCHEMA, WORKTREE_SCHEMA } from "./schema";
+import { DECISIONS_SCHEMA, GLOBAL_SCHEMA, REPO_SCHEMA, WORKTREE_SCHEMA } from "./schema";
 import { loadMachineIdentity } from "./roam/machine";
 import { indexPresent, validateRoamLayout } from "./roam/layout";
 import { GENERATED_TRIGGERS } from "./roam/generated";
@@ -210,6 +210,11 @@ export function migrate(
   if (observed > SCHEMA_VERSION) throw new Error(`Cannot open future core schema ${observed}`);
   const needsHomeV0 = () => actualScope === "global" &&
     !(db.prepare("PRAGMA table_info(session_homes)").all() as Array<{ name: string }>).some(column => column.name === "state");
+  const needsDecisions = () => actualScope === "worktree" && db.prepare(`
+    SELECT count(*) FROM sqlite_master
+    WHERE (type = 'table' AND name IN ('decisions', 'status_reports'))
+       OR (type = 'index' AND name = 'idx_decisions_session_answer_seq' AND tbl_name = 'decisions')
+  `).pluck().get() !== 3;
   let homeMigration = false;
   if (observed === SCHEMA_VERSION) {
     const inspection = db.withRetry(() => db.raw.transaction(() => {
@@ -220,7 +225,7 @@ export function migrate(
       if (homeMigration) return { needsWrite: true, missingIndex: false };
       const layout = validateRoamLayout(db, actualScope, "inspect");
       return {
-        needsWrite: layout.needsWrite,
+        needsWrite: layout.needsWrite || needsDecisions(),
         missingIndex: actualScope === "worktree" && !indexPresent(db, "run_events", "idx_run_events_run_id") ||
           actualScope !== "global" && (!indexPresent(db, "vector_map", "idx_vector_map_owner") || !indexPresent(db, "embed_queue", "idx_embed_queue_owner")),
       };
@@ -242,6 +247,7 @@ export function migrate(
       if (current > SCHEMA_VERSION) throw new Error(`Cannot open future core schema ${current}`);
       if (current === SCHEMA_VERSION) {
         if (needsHomeV0()) migrateHomeV0(db);
+        if (needsDecisions()) db.exec(DECISIONS_SCHEMA);
         validateRoamLayout(db, actualScope);
         ensureQueryIndexes(db, actualScope);
         return;
@@ -300,6 +306,7 @@ export function migrate(
         }
       }
       if (current === 0) addRoamSchema(db, actualScope, machineId);
+      else if (actualScope === "worktree") db.exec(DECISIONS_SCHEMA);
       if (!hadRoamSchema) {
         const existingTrigger = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ? COLLATE NOCASE");
         for (const trigger of GENERATED_TRIGGERS[actualScope]) {

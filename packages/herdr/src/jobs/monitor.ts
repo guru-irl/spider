@@ -8,6 +8,7 @@ import { PayloadReleaseError, releaseRemoteJob } from './observer.js';
 import { observeJobIdentity } from './identity.js';
 import { compactFailedPhase } from './diagnostics.js';
 import { join } from 'node:path';
+import { terminalOutput } from '../../../ui/src/renderers/terminal-output.js';
 import { rm } from 'node:fs/promises';
 import { createJobStore, ensurePrivateDirectory, MAX_BYTES, type JournalJob, type JobJournal } from './store.js';
 import { jobPruneCandidates } from './prune.js';
@@ -421,9 +422,10 @@ export function createJobMonitor(options: JobMonitorOptions, sharedCleanup?: Cle
   async function deliver(job: JournalJob): Promise<void> {
     if (stopping || closed || job.noticeMode !== 'async' || job.notice !== 'pending' || job.phase.kind !== 'finished' || !job.output) return;
     const result = job.phase.result;
-    const summary = Buffer.from(job.output.summary.replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, '').replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '')).subarray(0, 2048).toString('utf8');
+    const clean = (value: string | number) => terminalOutput(String(value), false);
+    const summary = Buffer.from(clean(job.output.summary)).subarray(0, 2048).toString('utf8');
     const notice: JobNotice = { customType: 'spider.job_done', display: true,
-      content: `Job ${job.id}${job.runId ? ` (run ${job.runId})` : ''} on ${job.machine} (${job.phase.address}): ${result.reason}; exit=${result.exitCode ?? 'unknown'}, signal=${result.signal ?? 'none'}.\n${summary}\nLogs: ${job.localDirectory}; remote receipt: ${job.remoteDirectory}/receipt.json`,
+      content: `Job ${clean(job.id)}${job.runId ? ` (run ${clean(job.runId)})` : ''} on ${clean(job.machine)} (${clean(job.phase.address)}): ${clean(result.reason)}; exit=${clean(result.exitCode ?? 'unknown')}, signal=${clean(result.signal ?? 'none')}.\n${summary}\nLogs: ${clean(job.localDirectory)}; remote receipt: ${clean(job.remoteDirectory)}/receipt.json`,
       details: { jobId: job.id, nonce: job.nonce, generation: owner!.generation, ...(job.runId ? { runId: job.runId } : {}), machine: job.machine, address: job.phase.address, exitCode: result.exitCode, reason: result.reason, signal: result.signal, complete: job.output.complete, localDirectory: job.localDirectory, remoteDirectory: job.remoteDirectory } };
     // Persist eligibility/outcome before calling pi. Mark submission before the call so an uncertain call is not retried blindly.
     job.notice = 'submitted'; await persist();

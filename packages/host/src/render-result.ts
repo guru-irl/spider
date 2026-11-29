@@ -58,7 +58,7 @@ function nonblankLines(text: string): string[] { return text.split(/\r?\n/u).fil
 function textComponent(result: any, expanded = false, cleanOutput = false): Component {
   const blocks: any[] = Array.isArray(result?.content) ? result.content : [];
   const text = blocks.filter((b) => b?.type === "text" && typeof b.text === "string").map((b) => b.text as string).join("\n");
-  const raw = cleanOutput ? terminalOutput(text) : text;
+  const raw = terminalOutput(text);
   const lines = nonblankLines((expanded || cleanOutput ? raw : raw.replace(/\x1b\[[0-9;]*m/g, "")).trim());
   if (lines.length) lines[0] = lines[0].replace(/^(?:[ \t]*\x1b\[[0-9;]*m)*[ \t]*/u, prefix => prefix.replace(/[ \t]/gu, ""));
   return {
@@ -184,11 +184,11 @@ function renderSearch(t: T, rows: any, expanded: boolean): Component {
         if (i > 0) lines.push("");
         const role = SEARCH_GLYPH[String(hit?.kind) as keyof typeof SEARCH_GLYPH] ?? "bullet";
         const glyph = t.fg("toolTitle", icon(t.iconStyle, role));
-        const title = t.bold(String(hit?.title || "untitled"));
-        const kind = t.fg("toolTitle", String(hit?.kind ?? ""));
-        const source = hit?.source ? ` ${sep} ${t.fg("muted", String(hit.source))}` : "";
+        const title = t.bold(terminalOutput(String(hit?.title || "untitled")));
+        const kind = t.fg("toolTitle", terminalOutput(String(hit?.kind ?? "")));
+        const source = hit?.source ? ` ${sep} ${t.fg("muted", terminalOutput(String(hit.source)))}` : "";
         lines.push(` ${t.fg("dim", `${i + 1}.`)} ${glyph} ${title} ${sep} ${kind}${source}`);
-        const snippet = nonblankLines(String(hit?.snippet ?? "")).join("\n");
+        const snippet = nonblankLines(terminalOutput(String(hit?.snippet ?? ""))).join("\n");
         if (snippet) lines.push(indent + t.fg("dim", expanded ? snippet : snippet.replace(/\s+/gu, " ").trim()));
       }
       return fitResultLines(lines, width, expanded, 3);
@@ -649,12 +649,12 @@ function renderSpiderResultBody(
       || "Call failed (no error message)";
     const th = adaptTheme(t);
     if (action === "message" && ["queued", "broker-accepted", "unavailable", "refused"].includes(details?.delivery)) {
-      const d = toMessageDetails(context?.args, details, message);
+      const d = toMessageDetails(context?.args, details, terminalOutput(message));
       return { render: (width: number) => renderMessageResult(d, { theme: th, width, expanded }), invalidate() {} };
     }
-    const displayMessage = action === "todo"
+    const displayMessage = terminalOutput(action === "todo"
       ? message.replace(/\bsession "[0-9a-f]{8}(?:(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})?"/giu, "the selected session")
-      : isExecAction(action) ? terminalOutput(message) : message;
+      : message);
     return { render: (width: number) => renderErrorResult(displayMessage, { theme: th, width, expanded }), invalidate() {} };
   }
 

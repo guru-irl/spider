@@ -92,7 +92,7 @@ is NOT a failure — failing silently is worse.
 
 ## Slash commands
 
-\`/todos\`, \`/agents\` and \`/decisions\` open live overlays. \`/spider\` \`/search\` \`/memory\`
+\`/todos\`, \`/agents\`, \`/decisions\`, and \`/status\` open live overlays. \`/spider\` \`/search\` \`/memory\`
 \`/insights\` \`/learn\` \`/doctor\` \`/stats\` forward to the matching spider action.
 
 ## Memory discipline

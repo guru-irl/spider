@@ -1,6 +1,8 @@
 import { stripTerminalSequences, visibleWidth, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { afterEach, expect, it } from "vitest";
-import type { DecisionId } from "./decision-screen.js";
+import { writeFileSync } from "node:fs";
+import type { ThemeAdapter } from "../agents/types.js";
+import { DecisionScreen, type DecisionId, type DecisionView } from "./decision-screen.js";
 import { StatusScreen, type StatusSeenSnapshot, type StatusView } from "./status-screen.js";
 
 const now = 72 * 60_000;
@@ -140,4 +142,51 @@ it("scrolls long reports without moving the frame, and reveals waiting items by 
   expect(focused[0]).toBe(initial[0]);
   expect(focused.at(-1)).toBe(initial.at(-1));
   expect(focused.join("\n")).toContain("▸ Release timing");
+});
+
+it("captures the staged README decisions demo", () => {
+  const [cache, release] = waiting;
+  const questions: DecisionView[] = [
+    {
+      ...cache!, why: "Stock reads are slow during inventory refresh. The cache policy determines how fresh the displayed counts stay.",
+      question: "Which cache policy should the stock API use?",
+      options: [
+        { label: "Write-through", effect: "Refresh counts on each write. Reads stay current, but writes do more work." },
+        { label: "Short TTL", effect: "Let counts expire after 30 seconds. Writes stay fast, but counts can lag." },
+      ],
+      recommended: { label: "Write-through", reason: "Stock counts need to stay current during checkout." },
+      multiSelect: false, revision: 1, seenRevision: 0,
+    },
+    {
+      ...release!, why: "The alert tests are ready, but the stock tests still need a full pass before release.",
+      question: "When should the release go out?",
+      options: [{ label: "Wait", effect: "Ship both changes after the stock tests pass." }, { label: "Split", effect: "Ship alerts first and stock changes later." }],
+      multiSelect: false, revision: 1, seenRevision: 0,
+    },
+  ];
+  const ink: Record<string, number> = { accent: 81, muted: 250, dim: 244, text: 255, success: 120, error: 203 };
+  const theme: ThemeAdapter = {
+    fg: (token, text) => `\x1b[38;5;${ink[token] ?? 255}m${text}\x1b[39m`,
+    bg: (_, text) => `\x1b[48;5;235m${text}\x1b[49m`, bold: text => `\x1b[1m${text}\x1b[22m`, glyph: "*", iconStyle: "text",
+  };
+  const frame = { theme, projectPath: "~/code/shop-api", sessionName: "spiderman" };
+  const decisions = new DecisionScreen({
+    ...frame, height: () => 28, shortcutHint: "Option+Shift+D", readOpen: () => questions, markSeen() {}, submit() {},
+    takeWithdrawal: () => undefined, drafts: new Map(), close() {}, requestRender() {}, renderMarkdown: source => [source],
+  });
+  const status = new StatusScreen({
+    ...frame, height: () => 38, shortcutHint: "Option+Shift+S", readStatus: () => [report, { ...peer, createdAt: now - 13 * 60_000 }],
+    readOpen: () => waiting, currentSessionId: "stock", openDecision() {}, close() {}, now: () => now, requestRender() {},
+  });
+  cleanups.push(() => decisions.dispose(), () => status.dispose());
+  const rows = { decisions: decisions.render(120), status: status.render(120) };
+  const plain = (lines: string[]) => lines.map(stripTerminalSequences).join("\n");
+  for (const decision of waiting) {
+    expect(plain(rows.decisions)).toContain(decision.title);
+    expect(plain(rows.status)).toContain(decision.title);
+  }
+  expect(plain(rows.status)).toContain("Status · updated 12m ago");
+  expect(plain(rows.status).match(/^\s*Risks\s*$/gm)).toHaveLength(1);
+  const path = process.env.SPIDER_DECISIONS_CAPTURE;
+  if (path) writeFileSync(path, JSON.stringify(rows));
 });

@@ -71,11 +71,11 @@ describe('README contracts', () => {
   });
 
   it('gives the banner and screenshots text alternatives', () => {
-    const images = new Map([...readme.matchAll(/!\[([^\]]*)\]\(docs\/assets\/readme\/([a-z]+\.png)\)/g)]
+    const images = new Map([...readme.matchAll(/!\[([^\]]*)\]\(docs\/assets\/readme\/([a-z-]+\.png)\)/g)]
       .map(([, alt, file]) => [file, alt.trim()]));
     expect(readme.trimStart()).toMatch(/^(?:# )?!\[[^\]]+\]\(docs\/assets\/readme\/banner\.png\)/);
     expect(images.get('banner.png')).toBe('SPIDER. Give pi a memory and a team.');
-    for (const file of ['banner.png', 'transcript.png', 'subagents.png', 'herdr.png', 'roaming.png', 'skills.png']) {
+    for (const file of ['banner.png', 'transcript.png', 'subagents.png', 'herdr.png', 'roaming.png', 'skills.png', 'decisions-status.png']) {
       expect(images.get(file), file).toBeTruthy();
     }
   });
@@ -129,6 +129,14 @@ describe('README contracts', () => {
     expect(reference).toContain('| `status` |');
     expect(reference).not.toContain('| `notify` |');
     expect(readFileSync(join(root, 'NOTICE.md'), 'utf8')).toMatch(/## rpiv-ask-user-question[\s\S]*Copyright \(c\) 2026 juicesharp/);
+  });
+
+  it('shows a staged session report and documents both screen shortcuts', () => {
+    for (const text of ['Option+Shift+D', 'Option+Shift+S', 'decisions.openKey', 'decisions.statusKey']) {
+      expect(readme).toContain(text);
+    }
+    const png = readFileSync(join(root, 'docs/assets/readme/decisions-status.png'));
+    expect(png.subarray(0, 8).toString('hex')).toBe('89504e470d0a1a0a');
   });
 
   it('renders the staged README rows as escaped terminal cells with their colors intact', () => {

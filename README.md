@@ -64,7 +64,11 @@ Search project notes, indexed files and web pages, past sessions, and todos in o
 
 In a session with a Decisions screen, the agent can post a question with the context and trade-offs you need to answer it. The agent keeps working unless the decision blocks its next step. Posting a decision or a status report sends a notice in Herdr.
 
-The agent keeps a short status report with what is done, what it is doing, and what comes next. Ketchup reads the report and open decisions before reading the chat. Spider quietly reminds the agent to refresh the report after 20 minutes of active work. Change the interval with `decisions.statusNudgeMinutes`.
+The agent keeps a short status report with what is done, what it is doing, and what comes next. Status shows the latest report for each session in the project, newest first. **Waiting on you** lists decisions for the current session only. Ketchup reads the report and open decisions before reading the chat. Spider quietly reminds the agent to refresh the report after 20 minutes of active work. Change the interval with `decisions.statusNudgeMinutes`.
+
+Open Decisions or Status from the dock, with `/decisions` or `/status`, or with Option+Shift+D or Option+Shift+S on macOS. Use Alt instead of Option on other systems. To remap or turn off either shortcut, set `decisions.openKey` or `decisions.statusKey` and reload.
+
+![Decisions shows two questions about stock changes. Status shows both questions under Waiting on you and the latest progress for two sessions.](docs/assets/readme/decisions-status.png)
 
 ## Skills included with spider
 

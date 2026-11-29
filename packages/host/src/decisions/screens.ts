@@ -110,7 +110,7 @@ export function registerDecisionScreens(
   };
 
   // Access via the slash command even when Pi rejects the configured shortcut.
-  if (typeof pi.registerCommand === "function") {
+  if (process.env.PI_SUBAGENT_CHILD !== "1" && typeof pi.registerCommand === "function") {
     pi.registerCommand("decisions", { description: "Open the session's Decisions screen", handler: async () => openDecision() });
     installed = true;
   }

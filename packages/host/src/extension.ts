@@ -17,7 +17,6 @@ import { mountHerdr, effectiveHerdrConfigPath, standardHerdrConfigPath, type Her
 import { routeKillAction } from "./herdr/kill-job.js";
 import { notifyHandler, parseNotificationInput } from "./notifications/action.js";
 import { checkDecisionScope, DECISION_DB_UNAVAILABLE, DECISION_NO_UI, executeDecisionAction, isDecisionDatabaseError, presentDecisionArgs } from "./decisions/actions";
-import { DECISIONS_OPEN_KEY } from "./decisions/config";
 import { registerDecisionScreens } from "./decisions/screens";
 import { hasDecisionUi, nativeDecisionCwd, registerDecisionSessions, type DecisionSessionPorts } from "./decisions/session";
 import { DecisionDatabaseError, openDecisionStore } from "./decisions/store";
@@ -1233,7 +1232,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     canPost: () => ports.decisions?.canPost?.() ?? (decisionScreens.ready() && disposeAgentsUI !== undefined),
   }, () => decisionDelivery.wake());
   let decisionKey: unknown;
-  try { decisionKey = controlConfig("get", process.cwd(), DECISIONS_OPEN_KEY); }
+  try { decisionKey = controlConfig("get", process.cwd(), "decisions.openKey"); }
   catch { /* The slash command and default shortcut remain available. */ }
   const decisionScreens = registerDecisionScreens(decisionApi, decisions.active, { shortcut: decisionKey, iconStyle });
   const decisionDelivery = installDecisionDelivery(decisionApi, decisions.active);

@@ -70,7 +70,7 @@ export default class SpiderPanel extends View {
         const command = await herdr.nextCommand(); if (this.closed) return;
         if (command === 'refresh') {
           await this.reload(current);
-          try { await this.refreshIdentity(current, null); } catch (error) { this.unavailable('Notification action', error.message, current); }
+          try { await this.refreshIdentity(current, null); } catch { /* Actions verify identity before dispatch. */ }
         }
       } } catch { /* Closing the panel ends its command stream. */ }
     });
@@ -216,13 +216,10 @@ export default class SpiderPanel extends View {
     if (!this.closed) cx.notify();
     return success;
   }
-  /**
-   * Runtime problems outlive a reload for a minute. A broken watch stays
-   * visible while it is broken.
-   */
+  /** Keep recent runtime errors when a feed reload replaces the snapshot. */
   runtimeErrors() {
     const now = Date.now();
-    return this.errors.filter(error => !error.scope && (now - error.updatedAt < 60000 || (error.source === 'Feed watch' && this.watchFailed)));
+    return this.errors.filter(error => !error.scope && now - error.updatedAt < 60000);
   }
   async ipc(feed, request) {
     if (!feed.ipc || panelSessionState(feed, Date.now()) !== 'live') throw new Error('Owner endpoint unavailable');
@@ -234,12 +231,6 @@ export default class SpiderPanel extends View {
     if (result.code !== 0) throw new Error('IPC action failed');
     if (reply.op !== request.op) throw new Error('Unexpected IPC acknowledgement');
     return reply;
-  }
-  async doctor(cx) {
-    try {
-      const reply = await exec(this.config.nodePath, [this.config.cliPath, 'doctor', '--config', this.config.configPath]);
-      if (!this.closed) { this.diagnostic = (reply.code === 0 ? reply.stdout : reply.stderr || reply.stdout).slice(0,10000); cx.notify(); }
-    } catch (error) { this.unavailable('Doctor', error.message, cx, doctorCommand(this.config)); }
   }
   /** Open a run's output in a Herdr viewer pane, or focus the one already shown. */
   async openRun(feed, row, cx) {
@@ -498,7 +489,9 @@ export default class SpiderPanel extends View {
   }
   /** The Sessions list, or why it is empty; never "No live sessions" when the feeds could not be read. */
   sessionsBody(model, problems, cx) {
-    const t = theme(), doctor = () => h_flex().child(this.button('spider-doctor', 'Run doctor', true, cx => cx.spawn(cx => this.doctor(cx)), 'Check the installation and the session feeds'));
+    const t = theme(), doctor = () => v_flex().gap(4)
+      .child(div().text_size(11.5).text_color(t.dim).child('Check the installation in a shell:'))
+      .child(this.pill({ type: 'command', text: doctorCommand(this.config) }, 'spider-doctor-command'));
     const rows = model.sessions.length
       ? v_flex().w_full().children(model.sessions.map((row, index) => { const item = this.sessionRow(row, cx); return index ? item.border_t(1).border_color(FAINT) : item; }))
       : null;
@@ -609,7 +602,6 @@ export default class SpiderPanel extends View {
         .child(close))
       .child(v_flex().id('spider-scroll').flex_1().min_h(0).overflow_y_scrollbar().px(16).pb(12)
         .when(problems.all.length > 0, e => e.child(this.problemsGroup(problems)))
-        .when(Boolean(this.diagnostic), e => e.child(div().pb(6).font_family(mono).text_size(11).tooltip(this.diagnostic).child(this.diagnostic)))
         .when(this.view.kind === 'memories', e => e.child(this.memoriesView(cx)))
         .when(this.view.kind === 'session', e => e.child(this.sessionView(cx)))
         // Cards with space between them, flush with the session column.

@@ -14,14 +14,44 @@ function setTheme(ui: ExtensionUIContext, theme: Theme): boolean {
   return result.success;
 }
 
+const RESTORE_WIDGET = "spider.accent.restore";
+
+function applyAccent(ui: ExtensionUIContext, accent: Accent): void {
+  if (!accentThemeMatches(ui.theme, accent)) setTheme(ui, copyAccentTheme(ui.theme, accent));
+}
+
 export function registerAccentPicker(pi: Pick<ExtensionAPI, "on" | "registerCommand">): void {
-  pi.on("session_start", (_event, ctx) => {
+  let cancelRestore: (() => void) | undefined;
+  pi.on("session_start", (event, ctx) => {
     if (ctx.mode !== "tui" || !ctx.hasUI) return;
     const { config } = readLayer(join(paths.globalRoot, "config.json"));
     const accent = storedAccent(config[ACCENT_KEY]);
-    if (accent && !accentThemeMatches(ctx.ui.theme, accent)) {
-      setTheme(ctx.ui, copyAccentTheme(ctx.ui.theme, accent));
-    }
+    if (!accent) return;
+    const { ui } = ctx;
+    applyAccent(ui, accent);
+    if (event.reason === "startup") return;
+
+    // Pi restores its configured theme after the replacement runtime's hooks.
+    // Observe the resulting UI invalidation, not a timer that can race the hooks.
+    const cancel = () => ui.setWidget(RESTORE_WIDGET, undefined);
+    ui.setWidget(RESTORE_WIDGET, () => {
+      let pending = false;
+      return {
+        render: () => [],
+        invalidate() {
+          if (cancelRestore !== cancel || pending || accentThemeMatches(ui.theme, accent)) return;
+          pending = true;
+          // Updating the theme invalidates the UI again. Defer until this pass ends.
+          queueMicrotask(() => {
+            if (cancelRestore !== cancel) return;
+            cancel();
+            applyAccent(ui, accent);
+          });
+        },
+        dispose() { if (cancelRestore === cancel) cancelRestore = undefined; },
+      };
+    }, { placement: "belowEditor" });
+    cancelRestore = cancel;
   });
 
   pi.registerCommand("color", {
@@ -44,6 +74,7 @@ export function registerAccentPicker(pi: Pick<ExtensionAPI, "on" | "registerComm
         return;
       }
 
+      cancelRestore?.();
       // ui.theme is a live proxy. Capture a separate instance before switching it.
       const before = copyAccentTheme(ui.theme);
       const initial = ACCENTS.find(accent => accent.hex === colorToHex(before.colors.accent)) ?? SPIDER_BLUE;

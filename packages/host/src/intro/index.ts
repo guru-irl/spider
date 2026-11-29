@@ -3,8 +3,9 @@ import { homedir } from "node:os";
 import { sep } from "node:path";
 import { VERSION, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
-import { FULLSCREEN_READER_OVERLAY, renderDocked, StartupHeader, TabbedReader,
+import { FULLSCREEN_READER_OVERLAY, isIntroStyle, renderDocked, StartupHeader, TabbedReader,
   type DockedUsage, type IconStyle, type IntroTheme, type StartupFacts } from "@spider/ui";
+import { controlConfig } from "../control.js";
 import { modelName } from "../model-name.js";
 import { openSessionHistoryDb } from "../session-run-db.js";
 import { beginChange, finishChange, newVisitChanges, summarizeChanges } from "./changes.js";
@@ -139,8 +140,10 @@ export function registerIntro(pi: ExtensionAPI, options: IntroOptions): void {
       current.theme = theme;
       const reducedMotion = process.env.PI_REDUCED_MOTION === "1" || process.env.NO_ANIMATION === "1"
         || ("reducedMotion" in tui.terminal && tui.terminal.reducedMotion === true);
+      const intro = controlConfig("get", ctx.cwd, "ui.intro");
       return current.header = new StartupHeader(theme, current.facts, {
-        requestRender: () => tui.requestRender(), openResources: () => { void openResources(current.context); }, reducedMotion, readResources,
+        requestRender: () => tui.requestRender(), openResources: () => { void openResources(current.context); },
+        intro: isIntroStyle(intro) ? intro : undefined, reducedMotion, readResources,
       });
     });
     readDbLater(current);

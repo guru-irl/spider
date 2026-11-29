@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { activePlacementRepairs, placementRepairPath, readPlacementRepairs, type PlacementRepairInspection } from '../jobs/placement-repairs.js';
-import { HERDR_LABELS, HERDR_KINDS, type HcRunRequest, type MachineName } from '../contracts.js';
+import { HERDR_LABELS, HERDR_KINDS, type HcRunRequest, type MachineName, type TerminalAddress, type TerminalSummary } from '../contracts.js';
 import { isHerdrConnectivityFailure } from '../client/availability.js';
 import { readAppPaneCapabilities } from '../panes/capabilities.js';
 import { paneAddress, paneId, paneText } from '../panes/codec.js';
@@ -110,6 +110,10 @@ export interface RuntimeInventory {
   unreachable: readonly MachineName[];
   missing: readonly MachineName[];
 }
+export interface LaunchObservation extends Pick<TerminalSummary, 'address' | 'state' | 'parent' | 'notify'> {
+  machineOrCore: string;
+  provenance: 'managed-kind' | 'managed-remote-pane' | 'legacy-cutover';
+}
 export interface DoctorParts {
   globalRoot?: string;
   placementRepairInspection?(): Promise<PlacementRepairInspection>;
@@ -120,9 +124,8 @@ export interface DoctorParts {
     warnings?: readonly DoctorFailure[];
     information?: readonly DoctorInformation[];
   }>;
-  launchHistory(request: DoctorRequest): Promise<readonly {
-    argv: readonly string[];
-  }[] | null>;
+  /** Read the core's terminal event snapshot. Null means there are no launches to verify. */
+  launchHistory(request: DoctorRequest, legacyCutover: readonly TerminalAddress[]): Promise<readonly LaunchObservation[] | null>;
   probeMachineNode(target: ProbeTarget, launch: HcRunRequest): Promise<string>;
   /** Production runs this even when the Node version observation is cached. */
   probeRuntimeRoot?(target: ProbeTarget, launch: HcRunRequest): Promise<string>;
@@ -152,11 +155,10 @@ function shellWords(line: string): string[] {
   if (started) words.push(word);
   return words;
 }
-async function pinnedNodePaths(request: DoctorRequest): Promise<Map<string, string[]>> {
+async function pinnedNodePaths(request: DoctorRequest, launcherNodePath: string | undefined): Promise<Map<string, string[]>> {
   const paths = new Map<string, string[]>();
   const add = (path: string, source: string) => paths.set(path, [...paths.get(path) ?? [], source]);
-  const journal = await readJournal(request.journalRoot);
-  if (journal.launcherNodePath) add(journal.launcherNodePath, 'cutover launcher');
+  if (launcherNodePath) add(launcherNodePath, 'cutover launcher');
   const rc = managedProjection((await snapshot(request.config.shellRc)).bytes, { kind: 'resume' });
   const source = /^\s*\.\s+(.+)$/m.exec(rc);
   if (source) { const args = shellWords(source[1]); if (args[1]) add(args[1], 'shell resume block'); }
@@ -241,8 +243,11 @@ export async function doctorHerdr(request: DoctorRequest, parts: DoctorParts, se
     if ((await readLayoutSelection(shared)).layout === LEGACY_SPIDER_LAYOUT)
       fail('layout-theme', 'legacy-layout-selected', `Herdr still has ${LEGACY_SPIDER_LAYOUT} selected in ${shared}`, `Run setup to migrate the layout, or select ${SPIDER_LAYOUT} in Herdr if it is already installed.`);
   } catch (error) { fail('layout-theme', 'layout-selection-inspection-failed', String(error), `Inspect ${shared}.`); }
+  let legacyCutover: readonly TerminalAddress[] = [];
   try {
-    for (const [path, sources] of await pinnedNodePaths(request)) {
+    const journal = await readJournal(request.journalRoot);
+    legacyCutover = journal.cutover?.terminals ?? [];
+    for (const [path, sources] of await pinnedNodePaths(request, journal.launcherNodePath)) {
       try {
         if (!isAbsolute(path)) throw new Error('Node pin is not absolute');
         await access(path, constants.X_OK);
@@ -256,9 +261,11 @@ export async function doctorHerdr(request: DoctorRequest, parts: DoctorParts, se
   } catch (error) {
     fail('local-node', 'pinned-node-inspection-failed', error instanceof Error ? error.message : String(error), 'Repair the installed Node pins and rerun doctor.');
   }
+  let nativeNotesDisabled = false;
   try {
     const bytes = (await snapshot(request.config.core.config)).bytes;
-    if (rootNotesValue(bytes) !== false)
+    nativeNotesDisabled = rootNotesValue(bytes) === false;
+    if (!nativeNotesDisabled)
       fail('notes', 'native-notes-enabled', 'The root notes key must be unambiguously false; existing pending tasks require fresh terminal IDs', 'Repair the root notes key, then run setup from a plain shell');
     else passed++;
   }
@@ -266,12 +273,20 @@ export async function doctorHerdr(request: DoctorRequest, parts: DoctorParts, se
     fail('notes', 'native-notes-enabled', e instanceof Error ? e.message : String(e), 'Repair the selected core config without restarting the core');
   }
   try {
-    const launches = await parts.launchHistory(request);
-    if (launches === null) warnings.push({ item: 'launches', code: 'inspection-unavailable', message: 'Doctor could not inspect the native notification policy for all spider launches', repair: 'Run setup, start a spider pane or remote command, then rerun doctor.' });
-    for (const launch of launches ?? [])
-      if (launch.argv[0] === 'run' && !launch.argv.includes('--no-notify'))
-        fail('launches', 'launch-notify-enabled', 'A spider launch permits native notifications', 'Update spider, then rerun setup and doctor.');
-    if (launches !== null && !launches.some(launch => launch.argv[0] === 'run' && !launch.argv.includes('--no-notify'))) passed++;
+    const launches = await parts.launchHistory(request, legacyCutover);
+    if (launches === null) warnings.push({ item: 'launches', code: 'inspection-unavailable', message: 'The core snapshot contains no managed launches to verify.', repair: 'Start a spider viewer or remote command. Use the Herdr setup CLI to rerun doctor.' });
+    for (const launch of launches ?? []) {
+      const location = `${launch.address} on ${launch.machineOrCore}`;
+      const legacy = launch.provenance === 'legacy-cutover';
+      if (launch.notify === undefined) {
+        warnings.push({ item: 'launches', code: 'inspection-unavailable', message: `The notification policy for ${location} is missing from the core snapshot.`, repair: 'Check whether Herdr reports the policy for this terminal. Use the Herdr setup CLI to rerun doctor.' });
+      } else if (launch.notify && legacy && launch.parent === null && nativeNotesDisabled) {
+        warnings.push({ item: 'launches', code: 'legacy-cutover-notify-enabled', message: `Legacy cutover terminal ${location} has notifications enabled but has no parent and root notes are disabled.`, repair: 'Leave the existing terminal in place. No repair is needed for this legacy flag.' });
+      } else if (launch.notify) {
+        fail('launches', 'launch-notify-enabled', `${legacy ? 'Legacy cutover terminal' : 'Managed launch'} ${location} (${launch.state}) permits native notifications.`, 'Update spider, then rerun setup and doctor.');
+      }
+    }
+    if (launches !== null && launches.every(launch => launch.notify === false)) passed++;
   }
   catch (e) {
     fail('launches', 'launch-history-unavailable', e instanceof Error ? e.message : String(e), 'Check that Herdr is running, then rerun doctor.');

@@ -178,9 +178,11 @@ test('standalone doctor repeats visible probes and detects independent native no
   const f = await processFixture();
   await setupHerdr(f.request, f.parts);
   const before = f.launches.length;
-  await f.h.cli(['run', '--bg', '--no-parent', '--', f.h.nodeBinary, '-e', '']);
   await writeFile(f.notes, 'notes = true\n');
-  const report = await doctorHerdr(f.request, f.doctorParts);
+  const report = await doctorHerdr(f.request, {
+    ...f.doctorParts,
+    launchHistory: async () => [{ address: f.h.owner!.terminal.address, machineOrCore: f.h.localCoreId!, state: 'live', parent: null, notify: true, provenance: 'managed-kind' }],
+  });
   expect(report.failures.map(e => e.code)).toContain('launch-notify-enabled');
   expect(report.failures.map(e => e.code)).toContain('native-notes-enabled');
   expect(report.probes).toEqual([{ machine: 'remote.invalid', nodePath: '/usr/bin/node', coreStartedAt: 'core-start-1', version: 'v22.19.0' }]);

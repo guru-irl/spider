@@ -75,30 +75,22 @@ describe('runtime problems', () => {
     // Feeds that were read still list their sessions.
     expect(output.all.text).toContain('planner'); expect(output.all.text).not.toContain('No live sessions');
   });
-  test('a doctor timeout gives the command to run as inline code, not a disabled button', async () => {
-    const output = await scene(`files.splice(0);api.exec=async(_c,args)=>{if(args[1]==='doctor')throw new Error('Timed out');return {code:0,stdout:JSON.stringify({feeds:files,errors:[]}),stderr:''};};
-      initView(panel,cx);await tasks[0];byId(panel.render(cx),'spider-doctor').events.on_click({},cx);await drain();console.log(JSON.stringify(seen(byId(panel.render(cx),'spider-problems'))));`);
-    expect(output.text.join(' ')).toContain("Doctor didn't finish within 30 seconds. Run it in a shell for the full report.");
-    expect(output.code).toEqual(['/fixture/node /fixture/cli.mjs doctor --config /fixture/config.json']);
-    expect(output.disabled).toEqual([]); expect(output.text.join(' ')).not.toContain('Timed out');
-  });
-  test('notification failures and watch failures read as sentences', async () => {
-    const output = await scene(`initView(panel,cx);await tasks[0];panel.unavailable('Feed watch','EMFILE',cx);panel.unavailable('Notification action','Owner unavailable',cx);
-      panel.unavailable('Run view','Owner endpoint unavailable',cx);console.log(JSON.stringify(seen(byId(panel.render(cx),'spider-problems'))));`);
+  test('shows action failures but leaves background service warnings out', async () => {
+    const output = await scene(`initView(panel,cx);await tasks[0];
+      for(const source of ['Feed watch','Notifications','Notification setup','Notification commands','Notification sound'])panel.unavailable(source,'offline',cx);
+      panel.unavailable('Notification action','Owner unavailable',cx);panel.unavailable('Run view','Owner endpoint unavailable',cx);
+      console.log(JSON.stringify(seen(byId(panel.render(cx),'spider-problems'))));`);
     expect(output.text).toEqual([
-      "Spider can't watch for session changes. It rereads the feeds every 8 seconds instead.",
       "The notice's action didn't run. Its pi session isn't reachable.",
       "The run's output didn't open. Its pi session isn't reachable.",
     ]);
   });
-  test('problems survive a feed reload for a minute; a broken watch stays until the watch works', async () => {
+  test('action feedback survives a feed reload and expires after a minute', async () => {
     const output = await scene(`let now=Date.now();Date.now=()=>now;initView(panel,cx);await tasks[0];
-      panel.unavailable('Run view','Owner endpoint unavailable',cx);panel.watchFailed=true;panel.unavailable('Feed watch','EMFILE',cx);
+      panel.unavailable('Run view','Owner endpoint unavailable',cx);
       await panel.reload(cx);const kept=texts(byId(panel.render(cx),'spider-problems'));
-      now+=61000;await panel.reload(cx);const later=texts(byId(panel.render(cx),'spider-problems'));
-      panel.watchFailed=false;await panel.reload(cx);console.log(JSON.stringify({kept,later,gone:byId(panel.render(cx),'spider-problems')===undefined}));`) as unknown as { kept: string[]; later: string[]; gone: boolean };
-    expect(output.kept).toEqual(["The run's output didn't open. Its pi session isn't reachable.", "Spider can't watch for session changes. It rereads the feeds every 8 seconds instead."]);
-    expect(output.later).toEqual(["Spider can't watch for session changes. It rereads the feeds every 8 seconds instead."]);
+      now+=61000;await panel.reload(cx);console.log(JSON.stringify({kept,gone:byId(panel.render(cx),'spider-problems')===undefined}));`) as unknown as { kept: string[]; gone: boolean };
+    expect(output.kept).toEqual(["The run's output didn't open. Its pi session isn't reachable."]);
     expect(output.gone).toBe(true);
   });
   test('a session feed\'s own errors read as sentences inside its row', async () => {
@@ -115,13 +107,13 @@ describe('the Sessions list', () => {
   test.each([
     ['the reader fails', `api.exec=async(cmd,args)=>{if(args[1]==='doctor'){calls.push('doctor');return {code:0,stdout:'Doctor report',stderr:''};}return {code:1,stdout:'',stderr:'boom'};};`],
     ['the sessions folder cannot be listed', snapshot('[]', `[{source:'sessions',message:'EACCES'}]`).replace('calls.push(args[1]??args[0]);', "if(args[1]==='doctor'){calls.push('doctor');return {code:0,stdout:'Doctor report',stderr:''};}")],
-  ])('says the feeds could not be read when %s, never "No live sessions", and doctor works', async (_name, setup) => {
-    const output = await scene(`${setup}initView(panel,cx);await tasks[0];const tree=panel.render(cx);const before=seen(byId(tree,'spider-sessions'));
-      byId(tree,'spider-doctor').events.on_click({},cx);await drain();console.log(JSON.stringify({...before,calls,after:texts(panel.render(cx))}));`) as Seen & { after: string[] };
+  ])('says the feeds could not be read when %s and points to shell doctor', async (_name, setup) => {
+    const output = await scene(`${setup}initView(panel,cx);await tasks[0];const tree=panel.render(cx);
+      console.log(JSON.stringify({...seen(byId(tree,'spider-sessions')),calls}));`);
     expect(output.text).toContain("Spider couldn't read the session feeds, so sessions may be missing here.");
     expect(output.text.join(' ')).not.toMatch(/No live sessions|No sessions in this space/);
-    expect(output.disabled).toEqual([]); expect(output.calls).toEqual(['doctor']);
-    expect(output.after.join(' ')).toContain('Doctor report');
+    expect(output.code).toEqual(['/fixture/node /fixture/cli.mjs doctor --config /fixture/config.json']);
+    expect(output.calls).not.toContain('doctor');
   });
   test('says no feed could be read when every feed was skipped', async () => {
     const output = await scene(`files.splice(0,1,'{broken');initView(panel,cx);await tasks[0];console.log(JSON.stringify(seen(panel.render(cx))));`);
@@ -129,16 +121,15 @@ describe('the Sessions list', () => {
     expect(output.text).toContain("Spider skipped a session feed it couldn't parse.");
     expect(output.text).not.toContain('No live sessions');
   });
-  test('says "No live sessions" only after a clean read with no feeds, with an enabled doctor action', async () => {
+  test('says "No live sessions" only after a clean read with no feeds', async () => {
     const output = await scene(`files.splice(0);initView(panel,cx);await tasks[0];console.log(JSON.stringify(seen(panel.render(cx))));`);
-    expect(output.text).toContain('No live sessions'); expect(output.ids).toContain('spider-doctor');
-    expect(output.ids).not.toContain('spider-problems'); expect(output.disabled).toEqual([]);
+    expect(output.text).toContain('No live sessions'); expect(output.ids).not.toContain('spider-problems');
   });
 });
 
 describe('problem projections', () => {
   test('cap the visible rows and count the rest', () => {
-    const errors = ['Run view', 'Job output', 'View action', 'Notifications', 'Feed watch'].map(source => ({ source, message: 'x' }));
+    const errors = ['Run view', 'Job output', 'View action', 'Notification action', 'Session focus'].map(source => ({ source, message: 'x' }));
     const problems = describePanelProblems(errors, { limit: 3 });
     expect(problems.rows).toHaveLength(3); expect(problems.more).toBe(2);
     expect(describePanelProblems(errors, { limit: 10 }).more).toBe(0);

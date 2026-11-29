@@ -105,7 +105,7 @@ export async function fixture(mode: 'fake' | 'hc' = 'fake', makeHarness: typeof 
       failures: DoctorFailure[];
       warnings?: DoctorFailure[];
     },
-    launchHistory: async () => h.calls(),
+    launchHistory: async () => [],
     probeMachineNode: async (_t, launch) => {
       launches.push(launch);
       if (mode === 'fake') {

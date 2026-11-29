@@ -2,15 +2,22 @@
 // Copyright (c) 2026 Gurupungav Narayanan
 import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync } from 'node:fs';
-import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect } from 'vitest';
 import { migrate, openDb } from '@spider/db-core';
+import { createExportPolicy } from '@spider/db-core/roam/event-policy';
+import { exportBatch } from '@spider/db-core/roam/export';
 import { writeLocal } from '@spider/db-core/roam/local-state';
+import { mapWorkspace } from '@spider/db-core/roam/repo-map';
+import { seedSession } from '@spider/db-core/roam/seed';
 import { requestV0Broker } from '@spider/intercom/broker/roam-v0-client';
+import { DEFAULT_LIMITS } from '@spider/roam/contracts';
 import { createHomeStore } from '@spider/roam/relocate/home';
 import type { RelocateId, RunningHome, SessionId, SessionPlacement } from '@spider/roam/relocate/types';
+import { readLocalIdentity } from '@spider/roam/runtime';
+import { createStorePort } from '@spider/roam/stores';
 import { stageRoamDestination } from './roam-destination.js';
 import { assertSocketPath, checkoutRoot, HarnessError } from '../harness/environment.js';
 import { realHcBinary, runHc, type HcResult } from '../harness/hc.js';
@@ -232,11 +239,31 @@ export async function relayFixture(suite: Suite, options: { secondRelay?: boolea
         { type: 'session', version: 3, id: ids[index], cwd, timestamp: '2026-01-01T00:00:00Z' },
         { type: 'message', id: 'seed', parentId: null, timestamp: '2026-01-01T00:00:00Z', message: { role: 'user', content: 'fixture history', timestamp: 1 } },
       ].map(row => JSON.stringify(row)).join('\n') + '\n', { mode: 0o600 });
+      const repoKey = randomUUID(), workspaceId = randomUUID();
+      const worktree = `worktree:${repoKey}:${workspaceId}` as const;
       const placement: SessionPlacement = { sessionId: ids[index], machineId: machine.machineId, historyMachine: RELAY_ID,
-        repoKey: randomUUID(), workspaceId: randomUUID(), repository: cwd, cwd, file, stores: ['global'] };
+        repoKey, workspaceId, repository: cwd, cwd, file, stores: ['global', worktree] };
       const db = openDb(join(machine.root, 'spider.db'));
-      try { writeLocal(db, 'relocate-managed', ids[index], placement); }
-      finally { db.close(); }
+      try {
+        // R19 starts after relocation. Import the history machine's row and
+        // attach it to the destination checkout before Pi can claim the home.
+        const source = openDb(suite.ownPath(join(suite.root, `r19-source-${index}.db`)));
+        try {
+          migrate(source, 'worktree', { machineId: RELAY_ID, globalRoot: relayMachine.root });
+          // Stand in for the source Pi's startup row (packages/host/src/hooks.ts:155).
+          source.prepare('INSERT INTO sessions(id,started_at) VALUES (?,1)').run(ids[index]);
+          seedSession(source, ids[index], 1, worktree, DEFAULT_LIMITS.hardBatchBytes);
+          const batch = await exportBatch(source, { after: 0, targetBytes: DEFAULT_LIMITS.targetBatchBytes, batchId: randomUUID() },
+            createExportPolicy((_file, machineId) => ({ machineId, reference: 'unavailable' })));
+          try {
+            const incoming = createStorePort(readLocalIdentity(machine.root), db, { unmappedWorktree: worktree });
+            try { await incoming.accept(worktree, batch); }
+            finally { incoming.close(); }
+          } finally { await unlink(batch.file); }
+        } finally { source.close(); }
+        await mapWorkspace(db, { repoKey, workspaceId, path: cwd });
+        writeLocal(db, 'relocate-managed', ids[index], placement);
+      } finally { db.close(); }
       files.push(file); cwds.push(cwd); placements.push(placement);
     }
     await suite.evidence('R19-homes.json', { homes, placements });

@@ -32,7 +32,19 @@ export function buildGlassLayout(currentMain: unknown, names: CloneNames, instal
     if (found.length !== 1) throw new HerdrError('layout-anchor-mismatch', `Expected one layout node: ${id}`);
     return found[0];
   };
-  const panel = one('panel'), body = one('panel-body'), sidebar = one('sidebar'), work = one('work-body');
+  const panel = one('panel'), body = one('panel-body'), sidebar = one('sidebar'), work = one('work-body'), column = one('work');
+  if (!Array.isArray(column.children) || !column.children.includes(work) || nodes.some(node => node.id === 'work-foot')) throw new HerdrError('layout-anchor-mismatch', 'Expected the work column without a bottom spacer');
+  const installedNode = (id: unknown): Record<string, unknown> | undefined => {
+    const find = (value: unknown): Record<string, unknown> | undefined => {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+      const node = value as Record<string, unknown>;
+      if (node.id === id) return node;
+      return Array.isArray(node.children) ? node.children.map(find).find(Boolean) : undefined;
+    };
+    return typeof id === 'string' ? find(installed) : undefined;
+  };
+  const retained = (node: Record<string, unknown> | undefined, key: string, previous: unknown, fallback: unknown): unknown =>
+    node && Object.hasOwn(node, key) && JSON.stringify(node[key]) !== JSON.stringify(previous) ? structuredClone(node[key]) : fallback;
   if (body.type !== 'stack' || !Array.isArray(body.children) || !(panel.children as unknown[]).includes(body)) throw new HerdrError('layout-anchor-mismatch', 'panel-body must be the panel stack');
   for (const id of ['files', 'changes']) if (!(body.children as unknown[]).includes(one(id))) throw new HerdrError('layout-anchor-mismatch', `${id} must remain in panel-body`);
   if (nodes.some(n => n.id === 'spider')) throw new HerdrError('layout-anchor-mismatch', 'New dock IDs already exist; stage from current main');
@@ -65,7 +77,7 @@ export function buildGlassLayout(currentMain: unknown, names: CloneNames, instal
     root.terminal_padding = structuredClone(installed.terminal_padding);
   }
   if (Array.isArray(root.terminal_padding) && root.terminal_padding.length === 2 && root.terminal_padding[0] === 14 && root.terminal_padding[1] === 12) {
-    root.terminal_padding = [14, 6];
+    root.terminal_padding = [6, 6];
   }
   delete root.window_blur;
   const release = isSpacesALookVersion(names.release) ? edits.spacesA[names.release] : undefined;
@@ -77,10 +89,20 @@ export function buildGlassLayout(currentMain: unknown, names: CloneNames, instal
   if (names.menu) root.terminal_menu = names.menu;
   if (names.toast) root.toast = names.toast;
   if (names.bodyFont) root.ui_font = names.bodyFont;
-  sidebar.background = '#00000000'; work.padding = 8; work.gap = 8;
+  const oldWork = installedNode('work-body'), oldPanel = installedNode('panel');
+  const oldActive = installedNode(active[0].id);
+  const oldContent = oldActive?.content as Record<string, unknown> | undefined;
+  const oldPane = oldContent?.pane as Record<string, unknown> | undefined;
+  sidebar.background = '#00000000';
+  work.padding = retained(oldWork, 'padding', 8, [0, 6]);
+  work.gap = retained(oldWork, 'gap', 8, 6);
+  column.children.push({ id: 'work-foot', type: 'row', size: { px: 6 }, children: [] });
   Object.assign(pane, structuredClone(edits.pane)); delete pane.shadow;
+  pane.gap = retained(oldPane, 'gap', 8, edits.pane.gap);
+  pane.radius = retained(oldPane, 'radius', 12, edits.pane.radius);
   headerContent.mod = names.pane; headerContent.props = { ...object(headerContent.props ?? {}), ...names.props?.pane };
   Object.assign(panel, structuredClone(edits.dock));
+  panel.radius = retained(oldPanel, 'radius', 12, edits.dock.radius);
   if (hasNativeLookFeatures(names.release) && names.windowBlur !== false) root.window_blur = true;
   if (names.release === '0.1.16') {
     root.background = edits.blur.background;

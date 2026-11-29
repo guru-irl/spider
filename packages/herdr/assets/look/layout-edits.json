@@ -36,9 +36,9 @@
   },
   "footer": { "size": { "px": 41 } },
   "pane": {
-    "gap": 8, "radius": 12, "background": "#161618f0",
+    "gap": 0, "radius": 0, "background": "#161618f0",
     "border": { "width": 1, "color": "#38383a" },
     "focus": { "width": 1, "color": "accent" }
   },
-  "dock": { "hidden": true, "size": { "px": 368 }, "min": 280, "max": 900, "radius": 12, "border": { "width": 1, "color": "#38383a" }, "padding": 5, "background": "#161618f0" }
+  "dock": { "hidden": true, "size": { "px": 368 }, "min": 280, "max": 900, "radius": 0, "border": { "width": 1, "color": "#38383a" }, "padding": 5, "background": "#161618f0" }
 }

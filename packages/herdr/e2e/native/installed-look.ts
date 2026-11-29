@@ -35,13 +35,15 @@ export function validateInstalledLook(raw: unknown): InstalledLookReport {
   equal(layout.theme, 'spider-glass', 'layout theme');
   equal(layout.ui_font, 'Google Sans Flex', 'body font');
   equal(layout.terminal_opacity, 0, 'terminal opacity');
+  equal(layout.terminal_padding, [6, 6], 'terminal padding');
   const colors = object(layout.colors);
   for (const [key, expected] of Object.entries({ chrome: '#00000000', canvas: '#00000000', hover: '#ffffff12', selected: '#ffffff14', raised: '#ffffff1c', border: '#00000000', popover: '#161618f0', surface: '#161618f0' })) equal(colors[key], expected, `layout ${key}`);
-  const panes: Record<string, unknown>[] = [], work: Record<string, unknown>[] = [], panels: Record<string, unknown>[] = [];
+  const panes: Record<string, unknown>[] = [], work: Record<string, unknown>[] = [], panels: Record<string, unknown>[] = [], feet: Record<string, unknown>[] = [];
   const walk = (node: Record<string, unknown>): void => {
     if (node.id === 'status') throw new Error('installed-look: status bar must be absent');
     if (node.id === 'work-body') work.push(node);
     if (node.id === 'panel') panels.push(node);
+    if (node.id === 'work-foot') feet.push(node);
     if (node.content && typeof node.content === 'object') {
       const content = object(node.content);
       if (content.mod === 'workspace-status') throw new Error('installed-look: status bar must be absent');
@@ -53,12 +55,13 @@ export function validateInstalledLook(raw: unknown): InstalledLookReport {
     }
   };
   walk(layout);
-  if (panes.length !== 1 || work.length !== 1 || panels.length !== 1) throw new Error('installed-look: expected one active pane, work-body and panel');
-  equal(work[0].gap, 8, 'work gap'); equal(work[0].padding, 8, 'work padding');
-  equal(panes[0].gap, 8, 'pane gap'); equal(panes[0].radius, 12, 'pane radius'); equal(panes[0].background, '#161618f0', 'text pane background');
+  if (panes.length !== 1 || work.length !== 1 || panels.length !== 1 || feet.length !== 1) throw new Error('installed-look: expected one active pane, work-body, panel and work-foot');
+  equal(work[0].gap, 6, 'work gap'); equal(work[0].padding, [0, 6], 'work padding');
+  equal(feet[0], { id: 'work-foot', type: 'row', size: { px: 6 }, children: [] }, 'work spacer');
+  equal(panes[0].gap, 0, 'pane gap'); equal(panes[0].radius, 0, 'pane radius'); equal(panes[0].background, '#161618f0', 'text pane background');
   equal(panes[0].border, { width: 1, color: '#38383a' }, 'pane border');
   equal(panes[0].focus, { width: 1, color: 'accent' }, 'pane focus');
-  equal(panels[0].radius, 12, 'panel radius');
+  equal(panels[0].radius, 0, 'panel radius');
   equal(panels[0].border, { width: 1, color: '#38383a' }, 'panel border');
   equal(panels[0].padding, 5, 'panel padding');
   equal(panels[0].background, '#161618f0', 'panel background');

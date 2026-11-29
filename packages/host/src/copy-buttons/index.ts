@@ -348,7 +348,12 @@ function reconcileTranscriptSeams(tui: TUI, host: CopyButtonsHost, state: State)
 // Pi consumes fullscreen mouse input before extension listeners. Observe its
 // viewport dispatch without consuming or changing the event.
 function observeViewport(tui: TUI, host: CopyButtonsHost, state: State): () => void {
-  const viewport = tui as unknown as { handleViewportInput?: (data: string) => unknown; doRender?: () => void; readonly viewportTop?: number };
+  const viewport = tui as unknown as {
+    handleViewportInput?: (data: string) => unknown;
+    doRender?: () => void;
+    requestViewRender?: () => void;
+    readonly viewportTop?: number;
+  };
   const original = viewport.handleViewportInput;
   if (typeof original !== "function") return () => {};
   let top = viewport.viewportTop;
@@ -375,16 +380,27 @@ function observeViewport(tui: TUI, host: CopyButtonsHost, state: State): () => v
   const request = tui.requestRender;
   let columns = tui.terminal.columns;
   let rows = tui.terminal.rows;
-  const resized = function (this: TUI, force?: boolean): void {
+  const clearOnViewportChange = () => {
     if (columns !== tui.terminal.columns || rows !== tui.terminal.rows || top !== viewport.viewportTop) {
       columns = tui.terminal.columns;
       rows = tui.terminal.rows;
       top = viewport.viewportTop;
       if (state.enabled) clearHover(state);
     }
+  };
+  const resized = function (this: TUI, force?: boolean): void {
+    clearOnViewportChange();
     request.call(this, force);
   };
   tui.requestRender = resized;
+  // Pi 1.6 scrolls using cached component output. Clearing hover here requests
+  // fresh content before that frame, even when two scrolls coalesce into one.
+  const viewRender = viewport.requestViewRender;
+  const viewRequested = function (this: unknown): void {
+    clearOnViewportChange();
+    viewRender?.call(this);
+  };
+  if (viewRender) viewport.requestViewRender = viewRequested;
   // Follow-end can move the viewport inside layout, after requestRender.
   const draw = viewport.doRender;
   const drawn = function (this: unknown): void {
@@ -398,6 +414,7 @@ function observeViewport(tui: TUI, host: CopyButtonsHost, state: State): () => v
   return () => {
     if (viewport.handleViewportInput === wrapped) viewport.handleViewportInput = original;
     if (tui.requestRender === resized) tui.requestRender = request;
+    if (viewport.requestViewRender === viewRequested) viewport.requestViewRender = viewRender;
     if (viewport.doRender === drawn) viewport.doRender = draw;
   };
 }

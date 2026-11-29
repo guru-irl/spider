@@ -54,7 +54,9 @@ describe("decision delivery", () => {
     cleanup.push(() => delivery.dispose());
     return () => sessions.active()!;
   }
-  async function scripted(manager: SessionManager, capture: FauxResponseFactory, beforeWiring?: (pi: ExtensionAPI) => void) {
+  async function scripted(manager: SessionManager, capture: FauxResponseFactory, hooks: {
+    beforeDelivery?(pi: ExtensionAPI): void; afterDelivery?(pi: ExtensionAPI): void;
+  } = {}) {
     const faux = fauxProvider({ models: [{ id: "decisions-test" }], tokensPerSecond: 100000 });
     faux.setResponses([capture, capture, capture]);
     const runtime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsStore: new InMemoryModelsStore(), modelsPath: null, allowModelNetwork: false, refreshOnCreate: false });
@@ -71,8 +73,9 @@ describe("decision delivery", () => {
       cwd, agentDir, settingsManager: settings, noExtensions: true, noSkills: true,
       noContextFiles: true, noThemes: true, noPromptTemplates: true, systemPromptOverride: () => "Test decision delivery.",
       extensionFactories: [pi => {
-        beforeWiring?.(pi);
+        hooks.beforeDelivery?.(pi);
         active = wire(pi);
+        hooks.afterDelivery?.(pi);
         pi.on("before_agent_start", event => {
           if (event.messageType === "custom") customStarts.push(event.message.customType);
         });
@@ -193,7 +196,7 @@ describe("decision delivery", () => {
     expect(errors).toEqual([]);
   });
 
-  it.each([false, true])("starts the answer turn after manual compaction (aborted: %s)", async aborted => {
+  it.each(["completed", "aborted", "later hook still running"])("starts the answer turn after manual compaction (%s)", async outcome => {
     const manager = persisted();
     // Leave enough history to compact with Pi's default keep-recent budget.
     for (let i = 0; i < 12; i++) {
@@ -203,12 +206,18 @@ describe("decision delivery", () => {
     const entered = deferred();
     const release = deferred();
     const requests: Parameters<FauxResponseFactory>[0][] = [];
+    const hookEntered = deferred();
+    const hookRelease = deferred();
     const { session, active, customStarts, errors } = await scripted(manager, async context => {
       requests.push(structuredClone(context));
       if (requests.length !== 1) return fauxAssistantMessage("OK");
       entered.resolve();
       await release.promise;
       return fauxAssistantMessage("Summary of the work.");
+    }, {
+      afterDelivery(pi) {
+        if (outcome === "later hook still running") pi.on("session_compact", () => { hookEntered.resolve(); return hookRelease.promise; });
+      },
     });
     active().store.post(fields);
     const compacting = session.compact();
@@ -220,11 +229,23 @@ describe("decision delivery", () => {
       active().submit(draft("D1"));
       await nextTick();
       duringCompaction = receipts(manager);
-      if (aborted) session.abortCompaction();
+      if (outcome === "aborted") session.abortCompaction();
     } finally {
       release.resolve();
-      if (aborted) await expect(compacting).rejects.toThrow();
-      else await compacting;
+      if (outcome === "aborted") await expect(compacting).rejects.toThrow();
+      else if (outcome === "later hook still running") {
+        await hookEntered.promise;
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        try {
+          await nextTick();
+          expect(session.isIdle).toBe(false);
+          expect(receipts(manager)).toEqual([]);
+        } finally {
+          hookRelease.resolve();
+          try { await compacting; vi.runOnlyPendingTimers(); }
+          finally { vi.useRealTimers(); }
+        }
+      } else await compacting;
     }
     expect(duringCompaction).toEqual([]);
     await nextTick();
@@ -240,8 +261,10 @@ describe("decision delivery", () => {
     const manager = persisted();
     const settling = deferred();
     const release = deferred();
-    const { session, active, customStarts, notices, errors } = await scripted(manager, () => fauxAssistantMessage("OK"), pi => {
-      pi.on("agent_settled", () => { settling.resolve(); return release.promise; });
+    const { session, active, customStarts, notices, errors } = await scripted(manager, () => fauxAssistantMessage("OK"), {
+      beforeDelivery(pi) {
+        pi.on("agent_settled", () => { settling.resolve(); return release.promise; });
+      },
     });
     active().store.post(fields);
     active().store.post(fields);

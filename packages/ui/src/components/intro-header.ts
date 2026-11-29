@@ -63,36 +63,37 @@ const ARTWORK: Record<IntroStyle, IntroArt> = {
 function renderBody(width: number, theme: IntroTheme, facts: StartupFacts, art: IntroArt, pose: number): string[] {
   const wide = width >= 108, beside = width >= 58;
   const rig = wide ? 40 : width >= 74 ? 30 : width >= 27 ? 25 : 0;
-  const columns = beside ? width >= 74 ? rig + 4 : rig + 3 : 1;
-  const idTop = wide ? 3 : beside ? 1 : rig ? HINGE_RIG_HEIGHT : 0;
-  const statsLeft = wide ? 80 : columns;
-  const statsTop = wide ? idTop : idTop + 4;
-  const commandsTop = wide ? 8 : statsTop + 8;
+  const textLeft = 1, gap = width >= 74 ? 3 : 2;
   const right = width - (wide ? 4 : width > 4 ? 2 : 0);
-  const height = beside ? HINGE_RIG_HEIGHT : commandsTop + 3;
+  const rigLeft = beside ? right - rig : textLeft;
+  const textEnd = beside ? rigLeft - gap : right;
+  const idTop = wide ? 3 : beside ? 1 : 0;
+  const statsLeft = wide ? textLeft + 33 + gap : textLeft;
+  const statsTop = wide ? idTop : idTop + 4;
+  const commandsTop = wide ? 8 : statsTop + 7;
+  const rigTop = beside ? 0 : commandsTop + 3;
+  const height = rigTop + (rig ? HINGE_RIG_HEIGHT : 0);
   const rows = Array<string>(height).fill("");
-  if (rig) art.draw(theme, rig, pose).forEach((line, y) => { rows[y] = " " + line; });
-  function put(y: number, x: number, text: string, end = right): void {
+  function put(y: number, x: number, text: string, end = textEnd): void {
     const row = rows[y]!;
     if (x >= end) return;
     rows[y] = row + " ".repeat(Math.max(0, x - visibleWidth(row))) + truncateToWidth(text, end - x);
   }
   const fg = theme.fg.bind(theme);
   const identity = theme.bold("spider") + fg("dim", `  pi v${facts.version}`);
-  const identityEnd = wide ? statsLeft - 3 : right;
-  put(idTop, columns, fg("toolTitle", icon(facts.iconStyle, "spider")) + " " + identity, identityEnd);
-  put(idTop + 1, columns, fg("muted", [facts.cwd, facts.branch].filter(Boolean).join(" · ")), identityEnd);
-  put(idTop + 2, columns, fg("dim", [facts.model, facts.thinking].filter(Boolean).join(" · ")), identityEnd);
+  const identityEnd = wide ? statsLeft - gap : textEnd;
+  put(idTop, textLeft, fg("toolTitle", icon(facts.iconStyle, "spider")) + " " + identity, identityEnd);
+  put(idTop + 1, textLeft, fg("muted", [facts.cwd, facts.branch].filter(Boolean).join(" · ")), identityEnd);
+  put(idTop + 2, textLeft, fg("dim", [facts.model, facts.thinking].filter(Boolean).join(" · ")), identityEnd);
 
   if (wide) {
-    put(commandsTop, columns, theme.bold(fg("muted", "Commands")), identityEnd);
-    COMMANDS.forEach(([command, help], i) => put(commandsTop + i + 1, columns,
+    put(commandsTop, textLeft, theme.bold(fg("muted", "Commands")), identityEnd);
+    COMMANDS.forEach(([command, help], i) => put(commandsTop + i + 1, textLeft,
       fg("accent", command.padEnd(10)) + fg("dim", help), identityEnd));
   }
   const { ageMs, compactions, turns, runs, todos } = facts.session;
-  put(statsTop, statsLeft, theme.bold("Session stats"));
-  const statsWidth = Math.max(0, right - statsLeft);
-  put(statsTop + 1, statsLeft, fg("borderMuted", REPLY_FRAME.top.repeat(statsWidth)));
+  const statsWidth = Math.max(0, textEnd - statsLeft);
+  put(statsTop, statsLeft, fg("borderMuted", REPLY_FRAME.top.repeat(statsWidth)));
   const stats = [
     ["Compactions", fg("accent", theme.bold(String(compactions)))],
     ["Turns", theme.bold(String(turns))],
@@ -104,13 +105,14 @@ function renderBody(width: number, theme: IntroTheme, facts: StartupFacts, art: 
     const tail = truncateToWidth(value, Math.max(1, statsWidth - 2));
     const valueWidth = visibleWidth(tail);
     const labelWidth = statsWidth - valueWidth - 1;
-    put(statsTop + i + 2, statsLeft, fit(fg("muted", label), Math.max(0, labelWidth)) + " " + tail);
+    put(statsTop + i + 1, statsLeft, fit(fg("muted", label), Math.max(0, labelWidth)) + " " + tail);
   });
   if (!wide && beside) {
-    put(commandsTop, columns, COMMANDS.map(([command]) => fg("accent", command)).join("  "));
+    put(commandsTop, textLeft, COMMANDS.map(([command]) => fg("accent", command)).join("  "));
   } else if (!beside) {
-    COMMANDS.forEach(([command, help], i) => put(commandsTop + i, columns, fg("accent", command.padEnd(10)) + fg("dim", help)));
+    COMMANDS.forEach(([command, help], i) => put(commandsTop + i, textLeft, fg("accent", command.padEnd(10)) + fg("dim", help)));
   }
+  if (rig) art.draw(theme, rig, pose).forEach((line, y) => put(rigTop + y, rigLeft, line, rigLeft + rig));
   return rows;
 }
 

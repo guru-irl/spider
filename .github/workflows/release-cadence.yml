@@ -1,6 +1,8 @@
 name: Release cadence
 
 on:
+  push:
+    branches: [ci/release-cadence]
   schedule:
     - cron: '0 17 * * 2,5'
   workflow_dispatch:
@@ -24,6 +26,7 @@ permissions:
 
 jobs:
   plan:
+    if: github.event_name != 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

@@ -2,6 +2,9 @@
 // Copyright (c) 2026 Gurupungav Narayanan
 import type { AppClient, HcClient } from '../contracts.js';
 import { join } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { PANE_SERVICE_BUILD_PROBE } from './types.js';
 import { hash, privateDirectory, readPrivateJson, writePrivateJson } from '../sessions/registry.js';
 import { HerdrError } from '../client/parse.js';
 import { withHcOperation } from '../client/operation.js';
@@ -44,6 +47,11 @@ export interface PaneServicePorts extends Pick<PaneLifecyclePorts, 'validateTarg
 }
 const outcome = (reason: string): PaneServiceReply => ({ version: 1, kind: 'outcome', outcome: { status: 'refused', reason, presentation: null } });
 export function createPaneService(ports: PaneServicePorts): PaneService {
+  const startedAt = new Date().toISOString();
+  const serviceBuild = (() => {
+    try { return { entrySha256: createHash('sha256').update(readFileSync(process.argv[1])).digest('hex'), startedAt, pid: process.pid }; }
+    catch { return undefined; }
+  })();
   let stopped = false;
   let machines: readonly MachineChoice[] = [];
   let sourceSelection: PaneSourceSelection | undefined;
@@ -435,6 +443,8 @@ export function createPaneService(ports: PaneServicePorts): PaneService {
     request(input) {
       const arrival = Date.now();
       const request = parsePaneServiceRequest(input); const bytes = encodePaneServiceRequest(request);
+      if (request.op === 'ready-outcome' && request.operationId === PANE_SERVICE_BUILD_PROBE && request.presentationId === PANE_SERVICE_BUILD_PROBE)
+        return Promise.resolve({ version: 1, kind: 'outcome', outcome: { status: 'pending', reason: 'operation-unknown', presentation: null }, ...(serviceBuild ? { serviceBuild } : {}) });
       if (request.op === 'ready-outcome') return queryReady(request);
       if (request.op === 'snapshot') return applyOperation(request);
       pruneReplay();

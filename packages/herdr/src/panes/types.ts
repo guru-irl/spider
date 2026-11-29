@@ -74,13 +74,16 @@ export type PaneServiceRequest =
   | (PresentationRequest & { op: 'close-confirmed'; target: PaneTarget })
   | (PresentationRequest & { op: 'prepare-handoff'; sessionId: SessionId; generation: Generation; homeEpoch: number })
   | (PresentationRequest & { op: 'present-ready'; target: PaneTarget });
+// A read-only probe using an existing version 1 operation, so older services can reply.
+export const PANE_SERVICE_BUILD_PROBE = 'spider-doctor-build-check';
+export interface PaneServiceBuild { entrySha256: string; startedAt: string; pid: number }
 /** A private, bounded snapshot. Render adapters must project away source Owner fields. */
 export interface PaneServiceSnapshot {
   version: 1; kind: 'snapshot'; complete: boolean; omittedRows: number; revision: number; machines: readonly MachineChoice[];
   presentations: readonly PanePresentation[]; rows: readonly PaneAgentRow[];
   targetFacts: Readonly<Record<string, PaneTerminalFacts>>;
 }
-export type PaneServiceReply = PaneServiceSnapshot | { version: 1; kind: 'outcome'; outcome: PaneActionOutcome };
+export type PaneServiceReply = PaneServiceSnapshot | { version: 1; kind: 'outcome'; outcome: PaneActionOutcome; serviceBuild?: PaneServiceBuild };
 export interface PaneServiceErrorReply { version: 1; kind: 'error'; code: string }
 export interface LegacySlot { session: string; space: string; tab: string }
 export interface LegacyLaunchFailure { attempts: number; retryable: boolean }

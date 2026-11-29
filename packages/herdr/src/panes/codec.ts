@@ -212,7 +212,19 @@ export function parseRemotePaneRequest(value: unknown): RemotePaneRequest {
 }
 export function parsePaneServiceReply(value: unknown): PaneServiceReply {
   bounded(value); const r = object(value); version(r);
-  if (r.kind === 'outcome') { paneRecord(r, ['version', 'kind', 'outcome']); return { version: 1, kind: r.kind, outcome: outcome(r.outcome) }; }
+  if (r.kind === 'outcome') {
+    paneRecord(r, ['version', 'kind', 'outcome', 'serviceBuild']);
+    let serviceBuild;
+    try {
+      if (r.serviceBuild !== undefined) {
+        const build = paneRecord(r.serviceBuild, ['entrySha256', 'startedAt', 'pid']);
+        const startedAt = paneText(build.startedAt), pid = paneNumber(build.pid);
+        if (!pid || !Number.isFinite(Date.parse(startedAt))) return invalid('Invalid service build');
+        serviceBuild = { entrySha256: digest(build.entrySha256), startedAt, pid };
+      }
+    } catch { /* Older or malformed identity is treated as absent. */ }
+    return { version: 1, kind: r.kind, outcome: outcome(r.outcome), ...(serviceBuild ? { serviceBuild } : {}) };
+  }
   if (r.kind !== 'snapshot') return invalid('Unknown pane reply');
   paneRecord(r, ['version', 'kind', 'revision', 'machines', 'presentations', 'rows', 'targetFacts', 'complete', 'omittedRows']);
   const targetFacts: Record<string, PaneTerminalFacts> = Object.create(null);

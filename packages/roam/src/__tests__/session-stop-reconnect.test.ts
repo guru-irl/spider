@@ -15,8 +15,9 @@ import { revokeMachine } from "../revocation";
 import * as processes from "../relocate/local-process";
 import { handleRelocateAgent, type RelocateAgentRequest } from "../relocate/remote";
 import { createV0Runtime, startV0Hub } from "../relocate/runtime";
+import * as stopStoreModule from "../relocate/session-stop-store";
 import { createSessionStopStore, projectSessionStatus } from "../relocate/session-stop-store";
-import type { StopObservation, StopRequest } from "../relocate/session-stop-types";
+import type { SessionTransition, StopObservation, StopRequest } from "../relocate/session-stop-types";
 import { createHomeSupervisor } from "../relocate/supervisor";
 import type { RunningHome, SessionId, StoppedHome, V0Result } from "../relocate/types";
 import * as sessionSocket from "../session-socket";
@@ -44,11 +45,25 @@ afterEach(async () => {
 function manualClock() {
   let now = 100_000;
   const timers = new Map<() => void, number>();
-  const clock: Clock = { now: () => now, later(ms, fn) { timers.set(fn, now + ms); return () => { timers.delete(fn); }; } };
+  const listeners = new Set<() => void>();
+  const changed = () => { for (const listener of listeners) listener(); };
+  const offsets = () => [...timers.values()].map(at => at - now);
+  const clock: Clock = { now: () => now, later(ms, fn) {
+    timers.set(fn, now + ms);
+    changed();
+    return () => { if (timers.delete(fn)) changed(); };
+  } };
   return { clock, advance(ms: number) {
     now += ms;
     for (const [run, at] of [...timers]) if (at <= now && timers.delete(run)) run();
-  }, offsets: () => [...timers.values()].map(at => at - now) };
+    changed();
+  }, offsets, waitForTimer(matches: (offsets: number[]) => boolean): Promise<void> {
+    return new Promise(resolve => {
+      function check() { if (matches(offsets())) { listeners.delete(check); resolve(); } }
+      listeners.add(check);
+      check();
+    });
+  } };
 }
 
 const observationReply = (observation: StopObservation): V0Result<unknown> => ({ ok: true, value: { version: 1, observation } });
@@ -58,6 +73,14 @@ function fixture({ online = true, old = false, ownerLive = false, boxEnabled = t
   const local = createReplica("global", mac), replica = createReplica("global", box);
   const time = manualClock();
   const calls: RelocateAgentRequest[] = [], resolutions: number[] = [], effects: string[] = [], refusedStores: string[] = [];
+  const callListeners = new Set<() => void>();
+  function waitForCalls(matches: (calls: RelocateAgentRequest[]) => boolean): Promise<void> {
+    return new Promise(resolve => {
+      function check() { if (matches(calls)) { callListeners.delete(check); resolve(); } }
+      callListeners.add(check);
+      check();
+    });
+  }
   const owner = { pid: 83007, startIdentity: "owner-start" };
   let refusalAfterImport = false, observation: ((home: StoppedHome) => Promise<V0Result<unknown>> | V0Result<unknown>) | undefined;
   let beforeObservation: (() => Promise<void>) | undefined;
@@ -126,6 +149,7 @@ function fixture({ online = true, old = false, ownerLive = false, boxEnabled = t
       expect(argv).toEqual(["roam", "agent", "--v0"]);
       const request = JSON.parse(options.stdin!.toString()) as RelocateAgentRequest;
       calls.push(request);
+      for (const listener of callListeners) listener();
       if (!online) throw offline();
       let reply: V0Result<unknown>;
       if (request.kind === "hello" && old) reply = { ok: true, value: { version: 1, machineId: box, pi: true, spider: true } };
@@ -149,14 +173,43 @@ function fixture({ online = true, old = false, ownerLive = false, boxEnabled = t
     const db = openDb(local.db.raw.name);
     return { config: macConfig, root: local.root, db, close: () => db.close() };
   } };
+  // Store subscriptions belong to each instance, not to the underlying database.
+  let runtimeStore!: ReturnType<typeof createSessionStopStore>;
+  const createStore = createSessionStopStore;
+  function captureStore() {
+    return vi.spyOn(stopStoreModule, "createSessionStopStore").mockImplementation(db => {
+      const store = createStore(db);
+      if (db.raw.name === local.db.raw.name) runtimeStore = store;
+      return store;
+    });
+  }
+  const storeFactory = captureStore();
   const runtime = createV0Runtime(local.root, { ...macOptions, liveHub: true });
+  storeFactory.mockRestore();
   cleanups.push(() => runtime.close());
   const cache = createSessionStopStore(local.db);
+  function waitForRecord(matches: (record: SessionTransition | null) => boolean): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const unsubscribe = runtimeStore.subscribe(id, check);
+      cleanups.push(unsubscribe);
+      function check() {
+        try {
+          if (matches(runtimeStore.current(id))) { unsubscribe(); resolve(); }
+        } catch (error) { unsubscribe(); reject(error); }
+      }
+      check();
+    });
+  }
   return { local, replica, runtime, cache, time, calls, resolutions, effects, key, refusedStores, macConfig, agent,
     online(value: boolean) { online = value; }, refuseAfterImport() { refusalAfterImport = true; },
     reply(fn: typeof observation) { observation = fn; }, holdObservation(fn: typeof beforeObservation) { beforeObservation = fn; },
+    waitForCalls, waitForRecord,
     async status() { return projectSessionStatus(await runtime.homes.read(id), cache.current(id), id, time.clock.now()); },
-    async hub() { const live = await startV0Hub(local.root, macOptions); cleanups.push(() => live.stop()); return live; },
+    async hub() {
+      const factory = captureStore();
+      try { const live = await startV0Hub(local.root, macOptions); cleanups.push(() => live.stop()); return live; }
+      finally { factory.mockRestore(); }
+    },
     async stoppedHome() { const home = await runtime.homes.read(id); if (home?.state !== "stopped") throw new Error("Expected a stopped home"); return home; },
     revoke() { const db = openDb(join(local.root, "roam", "journal.db")); try { revokeMachine(db, box); } finally { db.close(); } },
     async tick() { const supervisor = createHomeSupervisor(agent.adapters.supervisor, () => {}); try { await supervisor.tick(); } finally { await supervisor.stop(); } },
@@ -172,15 +225,16 @@ async function record(f: Fixture, observation: StopObservation) {
   const sync = await f.runtime.sync.sync(box);
   const offsets = f.time.offsets();
   f.time.advance(0);
-  await vi.waitFor(() => expect(observations(f), JSON.stringify({ sync, offsets, calls: f.calls.map(r => r.kind) })).toHaveLength(previous + 1));
-  await vi.waitFor(() => expect(f.time.offsets()).not.toContain(readyMs));
+  await f.waitForCalls(calls => calls.filter(r => r.kind === "session-observation").length > previous);
+  expect(observations(f), JSON.stringify({ sync, offsets, calls: f.calls.map(r => r.kind) })).toHaveLength(previous + 1);
+  await f.time.waitForTimer(offsets => !offsets.includes(readyMs));
 }
 
 it("resumes a saved hard stop after reconnect", async () => {
   const f = fixture({ online: false, ownerLive: true });
   const retryOffsetsMs: number[] = [];
   async function recordRetry(offset: number) {
-    await vi.waitFor(() => expect(f.time.offsets()).toContain(offset));
+    await f.time.waitForTimer(offsets => offsets.includes(offset));
     retryOffsetsMs.push(f.time.offsets().find(ms => ms === offset)!);
   }
   f.runtime.sync.start();
@@ -207,11 +261,11 @@ it("resumes a saved hard stop after reconnect", async () => {
   f.refuseAfterImport();
   f.time.advance(120_000);
   // Run the work scheduled by the sync completion, not the next sync retry.
-  await vi.waitFor(() => {
-    f.time.advance(0);
-    expect(sends(f).map(r => r.mode)).toEqual(["hard"]);
-  });
-  await vi.waitFor(() => expect(f.time.offsets()).not.toContain(readyMs));
+  await f.time.waitForTimer(offsets => offsets.includes(0));
+  f.time.advance(0);
+  await f.waitForCalls(calls => calls.some(r => r.kind === "ensure-stopped"));
+  expect(sends(f).map(r => r.mode)).toEqual(["hard"]);
+  await f.time.waitForTimer(offsets => !offsets.includes(readyMs));
   expect(retryOffsetsMs).toEqual([30_000, 60_000, 120_000]);
   expect(f.calls.some(r => r.kind === "data" && r.operation.kind === "import" && r.operation.args.storeKey === "global")).toBe(true);
   expect(f.refusedStores).toContain(f.key);
@@ -226,9 +280,11 @@ it("resumes a saved hard stop after reconnect", async () => {
   const exitCheckAt = f.time.clock.now();
   await f.tick();
   expect(f.effects).toEqual(["SIGKILL"]);
-  await vi.waitFor(() => expect(f.time.offsets().some(ms => ms > 1_000 && ms <= 10_000)).toBe(true));
+  await f.time.waitForTimer(offsets => offsets.some(ms => ms > 1_000 && ms <= 10_000));
   f.time.advance(10_000);
-  await vi.waitFor(() => expect(status()).toMatchObject({ status: "stopped", observedAt: exitCheckAt }));
+  await f.waitForRecord(record => record !== null && record.action !== "start" &&
+    record.observations.some(observation => observation.evidence.kind === "confirmed"));
+  expect(status()).toMatchObject({ status: "stopped", observedAt: exitCheckAt });
   expect(f.calls.filter(r => r.kind === "data" && r.operation.kind === "stores")).toHaveLength(syncRounds);
 });
 
@@ -236,7 +292,10 @@ it("keeps the original Stop open for the next observation round", async () => {
   const f = fixture({ ownerLive: true });
   let settled = false;
   const done = f.runtime.stopSession(input).finally(() => { settled = true; });
-  await vi.waitFor(() => expect(f.cache.current(id)).toMatchObject({ observations: [{ evidence: { kind: "pending" } }] }));
+  await f.waitForRecord(record => record !== null && record.action !== "start" && record.observations.length > 0);
+  expect(f.cache.current(id)).toMatchObject({ observations: [{ evidence: { kind: "pending" } }] });
+  // The next poll is scheduled after the observation is written.
+  await f.time.waitForTimer(offsets => offsets.includes(10_000));
   expect(await f.runtime.sessionStatus(id)).toMatchObject({ status: "stop-pending" });
   expect(settled).toBe(false);
   f.time.advance(6_000);
@@ -251,7 +310,7 @@ it("older proof cannot erase a blocker", async () => {
   const f = fixture();
   f.reply(home => observationReply({ sessionId: id, machineId: box, home, bootId: bootA, observedAt: 100_010, evidence: blocker }));
   expect(await f.runtime.stopSession(input)).toMatchObject({ status: "stop-pending", reason: expect.stringContaining("owned-job") });
-  await vi.waitFor(() => expect(f.time.offsets()).toContain(10_000));
+  await f.time.waitForTimer(offsets => offsets.includes(10_000));
   const home = await f.stoppedHome();
   const newer = { sessionId: id, machineId: box, home, bootId: bootA, observedAt: 100_040, evidence: blocker };
   await record(f, newer);
@@ -270,7 +329,7 @@ it("older proof cannot erase a blocker", async () => {
     const saved = f.cache.current(id);
     expect(await f.runtime.homes.compareAndSwap(home, newerHome)).toEqual({ kind: "applied", home: newerHome });
     release.resolve();
-    await vi.waitFor(() => expect(f.time.offsets()).not.toContain(readyMs));
+    await f.time.waitForTimer(offsets => !offsets.includes(readyMs));
     expect(await f.runtime.homes.read(id)).toEqual(newerHome);
     expect(f.cache.current(id)).toEqual(saved);
   } finally { release.resolve(); }
@@ -280,11 +339,11 @@ it("invalidates an exact confirmation when the peer reports a missing replica", 
   const f = fixture();
   f.reply(home => observationReply({ sessionId: id, machineId: box, home, bootId: bootA, observedAt: 100_010, evidence: confirmed }));
   expect(await f.runtime.stopSession(input)).toMatchObject({ status: "stopped", observedAt: 100_010 });
-  await vi.waitFor(() => expect(f.time.offsets()).toEqual([]));
+  await f.time.waitForTimer(offsets => offsets.length === 0);
   f.online(false);
   await f.runtime.sync.sync(box);
   f.time.advance(0);
-  await vi.waitFor(() => expect(f.time.offsets()).toEqual([]));
+  await f.time.waitForTimer(offsets => offsets.length === 0);
   expect(await f.status()).toMatchObject({ status: "stopped", observedAt: 100_010 });
   f.online(true);
   // Simulate local replica loss, not an outbound deletion authored by the box.
@@ -297,11 +356,14 @@ it("invalidates an exact confirmation when the peer reports a missing replica", 
   const offsets = f.time.offsets();
   expect(await f.agent.homes.read(id)).toBeNull();
   f.time.advance(0);
-  await vi.waitFor(async () => expect(await f.status(), JSON.stringify({ sync, offsets, calls: f.calls.map(r => r.kind) }))
-    .toMatchObject({ status: "stop-pending", reason: expect.stringContaining("missing") }));
+  await f.waitForRecord(record => record !== null && record.action !== "start" &&
+    record.observations.some(observation => observation.evidence.kind === "pending"));
+  expect(await f.status(), JSON.stringify({ sync, offsets, calls: f.calls.map(r => r.kind) }))
+    .toMatchObject({ status: "stop-pending", reason: expect.stringContaining("missing") });
+  await f.time.waitForTimer(offsets => offsets.includes(10_000));
   const before = f.calls.length;
   f.time.advance(10_000);
-  await vi.waitFor(() => expect(f.calls.slice(before).some(r => r.kind === "data" && r.operation.kind === "stores")).toBe(true));
+  await f.waitForCalls(calls => calls.slice(before).some(r => r.kind === "data" && r.operation.kind === "stores"));
 });
 
 it.each([
@@ -321,7 +383,8 @@ it.each([
 it("leaves a capable peer without proof pending at the caller deadline", async () => {
   const f = fixture();
   const call = f.runtime.stopSession(input);
-  await vi.waitFor(() => expect(sends(f)).toHaveLength(1));
+  await f.waitForCalls(calls => calls.some(r => r.kind === "ensure-stopped"));
+  expect(sends(f)).toHaveLength(1);
   f.time.advance(readyMs);
   const pending = await call;
   expect(pending.status).toBe("stop-pending");
@@ -351,7 +414,8 @@ it("bounds a hung round, coalesces in-flight triggers, and rejects its late proo
   f.reply(home => observationReply({ sessionId: id, machineId: box, home, bootId: bootA, observedAt: 999_999, evidence: confirmed }));
   f.holdObservation(() => oldReply.promise);
   try {
-    await vi.waitFor(() => expect(observations(f)).toHaveLength(1));
+    await f.waitForCalls(calls => calls.some(r => r.kind === "session-observation"));
+    expect(observations(f)).toHaveLength(1);
     const concurrent = f.runtime.stopSession(input);
     await Promise.all([f.runtime.sync.sync(box), f.runtime.sync.sync(box)]);
     f.time.advance(0);
@@ -379,12 +443,14 @@ it("sends the hard upgrade on the same epoch when a graceful round is in flight"
   try {
     await waiting.promise;
     const hard = f.runtime.stopSession({ ...input, operationId: "hard-in-flight", homeEpoch: 8, mode: "hard" });
-    await vi.waitFor(() => expect(f.cache.current(id)).toMatchObject({ mode: "hard", committed: { epoch: 8 } }));
+    await f.waitForRecord(record => record !== null && record.action !== "start" && record.mode === "hard");
+    expect(f.cache.current(id)).toMatchObject({ mode: "hard", committed: { epoch: 8 } });
     expect(sends(f).map(r => r.mode)).toEqual(["graceful"]);
     expect(observations(f)).toHaveLength(1);
     release.resolve();
     await Promise.all([gentle, hard]);
-    await vi.waitFor(() => expect(sends(f).map(r => [r.mode, r.home.epoch])).toEqual([["graceful", 8], ["hard", 8]]));
+    await f.waitForCalls(calls => calls.filter(r => r.kind === "ensure-stopped").length >= 2);
+    expect(sends(f).map(r => [r.mode, r.home.epoch])).toEqual([["graceful", 8], ["hard", 8]]);
   } finally { release.resolve(); }
 });
 
@@ -439,7 +505,8 @@ it("uses the box check time for Stopping and does not treat future checks as cur
   const checkAt = f.time.clock.now() + 2_000; // Box clock runs ahead of the Mac.
   f.reply(home => observationReply({ sessionId: id, machineId: box, home, bootId: bootA, observedAt: checkAt, evidence: { kind: "checking" } }));
   const request = f.runtime.stopSession(input);
-  await vi.waitFor(() => expect(f.cache.current(id)).toMatchObject({ observations: [{ observedAt: checkAt }] }));
+  await f.waitForRecord(record => record !== null && record.action !== "start" && record.observations.length > 0);
+  expect(f.cache.current(id)).toMatchObject({ observations: [{ observedAt: checkAt }] });
   expect(await f.runtime.sessionStatus(id)).toMatchObject({ status: "stop-pending", observedAt: checkAt });
   f.time.advance(2_000);
   expect(await f.runtime.sessionStatus(id)).toMatchObject({ status: "stopping", observedAt: checkAt });

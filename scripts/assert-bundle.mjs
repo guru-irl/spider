@@ -131,6 +131,9 @@ if (!buildId) {
 }
 
 if (extracted) {
+  if (buildId.version !== intercomManifest.version) {
+    throw new Error(`Packed build version ${buildId.version} does not match package version ${intercomManifest.version}`);
+  }
   const ready = existsSync(READY) && lstatSync(READY).isFile() && lstatSync(READY).size <= 4096
     ? parseBuildId(readFileSync(READY, "utf8")) : null;
   if (!ready || formatBuildId(ready) !== formatBuildId(buildId)) {

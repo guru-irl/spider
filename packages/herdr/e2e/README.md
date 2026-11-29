@@ -26,7 +26,7 @@ The preparation job has a five-minute limit. Initial measured limits use a succe
 
 The workflow sets an absolute runner deadline twenty seconds before the job limit, measured from the first job step. When the story step starts, the workflow caps that deadline at twenty seconds before the step limit. On expiry, the runner writes `deadline.json` before terminating unfinished command groups. Final cleanup and reconciliation share at most ten seconds, leaving ten seconds for failure archive and upload. An exhausted cleanup budget writes `cleanup-deadline.json` and reports cleanup as unproved. The independent watchdog retains responsibility for unfinished cleanup. The optional `deadline-seconds` dispatch input can shorten the runner deadline, never extend it.
 
-The workflow exercises the packed extension and real, isolated local cores without a display. It does not certify the native app, native windows, SSH, or real remote machines. R02 covers app placement with a fixture owner and is outside the default set. R14local needs separately supplied local fixtures.
+The workflow exercises the packed extension and real, isolated local cores without a display. It does not certify the native app, native windows, SSH, or real remote machines. R14local needs separately supplied local fixtures.
 
 R19 is a Linux-only story for relay delivery, refusal, failover, and recovery. Run it alone with `-f stories=R19`. It uses one worker and a three-minute timeout. R19 runs in the default CI matrix and in gated pull requests. It remains excluded from the headless profile and `--task roam`.
 
@@ -130,7 +130,7 @@ Use `StoryId` as required by the foundation's type declarations. `scenario` and 
 
 Selection is dynamic by tier and ID. `--story S52,S54` and `--task setup|remote|subagents|lifecycle|panels|ssh|runner|roam|panes` select stories; a missing requested ID, duplicate ID, wrong-tier selection, or malformed export fails. `--shuffle --seed fixture` changes execution order reproducibly. `--harness` also runs foundation, native utility, confidence, and `fixtures/**/*.test.ts` tests. Configuration fails with the filename if a harness test falls outside those include patterns.
 
-R02 exercises admission, the packaged box observer and hub, and proxy placement with a fixture owner and a closed app. R02 does not start the native app or a pi owner. The headless workflow runs one story per job.
+The headless workflow runs one story per job.
 
 ## Run move and admission stories
 
@@ -145,21 +145,8 @@ the existing startup, per-wait, and 300-second story deadlines. The overall runn
 
 | Story | Coverage |
 | --- | --- |
-| R06 | Outward move, exact session and mapped cwd, one active owner, staged and working trees, source index bytes, local usage, and deferred same-tab presentation. |
-| R07 | Return move, original checkout and file, higher epoch, retained history, and native same-tab presentation. |
-| R08 | Busy-source refusal, lost readiness replies, forward recovery, and return home. |
 | R10 | A copy of a v0 away-homed session refuses prompts and tools while the box retains its only owner. |
 | R18 | An ordinary Pi session relocates to a fixture machine and back. Both arrivals preserve the session ID and transcript body, with one ID-lock owner and the expected home. The header changes only its mapped cwd. |
-
-The legacy move stories remain out of CI. The old sync, automatic recovery, and failed-launch rollback stories are no longer registered because they require the legacy hub.
-
-In the legacy move fixtures, CLI control and remote operations use the packed entry. The platform wrapper
-compiles the real host adapter factory and injects only power, service, launch
-limit, and presentation ports. Pi loads the packed extension. Presentation
-checks use the real service with a synthetic app document and owned terminal
-records, not a native window. Their presentation-only proxy terminals do not
-certify attach rendering. Native window observations are blocked on Linux.
-Roaming is enabled only in each story's isolated HOME.
 
 ## Results
 
@@ -169,7 +156,7 @@ The runner registers its worker process group in its own durable ledger and star
 
 `--tier ci --story S55` kills real runner instances with TERM and KILL while they own a detached daemon and socket; the headless variant also owns two isolated cores and destination terminal processes. It kills both watchdogs in a further case and proves the next real runner reconciles their durable ledgers. It also proves independent retry collects a survivor from a failed ledger and records unchanged default-socket identity without a default-core CLI call. `--cleanup-control daemon|destination` is a fixture-only hold mode restricted to exactly S55 in ci/headless; use the ordinary S55 story to run and collect it.
 
-Each invocation root contains `invocation.json`, entry digests, build/pack/test logs, per-story JSON, and `matrix.md`/`matrix.json`. The matrix lists the registered S, R, and B product IDs and distinguishes **passed**, **failed**, **blocked**, and **not exercised**. An R02 pass names its fixture-owner and native-app coverage limits. Missing selected results fail closed. A cleanup failure overrides any earlier story success. A blocked prerequisite never produces a complete-suite pass. Successful duration includes teardown. Failed runs are not timing samples. IDs that match `H-[a-z0-9-]+` select harness stories, which have a separate matrix section and never count toward the 56 product stories.
+Each invocation root contains `invocation.json`, entry digests, build/pack/test logs, per-story JSON, and `matrix.md`/`matrix.json`. The matrix lists the registered S, R, and B product IDs and distinguishes **passed**, **failed**, **blocked**, and **not exercised**. Missing selected results fail closed. A cleanup failure overrides any earlier story success. A blocked prerequisite never produces a complete-suite pass. Successful duration includes teardown. Failed runs are not timing samples. IDs that match `H-[a-z0-9-]+` select harness stories, which have a separate matrix section and never count toward the 56 product stories.
 
 S56 in CI repeats the actual runtime probe, mod-helper import, and runtime exit/receipt/stream assertions against the public package. Each pristine artifact must pass before its bad copy can count as caught. The headless controls reuse the actual S29, S22, and S34 definitions. A failed baseline, unrelated assertion, missing definition, or unproved cleanup does not count as a caught control. The CI artifact subset does not certify those active-core controls.
 

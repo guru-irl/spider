@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 
 const root = resolve(import.meta.dirname, '../../../..');
 const readme = readFileSync(join(root, 'README.md'), 'utf8');
-const release = 'npm:@guru-irl/spider@https://github.com/guru-irl/spider/releases/download/v0.1.0/guru-irl-spider-0.1.0.tgz';
+const release = 'npm:@guru-irl/spider@https://github.com/guru-irl/spider/releases/latest/download/guru-irl-spider.tgz';
 
 function anchors(text: string): Set<string> {
   const headings = [...text.matchAll(/^#{1,6}\s+(.+)$|<h[1-6][^>]*>([\s\S]*?)<\/h[1-6]>/gm)];
@@ -21,7 +21,7 @@ function anchors(text: string): Set<string> {
 }
 
 describe('README contracts', () => {
-  it('leads with a named release tarball and gives matching update and remove commands', () => {
+  it('leads with the latest release tarball and gives matching update and remove commands', () => {
     expect(readme).toContain(`pi install ${release}`);
     expect(readme.indexOf(`pi install ${release}`)).toBeLessThan(readme.indexOf('git clone'));
     expect(readme).toContain(`pi update ${release}`);

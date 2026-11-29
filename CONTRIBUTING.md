@@ -13,6 +13,18 @@ npm run dev
 - The development shim is `~/.pi/agent/extensions/spider-dev.ts`. It loads the same bundle as the stable shim and removes the stable shim. To remove the development shim, run `npm run dev:unlink`.
 - See [Linked shims](docs/architecture/runtime-lifecycle.md#linked-shims) for loading precautions, how to move a checkout, and how reload behaves.
 
+## Write a release note
+
+For each user-facing commit, add one `Release-note:` trailer after the commit body, separated by a blank line. Write one plain sentence that says what users can do now or what works better. The release workflow copies that sentence into Highlights.
+
+```text
+fix(roam): retain the session after reconnecting
+
+Release-note: Reconnecting no longer closes your active roaming session.
+```
+
+Keep private names, addresses, and paths out of both the subject and the trailer.
+
 ## Validation
 
 - You can put temporary files, logs, and the npm cache under `.spider/scratch/`. You do not need to export `TMPDIR`, `npm_config_cache`, or `npm_config_logs_dir`. Vitest sets up its own fixture roots inside the checkout.

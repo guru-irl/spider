@@ -29,22 +29,29 @@ describe('package installation contract', () => {
 });
 
 describe('release installation contract', () => {
-  it('runs on version tags and calls the complete CI workflow', () => {
+  it('keeps tag pushes and cadence on the same release path, but never writes in a dry run', () => {
     const ci = workflow('ci');
     const release = workflow('release');
+    const cadence = workflow('release-cadence');
     expect(ci.on).toHaveProperty('workflow_call');
-    expect(release.on).toEqual({ push: { tags: ['v*'] } });
+    expect(release.on.push).toEqual({ tags: ['v*'] });
+    expect(release.on).toHaveProperty('workflow_call');
+    expect(cadence.jobs.release!.uses).toBe('./.github/workflows/release.yml');
+    expect(cadence.jobs.tag!.if).toContain('!inputs.dry_run');
     expect(release.jobs.verify!.uses).toBe('./.github/workflows/ci.yml');
     expect(release.permissions).toEqual({ contents: 'read' });
     expect(release.jobs.release!.needs).toBe('verify');
-    expect(release.jobs.release!.permissions).toEqual({ contents: 'write' });
+    expect(release.jobs.release!.permissions).toEqual({ contents: 'read', 'pull-requests': 'read' });
+    expect(release.jobs.publish!.needs).toBe('release');
+    expect(release.jobs.publish!.if).toContain('!inputs.dry_run');
+    expect(release.jobs.publish!.permissions).toEqual({ contents: 'write' });
   });
 
   it('uploads the checked tarball from CI and downloads that same artifact for release', () => {
     const checks = workflow('ci').jobs.compile!;
     const upload = step(checks, 'Save release package');
     expect(upload?.uses).toBe('actions/upload-artifact@v4');
-    expect(upload.if).toBe("startsWith(github.ref, 'refs/tags/v')");
+    expect(upload.if).toBe('inputs.release_tag != \'\'');
     expect(upload.with).toMatchObject({ name: 'release-package', path: '.spider/scratch/packaging/*.tgz', 'if-no-files-found': 'error', 'include-hidden-files': true });
     const verify = step(checks, 'Verify package contents');
     expect(verify.run).toContain("require('./scripts/check-package-files.cjs')");
@@ -55,40 +62,61 @@ describe('release installation contract', () => {
     expect(download.with).toEqual({ name: 'release-package', path: '.spider/scratch/packaging' });
   });
 
-  it('rejects a tag that differs from the package version', () => {
-    const verify = step(workflow('release').jobs.release!, 'Verify tag matches package.json version');
-    expect(verify?.run).toBeTypeOf('string');
-    const version = JSON.parse(readFileSync(join(process.cwd(), 'package.json'), 'utf8')).version;
-    const run = (tag: string) => spawnSync('bash', ['-e', '-c', verify.run!], { env: { ...process.env, GITHUB_REF_NAME: tag }, encoding: 'utf8' });
-    expect(run(`v${version}`).status).toBe(0);
-    expect(run('v0.0.0').status).not.toBe(0);
-    expect(run(version).status).not.toBe(0);
-  });
-
-  it('publishes the tarball and its SHA-256 with generated notes and a pinned pi install command', () => {
-    const job = workflow('release').jobs.release!;
-    const publish = step(job, 'Publish GitHub release');
-    expect(publish?.env).toEqual({ GH_TOKEN: '${{ github.token }}' });
+  it('rejects a tag that differs from the packed version', () => {
+    const verify = step(workflow('release').jobs.release!, 'Verify and checksum release assets');
     const parent = join(process.cwd(), '.spider/scratch');
     mkdirSync(parent, { recursive: true });
     const directory = mkdtempSync(join(parent, 'release-contract-'));
     try {
-      const version = JSON.parse(readFileSync(join(process.cwd(), 'package.json'), 'utf8')).version;
-      const filename = `guru-irl-spider-${version}.tgz`;
-      const payload = 'synthetic release package';
+      const artifact = join(directory, '.spider/scratch/packaging');
+      const manifest = join(directory, 'package');
+      mkdirSync(artifact, { recursive: true });
+      mkdirSync(manifest);
+      const tarball = 'guru-irl-spider-0.2.0.tgz';
+      const pack = (version: string) => {
+        writeFileSync(join(manifest, 'package.json'), JSON.stringify({ name: '@guru-irl/spider', version }));
+        execFileSync('tar', ['-czf', join(artifact, tarball), 'package/package.json'], { cwd: directory });
+      };
+      const run = () => spawnSync('bash', ['-e', '-o', 'pipefail', '-c', verify.run!], {
+        cwd: directory, env: { ...process.env, RELEASE_VERSION: '0.2.0' }, encoding: 'utf8',
+      });
+      pack('0.1.0');
+      expect(run().status).not.toBe(0);
+      pack('0.2.0');
+      const result = run();
+      expect(result.status, result.stderr).toBe(0);
+      const payload = readFileSync(join(artifact, tarball));
+      expect(readFileSync(join(artifact, 'guru-irl-spider.tgz'))).toEqual(payload);
+      const digest = createHash('sha256').update(payload).digest('hex');
+      expect(readFileSync(join(artifact, 'SHA256SUMS'), 'utf8')).toBe(`${digest}  ${tarball}\n${digest}  guru-irl-spider.tgz\n`);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('publishes the two package names, checksums, and custom notes against an existing tag', () => {
+    const publish = step(workflow('release').jobs.publish!, 'Publish GitHub release');
+    const parent = join(process.cwd(), '.spider/scratch');
+    mkdirSync(parent, { recursive: true });
+    const directory = mkdtempSync(join(parent, 'release-contract-'));
+    try {
       mkdirSync(join(directory, 'bin'));
       mkdirSync(join(directory, '.spider/scratch/packaging'), { recursive: true });
-      writeFileSync(join(directory, 'package.json'), JSON.stringify({ version }));
-      writeFileSync(join(directory, '.spider/scratch/packaging', filename), payload);
-      writeFileSync(join(directory, 'bin/gh'), `#!/usr/bin/env node\nconst fs = require('node:fs');\nconst args = process.argv.slice(2);\nfs.writeFileSync('release.json', JSON.stringify({ args, notes: fs.readFileSync(args[args.indexOf('--notes-file') + 1], 'utf8') }));\n`);
+      writeFileSync(join(directory, 'bin/gh'), `#!/usr/bin/env node
+const fs = process.getBuiltinModule('node:fs');
+fs.writeFileSync('release.json', JSON.stringify(process.argv.slice(2)));
+`);
       chmodSync(join(directory, 'bin/gh'), 0o755);
-      const result = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', publish.run!], { cwd: directory, env: { ...process.env, PATH: `${join(directory, 'bin')}:${process.env.PATH}`, GITHUB_REF_NAME: `v${version}`, GITHUB_REPOSITORY: 'example/spider' }, encoding: 'utf8' });
+      const result = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', publish.run!], {
+        cwd: directory, env: { ...process.env, PATH: `${join(directory, 'bin')}:${process.env.PATH}`, RELEASE_TAG: 'v0.2.0' }, encoding: 'utf8',
+      });
       expect(result.status, result.stderr).toBe(0);
-      const record = JSON.parse(readFileSync(join(directory, 'release.json'), 'utf8'));
-      expect(record.args).toEqual(expect.arrayContaining(['release', 'create', `v${version}`, '--generate-notes', '--verify-tag', `.spider/scratch/packaging/${filename}`, '.spider/scratch/packaging/SHA256SUMS']));
-      expect(record.args).not.toContain('--draft');
-      expect(record.notes).toContain(`pi install npm:@guru-irl/spider@https://github.com/example/spider/releases/download/v${version}/${filename}`);
-      expect(readFileSync(join(directory, '.spider/scratch/packaging/SHA256SUMS'), 'utf8')).toBe(`${createHash('sha256').update(payload).digest('hex')}  ${filename}\n`);
+      const args = JSON.parse(readFileSync(join(directory, '.spider/scratch/packaging/release.json'), 'utf8'));
+      expect(args.slice(0, 3)).toEqual(['release', 'create', 'v0.2.0']);
+      expect(args).toEqual(expect.arrayContaining(['--notes-file', 'notes.md', '--verify-tag',
+        'guru-irl-spider-0.2.0.tgz', 'guru-irl-spider.tgz', 'SHA256SUMS', 'release-notes.md']));
+      expect(args).not.toContain('--generate-notes');
+      expect(args).not.toContain('--draft');
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
@@ -98,7 +126,8 @@ describe('release installation contract', () => {
     expect(workflow('publish').on).toEqual({ workflow_dispatch: { inputs: { tag: { description: 'Tag to publish (e.g. v0.1.0)', required: true } } } });
     expect(source('publish')).not.toContain('github.event.release');
     expect(source('release')).not.toContain('NPM_TOKEN');
-    expect(source('release')).not.toContain('npm publish');
+    const releaseCommands = Object.values(workflow('release').jobs).flatMap(job => job.steps ?? []).map(item => item.run).join('\n');
+    expect(releaseCommands).not.toContain('npm publish');
     expect(source('release')).not.toContain('secrets.');
   });
 });
@@ -110,6 +139,10 @@ describe('headless story matrix', () => {
     expect(result.status, result.stderr).toBe(0);
     return (JSON.parse(result.stdout) as { include: { story: string; timeout: number }[] }).include;
   };
+
+  it.each(['R02', 'R06', 'R07', 'R08'].flatMap(id => [id, `R18,${id}`, `${id},R18`]))('rejects retired selection %s', input => {
+    expect(select(input).status, input).not.toBe(0);
+  });
 
   it('selects the relay story explicitly with its measured timeout', () => {
     expect(matrixFor('R19')).toEqual([{ story: 'R19', timeout: 3 }]);
@@ -157,13 +190,9 @@ describe('headless story matrix', () => {
     for (const id of ['R03', 'R05']) expect(select(id).status, id).not.toBe(0);
   });
 
-  it('keeps move story budgets and leaves the flaky ones out of the default set', () => {
-    const defaults = JSON.parse(select('').stdout) as { include: { story: string; timeout: number }[] };
-    // R06 to R08 are flaky in CI and stay out of the default set until fixed.
-    expect(defaults.include).toContainEqual({ story: 'R10', timeout: 5 });
-    for (const story of ['R06', 'R07', 'R08']) expect(defaults.include.map(row => row.story)).not.toContain(story);
-    for (const story of ['R06', 'R07', 'R08', 'R10'])
-      expect(JSON.parse(select(story).stdout).include).toEqual([{ story, timeout: 5 }]);
+  it('keeps the R10 story budget for default and explicit selection', () => {
+    expect(matrixFor('')).toContainEqual({ story: 'R10', timeout: 5 });
+    expect(matrixFor('R10')).toEqual([{ story: 'R10', timeout: 5 }]);
   });
 
   it('uses the matrix timeout for the story step and preserves the overall deadline', () => {
@@ -611,7 +640,7 @@ describe('CI acceptance contract', () => {
     const required = ['chrome', 'compile', 'herdr-acceptance', 'stories', 'test'];
     expect(checks.name).toBe('typecheck · test · build');
     expect([...(checks.needs as string[])].sort()).toEqual(required);
-    expect(checks.if).toBe('always()');
+    expect(checks.if).toBe('${{ always() && !inputs.package_only }}');
     const gate = step(checks, 'Require full CI jobs to pass');
     const run = (needs: unknown) => spawnSync('bash', ['-c', gate.run!], { env: { ...process.env, NEEDS_JSON: JSON.stringify(needs) } }).status;
     const main = Object.fromEntries(required.map(id => [id, { result: 'success' }]));
@@ -632,11 +661,12 @@ describe('CI acceptance contract', () => {
     } } });
     expect(ci.on.push).toEqual({ branches: ['main'] });
     expect(ci.jobs.chrome!.strategy!.matrix.include).toHaveLength(4);
-    expect(ci.jobs.stories).toEqual({ uses: './.github/workflows/herdr-stories.yml' });
+    expect(ci.jobs.stories!.uses).toBe('./.github/workflows/herdr-stories.yml');
     expect(ci.jobs.audit!.name).toBe('selection audit');
     expect(ci.jobs.audit!.needs).toEqual(['test']);
     for (const [id, job] of Object.entries(ci.jobs)) {
-      if (id !== 'checks' && id !== 'audit') expect(job.if, id).toBeUndefined();
+      if (id === 'compile') expect(job.if, id).toBeUndefined();
+      else expect(job.if, id).toContain('!inputs.package_only');
       const checkout = (job.steps ?? []).find(item => item.uses === 'actions/checkout@v4');
       expect(checkout?.with?.ref).toBeUndefined(); // Dispatch checkout must keep the requested ref.
     }

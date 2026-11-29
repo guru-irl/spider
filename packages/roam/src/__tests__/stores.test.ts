@@ -47,6 +47,18 @@ it("a box creates an empty store at its explicit local repository mapping", () =
   expect(() => stores.openStore("repo:not-mapped")).toThrow("Store has no local mapping");
 });
 const policy = { encode: (_: unknown, body: import("@spider/db-core/roam/types").JsonObject) => body };
+it("refuses hub-to-hub worktree imports even when the worktree is allowed to be unmapped", async () => {
+  const { global, config } = fixture(), local = createReplica("worktree", HUB);
+  const stores = createStorePort(config, global.db, { unmappedWorktree: local.storeKey });
+  fixtures.push(local, stores);
+  local.db.prepare("INSERT INTO sessions(id,started_at) VALUES ('session-local',1)").run();
+  seedSession(local.db, "session-local", 1, local.storeKey, 4096);
+  const batch = await exportBatch(local.db, { after: 0, targetBytes: 4096, batchId: "local-session" }, policy);
+
+  await expect(stores.accept(local.storeKey, batch)).rejects.toThrow("Unexpected roaming batch sender");
+  expect(existsSync(replicaPath(global.db, local.storeKey))).toBe(false);
+});
+
 it("store adapter catalogs only committed sessions and ignores wire paths", async () => {
   const { global, source, stores } = fixture();
   const foreignPath = join(source.root, "foreign.db");

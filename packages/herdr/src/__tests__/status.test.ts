@@ -108,6 +108,18 @@ it.each(['blocked', 'error', 'working'] as const)('preserves a previously cached
   try { a.update({ running: 1, queued: 1, paused: 1 }); expect(n.lastStatus()).toMatchObject({ state, message: 'keep this' }); }
   finally { a.dispose(); }
 });
+it('forwards a native question while subagents are running', () => {
+  const n = nativeStatus(); n.reporter.reset();
+  const a = installStatusAdapter(n.terminal, { running: 2, queued: 0, paused: 0 }) as StatusAdapter;
+  try {
+    expect(n.lastStatus()).toMatchObject({ state: 'working', message: '2 subagents running' });
+    n.reporter.setBlocked('extension-overlay:decision', { kind: 'question', message: 'Waiting for your decision' });
+    a.update({ running: 1, queued: 0, paused: 0 });
+    expect(n.lastStatus()).toMatchObject({ state: 'blocked', kind: 'question', message: 'Waiting for your decision' });
+    n.reporter.setBlocked('extension-overlay:decision', undefined);
+    expect(n.lastStatus()).toMatchObject({ state: 'working', message: '1 subagent running' });
+  } finally { a.dispose(); }
+});
 it('does not guess idle when no native cache exists', () => {
   const n = nativeStatus();
   const a = installStatusAdapter(n.terminal, { running: 1, queued: 0, paused: 0 }) as StatusAdapter;

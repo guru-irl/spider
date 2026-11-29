@@ -168,6 +168,7 @@ describe("host icon rendering", () => {
     const escalation = { details: { runId: "run-one", severity, summary: "attention" } };
     const rows = renderEscalationMessage(escalation, {}, accentFixtureTheme(), "nerd").render(100).map(stripTerminalSequences);
     expect(rows[1]).toMatch(/^▌  \u{F12BD} escalation/u);
-    expect(rows[2]).toContain(marker);
+    expect(rows[2].trimEnd()).toBe("▌");
+    expect(rows[3]).toContain(marker);
   });
 });

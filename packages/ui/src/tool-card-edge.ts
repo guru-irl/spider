@@ -5,7 +5,7 @@ import { foregroundFromBackground, hasOtherBackground, reopenBackground } from "
 const BG_RESET = "\x1b[49m";
 const HALF_BOX = Symbol.for("spider.transcript.half-box");
 type Bar = (glyph: string) => string;
-type Binding = { enabled: () => boolean; bar?: Bar };
+type Binding = { enabled: () => boolean; bar?: Bar; titleGap: boolean };
 
 export function edgeInk(padding: string, width: number): { bg: string; ink: string } | undefined {
   const bg = /^\x1b\[[0-9;]+m/u.exec(padding)?.[0];
@@ -76,7 +76,7 @@ function field(value: unknown, key: string): unknown {
 // Pi owns the tool shells. Only decorate known padded shells, including the
 // native edit renderer's header, and leave other self-rendered tools alone.
 export function bindToolCardShell(component: Component & { children: Component[] },
-  padded: (value: unknown) => value is Component, enabled: () => boolean, bar?: Bar): void {
+  padded: (value: unknown) => value is Component, enabled: () => boolean, bar?: Bar, titleGap = false): void {
   const box = field(component, "contentBox");
   const text = field(component, "contentText");
   const child = component.children?.[1];
@@ -89,19 +89,19 @@ export function bindToolCardShell(component: Component & { children: Component[]
     const shellChildren = field(child, "children");
     if (Array.isArray(shellChildren) && shellChildren.some(region => field(region, "child") === call)) shell = call;
   }
-  if (padded(shell)) bindHalfBox(shell, () => enabled() && field(shell, "paddingY") === 1, bar);
+  if (padded(shell)) bindHalfBox(shell, () => enabled() && field(shell, "paddingY") === 1, bar, titleGap);
 }
 
-interface MouseLayout { width: number; height: number; originalHeight: number; skipped: number; inset: number }
+interface MouseLayout { width: number; height: number; originalHeight: number; skipped: number; inset: number; gap?: number }
 
-export function bindHalfBox(component: Component, enabled: () => boolean, bar?: Bar): boolean {
+export function bindHalfBox(component: Component, enabled: () => boolean, bar?: Bar, titleGap = false): boolean {
   const shell = component as Component & { [HALF_BOX]?: Binding };
-  if (shell[HALF_BOX]) { shell[HALF_BOX].enabled = enabled; shell[HALF_BOX].bar = bar; return false; }
-  const binding: Binding = { enabled, bar };
+  if (shell[HALF_BOX]) { Object.assign(shell[HALF_BOX], { enabled, bar, titleGap }); return false; }
+  const binding: Binding = { enabled, bar, titleGap };
   Object.defineProperty(shell, HALF_BOX, { value: binding });
   const render = shell.render;
   const mouse = shell.handleMouse;
-  let cache: { rows: readonly string[]; output: string[]; bar: string; layout: MouseLayout } | undefined;
+  let cache: { rows: readonly string[]; output: string[]; bar: string; titleGap: boolean; layout: MouseLayout } | undefined;
   shell.render = function (width) {
     const enabled = binding.enabled();
     const padding = field(shell, "paddingX");
@@ -111,7 +111,7 @@ export function bindHalfBox(component: Component, enabled: () => boolean, bar?: 
     const inner = width - inset;
     const rows = render.call(this, inner);
     const barKey = bar?.(BAND_GLYPHS.bar) ?? "";
-    if (enabled && cache?.rows === rows && cache.layout.width === width && cache.bar === barKey) return cache.output;
+    if (enabled && cache?.rows === rows && cache.layout.width === width && cache.bar === barKey && cache.titleGap === binding.titleGap) return cache.output;
     cache = undefined;
     if (!enabled) return rows;
     const colors = rows.length >= 3 && edgeInk(rows[0], inner);
@@ -121,18 +121,25 @@ export function bindHalfBox(component: Component, enabled: () => boolean, bar?: 
     let first = 1, end = rows.length - 1;
     while (first < end && blank(rows[first])) first++;
     while (first < end && blank(rows[end - 1])) end--;
+    const body = rows.slice(first, end);
+    // Trim only outer padding. Preserve existing interior breaks and counts.
+    const gap = binding.titleGap && body.length > 1 && !blank(body[1]!) ? 2 : undefined;
+    if (gap) body.splice(gap - 1, 0, rows[0]!);
     const next = bar ? [bar(BAND_GLYPHS.barTop) + halfEdge(colors.ink, width - 1, "top"),
-      ...rows.slice(first, end).map(row => barKey + stripRow(row, colors.bg, inner, inset === 2 ? " " : "")),
+      ...body.map(row => barKey + stripRow(row, colors.bg, inner, inset === 2 ? " " : "")),
       bar(BAND_GLYPHS.barBottom) + halfEdge(colors.ink, width - 1, "bottom")]
-      : [halfEdge(colors.ink, inner, "top"), ...rows.slice(first, end).map(row => stripRow(row, colors.bg, inner)),
+      : [halfEdge(colors.ink, inner, "top"), ...body.map(row => stripRow(row, colors.bg, inner)),
         halfEdge(colors.ink, inner, "bottom")];
-    cache = { rows, output: next, bar: barKey, layout: { width, height: next.length, originalHeight: rows.length, skipped: first - 1, inset } };
+    cache = { rows, output: next, bar: barKey, titleGap: binding.titleGap,
+      layout: { width, height: next.length, originalHeight: rows.length, skipped: first - 1, inset, gap } };
     return next;
   };
   if (mouse) shell.handleMouse = function (event) {
     const layout = cache?.layout;
     if (!layout || !binding.enabled() || layout.width !== event.width || layout.height !== event.height) return mouse.call(this, event);
-    const y = event.y === 0 ? 0 : event.y === layout.height - 1 ? layout.originalHeight - 1 : event.y + layout.skipped;
+    if (event.y === layout.gap) return undefined;
+    const y = event.y === 0 ? 0 : event.y === layout.height - 1 ? layout.originalHeight - 1
+      : event.y + layout.skipped - Number(layout.gap !== undefined && event.y > layout.gap);
     return mouse.call(this, { ...event, x: event.x - layout.inset, y, width: event.width - layout.inset, height: layout.originalHeight });
   };
   return true;

@@ -21,7 +21,8 @@ const START = "\x1b]133;A\x07";
 const END = "\x1b]133;B\x07\x1b]133;C\x07";
 // These tests compare the old padding geometry; card-bars.test.ts checks the actual glyphs and colours.
 const plain = (rows: readonly string[]) => rows.map(row => {
-  const text = stripTerminalSequences(row);
+  const text = stripTerminalSequences(row).trimEnd();
+  if (/^[▌▄▘▖]▀+$/u.test(text)) return "▀".repeat(text.length);
   if (row.includes(theme.fg("dim", "▖")) && text.startsWith("▖")) return `▄${text.slice(1)}`.trimEnd();
   if (row.includes(theme.fg("dim", "▘")) && text.startsWith("▘")) return `▀${text.slice(1)}`.trimEnd();
   if (row.includes(theme.fg("dim", "▌")) && text.startsWith("▌")) return text.slice(1).trimEnd();

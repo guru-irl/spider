@@ -126,7 +126,8 @@ describe("card background through the right edge", () => {
       checkCard(rows, 80, backgrounds[token]);
       const plain = rows.map(row => stripTerminalSequences(row).replace(/^▌/u, "").trimEnd());
       expect(plain[1]).toBe(" ◆  escalation · tia-3 · worker");
-      expect(plain[2]).toBe(` ${marker} · short`);
+      expect(plain[2]).toBe("");
+      expect(plain[3]).toBe(` ${marker} · short`);
       expect(plain.join("\n")).not.toContain("beb58fc6");
     }
     const pending = renderCommandOutput({ details: { args: { action: "message", to: "peer" }, result: { details: { delivered: false, queued: true, delivery: "queued" } } } }, {}, distinct).render(60);
@@ -168,8 +169,9 @@ describe("card background through the right edge", () => {
       const rows = renderEscalationMessage({ details: { runId: "identifier-" + "x".repeat(100), severity: "warning", name: "worker-" + "n".repeat(100), summary } }, { expanded }, theme).render(width);
       checkCard(rows, width);
       const text = rows.map((row) => stripTerminalSequences(row).replace(/^▌/u, "").trim());
-      expect(text[2]).toMatch(/^▲ warning · /u);
-      const body = text.slice(2, -1).join(" ").replace(/^▲ warning · /u, "");
+      expect(text[2]).toBe("");
+      expect(text[3]).toMatch(/^▲ warning · /u);
+      const body = text.slice(3, -1).join(" ").replace(/^▲ warning · /u, "");
       expect(body.replace(/\s+/gu, " ").trim()).toBe(summary.replace(/\s+/gu, " "));
       expect(text.join("\n")).not.toContain("identifier-");
     }
@@ -180,7 +182,7 @@ describe("card background through the right edge", () => {
     const rows = renderEscalationMessage({ details: { runId: "id", severity: "question", name: "worker", summary } }, {}, theme).render(width);
     checkCard(rows, width);
     const visible = rows.map((row) => row.replace(/\x1b\[[0-9;]*m/g, "").replace(/^▌/u, "").trim());
-    const body = visible.slice(2, -1).join("").replace(/^\? question · /u, "");
+    const body = visible.slice(3, -1).join("").replace(/^\? question · /u, "");
     expect(body).toBe(summary);
   });
 

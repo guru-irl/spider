@@ -55,6 +55,12 @@ async function fixture() {
   return { root, appHome, globalRoot, packageRoot, request, ports, parts, report };
 }
 
+function lookContext(f: Awaited<ReturnType<typeof fixture>>) {
+  const names = ['agents', 'spaces', 'pane', 'tabs', 'panel', 'rail', 'chrome', 'picker', ...PANE_ENTRY_MODS.map(name => name.slice('spider-'.length)), 'menu', 'new-menu', 'toast'];
+  const modProps = [...new Set(names)].map(name => ({ directory: join(f.appHome, 'mods', `spider-${name}`), props: { modId: `spider-${name}`, feedRoot: join(f.globalRoot, 'herdr'), cliPath: join(f.root, 'cli'), nodePath: process.execPath, appBinary: '/fixture/version', configPath: f.request.configPath, labelContract: HerdrLabelContract } }));
+  return { labelContract: HerdrLabelContract, installed: {}, retiredTerminals: [], priorCutover: null, recordCutover: async () => {}, modProps };
+}
+
 test.each(['missing', 'malformed', 'unreadable', 'expired', 'wrong-generation', 'wrong-terminal', 'insecure', 'unauthorized'] as const)('doctor reports a %s feed for a proven live owner', async kind => {
   const f = await feedChecks();
   const { feed, path } = await f.activate(f.owner('t1', `session-${kind}`));
@@ -93,10 +99,8 @@ test('0.1.16 generated navigation keeps native remote actions until a snapshot i
   const stock = join(f.packageRoot, 'packages/herdr/src/__tests__/fixtures/herdr-0.1.16');
   await cp(join(stock, 'mods'), join(f.appHome, 'mods'), { recursive: true });
   await mkdir(join(f.appHome, 'layouts')); await cp(join(stock, 'layouts/main.json'), join(f.appHome, 'layouts/main.json'));
-  const names = ['agents', 'spaces', 'pane', 'tabs', 'panel', 'chrome', 'picker', ...PANE_ENTRY_MODS.map(name => name.slice('spider-'.length)), 'menu', 'new-menu', 'toast'];
-  const modProps = [...new Set(names)].map(name => ({ directory: join(f.appHome, 'mods', `spider-${name}`), props: { modId: `spider-${name}`, feedRoot: join(f.globalRoot, 'herdr'), cliPath: join(f.root, 'cli'), nodePath: process.execPath, appBinary: '/fixture/version', configPath: f.request.configPath, labelContract: HerdrLabelContract } }));
   const setup = await f.ports.setupParts(f.request);
-  const context = { labelContract: HerdrLabelContract, installed: {}, retiredTerminals: [], priorCutover: null, recordCutover: async () => {}, modProps };
+  const context = lookContext(f);
   const files = await setup.stageLook(f.request, context, 'export');
   const installed = await setup.installFiles(f.request, context);
   const panelBytes = installed.find(file => file.path === join(f.appHome, 'mods/spider-panel/main.js'))!.bytes;
@@ -142,10 +146,8 @@ test.each(['0.1.13', '0.1.16'])('%s B staging configures the pane service for al
   const stock = join(f.packageRoot, `packages/herdr/src/__tests__/fixtures/herdr-${version}`);
   await cp(join(stock, 'mods'), join(f.appHome, 'mods'), { recursive: true });
   await mkdir(join(f.appHome, 'layouts')); await cp(join(stock, 'layouts/main.json'), join(f.appHome, 'layouts/main.json'));
-  const names = ['agents', 'spaces', 'pane', 'tabs', 'panel', 'chrome', 'picker', ...PANE_ENTRY_MODS.map(name => name.slice('spider-'.length)), 'menu', 'new-menu', 'toast'];
-  const modProps = [...new Set(names)].map(name => ({ directory: join(f.appHome, 'mods', `spider-${name}`), props: { modId: `spider-${name}`, feedRoot: join(f.globalRoot, 'herdr'), cliPath: join(f.root, 'cli'), nodePath: process.execPath, appBinary: '/fixture/version', configPath: f.request.configPath, labelContract: HerdrLabelContract } }));
   const setup = await f.ports.setupParts(f.request);
-  const context = { labelContract: HerdrLabelContract, installed: {}, retiredTerminals: [], priorCutover: null, recordCutover: async () => {}, modProps };
+  const context = lookContext(f);
   const files = await setup.stageLook(f.request, context, 'export');
   const picker = JSON.parse(files.find(file => file.path === join(f.appHome, 'mods/spider-picker/config.json'))!.bytes.toString());
   expect.soft(picker.paneServiceConfigured).toBe(true);
@@ -164,10 +166,8 @@ test('a failed second version probe installs the staged panel expected by doctor
   const stock = join(f.packageRoot, 'packages/herdr/src/__tests__/fixtures/herdr-0.1.16');
   await cp(join(stock, 'mods'), join(f.appHome, 'mods'), { recursive: true });
   await mkdir(join(f.appHome, 'layouts')); await cp(join(stock, 'layouts/main.json'), join(f.appHome, 'layouts/main.json'));
-  const names = ['agents', 'spaces', 'pane', 'tabs', 'panel', 'chrome', 'picker', ...PANE_ENTRY_MODS.map(name => name.slice('spider-'.length)), 'menu', 'new-menu', 'toast'];
-  const modProps = [...new Set(names)].map(name => ({ directory: join(f.appHome, 'mods', `spider-${name}`), props: { modId: `spider-${name}`, feedRoot: join(f.globalRoot, 'herdr'), cliPath: join(f.root, 'cli'), nodePath: process.execPath, appBinary: '/fixture/version', configPath: f.request.configPath, labelContract: HerdrLabelContract } }));
   const setup = await f.ports.setupParts(f.request);
-  const context = { labelContract: HerdrLabelContract, installed: {}, retiredTerminals: [], priorCutover: null, recordCutover: async () => {}, modProps };
+  const context = lookContext(f);
   await setup.stageLook(f.request, context, 'export');
   const normal = await setup.installFiles(f.request, context);
   probe.fail = true;

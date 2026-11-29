@@ -273,7 +273,7 @@ it.each(['0.1.12', '0.1.13', '0.1.16', '0.1.18'])('renders unreachable as an acc
   const unreachable = uiData.get(view.status(theme, { status: 'unreachable' }, false))!;
   expect(unreachable).toMatchObject({ children: ['\uE3E3'], family: idle.family, size: idle.size, mx: idle.mx, text_size: idle.text_size, line_height: idle.line_height, text_color: idle.text_color, tooltip: 'Unreachable', accessibility_label: 'Unreachable' });
   expect(unreachable.frames).toBeUndefined();
-  const patch = recipe.mods.agents.find(p => p.id === (version === '0.1.12' ? 'moon-unreachable' : 'a-agents-unreachable-icon'))!;
+  const patch = recipe.mods.agents.find(p => p.id === (version === '0.1.12' ? 'deferred-chips' : 'a-agents-unreachable-icon'))!;
   const isolated = applyModPatches({ 'main.js': patch.anchor }, [patch]);
   expect(applyModPatches(isolated, [patch])).toEqual(isolated);
   expect(isolated['main.js'].replace(`/* spider-look:${patch.id} */${patch.replacement}`, patch.anchor)).toBe(patch.anchor);

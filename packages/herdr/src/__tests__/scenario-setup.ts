@@ -372,7 +372,8 @@ try {
     const feedPath = join(config.globalRoot, 'herdr', 'sessions', h.owner.sessionId, 'session.json');
     const readFeed = async () => parseFeed(await readFile(feedPath, 'utf8'));
     let feed = await waitFor(async () => readFeed().catch(() => null), 'Shared host must publish its real session feed');
-    assert.equal(feed.sessionId, h.owner.sessionId); assert.equal(feed.status.effective, 'working', 'Status must remain working while the shared viewer run is pending');
+    assert.equal(feed.sessionId, h.owner.sessionId);
+    assert.deepEqual(feed.status, { native: 'idle', effective: 'idle', message: '1 subagent running' });
     const ipc = createSessionIpcClient({ version: 1, sessionId: feed.sessionId, generation: feed.generation, ...feed.ipc! });
     try {
       const first = await ipc.request({ op: 'openRun', generation: feed.generation, runId });

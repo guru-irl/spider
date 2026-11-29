@@ -158,7 +158,7 @@
       {
         "id": "deferred-chips",
         "anchor": "    const color = t[a.status] ?? t.dim;",
-        "replacement": "    const color = t[a.status] ?? t.dim;\n    const deferred = { queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", unreachable: \"Unreachable\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];\n    if (deferred) return div().flex_none().px(8).h(18).rounded(999).bg(t.hover).text_size(10.5).text_color(t.muted).flex().items_center().child(deferred);"
+        "replacement": "    const color = t[a.status] ?? t.dim;\n    if (a.status === \"unreachable\") return div().size(12).mx(1).flex_none().font_family(\"CaskaydiaCove Nerd Font\").text_size(12).line_height(1).text_color(t.dim).tooltip(\"Unreachable\").accessibility_label(\"Unreachable\").child(\"\\uE3E3\");\n    const deferred = { queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];\n    if (deferred) return div().flex_none().px(8).h(18).rounded(999).bg(t.hover).text_size(10.5).text_color(t.muted).flex().items_center().child(deferred);"
       },
       {
         "id": "feed-host-imports",
@@ -379,11 +379,6 @@
         "id": "moon-idle",
         "anchor": "    // Idle: a ring; done: a dot.\n    if (a.status === \"idle\") return div().size(7).mx(3).flex_none().rounded(4).border(1.5).border_color(t.idle ?? t.dim);",
         "replacement": "    // Idle matches pi's dim new-moon glyph.\n    if (a.status === \"idle\") return div().size(12).mx(1).flex_none().font_family(\"CaskaydiaCove Nerd Font\").text_size(12).line_height(1).text_color(t.dim).child(\"\\uE3E3\");"
-      },
-      {
-        "id": "moon-unreachable",
-        "anchor": "    const deferred = { queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", unreachable: \"Unreachable\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];",
-        "replacement": "    if (a.status === \"unreachable\") return div().size(12).mx(1).flex_none().font_family(\"CaskaydiaCove Nerd Font\").text_size(12).line_height(1).text_color(t.dim).tooltip(\"Unreachable\").accessibility_label(\"Unreachable\").child(\"\\uE3E3\");\n    const deferred = { queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];"
       }
     ],
     "spaces": [
@@ -727,6 +722,12 @@
             "file": "main.js",
             "anchor": "spaces().flatMap(s => s.tabs)",
             "replacement": "snapshot.spaces.flatMap(s => s.tabs)"
+          },
+          {
+            "id": "deferred-chips",
+            "anchor": "    const color = t[a.status] ?? t.dim;",
+            "replacement": "    const color = t[a.status] ?? t.dim;\n    const deferred = { queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", unreachable: \"Unreachable\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];\n    if (deferred) return div().flex_none().px(8).h(18).rounded(999).bg(t.hover).text_size(10.5).text_color(t.muted).flex().items_center().child(deferred);",
+            "file": "main.js"
           }
         ],
         "spaces": [
@@ -746,8 +747,7 @@
           "space-heading-icon",
           "group-folded-pills",
           "group-heading-padding",
-          "group-heading-counts",
-          "moon-unreachable"
+          "group-heading-counts"
         ],
         "spaces": [
           "rail-space-button",
@@ -2174,6 +2174,12 @@
             "file": "main.js",
             "anchor": "spaces().flatMap(s => s.tabs)",
             "replacement": "snapshot.spaces.flatMap(s => s.tabs)"
+          },
+          {
+            "id": "deferred-chips",
+            "anchor": "    const color = t[a.status] ?? t.dim;",
+            "replacement": "    const color = t[a.status] ?? t.dim;\n    const deferred = { queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", unreachable: \"Unreachable\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];\n    if (deferred) return div().flex_none().px(8).h(18).rounded(999).bg(t.hover).text_size(10.5).text_color(t.muted).flex().items_center().child(deferred);",
+            "file": "main.js"
           }
         ],
         "spaces": [
@@ -2225,8 +2231,7 @@
           "space-heading-icon",
           "group-folded-pills",
           "group-heading-padding",
-          "group-heading-counts",
-          "moon-unreachable"
+          "group-heading-counts"
         ],
         "spaces": [
           "rail-space-button",
@@ -3710,6 +3715,12 @@
             "anchor": "this.tree(all, a.address).map((s) => kidRank(s.t))",
             "replacement": "this.projectChildren(all, a.address).filter((child) => !child.retained && ![\"unreachable\", \"unknown\", \"disconnected\"].includes(child.status)).map((child) => kidRank(child))",
             "file": "main.js"
+          },
+          {
+            "id": "deferred-chips",
+            "anchor": "    const color = t[a.status] ?? t.dim;",
+            "replacement": "    const color = t[a.status] ?? t.dim;\n    const deferred = { queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", unreachable: \"Unreachable\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];\n    if (deferred) return div().flex_none().px(8).h(18).rounded(999).bg(t.hover).text_size(10.5).text_color(t.muted).flex().items_center().child(deferred);",
+            "file": "main.js"
           }
         ],
         "spaces": [
@@ -3768,8 +3779,7 @@
           "space-heading-icon",
           "group-folded-pills",
           "group-heading-padding",
-          "group-heading-counts",
-          "moon-unreachable"
+          "group-heading-counts"
         ],
         "spaces": [
           "rail-space-button",

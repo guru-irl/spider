@@ -4,7 +4,7 @@ import { CONFIG_SCHEMA, createConfigSchema, getField, coerce } from "../config-s
 describe("config schema", () => {
 	it("declares groups with working or explicitly reserved settings", () => {
 		const ids = CONFIG_SCHEMA.map((g) => g.id).sort();
-		expect(ids).toEqual(["auxiliary", "compaction", "copyButtons", "curator", "embeddings", "exec", "herdr", "memory", "models", "organism", "reload", "routing", "skills", "subagents", "tools", "ui", "usage"]);
+		expect(ids).toEqual(["auxiliary", "compaction", "copyButtons", "curator", "decisions", "embeddings", "exec", "herdr", "memory", "models", "organism", "reload", "routing", "skills", "subagents", "tools", "ui", "usage"]);
 	});
 	it("coerces Herdr activation to booleans or auto and exposes its config path", () => {
 		const enabled = getField("herdr.enabled")!;
@@ -23,6 +23,11 @@ describe("config schema", () => {
 	});
 	it("curator consolidation defaults to the runtime's disabled value", () => {
 		expect(getField("curator.consolidate")?.default).toBe(false);
+	});
+	it("lets the user turn off the Decisions shortcut on reload", () => {
+		const field = getField("decisions.openKey")!;
+		expect(field).toMatchObject({ type: "string", default: "alt+shift+d", restart: true });
+		expect(coerce(field, "off")).toEqual({ ok: true, value: "off" });
 	});
 	it("marks the agents footer as applying from the next session", () => {
 		expect(getField("ui.footer")?.restart).toBe(true);

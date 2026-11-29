@@ -1,0 +1,156 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { test } from 'node:test';
+
+const policy = async () => import('./plan.mjs');
+const notes = async () => import('./notes.mjs');
+const history = async () => import('./history.mjs');
+const stamp = async () => import('./stamp.mjs');
+const repo = 'example/spider';
+const sha = 'a'.repeat(40);
+const second = 'b'.repeat(40);
+const third = 'c'.repeat(40);
+
+function fixture(t) {
+  const scratch = resolve('.spider/scratch');
+  mkdirSync(scratch, { recursive: true });
+  const cwd = mkdtempSync(join(scratch, 'release-'));
+  t.after(() => rmSync(cwd, { force: true, recursive: true }));
+  const git = (...args) => execFileSync('git', [
+    '-c', 'user.name=Release Fixture', '-c', 'user.email=release@example.invalid',
+    '-c', 'commit.gpgsign=false', ...args,
+  ], { cwd, encoding: 'utf8' }).trim();
+  return { cwd, git };
+}
+
+const commit = (subject, trailers = [], oid = sha) => ({ sha: oid, subject, trailers });
+const green = { event: 'push', head_branch: 'main', head_sha: sha, status: 'completed', conclusion: 'success' };
+const plan = ({ planRelease }, commits, opts) => planRelease({ baseTag: 'v0.9.4', head: sha, commits, ci: green, ...opts });
+
+test('fixes, performance changes, and reverts bump the patch', async () => {
+  const p = await policy();
+  for (const subject of ['fix(roam): link status', 'perf: shrink the bundle', 'Revert "change status"']) {
+    assert.equal(plan(p, [commit(subject)]).tag, 'v0.9.5');
+  }
+});
+
+test('features and breaking changes bump the minor', async () => {
+  const p = await policy();
+  for (const change of [commit('feat: add colors'), commit('refactor!: change the inputs'),
+    { ...commit('refactor(api): change the inputs'), breaking: true }]) {
+    assert.equal(plan(p, [change]).tag, 'v0.10.0');
+  }
+});
+
+test('an override changes the bump, not release eligibility', async () => {
+  const p = await policy();
+  assert.equal(plan(p, [commit('feat: add colors')], { bump: 'patch' }).tag, 'v0.9.5');
+  assert.equal(plan(p, [commit('fix: retain state')], { bump: 'minor' }).tag, 'v0.10.0');
+  assert.equal(plan(p, [commit('chore: tidy files')], { bump: 'minor' }).skip, 'no user-facing changes');
+  assert.throws(() => plan(p, [commit('fix: retain state')], { bump: 'major' }), /bump/i);
+});
+
+test('live cadence needs unreleased user changes and successful push CI for the exact main SHA', async () => {
+  const p = await policy();
+  assert.equal(plan(p, []).skip, 'no commits since v0.9.4');
+  assert.equal(plan(p, [commit('test: cover the registry'), commit('docs: fix a typo')]).skip, 'no user-facing changes');
+  assert.equal(plan(p, [commit('fix: retain state')]).skip, undefined);
+  for (const ci of [null, { ...green, conclusion: 'failure' }, { ...green, status: 'queued' },
+    { ...green, event: 'workflow_dispatch' }, { ...green, head_sha: second }, { ...green, head_branch: 'feature' }]) {
+    assert.match(plan(p, [commit('fix: retain state')], { ci }).skip, /main push CI/);
+  }
+  const preview = plan(p, [commit('fix: retain state')], { dryRun: true, ci: null });
+  assert.equal(preview.tag, 'v0.9.5');
+  assert.match(preview.wouldSkip, /main push CI/);
+});
+
+test('Git extracts real trailers, excludes the candidate tag, and finds the added roaming guide', async (t) => {
+  const { cwd, git } = fixture(t);
+  const { previousTag, readHistory, addsRoamingGuide } = await history();
+  git('init', '-q');
+  git('commit', '--allow-empty', '-m', 'Initial commit');
+  git('tag', 'v0.9.4');
+  git('tag', 'v-preview');
+  git('commit', '--allow-empty', '-m', 'fix(roam): repair reconnect', '-m',
+    'Release-note: This prose is not a trailer.\n\nSee the change below.', '-m',
+    'Release-note: Reconnect from the pane\n after a network interruption.\nBREAKING CHANGE: Old peers must upgrade.');
+  mkdirSync(join(cwd, 'docs/guide'), { recursive: true });
+  writeFileSync(join(cwd, 'docs/guide/roaming-upgrade.md'), 'Upgrade steps.\n');
+  git('add', 'docs/guide/roaming-upgrade.md');
+  git('commit', '-m', 'docs(roam): add the upgrade guide');
+  git('tag', '-a', 'v0.10.0', '-m', 'Release');
+  assert.equal(previousTag('HEAD', 'v0.10.0', cwd), 'v0.9.4');
+  const changes = readHistory('v0.9.4', 'HEAD', cwd);
+  assert.equal(changes.length, 2);
+  assert.deepEqual(changes[1].trailers, ['Reconnect from the pane after a network interruption.']);
+  assert.equal(changes[1].breaking, true);
+  assert.equal(addsRoamingGuide('v0.9.4', 'HEAD', cwd), true);
+  assert.equal(addsRoamingGuide('v0.10.0', 'HEAD', cwd), false);
+});
+
+test('notes preserve highlight wording, group changes, and link to the merged PR when GitHub has one', async () => {
+  const { renderNotes, mergedPullNumbers } = await notes();
+  const prs = mergedPullNumbers({ c0: { associatedPullRequests: { nodes: [
+    { number: 31, state: 'CLOSED', baseRefName: 'main' },
+    { number: 15, state: 'MERGED', baseRefName: 'feature' },
+    { number: 42, state: 'MERGED', baseRefName: 'main' },
+  ] } }, c1: { associatedPullRequests: { nodes: [] } } }, [sha, second]);
+  const markdown = renderNotes({ tag: 'v0.10.0', repo, commits: [
+    commit('feat(herdr): open a saved pane (#31)', ['Open a saved pane with one key.']),
+    commit('fix(roam): restore the active session', [], second),
+    commit('perf: reduce startup work', [], third),
+    commit('test(herdr): cover saved panes'), commit('docs(roam): document the guard'),
+    commit('fix(memory): retain context'), commit('feat(agents): inspect runs'),
+    commit('feat(ui): add a compact header'), commit('feat(search): find earlier replies'), commit('fix: keep the current mode'),
+  ], prs, roamingGuide: true });
+  assert.match(markdown, /^# Spider v0\.10\.0\n\nOpen a saved pane with one key\. (?:[^\n]+)\.\n\n## Highlights/m);
+  assert.match(markdown, /## Highlights\n\n- Open a saved pane with one key\./);
+  assert.match(markdown, /## Herdr\n\n- Open a saved pane\. \[Commit [a-f]+\]\(https:\/\/github\.com\/example\/spider\/commit\/a{40}\) · \[PR #42\]\(https:\/\/github\.com\/example\/spider\/pull\/42\)/);
+  assert.match(markdown, /## Roaming \(preview\)\n\n- Restore the active session\./);
+  for (const heading of ['Performance', 'Memory and learning', 'Subagents', 'Interface', 'Search and execution', 'Fixes']) {
+    assert.ok(markdown.includes(`## ${heading}\n`));
+  }
+  assert.match(markdown, /Maintenance: 2 commits\./);
+  assert.doesNotMatch(markdown, /Cover saved panes|pull\/31|pull\/15/);
+  assert.match(markdown, /pi install npm:@guru-irl\/spider@https:\/\/github\.com\/example\/spider\/releases\/latest\/download\/guru-irl-spider\.tgz/);
+  assert.match(markdown, /pi update npm:/);
+  assert.match(markdown, /If you use roaming, upgrade every machine together\./);
+  assert.match(markdown, /\/blob\/v0\.10\.0\/docs\/guide\/roaming-upgrade\.md/);
+});
+
+test('notes escape Markdown and omit emoji, absolute local paths, and host addresses', async () => {
+  const { renderNotes } = await notes();
+  const markdown = renderNotes({ tag: 'v0.10.0', repo, commits: [
+    commit('fix: retain [mode] at /home/sample/private ☀️'),
+    commit('feat: read https://private.example/path', ['Use the [local] mode at build-42.internal. 🔧']),
+  ] });
+  assert.match(markdown, /Retain \\\[mode\\\] at \[omitted\]\. /);
+  assert.match(markdown, /Use the \\\[local\\\] mode at \[omitted\]\./);
+  assert.doesNotMatch(markdown, /private\.example|build-42\.internal|\/home\/sample|☀|🔧/u);
+});
+
+test('long release notes keep the full grouped history available as an asset', async () => {
+  const { buildReleaseNotes } = await notes();
+  const commits = Array.from({ length: 300 }, (_, i) => commit(`fix(herdr): keep the pane online after reconnecting to a session number ${i}`, [], i.toString(16).padStart(40, 'a')));
+  const { full, body } = buildReleaseNotes({ tag: 'v0.10.0', repo, commits }, 8000);
+  assert.ok(full.length > 8000);
+  assert.ok(body.length < 8000);
+  assert.match(body, /Herdr: 300 changes/);
+  assert.match(body, /releases\/download\/v0\.10\.0\/release-notes\.md/);
+});
+
+test('stamp changes the root package and lock identity without altering dependency versions', async (t) => {
+  const { cwd } = fixture(t);
+  const { stampPackage } = await stamp();
+  const write = (name, value) => writeFileSync(join(cwd, name), `${JSON.stringify(value, null, 2)}\n`);
+  const read = name => JSON.parse(readFileSync(join(cwd, name), 'utf8'));
+  write('package.json', { version: '0.1.0', dependencies: { widget: '^1.2.0' } });
+  write('package-lock.json', { version: '0.1.0', packages: { '': { version: '0.1.0' }, 'node_modules/widget': { version: '1.2.3' } } });
+  assert.throws(() => stampPackage('not-a-tag', cwd), /tag/i);
+  stampPackage('v0.2.0', cwd);
+  stampPackage('v0.2.0', cwd);
+  assert.deepEqual(read('package.json'), { version: '0.2.0', dependencies: { widget: '^1.2.0' } });
+  assert.deepEqual(read('package-lock.json'), { version: '0.2.0', packages: { '': { version: '0.2.0' }, 'node_modules/widget': { version: '1.2.3' } } });
+});

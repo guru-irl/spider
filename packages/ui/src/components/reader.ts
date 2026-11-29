@@ -45,7 +45,7 @@ export class TabbedReader implements Component {
   private tabIndex = 0;
   private readonly scroll: ScrollView;
   private viewport: Viewport | undefined;
-  private content: { width: number; lines: string[] } | undefined;
+  private content: { width: number; lines: readonly string[] } | undefined;
   private grabOffset: number | undefined;
   private tabHits: (Hit & { index: number })[] = [];
   private closeHit: Hit | undefined;
@@ -70,7 +70,7 @@ export class TabbedReader implements Component {
 
   dispose(): void { this.scroll.setScrollbar("hidden"); }
 
-  private updateContent(view: Viewport): string[] {
+  private updateContent(view: Viewport): readonly string[] {
     if (this.content?.width !== view.contentWidth) {
       this.content = { width: view.contentWidth, lines: view.contentWidth > 0 ? this.scroll.render(view.contentWidth) : [] };
     }

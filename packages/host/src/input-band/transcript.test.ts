@@ -19,7 +19,7 @@ const BG = "\x1b[48;2;16;16;18m";
 const INK = "\x1b[38;2;16;16;18m";
 const START = "\x1b]133;A\x07";
 const END = "\x1b]133;B\x07\x1b]133;C\x07";
-const plain = (rows: string[]) => rows.map(stripTerminalSequences).map(row => row.trimEnd());
+const plain = (rows: readonly string[]) => rows.map(stripTerminalSequences).map(row => row.trimEnd());
 const editTool = () => {
   type RegisteredTool = Parameters<ExtensionAPI["registerTool"]>[0];
   const overrides = new Map<string, RegisteredTool>();
@@ -74,7 +74,7 @@ function activate(config: Record<string, unknown> = {}, currentTheme: () => Them
   handlers.get("session_start")?.({}, ctx);
   return () => handlers.get("session_shutdown")?.({ reason: "reload" }, ctx);
 }
-function verifyEdges(rows: string[], width: number, start = "", end = "") {
+function verifyEdges(rows: readonly string[], width: number, start = "", end = "") {
   expect(rows[0]).toBe(`${start}${INK}${"▄".repeat(width)}\x1b[39m`);
   expect(rows.at(-1)).toBe(`${end}${INK}${"▀".repeat(width)}\x1b[39m`);
   expect(rows.every(row => visibleWidth(row) <= width)).toBe(true);

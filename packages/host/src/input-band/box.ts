@@ -5,7 +5,7 @@ export function createHalfBox(paddingX: number, bg: (text: string) => string): B
   const box = new Box(paddingX, 1, bg);
   bindHalfBox(box, () => true);
   const render = box.render;
-  let cache: { rows: string[]; width: number; output: string[] } | undefined;
+  let cache: { rows: readonly string[]; width: number; output: string[] } | undefined;
   box.render = width => {
     const rows = render.call(box, width);
     if (cache?.rows === rows && cache.width === width) return cache.output;

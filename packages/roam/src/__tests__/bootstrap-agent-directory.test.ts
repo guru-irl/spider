@@ -124,7 +124,7 @@ it("requires the configured directory to exist and match the launching process",
   expect(f.run(agent, `PI_CODING_AGENT_DIR=${agent}\n`, false, f.home, f.home, agent).reply.value).toBe("custom");
   mkdirSync(agent, { mode: 0o700 });
   expect(f.run(agent, `PI_CODING_AGENT_DIR=${agent}\n`, false, f.home, f.home, agent).reply.value).toBe("default");
-  expect(f.run(undefined, `PI_CODING_AGENT_DIR=${agent}\n`, false, f.home, f.home, agent).reply.value).toBe("custom");
+  expect(f.run(undefined, `PI_CODING_AGENT_DIR=${agent}\n`, false, f.home, f.home, agent).reply.value).toBe("default");
   expect(f.run(agent, "", false, f.home, f.home, agent).reply.value).toBe("default");
   expect(f.run(agent, "PI_CODING_AGENT_DIR=\n", false, f.home, f.home, agent).reply.value).toBe("default");
   expect(f.run(agent, `PI_CODING_AGENT_DIR=${join(f.home, "other-agent")}\n`, false, f.home, f.home, agent).reply.value).toBe("custom");
@@ -132,6 +132,24 @@ it("requires the configured directory to exist and match the launching process",
   expect(f.run(join(f.home, "wrong"), `PI_CODING_AGENT_DIR=${agent}\n`, false, f.home, f.home, agent).reply.value).toBe("custom");
   expect(f.run(agent, `PI_CODING_AGENT_DIR=${agent}\n`, true, f.home, f.home, agent).reply.value).toBe("unknown");
 }, 5000);
+
+it.each([['unset', undefined], ['empty', '']] as const)("accepts a private configured agent directory with %s exec override", (_label, override) => {
+  const f = fixture(), agent = join(f.home, "custom-agent"); mkdirSync(agent, { mode: 0o700 });
+  expect(f.run(override, "", false, f.home, f.home, agent).reply)
+    .toEqual({ version: 1, kind: "agent-directory", value: "default" });
+  expect(f.run(override, "PI_CODING_AGENT_DIR=~/.pi/agent\n", false, f.home, f.home, agent).reply.value).toBe("custom");
+});
+
+it("accepts a configured exec override that resolves to the same directory", () => {
+  const f = fixture(), agent = join(f.home, "custom-agent"), cwd = join(f.home, "work");
+  mkdirSync(agent, { mode: 0o700 }); mkdirSync(cwd, { mode: 0o700 });
+  expect(f.run("../custom-agent", "", false, f.home, cwd, agent).reply.value).toBe("default");
+});
+
+it("refuses a conflicting exec override for a configured directory", () => {
+  const f = fixture(), agent = join(f.home, "custom-agent"); mkdirSync(agent, { mode: 0o700 });
+  expect(f.run("~/.pi/agent", "", false, f.home, f.home, agent).reply.value).toBe("custom");
+});
 
 it("accepts a repairable configured agent directory without changing it", () => {
   const f = fixture(), agent = join(f.home, "custom-agent"); mkdirSync(agent, { mode: 0o700 }); chmodSync(agent, 0o775);
@@ -150,13 +168,20 @@ it.each(["\u009b", "\u061c", "\u202e"])("does not report a display-spoofing conf
   expect(lstatSync(agent).mode & 0o777).toBe(0o775);
 });
 
-it("does not offer a permission repair for a symlinked configured agent directory", () => {
+it.each([true, false])("refuses a symlinked configured agent directory with exec override present=%s", hasOverride => {
   const f = fixture(), target = join(f.home, "other"), agent = join(f.home, "custom-agent");
   mkdirSync(target, { mode: 0o700 }); chmodSync(target, 0o775); symlinkSync(target, agent);
-  expect(f.run(agent, "", false, f.home, f.home, agent).reply).toEqual({ version: 1, kind: "agent-directory", error: "unsafe-destination",
+  expect(f.run(hasOverride ? agent : undefined, "", false, f.home, f.home, agent).reply).toEqual({ version: 1, kind: "agent-directory", error: "unsafe-destination",
     details: { path: agent, mode: lstatSync(agent).mode & 0o7777, uid: process.getuid!(), problem: "symlink" } });
   expect(lstatSync(target).mode & 0o777).toBe(0o775);
 }, 5000);
+
+it.each([0o720, 0o702])("refuses a writable parent with mode %i and no exec override", mode => {
+  const f = fixture(), parent = join(f.home, "private"), agent = join(parent, "custom-agent");
+  mkdirSync(agent, { recursive: true, mode: 0o700 }); chmodSync(parent, mode);
+  expect(f.run(undefined, "", false, f.home, f.home, agent).reply)
+    .toEqual({ version: 1, kind: "agent-directory", error: "destination-permissions-unsafe", path: parent });
+});
 
 it("names a foreign owner of the configured agent root", () => {
   const f = fixture(), agent = join(f.home, "custom-agent"), uid = process.getuid!() + 1; mkdirSync(agent, { mode: 0o700 }); chmodSync(agent, 0o775);

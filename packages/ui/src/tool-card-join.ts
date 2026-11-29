@@ -4,7 +4,7 @@ type Container = Component & { children: Component[] };
 type MouseEntry = { component: Component; height: number };
 type MouseLayout = { width?: number; children?: MouseEntry[] };
 type ChildLines = { width: number; children: readonly Component[]; parts: readonly (readonly string[])[]; lines: readonly string[] };
-type CachedContainer = { childLines?: ChildLines; handleMouse?: Component["handleMouse"]; [MOUSE_PATCH]?: MousePatch };
+type CachedContainer = { childLines?: ChildLines; render: Component["render"]; handleMouse?: Component["handleMouse"]; [MOUSE_PATCH]?: MousePatch };
 type MousePatch = { layout?: ChildLines };
 const MOUSE_PATCH = Symbol.for("spider.tool-card-join.mouse");
 type CardEdge = (row: string, edge: "top" | "bottom", width: number) => boolean;
@@ -24,7 +24,7 @@ export interface JoinToolCardOptions {
 
 // Pi owns the layout and hit map. Drop only a known spacer between recognized
 // half edges, and keep the original local coordinates for mouse dispatch.
-export function joinToolCards<T extends readonly string[]>(container: { children: Component[]; handleMouse?: Component["handleMouse"] }, rows: T, width: number,
+export function joinToolCards<T extends readonly string[]>(container: { children: Component[]; render: Component["render"]; handleMouse?: Component["handleMouse"] }, rows: T, width: number,
   isTool: (component: Component) => boolean, isEdge: CardEdge, options: JoinToolCardOptions = {}): T | string[] {
   const cached = container as CachedContainer;
   if (cached[MOUSE_PATCH]) cached[MOUSE_PATCH]!.layout = undefined;
@@ -101,7 +101,12 @@ export function joinToolCards<T extends readonly string[]>(container: { children
     if (!patch) {
       patch = {};
       const originalMouse = cached.handleMouse;
+      const originalRender = cached.render;
       Object.defineProperty(cached, MOUSE_PATCH, { value: patch });
+      cached.render = function (this: CachedContainer, width) {
+        patch!.layout = undefined;
+        return originalRender.call(this, width);
+      };
       cached.handleMouse = function (this: CachedContainer, event) {
         const translated = patch!.layout;
         if (!translated || translated.width !== event.width) return originalMouse.call(this, event);

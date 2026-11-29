@@ -5,6 +5,33 @@ import { HerdrError } from '../client/parse.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { bounded, cleanup, deferred, finish, monitorFixture, on, program } from './herdr-monitor-fixture.js';
 
+it('filters control sequences in recovered job notice fields and summary', async () => {
+  const h = await monitorFixture();
+  const first = h.monitor(), handle = await first.start(program, h.owner, on, { background: true });
+  await first.detach(handle.id); h.complete(handle.address);
+  await vi.waitFor(() => expect(h.notices).toHaveLength(1));
+  await first.shutdown('reload'); h.notices.length = 0;
+  const store = createJobStore(h.f.root, h.owner.sessionId), journal = await store.read();
+  const job = journal.jobs[0];
+  const unsafe = 'start\x9b2J\x9dhidden\x9c\x90hidden\x9cend';
+  job.machine = unsafe as typeof job.machine;
+  if (job.phase.kind !== 'finished') throw new Error('Expected finished job');
+  job.phase.address = unsafe as typeof job.phase.address;
+  job.phase.result.reason = unsafe;
+  job.localDirectory = `${h.f.root}/${unsafe}`;
+  job.remoteDirectory = `/fixture/${unsafe}`;
+  job.output = { complete: true, summary: `${unsafe} normal` };
+  job.notice = 'pending'; job.noticeDelivered = false; job.terminalReleased = true; job.settledMarked = true;
+  await store.write(journal);
+  const resumed = h.monitor(); await resumed.activate(h.owner);
+  await vi.waitFor(() => expect(h.notices).toHaveLength(1));
+  const content = h.notices[0].content;
+  expect(content.match(/startend/g)).toHaveLength(6);
+  expect(content).toContain('normal');
+  expect(content).not.toContain('hidden');
+  expect(content).not.toMatch(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/);
+});
+
 it('collects output slower than event readiness without a warning or a stuck finished job', async () => {
   const h = await monitorFixture(); h.early();
   const collect = h.options.outputCollector.collect, entered = deferred(), release = deferred();

@@ -2,10 +2,38 @@ import { describe, it, expect } from "vitest";
 import { renderExecCall, renderExecResult } from "../renderers/exec.js";
 import type { ThemeAdapter } from "../agents/types.js";
 import { visibleWidth } from "@earendil-works/pi-tui";
+import { terminalOutput } from "../renderers/terminal-output.js";
 
 const id: ThemeAdapter = { fg: (_t, s) => s, bg: (_t, s) => s, bold: (s) => s, glyph: "🕸" };
 
 describe("exec renderer", () => {
+  it("keeps the last progress update on each line and preserves CRLF", () => {
+    expect(terminalOutput("10%\r20%\r30%\r\nnext\rfinal\r\nend")).toBe("30%\nfinal\nend");
+    expect(terminalOutput("first\r\nsecond")).toBe("first\nsecond");
+  });
+
+  it("removes conceal without losing other styles or color components", () => {
+    expect(terminalOutput("\x1b[8mvisible \x1b[1;8;31mred\x1b[0m")).toBe("visible \x1b[1;31mred\x1b[0m");
+    expect(terminalOutput("\x1b[38;2;8;20;30mcolor\x1b[0m")).toBe("\x1b[38;2;8;20;30mcolor\x1b[0m");
+    expect(terminalOutput("\x1b[38:2::8:20:30mcolor\x1b[0m")).toBe("\x1b[38:2::8:20:30mcolor\x1b[0m");
+  });
+
+  it("filters command previews and retained or detached paths before rendering", () => {
+    const unsafe = "start\x9b2J\x9dhidden\x9cend";
+    const call = renderExecCall({ kind: "exec", commands: [unsafe] }, { theme: id, width: 200, expanded: true }).join("\n");
+    expect(call).toContain("startend");
+    for (const extra of [
+      { detached: { jobId: "job", jobDir: unsafe, receipt: unsafe } },
+      { retained: { jobDir: unsafe, reason: unsafe, receipt: unsafe } },
+    ]) {
+      const output = renderExecResult({ kind: "exec", commands: [], ok: false, exitCode: null, outLines: 0, ...extra }, { theme: id, width: 200, expanded: true }).join("\n");
+      expect(output).toContain("startend");
+      expect(output).not.toContain("hidden");
+      expect(output).not.toMatch(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/);
+    }
+    expect(call).not.toContain("hidden");
+    expect(call).not.toMatch(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/);
+  });
   it.each(["running", "collapsed", "expanded"])("filters %s output while retaining SGR", mode => {
     const text = "before\x1b]52;c;dGVzdA==\x07\x1b[2J\x1b[31mred\x1b[0m\x1b";
     const details = { kind: "exec" as const, commands: [], ok: true, exitCode: 0, outLines: 1, preview: [text],

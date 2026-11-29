@@ -88,6 +88,8 @@ jobs:
           sha256sum "$TARBALL" guru-irl-spider.tgz > SHA256SUMS
 
       - name: Smoke-test the package installed by pi
+        env:
+          PREVIEW_TAG: ${{ inputs.preview_tag }}
         run: |
           # Use the same pi version as CI, without rebuilding the checkout.
           npm ci --ignore-scripts
@@ -97,6 +99,10 @@ jobs:
           mkdir -p "$SMOKE/home" "$SMOKE/tmp" "$SMOKE/project"
           export HOME="$SMOKE/home" TMPDIR="$SMOKE/tmp" PI_CODING_AGENT_DIR="$SMOKE/home/.pi/agent"
           unset PI_SUBAGENT_CHILD ONNXRUNTIME_NODE_INSTALL ONNXRUNTIME_NODE_INSTALL_CUDA
+          if [ -n "$PREVIEW_TAG" ]; then
+            bash "$CHECKOUT/scripts/release/probe-registry.sh" "$CHECKOUT" "$TARBALL" "$SMOKE"
+            exit
+          fi
           cd "$SMOKE/project"
           "$CHECKOUT/node_modules/.bin/pi" install --no-approve "npm:@guru-irl/spider@file:$TARBALL"
           node "$CHECKOUT/scripts/release/runtime-lock.mjs" "$PI_CODING_AGENT_DIR/npm"

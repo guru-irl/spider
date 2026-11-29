@@ -6,9 +6,10 @@
 import type { ToolExecutionComponent, AssistantMessageComponent, ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { type Spacer, type Component, type Markdown, type TUI, type TuiMouseEvent, type TuiMouseEventResult, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import type { Token } from "marked";
-import { icon, REPLY_FRAME as FRAME, type IconStyle } from "@spider/ui";
+import { icon, isHalfEdge, REPLY_FRAME as FRAME, type IconStyle } from "@spider/ui";
 import { layoutBlocks, markBlockEnd, replyTarget, sourceBoundaries, stripBlockMarkers, type BlockLayout, type CopyTarget } from "./block-layout.js";
 import { formatMessageTime } from "../message-time.js";
+import { isSpiderMessageOrEntry } from "../input-band/card-identity.js";
 
 type Format = "text" | "md";
 type Hit = { row: number; start: number; end: number; target: CopyTarget; format: Format };
@@ -260,13 +261,13 @@ function clearHover(state: State): void {
   state.options.requestRender();
 }
 
-type SpacingPatch = { suppress: (width: number) => boolean; skipped: boolean };
+type SpacingPatch = { suppress: (width: number, rows?: string[]) => boolean; skipped: boolean };
 const SPACING = Symbol.for("spider.copy-buttons.spacing");
 type SpacedComponent = Component & { [SPACING]?: SpacingPatch };
 
-// A following tool owns its leading spacer, and Pi inserts a sibling spacer
+// Tools and Spider cards own leading spacers; Pi inserts a sibling spacer
 // before user messages. Suppress only the row already supplied by a reply.
-function patchFollowingSpace(component: SpacedComponent, suppress: (width: number) => boolean): void {
+function patchFollowingSpace(component: SpacedComponent, suppress: (width: number, rows?: string[]) => boolean): void {
   const existing = component[SPACING];
   if (existing) { existing.suppress = suppress; return; }
   const patch: SpacingPatch = { suppress, skipped: false };
@@ -274,7 +275,7 @@ function patchFollowingSpace(component: SpacedComponent, suppress: (width: numbe
   const render = component.render;
   component.render = function (width) {
     const lines = render.call(this, width);
-    patch.skipped = patch.suppress(width) && lines.length > 0 && stripTerminalSequences(lines[0]).trim() === "";
+    patch.skipped = patch.suppress(width, lines) && lines.length > 0 && stripTerminalSequences(lines[0]).trim() === "";
     return patch.skipped ? lines.slice(1) : lines;
   };
   const handleMouse = component.handleMouse;
@@ -329,12 +330,15 @@ function reconcileTranscriptSeams(tui: TUI, host: CopyButtonsHost, state: State)
       const leading = current instanceof host.AssistantMessageComponent && !next
         ? (current as unknown as AssistantInternals).contentContainer?.children?.[0]
         : undefined;
-      const spaced = current instanceof host.Spacer || current instanceof host.ToolExecutionComponent
+      const spider = isSpiderMessageOrEntry(current);
+      const first = (current as Component & { children?: Component[] }).children?.[0];
+      const spaced = current instanceof host.Spacer || current instanceof host.ToolExecutionComponent || spider && first instanceof host.Spacer
         ? current : leading instanceof host.Spacer ? leading : undefined;
       if (spaced) {
-        patchFollowingSpace(spaced, width => {
+        patchFollowingSpace(spaced, (width, rows) => {
           const index = children.indexOf(current);
-          return state.enabled && state.options.isFullscreen() && width >= 3 && index > 0 && !!previousBoundary(children, index);
+          return state.enabled && state.options.isFullscreen() && width >= 3 && index > 0 && !!previousBoundary(children, index) &&
+            (!spider || !!rows && rows.length > 1 && isHalfEdge(rows[1]!, "top", width));
         });
       }
     }

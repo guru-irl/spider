@@ -39,13 +39,14 @@ host selection method is not recognized, leave Pi's selection unchanged.
 ## Card layout
 
 1. Pi owns the transcript spacer and the default tool box. Notification renderers
-   return their box without another spacer. Consecutive tool cards with half
-   edges have no blank row between them, including across empty assistant turns.
-   Keep the spacer between a tool card and visible or unboxed content. Use Pi's
-   `outputPad` when supplied. The fallback is one column.
-   Replace blank top and bottom padding with half edges; remove blank content
-   rows next to the edges. Keep one cell of fill on each side by default, with
-   no outline.
+   return their box without another spacer. Join adjacent half edges of tool,
+   Spider notification, organism, and compaction cards, including across empty
+   assistant turns. Join a Spider card to the half-edged sent-message band too.
+   Keep Pi's spacing around plain or unboxed content. In fullscreen, a reply's
+   copy outline shares its seam with the next Spider card. Use Pi's `outputPad`
+   when supplied. The fallback is one column. Replace blank top and bottom
+   padding with half edges. Remove blank content rows next to the edges. Keep
+   one cell of fill on each side by default, with no outline.
 2. A title is `<logo> <bold command>[ · details]`. Do not add `spider` to the
    title. Italics identify agent roles only, including roles in rows and overlays.
 3. Align status markers under the logo. Align detail rows under the title text,
@@ -111,9 +112,15 @@ configured machine alias. A collapsed message shows a one-line preview aligned
 with the title text. An expanded message wraps the body at the same indent and
 adds dim details. Reply details do not show message IDs.
 
+### Organism card
+
+Put the status and the memory, skill, and todo counts on one summary row. Put
+the review instruction below the summary when there is staged work.
+
 ### Compaction cards
 
-Use the moon in place of the spider logo. Show the context before compaction
+Use the moon in place of the spider logo. Align the title and body with the
+other cards, including the Nerd Font pad cell. Show the context before compaction
 and Pi's estimate for the summary alone as two bars on the same scale. Round to
 an eighth of a cell so a small summary does not fill a whole cell. The summary
 estimate does not include the retained conversation. Show billing in a dim row

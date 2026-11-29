@@ -2,11 +2,11 @@
 // Copyright (c) 2026 Gurupungav Narayanan
 import { PANE_ENDPOINT_BOOTSTRAP, PANE_SETUP_REPAIR } from '../../../herdr/src/panes/bootstrap.js';
 export { PANE_ENDPOINT_BOOTSTRAP };
-import { realpath, lstat, readFile, readdir, unlink } from 'node:fs/promises';
+import { realpath, lstat, readFile, readdir, rename, unlink } from 'node:fs/promises';
 import type { Stats } from 'node:fs';
 import { join, isAbsolute } from 'node:path';
 import { privateDirectory, readPrivateJson, syncStateDirectory, writePrivateJson, withProcessLock } from '../../../herdr/src/sessions/registry.js';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
@@ -20,6 +20,14 @@ export class PaneInstallationPermissionsError extends HerdrError {
   constructor(paths: readonly string[]) {
     super('pane-installation-unsafe', 'Endpoint package permissions allow other users to write');
     this.repair = 'chmod go-w ' + paths.map(path => "'" + path.replaceAll("'", "'\"'\"'") + "'").join(' ');
+  }
+}
+export class PaneInstallationCorruptError extends HerdrError {
+  readonly repair: string;
+  constructor(path: string) {
+    const repair = `Remove ${JSON.stringify(path)} and rerun spider herdr setup.`;
+    super('pane-endpoint-build-mismatch', `Staged endpoint has an incorrect digest. ${repair}`);
+    this.repair = repair;
   }
 }
 const digestPattern = /^[a-f0-9]{64}$/;
@@ -126,6 +134,12 @@ export async function stagePaneEndpointInstallation(globalRoot: string, packageR
     await ensureStateDirectory(directory, 0o700);
     let exists = true;
     try { await owned(staged, false, 0o600); } catch (error) { if (!isMissing(error)) throw error; exists = false; }
+    if (exists && sha256(await readFile(staged)) !== digest) {
+      try { await rename(staged, `${staged}.quarantine-${randomUUID()}`); }
+      catch { throw new PaneInstallationCorruptError(staged); }
+      await syncStateDirectory(directory);
+      exists = false;
+    }
     // All publishers hold this lock. Rename a synced private temp only when this digest is absent.
     if (!exists) { await atomicWrite(staged, bytes, 0o600, undefined, true); writes.push(staged); }
     await owned(staged, false, 0o600);
@@ -150,6 +164,12 @@ export async function stagePaneEndpointInstallation(globalRoot: string, packageR
     return writes;
   });
 }
+async function inspectStagedDigest(root: string, digest: string): Promise<void> {
+  const directory = join(root, 'endpoints'), staged = join(root, endpointFile(digest));
+  try { await owned(directory, true, 0o700); await owned(staged, false, 0o600); }
+  catch (error) { if (isMissing(error)) return; throw error; }
+  if (sha256(await readFile(staged)) !== digest) throw new PaneInstallationCorruptError(staged);
+}
 /** Read-only admission probe, using the same installed endpoint path as runtime calls. */
 export async function probeLocalPaneEndpoint(globalRoot: string, packageRoot: string): Promise<void> {
   let canonical: string;
@@ -159,9 +179,16 @@ export async function probeLocalPaneEndpoint(globalRoot: string, packageRoot: st
   const root = join(globalRoot, 'herdr');
   await owned(root, true);
   const current = await readInstallation(join(root, 'installation.json'));
+  const build = await readFile(sourceEndpoint(canonical)).catch(error => {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  });
+  const buildDigest = build && sha256(build);
+  if (buildDigest) await inspectStagedDigest(root, buildDigest);
   if (!current?.endpoint) throw missingInstallation();
   const digest = recordedDigest(current);
   if (current.packageRoot !== canonical || !digest) throw new HerdrError('pane-endpoint-build-mismatch', `Endpoint registration differs. ${PANE_SETUP_REPAIR}`);
+  if (digest !== buildDigest) await inspectStagedDigest(root, digest);
   try {
     const { stdout } = await promisify(execFile)(process.execPath, ['-e', PANE_ENDPOINT_BOOTSTRAP, digest, '1', JSON.stringify({ version: 1, op: 'handshake', protocol: 1, buildDigest: digest })], { env: { ...process.env, SPIDER_GLOBAL_ROOT: globalRoot }, timeout: 5000, maxBuffer: 1024 * 1024 });
     const reply = JSON.parse(stdout);
@@ -173,9 +200,5 @@ export async function probeLocalPaneEndpoint(globalRoot: string, packageRoot: st
     if (PANE_INSTALLATION_REFUSALS.includes(code as never)) throw new HerdrError(String(code), `Installed endpoint admission refused. ${PANE_SETUP_REPAIR}`);
     throw new HerdrError('pane-endpoint-inspection-unavailable', 'Endpoint admission could not be inspected');
   }
-  const build = await readFile(sourceEndpoint(canonical)).catch(error => {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
-    throw error;
-  });
-  if (build && sha256(build) !== digest) throw new HerdrError('pane-endpoint-stale', 'Pane endpoint is older than the installed build');
+  if (buildDigest && buildDigest !== digest) throw new HerdrError('pane-endpoint-stale', 'Pane endpoint is older than the installed build');
 }

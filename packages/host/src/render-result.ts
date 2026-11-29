@@ -24,6 +24,7 @@ import { toToolResult } from "./result";
 import { makeRunCostFormatter } from "./run-credits";
 import { restoreExecDetails } from "./exec-session-storage";
 import { piTheme } from "./agents/theme-adapter";
+import { renderDecisionResult } from "./decisions/card-body.js";
 
 interface T { fg(tok: string, s: string): string; bold(s: string): string; italic(s: string): string; bg(tok: string, s: string): string; strong(s: string, color?: string): string; iconStyle?: IconStyle; modelName?: (model: string) => string | undefined; roleTint?: ThemeAdapter["roleTint"]; pill?: ThemeAdapter["pill"]; }
 
@@ -722,7 +723,7 @@ function renderSpiderResultBody(
   switch (action) {
     case "ask":
     case "status":
-      return textComponent(result, expanded);
+      return renderDecisionResult(action, context?.args?.op, details, result?.content, expanded, t);
     case "run":
       return renderRun(t, details, expanded, context?.formatRunCost);
     case "exec":
@@ -994,7 +995,7 @@ export function renderSubagentDone(message: any, options: NotificationOptions, t
     },
     invalidate: () => detail.invalidate?.(),
   }, true));
-  return cachedLines(width => box.render(width), () => box.invalidate(),
+  return cachedLines(width => box.render(width).slice(), () => box.invalidate(),
     modelName && run.model ? () => modelName(run.model!) : undefined);
 }
 
@@ -1038,7 +1039,7 @@ export function renderCommandOutput(message: any, options: NotificationOptions, 
   const runDetails = normalized.details as { runs?: RunLike[]; run?: RunLike } | undefined;
   const runs: RunLike[] = args.action === "run" ? Array.isArray(runDetails?.runs) ? runDetails.runs
     : runDetails?.run ? [runDetails.run] : [] : [];
-  return cachedLines(width => box.render(width), () => box.invalidate(),
+  return cachedLines(width => box.render(width).slice(), () => box.invalidate(),
     modelName && runs.length ? () => JSON.stringify(runs.map(run => run.model ? modelName(run.model) : undefined)) : undefined);
 }
 
@@ -1072,7 +1073,7 @@ export function renderOrganismEntry(entry: unknown, options: NotificationOptions
     },
     invalidate() {},
   }));
-  return cachedLines(width => box.render(width), () => box.invalidate());
+  return cachedLines(width => box.render(width).slice(), () => box.invalidate());
 }
 
 /** Transcript renderer for `spider.escalation`. The full summary is always visible. */
@@ -1091,5 +1092,5 @@ export function renderEscalationMessage(message: any, options: NotificationOptio
     render: (w: number) => restoreCardBackground(renderEscalation(escalationDetails, { theme: th, width: w }), theme, background),
     invalidate() {},
   }));
-  return cachedLines(width => box.render(width), () => box.invalidate());
+  return cachedLines(width => box.render(width).slice(), () => box.invalidate());
 }

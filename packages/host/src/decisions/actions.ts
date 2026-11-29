@@ -12,7 +12,12 @@ type ClosedDecisionSummary =
   | Pick<AnsweredDecision, "id" | "title" | "state" | "answer" | "note">
   | Pick<WithdrawnDecision, "id" | "title" | "state" | "withdrawReason">;
 type DecisionList = { open: OpenDecision[]; closed: ClosedDecisionSummary[] };
-type DecisionReceipt = { id: DecisionId; state: "open" | "withdrawn" };
+type OpenReceipt = Pick<OpenDecision, "id" | "state" | "title" | "waiting" | "options" | "recommended">;
+type DecisionReceipt = OpenReceipt | Pick<WithdrawnDecision, "id" | "state">;
+
+function openReceipt({ id, state, title, waiting, options, recommended }: OpenDecision): OpenReceipt {
+  return { id, state, title, waiting, options, ...(recommended ? { recommended } : {}) };
+}
 export type DecisionRefusal = { error: string; field?: string };
 export type DecisionToolResult = DecisionRefusal | { text: string; details: DecisionReceipt | DecisionList | StoredStatus | null };
 
@@ -127,13 +132,13 @@ export function executeDecisionAction(args: SpiderArgs, access: DecisionAccess):
         if (!canPost) return { error: DECISION_NO_UI };
         const decision = store.post(validateDecisionFields(decisionFieldsOf(args)));
         onChange({ kind: "posted", decision });
-        return { text: `Posted ${decision.id}: ${decision.title}`, details: { id: decision.id, state: decision.state } };
+        return { text: `Posted ${decision.id}: ${decision.title}`, details: openReceipt(decision) };
       }
       case "update": {
         // The store parses this patch against the current row in the same write transaction.
         const decision = store.update(decisionId(args.id), decisionFieldsOf(args) as DecisionPatch);
         onChange({ kind: "updated", decision });
-        return { text: `Updated ${decision.id}: ${decision.title}`, details: { id: decision.id, state: decision.state } };
+        return { text: `Updated ${decision.id}: ${decision.title}`, details: openReceipt(decision) };
       }
       case "withdraw": {
         const decision = store.withdraw(decisionId(args.id), decisionText(args.reason, "reason"));

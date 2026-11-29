@@ -6,7 +6,7 @@ import { renderSpiderCall, renderSpiderResult, renderSubagentDone } from "../ren
 const theme = {};
 const longTask = "Read the release instructions and check the package manifest against all generated files before reporting missing entries and the paths needed to repair the build.";
 const run = { name: "build", agent: "worker", status: "running", task: longTask };
-const plain = (lines: string[]) => lines.map(line => stripTerminalSequences(line).trimEnd());
+const plain = (lines: readonly string[]) => lines.map(line => stripTerminalSequences(line).trimEnd());
 const result = (details: unknown, expanded = false, style: IconStyle = "text") =>
   plain(renderSpiderResult({ details }, { expanded }, theme, { args: { action: "run" }, iconStyle: style }).render(50));
 

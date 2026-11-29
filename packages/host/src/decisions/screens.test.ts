@@ -6,11 +6,12 @@ import {
   CustomEditor, InteractiveMode, SessionManager, getSelectListTheme, initTheme,
   type ExtensionAPI, type ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
-import { Text, TuiAltScreen, VStack, getKeybindings, matchesKey, stripTerminalSequences, visibleWidth, type Component, type KeyId, type Terminal } from "@earendil-works/pi-tui";
+import { Container, Text, TuiAltScreen, TuiMainScreen, VStack, getCapabilities, getKeybindings, matchesKey, setCapabilities, stripTerminalSequences, visibleWidth, type Component, type KeyId } from "@earendil-works/pi-tui";
 import { openProject, paths, resolveProject } from "@spider/db-core";
-import { AgentFooter, AgentStore, type DockLink, type RunRow, type ThemeAdapter } from "@spider/ui";
+import { AgentFooter, AgentStore, coverTranscript, type DockLink, type RunRow, type ThemeAdapter } from "@spider/ui";
 import { afterEach, expect, it, vi } from "vitest";
 import { accentFixtureTheme } from "../__tests__/fixtures/accent-theme";
+import { FakeTerminal, transcriptTestImage } from "../__tests__/fixtures/agents-tui";
 import { createHostSessionFixture, hostUnitPorts } from "../__tests__/fixtures/pi-events";
 import { configValues, controlConfig } from "../control";
 import spiderExtension from "../extension";
@@ -43,7 +44,7 @@ function fixtureFolder(): string {
 
 type Tool = { name: string; description: string; execute(id: string, args: Record<string, unknown>, signal: undefined, update: undefined, ctx: unknown): Promise<{ details: unknown; isError: boolean }> };
 async function mount(
-  options: { mode?: "rpc" | "tui"; showFooter?: boolean; shortcut?: string; statusKey?: string } = {},
+  options: { mode?: "rpc" | "tui"; showFooter?: boolean; shortcut?: string; statusKey?: string; images?: "kitty" | null } = {},
   previous?: { cwd: string; session: SessionManager },
 ) {
   vi.stubEnv("PI_SUBAGENT_CHILD", "");
@@ -59,13 +60,12 @@ async function mount(
   const widget = new VStack([]);
   type Widget = Component & { dispose?(): void };
   let currentWidget: Widget | undefined;
-  let input: (data: string) => void = () => {};
-  let columns = 80;
-  const terminal: Terminal = {
-    get columns() { return columns; }, rows: 34, kittyProtocolActive: false,
-    start: handler => { input = handler; }, stop() {}, write() {}, hideCursor() {}, showCursor() {},
-    moveBy() {}, clearLine() {}, clearFromCursor() {}, clearScreen() {}, setTitle() {}, setProgress() {}, setProgramStatus() {}, drainInput: async () => {},
-  };
+  if (options.images !== undefined) {
+    const caps = getCapabilities();
+    setCapabilities({ ...caps, images: options.images });
+    cleanups.push(() => setCapabilities(caps));
+  }
+  const terminal = new FakeTerminal(80, 34);
   const tui = new TuiAltScreen(terminal, false);
   initTheme("dark", false);
   const theme = accentFixtureTheme();
@@ -80,8 +80,14 @@ async function mount(
   editor.setText("unfinished reply");
   editor.handleInput("\x1b[H");
   for (let column = 0; column < 4; column++) editor.handleInput("\x1b[C");
+  const transcript = new Container();
+  transcript.addChild(new Text("Transcript", 0, 0));
+  if (options.images !== undefined) {
+    transcript.addChild(new Text("\n\n\nA pasted image:", 0, 0));
+    transcript.addChild(transcriptTestImage());
+  }
   tui.setLayoutRoot(new VStack([
-    { component: new Text("Transcript", 0, 0), basis: 0, grow: 1, shrink: 1, minSize: 1 },
+    { component: transcript, basis: 0, grow: 1, shrink: 1, minSize: 1 },
     { component: widget, basis: "auto", grow: 0, shrink: 1, minSize: 0 },
     { component: editor, basis: "auto", grow: 0, shrink: 1, minSize: 3 },
   ]));
@@ -126,14 +132,100 @@ async function mount(
   cleanups.push(stop);
   await emit("session_start", previous ? "reload" : "startup");
   return {
-    overlays, keys, commands, editor, fixture, tool, stop, notices, cwd, session, send: (data: string) => input(data),
+    overlays, keys, commands, editor, fixture, tool, stop, notices, cwd, session, terminal, tui, transcript, send: (data: string) => terminal.send(data),
     run: (args: Record<string, unknown>) => tool.execute("decision-fixture", args, undefined, undefined, ctx),
-    rawScreen(width = 80) { columns = width; tui.renderNow(); return tui.getScreenLines(); },
+    rawScreen(width = 80) { if (terminal.columns !== width) terminal.resize(width, terminal.rows); tui.renderNow(); return tui.getScreenLines(); },
     screen() { tui.renderNow(); return tui.getScreenLines().map(stripTerminalSequences); },
-    mouse(x: number, y: number, release = false, code = 0) { input(`\x1b[<${code};${x + 1};${y + 1}${release ? "m" : "M"}`); },
+    mouse(x: number, y: number, release = false, code = 0) { terminal.send(`\x1b[<${code};${x + 1};${y + 1}${release ? "m" : "M"}`); },
     offTarget() { return currentWidget?.handleMouse?.({ type: "press", button: "left", x: 2, y: 0, screenX: 2, screenY: 0, width: 80, height: 1, shift: false, alt: false, ctrl: false }); },
   };
 }
+
+it.each([["status", "Status"], ["decisions", "Decisions"]] as const)(
+  "hides a transcript image while /%s covers it and restores it on close", async (command, title) => {
+    const app = await mount({ images: "kitty" });
+    const { terminal } = app;
+    if (command === "status") expect((await app.run(setStatus)).isError).toBe(false);
+    app.rawScreen();
+    const originalPlacement = terminal.kittyPlacements.get(42);
+    expect(originalPlacement).toMatchObject({ col: 0, rows: 7 });
+    void app.commands.get(command)!();
+    await Promise.resolve();
+    const rows = app.rawScreen();
+    const openPlacements = [...terminal.kittyPlacements.values()];
+    if (command === "status" && process.env.SPIDER_SCREEN_IMAGE_FRAMES) {
+      writeFileSync(process.env.SPIDER_SCREEN_IMAGE_FRAMES, JSON.stringify({ rows, placements: openPlacements, width: terminal.columns }));
+    }
+    expect(openPlacements).toEqual([]);
+    expect(terminal.screen().join("\n")).toContain(title);
+    app.send("\x1b");
+    app.rawScreen();
+    expect(terminal.kittyPlacements.get(42)).toEqual(originalPlacement);
+    expect(terminal.screen().join("\n")).toContain("A pasted image:");
+  },
+);
+
+it("keeps new images hidden until the last visible cover is gone", async () => {
+  const app = await mount({ images: "kitty" });
+  const panel = () => coverTranscript(app.tui, { render: () => ["A covering view"], invalidate() {} });
+  const first = app.tui.showOverlay(panel());
+  const second = app.tui.showOverlay(panel());
+  app.rawScreen();
+  expect(app.terminal.kittyPlacements.size).toBe(0);
+
+  first.setHidden(true);
+  app.transcript.addChild(transcriptTestImage(43, 2));
+  app.rawScreen();
+  expect(app.terminal.kittyPlacements.size).toBe(0);
+
+  second.hide();
+  app.rawScreen();
+  expect([...app.terminal.kittyPlacements.keys()]).toEqual([42, 43]);
+  first.setHidden(false);
+  app.rawScreen();
+  expect(app.terminal.kittyPlacements.size).toBe(0);
+  first.hide();
+  app.rawScreen();
+  expect([...app.terminal.kittyPlacements.keys()]).toEqual([42, 43]);
+});
+
+it("hides images that extend down into the regular viewport from scrollback", () => {
+  const caps = getCapabilities();
+  setCapabilities({ ...caps, images: "kitty" });
+  cleanups.push(() => setCapabilities(caps));
+  const terminal = new FakeTerminal(80, 10);
+  const tui = new TuiMainScreen(terminal);
+  tui.addChild(transcriptTestImage(41, 2));
+  tui.addChild(transcriptTestImage(42));
+  tui.addChild(new Text("1\n2\n3\n4\n5", 0, 0));
+  tui.start();
+  cleanups.push(() => tui.stop({ preserveScreen: true }));
+  tui.renderNow();
+  const original = { ...terminal.kittyPlacements.get(42) };
+  expect(original).toMatchObject({ row: -2, rows: 7 });
+  expect(terminal.kittyPlacements.has(41)).toBe(false);
+
+  const handle = tui.showOverlay(coverTranscript(tui, { render: () => ["A covering view"], invalidate() {} }));
+  tui.renderNow();
+  expect(terminal.kittyPlacements.size).toBe(0);
+  expect(terminal.screen().join("\n")).toContain("A covering view");
+  handle.hide();
+  tui.renderNow();
+  expect(terminal.kittyPlacements.get(42)).toEqual(original);
+});
+
+it("opens and closes covering views without sending image commands to a text-only terminal", async () => {
+  const app = await mount({ images: null });
+  expect(app.screen().join("\n")).toContain("image/png");
+  for (const command of ["status", "decisions"]) {
+    void app.commands.get(command)!();
+    await Promise.resolve();
+    app.rawScreen();
+    app.send("\x1b");
+    app.rawScreen();
+  }
+  expect(app.terminal.writes.join("")).not.toMatch(/\x1b(?:_G|\]1337;File=)/u);
+});
 
 const alt = process.platform === "darwin" ? "Option" : "Alt";
 
@@ -163,11 +255,11 @@ it("opens the same Decisions overlay from CSI-u and the dock link", async () => 
   await Promise.resolve();
   expect(app.screen()).toEqual(overlay);
   expect(app.overlays).toHaveLength(2);
-  expect(dock[y]?.trimEnd()).toContain(`1 open decision (${hint})`);
+  expect(dock[y]?.trimEnd()).toMatch(/1 open decision$/u);
   expect(overlay.at(-2)?.trimEnd()).toContain(`Open from chat: ${hint}`);
 });
 
-it.each(["alt+k", "off"])("keeps dock and screen hints in sync with %s", async shortcut => {
+it.each(["alt+k", "off"])("shows the configured Decisions hint only inside the screen (%s)", async shortcut => {
   const app = await mount({ shortcut });
   expect((await app.run(post)).isError).toBe(false);
   const dock = app.screen().find(row => row.includes("1 open decision"));
@@ -178,13 +270,11 @@ it.each(["alt+k", "off"])("keeps dock and screen hints in sync with %s", async s
   await Promise.resolve();
   const screen = app.screen();
   expect(screen.join("\n")).toContain("Decisions · 1 open");
-  expect(dock).not.toContain(`${alt}+Shift+D`);
+  expect(dock?.trimEnd()).toMatch(/1 open decision$/u);
   expect(screen.join("\n")).not.toContain(`${alt}+Shift+D`);
   if (shortcut === "off") {
-    expect(dock?.trimEnd()).toMatch(/1 open decision$/u);
     expect(screen.join("\n")).not.toContain("Open from chat:");
   } else {
-    expect(dock).toContain(`1 open decision (${alt}+K)`);
     expect(screen.at(-2)?.trimEnd()).toContain(`Open from chat: ${alt}+K`);
   }
 });
@@ -196,7 +286,7 @@ it("clicks only the right-aligned link and keeps the editor", async () => {
   expect(app.keys.has("alt+d")).toBe(false);
   expect(app.tool.description).toMatch(/Post a decision instead of asking the same question in chat/u);
   expect((await app.run(post)).details).toMatchObject({ id: "D1" });
-  expect(app.screen().find(row => row.includes("1 open decision"))).toContain(`1 open decision (${alt}+Shift+D)`);
+  expect(app.screen().find(row => row.includes("1 open decision"))?.trimEnd()).toMatch(/1 open decision$/u);
   expect((await app.run({ ...post, title: "Release timing" })).details).toMatchObject({ id: "D2" });
   let rows = app.screen();
   const y = rows.findIndex(row => row.includes("2 open decisions"));
@@ -266,7 +356,7 @@ it("opens identical Status frames via the dock, /status, and Option+Shift+S CSI-
   expect(app.screen().join("\n")).toContain("Decisions · 1 open");
   app.send("\x1b");
   const dock = app.screen().find(row => row.includes("status ·"));
-  expect(dock?.trimEnd()).toMatch(/1 open decision.*\u{EDA6} {2}status · 12m ago \((?:Option|Alt)\+Shift\+S\)$/u);
+  expect(dock?.trimEnd()).toMatch(/1 open decision +\u{EDA6} {2}status · 12m ago$/u);
   await click(app, "status ·");
   const status = app.screen();
   expect(status[0]).toContain("Status · updated 12m ago");
@@ -333,33 +423,30 @@ it("uses the previous view after reload even when its report version was pruned"
   expect(reloaded.screen().join("\n")).not.toContain("Status · updated");
 });
 
-it("reads only the latest version per native project session and orders them by time", async () => {
+it("shows only the current session's report and age when a peer in the project has a newer report", async () => {
+  const now = vi.spyOn(Date, "now").mockReturnValue(3_600_000);
   const app = await mount();
-  const now = vi.spyOn(Date, "now").mockReturnValue(1_200_000);
   await app.run(setStatus);
   const db = openProject(resolveProject(app.cwd, { explicitCwd: true }).projectKey);
-  const otherDb = openProject(resolveProject(fixtureFolder(), { explicitCwd: true }).projectKey);
+  const peerHeadline = "The peer's tests are ready.";
   try {
-    db.prepare("INSERT INTO sessions (id, name, started_at) VALUES (?, ?, ?)").run("peer-id", "alert worker", Date.now());
-    const peer = openDecisionStore(db, "peer-id", Date.now);
-    // Simulate a clock step: the older version has a timestamp later than its replacement.
-    now.mockReturnValue(1_320_000);
-    peer.setStatus({ ...report, headline: "Superseded peer report." });
-    now.mockReturnValue(1_260_000);
-    peer.setStatus({ ...report, headline: "The alert tests are ready." });
-    peer.post({ ...post, title: "A peer decision that must not be shown", multiSelect: false, waiting: true });
-    openDecisionStore(otherDb, "unrelated").setStatus({ ...report, headline: "Different project." });
-  } finally { db.close(); otherDb.close(); }
-  now.mockReturnValue(1_320_000);
-  void app.commands.get("status")?.();
-  await Promise.resolve();
-  const text = app.screen().join("\n");
-  expect(text.indexOf("The alert tests are ready.")).toBeGreaterThan(0);
-  expect(text.indexOf("The alert tests are ready.")).toBeLessThan(text.indexOf(report.headline));
-  expect(text).toContain("alert worker");
-  expect(text).toMatch(/stock.*current session/u);
-  expect(text).not.toMatch(/Superseded peer report|Different project|A peer decision/u);
-  expect((await app.run({ action: "status", op: "view" })).details).toMatchObject({ report: { headline: report.headline } });
+    now.mockReturnValue(3_600_000 + 30 * 60_000);
+    openDecisionStore(db, "peer-id").setStatus({ ...report, headline: peerHeadline });
+  } finally { db.close(); }
+  now.mockReturnValue(3_600_000 + 35 * 60_000);
+  await app.stop("reload");
+  const reloaded = await mount({}, app);
+  const dock = reloaded.screen().find(row => row.includes("status ·"));
+  expect.soft(dock?.trimEnd()).toMatch(/status · 35m ago$/u);
+  await click(reloaded, "status ·");
+  const lines = reloaded.screen();
+  expect.soft(lines[0]).toContain("Status · updated 35m ago");
+  expect(lines.join("\n")).toContain(report.headline);
+  expect.soft(lines.join("\n")).not.toContain(peerHeadline);
+  const seen = reloaded.session.getEntries().findLast(row => row.type === "custom" && row.customType === "spider.status-seen");
+  expect(seen).toMatchObject({ data: { sessionId: reloaded.session.getSessionId(), snapshot: {
+    reports: [{ sessionId: reloaded.session.getSessionId(), report }],
+  } } });
 });
 
 it("repaints the dock and the open report at age boundaries and cancels the timer on shutdown", async () => {
@@ -379,24 +466,29 @@ it("repaints the dock and the open report at age boundaries and cancels the time
   expect(app.screen().join("\n")).not.toContain("status ·");
 });
 
-it("discovers a peer's first and later reports without reopening Status", async () => {
+it("does not show a status link or overlay report when only a peer has posted", async () => {
   vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
   vi.setSystemTime(3_600_000);
   const app = await mount();
-  expect(app.screen().join("\n")).not.toContain("status ·");
   const db = openProject(resolveProject(app.cwd, { explicitCwd: true }).projectKey);
   try {
     const peer = openDecisionStore(db, "peer-id");
     const first = "Peer report arrived while this session was idle.";
     peer.setStatus({ ...report, headline: first });
     vi.advanceTimersByTime(60_000);
-    expect(app.screen().join("\n")).toContain("status · 1m ago");
-    await click(app, "status ·");
-    expect(app.screen().join("\n")).toContain(first);
-    peer.setStatus({ ...report, headline: "Peer report changed while Status was open." });
+    expect.soft(app.screen().join("\n")).not.toContain("status ·");
+    void app.commands.get("status")?.();
+    await Promise.resolve();
+    expect(app.screen().join("\n")).toContain("No status report yet.");
+    expect.soft(app.screen().join("\n")).not.toContain(first);
+    const second = "Peer report changed while Status was open.";
+    peer.setStatus({ ...report, headline: second });
     vi.advanceTimersByTime(60_000);
-    expect(app.screen().join("\n")).toContain("Peer report changed while Status was open.");
-    expect(app.screen().join("\n")).not.toContain(first);
+    expect.soft(app.screen().join("\n")).not.toContain(second);
+    await app.run(setStatus);
+    expect(app.screen().join("\n")).toContain(report.headline);
+    app.send("\x1b");
+    expect(app.screen().join("\n")).toContain("status · just now");
   } finally { db.close(); }
 });
 
@@ -424,13 +516,9 @@ it.each(["alt+k", "off"])("keeps Status available with decisions.statusKey set t
   await app.run(setStatus);
   expect(app.keys.has("alt+shift+s")).toBe(false);
   const dock = app.screen().find(row => row.includes("status ·"));
-  if (statusKey === "off") {
-    expect(dock?.trimEnd()).toMatch(/status · just now$/u);
-    void app.commands.get("status")?.();
-  } else {
-    expect(dock).toContain(`${alt}+K`);
-    app.send("\x1b[107;3u");
-  }
+  expect(dock?.trimEnd()).toMatch(/status · just now$/u);
+  if (statusKey === "off") void app.commands.get("status")?.();
+  else app.send("\x1b[107;3u");
   await Promise.resolve();
   expect(app.screen()[0]).toContain("Status · updated");
   expect(app.screen().at(-2)?.trim()).toBe(statusKey === "off" ? "" : `Open from chat: ${alt}+K`);

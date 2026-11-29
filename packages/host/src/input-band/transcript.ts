@@ -1,7 +1,8 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, truncateToWidth, visibleWidth, type Component } from "@earendil-works/pi-tui";
-import { BAND_GLYPHS, bindHalfBox, bindToolCardShell, edgeInk, halfEdge, icon, isHalfEdge, isImageRow, joinToolCards, stripRow, type IconStyle } from "@spider/ui";
+import { BAND_GLYPHS, bindHalfBox, bindToolCardShell, edgeInk, halfEdge, icon, isHalfEdge, isImageRow, joinToolCards, statusIcon, stripRow, type IconStyle } from "@spider/ui";
 import type { InputBandHost } from "./index.js";
+import { piTheme } from "../agents/theme-adapter.js";
 import { renderHighlightPill, toolCardBarColor } from "../render-result.js";
 import { isSpiderMessageOrEntry } from "./card-identity.js";
 
@@ -10,7 +11,7 @@ const OSC_START = "\x1b]133;A\x07";
 const OSC_END = "\x1b]133;B\x07\x1b]133;C\x07";
 type Container = Component & { children: Component[] };
 type Options = { inputBand: boolean; theme: () => Theme; iconStyle: () => IconStyle };
-type Decorator = (this: Container, render: Component["render"], width: number, options: Options) => string[];
+type Decorator = (this: Container, render: Component["render"], width: number, options: Options) => ReturnType<Component["render"]>;
 type Slot = { options?: Options; decorate: Decorator };
 
 function patch(prototype: Container | undefined, options: Options, decorate: Decorator): () => void {
@@ -61,18 +62,17 @@ export function installTranscriptBands(host: InputBandHost, options: Options): (
       this.children?.length !== 1 || this.children[0] !== content || !Array.isArray(content.children) ||
       typeof padding !== "number" || !Number.isInteger(padding) || padding < 0 || !host.Spacer || !host.Text) return render.call(this, width);
     const hasTools = message.content.some(block => block.type === "toolCall");
-    let original: string, label: string, detail: string, color: "dim" | "error" | "warning", glyph: "noticeStopped" | "noticeError" | "noticeTruncated";
-    let dimDetail = false;
+    let original: string;
+    let pill: { label: string; detail: string; color: "error" | "warning"; glyph: "noticeError" | "noticeTruncated" } | undefined;
     if (message.stopReason === "length") {
       original = "Response was truncated before completion.";
-      label = "truncated"; detail = "The reply hit the length limit."; color = "warning"; glyph = "noticeTruncated";
+      pill = { label: "truncated", detail: "The reply hit the length limit.", color: "warning", glyph: "noticeTruncated" };
     } else if (!hasTools && message.stopReason === "aborted") {
-      const custom = message.errorMessage && message.errorMessage !== "Request was aborted" ? message.errorMessage : undefined;
-      original = custom ?? "Operation aborted";
-      label = "stopped"; detail = custom ?? "by you"; color = "dim"; glyph = "noticeStopped"; dimDetail = !custom;
+      original = message.errorMessage && message.errorMessage !== "Request was aborted" ? message.errorMessage : "Operation aborted";
     } else if (!hasTools && message.stopReason === "error") {
-      detail = message.errorMessage || "Unknown error";
-      original = `Error: ${detail}`; label = "error"; color = "error"; glyph = "noticeError";
+      const detail = message.errorMessage || "Unknown error";
+      original = `Error: ${detail}`;
+      pill = { label: "error", detail, color: "error", glyph: "noticeError" };
     } else return render.call(this, width);
     const children = content.children;
     const notice = children.at(-1), spacer = children.at(-2);
@@ -80,8 +80,13 @@ export function installTranscriptBands(host: InputBandHost, options: Options): (
       field(notice, "paddingX") !== padding || field(notice, "paddingY") !== 0 || field(notice, "customBgFn") !== undefined ||
       typeof field(notice, "text") !== "string" || stripTerminalSequences(field(notice, "text") as string) !== stripTerminalSequences(original)) return render.call(this, width);
     const current = opts.theme(), style = opts.iconStyle();
-    const title = style === "nerd" ? `${icon(style, glyph)} ${label}` : label;
-    const line = renderHighlightPill(current, color, title) + " " + current.fg(dimDetail ? "dim" : "text", detail);
+    let line: string;
+    if (pill) {
+      const title = style === "nerd" ? `${icon(style, pill.glyph)} ${pill.label}` : pill.label;
+      line = renderHighlightPill(current, pill.color, title) + " " + current.fg("text", pill.detail);
+    } else {
+      line = statusIcon(piTheme(current, style), "fail") + " " + current.fg("error", original);
+    }
     children[children.length - 1] = new host.Text(line, padding, 0);
     try { return render.call(this, width); } finally { children[children.length - 1] = notice; }
   }));
@@ -140,7 +145,7 @@ export function installTranscriptBands(host: InputBandHost, options: Options): (
   const user = host.UserMessageComponent?.prototype as (Container & { [key: symbol]: { options?: unknown; mouse?: unknown } | undefined }) | undefined;
   const legacy = user?.[Symbol.for("spider.transcript.user-time")];
   if (legacy) { legacy.options = undefined; legacy.mouse = undefined; }
-  const sentCache = new WeakMap<Container, { rows: string[]; width: number; caret: string; output: string[] }>();
+  const sentCache = new WeakMap<Container, { rows: readonly string[]; width: number; caret: string; output: string[] }>();
   const mouseKey = Symbol.for("spider.transcript.user-band-mouse");
   type UserMouse = NonNullable<Component["handleMouse"]>;
   type MouseSlot = { translate?: (self: Container, event: Parameters<UserMouse>[0]) => Parameters<UserMouse>[0] };

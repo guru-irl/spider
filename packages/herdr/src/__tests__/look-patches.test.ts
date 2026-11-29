@@ -97,6 +97,13 @@ describe('glass layout', () => {
     expect(findNode(result, 'tabs')).toMatchObject({ size: { px: autoHideTabs ? 6 : 36 } });
     expect(findNode(result, 'work-body')).toMatchObject({ padding: [0, 6], gap: 6 });
   });
+  it.each([true, false])('stages the tab bar and its resize target with autoHideTabs=%s', async autoHideTabs => {
+    const source = JSON.parse(await readFile(new URL('./fixtures/herdr-0.1.18/layouts/main.json', import.meta.url), 'utf8'));
+    findNode(source, 'tabs')!.id = 'custom-tabs';
+    const tabs = findNode(buildGlassLayout(source, { ...names, release: '0.1.18', autoHideTabs }), 'custom-tabs')!;
+    expect(tabs.size).toEqual({ px: autoHideTabs ? 6 : 36 });
+    expect(tabs.content).toEqual({ mod: 'glass-tabs', props: { autoHideTabs, ...(autoHideTabs ? { autoHideTabsBlock: 'custom-tabs' } : {}) } });
+  });
   it('preserves user-changed frame geometry on upgrade', () => {
     const source = layoutFixture();
     const installed = buildGlassLayout(source, names);

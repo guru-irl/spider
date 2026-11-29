@@ -1,6 +1,6 @@
 import { truncateToWidth, visibleWidth, Key, matchesKey } from "@earendil-works/pi-tui";
 import type { Db } from "@spider/db-core";
-import { icon, type IconStyle } from "@spider/ui";
+import { coverTranscript, icon, type IconStyle } from "@spider/ui";
 import { listTodos, viewSession } from "./store";
 import type { SessionGroup, Todo } from "./types";
 
@@ -103,7 +103,7 @@ export function makeTodosCommand(deps: TodosCommandDeps) {
           const fg = fgOf(theme);
           // Force a redraw when the view shrinks or closes so freed rows are cleared.
           const requestRender = () => tui?.requestRender?.(true);
-          return {
+          return coverTranscript(tui, {
             render(width: number): string[] {
               const w = Math.max(1, width | 0);
               const lines: string[] = [""];
@@ -171,7 +171,7 @@ export function makeTodosCommand(deps: TodosCommandDeps) {
               return false;
             },
             dispose() { requestRender(); },
-          };
+          });
         }, { overlay: true, overlayOptions: { anchor: "bottom-center", width: "100%" } });
         return;
       }

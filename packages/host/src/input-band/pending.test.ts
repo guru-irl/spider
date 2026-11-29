@@ -6,7 +6,7 @@ import glass from "../../../herdr/assets/themes/dracula-plus-glass.json" with { 
 
 const colors = Object.fromEntries(Object.entries(glass.colors).map(([role, value]) => [role, glass.vars[value as keyof typeof glass.vars] ?? value]));
 const theme = new Theme(colors as ConstructorParameters<typeof Theme>[0], colors as ConstructorParameters<typeof Theme>[1], "truecolor");
-const plain = (rows: string[]) => rows.map(row => stripTerminalSequences(row).trimEnd());
+const plain = (rows: readonly string[]) => rows.map(row => stripTerminalSequences(row).trimEnd());
 const dim = "\x1b[38;2;155;155;156m";
 const strip = "\x1b[48;2;16;16;18m";
 const piShowStatus = (InteractiveMode.prototype as any).showStatus;

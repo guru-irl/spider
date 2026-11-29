@@ -112,11 +112,8 @@ export interface DecisionStore {
   markDelivered(id: DecisionId): void;
   setStatus(report: StatusReport): StoredStatus;
   viewStatus(): StoredStatus | null;
-  listProjectStatus(): ProjectStatus[];
   readNeeds(): SessionNeeds | undefined;
 }
-
-type ProjectStatus = StoredStatus & { sessionId: string; sessionName: string | null };
 
 type DecisionRow = {
   session_id: string; number: number; revision: number; seen_revision: number; created_at: number; updated_at: number;
@@ -261,14 +258,6 @@ export function openDecisionStore(db: Db, sessionId: string, now: () => number =
     viewStatus() {
       const row = latestStatus();
       return row ? statusFromRow(row) : null;
-    },
-    listProjectStatus() {
-      const rows = db.prepare(`SELECT report.session_id, report.version, report.report_json, report.created_at, sessions.name
-        FROM (SELECT session_id, MAX(version) AS version FROM status_reports GROUP BY session_id) latest
-        JOIN status_reports report ON report.session_id = latest.session_id AND report.version = latest.version
-        LEFT JOIN sessions ON sessions.id = report.session_id
-        ORDER BY report.created_at DESC, report.session_id ASC`).all() as (StatusRow & { session_id: string; name: string | null })[];
-      return rows.map(row => ({ ...statusFromRow(row), sessionId: row.session_id, sessionName: row.name }));
     },
   };
 }

@@ -43,7 +43,7 @@ const hits = (rect: Hit, { x, y }: TuiMouseEvent) => y === rect.y && x >= rect.x
 /** Scrollable content in an already-positioned rectangle. Mouse coordinates are local to the pane. */
 export class ReaderPane {
   private readonly scroll: ScrollView;
-  private content: { width: number; lines: string[] } | undefined;
+  private content: { width: number; lines: readonly string[] } | undefined;
   private grabOffset: number | undefined;
   private width = 0;
   private paintedTop = 0;

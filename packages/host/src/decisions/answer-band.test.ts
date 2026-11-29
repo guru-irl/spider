@@ -18,7 +18,7 @@ const details = {
 const renderMessage = (renderer?: MessageRenderer, data: unknown = details) => new CustomMessageComponent({
   role: "custom", customType: "spider.decision", display: true, timestamp: 1, details: data, content: "Fallback decision content.",
 }, renderer);
-const plain = (rows: string[]) => rows.map(stripTerminalSequences).join("\n");
+const plain = (rows: readonly string[]) => rows.map(stripTerminalSequences).join("\n");
 const textColumn = (row: string, text: string) => {
   const clean = stripTerminalSequences(row);
   return clean.includes(text) ? visibleWidth(clean.slice(0, clean.indexOf(text))) : -1;

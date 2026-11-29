@@ -34,19 +34,19 @@ function previousView(session: DecisionSession): StatusSeenSnapshot | undefined 
   return;
 }
 
-export function projectStatusRows(session: DecisionSession): StatusView[] {
-  return session.store.listProjectStatus().map(({ sessionId, sessionName, createdAt, report }) => {
-    const name = sessionId === session.sessionId ? session.ctx.sessionManager.getSessionName() : sessionName;
-    const display = name ? stripTerminalSequences(name).replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/gu, " ").trim() : "";
-    return { sessionId, sessionName: display || "Untitled session", createdAt, report };
-  });
+export function sessionStatusView(session: DecisionSession): StatusView | undefined {
+  const status = session.store.viewStatus();
+  if (!status) return;
+  const name = session.ctx.sessionManager.getSessionName();
+  const display = name ? stripTerminalSequences(name).replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/gu, " ").trim() : "";
+  return { sessionId: session.sessionId, sessionName: display || "Untitled session", createdAt: status.createdAt, report: status.report };
 }
 
 export function recordStatusView(
-  pi: Pick<ExtensionAPI, "appendEntry">, session: DecisionSession, reports: readonly StatusView[], waiting: StatusSeenSnapshot["waiting"],
+  pi: Pick<ExtensionAPI, "appendEntry">, session: DecisionSession, status: StatusView | undefined, waiting: StatusSeenSnapshot["waiting"],
 ): StatusSeenSnapshot | undefined {
   const previous = previousView(session);
-  const snapshot: StatusSeenSnapshot = { reports: reports.map(({ sessionId, report }) => ({ sessionId, report })), waiting };
+  const snapshot: StatusSeenSnapshot = { reports: status ? [{ sessionId: status.sessionId, report: status.report }] : [], waiting };
   if (!isDeepStrictEqual(previous, snapshot)) pi.appendEntry?.(STATUS_SEEN_ENTRY, { sessionId: session.sessionId, snapshot });
   return previous;
 }

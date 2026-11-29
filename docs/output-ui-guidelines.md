@@ -15,7 +15,7 @@ so hover does not move the reply. Omit the timestamp if it does not fit. Replies
 keep their copy actions at the right of the bottom edge. Keep the copy label's
 one-space pad and let Pi handle clicks outside the actions.
 
-Stopped, failed, and truncated assistant replies show a gray, red, or yellow labelled pill followed by the detail; text mode omits the icon.
+An aborted assistant reply shows a red failure cross followed by Pi's abort message in red. Failed and truncated replies show a red or yellow labelled pill followed by the detail. Text mode omits the icons in those pills.
 
 In fullscreen, mouse selection uses a blue background (`#264f78`) while keeping
 text foregrounds. Hide selected block and bar glyphs so the highlight stays
@@ -24,9 +24,11 @@ host selection method is not recognized, leave Pi's selection unchanged.
 
 Cache warms between user prompts share one dim notice. Move it below intervening transcript content and show the count, available AIC estimate, and any Pi notes.
 
+Cache misses show a warning icon and `Cache miss` label. Dim details show Pi's reason, if any, the re-billed token count, and the estimated extra cost. Show AIC for Copilot models when rates are available. For other models, keep Pi's dollar estimate when available.
+
 ## Card layout
 
-1. Pi owns the transcript spacer and the default tool box. Notification renderers return their box without another spacer. Between adjacent tinted cards or sent-message bands, remove the spacer and the lower block's top edge; the upper block's bottom edge is the whole half-line gap, including across empty assistant turns. A tinted block's half edge is also the whole gap to adjacent plain or unboxed content; remove Pi's spacer on either side. In fullscreen, a reply's copy outline shares its seam with the next Spider card. Use Pi's `outputPad` when supplied. The fallback is one column. Replace blank top and bottom padding with half edges. Remove blank content rows next to the edges. Draw a status bar with `▗`, `▐`, and `▝` in the right half of column zero and leave one full cell before the content. Use `dim` for ordinary cards, `accent` for compaction, `warning` for warning and question escalations, and `error` for blocked escalations. Exec and subagent run cards use `dim` while running, `success` on success, and `error` on failure. Cancelled or killed runs stay `dim`. The sent-message band uses the same bar glyphs in the accent. Keep one cell of fill on the right by default, with no outline.
+1. Pi owns the transcript spacer and the default tool box. Notification renderers return their box without another spacer. Between adjacent tinted cards or sent-message bands, remove the spacer and the lower block's top edge; the upper block's bottom edge is the whole half-line gap, including across empty assistant turns. A tinted block's half edge is also the whole gap to adjacent plain or unboxed content; remove Pi's spacer on either side. In fullscreen, a reply's copy outline shares its seam with the next Spider card. Use Pi's `outputPad` when supplied. The fallback is one column. Replace blank top and bottom padding with half edges. Remove blank content rows next to the edges. Draw a status bar with `▖`, `▌`, and `▘` in the left half of column zero, matching the editor and queue. Leave column one blank before the content. Use `dim` for ordinary cards, `accent` for compaction, `warning` for warning and question escalations, and `error` for blocked escalations. Exec and subagent run cards use `dim` while running, `success` on success, and `error` on failure. Cancelled or killed runs stay `dim`. The sent-message band uses right-half glyphs in the accent. Keep one cell of fill on the right by default, with no outline.
 2. A title is `<logo> <bold command>[ · details]`. Spider tool titles and the compaction title put the command in a square pill with bold `#101012` text on the bar color and one space on each side. Do not add `spider` to the title. Italics identify agent roles only, including roles in rows and overlays.
 3. Align status markers under the logo. Align detail rows under the title text,
    including the Nerd Font pad cell. Run cards are an exception: align all run
@@ -90,6 +92,12 @@ sender uses the short hostname, retaining its case. A remote sender uses the
 configured machine alias. A collapsed message shows a one-line preview aligned
 with the title text. An expanded message wraps the body at the same indent and
 adds dim details. Reply details do not show message IDs.
+
+### Decision and status receipts
+
+Align receipt bodies with the card's title text. A decision receipt shows its ID, action, and title, with `waiting` when set. Expanded receipts list the options and mark the recommendation. Decision lists show one row per decision.
+
+A status receipt shows the report number, headline, and counts for Done, Now, and Next. Status view also shows the age when known. Expanded status receipts use muted section headings and `·` bullets. Align wrapped lines with the bullet text.
 
 ### Organism card
 
@@ -157,6 +165,7 @@ stay the same.
 | spider | ◆ U+25C6 | 󰯊 U+F0BCA |
 | warning | ▲ U+25B2 | 󰀪 U+F002A |
 | failure | × U+00D7 | 󰅖 U+F0156 |
+| cacheMiss | ! U+0021 | 󱙀 U+F1640 |
 | success | ✓ U+2713 | 󰄬 U+F012C |
 | question | ? U+003F | 󰋖 U+F02D6 |
 | running | ● U+25CF | ● U+25CF |
@@ -230,6 +239,8 @@ Text mode uses a pulsing `◇` while running. See [Patched Nerd Fonts](guide/con
 Full screens and overlays such as `/todos` and pickers use the active theme, a
 subtle heading rule, spacing between groups, a context line, and a footer with
 key hints. The `card()` frame is for standalone views only.
+
+Covering overlays hide visible transcript images while they are open. Pi draws the images again when the last covering overlay closes.
 
 `/color` previews the accent in a full-height left overlay. Use an `██` swatch,
 name, and hex value on each row. Highlight the selected row with 8% white over

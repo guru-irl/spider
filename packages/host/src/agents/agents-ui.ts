@@ -1,7 +1,7 @@
 // packages/host/src/agents/agents-ui.ts
 import type { Db } from "@spider/db-core";
 import { Key, matchesKey, type Component as PiComponent, type OverlayHandle, type TUI, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
-import { AgentStore, AgentFooter, AgentDetail, type AgentActions, type DockLink, type IconStyle, type RunCostFormatter } from "@spider/ui";
+import { AgentStore, AgentFooter, AgentDetail, coverTranscript, prepareTranscriptCover, type AgentActions, type DockLink, type IconStyle, type RunCostFormatter } from "@spider/ui";
 import { createRunSource } from "./run-source";
 import { startDetailRefresh } from "./detail-refresh";
 import { GEOMETRY_WAITING, installPiDockGeometry, type DockGeometryAdapter } from "./pi-dock-geometry";
@@ -47,7 +47,7 @@ function compatibilityNotice(reason: string, piVersion?: string): string {
     return `Run detail needs a relinked spider shim: ${SHIM_RELINK}`;
   }
   if (reason.startsWith("Unsupported pi version:")) {
-    return `Run detail needs pi 1.2.0 or 1.5.2 (running ${killError(piVersion)}); the list still works`;
+    return `Run detail needs pi 1.2.0, 1.5.2, or 1.6.0 (running ${killError(piVersion)}); the list still works`;
   }
   return "Run detail can't read this pi layout; update spider";
 }
@@ -193,6 +193,7 @@ export function installAgentsUI(pi: HostPi, ctx: { ui: HostUi }, deps: Deps): ()
       ctx.ui.setWidget(WIDGET, (tui: unknown, theme: unknown) => {
         const widgetTui = tui as TUI;
         footerTui = widgetTui;
+        prepareTranscriptCover(widgetTui);
         const footer = new AgentFooter(store, piTheme(theme as never, deps.iconStyle, deps.spiderGlyphs, deps.modelName), {
           showAgents: deps.showFooter !== false,
           decisionLinks: deps.decisionDock ? () => deps.decisionDock!.dockLinks() : undefined,
@@ -413,7 +414,7 @@ export function installAgentsUI(pi: HostPi, ctx: { ui: HostUi }, deps: Deps): ()
         };
         state.component = component;
         state.untrack = geometry?.track(component);
-        return component;
+        return coverTranscript(terminal, component);
       }, {
         overlay: true,
         overlayOptions: { anchor: "top-center", width: "80%", minWidth: 24, maxHeight: "100%" },
@@ -443,6 +444,7 @@ export function installAgentsUI(pi: HostPi, ctx: { ui: HostUi }, deps: Deps): ()
       await ctx.ui.custom<void>((tui, _theme, _kb, done) => {
         state.tui = tui as TUI;
         state.done = () => done();
+        prepareTranscriptCover(state.tui); // The active renderer may have changed since the widget mounted.
         geometry = installPiDockGeometry(state.tui, deps.piVersion);
         const reading = geometry.read();
         const compat = reading.kind === "unavailable" && reading.reason !== GEOMETRY_WAITING ? reading.reason : undefined;

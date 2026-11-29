@@ -325,6 +325,10 @@ describe('CI acceptance contract', () => {
     expect(pr.on).toEqual({ pull_request: { branches: ['main'] } });
     expect(Object.keys(pr.jobs).sort()).toEqual(['checks', 'compile', 'save-selection', 'select', 'tests']);
     expect(pr.jobs.compile!.name).toBe('compile');
+    const oldPath = step(pr.jobs.compile!, 'Check old-path test inventory');
+    expect(oldPath?.run ?? '').toContain('scripts/selection/run-root-shard.mjs');
+    expect(oldPath.if).toBeUndefined();
+    expect(pr.jobs.compile!.if).toBeUndefined();
     expect(step(pr.jobs.compile!, 'Herdr acceptance typecheck')?.run ?? '').toContain('npm run typecheck:herdr:e2e');
     expect(step(pr.jobs.compile!, 'Check workflow contract')?.run ?? '').toContain('packages/herdr/e2e/controls/ci-contract.test.ts');
     expect(step(pr.jobs.compile!, 'Check workflow contract')?.run ?? '').toContain('--config packages/herdr/e2e/vitest.config.ts');

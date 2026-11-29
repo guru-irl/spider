@@ -98,6 +98,6 @@ Spider builds on these projects. [NOTICE.md](NOTICE.md) has the full notices and
 - [pi-copy-button](https://github.com/jonaslsaa/pi-copy-button) by Jonas Silva (MIT).
 - [Marked](https://github.com/markedjs/marked) (MIT, with a BSD-3-Clause notice for Markdown).
 - Google Sans Flex (SIL Open Font License 1.1) and the Dracula+ palette from [iTerm2 Color Schemes](https://github.com/mbadolato/iTerm2-Color-Schemes) (MIT), used in the Herdr theme.
-- Bebas Neue (SIL Open Font License 1.1, © 2010 Dharma Type) and CaskaydiaCove Nerd Font (Cascadia Code under SIL Open Font License 1.1, Nerd Fonts modifications under MIT), used in the banner.
+- Bebas Neue (SIL Open Font License 1.1, © 2010 Dharma Type) and CaskaydiaCove Nerd Font (SIL Open Font License 1.1), used in the banner. Nerd Fonts source code uses MIT.
 
 Spider's own code is licensed under [MIT](LICENSE). `packages/context`, and the parts of `dist/extension.js` built from it, use the [Elastic License 2.0](packages/context/LICENSE).

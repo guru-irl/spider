@@ -8,7 +8,7 @@ The remaining upstreams use MIT.
 ## README banner fonts
 
 - Bebas Neue, copyright 2010 Dharma Type, is licensed under the SIL Open Font License 1.1.
-- CaskaydiaCove Nerd Font is based on Cascadia Code, licensed under the SIL Open Font License 1.1. Nerd Fonts modifications are licensed under MIT.
+- CaskaydiaCove Nerd Font is a patched version of Cascadia Code. Both are licensed under the SIL Open Font License 1.1. Nerd Fonts source code is licensed under MIT.
 - The README banner is a PNG rendered with these fonts. The font files are not included.
 
 ## Herdr fonts and themes

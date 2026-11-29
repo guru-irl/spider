@@ -191,11 +191,12 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
         return { ok: true, value: undefined };
       },
       installDestination: adapters.ports.installDestination,
-      commitStopped(expected, home) {
+      commitStopped(expected, home, workspaceConfigHold) {
         const operationId = home.moveId;
         if (!operationId) throw new Error("A stopped relocation requires a move ID");
         return homes.compareAndSwap(expected, home, undefined, () => stopStore.write({
           action: "relocate", operationId, expected, committed: home, mode: "graceful", displaced: [], observations: [], contactReason: null,
+          ...(workspaceConfigHold && { workspaceConfigHold }),
         }));
       },
     } : undefined;

@@ -94,7 +94,7 @@ export type RelocateAgentRequest =
   | {version:1;kind:"seed";placement:SessionPlacement;epoch:number;allowStopped?:boolean}
   | {version:1;kind:"prerequisite";sessionId:SessionId;candidate:string;allowStopped?:boolean}
   | {version:1;kind:"authorize"|"capture";plan:RelocatePlan}
-  | {version:1;kind:"install";plan:RelocatePlan;captured:NonNullable<import("./types").RelocateCheckpoint["captured"]>;home:SettledHome}
+  | {version:1;kind:"install";plan:RelocatePlan;captured:NonNullable<import("./types").RelocateCheckpoint["captured"]>;home:SettledHome;projectConfigCheck?:1}
   | {version:1;kind:"activate"|"start";home:RunningHome;placement:SessionPlacement}
   | {version:1;kind:"confirm";home:RunningHome;placement:SessionPlacement;exact?:true;admitted?:true}
   | {version:1;kind:"stop";sessionId:SessionId;moving:MovingHome|null}
@@ -114,7 +114,8 @@ export function parseAgentRequest(input: unknown): RelocateAgentRequest {
     case "authorize":case "capture":parsePlan(r.plan);break;
     case "install": {
       const plan=parsePlan(r.plan);parseCaptured(r.captured);
-      if(parseHome(r.home).state!==plan.source.state)throw new Error("Invalid install home");
+      if(parseHome(r.home).state!==plan.source.state || r.projectConfigCheck !== undefined && r.projectConfigCheck !== 1)
+        throw new Error("Invalid install home or project config capability");
       break;
     }
     case "activate":case "start":case "confirm":
@@ -166,7 +167,7 @@ export async function handleRelocateAgent(input:unknown,options:RelocateAdapterO
       : refusal("replication-disabled", "The destination box has disabled roaming.", "Run spider roam enable on the destination box, then retry relocate from the Mac."));
   try {
     switch(r.kind) {
-      case "hello":return {ok:true,value:{version:1,machineId:options.config.machineId,pi:!!resolveParticipantPi(),spider:true,sessionStopVersion:1}};
+      case "hello":return {ok:true,value:{version:1,machineId:options.config.machineId,pi:!!resolveParticipantPi(),spider:true,sessionStopVersion:1,projectConfigCheck:1}};
       case "ensure-stopped":
       case "session-observation": {
         if (options.config.role !== "box" || !enrolledSender(r.sourceMachine))
@@ -260,7 +261,7 @@ export async function handleRelocateAgent(input:unknown,options:RelocateAdapterO
         }finally{stores.close();}
       }
       case "capture":return wrap(await captureLocalSession(r.plan,options),"captured");
-      case "install":return await receive(async () => wrap(await installLocalSession(r.plan,r.captured,r.home,options),"installed"));
+      case "install":return await receive(async () => wrap(await installLocalSession(r.plan,r.captured,r.home,options,undefined,undefined,r.projectConfigCheck === 1),"installed"));
       default:{
         const local=createLocalRuntime(options);
         switch(r.kind){

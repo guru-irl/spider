@@ -34,6 +34,10 @@ with the source to undo. If neither works and you have a verified backup, use
 `spider roam set-home <session> <machine> --force` to recover. The move does not
 start a second copy of the session.
 
+If a move adds, changes, or removes project config in the destination checkout, `spider roam relocate` completes without starting the session. Relocate and `spider roam status` list the changed paths. Review those paths in the destination checkout, then run `spider roam start <session>` once status confirms the session is stopped. Ordinary workspace edits and unchanged config do not prevent automatic restart. Update roaming on the destination if it cannot check project config changes.
+
+JSON output reports the hold in `workspaceConfigHold`, with reason `workspace-config-changed` and checkout-relative `paths`.
+
 ## Roaming v0 intercom
 
 V0 intercom sends text between live sessions with running homes. Both

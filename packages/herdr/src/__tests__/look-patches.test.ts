@@ -15,6 +15,7 @@ import type { AgentTerminal } from '../../assets/agents/children.js';
 import type { Owner, RunSummary, SessionFeed } from '../contracts.js';
 import { middlePath } from '../../assets/shared/feed.js';
 import { identityPill, assignSpaceIdentities, threadKeylines } from '../../assets/shared/look.js';
+import { tabBarHeight } from './strict-mod-api.mjs';
 import { projectSessionFacts, projectSessionView } from '../../assets/mods/spider/data.js';
 
 const contract = HerdrLabelContract;
@@ -75,7 +76,7 @@ describe('glass layout', () => {
     const work = findNode(result, 'work')!;
     expect(work.children).toEqual(expect.arrayContaining([{ id: 'work-foot', type: 'row', size: { px: 6 }, children: [] }]));
     expect((work.children as { id: string }[]).map(node => node.id)).toEqual(['tabs', 'work-body', 'work-foot']);
-    expect(findNode(result, 'tabs')).toMatchObject({ size: { px: autoHideTabs ? 6 : 42 } });
+    expect(findNode(result, 'tabs')).toMatchObject({ size: { px: autoHideTabs ? 6 : 36 } });
     expect(findNode(result, 'work-body')).toMatchObject({ padding: [0, 6], gap: 6 });
   });
   it('preserves user-changed frame geometry on upgrade', () => {
@@ -232,7 +233,7 @@ async function currentClones(): Promise<HerdrClones> {
   return result;
 }
 function loadView(source: string, supplied: Record<string, unknown>): any {
-  const ports = { FEED_REFRESH_MS, identityPill, assignSpaceIdentities, threadKeylines, projectAgentChildren, filterTopLevelAgents, loadAgentFeeds, selectAgentChildren, agentRenderInputs, agentChildRows, createFeedReader, machines: () => [], Scrollbar: { vertical: () => ui() }, exec: async () => { throw new Error('Unexpected reader process'); }, ...supplied };
+  const ports = { FEED_REFRESH_MS, TAB_BAR_HEIGHT: tabBarHeight(), identityPill, assignSpaceIdentities, threadKeylines, projectAgentChildren, filterTopLevelAgents, loadAgentFeeds, selectAgentChildren, agentRenderInputs, agentChildRows, createFeedReader, machines: () => [], Scrollbar: { vertical: () => ui() }, exec: async () => { throw new Error('Unexpected reader process'); }, ...supplied };
   const code = source.replace(/^(?:\/\* spider-look:[a-z0-9-]+ \*\/)*import .*;\s*$/gm, '').replace('export default class ', 'class ').replaceAll('export function ', 'function ');
   const name = /class (\w+) extends View/.exec(code)![1];
   return new Function('ports', `const { ${Object.keys(ports).join(', ')} } = ports; ${code}; return ${name};`)(ports);

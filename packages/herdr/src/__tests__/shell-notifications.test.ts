@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { createUiModules, initView } from './strict-mod-api.mjs';
 import { describe, expect, it } from 'vitest';
 import * as data from '../../assets/mods/spider/data.js';
+import { italicName } from '../../assets/shared/italic.js';
 import { parseFeed } from '../../assets/shared/feed.js';
 import type { SessionFeed, SessionNeeds } from '../contracts.js';
 
@@ -151,7 +152,7 @@ function views() {
     const path = new URL(`../../assets/mods/${name}/main.js`, import.meta.url);
     const source = readFileSync(path, 'utf8').replace(/^import .*;\s*$/gm, '').replace('export default class ', 'class ');
     const className = /class (\w+) extends View/.exec(source)![1];
-    const api = { ...ui['gpui-kit'], ...ui['gpui-base'], ...data, ...herdr, herdr, createFeedReader, FEED_REFRESH_MS: 5000,
+    const api = { ...ui['gpui-kit'], ...ui['gpui-base'], ...data, ...herdr, herdr, italicName, createFeedReader, FEED_REFRESH_MS: 5000,
       soundNotifications: () => [], observeNotificationSounds: () => undefined };
     const View = new Function('api', `const { ${Object.keys(api).join(', ')} } = api; ${source}; return ${className};`)(api);
     const view = initView(new View(), cx);

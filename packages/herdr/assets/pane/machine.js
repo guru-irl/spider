@@ -54,10 +54,62 @@ export function resolvePaneHeaderFacts(pane, presentations, targetFacts, localMa
   return { name, status: facts?.status ?? null, cwd: facts?.currentCwd ?? null, machine };
 }
 
-export function renderMachinePill(fact, theme, font) {
-  return div().id('spider-machine-pill').flex_shrink_1().min_w(0).max_w(150).truncate().px(8).h(18).flex().items_center()
-    .rounded(999).bg('#ffffff14').font_family(font).text_size(11).text_color(theme.muted ?? theme.dim ?? theme.foreground)
-    .tooltip(fact.label).child(fact.label);
+const sessionToken = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(value);
+const feedbackKey = sessionId => `spider.agent-roam:${sessionId}`;
+const spinner = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
+export function readAgentRoamFeedback(host, sessionId) {
+  const feedback = host.shared(feedbackKey(sessionId));
+  if (feedback?.expiresAt <= Date.now()) return feedback.kind === 'pending' ? { kind: 'unknown' } : null;
+  return feedback ?? null;
+}
+
+export function writeAgentRoamFeedback(host, sessionId, feedback) {
+  host.setShared(feedbackKey(sessionId), feedback);
+}
+
+export function renderAgentRoamNotice(feedback, theme, compact = false) {
+  const message = feedback?.kind === 'refused' ? `${feedback.message} ${feedback.nextStep}`
+    : feedback?.kind === 'unknown' ? 'Outcome unknown, run `spider roam doctor`'
+    : feedback?.kind === 'invalid' ? 'Invalid agent action. See the Herdr log.' : null;
+  if (!message) return null;
+  const tooltip = feedback.kind === 'refused' ? `${message} (${feedback.code})` : message;
+  return div().id('spider-agent-roam-notice').px(8).py(2).bg(theme.hover ?? '#ffffff12').text_size(11)
+    .text_color(theme.blocked ?? theme.foreground).tooltip(tooltip)
+    .when(compact, el => el.flex_shrink_1().min_w(0).truncate()).child(message);
+}
+
+function captureAgentMachinePane({ pane, header, binding }) {
+  if (!header.address) return null;
+  if (binding && (binding.role !== 'agent' || binding.target.kind !== 'session')) return null;
+  const proxy = binding?.mode === 'proxy';
+  if (proxyKind(header.labels) && !proxy) return null;
+  const sessionId = proxy ? binding.target.sessionId : header.labels['spider.session'];
+  if (!sessionToken(sessionId) || !proxy && (header.labels['spider.kind'] !== 'session' || binding && binding.target.sessionId !== sessionId)) return null;
+  const keys = proxy ? ['spider.kind', 'spider.pane-id', 'spider.target-core', 'spider.target-terminal'] : ['spider.kind', 'spider.session'];
+  return { pane, terminal: header.address, sessionId, labels: Object.fromEntries(keys.map(key => [key, header.labels[key]])) };
+}
+
+export function renderMachinePill(fact, theme, font, control) {
+  const capture = control && captureAgentMachinePane(control), host = control?.host;
+  const feedback = capture && host?.shared ? readAgentRoamFeedback(host, capture.sessionId) : null;
+  const pending = feedback?.kind === 'pending';
+  const confirmed = feedback?.kind === 'complete' && feedback.epoch >= (control.binding?.target.homeEpoch ?? 0);
+  const label = pending || confirmed ? feedback.label : fact.label;
+  const pill = div().id('spider-machine-pill').flex_shrink_1().min_w(0).max_w(pending ? 220 : 150).truncate().px(8).h(18).flex().items_center()
+    .rounded(999).bg('#ffffff14').font_family(font).text_size(11).text_color(theme.muted ?? theme.dim ?? theme.foreground).tooltip(label);
+  if (!capture) return pill.child(label);
+  pill.gap(4)
+    .when(Boolean(host?.openOverlay && !pending), el => el.cursor_pointer().hover(style => style.bg(theme.hover ?? '#ffffff12'))
+      .on_click((_event, cx) => {
+        cx.stop_propagation();
+        if (readAgentRoamFeedback(host, capture.sessionId)?.kind !== 'pending')
+          host.openOverlay({ mod: 'spider-agent-machine-menu', kind: 'popup', frame: 'none', width: 310, props: capture });
+      }))
+    .when(pending, el => el.child(div().flex_none().text_color(theme.working ?? theme.foreground).frames(spinner, 85)))
+    .child(div().min_w(0).truncate().child(label));
+  const notice = renderAgentRoamNotice(feedback, theme, true);
+  return notice ? div().flex().min_w(0).flex_shrink_1().items_center().gap(6).child(pill).child(notice) : pill;
 }
 
 const absolute = value => typeof value === 'string' && (/^\//.test(value) || /^[a-zA-Z]:[\\/]/.test(value)) && !value.includes('\0');

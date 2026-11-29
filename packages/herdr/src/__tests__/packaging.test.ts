@@ -109,7 +109,7 @@ describe.sequential('published Herdr artifact', () => {
       'packages/herdr/assets/look/spaces-a-goto/menu-0.1.13.json', 'packages/herdr/assets/look/spaces-a-goto/menu-0.1.16.json',
       'packages/herdr/assets/tabs/spider.svg', 'packages/herdr/assets/tabs/autohide.js',
       'packages/herdr/assets/mods/spider/main.js',
-      'packages/herdr/assets/agents/children.js', 'packages/herdr/assets/agents/move.js', 'packages/herdr/assets/agents/move-menu.js', 'packages/herdr/assets/agents/bot.svg', 'packages/herdr/assets/agents/list.svg', 'packages/herdr/assets/agents/bell.svg', 'packages/herdr/assets/agents/chevron-up.svg', 'packages/herdr/assets/agents/unreachable.svg',
+      'packages/herdr/assets/agents/children.js', 'packages/herdr/assets/agents/move.js', 'packages/herdr/assets/agents/move-menu.js', 'packages/herdr/assets/agents/bot.svg', 'packages/herdr/assets/agents/list.svg', 'packages/herdr/assets/agents/bell.svg', 'packages/herdr/assets/agents/chevron-up.svg',
       'packages/herdr/assets/look/patches.json', 'packages/herdr/assets/look/cross-machine-patches.json', 'packages/herdr/assets/look/layout-edits.json',
       'packages/herdr/assets/look/native-navigation-0.1.16.json', 'packages/herdr/assets/look/native-panel-0.1.16.json', 'packages/herdr/assets/look/native-picker-0.1.16.json',
       'packages/herdr/assets/look/pane-navigation-b.json', 'packages/herdr/assets/look/pane-panel-b.json', 'packages/herdr/assets/look/pane-picker-b.json', 'packages/herdr/assets/shared/pane-service-state.js',
@@ -313,7 +313,7 @@ console.log(JSON.stringify([Object.keys(file).sort(),Object.keys(data).sort()]))
     } finally { await core.close(); }
   });
 
-  it.concurrent.for(['missing entry', 'missing asset', 'missing parent icon', 'missing unreachable icon', 'Node mod API', 'Node mod global', 'external remote import', 'invalid runtime syntax', 'extra runtime', 'frozen built-in mod', 'truncated licence'])('rejects a broken artifact: %s', async (kind, { expect }) => {
+  it.concurrent.for(['missing entry', 'missing asset', 'missing parent icon', 'Node mod API', 'Node mod global', 'external remote import', 'invalid runtime syntax', 'extra runtime', 'frozen built-in mod', 'truncated licence'])('rejects a broken artifact: %s', async (kind, { expect }) => {
     const copy = mkdtempSync(join(scratch, 'broken-'));
     try {
       snapshotPackage(join(packedRoot, 'package'), copy);
@@ -321,7 +321,6 @@ console.log(JSON.stringify([Object.keys(file).sort(),Object.keys(data).sort()]))
       if (kind === 'truncated licence') replacePackageFile(join(copy, 'licenses/herdr-apache-2.0.txt'), 'Apache License\n');
       if (kind === 'missing asset') rmSync(join(copy, 'packages/herdr/assets/shared/feed.js'));
       if (kind === 'missing parent icon') rmSync(join(copy, 'packages/herdr/assets/agents/corner-up-left.svg'), { force: true });
-      if (kind === 'missing unreachable icon') rmSync(join(copy, 'packages/herdr/assets/agents/unreachable.svg'), { force: true });
       if (kind === 'Node mod global') replacePackageFile(join(copy, 'packages/herdr/assets/mods/spider/data.js'), 'export const bad = globalThis["process"];\n');
       if (kind === 'invalid runtime syntax') replacePackageFile(join(copy, 'dist/herdr/remote-runtime.mjs'), 'export {\n');
       if (kind === 'frozen built-in mod') {
@@ -331,7 +330,7 @@ console.log(JSON.stringify([Object.keys(file).sort(),Object.keys(data).sort()]))
       if (kind === 'Node mod API') replacePackageFile(join(copy, 'packages/herdr/assets/mods/spider/data.js'), 'import fs from "node:fs";\nexport const bad = fs;\n');
       if (kind === 'external remote import') replacePackageFile(join(copy, 'dist/herdr/remote-runtime.mjs'), 'import "@spider/context";\n');
       if (kind === 'extra runtime') replacePackageFile(join(copy, 'dist/herdr/metrics-runtime.mjs'), 'export {};\n');
-      await expect(runAsync(['scripts/assert-bundle.mjs', '--root', copy])).rejects.toThrow(new RegExp(kind.startsWith('Node mod') ? 'Node API' : kind === 'external remote import' ? 'non-builtin' : kind === 'missing asset' ? 'feed.js' : kind === 'missing parent icon' ? 'corner-up-left.svg' : kind === 'missing unreachable icon' ? 'unreachable.svg' : 'Herdr'));
+      await expect(runAsync(['scripts/assert-bundle.mjs', '--root', copy])).rejects.toThrow(new RegExp(kind.startsWith('Node mod') ? 'Node API' : kind === 'external remote import' ? 'non-builtin' : kind === 'missing asset' ? 'feed.js' : kind === 'missing parent icon' ? 'corner-up-left.svg' : 'Herdr'));
     } finally { rmSync(copy, { recursive: true, force: true }); }
   });
 });

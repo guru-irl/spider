@@ -92,7 +92,7 @@ export function projectSkillsDir(cwd: string): string {
   return path.join(cwd, ".spider", "skills");
 }
 
-export function contributeSkillPaths(cwd: string): string[] {
+export function contributeSkillPaths(cwd: string, projectTrusted = false): string[] {
   const out: string[] = [];
   // Only contribute a tier that actually exists on disk (avoids emitting a bad
   // path from an unexpected bundle layout). Spider usually loads as an extension
@@ -104,11 +104,13 @@ export function contributeSkillPaths(cwd: string): string[] {
       /* baseline not resolvable here; manifest still provides it */
     }
   }
-  const proj = projectSkillsDir(cwd);
-  try {
-    if (fs.statSync(proj).isDirectory()) out.push(proj);
-  } catch {
-    /* no project tier */
+  if (projectTrusted) {
+    const proj = projectSkillsDir(cwd);
+    try {
+      if (fs.statSync(proj).isDirectory()) out.push(proj);
+    } catch {
+      /* no project tier */
+    }
   }
   return out;
 }

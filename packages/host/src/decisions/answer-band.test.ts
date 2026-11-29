@@ -47,7 +47,7 @@ it("uses the scale caret and renders title, choice and note without a chat promp
     expect(nerdRows.join("\n")).not.toContain("\x1b]133;");
     const titleX = textColumn(nerdRows.find(row => row.includes("Cache strategy"))!, "Cache strategy");
     const noteX = textColumn(nerdRows.find(row => row.includes("Note: Keep counts fresh."))!, "Note: Keep counts fresh.");
-    expect(titleX).toBe(4);
+    expect(titleX).toBe(5);
     expect(noteX).toBe(titleX);
     expect(nerdRows.every(row => visibleWidth(row) <= width)).toBe(true);
     expect(plain(nerdRows)).toContain(`▗${"▄".repeat(width - 1)}`);
@@ -72,12 +72,18 @@ it("wraps long custom answers and notes with the same continuation indent", () =
     expect(rows.every(row => visibleWidth(row) <= width)).toBe(true);
     const body = rows.map(stripTerminalSequences).filter(row => row.startsWith("▐"));
     expect(body[0] ?? "").toMatch(/Cache strategy: First line\./);
-    expect(body.slice(1).every(row => row.startsWith("▐   "))).toBe(true);
+    expect(body.slice(1).every(row => row.search(/[^▐ ]/u) === 5)).toBe(true);
     const joined = body.map(row => row.slice(1).trim()).join(" ");
     expect(joined).toContain("Last word.");
     expect(joined).toContain("Last note.");
   }
   expect(long.render(6).every(row => visibleWidth(row) <= 6)).toBe(true);
+});
+
+it("reserves a blank cell at the right edge when wrapping beside the caret", () => {
+  const rows = fixture().message({ title: "Plan", answer: { kind: "custom", text: "1234567890123 ok" } }).render(24);
+  const body = rows.map(stripTerminalSequences).filter(row => row.startsWith("▐"));
+  expect(body.map(row => row.trimEnd())).toEqual(["▐ \uF24E  Plan:", "▐    1234567890123 ok"]);
 });
 
 it("keeps Pi's native message when legacy answer details cannot be read", () => {
@@ -88,15 +94,20 @@ it("keeps Pi's native message when legacy answer details cannot be read", () => 
   }
 });
 
-it("does not alter ordinary sent rows when it renders a decision", () => {
+it.each(["nerd", "text"] as const)("aligns the decision icon with the sent caret (%s)", (style) => {
   const f = fixture();
+  f.icons(style);
   const dispose = installTranscriptBands({ UserMessageComponent, Markdown } as Parameters<typeof installTranscriptBands>[0], {
-    inputBand: true, theme: accentFixtureTheme, iconStyle: () => "nerd",
+    inputBand: true, theme: accentFixtureTheme, iconStyle: () => style,
   });
   try {
     const message = new UserMessageComponent("Keep the release flag off.");
     const before = message.render(80).slice();
-    f.message().render(80);
+    const decision = f.message().render(80);
+    const sentX = textColumn(before[1], "❯");
+    expect(sentX).toBe(2);
+    const answerRow = decision.find(row => row.includes("Cache strategy:"))!;
+    expect(textColumn(answerRow, style === "nerd" ? "\uF24E" : "⚖")).toBe(sentX);
     expect(message.render(80)).toEqual(before);
     expect(plain(before)).toContain(`▐ ❯ Keep the release flag off.${" ".repeat(50)}`);
     expect(before[0]).toContain("\x1b]133;A\x07");

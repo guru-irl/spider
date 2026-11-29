@@ -117,7 +117,9 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
         });
       },
     };
-    const raw=guardV0PeerTransport(overrides.transport ?? createTransport({...localHerdrConnection(root),enrolled:() => config.peers}), machine => {
+    const raw=guardV0PeerTransport(overrides.transport ?? createTransport({
+      ...localHerdrConnection(root), get enrolled() { return config.peers; },
+    }), machine => {
       if (forgotten(machine)) throw new Error("V0 peer was forgotten");
       if (config.role === "hub" && !config.enabled) throw new Error("Hub synchronization is disabled");
     });

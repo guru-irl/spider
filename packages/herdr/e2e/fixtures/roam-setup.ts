@@ -6,6 +6,8 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { expect } from 'vitest';
 import { openDbReadOnly } from '@spider/db-core';
+import type { main as roamMain } from '../../../roam/src/cli.js';
+import type { V0ServiceOptions } from '../../../roam/src/production-controls.js';
 import { processStartIdentity } from '../../src/jobs/handoff.js';
 import { spawnOwned, type OwnedProcess } from '../harness/processes.js';
 import type { Suite } from '../harness/suite.js';
@@ -74,6 +76,18 @@ function commandResult(suite: Suite, name: string, code: number, stdout: string,
     return { code, reason, value: field(value, 'value'), message: diagnostic || (typeof message === 'string' ? message : stderr.trim()) };
   });
 }
+export async function invokeFixtureEnable(main: typeof roamMain, host: FixtureCommand, argv: readonly string[], lifecycle: Partial<V0ServiceOptions>) {
+  const restore = enterHostingEnvironment(host.env);
+  let out = '', err = '', diagnostic: string | undefined, code: number;
+  try {
+    code = await main(argv, { out: line => { out += line; }, err: line => { err += line; },
+      diagnostic: message => { diagnostic = message.slice(0, 2000); } }, {
+      bundleUrl: pathToFileURL(join(dirname(host.cli), '..', 'extension.js')), v0: { lifecycle },
+    });
+  } finally { restore(); }
+  return { code, out, err, diagnostic };
+}
+
 function managedPlist(text: string): { command: string; args: string[]; env: Record<string, string>; cwd: string } {
   const unescape = (value: string): string => value.replace(/&(amp|lt|gt|quot|apos);/g, (_, key: 'amp' | 'lt' | 'gt' | 'quot' | 'apos') =>
     ({ amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" })[key]);
@@ -180,15 +194,8 @@ else process.exitCode = 1;
       return commandResult(suite, name, result.exitCode, result.stdout, result.stderr);
     }
     const mainPath = join(dirname(host.cli), 'cli-main.mjs');
-    const { main } = await import(/* @vite-ignore */ pathToFileURL(mainPath).href) as typeof import('../../../roam/src/cli.js');
-    const restore = enterHostingEnvironment(host.env);
-    let out = '', err = '', diagnostic: string | undefined, code: number;
-    try {
-      code = await main(argv, { out: line => { out += line; }, err: line => { err += line; },
-        diagnostic: message => { diagnostic = message.slice(0, 2000); } }, {
-        bundleUrl: pathToFileURL(mainPath), v0: { lifecycle },
-      });
-    } finally { restore(); }
+    const { main } = await import(/* @vite-ignore */ pathToFileURL(mainPath).href) as { main: typeof roamMain };
+    const { code, out, err, diagnostic } = await invokeFixtureEnable(main, host, argv, lifecycle);
     return commandResult(suite, name, code, out, err, diagnostic);
   };
   const hubGeneration = async () => {

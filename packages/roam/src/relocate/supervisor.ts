@@ -1,7 +1,9 @@
 import type { StopObservation } from "./session-stop-types";
 import type { HomeSupervisor, HomeSupervisorPorts, SessionId, StoppedHome, V0Refusal } from "./types";
 
-export type StopSupervisorPorts = HomeSupervisorPorts & {
+export type LocalHomeSupervisorPorts = HomeSupervisorPorts & { clearRefusal?(sessionId: SessionId): void };
+
+export type StopSupervisorPorts = LocalHomeSupervisorPorts & {
   stopStopped(home: StoppedHome): Promise<StopObservation>;
 };
 
@@ -25,6 +27,11 @@ export function createHomeSupervisor(ports: StopSupervisorPorts, warn: (line: st
     reported.set(sessionId,line);
     warn(line);
     try { ports.report(sessionId,detail); } catch { /* Keep enforcing after a failed diagnostic write. */ }
+  }
+
+  function clearRefusal(sessionId: SessionId): void {
+    reported.delete(sessionId);
+    try { ports.clearRefusal?.(sessionId); } catch { /* Diagnostics do not control hosting. */ }
   }
 
   async function stopSession(sessionId: SessionId): Promise<void> {
@@ -76,10 +83,10 @@ export function createHomeSupervisor(ports: StopSupervisorPorts, warn: (line: st
         // have a newer epoch after an uncertain moving-home publication.
         const activated = await ports.activate(home, placement);
         if (!activated.ok) { report(sessionId, activated.refusal); continue; }
-        if (owner.kind === "live") { reported.delete(sessionId); continue; }
+        if (owner.kind === "live") { clearRefusal(sessionId); continue; }
         const result = await ports.start(home, placement);
         if (!result.ok) report(sessionId, result.refusal);
-        else reported.delete(sessionId);
+        else clearRefusal(sessionId);
       } catch { report(sessionId, unavailable()); }
     }
     for (const sessionId of managed) if (!seen.has(sessionId)) await stopSession(sessionId);

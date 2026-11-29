@@ -119,6 +119,7 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
   stoppedStatus: (home: StoppedHome) => SessionStatus;
   stoppedPlacements: StoppedPlacementPorts;
   requireWorkspaceConfigCheck: true;
+  queueSourceSync(machineId: string): void;
 }>, readiness?: Readiness): Promise<SettledRelocateOutcome> {
   let home: RelocateHome | null = null;
   let moveId: RelocateId | null = null;
@@ -216,6 +217,7 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
           if (disposition === "relocated" && ports.requireWorkspaceConfigCheck && installConfigChanges(pending.installed!)?.length !== 0)
             refuse("install-failed", "This move did not verify unchanged project config.",
               `Run spider roam stop ${request.sessionId}, review the destination's project config, then run spider roam start ${request.sessionId}.`);
+          if (disposition === "relocated") ports.queueSourceSync?.(pending.plan.source.machineId);
           value(await ports.publishHome(home, home.machineId));
           value(await ports.activate(home, placement));
           step = "start-destination";
@@ -363,6 +365,9 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
         return stoppedReply(stopped, "relocated");
       }
       await cas(moving, committed);
+      // The former source is already stopped. Refresh its replica without
+      // making the destination launch depend on another trip to the source.
+      ports.queueSourceSync?.(moving.machineId);
       value(await ports.publishHome(committed, committed.machineId));
       await complete(step);
       step = "start-destination";

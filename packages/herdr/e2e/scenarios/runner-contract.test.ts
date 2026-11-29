@@ -421,6 +421,17 @@ describe('runner boundary and report', () => {
     expect(selected).toHaveLength(1);
     expect(selected[0]).toMatchObject({ id: 'R19', tiers: ['headless'] });
   });
+  it('discovers and selects R22 explicitly as one serial headless story', async () => {
+    const options = parseOptions(['--tier', 'headless', '--story', 'R22'], {});
+    expect(options.ids).toEqual(['R22']);
+    expect(storyWorkers(options)).toBe(1);
+    expect(profileIds.headless).not.toContain('R22');
+    expect(parseOptions(['--tier', 'headless', '--task', 'roam'], {}).ids).not.toContain('R22');
+    // @ts-ignore Vite provides import.meta.glob during test transformation.
+    const definitions = await discoverScenarios(import.meta.glob('./roam-v0-intercom.test.ts'));
+    expect(selectScenarios(definitions, options).map(({ id, tiers }: { id: string; tiers: string[] }) => ({ id, tiers })))
+      .toEqual([{ id: 'R22', tiers: ['headless'] }]);
+  });
   it('pins the Linux release and selects registered headless stories for CI', async () => {
     const file = resolve('packages/herdr/e2e/controls/ci-stories.json');
     expect(existsSync(file)).toBe(true);
@@ -648,10 +659,11 @@ describe('runner boundary and report', () => {
       { id: 'S54', tier: 'ci', result: 'blocked', evidence: 'S54.json', reason: 'native-input' },
       { id: 'S55', tier: 'ci', result: 'failed', evidence: 'S55.json', reason: 'cleanup failed' },
     ]);
-    expect(matrix).toHaveLength(78);
+    expect(matrix).toHaveLength(79);
     expect(matrix.find((x: { id: string }) => x.id === 'R14').result).toBe('not exercised');
     expect(matrix.find((x: { id: string }) => x.id === 'R18').result).toBe('not exercised');
     expect(matrix.find((x: { id: string }) => x.id === 'R20').result).toBe('not exercised');
+    expect(matrix.find((x: { id: string }) => x.id === 'R22').result).toBe('not exercised');
     expect(matrix.find((x: { id: string }) => x.id === 'S01').result).toBe('not exercised');
     expect(matrix.find((x: { id: string }) => x.id === 'S56').result).toBe('failed');
     expect(complete(matrix, ['S52'])).toBe(true);

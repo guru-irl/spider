@@ -419,7 +419,7 @@ async function daemonMode() {
           const remoteEnv = { ...env, HC_TERMINAL_ID: env.HC_TERMINAL_ID ? `${state.coreId}/${env.HC_TERMINAL_ID}` : undefined };
           if (args[0] === 'attach') { await request(machine.socket, { argv: remoteArgs, env: remoteEnv }, bytes => s.write(bytes)); s.end(); return; }
           const result = await request(machine.socket, { ...message, argv: remoteArgs, env: remoteEnv, remoteRoute: true });
-          if (result.result?.address) result.result.address = `${on}/${result.result.address}`;
+          if (result.result?.address) result.result.address = `${args[0] === 'get' ? machine.name : on}/${result.result.address}`;
           if (result.result?.parent?.startsWith(state.coreId + '/')) result.result.parent = result.result.parent.slice(state.coreId.length + 1);
           s.end(JSON.stringify(result) + '\n'); return;
         }
@@ -446,7 +446,7 @@ async function daemonMode() {
           } else { const name = args[2]; state.machines = state.machines.filter(m => m.name !== name); state.terminals = state.terminals.filter(t => !t.address.startsWith(name + '/')); remoteChannels.get(name)?.destroy(); remoteChannels.delete(name); save(); reply(s, {}); }
         } else if (args[0] === 'run') {
           const name = nameArgument(args);
-          if (name && state.terminals.some(t => t.name === name && t.state === 'live')) {
+          if (name && state.terminals.some(t => !t.address.includes('/') && t.name === name && t.state === 'live')) {
             s.end(JSON.stringify({ stderr: { error: { kind: 'name_taken', message: `a live terminal is already named ${JSON.stringify(name)}`, hint: 'pick another name, or kill the one holding it' } }, exitCode: 3 }) + '\n'); return;
           }
           const address = `t${state.next++}`; const index = args.indexOf('--'); const program = index >= 0 ? args.slice(index + 1) : [];
@@ -465,7 +465,11 @@ async function daemonMode() {
           });
           reply(s, { address, agent: basename(program[0] || 'node'), cwd: t.cwd, parent, state: 'live', turn: 0 });
         } else if (['get', 'kill', 'rm', 'read', 'attach', 'label', 'keep'].includes(args[0])) {
-          const t = state.terminals.find(t => t.address === (terminal?.startsWith(state.coreId + '/') ? terminal.slice(state.coreId.length + 1) : terminal)); if (!t) { s.end(JSON.stringify({ stderr: { error: { kind: 'not_found', message: 'No such terminal', hint: null } }, exitCode: 3 }) + '\n'); return; }
+          const selector = terminal?.startsWith(state.coreId + '/') ? terminal.slice(state.coreId.length + 1) : terminal;
+          const named = (t, live = false) => !t.address.includes('/') && t.name === selector && (!live || t.state === 'live');
+          const t = state.terminals.find(t => t.address === selector) ?? (args[0] === 'get' && selector
+            ? state.terminals.find(t => named(t, true)) ?? state.terminals.findLast(t => named(t)) : undefined);
+          if (!t) { s.end(JSON.stringify({ stderr: { error: { kind: 'not_found', message: 'No such terminal', hint: null } }, exitCode: 3 }) + '\n'); return; }
           if (args[0] === 'get') { const { screenText, ...result } = t; reply(s, await withDimensions(result)); }
           else if (args[0] === 'read') reply(s, { text: t.screenText || '', complete: true, how: option('--lines') === '0' ? 'screen' : 'history' });
           else if (args[0] === 'attach') { s.write(t.screenText || ''); if (t.state === 'finished') s.end(); else { const sinks = attaches.get(t.address) || new Set(); sinks.add(s); attaches.set(t.address, sinks); s.on('close', () => sinks.delete(s)); } }

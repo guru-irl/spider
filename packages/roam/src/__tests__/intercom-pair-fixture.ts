@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve, sep } from "node:path";
 import { paths } from "@spider/db-core";
 import { main } from "../cli";
 import { parseHelperFence } from "../intercom-helper";
@@ -26,6 +26,10 @@ export interface PairScenario {
 
 const HUB = "00000000-0000-4000-8000-000000000001", A = "00000000-0000-4000-8000-000000000002", B = "00000000-0000-4000-8000-000000000003";
 const roots: string[] = [], closes: Array<() => void> = [];
+export function pairScenarioOwnsPath(file: string): boolean {
+  const absolute = resolve(file);
+  return roots.some(root => absolute.startsWith(root + sep));
+}
 export function cleanupPairScenarios(): void { for (const close of closes.splice(0)) close(); for (const root of roots.splice(0)) rmSync(root, { force: true, recursive: true }); }
 export async function scenario(): Promise<PairScenario> {
   const root = mkdtempSync(join(paths.scratch("worktree", process.cwd()), "pair-scenario-")); roots.push(root);

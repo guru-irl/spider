@@ -87,7 +87,38 @@ export interface ProvisionTransport {
   launchRelease(peer: Peer, operationId: string, requestFile: string): Promise<{ terminal: string }>;
 }
 
-function transportPorts(options: TransportOptions, journal?: Journal): ProvisionTransport {
+type FirstBoxRoute = { alias: string; core: CoreFence };
+
+async function observeRoute(binary: string, env: Readonly<NodeJS.ProcessEnv>, alias: string, signal: AbortSignal, exactOnly: boolean): Promise<{ core: CoreObservation; connected: boolean }> {
+  const call = { timeoutMs: DEFAULT_LIMITS.controlMs, signal };
+  const local = parseCore(await invokeCli(binary, ['server', 'status', '--json'], env, DEFAULT_LIMITS.replyBytes, undefined, call), env).coreId;
+  const reply = object(await invokeCli(binary, ['machine', 'ls', '--json'], env, DEFAULT_LIMITS.replyBytes, undefined, call));
+  if (!Array.isArray(reply.machines)) throw new HerdrError('invalid-reply', 'Expected a machine list');
+  const rows = reply.machines.map(object);
+  const exact = rows.filter(machine => machine.name === alias);
+  const matches = exactOnly || exact.length ? exact : rows.filter(machine => machineAliases(machine).includes(alias.toLowerCase().replace(/\.$/, '')));
+  if (!matches.length) throw new HerdrError('machine-not-found', 'The requested machine is unavailable');
+  if (matches.length !== 1) throw new HerdrError('machine-ambiguous', 'The requested machine name is ambiguous');
+  const core = { local, remote: text(matches[0].id) };
+  const connected = matches[0].state === 'connected';
+  if (exactOnly) {
+    if (!validCore(core)) throw new HerdrError('invalid-reply', 'Invalid core identity');
+    if (core.local === core.remote) throw new HerdrError('machine-is-local', 'The requested machine is the local core');
+    if (!connected) throw new HerdrError('machine-disconnected', 'The requested machine is not connected');
+  }
+  return { core, connected };
+}
+
+/** Select an exact connected name without probing or trusting the box's Spider identity. */
+export async function observeProvisionRoute(options: Pick<TransportOptions, 'binary' | 'env'>, alias: string): Promise<CoreFence> {
+  createArgvClient(options); // Apply the same socket/isolation guard as provision transport.
+  const env = Object.freeze({ ...options.env, HC_SOCKET: selectedSocket(options.env) });
+  try { return (await observeRoute(options.binary, env, alias, AbortSignal.timeout(DEFAULT_LIMITS.controlMs), true)).core; }
+  catch (error) { throw sanitizeBootstrapError(error); }
+}
+
+function transportPorts(options: TransportOptions, journal?: Journal, reservation?: FirstBoxRoute): ProvisionTransport {
+  const firstBox = reservation && { alias: reservation.alias, core: { ...reservation.core } };
   const binary = options.binary;
   const client = createArgvClient({ binary, env: options.env });
   const env = Object.freeze({ ...options.env, HC_SOCKET: selectedSocket(options.env) });
@@ -96,18 +127,16 @@ function transportPorts(options: TransportOptions, journal?: Journal): Provision
   const handles = new WeakMap<Peer, Resolved>();
   const provisionCores = new Map<string, CoreObservation>();
 
-  async function observe(alias: string, signal: AbortSignal): Promise<{ core: CoreObservation; connected: boolean }> {
-    const call = { timeoutMs: DEFAULT_LIMITS.controlMs, signal };
-    const local = parseCore(await invokeCli(binary, ['server', 'status', '--json'], env, DEFAULT_LIMITS.replyBytes, undefined, call), env).coreId;
-    const reply = object(await invokeCli(binary, ['machine', 'ls', '--json'], env, DEFAULT_LIMITS.replyBytes, undefined, call));
-    if (!Array.isArray(reply.machines)) throw new HerdrError('invalid-reply', 'Expected a machine list');
-    const rows = reply.machines.map(object);
-    const exact = rows.filter(machine => machine.name === alias);
-    const normalized = alias.toLowerCase().replace(/\.$/, '');
-    const matches = exact.length ? exact : rows.filter(machine => machineAliases(machine).includes(normalized));
-    if (!matches.length) throw new HerdrError('machine-not-found', 'The enrolled machine is unavailable');
-    if (matches.length !== 1) throw new HerdrError('machine-ambiguous', 'The enrolled machine alias is ambiguous');
-    return { core: { local, remote: text(matches[0].id) }, connected: matches[0].state === 'connected' };
+  async function observe(alias: string, signal: AbortSignal) {
+    if (!firstBox) return observeRoute(binary, env, alias, signal, false);
+    if (alias !== firstBox.alias) throw new HerdrError('machine-not-enrolled', 'The requested machine is not reserved');
+    // Any missing or ambiguous observation after reservation is uncertainty, not
+    // permission to direct work to a replacement or to reserve a different UUID.
+    let observation;
+    try { observation = await observeRoute(binary, env, alias, signal, true); }
+    catch { throw coreChanged(); }
+    if (!sameCore(observation.core, firstBox.core)) throw coreChanged();
+    return observation;
   }
 
   function invalidate(alias: string, expected: Resolved | undefined, reason: Resolved['invalidated'] = 'peer-invalidated'): void {
@@ -581,7 +610,7 @@ function transportPorts(options: TransportOptions, journal?: Journal): Provision
       try {
         const result = await bracket({ kind: 'bootstrap', peer: target }, undefined, DEFAULT_LIMITS.controlMs, async (signal, remainingMs, core) => {
           if (!sameCore(core, expectedCore)) throw coreChanged();
-          const stdin = Buffer.from(JSON.stringify({ globalRoot: target.globalRoot, machineId: peer.machineId, core: peer.core, coreId: core.remote, operationId }));
+          const stdin = Buffer.from(JSON.stringify({ globalRoot: target.globalRoot, machineId: peer.machineId, core: peer.core, coreId: core.remote, operationId, ...(firstBox ? { fresh: true } : {}) }));
           const bytes = await client.exec(target.alias, [target.node, '--input-type=module-typescript', '-e', BOOTSTRAP_IDENTITY_SCRIPT],
             { timeoutMs: remainingMs, maxBytes: 16 * 1024, stdin, signal });
           let reply: Record<string, unknown>;
@@ -619,6 +648,6 @@ export function createTransport(options: TransportOptions): Transport {
 }
 
 /** A narrow pre-enrollment identity operation, separate from ordinary transport. */
-export function createProvisionTransport(options: TransportOptions, journal: Journal): ProvisionTransport {
-  return transportPorts(options, journal);
+export function createProvisionTransport(options: TransportOptions, journal: Journal, firstBox?: FirstBoxRoute): ProvisionTransport {
+  return transportPorts(options, journal, firstBox);
 }

@@ -112,8 +112,7 @@ jobs:
         run: |
           code=0
           bash scripts/selection/with-recorder.sh "$SELECTION_WORK/raw" \
-            npx vitest run --shard=${{ matrix.shard }}/6 --maxWorkers=2 \
-            --reporter=default --reporter=json --outputFile="$SELECTION_WORK/vitest.json" || code=$?
+            node scripts/selection/run-root-shard.mjs "${{ matrix.shard }}/6" "$SELECTION_WORK/vitest.json" || code=$?
           if [ "$code" -ne 0 ]; then
             # A failed test can still leave a usable record. A broken runner cannot.
             if [ "$code" -ne 1 ] || ! jq -e '.numFailedTestSuites > 0 or .numFailedTests > 0' "$SELECTION_WORK/vitest.json"; then

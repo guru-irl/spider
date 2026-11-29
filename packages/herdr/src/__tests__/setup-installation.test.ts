@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import * as fs from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { planPaneEndpointInstallation, stagePaneEndpointInstallation } from '../../../host/src/herdr/pane-installation.js';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { expect, test, vi } from 'vitest';
@@ -262,6 +264,25 @@ test('the shell CLI validates absolute config arguments and invokes setup or doc
     expect(await runHerdrCli(argv, ports)).toBe(2);
   expect(output.join('')).toContain('Setup verified');
   expect(errors.join('')).toContain('usage');
+});
+
+test('setup checkpoints and repairs a corrupted staged pane endpoint', async () => {
+  const f = await fixture(), directory = join(f.h.root, 'dist/herdr');
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const source = 'export const createProductionPaneEndpointPorts = digest => ({protocol: 1, buildDigest: digest});';
+  await writeFile(join(directory, 'pane-endpoint.mjs'), source, { mode: 0o600 });
+  const staged = join(f.request.config.globalRoot, 'herdr/endpoints', `pane-endpoint-${createHash('sha256').update(source).digest('hex')}.mjs`);
+  f.parts.paneEndpointPlan = () => planPaneEndpointInstallation(f.request.config.globalRoot, f.h.root);
+  f.parts.stagePaneEndpoint = () => stagePaneEndpointInstallation(f.request.config.globalRoot, f.h.root);
+  await setupHerdr(f.request, f.parts);
+  await writeFile(staged, 'corrupted endpoint');
+  const result = await setupHerdr(f.request, f.parts);
+  expect(result.writes).toContain(staged);
+  expect(await readFile(staged, 'utf8')).toBe(source);
+  const quarantine = (await fs.readdir(dirname(staged))).find(name => name.includes('.quarantine-'));
+  expect(quarantine).toBeDefined();
+  expect(await readFile(join(dirname(staged), quarantine!), 'utf8')).toBe('corrupted endpoint');
+  expect((await setupHerdr(f.request, f.parts)).writes).toEqual([]);
 });
 
 test('CLI setup shows verification warnings and their repair', async () => {

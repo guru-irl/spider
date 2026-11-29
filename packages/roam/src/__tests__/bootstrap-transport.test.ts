@@ -4,7 +4,7 @@ import * as bytesClient from "../../../herdr/src/client/bytes";
 import * as coreClient from "../../../herdr/src/client/hc";
 import * as liveness from "../../../herdr/src/client/liveness";
 import { HerdrError } from "@spider/herdr/client/parse";
-import { createTransport } from "../transport";
+import { createTransport, observeProvisionRoute } from "../transport";
 import type { Peer } from "../contracts";
 import { bootstrapPeer, healthyInventory, inventoryEnvelope } from "./bootstrap-fixture";
 
@@ -44,7 +44,7 @@ function fixture(peers: readonly Peer[] = [bootstrapPeer], enrolled: readonly Pe
   if (!fixtureRoot) throw new Error("Fixture global root is required");
   const env = { HC_SOCKET: resolve(fixtureRoot, "bootstrap-fixture.sock"), HC_SESSION: "fixture" };
   const transport = createTransport({ binary: "/fixture/hc", env, enrolled });
-  return { transport, state, calls, events };
+  return { transport, state, calls, events, env };
 }
 
 it("inventories an unenrolled peer using only the before-and-after core fence", async () => {
@@ -279,3 +279,21 @@ it("reports cli-timeout when the fixed probe exceeds its deadline", async () => 
   expect(test.calls.at(-1)?.argv).toContain("--timeout");
   expect(vi.getTimerCount()).toBe(0);
 }, 5000);
+
+const exactBox = { name: "build-box", id: "box-core", state: "connected" };
+it.each([
+  { rows: [exactBox], error: null },
+  { rows: [{ ...exactBox, name: "other-box", host: "build-box" }], error: "machine-not-found" },
+  { rows: [exactBox, { ...exactBox, id: "other-core" }], error: "machine-ambiguous" },
+  { rows: [{ ...exactBox, state: "disconnected" }], error: "machine-disconnected" },
+  { rows: [{ ...exactBox, id: "local-core" }], error: "machine-is-local" },
+])("requires an exact connected non-local route (refusal: $error)", async ({ rows, error }) => {
+  const f = fixture();
+  vi.mocked(coreClient.invokeCli).mockImplementation(async (_binary, argv) => argv[0] === "server"
+    ? { core: { id: "local-core" }, version: "0.1.16" } : { machines: rows });
+  expect(observeProvisionRoute).toBeTypeOf("function");
+  const observation = observeProvisionRoute({ binary: "/fixture/hc", env: f.env }, "build-box");
+  if (error) await expect(observation).rejects.toMatchObject({ code: error });
+  else await expect(observation).resolves.toEqual({ local: "local-core", remote: "box-core" });
+  expect(f.calls).toEqual([]);
+});

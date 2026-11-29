@@ -1,11 +1,12 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import * as bytesClient from "../../../herdr/src/client/bytes";
 import * as coreClient from "../../../herdr/src/client/hc";
 import * as liveness from "../../../herdr/src/client/liveness";
 import { HerdrError } from "../../../herdr/src/client/parse";
+import { readFirstBoxReservation, reserveFirstBox } from "../provision-first-box";
 import * as transportModule from "../transport";
 import { BOOTSTRAP_HOME_SCRIPT, BOOTSTRAP_AGENT_DIRECTORY_SCRIPT, BOOTSTRAP_SCRIPT, BOOTSTRAP_SETTINGS_SCRIPT } from "../bootstrap-script";
 import { selectedSettingsDigests } from "../selected-files";
@@ -20,7 +21,7 @@ type ProvisionTransport = { transport: Transport; probeAgentDirectory(peer: Peer
   claimIdentity(peer: Peer, operationId: string, core: CoreFence): Promise<{ machineId: string; coreId: string }>;
   executeProvision(peer: Peer, request: Record<string, unknown>): Promise<unknown>;
   launchRelease(peer: Peer, operationId: string, requestFile: string): Promise<{ terminal: string }> };
-type Factory = (options: { binary: string; env: Readonly<NodeJS.ProcessEnv>; enrolled: readonly Peer[] }, journal: Journal) => ProvisionTransport;
+type Factory = (options: { binary: string; env: Readonly<NodeJS.ProcessEnv>; enrolled: readonly Peer[] }, journal: Journal, firstBox?: { alias: string; core: CoreFence }) => ProvisionTransport;
 const create = (transportModule as typeof transportModule & { createProvisionTransport?: Factory }).createProvisionTransport;
 
 afterEach(() => { vi.restoreAllMocks(); });
@@ -711,3 +712,82 @@ it("uses configured agent paths for directory, inventory and settings probes", a
   await port.previewSettings(peer, "/home/fixture", [{ path: ["theme"], sha256: "b".repeat(64) }], 1024, coreFence);
   expect(JSON.parse(f.calls.at(-1)!.stdin!.toString())).toMatchObject({ agentDir: peer.agentDir });
 }, 5000);
+
+it("does not claim or resolve an identity after the reserved exact route changes core", async () => {
+  const f = fixture(); f.consent();
+  vi.mocked(coreClient.invokeCli).mockImplementation(async (_binary, argv) => argv[0] === "server"
+    ? { core: { id: "local-core" }, version: "0.1.16" }
+    : { machines: [{ name: bootstrapPeer.alias, id: "replacement-core", state: "connected" }] });
+  const port = create!(f.options, f.journal, { alias: bootstrapPeer.alias, core: coreFence });
+  await expect(port.claimIdentity(bootstrapPeer, "op-1", coreFence)).rejects.toMatchObject({ code: "core-changed", retryable: true });
+  await expect(port.transport.resolve(bootstrapPeer)).rejects.toMatchObject({ code: "core-changed", retryable: true });
+  expect(f.calls).toEqual([]);
+});
+
+it("runs the actual first-box claim, refusing an occupied root and reusing a matching identity", async () => {
+  const home = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, "first-claim-"));
+  try {
+    const peer = { ...bootstrapPeer, globalRoot: join(home, "roaming"), core: join(home, "hc") };
+    mkdirSync(peer.globalRoot, { mode: 0o700 });
+    writeFileSync(join(peer.globalRoot, "occupied"), "not roaming state");
+    writeFileSync(peer.core, `#!/bin/sh\nprintf '%s\\n' '{"core":{"id":"remote-core"}}'\n`, { mode: 0o700 });
+    const f = fixture(peer); f.consent(peer);
+    vi.mocked(coreClient.invokeCli).mockImplementation(async (_binary, argv) => argv[0] === "server"
+      ? { core: { id: "local-core" }, version: "0.1.16" }
+      : { machines: [{ name: peer.alias, id: "remote-core", state: "connected" }] });
+    vi.mocked(bytesClient.invokeBytes).mockImplementation(async (_binary, argv, _env, options) => {
+      const args = argv.slice(argv.indexOf("--") + 1);
+      const run = spawnSync(process.execPath, args.slice(1), {
+        input: options.stdin, env: { ...process.env, HOME: home }, cwd: home, encoding: "utf8", timeout: 3000,
+      });
+      expect(run.status, run.stderr).toBe(0);
+      return Buffer.from(run.stdout);
+    });
+    const port = create!(f.options, f.journal, { alias: peer.alias, core: coreFence });
+    const claim = () => port.claimIdentity(peer, "op-1", coreFence);
+    const identity = join(peer.globalRoot, "roam", "machine.json");
+    await expect(claim()).rejects.toMatchObject({ code: "unsafe-identity" });
+    expect(existsSync(identity)).toBe(false);
+    rmSync(join(peer.globalRoot, "occupied"));
+    const roam = join(peer.globalRoot, "roam");
+    mkdirSync(roam, { mode: 0o700 });
+    writeFileSync(join(roam, ".machine-00000000-0000-4000-8000-000000000001.tmp"), "", { mode: 0o600 });
+    await expect(claim()).resolves.toEqual({ machineId: peer.machineId, coreId: "remote-core" });
+    const bytes = readFileSync(identity);
+    await expect(claim()).resolves.toEqual({ machineId: peer.machineId, coreId: "remote-core" });
+    expect(readFileSync(identity)).toEqual(bytes);
+    expect(lstatSync(identity).mode & 0o7777).toBe(0o600);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+it("reuses one private first-box reservation and refuses changed inputs or a second box", async () => {
+  const root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, "reserve-"));
+  try {
+    const roam = join(root, "roam"), hubMachineId = "00000000-0000-4000-8000-000000000002";
+    mkdirSync(roam, { mode: 0o700 });
+    writeFileSync(join(roam, "machine.json"), JSON.stringify({ machineId: hubMachineId }), { mode: 0o600 });
+    const config = { enabled: false, role: "hub", machineId: hubMachineId, hubMachineId, coreUnit: "launchd", peers: [] };
+    const configure = () => writeFileSync(join(roam, "config.json"), JSON.stringify(config), { mode: 0o600 });
+    const request = { alias: "build-box", core: coreFence, operationId: "first-op", paths: {
+      core: bootstrapPeer.core, node: bootstrapPeer.node, globalRoot: bootstrapPeer.globalRoot,
+      npmPrefix: "/home/fixture/install", agentDir: "/home/fixture/agent",
+    } };
+    configure();
+    await expect(reserveFirstBox(root, request)).rejects.toMatchObject({ message: "provision-enroll-requires-enabled-hub" });
+    await expect(readFirstBoxReservation(root)).resolves.toBeNull();
+    config.enabled = true; configure();
+    const saved = await reserveFirstBox(root, request);
+    expect(saved).toEqual({ version: 1, hubMachineId, machineId: expect.stringMatching(/^[a-f0-9-]{36}$/), ...request });
+    expect(saved.machineId).not.toBe(hubMachineId);
+    const file = join(roam, "setup-peer.json"), bytes = readFileSync(file);
+    expect(lstatSync(file).mode & 0o7777).toBe(0o600);
+    expect(lstatSync(file).nlink).toBe(1);
+    await expect(reserveFirstBox(root, { ...request, operationId: undefined })).resolves.toEqual(saved);
+    await expect(reserveFirstBox(root, { ...request, paths: { ...request.paths, node: "/different/node" } })).rejects.toThrow();
+    await expect(reserveFirstBox(root, { ...request, alias: "second-box" })).rejects.toThrow();
+    await expect(reserveFirstBox(root, { ...request, core: { ...coreFence, remote: "replacement-core" } })).rejects.toMatchObject({ message: "provision-core-changed" });
+    expect(readFileSync(file)).toEqual(bytes);
+    chmodSync(file, 0o644);
+    await expect(readFirstBoxReservation(root)).rejects.toThrow();
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

@@ -13,7 +13,7 @@ import spiderExtension from "../extension";
 
 const scratch = join(dirname(fileURLToPath(import.meta.url)), "..", "..", ".spider", "scratch", `res-disc-${process.pid}`);
 
-type Handler = (event: unknown) => unknown;
+type Handler = (event: unknown, ctx?: unknown) => unknown;
 
 function fakePi(): { pi: unknown; handlers: Map<string, Handler[]> } {
   const handlers = new Map<string, Handler[]>();
@@ -42,6 +42,40 @@ afterAll(() => {
 });
 
 describe("resources_discover", () => {
+  it.each([false, true])("offers project skills only when pi reports trust: %s", async trusted => {
+    const { pi, handlers } = fakePi();
+    spiderExtension(withPiEvents(pi as never), hostUnitPorts);
+    const proj = join(scratch, `trust-${trusted}`);
+    const projectSkills = join(proj, ".spider", "skills");
+    mkdirSync(projectSkills, { recursive: true });
+    const paths: string[] = [];
+    for (const h of handlers.get("resources_discover") ?? []) {
+      const result = await h({ type: "resources_discover", cwd: proj, reason: "startup" }, {
+        cwd: proj, isProjectTrusted: () => trusted,
+      }) as { skillPaths?: string[] } | undefined;
+      paths.push(...(result?.skillPaths ?? []));
+    }
+    expect(paths.includes(projectSkills)).toBe(trusted);
+    expect(paths).toContain(baselineSkillsDir());
+    expect(paths).toContain(resolve("packages/pstack/skills"));
+    expect(paths).toContain(resolve("packages/intercom/skills"));
+  });
+
+  it.each([undefined, () => { throw new Error("trust unavailable"); }])("defaults to untrusted when trust is unavailable", async isProjectTrusted => {
+    const { pi, handlers } = fakePi();
+    spiderExtension(withPiEvents(pi as never), hostUnitPorts);
+    const proj = join(scratch, "trust-unavailable");
+    const projectSkills = join(proj, ".spider", "skills");
+    mkdirSync(projectSkills, { recursive: true });
+    const paths: string[] = [];
+    for (const h of handlers.get("resources_discover") ?? []) {
+      const result = await h({ type: "resources_discover", cwd: proj, reason: "startup" }, { cwd: proj, isProjectTrusted }) as { skillPaths?: string[] } | undefined;
+      paths.push(...(result?.skillPaths ?? []));
+    }
+    expect(paths).not.toContain(projectSkills);
+    expect(paths).toContain(baselineSkillsDir());
+  });
+
   it("contributes every bundled skill collection", async () => {
     const { pi, handlers } = fakePi();
     spiderExtension(withPiEvents(pi as never), hostUnitPorts);

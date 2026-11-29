@@ -84,7 +84,7 @@ export function renderFlow(document: Document, flow: FlowData, unit: Unit, id: s
   const detail = (label: string, value: Value, fraction: number) => `${label}, ${formatValue(value, unit)} ${unit}, ${share(fraction)} of total, ${value.calls} calls${value.unpricedCalls ? `, ${value.unpricedCalls} unpriced calls` : ""}`;
   const hide = () => { tooltip.hidden = true; frame.setAttribute("visibility", "hidden"); paths.forEach(({ path }) => path.setAttribute("opacity", "1")); };
   function interact(target: SVGElement, matches: (edge: FlowEdge) => boolean, label: string, value: Value, fraction: number, modelId?: string) {
-    if (modelId && target.tagName.toLowerCase() !== "path") { target.setAttribute("title", modelId); target.append(node("title", {}, modelId)); }
+    if (modelId && target.tagName.toLowerCase() !== "path") target.setAttribute("title", modelId);
     target.setAttribute("tabindex", "0"); target.setAttribute("role", "img"); target.setAttribute("aria-label", detail(label, value, fraction));
     const show = () => {
       paths.forEach(({ edge, path }) => path.setAttribute("opacity", matches(edge) ? "1" : "0.16"));

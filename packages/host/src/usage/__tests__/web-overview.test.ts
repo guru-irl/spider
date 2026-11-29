@@ -52,6 +52,10 @@ describe("Overview v4", () => {
     const node = descendants(flow).find(n => n.getAttribute("data-flow-node-model") === id)!;
     expect(node.textContent).toContain(name);
     expect(node.getAttribute("title")).toBe(id);
+    node.dispatchEvent(new Event("pointerenter"));
+    const tooltip = descendants(flow).find(n => n.getAttribute("role") === "tooltip")!;
+    expect(tooltip.textContent).toContain(name);
+    expect(tooltip.textContent).toContain(id);
     const daily = s.nodes().find(n => n.getAttribute("data-panel") === "daily")!;
     expect(descendants(daily).some(n => n.textContent === name && n.getAttribute("title") === id)).toBe(true);
     s.page.dispose();

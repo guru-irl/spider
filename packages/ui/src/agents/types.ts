@@ -48,6 +48,8 @@ export interface AgentActions {
   kill(runId: string): void | Promise<void>;
 }
 
+export type PillVariant = "tint" | "solid";
+
 export interface ThemeAdapter {
   fg(token: string, s: string): string;
   bg(token: string, s: string): string;
@@ -59,6 +61,7 @@ export interface ThemeAdapter {
   modelName?(model: string): string | undefined;
   activityTint?(text: string, strength: number): string;
   roleTint?(hex: string, text: string, strength: number): string;
+  pill?(color: string, text: string, variant?: PillVariant): string;
 }
 
 const ROLE_ACCENTS = new Map<string, string>([

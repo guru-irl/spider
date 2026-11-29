@@ -32,6 +32,7 @@ const ICONS = {
   failure: { text: "×", nerd: "\u{F0156} " },
   noticeError: { text: "", nerd: "\uF00D " },
   noticeTruncated: { text: "", nerd: "\uF071 " },
+  cacheMiss: { text: "!", nerd: "\u{F1640} " },
   success: { text: "✓", nerd: "\u{F012C} " },
   question: { text: "?", nerd: "\u{F02D6} " },
   running: { text: "●", nerd: "●" },

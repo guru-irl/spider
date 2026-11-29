@@ -74,7 +74,7 @@ export function renderAgentRoamNotice(feedback, theme, compact = false) {
     : feedback?.kind === 'invalid' ? 'Invalid agent action. See the Herdr log.' : null;
   if (!message) return null;
   const tooltip = feedback.kind === 'refused' ? `${message} (${feedback.code})` : message;
-  return div().id('spider-agent-roam-notice').px(8).py(2).bg(theme.hover ?? '#ffffff12').text_size(11)
+  return div().id('spider-agent-roam-notice').px(8).py(2).rounded(0).bg(theme.hover ?? '#ffffff12').text_size(11)
     .text_color(theme.blocked ?? theme.foreground).tooltip(tooltip)
     .when(compact, el => el.flex_shrink_1().min_w(0).truncate()).child(message);
 }
@@ -97,7 +97,7 @@ export function renderMachinePill(fact, theme, font, control) {
   const confirmed = feedback?.kind === 'complete' && feedback.epoch >= (control.binding?.target.homeEpoch ?? 0);
   const label = pending || confirmed ? feedback.label : fact.label;
   const pill = div().id('spider-machine-pill').flex_shrink_1().min_w(0).max_w(pending ? 220 : 150).truncate().px(8).h(18).flex().items_center()
-    .rounded(999).bg('#ffffff14').font_family(font).text_size(11).text_color(theme.muted ?? theme.dim ?? theme.foreground).tooltip(label);
+    .rounded(0).bg('#ffffff14').font_family(font).text_size(11).text_color(theme.muted ?? theme.dim ?? theme.foreground).tooltip(label);
   if (!capture) return pill.child(label);
   pill.gap(4)
     .when(Boolean(host?.openOverlay && !pending), el => el.cursor_pointer().hover(style => style.bg(theme.hover ?? '#ffffff12'))

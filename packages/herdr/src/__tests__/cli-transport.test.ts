@@ -133,6 +133,21 @@ it('reports the local process start and observed exit in order', async () => {
   expect(observations).toEqual(['started:4321', 'exited:4321']);
 }, 5000);
 
+it.each([
+  { argv: ['send', '--json', '--force', 'remote.invalid/t42', 'synthetic-send-text'], context: { command: 'send', address: 'remote.invalid/t42' } },
+  { argv: ['run', '--json', '--name', 'synthetic-name', '--', 'synthetic-program', '--parent', 'synthetic-argument'], context: { command: 'run' } },
+  { argv: ['read', 't42', '--lines', '100', '--json'], context: { command: 'read', address: 't42' } },
+])('reports only the safe invocation context for a failed $context.command', async ({ argv, context }) => {
+  const core = await createClientFixture();
+  try {
+    await core.configure({ failure: { kind: 'not_found', message: 'No such terminal', hint: null }, failureExitCode: 3 });
+    const error = await invokeCli(core.hcBinary, argv, { ...core.localEnv, SYNTHETIC_VALUE: 'synthetic-environment' }, undefined, Buffer.from('synthetic-stdin')).catch((failure: unknown) => failure);
+    expect(error).toBeInstanceOf(HerdrError);
+    expect(error).toMatchObject({ code: 'not_found', message: 'No such terminal' });
+    expect((error as HerdrError).details).toStrictEqual({ exitCode: 3, signal: null, hint: null, ...context });
+  } finally { await core.close(); }
+});
+
 it('core calls honor cleanup deadlines and reap the CLI instead of leaving it running', async () => {
   const core = await createClientFixture(), f = fixture('slow');
   try {

@@ -181,7 +181,7 @@
                   ]
                 }
               ],
-              "radius": 12,
+              "radius": 0,
               "border": {
                 "width": 1,
                 "color": "#38383a"

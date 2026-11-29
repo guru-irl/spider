@@ -282,13 +282,20 @@ export function describeFeedError(error) {
   return FEED_SOURCES[error.source] ?? (/[.!?]$/.test(error.message) ? error.message : `${error.message}.`);
 }
 
-/** The panel for the shown space; missing or unverified owners stay hidden. */
-export function projectSpacePanel(feeds, space, now, extra = {}) {
-  const scope = extra.scope, active = scope?.spaces.find(item => item.id === space?.id);
+/** Request the feed reader's verified liveness evidence for placed owners. */
+export function ownerReadOptions(panes, terminals) {
+  const ownerTerminals = panes.map(pane => pane.terminal).filter(Boolean);
+  const ownerPids = Object.fromEntries(terminals.filter(terminal => terminal.state === 'live' && Number.isSafeInteger(terminal.pid) && terminal.pid > 0).map(terminal => [terminal.address, terminal.pid]));
+  return { ownerTerminals, ownerPids };
+}
+
+/** Sessions and Notifications use the same verified active-space join. */
+function activeSpaceFeeds(feeds, space, scope) {
+  const active = scope?.spaces.find(item => item.id === space?.id);
   const tabs = new Set(active?.tabs.map(tab => tab.id) ?? []);
   const panes = new Set((scope?.panes ?? []).filter(pane => tabs.has(pane.tab) && pane.terminal).map(pane => pane.terminal));
   const terminals = new Map((scope?.terminals ?? []).filter(terminal => terminal.state === 'live' && panes.has(terminal.address)).map(terminal => [terminal.address, terminal]));
-  const mine = projectSpiderPanel(feeds).sessions.map(row => row.feed).filter(feed => {
+  return feeds.filter(feed => {
     if (!scope?.liveOwners.has(feed.sessionId)) return false;
     const owner = feed.owner.terminal;
     const address = owner.address === `${owner.coreId}/${owner.terminalId}` ? owner.terminalId : owner.address;
@@ -297,6 +304,91 @@ export function projectSpacePanel(feeds, space, now, extra = {}) {
       && (!labels['spider.owner-core'] || labels['spider.owner-core'] === owner.coreId)
       && (!labels['spider.owner-terminal'] || [owner.terminalId, owner.address].includes(labels['spider.owner-terminal'])));
   });
+}
+
+const DOCK_SESSIONS = { view: 'sessions' };
+const dockViewKey = spaceId => `spider.dock-view/${spaceId}`;
+const notificationFilter = value => value === 'all' || value === 'decisions' || value === 'status';
+
+export function readDockSelection(spaceId, read) {
+  const stored = spaceId ? read(dockViewKey(spaceId)) : null;
+  return stored?.view === 'notifications' && notificationFilter(stored.filter)
+    ? { view: 'notifications', filter: stored.filter } : DOCK_SESSIONS;
+}
+
+function findLayoutNode(node, id) {
+  if (node?.id === id) return node;
+  for (const child of node?.children ?? []) {
+    const found = findLayoutNode(child, id);
+    if (found) return found;
+  }
+  return null;
+}
+
+function dockState(layout) {
+  const panel = findLayoutNode(layout, 'panel'), body = findLayoutNode(panel, 'panel-body');
+  return body && { hidden: Boolean(panel.hidden), child: body.active ?? body.children?.find(child => !child.hidden)?.id };
+}
+
+function pressedDockButton(dock, selection) {
+  if (!dock || dock.hidden) return null;
+  if (dock.child === 'files' || dock.child === 'changes') return dock.child;
+  if (dock.child !== 'spider') return null;
+  return selection.view === 'sessions' ? 'sessions' : selection.filter;
+}
+
+export function dockPressedButton(layout, selection) {
+  return pressedDockButton(dockState(layout), selection);
+}
+
+/** Tabs owns per-space restoration. The rail issues commands only on a press. */
+export function pressDockButton(layout, spaceId, button, { shared, setShared, run }) {
+  const dock = dockState(layout);
+  if (!spaceId || !dock) return;
+  const previous = readDockSelection(spaceId, shared), pressed = pressedDockButton(dock, previous);
+  if (pressed === button || (button === 'all' && notificationFilter(pressed))) {
+    run('layout.hide', { id: 'panel' });
+    return;
+  }
+  let child = button;
+  if (button === 'sessions' || notificationFilter(button)) {
+    child = 'spider';
+    const next = button === 'sessions' ? DOCK_SESSIONS : { view: 'notifications', filter: button };
+    if (next.view !== previous.view || next.filter !== previous.filter) setShared(dockViewKey(spaceId), next);
+  }
+  if (dock.hidden || dock.child !== child) run('layout.select', { stack: 'panel-body', child });
+  if (dock.hidden) run('layout.show', { id: 'panel' });
+}
+
+/** Phase 4 contains no legacy notices or inferred statuses from runs. */
+export function projectSpaceNotifications({ feeds, space, scope, now, read, errors, seen }) {
+  const rows = [], counts = { all: 0, decisions: 0, status: 0 };
+  if (read !== 'ready') return { health: read, rows, counts };
+  let stale = false;
+  for (const feed of activeSpaceFeeds(feeds, space, scope)) {
+    if (feed.lifecycle !== 'live') continue;
+    if (panelSessionState(feed, now) === 'disconnected') { stale = true; continue; }
+    if (!feed.needs) continue;
+    const { openDecisions, decision, status } = feed.needs, sessionId = feed.sessionId, name = nameOf(feed);
+    if (openDecisions > 0) {
+      rows.push({ kind: 'decisions', key: JSON.stringify(['decision', sessionId, decision?.id ?? null]), sessionId,
+        title: `${name} is waiting on ${plural(openDecisions, 'decision')}`, detail: decision?.preview ?? null, at: decision?.at ?? null });
+      counts.decisions += openDecisions;
+    }
+    if (status) {
+      rows.push({ kind: 'status', key: JSON.stringify(['status', sessionId, status.at]), sessionId, at: status.at,
+        title: `${name} posted a status update`, detail: status.headline, unread: status.at > (seen?.get(sessionId) ?? -1) });
+      counts.status++;
+    }
+  }
+  rows.sort((a, b) => (b.at ?? -1) - (a.at ?? -1) || compare(a.key, b.key));
+  counts.all = rows.length;
+  return { health: errors.length ? 'failed' : stale ? 'stale' : 'ready', rows, counts };
+}
+
+/** The panel for the shown space; missing or unverified owners stay hidden. */
+export function projectSpacePanel(feeds, space, now, extra = {}) {
+  const mine = activeSpaceFeeds(projectSpiderPanel(feeds).sessions.map(row => row.feed), space, extra.scope);
   const pace = projectPace(feeds, now);
   const notifications = visibleNotifications(projectNotifications(mine, now), extra.dismissed ?? new Map());
   return { space, pace, notifications, sessions: mine.map(feed => ({ ...projectSessionFacts(feed, now), feed })) };

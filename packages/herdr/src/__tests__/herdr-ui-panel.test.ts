@@ -153,15 +153,14 @@ describe('panel demarcations (rendered by the strict mod API)', () => {
     expect(output.cost).toEqual([['1.3k'], 'JetBrains Mono', true, 48]);
     expect(output.missing).toEqual(['\u2013']);
   });
-  test('a failed command gets no card; an intentional card renders its agent as a slim pill', async () => {
+  test('a failed command gets no card; an intentional card renders a square agent label', async () => {
     const output = await runPanelScene<{ job: boolean; pill: unknown[]; text: string[] }>(`const a=JSON.parse(files[0]);a.updatedAt=Date.now();a.status={native:'blocked',effective:'blocked',message:null};
       files[0]=JSON.stringify(a);props.labelContract={version:1,labels:{job:'spider.job',kind:'spider.kind',session:'spider.session',run:'spider.run',machine:'spider.machine',displayName:'spider.display-name'},kinds:{exec:'exec',execFile:'exec-file',batch:'batch'}};
       a.notifications=[{id:'job-result:j1',kind:'job-result',scope:'session',sessionId:a.sessionId,ownerAddress:a.owner.terminal.address,createdAt:Date.now()-60000,title:'Job j1',body:'Exit 1',action:{kind:'focus-owner',sessionId:a.sessionId,address:a.owner.terminal.address},job:{id:'j1',runId:null,commandPreview:'make test build',machine:'build.invalid',address:'build.invalid/t9',exitCode:1,signal:null,finishedAt:Date.now()-60000}},{id:'notice-1',kind:'intentional',scope:'session',sessionId:a.sessionId,ownerAddress:a.owner.terminal.address,createdAt:Date.now(),title:'Owner',body:'Choose a fix',urgency:'attention',runId:null,action:{kind:'focus-owner',sessionId:a.sessionId,address:a.owner.terminal.address}}];files[0]=JSON.stringify(a);
       initView(panel,cx);await tasks[0];const tree=panel.render(cx);const row=byId(tree,'need-intentional:first:notice-1');const p=byId(row,'pill-intentional:first:notice-1-0');
-      console.log(JSON.stringify({job:Boolean(byId(tree,'need-job:j1')),pill:[texts(p),p.items.length,p.styles.rounded[0],p.styles.bg[0],p.styles.font_family[0]],text:texts(byId(tree,'spider-notifications'))}));`, feed('first', 'space-3'));
+      console.log(JSON.stringify({job:Boolean(byId(tree,'need-job:j1')),pill:[texts(p),p.items.length,p.styles.rounded?.[0],p.styles.bg[0],p.styles.font_family[0]],text:texts(byId(tree,'spider-notifications'))}));`, feed('first', 'space-3'));
     expect(output.job).toBe(false);
-    // Agent: icon plus name in a slim pill.
-    expect(output.pill).toEqual([['first'], 2, 999, '#ffffff0d', 'JetBrains Mono']);
+    expect(output.pill).toEqual([['first'], 2, null, '#ffffff0d', 'JetBrains Mono']);
     expect(output.text).toEqual(['!', 'first', 'Choose a fix']);
   });
 });

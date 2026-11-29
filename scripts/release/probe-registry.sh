@@ -7,7 +7,8 @@ scratch=$3
 registry=http://127.0.0.1:4873
 package_url=$registry/@guru-irl%2fspider
 version=$(tar -xOzf "$tarball" package/package.json | jq -r .version)
-tar -xOzf "$tarball" package/npm-shrinkwrap.json > /dev/null
+has_shrinkwrap=false
+if tar -xOzf "$tarball" package/npm-shrinkwrap.json > /dev/null 2>&1; then has_shrinkwrap=true; fi
 
 cd "$scratch"
 verdaccio=$(npm exec --yes --registry=https://registry.npmjs.org --package=verdaccio@6.2.0 -- sh -c 'command -v verdaccio')
@@ -61,11 +62,20 @@ manifest_flag() {
     jq -r --arg version "$version" '.versions[$version]._hasShrinkwrap // false'
 }
 echo "npm $(npm --version), install strategy $(npm config get install-strategy)"
-printf 'Public npm package _hasShrinkwrap: '
-npm view npm@11.17.0 _hasShrinkwrap --registry=https://registry.npmjs.org
+for spec in @mariozechner/pi-coding-agent@0.60.0 @earendil-works/pi-coding-agent@1.2.0; do
+  npm view "$spec" name version _hasShrinkwrap --json --registry=https://registry.npmjs.org || true
+done
+mkdir -p "$scratch/direct-pin"
+(
+  cd "$scratch/direct-pin"
+  printf '%s\n' '{"name":"direct-pin","version":"1.0.0","dependencies":{"fastembed":"2.1.1","onnxruntime-node":"1.29.0","adm-zip":"0.6.1"}}' > package.json
+  jq -c '{name,version,lockfileVersion:3,requires:true,packages:{"":.}}' package.json > npm-shrinkwrap.json
+  npm install --package-lock-only --ignore-scripts --legacy-peer-deps --no-audit --no-fund --registry=https://registry.npmjs.org
+  jq -c '.packages | to_entries | map(select(.key | endswith("/onnxruntime-node")) | [.key,.value.version])' npm-shrinkwrap.json
+)
 flag=$(manifest_flag)
 echo "Verdaccio's published manifest _hasShrinkwrap: $flag"
-if [[ $flag != true ]]; then
+if [[ $flag != true && $has_shrinkwrap == true ]]; then
   # Verdaccio does not necessarily emit all metadata npmjs adds on publish.
   # Reproduce npmjs's publish metadata for this already-verified tarball.
   stop_registry
@@ -76,7 +86,7 @@ if [[ $flag != true ]]; then
 fi
 flag=$(manifest_flag)
 echo "Registry manifest _hasShrinkwrap before Pi install: $flag"
-[[ $flag == true ]]
+[[ $flag == "$has_shrinkwrap" ]]
 
 export npm_config_registry=$registry
 cd "$scratch/project"

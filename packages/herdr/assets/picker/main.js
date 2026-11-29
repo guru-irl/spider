@@ -172,8 +172,14 @@ export class Picker extends View {
       else if (row.kind === 'new-tab') {
         const local = herdr.spaces().find(space => space.id === row.space && space.machine === null);
         if (!local) { this.problem = 'No local space is available'; return; }
-        const operationId = Date.now().toString(36) + Math.random().toString(36).slice(2);
-        herdr.openOverlay({ mod: 'spider-machine-picker', kind: 'dialog', width: 440, height: 480, frame: 'none', props: { continuation: 'menu', machineKey: null, intent: { operationId, space: local.id, place: 'tab', anchor: null, program: { kind: 'shell' } } } });
+        const manifest = await herdr.readTextFile(`${herdr.appHome()}/mods/spider-machine-picker/mod.json`);
+        if (this.closed) return;
+        if (!herdr.spaces().some(space => space.id === local.id && space.machine === null)) { this.problem = 'No local space is available'; return; }
+        if (manifest === null) herdr.run('tab.new', { space: local.id });
+        else {
+          const operationId = Date.now().toString(36) + Math.random().toString(36).slice(2);
+          herdr.openOverlay({ mod: 'spider-machine-picker', kind: 'dialog', width: 440, height: 480, frame: 'none', props: { continuation: 'menu', machineKey: null, intent: { operationId, space: local.id, place: 'tab', anchor: null, program: { kind: 'shell' } } } });
+        }
       } else if (row.kind === 'new-space') herdr.run('space.new', { machine: '' });
       else if (row.kind === 'target') {
         const action = row.target.action;

@@ -29,7 +29,7 @@ export function joinToolCards(container: Container, rows: string[], width: numbe
       : options.isGapCard?.(component) ? "other" : undefined;
   if (width < 1 || !container.children?.some(child => {
     const value = kind(child);
-    return value === "tool" || value === "card" || value === "other";
+    return value === "tool" || value === "card" || value === "other" || value === "user";
   })) return rows;
   const layout = (container as Container & { mouseLayout?: MouseLayout }).mouseLayout;
   const entries = layout?.children;
@@ -73,11 +73,10 @@ export function joinToolCards(container: Container, rows: string[], width: numbe
     const boxed = identified && top !== undefined && isEdge(top, "top", width);
     const current: Kind | undefined = boxed ? identified : top !== undefined && isEdge(top, "top", width) ? undefined
       : part.some(row => stripTerminalSequences(row).trim() !== "") ? "plain" : undefined;
-    const card = (value: Kind | undefined) => value === "card" || value === "tool" || value === "other";
-    const cardJoin = previous && current && (previous === "card" || current === "card" || previous === "tool" && current === "tool") &&
-      previous !== "plain" && current !== "plain" && previous !== "other" && current !== "other" && boxed;
+    const card = (value: Kind | undefined) => value === "card" || value === "tool" || value === "other" || value === "user";
+    const cardJoin = card(previous) && card(current) && boxed && part.length > (internalSpacer ? 2 : 1);
     const plainJoin = previous && current && (card(previous) && current === "plain" || previous === "plain" && card(current));
-    const join = (cardJoin || plainJoin) && (pending || internalSpacer);
+    const join = cardJoin || (plainJoin && (pending || internalSpacer));
     if (join && pending && cardJoin) {
       output.length = pending.row;
       for (let i = pending.mouse; i < mouseChildren.length; i++) mouseChildren[i] = { ...mouseChildren[i]!, height: 0 };
@@ -85,18 +84,20 @@ export function joinToolCards(container: Container, rows: string[], width: numbe
       output.splice(pending.spacerRow, 1);
       mouseChildren[pending.spacerMouse] = { ...mouseChildren[pending.spacerMouse]!, height: 0 };
     }
-    if (join && internalSpacer) {
+    const skipped = join ? (internalSpacer ? 1 : 0) + (cardJoin ? 1 : 0) : 0;
+    if (skipped) {
       const component = entry.component;
-      const remaining = part.slice(1);
-      // Assistant messages can place their OSC zone start on the spacer.
-      remaining[0] = part[0]! + remaining[0]!;
+      const remaining = part.slice(skipped);
+      // Pi places OSC zone markers on rows that may be removed at the seam.
+      const controls = part.slice(0, skipped).flatMap(row => row.match(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/gu) ?? []).join("");
+      remaining[0] = controls + remaining[0]!;
       output.push(...remaining);
       const mouse: Component = {
-        render: w => component.render(w).slice(1),
+        render: w => component.render(w).slice(skipped),
         invalidate: () => component.invalidate?.(),
-        handleMouse: event => component.handleMouse?.({ ...event, y: event.y + 1, height: event.height + 1 }),
+        handleMouse: event => component.handleMouse?.({ ...event, y: event.y + skipped, height: event.height + skipped }),
       };
-      mouseChildren.push({ component: mouse, height: entry.height - 1 });
+      mouseChildren.push({ component: mouse, height: entry.height - skipped });
     } else {
       output.push(...part);
       mouseChildren.push(entry);

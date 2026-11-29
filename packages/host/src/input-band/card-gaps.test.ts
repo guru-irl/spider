@@ -94,8 +94,8 @@ function frame(style: IconStyle = "nerd") {
 
 const cards: Kind[] = ["organism", "intercom", "compaction", "done", "command", "escalation"];
 const boxed: Kind[] = [...cards, "tool", "user"];
-const pairs = boxed.flatMap(first => boxed.filter(second => cards.includes(first) || cards.includes(second)).map(second => [first, second] as const));
-it.each(pairs)("joins %s to %s with one visible row between cards", (first, second) => {
+const pairs = boxed.flatMap(first => boxed.map(second => [first, second] as const));
+it.each(pairs)("joins %s to %s using only the upper bottom edge", (first, second) => {
   const f = frame(); f.add(first);
   const firstAlone = f.chat.render(width);
   f.add(second);
@@ -103,16 +103,64 @@ it.each(pairs)("joins %s to %s with one visible row between cards", (first, seco
   const rows = plain(painted);
   const bottom = rows.findIndex(row => /^▝▀+$/u.test(row));
   expect(bottom).toBeGreaterThanOrEqual(0);
-  expect(rows[bottom + 1]).toBe(`▗${"▄".repeat(width - 1)}`);
+  expect(rows[bottom + 1]).toMatch(/^▐ /u);
   const g = frame(); g.add(second);
   const secondAlone = g.chat.render(width);
   const coloredGlyph = (row: string, glyph: string) => row.match(new RegExp(`\\x1b\\[38;[\\d;]+m${glyph}\\x1b\\[39m`, "u"))?.[0];
   const firstEdge = firstAlone.find(row => plain([row])[0]!.startsWith("▝"))!;
-  const secondEdge = secondAlone.find(row => plain([row])[0]!.startsWith("▗"))!;
+  const secondBody = secondAlone.find(row => plain([row])[0]!.startsWith("▐"))!;
   expect(coloredGlyph(firstEdge, "▝")).toBeDefined();
-  expect(coloredGlyph(secondEdge, "▗")).toBeDefined();
+  expect(coloredGlyph(secondBody, "▐")).toBeDefined();
   expect(coloredGlyph(painted[bottom]!, "▝")).toBe(coloredGlyph(firstEdge, "▝"));
-  expect(coloredGlyph(painted[bottom + 1]!, "▗")).toBe(coloredGlyph(secondEdge, "▗"));
+  expect(coloredGlyph(painted[bottom + 1]!, "▐")).toBe(coloredGlyph(secondBody, "▐"));
+});
+
+it.each([["user", "assistant"], ["assistant", "user"]] as const)("uses the half edge between %s and %s", (first, second) => {
+  const f = frame(); f.add(first); f.add(second);
+  const painted = f.chat.render(width);
+  const rows = plain(painted);
+  const band = rows.findIndex(row => row.includes("User reply"));
+  const text = rows.findIndex(row => row.includes("Assistant reply"));
+  expect(band).toBeGreaterThanOrEqual(0);
+  expect(text).toBeGreaterThanOrEqual(0);
+  if (first === "user") {
+    expect(rows.slice(band + 1, text)).toEqual([`▝${"▀".repeat(width - 1)}`]);
+  } else {
+    expect(rows.slice(text + 1, band)).toEqual([`▗${"▄".repeat(width - 1)}`]);
+  }
+  expect(painted[band]).toContain(theme.fg("accent", "▐"));
+});
+
+it("preserves sent-message OSC markers and mouse hits when its top edge is joined", () => {
+  const f = frame(); f.add("tool"); f.add("user");
+  const message = f.chat.children.find(child => child instanceof UserMessageComponent) as UserMessageComponent;
+  let hits = 0;
+  message.children[0]!.handleMouse = event => {
+    if (event.type !== "click" || event.x !== 1 || event.y !== 1 || event.width !== width - 3) return undefined;
+    hits++; return { handled: true };
+  };
+  const painted = f.chat.render(width);
+  const rows = plain(painted);
+  const y = rows.findIndex(row => row.includes("User reply"));
+  expect(rows[y - 1]).toBe(`▝${"▀".repeat(width - 1)}`);
+  expect(painted[y]).toContain("\x1b]133;A\x07");
+  expect(painted[y + 1]).toContain("\x1b]133;B\x07\x1b]133;C\x07");
+  const click = (x: number): TuiMouseEvent => ({ type: "click", button: "left", x, y, width,
+    height: rows.length, screenX: x, screenY: y, shift: false, alt: false, ctrl: false });
+  expect(f.chat.handleMouse(click(3))).toBeUndefined();
+  expect(f.chat.handleMouse(click(4))).toMatchObject({ handled: true });
+  expect(hits).toBe(1);
+});
+
+it("keeps the compaction open action after a joined sent-message band", () => {
+  const f = frame(); f.add("user"); f.add("compaction");
+  const rows = plain(f.chat.render(width));
+  const y = rows.findIndex(row => row.includes("compaction"));
+  const x = visibleWidth(rows[y]!.slice(0, rows[y]!.indexOf("open ↗")));
+  expect(rows[y - 1]).toBe(`▝${"▀".repeat(width - 1)}`);
+  expect(f.chat.handleMouse({ type: "click", button: "left", x, y, width, height: rows.length,
+    screenX: x, screenY: y, shift: false, alt: false, ctrl: false })).toMatchObject({ handled: true });
+  expect(f.opens).toHaveLength(1);
 });
 
 it("aligns the compaction icon, title and body with the tool card in both icon modes", () => {
@@ -158,7 +206,7 @@ it.each([...cards, "tool"] as const)("uses the half edge as the gap from %s to t
   expect(rows[thinking - 1]).toBe(`▝${"▀".repeat(width - 1)}`);
 });
 
-it.each(["branch", "skill"] as const)("uses half edges around the %s summary without joining adjacent cards", kind => {
+it.each(["branch", "skill"] as const)("uses half edges around the %s summary and joins adjacent cards", kind => {
   const f = frame(); f.add("assistant"); f.add(kind); f.add("thinking");
   const rows = plain(f.chat.render(width));
   const reply = rows.findIndex(row => row.includes("Assistant reply"));
@@ -169,8 +217,7 @@ it.each(["branch", "skill"] as const)("uses half edges around the %s summary wit
     const g = frame(); for (const item of order) g.add(item);
     const joined = plain(g.chat.render(width));
     const bottom = joined.findIndex(row => row.startsWith("▝"));
-    expect(joined[bottom + 1]).toBe("");
-    expect(joined[bottom + 2]).toBe(`▗${"▄".repeat(width - 1)}`);
+    expect(joined[bottom + 1]).toMatch(/^▐ /u);
   }
 });
 
@@ -200,7 +247,7 @@ it("keeps the assistant OSC zone and the compaction open target across the short
   expect(f.opens).toHaveLength(1);
 });
 
-it("retains foreign boxed spacing but shortens the gap to an unboxed custom renderer", () => {
+it("joins foreign boxed and unboxed custom renderers to a card", () => {
   for (const boxed of [true, false]) {
     const f = frame("text"); f.add("organism");
     const kind = boxed ? "foreign.notice" : "spider.command";
@@ -214,12 +261,7 @@ it("retains foreign boxed spacing but shortens the gap to an unboxed custom rend
     f.chat.addChild(custom);
     const rows = plain(f.chat.render(width));
     const bottom = rows.findIndex(row => /^▝▀+$/u.test(row));
-    if (boxed) {
-      expect(rows[bottom + 1]).toBe("");
-      expect(rows[bottom + 2]).toBe("▄".repeat(width));
-    } else {
-      expect(rows[bottom + 1]).toBe("Unboxed notice");
-    }
+    expect(rows[bottom + 1]).toBe(boxed ? " Foreign notice" : "Unboxed notice");
   }
 });
 
@@ -237,7 +279,7 @@ it("joins cards across an invisible assistant turn", () => {
   invisible.addChild(new Spacer(2)); f.chat.addChild(invisible); f.add("intercom");
   const rows = plain(f.chat.render(width));
   const bottom = rows.findIndex(row => /^▝▀+$/u.test(row));
-  expect(rows[bottom + 1]).toBe(`▗${"▄".repeat(width - 1)}`);
+  expect(rows[bottom + 1]).toMatch(/^▐ /u);
 });
 
 it("keeps the compaction open action and Pi's expansion working after a join", () => {

@@ -300,9 +300,9 @@ it.each([false, true])("places consecutive default and self-shell cards together
   const rows = plain(chat(first, second, card("third")).render(24));
   expect(rows).toEqual([
     "", "▄".repeat(24), " first", expanded ? " first expanded" : " first collapsed", "▀".repeat(24),
-    "▄".repeat(24), " second", "▀".repeat(24), "▄".repeat(24),
+    " second", "▀".repeat(24), "▄".repeat(24),
     expanded ? " second expanded" : " second collapsed", "▀".repeat(24),
-    "▄".repeat(24), " third", "▀".repeat(24),
+    " third", "▀".repeat(24),
   ]);
 });
 
@@ -333,7 +333,7 @@ it.each([
   const width = 24;
   const rows = plain(root.render(width));
   expect(rows).toEqual(["", "▄".repeat(width), " first", "▀".repeat(width),
-    "▄".repeat(width), " second", " second collapsed", "▀".repeat(width)]);
+    " second", " second collapsed", "▀".repeat(width)]);
   const layout = (root as unknown as { mouseLayout: { children: { height: number }[] } }).mouseLayout;
   expect(layout.children.reduce((sum, entry) => sum + entry.height, 0)).toBe(rows.length);
   const y = rows.indexOf(" second collapsed");
@@ -347,7 +347,7 @@ it("keeps joining across a hidden tool after a blank assistant", () => {
   Object.assign(hidden, { hideComponent: true });
   const rows = plain(chat(card("first"), withBlankRows(response([toolCall])), hidden, card("second")).render(24));
   const end = rows.indexOf("▀".repeat(24));
-  expect(rows[end + 1]).toBe("▄".repeat(24));
+  expect(rows[end + 1]).toBe(" second");
 });
 
 it("restores assistant rows as streaming content becomes visible", () => {
@@ -356,7 +356,7 @@ it("restores assistant rows as streaming content becomes visible", () => {
   const root = chat(card("first"), middle, card("second"));
   const initial = plain(root.render(24));
   const end = initial.indexOf("▀".repeat(24));
-  expect(initial[end + 1]).toBe("▄".repeat(24));
+  expect(initial[end + 1]).toBe(" second");
   middle.updateContent(response([{ type: "text", text: "Now visible" }, toolCall]));
   const updated = plain(root.render(24));
   expect(updated.slice(end + 1, end + 4)).toEqual(["Now visible", "▄".repeat(24), " second"]);
@@ -383,8 +383,7 @@ it("joins Pi's built-in read when its default shell has half edges", () => {
   read.updateResult({ content: [{ type: "text", text: "Guide" }], isError: false });
   const rows = plain(chat(card("first"), assistant(response([toolCall])), read).render(32));
   const end = rows.indexOf("▀".repeat(32));
-  expect(rows[end + 1]).toBe("▄".repeat(32));
-  expect(rows[end + 2]).toContain("read");
+  expect(rows[end + 1]).toContain("read");
 });
 
 it("does not remove blank assistant rows when the next tool is unboxed", () => {
@@ -442,7 +441,7 @@ it("joins cards using the active bundled Pi Spacer class", async () => {
   const rows = plain(root.render(width));
   const end = rows.indexOf("▀".repeat(width));
   expect(end).toBeGreaterThan(0);
-  expect(rows[end + 1]).toBe("▄".repeat(width));
+  expect(rows[end + 1]).toBe(" second");
   const y = rows.indexOf(" collapsed");
   expect(y).toBeGreaterThan(end);
   expect(root.handleMouse({ type: "click", button: "left", x: 2, y, width, height: rows.length, screenX: 2, screenY: y, shift: false, alt: false, ctrl: false })).toMatchObject({ handled: true });
@@ -457,10 +456,9 @@ it("keeps spacing around non-tool and hidden tool components", () => {
     renderShell: "self", renderCall: () => new Container(),
   }, tui, "/project");
   const rows = plain(chat(card("first"), hidden, empty, card("second"), custom(), card("third")).render(24));
-  expect(rows.slice(0, 7)).toEqual(["", "▄".repeat(24), " first", "▀".repeat(24), "▄".repeat(24), " second", "▀".repeat(24)]);
-  expect(rows.slice(7, 10)).toEqual(["", "▄".repeat(24), " [notice]"]);
+  expect(rows.slice(0, 7)).toEqual(["", "▄".repeat(24), " first", "▀".repeat(24), " second", "▀".repeat(24), " [notice]"]);
   const last = rows.indexOf(" third");
-  expect(rows.slice(last - 2, last)).toEqual(["", "▄".repeat(24)]);
+  expect(rows[last - 1]).toBe("▀".repeat(24));
 });
 
 it("uses the half edge after non-tool text when an intervening tool is hidden", () => {
@@ -480,7 +478,7 @@ it.each(["first", "second"])("joins the native self-shell edit as the %s card", 
   const root = position === "first" ? chat(edit, other) : chat(other, edit);
   const rows = plain(root.render(32));
   const boundary = rows.indexOf("▀".repeat(32));
-  expect(rows[boundary + 1]).toBe("▄".repeat(32));
+  expect(rows[boundary + 1]).toContain(position === "first" ? "other" : "edit");
 });
 
 it("leaves a tool with an unknown leading component unchanged", () => {
@@ -502,7 +500,7 @@ it("restores stock spacing when the transcript patch is disabled", () => {
   const root = chat(card("first"), card("second"));
   const stock = root.render(24);
   stop = activate();
-  expect(plain(root.render(24))[4]).toBe("▄".repeat(24));
+  expect(plain(root.render(24))[4]).toBe(" second");
   stop();
   stop = undefined;
   expect(root.render(24)).toEqual(stock);

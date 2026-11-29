@@ -203,7 +203,7 @@ describe("transcript card bars", () => {
     const end = plain.findIndex(row => row.startsWith("▝"));
     expect(end).toBeGreaterThan(0);
     expect(rows[end]).toContain(theme.fg("success", "▝"));
-    expect(rows[end + 1]).toContain(theme.fg("error", "▗"));
+    expect(rows[end + 1]).toContain(theme.fg("error", "▐"));
     const y = plain.findIndex((row, i) => row.includes("collapsed") && i > end);
     expect(y).toBeGreaterThan(end);
     expect(root.handleMouse({ type: "click", button: "left", x: 10, y, width: 64, height: rows.length, screenX: 10, screenY: y, shift: false, alt: false, ctrl: false })).toMatchObject({ handled: true });

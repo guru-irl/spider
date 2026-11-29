@@ -732,6 +732,27 @@ it.each(["empty legacy directory", "v0 routes", "alias only", "local mailbox and
   },
 );
 
+it.each(["doctor", "enable"] as const)("%s tolerates an unrelated WAL appearing in the roam root during inspection", async command => {
+  const f = fixture("hub"), journal = join(f.root, "roam", "journal.db"), wal = join(f.root, "roam", "v0-cache.db-wal");
+  openJournal(journal);
+  const openSnapshot = snapshots.openDiagnosticSnapshot;
+  const snapshot = vi.spyOn(snapshots, "openDiagnosticSnapshot").mockImplementation(file => {
+    if (file === journal && !existsSync(wal)) writeFileSync(wal, "unrelated WAL", { mode: 0o600 });
+    return openSnapshot(file);
+  });
+  const io = { out: vi.fn(), err: vi.fn() };
+  try {
+    const code = await main(["roam", command, "--json"], io, { v0: { lifecycle: f.options } });
+    const report = JSON.parse(io.out.mock.calls.at(-1)![0]);
+    expect(readFileSync(wal, "utf8")).toBe("unrelated WAL");
+    expect(code, JSON.stringify(report)).toBe(0);
+    if (command === "doctor") expect(report.value.diagnostics).toEqual(expect.arrayContaining([
+      expect.objectContaining({ severity: "info", reason: expect.stringMatching(/^legacy-upgrade-ready/) }),
+    ]));
+    else expect(report.reason).toBe("roaming-enabled");
+  } finally { snapshot.mockRestore(); }
+});
+
 it("refuses an owned legacy move socket without connecting to or unlinking it", async () => {
   const f = fixture("hub"), file = join(f.root, "roam", "move.sock"), connections = vi.fn();
   const server = createServer(socket => { connections(); socket.destroy(); });

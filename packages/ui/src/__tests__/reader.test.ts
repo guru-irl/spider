@@ -2,7 +2,7 @@ import {
   Text, TuiAltScreen, stripTerminalSequences, visibleWidth, type Terminal,
 } from "@earendil-works/pi-tui";
 import { afterEach, expect, it, vi } from "vitest";
-import { TabbedReader } from "../components/reader.js";
+import { ReaderPane, TabbedReader } from "../components/reader.js";
 
 const identity = (text: string) => text;
 const theme = {
@@ -55,6 +55,20 @@ function fixture(contentRows = 31, width = 78, height = 16) {
   });
   return { tui, reader, background, terminal, text, screen, send: (data: string) => input(data), mouse, click, firstEntry, track };
 }
+
+it("maps pane coordinates to the last painted content after reveal and reset", () => {
+  const pane = new ReaderPane(new Text("One\nTwo\nThree\nFour\nFive", 0, 0), { theme, requestRender() {} });
+  running.push(() => pane.dispose());
+  expect(pane.render(20, 2).map(row => stripTerminalSequences(row).trim())).toEqual(["One", "Two"]);
+  pane.reveal(4);
+  expect(pane.rowAt(1)).toBe(1); // The next render, not the scroll request, moves the target.
+  expect(pane.render(20, 2)[1]).toContain("Five");
+  expect(pane.rowAt(1)).toBe(4);
+  expect(pane.rowAt(2)).toBeUndefined();
+  pane.reset();
+  expect(pane.render(20, 2)[0]).toContain("One");
+  expect(pane.rowAt(0)).toBe(0);
+});
 
 it("covers the transcript and switches tabs by Tab, Shift-Tab and arrow keys", () => {
   const app = fixture();

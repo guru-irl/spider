@@ -44,7 +44,7 @@ function provisionFixture() {
   const journal = openJournal(join(root, "journal.db"));
   const actions: string[] = [], diagnostics: Array<{ reason: string; severity: string }> = [];
   const state = { consent: true, signedIn: false, peerEnabled: false };
-  const inventory = healthyInventory();
+  const inventory = { ...healthyInventory(), legacyPairs: "legacy-upgrade-ready" as const };
   const transport: Transport = {
     async bootstrapProbe() { return structuredClone(inventory); }, async resolve(peer) { return peer; },
     async exec() { throw new Error("unexpected transport"); }, async run() { throw new Error("unexpected transport"); },

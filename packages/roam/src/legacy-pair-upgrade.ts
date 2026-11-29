@@ -244,6 +244,44 @@ class MarkerObservation {
     } catch { this.unknown.add("legacy intercom paths or configuration unavailable"); }
     if (!skipGlobalLedger) this.routeLedger(root);
   }
+  /** Inspect host resources left outside the roaming root, without changing either file. */
+  host(home: string): void {
+    try {
+      if (!isAbsolute(home) || resolve(home) !== home) throw new Error("Unsafe home");
+      const homeBefore = this.directory(home, "host-home", false, "ancestor");
+      if (!homeBefore) throw new Error("Missing home");
+      withPinnedLegacyDirectory(home, homeBefore, () => this.withStableEvidence(() => {
+        const units = join(home, ".config", "systemd", "user"), unitBefore = this.directory(units, "host-units", false);
+        if (unitBefore) withPinnedLegacyDirectory(units, unitBefore, () => {
+          const names = readEntryNames(units, MAX_EVIDENCE_ENTRIES);
+          this.directoryEntries.set(units, names);
+          for (const name of names) if (/^spider-pair-[A-Za-z0-9][A-Za-z0-9._-]{0,127}-(?:host|connect)\.service$/.test(name)) {
+            if (!this.stat(join(units, name), "host-pair-unit")) throw new EvidenceChanged();
+            this.findings.add("legacy intercom pair unit");
+          }
+        });
+        const ssh = join(home, ".ssh"), sshBefore = this.directory(ssh, "host-ssh", false);
+        if (sshBefore) withPinnedLegacyDirectory(ssh, sshBefore, () => {
+          const file = join(ssh, "authorized_keys"), before = this.stat(file, "host-authorized-keys");
+          if (!before) return;
+          if (!before.isFile() || before.isSymbolicLink() || !owned(before) || before.nlink !== 1n || before.size > 1_048_576n ||
+              process.platform !== "win32" && (before.mode & 0o022n) !== 0n) throw new Error("Unsafe authorized keys");
+          const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+          try {
+            if (stamp(fstatSync(fd, { bigint: true })) !== stamp(before)) throw new EvidenceChanged();
+            const bytes = Buffer.alloc(Number(before.size) + 1);
+            try {
+              const length = readSync(fd, bytes, 0, bytes.length, 0);
+              if (length !== Number(before.size) || stamp(fstatSync(fd, { bigint: true })) !== stamp(before)) throw new EvidenceChanged();
+              const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, length));
+              if (/(?:^|[\t ])spider-intercom:[A-Za-z0-9][A-Za-z0-9._-]{0,127}(?=[\t \r\n]|$)/m.test(text))
+                this.findings.add("legacy intercom pair authorization");
+            } finally { bytes.fill(0); }
+          } finally { closeSync(fd); }
+        });
+      }));
+    } catch { this.unknown.add("legacy intercom host resources unavailable"); }
+  }
   routeLedger(parent: string, mailbox?: MailboxSnapshot): void {
     try {
       if (!isAbsolute(parent) || resolve(parent) !== parent) throw new Error("Unsafe route root");
@@ -293,10 +331,26 @@ class MarkerObservation {
 }
 
 /** Inspect only ownership, type, presence, and the old config. Never open the pair queue. */
-export function inspectLegacyPairUpgrade(root: string, options?: { skipGlobalLedger?: true }): LegacyPairObservation {
+export function inspectLegacyPairUpgrade(root: string, options?: { skipGlobalLedger?: true; home?: string }): LegacyPairObservation {
   const observation = new MarkerObservation();
   observation.root(root, options?.skipGlobalLedger === true);
+  if (options?.home !== undefined) observation.host(options.home);
   return observation.result();
+}
+
+/** Classify pair units reported by the user service manager without starting or changing them. */
+export function inspectLegacyPairServices(run: (args: readonly string[]) => { status: number | null; stdout: string; error?: unknown; signal?: string | null }): LegacyUpgradeInventory["status"] {
+  try {
+    for (const command of ["list-units", "list-unit-files"]) {
+      const args = ["--user", command, ...(command === "list-units" ? ["--all"] : []), "--plain", "--no-legend", "--no-pager", "spider-pair-*.service"];
+      const child = run(args);
+      if (child.error || child.signal || child.status !== 0 || typeof child.stdout !== "string") return "legacy-upgrade-unverified";
+      const lines = child.stdout.split("\n").map(line => line.trim()).filter(Boolean);
+      if (lines.some(line => !/^spider-pair-[^\s]+\.service(?:\s|$)/.test(line))) return "legacy-upgrade-unverified";
+      if (lines.length) return "legacy-upgrade-blocked";
+    }
+    return "legacy-upgrade-ready";
+  } catch { return "legacy-upgrade-unverified"; }
 }
 
 /** Inspect the shared journal without following or modifying its source paths. */

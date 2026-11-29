@@ -4,14 +4,14 @@ import { invokeCli, machineAliases } from '@spider/herdr/client/hc';
 import type { CliRequestOptions } from '@spider/herdr/client/cli-transport';
 import { HerdrError, object, parseCore, selectedSocket, text } from '@spider/herdr/client/parse';
 import { DEFAULT_LIMITS } from './contracts';
-import { BOOTSTRAP_HOME_SCRIPT, BOOTSTRAP_AGENT_DIRECTORY_SCRIPT, BOOTSTRAP_IDENTITY_SCRIPT, BOOTSTRAP_SCRIPT, BOOTSTRAP_SETTINGS_SCRIPT } from './bootstrap-script';
+import { BOOTSTRAP_HOME_SCRIPT, BOOTSTRAP_AGENT_DIRECTORY_SCRIPT, BOOTSTRAP_IDENTITY_SCRIPT, BOOTSTRAP_LEGACY_PAIR_SCRIPT, BOOTSTRAP_SCRIPT, BOOTSTRAP_SETTINGS_SCRIPT } from './bootstrap-script';
 import { getProvisionRemoteScript, isProvisionAction, UnsupportedProvisioningNodeError } from './provision-remote-script';
 import { validIntercomReadiness } from './intercom-readiness';
 import { isCorePinStatus } from './enrollment';
 import { isMachineId } from './machine-id';
 import { normalizeConfiguredClis, normalizeCoreUnit, parseBootstrapInventory, sanitizeBootstrapError } from './bootstrap-reply';
 import type { BootstrapPeer, CallOptions, Journal, Peer, Transport } from './contracts';
-import type { AgentDirectoryProbe, CoreFence } from './provision-contracts';
+import type { AgentDirectoryProbe, CoreFence, LegacyPairStatus } from './provision-contracts';
 import { validSettingsDigests, validSelectedPaths } from './selected-files';
 import { destinationPermissionPath, isPermissionTighteningCount, permissionTreeRoot, isAgentModeFailure, isInstallModeFailure, isAgentModeRepairs, isAgentModePreview, agentModeRefusal } from './provision-permissions';
 import type { SettingsDestinationPreview, SettingsKeyDigest } from './selected-files';
@@ -68,6 +68,18 @@ function bootstrapTarget(value: BootstrapPeer): BootstrapPeer {
   if (typeof alias !== 'string' || !alias || alias.length > 255 || alias.trim() !== alias || /[\u0000-\u001f\u007f]/.test(alias) ||
       [node, pi, cli, core, globalRoot, ...(agentDir === undefined ? [] : [agentDir])].some(file => typeof file !== 'string' || file.length > 4096 || !posix.isAbsolute(file) || /[\u0000-\u001f\u007f]/.test(file))) return invalid();
   return Object.freeze({ alias, node, pi, cli, core, globalRoot, ...(agentDir === undefined ? {} : { agentDir }) });
+}
+function parseLegacyPairReply(bytes: Buffer): LegacyPairStatus {
+  let value: unknown;
+  try { value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)); }
+  catch { throw new HerdrError('invalid-bootstrap-reply', 'Invalid pair inventory reply'); }
+  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).sort().join() !== 'kind,value,version')
+    throw new HerdrError('invalid-bootstrap-reply', 'Invalid pair inventory reply');
+  const row = value as Record<string, unknown>;
+  if (row.version !== 1 || row.kind !== 'legacy-pair' || typeof row.value !== 'string' ||
+      !['legacy-upgrade-ready', 'legacy-upgrade-blocked', 'legacy-upgrade-unverified'].includes(row.value))
+    throw new HerdrError('invalid-bootstrap-reply', 'Invalid pair inventory reply');
+  return row.value as LegacyPairStatus;
 }
 function deadline(value: number): void {
   if (!Number.isSafeInteger(value) || value <= 0 || value > 2_147_483_647) {
@@ -255,6 +267,11 @@ function transportPorts(options: TransportOptions, journal?: Journal, reservatio
       if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) throw new HerdrError('invalid-byte-limit', 'A positive bootstrap reply limit is required');
       const checks = normalizeConfiguredClis(options?.configuredClis);
       const coreUnit = normalizeCoreUnit(options?.coreUnit);
+      const legacyHome = options?.legacyHome;
+      if (legacyHome !== undefined && (typeof legacyHome !== 'string' || legacyHome === '/' || legacyHome.length > 4096 ||
+          !posix.isAbsolute(legacyHome) || posix.normalize(legacyHome) !== legacyHome || /[\u0000-\u001f\u007f]/.test(legacyHome) ||
+          !(target.globalRoot === legacyHome || target.globalRoot.startsWith(`${legacyHome}/`))))
+        throw new HerdrError('invalid-bootstrap-request', 'Invalid pair inventory home');
       if (options?.expectedCore !== undefined && !validCore(options.expectedCore)) throw new HerdrError('invalid-bootstrap-request', 'Invalid bootstrap probe request');
       const pinned = provisionCores.get(target.alias);
       if (pinned && options?.expectedCore && !sameCore(pinned, options.expectedCore)) throw coreChanged();
@@ -263,15 +280,29 @@ function transportPorts(options: TransportOptions, journal?: Journal, reservatio
         globalRoot: target.globalRoot, ...(target.agentDir ? { agentDir: target.agentDir } : {}), coreUnit,
         checks: checks.map(({ executable, authFile }) => ({ executable, authFile })) };
       if (Buffer.byteLength(JSON.stringify({ ...request, coreId: '' })) > 300_000) throw new HerdrError('invalid-bootstrap-request', 'Invalid bootstrap probe request');
-      const result = await bracket({ kind: 'bootstrap', peer: target }, undefined, timeoutMs, (signal, remainingMs, core) => {
+      const result = await bracket({ kind: 'bootstrap', peer: target }, undefined, timeoutMs, async (signal, remainingMs, core) => {
         if (expectedCore && !sameCore(core, expectedCore)) throw coreChanged();
         const stdin = Buffer.from(JSON.stringify({ ...request, coreId: core.remote }));
         if (stdin.length > 300_000) throw new HerdrError('invalid-bootstrap-request', 'Invalid bootstrap probe request');
-        return client.exec(target.alias, [target.node, '-e', BOOTSTRAP_SCRIPT],
+        const bytes = await client.exec(target.alias, [target.node, '-e', BOOTSTRAP_SCRIPT],
           { timeoutMs: remainingMs, maxBytes: Math.min(maxBytes, 64 * 1024), stdin, signal });
+        const inventory = parseBootstrapInventory(bytes, target, checks.length, coreUnit);
+        if (legacyHome === undefined) return inventory;
+        const pairInput = Buffer.from(JSON.stringify({ home: legacyHome, globalRoot: target.globalRoot }));
+        let pairBytes: Buffer;
+        try { pairBytes = await client.exec(target.alias, [target.node, '--input-type=module-typescript', '-e', BOOTSTRAP_LEGACY_PAIR_SCRIPT],
+          { timeoutMs: remainingMs, maxBytes: Math.min(maxBytes, 8192), stdin: pairInput, signal }); }
+        catch (error) {
+          if (signal.aborted || error instanceof HerdrError && ['cli-aborted', 'cli-timeout', 'core-changed', 'core-unavailable',
+            'machine-not-found', 'machine-ambiguous', 'peer-invalidated'].includes(error.code)) throw error;
+          return { ...inventory, legacyPairs: 'legacy-upgrade-unverified' as const };
+        }
+        let legacyPairs: LegacyPairStatus;
+        try { legacyPairs = parseLegacyPairReply(pairBytes); } catch { legacyPairs = 'legacy-upgrade-unverified'; }
+        return { ...inventory, legacyPairs };
       })
         .catch(error => { throw sanitizeBootstrapError(error); });
-      return parseBootstrapInventory(result.value, target, checks.length, coreUnit);
+      return result.value;
     },
     async exec(peer, argv, options: CallOptions) {
       const state = resolved(peer);

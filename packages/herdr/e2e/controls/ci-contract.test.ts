@@ -290,12 +290,15 @@ describe('PR relay story gate', () => {
       const sourceFile = ts.createSourceFile(file, readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true);
       const visit = (node: ts.Node): void => {
         let specifier: string | undefined;
+        let typeOnly = false;
         if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
           specifier = node.moduleSpecifier.text;
+          typeOnly = ts.isImportDeclaration(node) ? Boolean(node.importClause?.isTypeOnly) : node.isTypeOnly;
         } else if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword && node.arguments.length > 0 && ts.isStringLiteral(node.arguments[0]!)) {
           specifier = node.arguments[0]!.text;
         } else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument) && ts.isStringLiteral(node.argument.literal)) {
           specifier = node.argument.literal.text;
+          typeOnly = true;
         }
         if (specifier?.startsWith('.') || specifier?.startsWith('@spider/')) {
           const direct = specifier.startsWith('.') ? resolve(file, '..', specifier) : undefined;
@@ -303,7 +306,10 @@ describe('PR relay story gate', () => {
           if (!resolved) throw new Error(`Cannot resolve ${specifier} imported by ${relative(root, file)}`);
           // TypeScript prefers declarations, while Vitest loads the adjacent JavaScript source.
           const runtime = resolved.replace(/\.d\.(ts|mts|cts)$/, (_, ext: string) => `.${ext === 'ts' ? 'js' : ext === 'mts' ? 'mjs' : 'cjs'}`);
-          pending.push(resolve(existsSync(runtime) ? runtime : resolved));
+          if (runtime !== resolved && !ts.sys.fileExists(runtime) && !typeOnly) {
+            throw new Error(`Cannot resolve runtime source for ${specifier} imported by ${relative(root, file)}`);
+          }
+          pending.push(resolve(ts.sys.fileExists(runtime) ? runtime : resolved));
         }
         ts.forEachChild(node, visit);
       };
@@ -318,19 +324,68 @@ describe('PR relay story gate', () => {
     ['packages/roam/**', 'packages/roam/top.ts', 'packages/roam/src/relay/index.ts'],
     ['packages/intercom/**', 'packages/intercom/top.ts', 'packages/intercom/src/broker/client.ts'],
     ['packages/host/src/roam/**', 'packages/host/src/roam/top.ts', 'packages/host/src/roam/nested/control.ts'],
-    ['packages/db-core/src/roam/**', 'packages/db-core/src/roam/top.ts', 'packages/db-core/src/roam/nested/state.ts'],
+    ['packages/db-core/src/**', 'packages/db-core/src/top.ts', 'packages/db-core/src/nested/control.ts'],
     ['packages/herdr/src/client/**', 'packages/herdr/src/client/top.ts', 'packages/herdr/src/client/nested/transport.ts'],
+    ['packages/herdr/src/config.ts', 'packages/herdr/src/config.ts'],
+    ['packages/herdr/src/contracts.ts', 'packages/herdr/src/contracts.ts'],
+    ['packages/herdr/src/feed/cleanup.ts', 'packages/herdr/src/feed/cleanup.ts'],
+    ['packages/herdr/src/feed/publisher.ts', 'packages/herdr/src/feed/publisher.ts'],
+    ['packages/herdr/src/feed/writer.ts', 'packages/herdr/src/feed/writer.ts'],
+    ['packages/herdr/src/index.ts', 'packages/herdr/src/index.ts'],
+    ['packages/herdr/src/jobs/**', 'packages/herdr/src/jobs/top.ts', 'packages/herdr/src/jobs/nested/control.ts'],
+    ['packages/herdr/src/notices.ts', 'packages/herdr/src/notices.ts'],
+    ['packages/herdr/src/panes/codec.ts', 'packages/herdr/src/panes/codec.ts'],
+    ['packages/herdr/src/panes/lifecycle.ts', 'packages/herdr/src/panes/lifecycle.ts'],
+    ['packages/herdr/src/panes/store.ts', 'packages/herdr/src/panes/store.ts'],
+    ['packages/herdr/src/panes/types.ts', 'packages/herdr/src/panes/types.ts'],
+    ['packages/herdr/src/remote/console.ts', 'packages/herdr/src/remote/console.ts'],
+    ['packages/herdr/src/remote/runtime.ts', 'packages/herdr/src/remote/runtime.ts'],
+    ['packages/herdr/src/roam-placement.ts', 'packages/herdr/src/roam-placement.ts'],
+    ['packages/herdr/src/sessions/**', 'packages/herdr/src/sessions/top.ts', 'packages/herdr/src/sessions/nested/control.ts'],
+    ['packages/herdr/src/viewers/identity.ts', 'packages/herdr/src/viewers/identity.ts'],
+    ['packages/herdr/assets/agents/move.js', 'packages/herdr/assets/agents/move.js'],
+    ['packages/herdr/assets/shared/feed.js', 'packages/herdr/assets/shared/feed.js'],
+    ['packages/context/src/*.ts', 'packages/context/src/example.ts'],
+    ['packages/context/src/actions/**', 'packages/context/src/actions/top.ts', 'packages/context/src/actions/nested/control.ts'],
+    ['packages/memory/src/*.ts', 'packages/memory/src/example.ts'],
+    ['packages/memory/src/embeddings/**', 'packages/memory/src/embeddings/top.ts', 'packages/memory/src/embeddings/nested/control.ts'],
+    ['packages/models/src/*.ts', 'packages/models/src/example.ts'],
+    ['packages/subagents/src/pi-spawn.ts', 'packages/subagents/src/pi-spawn.ts'],
+    ['packages/subagents/src/process-identity.ts', 'packages/subagents/src/process-identity.ts'],
+    ['packages/ui/src/*.ts', 'packages/ui/src/example.ts'],
+    ['packages/ui/src/agents/**', 'packages/ui/src/agents/top.ts', 'packages/ui/src/agents/nested/control.ts'],
+    ['packages/ui/src/components/**', 'packages/ui/src/components/top.ts', 'packages/ui/src/components/nested/control.ts'],
+    ['packages/ui/src/renderers/**', 'packages/ui/src/renderers/top.ts', 'packages/ui/src/renderers/nested/control.ts'],
+    ['packages/ui/src/screens/**', 'packages/ui/src/screens/top.ts', 'packages/ui/src/screens/nested/control.ts'],
     ['scripts/roam-entries.json', 'scripts/roam-entries.json'],
     ['scripts/build-roam.mjs', 'scripts/build-roam.mjs'],
     ['scripts/check-package-files.cjs', 'scripts/check-package-files.cjs'],
     ['scripts/check-roam-bundle.mjs', 'scripts/check-roam-bundle.mjs'],
     ['scripts/herdr-e2e.mjs', 'scripts/herdr-e2e.mjs'],
+    ['scripts/build-id.mjs', 'scripts/build-id.mjs'],
+    ['scripts/intercom-switchover.mjs', 'scripts/intercom-switchover.mjs'],
+    ['scripts/selection/artifact-build.mjs', 'scripts/selection/artifact-build.mjs'],
+    ['scripts/selection/artifact-routing.mjs', 'scripts/selection/artifact-routing.mjs'],
+    ['scripts/selection/build-maps.mjs', 'scripts/selection/build-maps.mjs'],
+    ['scripts/selection/bundle-keys.mjs', 'scripts/selection/bundle-keys.mjs'],
+    ['scripts/selection/manifest.mjs', 'scripts/selection/manifest.mjs'],
+    ['scripts/test-fixture-build.ts', 'scripts/test-fixture-build.ts'],
+    ['packages/herdr/e2e/fixtures/child-scripts.ts', 'packages/herdr/e2e/fixtures/child-scripts.ts'],
+    ['packages/herdr/e2e/fixtures/install-inputs.ts', 'packages/herdr/e2e/fixtures/install-inputs.ts'],
+    ['packages/herdr/e2e/fixtures/payloads/index.ts', 'packages/herdr/e2e/fixtures/payloads/index.ts'],
+    ['packages/herdr/e2e/fixtures/pi-launch.mjs', 'packages/herdr/e2e/fixtures/pi-launch.mjs'],
+    ['packages/herdr/e2e/fixtures/pi-observer.ts', 'packages/herdr/e2e/fixtures/pi-observer.ts'],
+    ['packages/herdr/e2e/fixtures/remote-install-inputs.ts', 'packages/herdr/e2e/fixtures/remote-install-inputs.ts'],
+    ['packages/herdr/e2e/fixtures/roam-destination.ts', 'packages/herdr/e2e/fixtures/roam-destination.ts'],
     ['packages/herdr/e2e/fixtures/roam-relays.ts', 'packages/herdr/e2e/fixtures/roam-relays.ts'],
+    ['packages/herdr/e2e/fixtures/scripted-provider.ts', 'packages/herdr/e2e/fixtures/scripted-provider.ts'],
+    ['packages/herdr/e2e/harness/**', 'packages/herdr/e2e/harness/top.ts', 'packages/herdr/e2e/harness/nested/control.ts'],
     ['packages/herdr/e2e/scenarios/roam-relays.test.ts', 'packages/herdr/e2e/scenarios/roam-relays.test.ts'],
     ['packages/herdr/e2e/scenarios/runner-contract.test.ts', 'packages/herdr/e2e/scenarios/runner-contract.test.ts'],
     ['packages/herdr/e2e/controls/ci-contract.test.ts', 'packages/herdr/e2e/controls/ci-contract.test.ts'],
     ['packages/herdr/e2e/controls/ci-matrix.mjs', 'packages/herdr/e2e/controls/ci-matrix.mjs'],
     ['packages/herdr/e2e/controls/ci-stories.json', 'packages/herdr/e2e/controls/ci-stories.json'],
+    ['packages/herdr/e2e/controls/packed.ts', 'packages/herdr/e2e/controls/packed.ts'],
     ['scripts/roam-story-gate.mjs', 'scripts/roam-story-gate.mjs'],
     ['packages/herdr/e2e/controls/roam-story-gate.json', 'packages/herdr/e2e/controls/roam-story-gate.json'],
     ['.github/workflows/herdr-stories.yml', '.github/workflows/herdr-stories.yml'],
@@ -364,7 +419,7 @@ describe('PR relay story gate', () => {
         expect(result.status, `${file}: ${result.stderr}`).toBe(0);
         expect(result.stdout, file).toBe('true\n');
       }
-      for (const file of ['docs/guide.md', 'packages/memory/src/index.ts', 'packages/roamish/src/index.ts',
+      for (const file of ['docs/guide.md', 'packages/todo/src/index.ts', 'packages/roamish/src/index.ts',
         'packages/host/src/roamer/control.ts', 'packages/herdr/e2e/controls/unrelated.test.ts']) {
         const result = changed(file);
         expect(result.status, `${file}: ${result.stderr}`).toBe(0);

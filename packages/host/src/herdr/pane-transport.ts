@@ -3,6 +3,7 @@
 import { PANE_ENDPOINT_BOOTSTRAP, PANE_INSTALLATION_REFUSALS } from './pane-installation.js';
 import type { CoreId, HcArgvClient } from '../../../herdr/src/contracts.js';
 import { HerdrError, parseJson } from '../../../herdr/src/client/parse.js';
+import { PANE_SETUP_REPAIR, paneEndpointNeedsSetup } from '../../../herdr/src/panes/bootstrap.js';
 import { encodeRemotePaneRequest, panePath, parseRemotePaneReply, PANE_REPLY_LIMIT } from '../../../herdr/src/panes/codec.js';
 import type { RemotePaneRequest, RemotePaneReply } from '../../../herdr/src/panes/types.js';
 import type { PaneFolderMachine } from './pane-folders.js';
@@ -27,7 +28,7 @@ export function createPaneRemoteRequest(ports: {
       catch (error) {
         const details = error instanceof HerdrError ? error.details as { stderr?: unknown } | undefined : undefined;
         let code: unknown; try { code = JSON.parse(typeof details?.stderr === 'string' ? details.stderr.trim() : '').code; } catch { /* Preserve unrecognized transport failures. */ }
-        if (PANE_INSTALLATION_REFUSALS.includes(code as never)) throw new HerdrError(String(code), 'Redeploy the source installation');
+        if (typeof code === 'string' && PANE_INSTALLATION_REFUSALS.includes(code as never)) throw new HerdrError(code, paneEndpointNeedsSetup(code) ? PANE_SETUP_REPAIR : 'Redeploy the source installation');
         throw error;
       }
       if (bytes.length > PANE_REPLY_LIMIT) throw new HerdrError('pane-reply-limit', 'Pane endpoint reply exceeded its bound');

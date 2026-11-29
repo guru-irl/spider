@@ -83,6 +83,15 @@ it("adds only text rows for wrapped sent messages", () => {
   expect(message.render(48)).toEqual(before);
 });
 
+it("keeps Pi's narrow sent-message fallback without painting a band", () => {
+  const app = fixture();
+  const rows = app.live("Slim").render(5);
+  expect(rows.every(row => visibleWidth(row) <= 5)).toBe(true);
+  const plain = rows.map(stripTerminalSequences).join("\n");
+  expect(plain).not.toMatch(/[▖▌▘❯]/u);
+  expect(plain.replace(/\s/gu, "")).toBe("Slim");
+});
+
 it("leaves clicks outside Pi's own targets to its enclosing mouse region", () => {
   const app = fixture();
   const message = app.live("Clickable");

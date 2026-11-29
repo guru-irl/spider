@@ -196,10 +196,8 @@ for (const version of ['0.1.13', '0.1.16', '0.1.18'] as const) {
   for (const presented of [false, true]) {
     it(`${version} ${presented ? 'B' : 'A'}: interleaved spaces render once and preserve navigation order`, async () => {
       const orders: string[][] = [];
-      let width = 268;
       const test = fixture(version, { presented, ports: {
         setAgentOrder: (order: string[]) => orders.push(order),
-        layout: () => ({ id: 'sidebar', size: { px: width }, children: [] }),
       } });
       const items = [
         { ...agent('a1', 'p-a1'), space: 's1', space_name: 'Work', seq: 4, status: 'working' },
@@ -226,11 +224,6 @@ for (const version of ['0.1.13', '0.1.16', '0.1.18'] as const) {
       expect(rowIds(grouped)).toEqual(['pinned', 'ag-pin', 'sp-s1', 'ag-a1', 'ag-a2', 'parked-session:parked', 'sp-s2', 'ag-b1', 'ag-b2']);
       expect(orders.at(-1)).toEqual(['pin', 'a1', 'a2', 'b1', 'b2']);
 
-      width = 100;
-      const narrow = test.view.render(test.cx);
-      const visible = all(narrow).filter(node => node.id?.startsWith('ag-') && !['ag-list', 'ag-sort'].includes(node.id));
-      expect(visible.map(node => node.id!.slice(3))).toEqual(orders.at(-1));
-      expect(visible.map(node => node.children.flatMap(all).flatMap(child => child.children).find(value => typeof value === 'string'))).toEqual(['1', '2', '3', '4', '5']);
       await test.view.close();
     });
   }

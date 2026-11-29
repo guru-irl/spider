@@ -358,10 +358,13 @@ export async function closePaneScenario(mode: 'fake' | 'hc', pane: 'observer' | 
       source: { kind: 'code', language: 'shell', code: `printf 'started\\n'; printf yes > '${started}'; ${waitForGateFile(gate)}; printf 'completed\\n'; exit 23` } });
   })();
   void executing.catch(() => {});
+  const trace = async <T>(command: string, address: string, call: () => Promise<T>): Promise<T> => {
+    try { return await call(); } catch (error) { console.error(`FORCED HC ${command} ${address}`); throw error; }
+  };
   const inventory = async (afterList?: (addresses: string[]) => Promise<void>) => {
     const listed = await f.h.cli(['ls', '--all', '--json']) as { terminals: { address: string }[] };
     await afterList?.(listed.terminals.map(t => t.address));
-    return Promise.all(listed.terminals.map(t => f.h.hc.get(t.address as never)));
+    return Promise.all(listed.terminals.map(t => trace('get', t.address, () => f.h.hc.get(t.address as never))));
   };
   try {
     await installed;
@@ -401,15 +404,15 @@ export async function closePaneScenario(mode: 'fake' | 'hc', pane: 'observer' | 
     // The readiness marker can precede attach; exercise closure only after output is visible.
     await vi.waitFor(async () => expect(await f.h.hc.read(opened.viewer, { lines: 100 })).toContain('started'), { timeout: 10000 });
     await f.h.hc.kill(opened.viewer);
-    if (forcedOrder === 'viewer-get') await f.h.hc.rm(opened.viewer);
-    await vi.waitFor(async () => expect((await f.h.hc.get(opened.viewer)).state).toBe('finished'), { timeout: 5000 });
-    if (forcedOrder === 'viewer-rm') await f.h.hc.rm(opened.viewer);
-    await f.h.hc.rm(opened.viewer);
+    if (forcedOrder === 'viewer-get') await f.h.hc.rm(opened.viewer).catch(() => {});
+    await vi.waitFor(async () => expect((await trace('get', opened.viewer, () => f.h.hc.get(opened.viewer))).state).toBe('finished'), { timeout: 5000 });
+    if (forcedOrder === 'viewer-rm') await f.h.hc.rm(opened.viewer).catch(() => {});
+    await trace('rm', opened.viewer, () => f.h.hc.rm(opened.viewer));
     if (forcedOrder === 'payload-get') {
       await f.h.hc.kill(original.address as never);
       await f.h.hc.rm(original.address as never);
     }
-    expect((await f.h.hc.get(target!.address as never)).state).toBe('live');
+    expect((await trace('get', target!.address, () => f.h.hc.get(target!.address as never))).state).toBe('live');
     expect((await f.h.hc.get(original.address as never)).state).toBe('live');
     expect((await f.calls()).filter(c => c.argv[0] === 'kill' && c.argv[1] === original.address)).toEqual([]);
     await writeFile(gate, 'finish');

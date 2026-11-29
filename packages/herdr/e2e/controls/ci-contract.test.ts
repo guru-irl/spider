@@ -18,11 +18,13 @@ const gitAt = (cwd: string, ...args: string[]): string => execFileSync('git', [
 ], { cwd, encoding: 'utf8' }).trim();
 
 describe('package installation contract', () => {
-  it('skips the unbundled GPU runtime download in every workflow that installs packages', () => {
+  it('skips the unbundled GPU runtime download for checkout installs with lifecycle scripts', () => {
     // onnxruntime-node downloads its CUDA provider from NuGet during npm ci on
     // Linux x64. CI never uses it, and that download times out intermittently.
     const names = readdirSync(join(process.cwd(), '.github/workflows')).filter(file => file.endsWith('.yml')).map(file => file.slice(0, -4));
-    const installing = names.filter(name => /\bnpm ci\b/.test(source(name)));
+    const installing = names.filter(name => Object.values(workflow(name).jobs).some(job =>
+      job.steps?.some(step => step.run?.split('\n').some(line =>
+        !line.trimStart().startsWith('#') && /\bnpm ci\b/.test(line) && !line.includes('--ignore-scripts')))));
     expect(installing).toEqual(expect.arrayContaining(['ci', 'herdr-stories', 'test-files']));
     for (const name of installing) expect(workflow(name).env?.ONNXRUNTIME_NODE_INSTALL, name).toBe('skip');
   });

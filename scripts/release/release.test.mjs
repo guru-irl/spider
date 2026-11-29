@@ -320,6 +320,28 @@ test('stamp changes the package version without changing the lockfile', async (t
   assert.deepEqual(read('package-lock.json'), { version: '0.1.0', packages: { '': { version: '0.1.0' }, 'node_modules/widget': { version: '1.2.3' } } });
 });
 
+test('the release shrinkwrap keeps the tested runtime versions and all platform variants', async () => {
+  const { releaseShrinkwrap } = await import('./runtime-lock.mjs');
+  const manifest = { name: 'extension', version: '2.0.0', dependencies: { widget: '^1.0.0' },
+    peerDependencies: { '@earendil-works/pi-tui': '*' }, devDependencies: { helper: '^1.0.0' }, workspaces: ['parts/*'] };
+  const runtime = {
+    'node_modules/widget': { version: '1.2.0', dependencies: { helper: '^2.0.0' }, optionalDependencies: { 'widget-linux-x64': '1.2.0' } },
+    'node_modules/widget/node_modules/helper': { version: '2.3.0' },
+    'node_modules/widget-linux-x64': { version: '1.2.0', optional: true, os: ['linux'], cpu: ['x64'] },
+  };
+  const sourceLock = { version: '1.0.0', lockfileVersion: 3, packages: {
+    '': { ...manifest, version: '1.0.0' }, ...runtime,
+    'node_modules/helper': { version: '1.0.0', dev: true },
+    'node_modules/@earendil-works/pi-tui': { version: '1.5.2', peer: true },
+    'node_modules/core': { resolved: 'parts/core', link: true }, 'parts/core': { version: '1.0.0' },
+  } };
+  const shrinkwrap = releaseShrinkwrap(manifest, sourceLock);
+  assert.equal(shrinkwrap.version, '2.0.0');
+  assert.deepEqual(shrinkwrap.packages, {
+    '': { name: 'extension', version: '2.0.0', dependencies: { widget: '^1.0.0' } }, ...runtime,
+  });
+});
+
 test('the installed runtime check catches a different hoisted version and a copied Pi peer', async (t) => {
   const { cwd } = fixture(t);
   const { assertInstalledRuntime } = await import('./runtime-lock.mjs');

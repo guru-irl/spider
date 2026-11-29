@@ -61,10 +61,8 @@ describe('README contracts', () => {
     }
   });
 
-  it('explains Linux CPU installation and switching release sources', () => {
+  it('explains switching release sources', () => {
     const reference = readFileSync(join(root, 'docs/reference.md'), 'utf8');
-    expect(reference).toContain('ONNXRUNTIME_NODE_INSTALL_CUDA=skip');
-    expect(reference).toContain('Spider uses CPU inference');
     expect(reference).toContain('To pick up a newer release from the same URL');
     expect(reference).toContain('If you already installed from one, run the `pi install` command above to switch to the latest-release URL');
     expect(reference).toContain('If the latest release has no alias yet, use the version-specific command on its release page');

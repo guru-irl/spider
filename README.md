@@ -4,8 +4,6 @@ Spider is an extension for the [pi coding agent](https://github.com/earendil-wor
 
 ## Install
 
-On Linux x64, prefix the install command with `ONNXRUNTIME_NODE_INSTALL_CUDA=skip`. Spider uses CPU inference.
-
 1. With Node 26 and pi 1.2.0 or later, quit pi and run this in your terminal:
 
    ```sh

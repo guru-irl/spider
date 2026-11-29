@@ -22,6 +22,28 @@ function runtimeEdges(pkg) {
   return Object.keys({ ...pkg.dependencies, ...optional }).map(name => ({ name, optional: Object.hasOwn(optional, name) }));
 }
 
+function lockedDependency(packages, from, name) {
+  const dependency = resolveDependency(from, name, path => packages[path]);
+  if (!dependency || dependency.pkg.link) throw new Error(`No locked runtime package for ${from || 'root'} -> ${name}`);
+  return dependency;
+}
+
+export function releaseShrinkwrap(manifest, lock) {
+  const { name, version, dependencies, optionalDependencies } = manifest;
+  const root = { name, version, dependencies, ...(optionalDependencies && { optionalDependencies }) };
+  const packages = { '': root };
+  function walk(from, pkg) {
+    for (const { name } of runtimeEdges(pkg)) {
+      const dep = lockedDependency(lock.packages, from, name);
+      if (Object.hasOwn(packages, dep.path)) continue;
+      packages[dep.path] = dep.pkg;
+      walk(dep.path, dep.pkg);
+    }
+  }
+  walk('', root);
+  return { name, version, lockfileVersion: lock.lockfileVersion, requires: true, packages };
+}
+
 export function assertInstalledRuntime(installRoot, manifest, { packages }) {
   const root = `node_modules/${manifest.name}`;
   const installed = new Map();
@@ -52,8 +74,7 @@ export function assertInstalledRuntime(installRoot, manifest, { packages }) {
       if (peer) failures.push(`Pi peer ${name} was installed at ${peer.path}`);
     }
     for (const { name, optional } of runtimeEdges(pkg)) {
-      const expected = resolveDependency(expectedPath, name, path => packages[path]);
-      if (!expected || expected.pkg.link) throw new Error(`No locked runtime package for ${expectedPath || manifest.name} -> ${name}`);
+      const expected = lockedDependency(packages, expectedPath, name);
       const actual = resolveDependency(actualPath, name, readInstalled);
       if (!actual && optional) continue; // Platform-specific optional packages need not be present.
       if (actual?.pkg.version !== expected.pkg.version) {

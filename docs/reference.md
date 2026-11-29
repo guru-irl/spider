@@ -36,7 +36,7 @@ Spider bundles the superpowers workflow skills and 33 skills adapted from [pstac
 
 ### Install a release
 
-Spider distributes tarballs through [GitHub releases](https://github.com/guru-irl/spider/releases). You do not need an npm account. Quit pi before installing or changing its native dependencies. On Linux x64, prefix the `pi install` and `pi update` commands below with `ONNXRUNTIME_NODE_INSTALL_CUDA=skip` to skip the CUDA download. Spider uses CPU inference.
+Spider distributes tarballs through [GitHub releases](https://github.com/guru-irl/spider/releases). You do not need an npm account. Quit pi before installing or changing its native dependencies.
 
 To install the latest release, run:
 

@@ -31,9 +31,6 @@ permissions:
 
 env:
   RELEASE_TAG: ${{ inputs.preview_tag || inputs.tag || github.ref_name }}
-  ONNXRUNTIME_NODE_INSTALL: skip
-  # External npm installs do not apply the root repository's overrides.
-  ONNXRUNTIME_NODE_INSTALL_CUDA: skip
 
 jobs:
   verify:
@@ -99,7 +96,7 @@ jobs:
           SMOKE=$(mktemp -d "$RUNNER_TEMP/spider-smoke.XXXXXX")
           mkdir -p "$SMOKE/home" "$SMOKE/tmp" "$SMOKE/project"
           export HOME="$SMOKE/home" TMPDIR="$SMOKE/tmp" PI_CODING_AGENT_DIR="$SMOKE/home/.pi/agent"
-          unset PI_SUBAGENT_CHILD
+          unset PI_SUBAGENT_CHILD ONNXRUNTIME_NODE_INSTALL ONNXRUNTIME_NODE_INSTALL_CUDA
           cd "$SMOKE/project"
           "$CHECKOUT/node_modules/.bin/pi" install --no-approve "npm:@guru-irl/spider@file:$TARBALL"
           node "$CHECKOUT/scripts/release/runtime-lock.mjs" "$PI_CODING_AGENT_DIR/npm"

@@ -6,7 +6,7 @@ import { getChild } from '../../../subagents/src/coordinators.js';
 import { listTodos } from '../../../todo/src/store.js';
 import { listPending } from '../../../memory/src/staging.js';
 import { scrubSecrets } from '@spider/memory';
-import type { Owner, SessionDataSource, SessionFeed, HerdrConfig, PaceSummary } from '../../../herdr/src/contracts.js';
+import type { Owner, SessionDataSource, SessionFeed, SessionNeeds, HerdrConfig, PaceSummary } from '../../../herdr/src/contracts.js';
 import type { SessionScheduler } from '../loop/index.js';
 import { computePace } from '../usage/billing-pace.js';
 import { PANEL_USAGE_INTERVAL_MS, type PanelUsage } from '../usage/protocol.js';
@@ -17,10 +17,13 @@ import { readNotifications, type StoredNotification } from '../notifications/sto
 export interface HostDataSourceOptions {
   /** Each opener transfers a fresh handle; the adapter closes it after its read. */
   resolveRunDb(owner: Owner): { db: Db; dbPath: string };
-  openDecisionCount?(owner: Owner): number | undefined;
   openApprovalDbs(owner: Owner): { global: Db; repo: { db: Db; repoKey: string } | null };
   runEvents: { on(listener: (event: RunEvent) => void): () => void };
   scheduler: Pick<SessionScheduler, 'listTriggers' | 'subscribe'>;
+  needs?: {
+    read(sessionId: Owner['sessionId']): SessionNeeds | undefined;
+    subscribe(listener: () => void): () => void;
+  };
   readUsage(now: number, owner: Owner): Promise<PanelUsage | (Omit<Parameters<typeof computePace>[0], 'now'> & { updatedAt: number | null; monthCost?: SessionMonthCost })>;
   readConfig(owner: Owner): Pick<HerdrConfig, 'limits'> & Partial<Pick<HerdrConfig, 'globalRoot'>>;
   /** Validated core labels and read-only layout facts, never configured space guesses. */
@@ -54,6 +57,7 @@ export function createHerdrDataSource(options: HostDataSourceOptions): HostSessi
     if (changed) notify();
   });
   const removeScheduler = options.scheduler.subscribe(notify);
+  const removeNeeds = options.needs?.subscribe(notify);
   const timer = setInterval(() => { for (const cache of caches.values()) cache.dirty = true; notify(); }, 2000);
   timer.unref();
   const accountUsage = async (owner: Owner, cache: OwnerCache, now: number): Promise<UsageCache> => {
@@ -117,7 +121,7 @@ export function createHerdrDataSource(options: HostDataSourceOptions): HostSessi
   };
   return {
     subscribe(listener) { if (disposed) return () => {}; listeners.add(listener); return () => { listeners.delete(listener); }; },
-    dispose() { if (disposed) return; disposed = true; clearInterval(timer); removeEvents(); removeScheduler(); listeners.clear(); caches.clear(); },
+    dispose() { if (disposed) return; disposed = true; clearInterval(timer); removeEvents(); removeScheduler(); removeNeeds?.(); listeners.clear(); caches.clear(); },
     async snapshot(owner, lifecycle = 'live') {
       if (disposed) throw new Error('data-source-disposed');
       const now = options.clock(); const key = JSON.stringify([owner.sessionId, owner.generation]);
@@ -136,10 +140,11 @@ export function createHerdrDataSource(options: HostDataSourceOptions): HostSessi
       let live: Awaited<ReturnType<NonNullable<HostDataSourceOptions['readOwnerFacts']>>> | undefined;
       try { live = await options.readOwnerFacts?.(owner); } catch { errors.push({ source: 'placement', message: 'Observed owner placement is unavailable.' }); }
       if (disposed) throw new Error('data-source-disposed');
+      const needs = options.needs?.read(owner.sessionId);
       const notifications = facts.notifications.flatMap<IntentionalNotification>(note => {
         let title = note.title ?? owner.name ?? 'Spider';
         if (note.source === 'decision') {
-          const count = options.openDecisionCount?.(owner);
+          const count = needs?.openDecisions;
           if (count === 0) return [];
           if (count !== undefined) title = decisionNoticeTitle(owner.name || owner.sessionId, count);
         }
@@ -152,7 +157,8 @@ export function createHerdrDataSource(options: HostDataSourceOptions): HostSessi
         placement: live?.placement ?? null, lifecycle: 'live', status: live?.status ?? { native: null, effective: null, message: null },
         runs: { rows, total: facts.total, truncated: facts.truncated }, todos: { rows: facts.todos.map(row => ({ ...row })), total: facts.todos.length, truncated: false },
         triggers: options.scheduler.listTriggers().map(trigger => ({ name: trigger.name, kind: trigger.kind === 'once' ? 'schedule' : 'loop', nextAt: trigger.nextAt, tz: trigger.tz, state: trigger.state, prompt: preview(trigger.prompt, 80) })),
-        pace: account, approvals: facts.approvals.map(row => ({ ...row })), notifications, ipc: live?.ipc ?? null, errors, monthCost: { ...(usage.monthCost ?? UNAVAILABLE_COST) } };
+        pace: account, approvals: facts.approvals.map(row => ({ ...row })), notifications, ipc: live?.ipc ?? null, errors, monthCost: { ...(usage.monthCost ?? UNAVAILABLE_COST) },
+        ...(needs ? { needs } : {}) };
       cache.lastSnapshot = feed; return feed;
     },
   };

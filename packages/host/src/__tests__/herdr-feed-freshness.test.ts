@@ -32,7 +32,7 @@ it('replays committed intentional notices into a later feed but ignores generic 
   appendEvent(db, { sessionId: 'owner', ts: now, phase: 'after', tool: 'exec', payload: { message: 'not a notice' } }); db.close();
   const source = createHerdrDataSource({
     resolveRunDb: () => ({ db: openDbAt(dbPath, 'worktree'), dbPath }), openApprovalDbs: () => ({ global: openDbAt(approvals, 'global'), repo: null }),
-    openDecisionCount: () => openCount, runEvents: bus, scheduler: { listTriggers: () => [], subscribe: () => () => {} },
+    needs: { read: () => ({ openDecisions: openCount, waiting: openCount > 0 }), subscribe: () => () => {} }, runEvents: bus, scheduler: { listTriggers: () => [], subscribe: () => () => {} },
     readUsage: async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null }),
     readConfig: () => ({ limits: { auxiliaryPanes: 2, completedRows: 50, completedHours: 24 } }), clock: () => current,
   });

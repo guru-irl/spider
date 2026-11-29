@@ -1,5 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import type { Db } from "@spider/db-core";
+import type { SessionNeeds } from "@spider/herdr";
+import { readSessionNeeds } from "./needs";
 import type { AnswerDraft, AnsweredDecision, Decision, DecisionAnswer, DecisionFields, DecisionId, DecisionPatch, OpenDecision, StatusReport, StoredStatus, WithdrawnDecision } from "./types";
 
 export class DecisionInputError extends Error {
@@ -111,6 +113,7 @@ export interface DecisionStore {
   setStatus(report: StatusReport): StoredStatus;
   viewStatus(): StoredStatus | null;
   listProjectStatus(): ProjectStatus[];
+  readNeeds(): SessionNeeds | undefined;
 }
 
 type ProjectStatus = StoredStatus & { sessionId: string; sessionName: string | null };
@@ -173,6 +176,7 @@ export function openDecisionStore(db: Db, sessionId: string, now: () => number =
   const latestStatus = () => db.prepare("SELECT version, report_json, created_at FROM status_reports WHERE session_id = ? ORDER BY version DESC LIMIT 1")
     .get(sessionId) as StatusRow | undefined;
   return {
+    readNeeds: () => readSessionNeeds(db, sessionId),
     list() {
       const rows = db.prepare("SELECT * FROM decisions WHERE session_id = ? ORDER BY number").all(sessionId) as DecisionRow[];
       return rows.map(fromRow);

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseColor, stripTerminalSequences, styleText, visibleWidth, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import * as ui from "../index.js";
 import type { IntroTheme, StartupFacts } from "../components/intro-header.js";
+import { SPIN } from "../components/intro-web.js";
 
 const theme: IntroTheme = {
   fg: (_role, text) => text,
@@ -23,6 +24,8 @@ const makeHeader = (options?: { reducedMotion?: boolean; intro?: typeof intros[n
 };
 const plain = (lines: string[]) => lines.map(stripTerminalSequences);
 const highlight = "\x1b[38;2;248;248;242m";
+const purpleSprite = "\x1b[38;2;189;147;249m";
+const braille = /[\u2801-\u28ff]/u;
 
 function click(x: number, y: number, overrides?: Partial<TuiMouseEvent>): TuiMouseEvent {
   return { type: "click", button: "left", x, y, screenX: x, screenY: y, width: 120, height: 20,
@@ -40,14 +43,6 @@ describe("Hinge startup header", () => {
     expect(identity).toBe(width === 120 ? 3 : 1);
     expect(lines[identity + 1]).toContain("~/src/spider · main");
     expect(lines[identity + 2]).toContain("Claude Opus 5.5 · xhigh");
-    const heading = lines.findIndex(line => line.includes("Session stats"));
-    const stats = lines.slice(heading + 2, heading + 7);
-    expect(stats[0]).toMatch(/Compactions\s+3\s*$/);
-    expect(stats[1]).toMatch(/Turns\s+28\s*$/);
-    expect(stats[2]).toMatch(/Age\s+1h 42m\s*$/);
-    expect(stats[3]).toMatch(/Subagent runs\s+4 · 1 active\s*$/);
-    expect(stats[4]).toMatch(/Open todos\s+2\s*$/);
-    expect(new Set(stats.map(line => line.trimEnd().length)).size).toBe(1);
     for (const command of ["/spider", "/agents", "/todos"]) expect(lines.join("\n")).toContain(command);
     const resourceRows = lines.filter(line => line.includes("Loaded resources"));
     expect(resourceRows).toHaveLength(1);
@@ -110,10 +105,10 @@ describe("Hinge startup header", () => {
         vi.advanceTimersByTime(1);
       }
       const frame = view.render(120), lines = plain(frame);
-      expect(lines[crown!]![center! + 1]).toBe("▀"); // Lilac top over shell purple.
+      expect(lines[crown!]![center! + 76]).toBe("▀"); // Lilac top over shell purple, in the right rig.
       expect(frame[crown!]).toContain("\x1b[48;2;189;147;249m");
       expect(frame.join("").split(highlight)).toHaveLength(i === 5 ? 1 : 3);
-      expect(lines.map(line => line.slice(41))).toEqual(plain(initial).map(line => line.slice(41)));
+      expect(lines.map(line => line.slice(0, 76))).toEqual(plain(initial).map(line => line.slice(0, 76)));
       allFrames.add(frame.join("\n"));
     }
     expect(allFrames.size).toBe(7);
@@ -140,6 +135,53 @@ describe("Hinge startup header", () => {
     expect(plain(view.render(80)).join("\n")).toContain("Skills 61");
     expect(view.handleMouse(click(10, 16, { width: 80 }))).toBeUndefined();
     expect(openResources).not.toHaveBeenCalled();
+  });
+});
+
+describe("Startup layout", () => {
+  it.each([[60, 33], [80, 48], [100, 68], [120, 76]])(
+    "starts with the text and keeps the art in the right rig at %i columns", (width, rigLeft) => {
+      const { view } = makeHeader();
+      const rows = plain(view.render(width));
+      const wide = width >= 108;
+      expect(rows.findIndex(row => row.startsWith(" ◆ spider  pi"))).toBe(wide ? 3 : 1);
+      expect(rows.findIndex(row => row.startsWith(" /spider"))).toBe(wide ? 9 : 12);
+      const statsColumn = rows.find(row => row.includes("Compactions"))!.indexOf("Compactions");
+      expect(statsColumn).toBe(wide ? 37 : 1);
+      const body = rows.slice(0, -3);
+      expect(body.map(row => row.slice(rigLeft)).join("")).toMatch(braille);
+      expect(body.every(row => !braille.test(row.slice(0, rigLeft)))).toBe(true);
+      expect(body.every(row => row.length === width - (wide ? 4 : 2))).toBe(true);
+      expect(rows.at(-2)).toContain("Loaded resources");
+    });
+
+  it.each([[120, 3, 37, 76], [80, 5, 1, 48], [57, 4, 1, 57]])(
+    "keeps the rule directly above aligned stats without a title at %i columns", (width, ruleRow, left, limit) => {
+      const { view } = makeHeader();
+      const rows = plain(view.render(width));
+      expect(rows.join("\n")).not.toContain("Session stats");
+      expect(rows[ruleRow]!.indexOf("─")).toBe(left);
+      const stats = rows.slice(ruleRow + 1, ruleRow + 6).map(row => row.slice(left, limit).trimEnd());
+      expect(stats[0]).toMatch(/^Compactions\s+3$/);
+      expect(stats[1]).toMatch(/^Turns\s+28$/);
+      expect(stats[2]).toMatch(/^Age\s+1h 42m$/);
+      expect(stats[3]).toMatch(/^Subagent runs\s+4 · 1 active$/);
+      expect(stats[4]).toMatch(/^Open todos\s+2$/);
+      expect(new Set(stats.map(line => line.length)).size).toBe(1);
+      expect(rows[ruleRow]!.slice(left, left + stats[0]!.length)).toBe("─".repeat(stats[0]!.length));
+    });
+
+  it.each([57, 27, 26])("stacks the text first and only draws a web where it fits at %i columns", width => {
+    const { view } = makeHeader();
+    const rows = plain(view.render(width));
+    const lastCommand = rows.findIndex(row => row.startsWith(" /todos"));
+    expect(rows[0]).toContain("spider  pi");
+    expect(lastCommand).toBeGreaterThan(0);
+    expect(rows.slice(0, lastCommand + 1).join("")).not.toMatch(braille);
+    const art = rows.slice(lastCommand + 1, -3).join("");
+    if (width >= 27) expect(art).toMatch(braille);
+    else expect(art).toBe("");
+    expect(rows.at(-2)).toContain("Loaded resources");
   });
 });
 
@@ -172,16 +214,17 @@ describe("Startup artwork options", () => {
     const { view, requestRender } = makeHeader({ reducedMotion: false });
     const sample = () => {
       const rows = view.render(120);
-      const art = plain(rows.slice(0, 15)).map(line => line.slice(0, 41)).join("\n");
+      const art = plain(rows.slice(0, 15)).map(line => line.slice(76)).join("\n");
       return { at: Date.now(), art, ink: [...art.matchAll(/[\u2801-\u28ff]/gu)].length,
-        spiderRow: rows.findIndex(line => line.includes(highlight)), spiderCells: rows.join("").split(highlight).length - 1 };
+        spiderRow: rows.findIndex(line => line.includes(purpleSprite)), spiderCells: rows.join("").split(purpleSprite).length - 1 };
     };
     const first = sample(), frames = [first];
     requestRender.mockImplementation(() => { frames.push(sample()); });
     vi.runAllTimers();
     const rest = sample();
-    expect(rest.at).toBeGreaterThanOrEqual(2_000);
-    expect(rest.at).toBeLessThanOrEqual(3_000);
+    const originalDuration = 2_952;
+    expect(rest.at).toBeGreaterThanOrEqual(originalDuration * 0.9);
+    expect(rest.at).toBeLessThanOrEqual(originalDuration * 1.1);
     expect(frames.slice(1).every(({ at }, i) => at - frames[i]!.at >= 1_000 / 14)).toBe(true);
     const spider = frames.filter(frame => frame.spiderCells > 0);
     expect(spider[0]?.spiderRow).toBeLessThan(3);
@@ -197,7 +240,7 @@ describe("Startup artwork options", () => {
   it("weaves the same web without showing a spider", () => {
     vi.useFakeTimers();
     const { view, requestRender } = makeHeader({ intro: "weave", reducedMotion: false });
-    const noSpider = () => expect(view.render(120).join("\n")).not.toContain(highlight);
+    const noSpider = () => expect(view.render(120).join("\n")).not.toContain(purpleSprite);
     noSpider();
     requestRender.mockImplementation(() => { noSpider(); });
     vi.runAllTimers();
@@ -259,10 +302,10 @@ describe("Exit receipt", () => {
     expect(text).toMatch(/Tokens out\s+8/);
   });
 
-  it("uses the same colored web as the final intro frame without starting timers", () => {
+  it("uses the compact final spin web without starting timers", () => {
     vi.useFakeTimers();
     const web = (rows: string[]) => rows.join("").match(/\x1b\[38;2;\d+;\d+;\d+m[\u2801-\u28ff]/gu);
-    const intro = makeHeader({ intro: "spin" }).view.render(120).slice(0, 15);
+    const intro = SPIN.draw(theme, 20, SPIN.frames.length - 1);
     const exit = ui.renderDocked(120, theme, { changes: { added: 0, removed: 0, partial: false }, timeMs: 0, compactions: 0 });
     expect(web(intro)?.length).toBeGreaterThan(30);
     expect(web(exit)).toEqual(web(intro));

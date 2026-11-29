@@ -44,8 +44,8 @@ it("draws steering and follow-up bands with one half-row between them", () => {
   instance.updatePendingMessagesDisplay();
   const rows = instance.pendingMessagesContainer.render(32) as string[];
   expect(plain(rows)).toEqual([
-    `▖${"▄".repeat(31)}`, "▌ \u{F051F}  Check the result", `▘${"▀".repeat(31)}`,
-    "▌ \u{F051F}  Summarize it",
+    `▖${"▄".repeat(31)}`, "▌ \u{F051F}  Check the result",
+    `▖${"▄".repeat(31)}`, "▌ \u{F051F}  Summarize it",
   ]);
   expect(rows[0]).toContain(`${dim}▖`);
   expect(rows[1]).toContain(`${dim}▌`);
@@ -56,7 +56,7 @@ it("draws steering and follow-up bands with one half-row between them", () => {
 
 it.each([
   { steering: ["Only one"], followUp: [], expected: [`▖${"▄".repeat(31)}`, "▌ >< Only one"] },
-  { steering: ["First", "Second"], followUp: [], expected: [`▖${"▄".repeat(31)}`, "▌ >< First", `▘${"▀".repeat(31)}`, "▌ >< Second"] },
+  { steering: ["First", "Second"], followUp: [], expected: [`▖${"▄".repeat(31)}`, "▌ >< First", `▖${"▄".repeat(31)}`, "▌ >< Second"] },
 ])("renders exact rows for $steering", ({ steering, followUp, expected }) => {
   stop = activate();
   const { instance } = mode(steering, followUp);
@@ -84,7 +84,7 @@ it("restores Pi's exact rows when the theme disappears and decorates again when 
   expect(instance.pendingMessagesContainer.render(32)).toEqual(stock);
   current = theme;
   expect(plain(instance.pendingMessagesContainer.render(32))).toEqual([
-    `▖${"▄".repeat(31)}`, "▌ >< Check the result", `▘${"▀".repeat(31)}`, "▌ >< Summarize it",
+    `▖${"▄".repeat(31)}`, "▌ >< Check the result", `▖${"▄".repeat(31)}`, "▌ >< Summarize it",
   ]);
 });
 

@@ -116,6 +116,7 @@ async function paneStopAndStart(suite: Suite): Promise<void> {
     const release = suite.ownPath(join(cwd, '.spider/r21-job-release'));
     const releaseJob = () => writeFile(release, 'release\n', { mode: 0o600 });
     let runId: string, jobId: string;
+    let releaseChild: (() => void) | undefined;
     try {
       const gates = await scripts(suite, { birth,
         'spawn-child': parentTurns(runChild('r21-child', 'pane-stop-child', 'held-child')),
@@ -130,6 +131,7 @@ const poll = setInterval(() => {
       });
       await fixture.prompt('spawn-child', 'r21-child');
       const child = await gates.ready('r21-child-ready', deadline(30_000));
+      releaseChild = () => gates.release('r21-child-ready');
       await fixture.prompt('launch-job', 'r21-job');
       const before = await proof('owned-work');
       expect(before.hostedRuns).toHaveLength(1);
@@ -144,7 +146,15 @@ const poll = setInterval(() => {
       await waitFor('the pane cache names the held detached job', readStatus,
         row => row.outcome === 'complete' && row.status === 'stop-pending' && Boolean(row.reason?.includes(jobId)),
         deadline(35_000), { reconcileMs: 750 });
-    } finally { await releaseJob(); }
+      const pending = await proof('graceful-awaiting-owned-work');
+      expect(pending.liveOwned).toContainEqual(before.hostedRuns[0].supervisor);
+      expect(pending.liveOwned).toContainEqual(before.hostedRuns[0].child);
+      expect(pending).toMatchObject({ jobs: [{ id: jobId, exitVerified: false }] });
+    } finally {
+      // Graceful Stop observes hosted work. Only Kill now may signal it.
+      try { releaseChild?.(); }
+      finally { await releaseJob(); }
+    }
     await awaitStatus('stopped');
     await remove(initialPresentation);
     const stoppedSnapshot = await snapshot();
@@ -163,7 +173,7 @@ const poll = setInterval(() => {
     }
     expect(twoStoppedPasses).toHaveLength(2);
     for (const checked of twoStoppedPasses) expect(checked).toMatchObject({ hub: { home: stoppedHome }, box: { home: stoppedHome },
-      liveOwnerCount: 0, liveOwned: [], runs: [{ id: runId, status: 'cancelled' }], jobs: [{ id: jobId, exitVerified: true }] });
+      liveOwnerCount: 0, liveOwned: [], runs: [{ id: runId, status: 'done' }], jobs: [{ id: jobId, exitVerified: true }] });
 
     const start = async (binding: Binding, previous: Owner, stage: string) => {
       await mutate('start', binding);

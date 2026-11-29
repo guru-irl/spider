@@ -246,14 +246,14 @@ describe("render-result exec/index wiring (Phase 8)", () => {
     expect((rendered.join("").match(/x{2,}/g) ?? []).join("").length).toBe(500);
   });
 
-  it("keeps a long search snippet dim on every wrapped row", () => {
-    const dimTheme = { ...theme, fg: (token: string, text: string) => token === "dim" ? `\x1b[2m${text}\x1b[22m` : text };
+  it("keeps a long search snippet in tool-output color under the title", () => {
+    const outputTheme = { ...theme, fg: (token: string, text: string) => token === "toolOutput" ? `\x1b[32m${text}\x1b[39m` : text };
     const rows = renderSpiderResult({ details: [{ kind: "content", title: "item", snippet: "x".repeat(180) }] },
-      { expanded: true }, dimTheme, { args: { action: "search" } }).render(30);
-    const snippet = rows.filter(row => /^   x/u.test(row.replace(/\x1b\[[0-9;]*m/g, "")));
+      { expanded: true }, outputTheme, { args: { action: "search" } }).render(30);
+    const snippet = rows.filter(row => /^ {14}x/u.test(row.replace(/\x1b\[[0-9;]*m/g, "")));
     expect(snippet.length).toBeGreaterThan(1);
-    expect(snippet.every((row) => row.includes("\x1b[2m"))).toBe(true);
-    expect(snippet.slice(1).every((row) => row.replace(/\x1b\[[0-9;]*m/g, "").startsWith("   x"))).toBe(true);
+    expect(snippet.every((row) => row.includes("\x1b[32m"))).toBe(true);
+    expect((snippet.join("").match(/x+/gu) ?? []).join("")).toBe("x".repeat(180));
   });
 
   it.each([

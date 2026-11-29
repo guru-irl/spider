@@ -10,7 +10,7 @@ const colors = new Map<string, string>([
   ["failure", "error"], ["correction", "warning"], ["insight", "success"],
 ]);
 
-function pill(theme: ThemeAdapter, category: string): string {
+export function renderMemoryCategoryPill(theme: ThemeAdapter, category: string): string {
   return theme.pill?.(colors.get(category) ?? "muted", category) ?? ` ${category} `;
 }
 
@@ -33,7 +33,7 @@ export function renderRememberResult(
   }
   const status = r.status === "active" ? "ok" : r.status === "staged" ? "off" : "warn";
   const outcome = r.status === "active" ? (r.archived?.length ? "superseded" : "stored") : r.status;
-  const meta = [r.category ? pill(theme, r.category) : "", r.scope ? theme.fg("dim", r.scope) : "", theme.fg("muted", outcome)].filter(Boolean).join(" ");
+  const meta = [r.category ? renderMemoryCategoryPill(theme, r.category) : "", r.scope ? theme.fg("dim", r.scope) : "", theme.fg("muted", outcome)].filter(Boolean).join(" ");
   const reason = r.reason && !r.message ? ` · ${theme.fg("muted", `reason: ${r.reason.replace(uuid, "memory entry")}`)}` : "";
   const body = [` ${statusIcon(theme, status)} ${meta}${reason}`];
   const indent = cardDetailIndent(theme.iconStyle);
@@ -55,7 +55,7 @@ export function renderRecallResult(recs: MemoryRecord[], expanded = false, theme
     if (!recs.length) return fitResultLines([theme.fg("muted", " (no matches)")], width, expanded, 3);
     const max = Math.max(visibleWidth("tool-quirk"), ...recs.map(r => visibleWidth(r.category)));
     const rows = recs.flatMap(r => {
-      const prefix = ` ${pill(theme, r.category)}${" ".repeat(max - visibleWidth(r.category))} `;
+      const prefix = ` ${renderMemoryCategoryPill(theme, r.category)}${" ".repeat(max - visibleWidth(r.category))} `;
       const text = theme.fg("toolOutput", r.content) + (r.link ? theme.fg("dim", ` (${r.link})`) : "");
       return memoryRows(prefix, text, width, expanded);
     });
@@ -70,7 +70,7 @@ export function renderPending(recs: MemoryRecord[], expanded = false, theme: The
     const max = Math.max(visibleWidth("tool-quirk"), ...recs.map(r => visibleWidth(r.category)));
     const rows = [` ${theme.fg("muted", `${recs.length} pending`)}`];
     for (const r of recs) {
-      const prefix = ` ${statusIcon(theme, "off")} ${pill(theme, r.category)}${" ".repeat(max - visibleWidth(r.category))} `;
+      const prefix = ` ${statusIcon(theme, "off")} ${renderMemoryCategoryPill(theme, r.category)}${" ".repeat(max - visibleWidth(r.category))} `;
       rows.push(...memoryRows(prefix, theme.fg("toolOutput", r.content), width, expanded));
     }
     return fitResultLines(rows, width, expanded, 3);

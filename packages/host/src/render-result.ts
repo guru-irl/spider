@@ -10,6 +10,7 @@ import {
   renderRememberResult,
   renderRecallResult,
   renderPending,
+  renderMemoryCategoryPill,
   type StageResult,
   type MemoryRecord,
 } from "@spider/memory";
@@ -23,7 +24,7 @@ import { makeRunCostFormatter } from "./run-credits";
 import { restoreExecDetails } from "./exec-session-storage";
 import { piTheme } from "./agents/theme-adapter";
 
-interface T { fg(tok: string, s: string): string; bold(s: string): string; italic(s: string): string; bg(tok: string, s: string): string; iconStyle?: IconStyle; modelName?: (model: string) => string | undefined; roleTint?: ThemeAdapter["roleTint"]; pill?: ThemeAdapter["pill"]; }
+interface T { fg(tok: string, s: string): string; bold(s: string): string; italic(s: string): string; bg(tok: string, s: string): string; strong(s: string, color?: string): string; iconStyle?: IconStyle; modelName?: (model: string) => string | undefined; roleTint?: ThemeAdapter["roleTint"]; pill?: ThemeAdapter["pill"]; }
 function mkTheme(theme: any, iconStyle?: IconStyle, background = "toolSuccessBg"): T {
   // Theme.fg/bg THROW on a token the active theme lacks; swallow it so one unknown token never
   // aborts a whole render (pi's CustomMessageComponent would silently fall back to raw content).
@@ -34,6 +35,13 @@ function mkTheme(theme: any, iconStyle?: IconStyle, background = "toolSuccessBg"
   const roleTint = typeof theme?.fg === "function" ? piTheme(theme, iconStyle).roleTint : undefined;
   return {
     iconStyle,
+    strong: (s, color) => {
+      try {
+        if (typeof theme?.style === "function") return theme.style(s, { ...(color ? { fg: color } : {}), bold: true });
+        const bold = typeof theme?.bold === "function" ? theme.bold(s) : s;
+        return color ? guard(theme?.fg?.bind(theme), color, bold) : bold;
+      } catch { return s; }
+    },
     pill: (color, text) => {
       if (!theme?.colors || typeof theme.style !== "function") return iconStyle === "nerd" ? `${text}` : ` ${text} `;
       try {
@@ -177,27 +185,64 @@ function adaptTheme(t: T): ThemeAdapter {
   return { fg: (tok, s) => t.fg(tok, s), bg: (tok, s) => t.bg(tok, s), bold: (s) => t.bold(s), italic: (s) => t.italic(s), glyph: icon(t.iconStyle, "agent"), iconStyle: t.iconStyle, modelName: t.modelName, roleTint: t.roleTint, pill: t.pill };
 }
 
-const SEARCH_GLYPH = { memory: "active", content: "content", todo: "todo", message: "message" } as const;
+const searchWords = new Intl.Segmenter(undefined, { granularity: "word" });
 
-/** Render each search hit with its snippet under the shared result count. */
-function renderSearch(t: T, rows: any, expanded: boolean): Component {
+/** Style whole query words without interpreting the query as a regular expression. */
+function highlightSearch(t: T, text: string, terms: Set<string>, title: boolean): string {
+  return [...searchWords.segment(text)].map(part => part.isWordLike && terms.has(part.segment.toLowerCase())
+    ? t.strong(part.segment, "accent")
+    : title ? t.strong(part.segment) : t.fg("toolOutput", part.segment)).join("");
+}
+
+/** Memory search titles contain the category; the actual text is in the snippet. */
+function memorySearchText(text: string): { title: string; rest: string } {
+  const value = text.trim();
+  const newline = value.search(/\r?\n/u);
+  const sentence = /[.!?](?=\s|$)/u.exec(value);
+  const end = Math.min(newline < 0 ? value.length : newline, sentence ? sentence.index + 1 : value.length);
+  return { title: value.slice(0, end).trim(), rest: value.slice(end).trim() };
+}
+
+/** Render search hits with a pill and a snippet under each title. */
+function renderSearch(t: T, rows: any, expanded: boolean, query: unknown): Component {
   const list: any[] = Array.isArray(rows) ? rows : [];
+  const terms = new Set([...searchWords.segment(typeof query === "string" ? query : "")]
+    .filter(part => part.isWordLike).map(part => part.segment.toLowerCase()));
   return {
     render(width: number): string[] {
       if (!list.length) return fitResultLines([t.fg("muted", " (no results)")], width, expanded, 3);
-      const sep = t.fg("dim", "·");
-      const lines = [t.fg("muted", ` ${list.length} result${list.length === 1 ? "" : "s"}`)];
-      const indent = cardDetailIndent(t.iconStyle);
+      const lines = [t.fg("dim", ` ${list.length} result${list.length === 1 ? "" : "s"}`)];
       for (const [i, hit] of list.entries()) {
         if (i > 0) lines.push("");
-        const role = SEARCH_GLYPH[String(hit?.kind) as keyof typeof SEARCH_GLYPH] ?? "bullet";
-        const glyph = t.fg("toolTitle", icon(t.iconStyle, role));
-        const title = t.bold(String(hit?.title || "untitled"));
-        const kind = t.fg("toolTitle", String(hit?.kind ?? ""));
-        const source = hit?.source ? ` ${sep} ${t.fg("muted", String(hit.source))}` : "";
-        lines.push(` ${t.fg("dim", `${i + 1}.`)} ${glyph} ${title} ${sep} ${kind}${source}`);
-        const snippet = nonblankLines(String(hit?.snippet ?? "")).join("\n");
-        if (snippet) lines.push(indent + t.fg("dim", expanded ? snippet : snippet.replace(/\s+/gu, " ").trim()));
+        const kind = String(hit?.kind ?? "");
+        const memory = kind === "memory";
+        const label = memory ? renderMemoryCategoryPill(adaptTheme(t), String(hit?.category ?? hit?.title ?? "memory"))
+          : t.pill?.("muted", kind) ?? ` ${kind} `;
+        const prefix = ` ${t.fg("dim", `${i + 1}.`)} ${label} `;
+        const column = visibleWidth(prefix);
+        const source = hit?.source ? t.fg("dim", ` · ${String(hit.source)}`) : "";
+        let title = String(hit?.title || "untitled");
+        let snippet = String(hit?.snippet ?? "");
+        if (memory) ({ title, rest: snippet } = memorySearchText(snippet));
+        let styledTitle = highlightSearch(t, title, terms, true);
+        const available = Math.max(0, width - column);
+        if (memory && visibleWidth(title) > available) {
+          let head = stripTerminalSequences(truncateToWidth(title, Math.max(0, available - 1), ""));
+          const splitWord = [...searchWords.segment(title)].find(part => part.isWordLike && part.index < head.length && part.index + part.segment.length > head.length);
+          if (splitWord) head = title.slice(0, splitWord.index).trimEnd();
+          snippet = [title.slice(head.length).trimStart(), snippet].filter(Boolean).join(" ");
+          styledTitle = highlightSearch(t, head, terms, true) + (available ? "…" : "");
+        }
+        lines.push(prefix + styledTitle + source);
+        snippet = nonblankLines(snippet).join("\n");
+        if (snippet) {
+          const text = highlightSearch(t, expanded ? snippet : snippet.replace(/\s+/gu, " ").trim(), terms, false);
+          if (expanded && column < width) {
+            for (const row of wrapTextWithAnsi(text, width - column).filter(row => stripTerminalSequences(row).trim())) {
+              lines.push(" ".repeat(column) + row);
+            }
+          } else lines.push(" ".repeat(column < width ? column : 3) + text);
+        }
       }
       return fitResultLines(lines, width, expanded, 3);
     },
@@ -716,7 +761,7 @@ function renderSpiderResultBody(
       const th = adaptTheme(t);
       return { render: (w: number) => renderTodoChecklist(d, { theme: th, width: w, expanded }), invalidate() {} };
     }
-    case "search": return renderSearch(t, details, expanded);
+    case "search": return renderSearch(t, details, expanded, context?.args?.query);
     case "skill": {
       const op = String(context?.args?.op ?? "list");
       if (op === "list") return plainBody(renderSkillList(Array.isArray(details) ? details : []), expanded);

@@ -133,6 +133,8 @@ Recall and pending entries show each category as a bold pill with a background m
 
 Align recall and pending content after the widest category and indent expanded continuations under that content. Recall links and the match count are dim. Remember receipts show the status icon, category, scope, and outcome on the first row.
 
+Search uses the memory category pill for memory results and neutral muted pills for other kinds. The first sentence or line of a memory is its title. Any remaining text is the snippet. Put each snippet under its title, and highlight whole query words in the title and snippet with bold accent color. Show source paths and the result count in dim text.
+
 ### Exit card
 
 On normal quit, the card shows the final spin web, the session name or

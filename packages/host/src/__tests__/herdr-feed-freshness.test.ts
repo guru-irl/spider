@@ -11,6 +11,8 @@ import { runHerdrCli } from '../../../herdr/src/setup/cli.js';
 import { publishSessionFeed, publishSessionHeartbeat } from '../../../herdr/src/feed/publisher.js';
 import { startSessionEndpoint } from '../../../herdr/src/feed/ipc-server.js';
 import { createTerminalRegistry } from '../../../herdr/src/sessions/registry.js';
+import { createProcessPresence } from '../../../herdr/src/sessions/presence.js';
+import { processStartTime } from '../../../subagents/src/process-identity.js';
 import type { SessionFeed } from '../../../herdr/src/contracts.js';
 import { cleanup, fixture } from './herdr-setup-fixture.js';
 
@@ -63,11 +65,16 @@ it.each([true, false])('doctor judges an unchanged owner by its generation-bound
   const file = join(root, 'sessions', owner.sessionId, 'session.json'), before = await readFile(file, 'utf8');
   if (present) await publishSessionHeartbeat(root, owner, now);
   await createTerminalRegistry(root).record({ owner, recordedAt: now, coreStartedAt: 1, environment: { agentDirectory: f.request.config.agentDirectory, extensionArguments: [] } });
+  const startIdentity = processStartTime(process.pid);
+  if (!startIdentity) throw new Error('No process identity in fixture');
+  await createProcessPresence(root).record({ pid: process.pid, startIdentity, sessionId: owner.sessionId, sessionFile: owner.sessionFile,
+    sessionName: owner.name, kind: 'top-level', hcAddress: owner.terminal.address });
   let output = '';
   const code = await runHerdrCli(['doctor', '--config', f.request.configPath], { ...f.ports, stdout: message => { output += message; } });
   expect(code, output).toBe(present ? 0 : 1);
   expect(output.includes('feed-stale:')).toBe(!present);
   expect(output).not.toContain('feed-owner-ended:');
   expect(output).not.toContain('live-owner-unavailable:');
+  expect(output).not.toMatch(/inspection-unavailable: Owner at /);
   expect(await readFile(file, 'utf8')).toBe(before);
 }, 60000);

@@ -21,6 +21,11 @@ const modelAnswer = "User decision D1: Cache strategy\nQuestion: Which strategy?
 function draft(id: DecisionId): AnswerDraft {
   return { id, revision: 1, answer: { kind: "options", labels: ["Write-through"] }, note: "Keep counts fresh." };
 }
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+}
 function receipts(manager: SessionManager) {
   return manager.getEntries().filter(entry => entry.type === "custom_message" && entry.customType === "spider.decision")
     .map(entry => (entry as CustomMessageEntry<DecisionMessageDetails>).details!);
@@ -110,8 +115,8 @@ describe("decision delivery", () => {
 
   it("uses a busy steer and starts an idle custom turn", async () => {
     const busyManager = persisted();
-    const entered = Promise.withResolvers<void>();
-    const release = Promise.withResolvers<void>();
+    const entered = deferred();
+    const release = deferred();
     const requests: Parameters<FauxResponseFactory>[0][] = [];
     const busy = await scripted(busyManager, async context => {
       requests.push(structuredClone(context));

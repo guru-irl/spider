@@ -25,7 +25,10 @@ type Attempt = { kind: "sending" | "failed"; decision: AnsweredDecision };
 type Activation = { session: DecisionSession; attempt?: Attempt; scheduled?: ReturnType<typeof setImmediate> };
 const receiptKey = (id: string, answerSeq: number) => `${id}:${answerSeq}`;
 
-export function installDecisionDelivery(pi: Pick<ExtensionAPI, "on" | "sendMessage">, active: () => DecisionSession | undefined) {
+export function installDecisionDelivery(
+  pi: Pick<ExtensionAPI, "on" | "sendMessage">,
+  active: () => DecisionSession | undefined,
+): { wake(): void; dispose(): void } {
   let activation: Activation | undefined;
   let disposed = false;
 

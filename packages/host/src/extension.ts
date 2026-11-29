@@ -22,6 +22,7 @@ import { hasDecisionUi, nativeDecisionCwd, registerDecisionSessions, type Decisi
 import { DecisionDatabaseError, openDecisionStore } from "./decisions/store";
 import { installDecisionDelivery } from "./decisions/delivery";
 import { DEFAULT_STATUS_NUDGE_MINUTES, STATUS_NUDGE_KEY, statusNudgeMinutes } from "./decisions/config";
+import { installDecisionBlocked } from "./decisions/blocked";
 import { installStatusNudge } from "./decisions/status-nudge";
 import { registerDecisionAnswerBand } from "./decisions/answer-band";
 import { HERDR_NOTICES, herdrErrorNotice } from '@spider/herdr/notices';
@@ -1238,6 +1239,13 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   catch { /* The slash command and default shortcut remain available. */ }
   const decisionScreens = registerDecisionScreens(decisionApi, decisions.active, { shortcut: decisionKey, iconStyle });
   const decisionDelivery = installDecisionDelivery(decisionApi, decisions.active);
+  // Register after delivery reconciles saved answers. The invisible placeholder
+  // uses Pi's raw UI, so it does not count as a visible overlay for Move or reload.
+  const disposeDecisionBlocked = installDecisionBlocked(decisionApi, {
+    active: decisions.active, piVersion: ports.piVersion,
+    passiveUi: sessionId => activationContext && sessionIdOf(activationContext) === sessionId && hasDecisionUi(activationContext)
+      ? activationContext.ui : undefined,
+  });
   const disposeStatusNudge = installStatusNudge(decisionApi, {
     active: decisions.active, now: () => performance.now(),
     minutes: () => {
@@ -1714,6 +1722,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       // /reload retains process-owned locks, not the old control service.
       if (event?.reason === "quit" || event?.reason === "reload") {
         decisionDelivery.dispose();
+        disposeDecisionBlocked();
         disposeStatusNudge();
       }
       if (event?.reason === "reload") {

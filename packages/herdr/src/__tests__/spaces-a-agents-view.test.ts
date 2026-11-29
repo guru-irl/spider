@@ -192,6 +192,50 @@ function fixture(version: SpacesAVersion, options: { presented?: boolean; checki
   };
 }
 
+for (const version of ['0.1.13', '0.1.16', '0.1.18'] as const) {
+  for (const presented of [false, true]) {
+    it(`${version} ${presented ? 'B' : 'A'}: interleaved spaces render once and preserve navigation order`, async () => {
+      const orders: string[][] = [];
+      let width = 268;
+      const test = fixture(version, { presented, ports: {
+        setAgentOrder: (order: string[]) => orders.push(order),
+        layout: () => ({ id: 'sidebar', size: { px: width }, children: [] }),
+      } });
+      const items = [
+        { ...agent('a1', 'p-a1'), space: 's1', space_name: 'Work', seq: 4, status: 'working' },
+        { ...agent('b1', 'p-b1'), space: 's2', space_name: 'Home', seq: 3, status: 'working' },
+        { ...agent('a2', 'p-a2'), space: 's1', space_name: 'Work', seq: 2, status: 'working' },
+        { ...agent('b2', 'p-b2'), space: 's2', space_name: 'Home', seq: 1, status: 'working' },
+        { ...agent('pin', 'p-pin', true), space: 's2', space_name: 'Home', seq: 0, status: 'working' },
+      ];
+      test.nativeAgents.splice(0, test.nativeAgents.length, ...items);
+      test.nativeTerminals.splice(0, test.nativeTerminals.length, ...items.map(item => terminal(item.address)));
+      test.spaces.push({ id: 's2', index: 2, name: 'Home', machine: null, active: false, tabs: [] });
+      test.targets.push({ id: 'session:parked', kind: 'agent', ownerId: null, sessionId: 'parked', terminal: null, pane: null, space: 's1', tab: 'tab', name: 'Parked', status: 'idle', machine: null, retained: false, action: null });
+      await test.ready();
+      const rowIds = (root: unknown) => all(root).map(node => node.id).filter((id): id is string => Boolean(id && (id.startsWith('ag-') && !['ag-list', 'ag-sort'].includes(id) || ['pinned', 'sp-s1', 'sp-s2', 'parked-session:parked'].includes(id))));
+
+      test.state.set('agents.sort', 'priority');
+      const priority = test.view.render(test.cx);
+      expect(rowIds(priority)).toEqual(['ag-pin', 'ag-a1', 'ag-b1', 'ag-a2', 'ag-b2', 'parked-session:parked']);
+      expect(orders.at(-1)).toEqual(['pin', 'a1', 'b1', 'a2', 'b2']);
+      // The host can return the priority order on the next render.
+      test.nativeAgents.splice(0, test.nativeAgents.length, ...orders.at(-1)!.map(id => items.find(item => item.address === id)!));
+      test.state.set('agents.sort', 'grouped');
+      const grouped = test.view.render(test.cx);
+      expect(rowIds(grouped)).toEqual(['pinned', 'ag-pin', 'sp-s1', 'ag-a1', 'ag-a2', 'parked-session:parked', 'sp-s2', 'ag-b1', 'ag-b2']);
+      expect(orders.at(-1)).toEqual(['pin', 'a1', 'a2', 'b1', 'b2']);
+
+      width = 100;
+      const narrow = test.view.render(test.cx);
+      const visible = all(narrow).filter(node => node.id?.startsWith('ag-') && !['ag-list', 'ag-sort'].includes(node.id));
+      expect(visible.map(node => node.id!.slice(3))).toEqual(orders.at(-1));
+      expect(visible.map(node => node.children.flatMap(all).flatMap(child => child.children).find(value => typeof value === 'string'))).toEqual(['1', '2', '3', '4', '5']);
+      await test.view.close();
+    });
+  }
+}
+
 it('0.1.16: keeps a viewed Done agent in priority order until it is left', () => {
   const test = fixture('0.1.16', { presented: true });
   test.state.set('agents.sort', 'priority');

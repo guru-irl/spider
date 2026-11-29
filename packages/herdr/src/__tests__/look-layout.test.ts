@@ -111,6 +111,21 @@ describe('generated glass layout', () => {
     console.info('Blur contrast over white', JSON.stringify(report));
   });
 
+  it('keeps the fixed Spaces and Agents split inside the two chrome blocks', async () => {
+    const stock = await source();
+    const build = (installed?: unknown) => buildGlassLayout(stock, { ...names, release: '0.1.18' }, installed);
+    const result = build();
+    const find = (id: string) => nodes(result).find(node => node.id === id);
+    expect.soft(find('sidebar-lists')).toMatchObject({ resizable: false });
+    expect.soft(find('sidebar-lists')).not.toHaveProperty('divider');
+    expect.soft(find('spaces')).toMatchObject({ size: { px: 43 } });
+    expect.soft(find('spaces')).not.toHaveProperty('min');
+    expect.soft(find('agents')).toMatchObject({ size: { weight: 1 }, min: 90 });
+    expect.soft(find('brand')).toMatchObject({ size: { px: 46 }, window_drag: true });
+    expect.soft(find('sidebar-footer')).toMatchObject({ size: { px: 41 } });
+    expect(build(result)).toEqual(result);
+  });
+
   it('reserves six pixels for tabs and keeps native window dragging', async () => {
     const result = buildGlassLayout(await source(), names);
     expect(nodes(result).find(node => node.id === 'tabs')).toMatchObject({ size: { px: 6 }, window_drag: true, content: { mod: 'spider-tabs', props: { autoHideTabs: true } } });

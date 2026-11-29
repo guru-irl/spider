@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { localSpaceCreateArgs, localSpaceRows, localSpaces } from '../../assets/spaces/local.js';
 import { assignSpaceIdentities, threadKeylines } from '../../assets/shared/look.js';
 import { loadSpacesAFiles, loadPublishedSpacesARecipe, replaySpacesARecipe, type SpacesAPatch, type SpacesAVersion } from './spaces-a-fixture.js';
@@ -99,8 +99,12 @@ function renderFixture(version: SpacesAVersion, options: { width?: number; check
     { ...remoteB, folder: '/fixture/remote-two', status: null },
     { ...localA, folder: '/fixture/branch-a', status: null },
   ];
-  const blocks = ['brand', 'agents', 'sidebar-footer'].map(id => ({ id, hidden: options.hidden?.includes(id) ?? false }));
-  const sidebar = { id: 'sidebar', size: { px: options.width ?? 268 }, children: blocks };
+  const blocks = ['brand', 'agents', 'sidebar-footer'].map((id, i) => ({ id, hidden: options.hidden?.includes(id) ?? false, size: i === 1 ? undefined : { px: i === 0 ? 46 : 41 } }));
+  const fit = { id: 'spaces', size: { px: 124 } };
+  const agents = Object.assign(blocks[1]!, { min: 90, size: { px: 157 } as { px: number } | { weight: number } });
+  const sidebar = { id: 'sidebar', size: { px: options.width ?? 268 }, children: [
+    blocks[0]!, { id: 'sidebar-lists', children: [fit, agents] }, blocks[2]!,
+  ] };
   const stored = new Map<string, string>([['machines.folded', JSON.stringify([null, 'box-1.invalid'])]]);
   const shared = new Map<string, unknown>([['sidebar.width', 268]]);
   const commands: [string, any][] = [], hcCalls: unknown[][] = [], execCalls: unknown[][] = [], overlays: unknown[] = [], reads: string[] = [], scrolls: number[] = [];
@@ -118,6 +122,8 @@ function renderFixture(version: SpacesAVersion, options: { width?: number; check
     if (name === 'layout.hide' && block) block.hidden = true;
     if (name === 'layout.show' && block) block.hidden = false;
     if (name === 'layout.resize' && args?.id === 'sidebar') sidebar.size.px = args.px;
+    if (name === 'layout.resize' && args?.id === 'spaces') fit.size.px = args.px;
+    if (name === 'layout.resize' && args?.id === 'agents') agents.size = { weight: args.weight };
     return null;
   };
   const ports: Record<string, unknown> = {
@@ -144,7 +150,7 @@ function renderFixture(version: SpacesAVersion, options: { width?: number; check
   const view = new View();
   view.init({}, cx);
   return {
-    view, spaces, blocks, sidebar, stored, commands, hcCalls, execCalls, overlays, reads, scrolls, timers, cx, italicNames,
+    view, spaces, blocks, sidebar, stored, commands, agents, hcCalls, execCalls, overlays, reads, scrolls, timers, cx, italicNames,
     machineReads: () => machineReads, notifications: () => notifications,
     flush: async () => { while (pending.length) await pending.shift()!(cx); },
   };
@@ -228,26 +234,21 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     expect(ahead.calls.find(([name]) => name === 'text_color')?.[1]).toEqual([palette.dim]);
   });
 
-  it(`${version}: keeps narrow-sidebar restoration independent of machine folds`, () => {
-    const fixture = renderFixture(version, { width: 76, hidden: ['brand', 'sidebar-footer'] });
-    fixture.stored.set('spider.sidebar.rail', JSON.stringify({ folded: false, userHidden: [] }));
-    const folded = fixture.view.render();
-    const foldedNodes = all(folded);
-    expect(foldedNodes.filter(node => /^space-(?:s|r)\d+$/.test(node.id ?? '')).map(node => node.id)).toEqual(['space-s2', 'space-s1']);
-    expect(foldedNodes.filter(node => node.svg?.startsWith('mods/spider-agents/space-')).map(node => node.svg)).toEqual([
-      'mods/spider-agents/space-triangle.svg', 'mods/spider-agents/space-octagon.svg',
-    ]);
-    expect(fixture.blocks.map(block => block.hidden)).toEqual([true, true, true]);
-    foldedNodes.find(node => node.id === 'collapse')!.events.on_click({}, fixture.cx);
+  it(`${version}: migrates old collapsed chrome without changing intentional hides or machine folds`, () => {
+    const fixture = renderFixture(version, { width: 44, hidden: ['brand', 'agents', 'sidebar-footer'] });
+    fixture.stored.set('spider.sidebar.rail', JSON.stringify({ folded: true, userHidden: ['sidebar-footer'] }));
     fixture.view.render();
-    expect(fixture.blocks.map(block => block.hidden)).toEqual([true, false, true]);
+    expect.soft(fixture.blocks.map(block => block.hidden)).toEqual([false, true, true]);
+    fixture.sidebar.size.px = 268;
+    fixture.view.render();
+    expect.soft(fixture.blocks.map(block => block.hidden)).toEqual([false, false, true]);
     expect(fixture.reads).not.toContain('machines.folded');
   });
 
   it(`${version}: creates a local space after remote focus and in the empty state`, () => {
     const fixture = renderFixture(version, { spaces: [{ ...remoteA, active: true, folder: '/fixture/remote', status: null }] });
     const root = fixture.view.render();
-    expect(text(root)).toContain('No spaces yet');
+    expect(text(root)).toEqual(['New space']);
     expect(all(root).some(node => node.id === 'space-r1')).toBe(false);
     all(root).find(node => node.id === 'space-new')!.events.on_click({}, fixture.cx);
     expect(fixture.commands).toContainEqual(['space.new', { machine: '' }]);
@@ -327,14 +328,101 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
   });
 }
 
-it('0.1.18: the collapsed rail shows a 32px shape button without a second status glyph', () => {
-  const fixture = renderFixture('0.1.18', { width: 76, checking: true, published: true, spaces: [{ ...localA, status: 'blocked' }] });
-  const rendered = all(fixture.view.render());
-  const button = rendered.find(node => node.id === 'space-s1')!;
-  expect(button.calls).toContainEqual(['h', [32]]);
-  expect(button.calls).toContainEqual(['tooltip', ['Branch A']]);
-  expect(button.items).toHaveLength(1);
-  expect(button.items.flatMap(all).map(node => node.svg)).toEqual(['mods/spider-agents/space-octagon.svg']);
+function style(node: RecordedNode, name: string) {
+  return node.calls.find(([key]) => key === name)?.[1];
+}
+
+afterEach(() => vi.unstubAllGlobals());
+
+it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s keeps 30 pt rows and 22 pt icon centers on collapse', (version) => {
+  const fixture = renderFixture(version, { published: true, spaces: [localA, localB] });
+  for (const width of [268, 44]) {
+    fixture.sidebar.size.px = width;
+    const root = fixture.view.render();
+    const rows = all(root).filter(node => /^space-(?:s\d|new)$/.test(node.id ?? ''));
+    expect.soft(rows.map(row => row.id)).toEqual(['space-s1', 'space-s2', 'space-new']);
+    for (const row of rows) {
+      expect.soft(style(row, 'h')).toEqual([30]);
+      expect.soft(row.calls.some(([name]) => name.startsWith('rounded'))).toBe(false);
+      const slot = row.id === 'space-new' || width === 268 ? row.items.flatMap(all).find(node => style(node, 'w')?.[0] === 44) : row;
+      expect.soft(slot && style(slot, 'w')).toEqual([44]);
+      expect.soft(slot && style(slot, 'justify_center')).toEqual([]);
+    }
+    expect.soft(style(all(root)[0]!, 'border_b')).toEqual([1]);
+    expect.soft(style(all(root)[0]!, 'border_color')).toEqual(['#38383a']);
+    expect.soft(text(root)).not.toContain('Spaces');
+    const add = rows.find(row => row.id === 'space-new');
+    expect.soft(style(add!, 'tooltip')).toEqual(['New space']);
+    expect.soft(text(root).includes('New space')).toBe(width === 268);
+    add!.events.on_click({}, fixture.cx);
+    expect(fixture.commands.at(-1)).toEqual(['space.new', { machine: '' }]);
+  }
+  expect(fixture.blocks.map(block => block.hidden)).toEqual([false, true, false]);
+});
+
+it('fits actual rows once, caps overflow at the viewport, and clears only a stale Agents pixel span', () => {
+  let height = 320;
+  vi.stubGlobal('window', { viewport_size: () => ({ height, width: 920 }) });
+  const fixture = renderFixture('0.1.18', { published: true, spaces: [{ ...localA }, { ...localB }] });
+  const sizes = () => fixture.commands.filter(([name]) => name === 'layout.resize').map(([, args]) => args);
+  fixture.view.render();
+  fixture.view.render();
+  expect.soft(sizes()).toEqual([{ id: 'agents', weight: 1 }, { id: 'spaces', px: 103 }]);
+  fixture.spaces.push({ ...localA, id: 's3', active: false, index: 7 });
+  fixture.view.render();
+  expect.soft(sizes().at(-1)).toEqual({ id: 'spaces', px: 133 });
+  fixture.spaces.push(...Array.from({ length: 10 }, (_, index) => ({ ...localA, id: `extra-${index}`, active: false, index: index + 10 })));
+  const overflow = fixture.view.render();
+  expect.soft(all(overflow).some(node => style(node, 'overflow_y_scroll'))).toBe(true);
+  expect.soft(sizes().at(-1)).toEqual({ id: 'spaces', px: 143 });
+  fixture.spaces.pop();
+  fixture.sidebar.size.px = 44;
+  fixture.view.render();
+  expect.soft(sizes()).toHaveLength(4);
+  height = 300;
+  fixture.view.render();
+  expect.soft(sizes().at(-1)).toEqual({ id: 'spaces', px: 123 });
+  fixture.spaces.splice(0);
+  fixture.view.render();
+  expect(sizes().at(-1)).toEqual({ id: 'spaces', px: 43 });
+});
+
+it('shares the 44 pt brand and Settings icon slots and keeps the footer rule in both widths', () => {
+  const recipe = loadPublishedSpacesARecipe('0.1.18');
+  const files = replaySpacesARecipe('0.1.18', loadSpacesAFiles('0.1.18'), recipe.aFragments, recipe);
+  const source = files['workspace-chrome']!['main.js']!.replace(/^(?:(?:\/\* spider-look:[a-z0-9-]+ \*\/)\s*)*import [^\n]+$/gm, '').replace('export default class ', 'class ');
+  let footer = false;
+  const sidebar = { id: 'sidebar', size: { px: 268 } };
+  const commands: unknown[][] = [];
+  const ports = {
+    View: class {}, div: () => element(), h_flex: () => element(), v_flex: () => element(), svg: element, image: element,
+    theme: () => palette, props: () => ({ footer }), layout: () => sidebar,
+    updates: () => ({ app: { ready: false } }), shared: () => 268, setShared: () => {},
+    run: (...args: unknown[]) => commands.push(args),
+  };
+  const Chrome = new Function('ports', `const { ${Object.keys(ports).join(', ')} } = ports; ${source}; return WorkspaceChrome;`)(ports);
+  for (const width of [268, 44]) {
+    sidebar.size.px = width;
+    footer = false;
+    const brand = all(new Chrome().render());
+    const markSlot = brand.find(node => style(node, 'w')?.[0] === 44 && node.items.flatMap(all).some(child => child.svg?.endsWith('/spider-mark.svg')));
+    expect.soft(markSlot && style(markSlot, 'justify_center')).toEqual([]);
+    expect.soft(brand.some(node => node.svg?.endsWith('/spider-wordmark.svg'))).toBe(width === 268);
+    const toggle = brand.find(node => node.id === 'sidebar-toggle');
+    expect.soft(toggle?.calls.some(([name]) => name.startsWith('rounded'))).toBe(false);
+    toggle!.events.on_click();
+    expect.soft(commands.at(-1)).toEqual(['layout.resize', { id: 'sidebar', px: width === 44 ? 268 : 44 }]);
+    footer = true;
+    const foot = all(new Chrome().render());
+    expect.soft(style(foot[0]!, 'border_t')).toEqual([1]);
+    expect.soft(style(foot[0]!, 'border_color')).toEqual(['#38383a']);
+    const settings = foot.find(node => node.id === 'settings')!;
+    const slot = settings.items.flatMap(all).find(node => style(node, 'w')?.[0] === 44);
+    expect.soft(slot && style(slot, 'justify_center')).toEqual([]);
+    expect.soft(settings.calls.some(([name]) => name.startsWith('rounded'))).toBe(false);
+    settings.events.on_click();
+    expect(commands.at(-1)).toEqual(['app.settings']);
+  }
 });
 
 it('0.1.16: cancels an obsolete local git watch when its space disappears', () => {

@@ -10,30 +10,30 @@ import { PANE_ENDPOINT_BOOTSTRAP, stagePaneEndpointInstallation, recordPaneInsta
 import { inspectPaneInstallation } from '../herdr/pane-doctor.js';
 import { createRemotePaneInventoryReader } from '../../../herdr/src/panes/inventory.js';
 import { createPaneFolderRemoteRequest } from '../herdr/pane-folders.js';
+const endpointFile = (digest: string) => `endpoints/pane-endpoint-${digest}.mjs`;
+const newStagedPath = (f: { root: string; digest: string }) => join(f.root, 'herdr', endpointFile(f.digest));
+const legacyStagedPath = (f: { packageRoot: string; digest: string }) => join(f.packageRoot, 'dist/herdr', `pane-endpoint-${f.digest}.mjs`);
 const roots: string[] = [];
 afterEach(async () => { await Promise.all(roots.splice(0).map(path => rm(path, { recursive: true, force: true }))); });
 async function fixture(protocol = 1, reportedDigest?: string) {
   const base = resolve('.spider/scratch/pane-installation-tests'); await mkdir(base, { recursive: true });
   const root = await mkdtemp(join(base, 'source-')); roots.push(root);
   const packageRoot = join(root, 'package'), registry = join(root, 'herdr/installation.json'), marker = join(root, 'effects');
-  await mkdir(join(root, 'herdr'), { mode: 0o700 }); await mkdir(join(packageRoot, 'dist/herdr'), { recursive: true, mode: 0o700 });
+  await mkdir(join(root, 'herdr/endpoints'), { recursive: true, mode: 0o700 }); await mkdir(join(packageRoot, 'dist/herdr'), { recursive: true, mode: 0o700 });
   const bytes = Buffer.from(`import{appendFileSync}from'node:fs';export const createProductionPaneEndpointPorts=()=>({protocol:${protocol},buildDigest:DIGEST});export const runPaneEndpointCli=async(args,create)=>{const p=await create(),r=JSON.parse(args[1]);if(r.op==='handshake')return JSON.stringify({version:1,op:'handshake',protocol:p.protocol,buildDigest:p.buildDigest});appendFileSync(${JSON.stringify(marker)},'effect');return JSON.stringify({version:1,op:'renew-viewers',renewed:[]})};`);
   // Digest is supplied to the production factory, not embedded in its own bytes.
   const code = bytes.toString().replace('()=>({protocol:', '(digest)=>({protocol:').replace('buildDigest:DIGEST', reportedDigest ? `buildDigest:${JSON.stringify(reportedDigest)}` : 'buildDigest:digest');
   await writeFile(join(packageRoot, 'dist/herdr/pane-endpoint.mjs'), code, { mode: 0o600 });
-  await writeFile(registry, JSON.stringify({ version: 1, packageRoot }), { mode: 0o600 });
   const digest = createHash('sha256').update(code).digest('hex');
-  await writeFile(join(packageRoot, 'dist/herdr', `pane-endpoint-${digest}.mjs`), code, { mode: 0o600 });
-  await writeFile(registry, JSON.stringify({ version: 1, packageRoot, endpoint: { file: `pane-endpoint-${digest}.mjs`, digest, protocol: 1 } }), { mode: 0o600 });
+  await chmod(join(root, 'herdr'), 0o700);
+  await writeFile(newStagedPath({ root, digest }), code, { mode: 0o600 });
+  await writeFile(registry, JSON.stringify({ version: 1, packageRoot, endpoint: { file: endpointFile(digest), digest, protocol: 1 } }), { mode: 0o600 });
   const run = (wanted = digest, expectedProtocol = 1) => spawnSync(process.execPath, ['-e', PANE_ENDPOINT_BOOTSTRAP, wanted, String(expectedProtocol), JSON.stringify({ version: 1, op: 'renew-viewers', leases: [] })], { env: { ...process.env, SPIDER_GLOBAL_ROOT: root }, encoding: 'utf8', timeout: 5000 });
   return { root, packageRoot, registry, marker, digest, run };
 }
-const endpointFile = (digest: string) => `endpoints/pane-endpoint-${digest}.mjs`;
-const newStagedPath = (f: { root: string; digest: string }) => join(f.root, 'herdr', endpointFile(f.digest));
-const legacyStagedPath = (f: { packageRoot: string; digest: string }) => join(f.packageRoot, 'dist/herdr', `pane-endpoint-${f.digest}.mjs`);
-
 test('setup publishes a private immutable endpoint outside the build tree', async () => {
   const f = await fixture(), staged = newStagedPath(f);
+  await rm(join(f.root, 'herdr/endpoints'), { recursive: true });
   expect(await stagePaneEndpointInstallation(f.root, f.packageRoot)).toContain(staged);
   const before = await stat(staged);
   expect(before.mode & 0o777).toBe(0o600);
@@ -61,6 +61,11 @@ test('one setup migrates the old dist-relative registry even if the staged copy 
   const f = await fixture();
   const legacy = { version: 1, packageRoot: f.packageRoot, endpoint: { file: `pane-endpoint-${f.digest}.mjs`, digest: f.digest, protocol: 1 } };
   await writeFile(f.registry, JSON.stringify(legacy));
+  await rm(newStagedPath(f));
+  await writeFile(legacyStagedPath(f), await readFile(join(f.packageRoot, 'dist/herdr/pane-endpoint.mjs')), { mode: 0o600 });
+  const before = f.run();
+  expect(before.status).toBe(1);
+  expect(JSON.parse(before.stderr)).toMatchObject({ code: 'pane-endpoint-build-mismatch', message: expect.stringMatching(/rerun .*setup/i) });
   await rm(legacyStagedPath(f));
   await stagePaneEndpointInstallation(f.root, f.packageRoot);
   expect(JSON.parse(await readFile(f.registry, 'utf8'))).toEqual({ ...legacy, endpoint: { ...legacy.endpoint, file: endpointFile(f.digest) } });
@@ -77,7 +82,6 @@ test.each(['missing', 'changed'] as const)('bootstrap tells the user to rerun se
   // Both dist copies have matching bytes and would run an observable import effect.
   await writeFile(source, original);
   await writeFile(legacyStagedPath({ ...f, digest }), original, { mode: 0o600 });
-  await mkdir(join(f.root, 'herdr/endpoints'), { mode: 0o700 });
   await writeFile(f.registry, JSON.stringify({ version: 1, packageRoot: f.packageRoot, endpoint: { file: endpointFile(digest), digest, protocol: 1 } }));
   const staged = newStagedPath({ ...f, digest });
   if (failure === 'changed') await writeFile(staged, original + '\n// changed', { mode: 0o600 });
@@ -98,7 +102,6 @@ test('setup prunes only after admission and retains the current and previous dig
     await stagePaneEndpointInstallation(f.root, f.packageRoot);
     return `pane-endpoint-${createHash('sha256').update(bytes).digest('hex')}.mjs`;
   };
-  await mkdir(directory, { mode: 0o700 });
   const first = await publish('first');
   const second = await publish('second');
   const before = await readFile(f.registry);
@@ -108,9 +111,9 @@ test('setup prunes only after admission and retains the current and previous dig
   expect(await readFile(f.registry)).toEqual(before);
   expect(await readdir(directory)).toEqual(expect.arrayContaining([first, second]));
   const third = await publish('third');
-  expect(await readdir(directory)).toEqual([second, third].sort());
+  expect((await readdir(directory)).sort()).toEqual([second, third].sort());
   await expect(stagePaneEndpointInstallation(f.root, f.packageRoot)).resolves.toEqual([]);
-  expect(await readdir(directory)).toEqual([second, third].sort());
+  expect((await readdir(directory)).sort()).toEqual([second, third].sort());
 });
 
 test('installed endpoint checks digest and protocol before source action', async () => {
@@ -120,7 +123,7 @@ test.each(['missing-registry', 'missing-root', 'missing-endpoint', 'unsafe-regis
   const f = await fixture(failure === 'protocol' ? 2 : 1);
   if (failure === 'missing-registry') await rm(f.registry);
   if (failure === 'missing-root') await rm(f.packageRoot, { recursive: true });
-  if (failure === 'missing-endpoint') await rm(join(f.packageRoot, 'dist/herdr/pane-endpoint.mjs'));
+  if (failure === 'missing-endpoint') await rm(newStagedPath(f));
   if (failure === 'unsafe-registry') await chmod(f.registry, 0o644);
   if (failure === 'unsafe-root') {
     // The system root exists but is not owned by the interactive user.
@@ -132,11 +135,11 @@ test.each(['missing-registry', 'missing-root', 'missing-endpoint', 'unsafe-regis
 });
 
 test('explicit local setup stages from its owned installation and records a verified private digest', async () => {
-  const f = await fixture(), staged = join(f.packageRoot, 'dist/herdr', `pane-endpoint-${f.digest}.mjs`);
+  const f = await fixture(), staged = newStagedPath(f);
   await rm(staged); await writeFile(f.registry, JSON.stringify({ version: 1, packageRoot: f.packageRoot }), { mode: 0o600 });
   const writes = await stagePaneEndpointInstallation(f.root, f.packageRoot);
   expect(writes).toContain(staged); expect(await readFile(staged)).toEqual(await readFile(join(f.packageRoot, 'dist/herdr/pane-endpoint.mjs')));
-  const registry = JSON.parse(await readFile(f.registry, 'utf8')); expect(registry.endpoint).toEqual({ file: `pane-endpoint-${f.digest}.mjs`, digest: f.digest, protocol: 1 });
+  const registry = JSON.parse(await readFile(f.registry, 'utf8')); expect(registry.endpoint).toEqual({ file: endpointFile(f.digest), digest: f.digest, protocol: 1 });
   await expect((await import('node:fs/promises')).stat(f.registry).then(s => s.mode & 0o777)).resolves.toBe(0o600);
   expect(await stagePaneEndpointInstallation(f.root, f.packageRoot)).toEqual([]);
   expect(await readFile(f.marker).catch(() => null)).toBeNull();
@@ -144,12 +147,12 @@ test('explicit local setup stages from its owned installation and records a veri
 });
 
 test('endpoint planning lists publication paths without writing and recognizes an unchanged installation', async () => {
-  const f = await fixture(), staged = join(f.packageRoot, 'dist/herdr', `pane-endpoint-${f.digest}.mjs`);
+  const f = await fixture(), staged = newStagedPath(f);
   await rm(staged); await writeFile(f.registry, JSON.stringify({ version: 1, packageRoot: f.packageRoot }), { mode: 0o600 });
   const before = await readFile(f.registry), info = await stat(f.registry);
   const plan = await installation.planPaneEndpointInstallation?.(f.root, f.packageRoot);
   const source = await readFile(join(f.packageRoot, 'dist/herdr/pane-endpoint.mjs'));
-  const registry = Buffer.from(JSON.stringify({ version: 1, packageRoot: f.packageRoot, endpoint: { file: `pane-endpoint-${f.digest}.mjs`, digest: f.digest, protocol: 1 } }));
+  const registry = Buffer.from(JSON.stringify({ version: 1, packageRoot: f.packageRoot, endpoint: { file: endpointFile(f.digest), digest: f.digest, protocol: 1 } }));
   expect(plan).toEqual({ paths: [staged, f.registry], changed: true, files: [
     { path: staged, bytes: source, expected: null, mode: 0o600 },
     { path: f.registry, bytes: registry, expected: createHash('sha256').update(before).digest('hex'), mode: 0o600 },
@@ -176,20 +179,20 @@ test('a removed local package is an installation failure rather than an unknown 
 });
 
 test('concurrent explicit setup and activation preserve the verified endpoint registration', async () => {
-  const f = await fixture(), staged = join(f.packageRoot, 'dist/herdr', `pane-endpoint-${f.digest}.mjs`); await rm(staged);
+  const f = await fixture(), staged = newStagedPath(f); await rm(staged);
   await writeFile(f.registry, JSON.stringify({ version: 1, packageRoot: f.packageRoot }), { mode: 0o600 });
   await Promise.all([stagePaneEndpointInstallation(f.root, f.packageRoot), stagePaneEndpointInstallation(f.root, f.packageRoot), ...Array.from({ length: 4 }, () => recordPaneInstallation(f.root, f.packageRoot))]);
   expect(JSON.parse(await readFile(f.registry, 'utf8')).endpoint.digest).toBe(f.digest); expect(await stagePaneEndpointInstallation(f.root, f.packageRoot)).toEqual([]);
 });
 test('explicit setup refuses an unsafe registry before copying an endpoint', async () => {
-  const f = await fixture(), staged = join(f.packageRoot, 'dist/herdr', `pane-endpoint-${f.digest}.mjs`); await rm(staged); await chmod(f.registry, 0o644);
+  const f = await fixture(), staged = newStagedPath(f); await rm(staged); await chmod(f.registry, 0o644);
   await expect(stagePaneEndpointInstallation(f.root, f.packageRoot)).rejects.toMatchObject({ code: 'pane-installation-unsafe' });
   await expect(readFile(staged)).rejects.toMatchObject({ code: 'ENOENT' });
 });
 
 test('explicit setup names an unsafe private registry directory without following it', async () => {
   const f = await fixture(), { rename, symlink } = await import('node:fs/promises'), root = join(f.root, 'herdr'), moved = join(f.root, 'retained-herdr');
-  const staged = join(f.packageRoot, 'dist/herdr', `pane-endpoint-${f.digest}.mjs`); await rm(staged); await rename(root, moved); await symlink(moved, root);
+  const staged = newStagedPath(f); await rm(staged); await rename(root, moved); await symlink(moved, root);
   await expect(stagePaneEndpointInstallation(f.root, f.packageRoot)).rejects.toMatchObject({ code: 'pane-installation-unsafe' });
   await expect(readFile(staged)).rejects.toMatchObject({ code: 'ENOENT' });
 });
@@ -200,7 +203,7 @@ test('setup replaces an earlier package root and digest with the current install
   await writeFile(entry, (await readFile(entry, 'utf8')) + '\n// current package\n');
   const digest = createHash('sha256').update(await readFile(entry)).digest('hex');
   await stagePaneEndpointInstallation(previous.root, current.packageRoot);
-  expect(JSON.parse(await readFile(previous.registry, 'utf8'))).toEqual({ version: 1, packageRoot: current.packageRoot, endpoint: { file: `pane-endpoint-${digest}.mjs`, digest, protocol: 1 } });
+  expect(JSON.parse(await readFile(previous.registry, 'utf8'))).toEqual({ version: 1, packageRoot: current.packageRoot, endpoint: { file: endpointFile(digest), digest, protocol: 1 }, previousDigest: previous.digest });
   await probeLocalPaneEndpoint(previous.root, current.packageRoot);
   await expect(probeLocalPaneEndpoint(previous.root, previous.packageRoot)).rejects.toMatchObject({ code: 'pane-endpoint-build-mismatch' });
 });

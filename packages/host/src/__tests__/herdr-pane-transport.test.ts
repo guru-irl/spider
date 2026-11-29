@@ -28,9 +28,14 @@ test('changed routes and incompatible endpoints have no remote mutation', async 
   expect(exec).toHaveBeenCalledTimes(1);
 });
 
-test.each(['pane-installation-missing', 'pane-installation-unsafe', 'pane-endpoint-build-mismatch', 'pane-endpoint-protocol-mismatch'])('source refusal %s stays named and never falls back', async code => {
-  const exec = vi.fn(async () => { throw new HerdrError('cli-exit', 'Failed', { stderr: JSON.stringify({ code }) }); });
+test.each([
+  ['pane-installation-missing', /rerun .*setup/i],
+  ['pane-endpoint-build-mismatch', /rerun .*setup/i],
+  ['pane-installation-unsafe', /redeploy/i],
+  ['pane-endpoint-protocol-mismatch', /redeploy/i],
+])('source refusal %s stays named and never falls back', async (code, guidance) => {
+  const exec = vi.fn(async () => { throw new HerdrError('cli-exit', 'Failed', { stderr: JSON.stringify({ code, message: 'private-source-cwd' }) }); });
   const request = createPaneRemoteRequest({ buildDigest: digest, resolveMachine: async () => route, exec });
-  await expect(request(machine, { version: 1, op: 'stop-viewer', leaseId: 'lease-1' })).rejects.toMatchObject({ code });
+  await expect(request(machine, { version: 1, op: 'stop-viewer', leaseId: 'lease-1' })).rejects.toMatchObject({ code, message: expect.stringMatching(guidance) });
   expect(exec).toHaveBeenCalledTimes(1);
 });

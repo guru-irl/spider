@@ -166,16 +166,18 @@ describe.sequential('published Herdr artifact', () => {
     expect(invalid.status).toBe(1); expect(invalid.stderr.trim()).toBe('invalid-pane-command');
   });
 
-  it('packed explicit setup stages its own endpoint once and runtime only reads it', () => {
+  it('packed explicit setup stages its endpoint once and bootstrap reads it after a rebuild', () => {
     const packageRoot = join(packedRoot, 'endpoint-installation'), globalRoot = join(packedRoot, 'endpoint-global'), endpoint = join(packageRoot, 'dist/herdr/pane-endpoint.mjs');
     cpSync(join(packedRoot, 'package'), packageRoot, { recursive: true });
     const digest = createHash('sha256').update(readFileSync(endpoint)).digest('hex');
     const setup = "const [globalRoot, packageRoot] = process.argv.slice(1); const {pathToFileURL} = await import('node:url'); const installed = await import(pathToFileURL(packageRoot + '/dist/herdr/pane-endpoint.mjs').href); const first = await installed.stagePaneEndpointInstallation(globalRoot, packageRoot); const second = await installed.stagePaneEndpointInstallation(globalRoot, packageRoot); process.stdout.write(JSON.stringify([first,second]));";
     const [first, second] = JSON.parse(run(['--input-type=module', '-e', setup, globalRoot, packageRoot], packedRoot));
-    const staged = join(packageRoot, 'dist/herdr', `pane-endpoint-${digest}.mjs`), registry = join(globalRoot, 'herdr/installation.json');
-    expect(first).toContain(staged); expect(second).toEqual([]); expect(readFileSync(staged)).toEqual(readFileSync(endpoint)); expect(statSync(registry).mode & 0o777).toBe(0o600);
+    const directory = join(globalRoot, 'herdr/endpoints'), staged = join(directory, `pane-endpoint-${digest}.mjs`), registry = join(globalRoot, 'herdr/installation.json');
+    expect(first).toContain(staged); expect(second).toEqual([]); expect(readFileSync(staged)).toEqual(readFileSync(endpoint));
+    expect(statSync(staged).mode & 0o777).toBe(0o600); expect(statSync(directory).mode & 0o777).toBe(0o700);
+    rmSync(join(packageRoot, 'dist'), { recursive: true }); mkdirSync(join(packageRoot, 'dist'));
     const before = readFileSync(registry), reply = spawnSync(process.execPath, ['-e', PANE_ENDPOINT_BOOTSTRAP, digest, '1', JSON.stringify({ version: 1, op: 'handshake', protocol: 1, buildDigest: digest })], { cwd: packedRoot, env: { ...env, SPIDER_GLOBAL_ROOT: globalRoot }, encoding: 'utf8' });
-    expect(reply.status).toBe(0); expect(JSON.parse(reply.stdout)).toEqual({ version: 1, op: 'handshake', protocol: 1, buildDigest: digest }); expect(readFileSync(registry)).toEqual(before); expect(existsSync(join(globalRoot, 'herdr/panes'))).toBe(false);
+    expect(reply.status, reply.stderr).toBe(0); expect(JSON.parse(reply.stdout)).toEqual({ version: 1, op: 'handshake', protocol: 1, buildDigest: digest }); expect(readFileSync(registry)).toEqual(before); expect(existsSync(join(globalRoot, 'herdr/panes'))).toBe(false);
   });
 
   it('remote-runtime is the only bundle containing the remote main guard', () => {

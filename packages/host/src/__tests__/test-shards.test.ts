@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { globSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { partitionFiles, sortByDuration, medianDuration } from '../../../../scripts/test-shards.js';
+import { partitionFiles, partitionFilesByPhase, sortByDuration, medianDuration } from '../../../../scripts/test-shards.js';
 
 const durations = JSON.parse(readFileSync('scripts/test-durations.json', 'utf8')) as Record<string, number>;
 const files = globSync('packages/**/src/**/*.test.ts').sort();
@@ -26,12 +26,27 @@ describe('duration-balanced test shards', () => {
     expect(new Set(shards.flat()).size).toBe(files.length);
     expect(partitionFiles([...files].reverse(), durations, shardCount)).toEqual(shards);
     expect(partitionFiles(files, { ...durations }, shardCount)).toEqual(shards);
+
+    const oldPath = JSON.parse(readFileSync('scripts/selection/old-path-tests.json', 'utf8')) as { files: string[] };
+    const serial = new Set(oldPath.files);
+    const phased = partitionFilesByPhase(files, durations, shardCount, serial, 2);
+    expect(phased).toHaveLength(shardCount);
+    expect(phased.flat().sort()).toEqual(files);
+    expect(partitionFilesByPhase([...files].reverse(), durations, shardCount, serial, 2)).toEqual(phased);
+    expect(partitionFilesByPhase(files, durations, shardCount, new Set(['deleted']), 2)).toEqual(shards);
   });
 
   it('uses longest processing time first with path and shard-index tie breaks', () => {
     const weights = { a: 10, b: 10, c: 6, d: 4, e: 2 };
     expect(partitionFiles(['e', 'b', 'd', 'a', 'c'], weights, 2)).toEqual([['a', 'c'], ['b', 'd', 'e']]);
     expect(sortByDuration(['e', 'b', 'd', 'a', 'c'], weights)).toEqual(['a', 'b', 'c', 'd', 'e']);
+
+    // Both serial costs are multiplied by three. Charging their raw costs
+    // instead sends e to shard 1. c uses the original weight median of 5.
+    const phaseWeights = { a: 10, b: 6, d: 4, e: 2 };
+    expect(partitionFilesByPhase(['e', 'b', 'd', 'a', 'c'], phaseWeights, 2, new Set(['d', 'b', 'deleted']), 3))
+      .toEqual([['b', 'c'], ['d', 'a', 'e']]);
+    expect(partitionFilesByPhase(['b', 'a'], { a: 10, b: 10 }, 2, new Set(['b', 'a']), 2)).toEqual([['a'], ['b']]);
   });
 
   it('gives unknown files the median, including even and empty histories', () => {

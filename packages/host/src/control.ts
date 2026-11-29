@@ -16,6 +16,8 @@ import { COMPACTION_DEFAULTS, compactionConfigError } from "./compaction/config.
 import { legacyCompactionPath, legacyCompactionWarning } from "./compaction/legacy.js";
 import { ACCENT_KEY, SPIDER_BLUE, storedAccent } from "./accent/palette.js";
 
+import { DEFAULT_STATUS_NUDGE_MINUTES, STATUS_NUDGE_KEY, statusNudgeMinutes } from "./decisions/config";
+
 export { controlMigrate } from "./control/migrate-cmd";
 
 // ── config (plain JSON; precedence defaults < global < project) ──
@@ -33,6 +35,7 @@ export const DEFAULTS: Readonly<Record<string, unknown>> = {
   "tools.structured": false,
   ...USAGE_DEFAULTS,
   ...COMPACTION_DEFAULTS,
+  [STATUS_NUDGE_KEY]: DEFAULT_STATUS_NUDGE_MINUTES,
   "embeddings.drain": true,
   "subagents.childMode": "rpc",
   "subagents.keepCacheWarm": true,
@@ -103,6 +106,9 @@ function configLayers(cwd: string, localRoot = paths.projectRoot(cwd), globalRoo
       if (!Object.hasOwn(layer.config, key)) continue;
       const error = compactionConfigError(key, layer.config[key]);
       if (error) errors.push(`invalid ${key} in ${file}: ${error}`);
+    }
+    if (Object.hasOwn(layer.config, STATUS_NUDGE_KEY) && statusNudgeMinutes(layer.config[STATUS_NUDGE_KEY]) === undefined) {
+      errors.push(`invalid ${STATUS_NUDGE_KEY} in ${file}: expected positive finite minutes`);
     }
     const value = layer.config["models.defaults"];
     if (value !== undefined && (!value || typeof value !== "object" || Array.isArray(value))) {
@@ -211,6 +217,10 @@ export function configValues(cwd: string, localRoot?: string, globalRoot: string
     all[key] = localValid ? p[key] : globalValid ? g[key] : fallback;
     sources[key] = localValid ? "local" : globalValid ? "global" : "default";
   }
+  const localNudge = statusNudgeMinutes(p[STATUS_NUDGE_KEY]);
+  const globalNudge = statusNudgeMinutes(g[STATUS_NUDGE_KEY]);
+  all[STATUS_NUDGE_KEY] = localNudge ?? globalNudge ?? DEFAULT_STATUS_NUDGE_MINUTES;
+  sources[STATUS_NUDGE_KEY] = localNudge !== undefined ? "local" : globalNudge !== undefined ? "global" : "default";
   for (const key of GLOBAL_ONLY_CONFIG_KEYS) {
     all[key] = Object.hasOwn(g, key) ? g[key] : DEFAULTS[key];
     sources[key] = Object.hasOwn(g, key) ? "global" : "default";
@@ -277,6 +287,9 @@ export function controlConfig(op: "get" | "set" | "unset", cwd: string, key?: st
   }
   const compactionError = op === "set" ? compactionConfigError(key, value) : undefined;
   if (compactionError) throw new Error(compactionError);
+  if (op === "set" && key === STATUS_NUDGE_KEY && statusNudgeMinutes(value) === undefined) {
+    throw new Error(`${STATUS_NUDGE_KEY} must be a positive finite number of minutes`);
+  }
   // Ordinary edits stay local unless the caller explicitly chooses global.
   const root = scope === "global" ? paths.globalRoot : paths.projectRoot(cwd);
   const file = configFile(root);

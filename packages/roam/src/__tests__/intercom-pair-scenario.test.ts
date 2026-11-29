@@ -1,10 +1,26 @@
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { readFileSync, writeFileSync } from "node:fs";
 import { createProductionIntercomEnrollmentPorts } from "../intercom-production";
 import { join } from "node:path";
 import { createIntercomRegistry } from "../intercom-registry";
 import { provisionIntercomEnrollment, revokeIntercomPair } from "../intercom-enrollment";
-import { scenario, cleanupPairScenarios } from "./intercom-pair-fixture";
+import { scenario, cleanupPairScenarios, pairScenarioOwnsPath } from "./intercom-pair-fixture";
+
+vi.mock("node:fs/promises", async importOriginal => {
+  const fs = await importOriginal<typeof import("node:fs/promises")>();
+  return {
+    ...fs,
+    async open(...args: Parameters<typeof fs.open>) {
+      const handle = await fs.open(...args);
+      const [file] = args;
+      // These peers share one process and never restart. Keep real writes,
+      // locks, and atomic renames, but skip async fsync on fixture paths.
+      if (typeof file === "string" && pairScenarioOwnsPath(file)) handle.sync = async () => {};
+      return handle;
+    },
+  };
+});
+
 const B = "00000000-0000-4000-8000-000000000003";
 afterEach(cleanupPairScenarios);
 

@@ -13,7 +13,6 @@ import { createPaneInventoryCache } from '../../../herdr/src/panes/inventory.js'
 import { readPaneBinding } from '../../../herdr/src/panes/store.js';
 import type { PaneAgentRow, PanePresentation, PaneServiceSnapshot, RemotePaneReply, RemotePaneRequest } from '../../../herdr/src/panes/types.js';
 import { createPaneRuntime } from '../herdr/pane-runtime.js';
-import type { PaneSourceInventoryPorts } from '../herdr/pane-endpoint.js';
 import { createPaneSourceEffects } from '../herdr/pane-source.js';
 
 const endpointBytes = Buffer.from('fake pane endpoint');
@@ -92,8 +91,8 @@ test('the local source does not probe retained consoles on an opted-out destinat
   const f = await fixture(false);
   const owner = f.h.owner!;
   await writeFile(join(f.h.root, 'dist', 'herdr', 'remote-runtime.mjs'), 'synthetic runtime');
-  const source = { readFeed: async () => null } as PaneSourceInventoryPorts;
-  const effects = createPaneSourceEffects({ config: f.config, source, hc: f.h.hc, resolveOwner: async () => owner, packageRoot: f.h.root, env: f.h.localEnv });
+  const effects = createPaneSourceEffects({ config: f.config, source: { readFeed: async () => null }, hc: f.h.hc,
+    resolveOwner: async () => owner, packageRoot: f.h.root, env: f.h.localEnv });
   const before = (await f.remoteCalls()).length;
   expect(await effects.readConsoles(owner)).toEqual([]);
   expect((await f.remoteCalls()).slice(before).map(({ argv }) => argv.slice(0, 4))).toEqual([]);
@@ -102,8 +101,8 @@ test('the local source does not probe retained consoles on an opted-out destinat
 test('a remote source honors the caller’s console core selection before probing', async () => {
   const f = await fixture(true), owner = f.h.owner!;
   await writeFile(join(f.h.root, 'dist', 'herdr', 'remote-runtime.mjs'), 'synthetic runtime');
-  const source = { readFeed: async () => null } as PaneSourceInventoryPorts;
-  const effects = createPaneSourceEffects({ config: f.config, source, hc: f.h.hc, resolveOwner: async () => owner, packageRoot: f.h.root, env: f.h.localEnv });
+  const effects = createPaneSourceEffects({ config: f.config, source: { readFeed: async () => null }, hc: f.h.hc,
+    resolveOwner: async () => owner, packageRoot: f.h.root, env: f.h.localEnv });
   const before = (await f.remoteCalls()).length;
   expect(await effects.readConsoles(owner, [])).toEqual([]);
   expect((await f.remoteCalls()).slice(before).map(({ argv }) => argv.slice(0, 4))).toEqual([]);

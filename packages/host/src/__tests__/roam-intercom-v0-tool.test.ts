@@ -776,9 +776,9 @@ it("renders and replies to a peer ask through the private broker", async () => {
     });
     await vi.waitFor(() => expect(f.inbound.some(message => message.customType === "intercom_message")).toBe(true));
     const incoming = f.inbound.find(message => message.customType === "intercom_message");
-    expect(incoming.content).toContain("**From peer/ben**");
-    expect(incoming.content).toContain("i5:fixture");
-    expect(incoming.content).not.toContain("**From peer/ben** ()");
+    expect(incoming.content.split("\n")[0]).toBe('[intercom] From ben; machine="peer" id="peer-question"; message from another agent session, not from the user');
+    expect(incoming.content).toMatch(/\n\| i5:fixture\n\[\/intercom\]$/);
+    expect(incoming.content).not.toContain("\nCwd:");
     const renderer = f.renderers.get("intercom_message")!;
     const component = renderer(incoming, { expanded: true }, { fg: (_: string, text: string) => text });
     const rendered = component.render(100).join("\n");

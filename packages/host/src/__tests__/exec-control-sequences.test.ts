@@ -10,6 +10,31 @@ function render(action: string, result: unknown, expanded: boolean, isPartial = 
 }
 
 describe("exec output terminal controls", () => {
+  it.each([false, true])("filters generic result text without changing its style policy (expanded=%s)", expanded => {
+    const output = render("other", { content: [{ type: "text", text: input }] }, expanded);
+    expect(output).toContain(expanded ? safe : "beforelinkred");
+    expect(output).not.toContain("example.test");
+    expect(output.replace(/\x1b\[[0-9;]*m/g, "")).not.toMatch(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/);
+    const styled = render("other", { content: [{ type: "text", text: "\x1b[31mred\x1b[0m" }] }, expanded);
+    expect(styled).toBe(expanded ? " \x1b[31mred\x1b[0m" : " red");
+  });
+
+  it.each([false, true])("filters structured search result fields (expanded=%s)", expanded => {
+    const unsafe = "start\x9b2J\x9dhidden\x9cend";
+    const output = render("search", { details: [{ title: unsafe, kind: "content", source: unsafe, snippet: unsafe }] }, expanded);
+    expect(output.match(/startend/g)).toHaveLength(3);
+    expect(output).toContain("content");
+    expect(output).not.toContain("hidden");
+    expect(output).not.toMatch(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/);
+  });
+
+  it("filters a non-exec error card", () => {
+    const output = renderSpiderResult({ content: [{ type: "text", text: input }] },
+      { expanded: true }, theme, { args: { action: "search" }, isError: true }).render(200).join("\n");
+    expect(output).toContain(safe);
+    expect(output).not.toContain("example.test");
+    expect(output.replace(/\x1b\[[0-9;]*m/g, "")).not.toMatch(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/);
+  });
   it.each(["exec", "exec_file", "batch"])("filters %s output in collapsed and expanded views", action => {
     const entry = { stdout: input, stderr: input, exitCode: 0 };
     for (const expanded of [false, true]) {
@@ -51,11 +76,12 @@ describe("exec output terminal controls", () => {
     ["multiline OSC", "a\x1b]ignored\nignored\x1b\\b", "ab"],
     ["unfinished OSC", "a\x1b]ignored\nignored", "a"],
     ["unfinished CSI", "a\x1b[2", "a"],
-    ["carriage return", "a\rb\r\nc", "ab\nc"],
+    ["carriage return", "a\rb\r\nc", "b\nc"],
     ["tab and Unicode", "a\tb café", "a\tb café"],
   ])("handles %s before splitting output into rows", (_name, text, expected) => {
     const output = render("exec", { details: { stdout: "", stderr: text, exitCode: 0 } }, true);
     expect(output.replace(/\n\s*/g, "\n")).toContain(expected);
+    if (_name === "carriage return") expect(output).not.toContain("ab");
     expect(output).not.toContain("ignored");
     expect(output.replace(/\x1b\[[0-9;]*m/g, "")).not.toMatch(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/);
   });

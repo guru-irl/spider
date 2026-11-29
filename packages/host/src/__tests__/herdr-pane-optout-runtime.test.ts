@@ -20,19 +20,23 @@ const endpointBytes = Buffer.from('fake pane endpoint');
 const buildDigest = createHash('sha256').update(endpointBytes).digest('hex');
 const machineKey = 'remote.invalid';
 const cleanup: Array<() => Promise<void>> = [];
-afterEach(async () => { vi.restoreAllMocks(); for (const close of cleanup.splice(0).reverse()) await close(); });
+afterEach(async () => {
+  vi.restoreAllMocks();
+  try { for (const close of cleanup.splice(0).reverse()) await close(); }
+  finally { vi.useRealTimers(); }
+});
 
-async function fixture(paneSource: boolean) {
+async function fixture(paneSource: boolean, { localSource = true } = {}) {
   const h = await createHerdrHarness('fake');
   cleanup.push(() => h.close());
   await h.start();
   const config = parseHerdrConfig({ mode: 'full', app: { binary: h.appBinary, home: h.directories.app },
     core: { binary: h.hcBinary, config: join(h.root, 'core.toml') }, globalRoot: h.directories.global,
-    agentDirectory: h.directories.agent, shellRc: join(h.root, 'shellrc'), automaticSubagentPanes: true,
+    agentDirectory: h.directories.agent, shellRc: join(h.root, 'shellrc'), automaticSubagentPanes: true, paneSource: localSource,
     machines: [{ name: machineKey, paneSource, nodePath: process.execPath, runtime: { directory: h.directories.remote, commands: {} } }], spaces: [] });
   const configPath = join(config.globalRoot, 'herdr/config.json');
   await mkdir(join(config.globalRoot, 'herdr'), { recursive: true });
-  const setSource = (enabled: boolean, localSource = true) => writeFile(configPath, JSON.stringify({ ...config, paneSource: localSource, machines: [{ ...config.machines[0], paneSource: enabled }] }));
+  const setSource = (enabled: boolean, localEnabled = localSource) => writeFile(configPath, JSON.stringify({ ...config, paneSource: localEnabled, machines: [{ ...config.machines[0], paneSource: enabled }] }));
   await setSource(paneSource);
   const helperDir = join(h.root, 'dist', 'herdr');
   await mkdir(helperDir, { recursive: true });
@@ -68,7 +72,7 @@ async function fixture(paneSource: boolean) {
   function reply(request: RemotePaneRequest, response: RemotePaneReply): FakeStep {
     return { argvPrefix: ['exec'], argvIncludes: [encodeRemotePaneRequest(request)], reply: response };
   }
-  const listRequest = { version: 1, op: 'list', cursor: null, consoleCores: [h.localCoreId!] } as const;
+  const listRequest = { version: 1, op: 'list', cursor: null, consoleCores: localSource ? [h.localCoreId!] : [] } as const;
   const list = (name = row.name, consoles = row.consoles) => [
     reply({ version: 1, op: 'handshake', protocol: 1, buildDigest }, { version: 1, op: 'handshake', protocol: 1, buildDigest }),
     reply(listRequest, { version: 1, op: 'list', page: { version: 1, rows: [{ ...row, name, consoles }], next: null, complete: true } }),
@@ -179,7 +183,11 @@ test('opt-out releases a live display’s local owner and lease without remote c
   const now = Date.now.bind(Date);
   let advance = 0;
   vi.spyOn(Date, 'now').mockImplementation(() => now() + advance);
-  const f = await fixture(true), { service, runtime } = f.start();
+  const f = await fixture(true, { localSource: false });
+  // Drive renewal through reconcile. The only source's inventory settles
+  // before its lease tick, so no unrelated list can cross the call snapshot.
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  const { service, runtime } = f.start();
   await service.reconcile();
   const [registration] = (await runtime.store.read()).presentations;
   const ownerProxy = f.h.owner!.terminal.address;

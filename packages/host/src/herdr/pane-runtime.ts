@@ -68,6 +68,30 @@ export function createPaneRuntime(input: {
     return route => route.coreId === localCoreId ? settings.paneSource === false
       : route.coreId !== null && disabledCores.has(route.coreId) || route.alias !== null && !aliases.has(route.alias);
   };
+  const requirePaneSource = async (target: Parameters<PaneSourceExcluded>[0]): Promise<void> => {
+    const localCoreId = (local ?? await identity()).coreId;
+    if (excludedSources(await readSourceConfig(), localCoreId)(target)) throw new HerdrError('not-pane-source', 'Pane source is disabled');
+  };
+  const probePaneTarget = (target: PaneTarget, signal?: AbortSignal) => readPaneTerminal(target, {
+    binary: config.core.binary, env, signal, checkSource: () => requirePaneSource(target),
+  });
+  const requireRemotePaneSource = async (address: TerminalAddress): Promise<void> => {
+    const slash = address.indexOf('/');
+    if (slash < 0) return; // Local display operations are not execution-source activity.
+    const coreId = address.slice(0, slash);
+    if (coreId !== (local ?? await identity()).coreId) await requirePaneSource({ coreId, alias: null });
+  };
+  // Reconciliation and confirmed close can outlive their inventory snapshot.
+  const serviceHc: HcClient = { ...hc,
+    async get(address, options) {
+      await requireRemotePaneSource(address);
+      const terminal = await hc.get(address, options);
+      await requireRemotePaneSource(address);
+      return terminal;
+    },
+    async kill(address, options) { await requireRemotePaneSource(address); await hc.kill(address, options); },
+    async rm(address, options) { await requireRemotePaneSource(address); await hc.rm(address, options); },
+  };
   const sourceSelection = async (): Promise<PaneSourceSelection> => {
     const settings = await readSourceConfig(), current = await identity();
     const raw = object(await invokeCli(config.core.binary, ['machine', 'ls', '--json'], env, undefined, undefined, { timeoutMs: 5000 }));
@@ -124,17 +148,18 @@ export function createPaneRuntime(input: {
     do { const page = await inventory(machine, cursor); if (!page.complete) throw new HerdrError('pane-inventory-incomplete', 'Source inventory is incomplete'); rows.push(...page.rows); if (rows.length > 4096) throw new HerdrError('pane-inventory-limit', 'Source inventory exceeded its bound'); cursor = page.next; } while (cursor !== null);
     return rows;
   };
-  const validateTarget: PaneOpenPorts['validateTarget'] = async (target, cause) => {
+  const verifyTarget = async (target: PaneTarget, cause: Parameters<PaneOpenPorts['validateTarget']>[1]) => {
     const machine = await findMachine(target.coreId);
     if (machine.alias !== target.alias || machine.machineId !== target.machineId) throw new HerdrError('machine-changed', 'Execution source changed');
-    const facts = await readPaneTerminal(target, { binary: config.core.binary, env });
+    const facts = await probePaneTarget(target);
     if (cause === 'handoff' && facts.terminal.state === 'finished') throw new HerdrError('pane-target-finished', 'Execution target has finished');
     if (target.kind === 'session' && facts.terminal.state !== 'finished') {
       const row = (await allRows(machine)).find(row => row.sessionId === target.sessionId && row.generation === target.generation && row.target?.terminalId === target.terminalId && row.target.createdMs === target.createdMs);
       if (!row?.target || row.target.homeEpoch !== target.homeEpoch) throw new HerdrError('stale-pane-owner', 'Source session changed');
     } else if (target.kind !== 'terminal' && facts.terminal.state !== 'finished' && facts.identityLabels['spider.view-generation'] !== target.generation) throw new HerdrError('stale-pane-owner', 'Source view generation changed');
-    return { ...target, cwd: facts.currentCwd, name: target.name };
+    return { target: { ...target, cwd: facts.currentCwd }, facts };
   };
+  const validateTarget: PaneOpenPorts['validateTarget'] = async (target, cause) => (await verifyTarget(target, cause)).target;
   const terminals = async () => {
     const events = hc.events(); let done!: (rows: readonly import('../../../herdr/src/contracts.js').TerminalSummary[]) => void;
     const snapshot = new Promise<readonly import('../../../herdr/src/contracts.js').TerminalSummary[]>(resolve => { done = resolve; });
@@ -307,7 +332,7 @@ export function createPaneRuntime(input: {
     recoverWaitingPresentation: (kind, id, owner) => withWaitingClaim(kind, id, owner, (_operationId, _path, inspect) => inspect()),
     releaseWaitingPresentation: async (kind, id, owner) => { await withWaitingClaim(kind, id, owner, (_operationId, _path, inspect) => inspect()); },
     observed: async reservation => { try { const placement = await app.ownerPlacement(reservation.viewer); return placement.pane === reservation.pane; } catch (error) { return error instanceof HerdrError && error.code === 'owner-unplaced' ? false : null; } },
-    targetIsLive: async target => { try { await validateTarget(target, 'open'); return (await hc.get(target.address)).state === 'live'; } catch { return null; } },
+    targetIsLive: async target => { try { return (await verifyTarget(target, 'open')).facts.terminal.state === 'live'; } catch { return null; } },
     leaseMachine: owner => owner.terminal.coreId,
     async sourceEnabled(owner, target) {
       const excluded = excludedSources(await readSourceConfig(), (await identity()).coreId);
@@ -344,7 +369,7 @@ export function createPaneRuntime(input: {
     stop: async (key, leaseId) => { const machine = await findMachine(key); await request({ ...machine, coreId: machine.coreId! }, { version: 1, op: 'stop-viewer', leaseId }); },
   }) : null;
   let service: PaneService | null = null;
-  const createService = () => service ??= createPaneService({ root, store, hc, app, coreAvailable: () => isCoreAvailable(env), clock: Date.now, machines, sourceSelection,
+  const createService = () => service ??= createPaneService({ root, store, hc: serviceHc, app, coreAvailable: () => isCoreAvailable(env), clock: Date.now, machines, sourceSelection,
     async releaseLocalSources(excluded, retired) {
       auxiliary?.forgetSources((owner, target) => excluded({ coreId: owner.terminal.coreId, alias: null }) || !!target && excluded(target));
       for (const p of retired) if (p.role === 'console' || p.role === 'subagent') {
@@ -370,7 +395,7 @@ export function createPaneRuntime(input: {
         await Promise.all(Array.from({ length: Math.min(4, targets.length) }, async () => {
           while (index < targets.length && !budget.aborted) {
             const target = targets[index++];
-            try { facts[`${target.coreId}/${target.terminalId}`] = await readPaneTerminal(target, { binary: config.core.binary, env, signal: budget }); }
+            try { facts[`${target.coreId}/${target.terminalId}`] = await probePaneTarget(target, budget); }
             catch { /* Missing sources grant no new authority. */ }
           }
         }));
@@ -508,11 +533,7 @@ export function createPaneRuntime(input: {
       const tty = createPaneProxyTty({ env: { ...env } });
       try { return await runPaneProxy(input, { ...tty, signal: cancellation.signal, clock: Date.now,
         readBinding: async id => { let p = await readPaneBinding(root, id); while (!p && !input.waitingClaim && !cancellation.signal.aborted) { await delay(50, undefined, { signal: cancellation.signal }); p = await readPaneBinding(root, id); } return p; },
-        probe: async target => {
-          const excluded = excludedSources(await readSourceConfig(), (await identity()).coreId);
-          if (excluded(target)) throw new HerdrError('not-pane-source', 'Pane source is disabled');
-          return readPaneTerminal(target, { binary: config.core.binary, env });
-        },
+        probe: target => probePaneTarget(target),
         verifyAttachedCore: async target => { const machine = await findMachine(target.coreId); return machine.alias === target.alias && machine.machineId === target.machineId; },
         watchBinding: (id, changed) => { const watcher = watch(join(root, 'bindings'), () => { void readPaneBinding(root, id).then(p => changed(p)).catch(() => {}); }); return () => watcher.close(); },
         delay: async (ms, signal) => { await delay(ms, undefined, { signal }); }, status: async text => { process.stdout.write(text + '\r\n'); },

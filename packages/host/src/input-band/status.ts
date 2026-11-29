@@ -15,6 +15,54 @@ type Indicator = {
 };
 type Mode = { showStatusIndicator: (indicator: Indicator) => void; statusContainer?: { children?: unknown[] }; [PATCH]?: Slot };
 
+const QUEUE_PATCH = Symbol.for("spider.status.quiet-compaction-queue");
+const QUEUED_STATUS = "Queued message for after compaction";
+type QueueMode = {
+  queueCompactionMessage: (text: string, mode: string) => void;
+  showStatus: (message: string) => void;
+  [QUEUE_PATCH]?: QueueSlot;
+};
+type QueueSlot = { queue: QueueMode["queueCompactionMessage"]; original: QueueMode["showStatus"]; wrapped: QueueMode["showStatus"]; active?: object };
+
+// Pi has no hook for this transcript line. Filter it only for the known
+// queue method shape, leaving all other status messages to Pi.
+export function installQuietCompactionQueue(host: InputBandHost): () => void {
+  const prototype = host.InteractiveMode?.prototype as unknown as QueueMode | undefined;
+  if (!prototype || typeof prototype.queueCompactionMessage !== "function" || typeof prototype.showStatus !== "function") return () => {};
+  const queue = prototype.queueCompactionMessage;
+  const shape = Function.prototype.toString.call(queue).replace(/\s+/gu, " ").trim();
+  const knownShape = [
+    "queueCompactionMessage(text, mode) {",
+    "this.compactionQueuedMessages.push({ text, mode });",
+    "this.editor.addToHistory?.(text);",
+    'this.editor.setText("");',
+    "this.updatePendingMessagesDisplay();",
+    `this.showStatus("${QUEUED_STATUS}");`,
+    "}",
+  ].join(" ");
+  if (shape !== knownShape) return () => {};
+  if (!Object.hasOwn(prototype, QUEUE_PATCH)) {
+    const original = prototype.showStatus;
+    const slot: QueueSlot = { queue, original, wrapped: function (this: QueueMode, message: string) {
+      if (slot.active && this.queueCompactionMessage === slot.queue && message === QUEUED_STATUS) return;
+      return original.call(this, message);
+    } };
+    Object.defineProperty(prototype, QUEUE_PATCH, { value: slot, configurable: true });
+    prototype.showStatus = slot.wrapped;
+  }
+  const slot = prototype[QUEUE_PATCH]!;
+  const active = {};
+  slot.active = active;
+  return () => {
+    if (slot.active !== active) return;
+    slot.active = undefined;
+    if (prototype.showStatus === slot.wrapped) {
+      prototype.showStatus = slot.original;
+      delete prototype[QUEUE_PATCH];
+    }
+  };
+}
+
 // Pi owns the indicator, its animation and Escape handler. Only replace its
 // render while the known standalone indicator is present in the status container.
 function decorateCompaction(indicator: Indicator, options: Options, slot: Slot): void {

@@ -9,6 +9,7 @@ const theme = new Theme(colors as ConstructorParameters<typeof Theme>[0], colors
 const plain = (rows: string[]) => rows.map(row => stripTerminalSequences(row).trimEnd());
 const dim = "\x1b[38;2;155;155;156m";
 const strip = "\x1b[48;2;16;16;18m";
+const piShowStatus = (InteractiveMode.prototype as any).showStatus;
 let stop: (() => void) | undefined;
 beforeEach(() => { vi.stubEnv("COLORTERM", "truecolor"); initTheme("dark"); });
 afterEach(() => { stop?.(); stop = undefined; vi.unstubAllEnvs(); });
@@ -260,7 +261,9 @@ it("continues to show other status messages", () => {
   const chat = new Container();
   Object.assign(instance, { chatContainer: chat, ui: { requestRender() {} } });
   instance.showStatus("Queued message for another reason");
+  instance.queueCompactionMessage("Queued while busy", "followUp");
   expect(plain(chat.render(60)).join("\n")).toContain("Queued message for another reason");
+  expect(plain(instance.pendingMessagesContainer.render(60)).join("\n")).toContain("Queued while busy");
 });
 
 it("leaves an unknown Pi compaction queue method untouched", () => {
@@ -271,16 +274,23 @@ it("leaves an unknown Pi compaction queue method untouched", () => {
     this.updatePendingMessagesDisplay();
     this.showStatus("Queued message for after compaction");
   };
-  stop = activate({}, UnknownMode);
-  const { instance } = mode([], [], UnknownMode);
-  const chat = new Container();
-  Object.assign(instance, { chatContainer: chat, ui: { requestRender() {} } });
-  instance.queueCompactionMessage("Unknown host", "steer");
-  expect(plain(instance.pendingMessagesContainer.render(60)).join("\n")).toContain("Unknown host");
-  expect(plain(chat.render(60)).join("\n")).toContain("Queued message for after compaction");
+  const recognized = activate();
+  try {
+    stop = activate({}, UnknownMode);
+    const { instance } = mode([], [], UnknownMode);
+    const chat = new Container();
+    Object.assign(instance, { chatContainer: chat, ui: { requestRender() {} } });
+    instance.queueCompactionMessage("Unknown host", "steer");
+    expect(plain(instance.pendingMessagesContainer.render(60)).join("\n")).toContain("Unknown host");
+    expect(plain(chat.render(60)).join("\n")).toContain("Queued message for after compaction");
+  } finally {
+    recognized();
+  }
 });
 
 it("restores Pi's compaction status on shutdown without disabling a newer session", () => {
+  const prototype = InteractiveMode.prototype as any;
+  expect(prototype.showStatus).toBe(piShowStatus);
   const first = activate();
   stop = activate();
   first();
@@ -290,6 +300,7 @@ it("restores Pi's compaction status on shutdown without disabling a newer sessio
   instance.queueCompactionMessage("First", "steer");
   expect(plain(chat.render(60)).join("\n")).not.toContain("Queued message for after compaction");
   stop(); stop = undefined;
+  expect(prototype.showStatus).toBe(piShowStatus);
   instance.queueCompactionMessage("Second", "followUp");
   expect(plain(chat.render(60)).join("\n")).toContain("Queued message for after compaction");
   expect(instance.getAllQueuedMessages()).toEqual({ steering: ["First"], followUp: ["Second"] });

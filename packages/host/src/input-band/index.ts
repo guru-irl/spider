@@ -6,7 +6,7 @@ import { installTranscriptBands } from "./transcript.js";
 import { installPendingBands } from "./pending.js";
 import { installCompactionCard } from "./compaction-card.js";
 import { compactionBill, compactionModel, openCompactionReader } from "./compaction-reader.js";
-import { installMoonStatus } from "./status.js";
+import { installMoonStatus, installQuietCompactionQueue } from "./status.js";
 import { installReloadBand } from "./reload.js";
 import type { CompactionStatusState } from "../compaction/index.js";
 import { modelName } from "../model-name.js";
@@ -26,6 +26,7 @@ export function registerInputBand(pi: Pick<ExtensionAPI, "on">, host: InputBandH
   let releasePending: (() => void) | undefined;
   let releaseCompaction: (() => void) | undefined;
   let releaseStatus: (() => void) | undefined;
+  let releaseQueueStatus: (() => void) | undefined;
   let releaseReload: (() => void) | undefined;
   let releaseSelection: (() => void) | undefined;
   pi.on("session_start", (event, ctx) => {
@@ -41,6 +42,8 @@ export function registerInputBand(pi: Pick<ExtensionAPI, "on">, host: InputBandH
     releaseCompaction = undefined;
     releaseStatus?.();
     releaseStatus = undefined;
+    releaseQueueStatus?.();
+    releaseQueueStatus = undefined;
     releaseReload?.();
     releaseReload = undefined;
     if (ctx.mode !== "tui" || !ctx.hasUI) return;
@@ -87,6 +90,7 @@ export function registerInputBand(pi: Pick<ExtensionAPI, "on">, host: InputBandH
       return { label: model ? modelName(ctx.modelRegistry, `${model.provider}/${model.id}`) ?? model.id : undefined,
         percent: usage?.percent ?? undefined, trigger: compactionStatus?.current };
     });
+    releaseQueueStatus = installQuietCompactionQueue(host);
     releaseTranscript = installTranscriptBands(host, { inputBand, theme, iconStyle });
     if (inputBand) {
       releasePending = installPendingBands(host, theme, iconStyle);
@@ -120,6 +124,7 @@ export function registerInputBand(pi: Pick<ExtensionAPI, "on">, host: InputBandH
     releasePending?.(); releasePending = undefined;
     releaseCompaction?.(); releaseCompaction = undefined;
     releaseStatus?.(); releaseStatus = undefined;
+    releaseQueueStatus?.(); releaseQueueStatus = undefined;
     releaseReload?.(); releaseReload = undefined;
   });
 }

@@ -215,6 +215,48 @@ test('compact notes remain well below the default release body limit', async () 
   assert.match(body, /More highlights.*full release notes/i);
 });
 
+test('withheld subjects are counted per section without exposing their subjects or trailers', async () => {
+  const { buildReleaseNotes } = await notes();
+  const commits = [
+    commit('fix(roam): Sync soak receipts', ['Soak receipt details.']),
+    commit('feat(roam): Provision boxes', [], second),
+    commit(`fix(roam): Restore a session ${'x'.repeat(2500)}`, [], third),
+  ];
+  const { full, body } = buildReleaseNotes({ tag: 'v0.10.0', repo, commits }, 2000);
+  assert.match(full, /## Roaming \(preview\)[\s\S]*Restore a session[\s\S]*and 2 internal roaming changes\./);
+  assert.doesNotMatch(full, /soak|provision/i);
+  assert.doesNotMatch(body, /soak|provision/i);
+  assert.match(body, /Roaming \(preview\): 3 changes/);
+});
+
+test('curated text rejects withheld topics, local paths and local hostnames with the offending line', async () => {
+  const { renderNotes } = await notes();
+  for (const bad of ['SOAK kit', 'provisioning', 'hub', 'mirror', 'sync proof', 'pairing', 'remote subagents',
+    'devtunnel', 'codespaces', 'dev boxes', '/Users/example/file', 'host.local']) {
+    for (const curated of [
+      { opening: `Unsafe ${bad}.`, highlights: ['Safe highlight.'] },
+      { opening: 'Safe opening.', highlights: [`Unsafe ${bad}.`] },
+    ]) {
+      assert.throws(() => renderNotes({ tag: 'v0.10.0', repo, commits: [], curated }), error =>
+        error.message.includes(`Unsafe ${bad}.`), bad);
+    }
+  }
+  assert.doesNotThrow(() => renderNotes({ tag: 'v0.10.0', repo, commits: [], curated: {
+    opening: 'A soaked dish and a mirrored display.', highlights: ['A hubcap.'],
+  } }));
+});
+
+test('the final notes reject unshipped model IDs but accept exact shipped defaults', async () => {
+  const { renderNotes } = await notes();
+  for (const model of ['gpt-6.2-sol', 'claude-unknown', 'gpt-6-terra', 'gpt-6.1-sol-preview', 'private-luna']) {
+    assert.throws(() => renderNotes({ tag: 'v0.10.0', repo, commits: [commit(`fix: Use ${model}`)] }),
+      error => error.message.includes(model), model);
+  }
+  for (const model of ['gpt-6-luna', 'gpt-6.1-sol', 'gpt-6-sol', 'claude-opus-5.5']) {
+    assert.match(renderNotes({ tag: 'v0.10.0', repo, commits: [commit(`fix: Use ${model}`)] }), new RegExp(model.replaceAll('.', '\\.')));
+  }
+});
+
 test('stamp changes the root package and lock identity without altering dependency versions', async (t) => {
   const { cwd } = fixture(t);
   const { stampPackage } = await stamp();

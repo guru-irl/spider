@@ -29,6 +29,14 @@ describe('package installation contract', () => {
 });
 
 describe('release installation contract', () => {
+  it('uses literal names for jobs that a release dry run can skip', () => {
+    for (const name of ['release-cadence', 'release', 'ci', 'herdr-stories']) {
+      for (const [id, job] of Object.entries(workflow(name).jobs)) {
+        if (job.if) expect(job.name ?? id, `${name}/${id}`).not.toContain('${{');
+      }
+    }
+  });
+
   it('keeps tag pushes and cadence on the same release path, but never writes in a dry run', () => {
     const ci = workflow('ci');
     const release = workflow('release');

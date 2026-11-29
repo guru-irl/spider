@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+import { writeSync } from 'node:fs';
 import { delimiter, resolve } from 'node:path';
 import { rootTest, safePath } from './manifest.mjs';
 import { assertExactFiles, reportedTestFailure } from './run-phases.mjs';
@@ -29,6 +30,12 @@ try {
   const logError = ctx.logger.error.bind(ctx.logger);
   ctx.logger.error = (...args) => { closeFailed = true; logError(...args); };
   await ctx.close();
+  // Use the CLI's exit timeout, but treat a leaked handle as a failed phase.
+  const { teardownTimeout } = ctx.config;
+  setTimeout(() => {
+    writeSync(process.stderr.fd, `Vitest did not exit within its teardown timeout (${teardownTimeout} ms)\n`);
+    process.exit(1);
+  }, teardownTimeout).unref();
 }
 if (closeFailed || (process.exitCode && !failed)) throw new Error('Vitest did not finish the phase cleanly');
 if (failed) process.exitCode = reportedTestFailure;

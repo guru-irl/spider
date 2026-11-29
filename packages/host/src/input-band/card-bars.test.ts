@@ -1,0 +1,212 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { BranchSummaryMessageComponent, CompactionSummaryMessageComponent, CustomEditor, CustomMessageComponent, SkillInvocationMessageComponent, ToolExecutionComponent, UserMessageComponent, Theme, initTheme } from "@earendil-works/pi-coding-agent";
+import { Box, Container, Markdown, Spacer, Text, stripTerminalSequences, visibleWidth, type TUI } from "@earendil-works/pi-tui";
+import { installTranscriptBands } from "./transcript.js";
+import { createHalfBox } from "./box.js";
+import { withClickExpansion } from "../message-click-expansion.js";
+import { renderCommandOutput, renderEscalationMessage, renderOrganismEntry, renderSubagentDone } from "../render-result.js";
+import glass from "../../../herdr/assets/themes/dracula-plus-glass.json" with { type: "json" };
+
+const colors = Object.fromEntries(Object.entries(glass.colors).map(([role, value]) => [role, glass.vars[value as keyof typeof glass.vars] ?? value]));
+const theme = new Theme(colors as ConstructorParameters<typeof Theme>[0], colors as ConstructorParameters<typeof Theme>[1], "truecolor");
+const host = { BranchSummaryMessageComponent, CompactionSummaryMessageComponent, CustomEditor, CustomMessageComponent, SkillInvocationMessageComponent, ToolExecutionComponent, UserMessageComponent, Box, Markdown, Spacer, Text };
+const tui = { requestRender() {} } as unknown as TUI;
+let stop: () => void;
+beforeEach(() => { vi.stubEnv("COLORTERM", "truecolor"); initTheme("dark", false); stop = installTranscriptBands(host, { inputBand: true, theme: () => theme, iconStyle: () => "text" }); });
+afterEach(() => { stop(); vi.unstubAllEnvs(); });
+
+function check(rows: string[], color: "dim" | "success" | "error" | "warning" | "accent", width = 64) {
+  const start = rows.findIndex(row => stripTerminalSequences(row).startsWith("▗"));
+  expect(start).toBeGreaterThanOrEqual(0);
+  const end = rows.findIndex((row, i) => i > start && stripTerminalSequences(row).startsWith("▝"));
+  expect(end).toBeGreaterThan(start);
+  expect(rows[start]).toContain(theme.fg(color, "▗"));
+  expect(stripTerminalSequences(rows[start + 1])).toMatch(/^▐ /u);
+  for (const row of rows.slice(start + 1, end)) expect(row).toContain(theme.fg(color, "▐"));
+  expect(rows[end]).toContain(theme.fg(color, "▝"));
+  expect(rows.slice(start, end + 1).every(row => visibleWidth(row) === width)).toBe(true);
+}
+function tool(name: string, args: object) {
+  return new ToolExecutionComponent(name, "id", args, {}, {
+    renderCall: () => new Text(name, 0, 0),
+    renderResult: (_result, { expanded }) => new Text(expanded ? "expanded" : "collapsed", 0, 0),
+  }, tui, "/project");
+}
+function update(component: ToolExecutionComponent, details: unknown, isError = false, partial = false) {
+  component.updateResult({ content: [], details, isError }, partial);
+}
+
+describe("transcript card bars", () => {
+  it("aligns the sent-message bar and caret with card content", () => {
+    const rows = new UserMessageComponent("Hello").render(64);
+    expect(rows[0]).toContain(theme.fg("accent", "▗"));
+    expect(stripTerminalSequences(rows[1]).trimEnd()).toBe("▐ ❯ Hello");
+    expect(rows[2]).toContain(theme.fg("accent", "▝"));
+    expect(rows.every(row => visibleWidth(row) === 64)).toBe(true);
+  });
+  it("translates sent-message clicks to the rendered Markdown and leaves other clicks unhandled", () => {
+    const message = new UserMessageComponent("Hello");
+    const markdown = message.children[0];
+    let targetClicks = 0;
+    markdown.handleMouse = event => {
+      if (event.type !== "click" || event.x !== 1 || event.y !== 1 || event.width !== 61) return undefined;
+      targetClicks++;
+      return { handled: true };
+    };
+    const rows = message.render(64);
+    const click = (x: number) => message.handleMouse({ type: "click", button: "left", x, y: 1, width: 64, height: rows.length, screenX: x, screenY: 1, shift: false, alt: false, ctrl: false });
+    expect(click(3)).toBeUndefined();
+    expect(click(4)).toMatchObject({ handled: true });
+    expect(targetClicks).toBe(1);
+  });
+  it("repaints the same run card from running to success to failure", () => {
+    const run = tool("spider", { action: "run", agent: "worker" });
+    check(run.render(64), "dim");
+    update(run, { run: { status: "done" } }); check(run.render(64), "success");
+    update(run, { run: { status: "failed" } }); check(run.render(64), "error");
+  });
+  it("repaints the same exec card from running to success to failure", () => {
+    const exec = tool("spider", { action: "exec", code: "true" });
+    check(exec.render(64), "dim");
+    update(exec, { exitCode: 0 }); check(exec.render(64), "success");
+    update(exec, { exitCode: 1 }, true); check(exec.render(64), "error");
+  });
+  it.each([
+    ["exec_file", { exitCode: 0 }, false, "success"],
+    ["exec", { exitCode: null, backgrounded: true, outcome: "timeout", timedOut: true }, false, "dim"],
+    ["exec", { exitCode: null, outcome: "signal" }, false, "error"],
+    ["exec", { exitCode: 0, timedOut: true }, false, "error"],
+    ["exec", {}, true, "error"],
+    ["batch", [{ exitCode: 0 }, { exitCode: 0 }], false, "success"],
+    ["batch", [{ exitCode: 0 }, { exitCode: 1 }], false, "error"],
+    ["batch", [{ exitCode: 0 }, { exitCode: null }], false, "dim"],
+  ] as const)("uses structured %s outcome for its bar", (action, details, isError, color) => {
+    const card = tool("spider", { action, on: "remote.invalid" }); update(card, details, isError); check(card.render(64), color);
+  });
+  it("keeps a partial batch neutral until every command has a result", () => {
+    const card = tool("spider", { action: "batch", commands: [{ code: "first" }, { code: "second" }] });
+    update(card, [{ exitCode: 0 }]);
+    check(card.render(64), "dim");
+    update(card, [{ exitCode: 0 }, { exitCode: 0 }]);
+    check(card.render(64), "success");
+  });
+  it("keeps a partial run update neutral until Pi marks it complete", () => {
+    const card = tool("spider", { action: "run", agent: "worker" });
+    update(card, { run: { status: "done" } }, false, true);
+    check(card.render(64), "dim");
+    update(card, { run: { status: "done" } });
+    check(card.render(64), "success");
+  });
+  it.each([[false, "success"], [true, "error"]] as const)("colours bash's completed result", (isError, color) => {
+    const card = tool("bash", { command: "true" }); check(card.render(64), "dim"); update(card, {}, isError); check(card.render(64), color);
+  });
+  it.each(["read", "write", "edit", "other"])('keeps %s neutral even on failure', name => {
+    const card = tool(name, {}); update(card, {}, true); check(card.render(64), "dim");
+  });
+  it("keeps search neutral even on failure", () => { const card = tool("spider", { action: "search" }); update(card, {}, true); check(card.render(64), "dim"); });
+  it("paints the fallback compaction card in the session accent", () => {
+    const card = new CompactionSummaryMessageComponent({ role: "compactionSummary", summary: "Summary", tokensBefore: 100, timestamp: 0 });
+    check(card.render(64), "accent");
+  });
+  it("paints the same neutral bar on built-in summary and custom cards", () => {
+    const notice = new CustomMessageComponent({ role: "custom", customType: "notice", content: "Check", display: true, timestamp: 0 }, undefined);
+    const branch = new BranchSummaryMessageComponent({ role: "branchSummary", fromId: "old", summary: "Summary", timestamp: 0 });
+    const skill = new SkillInvocationMessageComponent({ name: "review", location: "/project", content: "Review", userMessage: undefined });
+    for (const card of [notice, branch, skill, renderCommandOutput({ content: "Output" }, {}, theme, "text"),
+      renderOrganismEntry({ data: { status: "failed", memoryStaged: 0, skillsStaged: 0, todosAdded: 0, errors: [], modelCalls: 0, startedAt: 0, finishedAt: 0 } }, {}, theme, "text")]) {
+      check(card.render(64), "dim");
+    }
+  });
+  it.each(["text", "nerd"] as const)("keeps %s icon cards within narrow widths", style => {
+    stop(); stop = installTranscriptBands(host, { inputBand: true, theme: () => theme, iconStyle: () => style });
+    const card = tool("spider", { action: "exec" }); update(card, { exitCode: 0 });
+    check(card.render(64), "success");
+    for (let width = 1; width <= 20; width++) expect(card.render(width).every(row => visibleWidth(row) <= width), `${width} columns`).toBe(true);
+    check(renderSubagentDone({ details: { status: "done", agent: "worker" } }, {}, theme, style).render(64), "success");
+  });
+  it("keeps a bar and a full gap when Pi requests zero tool padding", () => {
+    const card = new ToolExecutionComponent("read", "id", {}, { outputPad: 0 }, {
+      renderCall: () => new Text("read", 0, 0),
+    }, tui, "/project");
+    check(card.render(64), "dim");
+  });
+  it("keeps a bar and a full gap when Pi requests zero notification padding", () => {
+    const card = renderEscalationMessage({ details: { severity: "question", summary: "Check" } }, { outputPad: 0 }, theme, "text");
+    check(card.render(64), "warning");
+  });
+  it.each([["warning", "warning"], ["question", "warning"], ["blocked", "error"]] as const)("paints %s escalation", (severity, color) => {
+    check(renderEscalationMessage({ details: { severity, summary: "Check" } }, {}, theme, "text").render(64), color);
+  });
+  it.each([["running", "dim"], ["done", "success"], ["failed", "error"], ["cancelled", "dim"], ["killed", "dim"]] as const)("paints %s completion", (status, color) => {
+    check(renderSubagentDone({ details: { status, agent: "worker" } }, {}, theme, "text").render(64), color);
+  });
+  it.each([
+    ["done", "running", "dim"], ["done", "complete", "success"],
+    ["done", "stopped", "error"], ["failed", "stopped", "error"], ["cancelled", "stopped", "dim"],
+  ] as const)("paints chain step %s with chain %s", (status, outcome, color) => {
+    const details = { status, agent: "worker", chain: { outcome, step: 1, total: 2, notStarted: ["next"] } };
+    check(renderSubagentDone({ details }, {}, theme, "text").render(64), color);
+  });
+  it.each([
+    [["running"], "dim"], [["done"], "success"], [["failed"], "error"],
+    [["done", "done"], "success"], [["done", "failed"], "error"],
+    [["done", "running"], "dim"], [["done", "cancelled"], "dim"],
+  ] as const)("colours run cards by every child status", (statuses, color) => {
+    const card = tool("spider", { action: "run", tasks: statuses.map(() => ({ agent: "worker" })) });
+    update(card, { runs: statuses.map(status => ({ status })) }); check(card.render(64), color);
+  });
+  it("reports a run tool error even when it carries a successful child", () => {
+    const card = tool("spider", { action: "run", agent: "worker" });
+    update(card, { run: { status: "done" } }, true);
+    check(card.render(64), "error");
+  });
+  it("keeps a cancelled run neutral even when Pi marks the result as an error", () => {
+    const card = tool("spider", { action: "run", agent: "worker" });
+    update(card, { run: { status: "cancelled" } }, true);
+    check(card.render(64), "dim");
+  });
+  it("keeps incomplete chain and expanded parallel results neutral", () => {
+    for (const args of [{ action: "run", chain: [{}, {}] }, { action: "run", tasks: [{ agent: "worker", count: 2 }] }]) {
+      const card = tool("spider", args); update(card, { runs: [{ status: "done" }] }); check(card.render(64), "dim");
+    }
+  });
+  it("routes a custom card's shifted target before Pi's expansion click", () => {
+    let actions = 0;
+    const render = withClickExpansion((_message, { expanded }) => {
+      const box = createHalfBox(1, text => theme.bg("customMessageBg", text), glyph => theme.fg("dim", glyph));
+      const target: import("@earendil-works/pi-tui").Component = Object.assign(new Text(expanded ? "Expanded" : "Action", 0, 0), {
+        handleMouse(event: import("@earendil-works/pi-tui").TuiMouseEvent) {
+          if (event.type !== "click" || event.x !== 0 || event.y !== 0) return undefined;
+          actions++;
+          return { handled: true };
+        },
+      });
+      box.addChild(target);
+      return box;
+    });
+    const card = new CustomMessageComponent({ role: "custom", customType: "test", content: "", display: true, timestamp: 0 }, render);
+    const rows = card.render(64);
+    expect(stripTerminalSequences(rows[2])).toMatch(/^▐ Action/u);
+    const click = (x: number) => card.handleMouse({ type: "click", button: "left", x, y: 2, width: 64, height: rows.length, screenX: x, screenY: 2, shift: false, alt: false, ctrl: false });
+    expect(click(2)).toMatchObject({ handled: true });
+    expect(actions).toBe(1);
+    expect(stripTerminalSequences(card.render(64).join("\n"))).not.toContain("Expanded");
+    expect(click(3)).toMatchObject({ handled: true });
+    expect(stripTerminalSequences(card.render(64).join("\n"))).toContain("Expanded");
+    expect(actions).toBe(1);
+  });
+  it("keeps distinct bar segments on joined cards and sends off-target clicks to Pi", () => {
+    const first = tool("spider", { action: "exec" }), second = tool("spider", { action: "exec" });
+    update(first, { exitCode: 0 }); update(second, { exitCode: 1 }, true);
+    const root = new Container(); root.addChild(first); root.addChild(second);
+    const rows = root.render(64); const plain = rows.map(stripTerminalSequences);
+    const end = plain.findIndex(row => row.startsWith("▝"));
+    expect(end).toBeGreaterThan(0);
+    expect(rows[end]).toContain(theme.fg("success", "▝"));
+    expect(rows[end + 1]).toContain(theme.fg("error", "▐"));
+    const y = plain.findIndex((row, i) => row.includes("collapsed") && i > end);
+    expect(y).toBeGreaterThan(end);
+    expect(root.handleMouse({ type: "click", button: "left", x: 10, y, width: 64, height: rows.length, screenX: 10, screenY: y, shift: false, alt: false, ctrl: false })).toMatchObject({ handled: true });
+    expect(root.render(64).map(stripTerminalSequences).join("\n")).toContain("expanded");
+  });
+});

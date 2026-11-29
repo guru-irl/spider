@@ -73,7 +73,7 @@ it("wakes the parent after each successful step while the next step is still run
   await vi.waitFor(() => expect(done(f.firstParent)).toHaveLength(1));
   await vi.waitFor(() => expect(f.children).toHaveLength(2));
   expect(done(f.firstParent)[0]).toMatchObject({
-    message: { details: { runId: f.children[0].runId, name: "one", status: "done", output: "first result" } },
+    message: { details: { runId: f.children[0].runId, name: "one", status: "done", output: "first result", chain: { outcome: "running", step: 1, total: 3, notStarted: ["two", "three"] } } },
     options: { triggerTurn: true },
   });
   expect(f.store.get(f.children[1].runId)?.task).toBe("second: first result");
@@ -81,7 +81,7 @@ it("wakes the parent after each successful step while the next step is still run
   await vi.waitFor(() => expect(done(f.firstParent)).toHaveLength(2));
   await vi.waitFor(() => expect(f.children).toHaveLength(3));
   expect(done(f.firstParent)[1]).toMatchObject({
-    message: { details: { runId: f.children[1].runId, name: "two", status: "done", output: "second result" } },
+    message: { details: { runId: f.children[1].runId, name: "two", status: "done", output: "second result", chain: { outcome: "running", step: 2, total: 3, notStarted: ["three"] } } },
     options: { triggerTurn: true },
   });
   expect(chainDone(f.firstParent)).toHaveLength(0);
@@ -295,7 +295,7 @@ it("reports a complete chain on the last step notice without duplicating output 
   await vi.waitFor(() => expect(done(f.firstParent)).toHaveLength(2));
   await new Promise<void>(resolve => setImmediate(resolve));
   expect(f.firstParent.notices.map(n => n.message.customType)).toEqual(["spider.subagent_done", "spider.subagent_done"]);
-  expect(done(f.firstParent)[0].message.details.chain).toBeUndefined();
+  expect(done(f.firstParent)[0].message.details.chain).toMatchObject({ outcome: "running", step: 1, total: 2, notStarted: ["two"] });
   expect(done(f.firstParent)[1]).toMatchObject({
     message: { details: { runId: f.children[1].runId, output: "unique final output",
       chain: { outcome: "complete", step: 2, total: 2, notStarted: [] } } },

@@ -67,7 +67,7 @@ export function makeAsyncNotifier(ctx: { formatRunCost?: (costs: readonly { prov
       }
       const name = run?.name ?? run?.agent ?? "subagent";
       const agent = run?.agent ?? "worker";
-      let chain: { outcome: "complete" | "stopped"; step: number; total: number; notStarted: string[]; cause?: string } | undefined;
+      let chain: { outcome: "running" | "complete" | "stopped"; step: number; total: number; notStarted: string[]; cause?: string } | undefined;
       try {
         const event = ctx.db.prepare(CHAIN_STEPS_QUERY).get(run.id) as { payload: string } | undefined;
         const phase = /^step-(\d+)$/.exec(run.phase ?? "");
@@ -77,7 +77,7 @@ export function makeAsyncNotifier(ctx: { formatRunCost?: (costs: readonly { prov
           && metadata.remainingNames.every((name: unknown) => typeof name === "string")) {
           const step = Number(phase[1]);
           const notStarted: string[] = metadata.remainingNames;
-          const outcome = status === "done" ? (notStarted.length ? (interruption ? "stopped" : undefined) : "complete")
+          const outcome = status === "done" ? (notStarted.length ? (interruption ? "stopped" : "running") : "complete")
             : status === "failed" || status === "cancelled" ? "stopped" : undefined;
           if (outcome) {
             const firstLine = ((status === "done" ? interruption : output) || status).split(/\r?\n/, 1)[0].trim() || status;

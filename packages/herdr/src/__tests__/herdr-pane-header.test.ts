@@ -67,7 +67,7 @@ test('pi sessions use the spider mark while other programs retain their icons', 
 test('a pi title renders the program logo, session pill and path in order', () => {
   const tree = render({ title: 'π - Planner - project', program: { name: 'pi', key: 'pi', icon: 'program-pi.svg', agent: true } });
   expect(tree.items[0]).toMatchObject({ asset: 'mods/spider-tabs/spider.svg' });
-  expect(tree.items[1]).toMatchObject({ items: ['Planner'], styles: { px: [8], h: [18], rounded: [999], bg: ['#ffffff14'], font_family: ['JetBrains Mono'], text_size: [11], tooltip: ['Planner'] } });
+  expect(tree.items[1]).toMatchObject({ items: ['Planner'], styles: { px: [8], h: [18], rounded: [999], bg: ['#82aaff33'], font_family: ['JetBrains Mono'], text_size: [11], tooltip: ['Planner'] } });
   expect(texts(tree.items[2])).toEqual(['/fixture/project']);
 });
 
@@ -98,7 +98,7 @@ test('a subagent header is bot, run pill, parent pill and a spacer before status
   const tree = render({ status: 'working', cwd: '/fixture/hidden-path' }, 'subagent-viewer');
   expect(tree.items[0]).toMatchObject({ asset: 'mods/spider-agents/bot.svg' });
   expect(tree.items[1]).toMatchObject({ items: ['Reviewer'], styles: { px: [8], h: [18], rounded: [999], bg: ['#ffffff14'], font_family: ['JetBrains Mono'], text_size: [11], tooltip: ['Reviewer'] } });
-  expect(tree.items[2]).toMatchObject({ items: [expect.objectContaining({ asset: 'mods/spider-agents/corner-up-left.svg' }), 'Planner'], styles: { px: [8], h: [18], rounded: [999], bg: ['#ffffff14'] } });
+  expect(tree.items[2]).toMatchObject({ items: [expect.objectContaining({ asset: 'mods/spider-agents/corner-up-left.svg' }), 'Planner'], styles: { px: [8], h: [18], rounded: [999], bg: ['#82aaff33'] } });
   expect(tree.items[3]).toMatchObject({ items: [], styles: { flex_1: [] } });
   expect(tree.items[4]).toMatchObject({ styles: { frames: [expect.any(Array), 1000 / 14] } });
   expect(all(tree).some(el => el.styles.id?.[0] === 'spider-path')).toBe(false);
@@ -113,9 +113,8 @@ test.each([
   ['india', '#50fa7b33'], ['charlie', '#82aaff33'], ['echo', '#c792ea33'],
   ['bravo', '#8be9fd33'], ['juliet', '#d6acff33'], ['alpha', '#ff92df33'],
 ])('the name %s has a stable non-status background', (name, background) => {
-  expect(mainPill(name).styles.bg).toEqual([background]);
-  expect(mainPill(name).styles.bg).toEqual(mainPill(name).styles.bg);
   expect((childHeader(name, 'Parent').items[1] as Element).styles.bg).toEqual([background]);
+  expect(mainPill(name).styles.bg).toEqual(['#82aaff33']);
 });
 
 test('a parent uses the same colour as its main session', () => {
@@ -127,12 +126,11 @@ test('a parent uses the same colour as its main session', () => {
 
 test('a missing selected theme colour keeps the neutral background', () => {
   const theme = { ...identityTheme }; delete (theme as Partial<typeof theme>).ansi4;
-  expect(mainPill('charlie', theme).styles.bg).toEqual(['#ffffff14']);
-  expect((childHeader('Child', 'charlie', theme).items[2] as Element).styles.bg).toEqual(['#ffffff14']);
+  expect((childHeader('charlie', 'Parent', theme).items[1] as Element).styles.bg).toEqual(['#ffffff14']);
 });
 
 test('a low contrast hue uses the theme foreground while retaining its tint', () => {
-  const pill = mainPill('india', { ...identityTheme, ansi2: '#242426' });
+  const pill = childHeader('india', 'Parent', { ...identityTheme, ansi2: '#242426' }).items[1] as Element;
   expect(pill.styles.bg).toEqual(['#24242633']);
   expect(pill.styles.text_color).toEqual(['#eeeef0']);
 });

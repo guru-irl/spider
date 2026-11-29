@@ -787,7 +787,7 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     expect(call(row, 'accessibility_label')).toEqual(['Console on box-4.invalid']);
   });
 
-  it(`${version}: labels a console with no machine as This computer`, async () => {
+  it(`${version}: labels a local console with the hostname`, async () => {
     const test = fixture(version);
     test.nativeTerminals.push({ ...terminal('local-console', { 'spider.kind': 'remote-console' }), parent: 'local' });
     await test.ready();
@@ -798,10 +798,10 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     root = test.view.render(test.cx);
     const row = byId(root, 'sub-console:local-console')!;
     const pill = byId(root, 'child-machine:console:local-console')!;
-    expect(pill.children).toContain('This computer');
+    expect(pill.children).toContain('desk-fixture');
     expect(call(pill, 'bg')).toEqual([palette.hover]);
-    expect(call(row, 'tooltip')).toEqual(['Console on This computer']);
-    expect(call(row, 'accessibility_label')).toEqual(['Console on This computer']);
+    expect(call(row, 'tooltip')).toEqual(['Console on desk-fixture']);
+    expect(call(row, 'accessibility_label')).toEqual(['Console on desk-fixture']);
   });
 
   it(`${version}: keeps remote focus available when the first machine observation fails`, async () => {
@@ -985,7 +985,7 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     }
   });
 
-  it(`${version}: a machine named local does not collide with This computer element ids`, async () => {
+  it(`${version}: a machine named local does not collide with local machine element ids`, async () => {
     const test = fixture(version);
     test.inventory.push({ name: 'local', id: 'remote-local', state: 'connected', target: 'ssh-local.invalid' });
     test.layouts.push({ name: 'local', layout: 'ready' });
@@ -1173,7 +1173,7 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     expect(ids.indexOf('ag-box-1.invalid/pinned')).toBeLessThan(ids.indexOf('ag-box-1.invalid/unpinned'));
     expect(ids.indexOf('ag-proxy')).toBeGreaterThan(ids.indexOf('machine:box-2.invalid'));
     expect(ids.indexOf('ag-proxy')).toBeLessThan(ids.indexOf('machine:box-3.invalid'));
-    expect(texts(root)).toContain('This computer');
+    expect(texts(root)).toContain('desk-fixture');
     expect(test.hcCalls.filter(args => args[1] === 'rm' || args[1] === 'add')).toEqual([]);
   });
 
@@ -1474,7 +1474,7 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
       expect(all(rendered).filter(node => node.id === 'ag-box-1.invalid/pinned')).toHaveLength(1);
       expect(Boolean(byId(rendered, 'machine:box-1.invalid'))).toBe(selected === 'machine');
       if (selected === 'machine') {
-        expect(texts(rendered)).toContain('This computer');
+        expect(texts(rendered)).toContain('desk-fixture');
         expect(byId(rendered, 'machine:box-4.invalid')).toBeDefined();
         expect(byId(rendered, 'ag-box-4.invalid')).toBeUndefined();
       } else if (selected === 'grouped') expect(texts(rendered)).toContain('Work');
@@ -1507,7 +1507,7 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     expect(byId(root, 'parked-session:local')).toBeDefined();
     expect(byId(root, 'parked-session:remote')).toBeDefined();
     expect(byId(root, 'parked-label:local')!.children).toContain('Parked');
-    expect(byId(root, 'parked-machine:local')!.children).toContain('This computer');
+    expect(byId(root, 'parked-machine:local')!.children).toContain('desk-fixture');
     expect(byId(root, 'parked-label:remote')!.children).toContain('Parked');
     expect(byId(root, 'parked-machine:remote')!.children).toContain('box-1.invalid');
   });

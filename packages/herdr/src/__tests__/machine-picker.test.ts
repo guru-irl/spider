@@ -227,7 +227,7 @@ it('loading snapshot is not presented as an empty result', async () => {
   expect(text(h.view.render())).toContain('Connected');
 });
 
-it('no focused pane defaults to this computer rather than an unrelated presentation', async () => {
+it('no focused pane defaults to the local machine rather than an unrelated presentation', async () => {
   const unrelated = { ...presentation, proxy: null };
   const h = host({ initial: { focus: null, spaces: [{ id: 's1', machine: null, active: true, tabs: [{ id: 'tab-1', active: true }] }], presentations: [unrelated] } });
   await h.view.ready;

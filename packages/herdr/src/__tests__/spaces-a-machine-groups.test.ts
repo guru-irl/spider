@@ -29,10 +29,10 @@ it('groups nonadjacent agents once per machine, including idle machines', () => 
   const groups = groupAgentsByMachine(agents, [], HerdrLabelContract, [
     { name: 'box-4.invalid' }, { name: 'box-2.invalid' }, { name: null },
     { name: 'box-1.invalid' }, { name: 'box-2.invalid' },
-  ]);
+  ], undefined, 'desk-fixture');
 
   expect(groups.map(group => group.label)).toEqual([
-    'This computer', 'box-1.invalid', 'box-2.invalid', 'box-3.invalid', 'box-4.invalid',
+    'desk-fixture', 'box-1.invalid', 'box-2.invalid', 'box-3.invalid', 'box-4.invalid',
   ]);
   expect(groups.map(group => group.machine)).toEqual([null, 'box-1.invalid', 'box-2.invalid', 'box-3.invalid', 'box-4.invalid']);
   expect(groups.map(group => group.id)).toEqual(['machine:', 'machine:box-1.invalid', 'machine:box-2.invalid', 'machine:box-3.invalid', 'machine:box-4.invalid']);

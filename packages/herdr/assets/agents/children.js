@@ -281,11 +281,12 @@ export function projectAgentChildren(terminals, feeds, ownerAddress, labelContra
     const unreachable = (remote || subagent || console) && isUnreachable(t);
     if (unreachable) status = 'unreachable';
     const rowKind = remote ? 'remote' : subagent ? 'subagent' : console ? 'console' : 'native';
-    const machine = t.labels[labels.machine] ?? null;
+    const machine = t.labels[labels.machine] ?? (console ? terminalMachine(t) : null);
+    const machineName = machine || options.localMachineName || '(unknown machine)';
     // hc only takes slug names; the readable name rides on a display-only label.
     const display = t.labels[labels.displayName ?? 'spider.display-name'];
-    const name = console ? (machine || 'This computer') : display || (t.name ?? t.template ?? t.program?.name ?? key);
-    const description = console ? `${run?.name ?? feed?.owner.name ?? 'Agent'} console on ${machine || 'This computer'}` : null;
+    const name = console ? machineName : display || (t.name ?? t.template ?? t.program?.name ?? key);
+    const description = console ? `${run?.name ?? feed?.owner.name ?? 'Agent'} console on ${machineName}` : null;
     rows.set(key, {
       key, kind: rowKind, address: t.address, originalAddress: t.address,
       name, description, status, outcome, completeness: 'unknown', machine,

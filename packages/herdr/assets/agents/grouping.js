@@ -15,11 +15,11 @@ export function agentMachine(agent, terminals, contract, terminalIndex) {
   return addressMachine(agent.address);
 }
 
-export function groupAgentsByMachine(agents, terminals, contract, knownMachines, terminalIndex) {
+export function groupAgentsByMachine(agents, terminals, contract, knownMachines, terminalIndex, localMachineName = '(unknown machine)') {
   const groups = new Map();
   const addMachine = machine => {
     if (!groups.has(machine)) groups.set(machine, {
-      id: `machine:${machine ?? ''}`, machine, label: machine ?? 'This computer', members: [],
+      id: `machine:${machine ?? ''}`, machine, label: machine ?? localMachineName, members: [],
     });
     return groups.get(machine);
   };

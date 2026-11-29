@@ -5,12 +5,12 @@ const executionKey = target => JSON.stringify([target.coreId, target.terminalId,
 const sameExecution = (a, b) => a && b && executionKey(a) === executionKey(b)
   && a.sessionId === b.sessionId && a.generation === b.generation;
 const isLocalAddress = (address, localCoreId) => !address.includes('/') || localCoreId != null && address.startsWith(localCoreId + '/');
-const machineLabel = (target, key, localCoreId) => {
-  if (!target) return key === localCoreId ? 'This computer' : key;
-  if (target.coreId === localCoreId) return 'This computer';
+const machineAlias = (target, key, localCoreId) => {
+  if (!target) return key === localCoreId ? null : key;
+  if (target.coreId === localCoreId) return null;
   if (target.alias) return target.alias;
   if (target.identityLabels['spider.machine']) return target.identityLabels['spider.machine'];
-  return localCoreId == null ? 'This computer' : key || target.coreId;
+  return localCoreId == null ? null : key || target.coreId;
 };
 const isVisible = presentation => presentation?.visibility === 'visible' && presentation.launch === 'acknowledged';
 const newest = values => values.reduce((best, value) => !best || value.revision > best.revision ? value : best, null);
@@ -19,6 +19,7 @@ const excludedNativeKinds = new Set(['pane-proxy', 'roam-proxy', 'subagent-viewe
 function base(kind, execution, presentation, input, fallbackMachine) {
   const visible = isVisible(presentation);
   const nativeLocal = execution && execution.alias === null && (input.localCoreId == null || execution.coreId === input.localCoreId);
+  const machine = machineAlias(execution, fallbackMachine, input.localCoreId);
   return {
     kind, presentationId: presentation?.id ?? null, sessionId: execution?.sessionId ?? null, generation: execution?.generation ?? null, machineKey: execution?.alias || execution?.coreId || null,
     runId: execution?.runId ?? null, consoleId: execution?.consoleId ?? null,
@@ -26,7 +27,7 @@ function base(kind, execution, presentation, input, fallbackMachine) {
     unavailableReason: presentation?.visibility === 'closing' ? 'closing' : null,
     space: visible ? presentation.slot?.space ?? null : null, tab: visible ? presentation.slot?.tab ?? null : null,
     name: execution?.name || (kind === 'terminal' ? 'Terminal' : 'Agent'),
-    machineLabel: machineLabel(execution, fallbackMachine, input.localCoreId), status: 'unknown', cwd: execution?.cwd ?? null, children: [],
+    machine, machineLabel: machine ?? input.localMachineName ?? '(unknown machine)', status: 'unknown', cwd: execution?.cwd ?? null, children: [],
   };
 }
 
@@ -82,7 +83,7 @@ export function projectPanePresentations(input) {
       if (input.includeRetained === false && ['done', 'failed', 'cancelled'].includes(child.status)) continue;
       const view = newest(presentations.filter(presentation => presentation.role === 'subagent' && presentation.target.sessionId === agent.sessionId
         && presentation.target.generation === agent.generation && presentation.target.runId === child.runId));
-      const entry = base('subagent', view?.target ?? null, view, input, row.machineLabel);
+      const entry = base('subagent', view?.target ?? null, view, input, row.machine);
       entry.sessionId = agent.sessionId; entry.runId = child.runId; entry.name = child.name || view?.target.name || 'Subagent'; entry.status = child.status;
       entry.space = row.space; if (entry.tab === null || view?.slot?.space !== row.space) entry.tab = row.tab;
       row.children.push(entry);
@@ -117,7 +118,7 @@ export function projectPanePresentations(input) {
   for (const fact of input.native) {
     if (!fact.isAgent || !isLocalAddress(fact.address, input.localCoreId) || knownAddresses.has(fact.address)
       || excludedNativeKinds.has(fact.labels['spider.kind']) || fact.labels['spider.session'] && knownSessions.has(fact.labels['spider.session'])) continue;
-    const row = base('session', null, null, input, 'This computer');
+    const row = base('session', null, null, input, null);
     row.sessionId = fact.labels['spider.session'] ?? null; row.name = fact.name || 'Agent'; row.displayTerminal = fact.address;
     row.space = fact.space; row.tab = fact.tab; row.status = 'unknown'; rows.push(row);
     knownAddresses.add(fact.address); if (row.sessionId) knownSessions.add(row.sessionId);

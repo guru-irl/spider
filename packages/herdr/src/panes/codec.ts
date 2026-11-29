@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { posix, win32 } from 'node:path';
+import { HERDR_LABELS } from '../contracts.js';
+import { localMachineLabel } from '../machine-label.js';
 import type { ConsoleId, CoreId, CoreIdentity, Generation, Owner, OwnerPlacement, PaneId, RunId, SessionId, SpaceId, TabId, TerminalAddress, TerminalId, TerminalSummary } from '../contracts.js';
 import { HerdrError, integer, object, parseTerminal } from '../client/parse.js';
 import type { LegacyPlacementState, PlacementState, PaneTargetLaunch, ManualPaneChoice, FolderChoice, MachineChoice, PaneActionOutcome, PaneAgentRow, PaneConsoleRow, PaneInventoryPage, PaneOpenIntent, PanePresentation, PaneServiceReply, PaneServiceRequest, PaneSlot, PaneTarget, PaneTerminalFacts, RemotePaneReply, RemotePaneRequest } from './types.js';
@@ -51,8 +53,10 @@ export function parsePaneTerminal(value: unknown): PaneTerminalFacts {
   const terminal = { ...parsed, address: paneAddress(parsed.address), parent: nullable(parsed.parent, paneAddress), labels: labels(parsed.labels) };
   if (terminal.status?.msg !== undefined) paneText(terminal.status.msg, true);
   if (terminal.reason !== null) paneText(terminal.reason, true);
+  // Changing /color must not invalidate an already-bound presentation.
+  const { [HERDR_LABELS.sessionAccent]: _accent, ...identityLabels } = terminal.labels;
   return { terminal, currentCwd: foreground?.cwd == null ? null : panePath(foreground.cwd), createdMs: paneNumber(raw.created_ms),
-    title: raw.title == null ? '' : paneText(raw.title, true), app: raw.app == null ? null : paneText(raw.app), status: terminal.status?.state ?? null, identityLabels: terminal.labels };
+    title: raw.title == null ? '' : paneText(raw.title, true), app: raw.app == null ? null : paneText(raw.app), status: terminal.status?.state ?? null, identityLabels };
 }
 export function parseMachineChoices(value: unknown, configured: readonly string[], local: CoreIdentity): MachineChoice[] {
   const coreId = paneId(local.coreId) as CoreId;
@@ -63,7 +67,7 @@ export function parseMachineChoices(value: unknown, configured: readonly string[
     return { name, aliases, state: tag(row.state, ['connected', 'disconnected']), coreId: row.id == null ? null : paneId(row.id) as CoreId, machineId: row.machine_id == null && row.machineId == null ? null : paneId(row.machine_id ?? row.machineId) };
   });
   for (const machine of machines) if (machine.state === 'connected' && machine.coreId === null) invalid('Connected machine has no core identity');
-  const choices: MachineChoice[] = [{ key: coreId, alias: null, label: 'This computer', coreId, machineId: null, state: 'connected' }];
+  const choices: MachineChoice[] = [{ key: coreId, alias: null, label: localMachineLabel(), coreId, machineId: null, state: 'connected' }];
   const keys = new Set<string>([coreId]);
   for (const configuredKey of configured) {
     const key = paneText(configuredKey); if (keys.has(key)) return invalid('Duplicate machine key'); keys.add(key);

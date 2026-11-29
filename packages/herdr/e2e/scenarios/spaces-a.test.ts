@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
+import { hostname } from 'node:os';
 import { expect } from 'vitest';
 import { mkdir, readFile, writeFile, copyFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -237,14 +238,14 @@ export const scenarios: readonly ScenarioDefinition[] = [
     expect(receipt).toMatchObject({ exitCode: 0, wrote: true, restored: true });
     expect(await fixture.app.status()).toMatchObject({ errors: [] });
   } },
-  { id: storyId('H-spaces-a-sidebar'), title: 'Machine grouping includes this computer and idle machines in a flat local sidebar', tiers: ['app'], async run(suite) {
+  { id: storyId('H-spaces-a-sidebar'), title: 'Machine grouping includes the local hostname and idle machines in a flat local sidebar', tiers: ['app'], async run(suite) {
     const fixture = await nativeFixture(suite);
     await fixture.app.command('space.new', { name: 'Work', machine: '', argv: ['/bin/sh', '-c', 'exec cat'] });
     await fixture.app.command('spider-agents.sort-machine', {});
     await suite.evidence('native-world-after-dispatch.json', { status: await fixture.app.status(), world: await fixture.app.ls() });
     if (fixture.owned.release === '0.1.13') {
       const machine = await nativeViewState(suite, fixture.app, value => value.sort === 'machine' && value.groups?.length >= 3);
-      expect(machine.groups.map((group: any) => group.label)).toEqual(expect.arrayContaining(['This computer', 'box-2.invalid', 'dest.invalid']));
+      expect(machine.groups.map((group: any) => group.label)).toEqual(expect.arrayContaining([hostname().split('.')[0], 'box-2.invalid', 'dest.invalid']));
       expect(machine.spaces).toContainEqual(expect.objectContaining({ name: 'Work', machine: null }));
       const grouped = await nativeViewState(suite, fixture.app, value => value.sort === 'grouped', 'spider-agents.sort-space');
       expect(grouped.groups).toEqual([]);
@@ -255,7 +256,7 @@ export const scenarios: readonly ScenarioDefinition[] = [
       await fixture.app.command('spider-agents.sort-machine', {});
       return shotText(suite, fixture.app, 'machine-sidebar');
     }, lines => lines.join(' ').includes('box-2.invalid'), deadline(45000));
-    expect(text.join(' ')).toContain('This computer');
+    expect(text.join(' ')).toContain(hostname().split('.')[0]);
     expect(text.join(' ')).toContain('box-2.invalid');
     expect(text.join(' ')).toContain('Work');
     await fixture.app.command('spider-agents.sort-space', {});

@@ -63,6 +63,7 @@ import { loadedBuildPresence } from '../roam/build-presence.js';
 import { controlConfig, configValues, modelDefaultLayers } from '../control.js';
 import { modelContextWindow, modelName } from '../model-name.js';
 import { ACCENTS, storedAccent } from '../accent/palette.js';
+import { sessionAccent } from '../accent/index.js';
 import { mountChildHerdr } from './child.js';
 import { coreStartedAt, disabledHerdrEnvironment, verifiedHerdrFile, readAppLayout, createHostHerdrPorts, createProcessInventory, explicitExtensionArguments, readJobJournal, openRunView, type HostHerdrOptions, type HostHerdrPorts } from './ports.js';
 
@@ -165,6 +166,7 @@ export interface HerdrMount extends Disposable {
   owner(): Owner | null;
   drainRoamFeeds?(): Promise<void>;
   enabled(): boolean;
+  publishSessionAccent?(sessionId: string, hex: string): Promise<void>;
   /** True when this owning publisher queued a fresh snapshot, not when it was delivered. */
   queueNotification(sessionId: Owner['sessionId']): boolean;
   /** Top-level owners end their streams before replacement cancels their children. */
@@ -279,6 +281,17 @@ export function mountHerdr(pi: ExtensionAPI, options: HostHerdrOptions): HerdrMo
   const need = <T>(value: T | null): T => { if (!value) throw new HerdrError('herdr-unavailable', 'No active validated Herdr owner'); return value; };
   const needAppConfig = () => { const current = need(config); if (current.mode === 'core-only') throw new HerdrError('view-on-mac', VIEW_ON_MAC_MESSAGE); return current; };
   const hc: HcClient = new Proxy({} as HcClient, { get(_target, key) { const c = need(client); const value = Reflect.get(c, key); return typeof value === 'function' ? value.bind(c) : value; } });
+  let accentWrites = Promise.resolve();
+  const publishSessionAccent = (sessionId: string, hex: string): Promise<void> => {
+    const current = owner;
+    if (!current || current.sessionId !== sessionId || !client || stopped || disposed) return Promise.resolve();
+    const core = client;
+    accentWrites = accentWrites.then(async () => {
+      if (current !== owner || core !== client || stopped || disposed) return;
+      await core.setLabels(current.terminal.address, { [HERDR_LABELS.sessionAccent]: `${sessionId}:${hex}` });
+    }).catch(report);
+    return accentWrites;
+  };
   const panePort: AuxiliaryPanes & Pick<AuxiliaryPaneActor, 'reconcile'> = { reconcile: (...args) => need(panes).reconcile(...args), acquire: (...args) => need(panes).acquire(...args), release: r => need(panes).release(r), park: id => need(panes).park(id), dispose: () => panes?.dispose() };
   const runView = (id: RunId, current: Owner, request: { automatic: boolean; signal: AbortSignal }) => {
     const selected = needAppConfig();
@@ -553,6 +566,7 @@ export function mountHerdr(pi: ExtensionAPI, options: HostHerdrOptions): HerdrMo
       inactiveNotice(ctx, false, 'activation-problem');
       stopped = false; activationEnv = env;
       const activeOwner = owner;
+      if (ctx.mode === 'tui' && ctx.hasUI) await publishSessionAccent(activeOwner.sessionId, sessionAccent(ctx.sessionManager).hex);
       coreWatch = setInterval(() => { void probeCore(activeOwner).catch(report); }, 2000); coreWatch.unref?.();
       if (ctx.modelRegistry) await regenerateGlobalHerdrTemplates(templatePorts, () => disposed || stopped).catch(report);
       routing ??= registerHerdrRouting(registrationPi, routingPorts);
@@ -832,7 +846,7 @@ export function mountHerdr(pi: ExtensionAPI, options: HostHerdrOptions): HerdrMo
     if (!owner || stopped || config?.enabled === false || !config) return event.input.on !== undefined ? { block: true, reason: HERDR_NOTICES.remoteDisabled.text } : undefined;
     return guardHerdrToolCall(event, routingPorts);
   };
-  return { drainRoamFeeds: async () => { await publishing; await heartbeatPending; }, owner: () => owner, enabled: () => Boolean(owner && !stopped), queueNotification(sessionId) {
+  return { drainRoamFeeds: async () => { await publishing; await heartbeatPending; }, owner: () => owner, enabled: () => Boolean(owner && !stopped), publishSessionAccent, queueNotification(sessionId) {
       if (!owner || owner.sessionId !== sessionId || !source || !config || stopped || disposed || options.admitted?.() === false) return false;
       void publish().catch(report); return true;
     }, findKillJobs: id => findOwnedKillJobs(id, need(owner), journalRoot()), killJob: id => cancelJob(id, need(owner)), prepareSessionReplacement: () => closeFeed(false, 'wrong-generation'),

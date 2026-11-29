@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
+import { hostname } from 'node:os';
 import { expect } from 'vitest';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
@@ -49,7 +50,7 @@ async function picker(suite: Suite): Promise<void> {
     return rows.some(row => row.terminal === p.proxy && row.space === p.slot!.space && row.tab === p.slot!.tab && row.pane === p.slot!.pane) ? p : null;
   };
   const snapshot = await f.snapshot(), local = snapshot.machines.find(row => row.alias === null)!;
-  expect(local).toMatchObject({ key: suite.cores!.local.coreId, label: 'This computer', state: 'connected' });
+  expect(local).toMatchObject({ key: suite.cores!.local.coreId, label: hostname().split('.')[0], state: 'connected' });
   expect(snapshot.machines.find(row => row.key === 'box-2.invalid')).toMatchObject({ state: 'disconnected', coreId: null });
   const actions = await import(/* @vite-ignore */ pathToFileURL(join(f.packageRoot, 'packages/herdr/assets/machines/actions.js')).href);
   for (const [route, place, method] of [['tab-plus', 'tab', 'keyboard'], ['split-right', 'right', 'mouse'], ['split-down', 'down', 'keyboard'], ['go-to-new-terminal', 'tab', 'mouse']] as const) {
@@ -64,7 +65,7 @@ async function picker(suite: Suite): Promise<void> {
     expect(intent.program).toEqual({ kind: 'shell' });
     const ui = await mountPanePicker(f, intent, null);
     expect(ui.view.selectedKey).toBe(local.key);
-    expect(ui.text()).toContain('This computer');
+    expect(ui.text()).toContain(hostname().split('.')[0]);
     expect(ui.text()).toContain('Unreachable');
     expect(ui.control('machine-box-2.invalid').events.on_click).toBeUndefined();
     const before = (await f.state()).launches.length;

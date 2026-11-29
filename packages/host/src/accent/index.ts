@@ -1,4 +1,4 @@
-import type { ExtensionAPI, ExtensionUIContext, Theme } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ExtensionUIContext, Theme } from "@earendil-works/pi-coding-agent";
 import { colorToHex } from "@earendil-works/pi-tui";
 import { join } from "node:path";
 import { paths } from "@spider/db-core";
@@ -26,13 +26,20 @@ function applyAccent(ui: ExtensionUIContext, accent: Accent): void {
   if (!accentThemeMatches(ui.theme, accent)) setTheme(ui, copyAccentTheme(ui.theme, accent));
 }
 
-export function registerAccentPicker(pi: Pick<ExtensionAPI, "on" | "registerCommand" | "appendEntry">): void {
+export function sessionAccent(manager: Pick<ExtensionContext['sessionManager'], 'getBranch'>): Accent {
+  const entry = manager.getBranch?.().findLast(item => item.type === "custom" && item.customType === ACCENT_ENTRY);
+  const data = entry?.type === "custom" ? entry.data as { accent?: unknown } | undefined : undefined;
+  return storedAccent(data?.accent) ?? defaultAccent();
+}
+
+export function registerAccentPicker(
+  pi: Pick<ExtensionAPI, "on" | "registerCommand" | "appendEntry">,
+  onSaved?: (ctx: ExtensionContext, hex: string) => void | Promise<void>,
+): void {
   let cancelRestore: (() => void) | undefined;
   pi.on("session_start", (event, ctx) => {
     if (ctx.mode !== "tui" || !ctx.hasUI) return;
-    const entry = ctx.sessionManager.getBranch().findLast(item => item.type === "custom" && item.customType === ACCENT_ENTRY);
-    const data = entry?.type === "custom" ? entry.data as { accent?: unknown } | undefined : undefined;
-    const accent = storedAccent(data?.accent) ?? defaultAccent();
+    const accent = sessionAccent(ctx.sessionManager);
     const { ui } = ctx;
     applyAccent(ui, accent);
     if (event.reason === "startup") return;
@@ -85,7 +92,7 @@ export function registerAccentPicker(pi: Pick<ExtensionAPI, "on" | "registerComm
       const before = copyAccentTheme(ui.theme);
       const initial = ACCENTS.find(accent => accent.hex === colorToHex(before.colors.accent)) ?? SPIDER_BLUE;
       let previewed: Accent | undefined;
-      let saved = false;
+      let saved: Accent | undefined;
       const preview = (accent: Accent) => {
         if (!setTheme(ui, copyAccentTheme(before, accent))) return false;
         previewed = accent;
@@ -104,12 +111,13 @@ export function registerAccentPicker(pi: Pick<ExtensionAPI, "on" | "registerComm
         });
         if (!selected || (selected !== previewed && !preview(selected))) return;
         pi.appendEntry(ACCENT_ENTRY, { accent: input === "reset" ? null : selected.id });
-        saved = true;
+        saved = selected;
       } catch (error) {
         ui.notify(`Could not save accent: ${safeError(error)}`, "error");
       } finally {
         if (previewed && !saved) setTheme(ui, before);
       }
+      if (saved) await onSaved?.(ctx, saved.hex);
     },
   });
 }

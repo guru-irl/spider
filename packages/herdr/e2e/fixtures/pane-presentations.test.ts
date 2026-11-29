@@ -112,7 +112,7 @@ describe('cross-machine presentation fixtures', () => {
   it('loads the installed pane rules without substituting native rendering', async () => {
     const root = fileURLToPath(new URL('../../../../', import.meta.url));
     const headers = await paneHeaderFunctions(root), actions = await paneActionFunctions(root);
-    expect(headers.paneMachineFact({ address: 't1', programIsAgent: true, labels: {} }, [])).toEqual({ label: 'This computer', known: true });
+    expect(headers.paneMachineFact({ address: 't1', programIsAgent: true, labels: {} }, [], 'desk-fixture')).toEqual({ label: 'desk-fixture', known: true });
     expect(headers.paneMachineFact({ address: 't1', programIsAgent: false, labels: {} }, [])).toBeNull();
     expect(headers.paneMachineFact({ address: 'proxy-1', programIsAgent: true, labels: { 'spider.kind': 'pane-proxy' } }, [])).toEqual({ label: 'Machine unavailable', known: false });
     const effects: string[] = [];

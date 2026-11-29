@@ -36,14 +36,14 @@
         {
           "id": "b-pane-target-projection",
           "file": "main.js",
-          "anchor": "    const name = ((p.program?.agent || p.program?.shell) && p.program.name) || p.title || p.program?.name || \"shell\";\n/* spider-look:spider-header-facts */    const spiderLabels = props()?.labelContract?.labels ?? {};\n    const own = terminals().find((x) => x.address === p.terminal)?.labels ?? {};",
-          "replacement": "    const proxyLabels = terminals().find((x) => x.address === p.terminal)?.labels ?? {};\n    const headerFacts = { address: p.terminal ?? null, programIsAgent: Boolean(p.program?.agent || p.app), nativeTitle: p.title ?? \"\", nativeStatus: p.status ?? null, nativeCwd: p.cwd ?? null, labels: proxyLabels };\n    const snapshot = this.machineSnapshot ?? { presentations: [], targetFacts: {} };\n    const binding = panePresentation(headerFacts, snapshot.presentations);\n    const targetFacts = paneTargetFacts(headerFacts, snapshot.presentations, snapshot.targetFacts);\n    const projected = resolvePaneHeaderFacts(headerFacts, snapshot.presentations, snapshot.targetFacts);\n    const isProxy = proxyLabels[\"spider.kind\"] === \"pane-proxy\" || proxyLabels[\"spider.kind\"] === \"roam-proxy\" || Boolean(proxyLabels[\"spider.target-core\"] || proxyLabels[\"spider.target-terminal\"]) || snapshot.presentations.some(row => row.mode === \"proxy\" && row.proxy === p.terminal && p.terminal);\n    const name = isProxy ? projected.name : (((p.program?.agent || p.program?.shell) && p.program.name) || p.title || p.program?.name || \"shell\");\n/* spider-look:spider-header-facts */    const spiderLabels = props()?.labelContract?.labels ?? {};\n    const own = targetFacts?.identityLabels ?? proxyLabels;"
+          "anchor": "    const name = ((p.program?.agent || p.program?.shell) && p.program.name) || p.title || p.program?.name || \"shell\";\n/* spider-look:spider-header-facts */    const spiderLabels = props()?.labelContract?.labels ?? {};\n    const spiderTerminals = terminals();\n    const own = spiderTerminals.find((x) => x.address === p.terminal)?.labels ?? {};\n    const spiderOwnerAlias = null;",
+          "replacement": "    const spiderTerminals = terminals();\n    const proxyLabels = spiderTerminals.find((x) => x.address === p.terminal)?.labels ?? {};\n    const headerFacts = { address: p.terminal ?? null, programIsAgent: Boolean(p.program?.agent || p.app), nativeTitle: p.title ?? \"\", nativeStatus: p.status ?? null, nativeCwd: p.cwd ?? null, labels: proxyLabels };\n    const snapshot = this.machineSnapshot ?? { presentations: [], targetFacts: {} };\n    const binding = panePresentation(headerFacts, snapshot.presentations);\n    const targetFacts = paneTargetFacts(headerFacts, snapshot.presentations, snapshot.targetFacts);\n    const projected = resolvePaneHeaderFacts(headerFacts, snapshot.presentations, snapshot.targetFacts, props()?.localMachineName);\n    const isProxy = proxyLabels[\"spider.kind\"] === \"pane-proxy\" || proxyLabels[\"spider.kind\"] === \"roam-proxy\" || Boolean(proxyLabels[\"spider.target-core\"] || proxyLabels[\"spider.target-terminal\"]) || snapshot.presentations.some(row => row.mode === \"proxy\" && row.proxy === p.terminal && p.terminal);\n    const name = isProxy ? projected.name : (((p.program?.agent || p.program?.shell) && p.program.name) || p.title || p.program?.name || \"shell\");\n/* spider-look:spider-header-facts */    const spiderLabels = props()?.labelContract?.labels ?? {};\n    const own = isProxy ? { ...targetFacts?.identityLabels, ...targetFacts?.terminal?.labels } : proxyLabels;\n    const spiderOwnerAlias = isProxy ? binding?.target.alias : null;"
         },
         {
           "id": "b-pane-session-name",
           "file": "main.js",
-          "anchor": "    const sessionName = spiderRow ? null : piSessionName(p.title);",
-          "replacement": "    const sessionName = spiderRow ? null : isProxy ? (binding?.role === \"agent\" ? projected.name : null) : piSessionName(p.title);"
+          "anchor": "    const sessionName = spiderRow ? null : piSessionName(p.title);\n    const pillName = sessionName ?? (spiderKind === \"subagent-viewer\" ? spiderName : null);\n    const paneIsPi = !spiderRow && (p.app?.toLowerCase() === \"pi\" || (p.program?.key ?? p.program?.name)?.toLowerCase() === \"pi\" || Boolean(sessionName));",
+          "replacement": "    const sessionName = spiderRow ? null : isProxy ? (binding?.role === \"agent\" ? projected.name : null) : piSessionName(p.title);\n    const pillName = sessionName ?? (spiderKind === \"subagent-viewer\" ? spiderName : null);\n    const paneIsPi = !spiderRow && (isProxy ? targetFacts?.app?.toLowerCase() === \"pi\" || Boolean(piSessionName(targetFacts?.title))\n      : p.app?.toLowerCase() === \"pi\" || (p.program?.key ?? p.program?.name)?.toLowerCase() === \"pi\" || Boolean(sessionName));"
         },
         {
           "id": "b-pane-target-icon",
@@ -390,14 +390,14 @@
         {
           "id": "b-pane-target-projection",
           "file": "main.js",
-          "anchor": "    const name = ((p.program?.agent || p.program?.shell) && p.program.name) || p.title || p.program?.name || \"shell\";\n/* spider-look:spider-header-facts */    const spiderLabels = props()?.labelContract?.labels ?? {};\n    const own = terminals().find((x) => x.address === p.terminal)?.labels ?? {};",
-          "replacement": "    const proxyLabels = terminals().find((x) => x.address === p.terminal)?.labels ?? {};\n    const headerFacts = { address: p.terminal ?? null, programIsAgent: Boolean(p.program?.agent || p.app), nativeTitle: p.title ?? \"\", nativeStatus: p.status ?? null, nativeCwd: p.cwd ?? null, labels: proxyLabels };\n    const snapshot = this.machineSnapshot ?? { presentations: [], targetFacts: {} };\n    const binding = panePresentation(headerFacts, snapshot.presentations);\n    const targetFacts = paneTargetFacts(headerFacts, snapshot.presentations, snapshot.targetFacts);\n    const projected = resolvePaneHeaderFacts(headerFacts, snapshot.presentations, snapshot.targetFacts);\n    const isProxy = proxyLabels[\"spider.kind\"] === \"pane-proxy\" || proxyLabels[\"spider.kind\"] === \"roam-proxy\" || Boolean(proxyLabels[\"spider.target-core\"] || proxyLabels[\"spider.target-terminal\"]) || snapshot.presentations.some(row => row.mode === \"proxy\" && row.proxy === p.terminal && p.terminal);\n    const name = isProxy ? projected.name : (((p.program?.agent || p.program?.shell) && p.program.name) || p.title || p.program?.name || \"shell\");\n/* spider-look:spider-header-facts */    const spiderLabels = props()?.labelContract?.labels ?? {};\n    const own = targetFacts?.identityLabels ?? proxyLabels;"
+          "anchor": "    const name = ((p.program?.agent || p.program?.shell) && p.program.name) || p.title || p.program?.name || \"shell\";\n/* spider-look:spider-header-facts */    const spiderLabels = props()?.labelContract?.labels ?? {};\n    const spiderTerminals = terminals();\n    const own = spiderTerminals.find((x) => x.address === p.terminal)?.labels ?? {};\n    const spiderOwnerAlias = null;",
+          "replacement": "    const spiderTerminals = terminals();\n    const proxyLabels = spiderTerminals.find((x) => x.address === p.terminal)?.labels ?? {};\n    const headerFacts = { address: p.terminal ?? null, programIsAgent: Boolean(p.program?.agent || p.app), nativeTitle: p.title ?? \"\", nativeStatus: p.status ?? null, nativeCwd: p.cwd ?? null, labels: proxyLabels };\n    const snapshot = this.machineSnapshot ?? { presentations: [], targetFacts: {} };\n    const binding = panePresentation(headerFacts, snapshot.presentations);\n    const targetFacts = paneTargetFacts(headerFacts, snapshot.presentations, snapshot.targetFacts);\n    const projected = resolvePaneHeaderFacts(headerFacts, snapshot.presentations, snapshot.targetFacts, props()?.localMachineName);\n    const isProxy = proxyLabels[\"spider.kind\"] === \"pane-proxy\" || proxyLabels[\"spider.kind\"] === \"roam-proxy\" || Boolean(proxyLabels[\"spider.target-core\"] || proxyLabels[\"spider.target-terminal\"]) || snapshot.presentations.some(row => row.mode === \"proxy\" && row.proxy === p.terminal && p.terminal);\n    const name = isProxy ? projected.name : (((p.program?.agent || p.program?.shell) && p.program.name) || p.title || p.program?.name || \"shell\");\n/* spider-look:spider-header-facts */    const spiderLabels = props()?.labelContract?.labels ?? {};\n    const own = isProxy ? { ...targetFacts?.identityLabels, ...targetFacts?.terminal?.labels } : proxyLabels;\n    const spiderOwnerAlias = isProxy ? binding?.target.alias : null;"
         },
         {
           "id": "b-pane-session-name",
           "file": "main.js",
-          "anchor": "    const sessionName = spiderRow ? null : piSessionName(p.title);",
-          "replacement": "    const sessionName = spiderRow ? null : isProxy ? (binding?.role === \"agent\" ? projected.name : null) : piSessionName(p.title);"
+          "anchor": "    const sessionName = spiderRow ? null : piSessionName(p.title);\n    const pillName = sessionName ?? (spiderKind === \"subagent-viewer\" ? spiderName : null);\n    const paneIsPi = !spiderRow && (p.app?.toLowerCase() === \"pi\" || (p.program?.key ?? p.program?.name)?.toLowerCase() === \"pi\" || Boolean(sessionName));",
+          "replacement": "    const sessionName = spiderRow ? null : isProxy ? (binding?.role === \"agent\" ? projected.name : null) : piSessionName(p.title);\n    const pillName = sessionName ?? (spiderKind === \"subagent-viewer\" ? spiderName : null);\n    const paneIsPi = !spiderRow && (isProxy ? targetFacts?.app?.toLowerCase() === \"pi\" || Boolean(piSessionName(targetFacts?.title))\n      : p.app?.toLowerCase() === \"pi\" || (p.program?.key ?? p.program?.name)?.toLowerCase() === \"pi\" || Boolean(sessionName));"
         },
         {
           "id": "b-pane-target-icon",
@@ -738,14 +738,14 @@
         {
           "id": "b-pane-target-projection",
           "file": "main.js",
-          "anchor": "    const name = p.name || ((p.program?.agent || p.program?.shell) && p.program.name) || p.title || p.program?.name || \"shell\";\n/* spider-look:spider-header-facts */    const spiderLabels = props()?.labelContract?.labels ?? {};\n    const own = terminals().find((x) => x.address === p.terminal)?.labels ?? {};",
-          "replacement": "    const proxyLabels = terminals().find((x) => x.address === p.terminal)?.labels ?? {};\n    const headerFacts = { address: p.terminal ?? null, programIsAgent: Boolean(p.program?.agent || p.app), nativeTitle: p.title ?? \"\", nativeStatus: p.status ?? null, nativeCwd: p.cwd ?? null, labels: proxyLabels };\n    const snapshot = this.machineSnapshot ?? { presentations: [], targetFacts: {} };\n    const binding = panePresentation(headerFacts, snapshot.presentations);\n    const targetFacts = paneTargetFacts(headerFacts, snapshot.presentations, snapshot.targetFacts);\n    const projected = resolvePaneHeaderFacts(headerFacts, snapshot.presentations, snapshot.targetFacts);\n    const isProxy = proxyLabels[\"spider.kind\"] === \"pane-proxy\" || proxyLabels[\"spider.kind\"] === \"roam-proxy\" || Boolean(proxyLabels[\"spider.target-core\"] || proxyLabels[\"spider.target-terminal\"]) || snapshot.presentations.some(row => row.mode === \"proxy\" && row.proxy === p.terminal && p.terminal);\n    const name = isProxy ? projected.name : (p.name || ((p.program?.agent || p.program?.shell) && p.program.name) || p.title || p.program?.name || \"shell\");\n/* spider-look:spider-header-facts */    const spiderLabels = props()?.labelContract?.labels ?? {};\n    const own = targetFacts?.identityLabels ?? proxyLabels;"
+          "anchor": "    const name = p.name || ((p.program?.agent || p.program?.shell) && p.program.name) || p.title || p.program?.name || \"shell\";\n/* spider-look:spider-header-facts */    const spiderLabels = props()?.labelContract?.labels ?? {};\n    const spiderTerminals = terminals();\n    const own = spiderTerminals.find((x) => x.address === p.terminal)?.labels ?? {};\n    const spiderOwnerAlias = null;",
+          "replacement": "    const spiderTerminals = terminals();\n    const proxyLabels = spiderTerminals.find((x) => x.address === p.terminal)?.labels ?? {};\n    const headerFacts = { address: p.terminal ?? null, programIsAgent: Boolean(p.program?.agent || p.app), nativeTitle: p.title ?? \"\", nativeStatus: p.status ?? null, nativeCwd: p.cwd ?? null, labels: proxyLabels };\n    const snapshot = this.machineSnapshot ?? { presentations: [], targetFacts: {} };\n    const binding = panePresentation(headerFacts, snapshot.presentations);\n    const targetFacts = paneTargetFacts(headerFacts, snapshot.presentations, snapshot.targetFacts);\n    const projected = resolvePaneHeaderFacts(headerFacts, snapshot.presentations, snapshot.targetFacts, props()?.localMachineName);\n    const isProxy = proxyLabels[\"spider.kind\"] === \"pane-proxy\" || proxyLabels[\"spider.kind\"] === \"roam-proxy\" || Boolean(proxyLabels[\"spider.target-core\"] || proxyLabels[\"spider.target-terminal\"]) || snapshot.presentations.some(row => row.mode === \"proxy\" && row.proxy === p.terminal && p.terminal);\n    const name = isProxy ? projected.name : (p.name || ((p.program?.agent || p.program?.shell) && p.program.name) || p.title || p.program?.name || \"shell\");\n/* spider-look:spider-header-facts */    const spiderLabels = props()?.labelContract?.labels ?? {};\n    const own = isProxy ? { ...targetFacts?.identityLabels, ...targetFacts?.terminal?.labels } : proxyLabels;\n    const spiderOwnerAlias = isProxy ? binding?.target.alias : null;"
         },
         {
           "id": "b-pane-session-name",
           "file": "main.js",
-          "anchor": "    const sessionName = spiderRow ? null : piSessionName(p.title);",
-          "replacement": "    const sessionName = spiderRow ? null : isProxy ? (binding?.role === \"agent\" ? projected.name : null) : piSessionName(p.title);"
+          "anchor": "    const sessionName = spiderRow ? null : piSessionName(p.title);\n    const pillName = sessionName ?? (spiderKind === \"subagent-viewer\" ? spiderName : null);\n    const paneIsPi = !spiderRow && (p.app?.toLowerCase() === \"pi\" || (p.program?.key ?? p.program?.name)?.toLowerCase() === \"pi\" || Boolean(sessionName));",
+          "replacement": "    const sessionName = spiderRow ? null : isProxy ? (binding?.role === \"agent\" ? projected.name : null) : piSessionName(p.title);\n    const pillName = sessionName ?? (spiderKind === \"subagent-viewer\" ? spiderName : null);\n    const paneIsPi = !spiderRow && (isProxy ? targetFacts?.app?.toLowerCase() === \"pi\" || Boolean(piSessionName(targetFacts?.title))\n      : p.app?.toLowerCase() === \"pi\" || (p.program?.key ?? p.program?.name)?.toLowerCase() === \"pi\" || Boolean(sessionName));"
         },
         {
           "id": "b-pane-target-icon",
@@ -1054,16 +1054,16 @@
   },
   "checks": {
     "0.1.13": {
-      "recordsHash": "283df1315e4d36aa7afbfb9392614e9ffec634777f39e426bd051ba6b17d1401",
+      "recordsHash": "2c67b748c10fc63844aa8420a0dd07962748466fa57cb799dd5cbddd82143c1d",
       "inputHashes": {
-        "agents/main.js": "580fa28b3c10891b74109b249361b34e84da24b48a5bec8d511c8d03ca5626f6",
+        "agents/main.js": "563c687153c80b93be18bae404dbbb3d2ef321c98658fc7a051fd8317f9925d1",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
         "menu/main.js": "f9c0799068984fe289df2b8aa50231435977c7269ee15cea4544d52f31d3bd25",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
         "new-menu/main.js": "394ec4218f24263735083b90dc7a7c5f607ab58f9a7a74b823707509e806cb1a",
         "new-menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
         "pane/close.svg": "532eb25ce41976594b69b3735e1e2f892f18f39288da7e420832b9ee66dc4ff6",
-        "pane/main.js": "3e82fe68d773e2c4e018c67f02fc6d9c1b272bcaafd157e148027b9b91c810a4",
+        "pane/main.js": "e8e2a2b2503bd7fec89fc8b8e655237029fc34dc2a15b06b0a8072ee2ebfd445",
         "pane/mod.json": "a10f79e972a197d0d51b37009180ac0e5518add50d601844b73cfb06539e2989",
         "pane/split-down.svg": "a9cbd394b0fe8bbb1881480dfb84072c2493f85e335b0b4c7de94b53d4a10d69",
         "pane/split-right.svg": "55b7bb600aad8463103f8848219ca8bcdc4cc620cdcb52325dde007f8275a637",
@@ -1077,14 +1077,14 @@
         "tabs/win-restore.svg": "69ccde33c78d83ce39972ef129e158dd09fb19d3002bd709047801802fbad51d"
       },
       "outputHashes": {
-        "agents/main.js": "d553f400828962a853f9da24af46d9eac0153a6724f033f1efae143893e7ef1b",
+        "agents/main.js": "6a8e6c0e34dd97c8bb91081598768ab5a85956d6cd074289fdb394ea10ee8b36",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
         "menu/main.js": "5ef45102f05cebae0a617564613f195e993130c42d0f0ad56797f6e82c9d09e0",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
         "new-menu/main.js": "6812b67392746317ae25f9f819d3ec6212ff151828f1284df6a17187c04157b5",
         "new-menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
         "pane/close.svg": "532eb25ce41976594b69b3735e1e2f892f18f39288da7e420832b9ee66dc4ff6",
-        "pane/main.js": "869708dec275acc272927a74fcccf23d28cea2c176afedb993c3cd2fca4e28be",
+        "pane/main.js": "84e2502ea0ff36c4d40fca4053491595b4c2b7933d3752129523f3058ad8e791",
         "pane/mod.json": "a10f79e972a197d0d51b37009180ac0e5518add50d601844b73cfb06539e2989",
         "pane/split-down.svg": "a9cbd394b0fe8bbb1881480dfb84072c2493f85e335b0b4c7de94b53d4a10d69",
         "pane/split-right.svg": "55b7bb600aad8463103f8848219ca8bcdc4cc620cdcb52325dde007f8275a637",
@@ -1099,22 +1099,22 @@
       },
       "helperHashes": {
         "pane/actions.js": "6a52fb639bae96b5eb784f1176266c8f7c75a827e822afce7bce83ed9fe13869",
-        "pane/machine.js": "acd8b260029a1661e0159524069e34a0e51318fd19ea14dbdf9826ff27bea628",
-        "machines/actions.js": "a169b1b5a2a65877f97d46ba37d30581dd03c0da1d162884d78ac40ebc8a266b",
-        "machines/picker.js": "9f4584285b27a07ccfc3e91278e14599aea0f3d8c466c48e1625a96391c3f281"
+        "pane/machine.js": "d2153634ca28f94e4d735da50d36c2dbb0e9745b96e8f6bf9abd3fd6c25b4a31",
+        "machines/actions.js": "111323625688e2069b8317b701478512d5556d33bd97b8cd2b1afaf0a4481c1e",
+        "machines/picker.js": "156f8c96efdc842b3fca52c186767f7a07aa5c0f9601a38d966058f7fcdd9ca2"
       }
     },
     "0.1.16": {
-      "recordsHash": "d63e2c5bee2a4fe0b526a662f02d5115cede14d645b4379fb794c0373b1293e7",
+      "recordsHash": "4c80c09f9c59b536d6c7d3b1d84a706e0bf24f9c1fdb0ef225a72a4fe96d2f30",
       "inputHashes": {
-        "agents/main.js": "55e1db25d8942e177d218d7bb34bd49961aca518088548de5046cce3a2cf6e58",
+        "agents/main.js": "71faa5171daed475b860d271bc04733d3b55cce0c90e4322c1611e8b0fae7b7e",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
         "menu/main.js": "1c27a92ca6378feb166a34adef317aaa2a4f4ee0e969d2fd3737cc3850ac84eb",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
         "new-menu/main.js": "2fcc80ed1486c35816f662db2a619cdee1ec1d82997991ca4feb64c1212d2688",
         "new-menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
         "pane/close.svg": "532eb25ce41976594b69b3735e1e2f892f18f39288da7e420832b9ee66dc4ff6",
-        "pane/main.js": "f7fe044cc4da0d0338e1c1e0867c6b3a2d12b276343b1c4dbbb39c715aa8ff60",
+        "pane/main.js": "d47ccf111ae3c720ac6e207c6a44b5bfe758fa9b02b4a4062073704554d9ccb4",
         "pane/mod.json": "a10f79e972a197d0d51b37009180ac0e5518add50d601844b73cfb06539e2989",
         "pane/split-down.svg": "a9cbd394b0fe8bbb1881480dfb84072c2493f85e335b0b4c7de94b53d4a10d69",
         "pane/split-right.svg": "55b7bb600aad8463103f8848219ca8bcdc4cc620cdcb52325dde007f8275a637",
@@ -1128,14 +1128,14 @@
         "tabs/win-restore.svg": "69ccde33c78d83ce39972ef129e158dd09fb19d3002bd709047801802fbad51d"
       },
       "outputHashes": {
-        "agents/main.js": "d614c1a70159df161a6019a5da6b5140b6344d58460626807d4687ccd0db2416",
+        "agents/main.js": "8b8aa75ab38ad1bcf240ad15960c5fc0c1ccc27dd5f7f0ce0b47df630c341fab",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
         "menu/main.js": "06bc53750bb00caf29578d72a134229171d3fd167bdae3c89fe38bc8137929dd",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
         "new-menu/main.js": "84110b585e4de7546e21a99320d9c2c418ff70c950e5829b89ecc3bf124e03dd",
         "new-menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
         "pane/close.svg": "532eb25ce41976594b69b3735e1e2f892f18f39288da7e420832b9ee66dc4ff6",
-        "pane/main.js": "538146834fb1bde0e4c728cd53a2cefbac7af318d00e3e73111c9ff76131397b",
+        "pane/main.js": "f781e57c8b66011734acf9adc0caf4668758c74b96fd9e30243e0e4c4e032ded",
         "pane/mod.json": "a10f79e972a197d0d51b37009180ac0e5518add50d601844b73cfb06539e2989",
         "pane/split-down.svg": "a9cbd394b0fe8bbb1881480dfb84072c2493f85e335b0b4c7de94b53d4a10d69",
         "pane/split-right.svg": "55b7bb600aad8463103f8848219ca8bcdc4cc620cdcb52325dde007f8275a637",
@@ -1150,22 +1150,22 @@
       },
       "helperHashes": {
         "pane/actions.js": "6a52fb639bae96b5eb784f1176266c8f7c75a827e822afce7bce83ed9fe13869",
-        "pane/machine.js": "acd8b260029a1661e0159524069e34a0e51318fd19ea14dbdf9826ff27bea628",
-        "machines/actions.js": "a169b1b5a2a65877f97d46ba37d30581dd03c0da1d162884d78ac40ebc8a266b",
-        "machines/picker.js": "9f4584285b27a07ccfc3e91278e14599aea0f3d8c466c48e1625a96391c3f281"
+        "pane/machine.js": "d2153634ca28f94e4d735da50d36c2dbb0e9745b96e8f6bf9abd3fd6c25b4a31",
+        "machines/actions.js": "111323625688e2069b8317b701478512d5556d33bd97b8cd2b1afaf0a4481c1e",
+        "machines/picker.js": "156f8c96efdc842b3fca52c186767f7a07aa5c0f9601a38d966058f7fcdd9ca2"
       }
     },
     "0.1.18": {
-      "recordsHash": "6bc095305fb4df42487a9a70c04c3b033252c19db4ca781649f1662735cfa38c",
+      "recordsHash": "44f45418416fe8c4b2953319a576403966d904296fa21a8b50b88d9f75c5bc24",
       "inputHashes": {
-        "agents/main.js": "14c4ea004c9289b72d7ab8b29600ceee9a9a6a9d51060f37fbfdb0bb6dc89a05",
+        "agents/main.js": "388e3fd6052088f33e04a20bd2ef404aee72e64f1b3015309dfaa4128782bafb",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
         "menu/main.js": "b91ebcf60b26184ca860845b9bdce6ab2e37a1cbdaeb57bc475bbb35a43cfb13",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
         "new-menu/main.js": "2fcc80ed1486c35816f662db2a619cdee1ec1d82997991ca4feb64c1212d2688",
         "new-menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
         "pane/close.svg": "532eb25ce41976594b69b3735e1e2f892f18f39288da7e420832b9ee66dc4ff6",
-        "pane/main.js": "3ce4049966b9970c7e71a3351c4d91edce9d9826a58d2c4f347cd85375438e3b",
+        "pane/main.js": "b950ae7edebcb036e69b24e4ae012766fdc3c7d1038d84062870c76314fcefcd",
         "pane/mod.json": "a10f79e972a197d0d51b37009180ac0e5518add50d601844b73cfb06539e2989",
         "pane/split-down.svg": "a9cbd394b0fe8bbb1881480dfb84072c2493f85e335b0b4c7de94b53d4a10d69",
         "pane/split-right.svg": "55b7bb600aad8463103f8848219ca8bcdc4cc620cdcb52325dde007f8275a637",
@@ -1179,14 +1179,14 @@
         "tabs/win-restore.svg": "69ccde33c78d83ce39972ef129e158dd09fb19d3002bd709047801802fbad51d"
       },
       "outputHashes": {
-        "agents/main.js": "43ef337f296684cb96d8ebc70a3d0e1550b11a6b8d8ae019f722b293985fd1d9",
+        "agents/main.js": "738c42a66c0d61252ae7923740e525bedf53f7ffa15f2af2ae2f5972a7df0ceb",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
         "menu/main.js": "1457bba3b42e5fc0c88dcc2a3df9ae8f00b56748357252f74823f8bb2c2e9389",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
         "new-menu/main.js": "84110b585e4de7546e21a99320d9c2c418ff70c950e5829b89ecc3bf124e03dd",
         "new-menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
         "pane/close.svg": "532eb25ce41976594b69b3735e1e2f892f18f39288da7e420832b9ee66dc4ff6",
-        "pane/main.js": "238570cd2dd3098d3a802ca1c370a74b80cf1e43e601ea3281313abfc267d20e",
+        "pane/main.js": "570105606d10a4913aa4336d820b4fde692f6128193c3b96dcae9f4ff965317e",
         "pane/mod.json": "a10f79e972a197d0d51b37009180ac0e5518add50d601844b73cfb06539e2989",
         "pane/split-down.svg": "a9cbd394b0fe8bbb1881480dfb84072c2493f85e335b0b4c7de94b53d4a10d69",
         "pane/split-right.svg": "55b7bb600aad8463103f8848219ca8bcdc4cc620cdcb52325dde007f8275a637",
@@ -1201,9 +1201,9 @@
       },
       "helperHashes": {
         "pane/actions.js": "6a52fb639bae96b5eb784f1176266c8f7c75a827e822afce7bce83ed9fe13869",
-        "pane/machine.js": "acd8b260029a1661e0159524069e34a0e51318fd19ea14dbdf9826ff27bea628",
-        "machines/actions.js": "a169b1b5a2a65877f97d46ba37d30581dd03c0da1d162884d78ac40ebc8a266b",
-        "machines/picker.js": "9f4584285b27a07ccfc3e91278e14599aea0f3d8c466c48e1625a96391c3f281"
+        "pane/machine.js": "d2153634ca28f94e4d735da50d36c2dbb0e9745b96e8f6bf9abd3fd6c25b4a31",
+        "machines/actions.js": "111323625688e2069b8317b701478512d5556d33bd97b8cd2b1afaf0a4481c1e",
+        "machines/picker.js": "156f8c96efdc842b3fca52c186767f7a07aa5c0f9601a38d966058f7fcdd9ca2"
       }
     }
   }

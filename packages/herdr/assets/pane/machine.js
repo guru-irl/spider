@@ -19,18 +19,18 @@ export function panePresentation(pane, presentations) {
   return item;
 }
 
-export function paneMachineFact(pane, presentations) {
+export function paneMachineFact(pane, presentations, localMachineName = '(unknown machine)') {
   const item = panePresentation(pane, presentations);
   if (item) {
     if (item.role === 'shell' && item.mode === 'native' && !pane.programIsAgent && !agentKind(pane.labels)) return null;
     if (item.mode === 'proxy' && !item.target.alias) return { label: 'Machine unavailable', known: false };
-    return { label: item.target.alias ?? 'This computer', known: true };
+    return { label: item.target.alias ?? localMachineName, known: true };
   }
   if (proxyKind(pane.labels) || presentations.some(item => pane.address !== null &&
     (item.mode === 'proxy' ? item.proxy === pane.address : item.target.address === pane.address)))
     return { label: 'Machine unavailable', known: false };
   if (!pane.programIsAgent && !agentKind(pane.labels)) return null;
-  return pane.address && !pane.address.includes('/') ? { label: 'This computer', known: true } : { label: 'Machine unavailable', known: false };
+  return pane.address && !pane.address.includes('/') ? { label: localMachineName, known: true } : { label: 'Machine unavailable', known: false };
 }
 
 export function paneTargetFacts(pane, presentations, targetFacts) {
@@ -43,8 +43,8 @@ export function paneTargetFacts(pane, presentations, targetFacts) {
   return facts;
 }
 
-export function resolvePaneHeaderFacts(pane, presentations, targetFacts) {
-  const machine = paneMachineFact(pane, presentations);
+export function resolvePaneHeaderFacts(pane, presentations, targetFacts, localMachineName) {
+  const machine = paneMachineFact(pane, presentations, localMachineName);
   const item = panePresentation(pane, presentations);
   const isProxy = proxyKind(pane.labels) || presentations.some(row => row.mode === 'proxy' && row.proxy === pane.address && pane.address !== null);
   if (!isProxy) return { name: pane.nativeTitle, status: pane.nativeStatus, cwd: pane.nativeCwd, machine };

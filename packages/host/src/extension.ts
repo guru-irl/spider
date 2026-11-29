@@ -978,7 +978,8 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       else process.stderr.write(message + "\n");
     });
   }
-  if (pi.registerCommand) registerAccentPicker(pi as unknown as ExtensionAPI);
+  if (pi.registerCommand) registerAccentPicker(pi as unknown as ExtensionAPI,
+    (ctx, hex) => herdr?.publishSessionAccent?.(ctx.sessionManager.getSessionId(), hex));
   let scheduler: SessionScheduler | undefined;
   const autoReload = registerAutoReload(pi as unknown as ExtensionAPI, loadedBundle, cwd => controlConfig("get", cwd, "reload.auto") !== false, ordinaryWorkAllowed, reloadWouldInterrupt,
     () => activity.busy() || !!intercom?.hasPendingInboundAsks() || !!scheduler?.blocksReload() || organism.blocksReload(), activity);

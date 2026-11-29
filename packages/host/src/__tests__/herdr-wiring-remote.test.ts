@@ -55,6 +55,13 @@ it('a missing payload remains an error with the hc command and address', async (
   });
 }, 60000);
 
+it.each([
+  ['inventory-error', /^Injected inventory error \(hc get t\d+\)$/],
+  ['viewer-error', /^Injected viewer error \(hc rm t\d+\)$/],
+] as const)('reports an unrelated %s', async (order, message) => {
+  await expect(closePaneScenario('fake', 'observer', undefined, order)).rejects.toMatchObject({ code: 'fixture-error', message: expect.stringMatching(message) });
+}, 60000);
+
 it('closing a console pane reports the first error after the payload starts', async () => {
   const firstError = new Error('Console metadata read failed');
   await expect(closePaneScenario('fake', 'console', () => { throw firstError; })).rejects.toBe(firstError);

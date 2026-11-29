@@ -1,7 +1,7 @@
 import { localMachineLabel } from '../../../herdr/src/machine-label.js';
 import { planPaneEndpointInstallation, stagePaneEndpointInstallation, probeLocalPaneEndpoint } from './pane-installation.js';
 import { assertSetupNotUndoing } from '../../../herdr/src/setup/checkpoint.js';
-import { inspectPaneInstallation } from './pane-doctor.js';
+import { inspectPaneInstallation, inspectPaneServiceBuild } from './pane-doctor.js';
 import { createPaneRemoteRequest } from './pane-transport.js';
 import { createArgvClient } from '../../../herdr/src/client/argv-client.js';
 import { PANE_ENTRY_MODS, planPaneModFiles } from '../../../herdr/src/setup/pane-assets.js';
@@ -893,12 +893,17 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
         try { return inspectPaneCommands(await invokeAppCli(request.config.app.binary, ['commands'], appEnv(request), undefined, undefined, { timeoutMs: 5000 })); }
         catch { return inspectPaneCommands(null); }
       }
-      if (item === 'pane-helper') return inspectPaneServiceState(join(request.config.globalRoot, 'herdr/panes'), async claim => {
-        const hc = client(request), identity = await hc.identity();
-        if (claim.coreId !== identity.coreId || claim.socket !== identity.socket || claim.sessionNamespace !== identity.sessionNamespace || claim.address.includes('/') && !claim.address.startsWith(identity.coreId + '/')) return false;
-        const terminal = await hc.get(claim.address);
-        return terminal.state === 'live' && terminal.labels['spider.kind'] === 'pane-service' && terminal.labels['spider.pane-operation'] === claim.operationId;
-      });
+      if (item === 'pane-helper') {
+        const root = join(request.config.globalRoot, 'herdr/panes');
+        const state = await inspectPaneServiceState(root, async claim => {
+          const hc = client(request), identity = await hc.identity();
+          if (claim.coreId !== identity.coreId || claim.socket !== identity.socket || claim.sessionNamespace !== identity.sessionNamespace || claim.address.includes('/') && !claim.address.startsWith(identity.coreId + '/')) return false;
+          const terminal = await hc.get(claim.address);
+          return terminal.state === 'live' && terminal.labels['spider.kind'] === 'pane-service' && terminal.labels['spider.pane-operation'] === claim.operationId;
+        });
+        const build = await inspectPaneServiceBuild(root, packageRoot);
+        return { failures: [...state.failures, ...build.failures], warnings: [...state.warnings ?? [], ...build.warnings ?? []] };
+      }
       if (item === 'pane-installation') {
         const failures: DoctorFailure[] = [], warnings: DoctorFailure[] = [], information: DoctorInformation[] = [];
         if (request.config.paneSource === false) information.push({ item, code: 'not-pane-source', message: 'local: not a pane source' });

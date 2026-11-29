@@ -56,8 +56,8 @@ async function paneStopAndStart(suite: Suite): Promise<void> {
   const readStatus = () => roam({ version: 1, op: 'roam-session-status', operationId: randomUUID(), sessionId });
   const awaitStatus = (wanted: PaneRoamOutcome['status'], ms = 35_000) => waitFor(`packed pane cache reports ${wanted}`, readStatus,
     row => row.outcome === 'complete' && row.status === wanted, deadline(ms), { reconcileMs: 750 });
-  const mutate = async (action: Action['action'], binding: Binding, presentation?: PanePresentation) => {
-    const request = { version: 1, op: 'roam-session-action', operationId: randomUUID(), sessionId, action, ...binding } as const;
+  const mutate = async (action: Action['action'], { machineId, homeEpoch }: Binding, presentation?: PanePresentation) => {
+    const request = { version: 1, op: 'roam-session-action', operationId: randomUUID(), sessionId, action, machineId, homeEpoch } as const;
     const reply = await roam(presentation ? { ...request, ...presentationBinding(presentation) } : request);
     expect(reply.outcome, reply.reason ?? undefined).not.toBe('refused');
     return reply;

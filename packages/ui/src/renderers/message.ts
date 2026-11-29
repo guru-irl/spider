@@ -31,18 +31,18 @@ export function renderMessageResult(details: MessageDetails, ctx: RenderCtx): st
   const head = ` ${icon} ${theme.fg("muted", `${arrow(details.verb, theme)} ${target}`)} ${theme.fg("dim", "·")} ${theme.fg("muted", status)}`;
   const out = [trim(head, width, "")];
   const body = expanded ? details.body ?? "" : (details.body ?? "").replace(/\s+/g, " ").trim();
-  if (body) out.push(trim(`${cardDetailIndent(theme.iconStyle)}${theme.fg("toolOutput", body)}`, width, ""));
+  if (body) out.push(trim(`${cardDetailIndent()}${theme.fg("toolOutput", body)}`, width, ""));
   if (details.error) {
     if (details.delivery === "unavailable" || details.delivery === "refused") {
       const lines = details.error.split("\n");
       const shown = expanded ? lines : lines.slice(0, 1);
       const rows = fitResultLines(shown.map((line, i) =>
-        `${cardDetailIndent(theme.iconStyle)}${theme.fg(i === 0 ? "error" : "toolOutput", line)}`), width, true, 3);
+        `${cardDetailIndent()}${theme.fg(i === 0 ? "error" : "toolOutput", line)}`), width, true, 3);
       out.push(...(expanded ? rows : rows.slice(0, 4)));
     }
     else {
       const lines = expanded ? details.error.split("\n") : wrapTextWithAnsi(details.error.replace(/\s+/g, " ").trim(), Math.max(1, width - 3)).slice(0, 4);
-      for (const line of lines) out.push(trim(`${cardDetailIndent(theme.iconStyle)}${theme.fg("toolOutput", line)}`, width, ""));
+      for (const line of lines) out.push(trim(`${cardDetailIndent()}${theme.fg("toolOutput", line)}`, width, ""));
     }
   }
   return fitResultLines(out, width, expanded, 3);

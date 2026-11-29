@@ -44,10 +44,10 @@ export function renderKillResult(details: KillDetails, ctx: RenderCtx): string[]
       width, "",
     ));
     if (r.lastActivity) {
-      out.push(trim(`${cardDetailIndent(theme.iconStyle)}${theme.fg("toolOutput", `was: ${r.lastActivity}`)}`, width, ""));
+      out.push(trim(`${cardDetailIndent()}${theme.fg("toolOutput", `was: ${r.lastActivity}`)}`, width, ""));
     }
     if (r.error) {
-      out.push(trim(`${cardDetailIndent(theme.iconStyle)}${theme.fg("error", `error: ${r.error}`)}`, width, ""));
+      out.push(trim(`${cardDetailIndent()}${theme.fg("error", `error: ${r.error}`)}`, width, ""));
     }
   }
   return fitResultLines(out, width, expanded, 3);

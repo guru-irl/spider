@@ -11,7 +11,7 @@ const result = (details: unknown, expanded = false, style: IconStyle = "text") =
   plain(renderSpiderResult({ details }, { expanded }, theme, { args: { action: "run" }, iconStyle: style }).render(50));
 
 for (const style of ["text", "nerd"] as const) {
-  const indent = " ".repeat(visibleWidth(` ${icon(style, "spider")} `));
+  const indent = "    ";
   describe(`${style} run cards`, () => {
     it("aligns the header and two collapsed visual task lines under the title", () => {
       const rows = result({ run }, false, style);

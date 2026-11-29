@@ -1,5 +1,5 @@
 import { truncateToWidth } from "@earendil-works/pi-tui";
-import { icon as uiIcon } from "../icons.js";
+import { cardTitleIcon, icon as uiIcon } from "../icons.js";
 import { terminalOutput } from "./terminal-output.js";
 import { cardDetailIndent, fitResultLines, resultTrimmer, statusIcon } from "./types.js";
 import type { ExecDetails, RenderCtx } from "./types.js";
@@ -17,7 +17,7 @@ function formatSize(bytes: number): string {
 
 function outputRows(details: ExecDetails, ctx: RenderCtx, collapsed: string[]): string[] {
   const { theme, width } = ctx;
-  const indent = cardDetailIndent(theme.iconStyle);
+  const indent = cardDetailIndent();
   const full = ctx.expanded ? details.expandedOutput : undefined;
   if (!full) return collapsed.map((p) => truncateToWidth(`${indent}${theme.fg("toolOutput", terminalOutput(p))}`, width, ""));
   const rows: string[] = [];
@@ -42,11 +42,11 @@ export function renderExecCall(
   title?: string,
 ): string[] {
   const verb = theme.fg("toolTitle", theme.bold(details.kind));
-  const head = title ?? ` ${theme.fg("toolTitle", uiIcon(theme.iconStyle, "spider"))} ${verb}`;
+  const head = title ?? ` ${theme.fg("toolTitle", cardTitleIcon(theme.iconStyle, details.kind))} ${verb}`;
   const all = (details.commands ?? []).flatMap(command => terminalOutput(command).split("\n"));
   const preview = all.filter(command => command.trim());
   const shown = expanded && preview.length ? all : preview.slice(0, CALL_CAP);
-  const indent = cardDetailIndent(theme.iconStyle);
+  const indent = cardDetailIndent();
   const body = shown.map(command => indent + theme.fg("toolOutput", command));
   const extra = preview.length - shown.length;
   if (extra > 0) body.push(indent + theme.fg("dim", `… +${extra} more line${extra === 1 ? "" : "s"}`));
@@ -65,9 +65,9 @@ export function renderExecResult(details: ExecDetails, ctx: RenderCtx): string[]
   // looks like success. Show a running marker and every line streamed so far — the whole
   // point of streaming is watching it arrive, so the collapsed 1-line preview is wrong here.
   if (details.running) {
-    out.push(trim(`${cardDetailIndent(theme.iconStyle)}${theme.fg("muted", `${uiIcon(theme.iconStyle, "running")} running…`)}`, width, ""));
+    out.push(trim(`${cardDetailIndent()}${theme.fg("muted", `${uiIcon(theme.iconStyle, "running")} running…`)}`, width, ""));
     for (const p of details.preview ?? []) {
-      out.push(trim(`${cardDetailIndent(theme.iconStyle)}${theme.fg("toolOutput", terminalOutput(p))}`, width, ""));
+      out.push(trim(`${cardDetailIndent()}${theme.fg("toolOutput", terminalOutput(p))}`, width, ""));
     }
     return fitResultLines(out, width, expanded, 3);
   }
@@ -89,7 +89,7 @@ export function renderExecResult(details: ExecDetails, ctx: RenderCtx): string[]
     const shown = expanded ? preview : preview.slice(0, 1);
     out.push(...outputRows(details, ctx, shown));
     const rest = preview.length - shown.length;
-    if (rest > 0) out.push(trim(`${cardDetailIndent(theme.iconStyle)}${theme.fg("muted", `… ${rest} more`)}`, width, ""));
+    if (rest > 0) out.push(trim(`${cardDetailIndent()}${theme.fg("muted", `… ${rest} more`)}`, width, ""));
     return fitResultLines(out, width, expanded, 3);
   }
 
@@ -108,7 +108,7 @@ export function renderExecResult(details: ExecDetails, ctx: RenderCtx): string[]
         ? ` ${statusIcon(theme, "on")} ${theme.fg("muted", `${timeoutLabel("outcome unknown")} · ${lineCount(details.outLines)}`)}`
         : ` ${statusIcon(theme, "on")} ${theme.fg("muted", `detached · pid ${d.pid ?? "?"} · exit unknown · ${lineCount(details.outLines)} so far`)}`,
       width, ""));
-    if (d.jobDir) out.push(trim(`${cardDetailIndent(theme.iconStyle)}${theme.fg("muted", `logs: ${terminalOutput(d.jobDir)}`)}`, width, ""));
+    if (d.jobDir) out.push(trim(`${cardDetailIndent()}${theme.fg("muted", `logs: ${terminalOutput(d.jobDir)}`)}`, width, ""));
     // m-1: both sinks now word this row's receipt disclosure identically —
     // the model-facing text (actions/exec.ts's `shape()`) already says
     // "receipt: <path>  (recorded outcome when available)" for BOTH the
@@ -116,7 +116,7 @@ export function renderExecResult(details: ExecDetails, ctx: RenderCtx): string[]
     // different ("status: <path> (appears when it exits)") for `timeout`
     // only, even though the underlying uncertainty is the same shape.
     if (d.receipt) out.push(trim(
-      `${cardDetailIndent(theme.iconStyle)}${theme.fg("muted", `receipt: ${terminalOutput(d.receipt)}  (recorded outcome when available)`)}`,
+      `${cardDetailIndent()}${theme.fg("muted", `receipt: ${terminalOutput(d.receipt)}  (recorded outcome when available)`)}`,
       width, ""));
     const preview = details.preview ?? [];
     const shown = expanded ? preview : preview.slice(-1);
@@ -142,18 +142,18 @@ export function renderExecResult(details: ExecDetails, ctx: RenderCtx): string[]
     meta.push("logs retained");
     out.push(trim(` ${icon} ${theme.fg("muted", meta.join(" · "))}`, width, ""));
     out.push(trim(
-      `${cardDetailIndent(theme.iconStyle)}${theme.fg("muted", `job dir: ${terminalOutput(details.retained.jobDir)}${details.retained.reason ? ` — ${terminalOutput(details.retained.reason)}` : ""}`)}`,
+      `${cardDetailIndent()}${theme.fg("muted", `job dir: ${terminalOutput(details.retained.jobDir)}${details.retained.reason ? ` — ${terminalOutput(details.retained.reason)}` : ""}`)}`,
       width, ""));
     if (details.retained.receipt) {
       out.push(trim(
-        `${cardDetailIndent(theme.iconStyle)}${theme.fg("muted", `receipt: ${terminalOutput(details.retained.receipt)}  (recorded outcome when available)`)}`,
+        `${cardDetailIndent()}${theme.fg("muted", `receipt: ${terminalOutput(details.retained.receipt)}  (recorded outcome when available)`)}`,
         width, ""));
     }
     const preview = details.preview ?? [];
     const shown = expanded ? preview : preview.slice(0, 1);
     out.push(...outputRows(details, ctx, shown));
     const rest = preview.length - shown.length;
-    if (rest > 0) out.push(trim(`${cardDetailIndent(theme.iconStyle)}${theme.fg("muted", `… ${rest} more`)}`, width, ""));
+    if (rest > 0) out.push(trim(`${cardDetailIndent()}${theme.fg("muted", `… ${rest} more`)}`, width, ""));
     return fitResultLines(out, width, expanded, 3);
   }
 
@@ -203,10 +203,10 @@ export function renderExecResult(details: ExecDetails, ctx: RenderCtx): string[]
   const shown = expanded ? preview : preview.slice(0, 1);
   out.push(...outputRows(details, ctx, shown));
   const rest = preview.length - shown.length;
-  if (rest > 0) out.push(trim(`${cardDetailIndent(theme.iconStyle)}${theme.fg("muted", `… ${rest} more`)}`, width, ""));
+  if (rest > 0) out.push(trim(`${cardDetailIndent()}${theme.fg("muted", `… ${rest} more`)}`, width, ""));
   if (details.indexed) {
     out.push(trim(
-      `${cardDetailIndent(theme.iconStyle)}${theme.fg("muted", `indexed ${uiIcon(theme.iconStyle, "arrowRight")} ${details.indexed.source} (${details.indexed.chunks} chunks)`)}`,
+      `${cardDetailIndent()}${theme.fg("muted", `indexed ${uiIcon(theme.iconStyle, "arrowRight")} ${details.indexed.source} (${details.indexed.chunks} chunks)`)}`,
       width, ""));
   }
   return fitResultLines(out, width, expanded, 3);

@@ -125,7 +125,7 @@ describe("card background through the right edge", () => {
       const rows = renderEscalationMessage(message, {}, distinct).render(80);
       checkCard(rows, 80, backgrounds[token]);
       const plain = rows.map(row => stripTerminalSequences(row).replace(/^▌/u, "").trimEnd());
-      expect(plain[1]).toBe(" ◆ escalation · tia-3 · worker");
+      expect(plain[1]).toBe(" ◆  escalation · tia-3 · worker");
       expect(plain[2]).toBe(` ${marker} · short`);
       expect(plain.join("\n")).not.toContain("beb58fc6");
     }

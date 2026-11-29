@@ -1,4 +1,5 @@
 import { createHalfBox } from "./input-band/box.js";
+import { isShippedToolCard, renderCardTitle } from "./input-band/card-title.js";
 import { withClickExpansion } from "./message-click-expansion.js";
 import type { ExtensionAPI, MessageRenderer, Theme } from "@earendil-works/pi-coding-agent";
 import { Text, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component } from "@earendil-works/pi-tui";
@@ -35,9 +36,9 @@ function callCard(
   const count = Array.isArray(args.attachments) ? args.attachments.length : 0;
   if (command === "intercom" && count) details += ` (${count} attachment${count === 1 ? "" : "s"})`;
   const preview = previewText(args.message);
-  const logo = icon(style, "spider");
-  const rows = [` ${theme.fg("toolTitle", logo)} ${theme.fg("toolTitle", theme.bold(command))} · ${theme.fg("muted", details)}`];
-  const indent = cardDetailIndent(style);
+  const { title, pill } = renderCardTitle(theme, command, command, style, { color: "dim", background: "toolPendingBg" });
+  const rows = [` ${title}${pill ? "" : " "}· ${theme.fg("muted", details)}`];
+  const indent = cardDetailIndent();
   if (preview) rows.push(indent + theme.fg("dim", preview));
   return { render: width => fitResultLines(rows, width, true, indent.length), invalidate() {} };
 }
@@ -110,9 +111,8 @@ function resultCard(
     ? ` ${theme.fg(color, `${marker} `)}${theme.fg(failed ? "error" : "text", line)}`
     : `${indent}${theme.fg(failed ? "error" : "text", line)}`);
   if (strippedRoute && route?.alias) {
-    const detailIndent = cardDetailIndent(style);
-    rows.push(detailIndent + theme.fg("dim", `${icon(style, "arrowRight")} ${failed ? "tried" : routeVerb} via ${intercomTerminalText(route.alias)}`));
-    for (const skip of route.skips) rows.push(detailIndent + theme.fg("dim", intercomTerminalText(`${skip.relay} skipped: ${skip.reason}`)));
+    rows.push(indent + theme.fg("dim", `${icon(style, "arrowRight")} ${failed ? "tried" : routeVerb} via ${intercomTerminalText(route.alias)}`));
+    for (const skip of route.skips) rows.push(indent + theme.fg("dim", intercomTerminalText(`${skip.relay} skipped: ${skip.reason}`)));
   }
   if (parseWarning) rows.push(`${indent}${theme.fg("warning", `Structured reply parse issue: ${intercomTerminalText(parseMessage)}`)}`);
   if (command === "intercom" && expanded && details?.reason) {
@@ -138,13 +138,13 @@ class IncomingIntercomCard implements Component {
 
   render(width: number): string[] {
     const { from, message, replyCommand } = this.details;
-    const logo = icon(this.style, "spider");
-    const prefix = cardDetailIndent(this.style).slice(1);
+    const prefix = cardDetailIndent().slice(1);
     const bodyWidth = Math.max(1, width - prefix.length);
     const sender = from.name || from.id.slice(0, 8);
     const machine = from.remote ? from.machineAlias : this.localMachineName;
-    const title = `${this.theme.fg("toolTitle", logo)} ${this.theme.fg("toolTitle", this.theme.bold("intercom"))} · ${this.theme.fg("muted", intercomTerminalText(`from ${sender} · ${machine}`))}`;
-    const lines = [truncateToWidth(title, width, "")];
+    const { title, pill } = renderCardTitle(this.theme, "intercom", "intercom", this.style, { color: "dim", background: "customMessageBg" });
+    const subject = this.theme.fg("muted", intercomTerminalText(`from ${sender} · ${machine}`));
+    const lines = [truncateToWidth(`${title}${pill ? "" : " "}· ${subject}`, width, "")];
     if (this.collapsed) {
       this.collapsedPreview ??= this.bodyText.replace(/\s+/g, " ").trim();
       lines.push(truncateToWidth(prefix + this.theme.fg("text", this.collapsedPreview), width, ""));
@@ -177,7 +177,7 @@ type RegisteredTool = Parameters<ExtensionAPI["registerTool"]>[0];
 export function withIntercomCards(pi: ExtensionAPI, iconStyle: () => IconStyle, localMachineName: string): ExtensionAPI {
   return new Proxy(pi, { get(target, key) {
     if (key === "registerTool") return (tool: RegisteredTool) => {
-      if (tool.name !== "intercom" && tool.name !== "contact_supervisor") return target.registerTool(tool);
+      if (!isShippedToolCard(tool.name) || tool.name === "spider") return target.registerTool(tool);
       const command = tool.name;
       const supervisor = process.env.PI_SUBAGENT_ORCHESTRATOR_TARGET?.trim();
       const wrapped: RegisteredTool = {

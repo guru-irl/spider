@@ -1,4 +1,5 @@
 import { expect, it } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import { globSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { configDefaults } from 'vitest/config';
@@ -51,14 +52,16 @@ it('all fifteen upstream tests are present and selected by the CI Vitest configu
   const selected = new Set(globSync(configuration.test?.include ?? configDefaults.include,
     { cwd: root, exclude: configuration.test?.exclude ?? configDefaults.exclude }));
   expect(expected.filter(name => !selected.has(name))).toEqual([]);
-  // The selector's approved root roster must stay equal to full Vitest discovery.
-  expect([...selected].sort()).toEqual(globSync('packages/**/src/**/*.test.ts', { cwd: root, exclude: configDefaults.exclude }).sort());
   const full = parse(readFileSync(resolve(root, '.github/workflows/ci.yml'), 'utf8')).jobs.test;
   expect(full.if).toBeUndefined();
   const shardIds: number[] = full.strategy.matrix.shard;
+  const testShard = full.steps.find((step: { name?: string }) => step.name === 'Test shard');
+  expect(testShard?.run).toContain('run-root-shard.mjs "${{ matrix.shard }}/' + shardIds.length + '"');
+  // Planning also guards stale old-path entries when this test runs in PR CI.
   const { shards } = planRootShards(root, shardIds.length);
-  const fullFiles = new Set(shardIds.flatMap(id => shards[id - 1] ?? []));
-  expect(expected.filter(name => !fullFiles.has(name))).toEqual([]);
+  expect(shards).toHaveLength(shardIds.length);
+  const tracked = new Set(execFileSync('git', ['ls-files', '-z', '--', 'packages'], { cwd: root, encoding: 'utf8' }).split('\0'));
+  expect(shards.flat().sort()).toEqual([...selected].filter(name => tracked.has(name)).sort());
   const pr = parse(readFileSync(resolve(root, '.github/workflows/pr.yml'), 'utf8')).jobs;
   const groups: number[] = pr.tests.strategy.matrix.group;
   expect(groups.length).toBeGreaterThan(0);

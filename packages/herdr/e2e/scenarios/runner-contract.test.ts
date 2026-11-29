@@ -582,10 +582,17 @@ describe('runner boundary and report', () => {
       { id: 'S54', tier: 'ci', result: 'blocked', evidence: 'S54.json', reason: 'native-input' },
       { id: 'S55', tier: 'ci', result: 'failed', evidence: 'S55.json', reason: 'cleanup failed' },
     ]);
-    expect(matrix).toHaveLength(74);
+    expect(matrix).toHaveLength(75);
     expect(matrix.find((x: { id: string }) => x.id === 'R14').result).toBe('not exercised');
     expect(matrix.find((x: { id: string }) => x.id === 'R18').result).toBe('not exercised');
     expect(matrix.find((x: { id: string }) => x.id === 'R20').result).toBe('not exercised');
+    expect(matrix.find((x: { id: string }) => x.id === 'R21')).toMatchObject({ result: 'not exercised' });
+    const explicit = parseOptions(['--tier', 'headless', '--story', 'R21'], {});
+    expect(explicit.ids).toEqual(['R21']);
+    const exercised = buildMatrix('headless', explicit.ids, [{ id: 'R21', tier: 'headless', result: 'passed', evidence: 'R21.json' }]);
+    expect(complete(exercised, explicit.ids)).toBe(true);
+    const defaults = JSON.parse(readFileSync(new URL('../controls/ci-stories.json', import.meta.url), 'utf8'));
+    expect(defaults.stories).toEqual(['R18', 'R10', 'R11', 'R19']);
     expect(matrix.find((x: { id: string }) => x.id === 'S01').result).toBe('not exercised');
     expect(matrix.find((x: { id: string }) => x.id === 'S56').result).toBe('failed');
     expect(complete(matrix, ['S52'])).toBe(true);

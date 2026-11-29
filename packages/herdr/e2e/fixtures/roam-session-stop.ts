@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Gurupungav Narayanan
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { readFile, readdir, readlink, rename, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,10 +13,13 @@ import { decodeStopMode, readLocalRecord, type ModeRecord } from '../../../roam/
 import type { OwnerGeneration } from '../../../roam/src/relocate/session-stop-types.js';
 import { readSupervisorState } from '../../../subagents/src/durable-child.js';
 import { processStartIdentity } from '../../src/jobs/handoff.js';
+import { parsePaneServiceReply } from '../../src/panes/codec.js';
+import type { PaneServiceReply, PaneServiceRequest } from '../../src/panes/types.js';
 import { inspectIdLock, localBootId } from '../../src/sessions/id-lock.js';
 import { createSessionLeases } from '../../src/sessions/lease.js';
 import type { HcRecord } from '../harness/hc.js';
 import { observe, readObserved } from '../harness/pi.js';
+import { spawnOwned, type OwnedProcess } from '../harness/processes.js';
 import { processStart } from '../harness/resources.js';
 import type { Suite } from '../harness/suite.js';
 import { deadline, waitFor } from '../harness/wait.js';
@@ -61,6 +65,7 @@ export interface SessionStopFixture {
   hub: Machine;
   box: Machine;
   cli(...args: string[]): Promise<CliResult>;
+  pane(request: PaneServiceRequest): Promise<PaneServiceReply>;
   partition(down: boolean): Promise<void>;
   proof(): Promise<StopFixtureProof>;
   checkoutIdentity(): Promise<CheckoutIdentity>;
@@ -124,9 +129,18 @@ SPIDER_E2E_FIXTURE_ROOT=${shellQuote(suite.root)} SPIDER_E2E_HC_REAL=${shellQuot
   const fixture = await relocateFixture(suite, { hubCoreWrapper: wrapper });
   const { hub, box, original } = fixture;
   const { sessionId } = original;
+  const paneLog = suite.ownPath(join(suite.root, 'pane-service.log'));
+  let paneService: OwnedProcess | undefined;
   const close = async () => {
-    try { await partition(false); }
-    finally { await fixture.close(); }
+    try {
+      if (paneService) {
+        try { await paneService.stop(); }
+        finally { await suite.keepEvidence(paneLog); }
+      }
+    } finally {
+      try { await partition(false); }
+      finally { await fixture.close(); }
+    }
   };
   try {
     const sourceBytes = await readFile(original.file);
@@ -147,6 +161,31 @@ SPIDER_E2E_FIXTURE_ROOT=${shellQuote(suite.root)} SPIDER_E2E_HC_REAL=${shellQuot
       const result = { exitCode, stdout, stderr };
       await suite.evidence(`stop-cli-${++cliCalls}.json`, { args, ...result });
       return result;
+    };
+
+    // R20 uses the CLI only. Start the pane service only when R21 requests it.
+    let paneReady: Promise<void> | undefined;
+    async function startPaneService() {
+      await writeFile(suite.ownPath(join(hub.root, 'herdr/config.json')), JSON.stringify({
+        mode: 'core-only', core: { binary: wrapper, config: join(suite.root, 'core.toml') }, globalRoot: hub.root,
+        agentDirectory: hub.agent, shellRc: join(suite.root, 'shellrc'), paneSource: false, machines: [], spaces: [],
+      }), { mode: 0o600 });
+      const service = spawnOwned(suite.ledger, { label: 'stop-pane-service', command: process.execPath,
+        args: [suite.packed.cli, 'panes', 'serve'], env: hub.env, cwd: suite.root, stdio: { log: paneLog } });
+      paneService = service;
+      const claim = suite.ownPath(join(hub.root, 'herdr/panes/service.json'));
+      await waitFor('packed core-only pane service publishes its claim', async () => {
+        if (service.child.exitCode !== null || service.child.signalCode !== null) throw new Error(await readFile(paneLog, 'utf8'));
+        return existsSync(claim);
+      }, Boolean, deadline(20_000));
+    }
+    let paneCalls = 0;
+    const pane: SessionStopFixture['pane'] = async request => {
+      await (paneReady ??= startPaneService());
+      const result = await suite.invoke(process.execPath, [suite.packed.cli, 'panes', 'request', '--json', JSON.stringify(request)], hub.env);
+      await suite.evidence(`stop-pane-${++paneCalls}.json`, { request, ...result });
+      expect(result.exitCode, result.stderr + result.stdout).toBe(0);
+      return parsePaneServiceReply(JSON.parse(result.stdout));
     };
 
     const tracked = new Map<string, OwnerGeneration>();
@@ -309,6 +348,6 @@ SPIDER_E2E_FIXTURE_ROOT=${shellQuote(suite.root)} SPIDER_E2E_HC_REAL=${shellQuot
       if (!found) throw new Error('Missing supervisor scan');
       return found;
     };
-    return { sessionId, hub, box, cli, partition, proof, checkoutIdentity, prompt, supervisorScanAfter, close };
+    return { sessionId, hub, box, cli, pane, partition, proof, checkoutIdentity, prompt, supervisorScanAfter, close };
   } catch (error) { await close(); throw error; }
 }

@@ -25,7 +25,7 @@ Review the preview notes before the first release after a large batch. If the fu
 
 ## Install or verify the release
 
-Follow the [install and update commands](../README.md#install-update-and-remove) in the README. Each release has a versioned tarball and a `guru-irl-spider.tgz` alias with identical bytes. GitHub redirects the latest-release URL to that alias in the newest stable release.
+Follow the [install and update commands](reference.md#install-update-and-remove) in the reference. Each release has a versioned tarball and a `guru-irl-spider.tgz` alias with identical bytes. GitHub redirects the latest-release URL to that alias in the newest stable release.
 
 Pi treats a named tarball URL as an unpinned npm source. `pi update <source>` checks that configured URL for a newer package version and reinstalls it when the version increases. Bare `pi update` updates Pi itself. If you installed from a version-specific URL, run `pi install` with the latest-release URL to switch sources. Pi matches the two sources by package name.
 
@@ -60,3 +60,5 @@ The job builds and checks only the root package. It refuses to publish a version
 The tag supplies the version for the build identity. After the build, CI stamps the package manifest and root lockfile entries in its checkout. It checks the resulting tarball's contents, commit SHA, and version, then passes those bytes to Release. Live releases require the full CI gate. A dry run uses the same compile and package checks without the full test matrix.
 
 Release checks the tarball version against the tag and loads the package Pi installed. It publishes only after both smoke modes succeed. The [`typecheck · test · build`](../.github/workflows/ci.yml) check retains its exact name for branch protection.
+
+`scripts/check-package-files.cjs` checks the file list from `npm pack --json --ignore-scripts`. `scripts/assert-bundle.mjs --package <tarball> --commit <sha>` verifies the packed bytes and clean build identity. The documentation assets in `docs/assets/` do not ship in the package.

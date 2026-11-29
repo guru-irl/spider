@@ -5,6 +5,12 @@ Context-mode uses Elastic License 2.0, the bundled fonts use OFL-1.1, and the
 modified Herdr excerpts use Apache-2.0. Marked includes a BSD-3-Clause notice.
 The remaining upstreams use MIT.
 
+## README banner fonts
+
+- Bebas Neue, copyright 2010 Dharma Type, is licensed under the SIL Open Font License 1.1.
+- CaskaydiaCove Nerd Font is a patched version of Cascadia Code. Both are licensed under the SIL Open Font License 1.1. Nerd Fonts source code is licensed under MIT.
+- The README banner is a PNG rendered with these fonts. The font files are not included.
+
 ## Herdr fonts and themes
 
 - `packages/herdr/assets/fonts/GoogleSansFlex.ttf` is Google Sans Flex.

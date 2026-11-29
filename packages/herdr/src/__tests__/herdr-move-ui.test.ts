@@ -7,7 +7,7 @@ import { projectAgentChildren } from '../../assets/agents/children.js';
 import { panelIpcArgv, parseSessionIpcReply, FEED_DISCONNECT_MS } from '../../assets/shared/feed.js';
 import { HerdrLabelContract } from '../contracts.js';
 
-type Node = { id?: string; scrollbar?: string; scrolling?: boolean; absolute?: boolean; height?: number; marginY?: number; paddingTop?: number; paddingBottom?: number; flexNone?: boolean; mode?: string; textSize?: number; disabled?: boolean; events: Record<string, Function>; items: unknown[] };
+type Node = { id?: string; scrollbar?: string; scrolling?: boolean; scrollHandle?: unknown; absolute?: boolean; height?: number; marginY?: number; paddingTop?: number; paddingBottom?: number; flexNone?: boolean; mode?: string; textSize?: number; disabled?: boolean; events: Record<string, Function>; items: unknown[] };
 const data = new WeakMap<object, Node>();
 function element(): any {
   const node: Node = { events: {}, items: [] };
@@ -23,6 +23,7 @@ function element(): any {
     if (key === 'flex_none') return () => { node.flexNone = true; return proxy; };
     if (key === 'mode') return (mode: string) => { node.mode = mode; return proxy; };
     if (key === 'overflow_y_scroll') return () => { node.scrolling = true; return proxy; };
+    if (key === 'track_scroll') return (handle: unknown) => { node.scrollHandle = handle; return proxy; };
     if (key === 'absolute') return () => { node.absolute = true; return proxy; };
     if (key === 'text_size') return (textSize: number) => { node.textSize = textSize; return proxy; };
     if (key === 'disabled') return (value: boolean) => { node.disabled = value; return proxy; };
@@ -41,10 +42,12 @@ async function popup(propsValue: any, extra: Record<string, unknown> = {}, feeds
   let source = '';
   try { source = await readFile(new URL('../../assets/agents/move-menu.js', import.meta.url), 'utf8'); } catch { /* The missing module is the behavior under test. */ }
   expect(source.length).toBeGreaterThan(0);
-  const calls: any[] = [], closed: string[] = [], overlays: any[] = [], notifications: any[] = [], tasks: Promise<unknown>[] = [];
+  const calls: any[] = [], closed: string[] = [], overlays: any[] = [], notifications: any[] = [], tasks: Promise<unknown>[] = [], scrollRequests: number[] = [];
+  const scrollHandle = { scroll_to_item: (index: number) => scrollRequests.push(index) };
   const props = () => propsValue;
   const palette = { popover: '#161618', foreground: '#eeeeee', muted: '#aaaaaa', dim: '#999999', hover: '#262628', selected: '#29292a', border: '#38383a' };
-  const api: Record<string, any> = { div: element, v_flex: element, h_flex: element, svg: element, Scrollbar: { vertical: (id: string) => { const result = element(); data.get(result)!.scrollbar = id; return result; } }, ...move, panelIpcArgv, parseSessionIpcReply, FEED_DISCONNECT_MS,
+  const api: Record<string, any> = { div: element, v_flex: element, h_flex: element, svg: element,
+    gpuiBase: { ScrollHandle: extra.legacyScroll ? undefined : { new: () => scrollHandle } }, Scrollbar: { vertical: (id: string) => { const result = element(); data.get(result)!.scrollbar = id; return result; } }, ...move, panelIpcArgv, parseSessionIpcReply, FEED_DISCONNECT_MS,
     props, theme: () => palette, spaces: () => [{ id: 's1', name: 'Work', machine: null, tabs: [{ id: 't1', name: 'Current' }, { id: 't2', name: 'Review' }] }, { id: 's2', name: 'Other', machine: null, tabs: [{ id: 't3', name: 'Notes' }] }],
     panes: () => [], terminals: () => [], focused: () => ({ space: 's1', tab: 't1' }),
     run: (name: string, args: unknown) => calls.push({ name, args }), closeOverlay: (id: string) => closed.push(id), openOverlay: (value: unknown) => overlays.push(value), notify: (value: unknown) => notifications.push(value),
@@ -56,7 +59,7 @@ async function popup(propsValue: any, extra: Record<string, unknown> = {}, feeds
   const instance: any = { spiderFeeds: [], reloadSpiderFeeds: async function () { this.spiderFeeds = feeds; } };
   exported.initMoveMenu(instance, cx);
   const drain = async () => { while (tasks.length) await Promise.all(tasks.splice(0)); };
-  return { ...exported, instance, cx, calls, closed, overlays, notifications, drain };
+  return { ...exported, instance, cx, calls, closed, overlays, notifications, drain, scrollRequests, scrollHandle };
 }
 
 async function heightPopup(extra: Record<string, unknown> = {}) {
@@ -101,6 +104,50 @@ it('caps the height of a long tab list', async () => {
   expect(flatten(ui.renderMoveMenu(ui.instance, ui.cx)).find(node => node.scrollbar === 'move-menu-items')?.mode).toBe('scrolling');
   expect(list.flexNone).toBe(true);
   expect(listChildren(list).every(child => child.flexNone)).toBe(true);
+});
+
+it('reveals keyboard-selected tabs past both edges and across wraps', async () => {
+  const ui = await heightPopup({ spaces: () => [
+    { id: 's1', name: 'Work', machine: null, tabs: Array.from({ length: 10 }, (_, i) => ({ id: `a${i}`, name: `A ${i}` })) },
+    { id: 's2', name: 'Other', machine: null, tabs: Array.from({ length: 10 }, (_, i) => ({ id: `b${i}`, name: `B ${i}` })) },
+  ] });
+  byId(ui.renderMoveMenu(ui.instance, ui.cx), 'move-tabs').events.on_click({}, ui.cx);
+  let root = ui.renderMoveMenu(ui.instance, ui.cx);
+  const list = byId(root, 'move-menu-items');
+  expect(list.height).toBe(380);
+  const step = (key: 'down' | 'up', selected: string) => {
+    ui.scrollRequests.length = 0;
+    byId(root, 'move-menu').events.on_key_down({ key }, ui.cx);
+    root = ui.renderMoveMenu(ui.instance, ui.cx);
+    const children = listChildren(byId(root, 'move-menu-items'));
+    const index = children.findIndex(child => child.id === selected);
+    expect(index).toBeGreaterThanOrEqual(0);
+    expect(ui.scrollRequests.at(-1)).toBe(index);
+  };
+  for (let i = 0; i < 10; i++) step('down', `move-tab-a${i}`);
+  for (let i = 0; i < 10; i++) step('down', `move-tab-b${i}`);
+  step('down', 'move-back');
+  step('up', 'move-tab-b9');
+  for (let i = 8; i >= 0; i--) step('up', `move-tab-b${i}`);
+  for (let i = 9; i >= 0; i--) step('up', `move-tab-a${i}`);
+  step('up', 'move-back');
+  expect(list.scrollHandle).toBe(ui.scrollHandle);
+});
+
+it('keeps keyboard selection working when the plain scroll handle is unavailable', async () => {
+  const ui = await heightPopup({ legacyScroll: true, spaces: () => [{ id: 's1', name: 'Work', machine: null,
+    tabs: Array.from({ length: 20 }, (_, i) => ({ id: `t${i}`, name: `Tab ${i}` })) }] });
+  byId(ui.renderMoveMenu(ui.instance, ui.cx), 'move-tabs').events.on_click({}, ui.cx);
+  const root = ui.renderMoveMenu(ui.instance, ui.cx);
+  expect(byId(root, 'move-menu-items').height).toBe(380);
+  const key = byId(root, 'move-menu').events.on_key_down;
+  for (let i = 0; i < 19; i++) key({ key: 'down' }, ui.cx);
+  expect(ui.instance.moveAt).toBe(19);
+  key({ key: 'down' }, ui.cx);
+  expect(ui.instance.moveAt).toBe(0);
+  key({ key: 'up' }, ui.cx);
+  expect(ui.instance.moveAt).toBe(19);
+  expect(ui.scrollRequests).toEqual([]);
 });
 
 it('overlays the move menu scrollbar without reserving width', async () => {

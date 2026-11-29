@@ -83,7 +83,7 @@ for (const [version, sourceBundle] of [['0.1.13', '/Applications/Herdr.app'], ['
       expect(doctor.failures).toEqual([]);
       expect(JSON.parse(await readFile(join(owned.appHome, 'layouts/Spider.json'), 'utf8')).window_blur).toBe(version === '0.1.16' ? true : undefined);
       const checks = [];
-      for (const mod of ['spider-agents', 'spider-spaces', 'spider-pane', 'spider-tabs', 'spider-chrome', 'spider-menu', 'spider-picker', 'spider-panel', ...(version === '0.1.16' ? ['spider-toast'] : [])]) {
+      for (const mod of ['spider-agents', 'spider-spaces', 'spider-pane', 'spider-tabs', 'spider-chrome', 'spider-menu', 'spider-picker', 'spider-panel', 'spider-rail', ...(version === '0.1.16' ? ['spider-toast'] : [])]) {
         const checked = await app.check(join(owned.appHome, 'mods', mod)); checks.push({ mod, ...checked });
         expect(checked.exitCode, checked.stderr).toBe(0);
       }

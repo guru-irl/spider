@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Gurupungav Narayanan
+import { describe, expect, it } from 'vitest';
+import * as data from '../../assets/mods/spider/data.js';
+import type { DockButton } from '../../assets/mods/spider/data.js';
+
+function scene(active = 'files', hidden = true) {
+  const body = { id: 'panel-body', type: 'stack', active, children: ['files', 'changes', 'spider'].map(id => ({ id })) };
+  const panel = { id: 'panel', hidden, children: [body] };
+  const root = { id: 'root', children: [{ id: 'work', children: [panel] }] };
+  const shared = new Map<string, unknown>(), calls: unknown[] = [];
+  const ports = {
+    shared: (key: string) => shared.get(key),
+    setShared(key: string, value: unknown) { shared.set(key, value); calls.push(['shared', key, value]); },
+    run(name: string, args: Record<string, string>) {
+      calls.push([name, args]);
+      if (name === 'layout.select') body.active = args.child!;
+      if (name === 'layout.show') panel.hidden = false;
+      if (name === 'layout.hide') panel.hidden = true;
+    },
+  };
+  const click = (button: DockButton, space = 'a') => {
+    calls.length = 0;
+    data.pressDockButton(root, space, button, ports);
+    return [...calls];
+  };
+  const pressed = (space = 'a') => data.dockPressedButton(root, data.readDockSelection(space, ports.shared));
+  return { root, panel, body, ports, calls, click, pressed };
+}
+const select = (child: string) => ['layout.select', { stack: 'panel-body', child }];
+const show = ['layout.show', { id: 'panel' }], hide = ['layout.hide', { id: 'panel' }];
+const write = (filter: string, space = 'a') => ['shared', `spider.dock-view/${space}`, { view: 'notifications', filter }];
+
+describe('notification rail dock interactions', () => {
+  it('opens unfiltered from closed, collapses filtered Notifications with the bell, and resets on reopen', () => {
+    const s = scene();
+    expect(s.pressed()).toBe(null);
+    expect(s.click('decisions')).toEqual([write('decisions'), select('spider'), show]);
+    expect(s.pressed()).toBe('decisions');
+    expect(s.click('all')).toEqual([hide]);
+    expect(s.pressed()).toBe(null);
+    expect(s.click('all')).toEqual([write('all'), select('spider'), show]);
+    expect(s.pressed()).toBe('all');
+    expect(s.click('all')).toEqual([hide]);
+    expect(s.click('all')).toEqual([select('spider'), show]); // do not rewrite an unchanged filter
+  });
+
+  it('changes filters without a layout command and collapses only the requested active filter', () => {
+    const s = scene();
+    s.click('all');
+    expect(s.click('status')).toEqual([write('status')]);
+    expect(s.pressed()).toBe('status');
+    expect(s.click('decisions')).toEqual([write('decisions')]);
+    expect(s.pressed()).toBe('decisions');
+    expect(s.click('decisions')).toEqual([hide]);
+    expect(s.pressed()).toBe(null);
+    expect(s.click('status')).toEqual([write('status'), select('spider'), show]);
+    expect(s.click('status')).toEqual([hide]);
+  });
+
+  it('switches Files, Changes, Sessions and Notifications without closing the open dock first', () => {
+    const s = scene('files', false);
+    expect(s.pressed()).toBe('files');
+    expect(s.click('changes')).toEqual([select('changes')]);
+    expect(s.pressed()).toBe('changes');
+    expect(s.click('sessions')).toEqual([select('spider')]);
+    expect(s.pressed()).toBe('sessions');
+    expect(s.click('all')).toEqual([write('all')]);
+    expect(s.pressed()).toBe('all');
+    expect(s.click('files')).toEqual([select('files')]);
+    expect(s.click('all')).toEqual([select('spider')]);
+    expect(s.click('sessions')).toEqual([['shared', 'spider.dock-view/a', { view: 'sessions' }]]);
+    expect(s.pressed()).toBe('sessions');
+    expect(s.click('sessions')).toEqual([hide]);
+  });
+
+  it('derives pressed state from restored native layout and the current space without restoring it itself', () => {
+    const s = scene();
+    s.click('status', 'a'); s.click('decisions', 'b');
+    expect(s.pressed('a')).toBe('status'); expect(s.pressed('b')).toBe('decisions');
+    s.panel.hidden = true;
+    expect(s.pressed('a')).toBe(null); expect(s.pressed('b')).toBe(null);
+    s.panel.hidden = false; s.body.active = 'changes';
+    expect(s.pressed('b')).toBe('changes');
+    s.body.active = 'spider';
+    expect(s.pressed('b')).toBe('decisions');
+    expect(s.click('files', '')).toEqual([]);
+  });
+});

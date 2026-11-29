@@ -50,8 +50,8 @@
   {
     "id": "panel-b-run-view-ui",
     "file": "main.js",
-    "anchor": "          .rounded(6).px(4).mx(-4).cursor_pointer().hover(s => s.bg(t.hover)).tab_index(0).tooltip('Open the output')\n          .on_click((_event, cx) => cx.spawn(cx => this.openRun(feed, source, cx)));",
-    "replacement": "          .rounded(6).px(4).mx(-4).tooltip(this.paneRemoteUnavailable(feed) ? 'Owner unavailable' : 'Open the output')\n          .when(!this.paneRemoteUnavailable(feed), e => e.cursor_pointer().hover(s => s.bg(t.hover)).tab_index(0)\n            .on_click((_event, cx) => cx.spawn(cx => this.openRun(feed, source, cx))));"
+    "anchor": "          .px(4).mx(-4).cursor_pointer().hover(s => s.bg(t.hover)).tab_index(0).tooltip('Open the output')\n          .on_click((_event, cx) => cx.spawn(cx => this.openRun(feed, source, cx)));",
+    "replacement": "          .px(4).mx(-4).tooltip(this.paneRemoteUnavailable(feed) ? 'Owner unavailable' : 'Open the output')\n          .when(!this.paneRemoteUnavailable(feed), e => e.cursor_pointer().hover(s => s.bg(t.hover)).tab_index(0)\n            .on_click((_event, cx) => cx.spawn(cx => this.openRun(feed, source, cx))));"
   },
   {
     "id": "panel-b-notification-availability",

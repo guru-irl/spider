@@ -3,7 +3,8 @@
 import { afterEach, expect, test, vi } from 'vitest';
 import { mkdir, readFile, writeFile, readdir, chmod, stat } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
-import { setupHerdr } from '../../../herdr/src/setup/installer.js';
+import { setupHerdr, rollbackHerdr } from '../../../herdr/src/setup/installer.js';
+import { readJournal } from '../../../herdr/src/setup/backup.js';
 import { doctorHerdr } from '../../../herdr/src/setup/doctor.js';
 import { createJobStore } from '../../../herdr/src/jobs/store.js';
 import { monitorFixture, on, program } from '../../../herdr/src/__tests__/herdr-monitor-fixture.js';
@@ -43,6 +44,34 @@ test('setup forwards the tab opt-out and doctor rejects the opposite setting', a
   nodes(layout).find(node => node.id === 'tabs').content.props.autoHideTabs = true;
   await writeFile(path, JSON.stringify(layout));
   expect((await (await f.ports.doctorParts(f.request)).inspect('layout-theme', f.request)).failures).toContainEqual(expect.objectContaining({ code: 'layout-props-mismatch' }));
+});
+
+test('setup owns the rail and its private imports, and rollback removes them without changing stock', async () => {
+  const f = await focusedSetupFixture();
+  const app = f.h.directories.app, stock = join(app, 'layouts/main.json');
+  const main = await readFile(resolve('packages/herdr/src/__tests__/fixtures/herdr-0.1.12/layouts/main.json'));
+  await writeFile(stock, main);
+  await setupHerdr(f.request, f.parts);
+  const layoutPath = join(app, 'layouts/Spider.json'), layout = JSON.parse(await readFile(layoutPath, 'utf8'));
+  expect(layout.children.at(-1)).toMatchObject({ id: 'notification-rail', size: { px: 44 }, radius: 0,
+    content: { mod: 'spider-rail', props: { modId: 'spider-rail', feedRoot: join(f.request.config.globalRoot, 'herdr') } } });
+  const mod = join(app, 'mods/spider-rail');
+  const files = ['main.js', 'mod.json', 'data.js', 'shared/feed.js', 'icons/notifications.svg'];
+  const journal = await readJournal(f.request.journalRoot);
+  for (const file of files) {
+    const path = join(mod, file);
+    expect((await readFile(path)).length).toBeGreaterThan(0);
+    expect(journal.entries.find(entry => entry.path === path)).toMatchObject({ before: null, after: expect.any(String) });
+  }
+  await setupHerdr(f.request, f.parts);
+  expect(JSON.parse(await readFile(layoutPath, 'utf8'))).toEqual(layout);
+  const inspect = (await f.ports.doctorParts(f.request)).inspect;
+  expect((await inspect('mods', f.request)).failures).toEqual([]);
+  expect((await inspect('layout-theme', f.request)).failures).toEqual([]);
+  await rollbackHerdr(f.request, f.parts);
+  expect(await readFile(stock)).toEqual(main);
+  await expect(readFile(layoutPath)).rejects.toMatchObject({ code: 'ENOENT' });
+  for (const file of files) await expect(readFile(join(mod, file))).rejects.toMatchObject({ code: 'ENOENT' });
 });
 
 test('production doctor rejects a missing sidebar agent block', async () => {

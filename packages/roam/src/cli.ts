@@ -26,7 +26,7 @@ import { validFirstBoxPath } from "./provision-first-box";
 import { runProvisionCli } from "./provision-cli";
 import { observeLocalHosting } from "./production-supervisor";
 import { homedir, userInfo } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { isAbsolute, join, posix, resolve } from "node:path";
 import { roamingCliEntry } from "./package-layout";
 import { inspectLocalConsumers, isPendingLaunchDiagnostic, localHubServiceDiagnostics, localPendingMoveDiagnostics, localPendingLaunchDiagnostics, localStoreInventoryDiagnostics, localHostingWarningDiagnostics, localMoveSetupDiagnostics, localPublicationDiagnostics, localPrivateTransferDiagnostics, runLocalDoctor, runLocalStatus } from "./local-diagnostics";
 import { inspectLegacyUpgrade, legacyUpgradeDiagnostic } from "./legacy-upgrade";
@@ -336,7 +336,18 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
       if (!request) return emitOutcome(io, outcome(2, "invalid-arguments"), jsonOutput, "Invalid provisioning arguments.\n");
       const provisionIO = jsonOutput ? { out: io.err, err: io.err } : io;
       const result = await runProvisionCli({ root, ...request }, provisionIO, { bundleUrl: options?.bundleUrl });
-      return jsonOutput ? emitOutcome(io, result, true, undefined, request.enroll ? "first-provision" : undefined) : result.code;
+      if (jsonOutput) return emitOutcome(io, result, true, undefined, request.enroll ? "first-provision" : undefined);
+      if (request.enroll) {
+        const { globalRoot, npmPrefix, node } = request.enroll;
+        const value = safeControlOutcome(result, "first-provision").value as { installedCli?: string } | null;
+        if (value?.installedCli) {
+          const quote = (path: string) => /^[A-Za-z0-9_./@-]+$/.test(path) ? path : `'${path.replace(/'/g, "'\\''")}'`;
+          io.out(`Installed CLI: ${value.installedCli}\n`);
+          io.out(`Run this from a terminal of the box's enrolled Herdr core:\n`);
+          io.out(`SPIDER_GLOBAL_ROOT=${quote(globalRoot)} SPIDER_ROAM_PI=${quote(posix.join(npmPrefix, "bin/pi"))} ${quote(node)} ${quote(value.installedCli)} roam enable\n`);
+        }
+      }
+      return result.code;
     }
     if (control.kind === "forget" && publicConfig) {
       const machine = resolveControlMachine(control.machine, publicConfig);

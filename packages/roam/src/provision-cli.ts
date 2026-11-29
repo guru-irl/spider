@@ -286,7 +286,7 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: { out(text
       const permissionTightenings = saved.permissionTightenings ?? null;
       reportPermissionTightening(permissionTightenings, io.out);
       io.out(`${safe(done!.reason as string)}\n`);
-      reportDestinationEnable(peer.alias, io.out);
+      if (!firstBox) reportDestinationEnable(peer.alias, io.out);
       return { code: 0, reason: done!.reason as string, operationId: firstBox ? operationId : done!.operationId as string, home: null, epoch: null, repairCommand: null,
         value: { hostingReady: saved.hostingReady, permissionTightenings, ...(firstBox ? { installedCli: peer.cli } : {}), ...(repairs !== undefined ? { privateModeRepairs: repairs } : {}) } };
     }
@@ -334,7 +334,7 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: { out(text
     if (!firstBox && ["peer-core-unit-required", "peer-core-unit-ambiguous"].includes(result.reason)) io.err("Set coreUnit on this destination's peer entry in the hub roaming config, then retry.\n");
     if (result.code === 0 && result.value) reportPermissionTightening(result.value.permissionTightenings, io.out);
     (result.code === 0 ? io.out : io.err)(`${safe(result.reason)}\n`);
-    if (result.code === 0) reportDestinationEnable(peer.alias, io.out);
+    if (result.code === 0 && !firstBox) reportDestinationEnable(peer.alias, io.out);
     if (!firstBox) return result;
     const uncertain = result.code === 3 || ["core-unavailable", "machine-not-found", "machine-ambiguous", "cli-timeout", "cli-aborted",
       "cli-exit", "spawn-error", "reply-too-large", "invalid-reply", "provision-lock-unavailable"].includes(result.reason);

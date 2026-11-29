@@ -21,7 +21,7 @@ export default class SpiderPanel extends View {
   // Herdr passes {} to init; the layout's props come only from props().
   init(_props, cx) {
     const config = props();
-    this.config = config; this.feeds = []; this.errors = []; this.expanded = new Set(); this.pendingActions = new Set(); this.closed = false;
+    this.config = config; this.feeds = []; this.liveOwners = new Set(); this.errors = []; this.expanded = new Set(); this.pendingActions = new Set(); this.closed = false;
     this.coreId = ''; this.machineIds = new Map();
     // What the body shows: the home list, the Memories view, or one session's view.
     this.view = { kind: 'home' };
@@ -124,9 +124,16 @@ export default class SpiderPanel extends View {
       cx.notify();
     } catch { /* Shared state is optional. */ }
   }
+  panelModel(now) {
+    try {
+      const allSpaces = spaces();
+      return projectSpacePanel(this.feeds, selectedSpace(allSpaces), now, { dismissed: this.dismissed ?? new Map(),
+        scope: { spaces: allSpaces, panes: panes(), terminals: herdr.terminals(), liveOwners: this.liveOwners } });
+    } catch { return projectSpacePanel(this.feeds, null, now); }
+  }
   updateBadge() {
     if (this.closed || herdr.checking?.() || typeof herdr.setBadge !== 'function') return;
-    const count = notificationBadge(projectNotifications(this.feeds, Date.now()), this.dismissed), badge = count ? String(count) : null;
+    const count = notificationBadge(this.panelModel(Date.now()).notifications, this.dismissed), badge = count ? String(count) : null;
     let generation; try { generation = shared('spider.notifications.badgeGeneration'); } catch { generation = null; }
     if (badge !== this.lastBadge || generation !== this.badgeGeneration) {
       this.lastBadge = badge; this.badgeGeneration = generation;
@@ -204,14 +211,16 @@ export default class SpiderPanel extends View {
     if (this.reloading) { this.pendingReload = true; return false; }
     this.reloading = true; this.pendingReload = false; this.reloadAt = Date.now(); let success = false;
     try {
-      const snapshot = await this.reader.read();
+      const ownerTerminals = panes().map(pane => pane.terminal).filter(Boolean);
+      const ownerPids = Object.fromEntries(herdr.terminals().filter(terminal => terminal.state === 'live' && Number.isSafeInteger(terminal.pid) && terminal.pid > 0).map(terminal => [terminal.address, terminal.pid]));
+      const snapshot = await this.reader.read({ ownerTerminals, ownerPids });
       if (this.closed) return false;
-      this.feeds = snapshot.feeds; this.soundSnapshotReady = !snapshot.errors.some(error => error.source === 'sessions');
+      this.feeds = snapshot.feeds; this.liveOwners = snapshot.liveOwners ?? new Set(); this.soundSnapshotReady = !snapshot.errors.some(error => error.source === 'sessions');
       this.errors = [...snapshot.errors.map(error => ({...error,scope:error.source === 'sessions' ? 'sessions' : 'feed',updatedAt:Date.now()})), ...this.runtimeErrors()];
       this.syncDismissed(); this.syncSoundProblem(cx);
       this.dismissed = pruneDismissed(this.dismissed, projectNotifications(this.feeds, Date.now()), Date.now());
       this.saveDismissed(); this.updateBadge(); this.observeSounds(cx); success = true;
-    } catch (error) { this.errors = [{ source: 'sessions', scope: 'sessions', message: String(error.message), updatedAt: Date.now() }, ...this.runtimeErrors()]; }
+    } catch (error) { this.liveOwners = new Set(); this.updateBadge(); this.errors = [{ source: 'sessions', scope: 'sessions', message: String(error.message), updatedAt: Date.now() }, ...this.runtimeErrors()]; }
     finally { this.reloading = false; }
     if (!this.closed) cx.notify();
     return success;
@@ -584,8 +593,7 @@ export default class SpiderPanel extends View {
     if (this.configProblem) return root
       .child(h_flex().h(40).flex_none().px(16).items_center().child(div().flex_1()).child(close))
       .child(v_flex().id('spider-scroll').flex_1().min_h(0).overflow_y_scrollbar().px(16).pb(12).child(this.configState(this.configProblem)));
-    let space = null; try { space = selectedSpace(spaces()); } catch { space = null; }
-    const model = projectSpacePanel(this.feeds, space, now, { dismissed: this.dismissed ?? new Map() });
+    const model = this.panelModel(now);
     const count = model.notifications.length, problems = describePanelProblems(this.errors);
     const home = this.view.kind === 'home';
     return root

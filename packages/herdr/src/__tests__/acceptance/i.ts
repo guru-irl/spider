@@ -120,18 +120,24 @@ export async function runPanelScene<T = string[]>(body: string, fixture: Session
         for(const [index,text] of legacy.feeds.entries()) {
           const feed=codec.parseFeed(text);
           if(!feed){errors.push({source:legacy.sources?.[index]??'session feed',message:'Unavailable: invalid feed'});continue;}
-          const entry={source:feed.sessionId,stamp:String(index),updatedAt:feed.updatedAt};entries.push(entry);changes.push({...entry,feed});
+          const requested=JSON.parse(options.body).ownerTerminals??[];
+          const entry={source:feed.sessionId,stamp:String(index),updatedAt:feed.updatedAt,ownerLive:feed.lifecycle==='live'&&requested.includes(feed.owner.terminal.address)};entries.push(entry);changes.push({...entry,feed});
         }
         return {ok:true,json:async()=>({version:1,entries,changes,errors})};
       } });
       const tasks = [], timers = [], commands = [], notifications = [], sounds = [], persisted = new Map();
       const props = { feedRoot: '/fixture/feeds', cliPath: '/fixture/cli.mjs', nodePath: '/fixture/node', configPath: '/fixture/config.json', modId: 'spider-test' };
       const files = [${JSON.stringify(JSON.stringify(fixture))}];
+      const sceneFeeds=()=>files.flatMap(text=>{try{return [JSON.parse(text)];}catch{return [];}});
+      const sceneSpaces=()=>globalThis.sceneSpaces??[{id:'scene',name:'Scene',active:true}];
+      const sceneSpace=feed=>sceneSpaces().find(space=>space.id===feed.placement?.spaceId)?.id??sceneSpaces()[0]?.id??'scene';
+      const sceneTab=id=>'scene-tab:'+id;
       const api = { props: () => props, theme: () => ({foreground: '#fff', dim: '#aaa', background: '#161618', hover: '#242426', selected: '#2a2a2c'}),
         exec: async () => ({code: 0, stdout: JSON.stringify({feeds: files, errors: []}), stderr: ''}),
         layout: () => ({ id: 'spider', content: { mod: props.modId } }), playSound: name => sounds.push(name),
-        focused: () => null, agents: () => [], terminals: () => [], machines: () => [],
-        panes: () => [], spaces: () => globalThis.sceneSpaces ?? [], readTextFile: async () => null, watchFolder: async () => new Promise(() => {}), run: (name,args) => { commands.push({name,args}); },
+        focused: () => null, agents: () => [], terminals: () => sceneFeeds().map(feed=>({address:feed.owner.terminal.address,state:'live',labels:{}})), machines: () => [],
+        panes: () => sceneFeeds().map(feed=>({pane:'scene-pane:'+feed.sessionId,terminal:feed.owner.terminal.address,tab:sceneTab(sceneSpace(feed))})),
+        spaces: () => sceneSpaces().map(space=>({...space,tabs:space.tabs??[{id:sceneTab(space.id)},{id:'t1'}]})), readTextFile: async () => null, watchFolder: async () => new Promise(() => {}), run: (name,args) => { commands.push({name,args}); },
         shared: k => persisted.get(k), setShared: (k,v) => persisted.set(k,v), notify: n => notifications.push(n), nextCommand: async () => new Promise(() => {}) };
       const cx = {spawn: f => {const p=f(cx);p.cancel=()=>{};tasks.push(p);return p;},notify:()=>{},focus_handle:()=>({focus(){}}),timer:{every:(n,f)=>{const timer={n,f,cancelled:false,cancel(){this.cancelled=true;}};timers.push(timer);return timer;}}};
       const fake = (id,values)=>new vm.SyntheticModule(Object.keys(values),function(){for(const [k,v]of Object.entries(values))this.setExport(k,v);},{context,identifier:id});

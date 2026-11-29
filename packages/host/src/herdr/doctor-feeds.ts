@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { execFileSync } from 'node:child_process';
 import { constants } from 'node:fs';
 import { lstat, open } from 'node:fs/promises';
-import { basename, dirname, join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { invokeCli } from '@spider/herdr/client/hc';
 import { HerdrError, object, parseTerminal } from '@spider/herdr/client/parse';
 import type { CoreIdentity, Owner, SessionFeed, TerminalId, TerminalIdentity } from '@spider/herdr/contracts';
 import { sessionFeedIsFresh } from '@spider/herdr/feed/freshness';
 import { createSessionIpcClient } from '@spider/herdr/feed/ipc-client';
 import { MAX_FEED_BYTES } from '@spider/herdr/feed/publisher';
-import { observeFeedWriter } from '@spider/herdr/feed/writer';
+import { observeFeedWriter, writerOwnsFeed } from '@spider/herdr/feed/writer';
+import { liveOwnerPresence, ownerPresence, processTree } from '@spider/herdr/feed/owner-liveness';
 import { createTerminalRegistry, terminalSafeText } from '@spider/herdr/sessions/registry';
 import type { DoctorFailure, DoctorInformation, DoctorParts } from '@spider/herdr/setup/doctor';
 import { parseFeed } from '../../../herdr/assets/shared/feed.js';
@@ -37,35 +37,6 @@ async function readTerminal(binary: string, env: Readonly<NodeJS.ProcessEnv>, co
     const pid = raw.pid;
     return typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 0 ? { kind: 'live', pid } : { kind: 'unavailable' };
   } catch (error) { return { kind: error instanceof HerdrError && error.code === 'not_found' ? 'removed' : 'unavailable' }; }
-}
-
-function processTree() {
-  // Read once. A failed or partial probe does not establish an idle shell.
-  try {
-    const rows = new Map<number, { parent: number; command: string }>();
-    const parents = new Set<number>();
-    const output = execFileSync('ps', ['-axo', 'pid=,ppid=,comm='], { encoding: 'utf8', env: { ...process.env, LC_ALL: 'C' }, timeout: 1000, maxBuffer: 4 * 1024 * 1024 });
-    for (const line of output.trim().split('\n')) {
-      const match = /^\s*([1-9]\d*)\s+(\d+)\s+(\S.*)$/.exec(line);
-      if (!match || rows.has(Number(match[1]))) return null;
-      const parent = Number(match[2]);
-      rows.set(Number(match[1]), { parent, command: basename(match[3]) });
-      parents.add(parent);
-    }
-    return {
-      idleShell(pid: number) {
-        return /^(?:-)?(?:bash|csh|dash|fish|ksh|sh|tcsh|zsh)$/.test(rows.get(pid)?.command ?? '') && !parents.has(pid);
-      },
-      contains(root: number, pid: number) {
-        const seen = new Set<number>();
-        for (let cursor = pid; rows.has(cursor) && !seen.has(cursor); cursor = rows.get(cursor)!.parent) {
-          if (cursor === root) return true;
-          seen.add(cursor);
-        }
-        return false;
-      },
-    };
-  } catch { return null; }
 }
 
 async function observeOwners(root: string, binary: string, env: Readonly<NodeJS.ProcessEnv>, identity: () => Promise<CoreIdentity>) {
@@ -103,10 +74,8 @@ async function observeOwners(root: string, binary: string, env: Readonly<NodeJS.
     let writer = writers.get(owner.sessionId);
     if (!writer) { writer = await observeFeedWriter(root, owner.sessionId); writers.set(owner.sessionId, writer); }
     const matchingWriter = writer.kind !== 'unknown' && writer.generation && !writer.generation.includes('\0') && writer.generation === owner.generation ? writer : null;
-    const records = presence?.filter(p => p.kind === 'top-level' && p.sessionId === owner.sessionId &&
-      p.sessionFile === owner.sessionFile && p.hcAddress === id.address);
-    const writerOwnsTerminal = terminal.kind === 'live' && matchingWriter?.kind === 'alive' &&
-      records?.some(p => p.pid === matchingWriter.pid && p.startIdentity === matchingWriter.startIdentity);
+    const records = presence ? ownerPresence(owner, presence) : undefined;
+    const writerOwnsTerminal = terminal.kind === 'live' && writerOwnsFeed(owner, writer, records ?? []);
     if (writerOwnsTerminal) provenWriter.set(owner.sessionId, owner);
     candidates.push({ owner, terminal, matchingWriter, records, writerOwnsTerminal });
   }
@@ -135,13 +104,7 @@ async function observeOwners(root: string, binary: string, env: Readonly<NodeJS.
     // Independently bound live presence still requires a feed, even when the writer
     // record cannot corroborate it. Never use session.json to decide it is an owner.
     if (terminal.kind === 'live' && records?.length) {
-      let livePresence = false;
-      for (const record of records) {
-        const observed = await inventory.probe(record.pid);
-        if (observed.kind === 'live' && observed.startIdentity === record.startIdentity &&
-            (terminal.pid === record.pid || processes()?.contains(terminal.pid, record.pid))) { livePresence = true; break; }
-      }
-      if (livePresence) {
+      if (await liveOwnerPresence(terminal.pid, records, inventory.probe, processes)) {
         active.push(owner);
         unavailable(`${name}: live top-level presence was verified, but matching writer provenance was not.`);
         continue;

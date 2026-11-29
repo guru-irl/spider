@@ -25,7 +25,13 @@ export interface SessionFacts {
   id: SessionId; name: string; state: string; live: number; openTodos: number; facts: SessionFact[]; cost: string | null;
   todos: TodoSummary[]; moreTodos: number; triggers: { name: string; next: string }[];
 }
-export interface PanelExtras { dismissed?: ReadonlyMap<string, number> | ReadonlySet<string> }
+export interface PanelScope {
+  spaces: readonly { id: string; tabs: readonly { id: string }[] }[];
+  panes: readonly { terminal: string | null; tab: string }[];
+  terminals: readonly { address: string; state: string; labels?: Record<string, string> }[];
+  liveOwners: ReadonlySet<string>;
+}
+export interface PanelExtras { dismissed?: ReadonlyMap<string, number> | ReadonlySet<string>; scope?: PanelScope }
 export interface MemoryReviewRow extends ApprovalSummary { key: string; scopeLabel: string }
 export interface SessionView {
   id: SessionId; name: string; state: 'live' | 'closed' | 'disconnected'; todos: TodoSummary[]; done: number; moreRuns: number;

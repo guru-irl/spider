@@ -40,15 +40,16 @@ describe('intentional notification projection', () => {
     expect(data.projectSessionFacts(source, now).state).toBe('blocked');
   });
 
-  it('orders explicit urgency and shows notices from another space', () => {
+  it('orders explicit urgency and hides other spaces in the panel', () => {
     const a = feed('local'), b = feed('other', 'space-b');
     a.notifications = [notice(a, 'low', 'low'), notice(a, 'attention', 'attention')]; b.notifications = [notice(b, 'urgent', 'urgent')];
     const items = data.projectNotifications([a, b], now) as any[];
     expect(items.map(item => item.urgency)).toEqual(['urgent', 'attention', 'low']);
     expect(items.map(item => item.key)).toEqual(['intentional:other:urgent', 'intentional:local:attention', 'intentional:local:low']);
     expect(data.notificationText(items[0])).toContain('Choose a fix');
-    const panel = data.projectSpacePanel([a, b], { id: 'space-a', name: 'A' }, now);
-    expect(panel.notifications).toHaveLength(3);
+    const scope = { spaces: [{ id: 'space-a', tabs: [{ id: 'tab-a' }] }], panes: [{ terminal: 'local', tab: 'tab-a' }], terminals: [{ address: 'local', state: 'live', labels: {} }], liveOwners: new Set(['local', 'other']) };
+    const panel = data.projectSpacePanel([a, b], { id: 'space-a', name: 'A' }, now, { scope });
+    expect(panel.notifications).toHaveLength(2);
     expect(panel.sessions.map(session => session.id)).toEqual(['local']);
   });
 
@@ -416,13 +417,14 @@ it('renders a neutral intentional card named for its owner and does not dismiss 
 
 it('0.1.16 opens a notification clicked during a feed reload', async () => {
   const panelSource = patchedPanelSource();
-  const h = panelHost({ parked: true, configured: true, panelSource });
+  const h = panelHost({ configured: true, panelSource });
   await h.ready; await h.drain();
   let release!: () => void;
   h.state.readGate = new Promise<void>(resolve => { release = resolve; });
   const reload = h.view.reload(h.cx);
   const row = byId(h.view.render(h.cx), 'need-intentional:owner:notice-1');
   row.events.on_click({}, h.cx);
+  h.state.panes = []; h.state.agents = [];
   await Promise.resolve();
   h.state.readGate = null; release();
   await reload; await h.drain();
@@ -473,6 +475,7 @@ it.each(['0.1.13', '0.1.16', '0.1.18'])('%s restores remote actions on snapshot 
   const source = h.state.feeds[0], address = 'box-1.invalid/owner';
   source.owner.terminal.address = address; source.owner.terminal.coreId = 'remote-core'; source.owner.cwd = '/home/fixture';
   h.state.terms = [{ address, parent: null, labels: {}, state: 'live', status: 'working' }];
+  h.state.panes = [{ pane: 'box-1.invalid/pane', terminal: address, tab: 'tab-a' }];
   h.herdr.machines = () => [{ name: 'box-1.invalid', layout: 'ready' }];
   h.herdr.hc = async (args: string[]) => ({ code: 0, stdout: JSON.stringify(args[0] === 'server' ? { core: { id: 'core' } } : { machines: [{ name: 'box-1.invalid', id: 'remote-core', state: 'connected' }] }) });
   try {
@@ -525,6 +528,7 @@ it.each(['0.1.13', '0.1.16'])('%s routes remote session and viewer actions throu
   const feed = h.state.feeds[0]; feed.owner.terminal.address = address; feed.owner.terminal.coreId = 'remote-core';
   feed.runs = { rows: [{ id: 'run-one', ownerSessionId: 'owner', name: 'Child', status: 'running', childMode: 'rpc', canSteer: true, startedAt: Date.now(), finishedAt: null, viewer: 'box-1.invalid/viewer', result: null }], total: 1, truncated: false };
   h.state.terms = [{ address, parent: null, labels: {}, state: 'live', status: 'working' }];
+  h.state.panes = [{ pane: 'box-1.invalid/pane', terminal: address, tab: 'tab-a' }];
   h.herdr.machines = () => [{ name: 'box-1.invalid', layout: 'ready' }];
   h.herdr.hc = async (args: string[]) => ({ code: 0, stdout: JSON.stringify(args[0] === 'server' ? { core: { id: 'core' } } : { machines: [{ name: 'box-1.invalid', id: 'remote-core', state: 'connected' }] }) });
   try {
@@ -555,19 +559,19 @@ it.each(['0.1.13', '0.1.16'])('%s keeps core-qualified local session focus when 
   } finally { await h.view.close(); }
 });
 
-it('an unconfigured remote notification still opens natively', async () => {
+it('an unconfigured remote notification focuses its visible pane', async () => {
   const h = panelHost({ parked: true, panelSource: patchedPanelSource(), navigation: patchedNavigation() });
   const address = 'box-1.invalid/owner', source = h.state.feeds[0];
   source.owner.terminal.address = address; source.owner.terminal.coreId = 'remote-core';
   h.state.terms = [{ address, parent: null, labels: {}, state: 'live', status: 'working' }];
+  h.state.panes = [{ pane: 'box-1.invalid/pane', terminal: address, tab: 'tab-a' }];
   h.herdr.machines = () => [{ name: 'box-1.invalid', layout: 'ready' }];
   h.herdr.hc = async (args: string[]) => ({ code: 0, stdout: JSON.stringify(args[0] === 'server' ? { core: { id: 'core' } } : { machines: [{ name: 'box-1.invalid', id: 'remote-core', state: 'connected' }] }) });
   try {
     await h.ready; await h.drain();
     const row = byId(h.view.render(h.cx), 'need-intentional:owner:notice-1');
     expect(row?.events.on_click).toBeDefined(); row.events.on_click({}, h.cx); await h.drain();
-    const args = h.calls.find(call => call[0] === 'exec' && call[2].includes('--request'))?.[2];
-    expect(JSON.parse(args[args.indexOf('--request') + 1])).toMatchObject({ op: 'openSession', generation: 'g' });
+    expect(h.calls).toContainEqual(['run', 'pane.focus', { pane: 'box-1.invalid/pane' }]);
   } finally { await h.view.close(); }
 });
 
@@ -660,6 +664,8 @@ it('explains a restarted local core and a disconnected remote machine', async ()
   expect(flatten(local.view.render(local.cx)).some(node => node.items?.some((part: unknown) => typeof part === 'string' && part.includes("This computer's Herdr restarted; reopen the session")))).toBe(true);
   await local.view.close();
   const remote = panelHost(); remote.state.feeds[0].owner.terminal.address = 'box.invalid/owner'; remote.state.feeds[0].owner.terminal.coreId = 'remote-core';
+  remote.state.terms = [{ address: 'box.invalid/owner', parent: null, labels: {}, state: 'live', status: 'working' }];
+  remote.state.panes = [{ pane: 'box.invalid/pane', terminal: 'box.invalid/owner', tab: 'tab-a' }];
   remote.herdr.hc = async (args: string[]) => ({ code: 0, stdout: JSON.stringify(args[0] === 'server' ? { core: { id: 'core' } } : { machines: [{ name: 'box.invalid', id: 'remote-core', state: 'disconnected' }] }) });
   await remote.ready; await remote.drain();
   byId(remote.view.render(remote.cx), 'need-intentional:owner:notice-1').events.on_click({}, remote.cx); await remote.drain();
@@ -668,14 +674,15 @@ it('explains a restarted local core and a disconnected remote machine', async ()
   await remote.view.close();
 });
 
-it('reopens a parked primary using the freshly read generation, once for a double click', async () => {
-  const h = panelHost({ parked: true }); await h.ready; await h.drain();
+it('reopens a primary parked during activation using the freshly read generation, once for a double click', async () => {
+  const h = panelHost(); await h.ready; await h.drain();
   let entered!: () => void, release!: () => void;
   const started = new Promise<void>(resolve => { entered = resolve; }), gate = new Promise<void>(resolve => { release = resolve; });
   h.state.feeds[0].generation = 'g2'; h.state.feeds[0].owner.generation = 'g2';
   h.state.reply = async (request: any) => { entered(); await gate; return { code: 0, stdout: JSON.stringify({ ok: true, op: request.op, terminal: 'owner' }) }; };
   try {
     const body = byId(h.view.render(h.cx), 'need-intentional:owner:notice-1');
+    h.state.panes = []; h.state.agents = [];
     body.events.on_click({}, h.cx); await started; body.events.on_click({}, h.cx);
     const execs = h.calls.filter(call => call[0] === 'exec'); expect(execs).toHaveLength(1);
     const args = execs[0][2], request = JSON.parse(args[args.indexOf('--request') + 1]);
@@ -694,9 +701,11 @@ it('opens a retained child run and reports an old primary endpoint without repla
   const args = h.calls.find(call => call[0] === 'exec')[2];
   expect(JSON.parse(args[args.indexOf('--request') + 1])).toMatchObject({ op: 'openRun', runId: 'run-1' });
   expect(h.calls).toContainEqual(['run', 'pane.focus', { terminal: 'viewer' }]); await h.view.close();
-  const old = panelHost({ parked: true }); await old.ready; await old.drain();
+  const old = panelHost(); await old.ready; await old.drain();
   old.state.reply = async () => ({ code: 0, stdout: JSON.stringify({ ok: false, code: 'unknown-op', message: 'unknown-op' }) });
-  byId(old.view.render(old.cx), 'need-intentional:owner:notice-1').events.on_click({}, old.cx); await old.drain();
+  const row = byId(old.view.render(old.cx), 'need-intentional:owner:notice-1');
+  old.state.panes = []; old.state.agents = [];
+  row.events.on_click({}, old.cx); await old.drain();
   expect(old.view.errors.some((error: any) => /\/reload/.test(error.message))).toBe(true);
   expect(old.calls.filter(call => call[0] === 'run')).toEqual([]); await old.view.close();
 });

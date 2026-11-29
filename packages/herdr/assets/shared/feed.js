@@ -142,25 +142,26 @@ export function createFeedReader(config, ports) {
     return starting;
   };
   return {
-    async read() {
+    async read(options = {}) {
       const target = connection ?? await connect();
       try {
         const known = Object.fromEntries([...cache].map(([source, value]) => [source, value.stamp]));
-        const snapshot = await request(target, 'snapshot', { known });
+        const snapshot = await request(target, 'snapshot', { known, ...(options.ownerTerminals ? { ownerTerminals: options.ownerTerminals, ownerPids: options.ownerPids ?? {} } : {}) });
         if (closed) throw new Error('Feed reader closed');
         if (snapshot?.version !== 1 || !Array.isArray(snapshot.entries) || snapshot.entries.length > 4096 || !Array.isArray(snapshot.changes) || snapshot.changes.length > 4096 || !Array.isArray(snapshot.errors) || snapshot.errors.length > 256) throw new Error('Invalid feed snapshot');
-        const values = new Map(cache), next = new Map(), feeds = [];
+        const values = new Map(cache), next = new Map(), feeds = [], liveOwners = new Set();
         for (const change of snapshot.changes) {
           if (typeof change?.source !== 'string' || typeof change.stamp !== 'string' || change.feed?.version !== 1 || change.feed.sessionId !== change.source) throw new Error('Invalid feed snapshot');
           values.set(change.source, { stamp: change.stamp, feed: change.feed });
         }
         for (const entry of snapshot.entries) {
           const value = values.get(entry?.source);
-          if (!value || value.stamp !== entry.stamp || !Number.isSafeInteger(entry.updatedAt) || entry.updatedAt < 0 || next.has(entry.source)) throw new Error('Invalid feed snapshot');
+          if (!value || value.stamp !== entry.stamp || !Number.isSafeInteger(entry.updatedAt) || entry.updatedAt < 0 || next.has(entry.source) || entry.ownerLive !== undefined && typeof entry.ownerLive !== 'boolean') throw new Error('Invalid feed snapshot');
           next.set(entry.source, value); feeds.push({ ...value.feed, updatedAt: entry.updatedAt });
+          if (entry.ownerLive === true) liveOwners.add(entry.source);
         }
         for (const error of snapshot.errors) if (typeof error?.source !== 'string' || typeof error.message !== 'string') throw new Error('Invalid feed snapshot');
-        cache = next; failures = 0; retryAt = 0; return { feeds, errors: snapshot.errors };
+        cache = next; failures = 0; retryAt = 0; return { feeds, errors: snapshot.errors, ...(options.ownerTerminals ? { liveOwners } : {}) };
       } catch (error) {
         if (connection === target) {
           connection = null;

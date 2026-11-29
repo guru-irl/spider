@@ -73,12 +73,14 @@ export function installDecisionDelivery(
     if (!current(state) || state.attempt) return;
     const ctx = state.session.ctx;
     if (!hasDecisionUi(ctx) || typeof pi.sendMessage !== "function" || typeof ctx.isIdle !== "function") return;
+    const running = ctx.signal !== undefined;
+    if (!running && !ctx.isIdle()) return; // Manual compaction is busy but cannot take a steer.
     let head: AnsweredDecision | undefined;
     try { [head] = reconcile(state); }
     catch { notifyFailure(state, "Could not read saved decision answers. Run /doctor."); return; }
     if (!head) return;
     state.attempt = { kind: "sending", decision: head };
-    try { pi.sendMessage(makeDecisionMessage(head), ctx.isIdle() ? { triggerTurn: true } : { deliverAs: "steer" }); }
+    try { pi.sendMessage(makeDecisionMessage(head), running ? { deliverAs: "steer" } : { triggerTurn: true }); }
     catch { fail(state, head); }
   }
   function wake(): void {
@@ -90,9 +92,15 @@ export function installDecisionDelivery(
       drive(state);
     });
   }
-  function boundary(ctx: ExtensionContext, settled: boolean, aborted = false): void {
+  function stateFor(ctx: ExtensionContext): Activation | undefined {
     const state = activation;
-    if (!state || !current(state) || sessionIdOf(ctx) !== state.session.sessionId || state.attempt?.kind !== "sending") return;
+    if (state && current(state) && sessionIdOf(ctx) === state.session.sessionId) return state;
+  }
+  function boundary(ctx: ExtensionContext, settled: boolean, aborted = false): void {
+    const state = stateFor(ctx);
+    if (!state) return;
+    if (!state.attempt && settled) wake();
+    if (state.attempt?.kind !== "sending") return;
     const { decision } = state.attempt;
     try { reconcile(state); }
     catch { fail(state, decision); return; }
@@ -117,6 +125,14 @@ export function installDecisionDelivery(
     pi.on("session_shutdown", reset),
     pi.on("context", (_event, ctx) => { boundary(ctx, false); }),
     pi.on("agent_settled", (event, ctx) => { boundary(ctx, true, event.aborted); }),
+    pi.on("session_compact", (_event, ctx) => {
+      const state = stateFor(ctx);
+      if (!state) return;
+      try { reconcile(state); }
+      catch { notifyFailure(state, "Could not read saved decision answers. Run /doctor."); return; }
+      wake();
+    }),
+    pi.on("session_compact_failed", (_event, ctx) => { if (stateFor(ctx)) wake(); }),
   ];
   return {
     wake,

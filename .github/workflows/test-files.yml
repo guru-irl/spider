@@ -75,6 +75,7 @@ jobs:
         env:
           FILES: ${{ inputs.files }}
           REPEAT: ${{ inputs.repeat }}
+          SPARSE_INSPECTION_TIMING: '1'
         run: |
           status=0
           for i in $(seq 1 "$REPEAT"); do

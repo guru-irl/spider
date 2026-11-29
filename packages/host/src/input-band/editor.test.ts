@@ -1,5 +1,5 @@
 import { CustomEditor, Theme, type ExtensionAPI, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
-import { CURSOR_MARKER, KeybindingsManager, TUI_KEYBINDINGS, renderFakeCursor, stripTerminalSequences, visibleWidth, type EditorTheme, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
+import { Container, CURSOR_MARKER, KeybindingsManager, ScrollView, Text, TUI_KEYBINDINGS, TuiAltScreen, VStack, renderFakeCursor, stripTerminalSequences, visibleWidth, type EditorTheme, type Terminal, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DEFAULTS } from "../control.js";
 import { CONFIG_SCHEMA } from "@spider/ui";
@@ -149,26 +149,93 @@ describe("input band", () => {
     expect(e.getCursor()).toEqual({ line: 0, col: 1 });
   });
 
-  it("indents the autocomplete menu below the band and still accepts a click", async () => {
-    const e = editor("/te");
+  async function showMenu(e: CustomEditor) {
     e.setAutocompleteProvider({
       getSuggestions: async () => ({ prefix: "/te", items: [{ value: "/test", label: "/test" }, { value: "/temp", label: "/temp" }] }),
       applyCompletion: (_lines, _line, _col, entry) => ({ lines: [entry.value], cursorLine: 0, cursorCol: entry.value.length }),
     });
     e.handleInput("\t");
     await vi.waitFor(() => expect(e.isShowingAutocomplete()).toBe(true));
+  }
+
+  it("renders the indented menu above the band in order and keeps the cursor marker on the input", async () => {
+    const e = editor("/te");
+    await showMenu(e);
     const rows = e.render(40);
-    expect(plain(rows)[2]).toMatch(/^▘▀+$/u);
-    const option = plain(rows).findIndex(row => row.includes("/temp"));
-    expect(option).toBeGreaterThan(2);
-    expect(rows[option].startsWith("  ")).toBe(true);
-    expect(rows[option]).not.toContain(STRIP);
-    expect(e.handleMouse(click(0, option, 40, rows.length))).toBeUndefined();
+    const rendered = plain(rows);
+    const test = rendered.findIndex(row => row.includes("/test"));
+    const temp = rendered.findIndex(row => row.includes("/temp"));
+    const top = rendered.findIndex(row => /^▖▄+$/u.test(row));
+    expect(test).toBe(0);
+    expect(temp).toBe(1);
+    expect(top).toBeGreaterThan(temp);
+    expect(rows[test].startsWith("  ")).toBe(true);
+    expect(rows[temp]).not.toContain(STRIP);
+    expect(rows.findIndex(row => row.includes(CURSOR_MARKER))).toBe(top + 1);
+    expect(rendered[top + 1]).toContain("/te");
+    expect(rendered[top + 2]).toMatch(/^▘▀+$/u);
+  });
+
+  it("maps menu and input clicks while leaving the menu inset unhandled", async () => {
+    const e = editor("/te");
+    await showMenu(e);
+    const rows = e.render(40);
+    expect(e.handleMouse(click(0, 1, 40, rows.length))).toBeUndefined();
     expect(e.getText()).toBe("/te");
-    expect(e.handleMouse(click(0, 1, 40, rows.length))).toMatchObject({ focus: true });
-    expect(e.getCursor()).toEqual({ line: 0, col: 0 });
-    e.handleMouse(click(4, option, 40, rows.length));
+    expect(e.handleMouse(click(3, 3, 40, rows.length))).toMatchObject({ focus: true });
+    expect(e.getCursor()).toEqual({ line: 0, col: 1 });
+    // Clicking the input refreshes autocomplete asynchronously.
+    await vi.waitFor(() => expect(e.isShowingAutocomplete()).toBe(true));
+    e.render(40);
+    expect(e.handleMouse(click(4, 1, 40, rows.length))).toMatchObject({ focus: true });
     expect(e.getText()).toBe("/temp");
+  });
+
+  it("keeps the stock fallback menu below the editor", async () => {
+    const Band = createBandEditor(CustomEditor);
+    const e = new Band(tui, editorTheme, keys, () => ({ getBgAnsi: () => "\x1b[49m" }) as Theme);
+    e.focused = true; e.setText("/te");
+    await showMenu(e);
+    const rows = plain(e.render(40));
+    const bottom = rows.findIndex((row, i) => i > 0 && /^─+$/u.test(row));
+    expect(bottom).toBe(2);
+    expect(rows.findIndex(row => row.includes("/test"))).toBeGreaterThan(bottom);
+  });
+
+  it("keeps the band at the same screen rows in a mounted fullscreen TUI", async () => {
+    const terminal: Terminal = {
+      columns: 40, rows: 18, kittyProtocolActive: false,
+      start() {}, stop() {}, write() {}, hideCursor() {}, showCursor() {}, moveBy() {}, clearLine() {},
+      clearFromCursor() {}, clearScreen() {}, setTitle() {}, setProgress() {}, setProgramStatus() {}, drainInput: async () => {},
+    };
+    const screen = new TuiAltScreen(terminal, false);
+    const Band = createBandEditor(CustomEditor);
+    const e = new Band(screen, editorTheme, keys, () => theme);
+    const chat = new Container();
+    chat.addChild(new Text(Array.from({ length: 30 }, (_, i) => `message ${i}`).join("\n"), 0, 0));
+    const dock = new VStack([
+      { component: new Text("dock", 0, 0), shrink: 1, minSize: 0 },
+      { component: e, shrink: 1, minSize: 3 },
+      { component: new Text("footer", 0, 0), shrink: 1, minSize: 1 },
+    ]);
+    screen.setLayoutRoot(new VStack([
+      { component: new ScrollView(chat, { follow: "end", primary: true }), basis: 0, grow: 1, shrink: 1, minSize: 1 },
+      { component: dock, basis: "auto", grow: 0, shrink: 1, minSize: 1 },
+    ]));
+    screen.start();
+    try {
+      screen.setFocus(e); e.setText("/te");
+      screen.renderNow();
+      const closed = plain(screen.getScreenLines());
+      await showMenu(e);
+      screen.renderNow();
+      const open = plain(screen.getScreenLines());
+      const positions = (rows: string[]) => rows.flatMap((row, i) => /^[▖▌▘]/u.test(row) ? [i] : []);
+      expect(positions(closed)).toHaveLength(3);
+      expect(positions(open)).toEqual(positions(closed));
+      expect(open.findIndex(row => row.includes("/test"))).toBeLessThan(positions(open)[0]);
+      expect(open.findIndex(row => row.includes("footer"))).toBe(closed.findIndex(row => row.includes("footer")));
+    } finally { screen.stop({ preserveScreen: true }); }
   });
 
   it("does not replace another editor or leave the band installed after opting out", () => {

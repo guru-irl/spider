@@ -83,4 +83,5 @@ it.each([{ version: "2.54.0.vfs.0.4", ignoreCase: false }, { version: "2.56.1", 
   expect(copiedBlobs).toBe(0);
   expect(importGitCalls).toBeLessThanOrEqual(100);
   console.log(`SPARSE_TIMING ${JSON.stringify({ version, caseMs: Math.round(performance.now() - caseStart), timings })}`);
+  expect(timings.length).toBeLessThanOrEqual(210);
 }, 5000);

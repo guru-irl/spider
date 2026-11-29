@@ -76,7 +76,8 @@ function commandResult(suite: Suite, name: string, code: number, stdout: string,
     return { code, reason, value: field(value, 'value'), message: diagnostic || (typeof message === 'string' ? message : stderr.trim()) };
   });
 }
-export async function invokeFixtureEnable(main: typeof roamMain, host: FixtureCommand, argv: readonly string[], lifecycle: Partial<V0ServiceOptions>) {
+export async function invokeFixtureEnable(main: typeof roamMain, host: FixtureCommand, argv: readonly string[], lifecycle: Partial<V0ServiceOptions>):
+  Promise<{ code: number; out: string; err: string; diagnostic?: string }> {
   const restore = enterHostingEnvironment(host.env);
   let out = '', err = '', diagnostic: string | undefined, code: number;
   try {

@@ -28,7 +28,8 @@ it('keeps native stories in full CI instead of extra PR workflows', () => {
   expect(workflow.on).toHaveProperty('workflow_dispatch');
   const ci = parse(readFileSync('.github/workflows/ci.yml', 'utf8'));
   expect(ci.jobs.stories.uses).toBe('./.github/workflows/herdr-stories.yml');
-  expect(ci.jobs.stories.if).toBeUndefined();
+  expect(ci.on.workflow_call.inputs.package_only.default).toBe(false);
+  expect(ci.jobs.stories.if).toBe('${{ !inputs.package_only }}');
   expect(ci.on).not.toHaveProperty('pull_request');
   expect(ci.jobs.checks.needs).toContain('stories');
   const prWorkflows = readdirSync('.github/workflows').filter(name => name.endsWith('.yml')).filter(name => {
@@ -53,7 +54,7 @@ it('all fifteen upstream tests are present and selected by the CI Vitest configu
     { cwd: root, exclude: configuration.test?.exclude ?? configDefaults.exclude }));
   expect(expected.filter(name => !selected.has(name))).toEqual([]);
   const full = parse(readFileSync(resolve(root, '.github/workflows/ci.yml'), 'utf8')).jobs.test;
-  expect(full.if).toBeUndefined();
+  expect(full.if).toBe('${{ !inputs.package_only }}');
   const shardIds: number[] = full.strategy.matrix.shard;
   const testShard = full.steps.find((step: { name?: string }) => step.name === 'Test shard');
   expect(testShard?.run).toContain('run-root-shard.mjs "${{ matrix.shard }}/' + shardIds.length + '"');

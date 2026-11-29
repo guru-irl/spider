@@ -85,7 +85,7 @@ async function fixture(mode: 'fake' | 'hc' = 'fake', install = false) {
       views: { agents: { open() {} }, todos: { handler() {} }, usage: { handler() {} }, memory() {}, loop: { handler() {} } },
       dataSource: { resolveRunDb: () => { if (storageError) { storageFailures++; throw storageError; } return { db: openDbAt(dbPath, 'worktree'), dbPath }; },
         openApprovalDbs: () => ({ global: openDbAt(globalPath, 'global'), repo: null }),
-        readUsage: async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null }), scheduler: { listTriggers: () => [], subscribe: () => () => {} } } }, { coreWatchIntervalMs });
+        readUsage: async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null }), scheduler: { listTriggers: () => [], subscribe: () => () => {} } } }, { coreWatchIntervalMs, activeCoreWatchIntervalMs: 2000 });
     cleanup.push(async () => { await mount.dispose(); }); return mount;
   };
   const start = async () => { for (const hook of [...hooks.get('session_start') ?? []]) await hook({ reason: 'reload' }, ctx); };
@@ -137,8 +137,8 @@ for (const mode of ['fake', 'hc'] as const) test.skipIf(mode === 'hc' && !realHc
     expect(m.enabled()).toBe(false);
     const after = await f.h.cli(['server', 'status', '--json']) as typeof before;
     expect(after.core.id).toBe(before.core.id);
-    console.log(`${mode} outage diagnostic codes:`, f.errors.map(error => error instanceof HerdrError ? error.code : String(error)));
   } finally {
+    console.log(`${mode} outage diagnostic codes:`, f.errors.map(error => error instanceof HerdrError ? error.code : String(error)));
     await m?.dispose();
     for (const pid of paused) { try { process.kill(pid, 'SIGCONT'); } catch {} }
     await f.h.close(); expect(await f.h.remainingOwnedResources()).toEqual([]);

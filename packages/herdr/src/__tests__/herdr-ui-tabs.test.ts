@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { afterEach, expect, test, vi } from 'vitest';
 import patches from '../../assets/look/patches.json' with { type: 'json' };
 import { applyLookPatches, type HerdrClones, type LookPatchSet } from '../look/patches.js';
+import { loadPublishedSpacesARecipe, loadSpacesAFiles, replaySpacesARecipe } from './spaces-a-fixture.js';
 import { createUiModules, createHostModule, initView } from './strict-mod-api.mjs';
 
 const fixture = new URL('./fixtures/herdr-0.1.12/mods/', import.meta.url);
@@ -15,21 +16,26 @@ function compile(source: string, ports: Record<string, unknown>, result: string)
   const code = source.replace(/^(?:\/\* spider-look:[a-z0-9-]+ \*\/)?import .*;\s*$/gm, '').replaceAll('export default class ', 'class ').replaceAll('export function ', 'function ').replaceAll('export const ', 'const ');
   return new Function('api', `const { ${Object.keys(ports).join(',')} } = api; ${code}; return ${result};`)(ports);
 }
-async function scene(autoHideTabs = true, buttons = false, options: { deferLayout?: boolean; savedHeight?: number; zoom?: number } = {}) {
+async function baseTabsSource() {
   const clones = {} as HerdrClones;
   for (const kind of ['agents', 'spaces', 'pane', 'tabs', 'workspace-chrome'] as const) clones[kind] = { name: `spider-${kind}`, clonedFrom: { name: kind, version: '0.1.12' }, files: { 'main.js': await readFile(new URL(`${kind}/main.js`, fixture), 'utf8'), 'mod.json': await readFile(new URL(`${kind}/mod.json`, fixture), 'utf8') } };
-  const source = (await applyLookPatches(clones, patches as LookPatchSet)).tabs.files['main.js'];
+  return (await applyLookPatches(clones, patches as LookPatchSet)).tabs.files['main.js'];
+}
+async function scene(autoHideTabs = true, buttons = false, options: { deferLayout?: boolean; savedHeight?: number; zoom?: number; source?: string; blockId?: string } = {}) {
+  const source = options.source ?? await baseTabsSource();
   const ui = createUiModules(), kit = ui['gpui-kit'], base = ui['gpui-base'];
   const space = { id: 'one', name: 'Example', active: true, machine: undefined as string | undefined, tabs: [{ id: 'a', name: 'First', active: true }, { id: 'b', name: 'Second', active: false }] };
   const calls: unknown[] = [], overlays: unknown[] = [], storage = new Map<string, string>(), sharedValues = new Map<string, unknown>();
   let agentSource = async (): Promise<any[]> => [];
-  const props = { autoHideTabs, ...(autoHideTabs ? { autoHideTabsBlock: 'tabs' } : {}) };
-  const tabBlock = { id: 'tabs', window_drag: true, size: { px: options.savedHeight ?? (autoHideTabs ? 6 : 36) } };
+  const id = options.blockId ?? 'tabs';
+  const props = { autoHideTabs, ...(autoHideTabs ? { autoHideTabsBlock: id } : {}) };
+  const tabBlock = { id, window_drag: true, size: { px: options.savedHeight ?? (autoHideTabs ? 6 : 36) } };
   const resizeCalls: unknown[] = [];
   const queue: number[] = [];
   const applyLayout = () => { const px = queue.shift(); if (px !== undefined) tabBlock.size = { px }; };
   const ports: Record<string, any> = { ...kit, ...base, globalThis: { window: { viewport_size: () => ({ width: 1200, height: 800 }) } },
     Popup: { new: (id: string, trigger: any) => kit.div().id(id).child(trigger) }, Popover: { new: (id: string) => kit.div().id(id) },
+    ScrollHandle: { new: () => ({ scroll_to_item() {} }) },
     InputState: { new: ({ value }: { value: string }) => ({ text: value, handlers: {} as Record<string, Function>, value() { return this.text; }, on(name: string, handler: Function) { this.handlers[name] = handler; }, focus() {}, set_selected_range() {} }) }, Input: { new: (input: unknown) => Object.assign(kit.div(), { input }) },
     ...createHostModule({ props: () => props, spaces: () => [space], panes: () => [], focused: () => ({ pane: 'p1', terminal: 't1' }),
       layout: () => ({ id: 'root', traffic_lights: [-60, -60], children: [{ ...tabBlock }, { id: 'sidebar', size: { px: 44 } }] }), window: () => ({ platform: buttons ? 'windows' : 'macos', buttons, titlebar: 'none', fullscreen: false }), settings: () => ({ zoom: options.zoom ?? 1 }), shared: (key: string) => sharedValues.get(key) ?? null,
@@ -94,6 +100,24 @@ test('waiting for the host to make room cannot paint over a terminal or repeat t
   expect(s.resizeCalls).toEqual([{ id: 'tabs', px: 52 }]);
   s.applyLayout();
   expect(s.full()).toBe(true);
+});
+test('a late open acknowledgement cannot put the bar back after the pointer leaves', async () => {
+  vi.useFakeTimers(); const s = await scene(true, false, { deferLayout: true }); s.enter();
+  expect(s.full()).toBe(false);
+  s.leave(); vi.advanceTimersByTime(300 + SLIDE);
+  expect(s.full()).toBe(false);
+  s.applyLayout(); expect(s.full()).toBe(false);
+  s.applyLayout(); expect(s.full()).toBe(false);
+  expect(s.tabBlock.size.px).toBe(6);
+  expect(s.resizeCalls).toEqual([{ id: 'tabs', px: 52 }, { id: 'tabs', px: 6 }]);
+});
+test('the composed Herdr 0.1.18 mod resizes its configured block', async () => {
+  const version = '0.1.18';
+  const recipe = loadPublishedSpacesARecipe(version);
+  const source = replaySpacesARecipe(version, loadSpacesAFiles(version), recipe.aFragments, recipe).tabs['main.js'];
+  const s = await scene(true, false, { source, blockId: 'custom-tabs' }); s.enter();
+  expect(s.full()).toBe(true);
+  expect(s.resizeCalls).toEqual([{ id: 'custom-tabs', px: 52 }]);
 });
 test('restores a previously saved open height when a fresh view starts hidden', async () => {
   const s = await scene(true, false, { savedHeight: 52 });

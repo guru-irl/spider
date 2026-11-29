@@ -3,7 +3,7 @@
 // Modified for spider. See ../look/NOTICE.
 import { div, svg, image } from "gpui-kit";
 import { Popup, InputState, Input, h_flex, v_flex } from "gpui-base";
-import { spaces, panes, focused, run, openOverlay, theme, keys, knownAgents, window, shared, setShared } from "herdr";
+import { spaces, panes, focused, run, openOverlay, theme, keys, knownAgents, window, shared, setShared, settings } from "herdr";
 
 function shortcut(name) {
   const binding = keys().find(binding => binding.section === "global" && binding.action === name);
@@ -26,8 +26,9 @@ const KNOWN = "new-menu.agents";
 const FADE_MS = 140;
 const STRIP_HEIGHT = 6;
 export const TAB_BAR_HEIGHT = 36;
-// Switch to zero when Herdr's popup host can opt out of its 8 pt margin.
+// Keep the native popup's 8 px top inset and leave the same inset below the row.
 const NATIVE_POPUP_TOP_OFFSET = 8;
+const EXPANDED_HEIGHT = TAB_BAR_HEIGHT + 2 * NATIVE_POPUP_TOP_OFFSET;
 
 export function initTabAutoHide(view, cx) {
   const state = view.tabAuto = { visible: false, opaque: false, leaving: false, fadeTimer: null, strip: false, row: false, width: 0, menu: null, rename: null, plus: false, agents: [], handle: cx.focus_handle() };
@@ -176,8 +177,21 @@ export function initTabAutoHide(view, cx) {
   state.release = () => { hide(); cx.notify(); };
 }
 
-export function renderTabAutoHide(view, row) {
+export function renderTabAutoHide(view, row, block) {
   const state = view.tabAuto;
+  let hasRoom = true;
+  if (block) {
+    // Layout spans scale with Herdr's zoom, but the popup's pixel lengths don't.
+    const height = state.visible ? Math.ceil(EXPANDED_HEIGHT / (settings()?.zoom ?? 1)) : STRIP_HEIGHT;
+    const currentHeight = block.size?.px;
+    hasRoom = currentHeight === height;
+    // run() queues the change. Ignore repeated renders while that height is pending.
+    if (state.requestedHeight === currentHeight) state.requestedHeight = undefined;
+    if ((state.requestedHeight ?? currentHeight) !== height) {
+      state.requestedHeight = height;
+      run("layout.resize", { id: block.id, px: height });
+    }
+  }
   const strip = div().id("tabs-strip").w_full().h(STRIP_HEIGHT).bg(theme().chrome)
     .on_hover((hovered, cx) => state.hover("strip", hovered, cx))
     .on_size_change((size, cx) => { if (state.width !== size.width) { state.width = size.width; cx.notify(); } });
@@ -198,7 +212,7 @@ export function renderTabAutoHide(view, row) {
   }
   const popup = Popup.new("tabs-popup", div().w(0).h(0)).absolute().left(0).top(NATIVE_POPUP_TOP_OFFSET).w(0).h(0)
     .anchor("top_left")
-    .when(state.visible, el => el.content(content));
+    .when(state.visible && hasRoom, el => el.content(content));
   return div().relative().size_full().child(strip).child(popup);
 }
 

@@ -664,7 +664,7 @@
       {
         "id": "tab-autohide-popup",
         "anchor": "() => run(\"window.close\"))));\n  }",
-        "replacement": "() => run(\"window.close\"))));\n    return this.tabAuto ? renderTabAutoHide(this, row) : row;\n  }"
+        "replacement": "() => run(\"window.close\"))));\n    const autoHideBlock = this.tabAuto && props()?.autoHideTabsBlock;\n    return this.tabAuto ? renderTabAutoHide(this, row, autoHideBlock ? find(root, autoHideBlock) : null) : row;\n  }"
       },
       {
         "id": "moon-working",
@@ -1791,7 +1791,7 @@
           {
             "id": "tab-autohide-popup",
             "anchor": "() => run(\"window.close\"))));\n  }",
-            "replacement": "() => run(\"window.close\"))));\n    return this.tabAuto ? renderTabAutoHide(this, row) : row;\n  }",
+            "replacement": "() => run(\"window.close\"))));\n    const autoHideBlock = this.tabAuto && props()?.autoHideTabsBlock;\n    return this.tabAuto ? renderTabAutoHide(this, row, autoHideBlock ? find(root, autoHideBlock) : null) : row;\n  }",
             "file": "main.js"
           },
           {
@@ -1913,7 +1913,7 @@
         "picker/mod.json": "ca186ee1f13241f1f9b8facf092138214ca840a6a4d2865618a21934ffcda34d",
         "spaces/main.js": "dae4eccc00a521c88875e25435f902e019783f8a4d224f36e7723c5f3031732f",
         "spaces/mod.json": "8357ce89d375376872b6db414b9555b26936b2e9d61e44275dc2e2bfe2a5783e",
-        "tabs/main.js": "ffccd1720988e650cde7abf4fa46b574adb1aafc7a456c9645c02b0fc2daf5cd",
+        "tabs/main.js": "8cff6229bc849fe49b0b25dcad872b7f0972e7e2e417691aef3894b72007d318",
         "tabs/mod.json": "bd2a09edf56933dd318e75ce134b2c48aed56010b825f3c936f92a995e686c4d",
         "tabs/win-close.svg": "bc46f314ea68818459856618e10f694e53cccd947b3069286f1988927e8a1fac",
         "tabs/win-max.svg": "d8f2df2b1c3b3416ab765be0ad0b6f453f4c89e0c01ac01e4e10bd12e01b109a",
@@ -3331,7 +3331,7 @@
           {
             "id": "tab-autohide-popup",
             "anchor": "() => run(\"window.close\"))));\n  }",
-            "replacement": "() => run(\"window.close\"))));\n    return this.tabAuto ? renderTabAutoHide(this, row) : row;\n  }",
+            "replacement": "() => run(\"window.close\"))));\n    const autoHideBlock = this.tabAuto && props()?.autoHideTabsBlock;\n    return this.tabAuto ? renderTabAutoHide(this, row, autoHideBlock ? find(root, autoHideBlock) : null) : row;\n  }",
             "file": "main.js"
           },
           {
@@ -3471,7 +3471,7 @@
         "picker/mod.json": "ca186ee1f13241f1f9b8facf092138214ca840a6a4d2865618a21934ffcda34d",
         "spaces/main.js": "cf8839106c224bdf1385c146cfad5f148463cd3684b0d8c8e0640828be2d5900",
         "spaces/mod.json": "8357ce89d375376872b6db414b9555b26936b2e9d61e44275dc2e2bfe2a5783e",
-        "tabs/main.js": "2d0c3da8559a21c3e73cbf3a5d44732e89872ae940eda8a8094b51cade8c1284",
+        "tabs/main.js": "1b2ec1bfed5bda98fac779a336f54d4c96a49a4b0188fbafe115855bed6b0c35",
         "tabs/mod.json": "bd2a09edf56933dd318e75ce134b2c48aed56010b825f3c936f92a995e686c4d",
         "tabs/win-close.svg": "bc46f314ea68818459856618e10f694e53cccd947b3069286f1988927e8a1fac",
         "tabs/win-max.svg": "d8f2df2b1c3b3416ab765be0ad0b6f453f4c89e0c01ac01e4e10bd12e01b109a",
@@ -4916,7 +4916,7 @@
           {
             "id": "tab-autohide-popup",
             "anchor": "() => run(\"window.close\"))));\n  }",
-            "replacement": "() => run(\"window.close\"))));\n    return this.tabAuto ? renderTabAutoHide(this, row) : row;\n  }",
+            "replacement": "() => run(\"window.close\"))));\n    const autoHideBlock = this.tabAuto && props()?.autoHideTabsBlock;\n    return this.tabAuto ? renderTabAutoHide(this, row, autoHideBlock ? find(root, autoHideBlock) : null) : row;\n  }",
             "file": "main.js"
           },
           {
@@ -5056,7 +5056,7 @@
         "picker/mod.json": "ca186ee1f13241f1f9b8facf092138214ca840a6a4d2865618a21934ffcda34d",
         "spaces/main.js": "d835ef1585180cb6af837c8acd66e49770d00073568cb011cf136da003a5e5a7",
         "spaces/mod.json": "8357ce89d375376872b6db414b9555b26936b2e9d61e44275dc2e2bfe2a5783e",
-        "tabs/main.js": "6cfc29c1b2051383d7776c2be601242cc432b20bf2ea547ac42938f30224db52",
+        "tabs/main.js": "f063dcbe59f5856509462a83141de7292e9bb2207a216f6254adf0b2b383448c",
         "tabs/mod.json": "bd2a09edf56933dd318e75ce134b2c48aed56010b825f3c936f92a995e686c4d",
         "tabs/win-close.svg": "bc46f314ea68818459856618e10f694e53cccd947b3069286f1988927e8a1fac",
         "tabs/win-max.svg": "d8f2df2b1c3b3416ab765be0ad0b6f453f4c89e0c01ac01e4e10bd12e01b109a",

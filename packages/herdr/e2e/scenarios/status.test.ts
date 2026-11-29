@@ -149,7 +149,7 @@ export const scenarios: readonly ScenarioDefinition[] = [{
     const gates = await suite.gates();
     const parent = await suite.launchPi({ mode: 'interactive', cwd: project, extraEnv: env }) as InteractiveDriver;
     let foreign: InteractiveDriver | undefined;
-    const waitCount = (terminal: string, count: number) => waitFor(`hc status ${count} owned children`, () => terminalStatus(suite, terminal), value => value?.state === 'working' && value.msg === `${count} subagent${count === 1 ? '' : 's'} running`, deadline(60_000), { reconcileMs: 200 });
+    const waitCount = (terminal: string, count: number) => waitFor(`hc status ${count} owned children`, () => terminalStatus(suite, terminal), value => value?.state === 'done' && value.msg === `${count} subagent${count === 1 ? '' : 's'} running`, deadline(60_000), { reconcileMs: 200 });
     try {
       const parentStart = await parent.waitEvent('session_start', () => true, deadline(60_000));
       const before = Date.now();
@@ -176,10 +176,10 @@ export const scenarios: readonly ScenarioDefinition[] = [{
       await waitFor('terminal title refresh', async () => (await suite.hc(['get', parent.terminal, '--json'])).json as { title?: string } | null,
         info => info?.title?.includes('status-replay-probe') === true, deadline(40_000), { reconcileMs: 200 });
       await waitCount(parent.terminal, 2);
-      await holdStatus(suite, parent.terminal, status => status?.state === 'working' && status.msg === '2 subagents running', 'contributed status survives title replay and reconciliation');
+      await holdStatus(suite, parent.terminal, status => status?.state === 'done' && status.msg === '2 subagents running', 'contributed status survives title replay and reconciliation');
       const replay = (await parent.rawOutput()).subarray(rawBefore);
-      expect(replay.includes(Buffer.from('\u001b]7501;state=working')), 'title refresh must replay the contributed status').toBe(true);
-      expect(replay.includes(Buffer.from('\u001b]7501;state=done')), 'title replay must not write stale native done').toBe(false);
+      expect(replay.includes(Buffer.from('\u001b]7501;state=done')), 'title refresh must replay native done').toBe(true);
+      expect(replay.includes(Buffer.from('\u001b]7501;state=working')), 'title replay must not promote the parent').toBe(false);
       await suite.evidence('status-replay.raw', replay);
 
       const foreignDoneAt = Date.now();

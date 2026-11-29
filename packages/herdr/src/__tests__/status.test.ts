@@ -49,7 +49,7 @@ it.each(['startup', 'reload', 'new', 'resume', 'fork'])('captures synchronously 
   try {
     expect(h.handlers.has('session_start')).toBe(true);
     await h.handlers.get('session_start')!({ type: 'session_start', reason }, h.ctx);
-    expect(h.native.lastStatus()?.state).toBe('working');
+    expect(h.native.lastStatus()?.state).toBe('idle');
     await h.handlers.get('session_start')!({ type: 'session_start', reason: 'reload' }, h.ctx);
     expect(unsubscribe).toHaveBeenCalledTimes(1);
     await h.handlers.get('session_shutdown')!({ type: 'session_shutdown', reason: 'reload' }, h.ctx);
@@ -85,7 +85,7 @@ it('exposes a read-only owner-scoped native/effective snapshot to the feed and p
     await h.handlers.get('session_start')!({ reason: 'startup' }, h.ctx); h.native.reporter.handleEvent({ type: 'agent_settled', aborted: false });
     expect(Reflect.get(contribution, 'currentStatus')).toEqual(expect.any(Function));
     const emitted = h.native.bytes.length;
-    expect(contribution.currentStatus(owner)).toEqual({ native: 'done', effective: 'working', message: '2 subagents running' });
+    expect(contribution.currentStatus(owner)).toEqual({ native: 'done', effective: 'done', message: '2 subagents running' });
     expect(h.native.bytes).toHaveLength(emitted);
     expect(contribution.currentStatus({ ...owner, generation: 'foreign' as Owner['generation'] })).toBeNull();
     contribution.dispose(); expect(contribution.currentStatus(owner)).toBeNull();
@@ -99,7 +99,7 @@ it('the installed rebind resets native state before binding the contribution wid
   h.native.reporter.handleEvent({ type: 'agent_settled', aborted: false });
   const reg = registerHerdrStatusContribution(h.pi, { currentOwner: () => ({ sessionId: 'owned', generation: 'g1' } as Owner), listPending: async () => { expect(h.native.lastStatus()?.state).toBe('idle'); return { running: 1, queued: 0, paused: 0 }; }, subscribeRuns: () => () => {}, reportDisabled: reason => { throw new Error(reason); } });
   const mode = { session: {}, programStatus: h.native.reporter, applyRuntimeSettings() {}, bindCurrentSessionExtensions: () => h.handlers.get('session_start')!({ reason: 'reload' }, h.ctx), subscribeToAgent() {}, updateAvailableProviderCount() {}, updateEditorBorderColor() {}, updateTerminalTitle() {} };
-  try { await InteractiveMode.prototype.rebindCurrentSession.call(mode); expect(h.native.lastStatus()?.state).toBe('working'); }
+  try { await InteractiveMode.prototype.rebindCurrentSession.call(mode); expect(h.native.lastStatus()?.state).toBe('idle'); }
   finally { reg.dispose(); }
 });
 it.each(['blocked', 'error', 'working'] as const)('preserves a previously cached native %s', state => {
@@ -124,7 +124,7 @@ it('raw overlay loses to native replay while native dedupe, rename, and dialogs 
     const length = n.bytes.length; n.reporter.report(); expect(n.bytes).toHaveLength(length);
     n.rename('renamed'); n.reporter.handleEvent({ type: 'session_info_changed' }); expect(n.lastStatus()?.message).toBe('1 subagent running, 1 queued, 1 paused');
     n.reporter.setBlocked('permission', { kind: 'permission', message: 'Allow?' }); expect(n.lastStatus()?.state).toBe('blocked');
-    n.reporter.setBlocked('permission', undefined); expect(n.lastStatus()?.state).toBe('working');
+    n.reporter.setBlocked('permission', undefined); expect(n.lastStatus()?.state).toBe('done');
     n.reporter.handleEvent({ type: 'agent_settled', aborted: true }); a.update({ running: 0, queued: 0, paused: 0 }); expect(n.lastStatus()?.state).toBe('idle');
   } finally { a.dispose(); }
 });
@@ -152,7 +152,7 @@ it('recognizes the bundled native setter without accepting a foreign wrapper', (
   const bundled = factory(formatProgramStatus) as ProcessTerminal['setProgramStatus'];
   Object.defineProperty(n.terminal, 'setProgramStatus', { value: bundled, configurable: true });
   const adapter = installStatusAdapter(n.terminal, { running: 1, queued: 0, paused: 0 });
-  try { expect(adapter).not.toHaveProperty('disabled'); n.reporter.handleEvent({ type: 'agent_settled', aborted: false }); expect(n.lastStatus()?.state).toBe('working'); }
+  try { expect(adapter).not.toHaveProperty('disabled'); n.reporter.handleEvent({ type: 'agent_settled', aborted: false }); expect(n.lastStatus()?.state).toBe('done'); }
   finally { if ('dispose' in adapter) adapter.dispose(); }
 });
 it('warns once per failed refresh streak and permits another warning after recovery', async () => {
@@ -175,15 +175,21 @@ it('warns once per failed refresh streak and permits another warning after recov
     expect(warnings).toEqual(['status-counts-unavailable', 'status-counts-unavailable']);
   } finally { contribution.dispose(); }
 });
-it('native cache replay cannot restore done while owned children run', () => {
+it('replays native idle and done with owned child counts in the OSC message', () => {
   const native = nativeStatus();
   native.reporter.reset();
   const adapter = installStatusAdapter(native.terminal, { running: 2, queued: 0, paused: 0 }) as StatusAdapter;
   try {
+    expect(native.lastStatus()).toMatchObject({ state: 'idle', message: '2 subagents running' });
+    expect(native.bytes.at(-1)).toContain('state=idle');
+    expect(native.bytes.at(-1)).toContain(`msg=${Buffer.from('2 subagents running').toString('base64')}`);
+    adapter.update({ running: 0, queued: 1, paused: 1 });
+    expect(native.lastStatus()).toMatchObject({ state: 'idle', message: '1 queued, 1 paused' });
+    adapter.update({ running: 2, queued: 0, paused: 0 });
     native.reporter.handleEvent({ type: 'agent_settled', aborted: false });
     Reflect.get(native.terminal, 'writeProgramStatus').call(native.terminal);
-    expect(native.lastStatus()).toMatchObject({ state: 'working', message: '2 subagents running' });
+    expect(native.lastStatus()).toMatchObject({ state: 'done', message: '2 subagents running' });
     adapter.update({ running: 0, queued: 0, paused: 0 });
-    expect(native.lastStatus()?.state).toBe('done');
+    expect(native.lastStatus()).toMatchObject({ state: 'done', message: 'fixture' });
   } finally { adapter.dispose(); }
 });

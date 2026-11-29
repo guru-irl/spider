@@ -36,18 +36,18 @@ adapter.update({ running: 0, queued: 0, paused: 0 });
 await delay(60000);
 `);
   const handle = await h.hc.run({ argv: [h.nodeBinary, script], cwd: h.root, labels: { [HERDR_LABELS.kind]: HERDR_KINDS.setupProbe, [HERDR_LABELS.session]: h.owner!.sessionId }, parent: h.owner!.terminal.address, outliveParent: false, background: true, noNotify: true });
-  const waitFor = async (state: string) => {
+  const waitFor = async (state: string, message: string | undefined) => {
     const deadline = Date.now() + 10000;
     while (true) {
       const value = await h.hc.get(handle.address);
-      if (value.status?.state === state) return value;
+      if (value.status?.state === state && value.status?.msg === message) return value;
       if (value.state === 'finished' || Date.now() > deadline) throw new Error(`Native status ${state} not observed: ${JSON.stringify(value)}`);
       await new Promise(resolve => setTimeout(resolve, 20));
     }
   };
   try {
-    expect((await waitFor('working')).status).toMatchObject({ state: 'working' });
-    await writeFile(release, 'release'); expect((await waitFor('done')).status).toMatchObject({ state: 'done' });
+    expect((await waitFor('done', '2 subagents running')).status).toMatchObject({ state: 'done', msg: '2 subagents running' });
+    await writeFile(release, 'release'); expect((await waitFor('done', 'fixture')).status).toMatchObject({ state: 'done', msg: 'fixture' });
   } finally { await h.hc.kill(handle.address); await h.hc.rm(handle.address); }
 }
 
@@ -66,14 +66,14 @@ export async function acceptanceB(h: HerdrHarness): Promise<void> {
   if ('disabled' in adapter) throw new Error(adapter.reason);
   try {
     reporter.handleEvent({ type: 'agent_settled', aborted: false }); Reflect.get(terminal, 'writeProgramStatus').call(terminal);
-    expect(Reflect.get(terminal, 'programStatus')).toMatchObject({ state: 'working', message: '2 subagents running' });
+    expect(Reflect.get(terminal, 'programStatus')).toMatchObject({ state: 'done', message: '2 subagents running' });
     let current: Owner = h.owner;
     const ports: SessionEndpointPorts = { currentOwner: () => current, liveCapabilities: () => ({ native: reporter.currentStatus().state, effective: Reflect.get(terminal, 'programStatus')?.state ?? null }), ownsRun: () => false,
       subscribeRun: () => ({ dispose() {} }), steerRun: () => { throw new Error('Foreign generation must not steer'); }, openView() {}, openRun: () => null, ownsJob: () => false, openJob: () => null };
     endpoint = await startSessionEndpoint(current, ports, join(h.directories.global, 'herdr'));
     const client = createSessionIpcClient(endpoint.descriptor);
     try {
-      expect(await client.ping()).toMatchObject({ ok: true, op: 'ping', status: { native: 'done', effective: 'working' } });
+      expect(await client.ping()).toMatchObject({ ok: true, op: 'ping', status: { native: 'done', effective: 'done' } });
       const feed: SessionFeed = { version: 1, sessionId: current.sessionId, generation: current.generation, revision: 1, updatedAt: Date.now(), owner: current, placement: null, lifecycle: 'live',
         status: { native: reporter.currentStatus().state, effective: Reflect.get(terminal, 'programStatus').state, message: Reflect.get(terminal, 'programStatus').message },
         runs: { rows: [], total: 0, truncated: false }, todos: { rows: [], total: 0, truncated: false }, triggers: [],
@@ -81,7 +81,7 @@ export async function acceptanceB(h: HerdrHarness): Promise<void> {
         ipc: { address: endpoint.descriptor.address, capabilityFile: endpoint.descriptor.capabilityFile }, errors: [] };
       const feedRoot = join(h.directories.global, 'herdr'); await publishSessionFeed(feedRoot, feed);
       const published = parseFeed(await readFile(join(feedRoot, 'sessions', current.sessionId, 'session.json'), 'utf8'))!;
-      expect(published.owner.sessionFile).toBeNull(); expect(Date.now() - published.updatedAt).toBeLessThan(10000); expect(published.status.effective).toBe('working');
+      expect(published.owner.sessionFile).toBeNull(); expect(Date.now() - published.updatedAt).toBeLessThan(10000); expect(published.status.effective).toBe('done');
       current = { ...current, generation: 'replacement-generation' as Owner['generation'] };
       expect(await client.request({ op: 'steerRun', generation: endpoint.descriptor.generation, runId: 'foreign-run' as SessionFeed['runs']['rows'][number]['id'], text: 'must not steer' })).toMatchObject({ ok: false, code: 'wrong-generation' });
       await endpoint.dispose(); await expect(lstat(endpoint.descriptor.address)).rejects.toMatchObject({ code: 'ENOENT' });

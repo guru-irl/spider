@@ -552,12 +552,12 @@
       {
         "id": "style-2",
         "anchor": ".child(div().flex_1().truncate().text_color(t.dim).child(folder(p.cwd)))",
-        "replacement": ".when(Boolean(spiderParent), el => el.child(div().flex_none().min_w(0).max_w(180).truncate().px(8).h(18).flex().items_center().gap(4).rounded(999).bg(parentPill?.background ?? \"#ffffff14\").font_family(mono).text_size(11).text_color(parentPill?.text ?? t.muted ?? t.dim).tooltip(`Started by ${spiderParent}`).child(svg(\"mods/spider-agents/corner-up-left.svg\").size(11).flex_none().text_color(parentPill?.text ?? t.muted ?? t.dim)).child(spiderParent)))\n      // The cwd is cut in the middle to fit the measured width (about 7 px per monospace character); the full path shows on hover.\n      .child(spiderKind === \"subagent-viewer\" ? div().flex_1() : div().id(\"spider-path\").flex_1().min_w(0).overflow_hidden().whitespace_nowrap().text_ellipsis_middle().font_family(props()?.pathFont ?? \"CaskaydiaCove Nerd Font\").text_size(11.5).text_color(t.dim).tooltip(folder(p.cwd))\n        .on_size_change((size, cx) => { if (size.width !== this.spiderPathWidth) { this.spiderPathWidth = size.width; cx.notify(); } })\n        .child(middlePath(folder(p.cwd), this.spiderPathWidth === undefined ? 80 : Math.max(1, Math.floor(this.spiderPathWidth / 7)))))"
+        "replacement": ".when(Boolean(spiderParent), el => el.child(div().flex_none().min_w(0).max_w(180).truncate().px(8).h(18).flex().items_center().gap(4).rounded(0).bg(parentPill?.background ?? \"#ffffff14\").font_family(mono).text_size(11).text_color(parentPill?.text ?? t.muted ?? t.dim).tooltip(`Started by ${spiderParent}`).child(svg(\"mods/spider-agents/corner-up-left.svg\").size(11).flex_none().text_color(parentPill?.text ?? t.muted ?? t.dim)).child(spiderParent)))\n      // The cwd is cut in the middle to fit the measured width (about 7 px per monospace character); the full path shows on hover.\n      .child(spiderKind === \"subagent-viewer\" ? div().flex_1() : div().id(\"spider-path\").flex_1().min_w(0).overflow_hidden().whitespace_nowrap().text_ellipsis_middle().font_family(props()?.pathFont ?? \"CaskaydiaCove Nerd Font\").text_size(11.5).text_color(t.dim).tooltip(folder(p.cwd))\n        .on_size_change((size, cx) => { if (size.width !== this.spiderPathWidth) { this.spiderPathWidth = size.width; cx.notify(); } })\n        .child(middlePath(folder(p.cwd), this.spiderPathWidth === undefined ? 80 : Math.max(1, Math.floor(this.spiderPathWidth / 7)))))"
       },
       {
         "id": "style-3",
         "anchor": ".flex_none().px(6).h(18).flex().items_center().rounded(5).bg(t.blocked + \"26\")",
-        "replacement": ".flex_none().px(8).h(18).flex().items_center().rounded(999).bg(t.blocked + \"26\")"
+        "replacement": ".flex_none().px(8).h(18).flex().items_center().rounded(0).bg(t.blocked + \"26\")"
       },
       {
         "id": "style-4",
@@ -572,7 +572,7 @@
       {
         "id": "style-6",
         "anchor": "      .when(st === \"done\",",
-        "replacement": "      .when(st === \"error\", el => el.child(div().flex_none().px(8).h(18).flex().items_center().rounded(999).bg(t.ansi1 + \"26\").text_size(10.5).font_semibold().text_color(t.ansi1).child(\"Error\")))\n      .when(st === \"done\","
+        "replacement": "      .when(st === \"error\", el => el.child(div().flex_none().px(8).h(18).flex().items_center().rounded(0).bg(t.ansi1 + \"26\").text_size(10.5).font_semibold().text_color(t.ansi1).child(\"Error\")))\n      .when(st === \"done\","
       },
       {
         "id": "spider-header-facts",
@@ -582,7 +582,7 @@
       {
         "id": "spider-header-name",
         "anchor": ".child(div().flex_none().truncate().max_w(260).font_medium().text_color(t.foreground).child(name))",
-        "replacement": ".child((sessionName ?? (spiderKind === \"subagent-viewer\" ? spiderName : null))\n        ? div().flex_none().min_w(0).max_w(220).truncate().px(8).h(18).flex().items_center().rounded(999).bg(namePill?.background ?? \"#ffffff14\").font_family(mono).text_size(11).text_color(namePill?.text ?? t.foreground).tooltip(sessionName ?? spiderName).child(sessionName ?? spiderName)\n        : div().flex_none().truncate().max_w(260).font_medium().when(spiderRow, el => el.font_family(mono)).text_color(t.foreground).child(spiderName))"
+        "replacement": ".child((sessionName ?? (spiderKind === \"subagent-viewer\" ? spiderName : null))\n        ? div().flex_none().min_w(0).max_w(220).truncate().px(8).h(18).flex().items_center().rounded(0).bg(namePill?.background ?? \"#ffffff14\").font_family(mono).text_size(11).text_color(namePill?.text ?? t.foreground).tooltip(sessionName ?? spiderName).child(sessionName ?? spiderName)\n        : div().flex_none().truncate().max_w(260).font_medium().when(spiderRow, el => el.font_family(mono)).text_color(t.foreground).child(spiderName))"
       },
       {
         "id": "spider-pane-icon",
@@ -1645,13 +1645,13 @@
           {
             "id": "style-2",
             "anchor": ".child(div().flex_1().truncate().text_color(t.dim).child(folder(p.cwd)))",
-            "replacement": ".when(Boolean(spiderParent), el => el.child(div().flex_none().min_w(0).max_w(180).truncate().px(8).h(18).flex().items_center().gap(4).rounded(999).bg(parentPill?.background ?? \"#ffffff14\").font_family(mono).text_size(11).text_color(parentPill?.text ?? t.muted ?? t.dim).tooltip(`Started by ${spiderParent}`).child(svg(\"mods/spider-agents/corner-up-left.svg\").size(11).flex_none().text_color(parentPill?.text ?? t.muted ?? t.dim)).child(spiderParent)))\n      // The cwd is cut in the middle to fit the measured width (about 7 px per monospace character); the full path shows on hover.\n      .child(spiderKind === \"subagent-viewer\" ? div().flex_1() : div().id(\"spider-path\").flex_1().min_w(0).overflow_hidden().whitespace_nowrap().text_ellipsis_middle().font_family(props()?.pathFont ?? \"CaskaydiaCove Nerd Font\").text_size(11.5).text_color(t.dim).tooltip(folder(p.cwd))\n        .on_size_change((size, cx) => { if (size.width !== this.spiderPathWidth) { this.spiderPathWidth = size.width; cx.notify(); } })\n        .child(middlePath(folder(p.cwd), this.spiderPathWidth === undefined ? 80 : Math.max(1, Math.floor(this.spiderPathWidth / 7)))))",
+            "replacement": ".when(Boolean(spiderParent), el => el.child(div().flex_none().min_w(0).max_w(180).truncate().px(8).h(18).flex().items_center().gap(4).rounded(0).bg(parentPill?.background ?? \"#ffffff14\").font_family(mono).text_size(11).text_color(parentPill?.text ?? t.muted ?? t.dim).tooltip(`Started by ${spiderParent}`).child(svg(\"mods/spider-agents/corner-up-left.svg\").size(11).flex_none().text_color(parentPill?.text ?? t.muted ?? t.dim)).child(spiderParent)))\n      // The cwd is cut in the middle to fit the measured width (about 7 px per monospace character); the full path shows on hover.\n      .child(spiderKind === \"subagent-viewer\" ? div().flex_1() : div().id(\"spider-path\").flex_1().min_w(0).overflow_hidden().whitespace_nowrap().text_ellipsis_middle().font_family(props()?.pathFont ?? \"CaskaydiaCove Nerd Font\").text_size(11.5).text_color(t.dim).tooltip(folder(p.cwd))\n        .on_size_change((size, cx) => { if (size.width !== this.spiderPathWidth) { this.spiderPathWidth = size.width; cx.notify(); } })\n        .child(middlePath(folder(p.cwd), this.spiderPathWidth === undefined ? 80 : Math.max(1, Math.floor(this.spiderPathWidth / 7)))))",
             "file": "main.js"
           },
           {
             "id": "style-3",
             "anchor": ".flex_none().px(6).h(18).flex().items_center().rounded(5).bg(t.blocked + \"26\")",
-            "replacement": ".flex_none().px(8).h(18).flex().items_center().rounded(999).bg(t.blocked + \"26\")",
+            "replacement": ".flex_none().px(8).h(18).flex().items_center().rounded(0).bg(t.blocked + \"26\")",
             "file": "main.js"
           },
           {
@@ -1669,7 +1669,7 @@
           {
             "id": "style-6",
             "anchor": "      .when(st === \"done\",",
-            "replacement": "      .when(st === \"error\", el => el.child(div().flex_none().px(8).h(18).flex().items_center().rounded(999).bg(t.ansi1 + \"26\").text_size(10.5).font_semibold().text_color(t.ansi1).child(\"Error\")))\n      .when(st === \"done\",",
+            "replacement": "      .when(st === \"error\", el => el.child(div().flex_none().px(8).h(18).flex().items_center().rounded(0).bg(t.ansi1 + \"26\").text_size(10.5).font_semibold().text_color(t.ansi1).child(\"Error\")))\n      .when(st === \"done\",",
             "file": "main.js"
           },
           {
@@ -1681,7 +1681,7 @@
           {
             "id": "spider-header-name",
             "anchor": ".child(div().flex_none().truncate().max_w(260).font_medium().text_color(t.foreground).child(name))",
-            "replacement": ".child((sessionName ?? (spiderKind === \"subagent-viewer\" ? spiderName : null))\n        ? div().flex_none().min_w(0).max_w(220).truncate().px(8).h(18).flex().items_center().rounded(999).bg(namePill?.background ?? \"#ffffff14\").font_family(mono).text_size(11).text_color(namePill?.text ?? t.foreground).tooltip(sessionName ?? spiderName).child(sessionName ?? spiderName)\n        : div().flex_none().truncate().max_w(260).font_medium().when(spiderRow, el => el.font_family(mono)).text_color(t.foreground).child(spiderName))",
+            "replacement": ".child((sessionName ?? (spiderKind === \"subagent-viewer\" ? spiderName : null))\n        ? div().flex_none().min_w(0).max_w(220).truncate().px(8).h(18).flex().items_center().rounded(0).bg(namePill?.background ?? \"#ffffff14\").font_family(mono).text_size(11).text_color(namePill?.text ?? t.foreground).tooltip(sessionName ?? spiderName).child(sessionName ?? spiderName)\n        : div().flex_none().truncate().max_w(260).font_medium().when(spiderRow, el => el.font_family(mono)).text_color(t.foreground).child(spiderName))",
             "file": "main.js"
           },
           {
@@ -1903,7 +1903,7 @@
         "new-menu/main.js": "394ec4218f24263735083b90dc7a7c5f607ab58f9a7a74b823707509e806cb1a",
         "new-menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
         "pane/close.svg": "532eb25ce41976594b69b3735e1e2f892f18f39288da7e420832b9ee66dc4ff6",
-        "pane/main.js": "c55de7ad35bfb8286a78845a8afd8707ac7653302c14624c6d400c62051b1afa",
+        "pane/main.js": "170117d3a8937dabfb820c037d4588e051ae3abc8d32a668c00d3d21e3b3b535",
         "pane/mod.json": "a10f79e972a197d0d51b37009180ac0e5518add50d601844b73cfb06539e2989",
         "pane/split-down.svg": "a9cbd394b0fe8bbb1881480dfb84072c2493f85e335b0b4c7de94b53d4a10d69",
         "pane/split-right.svg": "55b7bb600aad8463103f8848219ca8bcdc4cc620cdcb52325dde007f8275a637",
@@ -3185,13 +3185,13 @@
           {
             "id": "style-2",
             "anchor": ".child(div().flex_1().truncate().text_color(t.dim).child(folder(p.cwd)))",
-            "replacement": ".when(Boolean(spiderParent), el => el.child(div().flex_none().min_w(0).max_w(180).truncate().px(8).h(18).flex().items_center().gap(4).rounded(999).bg(parentPill?.background ?? \"#ffffff14\").font_family(mono).text_size(11).text_color(parentPill?.text ?? t.muted ?? t.dim).tooltip(`Started by ${spiderParent}`).child(svg(\"mods/spider-agents/corner-up-left.svg\").size(11).flex_none().text_color(parentPill?.text ?? t.muted ?? t.dim)).child(spiderParent)))\n      // The cwd is cut in the middle to fit the measured width (about 7 px per monospace character); the full path shows on hover.\n      .child(spiderKind === \"subagent-viewer\" ? div().flex_1() : div().id(\"spider-path\").flex_1().min_w(0).overflow_hidden().whitespace_nowrap().text_ellipsis_middle().font_family(props()?.pathFont ?? \"CaskaydiaCove Nerd Font\").text_size(11.5).text_color(t.dim).tooltip(folder(p.cwd))\n        .on_size_change((size, cx) => { if (size.width !== this.spiderPathWidth) { this.spiderPathWidth = size.width; cx.notify(); } })\n        .child(middlePath(folder(p.cwd), this.spiderPathWidth === undefined ? 80 : Math.max(1, Math.floor(this.spiderPathWidth / 7)))))",
+            "replacement": ".when(Boolean(spiderParent), el => el.child(div().flex_none().min_w(0).max_w(180).truncate().px(8).h(18).flex().items_center().gap(4).rounded(0).bg(parentPill?.background ?? \"#ffffff14\").font_family(mono).text_size(11).text_color(parentPill?.text ?? t.muted ?? t.dim).tooltip(`Started by ${spiderParent}`).child(svg(\"mods/spider-agents/corner-up-left.svg\").size(11).flex_none().text_color(parentPill?.text ?? t.muted ?? t.dim)).child(spiderParent)))\n      // The cwd is cut in the middle to fit the measured width (about 7 px per monospace character); the full path shows on hover.\n      .child(spiderKind === \"subagent-viewer\" ? div().flex_1() : div().id(\"spider-path\").flex_1().min_w(0).overflow_hidden().whitespace_nowrap().text_ellipsis_middle().font_family(props()?.pathFont ?? \"CaskaydiaCove Nerd Font\").text_size(11.5).text_color(t.dim).tooltip(folder(p.cwd))\n        .on_size_change((size, cx) => { if (size.width !== this.spiderPathWidth) { this.spiderPathWidth = size.width; cx.notify(); } })\n        .child(middlePath(folder(p.cwd), this.spiderPathWidth === undefined ? 80 : Math.max(1, Math.floor(this.spiderPathWidth / 7)))))",
             "file": "main.js"
           },
           {
             "id": "style-3",
             "anchor": ".flex_none().px(6).h(18).flex().items_center().rounded(5).bg(t.blocked + \"26\")",
-            "replacement": ".flex_none().px(8).h(18).flex().items_center().rounded(999).bg(t.blocked + \"26\")",
+            "replacement": ".flex_none().px(8).h(18).flex().items_center().rounded(0).bg(t.blocked + \"26\")",
             "file": "main.js"
           },
           {
@@ -3209,7 +3209,7 @@
           {
             "id": "style-6",
             "anchor": "      .when(st === \"done\",",
-            "replacement": "      .when(st === \"error\", el => el.child(div().flex_none().px(8).h(18).flex().items_center().rounded(999).bg(t.ansi1 + \"26\").text_size(10.5).font_semibold().text_color(t.ansi1).child(\"Error\")))\n      .when(st === \"done\",",
+            "replacement": "      .when(st === \"error\", el => el.child(div().flex_none().px(8).h(18).flex().items_center().rounded(0).bg(t.ansi1 + \"26\").text_size(10.5).font_semibold().text_color(t.ansi1).child(\"Error\")))\n      .when(st === \"done\",",
             "file": "main.js"
           },
           {
@@ -3221,7 +3221,7 @@
           {
             "id": "spider-header-name",
             "anchor": ".child(div().flex_none().truncate().max_w(260).font_medium().text_color(t.foreground).child(name))",
-            "replacement": ".child((sessionName ?? (spiderKind === \"subagent-viewer\" ? spiderName : null))\n        ? div().flex_none().min_w(0).max_w(220).truncate().px(8).h(18).flex().items_center().rounded(999).bg(namePill?.background ?? \"#ffffff14\").font_family(mono).text_size(11).text_color(namePill?.text ?? t.foreground).tooltip(sessionName ?? spiderName).child(sessionName ?? spiderName)\n        : div().flex_none().truncate().max_w(260).font_medium().when(spiderRow, el => el.font_family(mono)).text_color(t.foreground).child(spiderName))",
+            "replacement": ".child((sessionName ?? (spiderKind === \"subagent-viewer\" ? spiderName : null))\n        ? div().flex_none().min_w(0).max_w(220).truncate().px(8).h(18).flex().items_center().rounded(0).bg(namePill?.background ?? \"#ffffff14\").font_family(mono).text_size(11).text_color(namePill?.text ?? t.foreground).tooltip(sessionName ?? spiderName).child(sessionName ?? spiderName)\n        : div().flex_none().truncate().max_w(260).font_medium().when(spiderRow, el => el.font_family(mono)).text_color(t.foreground).child(spiderName))",
             "file": "main.js"
           },
           {
@@ -3461,7 +3461,7 @@
         "new-menu/main.js": "2fcc80ed1486c35816f662db2a619cdee1ec1d82997991ca4feb64c1212d2688",
         "new-menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
         "pane/close.svg": "532eb25ce41976594b69b3735e1e2f892f18f39288da7e420832b9ee66dc4ff6",
-        "pane/main.js": "1696287d5d966f97d3f06e0302eee07512312d9002eacf49bcc0b000e8461340",
+        "pane/main.js": "11004f968b23c52e6928ed191858b2a9e2f30515269ba3e2cd9b884b20bcdc68",
         "pane/mod.json": "a10f79e972a197d0d51b37009180ac0e5518add50d601844b73cfb06539e2989",
         "pane/split-down.svg": "a9cbd394b0fe8bbb1881480dfb84072c2493f85e335b0b4c7de94b53d4a10d69",
         "pane/split-right.svg": "55b7bb600aad8463103f8848219ca8bcdc4cc620cdcb52325dde007f8275a637",
@@ -4770,13 +4770,13 @@
           {
             "id": "style-2",
             "anchor": ".child(div().flex_1().truncate().text_color(t.dim).child(folder(p.cwd)))",
-            "replacement": ".when(Boolean(spiderParent), el => el.child(div().flex_none().min_w(0).max_w(180).truncate().px(8).h(18).flex().items_center().gap(4).rounded(999).bg(parentPill?.background ?? \"#ffffff14\").font_family(mono).text_size(11).text_color(parentPill?.text ?? t.muted ?? t.dim).tooltip(`Started by ${spiderParent}`).child(svg(\"mods/spider-agents/corner-up-left.svg\").size(11).flex_none().text_color(parentPill?.text ?? t.muted ?? t.dim)).child(spiderParent)))\n      // The cwd is cut in the middle to fit the measured width (about 7 px per monospace character); the full path shows on hover.\n      .child(spiderKind === \"subagent-viewer\" ? div().flex_1() : div().id(\"spider-path\").flex_1().min_w(0).overflow_hidden().whitespace_nowrap().text_ellipsis_middle().font_family(props()?.pathFont ?? \"CaskaydiaCove Nerd Font\").text_size(11.5).text_color(t.dim).tooltip(folder(p.cwd))\n        .on_size_change((size, cx) => { if (size.width !== this.spiderPathWidth) { this.spiderPathWidth = size.width; cx.notify(); } })\n        .child(middlePath(folder(p.cwd), this.spiderPathWidth === undefined ? 80 : Math.max(1, Math.floor(this.spiderPathWidth / 7)))))",
+            "replacement": ".when(Boolean(spiderParent), el => el.child(div().flex_none().min_w(0).max_w(180).truncate().px(8).h(18).flex().items_center().gap(4).rounded(0).bg(parentPill?.background ?? \"#ffffff14\").font_family(mono).text_size(11).text_color(parentPill?.text ?? t.muted ?? t.dim).tooltip(`Started by ${spiderParent}`).child(svg(\"mods/spider-agents/corner-up-left.svg\").size(11).flex_none().text_color(parentPill?.text ?? t.muted ?? t.dim)).child(spiderParent)))\n      // The cwd is cut in the middle to fit the measured width (about 7 px per monospace character); the full path shows on hover.\n      .child(spiderKind === \"subagent-viewer\" ? div().flex_1() : div().id(\"spider-path\").flex_1().min_w(0).overflow_hidden().whitespace_nowrap().text_ellipsis_middle().font_family(props()?.pathFont ?? \"CaskaydiaCove Nerd Font\").text_size(11.5).text_color(t.dim).tooltip(folder(p.cwd))\n        .on_size_change((size, cx) => { if (size.width !== this.spiderPathWidth) { this.spiderPathWidth = size.width; cx.notify(); } })\n        .child(middlePath(folder(p.cwd), this.spiderPathWidth === undefined ? 80 : Math.max(1, Math.floor(this.spiderPathWidth / 7)))))",
             "file": "main.js"
           },
           {
             "id": "style-3",
             "anchor": ".flex_none().px(6).h(18).flex().items_center().rounded(5).bg(t.blocked + \"26\")",
-            "replacement": ".flex_none().px(8).h(18).flex().items_center().rounded(999).bg(t.blocked + \"26\")",
+            "replacement": ".flex_none().px(8).h(18).flex().items_center().rounded(0).bg(t.blocked + \"26\")",
             "file": "main.js"
           },
           {
@@ -4794,7 +4794,7 @@
           {
             "id": "style-6",
             "anchor": "      .when(st === \"done\",",
-            "replacement": "      .when(st === \"error\", el => el.child(div().flex_none().px(8).h(18).flex().items_center().rounded(999).bg(t.ansi1 + \"26\").text_size(10.5).font_semibold().text_color(t.ansi1).child(\"Error\")))\n      .when(st === \"done\",",
+            "replacement": "      .when(st === \"error\", el => el.child(div().flex_none().px(8).h(18).flex().items_center().rounded(0).bg(t.ansi1 + \"26\").text_size(10.5).font_semibold().text_color(t.ansi1).child(\"Error\")))\n      .when(st === \"done\",",
             "file": "main.js"
           },
           {
@@ -4806,7 +4806,7 @@
           {
             "id": "spider-header-name",
             "anchor": ".child(div().flex_none().truncate().max_w(260).font_medium().text_color(t.foreground).child(name))",
-            "replacement": ".child((sessionName ?? (spiderKind === \"subagent-viewer\" ? spiderName : null))\n        ? div().flex_none().min_w(0).max_w(220).truncate().px(8).h(18).flex().items_center().rounded(999).bg(namePill?.background ?? \"#ffffff14\").font_family(mono).text_size(11).text_color(namePill?.text ?? t.foreground).tooltip(sessionName ?? spiderName).child(sessionName ?? spiderName)\n        : div().flex_none().truncate().max_w(260).font_medium().when(spiderRow, el => el.font_family(mono)).text_color(t.foreground).child(spiderName))",
+            "replacement": ".child((sessionName ?? (spiderKind === \"subagent-viewer\" ? spiderName : null))\n        ? div().flex_none().min_w(0).max_w(220).truncate().px(8).h(18).flex().items_center().rounded(0).bg(namePill?.background ?? \"#ffffff14\").font_family(mono).text_size(11).text_color(namePill?.text ?? t.foreground).tooltip(sessionName ?? spiderName).child(sessionName ?? spiderName)\n        : div().flex_none().truncate().max_w(260).font_medium().when(spiderRow, el => el.font_family(mono)).text_color(t.foreground).child(spiderName))",
             "file": "main.js"
           },
           {
@@ -5046,7 +5046,7 @@
         "new-menu/main.js": "2fcc80ed1486c35816f662db2a619cdee1ec1d82997991ca4feb64c1212d2688",
         "new-menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
         "pane/close.svg": "532eb25ce41976594b69b3735e1e2f892f18f39288da7e420832b9ee66dc4ff6",
-        "pane/main.js": "907795ff3009caf516e3ddff3053b591c3b11bd5151f1bdcdf1f78d2bb0919a8",
+        "pane/main.js": "d01ee06fc28cb425a244d3141aa58b0d649b463fc19cf46bc9d4b8f1ababbbf1",
         "pane/mod.json": "a10f79e972a197d0d51b37009180ac0e5518add50d601844b73cfb06539e2989",
         "pane/split-down.svg": "a9cbd394b0fe8bbb1881480dfb84072c2493f85e335b0b4c7de94b53d4a10d69",
         "pane/split-right.svg": "55b7bb600aad8463103f8848219ca8bcdc4cc620cdcb52325dde007f8275a637",

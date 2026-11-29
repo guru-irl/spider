@@ -112,11 +112,13 @@ test('the pane renders progress and then one refusal notice with a code tooltip'
   const openOverlay = vi.fn(), draw = makeHeader('0.1.18', { openOverlay, feedback });
   const pill = byId(draw(), 'spider-machine-pill');
   expect(texts(pill)).toContain('Moving to build-box…');
+  expect(pill.styles).toMatchObject({ px: [8], h: [18], rounded: [0], bg: ['#ffffff14'] });
   expect(flat(pill).some(node => node.styles.frames?.length)).toBe(true);
   expect(pill.events.on_click).toBeUndefined();
   feedback.set(key, { kind: 'refused', code: 'repo-unmapped', message: 'Repository is not mapped.', nextStep: 'Map it on build-box.' });
   const root = draw(), notice = byId(root, 'spider-agent-roam-notice');
   expect(texts(notice)).toEqual(['Repository is not mapped. Map it on build-box.']);
+  expect(notice.styles).toMatchObject({ px: [8], py: [2], rounded: [0], bg: ['#ffffff14'], text_color: [colors.blocked] });
   expect(notice.styles.tooltip[0]).toContain('repo-unmapped');
   expect(flat(root).filter(node => node.styles.id?.[0] === 'spider-agent-roam-notice')).toHaveLength(1);
 });
@@ -139,7 +141,7 @@ test('0.1.18 pane keeps the coloured session pill and separate machine label', (
   const root = render('0.1.18');
   expect(texts(root).slice(0, 3)).toEqual(['Planner', 'box-1.invalid', '/home/example/work']);
   const name = flat(root).find(node => node.styles.tooltip?.[0] === 'Planner');
-  expect(name?.styles).toMatchObject({ rounded: [999], bg: ['#82aaff33'], text_color: [colors.foreground] });
+  expect(name?.styles).toMatchObject({ px: [8], rounded: [0], bg: ['#82aaff33'], text_color: [colors.foreground] });
 });
 
 test('local agent has the hostname after its name pill', () => {

@@ -1,5 +1,5 @@
 import { CustomEditor, InteractiveMode, Theme, initTheme, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { Container, Spacer, TruncatedText, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
+import { Container, ScrollView, Spacer, Text, TruncatedText, TuiAltScreen, VStack, stripTerminalSequences, visibleWidth, type Terminal } from "@earendil-works/pi-tui";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { registerInputBand } from "./index.js";
 import glass from "../../../herdr/assets/themes/dracula-plus-glass.json" with { type: "json" };
@@ -38,7 +38,7 @@ function mode(steering = ["Check the result"], followUp = ["Summarize it"]) {
   return { instance, getText: () => text };
 }
 
-it("draws steering and follow-up bands with a gray bar and hourglass, then Pi's hint", () => {
+it("draws steering and follow-up bands without the dequeue hint", () => {
   stop = activate({ "ui.icons": "nerd" });
   const { instance } = mode();
   instance.updatePendingMessagesDisplay();
@@ -46,13 +46,62 @@ it("draws steering and follow-up bands with a gray bar and hourglass, then Pi's 
   expect(plain(rows)).toEqual([
     "", `▖${"▄".repeat(31)}`, "▌ \u{F051F}  Check the result", `▘${"▀".repeat(31)}`,
     `▖${"▄".repeat(31)}`, "▌ \u{F051F}  Summarize it", `▘${"▀".repeat(31)}`,
-    " ↳ Option+Up to edit all que...",
   ]);
   expect(rows[1]).toContain(`${dim}▖`);
   expect(rows[2]).toContain(`${dim}▌`);
   expect(rows[2]).toContain(`${dim}\u{F051F} `);
   expect(rows[2]).toContain(strip);
   expect(rows.every(row => visibleWidth(row) <= 32)).toBe(true);
+});
+
+it.each(["Check the result", "Summarize it"])("clicking %s restores the entire queue and Pi's status", message => {
+  stop = activate({ "ui.icons": "nerd" });
+  const { instance, getText } = mode();
+  let input: (data: string) => void = () => {};
+  const terminal: Terminal = {
+    columns: 80, rows: 24, kittyProtocolActive: false,
+    start: onInput => { input = onInput; }, stop() {}, write() {}, hideCursor() {}, showCursor() {},
+    moveBy() {}, clearLine() {}, clearFromCursor() {}, clearScreen() {}, setTitle() {}, setProgress() {}, setProgramStatus() {}, drainInput: async () => {},
+  };
+  const tui = new TuiAltScreen(terminal, false);
+  const chat = new Container();
+  Object.assign(instance, { chatContainer: chat, ui: tui });
+  instance.updatePendingMessagesDisplay();
+  // Match Pi's fullscreen layout: a scrollable transcript and a fixed dock.
+  const dock = new VStack([
+    { component: instance.pendingMessagesContainer, shrink: 1, minSize: 0 },
+    { component: new Text("Editor", 0, 0), shrink: 1, minSize: 3 },
+  ]);
+  tui.setLayoutRoot(new VStack([
+    { component: new ScrollView(chat, { follow: "end", primary: true }), basis: 0, grow: 1, shrink: 1, minSize: 1 },
+    { component: dock, basis: "auto", grow: 0, shrink: 1, minSize: 1 },
+  ]));
+  tui.start();
+  try {
+    tui.renderNow();
+    const lines = tui.getScreenLines().map(stripTerminalSequences);
+    const y = lines.findIndex(line => line.includes(message));
+    expect(y).toBeGreaterThanOrEqual(0);
+    input(`\x1b[<0;4;${y + 1}M`);
+    input(`\x1b[<0;4;${y + 1}m`);
+    expect(getText()).toBe("Check the result\n\nSummarize it\n\ndraft");
+    expect(instance.getAllQueuedMessages()).toEqual({ steering: [], followUp: [] });
+    expect(plain(chat.render(80)).join("\n")).toContain("Restored 2 queued messages to editor");
+  } finally {
+    tui.stop({ preserveScreen: true });
+  }
+});
+
+it("does not handle clicks outside a queued band", () => {
+  stop = activate();
+  const { instance, getText } = mode();
+  instance.updatePendingMessagesDisplay();
+  const container = instance.pendingMessagesContainer as Container;
+  const rows = container.render(80);
+  const click = { type: "click" as const, button: "left" as const, x: 2, y: 0, screenX: 2, screenY: 0, width: 80, height: rows.length, shift: false, alt: false, ctrl: false };
+  expect(container.handleMouse(click)).toBeUndefined();
+  expect(getText()).toBe("draft");
+  expect(instance.getAllQueuedMessages()).toEqual({ steering: ["Check the result"], followUp: ["Summarize it"] });
 });
 
 it("keeps Pi's dequeue behavior and restores the stock display when disabled", () => {
@@ -100,6 +149,7 @@ it("falls back to the untouched stock display when Pi changes the queue shape", 
   stop = activate({ "ui.icons": "nerd" });
   instance.updatePendingMessagesDisplay();
   expect(container.render(60)).toEqual(stock);
+  expect(plain(container.render(60)).join("\n")).toContain("↳ Option+Up to edit all queued messages");
 });
 
 it("includes compaction messages and keeps the editor opt-out", () => {

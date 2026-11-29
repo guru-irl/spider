@@ -81,7 +81,7 @@ describe("transcript card bars", () => {
     ["batch", [{ exitCode: 0 }, { exitCode: 1 }], false, "error"],
     ["batch", [{ exitCode: 0 }, { exitCode: null }], false, "dim"],
   ] as const)("uses structured %s outcome for its bar", (action, details, isError, color) => {
-    const card = tool("spider", { action, on: "remote" }); update(card, details, isError); check(card.render(64), color);
+    const card = tool("spider", { action, on: "remote.invalid" }); update(card, details, isError); check(card.render(64), color);
   });
   it("keeps a partial batch neutral until every command has a result", () => {
     const card = tool("spider", { action: "batch", commands: [{ code: "first" }, { code: "second" }] });

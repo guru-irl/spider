@@ -142,10 +142,11 @@ const fixture = ({ changes = [], files, records, unmapped, names, ...options } =
 const selected = result => Object.keys(result.selected).sort();
 const assertSelected = (result, ...files) => assert.deepEqual(selected(result), files.sort());
 
-test('the temporary serial list is a nonempty, sorted subset of the original old-path tests', () => {
-  // Frozen at introduction. Deletion PRs shrink the JSON; they do not add to this allowlist.
-  const original = new Set([
-    'barriers', 'freeze-journal', 'machine-move-socket', 'move-agent-guards', 'move-checkout',
+test('the temporary serial list is a nonempty, sorted subset of the approved old-path tests', () => {
+  // Frozen at introduction, with one exception: 952E deletes intercom-revocation-recovery and its list entry.
+  // Deletion PRs shrink the JSON; they do not add to this allowlist.
+  const approved = new Set([
+    'barriers', 'freeze-journal', 'intercom-revocation-recovery', 'machine-move-socket', 'move-agent-guards', 'move-checkout',
     'move-control-port', 'move-failure-detail', 'move-faults', 'move-finalization', 'move-ports',
     'move-preflight-cause', 'move-recovery-refusal', 'move-runtime-service', 'move',
     'prestage-diagnostics', 'private-transfer-diagnostics', 'pushed-move-evidence', 'unfrozen-move',
@@ -156,7 +157,7 @@ test('the temporary serial list is a nonempty, sorted subset of the original old
   assert.deepEqual(files, [...new Set(files)].sort());
   const rootFiles = new Set(selector.testInventory(process.cwd()));
   for (const file of files) {
-    assert.ok(original.has(file), `${file} was not in the original old-path set`);
+    assert.ok(approved.has(file), `${file} was not in the approved old-path set`);
     assert.ok(rootFiles.has(file), `${file} no longer exists in the root test inventory`);
   }
 });

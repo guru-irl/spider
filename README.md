@@ -12,7 +12,7 @@ Spider is an extension for the [pi coding agent](https://github.com/earendil-wor
 
 2. Start pi and run `/doctor`.
 
-Or let your agent do it:
+Or ask your agent to set up spider:
 
 ```text
 Read https://raw.githubusercontent.com/guru-irl/spider/main/skills/setup-spider/SKILL.md and follow it to set up spider.
@@ -40,7 +40,7 @@ Sessions on different machines can message one another. You can also stop a sess
 
 ![Herdr showing sessions grouped by machine and a pane on another machine](docs/assets/readme/roaming.png)
 
-Roaming needs Herdr on each machine, and your Mac's Herdr must reach each machine over SSH. Upgrade all roaming machines together. If a move needs recovery, read the [roaming reference](docs/reference.md#roaming-preview) before using `spider roam set-home <session> <machine> --force`.
+Roaming needs Herdr on each machine, and your Mac's Herdr must reach each machine over SSH. Upgrade all roaming machines together. If you have an older roaming setup, follow the [roaming upgrade guide](docs/guide/roaming-upgrade.md). If a move needs recovery, read the [roaming reference](docs/reference.md#roaming-preview) before using `spider roam set-home <session> <machine> --force`.
 
 ### Keep what pi learns
 
@@ -61,6 +61,8 @@ Search project notes, indexed files and web pages, past sessions, and todos in o
 ## Skills included with spider
 
 Spider ships two skill collections, adapted to pi and the `spider` tool. Spider's instructions ask the agent to load a matching skill before it acts, and you can run one yourself with `/skill:<name>`.
+
+![The why skill investigates a paging decision and answers with commit and issue citations](docs/assets/readme/skills.png)
 
 - [superpowers](https://github.com/obra/superpowers) by Jesse Vincent: 14 workflow skills, including brainstorming, writing plans, test-driven development, systematic debugging, and requesting and receiving code review. See the [skill list](packages/superpowers/README.md).
 - [pstack](https://github.com/cursor/plugins) by Lauren Tan, through Michael Denyer's [pstack-claude](https://github.com/michael-denyer/pstack-claude) port: 33 skills. `how`, `why`, and `teach` explain code and the decisions behind it, `unslop` and `technical-writing` tighten prose, `ketchup` catches you up on a long chat, and 24 short engineering principles guide everyday choices. See the [skill list](packages/pstack/README.md).

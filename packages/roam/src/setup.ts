@@ -30,7 +30,32 @@ const uuidKeys = ["machineId"];
 const boxKeys = ["version", "machineId", "hubMachineId", "coreId", "agentDir"];
 const pendingCodes = new Set(["lock-occupied", "lock-owner-uncertain", "process-identity-unavailable", "core-pin-busy", "SQLITE_BUSY", "SQLITE_LOCKED", "EEXIST",
   "diagnostic-snapshot-changing", "diagnostic-snapshot-wal-unpublished", "diagnostic-snapshot-wal-index-missing"]);
-const refusal = () => new Error("setup-state-conflict");
+const setupNextSteps = {
+  "setup-hc-required": "Pass --hc with the absolute path to the Herdr CLI.",
+  "setup-file-unsafe": "Check file ownership, permissions, and links before retrying.",
+  "setup-db-incompatible": "Use a database compatible with Spider roaming schema 14.",
+  "setup-herdr-config-mismatch": "Select the Herdr config for this Spider root and Pi agent.",
+  "setup-published-state-missing": "Restore the missing setup files before retrying.",
+  "setup-state-conflict": "Check the local roaming state and retry setup.",
+  "setup-environment-invalid": "Check the home, Pi agent, and XDG config settings before retrying.",
+  "setup-invalid-arguments": "Send a valid private box setup request.",
+  "setup-core-unverified": "Check that the enrolled Herdr core is running before retrying.",
+  "setup-pending": "Wait for the local state to settle, then retry setup.",
+};
+type SetupFailureReason = keyof typeof setupNextSteps;
+class SetupRefusal extends Error {
+  constructor(readonly reason: SetupFailureReason) { super(reason); }
+}
+const refusal = (reason: SetupFailureReason = "setup-state-conflict") => new SetupRefusal(reason);
+export function setupFailureText(reason: string): string {
+  const known = Object.hasOwn(setupNextSteps, reason) ? reason as SetupFailureReason : "setup-state-conflict";
+  return `${known}. ${setupNextSteps[known]}\n`;
+}
+function unsafePathError(error: unknown): never {
+  const code = (error as NodeJS.ErrnoException).code;
+  if (code && ["ELOOP", "ENOTDIR", "EACCES", "EPERM", "diagnostic-snapshot-unsafe"].includes(code)) throw refusal("setup-file-unsafe");
+  throw error;
+}
 const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
 const owned = (stat: { uid: number }) => typeof process.getuid !== "function" || stat.uid === process.getuid();
 const absolute = (value: unknown): value is string => typeof value === "string" && value.length <= 4096 && isAbsolute(value) &&
@@ -47,9 +72,9 @@ function directory(path: string, privateMode: boolean): boolean {
   try {
     const stat = lstatSync(path);
     if (!stat.isDirectory() || !owned(stat) || realpathSync(path) !== path ||
-        (privateMode ? (stat.mode & 0o7777) !== 0o700 : (stat.mode & 0o022) !== 0)) throw refusal();
+        (privateMode ? (stat.mode & 0o7777) !== 0o700 : (stat.mode & 0o022) !== 0)) throw refusal("setup-file-unsafe");
     return true;
-  } catch (error) { if (missing(error)) return false; throw error; }
+  } catch (error) { if (missing(error)) return false; return unsafePathError(error); }
 }
 async function createDirectory(path: string): Promise<void> {
   if (directory(path, false)) return;
@@ -57,23 +82,23 @@ async function createDirectory(path: string): Promise<void> {
   await createDirectory(parent);
   try { mkdirSync(path, { mode: 0o700 }); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
-  if (!directory(path, true)) throw refusal();
+  if (!directory(path, true)) throw refusal("setup-file-unsafe");
   await syncStateDirectory(parent);
 }
 type FileMode = "private" | "existing";
 function checkedFile(file: string, mode: FileMode, read?: { maximum: number; consume(bytes: Buffer): void }): boolean {
   const parent = dirname(file);
-  try { if (realpathSync(parent) !== parent) throw refusal(); }
-  catch (error) { if (missing(error)) return false; throw error; }
+  try { if (realpathSync(parent) !== parent) throw refusal("setup-file-unsafe"); }
+  catch (error) { if (missing(error)) return false; return unsafePathError(error); }
   let fd: number;
   try { fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
-  catch (error) { if (missing(error)) return false; throw error; }
+  catch (error) { if (missing(error)) return false; return unsafePathError(error); }
   try {
     const stat = fstatSync(fd);
     const safeMode = mode === "private" ? (stat.mode & 0o7777) === 0o600 : (stat.mode & 0o022) === 0;
-    if (!stat.isFile() || !owned(stat) || stat.nlink !== 1 || !safeMode || realpathSync(file) !== file) throw refusal();
+    if (!stat.isFile() || !owned(stat) || stat.nlink !== 1 || !safeMode || realpathSync(file) !== file) throw refusal("setup-file-unsafe");
     if (read) {
-      if (stat.size > read.maximum) throw refusal();
+      if (stat.size > read.maximum) throw refusal("setup-file-unsafe");
       const bytes = Buffer.alloc(stat.size + 1);
       let total = 0;
       while (total < bytes.length) {
@@ -83,7 +108,7 @@ function checkedFile(file: string, mode: FileMode, read?: { maximum: number; con
       }
       const after = fstatSync(fd), named = lstatSync(file);
       if (total !== stat.size || after.size !== stat.size || after.mtimeMs !== stat.mtimeMs || after.ctimeMs !== stat.ctimeMs ||
-          named.ino !== stat.ino || named.dev !== stat.dev) throw refusal();
+          named.ino !== stat.ino || named.dev !== stat.dev) throw refusal("setup-file-unsafe");
       read.consume(bytes.subarray(0, total));
     }
     return true;
@@ -109,18 +134,20 @@ function localState(root: string): Prepared {
   const identity = saved === undefined ? null : (saved as { machineId: MachineId }).machineId;
   const raw = json(join(root, "roam", "config.json"));
   const config = raw === undefined ? null : parseConfig(raw);
+  if (config && identity === null) throw refusal("setup-published-state-missing");
   if (config && config.machineId !== identity) throw refusal();
   return { root, identity, config };
 }
 function dbLayout(db: Db, identity: MachineId | null): "fresh" | "prepared" {
   const version = Number(db.pragma("user_version"));
   if (version === 0 && !db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get()) return "fresh";
-  if (version !== 14 || identity === null) throw refusal();
+  if (version !== 14) throw refusal("setup-db-incompatible");
+  if (identity === null) throw refusal();
   const meta = db.prepare("SELECT machine_id FROM roam_meta WHERE id=1").get() as { machine_id?: unknown } | undefined;
   if (meta?.machine_id !== identity) throw refusal();
   db.prepare("SELECT state, destination FROM session_homes LIMIT 0");
   validateRoamLayout(db, "global", "inspect");
-  if (db.pragma("quick_check(1)") !== "ok") throw refusal();
+  if (db.pragma("quick_check(1)") !== "ok") throw refusal("setup-db-incompatible");
   return "prepared";
 }
 function inspectDatabase(file: string, identity: MachineId | null): "absent" | "fresh" | "prepared" {
@@ -128,10 +155,12 @@ function inspectDatabase(file: string, identity: MachineId | null): "absent" | "
   const wal = checkedFile(`${file}-wal`, "existing"), shm = checkedFile(`${file}-shm`, "existing");
   if (checkedFile(`${file}-journal`, "existing") || (!exists && (wal || shm))) throw refusal();
   if (!exists) return "absent";
-  const db = openDiagnosticSnapshot(file);
-  if (!db) throw refusal();
-  try { return db.raw.transaction(() => dbLayout(db, identity)).deferred(); }
-  finally { db.close(); }
+  try {
+    const db = openDiagnosticSnapshot(file);
+    if (!db) throw refusal();
+    try { return db.raw.transaction(() => dbLayout(db, identity)).deferred(); }
+    finally { db.close(); }
+  } catch (error) { return unsafePathError(error); }
 }
 async function initDatabase(file: string, root: string, machineId: MachineId, absent: boolean): Promise<void> {
   if (absent) {
@@ -146,7 +175,7 @@ async function initDatabase(file: string, root: string, machineId: MachineId, ab
     }).immediate();
   } finally { db.close(); }
 }
-function herdrState(root: string, desired: HerdrSelection, box: boolean) {
+function herdrState(root: string, desired: HerdrSelection, box: boolean, mustExist = false) {
   const global = json(join(root, "config.json"), MAX_JSON, "existing");
   if (global !== undefined && !record(global)) throw refusal();
   const configured = global?.["herdr.config"];
@@ -158,10 +187,11 @@ function herdrState(root: string, desired: HerdrSelection, box: boolean) {
   if (raw !== undefined) {
     const config = parseHerdrConfig(raw);
     if (config.globalRoot !== root || config.agentDirectory !== desired.agentDirectory || config.enabled === false ||
-        (desired.binary !== undefined && config.core.binary !== desired.binary) || (box && config.core.config !== coreConfig)) throw refusal();
+        (desired.binary !== undefined && config.core.binary !== desired.binary) || (box && config.core.config !== coreConfig)) throw refusal("setup-herdr-config-mismatch");
     return { file, create: null };
   }
-  if (configured !== undefined || !desired.binary) throw refusal();
+  if (mustExist || configured !== undefined) throw refusal("setup-published-state-missing");
+  if (!desired.binary) throw refusal("setup-hc-required");
   return { file, create: { mode: "core-only", enabled: true, globalRoot: root, agentDirectory: desired.agentDirectory, shellRc: desired.shellRc,
     core: { binary: desired.binary, config: coreConfig }, machines: [] } };
 }
@@ -180,9 +210,10 @@ async function prepare(state: Prepared, desired: HerdrSelection, box: boolean): 
   const { root, config, identity } = state;
   const database = join(root, "spider.db"), routesFile = join(root, "roam", "intercom-v0.json");
   const verifyOnly = box ? config?.enabled === true : config !== null;
-  const db = inspectDatabase(database, identity), herdr = herdrState(root, desired, box), routes = json(routesFile, 64 * 1024);
+  const db = inspectDatabase(database, identity), routes = json(routesFile, 64 * 1024);
+  if (verifyOnly && (db !== "prepared" || routes === undefined)) throw refusal("setup-published-state-missing");
+  const herdr = herdrState(root, desired, box, verifyOnly);
   if (routes !== undefined) checkRoutes(routes, config);
-  if (verifyOnly && (db !== "prepared" || herdr.create !== null || routes === undefined)) throw refusal();
   const machineId = identity ?? loadMachineIdentity(root);
   if (db !== "prepared") await initDatabase(database, root, machineId, db === "absent");
   if (herdr.create !== null) {
@@ -191,15 +222,19 @@ async function prepare(state: Prepared, desired: HerdrSelection, box: boolean): 
   }
   if (routes === undefined) await publish(routesFile, { version: 1, sendTo: [],
     acceptFrom: box ? [{ machineId: config!.hubMachineId, alias: "mac" }] : [] });
-  if (inspectDatabase(database, machineId) !== "prepared" || herdrState(root, desired, box).create !== null) throw refusal();
-  checkRoutes(json(routesFile, 64 * 1024), config);
+  if (inspectDatabase(database, machineId) !== "prepared") throw refusal("setup-published-state-missing");
+  herdrState(root, desired, box, true);
+  const publishedRoutes = json(routesFile, 64 * 1024);
+  if (publishedRoutes === undefined) throw refusal("setup-published-state-missing");
+  checkRoutes(publishedRoutes, config);
   return machineId;
 }
 function hubOutcome(code: Outcome<unknown>["code"], reason: string, machineId?: MachineId): Outcome<{ machineId: MachineId }> {
   return { code, reason, operationId: "", home: null, epoch: null, repairCommand: null, value: machineId === undefined ? null : { machineId } };
 }
-function isPending(error: unknown): boolean {
-  return pendingCodes.has((error as NodeJS.ErrnoException).code ?? "");
+function setupFailure(error: unknown): { code: 1 | 3; reason: SetupFailureReason } {
+  if (pendingCodes.has((error as NodeJS.ErrnoException).code ?? "")) return { code: 3, reason: "setup-pending" };
+  return { code: 1, reason: error instanceof SetupRefusal ? error.reason : "setup-state-conflict" };
 }
 export async function setupHub(root: string, input: { hc?: string }, env: Env = process.env): Promise<Outcome<{ machineId: MachineId }>> {
   if (!absolute(root) || (input.hc !== undefined && !absolute(input.hc))) return hubOutcome(2, "setup-invalid-arguments");
@@ -211,17 +246,18 @@ export async function setupHub(root: string, input: { hc?: string }, env: Env = 
     await createDirectory(root);
     const roam = join(root, "roam");
     await createDirectory(roam);
-    if (!directory(roam, true)) throw refusal();
+    if (!directory(roam, true)) throw refusal("setup-file-unsafe");
     return await withProcessLock(roam, "roam-configuration", async () => {
       const state = localState(root);
       if (state.config && state.config.role !== "hub") throw refusal();
       const machineId = await prepare(state, { binary: input.hc, configHome, agentDirectory, shellRc: join(home, ".zshrc") }, false);
       if (!state.config) await publish(join(roam, "config.json"), { role: "hub", enabled: false, peers: [], coreUnit: "launchd", machineId, hubMachineId: machineId });
       const verified = localState(root);
-      if (verified.identity !== machineId || verified.config?.role !== "hub") throw refusal();
+      if (!verified.config || !verified.identity) throw refusal("setup-published-state-missing");
+      if (verified.identity !== machineId || verified.config.role !== "hub") throw refusal();
       return hubOutcome(0, "setup-complete", machineId);
     }, { reclaimReusedOwner: true });
-  } catch (error) { return isPending(error) ? hubOutcome(3, "setup-pending") : hubOutcome(1, "setup-state-conflict"); }
+  } catch (error) { const { code, reason } = setupFailure(error); return hubOutcome(code, reason); }
 }
 function inside(parent: string, child: string): boolean {
   const path = relative(parent, child);
@@ -262,5 +298,5 @@ export async function setupBox(root: string, input: unknown, options: { env?: En
       checkInstalledAgent(root, agentDir, home, bundleUrl);
       return { ok: true, receipt: { version: 1, kind: "v0-setup", machineId, hubMachineId, coreId } };
     }, { reclaimReusedOwner: true });
-  } catch (error) { return isPending(error) ? { ok: false, code: 3, reason: "setup-pending" } : { ok: false, code: 1, reason: "setup-state-conflict" }; }
+  } catch (error) { return { ok: false, ...setupFailure(error) }; }
 }

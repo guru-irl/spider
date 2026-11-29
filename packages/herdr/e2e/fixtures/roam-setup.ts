@@ -98,7 +98,8 @@ export async function prepareRoamingFixture(suite: Suite, input: { source: strin
     env: { ...suite.env, ...cores.local.env, HC_SESSION: cores.local.namespace, HC_SOCKET: cores.local.socket, SPIDER_GLOBAL_ROOT: hubRoot,
       PI_CODING_AGENT_DIR: hubAgent, PI_CODING_AGENT_SESSION_DIR: join(hubAgent, 'sessions'), SPIDER_ROAM_PI: suite.pi.launcher } };
   const boxEnv = { ...suite.env, ...cores.dest.env, HC_SESSION: cores.dest.namespace, HC_SOCKET: cores.dest.socket, SPIDER_GLOBAL_ROOT: boxRoot,
-    PATH: [bin, dirname(pi), suite.env.PATH].join(':'), PI_CODING_AGENT_DIR: boxAgent, PI_CODING_AGENT_SESSION_DIR: join(boxAgent, 'sessions'), SPIDER_ROAM_PI: pi };
+    PATH: [bin, dirname(pi), suite.env.PATH].join(':'), PI_CODING_AGENT_DIR: boxAgent, PI_CODING_AGENT_SESSION_DIR: join(boxAgent, 'sessions'), SPIDER_ROAM_PI: pi,
+    SPIDER_TEST_ROAM_SYSTEMCTL: join(bin, 'systemctl') };
   for (const dir of [join(hubAgent, 'sessions'), join(boxAgent, 'sessions'), unitDir, bin]) await mkdir(dir, { recursive: true, mode: 0o700 });
   await writeFile(coreUnit, 'existing fixture core service\n', { mode: 0o600 });
   const auth = '{"fixture":{"type":"api_key","key":"fixture-only"}}\n';
@@ -118,6 +119,8 @@ if (args === '--user is-system-running') console.log('running');
 else if (args === '--user show-environment') console.log(${JSON.stringify(`PI_CODING_AGENT_DIR=${boxAgent}`)});
 else if (args === '--user show --property=Transient,FragmentPath,MainPID ${CORE_UNIT}')
   console.log(${JSON.stringify(`Transient=no\nFragmentPath=${coreUnit}\nMainPID=${cores.dest.pid}`)});
+else if (args === '--user list-units --all --plain --no-legend --no-pager spider-pair-*.service') process.exitCode = 0;
+else if (args === '--user list-unit-files --plain --no-legend --no-pager spider-pair-*.service') process.exitCode = 1;
 else process.exitCode = 1;
 `, { mode: 0o700 });
 

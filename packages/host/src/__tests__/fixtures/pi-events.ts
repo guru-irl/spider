@@ -38,7 +38,7 @@ interface HostFixturePi {
   on(name: string, handler: HostFixtureHook): () => void;
   registerTool(): void; registerCommand(): void; registerShortcut(): void; registerMessageRenderer(): void; registerEntryRenderer(): void;
   getSessionName(): string | undefined; sendMessage(message: HostFixtureMessage): void;
-  sendUserMessage(): void; appendEntry(): void;
+  sendUserMessage(): void; appendEntry: ExtensionAPI['appendEntry'];
 }
 interface HostSessionFixture { pi: HostFixturePi; ctx: HostFixtureContext; hooks: Map<string, HostFixtureHook[]>; sent: any[]; setPersistMessages(value: boolean): void }
 export function createHostSessionFixture(options: {

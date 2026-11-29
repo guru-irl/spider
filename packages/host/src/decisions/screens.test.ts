@@ -52,7 +52,7 @@ async function mount(
   const session = previous?.session ?? SessionManager.inMemory(cwd);
   const notices: string[] = [];
   const fixture = createHostSessionFixture({ cwd, sessionId: session.getSessionId(), sessionManager: session, sessionName: "stock", notify: message => notices.push(message) });
-  fixture.pi.appendEntry = session.appendCustomEntry.bind(session) as typeof fixture.pi.appendEntry;
+  fixture.pi.appendEntry = (type, data) => { session.appendCustomEntry(type, data); };
   const keys = new Map<KeyId, () => unknown>();
   const commands = new Map<string, () => unknown>();
   const overlays: unknown[] = [];

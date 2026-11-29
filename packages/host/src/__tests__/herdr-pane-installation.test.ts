@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Gurupungav Narayanan
 import { createHash } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmod, cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, cp, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { afterEach, expect, test } from 'vitest';
 import * as installation from '../herdr/pane-installation.js';
@@ -28,6 +28,91 @@ async function fixture(protocol = 1, reportedDigest?: string) {
   const run = (wanted = digest, expectedProtocol = 1) => spawnSync(process.execPath, ['-e', PANE_ENDPOINT_BOOTSTRAP, wanted, String(expectedProtocol), JSON.stringify({ version: 1, op: 'renew-viewers', leases: [] })], { env: { ...process.env, SPIDER_GLOBAL_ROOT: root }, encoding: 'utf8', timeout: 5000 });
   return { root, packageRoot, registry, marker, digest, run };
 }
+const endpointFile = (digest: string) => `endpoints/pane-endpoint-${digest}.mjs`;
+const newStagedPath = (f: { root: string; digest: string }) => join(f.root, 'herdr', endpointFile(f.digest));
+const legacyStagedPath = (f: { packageRoot: string; digest: string }) => join(f.packageRoot, 'dist/herdr', `pane-endpoint-${f.digest}.mjs`);
+
+test('setup publishes a private immutable endpoint outside the build tree', async () => {
+  const f = await fixture(), staged = newStagedPath(f);
+  expect(await stagePaneEndpointInstallation(f.root, f.packageRoot)).toContain(staged);
+  const before = await stat(staged);
+  expect(before.mode & 0o777).toBe(0o600);
+  expect((await stat(join(f.root, 'herdr/endpoints'))).mode & 0o777).toBe(0o700);
+  expect(await stagePaneEndpointInstallation(f.root, f.packageRoot)).toEqual([]);
+  expect((await stat(staged)).ino).toBe(before.ino);
+  expect(await readdir(join(f.root, 'herdr/endpoints'))).toEqual([`pane-endpoint-${f.digest}.mjs`]);
+});
+
+test('a rebuild that empties dist leaves the staged endpoint and local doctor available', async () => {
+  const f = await fixture();
+  await stagePaneEndpointInstallation(f.root, f.packageRoot);
+  const dist = join(f.packageRoot, 'dist');
+  await rm(dist, { recursive: true }); await mkdir(dist);
+  const before = await readFile(f.registry);
+  await expect(inspectPaneInstallation('local', () => probeLocalPaneEndpoint(f.root, f.packageRoot))).resolves.toEqual({ failures: [] });
+  const result = f.run();
+  expect(result.status, result.stderr).toBe(0);
+  expect(JSON.parse(result.stdout).op).toBe('renew-viewers');
+  expect(await readFile(f.registry)).toEqual(before);
+  expect(await readdir(dist)).toEqual([]);
+});
+
+test('one setup migrates the old dist-relative registry even if the staged copy was lost', async () => {
+  const f = await fixture();
+  const legacy = { version: 1, packageRoot: f.packageRoot, endpoint: { file: `pane-endpoint-${f.digest}.mjs`, digest: f.digest, protocol: 1 } };
+  await writeFile(f.registry, JSON.stringify(legacy));
+  await rm(legacyStagedPath(f));
+  await stagePaneEndpointInstallation(f.root, f.packageRoot);
+  expect(JSON.parse(await readFile(f.registry, 'utf8'))).toEqual({ ...legacy, endpoint: { ...legacy.endpoint, file: endpointFile(f.digest) } });
+  expect(await readFile(newStagedPath(f))).toEqual(await readFile(join(f.packageRoot, 'dist/herdr/pane-endpoint.mjs')));
+  await expect(stat(legacyStagedPath(f))).rejects.toMatchObject({ code: 'ENOENT' });
+  await expect(probeLocalPaneEndpoint(f.root, f.packageRoot)).resolves.toBeUndefined();
+});
+
+test.each(['missing', 'changed'] as const)('bootstrap tells the user to rerun setup for a %s staged file and never imports a fallback', async failure => {
+  const f = await fixture(), source = join(f.packageRoot, 'dist/herdr/pane-endpoint.mjs');
+  const markOnImport = `import{writeFileSync as mark}from'node:fs';mark(${JSON.stringify(f.marker)},'imported');\n`;
+  const original = markOnImport + await readFile(source, 'utf8');
+  const digest = createHash('sha256').update(original).digest('hex');
+  // Both dist copies have matching bytes and would run an observable import effect.
+  await writeFile(source, original);
+  await writeFile(legacyStagedPath({ ...f, digest }), original, { mode: 0o600 });
+  await mkdir(join(f.root, 'herdr/endpoints'), { mode: 0o700 });
+  await writeFile(f.registry, JSON.stringify({ version: 1, packageRoot: f.packageRoot, endpoint: { file: endpointFile(digest), digest, protocol: 1 } }));
+  const staged = newStagedPath({ ...f, digest });
+  if (failure === 'changed') await writeFile(staged, original + '\n// changed', { mode: 0o600 });
+  const result = f.run(digest);
+  expect(result.status).toBe(1);
+  expect(JSON.parse(result.stderr)).toMatchObject({ code: failure === 'missing' ? 'pane-installation-missing' : 'pane-endpoint-build-mismatch', message: expect.stringMatching(/rerun .*setup/i) });
+  expect(result.stdout).toBe('');
+  await expect(stat(f.marker)).rejects.toMatchObject({ code: 'ENOENT' });
+  if (failure === 'missing') await expect(stat(staged)).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+test('setup prunes only after admission and retains the current and previous digests on rerun', async () => {
+  const f = await fixture(), directory = join(f.root, 'herdr/endpoints'), source = join(f.packageRoot, 'dist/herdr/pane-endpoint.mjs');
+  const original = await readFile(source, 'utf8');
+  const publish = async (label: string) => {
+    const bytes = original + `\n// ${label}`;
+    await writeFile(source, bytes);
+    await stagePaneEndpointInstallation(f.root, f.packageRoot);
+    return `pane-endpoint-${createHash('sha256').update(bytes).digest('hex')}.mjs`;
+  };
+  await mkdir(directory, { mode: 0o700 });
+  const first = await publish('first');
+  const second = await publish('second');
+  const before = await readFile(f.registry);
+  // Failed admission must not retire the previous file or change the registry.
+  await writeFile(source, original.replace('protocol:1', 'protocol:2'));
+  await expect(stagePaneEndpointInstallation(f.root, f.packageRoot)).rejects.toMatchObject({ code: 'pane-endpoint-protocol-mismatch' });
+  expect(await readFile(f.registry)).toEqual(before);
+  expect(await readdir(directory)).toEqual(expect.arrayContaining([first, second]));
+  const third = await publish('third');
+  expect(await readdir(directory)).toEqual([second, third].sort());
+  await expect(stagePaneEndpointInstallation(f.root, f.packageRoot)).resolves.toEqual([]);
+  expect(await readdir(directory)).toEqual([second, third].sort());
+});
+
 test('installed endpoint checks digest and protocol before source action', async () => {
   const f = await fixture(); const reply = f.run(); expect(reply.status).toBe(0); expect(JSON.parse(reply.stdout).op).toBe('renew-viewers'); expect(await readFile(f.marker, 'utf8')).toBe('effect');
 });

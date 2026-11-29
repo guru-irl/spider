@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { chmodSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { createReplica } from "@spider/db-core/testutil";
 import { exportBatch } from "@spider/db-core/roam/export";
@@ -7,6 +9,7 @@ import { enableMemoryCapture, seedSession } from "@spider/db-core/roam/seed";
 import type { ExportPolicy, Home, StoreKey } from "@spider/db-core/roam/types";
 import { addMemory, approvePending, listActive, listPending, searchMemoryFts } from "@spider/memory";
 import { resolveInitialConflict } from "../homes";
+import { runLocalDoctor } from "../local-diagnostics";
 import { createHomeStore, readManagedHome } from "../relocate/home";
 import type { MovingHome, RelocateId, RunningHome, SessionId } from "../relocate/types";
 import * as staging from "../staging";
@@ -69,6 +72,24 @@ it("skips a box's own home change at the hub and advances past it", async () => 
     .toEqual({ n: 0 });
   expect(f.stores.head("global").through).toBe(hubHead);
   expect(warnings).toHaveBeenCalledWith(`Roaming skipped rows from ${BOX}: relayed=1, home=1, unauthorized=0`);
+});
+
+it("reports recorded skip counts by peer in the hub doctor", async () => {
+  const f = fixture([BOX, BOX2]);
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  f.seed();
+  expect((await f.sync.sync()).filter(row => row.code !== 0)).toEqual([]);
+  expect((await f.sync.sync(BOX)).filter(row => row.code !== 0)).toEqual([]);
+  expect((await f.sync.sync(BOX)).filter(row => row.code !== 0)).toEqual([]);
+
+  const root = f.global.root, copy = join(root, "spider.db");
+  await f.global.db.raw.backup(copy);
+  chmodSync(copy, 0o600);
+  writeFileSync(join(root, "roam", "config.json"), JSON.stringify(f.config), { mode: 0o600 });
+  const report = await runLocalDoctor({ root, hubService: async () => ({ running: true, socketAvailable: true, lastExitCode: 0 }) });
+  expect(report.diagnostics.filter(row => row.reason.startsWith("sync-skipped-rows:"))).toEqual([
+    { severity: "info", reason: "sync-skipped-rows: box-1.invalid: relayed=1, home=0, unauthorized=0 (readable stores)", repairCommand: null },
+  ]);
 });
 
 it("keeps peer authority when a batch includes a hub-authored row", async () => {

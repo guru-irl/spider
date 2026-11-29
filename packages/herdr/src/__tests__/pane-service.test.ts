@@ -9,7 +9,7 @@ import { selectRemoteSessionSlot } from '../spaces/remote-placement.js';
 import { createPaneService, type PaneServicePorts } from '../panes/service.js';
 import { createPaneInventoryCache } from '../panes/inventory.js';
 import { createPanePlacementStore } from '../panes/store.js';
-import { parseMachineChoice, parsePanePresentation, parsePlacementState } from '../panes/codec.js';
+import { parseMachineChoice, parseMachineChoices, parsePanePresentation, parsePlacementState } from '../panes/codec.js';
 import type { PanePlacementStore, PlacementState } from '../panes/types.js';
 import type { HcClient } from '../contracts.js';
 const roots: string[] = [];
@@ -48,6 +48,26 @@ async function fixture(disk = false) {
   };
   return { ports, hc, presentation, tick: () => { for (const tick of ticks) tick(); } };
 }
+test.each(['unreachable', 'connecting'])('machine state %s does not prevent a pane snapshot', async state => {
+  const f = await fixture();
+  f.ports.sourceSelection = async () => {
+    const choices = parseMachineChoices({ machines: [
+      { name: 'build-box', target: 'build-box.invalid', id: 'core-build', state },
+      { name: 'spare-box', target: 'spare-box.invalid', id: 'core-spare', state },
+    ] }, ['build-box', 'spare-box'], await f.hc.identity());
+    const excluded = ({ alias }: { alias: string | null }) => alias === 'spare-box';
+    return { machines: choices.filter(choice => !excluded(choice)), excluded };
+  };
+  const service = createPaneService(f.ports);
+  try {
+    await expect(service.request({ version: 1, op: 'snapshot', operationId: 'offline' })).resolves.toMatchObject({
+      kind: 'snapshot', machines: [
+        { key: 'core-local', alias: null, state: 'connected' },
+        { key: 'build-box', coreId: 'core-build', state: 'disconnected' },
+      ],
+    });
+  } finally { await service.stop(); }
+});
 test('subscription readiness does not start inventory before the first operation', async () => {
   const f = await fixture();
   f.ports.subscribe = changed => { changed(); return () => {}; };

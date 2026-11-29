@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { chmod, mkdir, mkdtemp, rm, stat, symlink, lstat } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, lstat, writeFile } from 'node:fs/promises';
 import { createServer, connect } from 'node:net';
 import { join } from 'node:path';
 import { paths } from '@spider/db-core';
 import { afterEach, expect, test, vi } from 'vitest';
 import { connectPaneService, servePaneRequests } from '../panes/socket.js';
+import { HerdrError } from '../client/parse.js';
+import { runHerdrCli } from '../setup/cli.js';
 import type { PaneService } from '../panes/service.js';
 import type { PaneServiceConnectOptions } from '../panes/types.js';
 import type { TerminalAddress } from '../contracts.js';
@@ -35,6 +37,73 @@ async function fixture(addressForm: 'short' | 'prefixed' = 'prefixed') {
   const options: PaneServiceConnectOptions = { root: stateRoot, identity: { coreId: 'core-local' as never, socket, sessionNamespace: 'test' }, startIfMissing: true, launchHelper, probeHelper };
   return { root, options, service, launchHelper, probeHelper, stopHelper: async () => { if (currentAddress) ended.add(currentAddress); await running?.close(); } };
 }
+const snapshotRequest = { version: 1, op: 'snapshot', operationId: 'snapshot-fixture' } as const;
+async function snapshotFrame(root: string): Promise<string> {
+  const socket = connect(join(root, 'service.sock'));
+  socket.setTimeout(2000, () => socket.destroy(new Error('No snapshot reply')));
+  socket.write(JSON.stringify(snapshotRequest) + '\n');
+  let reply = '';
+  for await (const chunk of socket) reply += chunk;
+  return reply;
+}
+test.each([
+  [new HerdrError('invalid-pane-data', 'Invalid private file /private/example', { key: 'secret' }), 'invalid-pane-data'],
+  [new Error('Private error /private/example'), 'internal'],
+  [new HerdrError('/private/example', 'Invalid code'), 'internal'],
+])('writes only a typed code to the wire on rejection (%#)', async (error, code) => {
+  const f = await fixture();
+  const client = await connectPaneService(f.options);
+  vi.mocked(f.service.request).mockRejectedValueOnce(error);
+  expect(await snapshotFrame(f.options.root)).toBe(JSON.stringify({ version: 1, kind: 'error', code }) + '\n');
+  expect((await client.request(snapshotRequest)).kind).toBe('snapshot');
+});
+test('panes request exits 1 with the service error code, not the rejected message', async () => {
+  const f = await fixture();
+  const client = await connectPaneService(f.options);
+  vi.mocked(f.service.request).mockRejectedValueOnce(new HerdrError('invalid-placement-state', 'Private path /private/example'));
+  const stdout = vi.fn(), stderr = vi.fn();
+  const unexpectedSetup = async () => { throw new Error('Unexpected setup'); };
+  const status = await runHerdrCli(['panes', 'request', '--json', JSON.stringify(snapshotRequest)], {
+    panes: request => client.request(request), request: unexpectedSetup, setupParts: unexpectedSetup, doctorParts: unexpectedSetup, stdout, stderr,
+  });
+  expect(status).toBe(1);
+  expect(stdout).not.toHaveBeenCalled();
+  expect(stderr).toHaveBeenCalledExactlyOnceWith('invalid-placement-state: Presentation service request failed\n');
+});
+test('logs code and op in a private bounded file and keeps recent errors after rotation', async () => {
+  const f = await fixture();
+  const client = await connectPaneService(f.options);
+  const path = join(f.options.root, 'errors.jsonl');
+  vi.mocked(f.service.request).mockRejectedValueOnce(new HerdrError('invalid-pane-data', 'Sensitive snapshot details'));
+  await expect(client.request(snapshotRequest)).rejects.toMatchObject({ code: 'invalid-pane-data' });
+  const first = await vi.waitFor(async () => {
+    const line = await readFile(path, 'utf8');
+    expect(JSON.parse(line)).toEqual({ at: expect.any(String), op: 'snapshot', code: 'invalid-pane-data' });
+    return line;
+  });
+  expect((await stat(path)).mode & 0o777).toBe(0o600);
+
+  const full = first.repeat(Math.floor((32 * 1024) / Buffer.byteLength(first)));
+  await writeFile(path, full);
+  await writeFile(path + '.1', 'older\n', { mode: 0o600 });
+  const error = new HerdrError('invalid-pane-data', 'Sensitive park details');
+  vi.mocked(f.service.request).mockRejectedValueOnce(error);
+  await expect(client.request({ version: 1, op: 'park', operationId: 'private-id', expectedRevision: 0, presentationId: 'private-pane' })).rejects.toMatchObject({ code: 'invalid-pane-data' });
+  await f.stopHelper();
+  expect(await readFile(path + '.1', 'utf8')).toBe(full);
+  expect(JSON.parse(await readFile(path, 'utf8'))).toEqual({ at: expect.any(String), op: 'park', code: 'invalid-pane-data' });
+});
+test('an unsafe diagnostic log does not stop a typed reply or overwrite its target', async () => {
+  const f = await fixture();
+  const client = await connectPaneService(f.options);
+  const target = join(f.root, 'unrelated');
+  await writeFile(target, 'untouched\n', { mode: 0o600 });
+  await symlink(target, join(f.options.root, 'errors.jsonl'));
+  vi.mocked(f.service.request).mockRejectedValueOnce(new HerdrError('invalid-pane-data', 'Details'));
+  await expect(client.request(snapshotRequest)).rejects.toMatchObject({ code: 'invalid-pane-data' });
+  await f.stopHelper();
+  expect(await readFile(target, 'utf8')).toBe('untouched\n');
+});
 test('connecting verifies the listener without requesting inventory', async () => {
   const f = await fixture(); const client = await connectPaneService(f.options);
   expect(f.service.request).not.toHaveBeenCalled();

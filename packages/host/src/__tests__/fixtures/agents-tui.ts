@@ -1,5 +1,5 @@
 import {
-  Container, ScrollView, TuiAltScreen, TuiMainScreen, VStack, visibleWidth,
+  Container, Image, ScrollView, TuiAltScreen, TuiMainScreen, VStack, visibleWidth,
   type Component, type OverlayHandle, type Terminal, type TUI,
 } from "@earendil-works/pi-tui";
 import { installPiDockGeometry, type DockGeometryAdapter } from "../../agents/pi-dock-geometry";
@@ -41,9 +41,17 @@ export class FakeTerminal implements Terminal {
     this.resized?.();
   }
   screen(): string[] { return this.cells.map(row => row.join("")); }
+  private scrollUp(): void {
+    this.cells.shift();
+    this.cells.push(Array(this.columns).fill(" "));
+    for (const [id, placement] of this.kittyPlacements) {
+      placement.row--;
+      if (placement.row + placement.rows <= 0) this.kittyPlacements.delete(id);
+    }
+  }
   private newline(): void {
     this.row++;
-    if (this.row >= this.rows) { this.cells.shift(); this.cells.push(Array(this.columns).fill(" ")); this.row = this.rows - 1; }
+    if (this.row >= this.rows) { this.scrollUp(); this.row = this.rows - 1; }
   }
   private applyCsi(params: string, command: string): void {
     const nums = params.replace(/^[?<>=]/, "").split(";").map(value => value ? Number(value) : 0);
@@ -62,7 +70,7 @@ export class FakeTerminal implements Terminal {
       const to = nums[0] === 1 ? this.col + 1 : this.columns;
       for (let x = from; x < to; x++) this.cells[this.row]![x] = " ";
     } else if (command === "S") {
-      for (let i = 0; i < first; i++) { this.cells.shift(); this.cells.push(Array(this.columns).fill(" ")); }
+      for (let i = 0; i < first; i++) this.scrollUp();
     }
   }
   private applyKitty(header: string): void {
@@ -121,6 +129,11 @@ export class FakeTerminal implements Terminal {
   setTitle(_title: string): void {}
   setProgress(_active: boolean): void {}
   setProgramStatus(_status: unknown): void {}
+}
+
+export function transcriptTestImage(imageId = 42, maxHeightCells = 7): Image {
+  const pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZsAAAAASUVORK5CYII=";
+  return new Image(pixel, "image/png", { fallbackColor: text => text }, { maxWidthCells: 34, maxHeightCells, imageId });
 }
 
 const component = (rows: () => string[]): Component => ({ render: () => rows(), invalidate() {} });

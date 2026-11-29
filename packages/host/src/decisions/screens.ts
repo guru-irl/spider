@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { getMarkdownTheme, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { KeyId } from "@earendil-works/pi-tui";
 import {
-  DecisionScreen, FULLSCREEN_READER_OVERLAY, StatusScreen, renderDecisionPreview, statusAge,
+  coverTranscript, DecisionScreen, FULLSCREEN_READER_OVERLAY, StatusScreen, renderDecisionPreview, statusAge,
   type DockLink, type IconStyle, type ScreenDraft, type StatusView,
 } from "@spider/ui";
 import { piTheme } from "../agents/theme-adapter";
@@ -138,7 +138,7 @@ export function registerDecisionScreens(
           overlay.screen = screen;
           repaintDock();
           armAge(state);
-          return screen;
+          return coverTranscript(tui, screen);
         }
         const screen = new DecisionScreen({
           ...frame, shortcutHint: decisionHint,
@@ -160,7 +160,7 @@ export function registerDecisionScreens(
           renderMarkdown: (text, width) => renderDecisionPreview(text, width, getMarkdownTheme()),
         });
         overlay.screen = screen;
-        return screen;
+        return coverTranscript(tui, screen);
       }, FULLSCREEN_READER_OVERLAY);
       void task.then(() => closeOverlay(state, overlay), failed);
     } catch { failed(); }

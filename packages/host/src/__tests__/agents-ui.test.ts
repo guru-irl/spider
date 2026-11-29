@@ -6,12 +6,14 @@ import { execFileSync } from "node:child_process";
 import { controlConfig } from "../control";
 import { mountAgentsUI } from "../agents/mount";
 import { openDb, migrate, bus, type Db } from "@spider/db-core";
-import { TuiAltScreen, stripTerminalSequences, type Component, type TuiMouseEvent } from "@earendil-works/pi-tui";
+import { VERSION } from "@earendil-works/pi-coding-agent";
+import { Container, TuiAltScreen, getCapabilities, setCapabilities, stripTerminalSequences, type Component, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { scratchDbPath, cleanupScratch } from "@spider/db-core/testutil";
 import { installAgentsUI, registerAgentsUI, buildAgentsSelector } from "../agents/agents-ui";
 import { AgentStore, type AgentActions } from "@spider/ui";
 import { createRunSource } from "../agents/run-source";
 import { agentsHostFixture } from "./fixtures/agents-host";
+import { transcriptTestImage } from "./fixtures/agents-tui";
 
 const opened: { close(): void }[] = [];
 const closeHarnesses: (() => Promise<void>)[] = [];
@@ -71,9 +73,10 @@ function realCustomHarness(db: Db, options: { mode?: "regular" | "fullscreen"; p
   const dispose = (options.mountCwd
     ? mountAgentsUI(pi, { ui: h.ui } as never, { db, sessionId: "s", cwd: options.mountCwd, piVersion } as never)
     : installAgentsUI(pi, { ui: h.ui } as never, { db, sessionId: "s", piVersion, actions: options.actions, iconStyle: options.iconStyle } as never)) as (() => void) & { openOverlay(): Promise<void> };
+  const compositor = Reflect.get(h.view.tui, "compositeOverlays");
   const start = async () => { void dispose.openOverlay(); await h.settle(); };
   closeHarnesses.push(async () => { dispose(); h.releaseHeld(); await h.settle(); h.close(); });
-  return { ...h, dispose, start };
+  return { ...h, compositor, dispose, start };
 }
 
 function actions(kill: AgentActions["kill"]): AgentActions {
@@ -103,8 +106,9 @@ function subscriptionCounts() {
   return { live, restore: () => { storeSpy.mockRestore(); sourceSpy.mockRestore(); } };
 }
 
-function expectNoGeometryWrappers(h: ReturnType<typeof agentsHostFixture>) {
-  for (const key of ["doRender", "compositeOverlays", "showOverlay", "hideOverlay", "render"]) {
+function expectNoGeometryWrappers(h: ReturnType<typeof agentsHostFixture>, compositor: unknown) {
+  expect(Reflect.get(h.view.tui, "compositeOverlays")).toBe(compositor);
+  for (const key of ["doRender", "showOverlay", "hideOverlay", "render"]) {
     expect(Object.getOwnPropertyDescriptor(h.view.tui, key), key).toBeUndefined();
   }
   expect(Object.getOwnPropertyDescriptor(h.view.dock, "render")).toBeUndefined();
@@ -253,6 +257,30 @@ it("enter opens one real detail without changing footer rows or dock positions",
   expect(h.focuses).toEqual(["selector", "detail"]);
 });
 
+it.each(["fullscreen", "regular"] as const)("hides images in %s Agent detail but not the selector", async mode => {
+  const caps = getCapabilities();
+  setCapabilities({ ...caps, images: "kitty" });
+  closeHarnesses.push(async () => setCapabilities(caps));
+  const h = realCustomHarness(seededDb(`aui-image-${mode}`, 1), { mode, piVersion: VERSION, documentRows: 2 });
+  const { terminal, children } = h.view;
+  const document = children[0]!;
+  const messages = document.children[2]!;
+  const content = new Container();
+  document.removeChild(messages);
+  content.addChild(messages);
+  content.addChild(transcriptTestImage(42, 4)); // The placement starts to the left of the detail overlay.
+  document.addChild(content);
+  await h.settle();
+  const placement = terminal.kittyPlacements.get(42);
+  expect(placement).toBeDefined();
+  await h.start();
+  expect(terminal.kittyPlacements.get(42)).toEqual(placement);
+  await h.send("\r");
+  expect(terminal.kittyPlacements.size).toBe(0);
+  await h.send("\x1b");
+  expect(terminal.kittyPlacements.get(42)).toEqual(placement);
+});
+
 it("uses the configured icon style in the footer and detail overlay", async () => {
   const h = realCustomHarness(seededDb("aui-icons", 1), { iconStyle: "nerd" });
   expect(h.ui.widgets.get("spider-agents")!.render(120).join("\n")).toContain("\u{F167A}");
@@ -354,7 +382,7 @@ it.each(["escape", "kill"] as const)("releases wrappers and listeners across 20 
       else await h.send("\u001b");
       await h.send("\u001b");
       expect(h.stack()).toHaveLength(0);
-      expectNoGeometryWrappers(h);
+      expectNoGeometryWrappers(h, h.compositor);
       expect(counts.live).toEqual(baseline);
     }
     h.dispose(); await h.settle();
@@ -369,9 +397,11 @@ it.each(["fullscreen", "regular"] as const)("releases retired adapters across 20
   const h = agentsHostFixture({ mode });
   const pi = { registerShortcut: vi.fn(), registerCommand: vi.fn() };
   let dispose: (() => void) | undefined;
+  let compositor: unknown;
   try {
     for (let i = 0; i < 20; i++) {
       dispose = installAgentsUI(pi, { ui: h.ui } as never, { db, sessionId: "s", piVersion: "1.2.0" });
+      compositor ??= Reflect.get(h.view.tui, "compositeOverlays");
       const open = dispose as (() => void) & { openOverlay(): Promise<void> };
       void open.openOverlay(); await h.settle(); await h.send("\r");
       const foreign: Component = { render: () => ["foreign"], invalidate() {} };
@@ -382,7 +412,7 @@ it.each(["fullscreen", "regular"] as const)("releases retired adapters across 20
       expect(counts.live).toEqual({ store: 0, source: 0 });
       vi.advanceTimersByTime(1_000); await h.settle();
       expect(h.completions).toHaveLength(completions);
-      expectNoGeometryWrappers(h);
+      expectNoGeometryWrappers(h, compositor);
       expect(counts.live).toEqual({ store: 0, source: 0 });
       handle.hide(); await h.settle();
     }
@@ -729,7 +759,7 @@ const incompatibleHosts = [
     name: "unsupported pi",
     piVersion: "1.2.1",
     layout: false,
-    reason: "Run detail needs pi 1.2.0 or 1.5.2 (running 1.2.1); the list still works",
+    reason: "Run detail needs pi 1.2.0, 1.5.2, or 1.6.0 (running 1.2.1); the list still works",
   },
   {
     name: "old shim",

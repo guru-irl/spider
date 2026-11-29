@@ -240,6 +240,8 @@ Full screens and overlays such as `/todos` and pickers use the active theme, a
 subtle heading rule, spacing between groups, a context line, and a footer with
 key hints. The `card()` frame is for standalone views only.
 
+Covering overlays hide visible transcript images while they are open. Pi draws the images again when the last covering overlay closes.
+
 `/color` previews the accent in a full-height left overlay. Use an `██` swatch,
 name, and hex value on each row. Highlight the selected row with 8% white over
 `#161618`. Use Pi's `│` track and `┃` thumb when the palette needs to scroll.

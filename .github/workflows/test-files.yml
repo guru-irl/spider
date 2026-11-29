@@ -56,7 +56,7 @@ jobs:
         run: mkdir -p "$PWD/.spider/scratch/tmp"
 
       - name: Install SQLite CLI
-        run: sudo apt-get update && sudo apt-get install -y sqlite3
+        run: sudo apt-get update && sudo apt-get install -y sqlite3 strace
 
       - name: Install
         run: npm ci
@@ -77,9 +77,16 @@ jobs:
           REPEAT: ${{ inputs.repeat }}
         run: |
           status=0
+          pids=""
+          for i in $(seq 1 8); do yes > /dev/null & pids="$pids $!"; done
+          trap 'kill $pids 2>/dev/null || true' EXIT
+          echo "CPU_LOAD: 8 yes processes; nproc=$(nproc)"
           for i in $(seq 1 "$REPEAT"); do
             echo "::group::run $i of $REPEAT"
-            env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID -u SPIDER_HERDR_E2E -u SPIDER_HERDR_APP_TESTS -u SPIDER_HERDR_APP_E2E -u XDG_RUNTIME_DIR TMPDIR="$PWD/.spider/scratch/tmp" npx vitest run $FILES --maxWorkers=3 --reporter=verbose || status=1
+            env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID -u SPIDER_HERDR_E2E -u SPIDER_HERDR_APP_TESTS -u SPIDER_HERDR_APP_E2E -u XDG_RUNTIME_DIR TMPDIR="$PWD/.spider/scratch/tmp" npx vitest run $FILES --maxWorkers=1 --reporter=verbose -t '^journal pruning is bounded and respects retained sync references$' || status=1
             echo "::endgroup::"
           done
+          echo '::group::fsync trace under the same load'
+          env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID -u SPIDER_HERDR_E2E -u SPIDER_HERDR_APP_TESTS -u SPIDER_HERDR_APP_E2E -u XDG_RUNTIME_DIR TMPDIR="$PWD/.spider/scratch/tmp" strace -f -c -w -e trace=fsync,fdatasync npx vitest run $FILES --maxWorkers=1 --reporter=verbose -t '^journal pruning is bounded and respects retained sync references$' || true
+          echo '::endgroup::'
           exit $status

@@ -107,12 +107,18 @@ it("cancelling a superseded operation releases pending evidence but never replac
   expect(journal.begin(committed)).toMatchObject({ kind: "done", result: { through: 4 } });
 }, 5000);
 it("journal pruning is bounded and respects retained sync references", () => {
+  const start = performance.now(), cpuStart = process.cpuUsage();
   const { file } = fixture(), journal = openJournal(file);
-  for (let i = 0; i < 260; i++) { const id = `read-${i}`; journal.begin({ ...operation, id, kind: "cursor", args: {} }); journal.record(id, "done", { value: { lastSeq: 0 } }); }
+  const setupMs = performance.now() - start;
+  let beginMs = 0, recordMs = 0;
+  for (let i = 0; i < 260; i++) { const id = `read-${i}`; let t = performance.now(); journal.begin({ ...operation, id, kind: "cursor", args: {} }); beginMs += performance.now() - t; t = performance.now(); journal.record(id, "done", { value: { lastSeq: 0 } }); recordMs += performance.now() - t; }
   const old = Date.now() + 2000;
+  const pruneStart = performance.now();
   expect(journal.prune(old, 1000, id => id === "read-0")).toHaveLength(255);
   expect(journal.prune(old, 1000, id => id === "read-0")).toHaveLength(4);
+  const pruneMs = performance.now() - pruneStart;
   expect(journal.read("read-0")).toHaveLength(1);
+  console.log("JOURNAL_PROFILE", JSON.stringify({setupMs, beginMs, recordMs, pruneMs, totalMs: performance.now() - start, cpu: process.cpuUsage(cpuStart)}));
 }, 5000);
 it("bounded journal sweeps advance past retained artifacts after reopening", () => {
   const { file } = fixture(), journal = openJournal(file);

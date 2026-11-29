@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Gurupungav Narayanan
 import { div } from 'gpui-kit';
 import { v_flex, h_flex, Scrollbar } from 'gpui-base';
+import * as gpuiBase from 'gpui-base';
 import { props, theme, agents, spaces, panes, terminals, focused, run, exec, hc, readTextFile, openOverlay, closeOverlay, notify } from 'herdr';
 import { panelIpcArgv, parseSessionIpcReply, FEED_DISCONNECT_MS, requestPaneService } from './shared/feed.js';
 import { projectNavigation } from './shared/navigation.js';
@@ -11,6 +12,7 @@ export function initMoveMenu(view, cx) {
   view.moveAt = 0;
   view.moveTabs = false;
   view.moveConfirm = null;
+  view.moveScroll = gpuiBase.ScrollHandle?.new() ?? null;
   view.moveHandle = cx.focus_handle();
   view.moveHandle.focus();
   view.spiderFeeds = [];
@@ -153,8 +155,8 @@ function actionsFor(target, view) {
 
 function choose(view, target, item, cx) {
   if (!item || item.disabled || item.kind === 'heading' || item.kind === 'separator') return;
-  if (item.kind === 'tabs') { view.moveTabs = true; view.moveAt = 0; cx.notify(); return; }
-  if (item.id === 'back') { view.moveTabs = false; view.moveAt = 0; cx.notify(); return; }
+  if (item.kind === 'tabs') { view.moveTabs = true; view.moveAt = 0; view.moveScroll?.scroll_to_item(0); cx.notify(); return; }
+  if (item.id === 'back') { view.moveTabs = false; view.moveAt = 0; view.moveScroll?.scroll_to_item(0); cx.notify(); return; }
   return cx.spawn(async cx => {
     try {
       if (item.id === 'kill') await killTarget(target, { ipc: callOwner, run, confirm: spec => { view.moveConfirm = { ...spec, pending: false }; cx.notify(); } });
@@ -224,16 +226,17 @@ export function renderMoveMenu(view, cx) {
   if (view.moveAt >= selectable.length) view.moveAt = 0;
   const root = v_flex().id('move-menu').track_focus(view.moveHandle).w_full().min_h(0).p(5).bg(t.popover).text_size(12.8)
     .on_key_down((event, cx) => {
-      if (event.key === 'down' && selectable.length) view.moveAt = (view.moveAt + 1) % selectable.length;
-      else if (event.key === 'up' && selectable.length) view.moveAt = (view.moveAt + selectable.length - 1) % selectable.length;
-      else if (event.key === 'enter') choose(view, target, selectable[view.moveAt], cx);
-      else if (event.key === 'escape' && view.moveTabs) { view.moveTabs = false; view.moveAt = 0; }
+      if ((event.key === 'down' || event.key === 'up') && selectable.length) {
+        view.moveAt = (view.moveAt + (event.key === 'down' ? 1 : selectable.length - 1)) % selectable.length;
+        view.moveScroll?.scroll_to_item(items.indexOf(selectable[view.moveAt]));
+      } else if (event.key === 'enter') choose(view, target, selectable[view.moveAt], cx);
+      else if (event.key === 'escape' && view.moveTabs) { view.moveTabs = false; view.moveAt = 0; view.moveScroll?.scroll_to_item(0); }
       else if (event.key === 'escape') closeOverlay(props().overlay);
       else return;
       cx.notify();
     });
   const height = listHeight(items), list = v_flex().id('move-menu-items').flex_none().h(Math.min(380, height));
-  const scroll = list.w_full().overflow_y_scroll();
+  const scroll = list.w_full().overflow_y_scroll().when(Boolean(view.moveScroll), el => el.track_scroll(view.moveScroll));
   return root.child(v_flex().relative().flex_none().h(Math.min(380, height))
     .child(scroll.children(items.map(item => {
       if (item.kind === 'separator') return div().mx(7).my(SEPARATOR_MARGIN).h(SEPARATOR_HEIGHT - 2 * SEPARATOR_MARGIN).flex_none().bg(t.border);

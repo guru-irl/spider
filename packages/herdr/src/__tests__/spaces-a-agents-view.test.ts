@@ -135,7 +135,7 @@ function fixture(version: SpacesAVersion, options: { presented?: boolean; checki
     ...children, ...look, ...feed, ...grouping, ...connections, ...consoleGroups, ...navigation, ...paneServiceState, ...moves, describeOpenFailure,
     createFeedReader: () => ({ read: async () => ({ feeds: [], errors: [] }), close: async () => { readerClosed++; } }),
     View: class {}, div: () => element(), h_flex: () => element(), v_flex: () => element(), image: () => element(), svg: (path: string) => element(path),
-    Scrollbar: { vertical: () => element() }, TextView: { html: (id: string, value: string) => element(undefined, textViewMethods).id(id).child(value) },
+    Scrollbar: { vertical: () => element() }, gpuiBase: {}, TextView: { html: (id: string, value: string) => element(undefined, textViewMethods).id(id).child(value) },
     initMoveMenu() {}, renderMoveMenu: () => element(),
     projectNavigation: (snapshot: any) => { snapshots.push(snapshot); return [...targets]; },
     herdr: version === '0.1.13' && !options.checking ? {} : { checking: () => options.checking ?? false },

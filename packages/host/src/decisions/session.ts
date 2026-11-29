@@ -3,6 +3,7 @@ import { openProject, resolveProject } from "@spider/db-core";
 import { cwdOf, sessionIdOf } from "../session-context";
 import type { DecisionChange } from "./actions";
 import { openDecisionStore, type DecisionStore } from "./store";
+import type { AnswerDraft, AnsweredDecision } from "./types";
 
 type OwnedStore = { store: DecisionStore; close(): void };
 export type DecisionSessionPorts = {
@@ -29,6 +30,7 @@ export class DecisionSession {
     readonly ctx: ExtensionContext,
     private readonly ownedStore: OwnedStore,
     private readonly ordinaryWorkAllowed: () => boolean,
+    private readonly onAnswerSaved: () => void,
   ) {}
 
   get store(): DecisionStore { return this.ownedStore.store; }
@@ -45,6 +47,13 @@ export class DecisionSession {
       // A broken view must not turn a committed write into a failed tool call.
       try { listener(change); } catch { /* views can reread the committed state */ }
     }
+  }
+  submit(draft: AnswerDraft): AnsweredDecision {
+    if (!this.admitted()) throw new Error("This session no longer owns the decision. Reopen it in the active session.");
+    const decision = this.store.answer(draft);
+    this.notify({ kind: "answered", decision });
+    this.onAnswerSaved();
+    return decision;
   }
   close(): void {
     if (this.closed) return;
@@ -64,6 +73,7 @@ export function registerDecisionSessions(
   pi: Pick<ExtensionAPI, "on" | "sendMessage">,
   ordinaryWorkAllowed: () => boolean,
   ports: DecisionSessionPorts = {},
+  onAnswerSaved: () => void = () => {},
 ) {
   let current: DecisionSession | undefined;
   const close = () => {
@@ -79,7 +89,7 @@ export function registerDecisionSessions(
     if (!sessionId || !cwd) return;
     try {
       const ownedStore = (ports.openStore ?? openNativeStore)(cwd, sessionId);
-      current = new DecisionSession(sessionId, ctx, ownedStore, ordinaryWorkAllowed);
+      current = new DecisionSession(sessionId, ctx, ownedStore, ordinaryWorkAllowed, onAnswerSaved);
     } catch { /* Tool calls map database errors to the /doctor refusal. */ }
   });
   pi.on("session_shutdown", close);

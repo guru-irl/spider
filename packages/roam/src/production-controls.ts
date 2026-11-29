@@ -207,7 +207,7 @@ export async function configureV0Service(root: string, enabled: boolean, options
       if (enabled && config.role === "box") {
         let state: LegacyUpgradeInventory["status"];
         try { state = options.inspectLegacyPairServices ? await options.inspectLegacyPairServices() : inspectLegacyPairServices(args =>
-          spawnSync("/usr/bin/systemctl", args, { encoding: "utf8", timeout: 5000, maxBuffer: 65536, stdio: ["ignore", "pipe", "ignore"] })); }
+          spawnSync("/usr/bin/systemctl", args, { encoding: "utf8", timeout: 5000, maxBuffer: 65536, stdio: ["ignore", "pipe", "pipe"] })); }
         catch { state = "legacy-upgrade-unverified"; }
         if (state !== "legacy-upgrade-ready") return upgradeRefusal({ status: state === "legacy-upgrade-blocked" ? state : "legacy-upgrade-unverified",
           findings: [state === "legacy-upgrade-blocked" ? "legacy intercom pair unit" : "legacy intercom pair units unavailable"] });

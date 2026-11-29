@@ -115,8 +115,14 @@ async function fixture({ at = box, adopted = false }: { at?: string; adopted?: b
     createExportPolicy((_file, machineId) => ({ machineId, reference: "unavailable" })));
   try {
     const incoming = createStorePort(at === box ? boxConfig : hubConfig, target.db, { unmappedWorktree: key });
-    try { await incoming.accept(key, batch); }
-    finally { incoming.close(); }
+    try {
+      if (at === mac) {
+        await expect(incoming.accept(key, batch)).rejects.toThrow("Unexpected roaming batch sender");
+        await incoming.accept(key, batch, "local-worktree");
+      } else {
+        await incoming.accept(key, batch);
+      }
+    } finally { incoming.close(); }
   } finally { unlinkSync(batch.file); }
   await mapRepository(target.db, { repoKey: placement.repoKey, path: cwd });
   await mapWorkspace(target.db, { repoKey: placement.repoKey, workspaceId: placement.workspaceId, path: cwd });

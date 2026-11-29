@@ -8,6 +8,7 @@ import { assertRecordChange, isRoamUuid, normalizeHomeProjection } from "./codec
 import { DESCRIPTORS } from "./descriptors";
 import { compareHlc, observeHlc } from "./hlc";
 import { readLocal, writeLocal } from "./local-state";
+import { hubMayPublishHome, peerMayRecordOriginConflict, peerMayWrite, peerRowSkip, stagePeerMemoryBody } from "./row-authority";
 import type { ApplyReceipt, Change, Descriptor, Entity, Hlc, Home, JsonObject, MachineId, RecordChange, ReplicaEffects, ReplicaWriter, StoreKey, ValidatedBatch } from "./types";
 
 const MAX_FUTURE_SKEW_MS = 5 * 60 * 1000;
@@ -18,6 +19,7 @@ const DEFAULT_MEMORY_CHAR_CAP = 8000;
 export const FENCE_MACHINE = "";
 export const FENCE_STREAM = "mapping-fence";
 export const FENCE_TARGET = "mapping-fence-target";
+export const PEER_ORIGIN_CONFLICT = "peer-origin-conflict";
 export interface MappingFenceTarget { file: string; device: string; inode: string; clearOnCancel: boolean }
 
 export class CursorMismatchError extends Error {
@@ -57,7 +59,7 @@ interface Meta {
   importing: number; roamable: number; problem: string | null;
 }
 interface ClockRow { hlc_ms: number; hlc_count: number; origin_machine: string; origin_stream: string }
-interface Version extends ClockRow { change_id: string; deleted: number }
+interface Version extends ClockRow { change_id: string; deleted: number; writer_session: string | null }
 interface StoredChange extends ClockRow {
   change_id: string; entity: Entity; row_key: string; op: "put" | "delete"; writer_session: string | null;
   writer_epoch: number | null; schema_version: 14; portable_json: string | null;
@@ -95,13 +97,17 @@ function asClock(row: ClockRow): Hlc {
   return { ms: row.hlc_ms, count: row.hlc_count, machine: row.origin_machine, stream: row.origin_stream };
 }
 
-function sameEnvelope(row: StoredChange, change: Change): boolean {
+function sameEnvelope(row: StoredChange, change: Change, hubMachine: MachineId): boolean {
   const original: Change = {
     changeId: row.change_id, entity: row.entity, rowKey: row.row_key, op: row.op,
     clock: asClock(row), writerSession: row.writer_session, writerEpoch: row.writer_epoch,
     schema: row.schema_version, body: row.portable_json === null ? null : JSON.parse(row.portable_json) as JsonObject,
   };
   if (original.entity === "session_homes" && original.body !== null) original.body = normalizeHomeProjection(original.body);
+  // The hub publishes the pending projection with the original identity. Its
+  // author may already have the active version of this same envelope.
+  if (original.clock.machine !== hubMachine && change.body?.status === "staged")
+    original.body = stagePeerMemoryBody(original.entity, original.body);
   return isDeepStrictEqual(JSON.parse(JSON.stringify(original)), JSON.parse(JSON.stringify(change)));
 }
 
@@ -136,8 +142,40 @@ function checkIdentity(db: Db, change: Change, old: Version | undefined): void {
   }
 }
 
-function checkHome(db: Db, change: Change, hubMachine: MachineId): void {
-  if (change.clock.machine !== hubMachine) throw new Error("Roaming home change did not originate on the hub");
+function authorizePeerChange(db: Db, change: Change, old: Version | undefined, sender: MachineId,
+  hub: MachineId, sessionHome: SessionHome): boolean {
+  const descriptor = DESCRIPTORS[change.entity];
+  const column = descriptor.sessionColumn;
+  const before = !old || column !== null ? baseRow(db, descriptor, change.rowKey) : null;
+  // A delete has no body. For a tombstone, recover the stored session from
+  // its winning envelope. The incoming writerSession is not proof of ownership.
+  const existing = old || before ? {
+    author: old?.origin_machine ?? null,
+    sessionId: column === null ? null : (before?.body[column] as string | undefined) ?? old?.writer_session ?? null,
+  } : null;
+  const sessionId = existing ? existing.sessionId : change.writerSession;
+  const home = sessionId === null ? null : sessionHome(sessionId);
+  const unhomedSession = home === null && change.entity === "sessions" && change.op === "put";
+  if (!existing && sessionId !== null && home === null && change.op === "put") {
+    if (unhomedSession) {
+      if (change.body!.origin_machine !== sender) return false;
+    } else {
+      const session = db.prepare("SELECT origin_machine FROM sessions WHERE id=?").get(sessionId) as { origin_machine: string } | undefined;
+      if (session && session.origin_machine !== sender) return false;
+    }
+  }
+  if (peerMayWrite(sender, change, existing, home)) return true;
+  if (unhomedSession && before && typeof before.body.origin_machine === "string" &&
+      peerMayRecordOriginConflict(sender, hub, change.body!.origin_machine as string,
+        { origin: before.body.origin_machine, author: old?.origin_machine ?? null })) {
+    // Two independent peer copies can indicate a first-home conflict without
+    // either peer overwriting the other. Keep evidence in the apply transaction.
+    writeLocal(db, PEER_ORIGIN_CONFLICT, JSON.stringify([change.rowKey, sender]), { id: change.rowKey, origin: sender });
+  }
+  return false;
+}
+
+function checkHome(db: Db, change: Change): void {
   if (change.op !== "put" || change.body === null) throw new Error("Roaming home cannot be deleted");
   const current = db.prepare("SELECT machine_id, epoch, move_id, state, destination FROM session_homes WHERE session_id = ?")
     .get(change.rowKey) as { machine_id: string; epoch: number; move_id: string | null; state: string | null; destination: string | null } | undefined;
@@ -156,7 +194,7 @@ function checkHome(db: Db, change: Change, hubMachine: MachineId): void {
 
 function clearTodoCollision(
   db: Db, change: Change, localMachine: MachineId, effects: ReplicaWriter,
-  sessionHome: SessionHome,
+  sessionHome: SessionHome, peer: MachineId | null,
 ): void {
   if (change.entity !== "todos" || change.op !== "put" || change.body === null) return;
   const sessionId = change.body.session_id as string;
@@ -167,7 +205,7 @@ function clearTodoCollision(
     UNION ALL SELECT 1 FROM roam_versions WHERE entity = 'todos' AND row_key = ? LIMIT 1`).get(collision.uuid, collision.uuid);
   const home = tracked ? null : sessionHome(sessionId);
   const foreign = home !== null && home !== "unknown" && home.sessionId === sessionId &&
-    isRoamUuid(home.machineId) && home.machineId !== localMachine;
+    isRoamUuid(home.machineId) && home.machineId !== localMachine && (peer === null || home.machineId === peer);
   if (tracked || !foreign) throw new Error(`Roaming todo collision between ${collision.uuid} and ${change.rowKey}`);
   const before = baseRow(db, DESCRIPTORS.todos, collision.uuid);
   if (!before) throw new Error("Roaming todo collision disappeared");
@@ -175,7 +213,7 @@ function clearTodoCollision(
   effects.winning(before, null, { ...change, rowKey: collision.uuid, op: "delete", body: null });
 }
 
-function writeWinner(db: Db, change: Change, meta: Meta, effects: ReplicaWriter, sessionHome: SessionHome): void {
+function writeWinner(db: Db, change: Change, meta: Meta, effects: ReplicaWriter, sessionHome: SessionHome, peer: MachineId | null): void {
   const descriptor = DESCRIPTORS[change.entity];
   const before = baseRow(db, descriptor, change.rowKey);
   if (change.op === "delete") {
@@ -183,7 +221,7 @@ function writeWinner(db: Db, change: Change, meta: Meta, effects: ReplicaWriter,
     effects.winning(before, null, change);
     return;
   }
-  clearTodoCollision(db, change, meta.machine_id, effects, sessionHome);
+  clearTodoCollision(db, change, meta.machine_id, effects, sessionHome, peer);
   const body = change.body!;
   if (before) {
     const columns = descriptor.columns.filter(column => column !== descriptor.key);
@@ -202,7 +240,7 @@ function writeWinner(db: Db, change: Change, meta: Meta, effects: ReplicaWriter,
 
 type ApplyOptions = { hubMachine: MachineId; effects: ReplicaEffects; now: number; sessionHome: SessionHome };
 
-/** Apply only validated snapshots, and return a receipt only after their transaction commits. */
+/** Apply a snapshot validated against the transport's sender, and receipt it only after commit. */
 export function applyBatch(db: Db, batch: ValidatedBatch, options: ApplyOptions): ApplyReceipt {
   return apply(db, batch, options, false);
 }
@@ -239,9 +277,19 @@ function apply(db: Db, batch: ValidatedBatch, options: ApplyOptions, unassignedT
       throw new MappingFenceError(header.storeKey);
     }
     if (meta.roamable !== 1 || meta.problem !== null || meta.importing !== 0) throw new Error("Roaming destination store is not ready for this batch");
-    for (const change of changes) {
-      if (change.clock.ms > options.now && change.clock.ms - options.now > MAX_FUTURE_SKEW_MS) throw new Error("Remote roaming clock exceeds future skew limit");
-    }
+    const receivingOnHub = !unassignedTarget && meta.machine_id === options.hubMachine;
+    const peer = receivingOnHub && header.senderMachine !== options.hubMachine ? header.senderMachine : null;
+    const skipped = { relayed: 0, home: 0, unauthorized: 0 };
+    const applicable = changes.filter(change => {
+      const skip = peer !== null ? peerRowSkip(peer, change.clock.machine, change.entity)
+        : receivingOnHub && change.entity === "session_homes" ? "home" : null;
+      if (skip) { skipped[skip]++; return false; }
+      if (change.entity === "session_homes" && !hubMayPublishHome(options.hubMachine, header.senderMachine, change.clock.machine))
+        throw new Error("Roaming home change did not originate on the hub");
+      if (change.clock.ms > options.now && change.clock.ms - options.now > MAX_FUTURE_SKEW_MS)
+        throw new Error("Remote roaming clock exceeds future skew limit");
+      return true;
+    });
     const cursor = db.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine = ? AND peer_stream = ?")
       .get(header.senderMachine, header.senderStream) as { last_seq: number } | undefined;
     if ((cursor?.last_seq ?? 0) !== header.after) throw new CursorMismatchError();
@@ -253,7 +301,8 @@ function apply(db: Db, batch: ValidatedBatch, options: ApplyOptions, unassignedT
     const findChange = db.prepare(`SELECT change_id, entity, row_key, op, hlc_ms, hlc_count, origin_machine, origin_stream,
       writer_session, writer_epoch, schema_version, coalesce(wire_json, body_json) AS portable_json
       FROM roam_changes WHERE change_id = ?`);
-    const findVersion = db.prepare("SELECT change_id, hlc_ms, hlc_count, origin_machine, origin_stream, deleted FROM roam_versions WHERE entity = ? AND row_key = ?");
+    const findVersion = db.prepare(`SELECT v.change_id, v.hlc_ms, v.hlc_count, v.origin_machine, v.origin_stream, v.deleted, c.writer_session
+      FROM roam_versions v LEFT JOIN roam_changes c ON c.change_id = v.change_id WHERE v.entity = ? AND v.row_key = ?`);
     const append = db.prepare(`INSERT INTO roam_changes
       (change_id, entity, row_key, op, hlc_ms, hlc_count, origin_machine, origin_stream, writer_session, writer_epoch, schema_version, body_json, wire_json)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`);
@@ -261,19 +310,24 @@ function apply(db: Db, batch: ValidatedBatch, options: ApplyOptions, unassignedT
       (entity, row_key, change_id, hlc_ms, hlc_count, origin_machine, origin_stream, deleted) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(entity, row_key) DO UPDATE SET change_id = excluded.change_id, hlc_ms = excluded.hlc_ms,
       hlc_count = excluded.hlc_count, origin_machine = excluded.origin_machine, origin_stream = excluded.origin_stream, deleted = excluded.deleted`);
-    for (const record of changes) {
+    for (const record of applicable) {
       const { seq: _sequence, ...change } = record;
+      if (peer !== null) change.body = stagePeerMemoryBody(change.entity, change.body);
       const seen = findChange.get(change.changeId) as StoredChange | undefined;
       if (seen) {
-        if (!sameEnvelope(seen, change)) throw new Error(`Roaming change ID ${change.changeId} has a different envelope`);
+        if (!sameEnvelope(seen, change, options.hubMachine)) throw new Error(`Roaming change ID ${change.changeId} has a different envelope`);
         continue;
       }
-      if (change.entity === "session_homes") checkHome(db, change, options.hubMachine);
+      const old = findVersion.get(change.entity, change.rowKey) as Version | undefined;
+      if (peer !== null && !authorizePeerChange(db, change, old, peer, options.hubMachine, options.sessionHome)) {
+        skipped.unauthorized++;
+        continue;
+      }
+      if (change.entity === "session_homes") checkHome(db, change);
       if (change.writerSession !== null) {
         db.prepare(`INSERT INTO roam_sessions(session_id, epoch, state) VALUES (?, ?, 'retired')
           ON CONFLICT(session_id) DO NOTHING`).run(change.writerSession, change.writerEpoch);
       }
-      const old = findVersion.get(change.entity, change.rowKey) as Version | undefined;
       checkIdentity(db, change, old);
       const comparison = old ? compareHlc(change.clock, asClock(old)) : 1;
       if (comparison === 0) throw new Error(`Equal roaming clocks conflict for ${change.entity}/${change.rowKey}`);
@@ -288,7 +342,7 @@ function apply(db: Db, batch: ValidatedBatch, options: ApplyOptions, unassignedT
         change.clock.machine, change.clock.stream, change.writerSession, change.writerEpoch, change.schema,
         change.body === null ? null : JSON.stringify(change.body));
       if (comparison > 0) {
-        writeWinner(db, change, meta, writer, options.sessionHome);
+        writeWinner(db, change, meta, writer, options.sessionHome, peer);
         version.run(change.entity, change.rowKey, change.changeId, change.clock.ms, change.clock.count,
           change.clock.machine, change.clock.stream, change.op === "delete" ? 1 : 0);
         changed = true;
@@ -304,10 +358,15 @@ function apply(db: Db, batch: ValidatedBatch, options: ApplyOptions, unassignedT
     const table = header.storeKey === "global" ? "global_memory" : header.storeKey.startsWith("repo:") ? "memory" : null;
     const memoryChars = changedMemory && table
       ? (db.prepare(`SELECT coalesce(sum(length(content)), 0) AS total FROM ${table} WHERE status = 'active'`).get() as { total: number }).total : null;
-    return { kind: "applied" as const, changed, memoryChars };
+    return { kind: "applied" as const, changed, memoryChars, skipped };
   }).immediate();
 
   if (outcome.kind === "applied") {
+    const { relayed, home, unauthorized } = outcome.skipped;
+    if (relayed || home || unauthorized) {
+      try { console.warn(`Roaming skipped rows from ${header.senderMachine}: relayed=${relayed}, home=${home}, unauthorized=${unauthorized}`); }
+      catch { /* Diagnostics cannot change a committed result. */ }
+    }
     if (outcome.changed) {
       try { options.effects.committed(header.storeKey); }
       catch (error) { try { console.error("Post-commit roaming effect failed", error); } catch { /* diagnostic is best effort */ } }

@@ -1,8 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
+import { applyMappingBatch } from "@spider/db-core/roam/apply";
 import { enableMemoryCapture, seedSession } from "@spider/db-core/roam/seed";
 import type { Change, Hlc, ReplicaEffects } from "@spider/db-core/roam/types";
 import {
-  A, B, C, SA, SB, SESSION, apply, batch, clock, deleted, effects, home, memory, replica, rows, session, todo, transfer,
+  A, B, C, SA, SB, SESSION, apply, assigned, batch, clock, deleted, effects, home, memory, replica, rows, session, todo, transfer,
 } from "./roam-apply-fixture";
 
 const orders = [
@@ -30,7 +31,7 @@ function runRecord(origin: string, at: Hlc): Change {
 }
 
 describe("roaming merge", () => {
-  it.each(orders)("three roots converge in every peer order %i %i %i", async (first, second, third) => {
+  it.each(orders)("trusted snapshot merges converge in every order %i %i %i", async (first, second, third) => {
     const order = [first, second, third];
     const machines = [A, B, C];
     const words = ["alpha", "bravo", "charlie"];
@@ -57,7 +58,7 @@ describe("roaming merge", () => {
       const handlers = group.map(() => effects());
       for (const source of order) {
         for (let destination = 0; destination < 3; destination++) {
-          if (source !== destination) await transfer(group[source], group[destination], handlers[destination]);
+          if (source !== destination) await transfer(group[source], group[destination], handlers[destination], applyMappingBatch);
         }
       }
     }
@@ -162,7 +163,7 @@ describe("roaming merge", () => {
     expect(root.db.prepare("SELECT machine_id, epoch, move_id FROM session_homes WHERE session_id = ?").get(SESSION))
       .toEqual({ machine_id: B, epoch: 2, move_id: "move-1" });
     const marker = replica("global", C);
-    apply(marker, await batch(marker, [home("", 1, clock(100), null, "conflict")], { sender: B, stream: SB }));
+    apply(marker, await batch(marker, [home("", 1, clock(100), null, "conflict")]));
     expect(marker.db.prepare("SELECT machine_id, epoch, move_id FROM session_homes").get()).toEqual({ machine_id: "", epoch: 1, move_id: null });
   }, 5000);
 
@@ -217,9 +218,9 @@ describe("roaming merge", () => {
 
   it("new imported runs have no process identity and preserve event order", async () => {
     const root = replica("worktree", A);
-    const run = runRecord(A, clock(100));
+    const run = runRecord(B, clock(100, 0, B, SB));
     const event = (uuid: string, at: number): Change => ({
-      changeId: uuid, entity: "run_events", rowKey: uuid, op: "put", clock: clock(at), writerSession: SESSION, writerEpoch: 1, schema: 14,
+      changeId: uuid, entity: "run_events", rowKey: uuid, op: "put", clock: clock(at, 0, B, SB), writerSession: SESSION, writerEpoch: 1, schema: 14,
       body: { uuid, run_id: "run-1", session_id: SESSION, ts: at, type: "history", tool: null, summary: uuid, payload: null },
     });
     apply(root, await batch(root, [run, event("event-1", 101), event("event-2", 102)], { sender: B, stream: SB }));
@@ -228,9 +229,9 @@ describe("roaming merge", () => {
     expect(root.db.prepare("SELECT uuid FROM run_events ORDER BY id").all()).toEqual([{ uuid: "event-1" }, { uuid: "event-2" }]);
   }, 5000);
 
-  it("forwarding preserves per-run event order", async () => {
-    const source = replica("worktree", A);
-    const relay = replica("worktree", B);
+  it("forwarding through the hub preserves per-run event order", async () => {
+    const source = replica("worktree", B);
+    const relay = replica("worktree", A);
     const destination = replica("worktree", C);
     seedSession(source.db, SESSION, 1, source.storeKey, 4096);
     source.db.prepare("INSERT INTO runs(id, session_id, agent, status) VALUES ('run-1', ?, 'worker', 'running')").run(SESSION);
@@ -252,9 +253,12 @@ describe("roaming merge", () => {
   ])("%s run updates handle process identity safely", async (_kind, machine, expected) => {
     const root = replica("worktree", machine);
     root.db.prepare(`INSERT INTO runs(id, session_id, agent, status, origin_machine, pid, host_pid, pid_start_time, intercom_session)
-      VALUES ('run-1', ?, 'worker', 'running', ?, 12, 34, 'start', 'local-session')`).run(SESSION, A);
-    apply(root, await batch(root, [runRecord(A, clock(100))], { sender: B, stream: SB }));
-    expect(root.db.prepare("SELECT pid, host_pid, pid_start_time, intercom_session FROM runs WHERE id = 'run-1'").get()).toEqual(expected);
+      VALUES ('run-1', ?, 'worker', 'queued', ?, 12, 34, 'start', 'local-session')`).run(SESSION, A);
+    const sender = machine === A ? B : A;
+    const stream = sender === B ? SB : SA;
+    apply(root, await batch(root, [runRecord(A, clock(100, 0, sender, stream))], { sender, stream }), effects(), () => assigned(B));
+    expect(root.db.prepare("SELECT status, pid, host_pid, pid_start_time, intercom_session FROM runs WHERE id = 'run-1'").get())
+      .toEqual({ status: "running", ...expected });
   }, 5000);
 
   it("applies global memory and home changes with one committed notice", async () => {

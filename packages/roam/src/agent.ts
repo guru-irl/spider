@@ -22,7 +22,7 @@ import { isMachineId } from "./machine-id";
 import { readOnlyOperation, releaseJournalArtifact } from "./journal";
 import { listStoreKeys } from "./store-inventory";
 import { recheckWorktree } from "./recheck";
-import { removeOutgoing } from "./stores";
+import { removeOutgoing, replicationHome } from "./stores";
 import { acquireTransferLease, artifactId, defaultStagingRoot, hash, manifestDigest, openOutgoingStaging, openStaging, readPrivate, sourceChunk, StagingFullError } from "./staging";
 import type { StagingStore } from "./staging";
 
@@ -184,13 +184,8 @@ function successBound(operation: Operation, request: Request, ports: AgentPorts)
       head: digest, pageBytes: max, pageCount: max } };
 }
 function sessionHome(ports: AgentPorts, id: string): Home | null | "unknown" {
-  try {
-    const { db } = openStore(ports, "global");
-    const row = db.prepare("SELECT machine_id, epoch, move_id, updated_at FROM session_homes WHERE session_id = ?")
-      .get(id) as { machine_id: string; epoch: number; move_id: string | null; updated_at: number } | undefined;
-    if (!row || row.machine_id === "") return null;
-    return { sessionId: id, machineId: row.machine_id, epoch: row.epoch, moveId: row.move_id, updatedAt: row.updated_at };
-  } catch { return "unknown"; }
+  try { return replicationHome(openStore(ports, "global").db, id); }
+  catch { return "unknown"; }
 }
 function pageLimits(limits: Limits): Limits {
   const envelope = outcome(0, "complete", "x".repeat(128), { page: null });
@@ -399,7 +394,8 @@ async function importBatch(operation: Operation, request: ImportRequest, ports: 
         reserved = true;
         const now = Date.now();
         const validated = await validateBatch({ file: input, byteLength: manifest.byteLength, sha256: manifest.sha256, header: request.header },
-          { storeKey: request.key, senderMachine: request.sourceMachine, senderStream: request.header.senderStream, now });
+          { storeKey: request.key, senderMachine: request.sourceMachine, senderStream: request.header.senderStream, now,
+            peerToHub: ports.config.role === "hub" });
         const file = staging.promoteValidationCopy(manifest, attemptId, validated.file);
         reserved = false;
         committed = applyBatch(store.db, { ...validated, file }, { hubMachine: ports.config.hubMachineId, effects: store.effects,

@@ -7,6 +7,7 @@ import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { DESCRIPTORS } from "./descriptors";
 import { assertHlc, validUnicode } from "./hlc";
+import { peerRowSkip } from "./row-authority";
 import type { BatchArtifact, BatchHeader, Entity, JsonObject, RecordChange, Scope, StoreKey, ValidatedBatch } from "./types";
 
 export const HARD_BATCH_BYTES: number = 16 * 1024 * 1024;
@@ -258,7 +259,7 @@ function readPrivateBatch(file: string, length: number): Buffer {
 /** Check the whole artifact without opening or mutating a destination database. */
 export async function validateBatch(
   artifact: BatchArtifact,
-  expected: { storeKey: StoreKey; senderMachine: string; senderStream: string; now: number },
+  expected: { storeKey: StoreKey; senderMachine: string; senderStream: string; now: number; peerToHub?: boolean },
 ): Promise<ValidatedBatch> {
   if (!artifact || typeof artifact.file !== "string" || !artifact.file ||
       !nonnegative(artifact.byteLength) || artifact.byteLength === 0 || artifact.byteLength > HARD_BATCH_BYTES ||
@@ -289,7 +290,9 @@ export async function validateBatch(
     try { record = parseRoamJson(rows[index]); } catch { throw new Error("Invalid roaming record JSON"); }
     assertRecordChange(record, header.storeKey);
     if (record.seq !== header.after + index || changes.has(record.changeId)) throw new Error("Invalid roaming sequence or duplicate change");
-    if (record.clock.ms > expected.now && record.clock.ms - expected.now > MAX_SKEW_MS) throw new Error("Remote roaming clock exceeds future skew limit");
+    const skip = expected.peerToHub && peerRowSkip(expected.senderMachine, record.clock.machine, record.entity);
+    if (!skip && record.clock.ms > expected.now && record.clock.ms - expected.now > MAX_SKEW_MS)
+      throw new Error("Remote roaming clock exceeds future skew limit");
     changes.add(record.changeId);
   }
   const file = writePrivateBatch(dirname(artifact.file), bytes);

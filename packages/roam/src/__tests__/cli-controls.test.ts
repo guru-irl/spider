@@ -83,6 +83,14 @@ async function fixture(identity = HUB, reply?: HubControlReply, withSocket = tru
     args[0] === "roam" && ["enable", "disable"].includes(args[1]) ? invokeLegacyLifecycle(args) : main(args, io, options) };
 }
 
+it("refuses the retired pair-unit repair command without changing configuration", async () => {
+  const f = await fixture(HUB, undefined, false), file = join(f.root, "roam/config.json");
+  const before = readFileSync(file);
+  expect(await f.invoke(["roam", "intercom", "repair-units"])).toBe(1);
+  expect(f.err.join("")).toContain("docs/guide/roaming-upgrade.md");
+  expect(readFileSync(file)).toEqual(before);
+});
+
 type SyncRow = Pick<Outcome<ApplyReceipt>, "code" | "reason"> & Partial<Omit<Outcome<ApplyReceipt>, "operationKind">> & { operationKind?: string };
 async function syncFixture(code: 0 | 1 | 2 | 3 = 0, rows: SyncRow[] = [], identity = HUB) {
   const f = await fixture(identity, undefined, false);
@@ -306,6 +314,22 @@ it.each([
   expect(await f.invoke(["roam", "enable"])).toBe(1);
   expect(f.err.join("")).toContain(detail);
   expect(readFileSync(file)).toEqual(before);
+});
+
+it("enable points pair-unit blockers to the retirement guide", async () => {
+  const f = await fixture(HUB, undefined, false), file = join(f.root, "roam/config.json");
+  const config = JSON.parse(readFileSync(file, "utf8")); config.enabled = false; config.peers[0].alias = "box-1.invalid";
+  writeFileSync(file, JSON.stringify(config), { mode: 0o600 });
+  vi.spyOn(productionHub, "loadHerdrConfig").mockReturnValue({ core: { binary: "/fixture/hc" } } as never);
+  vi.spyOn(transportModule, "createTransport").mockReturnValue({ async resolve(peer: unknown) { return peer; }, async exec(_peer: unknown, argv: string[]) {
+    const operation = JSON.parse(argv[2]);
+    return Buffer.from(JSON.stringify({ operationId: operation.id, code: 0, value: { protocol: 1, schema: 14, machineId: BOX, stores: ["global"], ungathered: [] } }));
+  } } as never);
+  vi.spyOn(remoteObservations, "remoteDoctor").mockResolvedValue({ enabled: false, consumers: [], diagnostics: [
+    { severity: "block", reason: "intercom-pair-unit-unavailable: Verify the pair unit for pair-old.", repairCommand: null },
+  ] });
+  expect(await f.invoke(["roam", "enable", "--json"])).toBe(1);
+  expect(JSON.parse(f.out.join(""))).toMatchObject({ value: { issues: [{ repairCommand: expect.stringContaining("docs/guide/roaming-upgrade.md") }] } });
 });
 
 it("enable pending retains the real peer agent cause after broker startup", async () => {

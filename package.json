@@ -33,7 +33,6 @@
     ]
   },
   "files": [
-    "npm-shrinkwrap.json",
     "dist",
     "scripts/postinstall.mjs",
     "scripts/link.mjs",

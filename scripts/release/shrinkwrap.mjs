@@ -28,6 +28,11 @@ try {
   const result = readJson(shrinkwrap);
   assert.deepEqual(packageIdentities(result), packageIdentities(seed), 'Release dependency resolution differs from CI');
   copyFileSync(shrinkwrap, 'npm-shrinkwrap.json');
+  // Ordinary build and test packs do not generate or require a shrinkwrap.
+  if (!packedManifest.files.includes('npm-shrinkwrap.json')) {
+    packedManifest.files.push('npm-shrinkwrap.json');
+    writeFileSync('package.json', `${JSON.stringify(packedManifest, null, 2)}\n`);
+  }
 } finally {
   rmSync(directory, { recursive: true, force: true });
 }

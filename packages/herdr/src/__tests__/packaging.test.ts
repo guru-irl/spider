@@ -53,8 +53,8 @@ beforeAll(() => {
 afterAll(() => { rmSync(packedRoot, { recursive: true, force: true }); });
 
 const identityArtifacts = new Map<string, string>();
-function packageWithIdentity(sha: string, missingViewer = false): string {
-  const key = JSON.stringify([sha, missingViewer]);
+function packageWithIdentity(sha: string, missingViewer = false, release = false): string {
+  const key = JSON.stringify([sha, missingViewer, release]);
   const existing = identityArtifacts.get(key);
   if (existing) return existing;
   const directory = mkdtempSync(join(packedRoot, 'identity-'));
@@ -65,6 +65,7 @@ function packageWithIdentity(sha: string, missingViewer = false): string {
       replacePackageFile(file, readFileSync(file, 'utf8').replace(/SPIDER_BUILD_ID=(?:unknown|[0-9a-f]{7,40})(?:-dirty)?@/, `SPIDER_BUILD_ID=${sha}@`));
     }
     if (missingViewer) rmSync(join(directory, 'package/dist/herdr/viewer.mjs'));
+    if (release) writeFileSync(join(directory, 'package/npm-shrinkwrap.json'), '{"lockfileVersion":3,"packages":{}}\n');
     const artifact = join(directory, 'artifact.tgz');
     execFileSync('tar', ['-czf', artifact, '-C', directory, 'package'], { env });
     identityArtifacts.set(key, artifact);
@@ -211,9 +212,10 @@ describe.sequential('published Herdr artifact', () => {
     if (kind !== 'clean commit') expect(result.stderr).toContain('packed build identity does not match clean commit');
   });
 
-  it.each(['clean commit', 'different commit', 'dirty build', 'missing runtime'])('publish verifies its exact tarball before uploading: %s', kind => {
+  it.each(['clean commit', 'different commit', 'dirty build', 'missing runtime', 'missing shrinkwrap'])('publish verifies its exact tarball before uploading: %s', kind => {
     const commit = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
-    const artifact = packageWithIdentity(kind === 'different commit' ? '0000000' : kind === 'dirty build' ? `${commit}-dirty` : commit, kind === 'missing runtime');
+    const artifact = packageWithIdentity(kind === 'different commit' ? '0000000' : kind === 'dirty build' ? `${commit}-dirty` : commit, kind === 'missing runtime', kind !== 'missing shrinkwrap');
+    const releaseFiles = execFileSync('tar', ['-tzf', artifact], { encoding: 'utf8' }).trim().split('\n').map(path => path.replace(/^package\//, ''));
     const checkout = mkdtempSync(join(packedRoot, 'publish-'));
     try {
       mkdirSync(join(checkout, 'scripts'), { recursive: true });
@@ -236,11 +238,12 @@ if (args[0] === 'pack') {
 } else if (args[0] === 'publish' && args[1] && fs.existsSync(args[1])) event('publish', args[1]);
 else { console.error('Publish requires a checked tarball path'); process.exit(1); }\n`);
       chmodSync(npmPath, 0o755);
-      const result = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', publishCommands()], { cwd: checkout, env: { ...env, PATH: `${join(checkout, 'bin')}${delimiter}${process.env.PATH}`, PACK_RECORD: recorder, PACK_ARTIFACT: artifact, PACK_FILES: JSON.stringify(files) }, encoding: 'utf8', timeout: 30_000 });
+      const result = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', publishCommands()], { cwd: checkout, env: { ...env, PATH: `${join(checkout, 'bin')}${delimiter}${process.env.PATH}`, PACK_RECORD: recorder, PACK_ARTIFACT: artifact, PACK_FILES: JSON.stringify(releaseFiles) }, encoding: 'utf8', timeout: 30_000 });
       const events = existsSync(recorder) ? readFileSync(recorder, 'utf8').trim().split('\n').map(line => JSON.parse(line)) : [];
       expect(result.status, result.stderr).toBe(kind === 'clean commit' ? 0 : 1);
       expect(events.map(event => event.kind)).toEqual(kind === 'clean commit' ? ['pack', 'publish'] : ['pack']);
       if (kind === 'clean commit') expect(events[1]).toEqual({ ...events[0], kind: 'publish' });
+      if (kind === 'missing shrinkwrap') expect(result.stderr).toContain('missing from tarball: npm-shrinkwrap.json');
     } finally { rmSync(checkout, { recursive: true, force: true }); }
   });
 

@@ -5,7 +5,7 @@ import { VERSION, type ExtensionAPI, type ExtensionContext } from "@earendil-wor
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
 import { coverTranscript, FULLSCREEN_READER_OVERLAY, isIntroStyle, renderDocked, StartupHeader, TabbedReader,
   type IconStyle, type IntroTheme, type StartupFacts } from "@spider/ui";
-import { configValues } from "../control.js";
+import { controlConfig } from "../control.js";
 import { modelName } from "../model-name.js";
 import { openSessionHistoryDb } from "../session-run-db.js";
 import { formatVisitCredits, readVisitUsage } from "./visit-usage.js";
@@ -140,20 +140,20 @@ export function registerIntro(pi: ExtensionAPI, options: IntroOptions): void {
     };
     const current: Mount = { visit, context: ctx, facts };
     mount = current;
-    const { config } = configValues(ctx.cwd);
     ctx.ui.setHeader((tui, theme) => {
       current.theme = theme;
       const reducedMotion = process.env.PI_REDUCED_MOTION === "1" || process.env.NO_ANIMATION === "1"
         || ("reducedMotion" in tui.terminal && tui.terminal.reducedMotion === true);
-      const intro = config["ui.intro"];
+      const intro = controlConfig("get", ctx.cwd, "ui.intro");
       return current.header = new StartupHeader(theme, current.facts, {
         requestRender: () => tui.requestRender(), openResources: () => { void openResources(current.context); },
         intro: isIntroStyle(intro) ? intro : undefined, reducedMotion, readResources,
       });
     });
     if (options.interactiveMode && current.header) {
+      const off = controlConfig("get", ctx.cwd, "ui.updateNotice") === "off";
       current.restoreUpdateNotices = installUpdateNotices(options.interactiveMode,
-        () => mount === current && options.admitted() ? current.header : undefined, config["ui.updateNotice"] === "off");
+        () => mount === current && options.admitted() ? current.header : undefined, off);
     }
     readDbLater(current);
     const branchRead = current.branchRead = new AbortController();

@@ -96,7 +96,7 @@ it.each([
 // Break: a zero Pi cost is mistaken for free usage or unknown calls hide a priced subtotal.
 it.each([
   { extra: false, want: "2.0 AIC" },
-  { extra: true, want: "≥2.0 AIC" },
+  { extra: true, want: "2.0 AIC" },
 ])("prices zero-cost Copilot calls across run surfaces, partial=$extra", ({ extra, want }) => {
   const f = fixture();
   f.db.prepare("DELETE FROM run_events WHERE run_id=?").run(f.id);
@@ -106,10 +106,13 @@ it.each([
   if (extra) recordRunUsage(f.db, f.id, { provider: "github-copilot", model: "unknown-model", usage: zero });
   const formatRunCost = makeRunCostFormatter(() => undefined);
   const row = createRunSource(f.db, "owner").getRun(f.id);
-  expect(renderSpiderResult({ details: { run: row } }, { expanded: false }, theme, { args: { action: "run" }, formatRunCost }).render(120).join("\n")).toContain(want);
+  const output = renderSpiderResult({ details: { run: row } }, { expanded: false }, theme, { args: { action: "run" }, formatRunCost }).render(120).join("\n");
+  expect(output).toContain(want);
+  expect(output).not.toContain("≥");
   const messages: any[] = [];
   makeAsyncNotifier({ db: f.db, formatRunCost, pi: { sendMessage: (message: any) => messages.push(message) } })(f.runs.get(f.id), "done", "fixture output");
   expect(messages[0].content).toContain(want);
+  expect(messages[0].content).not.toContain("≥");
 });
 
 it("prices a Copilot call when Pi omits the cost object", () => {
@@ -163,7 +166,26 @@ it("uses each buffered aggregate's observed date and a lower-bound tier", () => 
   const formatRunCost = makeRunCostFormatter(() => undefined);
   const row = createRunSource(f.db, "owner").getRun(f.id);
   const output = renderSpiderResult({ details: { run: row } }, { expanded: false }, theme, { args: { action: "run" }, formatRunCost }).render(120).join("\n");
-  expect(output).toContain("≥200 AIC");
+  expect(output).toContain("200 AIC");
+  expect(output).not.toContain("≥");
+});
+
+it("renders a large partially priced run as compact AIC on run and completion cards", () => {
+  const f = fixture();
+  f.db.prepare("DELETE FROM run_events WHERE run_id=?").run(f.id);
+  recordRunUsage(f.db, f.id, { provider: "github-copilot", model: "fixture",
+    usage: { ...usage, cost: { ...usage.cost, total: 333.95 } } });
+  recordRunUsage(f.db, f.id, { provider: "github-copilot", model: "unknown-model",
+    usage: { ...usage, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } });
+  const formatRunCost = makeRunCostFormatter(() => undefined);
+  const row = createRunSource(f.db, "owner").getRun(f.id);
+  const output = renderSpiderResult({ details: { run: row } }, { expanded: false }, theme, { args: { action: "run" }, formatRunCost }).render(120).join("\n");
+  expect(output).toContain("33k AIC");
+  expect(output).not.toContain("≥");
+  const messages: any[] = [];
+  makeAsyncNotifier({ db: f.db, formatRunCost, pi: { sendMessage: (message: any) => messages.push(message) } })(f.runs.get(f.id), "done", "fixture output");
+  expect(messages[0].content).toContain("33k AIC");
+  expect(messages[0].content).not.toContain("≥");
 });
 
 it("omits an entirely unpriced Copilot run rather than showing zero dollars or AIC", () => {

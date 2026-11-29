@@ -204,7 +204,8 @@ test('viewer labels missing transcript history rather than claiming the tail is 
   view.setHistoryTruncated();
   const footer = view.footerLines(120).map(stripTerminalSequences).join('\n');
   expect(footer).toContain('partial totals');
-  expect(footer).toContain('≥0.9 AIC');
+  expect(footer).toContain('1.0 AIC');
+  expect(footer).not.toContain('≥');
 });
 
 test('viewer keeps the priced subtotal when another call is unpriced', () => {
@@ -213,7 +214,8 @@ test('viewer keeps the priced subtotal when another call is unpriced', () => {
   view.addEntries([entry, { ...entry, timestamp: '2026-10-02T12:00:01Z', message: { ...message,
     timestamp: message.timestamp + 1000, model: 'unknown-model' } }]);
   const footer = view.footerLines(120).map(stripTerminalSequences).join('\n');
-  expect(footer).toContain('≥0.9 AIC');
+  expect(footer).toContain('1.0 AIC');
+  expect(footer).not.toContain('≥');
   expect(footer).not.toContain('? AIC');
 });
 

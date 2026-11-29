@@ -1,4 +1,5 @@
 import { Spacer, stripTerminalSequences, type Component } from "@earendil-works/pi-tui";
+import { composeHalfEdges } from "./tool-card-edge.js";
 
 type Container = Component & { children: Component[] };
 type MouseEntry = { component: Component; height: number };
@@ -91,6 +92,10 @@ export function joinToolCards<T extends readonly string[]>(container: Container,
     } else if (join && pending?.spacerRow !== undefined && pending.spacerMouse !== undefined) {
       output.splice(pending.spacerRow, 1);
       mouseChildren[pending.spacerMouse] = { ...mouseChildren[pending.spacerMouse]!, height: 0 };
+    }
+    if (cardJoin && output.length && top !== undefined) {
+      const at = output.length - 1;
+      output[at] = composeHalfEdges(output[at]!, top, width) ?? output[at]!;
     }
     const skipped = join ? (internalSpacer ? 1 : 0) + (cardJoin ? 1 : 0) : 0;
     if (skipped) {

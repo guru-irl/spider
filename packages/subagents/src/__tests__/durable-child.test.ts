@@ -23,6 +23,7 @@ const runtime = resolve('dist/herdr/subagent-supervisor.mjs');
 const parentEntry = testScratchPath('durable-parent.mjs');
 const childEntry = testScratchPath('durable-fake-pi.mjs');
 const slowEntry = testScratchPath('durable-slow-supervisor.mjs');
+const heldEntry = testScratchPath('durable-held-supervisor.mjs');
 const cleanups: (() => Promise<unknown> | unknown)[] = [];
 async function until<T>(probe: () => T | Promise<T>, check: (value: T) => boolean, timeout = 10000): Promise<T> {
   const end = Date.now() + timeout;
@@ -56,6 +57,11 @@ const dir=dirname(process.argv[2]);writeFileSync(join(dir,'launched.json'),JSON.
 while(!existsSync(join(dir,'start')))await delay(10);
 writeFileSync(join(dir,'starting.json'),JSON.stringify({version:1,supervisorPid:process.pid,startedAt:Date.now(),supervisorStartTime:JSON.parse(readFileSync(join(dir,'identity.json'),'utf8'))}));
 while(!existsSync(join(dir,'continue')))await delay(10);
+await import(${JSON.stringify(runtime)});`);
+  // Hold the real supervisor at its listener callback, after the child has started.
+  writeFileSync(heldEntry, `import {Server} from 'node:net';import {writeFileSync,existsSync} from 'node:fs';import {dirname,join} from 'node:path';import {setTimeout as delay} from 'node:timers/promises';
+const dir=dirname(process.argv[2]),listen=Server.prototype.listen;
+Server.prototype.listen=function(...args){const i=args.length-1,callback=args[i];if(typeof callback==='function')args[i]=()=>{writeFileSync(join(dir,'listen-held'),'');void (async()=>{while(!existsSync(join(dir,'release-listen')))await delay(10);callback();})();};return listen.apply(this,args);};
 await import(${JSON.stringify(runtime)});`);
   writeFileSync(childEntry, `import {writeFileSync} from 'node:fs';import Database from 'better-sqlite3';
 const db=new Database(process.env.PI_SPIDER_DB_PATH);db.pragma('busy_timeout=5000');
@@ -302,6 +308,34 @@ test('resuming in the same process reconnects a released durable handle', async 
   expect(await getChild('planner', f.id)!.steer!('finish after returning')).toMatchObject({ delivered: true });
   await until(() => notices.length, n => n === 1);
   expect(notices[0].details.status).toBe('done');
+}, 30000);
+
+// Break caught: steering before publication was refused instead of waiting for attachment.
+test('a steer issued before supervisor state publication waits and is delivered', async () => {
+  const f = fixture(true); f.spec.supervisor.entry = heldEntry;
+  cleanups.push(async () => {
+    const pid = json(join(f.directory, 'starting.json'))?.supervisorPid;
+    if (pid && isProcessAlive(pid)) {
+      process.kill(pid, 'SIGTERM');
+      await until(() => isProcessAlive(pid), alive => !alive);
+    }
+  });
+  const h = defaultSpawner(f.spec); h.detach();
+  const steer = h.steer!('finish after publication');
+  try {
+    await until(() => existsSync(join(f.directory, 'listen-held')), Boolean);
+    await until(() => json(f.spec.env.FAKE_STATE), Boolean);
+    expect(existsSync(join(f.directory, 'state.json'))).toBe(false);
+    const state = await Promise.race([
+      steer.then(() => 'settled'),
+      new Promise<string>(resolve => setImmediate(() => resolve('pending'))),
+    ]);
+    expect(state).toBe('pending');
+    expect(existsSync(join(f.directory, 'state.json'))).toBe(false);
+  } finally { writeFileSync(join(f.directory, 'release-listen'), ''); }
+  expect(await steer).toMatchObject({ delivered: true });
+  await h.wait();
+  expect(f.store.get(f.id)!.status).toBe('done');
 }, 30000);
 
 // Break caught: a valid deep checkout exceeded the Unix socket limit before the child could start.

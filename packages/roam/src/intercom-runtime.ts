@@ -224,7 +224,7 @@ export function createMachineIntercom(options: MachineIntercomOptions): MachineI
       broker.on("presence", onPresence); broker.on("disconnected", onDisconnected);
       const sessionMachines = (address: SessionAddress, originsOnly = false): string[] => {
         const db = options.globalDb, machines = new Set<string>();
-        for (const kind of originsOnly ? ["observed-origin"] : ["observed-origin", "participant-origin", "intercom-first-home", "intercom-generation", "intercom-owner"]) {
+        if (!originsOnly) for (const kind of ["participant-origin", "intercom-first-home", "intercom-generation", "intercom-owner"]) {
           for (const { key, value } of localEntries<Record<string, unknown>>(db, kind)) {
             if ((value.id ?? value.sessionId ?? (kind === "participant-origin" ? key : null)) !== address.sessionId) continue;
             const machine = value.origin ?? value.machine ?? value.machineId ?? (kind === "intercom-generation" ? local : null);
@@ -238,8 +238,10 @@ export function createMachineIntercom(options: MachineIntercomOptions): MachineI
           machines.add(home.machineId);
         };
         if (!originsOnly) for (const row of db.prepare("SELECT committed_home_json AS home FROM roam_home_actions WHERE session_id=? AND committed_home_json IS NOT NULL").all(address.sessionId) as { home: string }[]) rememberHome(row.home);
-        const location = db.prepare("SELECT home_json FROM roam_locations WHERE session_id=?").get(address.sessionId) as { home_json: string | null } | undefined;
-        if (!originsOnly && location?.home_json) rememberHome(location.home_json);
+        if (!originsOnly) {
+          const location = db.prepare("SELECT home_json FROM roam_locations WHERE session_id=?").get(address.sessionId) as { home_json: string | null } | undefined;
+          if (location?.home_json) rememberHome(location.home_json);
+        }
         const inspect = (sessionDb: Db) => {
           if (!originsOnly && sessionDb.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='roam_versions'").get()) {
             for (const row of sessionDb.prepare("SELECT origin_machine FROM roam_versions WHERE entity='sessions' AND row_key=?").all(address.sessionId) as { origin_machine: string }[]) {

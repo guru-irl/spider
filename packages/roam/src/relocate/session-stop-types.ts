@@ -1,12 +1,13 @@
 import { validUnicode } from "@spider/db-core/roam/hlc";
 import type { MachineId } from "@spider/db-core/roam/types";
-import type { RelocateHome, RunningHome, SessionId, StoppedHome } from "./types";
-import type { WorkspaceConfigHold } from "./project-config";
+import type { RelocateHome, RunningHome, SessionId, SessionPlacement, SettledHome, StoppedHome } from "./types";
+import type { ConfigReview, WorkspaceConfigHold } from "./project-config";
 
 export type StopMode = "graceful" | "hard";
 export type OwnerGeneration = { pid: number; startIdentity: string; bootId: string };
-export type StartRequest = { operationId: string; sessionId: SessionId; machineId: MachineId; homeEpoch: number };
-export type StopRequest = StartRequest & { mode: StopMode };
+type SessionActionRequest = { operationId: string; sessionId: SessionId; machineId: MachineId; homeEpoch: number };
+export type StartRequest = SessionActionRequest & { configReview?: string };
+export type StopRequest = SessionActionRequest & { mode: StopMode };
 export const stopRecordKinds = ["relocate-stop-proof", "relocate-stop-mode", "relocate-managed"] as const;
 export type StopRecordKind = typeof stopRecordKinds[number];
 export type StopRecordBlocker = { kind: "record"; record: StopRecordKind; sessionId: SessionId | null };
@@ -78,4 +79,6 @@ export interface SessionStopStore {
   list(): readonly SessionTransition[];
   operation(id: string): OperationBinding | null;
   write(record: SessionTransition, binding?: OperationBinding): undefined;
+  configReview?(home: SettledHome, placement?: SessionPlacement): ConfigReview | undefined;
+  clearConfigReview?(placement: SessionPlacement, generation: string): boolean;
 }

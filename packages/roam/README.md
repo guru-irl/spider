@@ -34,7 +34,7 @@ with the source to undo. If neither works and you have a verified backup, use
 `spider roam set-home <session> <machine> --force` to recover. The move does not
 start a second copy of the session.
 
-If a move adds, changes, or removes project config in the destination checkout, `spider roam relocate` completes without starting the session. Relocate and `spider roam status` list the changed paths. Review those paths in the destination checkout, then run `spider roam start <session>` once status confirms the session is stopped. Ordinary workspace edits and unchanged config do not prevent automatic restart. Update roaming on the destination if it cannot check project config changes.
+If a move adds, changes, or removes project config in the destination checkout, `spider roam relocate` completes without starting the session. Relocate and `spider roam status` list the changed paths. Review those paths in the destination checkout, then run `spider roam start <session>` once status confirms the session is stopped. Moving away or stopping again does not clear the checkout's hold. Ordinary workspace edits and unchanged config do not prevent automatic restart. A first move into a new checkout compares project config against the base commit in the destination repository. A hooks directory selected by the repository's own Git config is treated like any other build input and does not by itself trigger a hold. Update roaming on the destination if it cannot keep a project config hold.
 
 JSON output reports the hold in `workspaceConfigHold`, with reason `workspace-config-changed` and checkout-relative `paths`.
 

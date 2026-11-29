@@ -15,6 +15,7 @@ import { artifactId } from "../staging";
 import { object, text } from "./journal";
 import { isMachineId } from "../machine-id";
 import { withV0HomeLifecycle } from "./home-lifecycle";
+import { clearCheckoutConfigReview, isConfigReviewGeneration } from "./project-config";
 import type { V0RefusalCode, V0Result, RelocateAdapterOptions, RelocatePlan, SessionId, SessionPlacement, RunningHome, MovingHome, SettledHome, StoppedHome } from "./types";
 
 export const dataKinds: ReadonlySet<string> = new Set(["stores", "inventory", "enable-capture", "export", "release-export", "split", "assemble", "cursor", "receipt", "import", "recheck-store"]);
@@ -94,7 +95,8 @@ export type RelocateAgentRequest =
   | {version:1;kind:"seed";placement:SessionPlacement;epoch:number;allowStopped?:boolean}
   | {version:1;kind:"prerequisite";sessionId:SessionId;candidate:string;allowStopped?:boolean}
   | {version:1;kind:"authorize"|"capture";plan:RelocatePlan}
-  | {version:1;kind:"install";plan:RelocatePlan;captured:NonNullable<import("./types").RelocateCheckpoint["captured"]>;home:SettledHome;projectConfigCheck?:1}
+  | {version:1;kind:"install";plan:RelocatePlan;captured:NonNullable<import("./types").RelocateCheckpoint["captured"]>;home:SettledHome;projectConfigCheck?:1|2}
+  | {version:1;kind:"review-config";sourceMachine:MachineId;home:StoppedHome;generation:string}
   | {version:1;kind:"activate"|"start";home:RunningHome;placement:SessionPlacement}
   | {version:1;kind:"confirm";home:RunningHome;placement:SessionPlacement;exact?:true;admitted?:true}
   | {version:1;kind:"stop";sessionId:SessionId;moving:MovingHome|null}
@@ -114,7 +116,7 @@ export function parseAgentRequest(input: unknown): RelocateAgentRequest {
     case "authorize":case "capture":parsePlan(r.plan);break;
     case "install": {
       const plan=parsePlan(r.plan);parseCaptured(r.captured);
-      if(parseHome(r.home).state!==plan.source.state || r.projectConfigCheck !== undefined && r.projectConfigCheck !== 1)
+      if(parseHome(r.home).state!==plan.source.state || r.projectConfigCheck !== undefined && r.projectConfigCheck !== 1 && r.projectConfigCheck !== 2)
         throw new Error("Invalid install home or project config capability");
       break;
     }
@@ -125,6 +127,11 @@ export function parseAgentRequest(input: unknown): RelocateAgentRequest {
           r.admitted !== undefined && (r.admitted !== true || r.exact !== true))) throw new Error("Invalid confirmation flags");
       break;
     case "stop":text(r.sessionId);if(r.moving!==null && parseHome(r.moving).state!=="moving")throw new Error("Invalid stop home");break;
+    case "review-config":
+      exactFields(r, "version", "kind", "sourceMachine", "home", "generation");
+      if (!isMachineId(r.sourceMachine) || stopWireHome(r.home).state !== "stopped" || !isConfigReviewGeneration(r.generation))
+        throw new Error("Invalid v0 config review request");
+      break;
     case "ensure-stopped":
     case "session-observation": {
       exactFields(r, "version", "kind", "sourceMachine", "home", r.kind === "ensure-stopped" ? "mode" : "sessionId");
@@ -155,6 +162,17 @@ export async function incomingPlan(key:StoreKey,options:RelocateAdapterOptions):
   if(home && !(home.epoch<plan.source.epoch) && !(home.state==="moving" && home.moveId===plan.moveId && home.machineId===plan.source.machineId && home.destination===options.config.machineId && home.epoch===plan.source.epoch+1) && !(home.state!=="moving" && home.machineId===plan.source.machineId && home.epoch<=plan.source.epoch))throw new Error("Incoming home changed");
   return plan;
 }
+export async function reviewLocalCheckout(options: RelocateAdapterOptions, home: StoppedHome, generation: string): Promise<V0Result<void>> {
+  if (home.machineId !== options.config.machineId || !sameManagedHome(await options.homes.read(home.sessionId), home))
+    return refusal("home-conflict", "The reviewed checkout no longer has the exact stopped home.", "Check spider roam status before retrying Start.");
+  const located = await createLocalRuntime(options).locate(home.machineId, home.sessionId);
+  if (!located.ok) return located;
+  if (!sameManagedHome(await options.homes.read(home.sessionId), home) ||
+      !clearCheckoutConfigReview(options.globalDb, located.value, generation))
+    return refusal("home-conflict", "The stopped checkout or its config review has changed.", "Check spider roam status before retrying Start.");
+  return { ok: true, value: undefined };
+}
+
 export async function handleRelocateAgent(input:unknown,options:RelocateAdapterOptions):Promise<V0Result<unknown>> {
   let r:RelocateAgentRequest;
   try {r=parseAgentRequest(input);}catch{return refusal("invalid-arguments","The private v0 request is invalid.");}
@@ -167,7 +185,12 @@ export async function handleRelocateAgent(input:unknown,options:RelocateAdapterO
       : refusal("replication-disabled", "The destination box has disabled roaming.", "Run spider roam enable on the destination box, then retry relocate from the Mac."));
   try {
     switch(r.kind) {
-      case "hello":return {ok:true,value:{version:1,machineId:options.config.machineId,pi:!!resolveParticipantPi(),spider:true,sessionStopVersion:1,projectConfigCheck:1}};
+      case "hello":return {ok:true,value:{version:1,machineId:options.config.machineId,pi:!!resolveParticipantPi(),spider:true,sessionStopVersion:1,projectConfigCheck:2}};
+      case "review-config": {
+        if (options.config.role !== "box" || !enrolledSender(r.sourceMachine))
+          return refusal("invalid-arguments", "Only the enrolled hub can send config review requests to this box.", "Run spider roam start on the Mac.");
+        return await receive(async () => wrap(await reviewLocalCheckout(options, r.home, r.generation)));
+      }
       case "ensure-stopped":
       case "session-observation": {
         if (options.config.role !== "box" || !enrolledSender(r.sourceMachine))
@@ -261,7 +284,7 @@ export async function handleRelocateAgent(input:unknown,options:RelocateAdapterO
         }finally{stores.close();}
       }
       case "capture":return wrap(await captureLocalSession(r.plan,options),"captured");
-      case "install":return await receive(async () => wrap(await installLocalSession(r.plan,r.captured,r.home,options,undefined,undefined,r.projectConfigCheck === 1),"installed"));
+      case "install":return await receive(async () => wrap(await installLocalSession(r.plan,r.captured,r.home,options,undefined,undefined,r.projectConfigCheck === 2),"installed"));
       default:{
         const local=createLocalRuntime(options);
         switch(r.kind){

@@ -10,6 +10,7 @@ import runtimeSource from "./runtime.ts?raw";
 import configSource from "./config.ts?raw";
 import machineIdSource from "./machine-id.ts?raw";
 import { DEFAULT_INTERCOM_LIMITS, DEFAULT_LIMITS } from "./contracts";
+import { LEGACY_PAIR_INVENTORY_FAILURES } from "./provision-contracts";
 import { selectedRemoteSource } from "./selected-remote-source";
 
 export const BOOTSTRAP_HOME_SCRIPT = `process.stdout.write(JSON.stringify(require("node:fs").realpathSync(require("node:os").homedir())));`;
@@ -78,16 +79,17 @@ function catalogRoutes(root) {
     catch (error) { if (error.code === "ENOENT") return null; throw error; } });
   if (!info[0]) { if (info.slice(1).some(Boolean)) throw new Error("Orphan store sidecar"); return { files: [], rows: [] }; }
   if (info[3] || info.some(stat => stat && (!stat.isFile() || stat.isSymbolicLink() || !owned(stat) || stat.nlink !== 1n ||
-      (stat.mode & 0o022n) !== 0n || stat.size > 268435456n))) throw new Error("Unsafe global store");
+      (stat.mode & 0o022n) !== 0n))) throw new Error("Unsafe global store");
+  if (info.some(stat => stat && stat.size > 268435456n)) throw new Error("legacy-upgrade-unverified-store-size-limit-256-mib");
   const db = openDiagnosticSnapshot(file);
   if (!db) throw new Error("Missing global snapshot");
   try {
-    const bounded = sql => { const rows = db.prepare(sql + " LIMIT 1025").all(); if (rows.length > 1024) throw new Error("Catalog limit"); return rows; };
+    const bounded = sql => { const rows = db.prepare(sql + " LIMIT 1025").all(); if (rows.length > 1024) throw new Error("legacy-upgrade-unverified-catalog-entry-limit-1024"); return rows; };
     const projects = bounded("SELECT project_key,db_path,git_common_dir FROM projects ORDER BY project_key");
     const worktrees = bounded("SELECT repo_key,workspace_id,path FROM roam_workspace_maps ORDER BY repo_key,workspace_id");
     const repos = bounded("SELECT repo_key,path FROM roam_repo_maps ORDER BY repo_key");
     const redirects = localEntries({ prepare: sql => db.prepare(sql + " LIMIT 1025") }, "mapping-redirect");
-    if (redirects.length > 1024) throw new Error("Redirect limit");
+    if (redirects.length > 1024) throw new Error("legacy-upgrade-unverified-catalog-entry-limit-1024");
     const files = [];
     const path = value => {
       if (typeof value !== "string" || value.length > 4096 || !isAbsolute(value) || resolve(value) !== value || /[\\u0000-\\u001f\\u007f]/.test(value))
@@ -102,10 +104,12 @@ function catalogRoutes(root) {
     for (const repo of repos) {
       const directory = path(repo.path), child = spawnSync("git", ["-C", directory, "rev-parse", "--git-common-dir"],
         { encoding: "utf8", timeout: 5000, maxBuffer: 65536, stdio: ["ignore", "pipe", "pipe"] });
-      if (child.error || child.signal || child.status === null || typeof child.stdout !== "string" || typeof child.stderr !== "string") throw new Error("Git unavailable");
-      if (child.status !== 0 && !child.stderr.startsWith("fatal: not a git repository") || child.status === 0 && !child.stdout.trim()) throw new Error("Repository unavailable");
-      const common = child.status === 0 ? path(realpathSync(resolve(directory, child.stdout.trim()))) : null;
-      files.push(common ? join(common, "spider", "repo.db") : join(directory, ".spider", "repo.db"));
+      try {
+        if (child.error || child.signal || child.status === null || typeof child.stdout !== "string" || typeof child.stderr !== "string") throw new Error();
+        if (child.status !== 0 && !child.stderr.startsWith("fatal: not a git repository") || child.status === 0 && !child.stdout.trim()) throw new Error();
+        const common = child.status === 0 ? path(realpathSync(resolve(directory, child.stdout.trim()))) : null;
+        files.push(common ? join(common, "spider", "repo.db") : join(directory, ".spider", "repo.db"));
+      } catch { throw new Error("legacy-upgrade-unverified-mapped-repository-unavailable"); }
     }
     for (const redirect of redirects) files.push(path(redirect.value));
     return { files, rows: [projects, worktrees, repos, redirects] };
@@ -137,7 +141,11 @@ try {
   if (value === "legacy-upgrade-ready") value = inspectLegacyPairServices(args => spawnSync("systemctl", args,
     { encoding: "utf8", timeout: 5000, maxBuffer: 65536, stdio: ["ignore", "pipe", "pipe"] }));
   process.stdout.write(JSON.stringify({ version: 1, kind: "legacy-pair", value }));
-} catch { process.stdout.write(JSON.stringify({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-unverified" })); }
+} catch (error) {
+  const reasons = ${JSON.stringify(Object.keys(LEGACY_PAIR_INVENTORY_FAILURES))};
+  const value = error instanceof Error && reasons.includes(error.message) ? error.message : "legacy-upgrade-unverified";
+  process.stdout.write(JSON.stringify({ version: 1, kind: "legacy-pair", value }));
+}
 `;
 
 // Settings values stay on their respective machines. The probe receives only key paths.

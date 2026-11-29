@@ -223,6 +223,18 @@ it("legacy pair refusal treats an unverifiable destination as unverified", async
   expect(f.events).not.toContain("release");
 });
 
+it.each([
+  ["legacy-upgrade-unverified-store-size-limit-256-mib", "legacy-pair-unverified-store-size-limit-256-mib"],
+  ["legacy-upgrade-unverified-catalog-entry-limit-1024", "legacy-pair-unverified-catalog-entry-limit-1024"],
+  ["legacy-upgrade-unverified-mapped-repository-unavailable", "legacy-pair-unverified-mapped-repository-unavailable"],
+] as const)("provisioning preserves inventory refusal %s", async (status, reason) => {
+  const f = fixture(); f.value.legacyPairs = status; f.state.verified = true;
+  expect(await provision!(f.request("specific-pair-refusal", false, [], []), f.ports)).toMatchObject({ code: 1, reason });
+  expect(f.confirmations).toEqual([]);
+  expect(f.events).not.toContain("identity");
+  expect(f.events).not.toContain("release");
+});
+
 it("legacy pair refusal rechecks state after consent before publishing an identity", async () => {
   const f = fixture(); f.state.verified = true;
   f.ports.confirm = async () => { f.value.legacyPairs = "legacy-upgrade-blocked"; return true; };

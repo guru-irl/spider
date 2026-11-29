@@ -307,9 +307,11 @@ test('resuming in the same process reconnects a released durable handle', async 
 // Break caught: a valid deep checkout exceeded the Unix socket limit before the child could start.
 test('long state directories use an authenticated loopback endpoint instead of failing to launch', async () => {
   const f = fixture(true), h = defaultSpawner(f.spec); h.detach();
-  try { await until(() => json(f.spec.env.FAKE_STATE), Boolean, 1000); }
-  catch (error) { throw new Error(readFileSync(join(f.directory, 'supervisor.log'), 'utf8'), { cause: error }); }
-  expect(json(join(f.directory, 'state.json')).socket).toMatchObject({ host: '127.0.0.1', port: expect.any(Number) });
+  const state = await until(() => json(join(f.directory, 'state.json')), Boolean, 1000).catch(error => {
+    throw new Error(readFileSync(join(f.directory, 'supervisor.log'), 'utf8'), { cause: error });
+  });
+  expect(state.socket).toMatchObject({ host: '127.0.0.1', port: expect.any(Number) });
+  expect(state.socket.port).toBeGreaterThan(0);
   expect(await h.steer!('finish in a deep checkout')).toMatchObject({ delivered: true });
   await h.wait();
   expect(f.store.get(f.id)!.status).toBe('done');

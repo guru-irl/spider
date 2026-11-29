@@ -21,6 +21,8 @@ import { registerDecisionScreens } from "./decisions/screens";
 import { hasDecisionUi, nativeDecisionCwd, registerDecisionSessions, type DecisionSessionPorts } from "./decisions/session";
 import { DecisionDatabaseError, openDecisionStore } from "./decisions/store";
 import { installDecisionDelivery } from "./decisions/delivery";
+import { DEFAULT_STATUS_NUDGE_MINUTES, STATUS_NUDGE_KEY, statusNudgeMinutes } from "./decisions/config";
+import { installStatusNudge } from "./decisions/status-nudge";
 import { registerDecisionAnswerBand } from "./decisions/answer-band";
 import { HERDR_NOTICES, herdrErrorNotice } from '@spider/herdr/notices';
 import { HerdrError } from '@spider/herdr/client/parse';
@@ -1236,6 +1238,14 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   catch { /* The slash command and default shortcut remain available. */ }
   const decisionScreens = registerDecisionScreens(decisionApi, decisions.active, { shortcut: decisionKey, iconStyle });
   const decisionDelivery = installDecisionDelivery(decisionApi, decisions.active);
+  const disposeStatusNudge = installStatusNudge(decisionApi, {
+    active: decisions.active, now: () => performance.now(),
+    minutes: () => {
+      const session = decisions.active();
+      const cwd = nativeDecisionCwd(session?.ctx);
+      return (cwd ? statusNudgeMinutes(configValues(cwd).config[STATUS_NUDGE_KEY]) : undefined) ?? DEFAULT_STATUS_NUDGE_MINUTES;
+    },
+  });
   const decisionHandler: ActionHandler = (args, ctx) => ctx.decisionAccess
     ? executeDecisionAction(args, ctx.decisionAccess) : { error: "Decisions and status require a native Pi session." };
   registerAction("ask", decisionHandler);
@@ -1702,7 +1712,10 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       currentContext = undefined;
       currentSessionId = "";
       // /reload retains process-owned locks, not the old control service.
-      if (event?.reason === "quit" || event?.reason === "reload") decisionDelivery.dispose();
+      if (event?.reason === "quit" || event?.reason === "reload") {
+        decisionDelivery.dispose();
+        disposeStatusNudge();
+      }
       if (event?.reason === "reload") {
         const mounted = moveActivation; moveActivation = null;
         await mounted?.close();

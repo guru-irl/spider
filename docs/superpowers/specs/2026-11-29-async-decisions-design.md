@@ -154,7 +154,7 @@ The per-project database gets two tables, through db-core's migrations:
 - `decisions`: session id; per-session number; title; why; question; options as JSON; recommended; multi-select; waiting; state (open, answered or withdrawn); answer as JSON; note; withdraw reason; and created, updated, answered and delivered times.
 - `status_reports`: session id, version, report as JSON and created time. Older versions beyond the last 5 are pruned on write.
 
-A resumed session sees its own rows. A new or forked session starts empty.
+A resumed session sees its own rows. A new or forked session starts empty. Both tables are plain local tables at schema version 14: no triggers and no roam capture, so roaming's layout check and wire format are unaffected.
 
 ## Failure modes
 
@@ -196,5 +196,5 @@ Three pull requests, in order. The implementation plan settles the exact split:
 - Questions from subagents or other sessions, and a shared list across sessions.
 - Showing open decisions in Herdr's Spider panel. The blocked flag is in scope; a list is a later step.
 - Changing an answer after submitting it.
-- Carrying decisions and status to another machine when a session moves. They stay with the machine where the session was when they were posted.
+- Carrying decisions and status to another machine when a session moves. They stay with the machine where the session was when they were posted. A later step: if a session with an open decision moves, the decisions screen says the session moved instead of queueing an answer it will never see.
 - Localization.

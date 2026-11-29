@@ -57,18 +57,19 @@ export async function readPrivateJson(path: string, inspect?: (handle: FileHandl
 }
 export async function writePrivateJson(path: string, value: unknown, publish?: (source: string, destination: string) => Promise<void>, maximumBytes: number = 1024 * 1024): Promise<void> {
   return asyncSpan("json-write", async () => {
-  await privateDirectory(dirname(path));
+  const ticket = basename(dirname(dirname(path))) === 'locks';
+  await asyncSpan('json-write-dir-check', () => privateDirectory(dirname(path)));
   try { const info = await lstat(path); if (!info.isFile() || info.isSymbolicLink()) throw new HerdrError('unsafe-state-path', 'Refusing a non-regular state destination'); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
   const bytes = JSON.stringify(value); if (Buffer.byteLength(bytes) > maximumBytes) throw new HerdrError('state-too-large', 'State exceeds its size limit');
   const temporary = `${path}.${randomBytes(8).toString('hex')}.new`;
-  try { const handle = await open(temporary, 'wx', 0o600); try { await handle.writeFile(bytes); await asyncSpan("file-sync", () => handle.sync()); } finally { await handle.close(); } if (publish) await publish(temporary, path); else { await rename(temporary, path); } await syncStateDirectory(dirname(path)); }
+  try { const handle = await open(temporary, 'wx', 0o600); try { await handle.writeFile(bytes); await asyncSpan(ticket ? 'ticket-file-sync' : 'receipt-file-sync', () => handle.sync()); } finally { await handle.close(); } if (publish) await publish(temporary, path); else { await rename(temporary, path); } await syncStateDirectory(dirname(path)); }
   finally { await unlink(temporary).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }); }
   });
 }
 export async function syncStateDirectory(path: string): Promise<void> {
   const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
-  try { await asyncSpan("dir-sync", () => handle.sync()); } finally { await handle.close(); }
+  try { await asyncSpan(basename(dirname(path)) === 'locks' ? 'ticket-dir-sync' : 'receipt-dir-sync', () => handle.sync()); } finally { await handle.close(); }
 }
 export async function jsonFiles(directory: string): Promise<string[]> {
   return asyncSpan("read-dir", async () => {
@@ -293,7 +294,7 @@ async function acquireProcessLock<T>(root: string, key: string, operation: () =>
     if (!options.reclaimReusedOwner) verified.set(file, startIdentity);
     return { kind: 'live', startIdentity };
   };
-  const directory = join(root, 'locks', hash(key)); await privateDirectory(directory);
+  const directory = join(root, 'locks', hash(key)); await asyncSpan('lock-dir-check', () => privateDirectory(directory));
   const name = `${identity.pid}-${hash(identity.startIdentity)}-${randomBytes(16).toString('hex')}.json`; const path = join(directory, name);
   async function tickets(): Promise<{ name: string; ticket: LockTicket }[]> {
     const rows: { name: string; ticket: LockTicket }[] = [];

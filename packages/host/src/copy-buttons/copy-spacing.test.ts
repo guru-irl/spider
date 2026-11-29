@@ -1,6 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { AssistantMessageComponent, ToolExecutionComponent, UserMessageComponent, initTheme } from "@earendil-works/pi-coding-agent";
-import { Container, Markdown, Spacer, Text, TuiAltScreen, stripTerminalSequences, visibleWidth, type Component, type MarkdownTheme, type Terminal } from "@earendil-works/pi-tui";
+import { AssistantMessageComponent, CustomEditor, CustomMessageComponent, InteractiveMode, Theme, ToolExecutionComponent, UserMessageComponent, initTheme } from "@earendil-works/pi-coding-agent";
+import { Box, Container, Markdown, Spacer, Text, TuiAltScreen, stripTerminalSequences, visibleWidth, type Component, type MarkdownTheme, type Terminal } from "@earendil-works/pi-tui";
+import { installTranscriptBands } from "../input-band/transcript.js";
+import { renderCommandOutput, renderOrganismEntry } from "../render-result.js";
+import { createHalfBox } from "../input-band/box.js";
+import { withClickExpansion } from "../message-click-expansion.js";
+import glass from "../../../herdr/assets/themes/dracula-plus-glass.json" with { type: "json" };
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { registerCopyButtons } from "./index.js";
 
@@ -69,6 +74,84 @@ function plain(component: Component, width = 60) { return component.render(width
 function tool(name: string, tui: TuiAltScreen) { return new ToolExecutionComponent(name, name, {}, { outputPad: 1 }, undefined, tui, "/project"); }
 
 describe("fullscreen reply seams", () => {
+  it("shares the reply outline seam with a following Spider card, before and during hover", () => {
+    vi.stubEnv("COLORTERM", "truecolor");
+    const app = fixture();
+    const stop = installTranscriptBands({ AssistantMessageComponent, CustomEditor, CustomMessageComponent, ToolExecutionComponent,
+      UserMessageComponent, Box, Markdown, Spacer, Text }, { inputBand: false, theme: () => undefined as never, iconStyle: () => "text" });
+    try {
+      const message = { role: "custom" as const, customType: "spider.command", display: true, timestamp: 0,
+        content: "", details: { args: {}, result: { text: "First\nSecond\nThird\nFourth\nFifth\nExpanded line" } } };
+      const colors = Object.fromEntries(Object.entries(glass.colors).map(([role, value]) => [role, glass.vars[value as keyof typeof glass.vars] ?? value]));
+      const glassTheme = new Theme(colors as ConstructorParameters<typeof Theme>[0], colors as ConstructorParameters<typeof Theme>[1], "truecolor");
+      const card = new CustomMessageComponent(message, withClickExpansion((m, options) => renderCommandOutput(m, options, glassTheme, "text")));
+      app.chat.addChild(app.assistant); app.chat.addChild(card);
+      app.screen();
+      const before = plain(app.chat);
+      const reply = before.findIndex(line => line.includes("Reply"));
+      expect(before[reply + 1]).toBe(" ".repeat(60));
+      expect(before[reply + 2]).toBe("▄".repeat(60));
+      app.move("Reply"); app.screen();
+      const after = plain(app.chat);
+      expect(after).toHaveLength(before.length);
+      expect(after[reply + 1]).toMatch(/^╰.*╯$/u);
+      expect(after[reply + 2]).toBe("▄".repeat(60));
+      expect(after.join("\n")).not.toContain("Expanded line");
+      app.click("command");
+      expect(app.screen().join("\n")).toContain("Expanded line");
+    } finally { stop(); app.shutdown(); }
+  });
+  it.each(["spider.subagent_done", "spider.escalation", "intercom_message", "spider.organism"])("shares the copy seam with %s", kind => {
+    vi.stubEnv("COLORTERM", "truecolor");
+    const app = fixture();
+    const stop = installTranscriptBands({ AssistantMessageComponent, CustomEditor, CustomMessageComponent, ToolExecutionComponent,
+      UserMessageComponent, Box, Markdown, Spacer, Text }, { inputBand: false, theme: () => undefined as never, iconStyle: () => "text" });
+    try {
+      const colors = Object.fromEntries(Object.entries(glass.colors).map(([role, value]) => [role, glass.vars[value as keyof typeof glass.vars] ?? value]));
+      const glassTheme = new Theme(colors as ConstructorParameters<typeof Theme>[0], colors as ConstructorParameters<typeof Theme>[1], "truecolor");
+      app.chat.addChild(app.assistant);
+      if (kind === "spider.organism") {
+        const mode = Object.assign(Object.create(InteractiveMode.prototype), {
+          runtimeHost: { session: { extensionRunner: { getEntryRenderer: () => (entry: unknown, options: any) => renderOrganismEntry(entry, options, glassTheme, "text") } } },
+          chatContainer: app.chat, outputPad: 1, toolOutputExpanded: false,
+        });
+        mode.addCustomEntryToChat({ type: "custom", customType: kind, data: { status: "completed", memoryStaged: 0,
+          skillsQueued: 0, skillsStaged: 0, todosAdded: 0, errors: [], startedAt: 0, finishedAt: 0, modelCalls: 0, reason: "idle" } });
+      } else {
+        const message = { role: "custom" as const, customType: kind, display: true, timestamp: 0, content: "" };
+        app.chat.addChild(new CustomMessageComponent(message, () => {
+          const box = createHalfBox(1, text => glassTheme.bg("customMessageBg", text));
+          box.addChild(new Text("Notice", 0, 0));
+          return box;
+        }));
+      }
+      app.screen();
+      const before = plain(app.chat);
+      const reply = before.findIndex(line => line.includes("Reply"));
+      expect(before[reply + 1]).toBe(" ".repeat(60));
+      expect(before[reply + 2]).toBe("▄".repeat(60));
+      app.move("Reply"); app.screen();
+      const after = plain(app.chat);
+      expect(after).toHaveLength(before.length);
+      expect(after[reply + 1]).toMatch(/^╰.*╯$/u);
+      expect(after[reply + 2]).toBe("▄".repeat(60));
+    } finally { stop(); app.shutdown(); }
+  });
+
+  it("keeps Pi's spacer after a reply when a Spider renderer is unboxed", () => {
+    const app = fixture();
+    const message = { role: "custom" as const, customType: "spider.command", display: true, timestamp: 0, content: "" };
+    app.chat.addChild(app.assistant);
+    app.chat.addChild(new CustomMessageComponent(message, () => new Text("Unboxed", 0, 0)));
+    app.screen();
+    const rows = plain(app.chat);
+    const reply = rows.findIndex(line => line.includes("Reply"));
+    expect(rows[reply + 1]).toBe(" ".repeat(60));
+    expect(rows[reply + 2]).toBe("");
+    expect(rows[reply + 3]).toContain("Unboxed");
+    app.shutdown();
+  });
+
   it("uses exactly the top and bottom outline rows between tool panels, without hover movement", () => {
     const app = fixture();
     const above = tool("tool-above", app.tui);

@@ -934,7 +934,7 @@ export function renderOrganismEntry(entry: unknown, options: NotificationOptions
       const lines = [` ${t.fg(color, marker)} ${state}`];
       const detail = (text: string) => `${cardDetailIndent(iconStyle)}${t.fg("toolOutput", text)}`;
       if (report) {
-        lines.push(detail(`${report.memoryStaged} memories · ${report.skillsQueued === undefined && report.skillsStaged > 0 ? `${report.skillsStaged} skills staged` : `${report.skillsQueued ?? 0} skills queued`} · ${report.todosAdded} todos`));
+        lines[0] += t.fg("toolOutput", ` · ${report.memoryStaged} memories · ${report.skillsQueued === undefined && report.skillsStaged > 0 ? `${report.skillsStaged} skills staged` : `${report.skillsQueued ?? 0} skills queued`} · ${report.todosAdded} todos`);
         if (report.skipReason) lines.push(detail(report.skipReason));
         const errors = options?.expanded ? report.errors : report.errors.slice(0, 1);
         for (const error of errors) lines.push(detail(`${error.phase}: ${error.message}`));

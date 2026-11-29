@@ -32,6 +32,7 @@ function validUsage(usage: UsageTokens): boolean {
   return required.every(value => Number.isInteger(value) && value >= 0)
     && optional.every(value => value === undefined || (Number.isInteger(value) && value >= 0))
     && (usage.cacheWrite1h === undefined || usage.cacheWrite1h <= usage.cacheWrite)
+    && (usage.reasoning === undefined || usage.reasoning <= usage.output)
     // A total without any billable buckets is not evidence of a free call.
     && (required.some(value => value > 0) || ((usage.totalTokens ?? 0) === 0 && (usage.reasoning ?? 0) === 0));
 }

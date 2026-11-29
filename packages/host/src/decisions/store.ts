@@ -100,7 +100,10 @@ export interface DecisionStore {
   markDelivered(id: DecisionId): void;
   setStatus(report: StatusReport): StoredStatus;
   viewStatus(): StoredStatus | null;
+  listProjectStatus(): ProjectStatus[];
 }
+
+type ProjectStatus = StoredStatus & { sessionId: string; sessionName: string | null };
 
 type DecisionRow = {
   session_id: string; number: number; revision: number; seen_revision: number; created_at: number; updated_at: number;
@@ -113,6 +116,10 @@ type DecisionRow = {
 );
 
 type StatusRow = { version: number; report_json: string; created_at: number };
+
+function statusFromRow(row: StatusRow): StoredStatus {
+  return { version: row.version, report: JSON.parse(row.report_json) as StatusReport, createdAt: row.created_at };
+}
 
 function fieldsOf({ title, why, question, options, recommended, multiSelect, waiting }: DecisionFields): DecisionFields {
   return { title, why, question, options, recommended, multiSelect, waiting };
@@ -145,7 +152,7 @@ function fieldParams(fields: DecisionFields) {
   };
 }
 
-export function openDecisionStore(db: Db, sessionId: string, now: () => number = Date.now): DecisionStore {
+export function openDecisionStore(db: Db, sessionId: string, now: () => number = () => Date.now()): DecisionStore {
   const write = <T>(fn: () => T): T => db.withRetry(() => db.raw.transaction(fn).immediate());
   function expectOpen(id: DecisionId): OpenDecision {
     const row = db.prepare("SELECT * FROM decisions WHERE session_id = ? AND number = ? AND state = 'open'")
@@ -239,7 +246,15 @@ export function openDecisionStore(db: Db, sessionId: string, now: () => number =
     },
     viewStatus() {
       const row = latestStatus();
-      return row ? { version: row.version, report: JSON.parse(row.report_json) as StatusReport, createdAt: row.created_at } : null;
+      return row ? statusFromRow(row) : null;
+    },
+    listProjectStatus() {
+      const rows = db.prepare(`SELECT report.session_id, report.version, report.report_json, report.created_at, sessions.name
+        FROM (SELECT session_id, MAX(version) AS version FROM status_reports GROUP BY session_id) latest
+        JOIN status_reports report ON report.session_id = latest.session_id AND report.version = latest.version
+        LEFT JOIN sessions ON sessions.id = report.session_id
+        ORDER BY report.created_at DESC, report.session_id ASC`).all() as (StatusRow & { session_id: string; name: string | null })[];
+      return rows.map(row => ({ ...statusFromRow(row), sessionId: row.session_id, sessionName: row.name }));
     },
   };
 }

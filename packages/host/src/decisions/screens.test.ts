@@ -42,11 +42,14 @@ function fixtureFolder(): string {
 }
 
 type Tool = { name: string; description: string; execute(id: string, args: Record<string, unknown>, signal: undefined, update: undefined, ctx: unknown): Promise<{ details: unknown; isError: boolean }> };
-async function mount(options: { mode?: "rpc" | "tui"; showFooter?: boolean; shortcut?: string; statusKey?: string } = {}) {
+async function mount(
+  options: { mode?: "rpc" | "tui"; showFooter?: boolean; shortcut?: string; statusKey?: string } = {},
+  previous?: { cwd: string; session: SessionManager },
+) {
   vi.stubEnv("PI_SUBAGENT_CHILD", "");
-  const cwd = fixtureFolder();
-  writeFileSync(join(cwd, ".spider", "config.json"), JSON.stringify({ "organism.enabled": false, "reload.auto": false, "ui.footer": options.showFooter ?? true, "ui.icons": "nerd", "decisions.openKey": options.shortcut, "decisions.statusKey": options.statusKey }));
-  const session = SessionManager.inMemory(cwd);
+  const cwd = previous?.cwd ?? fixtureFolder();
+  if (!previous) writeFileSync(join(cwd, ".spider", "config.json"), JSON.stringify({ "organism.enabled": false, "reload.auto": false, "ui.footer": options.showFooter ?? true, "ui.icons": "nerd", "decisions.openKey": options.shortcut, "decisions.statusKey": options.statusKey }));
+  const session = previous?.session ?? SessionManager.inMemory(cwd);
   const notices: string[] = [];
   const fixture = createHostSessionFixture({ cwd, sessionId: session.getSessionId(), sessionManager: session, sessionName: "stock", notify: message => notices.push(message) });
   fixture.pi.appendEntry = session.appendCustomEntry.bind(session) as typeof fixture.pi.appendEntry;
@@ -119,12 +122,11 @@ async function mount(options: { mode?: "rpc" | "tui"; showFooter?: boolean; shor
     for (const handler of fixture.hooks.get(type) ?? []) await handler({ type, reason }, ctx);
   };
   let stopped = false;
-  const stop = async () => { if (!stopped) { stopped = true; await emit("session_shutdown", "quit"); } };
+  const stop = async (reason = "quit") => { if (!stopped) { stopped = true; await emit("session_shutdown", reason); } };
   cleanups.push(stop);
-  await emit("session_start", "startup");
+  await emit("session_start", previous ? "reload" : "startup");
   return {
     overlays, keys, commands, editor, fixture, tool, stop, notices, cwd, session, send: (data: string) => input(data),
-    async reload() { await emit("session_shutdown", "reload"); await emit("session_start", "reload"); },
     run: (args: Record<string, unknown>) => tool.execute("decision-fixture", args, undefined, undefined, ctx),
     rawScreen(width = 80) { columns = width; tui.renderNow(); return tui.getScreenLines(); },
     screen() { tui.renderNow(); return tui.getScreenLines().map(stripTerminalSequences); },
@@ -235,12 +237,13 @@ const report = {
 };
 const setStatus = { action: "status", op: "set", ...report };
 type App = Awaited<ReturnType<typeof mount>>;
-const click = (app: App, label: string) => {
+const click = async (app: App, label: string) => {
   const rows = app.screen();
   const y = rows.findIndex(row => row.includes(label));
   expect(y, label).toBeGreaterThanOrEqual(0);
   const x = rows[y]!.indexOf(label);
   app.mouse(x, y); app.mouse(x, y, true);
+  await Promise.resolve(); // Pi mounts custom components in a microtask.
 };
 
 it("opens identical Status frames via the dock, /status, and Option+Shift+S CSI-u", async () => {
@@ -250,19 +253,21 @@ it("opens identical Status frames via the dock, /status, and Option+Shift+S CSI-
   expect(app.screen().join("\n")).not.toContain("status ·");
   expect((await app.run(post)).isError).toBe(false);
   void app.commands.get("status")?.();
+  await Promise.resolve();
   expect(app.screen().join("\n")).toMatch(/No status report yet\.[\s\S]*Waiting on you[\s\S]*Cache strategy/u);
   app.send("\x1b");
   expect((await app.run(setStatus)).isError).toBe(false);
   now.mockReturnValue(3_600_000 + 12 * 60_000);
   void app.commands.get("status")?.(); // Establish the report baseline for the frame comparison.
+  await Promise.resolve();
   app.screen();
   app.send("\x1b");
-  click(app, "open decision");
+  await click(app, "open decision");
   expect(app.screen().join("\n")).toContain("Decisions · 1 open");
   app.send("\x1b");
   const dock = app.screen().find(row => row.includes("status ·"));
   expect(dock?.trimEnd()).toMatch(/1 open decision.*\u{EDA6} {2}status · 12m ago \((?:Option|Alt)\+Shift\+S\)$/u);
-  click(app, "status ·");
+  await click(app, "status ·");
   const status = app.screen();
   expect(status[0]).toContain("Status · updated 12m ago");
   expect(status.join("\n")).toContain(report.headline);
@@ -271,9 +276,11 @@ it("opens identical Status frames via the dock, /status, and Option+Shift+S CSI-
   expect(app.keys.has("alt+shift+s")).toBe(true);
   expect(matchesKey("\x1bS", "alt+shift+s")).toBe(false);
   app.send("\x1b[115:83;4u");
+  await Promise.resolve();
   expect(app.screen()).toEqual(status);
   app.send("\x1b");
   void app.commands.get("status")?.();
+  await Promise.resolve();
   expect(app.screen()).toEqual(status);
   app.send("\x1b");
   expect({ text: app.editor.getText(), cursor: app.editor.getCursor().col }).toEqual({ text: "unfinished reply", cursor: 4 });
@@ -285,15 +292,17 @@ it("opens a waiting item in Decisions, answers it, and removes it from Status", 
   await app.run({ ...post, title: "Release timing", waiting: true });
   await app.run(setStatus);
   app.send("\x1b[115;4u");
+  await Promise.resolve();
   const waiting = app.screen().join("\n");
   expect(waiting).toMatch(/Waiting on you[\s\S]*Cache strategy[\s\S]*Release timing/u);
-  click(app, "Release timing");
+  await click(app, "Release timing");
   expect(app.screen().join("\n")).toMatch(/Decisions · 2 open[\s\S]*▸ Release timing/u);
   app.send("1"); app.send("\r");
   await setImmediate();
   expect(app.fixture.sent.find(row => row.customType === "spider.decision")?.details).toMatchObject({ id: "D2" });
   app.send("\x1b");
   app.send("\x1b[115:83;4u");
+  await Promise.resolve();
   expect(app.screen().join("\n")).toContain("Cache strategy");
   expect(app.screen().join("\n")).not.toContain("Release timing");
   app.send("\x1b");
@@ -304,21 +313,24 @@ it("uses the previous view after reload even when its report version was pruned"
   const app = await mount();
   await app.run(setStatus);
   void app.commands.get("status")?.();
+  await Promise.resolve();
   expect(app.screen().join("\n")).not.toMatch(/  new\b/u);
   app.send("\x1b");
   for (let version = 2; version <= 8; version++) {
     await app.run({ ...setStatus, now: [...report.now, `Review batch ${version}.`] });
   }
   app.session.appendCustomEntry("spider.status-seen", { sessionId: "another-session", snapshot: { reports: [], waiting: [] } });
-  await app.reload();
-  void app.commands.get("status")?.();
-  const lines = app.screen();
+  await app.stop("reload");
+  const reloaded = await mount({}, app);
+  void reloaded.commands.get("status")?.();
+  await Promise.resolve();
+  const lines = reloaded.screen();
   expect(lines.filter(line => /  new\s*$/u.test(line)).map(line => line.trim())).toEqual(["• Review batch 8.  new"]);
   expect(lines.join("\n")).not.toContain("Review batch 7.");
-  await app.run({ ...setStatus, headline: "A live update after reload." });
-  expect(app.screen().join("\n")).toContain("A live update after reload.");
-  await app.stop();
-  expect(app.screen().join("\n")).not.toContain("Status · updated");
+  await reloaded.run({ ...setStatus, headline: "A live update after reload." });
+  expect(reloaded.screen().join("\n")).toContain("A live update after reload.");
+  await reloaded.stop();
+  expect(reloaded.screen().join("\n")).not.toContain("Status · updated");
 });
 
 it("reads only the latest version per native project session and orders them by time", async () => {
@@ -340,6 +352,7 @@ it("reads only the latest version per native project session and orders them by 
   } finally { db.close(); otherDb.close(); }
   now.mockReturnValue(1_320_000);
   void app.commands.get("status")?.();
+  await Promise.resolve();
   const text = app.screen().join("\n");
   expect(text.indexOf("The alert tests are ready.")).toBeGreaterThan(0);
   expect(text.indexOf("The alert tests are ready.")).toBeLessThan(text.indexOf(report.headline));
@@ -356,6 +369,7 @@ it("repaints the dock and the open report at age boundaries and cancels the time
   await app.run(setStatus);
   expect(app.screen().join("\n")).toContain("status · just now");
   void app.commands.get("status")?.();
+  await Promise.resolve();
   expect(app.screen()[0]).toContain("Status · updated just now");
   vi.advanceTimersByTime(60_000);
   expect(app.screen()[0]).toContain("Status · updated 1m ago");
@@ -365,20 +379,43 @@ it("repaints the dock and the open report at age boundaries and cancels the time
   expect(app.screen().join("\n")).not.toContain("status ·");
 });
 
+it("discovers a peer's first and later reports without reopening Status", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  vi.setSystemTime(3_600_000);
+  const app = await mount();
+  expect(app.screen().join("\n")).not.toContain("status ·");
+  const db = openProject(resolveProject(app.cwd, { explicitCwd: true }).projectKey);
+  try {
+    const peer = openDecisionStore(db, "peer-id");
+    const first = "Peer report arrived while this session was idle.";
+    peer.setStatus({ ...report, headline: first });
+    vi.advanceTimersByTime(60_000);
+    expect(app.screen().join("\n")).toContain("status · 1m ago");
+    await click(app, "status ·");
+    expect(app.screen().join("\n")).toContain(first);
+    peer.setStatus({ ...report, headline: "Peer report changed while Status was open." });
+    vi.advanceTimersByTime(60_000);
+    expect(app.screen().join("\n")).toContain("Peer report changed while Status was open.");
+    expect(app.screen().join("\n")).not.toContain(first);
+  } finally { db.close(); }
+});
+
 it("keeps Decisions on a colliding chord and leaves both Status fallbacks usable", async () => {
   const app = await mount({ statusKey: "ALT+SHIFT+D" });
   expect(app.notices.filter(text => text.includes("decisions.statusKey"))).toHaveLength(1);
   await app.run(post);
   await app.run(setStatus);
   app.send("\x1b[100:68;4u");
+  await Promise.resolve();
   expect(app.screen()[0]).toContain("Decisions · 1 open");
   app.send("\x1b");
   const dock = app.screen().find(row => row.includes("status ·"));
   expect(dock?.trimEnd()).toMatch(/status · just now$/u);
-  click(app, "status ·");
+  await click(app, "status ·");
   expect(app.screen()[0]).toContain("Status · updated");
   app.send("\x1b");
   void app.commands.get("status")?.();
+  await Promise.resolve();
   expect(app.screen()[0]).toContain("Status · updated");
 });
 
@@ -394,6 +431,7 @@ it.each(["alt+k", "off"])("keeps Status available with decisions.statusKey set t
     expect(dock).toContain(`${alt}+K`);
     app.send("\x1b[107;3u");
   }
+  await Promise.resolve();
   expect(app.screen()[0]).toContain("Status · updated");
   expect(app.screen().at(-2)?.trim()).toBe(statusKey === "off" ? "" : `Open from chat: ${alt}+K`);
 });

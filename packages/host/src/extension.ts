@@ -1199,10 +1199,13 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     ...ports.decisions,
     canPost: () => ports.decisions?.canPost?.() ?? (decisionScreens.ready() && disposeAgentsUI !== undefined),
   }, () => decisionDelivery.wake());
-  let decisionKey: unknown;
-  try { decisionKey = controlConfig("get", process.cwd(), "decisions.openKey"); }
-  catch { /* The slash command and default shortcut remain available. */ }
-  const decisionScreens = registerDecisionScreens(decisionApi, decisions.active, { shortcut: decisionKey, iconStyle });
+  let decisionKey: unknown, statusKey: unknown;
+  try {
+    const cwd = process.cwd();
+    decisionKey = controlConfig("get", cwd, "decisions.openKey");
+    statusKey = controlConfig("get", cwd, "decisions.statusKey");
+  } catch { /* The commands and default shortcuts remain available. */ }
+  const decisionScreens = registerDecisionScreens(decisionApi, decisions.active, { shortcut: decisionKey, statusShortcut: statusKey, iconStyle });
   const decisionDelivery = installDecisionDelivery(decisionApi, decisions.active);
   const decisionHandler: ActionHandler = (args, ctx) => ctx.decisionAccess
     ? executeDecisionAction(args, ctx.decisionAccess) : { error: "Decisions and status require a native Pi session." };

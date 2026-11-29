@@ -101,6 +101,7 @@ export { MOON_CYCLE_MS, moonFrame } from "./components/spinner";
 export { renderProgressBar } from "./components/progress-bar";
 export { FULLSCREEN_READER_OVERLAY, ReaderPane, TabbedReader, type ReaderDocument, type ReaderEnvironment, type ReaderTab } from "./components/reader.js";
 export { DecisionScreen, renderDecisionPreview, type DecisionScreenPorts, type DecisionView, type ScreenDraft } from "./decisions/decision-screen.js";
+export { StatusScreen, statusAge, type StatusSeenSnapshot, type StatusView } from "./decisions/status-screen.js";
 export { DecisionLinks, type DockLink } from "./decisions/links.js";
 export { renderDiffView } from "./components/diff-view";
 export { renderTable } from "./components/table";

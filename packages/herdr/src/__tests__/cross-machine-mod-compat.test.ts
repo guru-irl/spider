@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { expect, test, vi } from 'vitest';
 import { loadPublishedSpacesARecipe, loadSpacesAFiles, replaySpacesARecipe, type SpacesAFragments, type SpacesAVersion } from './spaces-a-fixture.js';
 import { replaySpacesBRecipe } from './spaces-b-fixture.js';
-import { createUiModules } from './strict-mod-api.mjs';
+import { createUiModules, tabBarHeight } from './strict-mod-api.mjs';
 import { identityPill } from '../../assets/shared/look.js';
 import { middlePath } from '../../assets/shared/feed.js';
 import * as actions from '../../assets/machines/actions.js';
@@ -24,7 +24,7 @@ function environment() {
     spaces: [{ id: 's1', machine: null, active: true, tabs: [{ id: 'tab-1', name: 'tb1', active: true }] }],
     panes: [{ pane: 'pane-1', tab: 'tab-1', terminal: 't1', title: 'Terminal', cwd: '/home/example', status: null, focused: true, program: { name: 'shell', shell: true } }],
     agents: [{ key: 'pi', name: 'Pi', icon: 'pi.svg', installed: true, run: ['pi', '--local'] }], failAgents: false };
-  const theme = Object.fromEntries(['dim','foreground','muted','hover','chrome','border','raised','selected','popover','working','blocked','done','ansi1'].map(k => [k, '#777777']));
+  const theme = Object.fromEntries(['dim','foreground','muted','hover','chrome','border','raised','selected','popover','working','blocked','done','ansi1','accent'].map(k => [k, '#777777']));
   const host: any = {
     props: () => state.props, focused: () => state.focus, spaces: () => state.spaces, panes: () => state.panes,
     terminals: () => [{ address: 't1', labels: {} }], theme: () => theme, home: () => '/home/example',
@@ -43,7 +43,7 @@ function environment() {
   const ports: any = { ...ui['gpui-kit'], ...ui['gpui-base'], ...host, herdrApi: host, machineHerdr: host, ...actions, ...machine, middlePath, identityPill,
     ScrollHandle: { new: () => ({ scroll_to_item() {} }) }, localStorage: { getItem: () => null, setItem() {} },
     initTabAutoHide: (view: any) => { view.tabAuto = { wrapTab: (_tab: any, el: any) => el, wrapNew: (el: any) => el, newMenu: () => calls.push(['oldMenu']), release() {} }; },
-    renderTabAutoHide: (_view: any, row: any) => row, closeTabAutoHide() {}, parkFocusedTerminal() {} };
+    renderTabAutoHide: (_view: any, row: any) => row, closeTabAutoHide() {}, TAB_BAR_HEIGHT: tabBarHeight(), parkFocusedTerminal() {} };
   return { host, ports, calls, state };
 }
 function view(source: string, className: string, ports: any, context: any = cx) {

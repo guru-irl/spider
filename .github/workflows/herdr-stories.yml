@@ -172,6 +172,18 @@ jobs:
           sudo rm -rf "$rundir"
           test ! -e "$rundir"
 
+      - name: Build R22 comparison
+        env:
+          STORY: ${{ matrix.story }}
+        run: |
+          set -euo pipefail
+          case "$STORY" in
+            H-direct-via-relay|H-cross-scope-match|H-retry-after-loss)
+              git apply ".github/fixtures/r22/$STORY.patch"
+              TMPDIR="$PWD/.spider/scratch/tmp" npm run -s build
+              ;;
+          esac
+
       - name: Run headless story
         timeout-minutes: ${{ matrix.timeout }}
         env:
@@ -183,7 +195,10 @@ jobs:
           if (( step_deadline < SPIDER_HERDR_E2E_DEADLINE )); then
             export SPIDER_HERDR_E2E_DEADLINE="$step_deadline"
           fi
-          stories="$STORY"
+          case "$STORY" in
+            H-direct-via-relay|H-cross-scope-match|H-retry-after-loss) stories=R22 ;;
+            *) stories="$STORY" ;;
+          esac
           env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID -u SPIDER_HERDR_E2E -u SPIDER_HERDR_APP_TESTS -u SPIDER_HERDR_REAL_MACHINE -u SPIDER_HERDR_TEST_DISPLAY_UUID XDG_RUNTIME_DIR= TMPDIR="$PWD/.spider/scratch/tmp" npm run test:herdr:e2e -- --built --tier headless --story "$stories"
 
       - name: Upload intercom evidence

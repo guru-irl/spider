@@ -1,0 +1,14 @@
+--- a/packages/roam/src/relocate/intercom.ts
++++ b/packages/roam/src/relocate/intercom.ts
+@@ -457,8 +457,10 @@
+       const request: V0AgentRequest = kind === "deliver" ? { ...common, kind: "deliver" }
+         : { ...common, kind: "ask", timeoutMs: askMs! };
+       let absent = false;
+-      const result = await callPeer(checked.current, checked.currentPeer!, request, deadline, setupDeadline, abort, undefined,
++      let result = await callPeer(checked.current, checked.currentPeer!, request, deadline, setupDeadline, abort, undefined,
+         useRelays && checked.current.version === 2 ? () => { absent = true; } : undefined);
++      if (result.kind === "unknown" && kind === "deliver")
++        result = await callPeer(checked.current, checked.currentPeer!, request, deadline, setupDeadline, abort);
+       if (absent) {
+         if (askDeadline !== undefined) return relayAsk(checked.current, target, message, askDeadline,
+           Math.min(askDeadline, performance.now() + V0_INTERCOM_MS), abort);

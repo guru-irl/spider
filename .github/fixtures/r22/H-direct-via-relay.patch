@@ -1,0 +1,10 @@
+--- a/packages/roam/src/relocate/intercom.ts
++++ b/packages/roam/src/relocate/intercom.ts
+@@ -452,6 +452,7 @@
+       const route = useRelays && kind === "deliver" ? { path: "direct" as const, targetMachine: pinnedPeer.alias } : {};
+       const checked = await revalidate(target, pinnedPeer, Math.min(deadline, setupDeadline), abort);
+       if ("kind" in checked) return { ...checked, ...route };
++      if (kind === "deliver") return submit(checked.current, target, message, setupDeadline, abort);
+       const common = { version: 1 as const, requestId: randomUUID(), toMachineId: pinnedPeer.machineId,
+         from: sourceWire, target: pinnedTarget, message };
+       const request: V0AgentRequest = kind === "deliver" ? { ...common, kind: "deliver" }

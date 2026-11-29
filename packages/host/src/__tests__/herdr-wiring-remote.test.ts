@@ -1,8 +1,89 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { resolve, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import type { HerdrHarness } from '../../../herdr/src/__tests__/isolated.js';
 import { mountedFixture, heldObserverScenario, assertNoNativeNotes, launchScenario, installFixtureRuntime, closePaneScenario } from './herdr-wiring-fixture.js';
 
-afterEach(() => { vi.unstubAllEnvs(); vi.resetModules(); });
+const readyProbe = vi.hoisted(() => ({ active: undefined as {
+  root: string; core: string; armed: string; seen: string; observed?: string; receipt?: string;
+  overlap?: (address: string) => Promise<void>;
+} | undefined }));
+
+vi.mock('node:fs/promises', async importOriginal => {
+  const fs = await importOriginal<typeof import('node:fs/promises')>();
+  const probeFor = (path: unknown) => readyProbe.active && typeof path === 'string' && path.startsWith(readyProbe.active.root + '/')
+    && /\/observer-exit-[a-f0-9-]+\.json\.ready(?:\.partial)?$/.test(path) ? readyProbe.active : undefined;
+  const viewerIn = async (core: string) => {
+    const state = JSON.parse(await fs.readFile(core, 'utf8')) as { terminals: { address: string; labels: Record<string, string>; state: string }[] };
+    return state.terminals.find(row => row.labels['spider.kind'] === 'remote-observer');
+  };
+  const beforeWrite = async (probe: NonNullable<typeof readyProbe.active>, path: string, create: () => ReturnType<typeof fs.open>) => {
+    const viewer = await viewerIn(probe.core);
+    if (!viewer) throw new Error('No observer at the ready write');
+    probe.receipt = path.replace(/\.partial$/, '');
+    if (probe.overlap) {
+      await probe.overlap(viewer.address);
+      expect(await viewerIn(probe.core)).toMatchObject({ address: viewer.address, labels: viewer.labels, state: 'live' });
+      return create();
+    }
+    const file = await create();
+    try {
+      const sample = path === probe.receipt ? 'empty' : 'missing';
+      await fs.writeFile(probe.armed, 'armed');
+      await vi.waitFor(async () => expect((await fs.readFile(probe.seen, 'utf8')).split('\n')).toContain(sample), { timeout: 5000 });
+      probe.observed = sample;
+      if (sample === 'empty') {
+        // Let the real observer exit and the real pane actor remove it before
+        // the owner finishes the same write. Do not inject a get failure.
+        await vi.waitFor(async () => expect(await viewerIn(probe.core)).toBeUndefined(), { timeout: 5000 });
+      }
+      console.info(`[openjob-ready] observer saw ${sample}; viewer ${viewer.address}; still present=${Boolean(await viewerIn(probe.core))}`);
+      return file;
+    } catch (error) { await file.close(); throw error; }
+  };
+  return { ...fs,
+    open: async (...args: Parameters<typeof fs.open>) => {
+      const probe = args[1] === 'wx' && probeFor(args[0]);
+      return probe ? beforeWrite(probe, args[0] as string, () => fs.open(...args)) : fs.open(...args);
+    },
+    writeFile: async (...args: Parameters<typeof fs.writeFile>) => {
+      const [path, data, options] = args;
+      const probe = probeFor(path);
+      if (!probe || typeof options !== 'object' || options?.flag !== 'wx') return fs.writeFile(...args);
+      const file = await beforeWrite(probe, path as string, () => fs.open(path as string, 'wx', options.mode));
+      try { await file.writeFile(data as string); } finally { await file.close(); }
+    },
+  };
+});
+
+async function installReadyProbe(h: HerdrHarness, overlap?: (address: string) => Promise<void>): Promise<void> {
+  const { writeFile } = await import('node:fs/promises');
+  const probe = { root: h.root, core: join(h.directories.local, 'core.json'), armed: join(h.root, 'ready-armed'), seen: join(h.root, 'ready-seen'), overlap };
+  readyProbe.active = probe;
+  if (overlap) return;
+  const preload = join(h.root, 'ready-probe.mjs');
+  await writeFile(preload, `import fs from 'node:fs'; import { syncBuiltinESMExports } from 'node:module';
+if (process.argv.includes('--remote-observer')) {
+  const path = process.argv[process.argv.indexOf('--exit-file') + 1] + '.ready';
+  const armed = ${JSON.stringify(probe.armed)}, seen = ${JSON.stringify(probe.seen)};
+  const { lstat, readFile } = fs.promises;
+  fs.promises.lstat = async (...args) => {
+    const observe = args[0] === path && fs.existsSync(armed);
+    try { return await lstat(...args); }
+    catch (error) { if (observe && error.code === 'ENOENT') fs.appendFileSync(seen, 'missing\\n'); throw error; }
+  };
+  fs.promises.readFile = async (...args) => {
+    const bytes = await readFile(...args);
+    if (args[0] === path && !bytes.length) fs.appendFileSync(seen, 'empty\\n');
+    return bytes;
+  };
+  syncBuiltinESMExports();
+}
+`);
+  vi.stubEnv('NODE_OPTIONS', `${process.env.NODE_OPTIONS ?? ''} --import=${pathToFileURL(preload).href}`.trim());
+}
+
+afterEach(() => { readyProbe.active = undefined; vi.unstubAllEnvs(); vi.resetModules(); });
 
 it('a pane observer closed before startup returns zero without touching a core', async () => {
   const { runRemoteObserver } = await import('../../../herdr/src/jobs/observer.js'); const signal = new AbortController(); signal.abort();
@@ -46,6 +127,49 @@ it('the launch checker rejects a recorded producer that omitted --no-notify', ()
 });
 
 it.each(['observer', 'console'] as const)('closing a %s pane leaves the real payload running on fake hc', pane => closePaneScenario('fake', pane), 60000);
+
+it.each(['observer', 'console'] as const)('publishes the %s ready file without exposing partial JSON', async pane => {
+  await closePaneScenario('fake', pane, undefined, undefined, {
+    beforeStart: installReadyProbe,
+    async afterOpen() {
+      const { access, readFile, stat } = await import('node:fs/promises');
+      expect(readyProbe.active?.observed).toBe('missing');
+      const receipt = readyProbe.active!.receipt!;
+      expect(JSON.parse(await readFile(receipt, 'utf8'))).toMatchObject({ version: 1, jobId: expect.any(String), nonce: expect.stringMatching(/^[a-f0-9]{32}$/), acknowledgedAt: expect.any(Number) });
+      expect((await stat(receipt)).mode & 0o777).toBe(0o600);
+      await expect(access(receipt + '.partial')).rejects.toMatchObject({ code: 'ENOENT' });
+    },
+  });
+}, 60000);
+
+it.each(['observer', 'console'] as const)('opens a %s while an earlier fixture removes the same terminal ID', async pane => {
+  const prior = await mountedFixture('fake');
+  let release!: () => void, entered!: () => void;
+  const hold = new Promise<void>(resolve => { release = resolve; });
+  const held = new Promise<void>(resolve => { entered = resolve; });
+  let closing: Promise<void> | undefined;
+  try {
+    const old = await prior.h.hc.run({ argv: [process.execPath, '-e', 'setInterval(() => {}, 1000)'], cwd: prior.h.root, labels: {}, parent: null, outliveParent: true, background: true, noNotify: true });
+    const cli = prior.h.cli;
+    prior.h.cli = async (args, side) => {
+      if (args[0] === 'kill' && args[1] === old.address && side === 'local') { entered(); await hold; }
+      return cli(args, side);
+    };
+    closing = prior.close();
+    await Promise.race([held, closing.then(() => { throw new Error('Prior cleanup did not wait at the terminal'); })]);
+    await closePaneScenario('fake', pane, undefined, undefined, { beforeStart: h => installReadyProbe(h, async viewer => {
+      expect(viewer).toBe(old.address);
+      expect(h.localSocket).not.toBe(prior.h.localSocket);
+      expect(h.localCoreId).not.toBe(prior.h.localCoreId);
+      release();
+      await closing;
+      expect(prior.h.cleanupProof).toMatchObject({ remaining: [], defaultCoreUnchanged: true });
+      console.info(`[openjob-isolation] previous fixture removed ${viewer} on a different core while the new open was pending`);
+    }) });
+    expect(prior.h.cleanupProof).toMatchObject({ remaining: [], defaultCoreUnchanged: true });
+    expect(readyProbe.active?.receipt).toBeDefined();
+  } finally { release(); await (closing ?? prior.close()); }
+}, 60000);
 
 it.each(['inventory', 'viewer-get', 'viewer-rm', 'actor-removes'] as const)('closing an observer survives %s', order => closePaneScenario('fake', 'observer', undefined, order), 60000);
 

@@ -3,7 +3,7 @@
 import { constants } from 'node:fs';
 import { randomUUID, createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { open, writeFile } from 'node:fs/promises';
+import { link, open, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { AppClient, HcClient, JobRecord, PaneReservation, ReleaseFailure, ReleaseObservation, RunId, TerminalAddress } from '../contracts.js';
@@ -272,7 +272,14 @@ export async function openRemoteObserver(job: JobRecord, ports: ObserverPorts): 
     const observed = await ports.app.ownerPlacement(viewer);
     if (observed.space !== acknowledged.space || observed.tab !== acknowledged.tab || observed.pane !== reservation.pane) throw new HerdrError('observer-unplaced', 'Observer no longer belongs to the acknowledged owner tab');
     check();
-    await writeFile(exitFile + '.ready', JSON.stringify({ version: 1, jobId: job.id, nonce: ports.nonce, acknowledgedAt: ports.clock() }), { mode: 0o600, flag: 'wx' });
+    const ready = exitFile + '.ready', pending = ready + '.partial';
+    const receipt = await open(pending, 'wx', 0o600);
+    try {
+      try { await receipt.writeFile(JSON.stringify({ version: 1, jobId: job.id, nonce: ports.nonce, acknowledgedAt: ports.clock() })); }
+      finally { await receipt.close(); }
+      // Publish only complete JSON. A hard link preserves the write-once contract.
+      await link(pending, ready);
+    } finally { await unlink(pending); }
     check();
     let releasing: Promise<void> | undefined;
     return { viewer, reservation, release: () => releasing ??= (async () => {

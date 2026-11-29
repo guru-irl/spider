@@ -1,6 +1,6 @@
 import { afterEach, expect, it } from "vitest";
 import { spawn, execFileSync, type ChildProcess } from "node:child_process";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { randomUUID } from "node:crypto";
@@ -12,6 +12,10 @@ function kill(pid: number | undefined) {
   if (typeof pid === "number" && Number.isInteger(pid) && pid > 0) try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
 }
 afterEach(() => {
+  for (const root of roots) {
+    const trace = join(root, "trace.log");
+    if (existsSync(trace)) console.info(`TRACE ${root}\n${readFileSync(trace, "utf8")}`);
+  }
   for (const pid of processes) kill(pid);
   processes.clear();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
@@ -32,12 +36,18 @@ async function waitUntil(test: () => boolean, bound: number): Promise<boolean> {
 function host(mode: string): { child: ChildProcess; output: () => string } {
   const root = join(paths.globalRoot, `orphan-${randomUUID()}`); roots.push(root);
   const provider = join(root, "node_modules", "fastembed"); mkdirSync(provider, { recursive: true });
+  const traceFile = join(root, "trace.log");
+  const trace = (event: string) => appendFileSync(traceFile, `${Date.now()} test ${event}\n`);
   writeFileSync(join(provider, "index.js"), `
+    const trace = event => require('node:fs').appendFileSync(${JSON.stringify(traceFile)}, Date.now() + ' provider ' + event + '\\n');
     exports.EmbeddingModel = {BGESmallENV15: 'fixture'};
     exports.FlagEmbedding = {async init() {
+      trace('init pid=' + process.pid + ' connected=' + process.connected);
+      process.on('exit', code => trace('exit-event code=' + code));
       process.send({type: 'phase', pid: process.pid});
+      trace('phase-sent');
       if (${JSON.stringify(mode)} === 'disconnected') Object.defineProperty(process, 'connected', {value: false});
-      if (${JSON.stringify(mode)} === 'disconnect-event') process.emit('disconnect');
+      if (${JSON.stringify(mode)} === 'disconnect-event') { trace('emit-disconnect connected=' + process.connected); process.emit('disconnect'); trace('disconnect-returned'); }
       if (['download', 'disconnected', 'disconnect-event'].includes(${JSON.stringify(mode)})) await new Promise(resolve => setTimeout(resolve, 20000));
       if (${JSON.stringify(mode)} === 'load') { const until = Date.now() + 20000; while (Date.now() < until) {} }
       return {async *embed() {await new Promise(resolve => setTimeout(resolve, 200)); yield [Float32Array.from([42, ...Array(383).fill(0)])]}};
@@ -58,6 +68,9 @@ function host(mode: string): { child: ChildProcess; output: () => string } {
   writeFileSync(entry, `
     import * as cp from 'node:child_process';
     import {syncBuiltinESMExports} from 'node:module';
+    import {appendFileSync} from 'node:fs';
+    const trace = event => appendFileSync(${JSON.stringify(traceFile)}, Date.now() + ' host ' + event + '\\n');
+    process.on('exit', code => trace('exit-event code=' + code));
     const {ChildProcess} = cp;
     if (${JSON.stringify(mode)}.startsWith('watchdog-')) {
       const spawn = cp.default.spawn;
@@ -67,12 +80,13 @@ function host(mode: string): { child: ChildProcess; output: () => string } {
     const {createWorkerEmbedder} = await import(${JSON.stringify(new URL("../embeddings/worker.ts", import.meta.url).href)});
     const emit = ChildProcess.prototype.emit;
     ChildProcess.prototype.emit = function(event, msg, ...rest) {
-      if (event === 'message' && msg?.type === 'phase') console.log('provider=' + msg.pid);
+      if (event === 'message' && msg?.type === 'phase') { trace('phase-received'); console.log('provider=' + msg.pid); }
+      if (event === 'exit') trace('provider-exit code=' + msg + ' signal=' + rest[0]);
       return emit.call(this, event, msg, ...rest);
     };
     const hold = setInterval(() => {}, 1000);
-    const worker = await createWorkerEmbedder(${JSON.stringify(join(root, "models"))}, f => console.error(f.error), ${JSON.stringify(pathToFileURL(join(root, "entry.js")).href)}, message => console.log('diagnostic=' + message));
-    if (!worker) { clearInterval(hold); console.log('unavailable'); }
+    const worker = await createWorkerEmbedder(${JSON.stringify(join(root, "models"))}, f => { trace('failure-callback ' + f.error); console.error(f.error); }, ${JSON.stringify(pathToFileURL(join(root, "entry.js")).href)}, message => console.log('diagnostic=' + message));
+    if (!worker) { trace('unavailable-clear-hold'); clearInterval(hold); console.log('unavailable'); }
     if (worker && (${JSON.stringify(mode)} === 'inflight' || ${JSON.stringify(mode)}.startsWith('watchdog-'))) {
       if (${JSON.stringify(mode)} === 'inflight') clearInterval(hold);
       console.log('vector=' + (await worker.embed(['query']))[0][0]);
@@ -81,7 +95,9 @@ function host(mode: string): { child: ChildProcess; output: () => string } {
       clearInterval(hold);
     }
   `);
+  trace('spawn-host');
   const child = spawn(process.execPath, [entry], { env: commandEnv(), stdio: ["ignore", "pipe", "pipe"], detached: true });
+  child.on('exit', (code, signal) => trace(`host-exit code=${code} signal=${signal}`));
   if (typeof child.pid === "number" && Number.isInteger(child.pid) && child.pid > 0) processes.add(child.pid);
   let output = ""; child.stdout!.on("data", data => { output += data; }); child.stderr!.on("data", data => { output += data; });
   return { child, output: () => output };
@@ -104,7 +120,10 @@ it.each([
   expect(await waitUntil(() => /provider=\d+/.test(output()), 5000), output()).toBe(true);
   const pid = Number(output().match(/provider=(\d+)/)![1]); processes.add(pid);
   const start = Date.now();
-  expect(await waitUntil(() => child.exitCode !== null, 1900), output()).toBe(true);
+  appendFileSync(join(roots.at(-1)!, "trace.log"), `${Date.now()} test phase-seen\n`);
+  const observed = await waitUntil(() => child.exitCode !== null, 1900);
+  appendFileSync(join(roots.at(-1)!, "trace.log"), `${Date.now()} test host-check ${observed}\n`);
+  expect(observed, output()).toBe(true);
   expect(child.exitCode, output()).toBe(0); expect(output()).toContain("unavailable");
   expect(await waitUntil(() => !alive(pid), 100)).toBe(true);
   expect(Date.now() - start).toBeLessThan(2000);

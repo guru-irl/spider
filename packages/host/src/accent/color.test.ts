@@ -5,6 +5,8 @@ import { colorToHex, Container, KeybindingsManager, stripTerminalSequences, TUI_
 import { paths } from "@spider/db-core";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { registerAccentPicker } from "./index.js";
+import { AgentFooter, AgentStore } from "@spider/ui";
+import { piTheme } from "../agents/theme-adapter.js";
 
 const shipped = JSON.parse(readFileSync(new URL("../../../herdr/assets/themes/dracula-plus-glass.json", import.meta.url), "utf8")) as {
   name: string; vars: Record<string, string>; colors: Record<string, string>;
@@ -112,6 +114,13 @@ function session(initial = shippedTheme(), {
     },
     screen: () => { tui.renderNow(); return tui.getScreenLines(); },
     input: (data: string) => input(data),
+    mountWorker: () => {
+      const row = { id: "preview-worker", session_id: "session", agent: "worker", name: "raven", status: "running" as const, step_count: 1, token_count: 0 };
+      const store = new AgentStore({ listActive: () => [row], getRun: () => row, subscribe: () => () => {} });
+      store.start();
+      tui.addChild(new AgentFooter(store, piTheme(themeProxy), { now: () => 0 }));
+      sessions.push(() => store.stop());
+    },
   };
 }
 
@@ -155,6 +164,21 @@ it("previews keyboard movement and restores the accent on Esc without saving", a
   expect(stored()).toEqual({ "ui.icons": "nerd" });
   await s.start("reload");
   expect(s.color()).toBe("#ff79c6");
+});
+
+it("updates the dock on color commands and restores its role after a canceled preview", async () => {
+  const s = session(undefined, { columns: 120, rows: 27 });
+  s.mountWorker();
+  expect(s.screen().join("\n")).toContain("\x1b[38;2;130;170;255mworker");
+  await s.command("cyan");
+  expect(s.screen().join("\n")).toContain("\x1b[38;2;139;233;253mworker");
+  const { done } = await s.open();
+  s.screen();
+  s.input("\x1b[B"); // Preview green.
+  expect(s.screen().join("\n")).toContain("\x1b[38;2;80;250;123mworker");
+  s.input("\x1b");
+  await done;
+  expect(s.screen().join("\n")).toContain("\x1b[38;2;139;233;253mworker");
 });
 
 it("uses Pi hit testing for clicks and wheel, keeps off-panel input out of the picker, and saves on Enter", async () => {

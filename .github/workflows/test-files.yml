@@ -24,6 +24,11 @@ on:
         required: false
         default: false
         type: boolean
+      seed_proof:
+        description: Run the one-worker shuffle proof
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -87,6 +92,7 @@ jobs:
         run: printf '%s' "$PATCH" | base64 --decode | git apply --include='packages/memory/src/__tests__/worker-orphan.test.ts' --include='packages/memory/src/embeddings/worker.ts'
 
       - name: Run test files
+        if: ${{ !inputs.seed_proof }}
         env:
           FILES: ${{ inputs.files }}
           REPEAT: ${{ inputs.repeat }}
@@ -111,3 +117,23 @@ jobs:
             run_trials pressured
           fi
           exit $status
+
+      - name: Run shuffle seeds on one worker
+        if: inputs.seed_proof
+        env:
+          FILES: ${{ inputs.files }}
+          REPEAT: ${{ inputs.repeat }}
+        run: |
+          set -euo pipefail
+          tmp="$PWD/.spider/proof-tmp"
+          mkdir -p "$tmp"
+          result=0
+          for seed in 17 91 307; do
+            for trial in $(seq 1 "$REPEAT"); do
+              echo "::group::seed $seed trial $trial of $REPEAT"
+              env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID -u SPIDER_HERDR_E2E -u SPIDER_HERDR_APP_TESTS -u SPIDER_HERDR_APP_E2E -u XDG_RUNTIME_DIR TMPDIR="$tmp" NO_COLOR=1 \
+                node node_modules/vitest/vitest.mjs run $FILES --maxWorkers=1 --sequence.shuffle --sequence.seed="$seed" --reporter=verbose || result=1
+              echo '::endgroup::'
+            done
+          done
+          exit "$result"

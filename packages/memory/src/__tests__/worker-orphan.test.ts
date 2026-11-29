@@ -47,6 +47,13 @@ function host(mode: string): { child: ChildProcess; output: () => string; discon
     exports.EmbeddingModel = {BGESmallENV15: 'fixture'};
     exports.FlagEmbedding = {async init() {
       process.send({type: 'phase', pid: process.pid});
+      if (mode === 'load-failure') throw new Error('fixture model load failed');
+      if (mode === 'disconnected' || mode === 'disconnect-event') {
+        // Node calls reallyExit after the JS exit event. Model a blocked native
+        // shutdown without depending on how long teardown takes on this runner.
+        const gate = new Int32Array(new SharedArrayBuffer(4));
+        process.reallyExit = () => Atomics.wait(gate, 0, 0);
+      }
       if (mode === 'disconnected') {
         recordDisconnect();
         Object.defineProperty(process, 'connected', {value: false});
@@ -143,6 +150,14 @@ it.each([
   expect(hostExit, "disconnect to host exit (ms)").toBeGreaterThanOrEqual(elapsed);
   expect(hostExit, "disconnect to host exit (ms)").toBeLessThan(1900);
   expect(await waitUntil(() => !alive(pid), 100)).toBe(true);
+});
+it("reports a provider load failure before closing IPC", async () => {
+  const { child, output } = host("load-failure");
+  const code = await new Promise<number | null>(resolve => child.once("close", resolve));
+  const pid = Number(output().match(/provider=(\d+)/)?.[1]); if (pid > 0) processes.add(pid);
+  expect(code, output()).toBe(0);
+  expect(output()).toContain("fixture model load failed");
+  expect(output()).toMatch(/^unavailable=/m);
 });
 it.each(["watchdog-throw", "watchdog-error"])("%s keeps the embedder available and logs once", async mode => {
   const { child, output } = host(mode);

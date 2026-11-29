@@ -68,63 +68,36 @@ function inside(root: string, target: string): boolean {
   return !isAbsolute(path) && path !== ".." && !path.startsWith(`..${sep}`);
 }
 
-const UNSAFE_VALUES: readonly { test: RegExp; pattern: string }[] = [
-  { test: /^\s*\//, pattern: "^[[:space:]]*/" },
-  { test: /^\s*~/, pattern: "^[[:space:]]*~" },
-  { test: /^\s*\.\.?[\\/]/, pattern: "^[[:space:]]*\\.\\.?[/\\\\]" },
-  { test: /^\s*[A-Za-z]:/, pattern: "^[[:space:]]*[A-Za-z]:" },
-  { test: /^\s*\\\\/, pattern: "^[[:space:]]*\\\\\\\\" },
-  { test: /^\s*\$HOME(?:[\\/]|$)/, pattern: "^[[:space:]]*\\$HOME([/\\\\]|$)" },
-  { test: /^\s*\$\{HOME\}(?:[\\/]|$)/, pattern: "^[[:space:]]*\\$\\{HOME\\}([/\\\\]|$)" },
-  { test: /^\s*file:\/\//i, pattern: "^[[:space:]]*[Ff][Ii][Ll][Ee]://" },
-  { test: /^\s*[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/\s]*@/, pattern: "^[[:space:]]*[A-Za-z][A-Za-z0-9+.-]*://[^/[:space:]]*@" },
-  { test: /[?&](?:token|access[_-]?token|password|api[_-]?key)=/i, pattern: "[?&]([Tt][Oo][Kk][Ee][Nn]|[Aa][Cc][Cc][Ee][Ss][Ss][_-]?[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Aa][Pp][Ii][_-]?[Kk][Ee][Yy])=" },
-];
-const RELATIVE_PATH_VALUE = { test: /^\s*[^/\\:\s][^:]*[/\\]/, pattern: "^[[:space:]]*[^/\\\\:[:space:]][^:]*[/\\\\]" };
-function semanticRefValue(name: string): boolean {
-  return /^(remote\..*\.(fetch|push)|branch\..*\.merge)$/.test(name);
+/** Git's portable boolean spellings, including a bare key (true). */
+export function parseWorktreeConfigBoolean(value: string | null): boolean | undefined {
+  switch (value?.toLowerCase()) {
+    case undefined: case "true": case "yes": case "on": case "1": return true;
+    case "": case "false": case "no": case "off": case "0": return false;
+    default: return undefined;
+  }
 }
-function sensitiveSubsection(name: string): boolean {
-  const first = name.indexOf("."), last = name.lastIndexOf(".");
-  if (first < 0 || last === first) return false;
-  const subsection = name.slice(first + 1, last);
-  return UNSAFE_VALUES.some(({ test }) => test.test(subsection))
-    || /[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/\s]*@/.test(subsection)
-    || /[?&](?:token|access[_-]?token|password|api[_-]?key)=/i.test(subsection);
+
+/** Only carry settings needed to reproduce the checkout across machines. */
+export function isAllowedWorktreeConfig(key: string, value: string | null): boolean {
+  switch (key.toLowerCase()) {
+    case "core.sparsecheckout":
+    case "core.sparsecheckoutcone":
+    case "index.sparse":
+    case "core.filemode":
+      return parseWorktreeConfigBoolean(value) !== undefined;
+    case "core.autocrlf":
+      return value?.toLowerCase() === "input" || parseWorktreeConfigBoolean(value) !== undefined;
+    case "core.eol":
+      return value !== null && ["lf", "crlf", "native"].includes(value.toLowerCase());
+    default:
+      return false;
+  }
 }
-function unsafeConfigKey(name: string): boolean {
-  return sensitiveSubsection(name) || /^(user|author|committer|credential|url|include|includeif)\./.test(name)
-    || /(?:^|\.)(?:signingkey|signkey|[^.]*(?:token|password|passwd|secret|apikey|api[_-]?key|authorization)[^.]*)$/.test(name)
-    || /^http\..*extraheader$/.test(name)
-    || /^remote\..*\.(url|pushurl)$/.test(name)
-    || /^core\.(sshcommand|hookspath|fsmonitor|worktree|bare|editor|pager)$/.test(name)
-    || /^(sequence\.editor|interactive\.difffilter)$/.test(name)
-    || /^merge\..*\.driver$/.test(name)
-    || /^(diff|merge)tool\..*\.cmd$/.test(name)
-    || /(?:^|\.)gpgsign$/.test(name)
-    || /^gpg\./.test(name)
-    || /\.(?:command|path)$/.test(name)
-    || /(?:file|directory|dir|template|cert)$/.test(name)
-    || /^filter\..*\.(clean|smudge|process)$/.test(name)
-    || /^diff\..*\.textconv$/.test(name)
-    || /^gpg(?:\..*)?\.program$/.test(name);
-}
-/** Classify a parsed Git config entry without retaining or exposing its value. */
-export function isUnsafeWorktreeConfig(key: string, value: string): boolean {
-  const name = key.toLowerCase();
-  return unsafeConfigKey(name) || UNSAFE_VALUES.some(({ test }) => test.test(value))
-    || (!semanticRefValue(name) && RELATIVE_PATH_VALUE.test.test(value))
-    || (name.startsWith("alias.") && value.trimStart().startsWith("!"));
-}
+
 function reportedConfigKey(name: string): string {
-  const lower = name.toLowerCase(), first = name.indexOf("."), last = name.lastIndexOf(".");
-  if (first !== last && (sensitiveSubsection(name) || /^(http|credential|url|includeif)\./.test(lower))) {
-    return `${name.slice(0, first)}.<redacted>.${name.slice(last + 1)}`;
-  }
-  if (lower.startsWith("remote.") && first !== last && /[:@/?#]/.test(name.slice(first + 1, last))) {
-    return `remote.<redacted>.${name.slice(last + 1)}`;
-  }
-  return name;
+  const first = name.indexOf("."), last = name.lastIndexOf(".");
+  // Subsection names can contain arbitrary local or private data.
+  return first === last ? name : `${name.slice(0, first)}.<redacted>.${name.slice(last + 1)}`;
 }
 function stripConfigComments(config: string): string {
   let result = "", quoted = false, escaped = false, comment = false;
@@ -151,28 +124,23 @@ async function filteredWorktreeConfig(ports: GitPorts, root: string, source: str
   await copyFile(source, file); await chmod(file, 0o600);
   const base = ["config", "--file", file, "--no-includes"];
   const records = nulFields(await git(ports, root, [...base, "--null", "--list"]));
-  const settings = new Map<string, string[]>();
+  const allowed: string[] = [];
+  const dropped = new Set<string>();
   for (const record of records) {
     const split = record.indexOf("\n");
-    const name = split < 0 ? record : record.slice(0, split), value = split < 0 ? "" : record.slice(split + 1);
-    const values = settings.get(name) ?? [];
-    values.push(value); settings.set(name, values);
-  }
-  const dropped: string[] = [];
-  for (const [name, values] of settings) {
-    if (!values.some(value => isUnsafeWorktreeConfig(name, value))) continue;
-    if (unsafeConfigKey(name.toLowerCase())) await git(ports, root, [...base, "--unset-all", name]);
-    else {
-      const patterns = UNSAFE_VALUES.filter(({ test }) => values.some(value => test.test(value))).map(({ pattern }) => pattern);
-      if (!semanticRefValue(name.toLowerCase()) && values.some(value => RELATIVE_PATH_VALUE.test.test(value))) patterns.push(RELATIVE_PATH_VALUE.pattern);
-      if (name.toLowerCase().startsWith("alias.") && values.some(value => value.trimStart().startsWith("!"))) patterns.push("^[[:space:]]*!");
-      await git(ports, root, [...base, "--unset-all", name, `(${patterns.join("|")})`]);
+    const name = split < 0 ? record : record.slice(0, split), value = split < 0 ? null : record.slice(split + 1);
+    if (!isAllowedWorktreeConfig(name, value)) {
+      dropped.add(reportedConfigKey(name));
+      continue;
     }
-    const reported = reportedConfigKey(name);
-    if (!dropped.includes(reported)) dropped.push(reported);
+    const [section, key] = name.split(".");
+    // Allowed names have no subsections and allowed values are simple literals.
+    allowed.push(`[${section}]\n\t${key}${value === null ? "" : ` = ${value}`}\n`);
   }
-  // Comments are not Git settings and may themselves contain credentials.
-  return { config: stripConfigComments(await readFile(file, "utf8")), dropped };
+  // Keep the text of already-portable settings for mapped checkout comparisons.
+  // When filtering, render only the allowed entries in their original order.
+  const config = dropped.size ? allowed.join("") : stripConfigComments(await readFile(file, "utf8"));
+  return { config, dropped: [...dropped] };
 }
 interface Entry { mode: string; oid: string; path: string; stage: number }
 const decoder = new TextDecoder("utf-8", { fatal: true });

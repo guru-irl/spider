@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { BranchSummaryMessageComponent, CompactionSummaryMessageComponent, CustomEditor, CustomMessageComponent, SkillInvocationMessageComponent, ToolExecutionComponent, UserMessageComponent, Theme, initTheme } from "@earendil-works/pi-coding-agent";
-import { Box, Container, Markdown, Spacer, Text, stripTerminalSequences, visibleWidth, type TUI } from "@earendil-works/pi-tui";
+import { BranchSummaryMessageComponent, CompactionSummaryMessageComponent, CustomEditor, CustomMessageComponent, InteractiveMode, SkillInvocationMessageComponent, ToolExecutionComponent, UserMessageComponent, Theme, initTheme } from "@earendil-works/pi-coding-agent";
+import { Box, Container, Markdown, Spacer, Text, parseColor, stripTerminalSequences, visibleWidth, type TUI } from "@earendil-works/pi-tui";
+import { flushLeft } from "@spider/ui";
 import { installTranscriptBands } from "./transcript.js";
 import { createHalfBox } from "./box.js";
 import { withClickExpansion } from "../message-click-expansion.js";
-import { renderCommandOutput, renderEscalationMessage, renderOrganismEntry, renderSubagentDone } from "../render-result.js";
+import { installCompactionCard } from "./compaction-card.js";
+import { renderCommandOutput, renderEscalationMessage, renderOrganismEntry, renderSpiderCall, renderSpiderResult, renderSubagentDone } from "../render-result.js";
 import glass from "../../../herdr/assets/themes/dracula-plus-glass.json" with { type: "json" };
 
 const colors = Object.fromEntries(Object.entries(glass.colors).map(([role, value]) => [role, glass.vars[value as keyof typeof glass.vars] ?? value]));
@@ -35,6 +37,51 @@ function tool(name: string, args: object) {
 function update(component: ToolExecutionComponent, details: unknown, isError = false, partial = false) {
   component.updateResult({ content: [], details, isError }, partial);
 }
+
+describe("solid tool title pills", () => {
+  function expectTitle(rows: string[], color: "dim" | "success" | "error" | "warning" | "accent", title: string) {
+    check(rows, color);
+    const pill = theme.style(` ${title} `, { fg: parseColor("#101012"), bg: theme.colors[color], bold: true });
+    // The card reopens its own background immediately after the pill's reset.
+    expect(rows.join("\n")).toContain(pill.slice(0, -"\x1b[39m".length));
+  }
+  function execCard() {
+    const args = { action: "exec", code: "true" };
+    return new ToolExecutionComponent("spider", "id", args, {}, {
+      renderCall: (args, _theme, ctx) => flushLeft(renderSpiderCall(args, theme, ctx)),
+      renderResult: (result, options, _theme, ctx) => flushLeft(renderSpiderResult(result, options, theme, ctx)),
+    }, tui, "/project");
+  }
+  it("uses the gray bar color on a running subagent and an unfinished exec", () => {
+    expectTitle(renderSubagentDone({ details: { status: "running", agent: "worker" } }, {}, theme, "text").render(64), "dim", "run");
+    expectTitle(execCard().render(64), "dim", "exec");
+  });
+  it("uses the green bar color on a successful exec and a finished subagent", () => {
+    const card = execCard();
+    update(card, { exitCode: 0 });
+    expectTitle(card.render(64), "success", "exec");
+    expectTitle(renderSubagentDone({ details: { status: "done", agent: "worker" } }, {}, theme, "text").render(64), "success", "run");
+  });
+  it("recolors an existing exec title red on failure", () => {
+    const card = execCard();
+    card.render(64);
+    update(card, { exitCode: 1 }, true);
+    expectTitle(card.render(64), "error", "exec");
+  });
+  it("uses the yellow bar color on a warning escalation", () => {
+    const notice = renderEscalationMessage({ details: { severity: "warning", summary: "Check the settings" } }, {}, theme, "text");
+    expectTitle(notice.render(64), "warning", "escalation");
+  });
+  it("uses the accent bar color on the compaction title", () => {
+    const restore = installCompactionCard({ ...host, InteractiveMode }, {
+      theme: () => theme, iconStyle: () => "text", model: () => undefined, billing: () => undefined,
+    });
+    try {
+      const summary = new CompactionSummaryMessageComponent({ role: "compactionSummary", summary: "Summary", tokensBefore: 100, timestamp: 0 });
+      expectTitle(summary.render(64), "accent", "compaction");
+    } finally { restore(); }
+  });
+});
 
 describe("transcript card bars", () => {
   it("aligns the sent-message bar and caret with card content", () => {

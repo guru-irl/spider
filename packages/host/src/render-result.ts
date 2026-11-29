@@ -830,8 +830,50 @@ function execCallCommands(action: ExecKind, args: any): string[] {
   return [String(args?.code ?? "")];
 }
 
+export function toolCardBarColor(name: unknown, args: unknown, result: unknown, partial: unknown): "dim" | "success" | "error" {
+  const field = (value: unknown, key: string): unknown => value !== null && typeof value === "object" ? (value as Record<string, unknown>)[key] : undefined;
+  const action = field(args, "action");
+  if (name !== "bash" && (name !== "spider" || !["exec", "exec_file", "batch", "run"].includes(String(action)))) return "dim";
+  const details = field(result, "details");
+  if (partial === true) return "dim";
+  if (name === "spider" && action === "run") {
+    const listed = field(details, "runs");
+    const single = field(details, "run");
+    const runs = Array.isArray(listed) ? listed : single ? [single] : [];
+    const statuses = runs.map(run => field(run, "status"));
+    if (statuses.some(status => status === "failed" || status === "error")) return "error";
+    if (statuses.some(status => status === "cancelled" || status === "killed")) return "dim";
+    if (field(result, "isError") === true) return "error";
+    const tasks = field(args, "tasks");
+    const requested = [tasks, field(args, "chain"), field(args, "pipeline")].find(Array.isArray) as unknown[] | undefined;
+    const count = requested === tasks ? requested?.reduce<number>((total, task) => {
+      const n = field(task, "count");
+      return total + (typeof n === "number" && Number.isInteger(n) && n > 0 ? n : 1);
+    }, 0) : requested?.length;
+    return runs.length > 0 && (count === undefined || runs.length >= count) && statuses.every(status => status === "done") ? "success" : "dim";
+  }
+  if (field(result, "isError") === true) return "error";
+  if (name === "bash") return result ? "success" : "dim";
+  const entries = action === "batch" ? (Array.isArray(details) ? details : []) : [details];
+  const failed = entries.some(entry => {
+    const exit = field(entry, "exitCode");
+    const outcome = field(entry, "outcome");
+    return (typeof exit === "number" && exit !== 0) || isKnownFailureOutcome(typeof outcome === "string" ? outcome : undefined)
+      || foregroundTimedOut({ timedOut: field(entry, "timedOut") === true, backgrounded: field(entry, "backgrounded") === true, outcome: typeof outcome === "string" ? outcome : undefined });
+  });
+  if (failed) return "error";
+  const commands = field(args, "commands");
+  const complete = action !== "batch" || !Array.isArray(commands) || entries.length >= commands.length;
+  return complete && entries.length > 0 && entries.every(entry => field(entry, "exitCode") === 0) ? "success" : "dim";
+}
+
+const TITLE_BAR_COLOR = Symbol("spider-title-bar-color");
+
 /** The tool and command messages share the same render-time width boundary. */
 export function renderSpiderResult(result: any, options: any, theme: any, context: any): Component {
+  if (context?.state && typeof context.state === "object") {
+    context.state[TITLE_BAR_COLOR] = toolCardBarColor("spider", context.args, result, options?.isPartial);
+  }
   const runs: RunLike[] = context?.args?.action === "run"
     ? Array.isArray(result?.details?.runs) ? result.details.runs : result?.details?.run ? [result.details.run] : []
     : [];
@@ -856,14 +898,20 @@ export function renderSpiderResult(result: any, options: any, theme: any, contex
   }, contentKey);
 }
 
-/** CALL title. renderCall replaces the tool label, so it renders the full header.
- *  The action is bold; an agent role is italic. Names, separators, and subcommands are plain. */
-export function renderSpiderCall(args: any, theme: any, context: any): Component {
+/** Render the action title. Agent roles are italic; names and subcommands are plain. */
+export function renderSpiderCall(args: any, theme: any, context: any, barColor?: "dim" | "success" | "error" | "warning"): Component {
+  // Pi builds the call component before passing the result to renderSpiderResult.
+  const titleColor = () => theme?.colors && typeof theme.style === "function"
+    ? barColor ?? (context?.state ? context.state[TITLE_BAR_COLOR] ?? "dim" : undefined)
+    : undefined;
   return cachedLines((w: number) => {
     const t = mkTheme(theme, context?.iconStyle);
     const action = String(args?.action ?? "");
-    const verb = (v: string) => t.fg("toolTitle", t.bold(v));
-    let suffix = verb(action || "run");
+    const color = titleColor();
+    const label = action || "run";
+    const verb = color ? renderHighlightPill(theme, color, label, "solid", cardBackground(context)) : t.fg("toolTitle", t.bold(label));
+    const subjectLine = (subject: string) => (color ? "" : " ") + t.fg("toolTitle", `· ${subject}`);
+    let suffix = verb;
     if (action === "run") {
       const mode = Array.isArray(args?.pipeline) ? "pipeline"
         : Array.isArray(args?.chain) ? "chain"
@@ -871,29 +919,27 @@ export function renderSpiderCall(args: any, theme: any, context: any): Component
       const n = Array.isArray(args?.tasks) ? args.tasks.length
         : Array.isArray(args?.chain) ? args.chain.length
         : Array.isArray(args?.pipeline) ? args.pipeline.length : 1;
-      suffix = mode === "single"
-        ? verb("run")
-        : `${verb("run")} ${t.fg("toolTitle", `· ${mode} · ${n} started`)}`;
+      if (mode !== "single") suffix += subjectLine(`${mode} · ${n} started`);
     } else if (isExecAction(action) && typeof args?.on === "string") {
       // The command goes below the title; remote calls also name their destination.
-      suffix = `${verb(action)} ${t.fg("toolTitle", `· on ${args.on}`)}`;
+      suffix += subjectLine(`on ${args.on}`);
     } else if (args?.sub || args?.command) {
       const subject = action === "control" && args.command === "memory" && args.sub ? `memory · ${args.sub}` : args.sub ?? args.command;
-      suffix = `${verb(action)} ${t.fg("toolTitle", `· ${subject}`)}`;
+      suffix += subjectLine(subject);
     }
     if (context?.titleDetails?.length) {
       for (const detail of context.titleDetails as { text: string; agent: boolean }[]) {
-        suffix += t.fg("toolTitle", " · ") + (detail.agent ? t.italic(renderRoleAccent(adaptTheme(t), detail.text, detail.text)) : t.fg("toolTitle", detail.text));
+        suffix += t.fg("toolTitle", color && suffix === verb ? "· " : " · ") + (detail.agent ? t.italic(renderRoleAccent(adaptTheme(t), detail.text, detail.text)) : t.fg("toolTitle", detail.text));
       }
     }
-    const line = ` ${t.fg("toolTitle", icon(t.iconStyle, "spider"))} ${suffix}`;
+    const line = ` ${t.fg("toolTitle", icon(t.iconStyle, "spider"))}${color ? "" : " "}${suffix}`;
 
     // The call is visible before a result exists. Keep the commands here in both modes.
     const lines = isExecAction(action)
       ? renderExecCall({ kind: action, commands: execCallCommands(action, args) }, { theme: adaptTheme(t), width: w, expanded: context?.expanded === true }, line)
       : [clip(line, w)];
     return restoreCardBackground(lines, theme, cardBackground(context));
-  });
+  }, undefined, titleColor);
 }
 
 interface NotificationOptions { expanded?: boolean; outputPad?: number }
@@ -922,7 +968,7 @@ export function renderSubagentDone(message: any, options: NotificationOptions, t
   const box = createHalfBox(options.outputPad ?? 1, text => t.bg(background, text), glyph => t.fg(barColor, glyph));
   box.addChild(flushLeft(renderSpiderCall({ action: "run" }, theme, {
     cardBackground: background, iconStyle,
-  })));
+  }, barColor)));
   box.addChild(flushLeft({
     render: (width: number) => {
       const lines = detail.render(width);
@@ -959,7 +1005,7 @@ export function renderCommandOutput(message: any, options: NotificationOptions, 
   const background = cardBackground(context);
   const box = createHalfBox(options.outputPad ?? 1, text => mkTheme(theme).bg(background, text), glyph => mkTheme(theme).fg("dim", glyph));
   const titleArgs = args.action ? args : { action: args.command ?? "command" };
-  box.addChild(flushLeft(renderSpiderCall(titleArgs, theme, context)));
+  box.addChild(flushLeft(renderSpiderCall(titleArgs, theme, context, "dim")));
   if (d == null || (!args.action && typeof result.text === "string")) {
     const content = d == null ? message?.content : result.text;
     const text = typeof content === "string" ? content : Array.isArray(content)
@@ -991,7 +1037,7 @@ export function renderOrganismEntry(entry: unknown, options: NotificationOptions
   const completed = state === "completed";
   const background = failed ? "toolErrorBg" : completed ? "toolSuccessBg" : "toolPendingBg";
   const box = createHalfBox(options.outputPad ?? 1, text => mkTheme(theme).bg(background, text), glyph => mkTheme(theme).fg("dim", glyph));
-  box.addChild(flushLeft(renderSpiderCall({ action: "organism" }, theme, { cardBackground: background, iconStyle })));
+  box.addChild(flushLeft(renderSpiderCall({ action: "organism" }, theme, { cardBackground: background, iconStyle }, "dim")));
   box.addChild(flushLeft({
     render: (width: number) => {
       const t = mkTheme(theme);
@@ -1023,10 +1069,11 @@ export function renderEscalationMessage(message: any, options: NotificationOptio
   const escalationDetails: EscalationDetails = { severity, summary: typeof d.summary === "string" ? d.summary : "Escalation" };
   const background = severity === "blocked" ? "toolErrorBg" : "toolPendingBg";
   const th = adaptTheme(mkTheme(theme, iconStyle));
-  const box = createHalfBox(options.outputPad ?? 1, text => th.bg(background, text), glyph => th.fg(severity === "blocked" ? "error" : "warning", glyph));
+  const barColor = severity === "blocked" ? "error" : "warning";
+  const box = createHalfBox(options.outputPad ?? 1, text => th.bg(background, text), glyph => th.fg(barColor, glyph));
   box.addChild(flushLeft(renderSpiderCall({ action: "escalation" }, theme, {
     iconStyle, cardBackground: background, titleDetails: runTitleDetails(d.name, d.agent),
-  })));
+  }, barColor)));
   box.addChild(flushLeft({
     render: (w: number) => restoreCardBackground(renderEscalation(escalationDetails, { theme: th, width: w }), theme, background),
     invalidate() {},

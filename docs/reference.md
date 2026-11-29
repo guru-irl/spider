@@ -44,6 +44,12 @@ To install the latest release, run:
 pi install npm:@guru-irl/spider@https://github.com/guru-irl/spider/releases/latest/download/guru-irl-spider.tgz
 ```
 
+To have an agent guide the setup instead, give it this prompt:
+
+```text
+Read https://raw.githubusercontent.com/guru-irl/spider/main/skills/setup-spider/SKILL.md and follow it to set up spider.
+```
+
 To update or remove an installation that uses the latest-release URL, use the same source:
 
 ```bash

@@ -97,7 +97,8 @@ export function contributeSkillPaths(cwd: string): string[] {
   // Only contribute a tier that actually exists on disk (avoids emitting a bad
   // path from an unexpected bundle layout). Spider usually loads as an extension
   // file, so pi never reads the package manifest's skills list.
-  for (const baseline of [baselineSkillsDir(), pstackSkillsDir(), intercomSkillsDir()]) {
+  const setupSkill = path.resolve(baselineSkillsDir(), "..", "..", "..", "skills", "setup-spider");
+  for (const baseline of [baselineSkillsDir(), pstackSkillsDir(), intercomSkillsDir(), setupSkill]) {
     try {
       if (fs.statSync(baseline).isDirectory()) out.push(baseline);
     } catch {

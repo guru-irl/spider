@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { loadSkillsFromDir, parseFrontmatter } from '@earendil-works/pi-coding-agent';
 import { describe, expect, it } from 'vitest';
@@ -119,6 +119,39 @@ describe('README contracts', () => {
     expect(wrapped).toEqual([]);
   });
 
+  it('describes decisions and status, credits rpiv, and points to its MIT notice', () => {
+    expect(readme).toContain('### Ask for a decision without stopping work');
+    expect(readme).toContain('`decisions.statusNudgeMinutes`');
+    expect(readme).toMatch(/\[rpiv-ask-user-question\]\(https:\/\/github\.com\/juicesharp\/rpiv-mono\/tree\/main\/packages\/rpiv-ask-user-question\) by juicesharp \(MIT\)/);
+    expect(readme).toContain('[NOTICE.md](NOTICE.md)');
+    const reference = readFileSync(join(root, 'docs/reference.md'), 'utf8');
+    expect(reference).toContain('| `ask` |');
+    expect(reference).toContain('| `status` |');
+    expect(reference).not.toContain('| `notify` |');
+    expect(readFileSync(join(root, 'NOTICE.md'), 'utf8')).toMatch(/## rpiv-ask-user-question[\s\S]*Copyright \(c\) 2026 juicesharp/);
+  });
+
+  it('renders the staged README rows as escaped terminal cells with their colors intact', () => {
+    const scratch = join(root, '.spider/scratch'); mkdirSync(scratch, { recursive: true });
+    const directory = mkdtempSync(join(scratch, 'readme-rows-'));
+    try {
+      const input = join(directory, 'rows.json'), output = join(directory, 'capture.html');
+      writeFileSync(input, JSON.stringify({
+        decisions: ['Decisions · 2 open', 'laptop · ~/code/shop-api · spiderman', '\x1b[38;2;133;204;190mCache strategy\x1b[0m', '<script>&Release timing'],
+        status: ['Status · updated 12m ago', 'build-box · ~/code/shop-api · spiderman', 'Keep the fallback until we have the write results.'],
+      }));
+      const script = join(root, 'scripts/capture-decisions-readme.mjs');
+      expect(existsSync(script), 'README capture command').toBe(true);
+      execFileSync(process.execPath, [script, input, output, '--html']);
+      const rendered = readFileSync(output, 'utf8');
+      expect(rendered).toContain('color:rgb(133,204,190)');
+      expect(rendered).toContain('&lt;script&gt;&amp;Release timing');
+      expect(rendered).not.toContain('<script>');
+      expect(rendered).toContain('Status · updated 12m ago');
+      expect(rendered).toContain('120ch');
+    } finally { rmSync(directory, { recursive: true, force: true }); }
+  });
+
   it('keeps documentation assets out of the npm package', () => {
     expect(existsSync(join(root, 'docs/assets/spider-mark-dark.svg'))).toBe(true);
     expect(existsSync(join(root, 'docs/assets/spider-mark-light.svg'))).toBe(true);
@@ -129,5 +162,6 @@ describe('README contracts', () => {
     expect(files).toContain('README.md');
     expect(files).toContain('skills/setup-spider/SKILL.md');
     expect(files.filter(file => file.startsWith('docs/assets/'))).toEqual([]);
+    expect(files).not.toContain('scripts/capture-decisions-readme.mjs');
   });
 });

@@ -4,10 +4,12 @@ import { AgentDetail, AgentFooter, AgentList, AgentStore, renderAgentStatus, ren
 import { describe, expect, it } from "vitest";
 import glass from "../../../herdr/assets/themes/dracula-plus-glass.json" with { type: "json" };
 import { piTheme } from "./theme-adapter.js";
+import { renderSpiderCall, renderSpiderResult, renderSubagentDone } from "../render-result.js";
 
 const colors = Object.fromEntries(Object.entries(glass.colors).map(([role, value]) => [role, glass.vars[value as keyof typeof glass.vars] ?? value]));
-function theme(mode: "truecolor" | "256color" = "truecolor") {
-  const adapter = piTheme(new Theme(colors as ConstructorParameters<typeof Theme>[0], colors as ConstructorParameters<typeof Theme>[1], mode), "nerd", true);
+function theme(mode: "truecolor" | "256color" = "truecolor", accent = "#82aaff") {
+  const values = { ...colors, accent };
+  const adapter = piTheme(new Theme(values as ConstructorParameters<typeof Theme>[0], values as ConstructorParameters<typeof Theme>[1], mode), "nerd", true);
   // Chalk disables attributes when Vitest has no TTY; color output still uses the real Pi theme.
   return { ...adapter, bold: (text: string) => `\x1b[1m${text}\x1b[22m`, italic: (text: string) => `\x1b[3m${text}\x1b[23m` };
 }
@@ -24,8 +26,8 @@ function storeFor(a: AgentSnapshot): AgentStore {
   notify?.({ runId: row.id, type: "tool_intent", summary: a.activity, ts: 1 } as RunEvent);
   return store;
 }
-function views(a: AgentSnapshot, mode: "truecolor" | "256color" = "truecolor") {
-  const t = theme(mode), store = storeFor(a), now = 301000;
+function views(a: AgentSnapshot, mode: "truecolor" | "256color" = "truecolor", accent = "#82aaff") {
+  const t = theme(mode, accent), store = storeFor(a), now = 301000;
   const footer = new AgentFooter(store, t, { now: () => now }).render(180)[0]!;
   const list = new AgentList(store, t, { now: () => now }).render(180)[0]!;
   const grid = renderGridCell(t, { agent: a, width: 180, height: 2, focused: false, pinned: false, now });
@@ -37,6 +39,48 @@ function views(a: AgentSnapshot, mode: "truecolor" | "256color" = "truecolor") {
 }
 
 describe("agent role presentation", () => {
+  it.each([
+    ["#82aaff", "worker", "130;170;255"],
+    ["#ff5555", "worker", "255;85;85"],
+    ["#ff5555", "reviewer", "255;184;108"],
+    ["#8be9fd", "worker", "139;233;253"],
+    ["#8be9fd", "scout", "130;170;255"],
+    ["#8ce8fc", "scout", "130;170;255"],
+    ["#ffb86c", "reviewer", "130;170;255"],
+    ["#c792ea", "planner", "130;170;255"],
+    ["#ff92df", "watcher", "130;170;255"],
+    ["#d6acff", "bespoke", "130;170;255"],
+  ])("renders %s accent for %s across the dock, selector, grid, detail, and cards", (accent, role, rgb) => {
+    const a = snapshot(role);
+    const rendered = views(a, "truecolor", accent);
+    const cardColors = { ...colors, accent };
+    const pi = new Theme(cardColors as ConstructorParameters<typeof Theme>[0], cardColors as ConstructorParameters<typeof Theme>[1], "truecolor");
+    const result = renderSpiderResult({ details: { run: { agent: role, name: "raven", status: "running" } } }, {}, pi, { args: { action: "run" } }).render(180);
+    const title = renderSpiderCall({ action: "run" }, pi, { titleDetails: [{ text: role, agent: true }] }).render(180);
+    const done = renderSubagentDone({ details: { agent: role, name: "raven", status: "done" } }, {}, pi).render(180);
+    const prefix = `\x1b[38;2;${rgb}m`;
+    for (const lines of [[rendered.footer], [rendered.list], rendered.grid, rendered.details, result, title, done]) {
+      expect(lines.some(line => line.includes(prefix) && stripTerminalSequences(line).includes(role))).toBe(true);
+    }
+  });
+
+  it("recolors already-mounted rows and invalidated cards when the live theme changes and restores", () => {
+    let current = new Theme(colors as ConstructorParameters<typeof Theme>[0], colors as ConstructorParameters<typeof Theme>[1], "truecolor");
+    const live = new Proxy({} as Theme, { get: (_target, key) => Reflect.get(current, key, current) });
+    const store = storeFor(snapshot("worker"));
+    const footer = new AgentFooter(store, piTheme(live), { now: () => 301000 });
+    const card = renderSpiderResult({ details: { run: { agent: "worker", name: "raven", status: "running" } } }, {}, live, { args: { action: "run" } });
+    const rendered = () => [footer.render(180)[0]!, ...card.render(180)].join("\n");
+    expect(rendered()).toContain("\x1b[38;2;130;170;255mworker");
+    const red = { ...colors, accent: "#ff5555" };
+    current = new Theme(red as ConstructorParameters<typeof Theme>[0], red as ConstructorParameters<typeof Theme>[1], "truecolor");
+    footer.invalidate(); card.invalidate?.();
+    expect(rendered().split("\x1b[38;2;255;85;85mworker")).toHaveLength(3);
+    current = new Theme(colors as ConstructorParameters<typeof Theme>[0], colors as ConstructorParameters<typeof Theme>[1], "truecolor");
+    footer.invalidate(); card.invalidate?.();
+    expect(rendered().split("\x1b[38;2;130;170;255mworker")).toHaveLength(3);
+    store.stop();
+  });
   it("puts the italic role before the bold name and removes activity from the footer", () => {
     const { footer, list } = views(snapshot("reviewer"));
     const plain = stripTerminalSequences(footer);

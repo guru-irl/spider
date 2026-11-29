@@ -22,7 +22,7 @@ import { createSourcePaneFolderPorts, type PaneEndpointPorts, type PaneSourceInv
 import { launchPaneViewer, openPaneConsole, renewPaneViewers, stopPaneViewer, type PaneViewPorts } from './pane-views.js';
 
 export function createPaneSourceEffects(input: {
-  config: HerdrConfig; hc: HcClient; source: PaneSourceInventoryPorts;
+  config: HerdrConfig; hc: HcClient; source: Pick<PaneSourceInventoryPorts, 'readFeed' | 'readHomeEpoch'>;
   readSourceConfig?: () => Promise<HerdrConfig>;
   resolveOwner: PaneEndpointPorts['resolveOwner']; packageRoot: string; env: Readonly<NodeJS.ProcessEnv>;
 }): Pick<PaneEndpointPorts, 'locateFolder' | 'resolveFolder' | 'launchViewer' | 'renewViewers' | 'stopViewer' | 'openConsole' | 'closeSession'> & { readConsoles: PaneSourceInventoryPorts['readConsoles'] } {

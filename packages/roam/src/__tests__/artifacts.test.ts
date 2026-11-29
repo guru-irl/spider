@@ -787,19 +787,40 @@ it("a backward wall clock cannot extend the transfer deadline", async () => {
   const original = remote.transport.exec.bind(remote.transport);
   let settle!: (bytes: Buffer) => void;
   const pending = new Promise<Buffer>(resolve => { settle = resolve; });
+  let chunkEntered!: () => void;
+  const chunk = new Promise<void>(resolve => { chunkEntered = resolve; });
+  let wall = 1_000_000_000;
   const transport: Transport = { ...remote.transport, async exec(peer, argv, options) {
     const request = JSON.parse(argv[argv.length - 1]) as { action: string };
-    if (request.action === "chunk") return pending;
-    return original(peer, argv, options);
+    if (request.action === "chunk") { chunkEntered(); return pending; }
+    const reply = await original(peer, argv, options);
+    // Jump before the sender calculates the chunk's remaining time.
+    if (request.action === "missing") wall -= 1_000_000;
+    return reply;
   } };
-  let wall = 1_000_000_000;
-  const clock = vi.spyOn(Date, "now").mockImplementation(() => { wall -= 1_000_000; return wall; });
+  let monotonic = 1_000;
+  vi.spyOn(Date, "now").mockImplementation(() => wall);
+  vi.spyOn(performance, "now").mockImplementation(() => monotonic);
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   try {
-    const start = performance.now();
-    const result = await transferArtifact(remote.peer, manifest, { transport, journal: remote.localJournal, limits, root: staging });
-    expect(result.code).toBe(3);
-    expect(performance.now() - start).toBeLessThan(250);
-  } finally { clock.mockRestore(); settle(Buffer.from("late reply")); await new Promise(resolve => setImmediate(resolve)); remote.close(); }
+    const observed: { result?: Awaited<ReturnType<typeof transferArtifact>> } = {};
+    const transfer = transferArtifact(remote.peer, manifest, { transport, journal: remote.localJournal, limits, root: staging });
+    void transfer.then(value => { observed.result = value; });
+    await chunk;
+    monotonic += 49;
+    await vi.advanceTimersByTimeAsync(49);
+    expect(observed.result).toBeUndefined();
+    monotonic += 2;
+    await vi.advanceTimersByTimeAsync(2);
+    expect(observed.result?.code).toBe(3);
+    expect(observed.result?.reason).toMatch(/deadline expired/i);
+  } finally {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    settle(Buffer.from("late reply"));
+    await new Promise(resolve => setImmediate(resolve));
+    remote.close();
+  }
 }, 5000);
 
 it("pulls byte-exact chunks into private local staging", async () => {

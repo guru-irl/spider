@@ -81,8 +81,8 @@ describe("solid tool title pills", () => {
         component.render(width).map(stripTerminalSequences).filter(row => row.trim());
       const [card, pending, input] = [rows(chat), rows(queue), rows(editor)];
       const column = (row: string, marker: string) => row.includes(marker) ? visibleWidth(row.slice(0, row.indexOf(marker))) : -1;
-      const titleGlyph = /^\S (\S)/u.exec(card[1])?.[1] ?? "missing glyph";
-      expect([column(card[1], titleGlyph), column(pending[1], "\u{F051F}"), column(input[1], "Draft")]).toEqual([2, 2, 2]);
+      const titleGlyph = /^\S  (\S)/u.exec(card[1])?.[1] ?? "missing glyph";
+      expect([column(card[1], titleGlyph), column(pending[1], "\u{F051F}"), column(input[1], "Draft")]).toEqual([3, 2, 2]);
       expect(column(card[1], "exec")).toBe(column(card[2], "true"));
       expect([card[0][0], pending[0][0], input[0][0]]).toEqual(["▖", "▖", "▖"]);
       expect([card[1][0], pending[1][0], input[1][0]]).toEqual(["▌", "▌", "▌"]);
@@ -91,24 +91,24 @@ describe("solid tool title pills", () => {
   });
 
   it("uses the gray bar color on a running subagent and an unfinished exec", () => {
-    expectTitle(renderSubagentDone({ details: { status: "running", agent: "worker" } }, {}, theme, "text").render(64), "dim", "run");
-    expectTitle(execCard().render(64), "dim", "exec");
+    expectTitle(renderSubagentDone({ details: { status: "running", agent: "worker" } }, {}, theme, "text").render(64), "dim", "◆ run");
+    expectTitle(execCard().render(64), "dim", "$ exec");
   });
   it("uses the green bar color on a successful exec and a finished subagent", () => {
     const card = execCard();
     update(card, { exitCode: 0 });
-    expectTitle(card.render(64), "success", "exec");
-    expectTitle(renderSubagentDone({ details: { status: "done", agent: "worker" } }, {}, theme, "text").render(64), "success", "run");
+    expectTitle(card.render(64), "success", "$ exec");
+    expectTitle(renderSubagentDone({ details: { status: "done", agent: "worker" } }, {}, theme, "text").render(64), "success", "◆ run");
   });
   it("recolors an existing exec title red on failure", () => {
     const card = execCard();
     card.render(64);
     update(card, { exitCode: 1 }, true);
-    expectTitle(card.render(64), "error", "exec");
+    expectTitle(card.render(64), "error", "$ exec");
   });
   it("uses the yellow bar color on a warning escalation", () => {
     const notice = renderEscalationMessage({ details: { severity: "warning", summary: "Check the settings" } }, {}, theme, "text");
-    expectTitle(notice.render(64), "warning", "escalation");
+    expectTitle(notice.render(64), "warning", "◆ escalation");
   });
   it("uses the accent bar color on the compaction title", () => {
     const restore = installCompactionCard({ ...host, InteractiveMode }, {

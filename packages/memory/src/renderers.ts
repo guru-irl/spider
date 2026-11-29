@@ -36,7 +36,7 @@ export function renderRememberResult(
   const meta = [r.category ? renderMemoryCategoryPill(theme, r.category) : "", r.scope ? theme.fg("dim", r.scope) : "", theme.fg("muted", outcome)].filter(Boolean).join(" ");
   const reason = r.reason && !r.message ? ` · ${theme.fg("muted", `reason: ${r.reason.replace(uuid, "memory entry")}`)}` : "";
   const body = [` ${statusIcon(theme, status)} ${meta}${reason}`];
-  const indent = cardDetailIndent(theme.iconStyle);
+  const indent = cardDetailIndent();
   if (r.content) {
     const preview = r.content.trim().replace(/\s+/gu, " ");
     body.push(indent + theme.fg("toolOutput", expanded ? r.content : preview.length > 160 ? preview.slice(0, 159) + "…" : preview));

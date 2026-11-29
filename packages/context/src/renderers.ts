@@ -3,7 +3,7 @@
 // @spider/memory's renderers.ts: they take a handler's structured `details` and return
 // an @spider/ui Component (Panel). The host renderResult dispatcher wraps them to add
 // pi's required invalidate(). REAL ANSI is emitted by @spider/ui.
-import { Panel, cardDetailIndent, fitResultLines, icon, type Component, type IconStyle } from "@spider/ui";
+import { Panel, cardDetailIndent, fitResultLines, type Component, type IconStyle } from "@spider/ui";
 import type { SearchResultRow } from "./search";
 import type { ImportSummary } from "./import";
 
@@ -16,11 +16,11 @@ export function renderSearchResult(rows: SearchResultRow[], iconStyle?: IconStyl
         return `${i + 1}. [${r.kind}] ${title}${r.snippet ?? ""}`.trim();
       })
     : ["(no results)"];
-  return Panel({ title: `${icon(iconStyle, "spider")} search (${list.length})`, body, iconStyle });
+  return Panel({ title: `search (${list.length})`, body, tool: "search", iconStyle });
 }
 
 /** Render the import counts and session outcomes under the tool title. */
-export function renderImportResult(s: ImportSummary, expanded = false, iconStyle?: IconStyle): Component {
+export function renderImportResult(s: ImportSummary, expanded = false): Component {
   const summary = s ?? ({} as ImportSummary);
   const rows = [
     ` imported: ${summary.imported ?? 0}`,
@@ -30,7 +30,7 @@ export function renderImportResult(s: ImportSummary, expanded = false, iconStyle
   ];
   for (const [i, session] of (summary.perSession ?? []).entries()) {
     const name = "name" in session && typeof session.name === "string" && session.name ? session.name : `Session ${i + 1}`;
-    rows.push(`${cardDetailIndent(iconStyle)}${name}: ${session.status} (${session.candidates} candidates, ${session.chunks} chunks)`);
+    rows.push(`${cardDetailIndent()}${name}: ${session.status} (${session.candidates} candidates, ${session.chunks} chunks)`);
   }
   return { render: width => fitResultLines(rows, width, expanded, 3) };
 }

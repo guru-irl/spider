@@ -12,7 +12,7 @@ export interface MigrateDetails {
 
 export function renderMigrateResult(details: MigrateDetails, { theme, width, expanded = false }: RenderCtx): string[] {
   const out: string[] = [];
-  const indent = cardDetailIndent(theme.iconStyle);
+  const indent = cardDetailIndent();
   if (details.dryRun) out.push(` ${statusIcon(theme, "on")} ${theme.fg("info", "Dry-run preview (no changes made)")}`);
   else if (details.applied) out.push(` ${statusIcon(theme, "ok")} ${theme.fg("success", "Migration applied")}`);
   if (details.backupDir) out.push(indent + theme.fg("muted", `backup: ${details.backupDir}`));

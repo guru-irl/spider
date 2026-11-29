@@ -370,11 +370,11 @@ describe("run status rows", () => {
     expect(stripTerminalSequences(row("worker"))).toContain("✓ rcard · worker");
   });
 
-  it.each([72, 120])("right-aligns running and done metadata at %i columns", width => {
+  it.each([73, 120])("right-aligns running and done metadata at %i columns", width => {
     const running = renderRow("running", width);
     const done = renderRow("done", width);
-    expect(running).toMatch(/^   ● audit · worker +Super Long Model · high$/u);
-    expect(done).toMatch(/^   ✓ audit · worker · 13\.6M tokens · 0\.0 credits +Super Long Model · high$/u);
+    expect(running).toMatch(/^    ● audit · worker +Super Long Model · high$/u);
+    expect(done).toMatch(/^    ✓ audit · worker · 13\.6M tokens · 0\.0 credits +Super Long Model · high$/u);
     expect(visibleWidth(running)).toBe(width);
     expect(visibleWidth(done)).toBe(width);
   });
@@ -393,17 +393,17 @@ describe("run status rows", () => {
   });
 
   it("drops usage, then thinking, then truncates the model as width shrinks", () => {
-    expect(renderRow("done", 51)).toMatch(/^   ✓ audit · worker +Super Long Model · high$/u);
-    expect(renderRow("done", 40)).toMatch(/^   ✓ audit · worker +Super Long Model$/u);
-    expect(renderRow("done", 28)).toMatch(/^   ✓ audit · worker +Super L…$/u);
-    expect(renderRow("running", 28)).toMatch(/^   ● audit · worker +Super L…$/u);
+    expect(renderRow("done", 51)).toMatch(/^    ✓ audit · worker +Super Long Model · high$/u);
+    expect(renderRow("done", 40)).toMatch(/^    ✓ audit · worker +Super Long Model$/u);
+    expect(renderRow("done", 28)).toMatch(/^    ✓ audit · worker +Super …$/u);
+    expect(renderRow("running", 28)).toMatch(/^    ● audit · worker +Super …$/u);
     for (const width of [28, 40, 51]) expect(visibleWidth(renderRow("done", width))).toBe(width);
   });
 
   it("keeps expanded task and output wrapping without wrapping the metadata row", () => {
     const run = { ...layoutRun, status: "done", task: "An instruction that wraps over the available row width", result: "A result that also wraps over the available row width" };
     const lines = renderSpiderResult({ details: { run } }, { expanded: true }, theme, mkCtx({ action: "run" })).render(37);
-    expect(lines[0]).toMatch(/^   ✓ audit · worker +Super Long Model$/u);
+    expect(lines[0]).toMatch(/^    ✓ audit · worker +Super Long Model$/u);
     expect(lines.slice(1).join(" ")).toContain("instruction that wraps");
     expect(lines.slice(1).join(" ")).toContain("result that also wraps");
     expect(lines.every(line => visibleWidth(line) <= 37)).toBe(true);
@@ -412,15 +412,15 @@ describe("run status rows", () => {
   it("marks running work with a neutral glyph at the detail indent", () => {
     const details = { run: { name: "todo-hunt", agent: "worker", model: "openai/gpt-5", status: "running" } };
     const lines = renderSpiderResult({ details }, { expanded: false }, marker, mkCtx({ action: "run" })).render(120);
-    expect(lines[0]).toMatch(/^   ⟨toolTitle\|●⟩ todo-hunt/u);
+    expect(lines[0]).toMatch(/^    ⟨toolTitle\|●⟩ todo-hunt/u);
   });
 
   it("does not repeat the agent when the run has no name", () => {
     const details = { run: { agent: "worker", status: "running" } };
     const row = renderSpiderResult({ details }, {}, theme, mkCtx({ action: "run" })).render(120)[0];
-    expect(row).toMatch(/^   ● worker +—$/u);
+    expect(row).toMatch(/^    ● worker +—$/u);
     const msg = { details: { agent: "worker", status: "done", severity: "warning", summary: "Check the logs" } };
-    expect(renderSubagentDone(msg, {}, theme).render(120).map(line => line.trimEnd()).join("\n")).toMatch(/\n ◆ run\n   ✓ worker +—\n/u);
+    expect(renderSubagentDone(msg, {}, theme).render(120).map(line => line.trimEnd()).join("\n")).toMatch(/\n ◆  run\n    ✓ worker +—\n/u);
     expect(renderEscalationMessage(msg, {}, theme).render(120).map(line => line.trimEnd()).join("\n")).toContain("escalation · worker\n");
   });
 
@@ -435,7 +435,7 @@ describe("run status rows", () => {
   it("marks the first output line separately from an expanded task continuation", () => {
     const details = { run: { name: "audit", agent: "worker", status: "done", task: "Check manifest\nRead logs", result: "Build failed\nManifest missing" } };
     const rows = renderSpiderResult({ details }, { expanded: true }, theme, mkCtx({ action: "run" })).render(120);
-    expect(rows.slice(1)).toEqual(["   ↳ Check manifest", "     Read logs", "   ↑ Build failed", "   Manifest missing"]);
+    expect(rows.slice(1)).toEqual(["    ↳ Check manifest", "      Read logs", "    ↑ Build failed", "    Manifest missing"]);
   });
 
   it("shows one named status row per run, with a blank line between runs", () => {
@@ -445,9 +445,9 @@ describe("run status rows", () => {
     ] };
     const args = { action: "run", tasks: [{ agent: "worker" }, { agent: "reviewer" }] };
     const lines = renderSpiderResult({ details }, { expanded: true }, theme, mkCtx(args)).render(120);
-    expect(lines[0]).toMatch(/^   × tia-2 · worker · 13\.6M tokens · 0\.0 credits +gpt-6\.2-sol · high$/u);
-    expect(lines.slice(1, 4)).toEqual(["   ↳ Check the manifest", "     Read the build logs", ""]);
-    expect(lines[4]).toMatch(/^   ● audit · reviewer +opus-5\.5$/u);
+    expect(lines[0]).toMatch(/^    × tia-2 · worker · 13\.6M tokens · 0\.0 credits +gpt-6\.2-sol · high$/u);
+    expect(lines.slice(1, 4)).toEqual(["    ↳ Check the manifest", "      Read the build logs", ""]);
+    expect(lines[4]).toMatch(/^    ● audit · reviewer +opus-5\.5$/u);
     expect(lines[0].length).toBe(120);
     expect(lines[4].length).toBe(120);
   });
@@ -750,23 +750,23 @@ describe("renderSubagentDone transcript renderer (ctrl+o)", () => {
   ])("shows a %s completion status, subject, and model on one row", (status, glyph, chain) => {
     const details = { name: "build", agent: "worker", model: "github-copilot/gpt-6.2-sol", thinking: "high", status, output: "Package built successfully.", chain };
     const rows = renderSubagentDone({ details }, {}, theme).render(100).map(line => stripTerminalSequences(line).trimEnd());
-    expect(rows).toContain(" ◆ run");
-    expect(rows).not.toContain(" ◆ run · build · worker");
-    expect(rows).toContainEqual(expect.stringMatching(new RegExp(`^   ${glyph} build · worker +gpt-6\\.2-sol · high$`, "u")));
-    expect(rows).not.toContain(`   ${glyph}`);
-    expect(rows).toContain("   ↑ Package built successfully.");
-    if (chain) expect(rows).toContain("   chain complete");
+    expect(rows).toContain(" ◆  run");
+    expect(rows).not.toContain(" ◆  run · build · worker");
+    expect(rows).toContainEqual(expect.stringMatching(new RegExp(`^    ${glyph} build · worker +gpt-6\\.2-sol · high$`, "u")));
+    expect(rows).not.toContain(`    ${glyph}`);
+    expect(rows).toContain("    ↑ Package built successfully.");
+    if (chain) expect(rows).toContain("    chain complete");
   });
   it("shows a completion title, status, and two hanging output lines", () => {
     const msg = { details: { name: "tia-2", agent: "worker", model: "github-copilot/gpt-6.2-sol", thinking: "high", status: "failed", tokenCount: 13616326, costText: "0.0 credits", output: "line one\nline two\nline three" } };
     const rows = renderSubagentDone(msg, {}, theme).render(120).map(line => line.trimEnd());
     expect(rows).toEqual([
-      "", " ◆ run",
-      expect.stringMatching(/^   × tia-2 · worker · 13\.6M tokens · 0\.0 credits +gpt-6\.2-sol · high$/u),
-      "   ↑ line one", "   line two", "   … 1 more line", "",
+      "", " ◆  run",
+      expect.stringMatching(/^    × tia-2 · worker · 13\.6M tokens · 0\.0 credits +gpt-6\.2-sol · high$/u),
+      "    ↑ line one", "    line two", "    … 1 more line", "",
     ]);
     const expanded = renderSubagentDone(msg, { expanded: true }, theme).render(120).map(line => line.trimEnd());
-    expect(expanded.slice(3, -1)).toEqual(["   ↑ line one", "   line two", "   line three"]);
+    expect(expanded.slice(3, -1)).toEqual(["    ↑ line one", "    line two", "    line three"]);
   });
   it.each([["done", "toolSuccessBg"], ["failed", "toolErrorBg"], ["cancelled", "toolPendingBg"]])("paints the %s shell", (status, background) => {
     const out = renderSubagentDone({ ...msg, details: { ...msg.details, status } }, {}, th).render(200).join("\n");
@@ -804,7 +804,7 @@ describe("renderCommandOutput (slash-command transcript message)", () => {
     ["text blocks", [{ type: "text", text: "First line" }, { type: "text", text: "Second line" }]],
   ])("renders %s content without details instead of an empty object", (_kind, content) => {
     const output = renderCommandOutput({ customType: "spider.command", content }, { expanded: true }, {}).render(80).join("\n");
-    expect(output).toContain("◆ command");
+    expect(output).toContain("/  command");
     expect(output).toContain("First line");
     expect(output).toContain("Second line");
     expect(output).not.toContain("{}");
@@ -816,7 +816,7 @@ describe("renderCommandOutput (slash-command transcript message)", () => {
   ])("collapses and expands %s output with hanging wrapped rows", (_kind, message, title) => {
     const collapsed = renderCommandOutput(message, { expanded: false }, {}).render(30).map(line => line.trimEnd());
     const expanded = renderCommandOutput(message, { expanded: true }, {}).render(30).map(line => line.trimEnd());
-    expect(expanded.join("\n")).toContain(`◆ ${title}`);
+    expect(expanded.join("\n")).toContain(`/  ${title}`);
     expect(collapsed.join("\n")).toContain("more");
     expect(collapsed.join("\n")).not.toContain("Final line");
     expect(expanded.join("\n")).toContain("Final line");
@@ -824,10 +824,10 @@ describe("renderCommandOutput (slash-command transcript message)", () => {
     expect(expanded.every(line => line.length <= 30)).toBe(true);
   });
 
-  it("renders themed through the tool renderers (doctor): spider header + tool shell + checks, no raw JSON", () => {
+  it("renders themed through the tool renderers (doctor): slash header + tool shell + checks, no raw JSON", () => {
     const msg = { customType: "spider.command", content: "spider doctor", details: { args: { action: "control", command: "doctor" }, result: { ok: true, lines: ["## spider doctor", "- better-sqlite3: loaded (wal)"] } } };
     const out = (renderCommandOutput(msg, { expanded: false }, th).render(120) as string[]).join("\n");
-    expect(out).toContain("◆");                 // renderSpiderCall logo
+    expect(out).toContain("/  control");
     expect(out).toContain("doctor");            // command in the header
     expect(out).toContain("better-sqlite3: loaded"); // themed doctor body (via renderSpiderResult)
     expect(out).toContain("[toolSuccessBg]");   // painted in the tool-success shell
@@ -852,9 +852,9 @@ describe("renderSpiderCall shows the command while it runs", () => {
     expect(title).toContain(`⟨toolTitle|**${action}**⟩ ⟨toolTitle|· on Alpha.Build.invalid⟩`);
   });
 
-  it.each(["exec", "exec_file", "batch"])("local %s keeps its existing title", (action) => {
+  it.each(["exec", "exec_file", "batch"])("local %s uses the right text icon", (action) => {
     const title = renderSpiderCall({ action }, titleTheme, {}).render(200)[0];
-    expect(title).toBe(` ⟨toolTitle|◆⟩ ⟨toolTitle|**${action}**⟩`);
+    expect(title).toBe(` ⟨toolTitle|${action === "exec" ? "$" : "◆"} ⟩ ⟨toolTitle|**${action}**⟩`);
   });
 
   it("keeps local title behavior for shared arguments while naming a remote destination", () => {
@@ -873,7 +873,7 @@ describe("renderSpiderCall shows the command while it runs", () => {
     const args = { action: "exec", on: "Alpha.Build.invalid", code: "echo hello" };
     const msg = { details: { args, result: { details: { stdout: "hello", stderr: "", exitCode: 0 } } } };
     const output = renderCommandOutput(msg, { expanded: false }, {}).render(120).join("\n");
-    expect(output).toContain("◆ exec · on Alpha.Build.invalid");
+    expect(output).toContain("/  exec · on Alpha.Build.invalid");
     expect(output.match(/Alpha\.Build\.invalid/g)).toHaveLength(1);
     expect(output).toContain("hello");
   });

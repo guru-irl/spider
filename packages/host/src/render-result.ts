@@ -3,8 +3,8 @@
 // pi paints the standard tool shell and renderCall supplies its title, so
 // renderResult renders only the BODY. `options.expanded` reflects the in-chat Ctrl+O toggle;
 // `context.args` are the call params; `result.details` is the structured payload.
-import { mixColors, parseColor, truncateToWidth, visibleWidth, stripTerminalSequences, wrapTextWithAnsi, type Component as PiComponent } from "@earendil-works/pi-tui";
-import type { Theme, ThemeToken } from "@earendil-works/pi-coding-agent";
+import { truncateToWidth, visibleWidth, stripTerminalSequences, wrapTextWithAnsi, type Component as PiComponent } from "@earendil-works/pi-tui";
+import type { Theme } from "@earendil-works/pi-coding-agent";
 import { icon, reopenBackground, terminalOutput, type Component, type IconStyle } from "@spider/ui";
 import { isAgentModelRole, cachedLines, shortModel, renderRoleAccent, formatRunUsage, renderErrorResult, renderExecCall, renderExecResult, renderIndexResult, renderMessageResult, renderKillResult, renderTodoChecklist, renderStats, renderInsights, renderModels, renderConfig, renderBindResult, renderMigrateResult, renderEscalation, statusIcon, fitResultLines, cardDetailIndent, flushLeft, type ExecDetails, type ExecKind, type IndexDetails, type MessageDetails, type KillDetails, type TodoChecklistDetails, type BindDetails, type MigrateDetails, type StatsSummary, type InsightGraphView, type EscalationDetails, type ThemeAdapter, type PillVariant, type RunUsageCosts, type RunCostFormatter } from "@spider/ui";
 import {
@@ -20,6 +20,7 @@ import type { ModelEntry } from "@spider/models";
 import { renderSkillList, renderSkillView, renderDistill, renderCurateResult, type DrainReport, type SkillRow } from "@spider/organism";
 import { UI_CONFIG_SCHEMA, modelThinkingDisplay } from "./ui-thinking";
 import { createHalfBox } from "./input-band/box.js";
+import { renderCardTitle, renderHighlightPill } from "./input-band/card-title.js";
 import { toToolResult } from "./result";
 import { makeRunCostFormatter } from "./run-credits";
 import { restoreExecDetails } from "./exec-session-storage";
@@ -28,18 +29,7 @@ import { renderDecisionResult } from "./decisions/card-body.js";
 
 interface T { fg(tok: string, s: string): string; bold(s: string): string; italic(s: string): string; bg(tok: string, s: string): string; strong(s: string, color?: string): string; iconStyle?: IconStyle; modelName?: (model: string) => string | undefined; roleTint?: ThemeAdapter["roleTint"]; pill?: ThemeAdapter["pill"]; }
 
-/** A square highlight, padded by one terminal cell on each side. */
-export function renderHighlightPill(theme: Partial<Pick<Theme, "colors" | "style">> | undefined, color: string, text: string, variant: PillVariant = "tint", background = "toolSuccessBg"): string {
-  const label = ` ${text} `;
-  if (!theme?.colors || typeof theme.style !== "function") return label;
-  try {
-    const neutral = color === "muted" || color === "gray" || color === "grey";
-    const fg = color.startsWith("#") ? parseColor(color) : theme.colors[(neutral ? "muted" : color) as ThemeToken];
-    const bg = variant === "tint" ? mixColors(theme.colors[background as ThemeToken], fg, 0.22, "srgb")
-      : neutral ? mixColors(theme.colors[background as ThemeToken], fg, 0.35, "srgb") : fg;
-    return theme.style(label, { fg: variant === "tint" ? fg : neutral ? theme.colors.text : parseColor("#101012"), bg, bold: true });
-  } catch { return label; }
-}
+export { renderHighlightPill } from "./input-band/card-title.js";
 
 function mkTheme(theme: any, iconStyle?: IconStyle, background = "toolSuccessBg"): T {
   // Theme.fg/bg THROW on a token the active theme lacks; swallow it so one unknown token never
@@ -117,7 +107,7 @@ function runBlock(t: T, r: RunLike, width: number, expanded: boolean, formatRunC
     if (r.name && r.name !== agent) subjects.push(t.bold(r.name));
     subjects.push(t.italic(renderRoleAccent(adaptTheme(t), agent, agent)));
   }
-  const indent = cardDetailIndent(t.iconStyle);
+  const indent = cardDetailIndent();
   const base = indent + glyph + (subjects.length ? ` ${subjects.join(sep)}` : "");
   const costText = r.costText ?? (r.usageCosts ? formatRunCost(r.usageCosts)
     : r.model?.startsWith("github-copilot/") ? "" : undefined);
@@ -171,7 +161,7 @@ function renderRun(t: T, details: any, expanded: boolean, formatRunCost: RunCost
   const runs: RunLike[] = Array.isArray(details?.runs) ? details.runs : details?.run ? [details.run] : [];
   return {
     render(width: number): string[] {
-      const indent = cardDetailIndent(t.iconStyle);
+      const indent = cardDetailIndent();
       const lines = runs.length ? [] : [indent + t.fg("muted", "(no runs)")];
       for (const [i, run] of runs.entries()) {
         if (i > 0) lines.push("");
@@ -282,9 +272,9 @@ function renderDoctor(t: T, details: any, expanded: boolean): Component {
         if (idx > 0) {
           const label = t.bold(c.slice(0, idx));
           const rest = t.fg("muted", c.slice(idx + 1).trim());
-          out.push(clipDoctor(`${cardDetailIndent(t.iconStyle)}${label}${t.fg("dim", ":")} ${rest}`, width));
+          out.push(clipDoctor(`${cardDetailIndent()}${label}${t.fg("dim", ":")} ${rest}`, width));
         } else {
-          out.push(clipDoctor(`${cardDetailIndent(t.iconStyle)}${t.fg("muted", c)}`, width));
+          out.push(clipDoctor(`${cardDetailIndent()}${t.fg("muted", c)}`, width));
         }
       }
       return fitResultLines(out, width, expanded, 3);
@@ -335,7 +325,7 @@ function renderControlModels(t: T, details: any, expanded: boolean): Component {
 }
 
 function detailRow(t: T, text: string, color = "toolOutput"): string {
-  return `${cardDetailIndent(t.iconStyle)}${t.fg(color, text)}`;
+  return `${cardDetailIndent()}${t.fg(color, text)}`;
 }
 
 function renderConfigErrors(t: T, details: any): string[] {
@@ -793,7 +783,7 @@ function renderSpiderResultBody(
       const publication = details.presentation === "panel-feed" ? " · panel feed" : "";
       return { render: w => fitResultLines([` ${t.fg("success", icon(t.iconStyle, "success"))} Notification stored${publication}`], w, expanded, 3), invalidate() {} };
     }
-    case "import": return wrapBespoke(renderImportResult(details as any, expanded, t.iconStyle));
+    case "import": return wrapBespoke(renderImportResult(details as any, expanded));
     case "control":
       if (sub === "pending") return wrapBespoke(renderPending((details as MemoryRecord[]).map(record => ({ ...record, content: nonblankLines(record.content).join(expanded ? "\n" : " ") })), expanded, adaptTheme(t)));
       if (sub === "doctor") return renderDoctor(t, details, expanded);
@@ -921,8 +911,10 @@ export function renderSpiderCall(args: any, theme: any, context: any, barColor?:
     const action = String(args?.action ?? "");
     const color = titleColor();
     const label = action || "run";
-    const verb = color ? renderHighlightPill(theme, color, label, "solid", cardBackground(context)) : t.fg("toolTitle", t.bold(label));
-    const subjectLine = (subject: string) => (color ? "" : " ") + t.fg("toolTitle", `· ${subject}`);
+    const { title: verb, pill } = renderCardTitle(theme, "spider", label, t.iconStyle, {
+      action: context?.titleTool ?? label, color, background: cardBackground(context),
+    });
+    const subjectLine = (subject: string) => (pill ? "" : " ") + t.fg("toolTitle", `· ${subject}`);
     let suffix = verb;
     if (action === "run") {
       const mode = Array.isArray(args?.pipeline) ? "pipeline"
@@ -943,10 +935,10 @@ export function renderSpiderCall(args: any, theme: any, context: any, barColor?:
     }
     if (context?.titleDetails?.length) {
       for (const detail of context.titleDetails as { text: string; agent: boolean }[]) {
-        suffix += t.fg("toolTitle", color && suffix === verb ? "· " : " · ") + (detail.agent ? t.italic(renderRoleAccent(adaptTheme(t), detail.text, detail.text)) : t.fg("toolTitle", detail.text));
+        suffix += t.fg("toolTitle", pill && suffix === verb ? "· " : " · ") + (detail.agent ? t.italic(renderRoleAccent(adaptTheme(t), detail.text, detail.text)) : t.fg("toolTitle", detail.text));
       }
     }
-    const line = ` ${t.fg("toolTitle", icon(t.iconStyle, "spider"))}${color ? "" : " "}${suffix}`;
+    const line = ` ${suffix}`;
 
     // The call is visible before a result exists. Keep the commands here in both modes.
     const lines = isExecAction(action)
@@ -989,7 +981,7 @@ export function renderSubagentDone(message: any, options: NotificationOptions, t
       if (d.chain?.outcome === "complete" || d.chain?.outcome === "stopped") {
         const headline = d.chain.outcome === "complete" ? "chain complete"
           : `chain stopped at step ${d.chain.step} of ${d.chain.total}: ${d.chain.cause}`;
-        lines.push(...cardRow(cardDetailIndent(iconStyle), t.fg("toolTitle", headline), width, expanded));
+        lines.push(...cardRow(cardDetailIndent(), t.fg("toolTitle", headline), width, expanded));
       }
       return restoreCardBackground(lines, theme, background);
     },
@@ -1000,10 +992,9 @@ export function renderSubagentDone(message: any, options: NotificationOptions, t
 }
 
 /** Transcript renderer for the `spider.command` message a slash command emits. Renders the
- *  SAME title + body a real spider tool call produces — renderSpiderCall + renderSpiderResult over
- *  the dispatch result normalized via toToolResult (so control's {ok,lines}/{details} shapes both
- *  populate result.details) — wrapped in the tool box, so /spider, /stats, /doctor look
- *  identical to the tool result. ctrl+o (options.expanded) expands. */
+ *  Same title and body as a tool call, with the slash prefix. Normalize the dispatch
+ *  result via toToolResult so both control result shapes populate result.details.
+ *  Ctrl+O (options.expanded) expands. */
 export function renderCommandOutput(message: any, options: NotificationOptions, theme: any, iconStyle?: IconStyle, modelName?: T["modelName"]): PiComponent {
   const d = message?.details;
   const args = d?.args ?? { action: "command" };
@@ -1015,7 +1006,7 @@ export function renderCommandOutput(message: any, options: NotificationOptions, 
     ["queued", "child-accepted", "accepted but not confirmed", "no reply yet, delivery unknown"].includes(details?.delivery ?? "")
     || details?.delivery === "broker-accepted" && details.recipientAcknowledged !== true
   );
-  const context = { args, expanded, isError: normalized.isError, isPartial: !normalized.isError && (Boolean(details?.warning) || pendingMessage), iconStyle, modelName };
+  const context = { args, expanded, isError: normalized.isError, isPartial: !normalized.isError && (Boolean(details?.warning) || pendingMessage), iconStyle, modelName, titleTool: "command" };
   const background = cardBackground(context);
   const box = createHalfBox(options.outputPad ?? 1, text => mkTheme(theme).bg(background, text), glyph => mkTheme(theme).fg("dim", glyph));
   const titleArgs = args.action ? args : { action: args.command ?? "command" };
@@ -1058,7 +1049,7 @@ export function renderOrganismEntry(entry: unknown, options: NotificationOptions
       const marker = icon(iconStyle, failed ? "failure" : state === "partial" ? "warning" : completed ? "success" : "open");
       const color = failed ? "error" : state === "partial" ? "warning" : completed ? "success" : "muted";
       const lines = [` ${t.fg(color, marker)} ${state}`];
-      const detail = (text: string) => `${cardDetailIndent(iconStyle)}${t.fg("toolOutput", text)}`;
+      const detail = (text: string) => `${cardDetailIndent()}${t.fg("toolOutput", text)}`;
       if (report) {
         lines[0] += t.fg("toolOutput", ` · ${report.memoryStaged} memories · ${report.skillsQueued === undefined && report.skillsStaged > 0 ? `${report.skillsStaged} skills staged` : `${report.skillsQueued ?? 0} skills queued`} · ${report.todosAdded} todos`);
         if (report.skipReason) lines.push(detail(report.skipReason));

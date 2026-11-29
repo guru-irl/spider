@@ -10,5 +10,5 @@ export type NativeAgent = {
 };
 export type MachineGroup = { id: string; machine: string | null; label: string; members: NativeAgent[] };
 export function agentMachine(agent: NativeAgent, terminals: readonly AgentTerminal[], contract: HerdrLabelContract, terminalIndex?: ReadonlyMap<string, AgentTerminal>): string | null;
-export function groupAgentsByMachine(agents: readonly NativeAgent[], terminals: readonly AgentTerminal[], contract: HerdrLabelContract, knownMachines: readonly { name: string | null }[], terminalIndex?: ReadonlyMap<string, AgentTerminal>): MachineGroup[];
+export function groupAgentsByMachine(agents: readonly NativeAgent[], terminals: readonly AgentTerminal[], contract: HerdrLabelContract, knownMachines: readonly { name: string | null }[], terminalIndex?: ReadonlyMap<string, AgentTerminal>, localMachineName?: string): MachineGroup[];
 export function machineGroupCounts(children: readonly ChildRow[]): { subagents: number; consoles: number };

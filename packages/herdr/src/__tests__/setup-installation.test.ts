@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
+import { hostname } from 'node:os';
 import * as fs from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { planPaneEndpointInstallation, stagePaneEndpointInstallation } from '../../../host/src/herdr/pane-installation.js';
@@ -159,6 +160,7 @@ test('a second setup writes nothing and preserves unrelated settings', async () 
     parentName: 'spider.parent-name', steer: 'spider.steer', displayName: 'spider.display-name', viewerLifetime: 'spider.viewer-lifetime',
   }, kinds: HERDR_KINDS });
   expect(JSON.parse(await readFile(f.paths.props, 'utf8')).mods.map((mod: { props: { appBinary: string } }) => mod.props.appBinary)).toEqual(Array(5).fill(f.request.config.app.binary));
+  expect(JSON.parse(await readFile(f.paths.props, 'utf8')).mods.map((mod: { props: { localMachineName: string } }) => mod.props.localMachineName)).toEqual(Array(5).fill(hostname().split('.')[0]));
   for (const path of [f.paths.spider, f.paths.agents, f.paths.machines])
     expect(await readFile(path)).toEqual(await readFile(f.paths.feed));
   expect(await readFile(f.paths.children)).toEqual(await readFile(f.paths.projection));

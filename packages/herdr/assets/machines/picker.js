@@ -77,10 +77,10 @@ export function machinePickerView(defaultPlace) {
       if (!this.closed) this.cx.notify();
     }
     rows() {
-      return this.machines.filter(row => `${row.alias ?? 'This computer'} ${row.label}`.toLocaleLowerCase().includes(this.filter.trim().toLocaleLowerCase()))
+      return this.machines.filter(row => `${row.alias ?? ''} ${row.label}`.toLocaleLowerCase().includes(this.filter.trim().toLocaleLowerCase()))
         .map(row => {
           const state = row.state !== 'connected' || !row.coreId ? 'Unreachable' : 'Connected';
-          return { ...row, label: row.alias === null ? 'This computer' : row.alias, enabled: state === 'Connected', stateText: state };
+          return { ...row, label: row.alias ?? row.label, enabled: state === 'Connected', stateText: state };
         });
     }
     validDestination() {

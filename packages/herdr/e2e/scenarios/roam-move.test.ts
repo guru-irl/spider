@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
+import { hostname } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { copyFile, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
@@ -650,7 +651,7 @@ async function outward(suite: Suite): Promise<void> {
     const expectedTrees = await f.trees(hub.cwd), indexBytes = await readFile(join(hub.cwd, '.git', 'index'));
     await f.presentation.prepare(hub, 1);
     expect((await f.presentation.store.read()).presentations[0]).toMatchObject({ mode: 'native', proxy: null, target: { terminalId: f.original.terminal } });
-    expect(await f.presentation.machineText()).toBe('This computer');
+    expect(await f.presentation.machineText()).toBe(hostname().split('.')[0]);
     f.presentation.sourceFocused(false);
     await writeFile(f.faults, JSON.stringify({ drop: [], intercomDown: BOX2 }));
     const outage = await waitFor('source reports its actual unavailable intercom route', () => f.cli(hub, ['fixture-status']),
@@ -731,7 +732,7 @@ async function returnMove(suite: Suite): Promise<void> {
     const returnedPresentation = (await f.presentation.store.read()).presentations[0];
     expect(returnedPresentation).toMatchObject({ mode: 'native', proxy: null, visibility: 'visible', slot: { space: remotePresentation.slot!.space, tab: remotePresentation.slot!.tab },
       target: { terminalId: owner.terminal, homeEpoch: 4 } });
-    expect(await f.presentation.machineText()).toBe('This computer');
+    expect(await f.presentation.machineText()).toBe(hostname().split('.')[0]);
     expect(f.presentation.events.filter(value => value === 'proxy-created')).toHaveLength(1);
     await suite.evidence('R07-presentation.json', { remotePresentation, returnedPresentation, events: f.presentation.events, nativeWindow: 'blocked on Linux: requires the app' });
     expect((await stat(join(hub.cwd, '.git'))).ino).toBe(checkout.ino);

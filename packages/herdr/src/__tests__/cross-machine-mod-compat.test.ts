@@ -15,7 +15,7 @@ const byId = (root: any, id: string) => flat(root).find(node => node.styles?.id?
 const texts = (root: any): string[] => typeof root === 'string' ? [root] : root && typeof root === 'object' ? (root.items ?? []).flatMap(texts) : [];
 const cx: any = { focus_handle: () => ({ focus() {} }), stop_propagation() {}, notify() {}, spawn(fn: Function) { return Promise.resolve().then(() => fn(cx)); } };
 const inertCx: any = { ...cx, spawn() {} };
-const local = { key: 'local', alias: null, label: 'This computer', coreId: 'core-local', machineId: null, state: 'connected' };
+const local = { key: 'local', alias: null, label: 'desk-fixture', coreId: 'core-local', machineId: null, state: 'connected' };
 const remote = { key: 'box-2.invalid', alias: 'box-2.invalid', label: 'box-2.invalid', coreId: 'core-remote', machineId: 'machine-2', state: 'connected' };
 
 function environment() {

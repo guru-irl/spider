@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
+import { hostname } from 'node:os';
 import { expect, test, vi } from 'vitest';
 import { spawnSync, spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
@@ -137,7 +138,7 @@ test('staged native conversion attaches remote destination never local source', 
 });
 test('ready return to Mac discards input instead of attaching local or retired remote source', async () => {
   const f = fixture(); const p = presentation(); p.conversion = { state: 'waiting-focus', source: { space: 'space-1' as never, tab: 'tab-1' as never, pane: 'pane-1' as never }, sourceFocused: false, destination: { ...p.target, coreId: 'core-local' as never, address: 'core-local/t9' as never, terminalId: 't9' as never, alias: null } }; f.change(p);
-  await runPaneProxy(input, f.ports); expect(f.addresses).toEqual([]); expect(f.ports.tty.releaseInput).not.toHaveBeenCalled(); expect(f.ports.status).toHaveBeenCalledWith('moved to This computer; focus to reconnect');
+  await runPaneProxy(input, f.ports); expect(f.addresses).toEqual([]); expect(f.ports.tty.releaseInput).not.toHaveBeenCalled(); expect(f.ports.status).toHaveBeenCalledWith(`moved to ${hostname().split('.')[0]}; focus to reconnect`);
 });
 test('post-spawn core mismatch never releases input', async () => {
   const f = fixture(); vi.mocked(f.ports.verifyAttachedCore).mockResolvedValue(false);

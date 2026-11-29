@@ -321,7 +321,7 @@ export default class SpiderPanel extends View {
       const destination = active ? { space: active.id, tab: focus.tab } : null;
       const machines = (herdr.machines?.() ?? []).map(machine => ({ ...machine, ...(this.machineIds.has(machine.name) ? { coreId: this.machineIds.get(machine.name) } : {}) }));
       return projectNavigation({ spaces: locations, agents: herdr.agents?.() ?? [], terminals: herdr.terminals?.() ?? [], panes: panes(), feeds: this.feeds,
-        coreId: this.coreId, destination, machines, contract: this.config.labelContract, now: Date.now(),
+        coreId: this.coreId, localMachineName: this.config.localMachineName, destination, machines, contract: this.config.labelContract, now: Date.now(),
         completedHours: this.config.retention?.completedHours ?? 24, completedRows: this.config.retention?.completedRows ?? 50 });
     } catch { return []; }
   }

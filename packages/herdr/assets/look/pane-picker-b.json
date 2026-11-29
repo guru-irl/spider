@@ -38,8 +38,8 @@
   {
     "id": "picker-b-snapshot-projection",
     "file": "main.js",
-    "anchor": "      destination, paneSnapshot: this.paneSnapshot, machines, contract: this.config.labelContract, now: Date.now(), completedHours: this.config.retention?.completedHours ?? 24,",
-    "replacement": "      destination, paneSnapshot: this.paneService?.state().snapshot, paneServiceConfigured: this.paneService?.state().configured, machines, contract: this.config.labelContract, now: Date.now(), completedHours: this.config.retention?.completedHours ?? 24,"
+    "anchor": "      destination, localMachineName: this.config.localMachineName, paneSnapshot: this.paneSnapshot, machines, contract: this.config.labelContract, now: Date.now(), completedHours: this.config.retention?.completedHours ?? 24,",
+    "replacement": "      destination, localMachineName: this.config.localMachineName, paneSnapshot: this.paneService?.state().snapshot, paneServiceConfigured: this.paneService?.state().configured, machines, contract: this.config.labelContract, now: Date.now(), completedHours: this.config.retention?.completedHours ?? 24,"
   },
   {
     "id": "picker-b-source-names",

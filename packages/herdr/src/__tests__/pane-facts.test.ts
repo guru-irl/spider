@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Gurupungav Narayanan
 import { beforeEach, expect, test, vi } from 'vitest';
 import { invokeCli } from '../client/hc.js';
+import { hostname } from 'node:os';
 import { parsePaneTerminal, parseMachineChoices, parsePaneTarget, parsePaneServiceRequest, parsePaneServiceReply, parseRemotePaneRequest, parseRemotePaneReply, parseConsoleId, encodePaneServiceRequest, encodePaneServiceReply, encodeRemotePaneRequest, encodeRemotePaneReply } from '../panes/codec.js';
 import { readPaneTerminal } from '../panes/hc.js';
 import { readAppPaneCapabilities } from '../panes/capabilities.js';
@@ -29,7 +30,7 @@ test('session accents are projected as display metadata, not pane identity', () 
 });
 test('disconnected configured machine remains a disabled choice', () => {
   const choices = parseMachineChoices({ machines: [] }, ['box-1.invalid'], local);
-  expect(choices[0]).toMatchObject({ alias: null, label: 'This computer', coreId: 'core-local' });
+  expect(choices[0]).toMatchObject({ alias: null, label: hostname().split('.')[0], coreId: 'core-local' });
   expect(choices[1]).toMatchObject({ key: 'box-1.invalid', state: 'disconnected', coreId: null });
 });
 test('connected machine without identity refuses', () => {

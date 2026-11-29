@@ -16,6 +16,7 @@ export interface SpaceSnapshot {
 export interface PaneSnapshot { pane: string; terminal: string | null; tab: string; cwd: string | null }
 export type Destination = { space: SpaceId; tab: TabId } | null;
 export interface NavigationSnapshot {
+  localMachineName?: string;
   paneSnapshot?: PaneServiceSnapshot | null;
   coreId: string; destination: Destination; agents: readonly NativeAgent[]; terminals: readonly AgentTerminal[];
   panes: readonly PaneSnapshot[]; spaces: readonly SpaceSnapshot[]; feeds: readonly SessionFeed[];

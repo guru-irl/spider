@@ -149,7 +149,7 @@ function ui(): Element {
     if (key === 'on_mouse_down') return (button: string, fn: Function) => { o[`mouse_${button}`] = fn; return proxy; };
     if (key === 'bg') return (value: string) => { o.background = value; return proxy; };
     if (key === 'font_family') return (value: string) => { o.family = value; return proxy; };
-    if (key === 'size' || key === 'mx' || key === 'text_size' || key === 'line_height' || key === 'text_color') return (value: unknown) => { o[String(key)] = value; return proxy; };
+    if (key === 'size' || key === 'mx' || key === 'text_size' || key === 'line_height' || key === 'text_color' || key === 'tooltip' || key === 'accessibility_label') return (value: unknown) => { o[String(key)] = value; return proxy; };
     if (key === 'frames') return (values: string[], ms: number) => { o.frames = [values, ms]; return proxy; };
     return () => proxy;
   } });
@@ -198,6 +198,18 @@ it.each(['0.1.12', '0.1.13', '0.1.16', '0.1.18'])('renders idle and working moon
   const marker = `/* spider-look:moon-idle */${idlePatch!.replacement}`;
   expect(isolated['main.js'].split(marker)).toHaveLength(2);
   expect(isolated['main.js'].replace(marker, idlePatch!.anchor)).toBe(stock);
+});
+
+it.each(['0.1.13', '0.1.16', '0.1.18'])('renders unreachable as an accessible idle moon on %s', async version => {
+  const stock = await readFile(resolve(`packages/herdr/src/__tests__/fixtures/herdr-${version}/mods/agents/main.js`), 'utf8');
+  const recipe = selectLookPatches(shippedPatches as LookPatchSet, version);
+  const patched = applyModPatches({ 'main.js': stock }, recipe.mods.agents);
+  const Agents = loadView(patched['main.js'], { View: class {}, div: ui, h_flex: ui, svg: ui, terminals: () => [], props: () => ({}) });
+  const view = new Agents(), theme = { dim: '#969697', working: '#d0d0d2' };
+  const idle = uiData.get(view.status(theme, { status: 'idle' }, false))!;
+  const unreachable = uiData.get(view.status(theme, { status: 'unreachable' }, false))!;
+  expect(unreachable).toMatchObject({ children: ['\uE3E3'], family: idle.family, size: idle.size, mx: idle.mx, text_size: idle.text_size, line_height: idle.line_height, text_color: idle.text_color, tooltip: 'Unreachable', accessibility_label: 'Unreachable' });
+  expect(unreachable.frames).toBeUndefined();
 });
 
 it('keeps idle pane and tab headers blank while working headers animate', async () => {

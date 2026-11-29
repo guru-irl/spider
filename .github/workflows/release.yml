@@ -87,9 +87,7 @@ jobs:
           cp "$TARBALL" guru-irl-spider.tgz
           sha256sum "$TARBALL" guru-irl-spider.tgz > SHA256SUMS
 
-      - name: Smoke-test the package installed by pi
-        env:
-          PREVIEW_TAG: ${{ inputs.preview_tag }}
+      - name: Smoke-test the GitHub tarball installed by Pi
         run: |
           # Use the same pi version as CI, without rebuilding the checkout.
           npm ci --ignore-scripts
@@ -98,16 +96,23 @@ jobs:
           SMOKE=$(mktemp -d "$RUNNER_TEMP/spider-smoke.XXXXXX")
           mkdir -p "$SMOKE/home" "$SMOKE/tmp" "$SMOKE/project"
           export HOME="$SMOKE/home" TMPDIR="$SMOKE/tmp" PI_CODING_AGENT_DIR="$SMOKE/home/.pi/agent"
-          unset PI_SUBAGENT_CHILD ONNXRUNTIME_NODE_INSTALL ONNXRUNTIME_NODE_INSTALL_CUDA
-          if [ -n "$PREVIEW_TAG" ]; then
-            bash "$CHECKOUT/scripts/release/probe-registry.sh" "$CHECKOUT" "$TARBALL" "$SMOKE"
-            exit
-          fi
+          unset PI_SUBAGENT_CHILD
           cd "$SMOKE/project"
-          "$CHECKOUT/node_modules/.bin/pi" install --no-approve "npm:@guru-irl/spider@file:$TARBALL"
-          node "$CHECKOUT/scripts/release/runtime-lock.mjs" "$PI_CODING_AGENT_DIR/npm"
+          # npm does not read the dependency's shrinkwrap for a tarball URL.
+          ONNXRUNTIME_NODE_INSTALL=skip ONNXRUNTIME_NODE_INSTALL_CUDA=skip \
+            "$CHECKOUT/node_modules/.bin/pi" install --no-approve "npm:@guru-irl/spider@file:$TARBALL"
           node "$CHECKOUT/scripts/release/smoke.mjs"
           PI_SUBAGENT_CHILD=1 node "$CHECKOUT/scripts/release/smoke.mjs"
+
+      - name: Smoke-test Pi's registry install
+        if: inputs.preview_tag != ''
+        run: |
+          TARBALL="$PWD/.spider/scratch/packaging/guru-irl-spider.tgz"
+          SMOKE=$(mktemp -d "$RUNNER_TEMP/spider-registry-smoke.XXXXXX")
+          mkdir -p "$SMOKE/home" "$SMOKE/tmp" "$SMOKE/project"
+          export HOME="$SMOKE/home" TMPDIR="$SMOKE/tmp" PI_CODING_AGENT_DIR="$SMOKE/home/.pi/agent"
+          unset PI_SUBAGENT_CHILD ONNXRUNTIME_NODE_INSTALL ONNXRUNTIME_NODE_INSTALL_CUDA
+          bash scripts/release/probe-registry.sh "$PWD" "$TARBALL" "$SMOKE"
 
       - name: Render release notes
         env:

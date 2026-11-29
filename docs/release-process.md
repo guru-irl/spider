@@ -11,7 +11,7 @@ A feature or breaking change bumps the minor version. A fix, performance change,
 3. Leave **dry_run** on to preview. The run reports the version and whether live release eligibility passed. It builds and checks the package, installs it in an isolated Pi home, and loads it in parent and child mode. Download `prepared-release` from the run for the rendered notes and checksums. A dry run never creates a tag or release.
 4. To publish, dispatch on `main` with **dry_run** off. Leave **bump** at `auto` unless you need to choose `patch` or `minor`. The override does not bypass eligibility checks.
 
-To preview a specific version without the cadence planner, run `gh workflow run release.yml --ref <branch> -f preview_tag=v0.2.0 -f dry_run=true`. A direct dispatch never publishes a release.
+To preview a specific version without the cadence planner, run `gh workflow run release.yml --ref <branch> -f preview_tag=v0.2.0 -f dry_run=true`. This also tests installing by package name against a temporary registry. A direct dispatch never publishes a GitHub release or pushes to the public npm registry.
 
 Cadence pushes an annotated tag for the verified commit. It calls [Release](../.github/workflows/release.yml) within the same run because a tag push by the repository token does not start workflows. A manual push of a stable version tag still starts Release directly. If you need that path, tag only a verified commit on `main`.
 
@@ -61,6 +61,6 @@ The job builds and checks only the root package. It refuses to publish a version
 
 The tag supplies the version for the build identity. After the build, CI stamps the package manifest and generates `npm-shrinkwrap.json` from the tested runtime dependency versions. The checkout lockfile stays unchanged. The tarball excludes workspaces, development dependencies, and Pi's host dependencies. CI checks the tarball's contents, commit SHA, and version, then passes those bytes to Release. Live releases require the full CI gate. A dry run uses the same compile and package checks without the full test matrix.
 
-Release checks the tarball version against the tag, compares the dependencies Pi installed with the tested versions, and loads the extension. It publishes only after both smoke modes succeed. The [`typecheck · test · build`](../.github/workflows/ci.yml) check retains its exact name for branch protection.
+Release checks the tarball version against the tag and loads the GitHub tarball through Pi. That smoke still skips the CUDA download because npm ignores the shrinkwrap for a tarball URL. A direct preview also installs by package name with lifecycle scripts enabled and no CUDA skip variables. It checks the installed versions against CI, checks that Pi peers were not installed, and loads the extension in parent and child mode. The [`typecheck · test · build`](../.github/workflows/ci.yml) check retains its exact name for branch protection.
 
 `scripts/check-package-files.cjs` checks the file list from `npm pack --json --ignore-scripts`. `scripts/assert-bundle.mjs --package <tarball> --commit <sha>` verifies the packed bytes and clean build identity. The documentation assets in `docs/assets/` do not ship in the package.

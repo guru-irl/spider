@@ -107,6 +107,8 @@ jobs:
           export TMPDIR="$PWD/.spider/scratch/tmp"
           if [ -n "$RELEASE_TAG" ]; then
             node scripts/release/stamp.mjs apply "$RELEASE_TAG"
+            node scripts/release/shrinkwrap.mjs
+            export REQUIRE_RELEASE_SHRINKWRAP=true
           fi
           export npm_config_foreground_scripts=false npm_config_pack_destination="$PWD/.spider/scratch/packaging"
           npm pack --json --ignore-scripts | node -e "require('./scripts/check-package-files.cjs')"

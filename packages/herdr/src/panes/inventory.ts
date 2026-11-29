@@ -7,7 +7,7 @@ import { HerdrError, parseJson } from '../client/parse.js';
 import type { CoreId, HcArgvClient } from '../contracts.js';
 import { privateDirectory, readPrivateJson, withProcessLock, writePrivateJson } from '../sessions/registry.js';
 import { encodeRemotePaneRequest, paneId, panePath, paneRecord, paneText, parsePaneInventoryPage, parseRemotePaneReply, PANE_REPLY_LIMIT } from './codec.js';
-import type { MachineChoice, PaneAgentRow, PaneInventoryPage } from './types.js';
+import type { MachineChoice, PaneAgentRow, PaneConsoleRow, PaneInventoryPage } from './types.js';
 
 /** An internal aggregate, never a wire page. Page it before sending it to a mod or service client. */
 export interface RemoteInventorySnapshot {
@@ -50,8 +50,21 @@ function parseCache(raw: unknown): Cache {
   }
   return result;
 }
+export function filterInventoryConsoles(rows: readonly PaneAgentRow[], includes: (console: PaneConsoleRow) => boolean): readonly PaneAgentRow[] {
+  let changed = false;
+  const filtered = rows.map(row => {
+    if (row.unavailableReason !== null) return row;
+    const consoles = row.consoles.filter(includes);
+    if (consoles.length === row.consoles.length) return row;
+    changed = true;
+    return { ...row, consoles };
+  });
+  return changed ? filtered : rows;
+}
 /** The root is the private herdr/panes directory, not the placement authority. */
-export function createPaneInventoryCache(root: string): Pick<PaneInventoryPorts, 'readCache' | 'writeCache'> {
+export function createPaneInventoryCache(root: string): Pick<PaneInventoryPorts, 'readCache' | 'writeCache'> & {
+  retainSources(keys: ReadonlySet<string>, includesConsole: (console: PaneConsoleRow) => boolean): Promise<void>;
+} {
   const file = join(root, 'remote-agents.json');
   const inspect = async (): Promise<boolean> => {
     let directory;
@@ -66,6 +79,24 @@ export function createPaneInventoryCache(root: string): Pick<PaneInventoryPorts,
   };
   return {
     async readCache(key) { if (!await inspect()) return null; return parseCache(await readPrivateJson(file))[key] ?? null; },
+    async retainSources(keys, includesConsole) {
+      if (!await inspect()) return;
+      const filter = (machines: Cache) => {
+        let changed = false;
+        for (const [key, entry] of Object.entries(machines)) {
+          if (!keys.has(key)) { delete machines[key]; changed = true; continue; }
+          const rows = filterInventoryConsoles(entry.page.rows, includesConsole);
+          if (rows !== entry.page.rows) { entry.page = { ...entry.page, rows }; changed = true; }
+        }
+        return changed;
+      };
+      if (!filter(parseCache(await readPrivateJson(file)))) return;
+      await withProcessLock(root, 'remote-agents', async () => {
+        await inspect();
+        const machines = parseCache(await readPrivateJson(file));
+        if (filter(machines)) await writePrivateJson(file, { version: 1, machines });
+      });
+    },
     async writeCache(key, page, updatedAt) {
       const checked = parseCachedSnapshot(page);
       if (key !== checked.machineKey || updatedAt !== checked.updatedAt) throw new HerdrError('invalid-pane-cache', 'Inventory cache identity differs');

@@ -185,6 +185,7 @@ export async function ensureAgentConsole(request: AgentConsoleLaunch, hc: HcClie
 export interface PaneConsoleDiscoveryPorts {
   hc: HcClient;
   validateOwner(owner: Owner): Promise<boolean>;
+  includesMachine?(machine: MachineName): boolean;
   ownsRun(owner: Owner, runId: RunId): Promise<boolean>;
   /** Read bounded terminal facts through the selected immutable core identity. */
   readFacts(address: TerminalAddress): Promise<PaneTerminalFacts>;
@@ -200,6 +201,7 @@ export function createPaneConsoleDiscovery(ports: PaneConsoleDiscoveryPorts): (o
         const labels = candidate.labels;
         if (labels[HERDR_LABELS.kind] !== HERDR_KINDS.remoteConsole || labels[HERDR_LABELS.session] !== owner.sessionId || candidate.state !== 'live') continue;
         const runId = labels[HERDR_LABELS.run] as RunId | undefined, on = labels[HERDR_LABELS.machine] as MachineName;
+        if (ports.includesMachine && !ports.includesMachine(on)) continue;
         if (runId && !await ports.ownsRun(owner, runId)) return null;
         const actualOwner = { ...owner, ...(runId ? { runId } : {}) };
         const key = consoleKey(actualOwner, on), consoleId = consoleIdAtSource(key, actualOwner, on);

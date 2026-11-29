@@ -372,7 +372,8 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
   const paneRuntime = () => panes ??= (async () => {
     const request = await readRequest();
     const endpointBytes = await readFile(join(packageRoot, 'dist/herdr/pane-endpoint.mjs'));
-    return createPaneRuntime({ config: request.config, hc: client(request), packageRoot, env, endpointBytes });
+    return createPaneRuntime({ config: request.config, hc: client(request), packageRoot, env, endpointBytes,
+      readSourceConfig: async () => parseHerdrConfig(JSON.parse(await readFile(request.configPath, 'utf8'))) });
   })();
   const warnedConfig = new Set<string>();
   const clients = new Map<string, ReturnType<typeof createHcClient>>();
@@ -832,17 +833,24 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
     inspect: async (item, _request, runtimeAvailability) => {
       const failure = (code: string, message: string, repair = 'Run setup from a plain shell with the selected configuration.') => ({ failures: [{ item, code, message, repair }] });
       if (item === 'pane-core') {
-        const status = object(await invokeCli(request.config.core.binary, ['server', 'status', '--json'], env));
-        if (typeof status.version !== 'string' || !paneCoreVersionSupported(status.version)) return failure('pane-core-version', 'Pane support requires the proved hc floor 0.1.16 or newer.', 'Deploy a compatible hc and rerun doctor.');
-        const inventory = object(await invokeCli(request.config.core.binary, ['machine', 'ls', '--json'], env));
-        if (!Array.isArray(inventory.machines)) return { failures: [], warnings: [{ item, code: 'inspection-unavailable', message: 'Execution core versions could not be inspected.', repair: 'Reconnect the configured execution cores and rerun doctor.' }] };
-        let unknown = false;
-        for (const configured of request.config.machines) {
-          const matches = inventory.machines.map(value => object(value)).filter(machine => machine.state === 'connected' && [configured.name, ...configured.aliases].includes(String(machine.name)));
-          if (matches.length !== 1 || typeof matches[0].version !== 'string') { unknown = true; continue; }
-          if (!paneCoreVersionSupported(matches[0].version)) return failure('pane-core-version', 'A configured execution core is below the proved hc floor.', 'Deploy a compatible hc and rerun doctor.');
+        const repair = 'Deploy a compatible hc and rerun doctor.';
+        if (request.config.paneSource !== false) {
+          const status = object(await invokeCli(request.config.core.binary, ['server', 'status', '--json'], env));
+          if (typeof status.version !== 'string' || !paneCoreVersionSupported(status.version)) return failure('pane-core-version', 'Local pane support requires hc 0.1.16 or newer.', repair);
         }
-        return { failures: [], ...(unknown ? { warnings: [{ item, code: 'inspection-unavailable', message: 'Some configured core versions are unknown.', repair: 'Reconnect the configured execution cores and rerun doctor.' }] } : {}) };
+        const sources = request.config.machines.filter(machine => machine.paneSource === true);
+        if (!sources.length) return { failures: [] };
+        const inventory = object(await invokeCli(request.config.core.binary, ['machine', 'ls', '--json'], env));
+        const reconnect = 'Reconnect the configured pane sources and rerun doctor.';
+        if (!Array.isArray(inventory.machines)) return { failures: [], warnings: [{ item, code: 'inspection-unavailable', message: 'Pane source core versions could not be inspected.', repair: reconnect }] };
+        const machines = inventory.machines.map(value => object(value));
+        let unknown = false;
+        for (const configured of sources) {
+          const matches = machines.filter(machine => machine.state === 'connected' && ([configured.name, ...configured.aliases].includes(String(machine.name)) || Array.isArray(machine.aliases) && machine.aliases.includes(configured.name)));
+          if (matches.length !== 1 || typeof matches[0].version !== 'string') { unknown = true; continue; }
+          if (!paneCoreVersionSupported(matches[0].version)) return failure('pane-core-version', `${configured.name}: pane support requires hc 0.1.16 or newer.`, repair);
+        }
+        return { failures: [], ...(unknown ? { warnings: [{ item, code: 'inspection-unavailable', message: 'Some pane source core versions are unknown.', repair: reconnect }] } : {}) };
       }
       if (item === 'pane-capabilities') {
         try { return inspectPaneCommands(await invokeAppCli(request.config.app.binary, ['commands'], appEnv(request), undefined, undefined, { timeoutMs: 5000 })); }

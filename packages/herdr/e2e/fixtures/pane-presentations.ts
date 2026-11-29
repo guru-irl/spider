@@ -331,8 +331,8 @@ export async function preparePanePresentations(suite: Suite, options: { disconne
     agentDirectory: suite.directories.PI_CODING_AGENT_DIR, globalRoot: global, shellRc: join(suite.root, 'shellrc'), spaces: [], machines: [],
     limits: { auxiliaryPanes: 2, completedRows: 50, completedHours: 24 } };
   const config = parseHerdrConfig({ ...base, app: { binary: appBinary, home: suite.directories.HERDR_APP_HOME }, machines: [
-    { name: cores.machine, nodePath: sourceNode, aliases: [], runtime: { directory: join(suite.root, 'runtime'), cwd: null, commands: { shell: ['/bin/sh'] } } },
-    ...(options.disconnectedChoice ? [{ name: 'box-2.invalid', nodePath: sourceNode, aliases: [], runtime: { directory: join(suite.root, 'unreachable-runtime'), cwd: null, commands: { shell: ['/bin/sh'] } } }] : []),
+    { name: cores.machine, paneSource: true, nodePath: sourceNode, aliases: [], runtime: { directory: join(suite.root, 'runtime'), cwd: null, commands: { shell: ['/bin/sh'] } } },
+    ...(options.disconnectedChoice ? [{ name: 'box-2.invalid', paneSource: true, nodePath: sourceNode, aliases: [], runtime: { directory: join(suite.root, 'unreachable-runtime'), cwd: null, commands: { shell: ['/bin/sh'] } } }] : []),
   ] });
   const remoteConfig = parseHerdrConfig({ ...base, mode: 'core-only', globalRoot: remoteRoot, machines: [] });
   await writeFile(join(global, 'herdr/config.json'), JSON.stringify(config), { mode: 0o600 });

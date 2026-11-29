@@ -241,9 +241,9 @@ Common defaults include `organism.enabled:true`, `subagents.childMode:"rpc"`, an
 
 `ui.intro` sets the opening animation when the startup header next appears:
 
-- `spin` (default): a tiny purple spider spins a white web and climbs out.
+- `spin` (default): a tiny purple spider spins a white web and rests at its center.
 - `counterweight`: Hinge drops, swings, and settles on its thread.
-- `weave`: the white web grows from its center without a spider.
+- `weave`: the white web grows from its center, then a purple spider appears there.
 
 The animation appears to the right of the intro text, or below it in narrow terminals. With reduced motion, the header shows the selected animation's final frame immediately.
 

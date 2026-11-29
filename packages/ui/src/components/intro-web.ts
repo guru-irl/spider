@@ -85,10 +85,8 @@ const spinFrames: Animation = ({ spokes, innerRings, rim, finished }) => {
       hold(edges.at(-1)![1].to);
     }
   }
-  for (const y of [north[1], 5, 1]) {
-    const spider = [HUB[0], y] as const;
-    hold(spider, silk(spider));
-  }
+  // Return down the north spoke before settling at the hub.
+  for (const fraction of [0.25, 0.5, 0.75]) hold(pointAt(north, HUB, fraction));
   frames.push({ at: frames.length * FRAME_MS, strands: finished });
   return frames;
 };
@@ -154,7 +152,10 @@ function webArt(animation: Animation): IntroArt {
   return {
     frames,
     // The full 47-dot diameter needs 24 cells. Both sizes use the same timeline.
-    draw: (theme, width, index) => drawFrame(theme, width, (width > WIDE_RADIUS ? frames : compactFrames)[index]!),
+    draw: (theme, width, index) => {
+      const frame = (width > WIDE_RADIUS ? frames : compactFrames)[index]!;
+      return drawFrame(theme, width, index === frames.length - 1 ? { ...frame, spider: HUB } : frame);
+    },
   };
 }
 

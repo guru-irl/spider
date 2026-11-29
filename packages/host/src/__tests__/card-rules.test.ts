@@ -177,8 +177,10 @@ for (const fixture of fixtures) {
             check("title follows top edge", Boolean(title));
           }
           else check("title starts at top", titleIndex === 0, `${titleIndex} blank rows`);
-          const body = plain.slice(titleIndex + 1, fixture.notification ? -1 : undefined);
-          if (!fixture.callDetails && !fixture.callOnly) check("blank-under-title", Boolean(body[0]));
+          const afterTitle = plain.slice(titleIndex + 1, fixture.notification ? -1 : undefined);
+          if (fixture.notification && afterTitle.length) check("one row after title", afterTitle[0] === "" && Boolean(afterTitle[1]));
+          const body = fixture.notification ? afterTitle.slice(1) : afterTitle;
+          if (!fixture.callDetails && !fixture.callOnly && !fixture.notification) check("raw renderer has no shell gap", Boolean(body[0]));
           if (fixture.callDetails) {
             const gap = body.indexOf("");
             check("call separator", fixture.callOnly ? gap === -1 : gap > 0 && Boolean(body[gap + 1]));

@@ -370,7 +370,8 @@ it("draws half edges in the custom-message color without a filled edge row", asy
   const rows = render({ details: { from: local, message } }, { expanded: false, outputPad: 1 }, theme).render(42);
   expect(rows[0]).toBe(`▖\x1b[38;2;16;16;18m${"▄".repeat(41)}\x1b[39m`);
   expect(rows[1]).toMatch(/^▌\x1b\[48;2;16;16;18m ◆  intercom/u);
-  expect(rows[2]).toMatch(/^▌\x1b\[48;2;16;16;18m {4}First line Second line/u);
+  expect(rows[2]).toMatch(/^▌\x1b[\s\S]*m +\x1b\[49m$/u);
+  expect(rows[3]).toMatch(/^▌\x1b\[48;2;16;16;18m {4}First line Second line/u);
   expect(rows.at(-1)).toBe(`▘\x1b[38;2;16;16;18m${"▀".repeat(41)}\x1b[39m`);
 });
 

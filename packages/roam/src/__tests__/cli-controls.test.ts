@@ -9,6 +9,7 @@ import { disabledIntercom, type Outcome } from "../contracts";
 import * as remoteObservations from "../remote-observations";
 import * as diagnostics from "../diagnostics";
 import * as launchd from "../launchd";
+import * as hubService from "../hub-service-diagnostics";
 import { peerEnabledDiagnostics, setEnrolledPeerEnabled } from "../peer-enabled";
 import { openJournal } from "../journal";
 import { isRevoked } from "../revocation";
@@ -795,12 +796,38 @@ it("enabled doctor summarizes an absent move-binding inventory once", async () =
   expect(f.out.join("")).not.toContain("adapter-unbound:");
 }, 5000);
 
-it("enabled doctor does not claim intercom move readiness when federation is disabled", async () => {
+it("enabled v0 doctor accepts empty direct routes and still blocks real legacy and DB problems", async () => {
   const f = await fixture(HUB, undefined, false), file = join(f.root, "roam/config.json");
   const config = JSON.parse(readFileSync(file, "utf8")); config.peers = []; writeFileSync(file, JSON.stringify(config), { mode: 0o600 });
-  vi.spyOn(localDiagnostics, "runLocalDoctor").mockResolvedValue({ enabled: true, diagnostics: [], consumers: [] });
-  expect(await f.invoke(["roam", "doctor"])).toBe(1);
-  expect(f.out.join("")).toContain("intercom-move-port-unavailable");
+  writeFileSync(join(f.root, "roam/intercom-v0.json"), JSON.stringify({ version: 1, sendTo: [], acceptFrom: [] }), { mode: 0o600 });
+  const herdr = join(f.root, "herdr"), agentDir = join(f.root, "agent");
+  mkdirSync(herdr, { mode: 0o700 }); vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
+  writeFileSync(join(herdr, "config.json"), JSON.stringify({ mode: "core-only", enabled: true,
+    core: { binary: "/fixture/hc", config: "/fixture/core.toml" }, globalRoot: f.root, agentDirectory: agentDir,
+    shellRc: "/fixture/.zshrc", machines: [] }), { mode: 0o600 });
+  const dbPath = join(f.root, "spider.db"), global = openDb(dbPath);
+  try { migrate(global, "global", { machineId: HUB, globalRoot: f.root }); } finally { global.close(); }
+  // Use real inventory and DB reads, not system-wide launchctl or sqlite CLI probes.
+  vi.spyOn(hubService, "inspectHubService").mockResolvedValue({ running: true, socketAvailable: true, lastExitCode: null });
+  vi.spyOn(diagnostics, "doctorLocal").mockResolvedValue([]);
+  const call = async () => {
+    f.out.length = 0;
+    const code = await f.invoke(["roam", "doctor", "--json"]);
+    return { code, report: JSON.parse(f.out.join("")) };
+  };
+  const ready = await call();
+  expect(ready).toMatchObject({ code: 0, report: { reason: "doctor-complete", value: { enabled: true } } });
+  expect(ready.report.value.diagnostics).toContainEqual(expect.objectContaining({ reason: expect.stringMatching(/^legacy-upgrade-ready:/) }));
+  const journal = openJournal(join(f.root, "roam/journal.db"));
+  journal.begin({ id: "old-move", kind: "move", machineId: HUB, expectedEpoch: 1, args: {} });
+  const legacy = await call();
+  expect(legacy.code).toBe(1);
+  expect(legacy.report.value.diagnostics).toContainEqual(expect.objectContaining({ severity: "block", reason: expect.stringMatching(/^legacy-upgrade-blocked:/) }));
+  const db = openDb(dbPath);
+  try { db.pragma("user_version = 15"); } finally { db.close(); }
+  const schema = await call();
+  expect(schema.code).toBe(1);
+  expect(schema.report.value.diagnostics).toContainEqual(expect.objectContaining({ severity: "block", reason: expect.stringMatching(/^global: core schema 15 /) }));
 }, 5000);
 
 it("doctor JSON returns its real report rows instead of scraping selected stdout lines", async () => {

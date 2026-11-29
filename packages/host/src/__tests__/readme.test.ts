@@ -69,6 +69,22 @@ describe('README contracts', () => {
     }
   });
 
+  it.each(['README.md', 'docs/reference.md'])('lets GitHub wrap the prose in %s', source => {
+    // Each paragraph and list item is one source line; GitHub wraps it.
+    const block = /^\s*(?:#|\||<|!\[|>)/;
+    const item = /^\s*(?:[-*+]|\d+[.)])\s+/;
+    const wrapped: string[] = [];
+    let fenced = false;
+    let previous = '';
+    readFileSync(join(root, source), 'utf8').split('\n').forEach((line, index) => {
+      if (/^\s*(?:```|~~~)/.test(line)) { fenced = !fenced; previous = ''; return; }
+      const prose = !fenced && line.trim() !== '' && !block.test(line) && !item.test(line);
+      if (prose && previous) wrapped.push(`${source}:${index + 1}`);
+      previous = !fenced && line.trim() !== '' && !block.test(line) ? line : '';
+    });
+    expect(wrapped).toEqual([]);
+  });
+
   it('keeps documentation assets out of the npm package', () => {
     expect(existsSync(join(root, 'docs/assets/spider-mark-dark.svg'))).toBe(true);
     expect(existsSync(join(root, 'docs/assets/spider-mark-light.svg'))).toBe(true);

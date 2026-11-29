@@ -423,8 +423,8 @@ export async function closePaneScenario(mode: 'fake' | 'hc', pane: 'observer' | 
     expect((await get(original.address)).state).toBe('live');
     const id = (pane === 'console' ? `console:${target!.address}` : target!.labels['spider.job']) as never;
     const opened = await f.ipc!.openJob(id);
+    if (!opened.ok || opened.op !== 'openJob') throw new Error(`openJob returned ${JSON.stringify(opened)}`);
     expect(opened).toMatchObject({ ok: true, op: 'openJob' });
-    if (!opened.ok || opened.op !== 'openJob') throw new Error('Observer did not open');
     const viewer = await get(opened.viewer);
     expect(viewer.labels).toMatchObject({ 'spider.kind': 'remote-observer', 'spider.machine': 'remote.invalid' });
     expect(viewer.parent).toBeNull();

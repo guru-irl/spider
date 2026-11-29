@@ -56,7 +56,9 @@ skipped jobs and requires both test runners to use identical manifests.
 Only `ci.yml` runs automatically on PRs. PR runs never start the twelve-shard
 matrix, Chrome, Herdr confidence utilities, packed acceptance, or headless
 stories. Selector probes, historical replays, and measurement cohorts also stay
-off the PR critical path.
+off the PR critical path. Dispatch `lockfile.yml` on the default branch to
+produce lockfile changes and audit reports as a `lockfile` artifact. It does not
+push changes.
 
 Before **every merge**, dispatch the full CI workflow on the PR head branch:
 

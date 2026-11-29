@@ -49,6 +49,6 @@ describe("skills-dir", () => {
   it("contributeSkillPaths appends the project tier when .spider/skills exists", () => {
     const cwd = testScratchPath( `withskills-${process.pid}`);
     fs.mkdirSync(projectSkillsDir(cwd), { recursive: true });
-    expect(contributeSkillPaths(cwd)).toEqual([baselineSkillsDir(), path.resolve("packages/pstack/skills"), path.resolve("packages/intercom/skills"), path.resolve("skills/setup-spider"), path.resolve("packages/superpowers/spider-skills"), projectSkillsDir(cwd)]);
+    expect(contributeSkillPaths(cwd, true)).toEqual([baselineSkillsDir(), path.resolve("packages/pstack/skills"), path.resolve("packages/intercom/skills"), path.resolve("skills/setup-spider"), path.resolve("packages/superpowers/spider-skills"), projectSkillsDir(cwd)]);
   });
 });

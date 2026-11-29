@@ -9,6 +9,7 @@ import { stripVTControlCharacters } from "node:util";
 import spiderExtension from "../extension";
 import { createHostSessionFixture, hostUnitPorts } from "../__tests__/fixtures/pi-events";
 import { accentFixtureTheme } from "../__tests__/fixtures/accent-theme";
+import { renderSpiderResult } from "../render-result";
 import { executeDecisionAction } from "./actions";
 import { openDecisionStore } from "./store";
 
@@ -102,11 +103,11 @@ describe("registered decision actions", () => {
     expect(text(posted)).toContain("Posted D1");
     expect(text(posted)).not.toContain("\x1b");
     expect(plain(h.tool.renderCall(post, theme, {}).render(90))).toMatch(/ask.*post/);
-    expect(plain(h.tool.renderResult(posted, { expanded: true }, theme, { args: post }).render(90))).toContain("Posted D1");
+    expect(plain(h.tool.renderResult(posted, { expanded: true }, theme, { args: post }).render(90))).toContain("D1 posted · Cache strategy");
     const listed = await h.run(list);
     expect(listed.details).toMatchObject({ open: [{ id: "D1", why: validWhy, options }], closed: [] });
     expect(text(listed)).toContain(validWhy);
-    expect((await h.run({ ...update, question: "Use a cache?" })).details).toEqual({ id: "D1", state: "open" });
+    expect((await h.run({ ...update, question: "Use a cache?" })).details).toMatchObject({ id: "D1", state: "open" });
     openProjectStore(h.id).answer({ id: "D1", revision: 2, answer: { kind: "options", labels: ["Write-through"] }, note: "Keep counts fresh." });
     expect((await h.run(list)).details).toEqual({ open: [], closed: [{ id: "D1", title: "Cache strategy", state: "answered", answer: { kind: "options", labels: ["Write-through"] }, note: "Keep counts fresh." }] });
     expect((await h.run(post)).details).toMatchObject({ id: "D2" });
@@ -119,6 +120,49 @@ describe("registered decision actions", () => {
     const viewed = await h.run(view);
     expect(text(viewed)).toContain("Measure writes");
     expect(plain(h.tool.renderResult(viewed, { expanded: true }, theme, { args: view }).render(90))).toContain("Cache planning");
+  });
+
+  it("renders status set and view at the detail column and wraps expanded bullets under their text", async () => {
+    const h = mounted();
+    await h.start();
+    vi.spyOn(Date, "now").mockReturnValue(3_600_000);
+    try {
+      const args = { ...status, done: ["Collected a sample"], now: ["Measure cache reads across every region"], risks: ["Cold start"] };
+      const saved = await h.run(args);
+      expect(text(saved)).toMatch(/^Saved status report 1\.\nCache planning\nDone:/u);
+      const body = (result: Result, args: Record<string, unknown>, expanded: boolean, width = 90) =>
+        renderSpiderResult(result, { expanded }, accentFixtureTheme(), { args, iconStyle: "nerd" }).render(width);
+      expect(plain(body(saved, args, false))).toBe("    report 1 · Cache planning\n    1 done · 1 now · 1 next");
+      const expanded = body(saved, args, true, 36);
+      expect(plain(expanded)).toBe([
+        "    report 1 · Cache planning", "    1 done · 1 now · 1 next", "    Done", "    · Collected a sample", "    Now",
+        "    · Measure cache reads across", "      every region", "    Next", "    · Choose a strategy", "    Risks", "    · Cold start",
+      ].join("\n"));
+      const colors = accentFixtureTheme();
+      expect(expanded[1]).toContain(colors.fg("muted", "1 done · 1 now · 1 next"));
+      expect(expanded[2]).toContain(colors.fg("muted", "Done"));
+      vi.mocked(Date.now).mockReturnValue(3_600_000 + 720_000);
+      expect(plain(body(await h.run(view), view, false))).toBe("    report 1 · Cache planning · 12m ago\n    1 done · 1 now · 1 next");
+    } finally { vi.mocked(Date.now).mockRestore(); }
+  });
+
+  it("renders decision receipts, the stored recommendation, and one row per listed decision", async () => {
+    const h = mounted();
+    await h.start();
+    const args = { ...post, recommended: { label: "Write-through", reason: "Fresher counts." }, waiting: true };
+    const body = (result: Result, args: Record<string, unknown>, expanded = false) =>
+      plain(renderSpiderResult(result, { expanded }, theme, { args, iconStyle: "text" }).render(90));
+    const posted = await h.run(args);
+    expect(body(posted, args)).toBe("   D1 posted · Cache strategy · waiting");
+    expect(body(posted, args, true)).toBe([
+      "   D1 posted · Cache strategy · waiting", "   · Write-through (recommended): Update the cache on each write.",
+      "   · No cache: Read the current value on every request.",
+    ].join("\n"));
+    const revised = { ...update, title: "Revised strategy" };
+    expect(body(await h.run(revised), revised, true)).toContain("D1 updated · Revised strategy · waiting\n   · Write-through (recommended)");
+    await h.run({ ...post, title: "Separate decision" });
+    expect(body(await h.run({ ...withdraw, id: "D2" }), withdraw, true)).toBe("   D2 withdrawn");
+    expect(body(await h.run(list), list, true)).toBe("   D1 open · Revised strategy · waiting\n   D2 withdrawn · Separate decision");
   });
 
   it("refuses child and no-answer UI without writing", async () => {
@@ -292,5 +336,29 @@ describe("registered decision actions", () => {
     const db = openDbAt(projectDbPath(), "worktree");
     try { db.exec("UPDATE status_reports SET report_json = 'not-json'"); } finally { db.close(); }
     expect(text(await h.run(view))).toContain("/doctor");
+  });
+});
+
+describe("older decision and status tool results", () => {
+  const body = (args: unknown, text: string, details?: unknown, expanded = false) => plain(renderSpiderResult({
+    content: [{ type: "text", text }], details,
+  }, { expanded }, theme, { args, iconStyle: "nerd" }).render(100));
+
+  it("parses known receipts and reports without inventing timestamps or fields", () => {
+    expect(body(post, "Posted D9: Choose a cache", { id: "D9", state: "open" }, true)).toBe("    D9 posted · Choose a cache");
+    expect(body(withdraw, "Withdrew D9: Choose a cache\nReason: Moved to a new branch.")).toBe("    D9 withdrawn");
+    expect(body(status, "Saved status report 7.\nCache planning\nNow:\n- Measure writes\nNext:\n- Compare options"))
+      .toBe("    report 7 · Cache planning\n    0 done · 1 now · 1 next");
+    expect(body(view, "Cache planning\nNow:\n- Measure writes\nNext:\n- Compare options"))
+      .toBe("    report · Cache planning\n    0 done · 1 now · 1 next");
+    expect(body(list, "Open decisions (1)\n\nD1: Choose a cache\nWhy: Compare approaches.\nQuestion: Which strategy?\n- A: Try cache.\nMulti-select: no. Waiting: yes.\n\nClosed decisions\n\nD2: Older decision (withdrawn)\nReason: No longer needed."))
+      .toBe("    D1 open · Choose a cache · waiting\n    D2 withdrawn · Older decision");
+  });
+
+  it("keeps unfamiliar text readable and indented without terminal controls", () => {
+    expect(body(status, "Unknown format\n\x1b]0;ignored title\x07Still shown.", { report: { now: null } }, true))
+      .toBe("    Unknown format\n    Still shown.");
+    expect(body(post, "Posted D9: Unexpected extra line\nNot a trusted receipt.", { id: "D8", state: "open" }))
+      .toBe("    Posted D9: Unexpected extra line\n    Not a trusted receipt.");
   });
 });

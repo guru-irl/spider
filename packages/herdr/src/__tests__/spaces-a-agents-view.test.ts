@@ -392,15 +392,14 @@ it('0.1.13: defers machine observation until the first tick while remote focus w
 });
 
 for (const version of ['0.1.13', '0.1.16'] as const) {
-  it(`${version}: displays an accessible unreachable icon in the working status slot`, () => {
+  it(`${version}: displays an accessible unreachable moon in the idle status slot`, () => {
     const test = fixture(version);
     const unreachable = test.view.status(palette, { status: 'unreachable', address: 'away' }, false);
-    const node = all(unreachable).find(item => item.svg === 'mods/spider-agents/unreachable.svg')!;
+    const node = all(unreachable).find(item => item.children.includes('\uE3E3'))!;
     expect(node).toBeDefined();
-    const spinner = all(test.view.status(palette, { status: 'working', address: 'running' }, false)).find(item => call(item, 'frames'))!;
-    for (const [name, value] of [['size', 12], ['mx', 1]] as const) {
-      expect(call(node, name)).toEqual([value]);
-      expect(call(node, name)).toEqual(call(spinner, name));
+    const idle = all(test.view.status(palette, { status: 'idle', address: 'idle' }, false)).find(item => item.children.includes('\uE3E3'))!;
+    for (const name of ['size', 'mx', 'font_family', 'text_size', 'line_height'] as const) {
+      expect(call(node, name)).toEqual(call(idle, name));
     }
     expect(call(node, 'flex_none')).toEqual([]);
     expect(call(node, 'text_color')).toEqual([palette.dim]);
@@ -423,7 +422,7 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     for (const id of ['sub-console:box-5.invalid/console-away', 'sub-away-run']) {
       const row = byId(root, id)!;
       expect(row, id).toBeDefined();
-      expect(row.children.flatMap(all).filter(node => node.svg === 'mods/spider-agents/unreachable.svg')).toHaveLength(1);
+      expect(row.children.flatMap(all).filter(node => node.children.includes('\uE3E3') && call(node, 'accessibility_label')?.[0] === 'Unreachable')).toHaveLength(1);
       expect(row.children.flatMap(all).flatMap(node => node.children)).not.toContain('Unreachable');
     }
   });

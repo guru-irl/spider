@@ -104,8 +104,12 @@ jobs:
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
-          if [ -n "$RELEASE_TAG" ]; then node scripts/release/stamp.mjs apply "$RELEASE_TAG"; fi
           export TMPDIR="$PWD/.spider/scratch/tmp"
+          if [ -n "$RELEASE_TAG" ]; then
+            node scripts/release/stamp.mjs apply "$RELEASE_TAG"
+            node scripts/release/shrinkwrap.mjs
+            export REQUIRE_RELEASE_SHRINKWRAP=true
+          fi
           export npm_config_foreground_scripts=false npm_config_pack_destination="$PWD/.spider/scratch/packaging"
           npm pack --json --ignore-scripts | node -e "require('./scripts/check-package-files.cjs')"
           TARBALL=$(node -e "process.stdout.write(JSON.parse(require('node:fs').readFileSync('.spider/scratch/packaging/pack.json', 'utf8'))[0].filename)")

@@ -16,6 +16,7 @@ process.stdin.on('data', chunk => { input += chunk; }).on('end', () => {
     'README.md', 'LICENSE', 'NOTICE.md', 'packages/context/LICENSE', 'packages/pstack/LICENSE', 'packages/intercom/LICENSE', 'packages/intercom/ORIGIN.md', 'scripts/intercom-switchover.mjs', ...skills];
   if (!files.some(file => /^dist\/dashboard\/assets\/[\w-]+-[\w-]{8,}\.js$/.test(file)) || !files.some(file => /^dist\/dashboard\/assets\/[\w-]+-[\w-]{8,}\.css$/.test(file))) throw new Error('dashboard JS/CSS missing');
   if (files.some(file => file.startsWith('dist/') && (file.endsWith('.map') || file.includes('states')))) throw new Error('development dashboard files in tarball');
+  if (process.env.REQUIRE_RELEASE_SHRINKWRAP === 'true') required.push('npm-shrinkwrap.json');
   const missing = required.filter(file => !files.includes(file));
   if (missing.length) { console.error(`::error::missing from tarball: ${missing.join(', ')}`); process.exitCode = 1; return; }
   if (pack.filename) {

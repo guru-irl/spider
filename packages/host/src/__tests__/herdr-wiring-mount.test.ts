@@ -232,22 +232,28 @@ it('composed host calls real transcript and command ports without editor input',
     expect(f.opened).toEqual(['agents', 'todos', 'usage', 'memory', 'triggers']);
     // Observe the real terminal's status writes so the ping follows the refresh.
     let terminalStatus = f.terminal.programStatus;
-    let onStatus: ((status: { state: string }) => void) | undefined;
+    type Status = { state: string; message?: string };
+    let onStatus: ((status: Status | undefined) => void) | undefined;
     Object.defineProperty(f.terminal, 'programStatus', {
       configurable: true,
       get: () => terminalStatus,
       set: status => { terminalStatus = status; onStatus?.(status); },
     });
-    const statusChanged = (state: string) => new Promise<void>(resolve => {
-      onStatus = status => { if (status?.state === state) { onStatus = undefined; resolve(); } };
+    const waitForStatus = (matches: (status: Status) => boolean) => new Promise<void>(resolve => {
+      onStatus = status => { if (status && matches(status)) { onStatus = undefined; resolve(); } };
+      onStatus(terminalStatus);
     });
-    const working = statusChanged('working');
+    const runningChild = waitForStatus(status => status.message === '1 subagent running');
     emitStatus(f.db, { runId: run.id, sessionId: f.owner!.sessionId, status: 'running' });
-    await working;
-    const done = statusChanged('done');
+    await runningChild;
+    expect(await f.ipc!.ping()).toMatchObject({ ok: true, status: { native: 'done', effective: 'done', message: '1 subagent running' } });
+    f.terminal.setProgramStatus({ state: 'working' });
+    expect(await f.ipc!.ping()).toMatchObject({ ok: true, status: { native: 'working', effective: 'working' } });
+    f.terminal.setProgramStatus({ state: 'done' });
+    const finishedChild = waitForStatus(status => status.message === undefined);
     f.store.finish(run.id, { status: 'done', result: 'observed result' });
     emitStatus(f.db, { runId: run.id, sessionId: f.owner!.sessionId, status: 'done' });
-    await done;
+    await finishedChild;
     expect(await f.ipc!.steerRun(run.id as never, 'next case')).toMatchObject({ ok: true, acknowledgement: { delivery: 'refused' } });
     expect(await f.ipc!.ping()).toMatchObject({ ok: true, status: { effective: 'done' } });
     await subscription.dispose();

@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { loadSkillsFromDir, parseFrontmatter } from '@earendil-works/pi-coding-agent';
 import { describe, expect, it } from 'vitest';
 
 const root = resolve(import.meta.dirname, '../../../..');
@@ -25,6 +26,29 @@ describe('README contracts', () => {
   it('installs the named latest release and links to the full instructions', () => {
     expect(readme).toContain(`pi install ${latest}`);
     expect(readme).toMatch(/\]\(docs\/reference\.md#install-update-and-remove\)/);
+  });
+
+  it('ships a portable setup skill with the README install command and prompt', () => {
+    const skillPath = 'skills/setup-spider/SKILL.md';
+    const skillFile = join(root, skillPath);
+    expect(existsSync(skillFile), skillPath).toBe(true);
+    const skill = readFileSync(skillFile, 'utf8');
+    expect(skill).toMatch(/^---\n[\s\S]*?\n---\n/);
+    const { frontmatter } = parseFrontmatter(skill);
+    expect(Object.keys(frontmatter).sort()).toEqual(['description', 'name']);
+    expect(frontmatter.name).toBe('setup-spider');
+    expect(frontmatter.description).toMatch(/^Use when .+/);
+    const loaded = loadSkillsFromDir({ dir: dirname(skillFile), source: 'test' });
+    expect(loaded.diagnostics).toEqual([]);
+    expect(loaded.skills.map(item => item.name)).toEqual(['setup-spider']);
+    const installCommand = readme.match(/^\s*(pi install npm:@guru-irl\/spider@\S+)$/m)?.[1];
+    expect(installCommand).toBeDefined();
+    expect(skill.split('\n')).toContain(installCommand);
+    const prompt = `https://raw.githubusercontent.com/guru-irl/spider/main/${skillPath}`;
+    expect(readme).toContain(prompt);
+    expect(readFileSync(join(root, 'docs/reference.md'), 'utf8')).toContain(prompt);
+    const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+    expect(manifest.pi.skills).toContain('./skills/setup-spider');
   });
 
   it('gives matching install, update, and removal commands for both release URLs', () => {
@@ -93,6 +117,7 @@ describe('README contracts', () => {
     const pack = execFileSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], { cwd: root, encoding: 'utf8', env: { ...process.env, npm_config_cache: directory }, timeout: 60_000 });
     const files = JSON.parse(pack)[0].files.map((file: { path: string }) => file.path) as string[];
     expect(files).toContain('README.md');
+    expect(files).toContain('skills/setup-spider/SKILL.md');
     expect(files.filter(file => file.startsWith('docs/assets/'))).toEqual([]);
   });
 });

@@ -48,13 +48,21 @@ describe("Intro web artwork", () => {
     expect(start).toContain(`\x1b[38;2;${purple}m⢮`);
     const frames = SPIN.frames.flatMap((_, i) => SPIN.draw(theme, 30, i));
     expect(new Set(colors(frames))).toEqual(new Set([silk, web, white, purple]));
-    expect(new Set(colors(final(SPIN, 30)))).toEqual(new Set([web, white]));
+    expect(new Set(colors(final(SPIN, 30)))).toEqual(new Set([web, white, purple]));
   });
 
-  it("uses the same white strands in weave without a spider or dragline", () => {
-    const frames = WEAVE.frames.flatMap((_, i) => WEAVE.draw(theme, 30, i));
+  it("weaves white strands without a spider or dragline before the final frame", () => {
+    const frames = WEAVE.frames.slice(0, -1).flatMap((_, i) => WEAVE.draw(theme, 30, i));
     expect(new Set(colors(frames))).toEqual(new Set([web, white]));
-    expect(final(WEAVE, 30)).toEqual(final(SPIN, 30));
+  });
+
+  it.each([[40, 19], [30, 14], [25, 11], [20, 9]])("rests the same spider at the hub of the %i-cell web", (width, left) => {
+    const spin = final(SPIN, width);
+    expect(final(WEAVE, width)).toEqual(spin);
+    const sprite = spin.flatMap((row, y) =>
+      [...row.matchAll(/\x1b\[38;2;189;147;249m([\u2801-\u28ff])/gu)].map(match =>
+        [stripTerminalSequences(row.slice(0, match.index)).length, y, match[1]]));
+    expect(sprite).toEqual([[left, 7, "⡵"], [left + 1, 7, "⢮"]]);
   });
 
   it.each([[40, 47], [30, 47], [25, 47], [24, 47], [23, 37], [20, 37]])(

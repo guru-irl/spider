@@ -22,12 +22,14 @@ export function assignSpaceIdentities(spaces) {
 }
 
 export function threadKeylines(div, lines, height = 26, { start = 0, x = 24, first = 7 } = {}) {
+  const paint = element => element.absolute().bg("#3a3a3d");
+  const elbow = height / 2 - 0.5;
   return lines.flatMap((line, depth) => {
     const left = x + depth * 26 - 0.5;
     const segments = [];
-    // A one-pixel box with only a left border can disappear in GPUI's quad shader.
-    if (line === "│" || line === "├") segments.push(div().absolute().left(left).top(start).bottom(0).w(1).bg("#3a3a3d").border_l(1).border_color("#3a3a3d"));
-    if (line === "└" || line === "├") segments.push(div().absolute().left(left).top(start).w(26 - first + 0.5).h(height / 2 - start + 0.5).border_l(1).border_b(1).rounded_bl(6).border_color("#3a3a3d"));
+    if (line === "│" || line === "├") segments.push(paint(div()).left(left).top(start).bottom(0).w(1));
+    if (line === "└" && start <= elbow) segments.push(paint(div()).left(left).top(start).w(1).h(elbow - start + 1));
+    if (line === "└" || line === "├") segments.push(paint(div()).left(left).top(elbow).w(26 - first + 0.5).h(1));
     return segments;
   });
 }

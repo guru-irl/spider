@@ -1,6 +1,6 @@
 # Using spider
 
-- Start with the [README](../../README.md) for installation and the list of actions.
+- Start with the [README](../../README.md#install) for installation. See the [usage reference](../reference.md#usage-reference) for the full list of actions.
 - Run `/doctor` after you install, rebuild, or update.
 - Ask the agent to use the single `spider` tool. The examples below are written as tool calls, not terminal commands.
 
@@ -26,13 +26,13 @@ If you linked a checkout before this feature, rerun `npm run link` or `npm run d
 - List and view label each skill's source as `bundled superpowers`, `bundled pstack`, or `project/agent-created`. If two sources share a name, both entries appear. Spider reads bundled skills from disk and never stores them as curation candidates.
 - `/doctor` reports each bundled skills folder it resolved and how many skills it holds.
 - Follow the skill's whole procedure, not only its summary.
-- [Data and privacy](../../README.md#data-and-privacy) covers the global managed instructions and where to keep personal notes.
+- [Data and privacy](../reference.md#data-and-privacy) covers the global managed instructions and where to keep personal notes.
 
 ## Execution
 
 - Use `exec` when a command might print a lot. Filter the output inside the script, so that only the text you select enters the model's context.
 - Execution is not an operating-system security boundary. Scripts can run commands with your user's permissions.
-- The built-in bash tool is blocked by default. The [user-only enforcement command](../../README.md#slash-commands-and-overlays) describes the local scope and how state is reported.
+- The built-in bash tool is blocked by default. The [user-only enforcement command](../reference.md#slash-commands-and-overlays) describes the local scope and how state is reported.
 - By design, the message that blocks bash does not explain how to turn enforcement off. It points the agent to spider execution.
 
 ```text

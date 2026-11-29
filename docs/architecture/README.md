@@ -266,13 +266,7 @@ that host registers:
 - On `resources_discover`, host contributes skill paths.
 - On compact and shutdown, host runs the organism drain.
 
-The second is a routing layer over every non-spider tool call. It scrubs
-secrets, scans for injection, and auto-indexes large output.
-[`feedback-and-learning-loops.md`](./feedback-and-learning-loops.md) describes
-both paths, together with the subagent and learning loops.
-Pi saves the injected global and repo memory in session files and can include it
-in HTML and JSONL exports. Read [Data and privacy](../../README.md#data-and-privacy)
-before you share transcripts.
+The second is a routing layer over every non-spider tool call. It scrubs secrets, scans for injection, and auto-indexes large output. [`feedback-and-learning-loops.md`](./feedback-and-learning-loops.md) describes both paths, together with the subagent and learning loops. Pi saves the injected global and repo memory in session files and can include it in HTML and JSONL exports. Read [Data and privacy](../reference.md#data-and-privacy) before you share transcripts.
 
 ## See also
 

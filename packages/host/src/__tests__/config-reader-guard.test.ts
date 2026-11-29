@@ -121,12 +121,12 @@ describe("configuration schema truthfulness", () => {
   });
 
   it("documents the actual selector and model-default override locations without obsolete shortcut references", () => {
-    const readme = readFileSync(resolve("README.md"), "utf8");
+    const reference = readFileSync(resolve("docs/reference.md"), "utf8");
     const guide = readFileSync(resolve("docs/dev-ui-testing.md"), "utf8");
     const store = readFileSync(resolve("packages/ui/src/agents/store.ts"), "utf8");
-    expect(readme).toContain("alt+shift+up");
-    expect(readme).toContain("control models clear");
-    expect(readme).toContain("ui.footer=false");
+    expect(reference).toContain("alt+shift+up");
+    expect(reference).toContain("control models clear");
+    expect(reference).toContain("ui.footer=false");
     expect(guide + store).not.toMatch(/ctrl\+shift\+g|Ctrl\+Shift\+G/);
     const subagents = readFileSync(resolve("packages/subagents/README.md"), "utf8");
     expect(subagents).not.toMatch(/agents grid/i);

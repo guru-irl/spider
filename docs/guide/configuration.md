@@ -68,7 +68,7 @@ same authentication options. Re-enable v0 locally on the destination when ready.
 - Only `memory.snapshotCharCap` supports the `"unlimited"` sentinel. If the global file has a cap, unsetting the snapshot cap writes `"unlimited"` in the chosen layer. This applies to both global and local unset.
 - Setting the snapshot cap to `"unlimited"` or to an empty string takes the same path as unset.
 - Other numeric keys and model references never get the sentinel.
-- The model-facing action rejects set and unset of `exec.enforce`, `subagents.extensions` and `subagents.profiles.reviewer.excludeTools` at every scope. To change `exec.enforce`, use the [user-only slash command](../../README.md#slash-commands-and-overlays). To change child extensions, edit the global file as described below.
+- The model-facing action rejects set and unset of `exec.enforce`, `subagents.extensions` and `subagents.profiles.reviewer.excludeTools` at every scope. To change `exec.enforce`, use the [user-only slash command](../reference.md#slash-commands-and-overlays). To change child extensions, edit the global file as described below.
 
 ## Validation
 
@@ -170,9 +170,9 @@ The live footer shows corrected credits without basis markers, then the billing 
 
 ## Reviewer and learner models
 
-- Sign in to the [default provider](../../README.md#requirements) with pi's `/login`, or use models from another provider you have signed in to.
-- To replace both reviewers and the learner, [set all three model keys](../../README.md#configuration). These keys are separate from `models.defaults` and from the active session model.
-- In the README example, replace `provider/model` with a catalog entry that `control models` shows and that pi can authenticate. If an auxiliary provider override exists, unset it or make it match the provider of the qualified model.
+- Sign in to the [default provider](../reference.md#requirements) with pi's `/login`, or use models from another provider you have signed in to.
+- To replace both reviewers and the learner, [set all three model keys](../reference.md#configuration). These keys are separate from `models.defaults` and from the active session model.
+- In the reference example, replace `provider/model` with a catalog entry that `control models` shows and that pi can authenticate. If an auxiliary provider override exists, unset it or make it match the provider of the qualified model.
 - Without credentials for the selected models, foreground memory saves report [review skipped](memory-and-learning.md#memory-scope-and-review). Learner skill reviews [retry and drop after three attempts](memory-and-learning.md#learner-review-queue). Background drains that have input fail model resolution, with no fallback, and after such a failure `/doctor` reports the enabled organism as unhealthy.
 - [Memory and learning](memory-and-learning.md) covers reviewer defaults, inline skill-review failures and how the learner model is selected.
 

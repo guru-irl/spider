@@ -1,0 +1,137 @@
+import { afterEach, expect, it, vi } from "vitest";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { openDb, openDbReadOnly } from "@spider/db-core";
+import { claimMachineIdentity, loadMachineIdentity } from "@spider/db-core/roam/machine";
+import * as hc from "@spider/herdr/client/hc";
+import type { CoreIdentity } from "@spider/herdr/contracts";
+import { installBoxEnrollment, setBoxRoamingEnabled } from "../enrollment";
+import { setupBox, setupHub } from "../setup";
+
+const HUB = "10000000-0000-4000-8000-000000000001", BOX = "10000000-0000-4000-8000-000000000002";
+const roots: string[] = [];
+afterEach(() => {
+  vi.restoreAllMocks();
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+function fixture() {
+  const scratch = resolve(".spider/scratch"); mkdirSync(scratch, { recursive: true });
+  const home = realpathSync(mkdtempSync(join(scratch, "setup-"))); roots.push(home);
+  const root = join(home, "spider"), agent = join(home, ".pi", "agent"), binary = join(home, "hc");
+  const env = { HOME: home, PI_CODING_AGENT_DIR: agent, XDG_CONFIG_HOME: join(home, "xdg") };
+  return { root, home, agent, binary, env, file: (name: string) => join(root, name) };
+}
+function json(file: string) { return JSON.parse(readFileSync(file, "utf8")); }
+function save(file: string, value: unknown) { writeFileSync(file, JSON.stringify(value), { mode: 0o600 }); }
+function assertDb(file: string, machineId: string) {
+  const db = openDbReadOnly(file)!;
+  try {
+    expect(db.pragma("user_version")).toBe(14);
+    expect(db.prepare("SELECT machine_id, store_key, capture_enabled FROM roam_meta").all()).toEqual([{ machine_id: machineId, store_key: null, capture_enabled: 0 }]);
+    expect(db.prepare("SELECT state FROM session_homes").all()).toEqual([]);
+  } finally { db.close(); }
+}
+const files = ["roam/machine.json", "roam/config.json", "roam/intercom-v0.json", "herdr/config.json", "spider.db"];
+
+it("creates a disabled hub in a fresh root", async () => {
+  const f = fixture();
+  const result = await setupHub(f.root, { hc: f.binary }, f.env);
+  expect(result).toMatchObject({ code: 0, reason: "setup-complete" });
+  const { machineId } = json(f.file("roam/machine.json"));
+  expect(result.value).toEqual({ machineId });
+  expect(machineId).toMatch(/^[a-f0-9-]{14}4[a-f0-9-]{21}$/);
+  expect(json(f.file("roam/config.json"))).toEqual({ machineId, hubMachineId: machineId, enabled: false, role: "hub", peers: [], coreUnit: "launchd" });
+  expect(json(f.file("roam/intercom-v0.json"))).toEqual({ version: 1, sendTo: [], acceptFrom: [] });
+  expect(json(f.file("herdr/config.json"))).toMatchObject({ mode: "core-only", globalRoot: f.root, agentDirectory: f.agent,
+    core: { binary: f.binary, config: join(f.env.XDG_CONFIG_HOME, "herdr-core/config.toml") }, shellRc: join(f.home, ".zshrc") });
+  expect(existsSync(f.file("roam/journal.db"))).toBe(false);
+  expect(existsSync(f.file("roam/relocate.sock"))).toBe(false);
+  for (const name of ["", "roam", "herdr"]) expect(lstatSync(f.file(name)).mode & 0o7777).toBe(0o700);
+  for (const name of files) expect(lstatSync(f.file(name)).mode & 0o7777).toBe(0o600);
+  assertDb(f.file("spider.db"), machineId);
+  const before = files.map(name => readFileSync(f.file(name)));
+  expect(await setupHub(f.root, {}, f.env)).toEqual(result);
+  expect(files.map(name => readFileSync(f.file(name)))).toEqual(before);
+});
+
+it("uses the same UUID after interruption with a schema-0 postinstall DB", async () => {
+  const f = fixture(), machineId = loadMachineIdentity(f.root);
+  writeFileSync(f.file("spider.db"), "", { mode: 0o600 });
+  openDb(f.file("spider.db")).close();
+  const identity = readFileSync(f.file("roam/machine.json"));
+  expect(await setupHub(f.root, { hc: f.binary }, f.env)).toMatchObject({ code: 0, value: { machineId } });
+  expect(readFileSync(f.file("roam/machine.json"))).toEqual(identity);
+  assertDb(f.file("spider.db"), machineId);
+});
+
+it.each(["old DB", "future DB", "populated schema-0 DB", "unsafe mode", "link", "foreign Herdr config", "wrong identity", "missing published routes"])(
+  "refuses unsafe or conflicting state: %s", async kind => {
+    const f = fixture(); let sentinel = f.file("spider.db"), identityWasPublished = false;
+    if (["old DB", "future DB", "populated schema-0 DB", "unsafe mode", "link"].includes(kind)) {
+      mkdirSync(f.root, { mode: 0o700 });
+      if (kind === "link") {
+        sentinel = join(f.home, "sentinel"); writeFileSync(sentinel, "untouched"); symlinkSync(sentinel, f.file("spider.db"));
+      } else {
+        writeFileSync(sentinel, "", { mode: 0o600 });
+        const db = openDb(sentinel);
+        db.exec("CREATE TABLE original (value TEXT); INSERT INTO original VALUES ('kept')");
+        db.pragma(`user_version = ${kind === "old DB" ? 13 : kind === "future DB" ? 15 : 0}`); db.close();
+        if (kind === "unsafe mode") chmodSync(sentinel, 0o644);
+      }
+    } else if (kind === "foreign Herdr config") {
+      mkdirSync(f.file("herdr"), { recursive: true, mode: 0o700 });
+      sentinel = f.file("herdr/config.json");
+      save(sentinel, { mode: "core-only", enabled: true, core: { binary: f.binary, config: join(f.home, "core.toml") },
+        globalRoot: join(f.home, "other"), agentDirectory: f.agent, shellRc: join(f.home, ".zshrc"), machines: [] });
+    } else {
+      expect(await setupHub(f.root, { hc: f.binary }, f.env)).toMatchObject({ code: 0 }); identityWasPublished = true;
+      if (kind === "wrong identity") { sentinel = f.file("roam/machine.json"); save(sentinel, { machineId: BOX }); }
+      else unlinkSync(f.file("roam/intercom-v0.json"));
+    }
+    const before = readFileSync(sentinel), mode = lstatSync(sentinel).mode;
+    expect(await setupHub(f.root, { hc: f.binary }, f.env)).toMatchObject({ code: 1 });
+    expect(readFileSync(sentinel)).toEqual(before);
+    expect(lstatSync(sentinel).mode).toBe(mode);
+    expect(existsSync(f.file("roam/machine.json"))).toBe(identityWasPublished);
+    if (kind === "missing published routes") expect(existsSync(f.file("roam/intercom-v0.json"))).toBe(false);
+  });
+
+it("prepares only the claimed box and verifies enabled replay without rewriting it", async () => {
+  const f = fixture(), release = join(f.home, "release"), bundle = join(release, "dist/roam/cli-main.mjs");
+  claimMachineIdentity(f.root, BOX);
+  const pin = { binary: f.binary, coreId: "box-core", socket: join(f.home, "box.sock"), sessionNamespace: "box", stateHome: join(f.home, "state"), configHome: f.env.XDG_CONFIG_HOME };
+  installBoxEnrollment(f.root, BOX, HUB, "herdr.service", { corePin: pin });
+  const observation = { coreId: pin.coreId, socket: pin.socket, sessionNamespace: pin.sessionNamespace } as CoreIdentity;
+  const observe = vi.spyOn(hc, "observeCoreIdentity").mockResolvedValue(observation);
+  mkdirSync(join(bundle, ".."), { recursive: true, mode: 0o700 });
+  writeFileSync(bundle, "", { mode: 0o600 }); save(f.file("roam/active-release.json"), release);
+  mkdirSync(join(f.agent, "extensions"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(f.agent, "extensions/spider.ts"), `// spider STABLE shim, generated from scripts/extension-shim.mjs.\n  const bundle = ${JSON.stringify(join(release, "dist/extension.js"))};\n`, { mode: 0o600 });
+  const request = { version: 1, machineId: BOX, hubMachineId: HUB, coreId: pin.coreId, agentDir: f.agent };
+  const options = { env: f.env, bundleUrl: pathToFileURL(bundle) };
+  expect(await setupBox(f.root, { ...request, extra: true }, options)).toMatchObject({ ok: false, code: 2 });
+  expect(await setupBox(f.root, { ...request, agentDir: "relative" }, options)).toMatchObject({ ok: false, code: 2 });
+  for (const wrong of [{ machineId: HUB, hubMachineId: BOX }, { hubMachineId: "10000000-0000-4000-8000-000000000003" },
+    { coreId: "different-core" }, { agentDir: join(f.home, "different-agent") }]) {
+    expect(await setupBox(f.root, { ...request, ...wrong }, options)).toMatchObject({ ok: false, code: 1 });
+  }
+  expect(await setupBox(f.root, request, { ...options, bundleUrl: pathToFileURL(join(f.home, "other", "dist/roam/cli-main.mjs")) })).toMatchObject({ ok: false, code: 1 });
+  observe.mockResolvedValueOnce({ ...observation, coreId: "replaced-core" } as CoreIdentity);
+  expect(await setupBox(f.root, request, options)).toMatchObject({ ok: false, code: 1 });
+  expect(existsSync(f.file("spider.db"))).toBe(false);
+  const completed = { ok: true, receipt: { version: 1, kind: "v0-setup", machineId: BOX, hubMachineId: HUB, coreId: pin.coreId } };
+  expect(await setupBox(f.root, request, options)).toEqual(completed);
+  expect(json(f.file("roam/config.json"))).toMatchObject({ enabled: false, machineId: BOX, hubMachineId: HUB });
+  expect(json(f.file("roam/intercom-v0.json"))).toEqual({ version: 1, sendTo: [], acceptFrom: [{ machineId: HUB, alias: "mac" }] });
+  expect(json(f.file("herdr/config.json"))).toMatchObject({ agentDirectory: f.agent, globalRoot: f.root, shellRc: join(f.home, ".bashrc"),
+    core: { binary: pin.binary, config: join(pin.configHome, "herdr-core/config.toml") } });
+  assertDb(f.file("spider.db"), BOX);
+  setBoxRoamingEnabled(f.root, BOX, HUB, true);
+  const before = files.map(name => [readFileSync(f.file(name)), lstatSync(f.file(name)).ino]);
+  expect(await setupBox(f.root, request, options)).toEqual(completed);
+  expect(files.map(name => [readFileSync(f.file(name)), lstatSync(f.file(name)).ino])).toEqual(before);
+  unlinkSync(f.file("herdr/config.json"));
+  expect(await setupBox(f.root, request, options)).toMatchObject({ ok: false, code: 1 });
+  expect(existsSync(f.file("herdr/config.json"))).toBe(false);
+});

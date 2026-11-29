@@ -1,0 +1,258 @@
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readSync, realpathSync } from "node:fs";
+import { link, unlink } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
+import { assertTestConfigPath, migrate, openDb, openDbReadOnly, validateRoamLayout, type Db } from "@spider/db-core";
+import { loadMachineIdentity } from "@spider/db-core/roam/machine";
+import type { MachineId } from "@spider/db-core/roam/types";
+import { observeCoreIdentity } from "@spider/herdr/client/hc";
+import { parseHerdrConfig } from "@spider/herdr/config";
+import { syncStateDirectory, withProcessLock, writePrivateJson } from "@spider/herdr/sessions/registry";
+import { parseConfig, readPeer } from "./config";
+import type { Outcome, RoamConfig } from "./contracts";
+import { readSupervisorCorePin, supervisorCoreEnvironment } from "./enrollment";
+import { isMachineId } from "./machine-id";
+
+export type BoxSetupRequest = { version: 1; machineId: MachineId; hubMachineId: MachineId; coreId: string; agentDir: string };
+export type BoxSetupReceipt = { version: 1; kind: "v0-setup"; machineId: MachineId; hubMachineId: MachineId; coreId: string };
+export type BoxSetupResult = { ok: true; receipt: BoxSetupReceipt } | { ok: false; code: 1 | 2 | 3; reason: string };
+
+type Env = Readonly<NodeJS.ProcessEnv>;
+type Prepared = { root: string; identity: MachineId | null; config: RoamConfig | null };
+type HerdrSelection = { binary?: string; configHome: string; agentDirectory: string; shellRc: string };
+const MAX_JSON = 1024 * 1024;
+const uuidKeys = ["machineId"];
+const boxKeys = ["version", "machineId", "hubMachineId", "coreId", "agentDir"];
+const pendingCodes = new Set(["lock-occupied", "lock-owner-uncertain", "process-identity-unavailable", "core-pin-busy", "SQLITE_BUSY", "SQLITE_LOCKED", "EEXIST"]);
+const refusal = () => new Error("setup-state-conflict");
+const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
+const owned = (stat: { uid: number }) => typeof process.getuid !== "function" || stat.uid === process.getuid();
+const absolute = (value: unknown): value is string => typeof value === "string" && value.length <= 4096 && isAbsolute(value) &&
+  resolve(value) === value && !/[\u0000-\u001f\u007f]/.test(value);
+const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
+const exact = (value: unknown, keys: readonly string[]): value is Record<string, unknown> => record(value) &&
+  Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+function parseBox(input: unknown): BoxSetupRequest | null {
+  if (!exact(input, boxKeys) || input.version !== 1 || !isMachineId(input.machineId) || !isMachineId(input.hubMachineId) ||
+      input.machineId === input.hubMachineId || typeof input.coreId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/.test(input.coreId) || !absolute(input.agentDir)) return null;
+  return { version: 1, machineId: input.machineId, hubMachineId: input.hubMachineId, coreId: input.coreId, agentDir: input.agentDir };
+}
+function directory(path: string, privateMode: boolean): boolean {
+  try {
+    const stat = lstatSync(path);
+    if (!stat.isDirectory() || !owned(stat) || realpathSync(path) !== path ||
+        (privateMode ? (stat.mode & 0o7777) !== 0o700 : (stat.mode & 0o022) !== 0)) throw refusal();
+    return true;
+  } catch (error) { if (missing(error)) return false; throw error; }
+}
+async function createDirectory(path: string): Promise<void> {
+  if (directory(path, false)) return;
+  const parent = dirname(path);
+  await createDirectory(parent);
+  try { mkdirSync(path, { mode: 0o700 }); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+  if (!directory(path, true)) throw refusal();
+  await syncStateDirectory(parent);
+}
+function privateFile(file: string, read?: { maximum: number; consume(bytes: Buffer): void }): boolean {
+  let fd: number;
+  try { fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
+  catch (error) { if (missing(error)) return false; throw error; }
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || !owned(stat) || stat.nlink !== 1 || (stat.mode & 0o7777) !== 0o600 || realpathSync(file) !== file) throw refusal();
+    if (read) {
+      if (stat.size > read.maximum) throw refusal();
+      const bytes = Buffer.alloc(stat.size + 1);
+      let total = 0;
+      while (total < bytes.length) {
+        const got = readSync(fd, bytes, total, bytes.length - total, total);
+        if (got === 0) break;
+        total += got;
+      }
+      const after = fstatSync(fd), named = lstatSync(file);
+      if (total !== stat.size || after.size !== stat.size || after.mtimeMs !== stat.mtimeMs || after.ctimeMs !== stat.ctimeMs ||
+          named.ino !== stat.ino || named.dev !== stat.dev) throw refusal();
+      read.consume(bytes.subarray(0, total));
+    }
+    return true;
+  } finally { closeSync(fd); }
+}
+function text(file: string, maximum: number): string | undefined {
+  assertTestConfigPath(file);
+  let value: string | undefined;
+  privateFile(file, { maximum, consume(bytes) { value = new TextDecoder("utf-8", { fatal: true }).decode(bytes); } });
+  return value;
+}
+function json(file: string, maximum = MAX_JSON): unknown {
+  const value = text(file, maximum);
+  return value === undefined ? undefined : JSON.parse(value) as unknown;
+}
+function publish(file: string, value: unknown): Promise<void> {
+  return writePrivateJson(file, value, async (source, target) => { await link(source, target); await unlink(source); });
+}
+function localState(root: string): Prepared {
+  if (!directory(root, false) || !directory(join(root, "roam"), true)) throw refusal();
+  const saved = json(join(root, "roam", "machine.json"), 4096);
+  if (saved !== undefined && (!exact(saved, uuidKeys) || !isMachineId(saved.machineId))) throw refusal();
+  const identity = saved === undefined ? null : (saved as { machineId: MachineId }).machineId;
+  const raw = json(join(root, "roam", "config.json"));
+  const config = raw === undefined ? null : parseConfig(raw);
+  if (config && config.machineId !== identity) throw refusal();
+  return { root, identity, config };
+}
+function dbLayout(db: Db, identity: MachineId | null): "fresh" | "prepared" {
+  const version = Number(db.pragma("user_version"));
+  if (version === 0 && !db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get()) return "fresh";
+  if (version !== 14 || identity === null) throw refusal();
+  const meta = db.prepare("SELECT machine_id FROM roam_meta WHERE id=1").get() as { machine_id?: unknown } | undefined;
+  if (meta?.machine_id !== identity) throw refusal();
+  db.prepare("SELECT state, destination FROM session_homes LIMIT 0");
+  validateRoamLayout(db, "global", "inspect");
+  if (db.pragma("quick_check(1)") !== "ok") throw refusal();
+  return "prepared";
+}
+function inspectDatabase(file: string, identity: MachineId | null): "absent" | "fresh" | "prepared" {
+  const exists = privateFile(file);
+  const wal = privateFile(`${file}-wal`), shm = privateFile(`${file}-shm`);
+  if (privateFile(`${file}-journal`) || (!exists && (wal || shm))) throw refusal();
+  if (!exists) return "absent";
+  const db = openDbReadOnly(file);
+  if (!db) throw refusal();
+  try { return db.raw.transaction(() => dbLayout(db, identity)).deferred(); }
+  finally { db.close(); }
+}
+async function initDatabase(file: string, root: string, machineId: MachineId, absent: boolean): Promise<void> {
+  if (absent) {
+    const fd = openSync(file, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+    try { fsyncSync(fd); } finally { closeSync(fd); }
+    await syncStateDirectory(root);
+  }
+  const db = openDb(file, { fileMustExist: true, maxCoreSchemaVersion: 14 });
+  try {
+    db.raw.transaction(() => {
+      if (dbLayout(db, machineId) === "fresh") migrate(db, "global", { globalRoot: root, machineId });
+    }).immediate();
+  } finally { db.close(); }
+}
+function herdrState(root: string, desired: HerdrSelection, box: boolean) {
+  const global = json(join(root, "config.json"));
+  if (global !== undefined && !record(global)) throw refusal();
+  const configured = global?.["herdr.config"];
+  if (configured !== undefined && (typeof configured !== "string" || !configured || /[\u0000-\u001f\u007f]/.test(configured))) throw refusal();
+  const file = configured === undefined ? join(root, "herdr", "config.json") : resolve(root, configured);
+  if (configured === undefined) directory(dirname(file), true);
+  const raw = json(file);
+  const coreConfig = join(desired.configHome, "herdr-core/config.toml");
+  if (raw !== undefined) {
+    const config = parseHerdrConfig(raw);
+    if (config.globalRoot !== root || config.agentDirectory !== desired.agentDirectory || config.enabled === false ||
+        (desired.binary !== undefined && config.core.binary !== desired.binary) || (box && config.core.config !== coreConfig)) throw refusal();
+    return { file, create: null };
+  }
+  if (configured !== undefined || !desired.binary) throw refusal();
+  return { file, create: { mode: "core-only", enabled: true, globalRoot: root, agentDirectory: desired.agentDirectory, shellRc: desired.shellRc,
+    core: { binary: desired.binary, config: coreConfig }, machines: [] } };
+}
+function checkRoutes(value: unknown, config: RoamConfig | null) {
+  if (!exact(value, ["version", "sendTo", "acceptFrom"]) || value.version !== 1 || !Array.isArray(value.sendTo) || !Array.isArray(value.acceptFrom)) throw refusal();
+  if (config?.role === "box") {
+    if (value.sendTo.length !== 0 || !isDeepStrictEqual(value.acceptFrom, [{ machineId: config.hubMachineId, alias: "mac" }])) throw refusal();
+  } else {
+    const peers = config?.peers ?? [];
+    if (value.acceptFrom.length !== 0 || value.sendTo.length > 8 || value.sendTo.length > peers.length) throw refusal();
+    const outbound = value.sendTo.map(readPeer);
+    if (new Set(outbound.map(peer => peer.machineId)).size !== outbound.length || outbound.some(peer => !peer.agentDir || !peers.some(entry => isDeepStrictEqual(entry, peer)))) throw refusal();
+  }
+}
+async function prepare(state: Prepared, desired: HerdrSelection, box: boolean): Promise<MachineId> {
+  const { root, config, identity } = state;
+  const database = join(root, "spider.db"), routesFile = join(root, "roam", "intercom-v0.json");
+  const verifyOnly = box ? config?.enabled === true : config !== null;
+  const db = inspectDatabase(database, identity), herdr = herdrState(root, desired, box), routes = json(routesFile, 64 * 1024);
+  if (routes !== undefined) checkRoutes(routes, config);
+  if (verifyOnly && (db !== "prepared" || herdr.create !== null || routes === undefined)) throw refusal();
+  const machineId = identity ?? loadMachineIdentity(root);
+  if (db !== "prepared") await initDatabase(database, root, machineId, db === "absent");
+  if (herdr.create !== null) {
+    await createDirectory(dirname(herdr.file));
+    await publish(herdr.file, herdr.create);
+  }
+  if (routes === undefined) await publish(routesFile, { version: 1, sendTo: [],
+    acceptFrom: box ? [{ machineId: config!.hubMachineId, alias: "mac" }] : [] });
+  if (inspectDatabase(database, machineId) !== "prepared" || herdrState(root, desired, box).create !== null) throw refusal();
+  checkRoutes(json(routesFile, 64 * 1024), config);
+  return machineId;
+}
+function hubOutcome(code: Outcome<unknown>["code"], reason: string, machineId?: MachineId): Outcome<{ machineId: MachineId }> {
+  return { code, reason, operationId: "", home: null, epoch: null, repairCommand: null, value: machineId === undefined ? null : { machineId } };
+}
+function isPending(error: unknown): boolean {
+  return pendingCodes.has((error as NodeJS.ErrnoException).code ?? "");
+}
+export async function setupHub(root: string, input: { hc?: string }, env: Env = process.env): Promise<Outcome<{ machineId: MachineId }>> {
+  if (!absolute(root) || (input.hc !== undefined && !absolute(input.hc))) return hubOutcome(2, "setup-invalid-arguments");
+  const home = env.HOME ?? homedir();
+  const agentDirectory = env.PI_CODING_AGENT_DIR ?? join(home, ".pi", "agent"), configHome = env.XDG_CONFIG_HOME || join(home, ".config");
+  if (![home, agentDirectory, configHome].every(absolute)) return hubOutcome(1, "setup-environment-invalid");
+  try {
+    assertTestConfigPath(join(root, "roam", "config.json"));
+    await createDirectory(root);
+    const roam = join(root, "roam");
+    await createDirectory(roam);
+    if (!directory(roam, true)) throw refusal();
+    return await withProcessLock(roam, "roam-configuration", async () => {
+      const state = localState(root);
+      if (state.config && state.config.role !== "hub") throw refusal();
+      const machineId = await prepare(state, { binary: input.hc, configHome, agentDirectory, shellRc: join(home, ".zshrc") }, false);
+      if (!state.config) await publish(join(roam, "config.json"), { role: "hub", enabled: false, peers: [], coreUnit: "launchd", machineId, hubMachineId: machineId });
+      const verified = localState(root);
+      if (verified.identity !== machineId || verified.config?.role !== "hub") throw refusal();
+      return hubOutcome(0, "setup-complete", machineId);
+    }, { reclaimReusedOwner: true });
+  } catch (error) { return isPending(error) ? hubOutcome(3, "setup-pending") : hubOutcome(1, "setup-state-conflict"); }
+}
+function inside(parent: string, child: string): boolean {
+  const path = relative(parent, child);
+  return !!path && !isAbsolute(path) && path !== ".." && !path.startsWith(`..${sep}`);
+}
+function checkInstalledAgent(root: string, agent: string, home: string, bundleUrl: URL) {
+  const bundle = fileURLToPath(bundleUrl);
+  const release = resolve(dirname(bundle), "../..");
+  if (!inside(home, agent) || !inside(home, release) ||
+      ![join(release, "dist/roam/cli-main.mjs"), join(release, "dist/roam/cli.mjs")].includes(bundle) || realpathSync(bundle) !== bundle ||
+      json(join(root, "roam", "active-release.json"), 16_384) !== release) throw refusal();
+  // Switchover publishes this agent-local shim before setting active-release.json.
+  const shim = text(join(agent, "extensions", "spider.ts"), MAX_JSON);
+  const loader = `  const bundle = ${JSON.stringify(join(release, "dist/extension.js"))};`;
+  if (!shim?.startsWith("// spider STABLE shim, generated from scripts/extension-shim.mjs.\n") || !shim.split("\n").includes(loader)) throw refusal();
+}
+export async function setupBox(root: string, input: unknown, options: { env?: Env; bundleUrl?: URL } = {}): Promise<BoxSetupResult> {
+  const request = parseBox(input);
+  if (!request || !absolute(root)) return { ok: false, code: 2, reason: "setup-invalid-arguments" };
+  const env = options.env ?? process.env, home = env.HOME ?? homedir(), roam = join(root, "roam");
+  const { machineId, hubMachineId, coreId, agentDir } = request;
+  try {
+    if (!absolute(home) || !inside(home, root) || (env.PI_CODING_AGENT_DIR !== undefined && env.PI_CODING_AGENT_DIR !== agentDir) ||
+        !directory(root, false) || !directory(roam, true)) throw refusal();
+    assertTestConfigPath(join(roam, "config.json"));
+    return await withProcessLock(roam, "roam-configuration", async () => {
+      const state = localState(root);
+      if (state.identity !== machineId || state.config?.role !== "box" || state.config.hubMachineId !== hubMachineId) throw refusal();
+      const bundleUrl = options.bundleUrl ?? new URL(import.meta.url);
+      checkInstalledAgent(root, agentDir, home, bundleUrl);
+      const pin = readSupervisorCorePin(root);
+      if (pin.coreId !== coreId) throw refusal();
+      let selected;
+      try { selected = await observeCoreIdentity(pin.binary, supervisorCoreEnvironment(pin, env), { timeoutMs: 5000 }); }
+      catch { return { ok: false, code: 3, reason: "setup-core-unverified" } as const; }
+      if (selected.coreId !== pin.coreId || selected.socket !== pin.socket || selected.sessionNamespace !== pin.sessionNamespace) throw refusal();
+      await prepare(state, { binary: pin.binary, configHome: pin.configHome, agentDirectory: agentDir, shellRc: join(home, ".bashrc") }, true);
+      if (!isDeepStrictEqual(readSupervisorCorePin(root), pin) || !isDeepStrictEqual(localState(root), state)) throw refusal();
+      checkInstalledAgent(root, agentDir, home, bundleUrl);
+      return { ok: true, receipt: { version: 1, kind: "v0-setup", machineId, hubMachineId, coreId } };
+    }, { reclaimReusedOwner: true });
+  } catch (error) { return isPending(error) ? { ok: false, code: 3, reason: "setup-pending" } : { ok: false, code: 1, reason: "setup-state-conflict" }; }
+}

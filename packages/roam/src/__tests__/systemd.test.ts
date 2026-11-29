@@ -4,10 +4,19 @@ import { dirname, join } from "node:path";
 import { scratchDbPath } from "@spider/db-core/testutil";
 import { renderSupervisorUnit } from "../systemd";
 
-it("v0 supervisor mode appends only --v0", () => {
+it("v0 supervisor mode lowers priority and backs off without changing the legacy unit", () => {
   const input = { node: "/home/agent/node", supervisor: "/home/agent/supervisor", coreUnit: "herdr-core.service", globalRoot: "/home/agent/data" };
   const ordinary = renderSupervisorUnit(input);
-  expect(renderSupervisorUnit({ ...input, mode: "v0" })).toBe(ordinary.replace('ExecStart="/home/agent/node" "/home/agent/supervisor"', 'ExecStart="/home/agent/node" "/home/agent/supervisor" --v0'));
+  const v0 = renderSupervisorUnit({ ...input, mode: "v0" });
+  expect(v0).toBe(ordinary
+    .replace('ExecStart="/home/agent/node" "/home/agent/supervisor"', 'ExecStart="/home/agent/node" "/home/agent/supervisor" --v0')
+    .replace("RestartSec=10s\n", "RestartSec=10s\nNice=10\nIOSchedulingClass=idle\nRestartSteps=5\nRestartMaxDelaySec=5min\n"));
+  const sections = v0.split("[Service]\n");
+  expect(sections[0].split("\n").filter(line => line === "StartLimitIntervalSec=0")).toHaveLength(1);
+  const service = sections[1].split("[Install]\n")[0].split("\n");
+  for (const directive of ["Nice=10", "IOSchedulingClass=idle", "RestartSec=10s", "RestartSteps=5", "RestartMaxDelaySec=5min"]) {
+    expect(service.filter(line => line === directive), directive).toHaveLength(1);
+  }
 });
 
 it("v0 supervisor unit pins a custom hc and core socket", () => {

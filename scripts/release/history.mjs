@@ -42,6 +42,20 @@ export function readHistory(base, head, cwd) {
       breaking: /^BREAKING[ -]CHANGE:\s+\S/m.test(footer),
     });
   }
+  // Disable rename detection so a move across the boundary includes both paths.
+  // For merges, collect paths against every parent before classifying a commit.
+  const paths = git(['log', '--root', '-m', '--no-renames', '--name-only', '-z',
+    '--format=format:%x00%H%x00', range(base, head), '--'], cwd);
+  const bySha = new Map(commits.map(commit => [commit.sha, commit]));
+  for (const commit of commits) commit.files = [];
+  for (const record of paths.split(/\0{2,}/)) {
+    const [sha, ...files] = record.replace(/^\0/, '').split('\0');
+    if (!sha) continue;
+    const commit = bySha.get(sha);
+    if (!commit) throw new Error('Unrecognized commit in changed-file history');
+    if (files.length && files[0].startsWith('\n')) files[0] = files[0].slice(1);
+    commit.files.push(...files.filter(Boolean));
+  }
   return commits;
 }
 

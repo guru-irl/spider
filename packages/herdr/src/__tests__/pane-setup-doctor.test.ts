@@ -117,7 +117,10 @@ test('production setup endpoint staging is local and idempotent', async () => {
     expect((await (await f.ports.doctorParts(f.request)).inspect('pane-installation', f.request)).failures).toEqual([]);
     await rm(join(f.root, 'dist'), { recursive: true });
     await mkdir(join(f.root, 'dist'));
-    expect(await (await f.ports.doctorParts(f.request)).inspect('pane-installation', f.request)).toEqual({ failures: [] });
+    expect(await (await f.ports.doctorParts(f.request)).inspect('pane-installation', f.request)).toEqual({
+      failures: [], warnings: [],
+      information: [{ code: 'not-pane-source', item: 'pane-installation', message: 'remote.invalid: not a pane source' }],
+    });
   } finally { for (const close of cleanup.splice(0).reverse()) await close(); }
 });
 

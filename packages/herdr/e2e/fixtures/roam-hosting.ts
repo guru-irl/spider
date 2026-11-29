@@ -146,12 +146,13 @@ export async function packOfflineRelease(suite: Suite): Promise<{ tarball: strin
   return { tarball, sha256: await digestFile(tarball) };
 }
 
-export async function stageOfflineNode(node: string, env: Readonly<Record<string, string>>): Promise<void> {
-  const forwarded = ['HOME', 'PATH', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'TMPDIR', 'HC_SESSION', 'HC_SOCKET',
-    'SPIDER_GLOBAL_ROOT', 'PI_CODING_AGENT_DIR'] as const;
+export async function stageOfflineNode(node: string, env: Readonly<Record<string, string>>, hubAgent: string): Promise<void> {
+  const forwarded = ['HOME', 'PATH', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'TMPDIR', 'HC_SESSION', 'HC_SOCKET', 'SPIDER_GLOBAL_ROOT'] as const;
+  // The fake cores share a base environment. Drop the hub's override without discarding a launch's explicit box override.
+  const clearHubOverride = `if [ "\${PI_CODING_AGENT_DIR-}" = ${shellQuote(hubAgent)} ]; then unset PI_CODING_AGENT_DIR; fi`;
   // Match a supported Node version without replacing the real runtime or its native modules.
   const version = 'data:text/javascript,' + encodeURIComponent(`Object.defineProperty(process.versions, 'node', { value: '26.4.0' });`);
-  await writeFile(node, `#!/bin/sh\n${forwarded.map(key => `export ${key}=${shellQuote(env[key])}`).join('\n')}\nexec ${shellQuote(process.execPath)} --import ${shellQuote(version)} "$@"\n`, { mode: 0o700 });
+  await writeFile(node, `#!/bin/sh\n${clearHubOverride}\n${forwarded.map(key => `export ${key}=${shellQuote(env[key])}`).join('\n')}\nexec ${shellQuote(process.execPath)} --import ${shellQuote(version)} "$@"\n`, { mode: 0o700 });
 }
 
 /** A clean box on the fixture transport; the story provisions and enables it before seeding a running home. */
@@ -187,14 +188,14 @@ export async function v0HostingFixture(suite: Suite): Promise<V0HostingFixture> 
     PATH: [bin, dirname(pi), suite.env.PATH].join(':'), SPIDER_GLOBAL_ROOT: root,
     PI_CODING_AGENT_DIR: agent, PI_CODING_AGENT_SESSION_DIR: join(agent, 'sessions'), SPIDER_ROAM_PI: pi,
     SPIDER_TEST_ROAM_SYSTEMCTL: join(bin, 'systemctl') };
-  await stageOfflineNode(node, env);
+  await stageOfflineNode(node, env, suite.directories.PI_CODING_AGENT_DIR);
   // Observe only the fixture core. Any attempted service mutation is recorded and refused.
   // A real box has a user systemd: old-pair queries get systemd 255's no-match answers.
   await writeFile(join(bin, 'systemctl'), `#!${process.execPath}
 import { appendFileSync } from 'node:fs';
 const args = process.argv.slice(2).join(' ');
 if (args === '--user is-system-running') console.log('running');
-else if (args === '--user show-environment') console.log(${JSON.stringify(`PI_CODING_AGENT_DIR=${agent}`)});
+else if (args === '--user show-environment') process.exitCode = 0;
 else if (args === '--user show --property=Transient,FragmentPath,MainPID herdr-core.service')
   console.log(${JSON.stringify(`Transient=no\nFragmentPath=${coreUnit}\nMainPID=${box.pid}`)});
 else if (args === '--user list-units --all --plain --no-legend --no-pager spider-pair-*.service') process.exitCode = 0;

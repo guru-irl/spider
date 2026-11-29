@@ -6,6 +6,7 @@ import { migrate, openDb } from "@spider/db-core";
 import { writeLocal } from "@spider/db-core/roam/local-state";
 import * as bootstrap from "../bootstrap-script";
 import { openJournal } from "../journal";
+import { inspectLegacyPairServices } from "../legacy-pair-upgrade";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -20,6 +21,18 @@ function fixture() {
 if [ "$FIXTURE_MANAGER" = unavailable ]; then exit 1; fi
 if [ "$FIXTURE_MANAGER" = active ] && [ "$2" = list-units ]; then
   printf '%s\\n' 'spider-pair-pair-1-host.service loaded active running old pair'
+fi
+if [ "$FIXTURE_MANAGER" = failed ] && [ "$2" = list-units ]; then
+  printf '%s\\n' '● spider-pair-pair-1-host.service loaded failed failed old pair'
+fi
+if [ "$2" = list-unit-files ]; then
+  case "$FIXTURE_MANAGER" in
+    empty) exit 1 ;;
+    file) printf '%s\\n' 'spider-pair-pair-1-host.service enabled enabled' ;;
+    bad-output) printf '%s\\n' 'unexpected output'; exit 1 ;;
+    error) exit 2 ;;
+    stderr) printf '%s\\n' 'manager error' >&2; exit 1 ;;
+  esac
 fi
 `, { mode: 0o700 });
   function write(relative: string, value: string): string {
@@ -155,6 +168,30 @@ it("remote pair inventory refuses an unavailable mapped repository", () => {
   } finally { db.close(); }
   chmodSync(file, 0o600);
   expect(f.inspect()).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-unverified" });
+});
+
+it.each([
+  ["empty", "legacy-upgrade-ready"],
+  ["file", "legacy-upgrade-blocked"],
+  ["failed", "legacy-upgrade-blocked"],
+  ["bad-output", "legacy-upgrade-unverified"],
+  ["error", "legacy-upgrade-unverified"],
+  ["stderr", "legacy-upgrade-unverified"],
+] as const)("remote pair inventory classifies service-manager output: %s", (manager, value) => {
+  expect(fixture().inspect(manager)).toEqual({ version: 1, kind: "legacy-pair", value });
+});
+
+it("recognizes the plain failed-service marker", () => {
+  expect(inspectLegacyPairServices(() => ({ status: 0, stdout: "* spider-pair-pair-1-host.service loaded failed failed old pair\n", stderr: "" })))
+    .toBe("legacy-upgrade-blocked");
+});
+
+it.each([
+  { status: 0, stdout: "", stderr: "warning" },
+  { status: null, stdout: "", stderr: "", signal: "SIGTERM" },
+  { status: null, stdout: "", stderr: "", error: new Error("unavailable") },
+])("fails closed on ambiguous service manager outcomes", result => {
+  expect(inspectLegacyPairServices(() => result)).toBe("legacy-upgrade-unverified");
 });
 
 it("remote pair inventory detects a loaded pair service without a unit file", () => {

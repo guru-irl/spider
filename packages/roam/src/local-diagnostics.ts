@@ -585,6 +585,7 @@ export function localRelayDiagnostics(root: string, config: RoamConfig, atMs?: n
 /** Inspect registered local stores without modifying them. */
 export async function runLocalDoctor(input: { root: string; bundleUrl?: URL; currentCore?: () => Promise<string | null>; inspectIntercomDoctor?: boolean;
   inspectUpgrade?: boolean;
+  publicV0?: true;
   hubService?: () => Promise<HubServiceObservation>;
   hubLaunchd?: Pick<LaunchdPorts, "plistDir" | "serviceHome">;
   launchRecovery?: { bootId(): Promise<string>; probe(pid: number): Promise<ProcessProbe> };
@@ -785,7 +786,15 @@ export async function runLocalDoctor(input: { root: string; bundleUrl?: URL; cur
         readiness = await inspectIntercomReadiness({ agentDir, release, sdk, cwd: home, ensureBroker: input.ensureIntercomBroker });
       }
       if (!validIntercomReadiness(readiness)) throw new Error("invalid-intercom-readiness");
-      inventory.push(...intercomReadinessDiagnostics(readiness));
+      let allowDrainedOffline: true | undefined;
+      if (input.publicV0 && !input.ensureIntercomBroker && !config.intercom.enabled) {
+        try {
+          // Validate the route even for a prepared box. This does not enable it.
+          readV0Routes(root, { ...config, enabled: true });
+          allowDrainedOffline = true;
+        } catch { /* Missing or invalid v0 routes cannot relax the legacy check. */ }
+      }
+      inventory.push(...intercomReadinessDiagnostics(readiness, { allowDrainedOffline }));
     } catch (error) {
       if (input.ensureIntercomBroker) throw error;
       inventory.push({ severity: "block", reason: "intercom-readiness-unavailable: Global settings and broker evidence could not be inspected.", repairCommand: null });

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { chmodSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmdirSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { chmodSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmdirSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { migrate, openDb, paths } from "@spider/db-core";
@@ -23,6 +23,7 @@ import { peerEnabledDiagnostics } from "../peer-enabled";
 import { readLocalIdentity } from "../runtime";
 import { revokeMachine } from "../revocation";
 import type { Peer, Transport } from "../contracts";
+import { MessageStore, type MessageRoute } from "../../../subagents/src/message-store";
 
 const pairPathFault = vi.hoisted(() => ({ file: null as string | null, queue: null as string | null, queueReads: 0,
   beforeReadDirectory: null as null | { path: string; run: () => void },
@@ -1131,6 +1132,85 @@ it("blocks a retained route ledger beside a registered project store", async () 
   const result = await inspectLegacyUpgrade(root);
   expect(result.status).toBe("legacy-upgrade-blocked");
   expect(result.findings.join(" ")).not.toContain("private fixture body");
+});
+
+function enqueueMailbox(file: string, route?: MessageRoute) {
+  const db = openDb(file);
+  let id: number;
+  try { id = new MessageStore(db).enqueue({ fromSession: "sender", toSession: "recipient", kind: "notify", body: "private fixture message", route }); }
+  finally { db.close(); }
+  const directory = join(file, "..", "intercom-routes");
+  const name = readdirSync(directory).find(name => name.startsWith(`${id}-`))!;
+  return { id, proof: join(directory, name) };
+}
+
+it("classifies attached and detached global local mail without writing or leaking evidence", async () => {
+  const { root } = fixture(), file = join(root, "spider.db");
+  const { id, proof } = enqueueMailbox(file, { kind: "local", messageId: "private-fixture-message-id" });
+  const bytes = readFileSync(proof), db = openDb(file);
+  try {
+    const row = () => db.prepare("SELECT * FROM message_mirror WHERE id=?").get(id);
+    const before = row();
+    const attached = { status: "legacy-upgrade-ready", findings: [], localMailbox: { attached: 1, detached: 0 } };
+    expect(await inspectLegacyUpgrade(root)).toEqual(attached);
+    expect(row()).toEqual(before);
+    expect(readFileSync(proof)).toEqual(bytes);
+    const io = { out: vi.fn(), err: vi.fn() };
+    expect(await main(["roam", "doctor", "--json"], io)).toBe(0);
+    const stdout = io.out.mock.calls.at(-1)![0];
+    expect(stdout).toContain("Local mailbox: 1 attached, 0 detached");
+    expect(stdout).not.toContain("private-fixture-message-id");
+    expect(stdout).not.toContain("private fixture message");
+    expect(stdout).not.toContain(proof.slice(proof.lastIndexOf("/") + 1));
+    db.prepare("UPDATE message_mirror SET delivered_at=1 WHERE id=?").run(id);
+    expect(await inspectLegacyUpgrade(root)).toEqual(attached);
+    db.prepare("DELETE FROM message_mirror WHERE id=?").run(id);
+    expect(await inspectLegacyUpgrade(root)).toEqual({ status: "legacy-upgrade-ready", findings: [], localMailbox: { attached: 0, detached: 1 } });
+    expect(row()).toBeUndefined();
+    expect(readFileSync(proof)).toEqual(bytes);
+    db.prepare("INSERT INTO message_mirror (id,from_session,to_session,kind,body,created_at) VALUES (?,?,?,?,?,?)")
+      .run(id, "sender", "recipient", "notify", "reused row", 1);
+    expect(await inspectLegacyUpgrade(root)).toEqual({ status: "legacy-upgrade-blocked", findings: ["legacy intercom route ledger"] });
+    expect(readFileSync(proof)).toEqual(bytes);
+  } finally { db.close(); }
+});
+
+it.each(["bridge", "extra field", "invalid filename", "unsafe mode", "oversized"])("does not exempt a %s route proof", async kind => {
+  const { root } = fixture(), file = join(root, "spider.db");
+  const { proof } = enqueueMailbox(file, { kind: kind === "bridge" ? "bridge" : "local", messageId: "private-fixture-id" });
+  if (kind === "extra field") writeFileSync(proof, JSON.stringify({ ...JSON.parse(readFileSync(proof, "utf8")), extra: true }));
+  if (kind === "invalid filename") renameSync(proof, join(proof, "..", "01-" + "a".repeat(64) + ".json"));
+  if (kind === "unsafe mode") chmodSync(proof, 0o644);
+  if (kind === "oversized") writeFileSync(proof, readFileSync(proof, "utf8").padEnd(1025));
+  const result = await inspectLegacyUpgrade(root);
+  expect(result).toEqual({ status: "legacy-upgrade-blocked", findings: ["legacy intercom route ledger"] });
+});
+
+it("keeps valid local route proofs conservative outside the verified global store", async () => {
+  const { root } = fixture(), directory = join(root, "project-data"), file = join(directory, "project.db");
+  mkdirSync(directory, { mode: 0o700 });
+  const project = openDb(file), global = openDb(join(root, "spider.db"));
+  try {
+    migrate(project, "worktree", { machineId: hub, globalRoot: root });
+    project.exec(`CREATE TABLE message_mirror (id INTEGER PRIMARY KEY, from_session TEXT, to_session TEXT,
+      kind TEXT, body TEXT, created_at INTEGER, delivered_at INTEGER, read_at INTEGER)`);
+    global.prepare("INSERT INTO projects(project_key,real_path,db_path,created_at,last_seen_at) VALUES (?,?,?,1,1)")
+      .run("mail-project", root, file);
+  } finally { project.close(); global.close(); }
+  enqueueMailbox(file);
+  expect((await inspectLegacyUpgrade(root)).status).toBe("legacy-upgrade-blocked");
+});
+
+it("reports a changing local mailbox row between passes even when its digest still matches", async () => {
+  const { root } = fixture(), file = join(root, "spider.db");
+  const { id, proof } = enqueueMailbox(file), bytes = readFileSync(proof);
+  const result = await withActivityDuringInventory(root, () => {
+    const writer = openDb(file);
+    try { writer.prepare("UPDATE message_mirror SET delivered_at=1 WHERE id=?").run(id); }
+    finally { writer.close(); }
+  });
+  expect(result).toEqual({ status: "legacy-upgrade-unverified", findings: ["local evidence changed during inspection"] });
+  expect(readFileSync(proof)).toEqual(bytes);
 });
 
 it("accepts an empty old directory, v0-only routes, an alias, v0 revocation, and the local mailbox", async () => {

@@ -229,6 +229,17 @@ test('withheld subjects are counted per section without exposing their subjects 
   assert.match(body, /Roaming \(preview\): 3 changes/);
 });
 
+test('pair, hosted subagent, and sync variants are also withheld', async () => {
+  const { renderNotes } = await notes();
+  const markdown = renderNotes({ tag: 'v0.10.0', repo, commits: [
+    commit('fix(roam): Refuse old pair state'),
+    commit('fix(roam): Stop hosted subagents', [], second),
+    commit('fix(roam): Retry sync operations', [], third),
+  ] });
+  assert.match(markdown, /and 3 internal roaming changes\./);
+  assert.doesNotMatch(markdown, /\bpair\b|\bhosted subagents\b|\bsync\b/i);
+});
+
 test('curated text rejects withheld topics, local paths and local hostnames with the offending line', async () => {
   const { renderNotes } = await notes();
   for (const bad of ['SOAK kit', 'provisioning', 'hub', 'mirror', 'sync proof', 'pairing', 'remote subagents',
@@ -248,7 +259,7 @@ test('curated text rejects withheld topics, local paths and local hostnames with
 
 test('the final notes reject unshipped model IDs but accept exact shipped defaults', async () => {
   const { renderNotes } = await notes();
-  for (const model of ['gpt-6.2-sol', 'claude-unknown', 'gpt-6-terra', 'gpt-6.1-sol-preview', 'private-luna']) {
+  for (const model of ['gpt-6.2-sol', 'claude-unknown', 'gpt-6-terra', 'gpt-6.1-sol-preview', 'private-luna', 'private-terra2']) {
     assert.throws(() => renderNotes({ tag: 'v0.10.0', repo, commits: [commit(`fix: Use ${model}`)] }),
       error => error.message.includes(model), model);
   }

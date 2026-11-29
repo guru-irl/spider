@@ -33,6 +33,7 @@ export function registerDecisionScreens(
 ): DecisionScreens {
   let activation: Activation | undefined;
   let installed = false;
+  let shortcutHint: string | undefined;
   const listeners = new Set<() => void>();
   const repaintDock = () => { for (const listener of listeners) listener(); };
   const ready = (): boolean => installed && activation !== undefined && activation.session === active();
@@ -100,6 +101,7 @@ export function registerDecisionScreens(
           projectPath,
           sessionName: ctx.sessionManager.getSessionName() || "Untitled session",
           initialId: overlay.initialId,
+          shortcutHint,
           renderMarkdown: (text, width) => renderDecisionPreview(text, width, getMarkdownTheme()),
         });
         overlay.screen = screen;
@@ -115,9 +117,12 @@ export function registerDecisionScreens(
     installed = true;
   }
   const shortcut = decisionShortcut(options.shortcut) ?? DEFAULT_DECISION_SHORTCUT;
-  if (installed && shortcut !== "off") {
-    try { pi.registerShortcut?.(shortcut, { description: "Open the session's Decisions screen", handler: async () => openDecision() }); }
-    catch { /* The dock and command are still usable. */ }
+  if (installed && shortcut !== "off" && typeof pi.registerShortcut === "function") {
+    try {
+      pi.registerShortcut(shortcut, { description: "Open the session's Decisions screen", handler: async () => openDecision() });
+      const alt = process.platform === "darwin" ? "Option" : "Alt";
+      shortcutHint = `${alt}${shortcut.includes("+shift+") ? "+Shift" : ""}+${shortcut.at(-1)!.toUpperCase()}`;
+    } catch { /* The dock and command are still usable. */ }
   }
 
   const offStart = pi.on("session_start", () => {
@@ -144,7 +149,7 @@ export function registerDecisionScreens(
     openDecision, ready,
     dockLinks() {
       const count = ready() ? activation?.openCount ?? 0 : 0;
-      return count ? [{ id: "decisions", label: `${count} open decision${count === 1 ? "" : "s"}`, open: () => openDecision() }] : [];
+      return count ? [{ id: "decisions", label: `${count} open decision${count === 1 ? "" : "s"}`, shortcutHint, open: () => openDecision() }] : [];
     },
     subscribe(listener) { listeners.add(listener); return () => { listeners.delete(listener); }; },
     dispose() { installed = false; offStart?.(); offShutdown?.(); reset(); listeners.clear(); },

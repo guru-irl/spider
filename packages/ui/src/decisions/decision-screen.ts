@@ -43,6 +43,7 @@ export interface DecisionScreenPorts {
   projectPath: string;
   sessionName: string;
   initialId?: DecisionId;
+  shortcutHint?: string;
   renderMarkdown(text: string, width: number): string[];
 }
 
@@ -422,7 +423,13 @@ export class DecisionScreen implements Component {
       this.ports.markSeen(active.id, active.revision);
       this.viewed.set(active.id, active.revision);
     }
-    if (footerHeight === 2) rows.push("");
+    if (footerHeight === 2) {
+      const hint = this.ports.shortcutHint;
+      const label = "Open from chat: ";
+      rows.push(hint && margin + label.length + hint.length <= width
+        ? " ".repeat(margin) + theme.fg("dim", label) + theme.fg("accent", hint)
+        : "");
+    }
     if (footerHeight) {
       const hints = [["Tab", "decision"], ["↑↓", "option"], ...(active?.multiSelect ? [["Space", "toggle"]] : []), ["Enter", "answer"], [this.editor === "custom" ? "Alt+n" : "n", "note"], ["Esc", "close"]];
       rows.push(fit(" ".repeat(margin) + hints.map(([key, hint]) => theme.fg("accent", key!) + theme.fg("dim", ` ${hint}`)).join("   "), width));

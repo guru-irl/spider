@@ -2,7 +2,7 @@ import { visibleWidth, type Component, type TuiMouseEvent, type TuiMouseEventRes
 import type { ThemeAdapter } from "../agents/types.js";
 import { icon } from "../icons.js";
 
-export type DockLink = { id: "decisions" | "status"; label: string; open(): void };
+export type DockLink = { id: "decisions" | "status"; label: string; shortcutHint?: string; open(): void };
 type PaintedLink = { link: DockLink; text: string; width: number };
 const GAP = "    ";
 
@@ -38,6 +38,13 @@ export class DecisionLinks implements Component {
     if (total() > width) return overflow === undefined ? [] : [overflow];
     const shared = overflow !== undefined && total() <= available;
     const y = overflow !== undefined && !shared ? 1 : 0;
+    const room = shared ? available : width;
+    for (const item of picked) {
+      if (!item.link.shortcutHint) continue;
+      const hint = this.theme.fg("dim", ` (${item.link.shortcutHint})`);
+      const size = visibleWidth(hint);
+      if (total() + size <= room) { item.text += hint; item.width += size; }
+    }
     let x = width - total();
     for (const { link, width: size } of picked) {
       this.hits.push({ link, x, y, end: x + size });

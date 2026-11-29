@@ -20,7 +20,7 @@ const INK = "\x1b[38;2;16;16;18m";
 const START = "\x1b]133;A\x07";
 const END = "\x1b]133;B\x07\x1b]133;C\x07";
 // These tests compare the old padding geometry; card-bars.test.ts checks the actual glyphs and colours.
-const plain = (rows: string[]) => rows.map(row => {
+const plain = (rows: readonly string[]) => rows.map(row => {
   const text = stripTerminalSequences(row);
   if (row.includes(theme.fg("dim", "▗")) && text.startsWith("▗")) return `▄${text.slice(1)}`.trimEnd();
   if (row.includes(theme.fg("dim", "▝")) && text.startsWith("▝")) return `▀${text.slice(1)}`.trimEnd();
@@ -81,7 +81,7 @@ function activate(config: Record<string, unknown> = {}, currentTheme: () => Them
   handlers.get("session_start")?.({}, ctx);
   return () => handlers.get("session_shutdown")?.({ reason: "reload" }, ctx);
 }
-function verifyEdges(rows: string[], width: number, start = "", end = "") {
+function verifyEdges(rows: readonly string[], width: number, start = "", end = "") {
   const color = rows[0].includes(theme.fg("accent", "▗")) ? "accent" : "dim";
   const barred = rows[0].includes(theme.fg(color, "▗"));
   expect(rows[0]).toBe(barred ? `${start}${theme.fg(color, "▗")}${INK}${"▄".repeat(width - 1)}\x1b[39m` : `${start}${INK}${"▄".repeat(width)}\x1b[39m`);

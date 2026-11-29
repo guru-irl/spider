@@ -64,7 +64,7 @@ export function bindHalfBox(component: Component, enabled: () => boolean, bar?: 
   Object.defineProperty(shell, HALF_BOX, { value: binding });
   const render = shell.render;
   const mouse = shell.handleMouse;
-  let cache: { rows: string[]; output: string[]; bar: string; layout: MouseLayout } | undefined;
+  let cache: { rows: readonly string[]; output: string[]; bar: string; layout: MouseLayout } | undefined;
   shell.render = function (width) {
     const enabled = binding.enabled();
     const padding = field(shell, "paddingX");

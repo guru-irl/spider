@@ -25,7 +25,7 @@ const billing = { type: "compaction_cost", kind: "compaction", usage } as const;
 const entry = { id: "compacted", type: "compaction", summary, tokensBefore: message.tokensBefore,
   timestamp: "2026-03-10T12:15:00Z", usage, details: { summaryModel: "demo/terra" } };
 const width = 90;
-const plain = (rows: string[]) => rows.map(row => stripTerminalSequences(row).trimEnd());
+const plain = (rows: readonly string[]) => rows.map(row => stripTerminalSequences(row).trimEnd());
 const render = (chat: Container) => plain(chat.render(width)).join("\n");
 let stop: (() => void) | undefined;
 let oldKeys: KeybindingsManager;

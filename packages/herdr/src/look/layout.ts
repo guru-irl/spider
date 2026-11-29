@@ -69,7 +69,7 @@ export function buildGlassLayout(currentMain: unknown, names: CloneNames, instal
       if (key === 'tabs') {
         const autoHideTabs = names.autoHideTabs !== false;
         node.size = { px: autoHideTabs ? edits.tabs.stripPx : edits.tabs.fullPx };
-        content.props = { ...object(content.props), autoHideTabs };
+        content.props = { ...object(content.props), autoHideTabs, ...(autoHideTabs && typeof node.id === 'string' ? { autoHideTabsBlock: node.id } : {}) };
       }
     }
   }

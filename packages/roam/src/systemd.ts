@@ -38,7 +38,7 @@ ExecStart=${quote(node, true)} ${quote(supervisor, true)}${input.mode === "v0" ?
 Environment=${quote(`SPIDER_GLOBAL_ROOT=${root}`, false)}
 ${pi === null ? "" : `Environment=${quote(`SPIDER_ROAM_PI=${pi}`, false)}\n`}${agentDir === null ? "" : `Environment=${quote(`PI_CODING_AGENT_DIR=${agentDir}`, false)}\n`}${coreEnvironment}${pathEnvironment}Restart=on-failure
 RestartSec=10s
-UMask=0077
+${input.mode === "v0" ? "Nice=10\nIOSchedulingClass=idle\nRestartSteps=5\nRestartMaxDelaySec=5min\n" : ""}UMask=0077
 
 [Install]
 WantedBy=default.target

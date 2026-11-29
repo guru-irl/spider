@@ -24,6 +24,8 @@ host selection method is not recognized, leave Pi's selection unchanged.
 
 Cache warms between user prompts share one dim notice. Move it below intervening transcript content and show the count, available AIC estimate, and any Pi notes.
 
+Cache misses show a warning icon and `Cache miss` label. Dim details show Pi's reason, if any, the re-billed token count, and the estimated extra cost. Show AIC for Copilot models when rates are available. For other models, keep Pi's dollar estimate when available.
+
 ## Card layout
 
 1. Pi owns the transcript spacer and the default tool box. Notification renderers return their box without another spacer. Between adjacent tinted cards or sent-message bands, remove the spacer and the lower block's top edge; the upper block's bottom edge is the whole half-line gap, including across empty assistant turns. A tinted block's half edge is also the whole gap to adjacent plain or unboxed content; remove Pi's spacer on either side. In fullscreen, a reply's copy outline shares its seam with the next Spider card. Use Pi's `outputPad` when supplied. The fallback is one column. Replace blank top and bottom padding with half edges. Remove blank content rows next to the edges. Draw a status bar with `▖`, `▌`, and `▘` in the left half of column zero, matching the editor and queue. Leave column one blank before the content. Use `dim` for ordinary cards, `accent` for compaction, `warning` for warning and question escalations, and `error` for blocked escalations. Exec and subagent run cards use `dim` while running, `success` on success, and `error` on failure. Cancelled or killed runs stay `dim`. The sent-message band uses right-half glyphs in the accent. Keep one cell of fill on the right by default, with no outline.
@@ -157,6 +159,7 @@ stay the same.
 | spider | ◆ U+25C6 | 󰯊 U+F0BCA |
 | warning | ▲ U+25B2 | 󰀪 U+F002A |
 | failure | × U+00D7 | 󰅖 U+F0156 |
+| cacheMiss | ! U+0021 | 󱙀 U+F1640 |
 | success | ✓ U+2713 | 󰄬 U+F012C |
 | question | ? U+003F | 󰋖 U+F02D6 |
 | running | ● U+25CF | ● U+25CF |

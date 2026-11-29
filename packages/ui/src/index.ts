@@ -107,7 +107,8 @@ export { DecisionLinks, type DockLink } from "./decisions/links.js";
 export { renderDiffView } from "./components/diff-view";
 export { renderTable } from "./components/table";
 export { StartupHeader, type IntroTheme, type StartupFacts, type StartupResourceCounts, type StartupSessionStats } from "./components/intro-header.js";
-export { DEFAULT_INTRO_STYLE, isIntroStyle } from "./intro-style.js";
+export type { StartupUpdateNotice } from "./components/intro-updates.js";
+export { DEFAULT_INTRO_STYLE, DEFAULT_UPDATE_NOTICE, isIntroStyle, isUpdateNoticeMode } from "./intro-style.js";
 export { renderDocked, type DockedFacts, type DockedUsage } from "./components/docked.js";
 
 // ---- Phase 8: per-action renderers ----

@@ -9,7 +9,7 @@ import { embeddingRepoPath, getEmbeddingRuntimeErrors } from "./embedding-runtim
 import { bundledSkillCollections } from "@spider/superpowers";
 import { diagnoseDurableChildren } from '@spider/subagents';
 
-import { DEFAULT_INTRO_STYLE, isAbsolutePathList, isIconStyle, isIntroStyle, isToolSelectorList } from "@spider/ui";
+import { DEFAULT_INTRO_STYLE, DEFAULT_UPDATE_NOTICE, isAbsolutePathList, isIconStyle, isIntroStyle, isToolSelectorList, isUpdateNoticeMode } from "@spider/ui";
 import { isUsageConfigKey, readUsageConfig, USAGE_DEFAULTS, usageConfigError } from "./usage/config.js";
 import { usageDoctorLines } from "./usage/doctor.js";
 import { COMPACTION_DEFAULTS, compactionConfigError } from "./compaction/config.js";
@@ -34,6 +34,7 @@ export const DEFAULTS: Readonly<Record<string, unknown>> = {
   ...DECISION_SHORTCUT_DEFAULTS,
   "ui.icons": "text",
   "ui.intro": DEFAULT_INTRO_STYLE,
+  "ui.updateNotice": DEFAULT_UPDATE_NOTICE,
   "ui.accent": SPIDER_BLUE.id,
   "ui.inputBand": true,
   "ui.spiderGlyphs": false,
@@ -154,6 +155,9 @@ function configLayers(cwd: string, localRoot = paths.projectRoot(cwd), globalRoo
     if (Object.hasOwn(layer.config, "ui.icons") && !isIconStyle(layer.config["ui.icons"])) {
       errors.push(`invalid ui.icons in ${file}: expected text or nerd`);
     }
+    if (Object.hasOwn(layer.config, "ui.updateNotice") && !isUpdateNoticeMode(layer.config["ui.updateNotice"])) {
+      errors.push(`invalid ui.updateNotice in ${file}: expected intro or off`);
+    }
     for (const key of INPUT_APPEARANCE_BOOLEAN_KEYS) {
       if (Object.hasOwn(layer.config, key) && typeof layer.config[key] !== "boolean") {
         errors.push(`invalid ${key} in ${file}: expected a boolean`);
@@ -270,6 +274,9 @@ export function configValues(cwd: string, localRoot?: string, globalRoot: string
   const globalIcons = isIconStyle(g["ui.icons"]);
   all["ui.icons"] = localIcons ? p["ui.icons"] : globalIcons ? g["ui.icons"] : DEFAULTS["ui.icons"];
   sources["ui.icons"] = localIcons ? "local" : globalIcons ? "global" : "default";
+  const localNotice = isUpdateNoticeMode(p["ui.updateNotice"]), globalNotice = isUpdateNoticeMode(g["ui.updateNotice"]);
+  all["ui.updateNotice"] = localNotice ? p["ui.updateNotice"] : globalNotice ? g["ui.updateNotice"] : DEFAULT_UPDATE_NOTICE;
+  sources["ui.updateNotice"] = localNotice ? "local" : globalNotice ? "global" : "default";
   if (!isIntroStyle(all["ui.intro"])) {
     all["ui.intro"] = DEFAULT_INTRO_STYLE;
     sources["ui.intro"] = "default";
@@ -329,6 +336,9 @@ export function controlConfig(op: "get" | "set" | "unset", cwd: string, key?: st
   }
   const valueError = op === "set" ? compactionConfigError(key, value) ?? routingSafetyConfigError(key, value, scope) : undefined;
   if (valueError) throw new Error(valueError);
+  if (op === "set" && key === "ui.updateNotice" && !isUpdateNoticeMode(value)) {
+    throw new Error("ui.updateNotice must be intro or off");
+  }
   if (op === "set" && key === STATUS_NUDGE_KEY && statusNudgeMinutes(value) === undefined) {
     throw new Error(`${STATUS_NUDGE_KEY} must be a positive finite number of minutes`);
   }

@@ -66,6 +66,7 @@ const ICONS = {
   arrowRight: { text: "→", nerd: "→" },
   arrowUp: { text: "↑", nerd: "↑" },
   arrowDown: { text: "↓", nerd: "↓" },
+  update: { text: "↑", nerd: "\uF0AA " },
 } as const;
 
 export type IconRole = keyof typeof ICONS;

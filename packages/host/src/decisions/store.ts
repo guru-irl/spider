@@ -9,6 +9,16 @@ export class DecisionInputError extends Error {
   }
 }
 
+export class DecisionDatabaseError extends Error {}
+
+function parseStoredJson<T>(json: string): T {
+  try { return JSON.parse(json) as T; }
+  catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    throw new DecisionDatabaseError("Invalid JSON in a saved decision or status report.", { cause: error });
+  }
+}
+
 export function decisionObject(value: unknown, field: string, keys?: readonly string[]): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new DecisionInputError(field, "Provide an object.");
   const object = value as Record<string, unknown>;
@@ -123,15 +133,15 @@ function fromRow(row: DecisionRow): Decision {
     id: `D${row.number}` as const, sessionId: row.session_id, number: row.number, revision: row.revision,
     seenRevision: row.seen_revision, createdAt: row.created_at, updatedAt: row.updated_at,
     title: row.title, why: row.why, question: row.question,
-    options: JSON.parse(row.options_json) as DecisionFields["options"],
-    recommended: row.recommended_json === null ? undefined : JSON.parse(row.recommended_json) as DecisionFields["recommended"],
+    options: parseStoredJson<DecisionFields["options"]>(row.options_json),
+    recommended: row.recommended_json === null ? undefined : parseStoredJson<DecisionFields["recommended"]>(row.recommended_json),
     multiSelect: row.multi_select === 1, waiting: row.waiting === 1,
   };
   switch (row.state) {
     case "open": return { ...base, state: "open" };
     case "withdrawn": return { ...base, state: "withdrawn", withdrawReason: row.withdraw_reason };
     case "answered": return {
-      ...base, state: "answered", answer: JSON.parse(row.answer_json) as DecisionAnswer,
+      ...base, state: "answered", answer: parseStoredJson<DecisionAnswer>(row.answer_json),
       note: row.note ?? undefined, answerSeq: row.answer_seq, answeredAt: row.answered_at, deliveredAt: row.delivered_at,
     };
   }
@@ -239,7 +249,7 @@ export function openDecisionStore(db: Db, sessionId: string, now: () => number =
     },
     viewStatus() {
       const row = latestStatus();
-      return row ? { version: row.version, report: JSON.parse(row.report_json) as StatusReport, createdAt: row.created_at } : null;
+      return row ? { version: row.version, report: parseStoredJson<StatusReport>(row.report_json), createdAt: row.created_at } : null;
     },
   };
 }

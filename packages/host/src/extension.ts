@@ -16,9 +16,9 @@ export { UsageRuntime } from "./usage/runtime.js";
 import { mountHerdr, effectiveHerdrConfigPath, standardHerdrConfigPath, type HerdrMount } from "./herdr/mount.js";
 import { routeKillAction } from "./herdr/kill-job.js";
 import { notifyHandler, parseNotificationInput } from "./notifications/action.js";
-import { checkDecisionScope, DECISION_DB_UNAVAILABLE, DECISION_NO_UI, executeDecisionAction } from "./decisions/actions";
+import { checkDecisionScope, DECISION_DB_UNAVAILABLE, DECISION_NO_UI, executeDecisionAction, isDecisionDatabaseError } from "./decisions/actions";
 import { nativeDecisionCwd, registerDecisionSessions, type DecisionSessionPorts } from "./decisions/session";
-import { openDecisionStore } from "./decisions/store";
+import { DecisionDatabaseError, openDecisionStore } from "./decisions/store";
 import { installDecisionDelivery } from "./decisions/delivery";
 import { registerDecisionAnswerBand } from "./decisions/answer-band";
 import { HERDR_NOTICES, herdrErrorNotice } from '@spider/herdr/notices';
@@ -816,7 +816,22 @@ export function buildActionCtx(
   const runRecordAction = args.action === "run" || args.action === "kill" || args.action === "message" || args.action === "notify" && process.env.PI_SUBAGENT_CHILD !== "1";
   // With no explicit override, this resolution also identifies the session-owned DB.
   const sessionRun = runRecordAction ? openSessionRunDb(ctxCwd ?? process.cwd(), sessionId, !explicitCwd ? project : undefined) : undefined;
-  const worktreeDb = sessionRun?.db ?? openProject(project.projectKey);
+  // Tag failures from actual DB opens, not from resolving the cwd or loading config.
+  const decisionDbs: Db[] | undefined = args.action === "ask" || args.action === "status" ? [] : undefined;
+  function open<T extends Db | undefined>(fn: () => T): T {
+    if (!decisionDbs) return fn();
+    try {
+      const db = fn();
+      if (db) decisionDbs.push(db);
+      return db;
+    } catch (error) {
+      for (const db of decisionDbs) {
+        try { db.close(); } catch { /* preserve the open error */ }
+      }
+      throw new DecisionDatabaseError(DECISION_DB_UNAVAILABLE, { cause: error });
+    }
+  }
+  const worktreeDb = sessionRun?.db ?? open(() => openProject(project.projectKey));
   // For git repos: open the repo DB
   // For non-git dirs: create a repo-schema DB at worktree root (memory tables live in repo tier)
   // IMPORTANT 6: Use paths.projectRoot to get <root>/.spider (dotted dir)
@@ -825,9 +840,9 @@ export function buildActionCtx(
     : path.join(paths.projectRoot(project.projectKey), "repo.db");
   // Reporting on a repo must never create or migrate its DB. Other actions still
   // use the writable, migrated connection they require.
-  const repoDb = readOnlyRepo
+  const repoDb = open(() => readOnlyRepo
     ? openDbReadOnlyAt(repoPath)
-    : project.repoKey ? openRepo(project.repoKey) : openDbAt(repoPath, "repo");
+    : project.repoKey ? openRepo(project.repoKey) : openDbAt(repoPath, "repo"));
   // Resolved once per dispatch so packages/subagents/src/actions/run.ts (which cannot
   // import @spider/host to read config itself) can apply the models.defaults[<role>]
   // precedence without ever touching the config file directly.
@@ -837,7 +852,7 @@ export function buildActionCtx(
   if (args.action === "run" && configuredChildMode !== "rpc" && configuredChildMode !== "print") throw new Error("subagents.childMode must be rpc or print");
   const childMode = configuredChildMode === "print" ? "print" : "rpc";
   const accounting = usageRuntimes.get(pi);
-  return { formatRunCost: makeRunCostFormatter(() => usageServices.get(pi)?.snapshot()), usage: accounting?.factory(sessionId), reportUsage: accounting ? (db, run) => accounting.reportRun(db, run) : undefined, db: worktreeDb, runDbPath: sessionRun?.dbPath, repoDb, globalDb: openGlobal(), project, sessionId, cwd, injectionCwd: ctxCwd ?? rawCwd, pi, models, onPartial, modelRegistry, modelDefaults, signal, parentModel, childMode, reviewerExcludeTools, subagentOnlyExtensions };
+  return { formatRunCost: makeRunCostFormatter(() => usageServices.get(pi)?.snapshot()), usage: accounting?.factory(sessionId), reportUsage: accounting ? (db, run) => accounting.reportRun(db, run) : undefined, db: worktreeDb, runDbPath: sessionRun?.dbPath, repoDb, globalDb: open(openGlobal), project, sessionId, cwd, injectionCwd: ctxCwd ?? rawCwd, pi, models, onPartial, modelRegistry, modelDefaults, signal, parentModel, childMode, reviewerExcludeTools, subagentOnlyExtensions };
 }
 
 async function dispatchWithDoctorSnapshot(
@@ -856,7 +871,10 @@ async function dispatchWithDoctorSnapshot(
     if (params.action === "ask" && params.op === "post" && !canPost) return { error: DECISION_NO_UI };
     let actionCtx: ActionCtx;
     try { actionCtx = buildActionCtx(pi, { ...params, cwd }, sessionId, cwd); }
-    catch { return { error: DECISION_DB_UNAVAILABLE }; }
+    catch (error) {
+      if (isDecisionDatabaseError(error)) return { error: DECISION_DB_UNAVAILABLE };
+      throw error;
+    }
     try {
       actionCtx.decisionAccess = {
         store: openDecisionStore(actionCtx.db, sessionId), canPost,

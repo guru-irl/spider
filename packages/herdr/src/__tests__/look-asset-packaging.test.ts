@@ -15,6 +15,8 @@ it('packs the native, pane-enabled, and 0.1.18 look assets', () => {
     'packages/herdr/assets/look/native-navigation-0.1.16.json',
     'packages/herdr/assets/look/native-panel-0.1.16.json',
     'packages/herdr/assets/look/native-picker-0.1.16.json',
+    'packages/herdr/assets/look/brand/spider-mark.svg',
+    'packages/herdr/assets/look/brand/spider-wordmark.svg',
     'packages/herdr/assets/look/pane-navigation-b.json',
     'packages/herdr/assets/look/pane-panel-b.json',
     'packages/herdr/assets/look/pane-picker-b.json',

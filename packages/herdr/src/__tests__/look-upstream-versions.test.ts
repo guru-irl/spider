@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
 import shippedPatches from '../../assets/look/patches.json' with { type: 'json' };
-import { applyLookPatches, selectLookPatches, type HerdrClones, type LookPatchSet } from '../look/patches.js';
+import { applyLookPatches, applyModPatches, selectLookPatches, type HerdrClones, type LookPatchSet } from '../look/patches.js';
 
 async function clones(version: string): Promise<HerdrClones> {
   const result = {} as HerdrClones;
@@ -14,6 +14,18 @@ async function clones(version: string): Promise<HerdrClones> {
 }
 
 describe('look patches across Herdr releases', () => {
+  it.each(['0.1.12', '0.1.13', '0.1.16', '0.1.18'])('only replaces the expanded brand image and label on %s', async version => {
+    const stock = await readFile(new URL(`./fixtures/herdr-${version}/mods/workspace-chrome/main.js`, import.meta.url), 'utf8');
+    const records = selectLookPatches(shippedPatches as LookPatchSet, version).mods['workspace-chrome']!;
+    const before = applyModPatches({ 'main.js': stock }, records.filter(p => p.id !== 'brand-spider'))['main.js'];
+    const after = applyModPatches({ 'main.js': stock }, records)['main.js'];
+    const stockBrand = '.child(image("frame/welcome/herdr.png").size(20).rounded(5)).child(div().font_semibold().text_color(t.foreground).child("Herdr"))';
+    const spiderBrand = '.child(svg("mods/spider-chrome/spider-mark.svg").size(20).text_color(t.foreground)).child(svg("mods/spider-chrome/spider-wordmark.svg").w(46).h(20).text_color(t.foreground))';
+    expect(before).toContain(stockBrand);
+    expect(after).toContain(`.when(!collapsed, el => el.child(h_flex().flex_1().gap(8).items_center()/* spider-look:brand-spider */${spiderBrand}))`);
+    expect(after.replace(`/* spider-look:brand-spider */${spiderBrand}`, stockBrand)).toBe(before);
+  });
+
   it('patches every real 0.1.12 built-in and repeats without changing bytes', async () => {
     const patched = await applyLookPatches(await clones('0.1.12'), shippedPatches as LookPatchSet);
     expect(patched.agents.clonedFrom).toEqual({ name: 'agents', version: '0.1.12' });

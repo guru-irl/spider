@@ -16,6 +16,9 @@ export { UsageRuntime } from "./usage/runtime.js";
 import { mountHerdr, effectiveHerdrConfigPath, standardHerdrConfigPath, type HerdrMount } from "./herdr/mount.js";
 import { routeKillAction } from "./herdr/kill-job.js";
 import { notifyHandler, parseNotificationInput } from "./notifications/action.js";
+import { checkDecisionScope, DECISION_DB_UNAVAILABLE, DECISION_NO_UI, executeDecisionAction } from "./decisions/actions";
+import { nativeDecisionCwd, registerDecisionSessions, type DecisionSessionPorts } from "./decisions/session";
+import { openDecisionStore } from "./decisions/store";
 import { HERDR_NOTICES, herdrErrorNotice } from '@spider/herdr/notices';
 import { HerdrError } from '@spider/herdr/client/parse';
 import { RemoteRuntimeError } from '@spider/herdr/remote/runtime';
@@ -212,7 +215,7 @@ export const SPIDER_PARAMETERS = {
       type: "string",
       enum: [
         "search", "remember", "recall", "exec", "exec_file", "batch",
-        "index", "fetch", "run", "kill", "todo", "skill", "import", "message", "notify", "control", "loop", "schedule",
+        "index", "fetch", "run", "kill", "todo", "skill", "import", "message", "notify", "control", "loop", "schedule", "ask", "status",
       ],
       description: "The spider verb to run.",
     },
@@ -222,7 +225,7 @@ export const SPIDER_PARAMETERS = {
     mark: { type: "string", description: "control upstream-watch: mark a reviewed baseline as '<package> <ref>' (run the watch first to fetch the mirror)." },
     force: { type: "boolean", description: "control skill sub=curate: run even when the organism is disabled, the curator is paused, or the minimum interval has not elapsed (decay can mark skills stale/archived). fetch: skip the cache TTL and refetch. todo op=clear: remove all todos in the current session, including open items (default removes only done items; session selectors are rejected)." },
     consolidate: { type: "boolean", description: "control skill sub=curate: request aux-model consolidation of eligible agent-created skills when a model and candidates are available; absorbed skills are archived." },
-    op: { type: "string", enum: ["get", "set", "unset", "add", "list", "toggle", "remove", "clear", "sessions", "view", "distill", "approve", "reject"], description: "Sub-op. control config: get/set/unset. todo: add/list/toggle/remove/clear/sessions/view. skill: list/view/distill/add/approve/reject; op=add requires final-format SKILL.md with exactly name and a Use when description; STAGES a candidate for review (name+text; never activates); approval/rejection are explicit; an unrecognized op is a host-visible error, never a silent listing." },
+    op: { type: "string", enum: ["get", "set", "unset", "add", "list", "toggle", "remove", "clear", "sessions", "view", "distill", "approve", "reject", "post", "update", "withdraw"], description: "Sub-op. control config: get/set/unset. todo: add/list/toggle/remove/clear/sessions/view. ask: post/update/withdraw/list. status: set/view. skill: list/view/distill/add/approve/reject; op=add requires final-format SKILL.md with exactly name and a Use when description; STAGES a candidate for review (name+text; never activates); approval/rejection are explicit; an unrecognized op is a host-visible error, never a silent listing." },
     key: { type: "string", description: "control config key." },
     value: { description: "control config value (for op='set')." },
     sub: { type: "string", description: "control memory sub-command (pending|approve|reject|status|forget; consolidate is deprecated -> status + forget)." },
@@ -294,7 +297,28 @@ export const SPIDER_PARAMETERS = {
     thinking: { type: "string", enum: THINKING_LEVELS as readonly string[], description: "SINGLE-mode reasoning/thinking level; overrides the resolved model suffix. Tasks, chain and pipeline use per-item thinking fields." },
     skill: { type: "string", description: "Skill the spawned subagent should follow." },
     context: { type: "string", enum: ["fresh", "fork"], description: "Child context: fresh, or fork from this session." },
-    id: { type: "string", description: "Run id/prefix (todo toggle/remove: per-session seq). For kill, use an owned remote job ID or unique prefix, a subagent run ID or name, or 'all' for active subagents. A remote job reports cancellation through spider.job_done." },
+    id: { type: "string", description: "Run id/prefix (todo toggle/remove: per-session seq). For ask update/withdraw, use an open ID such as D1. For kill, use an owned remote job ID or unique prefix, a subagent run ID or name, or 'all' for active subagents. A remote job reports cancellation through spider.job_done." },
+    // ask and status (native session only)
+    title: { type: "string", description: "ask: one line, up to 60 characters after trimming." },
+    why: { type: "string", description: "ask: at least 40 characters. Explain what depends on the answer and what you found." },
+    question: { type: "string", description: "ask: the nonblank question the user needs to answer." },
+    options: { type: "array", description: "ask: 2 to 4 options with unique labels. Other, Type something., and Next are reserved.", items: {
+      type: "object", required: ["label", "effect"], additionalProperties: false, properties: {
+        label: { type: "string", description: "One line, up to 60 characters." },
+        effect: { type: "string", description: "At least 20 characters explaining what happens and what it costs." },
+        preview: { type: "string", description: "Optional Markdown preview." },
+      },
+    } },
+    recommended: { description: "ask: give an exact option label and a nonblank reason. Use null in an update to clear it.", anyOf: [
+      { type: "object", required: ["label", "reason"], additionalProperties: false, properties: { label: { type: "string" }, reason: { type: "string" } } }, { type: "null" },
+    ] },
+    multiSelect: { type: "boolean", description: "ask: allow multiple choices. Defaults to false." },
+    waiting: { type: "boolean", description: "ask: true when work has stopped for this decision. Defaults to false." },
+    headline: { type: "string", description: "status set: one line naming the state of the work." },
+    done: { type: "array", items: { type: "string" }, description: "status set: required one-line bullets, or []." },
+    now: { type: "array", items: { type: "string" }, description: "status set: at least one one-line bullet about what is in progress." },
+    next: { type: "array", items: { type: "string" }, description: "status set: at least one one-line bullet about what comes next." },
+    risks: { type: "array", items: { type: "string" }, description: "status set: optional one-line bullets about risks." },
     timeoutMs: { type: "integer", minimum: 1, description: "Give up after N ms (message)." },
     // loop / schedule: persistent named session triggers for external work, never subagent polling
     interval: { type: "string", description: "loop: fixed interval like 5m or 1h (minimum 60 seconds, maximum 24 days), mutually exclusive with cron. Runs immediately, then keeps one busy occurrence due until idle. Omit both for a self-paced loop." },
@@ -303,7 +327,7 @@ export const SPIDER_PARAMETERS = {
     tz: { type: "string", description: "loop cron: IANA time zone such as Asia/Kolkata. Defaults to the captured machine zone. Applies only with cron and keeps its spelling across reload and resume." },
     delaySeconds: { type: "number", description: "schedule: seconds before a one-shot wakeup, rounded and clamped to 60–3600; waits for idle. Exactly one of delaySeconds and at. Replaces only the same name, default wakeup." },
     prompt: { type: "string", description: "loop/schedule: prompt to deliver as a follow-up user message. loop without prompt, interval or cron lists all triggers; timing fields need a prompt. Prompts cannot start with '/' except an exact self-paced /loop <prompt> re-arm with the same name (pass name:\"loop\" for the default loop). For external work (CI, deploys, timers), not polling subagents or remote spider jobs; their completion notices arrive automatically." },
-    reason: { type: "string", description: "schedule: why this delay, in one short sentence." },
+    reason: { type: "string", description: "schedule: why this delay, in one short sentence. ask withdraw: why the decision no longer matters." },
     noop: { type: "boolean", description: "schedule: label a routine check; the wakeup is still scheduled." },
     stop: { type: "boolean", description: "loop: stop only the named loop and its re-arm, not an independent one-shot. schedule: cancel only the named one-shot. Defaults: loop and wakeup. No other fields required. Persistent top-level sessions only. Triggers survive /reload and same-session resume; new and fork start empty. Nothing fires during closure or sleep." },
     // message
@@ -817,7 +841,35 @@ export function buildActionCtx(
 async function dispatchWithDoctorSnapshot(
   pi: PiToolAPI, params: SpiderArgs, ctx: unknown, ownedActions: ReadonlyMap<string, ActionHandler>,
   onPartial?: (text: string) => void, signal?: AbortSignal, onSessionProject?: (project: ProjectInfo) => void, toolCallId?: string,
+  decisions?: ReturnType<typeof registerDecisionSessions>,
 ): Promise<unknown> {
+  if (params.action === "ask" || params.action === "status") {
+    if (process.env.PI_SUBAGENT_CHILD === "1") return { error: "Report the question or status to your parent instead." };
+    const sessionId = sessionIdOf(ctx);
+    const cwd = nativeDecisionCwd(ctx);
+    if (!sessionId || !cwd) return { error: "Decisions and status require a native Pi session." };
+    const invalid = checkDecisionScope(params);
+    if (invalid) return invalid;
+    const canPost = decisions?.canPost(ctx, sessionId) === true;
+    if (params.action === "ask" && params.op === "post" && !canPost) return { error: DECISION_NO_UI };
+    let actionCtx: ActionCtx;
+    try { actionCtx = buildActionCtx(pi, { ...params, cwd }, sessionId, cwd); }
+    catch { return { error: DECISION_DB_UNAVAILABLE }; }
+    try {
+      actionCtx.decisionAccess = {
+        store: openDecisionStore(actionCtx.db, sessionId), canPost,
+        onChange(change) {
+          const active = decisions?.active();
+          if (active?.sessionId === sessionId) active.notify(change);
+        },
+      };
+      return await dispatch(params, actionCtx, ownedActions);
+    } finally {
+      for (const db of [actionCtx.db, actionCtx.repoDb, actionCtx.globalDb]) {
+        try { db.close(); } catch { /* closing must not mask a committed write */ }
+      }
+    }
+  }
   // Validate notify before resolving any caller-supplied project or storage path.
   if (params.action === "notify") {
     parseNotificationInput(params);
@@ -904,7 +956,7 @@ async function dispatchWithDoctorSnapshot(
 
 type V0IntercomFactory = { hasConfig(root: string): boolean; create(root: string): { prepare: V0Prepare; prepareReply?: V0PrepareReply } };
 
-export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBroker?: IntercomBrokerPort; bootId?: () => Promise<string>; copyButtons?: { host: CopyButtonsHost; copy: (text: string) => Promise<void> }; inputBand?: InputBandHost; piVersion?: string; v0Intercom?: V0IntercomFactory } = {}): void {
+export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBroker?: IntercomBrokerPort; bootId?: () => Promise<string>; copyButtons?: { host: CopyButtonsHost; copy: (text: string) => Promise<void> }; inputBand?: InputBandHost; piVersion?: string; v0Intercom?: V0IntercomFactory; decisions?: DecisionSessionPorts } = {}): void {
   // Admission must be the first session_start registration, before any producer opens a writer.
   const admissionPorts = createAdmissionPorts(ports.bootId ? { bootId: ports.bootId } : {});
   let activationContext: ExtensionContext | undefined;
@@ -1140,6 +1192,12 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   // todos (ctx-native): dispatch always supplies ctx.db + ctx.sessionId, so the
   // action needs no closure deps; the /todos command resolves db+session per call.
   registerAction("todo", makeTodo());
+  // No answer screen is installed yet. In production canPost stays false.
+  const decisions = registerDecisionSessions(pi as unknown as ExtensionAPI, ordinaryWorkAllowed, ports.decisions);
+  const decisionHandler: ActionHandler = (args, ctx) => ctx.decisionAccess
+    ? executeDecisionAction(args, ctx.decisionAccess) : { error: "Decisions and status require a native Pi session." };
+  registerAction("ask", decisionHandler);
+  registerAction("status", decisionHandler);
 
   // Explicit staging is foreground review, including in children. It never
   // constructs a background organism, learner or drain.
@@ -1307,9 +1365,10 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       // empty update fired before any output exists: it materialises the result section
       // immediately, so a long command shows a live (and ctrl+o-expandable) result instead
       // of nothing until exit. Subsequent calls carry cumulative, capped snapshots.
-      if (ctx) { currentContext = ctx; accounting.activate(ctx); }
-      const emit = typeof onUpdate === "function" ? (onUpdate as (u: unknown) => void) : undefined;
       const action = String((args as { action?: unknown })?.action ?? "");
+      const nativeDecisionAction = action === "ask" || action === "status";
+      if (ctx && !nativeDecisionAction) { currentContext = ctx; accounting.activate(ctx); }
+      const emit = typeof onUpdate === "function" ? (onUpdate as (u: unknown) => void) : undefined;
       const streams = action === "exec" || action === "exec_file" || action === "batch";
       if (emit && streams) emit({ content: [], details: undefined });
       const onPartial = emit && streams
@@ -1336,7 +1395,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       // Reuse only this call's non-explicit resolution, never a prior binding or cwd.
       let sessionProject: ProjectInfo | undefined;
       try {
-        r = await dispatchWithDoctorSnapshot(pi, args as SpiderArgs, ctx, ownedActions, onPartial, abortSignal, project => { sessionProject = project; }, toolCallId);
+        r = await dispatchWithDoctorSnapshot(pi, args as SpiderArgs, ctx, ownedActions, onPartial, abortSignal, project => { sessionProject = project; }, toolCallId, decisions);
       } catch (error) {
         if (args.on !== undefined && (error instanceof HerdrError || error instanceof RemoteRuntimeError)) {
           const detail = error instanceof HerdrError ? error : new HerdrError(error.code, error.message);
@@ -1346,6 +1405,10 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
         rethrowWithMessage(error, `spider ${action || "call"}`);
       }
       const result = toToolResult(r);
+      if (nativeDecisionAction) {
+        // Unlike older actions, an empty status read explicitly returns null details.
+        return (r as { details?: unknown } | undefined)?.details === null ? { ...result, details: null } : result;
+      }
       const sessionId = sessionIdOf(ctx);
       if (action !== "loop" && action !== "schedule" && sessionId && process.env.PI_SUBAGENT_CHILD !== "1") {
         try {

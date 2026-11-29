@@ -24,6 +24,8 @@ const handlers: Array<[string, string, string]> = [
   ["skill", "packages/organism/src/actions.ts", "skillAction"],
   ["loop", "packages/host/src/loop/index.ts", "loop"],
   ["schedule", "packages/host/src/loop/index.ts", "schedule"],
+  ["ask", "packages/host/src/decisions/actions.ts", "executeDecisionAction"],
+  ["status", "packages/host/src/decisions/actions.ts", "executeDecisionAction"],
 ];
 
 describe("model-facing control and run parameters", () => {

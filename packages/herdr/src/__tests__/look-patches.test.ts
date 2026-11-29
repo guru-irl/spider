@@ -9,6 +9,7 @@ import glassTheme from '../../assets/themes/spider-glass.json' with { type: 'jso
 import { applyLookPatches, type HerdrClones, type LookPatchSet } from '../look/patches.js';
 import { projectAgentChildren, filterTopLevelAgents, loadAgentFeeds, selectAgentChildren, agentRenderInputs, agentChildRows } from '../../assets/agents/children.js';
 import { buildGlassLayout } from '../look/layout.js';
+import { restoreLayout } from '../setup/layout-undo.js';
 import { HERDR_LABELS, HERDR_KINDS, HerdrLabelContract } from '../contracts.js';
 import type { AgentTerminal } from '../../assets/agents/children.js';
 import type { Owner, RunSummary, SessionFeed } from '../contracts.js';
@@ -46,6 +47,28 @@ function findNode(value: unknown, id: string): Record<string, unknown> | undefin
 }
 
 describe('glass layout', () => {
+  it('halves the base vertical terminal padding in a fresh layout', () => {
+    expect(buildGlassLayout(layoutFixture(), names).terminal_padding).toEqual([14, 6]);
+  });
+  it('keeps the reduced padding and layout unchanged on a repeat', () => {
+    const source = layoutFixture();
+    const first = buildGlassLayout(source, names);
+    expect(first.terminal_padding).toEqual([14, 6]);
+    expect(buildGlassLayout(source, names, first)).toEqual(first);
+  });
+  it('preserves custom terminal padding in the installed layout', () => {
+    const installed = { ...buildGlassLayout(layoutFixture(), names), terminal_padding: [22, 9] };
+    expect(buildGlassLayout(layoutFixture(), names, installed).terminal_padding).toEqual([22, 9]);
+  });
+  it('restores base terminal padding when an upgrade is undone', () => {
+    const source = layoutFixture();
+    const before = { ...buildGlassLayout(source, names), terminal_padding: [14, 12] };
+    const after = buildGlassLayout(source, names, before);
+    expect(after.terminal_padding).toEqual([14, 6]);
+    const bytes = (value: unknown) => Buffer.from(JSON.stringify(value));
+    const restored = restoreLayout(bytes(after), bytes(before), bytes(after), 'Spider.json', false);
+    expect(JSON.parse(restored!.toString()).terminal_padding).toEqual([14, 12]);
+  });
   it('preserves files and changes and the hidden dock bounds', () => {
     const source = layoutFixture(); const before = JSON.stringify(source);
     const result = buildGlassLayout(source, names);

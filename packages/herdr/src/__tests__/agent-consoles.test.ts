@@ -59,8 +59,9 @@ it('creates one named, labelled remote console under parallel command launches',
   const hc = withStaleConsoleSnapshots(h.hc);
   const requests = await Promise.all(Array.from({ length: 8 }, () => launch({ ...h.owner!, name: 'Builder' })));
   const consoles = await Promise.all(requests.map(request => module.ensureAgentConsole(request, hc, h.localEnv)));
+  const calls = await remoteConsoles(); expect(calls, 'parallel view opens must issue one hc run').toHaveLength(1);
   expect(new Set(consoles.map(console => console?.address)).size).toBe(1);
-  const calls = await remoteConsoles(); expect(calls).toHaveLength(1); const argv = calls[0].argv;
+  const argv = calls[0].argv;
   expect(argv).toContain('--on'); expect(argv[argv.indexOf('--on') + 1]).toBe('remote.invalid'); expect(argv).toContain('--bg'); expect(argv).toContain('--no-notify'); expect(argv).toContain('--outlive-parent');
   const name = argv[argv.indexOf('--name') + 1]; expect(name).toMatch(/^[a-z0-9_-]{1,32}$/);
   expect(argv).not.toContain('--parent');
@@ -75,22 +76,44 @@ it('creates one named, labelled remote console under parallel command launches',
   }
 }, 20000);
 
-it.each(['matching', 'foreign'] as const)('handles a %s console name collision without a cached handle', async identity => {
+it('refuses a cached console whose owner changed before the snapshot caught up', async () => {
+  const { h, launch, remoteConsoles } = await fixture('fake', 'socket');
+  const first = (await openRetainedConsole(await launch(), h.hc, h.localEnv))!;
+  await h.remoteHc.setLabels(first.address.split('/').at(-1) as TerminalAddress, { 'spider.owner-terminal': 'other-terminal' });
+  await expect(openRetainedConsole(await launch(), withStaleConsoleSnapshots(h.hc), h.localEnv))
+    .rejects.toMatchObject({ code: 'console-identity-mismatch' });
+  expect(await remoteConsoles()).toHaveLength(1);
+  expect((await h.hc.get(first.address)).state).toBe('live');
+}, 20000);
+
+it.each([
+  { identity: 'matching labels', labels: {}, code: null },
+  { identity: 'a foreign owner', labels: { 'spider.owner-terminal': 'other-terminal' }, code: 'console-identity-mismatch' },
+  { identity: 'a different console ID', labels: { 'spider.console-id': `console-${'f'.repeat(64)}` }, code: 'console-identity-mismatch' },
+  { identity: 'a different key', labels: { 'spider.console-key': 'other-console-key' }, code: 'console-identity-mismatch' },
+  { identity: 'an older runtime', labels: { 'spider.runtime': 'older-runtime' }, code: 'console-runtime-unavailable' },
+  { identity: 'an unverified core route', labels: {}, code: 'core-mismatch' },
+])('handles a console name collision with $identity and no cached handle', async ({ labels, code, identity }) => {
   const { h, launch, remoteConsoles } = await fixture('fake', 'socket');
   const request = await launch(), { owner, on } = request;
   const key = JSON.stringify([JSON.stringify([owner.sessionId, null]), on]);
-  const digest = createHash('sha256').update(key).digest('hex');
+  const digest = createHash('sha256').update(key).digest('hex'), name = `console-${digest.slice(0, 20)}`;
   // Model a launch by another process: it exists at the remote core but not in this client's snapshot or cache.
-  const winner = await h.hc.run({ name: `console-${digest.slice(0, 20)}`, on, cwd: null, parent: null,
+  const winner = await h.hc.run({ name, on, cwd: null, parent: null,
     argv: [h.nodeBinary, '-e', 'setInterval(()=>{},1000)'], background: true, noNotify: true, outliveParent: true,
     labels: { 'spider.kind': 'remote-console', 'spider.session': owner.sessionId, 'spider.machine': on,
-      'spider.owner-core': owner.terminal.coreId, 'spider.owner-terminal': identity === 'matching' ? owner.terminal.terminalId : 'other-terminal',
+      'spider.owner-core': owner.terminal.coreId, 'spider.owner-terminal': owner.terminal.terminalId,
       'spider.view-generation': owner.generation, 'spider.runtime': request.target.runtimeSha256,
-      'spider.console-id': `console-${digest}`, 'spider.console-key': key } });
+      'spider.console-id': `console-${digest}`, 'spider.console-key': key, ...labels } });
+  const terminalId = winner.address.split('/').at(-1);
+  if (identity === 'an unverified core route') {
+    const reply = await h.cli(['get', winner.address, '--json']) as Record<string, unknown>;
+    await h.scenario({ steps: [{ argvPrefix: ['get', `${winner.coreId}/${name}`], reply: { ...reply, address: `other.invalid/${terminalId}` }, once: true }] });
+  }
   const view = openRetainedConsole(request, withStaleConsoleSnapshots(h.hc), h.localEnv);
-  if (identity === 'matching') await expect(view).resolves.toMatchObject(winner);
-  else await expect(view).rejects.toMatchObject({ code: 'console-identity-mismatch' });
-  expect(await remoteConsoles()).toHaveLength(2); // The original launch and one rejected launcher, no retry.
+  if (code) await expect(view).rejects.toMatchObject({ code });
+  else await expect(view).resolves.toMatchObject({ coreId: winner.coreId, address: `${winner.coreId}/${terminalId}` });
+  expect(await remoteConsoles()).toHaveLength(2); // The original launch and one rejection, no retry.
   expect((await h.hc.get(winner.address)).state).toBe('live');
 }, 20000);
 

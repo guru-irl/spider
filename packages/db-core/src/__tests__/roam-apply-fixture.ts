@@ -127,7 +127,8 @@ export function assigned(machineId: string, epoch: number = 1): Home {
   return { sessionId: SESSION, machineId, epoch, moveId: null, updatedAt: 1 };
 }
 
-export async function transfer(source: ReplicaFixture, destination: ReplicaFixture, handlers: EffectHarness = effects()): Promise<ApplyReceipt | null> {
+export async function transfer(source: ReplicaFixture, destination: ReplicaFixture, handlers: EffectHarness = effects(),
+  applySnapshot: typeof applyBatch = applyBatch): Promise<ApplyReceipt | null> {
   const meta = source.db.prepare("SELECT machine_id, stream_id FROM roam_meta").get() as { machine_id: string; stream_id: string };
   const cursor = destination.db.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine = ? AND peer_stream = ?")
     .get(meta.machine_id, meta.stream_id) as { last_seq: number } | undefined;
@@ -136,7 +137,7 @@ export async function transfer(source: ReplicaFixture, destination: ReplicaFixtu
   if (value.header.count === 0) return null;
   const now = Date.now() + 1_000;
   const validated = await validate(value, now);
-  return apply(destination, validated, handlers, () => null, now);
+  return applySnapshot(destination.db, validated, { hubMachine: A, effects: handlers.effects, now, sessionHome: () => null });
 }
 
 export function rows(root: ReplicaFixture, table: string): unknown[] {

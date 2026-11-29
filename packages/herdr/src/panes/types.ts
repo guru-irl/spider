@@ -61,6 +61,21 @@ export type PaneAgentRow = PaneAgentRowBase & (
 export interface PaneInventoryPage { version: 1; rows: readonly PaneAgentRow[]; next: string | null; complete: boolean }
 interface RequestBase { version: 1; operationId: string }
 interface PresentationRequest extends RequestBase { presentationId: string; expectedRevision: number }
+export type PaneRoamRequest =
+  | (RequestBase & { op: 'roam-session-action'; sessionId: string; action: 'stop' | 'kill-now' | 'start'; machineId: string; homeEpoch: number } & (
+      { presentationId: string; expectedRevision: number } | { presentationId?: never; expectedRevision?: never }
+    ))
+  | (RequestBase & { op: 'roam-session-status'; sessionId: string });
+export type PaneRoamStatus = 'running' | 'stopping' | 'stopped' | 'stop-pending' | 'starting' | 'crash-loop' | 'moving' | 'owner-unverified';
+export interface PaneRoamOutcome {
+  version: 1; kind: 'roam-session-outcome'; operationId: string; sessionId: string;
+  machineId: string | null; homeEpoch: number | null; homeState: 'running' | 'moving' | 'stopped' | null;
+  outcome: 'complete' | 'pending' | 'refused'; status: PaneRoamStatus | null; reason: string | null; observedAt: number | null;
+}
+export type PaneRoamSessionRow = Pick<PaneRoamOutcome, 'sessionId' | 'status' | 'reason' | 'observedAt'> & {
+  name: string | null; machineId: string; homeEpoch: number; homeState: NonNullable<PaneRoamOutcome['homeState']>;
+};
+export interface PaneRoamSessionList { rows: readonly PaneRoamSessionRow[]; truncated: boolean }
 /** Target-bearing handoff and close requests still require source-owned validation before effects. */
 export type PaneServiceRequest =
   | (RequestBase & { op: 'snapshot' })
@@ -73,14 +88,16 @@ export type PaneServiceRequest =
   | (PresentationRequest & { op: 'park' })
   | (PresentationRequest & { op: 'close-confirmed'; target: PaneTarget })
   | (PresentationRequest & { op: 'prepare-handoff'; sessionId: SessionId; generation: Generation; homeEpoch: number })
-  | (PresentationRequest & { op: 'present-ready'; target: PaneTarget });
+  | (PresentationRequest & { op: 'present-ready'; target: PaneTarget })
+  | PaneRoamRequest;
 /** A private, bounded snapshot. Render adapters must project away source Owner fields. */
 export interface PaneServiceSnapshot {
   version: 1; kind: 'snapshot'; complete: boolean; omittedRows: number; revision: number; machines: readonly MachineChoice[];
   presentations: readonly PanePresentation[]; rows: readonly PaneAgentRow[];
   targetFacts: Readonly<Record<string, PaneTerminalFacts>>;
+  roamSessions?: readonly PaneRoamSessionRow[];
 }
-export type PaneServiceReply = PaneServiceSnapshot | { version: 1; kind: 'outcome'; outcome: PaneActionOutcome };
+export type PaneServiceReply = PaneServiceSnapshot | { version: 1; kind: 'outcome'; outcome: PaneActionOutcome } | PaneRoamOutcome;
 export interface PaneServiceErrorReply { version: 1; kind: 'error'; code: string }
 export interface LegacySlot { session: string; space: string; tab: string }
 export interface LegacyLaunchFailure { attempts: number; retryable: boolean }

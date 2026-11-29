@@ -1,4 +1,5 @@
 import type { Db } from "@spider/db-core";
+import { validUnicode } from "@spider/db-core/roam/hlc";
 import { openRoamPathReadOnly, roamStorePath } from "@spider/db-core/roam/reads";
 import { listStoreKeys } from "../store-inventory";
 import { readManagedHome } from "./home";
@@ -23,6 +24,21 @@ export function skippedProjectDbNotice(count: number): string {
 }
 
 type CatalogSession = { id: string; name: string | null };
+
+/** Names are presentation metadata, not evidence that a session is managed. */
+export function selectedSessionNames(globalDb: Db, ids: readonly SessionId[]): ReadonlyMap<string, string | null> {
+  const names = new Map<string, string | null>();
+  if (ids.length === 0) return names;
+  const placeholders = ids.map(() => "?").join(",");
+  const read = (file: string) => {
+    const rows = readAvailableProjectDb(file, db =>
+      db.prepare(`SELECT id,name FROM sessions WHERE id IN (${placeholders})`).all(...ids) as { id: string; name: unknown }[]);
+    for (const row of rows ?? []) names.set(row.id, validUnicode(row.name) ? row.name : null);
+  };
+  for (const row of globalDb.prepare("SELECT DISTINCT db_path FROM projects").all() as { db_path: string }[]) read(row.db_path);
+  for (const key of listStoreKeys(globalDb).filter(key => key.startsWith("worktree:"))) read(roamStorePath(globalDb, key));
+  return names;
+}
 
 /** A name or location alone is not evidence that a session is managed. */
 export function managedSessionCatalog(db: Db): CatalogSession[] {

@@ -4,11 +4,21 @@ import { validUnicode } from "@spider/db-core/roam/hlc";
 import { localEntries, readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import type { MachineId } from "@spider/db-core/roam/types";
 import { decodeManagedHome, readManagedHome, sameManagedHome } from "./home";
+import { selectedSessionNames } from "./session-catalog";
 import { decodeStopBlocker, type OperationBinding, type SessionStatus, type SessionStopStore, type SessionTransition, type StopBlocker, type StopMode, type StopObservation } from "./session-stop-types";
 import type { RelocateHome, SessionId, StoppedHome } from "./types";
 
 const TRANSITION = "session-transition";
 const OPERATION = "session-transition-operation";
+
+export const MAX_SESSION_STATUS_ROWS = 128;
+export type SessionStatusRow = SessionStatus & {
+  machineId: MachineId;
+  homeEpoch: number;
+  homeState: RelocateHome["state"];
+  name: string | null;
+};
+export type SessionStatusList = { rows: readonly SessionStatusRow[]; truncated: boolean };
 
 function invalid(): never {
   throw new Error("Invalid stored session transition or operation binding");
@@ -193,6 +203,36 @@ export function readCachedSessionStatus(db: Db, sessionId: SessionId, now: numbe
       return { ...status, reason: record || placement !== undefined || bound ? "home-unavailable" : "unmanaged-session" };
     }
     return status;
+  })();
+}
+
+/** Read a bounded set of managed homes and their cached status, without contacting peers. */
+export function readCachedSessionStatuses(db: Db, limit: number, now: number): SessionStatusList {
+  if (!Number.isSafeInteger(limit) || limit < 1) throw new Error("Invalid session status limit");
+  const count = Math.min(limit, MAX_SESSION_STATUS_ROWS);
+  return db.raw.transaction(() => {
+    // Include malformed non-legacy rows so that a damaged home is never silently treated as absent.
+    const homes = db.prepare(`SELECT session_id FROM session_homes
+      WHERE state IS NOT NULL OR destination IS NOT NULL ORDER BY session_id LIMIT ?`)
+      .all(count + 1) as { session_id: SessionId }[];
+    const ids = homes.slice(0, count).map(row => row.session_id);
+    const wanted = new Set<string>(ids);
+    const records = new Map<string, SessionTransition>();
+    if (ids.length > 0) {
+      for (const { key, value } of localEntries<unknown>(db, TRANSITION)) {
+        if (!wanted.has(key)) continue;
+        if (records.has(key)) invalid();
+        records.set(key, parseTransition(value, key));
+      }
+    }
+    const names = selectedSessionNames(db, ids);
+    const rows = ids.map(id => {
+      const home = readManagedHome(db, id);
+      if (!home) throw new Error("Expected a managed session home");
+      return { ...projectSessionStatus(home, records.get(id) ?? null, id, now), machineId: home.machineId,
+        homeEpoch: home.epoch, homeState: home.state, name: names.get(id) ?? null };
+    });
+    return { rows, truncated: homes.length > count };
   })();
 }
 

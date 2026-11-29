@@ -7,17 +7,19 @@ import { HerdrError } from '../client/parse.js';
 import { withHcOperation } from '../client/operation.js';
 import { paneSnapshot } from './snapshot.js';
 import { prunePaneHistory } from './retention.js';
-import { encodePaneServiceRequest, parsePaneServiceRequest, parsePaneServiceReply, parsePanePresentation } from './codec.js';
+import { encodePaneServiceRequest, parsePaneServiceRequest, parsePaneServiceReply, parsePanePresentation, PANE_ROAM_ROW_LIMIT } from './codec.js';
 import { createPaneInventoryCache, createPaneServiceInventory, filterInventoryConsoles } from './inventory.js';
 import { HERDR_LABELS } from '../contracts.js';
 import { confirmPresentationClose, parkPresentation, reconcilePendingClose, reconcilePresentationExit, samePaneTarget, type PaneLifecyclePorts } from './lifecycle.js';
-import type { AppPaneCapabilities, FolderMapPort, MachineChoice, PaneActionOutcome, PaneAgentRow, PaneConsoleRow, PaneInventoryPage, PanePlacementStore, PanePresentation, PaneServiceReply, PaneServiceRequest, PaneTerminalFacts } from './types.js';
+import type { AppPaneCapabilities, FolderMapPort, MachineChoice, PaneActionOutcome, PaneAgentRow, PaneConsoleRow, PaneInventoryPage, PanePlacementStore, PanePresentation, PaneRoamOutcome, PaneRoamRequest, PaneRoamSessionList, PaneServiceReply, PaneServiceRequest, PaneTerminalFacts } from './types.js';
 export interface PaneService {
   request(input: PaneServiceRequest): Promise<PaneServiceReply>;
   reconcile(): Promise<void>;
   stop(): Promise<void>;
 }
-export type PaneMutation = Exclude<PaneServiceRequest, { op: 'snapshot' | 'ready-outcome' }>;
+export type PaneMutation = Exclude<PaneServiceRequest, PaneRoamRequest | { op: 'snapshot' | 'ready-outcome' }>;
+type PaneApplyRequest = Exclude<PaneServiceRequest, PaneRoamRequest | { op: 'ready-outcome' }>;
+type OwnerLookupRequest = Extract<PaneMutation, { op: 'open-existing' | 'open-auxiliary'; sessionId: string }>;
 export interface PrivatePaneInventory { rows: readonly PaneAgentRow[]; complete: boolean; stale: boolean }
 export type PaneSourceExcluded = (route: { coreId: string | null; alias: string | null }) => boolean;
 export interface PaneSourceSelection {
@@ -39,10 +41,22 @@ export interface PaneServicePorts extends Pick<PaneLifecyclePorts, 'validateTarg
   appCapabilities(): Promise<AppPaneCapabilities>;
   subscribe(changed: () => void): () => void;
   schedule(tick: () => void, ms: number): () => void;
+  /** Omit these ports only in non-roaming embedders. */
+  roamSessionAction?(request: PaneRoamRequest): Promise<PaneRoamOutcome>;
+  roamSessions?(limit: number): Promise<PaneRoamSessionList>;
   /** Source-owned operations, including generation and home validation, are injected. */
   dispatch(input: PaneMutation, beforeLaunch: () => Promise<void>, inventory: PrivatePaneInventory): Promise<PaneActionOutcome>;
 }
 const outcome = (reason: string): PaneServiceReply => ({ version: 1, kind: 'outcome', outcome: { status: 'refused', reason, presentation: null } });
+function roamOutcome(request: PaneRoamRequest, outcome: PaneRoamOutcome['outcome'], reason: string): PaneRoamOutcome {
+  return { version: 1, kind: 'roam-session-outcome', operationId: request.operationId, sessionId: request.sessionId,
+    machineId: null, homeEpoch: null, homeState: null, status: null, observedAt: null, outcome, reason };
+}
+async function replyWithin<T>(work: Promise<T>, delayMs: number, fallback: () => T): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try { return await Promise.race([work, new Promise<T>(resolve => { timer = setTimeout(() => resolve(fallback()), delayMs); })]); }
+  finally { clearTimeout(timer); }
+}
 export function createPaneService(ports: PaneServicePorts): PaneService {
   let stopped = false;
   let machines: readonly MachineChoice[] = [];
@@ -60,6 +74,7 @@ export function createPaneService(ports: PaneServicePorts): PaneService {
   interface InventoryLoad { ready: Promise<readonly { machine: MachineChoice; refreshed: Promise<void> }[]>; done: Promise<void> }
   let loading: InventoryLoad | null = null;
   let refreshing: Promise<void> | null = null;
+  let roamList: Promise<PaneRoamSessionList> | null = null;
   let activeRequests = 0;
   let queuedRequests = 0;
   let initialized = false;
@@ -257,18 +272,20 @@ export function createPaneService(ports: PaneServicePorts): PaneService {
     const complete = (sourceSelection !== undefined || machines.length > 0) && machines.every(authoritative);
     return { rows: active.flatMap(page => page?.rows ?? []), complete, stale: !complete || active.some(page => page?.stale) };
   };
-  function ownerLookupReady(request: Extract<PaneServiceRequest, { sessionId: unknown }>, inventory: PrivatePaneInventory): boolean {
+  function ownerLookupReady(request: OwnerLookupRequest, inventory: PrivatePaneInventory): boolean {
     const matches = inventory.rows.filter(row => row.sessionId === request.sessionId && row.generation === request.generation);
     if (matches.some(row => !machines.some(machine => machine.key === row.machineKey && authoritative(machine)))) return false;
     return matches.some(row => row.owner !== null) || inventory.complete;
   }
-  function needsOwner(request: PaneServiceRequest, state: Awaited<ReturnType<PanePlacementStore['read']>>): boolean {
-    return request.op === 'open-auxiliary' || request.op === 'open-existing' && 'sessionId' in request && (() => {
-      const existing = state.presentations.find(p => p.target.sessionId === request.sessionId && p.target.generation === request.generation);
-      return !existing || !(request.slot ?? existing.slot);
-    })();
+  function isOwnerLookupRequest(request: PaneApplyRequest): request is OwnerLookupRequest {
+    return request.op === 'open-auxiliary' || request.op === 'open-existing' && 'sessionId' in request;
   }
-  function ownerInBackoff(request: Extract<PaneServiceRequest, { sessionId: unknown }>, inventory: PrivatePaneInventory): boolean {
+  function needsOwner(request: OwnerLookupRequest, state: Awaited<ReturnType<PanePlacementStore['read']>>): boolean {
+    if (request.op === 'open-auxiliary') return true;
+    const existing = state.presentations.find(p => p.target.sessionId === request.sessionId && p.target.generation === request.generation);
+    return !existing || !(request.slot ?? existing.slot);
+  }
+  function ownerInBackoff(request: OwnerLookupRequest, inventory: PrivatePaneInventory): boolean {
     const blocked = (machine: MachineChoice) => (retry.get(machine.key)?.after ?? 0) > ports.clock();
     const matches = inventory.rows.filter(row => row.sessionId === request.sessionId && row.generation === request.generation);
     if (matches.some(row => machines.some(machine => machine.key === row.machineKey && !authoritative(machine) && blocked(machine)))) return true;
@@ -298,10 +315,38 @@ export function createPaneService(ports: PaneServicePorts): PaneService {
     }
     return { version: 1, kind: 'outcome', outcome: { status: 'pending', reason: 'operation-unknown', presentation: null } };
   }
-  async function apply(request: Exclude<PaneServiceRequest, { op: 'ready-outcome' }>, deadline?: LookupDeadline): Promise<PaneServiceReply> {
+  function applyRoam(request: PaneRoamRequest): Promise<PaneRoamOutcome> {
+    const submit = async () => {
+      if (stopped) return roamOutcome(request, 'refused', 'service-stopped');
+      if (!ports.roamSessionAction) return roamOutcome(request, 'refused', 'hub-unavailable');
+      return ports.roamSessionAction(request);
+    };
+    if (request.op === 'roam-session-status' || request.presentationId === undefined) return submit();
+    return serialize(async () => {
+      const current = (await ports.store.read()).presentations.find(p => p.id === request.presentationId);
+      if (!current || current.revision !== request.expectedRevision || current.target.sessionId !== request.sessionId) {
+        return { reply: roamOutcome(request, 'refused', 'stale-presentation') };
+      }
+      // Submit after the binding check, but release the pane queue before waiting for the hub.
+      return { reply: submit() };
+    }).then(({ reply }) => reply);
+  }
+  async function readRoamSessions(): Promise<PaneRoamSessionList | undefined> {
+    const read = ports.roamSessions;
+    if (!read) return undefined;
+    if (roamList) return roamList;
+    const unavailable: PaneRoamSessionList = { rows: [], truncated: true };
+    // Share the bounded view until the underlying read settles, even if it is slow.
+    const work = Promise.resolve().then(() => read.call(ports, PANE_ROAM_ROW_LIMIT))
+      .catch(() => unavailable).finally(() => { roamList = null; });
+    roamList = replyWithin(work, 1000, () => unavailable);
+    return roamList;
+  }
+  async function apply(request: PaneApplyRequest, deadline?: LookupDeadline): Promise<PaneServiceReply> {
     if (deadline && lookupExpired(deadline)) return inventoryUnavailable();
     await live();
     if (request.op === 'snapshot') {
+      const roaming = readRoamSessions();
       if (ports.sourceSelection) {
         if (!sourceSelection) await serialize(() => sourceSelection ? Promise.resolve() : synchronizeSources());
       } else if (!machines.length) machines = await ports.machines();
@@ -310,7 +355,7 @@ export function createPaneService(ports: PaneServicePorts): PaneService {
       const selection = sourceSelection;
       const visible = selection ? { ...state, presentations: state.presentations.filter(p => !excludedPresentation(p, selection.excluded)) } : state;
       requestRefresh();
-      return paneSnapshot(visible, machines, privateInventory(), facts);
+      return paneSnapshot(visible, machines, privateInventory(), facts, await roaming);
     }
     const state = await ports.store.read();
     if (request.op === 'present-ready') {
@@ -350,7 +395,7 @@ export function createPaneService(ports: PaneServicePorts): PaneService {
         } catch { return { version: 1, kind: 'outcome', outcome: { status: 'pending', reason: 'handoff-unavailable', presentation: current } }; }
       }
     }
-    if (needsOwner(request, state) && 'sessionId' in request && !ownerLookupReady(request, privateInventory())) return inventoryUnavailable();
+    if (isOwnerLookupRequest(request) && needsOwner(request, state) && !ownerLookupReady(request, privateInventory())) return inventoryUnavailable();
     const beforeLaunch = async () => {
       if (request.op !== 'open') return;
       const current = (await ports.machines()).find(machine => machine.key === request.machineKey);
@@ -377,13 +422,12 @@ export function createPaneService(ports: PaneServicePorts): PaneService {
     requestRefresh();
     return { version: 1, kind: 'outcome', outcome: result };
   }
-  async function response(reply: Promise<PaneServiceReply>): Promise<PaneServiceReply> {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      return await Promise.race([reply, new Promise<PaneServiceReply>(resolve => {
-        timer = setTimeout(() => resolve({ version: 1, kind: 'outcome', outcome: { status: 'pending', reason: 'operation-in-progress', presentation: null } }), 4000);
-      })]);
-    } finally { clearTimeout(timer); }
+  function response(request: PaneMutation | PaneRoamRequest, reply: Promise<PaneServiceReply>): Promise<PaneServiceReply> {
+    return replyWithin(reply, 4000, () => {
+      if (request.op === 'roam-session-action') return roamOutcome(request, 'pending', 'operation-in-progress');
+      if (request.op === 'roam-session-status') return roamOutcome(request, 'refused', 'hub-unavailable');
+      return { version: 1, kind: 'outcome', outcome: { status: 'pending', reason: 'operation-in-progress', presentation: null } };
+    });
   }
   const unsubscribe = ports.subscribe(() => {
     if (initialized && (!refreshing || activeRequests)) requestRefresh();
@@ -398,16 +442,16 @@ export function createPaneService(ports: PaneServicePorts): PaneService {
       await Promise.all(current.map(renewLease));
     }).catch(() => {}).finally(() => { renewalSweep = null; });
   }, 5000);
-  const applyOperation = async (request: Exclude<PaneServiceRequest, { op: 'ready-outcome' }>, deadline?: LookupDeadline) => {
+  const applyOperation = async (request: PaneApplyRequest, deadline?: LookupDeadline) => {
     initialized = true; activeRequests++;
     try { return await withHcOperation(() => apply(request, deadline)); }
     finally { activeRequests--; kickRefresh(); }
   };
-  function enqueue(request: Exclude<PaneServiceRequest, { op: 'ready-outcome' }>, deadline?: LookupDeadline): Promise<PaneServiceReply> {
+  function enqueue(request: PaneMutation, deadline?: LookupDeadline): Promise<PaneServiceReply> {
     queuedRequests++;
     return serialize(() => applyOperation(request, deadline)).finally(() => { queuedRequests--; kickRefresh(); });
   }
-  function prepareOwner(request: Extract<PaneServiceRequest, { sessionId: unknown }>, arrival: number): Promise<PaneServiceReply> {
+  function prepareOwner(request: OwnerLookupRequest, arrival: number): Promise<PaneServiceReply> {
     if (ownerLookupReady(request, privateInventory())) return enqueue(request);
     initialized = true; activeRequests++;
     const deadline: LookupDeadline = { at: arrival + 3500, expired: false };
@@ -437,21 +481,23 @@ export function createPaneService(ports: PaneServicePorts): PaneService {
       const request = parsePaneServiceRequest(input); const bytes = encodePaneServiceRequest(request);
       if (request.op === 'ready-outcome') return queryReady(request);
       if (request.op === 'snapshot') return applyOperation(request);
+      const roaming = request.op === 'roam-session-action' || request.op === 'roam-session-status';
+      const refuse = (reason: string) => Promise.resolve(roaming ? roamOutcome(request, 'refused', reason) : outcome(reason));
       pruneReplay();
       const previous = replay.get(request.operationId);
       if (previous) {
-        if (previous.bytes !== bytes) return Promise.resolve(outcome('operation-reused'));
-        if (request.op !== 'present-ready' || previous.settledAt === null) return response(previous.reply);
+        if (previous.bytes !== bytes) return refuse('operation-reused');
+        if (request.op !== 'present-ready' || previous.settledAt === null) return response(request, previous.reply);
         replay.delete(request.operationId);
       }
       // In-flight and recent actions must retain their replay evidence.
-      if (replay.size >= 4096) return Promise.resolve(outcome('service-operation-limit'));
-      const reply = request.op === 'open-auxiliary' || request.op === 'open-existing' && 'sessionId' in request
-        ? prepareOwner(request, arrival) : enqueue(request);
+      if (replay.size >= 4096) return refuse('service-operation-limit');
+      const reply = roaming ? Promise.resolve().then(() => applyRoam(request))
+        : isOwnerLookupRequest(request) ? prepareOwner(request, arrival) : enqueue(request);
       const entry = { bytes, reply, settledAt: null as number | null };
       replay.set(request.operationId, entry);
       void reply.then(() => { entry.settledAt = ports.clock(); }, () => { entry.settledAt = ports.clock(); });
-      return response(reply);
+      return response(request, reply);
     }, reconcile,
     async stop() { if (stopped) return; stopped = true; abort.abort(); unsubscribe(); cancelTimer(); cancelLeaseTimer(); await queue; await refreshing?.catch(() => {}); await loading?.done.catch(() => {}); await renewalSweep; await Promise.all(renewing.values()); },
   };

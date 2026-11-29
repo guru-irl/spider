@@ -11,6 +11,9 @@ import { decodeManagedHome } from "./home";
 import type { SettledRelocateOutcome } from "./relocate";
 import type { RelocateRequest, SessionId, SetHomeRequest, SettledHome, V0ControlServices, V0Result } from "./types";
 import type { SessionOutcome, SessionStatus, StartRequest, StopRequest } from "./session-stop-types";
+import { MAX_SESSION_STATUS_ROWS, type SessionStatusList, type SessionStatusRow } from "./session-stop-store";
+export { MAX_SESSION_STATUS_ROWS } from "./session-stop-store";
+export type { SessionStatusList, SessionStatusRow } from "./session-stop-store";
 
 export async function runV0Service(start: () => Promise<{ stop(): Promise<void> }>): Promise<void> {
   let signal!: () => void;
@@ -37,6 +40,7 @@ export interface V0SessionControlServices {
   stop(request: StopRequest): Promise<SessionOutcome>;
   start(request: StartRequest): Promise<SessionOutcome>;
   sessionStatus(request: { sessionId: SessionId }): Promise<SessionStatus>;
+  sessionStatuses(request: { limit: number }): Promise<SessionStatusList>;
 }
 export class V0SessionCallError extends Error {
   constructor(readonly submission: "not-sent" | "unknown", cause: unknown) {
@@ -77,7 +81,10 @@ export async function probeV0Control(root: string, timeoutMs: number): Promise<b
 function decode(bytes: Buffer): unknown { return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); }
 type Request = { version: 1; kind: "relocate"; request: RelocateRequest } | { version: 1; kind: "set-home"; request: SetHomeRequest }
   | { version: 1; kind: "sync"; request: SyncRequest } | { version: 1; kind: "stop"; request: StopRequest }
-  | { version: 1; kind: "start"; request: StartRequest } | { version: 1; kind: "session-status"; request: { sessionId: SessionId } };
+  | { version: 1; kind: "start"; request: StartRequest } | { version: 1; kind: "session-status"; request: { sessionId: SessionId } }
+  | { version: 1; kind: "session-status"; request: { limit: number } };
+type SingleSessionRequest = Extract<Request, { kind: "stop" | "start" }> |
+  { version: 1; kind: "session-status"; request: { sessionId: SessionId } };
 const sessionId = (value: unknown): value is SessionId => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(value);
 const exactKeys = (value: Record<string, unknown>, keys: readonly string[]) =>
   Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
@@ -93,8 +100,9 @@ function parse(bytes: Buffer): Request {
     throw new Error("Invalid v0 sync target");
   }
   if (value.kind === "session-status") {
-    if (!exactKeys(r, ["sessionId"]) || !sessionId(r.sessionId)) throw new Error("Invalid session status request");
-    return value as Request;
+    if (exactKeys(r, ["sessionId"]) && sessionId(r.sessionId) ||
+        exactKeys(r, ["limit"]) && typeof r.limit === "number" && Number.isSafeInteger(r.limit) && r.limit > 0) return value as Request;
+    throw new Error("Invalid session status request");
   }
   if (value.kind === "stop" || value.kind === "start") {
     const keys = ["operationId", "sessionId", "machineId", "homeEpoch", ...(value.kind === "stop" ? ["mode"] : [])];
@@ -142,7 +150,7 @@ function checkRelocateSuccess(value: Record<string, unknown>, request: RelocateR
       (stop.observedAt !== null && (typeof stop.observedAt !== "number" || !Number.isSafeInteger(stop.observedAt) || stop.observedAt < 0)) ||
       (stop.status !== "stop-pending" && stop.observedAt === null)) throw invalid();
 }
-function parseSessionReply(result: unknown, request: Extract<Request, { kind: "stop" | "start" | "session-status" }>): SessionStatus | SessionOutcome {
+function parseSessionReply(result: unknown, request: SingleSessionRequest): SessionStatus | SessionOutcome {
   const invalid = () => new Error("Invalid v0 session reply");
   if (!object(result)) throw invalid();
   const action = request.kind !== "session-status";
@@ -168,6 +176,40 @@ function parseSessionReply(result: unknown, request: Extract<Request, { kind: "s
     if (result.outcome === "complete" && result.status !== (request.kind === "stop" ? "stopped" : "running")) throw invalid();
   }
   return result as SessionStatus | SessionOutcome;
+}
+
+function parseSessionListReply(result: unknown, limit: number): SessionStatusList {
+  const invalid = () => new Error("Invalid v0 session list reply");
+  if (!object(result) || !exactKeys(result, ["rows", "truncated"]) || !Array.isArray(result.rows) ||
+      typeof result.truncated !== "boolean" || result.rows.length > Math.min(limit, MAX_SESSION_STATUS_ROWS)) throw invalid();
+  let previous: string | undefined;
+  for (const row of result.rows) {
+    if (!object(row)) throw invalid();
+    const id = row.sessionId;
+    if (!sessionId(id) || previous !== undefined && id <= previous || row.homeState === null ||
+        row.name !== null && !validUnicode(row.name)) throw invalid();
+    const { name: _name, ...status } = row;
+    parseSessionReply(status, { version: 1, kind: "session-status", request: { sessionId: id } });
+    previous = id;
+  }
+  return result as SessionStatusList;
+}
+
+/** Account for JSON escaping, UTF-8 bytes, the reply envelope, and its newline. */
+function boundedSessionList(result: SessionStatusList, limit: number): SessionStatusList {
+  const rows: SessionStatusRow[] = [];
+  const max = Math.min(limit, MAX_SESSION_STATUS_ROWS);
+  let size = Buffer.byteLength(JSON.stringify({ version: 1, kind: "session-status", result: { rows: [], truncated: true } }) + "\n");
+  for (const row of result.rows) {
+    const rowSize = Buffer.byteLength(JSON.stringify(row)) + (rows.length === 0 ? 0 : 1);
+    if (rows.length >= max || size + rowSize > MAX_REPLY) break;
+    rows.push(row);
+    size += rowSize;
+  }
+  let truncated = result.truncated || rows.length < result.rows.length;
+  // The word "false" takes one more byte than "true" in the envelope.
+  if (!truncated && size + 1 > MAX_REPLY) { rows.pop(); truncated = true; }
+  return { rows, truncated };
 }
 
 async function reclaim(path: string): Promise<void> {
@@ -210,11 +252,21 @@ export async function serveV0Control(root: string, services: V0HubControlService
       try { if (end < 0 || end >= MAX_REQUEST || end !== bytes.length - 1) throw new Error(); request = parse(bytes.subarray(0, end)); }
       catch { void send({ version: 1, error: "invalid-arguments" }); return; }
       const task = (async () => {
-        if (request.kind === "stop" || request.kind === "start" || request.kind === "session-status") {
-          const handler = request.kind === "stop" ? services.stop : request.kind === "start" ? services.start : services.sessionStatus;
+        if (request.kind === "session-status") {
+          if ("limit" in request.request) {
+            if (!services.sessionStatuses) { await send({ version: 1, error: "unsupported-control" }); return; }
+            const result = await services.sessionStatuses({ limit: Math.min(request.request.limit, MAX_SESSION_STATUS_ROWS) });
+            await send({ version: 1, kind: request.kind, result: boundedSessionList(result, request.request.limit) });
+          } else {
+            if (!services.sessionStatus) { await send({ version: 1, error: "unsupported-control" }); return; }
+            await send({ version: 1, kind: request.kind, result: await services.sessionStatus(request.request) });
+          }
+          return;
+        }
+        if (request.kind === "stop" || request.kind === "start") {
+          const handler = request.kind === "stop" ? services.stop : services.start;
           if (!handler) { await send({ version: 1, error: "unsupported-control" }); return; }
-          const result = request.kind === "stop" ? await services.stop!(request.request)
-            : request.kind === "start" ? await services.start!(request.request) : await services.sessionStatus!(request.request);
+          const result = request.kind === "stop" ? await services.stop!(request.request) : await services.start!(request.request);
           await send({ version: 1, kind: request.kind, result });
           return;
         }
@@ -280,7 +332,9 @@ export function requestV0Services(root: string): V0HubControlServices & V0Sessio
           }
           if (request.kind === "stop" || request.kind === "start" || request.kind === "session-status") {
             if (Object.keys(value).length !== 3 || bytes.length === 0 || bytes.indexOf(10) !== bytes.length - 1) throw new Error("Invalid v0 session frame");
-            const result = parseSessionReply(value.result, request);
+            const result = request.kind === "session-status" && "limit" in request.request
+              ? parseSessionListReply(value.result, request.request.limit)
+              : parseSessionReply(value.result, request as SingleSessionRequest);
             finish(); done(result); return;
           }
           if (!object(value.result) || typeof value.result.ok !== "boolean" ||
@@ -299,5 +353,6 @@ export function requestV0Services(root: string): V0HubControlServices & V0Sessio
     async stop(request) { return await call({ version: 1, kind: "stop", request }) as SessionOutcome; },
     async start(request) { return await call({ version: 1, kind: "start", request }) as SessionOutcome; },
     async sessionStatus(request) { return await call({ version: 1, kind: "session-status", request }) as SessionStatus; },
+    async sessionStatuses(request) { return await call({ version: 1, kind: "session-status", request }) as SessionStatusList; },
   };
 }

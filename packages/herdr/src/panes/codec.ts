@@ -5,8 +5,10 @@ import { HERDR_LABELS } from '../contracts.js';
 import { localMachineLabel } from '../machine-label.js';
 import type { ConsoleId, CoreId, CoreIdentity, Generation, Owner, OwnerPlacement, PaneId, RunId, SessionId, SpaceId, TabId, TerminalAddress, TerminalId, TerminalSummary } from '../contracts.js';
 import { HerdrError, integer, object, parseTerminal } from '../client/parse.js';
-import type { LegacyPlacementState, PlacementState, PaneTargetLaunch, ManualPaneChoice, FolderChoice, MachineChoice, PaneActionOutcome, PaneAgentRow, PaneConsoleRow, PaneInventoryPage, PaneOpenIntent, PanePresentation, PaneServiceErrorReply, PaneServiceReply, PaneServiceRequest, PaneSlot, PaneTarget, PaneTerminalFacts, RemotePaneReply, RemotePaneRequest } from './types.js';
+import type { LegacyPlacementState, PlacementState, PaneTargetLaunch, ManualPaneChoice, FolderChoice, MachineChoice, PaneActionOutcome, PaneAgentRow, PaneConsoleRow, PaneInventoryPage, PaneOpenIntent, PanePresentation, PaneRoamOutcome, PaneRoamSessionRow, PaneRoamStatus, PaneServiceErrorReply, PaneServiceReply, PaneServiceRequest, PaneSlot, PaneTarget, PaneTerminalFacts, RemotePaneReply, RemotePaneRequest } from './types.js';
 export const PANE_REPLY_LIMIT: number = 1024 * 1024;
+export const PANE_ROAM_ROW_LIMIT = 128;
+export const PANE_MACHINE_ROW_LIMIT = 256;
 const invalid = (message: string): never => { throw new HerdrError('invalid-pane-data', message); };
 export function paneText(value: unknown, empty = false): string {
   if (typeof value !== 'string' || (!empty && !value) || /[\x00-\x1f\x7f-\x9f]/.test(value) || Buffer.byteLength(value) > 16384) return invalid('Invalid pane text');
@@ -58,24 +60,39 @@ export function parsePaneTerminal(value: unknown): PaneTerminalFacts {
   return { terminal, currentCwd: foreground?.cwd == null ? null : panePath(foreground.cwd), createdMs: paneNumber(raw.created_ms),
     title: raw.title == null ? '' : paneText(raw.title, true), app: raw.app == null ? null : paneText(raw.app), status: terminal.status?.state ?? null, identityLabels };
 }
-export function parseMachineChoices(value: unknown, configured: readonly string[], local: CoreIdentity): MachineChoice[] {
+export function parseMachineChoices(value: unknown, configured: readonly string[], local: CoreIdentity, onInvalidRow: (error: HerdrError) => void = () => {}): MachineChoice[] {
   const coreId = paneId(local.coreId) as CoreId;
-  const rows = Array.isArray(value) ? value : object(value).machines;
-  const machines = list(rows, value => {
-    const row = object(value); const name = paneText(row.name); const aliases = row.aliases === undefined ? [] : list(row.aliases, paneText);
-    if (row.target && typeof row.target === 'string') aliases.push(paneText(row.target));
-    // Like the hc client, only treat a machine as routable when the core says it is connected.
-    const state: MachineChoice['state'] = paneText(row.state) === 'connected' ? 'connected' : 'disconnected';
-    return { name, aliases, state, coreId: row.id == null ? null : paneId(row.id) as CoreId, machineId: row.machine_id == null && row.machineId == null ? null : paneId(row.machine_id ?? row.machineId) };
-  });
-  for (const machine of machines) if (machine.state === 'connected' && machine.coreId === null) invalid('Connected machine has no core identity');
+  const rows = list(Array.isArray(value) ? value : object(value).machines, value => value, PANE_MACHINE_ROW_LIMIT);
+  const machines: { name: string; aliases: string[]; state: MachineChoice['state']; coreId: CoreId | null; machineId: string | null }[] = [];
+  const invalidKeys = new Set<string>();
+  for (const value of rows) {
+    try {
+      const row = object(value); const name = paneText(row.name); const aliases = row.aliases === undefined ? [] : list(row.aliases, paneText);
+      if (row.target != null) aliases.push(paneText(row.target));
+      // Like the hc client, only treat a machine as routable when the core says it is connected.
+      const state: MachineChoice['state'] = paneText(row.state) === 'connected' ? 'connected' : 'disconnected';
+      const machineCore = row.id == null ? null : paneId(row.id) as CoreId;
+      const machineId = row.machine_id == null && row.machineId == null ? null : paneId(row.machine_id ?? row.machineId);
+      if (state === 'connected' && machineCore === null) invalid('Connected machine has no core identity');
+      machines.push({ name, aliases, state, coreId: machineCore, machineId });
+    } catch (error) {
+      if (!(error instanceof HerdrError)) throw error;
+      onInvalidRow(error);
+      if (value && typeof value === 'object' && !Array.isArray(value)) {
+        const row = value as Record<string, unknown>;
+        const names = [row.name, row.target, ...(Array.isArray(row.aliases) ? row.aliases : [])];
+        for (const key of configured) if (names.includes(key)) invalidKeys.add(key);
+      }
+    }
+  }
   const choices: MachineChoice[] = [{ key: coreId, alias: null, label: localMachineLabel(), coreId, machineId: null, state: 'connected' }];
   const keys = new Set<string>([coreId]);
   for (const configuredKey of configured) {
     const key = paneText(configuredKey); if (keys.has(key)) return invalid('Duplicate machine key'); keys.add(key);
     const matching = machines.filter(row => row.name === key || row.aliases.includes(key));
-    if (matching.length > 1) return invalid('Ambiguous machine alias');
-    const machine = matching[0]; if (machine?.coreId === coreId) continue;
+    if (matching.length > 1) onInvalidRow(new HerdrError('invalid-pane-data', 'Ambiguous machine alias'));
+    const machine = invalidKeys.has(key) || matching.length > 1 ? undefined : matching[0];
+    if (machine?.coreId === coreId) continue;
     choices.push({ key, alias: key, label: key, coreId: machine?.coreId ?? null, machineId: machine?.machineId ?? null, state: machine?.state ?? 'disconnected' });
   }
   return choices;
@@ -164,6 +181,20 @@ function cursor(value: unknown): string { const s = paneText(value); if (Buffer.
 function digest(value: unknown): string { const s = paneText(value); return /^[a-f0-9]{64}$/.test(s) ? s : invalid('Invalid build digest'); }
 function relativeCwd(value: unknown): string { const s = paneText(value, true); if (posix.isAbsolute(s) || win32.isAbsolute(s) || /^[A-Za-z]:/.test(s) || s.split(/[\\/]/).includes('..')) return invalid('Invalid checkout-relative folder'); return s; }
 function verifiedTarget(value: unknown): PaneTarget { const target = parsePaneTarget(value); if (target.kind !== 'terminal' && target.generation === null) return invalid('Unverified generation cannot authorize mutation'); return target; }
+function roamHomeEpoch(value: unknown): number {
+  const epoch = paneNumber(value);
+  return epoch > 0 ? epoch : invalid('Expected a positive home epoch');
+}
+const roamHomeState = (value: unknown): NonNullable<PaneRoamOutcome['homeState']> => tag(value, ['running', 'moving', 'stopped']);
+const roamStatus = (value: unknown): PaneRoamStatus => tag(value, ['running', 'stopping', 'stopped', 'stop-pending', 'starting', 'crash-loop', 'moving', 'owner-unverified']);
+const roamObservationFields = ['sessionId', 'status', 'reason', 'observedAt'] as const;
+function roamObservation(r: Record<string, unknown>) {
+  return { sessionId: paneId(r.sessionId), status: nullable(r.status, roamStatus), reason: nullable(r.reason, v => paneText(v, true)), observedAt: nullable(r.observedAt, paneNumber) };
+}
+function roamSessionRow(value: unknown): PaneRoamSessionRow {
+  const r = paneRecord(value, [...roamObservationFields, 'name', 'machineId', 'homeEpoch', 'homeState']);
+  return { ...roamObservation(r), name: nullable(r.name, v => paneText(v, true)), machineId: paneId(r.machineId), homeEpoch: roamHomeEpoch(r.homeEpoch), homeState: roamHomeState(r.homeState) };
+}
 export function parsePaneServiceRequest(value: unknown): PaneServiceRequest {
   bounded(value); const r = object(value); version(r); const base = { version: 1 as const, operationId: paneId(r.operationId) };
   const fields = ['version', 'operationId', 'op'];
@@ -172,6 +203,14 @@ export function parsePaneServiceRequest(value: unknown): PaneServiceRequest {
   switch (r.op) {
     case 'snapshot': check(); return { ...base, op: r.op };
     case 'ready-outcome': check('presentationId'); return { ...base, op: r.op, presentationId: paneId(r.presentationId) };
+    case 'roam-session-status': check('sessionId'); return { ...base, op: r.op, sessionId: paneId(r.sessionId) };
+    case 'roam-session-action': {
+      check('sessionId', 'action', 'machineId', 'homeEpoch', 'presentationId', 'expectedRevision');
+      const hasPresentation = 'presentationId' in r, hasRevision = 'expectedRevision' in r;
+      if (hasPresentation !== hasRevision) return invalid('Roaming presentation binding requires both ID and revision');
+      return { ...(hasPresentation ? bound() : base), op: r.op, sessionId: paneId(r.sessionId),
+        action: tag(r.action, ['stop', 'kill-now', 'start']), machineId: paneId(r.machineId), homeEpoch: roamHomeEpoch(r.homeEpoch) };
+    }
     case 'open': { check('intent', 'machineKey', 'coreId', 'machineId'); const intent = parsePaneOpenIntent(r.intent); if (intent.operationId !== base.operationId) return invalid('Creation operation differs'); return { ...base, op: r.op, intent, machineKey: paneText(r.machineKey), coreId: paneId(r.coreId) as CoreId, machineId: nullable(r.machineId, paneId) }; }
     case 'open-existing':
       if ('presentationId' in r) {
@@ -213,8 +252,14 @@ export function parseRemotePaneRequest(value: unknown): RemotePaneRequest {
 export function parsePaneServiceReply(value: unknown): PaneServiceReply {
   bounded(value); const r = object(value); version(r);
   if (r.kind === 'outcome') { paneRecord(r, ['version', 'kind', 'outcome']); return { version: 1, kind: r.kind, outcome: outcome(r.outcome) }; }
+  if (r.kind === 'roam-session-outcome') {
+    paneRecord(r, [...roamObservationFields, 'version', 'kind', 'operationId', 'machineId', 'homeEpoch', 'homeState', 'outcome']);
+    return { version: 1, kind: r.kind, operationId: paneId(r.operationId), ...roamObservation(r),
+      machineId: nullable(r.machineId, paneId), homeEpoch: nullable(r.homeEpoch, roamHomeEpoch), homeState: nullable(r.homeState, roamHomeState),
+      outcome: tag(r.outcome, ['complete', 'pending', 'refused']) };
+  }
   if (r.kind !== 'snapshot') return invalid('Unknown pane reply');
-  paneRecord(r, ['version', 'kind', 'revision', 'machines', 'presentations', 'rows', 'targetFacts', 'complete', 'omittedRows']);
+  paneRecord(r, ['version', 'kind', 'revision', 'machines', 'presentations', 'rows', 'targetFacts', 'complete', 'omittedRows', 'roamSessions']);
   const targetFacts: Record<string, PaneTerminalFacts> = Object.create(null);
   for (const [key, value] of Object.entries(object(r.targetFacts))) {
     if (!key.includes('/')) return invalid('Facts key must be core-qualified'); paneAddress(key);
@@ -223,7 +268,8 @@ export function parsePaneServiceReply(value: unknown): PaneServiceReply {
   }
   const complete = bool(r.complete), omittedRows = paneNumber(r.omittedRows);
   if (complete && omittedRows !== 0) return invalid('Complete display snapshot cannot omit rows');
-  return { version: 1, kind: r.kind, complete, omittedRows, revision: paneNumber(r.revision), machines: list(r.machines, parseMachineChoice), presentations: list(r.presentations, parsePanePresentation), rows: list(r.rows, parsePaneAgentRow), targetFacts };
+  return { version: 1, kind: r.kind, complete, omittedRows, revision: paneNumber(r.revision), machines: list(r.machines, parseMachineChoice), presentations: list(r.presentations, parsePanePresentation), rows: list(r.rows, parsePaneAgentRow), targetFacts,
+    ...('roamSessions' in r ? { roamSessions: list(r.roamSessions, roamSessionRow, PANE_ROAM_ROW_LIMIT) } : {}) };
 }
 export function isPaneServiceErrorCode(value: unknown): value is string {
   return typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/.test(value);

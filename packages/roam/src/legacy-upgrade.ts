@@ -23,10 +23,11 @@ import { listStoreKeys, type UngatheredStore } from "./store-inventory";
 import { artifactId } from "./staging";
 import type { RelocatePlan, SessionPlacement } from "./relocate/types";
 
-export type LegacyUpgradeInventory =
+export type LegacyUpgradeInventory = (
   | { status: "legacy-upgrade-ready"; findings: readonly [] }
   | { status: "legacy-upgrade-blocked"; findings: readonly string[] }
-  | { status: "legacy-upgrade-unverified"; findings: readonly string[] };
+  | { status: "legacy-upgrade-unverified"; findings: readonly string[] }
+) & { localMailbox?: { attached: number; detached: number } };
 
 function safeId(id: string): string { return id.replace(/[^A-Za-z0-9._:-]/g, "?").slice(0, 128); }
 function present(file: string): boolean {
@@ -92,6 +93,7 @@ async function probeProcess(pid: number): Promise<ProcessProbe> {
 
 async function readLegacyEvidence(root: string): Promise<{ inventory: LegacyUpgradeInventory; digest: string }> {
   const digest = createHash("sha256"), findings: string[] = [], unknown: string[] = [];
+  let localMailbox: LegacyUpgradeInventory["localMailbox"];
   // Record only the ordered projections used by this inventory, not file or WAL metadata.
   const record = <T>(value: T): T => {
     digest.update(JSON.stringify(value) ?? "undefined").update("\n");
@@ -101,18 +103,20 @@ async function readLegacyEvidence(root: string): Promise<{ inventory: LegacyUpgr
   const readRow = <T>(db: Db, sql: string, ...args: unknown[]) => record(db.prepare(sql).get(...args) as T | undefined);
   const addPair = (observation: LegacyPairObservation): void => {
     record([observation.fingerprint, observation.inventory]);
+    if (observation.inventory.localMailbox) localMailbox = observation.inventory.localMailbox;
     if (observation.inventory.status === "legacy-upgrade-unverified") unknown.push(...observation.inventory.findings);
     else if (observation.inventory.status === "legacy-upgrade-blocked") findings.push(...observation.inventory.findings);
   };
-  const routeParents = new Set([root]);
-  const inspectStoreRoutes = (file: string): void => {
+  const routeParents = new Set<string>();
+  const inspectStoreRoutes = (file: string, globalSnapshot?: Db): void => {
     const parent = dirname(file);
     if (routeParents.has(parent)) return;
     routeParents.add(parent);
-    addPair(inspectLegacyPairRouteLedger(file));
+    addPair(inspectLegacyPairRouteLedger(file, globalSnapshot));
   };
+  const globalFile = join(root, "spider.db");
   try {
-    addPair(inspectLegacyPairUpgrade(root));
+    addPair(inspectLegacyPairUpgrade(root, { skipGlobalLedger: true }));
     const snapshot = openDiagnosticSnapshot;
     const journalKinds = new Map<string, string>(), revokedMachines: string[] = [];
     const activeFreezes = new Set<string>(), completedFreezes = new Set<string>(), requiredStores = new Set<string>();
@@ -297,7 +301,7 @@ async function readLegacyEvidence(root: string): Promise<{ inventory: LegacyUpgr
         }
       } else if (hasRosters) unknown.push("freeze journal table unavailable");
     } finally { db.close(); }
-    const global = snapshot(join(root, "spider.db"));
+    const global = snapshot(globalFile);
     record(!!global);
     if (!global && config) throw new Error("Missing global store");
     if (global) try {
@@ -306,6 +310,7 @@ async function readLegacyEvidence(root: string): Promise<{ inventory: LegacyUpgr
       const homeFor = (sessionId: string) => global.prepare("SELECT session_id,machine_id,epoch,move_id,updated_at,state,destination FROM session_homes WHERE session_id=?").get(sessionId) as HomeRow | undefined;
       const meta = readRow<StoreIdentity>(global, "SELECT machine_id,store_key FROM roam_meta WHERE id=1");
       if (!meta || !isMachineId(meta.machine_id) || config && meta.machine_id !== config.machineId || !(meta.store_key === null || meta.store_key === "global")) throw new Error("Global store identity mismatch");
+      inspectStoreRoutes(globalFile, config && Number(global.pragma("user_version")) === 14 ? global : undefined);
       if (!configured && global.prepare("SELECT 1 FROM session_homes UNION ALL SELECT 1 FROM roam_locations UNION ALL SELECT 1 FROM roam_repo_maps UNION ALL SELECT 1 FROM roam_workspace_maps LIMIT 1").get())
         unknown.push("roaming identity unavailable");
       if (revokedMachines.length) {
@@ -595,8 +600,11 @@ async function readLegacyEvidence(root: string): Promise<{ inventory: LegacyUpgr
       unknown.unshift("roaming identity unavailable");
   } catch (error) { unknown.unshift((error as NodeJS.ErrnoException).code === "legacy-evidence-changed"
     ? "local evidence changed during inspection" : "local evidence unavailable"); }
+  // A missing or unreadable global store must never authorize an exemption.
+  inspectStoreRoutes(globalFile);
   const inventory: LegacyUpgradeInventory = unknown.length ? { status: "legacy-upgrade-unverified", findings: [...unknown, ...findings] }
     : findings.length ? { status: "legacy-upgrade-blocked", findings } : { status: "legacy-upgrade-ready", findings: [] };
+  if (localMailbox) inventory.localMailbox = localMailbox;
   record(inventory);
   return { inventory, digest: digest.digest("hex") };
 }
@@ -611,6 +619,8 @@ export async function inspectLegacyUpgrade(root: string): Promise<LegacyUpgradeI
 
 export function legacyUpgradeDiagnostic(inventory: LegacyUpgradeInventory): Diagnostic {
   const detail = inventory.findings.length ? ` ${inventory.findings.join(", ")}.` : " No unfinished legacy work was found.";
+  const mailbox = inventory.localMailbox;
+  const counts = mailbox ? ` Local mailbox: ${mailbox.attached} attached, ${mailbox.detached} detached.` : "";
   return { severity: inventory.status === "legacy-upgrade-ready" ? "info" : "block",
-    reason: `${inventory.status}:${detail} See the roaming upgrade guide in the spider repository at docs/guide/roaming-upgrade.md.`, repairCommand: null };
+    reason: `${inventory.status}:${detail}${counts} See the roaming upgrade guide in the spider repository at docs/guide/roaming-upgrade.md.`, repairCommand: null };
 }

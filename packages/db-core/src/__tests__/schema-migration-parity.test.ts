@@ -19,6 +19,8 @@ import { fileURLToPath } from "node:url";
 import { openDbAt } from "../registry";
 import { openDb } from "../db";
 import { migrate, SCHEMA_VERSION } from "../migrate";
+import { validateRoamLayout } from "../roam/layout";
+import { DECISIONS_SCHEMA } from "../schema";
 import { V10, V11, V12 } from "./fixtures/historical-schemas";
 import { migrate as migrateV13 } from "./fixtures/historical-v13-migrate";
 import DatabaseConstructor from "better-sqlite3";
@@ -117,6 +119,68 @@ function fullSchemaShape(raw: DatabaseConstructor.Database) {
     : { type, name, sql });
 }
 
+function featureTables(db: ReturnType<typeof openDb>) {
+  return db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('decisions', 'status_reports') ORDER BY name")
+    .pluck().all();
+}
+
+it("adds decisions to a deployed worktree v14 without a new wire version", () => {
+  const path = join(scratch, "deployed.db");
+  const original = openDbAt(path, "worktree");
+  try {
+    original.exec(`DROP TABLE IF EXISTS decisions; DROP TABLE IF EXISTS status_reports;
+      INSERT INTO todos (session_id, seq, text, created_at, uuid)
+      VALUES ('native-session', 1, 'Keep the existing todo', 123, 'legacy-todo')`);
+  } finally { original.close(); }
+
+  const fresh = openDbAt(join(scratch, "fresh-decisions.db"), "worktree");
+  const repo = openDbAt(join(scratch, "repo-decisions.db"), "repo");
+  const global = openDbAt(join(scratch, "global-decisions.db"), "global");
+  const repaired = openDbAt(path, "worktree");
+  let schemaVersion: unknown;
+  try {
+    expect(featureTables(repaired)).toEqual(["decisions", "status_reports"]);
+    expect(featureTables(fresh)).toEqual(["decisions", "status_reports"]);
+    expect(repaired.pragma("user_version")).toBe(14);
+    expect(repaired.prepare("SELECT text FROM todos").pluck().get()).toBe("Keep the existing todo");
+    expect(fullSchemaShape(repaired.raw)).toEqual(fullSchemaShape(fresh.raw));
+    expect(featureTables(repo)).toEqual([]);
+    expect(featureTables(global)).toEqual([]);
+    expect(repaired.prepare("SELECT name, [unique], partial FROM pragma_index_list('decisions')").all())
+      .toContainEqual({ name: "idx_decisions_session_answer_seq", unique: 1, partial: 1 });
+    schemaVersion = repaired.pragma("schema_version");
+  } finally {
+    repaired.close(); fresh.close(); repo.close(); global.close();
+  }
+  const reopened = openDbAt(path, "worktree");
+  try {
+    expect(reopened.pragma("schema_version")).toBe(schemaVersion);
+    reopened.exec("DROP INDEX idx_decisions_session_answer_seq");
+    migrate(reopened, "worktree");
+    expect(reopened.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_decisions_session_answer_seq'").get())
+      .toEqual({ name: "idx_decisions_session_answer_seq" });
+  } finally { reopened.close(); }
+});
+
+it("keeps roam capture on with the decision tables", () => {
+  for (const deployed of [false, true]) {
+    const path = join(scratch, `capture-${deployed}.db`);
+    const original = openDbAt(path, "worktree");
+    try {
+      if (deployed) original.exec("DROP TABLE IF EXISTS decisions; DROP TABLE IF EXISTS status_reports");
+      // Capture is opt-in. Model an enabled worktree without changing the shipped default.
+      original.exec("UPDATE roam_meta SET capture_enabled = 1 WHERE id = 1");
+    } finally { original.close(); }
+    const reopened = openDbAt(path, "worktree");
+    try {
+      expect(featureTables(reopened)).toEqual(["decisions", "status_reports"]);
+      expect(validateRoamLayout(reopened, "worktree", "inspect").triggerDrift).toEqual([]);
+      expect(reopened.prepare("SELECT capture_enabled FROM roam_meta WHERE id = 1").pluck().get()).toBe(1);
+      expect(reopened.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name IN ('decisions', 'status_reports')").all()).toEqual([]);
+    } finally { reopened.close(); }
+  }
+});
+
 it.each([false, true])("repo stamped v12 repairs branch omissions without changing healthy main DBs (healthy=%s)", healthy => {
   const fresh = openDb(join(scratch, `repo-v13-${healthy}.db`));
   migrateV13(fresh, "repo");
@@ -194,7 +258,8 @@ describe("fresh vs migrated schema parity", () => {
     const migrateSrc = readFileSync(join(here, "..", "migrate.ts"), "utf8");
 
     const schemaTables = createdTableNames(schemaSrc);
-    const migrationTables = new Set(createdTableNames(migrateSrc));
+    // The deployed-v14 test above checks that migrate actually executes this shared DDL.
+    const migrationTables = new Set(createdTableNames(`${migrateSrc}\n${DECISIONS_SCHEMA}`));
 
     const unreachable = schemaTables.filter(
       (t) => !migrationTables.has(t) && !GRANDFATHERED.has(t),

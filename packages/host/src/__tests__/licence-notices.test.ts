@@ -55,6 +55,7 @@ describe("distributed licence notices", () => {
   });
 
   it.each([
+    ["rpiv-ask-user-question", "Copyright (c) 2026 juicesharp"],
     ["pstack", "Copyright (c) 2026 Lauren Tan"],
     ["pstack-claude", "Copyright (c) 2026 Lauren Tan\nCopyright (c) 2026 Michael Denyer"],
     ["superpowers", "Copyright (c) 2025 Jesse Vincent"],

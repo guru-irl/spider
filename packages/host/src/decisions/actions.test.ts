@@ -134,7 +134,7 @@ describe("registered decision actions", () => {
     expect(existsSync(projectDbPath())).toBe(false);
   });
 
-  it.each(["rpc", "print", "tui"])("keeps posting refused and still saves and reads status in a production %s activation", async mode => {
+  it.each(["rpc", "print"])("keeps posting refused and still saves and reads status in a production %s activation", async mode => {
     const h = mounted(mode, false);
     await h.start();
     expect(text(await h.run(post))).toMatch(/nobody can answer.*final reply/i);

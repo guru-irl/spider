@@ -14,6 +14,7 @@ import { isUsageConfigKey, readUsageConfig, USAGE_DEFAULTS, usageConfigError } f
 import { usageDoctorLines } from "./usage/doctor.js";
 import { COMPACTION_DEFAULTS, compactionConfigError } from "./compaction/config.js";
 import { legacyCompactionPath, legacyCompactionWarning } from "./compaction/legacy.js";
+import { DECISIONS_OPEN_KEY, DECISION_SHORTCUT_FORMAT, DEFAULT_DECISION_SHORTCUT, decisionShortcut } from "./decisions/config.js";
 import { ACCENT_KEY, SPIDER_BLUE, storedAccent } from "./accent/palette.js";
 
 export { controlMigrate } from "./control/migrate-cmd";
@@ -23,6 +24,7 @@ export const DEFAULTS: Readonly<Record<string, unknown>> = {
   "herdr.enabled": "auto",
   "herdr.config": "",
   "ui.footer": true,
+  [DECISIONS_OPEN_KEY]: DEFAULT_DECISION_SHORTCUT,
   "ui.icons": "text",
   "ui.intro": DEFAULT_INTRO_STYLE,
   "ui.accent": SPIDER_BLUE.id,
@@ -118,6 +120,9 @@ function configLayers(cwd: string, localRoot = paths.projectRoot(cwd), globalRoo
       if (!isToolSelectorList(layer.config["subagents.profiles.reviewer.excludeTools"])) {
         errors.push(`invalid subagents.profiles.reviewer.excludeTools in ${file}: expected a JSON array of nonempty tool selectors without whitespace or commas`);
       }
+    }
+    if (Object.hasOwn(layer.config, DECISIONS_OPEN_KEY) && !decisionShortcut(layer.config[DECISIONS_OPEN_KEY])) {
+      errors.push(`invalid ${DECISIONS_OPEN_KEY} in ${file}: expected ${DECISION_SHORTCUT_FORMAT}`);
     }
     if (Object.hasOwn(layer.config, "ui.icons") && !isIconStyle(layer.config["ui.icons"])) {
       errors.push(`invalid ui.icons in ${file}: expected text or nerd`);
@@ -218,6 +223,10 @@ export function configValues(cwd: string, localRoot?: string, globalRoot: string
   const globalAccent = storedAccent(g[ACCENT_KEY]);
   all[ACCENT_KEY] = globalAccent ? globalAccent.id : DEFAULTS[ACCENT_KEY];
   sources[ACCENT_KEY] = globalAccent ? "global" : "default";
+  const localDecisionKey = decisionShortcut(p[DECISIONS_OPEN_KEY]);
+  const globalDecisionKey = decisionShortcut(g[DECISIONS_OPEN_KEY]);
+  all[DECISIONS_OPEN_KEY] = localDecisionKey ?? globalDecisionKey ?? DEFAULT_DECISION_SHORTCUT;
+  sources[DECISIONS_OPEN_KEY] = localDecisionKey ? "local" : globalDecisionKey ? "global" : "default";
   const localIcons = isIconStyle(p["ui.icons"]);
   const globalIcons = isIconStyle(g["ui.icons"]);
   all["ui.icons"] = localIcons ? p["ui.icons"] : globalIcons ? g["ui.icons"] : DEFAULTS["ui.icons"];
@@ -274,6 +283,10 @@ export function controlConfig(op: "get" | "set" | "unset", cwd: string, key?: st
     if (op === "set" && scope !== "global") throw new Error(`${key} is global-only; use scope:"global"`);
     const error = op === "set" ? usageConfigError(key, value) : undefined;
     if (error) throw new Error(error);
+  }
+  if (op === "set" && key === DECISIONS_OPEN_KEY) {
+    value = decisionShortcut(value);
+    if (!value) throw new Error(`${DECISIONS_OPEN_KEY} must be ${DECISION_SHORTCUT_FORMAT}`);
   }
   const compactionError = op === "set" ? compactionConfigError(key, value) : undefined;
   if (compactionError) throw new Error(compactionError);

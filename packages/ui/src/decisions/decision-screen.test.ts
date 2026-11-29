@@ -180,8 +180,11 @@ it("uses Space for multiple options, or submits typed text as an alternative", (
   app.key("2");
   app.click("Type something.");
   app.key("Use this instead.");
+  expect(app.text()).toContain("Alt+n note");
+  app.key("\x1bn");
+  app.key("Check Friday too.");
   app.key("\r");
-  expect(app.submitted[1]?.answer).toEqual({ kind: "custom", text: "Use this instead." });
+  expect(app.submitted[1]).toMatchObject({ answer: { kind: "custom", text: "Use this instead." }, note: "Check Friday too." });
 });
 
 it("scrolls long detail without moving the rail and keeps its offset on unrelated updates", () => {

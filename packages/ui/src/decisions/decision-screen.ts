@@ -1,6 +1,6 @@
 import {
-  Input, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi,
-  type Component, type TuiMouseEvent, type TuiMouseEventResult,
+  Input, Markdown, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi,
+  type Component, type MarkdownTheme, type TuiMouseEvent, type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
 import { ReaderPane } from "../components/reader.js";
 import type { ThemeAdapter } from "../agents/types.js";
@@ -55,6 +55,14 @@ const REVIEW = "This decision was updated. Review it before answering.";
 const fit = (text: string, width: number) => truncateToWidth(text, width, "…", true);
 const wrap = (text: string, width: number) => wrapTextWithAnsi(text.replace(/\r\n?/g, "\n").replaceAll("\t", "    "), Math.max(1, width));
 const numberOf = (id: DecisionId): number => Number(id.slice(1));
+
+export function renderDecisionPreview(text: string, width: number, theme: MarkdownTheme): string[] {
+  // Pi emits one line for each codeBlockBorder result. Tag and remove just
+  // those lines; a blank line or literal fence in the code is still content.
+  const border = "\x01"; // Decision input validation excludes this control character.
+  return new Markdown(text, 0, 0, { ...theme, codeBlockBorder: () => border, codeBlockIndent: "" })
+    .render(width).filter(line => !line.includes(border));
+}
 
 export class DecisionScreen implements Component {
   private readonly pane: ReaderPane;
@@ -254,6 +262,7 @@ export class DecisionScreen implements Component {
       } else this.choose(index);
       return;
     }
+    if (this.editor === "custom" && matchesKey(data, "alt+n")) { this.edit("note"); return; }
     if (this.editor) {
       const input = this.inputs[this.editor];
       input.handleInput(data);
@@ -356,10 +365,8 @@ export class DecisionScreen implements Component {
       lines.push("", color("muted", "Note"));
       editorRow("note", draft?.note ?? "");
     }
-    if (side === width && preview && width >= 18) {
-      const indent = " ".repeat(9);
-      const [first, ...rest] = this.ports.renderMarkdown(preview, width - indent.length);
-      lines.push("", color("muted", "Preview") + "  " + (first ?? ""), ...rest.map(text => indent + text));
+    if (side === width && preview && width >= 4) {
+      lines.push("", color("muted", "Preview"), ...this.ports.renderMarkdown(preview, width));
     }
     return lines;
   }
@@ -417,7 +424,7 @@ export class DecisionScreen implements Component {
     }
     if (footerHeight === 2) rows.push("");
     if (footerHeight) {
-      const hints = [["Tab", "decision"], ["↑↓", "option"], ...(active?.multiSelect ? [["Space", "toggle"]] : []), ["Enter", "answer"], ["n", "note"], ["Esc", "close"]];
+      const hints = [["Tab", "decision"], ["↑↓", "option"], ...(active?.multiSelect ? [["Space", "toggle"]] : []), ["Enter", "answer"], [this.editor === "custom" ? "Alt+n" : "n", "note"], ["Esc", "close"]];
       rows.push(fit(" ".repeat(margin) + hints.map(([key, hint]) => theme.fg("accent", key!) + theme.fg("dim", ` ${hint}`)).join("   "), width));
     }
     return rows;

@@ -58,6 +58,7 @@ const ICONS = {
   arrowLeft: { text: "←", nerd: "←" },
   prompt: { text: "❯", nerd: "❯" },
   decision: { text: "⚖", nerd: "\u{F24E} " },
+  status: { text: "≡", nerd: "\u{EDA6} " },
   pending: { text: "><", nerd: "\u{F051F} " },
   arrowRight: { text: "→", nerd: "→" },
   arrowUp: { text: "↑", nerd: "↑" },

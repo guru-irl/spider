@@ -1,7 +1,7 @@
 // packages/host/src/agents/agents-ui.ts
 import type { Db } from "@spider/db-core";
 import { Key, matchesKey, type Component as PiComponent, type OverlayHandle, type TUI, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
-import { AgentStore, AgentFooter, AgentDetail, type AgentActions, type IconStyle, type RunCostFormatter } from "@spider/ui";
+import { AgentStore, AgentFooter, AgentDetail, type AgentActions, type DockLink, type IconStyle, type RunCostFormatter } from "@spider/ui";
 import { createRunSource } from "./run-source";
 import { startDetailRefresh } from "./detail-refresh";
 import { GEOMETRY_WAITING, installPiDockGeometry, type DockGeometryAdapter } from "./pi-dock-geometry";
@@ -24,6 +24,7 @@ interface Deps {
   width?: () => number;
   actions?: AgentActions;
   showFooter?: boolean;
+  decisionDock?: { dockLinks(): readonly DockLink[]; subscribe(listener: () => void): () => void };
   registration?: AgentsUIRegistration;
   formatRunCost?: RunCostFormatter;
   iconStyle?: IconStyle;
@@ -185,12 +186,17 @@ export function installAgentsUI(pi: HostPi, ctx: { ui: HostUi }, deps: Deps): ()
   const repaint = () => (selector?.tui ?? footerTui)?.requestRender();
 
   const syncWidget = () => {
-    const active = !disposed && deps.showFooter !== false && store.snapshot().length > 0;
+    const active = !disposed && (
+      (deps.showFooter !== false && store.snapshot().length > 0) || Boolean(deps.decisionDock?.dockLinks().length)
+    );
     if (active && !mounted) {
       ctx.ui.setWidget(WIDGET, (tui: unknown, theme: unknown) => {
         const widgetTui = tui as TUI;
         footerTui = widgetTui;
-        const footer = new AgentFooter(store, piTheme(theme as never, deps.iconStyle, deps.spiderGlyphs, deps.modelName));
+        const footer = new AgentFooter(store, piTheme(theme as never, deps.iconStyle, deps.spiderGlyphs, deps.modelName), {
+          showAgents: deps.showFooter !== false,
+          decisionLinks: deps.decisionDock ? () => deps.decisionDock!.dockLinks() : undefined,
+        });
         const stop = selfTick(tui, store);
         return {
           render: (width: number) => footer.render(width),
@@ -423,6 +429,7 @@ export function installAgentsUI(pi: HostPi, ctx: { ui: HostUi }, deps: Deps): ()
   };
 
   const offChange = store.onChange(syncWidget);
+  const offDock = deps.decisionDock?.subscribe(() => { syncWidget(); repaint(); });
   syncWidget();
 
   const openOverlay = async () => {
@@ -494,7 +501,7 @@ export function installAgentsUI(pi: HostPi, ctx: { ui: HostUi }, deps: Deps): ()
   const dispose = function dispose() {
     if (disposed) return;
     disposed = true;
-    deactivate(); offChange(); store.stop();
+    deactivate(); offChange(); offDock?.(); store.stop();
     selector?.offEmpty?.();
     if (selector) selector.offEmpty = undefined;
     if (mounted) { ctx.ui.setWidget(WIDGET, undefined); mounted = false; }

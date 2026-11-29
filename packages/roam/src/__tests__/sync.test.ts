@@ -16,7 +16,7 @@ import { sweepStoreArtifacts } from "../cleanup";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { createReplica, scratchDbPath } from "@spider/db-core/testutil";
 import { openDb } from "@spider/db-core";
-import { exportBatch } from "@spider/db-core/roam/export";
+import { seedSession } from "@spider/db-core/roam/seed";
 import { assignInitialHome } from "../homes";
 import { revokeMachine } from "../revocation";
 import { inspectSession } from "../session-file";
@@ -449,18 +449,21 @@ it("conflicting copies of one store retain both observed unassigned origins", as
   await service(f).sync();
   expect(f.global.db.prepare("SELECT machine_id,epoch FROM session_homes").all()).toEqual([{ machine_id: "", epoch: 1 }]);
 }, 5000);
-it("global batches apply before worktree batches consult the current home", async () => {
-  const f = fixture(); f.seed(); const remote = f.remotes.get(BOX)!;
-  const homeSource = createReplica("global", HUB);
-  try {
-    homeSource.db.prepare("UPDATE roam_meta SET capture_enabled=1").run(); assignInitialHome(homeSource.db, "session-a", BOX, HUB);
-    const batch = await exportBatch(homeSource.db, { after: 0, targetBytes: 4096, batchId: "home-batch" }, { encode: (_entity, body) => body });
-    await remote.stores.accept("global", batch);
-    const target = f.stores.openStore(remote.worktree.storeKey).db; addTodo(target, "session-a", "unlogged local copy");
-    const result = await service(f).sync();
-    expect(result.every(row => row.code === 0)).toBe(true);
-    expect(target.prepare("SELECT uuid,text FROM todos").all()).toEqual([{ uuid: "todo-session-a", text: "portable" }]);
-  } finally { homeSource.close(); }
+it("the hub publishes the home before the box applies worktree batches", async () => {
+  const f = fixture();
+  const { worktree } = f.remotes.get(BOX)!;
+  const source = f.stores.openStore(worktree.storeKey).db;
+  source.prepare("INSERT INTO sessions(id,name,started_at) VALUES ('session-a','portable',1)").run();
+  source.prepare("INSERT INTO todos(uuid,session_id,seq,text,created_at) VALUES ('todo-session-a','session-a',1,'portable',1)").run();
+  seedSession(source, "session-a", 1, worktree.storeKey, 4096);
+  assignInitialHome(f.global.db, "session-a", HUB, HUB);
+  addTodo(worktree.db, "session-a", "unlogged local copy");
+
+  const result = await service(f).sync();
+  expect(result.every(row => row.code === 0)).toBe(true);
+  expect(f.calls.filter(call => call.operation.kind === "import").map(call => call.operation.args.storeKey))
+    .toEqual(["global", worktree.storeKey]);
+  expect(worktree.db.prepare("SELECT uuid,text FROM todos").all()).toEqual([{ uuid: "todo-session-a", text: "portable" }]);
 }, 5000);
 it("receipted transfers release artifact journal references on both machines", async () => {
   const f = fixture(); f.seed(); await service(f).sync();

@@ -1,0 +1,232 @@
+import { randomUUID } from "node:crypto";
+import { afterEach, expect, it, vi } from "vitest";
+import { createReplica } from "@spider/db-core/testutil";
+import { exportBatch } from "@spider/db-core/roam/export";
+import { localEntries } from "@spider/db-core/roam/local-state";
+import { enableMemoryCapture, seedSession } from "@spider/db-core/roam/seed";
+import type { ExportPolicy, StoreKey } from "@spider/db-core/roam/types";
+import { addMemory, approvePending, listActive, listPending, searchMemoryFts } from "@spider/memory";
+import { createHomeStore, readManagedHome } from "../relocate/home";
+import type { MovingHome, RelocateId, RunningHome, SessionId } from "../relocate/types";
+import * as staging from "../staging";
+import { createSync } from "../sync";
+import { BOX, BOX2, HUB, network } from "./sync-fixture";
+
+const fixtures: Array<{ close(): void }> = [];
+afterEach(() => {
+  vi.restoreAllMocks();
+  for (const fixture of fixtures.splice(0).reverse()) fixture.close();
+});
+const portable: ExportPolicy = { encode: (_entity, body) => body };
+function fixture(ids?: string[]) {
+  const f = network(ids);
+  fixtures.push(f);
+  vi.spyOn(staging, "defaultStagingRoot").mockReturnValue(f.root);
+  return { ...f, sync: createSync({ config: f.config, globalDb: f.global.db, transport: f.transport,
+    journal: f.journal, clock: f.clock, stores: f.stores }) };
+}
+
+it("receipts a box's re-export of a hub home without writing the home again", async () => {
+  const f = fixture();
+  f.seed();
+  expect((await f.sync.sync()).every(row => row.code === 0)).toBe(true);
+  const hubHome = f.global.db.prepare("SELECT * FROM session_homes").all();
+  const box = f.remotes.get(BOX)!;
+  expect(box.global.db.prepare("SELECT * FROM session_homes").all()).toEqual(hubHome);
+  const { stream, through } = box.stores.head("global");
+  expect(through).toBe(1);
+  expect(f.stores.cursor("global", BOX, stream)).toBe(0);
+
+  const warnings = vi.spyOn(console, "warn").mockImplementation(() => {});
+  const result = await f.sync.sync();
+  expect(result.every(row => row.code === 0)).toBe(true);
+  expect(f.stores.cursor("global", BOX, stream)).toBe(through);
+  expect(f.global.db.prepare("SELECT * FROM session_homes").all()).toEqual(hubHome);
+  expect(f.stores.head("global").through).toBe(1);
+  expect(warnings).toHaveBeenCalledWith(`Roaming skipped rows from ${BOX}: relayed=1, home=0, unauthorized=0`);
+});
+
+it("keeps peer authority when a batch includes a hub-authored row", async () => {
+  const f = fixture();
+  f.seed();
+  expect((await f.sync.sync()).every(row => row.code === 0)).toBe(true);
+  const box = f.remotes.get(BOX)!;
+  const hubHome = f.global.db.prepare("SELECT * FROM session_homes").all();
+  expect(hubHome).toHaveLength(1);
+  expect(box.global.db.prepare("SELECT * FROM session_homes").all()).toEqual(hubHome);
+  const remembered = addMemory(box.global.db, "global", { category: "convention", content: "Keep fixture labels short" });
+  const { stream, through } = box.stores.head("global");
+  expect(through).toBe(2);
+  expect(f.stores.cursor("global", BOX, stream)).toBe(0);
+  const hubHead = f.stores.head("global").through;
+
+  const warnings = vi.spyOn(console, "warn").mockImplementation(() => {});
+  expect((await f.sync.sync()).every(row => row.code === 0)).toBe(true);
+  expect(f.stores.cursor("global", BOX, stream)).toBe(through);
+  expect(f.stores.head("global").through).toBe(hubHead + 1);
+  expect(f.global.db.prepare("SELECT * FROM session_homes").all()).toEqual(hubHome);
+  expect(listPending(f.global.db, "global").map(row => row.uuid)).toEqual([remembered.uuid]);
+  expect(warnings).toHaveBeenCalledWith(`Roaming skipped rows from ${BOX}: relayed=1, home=0, unauthorized=0`);
+});
+
+it("syncs a box's own global memory into the hub's approval queue", async () => {
+  const f = fixture();
+  const box = f.remotes.get(BOX)!;
+  const remembered = addMemory(box.global.db, "global", { category: "convention", content: "Keep fixture labels short" });
+
+  const result = await f.sync.sync();
+  expect(result.length).toBeGreaterThan(0);
+  expect(result.every(row => row.code === 0)).toBe(true);
+  expect(listActive(f.global.db, "global").map(({ status, content }) => ({ status, content }))).toEqual([]);
+  expect(listPending(f.global.db, "global").map(row => row.uuid)).toEqual([remembered.uuid]);
+  expect(f.global.db.prepare("SELECT origin_machine FROM roam_versions WHERE entity='global_memory' AND row_key=?").get(remembered.uuid))
+    .toEqual({ origin_machine: BOX });
+  expect(listActive(box.global.db, "global").map(row => row.uuid)).toEqual([remembered.uuid]);
+  expect(approvePending(f.global.db, "global", remembered.uuid)?.status).toBe("active");
+  expect((await f.sync.sync()).every(row => row.code === 0)).toBe(true);
+  expect(listActive(f.global.db, "global").map(row => row.uuid)).toEqual([remembered.uuid]);
+  expect(listActive(box.global.db, "global").map(row => row.uuid)).toEqual([remembered.uuid]);
+});
+
+it("keeps hub-authored memory active at the hub and box", async () => {
+  const f = fixture();
+  const box = f.remotes.get(BOX)!;
+  const remembered = addMemory(f.global.db, "global", { category: "convention", content: "Keep fixture labels short" });
+
+  const result = await f.sync.sync();
+  expect(result.some(row => row.reason === "pushed")).toBe(true);
+  expect(result.every(row => row.code === 0)).toBe(true);
+  for (const db of [f.global.db, box.global.db]) {
+    expect(listActive(db, "global").map(row => row.uuid)).toEqual([remembered.uuid]);
+    expect(listPending(db, "global")).toEqual([]);
+  }
+});
+
+it("stages repository memory before indexing it for active recall", async () => {
+  const f = fixture();
+  const source = createReplica("repo", BOX);
+  fixtures.push(source);
+  const remembered = addMemory(source.db, "repo", { category: "insight", content: "Fixture checkouts share a workspace key" });
+  enableMemoryCapture(source.db, source.storeKey);
+  const batch = await exportBatch(source.db, { after: 0, targetBytes: 16_384, batchId: "repo-memory" }, portable);
+
+  expect((await f.stores.accept(source.storeKey, batch)).through).toBe(1);
+  const target = f.stores.openStore(source.storeKey).db;
+  expect(searchMemoryFts(target, "repo", "workspace").map(({ status, content }) => ({ status, content }))).toEqual([]);
+  expect(listPending(target, "repo").map(row => row.uuid)).toEqual([remembered.uuid]);
+  expect(approvePending(target, "repo", remembered.uuid)?.status).toBe("active");
+  expect(searchMemoryFts(target, "repo", "workspace").map(row => row.uuid)).toEqual([remembered.uuid]);
+});
+
+it("does not discover an origin from an out-of-sequence receive", async () => {
+  const f = fixture();
+  f.seed(BOX, "first-session");
+  f.seed(BOX, "next-session");
+  const { worktree } = f.remotes.get(BOX)!;
+  const next = await exportBatch(worktree.db, { after: 2, targetBytes: 16_384, batchId: "next" }, portable);
+
+  await expect(f.stores.accept(worktree.storeKey, next)).rejects.toMatchObject({ name: "CursorMismatchError" });
+  expect(f.stores.cursor(worktree.storeKey, BOX, next.header.senderStream)).toBe(0);
+  expect([...f.stores.origins()]).toEqual([]);
+  expect(localEntries(f.global.db, "observed-origin")).toEqual([]);
+});
+
+it("receipts a genuine third-machine relay without importing it a second time", async () => {
+  const f = fixture([BOX, BOX2]);
+  const box = f.remotes.get(BOX)!, other = f.remotes.get(BOX2)!;
+  const remembered = addMemory(other.global.db, "global", { category: "insight", content: "Keep fixture notes with the project" });
+  expect((await f.sync.sync(BOX2)).every(row => row.code === 0)).toBe(true);
+  expect((await f.sync.sync(BOX)).every(row => row.code === 0)).toBe(true);
+  expect(listPending(box.global.db, "global").map(row => row.uuid)).toEqual([remembered.uuid]);
+  const { stream, through } = box.stores.head("global");
+  expect(through).toBe(1);
+
+  const warnings = vi.spyOn(console, "warn").mockImplementation(() => {});
+  expect((await f.sync.sync(BOX)).every(row => row.code === 0)).toBe(true);
+  expect(f.stores.cursor("global", BOX, stream)).toBe(through);
+  expect(f.stores.head("global").through).toBe(1);
+  expect(listPending(f.global.db, "global").map(row => row.uuid)).toEqual([remembered.uuid]);
+  expect(warnings).toHaveBeenCalledWith(`Roaming skipped rows from ${BOX}: relayed=1, home=0, unauthorized=0`);
+});
+
+it("waits for a registered local session to seed before assigning its home", async () => {
+  const f = fixture(), local = createReplica("worktree", HUB);
+  fixtures.push(local);
+  local.db.prepare("UPDATE roam_meta SET store_key=NULL").run();
+  local.db.prepare("INSERT INTO sessions(id,name,started_at) VALUES ('independent-session','local',1)").run();
+  f.global.db.prepare("INSERT INTO projects(project_key,real_path,db_path,created_at,last_seen_at) VALUES ('local',?,?,1,1)")
+    .run(local.root, local.db.raw.name);
+  f.seed(BOX, "independent-session");
+  expect((await f.sync.sync()).every(row => row.code === 0)).toBe(true);
+  expect(f.global.db.prepare("SELECT machine_id FROM session_homes WHERE session_id='independent-session'").get()).toBeUndefined();
+
+  seedSession(local.db, "independent-session", 1, local.storeKey, 16_384);
+  expect(f.stores.list(HUB)).toContain(local.storeKey);
+  expect((await f.sync.sync()).filter(row => row.code !== 0)).toEqual([]);
+  expect(f.global.db.prepare("SELECT machine_id FROM session_homes WHERE session_id='independent-session'").get()).toEqual({ machine_id: HUB });
+});
+
+it("keeps independent peer origin observations when their unhomed copies share a store", async () => {
+  const f = fixture([BOX, BOX2]);
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  const first = f.remotes.get(BOX)!.worktree, second = f.remotes.get(BOX2)!.worktree;
+  second.db.prepare("UPDATE roam_meta SET store_key=?").run(first.storeKey);
+  second.storeKey = first.storeKey;
+  for (const [source, uuid] of [[first, "first-todo"], [second, "second-todo"]] as const) {
+    source.db.prepare("INSERT INTO sessions(id,started_at) VALUES ('shared-session',1)").run();
+    source.db.prepare("INSERT INTO todos(uuid,session_id,seq,text,created_at) VALUES (?,'shared-session',1,'local item',1)").run(uuid);
+    seedSession(source.db, "shared-session", 1, source.storeKey, 16_384);
+  }
+  await f.sync.sync();
+  expect(f.global.db.prepare("SELECT machine_id FROM session_homes WHERE session_id='shared-session'").get()).toEqual({ machine_id: "" });
+  expect(f.stores.origins().get("shared-session")).toEqual(new Set([BOX, BOX2]));
+  expect(f.stores.openStore(first.storeKey).db.prepare("SELECT uuid FROM todos WHERE session_id='shared-session'").all()).toHaveLength(1);
+});
+
+it("publishes a managed home round trip and accepts work from the current home", async () => {
+  const f = fixture();
+  const { global: boxGlobal, worktree, stores: boxStores } = f.remotes.get(BOX)!;
+  const project = f.stores.openStore(worktree.storeKey).db;
+  const id = "relocating-session" as SessionId;
+  const homes = createHomeStore({ db: f.global.db, hubMachineId: HUB, localMachineId: HUB });
+  async function copy(source: typeof f.stores, target: typeof f.stores, key: StoreKey) {
+    const { stream } = source.head(key);
+    const sender = source === f.stores ? HUB : BOX;
+    const after = target.cursor(key, sender, stream);
+    const batch = await source.export(key, after, 16_384, randomUUID());
+    expect(batch.header.count).toBeGreaterThan(0);
+    expect((await target.accept(key, batch)).through).toBe(batch.header.through);
+  }
+  const initial = await homes.initialize(id, HUB);
+  project.prepare("INSERT INTO sessions(id,started_at) VALUES (?,1)").run(id);
+  seedSession(project, id, initial.epoch, worktree.storeKey, 16_384);
+  project.prepare("INSERT INTO todos(uuid,session_id,seq,text,created_at) VALUES ('shared-todo',?,1,'draft',1)").run(id);
+  project.exec("INSERT INTO todos_fts(rowid,text) SELECT id,text FROM todos WHERE uuid='shared-todo'");
+  await copy(f.stores, boxStores, "global");
+  await copy(f.stores, boxStores, worktree.storeKey);
+  expect(readManagedHome(boxGlobal.db, id)).toEqual(initial);
+
+  async function move(source: RunningHome, destination: string): Promise<RunningHome> {
+    const moving: MovingHome = { ...source, destination, state: "moving", epoch: source.epoch + 1,
+      moveId: `v0-${randomUUID()}` as RelocateId, updatedAt: source.updatedAt + 1 };
+    const settled: RunningHome = { ...moving, state: "running", machineId: destination, destination: null,
+      epoch: moving.epoch + 1, updatedAt: moving.updatedAt + 1 };
+    expect(await homes.compareAndSwap(source, moving)).toEqual({ kind: "applied", home: moving });
+    expect(await homes.compareAndSwap(moving, settled)).toEqual({ kind: "applied", home: settled });
+    await copy(f.stores, boxStores, "global");
+    expect(readManagedHome(boxGlobal.db, id)).toEqual(settled);
+    return settled;
+  }
+  const away = await move(initial, BOX);
+  worktree.db.prepare("UPDATE roam_sessions SET epoch=?,state='active' WHERE session_id=?").run(away.epoch, id);
+  seedSession(worktree.db, id, away.epoch, worktree.storeKey, 16_384);
+  worktree.db.prepare("UPDATE todos SET done=1 WHERE uuid='shared-todo'").run();
+  worktree.db.prepare("INSERT INTO runs(id,session_id,agent,status) VALUES ('box-run',?,'worker','done')").run(id);
+  await copy(boxStores, f.stores, worktree.storeKey);
+  expect(project.prepare("SELECT done FROM todos WHERE uuid='shared-todo'").get()).toEqual({ done: 1 });
+  expect(project.prepare("SELECT status,origin_machine FROM runs WHERE id='box-run'").get()).toEqual({ status: "done", origin_machine: BOX });
+
+  const returned = await move(away, HUB);
+  expect(await homes.read(id)).toEqual(returned);
+  expect(returned).toMatchObject({ machineId: HUB, state: "running", epoch: 5 });
+});

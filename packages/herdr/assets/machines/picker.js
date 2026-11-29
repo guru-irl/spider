@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { View, div } from 'gpui-kit';
+import { View, div, svg } from 'gpui-kit';
 import { v_flex, h_flex, InputState, Input } from 'gpui-base';
 import * as herdr from 'herdr';
 import { capturePaneIntent, issueMenuTicket, selectMachine } from './actions.js';
 
-const BG = '#161618f0', SELECTED = '#ffffff14', HOVER = '#ffffff12', FAINT = '#ffffff0d';
+const BG = '#161618', SELECTED = '#ffffff14', HOVER = '#ffffff12', FAINT = '#ffffff0d';
 const INK = '#eeeeee', MUTED = '#a0a0a4', AMBER = '#f2c063', RED = '#ff6b6b';
 const absolute = value => typeof value === 'string' && (/^\//.test(value) || /^[a-zA-Z]:[\\/]/.test(value)) && !value.includes('\0');
 const operationId = () => Date.now().toString(36) + Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
@@ -136,7 +136,7 @@ export function machinePickerView(defaultPlace) {
         if ((selectedIndex + 1) * 32 > this.scroll + height) this.scroll = (selectedIndex + 1) * 32 - height;
       }
       this.followKey = followKey;
-      const labels = this.config?.fonts?.label ?? 'Google Sans Flex', mono = this.config?.fonts?.paths ?? 'JetBrains Mono';
+      const labels = this.config?.fonts?.body ?? 'CaskaydiaCove Nerd Font', mono = this.config?.fonts?.paths ?? 'CaskaydiaCove Nerd Font';
       return v_flex().id('machine-picker').track_focus(this.handle).w_full().p(18).gap(10).rounded(12).bg(BG).font_family(labels).text_size(13)
         .on_key_down((event, current) => {
           if (event.key === 'escape') { void this.close(); current.stop_propagation(); return; }
@@ -146,9 +146,11 @@ export function machinePickerView(defaultPlace) {
             current.stop_propagation(); current.notify();
           }
         })
-        .child(h_flex().items_center().child(div().flex_1().text_size(15).font_semibold().text_color(INK).child('Choose machine'))
+        .child(h_flex().items_center().child(div().flex_1().text_size(11.5).font_medium().text_color(MUTED).child('Choose machine'))
           .child(div().id('machine-esc').px(6).py(2).rounded(5).text_size(11).text_color(MUTED).cursor_pointer().hover(style => style.bg(HOVER)).on_click(() => { void this.close(); }).child('Esc')))
-        .child(h_flex().h(36).px(10).rounded(9).bg(FAINT).items_center().child(Input.new(this.input).flex_1().h_full().text_size(13).text_color(INK)))
+        .child(h_flex().h(36).flex_none().px(10).gap(8).rounded(9).bg(FAINT).items_center()
+          .child(svg('mods/spider-chrome/search.svg').size(15).text_color(MUTED))
+          .child(Input.new(this.input).flex_1().h_full().font_family(labels).font_normal().text_size(13).text_color(INK)))
         .when(Boolean(this.problem), element => element.child(div().text_size(11).text_color(RED).child(this.problem)))
         .when(this.omittedRows > 0, element => element.child(div().text_size(11).text_color(MUTED).child(`${this.omittedRows} more`)))
         .when(this.pending, element => element.child(div().text_size(11).text_color(MUTED).child('Opening…')))

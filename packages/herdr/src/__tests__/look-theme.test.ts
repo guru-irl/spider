@@ -55,8 +55,7 @@ describe('glass themes and fonts', () => {
     expect(report.failures).toEqual([]); expect(report.rows.length).toBeGreaterThan(40);
     expect(Object.values(report.backgrounds).sort()).toEqual(['#161618', '#161618', '#202022', '#29292a', '#29292a', '#303031', ...Array(5).fill('#101012')].sort());
     const fonts = await prepareFonts({}, { readFile, bundledRoot: join(assets, 'fonts') });
-    expect(Object.values(fonts.families)).toEqual(expect.arrayContaining(['Google Sans Flex', 'Glass Label']));
-    expect(fonts.families.paths).toBe('JetBrains Mono');
+    expect(fonts.families).toEqual({ body: 'CaskaydiaCove Nerd Font', label: 'CaskaydiaCove Nerd Font', paths: 'CaskaydiaCove Nerd Font' });
     expect(fonts.files.map(f => f.fileName)).toEqual(['GoogleSansFlex.ttf', 'GlassLabel-Bold.ttf', 'GoogleSansFlex-OFL.txt', 'GoogleSansFlex-TRADEMARKS.md']);
   });
   it('loads bundled fonts from the installed asset root, not the source module location', async () => {
@@ -65,7 +64,11 @@ describe('glass themes and fonts', () => {
       if (!path.startsWith(installedRoot + '/')) throw new Error('Read outside installed asset root');
       return readFile(join(assets, 'fonts', path.slice(installedRoot.length + 1)));
     } });
-    expect(fonts.families).toEqual({ body: 'Google Sans Flex', label: 'Glass Label', paths: 'JetBrains Mono' });
+    expect(fonts.families).toEqual({ body: 'CaskaydiaCove Nerd Font', label: 'CaskaydiaCove Nerd Font', paths: 'CaskaydiaCove Nerd Font' });
+  });
+  it('keeps an explicit font override instead of the default', async () => {
+    const fonts = await prepareFonts({ paths: { path: join(assets, 'fonts/GoogleSansFlex.ttf'), license: join(assets, 'fonts/GoogleSansFlex-OFL.txt') } }, { bundledRoot: join(assets, 'fonts'), readFile });
+    expect(fonts.families).toEqual({ body: 'CaskaydiaCove Nerd Font', label: 'CaskaydiaCove Nerd Font', paths: 'Google Sans Flex' });
   });
   it('rejects an unreadable optional path font instead of silently substituting it', async () => {
     await expect(prepareFonts({ paths: { path: '/fixture/missing.ttf', license: '/fixture/notice.txt' } }, { bundledRoot: join(assets, 'fonts'), readFile: async path => {

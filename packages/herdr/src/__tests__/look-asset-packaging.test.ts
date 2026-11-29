@@ -23,6 +23,12 @@ it('packs the native, pane-enabled, and 0.1.18 look assets', () => {
   const [pack] = JSON.parse(execFileSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], { encoding: 'utf8' }));
   const files = pack.files.map((file: { path: string }) => file.path);
   const required = [
+    'packages/herdr/assets/sharp/search.svg',
+    'packages/herdr/assets/sharp/sidebar.svg',
+    'packages/herdr/assets/sharp/plus.svg',
+    'packages/herdr/assets/sharp/layers.svg',
+    'packages/herdr/assets/sharp/settings.svg',
+    'packages/herdr/assets/shared/italic.js',
     'packages/herdr/assets/look/spaces-a-sidebar/agents-0.1.18.json',
     'packages/herdr/assets/look/spaces-a-sidebar/spaces-0.1.18.json',
     'packages/herdr/assets/look/spaces-a-sidebar/tabs-0.1.18.json',

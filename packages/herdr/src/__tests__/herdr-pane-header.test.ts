@@ -67,7 +67,7 @@ test('pi sessions use the spider mark while other programs retain their icons', 
 test('a pi title renders the program logo, session pill and path in order', () => {
   const tree = render({ title: 'π - Planner - project', program: { name: 'pi', key: 'pi', icon: 'program-pi.svg', agent: true } });
   expect(tree.items[0]).toMatchObject({ asset: 'mods/spider-tabs/spider.svg' });
-  expect(tree.items[1]).toMatchObject({ items: ['Planner'], styles: { px: [8], h: [18], rounded: [999], bg: ['#82aaff33'], font_family: ['JetBrains Mono'], text_size: [11], tooltip: ['Planner'] } });
+  expect(tree.items[1]).toMatchObject({ items: ['Planner'], styles: { px: [8], h: [18], rounded: [999], bg: ['#82aaff33'], font_family: ['CaskaydiaCove Nerd Font'], text_size: [11], tooltip: ['Planner'] } });
   expect(texts(tree.items[2])).toEqual(['/fixture/project']);
 });
 
@@ -97,7 +97,7 @@ test('pane header patches are unchanged on a second setup pass', async () => {
 test('a working subagent header has its identity and spacer without a moon', () => {
   const tree = render({ status: 'working', cwd: '/fixture/hidden-path' }, 'subagent-viewer');
   expect(tree.items[0]).toMatchObject({ asset: 'mods/spider-agents/bot.svg' });
-  expect(tree.items[1]).toMatchObject({ items: ['Reviewer'], styles: { px: [8], h: [18], rounded: [999], bg: ['#ffffff14'], font_family: ['JetBrains Mono'], text_size: [11], tooltip: ['Reviewer'] } });
+  expect(tree.items[1]).toMatchObject({ items: ['Reviewer'], styles: { px: [8], h: [18], rounded: [999], bg: ['#ffffff14'], font_family: ['CaskaydiaCove Nerd Font'], text_size: [11], tooltip: ['Reviewer'] } });
   expect(tree.items[2]).toMatchObject({ items: [expect.objectContaining({ asset: 'mods/spider-agents/corner-up-left.svg' }), 'Planner'], styles: { px: [8], h: [18], rounded: [999], bg: ['#82aaff33'] } });
   expect(tree.items[3]).toMatchObject({ items: [], styles: { flex_1: [] } });
   expect(all(tree).some(el => el.styles.frames)).toBe(false);

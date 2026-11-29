@@ -32,6 +32,10 @@ The remaining upstreams use MIT.
 
 - The Spider wordmark is outlined from Bebas Neue. Copyright © 2010 by Dharma Type. Bebas Neue is licensed under the [SIL Open Font License 1.1](https://github.com/google/fonts/blob/main/ofl/bebasneue/OFL.txt). Spider ships the outlined lettering, not the font file.
 
+### Material Symbols Sharp
+
+The SVGs in `packages/herdr/assets/sharp` are Material Symbols Sharp by Google, licensed under Apache License 2.0. The source is <https://github.com/google/material-design-icons/tree/10ecc14790612ca8fd164e3f4ffe9c16fc50d5b7/symbols/web>. The license is in [licenses/herdr-apache-2.0.txt](licenses/herdr-apache-2.0.txt).
+
 ### Herdr built-in mod excerpts
 
 Portions of `packages/herdr/assets/look/patches.json` are derived from the

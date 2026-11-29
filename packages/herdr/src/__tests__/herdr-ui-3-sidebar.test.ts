@@ -1020,7 +1020,7 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar without machine 
       expect(call(name, 'bg')).toBeUndefined();
       expect(call(name, 'rounded')).toBeUndefined();
       expect(call(name, 'text_color')).toEqual([colors.foreground]);
-      expect(call(name, 'font_family')).toEqual(['JetBrains Mono']);
+      expect(call(name, 'font_family')).toEqual(['CaskaydiaCove Nerd Font']);
     }
   });
 

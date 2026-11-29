@@ -44,7 +44,7 @@ export function inspectFont(bytes: Buffer): FontMetadata {
 
 export async function prepareFonts(config: FontConfig, ports: FontPorts): Promise<FontAssets> {
   const files: FontFile[] = [];
-  const families = { body: 'Google Sans Flex', label: 'Glass Label', paths: 'JetBrains Mono' };
+  const families = { body: 'CaskaydiaCove Nerd Font', label: 'CaskaydiaCove Nerd Font', paths: 'CaskaydiaCove Nerd Font' };
   const add = async (fileName: string, path: string, font: boolean): Promise<Buffer> => {
     let bytes: Buffer;
     try { bytes = await ports.readFile(path); } catch { throw new HerdrError('font-unreadable', `Unable to read ${font ? 'font' : 'font notice'}: ${path}`); }
@@ -57,7 +57,7 @@ export async function prepareFonts(config: FontConfig, ports: FontPorts): Promis
   };
   for (const name of ['GoogleSansFlex.ttf', 'GlassLabel-Bold.ttf', 'GoogleSansFlex-OFL.txt', 'GoogleSansFlex-TRADEMARKS.md']) {
     const bytes = await add(name, join(ports.bundledRoot, name), name.endsWith('.ttf'));
-    if (name.endsWith('.ttf') && inspectFont(bytes).family !== (name === 'GoogleSansFlex.ttf' ? families.body : families.label)) throw new HerdrError('font-family-mismatch', 'Bundled font name table does not match the selected family');
+    if (name.endsWith('.ttf') && inspectFont(bytes).family !== (name === 'GoogleSansFlex.ttf' ? 'Google Sans Flex' : 'Glass Label')) throw new HerdrError('font-family-mismatch', 'Bundled font name table does not match the bundled family');
   }
   for (const role of ['body', 'label', 'paths'] as const) {
     const selected = config[role]; if (!selected) continue;

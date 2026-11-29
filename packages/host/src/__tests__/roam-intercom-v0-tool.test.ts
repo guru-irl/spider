@@ -277,6 +277,8 @@ it("keeps a remote ask waiting after the agent reads ordinary stdin EOF", async 
       await closed;
       await vi.waitFor(() => expect(host.sent.find(message => message.customType === "intercom_message")?.details?.message?.id)
         .toBe("channel-question"));
+      const messages = host.sent.filter(message => message.customType === "intercom_message").map(message => ({ role: "custom", ...message }));
+      for (const handler of host.hooks.get("context") ?? []) await handler({ type: "context", messages }, host.ctx);
       const reply = await execute("reply", undefined, "answer");
       expect(reply.details).toMatchObject({ delivered: true });
       expect(await pending).toBe(0);

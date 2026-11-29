@@ -332,17 +332,29 @@ it.each([
   ["tool.build.command", "tool"], ["filter.lfs.clean", "clean"], ["filter.lfs.smudge", "smudge"],
   ["filter.lfs.process", "process"], ["diff.custom.textconv", "convert"], ["alias.shell", "!run"],
   ["include.path", "extra"], ["includeif.gitdir:fixture.path", "extra"],
+  ["filter.lfs.required", "true"], ["alias.short", "status --short"], ["remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"],
 ] as const)("rejects unsafe worktree config key %s", async (key, value) => {
-  const { isUnsafeWorktreeConfig } = await import("../workspace");
-  expect(isUnsafeWorktreeConfig(key, value)).toBe(true);
+  const { isAllowedWorktreeConfig } = await import("../workspace");
+  expect(isAllowedWorktreeConfig(key, value)).toBe(false);
 }, 5000);
 
 it.each([
-  ["core.sparsecheckout", "true"], ["core.sparsecheckoutcone", "true"], ["core.autocrlf", "false"],
-  ["filter.lfs.required", "true"], ["alias.short", "status --short"], ["remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"],
-] as const)("allows non-sensitive worktree config key %s", async (key, value) => {
-  const { isUnsafeWorktreeConfig } = await import("../workspace");
-  expect(isUnsafeWorktreeConfig(key, value)).toBe(false);
+  ["custom.note", "[custom]\n\tnote = example\n"],
+  ["checkout.workers", "[ChEcKoUt]\n\tWoRkErS = 2\n"],
+  ["custom.fixture.enabled", '[custom "fixture"]\n\tenabled = true\n'],
+  ["out-of-type core.eol", "[core]\n\teol = not-an-eol\n"],
+] as const)("refuses unsupported worktree config %s before writing to the checkout", async (_key, worktreeConfig) => {
+  const f = fixture();
+  const { prepareWorkspace } = await import("../workspace-import");
+  const common = join(f.destination, ".git");
+  const before = ["index", "config"].map(name => readFileSync(join(common, name)));
+  const outcome = await prepareWorkspace({ ...f.snapshot, worktreeConfig }, f.destination, f.ports).catch((error: unknown) => error);
+  expect.soft(outcome).toBeInstanceOf(Error);
+  expect.soft(outcome instanceof Error ? outcome.message : null).toMatch(/workspace-config-unsafe/i);
+  expect.soft(existsSync(join(common, "config.worktree"))).toBe(false);
+  expect(["index", "config"].map(name => readFileSync(join(common, name)))).toEqual(before);
+  expect(readFileSync(join(f.destination, "tracked.txt"), "utf8")).toBe("shared\n");
+  expect(f.ports.journal.read(f.snapshot.moveId)).toEqual([]);
 }, 5000);
 
 it.each(["sshCommand = secret-command", "worktree = ../outside"])(
@@ -562,8 +574,40 @@ it("refuses a snapshot missing its effective sparse settings", async () => {
   expect(readFileSync(join(f.destination, "tracked.txt"), "utf8")).toBe("shared\n");
 }, 5000);
 
+it("round-trips sparse checkout settings captured from a real Git worktree", async () => {
+  const f = fixture(), source = join(f.root, "sparse-source");
+  git(f.root, "clone", "-q", join(f.root, "origin.git"), source);
+  for (const dir of ["keep", "skip"]) {
+    mkdirSync(join(source, dir));
+    writeFileSync(join(source, dir, "item.txt"), `${dir} item\n`);
+  }
+  git(source, "add", "keep", "skip"); git(source, "commit", "-qm", "sparse fixture");
+  git(source, "sparse-checkout", "set", "--cone", "--sparse-index", "keep");
+  const config = join(source, ".git", "config.worktree");
+  const sourceConfig = readFileSync(config, "utf8").replace(/^\s*sparseCheckout\s*=\s*true$/im, "\tSpArSeChEcKoUt");
+  expect(sourceConfig).toContain("\tSpArSeChEcKoUt\n");
+  writeFileSync(config, sourceConfig);
+  const { repoKey, workspaceId, moveId } = f.snapshot;
+  const captured = await snapshotWorkspace({ root: source, cwd: source, repoKey, workspaceId, moveId, stage: "pre", writers: [] }, {
+    ...f.ports, async run(cwd, argv, options) { return command(cwd, ["git", ...argv], options); },
+  });
+  expect(captured.droppedConfigKeys).toEqual([]);
+  const artifact = join(f.root, "captured-sparse.bundle");
+  git(source, "bundle", "create", artifact, ...captured.refs, `^${f.previous.head}`);
+  chmodSync(artifact, 0o600);
+  f.setArtifact(artifact);
+  const { prepareWorkspace } = await import("../workspace-import");
+  await prepareWorkspace({ ...captured, prerequisites: [f.previous.head],
+    bundle: { kind: "ready", artifactId: "incoming-bundle", byteLength: statSync(artifact).size } }, f.destination, f.ports);
+  expect(readFileSync(join(f.destination, ".git", "config.worktree"), "utf8")).toBe(sourceConfig);
+  expect(git(f.destination, "config", "--worktree", "--type=bool", "--get", "index.sparse")).toBe("true");
+  expect(readFileSync(join(f.destination, "keep", "item.txt"), "utf8")).toBe("keep item\n");
+  expect(git(f.destination, "ls-files", "-t", "skip/item.txt")).toBe("S skip/item.txt");
+  expect(existsSync(join(f.destination, "skip", "item.txt"))).toBe(false);
+}, 5000);
+
 it("installs source effective cone settings when portable config omits them", async () => {
-  const f = fixture(), snapshot = { ...sparseSnapshot(f), worktreeConfig: "[checkout]\n\tworkers = 2\n" };
+  const f = fixture(), snapshot = { ...sparseSnapshot(f), worktreeConfig: "[index]\n\tsparse = false\n" };
   const { prepareWorkspace } = await import("../workspace-import");
   await prepareWorkspace(snapshot, f.destination, f.ports);
   expect(git(f.destination, "config", "--worktree", "--type=bool", "--get", "core.sparseCheckout")).toBe("true");
@@ -575,7 +619,7 @@ it("overrides inherited cone=true when the enabled source left cone unset", asyn
   const f = fixture();
   appendFileSync(join(f.destination, ".git", "config"), "\n[core]\n\tsparseCheckoutCone = true\n");
   f.previous = { ...f.previous, sparse: { enabled: false, cone: true } }; f.setPrevious(f.previous);
-  const snapshot = { ...sparseSnapshot(f), worktreeConfig: "[checkout]\n\tworkers = 2\n", sparse: { enabled: true, cone: null } };
+  const snapshot = { ...sparseSnapshot(f), worktreeConfig: "[index]\n\tsparse = false\n", sparse: { enabled: true, cone: null } };
   const { prepareWorkspace } = await import("../workspace-import");
   const prepared = await prepareWorkspace(snapshot, f.destination, f.ports);
   expect(git(f.destination, "config", "--worktree", "--type=bool", "--get", "core.sparseCheckoutCone")).toBe("false");
@@ -589,8 +633,8 @@ it("abort removes a defaulted cone override and preserves the inherited true val
   const f = fixture("sparse-prepared");
   appendFileSync(join(f.destination, ".git", "config"), "\n[core]\n\tsparseCheckoutCone = true\n");
   f.previous = { ...f.previous, sparse: { enabled: false, cone: true } }; f.setPrevious(f.previous);
-  const snapshot = { ...f.snapshot, worktreeConfig: "[checkout]\n\tworkers = 2\n", sparse: { enabled: true, cone: null } };
-  const config = "[checkout]\n\tworkers = 2\n[core]\n\tsparseCheckout = true\n\tsparseCheckoutCone = false\n";
+  const snapshot = { ...f.snapshot, worktreeConfig: "[index]\n\tsparse = false\n", sparse: { enabled: true, cone: null } };
+  const config = "[index]\n\tsparse = false\n[core]\n\tsparseCheckout = true\n\tsparseCheckoutCone = false\n";
   writeFileSync(join(f.destination, ".git", "config.worktree"), config, { mode: 0o600 });
   const digest = createHash("sha256").update(JSON.stringify([
     snapshot.repoKey, snapshot.workspaceId, snapshot.moveId, snapshot.stage, snapshot.head, snapshot.branch,
@@ -609,7 +653,7 @@ it("abort removes a defaulted cone override and preserves the inherited true val
 }, 5000);
 
 it("replaces matching mapped sparse patterns and safe worktree config", async () => {
-  const f = fixture(), oldConfig = "[core]\n\tsparseCheckout = false\n[checkout]\n\tworkers = 2\n", oldSparse = "/*\n!/*/\n/old/\n";
+  const f = fixture(), oldConfig = "[core]\n\tsparseCheckout = false\n[index]\n\tsparse = false\n", oldSparse = "/*\n!/*/\n/old/\n";
   withMappedConfig(f, oldConfig, oldSparse);
   const snapshot = sparseSnapshot(f);
   const { prepareWorkspace } = await import("../workspace-import");
@@ -715,7 +759,7 @@ it("requires Git 2.41 for non-cone sparse rules without mutating the checkout", 
 }, 5000);
 
 it("abort restores prior mapped sparse and worktree config byte for byte", async () => {
-  const f = fixture(), oldConfig = "[core]\n\tsparseCheckout = false\n[checkout]\n\tworkers = 2\n", oldSparse = "/*\n!/*/\n/old/\n";
+  const f = fixture(), oldConfig = "[core]\n\tsparseCheckout = false\n[index]\n\tsparse = false\n", oldSparse = "/*\n!/*/\n/old/\n";
   withMappedConfig(f, oldConfig, oldSparse);
   const snapshot = sparseSnapshot(f);
   const { prepareWorkspace, abortWorkspace } = await import("../workspace-import");
@@ -1682,7 +1726,7 @@ function recoveryCase(kind: RecoveryCase): { f: Fixture; snapshot: WorkspaceSnap
   let destination = f.destination;
   if (kind === "pre-direct" || kind === "created") {
     if (kind === "pre-direct") {
-      withMappedConfig(f, "[core]\r\n\tsparseCheckout = false\r\n[checkout]\r\n\tworkers = 2\r\n", "/old/\r\n");
+      withMappedConfig(f, "[core]\r\n\tsparseCheckout = false\r\n[index]\r\n\tsparse = false\r\n", "/old/\r\n");
     } else destination = join(f.root, "created-worktree");
     snapshot = sparseSnapshot(f);
   } else if (kind === "pre-temporary") {

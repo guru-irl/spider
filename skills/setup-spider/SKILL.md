@@ -35,7 +35,7 @@ For a first release install, show this exact command from the [README](https://g
 pi install npm:@guru-irl/spider@https://github.com/guru-irl/spider/releases/latest/download/guru-irl-spider.tgz
 ```
 
-On Linux x64, set `ONNXRUNTIME_NODE_INSTALL=skip` in the environment of the install command, for example by prefixing the command with `ONNXRUNTIME_NODE_INSTALL=skip`. This skips the CUDA provider's NuGet download for a CPU-only install. Show the complete command and ask for a yes before running it.
+On Linux x64, set `ONNXRUNTIME_NODE_INSTALL_CUDA=skip` in the environment of the install command, for example by prefixing the command with `ONNXRUNTIME_NODE_INSTALL_CUDA=skip`. This skips the CUDA provider's download for a CPU-only install; spider uses CPU inference. Show the complete command and ask for a yes before running it.
 
 A first install can run while the agent is inside pi because spider is not loaded yet. After installation, ask the user to restart pi and say "continue setting up spider". Do not verify in the old process.
 

@@ -52,6 +52,19 @@ function click(md: Markdown, row: number, label: "□ text" | "□ md") {
 afterEach(() => { vi.useRealTimers(); });
 
 describe("copy buttons", () => {
+  it("copies text and markdown without terminal control sequences", async () => {
+    const { assistant, copied } = fixture();
+    const input = "```\nbefore\x1b]52;c;dGVzdA==\x07\x1b[2J\x1b]8;;https://example.test\x07link\x1b]8;;\x07\x9b2J\x1b[31mred\x1b[0m\x1b\n```";
+    assistant.updateContent(message(input), false);
+    const md = markdown(assistant);
+    hover(md);
+    const row = render(md).findIndex(line => line.includes("□ text"));
+    click(md, row, "□ text");
+    click(md, row, "□ md");
+    await Promise.resolve();
+    expect(copied).toEqual(["beforelinkred", "```\nbeforelinkred\n```"]);
+  });
+
   it("renders both actions at the ends of blocks, sections, and the reply and copies each exact format", async () => {
     const { assistant, copied } = fixture();
     assistant.updateContent(message(source), false);

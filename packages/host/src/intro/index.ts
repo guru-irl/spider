@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { sep } from "node:path";
 import { VERSION, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
-import { FULLSCREEN_READER_OVERLAY, isIntroStyle, renderDocked, StartupHeader, TabbedReader,
+import { coverTranscript, FULLSCREEN_READER_OVERLAY, isIntroStyle, renderDocked, StartupHeader, TabbedReader,
   type IconStyle, type IntroTheme, type StartupFacts } from "@spider/ui";
 import { controlConfig } from "../control.js";
 import { modelName } from "../model-name.js";
@@ -91,9 +91,9 @@ export function registerIntro(pi: ExtensionAPI, options: IntroOptions): void {
       const snapshot = observeResources(pi, ctx);
       await ctx.ui.custom<void>((tui, theme, _keys, done) => {
         current.closeResources = done;
-        return new TabbedReader(resourcesDocument(snapshot, theme), {
+        return coverTranscript(tui, new TabbedReader(resourcesDocument(snapshot, theme), {
           theme, height: () => tui.terminal.rows, requestRender: () => tui.requestRender(), close: done,
-        });
+        }));
       }, FULLSCREEN_READER_OVERLAY);
     } catch {
       if (mount === current) ctx.ui.notify?.("Could not open loaded resources.", "warning");

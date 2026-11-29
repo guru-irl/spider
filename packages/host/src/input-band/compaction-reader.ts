@@ -2,7 +2,7 @@ import {
   estimateTokens, getLatestCompactionEntry, type CompactionEntry, type ExtensionAPI, type ExtensionContext, type ExtensionUIContext, type Theme,
 } from "@earendil-works/pi-coding-agent";
 import { Markdown, stripTerminalSequences, wrapTextWithAnsi, type MarkdownTheme } from "@earendil-works/pi-tui";
-import { FULLSCREEN_READER_OVERLAY, TabbedReader, type ReaderTab } from "@spider/ui";
+import { coverTranscript, FULLSCREEN_READER_OVERLAY, TabbedReader, type ReaderTab } from "@spider/ui";
 import { Lexer, type MarkedToken } from "marked";
 import { blocksToPlain } from "../copy-buttons/plain.js";
 import { modelName } from "../model-name.js";
@@ -128,12 +128,12 @@ export function openCompactionReader(ui: Pick<ExtensionUIContext, "custom">, rec
   return ui.custom<void>((tui, theme, _keys, done) => {
     const mdTheme = markdownTheme(theme);
     const sections = summarySections(stripTerminalSequences(record.summary));
-    return new TabbedReader({ title: "Compaction", tabs: [overview(record, theme), ...sections.map(section => ({
+    return coverTranscript(tui, new TabbedReader({ title: "Compaction", tabs: [overview(record, theme), ...sections.map(section => ({
       label: section.label, count: section.count,
       content: new Markdown(section.markdown.trim() ? readerMarkdown(section.markdown) : "No text in this section.", 0, 0, mdTheme),
     }))] }, {
       theme, height: () => tui.terminal.rows, requestRender: () => tui.requestRender(), close: () => done(),
-    });
+    }));
   }, FULLSCREEN_READER_OVERLAY);
 }
 

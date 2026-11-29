@@ -9,6 +9,7 @@ import { createHerdrHarness, type FakeStep } from '../../../herdr/src/__tests__/
 import { parseHerdrConfig } from '../../../herdr/src/config.js';
 import { HerdrLabelContract } from '../../../herdr/src/contracts.js';
 import { encodeRemotePaneRequest, parsePaneTerminal } from '../../../herdr/src/panes/codec.js';
+import * as paneHc from '../../../herdr/src/panes/hc.js';
 import { createPaneInventoryCache } from '../../../herdr/src/panes/inventory.js';
 import { readPaneBinding } from '../../../herdr/src/panes/store.js';
 import type { PaneAgentRow, PanePresentation, PaneServiceSnapshot, RemotePaneReply, RemotePaneRequest } from '../../../herdr/src/panes/types.js';
@@ -217,8 +218,31 @@ test('opt-out releases a live display’s local owner and lease without remote c
   const remoteOps = (await f.remoteCalls()).map(({ argv }) => argv[0] === 'exec' ? JSON.parse(argv.at(-1)!).op : argv[0]);
   expect(remoteOps).toContain('renew-viewers');
 
-  await f.setSource(false);
-  const calls = (await f.remoteCalls()).length;
+  const probeStarted = Promise.withResolvers<void>(), finishProbe = Promise.withResolvers<void>();
+  const readTerminal = paneHc.readPaneTerminal;
+  let held = false;
+  vi.spyOn(paneHc, 'readPaneTerminal').mockImplementation(async (route, ports) => {
+    if (!held && route.address === target.address) {
+      held = true;
+      probeStarted.resolve();
+      await finishProbe.promise;
+    }
+    return readTerminal(route, ports);
+  });
+  advance += 6000;
+  const renewal = service.reconcile();
+  let calls: number;
+  try {
+    // The viewer probe already resolved its destination while the source was enabled.
+    await Promise.race([probeStarted.promise, renewal.then(() => {
+      if (!held) throw new Error('Expected the enabled viewer to be probed');
+    })]);
+    await f.setSource(false);
+    calls = (await f.remoteCalls()).length;
+  } finally {
+    finishProbe.resolve();
+    await renewal;
+  }
   advance += 6000;
   await service.reconcile();
   advance += 6000;

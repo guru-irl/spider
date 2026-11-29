@@ -191,6 +191,49 @@ describe("decision delivery", () => {
     expect(errors).toEqual([]);
   });
 
+  it.each([false, true])("starts the answer turn after manual compaction (aborted: %s)", async aborted => {
+    const manager = persisted();
+    // Leave enough history to compact with Pi's default keep-recent budget.
+    for (let i = 0; i < 12; i++) {
+      manager.appendMessage({ role: "user", content: [{ type: "text", text: `Step ${i} ` + "lorem ipsum dolor sit amet ".repeat(1500) }], timestamp: 2 + i });
+      manager.appendMessage(fauxAssistantMessage(`Reply ${i} ` + "consectetur adipiscing elit ".repeat(1500)));
+    }
+    const entered = deferred();
+    const release = deferred();
+    const requests: Parameters<FauxResponseFactory>[0][] = [];
+    const { session, active, customStarts, errors } = await scripted(manager, async context => {
+      requests.push(structuredClone(context));
+      if (requests.length !== 1) return fauxAssistantMessage("OK");
+      entered.resolve();
+      await release.promise;
+      return fauxAssistantMessage("Summary of the work.");
+    });
+    active().store.post(fields);
+    const compacting = session.compact();
+    let duringCompaction: ReturnType<typeof receipts>;
+    try {
+      await entered.promise;
+      expect(session.isIdle).toBe(false);
+      expect(session.isStreaming).toBe(false);
+      active().submit(draft("D1"));
+      await nextTick();
+      duringCompaction = receipts(manager);
+      if (aborted) session.abortCompaction();
+    } finally {
+      release.resolve();
+      if (aborted) await expect(compacting).rejects.toThrow();
+      else await compacting;
+    }
+    expect(duringCompaction).toEqual([]);
+    await nextTick();
+    await session.waitForIdle();
+    expect(customStarts).toEqual(["spider.decision"]);
+    expect(requests[1]?.messages).toContainEqual(expect.objectContaining({ role: "user", content: [{ type: "text", text: modelAnswer }] }));
+    expect(receipts(fromDisk(manager)).map(receipt => receipt.id)).toEqual(["D1"]);
+    expect(active().store.pendingAnswers()).toEqual([]);
+    expect(errors).toEqual([]);
+  });
+
   it("records only Pi entries as receipts", async () => {
     const manager = persisted();
     const first = controlled(manager, "tui", false, true);

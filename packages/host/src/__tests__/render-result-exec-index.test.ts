@@ -259,13 +259,15 @@ describe("render-result exec/index wiring (Phase 8)", () => {
   it.each([
     ["recall", { action: "recall" }],
     ["pending", { action: "control", command: "memory", sub: "pending" }],
-  ] as const)("expanded %s hangs continuation at column 3 after a category label", (_name, args) => {
+  ] as const)("expanded %s aligns continuation under the pill's content", (name, args) => {
     const payload = "x".repeat(180);
     const rows = renderSpiderResult({ details: [{ category: "insight", content: payload, uuid: "record-1" }] },
       { expanded: true }, theme, { args }).render(30);
-    const start = rows.findIndex(row => /^ (?:○ )?\[insight\](?: |$)/u.test(row));
+    const column = name === "recall" ? 14 : 16;
+    const start = rows.findIndex(row => row.includes(" insight "));
     expect(start).toBeGreaterThanOrEqual(0);
-    expect(rows[start + 1]).toMatch(/^ {3}x/u);
+    expect(rows[start].indexOf("x")).toBe(column);
+    expect(rows[start + 1]).toMatch(new RegExp(`^ {${column}}x`, "u"));
     expect((rows.join("").match(/x+/gu) ?? []).join("")).toBe(payload);
     expect(rows.every(row => visibleWidth(row) <= 30)).toBe(true);
   });

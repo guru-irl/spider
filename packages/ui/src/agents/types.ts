@@ -58,6 +58,7 @@ export interface ThemeAdapter {
   modelName?(model: string): string | undefined;
   activityTint?(text: string, strength: number): string;
   roleTint?(hex: string, text: string, strength: number): string;
+  pill?(color: string, text: string): string;
 }
 
 const ROLE_ACCENTS = new Map<string, string>([

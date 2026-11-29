@@ -127,6 +127,12 @@ the overview. Use Tab to switch sections and Esc to close. When content
 scrolls, the reader shows Pi's auto-hiding track and draggable thumb. Pi still
 owns Ctrl+O and clicks elsewhere on the card.
 
+### Memory cards
+
+Recall and pending entries show each category as a bold pill with a background mixed 22% toward the category color from the card background. Preference uses `#c792ea`, convention uses `#8be9fd`, and tool-quirk uses `#ffb86c`. Failure, correction, and insight use the theme's error, warning, and success colors. Unknown categories use muted. Nerd style uses rounded Powerline caps, and text style uses spaces around the label.
+
+Align recall and pending content after the widest category and indent expanded continuations under that content. Recall links and the match count are dim. Remember receipts show the status icon, category, scope, and outcome on the first row.
+
 ### Exit card
 
 On normal quit, the card shows the final spin web, the session name or

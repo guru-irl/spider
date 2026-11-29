@@ -3,7 +3,7 @@
 // pi paints the standard tool shell and renderCall supplies its title, so
 // renderResult renders only the BODY. `options.expanded` reflects the in-chat Ctrl+O toggle;
 // `context.args` are the call params; `result.details` is the structured payload.
-import { truncateToWidth, visibleWidth, stripTerminalSequences, wrapTextWithAnsi, type Component as PiComponent } from "@earendil-works/pi-tui";
+import { mixColors, parseColor, truncateToWidth, visibleWidth, stripTerminalSequences, wrapTextWithAnsi, type Component as PiComponent } from "@earendil-works/pi-tui";
 import { icon, reopenBackground, type Component, type IconStyle } from "@spider/ui";
 import { isAgentModelRole, cachedLines, shortModel, renderRoleAccent, formatRunUsage, renderErrorResult, renderExecCall, renderExecResult, renderIndexResult, renderMessageResult, renderKillResult, renderTodoChecklist, renderStats, renderInsights, renderModels, renderConfig, renderBindResult, renderMigrateResult, renderEscalation, statusIcon, fitResultLines, cardDetailIndent, flushLeft, type ExecDetails, type ExecKind, type IndexDetails, type MessageDetails, type KillDetails, type TodoChecklistDetails, type BindDetails, type MigrateDetails, type StatsSummary, type InsightGraphView, type EscalationDetails, type ThemeAdapter, type RunUsageCosts, type RunCostFormatter } from "@spider/ui";
 import {
@@ -23,8 +23,8 @@ import { makeRunCostFormatter } from "./run-credits";
 import { restoreExecDetails } from "./exec-session-storage";
 import { piTheme } from "./agents/theme-adapter";
 
-interface T { fg(tok: string, s: string): string; bold(s: string): string; italic(s: string): string; bg(tok: string, s: string): string; iconStyle?: IconStyle; modelName?: (model: string) => string | undefined; roleTint?: ThemeAdapter["roleTint"]; }
-function mkTheme(theme: any, iconStyle?: IconStyle): T {
+interface T { fg(tok: string, s: string): string; bold(s: string): string; italic(s: string): string; bg(tok: string, s: string): string; iconStyle?: IconStyle; modelName?: (model: string) => string | undefined; roleTint?: ThemeAdapter["roleTint"]; pill?: ThemeAdapter["pill"]; }
+function mkTheme(theme: any, iconStyle?: IconStyle, background = "toolSuccessBg"): T {
   // Theme.fg/bg THROW on a token the active theme lacks; swallow it so one unknown token never
   // aborts a whole render (pi's CustomMessageComponent would silently fall back to raw content).
   const guard = (fn: any, tok: string, s: string): string => {
@@ -34,6 +34,15 @@ function mkTheme(theme: any, iconStyle?: IconStyle): T {
   const roleTint = typeof theme?.fg === "function" ? piTheme(theme, iconStyle).roleTint : undefined;
   return {
     iconStyle,
+    pill: (color, text) => {
+      if (!theme?.colors || typeof theme.style !== "function") return iconStyle === "nerd" ? `${text}` : ` ${text} `;
+      try {
+        const fg = color.startsWith("#") ? parseColor(color) : theme.colors[color];
+        const tint = mixColors(theme.colors[background], fg, 0.22, "srgb");
+        const body = theme.style(iconStyle === "nerd" ? text : ` ${text} `, { fg, bg: tint, bold: true });
+        return iconStyle === "nerd" ? theme.style("", { fg: tint }) + body + theme.style("", { fg: tint }) : body;
+      } catch { return iconStyle === "nerd" ? `${text}` : ` ${text} `; }
+    },
     roleTint: roleTint ? (hex, s, strength) => { try { return roleTint(hex, s, strength); } catch { return guard(theme?.fg?.bind(theme), "accent", s); } } : undefined,
     fg: (tok, s) => guard(theme?.fg?.bind(theme), tok, s),
     bold: (s) => { try { return typeof theme?.bold === "function" ? theme.bold(s) : s; } catch { return s; } },
@@ -165,7 +174,7 @@ function wrapBespoke(c: Component): Component {
 
 /** Build a ThemeAdapter (fg/bg/bold/glyph) for the pure @spider/ui renderers from the host `T`. */
 function adaptTheme(t: T): ThemeAdapter {
-  return { fg: (tok, s) => t.fg(tok, s), bg: (tok, s) => t.bg(tok, s), bold: (s) => t.bold(s), italic: (s) => t.italic(s), glyph: icon(t.iconStyle, "agent"), iconStyle: t.iconStyle, modelName: t.modelName, roleTint: t.roleTint };
+  return { fg: (tok, s) => t.fg(tok, s), bg: (tok, s) => t.bg(tok, s), bold: (s) => t.bold(s), italic: (s) => t.italic(s), glyph: icon(t.iconStyle, "agent"), iconStyle: t.iconStyle, modelName: t.modelName, roleTint: t.roleTint, pill: t.pill };
 }
 
 const SEARCH_GLYPH = { memory: "active", content: "content", todo: "todo", message: "message" } as const;
@@ -623,7 +632,7 @@ function renderSpiderResultBody(
   theme: any,
   context: any,
 ): Component {
-  const t = { ...mkTheme(theme, context?.iconStyle), modelName: context?.modelName };
+  const t = { ...mkTheme(theme, context?.iconStyle, cardBackground(context)), modelName: context?.modelName };
   const expanded = options?.expanded === true;
   const action = String(context?.args?.action ?? "");
   const sub = String(context?.args?.sub ?? context?.args?.command ?? "");
@@ -701,7 +710,7 @@ function renderSpiderResultBody(
       const body = wrapBespoke(renderRememberResult(details as StageResult, expanded, adaptTheme(t)));
       return { render: (width: number) => fitResultLines([...body.render(width).filter(line => stripTerminalSequences(line).trim()), ...thinkingNoticeLines(t, details, width, expanded)], width, expanded, 3), invalidate: () => body.invalidate?.() };
     }
-    case "recall": return wrapBespoke(renderRecallResult((details as MemoryRecord[]).map(record => ({ ...record, content: nonblankLines(record.content).join(expanded ? "\n" : " ") })), expanded));
+    case "recall": return wrapBespoke(renderRecallResult((details as MemoryRecord[]).map(record => ({ ...record, content: nonblankLines(record.content).join(expanded ? "\n" : " ") })), expanded, adaptTheme(t)));
     case "todo": {
       const d = toTodoDetails(context?.args, details, expanded);
       const th = adaptTheme(t);
@@ -743,7 +752,10 @@ function renderSpiderResultBody(
         const glyph = statusIcon(adaptTheme(t), archived ? "ok" : "fail");
         return { render: w => fitResultLines([` ${glyph} ${status}`], w, expanded, 3), invalidate() {} };
       }
-      if (context?.args?.command === "memory" && sub === "approve") return wrapBespoke(renderRememberResult(details as StageResult, expanded, adaptTheme(t)));
+      if (context?.args?.command === "memory" && sub === "approve") {
+        const receipt = details as StageResult & { scope?: string };
+        return wrapBespoke(renderRememberResult({ ...receipt, scope: receipt.scope ?? (context.args.scope === "global" ? "global" : "repo") }, expanded, adaptTheme(t)));
+      }
       if (context?.args?.command === "memory" && sub === "reject") return {
         render: w => fitResultLines([` ${t.fg("success", icon(t.iconStyle, "success"))} Rejected pending memory`], w, expanded, 3), invalidate() {},
       };

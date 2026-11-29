@@ -29,7 +29,7 @@ describe("renderSpiderResult dispatcher", () => {
     assertComponent(c);
     const text = c.render(80).join("\n");
     expect(text).toContain("remember to hydrate");
-    expect(text).toContain("active");
+    expect(text).toContain("stored");
     expect(text).not.toMatch(/─{3,}/);
   });
 

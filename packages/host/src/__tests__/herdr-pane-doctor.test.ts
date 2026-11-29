@@ -42,14 +42,16 @@ async function buildFixture(build: unknown | 'no-socket') {
   await mkdir(join(packageRoot, 'dist', 'herdr'), { recursive: true });
   await writeFile(join(packageRoot, 'dist', 'herdr', 'cli.mjs'), 'installed build');
   const digest = createHash('sha256').update('installed build').digest('hex');
+  let connections = 0;
   if (build !== 'no-socket') {
     const server = createServer(socket => {
+      connections++;
       socket.once('data', () => socket.end(JSON.stringify({ version: 1, kind: 'outcome', outcome: { status: 'pending', reason: 'operation-unknown', presentation: null }, ...(build === undefined ? {} : { serviceBuild: build === 'matching' ? { entrySha256: digest, startedAt: '2026-01-01T00:00:00.000Z', pid: 123 } : build }) }) + '\n'));
     });
     servers.push(server);
     await new Promise<void>((resolve, reject) => server.once('error', reject).listen(join(serviceRoot, 'service.sock'), resolve));
   }
-  return { root: serviceRoot, globalRoot: root, packageRoot };
+  return { root: serviceRoot, globalRoot: root, packageRoot, connections: () => connections };
 }
 test('matching running service build is silent', async () => {
   const f = await buildFixture('matching');
@@ -110,5 +112,18 @@ test('an absent service does not hide unsafe presentation cache permissions', as
   try {
     const result = await (await ports.doctorParts(request)).inspect('pane-helper', request);
     expect(result.failures).toContainEqual(expect.objectContaining({ code: 'pane-cache-unsafe' }));
+  } finally { await ports.dispose(); }
+});
+
+test('an unsafe presentation directory gets no build probe connection', async () => {
+  const f = await buildFixture({ entrySha256: 'a'.repeat(64), startedAt: '2026-01-01T00:00:00.000Z', pid: 123 });
+  await chmod(f.root, 0o755);
+  const request = { config: { globalRoot: f.globalRoot, core: { binary: 'unused' } } } as unknown as SetupRequest;
+  const ports = createProductionHerdrCliPorts(f.packageRoot, {});
+  try {
+    const result = await (await ports.doctorParts(request)).inspect('pane-helper', request);
+    expect(result.failures).toContainEqual(expect.objectContaining({ code: 'pane-cache-unsafe' }));
+    expect(result.warnings ?? []).not.toContainEqual(expect.objectContaining({ code: expect.stringMatching(/^pane-service-build-/) }));
+    expect(f.connections()).toBe(0);
   } finally { await ports.dispose(); }
 });

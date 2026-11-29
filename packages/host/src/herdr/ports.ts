@@ -901,7 +901,8 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
           const terminal = await hc.get(claim.address);
           return terminal.state === 'live' && terminal.labels['spider.kind'] === 'pane-service' && terminal.labels['spider.pane-operation'] === claim.operationId;
         });
-        const build = await inspectPaneServiceBuild(root, packageRoot);
+        // Never talk to a socket in a directory the state check has just called unsafe.
+        const build: Awaited<ReturnType<typeof inspectPaneServiceBuild>> = state.failures.length ? { failures: [] } : await inspectPaneServiceBuild(root, packageRoot);
         return { failures: [...state.failures, ...build.failures], warnings: [...state.warnings ?? [], ...build.warnings ?? []] };
       }
       if (item === 'pane-installation') {

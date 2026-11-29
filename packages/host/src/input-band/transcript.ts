@@ -1,6 +1,6 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, truncateToWidth, type Component } from "@earendil-works/pi-tui";
-import { bindHalfBox, bindToolCardShell, edgeInk, halfEdge, icon, isHalfEdge, isImageRow, joinToolCards, stripRow, type IconStyle } from "@spider/ui";
+import { BAND_GLYPHS, bindHalfBox, bindToolCardShell, edgeInk, halfEdge, icon, isHalfEdge, isImageRow, joinToolCards, stripRow, type IconStyle } from "@spider/ui";
 import type { InputBandHost } from "./index.js";
 
 const PATCH = Symbol.for("spider.transcript.render");
@@ -108,9 +108,10 @@ export function installTranscriptBands(host: InputBandHost, options: Options): (
       if (!colors || rows.at(-1)?.slice(OSC_END.length) !== top) return stock();
       const text = rows.slice(1, -1);
       const first = text.findIndex(row => stripTerminalSequences(row).trim() !== "");
-      output = [OSC_START + halfEdge(colors.ink, width, "top"),
-        ...text.map((row, i) => stripRow(row, colors.bg, inner, i === first ? ` ${caret}` : "  ")),
-        OSC_END + halfEdge(colors.ink, width, "bottom")];
+      const bar = (glyph: string) => opts.theme().fg("accent", glyph);
+      output = [OSC_START + bar(BAND_GLYPHS.barTop) + halfEdge(colors.ink, width - 1, "top"),
+        ...text.map((row, i) => bar(BAND_GLYPHS.bar) + stripRow(row, colors.bg, inner, i === first ? caret : " ")),
+        OSC_END + bar(BAND_GLYPHS.barBottom) + halfEdge(colors.ink, width - 1, "bottom")];
       sentCache.set(this, { rows: markdownRows, width, caret, output });
     }
     return output;

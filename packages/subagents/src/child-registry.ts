@@ -247,7 +247,7 @@ function bufferedLossNotes(db: Db, entry: SharedChildEntry): string[] {
     entry.handle.bindEvents?.(event => {
       if (event.spiderDurablePersisted || !PERSISTED_EVENT_TYPES.includes(event.type)) return;
       if (event.type === "spider_usage") {
-        try { recordRunUsage(db, entry.runId, { provider: event.provider, model: event.model, usage: event.usage }, event.purpose, event.compactionCount); }
+        try { recordRunUsage(db, entry.runId, { provider: event.provider, model: event.model, usage: event.usage }, event.purpose, event.compactionCount, event.aggregate === true, event.priceAt); }
         catch (error) { warnUsage(db, { id: entry.runId, session_id: entry.sessionId }, error); }
         return;
       }

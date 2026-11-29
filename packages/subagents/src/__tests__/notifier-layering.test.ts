@@ -21,7 +21,7 @@ it("notifies completion with compaction suffixes without loading UI", async () =
     store.finish(run.id, { status: "done", result: "fixture report" });
     const messages: any[] = [];
     makeAsyncNotifier({ db, pi: { sendMessage: (message: any) => messages.push(message) } })(store.get(run.id), "done", "fixture report");
-    expect(messages[0].content.split("\n")[1]).toBe("0 tokens · $0.00 · 2 compactions");
+    expect(messages[0].content.split("\n")[1]).toBe("0 tokens · 2 compactions");
   } finally {
     db.close();
     rmSync(path, { force: true });

@@ -111,15 +111,15 @@ it("guide matches controls, units, budget, footer and the dashboard development 
   expect(text).toContain(`/spider config unset ${budget.key} --${budget.scope}`);
   const input: FooterInput = { cwd: "fixture", branch: null, sessionName: null, modelId: "fixture-model", thinking: "off", context: { percent: 25, contextWindow: 200000 }, subscription: true,
     totals: { input: 10, output: 20, cacheRead: 30, cacheWrite: 40, piCost: 0, aic: 2, unpricedEntries: 0, aggregateEntries: 0, estimated: false, latestCacheHitRate: 75 },
-    counter: { availability: "available", snapshot: { creditsUsed: 24, entitlement: 100, ts: DASHBOARD_NOW } }, statuses: new Map() };
+    counter: { availability: "available", snapshot: { creditsUsed: 24, entitlement: 100, ts: DASHBOARD_NOW } }, monthPeriodStart: Date.UTC(2026, 10, 1), statuses: new Map() };
   const format = renderUsageFooter(input, 1000)[1]!
     .replace(/\d+\.\d+%\/\w+/, "context%/window")
     .replace(/[\d.]+ AIC/, "AIC").replace(/CH[\d.]+%/, "CH%")
-    .replace(/month \d+%/, "month %").replace(/↑\w+ ↓\w+/, "↑input ↓output").replace(/R\w+ W\w+/, "Rread Wwrite");
+    .replace(/NOV \d+%/, "MON %").replace(/↑\w+ ↓\w+/, "↑input ↓output").replace(/R\w+ W\w+/, "Rread Wwrite");
   expect(text).toContain(`\`${format}\``);
   expect(text).toContain("Items are separated by middle dots");
-  expect(text).toContain("`month` is a whole percentage");
-  expect(text).toContain("If neither is available, the `month` item is left out");
+  expect(text).toContain("The month item is a whole percentage");
+  expect(text).toContain("If neither is available, the month item is left out");
   const scripts = JSON.parse(readFileSync(new URL("../../../../../package.json", import.meta.url), "utf8")).scripts;
   for (const command of ["dev:dashboard", "build:dashboard"]) {
     expect(scripts[command]).toBeTypeOf("string"); expect(text).toContain(`npm run ${command}`);

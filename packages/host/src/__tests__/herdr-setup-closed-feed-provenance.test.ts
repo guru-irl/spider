@@ -20,14 +20,15 @@ vi.mock('node:child_process', async importOriginal => {
 });
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); vi.restoreAllMocks(); });
 
-it.each(['missing', 'unreadable', 'malformed'])('a closed feed with %s writer provenance still fails verification', async kind => {
+it.each(['missing', 'unreadable', 'malformed'])('a closed feed with %s writer provenance has unavailable provenance, not a confirmed ended writer', async kind => {
   const f = await focusedSetupFixture({ coreTransport: 'socket' }); await setupHerdr(f.request, f.parts);
   const owner = await closedOwner(f, true);
   if (kind === 'missing') await rm(owner.record, { force: true });
   else if (kind === 'unreadable') await chmod(owner.record, 0);
   else await writeFile(owner.record, '{');
   const result = await doctor(f);
-  expect(result.code).toBe(1);
-  expect(result.output).toContain('feed-stale:');
+  expect(result.code, result.output).toBe(0);
+  expect(result.output).toMatch(/inspection-unavailable:.*writer/i);
+  expect(result.output).not.toContain('feed-stale:');
   expect(result.output).not.toContain('feed-owner-ended:');
 }, 60000);

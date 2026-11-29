@@ -4,7 +4,7 @@ import { sliceByColumn, stripTerminalSequences, truncateToWidth, visibleWidth, t
 import type { FooterTotals } from "./footer-state.js";
 import type { CalibrationResult } from "./dashboard-contract.js";
 import { calibrationFallback } from "./calibration.js";
-import { toAicDisplay } from "./aic-display.js";
+import { formatAic, toAicDisplay } from "./aic-display.js";
 import { FOOTER_SNAPSHOT, type FooterSnapshot } from "./footer-snapshot.js";
 
 export type CounterSnapshotView = { creditsUsed: number; entitlement?: number; ts: number };
@@ -27,6 +27,8 @@ export type FooterInput = {
   monthlyBudget?: number;
   /** Shared billing semantics already validated by the mount/worker; null omits month. */
   monthUsed?: number | null;
+  /** UTC start of the billing period used to calculate monthUsed. */
+  monthPeriodStart?: number;
   calibration?: CalibrationResult;
   counter: CounterStateView;
   statuses: ReadonlyMap<string, string>;
@@ -60,24 +62,6 @@ function tokens(count: number): string {
   if (count < 1000000) return `${Math.round(count / 1000)}k`;
   if (count < 10000000) return `${(count / 1000000).toFixed(1)}M`;
   return `${Math.round(count / 1000000)}M`;
-}
-
-function credits(count: number): string {
-  const rounded = Math.round(count);
-  if (rounded >= 1000000) {
-    const millions = Math.round(rounded / 100000) / 10;
-    return millions < 10 ? `${millions.toFixed(1)}M` : `${Math.round(rounded / 1000000)}M`;
-  }
-  if (rounded >= 1000) {
-    const thousands = rounded < 10000 ? Math.round(rounded / 100) / 10 : Math.round(rounded / 1000);
-    if (thousands >= 1000) return "1.0M";
-    return thousands < 10 ? `${thousands.toFixed(1)}k` : `${Math.round(rounded / 1000)}k`;
-  }
-  const tenths = Math.round(count * 10 + 1e-9) / 10;
-  if (tenths < 10) {
-    return count > 0 && tenths === 0 ? "<0.1" : tenths.toFixed(1);
-  }
-  return String(rounded);
 }
 
 function leftTruncate(text: string, width: number): string {
@@ -143,23 +127,44 @@ function stats(input: FooterInput, width: number, theme?: Theme): string {
     : `${percentText}/${window}${input.autoCompaction === true ? " (auto)" : ""}`;
   const calibration = input.calibration ?? calibrationFallback();
   const display = toAicDisplay(totals.aic, totals.unpricedEntries, calibration);
-  const creditText = input.subagent?.creditsKnown === false ? "?" : credits(display.primaryAic ?? 0);
-  const items = [contextText, `${creditText} AIC`];
+  const partial = totals.unpricedEntries > 0 || input.subagent?.creditsKnown === false;
+  const amount = display.primaryAic ?? 0;
+  const items = [contextText];
+  if (!partial || amount > 0) {
+    // Never round a lower bound upward, including at a unit boundary.
+    const lower = amount < 0.1 ? "0" : amount + 1e-9 < 10
+      ? (Math.floor(amount * 10 + 1e-9) / 10).toFixed(1)
+      : Math.floor(amount + 1e-9).toLocaleString("en-US");
+    items.push(`${partial ? `≥${lower}` : formatAic(amount)} AIC`);
+  }
+  let cacheIndex: number | undefined;
   if ((totals.cacheRead > 0 || totals.cacheWrite > 0) && totals.latestCacheHitRate !== null) {
+    cacheIndex = items.length;
     items.push(`CH${totals.latestCacheHitRate.toFixed(1)}%`);
   }
   const snapshot = input.counter.availability === "available" ? input.counter.snapshot : null;
   const positive = (n: number | undefined): n is number => typeof n === "number" && Number.isFinite(n) && n > 0;
   const denominator = positive(input.monthlyBudget) ? input.monthlyBudget : positive(input.counter.snapshot?.entitlement) ? input.counter.snapshot!.entitlement : undefined;
   const used = input.monthUsed !== undefined ? input.monthUsed : snapshot?.creditsUsed;
+  let monthIndex: number | undefined;
   if (!input.subagent && typeof used === "number" && Number.isFinite(used) && used >= 0 && denominator !== undefined) {
     const percent = 100 * (used / denominator);
-    if (Number.isFinite(percent)) items.push(`month ${Math.round(percent)}%`);
+    if (Number.isFinite(percent)) {
+      const period = input.monthPeriodStart === undefined ? null : new Date(input.monthPeriodStart);
+      const month = period && Number.isFinite(period.getTime()) ? period.getUTCMonth() : new Date().getMonth();
+      const name = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"][month];
+      monthIndex = items.length;
+      items.push(`${name} ${Math.round(percent)}%`);
+    }
   }
   if (!input.subagent && (totals.input || totals.output)) items.push(`${icon("text", "arrowUp")}${tokens(totals.input)} ${icon("text", "arrowDown")}${tokens(totals.output)}`);
   if (totals.cacheRead || totals.cacheWrite) items.push(`R${tokens(totals.cacheRead)} W${tokens(totals.cacheWrite)}`);
   // Drop the entire lowest-priority item. Context alone can also be omitted.
   while (items.length && visibleWidth(items.join(" · ")) > width) items.pop();
+  // Fit in priority order, then put the month before cache hits for display.
+  if (cacheIndex !== undefined && monthIndex !== undefined && monthIndex < items.length) {
+    items.splice(cacheIndex, 0, items.splice(monthIndex, 1)[0]!);
+  }
   return items.map((item, index) => {
     if (!theme) return item;
     if (index === 0 && typeof percent === "number" && percent > 70) {

@@ -183,17 +183,13 @@ describe('Spider panel', () => {
       console.log(JSON.stringify({spinner:spins(panel.render(cx)),timers:timers.filter(t=>!t.cancelled).map(t=>t.n),deadlines:timers.filter(t=>t.cancelled).map(t=>t.n)}));`);
     expect(output.spinner).toBe(false);expect(output.timers).toEqual([2000]);expect(output.deadlines).toEqual([10000,5000,5000]);
   });
-  test('doctor timeouts explain the command limit and the full-report alternative', async () => {
-    const output = await scene(`files.splice(0);api.exec=async(_command,args)=>{if(args[1]==='doctor')throw new Error('Timed out');return {code:0,stdout:JSON.stringify({feeds:files,errors:[]}),stderr:''};};
-      initView(panel,cx);await tasks[0];byId(panel.render(cx),'spider-doctor').events.on_click({},cx);await drain();console.log(JSON.stringify(texts(panel.render(cx))));`);
-    expect(output.join(' ')).toContain('30 seconds'); expect(output.join(' ')).toContain('/fixture/node /fixture/cli.mjs doctor --config /fixture/config.json');
-  });
-  test('missing feeds offer doctor through the configured CLI without pane focus', async () => {
-    const output=await scene<{calls: string[][]; commands: unknown[]; text: string[]}>(`files.splice(0);const calls=[];
-      api.exec=async(cmd,args)=>{if(args[1]==='doctor'){calls.push([cmd,...args]);return {code:0,stdout:'Doctor report',stderr:''};}return {code:0,stdout:JSON.stringify({feeds:files,errors:[]}),stderr:''};};
-      initView(panel,cx);await tasks[0];const button=byId(panel.render(cx),'spider-doctor');if(button)button.events.on_click({},cx);await drain();console.log(JSON.stringify({calls,commands,text:texts(panel.render(cx))}));`);
-    expect(output.calls).toEqual([['/fixture/node','/fixture/cli.mjs','doctor','--config','/fixture/config.json']]);
-    expect(output.commands).toEqual([]);expect(output.text.join(' ')).toContain('Doctor report');
+  test('missing feeds give the shell doctor command without running it in the panel', async () => {
+    const output=await scene<{calls: string[][]; commands: unknown[]; hint: string[]; clickable: boolean}>(`files.splice(0);const calls=[];
+      api.exec=async(cmd,args)=>{if(args[1]==='doctor')calls.push([cmd,...args]);return {code:0,stdout:JSON.stringify({feeds:files,errors:[]}),stderr:''};};
+      initView(panel,cx);await tasks[0];const hint=byId(panel.render(cx),'spider-doctor-command');
+      console.log(JSON.stringify({calls,commands,hint:texts(hint),clickable:Boolean(hint?.events.on_click)}));`);
+    expect(output.hint).toEqual(['/fixture/node /fixture/cli.mjs doctor --config /fixture/config.json']);
+    expect(output.clickable).toBe(false); expect(output.calls).toEqual([]); expect(output.commands).toEqual([]);
   });
   test('a slim pace bar pinned to the bottom, with dashboard details on hover, and no This month section', async () => {
     const output=await scene<{text: string[]; last: string | null; used: string; projection: boolean; closed: boolean; open: string[]; over: string[]}>(`const f=JSON.parse(files[0]);const now=Date.now();

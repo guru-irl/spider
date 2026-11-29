@@ -42,7 +42,7 @@ it("injects latest snapshot credits into async completions from production actio
   const notify = makeAsyncNotifier({ ...f.ctx, pi: { sendMessage: (message: any) => messages.push(message) } });
   state.factor = 3;
   notify(f.runs.get(f.id), "done", "fixture output");
-  expect(messages[0].content.split("\n")[1]).toBe("1,200 tokens · 90 credits");
+  expect(messages[0].content.split("\n")[1]).toBe("1,200 tokens · 90 AIC");
 });
 // Break: the actual registered tool renderer does not receive the live host converter.
 it("injects snapshot calibration into the registered run-card renderer", () => {
@@ -50,9 +50,9 @@ it("injects snapshot calibration into the registered run-card renderer", () => {
   const result = { details: { run: { status: "done", token_count: 1200, cost: 0.3,
     usageCosts: [{ provider: "github-copilot", cost: 0.3 }] } } };
   const rendered = f.tools.find(tool => tool.name === "spider").renderResult(result, { expanded: true }, theme, { args: { action: "run" } });
-  expect(rendered.render(120).join("\n")).toContain("1.2k tokens · 60 credits");
+  expect(rendered.render(120).join("\n")).toContain("1.2k tokens · 60 AIC");
   state.factor = 3;
-  expect(rendered.render(120).join("\n")).toContain("1.2k tokens · 90 credits");
+  expect(rendered.render(120).join("\n")).toContain("1.2k tokens · 90 AIC");
 });
 // Break: the extension's real session mount forgets the formatter, even though a manual mount works.
 it("calibrates the agents detail through the extension session-start mount", async () => {
@@ -63,18 +63,18 @@ it("calibrates the agents detail through the extension session-start mount", asy
     const pending = f.commands.get("agents").handler();
     await terminal.settle(); await terminal.send("\r");
     const detail = terminal.focused()!;
-    expect(detail.render(96).join("\n")).toContain("1.2k tokens · 60 credits");
+    expect(detail.render(96).join("\n")).toContain("1.2k tokens · 60 AIC");
     state.factor = 3;
-    expect(detail.render(96).join("\n")).toContain("1.2k tokens · 90 credits");
+    expect(detail.render(96).join("\n")).toContain("1.2k tokens · 90 AIC");
     await terminal.send("\u001b"); await terminal.send("\u001b"); await pending;
 
     let open!: () => Promise<void>;
     const pi = { registerCommand: (_name: string, def: { handler: () => Promise<void> }) => { open = def.handler; }, registerShortcut() {} };
     const dispose = mountAgentsUI(pi as never, { ui: terminal.ui } as never, { db: f.ctx.db, sessionId: "owner", cwd: f.root,
-      formatRunCost: () => "60 credits", piVersion: "1.2.0" });
+      formatRunCost: () => "60 AIC", piVersion: "1.2.0" });
     try {
       const direct = open(); await terminal.settle(); await terminal.send("\r");
-      expect(terminal.focused()!.render(96).join("\n")).toContain("1.2k tokens · 60 credits");
+      expect(terminal.focused()!.render(96).join("\n")).toContain("1.2k tokens · 60 AIC");
       await terminal.send("\u001b"); await terminal.send("\u001b"); await direct;
     } finally { dispose(); }
   } finally {

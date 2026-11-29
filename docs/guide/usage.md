@@ -83,11 +83,11 @@ The freshness dot turns grey after five minutes without an ingest. Visible pages
 
 ## Terminal footer
 
-The parent TUI footer shows the context percentage and window after the activity icon. Then come the session credits, labeled `AIC`, the prompt cache-hit rate of the latest assistant reply (`CH`), `month`, input and output tokens, and cache read and write tokens. Items are separated by middle dots. The footer shows the amount without pricing-basis markers. `month` is a whole percentage of your budget when one is set, and of the allowance otherwise. If neither is available, the `month` item is left out.
+The parent TUI footer shows the context percentage and window after the activity icon. Then come the session credits, labeled `AIC`, the billing month, the prompt cache-hit rate of the latest assistant reply (`CH`), input and output tokens, and cache read and write tokens. Items are separated by middle dots. The footer shows the amount without pricing-basis markers. The month item is a whole percentage of your budget when one is set, and of the allowance otherwise. If neither is available, the month item is left out. Its three-letter label names the UTC start month of the billing period. When the period is unknown, it uses the local month.
 
-With text icons, the idle line starts with `○`. The icon animates while the agent is working. The usage segment follows this format: `○  context%/window · AIC · CH% · month % · ↑input ↓output · Rread Wwrite`.
+With text icons, the idle line starts with `○`. The icon animates while the agent is working. The usage segment follows this format: `○  context%/window · AIC · MON % · CH% · ↑input ↓output · Rread Wwrite`.
 
-The working directory, branch and session name stay on the first row. Extension statuses appear when there are any. In narrow panes, the lower-priority usage items disappear first. Token totals follow pi's session history across all entries, including copied fork history, compaction and usage appended in the background. The footer renders from cached values and does not open the ledger. Turning `usage.footer` off brings back pi's built-in footer and leaves the agents widget as it is.
+The working directory, branch and session name stay on the first row. Extension statuses appear when there are any. In narrow panes, cache read and write tokens disappear first, followed by input and output tokens, the month item, cache hits, credits, and context. Token totals follow pi's session history across all entries, including copied fork history, compaction and usage appended in the background. The footer renders from cached values and does not open the ledger. Turning `usage.footer` off brings back pi's built-in footer and leaves the agents widget as it is.
 
 ## Collection, privacy and diagnostics
 

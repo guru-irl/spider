@@ -164,14 +164,14 @@ describe("chat message and call caching", () => {
     const formatRunCost = makeRunCostFormatter(() => ({ calibration: { status: "calibrated", factor } }));
     const component = renderSpiderResult(result({ run: { ...run, token_count: 100, usageCosts: [{ provider: "github-copilot", cost: 0.02 }] } }), {}, palette.theme, { args: { action: "run" }, formatRunCost });
     const first = component.render(90);
-    expect(first.join("\n")).toContain("2.0 credits");
+    expect(first.join("\n")).toContain("2.0 AIC");
     const calls = palette.calls();
     expect(component.render(90)).toBe(first);
     expect(palette.calls()).toBe(calls);
     factor = 2;
     const updated = component.render(90);
     expect(updated).not.toBe(first);
-    expect(updated.join("\n")).toContain("4.0 credits");
+    expect(updated.join("\n")).toContain("4.0 AIC");
     expect(component.render(90)).toBe(updated);
   });
 

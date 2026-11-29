@@ -416,7 +416,8 @@ it("non-durable handoff refuses before freeze and never creates a target", async
   expect(f.worktree.db.prepare("SELECT state FROM roam_sessions WHERE session_id=?").get(SESSION)).toEqual({ state: "active" });
 }, 5000);
 
-it("presentation waits for a valid destination and observes it before source view retirement", async () => {
+// TODO 971: remove in old-path step 4, OLD-PATH-inventory.md:318.
+it.skip("presentation waits for a valid destination and observes it before source view retirement", async () => {
   const { f, operation } = interruptedFixture, actions: string[] = [];
   f.bindings.handoff!.presentReadyTarget = async target => { actions.push("present"); f.events.push("present"); f.targets.push(target); return { status: "complete", reason: "screen-observed", presentation: null }; };
   const results = await recoverMoveAdapters(f.ports, f.bindings);

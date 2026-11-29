@@ -149,8 +149,8 @@ it("records a child's memory reviewer usage in the dispatcher's DB for the paren
   const f = setup(cwd); await f.emit("session_start"); await f.execute(remember);
   expect(store.get(row.id)?.token_count).toBe(40);
   expect(db.prepare("SELECT session_id, payload FROM run_events WHERE type='spider_usage' ORDER BY id").all()).toEqual([
-    { session_id: "parent", payload: JSON.stringify({ type: "spider_usage", provider: "fixture", model: "actual", usage }) },
-    { session_id: "parent", payload: JSON.stringify({ type: "spider_usage", provider: "fixture", model: "actual", usage, purpose: "memory-review" }) },
+    { session_id: "parent", payload: JSON.stringify({ type: "spider_usage", provider: "fixture", model: "actual", usage, individual: true }) },
+    { session_id: "parent", payload: JSON.stringify({ type: "spider_usage", provider: "fixture", model: "actual", usage, purpose: "memory-review", individual: true }) },
   ]);
   expect(entries(f.session)).toEqual([]); // Never double-account in the child session.
   await f.stop();

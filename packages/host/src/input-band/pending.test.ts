@@ -7,6 +7,7 @@ import glass from "../../../herdr/assets/themes/dracula-plus-glass.json" with { 
 const colors = Object.fromEntries(Object.entries(glass.colors).map(([role, value]) => [role, glass.vars[value as keyof typeof glass.vars] ?? value]));
 const theme = new Theme(colors as ConstructorParameters<typeof Theme>[0], colors as ConstructorParameters<typeof Theme>[1], "truecolor");
 const plain = (rows: readonly string[]) => rows.map(row => stripTerminalSequences(row).trimEnd());
+const bottom = `▘${"▀".repeat(31)}`;
 const dim = "\x1b[38;2;155;155;156m";
 const strip = "\x1b[48;2;16;16;18m";
 const piShowStatus = (InteractiveMode.prototype as any).showStatus;
@@ -39,25 +40,26 @@ function mode(steering = ["Check the result"], followUp = ["Summarize it"], Inte
   return { instance, getText: () => text };
 }
 
-it("draws steering and follow-up bands with one half-row between them", () => {
+it("draws steering and follow-up bands with matching top and bottom padding", () => {
   stop = activate({ "ui.icons": "nerd" });
   const { instance } = mode();
   instance.updatePendingMessagesDisplay();
   const rows = instance.pendingMessagesContainer.render(32) as string[];
   expect(plain(rows)).toEqual([
-    `▖${"▄".repeat(31)}`, "▌ \u{F051F}  Check the result",
-    `▖${"▄".repeat(31)}`, "▌ \u{F051F}  Summarize it",
+    `▖${"▄".repeat(31)}`, "▌ \u{F051F}  Check the result", bottom,
+    `▖${"▄".repeat(31)}`, "▌ \u{F051F}  Summarize it", bottom,
   ]);
   expect(rows[0]).toContain(`${dim}▖`);
   expect(rows[1]).toContain(`${dim}▌`);
+  expect(rows[2]).toContain(`${dim}▘`);
   expect(rows[1]).toContain(`${dim}\u{F051F} `);
   expect(rows[1]).toContain(strip);
   expect(rows.every(row => visibleWidth(row) <= 32)).toBe(true);
 });
 
 it.each([
-  { steering: ["Only one"], followUp: [], expected: [`▖${"▄".repeat(31)}`, "▌ >< Only one"] },
-  { steering: ["First", "Second"], followUp: [], expected: [`▖${"▄".repeat(31)}`, "▌ >< First", `▖${"▄".repeat(31)}`, "▌ >< Second"] },
+  { steering: ["Only one"], followUp: [], expected: [`▖${"▄".repeat(31)}`, "▌ >< Only one", bottom] },
+  { steering: ["First", "Second"], followUp: [], expected: [`▖${"▄".repeat(31)}`, "▌ >< First", bottom, `▖${"▄".repeat(31)}`, "▌ >< Second", bottom] },
 ])("renders exact rows for $steering", ({ steering, followUp, expected }) => {
   stop = activate();
   const { instance } = mode(steering, followUp);
@@ -85,7 +87,7 @@ it("restores Pi's exact rows when the theme disappears and decorates again when 
   expect(instance.pendingMessagesContainer.render(32)).toEqual(stock);
   current = theme;
   expect(plain(instance.pendingMessagesContainer.render(32))).toEqual([
-    `▖${"▄".repeat(31)}`, "▌ >< Check the result", `▖${"▄".repeat(31)}`, "▌ >< Summarize it",
+    `▖${"▄".repeat(31)}`, "▌ >< Check the result", bottom, `▖${"▄".repeat(31)}`, "▌ >< Summarize it", bottom,
   ]);
 });
 
@@ -146,7 +148,7 @@ it("does not handle clicks outside a queued band", () => {
   expect(getText()).toBe("draft");
 });
 
-it.each([0, 1])("clicking row %i of a single queued band uses Pi's dequeue status", y => {
+it.each([0, 1, 2])("clicking row %i of a single queued band uses Pi's dequeue status", y => {
   stop = activate();
   const { instance, getText } = mode(["Only one"], []);
   const chat = new Container();
@@ -236,7 +238,7 @@ it("upgrades a v2 queue decorator after reload", () => {
   const { instance } = mode(["Reloaded"], [], PreviousMode);
   instance.updatePendingMessagesDisplay();
   expect(plain(instance.pendingMessagesContainer.render(32))).toEqual([
-    `▖${"▄".repeat(31)}`, "▌ >< Reloaded",
+    `▖${"▄".repeat(31)}`, "▌ >< Reloaded", bottom,
   ]);
   expect(previous.options).toBeDefined();
 });

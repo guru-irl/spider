@@ -97,6 +97,7 @@ export function installPendingBands(host: InputBandHost, theme: () => Theme, ico
               bar(BAND_GLYPHS.barTop) + ink + BAND_GLYPHS.top.repeat(width - 1) + "\x1b[39m",
               bar(BAND_GLYPHS.bar) + bg + " " + current.fg("dim", caret) + " " +
                 current.fg("dim", reopenBackground(content, bg)) + pad + "\x1b[49m",
+              bar(BAND_GLYPHS.barBottom) + ink + BAND_GLYPHS.bottom.repeat(width - 1) + "\x1b[39m",
             ];
           },
         };

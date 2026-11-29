@@ -23,7 +23,7 @@ describe("render-result exec/index wiring (Phase 8)", () => {
     const call = renderSpiderCall(args, theme, { expanded }).render(80);
     const result = renderSpiderResult({ details: { stdout: "ready", exitCode: 0 } }, { expanded }, theme, { args }).render(80);
     const callRows = expanded ? commands.map(command => `   ${command}`) : ["   echo line 1", "   echo line 2", "   … +6 more lines"];
-    expect([...call, ...result]).toEqual([" ◆ exec", ...callRows, "", " ✓ exit 0 · 1 lines", "   ready"]);
+    expect([...call, ...result]).toEqual([" ◆ exec", ...callRows, "", " ✓ exit 0 · 1 line", "   ready"]);
   });
 
   it("puts the result directly below a call with no command details", () => {

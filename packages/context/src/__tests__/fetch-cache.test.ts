@@ -257,23 +257,45 @@ describe("fetch cache", () => {
     expect(lstatSync(cache).isDirectory()).toBe(true);
   });
 
-  it("refuses an unsafe configured global root and names it", async () => {
+  it("removes group and other write from a configured global root", async () => {
     const cwd = repo();
     const originalRoot = paths.globalRoot;
-    const unsafeRoot = join(fixture!, "unsafe-root");
-    mkdirSync(unsafeRoot, { mode: 0o700 });
-    chmodSync(unsafeRoot, 0o770);
-    paths.globalRoot = unsafeRoot;
+    const sharedRoot = join(fixture!, "shared-root");
+    mkdirSync(sharedRoot, { mode: 0o700 });
+    chmodSync(sharedRoot, 0o777);
+    paths.globalRoot = sharedRoot;
+    const url = "https://example.test/shared-root.txt";
     vi.stubGlobal("fetch", vi.fn(async () => response("safe page")));
     try {
-      await expect(fetchAndConvert("https://example.test/unsafe-root.txt", undefined, { cwd })).rejects.toThrow(unsafeRoot);
-      expect(readdirSync(unsafeRoot)).toEqual([]);
+      expect(await fetchAndConvert(url, undefined, { cwd })).toEqual({ markdown: "safe page", source: url, cached: false });
+      expect(await fetchAndConvert(url, undefined, { cwd })).toEqual({ markdown: "safe page", source: url, cached: true });
+      if (process.platform !== "win32") expect(statSync(sharedRoot).mode & 0o7777).toBe(0o755);
     } finally {
       paths.globalRoot = originalRoot;
     }
   });
 
-  it("refuses a symlink as the configured global root", async () => {
+  it("refuses a global root owned by another user without changing its mode", async () => {
+    if (process.platform === "win32" || !process.getuid) return;
+    const cwd = repo();
+    const originalRoot = paths.globalRoot;
+    const foreignRoot = join(fixture!, "foreign-root");
+    mkdirSync(foreignRoot, { mode: 0o700 });
+    chmodSync(foreignRoot, 0o777);
+    paths.globalRoot = foreignRoot;
+    const owner = vi.spyOn(process, "getuid").mockReturnValue(process.getuid() + 1);
+    vi.stubGlobal("fetch", vi.fn(async () => response("safe page")));
+    try {
+      await expect(fetchAndConvert("https://example.test/foreign-root.txt", undefined, { cwd })).rejects.toThrow(foreignRoot);
+      expect(statSync(foreignRoot).mode & 0o7777).toBe(0o777);
+      expect(readdirSync(foreignRoot)).toEqual([]);
+    } finally {
+      owner.mockRestore();
+      paths.globalRoot = originalRoot;
+    }
+  });
+
+  it("accepts a symlink as the configured global root", async () => {
     const cwd = repo();
     const originalRoot = paths.globalRoot;
     const target = join(fixture!, "real-root");
@@ -281,10 +303,15 @@ describe("fetch cache", () => {
     mkdirSync(target, { mode: 0o700 });
     symlinkSync(target, link, "dir");
     paths.globalRoot = link;
+    const url = "https://example.test/linked-root.txt";
     vi.stubGlobal("fetch", vi.fn(async () => response("safe page")));
     try {
-      await expect(fetchAndConvert("https://example.test/linked-root.txt", undefined, { cwd })).rejects.toThrow(link);
-      expect(readdirSync(target)).toEqual([]);
+      expect(await fetchAndConvert(url, undefined, { cwd })).toEqual({ markdown: "safe page", source: url, cached: false });
+      expect(await fetchAndConvert(url, undefined, { cwd })).toEqual({ markdown: "safe page", source: url, cached: true });
+      const base = join(target, "fetch-cache");
+      const projects = readdirSync(base);
+      expect(projects).toHaveLength(1);
+      expect(readFileSync(join(base, projects[0], entryName(url)), "utf8")).toBe("safe page");
     } finally {
       paths.globalRoot = originalRoot;
     }

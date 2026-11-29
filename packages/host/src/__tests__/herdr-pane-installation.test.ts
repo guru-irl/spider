@@ -188,6 +188,23 @@ test('setup quarantines a corrupted staged file and publishes a private verified
   await expect(stagePaneEndpointInstallation(f.root, f.packageRoot)).resolves.toEqual([]);
 });
 
+test('setup resumes if publication fails after quarantine', async () => {
+  const f = await fixture(), staged = newStagedPath(f), actual = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+  await writeFile(staged, 'corrupted endpoint');
+  vi.mocked(fs.rename).mockImplementation(async (from, to) => {
+    if (to === staged) throw Object.assign(new Error('publication failed'), { code: 'EIO' });
+    return actual.rename(from, to);
+  });
+  try { await expect(stagePaneEndpointInstallation(f.root, f.packageRoot)).rejects.toThrow('publication failed'); }
+  finally { vi.mocked(fs.rename).mockImplementation(actual.rename); }
+  await expect(readFile(staged)).rejects.toMatchObject({ code: 'ENOENT' });
+  const quarantine = (await readdir(join(f.root, 'herdr/endpoints'))).find(name => name.includes('.quarantine-'));
+  expect(quarantine).toBeDefined();
+  expect(await readFile(join(f.root, 'herdr/endpoints', quarantine!), 'utf8')).toBe('corrupted endpoint');
+  expect(await stagePaneEndpointInstallation(f.root, f.packageRoot)).toContain(staged);
+  await expect(probeLocalPaneEndpoint(f.root, f.packageRoot)).resolves.toBeUndefined();
+});
+
 test('doctor names the corrupted file when setup cannot quarantine it', async () => {
   const f = await fixture(), staged = newStagedPath(f), actual = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
   await writeFile(staged, 'corrupted endpoint');
@@ -211,6 +228,16 @@ test('doctor names a corrupted new-build file even when the registered endpoint 
   await writeFile(source, newer);
   const digest = createHash('sha256').update(newer).digest('hex'), staged = newStagedPath({ ...f, digest });
   await writeFile(staged, 'corrupted new endpoint', { mode: 0o600 });
+  const report = await inspectPaneInstallation('local', () => probeLocalPaneEndpoint(f.root, f.packageRoot));
+  expect(report.failures).toHaveLength(1);
+  expect(report.failures[0].repair).toContain(staged);
+  expect(report.failures[0].repair).toMatch(/remove/i);
+});
+
+test('doctor names a corrupted build file before the first endpoint is registered', async () => {
+  const f = await fixture(), staged = newStagedPath(f);
+  await writeFile(f.registry, JSON.stringify({ version: 1, packageRoot: f.packageRoot }));
+  await writeFile(staged, 'corrupted endpoint');
   const report = await inspectPaneInstallation('local', () => probeLocalPaneEndpoint(f.root, f.packageRoot));
   expect(report.failures).toHaveLength(1);
   expect(report.failures[0].repair).toContain(staged);

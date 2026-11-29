@@ -1,10 +1,14 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { fstatSync, readdirSync } from "node:fs";
+import { fstatSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
 import { PolyglotExecutor } from "../executor";
 
 const state = vi.hoisted(() => ({
   forceSpawnThrow: false,
   failSecondOpen: false,
+  secondOpenCode: undefined as string | undefined,
   openCallCount: 0,
   capturedFds: [] as number[],
 }));
@@ -29,7 +33,7 @@ vi.mock("node:fs", async (importOriginal) => {
     openSync: (...args: Parameters<typeof actual.openSync>) => {
       state.openCallCount++;
       if (state.failSecondOpen && state.openCallCount === 2) {
-        throw new Error("forced second-log-open failure (test)");
+        throw Object.assign(new Error("forced second-log-open failure (test)"), { code: state.secondOpenCode });
       }
       const fd = (actual.openSync as any)(...args);
       state.capturedFds.push(fd);
@@ -62,6 +66,7 @@ function openFdCount(): number {
 beforeEach(() => {
   state.forceSpawnThrow = false;
   state.failSecondOpen = false;
+  state.secondOpenCode = undefined;
   state.openCallCount = 0;
   state.capturedFds = [];
 });
@@ -89,6 +94,27 @@ describe("background exec — fd leak fixes (O3)", () => {
 
     expect(state.capturedFds.length).toBe(1); // only stdout.log succeeded before stderr.log threw
     expect(isFdClosed(state.capturedFds[0])).toBe(true);
+  });
+
+  it("runs in the foreground if a background log path already exists", async () => {
+    state.failSecondOpen = true;
+    state.secondOpenCode = "EEXIST";
+    const root = mkdtempSync(join(tmpdir(), "bg-job-collision-"));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      execFileSync("git", ["init", "-q", root]);
+      const exec = new PolyglotExecutor({ projectRoot: root });
+      const result = await exec.execute({ language: "shell", code: "echo done", background: true });
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout).toContain("done");
+      expect(result.backgroundJob).toBeUndefined();
+      expect(state.capturedFds).toHaveLength(1);
+      expect(isFdClosed(state.capturedFds[0])).toBe(true);
+      expect(warn).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("background"));
+    } finally {
+      warn.mockRestore();
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("no onData callback fires when the launch itself fails (a failed launch is not a stream)", async () => {

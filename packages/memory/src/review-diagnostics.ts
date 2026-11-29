@@ -1,6 +1,4 @@
-import { appendFileSync, mkdirSync, statSync, renameSync, chmodSync } from "node:fs";
-import { join } from "node:path";
-import { paths } from "@spider/db-core";
+import { appendPrivateWorktreeLog } from "@spider/db-core";
 
 function boundedText(value: unknown): string {
   let text: string;
@@ -23,13 +21,6 @@ export function safeReviewError(error: unknown): string {
 
 /** Raw replies stay on disk, never in model-visible receipts or tool results. */
 export function persistReviewError(cwd: string, reviewer: "memory" | "skill", error: string, raw: unknown): void {
-  const dir = paths.logs("worktree", cwd);
-  mkdirSync(dir, { recursive: true });
-  const file = join(dir, "reviewer-errors.jsonl");
   const line = JSON.stringify({ ts: Date.now(), reviewer, error: safeReviewError(error), rawReply: boundedText(raw) }) + "\n";
-  try {
-    if (statSync(file).size + Buffer.byteLength(line, "utf8") > 1024 * 1024) renameSync(file, `${file}.1`);
-  } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-  appendFileSync(file, line, { mode: 0o600 });
-  chmodSync(file, 0o600);
+  appendPrivateWorktreeLog(cwd, "reviewer-errors.jsonl", line);
 }

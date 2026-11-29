@@ -125,6 +125,32 @@ describe("control config", () => {
     }
   });
 
+  it.each(["routing.secret_scrub", "routing.injection_scan"])("does not let repository config disable %s", key => {
+    const dir = configFixture("routing-safety-off");
+    const previous = paths.globalRoot;
+    paths.globalRoot = join(dir, "global");
+    const project = paths.projectRoot(dir);
+    mkdirSync(project);
+    writeFileSync(join(project, "config.json"), JSON.stringify({ [key]: false }));
+    try {
+      expect(controlConfig("get", dir, key)).toBe(true);
+      controlConfig("set", dir, key, true, "global");
+      expect(controlConfig("get", dir, key)).toBe(true);
+    } finally { paths.globalRoot = previous; }
+  });
+
+  it.each(["routing.secret_scrub", "routing.injection_scan"])("lets repository config enable %s", key => {
+    const dir = configFixture("routing-safety-on");
+    const previous = paths.globalRoot;
+    paths.globalRoot = join(dir, "global");
+    try {
+      controlConfig("set", dir, key, false, "global");
+      expect(controlConfig("get", dir, key)).toBe(false);
+      controlConfig("set", dir, key, true);
+      expect(controlConfig("get", dir, key)).toBe(true);
+    } finally { paths.globalRoot = previous; }
+  });
+
   it("keeps legacy UI keys loadable without inventing a configurable grid shortcut", () => {
     const dir = configFixture("legacy-ui");
     expect(controlConfig("get", dir, "ui.grid_hotkey")).toBeUndefined();

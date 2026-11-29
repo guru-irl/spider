@@ -265,7 +265,13 @@ function machineFixture(machineId = HUB) {
   const options: MachineIntercomOptions = { root: global.root, globalDb: global.db, config, agentDir, broker, clock, generationKnown: () => true,
     env: { ...process.env, PI_SUBAGENT_CHILD: "0" }, transport,
     async ensureBroker(input) { calls.push(input.agentDir); } };
-  return { global, agentDir, broker, calls, timers, options, clock };
+  function commitSession(sessionId: string, origin: string) {
+    const replica = createReplica("worktree", machineId); replicas.push(replica);
+    replica.db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES(?,1,?)").run(sessionId, origin);
+    global.db.prepare("INSERT INTO projects(project_key,real_path,db_path,created_at,last_seen_at) VALUES (?,?,?,1,1)")
+      .run(sessionId, replica.root, replica.db.raw.name);
+  }
+  return { global, agentDir, broker, calls, timers, options, clock, commitSession };
 }
 async function makeMachine(options: MachineIntercomOptions) {
   const service = createMachineIntercom(options); resources.push(service); return service;
@@ -609,7 +615,7 @@ it("delivers accepted mail even when its remote sender has left the roster", asy
     const endpoint = { address: to, machineId: HUB, homeEpoch: null, activationEpoch: "recipient-generation" };
     source.acceptOutbound({ from, endpoint, nextHop: HUB, message: { id: "departed-id", timestamp: 1, content: { text: "synthetic" } } });
     const frame = source.pending({ kind: "outbound", peer: HUB, hopBudgetMs: 1000 })[0];
-    writeLocal(f.global.db, "observed-origin", JSON.stringify([from.sessionId, BOX]), { id: from.sessionId, origin: BOX });
+    f.commitSession(from.sessionId, BOX);
     const request = helperRequest(BOX, HUB, "edge-1", 1, [remote(BOX, "box.invalid", from)]);
     const reply = await f.broker.helper!(withHopRequest({ ...request, exchange: { ...request.exchange, frames: [frame] } }), new AbortController().signal);
     expect(reply).toMatchObject({ exchange: { acknowledgements: [{ identity: { id: "departed-id" } }] } });
@@ -737,7 +743,7 @@ it("hub-only mode advertises and queues an enrolled box through the hub", async 
   const service = await makeMachine({ ...f.options, config }); await service.start();
   const target = { sessionId: "remote-recipient", scopeId: "scope" }, from = { sessionId: "sender", scopeId: "scope" };
   const entry = remote(OTHER, "other.invalid", target), signal = new AbortController().signal;
-  writeLocal(f.global.db, "observed-origin", JSON.stringify([target.sessionId, OTHER]), { id: target.sessionId, origin: OTHER });
+  f.commitSession(target.sessionId, OTHER);
   await f.broker.helper!(withHopRequest(helperRequest(HUB, BOX, "hub-box", 1, [entry])), signal);
   expect(f.broker.published.at(-1)).toMatchObject([{ address: target, machineId: OTHER }]);
   const accepted = await f.broker.bridge!.dispatch({ from, to: entry, message: { id: "relayed-id", timestamp: 1, content: { text: "synthetic" } } });
@@ -778,7 +784,7 @@ it("hub-only mode advertises one enrolled box to another, but not a spoofed peer
     ] } });
   const service = await makeMachine({ ...f.options, config }); await service.start();
   const address = { sessionId: "box-session", scopeId: "scope" }, signal = new AbortController().signal;
-  writeLocal(f.global.db, "observed-origin", JSON.stringify([address.sessionId, BOX]), { id: address.sessionId, origin: BOX });
+  f.commitSession(address.sessionId, BOX);
   await f.broker.helper!(withHopRequest(helperRequest(BOX, HUB, "hub-box", 1, [remote(BOX, "box.invalid", address)])), signal);
   const reply = await f.broker.helper!(withHopRequest(helperRequest(OTHER, HUB, "hub-other", 1)), signal);
   expect(reply).toMatchObject({ exchange: { presence: [{ address, machineId: BOX }] } });
@@ -1069,14 +1075,10 @@ it.each(["different-machine", "epoch-bump"] as const)("keeps stale-home-epoch fo
   expect(f.broker.deliveries).toEqual([]);
 }, 5000);
 
-it.each(["session", "origin", "adoption", "generation", "box-origin", "version", "location-home", "past-home"])("keeps an offline session's durable %s ownership from being claimed by another box", async kind => {
+it.each(["session", "adoption", "generation", "box-origin", "version", "location-home", "past-home"])("keeps an offline session's durable %s ownership from being claimed by another box", async kind => {
   const { writeLocal } = await import("@spider/db-core/roam/local-state");
   const f = machineFixture(), target = peer(BOX, "box.invalid"), address = { sessionId: "offline-owner", scopeId: "scope" };
-  if (kind === "session") {
-    const project = createReplica("worktree", HUB); replicas.push(project);
-    project.db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES(?,1,?)").run(address.sessionId, HUB);
-    f.global.db.prepare("INSERT INTO projects(project_key,real_path,db_path,created_at,last_seen_at) VALUES (?,?,?,1,1)").run("offline-project", project.root, project.db.raw.name);
-  } else if (kind === "origin") writeLocal(f.global.db, "observed-origin", JSON.stringify([address.sessionId,HUB]), { id: address.sessionId, origin: HUB });
+  if (kind === "session") f.commitSession(address.sessionId, HUB);
   else if (kind === "adoption") writeLocal(f.global.db, "intercom-first-home", JSON.stringify([address.sessionId,"old",HUB]),
     { sessionId: address.sessionId, activation: "old", machine: HUB, fromEpoch: null, toEpoch: 1, adoptedAt: 1 });
   else if (kind === "generation") recordIntercomGeneration(f.global.db, { sessionId: address.sessionId, generation: "offline", pid: 12345 }, () => ({ kind: "live", startIdentity: "offline-process" }));
@@ -1089,7 +1091,7 @@ it.each(["session", "origin", "adoption", "generation", "box-origin", "version",
   const entry = { ...remote(BOX, "box.invalid", address), homeEpoch: null };
   await f.broker.helper!(withHopRequest(helperRequest(BOX, HUB, "edge-1", 1, [entry])), new AbortController().signal);
   expect(f.broker.published.at(-1)).toEqual([]);
-  expect(service.diagnostics()).toContainEqual(expect.objectContaining({ reason: kind === 'session' || kind === 'origin'
+  expect(service.diagnostics()).toContainEqual(expect.objectContaining({ reason: kind === "session"
     ? "intercom-presence-origin-mismatch" : "intercom-presence-ambiguous" }));
 }, 5000);
 
@@ -1131,7 +1133,7 @@ it.each([[HUB, false], [HUB, true], [OTHER, false], [OTHER, true]] as const)(
     const config = parseConfig({ role: receiver === HUB ? 'hub' : 'box', machineId: receiver, hubMachineId: HUB, coreUnit: 'fixture.service',
       intercom: { enabled: true, mode: 'peers', machineAlias: aliases.get(receiver)!,
         routes: [owner, attacker].map(id => ({ kind: 'direct', peer: peer(id, aliases.get(id)!), edgeEpoch: 'edge-1' })) } });
-    writeLocal(f.global.db, 'observed-origin', JSON.stringify([address.sessionId, owner]), { id: address.sessionId, origin: owner });
+    f.commitSession(address.sessionId, owner);
     const service = await makeMachine({ ...f.options, config }); await service.start();
     const signal = new AbortController().signal;
     if (!disconnected) await f.broker.helper!(withHopRequest(helperRequest(owner, receiver, 'edge-1', 1, [remote(owner, aliases.get(owner)!, address)])), signal);
@@ -1145,24 +1147,17 @@ it.each([[HUB, false], [HUB, true], [OTHER, false], [OTHER, true]] as const)(
     expect(f.broker.published.at(-1)).toMatchObject([{ address, machineId: owner }]);
   }, 5000);
 
-it.each(["observed-origin", "session-row"])("requires a synced %s before publishing homeless remote presence", async kind => {
-  const { writeLocal } = await import("@spider/db-core/roam/local-state");
+it("requires a committed session row before publishing homeless remote presence", async () => {
   const f = machineFixture(), target = peer(BOX, "box.invalid"), address = { sessionId: "synced-origin", scopeId: "scope" };
   const config = parseConfig({ ...f.options.config, peers: [target], intercom: { enabled: true, mode: "peers", machineAlias: "hub.invalid",
     routes: [{ kind: "direct", peer: target, edgeEpoch: "edge-1" }] } });
   const service = await makeMachine({ ...f.options, config }); await service.start();
   const signal = new AbortController().signal;
+  writeLocal(f.global.db, "observed-origin", JSON.stringify([address.sessionId, BOX]), { id: address.sessionId, origin: BOX });
   await f.broker.helper!(withHopRequest(helperRequest(BOX, HUB, "edge-1", 1, [remote(BOX, "box.invalid", address)])), signal);
   expect(f.broker.published.at(-1)).toEqual([]);
   expect(service.diagnostics()).toContainEqual(expect.objectContaining({ reason: "intercom-presence-origin-unknown" }));
-  if (kind === "observed-origin") {
-    writeLocal(f.global.db, "observed-origin", JSON.stringify([address.sessionId, BOX]), { id: address.sessionId, origin: BOX });
-  } else {
-    const replica = createReplica("worktree", BOX); replicas.push(replica);
-    replica.db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES(?,1,?)").run(address.sessionId, BOX);
-    f.global.db.prepare("INSERT INTO projects(project_key,real_path,db_path,created_at,last_seen_at) VALUES (?,?,?,1,1)")
-      .run("synced-project", replica.root, replica.db.raw.name);
-  }
+  f.commitSession(address.sessionId, BOX);
   await f.broker.helper!(withHopRequest(helperRequest(BOX, HUB, "edge-1", 2, [remote(BOX, "box.invalid", address)])), signal);
   expect(f.broker.published.at(-1)).toMatchObject([{ address, machineId: BOX }]);
 }, 5000);

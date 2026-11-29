@@ -34,6 +34,8 @@ text foregrounds. Hide selected block and bar glyphs so the highlight stays
 rectangular. Keep the original characters for Pi's clipboard copy. If the
 host selection method is not recognized, leave Pi's selection unchanged.
 
+Cache warms between user prompts share one dim notice. Move it below intervening transcript content and show the count, available AIC estimate, and any Pi notes.
+
 ## Card layout
 
 1. Pi owns the transcript spacer and the default tool box. Notification renderers

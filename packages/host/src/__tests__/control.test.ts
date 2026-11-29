@@ -70,12 +70,12 @@ describe("control config", () => {
     const previous = paths.globalRoot;
     paths.globalRoot = join(dir, "global");
     try {
-      controlConfig("set", dir, "memory.reviewer.model", "provider/global", "global");
-      controlConfig("set", dir, "memory.reviewer.model", "provider/local");
-      controlConfig("unset", dir, "memory.reviewer.model", undefined, scope);
+      controlConfig("set", dir, "example.model", "provider/global", "global");
+      controlConfig("set", dir, "example.model", "provider/local");
+      controlConfig("unset", dir, "example.model", undefined, scope);
       const file = join(scope === "global" ? paths.globalRoot : paths.projectRoot(dir), "config.json");
-      expect(JSON.parse(readFileSync(file, "utf8"))).not.toHaveProperty("memory.reviewer.model");
-      expect(controlConfig("get", dir, "memory.reviewer.model")).toBe(scope === "global" ? "provider/local" : "provider/global");
+      expect(JSON.parse(readFileSync(file, "utf8"))).not.toHaveProperty("example.model");
+      expect(controlConfig("get", dir, "example.model")).toBe(scope === "global" ? "provider/local" : "provider/global");
     } finally { paths.globalRoot = previous; }
   });
 

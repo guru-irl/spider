@@ -14,7 +14,8 @@ type Clock = {
 };
 
 function restoreCheckpoint(session: DecisionSession, reportVersion: number): Checkpoint | undefined {
-  const entry = session.ctx.sessionManager.getEntries().findLast(entry =>
+  // A host without session-entry APIs can still count time for this activation.
+  const entry = session.ctx.sessionManager.getEntries?.().findLast(entry =>
     entry.type === "custom" && entry.customType === CLOCK_ENTRY &&
     (entry.data as Partial<Checkpoint> | undefined)?.sessionId === session.sessionId);
   if (entry?.type !== "custom") return;
@@ -42,7 +43,7 @@ export function installStatusNudge(
       state.startedAt = undefined;
     }
     if (state.dirty) {
-      pi.appendEntry(CLOCK_ENTRY, { ...state.checkpoint });
+      pi.appendEntry?.(CLOCK_ENTRY, { ...state.checkpoint });
       state.dirty = false;
     }
   }

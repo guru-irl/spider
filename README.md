@@ -59,6 +59,8 @@ Spider ships two skill collections, adapted to pi and the `spider` tool. Spider'
 - [superpowers](https://github.com/obra/superpowers) by Jesse Vincent: 14 workflow skills, including brainstorming, writing plans, test-driven development, systematic debugging, and requesting and receiving code review. See the [skill list](packages/superpowers/README.md).
 - [pstack](https://github.com/cursor/plugins) by Lauren Tan, through Michael Denyer's [pstack-claude](https://github.com/michael-denyer/pstack-claude) port: 33 skills. `how`, `why`, and `teach` explain code and the decisions behind it, `unslop` and `technical-writing` tighten prose, `ketchup` catches you up on a long chat, and 24 short engineering principles guide everyday choices. See the [skill list](packages/pstack/README.md).
 
+![The why skill investigates a stock-alert paging decision and answers with commit and issue citations](docs/assets/readme/skills.png)
+
 Both collections keep upstream's wording except where it names another host's tools: subagents start through `spider run` and commands run through `spider exec`. The pstack copies also name model roles instead of model IDs and drop references to pstack skills that spider doesn't ship. [UPSTREAM.md](packages/pstack/UPSTREAM.md) records each pstack file as kept, changed, or removed. `spider control upstream-watch` checks both upstreams for new commits and files them as todos to review; nothing merges on its own.
 
 ## First five minutes

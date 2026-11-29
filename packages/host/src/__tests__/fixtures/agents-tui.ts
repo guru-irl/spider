@@ -12,7 +12,7 @@ export class FakeTerminal implements Terminal {
   rows: number;
   readonly kittyProtocolActive = false;
   readonly writes: string[] = [];
-  readonly kittyPlacements = new Map<number, ImagePlacement>();
+  readonly kittyPlacements: Map<number, ImagePlacement> = new Map();
   private readonly kittyUploads = new Set<number>();
   private cells: string[][];
   private row = 0;

@@ -41,7 +41,7 @@ async function sources(version: '0.1.12' | SpacesAVersion): Promise<Record<strin
   const result = applyCrossMachinePatches(Object.fromEntries(kinds.map(kind => [kind, staged[kind]!.files])), selectCrossMachinePatches(crossMachine, version));
   return Object.fromEntries(Object.entries(result).map(([kind, files]) => [kind, files['main.js']]));
 }
-function render(source: string, mod: 'agents' | 'tabs' | 'pane', status: string, tab?: { program: { key?: string; name: string; icon: string }; sidebarWidth: number; trafficLightsX?: number }): Element {
+function render(source: string, mod: 'agents' | 'tabs' | 'pane', status: string, tab?: { program: { key?: string; name: string; icon: string }; sidebarWidth: number; trafficLightsX?: number; terminalLabels?: Record<string, string> }): Element {
   const ui = createUiModules();
   const working = '#123456';
   const theme = { working, foreground: '#eeeeee', muted: '#aaaaaa', dim: '#777777', hover: '#333333', selected: '#444444', raised: '#555555', chrome: '#161618', border: '#222222', background: '#161618', done: '#888888', blocked: '#ffcc00' };
@@ -55,7 +55,7 @@ function render(source: string, mod: 'agents' | 'tabs' | 'pane', status: string,
     props: () => ({ pane: 'p1' }),
     panes: () => [{ pane: 'p1', terminal: 't1', tab: 'tab', cwd: '/fixture', status, program: tab?.program }],
     spaces: () => [{ id: 's1', active: true, tabs: [{ id: 'tab', name: 'Work', active: false, status }] }],
-    terminals: () => [], theme: () => theme, home: () => '/home/fixture',
+    terminals: () => tab?.terminalLabels ? [{ address: 't1', labels: tab.terminalLabels }] : [], theme: () => theme, home: () => '/home/fixture',
     layout: () => tab ? { id: 'root', traffic_lights: [tab.trafficLightsX ?? -60, -60], children: [{ id: 'sidebar', size: { px: tab.sidebarWidth } }] } : { id: 'root', children: [] },
     window: () => tab ? { platform: 'macos', titlebar: 'none', fullscreen: false } : {}, shared: () => null,
     settings: () => ({ zoom: 1 }), run: () => {}, openOverlay: () => {},
@@ -103,6 +103,17 @@ for (const version of ['0.1.12', '0.1.13', '0.1.16', '0.1.18'] as const) {
     expect(animations({ key: 'pi', name: 'Pi', icon: 'pi.svg' })).toHaveLength(0);
     expect(animations({ name: 'Pi', icon: 'pi.svg' })).toHaveLength(0);
     expect(animations({ key: 'shell', name: 'Shell', icon: 'shell.svg' })).toHaveLength(1);
+  });
+  test(`${version} hides the working viewer header moon but keeps other auxiliary pane moons`, async () => {
+    const source = (await sources(version)).pane;
+    const animations = (kind: string) => all(render(source, 'pane', 'working', {
+      program: { key: 'shell', name: 'Shell', icon: 'shell.svg' },
+      sidebarWidth: 268,
+      terminalLabels: { 'spider.kind': kind },
+    })).filter(node => node.styles.frames);
+    expect(animations('subagent-viewer')).toHaveLength(0);
+    expect(animations('remote-observer')).toHaveLength(1);
+    expect(animations('remote-console')).toHaveLength(1);
   });
   for (const mod of ['agents', 'tabs', 'pane'] as const) {
     test(`${version} ${mod} shows Spider's moon only while working`, async () => {

@@ -9,6 +9,7 @@ import glassTheme from '../../assets/themes/spider-glass.json' with { type: 'jso
 import { applyLookPatches, type HerdrClones, type LookPatchSet } from '../look/patches.js';
 import { projectAgentChildren, filterTopLevelAgents, loadAgentFeeds, selectAgentChildren, agentRenderInputs, agentChildRows } from '../../assets/agents/children.js';
 import { buildGlassLayout } from '../look/layout.js';
+import { restoreLayout } from '../setup/layout-undo.js';
 import { HERDR_LABELS, HERDR_KINDS, HerdrLabelContract } from '../contracts.js';
 import type { AgentTerminal } from '../../assets/agents/children.js';
 import type { Owner, RunSummary, SessionFeed } from '../contracts.js';
@@ -38,7 +39,7 @@ afterEach(async () => { vi.restoreAllMocks(); for (const root of cleanup.splice(
 const names = { agents: 'glass-agents', spaces: 'glass-spaces', pane: 'glass-pane', tabs: 'glass-tabs', spider: 'spider', chrome: 'spider-chrome' };
 const layoutFixture = () => ({ id: 'root', type: 'row', cloned_from: { name: 'main', version: '0.1.12' }, terminal_padding: [14, 12], divider: { width: 1 }, children: [
   { id: 'sidebar', content: { mod: 'spaces' }, children: [{ id: 'agents', content: { mod: 'agents' } }] },
-  { id: 'work-body', children: [{ id: 'main', content: { tab: 'active', pane: { lone: true, header: { content: { mod: 'pane' }, height: 30 } } } }, { id: 'panel', hidden: true, size: { px: 368 }, min: 280, max: 900, children: [{ id: 'panel-body', type: 'stack', active: 'files', children: [{ id: 'files', content: { mod: 'files', props: { keep: true } } }, { id: 'changes', content: { mod: 'changes' } }] }] }] }
+  { id: 'work', type: 'column', children: [{ id: 'tabs', content: { mod: 'tabs' } }, { id: 'work-body', children: [{ id: 'main', content: { tab: 'active', pane: { lone: true, header: { content: { mod: 'pane' }, height: 30 } } } }, { id: 'panel', hidden: true, size: { px: 368 }, min: 280, max: 900, children: [{ id: 'panel-body', type: 'stack', active: 'files', children: [{ id: 'files', content: { mod: 'files', props: { keep: true } } }, { id: 'changes', content: { mod: 'changes' } }] }] }] }] }
 ] });
 function findNode(value: unknown, id: string): Record<string, unknown> | undefined {
   const node = value as Record<string, unknown>; if (node.id === id) return node;
@@ -46,6 +47,70 @@ function findNode(value: unknown, id: string): Record<string, unknown> | undefin
 }
 
 describe('glass layout', () => {
+  it('uses thirteen pixels of terminal padding on every side in a fresh layout', () => {
+    expect(buildGlassLayout(layoutFixture(), names).terminal_padding).toEqual([13, 13]);
+  });
+  it('keeps the reduced padding and layout unchanged on a repeat', () => {
+    const source = layoutFixture();
+    const first = buildGlassLayout(source, names);
+    expect(first.terminal_padding).toEqual([13, 13]);
+    expect(buildGlassLayout(source, names, first)).toEqual(first);
+  });
+  it.each([[22, 9], [14, 6], [6, 6], [0, 0]])('preserves custom terminal padding %j in the installed layout', (...padding) => {
+    const installed = { ...buildGlassLayout(layoutFixture(), names), terminal_padding: padding };
+    expect(buildGlassLayout(layoutFixture(), names, installed).terminal_padding).toEqual(padding);
+  });
+  it('restores base terminal padding when an upgrade is undone', () => {
+    const source = layoutFixture();
+    const before = { ...buildGlassLayout(source, names), terminal_padding: [14, 12] };
+    const after = buildGlassLayout(source, names, before);
+    expect(after.terminal_padding).toEqual([13, 13]);
+    const bytes = (value: unknown) => Buffer.from(JSON.stringify(value));
+    const restored = restoreLayout(bytes(after), bytes(before), bytes(after), 'Spider.json', false);
+    expect(JSON.parse(restored!.toString()).terminal_padding).toEqual([14, 12]);
+  });
+  it.each([true, false])('keeps the bottom spacer with autoHideTabs=%s', autoHideTabs => {
+    const result = buildGlassLayout(layoutFixture(), { ...names, autoHideTabs });
+    const work = findNode(result, 'work')!;
+    expect(work.children).toEqual(expect.arrayContaining([{ id: 'work-foot', type: 'row', size: { px: 6 }, children: [] }]));
+    expect((work.children as { id: string }[]).map(node => node.id)).toEqual(['tabs', 'work-body', 'work-foot']);
+    expect(findNode(result, 'tabs')).toMatchObject({ size: { px: autoHideTabs ? 6 : 42 } });
+    expect(findNode(result, 'work-body')).toMatchObject({ padding: [0, 6], gap: 6 });
+  });
+  it('preserves user-changed frame geometry on upgrade', () => {
+    const source = layoutFixture();
+    const installed = buildGlassLayout(source, names);
+    const pane = (findNode(installed, 'main')!.content as any).pane;
+    pane.gap = 3; pane.radius = 4;
+    pane.border = { width: 2, color: '#222222' }; pane.focus = { width: 2, color: 'accent' };
+    findNode(installed, 'main')!.border = { width: 2, color: '#222222' };
+    findNode(installed, 'panel')!.radius = 7;
+    Object.assign(findNode(installed, 'work-body')!, { padding: [2, 9], gap: 10 });
+    const result = buildGlassLayout(source, names, installed);
+    expect((findNode(result, 'main')!.content as any).pane).toMatchObject({ gap: 3, radius: 4, border: { width: 2, color: '#222222' }, focus: { width: 2, color: 'accent' } });
+    expect(findNode(result, 'main')!.border).toEqual({ width: 2, color: '#222222' });
+    expect(findNode(result, 'panel')!.radius).toBe(7);
+    expect(findNode(result, 'work-body')).toMatchObject({ padding: [2, 9], gap: 10 });
+  });
+  it('upgrades the former transparent pane borders', () => {
+    const source = layoutFixture();
+    const installed = buildGlassLayout(source, names);
+    const pane = (findNode(installed, 'main')!.content as any).pane;
+    pane.border = { width: 0, color: '#00000000' };
+    pane.focus = { width: 0, color: '#00000000' };
+    const result = (findNode(buildGlassLayout(source, names, installed), 'main')!.content as any).pane;
+    expect(result.border).toEqual({ width: 0.5, color: '#38383a' });
+    expect(result.focus).toEqual({ width: 0.5, color: 'accent' });
+  });
+  it('balances outer and inner borders without resizing on focus', () => {
+    const main = findNode(buildGlassLayout(layoutFixture(), names), 'main')!;
+    const pane = (main.content as any).pane;
+    expect(main.border).toEqual({ width: 0.5, color: '#38383a' });
+    expect(pane.border).toEqual({ width: 0.5, color: '#38383a' });
+    expect(pane.focus).toEqual({ width: 0.5, color: 'accent' });
+    expect(pane.focus.width).toBe(pane.border.width);
+    expect((main.border as any).width + pane.border.width).toBe(2 * pane.border.width);
+  });
   it('preserves files and changes and the hidden dock bounds', () => {
     const source = layoutFixture(); const before = JSON.stringify(source);
     const result = buildGlassLayout(source, names);
@@ -53,7 +118,7 @@ describe('glass layout', () => {
     expect((findNode(result, 'panel-body')!.children as { id: string }[]).map(n => n.id)).toEqual(['files', 'changes', 'spider']);
     expect(findNode(result, 'files')).toMatchObject({ content: { mod: 'files', props: { keep: true } } });
     expect(result).toMatchObject({ theme: 'spider-glass', ui_font: 'Google Sans Flex', terminal_opacity: 0, colors: { surface: '#161618f0', popover: '#161618f0', selected: '#ffffff14', border: '#00000000' } });
-    expect(findNode(result, 'main')).toMatchObject({ content: { pane: { lone: true, radius: 12, gap: 8, header: { content: { mod: 'glass-pane' }, height: 30 } } } });
+    expect(findNode(result, 'main')).toMatchObject({ content: { pane: { lone: true, radius: 0, gap: 0, header: { content: { mod: 'glass-pane' }, height: 30 } } } });
     expect(JSON.stringify(source)).toBe(before);
   });
   it('moves traffic lights off-window and uses the chrome clone only for the brand', () => {
@@ -72,17 +137,15 @@ describe('glass layout', () => {
   });
   it('frames all panes with a neutral border and focused panes with the theme accent', () => {
     const result = buildGlassLayout(layoutFixture(), names);
-    expect(findNode(result, 'main')).toMatchObject({ content: { pane: { border: { width: 1, color: '#38383a' }, focus: { width: 1, color: 'accent' } } } });
+    expect(findNode(result, 'main')).toMatchObject({ content: { pane: { border: { width: 0.5, color: '#38383a' }, focus: { width: 0.5, color: 'accent' } } } });
     expect(result.colors).toMatchObject({ border: '#00000000' });
     expect(glassTheme.colors.accent).toBe('#d9d9db');
   });
   it('frames the panel without changing the stack or its spacing', () => {
     const result = buildGlassLayout(layoutFixture(), names);
     const panel = findNode(result, 'panel')!;
-    expect(panel).toMatchObject({ radius: 12, border: { width: 1, color: '#38383a' }, padding: 5, background: '#161618f0' });
-    const radius = panel.radius as number, inset = panel.padding as number, border = (panel.border as { width: number }).width;
-    expect(Math.hypot(radius - inset, radius - inset)).toBeLessThan(radius - border);
-    expect(findNode(result, 'work-body')).toMatchObject({ padding: 8, gap: 8 });
+    expect(panel).toMatchObject({ radius: 0, border: { width: 1, color: '#38383a' }, padding: 5, background: '#161618f0' });
+    expect(findNode(result, 'work-body')).toMatchObject({ padding: [0, 6], gap: 6 });
     expect((findNode(result, 'panel-body')!.children as { id: string }[]).map(n => n.id)).toEqual(['files', 'changes', 'spider']);
   });
   it('uses the dashboard web mark for the small Spider tab icon', async () => {

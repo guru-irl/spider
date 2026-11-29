@@ -144,22 +144,25 @@ it("prints only this visit's assistant usage without relying on cached totals", 
   await f.shutdown();
   const text = stripTerminalSequences(f.printed[0]!);
   expect(text).toContain("Visit title");
-  expect(text).toMatch(/AI credits\s+≥2\.0 AIC/);
+  expect(text).toMatch(/AI credits\s+2\.0 AIC/);
+  expect(text).not.toMatch(/[~≥]\S* AIC/u);
   expect(text).toMatch(/Tokens in\s+10\.5k/);
   expect(text).toMatch(/Tokens out\s+20/);
   expect(text).not.toMatch(/Docked|unavailable|\?/u);
 });
 
 it.each([
-  [36_450, "≥7.2 AIC"], // 7.29 AIC must not round the lower bound up.
-  [1, "≥0.0002 AIC"], // A positive partial amount is not an invented zero.
-])("shows a truthful partial-credit lower bound for %i priced input tokens", async (input, expected) => {
+  [36_450, "7.3 AIC"], // 7.29 AIC with one unpriced call: the same compact value the footer shows.
+  [1, "<0.1 AIC"], // A positive partial amount is not an invented zero.
+])("shows a plain compact amount for a partly priced visit with %i priced input tokens", async (input, expected) => {
   const f = fixture();
   await f.start();
   addAssistant(f.session, "gpt-6.1-sol", input, 0);
   addAssistant(f.session, "unknown-model", 1, 0);
   f.terminal.restored = true; await f.shutdown();
-  expect(stripTerminalSequences(f.printed[0]!)).toContain(expected);
+  const text = stripTerminalSequences(f.printed[0]!);
+  expect(text).toMatch(new RegExp(`AI credits\\s+${expected.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")}`, "u"));
+  expect(text).not.toMatch(/[~≥]\S* AIC/u);
 });
 
 it("counts compactions and assistant calls on branches visited before tree navigation", async () => {
@@ -172,7 +175,7 @@ it("counts compactions and assistant calls on branches visited before tree navig
   addAssistant(f.session, "gpt-6.1-sol", 10_000, 0);
   f.terminal.restored = true; await f.shutdown();
   const text = stripTerminalSequences(f.printed[0]!);
-  expect(text).toMatch(/AI credits\s+~4\.0 AIC/);
+  expect(text).toMatch(/AI credits\s+4\.0 AIC/);
   expect(text).toMatch(/Tokens in\s+20\.0k/);
   expect(text).toMatch(/Compactions\s+1/);
 });
@@ -344,7 +347,7 @@ describe("interactive intro lifecycle", () => {
     expect(f.printed).toHaveLength(1);
     const text = stripTerminalSequences(f.printed[0]!);
     expect(text).toMatch(/Changes\s+\+3 −1/);
-    expect(text).toMatch(/AI credits\s+~<0\.1 AIC/);
+    expect(text).toMatch(/AI credits\s+<0\.1 AIC/);
     expect(text).toMatch(/Tokens in\s+60 \(0 cached, 0 written\)/);
     expect(text).toMatch(/Tokens out\s+9/);
     expect(text).not.toMatch(/[↑↓]/u);

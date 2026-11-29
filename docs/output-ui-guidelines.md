@@ -132,7 +132,8 @@ owns Ctrl+O and clicks elsewhere on the card.
 On normal quit, the card shows the final spin web, the session name or
 `Session ended`, and the visit duration. Changes are always shown. Token rows
 appear when the visit has assistant usage. The credit row is omitted when no
-calls were priced, and uses a lower bound when some calls were unpriced.
+calls were priced. Otherwise it shows the plain compact amount the footer
+shows, such as `33k AIC`, with no `~` or `≥` prefix.
 Compactions appear only when the visit has any. Usage and compaction counts
 include work on branches visited before tree navigation.
 

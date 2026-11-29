@@ -6,6 +6,7 @@ import { localSpaceCreateArgs, localSpaceRows, localSpaces } from '../../assets/
 import { assignSpaceIdentities, threadKeylines } from '../../assets/shared/look.js';
 import { loadSpacesAFiles, loadPublishedSpacesARecipe, replaySpacesARecipe, type SpacesAPatch, type SpacesAVersion } from './spaces-a-fixture.js';
 import { modApi } from './strict-mod-api.mjs';
+import { italicizeClone } from '../look/sharp-icons.js';
 
 const localB = { id: 's2', index: 2, name: 'Branch B', machine: null, active: false, tabs: [], repository: '/fixture/repo' };
 const localA = { id: 's1', index: 4, name: 'Branch A', machine: null, active: true, tabs: [], repository: '/fixture/repo' };
@@ -91,7 +92,7 @@ const palette = { chrome: '#161618', foreground: '#ededed', muted: '#b8b8ba', di
   hover: '#262628', selected: '#29292a', raised: '#303031', accent: '#ededed', ansi1: '#ff5555',
   ansi2: '#50fa7b', blocked: '#ffcb6b', working: '#ededed', idle: '#88888b', done: '#88888b', unknown: '#88888b' };
 
-function renderFixture(version: SpacesAVersion, options: { width?: number; checking?: boolean; spaces?: any[]; hidden?: string[]; published?: boolean; pathFont?: string } = {}) {
+function renderFixture(version: SpacesAVersion, options: { width?: number; checking?: boolean; spaces?: any[]; hidden?: string[]; published?: boolean; pathFont?: string; italics?: boolean } = {}) {
   const spaces = options.spaces ?? [
     { ...remoteA, folder: '/fixture/remote', status: null },
     { ...localB, folder: '/fixture/branch-b', status: null },
@@ -103,6 +104,7 @@ function renderFixture(version: SpacesAVersion, options: { width?: number; check
   const stored = new Map<string, string>([['machines.folded', JSON.stringify([null, 'box-1.invalid'])]]);
   const shared = new Map<string, unknown>([['sidebar.width', 268]]);
   const commands: [string, any][] = [], hcCalls: unknown[][] = [], execCalls: unknown[][] = [], overlays: unknown[] = [], reads: string[] = [], scrolls: number[] = [];
+  const italicNames: [string, string, string][] = [];
   const timers: { delay: number; callback: (cx: any) => void }[] = [], pending: ((cx: any) => Promise<void>)[] = [];
   let machineReads = 0, notifications = 0;
   const cx = {
@@ -131,23 +133,37 @@ function renderFixture(version: SpacesAVersion, options: { width?: number; check
     localStorage: { getItem: (key: string) => { reads.push(key); return stored.get(key) ?? null; }, setItem: (key: string, value: string) => stored.set(key, value) },
     checking: () => options.checking ?? false, herdr: version === '0.1.13' && !options.checking ? {} : { checking: () => options.checking ?? false },
     localSpaces, localSpaceRows, localSpaceCreateArgs, assignSpaceIdentities, threadKeylines,
+    SpiderItalicTextView: {}, italicName: (_view: unknown, id: string, name: string, color: string) => { italicNames.push([id, name, color]); return element().child(name); },
   };
   const recipe = options.published ? loadPublishedSpacesARecipe(version) : null;
-  const source = recipe ? replaySpacesARecipe(version, loadSpacesAFiles(version), recipe.aFragments, recipe).spaces!['main.js']! : spacesSource(version);
+  const original = recipe ? replaySpacesARecipe(version, loadSpacesAFiles(version), recipe.aFragments, recipe).spaces!['main.js']! : spacesSource(version);
+  const source = options.italics ? italicizeClone(original, 'spaces') : original;
   const code = source.replace(/^(?:(?:\/\* spider-look:[a-z0-9-]+ \*\/)\s*)*import [^\n]+$/gm, '')
     .replace('export default class ', 'class ').replaceAll('export function ', 'function ');
   const View = new Function('ports', `const { ${Object.keys(ports).join(', ')} } = ports; ${code}; return Spaces;`)(ports);
   const view = new View();
   view.init({}, cx);
   return {
-    view, spaces, blocks, sidebar, stored, commands, hcCalls, execCalls, overlays, reads, scrolls, timers, cx,
+    view, spaces, blocks, sidebar, stored, commands, hcCalls, execCalls, overlays, reads, scrolls, timers, cx, italicNames,
     machineReads: () => machineReads, notifications: () => notifications,
     flush: async () => { while (pending.length) await pending.shift()!(cx); },
   };
 }
 
+it('renders transformed space names with their theme color and keeps them clickable', () => {
+  for (const version of ['0.1.13', '0.1.16', '0.1.18'] as const) {
+    const fixture = renderFixture(version, { published: true, italics: true, spaces: [localA, localB] });
+    const root = fixture.view.render();
+    expect.soft(fixture.italicNames).toEqual([['space-s1', 'Branch A', palette.foreground], ['space-s2', 'Branch B', palette.foreground]]);
+    const item = all(root).find(node => node.id === 'space-s2')!;
+    item.events['on_mouse_down:left']({}, fixture.cx);
+    item.events['on_mouse_up:left']({}, fixture.cx);
+    expect.soft(fixture.commands).toContainEqual(['space.select', { id: 's2' }]);
+  }
+});
+
 it('0.1.16: uses the configured path font for space names and falls back when absent', () => {
-  for (const [pathFont, expected] of [['Fixture Paths', 'Fixture Paths'], [undefined, 'JetBrains Mono']] as const) {
+  for (const [pathFont, expected] of [['Fixture Paths', 'Fixture Paths'], [undefined, 'CaskaydiaCove Nerd Font']] as const) {
     const fixture = renderFixture('0.1.16', { published: true, pathFont, spaces: [localA] });
     const name = all(fixture.view.render()).find(node => node.items.includes('Branch A'))!;
     expect(name.calls.find(([method]) => method === 'font_family')?.[1]).toEqual([expected]);

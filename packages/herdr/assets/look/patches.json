@@ -98,7 +98,7 @@
       {
         "id": "style-2",
         "anchor": "    if (a.status === \"blocked\" && compact) ",
-        "replacement": "    const core = a.status === \"blocked\" ? (this.spiderRenderSnapshot?.terminals ?? terminals()).find((x) => x?.address === a.address) : null;\n    const coreState = core && (typeof core.status === \"string\" ? core.status : core.status?.state);\n    if (a.status === \"error\" || coreState === \"error\") {\n      const red = t.ansi1, label = a.outcome ?? (compact ? null : \"Error\");\n      return h_flex().flex_none().gap(4).items_center().tooltip(a.outcome ?? \"Failed\")\n        .when(Boolean(label), el => el.child(div().font_family(spiderProps().fonts?.paths ?? \"JetBrains Mono\").text_size(10.5).text_color(red).child(label)))\n        .child(svg(\"mods/workspace-chrome/x.svg\").size(12).mx(1).flex_none().text_color(red));\n    }\n    if (a.status === \"done\") return svg(\"mods/workspace-chrome/check.svg\").size(12).mx(1).flex_none().text_color(t.dim);\n    if (a.status === \"blocked\" && compact) "
+        "replacement": "    const core = a.status === \"blocked\" ? (this.spiderRenderSnapshot?.terminals ?? terminals()).find((x) => x?.address === a.address) : null;\n    const coreState = core && (typeof core.status === \"string\" ? core.status : core.status?.state);\n    if (a.status === \"error\" || coreState === \"error\") {\n      const red = t.ansi1, label = a.outcome ?? (compact ? null : \"Error\");\n      return h_flex().flex_none().gap(4).items_center().tooltip(a.outcome ?? \"Failed\")\n        .when(Boolean(label), el => el.child(div().font_family(spiderProps().fonts?.paths ?? \"CaskaydiaCove Nerd Font\").text_size(10.5).text_color(red).child(label)))\n        .child(svg(\"mods/workspace-chrome/x.svg\").size(12).mx(1).flex_none().text_color(red));\n    }\n    if (a.status === \"done\") return svg(\"mods/workspace-chrome/check.svg\").size(12).mx(1).flex_none().text_color(t.dim);\n    if (a.status === \"blocked\" && compact) "
       },
       {
         "id": "style-3",
@@ -248,17 +248,17 @@
       {
         "id": "mono-agent-name",
         "anchor": ".child(div().min_w(0).max_w(full && more ? 120 : 200).truncate().text_color(idle ? t.muted : t.foreground).child(name))",
-        "replacement": ".child(full && more ? (spaceIdentities.has(a.space) ? spaceIcon(a.space, a.space_name) : div().min_w(0).max_w(120).truncate().font_family(spiderProps().fonts?.paths ?? \"JetBrains Mono\").text_color(idle ? t.muted : t.foreground).child(name)) : nameText(name, idle))"
+        "replacement": ".child(full && more ? (spaceIdentities.has(a.space) ? spaceIcon(a.space, a.space_name) : div().min_w(0).max_w(120).truncate().font_family(spiderProps().fonts?.paths ?? \"CaskaydiaCove Nerd Font\").text_color(idle ? t.muted : t.foreground).child(name)) : nameText(name, idle))"
       },
       {
         "id": "mono-machine",
         "anchor": ".when(Boolean(machine), el => el.child(div().text_size(10).text_color(t.dim).child(machine)))",
-        "replacement": ".when(Boolean(machine), el => el.child(div().text_size(10).font_family(spiderProps().fonts?.paths ?? \"JetBrains Mono\").text_color(t.dim).child(machine)))"
+        "replacement": ".when(Boolean(machine), el => el.child(div().text_size(10).font_family(spiderProps().fonts?.paths ?? \"CaskaydiaCove Nerd Font\").text_color(t.dim).child(machine)))"
       },
       {
         "id": "mono-child-name",
         "anchor": ".child(div().flex_1().truncate().text_color(on ? t.foreground : t.muted)",
-        "replacement": ".child(div().flex_1().truncate().font_family(spiderProps().fonts?.paths ?? \"JetBrains Mono\").text_color(on ? t.foreground : t.muted)"
+        "replacement": ".child(div().flex_1().truncate().font_family(spiderProps().fonts?.paths ?? \"CaskaydiaCove Nerd Font\").text_color(on ? t.foreground : t.muted)"
       },
       {
         "id": "finished-toggle-method",
@@ -323,7 +323,7 @@
       {
         "id": "agent-name-text",
         "anchor": "    const row = (a, i, subs = []) => {",
-        "replacement": "    const spaceIdentities = assignSpaceIdentities(snapshot.spaces);\n    const spaceIcon = (id, name) => {\n      const identity = spaceIdentities.get(id);\n      return svg(`mods/spider-agents/space-${identity.shape}.svg`).size(14).flex_none().text_color(t.muted).tooltip(name);\n    };\n    const nameText = (name, idle) => div().min_w(0).max_w(200).truncate().font_family(spiderProps().fonts?.paths ?? \"JetBrains Mono\").text_color(idle ? t.muted : t.foreground).child(name);\n    const row = (a, i, subs = [], groupLine = null) => {"
+        "replacement": "    const spaceIdentities = assignSpaceIdentities(snapshot.spaces);\n    const spaceIcon = (id, name) => {\n      const identity = spaceIdentities.get(id);\n      return svg(`mods/spider-agents/space-${identity.shape}.svg`).size(14).flex_none().text_color(t.muted).tooltip(name);\n    };\n    const nameText = (name, idle) => div().min_w(0).max_w(200).truncate().font_family(spiderProps().fonts?.paths ?? \"CaskaydiaCove Nerd Font\").text_color(idle ? t.muted : t.foreground).child(name);\n    const row = (a, i, subs = [], groupLine = null) => {"
       },
       {
         "id": "priority-name-text",
@@ -430,12 +430,12 @@
       {
         "id": "mono-space-name",
         "anchor": ".child(div().flex_shrink(0).max_w(150).truncate().text_color(t.foreground).child(w.name))",
-        "replacement": ".child(div().flex_shrink(0).max_w(150).truncate().font_family(props()?.fonts?.paths ?? \"JetBrains Mono\").text_color(t.foreground).child(w.name))"
+        "replacement": ".child(div().flex_shrink(0).max_w(150).truncate().font_family(props()?.fonts?.paths ?? \"CaskaydiaCove Nerd Font\").text_color(t.foreground).child(w.name))"
       },
       {
         "id": "mono-machine-name",
         "anchor": ".when(!collapsed, el => el.child(div().flex_1().truncate().child(m ?? \"This computer\"))",
-        "replacement": ".when(!collapsed, el => el.child(div().relative().top(-1).flex_1().truncate().when(Boolean(m), el => el.font_family(props()?.fonts?.paths ?? \"JetBrains Mono\")).child(m ?? props()?.localMachineName ?? \"(unknown machine)\"))"
+        "replacement": ".when(!collapsed, el => el.child(div().relative().top(-1).flex_1().truncate().when(Boolean(m), el => el.font_family(props()?.fonts?.paths ?? \"CaskaydiaCove Nerd Font\")).child(m ?? props()?.localMachineName ?? \"(unknown machine)\"))"
       },
       {
         "id": "space-identity",
@@ -517,7 +517,7 @@
       {
         "id": "style-2",
         "anchor": ".child(div().flex_1().truncate().text_color(t.dim).child(folder(p.cwd)))",
-        "replacement": ".when(Boolean(spiderParent), el => el.child(div().flex_none().min_w(0).max_w(180).truncate().px(8).h(18).flex().items_center().gap(4).rounded(999).bg(parentPill?.background ?? \"#ffffff14\").font_family(mono).text_size(11).text_color(parentPill?.text ?? t.muted ?? t.dim).tooltip(`Started by ${spiderParent}`).child(svg(\"mods/spider-agents/corner-up-left.svg\").size(11).flex_none().text_color(parentPill?.text ?? t.muted ?? t.dim)).child(spiderParent)))\n      // The cwd is cut in the middle to fit the measured width (about 7 px per monospace character); the full path shows on hover.\n      .child(spiderKind === \"subagent-viewer\" ? div().flex_1() : div().id(\"spider-path\").flex_1().min_w(0).overflow_hidden().whitespace_nowrap().text_ellipsis_middle().font_family(props()?.pathFont ?? \"JetBrains Mono\").text_size(11.5).text_color(t.dim).tooltip(folder(p.cwd))\n        .on_size_change((size, cx) => { if (size.width !== this.spiderPathWidth) { this.spiderPathWidth = size.width; cx.notify(); } })\n        .child(middlePath(folder(p.cwd), this.spiderPathWidth === undefined ? 80 : Math.max(1, Math.floor(this.spiderPathWidth / 7)))))"
+        "replacement": ".when(Boolean(spiderParent), el => el.child(div().flex_none().min_w(0).max_w(180).truncate().px(8).h(18).flex().items_center().gap(4).rounded(999).bg(parentPill?.background ?? \"#ffffff14\").font_family(mono).text_size(11).text_color(parentPill?.text ?? t.muted ?? t.dim).tooltip(`Started by ${spiderParent}`).child(svg(\"mods/spider-agents/corner-up-left.svg\").size(11).flex_none().text_color(parentPill?.text ?? t.muted ?? t.dim)).child(spiderParent)))\n      // The cwd is cut in the middle to fit the measured width (about 7 px per monospace character); the full path shows on hover.\n      .child(spiderKind === \"subagent-viewer\" ? div().flex_1() : div().id(\"spider-path\").flex_1().min_w(0).overflow_hidden().whitespace_nowrap().text_ellipsis_middle().font_family(props()?.pathFont ?? \"CaskaydiaCove Nerd Font\").text_size(11.5).text_color(t.dim).tooltip(folder(p.cwd))\n        .on_size_change((size, cx) => { if (size.width !== this.spiderPathWidth) { this.spiderPathWidth = size.width; cx.notify(); } })\n        .child(middlePath(folder(p.cwd), this.spiderPathWidth === undefined ? 80 : Math.max(1, Math.floor(this.spiderPathWidth / 7)))))"
       },
       {
         "id": "style-3",
@@ -542,7 +542,7 @@
       {
         "id": "spider-header-facts",
         "anchor": "    const pic = icon(p.program, 14, t.dim);",
-        "replacement": "    const spiderLabels = props()?.labelContract?.labels ?? {};\n    const spiderTerminals = terminals();\n    const own = spiderTerminals.find((x) => x.address === p.terminal)?.labels ?? {};\n    const spiderOwnerAlias = null;\n    const spiderKind = own[spiderLabels.kind ?? \"spider.kind\"];\n    const spiderRow = [\"subagent-viewer\", \"remote-observer\", \"remote-console\"].includes(spiderKind);\n    const spiderParent = spiderRow ? own[spiderLabels.parentName ?? \"spider.parent-name\"] ?? null : null;\n    // hc only takes slug names; the readable name rides on a display-only label.\n    const spiderDisplay = own[spiderLabels.displayName ?? \"spider.display-name\"];\n    const spiderName = spiderDisplay ? spiderDisplay : spiderRow ? (name.replace(/(?:\\s*\\u00b7\\s*)?\\b(?:viewer|observer|console)\\b(?:\\s*\\u00b7\\s*)?/gi, \" \").trim() || name) : name;\n    const mono = props()?.pathFont ?? \"JetBrains Mono\";\n    const sessionName = spiderRow ? null : piSessionName(p.title);\n    const pillName = sessionName ?? (spiderKind === \"subagent-viewer\" ? spiderName : null);\n    const paneIsPi = !spiderRow && (p.app?.toLowerCase() === \"pi\" || (p.program?.key ?? p.program?.name)?.toLowerCase() === \"pi\" || Boolean(sessionName));\n    const sessionId = own[spiderLabels.session ?? \"spider.session\"];\n    const namePill = pillName ? identityPill(pillName, t, paneIsPi ? { labels: own, sessionId } : undefined) : null;\n    const ownerTerminal = own[spiderLabels.ownerTerminal ?? \"spider.owner-terminal\"];\n    const ownerCore = own[spiderLabels.ownerCore ?? \"spider.owner-core\"];\n    const parentAddress = ownerTerminal?.split(\"/\").at(-1);\n    const parent = spiderKind === \"subagent-viewer\" && spiderParent && parentAddress && sessionId\n      ? spiderTerminals.find(x => x.address === (spiderOwnerAlias ? spiderOwnerAlias + \"/\" + parentAddress : ownerTerminal)\n        || ownerCore && x.address === ownerCore + \"/\" + parentAddress) : null;\n    const parentPill = spiderParent ? identityPill(spiderParent, t, spiderKind === \"subagent-viewer\" ? { labels: parent?.labels, sessionId } : undefined) : null;\n    const pic = icon(p.program, 14, t.dim, spiderKind);"
+        "replacement": "    const spiderLabels = props()?.labelContract?.labels ?? {};\n    const spiderTerminals = terminals();\n    const own = spiderTerminals.find((x) => x.address === p.terminal)?.labels ?? {};\n    const spiderOwnerAlias = null;\n    const spiderKind = own[spiderLabels.kind ?? \"spider.kind\"];\n    const spiderRow = [\"subagent-viewer\", \"remote-observer\", \"remote-console\"].includes(spiderKind);\n    const spiderParent = spiderRow ? own[spiderLabels.parentName ?? \"spider.parent-name\"] ?? null : null;\n    // hc only takes slug names; the readable name rides on a display-only label.\n    const spiderDisplay = own[spiderLabels.displayName ?? \"spider.display-name\"];\n    const spiderName = spiderDisplay ? spiderDisplay : spiderRow ? (name.replace(/(?:\\s*\\u00b7\\s*)?\\b(?:viewer|observer|console)\\b(?:\\s*\\u00b7\\s*)?/gi, \" \").trim() || name) : name;\n    const mono = props()?.pathFont ?? \"CaskaydiaCove Nerd Font\";\n    const sessionName = spiderRow ? null : piSessionName(p.title);\n    const pillName = sessionName ?? (spiderKind === \"subagent-viewer\" ? spiderName : null);\n    const paneIsPi = !spiderRow && (p.app?.toLowerCase() === \"pi\" || (p.program?.key ?? p.program?.name)?.toLowerCase() === \"pi\" || Boolean(sessionName));\n    const sessionId = own[spiderLabels.session ?? \"spider.session\"];\n    const namePill = pillName ? identityPill(pillName, t, paneIsPi ? { labels: own, sessionId } : undefined) : null;\n    const ownerTerminal = own[spiderLabels.ownerTerminal ?? \"spider.owner-terminal\"];\n    const ownerCore = own[spiderLabels.ownerCore ?? \"spider.owner-core\"];\n    const parentAddress = ownerTerminal?.split(\"/\").at(-1);\n    const parent = spiderKind === \"subagent-viewer\" && spiderParent && parentAddress && sessionId\n      ? spiderTerminals.find(x => x.address === (spiderOwnerAlias ? spiderOwnerAlias + \"/\" + parentAddress : ownerTerminal)\n        || ownerCore && x.address === ownerCore + \"/\" + parentAddress) : null;\n    const parentPill = spiderParent ? identityPill(spiderParent, t, spiderKind === \"subagent-viewer\" ? { labels: parent?.labels, sessionId } : undefined) : null;\n    const pic = icon(p.program, 14, t.dim, spiderKind);"
       },
       {
         "id": "spider-header-name",
@@ -865,7 +865,7 @@
           {
             "id": "style-2",
             "anchor": "    if (a.status === \"blocked\" && compact) ",
-            "replacement": "    const core = a.status === \"blocked\" ? (this.spiderRenderSnapshot?.terminals ?? terminals()).find((x) => x?.address === a.address) : null;\n    const coreState = core && (typeof core.status === \"string\" ? core.status : core.status?.state);\n    if (a.status === \"error\" || coreState === \"error\") {\n      const red = t.ansi1, label = a.outcome ?? (compact ? null : \"Error\");\n      return h_flex().flex_none().gap(4).items_center().tooltip(a.outcome ?? \"Failed\")\n        .when(Boolean(label), el => el.child(div().font_family(spiderProps().fonts?.paths ?? \"JetBrains Mono\").text_size(10.5).text_color(red).child(label)))\n        .child(svg(\"mods/workspace-chrome/x.svg\").size(12).mx(1).flex_none().text_color(red));\n    }\n    if (a.status === \"done\") return svg(\"mods/workspace-chrome/check.svg\").size(12).mx(1).flex_none().text_color(t.dim);\n    if (a.status === \"blocked\" && compact) ",
+            "replacement": "    const core = a.status === \"blocked\" ? (this.spiderRenderSnapshot?.terminals ?? terminals()).find((x) => x?.address === a.address) : null;\n    const coreState = core && (typeof core.status === \"string\" ? core.status : core.status?.state);\n    if (a.status === \"error\" || coreState === \"error\") {\n      const red = t.ansi1, label = a.outcome ?? (compact ? null : \"Error\");\n      return h_flex().flex_none().gap(4).items_center().tooltip(a.outcome ?? \"Failed\")\n        .when(Boolean(label), el => el.child(div().font_family(spiderProps().fonts?.paths ?? \"CaskaydiaCove Nerd Font\").text_size(10.5).text_color(red).child(label)))\n        .child(svg(\"mods/workspace-chrome/x.svg\").size(12).mx(1).flex_none().text_color(red));\n    }\n    if (a.status === \"done\") return svg(\"mods/workspace-chrome/check.svg\").size(12).mx(1).flex_none().text_color(t.dim);\n    if (a.status === \"blocked\" && compact) ",
             "file": "main.js"
           },
           {
@@ -1045,19 +1045,19 @@
           {
             "id": "mono-agent-name",
             "anchor": ".child(div().min_w(0).max_w(full && more ? 120 : 200).truncate().text_color(idle ? t.muted : t.foreground).child(name))",
-            "replacement": ".child(full && more ? (spaceIdentities.has(a.space) ? spaceIcon(a.space, a.space_name) : div().min_w(0).max_w(120).truncate().font_family(spiderProps().fonts?.paths ?? \"JetBrains Mono\").text_color(idle ? t.muted : t.foreground).child(name)) : nameText(name, idle))",
+            "replacement": ".child(full && more ? (spaceIdentities.has(a.space) ? spaceIcon(a.space, a.space_name) : div().min_w(0).max_w(120).truncate().font_family(spiderProps().fonts?.paths ?? \"CaskaydiaCove Nerd Font\").text_color(idle ? t.muted : t.foreground).child(name)) : nameText(name, idle))",
             "file": "main.js"
           },
           {
             "id": "mono-machine",
             "anchor": ".when(Boolean(machine), el => el.child(div().text_size(10).text_color(t.dim).child(machine)))",
-            "replacement": ".when(Boolean(machine), el => el.child(div().text_size(10).font_family(spiderProps().fonts?.paths ?? \"JetBrains Mono\").text_color(t.dim).child(machine)))",
+            "replacement": ".when(Boolean(machine), el => el.child(div().text_size(10).font_family(spiderProps().fonts?.paths ?? \"CaskaydiaCove Nerd Font\").text_color(t.dim).child(machine)))",
             "file": "main.js"
           },
           {
             "id": "mono-child-name",
             "anchor": ".child(div().flex_1().truncate().text_color(on ? t.foreground : t.muted)",
-            "replacement": ".child(div().flex_1().truncate().font_family(spiderProps().fonts?.paths ?? \"JetBrains Mono\").text_color(on ? t.foreground : t.muted)",
+            "replacement": ".child(div().flex_1().truncate().font_family(spiderProps().fonts?.paths ?? \"CaskaydiaCove Nerd Font\").text_color(on ? t.foreground : t.muted)",
             "file": "main.js"
           },
           {
@@ -1135,7 +1135,7 @@
           {
             "id": "agent-name-text",
             "anchor": "    const row = (a, i, subs = []) => {",
-            "replacement": "    const spaceIdentities = assignSpaceIdentities(snapshot.spaces);\n    const spaceIcon = (id, name) => {\n      const identity = spaceIdentities.get(id);\n      return svg(`mods/spider-agents/space-${identity.shape}.svg`).size(14).flex_none().text_color(t.muted).tooltip(name);\n    };\n    const nameText = (name, idle) => div().min_w(0).max_w(200).truncate().font_family(spiderProps().fonts?.paths ?? \"JetBrains Mono\").text_color(idle ? t.muted : t.foreground).child(name);\n    const row = (a, i, subs = [], groupLine = null) => {",
+            "replacement": "    const spaceIdentities = assignSpaceIdentities(snapshot.spaces);\n    const spaceIcon = (id, name) => {\n      const identity = spaceIdentities.get(id);\n      return svg(`mods/spider-agents/space-${identity.shape}.svg`).size(14).flex_none().text_color(t.muted).tooltip(name);\n    };\n    const nameText = (name, idle) => div().min_w(0).max_w(200).truncate().font_family(spiderProps().fonts?.paths ?? \"CaskaydiaCove Nerd Font\").text_color(idle ? t.muted : t.foreground).child(name);\n    const row = (a, i, subs = [], groupLine = null) => {",
             "file": "main.js"
           },
           {
@@ -1291,8 +1291,8 @@
           {
             "id": "a-agents-child-machine-name",
             "file": "main.js",
-            "anchor": "/* spider-look:mono-child-name */.child(div().flex_1().truncate().font_family(spiderProps().fonts?.paths ?? \"JetBrains Mono\").text_color(on ? t.foreground : t.muted)/* spider-look:child-details */.child(k.name || k.template || k.program?.name || k.address).tooltip([k.description, k.outcome, k.retained ? \"Saved output\" : null, k.completeness === \"unknown\" ? \"Output completeness unknown\" : null, !k.action ? \"No live endpoint\" : null, k.originalAddress].filter(Boolean).join(\" · \")))",
-            "replacement": "/* spider-look:mono-child-name */.when(k.kind !== \"console\", el => el.child(div().flex_1().truncate().font_family(spiderProps().fonts?.paths ?? \"JetBrains Mono\").text_color(on ? t.foreground : t.muted)/* spider-look:child-details */.child(k.name || k.template || k.program?.name || k.address).tooltip([k.description, k.outcome, k.retained ? \"Saved output\" : null, k.completeness === \"unknown\" ? \"Output completeness unknown\" : null, !k.action ? \"No live endpoint\" : null, k.originalAddress].filter(Boolean).join(\" · \"))))\n      .when(k.kind === \"console\", el => el.tooltip(\"Console on \" + (k.machine || (spiderProps().localMachineName ?? \"(unknown machine)\"))).accessibility_label(\"Console on \" + (k.machine || (spiderProps().localMachineName ?? \"(unknown machine)\"))))"
+            "anchor": "/* spider-look:mono-child-name */.child(div().flex_1().truncate().font_family(spiderProps().fonts?.paths ?? \"CaskaydiaCove Nerd Font\").text_color(on ? t.foreground : t.muted)/* spider-look:child-details */.child(k.name || k.template || k.program?.name || k.address).tooltip([k.description, k.outcome, k.retained ? \"Saved output\" : null, k.completeness === \"unknown\" ? \"Output completeness unknown\" : null, !k.action ? \"No live endpoint\" : null, k.originalAddress].filter(Boolean).join(\" · \")))",
+            "replacement": "/* spider-look:mono-child-name */.when(k.kind !== \"console\", el => el.child(div().flex_1().truncate().font_family(spiderProps().fonts?.paths ?? \"CaskaydiaCove Nerd Font\").text_color(on ? t.foreground : t.muted)/* spider-look:child-details */.child(k.name || k.template || k.program?.name || k.address).tooltip([k.description, k.outcome, k.retained ? \"Saved output\" : null, k.completeness === \"unknown\" ? \"Output completeness unknown\" : null, !k.action ? \"No live endpoint\" : null, k.originalAddress].filter(Boolean).join(\" · \"))))\n      .when(k.kind === \"console\", el => el.tooltip(\"Console on \" + (k.machine || (spiderProps().localMachineName ?? \"(unknown machine)\"))).accessibility_label(\"Console on \" + (k.machine || (spiderProps().localMachineName ?? \"(unknown machine)\"))))"
           },
           {
             "id": "a-agents-child-machine",
@@ -1443,7 +1443,7 @@
           {
             "id": "mono-space-name",
             "anchor": ".child(div().flex_shrink(0).max_w(150).truncate().text_color(t.foreground).child(w.name))",
-            "replacement": ".child(div().flex_shrink(0).max_w(150).truncate().font_family(props()?.fonts?.paths ?? \"JetBrains Mono\").text_color(t.foreground).child(w.name))",
+            "replacement": ".child(div().flex_shrink(0).max_w(150).truncate().font_family(props()?.fonts?.paths ?? \"CaskaydiaCove Nerd Font\").text_color(t.foreground).child(w.name))",
             "file": "main.js"
           },
           {
@@ -1571,7 +1571,7 @@
           {
             "id": "style-2",
             "anchor": ".child(div().flex_1().truncate().text_color(t.dim).child(folder(p.cwd)))",
-            "replacement": ".when(Boolean(spiderParent), el => el.child(div().flex_none().min_w(0).max_w(180).truncate().px(8).h(18).flex().items_center().gap(4).rounded(999).bg(parentPill?.background ?? \"#ffffff14\").font_family(mono).text_size(11).text_color(parentPill?.text ?? t.muted ?? t.dim).tooltip(`Started by ${spiderParent}`).child(svg(\"mods/spider-agents/corner-up-left.svg\").size(11).flex_none().text_color(parentPill?.text ?? t.muted ?? t.dim)).child(spiderParent)))\n      // The cwd is cut in the middle to fit the measured width (about 7 px per monospace character); the full path shows on hover.\n      .child(spiderKind === \"subagent-viewer\" ? div().flex_1() : div().id(\"spider-path\").flex_1().min_w(0).overflow_hidden().whitespace_nowrap().text_ellipsis_middle().font_family(props()?.pathFont ?? \"JetBrains Mono\").text_size(11.5).text_color(t.dim).tooltip(folder(p.cwd))\n        .on_size_change((size, cx) => { if (size.width !== this.spiderPathWidth) { this.spiderPathWidth = size.width; cx.notify(); } })\n        .child(middlePath(folder(p.cwd), this.spiderPathWidth === undefined ? 80 : Math.max(1, Math.floor(this.spiderPathWidth / 7)))))",
+            "replacement": ".when(Boolean(spiderParent), el => el.child(div().flex_none().min_w(0).max_w(180).truncate().px(8).h(18).flex().items_center().gap(4).rounded(999).bg(parentPill?.background ?? \"#ffffff14\").font_family(mono).text_size(11).text_color(parentPill?.text ?? t.muted ?? t.dim).tooltip(`Started by ${spiderParent}`).child(svg(\"mods/spider-agents/corner-up-left.svg\").size(11).flex_none().text_color(parentPill?.text ?? t.muted ?? t.dim)).child(spiderParent)))\n      // The cwd is cut in the middle to fit the measured width (about 7 px per monospace character); the full path shows on hover.\n      .child(spiderKind === \"subagent-viewer\" ? div().flex_1() : div().id(\"spider-path\").flex_1().min_w(0).overflow_hidden().whitespace_nowrap().text_ellipsis_middle().font_family(props()?.pathFont ?? \"CaskaydiaCove Nerd Font\").text_size(11.5).text_color(t.dim).tooltip(folder(p.cwd))\n        .on_size_change((size, cx) => { if (size.width !== this.spiderPathWidth) { this.spiderPathWidth = size.width; cx.notify(); } })\n        .child(middlePath(folder(p.cwd), this.spiderPathWidth === undefined ? 80 : Math.max(1, Math.floor(this.spiderPathWidth / 7)))))",
             "file": "main.js"
           },
           {
@@ -1601,7 +1601,7 @@
           {
             "id": "spider-header-facts",
             "anchor": "    const pic = icon(p.program, 14, t.dim);",
-            "replacement": "    const spiderLabels = props()?.labelContract?.labels ?? {};\n    const spiderTerminals = terminals();\n    const own = spiderTerminals.find((x) => x.address === p.terminal)?.labels ?? {};\n    const spiderOwnerAlias = null;\n    const spiderKind = own[spiderLabels.kind ?? \"spider.kind\"];\n    const spiderRow = [\"subagent-viewer\", \"remote-observer\", \"remote-console\"].includes(spiderKind);\n    const spiderParent = spiderRow ? own[spiderLabels.parentName ?? \"spider.parent-name\"] ?? null : null;\n    // hc only takes slug names; the readable name rides on a display-only label.\n    const spiderDisplay = own[spiderLabels.displayName ?? \"spider.display-name\"];\n    const spiderName = spiderDisplay ? spiderDisplay : spiderRow ? (name.replace(/(?:\\s*\\u00b7\\s*)?\\b(?:viewer|observer|console)\\b(?:\\s*\\u00b7\\s*)?/gi, \" \").trim() || name) : name;\n    const mono = props()?.pathFont ?? \"JetBrains Mono\";\n    const sessionName = spiderRow ? null : piSessionName(p.title);\n    const pillName = sessionName ?? (spiderKind === \"subagent-viewer\" ? spiderName : null);\n    const paneIsPi = !spiderRow && (p.app?.toLowerCase() === \"pi\" || (p.program?.key ?? p.program?.name)?.toLowerCase() === \"pi\" || Boolean(sessionName));\n    const sessionId = own[spiderLabels.session ?? \"spider.session\"];\n    const namePill = pillName ? identityPill(pillName, t, paneIsPi ? { labels: own, sessionId } : undefined) : null;\n    const ownerTerminal = own[spiderLabels.ownerTerminal ?? \"spider.owner-terminal\"];\n    const ownerCore = own[spiderLabels.ownerCore ?? \"spider.owner-core\"];\n    const parentAddress = ownerTerminal?.split(\"/\").at(-1);\n    const parent = spiderKind === \"subagent-viewer\" && spiderParent && parentAddress && sessionId\n      ? spiderTerminals.find(x => x.address === (spiderOwnerAlias ? spiderOwnerAlias + \"/\" + parentAddress : ownerTerminal)\n        || ownerCore && x.address === ownerCore + \"/\" + parentAddress) : null;\n    const parentPill = spiderParent ? identityPill(spiderParent, t, spiderKind === \"subagent-viewer\" ? { labels: parent?.labels, sessionId } : undefined) : null;\n    const pic = icon(p.program, 14, t.dim, spiderKind);",
+            "replacement": "    const spiderLabels = props()?.labelContract?.labels ?? {};\n    const spiderTerminals = terminals();\n    const own = spiderTerminals.find((x) => x.address === p.terminal)?.labels ?? {};\n    const spiderOwnerAlias = null;\n    const spiderKind = own[spiderLabels.kind ?? \"spider.kind\"];\n    const spiderRow = [\"subagent-viewer\", \"remote-observer\", \"remote-console\"].includes(spiderKind);\n    const spiderParent = spiderRow ? own[spiderLabels.parentName ?? \"spider.parent-name\"] ?? null : null;\n    // hc only takes slug names; the readable name rides on a display-only label.\n    const spiderDisplay = own[spiderLabels.displayName ?? \"spider.display-name\"];\n    const spiderName = spiderDisplay ? spiderDisplay : spiderRow ? (name.replace(/(?:\\s*\\u00b7\\s*)?\\b(?:viewer|observer|console)\\b(?:\\s*\\u00b7\\s*)?/gi, \" \").trim() || name) : name;\n    const mono = props()?.pathFont ?? \"CaskaydiaCove Nerd Font\";\n    const sessionName = spiderRow ? null : piSessionName(p.title);\n    const pillName = sessionName ?? (spiderKind === \"subagent-viewer\" ? spiderName : null);\n    const paneIsPi = !spiderRow && (p.app?.toLowerCase() === \"pi\" || (p.program?.key ?? p.program?.name)?.toLowerCase() === \"pi\" || Boolean(sessionName));\n    const sessionId = own[spiderLabels.session ?? \"spider.session\"];\n    const namePill = pillName ? identityPill(pillName, t, paneIsPi ? { labels: own, sessionId } : undefined) : null;\n    const ownerTerminal = own[spiderLabels.ownerTerminal ?? \"spider.owner-terminal\"];\n    const ownerCore = own[spiderLabels.ownerCore ?? \"spider.owner-core\"];\n    const parentAddress = ownerTerminal?.split(\"/\").at(-1);\n    const parent = spiderKind === \"subagent-viewer\" && spiderParent && parentAddress && sessionId\n      ? spiderTerminals.find(x => x.address === (spiderOwnerAlias ? spiderOwnerAlias + \"/\" + parentAddress : ownerTerminal)\n        || ownerCore && x.address === ownerCore + \"/\" + parentAddress) : null;\n    const parentPill = spiderParent ? identityPill(spiderParent, t, spiderKind === \"subagent-viewer\" ? { labels: parent?.labels, sessionId } : undefined) : null;\n    const pic = icon(p.program, 14, t.dim, spiderKind);",
             "file": "main.js"
           },
           {
@@ -1811,7 +1811,7 @@
           "sourceMod": "picker",
           "sourceFile": "main.js",
           "sourceHash": "6dfde109b9321e8bc7f0e081db964960195748915eb7ff73e75688dd853b6dc3",
-          "outputHash": "c89929f1856f32dbff919210d52059a6300766c2f4695a446a4ab2b17657c624",
+          "outputHash": "8a8ca69cc04e49c354f213a384d30eb9a1a4de5deb078e4360b5f8abcf29b619",
           "asset": "picker/main.js"
         },
         {
@@ -1834,14 +1834,14 @@
         }
       ],
       "outputHashes": {
-        "agents/main.js": "563c687153c80b93be18bae404dbbb3d2ef321c98658fc7a051fd8317f9925d1",
+        "agents/main.js": "38498be1b323c65ccf259dce7f185911920cb4036f92d5b28829514679a610e6",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
         "menu/main.js": "f9c0799068984fe289df2b8aa50231435977c7269ee15cea4544d52f31d3bd25",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
         "new-menu/main.js": "394ec4218f24263735083b90dc7a7c5f607ab58f9a7a74b823707509e806cb1a",
         "new-menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
         "pane/close.svg": "532eb25ce41976594b69b3735e1e2f892f18f39288da7e420832b9ee66dc4ff6",
-        "pane/main.js": "449417957c71bb46e3a8cb06e6f75a2e2f906c3d7f5a48f172c972ae7d7f9bb4",
+        "pane/main.js": "c55de7ad35bfb8286a78845a8afd8707ac7653302c14624c6d400c62051b1afa",
         "pane/mod.json": "a10f79e972a197d0d51b37009180ac0e5518add50d601844b73cfb06539e2989",
         "pane/split-down.svg": "a9cbd394b0fe8bbb1881480dfb84072c2493f85e335b0b4c7de94b53d4a10d69",
         "pane/split-right.svg": "55b7bb600aad8463103f8848219ca8bcdc4cc620cdcb52325dde007f8275a637",
@@ -1849,7 +1849,7 @@
         "pane/zoom.svg": "e2d29d06235819c0b617029291adc8a9f4d31dc59264a50e97e55470e9ad2823",
         "picker/main.js": "6dfde109b9321e8bc7f0e081db964960195748915eb7ff73e75688dd853b6dc3",
         "picker/mod.json": "ca186ee1f13241f1f9b8facf092138214ca840a6a4d2865618a21934ffcda34d",
-        "spaces/main.js": "4a50e2d10d067f5e0d432a2c6fc7ea03edacf2852dd771e56f52d25ccaab531a",
+        "spaces/main.js": "86fb1b57b1356b6e32f3d1e3dae535f0409ccf24e975f3c65b8e6ef5813784d9",
         "spaces/mod.json": "8357ce89d375376872b6db414b9555b26936b2e9d61e44275dc2e2bfe2a5783e",
         "tabs/main.js": "3d4c39cd0b76d0bc989e2df1ed2c2e3deb031cfed3e7de7e73a95d89ee71b141",
         "tabs/mod.json": "bd2a09edf56933dd318e75ce134b2c48aed56010b825f3c936f92a995e686c4d",
@@ -1892,7 +1892,7 @@
         "workspace-chrome/square.svg": "e475514f8a336eaa799db562ec89a87eacc5e9202c1b1f0e0ab387b6334b0d1b",
         "workspace-chrome/terminal.svg": "a6f93e62a6ec412e6a214849be5b566cd21cff81d5570891c2e04e96c4dd964e",
         "workspace-chrome/x.svg": "c1e53fc9bbe1a0a0b8183bcacf5ab7dbf160fd1f082594de3dcbba1cd5a71614",
-        "spider-picker/main.js": "c89929f1856f32dbff919210d52059a6300766c2f4695a446a4ab2b17657c624",
+        "spider-picker/main.js": "8a8ca69cc04e49c354f213a384d30eb9a1a4de5deb078e4360b5f8abcf29b619",
         "spider-picker/mod.json": "8250cbc0abca573439818f00293abf999b4e516984d1dcae6ff7dccb978ef355"
       },
       "markers": {
@@ -2174,7 +2174,7 @@
           {
             "id": "mono-space-name",
             "anchor": ".child(div().flex_initial().min_w(SIDE_MIN).truncate().text_color(t.foreground).child(w.name))",
-            "replacement": ".child(div().flex_initial().min_w(SIDE_MIN).font_family(props()?.fonts?.paths ?? \"JetBrains Mono\").truncate().text_color(t.foreground).child(w.name))",
+            "replacement": ".child(div().flex_initial().min_w(SIDE_MIN).font_family(props()?.fonts?.paths ?? \"CaskaydiaCove Nerd Font\").truncate().text_color(t.foreground).child(w.name))",
             "file": "main.js"
           }
         ],
@@ -2351,7 +2351,7 @@
           {
             "id": "style-2",
             "anchor": "    if (a.status === \"blocked\" && compact) ",
-            "replacement": "    const core = a.status === \"blocked\" ? (this.spiderRenderSnapshot?.terminals ?? terminals()).find((x) => x?.address === a.address) : null;\n    const coreState = core && (typeof core.status === \"string\" ? core.status : core.status?.state);\n    if (a.status === \"error\" || coreState === \"error\") {\n      const red = t.ansi1, label = a.outcome ?? (compact ? null : \"Error\");\n      return h_flex().flex_none().gap(4).items_center().tooltip(a.outcome ?? \"Failed\")\n        .when(Boolean(label), el => el.child(div().font_family(spiderProps().fonts?.paths ?? \"JetBrains Mono\").text_size(10.5).text_color(red).child(label)))\n        .child(svg(\"mods/workspace-chrome/x.svg\").size(12).mx(1).flex_none().text_color(red));\n    }\n    if (a.status === \"done\") return svg(\"mods/workspace-chrome/check.svg\").size(12).mx(1).flex_none().text_color(t.dim);\n    if (a.status === \"blocked\" && compact) ",
+            "replacement": "    const core = a.status === \"blocked\" ? (this.spiderRenderSnapshot?.terminals ?? terminals()).find((x) => x?.address === a.address) : null;\n    const coreState = core && (typeof core.status === \"string\" ? core.status : core.status?.state);\n    if (a.status === \"error\" || coreState === \"error\") {\n      const red = t.ansi1, label = a.outcome ?? (compact ? null : \"Error\");\n      return h_flex().flex_none().gap(4).items_center().tooltip(a.outcome ?? \"Failed\")\n        .when(Boolean(label), el => el.child(div().font_family(spiderProps().fonts?.paths ?? \"CaskaydiaCove Nerd Font\").text_size(10.5).text_color(red).child(label)))\n        .child(svg(\"mods/workspace-chrome/x.svg\").size(12).mx(1).flex_none().text_color(red));\n    }\n    if (a.status === \"done\") return svg(\"mods/workspace-chrome/check.svg\").size(12).mx(1).flex_none().text_color(t.dim);\n    if (a.status === \"blocked\" && compact) ",
             "file": "main.js"
           },
           {
@@ -2531,19 +2531,19 @@
           {
             "id": "mono-agent-name",
             "anchor": ".child(div().min_w(0).max_w(full && more ? 120 : 200).truncate().text_color(idle ? t.muted : t.foreground).child(name))",
-            "replacement": ".child(full && more ? (spaceIdentities.has(a.space) ? spaceIcon(a.space, a.space_name) : div().min_w(0).max_w(120).truncate().font_family(spiderProps().fonts?.paths ?? \"JetBrains Mono\").text_color(idle ? t.muted : t.foreground).child(name)) : nameText(name, idle))",
+            "replacement": ".child(full && more ? (spaceIdentities.has(a.space) ? spaceIcon(a.space, a.space_name) : div().min_w(0).max_w(120).truncate().font_family(spiderProps().fonts?.paths ?? \"CaskaydiaCove Nerd Font\").text_color(idle ? t.muted : t.foreground).child(name)) : nameText(name, idle))",
             "file": "main.js"
           },
           {
             "id": "mono-machine",
             "anchor": ".when(Boolean(machine), el => el.child(div().text_size(10).text_color(t.dim).child(machine)))",
-            "replacement": ".when(Boolean(machine), el => el.child(div().text_size(10).font_family(spiderProps().fonts?.paths ?? \"JetBrains Mono\").text_color(t.dim).child(machine)))",
+            "replacement": ".when(Boolean(machine), el => el.child(div().text_size(10).font_family(spiderProps().fonts?.paths ?? \"CaskaydiaCove Nerd Font\").text_color(t.dim).child(machine)))",
             "file": "main.js"
           },
           {
             "id": "mono-child-name",
             "anchor": ".child(div().flex_1().truncate().text_color(on ? t.foreground : t.muted)",
-            "replacement": ".child(div().flex_1().truncate().font_family(spiderProps().fonts?.paths ?? \"JetBrains Mono\").text_color(on ? t.foreground : t.muted)",
+            "replacement": ".child(div().flex_1().truncate().font_family(spiderProps().fonts?.paths ?? \"CaskaydiaCove Nerd Font\").text_color(on ? t.foreground : t.muted)",
             "file": "main.js"
           },
           {
@@ -2621,7 +2621,7 @@
           {
             "id": "agent-name-text",
             "anchor": "    const row = (a, i, subs = []) => {",
-            "replacement": "    const spaceIdentities = assignSpaceIdentities(snapshot.spaces);\n    const spaceIcon = (id, name) => {\n      const identity = spaceIdentities.get(id);\n      return svg(`mods/spider-agents/space-${identity.shape}.svg`).size(14).flex_none().text_color(t.muted).tooltip(name);\n    };\n    const nameText = (name, idle) => div().min_w(0).max_w(200).truncate().font_family(spiderProps().fonts?.paths ?? \"JetBrains Mono\").text_color(idle ? t.muted : t.foreground).child(name);\n    const row = (a, i, subs = [], groupLine = null) => {",
+            "replacement": "    const spaceIdentities = assignSpaceIdentities(snapshot.spaces);\n    const spaceIcon = (id, name) => {\n      const identity = spaceIdentities.get(id);\n      return svg(`mods/spider-agents/space-${identity.shape}.svg`).size(14).flex_none().text_color(t.muted).tooltip(name);\n    };\n    const nameText = (name, idle) => div().min_w(0).max_w(200).truncate().font_family(spiderProps().fonts?.paths ?? \"CaskaydiaCove Nerd Font\").text_color(idle ? t.muted : t.foreground).child(name);\n    const row = (a, i, subs = [], groupLine = null) => {",
             "file": "main.js"
           },
           {
@@ -2783,8 +2783,8 @@
           {
             "id": "a-agents-child-machine-name",
             "file": "main.js",
-            "anchor": "/* spider-look:mono-child-name */.child(div().flex_1().truncate().font_family(spiderProps().fonts?.paths ?? \"JetBrains Mono\").text_color(on ? t.foreground : t.muted)/* spider-look:child-details */.child(k.name || k.template || k.program?.name || k.address).tooltip([k.description, k.outcome, k.retained ? \"Saved output\" : null, k.completeness === \"unknown\" ? \"Output completeness unknown\" : null, !k.action ? \"No live endpoint\" : null, k.originalAddress].filter(Boolean).join(\" · \")))",
-            "replacement": "/* spider-look:mono-child-name */.when(k.kind !== \"console\", el => el.child(div().flex_1().truncate().font_family(spiderProps().fonts?.paths ?? \"JetBrains Mono\").text_color(on ? t.foreground : t.muted)/* spider-look:child-details */.child(k.name || k.template || k.program?.name || k.address).tooltip([k.description, k.outcome, k.retained ? \"Saved output\" : null, k.completeness === \"unknown\" ? \"Output completeness unknown\" : null, !k.action ? \"No live endpoint\" : null, k.originalAddress].filter(Boolean).join(\" · \"))))\n      .when(k.kind === \"console\", el => el.tooltip(\"Console on \" + (k.machine || (spiderProps().localMachineName ?? \"(unknown machine)\"))).accessibility_label(\"Console on \" + (k.machine || (spiderProps().localMachineName ?? \"(unknown machine)\"))))"
+            "anchor": "/* spider-look:mono-child-name */.child(div().flex_1().truncate().font_family(spiderProps().fonts?.paths ?? \"CaskaydiaCove Nerd Font\").text_color(on ? t.foreground : t.muted)/* spider-look:child-details */.child(k.name || k.template || k.program?.name || k.address).tooltip([k.description, k.outcome, k.retained ? \"Saved output\" : null, k.completeness === \"unknown\" ? \"Output completeness unknown\" : null, !k.action ? \"No live endpoint\" : null, k.originalAddress].filter(Boolean).join(\" · \")))",
+            "replacement": "/* spider-look:mono-child-name */.when(k.kind !== \"console\", el => el.child(div().flex_1().truncate().font_family(spiderProps().fonts?.paths ?? \"CaskaydiaCove Nerd Font\").text_color(on ? t.foreground : t.muted)/* spider-look:child-details */.child(k.name || k.template || k.program?.name || k.address).tooltip([k.description, k.outcome, k.retained ? \"Saved output\" : null, k.completeness === \"unknown\" ? \"Output completeness unknown\" : null, !k.action ? \"No live endpoint\" : null, k.originalAddress].filter(Boolean).join(\" · \"))))\n      .when(k.kind === \"console\", el => el.tooltip(\"Console on \" + (k.machine || (spiderProps().localMachineName ?? \"(unknown machine)\"))).accessibility_label(\"Console on \" + (k.machine || (spiderProps().localMachineName ?? \"(unknown machine)\"))))"
           },
           {
             "id": "a-agents-child-machine",
@@ -2941,7 +2941,7 @@
           {
             "id": "mono-space-name",
             "anchor": ".child(div().flex_initial().min_w(SIDE_MIN).truncate().text_color(t.foreground).child(w.name))",
-            "replacement": ".child(div().flex_initial().min_w(SIDE_MIN).font_family(props()?.fonts?.paths ?? \"JetBrains Mono\").truncate().text_color(t.foreground).child(w.name))",
+            "replacement": ".child(div().flex_initial().min_w(SIDE_MIN).font_family(props()?.fonts?.paths ?? \"CaskaydiaCove Nerd Font\").truncate().text_color(t.foreground).child(w.name))",
             "file": "main.js"
           },
           {
@@ -3069,7 +3069,7 @@
           {
             "id": "style-2",
             "anchor": ".child(div().flex_1().truncate().text_color(t.dim).child(folder(p.cwd)))",
-            "replacement": ".when(Boolean(spiderParent), el => el.child(div().flex_none().min_w(0).max_w(180).truncate().px(8).h(18).flex().items_center().gap(4).rounded(999).bg(parentPill?.background ?? \"#ffffff14\").font_family(mono).text_size(11).text_color(parentPill?.text ?? t.muted ?? t.dim).tooltip(`Started by ${spiderParent}`).child(svg(\"mods/spider-agents/corner-up-left.svg\").size(11).flex_none().text_color(parentPill?.text ?? t.muted ?? t.dim)).child(spiderParent)))\n      // The cwd is cut in the middle to fit the measured width (about 7 px per monospace character); the full path shows on hover.\n      .child(spiderKind === \"subagent-viewer\" ? div().flex_1() : div().id(\"spider-path\").flex_1().min_w(0).overflow_hidden().whitespace_nowrap().text_ellipsis_middle().font_family(props()?.pathFont ?? \"JetBrains Mono\").text_size(11.5).text_color(t.dim).tooltip(folder(p.cwd))\n        .on_size_change((size, cx) => { if (size.width !== this.spiderPathWidth) { this.spiderPathWidth = size.width; cx.notify(); } })\n        .child(middlePath(folder(p.cwd), this.spiderPathWidth === undefined ? 80 : Math.max(1, Math.floor(this.spiderPathWidth / 7)))))",
+            "replacement": ".when(Boolean(spiderParent), el => el.child(div().flex_none().min_w(0).max_w(180).truncate().px(8).h(18).flex().items_center().gap(4).rounded(999).bg(parentPill?.background ?? \"#ffffff14\").font_family(mono).text_size(11).text_color(parentPill?.text ?? t.muted ?? t.dim).tooltip(`Started by ${spiderParent}`).child(svg(\"mods/spider-agents/corner-up-left.svg\").size(11).flex_none().text_color(parentPill?.text ?? t.muted ?? t.dim)).child(spiderParent)))\n      // The cwd is cut in the middle to fit the measured width (about 7 px per monospace character); the full path shows on hover.\n      .child(spiderKind === \"subagent-viewer\" ? div().flex_1() : div().id(\"spider-path\").flex_1().min_w(0).overflow_hidden().whitespace_nowrap().text_ellipsis_middle().font_family(props()?.pathFont ?? \"CaskaydiaCove Nerd Font\").text_size(11.5).text_color(t.dim).tooltip(folder(p.cwd))\n        .on_size_change((size, cx) => { if (size.width !== this.spiderPathWidth) { this.spiderPathWidth = size.width; cx.notify(); } })\n        .child(middlePath(folder(p.cwd), this.spiderPathWidth === undefined ? 80 : Math.max(1, Math.floor(this.spiderPathWidth / 7)))))",
             "file": "main.js"
           },
           {
@@ -3099,7 +3099,7 @@
           {
             "id": "spider-header-facts",
             "anchor": "    const pic = icon(p.program, 14, t.dim);",
-            "replacement": "    const spiderLabels = props()?.labelContract?.labels ?? {};\n    const spiderTerminals = terminals();\n    const own = spiderTerminals.find((x) => x.address === p.terminal)?.labels ?? {};\n    const spiderOwnerAlias = null;\n    const spiderKind = own[spiderLabels.kind ?? \"spider.kind\"];\n    const spiderRow = [\"subagent-viewer\", \"remote-observer\", \"remote-console\"].includes(spiderKind);\n    const spiderParent = spiderRow ? own[spiderLabels.parentName ?? \"spider.parent-name\"] ?? null : null;\n    // hc only takes slug names; the readable name rides on a display-only label.\n    const spiderDisplay = own[spiderLabels.displayName ?? \"spider.display-name\"];\n    const spiderName = spiderDisplay ? spiderDisplay : spiderRow ? (name.replace(/(?:\\s*\\u00b7\\s*)?\\b(?:viewer|observer|console)\\b(?:\\s*\\u00b7\\s*)?/gi, \" \").trim() || name) : name;\n    const mono = props()?.pathFont ?? \"JetBrains Mono\";\n    const sessionName = spiderRow ? null : piSessionName(p.title);\n    const pillName = sessionName ?? (spiderKind === \"subagent-viewer\" ? spiderName : null);\n    const paneIsPi = !spiderRow && (p.app?.toLowerCase() === \"pi\" || (p.program?.key ?? p.program?.name)?.toLowerCase() === \"pi\" || Boolean(sessionName));\n    const sessionId = own[spiderLabels.session ?? \"spider.session\"];\n    const namePill = pillName ? identityPill(pillName, t, paneIsPi ? { labels: own, sessionId } : undefined) : null;\n    const ownerTerminal = own[spiderLabels.ownerTerminal ?? \"spider.owner-terminal\"];\n    const ownerCore = own[spiderLabels.ownerCore ?? \"spider.owner-core\"];\n    const parentAddress = ownerTerminal?.split(\"/\").at(-1);\n    const parent = spiderKind === \"subagent-viewer\" && spiderParent && parentAddress && sessionId\n      ? spiderTerminals.find(x => x.address === (spiderOwnerAlias ? spiderOwnerAlias + \"/\" + parentAddress : ownerTerminal)\n        || ownerCore && x.address === ownerCore + \"/\" + parentAddress) : null;\n    const parentPill = spiderParent ? identityPill(spiderParent, t, spiderKind === \"subagent-viewer\" ? { labels: parent?.labels, sessionId } : undefined) : null;\n    const pic = icon(p.program, 14, t.dim, spiderKind);",
+            "replacement": "    const spiderLabels = props()?.labelContract?.labels ?? {};\n    const spiderTerminals = terminals();\n    const own = spiderTerminals.find((x) => x.address === p.terminal)?.labels ?? {};\n    const spiderOwnerAlias = null;\n    const spiderKind = own[spiderLabels.kind ?? \"spider.kind\"];\n    const spiderRow = [\"subagent-viewer\", \"remote-observer\", \"remote-console\"].includes(spiderKind);\n    const spiderParent = spiderRow ? own[spiderLabels.parentName ?? \"spider.parent-name\"] ?? null : null;\n    // hc only takes slug names; the readable name rides on a display-only label.\n    const spiderDisplay = own[spiderLabels.displayName ?? \"spider.display-name\"];\n    const spiderName = spiderDisplay ? spiderDisplay : spiderRow ? (name.replace(/(?:\\s*\\u00b7\\s*)?\\b(?:viewer|observer|console)\\b(?:\\s*\\u00b7\\s*)?/gi, \" \").trim() || name) : name;\n    const mono = props()?.pathFont ?? \"CaskaydiaCove Nerd Font\";\n    const sessionName = spiderRow ? null : piSessionName(p.title);\n    const pillName = sessionName ?? (spiderKind === \"subagent-viewer\" ? spiderName : null);\n    const paneIsPi = !spiderRow && (p.app?.toLowerCase() === \"pi\" || (p.program?.key ?? p.program?.name)?.toLowerCase() === \"pi\" || Boolean(sessionName));\n    const sessionId = own[spiderLabels.session ?? \"spider.session\"];\n    const namePill = pillName ? identityPill(pillName, t, paneIsPi ? { labels: own, sessionId } : undefined) : null;\n    const ownerTerminal = own[spiderLabels.ownerTerminal ?? \"spider.owner-terminal\"];\n    const ownerCore = own[spiderLabels.ownerCore ?? \"spider.owner-core\"];\n    const parentAddress = ownerTerminal?.split(\"/\").at(-1);\n    const parent = spiderKind === \"subagent-viewer\" && spiderParent && parentAddress && sessionId\n      ? spiderTerminals.find(x => x.address === (spiderOwnerAlias ? spiderOwnerAlias + \"/\" + parentAddress : ownerTerminal)\n        || ownerCore && x.address === ownerCore + \"/\" + parentAddress) : null;\n    const parentPill = spiderParent ? identityPill(spiderParent, t, spiderKind === \"subagent-viewer\" ? { labels: parent?.labels, sessionId } : undefined) : null;\n    const pic = icon(p.program, 14, t.dim, spiderKind);",
             "file": "main.js"
           },
           {
@@ -3309,7 +3309,7 @@
           "sourceMod": "picker",
           "sourceFile": "main.js",
           "sourceHash": "d016a63eb7263ad4478152caa6521b218501bcc3539b7c42e13cfca1806b05c2",
-          "outputHash": "c89929f1856f32dbff919210d52059a6300766c2f4695a446a4ab2b17657c624",
+          "outputHash": "8a8ca69cc04e49c354f213a384d30eb9a1a4de5deb078e4360b5f8abcf29b619",
           "asset": "picker/main.js"
         },
         {
@@ -3350,14 +3350,14 @@
         }
       ],
       "outputHashes": {
-        "agents/main.js": "71faa5171daed475b860d271bc04733d3b55cce0c90e4322c1611e8b0fae7b7e",
+        "agents/main.js": "6487eda6cf74b33e28631230a129e2f273614d0fc2ff71599f21817ab713d79c",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
         "menu/main.js": "1c27a92ca6378feb166a34adef317aaa2a4f4ee0e969d2fd3737cc3850ac84eb",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
         "new-menu/main.js": "2fcc80ed1486c35816f662db2a619cdee1ec1d82997991ca4feb64c1212d2688",
         "new-menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
         "pane/close.svg": "532eb25ce41976594b69b3735e1e2f892f18f39288da7e420832b9ee66dc4ff6",
-        "pane/main.js": "da0d3da451ecf56e0c7e836a1356d48cd8eb766ddf67f640d95c0282e24fa9fb",
+        "pane/main.js": "1696287d5d966f97d3f06e0302eee07512312d9002eacf49bcc0b000e8461340",
         "pane/mod.json": "a10f79e972a197d0d51b37009180ac0e5518add50d601844b73cfb06539e2989",
         "pane/split-down.svg": "a9cbd394b0fe8bbb1881480dfb84072c2493f85e335b0b4c7de94b53d4a10d69",
         "pane/split-right.svg": "55b7bb600aad8463103f8848219ca8bcdc4cc620cdcb52325dde007f8275a637",
@@ -3365,7 +3365,7 @@
         "pane/zoom.svg": "e2d29d06235819c0b617029291adc8a9f4d31dc59264a50e97e55470e9ad2823",
         "picker/main.js": "d016a63eb7263ad4478152caa6521b218501bcc3539b7c42e13cfca1806b05c2",
         "picker/mod.json": "ca186ee1f13241f1f9b8facf092138214ca840a6a4d2865618a21934ffcda34d",
-        "spaces/main.js": "a73c86bbc760069928968ce0f8f7919088ebceece8fdc1688efa13be4fa5b30b",
+        "spaces/main.js": "112d3d2df9a86601ed405c637bac4066d1985c26c1778749fd59a34398371f9f",
         "spaces/mod.json": "8357ce89d375376872b6db414b9555b26936b2e9d61e44275dc2e2bfe2a5783e",
         "tabs/main.js": "18dc46fdd7e4d28032d1c3fee6bfb170b9f04ceba3e3064152ce6f8ae88f455a",
         "tabs/mod.json": "bd2a09edf56933dd318e75ce134b2c48aed56010b825f3c936f92a995e686c4d",
@@ -3408,7 +3408,7 @@
         "workspace-chrome/square.svg": "e475514f8a336eaa799db562ec89a87eacc5e9202c1b1f0e0ab387b6334b0d1b",
         "workspace-chrome/terminal.svg": "a6f93e62a6ec412e6a214849be5b566cd21cff81d5570891c2e04e96c4dd964e",
         "workspace-chrome/x.svg": "c1e53fc9bbe1a0a0b8183bcacf5ab7dbf160fd1f082594de3dcbba1cd5a71614",
-        "spider-picker/main.js": "c89929f1856f32dbff919210d52059a6300766c2f4695a446a4ab2b17657c624",
+        "spider-picker/main.js": "8a8ca69cc04e49c354f213a384d30eb9a1a4de5deb078e4360b5f8abcf29b619",
         "spider-picker/mod.json": "8250cbc0abca573439818f00293abf999b4e516984d1dcae6ff7dccb978ef355",
         "spider-toast/main.js": "5ea6fdd73c4aee61d7973b0d9811a6ac0db8fd7ff95fbcdcc73107dc02b193d6",
         "spider-toast/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d"
@@ -3702,7 +3702,7 @@
           {
             "id": "mono-space-name",
             "anchor": ".child(div().flex_initial().min_w(SIDE_MIN).truncate().text_color(t.foreground).child(w.name))",
-            "replacement": ".child(div().flex_initial().min_w(SIDE_MIN).font_family(props()?.fonts?.paths ?? \"JetBrains Mono\").truncate().text_color(t.foreground).child(w.name))",
+            "replacement": ".child(div().flex_initial().min_w(SIDE_MIN).font_family(props()?.fonts?.paths ?? \"CaskaydiaCove Nerd Font\").truncate().text_color(t.foreground).child(w.name))",
             "file": "main.js"
           }
         ],
@@ -3888,7 +3888,7 @@
           {
             "id": "style-2",
             "anchor": "    if (a.status === \"blocked\" && compact) ",
-            "replacement": "    const core = a.status === \"blocked\" ? (this.spiderRenderSnapshot?.terminals ?? terminals()).find((x) => x?.address === a.address) : null;\n    const coreState = core && (typeof core.status === \"string\" ? core.status : core.status?.state);\n    if (a.status === \"error\" || coreState === \"error\") {\n      const red = t.ansi1, label = a.outcome ?? (compact ? null : \"Error\");\n      return h_flex().flex_none().gap(4).items_center().tooltip(a.outcome ?? \"Failed\")\n        .when(Boolean(label), el => el.child(div().font_family(spiderProps().fonts?.paths ?? \"JetBrains Mono\").text_size(10.5).text_color(red).child(label)))\n        .child(svg(\"mods/workspace-chrome/x.svg\").size(12).mx(1).flex_none().text_color(red));\n    }\n    if (a.status === \"done\") return svg(\"mods/workspace-chrome/check.svg\").size(12).mx(1).flex_none().text_color(t.dim);\n    if (a.status === \"blocked\" && compact) ",
+            "replacement": "    const core = a.status === \"blocked\" ? (this.spiderRenderSnapshot?.terminals ?? terminals()).find((x) => x?.address === a.address) : null;\n    const coreState = core && (typeof core.status === \"string\" ? core.status : core.status?.state);\n    if (a.status === \"error\" || coreState === \"error\") {\n      const red = t.ansi1, label = a.outcome ?? (compact ? null : \"Error\");\n      return h_flex().flex_none().gap(4).items_center().tooltip(a.outcome ?? \"Failed\")\n        .when(Boolean(label), el => el.child(div().font_family(spiderProps().fonts?.paths ?? \"CaskaydiaCove Nerd Font\").text_size(10.5).text_color(red).child(label)))\n        .child(svg(\"mods/workspace-chrome/x.svg\").size(12).mx(1).flex_none().text_color(red));\n    }\n    if (a.status === \"done\") return svg(\"mods/workspace-chrome/check.svg\").size(12).mx(1).flex_none().text_color(t.dim);\n    if (a.status === \"blocked\" && compact) ",
             "file": "main.js"
           },
           {
@@ -4068,19 +4068,19 @@
           {
             "id": "mono-agent-name",
             "anchor": ".child(div().min_w(0).max_w(full && more ? 120 : 200).truncate().text_color(idle ? t.muted : t.foreground).child(name))",
-            "replacement": ".child(full && more ? (spaceIdentities.has(a.space) ? spaceIcon(a.space, a.space_name) : div().min_w(0).max_w(120).truncate().font_family(spiderProps().fonts?.paths ?? \"JetBrains Mono\").text_color(idle ? t.muted : t.foreground).child(name)) : nameText(name, idle))",
+            "replacement": ".child(full && more ? (spaceIdentities.has(a.space) ? spaceIcon(a.space, a.space_name) : div().min_w(0).max_w(120).truncate().font_family(spiderProps().fonts?.paths ?? \"CaskaydiaCove Nerd Font\").text_color(idle ? t.muted : t.foreground).child(name)) : nameText(name, idle))",
             "file": "main.js"
           },
           {
             "id": "mono-machine",
             "anchor": ".when(Boolean(machine), el => el.child(div().text_size(10).text_color(t.dim).child(machine)))",
-            "replacement": ".when(Boolean(machine), el => el.child(div().text_size(10).font_family(spiderProps().fonts?.paths ?? \"JetBrains Mono\").text_color(t.dim).child(machine)))",
+            "replacement": ".when(Boolean(machine), el => el.child(div().text_size(10).font_family(spiderProps().fonts?.paths ?? \"CaskaydiaCove Nerd Font\").text_color(t.dim).child(machine)))",
             "file": "main.js"
           },
           {
             "id": "mono-child-name",
             "anchor": ".child(div().flex_1().truncate().text_color(on ? t.foreground : t.muted)",
-            "replacement": ".child(div().flex_1().truncate().font_family(spiderProps().fonts?.paths ?? \"JetBrains Mono\").text_color(on ? t.foreground : t.muted)",
+            "replacement": ".child(div().flex_1().truncate().font_family(spiderProps().fonts?.paths ?? \"CaskaydiaCove Nerd Font\").text_color(on ? t.foreground : t.muted)",
             "file": "main.js"
           },
           {
@@ -4158,7 +4158,7 @@
           {
             "id": "agent-name-text",
             "anchor": "    const row = (a, i, subs = []) => {",
-            "replacement": "    const spaceIdentities = assignSpaceIdentities(snapshot.spaces);\n    const spaceIcon = (id, name) => {\n      const identity = spaceIdentities.get(id);\n      return svg(`mods/spider-agents/space-${identity.shape}.svg`).size(14).flex_none().text_color(t.muted).tooltip(name);\n    };\n    const nameText = (name, idle) => div().min_w(0).max_w(200).truncate().font_family(spiderProps().fonts?.paths ?? \"JetBrains Mono\").text_color(idle ? t.muted : t.foreground).child(name);\n    const row = (a, i, subs = [], groupLine = null) => {",
+            "replacement": "    const spaceIdentities = assignSpaceIdentities(snapshot.spaces);\n    const spaceIcon = (id, name) => {\n      const identity = spaceIdentities.get(id);\n      return svg(`mods/spider-agents/space-${identity.shape}.svg`).size(14).flex_none().text_color(t.muted).tooltip(name);\n    };\n    const nameText = (name, idle) => div().min_w(0).max_w(200).truncate().font_family(spiderProps().fonts?.paths ?? \"CaskaydiaCove Nerd Font\").text_color(idle ? t.muted : t.foreground).child(name);\n    const row = (a, i, subs = [], groupLine = null) => {",
             "file": "main.js"
           },
           {
@@ -4320,8 +4320,8 @@
           {
             "id": "a-agents-child-machine-name",
             "file": "main.js",
-            "anchor": "/* spider-look:mono-child-name */.child(div().flex_1().truncate().font_family(spiderProps().fonts?.paths ?? \"JetBrains Mono\").text_color(on ? t.foreground : t.muted)/* spider-look:child-details */.child(k.name || k.template || k.program?.name || k.address).tooltip([k.description, k.outcome, k.retained ? \"Saved output\" : null, k.completeness === \"unknown\" ? \"Output completeness unknown\" : null, !k.action ? \"No live endpoint\" : null, k.originalAddress].filter(Boolean).join(\" · \")))",
-            "replacement": "/* spider-look:mono-child-name */.when(k.kind !== \"console\", el => el.child(div().flex_1().truncate().font_family(spiderProps().fonts?.paths ?? \"JetBrains Mono\").text_color(on ? t.foreground : t.muted)/* spider-look:child-details */.child(k.name || k.template || k.program?.name || k.address).tooltip([k.description, k.outcome, k.retained ? \"Saved output\" : null, k.completeness === \"unknown\" ? \"Output completeness unknown\" : null, !k.action ? \"No live endpoint\" : null, k.originalAddress].filter(Boolean).join(\" · \"))))\n      .when(k.kind === \"console\", el => el.tooltip(\"Console on \" + (k.machine || (spiderProps().localMachineName ?? \"(unknown machine)\"))).accessibility_label(\"Console on \" + (k.machine || (spiderProps().localMachineName ?? \"(unknown machine)\"))))"
+            "anchor": "/* spider-look:mono-child-name */.child(div().flex_1().truncate().font_family(spiderProps().fonts?.paths ?? \"CaskaydiaCove Nerd Font\").text_color(on ? t.foreground : t.muted)/* spider-look:child-details */.child(k.name || k.template || k.program?.name || k.address).tooltip([k.description, k.outcome, k.retained ? \"Saved output\" : null, k.completeness === \"unknown\" ? \"Output completeness unknown\" : null, !k.action ? \"No live endpoint\" : null, k.originalAddress].filter(Boolean).join(\" · \")))",
+            "replacement": "/* spider-look:mono-child-name */.when(k.kind !== \"console\", el => el.child(div().flex_1().truncate().font_family(spiderProps().fonts?.paths ?? \"CaskaydiaCove Nerd Font\").text_color(on ? t.foreground : t.muted)/* spider-look:child-details */.child(k.name || k.template || k.program?.name || k.address).tooltip([k.description, k.outcome, k.retained ? \"Saved output\" : null, k.completeness === \"unknown\" ? \"Output completeness unknown\" : null, !k.action ? \"No live endpoint\" : null, k.originalAddress].filter(Boolean).join(\" · \"))))\n      .when(k.kind === \"console\", el => el.tooltip(\"Console on \" + (k.machine || (spiderProps().localMachineName ?? \"(unknown machine)\"))).accessibility_label(\"Console on \" + (k.machine || (spiderProps().localMachineName ?? \"(unknown machine)\"))))"
           },
           {
             "id": "a-agents-child-machine",
@@ -4478,7 +4478,7 @@
           {
             "id": "mono-space-name",
             "anchor": ".child(div().flex_initial().min_w(SIDE_MIN).truncate().text_color(t.foreground).child(w.name))",
-            "replacement": ".child(div().flex_initial().min_w(SIDE_MIN).font_family(props()?.fonts?.paths ?? \"JetBrains Mono\").truncate().text_color(t.foreground).child(w.name))",
+            "replacement": ".child(div().flex_initial().min_w(SIDE_MIN).font_family(props()?.fonts?.paths ?? \"CaskaydiaCove Nerd Font\").truncate().text_color(t.foreground).child(w.name))",
             "file": "main.js"
           },
           {
@@ -4606,7 +4606,7 @@
           {
             "id": "style-2",
             "anchor": ".child(div().flex_1().truncate().text_color(t.dim).child(folder(p.cwd)))",
-            "replacement": ".when(Boolean(spiderParent), el => el.child(div().flex_none().min_w(0).max_w(180).truncate().px(8).h(18).flex().items_center().gap(4).rounded(999).bg(parentPill?.background ?? \"#ffffff14\").font_family(mono).text_size(11).text_color(parentPill?.text ?? t.muted ?? t.dim).tooltip(`Started by ${spiderParent}`).child(svg(\"mods/spider-agents/corner-up-left.svg\").size(11).flex_none().text_color(parentPill?.text ?? t.muted ?? t.dim)).child(spiderParent)))\n      // The cwd is cut in the middle to fit the measured width (about 7 px per monospace character); the full path shows on hover.\n      .child(spiderKind === \"subagent-viewer\" ? div().flex_1() : div().id(\"spider-path\").flex_1().min_w(0).overflow_hidden().whitespace_nowrap().text_ellipsis_middle().font_family(props()?.pathFont ?? \"JetBrains Mono\").text_size(11.5).text_color(t.dim).tooltip(folder(p.cwd))\n        .on_size_change((size, cx) => { if (size.width !== this.spiderPathWidth) { this.spiderPathWidth = size.width; cx.notify(); } })\n        .child(middlePath(folder(p.cwd), this.spiderPathWidth === undefined ? 80 : Math.max(1, Math.floor(this.spiderPathWidth / 7)))))",
+            "replacement": ".when(Boolean(spiderParent), el => el.child(div().flex_none().min_w(0).max_w(180).truncate().px(8).h(18).flex().items_center().gap(4).rounded(999).bg(parentPill?.background ?? \"#ffffff14\").font_family(mono).text_size(11).text_color(parentPill?.text ?? t.muted ?? t.dim).tooltip(`Started by ${spiderParent}`).child(svg(\"mods/spider-agents/corner-up-left.svg\").size(11).flex_none().text_color(parentPill?.text ?? t.muted ?? t.dim)).child(spiderParent)))\n      // The cwd is cut in the middle to fit the measured width (about 7 px per monospace character); the full path shows on hover.\n      .child(spiderKind === \"subagent-viewer\" ? div().flex_1() : div().id(\"spider-path\").flex_1().min_w(0).overflow_hidden().whitespace_nowrap().text_ellipsis_middle().font_family(props()?.pathFont ?? \"CaskaydiaCove Nerd Font\").text_size(11.5).text_color(t.dim).tooltip(folder(p.cwd))\n        .on_size_change((size, cx) => { if (size.width !== this.spiderPathWidth) { this.spiderPathWidth = size.width; cx.notify(); } })\n        .child(middlePath(folder(p.cwd), this.spiderPathWidth === undefined ? 80 : Math.max(1, Math.floor(this.spiderPathWidth / 7)))))",
             "file": "main.js"
           },
           {
@@ -4636,7 +4636,7 @@
           {
             "id": "spider-header-facts",
             "anchor": "    const pic = icon(p.program, 14, t.dim);",
-            "replacement": "    const spiderLabels = props()?.labelContract?.labels ?? {};\n    const spiderTerminals = terminals();\n    const own = spiderTerminals.find((x) => x.address === p.terminal)?.labels ?? {};\n    const spiderOwnerAlias = null;\n    const spiderKind = own[spiderLabels.kind ?? \"spider.kind\"];\n    const spiderRow = [\"subagent-viewer\", \"remote-observer\", \"remote-console\"].includes(spiderKind);\n    const spiderParent = spiderRow ? own[spiderLabels.parentName ?? \"spider.parent-name\"] ?? null : null;\n    // hc only takes slug names; the readable name rides on a display-only label.\n    const spiderDisplay = own[spiderLabels.displayName ?? \"spider.display-name\"];\n    const spiderName = spiderDisplay ? spiderDisplay : spiderRow ? (name.replace(/(?:\\s*\\u00b7\\s*)?\\b(?:viewer|observer|console)\\b(?:\\s*\\u00b7\\s*)?/gi, \" \").trim() || name) : name;\n    const mono = props()?.pathFont ?? \"JetBrains Mono\";\n    const sessionName = spiderRow ? null : piSessionName(p.title);\n    const pillName = sessionName ?? (spiderKind === \"subagent-viewer\" ? spiderName : null);\n    const paneIsPi = !spiderRow && (p.app?.toLowerCase() === \"pi\" || (p.program?.key ?? p.program?.name)?.toLowerCase() === \"pi\" || Boolean(sessionName));\n    const sessionId = own[spiderLabels.session ?? \"spider.session\"];\n    const namePill = pillName ? identityPill(pillName, t, paneIsPi ? { labels: own, sessionId } : undefined) : null;\n    const ownerTerminal = own[spiderLabels.ownerTerminal ?? \"spider.owner-terminal\"];\n    const ownerCore = own[spiderLabels.ownerCore ?? \"spider.owner-core\"];\n    const parentAddress = ownerTerminal?.split(\"/\").at(-1);\n    const parent = spiderKind === \"subagent-viewer\" && spiderParent && parentAddress && sessionId\n      ? spiderTerminals.find(x => x.address === (spiderOwnerAlias ? spiderOwnerAlias + \"/\" + parentAddress : ownerTerminal)\n        || ownerCore && x.address === ownerCore + \"/\" + parentAddress) : null;\n    const parentPill = spiderParent ? identityPill(spiderParent, t, spiderKind === \"subagent-viewer\" ? { labels: parent?.labels, sessionId } : undefined) : null;\n    const pic = icon(p.program, 14, t.dim, spiderKind);",
+            "replacement": "    const spiderLabels = props()?.labelContract?.labels ?? {};\n    const spiderTerminals = terminals();\n    const own = spiderTerminals.find((x) => x.address === p.terminal)?.labels ?? {};\n    const spiderOwnerAlias = null;\n    const spiderKind = own[spiderLabels.kind ?? \"spider.kind\"];\n    const spiderRow = [\"subagent-viewer\", \"remote-observer\", \"remote-console\"].includes(spiderKind);\n    const spiderParent = spiderRow ? own[spiderLabels.parentName ?? \"spider.parent-name\"] ?? null : null;\n    // hc only takes slug names; the readable name rides on a display-only label.\n    const spiderDisplay = own[spiderLabels.displayName ?? \"spider.display-name\"];\n    const spiderName = spiderDisplay ? spiderDisplay : spiderRow ? (name.replace(/(?:\\s*\\u00b7\\s*)?\\b(?:viewer|observer|console)\\b(?:\\s*\\u00b7\\s*)?/gi, \" \").trim() || name) : name;\n    const mono = props()?.pathFont ?? \"CaskaydiaCove Nerd Font\";\n    const sessionName = spiderRow ? null : piSessionName(p.title);\n    const pillName = sessionName ?? (spiderKind === \"subagent-viewer\" ? spiderName : null);\n    const paneIsPi = !spiderRow && (p.app?.toLowerCase() === \"pi\" || (p.program?.key ?? p.program?.name)?.toLowerCase() === \"pi\" || Boolean(sessionName));\n    const sessionId = own[spiderLabels.session ?? \"spider.session\"];\n    const namePill = pillName ? identityPill(pillName, t, paneIsPi ? { labels: own, sessionId } : undefined) : null;\n    const ownerTerminal = own[spiderLabels.ownerTerminal ?? \"spider.owner-terminal\"];\n    const ownerCore = own[spiderLabels.ownerCore ?? \"spider.owner-core\"];\n    const parentAddress = ownerTerminal?.split(\"/\").at(-1);\n    const parent = spiderKind === \"subagent-viewer\" && spiderParent && parentAddress && sessionId\n      ? spiderTerminals.find(x => x.address === (spiderOwnerAlias ? spiderOwnerAlias + \"/\" + parentAddress : ownerTerminal)\n        || ownerCore && x.address === ownerCore + \"/\" + parentAddress) : null;\n    const parentPill = spiderParent ? identityPill(spiderParent, t, spiderKind === \"subagent-viewer\" ? { labels: parent?.labels, sessionId } : undefined) : null;\n    const pic = icon(p.program, 14, t.dim, spiderKind);",
             "file": "main.js"
           },
           {
@@ -4852,7 +4852,7 @@
           "sourceMod": "picker",
           "sourceFile": "main.js",
           "sourceHash": "35e988767d13df3e51ee40ab81cde930d0a8e11e34c4bb2ddb85c8694029e524",
-          "outputHash": "c89929f1856f32dbff919210d52059a6300766c2f4695a446a4ab2b17657c624",
+          "outputHash": "8a8ca69cc04e49c354f213a384d30eb9a1a4de5deb078e4360b5f8abcf29b619",
           "asset": "picker/main.js"
         },
         {
@@ -4893,14 +4893,14 @@
         }
       ],
       "outputHashes": {
-        "agents/main.js": "388e3fd6052088f33e04a20bd2ef404aee72e64f1b3015309dfaa4128782bafb",
+        "agents/main.js": "3ac496d59495540cffc797c5c97eeb4da3d0663d5b4db3fff8fdf14eb53f7001",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
         "menu/main.js": "b91ebcf60b26184ca860845b9bdce6ab2e37a1cbdaeb57bc475bbb35a43cfb13",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
         "new-menu/main.js": "2fcc80ed1486c35816f662db2a619cdee1ec1d82997991ca4feb64c1212d2688",
         "new-menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
         "pane/close.svg": "532eb25ce41976594b69b3735e1e2f892f18f39288da7e420832b9ee66dc4ff6",
-        "pane/main.js": "50343d15be363032905aa2662e80c2dd9f2c7db7578214e6ba0f31ad58df785c",
+        "pane/main.js": "907795ff3009caf516e3ddff3053b591c3b11bd5151f1bdcdf1f78d2bb0919a8",
         "pane/mod.json": "a10f79e972a197d0d51b37009180ac0e5518add50d601844b73cfb06539e2989",
         "pane/split-down.svg": "a9cbd394b0fe8bbb1881480dfb84072c2493f85e335b0b4c7de94b53d4a10d69",
         "pane/split-right.svg": "55b7bb600aad8463103f8848219ca8bcdc4cc620cdcb52325dde007f8275a637",
@@ -4908,7 +4908,7 @@
         "pane/zoom.svg": "e2d29d06235819c0b617029291adc8a9f4d31dc59264a50e97e55470e9ad2823",
         "picker/main.js": "35e988767d13df3e51ee40ab81cde930d0a8e11e34c4bb2ddb85c8694029e524",
         "picker/mod.json": "ca186ee1f13241f1f9b8facf092138214ca840a6a4d2865618a21934ffcda34d",
-        "spaces/main.js": "6529a6556843c1f110105df0c57cbf470371623f26503deb01b02c379c697085",
+        "spaces/main.js": "43b0a8babe69259ecb5a2d41bd142035f3302846d34fe95ff4dcc5b82c8ea304",
         "spaces/mod.json": "8357ce89d375376872b6db414b9555b26936b2e9d61e44275dc2e2bfe2a5783e",
         "tabs/main.js": "c17c24356c7e80bd810656d4aa652c99c38f32b32ba6cdc0b9a4bf716cee6d18",
         "tabs/mod.json": "bd2a09edf56933dd318e75ce134b2c48aed56010b825f3c936f92a995e686c4d",
@@ -4952,7 +4952,7 @@
         "workspace-chrome/square.svg": "e475514f8a336eaa799db562ec89a87eacc5e9202c1b1f0e0ab387b6334b0d1b",
         "workspace-chrome/terminal.svg": "a6f93e62a6ec412e6a214849be5b566cd21cff81d5570891c2e04e96c4dd964e",
         "workspace-chrome/x.svg": "c1e53fc9bbe1a0a0b8183bcacf5ab7dbf160fd1f082594de3dcbba1cd5a71614",
-        "spider-picker/main.js": "c89929f1856f32dbff919210d52059a6300766c2f4695a446a4ab2b17657c624",
+        "spider-picker/main.js": "8a8ca69cc04e49c354f213a384d30eb9a1a4de5deb078e4360b5f8abcf29b619",
         "spider-picker/mod.json": "8250cbc0abca573439818f00293abf999b4e516984d1dcae6ff7dccb978ef355",
         "spider-toast/main.js": "332e06f6d637f7a0e45bb64c829f6cd1e664ee40185e3489cce11ec104af6a73",
         "spider-toast/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d"

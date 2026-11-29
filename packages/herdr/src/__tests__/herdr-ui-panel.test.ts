@@ -143,15 +143,43 @@ describe('panel demarcations (rendered by the strict mod API)', () => {
     expect(output.sessions).toEqual([1, '#2f2f32', 12]);
     expect(output.rows).toEqual([1, '#232325']);
     expect(output.rail).toEqual([1.5, '#3a3a3d', expect.arrayContaining(['Ship it', 'All todos, runs and usage'])]);
-    expect(output.header).toEqual([true, ['Sessions', 'Credits']]);
+    expect(output.header).toEqual([true, ['Sessions', 'AIC']]);
   });
   test('every session row shows its month cost as the dashboard formats it, right-aligned in monospace', async () => {
     const output = await runPanelScene<{ cost: unknown[]; missing: string[] }>(`const a=JSON.parse(files[0]);a.updatedAt=Date.now();a.monthCost={credits:1284.36,label:'1.3k'};
       const b=JSON.parse(files[0]);b.updatedAt=Date.now();b.sessionId=b.owner.sessionId='older';b.owner.name='older';delete b.monthCost;
       files.splice(0,1,JSON.stringify(a),JSON.stringify(b));initView(panel,cx);await tasks[0];const tree=panel.render(cx);
       const c=byId(tree,'cost-first');console.log(JSON.stringify({cost:[texts(c),c.styles.font_family[0],'text_right' in c.styles,c.styles.w[0]],missing:texts(byId(tree,'cost-older'))}));`, feed('first', 'space-3'));
-    expect(output.cost).toEqual([['1.3k'], 'JetBrains Mono', true, 48]);
+    expect(output.cost).toEqual([['1.3k'], 'CaskaydiaCove Nerd Font', true, 48]);
     expect(output.missing).toEqual(['\u2013']);
+  });
+  test('an unavailable session credit fits in the fixed column and retains its explanation', async () => {
+    const output = await runPanelScene<{ text: string[]; width: number; tooltip: string; truncate: boolean }>(`const a=JSON.parse(files[0]);a.updatedAt=Date.now();a.monthCost={credits:null,label:'unavailable'};
+      files[0]=JSON.stringify(a);initView(panel,cx);await tasks[0];const c=byId(panel.render(cx),'cost-first');
+      console.log(JSON.stringify({text:texts(c),width:c.styles.w[0],tooltip:c.styles.tooltip[0],truncate:'truncate' in c.styles}));`, feed('first', 'space-3'));
+    expect(output).toEqual({ text: ['n/a'], width: 48, tooltip: 'Credits this month unavailable', truncate: true });
+  });
+  test('renders agent identities in italic without styling machine names', async () => {
+    const output = await runPanelScene<{ row: string[]; agent: string[]; machine: string[]; rowColor: string | null; agentColor: string | null }>(`const a=JSON.parse(files[0]);a.updatedAt=Date.now();files[0]=JSON.stringify(a);
+      initView(panel,cx);await tasks[0];const tree=panel.render(cx);
+      const markup=el=>el&&typeof el==='object'?[...(el.richHtml?[el.richHtml]:[]),...(el.items??[]).flatMap(markup)]:[];
+      const nodes=el=>el&&typeof el==='object'?[el,...(el.items??[]).flatMap(nodes)]:[];
+      const head=byId(tree,'session-head-first'), agent=panel.pill({type:'agent',icon:'session',text:'Helper'},'test-agent');
+      console.log(JSON.stringify({row:markup(head),agent:markup(agent),machine:markup(panel.pill({type:'machine',text:'server'},'test-machine')),rowColor:nodes(head).find(n=>n.richHtml)?.styles.text_color?.[0]??null,agentColor:nodes(agent).find(n=>n.richHtml)?.styles.text_color?.[0]??null}));`, feed('first', 'space-3'));
+    expect.soft(output.row).toEqual(['<i>first</i>']);
+    expect.soft(output.agent).toEqual(['<i>Helper</i>']);
+    expect.soft(output.machine).toEqual([]);
+    expect.soft(output.rowColor).toBe('#fff');
+    expect.soft(output.agentColor).toBe('#aaa');
+  });
+  test('italicizes the session heading and run name in the session view', async () => {
+    const output = await runPanelScene<{ heading: string[]; run: string[] }>(`const a=JSON.parse(files[0]);a.updatedAt=Date.now();
+      a.runs={rows:[{id:'run-one',ownerSessionId:'first',name:'Child',status:'running',childMode:'rpc',canSteer:true,startedAt:Date.now(),finishedAt:null,viewer:null,result:null}],total:1,truncated:false};
+      files[0]=JSON.stringify(a);initView(panel,cx);await tasks[0];panel.showSession('first',cx);const tree=panel.render(cx);
+      const markup=el=>el&&typeof el==='object'?[...(el.richHtml?[el.richHtml]:[]),...(el.items??[]).flatMap(markup)]:[];
+      console.log(JSON.stringify({heading:markup(byId(tree,'session-view-header')),run:markup(byId(tree,'session-run-run-one'))}));`, feed('first', 'space-3'));
+    expect.soft(output.heading).toEqual(['<i>first</i>']);
+    expect.soft(output.run).toEqual(['<i>Child</i>']);
   });
   test('a failed command gets no card; an intentional card renders its agent as a slim pill', async () => {
     const output = await runPanelScene<{ job: boolean; pill: unknown[]; text: string[] }>(`const a=JSON.parse(files[0]);a.updatedAt=Date.now();a.status={native:'blocked',effective:'blocked',message:null};
@@ -161,7 +189,7 @@ describe('panel demarcations (rendered by the strict mod API)', () => {
       console.log(JSON.stringify({job:Boolean(byId(tree,'need-job:j1')),pill:[texts(p),p.items.length,p.styles.rounded[0],p.styles.bg[0],p.styles.font_family[0]],text:texts(byId(tree,'spider-notifications'))}));`, feed('first', 'space-3'));
     expect(output.job).toBe(false);
     // Agent: icon plus name in a slim pill.
-    expect(output.pill).toEqual([['first'], 2, 999, '#ffffff0d', 'JetBrains Mono']);
+    expect(output.pill).toEqual([['first'], 2, 999, '#ffffff0d', 'CaskaydiaCove Nerd Font']);
     expect(output.text).toEqual(['!', 'first', 'Choose a fix']);
   });
 });

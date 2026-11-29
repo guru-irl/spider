@@ -53,6 +53,6 @@ export async function acceptanceK(h: HerdrHarness): Promise<void> {
     assert.deepEqual(filterTopLevelAgents([owner.terminal, { address: observer.address }, { address: viewer.address }], terminals, contract).map(row => row.address), [owner.terminal.address]);
     const theme = JSON.parse(await readFile(fileURLToPath(new URL('../../../assets/themes/dracula-plus-glass.json', import.meta.url)), 'utf8')) as PiThemeData;
     assert.deepEqual(checkThemeContrast(theme).failures, []);
-    const fonts = await prepareFonts({}, { readFile, bundledRoot: fileURLToPath(new URL('../../../assets/fonts/', import.meta.url)) }); assert.equal(fonts.families.body, 'Google Sans Flex'); assert.equal(fonts.families.label, 'Glass Label'); assert.equal(fonts.families.paths, 'JetBrains Mono');
+    const fonts = await prepareFonts({}, { readFile, bundledRoot: fileURLToPath(new URL('../../../assets/fonts/', import.meta.url)) }); assert.equal(fonts.families.body, 'CaskaydiaCove Nerd Font'); assert.equal(fonts.families.label, 'CaskaydiaCove Nerd Font'); assert.equal(fonts.families.paths, 'CaskaydiaCove Nerd Font');
   } finally { unsubscribe(); await stream.dispose(); }
 }

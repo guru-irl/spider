@@ -1,11 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BranchSummaryMessageComponent, CompactionSummaryMessageComponent, CustomEditor, CustomMessageComponent, InteractiveMode, SkillInvocationMessageComponent, ToolExecutionComponent, UserMessageComponent, Theme, initTheme } from "@earendil-works/pi-coding-agent";
-import { Box, Container, Markdown, Spacer, Text, parseColor, stripTerminalSequences, visibleWidth, type TUI } from "@earendil-works/pi-tui";
+import { Box, Container, KeybindingsManager, Markdown, Spacer, Text, TruncatedText, TUI_KEYBINDINGS, parseColor, stripTerminalSequences, visibleWidth, type EditorTheme, type TUI } from "@earendil-works/pi-tui";
 import { flushLeft } from "@spider/ui";
 import { installTranscriptBands } from "./transcript.js";
 import { createHalfBox } from "./box.js";
 import { withClickExpansion } from "../message-click-expansion.js";
 import { installCompactionCard } from "./compaction-card.js";
+import { createBandEditor } from "./editor.js";
+import { installPendingBands } from "./pending.js";
 import { renderCommandOutput, renderEscalationMessage, renderOrganismEntry, renderSpiderCall, renderSpiderResult, renderSubagentDone } from "../render-result.js";
 import glass from "../../../herdr/assets/themes/dracula-plus-glass.json" with { type: "json" };
 
@@ -18,14 +20,14 @@ beforeEach(() => { vi.stubEnv("COLORTERM", "truecolor"); initTheme("dark", false
 afterEach(() => { stop(); vi.unstubAllEnvs(); });
 
 function check(rows: string[], color: "dim" | "success" | "error" | "warning" | "accent", width = 64) {
-  const start = rows.findIndex(row => stripTerminalSequences(row).startsWith("▗"));
+  const start = rows.findIndex(row => stripTerminalSequences(row).startsWith("▖"));
   expect(start).toBeGreaterThanOrEqual(0);
-  const end = rows.findIndex((row, i) => i > start && stripTerminalSequences(row).startsWith("▝"));
+  const end = rows.findIndex((row, i) => i > start && stripTerminalSequences(row).startsWith("▘"));
   expect(end).toBeGreaterThan(start);
-  expect(rows[start]).toContain(theme.fg(color, "▗"));
-  expect(stripTerminalSequences(rows[start + 1])).toMatch(/^▐ /u);
-  for (const row of rows.slice(start + 1, end)) expect(row).toContain(theme.fg(color, "▐"));
-  expect(rows[end]).toContain(theme.fg(color, "▝"));
+  expect(rows[start]).toContain(theme.fg(color, "▖"));
+  expect(stripTerminalSequences(rows[start + 1])).toMatch(/^▌ /u);
+  for (const row of rows.slice(start + 1, end)) expect(row).toContain(theme.fg(color, "▌"));
+  expect(rows[end]).toContain(theme.fg(color, "▘"));
   expect(rows.slice(start, end + 1).every(row => visibleWidth(row) === width)).toBe(true);
 }
 function tool(name: string, args: object) {
@@ -45,13 +47,48 @@ describe("solid tool title pills", () => {
     // The card reopens its own background immediately after the pill's reset.
     expect(rows.join("\n")).toContain(pill.slice(0, -"\x1b[39m".length));
   }
-  function execCard() {
+  function execCard(outputPad = 1) {
     const args = { action: "exec", code: "true" };
-    return new ToolExecutionComponent("spider", "id", args, {}, {
+    return new ToolExecutionComponent("spider", "id", args, { outputPad }, {
       renderCall: (args, _theme, ctx) => flushLeft(renderSpiderCall(args, theme, ctx)),
       renderResult: (result, options, _theme, ctx) => flushLeft(renderSpiderResult(result, options, theme, ctx)),
     }, tui, "/project");
   }
+  it.each([0, 1])("aligns the tool card, queued hourglass, and editor on one grid with Pi padding %i", outputPad => {
+    const restoreQueue = installPendingBands({ ...host, InteractiveMode, TruncatedText }, () => theme, () => "nerd");
+    try {
+      const queue = new Container();
+      const mode = Object.assign(Object.create(InteractiveMode.prototype) as {
+        updatePendingMessagesDisplay(): void;
+      }, {
+        pendingMessagesContainer: queue, pendingBashComponents: [], compactionQueuedMessages: [],
+        runtimeHost: { session: { getSteeringMessages: () => ["Queued prompt"], getFollowUpMessages: () => [] } },
+        getAppKeyDisplay: () => "alt+up",
+      });
+      mode.updatePendingMessagesDisplay();
+      const identity = (text: string) => text;
+      const editorTheme: EditorTheme = { borderColor: identity, selectList: {
+        selectedPrefix: identity, selectedText: identity, description: identity, scrollInfo: identity, noMatch: identity,
+      } };
+      const Editor = createBandEditor(CustomEditor);
+      const keys = new KeybindingsManager(TUI_KEYBINDINGS) as ConstructorParameters<typeof Editor>[2];
+      const editor = new Editor({ terminal: { rows: 24 }, requestRender() {} } as unknown as TUI, editorTheme, keys, () => theme);
+      editor.setText("Draft prompt");
+      const width = 64;
+      const chat = new Container();
+      chat.addChild(execCard(outputPad));
+      const rows = (component: { render(width: number): string[] }) =>
+        component.render(width).map(stripTerminalSequences).filter(row => row.trim());
+      const [card, pending, input] = [rows(chat), rows(queue), rows(editor)];
+      const column = (row: string, marker: string) => row.includes(marker) ? visibleWidth(row.slice(0, row.indexOf(marker))) : -1;
+      expect([column(card[1], "$"), column(pending[1], "\u{F051F}"), column(input[1], "Draft")]).toEqual([2, 2, 2]);
+      expect(column(card[1], "exec")).toBe(column(card[2], "true"));
+      expect([card[0][0], pending[0][0], input[0][0]]).toEqual(["▖", "▖", "▖"]);
+      expect([card[1][0], pending[1][0], input[1][0]]).toEqual(["▌", "▌", "▌"]);
+      expect([card.at(-1)?.[0], input.at(-1)?.[0]]).toEqual(["▘", "▘"]);
+    } finally { restoreQueue(); }
+  });
+
   it("uses the gray bar color on a running subagent and an unfinished exec", () => {
     expectTitle(renderSubagentDone({ details: { status: "running", agent: "worker" } }, {}, theme, "text").render(64), "dim", "run");
     expectTitle(execCard().render(64), "dim", "exec");
@@ -86,9 +123,9 @@ describe("solid tool title pills", () => {
 describe("transcript card bars", () => {
   it("aligns the sent-message bar and caret with card content", () => {
     const rows = new UserMessageComponent("Hello").render(64);
-    expect(rows[0]).toContain(theme.fg("accent", "▗"));
-    expect(stripTerminalSequences(rows[1]).trimEnd()).toBe("▐ ❯ Hello");
-    expect(rows[2]).toContain(theme.fg("accent", "▝"));
+    expect(rows[0]).toContain(theme.fg("accent", "▖"));
+    expect(stripTerminalSequences(rows[1]).trimEnd()).toBe("▌ ❯ Hello");
+    expect(rows[2]).toContain(theme.fg("accent", "▘"));
     expect(rows.every(row => visibleWidth(row) === 64)).toBe(true);
   });
   it("translates sent-message clicks to the rendered Markdown and leaves other clicks unhandled", () => {
@@ -233,8 +270,11 @@ describe("transcript card bars", () => {
     });
     const card = new CustomMessageComponent({ role: "custom", customType: "test", content: "", display: true, timestamp: 0 }, render);
     const rows = card.render(64);
-    expect(stripTerminalSequences(rows[2])).toMatch(/^▐ Action/u);
+    expect(stripTerminalSequences(rows[2])).toMatch(/^▌ Action/u);
     const click = (x: number) => card.handleMouse({ type: "click", button: "left", x, y: 2, width: 64, height: rows.length, screenX: x, screenY: 2, shift: false, alt: false, ctrl: false });
+    expect(click(-1)).toBeUndefined();
+    expect(click(64)).toBeUndefined();
+    expect(actions).toBe(0);
     expect(click(2)).toMatchObject({ handled: true });
     expect(actions).toBe(1);
     expect(stripTerminalSequences(card.render(64).join("\n"))).not.toContain("Expanded");
@@ -247,10 +287,10 @@ describe("transcript card bars", () => {
     update(first, { exitCode: 0 }); update(second, { exitCode: 1 }, true);
     const root = new Container(); root.addChild(first); root.addChild(second);
     const rows = root.render(64); const plain = rows.map(stripTerminalSequences);
-    const end = plain.findIndex(row => row.startsWith("▝"));
+    const end = plain.findIndex(row => row.startsWith("▘"));
     expect(end).toBeGreaterThan(0);
-    expect(rows[end]).toContain(theme.fg("success", "▝"));
-    expect(rows[end + 1]).toContain(theme.fg("error", "▐"));
+    expect(rows[end]).toContain(theme.fg("success", "▘"));
+    expect(rows[end + 1]).toContain(theme.fg("error", "▌"));
     const y = plain.findIndex((row, i) => row.includes("collapsed") && i > end);
     expect(y).toBeGreaterThan(end);
     expect(root.handleMouse({ type: "click", button: "left", x: 10, y, width: 64, height: rows.length, screenX: 10, screenY: y, shift: false, alt: false, ctrl: false })).toMatchObject({ handled: true });

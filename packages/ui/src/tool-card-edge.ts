@@ -29,7 +29,14 @@ export function isImageRow(row: string): boolean {
 
 export function isHalfEdge(row: string, edge: "top" | "bottom", width: number): boolean {
   const plain = stripTerminalSequences(row);
-  return plain === BAND_GLYPHS[edge].repeat(width) || (width > 0 && plain === BAND_GLYPHS[edge === "top" ? "barTopRight" : "barBottomRight"] + BAND_GLYPHS[edge].repeat(width - 1));
+  const fill = BAND_GLYPHS[edge];
+  if (plain === fill.repeat(width)) return true;
+  if (width <= 0 || plain.length !== width) return false;
+  const top = edge === "top";
+  const bar = top ? BAND_GLYPHS.barTop : BAND_GLYPHS.barBottom;
+  // Recognize rows from older shells that can still be present on reload.
+  const previousBar = top ? "▗" : "▝";
+  return (plain[0] === bar || plain[0] === previousBar) && plain.slice(1) === fill.repeat(width - 1);
 }
 
 function field(value: unknown, key: string): unknown {
@@ -73,7 +80,7 @@ export function bindHalfBox(component: Component, enabled: () => boolean, bar?: 
     const inset = bar ? needed : 0;
     const inner = width - inset;
     const rows = render.call(this, inner);
-    const barKey = bar?.(BAND_GLYPHS.barRight) ?? "";
+    const barKey = bar?.(BAND_GLYPHS.bar) ?? "";
     if (enabled && cache?.rows === rows && cache.layout.width === width && cache.bar === barKey) return cache.output;
     cache = undefined;
     if (!enabled) return rows;
@@ -84,9 +91,9 @@ export function bindHalfBox(component: Component, enabled: () => boolean, bar?: 
     let first = 1, end = rows.length - 1;
     while (first < end && blank(rows[first])) first++;
     while (first < end && blank(rows[end - 1])) end--;
-    const next = bar ? [bar(BAND_GLYPHS.barTopRight) + halfEdge(colors.ink, width - 1, "top"),
-      ...rows.slice(first, end).map(row => colors.bg + barKey + (inset === 2 ? " " : "") + stripRow(row, colors.bg, inner)),
-      bar(BAND_GLYPHS.barBottomRight) + halfEdge(colors.ink, width - 1, "bottom")]
+    const next = bar ? [bar(BAND_GLYPHS.barTop) + halfEdge(colors.ink, width - 1, "top"),
+      ...rows.slice(first, end).map(row => barKey + stripRow(row, colors.bg, inner, inset === 2 ? " " : "")),
+      bar(BAND_GLYPHS.barBottom) + halfEdge(colors.ink, width - 1, "bottom")]
       : [halfEdge(colors.ink, inner, "top"), ...rows.slice(first, end).map(row => stripRow(row, colors.bg, inner)),
         halfEdge(colors.ink, inner, "bottom")];
     cache = { rows, output: next, bar: barKey, layout: { width, height: next.length, originalHeight: rows.length, skipped: first - 1, inset } };

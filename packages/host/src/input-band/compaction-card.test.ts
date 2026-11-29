@@ -88,15 +88,15 @@ it("draws a half-box receipt without a logo and keeps the summary out of the col
   mode.addMessageToChat(message, { messageId: "compacted" });
   const painted = chat.render(width);
   const rows = plain(painted);
-  expect(painted[1]).toContain(theme.fg("accent", "▗"));
-  for (const row of painted.slice(2, -1)) expect(row).toContain(theme.fg("accent", "▐"));
-  expect(painted.at(-1)).toContain(theme.fg("accent", "▝"));
+  expect(painted[1]).toContain(theme.fg("accent", "▖"));
+  for (const row of painted.slice(2, -1)) expect(row).toContain(theme.fg("accent", "▌"));
+  expect(painted.at(-1)).toContain(theme.fg("accent", "▘"));
   expect(rows[0]).toBe("");
-  expect(rows[1]).toBe(`▗${"▄".repeat(width - 1)}`);
-  expect(rows[2]).toMatch(/^▐ ◐  compaction · Terra Demo +ctrl\+o expand$/u);
-  expect(rows[3]).toBe(`▐    before   ${"█".repeat(17)}  91.4k tokens`);
-  expect(rows[4]).toBe("▐    summary  ▏                  ~8 tokens");
-  expect(rows[5]).toBe(`▝${"▀".repeat(width - 1)}`);
+  expect(rows[1]).toBe(`▖${"▄".repeat(width - 1)}`);
+  expect(rows[2]).toMatch(/^▌ ◐  compaction · Terra Demo +ctrl\+o expand$/u);
+  expect(rows[3]).toBe(`▌    before   ${"█".repeat(17)}  91.4k tokens`);
+  expect(rows[4]).toBe("▌    summary  ▏                  ~8 tokens");
+  expect(rows[5]).toBe(`▘${"▀".repeat(width - 1)}`);
   expect(rows.join("\n")).not.toContain("release notes");
   for (const cols of [18, 30, 52, width]) {
     expect(chat.render(cols).every(row => visibleWidth(row) <= cols)).toBe(true);
@@ -141,9 +141,9 @@ it("folds Pi's billed tokens and estimate inside the card without leaving a spac
   mode.addMessageToChat(message);
   mode.addCompactionCostNotice(billing);
   const rows = plain(chat.render(width));
-  expect(rows.filter(row => row.includes("tokens billed"))).toEqual(["▐    26k tokens billed · ~$0.21"]);
+  expect(rows.filter(row => row.includes("tokens billed"))).toEqual(["▌    26k tokens billed · ~$0.21"]);
   expect(rows.at(-2)).toContain("26k tokens billed");
-  expect(rows.at(-1)).toBe(`▝${"▀".repeat(width - 1)}`);
+  expect(rows.at(-1)).toBe(`▘${"▀".repeat(width - 1)}`);
   mode.toggleToolOutputExpansion();
   expect(render(chat).match(/26k tokens billed/g)).toHaveLength(1);
 });

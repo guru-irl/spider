@@ -69,7 +69,7 @@ describe("host icon rendering", () => {
   it.each(["nerd", "text"] as const)("uses a slash for command output, not the action glyph (%s)", iconStyle => {
     const message = { details: { args: { action: "todo", op: "list" }, result: { details: [] } } };
     const rows = renderCommandOutput(message, {}, accentFixtureTheme(), iconStyle).render(80).map(stripTerminalSequences);
-    expect(rows[1]).toMatch(/^▐ \/  todo/u);
+    expect(rows[1]).toMatch(/^▌ \/  todo/u);
   });
 
   it("uses configured failure, task and result markers in a run result", () => {
@@ -163,7 +163,7 @@ describe("host icon rendering", () => {
   it.each([["warning", "\u{F002A}"], ["blocked", "\u{F0156}"]])("uses stairs for a %s escalation title", (severity, marker) => {
     const escalation = { details: { runId: "run-one", severity, summary: "attention" } };
     const rows = renderEscalationMessage(escalation, {}, accentFixtureTheme(), "nerd").render(100).map(stripTerminalSequences);
-    expect(rows[1]).toMatch(/^▐ \u{F12BD}  escalation/u);
+    expect(rows[1]).toMatch(/^▌ \u{F12BD}  escalation/u);
     expect(rows[2]).toContain(marker);
   });
 });

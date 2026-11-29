@@ -395,7 +395,7 @@ try {
 // Execute the same identity publication code used by local admission. The appended
 // program accepts only the enrollment request on stdin, never executable input.
 export const BOOTSTRAP_IDENTITY_SCRIPT: string = machineIdentitySource + String.raw`
-import { readSync } from 'node:fs';
+import { opendirSync as bootstrapOpenDir, readSync } from 'node:fs';
 import { homedir as bootstrapHome } from 'node:os';
 import { isAbsolute as bootstrapAbsolute, relative as bootstrapRelative, resolve as bootstrapResolve, sep as bootstrapSep } from 'node:path';
 import { spawnSync as bootstrapSpawn } from 'node:child_process';
@@ -408,7 +408,8 @@ try {
   const input = JSON.parse(request.subarray(0, count).toString('utf8'));
   const valid = value => typeof value === 'string' && value.length > 0 && value.length <= 4096 && !/[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/.test(value);
   if (!input || typeof input !== 'object' || Array.isArray(input) ||
-      Object.keys(input).sort().join(',') !== 'core,coreId,globalRoot,machineId,operationId' ||
+      Object.keys(input).sort().join(',') !== (input.fresh === true
+        ? 'core,coreId,fresh,globalRoot,machineId,operationId' : 'core,coreId,globalRoot,machineId,operationId') ||
       typeof input.operationId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(input.operationId) ||
       !valid(input.core) || !bootstrapAbsolute(input.core) || !valid(input.coreId) || !valid(input.globalRoot) ||
       !bootstrapAbsolute(input.globalRoot) || bootstrapResolve(input.globalRoot) !== input.globalRoot ||
@@ -431,8 +432,10 @@ try {
           cursor === root && (stat.mode & 0o7777) !== 0o700) throw new Error('unsafe-identity');
     } catch (error) { if (error && error.code === 'ENOENT') missing = true; else throw error; }
   }
+  if (input.fresh === true && root === home) throw new Error('unsafe-identity');
   if (!missing) {
     const directory = join(root, 'roam'), file = join(directory, 'machine.json');
+    let hasIdentity = false;
     try {
       const dir = lstatSync(directory);
       if (!dir.isDirectory() || dir.isSymbolicLink() || dir.uid !== uid || (dir.mode & 0o7777) !== 0o700) throw new Error('unsafe-identity');
@@ -440,8 +443,28 @@ try {
         const stat = lstatSync(file);
         if (!stat.isFile() || stat.isSymbolicLink() || stat.uid !== uid || stat.nlink !== 1 ||
             (stat.mode & 0o7777) !== 0o600 || stat.size > 4096) throw new Error('unsafe-identity');
+        hasIdentity = true;
       } catch (error) { if (!error || error.code !== 'ENOENT') throw error; }
     } catch (error) { if (!error || error.code !== 'ENOENT') throw error; }
+    if (input.fresh === true && !hasIdentity) {
+      const rootDir = bootstrapOpenDir(root);
+      let first;
+      try {
+        first = rootDir.readSync();
+        if (first && (first.name !== 'roam' || rootDir.readSync())) throw new Error('unsafe-identity');
+      } finally { rootDir.closeSync(); }
+      if (first) {
+        const roam = bootstrapOpenDir(directory);
+        try {
+          let entry, entries = 0;
+          while ((entry = roam.readSync())) {
+            if (++entries > 32 || !/^\.machine-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp$/.test(entry.name)) throw new Error('unsafe-identity');
+            const stat = lstatSync(join(directory, entry.name));
+            if (!stat.isFile() || stat.uid !== uid || stat.nlink !== 1 || (stat.mode & 0o7777) !== 0o600 || stat.size > 4096) throw new Error('unsafe-identity');
+          }
+        } finally { roam.closeSync(); }
+      }
+    }
   }
   const machineId = claimMachineIdentity(root, input.machineId);
   bootstrapReply({ coreId: input.coreId, machineId });

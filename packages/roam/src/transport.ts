@@ -133,7 +133,7 @@ function transportPorts(options: TransportOptions, journal?: Journal, reservatio
     // permission to direct work to a replacement or to reserve a different UUID.
     let observation;
     try { observation = await observeRoute(binary, env, alias, signal, true); }
-    catch { throw coreChanged(); }
+    catch { throw new HerdrError('core-unavailable', 'Cannot verify the reserved Herdr route'); }
     if (!sameCore(observation.core, firstBox.core)) throw coreChanged();
     return observation;
   }

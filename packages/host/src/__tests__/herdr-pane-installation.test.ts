@@ -43,6 +43,29 @@ test('setup publishes a private immutable endpoint outside the build tree', asyn
   expect(await readdir(join(f.root, 'herdr/endpoints'))).toEqual([`pane-endpoint-${f.digest}.mjs`]);
 });
 
+test('setup and the installed endpoint accept an existing mode 0755 Herdr state directory', async () => {
+  const f = await fixture(), directory = join(f.root, 'herdr'), staged = newStagedPath(f);
+  await chmod(directory, 0o755);
+  await rm(staged);
+  expect(await stagePaneEndpointInstallation(f.root, f.packageRoot)).toContain(staged);
+  await expect(probeLocalPaneEndpoint(f.root, f.packageRoot)).resolves.toBeUndefined();
+  const reply = f.run();
+  expect(reply.status, reply.stderr).toBe(0);
+  expect(await readFile(f.marker, 'utf8')).toBe('effect');
+  expect((await stat(directory)).mode & 0o777).toBe(0o755);
+});
+
+test.each(['directory', 'file'] as const)('a loosened endpoint store %s is refused without request effects', async target => {
+  const f = await fixture(), path = target === 'directory' ? join(f.root, 'herdr/endpoints') : newStagedPath(f);
+  await chmod(path, target === 'directory' ? 0o755 : 0o644);
+  await expect(stagePaneEndpointInstallation(f.root, f.packageRoot)).rejects.toMatchObject({ code: 'pane-installation-unsafe' });
+  await expect(probeLocalPaneEndpoint(f.root, f.packageRoot)).rejects.toMatchObject({ code: 'pane-installation-unsafe' });
+  const reply = f.run();
+  expect(reply.status).toBe(1);
+  expect(JSON.parse(reply.stderr)).toMatchObject({ code: 'pane-installation-unsafe' });
+  await expect(stat(f.marker)).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
 test('a rebuild that empties dist leaves the staged endpoint and local doctor available', async () => {
   const f = await fixture();
   await stagePaneEndpointInstallation(f.root, f.packageRoot);

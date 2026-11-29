@@ -4,8 +4,12 @@ Documentation for the spider pi extension.
 
 ## Start here
 
-- [Root README](../README.md): requirements, installation, quickstart, actions, and troubleshooting.
+- [Spider overview](../README.md): what spider does, release installation, and a quickstart.
+- [Spider reference](reference.md): requirements, install and update commands, tool actions, settings, and troubleshooting.
 - [Contributing](../CONTRIBUTING.md): development setup, validation, package boundaries, and PR requirements.
+
+## Guides
+
 - [Using spider](guide/using-spider.md): skills, execution, indexing, todos, and project setup.
 - [Configuration](guide/configuration.md): config layers, defaults, where each value comes from, how unset works, and role models.
 - [Upgrading legacy roaming to v0](guide/roaming-upgrade.md): how to check for unfinished work before replacing the old service.

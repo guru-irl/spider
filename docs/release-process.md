@@ -43,7 +43,7 @@ pi install npm:@guru-irl/spider@https://github.com/guru-irl/spider/releases/down
 
 Keep `@guru-irl/spider@` before the URL. Without the name, pi installs the tarball but does not find its extension.
 Use `pi list` to inspect the configured source. Start pi and run `/doctor` to check the installation.
-See the [README](../README.md#install-update-and-remove) for update and removal commands.
+See the [installation reference](reference.md#install-update-and-remove) for update and removal commands.
 
 To verify a downloaded asset on Linux:
 
@@ -105,7 +105,7 @@ It requires the extension, dashboard assets, README, license notices, and every 
 The tarball also includes the Herdr runtimes and their required assets and notices.
 `scripts/assert-bundle.mjs --package <tarball> --commit <sha>` verifies the packed bytes and clean build identity.
 Source maps and the development dashboard states page must not appear in the tarball.
-The README web marks in `docs/assets/` are documentation assets and do not ship in the package.
+The documentation assets in `docs/assets/` do not ship in the package.
 
 All verification jobs use Node `26.4.0` on Linux. The declared `>=22.19.0` engine floor is not a tested version range.
 Real Herdr core, remote, and native-window stories remain opt-in and do not run in CI.

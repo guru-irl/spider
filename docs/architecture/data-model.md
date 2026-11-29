@@ -547,7 +547,7 @@ Each of these migrates the database before it returns it.
 
 - `better-sqlite3` is a Node addon. Install or rebuild it for the ABI of the Node that runs pi.
 - `sqlite-vec` supplies a platform-specific SQLite extension library. It is not an addon compiled against the Node ABI at install time.
-- [Requirements](../../README.md#requirements) lists the supported installation steps and tested Node versions.
+- [Requirements](../reference.md#requirements) lists the supported installation steps and tested Node versions.
 - See [Install-time native checks](runtime-lifecycle.md#install-time-native-checks) for diagnostics, reload behavior, and how SQLite failures and vector-extension failures differ in effect.
 - Native modules are not checked into the repo. `better-sqlite3` tries a prebuild, then falls back to `node-gyp` when needed.
 

@@ -2,7 +2,7 @@
 
 ## Setup
 
-- Follow the [requirements](README.md#requirements) and the [clone, build, and link steps](README.md#install-update-and-remove). For a PR, clone from your fork's URL instead.
+- Follow the [requirements](docs/reference.md#requirements) and the [clone, build, and link steps](docs/reference.md#install-a-clone-for-development). For a PR, clone from your fork's URL instead.
 - For watch builds, use the development link:
 
 ```bash

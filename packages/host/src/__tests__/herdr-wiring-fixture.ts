@@ -345,8 +345,10 @@ export async function installFixtureRuntime(f: Awaited<ReturnType<typeof mounted
   } finally { await ports.dispose(); }
 }
 
-export async function closePaneScenario(mode: 'fake' | 'hc', pane: 'observer' | 'console', beforeReadConsole?: () => void, forcedOrder?: 'inventory' | 'viewer-get' | 'viewer-rm' | 'payload-get'): Promise<void> {
+export async function closePaneScenario(mode: 'fake' | 'hc', pane: 'observer' | 'console', beforeReadConsole?: () => void, forcedOrder?: 'inventory' | 'viewer-get' | 'viewer-rm' | 'payload-get' | 'actor-removes'): Promise<void> {
   const f = await mountedFixture(mode, 'tui', true, false, true, true);
+  const { HerdrError } = await import('../../../herdr/src/client/parse.js');
+  let removalStream: ReturnType<typeof f.h.hc.events> | undefined;
   const { writeFile, access } = await import('node:fs/promises');
   const gate = join(f.h.directories.remote, 'finish-payload');
   const started = join(f.h.directories.remote, 'payload-started');
@@ -358,13 +360,29 @@ export async function closePaneScenario(mode: 'fake' | 'hc', pane: 'observer' | 
       source: { kind: 'code', language: 'shell', code: `printf 'started\\n'; printf yes > '${started}'; ${waitForGateFile(gate)}; printf 'completed\\n'; exit 23` } });
   })();
   void executing.catch(() => {});
-  const trace = async <T>(command: string, address: string, call: () => Promise<T>): Promise<T> => {
-    try { return await call(); } catch (error) { console.error(`FORCED HC ${command} ${address}`); throw error; }
+  const hcCall = async <T>(command: string, address: string, call: () => Promise<T>): Promise<T> => {
+    try { return await call(); }
+    catch (error) {
+      if (error instanceof HerdrError) {
+        const original = error.message;
+        error.message = `${original} (hc ${command}${address ? ` ${address}` : ''})`;
+        if (error.stack) error.stack = error.stack.replace(`${error.name}: ${original}`, `${error.name}: ${error.message}`);
+      }
+      throw error;
+    }
+  };
+  const get = (address: string) => hcCall('get', address, () => f.h.hc.get(address as never));
+  const kill = (address: string) => hcCall('kill', address, () => f.h.hc.kill(address as never));
+  const remove = (address: string) => hcCall('rm', address, () => f.h.hc.rm(address as never));
+  const ifPresent = async <T>(call: () => Promise<T>): Promise<T | null> => {
+    try { return await call(); }
+    catch (error) { if (error instanceof HerdrError && error.code === 'not_found') return null; throw error; }
   };
   const inventory = async (afterList?: (addresses: string[]) => Promise<void>) => {
-    const listed = await f.h.cli(['ls', '--all', '--json']) as { terminals: { address: string }[] };
+    const listed = await hcCall('ls --all --json', '', () => f.h.cli(['ls', '--all', '--json'])) as { terminals: { address: string }[] };
     await afterList?.(listed.terminals.map(t => t.address));
-    return Promise.all(listed.terminals.map(t => trace('get', t.address, () => f.h.hc.get(t.address as never))));
+    const terminals = await Promise.all(listed.terminals.map(t => ifPresent(() => get(t.address))));
+    return terminals.filter(t => t !== null);
   };
   try {
     await installed;
@@ -390,30 +408,42 @@ export async function closePaneScenario(mode: 'fake' | 'hc', pane: 'observer' | 
     const transient = forcedOrder === 'inventory' ? await f.h.hc.run({ argv: [process.execPath, '-e', 'setInterval(() => {}, 1000)'], cwd: f.h.root, labels: {}, parent: null, outliveParent: true, background: true, noNotify: true }) : undefined;
     const original = (await inventory(transient ? async addresses => {
       expect(addresses).toContain(transient.address);
-      await f.h.hc.kill(transient.address);
-      await f.h.hc.rm(transient.address);
+      await kill(transient.address);
+      await remove(transient.address);
     } : undefined)).find(t => t.labels['spider.kind'] === 'exec')!;
-    expect((await f.h.hc.get(original.address as never)).state).toBe('live');
+    expect((await get(original.address)).state).toBe('live');
     const id = (pane === 'console' ? `console:${target!.address}` : target!.labels['spider.job']) as never;
     const opened = await f.ipc!.openJob(id);
     expect(opened).toMatchObject({ ok: true, op: 'openJob' });
     if (!opened.ok || opened.op !== 'openJob') throw new Error('Observer did not open');
-    const viewer = await f.h.hc.get(opened.viewer);
+    const viewer = await get(opened.viewer);
     expect(viewer.labels).toMatchObject({ 'spider.kind': 'remote-observer', 'spider.machine': 'remote.invalid' });
     expect(viewer.parent).toBeNull();
     // The readiness marker can precede attach; exercise closure only after output is visible.
-    await vi.waitFor(async () => expect(await f.h.hc.read(opened.viewer, { lines: 100 })).toContain('started'), { timeout: 10000 });
-    await f.h.hc.kill(opened.viewer);
-    if (forcedOrder === 'viewer-get') await f.h.hc.rm(opened.viewer).catch(() => {});
-    await vi.waitFor(async () => expect((await trace('get', opened.viewer, () => f.h.hc.get(opened.viewer))).state).toBe('finished'), { timeout: 5000 });
-    if (forcedOrder === 'viewer-rm') await f.h.hc.rm(opened.viewer).catch(() => {});
-    await trace('rm', opened.viewer, () => f.h.hc.rm(opened.viewer));
-    if (forcedOrder === 'payload-get') {
-      await f.h.hc.kill(original.address as never);
-      await f.h.hc.rm(original.address as never);
+    await vi.waitFor(async () => expect(await hcCall('read', opened.viewer, () => f.h.hc.read(opened.viewer, { lines: 100 }))).toContain('started'), { timeout: 10000 });
+    let removedByActor: Promise<void> | undefined;
+    if (forcedOrder === 'actor-removes') {
+      removalStream = f.h.hc.events();
+      await removalStream.ready;
+      removedByActor = new Promise(resolve => {
+        removalStream!.subscribe(event => { if (event.type === 'removed' && event.terminal === opened.viewer) resolve(); });
+      });
     }
-    expect((await trace('get', target!.address, () => f.h.hc.get(target!.address as never))).state).toBe('live');
-    expect((await f.h.hc.get(original.address as never)).state).toBe('live');
+    await kill(opened.viewer);
+    if (removedByActor) await removedByActor;
+    if (forcedOrder === 'viewer-get') await ifPresent(() => remove(opened.viewer));
+    await vi.waitFor(async () => {
+      const current = await ifPresent(() => get(opened.viewer));
+      if (current) expect(current.state).toBe('finished');
+    }, { timeout: 5000 });
+    if (forcedOrder === 'viewer-rm') await ifPresent(() => remove(opened.viewer));
+    await ifPresent(() => remove(opened.viewer));
+    if (forcedOrder === 'payload-get') {
+      await kill(original.address);
+      await remove(original.address);
+    }
+    expect((await get(target!.address)).state).toBe('live');
+    expect((await get(original.address)).state).toBe('live');
     expect((await f.calls()).filter(c => c.argv[0] === 'kill' && c.argv[1] === original.address)).toEqual([]);
     await writeFile(gate, 'finish');
     expect(await executing).toMatchObject({ outcome: 'exited', exitCode: 23, stdout: 'started\ncompleted\n' });
@@ -421,9 +451,11 @@ export async function closePaneScenario(mode: 'fake' | 'hc', pane: 'observer' | 
     // Cancellation needs the job monitor and cores to stay up until execution settles.
     abort.abort();
     await executing.catch(() => {});
+    await removalStream?.dispose().catch(() => {});
     await f.close().catch(() => {}); // Preserve the first scenario error.
     throw error;
   }
+  await removalStream?.dispose();
   await f.close();
   expect(await f.h.remainingOwnedResources()).toEqual([]);
   expect(f.h.cleanupProof).toMatchObject({ remaining: [], defaultCoreUnchanged: true });

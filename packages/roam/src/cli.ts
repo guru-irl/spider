@@ -15,12 +15,14 @@ import { HOSTING_WARNING_CODE } from "./hosting-warning";
 import { peerEnabledDiagnostics } from "./peer-enabled";
 import { readMoveBindingDiagnostics } from "./move-diagnostics";
 import { isMoveSetupDiagnostic } from "./setup-diagnostics";
-import { controlRefusal, controlText, sourceCleanupStatusText, parsePublicControl, parseSessionAction, resolveControlMachine, safeControlOutcome } from "./commands";
+import { controlRefusal, controlText, sourceCleanupStatusText, parseProvisionOptions, parsePublicControl, parseSessionAction, resolveControlMachine, safeControlOutcome, type ControlOutcomeScope } from "./commands";
 import type { RunDisabledForget } from "./disabled-forget-contract";
 import { ReadinessParseError } from "@spider/db-core/roam/readiness";
 import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { spawnBrokerIfNeeded } from "@spider/intercom/broker/spawn";
+import { setupBox, setupHub } from "./setup";
+import { validFirstBoxPath } from "./provision-first-box";
 import { runProvisionCli } from "./provision-cli";
 import { observeLocalHosting } from "./production-supervisor";
 import { homedir, userInfo } from "node:os";
@@ -55,10 +57,14 @@ import { brokerStartupCause, revocationCauseCode } from "./cause-codes";
 
 const HELP = `Usage: spider <command>
 
+  spider roam setup [--hc <absolute path>] [--json]
   spider roam status [--json]
   spider roam sync [machine]
   spider roam enable|disable
   spider roam doctor [machine]
+  spider roam provision <machine> --enroll --node <path> --hc <path> --box-root <path>
+    --npm-prefix <path> --agent-dir <path> --use-destination-auth [--core-unit <name>]
+    [--release <tarball>] [--yes] [--operation-id <id>] [--json]
   spider roam provision <machine> --use-destination-auth [--release <tarball>] [--yes] [--operation-id <id>]
   spider roam provision <machine> [--release <tarball>] [--no-settings] [--skill <name>]... [--yes --consent copilot-auth] [--consent-provider <name>]... [--operation-id <id>]
   spider roam provision <machine> --replace-core-pin [other provision options]
@@ -82,6 +88,7 @@ For sync or doctor, use -- <machine> or --machine <machine> for names starting w
 Prefer --use-destination-auth --yes for a destination that is already signed in.
 This mode selects no hub agent files, including auth, models, settings, and skills.
 The destination manages those files. Copy-selection and copy-consent flags apply only to the other provision mode.
+First-box enrollment leaves box enable as a separate local step.
 Anyone with the user's shell access can invoke it. While disabled, provision does not enable the box or start hosting.
 Before forget, confirm the machine is destroyed. If it can still run, stop its supervisor before reassigning any homes, or two copies can run.
 You can recover only the last copied transcript and workspace.
@@ -93,8 +100,8 @@ type CommandIO = { out(text: string): void; err(text: string): void };
 function outcome(code: 0 | 1 | 2 | 3, reason: string, value: unknown = null): Outcome<unknown> {
   return { code, reason, operationId: "", home: null, epoch: null, repairCommand: null, value };
 }
-function emitOutcome(io: CommandIO, result: Outcome<unknown> & { refusal?: unknown }, json: boolean, text?: string): number {
-  const safe = safeControlOutcome(result);
+function emitOutcome(io: CommandIO, result: Outcome<unknown> & { refusal?: unknown }, json: boolean, text?: string, scope?: ControlOutcomeScope): number {
+  const safe = safeControlOutcome(result, scope);
   if (json) io.out(`${JSON.stringify(safe)}\n`);
   else (safe.code === 0 ? io.out : io.err)(text ?? controlText(safe));
   return safe.code;
@@ -116,7 +123,7 @@ function valid(args: readonly string[], literalFrom: number): boolean {
     case "status": return args.length === 2 || args.length === 3 && args[2] === "--json" && literalFrom > 2;
     case "enable": case "disable": return args.length === 2;
     case "sync": case "doctor": return args.length === 2 || args.length === 3 && item(2);
-    case "provision": case "recover": case "cancel": case "forget": case "claim": case "stop": case "resume":
+    case "recover": case "cancel": case "forget": case "claim": case "stop": case "resume":
       return args.length === (args[1] === "claim" ? 4 : 3) && args.slice(2).every((_value, index) => item(index + 2));
     case "stores": return args[2] === "prune" && (args.length === 3 || args.length === 4 && args[3] === "--confirm");
     case "repo": return args[2] === "map" && args.length === 5 && item(3) && item(4);
@@ -157,6 +164,29 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
   if (argv.length === 0 || argv.length === 1 && ["--help", "-h", "help"].includes(argv[0]) ||
       argv.length === 2 && argv[0] === "roam" && ["--help", "-h", "help"].includes(argv[1])) {
     io.out(HELP);
+    return 0;
+  }
+  if (argv[0] === "roam" && argv[1] === "setup") {
+    const json = argv.at(-1) === "--json", args = argv.slice(2, json ? -1 : undefined);
+    const use = "Use spider roam setup [--hc <absolute path>] [--json].\n";
+    if (args.length && (args.length !== 2 || args[0] !== "--hc" || !validFirstBoxPath(args[1]))) {
+      return emitOutcome(io, outcome(2, "setup-invalid-arguments"), json, use);
+    }
+    const result = await setupHub(root, { hc: args[1] });
+    const text = result.code === 0 ? "Roaming setup complete. Run spider roam doctor before enabling.\n"
+      : result.code === 2 ? use : `${result.reason}. Check the local roaming state and retry setup.\n`;
+    return emitOutcome(io, result, json, text, "setup");
+  }
+  if (argv[0] === "roam" && argv[1] === "agent" && argv[2] === "--v0" && argv[3] === "setup") {
+    const invalid = () => { io.err("Invalid private v0 setup request.\n"); return 2; };
+    if (!privateRoot || argv.length !== 4) return invalid();
+    let input: unknown;
+    try { input = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(await readArtifactInput(16 * 1024, options?.stdin))); }
+    catch { return invalid(); }
+    const result = await setupBox(root, input, { bundleUrl: options?.bundleUrl });
+    if (!result.ok) { io.err(`${result.reason}\n`); return result.code; }
+    const { version, kind, machineId, hubMachineId, coreId } = result.receipt;
+    io.out(`${JSON.stringify({ version, kind, machineId, hubMachineId, coreId })}\n`);
     return 0;
   }
   if (argv[0] === "roam" && argv[1] === "agent" && argv[2] === "--v0" && argv[3] === "intercom") {
@@ -300,6 +330,13 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
       }
     } catch {
       if (!["status", "doctor"].includes(control.kind)) return emitOutcome(io, outcome(1, "roaming-config-unavailable"), jsonOutput);
+    }
+    if (control.kind === "provision") {
+      const request = parseProvisionOptions(control.machine, control.options);
+      if (!request) return emitOutcome(io, outcome(2, "invalid-arguments"), jsonOutput, "Invalid provisioning arguments.\n");
+      const provisionIO = jsonOutput ? { out: io.err, err: io.err } : io;
+      const result = await runProvisionCli({ root, ...request }, provisionIO, { bundleUrl: options?.bundleUrl });
+      return jsonOutput ? emitOutcome(io, result, true, undefined, request.enroll ? "first-provision" : undefined) : result.code;
     }
     if (control.kind === "forget" && publicConfig) {
       const machine = resolveControlMachine(control.machine, publicConfig);
@@ -551,31 +588,6 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
       return 0;
     } catch { io.err("Local roaming agent is unavailable.\n"); return 1; }
   }
-  if (argv[0] === "roam" && argv[1] === "provision") {
-    if (!positional(argv[2], false)) { io.err("Invalid provisioning target.\n"); return 2; }
-    let release: string | undefined, operationId: string | undefined, yes = false, noSettings = false, useDestinationAuth = false, replaceCorePin = false, consent: string | null = null;
-    const seen = new Set<string>(), skills: string[] = [], consentedProviders: string[] = [];
-    for (let index = 3; index < argv.length; index++) {
-      const flag = argv[index];
-      if (flag !== "--skill" && flag !== "--consent-provider" && seen.has(flag) ||
-          !["--release", "--yes", "--replace-core-pin", "--use-destination-auth", "--no-settings", "--consent", "--operation-id", "--skill", "--consent-provider"].includes(flag)) { io.err("Invalid provisioning arguments.\n"); return 2; }
-      seen.add(flag);
-      if (flag === "--yes") { yes = true; continue; }
-      if (flag === "--replace-core-pin") { replaceCorePin = true; continue; }
-      if (flag === "--use-destination-auth") { useDestinationAuth = true; continue; }
-      if (flag === "--no-settings") { noSettings = true; continue; }
-      const value = argv[++index];
-      if (!positional(value, false)) { io.err("Invalid provisioning arguments.\n"); return 2; }
-      if (flag === "--release") { if (!isAbsolute(value)) { io.err("The release must be an absolute path.\n"); return 2; } release = value; }
-      else if (flag === "--consent") consent = value;
-      else if (flag === "--skill") skills.push(value);
-      else if (flag === "--consent-provider") consentedProviders.push(value);
-      else operationId = value;
-    }
-    const provisionIO = jsonOutput ? { out: io.err, err: io.err } : io;
-    const result = await runProvisionCli({ root, target: argv[2], release, yes, consent, operationId, skills, consentedProviders, noSettings, useDestinationAuth, replaceCorePin }, provisionIO, { bundleUrl: options?.bundleUrl });
-    return jsonOutput ? emitOutcome(io, result, true) : result.code;
-  }
   const parsed = normalize(argv);
   argv = parsed.args;
   if (!valid(argv, parsed.literalFrom)) {
@@ -725,7 +737,7 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
       }
       let report: Awaited<ReturnType<typeof runLocalDoctor>>;
       if (argv.length === 2) report = await runLocalDoctor({ root, bundleUrl: options?.bundleUrl, inspectUpgrade: true, inspectIntercomDoctor: true,
-        intercomDoctor: options?.intercomDoctor, hubLaunchd: options?.v0?.lifecycle?.launchd });
+        publicV0: true, intercomDoctor: options?.intercomDoctor, hubLaunchd: options?.v0?.lifecycle?.launchd });
       else {
         let config: ReturnType<typeof readLocalIdentity>;
         try { config = readLocalIdentity(root); }
@@ -750,8 +762,6 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
         report = { ...report, diagnostics: [...report.diagnostics, ...readMoveBindingDiagnostics(root)] };
         let config: ReturnType<typeof readLocalIdentity> | undefined;
         try { config = readLocalIdentity(root); } catch { /* Local doctor already reports invalid or missing configuration. */ }
-        if (config?.enabled && !config.intercom.enabled) report = { ...report, diagnostics: [...report.diagnostics,
-          { reason: "intercom-move-port-unavailable: Intercom federation is disabled.", severity: "block", repairCommand: null }] };
         if (config?.role === "hub" && config.peers.length) {
           try {
             const herdr = loadHerdrConfig(root), transport = createTransport({ binary: herdr.core.binary, env: process.env, enrolled: config.peers });

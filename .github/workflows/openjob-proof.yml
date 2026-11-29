@@ -1,0 +1,91 @@
+name: openJob ready proof
+
+on:
+  push:
+    branches: [scratch/openjob-proof]
+
+permissions:
+  contents: read
+
+env:
+  ONNXRUNTIME_NODE_INSTALL: skip
+
+jobs:
+  proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [seed17, seed91, seed307, direct-write, no-publish, leave-partial, typecheck]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26.4.0'
+          cache: npm
+      - run: sudo apt-get update && sudo apt-get install -y sqlite3
+      - run: npm ci
+      - name: Run proof
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -euo pipefail
+          scratch="$PWD/.spider/scratch/openjob-ci"
+          mkdir -p "$scratch/tmp"
+          runtime=packages/herdr/src/jobs/observer.ts
+          file=packages/host/src/__tests__/herdr-wiring-remote.test.ts
+          pattern='without exposing partial JSON'
+          run() {
+            env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID -u SPIDER_HERDR_E2E -u SPIDER_HERDR_APP_TESTS -u SPIDER_HERDR_APP_E2E -u XDG_RUNTIME_DIR TMPDIR="$scratch/tmp" NO_COLOR=1 \
+              npx --no-install vitest run "$file" --maxWorkers=1 --reporter=verbose "$@"
+          }
+          if [[ "$VARIANT" == typecheck ]]; then npm run typecheck; exit; fi
+          if [[ "$VARIANT" == seed* ]]; then
+            for i in {1..5}; do
+              echo "::group::${VARIANT} trial $i of 5"
+              run --sequence.shuffle --sequence.seed="${VARIANT#seed}"
+              echo '::endgroup::'
+            done
+            exit
+          fi
+          case "$VARIANT" in
+            direct-write)
+              git show "HEAD^:$runtime" > "$runtime"
+              pattern+='|earlier fixture removes'
+              count=5 ;;
+            no-publish)
+              python3 -c 'from pathlib import Path; import sys; p = Path(sys.argv[1]); s = p.read_text(); old = "      await link(pending, ready);"; assert s.count(old) == 1; p.write_text(s.replace(old, "      void ready;"))' "$runtime"
+              count=1 ;;
+            leave-partial)
+              python3 -c 'from pathlib import Path; import sys; p = Path(sys.argv[1]); s = p.read_text(); old = "    } finally { await unlink(pending); }"; assert s.count(old) == 1; p.write_text(s.replace(old, "    } finally { /* leave staging file */ }"))' "$runtime"
+              count=1 ;;
+            *) exit 2 ;;
+          esac
+          for i in $(seq 1 "$count"); do
+            echo "::group::$VARIANT trial $i of $count"
+            log="$scratch/$VARIANT-$i.log"
+            rc=0
+            run -t "$pattern" > "$log" 2>&1 || rc=$?
+            tee < "$log"
+            test "$rc" = 1
+            test "$(grep -c ' × .*without exposing partial JSON ' "$log")" = 2
+            case "$VARIANT" in
+              direct-write)
+                test "$(grep -c 'observer saw empty; viewer t2; still present=false' "$log")" = 2
+                test "$(grep -c 'previous fixture removed t2 on a different core' "$log")" = 2
+                grep -F 'openJob returned {"ok":false,"code":"unavailable","message":"Session action failed."}' "$log"
+                grep -F '"command":"get","address":"t2"' "$log"
+                grep -F '2 failed | 2 passed' "$log" ;;
+              no-publish)
+                test "$(grep -c 'observer saw missing; viewer t2; still present=true' "$log")" = 2
+                grep -E 'ENOENT: .*observer-exit-.*\.json\.ready' "$log" ;;
+              leave-partial)
+                test "$(grep -c 'observer saw missing; viewer t2; still present=true' "$log")" = 2
+                grep -E 'promise resolved .* instead of rejecting' "$log" ;;
+            esac
+            echo "Detected $VARIANT in both pane cases"
+            echo '::endgroup::'
+          done

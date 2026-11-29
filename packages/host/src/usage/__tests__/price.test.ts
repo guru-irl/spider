@@ -115,6 +115,7 @@ describe("priceCall", () => {
   it("does not price total-only usage as zero when the billable buckets are absent", () => {
     expect(priceCall(MODEL, { ...ZERO, totalTokens: 100 }, AT)).toEqual({ status: "unpriced", reason: "invalid-usage" });
     expect(priceCall(MODEL, { ...ZERO, reasoning: 1 }, AT)).toEqual({ status: "unpriced", reason: "invalid-usage" });
+    expect(priceCall(MODEL, { ...ZERO, input: 1, reasoning: 1 }, AT)).toEqual({ status: "unpriced", reason: "invalid-usage" });
   });
 
   it("keeps fractional AIC and bills 1h writes at the single public write rate", () => {

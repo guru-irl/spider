@@ -6,12 +6,14 @@ import { sameManagedHome, type HubHomeStore } from "./home";
 import { AwayHomeRecoveryRequired, MacSessionOccupied } from "./home-refusals";
 import type { SessionOperations } from "./session-operations";
 import { hasStopProof, projectSessionStatus } from "./session-stop-store";
+import { isConfigReviewGeneration } from "./project-config";
 import type { OperationBinding, SessionOutcome, SessionStopStore, SessionTransition, StartRequest, StopObservation } from "./session-stop-types";
 import type { RelocateHome, RunningHome, SessionId, SessionMachinePorts, SessionPlacement, SettledHome, StoppedHome, V0Result } from "./types";
 
 export interface StartMachinePorts extends Pick<SessionMachinePorts, "locate" | "publishHome" | "activate" | "start"> {
   checkStart(home: SettledHome): Promise<V0Result<SessionPlacement>>;
   observe(machine: MachineId, home: StoppedHome): Promise<V0Result<StopObservation>>;
+  reviewConfig?(home: StoppedHome, generation: string): Promise<V0Result<void>>;
   ownerFree(home: RunningHome, placement: SessionPlacement): Promise<boolean>;
   confirm(home: RunningHome, placement: SessionPlacement, exact: true): Promise<V0Result<{ terminal: string }>>;
 }
@@ -38,7 +40,8 @@ type Admission = { reply: SessionOutcome } | { home: RunningHome; placement?: Se
 const awaitingOwner = "The home machine has not confirmed an admitted pi owner.";
 
 function sameRequest(a: StartRequest, b: StartRequest): boolean {
-  return a.operationId === b.operationId && a.sessionId === b.sessionId && a.machineId === b.machineId && a.homeEpoch === b.homeEpoch;
+  return a.operationId === b.operationId && a.sessionId === b.sessionId && a.machineId === b.machineId &&
+    a.homeEpoch === b.homeEpoch && a.configReview === b.configReview;
 }
 function validText(value: string): boolean {
   return validUnicode(value) && value.length <= 4096 && !!value.trim() && !/[\u0000-\u001f\u007f]/.test(value);
@@ -57,7 +60,8 @@ export function createStartCommand(ports: StartCommandPorts): StartCommand {
     return saved?.action === "start" && sameManagedHome(saved.committed, home) ? saved : null;
   }
   function status(request: StartRequest, home: RelocateHome | null, outcome: SessionOutcome["outcome"], reason?: string): SessionOutcome {
-    const projected = projectSessionStatus(home, home ? store.current(home.sessionId) : null, request.sessionId, clock.now());
+    const projected = projectSessionStatus(home, home ? store.current(home.sessionId) : null, request.sessionId, clock.now(),
+      home?.state === "stopped" ? store.configReview?.(home)?.hold : undefined);
     return { ...projected, operationId: request.operationId, outcome, reason: reason ?? projected.reason };
   }
   function unavailable(request: StartRequest, writeAttempted: boolean): SessionOutcome {
@@ -104,10 +108,17 @@ export function createStartCommand(ports: StartCommandPorts): StartCommand {
     }
     const checked = await ports.checkStart(home);
     if (!checked.ok) return refuse(`${checked.refusal.message} ${checked.refusal.nextStep}`);
+    const review = store.configReview?.(home, checked.value);
+    if (review?.generation !== request.configReview || review && home.state !== "stopped")
+      return refuse("The checkout's config review has changed. Check spider roam status, then retry Start for the stopped session.");
     if (home.state === "stopped") {
       const observed = await ports.observe(home.machineId, home);
       if (!observed.ok || !hasStopProof(home, home.machineId, { observations: [observed.value] }))
         return refuse("The home machine cannot verify that the exact stopped session is still clear. Confirm Stop before retrying Start.");
+      if (review) {
+        const reviewed = await ports.reviewConfig?.(home, review.generation);
+        if (!reviewed?.ok) return refuse("The home machine could not acknowledge the config review. Check spider roam status before retrying Start.");
+      }
     }
     if (closing || !ports.enabled()) return refuse("Roaming is disabled or the hub is closing.");
     // Checks can yield while another session binds this ID. The CAS hook also
@@ -120,7 +131,11 @@ export function createStartCommand(ports: StartCommandPorts): StartCommand {
     const pending: StartRecord = { action: "start", operationId: request.operationId, expected: home, committed, observedAt: null, contactReason: null };
     if (home.state === "stopped") {
       willWrite();
-      const swapped = await homes.compareAndSwap(home, committed, undefined, () => store.write(pending, binding));
+      const swapped = await homes.compareAndSwap(home, committed, undefined, () => {
+        if (review ? !store.clearConfigReview?.(checked.value, review.generation) : store.configReview?.(home, checked.value))
+          throw new Error("The config review changed during Start");
+        store.write(pending, binding);
+      });
       if (swapped.kind !== "applied") return { reply: status(request, swapped.home, "refused", "home-changed") };
     } else {
       const current = await homes.read(home.sessionId);
@@ -227,7 +242,8 @@ export function createStartCommand(ports: StartCommandPorts): StartCommand {
   async function start(input: StartRequest): Promise<SessionOutcome> {
     const request = { ...input };
     if (!validText(request.operationId) || !validText(request.sessionId) || !isMachineId(request.machineId) ||
-        !Number.isSafeInteger(request.homeEpoch) || request.homeEpoch < 1)
+        !Number.isSafeInteger(request.homeEpoch) || request.homeEpoch < 1 ||
+        request.configReview !== undefined && !isConfigReviewGeneration(request.configReview))
       return status(request, null, "refused", "invalid-arguments");
     if (closing) return status(request, null, "refused", "hub-closing");
     let active = requests.get(request.operationId);

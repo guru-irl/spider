@@ -18,7 +18,7 @@ import { openOutgoingStaging, openStaging, privateDirectory, readPrivate, source
 import { sameManagedHome } from "./home";
 import { createLocalRuntime, digestIdentity, exactHome, probeLocalProcess } from "./local";
 import { errorDiagnostic, json, parseCaptured, parsePlan, parsePlacement, recordInstalledSession } from "./journal";
-import { changedProjectConfig, inspectProjectConfig, parseProjectConfigInventory, type ConfigCheckedInstall } from "./project-config";
+import { changedSnapshotProjectConfig, inspectProjectConfigBase, rememberCheckoutConfigChanges, type ConfigCheckedInstall } from "./project-config";
 import { refusal } from "./remote";
 import type { CapturedSession, MovingHome, RelocateAdapterOptions, RelocatePlan, SettledHome, SessionOwner, V0Result } from "./types";
 
@@ -148,12 +148,16 @@ export async function installLocalSession(plan:RelocatePlan,captured:CapturedSes
       verifiedArtifactPath:async(id:string)=>id===captured.workspace.bundle.artifactId?bundle:initial.snapshot.bundle.kind==="ready" && id===initial.snapshot.bundle.artifactId?initial.file:options.workspaceImport.verifiedArtifactPath(id),
     };
     const actions = options.journal.read(plan.moveId).filter(row => row.result.root === checkout);
-    const baseline = actions.find(row => row.action === "relocate-project-config-baseline");
-    // Do not mistake already-imported files for the original checkout after a restart or upgrade.
-    if (!baseline && actions.some(row => row.action === "workspace-prepare-start" || row.action === "workspace-prepared"))
-      return refusal("install-failed", "This move started without a project config baseline.", "Undo the move by relocating to the source machine, then retry with the updated version.");
-    const before = baseline ? parseProjectConfigInventory(baseline.result.inventory) : await inspectProjectConfig(checkout, placement.cwd);
-    if (!baseline) options.journal.record(plan.moveId, "relocate-project-config-baseline", json({ root: checkout, inventory: before }));
+    const recordedBase = actions.find(row => row.action === "relocate-project-config-base-commit");
+    let baseCommit = recordedBase?.result.commit;
+    if (!recordedBase) {
+      // A retry must not treat a commit brought in by this move as already trusted.
+      const begun = actions.some(row => row.action === "workspace-prepare-start" || row.action === "workspace-prepared");
+      const candidate = captured.workspace.prerequisites[0] ?? (begun ? null : captured.workspace.head);
+      baseCommit = candidate === null ? null : await inspectProjectConfigBase(repo.path, candidate, imports.run);
+      options.journal.record(plan.moveId, "relocate-project-config-base-commit", { root: checkout, commit: baseCommit });
+    }
+    if (baseCommit !== null && typeof baseCommit !== "string") throw new Error("Invalid journaled project config base");
     const prior=actions.some(row=>row.action==="workspace-prepared" && row.result.stage==="final");
     if(!prior){
       const prepared=await prepareWorkspace(initial.snapshot,checkout,imports);
@@ -165,7 +169,9 @@ export async function installLocalSession(plan:RelocatePlan,captured:CapturedSes
     lastCompleted = "workspace-prepared";
     await verifyWorkspace(prepared,imports);
     lastCompleted = "workspace-verified";
-    const workspaceConfigChanges = changedProjectConfig(before, await inspectProjectConfig(checkout, placement.cwd));
+    const before = prepared.previous ?? (baseCommit === null ? null : { head: baseCommit, indexTree: baseCommit, workingTree: baseCommit });
+    const changes = await changedSnapshotProjectConfig(repo.path, before, captured.workspace, imports.run);
+    const workspaceConfigChanges = rememberCheckoutConfigChanges(options.globalDb, placement, plan.moveId, changes);
     if (workspaceConfigChanges.length && !hubCanHold) {
       return refusal("destination-not-provisioned", "The hub cannot hold a move for project config changes.", "Update roaming on the hub, then retry relocation.");
     }

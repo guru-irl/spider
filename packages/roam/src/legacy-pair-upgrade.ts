@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, realpathSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, readSync, realpathSync } from "node:fs";
 import type { BigIntStats } from "node:fs";
-import { dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import type { Db } from "@spider/db-core";
 import { parsePublicationFailure } from "./intercom-publication";
 import { openDiagnosticSnapshot } from "./diagnostic-snapshot";
@@ -11,6 +11,10 @@ import { readLocalIdentity } from "./runtime";
 
 const LEGACY_JOURNAL_MAX_BYTES = 64 * 1024 * 1024;
 const MAX_EVIDENCE_ENTRIES = 1024;
+const MAX_MAILBOX_PROOF_BYTES = 1024;
+type MailboxSnapshot = { file: string; db: Db };
+type MirrorRow = { id: number; from_session: string | null; to_session: string | null; kind: string | null; body: string | null;
+  created_at: number; delivered_at: number | null; read_at: number | null };
 
 const directoryIdentity = (stat: BigIntStats): string =>
   [stat.dev, stat.ino, stat.mode & 0o170000n, stat.uid].join(":");
@@ -109,6 +113,7 @@ class MarkerObservation {
   private readonly evidence = new Map<string, string | null>();
   private readonly directoryEntries = new Map<string, string[]>();
   private count = 0;
+  private readonly mailbox = { attached: 0, detached: 0 };
 
   private record(label: string, value: string): void { this.hash.update(label).update("\0").update(value).update("\n"); }
   private stat(file: string, label: string, kind: "evidence" | "ancestor" = "evidence"): BigIntStats | null {
@@ -148,7 +153,37 @@ class MarkerObservation {
     }
     return stat;
   }
-  private scan(file: string, label: string, privateMode: boolean, pairRoot: boolean, depth = 0, pairNamespace = pairRoot): void {
+  private localProof(file: string, name: string, stat: BigIntStats, snapshot: MailboxSnapshot): boolean {
+    const match = /^([1-9][0-9]{0,15})-([a-f0-9]{64})\.json$/.exec(name);
+    const id = Number(match?.[1]);
+    if (!match || !Number.isSafeInteger(id) || !stat.isFile() || (stat.mode & 0o7777n) !== 0o600n || stat.size > BigInt(MAX_MAILBOX_PROOF_BYTES)) return false;
+    const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const bytes = Buffer.alloc(Number(stat.size));
+    try {
+      if (stamp(fstatSync(fd, { bigint: true })) !== stamp(stat)) throw new EvidenceChanged();
+      let offset = 0;
+      while (offset < bytes.length) {
+        const count = readSync(fd, bytes, offset, bytes.length - offset, offset);
+        if (count === 0) throw new EvidenceChanged();
+        offset += count;
+      }
+      if (stamp(fstatSync(fd, { bigint: true })) !== stamp(stat)) throw new EvidenceChanged();
+    } finally { closeSync(fd); }
+    let proof: unknown;
+    try { proof = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); }
+    catch { return false; }
+    if (!object(proof) || Object.keys(proof).length !== 2 || !Object.hasOwn(proof, "messageId") || proof.kind !== "local" ||
+        typeof proof.messageId !== "string" || proof.messageId.length === 0 || proof.messageId.length > 256) return false;
+    const row = snapshot.db.prepare("SELECT id,from_session,to_session,kind,body,created_at,delivered_at,read_at FROM message_mirror WHERE id=?").get(id) as MirrorRow | undefined;
+    // Match MessageStore's original source path and payload, not the snapshot filename.
+    const digest = row && createHash("sha256").update(JSON.stringify([snapshot.file, row.id, row.from_session, row.to_session, row.kind, row.body, row.created_at])).digest("hex");
+    const classification = !row ? "detached" : digest === match[2] ? "attached" : "mismatch";
+    this.record("local-mailbox", JSON.stringify([classification, createHash("sha256").update(bytes).digest("hex"), digest, row?.delivered_at, row?.read_at]));
+    if (classification === "mismatch") return false;
+    this.mailbox[classification]++;
+    return true;
+  }
+  private scan(file: string, label: string, privateMode: boolean, pairRoot: boolean, depth = 0, pairNamespace = pairRoot, mailbox?: MailboxSnapshot): void {
     if (depth > 8) throw new Error("Evidence nesting limit");
     const before = this.directory(file, label, privateMode);
     if (!before) return;
@@ -167,16 +202,20 @@ class MarkerObservation {
         if (!current) throw new Error("Evidence entry disappeared");
         if (pairRoot && ["queue.db-wal", "queue.db-shm", "queue.db-journal"].includes(name) && !queue)
           this.unknown.add("legacy intercom queue sidecar without queue");
-        this.findings.add(pairNamespace ? "legacy intercom pair state" : "legacy intercom route ledger");
+        const finding = pairNamespace ? "legacy intercom pair state" : "legacy intercom route ledger";
         if (current.isSymbolicLink() || !owned(current) || process.platform !== "win32" && (current.mode & 0o022n) !== 0n ||
-            !(current.isDirectory() || current.isFile() || current.isSocket()) || current.isFile() && current.nlink !== 1n)
+            !(current.isDirectory() || current.isFile() || current.isSocket()) || current.isFile() && current.nlink !== 1n) {
+          this.findings.add(finding);
           throw new Error("Unsafe evidence entry");
+        }
+        if (mailbox && (before.mode & 0o7777n) === 0o700n && this.localProof(child, name, current, mailbox)) continue;
+        this.findings.add(finding);
         if (current.isDirectory()) this.scan(child, childLabel, privateMode, false, depth + 1, pairNamespace);
       }
       if (stamp(fstatSync(fd, { bigint: true })) !== stamp(before)) throw new EvidenceChanged();
     } finally { closeSync(fd); }
   }
-  root(root: string): void {
+  root(root: string, skipGlobalLedger: boolean): void {
     if (!isAbsolute(root) || resolve(root) !== root) { this.unknown.add("legacy intercom root unavailable"); return; }
     try {
       const rootBefore = this.directory(root, "root", false, "ancestor");
@@ -203,15 +242,15 @@ class MarkerObservation {
         }));
       });
     } catch { this.unknown.add("legacy intercom paths or configuration unavailable"); }
-    this.routeLedger(root);
+    if (!skipGlobalLedger) this.routeLedger(root);
   }
-  routeLedger(parent: string): void {
+  routeLedger(parent: string, mailbox?: MailboxSnapshot): void {
     try {
       if (!isAbsolute(parent) || resolve(parent) !== parent) throw new Error("Unsafe route root");
       const before = this.directory(parent, "route-root", false, "ancestor");
       if (!before) return;
       withPinnedLegacyDirectory(parent, before, () => this.withStableEvidence(() => {
-        this.scan(join(parent, "intercom-routes"), "intercom-routes", false, false);
+        this.scan(join(parent, "intercom-routes"), "intercom-routes", false, false, 0, false, mailbox);
       }));
     } catch { this.unknown.add("legacy intercom route ledger unavailable"); }
   }
@@ -248,14 +287,15 @@ class MarkerObservation {
     const findings = [...this.findings], unknown = [...this.unknown];
     const inventory: LegacyUpgradeInventory = unknown.length ? { status: "legacy-upgrade-unverified", findings: [...unknown, ...findings] }
       : findings.length ? { status: "legacy-upgrade-blocked", findings } : { status: "legacy-upgrade-ready", findings: [] };
+    if (this.mailbox.attached || this.mailbox.detached) inventory.localMailbox = this.mailbox;
     return { inventory, fingerprint: this.hash.update(JSON.stringify(inventory)).digest("hex") };
   }
 }
 
 /** Inspect only ownership, type, presence, and the old config. Never open the pair queue. */
-export function inspectLegacyPairUpgrade(root: string): LegacyPairObservation {
+export function inspectLegacyPairUpgrade(root: string, options?: { skipGlobalLedger?: true }): LegacyPairObservation {
   const observation = new MarkerObservation();
-  observation.root(root);
+  observation.root(root, options?.skipGlobalLedger === true);
   return observation.result();
 }
 
@@ -264,10 +304,12 @@ export function openLegacyJournalSnapshot(root: string): Db | undefined {
   return new MarkerObservation().journal(root);
 }
 
-/** Old local route ledgers sit beside global, project, repository, and replica stores. */
-export function inspectLegacyPairRouteLedger(storeFile: string): LegacyPairObservation {
+/** Pass a snapshot only for the verified global store. All other ledgers stay conservative. */
+export function inspectLegacyPairRouteLedger(storeFile: string, globalSnapshot?: Db): LegacyPairObservation {
   const observation = new MarkerObservation();
-  observation.routeLedger(dirname(storeFile));
+  const mailbox = globalSnapshot && basename(storeFile) === "spider.db" && resolve(storeFile) === storeFile
+    ? { file: storeFile, db: globalSnapshot } : undefined;
+  observation.routeLedger(dirname(storeFile), mailbox);
   return observation.result();
 }
 

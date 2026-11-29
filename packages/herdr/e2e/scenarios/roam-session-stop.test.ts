@@ -85,7 +85,10 @@ async function stopAndStart(suite: Suite): Promise<void> {
     const start = async (previous: NonNullable<typeof originalOwner>, stage: string) => {
       await mutate('start');
       await status('running');
-      const started = await proof(stage);
+      // Running is published once the new generation holds the ID lock and file lease. pi records
+      // session_start after its extensions load, so wait within a bound for a verifiable owner.
+      const started = await waitFor(`start leaves one verified owner (${stage})`, () => proof(stage),
+        snapshot => snapshot.liveOwnerCount === 1 && snapshot.owner !== null, deadline(20_000), { reconcileMs: 750 });
       expect(started).toMatchObject({ sessionId, file: originalFile, cwd: originalCwd, liveOwnerCount: 1, transcriptPrefixHash });
       expect(started.owner).not.toEqual(previous);
       expect(started.box.home).toEqual(started.hub.home);

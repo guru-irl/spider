@@ -1,20 +1,19 @@
 import { closeSync, constants, existsSync, fchmodSync, fstatSync, lstatSync, openSync, readdirSync, realpathSync, unlinkSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
 import { migrate, openDb, openDbReadOnly, type Db } from "@spider/db-core";
-import { MappingFenceError, applyBatch } from "@spider/db-core/roam/apply";
+import { MappingFenceError, PEER_ORIGIN_CONFLICT, applyBatch } from "@spider/db-core/roam/apply";
 import { catalogReplica, replicaPath } from "@spider/db-core/roam/catalog";
 import { isRoamUuid, storeScope, validateBatch } from "@spider/db-core/roam/codec";
 import { createReplicaEffects } from "@spider/db-core/roam/effects";
 import { createExportPolicy } from "@spider/db-core/roam/event-policy";
 import { exportBatch } from "@spider/db-core/roam/export";
 import { localEntries, writeLocal } from "@spider/db-core/roam/local-state";
-import { openRoamStoreReadOnly, roamStorePath } from "@spider/db-core/roam/reads";
-import type { ApplyReceipt, BatchArtifact, StoreBarrier, StoreKey } from "@spider/db-core/roam/types";
+import { openRoamPathReadOnly, openRoamStoreReadOnly, roamStorePath } from "@spider/db-core/roam/reads";
+import type { ApplyReceipt, BatchArtifact, Home, StoreBarrier, StoreKey } from "@spider/db-core/roam/types";
 import type { AgentPorts, RoamConfig, StorePort } from "./contracts";
 import { enableMemoryCapture } from "@spider/db-core/roam/seed";
-import { sessionHome } from "./homes";
 import { listStoreKeys, StoreInventoryError } from "./store-inventory";
-import { acquireTransferLease, defaultStagingRoot, openStaging, openOutgoingStaging, privateDirectory, readPrivate, hash } from "./staging";
+import { acquireTransferLease, defaultStagingRoot, openStaging, openOutgoingStaging, privateDirectory, readPrivate } from "./staging";
 
 export function batchReceipt(db: Db, batch: BatchArtifact): ApplyReceipt | null {
   const h = batch.header;
@@ -26,8 +25,21 @@ export function batchReceipt(db: Db, batch: BatchArtifact): ApplyReceipt | null 
     throw new Error("Conflicting or uncommitted batch receipt");
   return { batchId: h.batchId, stream: h.senderStream, through: h.through, sha256: batch.sha256, applyMs: null };
 }
+/** Replication uses the committed owner for both legacy and managed homes. */
+export function replicationHome(globalDb: Db, sessionId: string): Home | null | "unknown" {
+  try {
+    const row = globalDb.prepare("SELECT machine_id, epoch, move_id, updated_at FROM session_homes WHERE session_id=?")
+      .get(sessionId) as { machine_id: string; epoch: number; move_id: string | null; updated_at: number } | undefined;
+    if (!row) return null;
+    if (!isRoamUuid(row.machine_id)) return "unknown";
+    return { sessionId, machineId: row.machine_id, epoch: row.epoch, moveId: row.move_id, updatedAt: row.updated_at };
+  } catch { return "unknown"; }
+}
+
 export interface StoreAdapter extends StorePort {
   openStore: AgentPorts["openStore"];
+  /** Only local worktree setup callers can select the staging mode. */
+  accept(key: StoreKey, artifact: BatchArtifact, mode?: "local-worktree"): Promise<ApplyReceipt>;
   receipt(key: StoreKey, artifact: BatchArtifact): ApplyReceipt | null;
   head(key: StoreKey): StoreBarrier;
   recoverCatalog(): void;
@@ -155,8 +167,19 @@ export function createStorePort(config: RoamConfig, globalDb: Db, options: { all
       if (row && (!Number.isSafeInteger(row.last_seq) || row.last_seq < 0)) throw new Error("Invalid committed cursor");
       return row?.last_seq ?? 0;
     },
-    async accept(key, artifact) {
+    async accept(key, artifact, mode) {
       if (artifact.header.storeKey !== key || artifact.header.count === 0) throw new Error("Invalid nonempty import");
+      // Sync matches the export header to the enrolled peer before accepting it.
+      const sender = artifact.header.senderMachine;
+      const fromHub = sender === config.hubMachineId;
+      const localWorktree = mode === "local-worktree";
+      if (localWorktree) {
+        if (config.role !== "hub" || !fromHub || sender !== config.machineId || !key.startsWith("worktree:") || key !== options.unmappedWorktree)
+          throw new Error("Local staging requires a hub worktree snapshot");
+      } else if (config.role === "hub" ? fromHub : !fromHub) {
+        throw new Error("Unexpected roaming batch sender");
+      }
+      const peerToHub = !localWorktree && config.role === "hub";
       const root = defaultStagingRoot();
       const already = batchReceipt(openStore(key).db, artifact);
       const staged = relative(join(root, "incoming", artifact.header.senderMachine, "artifacts"), artifact.file);
@@ -187,22 +210,17 @@ export function createStorePort(config: RoamConfig, globalDb: Db, options: { all
             }
             const input = staging && manifest ? staging.reserveValidationCopy(manifest, attempt) : artifact.file;
             reserved = !!staging;
-            const valid = await validateBatch({ ...artifact, file: input }, { storeKey: key, senderMachine: artifact.header.senderMachine,
-              senderStream: artifact.header.senderStream, now: Date.now() });
+            const valid = await validateBatch({ ...artifact, file: input }, { storeKey: key, senderMachine: sender,
+              senderStream: artifact.header.senderStream, now: Date.now(), peerToHub });
             validFile = staging && manifest ? staging.promoteValidationCopy(manifest, attempt, valid.file) : valid.file;
             reserved = false;
-            if (config.role === "hub" && key.startsWith("worktree:")) {
-              const bytes = readPrivate(validFile, valid.byteLength);
-              if (bytes.length !== valid.byteLength || hash(bytes) !== valid.sha256) throw new Error("Validated batch changed");
-              const records = bytes.toString("utf8").trimEnd().split("\n").slice(1).map(line => JSON.parse(line) as { entity: string; op: string; rowKey: string; body: { origin_machine: string } | null });
-              globalDb.raw.transaction(() => {
-                for (const record of records) if (record.entity === "sessions" && record.op === "put" && record.body)
-                  writeLocal(globalDb, "observed-origin", JSON.stringify([record.rowKey, record.body.origin_machine]), { id: record.rowKey, origin: record.body.origin_machine });
-              }).immediate();
-            }
             for (let attempt = 0;; attempt++) {
               db = openStore(key).db;
-              try { committed = applyBatch(db, { ...valid, file: validFile }, { hubMachine: config.hubMachineId, effects, now: Date.now(), sessionHome: id => sessionHome(globalDb, id) }); break; }
+              try {
+                committed = applyBatch(db, { ...valid, file: validFile }, { hubMachine: config.hubMachineId, effects,
+                  now: Date.now(), sessionHome: id => replicationHome(globalDb, id) });
+                break;
+              }
               catch (error) { if (!(error instanceof MappingFenceError) || attempt >= 1) throw error; }
             }
           } catch (error) { if (reserved && staging && manifest) staging.cancelValidationCopy(manifest, attempt, () => true); throw error; }
@@ -245,16 +263,42 @@ export function createStorePort(config: RoamConfig, globalDb: Db, options: { all
     },
     origins() {
       const result = new Map<string, Set<string>>();
-      for (const row of localEntries<{ id: string; origin: string }>(globalDb, "observed-origin")) {
-        if (!result.has(row.value.id)) result.set(row.value.id, new Set());
-        result.get(row.value.id)!.add(row.value.origin);
-      }
+      const note = (id: string, origin: string) => {
+        let origins = result.get(id);
+        if (!origins) result.set(id, origins = new Set());
+        origins.add(origin);
+      };
+      const localSessions = new Set<string>(), inspected = new Set<string>();
+      const inspectLocal = (db: Db) => {
+        for (const { id } of db.prepare("SELECT id FROM sessions WHERE origin_machine=?").iterate(config.machineId) as Iterable<{ id: string }>)
+          localSessions.add(id);
+        inspected.add(db.raw.name);
+      };
       for (const key of listStoreKeys(globalDb).filter(key => key.startsWith("worktree:"))) {
         const db = openStore(key).db;
-        for (const row of db.prepare("SELECT row_key,body_json FROM roam_changes WHERE entity='sessions' AND op='put'").all() as { row_key: string; body_json: string }[]) {
+        inspectLocal(db);
+        for (const row of db.prepare("SELECT row_key,body_json FROM roam_changes WHERE entity='sessions' AND op='put'").iterate() as Iterable<{ row_key: string; body_json: string }>) {
           const body = JSON.parse(row.body_json) as { origin_machine: string };
-          if (!result.has(row.row_key)) result.set(row.row_key, new Set());
-          result.get(row.row_key)!.add(body.origin_machine);
+          note(row.row_key, body.origin_machine);
+        }
+        for (const { value } of localEntries<{ id: string; origin: string }>(db, PEER_ORIGIN_CONFLICT)) note(value.id, value.origin);
+      }
+      if (config.role === "hub" && result.size > 0) {
+        // A registered local session may not have a key or a seed yet. A peer
+        // copy must not decide its home while that local seed is absent.
+        for (const { db_path } of globalDb.prepare("SELECT db_path FROM projects").all() as { db_path: string }[]) {
+          if (inspected.has(db_path)) continue;
+          let db: Db | undefined;
+          try {
+            db = openRoamPathReadOnly(db_path);
+            if (db && Number(db.pragma("user_version")) === 14 &&
+                db.prepare("SELECT 1 FROM roam_meta WHERE machine_id=?").get(config.machineId)) inspectLocal(db);
+          } catch { /* Inventory handles unavailable registrations. */ }
+          finally { db?.close(); }
+        }
+        for (const [id, origins] of result) {
+          if (origins.has(config.machineId)) result.set(id, new Set([config.machineId]));
+          else if (localSessions.has(id)) result.delete(id);
         }
       }
       return result;

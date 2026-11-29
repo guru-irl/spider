@@ -178,7 +178,10 @@ export function registerHooks(pi: PiLikeAPI, herdrGuard?: HerdrToolGuard, admitt
       pi.on(name, (event: any, ctx?: unknown) => {
         try {
           const cwd = cwdOf(ctx) ?? String(event?.cwd ?? process.cwd());
-          return { skillPaths: contributeSkillPaths(cwd) };
+          let trusted = false;
+          try { trusted = (ctx as Partial<ExtensionContext> | undefined)?.isProjectTrusted?.() === true; }
+          catch { /* Missing trust information must not enable project skills. */ }
+          return { skillPaths: contributeSkillPaths(cwd, trusted) };
         } catch {
           return undefined;
         }

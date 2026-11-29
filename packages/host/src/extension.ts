@@ -19,6 +19,7 @@ import { notifyHandler, parseNotificationInput } from "./notifications/action.js
 import { checkDecisionScope, DECISION_DB_UNAVAILABLE, DECISION_NO_UI, executeDecisionAction } from "./decisions/actions";
 import { nativeDecisionCwd, registerDecisionSessions, type DecisionSessionPorts } from "./decisions/session";
 import { openDecisionStore } from "./decisions/store";
+import { installDecisionDelivery } from "./decisions/delivery";
 import { HERDR_NOTICES, herdrErrorNotice } from '@spider/herdr/notices';
 import { HerdrError } from '@spider/herdr/client/parse';
 import { RemoteRuntimeError } from '@spider/herdr/remote/runtime';
@@ -1191,7 +1192,9 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   // action needs no closure deps; the /todos command resolves db+session per call.
   registerAction("todo", makeTodo());
   // No answer screen is installed yet. In production canPost stays false.
-  const decisions = registerDecisionSessions(pi as unknown as ExtensionAPI, ordinaryWorkAllowed, ports.decisions);
+  const decisionApi = pi as unknown as ExtensionAPI;
+  const decisions = registerDecisionSessions(decisionApi, ordinaryWorkAllowed, ports.decisions, () => decisionDelivery.wake());
+  const decisionDelivery = installDecisionDelivery(decisionApi, decisions.active);
   const decisionHandler: ActionHandler = (args, ctx) => ctx.decisionAccess
     ? executeDecisionAction(args, ctx.decisionAccess) : { error: "Decisions and status require a native Pi session." };
   registerAction("ask", decisionHandler);
@@ -1657,6 +1660,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       currentContext = undefined;
       currentSessionId = "";
       // /reload retains process-owned locks, not the old control service.
+      if (event?.reason === "quit" || event?.reason === "reload") decisionDelivery.dispose();
       if (event?.reason === "reload") {
         const mounted = moveActivation; moveActivation = null;
         await mounted?.close();

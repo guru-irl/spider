@@ -93,8 +93,10 @@ function runBlock(t: T, r: RunLike, width: number, expanded: boolean, formatRunC
   }
   // Unlike the indented detail rows, this full-width row gets its lead cell from the box.
   const base = glyph + (subjects.length ? ` ${subjects.join(sep)}` : "");
+  const costText = r.costText ?? (r.usageCosts ? formatRunCost(r.usageCosts)
+    : r.model?.startsWith("github-copilot/") ? "" : undefined);
   const usage = ["done", "failed", "cancelled"].includes(status) && ((r.token_count ?? 0) > 0 || (r.compactionCount ?? 0) > 0)
-    ? (subjects.length ? sep : " ") + t.fg("dim", formatRunUsage(r.token_count ?? 0, r.cost, r.compactionCount, r.costText ?? (r.usageCosts ? formatRunCost(r.usageCosts) : undefined)))
+    ? (subjects.length ? sep : " ") + t.fg("dim", formatRunUsage(r.token_count ?? 0, r.cost, r.compactionCount, costText))
     : "";
   const model = t.fg("muted", shortModel(r.model, t.modelName));
   let left = base + usage;

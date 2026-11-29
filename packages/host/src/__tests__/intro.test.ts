@@ -1,13 +1,17 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { SessionManager, type ExtensionAPI, type ExtensionContext, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import { SessionManager, Theme, type ExtensionAPI, type ExtensionContext, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { parseColor, stripTerminalSequences, visibleWidth, type TuiMouseEvent } from "@earendil-works/pi-tui";
-import { openDb, WORKTREE_SCHEMA } from "@spider/db-core";
+import { openDb, paths, WORKTREE_SCHEMA } from "@spider/db-core";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { TabbedReader, type IntroTheme } from "@spider/ui";
+import { coerce, getField, TabbedReader, type IntroTheme } from "@spider/ui";
+import { configValues } from "../control.js";
 import { testScratchPath } from "./testutil.js";
+import glass from "../../../herdr/assets/themes/dracula-plus-glass.json" with { type: "json" };
 
 import { readIntroStats, registerIntro } from "../intro/index.js";
+import { resourcesDocument } from "../intro/resources.js";
 const theme: IntroTheme = {
   fg: (_role, text) => text, bold: text => text, style: text => text,
   colors: { customMessageBg: parseColor("#202022") },
@@ -60,8 +64,13 @@ it("shows zero for a fresh session and unknown DB counts for a resumed session w
 });
 
 type Handler = (event: unknown, ctx: ExtensionContext) => unknown;
+function introProject() {
+  const cwd = temporaryCwd();
+  execFileSync("git", ["init", "-q", cwd]);
+  return cwd;
+}
 function fixture(options: { cwd?: string; session?: SessionManager; mode?: ExtensionContext["mode"]; admitted?: boolean } = {}) {
-  const cwd = options.cwd ?? temporaryCwd();
+  const cwd = options.cwd ?? introProject();
   const session = options.session ?? SessionManager.inMemory(cwd);
   const handlers = new Map<string, Handler>(), printed: string[] = [];
   const commands = new Map<string, Handler>(), shortcuts = new Map<string, (ctx: ExtensionContext) => unknown>();
@@ -119,7 +128,43 @@ function fixture(options: { cwd?: string; session?: SessionManager; mode?: Exten
   };
 }
 
+it("offers spin, counterweight and weave in the config picker and defaults to spin", () => {
+  const field = getField("ui.intro");
+  expect(field).toMatchObject({ type: "enum", default: "spin", enum: ["spin", "counterweight", "weave"] });
+  for (const style of ["spin", "counterweight", "weave"]) expect(coerce(field!, style)).toEqual({ ok: true, value: style });
+  expect(coerce(field!, "typo").ok).toBe(false);
+});
+
+it("renders the system prompt without a gutter and wraps at the full width", () => {
+  const colors = Object.fromEntries(Object.entries(glass.colors).map(([role, value]) => [role, glass.vars[value as keyof typeof glass.vars] ?? value]));
+  const realTheme = new Theme(colors as ConstructorParameters<typeof Theme>[0], colors as ConstructorParameters<typeof Theme>[1], "truecolor");
+  const doc = resourcesDocument({ prompt: "abcdefghijkl\nsecond line", skills: [], extensions: [], prompts: [] }, realTheme);
+  const rendered = doc.tabs[0]!.content.render(12);
+  expect(rendered.at(-1)).toContain("\x1b[48;");
+  const rows = rendered.map(stripTerminalSequences);
+  expect(rows.slice(rows.lastIndexOf("") + 1)).toEqual(["abcdefghijkl", "second line "]);
+});
+
 describe("interactive intro lifecycle", () => {
+  it("keeps Hinge selectable and falls back to the spun web for an unknown stored value", async () => {
+    const cwd = introProject();
+    const root = paths.projectRoot(cwd);
+    mkdirSync(root, { recursive: true });
+    const f = fixture({ cwd });
+    const render = async (value?: string) => {
+      if (value) writeFileSync(join(root, "config.json"), JSON.stringify({ "ui.intro": value }));
+      await f.start();
+      try { return f.header!.render(80).slice(0, -3).map(stripTerminalSequences).join("\n"); }
+      finally { await f.shutdown("new"); }
+    };
+    const defaultHeader = await render();
+    expect(defaultHeader).toMatch(/[\u2801-\u28ff]/u);
+    expect(defaultHeader).not.toMatch(/[▀▄]/u);
+    expect(await render("counterweight")).toMatch(/[▀▄]/u);
+    expect(await render("typo")).toBe(defaultHeader);
+    expect(configValues(cwd).config["ui.intro"]).toBe("spin");
+  });
+
   it.each(["startup", "new", "resume", "reload", "fork"])("mounts through setHeader on %s", async reason => {
     const f = fixture();
     await f.start(reason);

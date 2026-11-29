@@ -8,6 +8,7 @@ import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@e
 import { activeChildCount, registerChild, registerShared, releaseShared, reloadWouldInterrupt, unregisterChild } from "@spider/subagents";
 import { withPiEvents, hostUnitPorts } from "./fixtures/pi-events.js";
 import { agentsHostFixture } from "./fixtures/agents-host.js";
+import { accentFixtureTheme } from "./fixtures/accent-theme.js";
 import { clearActions } from "../dispatch.js";
 import { registerAutoReload } from "../auto-reload.js";
 import * as reloadModule from "../auto-reload.js";
@@ -178,7 +179,7 @@ it("waits for the real /agents selector until escape closes it", async () => {
   const context = { mode: "tui", hasUI: true, cwd, isIdle: () => true, hasPendingMessages: () => false,
     sessionManager: { getSessionId: () => "agents-overlay", getSessionFile: () => undefined, getEntries: () => [], getBranch: () => [] },
     getContextUsage: () => null,
-    ui: { ...terminal.ui, getEditorText: () => "", setFooter: vi.fn() }, reload };
+    ui: { ...terminal.ui, theme: { ...terminal.ui.theme, colors: accentFixtureTheme().colors }, getEditorText: () => "", setFooter: vi.fn() }, reload };
   try {
     for (const handler of [...(hooks.get("session_start") ?? [])]) await handler({ reason: "startup" }, context);
     const open = commands.get("agents")!.handler("", context);

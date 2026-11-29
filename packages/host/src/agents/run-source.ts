@@ -28,7 +28,7 @@ export function createRunSource(db: Db, sessionId: string): RunSource {
     let cached = costs.get(row.id);
     if (!cached || cached.tokens !== row.token_count) {
       const summary = runUsageSummary(db, row.id);
-      cached = { tokens: row.token_count, cost: sumUsage(summary.usage.map(r => r.usage)).cost.total, usageCosts: summary.usage.map(r => ({ provider: r.provider, cost: r.usage.cost.total })), compactionCount: summary.compactionCount };
+      cached = { tokens: row.token_count, cost: sumUsage(summary.usage.map(r => r.usage)).cost.total, usageCosts: summary.costs, compactionCount: summary.compactionCount };
       costs.set(row.id, cached);
     }
     return { ...row, cost: cached.cost, usageCosts: cached.usageCosts, compactionCount: cached.compactionCount };

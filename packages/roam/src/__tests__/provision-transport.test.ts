@@ -77,7 +77,7 @@ it.each(["release", "direct"] as const)("reports missing Node type stripping thr
   const before = f.calls.length;
   const operation = path === "release"
     ? port.launchRelease(handle, "op-1", `${bootstrapPeer.globalRoot}/roam/provision/op-1/release-request`)
-    : port.executeProvision(handle, { action: "pair-unit-repair", operationId: "op-1", machineId: bootstrapPeer.machineId,
+    : port.executeProvision(handle, { action: "clear-secrets", operationId: "op-1", machineId: bootstrapPeer.machineId,
       globalRoot: bootstrapPeer.globalRoot, node: bootstrapPeer.node, cli: bootstrapPeer.cli, pi: bootstrapPeer.pi });
   await expect(operation).rejects.toMatchObject({
     name: "UnsupportedProvisioningNodeError",
@@ -114,17 +114,14 @@ it("consent-fences private-mode repair and validates its per-path JSON result", 
   await expect(port.executeProvision(handle, request)).rejects.toMatchObject({ code: "invalid-provision-reply" });
 });
 
-it("consent-fences pair-unit repair and rejects malformed results", async () => {
+it("rejects the retired pair-unit repair action even with consent", async () => {
   const f = fixture(), port = create!(f.options, f.journal), handle = await port.transport.resolve(bootstrapPeer);
   const request = { action: "pair-unit-repair", operationId: "op-1", machineId: bootstrapPeer.machineId, globalRoot: bootstrapPeer.globalRoot,
     node: bootstrapPeer.node, pi: bootstrapPeer.pi, cli: bootstrapPeer.cli, home: "/home/fixture", agentDir: "/home/fixture/.pi/agent" };
-  await expect(port.executeProvision(handle, request)).rejects.toMatchObject({ code: "consent-required" });
   f.consent();
-  await expect(port.executeProvision(handle, request)).resolves.toBe(true);
-  f.state.provisionReply = { version: 1, kind: "provision", value: { repaired: true } };
-  await expect(port.executeProvision(handle, request)).rejects.toMatchObject({ code: "invalid-provision-reply" });
-  f.state.provisionReply = { version: 1, kind: "provision", error: "intercom-unit-mismatch" };
-  await expect(port.executeProvision(handle, request)).rejects.toMatchObject({ code: "intercom-unit-mismatch" });
+  const before = f.calls.length;
+  await expect(port.executeProvision(handle, request)).rejects.toMatchObject({ code: "invalid-provision-request" });
+  expect(f.calls).toHaveLength(before);
 });
 
 it("preserves validated agent-mode refusals from previews and installer replies", async () => {
@@ -390,7 +387,7 @@ it("launches both provisioning paths as JavaScript modules", async () => {
     bootstrapPeer.node, "--input-type=module", "-e", expect.any(String), requestFile,
   ]);
 
-  await port.executeProvision(handle, { action: "pair-unit-repair", operationId: "op-1", machineId: bootstrapPeer.machineId,
+  await port.executeProvision(handle, { action: "clear-secrets", operationId: "op-1", machineId: bootstrapPeer.machineId,
     globalRoot: bootstrapPeer.globalRoot, node: bootstrapPeer.node, cli: bootstrapPeer.cli, pi: bootstrapPeer.pi });
   const exec = f.calls.at(-1)!.argv;
   expect(exec.slice(exec.indexOf("--") + 1)).toEqual([

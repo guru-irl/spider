@@ -197,7 +197,7 @@ async function viewerRunCwd(directory: string | undefined, runId: RunId): Promis
   } catch { /* Missing, malformed, ambiguous or unsafe metadata is never a launch failure. */ }
 }
 
-export function mountHerdr(pi: ExtensionAPI, options: HostHerdrOptions): HerdrMount {
+export function mountHerdr(pi: ExtensionAPI, options: HostHerdrOptions, testTiming: { coreWatchIntervalMs?: number } = {}): HerdrMount {
   if (process.env.PI_SUBAGENT_CHILD === '1') return mountChildHerdr(pi, options, jobIdsForToolResult);
   let context: ExtensionContext | null = null, owner: Owner | null = null, config: HerdrConfig | null = null;
   let client: ReturnType<typeof createHcClient> | null = null, app: ReturnType<typeof createAppClient> | null = null;
@@ -454,7 +454,7 @@ export function mountHerdr(pi: ExtensionAPI, options: HostHerdrOptions): HerdrMo
       } catch { /* A check-then-connect race remains inactive and retries at the bounded interval. */ }
       finally { await probe?.dispose(); checking = false; }
     };
-    coreWatch = setInterval(() => { void check(); }, 2000); coreWatch.unref?.();
+    coreWatch = setInterval(() => { void check(); }, testTiming.coreWatchIntervalMs ?? 2000); coreWatch.unref?.();
   };
   const probeCore = (current: Owner): Promise<void> => {
     if (coreProbe) return coreProbe;
@@ -567,7 +567,7 @@ export function mountHerdr(pi: ExtensionAPI, options: HostHerdrOptions): HerdrMo
       stopped = false; activationEnv = env;
       const activeOwner = owner;
       if (ctx.mode === 'tui' && ctx.hasUI) await publishSessionAccent(activeOwner.sessionId, sessionAccent(ctx.sessionManager).hex);
-      coreWatch = setInterval(() => { void probeCore(activeOwner).catch(report); }, 2000); coreWatch.unref?.();
+      coreWatch = setInterval(() => { void probeCore(activeOwner).catch(report); }, testTiming.coreWatchIntervalMs ?? 2000); coreWatch.unref?.();
       if (ctx.modelRegistry) await regenerateGlobalHerdrTemplates(templatePorts, () => disposed || stopped).catch(report);
       routing ??= registerHerdrRouting(registrationPi, routingPorts);
       if (ctx.hasUI) shortcuts ??= registerHerdrShortcuts(registrationPi, views);

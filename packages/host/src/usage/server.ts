@@ -59,13 +59,14 @@ function send(res: ServerResponse, body: string, maximum: number): boolean {
  * until browser/session, idle expiry or server shutdown. A port-qualified name prevents
  * collisions, not exposure to another service on the same loopback hostname.
  */
-export async function startUsageHttpServer(options: HttpOptions): Promise<{ pid: number; port: number; close(): Promise<void> }> {
+type HttpTestTiming = { headersTimeoutMs?: number; connectionsCheckingIntervalMs?: number };
+export async function startUsageHttpServer(options: HttpOptions, testTiming?: HttpTestTiming): Promise<{ pid: number; port: number; close(): Promise<void> }> {
   const assets = await loadDashboardAssets(options.dashboardDir);
-  return startUsageHttpServerWithAssets(options, assets);
+  return startUsageHttpServerWithAssets(options, assets, testTiming);
 }
 
 /** Boot loads assets before starting any reader or participant. */
-export async function startUsageHttpServerWithAssets(options: HttpOptions, assets: Awaited<ReturnType<typeof loadDashboardAssets>>): Promise<{ pid: number; port: number; close(): Promise<void> }> {
+export async function startUsageHttpServerWithAssets(options: HttpOptions, assets: Awaited<ReturnType<typeof loadDashboardAssets>>, testTiming: HttpTestTiming = {}): Promise<{ pid: number; port: number; close(): Promise<void> }> {
   const now = options.now ?? Date.now;
   const modelNames = options.modelNamesFile ? createModelNamesReader(options.modelNamesFile) : undefined;
   // A random instance secret binds lookups even if options.instanceId and clocks are reused.
@@ -119,8 +120,8 @@ export async function startUsageHttpServerWithAssets(options: HttpOptions, asset
     idleTimer.unref();
   };
   const activity = () => { deadline = now() + idleMs; armIdle(); };
-  const server = createServer({ headersTimeout: 5000, requestTimeout: 10_000, keepAliveTimeout: 2000,
-    connectionsCheckingInterval: 1000, maxHeaderSize: 16_384 }, (req, res) => {
+  const server = createServer({ headersTimeout: testTiming.headersTimeoutMs ?? 5000, requestTimeout: 10_000, keepAliveTimeout: 2000,
+    connectionsCheckingInterval: testTiming.connectionsCheckingIntervalMs ?? 1000, maxHeaderSize: 16_384 }, (req, res) => {
     res.setHeader("Content-Type", "application/json; charset=utf-8");
     for (const [name, value] of Object.entries(securityHeaders)) res.setHeader(name, value);
     const rawAsset = req.url?.startsWith("/assets/") === true;

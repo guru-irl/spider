@@ -190,6 +190,18 @@ test('endpoint planning lists publication paths without writing and recognizes a
   ] });
 });
 
+test('doctor warns when the staged endpoint predates the installed build', async () => {
+  const f = await fixture(), source = join(f.packageRoot, 'dist/herdr/pane-endpoint.mjs');
+  const before = await readFile(f.registry);
+  expect(await inspectPaneInstallation('local', () => probeLocalPaneEndpoint(f.root, f.packageRoot))).toEqual({ failures: [] });
+  await writeFile(source, (await readFile(source, 'utf8')) + '\n// newer build');
+  const report = await inspectPaneInstallation('local', () => probeLocalPaneEndpoint(f.root, f.packageRoot));
+  expect(report.failures).toEqual([]);
+  expect(report.warnings).toEqual([{ item: 'pane-installation', code: 'pane-endpoint-stale', message: expect.stringMatching(/pane endpoint.*older than the installed build/i), repair: expect.stringMatching(/rerun.*setup/i) }]);
+  expect(await readFile(f.registry)).toEqual(before);
+  expect(await readFile(f.marker).catch(() => null)).toBeNull();
+});
+
 test('local installation probe handshakes without source effects or registry writes', async () => {
   const f = await fixture(), before = await readFile(f.registry);
   await probeLocalPaneEndpoint(f.root, f.packageRoot);

@@ -47,6 +47,12 @@ function host(mode: string): { child: ChildProcess; output: () => string; discon
     exports.EmbeddingModel = {BGESmallENV15: 'fixture'};
     exports.FlagEmbedding = {async init() {
       process.send({type: 'phase', pid: process.pid});
+      if (mode === 'disconnected' || mode === 'disconnect-event') {
+        // Node calls reallyExit after the JS exit event. Model a blocked native
+        // shutdown without depending on how long teardown takes on this runner.
+        const gate = new Int32Array(new SharedArrayBuffer(4));
+        process.reallyExit = () => Atomics.wait(gate, 0, 0);
+      }
       if (mode === 'disconnected') {
         recordDisconnect();
         Object.defineProperty(process, 'connected', {value: false});

@@ -9,6 +9,9 @@ import { isPeerFailureReason } from "./peer-errors";
 import { INTERCOM_UNIQUENESS_DESCRIPTION } from "./intercom-readiness";
 import { storeScope } from "@spider/db-core/roam/codec";
 import { isPermissionRepairCommand, isPermissionTighteningCount, isAgentModeRepairs, isAgentModeRefusal } from "./provision-permissions";
+import { isMachineId } from "./machine-id";
+import type { ProvisionCliRequest } from "./provision-cli";
+import { validFirstBoxAlias, validFirstBoxCoreUnit, validFirstBoxPath } from "./provision-first-box";
 import { parseFirstHomeWithheld } from "./first-home-diagnostics";
 
 export type PublicControl =
@@ -63,19 +66,44 @@ export function parsePublicControl(input: readonly string[]): PublicControl | nu
     try { if (storeScope(b) === "worktree") return null; } catch { return null; }
     return { kind: "memory-tag", storeKey: b, uuid: c, machine };
   }
-  if (command === "provision" && plain(a)) {
-    const seen = new Set<string>();
-    for (let i = 3; i < args.length; i++) {
-      const flag = args[i];
-      if (!["--release", "--yes", "--replace-core-pin", "--use-destination-auth", "--no-settings", "--consent", "--operation-id", "--skill", "--consent-provider"].includes(flag) || seen.has(flag) && !["--skill", "--consent-provider"].includes(flag)) return null;
-      seen.add(flag);
-      if (["--yes", "--replace-core-pin", "--use-destination-auth", "--no-settings"].includes(flag)) continue;
-      if (!plain(args[++i]) || flag === "--release" && !isAbsolute(args[i])) return null;
-    }
+  if (command === "provision" && plain(a) && parseProvisionOptions(a, args.slice(3))) {
     return { kind: "provision", machine: a, options: args.slice(3) };
   }
   return null;
 }
+const firstBoxFlags = ["--node", "--hc", "--box-root", "--npm-prefix", "--agent-dir", "--core-unit"];
+const copyFlags = ["--skill", "--consent-provider", "--no-settings", "--consent"];
+const provisionSwitches = new Set(["--yes", "--replace-core-pin", "--use-destination-auth", "--no-settings", "--enroll"]);
+const provisionValues = new Set(["--release", "--operation-id", "--consent", "--skill", "--consent-provider", ...firstBoxFlags]);
+
+export function parseProvisionOptions(target: string, args: readonly string[]): Omit<ProvisionCliRequest, "root"> | null {
+  if (!plain(target)) return null;
+  const seen = new Set<string>(), values = new Map<string, string>(), skills: string[] = [], consentedProviders: string[] = [];
+  for (let index = 0; index < args.length; index++) {
+    const flag = args[index], repeated = flag === "--skill" || flag === "--consent-provider";
+    if (seen.has(flag) && !repeated) return null;
+    seen.add(flag);
+    if (provisionSwitches.has(flag)) continue;
+    if (!provisionValues.has(flag)) return null;
+    const value = args[++index];
+    if (firstBoxFlags.includes(flag) && flag !== "--core-unit" ? !validFirstBoxPath(value) : !plain(value)) return null;
+    if (flag === "--skill") skills.push(value);
+    else if (flag === "--consent-provider") consentedProviders.push(value);
+    else values.set(flag, value);
+  }
+  const release = values.get("--release"), operationId = values.get("--operation-id");
+  if (release !== undefined && !isAbsolute(release)) return null;
+  const input = { target, release, operationId, yes: seen.has("--yes"), consent: values.get("--consent") ?? null, skills, consentedProviders,
+    noSettings: seen.has("--no-settings"), useDestinationAuth: seen.has("--use-destination-auth"), replaceCorePin: seen.has("--replace-core-pin") };
+  if (!seen.has("--enroll")) return firstBoxFlags.some(flag => seen.has(flag)) ? null : input;
+  if (!validFirstBoxAlias(target) || !input.useDestinationAuth || copyFlags.some(flag => seen.has(flag)) || input.replaceCorePin ||
+      release !== undefined && !validFirstBoxPath(release) || operationId !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(operationId)) return null;
+  const node = values.get("--node"), core = values.get("--hc"), globalRoot = values.get("--box-root"), npmPrefix = values.get("--npm-prefix");
+  const agentDir = values.get("--agent-dir"), coreUnit = values.get("--core-unit");
+  if (!node || !core || !globalRoot || !npmPrefix || !agentDir || coreUnit !== undefined && !validFirstBoxCoreUnit(coreUnit)) return null;
+  return { ...input, enroll: { node, core, globalRoot, npmPrefix, agentDir, ...(coreUnit === undefined ? {} : { coreUnit }) } };
+}
+
 export function controlRefusal(control: PublicControl, config: RoamConfig): string | null {
   if (!config.enabled && !["status", "doctor", "enable", "disable", "provision", "forget", "stores-prune"].includes(control.kind)) return "roaming-disabled";
   if (config.role === "box" && !(control.kind === "status" || control.kind === "repo-map" || control.kind === "stores-prune" || control.kind === "doctor" && control.machine === undefined)) return "mac-hub-required";
@@ -93,6 +121,7 @@ export function resolveControlMachine(target: string, config: RoamConfig): strin
   return matches.length === 1 ? matches[0].machineId : null;
 }
 const token = (value: unknown): string | null => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,255}$/.test(value) ? value : null;
+export type ControlOutcomeScope = "setup" | "first-provision";
 export type SafeControlOutcome = Outcome<unknown> & { refusal?: MoveRefusal };
 const syncReasons = new Set(["Synchronization complete", "Synchronization needs attention", "Hub synchronization is disabled", "Machine is not enrolled",
   "Peer store is quarantined", "Peer store is quarantined or invalid", "Operation journal result is pending reconciliation", "Peer operation is pending reconciliation",
@@ -119,7 +148,7 @@ export function controlWarningText(value: string): string {
   return value === "tool-auth-unverified" ? "tool-auth-unverified: gh auth status, Git identity, and configured CLIs were not checked." : value;
 }
 /** Do not serialize arbitrary participant values or error messages at a public boundary. */
-export function safeControlOutcome(result: Outcome<unknown> & { refusal?: unknown }): SafeControlOutcome {
+export function safeControlOutcome(result: Outcome<unknown> & { refusal?: unknown }, scope?: ControlOutcomeScope): SafeControlOutcome {
   const home = safeHome(result.home);
   const rawRefusal = result.refusal && typeof result.refusal === "object" && !Array.isArray(result.refusal) ? result.refusal as Record<string, unknown> : null;
   const withheld = result.code !== 0 && result.reason === "move-source-home-mismatch" ? parseFirstHomeWithheld(rawRefusal?.firstHomeWithheld) : null;
@@ -134,6 +163,9 @@ export function safeControlOutcome(result: Outcome<unknown> & { refusal?: unknow
   const raw = result.value && typeof result.value === "object" && !Array.isArray(result.value) ? result.value as Record<string, unknown> : null;
   const value: Record<string, unknown> = {};
   if (raw) {
+    if (scope === "setup" && result.code === 0 && result.reason === "setup-complete" && isMachineId(raw.machineId)) value.machineId = raw.machineId;
+    if (scope === "first-provision" && result.code === 0 && ["installed", "installed-hosting-disabled"].includes(result.reason) &&
+        validFirstBoxPath(raw.installedCli)) value.installedCli = raw.installedCli;
     if (result.code === 0 && ["moved", "same-home", "rolled-back"].includes(result.reason) && typeof raw.destinationRoot === "string" && isAbsolute(raw.destinationRoot) && raw.destinationRoot.length <= 4096 && !/[\u0000-\u001f\u007f]/.test(raw.destinationRoot)) value.destinationRoot = raw.destinationRoot;
     if (result.reason === "store-prune-failed" && raw.failure && typeof raw.failure === "object" && !Array.isArray(raw.failure)) {
       const failure = raw.failure as Record<string, unknown>;

@@ -8,7 +8,7 @@ import { dirname, join, resolve } from "node:path";
 import type { Blocker } from "@spider/db-core/roam/types";
 import { DEFAULT_LIMITS } from "../contracts";
 import type { GitPorts } from "../contracts";
-import { isUnsafeWorktreeConfig, snapshotWorkspace } from "../workspace";
+import { isAllowedWorktreeConfig, snapshotWorkspace } from "../workspace";
 
 interface Fixture { base: string; root: string; origin: string; scratch: string; ports: GitPorts }
 const roots: string[] = [];
@@ -286,47 +286,78 @@ withPublishedSnapshot("keeps pre-stage refs while capturing a later final stage"
   expect(blob(f, final.workingTree, "binary.dat")).toEqual(Buffer.from("later edit\n"));
 });
 
-const configCases: readonly { category: string; cases: readonly [string, string, boolean][] }[] = [
+const configCases: readonly { category: string; cases: readonly [string, string][] }[] = [
   { category: "identity and signing", cases: [
-    ["user.Email", "fixture@example.invalid", true], ["AUTHOR.name", "name", true],
-    ["committer.email", "fixture@example.invalid", true], ["gpg.ssh.signingKey", "key", true],
+    ["user.Email", "fixture@example.invalid"], ["AUTHOR.name", "name"],
+    ["committer.email", "fixture@example.invalid"], ["gpg.ssh.signingKey", "key"],
   ] },
   { category: "credentials", cases: [
-    ["credential.helper", "helper", true], ["http.https://example.invalid/.extraHeader", "secret", true],
-    ["auth.accessToken", "secret", true], ["auth.password", "secret", true], ["auth.apiKey", "secret", true],
-    ["auth.secret", "secret", true], ["http.proxy", "https://account:secret@example.invalid", true],
-    ["custom.endpoint", "https://example.invalid/?access_token=secret", true],
-    ["custom.endpoint", "https://example.invalid/", false], ["http.sslverify", "true", false],
-    ["http.https://account:secret@example.invalid/.sslverify", "true", true],
+    ["credential.helper", "helper"], ["http.https://example.invalid/.extraHeader", "secret"],
+    ["auth.accessToken", "secret"], ["auth.password", "secret"], ["auth.apiKey", "secret"],
+    ["auth.secret", "secret"], ["http.proxy", "https://account:secret@example.invalid"],
+    ["custom.endpoint", "https://example.invalid/?access_token=secret"],
+    ["custom.endpoint", "https://example.invalid/"], ["http.sslverify", "true"],
+    ["http.https://account:secret@example.invalid/.sslverify", "true"],
   ] },
   { category: "URLs and subsections", cases: [
-    ["URL.https://example.invalid/.insteadOf", "x", true], ["remote.Private.Name.url", "x", true],
-    ["remote.Private.Name.pushurl", "x", true], ["remote.Private.Name.fetch", "x", false],
+    ["URL.https://example.invalid/.insteadOf", "x"], ["remote.Private.Name.url", "x"],
+    ["remote.Private.Name.pushurl", "x"], ["remote.Private.Name.fetch", "x"],
   ] },
   { category: "commands", cases: [
-    ["core.sshCommand", "x", true], ["core.hooksPath", "x", true], ["core.fsmonitor", "x", true],
-    ["x.y.command", "x", true], ["filter.My.Filter.clean", "x", true], ["filter.My.Filter.smudge", "x", true],
-    ["filter.My.Filter.process", "x", true], ["diff.custom.textconv", "x", true], ["gpg.program", "x", true],
-    ["alias.shell", "!run", true], ["alias.shell", "  !run", true], ["alias.short", "log --oneline", false],
-    ["filter.my.required", "true", false],
+    ["core.sshCommand", "x"], ["core.hooksPath", "x"], ["core.fsmonitor", "x"],
+    ["diff.external", "fixture"], ["pager.log", "true"], ["core.askPass", "fixture"],
+    ["core.gitProxy", "fixture"], ["submodule.fixture.update", "checkout"],
+    ["x.y.command", "x"], ["filter.My.Filter.clean", "x"], ["filter.My.Filter.smudge", "x"],
+    ["filter.My.Filter.process", "x"], ["diff.custom.textconv", "x"], ["gpg.program", "x"],
+    ["alias.shell", "!run"], ["alias.shell", "  !run"], ["alias.short", "log --oneline"],
+    ["filter.my.required", "true"],
   ] },
   { category: "includes", cases: [
-    ["include.path", "file", true], ["IncludeIf.gitdir:/example/.path", "file", true], ["core.filemode", "true", false],
+    ["include.path", "file"], ["IncludeIf.gitdir:/example/.path", "file"],
   ] },
   { category: "source-machine paths", cases: [
-    ["core.worktree", "../source", true], ["CORE.BARE", "true", true], ["core.excludesFile", "~/.gitignore", true],
-    ["core.attributesFile", "attributes", true], ["commit.template", "template.txt", true],
-    ["custom.subsection.path", "relative", true], ["custom.certFile", "relative/cert", true],
-    ["custom.note", "/source/private", true], ["custom.note", "../source", true], ["custom.note", "C:relative", true], ["custom.note", "plain", false],
-    ["custom.note", "private/source", true], ["custom.note", "private\\source", true], ["custom./source/private.note", "plain", true],
-    ["core.quotePath", "false", false], ["remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*", false], ["branch.main.merge", "refs/heads/main", false],
+    ["core.worktree", "../source"], ["CORE.BARE", "true"], ["core.excludesFile", "~/.gitignore"],
+    ["core.attributesFile", "attributes"], ["commit.template", "template.txt"],
+    ["custom.subsection.path", "relative"], ["custom.certFile", "relative/cert"],
+    ["custom.note", "/source/private"], ["custom.note", "../source"], ["custom.note", "C:relative"], ["custom.note", "plain"],
+    ["custom.note", "private/source"], ["custom.note", "private\\source"], ["custom./source/private.note", "plain"],
+    ["core.quotePath", "false"], ["remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"], ["branch.main.merge", "refs/heads/main"],
   ] },
 ];
 describe.each(configCases)("worktree config $category", ({ cases }) => {
-  it("classifies unsafe keys without consulting the environment", () => {
-    for (const [key, value, expected] of cases) expect(isUnsafeWorktreeConfig(key, value), key).toBe(expected);
+  it("refuses unsupported keys without consulting the environment", () => {
+    for (const [key, value] of cases) expect(isAllowedWorktreeConfig(key, value), key).toBe(false);
   }, 5000);
 });
+
+it.each([
+  ["CoRe.SpArSeChEcKoUt", "yes"], ["core.sparsecheckoutcone", "OFF"], ["index.sparse", null],
+  ["core.filemode", "1"], ["core.autocrlf", "input"], ["core.autocrlf", "false"],
+  ["core.eol", "lf"], ["core.eol", "crlf"], ["core.eol", "native"],
+] as const)("allows portable worktree config %s = %s", (key, value) => {
+  expect(isAllowedWorktreeConfig(key, value)).toBe(true);
+});
+
+it.each([
+  ["core.sparsecheckout", "maybe"], ["core.sparsecheckoutcone", "input"], ["index.sparse", "yes\nno"],
+  ["core.filemode", "auto"], ["core.autocrlf", "native"], ["core.eol", null], ["core.eol", "auto"],
+] as const)("refuses an out-of-type value for worktree config %s = %s", (key, value) => {
+  expect(isAllowedWorktreeConfig(key, value)).toBe(false);
+});
+
+it("captures only supported worktree keys with values of the right type", async () => {
+  const f = fixture(true), config = gitPath(f, "config.worktree");
+  // Leave the worktree settings inactive in Git so even the invalid fixture is inert.
+  const original = "[CORE]\n\tFiLeMoDe = true\n\tEoL = not-an-eol\n[custom]\n\tnote = example\n";
+  writeFileSync(config, original);
+  const snapshot = await snapshotWorkspace(input(f), f.ports);
+  expect.soft(snapshot.worktreeConfig).not.toMatch(/not-an-eol|example/);
+  expect(snapshot.droppedConfigKeys).toEqual(["core.eol", "custom.note"]);
+  const portable = join(f.scratch, "portable-config");
+  writeFileSync(portable, snapshot.worktreeConfig ?? "");
+  expect(git(f, "config", "--file", portable, "--list")).toBe("core.filemode=true");
+  expect(readFileSync(config, "utf8")).toBe(original);
+}, 5000);
 
 it("copies safe worktree config and reports dropped key names without values", async () => {
   const f = fixture(true);
@@ -343,35 +374,26 @@ it("copies safe worktree config and reports dropped key names without values", a
   writeFileSync(config, original);
   const sourceIndexBytesBefore = readFileSync(gitPath(f, "index"));
   const snapshot = await snapshotWorkspace(input(f), f.ports);
-  expect(snapshot.droppedConfigKeys).toEqual(["core.hookspath", "user.email", "remote.Private.Name.url", "filter.My.Filter.clean", "custom.A.B.note", "custom.<redacted>.note", "alias.dual", "http.<redacted>.extraheader", "http.<redacted>.sslverify", "include.path"]);
-  expect(JSON.stringify(snapshot.droppedConfigKeys)).not.toContain("password");
-  expect(snapshot.worktreeConfig).not.toContain("private-hook");
-  expect(snapshot.worktreeConfig).not.toContain("private@example.invalid");
-  expect(snapshot.worktreeConfig).not.toContain("private-command");
-  expect(snapshot.worktreeConfig).not.toContain("password");
-  expect(snapshot.worktreeConfig).not.toContain("private-comment");
-  expect(snapshot.worktreeConfig).not.toContain("private-inline-comment");
-  expect(snapshot.worktreeConfig).not.toContain("/private/source");
-  expect(snapshot.worktreeConfig).toContain("\tnote = safe-note\n");
-  expect(snapshot.worktreeConfig).toContain("literal#and;semicolons");
-  expect(snapshot.worktreeConfig).toContain("\tfilemode = true ");
-  expect(snapshot.worktreeConfig).toContain("\tfetch = +refs/heads/*:refs/remotes/origin/*\n");
-  expect(snapshot.worktreeConfig).toContain("\tdual = log --oneline\n");
-  expect(snapshot.worktreeConfig).toContain("\trequired = true\n");
+  expect(snapshot.droppedConfigKeys).toEqual([
+    "core.hookspath", "user.email", "remote.<redacted>.url", "remote.<redacted>.fetch", "filter.<redacted>.clean",
+    "filter.<redacted>.required", "custom.<redacted>.value", "custom.<redacted>.note", "alias.dual",
+    "http.<redacted>.extraheader", "http.<redacted>.sslverify", "include.path",
+  ]);
+  expect(snapshot.worktreeConfig).toBe("[core]\n\tfilemode = true\n");
   expect(readFileSync(config, "utf8")).toBe(original);
   expect(readFileSync(gitPath(f, "index"))).toEqual(sourceIndexBytesBefore);
 }, 5000);
 
-it("removes source path values while retaining other values of the same key", async () => {
-  const f = fixture(true);
-  git(f, "config", "extensions.worktreeConfig", "true");
-  const config = gitPath(f, "config.worktree");
-  const values = ["safe", "$HOMELY", "${HOME}LESS", "/private/source", "../private", "./private", "private/source", "private\\source", "~/private", "C:\\private", "\\\\server\\share", "$HOME/private", "${HOME}/private", "file:///private", "https://account:secret@example.invalid", "https://example.invalid/?access_token=secret"];
-  writeFileSync(config, `[custom]\n${values.map(value => `\tnote = ${JSON.stringify(value)}`).join("\n")}\n`);
+it("preserves supported multivars in order while dropping out-of-type values", async () => {
+  const f = fixture(true), config = gitPath(f, "config.worktree");
+  const original = "[index]\n\tsparse = off\n\tsparse = default\n\tsparse\n";
+  writeFileSync(config, original);
   const snapshot = await snapshotWorkspace(input(f), f.ports);
-  const result = join(f.base, "filtered-config"); writeFileSync(result, snapshot.worktreeConfig!);
-  expect(text(f.root, "config", "--file", result, "--get-all", "custom.note")).toBe("safe\n$HOMELY\n${HOME}LESS");
-  expect(snapshot.droppedConfigKeys).toEqual(["custom.note"]);
+  expect(snapshot.droppedConfigKeys).toEqual(["index.sparse"]);
+  const portable = join(f.scratch, "portable-config");
+  writeFileSync(portable, snapshot.worktreeConfig ?? "");
+  expect(git(f, "config", "--file", portable, "--type=bool", "--get-all", "index.sparse")).toBe("false\ntrue");
+  expect(readFileSync(config, "utf8")).toBe(original);
 }, 5000);
 
 it("records effective sparse settings from repository config", async () => {

@@ -154,6 +154,17 @@ describe("registered decision actions", () => {
     expect((await h.run(list)).details).toEqual({ open: [], closed: [] });
   });
 
+  it("names the decision queue instead of the options when eight decisions are open", async () => {
+    const h = mounted();
+    await h.start();
+    for (let number = 1; number <= 8; number++) expect((await h.run(post)).details).toMatchObject({ id: `D${number}` });
+    const refused = await h.run(post);
+    expect(refused.isError).toBe(true);
+    expect(refused.details).toMatchObject({ field: "decisions" });
+    expect(text(refused)).toMatch(/8 open.*withdraw.*wait/i);
+    expect(openProjectStore(h.id).list()).toHaveLength(8);
+  });
+
   it("refuses invalid fields before saving", async () => {
     const h = mounted();
     await h.start();

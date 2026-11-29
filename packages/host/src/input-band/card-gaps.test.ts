@@ -95,26 +95,30 @@ function frame(style: IconStyle = "nerd") {
 const cards: Kind[] = ["organism", "intercom", "compaction", "done", "command", "escalation"];
 const boxed: Kind[] = [...cards, "tool", "user"];
 const pairs = boxed.flatMap(first => boxed.map(second => [first, second] as const));
-it.each(pairs)("joins %s to %s using only the upper bottom edge", (first, second) => {
+it.each(pairs)("joins %s to %s in one row using both padding halves", (first, second) => {
   const f = frame(); f.add(first);
   const firstAlone = f.chat.render(width);
   f.add(second);
   const painted = f.chat.render(width);
   const rows = plain(painted);
   const cap = first === "user" ? "▝" : "▘";
+  const lip = second === "user" ? "▗" : "▖";
+  const seam = first === "user" ? second === "user" ? "▐" : "▞" : second === "user" ? "▚" : "▌";
   const bar = second === "user" ? "▐" : "▌";
-  const bottom = rows.indexOf(cap + "▀".repeat(width - 1));
+  const bottom = rows.indexOf(seam + "▀".repeat(width - 1));
   expect(bottom).toBeGreaterThanOrEqual(0);
   expect(rows[bottom + 1]).toMatch(new RegExp(`^${bar} `, "u"));
   const g = frame(); g.add(second);
   const secondAlone = g.chat.render(width);
-  const coloredGlyph = (row: string, glyph: string) => row.match(new RegExp(`\\x1b\\[38;[\\d;]+m${glyph}\\x1b\\[39m`, "u"))?.[0];
-  const firstEdge = firstAlone.find(row => plain([row])[0]!.startsWith(cap))!;
-  const secondBody = secondAlone.find(row => plain([row])[0]!.startsWith(bar))!;
-  expect(coloredGlyph(firstEdge, cap)).toBeDefined();
-  expect(coloredGlyph(secondBody, bar)).toBeDefined();
-  expect(coloredGlyph(painted[bottom]!, cap)).toBe(coloredGlyph(firstEdge, cap));
-  expect(coloredGlyph(painted[bottom + 1]!, bar)).toBe(coloredGlyph(secondBody, bar));
+  const ink = (row: string, glyph: string) => row.match(new RegExp(`\\x1b\\[(38;[\\d;]+)m${glyph}`, "u"))?.[1];
+  const edge = (rows: readonly string[], glyph: string) => rows.find(row => plain([row])[0]!.startsWith(glyph))!;
+  const upperInk = ink(edge(firstAlone, cap), "▀");
+  const lowerInk = ink(edge(secondAlone, lip), "▄");
+  expect(upperInk).toBeDefined();
+  expect(lowerInk).toBeDefined();
+  expect(painted[bottom]).toContain(`\x1b[${upperInk}m\x1b[48${lowerInk!.slice(2)}m▀`);
+  expect(ink(painted[bottom]!, seam)).toBe(ink(edge(firstAlone, cap), cap));
+  expect(ink(painted[bottom + 1]!, bar)).toBe(ink(edge(secondAlone, bar), bar));
 });
 
 it.each([["user", "assistant"], ["assistant", "user"]] as const)("uses the half edge between %s and %s", (first, second) => {
@@ -144,7 +148,7 @@ it("preserves sent-message OSC markers and mouse hits when its top edge is joine
   const painted = f.chat.render(width);
   const rows = plain(painted);
   const y = rows.findIndex(row => row.includes("User reply"));
-  expect(rows[y - 1]).toBe(`▘${"▀".repeat(width - 1)}`);
+  expect(rows[y - 1]).toBe(`▚${"▀".repeat(width - 1)}`);
   expect(painted[y]).toContain("\x1b]133;A\x07");
   expect(painted[y + 1]).toContain("\x1b]133;B\x07\x1b]133;C\x07");
   const click = (x: number): TuiMouseEvent => ({ type: "click", button: "left", x, y, width,
@@ -159,7 +163,7 @@ it("keeps the compaction open action after a joined sent-message band", () => {
   const rows = plain(f.chat.render(width));
   const y = rows.findIndex(row => row.includes("compaction"));
   const x = visibleWidth(rows[y]!.slice(0, rows[y]!.indexOf("open ↗")));
-  expect(rows[y - 1]).toBe(`▝${"▀".repeat(width - 1)}`);
+  expect(rows[y - 1]).toBe(`▞${"▀".repeat(width - 1)}`);
   expect(f.chat.handleMouse({ type: "click", button: "left", x, y, width, height: rows.length,
     screenX: x, screenY: y, shift: false, alt: false, ctrl: false })).toMatchObject({ handled: true });
   expect(f.opens).toHaveLength(1);
@@ -218,7 +222,7 @@ it.each(["branch", "skill"] as const)("uses half edges around the %s summary and
   for (const order of [["organism", kind], [kind, "organism"]] as const) {
     const g = frame(); for (const item of order) g.add(item);
     const joined = plain(g.chat.render(width));
-    const bottom = joined.findIndex(row => row.startsWith("▘"));
+    const bottom = joined.findIndex(row => /^▌▀+$/u.test(row));
     expect(joined[bottom + 1]).toMatch(/^▌ /u);
   }
 });
@@ -280,7 +284,7 @@ it("joins cards across an invisible assistant turn", () => {
   const invisible = new AssistantMessageComponent({ ...response, content: [{ type: "toolCall", id: "next", name: "tool", arguments: {} }], stopReason: "toolUse" }, false, undefined, "", 0);
   invisible.addChild(new Spacer(2)); f.chat.addChild(invisible); f.add("intercom");
   const rows = plain(f.chat.render(width));
-  const bottom = rows.findIndex(row => /^▘▀+$/u.test(row));
+  const bottom = rows.findIndex(row => /^▌▀+$/u.test(row));
   expect(rows[bottom + 1]).toMatch(/^▌ /u);
 });
 

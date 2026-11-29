@@ -285,9 +285,9 @@ describe("transcript card bars", () => {
     update(first, { exitCode: 0 }); update(second, { exitCode: 1 }, true);
     const root = new Container(); root.addChild(first); root.addChild(second);
     const rows = root.render(64); const plain = rows.map(stripTerminalSequences);
-    const end = plain.findIndex(row => row.startsWith("▘"));
+    const end = plain.findIndex(row => /^▌▀+$/u.test(row));
     expect(end).toBeGreaterThan(0);
-    expect(rows[end]).toContain(theme.fg("success", "▘"));
+    expect(rows[end]).toContain(theme.fg("success", "▌"));
     expect(rows[end + 1]).toContain(theme.fg("error", "▌"));
     const y = plain.findIndex((row, i) => row.includes("collapsed") && i > end);
     expect(y).toBeGreaterThan(end);

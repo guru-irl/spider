@@ -23,6 +23,37 @@ export function stripRow(row: string, bg: string, width: number, prefix = ""): s
   return bg + prefix + reopenBackground(truncateToWidth(row, width, "", true), bg) + BG_RESET;
 }
 
+const EDGE_INK = /\x1b\[(38;(?:2;\d+;\d+;\d+|5;\d+)|3[0-7]|9[0-7])m$/u;
+const OSC = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/gu;
+
+function paintedEdge(row: string, side: "top" | "bottom") {
+  const at = row.indexOf(BAND_GLYPHS[side]);
+  if (at < 0) return undefined;
+  const ink = EDGE_INK.exec(row.slice(0, at));
+  if (!ink) return undefined;
+  const prefix = row.slice(0, ink.index);
+  const cap = stripTerminalSequences(prefix);
+  const bar = cap === "" ? undefined : prefix.replace(OSC, "");
+  return { ink: ink[0], code: ink[1]!, cap, bar, controls: prefix.match(OSC)?.join("") ?? "" };
+}
+
+/** A top-half glyph inks the upper card; its background inks the lower half. */
+export function composeHalfEdges(upper: string, lower: string, width: number): string | undefined {
+  const bottom = paintedEdge(upper, "bottom"), top = paintedEdge(lower, "top");
+  if (!bottom || !top) return undefined;
+  const lowerBg = `\x1b[${top.code.startsWith("38;") ? `48${top.code.slice(2)}` : Number(top.code) + 10}m`;
+  let bar = bottom.bar ?? top.bar;
+  if (bottom.bar && top.bar) {
+    // There is one foreground color per cell. Keep the upper bar's color at
+    // the seam and use the lower card's color on its first full row.
+    const upperLeft = bottom.cap === BAND_GLYPHS.barBottom;
+    const lowerLeft = top.cap === BAND_GLYPHS.barTop;
+    const glyph = upperLeft ? lowerLeft ? BAND_GLYPHS.bar : "▚" : lowerLeft ? "▞" : BAND_GLYPHS.barRight;
+    bar = bottom.bar.replace(bottom.cap, glyph);
+  }
+  return bottom.controls + (bar ?? "") + bottom.ink + lowerBg + BAND_GLYPHS.bottom.repeat(width - Number(Boolean(bar))) + "\x1b[39m\x1b[49m";
+}
+
 export function isImageRow(row: string): boolean {
   return row.includes("\x1b_G") || row.includes("\x1b]1337;File=");
 }

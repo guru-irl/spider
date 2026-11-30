@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Gurupungav Narayanan
 import { readFile, readlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { expect } from 'vitest';
 import { openDb } from '@spider/db-core';
 import { processStartIdentity } from '../../src/jobs/handoff.js';
@@ -13,6 +14,7 @@ import type { Suite } from '../harness/suite.js';
 import { deadline, waitFor } from '../harness/wait.js';
 import { mark } from './child-scripts.js';
 import { assertNativeLaunch } from './relocate-assertions.js';
+import { formatRelocateTiming, readRelocateTimings, summarizeRelocateTiming, type RelocateMeasurement } from './relocate-timing.js';
 import { prepareRoamingFixture, type RoamingFixtureMachine as Machine } from './roam-setup.js';
 
 export interface RelocateOwner { pid: number; terminal: string; sessionId: string; file: string; cwd: string }
@@ -22,7 +24,7 @@ export interface RelocateFixture {
   hub: Machine; box: Machine; original: RelocateOwner;
   home(machine?: Machine): HomeRow | null;
   owner(machine: Machine, terminal: string, sessionId: string, placement?: { file: string; cwd: string }): Promise<RelocateOwner>;
-  relocate(sessionId: string, target: string): Promise<{ terminal: string; file: string; cwd: string }>;
+  relocate(sessionId: string, target: string, timingDirection?: RelocateMeasurement['direction']): Promise<{ terminal: string; file: string; cwd: string }>;
   turn(machine: Machine, owner: RelocateOwner, marker: string, answer: string): Promise<void>;
   gitState(cwd: string): Promise<GitState>;
   close(): Promise<void>;
@@ -135,17 +137,26 @@ export async function relocateFixture(suite: Suite, { hubCoreWrapper }: { hubCor
       return found;
     };
     let calls = 0;
-    const relocate: RelocateFixture['relocate'] = async (id, target) => {
+    const relocate: RelocateFixture['relocate'] = async (id, target, timingDirection) => {
       const call = ++calls;
+      const started = timingDirection ? performance.now() : undefined;
       const result = await suite.invoke(hub.node, [hub.cli, 'roam', 'relocate', id, target, '--json'], hub.env);
+      const totalMs = started === undefined ? undefined : performance.now() - started;
       await suite.evidence(`v0-relocate-${call}.json`, result);
       expect(result.exitCode, result.stderr + result.stdout).toBe(0);
-      const reply = JSON.parse(result.stdout) as { ok?: boolean; value?: { terminal?: string; placement?: { file?: string; cwd?: string; sessionId?: string } } };
+      const reply = JSON.parse(result.stdout) as { ok?: boolean; value?: { moveId?: string | null; terminal?: string; placement?: { file?: string; cwd?: string; sessionId?: string } } };
       expect(reply.ok, result.stdout).toBe(true);
       const value = reply.value, placement = value?.placement;
       if (!value?.terminal || !placement?.file || !placement.cwd || placement.sessionId !== id) throw new Error('relocate reply has no exact session placement');
       if (suite.ownPath(placement.file) !== placement.file || suite.ownPath(placement.cwd) !== placement.cwd) {
         throw new Error('relocate reply placement is not canonical');
+      }
+      if (timingDirection && totalMs !== undefined) {
+        if (!value.moveId) throw new Error('relocate reply has no move ID for timing');
+        const steps = readRelocateTimings(join(hub.root, 'roam', 'journal.db'), value.moveId);
+        const measurement = summarizeRelocateTiming(timingDirection, value.moveId, totalMs, steps);
+        console.log(formatRelocateTiming(measurement));
+        await suite.evidence(`R18-move-${timingDirection}.json`, measurement);
       }
       return { terminal: value.terminal, file: placement.file, cwd: placement.cwd };
     };

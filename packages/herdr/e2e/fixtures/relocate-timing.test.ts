@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { openDb } from '@spider/db-core';
@@ -68,8 +68,26 @@ describe('relocation checkpoint timing reader', () => {
     expect(() => readRelocateTimings(file, 'v0-wrong')).toThrow();
   });
 
+  it('reads a read-only journal without changing its bytes or mixing in another move', async () => {
+    const file = await writeMove();
+    const journal = openJournal(file);
+    journal.begin({ id: 'v0-other', machineId: hub, expectedEpoch: 1, kind: 'relocate-v0', args: {} });
+    journal.record('v0-other', 'relocate-checkpoint', { timing: { step: 'check', startedAt: 1, endedAt: 2, elapsedMs: 99 } });
+    const before = readFileSync(file);
+    chmodSync(file, 0o400);
+    const result = readRelocateTimings(file, moveId);
+    expect(result).toHaveLength(9);
+    expect(result[0]).toEqual({ step: 'check', elapsedMs: 0.5 });
+    expect(readFileSync(file)).toEqual(before);
+  });
+
   it('rejects a missing timing in a non-final checkpoint', async () => {
     const file = await writeMove({ missing: 'pull-source' });
+    expect(() => readRelocateTimings(file, moveId)).toThrow();
+  });
+
+  it('rejects missing start timing even when confirmation is included in start', async () => {
+    const file = await writeMove({ missing: 'start-destination', included: true });
     expect(() => readRelocateTimings(file, moveId)).toThrow();
   });
 
@@ -84,7 +102,7 @@ describe('relocation checkpoint timing reader', () => {
     ]);
   });
 
-  it.each(['-1', '1e999', '"bad"', 'null'])('rejects invalid elapsed time %s', async value => {
+  it.each(['-1', '1e999', '"bad"', 'null', 'true', 'false'])('rejects invalid elapsed time %s', async value => {
     const file = await writeMove();
     change(file, `UPDATE roam_operation_actions SET result_json=json_set(result_json,'$.timing.elapsedMs',json('${value}')) WHERE operation_id='${moveId}' AND json_extract(result_json,'$.timing.step')='check'`);
     expect(() => readRelocateTimings(file, moveId)).toThrow();

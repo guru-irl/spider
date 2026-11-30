@@ -23,7 +23,7 @@ async function roundTrip(suite: Suite): Promise<void> {
     const before = await readFile(source.file);
     await suite.evidence('R18-before.jsonl', before);
 
-    const outward = await fixture.relocate(id, suite.cores!.machine);
+    const outward = await fixture.relocate(id, suite.cores!.machine, 'outward');
     const awayHome = { session_id: id, machine_id: box.id, epoch: 3, state: 'running', destination: null };
     expect(fixture.home()).toMatchObject(awayHome);
     expect(fixture.home(box)).toMatchObject(awayHome);
@@ -41,7 +41,7 @@ async function roundTrip(suite: Suite): Promise<void> {
     expect(afterAwayTurn.length).toBeGreaterThan(arrived.length);
     expect(afterAwayTurn.subarray(0, arrived.length).equals(arrived)).toBe(true);
 
-    const returning = await fixture.relocate(id, 'mac');
+    const returning = await fixture.relocate(id, 'mac', 'return');
     const finalHome = fixture.home();
     expect(finalHome).toMatchObject({ session_id: id, machine_id: hub.id, epoch: 5, state: 'running', destination: null });
     if (!finalHome) throw new Error('final home is missing');

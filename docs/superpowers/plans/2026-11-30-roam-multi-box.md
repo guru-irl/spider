@@ -159,7 +159,14 @@ Run `spider roam remove <alias> --from <uuid> [--operation-id <id>] [--yes] [--j
 
 - [ ] **Red:** Drive the public remove command against real hub state. Require the exact alias and UUIDv4, an existing revocation from forget with destroyed confirmation, no homes on that UUID including stopped or legacy rows, no incomplete operation involving that UUID, and no move in flight on the hub. Treat unknown operation attribution as involved.
 - [ ] **Green:** Use Task 6's durable evidence and Task 4's checked publication. Record the removal intent before removing the exact peer and direct route. Commit the reservation removal with the completed outcome. Replay with the same operation ID. The revocation is permanent, and removal does not contact the box or change homes.
-- [ ] **Accept:** Expect code 0 `peer-removed`, including completed replay. Expect code 1 `peer-mismatch`, `peer-not-revoked`, `peer-has-homes`, `peer-operation-incomplete`, or `peer-move-in-flight` for a failed prerequisite. Expect code 2 `invalid-arguments` for invalid syntax and code 3 `remove-pending` for a busy lock, unreadable evidence, or interrupted publication. Verify that fresh enrollment can reuse the alias but cannot reuse the revoked UUID.
+- [ ] **Accept:** Verify the removal exit codes below. Verify that fresh enrollment can reuse the alias but cannot reuse the revoked UUID.
+
+| Code | Removal outcome |
+| --- | --- |
+| `0` | `peer-removed`, including completed replay. |
+| `1` | `roaming-config-unavailable`, `mac-hub-required`, `peer-route-unsupported`, `peer-mismatch`, `peer-not-revoked`, `peer-has-homes`, `peer-operation-incomplete`, or `peer-move-in-flight` for a failed prerequisite. `remove-consent-required` if there is no terminal or `--yes`. `consent-refused` if the user declines. |
+| `2` | `invalid-arguments` for invalid syntax. |
+| `3` | `remove-pending` for a busy lock, unreadable evidence, or interrupted publication. |
 
 ### Task 10: Exercise packed enrollment and removal, then write the guide
 

@@ -107,6 +107,23 @@ function emitOutcome(io: CommandIO, result: Outcome<unknown> & { refusal?: unkno
   else (safe.code === 0 ? io.out : io.err)(text ?? controlText(safe));
   return safe.code;
 }
+function removalRefusalText(reason: string, machineId: string): string | undefined {
+  switch (reason) {
+    case "peer-not-revoked":
+      return `peer-not-revoked. Confirm the box is destroyed before running: spider roam forget ${machineId} --confirm "destroyed ${machineId}"\n`;
+    case "peer-has-homes":
+      return "peer-has-homes. Run spider roam status to find homes that still name this UUID. Resolve those homes before removing the box.\n";
+    case "peer-operation-incomplete":
+      return "peer-operation-incomplete. Run spider roam status to check for unfinished work. An unfinished sync cannot be settled after forget.\n";
+    case "peer-move-in-flight":
+      return "peer-move-in-flight. Wait for the move to finish before removing the box.\n";
+    case "peer-mismatch":
+      return "peer-mismatch. Run spider roam status to check the alias and UUID. If they match, run spider roam doctor.\n";
+    case "remove-consent-required":
+      return "remove-consent-required. Pass --yes to run without a terminal.\n";
+    default: return undefined;
+  }
+}
 function positional(value: string | undefined, literal: boolean): boolean {
   return typeof value === "string" && value.length > 0 && (literal || !value.startsWith("-")) && !/[\u0000-\u001f\u007f]/.test(value);
 }
@@ -340,7 +357,7 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
       const retry = `spider roam remove ${control.alias} --from ${control.from} --operation-id ${result.operationId}${control.yes ? " --yes" : ""}${jsonOutput ? " --json" : ""}`;
       const message = result.code === 0 ? `Removed ${control.alias} from the hub. Its UUID remains revoked.\n`
         : result.reason === "remove-pending" ? `remove-pending. Retry the same request: ${retry}\n`
-        : result.reason === "provision-consent-required" ? "provision-consent-required. Pass --yes to run without a terminal.\n" : undefined;
+        : removalRefusalText(result.reason, control.from);
       if (jsonOutput && result.code === 3 && message) io.err(message);
       return emitOutcome(io, result, jsonOutput, message, "removal");
     }
@@ -684,7 +701,7 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
         for (const home of status.homes) io.out(`Home ${clean(home.sessionId)}: ${clean(home.machineId)} (epoch ${home.epoch}).\n`);
         for (const session of status.sessions) io.out(sessionStatusText(session));
         for (const session of status.homeConflicts) io.out(`Home conflict: ${clean(session)}.\n`);
-        for (const peer of status.peers) io.out(`Peer ${clean(peer.alias)}: ${peer.connected === null ? "connection unknown" : peer.connected ? "connected" : "disconnected"}; last sync ${timestamp(peer.lastSyncAt)}; observation age ${number(peer.observationAgeMs)} ms; backlog ${number(peer.backlog)}${peer.failure ? `; ${clean(peer.failure)}` : ""}.\n`);
+        for (const peer of status.peers) io.out(`Peer ${clean(peer.alias)} (${clean(peer.machineId)}): ${peer.connected === null ? "connection unknown" : peer.connected ? "connected" : "disconnected"}; last sync ${timestamp(peer.lastSyncAt)}; observation age ${number(peer.observationAgeMs)} ms; backlog ${number(peer.backlog)}${peer.failure ? `; ${clean(peer.failure)}` : ""}.\n`);
         for (const store of status.stores) {
           io.out(`Store ${clean(store.key)}: head ${store.head}, ${store.changes} changes, log ${number(store.logBytes)} bytes, versions ${number(store.versionBytes)} bytes, ${store.tombstones} tombstones.\n`);
           for (const cursor of store.cursors) io.out(`  Cursor ${clean(cursor.machineId)} / ${clean(cursor.stream)}: ${cursor.through}.\n`);

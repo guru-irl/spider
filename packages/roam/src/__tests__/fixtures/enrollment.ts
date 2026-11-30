@@ -138,8 +138,11 @@ export function enrollmentFixture(ordinary = false): EnrollmentFixture {
     if (argv.includes(BOOTSTRAP_HOME_SCRIPT)) return envelope("/home/demo");
     if (argv.includes(BOOTSTRAP_AGENT_DIRECTORY_SCRIPT)) return envelope({ version: 1, kind: "agent-directory", value: "default" });
     if (argv.includes(BOOTSTRAP_SETTINGS_SCRIPT)) return envelope({ version: 1, kind: "settings-preview", value: { fingerprint: "a".repeat(64), digests: [] } });
-    if (argv.includes(BOOTSTRAP_SCRIPT)) return envelope(inventoryEnvelope({ ...healthyInventory(), pi: peer.pi,
-      roaming: remote.claimed ? { rootExists: true, rootSafe: true, identityExists: true, machineId: remote.claimed } : healthyInventory().roaming }));
+    if (argv.includes(BOOTSTRAP_SCRIPT)) {
+      const inventory = healthyInventory();
+      return envelope(inventoryEnvelope({ ...inventory, pi: peer.pi, core: { ...inventory.core, unit: paths.coreUnit },
+        roaming: remote.claimed ? { rootExists: true, rootSafe: true, identityExists: true, machineId: remote.claimed } : inventory.roaming }));
+    }
     if (argv.includes(BOOTSTRAP_LEGACY_PAIR_SCRIPT)) return envelope({ version: 1, kind: "legacy-pair", value: remote.legacyPairs });
     const request = JSON.parse(options.stdin!.toString("utf8"));
     if (argv.includes(BOOTSTRAP_IDENTITY_SCRIPT)) {

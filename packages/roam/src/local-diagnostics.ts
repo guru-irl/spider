@@ -44,6 +44,7 @@ import { publicationDiagnostics } from "./intercom-publication";
 import { formatRevocationGates } from "./cause-codes";
 import { inspectIntercomReadiness, intercomReadinessDiagnostics, validIntercomReadiness, type IntercomReadiness } from "./intercom-readiness";
 import { readPrivateBytes } from "./selected-files";
+import { readWithheldManagedRouteAliases } from "./peer-publication";
 import { readV0Routes, type V0Routes } from "./relocate/intercom-routes";
 import { readManagedHome } from "./relocate/home";
 import { invalidStopRecordRows } from "./relocate/local-records";
@@ -556,8 +557,13 @@ export function localPendingMoveDiagnostics(root: string): Diagnostic[] {
 export function localRelayDiagnostics(root: string, config: RoamConfig, atMs?: number): Diagnostic[] {
   if (!config.enabled || config.intercom.enabled) return [];
   let routes: V0Routes;
-  try { routes = readV0Routes(root, config); }
-  catch (error) {
+  try {
+    routes = readV0Routes(root, config);
+    if (routes.version === 1 && config.role === "hub") {
+      return readWithheldManagedRouteAliases(root).map(alias => ({ severity: "warning", repairCommand: null,
+        reason: `managed-route-withheld:${alias}` }));
+    }
+  } catch (error) {
     const absent = missing(error) && !existsSync(join(root, "roam", "intercom-v0.json"));
     return [{ severity: absent ? "info" : "warning", repairCommand: null, reason: absent
       ? "intercom-relay-config-missing: No local roam/intercom-v0.json."

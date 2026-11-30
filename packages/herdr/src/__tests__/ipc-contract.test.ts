@@ -24,6 +24,8 @@ test('the foundation entrypoint exports the IPC builder and decoders as values',
 
 const requests: contracts.SessionIpcRequest[] = [ping,
   { op: 'openView', view: 'usage', generation },
+  { op: 'openStatus', generation },
+  { op: 'openDecisions', generation },
   { op: 'openRun', runId, generation },
   { op: 'steerRun', runId, text: 'Use a smaller case', generation },
   { op: 'subscribeRun', runId, cursor: null, generation },
@@ -55,6 +57,8 @@ test.each(requests)('decodes authenticated $op envelopes and requests', request 
 test.each([
   { ...ping, generation: undefined }, { ...ping, op: 'feed-list' },
   { op: 'openView', generation, view: 'editor' },
+  { op: 'openStatus', generation, at: 100 },
+  { op: 'openDecisions', generation, id: 'D1' },
   { op: 'subscribeRun', generation, runId, cursor: { runId: 'foreign', seq: 1 } },
   { op: 'subscribeRun', generation, runId, cursor: '' },
 ])('rejects invalid request %#', request => {
@@ -70,6 +74,8 @@ test('rejects invalid envelope versions and capabilities', () => {
 const replies: contracts.SessionIpcReply[] = [
   { ok: true, op: 'ping', status: { native: null, effective: 'working' } },
   { ok: true, op: 'openView' },
+  { ok: true, op: 'openStatus' },
+  { ok: true, op: 'openDecisions' },
   { ok: true, op: 'openRun', viewer: 'viewer' as contracts.TerminalAddress },
   { ok: true, op: 'steerRun', acknowledgement: { delivery: 'accepted but not confirmed', accepted: true, delivered: false, queued: true } },
   { ok: true, op: 'steerRun', acknowledgement: { delivery: 'delivered', accepted: true, delivered: true, queued: false } },
@@ -87,6 +93,8 @@ test('rejects unknown replies, states and refusal reasons', () => {
     { ok: true, op: 'steerRun', acknowledgement: { delivery: 'queued', accepted: true, delivered: false, queued: true } },
     { ok: true, op: 'openRun', viewer: null },
     { ok: true, op: 'openView', reason: 'paused' },
+    { ok: true, op: 'openStatus', at: 100 },
+    { ok: true, op: 'openDecisions', id: 'D1' },
     { ok: false, code: 'wrong-generation', message: 'Wrong', reason: 'paused' },
     { ok: false, code: 'refused', message: 'Wrong', reason: 'unknown' },
     { ok: false, code: 'unknown', message: 'Wrong' },

@@ -7,23 +7,32 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createHerdrHarness, type HerdrHarness } from './testutil.js';
+import { installFastCoreTransport } from '../../../host/src/__tests__/herdr-setup-fast-core.js';
 import { createRemoteTestFixture } from './acceptance/c.js';
 import { openRetainedConsole } from './console-view-fixture.js';
 import { readRetainedAgentConsole } from '../remote/console.js';
 import { executeRemote } from '../remote/execute.js';
 import { parseRuntimePublication } from '../remote/runtime.js';
 import type { MachineName, RemoteExecuteRequest, TerminalAddress } from '../contracts.js';
-const harnesses: HerdrHarness[] = [];
+const harnesses: { h: HerdrHarness; restore?: () => void }[] = [];
 afterEach(async () => {
   vi.unstubAllEnvs();
-  for (const h of harnesses.splice(0)) {
-    await h.close(); expect(await h.remainingOwnedResources()).toEqual([]);
-    await mkdir(resolve('.spider/scratch/agent-consoles'), { recursive: true });
-    await writeFile(resolve(`.spider/scratch/agent-consoles/execute-${h.mode}-cleanup.json`), JSON.stringify(h.cleanupProof, null, 2));
+  for (const { h, restore } of harnesses.splice(0)) {
+    try {
+      await h.close(); expect(await h.remainingOwnedResources()).toEqual([]);
+      await mkdir(resolve('.spider/scratch/agent-consoles'), { recursive: true });
+      await writeFile(resolve(`.spider/scratch/agent-consoles/execute-${h.mode}-cleanup.json`), JSON.stringify(h.cleanupProof, null, 2));
+    } finally { restore?.(); }
   }
 });
+async function ownedHarness(mode: 'fake' | 'hc') {
+  const h = await createHerdrHarness(mode);
+  const restore = mode === 'fake' ? installFastCoreTransport(h) : undefined;
+  harnesses.push({ h, restore }); await h.start();
+  return h;
+}
 async function scenario(mode: 'fake' | 'hc') {
-  const h = await createHerdrHarness(mode); harnesses.push(h); await h.start();
+  const h = await ownedHarness(mode);
   vi.stubEnv('HC_TERMINAL_ID', h.owner!.terminal.terminalId);
   const fixture = await createRemoteTestFixture(h); const on = 'remote.invalid' as MachineName;
   const request = (code: string, options: Partial<RemoteExecuteRequest> = {}): RemoteExecuteRequest => ({ owner: { ...h.owner!, name: 'Builder' }, on, source: { kind: 'code', language: 'javascript', code }, ...options });
@@ -72,7 +81,7 @@ async function scenario(mode: 'fake' | 'hc') {
   await writeFile(resolve(`.spider/scratch/agent-consoles/execute-${mode}-evidence.json`), JSON.stringify({ localSocket: h.localSocket, remoteSocket: h.remoteSocket, localCoreId: h.localCoreId, remoteCoreId: h.remoteCoreId, consoles, screen, receipt, payloadSurvivedConsoleClose: true }, null, 2));
 }
 it('retains the console before job preparation without opening a view', async () => {
-  const h = await createHerdrHarness('fake'); harnesses.push(h); await h.start(); vi.stubEnv('HC_TERMINAL_ID', h.owner!.terminal.terminalId);
+  const h = await ownedHarness('fake'); vi.stubEnv('HC_TERMINAL_ID', h.owner!.terminal.terminalId);
   const fixture = await createRemoteTestFixture(h); const start = fixture.ports.jobs.start;
   const on = 'remote.invalid' as MachineName;
   const source = { kind: 'code', language: 'javascript', code: 'process.exitCode=23' } as const;
@@ -96,7 +105,7 @@ it('retains the console before job preparation without opening a view', async ()
   expect(parseRuntimePublication(await h.hc.fileRead(on, join(directory, 'command-0.json')))).toMatchObject({ jobId: result.remote.jobId });
 }, 20000);
 it('a console launch failure does not fail or cancel the already supervised payload', async () => {
-  const h = await createHerdrHarness('fake'); harnesses.push(h); await h.start();
+  const h = await ownedHarness('fake');
   vi.stubEnv('HC_TERMINAL_ID', h.owner!.terminal.terminalId);
   const fixture = await createRemoteTestFixture(h);
   const on = 'remote.invalid' as MachineName;

@@ -7,7 +7,7 @@ import { testTmpDir } from "@spider/intercom/test-support";
 import type { MoveProgress } from "../../../herdr/assets/shared/feed.js";
 import { openJournal } from "../journal";
 import { createRelocateJournal } from "../relocate/journal";
-import { requestMovePresentation } from "../relocate/move-presentation-client";
+import { isConfirmedMoveArrival, requestMovePresentation } from "../relocate/move-presentation-client";
 import { createV0Runtime, startV0Hub } from "../relocate/runtime";
 import { requestV0Services, serveV0Control } from "../relocate/service";
 import type { RelocateCheckpoint, RelocateId, SessionId } from "../relocate/types";
@@ -49,6 +49,13 @@ function raw(socketPath: string, request: object): Promise<unknown> {
     socket.once("end", () => { try { done(JSON.parse(reply)); } catch (error) { reject(error); } });
     socket.once("error", reject);
   });
+}
+
+async function serveMock(socket: string, reply: (request: unknown) => object): Promise<void> {
+  const server = createServer(client => client.once("data", bytes => client.end(`${JSON.stringify(reply(JSON.parse(String(bytes))))}\n`)));
+  await new Promise<void>((ready, reject) => server.once("error", reject).listen(socket, ready));
+  dispose.push(() => new Promise<void>((done, reject) => server.close(error => error ? reject(error) : done())));
+  chmodSync(socket, 0o600);
 }
 
 it("rebuilds interrupted attempts on hub start from a real open journal, without recording anything", async () => {
@@ -147,10 +154,7 @@ describe("move progress row validation", () => {
 
   it("keeps valid rows when an older hub sends a malformed row", async () => {
     const { root, db, socket } = fixture(); db.close();
-    const server = createServer(client => client.once("data", () => client.end(`${JSON.stringify(reply([bad, good]))}\n`)));
-    await new Promise<void>((ready, reject) => server.once("error", reject).listen(socket, ready));
-    dispose.push(() => new Promise<void>((done, reject) => server.close(error => error ? reject(error) : done())));
-    chmodSync(socket, 0o600);
+    await serveMock(socket, () => reply([bad, good]));
     await expect(requestV0Services(root).moveProgress()).resolves.toEqual([good]);
   });
 });
@@ -197,9 +201,16 @@ describe('private move presentation', () => {
       { sessionId: id, moveId, homeEpoch: 3, machineId: box, alias: 'Build box', terminalId, confirmedAt: expect.any(Number) },
     ] });
     expect(await read(socket, { moveId })).toEqual(reply);
+    expect(await read(socket, { includeUndone: true })).toEqual(reply);
     expect(await read(socket, { moveId: 'v0-22222222-2222-4222-8222-222222222222' })).toEqual(empty);
     expect(await read(socket, { moveId, terminalId })).toEqual({ version: 1, error: 'invalid-arguments' });
-    expect(await requestMovePresentation(root, moveId)).toEqual((reply as { result: unknown }).result);
+    const arrivals = await requestMovePresentation(root, moveId);
+    expect(arrivals).toEqual((reply as { result: unknown }).result);
+    const acceptsLegacyRow = (value: object) => Object.keys(value).length === 7 && isConfirmedMoveArrival(value);
+    expect(arrivals).toHaveLength(1);
+    expect(arrivals.every(acceptsLegacyRow)).toBe(true);
+    expect(isConfirmedMoveArrival({ ...arrivals[0], outcome: "relocated" })).toBe(true);
+    expect(isConfirmedMoveArrival({ ...arrivals[0], outcome: "failed" })).toBe(false);
     expect(await requestV0Services(root).moveProgress()).toEqual([]);
     const saved = checkpoint(id, moveId);
     await runtime.operations.relocate({ sessionId: id, destinationMachine: box }, async (_mark, publish) => {
@@ -216,14 +227,63 @@ describe('private move presentation', () => {
     await expect(requestMovePresentation(root, moveId)).rejects.toThrow('Unsafe v0 socket');
   });
 
-  it.each(['undone', 'stopped', 'failed', 'unconfirmed'] as const)('does not expose a terminal for a %s move', async kind => {
+  it('lists the restarted hub terminal for a confirmed undo', async () => {
+    const { root, socket } = await arrival('undone');
+    const journalDb = openDb(join(root, 'roam', 'journal.db'), { fileMustExist: true, checkpointOnClose: false });
+    let completedAt: number;
+    try {
+      const completed = journalDb.prepare('SELECT completed_at FROM roam_operations WHERE operation_id = ?').get(moveId) as { completed_at: number };
+      completedAt = completed.completed_at;
+    } finally { journalDb.close(); }
+    const undo = { sessionId: id, moveId, homeEpoch: 3, machineId: hub, alias: null, terminalId, confirmedAt: completedAt, outcome: 'undone' };
+    expect(await read(socket)).toEqual(empty);
+    expect(await read(socket, { moveId })).toEqual(empty);
+    expect(await read(socket, { includeUndone: false })).toEqual({ version: 1, error: 'invalid-arguments' });
+    const flagged = { version: 1, kind: 'move-presentation', result: [undo] };
+    expect(await read(socket, { includeUndone: true })).toEqual(flagged);
+    expect(await read(socket, { moveId, includeUndone: true })).toEqual(flagged);
+    expect(await requestMovePresentation(root, moveId)).toEqual([undo]);
+  });
+
+  it('falls back once to the plain lookup when an older hub refuses the opt-in', async () => {
+    const { root, db, socket } = fixture(); db.close();
+    const requests: unknown[] = [];
+    const oldRow = { sessionId: id, moveId, machineId: box, alias: 'Build box', homeEpoch: 3, terminalId, confirmedAt: 17 };
+    await serveMock(socket, value => {
+      requests.push(value);
+      // The old parser accepts either no keys or a valid move ID as the only key.
+      const { request } = value as { request: Record<string, unknown> };
+      if (Object.keys(request).length !== 1 || request.moveId !== moveId)
+        return { version: 1, error: 'invalid-arguments' };
+      return { ...empty, result: [oldRow] };
+    });
+    await expect(requestMovePresentation(root, moveId)).resolves.toEqual([oldRow]);
+    expect(requests).toEqual([
+      { version: 1, kind: 'move-presentation', request: { moveId, includeUndone: true } },
+      { version: 1, kind: 'move-presentation', request: { moveId } },
+    ]);
+  });
+
+  it('does not fall back on a different refusal', async () => {
+    const { root, db, socket } = fixture(); db.close();
+    const requests: unknown[] = [];
+    await serveMock(socket, value => {
+      requests.push(value);
+      return { version: 1, error: 'unsupported-control' };
+    });
+    await expect(requestMovePresentation(root)).rejects.toThrow('Invalid V0 move-presentation reply');
+    expect(requests).toEqual([{ version: 1, kind: 'move-presentation', request: { includeUndone: true } }]);
+  });
+
+  it.each(['stopped', 'failed', 'unconfirmed'] as const)('does not expose a terminal for a %s move', async kind => {
     const { socket } = await arrival(kind);
     expect(await read(socket)).toEqual(empty);
   });
 
-  it('withholds a confirmed terminal after its home epoch changes', async () => {
-    const { socket } = await arrival('relocated', 4);
-    expect(await read(socket, { moveId })).toEqual(empty);
+  it.each(['relocated', 'undone'] as const)('withholds a confirmed %s arrival after its home epoch changes', async kind => {
+    const { root, socket } = await arrival(kind, 4);
+    expect(await read(socket, { moveId, includeUndone: true })).toEqual(empty);
+    expect(await requestMovePresentation(root)).toEqual([]);
   });
 });
 

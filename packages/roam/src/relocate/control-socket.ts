@@ -17,6 +17,10 @@ export function assertPrivateV0Socket(path: string): void {
     throw new Error("Unsafe v0 socket");
 }
 
+export class V0ReadInvalidArguments extends Error {
+  constructor(kind: string) { super(`V0 ${kind} request refused invalid arguments`); }
+}
+
 const MAX_READ_FRAME = 128 * 1024;
 export async function requestV0Read(root: string, kind: string, request: object, signal?: AbortSignal): Promise<unknown> {
   const path = v0SocketPath(root);
@@ -39,6 +43,8 @@ export async function requestV0Read(root: string, kind: string, request: object,
         const bytes = Buffer.concat(chunks);
         if (bytes.length === 0 || bytes.indexOf(10) !== bytes.length - 1) throw new Error(`Invalid V0 ${kind} frame`);
         const value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as Record<string, unknown> | null;
+        if (value?.version === 1 && value.error === "invalid-arguments" && Object.keys(value).length === 2)
+          throw new V0ReadInvalidArguments(kind);
         if (value?.version !== 1 || value.kind !== kind || Object.keys(value).length !== 3 || !Object.hasOwn(value, "result"))
           throw new Error(`Invalid V0 ${kind} reply`);
         resolve(value.result);

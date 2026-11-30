@@ -13,7 +13,6 @@ import * as hubModule from "../production-hub";
 import * as provisionModule from "../provision";
 import { DEFAULT_LIMITS } from "../contracts";
 import { openJournal } from "../journal";
-import * as journalModule from "../journal";
 import { confirmProvision, pinProvisionRelease, runProvisionCli, stageProvisionRelease, type ProvisionCliRequest } from "../provision-cli";
 import { healthyInventory, inventoryEnvelope } from "./bootstrap-fixture";
 import { BOOTSTRAP_HOME_SCRIPT, BOOTSTRAP_AGENT_DIRECTORY_SCRIPT, BOOTSTRAP_IDENTITY_SCRIPT, BOOTSTRAP_LEGACY_PAIR_SCRIPT, BOOTSTRAP_SCRIPT, BOOTSTRAP_SETTINGS_SCRIPT } from "../bootstrap-script";
@@ -683,7 +682,8 @@ function firstBoxFixture(ordinary = false) {
     core: { binary: "/fixture/hc", config: "/fixture/core.toml" }, globalRoot: f.root, agentDirectory: agent, shellRc: "/fixture/.zshrc", machines: [] }), { mode: 0o600 });
   vi.stubEnv("PI_CODING_AGENT_DIR", agent); vi.stubEnv("HC_SOCKET", join(process.env.SPIDER_GLOBAL_ROOT!, "first-box-hc.sock")); vi.stubEnv("HC_SESSION", "first-box");
   const remote = { claimed: ordinary ? f.request.machineId : null as string | null, coreId: "remote-core", connected: true, enabled: false,
-    prepared: false, installs: 0, loseSetup: false, afterSetup: (_machineId: string) => {}, actions: [] as string[],
+    prepared: false, installs: 0, loseSetup: false, loseClaim: false, releaseReply: "success" as "success" | "failed" | "lost",
+    afterSetup: (_machineId: string) => {}, actions: [] as string[],
     legacyPairs: "legacy-upgrade-ready" as string };
   const envelope = (value: unknown) => Buffer.from(JSON.stringify(value));
   vi.spyOn(liveness, "requireCoreAvailable").mockResolvedValue(undefined);
@@ -707,6 +707,7 @@ function firstBoxFixture(ordinary = false) {
       remote.actions.push("claim"); remote.claimed ??= request.machineId;
       expect(request.machineId).toBe(remote.claimed);
       if (!ordinary) expect(request.fresh).toBe(true);
+      if (remote.loseClaim) throw new HerdrError("cli-timeout", "private remote diagnostics");
       return envelope({ version: 1, kind: "identity", machineId: remote.claimed, coreId: remote.coreId });
     }
     if (argv.at(-1) === "setup") {
@@ -725,9 +726,12 @@ function firstBoxFixture(ordinary = false) {
     switch (request.action) {
       case "enrollment": value = "enrolled"; break;
       case "prepare": case "clear-secrets": case "pair-unit-repair": value = true; break;
-      case "release-observe": value = remote.installs
-        ? { state: "finished", value: { pi: peer.pi, cli: installedCli, supervisor: installedCli.replace(/cli\.mjs$/, "supervisor.mjs") } }
-        : { state: "absent", prepared: remote.prepared }; break;
+      case "release-observe":
+        if (remote.installs && remote.releaseReply === "lost") throw new HerdrError("cli-timeout", "private remote diagnostics");
+        value = !remote.installs ? { state: "absent", prepared: remote.prepared }
+          : remote.releaseReply === "failed" ? { state: "failed", reason: "npm-install-failed" }
+          : { state: "finished", value: { pi: peer.pi, cli: installedCli, supervisor: installedCli.replace(/cli\.mjs$/, "supervisor.mjs") } };
+        break;
       case "release-prepare": remote.prepared = true; value = true; break;
       case "switchover": value = { status: "migration-pending" }; break;
       case "verify":
@@ -754,6 +758,112 @@ function firstBoxFixture(ordinary = false) {
     abandon: (target = request.target) => main(["roam", "provision", target, "--enroll", "--abandon"], io),
     run: (input: ProvisionCliRequest = request, options: Parameters<typeof runProvisionCli>[2] = { tty: false }) => runProvisionCli(input, io, options) };
 }
+
+it.each([false, true])("closes the outer and child after successful provision (ordinary=%s)", async ordinary => {
+  const f = firstBoxFixture(ordinary);
+  const request = { ...f.request, operationId: "trial" };
+  const result = await f.run(request);
+  expect(result, f.err.join("")).toMatchObject({ code: 0, operationId: ordinary ? "trial-install" : "trial" });
+  expect(f.journal.lookupOperation("trial")?.state).toBe("done");
+  expect(f.journal.read("trial").at(-1)).toEqual({ action: "done", result: {
+    code: 0, reason: result.reason, operationId: "trial", installOperationId: "trial-install",
+    releaseHash: createHash("sha256").update("release-one").digest("hex"), contextDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
+  } });
+  expect(f.journal.lookupOperation("trial-install")?.state).toBe("done");
+  expect(f.journal.read("trial-install").at(-1)).toMatchObject({ action: "done", result: {
+    code: 0, operationId: "trial-install", value: { hostingReady: expect.any(Boolean) },
+  } });
+  expect(Object.keys(result)).not.toContain("disposition");
+});
+
+it.each([false, true])("closes a declined operation without letting a later yes restart it (ordinary=%s)", async ordinary => {
+  const f = firstBoxFixture(ordinary), request = { ...f.request, operationId: "trial" };
+  await expect(f.run(request, { tty: true, ask: async () => "no" })).resolves
+    .toMatchObject({ code: 1, reason: "consent-refused" });
+  expect(f.journal.lookupOperation("trial")?.state).toBe("done");
+  expect(f.journal.read("trial").at(-1)?.result).toEqual({ code: 1, reason: "consent-refused",
+    operationId: "trial", installOperationId: "trial-install" });
+  expect(f.journal.lookupOperation("trial-install")?.state).toBe("done");
+  const before = f.journal.read("trial"), ask = vi.fn(async () => "yes");
+  expect(existsSync(join(f.root, "roam", "provision-source", "trial"))).toBe(false);
+  await expect(f.run({ ...request, release: undefined }, { tty: true, ask })).resolves
+    .toMatchObject({ code: 1, reason: "consent-refused" });
+  expect(ask).not.toHaveBeenCalled();
+  expect(f.remote.actions).toEqual([]);
+  expect(f.journal.read("trial")).toEqual(before);
+});
+
+it("finishes a known preflight refusal without creating a child operation", async () => {
+  const f = firstBoxFixture(), request = { ...f.request, operationId: "trial" };
+  f.remote.legacyPairs = "legacy-upgrade-blocked";
+  await expect(f.run(request)).resolves.toMatchObject({ code: 1, reason: "legacy-pair-present" });
+  expect(f.journal.lookupOperation("trial")?.state).toBe("done");
+  expect(f.journal.lookupOperation("trial-install")).toBeNull();
+  expect(f.remote.actions).toEqual([]);
+});
+
+it("closes both provision rows only after a validated failed release receipt", async () => {
+  const f = firstBoxFixture(), request = { ...f.request, operationId: "trial" };
+  f.remote.releaseReply = "failed";
+  await expect(f.run(request)).resolves.toMatchObject({ code: 1, reason: "npm-install-failed", operationId: "trial" });
+  expect(f.journal.read("trial").at(-1)?.result).toEqual({ code: 1, reason: "npm-install-failed",
+    operationId: "trial", installOperationId: "trial-install" });
+  expect(f.journal.lookupOperation("trial")?.state).toBe("done");
+  const child = f.journal.read("trial-install");
+  expect(child.at(-1)).toMatchObject({ action: "done", result: { code: 1, reason: "npm-install-failed", operationId: "trial-install" } });
+  expect(f.remote.claimed).not.toBeNull();
+  expect(readLocalIdentity(f.root).peers).toEqual([]);
+  expect(f.remote.actions).not.toContain("roaming-enabled");
+  expect(existsSync(join(f.root, "roam", "provision-source", "trial"))).toBe(false);
+  const calls = [...f.remote.actions];
+  await expect(f.run({ ...request, release: undefined })).resolves.toMatchObject({ code: 1, reason: "npm-install-failed" });
+  expect(f.remote.actions).toEqual(calls);
+  expect(f.journal.read("trial-install")).toEqual(child);
+});
+
+it("keeps ordinary provision pending when its install lock is busy", async () => {
+  const f = firstBoxFixture(true), request = { ...f.request, operationId: "trial" };
+  const lock = registry.withProcessLock;
+  vi.spyOn(registry, "withProcessLock").mockImplementation(async (directory, key, work, options) => {
+    if (key === `provision:${f.peer.machineId}`) throw Object.assign(new Error("fixture busy"), { code: "lock-timeout" });
+    return lock(directory, key, work, options);
+  });
+  await expect(f.run(request)).resolves.toMatchObject({ code: 3, reason: "provision-lock-unavailable" });
+  expect(f.journal.lookupOperation("trial")?.state).toBe("pending");
+  expect(f.journal.lookupOperation("trial-install")).toBeNull();
+  expect(f.remote.actions).toEqual([]);
+});
+
+it("keeps ordinary provision pending if an identity claim reply is lost", async () => {
+  const f = firstBoxFixture(true), request = { ...f.request, operationId: "trial" };
+  f.remote.loseClaim = true;
+  await expect(f.run(request)).resolves.toMatchObject({ code: 3, reason: "cli-timeout", operationId: "trial-install" });
+  expect(f.remote.actions).toEqual(["claim"]);
+  expect(f.journal.lookupOperation("trial")?.state).toBe("pending");
+  expect(f.journal.lookupOperation("trial-install")?.state).toBe("pending");
+});
+
+it("leaves a lost installer reply pending and does not finish it for changed arguments", async () => {
+  const f = firstBoxFixture(true), request = { ...f.request, operationId: "trial" };
+  f.remote.releaseReply = "lost";
+  await expect(f.run(request)).resolves.toMatchObject({ code: 3, reason: "cli-timeout", operationId: "trial-install" });
+  const outer = f.journal.read("trial"), child = f.journal.read("trial-install"), calls = [...f.remote.actions];
+  expect(f.journal.lookupOperation("trial")?.state).toBe("pending");
+  expect(f.journal.lookupOperation("trial-install")?.state).toBe("pending");
+  const staged = join(f.root, "roam", "provision-source", "trial", "release.tgz");
+  expect(readFileSync(staged, "utf8")).toBe("release-one");
+  writeFileSync(f.release, "another-release");
+  await expect(f.run(request)).resolves.toMatchObject({ code: 1, reason: "release-arguments-changed" });
+  expect(f.journal.read("trial")).toEqual(outer);
+  expect(f.journal.read("trial-install")).toEqual(child);
+  expect(f.remote.actions).toEqual(calls);
+  expect(readFileSync(staged, "utf8")).toBe("release-one");
+  f.remote.releaseReply = "success";
+  await expect(f.run({ ...request, release: undefined })).resolves.toMatchObject({ code: 0, operationId: "trial-install" });
+  expect(f.journal.lookupOperation("trial")?.state).toBe("done");
+  expect(f.journal.lookupOperation("trial-install")?.state).toBe("done");
+  expect(f.remote.installs).toBe(1);
+});
 
 it("first-box consent refusal never claims or installs", async () => {
   const f = firstBoxFixture();
@@ -870,19 +980,15 @@ it("refuses a changed first-box core without advising an impossible retry", asyn
 
 it("refuses a first-box replay when old pair state appears on the box", async () => {
   const f = firstBoxFixture();
-  const open = journalModule.openJournal;
-  const stop = vi.spyOn(journalModule, "openJournal").mockImplementation((...args: Parameters<typeof open>) => {
-    const journal = open(...args);
-    const record = journal.record.bind(journal);
-    journal.record = ((id, action, result) => {
-      if (action === "provision-completed") throw new Error("fixture stop before completion");
-      return record(id, action, result);
-    }) as typeof journal.record;
-    return journal;
-  });
-  const first = await f.run().catch((error: unknown) => error);
-  stop.mockRestore();
-  expect(first).not.toMatchObject({ code: 0 });
+  const db = openDb(join(f.root, "roam", "journal.db"));
+  try {
+    db.exec(`CREATE TRIGGER stop_outer_finish BEFORE INSERT ON roam_operation_actions
+      WHEN NEW.operation_id = 'first-op' AND NEW.action = 'done' BEGIN
+        SELECT RAISE(ABORT, 'fixture stop during completion');
+      END`);
+    await expect(f.run()).resolves.toMatchObject({ code: 3 });
+    db.exec("DROP TRIGGER stop_outer_finish");
+  } finally { db.close(); }
   // The install finished without a completion record, so the next run is a first-box replay.
   expect(f.journal.read("first-op-install").some(row => row.action === "done")).toBe(true);
   expect(f.journal.read("first-op").some(row => row.action === "provision-completed")).toBe(false);
@@ -891,6 +997,7 @@ it("refuses a first-box replay when old pair state appears on the box", async ()
   await expect(f.run({ ...f.request, operationId: undefined, release: undefined }))
     .resolves.toMatchObject({ code: 1, reason: "legacy-pair-present" });
   expect(f.journal.read("first-op").some(row => row.action === "provision-completed")).toBe(false);
+  expect(f.journal.lookupOperation("first-op")?.state).toBe("pending");
   expect(f.remote.installs).toBe(1);
   expect(f.remote.actions.slice(before)).not.toContain("box-setup");
   expect(f.remote.actions.slice(before)).not.toContain("roaming-enabled");

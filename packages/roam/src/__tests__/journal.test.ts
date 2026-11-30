@@ -57,6 +57,92 @@ it("stores the operation identity and expected epoch without raw arguments", () 
   } finally { db.close(); }
 }, 5000);
 
+function seedLegacyProvision(journal: ReturnType<typeof openJournal>, options: {
+  outerKind?: string; childKind?: string; childMachine?: string; childResult?: Record<string, string | number>; marker?: Record<string, string>;
+  secondMarker?: Record<string, string>; consent?: Record<string, string>; omitConsent?: boolean;
+} = {}) {
+  const id = "trial", installOperationId = "trial-install", releaseHash = "a".repeat(64), contextDigest = "b".repeat(64);
+  const started = { id, machineId: operation.machineId, expectedEpoch: null, kind: options.outerKind ?? "provision-cli", args: {} };
+  journal.begin(started);
+  journal.begin({ ...started, id: installOperationId, machineId: options.childMachine ?? operation.machineId, kind: options.childKind ?? "provision" });
+  if (!options.omitConsent) journal.record(id, "human-consent", {
+    actor: "fixture-user", at: 123, operationId: id, machineId: operation.machineId, target: "build-box",
+    consent: "destination-auth", providers: [], files: [], releaseHash, settingsFingerprint: null, settingsKeys: [], ...options.consent,
+  });
+  journal.record(installOperationId, "done", {
+    code: 0, reason: "installed-hosting-disabled", operationId: installOperationId,
+    home: null, epoch: null, repairCommand: null, value: { hostingReady: false }, ...options.childResult,
+  });
+  const marker = { installOperationId, releaseHash, contextDigest, ...options.marker };
+  journal.record(id, "provision-completed", marker);
+  if (options.secondMarker) journal.record(id, "provision-completed", { ...marker, ...options.secondMarker });
+  return { started, marker };
+}
+
+it("repairs an old provision only once and keeps its original completion markers", () => {
+  const { file } = fixture(), journal = openJournal(file);
+  const { started, marker } = seedLegacyProvision(journal, { secondMarker: {} });
+  expect(journal.lookupOperation("trial")?.state).toBe("pending");
+  const child = journal.read("trial-install"), before = journal.read("trial");
+  openJournal(file);
+  const reopened = openJournal(file);
+  const result = { code: 0, reason: "installed-hosting-disabled", operationId: "trial", ...marker };
+  expect(reopened.begin(started)).toEqual({ kind: "done", result });
+  expect(reopened.read("trial")).toEqual([...before, { action: "done", result }]);
+  expect(reopened.read("trial-install")).toEqual(child);
+  const db = openDb(file);
+  try {
+    const row = db.prepare("SELECT result_json, completed_at FROM roam_operations WHERE operation_id = 'trial'").get() as
+      { result_json: string; completed_at: number };
+    expect(JSON.parse(row.result_json)).toEqual(result);
+    expect(row.completed_at).toBeGreaterThan(0);
+  } finally { db.close(); }
+});
+
+it.each<[string, NonNullable<Parameters<typeof seedLegacyProvision>[1]>]>([
+  ["another child machine", { childMachine: "00000000-0000-4000-8000-000000000002" }],
+  ["another child ID in the receipt", { childResult: { operationId: "other-install" } }],
+  ["a failed child", { childResult: { code: 1, reason: "npm-install-failed" } }],
+  ["an unrecognized child success reason", { childResult: { reason: "ok" } }],
+  ["an invalid child result value", { childResult: { value: "not a provision result" } }],
+  ["an invalid marker release hash", { marker: { releaseHash: "bad" }, consent: { releaseHash: "bad" } }],
+  ["an invalid marker context digest", { marker: { contextDigest: "bad" } }],
+  ["conflicting markers", { secondMarker: { contextDigest: "c".repeat(64) } }],
+  ["another outer kind", { outerKind: "sync" }],
+  ["another child kind", { childKind: "sync" }],
+  ["a different consent hash", { consent: { releaseHash: "c".repeat(64) } }],
+  ["consent for another machine", { consent: { machineId: "00000000-0000-4000-8000-000000000002" } }],
+  ["missing consent", { omitConsent: true }],
+])("does not repair historical provision with %s", (_name, options) => {
+  const { file } = fixture(), journal = openJournal(file);
+  seedLegacyProvision(journal, options);
+  const before = journal.read("trial");
+  const reopened = openJournal(file);
+  expect(reopened.lookupOperation("trial")?.state).toBe("pending");
+  expect(reopened.read("trial")).toEqual(before);
+});
+
+it("keeps an install receipt while the matching outer provision is still open", () => {
+  const { file } = fixture(), journal = openJournal(file);
+  const outer = { id: "trial", machineId: operation.machineId, expectedEpoch: null, kind: "provision-cli", args: {} };
+  journal.begin(outer);
+  journal.begin({ ...outer, id: "trial-install", kind: "provision" });
+  journal.record("trial-install", "done", { code: 0, reason: "installed", operationId: "trial-install",
+    value: { hostingReady: true }, home: null, epoch: null, repairCommand: null });
+  expect(journal.prune(Date.now() + 2_000, 1_000)).toEqual([]);
+  expect(journal.lookupOperation("trial-install")?.state).toBe("done");
+});
+
+it("does not repair a historical child when its stored result and done action disagree", () => {
+  const { file } = fixture(), journal = openJournal(file);
+  seedLegacyProvision(journal);
+  const db = openDb(file);
+  try {
+    db.prepare("UPDATE roam_operation_actions SET result_json = '{}' WHERE operation_id = 'trial-install' AND action = 'done'").run();
+  } finally { db.close(); }
+  expect(openJournal(file).lookupOperation("trial")?.state).toBe("pending");
+});
+
 it("artifact reference checks retain exact pending work and recorded evidence", () => {
   const { file } = fixture();
   const journal = openJournal(file);

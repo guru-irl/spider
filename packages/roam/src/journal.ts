@@ -9,6 +9,8 @@ import type { JsonObject, StoreKey } from "@spider/db-core/roam/types";
 import { storeScope } from "@spider/db-core/roam/codec";
 import type { Journal, JournalOperationState, Operation } from "./contracts";
 import { isMachineId } from "./machine-id";
+import { isProvisionFailureReason, isProvisionSuccessReason, type ProvisionTerminalReceipt } from "./provision-contracts";
+import { isAgentModeRepairs, isPermissionTighteningCount } from "./provision-permissions";
 
 function unsafe(): Error { return new Error("Unsafe journal path or symlink"); }
 
@@ -114,6 +116,72 @@ function parseResult(text: string): JsonObject {
 }
 
 type OperationRow = { digest: string; result_json: string | null };
+type ProvisionRow = { operation_id: string; machine_id: string; kind: string; expected_epoch: number | null;
+  result_json: string | null; completed_at: number | null };
+const provisionId = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+const sha256 = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+const provisionColumns = "operation_id,machine_id,kind,expected_epoch,result_json,completed_at";
+
+function provisionRow(db: Db, id: string): ProvisionRow | undefined {
+  return db.prepare(`SELECT ${provisionColumns} FROM roam_operations WHERE operation_id=?`).get(id) as ProvisionRow | undefined;
+}
+function decodeProvisionEvidence(text: string): JsonObject | null {
+  // The largest child proof is the bounded private-mode repair reply.
+  if (text.length > 4 * 1024 * 1024) return null;
+  try { return parseResult(text); } catch { return null; }
+}
+function provisionAction(db: Db, id: string, action: string): JsonObject | null | undefined {
+  const rows = db.prepare("SELECT DISTINCT result_json FROM roam_operation_actions WHERE operation_id=? AND action=? LIMIT 2")
+    .all(id, action) as { result_json: string }[];
+  return rows.length === 0 ? undefined : rows.length === 1 ? decodeProvisionEvidence(rows[0].result_json) : null;
+}
+function provisionMarker(value: JsonObject | null | undefined, id: string):
+    { installOperationId: string; releaseHash: string; contextDigest: string } | null {
+  if (!value || Object.keys(value).length !== 3 || value.installOperationId !== `${id}-install` ||
+      !sha256(value.releaseHash) || !sha256(value.contextDigest)) return null;
+  return { installOperationId: value.installOperationId, releaseHash: value.releaseHash, contextDigest: value.contextDigest };
+}
+function provisionInstallResult(db: Db, outer: ProvisionRow): JsonObject | null | undefined {
+  const id = `${outer.operation_id}-install`, child = provisionRow(db, id);
+  if (!child) return undefined;
+  if (child.kind !== "provision" || child.expected_epoch !== null || child.machine_id !== outer.machine_id ||
+      child.completed_at === null || child.result_json === null) return null;
+  const result = decodeProvisionEvidence(child.result_json), action = provisionAction(db, id, "done");
+  if (!result || !action || canonical(action) !== canonical(result) || result.operationId !== id ||
+      result.home !== null || result.epoch !== null || result.repairCommand !== null) return null;
+  return result;
+}
+function provisionSuccess(db: Db, outer: ProvisionRow, marker: NonNullable<ReturnType<typeof provisionMarker>>):
+    Extract<ProvisionTerminalReceipt, { code: 0 }> | null {
+  const consent = provisionAction(db, outer.operation_id, "human-consent");
+  if (!consent || consent.operationId !== outer.operation_id || consent.machineId !== outer.machine_id ||
+      consent.releaseHash !== marker.releaseHash || (consent.consent !== "destination-auth" && consent.consent !== "copilot-auth") ||
+      typeof consent.target !== "string" || !consent.target || /[\u0000-\u001f\u007f]/.test(consent.target)) return null;
+  const child = provisionInstallResult(db, outer), value = child?.value;
+  if (child?.code !== 0 || !isProvisionSuccessReason(child.reason) || !value || typeof value !== "object" || Array.isArray(value) ||
+      value.hostingReady !== (child.reason === "installed") ||
+      value.permissionTightenings != null && !isPermissionTighteningCount(value.permissionTightenings) ||
+      value.privateModeRepairs !== undefined && !isAgentModeRepairs(value.privateModeRepairs)) return null;
+  return { code: 0, reason: child.reason, ...marker };
+}
+function writeProvisionDone(db: Db, id: string, receipt: ProvisionTerminalReceipt): void {
+  const encoded = objectJson({ ...receipt, operationId: id });
+  db.prepare("INSERT INTO roam_operation_actions(operation_id,action,result_json) VALUES (?,'done',?)").run(id, encoded);
+  db.prepare("UPDATE roam_operations SET result_json=?,completed_at=? WHERE operation_id=?").run(encoded, Date.now(), id);
+}
+function repairCompletedProvisions(db: Db): void {
+  const rows = db.prepare(`SELECT ${provisionColumns} FROM roam_operations o WHERE kind='provision-cli'
+    AND result_json IS NULL AND completed_at IS NULL AND expected_epoch IS NULL
+    AND EXISTS (SELECT 1 FROM roam_operation_actions a WHERE a.operation_id=o.operation_id AND action='provision-completed')
+    AND NOT EXISTS (SELECT 1 FROM roam_operation_actions a WHERE a.operation_id=o.operation_id AND action='done')`).all() as ProvisionRow[];
+  for (const row of rows) {
+    const id = row.operation_id;
+    if (!provisionId.test(id) || !isMachineId(row.machine_id)) continue;
+    const marker = provisionMarker(provisionAction(db, id, "provision-completed"), id);
+    const receipt = marker && provisionSuccess(db, row, marker);
+    if (receipt) writeProvisionDone(db, id, receipt);
+  }
+}
 
 const artifactKinds = new Set(["export", "artifact-transfer", "artifact-pull", "sync-accept", "import", "move", "session-start"]);
 export function readOnlyOperation(kind: string): boolean { return ["stores", "inventory", "cursor", "receipt", "split"].includes(kind); }
@@ -137,6 +205,7 @@ export interface ArtifactJournal extends Journal {
   referenceCheck(): (value: string) => boolean;
   releaseArtifact(value: string): void;
   cancel(id: string): void;
+  finishProvision(id: string, receipt: ProvisionTerminalReceipt): void;
   prune(now: number, retentionMs: number, retained?: (value: string) => boolean): string[];
 }
 type ReferenceRow = { operation_id: string; kind: string; result_json: string | null; references_json: string | null; released: number; completed_at: number | null };
@@ -193,6 +262,7 @@ export function openJournal(file: string): ArtifactJournal {
       db.prepare("UPDATE roam_operations SET completed_at=? WHERE result_json IS NOT NULL AND completed_at IS NULL").run(Date.now());
       db.exec("CREATE INDEX IF NOT EXISTS roam_operations_completed ON roam_operations(completed_at)");
       db.exec("CREATE INDEX IF NOT EXISTS roam_operations_retention ON roam_operations(completed_at,operation_id)");
+      repairCompletedProvisions(db);
     }).immediate();
   });
   const referenceCheck = (): ((value: string) => boolean) => withDatabase(file, db => {
@@ -252,6 +322,33 @@ export function openJournal(file: string): ArtifactJournal {
         if (action === "done") db.prepare("UPDATE roam_operations SET result_json = ?, completed_at=? WHERE operation_id = ?").run(encoded, Date.now(), id);
       }).immediate());
     },
+    finishProvision(id, receipt) {
+      const invalid = () => new Error("Invalid provision completion evidence");
+      if (!provisionId.test(id) || receipt.installOperationId !== `${id}-install` ||
+          !(receipt.code === 0 && isProvisionSuccessReason(receipt.reason) && sha256(receipt.releaseHash) && sha256(receipt.contextDigest) ||
+            receipt.code === 1 && isProvisionFailureReason(receipt.reason))) throw invalid();
+      withDatabase(file, db => db.raw.transaction(() => {
+        const row = provisionRow(db, id);
+        if (!row || row.kind !== "provision-cli" || row.expected_epoch !== null || !isMachineId(row.machine_id)) throw invalid();
+        if (row.result_json !== null) {
+          if (row.result_json !== objectJson({ ...receipt, operationId: id })) throw invalid();
+          return;
+        }
+        if (row.completed_at !== null || provisionAction(db, id, "done") !== undefined) throw invalid();
+        const existing = provisionAction(db, id, "provision-completed");
+        if (receipt.code === 0) {
+          const { installOperationId, releaseHash, contextDigest } = receipt, marker = { installOperationId, releaseHash, contextDigest };
+          if (provisionSuccess(db, row, marker)?.reason !== receipt.reason ||
+              existing !== undefined && (!existing || canonical(existing) !== canonical(marker))) throw invalid();
+          if (existing === undefined) db.prepare("INSERT INTO roam_operation_actions(operation_id,action,result_json) VALUES (?,'provision-completed',?)")
+            .run(id, objectJson(marker));
+        } else {
+          const child = provisionInstallResult(db, row);
+          if (existing !== undefined || child !== undefined && (child?.code !== 1 || child.reason !== receipt.reason || child.value !== null)) throw invalid();
+        }
+        writeProvisionDone(db, id, receipt);
+      }).immediate());
+    },
     read(id) {
       return withDatabase(file, db => {
         const rows = db.prepare("SELECT action, result_json FROM roam_operation_actions WHERE operation_id = ? ORDER BY seq").all(id) as { action: string; result_json: string }[];
@@ -295,6 +392,8 @@ export function openJournal(file: string): ArtifactJournal {
         for (const row of rows) {
           // Destruction recovery receipts remain proof for old move reconciliation and same-ID retry.
           if (row.kind === "forget-machine" || row.kind === "restore-destroyed-home") continue;
+          if (row.kind === "provision" && row.operation_id.endsWith("-install") && db.prepare(`SELECT 1 FROM roam_operations
+            WHERE operation_id=? AND kind='provision-cli' AND result_json IS NULL`).get(row.operation_id.slice(0, -"-install".length))) continue;
           const refs = rowReferences(db, row);
           if (artifactKinds.has(row.kind) && !row.released && refs.size) continue;
           const values = [row.operation_id, ...(row.result_json ? resultReferences(parseResult(row.result_json)) : [])];

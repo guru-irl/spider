@@ -1669,6 +1669,16 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       ...(process.env.PI_SUBAGENT_CHILD === '1' ? { reportError: (error: unknown, notice?: string) => { process.stderr.write((notice ?? herdrErrorNotice(error)) + '\n'); } } : {}),
       packageRoot: herdrPackageRoot,
       admitted: ordinaryWorkAllowed,
+      notificationScreens: {
+        openStatus() {
+          if (!decisionScreens.ready()) throw new HerdrError('unavailable', 'Status screen unavailable');
+          decisionScreens.openStatus();
+        },
+        openDecisions() {
+          if (!decisionScreens.ready()) throw new HerdrError('unavailable', 'Decisions screen unavailable');
+          decisionScreens.openDecision();
+        },
+      },
       viewerCreditFactor: () => {
         const calibration = usageServices.get(pi)?.snapshot()?.calibration;
         return calibration?.status === 'calibrated' && typeof calibration.factor === 'number'

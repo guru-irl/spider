@@ -272,10 +272,11 @@ describe("interactive intro lifecycle", () => {
     const f = fixture();
     f.setPrompt(`Original prompt\n<project_context>\nProject-specific instructions and guidelines:\n\n<project_instructions path="${join(f.cwd, "AGENTS.md")}">\nProject text\n</project_instructions>\n</project_context>\n`);
     await f.start();
-    const header = f.header!, headerText = header.render(120).map(stripTerminalSequences).join("\n");
-    expect(headerText).toMatch(/Context 1 · Skills 1 · Extensions ≥2 · Prompts 1 · System prompt ~\d+ tokens/);
-    const click: TuiMouseEvent = { type: "click", button: "left", x: 5, y: 16, screenX: 5, screenY: 16,
-      width: 120, height: 18, shift: false, alt: false, ctrl: false };
+    const header = f.header!, rows = header.render(120).map(stripTerminalSequences);
+    const y = rows.findIndex(row => row.includes("Loaded resources"));
+    expect(rows[y]).toMatch(/Context 1 · Skills 1 · Extensions ≥2 · Prompts 1 · System prompt ~\d+ tokens/);
+    const click: TuiMouseEvent = { type: "click", button: "left", x: 5, y, screenX: 5, screenY: y,
+      width: 120, height: rows.length, shift: false, alt: false, ctrl: false };
     expect(header.handleMouse?.({ ...click, y: 1 })).toBeUndefined();
     expect(f.overlay).toBeUndefined();
     expect(header.handleMouse?.(click)).toEqual({ handled: true });

@@ -12,6 +12,7 @@ import { processStartIdentity } from '../../src/jobs/handoff.js';
 import { spawnOwned, type OwnedProcess } from '../harness/processes.js';
 import type { Suite } from '../harness/suite.js';
 import type { Side } from '../harness/hc.js';
+import type { V0FixtureCore } from './roam-relays.js';
 import { deadline, waitFor } from '../harness/wait.js';
 import { enterHostingEnvironment, packOfflineRelease, parseV0SupervisorUnit, stageOfflineNode, stageOfflineNpm } from './roam-hosting.js';
 
@@ -111,7 +112,7 @@ const CORE_UNIT = 'herdr-core.service';
 const V0_UNIT = 'spider-roam-supervisor-v0.service';
 const readJson = async (file: string): Promise<unknown> => JSON.parse(await readFile(file, 'utf8'));
 
-function commandResult(suite: Suite, name: string, code: number, stdout: string, stderr: string, diagnostic?: string): Promise<CommandResult> {
+export function commandResult(suite: Suite, name: string, code: number, stdout: string, stderr: string, diagnostic?: string): Promise<CommandResult> {
   return suite.evidence(`roam-setup-${name}.json`, { code, stdout, stderr, diagnostic }).then(() => {
     const value: unknown = JSON.parse(stdout);
     const reported = field(value, 'code'), reason = field(value, 'reason');
@@ -133,7 +134,7 @@ export async function invokeFixtureEnable(main: typeof roamMain, host: FixtureCo
   return { code, out, err, diagnostic };
 }
 
-function managedPlist(text: string): { command: string; args: string[]; env: Record<string, string>; cwd: string } {
+export function managedPlist(text: string): { command: string; args: string[]; env: Record<string, string>; cwd: string } {
   const unescape = (value: string): string => value.replace(/&(amp|lt|gt|quot|apos);/g, (_, key: 'amp' | 'lt' | 'gt' | 'quot' | 'apos') =>
     ({ amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" })[key]);
   const args = /<key>ProgramArguments<\/key><array>([^]*?)<\/array>/.exec(text)?.[1];
@@ -145,25 +146,17 @@ function managedPlist(text: string): { command: string; args: string[]; env: Rec
   return { command, args: argv, env, cwd: unescape(working) };
 }
 
-/** Prepare only the external inputs. Both package commands and the installed runtimes are real. */
-export async function prepareRoamingFixture(suite: Suite, input: { source: string; destination: string; hubCoreWrapper?: string }): Promise<{
-  hub: RoamingFixtureMachine; box: RoamingFixtureMachine; close(): Promise<void>;
-}> {
-  const cores = suite.cores;
-  if (!cores || process.platform !== 'linux') throw new Error('roaming fixture setup requires the two owned Linux cores');
-  const hubRoot = suite.directories.SPIDER_GLOBAL_ROOT, hubAgent = suite.directories.PI_CODING_AGENT_DIR;
-  const boxHome = cores.dest.env.HOME, boxRoot = suite.ownPath(join(boxHome, 'g')), boxAgent = suite.ownPath(join(boxHome, 'roam-agent'));
+/** Stage sign-in and the offline installer dependencies. The box root is left for the CLI. */
+export async function stageRoamBox(suite: Suite, core: V0FixtureCore, coreBinary: string, hubAgent: string, sha256: string,
+  binding: Pick<RoamBoxInput, 'alias' | 'operationId' | 'destination'>):
+  Promise<{ box: RoamBoxInput; expectedRelease: string; unitDir: string; pi: string; auth: string }> {
+  const boxHome = core.env.HOME, boxRoot = suite.ownPath(join(boxHome, 'g')), boxAgent = suite.ownPath(join(boxHome, 'roam-agent'));
   const prefix = suite.ownPath(join(boxHome, '.local')), bin = suite.ownPath(join(boxHome, 'bin')), node = join(bin, 'node'), pi = join(prefix, 'bin/pi');
-  const plistDir = suite.ownPath(join(cores.local.env.HOME, 'Library/LaunchAgents'));
   const unitDir = suite.ownPath(join(boxHome, '.config/systemd/user')), coreUnit = join(unitDir, CORE_UNIT);
-  const hubCore = input.hubCoreWrapper ? suite.ownPath(input.hubCoreWrapper) : cores.wrapper;
-  const hub: FixtureCommand = { side: 'local', node: process.execPath, cli: suite.packed.roamCli,
-    env: { ...suite.env, ...cores.local.env, HC_SESSION: cores.local.namespace, HC_SOCKET: cores.local.socket, SPIDER_GLOBAL_ROOT: hubRoot,
-      PI_CODING_AGENT_DIR: hubAgent, PI_CODING_AGENT_SESSION_DIR: join(hubAgent, 'sessions'), SPIDER_ROAM_PI: suite.pi.launcher } };
-  const boxEnv = { ...suite.env, ...cores.dest.env, HC_SESSION: cores.dest.namespace, HC_SOCKET: cores.dest.socket, SPIDER_GLOBAL_ROOT: boxRoot,
+  const env = { ...suite.env, ...core.env, HC_SESSION: core.namespace, HC_SOCKET: core.socket, SPIDER_GLOBAL_ROOT: boxRoot,
     PATH: [bin, dirname(pi), suite.env.PATH].join(':'), PI_CODING_AGENT_DIR: boxAgent, PI_CODING_AGENT_SESSION_DIR: join(boxAgent, 'sessions'), SPIDER_ROAM_PI: pi,
     SPIDER_TEST_ROAM_SYSTEMCTL: join(bin, 'systemctl') };
-  for (const dir of [join(hubAgent, 'sessions'), join(boxAgent, 'sessions'), unitDir, bin]) await mkdir(dir, { recursive: true, mode: 0o700 });
+  for (const dir of [join(boxAgent, 'sessions'), unitDir, bin]) await mkdir(dir, { recursive: true, mode: 0o700 });
   await writeFile(coreUnit, 'existing fixture core service\n', { mode: 0o600 });
   const auth = '{"fixture":{"type":"api_key","key":"fixture-only"}}\n';
   await writeFile(join(boxAgent, 'auth.json'), auth, { mode: 0o600 });
@@ -172,20 +165,40 @@ export async function prepareRoamingFixture(suite: Suite, input: { source: strin
   await writeFile(join(boxAgent, 'settings.json'), JSON.stringify({ ...settings, packages: [suite.pi.providerPath, suite.pi.observerPath] }), { mode: 0o600 });
   suite.ledger.update(ledger => { (ledger.intercomDirectories ??= []).push(join(boxAgent, 'intercom')); });
 
-  const { tarball, sha256 } = await packOfflineRelease(suite);
   const expectedRelease = join(prefix, 'spider-releases', sha256, 'node_modules', '@guru-irl/spider');
-  await stageOfflineNpm(suite, bin, boxRoot, prefix, sha256, INSTALL);
-  await stageOfflineNode(node, boxEnv, hubAgent);
+  await stageOfflineNpm(suite, bin, boxRoot, prefix, sha256, binding.operationId);
+  await stageOfflineNode(node, env, hubAgent);
   await writeFile(join(bin, 'systemctl'), `#!${process.execPath}
 const args = process.argv.slice(2).join(' ');
 if (args === '--user is-system-running') console.log('running');
 else if (args === '--user show-environment') process.exitCode = 0;
 else if (args === '--user show --property=Transient,FragmentPath,MainPID ${CORE_UNIT}')
-  console.log(${JSON.stringify(`Transient=no\nFragmentPath=${coreUnit}\nMainPID=${cores.dest.pid}`)});
+  console.log(${JSON.stringify(`Transient=no\nFragmentPath=${coreUnit}\nMainPID=${core.pid}`)});
 else if (args === '--user list-units --all --plain --no-legend --no-pager spider-pair-*.service') process.exitCode = 0;
 else if (args === '--user list-unit-files --plain --no-legend --no-pager spider-pair-*.service') process.exitCode = 1;
 else process.exitCode = 1;
 `, { mode: 0o700 });
+
+  return { box: { ...binding, node, core: coreBinary, coreUnit: CORE_UNIT, root: boxRoot, prefix, agent: boxAgent, env }, expectedRelease, unitDir, pi, auth };
+}
+
+/** Prepare only the external inputs. Both package commands and the installed runtimes are real. */
+export async function prepareRoamingFixture(suite: Suite, input: { source: string; destination: string; hubCoreWrapper?: string }): Promise<{
+  hub: RoamingFixtureMachine; box: RoamingFixtureMachine; close(): Promise<void>;
+}> {
+  const cores = suite.cores;
+  if (!cores || process.platform !== 'linux') throw new Error('roaming fixture setup requires the two owned Linux cores');
+  const hubRoot = suite.directories.SPIDER_GLOBAL_ROOT, hubAgent = suite.directories.PI_CODING_AGENT_DIR;
+  const plistDir = suite.ownPath(join(cores.local.env.HOME, 'Library/LaunchAgents'));
+  const hubCore = input.hubCoreWrapper ? suite.ownPath(input.hubCoreWrapper) : cores.wrapper;
+  const hub: FixtureCommand = { side: 'local', node: process.execPath, cli: suite.packed.roamCli,
+    env: { ...suite.env, ...cores.local.env, HC_SESSION: cores.local.namespace, HC_SOCKET: cores.local.socket, SPIDER_GLOBAL_ROOT: hubRoot,
+      PI_CODING_AGENT_DIR: hubAgent, PI_CODING_AGENT_SESSION_DIR: join(hubAgent, 'sessions'), SPIDER_ROAM_PI: suite.pi.launcher } };
+  await mkdir(join(hubAgent, 'sessions'), { recursive: true, mode: 0o700 });
+  const { tarball, sha256 } = await packOfflineRelease(suite);
+  const { box, unitDir, expectedRelease, pi, auth } = await stageRoamBox(suite, cores.dest, cores.wrapper, hubAgent, sha256,
+    { alias: cores.machine, operationId: INSTALL, destination: input.destination });
+  const { env: boxEnv, root: boxRoot, agent: boxAgent, node } = box;
 
   const logs = [join(suite.root, 'v0-hub.log'), join(suite.root, 'v0-supervisor.log')];
   const managerCalls: Array<{ manager: 'launchctl' | 'systemctl'; args: readonly string[] }> = [];
@@ -252,7 +265,7 @@ else process.exitCode = 1;
   try {
     const result = await runRoamSetupCommands({ hub, hubCore, alias: cores.machine, release: tarball, operationId: INSTALL,
       repoKey: REPO, source: input.source, destination: input.destination,
-      box: { node, core: cores.wrapper, coreUnit: CORE_UNIT, root: boxRoot, prefix, agent: boxAgent, env: boxEnv } }, {
+      box }, {
       run,
       async beforeProvision(hubId) {
         await waitFor('v0 hub control socket', async () => {

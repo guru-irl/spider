@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 import { expect, it, vi } from 'vitest';
-import { access, mkdir, open, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { access, mkdir, open, readFile, rename, rm, symlink, unlink, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { createJobMonitor, type JobMonitor } from '../jobs/monitor.js';
 import { registerHerdrJobs } from '../jobs/register.js';
@@ -19,6 +20,12 @@ vi.mock('node:fs/promises', async importOriginal => {
   return { ...actual, open: vi.fn(actual.open) };
 });
 const actualFs = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+
+async function writeJournalAtomically(store: { path: string; directory: string }, bytes: string | Buffer) {
+  const temporary = join(store.directory, `.jobs-${randomUUID()}.json`);
+  try { await writeFile(temporary, bytes, { mode: 0o600 }); await rename(temporary, store.path); }
+  finally { await unlink(temporary).catch(error => { if (error.code !== 'ENOENT') throw error; }); }
+}
 
 it.skipIf(process.env.SPIDER_HERDR_PRUNE_SLOW !== '1')('compacts 600 foreground jobs in a session journal and starts the next job', async () => {
   const f = await monitorFixture(); f.early();
@@ -76,7 +83,7 @@ it('keeps 300 failed launch attempts below the journal cap and can launch afterw
     return { ...store, write: async journal => {
       const bytes = Buffer.from(JSON.stringify(journal));
       if (bytes.length > jobStores.MAX_BYTES) throw Object.assign(new Error('Journal too large'), { code: 'journal-too-large' });
-      await mkdir(store.directory, { recursive: true, mode: 0o700 }); await writeFile(store.path, bytes);
+      await mkdir(store.directory, { recursive: true, mode: 0o700 }); await writeJournalAtomically(store, bytes);
     } };
   });
   f.hc.run = async request => { launches++; return run(request); };
@@ -255,7 +262,7 @@ it('keeps all 70 batch entry logs readable until the tool result returns', async
   const factory = jobStores.createJobStore;
   const stores = vi.spyOn(jobStores, 'createJobStore').mockImplementation((...args) => {
     const store = factory(...args);
-    return { ...store, write: async journal => { await writeFile(store.path, JSON.stringify(journal)); } };
+    return { ...store, write: async journal => { await writeJournalAtomically(store, JSON.stringify(journal)); } };
   });
   const sweepFactory = vi.spyOn(cleanupSweeps, 'createCleanupSweep').mockReturnValue(f.sweep);
   const flush = () => f.sweep.flush(entries.map(job => `${f.owner.sessionId}//${job.id}/prune`));
@@ -295,7 +302,7 @@ it('keeps a late background notice log for ten minutes while 65 newer jobs finis
   const factory = jobStores.createJobStore;
   const stores = vi.spyOn(jobStores, 'createJobStore').mockImplementation((...args) => {
     const store = factory(...args);
-    return { ...store, write: async journal => { await writeFile(store.path, JSON.stringify(journal)); } };
+    return { ...store, write: async journal => { await writeJournalAtomically(store, JSON.stringify(journal)); } };
   });
   const flush = () => f.sweep.flush(ids.map(id => `${f.owner.sessionId}//${id}/prune`));
   const finishOthers = async () => {

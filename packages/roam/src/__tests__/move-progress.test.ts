@@ -110,6 +110,38 @@ it.each(["success", "refusal", "throw"] as const)("clears the active heartbeat o
   expect(ops.moveProgress()).toEqual(settled);
 });
 
+it("returns the same move result when the progress observer throws", async () => {
+  const expected = await relocate(request, ports(state()));
+  const s = state();
+  const result = await relocate(request, ports(s), undefined, () => { throw new Error("display unavailable"); });
+  expect(expected.ok).toBe(true);
+  expect(result).toEqual(expected);
+  expect(s.home).toMatchObject({ machineId: destination, state: "running", epoch: 3 });
+});
+
+it.each(["success", "error"] as const)("keeps the move's %s when its final progress projection throws", async ending => {
+  fixture();
+  let projecting = false;
+  const ops = createSessionOperations({ clock: { ...clock, now() {
+    if (projecting) throw new Error("display clock unavailable");
+    return clock.now();
+  } } });
+  const s = state();
+  const expected = await relocate(request, ports(state()));
+  const originalError = new Error("move failed before settling");
+  const running = ops.relocate(request, async (_mark, publish) => {
+    const result = ending === "success" ? await relocate(request, ports(s), undefined, publish) : undefined;
+    projecting = true;
+    if (!result) throw originalError;
+    return result;
+  }, async () => s.home);
+  if (ending === "success") await expect(running).resolves.toEqual(expected);
+  else await expect(running).rejects.toBe(originalError);
+  expect(ops.activeMove(sessionId)).toBeNull();
+  expect(ops.moveProgress()).toEqual([]);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
 it("retains only the last 32 settled results, for ten minutes", async () => {
   const ops = fixture();
   for (let i = 0; i < 34; i++) {

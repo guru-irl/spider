@@ -147,31 +147,30 @@ export function createSessionOperations({ clock = realClock, monotonicNow = () =
               phase: "done", phaseStartedAt: finishedAt, outcome: disposition, finishedAt,
             }), ...(stopped?.workspaceConfigHold ? { reasonCode: "workspace-config-changed" } : disposition === "undone" ? { reasonCode: "undone" } : {}) });
           }
-          pending.delete(requestId);
           recent.delete(id);
           recent.set(id, { progress, expires: monotonicNow() + RESULT_TTL_MS, began });
           prune();
         };
+        let result: SettledRelocateOutcome | undefined;
         try {
           recent.delete(id);
           recovered.delete(id);
           publish({ state: "active", startedAt, destinationLabel });
           armHeartbeat();
-          const result = await run(home => {
+          result = await run(home => {
             if (home.state === "moving") move.moving = home;
             else move.source ??= home;
           }, observe);
-          finish(result);
-          return result;
-        } catch (error) {
-          finish();
-          throw error;
         } finally {
+          try { finish(result); }
+          catch { /* Display progress must not mask a move result or error. */ }
+          finally { pending.delete(requestId); }
           // Read before releasing the turn. A later force must not become this move's result.
           try { settle(await read()); }
           catch { settle(null); } // No verified result means no permission to follow the move.
           finally { moves.delete(id); }
         }
+        return result;
       });
     },
     activeMove: id => moves.get(id) ?? null,

@@ -41,6 +41,21 @@ it("the public doctor retains pin blocks and unit information on a disabled box"
 });
 
 it.each([
+  ["missing", "core-pin-required: Reprovision this box on the hub to enroll its core.", "Upgrade this box on the hub to enroll its core."],
+  ["unsafe", "core-pin-invalid: The core pin is unsafe or unreadable. Inspect its ownership, mode and contents before reprovisioning.", "before upgrading."],
+])("doctor keeps the %s reason in JSON but prints current upgrade advice", async (state, reason, advice) => {
+  const f = await fixture(state); vi.stubEnv("SPIDER_GLOBAL_ROOT", f.root);
+  let output = "";
+  const io = { out(text: string) { output += text; }, err() {} };
+  expect(await main(["roam", "doctor", "--json"], io)).toBe(1);
+  expect(JSON.parse(output).value.diagnostics).toEqual(expect.arrayContaining([expect.objectContaining({ reason })]));
+  output = "";
+  expect(await main(["roam", "doctor"], io)).toBe(1);
+  expect(output).toContain(advice);
+  expect(output).not.toMatch(/\breprovision/i);
+});
+
+it.each([
   ["ready", "ready"], ["missing", "core-pin-required"], ["unsafe", "core-pin-invalid"], ["unreadable", "core-pin-invalid"],
   ["changed", "core-pin-changed"], ["unreachable", "core-pin-unreachable"],
 ])("inspects a %s pin with status only and the exact sanitized settings", async (state, expected) => {
@@ -56,5 +71,5 @@ it.each([
 ])("local box doctor reports the %s pin", async (state, code, severity) => {
   const f = await fixture(state), result = await runLocalDoctor({ root: f.root });
   expect(result.diagnostics).toEqual(expect.arrayContaining([expect.objectContaining({ reason: expect.stringContaining(code), severity })]));
-  if (state === "missing") expect(result.diagnostics.find(item => item.reason.includes(code))?.repairCommand).toContain("spider roam provision");
+  if (state === "missing") expect(result.diagnostics.find(item => item.reason.includes(code))?.repairCommand).toContain("spider roam upgrade");
 });

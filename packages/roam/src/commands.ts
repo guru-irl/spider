@@ -13,6 +13,7 @@ import { isMachineId } from "./machine-id";
 import type { ProvisionCliRequest } from "./provision-cli";
 import { validEnrollmentAlias, validProvisionCoreUnit, validProvisionOperationId, validProvisionPath } from "./provision-input";
 import { parseFirstHomeWithheld } from "./first-home-diagnostics";
+import { publicBoxRepairCommand } from "./box-repair-command";
 
 export type PublicControl =
   | { kind: "status" | "sync" | "doctor" | "enable" | "disable"; machine?: string }
@@ -182,9 +183,13 @@ export function safeControlOutcome(result: Outcome<unknown> & { refusal?: unknow
   const moveCause = candidate === "move-first-home-withheld" && !withheld ? undefined : candidate;
   const causeCode = moveCause ?? safeCauseCode(result.causeCode);
   // provision.ts is the sole producer of permission repairs and binds them to the destination home.
-  const safeRepair = (value: unknown): string | null => typeof value === "string" && (value === "See docs/guide/roaming-upgrade.md" || moveCause === "move-workspace-unmapped" && value === "spider roam repo map <repo> <path>" || /^spider roam (?:doctor|provision|forget|disable|enable)(?: [A-Za-z0-9._-]+)?$/.test(value) ||
-    /^spider roam provision [A-Za-z0-9._-]+ --operation-id [A-Za-z0-9._-]+$/.test(value) ||
-    result.reason === "destination-permissions-unsafe" && isPermissionRepairCommand(value)) ? value : null;
+  const safeRepair = (value: unknown): string | null => {
+    if (typeof value !== "string") return null;
+    const command = publicBoxRepairCommand(value);
+    return command === "See docs/guide/roaming-upgrade.md" || moveCause === "move-workspace-unmapped" && command === "spider roam repo map <repo> <path>" || /^spider roam (?:doctor|upgrade|forget|disable|enable)(?: [A-Za-z0-9._-]+)?$/.test(command) ||
+      /^spider roam upgrade [A-Za-z0-9._-]+ --operation-id [A-Za-z0-9._-]+$/.test(command) ||
+      result.reason === "destination-permissions-unsafe" && isPermissionRepairCommand(command) ? command : null;
+  };
   const repair = safeRepair(result.repairCommand);
   const raw = result.value && typeof result.value === "object" && !Array.isArray(result.value) ? result.value as Record<string, unknown> : null;
   const value: Record<string, unknown> = {};

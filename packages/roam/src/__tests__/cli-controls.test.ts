@@ -1177,7 +1177,7 @@ it("enable reports every box precondition before changing capture or flags", asy
   expect(f.err.join("")).toContain("preflight-failed:box-1.invalid:intercom-broker");
   expect(f.err.join("")).toContain("preflight-failed:box-1.invalid:sqlite-bundled");
   expect(f.err.join("")).toContain("box-unreachable:box-2.invalid");
-  expect(f.err.join("")).toContain("spider roam provision box-1.invalid");
+  expect(f.err.join("")).toContain("spider roam upgrade box-1.invalid");
   expect(f.err.join("")).toContain("spider roam forget box-2.invalid");
   expect(starts).toEqual([]);
   expect(operations).not.toContain("enable-capture"); expect(operations).not.toContain("recheck-store");

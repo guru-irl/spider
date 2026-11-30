@@ -238,7 +238,7 @@ it.each([
   const report = await doctorModule.doctorPeer(bootstrapPeer, test.ports);
   expect(report).toEqual(expect.arrayContaining([expect.objectContaining({ reason: expect.stringContaining(corePin), severity })]));
   expect(report.every(item => item.severity !== "block")).toBe(corePin === "core-pin-unreachable");
-  if (corePin === "core-pin-required") expect(report.find(item => item.reason.includes(corePin))?.repairCommand).toContain("spider roam provision");
+  if (corePin === "core-pin-required") expect(report.find(item => item.reason.includes(corePin))?.repairCommand).toContain("spider roam upgrade");
   if (corePin === "core-pin-changed") expect(report.find(item => item.reason.includes(corePin))?.repairCommand).toContain("--replace-core-pin");
 });
 

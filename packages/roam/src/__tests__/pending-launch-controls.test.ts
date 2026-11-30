@@ -189,7 +189,7 @@ it.each(["core-unavailable", "pin-required", "core-available"] as const)(
   expect(rows[0].severity).toBe("block");
   expect(rows[0].reason).not.toMatch(/spider roam doctor/i);
   if (state === "pin-required") {
-    expect(rows[0]).toMatchObject({ reason: expect.stringMatching(/core-pin-required/i), repairCommand: `spider roam provision ${BOX}` });
+    expect(rows[0]).toMatchObject({ reason: expect.stringMatching(/core-pin-required/i), repairCommand: `spider roam upgrade ${BOX}` });
   } else {
     expect(rows[0].repairCommand).toBeNull();
     expect(rows[0].reason).toMatch(state === "core-unavailable" ? /core identity is unavailable.*start the pinned core/i : /adopted-owner evidence is unavailable.*core is available/i);
@@ -205,7 +205,7 @@ it("disabled remote doctor and enable agree on the pending legacy launch repair"
   const enable = await f.invoke(["roam", "enable", "--json"]);
   expect(enable.code).toBe(0);
   expect(enable.value.value.issues).toEqual(expect.arrayContaining([expect.objectContaining({ severity: "warning", reason: expect.stringContaining("exact-launch"), repairCommand: `spider roam doctor ${BOX}` })]));
-  expect(JSON.stringify(enable.value)).not.toContain("spider roam provision");
+  expect(JSON.stringify(enable.value)).not.toContain("spider roam upgrade");
 });
 
 it("enable skips pending launch observation for a forgotten box", async () => {
@@ -259,11 +259,11 @@ it("doctor and enable clear the missing started terminal block after stop settle
   expect((await intents.get("session-1"))?.value).toMatchObject({ intent: { desired: "stopped" }, supervision: { kind: "idle" } });
 });
 
-it("enable prescribes doctor rather than provision for the persisted pending launch", async () => {
+it("enable prescribes doctor rather than upgrade for the persisted pending launch", async () => {
   const f = await fixture(), enable = await f.invoke(["roam", "enable", "--json"]);
   expect(enable.code).toBe(0);
   expect(enable.value.value.issues).toEqual(expect.arrayContaining([expect.objectContaining({ severity: "warning", reason: expect.stringContaining("exact-launch"), repairCommand: `spider roam doctor ${BOX}` })]));
-  expect(JSON.stringify(enable.value)).not.toContain("spider roam provision");
+  expect(JSON.stringify(enable.value)).not.toContain("spider roam upgrade");
 });
 
 it("disabled local box doctor still returns a pending-launch block", async () => {

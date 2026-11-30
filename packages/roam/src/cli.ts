@@ -9,7 +9,7 @@ import { skippedProjectDbNotice, v0SessionCatalog } from "./relocate/session-cat
 import { requestV0Services, runV0Service, type V0PlacementControlServices } from "./relocate/service";
 import { startV0Hub, runV0Agent, V0HubLockRefusal, recoverMacHomeWithoutHub } from "./relocate/runtime";
 import type { V0Result } from "./relocate/types";
-import { corePinDiagnostics } from "./core-pin-diagnostics";
+import { corePinDiagnostics, corePinDiagnosticText } from "./core-pin-diagnostics";
 import { inspectSupervisorCorePin } from "./enrollment";
 import { HOSTING_WARNING_CODE } from "./hosting-warning";
 import { peerEnabledDiagnostics } from "./peer-enabled";
@@ -66,10 +66,13 @@ const HELP = `Usage: spider <command>
     --npm-prefix <path> --agent-dir <path> --use-destination-auth [--core-unit <name>]
     [--release <tarball>] [--yes] [--operation-id <id>] [--json]
   spider roam enroll <alias> --abandon [--json]
-  spider roam upgrade <machine> --use-destination-auth [--release <tarball>] [--yes] [--operation-id <id>]
-  spider roam upgrade <machine> [--release <tarball>] [--no-settings] [--skill <name>]... [--yes --consent copilot-auth] [--consent-provider <name>]... [--operation-id <id>]
+  spider roam upgrade <machine> --use-destination-auth
+    [--release <tarball>] [--yes] [--operation-id <id>] [--node <path>] [--core-unit <name>] [--json]
+  spider roam upgrade <machine> [--release <tarball>] [--no-settings] [--skill <name>]...
+    [--yes --consent copilot-auth] [--consent-provider <name>]... [--operation-id <id>]
+    [--node <path>] [--core-unit <name>] [--json]
   spider roam upgrade <machine> --replace-core-pin [other upgrade options]
-    Ordinary upgrades of enrolled boxes also accept [--node <path>] [--core-unit <name>].
+    Node and core-unit overrides apply only to enrolled boxes.
   spider roam intercom enroll --graph <file> [--operation <id>]
   spider roam intercom cancel <pair-id>
   spider roam intercom revoke <pair-id> [--fence-epoch <historical-epoch>] [--json]
@@ -86,6 +89,7 @@ const HELP = `Usage: spider <command>
 For machine-readable output, --json must come last except with stop and start.
 Stop and start accept their flags in any order. Use -- before a session name starting with a dash.
 For sync or doctor, use -- <machine> or --machine <machine> for names starting with a dash.
+Use enroll to add a box, or upgrade to install or repair an enrolled box.
 Prefer --use-destination-auth --yes for a destination that is already signed in.
 This mode selects no hub agent files, including auth, models, settings, and skills.
 The destination manages those files. Copy-selection and copy-consent flags apply only when copying hub agent files.
@@ -339,7 +343,9 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
         io.err(`${forgetWarning(machine)}\n`);
         return emitOutcome(io, outcome(2, "destroyed-machine-confirmation-required"), jsonOutput);
       }
-      return emitOutcome(io, outcome(2, "invalid-arguments"), jsonOutput, argv[0] === "roam" && argv[1] === "provision" ? "Invalid provisioning arguments.\n" : "Invalid arguments. Run spider --help for usage.\n");
+      const invalid = argv[1] === "enroll" ? "Invalid enrollment arguments.\n" : argv[1] === "upgrade" ? "Invalid upgrade arguments.\n"
+        : argv[1] === "provision" ? "Invalid box operation arguments.\n" : "Invalid arguments. Run spider --help for usage.\n";
+      return emitOutcome(io, outcome(2, "invalid-arguments"), jsonOutput, invalid);
     }
     let publicConfig: ReturnType<typeof readLocalIdentity> | undefined;
     try {
@@ -364,7 +370,7 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
     }
     if (control.kind === "provision") {
       const request = parseProvisionOptions(control.machine, control.options);
-      if (!request) return emitOutcome(io, outcome(2, "invalid-arguments"), jsonOutput, "Invalid provisioning arguments.\n");
+      if (!request) return emitOutcome(io, outcome(2, "invalid-arguments"), jsonOutput, "Invalid box operation arguments.\n");
       const provisionIO = jsonOutput ? { out: io.err, err: io.err } : io;
       const result = await runProvisionCli({ root, ...request }, provisionIO, { bundleUrl: options?.bundleUrl });
       if (jsonOutput) return emitOutcome(io, result, true, undefined, request.enroll ? "enrollment" : undefined);
@@ -713,7 +719,7 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
         else for (const item of status.sourceCleanups) io.out(`${sourceCleanupStatusText(item)}\n`);
         if (status.incompleteOperations === null) io.out("Incomplete operations: unknown.\n");
         else for (const operation of status.incompleteOperations) io.out(`Incomplete ${clean(operation.kind)}: ${clean(operation.id)} on ${clean(operation.machineId)}.\n`);
-        for (const diagnostic of status.diagnostics) io.out(`${clean(diagnostic.reason)}\n`);
+        for (const diagnostic of status.diagnostics) io.out(`${clean(corePinDiagnosticText(diagnostic.reason))}\n`);
       }
       return 0;
     } catch {
@@ -754,7 +760,7 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
           if (jsonOutput) io.out(`${JSON.stringify({ ...outcome(code, code ? "doctor-blocked" : "roaming-disabled"), value: { enabled: false, diagnostics: rows, consumers: [] } })}\n`);
           else {
             io.out(`${MOVE_REFUSAL_MESSAGES["roaming-disabled"]}\n`);
-            for (const row of rows) if (config || !row.reason.startsWith("legacy-upgrade-ready:")) io.out(`${clean(row.reason)}\n`);
+            for (const row of rows) if (config || !row.reason.startsWith("legacy-upgrade-ready:")) io.out(`${clean(corePinDiagnosticText(row.reason))}\n`);
           }
           return code;
         }
@@ -804,7 +810,7 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
       io.out(`${report.enabled ? "Roaming is enabled." : MOVE_REFUSAL_MESSAGES["roaming-disabled"]}\n`);
       if (report.enabled) io.out("sqlite3 CLI requires 3.38 to write a migrated store and 3.42 for roaming capture.\n");
       for (const consumer of report.consumers) io.out(`${clean(consumer.machine)}: ${consumer.kind} PID ${consumer.pid} loaded build ${clean(consumer.build)}${consumer.roamSchema === null ? "" : `, roaming schema ${consumer.roamSchema}`}.\n`);
-      for (const diagnostic of report.diagnostics) io.out(`${clean(diagnostic.reason)}\n`);
+      for (const diagnostic of report.diagnostics) io.out(`${clean(corePinDiagnosticText(diagnostic.reason))}\n`);
       return code;
     } catch (error) {
       if (argv.length > 2) {

@@ -43,7 +43,7 @@ export interface SupervisorCore {
 }
 function coreReply(value: unknown, pin: SupervisorCorePin, env: Readonly<NodeJS.ProcessEnv>) {
   const identity = parseCore(value, env);
-  if (identity.coreId !== pin.coreId) throw new HerdrError("core-pin-changed", "The enrolled core identity has changed; stop hosting and run spider roam provision <machine> --replace-core-pin on the hub");
+  if (identity.coreId !== pin.coreId) throw new HerdrError("core-pin-changed", "The enrolled core identity has changed; stop hosting and run spider roam upgrade <machine> --replace-core-pin on the hub");
   const pid = (value as { pid?: unknown }).pid;
   if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0) throw new HerdrError("core-unavailable", "Core process identity is unavailable");
   return { identity, pid };

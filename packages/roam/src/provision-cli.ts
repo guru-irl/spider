@@ -30,7 +30,7 @@ import { describeSelectedFiles, prepareSelectedFiles, readPrivateBytes, Selected
 import { AuthError, previewPiAuthBytes } from "./auth";
 import { isProvisionFailureReason, isProvisionSuccessReason, provisionDisposition, provisionReservationAbandoned, type ProvisionPreview,
   type ProvisionFailureReason, type ProvisionResult, type ProvisionSuccessReason, type ProvisionTerminalReceipt } from "./provision-contracts";
-import { isPermissionTighteningCount, MAX_PERMISSION_TIGHTENINGS, isAgentModeRepairs } from "./provision-permissions";
+import { isPermissionTighteningCount, MAX_PERMISSION_TIGHTENINGS, isAgentModeRepairs, isAgentModeRefusal } from "./provision-permissions";
 
 interface ConsentRequest { operationId: string; target: string; machineId: string; hubMachineId: string;
   files: readonly { path: string; size: number; mode: number }[]; releaseHash: string; providers?: readonly string[]; selectionDigest?: string;
@@ -165,11 +165,11 @@ function reportDestinationEnable(target: string, out: (text: string) => void): v
 }
 function reportDeclinedProvision(enrollment: EnrollmentReservation | undefined, err: (text: string) => void): void {
   err(enrollment
-    ? `consent-refused. Run spider roam provision ${enrollment.alias} --enroll --abandon, then rerun the original enrollment without --operation-id.\n`
-    : "consent-refused. Rerun without --operation-id to start a new provision attempt.\n");
+    ? `consent-refused. Run spider roam enroll ${enrollment.alias} --abandon, then rerun the original enrollment without --operation-id.\n`
+    : "consent-refused. Rerun without --operation-id to start a new upgrade attempt.\n");
 }
 function reportFreshEnrollment(saved: EnrollmentReservation, err: (text: string) => void, occupiedRoot = false): void {
-  err(`${occupiedRoot ? "If this attempt has not claimed the box, run" : "Run"} spider roam provision ${saved.alias} --enroll --abandon.\n`);
+  err(`${occupiedRoot ? "If this attempt has not claimed the box, run" : "Run"} spider roam enroll ${saved.alias} --abandon.\n`);
   err("Then enroll with fresh paths for --box-root, --npm-prefix, and --agent-dir. Use a new operation ID or omit it. Leave the old roots in place.\n");
 }
 function presentInventory(preview: ProvisionPreview, out: (text: string) => void): void {
@@ -189,7 +189,7 @@ function reportEnrollmentRecovery(root: string, saved: EnrollmentReservation, re
   catch { err("Box identity claim: journal unavailable. Do not remove the reservation or box root.\n"); return; }
   err(`Box identity claim: ${claim}.\n`);
   if (claim === "not started" && reason !== "provision-abandon-refused") {
-    err(`To start over, run spider roam provision ${alias} --enroll --abandon, then retry with corrected options and a new or omitted operation ID.\n`);
+    err(`To start over, run spider roam enroll ${alias} --abandon, then retry with corrected options and a new or omitted operation ID.\n`);
   } else if (claim === "confirmed") {
     err("Do not remove the hub reservation. Do not remove the claimed roaming root on the box while enrollment is pending.\n");
     err("Retry only with the original enrollment options and original Herdr core.\n");
@@ -357,7 +357,7 @@ function withCheckedConfiguration<T>(root: string, work: () => T): Promise<T> {
 export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionCliIO, options: ProvisionCliOptions = {}): Promise<Outcome<ProvisionResult>> {
   let operationId = input.operationId ?? "", reservedForRun: EnrollmentReservation | undefined;
   const refused = (code: 1 | 2 | 3, reason: string): Outcome<ProvisionResult> => ({ code, reason, operationId, home: null, epoch: null, repairCommand: null, value: null });
-  const retryEnrollment = () => io.err(`Repeat enrollment with the original --enroll options and --operation-id ${operationId}.\n`);
+  const retryEnrollment = () => io.err(`Repeat spider roam enroll ${input.target} with the original options and --operation-id ${operationId}.\n`);
   const { node, coreUnit } = input;
   const hasOverrides = node !== undefined || coreUnit !== undefined;
   const overrides = { ...(node === undefined ? {} : { node }), ...(coreUnit === undefined ? {} : { coreUnit }) };
@@ -497,7 +497,7 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
     }
     const configured = paths ? undefined : configuredPeer(config.peers);
     if (!paths && configured?.alias !== alias) throw new Error("provision-target-unavailable");
-    io.out(`Provisioning installs and verifies the release without changing the box's roaming service.${config.enabled ? "" : " The hub is disabled, so provisioning leaves box participation disabled."}\n`);
+    io.out(`${paths ? "Enrollment" : "Upgrade"} installs and verifies the release without changing the box's roaming service.${config.enabled ? "" : " The hub is disabled, so box participation remains disabled."}\n`);
     const tty = options.tty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY);
     if (!tty && !(input.yes && (input.useDestinationAuth || input.consent === "copilot-auth"))) throw new Error("provision-consent-required");
     let enrollment: EnrollmentReservation | undefined, herdr: ReturnType<typeof loadHerdrConfig> | undefined;
@@ -628,7 +628,7 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
       } catch { return false; }
     };
     const finishUnconfirmed = () => {
-      io.err("provision-completion-unconfirmed. Retry provisioning with the original operation ID.\n");
+      io.err(`provision-completion-unconfirmed. Retry ${enrollment ? "enrollment" : "the upgrade"} with the original operation ID.\n`);
       return { ...refused(3, "provision-completion-unconfirmed"), operationId: enrollment ? operationId : installOperationId };
     };
     if (attempt.kind === "done" && attempt.result?.code !== 0) {
@@ -656,7 +656,7 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
       if (publication) await verifyProvisionPublication(input.root, peer, enrollment);
       if (!enrollment) {
         try { await setProvisionParticipation({ root: input.root, hubMachineId: config.machineId, peer, ready: null, journal, transport }); }
-        catch { io.err("provision-participation-unconfirmed. Retry provisioning or run spider roam disable.\n"); return refused(3, "provision-participation-unconfirmed"); }
+        catch { io.err("provision-participation-unconfirmed. Retry the upgrade or run spider roam disable.\n"); return refused(3, "provision-participation-unconfirmed"); }
       }
       if (!isProvisionSuccessReason(done!.reason) || !finish({ code: 0, reason: done!.reason, ...evidence })) return finishUnconfirmed();
       await removeProvisionSource(input.root, operationId);
@@ -709,7 +709,7 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
     }
     const target = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,255}$/.test(peer.alias) ? peer.alias : peer.machineId;
     if (!enrollment && ["core-pin-changed", "core-pin-conflict", "core-pin-in-use"].includes(result.reason)) {
-      const retry = result.repairCommand ?? `spider roam provision ${target} --replace-core-pin`;
+      const retry = `spider roam upgrade ${target} --replace-core-pin`;
       io.err("Finish or undo moves and move homes off the box first. Run spider roam disable on the hub and locally on the box.\n");
       io.err("If an owned legacy supervisor is still active, follow the approved old-release stop procedure in docs/guide/roaming-upgrade.md#stop-an-owned-legacy-supervisor.\n");
       io.err(`Then run ${retry} on the hub with the same authentication options.\n`);
@@ -729,13 +729,13 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
       await removeProvisionSource(input.root, operationId);
     }
     if (result.reason === "release-pending" && !enrollment) {
-      const repairCommand = `spider roam provision ${target} --operation-id ${operationId}`;
+      const repairCommand = `spider roam upgrade ${target} --operation-id ${operationId}`;
       io.err(`Installation is still finishing on ${safe(peer.alias)}. Rerun ${repairCommand} with the same options to confirm.\n`);
       return { ...result, repairCommand };
     }
     if (result.reason === "npm-not-found") {
       io.err(`Cannot find npm at ${safe(posix.join(posix.dirname(peer.node), "npm"))} on ${safe(peer.alias)}. Install npm next to Node.\n`);
-      if (managed) io.err(`To change the Node path, run spider roam provision ${target} --node <path> with the same authentication options and a new operation ID.\n`);
+      if (managed) io.err(`To change the Node path, run spider roam upgrade ${target} --node <path> with the same authentication options and a new operation ID.\n`);
       else if (enrollment) io.err("Check the executable you passed to --node.\n");
       else io.err("To change the Node path for a manually configured box, update its peer entry. Retry with a new operation ID.\n");
     }
@@ -744,12 +744,16 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
       if (!enrollment) io.err("Fix the installation error, then retry with a new operation ID.\n");
     }
     if (!enrollment && ["peer-core-unit-required", "peer-core-unit-ambiguous"].includes(result.reason)) {
-      io.err(managed ? `Run spider roam provision ${target} --core-unit <unit> with the same authentication options and a new operation ID.\n`
+      io.err(managed ? `Run spider roam upgrade ${target} --core-unit <unit> with the same authentication options and a new operation ID.\n`
         : "Set coreUnit on this destination's peer entry in the hub roaming config, then retry.\n");
     }
     if (result.code === 0 && result.value) reportPermissionTightening(result.value.permissionTightenings, io.out);
     if (result.code === 1 && disposition === "terminal" && result.reason === "consent-refused") reportDeclinedProvision(enrollment, io.err);
-    else (result.code === 0 ? io.out : io.err)(`${safe(result.reason)}\n`);
+    else {
+      const message = isAgentModeRefusal(result.reason)
+        ? result.reason.replace(/then reprovision\.$/, `then retry ${enrollment ? "enrollment" : "the upgrade"}.`) : result.reason;
+      (result.code === 0 ? io.out : io.err)(`${safe(message)}\n`);
+    }
     if (result.code === 0 && !enrollment) reportDestinationEnable(peer.alias, io.out);
     if (!enrollment) return result;
     if (result.reason === "machine-mismatch") reportFreshEnrollment(enrollment, io.err, true);

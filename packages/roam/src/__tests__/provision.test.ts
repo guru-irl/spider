@@ -370,7 +370,7 @@ it.each(["core-pin-invalid", "core-pin-conflict", "core-pin-changed"])("keeps %s
   f.ports.transfer.enroll = async () => { throw Object.assign(new Error("pin refused"), { code: reason }); };
   const outcome = await provision!(f.request("pin-error"), f.ports);
   expect(outcome).toMatchObject({ reason });
-  if (reason !== "core-pin-invalid") expect(outcome.repairCommand).toBe(`spider roam provision ${bootstrapPeer.alias} --replace-core-pin`);
+  if (reason !== "core-pin-invalid") expect(outcome.repairCommand).toBe(`spider roam upgrade ${bootstrapPeer.alias} --replace-core-pin`);
 });
 
 it.each([

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 import { join } from 'node:path';
-import { primeTestBundleFingerprint, stampFixture, testBundleOptions } from './test-bundle-fixtures.mjs';
 
 // A local build may have a different installed dependency tree from the lockfile.
 // Only the CI job that ran npm ci can vouch for a prepared bundle.
 if (process.env.GITHUB_RUN_ID) {
+  const { primeTestBundleFingerprint, stampFixture, testBundleOptions } = await import('./test-bundle-fixtures.mjs');
   for (const [kind, path] of [
     ['roam', 'dist/roam'],
     ['intercom', 'dist/intercom'],

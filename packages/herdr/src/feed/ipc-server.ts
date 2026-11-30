@@ -123,12 +123,15 @@ export async function startSessionEndpoint(owner: Owner, ports: SessionEndpointP
             return status === null ? fail('status-instance-unavailable') : sendReply({ ok: true, op: 'ping', status });
           }
           case 'openView': await ports.openView(request.view); return sendReply({ ok: true, op: 'openView' });
-          case 'openStatus':
+          case 'openStatus': {
+            if (!ports.openStatus) return fail('unavailable');
+            ports.openStatus();
+            return sendReply({ ok: true, op: 'openStatus' });
+          }
           case 'openDecisions': {
-            const open = ports[request.op];
-            if (!open) return fail('unavailable');
-            open();
-            return sendReply({ ok: true, op: request.op });
+            if (!ports.openDecisions) return fail('unavailable');
+            ports.openDecisions();
+            return sendReply({ ok: true, op: 'openDecisions' });
           }
           case 'openSession': {
             if (!ports.openSession) return fail('unavailable');

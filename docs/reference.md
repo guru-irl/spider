@@ -280,6 +280,10 @@ Runs report back asynchronously through `spider.subagent_done`. There is no bloc
 
 Supervised children keep running across `/reload`, quit, and session switches. Resume the same session to restore their controls and receive saved results. The running chain step or pipeline stage survives a handover, but later stages do not start. An explicit kill stops the selected children. Older runs without a supervisor cannot survive a parent exit. See [Subagents](guide/subagents.md) for dispatch, shutdown, escalation, and delivery guarantees.
 
+The dock shows up to two role counts, with an **other** count for any remaining roles. Clicking the dock or pressing Option+Shift+Up on macOS opens the Agents table. Use Alt instead of Option on other systems. The `/agents` command opens the same table. Narrow terminals omit some columns to keep the name, role, and elapsed time visible.
+
+Enter opens the selected run's transcript. The chat bar sends steering messages to a running RPC child when the owning session has a live connection. Esc clears a draft first, then returns to the Agents table. Alt+X opens the stop confirmation. A second Alt+X within three seconds stops the run and leaves the transcript open.
+
 ## Background learning
 
 Spider's background learner runs only in parent sessions, at compaction and shutdown. A drain step processes accumulated session activity. Background memory writes are staged. Approve or reject them through `control memory`. Spider reviews and stages skill proposals, but never activates them automatically.
@@ -300,9 +304,13 @@ When pi runs in a [Herdr](guide/herdr.md) terminal, spider shows its work in the
 
 The left sidebar lists sessions, subagent runs, consoles, and live commands. Rows show when their machine is unreachable. Each running RPC child can be steered through its viewer's separate message box. The spider panel shows items that need your attention in the selected space, session todos, triggers, credits this month, and the month's credit pace.
 
+In Notifications, a row for a live session focuses its pane and opens Decisions or Status. **Dismiss** hides one row. **Clear all** hides the rows in the current space and filter. Neither action answers a decision or deletes a status report.
+
 Run `/herdr-setup` in pi to print the exact setup and doctor commands. Run setup from a plain shell with a config file outside the repository. See the [Herdr requirements](guide/herdr.md#requirements) for supported `hc` and `herdr-app` versions. The [Herdr guide](guide/herdr.md) also covers setup, configuration, the sidebar, shortcuts, resume, and doctor checks.
 
 ### Roaming preview
+
+When you move a session through Herdr, the move popup shows four phases: Preparing, Stopping, Copying, and Starting. Check marks show the completed phases. The sidebar and machine pill show the current phase and elapsed seconds until the session arrives. If Herdr cannot reopen the session in the same tab, the popup tells you how to reopen it.
 
 Roaming is disabled by default; `spider roam enable` turns it on. It requires Herdr on each machine, and your Mac's Herdr must reach each machine over SSH. Upgrade all roaming machines together.
 

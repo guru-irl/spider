@@ -32,7 +32,9 @@ The Spider panel shows what needs your attention and what's still on each sessio
 
 Use the right rail to open Files, Changes, Sessions, or Notifications. Sessions shows todos, triggers, and usage. Notifications shows decisions and status updates for the active space when session feeds include them. Hover at the top of the work area to reveal the tabs.
 
-![Herdr workspace with two agent panes, the Agents sidebar, and decision and status notifications](docs/assets/readme/herdr.png)
+Click a notification to focus its session's pane and open Decisions or Status. Use **Dismiss** to clear one notice or **Clear all** to clear the list.
+
+![Herdr with two agent panes, the Agents sidebar, and Dismiss and Clear all controls in Notifications](docs/assets/readme/herdr.png)
 
 To set it up, run `/herdr-setup` in pi and follow the [Herdr setup guide](docs/guide/herdr.md#set-up-the-integration). Herdr is optional.
 
@@ -42,21 +44,33 @@ Use `spider roam relocate` on your Mac (the roaming hub in this preview) to move
 
 Sessions on different machines can message one another. You can also stop a session that lives on another machine with `spider roam stop`; add `--now` to stop it immediately instead of gracefully, and run `spider roam start` to start it again.
 
-![Herdr showing agents grouped by machine, a remote pane, and the agent machine menu](docs/assets/readme/roaming.png)
+In Herdr, the sidebar and the pane's machine pill show the current phase and elapsed time. The popup checks off finished phases. When the session arrives, the pill names its new machine and Herdr reopens the session in the same tab. If a move fails, the popup shows a reason and a next step.
 
-Roaming needs Herdr on each machine, and your Mac's Herdr must reach each machine over SSH. Upgrade all roaming machines together. If you have an older roaming setup, follow the [roaming upgrade guide](docs/guide/roaming-upgrade.md). If a move needs recovery, read the [roaming reference](docs/reference.md#roaming-preview) before using `spider roam set-home <session> <machine> --force`.
+![Herdr shows a session moving to build-box. The sidebar, machine pill, and popup show its progress.](docs/assets/readme/roaming.png)
+
+![Move popups report a session's arrival and show how to retry a failed copy.](docs/assets/readme/move-outcomes.png)
+
+Roaming needs Herdr on each machine, and your Mac's Herdr must reach each machine over SSH. Upgrade all roaming machines together. If you have an older roaming setup, follow the [roaming upgrade guide](docs/guide/roaming-upgrade.md). See the [roaming reference](docs/reference.md#roaming-preview) for the controls.
 
 ### Keep what pi learns
 
 Save project conventions and preferences so a new session doesn't have to rediscover them. Spider can propose new memories and skills from session activity. Background proposals wait for your approval before they take effect.
 
-![A pi transcript with memory search results, a completed subagent, and an exec result](docs/assets/readme/transcript.png)
+![Spider's startup update row and a pi transcript with memory search results, a completed subagent, and an exec result](docs/assets/readme/transcript.png)
 
 ### Hand off independent work
 
-Give separate tasks to subagents that can work in parallel. For example, one can review a diff while another checks the docs. Each run reports its result to the parent session. Open `/agents` to see the runs.
+Give separate tasks to subagents that can work in parallel. For example, one can review a diff while another checks the docs. Each run reports its result to the parent session.
 
-![A pi transcript and agents footer showing running, completed, and failed subagents](docs/assets/readme/subagents.png)
+The dock above the chat bar shows the name and elapsed time for one active agent. If several agents are active, it shows counts by role in their role colors. Press Option+Shift+Up or run `/agents` to open the full-screen Agents table.
+
+![The row above the chat bar counts active reviewers, workers, and other agents](docs/assets/readme/subagents.png)
+
+![The full-screen Agents table lists each agent's role, name, turns, time, thinking level, and task.](docs/assets/readme/agents-table.png)
+
+Select an agent and press Enter to open its transcript full screen. Type a message in the chat bar to steer the running agent. With an empty draft, press Esc to return to the table. To stop the run, press Alt+X twice.
+
+![The full-screen stock limits transcript with a steering draft in the chat bar](docs/assets/readme/run-view.png)
 
 ### Find answers without loading whole files
 

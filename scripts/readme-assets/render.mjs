@@ -63,10 +63,10 @@ const template = (html, fields) => html.replace(/{{(\w+)}}/g, (_, field) => fiel
 const readText = path => readFile(path, 'utf8');
 const readJson = async path => JSON.parse(await readText(path));
 const font = async path => `url(data:font/ttf;base64,${(await readFile(path)).toString('base64')}) format('truetype')`;
-const [css, bannerTemplate, windowTemplate, mark, herdrTheme, look, sans, mono, display] = await Promise.all([
+const [css, bannerTemplate, windowTemplate, mark, herdrTheme, look, mono, display] = await Promise.all([
   readText(join(src, 'assets.css')), readText(join(src, 'banner.html')), readText(join(src, 'window.html')),
   readText(join(docs, 'spider-mark-dark.svg')), readJson(join(assets, 'themes/spider-glass.json')),
-  readJson(join(assets, 'look/layout-edits.json')), font(join(assets, 'fonts/GoogleSansFlex.ttf')),
+  readJson(join(assets, 'look/layout-edits.json')),
   font(values['terminal-font'] ?? join(process.env.HOME, 'Library/Fonts/CaskaydiaCoveNerdFont-Regular.ttf')),
   readFile(values['display-font']).then(bytes => `url(data:font/woff2;base64,${bytes.toString('base64')}) format('woff2')`),
 ]);
@@ -77,8 +77,7 @@ const vars = {
   'pane-radius': `${look.pane.radius}px`, 'pane-bg': look.spacesA['0.1.18'].paneBackground,
   sidebar: look.blur.sidebar, 'workspace-gradient': `linear-gradient(${gradient.angle}deg, ${gradient.gradient.join(', ')})`,
 };
-const styles = `<style>@font-face{font-family:"README Sans";src:${sans};font-weight:100 900}
-@font-face{font-family:"README Mono";src:${mono}}
+const styles = `<style>@font-face{font-family:"README Mono";src:${mono}}
 @font-face{font-family:"README Display";src:${display}}
 :root{${Object.entries(vars).map(([key, val]) => `--${key}:${val}`).join(';')}}
 ${css}</style>`;
@@ -587,8 +586,7 @@ try {
       assert.match(await page.locator('.lockup p').evaluate(el => getComputedStyle(el).fontFamily), /README Mono/);
       assert.equal(await page.locator('.banner').evaluate(el => getComputedStyle(el).borderRadius), '0px');
     } else {
-      if (html.includes('window pi')) assert.ok(loadedFonts.includes('README Sans'), 'Google Sans Flex did not load');
-      if (html.includes('terminal')) assert.ok(loadedFonts.includes('README Mono'), 'CaskaydiaCove did not load');
+      if (html.includes('window')) assert.ok(loadedFonts.includes('README Mono'), 'CaskaydiaCove did not load');
       if (html.includes('window pi')) {
         assert.equal(await page.locator('.window').evaluate(el => getComputedStyle(el).backgroundColor), 'rgb(16, 16, 18)');
       }

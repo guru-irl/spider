@@ -11,7 +11,7 @@ import { digest, snapshot, atomicWrite, removeFile, readJournal, saveJournal, wi
 import { probeLaunch, type DoctorReport, type RuntimeInventory } from './doctor.js';
 import { checkRemoteNodeVersion, REMOTE_NODE_MINIMUM } from '../remote/node-version.js';
 import { shellQuote } from '../sessions/resume.js';
-import { chmod, lstat, mkdir } from 'node:fs/promises';
+import { chmod, lstat, mkdir, rmdir } from 'node:fs/promises';
 import type { RuntimeDirectoryProbe } from '../remote/runtime.js';
 import { planModStorage } from './mod-storage.js';
 import { collectCheckpointBlobs, assertSetupNotUndoing, beginRunCheckpoint, finishRunCheckpoint, readCheckpoint, pendingCheckpointBaselines, recordRemoteWrite, recordCheckpointIntents, recordCheckpointEffects, recordCheckpointWrites, undoUpgrade, includeRegistryCheckpoint, completeDanglingCheckpoint, supersedeCheckpoint, checkpointBaseline, checkpointBytes, type UpgradeCheckpoint, type UpgradeUndoResult } from './checkpoint.js';
@@ -19,6 +19,7 @@ import { collectCheckpointBlobs, assertSetupNotUndoing, beginRunCheckpoint, fini
 import { globalHerdrTemplatePaths } from '../templates/paths.js';
 import { LEGACY_SPIDER_LAYOUT, LEGACY_SPIDER_LAYOUT_KEYS, SPIDER_LAYOUT, SPIDER_LAYOUT_KEYS, layoutSelectionPath, legacySpiderLayoutPath, spiderLayoutPath } from '../look/names.js';
 import { awaitSpiderSelection, hasLegacyLayout, readLayoutSelection, readLayoutTargets, readLegacyLayout } from './layout-rename.js';
+import { retiredFonts } from './retired-fonts.js';
 
 function runtimeTemplatePaths(request: SetupRequest): string[] {
   const instructions = join(request.config.globalRoot, 'herdr/instructions');
@@ -261,6 +262,7 @@ export async function setupHerdr(request: SetupRequest, parts: SetupParts): Prom
   const work = async (): Promise<SetupResult> => {
     const journal = await readJournal(request.journalRoot);
     const legacy = await readLegacyLayout(request.config.app.home, request.journalRoot, journal, request.replaceChanged);
+    const retired = await retiredFonts(request.config.app.home, journal, request.replaceChanged, request.config.fonts);
     await assertSetupNotUndoing(request.journalRoot);
     const layoutPath = spiderLayoutPath(request.config.app.home), legacyPath = legacySpiderLayoutPath(request.config.app.home);
     const layoutTargets = await readLayoutTargets(request.config.app.home, request.journalRoot, journal, legacy);
@@ -508,6 +510,7 @@ export async function setupHerdr(request: SetupRequest, parts: SetupParts): Prom
           throw new HerdrError('missing-mod-id', `No validated mod props for installed copy: ${modId}`);
       }
     const fileActions = await validateFiles(files, journal, request.overwriteUnownedKeys, plannedAppSettings(request), { replaceChanged: request.replaceChanged, planOnly: request.dryRun, pendingBaselines: await pendingCheckpointBaselines(request.journalRoot) });
+    fileActions.push(...retired.map(file => ({ path: file.path, action: 'remove' as const })));
     const selectionReplacement = fileActions.some(action => action.action === 'replace' && action.path === plannedAppSettings(request).path && files.some(file => file.path === action.path && (file.snapshotOnly || file.updateAfterCutover)));
     const selectionMode = selectionFile ? freshLook ? 'look' : 'layout'
       : selectionReplacement && selection?.layout === SPIDER_LAYOUT && !migration ? 'look' : undefined;
@@ -616,12 +619,12 @@ export async function setupHerdr(request: SetupRequest, parts: SetupParts): Prom
     const unchanged = releasedSounds.length === 0 && fileActions.every(action => action.action === 'unchanged') && journal.verified && !cutoverNeeded && fingerprint === journal.fingerprint && activeProbes().length === 0 && runtimePlans.every(p => deferred.has(p.runtime.machine) || p.before === p.runtime.sha256) && (await Promise.all(files.map(async file => file.snapshotOnly || (await snapshot(file.path)).hash === digest(file.bytes)))).every(Boolean);
     await ensureSessionFeedDirectory(request.config.globalRoot, false);
     const endpointPlan = await parts.paneEndpointPlan?.(request);
-    const checkpointPaths = [...(migration ? [legacyPath] : []), ...files.map(file => file.path), layoutPath, keysPath,
+    const checkpointPaths = [...(migration ? [legacyPath] : []), ...retired.map(file => file.path), ...files.map(file => file.path), layoutPath, keysPath,
       plannedAppSettings(request).path, join(request.config.globalRoot, 'herdr/spaces/spaces.json'),
       join(request.config.globalRoot, 'herdr/installation.json'), join(request.journalRoot, 'journal.json'), ...(endpointPlan?.paths ?? [])];
     const runtimeTemplates = new Set(runtimeTemplatePaths(request));
     const runtimeRewritten = (file: InstallFile) => file.path === layoutPath || file.copyFrom || runtimeTemplates.has(file.path);
-    const substantive = !!migration || !!selectionFile || fileActions.some(action => action.action !== 'unchanged' && files.some(file => file.path === action.path && !file.snapshotOnly && !runtimeRewritten(file) && digest(file.bytes) !== file.expected)) || !!endpointPlan?.changed;
+    const substantive = !!migration || retired.length > 0 || !!selectionFile || fileActions.some(action => action.action !== 'unchanged' && files.some(file => file.path === action.path && !file.snapshotOnly && !runtimeRewritten(file) && digest(file.bytes) !== file.expected)) || !!endpointPlan?.changed;
     if (!unchanged || endpointPlan?.changed || !endpointPlan && parts.stagePaneEndpoint || cutoverMetadataChanged || runningInPlace && preflight.cutoverNeedsRecheck && parts.persistCutover)
       checkpoint = await beginRunCheckpoint(request.journalRoot, checkpointPaths, substantive);
     try {
@@ -679,8 +682,10 @@ export async function setupHerdr(request: SetupRequest, parts: SetupParts): Prom
       const backupFiles = migration && layoutTargets.replaceLegacy
         ? [...files, { path: legacyPath, bytes: migration.bytes, expected: migration.hash, replaceBaseline: true }]
         : files;
-      await prepareBackups(request.journalRoot, backupFiles, journal);
-      if (checkpoint) await recordCheckpointIntents(request.journalRoot, checkpoint, files, journal);
+      await prepareBackups(request.journalRoot, [...backupFiles, ...retired], journal);
+      if (checkpoint) await recordCheckpointIntents(request.journalRoot, checkpoint, [...files, ...retired.map(file => ({ ...file, bytes: null }))], journal);
+      for (const file of retired) journal.entries.find(entry => entry.path === file.path)!.after = null;
+      if (retired.length) await saveSetupJournal();
       for (const { runtime, before } of runtimePlans) await onMachine(runtime.machine, async () => {
         const installed = await readRuntime(parts, runtime);
         const current = installed === null ? null : digest(installed);
@@ -698,6 +703,12 @@ export async function setupHerdr(request: SetupRequest, parts: SetupParts): Prom
       if (recordRuntimes()) await saveSetupJournal();
       await prepareModDirectories(request.journalRoot, request.config.app.home, files, journal, recordWrites);
       const writes = [...endpointWrites, ...await applyFiles(request.journalRoot, files.filter(file => !file.updateAfterCutover), journal, recordWrites)];
+      for (const file of retired) {
+        await removeFile(file.path, file.expected!);
+        await recordWrites([file.path]);
+        writes.push(file.path);
+      }
+      if (retired.length) await rmdir(join(request.config.app.home, 'fonts')).catch(error => { if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error; });
       for (const file of appFiles)
         if (file !== selectionFile && (await snapshot(file.path)).hash !== file.expected) throw new HerdrError('concurrent-settings-edit', `Changed before app selection: ${file.path}`);
       for (const path of releasedSounds) parts.warn(`${path}: sounds.enabled was changed by the user and released.`);

@@ -90,8 +90,8 @@ describe.sequential('published Herdr artifact', () => {
       expect(lock.packages[`packages/${consumer}`].dependencies['@spider/herdr'], consumer).toBe('0.0.0');
     }
     const herdr = JSON.parse(readFileSync(join(root, 'packages/herdr/package.json'), 'utf8'));
-    expect(herdr.license).toBe('MIT AND OFL-1.1 AND Apache-2.0');
-    expect(lock.packages['packages/herdr']).toMatchObject({ name: '@spider/herdr', version: '0.0.0', license: 'MIT AND OFL-1.1 AND Apache-2.0' });
+    expect(herdr.license).toBe('MIT AND Apache-2.0');
+    expect(lock.packages['packages/herdr']).toMatchObject({ name: '@spider/herdr', version: '0.0.0', license: 'MIT AND Apache-2.0' });
     expect(lock.packages['node_modules/@spider/herdr']).toEqual({ resolved: 'packages/herdr', link: true });
   });
   it('the packed package contains the runtimes, optional pi view and assets without frozen mods', async () => {
@@ -116,8 +116,6 @@ describe.sequential('published Herdr artifact', () => {
       'packages/herdr/assets/look/patches.json', 'packages/herdr/assets/look/cross-machine-patches.json', 'packages/herdr/assets/look/layout-edits.json',
       'packages/herdr/assets/look/native-navigation-0.1.16.json', 'packages/herdr/assets/look/native-panel-0.1.16.json', 'packages/herdr/assets/look/native-picker-0.1.16.json',
       'packages/herdr/assets/look/pane-navigation-b.json', 'packages/herdr/assets/look/pane-panel-b.json', 'packages/herdr/assets/look/pane-picker-b.json', 'packages/herdr/assets/shared/pane-service-state.js',
-      'packages/herdr/assets/fonts/GoogleSansFlex.ttf', 'packages/herdr/assets/fonts/GlassLabel-Bold.ttf',
-      'packages/herdr/assets/fonts/GoogleSansFlex-OFL.txt', 'packages/herdr/assets/fonts/GoogleSansFlex-TRADEMARKS.md',
       'packages/herdr/assets/keys.json', 'packages/herdr/assets/templates/role.md',
       'packages/herdr/assets/templates/role-instructions.md', 'packages/herdr/assets/shell/resume.sh',
       'packages/herdr/LICENSE', 'NOTICE.md', 'LICENSE',

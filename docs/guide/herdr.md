@@ -20,7 +20,7 @@ The spider panel shows, for the selected space, what needs your attention, each 
 
 Setup opens each space in one named tab with your sessions as panes. After the core restarts, each restored shell offers to resume its saved session or resumes it automatically when configured.
 
-Setup also writes `hc` templates that start visible worker, reviewer, and watcher pi sessions. It installs a neutral black glass layout, a Dracula+ pi theme, two bundled fonts, and five Herdr keys that open spider views in pi without touching your draft.
+Setup also writes `hc` templates that start visible worker, reviewer, and watcher pi sessions. It installs a neutral black glass layout, a Dracula+ pi theme and five Herdr keys that open spider views in pi without touching your draft.
 
 ## Requirements
 
@@ -289,7 +289,7 @@ The file is JSON. Every path must be absolute. Keep the configuration outside an
 | `paneSource` | `true` | Whether the local machine supplies sessions and terminals to the pane service. A Mac can still display panes from other sources when this is `false`. |
 | `look.autoHideTabs` | `true` | Hide the tab bar until you hover over its top strip. Set to `false` to keep the full bar visible. |
 | `look.windowBlur` | `true` | Window blur on verified Herdr 0.1.16 and 0.1.18. Set to `false` to turn off blur without changing the paints. Older releases never receive `window_blur`. |
-| `fonts.body`, `fonts.label`, `fonts.paths` | Bundled body and label fonts, and Herdr's path font | Optional replacement fonts. Each has a `path` and a `license` file. |
+| `fonts.body`, `fonts.label`, `fonts.paths` | CaskaydiaCove Nerd Font | Optional replacement fonts. Each has a `path` and a `license` file. |
 | `limits.auxiliaryPanes` | `2` | Auxiliary pane slots shared by all sessions in a tab, from 1 to 6. |
 | `automaticSubagentPanes` | `false` | Let new subagent viewers open in free auxiliary slots automatically. Otherwise they stay parked until you open them. |
 | `limits.completedRows` | `50` | Finished rows kept per session in the sidebar. |
@@ -660,7 +660,7 @@ Setup installs the `Spider` layout, the `spider-glass` Herdr theme, and the `dra
 - The layout has no bottom status bar, leaving its space for panes.
 - Herdr's window chrome uses neutral greys. Its only accent colours are red and amber, and they mark states, such as a failure or a session that waits for you.
 - The terminal palette and the pi theme are Dracula+. Pi's boxes use opaque neutral greys, because pi themes have no alpha.
-- Herdr's UI text uses the bundled Google Sans Flex. Paths, names, and numbers in spider's views use Herdr's bundled JetBrains Mono. Your terminal font does not change.
+- Herdr's UI text, paths, names, and numbers use CaskaydiaCove Nerd Font by default. Install it separately, or configure your own fonts. Your terminal font does not change.
 
 Herdr 0.1.13 uses an opaque window with a 176-degree gradient from `#18181a` to `#22201e`. Its chrome and sidebar are transparent over that gradient.
 

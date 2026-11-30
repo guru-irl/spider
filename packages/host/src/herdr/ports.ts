@@ -719,7 +719,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
       [name, await readFile(join(assets, 'look', 'brand', name), 'utf8')] as const));
     chrome.files = { ...chrome.files, ...Object.fromEntries(brand) };
     chrome.patchState = { version: 1, files: Object.fromEntries(Object.entries(chrome.files).map(([name, source]) => [name, digest(Buffer.from(source))])) };
-    const fonts = await prepareFonts(request.config.fonts ?? {}, { bundledRoot: join(assets, 'fonts'), readFile });
+    const fonts = await prepareFonts(request.config.fonts ?? {}, { readFile });
     const files: StagedFile[] = [];
     for (const kind of kinds) for (const [name, source] of Object.entries(patched[kind]!.files)) files.push({ path: join(request.config.app.home, 'mods', patched[kind]!.name, name), bytes: Buffer.from(name === 'mod.json' ? JSON.stringify({ ...JSON.parse(source), clonedFrom: patched[kind]!.clonedFrom, patchState: patched[kind]!.patchState }) : source) });
     for (const file of await assetFiles(join(assets, 'agents'))) if (file.relative !== 'children.js') files.push({ path: join(request.config.app.home, 'mods/spider-agents', file.relative), bytes: file.bytes });
@@ -971,7 +971,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
         const report = checkThemeContrast(theme);
         return report.failures.length ? failure('theme-contrast', 'Pi theme contrast check failed') : { failures: [] };
       }
-      if (item === 'fonts') { const fonts = await prepareFonts(request.config.fonts ?? {}, { bundledRoot: join(packageRoot, 'packages/herdr/assets/fonts'), readFile }); for (const file of fonts.files) if (!(await snapshot(join(request.config.app.home, 'fonts', file.fileName))).bytes?.equals(file.bytes)) return failure('installed-font-mismatch', `Installed font or notice differs: ${file.fileName}`); return { failures: [] }; }
+      if (item === 'fonts') { const fonts = await prepareFonts(request.config.fonts ?? {}, { readFile }); for (const file of fonts.files) if (!(await snapshot(join(request.config.app.home, 'fonts', file.fileName))).bytes?.equals(file.bytes)) return failure('installed-font-mismatch', `Installed font or notice differs: ${file.fileName}`); return { failures: [] }; }
       if (item === 'spaces-tabs') { await preflightSpaces(request.config, spacePorts(request), { adoptExistingSpaces: request.adoptExistingSpaces }); return { failures: [] }; }
       const journal = await readJournal(request.journalRoot);
       const selected = item === 'keys' ? fallback ? undefined : await optionalPickerLook(request) : ['mods', 'clones', 'patch-version', 'layout-theme'].includes(item) ? fallback?.selection ?? await releaseLook(request) : undefined;
@@ -995,7 +995,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
         for (const mod of context.modProps.filter(copy => !['spider-toast', 'spider-rail'].includes(copy.props.modId))) for (const name of ['feed.js', 'look.js', 'italic.js', 'open-failure.js', 'presentations.js', ...(selected?.crossMachine && ['spider-agents', 'spider-panel', 'spider-picker'].includes(mod.props.modId) ? ['pane-service-state.js'] : [])]) files.push({ path: join(mod.directory, 'shared', name), bytes: await readFile(join(packageRoot, 'packages/herdr/assets/shared', name)), expected: null });
         const toast = await planToastFiles(release!, request.config.app.home, join(packageRoot, 'packages/herdr/assets/toast'));
         files.push(...toast.map(file => ({ ...file, expected: null })));
-        const fonts = await prepareFonts(request.config.fonts ?? {}, { bundledRoot: join(packageRoot, 'packages/herdr/assets/fonts'), readFile });
+        const fonts = await prepareFonts(request.config.fonts ?? {}, { readFile });
         try { for (const file of await pickerFiles(request, context, fonts.families, auxiliaryModIds(selected), false, release)) files.push({ ...file, expected: null }); }
         catch (error) { if (error instanceof HerdrError) return failure(error.code, error.message); throw error; }
         const staged = fallback ? new Map(fallback.files.map(file => [file.path, file])) : selected?.crossMachine || Object.keys(additionalFor(release)).length ? new Map((await stagedLook(request, context, undefined, true)).map(file => [file.path, file])) : new Map<string, InstallFile>();

@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { createHash } from 'node:crypto';
-import { join } from 'node:path';
 import type { HerdrConfig } from '../contracts.js';
 import { HerdrError } from '../client/parse.js';
 export type FontConfig = NonNullable<HerdrConfig['fonts']>;
-export interface FontPorts { bundledRoot: string; readFile(path: string): Promise<Buffer> }
+export interface FontPorts { readFile(path: string): Promise<Buffer> }
 export interface FontFile { fileName: string; bytes: Buffer; sha256: string }
 export interface FontAssets { files: FontFile[]; families: { body: string; label: string; paths: string } }
 export interface FontMetadata { family: string; names: Readonly<Record<number, readonly string[]>>; weight: number | null; width: number | null; variable: boolean }
@@ -55,10 +54,6 @@ export async function prepareFonts(config: FontConfig, ports: FontPorts): Promis
     }
     files.push({ fileName, bytes, sha256: createHash('sha256').update(bytes).digest('hex') }); return bytes;
   };
-  for (const name of ['GoogleSansFlex.ttf', 'GlassLabel-Bold.ttf', 'GoogleSansFlex-OFL.txt', 'GoogleSansFlex-TRADEMARKS.md']) {
-    const bytes = await add(name, join(ports.bundledRoot, name), name.endsWith('.ttf'));
-    if (name.endsWith('.ttf') && inspectFont(bytes).family !== (name === 'GoogleSansFlex.ttf' ? 'Google Sans Flex' : 'Glass Label')) throw new HerdrError('font-family-mismatch', 'Bundled font name table does not match the bundled family');
-  }
   for (const role of ['body', 'label', 'paths'] as const) {
     const selected = config[role]; if (!selected) continue;
     const bytes = await add(`User-${role}.ttf`, selected.path, true);

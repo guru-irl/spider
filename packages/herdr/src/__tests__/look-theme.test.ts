@@ -10,6 +10,7 @@ import glassEdits from '../../assets/look/layout-edits.json' with { type: 'json'
 import { acceptanceK } from './acceptance/k.js';
 import { runAcceptance } from './scenarios.js';
 import { prepareFonts, inspectFont } from '../look/fonts.js';
+import { fontFixture } from './font-fixture.js';
 
 const assets = fileURLToPath(new URL('../../assets/', import.meta.url));
 // Approved Ghostty Dracula+ source: palette numbers 0–15, including 11 and 15.
@@ -54,24 +55,22 @@ describe('glass themes and fonts', () => {
     const report = checkThemeContrast(theme);
     expect(report.failures).toEqual([]); expect(report.rows.length).toBeGreaterThan(40);
     expect(Object.values(report.backgrounds).sort()).toEqual(['#161618', '#161618', '#202022', '#29292a', '#29292a', '#303031', ...Array(5).fill('#101012')].sort());
-    const fonts = await prepareFonts({}, { readFile, bundledRoot: join(assets, 'fonts') });
+    const fonts = await prepareFonts({}, { readFile });
     expect(fonts.families).toEqual({ body: 'CaskaydiaCove Nerd Font', label: 'CaskaydiaCove Nerd Font', paths: 'CaskaydiaCove Nerd Font' });
-    expect(fonts.files.map(f => f.fileName)).toEqual(['GoogleSansFlex.ttf', 'GlassLabel-Bold.ttf', 'GoogleSansFlex-OFL.txt', 'GoogleSansFlex-TRADEMARKS.md']);
-  });
-  it('loads bundled fonts from the installed asset root, not the source module location', async () => {
-    const installedRoot = '/fixture/installed/fonts';
-    const fonts = await prepareFonts({}, { bundledRoot: installedRoot, readFile: async path => {
-      if (!path.startsWith(installedRoot + '/')) throw new Error('Read outside installed asset root');
-      return readFile(join(assets, 'fonts', path.slice(installedRoot.length + 1)));
-    } });
-    expect(fonts.families).toEqual({ body: 'CaskaydiaCove Nerd Font', label: 'CaskaydiaCove Nerd Font', paths: 'CaskaydiaCove Nerd Font' });
+    expect(fonts.files).toEqual([]);
   });
   it('keeps an explicit font override instead of the default', async () => {
-    const fonts = await prepareFonts({ paths: { path: join(assets, 'fonts/GoogleSansFlex.ttf'), license: join(assets, 'fonts/GoogleSansFlex-OFL.txt') } }, { bundledRoot: join(assets, 'fonts'), readFile });
-    expect(fonts.families).toEqual({ body: 'CaskaydiaCove Nerd Font', label: 'CaskaydiaCove Nerd Font', paths: 'Google Sans Flex' });
+    const custom = fontFixture('Example Face'), notice = Buffer.from('Example licence');
+    const fonts = await prepareFonts({ paths: { path: '/fixture/custom.ttf', license: '/fixture/notice.txt' } }, { readFile: async path => {
+      if (path === '/fixture/custom.ttf') return custom;
+      if (path === '/fixture/notice.txt') return notice;
+      throw new Error(`Unexpected font path: ${path}`);
+    } });
+    expect(fonts.families).toEqual({ body: 'CaskaydiaCove Nerd Font', label: 'CaskaydiaCove Nerd Font', paths: 'Example Face' });
+    expect(fonts.files.map(file => [file.fileName, file.bytes])).toEqual([['User-paths.ttf', custom], ['User-paths-LICENSE.txt', notice]]);
   });
   it('rejects an unreadable optional path font instead of silently substituting it', async () => {
-    await expect(prepareFonts({ paths: { path: '/fixture/missing.ttf', license: '/fixture/notice.txt' } }, { bundledRoot: join(assets, 'fonts'), readFile: async path => {
+    await expect(prepareFonts({ paths: { path: '/fixture/missing.ttf', license: '/fixture/notice.txt' } }, { readFile: async path => {
       if (path === '/fixture/missing.ttf') throw Object.assign(new Error('missing'), { code: 'ENOENT' });
       return readFile(path);
     } })).rejects.toMatchObject({ code: 'font-unreadable' });
@@ -122,15 +121,7 @@ describe('glass themes and fonts', () => {
       expect(checkThemeContrast(theme).failures).toEqual(expect.arrayContaining([expect.objectContaining({ token: 'error', code: 'invalid-color' })]));
     }
   });
-  it('preserves OFL provenance and renamed bold condensed name tables', async () => {
-    const original = inspectFont(await readFile(join(assets, 'fonts/GoogleSansFlex.ttf')));
-    const label = inspectFont(await readFile(join(assets, 'fonts/GlassLabel-Bold.ttf')));
-    expect(original.family).toBe('Google Sans Flex'); expect(original.variable).toBe(true);
-    expect(label).toMatchObject({ family: 'Glass Label', weight: 700, width: 3, variable: false });
-    expect(label.names[6]).toEqual(['GlassLabel-Bold']);
-    expect(label.names[3]?.join(' ')).toContain('Derived from Google Sans Flex (OFL 1.1)');
-    const fonts = await prepareFonts({}, { readFile, bundledRoot: join(assets, 'fonts') });
-    expect(fonts.files.find(f => f.fileName.endsWith('OFL.txt'))!.bytes.toString()).toContain('SIL OPEN FONT LICENSE');
-    expect(fonts.files.find(f => f.fileName.endsWith('TRADEMARKS.md'))!.bytes.toString()).toContain('Google');
+  it('rejects invalid custom font data', () => {
+    expect(() => inspectFont(Buffer.from('not a font'))).toThrow();
   });
 });

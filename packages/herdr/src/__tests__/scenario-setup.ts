@@ -140,7 +140,7 @@ setInterval(()=>{},1000);
     }), configPath: join(root, 'config.json'), packageRoot, journalRoot: join(root, 'journal'),
   };
   await writeFile(request.configPath, JSON.stringify(request.config));
-  const preparedFonts = await prepareFonts({}, { bundledRoot: join(assets, 'fonts'), readFile });
+  const preparedFonts = await prepareFonts({}, { readFile });
   const expected = new Map<string, Buffer>();
   const install = (path: string, bytes: Buffer, context: SetupContext): InstallFile => {
     expected.set(path, bytes);

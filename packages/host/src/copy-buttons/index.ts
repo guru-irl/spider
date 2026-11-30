@@ -261,6 +261,32 @@ function clearHover(state: State): void {
   state.options.requestRender();
 }
 
+type PrefetchedRender = { pending?: { width: number; lines: string[] }; render: Component["render"] };
+const PREFETCH = Symbol.for("spider.copy-buttons.prefetch");
+type PrefetchComponent = Component & { [PREFETCH]?: PrefetchedRender };
+
+// Pi 1.5 renders children in order and does not expose the next child's rows.
+// Save the probe for its imminent render rather than rendering the child twice.
+function firstRow(component: PrefetchComponent | undefined, width: number, pending: Set<PrefetchedRender>): string | undefined {
+  if (!component) return undefined;
+  let slot = component[PREFETCH];
+  if (!slot) {
+    slot = component[PREFETCH] = { render: component.render };
+    const saved = slot;
+    component.render = function (nextWidth) {
+      const cached = saved.pending;
+      saved.pending = undefined;
+      if (cached?.width === nextWidth) return cached.lines;
+      return saved.render.call(this, nextWidth);
+    };
+    const invalidate = component.invalidate;
+    component.invalidate = function () { saved.pending = undefined; invalidate.call(this); };
+  }
+  if (slot.pending?.width !== width) slot.pending = { width, lines: slot.render.call(component, width) };
+  pending.add(slot);
+  return slot.pending.lines[0];
+}
+
 type SpacingPatch = { suppress: (width: number, rows?: readonly string[]) => boolean; skipped: boolean };
 const SPACING = Symbol.for("spider.copy-buttons.spacing");
 type SpacedComponent = Component & { [SPACING]?: SpacingPatch };
@@ -284,7 +310,7 @@ function patchFollowingSpace(component: SpacedComponent, suppress: (width: numbe
   };
 }
 
-function reconcileTranscriptSeams(tui: TUI, host: CopyButtonsHost, state: State): void {
+function reconcileTranscriptSeams(tui: TUI, host: CopyButtonsHost, state: State, pending: Set<PrefetchedRender>): void {
   const root = tui as unknown as { children?: Component[] };
   const lists: Component[][] = [];
   const assistants: AssistantInternals[] = [];
@@ -338,7 +364,7 @@ function reconcileTranscriptSeams(tui: TUI, host: CopyButtonsHost, state: State)
         patchFollowingSpace(spaced, (width, rows) => {
           const index = children.indexOf(current);
           if (!state.enabled || !state.options.isFullscreen() || width < 3 || index < 1 || !previousBoundary(children, index) || spider) return false;
-          const top = current instanceof host.Spacer ? children[index + 1]?.render(width)[0]
+          const top = current instanceof host.Spacer ? firstRow(children[index + 1], width, pending)
             : current instanceof host.ToolExecutionComponent ? rows?.[1] : undefined;
           return top === undefined || !isHalfEdge(top, "top", width);
         });
@@ -407,8 +433,10 @@ function observeViewport(tui: TUI, host: CopyButtonsHost, state: State): () => v
   const draw = viewport.doRender;
   const drawn = function (this: unknown): void {
     const before = viewport.viewportTop;
-    if (state.enabled) reconcileTranscriptSeams(tui, host, state);
-    draw?.call(this);
+    const pending = new Set<PrefetchedRender>();
+    if (state.enabled) reconcileTranscriptSeams(tui, host, state, pending);
+    try { draw?.call(this); }
+    finally { for (const slot of pending) slot.pending = undefined; }
     top = viewport.viewportTop;
     if (state.enabled && before !== top) clearHover(state);
   };

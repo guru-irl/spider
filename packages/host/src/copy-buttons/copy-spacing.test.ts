@@ -212,6 +212,35 @@ describe("fullscreen reply seams", () => {
     expect(rows.slice(reply + 2)).toEqual(laterBody);
   });
 
+  it("renders the child after a reply spacer once per frame and uses fresh rows", () => {
+    const app = fixture();
+    let renders = 0;
+    let boxed = true;
+    const child: Component = {
+      render: width => {
+        renders++;
+        return boxed ? [`▖${"▄".repeat(width - 1)}`, "Boxed"] : ["Plain"];
+      },
+      invalidate: () => {},
+    };
+    app.chat.addChild(app.assistant); app.chat.addChild(new Spacer(1)); app.chat.addChild(child);
+    const first = app.screen();
+    expect(renders).toBe(1);
+    const boxedRow = first.findIndex(line => line.includes("Boxed"));
+    expect(first[boxedRow - 2]).toBe("");
+    boxed = false;
+    const second = app.screen();
+    expect(renders).toBe(2);
+    const plainRow = second.findIndex(line => line.includes("Plain"));
+    expect(second[plainRow - 1]).toBe(" ".repeat(60));
+    expect(second[plainRow - 2]).toContain("Reply");
+    Object.defineProperty(app.tui.terminal, "columns", { value: 45, configurable: true });
+    boxed = true;
+    const resized = app.screen();
+    expect(renders).toBe(3);
+    expect(resized).toContain(`▖${"▄".repeat(44)}`);
+  });
+
   it("suppresses a user spacer after an invisible tool-call-only assistant", () => {
     const app = fixture();
     const toolCall = message("");

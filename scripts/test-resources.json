@@ -434,6 +434,7 @@
       "packages/roam/src/__tests__/intercom-tool-delivery.test.ts",
       "packages/roam/src/__tests__/intercom-upgrade-hardening.test.ts",
       "packages/roam/src/__tests__/intercom-v2-helper.test.ts",
+      "packages/roam/src/__tests__/peer-reservations.test.ts",
       "packages/roam/src/__tests__/provision-adapter.test.ts",
       "packages/roam/src/__tests__/provision-cli.test.ts",
       "packages/roam/src/__tests__/provision-prefix-modes.test.ts",

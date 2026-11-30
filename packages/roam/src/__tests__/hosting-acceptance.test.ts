@@ -124,13 +124,16 @@ it("A10 provision never changes existing core", async () => {
   expect(existsSync(join(f.destination, "auth.json"))).toBe(false);
   expect(existsSync(join(f.units, "spider-roam-supervisor.service"))).toBe(false);
   f.state.consent = true; f.state.signedIn = true;
-  expect(await provision(f.request("provision-1", true), f.ports)).toMatchObject({ code: 0, value: { hostingReady: true } });
+  const actionsAfterDecline = [...f.actions];
+  expect(await provision(f.request("provision-1", true), f.ports)).toMatchObject({ code: 1, reason: "consent-refused" });
+  expect(f.actions).toEqual(actionsAfterDecline);
+  expect(await provision(f.request("provision-2", true), f.ports)).toMatchObject({ code: 0, value: { hostingReady: true } });
   expect(JSON.parse(readFileSync(join(f.destination, "auth.json"), "utf8"))).toEqual({ fixture: { type: "api_key", key: "fixture-only" } });
   expect(existsSync(f.stageFile)).toBe(false);
   expect(f.digest(f.core)).toBe(coreBefore);
   expect(f.digest(f.terminals)).toBe(terminalsBefore);
   const actionsAfterInstall = [...f.actions];
-  expect(await provision(f.request("provision-1", true), f.ports)).toMatchObject({ code: 0, value: { hostingReady: true } });
+  expect(await provision(f.request("provision-2", true), f.ports)).toMatchObject({ code: 0, value: { hostingReady: true } });
   expect(f.actions).toEqual(actionsAfterInstall);
   expect(f.actions.filter(action => action.startsWith("systemctl:") || action.startsWith("write:"))).toEqual([]);
   expect(f.actions.some(action => /(?:restart|stop).*herdr-core/.test(action))).toBe(false);

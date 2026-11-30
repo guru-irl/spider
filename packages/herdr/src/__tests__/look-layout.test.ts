@@ -156,13 +156,37 @@ describe('generated glass layout', () => {
     expect.soft(result.find(node => node.id === 'work').children.map((node: { id: string }) => node.id)).toEqual(['tabs', 'work-body']);
   });
 
-  it('preserves custom 0.1.18 work padding on upgrade', async () => {
+  it('uses the 0.1.18 work padding on a fresh install and on a re-run', async () => {
     const stock = await source();
     const settings = { ...names, release: '0.1.18' };
     const installed = buildGlassLayout(stock, settings);
+    expect(nodes(installed).find(node => node.id === 'work-body').padding).toEqual([1, 0]);
+    expect(nodes(buildGlassLayout(stock, settings, installed)).find(node => node.id === 'work-body').padding).toEqual([1, 0]);
+  });
+
+  it.each([0, [0, 6], 8, undefined])('upgrades managed padding %j to the 0.1.18 value', async padding => {
+    const stock = await source();
+    const settings = { ...names, release: '0.1.18' };
+    const installed = buildGlassLayout(stock, settings);
+    const work = nodes(installed).find(node => node.id === 'work-body');
+    if (padding === undefined) delete work.padding;
+    else work.padding = padding;
+    expect(nodes(buildGlassLayout(stock, settings, installed)).find(node => node.id === 'work-body').padding).toEqual([1, 0]);
+  });
+
+  it.each(['0.1.12', '0.1.13', '0.1.16', '0.1.18'])('preserves custom work padding on %s', async release => {
+    const stock = await source();
+    const settings = { ...names, release };
+    const installed = buildGlassLayout(stock, settings);
     nodes(installed).find(node => node.id === 'work-body').padding = [3, 7];
-    const result = buildGlassLayout(stock, settings, installed);
-    expect(nodes(result).find(node => node.id === 'work-body').padding).toEqual([3, 7]);
+    expect(nodes(buildGlassLayout(stock, settings, installed)).find(node => node.id === 'work-body').padding).toEqual([3, 7]);
+  });
+
+  it('replaces padding managed by another release with the target release value', async () => {
+    const stock = await source();
+    const installed = buildGlassLayout(stock, { ...names, release: '0.1.18' });
+    const result = buildGlassLayout(stock, { ...names, release: '0.1.16' }, installed);
+    expect(nodes(result).find(node => node.id === 'work-body').padding).toEqual(0);
   });
 
   it('reserves six pixels for tabs and keeps native window dragging', async () => {

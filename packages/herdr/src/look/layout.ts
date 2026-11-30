@@ -3,11 +3,12 @@
 import { isDeepStrictEqual } from 'node:util';
 import edits from '../../assets/look/layout-edits.json' with { type: 'json' };
 import { HerdrError, object } from '../client/parse.js';
-import { hasNativeLookFeatures, isSpacesALookVersion } from './patches.js';
+import { hasNativeLookFeatures, isSpacesALookVersion, type SpacesALookVersion } from './patches.js';
 export interface CloneNames { release?: string; menu?: string; windowBlur?: boolean; agents: string; spaces: string; pane: string; tabs: string; spider: string; chrome: string; rail?: string; toast?: string; bodyFont?: string; autoHideTabs?: boolean; props?: Partial<Record<'agents' | 'spaces' | 'pane' | 'tabs' | 'spider' | 'chrome' | 'rail', Readonly<Record<string, unknown>>>> }
 export interface GlassLayout { [key: string]: unknown }
 
 const removedNodeIds: readonly string[] = edits.remove;
+const releaseEdits: Record<SpacesALookVersion, { root: Record<string, unknown>; colors?: Record<string, string>; paneBackground?: string; workBody?: { padding: number | number[] } }> = edits.spacesA;
 
 function cellBackgroundOpacity(layout: unknown): number | undefined {
   if (!layout || typeof layout !== 'object' || !('cell_background_opacity' in layout)) return undefined;
@@ -87,7 +88,7 @@ export function buildGlassLayout(currentMain: unknown, names: CloneNames, instal
     root.terminal_padding = [13, 13];
   }
   delete root.window_blur;
-  const release = isSpacesALookVersion(names.release) ? edits.spacesA[names.release] : undefined;
+  const release = isSpacesALookVersion(names.release) ? releaseEdits[names.release] : undefined;
   if (release) {
     Object.assign(root, structuredClone(release.root));
     // Native Settings shares the popover backing with other framed overlays.
@@ -112,11 +113,12 @@ export function buildGlassLayout(currentMain: unknown, names: CloneNames, instal
     spaces.size = structuredClone(edits.spaces.size);
     delete spaces.min;
   }
-  // Leave a line of glass outside both outlines without moving the tab hover target.
-  const workPadding = names.release === '0.1.18' ? [1, 0] : edits.workBody.padding;
+  // Releases with the same border insets as 0.1.18 must carry its workBody edit.
+  const workPadding = release?.workBody?.padding ?? edits.workBody.padding;
+  const managedPadding = [edits.workBody.padding, [0, 6], ...Object.values(releaseEdits).flatMap(entry => entry.workBody ? [entry.workBody.padding] : [])];
   const oldPadding = oldWork?.padding;
-  work.padding = oldPadding === edits.workBody.padding || isDeepStrictEqual(oldPadding, [0, 6])
-    ? workPadding : retained(oldWork, 'padding', 8, workPadding);
+  work.padding = managedPadding.some(value => isDeepStrictEqual(oldPadding, value))
+    ? structuredClone(workPadding) : retained(oldWork, 'padding', 8, workPadding);
   work.gap = retained(oldWork, 'gap', 8, 6);
   active[0].border = retained(oldActive, 'border', undefined, retained(active[0], 'border', undefined, edits.main.border));
   Object.assign(pane, structuredClone(edits.pane)); delete pane.shadow;

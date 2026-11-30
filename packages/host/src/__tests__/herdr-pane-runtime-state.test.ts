@@ -198,15 +198,23 @@ test('a discovered remote session without a slot opens in its configured space',
     .toMatchObject({ outcome: { status: 'complete', presentation: { target: { generation: 'gen-2' } } } });
   expect((await runtime.store.read()).presentations).toHaveLength(1); expect(hc.run).toHaveBeenCalledTimes(1);
 });
-async function movedSession(options: { missingTab?: boolean; keepFails?: boolean; staleEpoch?: boolean; superseded?: boolean; changesWhileReadingLayout?: boolean } = {}) {
+async function movedSession(options: { native?: boolean; missingTab?: boolean; keepFails?: boolean; staleEpoch?: boolean; superseded?: boolean; changesWhileReadingLayout?: boolean } = {}) {
   const f = await fixture();
   const row = sessionRow('moved-generation');
   const move: ConfirmedMoveArrival = { sessionId: row.sessionId as unknown as ConfirmedMoveArrival['sessionId'],
     moveId: 'v0-11111111-2222-4333-8444-555555555555' as RelocateId, machineId: '22222222-2222-4222-8222-222222222222',
-    alias: 'build-box.invalid', homeEpoch: 3, terminalId: row.target!.terminalId, confirmedAt: Date.now() - 20_000 };
+    alias: options.native ? null : 'build-box.invalid', homeEpoch: 3, terminalId: row.target!.terminalId, confirmedAt: Date.now() - 20_000 };
   row.target = { ...row.target!, homeEpoch: options.staleEpoch ? 4 : 3, identityLabels: {
     'spider.kind': 'session', 'spider.session': move.sessionId, 'spider.machine': move.machineId, 'spider.roam.epoch': '3',
   } };
+  const display = options.native ? row.target.terminalId : 'proxy-1';
+  if (options.native) {
+    const terminal = { ...row.owner.terminal, coreId: 'core-local' as never, address: 'core-local/execution' as never };
+    row.target = { ...row.target, coreId: terminal.coreId, address: terminal.address, alias: null, machineId: null };
+    row.owner = { ...row.owner, terminal };
+    row.machineKey = terminal.coreId;
+    boundary.terminals.set(display, { ...facts({ id: display, target: row.target }).terminal, address: display as never });
+  }
   boundary.rows = [row];
   const noMutation = async (): Promise<never> => { throw new Error('Unexpected hub mutation'); };
   let superseded = options.superseded ?? false;
@@ -253,7 +261,7 @@ async function movedSession(options: { missingTab?: boolean; keepFails?: boolean
     }
     if (name === 'pane.focus' && placeholder && args.pane === placeholder.pane) focused = { space: placeholder.space, tab: placeholder.tab, pane: placeholder.pane };
     if (name === 'terminal.keep') {
-      if (args.terminal !== 'proxy-1' || focused.pane !== placeholder?.pane) throw new Error('Expected a local proxy and a verified anchor');
+      if (args.terminal !== display || focused.pane !== placeholder?.pane) throw new Error('Expected a local display and a verified anchor');
       const target = { space: focused.space, tab: focused.tab, pane: 'moved-pane' };
       keep.push(target);
       if (options.keepFails) return { error: { code: 'app-disconnected', message: 'Fixture layout write failed' } };
@@ -265,7 +273,7 @@ async function movedSession(options: { missingTab?: boolean; keepFails?: boolean
   observeLayout();
   Object.assign(boundary.app, { listSpaces: async () => { if (options.changesWhileReadingLayout) superseded = true; return spaces(); }, focusedPane: async () => focused,
     ownerPlacement: async (terminal: string) => {
-      if (terminal !== 'proxy-1' || !placed) throw new HerdrError('owner-unplaced', 'Not placed');
+      if (terminal !== display || !placed) throw new HerdrError('owner-unplaced', 'Not placed');
       return placed;
     }, command });
   return { ...f, move, row, remembered, keep, command, closeView: () => { placed = null; },
@@ -301,6 +309,16 @@ test('a missing remembered tab uses a new tab in the active local space', async 
   await f.runtime.createService().reconcile();
   expect(f.keep).toEqual([{ space: 'local', tab: 'new-tab', pane: 'moved-pane' }]);
   expect(f.command.mock.calls.map(([op]) => op)).not.toContain('pane.split');
+});
+
+test('a native arrival with no saved tab is placed in the new tab', async () => {
+  const f = await movedSession({ native: true, missingTab: true });
+  await f.runtime.createService().reconcile();
+  const slot = { space: 'local', tab: 'new-tab', pane: 'moved-pane' };
+  expect(f.keep).toEqual([slot]);
+  expect((await f.runtime.store.read()).presentations).toMatchObject([{ mode: 'native', target: { alias: null }, slot }]);
+  expect(await readMovePresentationReceipt(f.root, f.move)).toBe('presented');
+  expect(f.hc.run).not.toHaveBeenCalled();
 });
 
 test.each([{ staleEpoch: true }, { superseded: true }, { changesWhileReadingLayout: true }])('refuses a stale move before any layout effect (%j)', async options => {

@@ -138,7 +138,7 @@ export async function presentExistingPane<T extends ExistingPaneDestination>(pre
     if (!sameTab) {
       await command('pane.focus', { pane: placeholder.pane });
       const focused = await app.focusedPane();
-      if (focused?.pane !== placeholder.pane || focused.space !== slot.space || focused.tab !== slot.tab) throw new HerdrError('focus-changed', 'Mac destination changed');
+      if (focused?.pane !== placeholder.pane || focused.space !== placeholder.space || focused.tab !== placeholder.tab) throw new HerdrError('focus-changed', 'Mac destination changed');
       await command('terminal.keep', { terminal: display, place: 'right' });
     }
     const actual = await ports.awaitPresented(display, selected.target, selected.slot!);

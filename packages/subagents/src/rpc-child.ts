@@ -70,7 +70,7 @@ export interface EventGate {
 const GATE_V1 = Symbol.for("spider.rpcEventGate.v1");
 const gateOps = { reportEvent, unbindEventSink, bindEventSink };
 const globals = globalThis as typeof globalThis & { [GATE_V1]?: Partial<typeof gateOps> | null };
-globals[GATE_V1] = gateOps;
+export function refreshRpcEventGateForActivation(): void { globals[GATE_V1] = gateOps; }
 
 export function createEventGate(initial?: EventSink, requestedModel?: string): EventGate {
   const state = newEventGateState(initial, requestedModel);

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { RelocateCheckpoint, RelocateId } from "../relocate/types";
+import type { RelocateCheckpoint, RelocateId, RelocateStep } from "../relocate/types";
 import { relocate } from "../relocate/relocate";
 import { MacSessionOccupied } from "../relocate/home-refusals";
 import { assertSafeHistories, deferred, destination, ports, refusal, request, running, sessionId, source, state, third } from "./relocate-fakes";
@@ -33,7 +33,7 @@ describe("relocate", () => {
     p.start = async (...args) => { const result = await start(...args); advance(41); return result; };
     p.confirm = async (...args) => { const result = await confirm(...args); advance(43); return result; };
     const records: { step: string | undefined; timing: unknown }[] = [];
-    p.journal.save = async (checkpoint: RelocateCheckpoint, timing?: { startedAt: number; endedAt: number; elapsedMs: number }) => {
+    p.journal.save = async (checkpoint: RelocateCheckpoint, timing?: { step: RelocateStep; startedAt: number; endedAt: number; elapsedMs: number }) => {
       records.push({ step: checkpoint.completed.at(-1), timing });
       await save(checkpoint);
       advance(50);
@@ -41,15 +41,15 @@ describe("relocate", () => {
     const clock = { now: () => wall, later: readyClock.later };
     expect(await relocate(request, p, { clock, timeoutMs: 1_000, monotonicNow: () => monotonic })).toMatchObject({ ok: true });
     expect(records).toEqual([
-      { step: "check", timing: { startedAt: 1000, endedAt: 1100, elapsedMs: 10 } },
-      { step: "mark-moving", timing: { startedAt: 1600, endedAt: 1910, elapsedMs: 31 } },
-      { step: "stop-source", timing: { startedAt: 2410, endedAt: 2580, elapsedMs: 17 } },
-      { step: "pull-source", timing: { startedAt: 3080, endedAt: 3270, elapsedMs: 19 } },
-      { step: "push-destination", timing: { startedAt: 3770, endedAt: 4000, elapsedMs: 23 } },
-      { step: "install-destination", timing: { startedAt: 4500, endedAt: 4790, elapsedMs: 29 } },
-      { step: "commit-home", timing: { startedAt: 5290, endedAt: 5970, elapsedMs: 68 } },
-      { step: "start-destination", timing: { startedAt: 6470, endedAt: 6880, elapsedMs: 41 } },
-      { step: "confirm", timing: { startedAt: 7380, endedAt: 7810, elapsedMs: 43 } },
+      { step: "check", timing: { step: "check", startedAt: 1000, endedAt: 1100, elapsedMs: 10 } },
+      { step: "mark-moving", timing: { step: "mark-moving", startedAt: 1600, endedAt: 1910, elapsedMs: 31 } },
+      { step: "stop-source", timing: { step: "stop-source", startedAt: 2410, endedAt: 2580, elapsedMs: 17 } },
+      { step: "pull-source", timing: { step: "pull-source", startedAt: 3080, endedAt: 3270, elapsedMs: 19 } },
+      { step: "push-destination", timing: { step: "push-destination", startedAt: 3770, endedAt: 4000, elapsedMs: 23 } },
+      { step: "install-destination", timing: { step: "install-destination", startedAt: 4500, endedAt: 4790, elapsedMs: 29 } },
+      { step: "commit-home", timing: { step: "commit-home", startedAt: 5290, endedAt: 5970, elapsedMs: 68 } },
+      { step: "start-destination", timing: { step: "start-destination", startedAt: 6470, endedAt: 6880, elapsedMs: 41 } },
+      { step: "confirm", timing: { step: "confirm", startedAt: 7380, endedAt: 7810, elapsedMs: 43 } },
     ]);
   });
 
@@ -58,14 +58,53 @@ describe("relocate", () => {
     expect(await relocate(request, ports(s))).toMatchObject({ ok: false, step: "mark-moving" });
     const p = ports(s), save = p.journal.save;
     const records: { step: string | undefined; timing: unknown }[] = [];
-    p.journal.save = async (checkpoint: RelocateCheckpoint, timing?: { startedAt: number; endedAt: number; elapsedMs: number }) => {
+    p.journal.save = async (checkpoint: RelocateCheckpoint, timing?: { step: RelocateStep; startedAt: number; endedAt: number; elapsedMs: number }) => {
       records.push({ step: checkpoint.completed.at(-1), timing });
       await save(checkpoint);
     };
     const clock = { now: () => 1_000, later: readyClock.later };
     expect(await relocate(request, p, { clock, timeoutMs: 1_000, monotonicNow: () => 100 })).toMatchObject({ ok: true });
     expect(records).toEqual(["stop-source", "pull-source", "push-destination", "install-destination", "commit-home", "start-destination", "confirm"]
-      .map(step => ({ step, timing: { startedAt: 1_000, endedAt: 1_000, elapsedMs: 0 } })));
+      .map(step => ({ step, timing: { step, startedAt: 1_000, endedAt: 1_000, elapsedMs: 0 } })));
+  });
+
+  it("includes pending confirmation in start and does not time the skipped confirm", async () => {
+    const s = state(), p = ports(s), start = p.start, confirmPending = p.confirmPending, save = p.journal.save;
+    let wall = 1_000, monotonic = 100;
+    p.start = async (...args) => {
+      await start(...args); wall += 30; monotonic += 3;
+      return { ok: false, refusal: refusal("start-pending") };
+    };
+    p.confirmPending = async (...args) => {
+      const result = await confirmPending(...args); wall += 80; monotonic += 8; return result;
+    };
+    const records: { step: string | undefined; timing: unknown }[] = [];
+    p.journal.save = async (checkpoint: RelocateCheckpoint, timing?: { step: RelocateStep; startedAt: number; endedAt: number; elapsedMs: number }) => {
+      records.push({ step: checkpoint.completed.at(-1), timing });
+      await save(checkpoint);
+    };
+    const clock = { now: () => wall, later: readyClock.later };
+    expect(await relocate(request, p, { clock, timeoutMs: 1_000, monotonicNow: () => monotonic })).toMatchObject({ ok: true });
+    expect(records.slice(-2)).toEqual([
+      { step: "start-destination", timing: { step: "start-destination", startedAt: 1000, endedAt: 1110, elapsedMs: 11 } },
+      { step: "confirm", timing: undefined },
+    ]);
+  });
+
+  it.each(["retry", "undo"] as const)("records the confirmation on the existing %s result checkpoint", async mode => {
+    const s = state(); s.failAfter = mode === "retry" ? "start-destination" : "save-install-destination";
+    expect((await relocate(request, ports(s))).ok).toBe(false);
+    const p = ports(s), confirm = p.confirm, save = p.journal.save;
+    let wall = 1_000, monotonic = 100;
+    p.confirm = async (...args) => { const result = await confirm(...args); wall += 110; monotonic += 11; return result; };
+    const timings: unknown[] = [];
+    p.journal.save = async (checkpoint: RelocateCheckpoint, timing?: { step: RelocateStep; startedAt: number; endedAt: number; elapsedMs: number }) => {
+      timings.push(timing); await save(checkpoint);
+    };
+    const clock = { now: () => wall, later: readyClock.later };
+    const destinationMachine = mode === "retry" ? destination : source;
+    expect(await relocate({ sessionId, destinationMachine }, p, { clock, timeoutMs: 1_000, monotonicNow: () => monotonic })).toMatchObject({ ok: true });
+    expect(timings).toEqual([{ step: "confirm", startedAt: 1_000, endedAt: 1_110, elapsedMs: 11 }]);
   });
 
   // Missing awaits, wrong CAS epochs, or start-before-commit violate these public port effects.

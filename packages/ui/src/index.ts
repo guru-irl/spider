@@ -96,8 +96,6 @@ export { AgentFooter, formatDuration, formatAgentLine, shortModel } from "./agen
 export { AgentsTable } from "./agents/agents-table";
 export { AgentList } from "./agents/agent-list";
 export { renderGridCell } from "./agents/grid-cell";
-export { AgentDetail } from "./agents/agent-detail";
-export type { DetailRead, DetailBackTarget, DetailOptions } from "./agents/agent-detail";
 export { MOON_CYCLE_MS, moonFrame } from "./components/spinner";
 export { renderProgressBar } from "./components/progress-bar";
 export { FULLSCREEN_READER_OVERLAY, ReaderPane, TabbedReader, type ReaderAnchor, type ReaderDocument, type ReaderEnvironment, type ReaderTab } from "./components/reader.js";

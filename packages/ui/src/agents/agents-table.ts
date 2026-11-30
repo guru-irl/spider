@@ -77,6 +77,7 @@ export class AgentsTable implements Component {
   private index = 0;
   private offset = 0;
   private pressed: string | undefined;
+  private returnRow: AgentSnapshot | undefined;
   private hits: { top: number; left: number; right: number; ids: string[] } | undefined;
   private readonly now: () => number;
   private readonly costs = new WeakMap<RunUsageCosts, string>();
@@ -87,8 +88,18 @@ export class AgentsTable implements Component {
 
   invalidate(): void { this.hits = undefined; this.pressed = undefined; }
 
+  keepReturnRow(run: AgentSnapshot | undefined): void {
+    this.returnRow = run?.runId === this.selected ? run : undefined;
+    this.invalidate();
+  }
+
   private read(): AgentSnapshot[] {
     const rows = orderFooterAgents(this.store.snapshot());
+    const returned = this.returnRow;
+    if (returned) {
+      if (rows.some(row => row.runId === returned.runId)) this.returnRow = undefined;
+      else rows.splice(this.index, 0, returned);
+    }
     const prior = rows.findIndex(row => row.runId === this.selected);
     this.select(rows, prior < 0 ? this.index : prior);
     return rows;
@@ -109,7 +120,10 @@ export class AgentsTable implements Component {
     if (!rows.length) return;
     if (enter && this.selected) this.ports.drill(this.selected);
     else if (delta) {
-      this.select(rows, (this.index + delta + rows.length) % rows.length);
+      const next = rows[(this.index + delta + rows.length) % rows.length];
+      this.returnRow = undefined;
+      this.selected = next?.runId;
+      this.read();
       this.ports.requestRender();
     }
   }
@@ -128,7 +142,7 @@ export class AgentsTable implements Component {
       const index = rows.findIndex(row => row.runId === id);
       if (index < 0) return;
       if (this.selected === id) this.ports.drill(id);
-      else { this.select(rows, index); this.ports.requestRender(); }
+      else { this.returnRow = undefined; this.select(rows, index); this.ports.requestRender(); }
       return { handled: true };
     }
     return;

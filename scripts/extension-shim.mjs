@@ -95,7 +95,22 @@ export default async function spider(pi: unknown): Promise<unknown> {
     Markdown, Box: piTui.Box, Text: piTui.Text, Spacer, TruncatedText: piTui.TruncatedText,
   } : undefined;
   const piVersion = typeof piHost.VERSION === "string" ? piHost.VERSION : undefined;
-  return mod.default(pi, { ...(copyButtons ? { copyButtons } : {}), ...(inputBand ? { inputBand } : {}), ...(piVersion === undefined ? {} : { piVersion }) });
+  const built = inputBand && {
+    AssistantMessageComponent, ToolExecutionComponent, CustomEditor: piHost.CustomEditor,
+    BashExecutionComponent: piHost.BashExecutionComponent, CustomMessageComponent: piHost.CustomMessageComponent,
+    BranchSummaryMessageComponent: piHost.BranchSummaryMessageComponent, CompactionSummaryMessageComponent: piHost.CompactionSummaryMessageComponent,
+    SkillInvocationMessageComponent: piHost.SkillInvocationMessageComponent, UserMessageComponent: piHost.UserMessageComponent,
+    Box: piTui.Box, Container: piTui.Container, Editor: piTui.Editor, Spacer, Text: piTui.Text, TruncatedText: piTui.TruncatedText,
+  };
+  const runView = built && Object.values(built).every(component => typeof component === "function") ? {
+    components: built,
+    readSettings(cwd: string) {
+      const settings = piHost.SettingsManager.create(cwd);
+      return { hideThinking: settings.getHideThinkingBlock(), outputPad: settings.getOutputPad() };
+    },
+  } : undefined;
+  return mod.default(pi, { ...(copyButtons ? { copyButtons } : {}), ...(inputBand ? { inputBand } : {}),
+    ...(runView ? { runView } : {}), ...(piVersion === undefined ? {} : { piVersion }) });
 }
 `;
 }

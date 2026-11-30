@@ -30,7 +30,7 @@ function maskViewportImages(lines: string[], height: number): string[] {
   return masked ?? lines;
 }
 
-/** Install before another adapter needs to wrap Pi's compositor (e.g. Agents geometry). */
+/** Install the image mask on the current Pi renderer before showing a cover. */
 export function prepareTranscriptCover(tui: TUI): void {
   coveringOverlays(tui);
 }

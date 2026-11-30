@@ -205,7 +205,8 @@ Use `/memory` to read notes and `/agents` to inspect child runs. Before non-triv
 | `/bind <path>` | Bind the session to a worktree. |
 | `/exec-enforce on\|off` | Change bash enforcement in local config for this worktree only. With no argument, report its current state. |
 | `/todos` | Open the live todo overlay. |
-| `/agents`, `alt+shift+up` | Open the full-screen Agents table. Select a row with `↑` or `↓`, then press `Enter` for details. In the detail view, press `k` twice to stop the run. |
+| `/agents`, `alt+shift+up` | Open the Agents table. Select a row with `↑` or `↓` and press `Enter` to [read or steer a child](guide/subagents.md#read-or-steer-a-child-from-the-parent-session). |
+| `/agents <run-id>` | Open one owned run directly. `Esc` clears a draft first, then returns to chat. |
 
 Use `/loop [5m|1h] <prompt>` to check external work immediately and at a fixed interval. Without an interval, the loop runs at the agent's own pace. `/loop` lists triggers and usage. `/loop stop` stops the default `loop` and `wakeup`. `/loop stop <name>` stops one name, and `/loop stop all` stops all names. Other words after `/loop stop` form a stop request or usage error, not a prompt.
 

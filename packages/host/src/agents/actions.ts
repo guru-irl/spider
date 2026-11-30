@@ -1,29 +1,26 @@
 // packages/host/src/agents/actions.ts
-import type { AgentActions } from "@spider/ui";
+import type { SteerReply } from "@spider/herdr/contracts";
+import { isLocalRun } from "@spider/db-core/roam/run-origin";
 import { steerOwnedRun, type OwnedSteerContext } from "@spider/subagents";
 
-// `interrupt` and `resume` still have no per-run control surface.
-export function createAgentActions(
-  _pi: unknown,
-  ctx: {
-    ui: { notify(t: string, level: "info" | "error"): void };
-    dispatch?: (action: string, args: Record<string, unknown>) => Promise<unknown>;
-    steer: OwnedSteerContext;
-  },
-) {
-  const unavailable = (command: string) => {
-    try {
-      ctx.ui.notify(`agent ${command} unavailable`, "error");
-    } catch { /* toast is best-effort; never throw from an interaction key */ }
-  };
+export interface AgentActions {
+  message(runId: string, text: string): Promise<SteerReply>;
+  kill?(runId: string): Promise<void>;
+}
+
+export function createAgentActions(ctx: {
+  dispatch?: (action: string, args: Record<string, unknown>) => Promise<unknown>;
+  steer: OwnedSteerContext;
+}): AgentActions {
+  const { dispatch, steer } = ctx;
   return {
-    message: async (runId, text) => (await steerOwnedRun(runId, text, ctx.steer)).details,
-    interrupt: () => unavailable("interrupt"),
-    resume: () => unavailable("resume"),
-    follow: () => { /* UI-local pin; no runtime call */ },
-    kill: async (runId: string) => {
-      if (!ctx.dispatch) throw new Error("kill unavailable");
-      const result = await ctx.dispatch("kill", { id: runId });
+    message: async (runId, text) => (await steerOwnedRun(runId, text, steer)).details,
+    kill: dispatch && (async (runId: string) => {
+      const db = steer.db;
+      if (steer.isCurrent?.() === false || !db || !db.prepare(
+        "SELECT 1 FROM runs WHERE id = ? AND session_id = ? AND status IN ('queued', 'running', 'paused')",
+      ).get(runId, steer.sessionId) || !isLocalRun(db, runId)) throw new Error("This run is no longer active and owned by this session.");
+      const result = await dispatch("kill", { id: runId });
       if (!result || typeof result !== "object") return;
       const response = result as { error?: unknown; isError?: unknown; content?: unknown; details?: { error?: unknown } };
       if (typeof response.error === "string" && response.error) throw new Error(response.error);
@@ -32,6 +29,6 @@ export function createAgentActions(
           : typeof response.details?.error === "string" && response.details.error ? response.details.error : "kill failed";
         throw new Error(message);
       }
-    },
-  } satisfies AgentActions;
+    }),
+  };
 }

@@ -47,6 +47,8 @@ export interface RunTranscriptSourceOptions<T extends RunTranscriptOwner = Owner
   /** Optional fresh read-only binding handle; also owned and closed by this source. */
   openBindingDb?(): Db | undefined;
   transcriptRoots(owner: T): readonly string[]; pageBytes?: number; pollMs?: number;
+  /** Keep delivering owned event pages when a saved file cannot be verified. */
+  fallbackOnFileError?: boolean;
   /** Raw records are capped at 100 MiB; an oversized tail is reported as a gap. */
   recordBytes?: number;
   modelContextWindow?(model: string): number | undefined;
@@ -179,9 +181,9 @@ function recordedTranscriptRoots(db: Db, sessionId: string, runId: RunId): Recor
 }
 /** Read an owned run in its parent Pi without a terminal, feed, or IPC endpoint. */
 export function createInProcessRunTranscriptSource(
-  options: Omit<RunTranscriptSourceOptions<RunTranscriptOwner>, 'transcriptRoots'>,
+  options: Omit<RunTranscriptSourceOptions<RunTranscriptOwner>, 'transcriptRoots' | 'fallbackOnFileError'>,
 ): RunTranscriptSource {
-  return createRunTranscriptSource({ ...options, pollMs: options.pollMs ?? 1000,
+  return createRunTranscriptSource({ ...options, pollMs: options.pollMs ?? 1000, fallbackOnFileError: true,
     transcriptRoots: owner => [paths.scratch('project', owner.cwd)].filter(root => existsSync(root)),
   });
 }
@@ -275,12 +277,19 @@ export function createRunTranscriptSource<T extends RunTranscriptOwner>(options:
           if (db.raw.inTransaction) return;
           const row = store.get(runId);
           if (!row || row.session_id !== owner.sessionId) { send({ runId, cursor: encode(position!), kind: 'end', data: { reason: 'run-not-owned' } }); cancel(); return; }
-          recordedRoots ??= recordedTranscriptRoots(db, owner.sessionId, runId);
           const localMachine = (db.prepare('SELECT machine_id FROM roam_meta WHERE id = 1').get() as { machine_id: string } | undefined)?.machine_id;
-          const foreignOrigin = recordedRoots && 'origin' in recordedRoots ? recordedRoots.origin
-            : !recordedRoots && row.origin_machine && row.origin_machine !== localMachine ? row.origin_machine : null;
-          if (foreignOrigin) problem(`Transcript unavailable on this machine. Origin machine: ${foreignOrigin}`);
-          else file = transcriptFile(recordedRoots && 'roots' in recordedRoots ? recordedRoots.roots : roots, runId);
+          let foreignOrigin: string | null = null, fileError = false;
+          try {
+            recordedRoots ??= recordedTranscriptRoots(db, owner.sessionId, runId);
+            foreignOrigin = recordedRoots && 'origin' in recordedRoots ? recordedRoots.origin
+              : !recordedRoots && row.origin_machine && row.origin_machine !== localMachine ? row.origin_machine : null;
+            if (foreignOrigin) problem(`Transcript unavailable on this machine. Origin machine: ${foreignOrigin}`);
+            else file = transcriptFile(recordedRoots && 'roots' in recordedRoots ? recordedRoots.roots : roots, runId);
+          } catch (cause) {
+            if (!options.fallbackOnFileError) throw cause;
+            fileError = true;
+            problem(cause instanceof Error && 'code' in cause ? String(cause.code) : 'transcript-unavailable');
+          }
           const p = position!;
           if (p.file && (!file || file.identity !== p.file || file.size < p.offset)) invalid = true;
           if (file && p.anchor && validatedStamp !== file.stamp) {
@@ -288,7 +297,7 @@ export function createRunTranscriptSource<T extends RunTranscriptOwner>(options:
               || rangeHash(file.fd, p.anchor.offset, p.anchor.length) !== p.anchor.digest) invalid = true;
           }
           validatedStamp = file?.stamp ?? null;
-          if (!file && !foreignOrigin && row.status === 'running' && !invalid) problem('transcript-missing');
+          if (!file && !foreignOrigin && !fileError && row.status === 'running' && !invalid) problem('transcript-missing');
           else if (file) lastProblem = null;
           if (invalid) {
             // A gap never silently replays the transcript from byte zero.

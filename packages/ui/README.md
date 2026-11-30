@@ -1,10 +1,6 @@
 # @spider/ui
 
-This package holds the theme-driven rendering functions and reusable TUI components for
-everything spider draws: tool-result bodies, the control screens (stats, insights, models,
-config), and the subagents footer, grid, and detail overlay. The functions are pure. Each one
-takes plain data plus a theme and width from the caller, and returns `string[]`. The package
-renders nothing to a terminal by itself and does not depend on the pi extension API.
+This package holds the rendering functions and reusable TUI components for Spider's tool results, control screens, agent dock, and Agents table. Renderers take data, a theme, and a width and return `string[]`. The package does not write to the terminal or call the Pi extension API.
 
 ## Responsibility
 
@@ -14,8 +10,7 @@ This package owns these parts:
   `batch`, `index` and `fetch`, `message`, and the todo checklist.
 - The control screens. These are pure model builders and renderers for stats, the insights
   view (the learning graph), the model catalog, and config.
-- The subagents views. These are a client-side store that turns `run_events` into agent
-  snapshots, the live agents footer, the agent list and grid, and the agent detail overlay.
+- The agent store turns `run_events` into snapshots for the dock, table, list, and grid.
 - Small generic components that the parts above share: a braille spinner, a progress bar, a
   diff view, and a fixed-width table.
 - The `Component` interface that every stateful widget in this package implements:
@@ -78,18 +73,17 @@ This package does not do the following, by design:
 | `config-model.ts` | Exports `buildConfigModel` and `readPath`. The module resolves each field's current value against a config object. It checks the flat dotted key first, then falls back to walking the nested object. |
 | `config-view.ts` | `renderConfig` and `ConfigView` show one section per group and one status row per field (default or overridden), with a restart marker where it applies. |
 
-**`agents/` (subagents footer, grid, and detail)**
+**`agents/` (agent dock, table, and grid)**
 
 | File | What it does |
 | --- | --- |
-| `types.ts` | Shared types: `AgentStatus`, `RunRow`, `AgentSnapshot`, `HandoffEdge`, `RunSource`, `AgentActions`, `ThemeAdapter`, `GridLayout`, `LineChange`/`LineDiff`, `STATUS_GLYPH`, `statusToken`. |
-| `store.ts` | `AgentStore` subscribes to a `RunSource` and turns `RunRow`/`RunEvent` into `AgentSnapshot`s. It tracks pin state and a selection cursor for the footer, and removes finished agents after a retention window. |
+| `types.ts` | Shared types: `AgentStatus`, `RunRow`, `AgentSnapshot`, `HandoffEdge`, `RunSource`, `ThemeAdapter`, `GridLayout`, `LineChange`/`LineDiff`, `STATUS_GLYPH`, `statusToken`. |
+| `store.ts` | `AgentStore` subscribes to a `RunSource`, tracks pin state, and removes finished agents after a retention window. |
 | `footer-model.ts` | `orderFooterAgents` sorts the Agents table by status and recency. |
 | `footer.ts` | `AgentFooter` renders the active agent summary and right-aligned dock links. The module also exports time and model labels for other agent views. |
-| `agents-table.ts` | `AgentsTable` renders the covering table and passes the selected run to the existing detail drill. |
+| `agents-table.ts` | `AgentsTable` renders the covering table and gives the host the selected run ID. It keeps the selected row when the host returns from the run view. |
 | `agent-list.ts` | `AgentList` is an agent selector with no frame, driven by the arrow keys. Enter opens an agent and Escape closes the list. |
 | `grid-cell.ts` | `renderGridCell` and `wrapText` draw one multi-line cell of the live agents grid (header, meta line, task, and the tail of recent activity). |
-| `agent-detail.ts` | `AgentDetail` is a bordered overlay with one agent's status, its instructions, and its full event conversation in time order. |
 | `coalesce.ts` | `FrameScheduler` merges repeated repaint requests into at most one flush per frame interval. |
 | `diff.ts` | `diffLines`/`hasChanges` diff lines by index, so a repaint can be skipped when nothing changed. |
 
@@ -121,7 +115,7 @@ The exports below come from `packages/ui/src/index.ts`.
 
 | Export | Purpose |
 | --- | --- |
-| `AgentStatus`, `RunRow`, `AgentSnapshot`, `HandoffEdge`, `RunSource`, `AgentActions`, `ThemeAdapter`, `GridLayout`, `LineChange`, `LineDiff`, `RunEvent` (types), `STATUS_GLYPH`, `statusToken` | The shared agent data model. It includes the two interfaces (`RunSource`, `AgentActions`) that `@spider/host` implements to connect this package to the database and to command dispatch. |
+| `AgentStatus`, `RunRow`, `AgentSnapshot`, `HandoffEdge`, `RunSource`, `ThemeAdapter`, `GridLayout`, `LineChange`, `LineDiff`, `RunEvent` (types), `STATUS_GLYPH`, `statusToken` | The shared agent data model. `@spider/host` implements `RunSource` to read the session's database. |
 | `AgentStore`, `projectRow`, `applyEvent` | The client-side store. `projectRow` turns a DB row into a snapshot. `applyEvent` adds one `run_events` row to a snapshot's activity tail. `AgentStore` handles subscription, pinning, selection, and removal. |
 | `FrameScheduler` | Merges repaint requests within each frame. |
 | `diffLines`, `hasChanges` | A line-level diff that tells whether a repaint is needed. |
@@ -129,7 +123,7 @@ The exports below come from `packages/ui/src/index.ts`.
 | `AgentFooter`, `formatDuration`, `formatAgentLine` | The live footer widget and its formatting helpers. |
 | `AgentList` | The agent selector driven by the arrow keys. |
 | `renderGridCell` | One cell of the live grid of agents. |
-| `AgentDetail` | The detail overlay for one agent. |
+| `ReaderPane` | A scrollable rectangle. The host uses it for the child transcript in the run view. |
 | `moonFrame`, `MOON_CYCLE_MS` | The activity frame and cycle for the usage footer. |
 | `renderProgressBar` | A progress bar of filled and empty characters. |
 | `renderDiffView` | Colored diff hunks. |
@@ -184,9 +178,7 @@ Four packages import from `@spider/ui`. `@spider/host` is the main user:
   the visible body of each tool result.
 - `packages/host/src/control/{stats,models,config}-cmd.ts` call `summarizeStats`,
   `MODEL_ROLES`, `getField`, and `coerce`.
-- `packages/host/src/agents/{run-source,actions,agents-ui}.ts` implement `RunSource` and
-  `AgentActions` against `@spider/db-core`. They also connect `AgentStore`, `AgentFooter`, and
-  `AgentDetail` to pi's widget and overlay APIs.
+- `packages/host/src/agents/agents-ui.ts` mounts the dock and the Agents table. It opens the host's `run-view/` when a row is selected.
 
 `@spider/context`, `@spider/memory`, and `@spider/todo` each import the `Component` type and the
 `Panel`/`StatusLine` builders from `index.ts` to build their own result bodies.
@@ -197,8 +189,7 @@ prepares that data for the model in `result.ts`, which removes any ANSI codes so
 never sees color codes. Separately, host turns the same data into a themed body. It calls a
 renderer or screen here with a `ThemeAdapter` and the current terminal width. The subagents
 footer and grid work differently. Events push updates, instead of each call pulling them.
-`AgentStore` subscribes to the `run_events` bus, and the `AgentFooter`, `AgentList` and
-`AgentDetail` components repaint as events arrive.
+`AgentStore` subscribes to the `run_events` bus. The dock and Agents table can repaint as events arrive.
 
 ## Notes
 

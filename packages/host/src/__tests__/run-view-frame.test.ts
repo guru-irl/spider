@@ -6,7 +6,7 @@ import * as pt from '@earendil-works/pi-tui';
 import type { AgentSnapshot } from '@spider/ui';
 import { RUN_VIEW_PROTOCOL, type RunId, type RunCursor, type RunSummary, type RunViewFrame, type SteerReply } from '@spider/herdr/contracts';
 import { FakeTerminal } from './fixtures/agents-tui.js';
-import { createRunViewOverlay } from '../run-view/overlay.js';
+import { createRunViewOverlay, type RunViewOverlayOptions } from '../run-view/overlay.js';
 
 const dispose: Array<() => void> = [];
 afterEach(() => { for (const off of dispose.splice(0).reverse()) off(); vi.useRealTimers(); });
@@ -32,6 +32,7 @@ interface FixtureOptions {
   status?: RunSummary['status'];
   width?: number;
   height?: number;
+  builtInRenderers?: RunViewOverlayOptions['builtInRenderers'];
 }
 function fixture(options: FixtureOptions = {}) {
   vi.useFakeTimers(); vi.setSystemTime(t);
@@ -59,14 +60,14 @@ function fixture(options: FixtureOptions = {}) {
     return unsubscribe;
   }, dispose: vi.fn() };
   const view = createRunViewOverlay({ tui, theme, keys, components: { ...pi, ...pt }, runId: id, cwd: '/demo/owner',
-    readRun: () => row, source, message, kill, back });
+    readRun: () => row, source, message, kill, back, builtInRenderers: options.builtInRenderers });
   view.focused = true;
   dispose.push(() => view.dispose());
   const frame = () => view.render(terminal.columns).map(row => pt.stripTerminalSequences(row).trimEnd());
   const screen = () => frame().join('\n');
   const input = (data: string) => { view.handleInput(data); return screen(); };
   const live = (type: string, message: Record<string, unknown> = {}) => emit({ kind: 'live', runId: id, cursor, data: { event: { type, message } } });
-  const finish = (reason = 'finished') => emit({ kind: 'end', runId: id, cursor, data: { reason } });
+  const finish = (reason: Extract<RunViewFrame, { kind: 'end' }>['data']['reason'] = 'finished') => emit({ kind: 'end', runId: id, cursor, data: { reason } });
   const gap = (reason: string) => emit({ kind: 'gap', runId: id, cursor, data: { reason } });
   const recorded = (text: string, summary?: string) => emit({ kind: 'event', runId: id, cursor, data: { text,
     events: summary ? [{ runId: id, id: 1, type: 'tool_result', summary }] : [] } });
@@ -106,6 +107,19 @@ test('a typed steer reaches the run once and shows the send and queue states', a
   await vi.advanceTimersByTimeAsync(1000);
   expect(f.screen()).toContain('Check keyboard navigation.');
   expect(f.screen()).not.toContain('Steering:');
+});
+
+test.each([
+  [{ accepted: false, delivered: false, queued: false, delivery: 'refused', error: 'Input refused by the child.' }, 'Steer not delivered:', 'Input refused by the child.'],
+  [{ accepted: true, delivered: false, queued: false, delivery: 'consumed by an extension, not delivered' }, 'Steer not delivered:', 'consumed by an extension, not delivered'],
+  [{ accepted: false, delivered: false, queued: false, delivery: 'no reply yet, delivery unknown' }, 'Steering:', 'Delivery unknown. Do not resend.'],
+] as const)('shows a truthful steer chip: %j', async (reply, label, reason) => {
+  const f = fixture({ message: async () => reply });
+  f.input('Check the latest fixture.'); f.input('\r');
+  await tick();
+  expect(f.message).toHaveBeenCalledExactlyOnceWith('Check the latest fixture.');
+  expect(f.screen()).toContain(`${label} Check the latest fixture.`);
+  expect(f.screen()).toContain(reason);
 });
 
 test('Esc clears both active and parked drafts, then goes back without aborting', () => {
@@ -181,6 +195,19 @@ test('a replaced file is replayed, and a failed refresh leaves the last good row
   f.gap('unsafe-transcript-path');
   expect(f.screen()).toContain('After replacement.');
   expect(f.screen()).toContain('Saved transcript is unavailable.');
+});
+
+test('tool cards use the verified header cwd even when the tail starts after the header', () => {
+  const path = file();
+  const renderCall = vi.fn((_args: unknown, _theme: unknown, context: { cwd: string }) => new pt.Text(`Tool cwd: ${context.cwd}`, 0, 0));
+  writeFileSync(path, jsonl(header) + 'x'.repeat(2 * 1024 * 1024) + '\n' + jsonl({ type: 'message', message: {
+    ...assistant('Checking the saved location.', 4).message,
+    content: [{ type: 'toolCall', id: 'tool-1', name: 'read', arguments: { path: 'package.json' } }],
+  } }));
+  const f = fixture({ file: path, builtInRenderers: name => name === 'read' ? { renderCall } : undefined });
+  expect(f.screen()).toContain('Tool cwd: /demo/child');
+  expect(f.screen()).toContain('partial totals');
+  expect(f.screen()).not.toContain('Tool cwd: /demo/owner');
 });
 
 test('finished runs drain saved records and mark an incomplete final line', async () => {

@@ -172,9 +172,19 @@ class IncomingIntercomCard implements Component {
 }
 
 type RegisteredTool = Parameters<ExtensionAPI["registerTool"]>[0];
+const INCOMING_MESSAGE_TYPE = "intercom_message";
 
 /** Replace only presentation hooks; the fork keeps its execute and result objects. */
 export function withIntercomCards(pi: ExtensionAPI, iconStyle: () => IconStyle, localMachineName: string): ExtensionAPI {
+  // Pi restores saved messages before session_start on reload. The fork starts later.
+  pi.registerMessageRenderer?.(INCOMING_MESSAGE_TYPE, withClickExpansion((message, options, theme) => {
+    const details = message.details as IncomingDetails | undefined;
+    if (!details) return undefined;
+    const box = createHalfBox(options.outputPad ?? 1, text => theme.bg("customMessageBg", text), glyph => theme.fg("dim", glyph), true);
+    box.addChild(new IncomingIntercomCard(details, theme, !options.expanded, iconStyle(), localMachineName));
+    return box;
+  }));
+
   return new Proxy(pi, { get(target, key) {
     if (key === "registerTool") return (tool: RegisteredTool) => {
       if (!isShippedToolCard(tool.name) || tool.name === "spider") return target.registerTool(tool);
@@ -196,14 +206,8 @@ export function withIntercomCards(pi: ExtensionAPI, iconStyle: () => IconStyle, 
       return target.registerTool(wrapped);
     };
     if (key === "registerMessageRenderer") return (name: string, renderer: MessageRenderer) => {
-      if (name !== "intercom_message") return target.registerMessageRenderer(name, renderer);
-      return target.registerMessageRenderer(name, withClickExpansion((message, options, theme) => {
-        const details = message.details as IncomingDetails | undefined;
-        if (!details) return undefined;
-        const box = createHalfBox(options.outputPad ?? 1, text => theme.bg("customMessageBg", text), glyph => theme.fg("dim", glyph), true);
-        box.addChild(new IncomingIntercomCard(details, theme, !options.expanded, iconStyle(), localMachineName));
-        return box;
-      }));
+      // Keep the host renderer when the fork registers its own at session_start.
+      if (name !== INCOMING_MESSAGE_TYPE) target.registerMessageRenderer(name, renderer);
     };
     const value = Reflect.get(target, key, target);
     return typeof value === "function" ? value.bind(target) : value;

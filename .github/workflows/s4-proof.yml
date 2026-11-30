@@ -1,0 +1,45 @@
+name: Roam test proof
+on:
+  push:
+    branches: [test/s4-roam]
+permissions:
+  contents: read
+env:
+  ONNXRUNTIME_NODE_INSTALL: skip
+jobs:
+  shuffled:
+    name: Shuffle seed ${{ matrix.seed }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [17, 91, 307]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26.4.0'
+          cache: npm
+      - run: mkdir -p .spider/scratch/tmp .spider/scratch/proof
+      - run: npm ci
+      - name: Run each file five times
+        shell: bash
+        run: |
+          set -euo pipefail
+          for file in intercom-route-removal provision-adapter; do
+            for repetition in 1 2 3 4 5; do
+              node node_modules/vitest/vitest.mjs run --maxWorkers=1 \
+                --sequence.shuffle --sequence.seed=${{ matrix.seed }} \
+                --reporter=default --reporter=json \
+                --outputFile.json=".spider/scratch/proof/${file}-${repetition}.json" \
+                "packages/roam/src/__tests__/${file}.test.ts"
+            done
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: roam-shuffle-${{ matrix.seed }}
+          path: .spider/scratch/proof/*.json
+          include-hidden-files: true
+          if-no-files-found: warn

@@ -81,7 +81,8 @@ it("adopts a single live pipe, replays its events, and delivers its result once 
   const { detachForReload, teardownAll } = await import("../coordinators");
   teardown.push(teardownAll);
   const pipe = rpcPipe();
-  const exit = Promise.withResolvers<ExitInfo>();
+  let finish!: (exit: ExitInfo) => void;
+  const exit = new Promise<ExitInfo>(resolve => { finish = resolve; });
   const oldCompletion = vi.fn();
   const kill = vi.fn();
   const deps = { store, tailer, dbPath: db.raw.name, scratchRoot: testScratchPath("rpc-gate") };
@@ -90,7 +91,7 @@ it("adopts a single live pipe, replays its events, and delivers its result once 
     ...deps,
     spawn: spec => {
       const rpc = ownRpcChild(pipe.child, spec.prompt ?? "fixture task", spec.onRpcEvent);
-      return { wait: () => exit.promise, kill, detach() {}, bindEvents: rpc.bindEvents, unbindEvents: rpc.unbindEvents };
+      return { wait: () => exit, kill, detach() {}, bindEvents: rpc.bindEvents, unbindEvents: rpc.unbindEvents };
     },
     onComplete: oldCompletion,
   });
@@ -119,7 +120,7 @@ it("adopts a single live pipe, replays its events, and delivers its result once 
   });
   expect(registry.adoptShared(sessionId, entry => adopted.adopt(entry)).adopted).toEqual([run.id]);
   pipe.report({ type: "agent_end" });
-  exit.resolve({ exitCode: 0, result: "finished after reload" });
+  finish({ exitCode: 0, result: "finished after reload" });
   await setImmediate();
 
   expect(kill).not.toHaveBeenCalled();

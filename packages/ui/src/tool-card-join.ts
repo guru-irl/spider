@@ -5,7 +5,11 @@ type MouseEntry = { component: Component; height: number };
 type MouseLayout = { width?: number; children?: MouseEntry[] };
 type ChildLines = { width: number; children: readonly Component[]; parts: readonly (readonly string[])[]; lines: readonly string[] };
 type CachedContainer = { childLines?: ChildLines; render: Component["render"]; handleMouse?: Component["handleMouse"]; [MOUSE_PATCH]?: MousePatch };
-type MousePatch = { layout?: ChildLines };
+type MousePatch = {
+  layout?: ChildLines; installed?: true;
+  originalRender?: Component["render"]; originalMouse?: Component["handleMouse"];
+  render?: Component["render"]; mouse?: Component["handleMouse"];
+};
 const MOUSE_PATCH = Symbol.for("spider.tool-card-join.mouse");
 type CardEdge = (row: string, edge: "top" | "bottom", width: number) => boolean;
 type SpacerClass = abstract new (...args: never[]) => unknown;
@@ -92,23 +96,36 @@ export function joinToolCards<T extends readonly string[]>(container: Container,
     let patch = cached[MOUSE_PATCH];
     if (!patch) {
       patch = {};
-      const originalMouse = cached.handleMouse;
-      const originalRender = cached.render;
       Object.defineProperty(cached, MOUSE_PATCH, { value: patch });
-      cached.render = function (this: CachedContainer, width) {
-        patch!.layout = undefined;
-        return originalRender.call(this, width);
-      };
-      cached.handleMouse = function (this: CachedContainer, event) {
-        const translated = patch!.layout;
-        if (!translated || translated.width !== event.width) return originalMouse.call(this, event);
-        // Leave Pi's cached render inputs intact. Swap only for mouse dispatch.
-        const previous = cached.childLines;
-        cached.childLines = translated;
-        try { return originalMouse.call(this, event); }
-        finally { if (cached.childLines === translated) cached.childLines = previous; }
-      };
     }
+    const slot = patch;
+    if (!slot.installed) {
+      slot.originalMouse = cached.handleMouse;
+      slot.originalRender = cached.render;
+      cached.render = function (this: CachedContainer, width) { return slot.render!.call(this, width); };
+      cached.handleMouse = function (this: CachedContainer, event) { return slot.mouse!.call(this, event); };
+      slot.installed = true;
+    }
+    const originalMouse = slot.originalMouse!;
+    const originalRender = slot.originalRender!;
+    slot.render = function (this: CachedContainer, width) {
+      slot.layout = undefined;
+      return originalRender.call(this, width);
+    };
+    slot.mouse = function (this: CachedContainer, event) {
+      const translated = slot.layout;
+      if (!translated || translated.width !== event.width) return originalMouse.call(this, event);
+      // Leave Pi's cached render inputs intact. Swap only for mouse dispatch.
+      const previous = cached.childLines;
+      cached.childLines = translated;
+      // A prior release's wrapper also reads this slot; prevent double translation.
+      slot.layout = undefined;
+      try { return originalMouse.call(this, event); }
+      finally {
+        if (cached.childLines === translated) cached.childLines = previous;
+        if (slot.layout === undefined) slot.layout = translated;
+      }
+    };
     patch.layout = { width, children: mouseChildren.map(entry => entry.component),
       parts: mouseChildren.map(entry => Array<string>(entry.height).fill("")), lines: output };
   }

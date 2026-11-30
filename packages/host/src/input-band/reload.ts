@@ -7,7 +7,7 @@ import type { InputBandHost } from "./index.js";
 
 const PATCH = Symbol.for("spider.reload.band");
 type Options = { theme: () => Theme; iconStyle: () => IconStyle };
-type Slot = { options?: Options };
+type Slot = { options?: Options; installed?: true; active?: { run: (mode: Mode, reload: () => Promise<void>) => Promise<void> } };
 type Container = { addChild(child: Component): void };
 type Mode = {
   handleReloadCommand: () => Promise<void>;
@@ -31,21 +31,30 @@ function reloadMessage(child: Component): string | undefined {
 export function installReloadBand(host: InputBandHost, theme: () => Theme, iconStyle: () => IconStyle): () => void {
   const prototype = host.InteractiveMode?.prototype as unknown as Mode | undefined;
   if (!prototype || typeof prototype.handleReloadCommand !== "function") return () => {};
-  if (!Object.hasOwn(prototype, PATCH)) {
+  if (!Object.hasOwn(prototype, PATCH)) Object.defineProperty(prototype, PATCH, { value: {} });
+  const slot = prototype[PATCH]!;
+  if (!slot.installed) {
     const reload = prototype.handleReloadCommand;
-    const slot: Slot = {};
-    Object.defineProperty(prototype, PATCH, { value: slot });
+    // The old wrapper reads options from this same slot. Leave it inactive.
+    slot.options = undefined;
     prototype.handleReloadCommand = function () {
-      const opts = slot.options;
-      if (!opts || this.session?.isStreaming || this.session?.isCompacting ||
-          !this.editorContainer || typeof this.editorContainer.addChild !== "function") return reload.call(this);
+      const active = slot.active;
+      return active ? active.run(this, () => reload.call(this)) : reload.call(this);
+    };
+    slot.installed = true;
+  }
+  const options = { theme, iconStyle };
+  const active: NonNullable<Slot["active"]> = {
+    run(mode, reload) {
+      if (mode.session?.isStreaming || mode.session?.isCompacting ||
+          !mode.editorContainer || typeof mode.editorContainer.addChild !== "function") return reload();
       let current: Theme, style: IconStyle, snapshot: string[] | undefined;
       try {
-        current = opts.theme(); style = opts.iconStyle();
-        if (!renderInputBand(current, 80, ["probe"])) return reload.call(this);
-        snapshot = this.customFooter?.[FOOTER_SNAPSHOT]?.();
-      } catch { return reload.call(this); }
-      const container = this.editorContainer;
+        current = options.theme(); style = options.iconStyle();
+        if (!renderInputBand(current, 80, ["probe"])) return reload();
+        snapshot = mode.customFooter?.[FOOTER_SNAPSHOT]?.();
+      } catch { return reload(); }
+      const container = mode.editorContainer;
       const add = container.addChild;
       const hadOwnAdd = Object.hasOwn(container, "addChild");
       let frozen: Component | undefined;
@@ -61,26 +70,24 @@ export function installReloadBand(host: InputBandHost, theme: () => Theme, iconS
             const rows = wrapTextWithAnsi(text, Math.max(1, width - 2));
             return renderInputBand(current, width, rows) ?? original.call(child, width).map(row => truncateToWidth(row, width, ""));
           };
-          if (snapshot && typeof this.setExtensionFooter === "function") {
+          if (snapshot && typeof mode.setExtensionFooter === "function") {
             const lines = snapshot;
             frozen = { render: width => lines.map(line => truncateToWidth(line, width, "")), invalidate() {} };
-            this.setExtensionFooter(() => frozen!);
+            mode.setExtensionFooter(() => frozen!);
           }
         } catch { /* An unfamiliar Pi shape keeps the stock view. */ }
       };
       let result: Promise<void>;
-      try { result = reload.call(this); }
+      try { result = reload(); }
       finally {
         if (hadOwnAdd) container.addChild = add;
         else delete (container as Partial<Container>).addChild;
       }
       return result.finally(() => {
-        if (frozen && this.customFooter === frozen) this.setExtensionFooter(undefined);
+        if (frozen && mode.customFooter === frozen) mode.setExtensionFooter(undefined);
       });
-    };
-  }
-  const slot = prototype[PATCH]!;
-  const options = { theme, iconStyle };
-  slot.options = options;
-  return () => { if (slot.options === options) slot.options = undefined; };
+    },
+  };
+  slot.active = active;
+  return () => { if (slot.active === active) slot.active = undefined; };
 }

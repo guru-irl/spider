@@ -254,6 +254,18 @@ it("aligns table columns, freezes finished time, and drops optional columns in o
   expect(seen).toEqual(["turns model thinking aic task", "turns model thinking aic", "turns model thinking", "turns model", "model", ""]);
 });
 
+it("hides optional columns that no agent fills", async () => {
+  const db = seededDb("aui-table-blank", 2);
+  db.prepare("UPDATE runs SET task = 'Cover low stock.' WHERE id = 'r1'").run();
+  const h = realCustomHarness(db);
+  await h.start();
+  const rows = tableRows(h);
+  const header = rows.find(row => /^\s*role\s+name/u.test(row))!;
+  expect(header.trim().split(/\s+/u)).toEqual(["role", "name", "turns", "time", "task"]);
+  expect(rows.join("\n")).not.toContain("—");
+  expect(rows.find(row => row.includes("one"))).toContain("Cover low stock.");
+});
+
 it("selects a neighbour as a run vanishes, and Enter still opens its detail", async () => {
   const db = seededDb("aui-table-vanish", 2);
   const h = realCustomHarness(db);

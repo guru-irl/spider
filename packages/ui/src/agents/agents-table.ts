@@ -26,6 +26,7 @@ type Cells = Record<ColumnKey, string>;
 type ColumnKey = "mark" | "role" | "name" | "turns" | "time" | "model" | "thinking" | "aic" | "task";
 type Column = { key: ColumnKey; width: number; right?: true };
 const DROP_ORDER: readonly ColumnKey[] = ["task", "aic", "thinking", "turns", "model"];
+const OPTIONAL: readonly ColumnKey[] = ["model", "thinking", "aic", "task"];
 const plain = (text: string) => stripTerminalSequences(text).replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/gu, " ").trim();
 const pad = (width: number) => " ".repeat(Math.max(0, width));
 
@@ -43,6 +44,9 @@ function tableLayout(rows: Cells[], width: number) {
     { key: "aic", width: size("aic", 5, 16), right: true },
     { key: "task", width: 18 },
   ];
+  // An optional column that no agent fills (cost before calibration, say) only adds empty space.
+  const blank = (text: string) => text === "" || text === "—";
+  columns = columns.filter(col => !OPTIONAL.includes(col.key) || rows.some(row => !blank(row[col.key])));
   let gap = 2;
   let cursor = 2;
   const used = () => cursor + columns.reduce((sum, col) => sum + col.width, (columns.length - 1) * gap);

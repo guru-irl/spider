@@ -44,6 +44,10 @@ function sameHome(left: RelocateHome, right: RelocateHome): boolean {
     left.epoch === right.epoch && left.state === right.state && left.destination === right.destination &&
     left.moveId === right.moveId && left.updatedAt === right.updatedAt;
 }
+function matchesRestored(checkpoint: RelocateCheckpoint | null, home: SettledHome): checkpoint is RelocateCheckpoint {
+  try { return checkpoint?.result === null && sameHome(restoredHome(checkpoint.plan), home); }
+  catch { return false; }
+}
 // The journal adapter parses storage. This boundary additionally checks recovery policy:
 // a saved result may justify skipping an effect only for this exact moving home.
 function matchesMoving(checkpoint: RelocateCheckpoint | null, home: MovingHome): checkpoint is RelocateCheckpoint {
@@ -141,6 +145,14 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
     `Retry spider roam relocate ${request.sessionId} ${request.destinationMachine}.`): never {
     throw new PortRefusal({ code, message, nextStep });
   }
+  function finishUndoStep(home: SettledHome): string {
+    const source = ports.relocateMachineTarget?.(home.machineId) ?? home.machineId;
+    return `Run spider roam relocate ${home.sessionId} ${source} to finish undoing this move, then retry.`;
+  }
+  async function loadCheckpoint(home: RelocateHome): Promise<RelocateCheckpoint | null> {
+    if (!home.moveId) return null;
+    try { return await ports.journal.load(home.moveId); } catch { return null; }
+  }
   function requireStoppedPlacements(): StoppedPlacementPorts {
     return ports.stoppedPlacements ?? refuse("home-unavailable", "This hub does not support relocating stopped homes.");
   }
@@ -230,14 +242,13 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
         }
       }
       if (home.state === "running" && home.machineId === request.destinationMachine && home.moveId) {
-        let pending: RelocateCheckpoint | null;
-        try { pending = await ports.journal.load(home.moveId); } catch { pending = null; }
+        const pending = await loadCheckpoint(home);
         let recovery: { placement: SessionPlacement; disposition: "relocated" | "undone" } | null = null;
         try {
           if (pending && pending.result === null) {
             if (pending.installed && sameHome(committedHome(pending.plan), home)) {
               recovery = { placement: pending.installed.placement, disposition: "relocated" };
-            } else if (sameHome(restoredHome(pending.plan), home)) {
+            } else if (matchesRestored(pending, home)) {
               // A mark-moving rollback restores the home but leaves its move open,
               // because the source placement is not reactivated yet. Relocating to
               // the source finishes that undo.
@@ -299,8 +310,7 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
             `Finish spider roam relocate ${request.sessionId} ${home.destination}, or undo with spider roam relocate ${request.sessionId} ${home.machineId}.`);
         }
         step = "mark-moving";
-        let pending: RelocateCheckpoint | null;
-        try { pending = await ports.journal.load(home.moveId); } catch { pending = null; }
+        const pending = await loadCheckpoint(home);
         if (!matchesMoving(pending, home)) {
           refuse("journal-unavailable", "The relocation checkpoint is missing or unreadable.",
             `Use spider roam set-home ${request.sessionId} ${home.machineId} --force only with a local backup; unsynced work can be lost.`);
@@ -310,6 +320,9 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
       } else if (checkedFirst) {
         checkpoint = checkedFirst;
       } else {
+        if (matchesRestored(await loadCheckpoint(home), home)) {
+          refuse("move-in-progress", "The previous move was rolled back but the undo is not complete.", finishUndoStep(home));
+        }
         checkpoint = await check(home);
         await save(checkpoint, checkTiming);
       }
@@ -368,6 +381,8 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
           if (restored.state === "running") {
             // Its loop can reactivate on later sync if the source is unreachable.
             try { value(await ports.publishHome(restored, restored.machineId)); } catch { /* keep the original refusal */ }
+            const { code, message } = refusalForError(error);
+            refuse(code, message, finishUndoStep(restored));
           }
           // The move stays open: this rollback restores the home but does not
           // reactivate the source placement. Relocating to the source finishes the

@@ -155,11 +155,17 @@ describe("ordinary Mac source", () => {
       },
       confirm: async () => ({ok:true as const,value:{terminal:"fixture:pi"}}),
     };
-    expect(await relocate({sessionId:sid,destinationMachine:box},ports)).toMatchObject({ok:false,step:"mark-moving",
+    const nextStep = "Run spider roam relocate ordinary-session mac to finish undoing this move, then retry.";
+    const move = {sessionId:sid,destinationMachine:box};
+    const failed = await relocate(move,ports);
+    expect(failed).toMatchObject({ok:false,step:"mark-moving",
       home:{machineId:mac,state:"running",epoch:3,moveId:p.moveId}});
+    expect.soft(failed).toMatchObject({refusal:{code:"sync-failed",message:"Injected local read failure.",nextStep}});
     expect(await original.locate(mac,sid)).toMatchObject({ok:false,refusal:{code:"home-conflict"}});
+    expect(await relocate(move,ports)).toMatchObject({ok:false,step:"check",moveId:null,refusal:{code:"move-in-progress",nextStep}});
     const resumed = await relocate({sessionId:sid,destinationMachine:mac},ports);
     expect(resumed).toMatchObject({ok:true,value:{disposition:"undone",home:{machineId:mac,state:"running",epoch:3},terminal:"fixture:pi"}});
+    expect(f.options.journal.read(p.moveId).find(row => row.action === "done")?.result).toMatchObject({result:{disposition:"undone"}});
     expect(await original.locate(mac,sid)).toEqual({ok:true,value:p.sourcePlacement});
   });
   it("captures the ordinary session after moving and stop, and converges on retry", async () => {

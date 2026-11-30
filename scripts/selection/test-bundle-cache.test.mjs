@@ -109,6 +109,23 @@ test('separate recorder directories do not reuse each other’s fixture side eff
   }
 });
 
+test('local bundle stamping does not load the test cache dependency', () => {
+  const stamps = new URL('../test-bundle-stamps.mjs', import.meta.url).href;
+  const script = `
+    import { registerHooks } from 'node:module';
+    registerHooks({ resolve(specifier, context, next) {
+      if (specifier === 'better-sqlite3') throw new Error('test cache dependency loaded');
+      return next(specifier, context);
+    } });
+    await import(${JSON.stringify(stamps)});
+  `;
+  const local = { ...process.env }; delete local.GITHUB_RUN_ID;
+  assert.doesNotThrow(() => execFileSync(process.execPath, ['--input-type=module', '-e', script], { env: local, stdio: 'pipe' }));
+  assert.throws(() => execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+    env: { ...local, GITHUB_RUN_ID: 'ci-probe' }, stdio: 'pipe', encoding: 'utf8'
+  }), /test cache dependency loaded/);
+});
+
 test('the test-environment fingerprint is available before workers start', async () => {
   const { cleanupLocalTestBundles, primeTestBundleFingerprint } = await import('../test-bundle-fixtures.mjs');
   assert.equal(typeof primeTestBundleFingerprint, 'function');

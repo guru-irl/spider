@@ -426,9 +426,9 @@ A child finds the configuration file the same way as its session. See [Where the
 
 ## The tab bar
 
-The 26 px tab bar hides behind a 6 px strip above the terminals. Hover over the strip to show the tabs and move the terminals down. When you leave, the bar waits 300 ms before fading out, then the terminals move back. A tab menu, rename field, or drag holds the bar open. Switching tabs with the keyboard or switching spaces does not reveal the bar. Drag the strip to move the window.
+Hover at the top edge of the panes to show the 26 px tab bar and move the terminals down. On Herdr 0.1.18, the hidden bar takes no space. Older releases keep a 6 px hover strip. When you leave, the bar waits 300 ms before fading out, then the terminals move back. A tab menu, rename field, or drag holds the bar open. Switching tabs with the keyboard or switching spaces does not reveal the bar. Drag the sidebar's brand row or the revealed strip to move the window.
 
-Tabs show labels without program icons; pi pane headers keep the Spider web mark. Hover over a tab to show its close button in place of its status. The panes meet the tab strip and sidebars without an outer gutter. Pane outlines and gaps between panes stay in place.
+Tabs show labels without program icons; pi pane headers keep the Spider web mark. Hover over a square tab to show its close button in place of its status. The panes meet the tab strip and sidebars without an outer gutter. Pane outlines, focus rings, and gaps between panes stay in place. The right notification rail does not add a vertical line beside the pane outline.
 
 To keep the full bar visible, add `"look": { "autoHideTabs": false }` to your Herdr configuration file and rerun setup. The default is `true`. Turning it off keeps the bar and its stock menus in place.
 

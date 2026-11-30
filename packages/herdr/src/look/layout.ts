@@ -68,9 +68,11 @@ export function buildGlassLayout(currentMain: unknown, names: CloneNames, instal
       content.mod = names[key]; content.props = { ...object(content.props ?? {}), ...names.props?.[key] };
       if (key === 'tabs') {
         const autoHideTabs = names.autoHideTabs !== false;
-        node.size = { px: autoHideTabs ? edits.tabs.stripPx : edits.tabs.fullPx };
+        const autoHideTabsEdge = autoHideTabs && names.release === '0.1.18';
+        const hiddenPx = autoHideTabsEdge ? 0 : edits.tabs.stripPx;
+        node.size = { px: autoHideTabs ? hiddenPx : edits.tabs.fullPx };
         delete node.background;
-        content.props = { ...object(content.props), autoHideTabs, ...(autoHideTabs && typeof node.id === 'string' ? { autoHideTabsBlock: node.id } : {}) };
+        content.props = { ...object(content.props), autoHideTabs, ...(autoHideTabs && typeof node.id === 'string' ? { autoHideTabsBlock: node.id } : {}), ...(autoHideTabsEdge ? { autoHideTabsEdge } : {}) };
       }
     }
   }

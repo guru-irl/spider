@@ -3,7 +3,7 @@
 // Modified for spider. See ../look/NOTICE.
 import { div, svg, image } from "gpui-kit";
 import { Popup, InputState, Input, h_flex, v_flex } from "gpui-base";
-import { spaces, panes, focused, run, openOverlay, theme, keys, knownAgents, window, shared, setShared, settings } from "herdr";
+import { spaces, panes, focused, run, openOverlay, theme, keys, knownAgents, window, shared, setShared, settings, props } from "herdr";
 
 function shortcut(name) {
   const binding = keys().find(binding => binding.section === "global" && binding.action === name);
@@ -173,16 +173,26 @@ export function initTabAutoHide(view, cx) {
     .when(state.rename?.tab.id === tab.id, el => el.content(renameMenu()));
   state.wrapNew = button => Popup.new("tabs-new-popup", button).flex_none().anchor("top_right").when(state.plus, el => el.content(newMenu()));
   state.hover = (area, hovered, cx) => { state[area] = hovered; if (hovered) show(cx); else hide(); };
+  state.revealFromEdge = (event, cx) => {
+    const { x, y } = event.local_position, { width } = event.bounds;
+    if (event.pressed_button || x < 0 || x >= width || y < 0 || y >= STRIP_HEIGHT) return;
+    state.width = width;
+    show(cx);
+    // The revealed strip or row takes over on hover. If neither does, close as usual.
+    hide();
+  };
   state.hold = () => show(cx);
   state.release = () => { hide(); cx.notify(); };
 }
 
 export function renderTabAutoHide(view, row, block) {
   const state = view.tabAuto;
+  const atEdge = props()?.autoHideTabsEdge === true;
+  const collapsed = atEdge && !state.visible;
   let hasRoom = true;
   if (block) {
     // Layout spans scale with Herdr's zoom, but the popup's pixel lengths don't.
-    const height = state.visible ? Math.ceil(EXPANDED_HEIGHT / (settings()?.zoom ?? 1)) : STRIP_HEIGHT;
+    const height = state.visible ? Math.ceil(EXPANDED_HEIGHT / (settings()?.zoom ?? 1)) : atEdge ? 0 : STRIP_HEIGHT;
     const currentHeight = block.size?.px;
     hasRoom = currentHeight === height;
     // run() queues the change. Ignore repeated renders while that height is pending.
@@ -192,8 +202,10 @@ export function renderTabAutoHide(view, row, block) {
       run("layout.resize", { id: block.id, px: height });
     }
   }
-  const strip = div().id("tabs-strip").w_full().h(STRIP_HEIGHT)
-    .on_hover((hovered, cx) => state.hover("strip", hovered, cx))
+  const strip = div().id("tabs-strip").w_full().h(collapsed ? 0 : STRIP_HEIGHT)
+    // The 0.1.18 window observer does not require a hitbox and does not intercept pane input.
+    .when(collapsed, el => el.on_window_mouse_move(state.revealFromEdge))
+    .when(!collapsed, el => el.on_hover((hovered, cx) => state.hover("strip", hovered, cx)))
     .on_size_change((size, cx) => { if (state.width !== size.width) { state.width = size.width; cx.notify(); } });
   const width = state.width;
   const painted = state.opaque || state.leaving;

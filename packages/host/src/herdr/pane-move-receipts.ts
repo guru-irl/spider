@@ -1,12 +1,31 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
+import { lstat, readdir, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { HerdrError } from '../../../herdr/src/client/parse.js';
 import { hash, readPrivateJson, writePrivateJson } from '../../../herdr/src/sessions/registry.js';
 
 interface MoveKey { sessionId: string; moveId: string; homeEpoch: number }
 type PresentationState = 'claimed' | 'presented' | 'failed';
-const receiptPath = (root: string, moveId: string) => join(root, 'herdr', 'panes', 'move-presentations', hash(moveId) + '.json');
+const receiptDirectory = (root: string) => join(root, 'herdr', 'panes', 'move-presentations');
+const receiptName = (moveId: string) => hash(moveId) + '.json';
+const receiptPath = (root: string, moveId: string) => join(receiptDirectory(root), receiptName(moveId));
+const DAY_MS = 24 * 60 * 60_000;
+
+/** Call under the move receipt lock. Never follow links or remove listed arrivals. */
+export async function pruneMovePresentationReceipts(root: string, active: readonly Pick<MoveKey, 'moveId'>[], now: number): Promise<void> {
+  const directory = receiptDirectory(root);
+  const info = await lstat(directory).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
+  const uid = process.getuid?.();
+  if (!info?.isDirectory() || uid !== undefined && (info.uid !== uid || (info.mode & 0o077) !== 0)) return;
+  const keep = new Set(active.map(move => receiptName(move.moveId)));
+  for (const entry of await readdir(directory, { withFileTypes: true })) {
+    if (!entry.isFile() || !/^[a-f0-9]{64}\.json$/.test(entry.name) || keep.has(entry.name)) continue;
+    const path = join(directory, entry.name);
+    const file = await lstat(path);
+    if (file.isFile() && file.nlink === 1 && (uid === undefined || file.uid === uid && (file.mode & 0o077) === 0) && file.mtimeMs < now - DAY_MS) await unlink(path);
+  }
+}
 
 /** A missing receipt permits an attempt. A corrupt one must not. */
 export async function readMovePresentationReceipt(root: string, key: MoveKey): Promise<PresentationState | null> {

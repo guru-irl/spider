@@ -68,6 +68,7 @@ const boundedLine = bytes => v => str(v) && utf8Size(v) <= bytes && !/[\u0000-\u
 const exactShape = (v, fields) => shape(v, fields) && Object.keys(v).every(key => Object.hasOwn(fields, key));
 const optional = check => v => v === undefined || check(v);
 export const MOVE_PROGRESS_LIMIT = 64;
+export const MOVE_ELAPSED_MS_LIMIT = 604_800_000;
 const moveId = v => typeof v === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(v);
 const moveLabel = v => boundedLine(160)(v) && !/[\p{Cf}]/u.test(v);
 const moveCode = v => typeof v === 'string' && /^[a-z][a-z0-9-]{0,63}$/.test(v);

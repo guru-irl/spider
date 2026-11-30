@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { MOVE_PROGRESS_LIMIT, type MoveProgress } from "../../../herdr/assets/shared/feed.js";
+import { MOVE_ELAPSED_MS_LIMIT, MOVE_PROGRESS_LIMIT, type MoveProgress } from "../../../herdr/assets/shared/feed.js";
 import type { Clock } from "../contracts";
 import { completedMovePhases, moveMachineLabel, phaseForStep, unknownMachine, type RelocateProgressObserver } from "./move-progress";
 import type { SettledRelocateOutcome } from "./relocate";
 import type { SessionStatus } from "./session-stop-types";
 import type { MovingHome, RelocateHome, RelocateRequest, SessionId, StoppedHome } from "./types";
 
+export const MOVE_PROGRESS_ELAPSED_MS_LIMIT: number = MOVE_ELAPSED_MS_LIMIT;
 const HEARTBEAT_MS = 2_000, RESULT_TTL_MS = 10 * 60_000, MAX_RECENT = 32;
 const realClock: Clock = { now: Date.now, later(ms, fn) {
   const timer = setTimeout(fn, ms); timer.unref();
@@ -90,7 +91,7 @@ export function createSessionOperations({ clock = realClock, monotonicNow = () =
         let cancelHeartbeat: (() => void) | undefined;
         const publish = (update: Partial<MoveProgress> = {}) => {
           progress = { ...progress, ...update, revision: progress.revision + 1, updatedAt: clock.now(),
-            elapsedMs: began === null ? null : Math.max(0, monotonicNow() - began) };
+            elapsedMs: began === null ? null : Math.min(MOVE_PROGRESS_ELAPSED_MS_LIMIT, Math.floor(Math.max(0, monotonicNow() - began))) };
           pending.set(requestId, progress);
         };
         const clearStep = () => {

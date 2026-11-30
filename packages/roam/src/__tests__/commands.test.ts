@@ -14,6 +14,7 @@ const controls = [
   ["status", ["roam", "status"]], ["sync", ["roam", "sync"]], ["enable", ["roam", "enable"]], ["disable", ["roam", "disable"]],
   ["provision", ["roam", "provision", "box-1.invalid"]], ["doctor", ["roam", "doctor"]],
   ["forget", ["roam", "forget", "box-1.invalid", "--confirm", `destroyed ${BOX}`]],
+  ["remove", ["roam", "remove", "box-1.invalid", "--from", BOX]],
   ["stop", ["roam", "stop", "session-a"]], ["start", ["roam", "start", "session-a"]],
   ["repo map", ["roam", "repo", "map", "repo-a", "/fixture/repo"]],
   ["memory tag", ["roam", "memory", "tag", "global", "memory-a", "all"]],
@@ -28,7 +29,7 @@ it.each(controls)("parses %s with and without JSON", (_name, argv) => {
   expect(parsePublicControl([...argv, "--json"])).toEqual(parsePublicControl(argv));
 });
 it.each(controls)("disabled %s follows the amended user-control policy", (name, argv) => {
-  const allowed = ["status", "doctor", "enable", "disable", "provision", "forget"].includes(name);
+  const allowed = ["status", "doctor", "enable", "disable", "provision", "forget", "remove"].includes(name);
   expect(controlRefusal(parsePublicControl(argv)!, config(false))).toBe(allowed ? null : "roaming-disabled");
 });
 it.each(controls)("box %s follows the local-only policy", (name, argv) => {
@@ -46,6 +47,30 @@ it.each([
   ["recover", "move-a"], ["cancel", "move-a"], ["claim", "session-a", "mac"],
 ].flatMap(args => [args, [...args, "--json"]]))("does not parse the retired control %j", (...args) => {
   expect(parsePublicControl(["roam", ...args])).toBeNull();
+});
+
+it("parses one exact forgotten-peer removal request", () => {
+  expect(parsePublicControl(["roam", "remove", "Build-Box", "--yes", "--from", BOX, "--operation-id", "remove-a", "--json"]))
+    .toEqual({ kind: "remove", alias: "Build-Box", from: BOX, operationId: "remove-a", yes: true });
+});
+
+it.each([
+  [], ["--from"], ["--from", "box-1"], ["--from", "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA"],
+  ["--from", "00000000-0000-1000-8000-000000000002"], ["--from", BOX, "--from", BOX], ["--from", BOX, "--operation-id"],
+  ["--from", BOX, "--operation-id", "../id"], ["--from", BOX, "--operation-id", "a", "--operation-id", "b"],
+  ["--from", BOX, "--unknown"], ["--from", BOX, "--yes", "--yes"], ["--from", BOX, "--json", "--json"],
+])("rejects malformed peer removal flags %j", (...flags) => {
+  expect(parsePublicControl(["roam", "remove", "box-1", ...flags])).toBeNull();
+});
+
+it("exposes only the removal alias and UUID in the value", () => {
+  const base = { code: 0 as const, reason: "peer-removed", operationId: "remove-a", home: null, epoch: null, repairCommand: null };
+  expect(safeControlOutcome({ ...base, value: { alias: "box-1", machineId: BOX, hosted: true, terminal: "private-result" } }, "removal"))
+    .toEqual({ ...base, value: { alias: "box-1", machineId: BOX } });
+  expect(safeControlOutcome({ ...base, operationId: "not/an/id", value: { alias: "bad alias", machineId: BOX } }, "removal"))
+    .toEqual({ ...base, operationId: "", value: null });
+  expect(safeControlOutcome({ ...base, code: 1, reason: "peer-mismatch", value: { alias: "box-1", machineId: BOX } }, "removal").value)
+    .toBeNull();
 });
 
 it("parses an explicit core-pin replacement once", () => {

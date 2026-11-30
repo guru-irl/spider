@@ -1,18 +1,20 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { chmodSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { openDbAt } from "@spider/db-core";
+import { openDb, openDbAt } from "@spider/db-core";
 import { HerdrError } from "@spider/herdr/client/parse";
 import { testTmpDir } from "@spider/intercom/test-support";
 import { parseV0AgentReply, parseV0AgentRequest, parseV0BrokerReply, parseV0RelayAgentRequest, V0_ASK_MAX_MS, V0_INTERCOM_BYTES, V0_INTERCOM_MS, type V0AgentRequest, type V0BrokerOp, type V0Endpoint, type V0Reply, type V0RouteResult, type V0Text } from "@spider/intercom/roam-v0";
 import type { LocalSessionInfo, RemoteSessionInfo } from "@spider/intercom/types";
+import type { RelaySubmit } from "@spider/intercom/relay-protocol";
 import { DEFAULT_LIMITS, type CallOptions, type Peer, type Transport } from "../contracts";
 import { main } from "../cli";
 import { openJournal } from "../journal";
 import { localRelayDiagnostics } from "../local-diagnostics";
-import { createV0Intercom, hasV0IntercomConfig } from "../relocate/intercom";
+import { createV0Intercom, createV0RelayForwarder, hasV0IntercomConfig } from "../relocate/intercom";
 import { readV0Routes } from "../relocate/intercom-routes";
 import { readLocalIdentity } from "../runtime";
+import { revokeMachine } from "../revocation";
 import * as homesApi from "../relocate/home";
 
 const MAC = "11111111-1111-4111-8111-111111111111";
@@ -55,6 +57,12 @@ function peer(machineId: string, name: string, fixture: { root: string; agentDir
 }
 function configure(root: string, sendTo: readonly Peer[], acceptFrom: readonly { machineId: string; alias: string }[]) {
   writeFileSync(join(root, "roam", "intercom-v0.json"), JSON.stringify({ version: 1, sendTo, acceptFrom }), { mode: 0o600 });
+}
+function forgetPeer(root: string, machineId: string) {
+  const file = join(root, "roam", "journal.db");
+  openJournal(file);
+  const db = openDb(file);
+  try { revokeMachine(db, machineId); } finally { db.close(); }
 }
 function addHome(root: string, sessionId: string, machineId: string, epoch = 1) {
   const db = openDbAt(join(root, "spider.db"), "global");
@@ -305,6 +313,38 @@ describe("roaming v0 intercom", () => {
     expect(() => readV0Routes(hub.root, config)).toThrow("Invalid intercom configuration");
     write({ version: 1, sendTo, acceptFrom: [] });
     expect(readV0Routes(hub.root, config).sendTo.map(peer => peer.alias)).toEqual(aliases);
+  });
+
+  it("drops a forgotten UUID from the version 2 hub direct route list", () => {
+    const hub = machineFixture(MAC), forgotten = peer(BOX, "box", boxFixture()), active = peer(OTHER, "active", machineFixture(OTHER));
+    vi.stubEnv("PI_CODING_AGENT_DIR", undefined);
+    writeFileSync(join(hub.root, "roam", "intercom-v0.json"), JSON.stringify({ version: 2, sendTo: [forgotten, active], acceptFrom: [] }));
+    const config = readLocalIdentity(hub.root);
+    expect(readV0Routes(hub.root, config).sendTo).toEqual([forgotten, active]);
+    forgetPeer(hub.root, BOX);
+    expect(readV0Routes(hub.root, config).sendTo).toEqual([active]);
+  });
+
+  it("drops a forgotten UUID from the version 2 hub relay accept list", async () => {
+    const hub = machineFixture(MAC);
+    vi.stubEnv("PI_CODING_AGENT_DIR", undefined);
+    writeFileSync(join(hub.root, "roam", "intercom-v0.json"), JSON.stringify({ version: 2, sendTo: [],
+      acceptFrom: [{ machineId: BOX, alias: "box" }], relays: [MAC] }));
+    const deliveries: string[] = [];
+    const forward = createV0RelayForwarder(hub.root, { async broker(_directory, op) {
+      if (op.kind === "lookup") return { kind: "matches", targets: [aliceEndpoint] };
+      if (op.kind !== "deliver") throw new Error("Unexpected broker request");
+      deliveries.push(op.message.id);
+      return { kind: "socket_delivered", id: op.message.id };
+    } });
+    const submit: RelaySubmit = { type: "submit", kind: "reply", replyTo: "hub-ask", from: { ...ben, machineId: BOX },
+      target: { machineId: MAC, selector: { by: "id", value: "alice" }, homeEpoch: 1 }, message };
+    expect(await forward(submit)).toMatchObject({ attempted: true, outcome: { kind: "socket_delivered", id: message.id } });
+    expect(deliveries).toEqual([message.id]);
+    forgetPeer(hub.root, BOX);
+    expect(await forward({ ...submit, message: { ...message, id: "after-forget" } })).toMatchObject({ attempted: false,
+      outcome: { kind: "refused", code: "unauthorized" } });
+    expect(deliveries).toEqual([message.id]);
   });
 
   it("rejects case-folded duplicate aliases in a direct hub route file", () => {

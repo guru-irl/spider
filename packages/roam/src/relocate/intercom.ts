@@ -16,7 +16,7 @@ import {
 import type { LocalSessionInfo } from "@spider/intercom/types";
 import { DEFAULT_LIMITS, type Peer, type RoamConfig, type Transport } from "../contracts";
 import { isMachineId } from "../machine-id";
-import { PeerRouteJournalError } from "../peer-publication";
+import { filterRevokedHubPeers, PeerRouteJournalError } from "../peer-publication";
 import { readLocalIdentity } from "../runtime";
 import { createTransport } from "../transport";
 import { createHomeStore } from "./home";
@@ -541,13 +541,16 @@ function createV0AgentReceiver(root: string, broker: typeof requestV0Broker) {
     let configured: V0Routes;
     try { configured = readV0Routes(root, config); } catch (error) { return envelope(refused(routeReadRefusal(error))); }
     const thread = wire.version === 2 ? wire.thread : undefined;
+    let acceptFrom = configured.acceptFrom;
     if (wire.version === 2) {
       if (configured.version !== 2 || wire.relayId !== null && !configured.relays.includes(wire.relayId)) return envelope(refused("unauthorized"));
       // A hub may validate a reply delivered by its own relay. No exec route to the hub is opened.
       if (config.role === "hub" && !(thread?.kind === "reply" && wire.relayId === config.machineId && onDeliveryHandOff))
         return envelope(refused("reply-only"));
+      try { acceptFrom = filterRevokedHubPeers(root, config, acceptFrom); }
+      catch (error) { return envelope(refused(routeReadRefusal(error))); }
     }
-    const source = configured.acceptFrom.find(peer => peer.machineId === request.from.machineId);
+    const source = acceptFrom.find(peer => peer.machineId === request.from.machineId);
     if (!source) return envelope(refused("unauthorized"));
     try {
       const code = await bounded(deliveryDeadline, signal, () => withHomes(root, config, async homes => {

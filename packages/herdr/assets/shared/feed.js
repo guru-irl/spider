@@ -67,6 +67,29 @@ function utf8Size(text) {
 const boundedLine = bytes => v => str(v) && utf8Size(v) <= bytes && !/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(v);
 const exactShape = (v, fields) => shape(v, fields) && Object.keys(v).every(key => Object.hasOwn(fields, key));
 const optional = check => v => v === undefined || check(v);
+export const MOVE_PROGRESS_LIMIT = 64;
+const moveId = v => typeof v === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(v);
+const moveLabel = v => boundedLine(160)(v) && !/[\p{Cf}]/u.test(v);
+const moveCode = v => typeof v === 'string' && /^[a-z][a-z0-9-]{0,63}$/.test(v);
+const movePhases = ['preparing', 'stopping', 'copying', 'starting'];
+const moveSet = allowed => v => Array.isArray(v) && v.length <= allowed.length && v.every(one(allowed)) && new Set(v).size === v.length;
+const moveDuration = v => num(v) && v >= 0;
+export const isMoveProgress = v => exactShape(v, {
+  sessionId: moveId, requestId: moveId, moveId: nullable(moveId),
+  state: one(['queued', 'active', 'interrupted', 'settled']), revision: count, updatedAt: count,
+  sourceLabel: moveLabel, destinationLabel: moveLabel, startedAt: nullable(count),
+  phase: nullable(one([...movePhases, 'done'])), phaseStartedAt: nullable(count),
+  step: optional(moveCode), stepStartedAt: optional(count), completedPhases: moveSet(movePhases), elapsedMs: nullable(moveDuration),
+  expectedDurationMs: optional(v => moveDuration(v) && v > 0), estimateSampleCount: optional(count),
+  outcome: nullable(one(['relocated', 'undone', 'failed'])), finishedAt: optional(count), reasonCode: optional(moveCode),
+  availability: v => exactShape(v, { state: one(['unknown']) }) || exactShape(v, { state: one(['running', 'stopped']), machineLabel: moveLabel, homeEpoch: count }),
+  recoveryActions: optional(moveSet(['retry-same-route', 'undo-to-source'])),
+}) && (v.step === undefined) === (v.stepStartedAt === undefined) && (v.outcome === null) === (v.finishedAt === undefined);
+const moveCollection = value => {
+  if (!obj(value)) return null;
+  const rows = Object.entries(value);
+  return rows.length <= MOVE_PROGRESS_LIMIT && rows.every(([id, row]) => isMoveProgress(row) && row.sessionId === id) ? value : null;
+};
 const needs = optional(v => exactShape(v, {
   openDecisions: n => count(n) && n <= 9999,
   waiting: bool,
@@ -172,7 +195,9 @@ export function createFeedReader(config, ports) {
           if (entry.ownerLive === true) liveOwners.add(entry.source);
         }
         for (const error of snapshot.errors) if (typeof error?.source !== 'string' || typeof error.message !== 'string') throw new Error('Invalid feed snapshot');
-        cache = next; failures = 0; retryAt = 0; return { feeds, errors: snapshot.errors, ...(options.ownerTerminals ? { liveOwners } : {}) };
+        const moves = moveCollection(snapshot.moves);
+        cache = next; failures = 0; retryAt = 0;
+        return { feeds, errors: snapshot.errors, ...(options.ownerTerminals ? { liveOwners } : {}), ...(moves ? { moves } : {}) };
       } catch (error) {
         if (connection === target) {
           connection = null;

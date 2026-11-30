@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { join, resolve } from "node:path";
-import { openDbAt, type Db } from "@spider/db-core";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { bindSession, openDbAt, type Db } from "@spider/db-core";
 import { recordLocation } from "@spider/db-core/roam/catalog";
+import { writeLocal } from "@spider/db-core/roam/local-state";
+import { roamReplicaPath } from "@spider/db-core/roam/reads";
 import { resolveControlSession } from "../commands";
 import { lookupExactRelocateSession, v0SessionCatalog } from "../relocate/session-catalog";
 
@@ -23,6 +25,8 @@ vi.mock("@spider/db-core/roam/reads", async importOriginal => {
   } };
 });
 
+const machine = "11111111-1111-4111-8111-111111111111";
+const otherMachine = "22222222-2222-4222-8222-222222222222";
 const roots: string[] = [];
 const dbs: Db[] = [];
 afterEach(() => {
@@ -36,14 +40,16 @@ function fixture() {
   const root = mkdtempSync(join(resolve(".spider/scratch"), "catalog-"));
   roots.push(root);
   const global = openDbAt(join(root, "global.db"), "global");
+  global.prepare("UPDATE roam_meta SET machine_id=? WHERE id=1").run(machine);
   dbs.push(global);
   return { root, global };
 }
-function addProject(global: Db, root: string, key: string, rows: Array<{ id: string; name: string | null }>) {
-  const dir = join(root, key); mkdirSync(dir);
-  const path = join(dir, "project.db");
+function addProject(global: Db, root: string, key: string, rows: Array<{ id: string; name: string | null }>, origin = machine) {
+  const dir = join(root, key); mkdirSync(join(dir, ".spider"), { recursive: true });
+  const path = join(dir, ".spider", "project.db");
   const project = openDbAt(path, "worktree");
-  for (const row of rows) project.prepare("INSERT INTO sessions(id,name,started_at) VALUES (?,?,?)").run(row.id, row.name, 1);
+  project.prepare("UPDATE roam_meta SET machine_id=? WHERE id=1").run(machine);
+  for (const row of rows) project.prepare("INSERT INTO sessions(id,name,started_at,origin_machine) VALUES (?,?,?,?)").run(row.id, row.name, 1, origin);
   project.close();
   global.prepare("INSERT INTO projects(project_key,real_path,db_path,created_at,last_seen_at) VALUES (?,?,?,?,?)")
     .run(dir, dir, path, 1, 1);
@@ -83,5 +89,113 @@ describe("exact relocation session catalog lookup", () => {
     expect(resolveControlSession("session-a", v0SessionCatalog(global).sessions)).toEqual({ reason: "ambiguous-session", candidates: ["session-alpha", "session-alt"] });
     expect(lookupExactRelocateSession(global, "session-not-registered-123456")).toBeNull();
     expect(resolveControlSession("session-not-registered-123456", v0SessionCatalog(global).sessions)).toEqual({ reason: "session-not-found", candidates: [] });
+  });
+
+  it("finds an unhomed exact ID using one verified registered project", () => {
+    const { root, global } = fixture();
+    const project = addProject(global, root, "bound", [{ id: "local-session", name: "fresh" }]);
+    addProject(global, root, "collision", [{ id: "other-session", name: "local-session" }]);
+    bindSession(global, "local-session", project.dir);
+    reads.files.length = 0; reads.inventoryFiles.length = 0;
+    expect(lookupExactRelocateSession(global, "local-session")).toEqual({ sessionId: "local-session" });
+    expect(reads.files).toEqual([project.path]);
+    expect(reads.inventoryFiles).toEqual([]);
+    expect(resolveControlSession("local-session", v0SessionCatalog(global).sessions)).toEqual({ sessionId: "local-session" });
+  });
+
+  it("falls back for a stale or unsafe registration hint", () => {
+    for (const scenario of ["missing", "no-registration", "wrong-machine", "wrong-origin", "wrong-schema", "wrong-key", "malformed-key", "name", "no-row", "unsafe"] as const) {
+      const { root, global } = fixture();
+      const project = addProject(global, root, "bound", scenario === "name"
+        ? [{ id: "local-session-extended", name: "local-session" }, { id: "another", name: "local-session" }]
+        : scenario === "no-row" ? [] : [{ id: "local-session", name: "fresh" }], scenario === "wrong-origin" ? otherMachine : machine);
+      let registeredPath = project.path;
+      if (scenario === "missing") registeredPath = join(root, "missing", "project.db");
+      if (scenario === "unsafe") { registeredPath = join(root, "unsafe.db"); symlinkSync(project.path, registeredPath); }
+      if (registeredPath !== project.path) global.prepare("UPDATE projects SET db_path=? WHERE project_key=?").run(registeredPath, project.dir);
+      if (scenario === "wrong-machine" || scenario === "wrong-schema" || scenario === "wrong-key" || scenario === "malformed-key") {
+        const db = openDbAt(project.path, "worktree");
+        if (scenario === "wrong-machine") db.prepare("UPDATE roam_meta SET machine_id=? WHERE id=1").run(otherMachine);
+        if (scenario === "wrong-key" || scenario === "malformed-key") db.prepare("UPDATE roam_meta SET store_key=? WHERE id=1").run(scenario === "wrong-key" ? "repo:wrong" : "worktree:bad");
+        if (scenario === "wrong-schema") db.pragma("user_version = 13");
+        db.close();
+      }
+      bindSession(global, "local-session", project.dir);
+      if (scenario === "no-registration") global.prepare("DELETE FROM projects WHERE project_key=?").run(project.dir);
+      const registrations = global.prepare("SELECT * FROM projects").all();
+      const bindings = global.prepare("SELECT * FROM session_bindings").all();
+      const storeBytes = readFileSync(project.path);
+      reads.files.length = 0; reads.inventoryFiles.length = 0;
+      expect(lookupExactRelocateSession(global, "local-session"), scenario).toBeNull();
+      expect(reads.files, scenario).toEqual(scenario === "no-registration" ? [] : [registeredPath]);
+      expect(reads.inventoryFiles, scenario).toEqual([]);
+      expect(readFileSync(project.path), scenario).toEqual(storeBytes);
+      expect(global.prepare("SELECT * FROM projects").all(), scenario).toEqual(registrations);
+      expect(global.prepare("SELECT * FROM session_bindings").all(), scenario).toEqual(bindings);
+      if (scenario === "missing") expect(existsSync(registeredPath)).toBe(false);
+      if (scenario === "unsafe") {
+        expect(() => v0SessionCatalog(global)).toThrowError(expect.objectContaining({ code: "STORE_PATH_SYMLINK" }));
+      } else {
+        const catalog = v0SessionCatalog(global);
+        expect(catalog.skippedProjectDbs, scenario).toBe(scenario === "missing" ? 1 : 0);
+        const result = resolveControlSession("local-session", catalog.sessions);
+        if (scenario === "missing" || scenario === "no-registration" || scenario === "no-row") expect(result).toEqual({ reason: "session-not-found", candidates: [] });
+        else if (scenario === "name") expect(result).toEqual({ reason: "ambiguous-session", candidates: ["another", "local-session-extended"] });
+        else expect(result).toEqual({ sessionId: "local-session" });
+      }
+    }
+  });
+
+  it("keeps exact hits bounded as the catalog grows", () => {
+    for (const size of [0, 256]) {
+      const { root, global } = fixture();
+      const project = addProject(global, root, "bound", [{ id: "bound-id", name: "bound" }]);
+      addProject(global, root, "neighbor", [{ id: "unindexed-session", name: "unindexed" }, { id: "unindexed-session-long", name: "bound-id" }]);
+      addProject(global, root, "collision", [{ id: "other", name: "unindexed-session" }]);
+      bindSession(global, "bound-id", project.dir);
+      recordLocation(global, { sessionId: "located-id", stores: ["global"], home: null });
+      const register = global.prepare("INSERT INTO projects(project_key,real_path,db_path,created_at,last_seen_at) VALUES (?,?,?,?,?)");
+      for (let i = 0; i < size; i++) {
+        const dir = join(root, `missing-${i}`); register.run(dir, dir, join(dir, "project.db"), 1, 1);
+      }
+      for (const key of ["worktree:fixture:one", "worktree:fixture:two"] as const) {
+        const path = roamReplicaPath(global, key); mkdirSync(dirname(path), { recursive: true });
+        const replica = openDbAt(path, "worktree");
+        replica.prepare("UPDATE roam_meta SET machine_id=?,store_key=? WHERE id=1").run(machine, key);
+        replica.prepare("INSERT INTO sessions(id,name,started_at,origin_machine) VALUES (?,?,?,?)").run(`replica-${key}`, null, 1, machine);
+        replica.close();
+      }
+      const projectDb = openDbAt(project.path, "worktree");
+      projectDb.prepare("UPDATE roam_meta SET store_key=? WHERE id=1").run("worktree:fixture:bound");
+      global.prepare("INSERT INTO roam_workspace_maps(repo_key,workspace_id,path) VALUES (?,?,?)")
+        .run("fixture", "bound", project.dir);
+      writeLocal(global, "mapping-redirect", "worktree:fixture:bound", project.path);
+      const plans = [
+        global.prepare("EXPLAIN QUERY PLAN SELECT worktree_root FROM session_bindings WHERE session_id = ?").all("bound-id"),
+        global.prepare("EXPLAIN QUERY PLAN SELECT db_path FROM projects WHERE project_key = ?").all(project.dir),
+        projectDb.prepare("EXPLAIN QUERY PLAN SELECT id,origin_machine FROM sessions WHERE id = ?").all("bound-id"),
+      ] as Array<Array<{ detail: string }>>;
+      expect(plans.every(plan => plan.some(row => /SEARCH.*USING.*(?:INDEX|INTEGER PRIMARY KEY)/i.test(row.detail)))).toBe(true);
+      projectDb.close();
+      const boundReplica = roamReplicaPath(global, "worktree:fixture:bound");
+      copyFileSync(project.path, boundReplica);
+      expect(readFileSync(boundReplica)).toEqual(readFileSync(project.path));
+      reads.files.length = 0; reads.inventoryFiles.length = 0;
+      expect(lookupExactRelocateSession(global, "located-id")).toEqual({ sessionId: "located-id" });
+      const locationOpens = reads.files.length + reads.inventoryFiles.length;
+      expect(locationOpens).toBe(0);
+      reads.files.length = 0; reads.inventoryFiles.length = 0;
+      expect(lookupExactRelocateSession(global, "bound-id")).toEqual({ sessionId: "bound-id" });
+      const hintOpens = reads.files.length + reads.inventoryFiles.length;
+      expect(hintOpens).toBe(1);
+      reads.files.length = 0; reads.inventoryFiles.length = 0;
+      expect(lookupExactRelocateSession(global, "unindexed-session")).toBeNull();
+      expect(reads.files).toEqual([]);
+      expect(reads.inventoryFiles).toEqual([]);
+      const catalog = v0SessionCatalog(global);
+      expect(catalog.skippedProjectDbs).toBe(size);
+      expect(resolveControlSession("unindexed-session", catalog.sessions)).toEqual({ sessionId: "unindexed-session" });
+      expect(resolveControlSession("unindexed-s", catalog.sessions)).toEqual({ reason: "ambiguous-session", candidates: ["unindexed-session", "unindexed-session-long"] });
+    }
   });
 });

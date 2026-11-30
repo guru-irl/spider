@@ -60,6 +60,7 @@ const ICONS = {
   select: { text: "▸", nerd: "▸" },
   arrowLeft: { text: "←", nerd: "←" },
   prompt: { text: "❯", nerd: "❯" },
+  execPrompt: { text: "$", nerd: "$" },
   decision: { text: "⚖", nerd: "\u{F24E} " },
   status: { text: "≡", nerd: "\u{EDA6} " },
   pending: { text: "><", nerd: "\u{F051F} " },
@@ -82,14 +83,14 @@ const TOOL_CARD_NERD_ICONS: ReadonlyMap<string, string> = new Map([
   ["index", "\uF1C0"], // database
   ["import", "\uEE38"], // file-import
   ["message", "\uF1D8"], // paper plane
-  ["intercom", "\uF086"], ["contact_supervisor", "\uF086"], // comments
+  ["intercom", "\uEFC0"], ["contact_supervisor", "\uEFC0"], // walkie-talkie
   ["notify", "\uF0F3"], // bell
   ["kill", "\uF04D"], // stop
   ["loop", "\uF017"], ["schedule", "\uF017"], // clock
   ["control", "\uF1DE"], // sliders
   ["skill", "\uF02D"], // book
   ["status", ICONS.status.nerd.trimEnd()], // route
-  ["organism", "\uF0C3"], // flask
+  ["organism", "\u{F061A}"], // chip
   ["escalation", "\u{F12BD}"], // md-stairs-up
 ]);
 
@@ -97,7 +98,7 @@ export const CARD_TITLE_ICON_WIDTH = 2;
 
 /** One glyph plus one pad cell, even for ASCII and text icons. */
 export function cardTitleIcon(style: IconStyle | undefined, tool: string): string {
-  const glyph = tool === "exec" ? "$" : tool === "command" ? "/"
+  const glyph = tool === "exec" ? icon(style, "spider").trimEnd() : tool === "command" ? "/"
     : tool === "ask" ? icon(style, "decision").trimEnd()
     : (style === "nerd" ? TOOL_CARD_NERD_ICONS.get(tool) : undefined) ?? ICONS.active.text;
   return `${glyph} `;

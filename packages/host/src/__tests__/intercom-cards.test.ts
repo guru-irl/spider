@@ -55,13 +55,13 @@ const remote = { remote: true, id: "remote-session", address: { sessionId: "remo
 const message = { id: "msg-id", timestamp: 0, replyTo: "parent-id", provenance: { type: "extension_outbox", extensionId: "ext-id", extensionName: "Notifier", requestId: "req-id" }, content: { text: "First line\nSecond line", attachments: [{ type: "snippet", name: "note.txt", content: "details" }] } };
 
 describe.each(["text", "nerd"] as const)("registered intercom cards in %s style", style => {
-  const titleIcon = style === "nerd" ? "\uF086  " : "◆  ";
-  const success = style === "nerd" ? "\u{F012C}  " : "✓ ";
-  const failure = style === "nerd" ? "\u{F0156}  " : "× ";
-  const warning = style === "nerd" ? "\u{F002A}  " : "▲ ";
+  const titleIcon = style === "nerd" ? "\uEFC0  " : "◆  ";
+  const success = style === "nerd" ? "\u{F012C}  " : "✓  ";
+  const failure = style === "nerd" ? "\u{F0156}  " : "×  ";
+  const warning = style === "nerd" ? "\u{F002A}  " : "▲  ";
   const indent = "    ";
   const toolIndent = indent.slice(1);
-  const resultIndent = style === "nerd" ? "   " : "  ";
+  const resultIndent = "   ";
 
   it("renders send, ask, reply, and list calls with a bold title", async () => {
     const h = await fixture(style);
@@ -71,7 +71,7 @@ describe.each(["text", "nerd"] as const)("registered intercom cards in %s style"
     }
     expect(call(tool, { action: "list" })).toBe(`${titleIcon}intercom · list`);
     const title = call(tool, { action: "send", to: "planner" }, marked);
-    expect(title).toContain(`<toolTitle>${style === "nerd" ? "\uF086 " : "◆ "}</toolTitle>`);
+    expect(title).toContain(`<toolTitle>${style === "nerd" ? "\uEFC0 " : "◆ "}</toolTitle>`);
     expect(title).toContain("<bold>intercom</bold>");
     expect(title).toContain("<muted>send → planner</muted>");
   });
@@ -141,7 +141,7 @@ describe.each(["text", "nerd"] as const)("registered intercom cards in %s style"
     const before = structuredClone(value);
     expect(result(tool, value, "send")).toBe(`${success}Message sent to planner\n${resultIndent}second line`);
     expect(result(tool, { content: [{ type: "text", text: "not delivered" }], details: { delivered: false } }, "send")).toBe(`${failure}not delivered`);
-    expect(result(tool, value, "list", false, true)).toBe("Intercom working...");
+    expect(result(tool, value, "list", false, true)).toBe("   Intercom working...");
     expect(value).toEqual(before);
   });
 
@@ -299,7 +299,7 @@ describe.each(["text", "nerd"] as const)("registered intercom cards in %s style"
     expect(call(tool, { reason: "need_decision", message: "please decide" })).toBe(`${titleIcon}contact_supervisor · need_decision → planner\n${toolIndent}please decide`);
     const warningResult = { content: [{ type: "text", text: "Reply from supervisor:\nUse stable API" }], details: { structuredReplyParseError: "invalid" } };
     expect(result(tool, warningResult, "contact_supervisor")).toBe(`${warning}Reply from supervisor:\n${resultIndent}Use stable API\n${resultIndent}Structured reply parse issue: invalid`);
-    expect(result(tool, warningResult, "contact_supervisor", false, true)).toBe("Waiting for supervisor...");
+    expect(result(tool, warningResult, "contact_supervisor", false, true)).toBe("   Waiting for supervisor...");
   });
 
   it("keeps correlation IDs out of expanded reply hints", async () => {
@@ -327,7 +327,7 @@ describe.each(["text", "nerd"] as const)("registered intercom cards in %s style"
       for (const text of ["First line", "Second line", "To reply: intercom reply", "Attachment: note.txt", "Via extension: Notifier", "In reply to a message"]) expect(expanded).toContain(`${indent}${text}`);
       expect(expanded.join("\n")).not.toMatch(/msg-id|parent-id|ext-id|req-id|[╭╮╰╯│]/);
       const styledTitle = messageLines(render({ details }, { expanded: false }, marked))[0];
-      expect(styledTitle).toContain(`<toolTitle>${style === "nerd" ? "\uF086 " : "◆ "}</toolTitle>`);
+      expect(styledTitle).toContain(`<toolTitle>${style === "nerd" ? "\uEFC0 " : "◆ "}</toolTitle>`);
       expect(styledTitle).toContain("<bold>intercom</bold>");
       expect(details).toEqual(before);
     }
@@ -378,13 +378,13 @@ it("draws half edges in the custom-message color without a filled edge row", asy
 it.each(["nerd", "text"] as const)("puts the %s intercom icon inside a themed title pill in both directions", async style => {
   const h = await fixture(style);
   const theme = accentFixtureTheme();
-  const glyph = style === "nerd" ? "\uF086" : "◆";
-  const pill = theme.style(` ${glyph} intercom `, { fg: parseColor("#101012"), bg: theme.colors.dim, bold: true });
+  const glyph = style === "nerd" ? "\uEFC0" : "◆";
+  const paint = { fg: parseColor("#101012"), bg: theme.colors.dim, bold: true };
   const tool = h.tools.find(tool => tool.name === "intercom");
-  expect(call(tool, { action: "list" }, theme)).toContain(pill);
+  expect(call(tool, { action: "list" }, theme)).toContain(theme.style(`${glyph}  intercom `, paint));
   const render = h.renderers.get("intercom_message")!;
   const title = messageLines(render({ details: { from: local, message } }, { expanded: false }, theme))[0];
-  expect(title).toContain(pill.slice(0, -"\x1b[39m".length));
+  expect(title).toContain(theme.style(` ${glyph}  intercom `, paint).slice(0, -"\x1b[39m".length));
 });
 
 it("uses the short hostname without changing its case", () => {
@@ -401,8 +401,8 @@ it("uses the current icon style for registered tool and incoming-message rendere
   expect(call(tool, { action: "list" })).toBe("◆  intercom · list");
   expect(messageLines(render({ details }, { expanded: false }, plain))[0]).toBe(" ◆  intercom · from ben · Desk-Mac");
   h.setStyle("nerd");
-  expect(call(tool, { action: "list" })).toBe("\uF086  intercom · list");
-  expect(messageLines(render({ details }, { expanded: false }, plain))[0]).toBe(" \uF086  intercom · from ben · Desk-Mac");
+  expect(call(tool, { action: "list" })).toBe("\uEFC0  intercom · list");
+  expect(messageLines(render({ details }, { expanded: false }, plain))[0]).toBe(" \uEFC0  intercom · from ben · Desk-Mac");
   expect(render({}, { expanded: false }, plain)).toBeUndefined();
 });
 
@@ -434,7 +434,7 @@ it("accounts for the Nerd pad cell in error and warning result widths", async ()
     const text = result(tool, value, item.tool).split("\n")[0];
     h.setStyle("nerd");
     const nerd = result(tool, value, item.tool).split("\n")[0];
-    expect(visibleWidth(nerd)).toBe(visibleWidth(text) + 1);
+    expect(visibleWidth(nerd)).toBe(visibleWidth(text));
   }
 });
 

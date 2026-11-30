@@ -28,16 +28,11 @@ Cache misses show a warning icon and `Cache miss` label. Dim details show Pi's r
 
 ## Card layout
 
-1. Pi owns the transcript spacer and the default tool box. Notification renderers return their box without another spacer. Keep both half-edges between adjacent cards, including across empty assistant turns. Remove the full spacer there so the two unpainted halves form one row of terminal background. Next to assistant text, thinking, or other plain content, keep Pi's spacer. Use Pi's `outputPad` when supplied and one column otherwise. Draw the status bar with `▖`, `▌`, and `▘` in the left half of column zero, matching the editor and queue. Leave column one blank before the content. Use `dim` for ordinary cards and running compaction, `accent` for a compaction receipt, `warning` for warning and question escalations, and `error` for blocked escalations. Exec and subagent run cards use `dim` while running, `success` on success, and `error` on failure. Cancelled or killed runs stay `dim`. Keep one cell of fill on the right by default, with no outline.
-2. Put each Spider or intercom icon and its title in the same square pill with one space on each side. The title details follow the pill. Pi and third-party tools keep their own titles. The solid pill uses bold `#101012` text on the bar color. The compaction receipt keeps its moon next to its title pill. Do not add `spider` to the title. Italics identify agent roles only, including roles in rows and overlays.
-3. Align status markers with the left content column. Align detail rows under the title text,
-   including the space between the icon and the tool name. Run cards are an exception: align all run
-   body rows, including status markers, under the title text. Align the running
-   exec status there too. Do not draw a gutter glyph.
+1. Pi owns the transcript spacer and the default tool box. Notification renderers return their box without another spacer. Keep both half-edges between adjacent cards, including across empty assistant turns. Remove the full spacer there so the two unpainted halves form one row of terminal background. Next to assistant text, thinking, or other plain content, keep Pi's spacer. Use Pi's `outputPad` when supplied and one column otherwise. Draw the status bar with `▖`, `▌`, and `▘` in the left half of column zero, matching the editor and queue. Keep column one as the gutter. A title pill may paint that cell without moving the bar. Use `dim` for ordinary cards and running compaction, `accent` for a compaction receipt, `warning` for warning and question escalations, and `error` for blocked escalations. Exec and subagent run cards use `dim` while running, `success` on success, and `error` on failure. Cancelled or killed runs stay `dim`. Keep one cell of fill on the right by default, with no outline.
+2. Put the icon and title in the same square pill. At the default Pi padding, the pill starts at cell 1, the icon at cell 2, and the label at cell 5. Keep one cell of padding after the label and one space before the title details. A pill without an icon keeps its one-cell left padding and aligns its label at cell 5. The solid pill uses bold `#101012` text on the bar color. Pi and third-party tools keep their own titles. Italics identify agent roles only.
+3. Put status markers, run arrows, and the `$` command prompt at cell 2. Start body text and wrapped lines at cell 5. The glyph and text columns stay the same in both icon styles.
 4. Leave one blank row after a Spider or intercom title if there is a body. Do not add a row to a title-only card. Keep one blank row between call details and their result, and between items such as parallel runs.
-5. Show run and session names where available. Keep internal IDs in model-facing
-   results rather than display rows. The message card falls back to the typed
-   target if the result has no name.
+5. Show run and session names where available. Intercom send and ask, and Spider message receipts, fall back to the typed target if the recipient has no known name. Keep the original target in model-facing results.
 6. Use a status icon and a color. Use the circled Nerd Font status icons only for
    todos. Other success, failure, and warning markers use the plain status icons.
 7. Use `toolErrorBg` for failures and blocked escalations. Use `toolPendingBg`
@@ -62,15 +57,12 @@ claim only their own targets and return `{ handled: true }` only there.
 The following example uses text icons. The command is bold in the UI.
 
 ```text
- $ exec
-
-    sqlite3 project.db 'SELECT seq, done, text FROM todos'
-    date '+%H:%M:%S'
-    … +6 more lines
-
- ✓ exit 0 · 4 lines
-    935|0|Check the packaging job with a fresh build directory.
-    … 3 more
+▌ ◆  exec
+▌
+▌ $  npm run check
+▌
+▌ ✓  exit 0 · 1 line
+▌    Manifest matches generated files.
 ```
 
 ### Escalation example
@@ -78,10 +70,10 @@ The following example uses text icons. The command is bold in the UI.
 The command is bold and `worker` is italic in the UI.
 
 ```text
- ◆ escalation · tia-3 · worker
-
- ▲ warning · The rebuild found two missing manifest entries. I will check
-   the packaging logs before trying another build.
+▌ ◆  escalation  tia-3 · worker
+▌
+▌ ▲  warning · The rebuild found two missing manifest entries. I will check
+▌    the packaging logs before trying another build.
 ```
 
 ### Received intercom messages
@@ -105,8 +97,7 @@ the review instruction below the summary when there is staged work.
 
 ### Compaction cards
 
-Use the moon in place of the spider logo. Align the title and body with the
-other cards, including the space between the icon and the tool name. Show the context before compaction
+Put the moon inside the title pill. Show the context before compaction
 and Pi's estimate for the summary alone as two bars on the same scale. Round to
 an eighth of a cell so a small summary does not fill a whole cell. The summary
 estimate does not include the retained conversation. Show billing in a dim row
@@ -126,9 +117,9 @@ Pills are square highlights with one space on each side and no Powerline caps. T
 
 Recall and pending entries use tint pills for categories. Preference uses `#c792ea`, convention uses `#8be9fd`, and tool-quirk uses `#ffb86c`. Failure, correction, and insight use the theme's error, warning, and success colors. Unknown categories use muted.
 
-Align recall and pending content after the widest category and indent expanded continuations under that content. Recall links and the match count are dim. Remember receipts show the status icon, category, scope, and outcome on the first row.
+Align recall and pending content after the widest category. Wrap continuations at cell 5, the card text column. Recall links and the match count are dim. Remember receipts show the status icon, category, scope, and outcome on the first row.
 
-Search uses the memory category pill for memory results and neutral muted pills for other kinds. The first sentence or line of a memory is its title. Any remaining text is the snippet. Put each snippet under its title, and highlight whole query words in the title and snippet with bold accent color. Show source paths and the result count in dim text.
+Search uses the memory category pill for memory results and neutral muted pills for other kinds. The first sentence or line of a memory is its title. Any remaining text is the snippet. Start each snippet on the card text column. Highlight whole query words in the title and snippet with bold accent color. Show source paths and the result count in dim text.
 
 ### Startup update notices
 
@@ -155,7 +146,7 @@ Direct and local routes have no route row.
 
 All UI icons come from `packages/ui/src/icons.ts`. The `text` set is the
 monochrome default. Its glyphs are present in Menlo, DejaVu Sans Mono, and
-Cascadia Code. The `nerd` set uses Nerd Font glyphs where listed below.
+Cascadia Code. The `nerd` set uses Nerd Font glyphs where listed below. Exec uses the Spider web in the title and `$` on the command row. Intercom and `contact_supervisor` use the walkie-talkie (`U+EFC0`). Organism uses the chip (`U+F061A`).
 
 Nerd Font private-use icons include one pad cell. A following separator adds a
 second space. Shared Unicode glyphs and the footer moon do not add a pad cell.
@@ -180,6 +171,7 @@ stay the same.
 | todoFailed | × U+00D7 | 󰅚 U+F015A |
 | todoPending | ○ U+25CB | 󰝦 U+F0766 |
 | prompt | ❯ U+276F | ❯ U+276F |
+| execPrompt | $ U+0024 | $ U+0024 |
 | pending | >< | 󰔟 U+F051F |
 | task | → U+2192 | 󰘍 U+F060D |
 | runTask | ↳ U+21B3 | ↳ U+21B3 |

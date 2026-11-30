@@ -1,4 +1,4 @@
-import { cardDetailIndent, fitResultLines, resultTrimmer, statusIcon } from "./types.js";
+import { CARD_TEXT_COLUMN, cardMarker, cardDetailIndent, fitResultLines, resultTrimmer, statusIcon } from "./types.js";
 import type { IndexDetails, RenderCtx } from "./types.js";
 
 /** RESULT body. The call line supplies the title; the status starts directly beneath it. */
@@ -6,7 +6,7 @@ export function renderIndexResult(details: IndexDetails, ctx: RenderCtx): string
   const { theme, width } = ctx;
   const expanded = ctx.expanded === true;
   const trim = resultTrimmer(expanded);
-  const out = [trim(` ${statusIcon(theme, "ok")} ${theme.bold(details.source)}`, width, "")];
+  const out = [trim(`${cardMarker(statusIcon(theme, "ok"))}${theme.bold(details.source)}`, width, "")];
   const counts = [`${details.chunks} chunks`, `${details.embedded} embedded`];
   if (details.skipped) counts.push(`${details.skipped} skipped`);
   out.push(trim(`${cardDetailIndent()}${theme.fg("muted", counts.join(" · "))}`, width, ""));
@@ -15,5 +15,5 @@ export function renderIndexResult(details: IndexDetails, ctx: RenderCtx): string
   for (const t of shown) out.push(trim(`${cardDetailIndent()}${theme.fg("toolOutput", t)}`, width, ""));
   const rest = items.length - shown.length;
   if (rest > 0) out.push(trim(`${cardDetailIndent()}${theme.fg("muted", `… ${rest} more`)}`, width, ""));
-  return fitResultLines(out, width, expanded, 3);
+  return fitResultLines(out, width, expanded, CARD_TEXT_COLUMN);
 }

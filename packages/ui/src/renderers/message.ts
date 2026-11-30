@@ -1,6 +1,6 @@
 import { wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { icon as uiIcon } from "../icons.js";
-import { cardDetailIndent, fitResultLines, resultTrimmer, statusIcon } from "./types.js";
+import { CARD_TEXT_COLUMN, cardMarker, cardDetailIndent, fitResultLines, resultTrimmer, statusIcon } from "./types.js";
 import type { MessageDetails, RenderCtx } from "./types.js";
 
 function arrow(verb: MessageDetails["verb"], theme: RenderCtx["theme"]): string {
@@ -28,7 +28,7 @@ export function renderMessageResult(details: MessageDetails, ctx: RenderCtx): st
     : details.delivery === "queued" ? "queued · not delivered"
     : details.delivery === "unavailable" ? "recipient unavailable"
     : details.delivered ? "delivered" : "not delivered";
-  const head = ` ${icon} ${theme.fg("muted", `${arrow(details.verb, theme)} ${target}`)} ${theme.fg("dim", "·")} ${theme.fg("muted", status)}`;
+  const head = `${cardMarker(icon)}${theme.fg("muted", `${arrow(details.verb, theme)} ${target}`)} ${theme.fg("dim", "·")} ${theme.fg("muted", status)}`;
   const out = [trim(head, width, "")];
   const body = expanded ? details.body ?? "" : (details.body ?? "").replace(/\s+/g, " ").trim();
   if (body) out.push(trim(`${cardDetailIndent()}${theme.fg("toolOutput", body)}`, width, ""));
@@ -37,13 +37,13 @@ export function renderMessageResult(details: MessageDetails, ctx: RenderCtx): st
       const lines = details.error.split("\n");
       const shown = expanded ? lines : lines.slice(0, 1);
       const rows = fitResultLines(shown.map((line, i) =>
-        `${cardDetailIndent()}${theme.fg(i === 0 ? "error" : "toolOutput", line)}`), width, true, 3);
+        `${cardDetailIndent()}${theme.fg(i === 0 ? "error" : "toolOutput", line)}`), width, true, CARD_TEXT_COLUMN);
       out.push(...(expanded ? rows : rows.slice(0, 4)));
     }
     else {
-      const lines = expanded ? details.error.split("\n") : wrapTextWithAnsi(details.error.replace(/\s+/g, " ").trim(), Math.max(1, width - 3)).slice(0, 4);
+      const lines = expanded ? details.error.split("\n") : wrapTextWithAnsi(details.error.replace(/\s+/g, " ").trim(), Math.max(1, width - CARD_TEXT_COLUMN)).slice(0, 4);
       for (const line of lines) out.push(trim(`${cardDetailIndent()}${theme.fg("toolOutput", line)}`, width, ""));
     }
   }
-  return fitResultLines(out, width, expanded, 3);
+  return fitResultLines(out, width, expanded, CARD_TEXT_COLUMN);
 }

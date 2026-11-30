@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { openDb, openDbReadOnly, type Db } from "@spider/db-core";
 import * as registry from "@spider/herdr/sessions/registry";
@@ -242,6 +242,41 @@ it("refuses peer-move-in-flight for a hub move before the home changes", async (
   f.journal.begin({ id: MOVE, kind: "relocate-v0", machineId: HUB, expectedEpoch: 1, args: {} });
   const before = state(f);
   expect((await remove(peer)).result).toMatchObject({ code: 1, reason: "peer-move-in-flight" });
+  expect(state(f)).toEqual(before);
+});
+
+it("refuses removal when the local roaming config is unavailable", async () => {
+  const f = enrollmentFixture(true);
+  unlinkSync(f.configFile);
+  expect(await remove(f.peer)).toMatchObject({ code: 1, result: { code: 1, reason: "roaming-config-unavailable" } });
+  expect(existsSync(f.configFile)).toBe(false);
+});
+
+it("refuses removal on a box with the Mac hub requirement", async () => {
+  const f = enrollmentFixture();
+  writeFileSync(join(f.root, "roam", "machine.json"), JSON.stringify({ machineId: OTHER }));
+  writeFileSync(f.configFile, JSON.stringify({ enabled: false, role: "box", machineId: OTHER, hubMachineId: HUB,
+    peers: [], coreUnit: "herdr-core.service" }));
+  const before = state(f);
+  expect(await remove(f.peer)).toMatchObject({ code: 1, result: { code: 1, reason: "mac-hub-required" } });
+  expect(state(f)).toEqual(before);
+});
+
+it("refuses removal with a version 2 route file without suggesting a retry", async () => {
+  const { f, peer } = await enrolled();
+  f.writeRoutes({ version: 2, sendTo: [peer], acceptFrom: [] });
+  const before = state(f);
+  expect(await remove(peer)).toMatchObject({ code: 1, result: { code: 1, reason: "peer-route-unsupported" }, stderr: "" });
+  expect(state(f)).toEqual(before);
+});
+
+it("refuses a conflicting legacy reservation instead of declaring removal pending", async () => {
+  const f = enrollmentFixture();
+  f.seedLegacyPeer();
+  await forget(f.peer);
+  f.writeRoutes({ version: 1, sendTo: [{ ...f.peer, node: "/home/demo/bin/other-node" }], acceptFrom: [] });
+  const before = state(f);
+  expect(await remove(f.peer)).toMatchObject({ code: 1, result: { code: 1, reason: "peer-mismatch" } });
   expect(state(f)).toEqual(before);
 });
 

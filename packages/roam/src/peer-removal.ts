@@ -63,12 +63,7 @@ function inspectRemoval(root: string, journalFile: string, operation: Operation,
           !isDeepStrictEqual(recorded.before.peer, recorded.before.route) || recorded.after.peer || recorded.after.route) return pending();
       return { kind: "resume", intent: recorded };
     }
-    let before;
-    try { before = readDirectPeerSlots(root, alias, machineId); }
-    catch (error) {
-      if (error instanceof Error && error.message === "provision-peer-state-conflict") return mismatch();
-      throw error;
-    }
+    const before = readDirectPeerSlots(root, alias, machineId);
     if (!before.peer || !isDeepStrictEqual(before.peer, before.route)) return mismatch();
     return { kind: prior ? "resume" : "new", intent: { operationId: id, alias, before, after: { peer: null, route: null } } };
   } finally { journal.close(); }
@@ -103,5 +98,16 @@ export async function removePeer(root: string, request: RemovalControl, confirm?
       reservations.finishRemoval(operation);
       return outcome(id, 0, "peer-removed", peer);
     }, { timeoutMs: 1000 });
-  } catch { return pending(); }
+  } catch (error) {
+    if (error instanceof Error) {
+      switch (error.message) {
+        case "provision-route-version-unsupported": return outcome(id, 1, "peer-route-unsupported");
+        case "provision-peer-state-conflict":
+        case "provision-enrollment-conflict":
+        case "provision-operation-arguments-changed":
+        case "provision-roster-too-large": return outcome(id, 1, "peer-mismatch");
+      }
+    }
+    return pending();
+  }
 }

@@ -135,7 +135,7 @@ Setup accepts these flags:
 
 Stock Herdr 0.1.13 already binds Cmd-F, and stock 0.1.16 and 0.1.18 bind all three keys. Setup prints no offer when no supported key is missing. Herdr 0.1.12 has no optional key offer.
 
-A custom binding on these four keys stops setup even with `--overwrite-unowned-keys`: global Cmd-T, Cmd-D, and Cmd-Shift-D, and Cmd-Shift-W in the `Spider` layout. Restore the stock binding first.
+When setup installs cross-machine pane support, a custom Cmd-Shift-W binding in the `Spider` layout stops setup even with `--overwrite-unowned-keys`. Restore the stock `pane.close` binding first.
 
 ### What setup changes
 
@@ -144,7 +144,7 @@ Setup backs up every file it replaces before the first write and records each st
 1. The `herdr.config` entry in spider's global settings, only when you pass a configuration file outside the standard location.
 2. The spider panel mod and picker, plus clones of Herdr's current `agents`, `spaces`, `pane`, `tabs`, and `workspace-chrome` mods with spider's patches applied. On Herdr 0.1.13, 0.1.16, and 0.1.18, setup also installs Spaces B's cross-machine picker, `spider-menu`, and `spider-new-menu`. On Herdr 0.1.16 and 0.1.18, the layout selects a release-specific `spider-toast`. Herdr 0.1.13 uses the stock toast.
 3. The `Spider` layout and its `spider-glass` theme. The layout places macOS traffic lights off-window and uses the `spider-chrome` clone for the brand row. The sidebar footer keeps `workspace-chrome`. It changes Herdr's base terminal padding from `[14, 12]` to `[13, 13]` pixels, uses square pane frames with equal focused and unfocused borders, and keeps custom padding. On a fresh install, setup selects `Spider` in Herdr. Herdr saves the selected name under `layout` in `<app-home>/shared.json`. Setup disables native sounds in `settings.json` without changing custom sound paths. A later sound opt-in releases that preference from setup ownership.
-4. Five terminal sequences, Cmd-P for Go to, Cmd-N for a local space, and the layout-scoped Cmd-Shift-E Send back action. On 0.1.13, 0.1.16, and 0.1.18, Cmd-T opens the machine picker for a new tab, Cmd-D for a split right, and Cmd-Shift-D for a split down. In `Spider`, Cmd-Shift-W uses spider's close confirmation for cross-machine panes. Other layouts keep native close, and Ctrl-V image paste stays unchanged. Supported native keys are offered when absent and never changed automatically. Herdr 0.1.12 keeps the native creation bindings and does not install the machine picker entry mods.
+4. Five terminal sequences, Cmd-P for **Go to**, Cmd-N for a local space, and the layout-scoped Cmd-Shift-E **Send back** action. In a local space, Cmd-T opens a tab, Cmd-D splits right, and Cmd-Shift-D splits down on this computer. In a native remote space, those stock shortcuts act on that space's machine. In `Spider`, Cmd-Shift-W uses spider's close confirmation for cross-machine panes. Other layouts keep native close, and Ctrl-V image paste stays unchanged. Setup offers supported optional native keys only when they are absent. Herdr 0.1.12 does not install the machine picker entry mods.
 5. The `dracula-plus-glass` pi theme. Only the `theme` field of the agent directory's settings file changes.
 6. Role templates generated from your global model settings.
 7. `notes = false` in the core's `config.toml`. Only the root `notes` key changes.
@@ -154,7 +154,7 @@ Setup backs up every file it replaces before the first write and records each st
 11. A private `herdr/sessions` folder under `<globalRoot>`, where each session publishes the state that the panel and the sidebar read. Rollback leaves this folder in place.
 12. A private pane endpoint in `<globalRoot>/herdr/endpoints/`. Setup names the file by its SHA-256 digest and records it in `<globalRoot>/herdr/installation.json`. Rebuilding `dist/` does not remove this copy.
 
-On Herdr 0.1.13, 0.1.16, and 0.1.18, setup verifies the release's complete Spaces A result, applies all B records, and then adds notification hooks. It checks B's input, output, and record digests before writing any files or keys. A stale source, changed output, or missing record stops setup rather than installing a partial picker. The pane split controls, tab `+`, terminal context-menu split actions, and new-menu terminal and agent choices all use the machine picker. `--decline-native-keys` does not disable B or its Cmd-T, Cmd-D, and Cmd-Shift-D bindings.
+On Herdr 0.1.13, 0.1.16, and 0.1.18, setup verifies the release's complete Spaces A result, applies all B records, and then adds notification hooks. It checks B's input, output, and record digests before writing any files or keys. A stale source, changed output, or missing record stops setup rather than installing a partial picker.
 
 On the Mac hub, click a managed agent pane's machine pill to move the session to another configured machine. With roaming enabled, a running session also offers **Stop** and **Stop now**. A confirmed stopped session on a box offers **Start**. If Herdr removes the pane after a confirmed box Stop, you can still choose **Start** in the open menu. These actions change the session, not just its terminal pane. If the pill reports an unknown outcome, run `spider roam doctor` before trying again. Plain terminal panes keep the existing machine picker.
 
@@ -178,7 +178,9 @@ If an interruption leaves both layouts in place, run setup again. Setup resumes 
 
 Doctor reports a leftover old file or saved selection. It still checks the installed theme file and the Spider layout's theme reference. It does not require the active Herdr theme to match because you may be using another layout or theme.
 
-On Herdr 0.1.12, setup refuses previously owned machine picker files or bindings and prints the rollback command. Run rollback first, then restore stock bindings or remove any remaining custom picker shortcuts before running setup again.
+Setup replaces the old machine picker bindings for global Cmd-T, Cmd-D, and Cmd-Shift-D with the values those keys had before spider changed them. Those values are usually Herdr's stock `tab.new`, `pane.split:right`, and `pane.split:down`. Setup also restores bindings that were deleted by hand. Herdr leaves a key unbound when `keys.json` does not list it. If the key had no binding before spider, setup leaves it unbound. If the journal has no record of the original binding or records a machine picker binding, setup uses the stock binding. Setup leaves current stock and custom bindings alone. After this migration, rollback leaves the three shortcuts alone too.
+
+On Herdr 0.1.12, setup still refuses incompatible machine picker files or other picker bindings and prints the rollback command. Run rollback first, then restore stock bindings or remove any remaining incompatible picker shortcuts before running setup again.
 
 Earlier versions installed a `spider-machines` mod for a Machines panel. Setup no longer installs it or adds it to the layout, so Herdr does not load it. Setup does not delete that folder from the app's `mods` directory.
 
@@ -266,7 +268,7 @@ Rollback exits with 0 when it restored everything, 3 when some parts stay unrest
 
 If you merge or move setup panes by hand, close the moved panes before full rollback. Rollback refuses to close the merged tab even if you have not run setup since moving the panes. It also refuses to close a tab that contains unrelated panes.
 
-Full rollback clears the records of hand-closed and hand-placed sessions. A later setup treats the selections as new. Full rollback restores the state before the first setup that owned each file, not the most recent upgrade checkpoint. Full rollback keeps the remote runtime file because any install with the same digest can share it. It removes the endpoint registry, including one created by an older installation without a checkpoint or restored by upgrade undo. Full rollback retires the upgrade checkpoint, so a later setup cannot merge with the old sequence. Keep the checkpoint and backups until recovery is complete. If the original bindings were stock, rollback restores Cmd-T to `tab.new` and both split bindings to stock, and removes spider's Cmd-Shift-W binding. Bindings that were originally absent become absent again.
+Full rollback clears the records of hand-closed and hand-placed sessions. A later setup treats the selections as new. Full rollback restores the state before the first setup that owned each file, not the most recent upgrade checkpoint. Full rollback keeps the remote runtime file because any install with the same digest can share it. It removes the endpoint registry, including one created by an older installation without a checkpoint or restored by upgrade undo. Full rollback retires the upgrade checkpoint, so a later setup cannot merge with the old sequence. Keep the checkpoint and backups until recovery is complete. Full rollback removes spider's Cmd-Shift-W binding when it was originally absent. If the original binding was `pane.close`, rollback restores it. Retired Cmd-T, Cmd-D, and Cmd-Shift-D shortcuts stay as they are.
 
 Like setup, rollback stops with `agent-directory-mismatch` when the configured `agentDirectory` differs from the shell's pi agent directory. It also stops with `global-root-mismatch` when the configured `globalRoot` differs from pi's.
 
@@ -502,7 +504,7 @@ do not cancel an already scheduled outage alert.
 
 ## Cross-machine panes
 
-The tab plus action, split actions, Go to → New terminal and agent creation actions choose a machine before starting a program. **This computer** is the local choice. The focused agent's machine is preferred when known. Unreachable or connecting pane sources remain visible but disabled. Machines that opt out of pane sources stay hidden. A pane-menu selection carries its original destination and machine choice into the next action; it cannot start the same program twice by reusing that selection.
+The tab **+** and **Go to** then **New tab** always open on this computer. The **+** opens its program menu without asking for a machine. In a local space, the usual case, the pane split controls and the context menu's split and **New tab** items also open on this computer. In a native remote space, those controls act on that space's machine. Use the pane header's machine pill to switch machines.
 
 The program runs on the chosen core. A remote program appears through a local proxy in a local space and tab, not through a remote app space. Its header uses the target's title, status and current folder, with a neutral machine pill. Local agents, viewers and consoles show **This computer**; an ordinary local shell has no machine pill.
 
@@ -793,7 +795,7 @@ The spider panel's **Run doctor** button runs the same command.
 | `upstream-version-mismatch` | The installed Herdr app version is not supported. | Update spider, or use a verified supported Herdr release. |
 | `doctor-inspection-failed` | The doctor could not complete a check, including when a built-in source is not recognized. | Follow the message and repair line. |
 | `duplicate-live-session` | Two terminals hold the same session ID. Setup left both alone and continued with the other sessions. | Close one of the sessions, then run setup again. |
-| `key-binding-conflict` | A Herdr key is bound to something spider does not own. | Restore stock for the four strict picker keys, or use `--overwrite-unowned-keys` for other keys. |
+| `key-binding-conflict` | A Herdr key conflicts with a binding setup needs. | Repair the conflict in `keys.json`. For unowned bindings that allow overwrite, use `--overwrite-unowned-keys`. |
 | `legacy-picker-binding` | An unsupported release has previously installed picker files or bindings. | Run the rollback command in the message, then restore stock bindings or remove any remaining custom picker shortcuts. |
 | `managed-artifact-changed` | A part of a file that setup owns was edited. | Restore the recorded value that the message names, then run setup again. |
 | `role-unresolved` | A configured role model is not available. | Fix that role in `models.defaults`, or sign in to its provider. |

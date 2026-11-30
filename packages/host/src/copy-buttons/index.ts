@@ -261,7 +261,7 @@ function clearHover(state: State): void {
   state.options.requestRender();
 }
 
-type PrefetchedRender = { pending?: { width: number; lines: string[] }; render: Component["render"] };
+type PrefetchedRender = { pending?: { width: number; lines: ReturnType<Component["render"]> }; render: Component["render"] };
 const PREFETCH = Symbol.for("spider.copy-buttons.prefetch");
 type PrefetchComponent = Component & { [PREFETCH]?: PrefetchedRender };
 
@@ -282,9 +282,13 @@ function firstRow(component: PrefetchComponent | undefined, width: number, pendi
     const invalidate = component.invalidate;
     component.invalidate = function () { saved.pending = undefined; invalidate.call(this); };
   }
-  if (slot.pending?.width !== width) slot.pending = { width, lines: slot.render.call(component, width) };
+  let cached = slot.pending;
+  if (!cached || cached.width !== width) {
+    cached = { width, lines: slot.render.call(component, width) };
+    slot.pending = cached;
+  }
   pending.add(slot);
-  return slot.pending.lines[0];
+  return cached.lines[0];
 }
 
 type SpacingPatch = { suppress: (width: number, rows?: readonly string[]) => boolean; skipped: boolean };

@@ -2,8 +2,11 @@ import { expect, it, vi } from "vitest";
 import { join } from "node:path";
 import { readLocalIdentity } from "../runtime";
 import { main } from "../cli";
-import { parseProvisionOptions, parsePublicControl } from "../commands";
+import { parseProvisionOptions, parsePublicControl, safeControlOutcome } from "../commands";
+import { DEFAULT_LIMITS } from "../contracts";
+import { remoteDoctor } from "../remote-observations";
 import { withProvisionConfiguration } from "../provision-config";
+import * as provisionModule from "../provision";
 import { enrollmentFixture } from "./fixtures/enrollment";
 
 const target = "build-box";
@@ -84,6 +87,44 @@ it.each([
   expect(await main(args, { out() {}, err: text => errors += text })).toBe(2);
   expect(errors).toMatch(/invalid/i);
 });
+
+it("prints a saved legacy recovery command with the new upgrade name", () => {
+  const base = { code: 3 as const, reason: "release-pending", operationId: "op-a", home: null, epoch: null, value: null };
+  const old = { ...base, repairCommand: "spider roam provision build-box --operation-id op-a" };
+  const expected = { ...base, repairCommand: "spider roam upgrade build-box --operation-id op-a" };
+  expect(safeControlOutcome(old)).toEqual(expected);
+  expect(safeControlOutcome(expected)).toEqual(expected);
+  expect(safeControlOutcome({ ...old, repairCommand: "spider roam provision build-box --operation-id op-a;touch" }).repairCommand).toBeNull();
+});
+
+it("updates the recovery command returned by an older box without changing its reason", async () => {
+  const machineId = "00000000-0000-4000-8000-000000000002";
+  const diagnostic = { severity: "block", reason: "core-pin-changed: The pinned identity changed.",
+    repairCommand: "spider roam provision build-box --replace-core-pin" };
+  const transport = { resolve: async () => ({}), exec: async () => Buffer.from(JSON.stringify({ version: 1, machineId,
+    kind: "doctor", value: { enabled: true, diagnostics: [diagnostic], consumers: [] } })) };
+  const report = await remoteDoctor(transport as never, { machineId } as never, { limits: DEFAULT_LIMITS } as never);
+  expect(report.diagnostics).toEqual([{ ...diagnostic, repairCommand: "spider roam upgrade build-box --replace-core-pin" }]);
+});
+
+it.each([
+  ["enroll", false], ["enroll", true], ["upgrade", false], ["upgrade", true],
+] as const)("%s prints current permission guidance with JSON=%s and retains the reason", async (command, json) => {
+  const f = enrollmentFixture(command === "upgrade");
+  const reason = "unsafe-destination (/home/demo/agent/settings.json; mode 0664; uid 1001; owner). Have the owner move '/home/demo/agent/settings.json' out of the destination tree, then reprovision.";
+  vi.spyOn(provisionModule, "provision").mockImplementation(async request => ({ code: 1, reason,
+    operationId: request.operation.id, home: null, epoch: null, repairCommand: null, value: null }));
+  const paths = command === "enroll" ? ["--node", f.paths.node, "--hc", f.paths.core, "--box-root", f.paths.globalRoot,
+    "--npm-prefix", f.paths.npmPrefix, "--agent-dir", f.paths.agentDir] : [];
+  const args = ["roam", command, f.remote.alias, ...paths, "--use-destination-auth", "--yes", "--release", f.release,
+    "--operation-id", "first-op", ...(json ? ["--json"] : [])];
+  let output = "", errors = "";
+  const code = await main(args, { out: text => output += text, err: text => errors += text });
+  expect(code, errors).toBe(1);
+  if (json) expect(JSON.parse(output).reason).toBe(reason);
+  expect(errors).toContain(command === "enroll" ? "then retry enrollment." : "then retry the upgrade.");
+  expect(errors).not.toContain("then reprovision.");
+}, 20_000);
 
 it("completes enrollment and replays the same result through the old name", async () => {
   const f = enrollmentFixture();

@@ -383,7 +383,7 @@ export async function enableRoaming(root: string, resolveCli: () => string, bund
           if (!keys.includes("global")) throw new Error();
           for (const store of parseUngathered(discovery.ungathered)) information.push({ machine: name, reason: `${store.code}:${store.key ?? store.scope}: ${clean(store.path).slice(0, 512)}` });
           inventories.push({ peer, keys });
-        } catch { failures.push({ reason: `preflight-failed:${name}:store-inventory`, repairCommand: `spider roam provision ${argument}` }); }
+        } catch { failures.push({ reason: `preflight-failed:${name}:store-inventory`, repairCommand: `spider roam upgrade ${argument}` }); }
         const brokerFailure = () => {
           const reason = `preflight-failed:${name}:intercom-broker`;
           if (!failures.some(item => item.reason === reason)) failures.push({ reason, repairCommand: `spider roam doctor ${argument}` });
@@ -399,7 +399,7 @@ export async function enableRoaming(root: string, resolveCli: () => string, bund
             if (/^(?:intercom-legacy-drained|intercom-federation): (?:intercom-broker-unavailable|intercom-broker-not-spider|intercom-agent-unsafe|intercom-directory-unsafe|intercom-socket-unsafe|federation-feature-missing)/.test(row.reason) ||
                 row.reason.startsWith("intercom-readiness-unavailable:")) brokerFailure();
             const check = preflightCheck(row.reason), detail = preflightDetail(row.reason);
-            failures.push({ reason: `preflight-failed:${name}:${check}`, repairCommand: isPendingLaunchDiagnostic(row) ? row.repairCommand ?? `spider roam doctor ${argument}` : row.reason.startsWith("intercom-pair-unit-") ? "See docs/guide/roaming-upgrade.md" : row.reason.startsWith("store-") ? `spider roam doctor ${argument}` : `spider roam provision ${argument}`, ...(detail ? { detail } : {}) });
+            failures.push({ reason: `preflight-failed:${name}:${check}`, repairCommand: isPendingLaunchDiagnostic(row) ? row.repairCommand ?? `spider roam doctor ${argument}` : row.reason.startsWith("intercom-pair-unit-") ? "See docs/guide/roaming-upgrade.md" : row.reason.startsWith("store-") ? `spider roam doctor ${argument}` : `spider roam upgrade ${argument}`, ...(detail ? { detail } : {}) });
           }
         } catch (error) { failures.push(peerPreflightIssue(error, name, argument)); }
       }

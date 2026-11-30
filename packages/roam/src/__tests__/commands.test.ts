@@ -125,7 +125,7 @@ it.each([
   ["intercom-revocation-unconfirmed", "Pair pair-old has an unconfirmed revocation."],
 ] as const)("preserves only the named pair detail for %s through repeated sanitization", (check, detail) => {
   const base = { code: 1 as const, reason: `preflight-failed:peer.invalid:${check}`, operationId: "", home: null, epoch: null, repairCommand: null };
-  const issue = { reason: base.reason, detail, repairCommand: "spider roam provision peer.invalid" };
+  const issue = { reason: base.reason, detail, repairCommand: "spider roam upgrade peer.invalid" };
   const first = safeControlOutcome({ ...base, value: { issues: [issue] } });
   expect(first.value).toEqual({ issues: [issue] });
   expect(safeControlOutcome(first)).toEqual(first);

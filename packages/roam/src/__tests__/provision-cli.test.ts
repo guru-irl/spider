@@ -388,6 +388,8 @@ it.each(["core-pin-changed", "core-pin-in-use"])("explains how to replace a %s p
   expect(await main(reason === "core-pin-in-use" ? [...args, "--replace-core-pin"] : args,
     { out() {}, err(text) { errors += text; } })).toBe(3);
   expect(errors).toMatch(/finish or undo.*move.*move homes off.*spider roam disable.*hub.*locally on.*box.*legacy.*old-release.*docs\/guide\/roaming-upgrade\.md#stop-an-owned-legacy-supervisor.*--replace-core-pin.*same authentication options.*spider roam enable locally on box-1\.invalid/is);
+  expect(errors).toContain("spider roam upgrade box-1.invalid --replace-core-pin");
+  expect(errors).not.toContain("spider roam provision");
 });
 
 it("directs an unreadable hub pin check to doctor", async () => {
@@ -422,14 +424,14 @@ it("retains the source snapshot while provisioning is pending", async () => {
   expect(await main(["roam", "provision", f.request.target, "--release", f.release, "--yes", "--consent", "copilot-auth", "--operation-id", "keep-pending"],
     { out() {}, err(text) { error += text; } })).toBe(3);
   expect(error).toContain("Installation is still finishing on box-1.invalid");
-  expect(error).toContain("spider roam provision box-1.invalid --operation-id keep-pending");
+  expect(error).toContain("spider roam upgrade box-1.invalid --operation-id keep-pending");
   expect(error).toContain("same options");
   expect(readFileSync(join(f.root, "roam", "provision-source", "keep-pending", "release.tgz"), "utf8")).toBe("release-one");
   let output = ""; error = "";
   expect(await main(["roam", "provision", f.request.target, "--release", f.release, "--yes", "--consent", "copilot-auth", "--operation-id", "keep-pending", "--json"],
     { out(text) { output += text; }, err(text) { error += text; } })).toBe(3);
   expect(JSON.parse(output)).toMatchObject({ code: 3, reason: "release-pending", operationId: "keep-pending-install",
-    repairCommand: "spider roam provision box-1.invalid --operation-id keep-pending" });
+    repairCommand: "spider roam upgrade box-1.invalid --operation-id keep-pending" });
   expect(error).toContain("still finishing on box-1.invalid");
 }, 5000);
 
@@ -669,7 +671,7 @@ it("rejects extra selected-file arguments before contacting a box", async () => 
   const remote = vi.spyOn(transportModule, "createProvisionTransport").mockImplementation(() => { throw new Error("must not construct transport"); });
   let errors = "";
   expect(await main(["roam", "provision", f.request.target, "--release", f.release, "--select", "models.json", "--yes", "--consent", "copilot-auth"], { out() {}, err(text) { errors += text; } })).toBe(2);
-  expect(errors).toContain("Invalid provisioning arguments"); expect(errors).not.toContain("fixture-secret");
+  expect(errors).toContain("Invalid box operation arguments"); expect(errors).not.toContain("fixture-secret");
   expect(remote).not.toHaveBeenCalled();
 }, 5000);
 
@@ -720,7 +722,7 @@ it.each([false, true])("closes a declined operation without letting a later yes 
 it.each([false, true])("prints a usable next step after declined provision (ordinary=%s)", async ordinary => {
   const f = enrollmentFixture(ordinary), request = { ...f.request, operationId: "trial" };
   const decline = { code: 1, reason: "consent-refused", repairCommand: null };
-  const abandonCommand = `spider roam provision ${request.target} --enroll --abandon`;
+  const abandonCommand = `spider roam enroll ${request.target} --abandon`;
   const checkHint = (output: string) => {
     expect(output).toContain("without --operation-id");
     expect(output).not.toContain("--operation-id trial");
@@ -807,7 +809,7 @@ it("guides a terminal enrollment failure through abandon to enrollment with fres
   expect(fresh.claimed).not.toBe(claimed);
   expect(readLocalIdentity(f.root).peers).toMatchObject([{ alias: fresh.alias, machineId: fresh.claimed, globalRoot: fresh.paths.globalRoot }]);
   for (const hint of [initialHint, replayHint, oldRootsHint]) {
-    expect(hint).toContain(`spider roam provision ${f.remote.alias} --enroll --abandon`);
+    expect(hint).toContain(`spider roam enroll ${f.remote.alias} --abandon`);
     expect(hint).toContain("fresh paths for --box-root, --npm-prefix, and --agent-dir");
   }
   expect(initialHint).not.toContain("Fix the installation error, then retry with a new operation ID.");
@@ -1017,7 +1019,7 @@ it("refuses a changed enrollment core without advising an impossible retry", asy
   await expect(f.run()).resolves.toMatchObject({ code: 1, reason: "provision-core-changed", operationId: "first-op" });
   expect(f.err.join("")).toContain("Reserved box: build-box");
   expect(f.err.join("")).toContain("Box identity claim: unconfirmed");
-  expect(f.err.join("")).not.toContain("Repeat enrollment with the original");
+  expect(f.err.join("")).not.toContain("Repeat spider roam enroll");
   await expect(f.abandon()).resolves.toBe(1);
   expect(f.reservations.get(f.request.target)).toEqual(saved);
 });
@@ -1095,6 +1097,7 @@ it("keeps enrollment pending when it cannot verify the core", async () => {
   expect(f.reservations.get(f.request.target)).toMatchObject({ operationId: "first-op" });
   expect(existsSync(f.reservationFile)).toBe(false);
   expect(f.remote.actions).toEqual([]);
+  expect(f.err.join("")).toContain("Repeat spider roam enroll build-box with the original options and --operation-id first-op.");
 });
 
 it("does not claim an ordinary peer forgotten while the user is deciding", async () => {
@@ -1189,7 +1192,7 @@ it.each([["npm-not-found", "--node <path>"], ["peer-core-unit-required", "--core
     vi.spyOn(provisionModule, "provision").mockResolvedValue({ code: 1, reason,
       operationId: "first-op-install", home: null, epoch: null, repairCommand: null, value: null });
     await expect(f.run()).resolves.toMatchObject({ code: 1, reason });
-    expect(f.err.join("")).toContain(`spider roam provision ${f.peer.alias} ${flag}`);
+    expect(f.err.join("")).toContain(`spider roam upgrade ${f.peer.alias} ${flag}`);
     expect(f.err.join("")).not.toContain("peer entry in the hub roaming config");
   });
 

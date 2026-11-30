@@ -5,6 +5,7 @@ import type { HostingObservation } from "./hosting";
 import type { Peer, RoamConfig, Transport } from "./contracts";
 import { createLocalDiagnosticPorts, type inspectLocalConsumers, type runLocalDoctor } from "./local-diagnostics";
 import type { DiagnosticPorts } from "./diagnostics";
+import { publicBoxRepairCommand } from "./box-repair-command";
 
 type DoctorReport = Awaited<ReturnType<typeof runLocalDoctor>>;
 function record(value: unknown): value is Record<string, unknown> {
@@ -101,5 +102,7 @@ export function parseDoctorReport(value: unknown): DoctorReport {
         !Number.isSafeInteger(consumer.pid) || typeof consumer.build !== "string" ||
         !(consumer.roamSchema === null || Number.isSafeInteger(consumer.roamSchema))) throw new Error("Invalid remote consumer");
   }
-  return value as unknown as DoctorReport;
+  const report = value as unknown as DoctorReport;
+  return { ...report, diagnostics: report.diagnostics.map(row => ({ ...row,
+    repairCommand: row.repairCommand === null ? null : publicBoxRepairCommand(row.repairCommand) })) };
 }

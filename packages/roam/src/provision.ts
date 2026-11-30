@@ -284,7 +284,7 @@ async function provisionLocked(input: ProvisionRequest, ports: ProvisionPorts): 
     const outcome = result(operationId, ["core-changed", "provision-lock-unavailable", "provision-peer-publication-unconfirmed"].includes(reason) || mutated && reason !== "machine-mismatch" ? 3 : 1, reason, null);
     if (["core-pin-changed", "core-pin-conflict"].includes(reason)) {
       const target = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,255}$/.test(input.peer.alias) ? input.peer.alias : input.peer.machineId;
-      outcome.repairCommand = `spider roam provision ${target} --replace-core-pin`;
+      outcome.repairCommand = `spider roam upgrade ${target} --replace-core-pin`;
     } else if (reason === "destination-permissions-unsafe") {
       const details = error && typeof error === "object" && "details" in error ? error.details : undefined;
       const path = error instanceof SelectedFilesError && error.files.length === 1 ? error.files[0]

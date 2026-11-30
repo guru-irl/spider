@@ -1,6 +1,7 @@
-import { chmodSync, lstatSync, realpathSync, unlinkSync } from "node:fs";
+import { chmodSync, lstatSync, unlinkSync } from "node:fs";
 import { createConnection, createServer, type Socket } from "node:net";
-import { dirname, join, resolve } from "node:path";
+import { dirname } from "node:path";
+import type { MoveProgress } from "../../../herdr/assets/shared/feed.js";
 import { assertTestConfigPath } from "@spider/db-core";
 import type { ApplyReceipt, MachineId } from "@spider/db-core/roam/types";
 import { validUnicode } from "@spider/db-core/roam/hlc";
@@ -8,6 +9,8 @@ import type { Outcome } from "../contracts";
 import { isMachineId } from "../machine-id";
 import { privateDirectory } from "../staging";
 import { decodeManagedHome } from "./home";
+import { assertPrivateV0Socket, v0SocketPath } from "./control-socket";
+import { MOVE_PROGRESS_KIND, requestMoveProgress } from "./move-progress-client";
 import { isConfigReviewGeneration, parseWorkspaceConfigHold } from "./project-config";
 import type { SettledRelocateOutcome } from "./relocate";
 import type { RelocateRequest, SessionId, SetHomeRequest, SettledHome, V0ControlServices, V0Result } from "./types";
@@ -34,6 +37,9 @@ export type V0PlacementControlServices = Omit<V0ControlServices, "relocate" | "s
   setHome(request: SetHomeRequest): Promise<V0Result<SettledHome>>;
 };
 export type V0HubControlServices = V0PlacementControlServices & { sync(request: SyncRequest): Promise<V0SyncOutcome> };
+export interface V0ProgressControl {
+  moveProgress(): readonly MoveProgress[];
+}
 export interface V0SessionControlServices {
   stop(request: StopRequest): Promise<SessionOutcome>;
   start(request: StartRequest): Promise<SessionOutcome>;
@@ -58,9 +64,7 @@ export function summarizeSync(outcomes: readonly Outcome<ApplyReceipt>[]): V0Syn
 const text = (value: unknown): value is string => validUnicode(value) && value.length > 0 && value.length <= 4096 && !/[\u0000-\u001f\u007f]/.test(value);
 function object(value: unknown): value is Record<string, unknown> { return !!value && typeof value === "object" && !Array.isArray(value); }
 function socketPath(root: string): string {
-  if (resolve(root) !== root) throw new Error("Invalid v0 runtime root");
-  const path = join(root, "roam", "relocate.sock"); assertTestConfigPath(path);
-  if (process.platform === "win32" || Buffer.byteLength(path) > (process.platform === "darwin" ? 103 : 107)) throw new Error("V0 control socket path is unsupported or too long");
+  const path = v0SocketPath(root); assertTestConfigPath(path);
   return path;
 }
 export async function probeV0Control(root: string, timeoutMs: number): Promise<boolean> {
@@ -78,7 +82,8 @@ export async function probeV0Control(root: string, timeoutMs: number): Promise<b
 function decode(bytes: Buffer): unknown { return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); }
 type Request = { version: 1; kind: "relocate"; request: RelocateRequest } | { version: 1; kind: "set-home"; request: SetHomeRequest }
   | { version: 1; kind: "sync"; request: SyncRequest } | { version: 1; kind: "stop"; request: StopRequest }
-  | { version: 1; kind: "start"; request: StartRequest } | { version: 1; kind: "session-status"; request: { sessionId: SessionId } };
+  | { version: 1; kind: "start"; request: StartRequest } | { version: 1; kind: "session-status"; request: { sessionId: SessionId } }
+  | { version: 1; kind: typeof MOVE_PROGRESS_KIND; request: Record<string, never> };
 const sessionId = (value: unknown): value is SessionId => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(value);
 const exactKeys = (value: Record<string, unknown>, keys: readonly string[]) =>
   Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
@@ -86,6 +91,10 @@ function parse(bytes: Buffer): Request {
   const value = decode(bytes);
   if (!object(value) || value.version !== 1 || Object.keys(value).length !== 3 || !object(value.request)) throw new Error("Invalid v0 control");
   const r = value.request;
+  if (value.kind === MOVE_PROGRESS_KIND) {
+    if (!exactKeys(r, [])) throw new Error("Invalid move progress request");
+    return { version: 1, kind: MOVE_PROGRESS_KIND, request: {} };
+  }
   if (value.kind === "sync") {
     const keys = Object.keys(r);
     if (keys.length === 0) return { version: 1, kind: "sync", request: {} };
@@ -194,7 +203,7 @@ async function reclaim(path: string): Promise<void> {
   if (!current.isSocket() || current.dev !== stat.dev || current.ino !== stat.ino) throw new Error("V0 socket changed");
   unlinkSync(path);
 }
-export async function serveV0Control(root: string, services: V0HubControlServices & Partial<V0SessionControlServices>): Promise<{ close(): Promise<void> }> {
+export async function serveV0Control(root: string, services: V0HubControlServices & Partial<V0SessionControlServices & V0ProgressControl>): Promise<{ close(): Promise<void> }> {
   const path = socketPath(root); privateDirectory(dirname(path)); await reclaim(path);
   const sockets = new Set<Socket>(), requests = new Set<Promise<void>>();
   let accepting = true;
@@ -221,6 +230,11 @@ export async function serveV0Control(root: string, services: V0HubControlService
       try { if (end < 0 || end >= MAX_REQUEST || end !== bytes.length - 1) throw new Error(); request = parse(bytes.subarray(0, end)); }
       catch { void send({ version: 1, error: "invalid-arguments" }); return; }
       const task = (async () => {
+        if (request.kind === MOVE_PROGRESS_KIND) {
+          if (!services.moveProgress) { await send({ version: 1, error: "unsupported-control" }); return; }
+          await send({ version: 1, kind: request.kind, result: services.moveProgress() });
+          return;
+        }
         if (request.kind === "stop" || request.kind === "start" || request.kind === "session-status") {
           const handler = request.kind === "stop" ? services.stop : request.kind === "start" ? services.start : services.sessionStatus;
           if (!handler) { await send({ version: 1, error: "unsupported-control" }); return; }
@@ -249,8 +263,9 @@ export async function serveV0Control(root: string, services: V0HubControlService
     await closed;
   })(); } };
 }
-export function requestV0Services(root: string): V0HubControlServices & V0SessionControlServices {
-  async function call(request: Request): Promise<unknown> {
+type ExistingRequest = Exclude<Request, { kind: typeof MOVE_PROGRESS_KIND }>;
+export function requestV0Services(root: string): V0HubControlServices & V0SessionControlServices & { moveProgress(): Promise<readonly MoveProgress[]> } {
+  async function call(request: ExistingRequest): Promise<unknown> {
     const submission = { attempted: false };
     try { return await callInner(request, submission); }
     catch (error) {
@@ -259,10 +274,9 @@ export function requestV0Services(root: string): V0HubControlServices & V0Sessio
       throw error;
     }
   }
-  async function callInner(request: Request, submission: { attempted: boolean }): Promise<unknown> {
-    const path = socketPath(root), parent = lstatSync(dirname(path)), info = lstatSync(path), uid = process.getuid?.();
-    if (!parent.isDirectory() || parent.isSymbolicLink() || realpathSync(dirname(path)) !== dirname(path) || !info.isSocket() || info.isSymbolicLink() ||
-        uid !== undefined && (parent.uid !== uid || info.uid !== uid) || (parent.mode & 0o777) !== 0o700 || (info.mode & 0o777) !== 0o600) throw new Error("Unsafe v0 socket");
+  async function callInner(request: ExistingRequest, submission: { attempted: boolean }): Promise<unknown> {
+    const path = socketPath(root);
+    assertPrivateV0Socket(path);
     const encoded = Buffer.from(JSON.stringify(request) + "\n"); if (encoded.length > MAX_REQUEST) throw new Error("V0 request too large");
     return new Promise((done, reject) => {
       const socket = createConnection(path); let bytes = Buffer.alloc(0), finished = false;
@@ -311,5 +325,6 @@ export function requestV0Services(root: string): V0HubControlServices & V0Sessio
     async stop(request) { return await call({ version: 1, kind: "stop", request }) as SessionOutcome; },
     async start(request) { return await call({ version: 1, kind: "start", request }) as SessionOutcome; },
     async sessionStatus(request) { return await call({ version: 1, kind: "session-status", request }) as SessionStatus; },
+    async moveProgress() { socketPath(root); return requestMoveProgress(root); },
   };
 }

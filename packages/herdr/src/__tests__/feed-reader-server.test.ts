@@ -8,7 +8,7 @@ import type { SessionFeed, Owner } from '../contracts.js';
 let root: string;
 let connection: { port: number; token: string; pid: number } | undefined;
 let feed: SessionFeed;
-const invoke = (args: string[]) => new Promise<{ code: number; stdout: string }>(resolveResult => execFile(process.execPath, [resolve('dist/herdr/feed-reader.mjs'), ...args], { env: { ...process.env, TMPDIR: root } }, (error, stdout) => resolveResult({ code: error ? Number(error.code) || 1 : 0, stdout })));
+const invoke = (args: string[]) => new Promise<{ code: number; stdout: string; stderr: string }>(resolveResult => execFile(process.execPath, [resolve('dist/herdr/feed-reader.mjs'), ...args], { env: { ...process.env, TMPDIR: root } }, (error, stdout, stderr) => resolveResult({ code: error ? Number(error.code) || 1 : 0, stdout, stderr })));
 const file = (name = 'session.json') => join(root, 'sessions', 'planner', name);
 async function request(path: string, value: unknown, token = connection!.token) {
   const reply = await fetch(`http://127.0.0.1:${connection!.port}/${path}`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify(value) });
@@ -105,4 +105,25 @@ it('removes its private registration on authenticated close', async () => {
   expect(JSON.parse(await readFile(join(root, 'readers', records[0]), 'utf8')).pid).toBe(connection!.pid);
   expect((await request('close', {})).status).toBe(200);
   expect(await readdir(join(root, 'readers'))).toEqual([]);
+});
+
+
+it('shares one helper across attached clients and releases each lease independently', async () => {
+  const launched = await Promise.all([invoke(['--root', root]), invoke(['--root', root])]);
+  const clients = launched.filter(row => row.code === 0).map(row => JSON.parse(row.stdout) as NonNullable<typeof connection>);
+  const [first, second] = clients;
+  try {
+    expect(launched.map(row => row.code), launched.filter(row => row.code !== 0).map(row => row.stderr).join('\n')).toEqual([0, 0]);
+    expect(first.pid).toBe(second.pid);
+    expect(first.token).not.toBe(second.token);
+    connection = first;
+    expect((await request('snapshot', { known: {} })).status).toBe(200);
+    expect((await request('close', {})).status).toBe(200);
+    connection = second;
+    expect((await request('snapshot', { known: {} }, first.token)).status).toBe(401);
+    expect((await request('snapshot', { known: {} })).status).toBe(200);
+  } finally {
+    for (const client of clients.slice(0, -1)) { connection = client; await request('close', {}).catch(() => {}); }
+    connection = clients.at(-1);
+  }
 });

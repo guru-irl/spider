@@ -1,11 +1,11 @@
-import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from "node:fs";
+import { lstatSync, realpathSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import { assertTestConfigPath, openDb, type Db } from "@spider/db-core";
 import { readMachineIdentity } from "@spider/db-core/roam/machine";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { sweepStoreArtifacts } from "./cleanup";
 import { createAgentPorts } from "./agent";
-import { parseConfig } from "./config";
+import { readLocalRoamIdentity } from "./local-identity";
 import type { AgentPorts, RoamConfig } from "./contracts";
 import { openJournal, type ArtifactJournal } from "./journal";
 import { createStorePort, type StoreAdapter } from "./stores";
@@ -21,34 +21,8 @@ function existingFile(file: string, optional = false): void {
     throw new Error("Unsafe roaming file");
 }
 
-/** Observe the configured machine without repairing permissions or creating files. */
 export function readLocalIdentity(root: string): RoamConfig {
-  if (!isAbsolute(root) || resolve(root) !== realpathSync(root)) throw new Error("Unsafe roaming root");
-  const directory = join(root, "roam"), configFile = join(directory, "config.json"), identityFile = join(directory, "machine.json");
-  assertTestConfigPath(configFile); assertTestConfigPath(identityFile);
-  const dir = lstatSync(directory);
-  if (!dir.isDirectory() || dir.isSymbolicLink() || realpathSync(directory) !== directory ||
-      typeof process.getuid === "function" && dir.uid !== process.getuid() ||
-      process.platform !== "win32" && (dir.mode & 0o777) !== 0o700) throw new Error("Unsafe roaming directory");
-  const configFd = openSync(configFile, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  let config: RoamConfig;
-  try {
-    const stat = fstatSync(configFd);
-    if (!stat.isFile() || stat.nlink !== 1 || stat.size > 1024 * 1024 || typeof process.getuid === "function" && stat.uid !== process.getuid() ||
-        process.platform !== "win32" && (stat.mode & 0o7777) !== 0o600) throw new Error("Unsafe roaming configuration");
-    config = parseConfig(JSON.parse(readFileSync(configFd, "utf8")));
-  } finally { closeSync(configFd); }
-  const fd = openSync(identityFile, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.nlink !== 1 || stat.size > 4096 ||
-        typeof process.getuid === "function" && stat.uid !== process.getuid() ||
-        process.platform !== "win32" && (stat.mode & 0o777) !== 0o600) throw new Error("Unsafe machine identity");
-    const value: unknown = JSON.parse(readFileSync(fd, "utf8"));
-    if (!value || typeof value !== "object" || Array.isArray(value) || (value as { machineId?: unknown }).machineId !== config.machineId)
-      throw new Error("Machine identity does not match configuration");
-  } finally { closeSync(fd); }
-  return config;
+  return readLocalRoamIdentity(root, assertTestConfigPath);
 }
 
 /** This never creates a replacement identity or migrates an existing store. */

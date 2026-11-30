@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { join } from "node:path";
 import { openDb, openDbReadOnly, type Db } from "@spider/db-core";
 import { withProcessLock } from "@spider/herdr/sessions/registry";
+import { localMachineLabel } from "../../../herdr/src/machine-label";
 import { probeLocal } from "../local-diagnostics";
 import { createStorePort } from "../stores";
 import { openLocalCore, readLocalIdentity, type LocalCore } from "../runtime";
@@ -11,9 +12,11 @@ import { createTransport } from "../transport";
 import { createSync } from "../sync";
 import type { Clock, GitPorts, Transport } from "../contracts";
 import { openOutgoingStaging } from "../staging";
-import { createHomeStore, type HubHomeStore } from "./home";
+import { createHomeStore, readManagedHome, type HubHomeStore } from "./home";
+import { moveMachineLabel } from "./move-progress";
+import { readInterruptedMoves } from "./move-progress-recovery";
 import { withV0HomeLifecycle } from "./home-lifecycle";
-import { relocate, type SettledRelocateOutcome, type StoppedPlacementPorts } from "./relocate";
+import { relocate, type StoppedPlacementPorts } from "./relocate";
 import { setHome, type ForceHomePorts } from "./set-home";
 import { createSessionOperations, type SessionOperations } from "./session-operations";
 import { createSessionReconciler, type SessionReconciler } from "./session-reconcile";
@@ -27,7 +30,7 @@ import { checkMacSourceWriters, exactHome, localHerdrConnection } from "./local"
 import { parseCaptured } from "./journal";
 import { resolveVerifiedArtifact } from "./transfer";
 import { createHomeSupervisor } from "./supervisor";
-import { serveV0Control, summarizeSync, type V0HubControlServices, type V0PlacementControlServices, type V0SessionControlServices, type V0SyncOutcome } from "./service";
+import { serveV0Control, summarizeSync, type V0HubControlServices, type V0PlacementControlServices, type V0ProgressControl, type V0SessionControlServices, type V0SyncOutcome } from "./service";
 import type { RelocateAdapterOptions, HomeStore, RelocateHome, RunningHome, SessionId, SetHomeRequest, V0Result } from "./types";
 
 export interface V0RuntimeOverrides {
@@ -45,7 +48,7 @@ export interface V0Runtime {
   homes: HubHomeStore;
   operations: SessionOperations;
   sync: ReturnType<typeof createSync>;
-  services: V0HubControlServices & V0SessionControlServices;
+  services: V0HubControlServices & V0SessionControlServices & V0ProgressControl;
   stopSession(request: StopRequest): Promise<SessionOutcome>;
   startSession(request: StartRequest): Promise<SessionOutcome>;
   sessionStatus(id: SessionId): Promise<SessionStatus>;
@@ -164,7 +167,16 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
         return legacy?.epoch ?? 1;
       },
     };
-    const operations = createSessionOperations();
+    const machineLabels = () => new Map([[config.machineId, localMachineLabel()], ...config.peers.map(peer => [peer.machineId, peer.alias] as const)]);
+    const interrupted = () => {
+      if (!liveHub || !revocationDb) return [];
+      try {
+        const labels = machineLabels();
+        return readInterruptedMoves(revocationDb, config.machineId, localClock.now(), id => moveMachineLabel(labels.get(id)),
+          id => readManagedHome(core.db, id));
+      } catch { return []; } // Progress recovery is not a prerequisite for hub admission.
+    };
+    const operations = createSessionOperations({ clock: localClock, machineLabels, interrupted: interrupted() });
     // The operation binding and transition must be on the home CAS connection.
     const stopStore = createSessionStopStore(core.db);
     const checkMacSource = (id: SessionId) => checkMacSourceWriters(id, options);
@@ -222,6 +234,7 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
         machineId: null, homeEpoch: null, homeState: null, status: null, observedAt: null };
     }
     return {options,adapters,homes,operations,sync,services:{
+      moveProgress: operations.moveProgress,
       async stop(request) {
         if (!liveHub || !stop) return actionRefusal(request, "mac-hub-required");
         if (!config.enabled) return actionRefusal(request, "roaming-disabled");
@@ -243,7 +256,7 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
         return summarizeSync(await sync.sync(machineId));
       },
       async relocate(request) {
-        const outcome = await operations.relocate<SettledRelocateOutcome>(request.sessionId, async mark => {
+        const outcome = await operations.relocate(request, async (mark, progress) => {
           if (forgotten(request.destinationMachine)) return { ...revokedDestination, step: "check", home: null, moveId: null };
           if (!config.enabled) return { ok: false, step: "check", home: null, moveId: null, refusal: {
             code: "replication-disabled", message: "Relocation needs replication enabled.", nextStep: "Run spider roam enable on the Mac, then retry relocation.",
@@ -271,7 +284,7 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
             },
           };
           return relocate(request, { ...relocatePorts, homes: moveHomes, stoppedPlacements, stoppedStatus: home => cachedStatus(home, home.sessionId) },
-            { clock: localClock, timeoutMs: config.limits.readyMs });
+            { clock: localClock, timeoutMs: config.limits.readyMs }, progress);
         }, () => homes.read(request.sessionId));
         // Reconciliation may queue writes for this session. Wait only after
         // releasing the turn and the operation's process lock.
@@ -279,8 +292,11 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
         if (liveHub && reconciler && home?.state === "stopped" &&
             (outcome.ok || outcome.step !== "check" && outcome.moveId !== null && outcome.moveId === home.moveId)) {
           await reconciler.reconcile(home);
-          if (outcome.ok && "stop" in outcome.value)
-            return { ok: true, value: { ...outcome.value, stop: cachedStatus(home, home.sessionId) } };
+          if (outcome.ok && "stop" in outcome.value) {
+            const status = cachedStatus(home, home.sessionId);
+            operations.observeStopped(home, status);
+            return { ok: true, value: { ...outcome.value, stop: status } };
+          }
         }
         return outcome;
       },

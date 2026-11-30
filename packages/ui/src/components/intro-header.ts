@@ -1,4 +1,4 @@
-import { truncateToWidth, visibleWidth, type Color, type Component, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
+import { truncateToWidth, visibleWidth, type Color, type Component, type TextStyle, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { BAND_GLYPHS, icon, REPLY_FRAME, type IconStyle } from "../icons.js";
 import { DEFAULT_INTRO_STYLE, type IntroStyle } from "../intro-style.js";
 import { COUNTERWEIGHT, hangingHinge, HINGE_RIG_HEIGHT, type ColorCells } from "./hinge.js";
@@ -8,7 +8,7 @@ import { renderIntroUpdate, type StartupUpdateNotice } from "./intro-updates.js"
 export interface IntroTheme extends ColorCells {
   fg(role: "accent" | "borderMuted" | "dim" | "muted" | "text" | "toolTitle" | "success" | "error", text: string): string;
   bold(text: string): string;
-  style(text: string, options: { fg?: Color; bg?: Color; bold?: boolean }): string;
+  style(text: string, options: TextStyle): string;
   colors: Readonly<{ customMessageBg: Color; warning?: Color }>;
 }
 

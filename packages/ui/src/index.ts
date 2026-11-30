@@ -9,6 +9,7 @@ export { cachedLines } from "./component";
 export { joinToolCards } from "./tool-card-join.js";
 export { bindHalfBox, bindToolCardShell, edgeInk, halfEdge, isHalfEdge, isImageRow, stripRow } from "./tool-card-edge.js";
 export { foregroundFromBackground, reopenBackground } from "./ansi.js";
+export { renderOpaquePill } from "./highlight.js";
 export { ICON_STYLES, ACTIVITY_FRAMES, BAND_GLYPHS, REPLY_FRAME, cardTitleIcon, icon, isIconStyle, type IconStyle, type IconRole } from "./icons.js";
 export { formatRunUsage, formatCompactionCount } from "./agents/usage";
 

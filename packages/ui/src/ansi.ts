@@ -16,6 +16,7 @@ export function hasOtherBackground(row: string, ansi: string): boolean {
     for (let i = 0; i < fields.length; i++) {
       const [head, ...subfields] = fields[i].split(":");
       const code = Number(head);
+      if (code === 7) return true; // Inverse paints with the foreground, not the box background.
       if ((code >= 40 && code <= 47) || (code >= 100 && code <= 107)) {
         if (head !== boxColor) return true;
       } else if (code === 38 || code === 48 || code === 58) {

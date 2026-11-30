@@ -26,6 +26,11 @@ const minimum = { cols: 60, rows: 8 };
 const auxiliary = new Set<string>([HERDR_KINDS.subagentViewer, HERDR_KINDS.remoteObserver, HERDR_KINDS.remoteConsole]);
 const errorCode = (error: unknown) => error && typeof error === 'object' && 'code' in error ? error.code : null;
 
+export function activeLocalSpace(spaces: readonly AppSpaceInfo[], focused: OwnerPlacement | null): AppSpaceInfo | undefined {
+  return spaces.find(space => space.machine === null && space.id === focused?.space)
+    ?? spaces.find(space => space.machine === null && space.active === true);
+}
+
 /** Reopen the current owner's terminal; never start or discard a process. */
 export async function openOwnedSession(owner: Owner, destination: Destination, ports: SessionOpenPorts): Promise<TerminalAddress> {
   const { hc, app, signal } = ports;
@@ -116,7 +121,7 @@ export async function openOwnedSession(owner: Owner, destination: Destination, p
     if (!eligible.length) throw new HerdrError('no-local-space', 'No local space is available to reopen the session');
     const focused = await app.focusedPane();
     const chosen = destination && eligible.find(space => space.id === destination.space && space.tabs.some(tab => tab.id === destination.tab));
-    const active = eligible.find(space => space.id === focused?.space) ?? eligible.find(space => space.active === true);
+    const active = activeLocalSpace(eligible, focused);
     const targetSpace = chosen || active || eligible[0];
     const targetTab = chosen ? destination!.tab : active && focused?.space === active.id && active.tabs.some(tab => tab.id === focused.tab) ? focused.tab : null;
     let split: { anchor: OwnerPlacement; direction: 'right' | 'down'; existing: TerminalAddress[] } | null = null;

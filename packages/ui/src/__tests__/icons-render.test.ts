@@ -99,12 +99,14 @@ describe("icon styles in rendered rows", () => {
     expect(visibleWidth(StatusLine({ left: "色", right: "値" }).render(10)[0])).toBeLessThanOrEqual(10);
   });
 
-  it("uses the ASCII prompt for exec, keeping the existing subagent marker", () => {
+  it("uses the web in the exec title and the ASCII prompt on the command row", () => {
     const call = { kind: "exec" as const, commands: ["echo"] };
     const text = renderExecCall(call, { theme: theme("text"), width: 80 });
     const nerd = renderExecCall(call, { theme: theme("nerd"), width: 80 });
-    expect(text[0]).toBe(" $  exec");
-    expect(nerd[0]).toBe(text[0]);
+    expect(text[0]).toBe(" ◆  exec");
+    expect(nerd[0]).toBe(" \u{F0BCA}  exec");
+    expect(text[1]).toBe(" $  echo");
+    expect(nerd[1]).toBe(text[1]);
     expect(formatAgentLine(theme("nerd"), agent, 100, 0)).toContain("\u{F167A}  worker scribe");
   });
 
@@ -112,11 +114,11 @@ describe("icon styles in rendered rows", () => {
     const details = { verb: "send" as const, to: "worker", body: "hello", delivered: false, delivery: "queued" as const };
     const text = renderMessageResult(details, { theme: theme("text"), width: 100 });
     const nerd = renderMessageResult(details, { theme: theme("nerd"), width: 100 });
-    expect(text.join("\n")).toContain("▲ → worker");
+    expect(text.join("\n")).toContain("▲  → worker");
     expect(nerd.join("\n")).toContain("\u{F002A}  \u{F01F0}  worker");
     expect(text.join("\n")).toContain("    hello");
     expect(nerd.join("\n")).toContain("    hello");
-    expect(visibleWidth(nerd[0])).toBe(visibleWidth(text[0]) + 2);
+    expect(visibleWidth(nerd[0])).toBe(visibleWidth(text[0]) + 1);
     expect(visibleWidth(nerd[1])).toBe(visibleWidth(text[1]));
   });
 
@@ -138,14 +140,14 @@ describe("icon styles in rendered rows", () => {
     }
   });
 
-  it("renders reply and broadcast markers with the same widths", () => {
+  it("keeps reply and broadcast status slots aligned in both styles", () => {
     for (const [verb, textIcon, nerdIcon] of [["reply", "←", "\u{F0F20}"], ["broadcast", "»", "\u{F0B23}"]] as const) {
       const details = { verb, to: "worker", body: "", delivered: true };
       const text = renderMessageResult(details, { theme: theme("text"), width: 100 });
       const nerd = renderMessageResult(details, { theme: theme("nerd"), width: 100 });
       expect(text.join("\n")).toContain(`${textIcon} worker`);
       expect(nerd.join("\n")).toContain(`${nerdIcon}  worker`);
-      expect(visibleWidth(nerd[0])).toBe(visibleWidth(text[0]) + 2);
+      expect(visibleWidth(nerd[0])).toBe(visibleWidth(text[0]) + 1);
     }
   });
 
@@ -305,7 +307,7 @@ describe("icon styles in rendered rows", () => {
     };
     const text = render("text"), nerd = render("nerd");
     for (const [i, detail] of ["was: reading", "1 chunks", "… 2 more"].entries()) {
-      const detailIndent = detail === "… 2 more" ? /^ {3}\S/u : /^ {4}\S/u;
+      const detailIndent = /^ {4}\S/u;
       expect(nerd[i].split("\n").find(row => row.includes(detail))).toMatch(detailIndent);
       expect(text[i].split("\n").find(row => row.includes(detail))).toMatch(detailIndent);
       expect(text[i].split("\n").every(line => visibleWidth(line) <= 100)).toBe(true);

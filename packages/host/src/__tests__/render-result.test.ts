@@ -183,7 +183,7 @@ describe("renderSpiderResult dispatcher", () => {
     const c = renderSpiderResult(mkResult(details), opts, theme, mkCtx({ action: "todo", op: "add" }));
     assertComponent(c);
     const out = c.render(80).join("\n");
-    expect(out).toBe(" ○ #3 new task");
+    expect(out).toBe(" ○  #3 new task");
   });
 
   it("control stats → token-savings + rows + model table card (no raw JSON)", () => {
@@ -315,20 +315,20 @@ describe("todo receipts", () => {
     renderSpiderResult({ details }, {}, theme, mkCtx({ action: "todo", op, ...args })).render(80);
 
   it("prints only the changed item for add and toggle", () => {
-    expect(render("add", { ...item, done: false })).toEqual([" ○ #935 Check the manifest"]);
-    expect(render("toggle", { ...item, done: true, current: true })).toEqual([" ✓ #935 Check the manifest"]);
-    expect(render("toggle", { ...item, done: false, current: true })).toEqual([" ○ #935 Check the manifest"]);
+    expect(render("add", { ...item, done: false })).toEqual([" ○  #935 Check the manifest"]);
+    expect(render("toggle", { ...item, done: true, current: true })).toEqual([" ✓  #935 Check the manifest"]);
+    expect(render("toggle", { ...item, done: false, current: true })).toEqual([" ○  #935 Check the manifest"]);
   });
 
   it("omits the current session label even with an explicit selector", () => {
-    expect(render("remove", { ...item, current: true }, { session: "Release" })).toEqual([" Removed #935 Check the manifest"]);
-    expect(render("remove", { ...item, current: false }, { session: "session-id" })).toEqual([" Removed #935 Check the manifest from Release"]);
+    expect(render("remove", { ...item, current: true }, { session: "Release" })).toEqual(["    Removed #935 Check the manifest"]);
+    expect(render("remove", { ...item, current: false }, { session: "session-id" })).toEqual(["    Removed #935 Check the manifest from Release"]);
   });
 
   it("names only another session in a single-session view, without a section rule", () => {
     const group = { name: "docs", current: false, todos: [{ seq: 1, text: "Review docs", done: false }] };
-    expect(render("view", [group], { session: "docs" })).toEqual([" ○ #1 Review docs", " 0/1 completed · docs"]);
-    expect(render("view", [{ ...group, current: true }], { session: "docs" })).toEqual([" ○ #1 Review docs", " 0/1 completed"]);
+    expect(render("view", [group], { session: "docs" })).toEqual([" ○  #1 Review docs", "    0/1 completed · docs"]);
+    expect(render("view", [{ ...group, current: true }], { session: "docs" })).toEqual([" ○  #1 Review docs", "    0/1 completed"]);
   });
 
   it.each(["toggle", "remove"])("keeps a missing %s target an error rather than showing an empty list", op => {
@@ -364,17 +364,17 @@ describe("run status rows", () => {
 
   it("colors the role in the completion status row like the agent rows", () => {
     const row = (agent: string) => renderSubagentDone({ details: { name: "rcard", agent, status: "done" } }, {}, colorTheme())
-      .render(120).find(line => stripTerminalSequences(line).includes("✓ rcard"))!;
+      .render(120).find(line => stripTerminalSequences(line).includes("✓  rcard"))!;
     expect(row("worker")).toContain("\x1b[38;2;130;170;255mworker");
     expect(row("reviewer")).toContain("\x1b[38;2;255;184;108mreviewer");
-    expect(stripTerminalSequences(row("worker"))).toContain("✓ rcard · worker");
+    expect(stripTerminalSequences(row("worker"))).toContain("✓  rcard · worker");
   });
 
   it.each([73, 120])("right-aligns running and done metadata at %i columns", width => {
     const running = renderRow("running", width);
     const done = renderRow("done", width);
-    expect(running).toMatch(/^    ● audit · worker +Super Long Model · high$/u);
-    expect(done).toMatch(/^    ✓ audit · worker · 13\.6M tokens · 0\.0 credits +Super Long Model · high$/u);
+    expect(running).toMatch(/^ ●  audit · worker +Super Long Model · high$/u);
+    expect(done).toMatch(/^ ✓  audit · worker · 13\.6M tokens · 0\.0 credits +Super Long Model · high$/u);
     expect(visibleWidth(running)).toBe(width);
     expect(visibleWidth(done)).toBe(width);
   });
@@ -393,34 +393,34 @@ describe("run status rows", () => {
   });
 
   it("drops usage, then thinking, then truncates the model as width shrinks", () => {
-    expect(renderRow("done", 51)).toMatch(/^    ✓ audit · worker +Super Long Model · high$/u);
-    expect(renderRow("done", 40)).toMatch(/^    ✓ audit · worker +Super Long Model$/u);
-    expect(renderRow("done", 28)).toMatch(/^    ✓ audit · worker +Super …$/u);
-    expect(renderRow("running", 28)).toMatch(/^    ● audit · worker +Super …$/u);
+    expect(renderRow("done", 51)).toMatch(/^ ✓  audit · worker +Super Long Model · high$/u);
+    expect(renderRow("done", 40)).toMatch(/^ ✓  audit · worker +Super Long Model$/u);
+    expect(renderRow("done", 28)).toMatch(/^ ✓  audit · worker +Super Lo…$/u);
+    expect(renderRow("running", 28)).toMatch(/^ ●  audit · worker +Super Lo…$/u);
     for (const width of [28, 40, 51]) expect(visibleWidth(renderRow("done", width))).toBe(width);
   });
 
   it("keeps expanded task and output wrapping without wrapping the metadata row", () => {
     const run = { ...layoutRun, status: "done", task: "An instruction that wraps over the available row width", result: "A result that also wraps over the available row width" };
     const lines = renderSpiderResult({ details: { run } }, { expanded: true }, theme, mkCtx({ action: "run" })).render(37);
-    expect(lines[0]).toMatch(/^    ✓ audit · worker +Super Long Model$/u);
+    expect(lines[0]).toMatch(/^ ✓  audit · worker +Super Long Model$/u);
     expect(lines.slice(1).join(" ")).toContain("instruction that wraps");
     expect(lines.slice(1).join(" ")).toContain("result that also wraps");
     expect(lines.every(line => visibleWidth(line) <= 37)).toBe(true);
   });
 
-  it("marks running work with a neutral glyph at the detail indent", () => {
+  it("marks running work with a neutral glyph at the glyph column", () => {
     const details = { run: { name: "todo-hunt", agent: "worker", model: "openai/gpt-5", status: "running" } };
     const lines = renderSpiderResult({ details }, { expanded: false }, marker, mkCtx({ action: "run" })).render(120);
-    expect(lines[0]).toMatch(/^    ⟨toolTitle\|●⟩ todo-hunt/u);
+    expect(lines[0]).toMatch(/^ ⟨toolTitle\|●⟩\s*todo-hunt/u);
   });
 
   it("does not repeat the agent when the run has no name", () => {
     const details = { run: { agent: "worker", status: "running" } };
     const row = renderSpiderResult({ details }, {}, theme, mkCtx({ action: "run" })).render(120)[0];
-    expect(row).toMatch(/^    ● worker +—$/u);
+    expect(row).toMatch(/^ ●  worker +—$/u);
     const msg = { details: { agent: "worker", status: "done", severity: "warning", summary: "Check the logs" } };
-    expect(renderSubagentDone(msg, {}, theme).render(120).map(line => line.trimEnd()).join("\n")).toMatch(/\n ◆  run\n    ✓ worker +—\n/u);
+    expect(renderSubagentDone(msg, {}, theme).render(120).map(line => line.trimEnd()).join("\n")).toMatch(/\n ◆  run\n ✓  worker +—\n/u);
     expect(renderEscalationMessage(msg, {}, theme).render(120).map(line => line.trimEnd()).join("\n")).toContain("escalation · worker\n");
   });
 
@@ -435,7 +435,7 @@ describe("run status rows", () => {
   it("marks the first output line separately from an expanded task continuation", () => {
     const details = { run: { name: "audit", agent: "worker", status: "done", task: "Check manifest\nRead logs", result: "Build failed\nManifest missing" } };
     const rows = renderSpiderResult({ details }, { expanded: true }, theme, mkCtx({ action: "run" })).render(120);
-    expect(rows.slice(1)).toEqual(["    ↳ Check manifest", "      Read logs", "    ↑ Build failed", "    Manifest missing"]);
+    expect(rows.slice(1)).toEqual([" ↳  Check manifest", "    Read logs", " ↑  Build failed", "    Manifest missing"]);
   });
 
   it("shows one named status row per run, with a blank line between runs", () => {
@@ -445,9 +445,9 @@ describe("run status rows", () => {
     ] };
     const args = { action: "run", tasks: [{ agent: "worker" }, { agent: "reviewer" }] };
     const lines = renderSpiderResult({ details }, { expanded: true }, theme, mkCtx(args)).render(120);
-    expect(lines[0]).toMatch(/^    × tia-2 · worker · 13\.6M tokens · 0\.0 credits +gpt-6\.2-sol · high$/u);
-    expect(lines.slice(1, 4)).toEqual(["    ↳ Check the manifest", "      Read the build logs", ""]);
-    expect(lines[4]).toMatch(/^    ● audit · reviewer +opus-5\.5$/u);
+    expect(lines[0]).toMatch(/^ ×  tia-2 · worker · 13\.6M tokens · 0\.0 credits +gpt-6\.2-sol · high$/u);
+    expect(lines.slice(1, 4)).toEqual([" ↳  Check the manifest", "    Read the build logs", ""]);
+    expect(lines[4]).toMatch(/^ ●  audit · reviewer +opus-5\.5$/u);
     expect(lines[0].length).toBe(120);
     expect(lines[4].length).toBe(120);
   });
@@ -713,16 +713,16 @@ describe("renderSpiderCall bold commands (UI standard)", () => {
 });
 
 describe("plain-text card alignment", () => {
-  it("starts styled fallback text in column 1 while retaining its style", () => {
+  it("starts styled fallback text in column 4 while retaining its style", () => {
     const component = renderSpiderResult(mkResult({}, "\x1b[31m  red\x1b[0m\n  second"), { expanded: true }, theme, mkCtx({ action: "loop" }));
     const rows = component.render(80);
-    expect(rows.map(stripTerminalSequences)).toEqual([" red", "   second"]);
+    expect(rows.map(stripTerminalSequences)).toEqual(["    red", "    second"]);
     expect(rows[0]).toContain("\x1b[31m");
   });
 
-  it.each(["loop", "schedule", "other"])("starts the first %s row in column 1", action => {
+  it.each(["loop", "schedule", "other"])("starts each %s row in column 4", action => {
     const component = renderSpiderResult(mkResult({}, "\n  first line\n  second line"), opts, theme, mkCtx({ action }));
-    expect(component.render(80)).toEqual([" first line", "   second line"]);
+    expect(component.render(80)).toEqual(["    first line", "    second line"]);
   });
 });
 
@@ -752,9 +752,9 @@ describe("renderSubagentDone transcript renderer (ctrl+o)", () => {
     const rows = renderSubagentDone({ details }, {}, theme).render(100).map(line => stripTerminalSequences(line).trimEnd());
     expect(rows).toContain(" ◆  run");
     expect(rows).not.toContain(" ◆  run · build · worker");
-    expect(rows).toContainEqual(expect.stringMatching(new RegExp(`^    ${glyph} build · worker +gpt-6\\.2-sol · high$`, "u")));
+    expect(rows).toContainEqual(expect.stringMatching(new RegExp(`^ ${glyph}  build · worker +gpt-6\\.2-sol · high$`, "u")));
     expect(rows).not.toContain(`    ${glyph}`);
-    expect(rows).toContain("    ↑ Package built successfully.");
+    expect(rows).toContain(" ↑  Package built successfully.");
     if (chain) expect(rows).toContain("    chain complete");
   });
   it("shows a completion title, status, and two hanging output lines", () => {
@@ -762,11 +762,11 @@ describe("renderSubagentDone transcript renderer (ctrl+o)", () => {
     const rows = renderSubagentDone(msg, {}, theme).render(120).map(line => line.trimEnd());
     expect(rows).toEqual([
       "", " ◆  run",
-      expect.stringMatching(/^    × tia-2 · worker · 13\.6M tokens · 0\.0 credits +gpt-6\.2-sol · high$/u),
-      "    ↑ line one", "    line two", "    … 1 more line", "",
+      expect.stringMatching(/^ ×  tia-2 · worker · 13\.6M tokens · 0\.0 credits +gpt-6\.2-sol · high$/u),
+      " ↑  line one", "    line two", "    … 1 more line", "",
     ]);
     const expanded = renderSubagentDone(msg, { expanded: true }, theme).render(120).map(line => line.trimEnd());
-    expect(expanded.slice(3, -1)).toEqual(["    ↑ line one", "    line two", "    line three"]);
+    expect(expanded.slice(3, -1)).toEqual([" ↑  line one", "    line two", "    line three"]);
   });
   it.each([["done", "toolSuccessBg"], ["failed", "toolErrorBg"], ["cancelled", "toolPendingBg"]])("paints the %s shell", (status, background) => {
     const out = renderSubagentDone({ ...msg, details: { ...msg.details, status } }, {}, th).render(200).join("\n");
@@ -820,7 +820,7 @@ describe("renderCommandOutput (slash-command transcript message)", () => {
     expect(collapsed.join("\n")).toContain("more");
     expect(collapsed.join("\n")).not.toContain("Final line");
     expect(expanded.join("\n")).toContain("Final line");
-    expect(expanded.some(line => /^ {3}\S/.test(line))).toBe(true); // continuation at column 3
+    expect(expanded.some(line => /^ {4}\S/.test(line))).toBe(true); // continuation at column 4
     expect(expanded.every(line => line.length <= 30)).toBe(true);
   });
 
@@ -854,7 +854,7 @@ describe("renderSpiderCall shows the command while it runs", () => {
 
   it.each(["exec", "exec_file", "batch"])("local %s uses the right text icon", (action) => {
     const title = renderSpiderCall({ action }, titleTheme, {}).render(200)[0];
-    expect(title).toBe(` ⟨toolTitle|${action === "exec" ? "$" : "◆"} ⟩ ⟨toolTitle|**${action}**⟩`);
+    expect(title).toBe(` ⟨toolTitle|◆ ⟩ ⟨toolTitle|**${action}**⟩`);
   });
 
   it("keeps local title behavior for shared arguments while naming a remote destination", () => {
@@ -930,7 +930,7 @@ describe("todo mutation results", () => {
   it("todo toggle shows the completed item without exposing its session id", () => {
     const c = renderSpiderResult(mkResult({ seq: 2, text: "leftover", done: true, session: "previous-session", name: "Cleanup" }), opts, theme, mkCtx({ action: "todo", op: "toggle", session: "previous" }));
     const text = c.render(100).join("\n");
-    expect(text).toBe(" ✓ #2 leftover");
+    expect(text).toBe(" ✓  #2 leftover");
   });
 
   it.each([{ removed: 1, kept: 2 }, { removed: 3, kept: 0 }])("todo clear displays counts %j", (details) => {

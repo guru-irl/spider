@@ -32,15 +32,24 @@ function sgrCodes(marker: string): string {
 // Both icon styles participate in wrapping. Match glyphs as alternatives, and keep the
 // bare ✗ and ⚠ for legacy output.
 const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\\-]/g, "\\$&");
-const markerGlyphs = (["spider", "task", "result", "failure", "warning", "success", "question", "running", "open", "paused", "active", "todoDone", "todoFailed", "todoPending", "content", "todo", "bullet", "message"] as const)
+const markerGlyphs = (["spider", "task", "runTask", "result", "failure", "warning", "success", "question", "running", "open", "paused", "active", "todoDone", "todoFailed", "todoPending", "content", "todo", "bullet", "message", "execPrompt"] as const)
   .flatMap(role => [icon("text", role), icon("nerd", role).trimEnd()])
   .concat(cardTitleIcon("nerd", "intercom").trimEnd()).map(escapeRegExp).join("|");
 const messageChars = [icon("text", "message"), icon("nerd", "message")].join("").replace(/[\\\]\-^]/g, "\\$&");
 const resultPrefix = new RegExp(`^([ \\t]*(?:(?:\\d+\\.[ \\t]+)?(?:[│✓✗⚠●○■◆▪▣•·\\-*]|${markerGlyphs})(?:[ \\t]*[→◆▪▣${messageChars}])?[ \\t]+|\\[[^\\]\\n]+\\][ \\t]+|\\d+\\.[ \\t]+|[ \\t]+))`, "u");
 
-/** One lead cell, the icon slot, and the title separator (or pill padding). */
+// Raw rows include one lead cell. The mounted card supplies that cell as padding
+// and adds the separate bar column, putting the glyph at cell 2 and text at 5.
+const CARD_GLYPH_COLUMN = 1;
+export const CARD_TEXT_COLUMN = CARD_GLYPH_COLUMN + CARD_TITLE_ICON_WIDTH + 1;
+
 export function cardDetailIndent(): string {
-  return " ".repeat(1 + CARD_TITLE_ICON_WIDTH + 1);
+  return " ".repeat(CARD_TEXT_COLUMN);
+}
+
+/** A styled marker and the padding before the text. An inline pill supplies one padding cell itself. */
+export function cardMarker(glyph: string, textPadding = 0): string {
+  return " ".repeat(CARD_GLYPH_COLUMN) + glyph + " ".repeat(Math.max(0, CARD_TEXT_COLUMN - CARD_GLYPH_COLUMN - visibleWidth(glyph) - textPadding));
 }
 
 const LEAD = /^((?:\x1b\[[0-9;:]*m)*) /u;

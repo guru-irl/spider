@@ -5,7 +5,7 @@ import { foregroundFromBackground, hasOtherBackground, reopenBackground } from "
 const BG_RESET = "\x1b[49m";
 const HALF_BOX = Symbol.for("spider.transcript.half-box");
 type Bar = (glyph: string) => string;
-type Binding = { enabled: () => boolean; bar?: Bar; titleGap: boolean };
+type Binding = { enabled: () => boolean; bar?: Bar; titleGap: boolean; titleHighlight: boolean };
 
 export function edgeInk(padding: string, width: number): { bg: string; ink: string } | undefined {
   const bg = /^\x1b\[[0-9;]+m/u.exec(padding)?.[0];
@@ -92,16 +92,25 @@ export function bindToolCardShell(component: Component & { children: Component[]
   if (padded(shell)) bindHalfBox(shell, () => enabled() && field(shell, "paddingY") === 1, bar, titleGap);
 }
 
+/** Reuse the last existing gutter cell for the padding of an icon-first pill. */
+function paintTitleGutter(row: string, bg: string): string {
+  const content = row.slice(bg.length);
+  const start = /^( +)((?:\x1b\[[0-9;:]*m)+)(?=[^\s\x1b])/u.exec(content);
+  if (!start || !hasOtherBackground(start[2]!, bg)) return row;
+  const [, gutter, paint] = start;
+  return bg + gutter!.slice(1) + paint + " " + content.slice(start[0].length);
+}
+
 interface MouseLayout { width: number; height: number; originalHeight: number; skipped: number; inset: number; gap?: number }
 
-export function bindHalfBox(component: Component, enabled: () => boolean, bar?: Bar, titleGap = false): boolean {
+export function bindHalfBox(component: Component, enabled: () => boolean, bar?: Bar, titleGap = false, titleHighlight = titleGap): boolean {
   const shell = component as Component & { [HALF_BOX]?: Binding };
-  if (shell[HALF_BOX]) { Object.assign(shell[HALF_BOX], { enabled, bar, titleGap }); return false; }
-  const binding: Binding = { enabled, bar, titleGap };
+  if (shell[HALF_BOX]) { Object.assign(shell[HALF_BOX], { enabled, bar, titleGap, titleHighlight }); return false; }
+  const binding: Binding = { enabled, bar, titleGap, titleHighlight };
   Object.defineProperty(shell, HALF_BOX, { value: binding });
   const render = shell.render;
   const mouse = shell.handleMouse;
-  let cache: { rows: readonly string[]; output: string[]; bar: string; titleGap: boolean; layout: MouseLayout } | undefined;
+  let cache: { rows: readonly string[]; output: string[]; bar: string; titleGap: boolean; titleHighlight: boolean; layout: MouseLayout } | undefined;
   shell.render = function (width) {
     const enabled = binding.enabled();
     const padding = field(shell, "paddingX");
@@ -111,7 +120,7 @@ export function bindHalfBox(component: Component, enabled: () => boolean, bar?: 
     const inner = width - inset;
     const rows = render.call(this, inner);
     const barKey = bar?.(BAND_GLYPHS.bar) ?? "";
-    if (enabled && cache?.rows === rows && cache.layout.width === width && cache.bar === barKey && cache.titleGap === binding.titleGap) return cache.output;
+    if (enabled && cache?.rows === rows && cache.layout.width === width && cache.bar === barKey && cache.titleGap === binding.titleGap && cache.titleHighlight === binding.titleHighlight) return cache.output;
     cache = undefined;
     if (!enabled) return rows;
     const colors = rows.length >= 3 && edgeInk(rows[0], inner);
@@ -126,11 +135,14 @@ export function bindHalfBox(component: Component, enabled: () => boolean, bar?: 
     const gap = binding.titleGap && body.length > 1 && !blank(body[1]!) ? 2 : undefined;
     if (gap) body.splice(gap - 1, 0, rows[0]!);
     const next = bar ? [bar(BAND_GLYPHS.barTop) + halfEdge(colors.ink, width - 1, "top"),
-      ...body.map(row => barKey + stripRow(row, colors.bg, inner, inset === 2 ? " " : "")),
+      ...body.map((row, i) => {
+        const painted = stripRow(row, colors.bg, inner, inset === 2 ? " " : "");
+        return barKey + (i === 0 && binding.titleHighlight ? paintTitleGutter(painted, colors.bg) : painted);
+      }),
       bar(BAND_GLYPHS.barBottom) + halfEdge(colors.ink, width - 1, "bottom")]
       : [halfEdge(colors.ink, inner, "top"), ...body.map(row => stripRow(row, colors.bg, inner)),
         halfEdge(colors.ink, inner, "bottom")];
-    cache = { rows, output: next, bar: barKey, titleGap: binding.titleGap,
+    cache = { rows, output: next, bar: barKey, titleGap: binding.titleGap, titleHighlight: binding.titleHighlight,
       layout: { width, height: next.length, originalHeight: rows.length, skipped: first - 1, inset, gap } };
     return next;
   };

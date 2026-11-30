@@ -1,6 +1,6 @@
 import { icon as uiIcon } from "../icons.js";
 import type { ThemeAdapter } from "../agents/types.js";
-import { sectionRule, fitResultLines, resultTrimmer } from "../renderers/types.js";
+import { CARD_TEXT_COLUMN, cardDetailIndent, cardMarker, sectionRule, fitResultLines, resultTrimmer } from "../renderers/types.js";
 
 /** The learning-graph shape produced by @spider/organism `buildLearningGraph`
  *  (nodes = learned skills / active memories, edges = skill↔skill or memory→skill). */
@@ -18,8 +18,8 @@ const EDGE_CAP = 6;
 export function renderInsights(g: InsightGraphView, theme: ThemeAdapter, width: number, expanded = false, transcript = false): string[] {
   const trim = resultTrimmer(expanded);
   const body: string[] = [];
-  const indent = transcript ? " " : "";
-  const detailIndent = `${indent}  `; // One badge cell and one space before the label.
+  const indent = transcript ? cardDetailIndent() : "";
+  const detailIndent = transcript ? indent : "  ";
   const nodes = g.nodes ?? [];
   const edges = g.edges ?? [];
   const manyGroups = nodes.length > 0 && edges.length > 0;
@@ -31,7 +31,7 @@ export function renderInsights(g: InsightGraphView, theme: ThemeAdapter, width: 
   for (const n of shownNodes) {
     const badge = theme.fg(n.kind === "skill" ? "success" : "dim", uiIcon(theme.iconStyle, n.kind === "skill" ? "active" : "bullet"));
     const cat = n.category ? theme.fg("muted", ` (${n.category})`) : "";
-    body.push(trim(`${indent}${badge} ${theme.fg("text", n.label)}${cat}`, width, ""));
+    body.push(trim(`${transcript ? cardMarker(badge) : badge + " "}${theme.fg("text", n.label)}${cat}`, width, ""));
   }
   if (!expanded && nodes.length > shownNodes.length) {
     body.push(trim(theme.fg("muted", `${detailIndent}… ${nodes.length - shownNodes.length} more`), width, ""));
@@ -50,7 +50,7 @@ export function renderInsights(g: InsightGraphView, theme: ThemeAdapter, width: 
       body.push(trim(theme.fg("muted", `${detailIndent}… ${edges.length - shownEdges.length} more`), width, ""));
     }
   }
-  return fitResultLines(body, width, expanded, transcript ? 3 : undefined);
+  return fitResultLines(body, width, expanded, transcript ? CARD_TEXT_COLUMN : undefined);
 }
 
 /** Component wrapper (cached by width) for mounting via ctx.ui.custom. */

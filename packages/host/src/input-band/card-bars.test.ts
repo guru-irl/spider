@@ -68,9 +68,9 @@ describe("solid tool title pills", () => {
       for (const expanded of [false, true]) {
         card.setExpanded(expanded);
         const rendered = card.render(64);
-        expectTitle(rendered, "dim", `${glyph} ${action}`);
+        expectTitle(rendered, "dim", `${glyph}  ${action}`);
         const rows = rendered.map(row => stripTerminalSequences(row).trimEnd());
-        const header = rows.findIndex(row => row.includes(`${action} · ${op}`));
+        const header = rows.findIndex(row => row.includes(`${action}  ${op}`));
         expect(rows.slice(header + 1, header + 3)).toEqual(["▌", `▌    ${text}`]);
         expect(rows.some(row => row.includes(more))).toBe(expanded);
       }
@@ -104,8 +104,8 @@ describe("solid tool title pills", () => {
         component.render(width).map(stripTerminalSequences).filter(row => row.trim());
       const [card, pending, input] = [rows(chat), rows(queue), rows(editor)];
       const column = (row: string, marker: string) => row.includes(marker) ? visibleWidth(row.slice(0, row.indexOf(marker))) : -1;
-      const titleGlyph = /^\S  (\S)/u.exec(card[1])?.[1] ?? "missing glyph";
-      expect([column(card[1], titleGlyph), column(pending[1], "\u{F051F}"), column(input[1], "Draft")]).toEqual([3, 2, 2]);
+      const titleGlyph = /^\S (\S)/u.exec(card[1])?.[1] ?? "missing glyph";
+      expect([column(card[1], titleGlyph), column(pending[1], "\u{F051F}"), column(input[1], "Draft")]).toEqual([2, 2, 2]);
       expect(column(card[1], "exec")).toBe(column(card.find(row => row.includes("true"))!, "true"));
       expect([card[0][0], pending[0][0], input[0][0]]).toEqual(["▖", "▖", "▖"]);
       expect([card[1][0], pending[1][0], input[1][0]]).toEqual(["▌", "▌", "▌"]);
@@ -118,8 +118,8 @@ describe("solid tool title pills", () => {
     update(card, { exitCode: 0 });
     card.setExpanded(expanded);
     const rows = card.render(64).map(row => stripTerminalSequences(row).trimEnd());
-    const header = rows.findIndex(row => row.includes("$ exec"));
-    expect(rows.slice(header + 1, header + 3)).toEqual(["▌", "▌    true"]);
+    const header = rows.findIndex(row => row.includes("◆  exec"));
+    expect(rows.slice(header + 1, header + 3)).toEqual(["▌", "▌ $  true"]);
     const answer = rows.findIndex(row => row.includes("exit 0"));
     expect(rows[answer - 1]).toBe("▌");
   });
@@ -141,32 +141,35 @@ describe("solid tool title pills", () => {
   });
 
   it("uses the gray bar color on a running subagent and an unfinished exec", () => {
-    expectTitle(renderSubagentDone({ details: { status: "running", agent: "worker" } }, {}, theme, "text").render(64), "dim", "◆ run");
-    expectTitle(execCard().render(64), "dim", "$ exec");
+    expectTitle(renderSubagentDone({ details: { status: "running", agent: "worker" } }, {}, theme, "text").render(64), "dim", "◆  run");
+    expectTitle(execCard().render(64), "dim", "◆  exec");
   });
   it("uses the green bar color on a successful exec and a finished subagent", () => {
     const card = execCard();
     update(card, { exitCode: 0 });
-    expectTitle(card.render(64), "success", "$ exec");
-    expectTitle(renderSubagentDone({ details: { status: "done", agent: "worker" } }, {}, theme, "text").render(64), "success", "◆ run");
+    expectTitle(card.render(64), "success", "◆  exec");
+    expectTitle(renderSubagentDone({ details: { status: "done", agent: "worker" } }, {}, theme, "text").render(64), "success", "◆  run");
   });
   it("recolors an existing exec title red on failure", () => {
     const card = execCard();
     card.render(64);
     update(card, { exitCode: 1 }, true);
-    expectTitle(card.render(64), "error", "$ exec");
+    expectTitle(card.render(64), "error", "◆  exec");
   });
   it("uses the yellow bar color on a warning escalation", () => {
     const notice = renderEscalationMessage({ details: { severity: "warning", summary: "Check the settings" } }, {}, theme, "text");
-    expectTitle(notice.render(64), "warning", "◆ escalation");
+    expectTitle(notice.render(64), "warning", "◆  escalation");
   });
   it("uses the accent bar color on the compaction title", () => {
-    const restore = installCompactionCard({ ...host, InteractiveMode }, {
+    stop();
+    const fullHost = { ...host, InteractiveMode };
+    stop = installTranscriptBands(fullHost, { inputBand: true, theme: () => theme, iconStyle: () => "text" });
+    const restore = installCompactionCard(fullHost, {
       theme: () => theme, iconStyle: () => "text", model: () => undefined, billing: () => undefined,
     });
     try {
       const summary = new CompactionSummaryMessageComponent({ role: "compactionSummary", summary: "Summary", tokensBefore: 100, timestamp: 0 });
-      expectTitle(summary.render(64), "accent", "compaction");
+      expectTitle(summary.render(64), "accent", "◐  compaction");
     } finally { restore(); }
   });
 });

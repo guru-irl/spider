@@ -5,6 +5,7 @@ import { createV0Intercom, hasV0IntercomConfig } from "@spider/roam/relocate/int
 import { fileURLToPath } from "node:url";
 import { registerIntercomOnce, intercomConflict, type IntercomBrokerPort } from "@spider/intercom";
 import { localMachineLabel, withIntercomCards } from "./intercom-cards.js";
+import { registerIntercomSessionNames } from "./intercom-session-names.js";
 import { withClickExpansion } from "./message-click-expansion.js";
 import { stripVTControlCharacters } from "node:util";
 import { isMainThread, parentPort, workerData } from "node:worker_threads";
@@ -1043,6 +1044,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     hasRoamIdentity = true;
   } catch { /* Missing or unreadable configuration leaves roaming disabled. */ }
   let intercom: ReturnType<typeof registerIntercomOnce> | undefined;
+  const sessionTargetName = registerIntercomSessionNames(activity.pi);
   try {
     const v0Factory = ports.v0Intercom ?? { hasConfig: hasV0IntercomConfig, create: createV0Intercom };
     const v0Configured = hasRoamIdentity && !legacyIntercomEnabled && v0Factory.hasConfig(paths.globalRoot);
@@ -1058,7 +1060,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       },
     } : undefined;
     if (!v0Configured) registerRoamIntercom(activity.pi, createHostIntercomPorts(admission));
-    intercom = registerIntercomOnce(withIntercomCards(activity.pi, () => iconStyle(), localMachineLabel()), ports.intercomBroker, v0);
+    intercom = registerIntercomOnce(withIntercomCards(activity.pi, () => iconStyle(), localMachineLabel(), sessionTargetName), ports.intercomBroker, v0);
   } catch {
     hostPi.on("session_start", (_event, ctx) => {
       const message = "Intercom is unavailable in this session. Spider's other features still work.";
@@ -1428,7 +1430,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     parameters: SPIDER_PARAMETERS,
     renderCall: (args: any, theme: any, context: any) => flushLeft(renderSpiderCall(args, theme, { ...context, iconStyle: iconStyle() })),
     renderResult: (result: any, options: any, theme: any, context: any) => flushLeft(renderSpiderResult(result, options, theme,
-      { ...context, iconStyle: iconStyle(), modelName: displayModel, formatRunCost: makeRunCostFormatter(() => usageServices.get(pi)?.snapshot()) }), context?.args?.action === "run"),
+      { ...context, iconStyle: iconStyle(), modelName: displayModel, sessionTargetName, formatRunCost: makeRunCostFormatter(() => usageServices.get(pi)?.snapshot()) }), context?.args?.action === "run"),
     async execute(toolCallId, args, signal, onUpdate, ctx) {
       if (args?.action === "notify") return toToolResult({ error: RETIRED_NOTIFY });
       if (!ordinaryWorkAllowed()) throw new Error("Session ownership is not available; run /spider roam doctor.");
@@ -1511,7 +1513,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   // Slash commands (/spider, /doctor, /stats, …) emit a spider.command message; render its
   // output lines themed in the transcript instead of an ephemeral toast.
   pi.registerMessageRenderer?.("spider.command", withClickExpansion((message, options, theme) =>
-    renderCommandOutput(message, options, theme, iconStyle(), displayModel),
+    renderCommandOutput(message, options, theme, iconStyle(), displayModel, sessionTargetName),
   ));
 
   pi.registerEntryRenderer?.("spider.organism", (entry: unknown, options: any, theme: unknown) =>

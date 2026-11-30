@@ -2,8 +2,8 @@ import { estimateTokens, type Theme } from "@earendil-works/pi-coding-agent";
 import {
   stripTerminalSequences, truncateToWidth, visibleWidth, type Component, type Container, type MarkdownOptions, type MarkdownTheme,
 } from "@earendil-works/pi-tui";
-import { ACTIVITY_FRAMES, bindHalfBox, cardDetailIndent, type IconStyle } from "@spider/ui";
-import { renderHighlightPill } from "../render-result.js";
+import { ACTIVITY_FRAMES, bindHalfBox, cardDetailIndent, cardMarker, type IconStyle } from "@spider/ui";
+import { renderHighlightPill } from "./card-title.js";
 import { formatAic } from "../usage/aic-display.js";
 import { priceCall, summaryModelRef } from "../usage/price.js";
 import type { UsageTokens } from "../usage/types.js";
@@ -42,9 +42,9 @@ function renderReceipt({ before, summary, model, key, expanded, bill }: Receipt,
   const mark = moon(style);
   const indent = cardDetailIndent().slice(1);
   const dim = (text: string) => theme.fg("dim", text);
-  const title = theme.fg("accent", mark) + " ".repeat(Math.max(0, indent.length - visibleWidth(mark) - 1)) + renderHighlightPill(theme, "accent", "compaction", "solid");
+  const title = renderHighlightPill(theme, "accent", `${cardMarker(mark).slice(1)}compaction`, "solid", "customMessageBg", "");
   const hint = key ? `${key} ${expanded ? "collapse" : "expand"}` : "";
-  const name = model ? dim(`· ${model}`) : "";
+  const name = model ? ` ${dim(model)}` : "";
   const openX = width - OPEN_WIDTH;
   // Preserve the model and key hint when they fit. On narrow cards the action
   // keeps its own row rather than turning a clipped word into a hit target.
@@ -162,7 +162,7 @@ export function installCompactionCard(host: InputBandHost, options: Options): ()
       if (state.layout) {
         states.set(this, state);
         state.layout.container.children = state.layout.styled;
-        if (bindHalfBox(this, () => !!slot.options && states.get(this)?.layout?.owner === slot.options, glyph => opts!.theme().fg("accent", glyph))) return this.render(width);
+        if (bindHalfBox(this, () => !!slot.options && states.get(this)?.layout?.owner === slot.options, glyph => opts!.theme().fg("accent", glyph), false, true)) return this.render(width);
       }
       return nativeRender.call(this, width);
     };

@@ -6,7 +6,7 @@
 import { truncateToWidth, visibleWidth, stripTerminalSequences, wrapTextWithAnsi, type Component as PiComponent } from "@earendil-works/pi-tui";
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { icon, reopenBackground, terminalOutput, type Component, type IconStyle } from "@spider/ui";
-import { isAgentModelRole, cachedLines, shortModel, renderRoleAccent, formatRunUsage, renderErrorResult, renderExecCall, renderExecResult, renderIndexResult, renderMessageResult, renderKillResult, renderTodoChecklist, renderStats, renderInsights, renderModels, renderConfig, renderBindResult, renderMigrateResult, renderEscalation, statusIcon, fitResultLines, cardDetailIndent, flushLeft, type ExecDetails, type ExecKind, type IndexDetails, type MessageDetails, type KillDetails, type TodoChecklistDetails, type BindDetails, type MigrateDetails, type StatsSummary, type InsightGraphView, type EscalationDetails, type ThemeAdapter, type PillVariant, type RunUsageCosts, type RunCostFormatter } from "@spider/ui";
+import { isAgentModelRole, cachedLines, shortModel, renderRoleAccent, formatRunUsage, renderErrorResult, renderExecCall, renderExecResult, renderIndexResult, renderMessageResult, renderKillResult, renderTodoChecklist, renderStats, renderInsights, renderModels, renderConfig, renderBindResult, renderMigrateResult, renderEscalation, statusIcon, fitResultLines, cardDetailIndent, cardMarker, CARD_TEXT_COLUMN, flushLeft, type ExecDetails, type ExecKind, type IndexDetails, type MessageDetails, type KillDetails, type TodoChecklistDetails, type BindDetails, type MigrateDetails, type StatsSummary, type InsightGraphView, type EscalationDetails, type ThemeAdapter, type PillVariant, type RunUsageCosts, type RunCostFormatter } from "@spider/ui";
 import {
   renderRememberResult,
   renderRecallResult,
@@ -20,7 +20,8 @@ import type { ModelEntry } from "@spider/models";
 import { renderSkillList, renderSkillView, renderDistill, renderCurateResult, type DrainReport, type SkillRow } from "@spider/organism";
 import { UI_CONFIG_SCHEMA, modelThinkingDisplay } from "./ui-thinking";
 import { createHalfBox } from "./input-band/box.js";
-import { renderCardTitle, renderHighlightPill } from "./input-band/card-title.js";
+import { cardTitleSeparator, renderCardTitle, renderHighlightPill } from "./input-band/card-title.js";
+import { cleanTargetLabel, type SessionTargetName } from "./intercom-session-names.js";
 import { toToolResult } from "./result";
 import { makeRunCostFormatter } from "./run-credits";
 import { restoreExecDetails } from "./exec-session-storage";
@@ -75,9 +76,11 @@ function textComponent(result: any, expanded = false, cleanOutput = false): Comp
   const text = blocks.filter((b) => b?.type === "text" && typeof b.text === "string").map((b) => b.text as string).join("\n");
   const raw = terminalOutput(text);
   const lines = nonblankLines((expanded || cleanOutput ? raw : raw.replace(/\x1b\[[0-9;]*m/g, "")).trim());
-  if (lines.length) lines[0] = lines[0].replace(/^(?:[ \t]*\x1b\[[0-9;]*m)*[ \t]*/u, prefix => prefix.replace(/[ \t]/gu, ""));
+  const indent = cardDetailIndent();
+  const body = lines.map((line, i) => indent + (cleanOutput && i > 0 ? line
+    : line.replace(/^(?:[ \t]*\x1b\[[0-9;]*m)*[ \t]*/u, prefix => prefix.replace(/[ \t]/gu, ""))));
   return {
-    render: (w: number) => fitResultLines(lines.map(line => line.trim() ? ` ${line}` : ""), w, expanded, 3),
+    render: (w: number) => fitResultLines(body, w, expanded, CARD_TEXT_COLUMN),
     invalidate() {},
   };
 }
@@ -89,9 +92,9 @@ function plainBody(text: string, expanded = false): Component {
 
 interface RunLike { token_count?: number; cost?: number; usageCosts?: RunUsageCosts; costText?: string; compactionCount?: number; id?: string; name?: string; agent?: string; model?: string | null; thinking?: string | null; status?: string; task?: string; result?: string | null }
 
-/** Wrap the text after a row marker, with continuations in column 3. */
+/** Wrap card text on the same column as the title label. */
 function cardRow(prefix: string, text: string, width: number, expanded: boolean): string[] {
-  return fitResultLines([prefix + text], width, expanded, 3);
+  return fitResultLines([prefix + text], width, expanded, CARD_TEXT_COLUMN);
 }
 
 function runBlock(t: T, r: RunLike, width: number, expanded: boolean, formatRunCost: RunCostFormatter, includeSubject: boolean): string[] {
@@ -108,7 +111,7 @@ function runBlock(t: T, r: RunLike, width: number, expanded: boolean, formatRunC
     subjects.push(t.italic(renderRoleAccent(adaptTheme(t), agent, agent)));
   }
   const indent = cardDetailIndent();
-  const base = indent + glyph + (subjects.length ? ` ${subjects.join(sep)}` : "");
+  const base = subjects.length ? cardMarker(glyph) + subjects.join(sep) : cardMarker(glyph).trimEnd();
   const costText = r.costText ?? (r.usageCosts ? formatRunCost(r.usageCosts)
     : r.model?.startsWith("github-copilot/") ? "" : undefined);
   const usage = ["done", "failed", "cancelled"].includes(status) && ((r.token_count ?? 0) > 0 || (r.compactionCount ?? 0) > 0)
@@ -125,14 +128,14 @@ function runBlock(t: T, r: RunLike, width: number, expanded: boolean, formatRunC
   const lines = cardRow("", header, width, expanded);
   const taskLines = nonblankLines((r.task ?? "").trim());
   if (taskLines.length) {
-    const textWidth = Math.max(1, width - visibleWidth(indent) - 2);
+    const textWidth = Math.max(1, width - CARD_TEXT_COLUMN);
     const wrapped = taskLines.flatMap(line => wrapTextWithAnsi(line, textWidth));
     const shown = expanded ? wrapped : wrapped.slice(0, 2);
     if (!expanded && wrapped.length > shown.length) {
       shown[shown.length - 1] = truncateToWidth(shown[shown.length - 1], Math.max(0, textWidth - 1), "") + "…";
     }
     for (const [i, line] of shown.entries()) {
-      lines.push(indent + (i === 0 ? t.fg("muted", icon(t.iconStyle, "runTask")) + " " : "  ") + t.fg("muted", line));
+      lines.push((i === 0 ? cardMarker(t.fg("muted", icon(t.iconStyle, "runTask"))) : indent) + t.fg("muted", line));
     }
   }
   const out = (r.result ?? "").trim();
@@ -140,8 +143,8 @@ function runBlock(t: T, r: RunLike, width: number, expanded: boolean, formatRunC
     const outLines = nonblankLines(out);
     const shown = expanded ? outLines : outLines.slice(0, 2);
     for (const [i, line] of shown.entries()) {
-      const marker = i === 0 ? `${t.fg("dim", icon(t.iconStyle, "result"))} ` : "";
-      lines.push(...cardRow(`${indent}${marker}`, t.fg("dim", line), width, expanded));
+      const prefix = i === 0 ? cardMarker(t.fg("dim", icon(t.iconStyle, "result"))) : indent;
+      lines.push(...cardRow(prefix, t.fg("dim", line), width, expanded));
     }
     const remaining = outLines.length - shown.length;
     if (remaining > 0) lines.push(clip(`${indent}${t.fg("dim", `… ${remaining} more line${remaining === 1 ? "" : "s"}`)}`, width));
@@ -150,7 +153,7 @@ function runBlock(t: T, r: RunLike, width: number, expanded: boolean, formatRunC
 }
 
 /** Caps and unverified/off levels are visible, not hidden in serialized details. */
-function thinkingNoticeLines(t: T, details: any, width: number, expanded: boolean, indent = " "): string[] {
+function thinkingNoticeLines(t: T, details: any, width: number, expanded: boolean, indent = cardDetailIndent()): string[] {
   const diagnostics: any[] = Array.isArray(details?.thinkingDiagnostics) ? details.thinkingDiagnostics : [];
   return [...new Set(diagnostics.filter(info => info?.effective === "off" || info?.requested !== info?.effective)
     .map(info => info?.notice).filter((notice): notice is string => typeof notice === "string"))]
@@ -168,7 +171,7 @@ function renderRun(t: T, details: any, expanded: boolean, formatRunCost: RunCost
         lines.push(...runBlock(t, run, width, expanded, formatRunCost, includeSubject));
       }
       lines.push(...thinkingNoticeLines(t, details, width, expanded, indent));
-      return fitResultLines(lines, width, expanded, 3);
+      return fitResultLines(lines, width, expanded, CARD_TEXT_COLUMN);
     },
     invalidate() {},
   };
@@ -209,15 +212,16 @@ function renderSearch(t: T, rows: any, expanded: boolean, query: unknown): Compo
     .filter(part => part.isWordLike).map(part => part.segment.toLowerCase()));
   return {
     render(width: number): string[] {
-      if (!list.length) return fitResultLines([t.fg("muted", " (no results)")], width, expanded, 3);
-      const lines = [t.fg("dim", ` ${list.length} result${list.length === 1 ? "" : "s"}`)];
+      const indent = cardDetailIndent();
+      if (!list.length) return fitResultLines([indent + t.fg("muted", "(no results)")], width, expanded, CARD_TEXT_COLUMN);
+      const lines = [indent + t.fg("dim", `${list.length} result${list.length === 1 ? "" : "s"}`)];
       for (const [i, hit] of list.entries()) {
         if (i > 0) lines.push("");
         const kind = terminalOutput(String(hit?.kind ?? ""));
         const memory = kind === "memory";
         const label = memory ? renderMemoryCategoryPill(adaptTheme(t), terminalOutput(String(hit?.category ?? hit?.title ?? "memory")))
           : t.pill?.("muted", kind) ?? ` ${kind} `;
-        const prefix = ` ${t.fg("dim", `${i + 1}.`)} ${label} `;
+        const prefix = `${cardMarker(t.fg("dim", `${i + 1}.`), 1)}${label} `;
         const column = visibleWidth(prefix);
         const source = hit?.source ? t.fg("dim", ` · ${terminalOutput(String(hit.source))}`) : "";
         let title = terminalOutput(String(hit?.title || "untitled"));
@@ -236,14 +240,10 @@ function renderSearch(t: T, rows: any, expanded: boolean, query: unknown): Compo
         snippet = nonblankLines(snippet).join("\n");
         if (snippet) {
           const text = highlightSearch(t, expanded ? snippet : snippet.replace(/\s+/gu, " ").trim(), terms, false);
-          if (expanded && column < width) {
-            for (const row of wrapTextWithAnsi(text, width - column).filter(row => stripTerminalSequences(row).trim())) {
-              lines.push(" ".repeat(column) + row);
-            }
-          } else lines.push(" ".repeat(column < width ? column : 3) + text);
+          lines.push(indent + text);
         }
       }
-      return fitResultLines(lines, width, expanded, 3);
+      return fitResultLines(lines, width, expanded, CARD_TEXT_COLUMN);
     },
     invalidate() {},
   };
@@ -266,7 +266,7 @@ function renderDoctor(t: T, details: any, expanded: boolean): Component {
       const clipDoctor = (line: string, w: number) => expanded ? line : clip(line, w);
       const glyph = statusIcon(adaptTheme(t), ok === true ? "ok" : ok === false ? "fail" : "off");
       const summary = ok === true ? "all checks passed" : ok === false ? "issues found" : "check status unknown";
-      const out = [clipDoctor(` ${glyph} ${t.fg("muted", summary)}`, width)];
+      const out = [clipDoctor(`${cardMarker(glyph)}${t.fg("muted", summary)}`, width)];
       for (const c of checks) {
         const idx = c.indexOf(":");
         if (idx > 0) {
@@ -277,7 +277,7 @@ function renderDoctor(t: T, details: any, expanded: boolean): Component {
           out.push(clipDoctor(`${cardDetailIndent()}${t.fg("muted", c)}`, width));
         }
       }
-      return fitResultLines(out, width, expanded, 3);
+      return fitResultLines(out, width, expanded, CARD_TEXT_COLUMN);
     },
     invalidate() {},
   };
@@ -309,14 +309,14 @@ function renderControlModels(t: T, details: any, expanded: boolean): Component {
     const role = String(details.role ?? "");
     const roleLabel = isAgentModelRole(role) ? t.italic(role) : role;
     const line = details.ok
-      ? statusIcon(th, "ok") + " " + th.fg("text", details.cleared === false
+      ? cardMarker(statusIcon(th, "ok")) + th.fg("text", details.cleared === false
         ? `no local override for ${roleLabel}`
         : details.cleared ? `clear ${roleLabel} (local)`
         : `set ${roleLabel} ${icon(th.iconStyle, "arrowRight")} ${String(details.ref ?? "")} (global)`)
-      : th.fg("error", icon(th.iconStyle, "failure")) + " " + th.fg("text", String(details.error ?? "failed"));
+      : cardMarker(statusIcon(th, "fail")) + th.fg("text", String(details.error ?? "failed"));
     const shadow = details.ok && details.shadowedBy
       ? `This worktree overrides it with ${String(details.shadowedBy.ref)} in ${String(details.shadowedBy.file)}` : "";
-    return { render: (w: number) => fitResultLines([` ${line}`, ...(shadow ? [detailRow(t, shadow)] : []), ...renderConfigErrors(t, details)], w, expanded, 3), invalidate() {} };
+    return { render: (w: number) => fitResultLines([line, ...(shadow ? [detailRow(t, shadow)] : []), ...renderConfigErrors(t, details)], w, expanded, CARD_TEXT_COLUMN), invalidate() {} };
   }
   const catalog: ModelEntry[] = Array.isArray(details?.catalog) ? details.catalog : [];
   const defaults: Record<string, string> = (details?.defaults as Record<string, string>) ?? {};
@@ -340,16 +340,16 @@ function renderControlConfig(t: T, details: any, expanded: boolean): Component {
   }
   if (details && (details.ok !== undefined || details.error !== undefined)) {
     const line = details.error
-      ? th.fg("error", icon(th.iconStyle, "failure")) + " " + th.fg("text", String(details.error))
-      : statusIcon(th, "ok") + " " + th.fg("text", `${details.op === "unset" ? "unset" : "set"} ${String(details.key ?? "")}${details.op === "unset" ? "" : ` ${icon(th.iconStyle, "arrowRight")} ${typeof details.value === "object" && details.value !== null ? JSON.stringify(details.value) : String(details.value ?? "")}`}${details.scope ? ` (${String(details.scope)})` : ""}${details.key === "ui.footer" ? " (applies from next session)" : ""}`);
+      ? cardMarker(statusIcon(th, "fail")) + th.fg("text", String(details.error))
+      : cardMarker(statusIcon(th, "ok")) + th.fg("text", `${details.op === "unset" ? "unset" : "set"} ${String(details.key ?? "")}${details.op === "unset" ? "" : ` ${icon(th.iconStyle, "arrowRight")} ${typeof details.value === "object" && details.value !== null ? JSON.stringify(details.value) : String(details.value ?? "")}`}${details.scope ? ` (${String(details.scope)})` : ""}${details.key === "ui.footer" ? " (applies from next session)" : ""}`);
     const destination = details.ok && details.file ? `Config file: ${String(details.file)}` : "";
     const shadow = details.ok && details.shadowedBy ? `Shadowed by ${String(details.shadowedBy)} config` : "";
-    return { render: (w: number) => fitResultLines([` ${line}`, ...[destination, shadow].filter(Boolean).map(text => detailRow(t, text))], w, expanded, 3), invalidate() {} };
+    return { render: (w: number) => fitResultLines([line, ...[destination, shadow].filter(Boolean).map(text => detailRow(t, text))], w, expanded, CARD_TEXT_COLUMN), invalidate() {} };
   }
   if (details?.key !== undefined) {
     const source = details.source === undefined || (details.value === undefined && details.source === "unset")
       ? "" : ` (${typeof details.source === "string" ? details.source : JSON.stringify(details.source)})`;
-    return { render: () => [` ${String(details.key)}: ${details.value === undefined ? "(unset)" : typeof details.value === "object" && details.value !== null ? JSON.stringify(details.value) : String(details.value)}${source}`, ...renderConfigErrors(t, details)], invalidate() {} };
+    return { render: () => [`${cardDetailIndent()}${String(details.key)}: ${details.value === undefined ? "(unset)" : typeof details.value === "object" && details.value !== null ? JSON.stringify(details.value) : String(details.value)}${source}`, ...renderConfigErrors(t, details)], invalidate() {} };
   }
   return plainBody("(no configuration)", expanded);
 }
@@ -359,15 +359,15 @@ function renderControlMemory(t: T, details: any, expanded: boolean): Component {
   const entries: any[] = Array.isArray(details?.entries) ? details.entries : [];
   return {
     render(w: number): string[] {
-      const out = [t.fg("muted", ` ${entries.length} active · ${Number(details?.usage ?? 0)} chars`)];
-      if (!entries.length) out.push(t.fg("dim", " (no active memories)"));
+      const out = [detailRow(t, `${entries.length} active · ${Number(details?.usage ?? 0)} chars`, "muted")];
+      if (!entries.length) out.push(detailRow(t, "(no active memories)", "dim"));
       for (const [i, entry] of entries.entries()) {
         if (i > 0) out.push("");
-        out.push(` ${t.fg("dim", icon(t.iconStyle, "active"))} ${t.fg("accent", `[${String(entry?.category ?? "?")}]`)}`);
+        out.push(`${cardMarker(t.fg("dim", icon(t.iconStyle, "active")))}${t.fg("accent", `[${String(entry?.category ?? "?")}]`)}`);
         const content = nonblankLines(String(entry?.content ?? "")).join("\n");
         if (content) out.push(detailRow(t, expanded ? content : content.replace(/\s+/gu, " ").trim()));
       }
-      return fitResultLines(out, w, expanded, 3);
+      return fitResultLines(out, w, expanded, CARD_TEXT_COLUMN);
     },
     invalidate() {},
   };
@@ -376,20 +376,20 @@ function renderControlMemory(t: T, details: any, expanded: boolean): Component {
 function renderUpstreamWatch(t: T, details: any, expanded: boolean): Component {
   if (details?.marked) {
     const { package: name, ref, sha } = details.marked;
-    return { render: w => fitResultLines([` ${t.fg("success", icon(t.iconStyle, "success"))} Marked ${name} reviewed at ${sha ?? ref}`], w, expanded, 3), invalidate() {} };
+    return { render: w => fitResultLines([`${cardMarker(statusIcon(adaptTheme(t), "ok"))}Marked ${name} reviewed at ${sha ?? ref}`], w, expanded, CARD_TEXT_COLUMN), invalidate() {} };
   }
   const packages: any[] = Array.isArray(details?.packages) ? details.packages : [];
-  const rows = [` ${packages.length} packages checked · ${details?.todosAdded ?? 0} new cherry-pick todos`];
+  const rows = [`${cardDetailIndent()}${packages.length} packages checked · ${details?.todosAdded ?? 0} new cherry-pick todos`];
   for (const [i, pkg] of packages.entries()) {
     if (i > 0) rows.push("");
     const candidates: any[] = Array.isArray(pkg.candidates) ? pkg.candidates : [];
     const state = pkg.state === "up-to-date" ? "up to date" : pkg.state === "candidates" ? `${candidates.length} candidates` : String(pkg.state).replaceAll("-", " ");
     const glyph = statusIcon(adaptTheme(t), pkg.state === "up-to-date" ? "ok" : pkg.state === "candidates" ? "off" : "warn");
-    rows.push(` ${glyph} ${pkg.package} · ${state}`);
+    rows.push(`${cardMarker(glyph)}${pkg.package} · ${state}`);
     if (pkg.reason) rows.push(detailRow(t, String(pkg.reason).split("\n")[0]));
     for (const candidate of candidates) rows.push(detailRow(t, `${String(candidate.commit).slice(0, 7)} ${candidate.subject}`));
   }
-  return { render: (w: number) => fitResultLines(rows, w, expanded, 3), invalidate() {} };
+  return { render: (w: number) => fitResultLines(rows, w, expanded, CARD_TEXT_COLUMN), invalidate() {} };
 }
 
 /** Match pi's truncateTail defaults and reverse byte accounting (core/tools/truncate.js).
@@ -625,14 +625,16 @@ function toFetchDetails(_args: any, details: any): IndexDetails {
 }
 
 /** Map the intercom message args+result → MessageDetails for renderMessageResult. */
-function toMessageDetails(args: any, details: any, diagnostic = details?.error): MessageDetails {
+function toMessageDetails(args: any, details: any, sessionTargetName?: SessionTargetName, diagnostic = details?.error): MessageDetails {
   const kind = String(args?.kind ?? "");
   const verb: MessageDetails["verb"] = kind === "ask" ? "ask" : kind === "reply" ? "reply" : kind === "broadcast" ? "broadcast" : "send";
   const delivery = ["child-accepted", "broker-accepted", "queued", "unavailable", "delivered", "accepted but not confirmed", "no reply yet, delivery unknown", "refused"].includes(details?.delivery)
     ? details.delivery : typeof details?.error === "string" && !details?.queued ? "unavailable" : undefined;
-  const targetName = details?.runName ?? details?.sessionName;
-  let error = typeof diagnostic === "string" ? diagnostic : undefined;
+  const to = typeof args?.to === "string" ? args.to.trim() || undefined : undefined;
   const runId = details?.runId;
+  const targetName = cleanTargetLabel(details?.runName) ?? (runId ? undefined
+    : cleanTargetLabel(details?.sessionName) ?? (to ? sessionTargetName?.(to) : undefined));
+  let error = typeof diagnostic === "string" ? diagnostic : undefined;
   if (error && typeof runId === "string" && runId && typeof targetName === "string") {
     error = error.replaceAll(`Subagent ${runId}`, () => targetName)
       .replaceAll(`child ${runId}`, () => targetName)
@@ -640,7 +642,7 @@ function toMessageDetails(args: any, details: any, diagnostic = details?.error):
       .replace(/^This run is owned by session [^;]+;/u, "This run is owned by another session;");
   }
   return {
-    verb, to: args?.to ? String(args.to) : undefined, from: details?.from, targetName, kind: kind || undefined,
+    verb, to: cleanTargetLabel(to), from: details?.from, targetName, kind: kind || undefined,
     body: nonblankLines(String(args?.message ?? "")).join("\n"), delivered: details?.delivered === true,
     delivery, transformed: details?.transformed === true, recipientAcknowledged: details?.recipientAcknowledged, error,
   };
@@ -701,7 +703,7 @@ function renderSpiderResultBody(
       || "Call failed (no error message)";
     const th = adaptTheme(t);
     if (action === "message" && ["queued", "broker-accepted", "unavailable", "refused"].includes(details?.delivery)) {
-      const d = toMessageDetails(context?.args, details, terminalOutput(message));
+      const d = toMessageDetails(context?.args, details, context?.sessionTargetName, terminalOutput(message));
       return { render: (width: number) => renderMessageResult(d, { theme: th, width, expanded }), invalidate() {} };
     }
     const displayMessage = terminalOutput(action === "todo"
@@ -752,7 +754,7 @@ function renderSpiderResultBody(
       return { render: (w: number) => renderIndexResult(d, { theme: th, width: w, expanded }), invalidate() {} };
     }
     case "message": {
-      const d = toMessageDetails(context?.args, details);
+      const d = toMessageDetails(context?.args, details, context?.sessionTargetName);
       const th = adaptTheme(t);
       return { render: (w: number) => renderMessageResult(d, { theme: th, width: w, expanded }), invalidate() {} };
     }
@@ -762,7 +764,7 @@ function renderSpiderResultBody(
     }
     case "remember": {
       const body = wrapBespoke(renderRememberResult(details as StageResult, expanded, adaptTheme(t)));
-      return { render: (width: number) => fitResultLines([...body.render(width).filter(line => stripTerminalSequences(line).trim()), ...thinkingNoticeLines(t, details, width, expanded)], width, expanded, 3), invalidate: () => body.invalidate?.() };
+      return { render: (width: number) => fitResultLines([...body.render(width).filter(line => stripTerminalSequences(line).trim()), ...thinkingNoticeLines(t, details, width, expanded)], width, expanded, CARD_TEXT_COLUMN), invalidate: () => body.invalidate?.() };
     }
     case "recall": return wrapBespoke(renderRecallResult((details as MemoryRecord[]).map(record => ({ ...record, content: nonblankLines(record.content).join(expanded ? "\n" : " ") })), expanded, adaptTheme(t)));
     case "todo": {
@@ -781,7 +783,7 @@ function renderSpiderResultBody(
     case "notify": {
       if (details?.ok !== true) return textComponent(result, expanded);
       const publication = details.presentation === "panel-feed" ? " · panel feed" : "";
-      return { render: w => fitResultLines([` ${t.fg("success", icon(t.iconStyle, "success"))} Notification stored${publication}`], w, expanded, 3), invalidate() {} };
+      return { render: w => fitResultLines([`${cardMarker(statusIcon(adaptTheme(t), "ok"))}Notification stored${publication}`], w, expanded, CARD_TEXT_COLUMN), invalidate() {} };
     }
     case "import": return wrapBespoke(renderImportResult(details as any, expanded));
     case "control":
@@ -804,14 +806,14 @@ function renderSpiderResultBody(
         const archived = details?.ok === true && details?.removed?.status === "archived";
         const status = archived ? `archived memory${details.scope ? ` · ${details.scope}` : ""}` : "memory was not archived";
         const glyph = statusIcon(adaptTheme(t), archived ? "ok" : "fail");
-        return { render: w => fitResultLines([` ${glyph} ${status}`], w, expanded, 3), invalidate() {} };
+        return { render: w => fitResultLines([`${cardMarker(glyph)}${status}`], w, expanded, CARD_TEXT_COLUMN), invalidate() {} };
       }
       if (context?.args?.command === "memory" && sub === "approve") {
         const receipt = details as StageResult & { scope?: string };
         return wrapBespoke(renderRememberResult({ ...receipt, scope: receipt.scope ?? (context.args.scope === "global" ? "global" : "repo") }, expanded, adaptTheme(t)));
       }
       if (context?.args?.command === "memory" && sub === "reject") return {
-        render: w => fitResultLines([` ${t.fg("success", icon(t.iconStyle, "success"))} Rejected pending memory`], w, expanded, 3), invalidate() {},
+        render: w => fitResultLines([`${cardMarker(statusIcon(adaptTheme(t), "ok"))}Rejected pending memory`], w, expanded, CARD_TEXT_COLUMN), invalidate() {},
       };
       if (sub === "upstream-watch") return renderUpstreamWatch(t, details, expanded);
       if (context?.args?.command === "skill" && sub === "curate") return plainBody(renderCurateResult(details), expanded);
@@ -891,7 +893,7 @@ export function renderSpiderResult(result: any, options: any, theme: any, contex
     const rows = body.render(width);
     const lines = isExecAction(action)
       ? [...(execCallCommands(action, context.args).some(command => command.trim()) ? [""] : []), ...rows]
-      : fitResultLines(rows, width, options?.expanded === true, 3);
+      : fitResultLines(rows, width, options?.expanded === true, CARD_TEXT_COLUMN);
     return restoreCardBackground(lines, theme, cardBackground(context));
   }, () => {
     body?.invalidate?.();
@@ -914,7 +916,7 @@ export function renderSpiderCall(args: any, theme: any, context: any, barColor?:
     const { title: verb, pill } = renderCardTitle(theme, "spider", label, t.iconStyle, {
       action: context?.titleTool ?? label, color, background: cardBackground(context),
     });
-    const subjectLine = (subject: string) => (pill ? "" : " ") + t.fg("toolTitle", `· ${subject}`);
+    const subjectLine = (subject: string) => " " + t.fg("toolTitle", pill ? subject : `· ${subject}`);
     let suffix = verb;
     if (action === "run") {
       const mode = Array.isArray(args?.pipeline) ? "pipeline"
@@ -935,7 +937,7 @@ export function renderSpiderCall(args: any, theme: any, context: any, barColor?:
     }
     if (context?.titleDetails?.length) {
       for (const detail of context.titleDetails as { text: string; agent: boolean }[]) {
-        suffix += t.fg("toolTitle", pill && suffix === verb ? "· " : " · ") + (detail.agent ? t.italic(renderRoleAccent(adaptTheme(t), detail.text, detail.text)) : t.fg("toolTitle", detail.text));
+        suffix += t.fg("toolTitle", cardTitleSeparator(pill && suffix === verb)) + (detail.agent ? t.italic(renderRoleAccent(adaptTheme(t), detail.text, detail.text)) : t.fg("toolTitle", detail.text));
       }
     }
     const line = ` ${suffix}`;
@@ -995,7 +997,7 @@ export function renderSubagentDone(message: any, options: NotificationOptions, t
  *  Same title and body as a tool call, with the slash prefix. Normalize the dispatch
  *  result via toToolResult so both control result shapes populate result.details.
  *  Ctrl+O (options.expanded) expands. */
-export function renderCommandOutput(message: any, options: NotificationOptions, theme: any, iconStyle?: IconStyle, modelName?: T["modelName"]): PiComponent {
+export function renderCommandOutput(message: any, options: NotificationOptions, theme: any, iconStyle?: IconStyle, modelName?: T["modelName"], sessionTargetName?: SessionTargetName): PiComponent {
   const d = message?.details;
   const args = d?.args ?? { action: "command" };
   const result = d?.result ?? {};
@@ -1006,7 +1008,7 @@ export function renderCommandOutput(message: any, options: NotificationOptions, 
     ["queued", "child-accepted", "accepted but not confirmed", "no reply yet, delivery unknown"].includes(details?.delivery ?? "")
     || details?.delivery === "broker-accepted" && details.recipientAcknowledged !== true
   );
-  const context = { args, expanded, isError: normalized.isError, isPartial: !normalized.isError && (Boolean(details?.warning) || pendingMessage), iconStyle, modelName, titleTool: "command" };
+  const context = { args, expanded, isError: normalized.isError, isPartial: !normalized.isError && (Boolean(details?.warning) || pendingMessage), iconStyle, modelName, sessionTargetName, titleTool: "command" };
   const background = cardBackground(context);
   const box = createHalfBox(options.outputPad ?? 1, text => mkTheme(theme).bg(background, text), glyph => mkTheme(theme).fg("dim", glyph), true);
   const titleArgs = args.action ? args : { action: args.command ?? "command" };
@@ -1015,12 +1017,12 @@ export function renderCommandOutput(message: any, options: NotificationOptions, 
     const content = d == null ? message?.content : result.text;
     const text = typeof content === "string" ? content : Array.isArray(content)
       ? content.filter(block => block?.type === "text" && typeof block.text === "string").map(block => block.text).join("\n") : "";
-    const lines = nonblankLines(text).map(line => ` ${line.trim()}`);
+    const lines = nonblankLines(text).map(line => cardDetailIndent() + line.trim());
     box.addChild(flushLeft({
       render: (width: number) => {
         const shown = expanded ? lines : lines.slice(0, 5);
         const remaining = lines.length - shown.length;
-        return restoreCardBackground(fitResultLines([...shown, ...(remaining ? [` … ${remaining} more line${remaining === 1 ? "" : "s"}`] : [])], width, expanded, 3), theme, background);
+        return restoreCardBackground(fitResultLines([...shown, ...(remaining ? [`${cardDetailIndent()}… ${remaining} more line${remaining === 1 ? "" : "s"}`] : [])], width, expanded, CARD_TEXT_COLUMN), theme, background);
       },
       invalidate() {},
     }));
@@ -1048,7 +1050,7 @@ export function renderOrganismEntry(entry: unknown, options: NotificationOptions
       const t = mkTheme(theme);
       const marker = icon(iconStyle, failed ? "failure" : state === "partial" ? "warning" : completed ? "success" : "open");
       const color = failed ? "error" : state === "partial" ? "warning" : completed ? "success" : "muted";
-      const lines = [` ${t.fg(color, marker)} ${state}`];
+      const lines = [`${cardMarker(t.fg(color, marker))}${state}`];
       const detail = (text: string) => `${cardDetailIndent()}${t.fg("toolOutput", text)}`;
       if (report) {
         lines[0] += t.fg("toolOutput", ` · ${report.memoryStaged} memories · ${report.skillsQueued === undefined && report.skillsStaged > 0 ? `${report.skillsStaged} skills staged` : `${report.skillsQueued ?? 0} skills queued`} · ${report.todosAdded} todos`);
@@ -1060,7 +1062,7 @@ export function renderOrganismEntry(entry: unknown, options: NotificationOptions
           lines.push(detail("Review: spider control memory sub=pending · spider skill op=list"));
         }
       }
-      return restoreCardBackground(fitResultLines(lines, width, options?.expanded === true, 3), theme, background);
+      return restoreCardBackground(fitResultLines(lines, width, options?.expanded === true, CARD_TEXT_COLUMN), theme, background);
     },
     invalidate() {},
   }));

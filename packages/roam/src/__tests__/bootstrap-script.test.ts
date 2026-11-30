@@ -2,6 +2,7 @@ import { expect, it } from "vitest";
 import { posix } from "node:path";
 import { runInNewContext } from "node:vm";
 import * as bootstrap from "../bootstrap-script";
+import runtimeSource from "../runtime.ts?raw";
 import { bootstrapPeer, healthyInventory, inventoryEnvelope } from "./bootstrap-fixture";
 
 type Entry = { kind: "file" | "directory" | "socket" | "symlink"; uid?: number; mode?: number; nlink?: number; size?: number; readable?: boolean; executable?: boolean; content?: string; target?: string };
@@ -133,6 +134,13 @@ function fakeSystem() {
     },
   };
 }
+
+it("embeds the same identity wrapper as the typed roaming runtime", () => {
+  const wrapper = (source: string) => /^(?:export )?(function readLocalIdentity\([\s\S]*?^\})/m.exec(source)?.[1];
+  const typed = wrapper(runtimeSource);
+  expect(typed).toBeTypeOf("string");
+  expect(wrapper(bootstrap.BOOTSTRAP_LEGACY_PAIR_SCRIPT)).toBe(typed);
+});
 
 it("inventories a protected group-writable runtime without collecting auth bytes", () => {
   const system = fakeSystem();

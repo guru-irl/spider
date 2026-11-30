@@ -178,14 +178,22 @@ export async function beginRunCheckpoint(root: string, paths: readonly string[],
 export async function recordCheckpointIntents(root: string, checkpoint: UpgradeCheckpoint, files: readonly (Omit<InstallFile, 'bytes'> & { bytes: Buffer | null })[], journal: SetupJournal): Promise<void> {
   const run = checkpoint.runs.at(-1)!;
   const planned = new Map(run.planned.map(file => [file.path, file]));
+  const blobs = new Map<string, Buffer>();
   for (const file of files) {
     if (file.snapshotOnly || file.updateAfterCutover) continue;
     const before = run.before.find(state => state.path === file.path)!;
     const hash = file.bytes === null ? null : digest(file.bytes);
     if (before.hash === hash) continue;
-    if (file.bytes !== null) await saveBlob(root, file.bytes, hash!);
+    if (file.bytes !== null) blobs.set(hash!, file.bytes);
     const requested = file.mode ?? journal.entries.find(entry => entry.path === file.path)?.mode ?? 0o600;
     planned.set(file.path, { path: file.path, hash, mode: before.hash === null ? requested & ~process.umask() : requested });
+  }
+  // Distinct hashes have independent destinations. Drain every started writer
+  // before releasing the setup lock, even if a blob write failed.
+  const entries = [...blobs], batchSize = 8;
+  for (let i = 0; i < entries.length; i += batchSize) {
+    const results = await Promise.allSettled(entries.slice(i, i + batchSize).map(([hash, bytes]) => saveBlob(root, bytes, hash)));
+    for (const result of results) if (result.status === 'rejected') throw result.reason;
   }
   run.planned = [...planned.values()];
   await save(root, checkpoint);

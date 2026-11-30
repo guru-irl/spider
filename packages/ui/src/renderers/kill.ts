@@ -1,4 +1,4 @@
-import { cardDetailIndent, fitResultLines, resultTrimmer, statusIcon } from "./types.js";
+import { CARD_TEXT_COLUMN, cardMarker, cardDetailIndent, fitResultLines, resultTrimmer, statusIcon } from "./types.js";
 import type { RenderCtx } from "./types.js";
 
 export interface KillResultLine {
@@ -21,7 +21,7 @@ export function renderKillResult(details: KillDetails, ctx: RenderCtx): string[]
   // Empty-state branch (currently only reachable when requested="all" since
   // resolveKillTargets returns [] only for "all"; kept defensive for API robustness)
   if (rows.length === 0 && !details.error) {
-    return fitResultLines([trim(` ${theme.fg("muted", `no active subagents to kill`)}`, width, "")], width, expanded, 3);
+    return fitResultLines([trim(`${cardDetailIndent()}${theme.fg("muted", `no active subagents to kill`)}`, width, "")], width, expanded, CARD_TEXT_COLUMN);
   }
   
   const out: string[] = [];
@@ -29,7 +29,7 @@ export function renderKillResult(details: KillDetails, ctx: RenderCtx): string[]
   // Error banner — show ABOVE rows when both error and rows exist (partial failure),
   // or alone when rows are empty (resolution failure)
   if (details.error) {
-    out.push(trim(` ${statusIcon(theme, "fail")} ${theme.fg("error", details.error)}`, width, "…"));
+    out.push(trim(`${cardMarker(statusIcon(theme, "fail"))}${theme.fg("error", details.error)}`, width, "…"));
   }
   for (const [i, r] of rows.entries()) {
     if (i > 0) out.push("");
@@ -40,7 +40,7 @@ export function renderKillResult(details: KillDetails, ctx: RenderCtx): string[]
     const textColor = isKilled ? "success" : isBenign ? "warning" : "error";
     const via = r.via !== "none" ? ` ${theme.fg("dim", "·")} ${theme.fg("muted", `via ${r.via}`)}` : "";
     out.push(trim(
-      ` ${icon} ${theme.bold(r.name)} ${theme.fg("dim", "·")} ${theme.fg(textColor, r.outcome)}${via}`,
+      `${cardMarker(icon)}${theme.bold(r.name)} ${theme.fg("dim", "·")} ${theme.fg(textColor, r.outcome)}${via}`,
       width, "",
     ));
     if (r.lastActivity) {
@@ -50,5 +50,5 @@ export function renderKillResult(details: KillDetails, ctx: RenderCtx): string[]
       out.push(trim(`${cardDetailIndent()}${theme.fg("error", `error: ${r.error}`)}`, width, ""));
     }
   }
-  return fitResultLines(out, width, expanded, 3);
+  return fitResultLines(out, width, expanded, CARD_TEXT_COLUMN);
 }

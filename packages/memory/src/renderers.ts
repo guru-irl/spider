@@ -1,5 +1,5 @@
 import { stripTerminalSequences, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import { cardDetailIndent, fitResultLines, icon, renderErrorResult, statusIcon, type Component, type ThemeAdapter } from "@spider/ui";
+import { CARD_TEXT_COLUMN, cardDetailIndent, cardMarker, fitResultLines, icon, renderErrorResult, statusIcon, type Component, type ThemeAdapter } from "@spider/ui";
 import type { MemoryRecord } from "./types";
 import type { StageResult } from "./staging";
 
@@ -14,12 +14,12 @@ export function renderMemoryCategoryPill(theme: ThemeAdapter, category: string):
   return theme.pill?.(colors.get(category) ?? "muted", category) ?? ` ${category} `;
 }
 
-/** Keep every continuation under the content, not beneath its category. */
+/** The category is inline metadata; wrapped content returns to the card text column. */
 function memoryRows(prefix: string, text: string, width: number, expanded: boolean): string[] {
   const column = visibleWidth(prefix);
-  if (!expanded || width <= column) return fitResultLines([prefix + text], width, expanded, 3);
+  if (!expanded || width <= column) return fitResultLines([prefix + text], width, expanded, CARD_TEXT_COLUMN);
   const lines = wrapTextWithAnsi(text, width - column).filter(line => stripTerminalSequences(line).trim());
-  return (lines.length ? lines : [""]).map((line, i) => (i ? " ".repeat(column) : prefix) + line);
+  return (lines.length ? lines : [""]).map((line, i) => (i ? cardDetailIndent() : prefix) + line);
 }
 
 export function renderRememberResult(
@@ -35,7 +35,8 @@ export function renderRememberResult(
   const outcome = r.status === "active" ? (r.archived?.length ? "superseded" : "stored") : r.status;
   const meta = [r.category ? renderMemoryCategoryPill(theme, r.category) : "", r.scope ? theme.fg("dim", r.scope) : "", theme.fg("muted", outcome)].filter(Boolean).join(" ");
   const reason = r.reason && !r.message ? ` · ${theme.fg("muted", `reason: ${r.reason.replace(uuid, "memory entry")}`)}` : "";
-  const body = [` ${statusIcon(theme, status)} ${meta}${reason}`];
+  const marker = cardMarker(statusIcon(theme, status), r.category ? 1 : 0);
+  const body = [`${marker}${meta}${reason}`];
   const indent = cardDetailIndent();
   if (r.content) {
     const preview = r.content.trim().replace(/\s+/gu, " ");
@@ -47,32 +48,32 @@ export function renderRememberResult(
       .replace(uuid, "memory entry");
     body.push(indent + theme.fg("muted", note));
   }
-  return { render: width => fitResultLines(body, width, expanded, 3) };
+  return { render: width => fitResultLines(body, width, expanded, CARD_TEXT_COLUMN) };
 }
 
 export function renderRecallResult(recs: MemoryRecord[], expanded = false, theme: ThemeAdapter = plainTheme): Component {
   return { render: width => {
-    if (!recs.length) return fitResultLines([theme.fg("muted", " (no matches)")], width, expanded, 3);
+    if (!recs.length) return fitResultLines([cardDetailIndent() + theme.fg("muted", "(no matches)")], width, expanded, CARD_TEXT_COLUMN);
     const max = Math.max(visibleWidth("tool-quirk"), ...recs.map(r => visibleWidth(r.category)));
     const rows = recs.flatMap(r => {
-      const prefix = ` ${renderMemoryCategoryPill(theme, r.category)}${" ".repeat(max - visibleWidth(r.category))} `;
+      const prefix = `${cardDetailIndent().slice(1)}${renderMemoryCategoryPill(theme, r.category)}${" ".repeat(max - visibleWidth(r.category))} `;
       const text = theme.fg("toolOutput", r.content) + (r.link ? theme.fg("dim", ` (${r.link})`) : "");
       return memoryRows(prefix, text, width, expanded);
     });
-    rows.push(theme.fg("dim", ` ${recs.length} match${recs.length === 1 ? "" : "es"}`));
-    return fitResultLines(rows, width, expanded, 3);
+    rows.push(cardDetailIndent() + theme.fg("dim", `${recs.length} match${recs.length === 1 ? "" : "es"}`));
+    return fitResultLines(rows, width, expanded, CARD_TEXT_COLUMN);
   } };
 }
 
 export function renderPending(recs: MemoryRecord[], expanded = false, theme: ThemeAdapter = plainTheme): Component {
   return { render: width => {
-    if (!recs.length) return fitResultLines([theme.fg("muted", " (nothing pending)")], width, expanded, 3);
+    if (!recs.length) return fitResultLines([cardDetailIndent() + theme.fg("muted", "(nothing pending)")], width, expanded, CARD_TEXT_COLUMN);
     const max = Math.max(visibleWidth("tool-quirk"), ...recs.map(r => visibleWidth(r.category)));
-    const rows = [` ${theme.fg("muted", `${recs.length} pending`)}`];
+    const rows = [cardDetailIndent() + theme.fg("muted", `${recs.length} pending`)];
     for (const r of recs) {
-      const prefix = ` ${statusIcon(theme, "off")} ${renderMemoryCategoryPill(theme, r.category)}${" ".repeat(max - visibleWidth(r.category))} `;
+      const prefix = `${cardMarker(statusIcon(theme, "off"), 1)}${renderMemoryCategoryPill(theme, r.category)}${" ".repeat(max - visibleWidth(r.category))} `;
       rows.push(...memoryRows(prefix, theme.fg("toolOutput", r.content), width, expanded));
     }
-    return fitResultLines(rows, width, expanded, 3);
+    return fitResultLines(rows, width, expanded, CARD_TEXT_COLUMN);
   } };
 }

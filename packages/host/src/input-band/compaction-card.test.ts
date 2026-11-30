@@ -3,7 +3,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import {
   Box, Container, KeybindingsManager, Markdown, Spacer, Text, getKeybindings, setKeybindings,
-  stripTerminalSequences, visibleWidth, type Component, type TUI,
+  parseColor, stripTerminalSequences, visibleWidth, type Component, type TUI,
 } from "@earendil-works/pi-tui";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import glass from "../../../herdr/assets/themes/dracula-plus-glass.json" with { type: "json" };
@@ -93,7 +93,8 @@ it("draws a half-box receipt without a logo and keeps the summary out of the col
   expect(painted.at(-1)).toContain(theme.fg("accent", "▘"));
   expect(rows[0]).toBe("");
   expect(rows[1]).toBe(`▖${"▄".repeat(width - 1)}`);
-  expect(rows[2]).toMatch(/^▌ ◐  compaction · Terra Demo +ctrl\+o expand$/u);
+  expect(rows[2]).toMatch(/^▌ ◐  compaction  Terra Demo +ctrl\+o expand$/u);
+  expect(painted[2]).toContain(theme.style(" ◐  compaction ", { fg: parseColor("#101012"), bg: theme.colors.accent, bold: true }).slice(0, -"\x1b[39m".length));
   expect(rows[3]).toBe(`▌    before   ${"█".repeat(17)}  91.4k tokens`);
   expect(rows[4]).toBe("▌    summary  ▏                  ~8 tokens");
   expect(rows[5]).toBe(`▘${"▀".repeat(width - 1)}`);

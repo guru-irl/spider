@@ -2,13 +2,13 @@ import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import type { ThemeAdapter } from "../agents/types.js";
 import type { StatsSummary } from "./stats-collect.js";
 import { renderTable } from "../components/table.js";
-import { sectionRule, fitResultLines, resultTrimmer } from "../renderers/types.js";
+import { CARD_TEXT_COLUMN, cardDetailIndent, sectionRule, fitResultLines, resultTrimmer } from "../renderers/types.js";
 
 /** Render token savings, row counts, and per-model data. The call line supplies the title. */
 export function renderStats(s: StatsSummary, theme: ThemeAdapter, width: number, expanded = false, transcript = false): string[] {
   const trim = resultTrimmer(expanded);
   const body: string[] = [];
-  const indent = transcript ? " " : "";
+  const indent = transcript ? cardDetailIndent() : "";
   const contentWidth = Math.max(1, width - indent.length);
   const rowCounts = Object.entries(s.rowCounts);
   const manyGroups = rowCounts.length > 0 || s.models.length > 0;
@@ -36,7 +36,7 @@ export function renderStats(s: StatsSummary, theme: ThemeAdapter, width: number,
     }
     body.push(...renderTable(theme, { columns, rows, width: contentWidth }, expanded && !transcript).map(row => indent + row));
   }
-  return fitResultLines(body, width, expanded, transcript ? 3 : undefined);
+  return fitResultLines(body, width, expanded, transcript ? CARD_TEXT_COLUMN : undefined);
 }
 
 /** Component wrapper (cached by width) for mounting via ctx.ui.custom. */

@@ -1,7 +1,7 @@
 import { truncateToWidth } from "@earendil-works/pi-tui";
 import { cardTitleIcon, icon as uiIcon } from "../icons.js";
 import { terminalOutput } from "./terminal-output.js";
-import { cardDetailIndent, fitResultLines, resultTrimmer, statusIcon } from "./types.js";
+import { CARD_TEXT_COLUMN, cardDetailIndent, cardMarker, fitResultLines, resultTrimmer, statusIcon } from "./types.js";
 import type { ExecDetails, RenderCtx } from "./types.js";
 
 const CALL_CAP = 2;
@@ -30,7 +30,7 @@ function outputRows(details: ExecDetails, ctx: RenderCtx, collapsed: string[]): 
   }
   if (full.partial) {
     const { line, shownBytes, totalBytes } = full.partial;
-    rows.push(` ${theme.fg("muted", `[Showing last ${formatSize(shownBytes)} of line ${line} (line is ${formatSize(totalBytes)})]`)}`);
+    rows.push(`${indent}${theme.fg("muted", `[Showing last ${formatSize(shownBytes)} of line ${line} (line is ${formatSize(totalBytes)})]`)}`);
   }
   return rows;
 }
@@ -43,14 +43,18 @@ export function renderExecCall(
 ): string[] {
   const verb = theme.fg("toolTitle", theme.bold(details.kind));
   const head = title ?? ` ${theme.fg("toolTitle", cardTitleIcon(theme.iconStyle, details.kind))} ${verb}`;
-  const all = (details.commands ?? []).flatMap(command => terminalOutput(command).split("\n"));
-  const preview = all.filter(command => command.trim());
-  const shown = expanded && preview.length ? all : preview.slice(0, CALL_CAP);
   const indent = cardDetailIndent();
-  const body = shown.map(command => indent + theme.fg("toolOutput", command));
-  const extra = preview.length - shown.length;
+  const prompt = details.kind === "exec_file" ? indent : cardMarker(theme.fg("dim", uiIcon(theme.iconStyle, "execPrompt")));
+  const all = (details.commands ?? []).flatMap(command => {
+    const lines = terminalOutput(command).split("\n");
+    const first = lines.findIndex(line => line.trim());
+    return lines.map((line, i) => line.trim() ? (i === first ? prompt : indent) + theme.fg("toolOutput", line) : "");
+  });
+  const preview = all.filter(Boolean);
+  const body = expanded && preview.length ? all : preview.slice(0, CALL_CAP);
+  const extra = preview.length - body.length;
   if (extra > 0) body.push(indent + theme.fg("dim", `… +${extra} more line${extra === 1 ? "" : "s"}`));
-  return [truncateToWidth(head, width, "…"), ...fitResultLines(body, width, expanded, 3)];
+  return [truncateToWidth(head, width, "…"), ...fitResultLines(body, width, expanded, CARD_TEXT_COLUMN)];
 }
 
 /** Render the exit status and output. The call owns the command in both modes. */
@@ -65,11 +69,11 @@ export function renderExecResult(details: ExecDetails, ctx: RenderCtx): string[]
   // looks like success. Show a running marker and every line streamed so far — the whole
   // point of streaming is watching it arrive, so the collapsed 1-line preview is wrong here.
   if (details.running) {
-    out.push(trim(`${cardDetailIndent()}${theme.fg("muted", `${uiIcon(theme.iconStyle, "running")} running…`)}`, width, ""));
+    out.push(trim(`${cardMarker(statusIcon(theme, "on"))}${theme.fg("muted", "running…")}`, width, ""));
     for (const p of details.preview ?? []) {
       out.push(trim(`${cardDetailIndent()}${theme.fg("toolOutput", terminalOutput(p))}`, width, ""));
     }
-    return fitResultLines(out, width, expanded, 3);
+    return fitResultLines(out, width, expanded, CARD_TEXT_COLUMN);
   }
 
   // C-H2: a batch with MORE THAN ONE distinct failure kind has no single exitCode/
@@ -84,13 +88,13 @@ export function renderExecResult(details: ExecDetails, ctx: RenderCtx): string[]
     const metaParts = [details.failures.join(", "), `${lineCount(details.outLines)}`];
     if (details.unknownCount) metaParts.push(`${details.unknownCount} unknown`);
     if (details.timedOutUnknown) metaParts.push("timed out · outcome unknown");
-    out.push(trim(` ${icon} ${theme.fg("muted", metaParts.join(" · "))}`, width, ""));
+    out.push(trim(`${cardMarker(icon)}${theme.fg("muted", metaParts.join(" · "))}`, width, ""));
     const preview = details.preview ?? [];
     const shown = expanded ? preview : preview.slice(0, 1);
     out.push(...outputRows(details, ctx, shown));
     const rest = preview.length - shown.length;
     if (rest > 0) out.push(trim(`${cardDetailIndent()}${theme.fg("muted", `… ${rest} more`)}`, width, ""));
-    return fitResultLines(out, width, expanded, 3);
+    return fitResultLines(out, width, expanded, CARD_TEXT_COLUMN);
   }
 
   // The command was detached at a timeout handoff and is still running somewhere: the
@@ -105,8 +109,8 @@ export function renderExecResult(details: ExecDetails, ctx: RenderCtx): string[]
     const indeterminate = details.outcome === "unknown";
     out.push(trim(
       indeterminate
-        ? ` ${statusIcon(theme, "on")} ${theme.fg("muted", `${timeoutLabel("outcome unknown")} · ${lineCount(details.outLines)}`)}`
-        : ` ${statusIcon(theme, "on")} ${theme.fg("muted", `detached · pid ${d.pid ?? "?"} · exit unknown · ${lineCount(details.outLines)} so far`)}`,
+        ? `${cardMarker(statusIcon(theme, "on"))}${theme.fg("muted", `${timeoutLabel("outcome unknown")} · ${lineCount(details.outLines)}`)}`
+        : `${cardMarker(statusIcon(theme, "on"))}${theme.fg("muted", `detached · pid ${d.pid ?? "?"} · exit unknown · ${lineCount(details.outLines)} so far`)}`,
       width, ""));
     if (d.jobDir) out.push(trim(`${cardDetailIndent()}${theme.fg("muted", `logs: ${terminalOutput(d.jobDir)}`)}`, width, ""));
     // m-1: both sinks now word this row's receipt disclosure identically —
@@ -121,7 +125,7 @@ export function renderExecResult(details: ExecDetails, ctx: RenderCtx): string[]
     const preview = details.preview ?? [];
     const shown = expanded ? preview : preview.slice(-1);
     out.push(...outputRows(details, ctx, shown));
-    return fitResultLines(out, width, expanded, 3);
+    return fitResultLines(out, width, expanded, CARD_TEXT_COLUMN);
   }
 
   // C-1/I-3: a KNOWN terminal outcome (exited/signal/spawn-error/aborted) whose
@@ -140,7 +144,7 @@ export function renderExecResult(details: ExecDetails, ctx: RenderCtx): string[]
     const meta = [timeoutLabel(label), `${lineCount(details.outLines)}`];
     if (details.ms !== undefined) meta.push(`${details.ms}ms`);
     meta.push("logs retained");
-    out.push(trim(` ${icon} ${theme.fg("muted", meta.join(" · "))}`, width, ""));
+    out.push(trim(`${cardMarker(icon)}${theme.fg("muted", meta.join(" · "))}`, width, ""));
     out.push(trim(
       `${cardDetailIndent()}${theme.fg("muted", `job dir: ${terminalOutput(details.retained.jobDir)}${details.retained.reason ? ` — ${terminalOutput(details.retained.reason)}` : ""}`)}`,
       width, ""));
@@ -154,7 +158,7 @@ export function renderExecResult(details: ExecDetails, ctx: RenderCtx): string[]
     out.push(...outputRows(details, ctx, shown));
     const rest = preview.length - shown.length;
     if (rest > 0) out.push(trim(`${cardDetailIndent()}${theme.fg("muted", `… ${rest} more`)}`, width, ""));
-    return fitResultLines(out, width, expanded, 3);
+    return fitResultLines(out, width, expanded, CARD_TEXT_COLUMN);
   }
 
   // M-c: a genuinely unknown exit code that ISN'T the detached-at-handoff shape
@@ -183,12 +187,12 @@ export function renderExecResult(details: ExecDetails, ctx: RenderCtx): string[]
     if (known && details.unknownCount) metaParts.push(`${details.unknownCount} unknown`);
     if (details.timedOutUnknown) metaParts.push("timed out · outcome unknown");
     out.push(trim(
-      ` ${icon} ${theme.fg("muted", metaParts.join(" · "))}`,
+      `${cardMarker(icon)}${theme.fg("muted", metaParts.join(" · "))}`,
       width, ""));
     const preview = details.preview ?? [];
     const shown = expanded ? preview : preview.slice(0, 1);
     out.push(...outputRows(details, ctx, shown));
-    return fitResultLines(out, width, expanded, 3);
+    return fitResultLines(out, width, expanded, CARD_TEXT_COLUMN);
   }
 
   const icon = statusIcon(theme, details.ok ? "ok" : "fail");
@@ -198,7 +202,7 @@ export function renderExecResult(details: ExecDetails, ctx: RenderCtx): string[]
   // aggregate numeric failure.
   if (details.unknownCount) meta.push(`${details.unknownCount} unknown`);
   if (details.timedOutUnknown) meta.push("timed out · outcome unknown");
-  out.push(trim(` ${icon} ${theme.fg("muted", meta.join(" · "))}`, width, ""));
+  out.push(trim(`${cardMarker(icon)}${theme.fg("muted", meta.join(" · "))}`, width, ""));
   const preview = details.preview ?? [];
   const shown = expanded ? preview : preview.slice(0, 1);
   out.push(...outputRows(details, ctx, shown));
@@ -209,5 +213,5 @@ export function renderExecResult(details: ExecDetails, ctx: RenderCtx): string[]
       `${cardDetailIndent()}${theme.fg("muted", `indexed ${uiIcon(theme.iconStyle, "arrowRight")} ${details.indexed.source} (${details.indexed.chunks} chunks)`)}`,
       width, ""));
   }
-  return fitResultLines(out, width, expanded, 3);
+  return fitResultLines(out, width, expanded, CARD_TEXT_COLUMN);
 }

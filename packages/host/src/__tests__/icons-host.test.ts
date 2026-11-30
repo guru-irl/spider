@@ -44,7 +44,7 @@ describe("host icon rendering", () => {
   });
 
   it.each([
-    ["exec", "$", "$"], ["exec_file", "\uF1C9"], ["batch", "\uEEA8"], ["run", "\uEE0D"],
+    ["exec", "\u{F0BCA}"], ["exec_file", "\uF1C9"], ["batch", "\uEEA8"], ["run", "\uEE0D"],
     ["search", "\uF002"], ["recall", "\uF002"], ["remember", "\uF02E"], ["todo", "\uF0AE"],
     ["fetch", "\uF0AC"], ["index", "\uF1C0"], ["message", "\uF1D8"], ["notify", "\uF0F3"],
     ["kill", "\uF04D"], ["loop", "\uF017"], ["schedule", "\uF017"], ["control", "\uF1DE"],
@@ -56,52 +56,51 @@ describe("host icon rendering", () => {
       expect(visibleWidth(title.slice(0, title.indexOf(action)))).toBe(4);
       const styled = accentFixtureTheme();
       const [painted] = renderSpiderCall({ action }, styled, { iconStyle, state: {} }).render(100);
-      const pill = styled.style(` ${glyph} ${action} `, { fg: parseColor("#101012"), bg: styled.colors.dim, bold: true });
+      const pill = styled.style(`${glyph}  ${action} `, { fg: parseColor("#101012"), bg: styled.colors.dim, bold: true });
       expect(painted).toContain(pill.slice(0, -"\x1b[39m".length));
     }
   });
 
   it.each([
-    ["exec", "nerd", "$"], ["exec", "text", "$"], ["exec_file", "nerd", "\uF1C9"], ["exec_file", "text", "◆"],
+    ["exec", "nerd", "\u{F0BCA}"], ["exec", "text", "◆"], ["exec_file", "nerd", "\uF1C9"], ["exec_file", "text", "◆"],
   ] as const)("keeps the %s command body in column 4 with %s icons", (action, iconStyle, glyph) => {
     const args = { action, path: "script.sh", code: "script.sh" };
     const [title, body] = renderSpiderCall(args, theme, style(iconStyle)).render(80);
     expect(title).toBe(` ${glyph}  ${action}`);
-    expect(body).toBe("    script.sh");
+    expect(body).toBe(action === "exec" ? " $  script.sh" : "    script.sh");
   });
 
   it.each(["nerd", "text"] as const)("uses a slash for command output, not the action glyph (%s)", iconStyle => {
     const message = { details: { args: { action: "todo", op: "list" }, result: { details: [] } } };
     const rows = renderCommandOutput(message, {}, accentFixtureTheme(), iconStyle).render(80).map(stripTerminalSequences);
-    expect(rows[1]).toMatch(/^▌  \/ todo/u);
+    expect(rows[1]).toMatch(/^▌ \/  todo/u);
   });
 
   it("uses configured failure, task and result markers in a run result", () => {
     const result = { details: { run: { name: "scribe", agent: "worker", status: "failed", task: "read", result: "done" } } };
     const render = (iconStyle: "text" | "nerd") => renderSpiderResult(result, {}, theme, { args: { action: "run" }, iconStyle }).render(100);
     const text = render("text"), nerd = render("nerd");
-    expect(text.join("\n")).toContain("× scribe");
+    expect(text.join("\n")).toContain("×  scribe");
     expect(nerd.join("\n")).toContain("\u{F0156}  scribe");
-    expect(text.join("\n")).toContain("↳ read");
-    expect(nerd.join("\n")).toContain("↳ read");
-    expect(text).toContain("    ↑ done");
-    expect(nerd).toContain("    \u{F005C}  done");
-    expect(visibleWidth(nerd[0].split("scribe")[0]) - visibleWidth(text[0].split("scribe")[0])).toBe(1);
+    expect(text.join("\n")).toContain("↳  read");
+    expect(nerd.join("\n")).toContain("↳  read");
+    expect(text).toContain(" ↑  done");
+    expect(nerd).toContain(" \u{F005C}  done");
+    expect(visibleWidth(nerd[0].split("scribe")[0]) - visibleWidth(text[0].split("scribe")[0])).toBe(0);
     expectWidthDelta(text, nerd, "read", 0);
-    expectWidthDelta(text, nerd, "done", 1);
+    expectWidthDelta(text, nerd, "done", 0);
     expectFits(text, nerd);
   });
 
-  it("uses a neutral message pill and aligns its snippet in both icon styles", () => {
+  it("uses a neutral message pill and puts the snippet on the card text column in both styles", () => {
     const result = { details: [{ kind: "message", title: "hello", snippet: "Some snippet" }] };
     const render = (iconStyle: "text" | "nerd") => renderSpiderResult(result, {}, theme, { args: { action: "search" }, iconStyle }).render(100);
     const text = render("text"), nerd = render("nerd");
     expect(text.join("\n")).toContain(" message  hello");
     expect(nerd.join("\n")).toContain(" message  hello");
     for (const rows of [text, nerd]) {
-      const title = rows.find(row => row.includes("hello"))!;
       const snippet = rows.find(row => row.includes("Some snippet"))!;
-      expect(visibleWidth(title.slice(0, title.indexOf("hello")))).toBe(visibleWidth(snippet.slice(0, snippet.indexOf("Some snippet"))));
+      expect(visibleWidth(snippet.slice(0, snippet.indexOf("Some snippet")))).toBe(4);
     }
     expectWidthDelta(text, nerd, "hello", 0);
     expectWidthDelta(text, nerd, "Some snippet", 0);
@@ -113,18 +112,18 @@ describe("host icon rendering", () => {
       renderSpiderResult({ details }, {}, theme, { args: { action: "control", command: action }, iconStyle }).render(100);
     const text = render("doctor", { ok: false, lines: ["- storage: unavailable"] }, "text");
     const nerd = render("doctor", { ok: false, lines: ["- storage: unavailable"] }, "nerd");
-    expect(text.join("\n")).toContain("× issues found");
+    expect(text.join("\n")).toContain("×  issues found");
     expect(nerd.join("\n")).toContain("\u{F0156}  issues found");
     expect(nerd.join("\n")).toContain("    storage");
-    expectWidthDelta(text, nerd, "issues found", 1);
+    expectWidthDelta(text, nerd, "issues found", 0);
     expectWidthDelta(text, nerd, "storage", 0);
     expectFits(text, nerd);
     for (const command of ["config", "models"]) {
       const a = render(command, { ok: false, error: "not available" }, "text");
       const b = render(command, { ok: false, error: "not available" }, "nerd");
-      expect(a.join("\n")).toContain("× not available");
+      expect(a.join("\n")).toContain("×  not available");
       expect(b.join("\n")).toContain("\u{F0156}  not available");
-      expectWidthDelta(a, b, "not available", 1);
+      expectWidthDelta(a, b, "not available", 0);
       expectFits(a, b);
     }
   });
@@ -157,17 +156,17 @@ describe("host icon rendering", () => {
     const report = { data: { status: "failed", errors: [], memoryStaged: 0, skillsStaged: 0, todosAdded: 0 } };
     const a = renderOrganismEntry(report, {}, theme, "text").render(100);
     const b = renderOrganismEntry(report, {}, theme, "nerd").render(100);
-    expect(a.join("\n")).toContain("× failed");
+    expect(a.join("\n")).toContain("×  failed");
     expect(b.join("\n")).toContain("\u{F0156}  failed");
-    expect(b.join("\n")).toContain("\uF0C3  organism");
-    expectWidthDelta(a, b, "failed", 1);
+    expect(b.join("\n")).toContain("\u{F061A}  organism");
+    expectWidthDelta(a, b, "failed", 0);
     expectFits(a, b);
   });
 
   it.each([["warning", "\u{F002A}"], ["blocked", "\u{F0156}"]])("uses stairs for a %s escalation title", (severity, marker) => {
     const escalation = { details: { runId: "run-one", severity, summary: "attention" } };
     const rows = renderEscalationMessage(escalation, {}, accentFixtureTheme(), "nerd").render(100).map(stripTerminalSequences);
-    expect(rows[1]).toMatch(/^▌  \u{F12BD} escalation/u);
+    expect(rows[1]).toMatch(/^▌ \u{F12BD}  escalation/u);
     expect(rows[2].trimEnd()).toBe("▌");
     expect(rows[3]).toContain(marker);
   });

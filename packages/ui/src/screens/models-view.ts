@@ -2,7 +2,7 @@ import type { ThemeAdapter } from "../agents/types.js";
 import { icon } from "../icons.js";
 import type { ModelEntry } from "@spider/models";
 import { catalogRows, isAgentModelRole, type ModelThinkingDisplay } from "./models-model.js";
-import { sectionRule, fitResultLines, resultTrimmer } from "../renderers/types.js";
+import { CARD_TEXT_COLUMN, cardDetailIndent, cardMarker, sectionRule, fitResultLines, resultTrimmer } from "../renderers/types.js";
 
 /** Model catalog grouped by tier. Each row shows availability, the model reference,
  *  capability badges, and a marker for role defaults. Every line is width-guarded. */
@@ -17,7 +17,7 @@ export function renderModels(entries: ModelEntry[], defaults: Record<string, str
   const groups = catalogRows(entries, defaults, thinking);
   const roles = origins ? Object.entries(defaults) : [];
   const manyGroups = groups.length + Number(roles.length > 0) > 1;
-  const indent = transcript ? " " : "";
+  const indent = transcript ? cardDetailIndent() : "";
   const roleLabel = (role: string) => isAgentModelRole(role) ? theme.italic?.(role) ?? role : role;
   for (const group of groups) {
     if (!transcript || manyGroups) body.push(indent + sectionRule(theme, group.tier, width - indent.length));
@@ -29,8 +29,8 @@ export function renderModels(entries: ModelEntry[], defaults: Record<string, str
       const badge = badges.length ? ` ${badges.join("")}` : "";
       const dflt = row.isDefaultFor.length ? theme.fg("success", ` ${icon(theme.iconStyle, "modelDefault")} ${row.isDefaultFor.map(roleLabel).join(",")}`) : "";
       const name = theme.modelName?.(row.ref)?.trim() || row.ref;
-      body.push(trim(`${indent}${glyph} ${theme.fg("text", name)}${badge}${dflt}`, width, ""));
-      if (row.thinkingLevels.length) body.push(trim(theme.fg("dim", `${indent}  thinking: ${row.thinkingLevels.join(", ")}`), width, ""));
+      body.push(trim(`${transcript ? cardMarker(glyph) : glyph + " "}${theme.fg("text", name)}${badge}${dflt}`, width, ""));
+      if (row.thinkingLevels.length) body.push(trim(theme.fg("dim", `${transcript ? indent : "  "}thinking: ${row.thinkingLevels.join(", ")}`), width, ""));
     }
   }
   if (origins && roles.length) {
@@ -42,8 +42,8 @@ export function renderModels(entries: ModelEntry[], defaults: Record<string, str
       body.push(trim(`${indent}${roleLabel(role)}: ${ref} (${source}${shadow})`, width, ""));
     }
   }
-  if (transcript && !body.length) body.push(" (no models)");
-  return fitResultLines(body, width, expanded, transcript ? 3 : undefined);
+  if (transcript && !body.length) body.push(indent + "(no models)");
+  return fitResultLines(body, width, expanded, transcript ? CARD_TEXT_COLUMN : undefined);
 }
 
 /** Component wrapper (cached by width) for mounting via ctx.ui.custom. */

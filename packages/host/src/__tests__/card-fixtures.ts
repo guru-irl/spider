@@ -99,7 +99,7 @@ export function cardFixtures(): CardFixture[] {
     tool("run thinking notice", { action: "run", agent: "worker" }, { run: { ...run, status: "running", result: null }, thinkingDiagnostics: [{ requested: "max", effective: "high", notice: "thinking capped to high" }] }, { runIds: [runId] }),
     tool("run parallel", { action: "run", tasks: [{ agent: "worker" }, { agent: "reviewer" }] }, {
       runs: [run, { id: secondRunId, name: "audit", agent: "reviewer", status: "running", model: "github-copilot/claude-opus-5.5", task: "Check the package contents against the manifest." }],
-    }, { runIds: [runId, secondRunId], groups: 2, itemBoundary: /^ +● audit/u, taskStarts: ["Check the package contents against the manifest."] }),
+    }, { runIds: [runId, secondRunId], groups: 2, itemBoundary: /^ ●  audit/u, taskStarts: ["Check the package contents against the manifest."] }),
     tool("run chain", { action: "run", chain: [{ agent: "worker" }] }, { runs: [{ ...run, status: "running", result: null }] }, { runIds: [runId] }),
     tool("run pipeline", { action: "run", pipeline: [{ agent: "worker" }] }, { runs: [{ ...run, status: "running", result: null }] }, { runIds: [runId] }),
     tool("index", { action: "index", path: "docs/release.md" }, { source: "release guide", chunkCount: 12 }),
@@ -129,7 +129,7 @@ export function cardFixtures(): CardFixture[] {
     tool("todo list", { action: "todo", op: "list" }, listGroup.todos, { runIds: [sessionId] }),
     tool("todo view one session", { action: "todo", op: "view", session: sessionId }, [listGroup], { runIds: [sessionId] }),
     tool("todo view another session", { action: "todo", op: "view", session: otherSessionId }, [otherGroup], { runIds: [otherSessionId] }),
-    tool("todo view several sessions", { action: "todo", op: "view", session: "all" }, [listGroup, otherGroup], { runIds: [sessionId, otherSessionId], groups: 2, itemBoundary: /^ docs /u }),
+    tool("todo view several sessions", { action: "todo", op: "view", session: "all" }, [listGroup, otherGroup], { runIds: [sessionId, otherSessionId], groups: 2, itemBoundary: /^ {4}docs /u }),
     tool("todo sessions", { action: "todo", op: "sessions" }, [{ name: "release", session: sessionId, total: 2, done: 1, current: true }, { name: "docs", session: otherSessionId, total: 1, done: 0 }], { runIds: [sessionId, otherSessionId] }),
     tool("search", { action: "search", query: "packaging" }, [
       { kind: "memory", title: "convention", source: "repo", snippet: memory.content },

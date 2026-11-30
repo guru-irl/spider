@@ -8,8 +8,9 @@ import { testScratchPath } from "./helpers/testutil";
 const registryKey = Symbol.for("spider.childRegistry.v1");
 const exitKey = Symbol.for("spider.childRegistry.v1.exitHook");
 const globals = globalThis as Record<symbol, unknown>;
-const originalExitListeners = new Set(process.rawListeners("exit"));
-const testExitListeners = () => process.rawListeners("exit").filter(listener => !originalExitListeners.has(listener));
+const rawExitListeners = () => process.rawListeners("exit") as Array<(code: number) => void>;
+const originalExitListeners = new Set(rawExitListeners());
+const testExitListeners = () => rawExitListeners().filter(listener => !originalExitListeners.has(listener));
 const runExitListeners = () => { for (const listener of testExitListeners()) listener.call(process, 0); };
 const teardown: Array<() => void> = [];
 afterEach(async () => {

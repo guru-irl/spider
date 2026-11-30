@@ -122,11 +122,15 @@ it("draws a new image after the pane has already resized", () => {
   expectImages(app, [tool], true);
 });
 
-it.each(["1.6.0", "1.7.0"])("leaves the native placement-only redraw untouched when Pi reports %s", version => {
+it.each([
+  { version: "1.5.2", resend: true },
+  { version: "1.6.0", resend: false },
+  { version: "1.7.0", resend: false },
+])("resends PNG data on a full redraw only for Pi 1.5.x (host reports $version)", ({ version, resend }) => {
   const app = fullscreen(version);
   app.addRead("preview");
   app.tui.renderNow();
   const wire = app.resize(31);
-  expect(wire).toContain("\x1b_Ga=p,");
-  expect(wire).not.toContain(png);
+  expect(wire).toContain(resend ? "\x1b_Ga=T," : "\x1b_Ga=p,");
+  expect(wire.includes(png)).toBe(resend);
 });

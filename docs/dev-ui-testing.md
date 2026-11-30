@@ -1,6 +1,6 @@
 # Spider / realtime dev loop + manual UI test plan
 
-This page describes a live loop for working on the subagents UI (the footer and the alt+shift+up selector) against a real pi.
+This page describes a live loop for working on the subagents UI (the dock and the Agents table) against a real pi.
 
 ## How the loop works
 - Vite 8 (Rolldown + Oxc) bundles `packages/host/src/extension.ts` into `dist/extension.js`
@@ -30,20 +30,16 @@ Edit a UI file. Vite rebuilds, and terminal 1 shows `built in NNms`. Type `/relo
 - [ ] In pi, ask: *"call the spider tool with action control, command doctor"*. It returns health output.
       This result proves that pi discovered the shim and that the shim loaded the bundle.
 
-### B. Agents selector
-- [ ] With no active agents, type `/agents`. A notification appears, and input is not captured.
-- [ ] With an active agent, type `/agents`. The footer selection becomes active, and `Esc` closes it.
-- [ ] Press **alt+shift+up**. The same selector opens. `/agents` is the fallback.
-- [ ] Set `ui.footer=false`, start a new session and run `/agents`. A notice says the selector is disabled.
+### B. Agents table
+- [ ] With no active or retained runs, type `/agents`. The table shows `No agents`. Press `Esc` to return to the editor.
+- [ ] Press **Option+Shift+↑**. The same covering table opens.
+- [ ] Set `ui.footer=false` and start a new session. `/agents` still opens the table.
 
-### C. Footer + selector with a LIVE agent
-- [ ] Ask pi: *"use spider to run a subagent: action run, a single scout agent whose task is to list the
-      files in this repo."* (Any real `spider run` works.)
-- [ ] The **footer** appears above the editor. It shows the agent name, an animated spinner and a status glyph (◆ while running).
-- [ ] Open the selector with `/agents`. The footer highlights a run.
-- [ ] The arrow keys move the selection. **Enter** opens **AgentDetail**, and `Esc` returns to the footer.
-- [ ] When the child finishes, the footer shows **✓** (done). It clears after the retention window.
-- [ ] Start a run that fails (for example, a task that errors). The status shows **✗** (failed) or **⚠** (cancelled).
+### C. Dock and table with a live agent
+- [ ] Start a subagent. The dock above the editor shows the agent name, role, animated mark, and elapsed time.
+- [ ] Start a second subagent. The dock replaces the name with role counts on the same row.
+- [ ] Click the dock summary. Use the arrow keys to select a run. `Enter` opens its details, and `Esc` returns to the table.
+- [ ] When a run finishes, the dock stops counting it. Its status and final elapsed time remain in the table until the run expires.
 
 ### D. Handoff edges (chain / pipeline)
 - [ ] Ask: *"use spider to run a chain: step 1 a scout lists files, step 2 a worker summarizes step 1."*
@@ -62,7 +58,7 @@ Edit a UI file. Vite rebuilds, and terminal 1 shows `built in NNms`. Type `/relo
 - [ ] Edit a visible string, for example the spinner frames or a label in
       `packages/ui/src/agents/footer.ts` (or the glyph in `packages/ui/src/index.ts`).
 - [ ] Terminal 1 shows `built in NNms`.
-- [ ] In pi, run `/reload`, then open the footer or selector again. Your change is visible.
+- [ ] In pi, run `/reload`, then open the table or start an agent again. Your change is visible.
 
 ## Teardown
 - Run `npm run dev:unlink`. It removes the global shim, so spider stops loading in every pi session.

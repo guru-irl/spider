@@ -9,6 +9,9 @@ test('balances three workers and the serial tail without changing the selected f
   const weights = Object.fromEntries([...ordinary, ...serial]);
   const files = Object.keys(weights);
   const oldPath = new Set(serial.map(([file]) => file));
+  const coverageFiles = [...files, 'unknown-ordinary', 'unknown-serial'];
+  const coverageGroups = partitionPrFiles(coverageFiles, weights, 2, new Set([...oldPath, 'unknown-serial']), 3);
+  assert.deepEqual(coverageGroups.flat().sort(), coverageFiles.sort());
   const groups = partitionPrFiles(files, weights, 2, oldPath, 3);
   assert.deepEqual(groups.flat().sort(), files.sort());
   const finish = group => {
@@ -22,6 +25,23 @@ test('balances three workers and the serial tail without changing the selected f
     return Math.max(...workers) + tail;
   };
   assert.ok(Math.max(...groups.map(finish)) <= 56, 'the slowest group must finish within 56 time units');
+});
+
+test('uses the median weight for files without recorded durations', () => {
+  const groups = partitionPrFiles(['a', 'b', 'c', 'unknown1', 'unknown2'], { a: 10, b: 6, c: 2 }, 2, new Set(), 1);
+  assert.deepEqual(groups, [['a', 'unknown2'], ['b', 'unknown1', 'c']]);
+});
+
+test('keeps groups deterministic for tied weights and unknown files regardless of input order', () => {
+  const files = ['a', 'b', 'c', 'd', 'e', 'f', 'unknown1', 'unknown2', 'unknown3', 'unknown4'];
+  const weights = { a: 10, b: 10, c: 10, d: 10, e: 10, f: 10 };
+  const serial = new Set(['a', 'b', 'c', 'unknown1', 'unknown2', 'unknown3']);
+  const expected = partitionPrFiles(files, weights, 3, serial, 3);
+  for (let i = 0; i < files.length; i++) {
+    const rotated = [...files.slice(i), ...files.slice(0, i)];
+    assert.deepEqual(partitionPrFiles(rotated, weights, 3, serial, 3), expected);
+    assert.deepEqual(partitionPrFiles(rotated.reverse(), weights, 3, serial, 3), expected);
+  }
 });
 
 test('adjusts observed PR times when newer map timings change', () => {

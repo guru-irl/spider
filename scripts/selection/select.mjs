@@ -20,7 +20,16 @@ const roamEntriesURL = new URL('../roam-entries.json', import.meta.url);
 const fallbackDurationsURL = new URL('../test-durations.json', import.meta.url);
 const calibrationURL = new URL('./pr-timings.json', import.meta.url);
 const read = file => JSON.parse(readFileSync(file, 'utf8'));
-const defaultPrCalibration = read(calibrationURL);
+
+function validatePrCalibration(calibration) {
+  if (!calibration || typeof calibration !== 'object' || Array.isArray(calibration)) throw new Error('invalid PR timing calibration');
+  for (const [file, value] of Object.entries(calibration)) {
+    if (!Array.isArray(value) || value.length !== 2 || !value.every(ms => Number.isFinite(ms) && ms >= 0)) {
+      throw new Error(`invalid PR timing calibration for ${file}`);
+    }
+  }
+  return calibration;
+}
 
 export const git = (root, ...args) => execFileSync('git', args, {
   cwd: root, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'],
@@ -177,9 +186,10 @@ export function fixtureBlobsAtCommit(root, commit, files = fixtureBuilders) {
 }
 
 export async function selectTests({ head, inventory, changes, mapChanges = [], map, fallback = null,
-  fallbackDurations = {}, prCalibration = defaultPrCalibration, namedBy = () => [], fixtureBlobs = () => new Map(), resolveRelated = async () => [],
+  fallbackDurations = {}, prCalibration = read(calibrationURL), namedBy = () => [], fixtureBlobs = () => new Map(), resolveRelated = async () => [],
   bundleContracts = reviewedBundleConsumers, bundleBlobs = () => new Map(), artifactDigest = () => null,
   reportBundleExclusion = () => {} }) {
+  validatePrCalibration(prCalibration);
   const reasons = new Map();
   const tests = new Set(inventory);
   const add = (file, reason) => {

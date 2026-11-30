@@ -57,7 +57,7 @@ async function installedBytes(f: SetupFixture): Promise<Record<string, string>> 
 }
 
 it.each(cases)('setup refuses $name without changing an existing installation', async scenario => {
-  const f = await (scenario.empty ? focusedSetupFixture({ coreTransport: 'socket' }) : fixture()); await setupHerdr(f.request, f.parts); await configure(f, scenario.empty);
+  const f = await focusedSetupFixture({ coreTransport: 'socket' }); await setupHerdr(f.request, f.parts); await configure(f, scenario.empty);
   const before = await installedBytes(f);
   let stderr = '';
   vi.spyOn(process.stderr, 'write').mockImplementation(chunk => { stderr += String(chunk); return true; });

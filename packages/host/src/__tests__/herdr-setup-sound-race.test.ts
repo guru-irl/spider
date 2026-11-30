@@ -6,7 +6,8 @@ import { join } from 'node:path';
 import { afterEach, expect, test, vi } from 'vitest';
 import { setupHerdr } from '../../../herdr/src/setup/installer.js';
 import { digest, managedProjection, readJournal } from '../../../herdr/src/setup/backup.js';
-import { cleanup, fixture } from './herdr-setup-fixture.js';
+import { cleanup } from './herdr-setup-fixture.js';
+import { focusedSetupFixture } from './herdr-setup-focused-fixture.js';
 
 vi.mock('node:child_process', async importOriginal => {
   const actual = await importOriginal<typeof import('node:child_process')>();
@@ -20,7 +21,7 @@ const realFs = await vi.importActual<typeof import('node:fs/promises')>('node:fs
 afterEach(async () => { vi.restoreAllMocks(); for (const close of cleanup.splice(0).reverse()) await close(); });
 
 test('recovers a sound write interrupted after publication', async () => {
-  const f = await fixture(), settings = join(f.request.config.app.home, 'settings.json');
+  const f = await focusedSetupFixture(), settings = join(f.request.config.app.home, 'settings.json');
   const original = JSON.parse(await realFs.readFile(settings, 'utf8'));
   await realFs.writeFile(settings, JSON.stringify({ ...original, sounds: { enabled: true } }));
   let interrupted = false;
@@ -37,7 +38,7 @@ test('recovers a sound write interrupted after publication', async () => {
 }, 60_000);
 
 test.each([1, 2])('settles or reports %s app rewrites after the sound write', async rewrites => {
-  const f = await fixture(), settings = join(f.request.config.app.home, 'settings.json');
+  const f = await focusedSetupFixture(), settings = join(f.request.config.app.home, 'settings.json');
   let writes = 0;
   vi.mocked(fs.rename).mockImplementation(async (from: PathLike, to: PathLike) => {
     await realFs.rename(from, to);

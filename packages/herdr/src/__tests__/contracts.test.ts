@@ -217,6 +217,8 @@ declare namespace Wire {
   );
   export type SessionIpcRequest = { op: 'ping'; generation: Generation }
     | { op: 'openView'; view: Fixed.ViewName; generation: Generation }
+    | { op: 'openStatus'; generation: Generation }
+    | { op: 'openDecisions'; generation: Generation }
     | { op: 'openSession'; generation: Generation; destination: { space: SpaceId; tab: TabId } | null; requestId?: string; returnFocus?: Actual.OwnerPlacement; backgroundKeep?: boolean }
     | { op: 'cancelOpen'; generation: Generation; requestId: string }
     | { op: 'openRun'; runId: RunId; generation: Generation; requestId?: string }
@@ -234,6 +236,8 @@ declare namespace Wire {
   export type SteerRefusal = 'queued' | 'paused' | 'print-mode' | 'slash-prefixed' | 'wrong-owner' | 'dead-pipe';
   export type SessionIpcReply = { ok: true; op: 'ping'; status: { native: ProgramState | null; effective: ProgramState | null } }
     | { ok: true; op: 'openView' }
+    | { ok: true; op: 'openStatus' }
+    | { ok: true; op: 'openDecisions' }
     | { ok: true; op: 'openSession'; terminal: TerminalAddress }
     | { ok: true; op: 'cancelOpen' }
     | { ok: true; op: 'killRun' }

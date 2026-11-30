@@ -243,7 +243,7 @@ describe("session scope (I1)", () => {
 });
 
 describe("failed adoption (I2)", () => {
-  it("re-arms the TTL, goes back to detached, and the entry is still reaped on expiry", async () => {
+  it("keeps the original TTL, goes back to detached, and reaps the entry on expiry", async () => {
     vi.useFakeTimers();
     const f = fakeHandle(); const expired = vi.fn();
     registerShared(init("r1", f.handle)); setSink("r1", () => {});

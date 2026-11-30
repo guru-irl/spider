@@ -61,7 +61,7 @@ export type ExistingPaneDestination = Omit<PaneSlot, 'tab'> & { tab: PaneSlot['t
 
 /** The execution target is never a placement address unless it is on this Mac. */
 export async function presentExistingPane<T extends ExistingPaneDestination>(presentation: PanePresentation, slot: T, operationId: string, ports: PaneOpenPorts,
-  reserve: (slot: T, operationId: string) => Promise<OwnerPlacement>): Promise<PanePresentation> {
+  reserve: (slot: T, operationId: string, backgroundTab?: boolean) => Promise<OwnerPlacement>, backgroundFocus?: OwnerPlacement): Promise<PanePresentation> {
   const app = ports.app;
   if (!app) throw new HerdrError('view-on-mac', 'View on Mac');
   const current = (await ports.store.read()).presentations.find(p => p.id === presentation.id);
@@ -107,48 +107,69 @@ export async function presentExistingPane<T extends ExistingPaneDestination>(pre
   const observe = () => display ? app.ownerPlacement(display).catch(error => { if (error instanceof HerdrError && error.code === 'owner-unplaced') return null; throw error; }) : Promise.resolve(null);
   const previous = await observe();
   const sameTab = previous?.space === slot.space && (slot.tab === null || previous.tab === slot.tab);
-  const placeholder = sameTab ? previous! : await reserve(slot, operationId);
-  if (!sameTab && !await ports.verifyPlaceholder(placeholder, operationId)) throw new HerdrError('placeholder-unavailable', 'Mac placeholder identity is unproved');
-  await update({ slot: placeholder, visibility: 'visible', ...(selected.mode === 'proxy' ? { proxy: display, ...(launch ? { launch: 'claimed' as const } : {}) } : {}) });
-  if (launch) {
-    try {
-      display = await ports.launchProxy(selected);
-      if (await proxyState(display) !== 'live') throw new HerdrError('proxy-identity', 'Mac display is not live');
-      await update({ proxy: display, launch: 'acknowledged' });
-    } catch {
-      await update({ proxy: null, launch: 'uncertain' });
-      throw new HerdrError('proxy-launch-uncertain', 'Proxy launch is uncertain');
-    }
-  }
-  if (!display) throw new HerdrError('display-unavailable', 'Mac display is unavailable');
+  const caps = backgroundFocus ? await ports.appCapabilities().catch(() => null) : null;
   const command = async (name: string, args: Record<string, unknown>) => {
     const reply = await app.command(name, args);
     if (reply.error) throw new HerdrError(reply.error.code, reply.error.message);
   };
-  if (previous && !sameTab) {
-    await command('terminal.park', { terminal: display });
-    const deadline = Date.now() + 5000;
-    while (await observe()) {
-      if (Date.now() >= deadline) throw new HerdrError('pane-timeout', 'The old Mac pane was not parked');
-      await delay(25);
+  let focusRestored = false;
+  const restoreFocus = async (check: boolean) => {
+    if (!backgroundFocus || focusRestored) return;
+    focusRestored = true;
+    if (check) {
+      const current = await app.focusedPane().catch(() => null);
+      if (current?.pane === backgroundFocus.pane && current.tab === backgroundFocus.tab && current.space === backgroundFocus.space) return;
     }
-  }
-  if (selected.mode === 'proxy') selected = await presentProxy(selected, operationId, ports);
-  else {
-    if (!sameTab) {
-      await command('pane.focus', { pane: placeholder.pane });
-      const focused = await app.focusedPane();
-      if (focused?.pane !== placeholder.pane || focused.space !== placeholder.space || focused.tab !== placeholder.tab) throw new HerdrError('focus-changed', 'Mac destination changed');
-      await command('terminal.keep', { terminal: display, place: 'right' });
+    await command('pane.focus', { pane: backgroundFocus.pane });
+  };
+  const adopt = async (address: TerminalAddress, placeholder: OwnerPlacement, keep: () => Promise<void>) => {
+    if (caps?.noFocusConversion && caps.explicitTargetSwap && ports.placeWithoutFocus) {
+      await restoreFocus(true);
+      await ports.placeWithoutFocus(address, placeholder);
+    } else {
+      try { await keep(); } finally { await restoreFocus(false); }
     }
-    const actual = await ports.awaitPresented(display, selected.target, selected.slot!);
-    if (actual.space !== placeholder.space || actual.tab !== placeholder.tab) throw new HerdrError('placement-mismatch', 'Native pane appeared outside its Mac tab');
-    if (!sameTab && actual.pane !== placeholder.pane && await ports.verifyPlaceholder(placeholder, operationId)) await command('pane.close', { pane: placeholder.pane });
-    await update({ slot: actual, launch: 'acknowledged' });
-  }
-  if (!selected.slot?.pane) throw new HerdrError('placement-unacknowledged', 'Mac pane is unacknowledged');
-  await ports.hc.setLabels(display, { [HERDR_LABELS.space]: selected.slot.space, [HERDR_LABELS.tab]: selected.slot.tab });
-  if (selected.target.sessionId && selected.role === 'agent') await rememberRemoteSessionPlacement(selected.target.sessionId, { ...selected.slot, pane: selected.slot.pane }, ports.store);
-  await command('pane.focus', { pane: selected.slot.pane });
-  return selected;
+  };
+  try {
+    const placeholder = sameTab ? previous! : await reserve(slot, operationId, caps?.backgroundTabCreation);
+    if (!sameTab && !await ports.verifyPlaceholder(placeholder, operationId)) throw new HerdrError('placeholder-unavailable', 'Mac placeholder identity is unproved');
+    await update({ slot: placeholder, visibility: 'visible', ...(selected.mode === 'proxy' ? { proxy: display, ...(launch ? { launch: 'claimed' as const } : {}) } : {}) });
+    if (launch) {
+      try {
+        display = await ports.launchProxy(selected);
+        if (await proxyState(display) !== 'live') throw new HerdrError('proxy-identity', 'Mac display is not live');
+        await update({ proxy: display, launch: 'acknowledged' });
+      } catch {
+        await update({ proxy: null, launch: 'uncertain' });
+        throw new HerdrError('proxy-launch-uncertain', 'Proxy launch is uncertain');
+      }
+    }
+    if (!display) throw new HerdrError('display-unavailable', 'Mac display is unavailable');
+    if (previous && !sameTab) {
+      await command('terminal.park', { terminal: display });
+      const deadline = Date.now() + 5000;
+      while (await observe()) {
+        if (Date.now() >= deadline) throw new HerdrError('pane-timeout', 'The old Mac pane was not parked');
+        await delay(25);
+      }
+    }
+    if (selected.mode === 'proxy') selected = await presentProxy(selected, operationId, ports, adopt);
+    else {
+      if (!sameTab) await adopt(display, placeholder, async () => {
+        await command('pane.focus', { pane: placeholder.pane });
+        const focused = await app.focusedPane();
+        if (focused?.pane !== placeholder.pane || focused.space !== placeholder.space || focused.tab !== placeholder.tab) throw new HerdrError('focus-changed', 'Mac destination changed');
+        await command('terminal.keep', { terminal: display, place: 'right' });
+      });
+      const actual = await ports.awaitPresented(display, selected.target, selected.slot!);
+      if (actual.space !== placeholder.space || actual.tab !== placeholder.tab) throw new HerdrError('placement-mismatch', 'Native pane appeared outside its Mac tab');
+      if (!sameTab && actual.pane !== placeholder.pane && await ports.verifyPlaceholder(placeholder, operationId)) await command('pane.close', { pane: placeholder.pane });
+      await update({ slot: actual, launch: 'acknowledged' });
+    }
+    if (!selected.slot?.pane) throw new HerdrError('placement-unacknowledged', 'Mac pane is unacknowledged');
+    await ports.hc.setLabels(display, { [HERDR_LABELS.space]: selected.slot.space, [HERDR_LABELS.tab]: selected.slot.tab });
+    if (selected.target.sessionId && selected.role === 'agent') await rememberRemoteSessionPlacement(selected.target.sessionId, { ...selected.slot, pane: selected.slot.pane }, ports.store);
+    if (!backgroundFocus) await command('pane.focus', { pane: selected.slot.pane });
+    return selected;
+  } finally { await restoreFocus(true); }
 }

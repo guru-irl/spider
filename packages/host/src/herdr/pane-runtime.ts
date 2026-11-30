@@ -238,7 +238,7 @@ export function createPaneRuntime(input: {
     findPlaceholder: async operationId => { const rows = await placeholders(operationId); return rows.length === 1 ? rows[0] : null; },
     appCapabilities: capabilities, deferSourceView: async () => false,
   };
-  const reserveExistingSlot = async (slot: ExistingPaneDestination, operationId: string): Promise<OwnerPlacement> => {
+  const reserveExistingSlot = async (slot: ExistingPaneDestination, operationId: string, backgroundTab?: boolean): Promise<OwnerPlacement> => {
     const recovered = await openPorts.findPlaceholder(operationId);
     if (recovered) {
       if (recovered.space !== slot.space || slot.tab !== null && recovered.tab !== slot.tab) throw new HerdrError('placement-mismatch', 'Mac placeholder moved');
@@ -246,7 +246,7 @@ export function createPaneRuntime(input: {
     }
     const mod = openPorts.placeholderMod, props = { operationId, presentationId: 'existing-' + operationId };
     let reply;
-    if (slot.tab === null) reply = await app!.command('tab.new', { space: slot.space, mod, props });
+    if (slot.tab === null) reply = await app!.command('tab.new', { space: slot.space, mod, props, ...(backgroundTab ? { focus: false } : {}) });
     else {
       const doc = await layout();
       const space = Array.isArray(doc.spaces) ? doc.spaces.map(object).find(space => space.machine == null && space.id === slot.space) : null;
@@ -395,8 +395,10 @@ export function createPaneRuntime(input: {
       if (previous?.visibility === 'closing') return refused('presentation-closing');
       if (same && previous.visibility === 'parked' ||
           previous && !same && previous.target.homeEpoch !== null && previous.target.homeEpoch >= homeEpoch) return refused('stale-presentation');
-      const slot = selectRoamArrivalSlot(state, sessionId, previous, await app.listSpaces(), await app.focusedPane(), from.held);
+      const spaces = await app.listSpaces(), focused = await app.focusedPane();
+      const slot = selectRoamArrivalSlot(state, sessionId, previous, spaces, focused, from.held);
       if (!slot) return refused('destination-unavailable');
+      const backgroundFocus = focused && (focused.space !== slot.space || focused.tab !== slot.tab) ? focused : undefined;
       const native = target.coreId === (await identity()).coreId;
       if (!await from.claim()) return refused('stale-move');
       let binding = same ? previous : null;
@@ -413,7 +415,7 @@ export function createPaneRuntime(input: {
         });
         binding = next;
       }
-      const presentation = await presentExistingPane(binding, slot, operationId, openPorts, reserveExistingSlot);
+      const presentation = await presentExistingPane(binding, slot, operationId, openPorts, reserveExistingSlot, backgroundFocus);
       return { status: 'complete', reason: native ? 'native-presented' : 'proxy-presented', presentation };
     });
     const { presentation: p } = from;

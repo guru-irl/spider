@@ -2,7 +2,8 @@
 import { afterEach, expect, test, vi } from 'vitest';
 import { access, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { cleanup, fixture } from './herdr-setup-fixture.js';
+import { cleanup } from './herdr-setup-fixture.js';
+import { focusedSetupFixture } from './herdr-setup-focused-fixture.js';
 import { setupHerdr, rollbackHerdr } from '../../../herdr/src/setup/installer.js';
 
 vi.mock('node:child_process', async importOriginal => {
@@ -12,7 +13,7 @@ vi.mock('node:child_process', async importOriginal => {
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); vi.restoreAllMocks(); });
 
 test('setup owns and verifies the brand clone, repeats without writes and restores it on rollback', async () => {
-  const f = await fixture();
+  const f = await focusedSetupFixture();
   f.context.modProps = [...f.context.modProps, { directory: join(f.h.directories.app, 'mods/spider-picker'), props: { ...f.context.modProps[0].props, modId: 'spider-picker' } }];
   const path = join(f.h.directories.app, 'mods/spider-chrome/main.js');
   const staged = await f.parts.stageLook(f.request, f.context, 'export');

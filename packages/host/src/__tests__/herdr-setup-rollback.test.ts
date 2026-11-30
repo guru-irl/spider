@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { readJournal } from '../../../herdr/src/setup/backup.js';
 import { setupHerdr, rollbackHerdr } from '../../../herdr/src/setup/installer.js';
-import { cleanup, fixture } from './herdr-setup-fixture.js';
+import { cleanup } from './herdr-setup-fixture.js';
 import { focusedSetupFixture } from './herdr-setup-focused-fixture.js';
 
 // These fixtures own no unrelated pi sessions on the host.
@@ -44,7 +44,7 @@ it('rollback keeps the remote runtime shared by installs with the same digest', 
 });
 
 it('rollback keeps a later rc edit after setup with a missing newline and an upgrade', async () => {
-  const f = await fixture();
+  const f = await focusedSetupFixture();
   await writeFile(f.request.config.shellRc, 'export BEFORE=1');
   await setupHerdr(f.request, f.parts);
   await writeFile(f.request.config.shellRc, (await readFile(f.request.config.shellRc, 'utf8')) + 'export AFTER=2\n');

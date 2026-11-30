@@ -14,7 +14,8 @@ import { createTerminalRegistry } from '../../../herdr/src/sessions/registry.js'
 import { createProcessPresence } from '../../../herdr/src/sessions/presence.js';
 import { processStartTime } from '../../../subagents/src/process-identity.js';
 import type { SessionFeed } from '../../../herdr/src/contracts.js';
-import { cleanup, fixture } from './herdr-setup-fixture.js';
+import { cleanup } from './herdr-setup-fixture.js';
+import { focusedSetupFixture } from './herdr-setup-focused-fixture.js';
 
 vi.mock('node:child_process', async importOriginal => {
   const actual = await importOriginal<typeof import('node:child_process')>();
@@ -60,7 +61,7 @@ it('replays committed intentional notices into a later feed but ignores generic 
 });
 
 it.each([true, false])('doctor judges an unchanged owner by its generation-bound heartbeat (present: %s)', async present => {
-  const f = await fixture(); await setupHerdr(f.request, f.parts);
+  const f = await focusedSetupFixture(); await setupHerdr(f.request, f.parts);
   const owner = f.h.owner!, root = join(f.request.config.globalRoot, 'herdr'), now = Date.now();
   const unused = () => { throw new Error('Unexpected session action'); };
   const endpoint = await startSessionEndpoint(owner, { currentOwner: () => owner, liveCapabilities: () => ({ native: 'working', effective: 'working' }),

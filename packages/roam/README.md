@@ -13,7 +13,7 @@ is the source or destination of a moving v0 home it knows about.
 
 Run `spider roam upgrade <machine>` from the hub to install and verify the release. The upgrade does not write, reload, or toggle a roaming service. `installed`, `hostingReady`, and the `enabled` participation flag do not report service status. To start hosting, run `spider roam enable` locally on the box when it is ready.
 
-To replace a core pin, finish or undo moves and move homes off the box first. Disable roaming on the hub and locally on the box. If an owned legacy supervisor is still active, follow the approved stop procedure before retrying `spider roam upgrade <machine> --replace-core-pin` on the hub with the same authentication options. See [Roaming core units](../../docs/guide/configuration.md#roaming-core-units). Re-enable v0 locally on the box when ready.
+To replace a core pin, finish or undo moves and move homes off the box first. Disable roaming on the hub and locally on the box. If an owned legacy supervisor is still active, follow the approved stop procedure before retrying `spider roam upgrade <machine> --replace-core-pin` on the hub with the same authentication options. See [Roaming core units](../../docs/guide/configuration.md#roaming-core-units) and [Replace an enrolled core pin](../../docs/architecture/roaming.md#replace-an-enrolled-core-pin). Re-enable v0 locally on the box when ready.
 
 Run `spider roam relocate <session> <machine>` on the Mac with the source and destination reachable. Use `mac` as the destination to return a session. If a relocation is interrupted, rerun it with the same destination. Before the new home is committed, you can rerun it with the source to undo a partial move. After commit, a move back is a new relocation.
 

@@ -192,7 +192,7 @@ exceptions use `preflight-check-unavailable`; they never expose exception text.
 For an already-signed-in destination, use the no-copy path:
 
 ```sh
-spider roam provision box-1.invalid --use-destination-auth --yes --release "$RELEASE_FILE"
+spider roam upgrade box-1.invalid --use-destination-auth --yes --release "$RELEASE_FILE"
 ```
 
 Set `RELEASE_FILE` to the release archive, or omit `--release` to use the bundled
@@ -415,7 +415,7 @@ an unavailable observation never authorizes clearing a fence.
 
 ## Box hosting and recovery
 
-Run `spider roam provision <machine>` on the Mac to install and verify the release without changing the box's roaming service or the running Herdr core. An installed release and an enabled participation flag do not prove the supervisor is running. Run `spider roam enable` locally on the destination to install and start `spider-roam-supervisor-v0.service`. If doctor reports disabled autostart, run enable on the box, not the hub. On a pre-cut installation, follow the [upgrade procedure](../guide/roaming-upgrade.md) first.
+Run `spider roam upgrade <machine>` on the Mac to install and verify the release without changing the box's roaming service or the running Herdr core. An installed release and an enabled participation flag do not prove the supervisor is running. Run `spider roam enable` locally on the destination to install and start `spider-roam-supervisor-v0.service`. If doctor reports disabled autostart, run enable on the box, not the hub. On a pre-cut installation, follow the [upgrade procedure](../guide/roaming-upgrade.md) first.
 
 A managed session can run only on the machine named by its `running` home. The box supervisor and Mac admission both enforce that rule. The session-ID lock prevents a second owner on the same machine. An already running box home can continue when the Mac is unreachable. The Mac must be reachable for relocation and manual sync.
 
@@ -431,8 +431,7 @@ pin is being replaced.
 2. Run `spider roam disable` on the hub and locally on the box.
 3. If an owned legacy supervisor remains active, follow the approved
    [legacy stop procedure](../guide/roaming-upgrade.md#stop-an-owned-legacy-supervisor).
-4. On the hub, run `spider roam provision <machine> --replace-core-pin` with
-   the same authentication options as before.
+4. On the hub, run `spider roam upgrade <machine> --replace-core-pin` with the same authentication options as before.
 5. When the box is ready, run `spider roam enable` locally on the box to
    start its v0 supervisor.
 
@@ -554,22 +553,9 @@ machine its own host key. A doctor run scans one port and pinned key type, then
 reports any pairs it could not check as
 `intercom-ssh-check-deferred`.
 
-Doctor requires each active pair's recorded unit to be running. If enable
-reports `intercom-pair-unit-unavailable`, run `spider roam provision <machine>`
-on the hub for each affected box, using the usual authentication options, then
-retry `spider roam enable`. After consent, identity checks, and release
-installation, provisioning inspects active pair units and reconciles a stopped,
-recorded owned unit. With no stopped owned unit, it does not request repair.
-If the inspection is unavailable, provisioning keeps its existing outcome and
-leaves the unit unchanged. Doctor and enable still report an unverified unit.
+In the pre-cut release, a repair after `intercom-pair-unit-unavailable` reconciled stopped, recorded active pair units after consent and identity checks. It refused mismatched or fenced units, skipped revoked pairs, and left foreign units alone. A later stop required a new operation because a completed operation replayed its saved result. Doctor remained read-only. With roaming disabled, the repair could restart pair connectors, but it did not enable the box or start its broker, supervisor, or hosted sessions.
 
-Repair checks the recorded unit and loaded service before enabling or starting
-it. A mismatched or fenced active pair refuses repair; revoked pairs are
-skipped and foreign units are not changed. A new provisioning operation checks
-the units again. Replaying a completed operation returns its saved result without
-repeating the repair. Doctor remains read-only. While roaming is disabled,
-this repair may start pair connectors but does not enable participation, start
-the broker or supervisor, or start hosted sessions.
+Before running `spider roam upgrade <machine>` for the current release, follow the [pair retirement steps](../guide/roaming-upgrade.md#retire-old-pair-connections-before-choosing-the-release). Upgrading no longer restarts pair units.
 
 ### Missing pair units
 

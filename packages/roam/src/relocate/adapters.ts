@@ -26,6 +26,18 @@ export interface ExactRelocatePorts extends RelocatePorts {
   requireWorkspaceConfigCheck: true;
 }
 
+/** Isolated row-transfer seam. It does not participate in RelocatePorts or an RPC. */
+export interface ScopedRelocatePorts {
+  hubMachine: MachineId;
+  now(): number;
+  inspect(request: import("./scoped-transfer").ScopedTransferRequest, intent: import("@spider/db-core/roam/scoped-types").ScopedIntent):
+    Promise<import("./scoped-transfer").ScopedStoreAccess>;
+  assertMemoryStores(request: import("./scoped-transfer").ScopedTransferRequest): void;
+  saved(operationId: string): Promise<import("@spider/db-core/roam/scoped-types").ScopedFrame | null>;
+  /** Persist immutable bytes for the operation or refuse a conflict. */
+  save(operationId: string, frame: import("@spider/db-core/roam/scoped-types").ScopedFrame): Promise<void>;
+}
+
 export interface StopMachinePorts {
   stopCapability(machineId: MachineId): Promise<V0Result<"supported" | "old-agent">>;
   ensureStopped(home: StoppedHome, mode: StopMode): Promise<V0Result<void>>;

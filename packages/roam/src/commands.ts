@@ -20,6 +20,7 @@ export type PublicControl =
   | { kind: "stop"; session: string; mode: "graceful" | "hard" }
   | { kind: "start"; session: string }
   | { kind: "forget"; machine: string; confirmation: string }
+  | { kind: "remove"; alias: string; from: string; operationId?: string; yes: boolean }
   | { kind: "stores-prune"; confirm: boolean }
   | { kind: "repo-map"; repoKey: string; path: string }
   | { kind: "memory-tag"; storeKey: string; uuid: string; machine: string }
@@ -54,6 +55,7 @@ export function parsePublicControl(input: readonly string[]): PublicControl | nu
     if (args.length === 4 && ["--", "--machine"].includes(a) && b && b.length <= 1024 && !/[\u0000-\u0020\u007f]/.test(b)) return { kind: command, machine: b };
   }
   if (command === "forget" && args.length === 5 && plain(a) && b === "--confirm" && /^destroyed [A-Za-z0-9._-]+$/.test(c)) return { kind: command, machine: a, confirmation: c };
+  if (command === "remove") return parseRemoval(a, args.slice(3));
   if (command === "stores" && a === "prune" && (args.length === 3 || args.length === 4 && b === "--confirm")) return { kind: "stores-prune", confirm: b === "--confirm" };
   if (command === "repo" && a === "map" && args.length === 5 && plain(b) && plain(c) && isAbsolute(c)) return { kind: "repo-map", repoKey: b, path: c };
   if (command === "memory" && a === "tag" && plain(b) && plain(c)) {
@@ -67,6 +69,25 @@ export function parsePublicControl(input: readonly string[]): PublicControl | nu
     return { kind: "provision", machine: a, options: args.slice(3) };
   }
   return null;
+}
+function parseRemoval(alias: string | undefined, flags: readonly string[]): Extract<PublicControl, { kind: "remove" }> | null {
+  if (!validEnrollmentAlias(alias)) return null;
+  let from: string | undefined, operationId: string | undefined, yes = false;
+  for (let i = 0; i < flags.length; i++) {
+    switch (flags[i]) {
+      case "--from":
+        if (from !== undefined || !isMachineId(flags[++i])) return null;
+        from = flags[i]; break;
+      case "--operation-id":
+        if (operationId !== undefined || !validProvisionOperationId(flags[++i])) return null;
+        operationId = flags[i]; break;
+      case "--yes":
+        if (yes) return null;
+        yes = true; break;
+      default: return null;
+    }
+  }
+  return from === undefined ? null : { kind: "remove", alias, from, operationId, yes };
 }
 const enrollmentFlags = ["--node", "--hc", "--box-root", "--npm-prefix", "--agent-dir", "--core-unit"];
 const copyFlags = ["--skill", "--consent-provider", "--no-settings", "--consent"];
@@ -103,7 +124,7 @@ export function parseProvisionOptions(target: string, args: readonly string[]): 
 }
 
 export function controlRefusal(control: PublicControl, config: RoamConfig): string | null {
-  if (!config.enabled && !["status", "doctor", "enable", "disable", "provision", "forget", "stores-prune"].includes(control.kind)) return "roaming-disabled";
+  if (!config.enabled && !["status", "doctor", "enable", "disable", "provision", "forget", "remove", "stores-prune"].includes(control.kind)) return "roaming-disabled";
   if (config.role === "box" && !(control.kind === "status" || control.kind === "repo-map" || control.kind === "stores-prune" || control.kind === "doctor" && control.machine === undefined)) return "mac-hub-required";
   return null;
 }
@@ -119,7 +140,7 @@ export function resolveControlMachine(target: string, config: RoamConfig): strin
   return matches.length === 1 ? matches[0].machineId : null;
 }
 const token = (value: unknown): string | null => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,255}$/.test(value) ? value : null;
-export type ControlOutcomeScope = "setup" | "enrollment";
+export type ControlOutcomeScope = "setup" | "enrollment" | "removal";
 export type SafeControlOutcome = Outcome<unknown> & { refusal?: MoveRefusal };
 const syncReasons = new Set(["Synchronization complete", "Synchronization needs attention", "Hub synchronization is disabled", "Machine is not enrolled",
   "Peer store is quarantined", "Peer store is quarantined or invalid", "Operation journal result is pending reconciliation", "Peer operation is pending reconciliation",
@@ -160,7 +181,12 @@ export function safeControlOutcome(result: Outcome<unknown> & { refusal?: unknow
   const repair = safeRepair(result.repairCommand);
   const raw = result.value && typeof result.value === "object" && !Array.isArray(result.value) ? result.value as Record<string, unknown> : null;
   const value: Record<string, unknown> = {};
-  if (raw) {
+  if (scope === "removal") {
+    if (result.code === 0 && result.reason === "peer-removed" && validEnrollmentAlias(raw?.alias) && isMachineId(raw.machineId)) {
+      value.alias = raw.alias;
+      value.machineId = raw.machineId;
+    }
+  } else if (raw) {
     if (scope === "setup" && result.code === 0 && result.reason === "setup-complete" && isMachineId(raw.machineId)) value.machineId = raw.machineId;
     if (scope === "enrollment" && result.code === 0 && ["installed", "installed-hosting-disabled"].includes(result.reason) &&
         validProvisionPath(raw.installedCli)) value.installedCli = raw.installedCli;
@@ -264,7 +290,8 @@ export function safeControlOutcome(result: Outcome<unknown> & { refusal?: unknow
       } catch { /* Invalid blocker identities are never printed. */ }
     }
   }
-  return { code: [0, 1, 2, 3].includes(result.code) ? result.code : 1, reason: safeReason(result.reason), operationId: token(result.operationId) ?? "",
+  const operationId = scope === "removal" && !validProvisionOperationId(result.operationId) ? "" : token(result.operationId) ?? "";
+  return { code: [0, 1, 2, 3].includes(result.code) ? result.code : 1, reason: safeReason(result.reason), operationId,
     home, epoch: Number.isSafeInteger(result.epoch) ? result.epoch : null, repairCommand: repair, value: Object.keys(value).length ? value : null,
     ...(causeCode ? { causeCode } : {}), ...(failure ? { failure } : {}),
     ...(result.code !== 0 && safeAgentOperationKind(result.operationKind) ? { operationKind: safeAgentOperationKind(result.operationKind) } : {}),

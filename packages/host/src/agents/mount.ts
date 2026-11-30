@@ -77,5 +77,5 @@ export function mountAgentsUI(
       }),
     },
   });
-  return Object.assign(() => { active = false; dispose(); }, dispose);
+  return () => { active = false; dispose(); };
 }

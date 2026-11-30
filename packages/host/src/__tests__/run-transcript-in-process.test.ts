@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { appendRunEvent, openDbAt } from '@spider/db-core';
 import { cleanupScratch, scratchDbPath } from '@spider/db-core/testutil';
 import { RunStore } from '@spider/subagents';
-import { RUN_VIEW_PROTOCOL, type RunId, type RunViewFrame } from '@spider/herdr/contracts';
+import { RUN_VIEW_PROTOCOL, type Owner, type RunId, type RunViewFrame } from '@spider/herdr/contracts';
 import { createInProcessRunTranscriptSource, createRunTranscriptSource } from '../herdr/run-transcript.js';
 
 const cleanups: (() => void)[] = [];
@@ -25,7 +25,9 @@ function fixture() {
   const run = makeRun(owner.sessionId);
   const foreign = makeRun('other-owner');
   const options = { owner: () => owner, resolveDb: () => ({ db: openDbAt(dbPath, 'worktree'), dbPath }) };
-  const ipc = createRunTranscriptSource({ ...options, transcriptRoots: () => [] });
+  const ipcOwner = { ...owner, sessionFile: null, name: null,
+    terminal: { coreId: 'core', terminalId: 'terminal', address: 'terminal', socket: 'unused', sessionNamespace: 'fixture' } } as Owner;
+  const ipc = createRunTranscriptSource({ ...options, owner: () => ipcOwner, transcriptRoots: () => [] });
   const embedded = createInProcessRunTranscriptSource(options);
   const record = (location: { directory: string } | { history: { machineId: string } }) => {
     appendRunEvent(db, { runId: run, sessionId: owner.sessionId, ts: Date.now(), type: 'child_transcript', payload: { version: 1, ...location } });

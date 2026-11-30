@@ -38,9 +38,7 @@ function observedQueries(db: Db): string[] {
     };
     return Reflect.get(target, key);
   } });
-  const listEvents = createRunSource(observed, "session").listEvents;
-  expect(listEvents).toBeDefined();
-  listEvents!("run");
+  createRunSource(observed, "session").listNotices("run");
   runUsageSummary(observed, "run");
   genuineCompletion(observed, "run");
   summarizeCompletionEvents(observed, "run");
@@ -78,7 +76,11 @@ describe("per-run event query plans", () => {
     try {
       const queries = observedQueries(db);
       expect(queries).toHaveLength(5);
-      const plans = queries.map(sql => ({ sql, details: (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all("run") as { detail: string }[]).map(row => row.detail).join(" ") }));
+      const plans = queries.map(sql => {
+        const bindings = Array.from({ length: (sql.match(/\?/g) ?? []).length }, () => "run");
+        const details = (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...bindings) as { detail: string }[]).map(row => row.detail).join(" ");
+        return { sql, details };
+      });
       const otherPlans = OTHER_QUERIES.map(sql => {
         const bindings = Array.from({ length: (sql.match(/\?/g) ?? []).length }, () => "run");
         const details = (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...bindings) as { detail: string }[]).map(row => row.detail).join(" | ");

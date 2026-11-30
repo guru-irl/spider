@@ -41,9 +41,10 @@ function seededDb(name: string, count = 2): Db {
 function realCustomHarness(db: Db, options: { mode?: "regular" | "fullscreen"; documentRows?: number; modelName?: (id: string) => string | undefined; formatRunCost?: () => string; showFooter?: boolean } = {}) {
   const h = agentsHostFixture(options);
   const pi = { registerShortcut: vi.fn(), registerCommand: vi.fn() };
-  const dispose = installAgentsUI(pi, { ui: h.ui } as never, { db, sessionId: "s",
+  const registration = registerAgentsUI(pi);
+  const dispose = installAgentsUI(pi, { ui: h.ui } as never, { db, sessionId: "s", registration,
     modelName: options.modelName, formatRunCost: options.formatRunCost, showFooter: options.showFooter });
-  const start = async () => { void dispose.openOverlay(); await h.settle(); };
+  const start = async () => { void registration.open(); await h.settle(); };
   closeHarnesses.push(async () => { dispose(); await h.settle(); h.close(); });
   return { ...h, dispose, start, pi };
 }
@@ -246,9 +247,10 @@ it("keeps the active footer mounted while the table is open (#50)", async () => 
   let resolveCustom!: () => void;
   ui.custom.mockReturnValue(new Promise<void>((r) => { resolveCustom = () => r(); }));
   const pi = { registerShortcut: vi.fn(), registerCommand: vi.fn(), on: vi.fn() };
-  const dispose: any = installAgentsUI(pi as never, { ui } as never, { db, sessionId: "s" });
+  const registration = registerAgentsUI(pi);
+  const dispose = installAgentsUI(pi, { ui }, { db, sessionId: "s", registration });
   expect(ui.widgets.has("spider-agents")).toBe(true);   // footer mounted while an agent is active
-  const p = dispose.openOverlay();
+  const p = registration.open();
   expect(ui.widgets.has("spider-agents")).toBe(true);   // STILL mounted while the selector is open (static)
   resolveCustom();
   await p;

@@ -57,7 +57,7 @@ async function configureNativeFixture(suite: Suite, owned: NativeAppOwnership, b
   await writeFile(nodePath, `#!${process.execPath}\n` + await readFile(new URL('../fixtures/native-node.mjs', import.meta.url), 'utf8'), { mode: 0o700 });
   await writeFile(join(suite.root, 'native-node.json'), JSON.stringify({ ledger: suite.ledger.path, nodePath: process.execPath, feedRoot: join(config.globalRoot, 'herdr'), directory: nativeDirectory }), { mode: 0o600 });
   const baseProps = { feedRoot: join(config.globalRoot, 'herdr'), cliPath: suite.packed.cli, nodePath, appBinary: owned.binary,
-    configPath, labelContract: HerdrLabelContract, fonts: { body: 'Google Sans Flex', labels: 'Google Sans Flex', paths: 'JetBrains Mono' },
+    configPath, labelContract: HerdrLabelContract, fonts: { body: 'CaskaydiaCove Nerd Font', labels: 'CaskaydiaCove Nerd Font', paths: 'CaskaydiaCove Nerd Font' },
     machines: config.machines, retention: config.limits, notifications: { sound: true } };
   const modProps = Object.fromEntries(['agents', 'spaces', 'pane', 'tabs', 'spider', 'chrome'].map(kind => [kind, { ...baseProps, modId: kind === 'spider' ? 'spider-panel' : `spider-${kind}` }]));
   await writeFile(join(owned.appHome, 'mods/spider-picker/config.json'), JSON.stringify({ ...baseProps, modId: 'spider-picker', version: 1 }), { mode: 0o600 });
@@ -89,7 +89,7 @@ async function configureNativeFixture(suite: Suite, owned: NativeAppOwnership, b
     await writeFile(target, source);
   }
   const stock = JSON.parse(await readFile(join(owned.appHome, 'layouts/main.json'), 'utf8'));
-  const layout = buildGlassLayout(stock, { agents: 'spider-agents', spaces: 'spider-spaces', pane: 'spider-pane', tabs: 'spider-tabs', spider: 'spider-panel', chrome: 'spider-chrome', bodyFont: 'Google Sans Flex', props: modProps });
+  const layout = buildGlassLayout(stock, { agents: 'spider-agents', spaces: 'spider-spaces', pane: 'spider-pane', tabs: 'spider-tabs', spider: 'spider-panel', chrome: 'spider-chrome', bodyFont: 'CaskaydiaCove Nerd Font', props: modProps });
   Object.assign(layout, (layoutEdits as any).spacesA?.[version]?.root ?? {});
   await writeFile(join(owned.appHome, 'layouts/Spider.json'), JSON.stringify(layout));
   await mkdir(join(owned.appHome, 'themes'), { recursive: true });

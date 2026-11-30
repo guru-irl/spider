@@ -187,7 +187,6 @@ try {
     'mods/spider-rail/main.js', 'mods/spider-rail/mod.json', 'mods/spider-rail/LICENSE-APACHE-2.0.txt',
     ...['folder_open', 'compare_arrows', 'terminal', 'notifications', 'balance', 'route'].map(icon => `mods/spider-rail/icons/${icon}.svg`),
     'themes/dracula-plus-glass.json', 'themes/spider-glass.json', 'keys.json',
-    'fonts/GlassLabel-Bold.ttf', 'fonts/GoogleSansFlex.ttf', 'fonts/GoogleSansFlex-OFL.txt', 'fonts/GoogleSansFlex-TRADEMARKS.md',
     'shell/resume.sh', 'templates/role.md', 'templates/role-instructions.md',
   ];
   const assetRoot = 'packages/herdr/assets';
@@ -205,7 +204,6 @@ try {
   const shippedAssets = walk(assetRoot).filter(path => !path.endsWith('.d.ts') && !path.endsWith('/config.example.json'));
   if (shippedAssets.some(path => !assets.includes(path.slice(assetRoot.length + 1)))) throw new Error('Herdr unexpected asset or frozen built-in mod');
   for (const path of assets.filter(path => path.endsWith('.json'))) JSON.parse(readFileSync(`${assetRoot}/${path}`, 'utf8'));
-  if (!readFileSync(`${assetRoot}/fonts/GoogleSansFlex-OFL.txt`, 'utf8').includes('SIL OPEN FONT LICENSE Version 1.1') || !readFileSync('NOTICE.md', 'utf8').includes('Google Sans Flex')) throw new Error('Herdr font notices missing');
   if (createHash('sha256').update(readFileSync('licenses/herdr-apache-2.0.txt')).digest('hex') !== 'c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4' || !readFileSync(`${assetRoot}/look/NOTICE`, 'utf8').includes('modified portions of Herdr')) throw new Error('Herdr Apache licence or modification notice missing');
   const nodeGlobals = new Set(['process', 'Buffer', 'require', '__dirname', '__filename', 'global', 'module', 'exports']);
   const appImports = new Set(['gpui-kit', 'gpui-base', 'herdr']);

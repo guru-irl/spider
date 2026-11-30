@@ -1,26 +1,17 @@
 # Upstream notices
 
 Spider includes code, assets, and skills from the following projects.
-Context-mode uses Elastic License 2.0, the bundled fonts use OFL-1.1, and the
-modified Herdr excerpts use Apache-2.0. Marked includes a BSD-3-Clause notice.
+Context-mode uses Elastic License 2.0, and the modified Herdr excerpts use Apache-2.0. Marked includes a BSD-3-Clause notice.
 The remaining upstreams use MIT.
 
-## README banner fonts
+## README image fonts
 
 - Bebas Neue, copyright 2010 Dharma Type, is licensed under the SIL Open Font License 1.1.
 - CaskaydiaCove Nerd Font is a patched version of Cascadia Code. Both are licensed under the SIL Open Font License 1.1. Nerd Fonts source code is licensed under MIT.
-- The README banner is a PNG rendered with these fonts. The font files are not included.
+- The README images are rendered with these fonts. The font files are not included.
 
-## Herdr fonts and themes
+## Herdr themes
 
-- `packages/herdr/assets/fonts/GoogleSansFlex.ttf` is Google Sans Flex.
-- `packages/herdr/assets/fonts/GlassLabel-Bold.ttf` is a renamed, bold condensed
-  derivative of Google Sans Flex. Its font name table records that provenance.
-- Copyright 2015 The Google Sans Flex Authors
-  (<https://github.com/googlefonts/googlesans-flex>).
-- Both fonts are licensed under the SIL Open Font License 1.1, not MIT.
-  The complete notice is shipped as `GoogleSansFlex-OFL.txt` beside the fonts.
-  `GoogleSansFlex-TRADEMARKS.md` retains the upstream trademark terms.
 - The Dracula+ ANSI palette used by `dracula-plus-glass.json` and
   `spider-glass.json` comes from the MIT-licensed iTerm2 Color Schemes collection:
   <https://github.com/mbadolato/iTerm2-Color-Schemes/blob/master/ghostty/Dracula%2B>.

@@ -37,7 +37,7 @@ it.each(['session', 'subagent'].flatMap(scope => ['activation', 'monitor'].map(s
 
 it.each(['session', 'subagent'])('%s exec says Herdr is off when disabled by choice', async scope => {
   vi.stubEnv('PI_SUBAGENT_RUN_ID', 'disabled-run'); vi.stubEnv('PI_SPIDER_TOP_SESSION_ID', 'disabled-session');
-  const f = await mountedFixture('fake', 'rpc', false, scope === 'subagent', true, true, false);
+  const f = await mountedFixture('fake', 'rpc', false, scope === 'subagent', true, false, false, false, false, true, undefined, { fastInactive: true });
   try {
     await expect(runExec({ on: 'remote.invalid', language: 'shell', code: 'printf forbidden' }, { cwd: f.h.root, ...f.mount.execution() })).rejects.toMatchObject({ code: 'herdr-unavailable', message: expect.stringContaining('Herdr is off in this session') });
     expect(await f.mount.guard({ toolName: 'spider', input: { action: 'exec', on: 'remote.invalid' } })).toMatchObject({ block: true, reason: expect.stringContaining('Herdr is off in this session') });
@@ -48,7 +48,7 @@ it('a disabled child does not record presence failures as activation failures', 
   vi.stubEnv('PI_SUBAGENT_RUN_ID', 'disabled-run'); vi.stubEnv('PI_SPIDER_TOP_SESSION_ID', 'disabled-session');
   const create = presence.createProcessPresence;
   vi.spyOn(presence, 'createProcessPresence').mockImplementation(root => ({ ...create(root), record: async () => { throw new Error('private-presence-path'); } }));
-  const f = await mountedFixture('fake', 'rpc', false, true, true, true, false);
+  const f = await mountedFixture('fake', 'rpc', false, true, true, false, false, false, false, true, undefined, { fastInactive: true });
   try {
     expect(f.mount.execution().remoteUnavailableReason).toContain('Herdr is off in this session');
     expect(f.mount.execution().remoteUnavailableReason).not.toContain('private-presence-path');

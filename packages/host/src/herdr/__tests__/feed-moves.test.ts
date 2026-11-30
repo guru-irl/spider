@@ -1,5 +1,6 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { createHash } from 'node:crypto';
 import { afterEach, expect, it, vi } from 'vitest';
 import { testTmpDir } from '@spider/intercom/test-support';
 import { createSnapshots } from '../../../../herdr/src/feed/reader.js';
@@ -90,6 +91,35 @@ it('does not contact the hub while disabled and stops publishing when roaming is
     configure(false); await vi.advanceTimersByTimeAsync(3_000);
     expect(read).toHaveBeenCalledTimes(1);
     expect(poller.snapshot()).toEqual({});
+  } finally { poller.close(); }
+});
+
+it('shows only the failure receipt for the settled move and home epoch', async () => {
+  const { root, feedRoot } = fixture(true);
+  const moved: MoveProgress = { ...move, moveId: 'v0-11111111-2222-4333-8444-555555555555', state: 'settled',
+    outcome: 'relocated', finishedAt: 1740000002200, phase: 'done', availability: { state: 'running', homeEpoch: 5, machineLabel: 'build-box' } };
+  const superseded = { ...moved, sessionId: 'session-2', moveId: 'v0-22222222-3333-4444-8555-666666666666' };
+  const receipts = join(root, 'herdr', 'panes', 'move-presentations');
+  mkdirSync(receipts, { recursive: true, mode: 0o700 });
+  for (const [row, epoch] of [[moved, 5], [superseded, 4]] as const) {
+    const path = join(receipts, createHash('sha256').update(row.moveId!).digest('hex') + '.json');
+    writeFileSync(path, JSON.stringify({ version: 1, sessionId: row.sessionId, moveId: row.moveId, homeEpoch: epoch, state: 'failed' }), { mode: 0o600 });
+  }
+  const poller = createFeedMovePoller(feedRoot, async () => [moved, superseded]);
+  poller.attach();
+  const snapshot = createSnapshots(feedRoot, poller.snapshot);
+  try {
+    await vi.waitFor(() => expect(poller.snapshot()['session-1']).toBeDefined());
+    const reply = await snapshot({});
+    const presentation = { state: 'failed', reasonCode: 'presentation-failed', message: 'Moved to build-box. Reopen the session to connect.' };
+    expect(reply.moves).toEqual({ 'session-1': { ...moved, presentation }, 'session-2': superseded });
+    const reader = createFeedReader({ nodePath: '/bin/node', cliPath: '/bin/cli', feedRoot }, {
+      exec: async () => ({ code: 0, stdout: JSON.stringify({ version: 1, pid: 1, port: 12345, token: Buffer.alloc(32, 1).toString('hex') }), stderr: '' }),
+      fetch: async () => ({ ok: true, json: async () => reply }),
+      timer: { every: () => ({ cancel() {} }) },
+    });
+    try { expect((await reader.read()).moves).toEqual(reply.moves); } finally { await reader.close(); }
+    expect(moved).not.toHaveProperty('presentation');
   } finally { poller.close(); }
 });
 

@@ -30,6 +30,22 @@ describe('package installation contract', () => {
   });
 });
 
+describe('schema 14 compatibility test setup', () => {
+  it.each([
+    { workflowName: 'ci', jobName: 'test', testStep: 'Test shard' },
+    { workflowName: 'pr', jobName: 'tests', testStep: 'Test selected group' },
+  ])('prepares the pinned source before $workflowName/$jobName', ({ workflowName, jobName, testStep }) => {
+    const job = workflow(workflowName).jobs[jobName]!;
+    const prepare = step(job, 'Prepare schema 14 compatibility source');
+    expect(prepare).toBeDefined();
+    expect(job.steps.indexOf(prepare)).toBeLessThan(job.steps.indexOf(step(job, testStep)));
+    expect(prepare.run).toContain('git fetch --depth=1 --no-tags origin 62f020da4ba6af7d4712ec601bb98aad1080b20c');
+    expect(prepare.run).toContain('git archive 62f020da4ba6af7d4712ec601bb98aad1080b20c packages/db-core/package.json packages/db-core/src');
+    expect(prepare.run).toContain('echo "ROAM_V14_SOURCE=$source" >> "$GITHUB_ENV"');
+    expect(prepare.run).toContain('echo "ROAM_V14_REQUIRED=1" >> "$GITHUB_ENV"');
+  });
+});
+
 describe('release installation contract', () => {
   it('uses literal names for jobs that a release dry run can skip', () => {
     for (const name of ['release-cadence', 'release', 'ci', 'herdr-stories']) {

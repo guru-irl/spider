@@ -88,6 +88,8 @@ async function fixture() {
   const read = async (): Promise<{ needs?: unknown }> => JSON.parse(await readRaw());
   return {
     db, history, owner, read, readRaw, refresh: queue, flush: () => pending,
+    notificationScreens: fakeMount.mock.calls[0]?.[1].notificationScreens,
+    overlay: () => overlay,
     async run(args: Record<string, unknown>) {
       const result = await tool.execute('needs-feed-test', args, undefined, undefined, ctx);
       expect(result.isError).toBe(false);
@@ -111,6 +113,26 @@ function insertStatus(db: Db, sessionId: string, version: number, headline: stri
   db.prepare('INSERT INTO status_reports (session_id, version, report_json, created_at) VALUES (?, ?, ?, ?)')
     .run(sessionId, version, JSON.stringify({ headline, done: [], now: [], next: [] }), at);
 }
+
+it('uses the Pi screen openers for Herdr and leaves the current screen open on repeat', async () => {
+  const f = await fixture();
+  await f.run(post);
+  await f.run(status);
+  try {
+    const screens = f.notificationScreens;
+    expect(screens).toBeDefined();
+    screens!.openStatus();
+    const statusScreen = f.overlay();
+    expect(statusScreen?.render(100).join('\n')).toContain('Cache planning');
+    screens!.openStatus();
+    expect(f.overlay()).toBe(statusScreen);
+    screens!.openDecisions();
+    const decisionsScreen = f.overlay();
+    expect(decisionsScreen?.render(100).join('\n')).toContain('Cache strategy');
+    screens!.openDecisions();
+    expect(f.overlay()).toBe(decisionsScreen);
+  } finally { await f.flush(); }
+});
 
 it('publishes the empty needs object when both tables are present', async () => {
   expect((await (await fixture()).read()).needs).toEqual(empty);

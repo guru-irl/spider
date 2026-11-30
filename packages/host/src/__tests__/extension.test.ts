@@ -1,15 +1,17 @@
-import { withPiEvents, hostUnitPorts } from './fixtures/pi-events';
+import { createHostSessionFixture, withPiEvents, hostUnitPorts } from './fixtures/pi-events';
 // packages/host/src/__tests__/extension.test.ts
-import { describe, it, expect, afterEach, beforeEach } from "vitest";
+import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 import { mkdirSync, rmSync, writeFileSync, readFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { setGlobalDbPathForTests, openDbAt, paths, type Db } from "@spider/db-core";
+import { INTERCOM_EXTENSION_REGISTER_EVENT, INTERCOM_EXTENSION_REGISTRY_READY_EVENT, type IntercomExtensionRegistration } from "@spider/intercom/extension-api";
 import { controlConfig } from "../control";
 import { makeRunHandler } from "@spider/subagents";
 import spiderExtension, { buildActionCtx, sessionIdOf, cwdOf } from "../extension";
+import { HostEmbeddingRuntime } from "../embedding-runtime";
 import { getAction, type SpiderArgs } from "../dispatch";
 import { HOOK_NAMES, registerHooks } from "../hooks";
 import { assertPostOpenIsolation, assertPreflightIsolation, type ExpectedRoots } from "./fixture-safety";
@@ -87,6 +89,32 @@ function fakePi() {
     _tools: tools, _hooks: hooks, _commands: commands,
   };
 }
+
+it("unregisters the intercom session lookup when embedding shutdown rejects", async () => {
+  gitInitScratch();
+  setGlobalDbPathForTests(join(scratch, "g-shutdown.db"));
+  const { pi, ctx, hooks } = createHostSessionFixture({ cwd: scratch, sessionId: "shutdown-fixture", hasUI: false });
+  const registrations: string[] = [];
+  const off = pi.events.on<IntercomExtensionRegistration>(INTERCOM_EXTENSION_REGISTER_EVENT,
+    registration => registrations.push(registration.namespace));
+  const failure = new Error("embedding shutdown failed");
+  const stop = vi.spyOn(HostEmbeddingRuntime.prototype, "stop").mockRejectedValueOnce(failure);
+  const registryReady = () => pi.events.emit(INTERCOM_EXTENSION_REGISTRY_READY_EVENT, { version: 1 });
+  try {
+    spiderExtension(pi as never, hostUnitPorts);
+    registryReady();
+    expect(registrations.splice(0)).toContain("spider/card-session-names");
+
+    const errors: unknown[] = [];
+    for (const handler of [...hooks.get("session_shutdown") ?? []]) {
+      try { await handler({ reason: "quit" }, ctx); }
+      catch (error) { errors.push(error); }
+    }
+    expect(errors).toEqual([failure]);
+    registryReady();
+    expect(registrations).not.toContain("spider/card-session-names");
+  } finally { stop.mockRestore(); off(); }
+});
 
 describe("control config scoped edits", () => {
   let previousGlobalRoot: string;

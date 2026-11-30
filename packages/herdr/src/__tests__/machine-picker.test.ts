@@ -84,7 +84,7 @@ it(' menu continuation sends selected core and machine IDs', async () => {
   });
 });
 
-it('tab plus selects a machine before opening a one-use new menu', async () => {
+it('an explicit menu continuation opens a one-use program menu after machine selection', async () => {
   const intent = { operationId: 'menu-operation', space: 's1', place: 'tab', anchor: null, program: { kind: 'shell' } };
   const h = host({ props: { continuation: 'menu', intent } }); await h.view.ready;
   await h.view.activate('box-1.invalid');

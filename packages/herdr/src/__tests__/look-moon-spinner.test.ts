@@ -61,7 +61,7 @@ function render(source: string, mod: 'agents' | 'tabs' | 'pane', status: string,
     settings: () => ({ zoom: 1 }), run: () => {}, openOverlay: () => {},
     localStorage: { getItem: () => null, setItem: () => {} },
     ScrollHandle: { new: () => ({ scroll_to_item() {} }) }, herdrApi: {},
-    openPickerFromHost: () => {}, parkFocusedTerminal: () => {},
+    parkFocusedTerminal: () => {},
   };
   if (mod === 'tabs') ports.TAB_BAR_HEIGHT = tabBarHeight();
   const code = source.replace(/^(?:\/\* spider-look:[a-z0-9-]+ \*\/)*import .*;\s*$/gm, '').replace('export default class ', 'class ');

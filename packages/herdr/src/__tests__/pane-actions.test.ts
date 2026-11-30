@@ -149,20 +149,23 @@ function renderHarness(version: SpacesAVersion) {
   const machineSource = readFileSync(new URL('../../assets/pane/machine.js', import.meta.url), 'utf8').replace(/^import .*;\s*$/gm, '').replace(/export /g, '');
   const machine = new Function('div', `${machineSource}; return { panePresentation, paneTargetFacts, resolvePaneHeaderFacts, renderMachinePill, closePaneHeaderProjection };`)(ui['gpui-kit'].div);
   const actions = module();
-  const api: any = { ...ui['gpui-kit'], ...ui['gpui-base'], ...host, herdrApi: host, machineHerdr: host, middlePath, identityPill, ...machine, ...actions,
-    initPaneHeaderProjection() {}, openPickerFromHost() {}, parkFocusedTerminal() {} };
+  const api: any = { ...ui['gpui-kit'], ...ui['gpui-base'], ...host, middlePath, identityPill, ...machine, ...actions,
+    initPaneHeaderProjection() {}, parkFocusedTerminal() {} };
   const cx: any = { focus_handle: () => ({ focus() {} }), stop_propagation() {}, notify() {}, spawn(fn: Function) { return fn(cx); } };
   const records = JSON.parse(readFileSync(new URL('../../assets/look/cross-machine-patches.json', import.meta.url), 'utf8'));
   const files = replaySpacesBRecipe(version, loadSpacesAFiles(version), records.versions[version]);
   const create = (mod: string, name: string) => {
-    const code = files[mod]!['main.js']!.replace(/^(?:(?:\/\* spider-look:[a-z0-9-]+ \*\/)\s*)*import .*;\s*$/gm, '').replace('export default class ', 'class ');
-    const Ctor = new Function('api', `const {${Object.keys(api).filter(key => key !== name).join(',')}}=api;${code};return ${name};`)(api);
+    const source = files[mod]!['main.js']!;
+    const namespaceImports = Object.fromEntries([...source.matchAll(/\bimport \* as (\w+) from "herdr";/g)].map(([, alias]) => [alias, host]));
+    const ports = { ...api, ...namespaceImports };
+    const code = source.replace(/^(?:(?:\/\* spider-look:[a-z0-9-]+ \*\/)\s*)*import .*;\s*$/gm, '').replace('export default class ', 'class ');
+    const Ctor = new Function('api', `const {${Object.keys(ports).filter(key => key !== name).join(',')}}=api;${code};return ${name};`)(ports);
     const view = new Ctor(); view.init({}, cx); view.machineSnapshot = { presentations: [presentation], targetFacts: {} }; return view;
   };
   return { host, state, calls, cx, create, dispatch: (command: string) => { const next = waiters.shift(); if (!next) throw new Error('header is not waiting for a command'); next(command); } };
 }
 
-for (const version of ['0.1.13', '0.1.16'] as const) {
+for (const version of ['0.1.13', '0.1.16', '0.1.18'] as const) {
   test(`${version}: focused header confirms captured proxy after focus changes`, async () => {
     const h = renderHarness(version); const pane = h.create('pane', 'Pane'); pane.hovered = true;
     byId(pane.render(h.cx), 'ph-x-pane-1').events.on_click({}, h.cx);

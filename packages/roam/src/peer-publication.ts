@@ -7,6 +7,7 @@ import { openJournal, readPeerReservationDatabase, readProvisionHistory } from "
 import { openPeerReservations } from "./peer-reservations";
 import { readPrivateProvisionJson, validProvisionOperationId } from "./provision-input";
 import { isV0Alias, parseV0RouteFile, V0_ROUTE_MAX_BYTES, type V0RouteFile } from "./relocate/intercom-routes";
+import { isRevoked } from "./revocation";
 import { readLocalIdentity } from "./runtime";
 
 export interface PeerPublicationSlots {
@@ -176,13 +177,16 @@ export async function publishDirectPeerLocked(root: string, requested: PeerPubli
   } catch (error) { throw durable ? pending() : error; }
 }
 
-/** Manual routes are unchanged. A reserved identity needs the full, matching config entry. */
+/** Direct routes must pass the UUID fence; reserved identities also need the exact config entry. */
 export function readPublishedDirectPeers(root: string, config: RoamConfig, routes: V0RouteFile): readonly Peer[] {
   if (config.role !== "hub" || routes.version !== 1 || !routes.sendTo.length) return routes.sendTo;
   const reserved = openPeerReservations(root).list();
-  return routes.sendTo.filter(route => {
+  const published = routes.sendTo.filter(route => {
     const owners = reserved.filter(row => row.machineId === route.machineId || row.alias.toLowerCase() === route.alias.toLowerCase());
     return !owners.length || owners.length === 1 && owners[0].machineId === route.machineId && owners[0].alias === route.alias &&
       config.peers.some(peer => equal(peer, route));
   });
+  // Retiring a reservation must not turn a forgotten UUID into a usable manual route.
+  return !published.length ? published : readPeerReservationDatabase(join(root, "roam", "journal.db"),
+    db => published.filter(peer => !isRevoked(db, peer.machineId))) ?? published;
 }

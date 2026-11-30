@@ -3,6 +3,7 @@ import { afterEach, expect, test, vi } from 'vitest';
 import { access, copyFile, cp, mkdir, readFile, writeFile, rename } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import { join, resolve } from 'node:path';
+import { createServer, type Socket } from 'node:net';
 import { openDbAt } from '@spider/db-core';
 import { ProcessTerminal } from '@earendil-works/pi-tui';
 import { createHerdrHarness } from '../../../herdr/src/__tests__/testutil.js';
@@ -76,6 +77,36 @@ async function fixture(mode: 'fake' | 'hc' = 'fake') {
     return { h, registry, ctx, hooks, notices, noticeLevels, errors, start, shutdown, mounted, environment, nextSession: () => { session = 'next-session'; }, feed: join(h.directories.global, 'herdr/sessions/owner-session/session.json') };
   } catch (error) { await h.close(); throw error; }
 }
+
+test('a remote guard checks the core after an earlier observation completes', async () => {
+  const f = await fixture();
+  const gate = createServer();
+  let connection: Socket | undefined;
+  try {
+    // Drive the overlap through the guards, without a periodic probe intervening.
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const m = f.mounted(); await f.start(); expect(m.enabled()).toBe(true);
+    const gatePath = join(f.h.directories.local, 'gate.sock');
+    const connected = new Promise<Socket>(resolve => gate.once('connection', resolve));
+    await new Promise<void>((resolve, reject) => { gate.once('error', reject); gate.listen(gatePath, resolve); });
+    await f.h.scenario({ steps: [{ argvPrefix: ['server', 'status'], waitSocket: gatePath,
+      reply: { version: '0.1.16', pid: process.pid, core: { id: f.h.localCoreId } } }] });
+    const earlier = m.guard({ toolName: 'bash', input: { command: 'true' } });
+    connection = await connected;
+    await f.h.scenario({ steps: [{ argvPrefix: ['server', 'status'], reply: { version: '0.1.16', pid: process.pid, core: { id: 'replacement-core' } } }] });
+    const later = m.guard({ toolName: 'spider', input: { action: 'exec', on: 'remote.invalid', language: 'shell', code: 'true' } });
+    connection.end(); connection = undefined;
+    await earlier;
+    expect(await later).toEqual({ block: true, reason: HERDR_NOTICES.retired.text });
+    expect(m.enabled()).toBe(false);
+  } finally {
+    connection?.end();
+    await new Promise<void>(resolve => gate.close(() => resolve()));
+    for (const m of mounts.splice(0)) await m.dispose();
+    vi.useRealTimers();
+    await f.h.close(); expect(await f.h.remainingOwnedResources()).toEqual([]);
+  }
+}, 60000);
 
 const realHc = process.env.SPIDER_HERDR_E2E === '1' && await access(process.env.SPIDER_HERDR_HC_BINARY ?? join(process.env.HOME!, '.local/bin/hc')).then(() => true, () => false);
 for (const mode of ['fake', 'hc'] as const) test.skipIf(mode === 'hc' && !realHc)(`reload rejects a changed ${mode} core, prunes only its stale mappings, and leaves the old feed untouched`, async () => {

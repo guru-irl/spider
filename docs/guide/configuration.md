@@ -39,6 +39,8 @@ An upgrade installs and verifies the release without changing the roaming servic
 
 To replace a core pin, finish or undo moves and move homes off the box. Disable roaming on the hub and on the box. If an owned legacy supervisor is still active, follow [Stop an owned legacy supervisor](roaming-upgrade.md#stop-an-owned-legacy-supervisor). Repeat the box upgrade on the hub with `--replace-core-pin` and the same authentication options. Re-enable v0 locally on the destination when ready.
 
+Downgrading the hub after enrolling a second box is not supported. Older releases limit direct routes to eight entries and cannot read a longer list.
+
 ## Results and unset behavior
 
 - A `get` with a key reports `value` and `source`. The source is `default`, `global`, `local`, or `unset`.

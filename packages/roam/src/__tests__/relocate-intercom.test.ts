@@ -9,6 +9,8 @@ import type { LocalSessionInfo, RemoteSessionInfo } from "@spider/intercom/types
 import { DEFAULT_LIMITS, type CallOptions, type Peer, type Transport } from "../contracts";
 import { main } from "../cli";
 import { createV0Intercom, hasV0IntercomConfig } from "../relocate/intercom";
+import { readV0Routes } from "../relocate/intercom-routes";
+import { readLocalIdentity } from "../runtime";
 import * as homesApi from "../relocate/home";
 
 const MAC = "11111111-1111-4111-8111-111111111111";
@@ -286,6 +288,39 @@ describe("roaming v0 intercom", () => {
     expect(await prepare({ to: "some-label", from, locals: [from] })).toEqual({ kind: "refused", code: "no-match" });
     expect(await prepare({ to: "carl", from, locals: [from] })).toEqual({ kind: "refused", code: "not-configured" });
     expect(transport).not.toHaveBeenCalled();
+  });
+
+  it("reads the ninth direct v1 hub route without changing the v2 cap", () => {
+    const hub = machineFixture(MAC);
+    vi.stubEnv("PI_CODING_AGENT_DIR", undefined);
+    const config = readLocalIdentity(hub.root), file = join(hub.root, "roam", "intercom-v0.json");
+    const aliases = ["box-a", "box-b", "box-c", "box-d", "box-e", "box-f", "box-g", "box-h", "box-i"];
+    const sendTo = aliases.map((alias, index) => peer(`10000000-0000-4000-8000-${String(index).padStart(12, "0")}`, alias, hub));
+    const write = (value: unknown) => writeFileSync(file, JSON.stringify(value), { mode: 0o600 });
+    write({ version: 2, sendTo: sendTo.slice(0, 8), acceptFrom: [] });
+    expect(readV0Routes(hub.root, config).sendTo).toEqual(sendTo.slice(0, 8));
+    write({ version: 2, sendTo, acceptFrom: [] });
+    expect(() => readV0Routes(hub.root, config)).toThrow("Invalid intercom configuration");
+    write({ version: 1, sendTo, acceptFrom: [] });
+    expect(readV0Routes(hub.root, config).sendTo.map(peer => peer.alias)).toEqual(aliases);
+  });
+
+  it("rejects case-folded duplicate aliases in a direct hub route file", () => {
+    const hub = machineFixture(MAC);
+    vi.stubEnv("PI_CODING_AGENT_DIR", undefined);
+    configure(hub.root, [peer(BOX, "Box-A", hub), peer(OTHER, "box-a", hub)], []);
+    expect(() => readV0Routes(hub.root, readLocalIdentity(hub.root))).toThrow("Invalid intercom routes");
+  });
+
+  it("applies the 65,536-byte direct route file bound before parsing", () => {
+    const hub = machineFixture(MAC);
+    vi.stubEnv("PI_CODING_AGENT_DIR", undefined);
+    const file = join(hub.root, "roam", "intercom-v0.json"), config = readLocalIdentity(hub.root);
+    const route = JSON.stringify({ version: 1, sendTo: [peer(BOX, "box-a", hub)], acceptFrom: [] });
+    writeFileSync(file, route.padEnd(65_536), { mode: 0o600 });
+    expect(readV0Routes(hub.root, config).sendTo.map(peer => peer.alias)).toEqual(["box-a"]);
+    writeFileSync(file, route.padEnd(65_537), { mode: 0o600 });
+    expect(() => readV0Routes(hub.root, config)).toThrow("Unsafe intercom configuration");
   });
 
   it("rejects inbound grants in the Mac route file", async () => {

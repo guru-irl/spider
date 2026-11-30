@@ -222,7 +222,8 @@
     "b-navigation-focus-authority": "const remoteMachine = a.navigation ? a.navigation.machine : a.address.includes(\"/\") ? a.address.split(\"/\")[0] : null;\n      /* spider-look:b-native-focus-fallback */const canFocus = () => a.navigation ? Boolean(a.navigation.action) : !this.spiderPaneIndex && Boolean(a.pane) && (!remoteMachine || !this.spiderConnections?.observed || (machineConnection(remoteMachine, this.spiderConnections?.snapshot ?? null) === \"connected\" && (this.spiderRenderSnapshot?.machines ?? machines()).find(item => item.name === remoteMachine)?.layout !== \"unavailable\"));\n      const focusAvailable = canFocus();\n      const machine = byMachine ? null : remoteMachine;",
     "b-navigation-a-agents-row-focus": "/* spider-look:b-native-row-focus */\n        .when(focusAvailable, el => el.on_click(() => { if (canFocus()) { if (a.navigation) void this.peek(a.address); else run(\"pane.focus\", { pane: a.pane }); } }))\n        .when(!focusAvailable, el => el.tooltip(a.navigation?.disabledReason || (a.pane ? \"Machine unavailable\" : \"No pane available\")))",
     "b-navigation-a-agents-rail-focus": "/* spider-look:b-native-rail-focus */\n          .when(focusAvailable, el => el.on_click(() => { if (canFocus()) { if (a.navigation) void this.peek(a.address); else run(\"pane.focus\", { pane: a.pane }); } }))\n          .when(!focusAvailable, el => el.tooltip(a.navigation?.disabledReason || (a.pane ? \"Machine unavailable\" : \"No pane available\")))",
-    "b-navigation-peek": "  async peek(addr) {\n    const context = this.spiderCurrentNavigation(terminals());\n    if (context) {\n      const target = context.owners.get(addr);\n      if (target?.action?.kind === \"focus\") { run(\"pane.focus\", { pane: target.action.pane }); return; }\n      if (target?.action?.kind !== \"pane\") return;\n      try { await requestPaneService(spiderProps(), exec, target.action.request); this.spiderReloadAt = null; await this.reloadSpiderFeeds(); }\n      catch (error) { this.spiderFeedError = String(error?.message ?? \"Pane unavailable\"); }\n      return;\n    }\n    /* spider-look:b-native-viewer-peek */if (this.spiderModel?.snapshot?.paneNavigation) return;"
+    "b-navigation-peek": "  async peek(addr) {\n    const context = this.spiderCurrentNavigation(terminals());\n    if (context) {\n      const target = context.owners.get(addr);\n      if (target?.action?.kind === \"focus\") { run(\"pane.focus\", { pane: target.action.pane }); return; }\n      if (target?.action?.kind !== \"pane\") return;\n      try { await requestPaneService(spiderProps(), exec, target.action.request); this.spiderReloadAt = null; await this.reloadSpiderFeeds(); }\n      catch (error) { this.spiderFeedError = String(error?.message ?? \"Pane unavailable\"); }\n      return;\n    }\n    /* spider-look:b-native-viewer-peek */if (this.spiderModel?.snapshot?.paneNavigation) return;",
+    "b-pane-service-close": "this.spiderClosed = true; this.spiderMoveFeedTimer?.cancel?.(); this.spiderMoveDisplays?.close(); this.spiderPaneService?.close(); this.spiderRefreshTimer?.cancel?.();"
   },
   "agents": [
     {
@@ -248,12 +249,6 @@
       "file": "main.js",
       "anchor": "this.spiderFeeds = loaded.feeds;",
       "replacement": "this.spiderFeeds = loaded.feeds;\n      if (loaded.moves !== undefined) this.spiderMoveDisplays ??= createMoveDisplays({ shared, setShared, openOverlay, closeOverlay });\n      this.spiderMoveDisplays?.observe(loaded.moves, loaded.feeds);"
-    },
-    {
-      "id": "b-move-close",
-      "file": "main.js",
-      "anchor": "this.spiderClosed = true; this.spiderPaneService?.close();",
-      "replacement": "this.spiderClosed = true; this.spiderMoveFeedTimer?.cancel?.(); this.spiderMoveDisplays?.close(); this.spiderPaneService?.close();"
     },
     {
       "id": "b-move-sidebar-compact",

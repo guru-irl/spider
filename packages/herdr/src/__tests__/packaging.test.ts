@@ -101,6 +101,7 @@ describe.sequential('published Herdr artifact', () => {
       'packages/herdr/assets/themes/dracula-plus-glass.json',
       'packages/herdr/assets/themes/spider-glass.json',
       'packages/herdr/assets/shared/feed.js', 'packages/herdr/assets/shared/open-failure.js',
+      'packages/herdr/assets/shared/move-progress.js', 'packages/herdr/assets/agents/move-rows.js', 'packages/herdr/assets/toast/move-progress.js',
       'packages/herdr/assets/spaces/local.js', 'packages/herdr/assets/look/spaces-a-sidebar/agents-mod.json', 'packages/herdr/assets/agents/grouping.js',
       'packages/herdr/assets/agents/connections.js', 'packages/herdr/assets/agents/console-groups.js',
       'packages/herdr/assets/shared/navigation.js', 'packages/herdr/assets/shared/presentations.js', 'packages/herdr/assets/picker/model.js', 'packages/herdr/assets/pane/park.js', 'packages/herdr/assets/pane/machine.js', 'packages/herdr/assets/pane/actions.js',
@@ -138,7 +139,7 @@ describe.sequential('published Herdr artifact', () => {
     const request = (route: string) => fetch(`http://127.0.0.1:${connection.port}${route}`, { method: 'POST', headers: { authorization: `Bearer ${connection.token}` }, body: JSON.stringify(route === '/snapshot' ? { known: {} } : {}) });
     try {
       const snapshot = await request('/snapshot'); expect(snapshot.ok).toBe(true);
-      expect(await snapshot.json()).toEqual({ version: 1, entries: [], changes: [], errors: [] });
+      expect(await snapshot.json()).toEqual({ version: 1, entries: [], changes: [], errors: [], moves: {} });
     } finally { expect((await request('/close')).ok).toBe(true); }
   });
 

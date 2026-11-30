@@ -25,14 +25,20 @@ test('the guide describes actionable cards without promising feed toasts', async
   expect(doc).toContain('`workspace-chrome`');
 });
 
-test('the guide explains picker entry points, strict shortcuts, and rollback', async () => {
+test('the guide describes local pane creation, the close guard, and rollback', async () => {
   const doc = await guide();
-  expect(doc).toContain('A custom binding on these four keys stops setup even with `--overwrite-unowned-keys`');
-  expect(doc).toContain('terminal context-menu split actions');
+  expect(doc).toContain('a custom Cmd-Shift-W binding in the `Spider` layout stops setup even with `--overwrite-unowned-keys`');
+  expect(doc).toContain('The tab **+** and **Go to** then **New tab** always open on this computer.');
+  expect(doc).toContain('the pane split controls and the context menu\'s split and **New tab** items also open on this computer.');
+  expect(doc).toContain('In a native remote space, those controls act on that space\'s machine.');
+  expect(doc).toContain("Use the pane header's machine pill to switch machines.");
   expect(doc).toContain('the state before the first setup that owned each file');
-  expect(doc).toContain('Cmd-T to `tab.new`');
-  expect(doc).toContain('removes spider\'s Cmd-Shift-W');
-  expect(doc).toContain('Herdr 0.1.12 keeps the native creation bindings');
+  expect(doc).toContain('In a local space, Cmd-T opens a tab, Cmd-D splits right, and Cmd-Shift-D splits down on this computer.');
+  expect(doc).toContain('In a native remote space, those stock shortcuts act on that space\'s machine.');
+  expect(doc).toContain('Setup replaces the old machine picker bindings for global Cmd-T, Cmd-D, and Cmd-Shift-D with the values those keys had before spider changed them.');
+  expect(doc).toContain('Herdr leaves a key unbound when `keys.json` does not list it.');
+  expect(doc).toContain("removes spider's Cmd-Shift-W");
+  expect(doc).toContain('Retired Cmd-T, Cmd-D, and Cmd-Shift-D shortcuts stay as they are.');
 });
 
 test('the guide separates subagent pills from session and console paths', async () => {

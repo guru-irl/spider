@@ -222,7 +222,7 @@ it('renders one Notifications view with the live filter, separate from Sessions'
   const s = views(), panel = s.load('spider'); await s.drain();
   s.storage.set('spider.dock-view/work', { view: 'notifications', filter: 'all' });
   expect(textOf(panel.byId('notifications-header'))).toContain('Notifications');
-  expect(elements(panel.byId('notifications-list')).flatMap(node => node.styles.accessibility_label ?? [])).toEqual([
+  expect(elements(panel.byId('notifications-list')).flatMap(node => node.styles.accessibility_label ?? []).filter(label => label !== 'Dismiss')).toEqual([
     'planner posted a status update, unread', 'worker is waiting on 1 decision', 'planner is waiting on 2 decisions',
   ]);
   expect(panel.byId('spider-sessions')).toBeUndefined();

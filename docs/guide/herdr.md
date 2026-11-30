@@ -611,7 +611,11 @@ The panel shows the space that is selected in the sidebar. It has three parts: t
 
 ### Notifications
 
-A bell heads the panel, with the number of items that need you. The panel shows dismissible cards for a live session that is blocked or failed and for memories waiting for review. A waiting card does not show the question.
+On the rail, open **Notifications**, **Decisions**, or **Status updates** to see that list for the current space. Click a row, or focus it and press Enter or Space, to focus the owning pane and open its Pi screen. Opening a status update marks it as read without hiding it.
+
+Use a row's **Dismiss** button to hide it, or **Clear all** to hide the rows in the current filter. Hidden rows no longer count toward the rail badges. Decisions stay open and status reports remain available in Pi. A new decision or status update can appear again. Herdr keeps the 512 most recent dismissals.
+
+In the layout without the rail, a bell heads the panel, with the number of items that need you. The panel shows dismissible cards for a live session that is blocked or failed and for memories waiting for review. A waiting card does not show the question.
 
 Click a session card to focus its pane. Click the memory card to open memory review in the panel. Use the dismiss control to hide a card until its underlying state changes. The panel never polls machines.
 

@@ -10,7 +10,7 @@ export interface CliRequestOptions {
   processObserver?: { started(pid: number): void; exited(pid: number): void };
 }
 
-function hcErrorContext(argv: readonly string[]): { command?: string; address?: string } {
+export function hcErrorContext(argv: readonly string[]): { command?: string; address?: string } {
   const command = argv[0];
   switch (command) {
     case 'get': case 'read': case 'kill': case 'rm': case 'label': case 'keep': case 'send': {

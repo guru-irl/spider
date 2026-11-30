@@ -16,6 +16,13 @@ test('checks only the selected banner and rejects a changed or missing banner', 
   assert.throws(() => verifyRuns([banner, banner, {}, banner], ['banner.png']), /banner\.png/);
 });
 
+test('checks optional PNGs present in any run, including one missing from the first render', () => {
+  const withTable = () => ({ ...good(), 'agents-table.png': 'table' });
+  assert.doesNotThrow(() => verifyRuns([withTable(), withTable(), withTable(), withTable()]));
+  assert.throws(() => verifyRuns([good(), withTable(), withTable(), withTable()]), /agents-table\.png/);
+  assert.throws(() => verifyRuns([withTable(), withTable(), { ...withTable(), 'agents-table.png': 'changed' }, withTable()]), /agents-table\.png/);
+});
+
 test('rejects a changed or missing screenshot in any run', () => {
   for (const file of files) {
     const changed = good();

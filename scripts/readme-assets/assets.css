@@ -68,6 +68,7 @@ main { overflow: hidden; }
 .agent-row { display: flex; position: relative; align-items: center; height: 30px; gap: 8px; padding-left: 36px; color: var(--muted); }
 .agent-row .icon { width: 14px; height: 14px; }
 .agent-row .agent-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-style: italic; }
+.agent-row [data-mod-id="spider-move-status"] { margin-left: auto; margin-right: 8px; }
 .agent-row.child-row { height: 26px; padding-left: 71px; }
 .agent-row::before { content: ""; position: absolute; left: 25px; top: 0; bottom: 0; width: 1px; background: var(--pane-border); }
 .child-row::before { left: 54px; }
@@ -83,7 +84,7 @@ main { overflow: hidden; }
 .tab-close { margin-left: 4px; color: var(--dim); }
 .add-tab { width: var(--geo-tabs); color: var(--muted); }
 .add-tab .icon { width: 14px; height: 14px; }
-.work-body { display: grid; grid-template-columns: minmax(0, 1fr) var(--geo-panel); gap: 6px; min-width: 0; min-height: 0; padding: 0 6px 6px; }
+.work-body { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) var(--geo-panel); gap: 6px; min-width: 0; min-height: 0; padding: 0 6px 6px; }
 .work-body.no-panel { grid-template-columns: minmax(0, 1fr); }
 .panes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); min-width: 0; min-height: 0; }
 .pane { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; border: .5px solid var(--pane-border); border-radius: var(--pane-radius); background: var(--pane-bg); }
@@ -95,12 +96,20 @@ main { overflow: hidden; }
 .pane-header [data-mod-id="spider-machine-pill"] { flex: none; font-family: "README Mono", monospace; }
 .cwd { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; }
 .pane-body { --size: 13px; --leading: 18px; flex: 1; min-height: 0; overflow: hidden; display: flex; flex-direction: column; padding: 10px 12px 9px; }
-.pane-body .composer { margin-top: auto; }
+.pane-body .composer, .pane-body .agent-widget:has(+ .composer) { margin-top: auto; }
+.pane-body .agent-widget + .composer { margin-top: 0; }
 .pane-body .footer:not(.composer + .footer) { margin-top: auto; }
 .pane-body .composer + .footer { margin-top: 3px; }
 .pane-header .pane-controls { margin-left: auto; display: flex; gap: 7px; }
 .pane-header .pane-controls .icon { width: 11px; height: 11px; }
 .machine-menu { position: absolute; z-index: 2; top: 29px; left: 98px; width: 310px; border: 1px solid #49494b; background: #161618; font: 13px/1.4 "README Mono", monospace; }
+.work-body > .move-toast { position: absolute; z-index: 2; right: 16px; bottom: 16px; }
+.move-outcomes { display: grid; grid-template-columns: repeat(2, 336px); gap: 24px; padding: 15px;
+  background: var(--workspace-gradient), var(--canvas); font: 13px/1.45 "README Mono", monospace; }
+.outcome-row { display: flex; align-items: center; margin-bottom: 8px; min-height: 28px;
+  background: var(--pane-bg); border: 1px solid var(--pane-border); }
+.outcome-agent { flex: 1; min-width: 0; }
+.outcome-row [data-mod-id="spider-machine-pill"] { flex: none; margin-right: 5px; }
 .notice-panel { min-width: 0; min-height: 0; overflow: hidden; padding: var(--geo-panelPadding); border: 1px solid var(--pane-border); background: var(--pane-bg); }
 .notice-panel > div { height: 100%; }
 .notice-panel svg { display: block; width: 100%; height: 100%; }

@@ -39,11 +39,11 @@
   "sidebarLists": { "resizable": false },
   "spaces": { "size": { "px": 43 } },
   "footer": { "size": { "px": 41 } },
-  "main": { "border": { "width": 0.5, "color": "#38383a" } },
+  "main": { "border": { "width": 0.5, "color": "#58585b" } },
   "pane": {
     "gap": 0, "radius": 0, "background": "#161618f0",
-    "border": { "width": 0.5, "color": "#38383a" },
+    "border": { "width": 0.5, "color": "#58585b" },
     "focus": { "width": 0.5, "color": "accent" }
   },
-  "dock": { "hidden": true, "size": { "px": 368 }, "min": 280, "max": 900, "radius": 0, "border": { "width": 1, "color": "#38383a" }, "padding": 5, "background": "#161618f0" }
+  "dock": { "hidden": true, "size": { "px": 368 }, "min": 280, "max": 900, "radius": 0, "border": { "width": 1, "color": "#58585b" }, "padding": 5, "background": "#161618f0" }
 }

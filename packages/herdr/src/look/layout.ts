@@ -120,15 +120,18 @@ export function buildGlassLayout(currentMain: unknown, names: CloneNames, instal
   work.padding = managedPadding.some(value => isDeepStrictEqual(oldPadding, value))
     ? structuredClone(workPadding) : retained(oldWork, 'padding', 8, workPadding);
   work.gap = retained(oldWork, 'gap', 8, 6);
-  active[0].border = retained(oldActive, 'border', undefined, retained(active[0], 'border', undefined, edits.main.border));
+  const previousPaneBorder = { width: 0.5, color: '#38383a' };
+  active[0].border = retained(oldActive, 'border', previousPaneBorder, retained(active[0], 'border', undefined, edits.main.border));
   Object.assign(pane, structuredClone(edits.pane)); delete pane.shadow;
   pane.gap = retained(oldPane, 'gap', 8, edits.pane.gap);
   pane.radius = retained(oldPane, 'radius', 12, edits.pane.radius);
   const invisible = { width: 0, color: '#00000000' };
   pane.border = isDeepStrictEqual(oldPane?.border, invisible) ? structuredClone(edits.pane.border) : retained(oldPane, 'border', { width: 1, color: '#38383a' }, edits.pane.border);
+  if (isDeepStrictEqual(pane.border, previousPaneBorder)) pane.border = structuredClone(edits.pane.border);
   pane.focus = isDeepStrictEqual(oldPane?.focus, invisible) ? structuredClone(edits.pane.focus) : retained(oldPane, 'focus', { width: 1, color: 'accent' }, edits.pane.focus);
   headerContent.mod = names.pane; headerContent.props = { ...object(headerContent.props ?? {}), ...names.props?.pane };
   Object.assign(panel, structuredClone(edits.dock));
+  panel.border = retained(oldPanel, 'border', { width: 1, color: '#38383a' }, edits.dock.border);
   panel.radius = retained(oldPanel, 'radius', 12, edits.dock.radius);
   if (hasNativeLookFeatures(names.release) && names.windowBlur !== false) root.window_blur = true;
   if (names.release === '0.1.16') {

@@ -125,14 +125,14 @@ describe('glass layout', () => {
     pane.border = { width: 0, color: '#00000000' };
     pane.focus = { width: 0, color: '#00000000' };
     const result = (findNode(buildGlassLayout(source, names, installed), 'main')!.content as any).pane;
-    expect(result.border).toEqual({ width: 0.5, color: '#38383a' });
+    expect(result.border).toEqual({ width: 0.5, color: '#58585b' });
     expect(result.focus).toEqual({ width: 0.5, color: 'accent' });
   });
   it('balances outer and inner borders without resizing on focus', () => {
     const main = findNode(buildGlassLayout(layoutFixture(), names), 'main')!;
     const pane = (main.content as any).pane;
-    expect(main.border).toEqual({ width: 0.5, color: '#38383a' });
-    expect(pane.border).toEqual({ width: 0.5, color: '#38383a' });
+    expect(main.border).toEqual({ width: 0.5, color: '#58585b' });
+    expect(pane.border).toEqual({ width: 0.5, color: '#58585b' });
     expect(pane.focus).toEqual({ width: 0.5, color: 'accent' });
     expect(pane.focus.width).toBe(pane.border.width);
     expect((main.border as any).width + pane.border.width).toBe(2 * pane.border.width);
@@ -163,14 +163,14 @@ describe('glass layout', () => {
   });
   it('frames all panes with a neutral border and focused panes with the theme accent', () => {
     const result = buildGlassLayout(layoutFixture(), names);
-    expect(findNode(result, 'main')).toMatchObject({ content: { pane: { border: { width: 0.5, color: '#38383a' }, focus: { width: 0.5, color: 'accent' } } } });
+    expect(findNode(result, 'main')).toMatchObject({ content: { pane: { border: { width: 0.5, color: '#58585b' }, focus: { width: 0.5, color: 'accent' } } } });
     expect(result.colors).toMatchObject({ border: '#00000000' });
     expect(glassTheme.colors.accent).toBe('#d9d9db');
   });
   it('frames the panel without changing the stack or its spacing', () => {
     const result = buildGlassLayout(layoutFixture(), names);
     const panel = findNode(result, 'panel')!;
-    expect(panel).toMatchObject({ radius: 0, border: { width: 1, color: '#38383a' }, padding: 5, background: '#161618f0' });
+    expect(panel).toMatchObject({ radius: 0, border: { width: 1, color: '#58585b' }, padding: 5, background: '#161618f0' });
     expect(findNode(result, 'work-body')).toMatchObject({ padding: 0, gap: 6 });
     expect((findNode(result, 'panel-body')!.children as { id: string }[]).map(n => n.id)).toEqual(['files', 'changes', 'spider']);
   });

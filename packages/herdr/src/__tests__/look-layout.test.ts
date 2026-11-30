@@ -46,11 +46,10 @@ describe('generated glass layout', () => {
     expect.soft(result.terminal_opacity).toBe(0);
     expect.soft(nodes(result).find(node => node.id === 'sidebar').background).toBe('#00000000');
     expect.soft(nodes(result).find(node => node.id === 'tabs')).not.toHaveProperty('background');
-    const border = { width: 1, color: '#38383a' };
-    expect.soft(nodes(result).find(node => node.id === 'panel')).toMatchObject({ background: '#16161833', border });
+    expect.soft(nodes(result).find(node => node.id === 'panel')).toMatchObject({ background: '#16161833', border: { width: 1, color: '#58585b' } });
     const main = nodes(result).find(node => node.content?.tab === 'active');
-    expect.soft(main.border).toEqual({ width: 0.5, color: '#38383a' });
-    expect.soft(main.content.pane).toMatchObject({ background: '#16161833', border: { width: 0.5, color: '#38383a' }, focus: { width: 0.5, color: 'accent' } });
+    expect.soft(main.border).toEqual({ width: 0.5, color: '#58585b' });
+    expect.soft(main.content.pane).toMatchObject({ background: '#16161833', border: { width: 0.5, color: '#58585b' }, focus: { width: 0.5, color: 'accent' } });
   });
 
   it('defaults to neutral window blur only for 0.1.16 and retains readable translucent chrome', async () => {
@@ -154,6 +153,28 @@ describe('generated glass layout', () => {
     expect.soft(horizontal).toBe(0);
     expect.soft(tabs.size.px).toBe(0);
     expect.soft(result.find(node => node.id === 'work').children.map((node: { id: string }) => node.id)).toEqual(['tabs', 'work-body']);
+  });
+
+  it.each([
+    { field: 'main', width: 0.5, frame: (layout: unknown) => nodes(layout).find(node => node.content?.tab === 'active') },
+    { field: 'pane', width: 0.5, frame: (layout: unknown) => nodes(layout).find(node => node.content?.tab === 'active').content.pane },
+    { field: 'dock', width: 1, frame: (layout: unknown) => nodes(layout).find(node => node.id === 'panel') },
+  ])('updates the shipped $field border once and keeps custom borders', async ({ width, frame }) => {
+    const stock = await source();
+    const build = (installed?: unknown) => buildGlassLayout(stock, names, installed);
+    const installed = build();
+    const customColor = { width, color: '#abcdef' };
+    const customWidth = { width: 2, color: '#38383a' };
+    for (const [before, after] of [
+      [{ width, color: '#38383a' }, { width, color: '#58585b' }],
+      [customColor, customColor],
+      [customWidth, customWidth],
+    ]) {
+      frame(installed).border = before;
+      const upgraded = build(installed);
+      expect.soft(frame(upgraded).border).toEqual(after);
+      expect.soft(build(upgraded)).toEqual(upgraded);
+    }
   });
 
   it('uses the 0.1.18 work padding on a fresh install and on a re-run', async () => {

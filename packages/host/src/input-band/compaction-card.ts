@@ -205,7 +205,7 @@ export function installCompactionCard(host: InputBandHost, options: Options): ()
       component.render = width => slot.active && state.layout?.owner === slot.active.options ? [] : render.call(component, width);
     }
   };
-  const active = { options };
+  const active = { options: { ...options } };
   slot.active = active;
   return () => { if (slot.active === active) slot.active = undefined; };
 }

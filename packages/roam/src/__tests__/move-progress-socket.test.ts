@@ -1,11 +1,12 @@
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { join } from "node:path";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { migrate, openDb } from "@spider/db-core";
 import { testTmpDir } from "@spider/intercom/test-support";
 import { openJournal } from "../journal";
 import { createRelocateJournal } from "../relocate/journal";
+import { requestMovePresentation } from "../relocate/move-presentation-client";
 import { createV0Runtime, startV0Hub } from "../relocate/runtime";
 import { requestV0Services, serveV0Control } from "../relocate/service";
 import type { RelocateCheckpoint, RelocateId, SessionId } from "../relocate/types";
@@ -16,12 +17,12 @@ const id = "session-1" as SessionId;
 const dispose: (() => void | Promise<void>)[] = [];
 afterEach(async () => { for (const fn of dispose.splice(0).reverse()) await fn(); vi.unstubAllEnvs(); });
 
-function fixture() {
+function fixture(enabled = false) {
   const root = mkdtempSync(join(testTmpDir(), "mp-")), roam = join(root, "roam");
   dispose.push(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(roam, { mode: 0o700 });
   writeFileSync(join(roam, "machine.json"), JSON.stringify({ machineId: hub }), { mode: 0o600 });
-  writeFileSync(join(roam, "config.json"), JSON.stringify({ enabled: false, role: "hub", machineId: hub, hubMachineId: hub, coreUnit: "fixture",
+  writeFileSync(join(roam, "config.json"), JSON.stringify({ enabled, role: "hub", machineId: hub, hubMachineId: hub, coreUnit: "fixture",
     peers: [{ machineId: box, alias: "Build box", node: "/bin/node", pi: "/bin/pi", cli: "/bin/cli", core: "/bin/hc", globalRoot: "/box/spider" }],
   }), { mode: 0o600 });
   const db = openDb(join(root, "spider.db"));
@@ -84,6 +85,78 @@ it("rebuilds interrupted attempts on hub start from a real open journal, without
   expect(await requestV0Services(root).moveProgress()).toEqual((result as { result: unknown }).result);
   expect(ids.map(moveId => journal.read(moveId))).toEqual(before);
   expect(journal.lookupOperation(openMove)?.state).toBe("pending");
+});
+
+describe('private move presentation', () => {
+  const moveId = 'v0-11111111-2222-4333-8444-555555555555' as RelocateId;
+  const terminalId = 'private-destination-terminal';
+  const read = (socket: string, request: object = {}) => raw(socket, { version: 1, kind: 'move-presentation', request });
+  const empty = { version: 1, kind: 'move-presentation', result: [] };
+
+  async function arrival(kind: 'relocated' | 'undone' | 'stopped' | 'failed' | 'unconfirmed' = 'relocated', homeEpoch = 3) {
+    const { root, db, journal, socket } = fixture(true);
+    const saved = checkpoint(id, moveId);
+    const machineId = kind === 'undone' ? hub : box;
+    const home = { ...saved.plan.source, machineId, epoch: 3, moveId, updatedAt: saved.plan.startedAt, destination: null };
+    const placement = kind === 'undone' ? saved.plan.sourcePlacement : saved.plan.destinationPlacement;
+    const c = { ...saved, terminal: terminalId, completed: ['check', 'mark-moving', 'stop-source', 'pull-source', 'push-destination', 'install-destination', 'commit-home', 'start-destination', 'confirm'] as const };
+    try {
+      db.prepare('INSERT INTO session_homes (session_id,machine_id,epoch,move_id,updated_at,state,destination) VALUES (?,?,?,?,?,?,?)')
+        .run(id, machineId, homeEpoch, moveId, home.updatedAt, kind === 'stopped' ? 'stopped' : 'running', null);
+      const writer = createRelocateJournal(journal, hub);
+      if (kind === 'stopped') {
+        await writer.save({ ...saved, result: { home: { ...home, state: 'stopped' }, moveId, disposition: 'relocated' } });
+      } else if (kind === 'failed' || kind === 'unconfirmed') {
+        await writer.save({ ...c, completed: c.completed.slice(0, -1) });
+        // Even a completed error with an observed terminal cannot authorize presentation.
+        if (kind === 'failed') journal.record(moveId, 'done', { result: { home, moveId, disposition: 'failed', terminal: terminalId } });
+      } else {
+        await writer.save({ ...c, result: { home: { ...home, state: 'running' }, placement, terminal: terminalId, moveId, disposition: kind } });
+      }
+    } finally { db.close(); }
+    const runtime = createV0Runtime(root, { liveHub: true });
+    dispose.push(runtime.close);
+    const server = await serveV0Control(root, runtime.services);
+    dispose.push(server.close);
+    return { root, socket, journal, runtime };
+  }
+
+  it('finds an exact confirmed arrival after hub startup without putting the terminal in public move progress', async () => {
+    const { root, socket, journal, runtime } = await arrival();
+    const before = journal.read(moveId);
+    const reply = await read(socket);
+    expect(reply).toEqual({ version: 1, kind: 'move-presentation', result: [
+      { sessionId: id, moveId, homeEpoch: 3, machineId: box, alias: 'Build box', terminalId, confirmedAt: expect.any(Number) },
+    ] });
+    expect(await read(socket, { moveId })).toEqual(reply);
+    expect(await read(socket, { moveId: 'v0-22222222-2222-4222-8222-222222222222' })).toEqual(empty);
+    expect(await read(socket, { moveId, terminalId })).toEqual({ version: 1, error: 'invalid-arguments' });
+    expect(await requestMovePresentation(root, moveId)).toEqual((reply as { result: unknown }).result);
+    expect(await requestV0Services(root).moveProgress()).toEqual([]);
+    const saved = checkpoint(id, moveId);
+    await runtime.operations.relocate({ sessionId: id, destinationMachine: box }, async (_mark, publish) => {
+      publish({ kind: 'move', moveId });
+      return { ok: true, value: { home: { ...saved.plan.source, machineId: box, state: 'running', epoch: 3, moveId },
+        moveId, terminal: terminalId, disposition: 'relocated', placement: saved.plan.destinationPlacement } };
+    }, () => runtime.homes.read(id));
+    const progress = await raw(socket, { version: 1, kind: 'move-progress', request: {} });
+    expect(progress).toMatchObject({ version: 1, kind: 'move-progress', result: [{ sessionId: id, moveId, state: 'settled',
+      outcome: 'relocated', availability: { state: 'running', homeEpoch: 3 } }] });
+    expect(JSON.stringify(progress)).not.toContain(terminalId);
+    expect(journal.read(moveId)).toEqual(before);
+    chmodSync(socket, 0o644);
+    await expect(requestMovePresentation(root, moveId)).rejects.toThrow('Unsafe v0 socket');
+  });
+
+  it.each(['undone', 'stopped', 'failed', 'unconfirmed'] as const)('does not expose a terminal for a %s move', async kind => {
+    const { socket } = await arrival(kind);
+    expect(await read(socket)).toEqual(empty);
+  });
+
+  it('withholds a confirmed terminal after its home epoch changes', async () => {
+    const { socket } = await arrival('relocated', 4);
+    expect(await read(socket, { moveId })).toEqual(empty);
+  });
 });
 
 it("answers a progress read while the same session's turn is held", async () => {

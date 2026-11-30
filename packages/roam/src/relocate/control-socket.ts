@@ -1,5 +1,6 @@
 import { lstatSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { createConnection } from "node:net";
 
 export function v0SocketPath(root: string): string {
   if (resolve(root) !== root) throw new Error("Invalid v0 runtime root");
@@ -14,4 +15,35 @@ export function assertPrivateV0Socket(path: string): void {
   if (!parent.isDirectory() || parent.isSymbolicLink() || realpathSync(parentPath) !== parentPath || !info.isSocket() || info.isSymbolicLink() ||
       uid !== undefined && (parent.uid !== uid || info.uid !== uid) || (parent.mode & 0o777) !== 0o700 || (info.mode & 0o777) !== 0o600)
     throw new Error("Unsafe v0 socket");
+}
+
+const MAX_READ_FRAME = 128 * 1024;
+export async function requestV0Read(root: string, kind: string, request: object, signal?: AbortSignal): Promise<unknown> {
+  const path = v0SocketPath(root);
+  assertPrivateV0Socket(path);
+  return new Promise((resolve, reject) => {
+    const socket = createConnection({ path, signal });
+    const chunks: Buffer[] = [];
+    let size = 0;
+    const deadline = setTimeout(() => socket.destroy(new Error(`V0 ${kind} unavailable`)), 1_000);
+    socket.once("close", () => { clearTimeout(deadline); reject(new Error(`V0 ${kind} socket closed`)); });
+    socket.once("error", reject);
+    socket.once("connect", () => socket.write(`${JSON.stringify({ version: 1, kind, request })}\n`));
+    socket.on("data", (bytes: Buffer) => {
+      size += bytes.length;
+      if (size > MAX_READ_FRAME) socket.destroy(new Error(`V0 ${kind} reply too large`));
+      else chunks.push(bytes);
+    });
+    socket.once("end", () => {
+      try {
+        const bytes = Buffer.concat(chunks);
+        if (bytes.length === 0 || bytes.indexOf(10) !== bytes.length - 1) throw new Error(`Invalid V0 ${kind} frame`);
+        const value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as Record<string, unknown> | null;
+        if (value?.version !== 1 || value.kind !== kind || Object.keys(value).length !== 3 || !Object.hasOwn(value, "result"))
+          throw new Error(`Invalid V0 ${kind} reply`);
+        resolve(value.result);
+      } catch (error) { reject(error); }
+      finally { socket.destroy(); }
+    });
+  });
 }

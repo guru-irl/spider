@@ -8,6 +8,7 @@ import { View, div, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { props, closeOverlay, run, theme } from "herdr";
 import { automaticAgentAlert } from "./filter.js";
+import { renderMoveToast } from "./move-progress.js";
 
 const DOT = { error: "blocked", warning: "working", success: "done", info: "accent" };
 
@@ -15,6 +16,9 @@ export default class Toast extends View {
   render(cx) {
     const t = theme();
     const p = props() ?? {};
+    if (p.moveDisplay) return renderMoveToast(p, t, this.moveWidth).on_size_change((size, current) => {
+      if (this.moveWidth !== size.width) { this.moveWidth = size.width; current.notify(); }
+    });
     if (automaticAgentAlert(p)) { closeOverlay(p.overlay); return div(); }
     const login = /^([a-z0-9][a-z0-9_.-]{0,31}) needs login; run hc machine login \1$/.exec(p.body ?? "");
     const command = login ? `hc machine login ${login[1]}` : null;

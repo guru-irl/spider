@@ -224,5 +224,96 @@
     "b-navigation-a-agents-rail-focus": "/* spider-look:b-native-rail-focus */\n          .when(focusAvailable, el => el.on_click(() => { if (canFocus()) { if (a.navigation) void this.peek(a.address); else run(\"pane.focus\", { pane: a.pane }); } }))\n          .when(!focusAvailable, el => el.tooltip(a.navigation?.disabledReason || (a.pane ? \"Machine unavailable\" : \"No pane available\")))",
     "b-navigation-peek": "  async peek(addr) {\n    const context = this.spiderCurrentNavigation(terminals());\n    if (context) {\n      const target = context.owners.get(addr);\n      if (target?.action?.kind === \"focus\") { run(\"pane.focus\", { pane: target.action.pane }); return; }\n      if (target?.action?.kind !== \"pane\") return;\n      try { await requestPaneService(spiderProps(), exec, target.action.request); this.spiderReloadAt = null; await this.reloadSpiderFeeds(); }\n      catch (error) { this.spiderFeedError = String(error?.message ?? \"Pane unavailable\"); }\n      return;\n    }\n    /* spider-look:b-native-viewer-peek */if (this.spiderModel?.snapshot?.paneNavigation) return;"
   },
-  "agents": []
+  "agents": [
+    {
+      "id": "b-move-imports",
+      "file": "main.js",
+      "anchor": "import { FEED_REFRESH_MS, createFeedReader, panelIpcArgv, parseSessionIpcReply } from \"./shared/feed.js\";",
+      "replacement": "import { FEED_REFRESH_MS, createFeedReader, panelIpcArgv, parseSessionIpcReply } from \"./shared/feed.js\";\nimport { createMoveDisplays, selectMoveRows } from \"./shared/move-progress.js\";\nimport { renderMoveRow, renderMoveStatus } from \"./move-rows.js\";\nconst MOVE_REFRESH_MS = 1000;"
+    },
+    {
+      "id": "b-move-feed-tick",
+      "file": "main.js",
+      "anchor": "cx.timer.every(FEED_REFRESH_MS, cx => {\n        if (this.spiderClosed || this.spiderLoading) return;",
+      "replacement": "this.spiderMoveFeedTimer = cx.timer.every(MOVE_REFRESH_MS, cx => {\n        if (this.spiderClosed) return;\n        this.spiderMoveDisplays?.tick();\n        if (window()?.visible === false || this.spiderLoading) return;"
+    },
+    {
+      "id": "b-move-feed-interval",
+      "file": "main.js",
+      "anchor": "Date.now() - (this.spiderReloadAt ?? -Infinity) < FEED_REFRESH_MS",
+      "replacement": "Date.now() - (this.spiderReloadAt ?? -Infinity) < (this.spiderMoveDisplays ? MOVE_REFRESH_MS : FEED_REFRESH_MS)"
+    },
+    {
+      "id": "b-move-feed-observe",
+      "file": "main.js",
+      "anchor": "this.spiderFeeds = loaded.feeds;",
+      "replacement": "this.spiderFeeds = loaded.feeds;\n      if (loaded.moves !== undefined) this.spiderMoveDisplays ??= createMoveDisplays({ shared, setShared, openOverlay, closeOverlay });\n      this.spiderMoveDisplays?.observe(loaded.moves, loaded.feeds);"
+    },
+    {
+      "id": "b-move-close",
+      "file": "main.js",
+      "anchor": "this.spiderClosed = true; this.spiderPaneService?.close();",
+      "replacement": "this.spiderClosed = true; this.spiderMoveFeedTimer?.cancel?.(); this.spiderMoveDisplays?.close(); this.spiderPaneService?.close();"
+    },
+    {
+      "id": "b-move-sidebar-compact",
+      "file": "main.js",
+      "anchor": "if (collapsed) return v_flex().h(0);",
+      "replacement": "if (collapsed) {\n      const moves = this.spiderMoveDisplays?.value();\n      return moves ? v_flex().min_w(0).children(Object.values(moves).map(move => renderMoveRow(move, t, true))) : v_flex().h(0);\n    }"
+    },
+    {
+      "id": "b-move-sidebar-join",
+      "file": "main.js",
+      "anchor": "list = list.filter((a) => a.pinned || !nested.has(a.address));",
+      "replacement": "list = list.filter((a) => a.pinned || !nested.has(a.address));\n    const moveViews = this.spiderMoveDisplays?.value();\n    const parkedSessions = this.parkedSessions();\n    const moveRows = moveViews ? selectMoveRows(list, parkedSessions, all, moveViews) : null;\n    if (moveRows) list = moveRows.list;\n    const parkedMove = target => moveViews && typeof target.sessionId === \"string\" && Object.hasOwn(moveViews, target.sessionId) ? moveViews[target.sessionId] : null;"
+    },
+    {
+      "id": "b-move-sidebar-info",
+      "file": "main.js",
+      "anchor": "const machine = byMachine ? null : remoteMachine;",
+      "replacement": "const move = moveRows?.byAddress.get(a.address);\n      const machine = byMachine || move ? null : remoteMachine;"
+    },
+    {
+      "id": "b-move-sidebar-status",
+      "file": "main.js",
+      "anchor": ".when(Boolean(when), el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(duration(now - when))))\n        .child(this.status(t, a, byPriority && !isPinned));",
+      "replacement": ".when(!move && Boolean(when), el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(duration(now - when))))\n        .child(move ? renderMoveStatus(move, t) : this.status(t, a, byPriority && !isPinned));"
+    },
+    {
+      "id": "b-move-sidebar-parked",
+      "file": "main.js",
+      "anchor": "const parked = this.parkedSessions();",
+      "replacement": "const parked = moveRows?.parked ?? parkedSessions;"
+    },
+    {
+      "id": "b-move-sidebar-parked-info",
+      "file": "main.js",
+      "anchor": "const parkedRow = (target, groupLine = null, hasChildren = false) => {",
+      "replacement": "const parkedRow = (target, groupLine = null, hasChildren = false) => {\n      const move = parkedMove(target);"
+    },
+    {
+      "id": "b-move-sidebar-parked-labels",
+      "file": "main.js",
+      "anchor": ".child(div().id(\"parked-label:\" + id).px(6).h(18).flex_none().rounded(999).bg(t.hover).text_size(10).text_color(t.dim).flex().items_center().child(\"Parked\"))\n        .child(div().id(\"parked-machine:\" + id).px(6).h(18).max_w(80).flex_none().text_size(10).rounded(999).bg(t.hover).text_size(10).text_color(t.dim).flex().items_center().truncate().child(target.machine ?? spiderProps().localMachineName ?? \"(unknown machine)\"))\n        .child(this.status(t, { status: target.status, address: target.terminal }, false));",
+      "replacement": ".when(!move, el => el.child(div().id(\"parked-label:\" + id).px(6).h(18).flex_none().rounded(999).bg(t.hover).text_size(10).text_color(t.dim).flex().items_center().child(\"Parked\"))\n          .child(div().id(\"parked-machine:\" + id).px(6).h(18).max_w(80).flex_none().text_size(10).rounded(999).bg(t.hover).text_size(10).text_color(t.dim).flex().items_center().truncate().child(target.machine ?? spiderProps().localMachineName ?? \"(unknown machine)\")))\n        .child(move ? renderMoveStatus(move, t) : this.status(t, { status: target.status, address: target.terminal }, false));"
+    },
+    {
+      "id": "b-move-sidebar-folded",
+      "file": "main.js",
+      "anchor": "...(foldedGroups.has(g.id) ? [] : [",
+      "replacement": "...(foldedGroups.has(g.id) ? [\n        ...g.members.filter(a => moveRows?.byAddress.has(a.address)).map((a, i) => row(a, i)),\n        ...targets.filter(parkedMove).map(target => parkedRow(target)),\n      ] : ["
+    },
+    {
+      "id": "b-move-sidebar-empty",
+      "file": "main.js",
+      "anchor": "list.length === 0 && parked.length === 0 && !collapsed",
+      "replacement": "list.length === 0 && parked.length === 0 && !moveRows?.missing.length && !collapsed"
+    },
+    {
+      "id": "b-move-sidebar-gap",
+      "file": "main.js",
+      "anchor": ".overflow_y_scroll().children(rows)",
+      "replacement": ".overflow_y_scroll().children(moveRows?.missing.map(move => renderMoveRow(move, t)) ?? []).children(rows)"
+    }
+  ]
 }

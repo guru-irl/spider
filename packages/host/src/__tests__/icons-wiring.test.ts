@@ -90,7 +90,7 @@ it("uses the configured style for registered tool and notice renderers", () => {
   expect(commands.get("spider")?.description).toContain("\u{F0BCA}");
   expect(commands.get("todos")?.description).toContain("\u{F0BCA}");
   expect(tool.label).toBe("spider");
-  expect(tool.renderCall({ action: "run" }, theme, {}).render(100).join("\n")).toContain("\uEE0D  run");
+  expect(tool.renderCall({ action: "run" }, theme, {}).render(100).join("\n")).toContain("\u{F167A}  run");
   const result = { details: { run: { name: "scribe", status: "failed" } } };
   expect(tool.renderResult(result, {}, theme, { args: { action: "run" } }).render(100).join("\n")).toContain("\u{F0156}  scribe · worker");
   expect(messages.get("spider.subagent_done")!({ details: { name: "scribe", status: "cancelled" } }, {}, theme).render(100).join("\n")).toMatch(/^ \u{F002A}(?:\s|$)/mu);

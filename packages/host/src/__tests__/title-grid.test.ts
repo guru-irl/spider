@@ -92,7 +92,7 @@ it("uses a live roster snapshot for names without querying the broker during ren
 
 for (const style of ["text", "nerd"] as const) {
   const execGlyph = style === "nerd" ? "\u{F0BCA}" : "◆";
-  const runGlyph = style === "nerd" ? "\uEE0D" : "◆";
+  const runGlyph = style === "nerd" ? "\u{F167A}" : "◆";
   const intercomGlyph = style === "nerd" ? "\uEFC0" : "◆";
   const success = style === "nerd" ? "\u{F012C}" : "✓";
   const grid = { pill: 1, glyph: 2, text: 5 };

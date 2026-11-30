@@ -19,7 +19,7 @@ vi.mock('node:child_process', async importOriginal => {
 });
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); vi.restoreAllMocks(); });
 const offlineFixture = () => focusedSetupFixture({ startCores: false, localOnly: true });
-const processFixture = () => focusedSetupFixture({ coreTransport: 'process', localOnly: true });
+const fastFixture = () => focusedSetupFixture({ coreTransport: 'socket', localOnly: true });
 
 test('doctor shows terminal cleanup diagnostics without treating automatic retries as warnings', async () => {
   const f = await offlineFixture(), h = await monitorFixture(), jobs = h.monitor();
@@ -100,7 +100,7 @@ async function recordLegacyCutover(f: SetupFixture, ...addresses: string[]) {
 const launchFindings = <T extends { item: string }>(rows: readonly T[]) => rows.filter(row => row.item === 'launches');
 
 test('doctor ignores native placement labels and warns only for an identified legacy cutover', async () => {
-  const f = await processFixture();
+  const f = await fastFixture();
   const labels = { 'herdr.space': 'space-a', 'herdr.tab': 'tab-a' };
   const shell = await addAuditTerminal(f, 't91', true, { labels, state: 'live' });
   const preview = await addAuditTerminal(f, 't92', true, { labels });
@@ -127,7 +127,7 @@ test('doctor ignores native placement labels and warns only for an identified le
 });
 
 test('doctor names the address and machine of managed launches that permit notifications', async () => {
-  const f = await processFixture();
+  const f = await fastFixture();
   const child = await addAuditTerminal(f, 't96', true, { parent: 't1', state: 'live' });
   const finished = await addAuditTerminal(f, 't97', true);
   const remotePane = await addAuditTerminal(f, 't98', true, { labels: { 'spider.pane-operation': 'remote-pane' }, side: 'remote' });
@@ -149,7 +149,7 @@ test('doctor names the address and machine of managed launches that permit notif
 });
 
 test('doctor verifies quiet launches when the core list omits their labels and notification policy', async () => {
-  const f = await processFixture(); await compactAuditList(f, await addAuditTerminal(f, 'quiet', false));
+  const f = await fastFixture(); await compactAuditList(f, await addAuditTerminal(f, 'quiet', false));
   try {
     const report = await doctorHerdr(f.request, await f.ports.doctorParts(f.request));
     expect(report.failures).not.toContainEqual(expect.objectContaining({ item: 'launches' }));
@@ -158,7 +158,7 @@ test('doctor verifies quiet launches when the core list omits their labels and n
 });
 
 test('doctor gives usable advice when a launch has no readable notification policy', async () => {
-  const f = await processFixture(); await compactAuditList(f, await addAuditTerminal(f, 'unknown', undefined));
+  const f = await fastFixture(); await compactAuditList(f, await addAuditTerminal(f, 'unknown', undefined));
   try {
     const report = await doctorHerdr(f.request, await f.ports.doctorParts(f.request));
     expect(report.warnings).toContainEqual(expect.objectContaining({ item: 'launches', code: 'inspection-unavailable', repair: expect.stringMatching(/setup[\s\S]*doctor/i) }));
@@ -167,7 +167,7 @@ test('doctor gives usable advice when a launch has no readable notification poli
 });
 
 test('production doctor marks unavailable launch evidence unknown', async () => {
-  const f = await processFixture();
+  const f = await fastFixture();
   const report = await doctorHerdr(f.request, await f.ports.doctorParts(f.request));
   expect(report.warnings).toContainEqual(expect.objectContaining({ item: 'launches', code: 'inspection-unavailable' }));
 });

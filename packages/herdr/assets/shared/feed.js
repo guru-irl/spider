@@ -80,13 +80,16 @@ export const isMoveProgress = v => exactShape(v, {
   state: one(['queued', 'active', 'interrupted', 'settled']), revision: count, updatedAt: count,
   sourceLabel: moveLabel, destinationLabel: moveLabel, startedAt: nullable(count),
   phase: nullable(one([...movePhases, 'done'])), phaseStartedAt: nullable(count),
-  step: optional(moveCode), stepStartedAt: optional(count), completedPhases: moveSet(movePhases), elapsedMs: nullable(moveDuration),
+  step: optional(moveCode), stepStartedAt: optional(count), completedPhases: moveSet(movePhases), elapsedMs: nullable(v => count(v) && v <= MOVE_ELAPSED_MS_LIMIT),
   expectedDurationMs: optional(v => moveDuration(v) && v > 0), estimateSampleCount: optional(count),
   outcome: nullable(one(['relocated', 'undone', 'failed'])), finishedAt: optional(count), reasonCode: optional(moveCode),
   presentation: optional(v => exactShape(v, { state: one(['failed']), reasonCode: one(['presentation-failed']), message: boundedLine(224) })),
   availability: v => exactShape(v, { state: one(['unknown']) }) || exactShape(v, { state: one(['running', 'stopped']), machineLabel: moveLabel, homeEpoch: count }),
   recoveryActions: optional(moveSet(['retry-same-route', 'undo-to-source'])),
 }) && (v.step === undefined) === (v.stepStartedAt === undefined) && (v.outcome === null) === (v.finishedAt === undefined) &&
+  (v.state !== 'active' && v.state !== 'queued' || v.outcome === null) &&
+  (v.state !== 'active' || v.phase !== 'done') &&
+  (v.state !== 'queued' || v.phase === null && v.phaseStartedAt === null && v.step === undefined && v.stepStartedAt === undefined && v.elapsedMs === null) &&
   (v.presentation === undefined || v.state === 'settled' && v.outcome === 'relocated' && v.availability.state === 'running');
 const moveCollection = value => {
   if (!obj(value)) return null;

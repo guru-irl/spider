@@ -13,7 +13,7 @@ vi.mock('vite', async importOriginal => {
     const { writeFile } = await import('node:fs/promises');
     const { join } = await import('node:path');
     await writeFile(join(outDir, 'bundle.mjs'), `export const build = ${JSON.stringify(options?.define?.__SPIDER_BUILD__)};`);
-    return { output: [] } as Awaited<ReturnType<typeof actual.build>>;
+    return [];
   }) };
 });
 

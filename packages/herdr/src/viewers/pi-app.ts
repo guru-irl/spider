@@ -6,7 +6,7 @@
 import {
   AssistantMessageComponent, BashExecutionComponent, BranchSummaryMessageComponent, CompactionSummaryMessageComponent, CustomEditor, CustomMessageComponent,
   SettingsManager, SkillInvocationMessageComponent, ToolExecutionComponent, UserMessageComponent,
-  calculateContextTokens, estimateTokens, getMarkdownTheme, getSelectListTheme, initTheme, parseSkillBlock, sessionEntryToContextMessages, type ReadonlyFooterDataProvider, type Theme,
+  calculateContextTokens, estimateTokens, getMarkdownTheme, getSelectListTheme, initTheme, parseSkillBlock, sessionEntryToContextMessages, type KeybindingsManager, type ReadonlyFooterDataProvider, type Theme,
 } from '@earendil-works/pi-coding-agent';
 import { Box, Container, Editor, Spacer, Text, TruncatedText, getKeybindings, truncateToWidth, visibleWidth, type Component, type TUI } from '@earendil-works/pi-tui';
 import { bindToolCardShell, isHalfEdge, joinToolCards } from '@spider/ui';
@@ -44,13 +44,32 @@ function restoreForView(result: Json): Json {
   return { ...result, details: Array.isArray(details) ? details.map(consume) : consume(details) };
 }
 const isSpider = (name: unknown) => name === 'spider' || name === 'spider_exec';
-const BandEditor = createBandEditor(CustomEditor);
+const PaneBandEditor = createBandEditor(CustomEditor);
+const paneComponents = {
+  AssistantMessageComponent, BashExecutionComponent, BranchSummaryMessageComponent, CompactionSummaryMessageComponent,
+  CustomEditor, CustomMessageComponent, SkillInvocationMessageComponent, ToolExecutionComponent, UserMessageComponent,
+  Box, Container, Editor, Spacer, Text, TruncatedText,
+};
+export type PiRunViewComponents = typeof paneComponents;
+export interface EmbeddedRunView {
+  components: PiRunViewComponents;
+  theme: Theme;
+  keys: KeybindingsManager;
+  hideThinking?: boolean;
+  outputPad?: number;
+}
+type ViewUi = {
+  terminal: Pick<TUI['terminal'], 'columns' | 'rows'>;
+  requestRender: TUI['requestRender'];
+};
 // pi keeps its active theme on globalThis so every loader shares one; the root does not export it.
 const THEME_KEY = Symbol.for('@earendil-works/pi-coding-agent:theme');
 export interface ToolRenderers { renderCall?: unknown; renderResult?: unknown }
 export interface PiRunViewOptions {
-  ui: TUI;
+  ui: ViewUi;
   runName: string; ownerName: string | null; cwd: string | null;
+  /** The parent owns the terminal, focus, and component decorations. */
+  embedded?: EmbeddedRunView;
   /** The pi theme name. Omitted, it comes from pi's settings, as pi itself does. */
   themeName?: string;
   now?: () => number;
@@ -63,7 +82,10 @@ export interface PiRunViewOptions {
 export type ViewState = ViewerState;
 export interface PiRunView {
   readonly root: Component;
+  readonly parts: { history: Component; transcript: Container; steers: Component; composer: Component; footer: Component };
   editor: Editor | null;
+  getDraft(): string;
+  clearDraft(): void;
   render(width: number): string[];
   footerLines(width: number): string[];
   addEntries(entries: readonly unknown[]): void;
@@ -93,13 +115,24 @@ const messageKey = (message: Json): string | null => typeof message?.timestamp =
 
 export function createPiRunView(options: PiRunViewOptions): PiRunView {
   const now = options.now ?? Date.now; const maxItems = Math.max(20, options.maxItems ?? 400);
+  const { embedded } = options;
+  const {
+    AssistantMessageComponent, BashExecutionComponent, BranchSummaryMessageComponent, CompactionSummaryMessageComponent,
+    CustomEditor, CustomMessageComponent, SkillInvocationMessageComponent, ToolExecutionComponent, UserMessageComponent,
+    Box, Container, Editor, Spacer, Text, TruncatedText,
+  } = embedded?.components ?? paneComponents;
+  const BandEditor = embedded ? createBandEditor(CustomEditor) : PaneBandEditor;
+  const privateHistory = embedded ? [] as string[] : undefined;
+  let disposed = false;
   let settings: SettingsManager | undefined;
-  try { settings = SettingsManager.create(options.cwd ?? process.cwd()); } catch { /* Defaults stand in for unreadable settings. */ }
-  initTheme(options.themeName ?? settings?.getTheme(), false);
+  if (!embedded) {
+    try { settings = SettingsManager.create(options.cwd ?? process.cwd()); } catch { /* Defaults stand in for unreadable settings. */ }
+    initTheme(options.themeName ?? settings?.getTheme(), false);
+  }
   let baseTheme: Theme | undefined;
   let accentTheme: Theme | undefined;
   let accentId: string | undefined;
-  const theme = new Proxy({} as Theme, { get: (_target, key) => {
+  const theme = embedded?.theme ?? new Proxy({} as Theme, { get: (_target, key) => {
     const current = (globalThis as Record<symbol, Theme | undefined>)[THEME_KEY];
     if (!current) throw new Error('pi theme is not initialised');
     if (current !== baseTheme) {
@@ -110,25 +143,33 @@ export function createPiRunView(options: PiRunViewOptions): PiRunView {
     const active = accentTheme ?? current;
     const value = Reflect.get(active, key); return typeof value === 'function' ? value.bind(active) : value;
   } });
-  let hideThinking = settings?.getHideThinkingBlock() ?? false;
+  let hideThinking = embedded?.hideThinking ?? settings?.getHideThinkingBlock() ?? false;
   let expanded = false;
-  const outputPad = settings?.getOutputPad() ?? 1;
+  const outputPad = embedded?.outputPad ?? settings?.getOutputPad() ?? 1;
   const markdown = getMarkdownTheme();
   const toolOptions = { showImages: false, imageWidthCells: settings?.getImageWidthCells() ?? 60, outputPad };
-  const ui = options.ui;
+  // These Pi components only read dimensions and request repaints from their TUI.
+  const terminal = options.ui.terminal;
+  const ui = (embedded ? {
+    terminal: { get rows() { return terminal.rows; }, get columns() { return terminal.columns; } },
+    requestRender() { if (!disposed) options.ui.requestRender(); },
+  } : options.ui) as TUI;
+  const focus = (component: Component | null) => { if (!embedded) ui.setFocus?.(component); };
 
   const chat = new Container(); const pending = new Container(); const editorSlot = new Container();
-  const renderChat = chat.render;
-  chat.render = function (width) {
-    const rows = renderChat.call(this, width);
-    return joinToolCards(this, rows, width, child => child instanceof ToolExecutionComponent, isHalfEdge);
-  };
+  if (!embedded) {
+    const renderChat = chat.render;
+    chat.render = function (width) {
+      const rows = renderChat.call(this, width);
+      return joinToolCards(this, rows, width, child => child instanceof ToolExecutionComponent, isHalfEdge);
+    };
+  }
   const hiddenNotice = new Text('', 1, 0); let hidden = 0;
-  const tools = new Map<string, ToolExecutionComponent>();
-  const streaming = new Map<string, AssistantMessageComponent>();
+  const tools = new Map<string, InstanceType<typeof ToolExecutionComponent>>();
+  const streaming = new Map<string, InstanceType<typeof AssistantMessageComponent>>();
   const finished = new Set<string>(); // Message keys whose final content is shown.
   const users = new Set<string>();
-  const steers: { text: string; state: string; failed: boolean }[] = [];
+  const steers: { text: string; state: string; failed: boolean; sentAt: number }[] = [];
   let cwd = options.cwd; let ownerName = sanitize(options.ownerName); let runName = sanitize(options.runName);
   let runInfo: RunViewInfo | null = null; let partialHistory = false; let fallbackNotice = false;
   let model: { provider: string; id: string } | null = null; let thinking: string | null = null;
@@ -141,7 +182,8 @@ export function createPiRunView(options: PiRunViewOptions): PiRunView {
   let state: ViewState = { status: null, steerable: false, reachable: true, readOnlyReason: null };
   let unreachableSince: number | null = null;
   let steerHandler: ((text: string) => Promise<SteerReply | null>) | null = null;
-  let editor: Editor | null = null; let parkedEditor: Editor | null = null; let editorBand = true;
+  type Composer = InstanceType<typeof Editor>;
+  let editor: Composer | null = null; let parkedEditor: Composer | null = null; let editorBand = true;
   const remember = (keys: Set<string>, key: string) => {
     keys.add(key); while (keys.size > maxItems * 4) keys.delete(keys.values().next().value!);
   };
@@ -166,15 +208,17 @@ export function createPiRunView(options: PiRunViewOptions): PiRunView {
     const shell = value as unknown as { paddingY: unknown; paddingX: unknown };
     return shell.paddingY === 1 && typeof shell.paddingX === 'number';
   };
-  const toolComponent = (id: string, name: string, args: unknown): ToolExecutionComponent => {
+  const toolComponent = (id: string, name: string, args: unknown) => {
     let component = tools.get(id);
     if (!component) {
-      component = new ToolExecutionComponent(name, id, args, toolOptions, definition(name) as never, ui, cwd ?? process.cwd());
-      const render = component.render;
-      component.render = function (width) {
-        bindToolCardShell(this, padded, () => true, { titleHighlight: name === 'spider' });
-        return render.call(this, width);
-      };
+      component = new ToolExecutionComponent(name, id, args, toolOptions, definition(name) as never, ui, cwd ?? (embedded ? '' : process.cwd()));
+      if (!embedded) {
+        const render = component.render;
+        component.render = function (width) {
+          bindToolCardShell(this, padded, () => true, { titleHighlight: name === 'spider' });
+          return render.call(this, width);
+        };
+      }
       component.setExpanded(expanded);
       tools.set(id, component); add(component);
     }
@@ -229,7 +273,8 @@ export function createPiRunView(options: PiRunViewOptions): PiRunView {
     const key = messageKey(message); if (key && users.has(key)) return; if (key) remember(users, key);
     addContext(message);
     const text = userText(message); if (!text) return;
-    const index = steers.findIndex(steer => steer.text.trim() === text.trim() && !steer.failed);
+    const index = steers.findIndex(steer => steer.text.trim() === text.trim() && !steer.failed
+      && (!embedded || (messageTime(message) ?? -Infinity) >= steer.sentAt));
     if (index >= 0) { steers.splice(index, 1); renderSteers(); }
     const skill = parseSkillBlock(text);
     if (skill) {
@@ -299,14 +344,19 @@ export function createPiRunView(options: PiRunViewOptions): PiRunView {
     }
   };
   const submit = (raw: string) => {
-    const text = raw.trim(); if (!text) return;
+    const text = raw.trim(); if (disposed || !text) return;
     if (!state.steerable || !steerHandler) { editor?.setText(raw); notice(`Not sent. ${state.readOnlyReason ?? 'This run cannot be steered now.'}`); return; }
-    const steer = { text, state: 'sending', failed: false }; steers.push(steer); renderSteers(); editor?.setText(''); ui.requestRender();
+    const steer = { text, state: 'sending', failed: false, sentAt: now() };
+    steers.push(steer); renderSteers();
+    if (embedded) editor?.addToHistory(text);
+    editor?.setText(''); ui.requestRender();
+    const unknown = embedded ? 'Delivery unknown. Do not resend.' : 'no reply yet, delivery unknown. Do not resend.';
     steerHandler(text).then(reply => {
-      if (!reply) { steer.state = 'no reply yet, delivery unknown. Do not resend.'; }
-      else if (!reply.accepted) { steer.failed = true; steer.state = reply.error ? `${reply.delivery}. ${reply.error}` : reply.delivery; }
-      else steer.state = reply.delivery;
-    }, () => { steer.state = 'no reply yet, delivery unknown. Do not resend.'; }).finally(() => { renderSteers(); ui.requestRender(); });
+      if (!reply || (embedded && reply.delivery === 'no reply yet, delivery unknown')) steer.state = unknown;
+      else if (!reply.accepted || (embedded && reply.delivery === 'consumed by an extension, not delivered')) {
+        steer.failed = true; steer.state = reply.error ? `${reply.delivery}. ${reply.error}` : reply.delivery;
+      } else steer.state = reply.delivery;
+    }, () => { steer.state = unknown; }).finally(() => { if (!disposed) { renderSteers(); ui.requestRender(); } });
   };
   const refreshEditorBorder = () => { if (editor) editor.borderColor = theme.getThinkingBorderColor((thinking ?? 'off') as never); };
   const syncEditor = () => {
@@ -315,20 +365,20 @@ export function createPiRunView(options: PiRunViewOptions): PiRunView {
     let draft: string | undefined;
     if (showEditor && (editor || parkedEditor) && editorBand !== useBand) {
       draft = (editor ?? parkedEditor)!.getText();
-      if (editor) { editorSlot.clear(); (ui as Partial<TUI>).setFocus?.(null); }
+      if (editor) { editorSlot.clear(); focus(null); }
       editor = null; parkedEditor = null;
     }
     if (showEditor && !editor) {
       const editorTheme = { borderColor: (text: string) => theme.fg('borderMuted', text), selectList: getSelectListTheme() };
       editor = parkedEditor ?? (useBand
-        ? new BandEditor(ui, editorTheme, getKeybindings() as unknown as ConstructorParameters<typeof BandEditor>[2], () => theme)
+        ? new BandEditor(ui, editorTheme, embedded?.keys ?? getKeybindings() as unknown as KeybindingsManager, () => theme, privateHistory)
         : new Editor(ui, editorTheme, { paddingX: 1 }));
       editorBand = useBand; parkedEditor = null;
       if (draft !== undefined) editor.setText(draft);
       refreshEditorBorder(); editor.onSubmit = submit;
-      editorSlot.addChild(editor); (ui as Partial<TUI>).setFocus?.(editor);
+      editorSlot.addChild(editor); focus(editor);
     } else if (!showEditor && editor) {
-      editorSlot.clear(); (ui as Partial<TUI>).setFocus?.(null); parkedEditor = editor; editor = null;
+      editorSlot.clear(); focus(null); parkedEditor = editor; editor = null;
     }
   };
 
@@ -387,8 +437,11 @@ export function createPiRunView(options: PiRunViewOptions): PiRunView {
   function notice(text: string) { add(new Text(theme.fg('dim', text), 1, 0), true); ui.requestRender(); }
   return {
     root,
+    parts: { history: hiddenNotice, transcript: chat, steers: pending, composer: editorSlot, footer: footerBox },
     get editor() { return editor; },
     set editor(value) { editor = value; },
+    getDraft: () => (editor ?? parkedEditor)?.getText() ?? '',
+    clearDraft() { (editor ?? parkedEditor)?.setText(''); ui.requestRender(); },
     render: width => root.render(width).slice(),
     footerLines: width => footer.render(width),
     addEntries(entries) {
@@ -513,6 +566,13 @@ export function createPiRunView(options: PiRunViewOptions): PiRunView {
     },
     onSteer(handler) { steerHandler = handler; },
     itemCount: () => chat.children.filter(child => !(child instanceof Spacer)).length,
-    dispose() { usageFooter.dispose(); tools.clear(); streaming.clear(); finished.clear(); users.clear(); chat.clear(); editorSlot.clear(); editor = null; parkedEditor = null; },
+    dispose() {
+      if (disposed) return;
+      disposed = true; steerHandler = null;
+      if (editor) editor.onSubmit = undefined;
+      if (parkedEditor) parkedEditor.onSubmit = undefined;
+      usageFooter.dispose(); tools.clear(); streaming.clear(); finished.clear(); users.clear(); chat.clear(); editorSlot.clear();
+      steers.length = 0; pending.clear(); editor = null; parkedEditor = null;
+    },
   };
 }

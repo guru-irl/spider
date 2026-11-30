@@ -7,6 +7,9 @@ import { main } from "../cli";
 import type { Peer } from "../contracts";
 import { openJournal } from "../journal";
 import { withProvisionConfiguration } from "../provision-config";
+import { readV0Routes } from "../relocate/intercom-routes";
+import { handleRelocateAgent } from "../relocate/remote";
+import { createV0Runtime } from "../relocate/runtime";
 import { readPeerRevocation } from "../revocation";
 import { readLocalIdentity } from "../runtime";
 import { enrollmentFixture, HUB } from "./fixtures/enrollment";
@@ -111,6 +114,7 @@ it("removes only the forgotten peer on a disabled hub and can enroll the alias a
   expect((await remove(old)).result).toEqual(done.result);
 
   setEnabled(true);
+  expect(readV0Routes(f.root, readLocalIdentity(f.root)).sendTo).toEqual([a]);
   const replacement = f.addTarget(b.alias, b.coreId, { ...b.paths, globalRoot: "/home/demo/new-spider", npmPrefix: "/home/demo/new-runtime",
     agentDir: "/home/demo/new-agent" });
   const enrolled = await f.enroll(replacement);
@@ -122,6 +126,7 @@ it("removes only the forgotten peer on a disabled hub and can enroll the alias a
   expect(rowBytes(f, old.alias)).toEqual(installed);
   expect(readPeerRevocation(f.root, old.machineId)).toBe(true);
   expect(readPeerRevocation(f.root, replacement.claimed!)).toBe(false);
+  expect(readV0Routes(f.root, readLocalIdentity(f.root)).sendTo.map(peer => peer.machineId)).toEqual([a.machineId, replacement.claimed]);
 });
 
 it("replays a removal without an explicit ID after journal pruning", async () => {
@@ -335,6 +340,54 @@ it("keeps the reservation if the final receipt fails to commit", async () => {
   journalWrite(f, "DROP TRIGGER interrupt_remove_done");
   expectRemoved(await remove(peer), peer);
   expect(rowBytes(f, peer.alias)).toEqual([undefined, undefined, undefined]);
+});
+
+it("fences new selections and stale handles in an already running hub transport", async () => {
+  const { f, peer } = await enrolled({ forgotten: false });
+  const live = createV0Runtime(f.root, { liveHub: true });
+  try {
+    const { transport } = live.options;
+    const handle = await transport.resolve(peer);
+    expect(handle.machineId).toBe(peer.machineId);
+    await forget(peer);
+    expect(live.options.config.peers).toEqual([]); // The config still names the peer; its fence takes effect immediately.
+    expect(readLocalIdentity(f.root).peers).toEqual([peer]);
+    expectRemoved(await remove(peer), peer);
+    await expect(transport.resolve(peer)).rejects.toThrow("V0 peer was forgotten");
+    await expect(transport.exec(handle, ["roam", "agent", "--v0"], { timeoutMs: 200, maxBytes: 1024 }))
+      .rejects.toThrow("V0 peer was forgotten");
+  } finally { await live.close(); }
+});
+
+it("refuses v0 ingress from the old UUID even when the hub retains its pre-removal roster", async () => {
+  const { f, peer } = await enrolled({ forgotten: false });
+  const roster = readLocalIdentity(f.root);
+  const live = createV0Runtime(f.root, { liveHub: true, readConfig: () => roster });
+  try {
+    const input = { version: 1, kind: "data", operation: { id: "fixture-cursor", machineId: HUB, kind: "cursor", expectedEpoch: null,
+      args: { storeKey: "global", sourceMachine: peer.machineId, stream: OTHER } } };
+    expect(await handleRelocateAgent(input, live.options)).toMatchObject({ ok: true, value: { outcome: { code: 0, value: { lastSeq: 0 } } } });
+    await forget(peer);
+    expectRemoved(await remove(peer), peer);
+    expect(roster.peers).toEqual([peer]);
+    expect(await handleRelocateAgent(input, live.options)).toMatchObject({ ok: true, value: { outcome: { code: 2, reason: "Invalid agent operation" } } });
+    const artifact = { version: 1, kind: "artifact", sourceMachine: peer.machineId,
+      input: { action: "status", operation: { id: "fixture-artifact", machineId: HUB, kind: "artifact-transfer", expectedEpoch: null, args: {} } }, bytes: null };
+    expect(await handleRelocateAgent(artifact, live.options)).toMatchObject({ ok: false,
+      refusal: { message: "The artifact sender is not an enrolled v0 peer." } });
+  } finally { await live.close(); }
+});
+
+it("excludes a forgotten UUID even when the direct Intercom reader sees its stale route", async () => {
+  const { f, peer } = await enrolled({ forgotten: false });
+  const original = readFileSync(f.routeFile);
+  expect(readV0Routes(f.root, readLocalIdentity(f.root)).sendTo).toEqual([peer]);
+  await forget(peer);
+  expectRemoved(await remove(peer), peer);
+  expect(readV0Routes(f.root, readLocalIdentity(f.root)).sendTo).toEqual([]);
+  // Model a stale copy of the direct route file. No stale route can undo a UUID fence.
+  writeFileSync(f.routeFile, original);
+  expect(readV0Routes(f.root, readLocalIdentity(f.root)).sendTo).toEqual([]);
 });
 
 it("blocks an old first-box provision until writable repair completes its outer receipt", async () => {

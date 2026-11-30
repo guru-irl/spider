@@ -78,6 +78,7 @@ async function scenario(mode: 'fake' | 'hc') {
     const calls = (await h.calls()).filter(call => call.argv[0] === 'run' && call.argv.includes('spider.kind=remote-console'));
     expect(calls).toHaveLength(1); expect(calls[0].argv).toContain('--no-notify'); expect(calls[0].argv).toContain('--on'); expect(calls[0].argv).toContain('--bg');
   }
+  await mkdir(resolve('.spider/scratch/agent-consoles'), { recursive: true });
   await writeFile(resolve(`.spider/scratch/agent-consoles/execute-${mode}-evidence.json`), JSON.stringify({ localSocket: h.localSocket, remoteSocket: h.remoteSocket, localCoreId: h.localCoreId, remoteCoreId: h.remoteCoreId, consoles, screen, receipt, payloadSurvivedConsoleClose: true }, null, 2));
 }
 it('retains the console before job preparation without opening a view', async () => {

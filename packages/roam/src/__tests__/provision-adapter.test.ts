@@ -723,15 +723,18 @@ it("records an outside npm kill without timeout evidence", async () => {
 }, 10_000);
 
 it("stops a timed-out npm process group and records its signal", async () => {
-  const f = fixture(), marker = join(f.root, "late-write");
-  const delayed = `import fs from 'node:fs'; setTimeout(() => fs.writeFileSync(${JSON.stringify(marker)}, 'late'), 2000);`;
-  writeFileSync(join(f.bin, "npm"), `#!${process.execPath}\nimport { spawn } from 'node:child_process';\nspawn(process.execPath, ['-e', ${JSON.stringify(delayed)}], {stdio:['ignore','ignore','inherit']});\nprocess.stderr.write('npm error waiting for fixture\\n');\nprocess.on('SIGTERM', () => {}); setInterval(() => {}, 1000);\n`, { mode: 0o700 });
+  const f = fixture(), marker = join(f.root, "late-write"), ready = join(f.root, "grandchild-ready"), trigger = join(f.root, "write-now");
+  const delayed = `import fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(ready)}, 'ready'); const timer = setInterval(() => { if (fs.existsSync(${JSON.stringify(trigger)})) { clearInterval(timer); fs.writeFileSync(${JSON.stringify(marker)}, 'late'); } }, 10); setTimeout(() => clearInterval(timer), 15000).unref();`;
+  writeFileSync(join(f.bin, "npm"), `#!${process.execPath}\nimport { spawn } from 'node:child_process';\nspawn(process.execPath, ['-e', ${JSON.stringify(delayed)}], {stdio:'ignore'});\nprocess.stderr.write('npm error waiting for fixture\\n');\nprocess.on('SIGTERM', () => {}); setInterval(() => {}, 1000);\n`, { mode: 0o700 });
   const adapter = create!({ ...f.options, limits: { ...f.options.limits, importMs: 600, retryDelaysMs: [50] } });
   await expect(adapter.installRelease(f.peer, f.input)).rejects.toMatchObject({ code: "npm-install-failed" });
   const receipt = JSON.parse(readFileSync(join(f.globalRoot, "roam", "provision", "op-1", "release-receipt.json"), "utf8"));
   expect(receipt.diagnostic).toEqual({ step: "pi", exitCode: null, signal: "SIGKILL", npmCode: null, packageName: null, timedOut: true });
   expect(JSON.stringify(receipt)).not.toContain("npm error waiting for fixture");
-  await new Promise(resolve => setTimeout(resolve, 2200));
+  if (!existsSync(ready)) throw new Error("fixture grandchild never started");
+  writeFileSync(trigger, "write");
+  // The trigger makes a surviving grandchild write within this real window.
+  await new Promise(resolve => setTimeout(resolve, 300));
   expect(existsSync(marker)).toBe(false);
 }, 15_000);
 

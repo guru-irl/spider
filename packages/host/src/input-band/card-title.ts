@@ -1,6 +1,6 @@
 import { mixColors, parseColor } from "@earendil-works/pi-tui";
 import type { Theme, ThemeToken } from "@earendil-works/pi-coding-agent";
-import { cardTitleIcon, type IconStyle, type PillVariant } from "@spider/ui";
+import { cardTitleIcon, renderOpaquePill, type IconStyle, type PillVariant } from "@spider/ui";
 
 /** A square highlight. Card titles supply their left padding via the shell gutter. */
 export function renderHighlightPill(theme: Partial<Pick<Theme, "colors" | "style">> | undefined, color: string, text: string, variant: PillVariant = "tint", background = "toolSuccessBg", leftPadding = " "): string {
@@ -11,7 +11,7 @@ export function renderHighlightPill(theme: Partial<Pick<Theme, "colors" | "style
     const fg = color.startsWith("#") ? parseColor(color) : theme.colors[(neutral ? "muted" : color) as ThemeToken];
     const bg = variant === "tint" ? mixColors(theme.colors[background as ThemeToken], fg, 0.22, "srgb")
       : neutral ? mixColors(theme.colors[background as ThemeToken], fg, 0.35, "srgb") : fg;
-    return theme.style(label, { fg: variant === "tint" ? fg : neutral ? theme.colors.text : parseColor("#101012"), bg, bold: true });
+    return renderOpaquePill({ style: theme.style.bind(theme) }, label, { fg: variant === "tint" ? fg : neutral ? theme.colors.text : parseColor("#101012"), bg });
   } catch { return label; }
 }
 

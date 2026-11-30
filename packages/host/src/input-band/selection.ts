@@ -16,8 +16,16 @@ function highlight(text: string): string {
   let result = `\x1b[27m${BACKGROUND}`;
   let offset = 0;
   let concealed = false;
+  let inverse = false;
+  let foreground = "39";
+  let backgroundInk: string | undefined;
   const appendText = (part: string) => {
+    if (!part) return;
+    const ink = inverse && backgroundInk;
+    // Selection replaces reverse video, but keeps the foreground the user saw.
+    if (ink) result += `\x1b[${ink}m`;
     result += concealed ? part : part.replace(BLOCKS, glyph => `\x1b[8m${glyph}\x1b[28m`);
+    if (ink) result += `\x1b[${foreground}m`;
   };
   for (const match of text.matchAll(SEQUENCE)) {
     appendText(text.slice(offset, match.index));
@@ -28,11 +36,21 @@ function highlight(text: string): string {
       for (let i = 0; i < params.length; i++) {
         const field = params[i];
         const code = Number(field.split(":")[0] || 0);
-        if (code === 0 || code === 28) concealed = false;
-        else if (code === 8) concealed = true;
-        else if ((code === 38 || code === 48 || code === 58) && !field.includes(":")) {
-          if (params[i + 1] === "2") i += 4;
-          else if (params[i + 1] === "5") i += 2;
+        if (code === 0) {
+          concealed = inverse = false;
+          foreground = "39";
+          backgroundInk = undefined;
+        } else if (code === 7 || code === 27) inverse = code === 7;
+        else if (code === 8 || code === 28) concealed = code === 8;
+        else if (code === 39 || (code >= 30 && code <= 37) || (code >= 90 && code <= 97)) foreground = field;
+        else if (code === 49) backgroundInk = undefined;
+        else if ((code >= 40 && code <= 47) || (code >= 100 && code <= 107)) backgroundInk = String(code - 10);
+        else if (code === 38 || code === 48 || code === 58) {
+          const count = field.includes(":") ? 0 : params[i + 1] === "2" ? 4 : params[i + 1] === "5" ? 2 : 0;
+          const color = params.slice(i, i + 1 + count).join(";");
+          if (code === 38) foreground = color;
+          else if (code === 48) backgroundInk = `38${color.slice(2)}`;
+          i += count;
         }
       }
       // A reset, background or inverse SGR cannot override the selection.

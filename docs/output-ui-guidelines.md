@@ -42,6 +42,8 @@ Cache misses show a warning icon and `Cache miss` label. Dim details show Pi's r
    error text still carry their colors. Title details use `toolTitle`, not `accent`.
 8. Use `sectionRule` only when the body has more than one group.
 
+Use `renderOpaquePill` for small terminal highlights. Reverse video keeps their colors opaque in Herdr when it blends cell backgrounds. Keep normal backgrounds for card bodies, editor bands, panels, and selections.
+
 Fit every line to the available display width. A collapsed run shows up to two
 wrapped instruction lines, with an ellipsis when text remains. Expanded runs
 show all instructions. Do not add Ctrl+O hints to run or search cards; retain

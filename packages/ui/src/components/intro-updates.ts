@@ -1,4 +1,5 @@
 import { getCapabilities, hyperlink, parseColor, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { renderOpaquePill } from "../highlight.js";
 import { icon, type IconStyle } from "../icons.js";
 import type { IntroTheme } from "./intro-header.js";
 
@@ -56,7 +57,7 @@ function packageText(width: number, theme: IntroTheme, names: readonly string[])
 export function renderIntroUpdate(width: number, theme: IntroTheme, style: IconStyle | undefined, notice: StartupUpdateNotice): string {
   const label = ` ${icon(style, "update")} update `;
   const warning = theme.colors.warning;
-  const pill = " " + (warning ? theme.style(label, { fg: pillInk, bg: warning, bold: true }) : theme.bold(label));
+  const pill = " " + (warning ? renderOpaquePill(theme, label, { fg: pillInk, bg: warning }) : theme.bold(label));
   const remaining = width - visibleWidth(pill);
   if (remaining <= 0) return truncateToWidth(pill, width, "");
   return pill + (notice.kind === "release"

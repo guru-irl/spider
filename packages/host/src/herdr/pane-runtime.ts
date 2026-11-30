@@ -392,7 +392,8 @@ export function createPaneRuntime(input: {
       if (matches.length > 1) return refused('presentation-ambiguous');
       const previous = matches[0] ?? null;
       const same = previous && samePaneTarget(previous.target, target);
-      if (previous?.visibility === 'closing' || same && previous.visibility === 'parked' ||
+      if (previous?.visibility === 'closing') return refused('presentation-closing');
+      if (same && previous.visibility === 'parked' ||
           previous && !same && previous.target.homeEpoch !== null && previous.target.homeEpoch >= homeEpoch) return refused('stale-presentation');
       const slot = selectRoamArrivalSlot(state, sessionId, previous, await app.listSpaces(), await app.focusedPane(), from.held);
       if (!slot) return refused('destination-unavailable');
@@ -445,11 +446,11 @@ export function createPaneRuntime(input: {
       }
     },
     ...(app ? { moveProgress: (signal: AbortSignal) => readMovesAwaitingPresentation(config.globalRoot, signal) } : {}),
-    async reconcileInventory(inventory, moveSlots) {
+    async reconcileInventory(inventory, moveSlots, currentSource) {
       if (!app) return;
       await reconcilePaneRegistrations({ store, localCoreId: (await identity()).coreId, rows: inventory.rows,
         nativePlacement: target => app.ownerPlacement(paneAddress(target.terminalId)).catch(() => null) });
-      await reconcileMovePresentations(inventory.rows, { root: config.globalRoot, hc, clock: Date.now, validateTarget,
+      await reconcileMovePresentations(inventory.rows, { root: config.globalRoot, hc, clock: Date.now, validateTarget, currentSource,
         async presentReady(move, target, operationId, claim) {
           return presentReady(target, operationId, { claim, held: await moveSlots.get(move).catch(() => null) });
         },

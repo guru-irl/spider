@@ -46,6 +46,7 @@ export interface Inventory {
 export interface ProvisionResult { installedCli?: string; hostingReady: boolean; permissionTightenings: number | null; privateModeRepairs?: readonly AgentPrivateModeRepair[] }
 export type ProvisionSuccessReason = "installed" | "installed-hosting-disabled";
 export type ProvisionFailureReason = ReleaseReason | "consent-refused" | "legacy-pair-present";
+export const provisionReservationAbandoned = "provision-reservation-abandoned";
 /** The pinned box returned a validated failed receipt for this release attempt. */
 export class VerifiedReleaseFailure extends Error {
   readonly code: ReleaseReason;
@@ -188,6 +189,7 @@ export interface IntercomRevocationPorts {
 }
 
 export interface ProvisionPorts extends DoctorPorts {
+  beginInstall?(operation: Operation): Promise<ReturnType<Journal["begin"]>>;
   hubMachineId: string;
   assertCorePinReplaceIdle(peer: Peer): Promise<void>;
   source: { agentRoot: string; releaseFile: string; piProviders: readonly string[] };

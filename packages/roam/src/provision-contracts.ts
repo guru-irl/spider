@@ -1,4 +1,5 @@
-import type { Diagnostic, Journal, Limits, Operation, Peer, Transport } from "./contracts";
+import type { Diagnostic, Journal, Limits, Operation, Outcome, Peer, Transport } from "./contracts";
+import type { ReleaseReason } from "./release-receipt";
 import type { AuthPorts } from "./auth";
 import type { SelectedFile, SelectedFileMetadata, SettingsDestinationPreview, SettingsKeyDigest, AgentPrivateModeRepair } from "./selected-files";
 import type { IntercomReadiness } from "./intercom-readiness";
@@ -43,6 +44,30 @@ export interface Inventory {
 
 /** Null means an older completed operation did not record the count. */
 export interface ProvisionResult { installedCli?: string; hostingReady: boolean; permissionTightenings: number | null; privateModeRepairs?: readonly AgentPrivateModeRepair[] }
+export type ProvisionSuccessReason = "installed" | "installed-hosting-disabled";
+export type ProvisionFailureReason = ReleaseReason | "consent-refused" | "legacy-pair-present";
+/** The pinned box returned a validated failed receipt for this release attempt. */
+export class VerifiedReleaseFailure extends Error {
+  readonly code: ReleaseReason;
+  constructor(readonly reason: ReleaseReason) { super("Release installation failed"); this.code = reason; }
+}
+export type ProvisionTerminalReceipt = { installOperationId: string } & (
+  | { code: 0; reason: ProvisionSuccessReason; releaseHash: string; contextDigest: string }
+  | { code: 1; reason: ProvisionFailureReason }
+);
+export function isProvisionSuccessReason(value: unknown): value is ProvisionSuccessReason {
+  return value === "installed" || value === "installed-hosting-disabled";
+}
+const provisionFailureReasons = ["consent-refused", "legacy-pair-present", "installer-interrupted", "release-abandoned",
+  "release-install-failed", "command-failed", "npm-not-found", "npm-install-failed", "release-hash-mismatch", "incomplete-release",
+  "pi-version-mismatch"] as const satisfies readonly ProvisionFailureReason[];
+export function isProvisionFailureReason(value: unknown): value is ProvisionFailureReason {
+  return typeof value === "string" && (provisionFailureReasons as readonly string[]).includes(value);
+}
+
+// The provision runner and CLI share proof, not another public outcome field.
+export const provisionDisposition: unique symbol = Symbol("provisionDisposition");
+export type ProvisionInstallOutcome = Outcome<ProvisionResult> & { readonly [provisionDisposition]?: "terminal" | "pending" };
 export type ProvisionRequest = {
   operation: Operation; peer: Peer; selected: readonly string[]; includeAuth: boolean; requireDestinationAuth?: boolean; confirmedProviders: readonly string[];
   expectedAuthBytes?: number; expectedFiles?: readonly SelectedFileMetadata[]; expectedSelectionDigest?: string; replaceCorePin?: boolean;

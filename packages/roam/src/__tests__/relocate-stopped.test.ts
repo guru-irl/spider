@@ -201,7 +201,10 @@ it.each(["install", "lost commit reply", "undo", "rollback"] as const)("keeps st
     f.observeDestinationExit();
   } else {
     if (action === "undo") expect(reply).toMatchObject({ ok: true, value: { disposition: "undone", home: committed } });
-    if (action === "rollback") expect(f.copies).toHaveLength(0);
+    if (action === "rollback") {
+      expect(f.copies).toHaveLength(0);
+      expect(await f.moveJournal.load(committed!.moveId!)).toMatchObject({ result: null });
+    }
     expect(f.membership(f.src)).toEqual({ epoch: 10, state: "frozen" });
   }
   if (action !== "rollback") expectCompletedMove(f.hub.root, committed as StoppedHome, action === "undo" ? "undone" : "relocated");
@@ -211,7 +214,7 @@ it.each(["install", "lost commit reply", "undo", "rollback"] as const)("keeps st
   if (repeat.ok) expect(repeat.value).not.toHaveProperty("terminal");
   expect(f.copies).toEqual(before);
   expect(f.activationOrLaunchEffects).toEqual([]);
-  if (action !== "rollback") expectCompletedMove(f.hub.root, committed as StoppedHome, action === "undo" ? "undone" : "relocated");
+  expectCompletedMove(f.hub.root, committed as StoppedHome, machineId === source ? "undone" : "relocated");
   if (machineId === destination) {
     expect(await f.moveJournal.load(committed!.moveId!)).toMatchObject({
       completed: ["check", "mark-moving", "stop-source", "pull-source", "push-destination", "install-destination", "commit-home"],

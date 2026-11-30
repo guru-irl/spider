@@ -10,10 +10,11 @@ export interface DecisionFramePorts {
 }
 
 export type FrameBody = { top: number; height: number; margin: number };
+type FrameContent = { rows: string[]; canScroll: boolean };
 
 export function renderDecisionFrame(
   width: number, ports: DecisionFramePorts, title: string, subtitle: string,
-  keys: readonly (readonly [string, string])[], body: (rect: FrameBody) => string[], context?: string,
+  keys: readonly (readonly [string, string])[], body: (rect: FrameBody) => FrameContent, context?: string,
 ): string[] {
   const height = ports.height();
   if (height <= 0 || width <= 0) return [];
@@ -27,8 +28,8 @@ export function renderDecisionFrame(
   else if (height >= 5) rows.push("");
   const footerHeight = height >= 4 ? 2 : height >= 3 ? 1 : 0;
   const content = body({ top: rows.length, height: height - rows.length - footerHeight, margin });
-  const last = content.findLastIndex(row => stripTerminalSequences(row).trim() !== "");
-  rows.push(...content.slice(0, last + 1));
+  const end = content.canScroll ? content.rows.length : content.rows.findLastIndex(row => stripTerminalSequences(row).trim() !== "") + 1;
+  rows.push(...content.rows.slice(0, end));
   if (footerHeight) {
     if (footerHeight === 2) rows.push("");
     const separator = "   ";

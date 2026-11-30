@@ -1,4 +1,5 @@
 import type { Clock } from "../contracts";
+import type { RelocateProgressObserver } from "./move-progress";
 import { AwayHomeRecoveryRequired, MacSessionOccupied } from "./home-refusals";
 import { projectSessionStatus } from "./session-stop-store";
 import { installConfigChanges, type WorkspaceConfigHold } from "./project-config";
@@ -120,7 +121,7 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
   stoppedPlacements: StoppedPlacementPorts;
   requireWorkspaceConfigCheck: true;
   queueSourceSync(machineId: string): void;
-}>, readiness?: Readiness): Promise<SettledRelocateOutcome> {
+}>, readiness?: Readiness, progress?: RelocateProgressObserver): Promise<SettledRelocateOutcome> {
   let home: RelocateHome | null = null;
   let moveId: RelocateId | null = null;
   let step: RelocateStep = "check";
@@ -148,12 +149,22 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
   };
   const wallNow = () => readiness?.clock.now() ?? Date.now();
   const monotonicNow = () => readiness?.monotonicNow?.() ?? performance.now();
-  const beginTiming = (step: RelocateStep) => ({ step, startedAt: wallNow(), monotonicStart: monotonicNow() });
+  const entering = (step: RelocateStep) => { if (progress) progress({ kind: "step", step, startedAt: wallNow() }); };
+  const beginTiming = (step: RelocateStep) => {
+    const timing = { step, startedAt: wallNow(), monotonicStart: monotonicNow() };
+    progress?.({ kind: "step", step, startedAt: timing.startedAt });
+    return timing;
+  };
+  const reportCheckpoint = (checkpoint: RelocateCheckpoint) => progress?.({ kind: "checkpoint",
+    completed: checkpoint.completed, stoppedResult: checkpoint.result?.home.state === "stopped" });
+  const reportMoveId = (id: RelocateId, resumed?: true) => { moveId = id; progress?.({ kind: "move", moveId: id, resumed }); };
+  const reportSource = (machineId: string) => progress?.({ kind: "source", machineId });
   type StartedTiming = ReturnType<typeof beginTiming>;
   const save = async (checkpoint: RelocateCheckpoint, started?: StartedTiming) => {
     const timing = started && { step: started.step, startedAt: started.startedAt, endedAt: wallNow(), elapsedMs: monotonicNow() - started.monotonicStart };
     try { await ports.journal.save(checkpoint, timing); }
     catch { refuse("journal-unavailable", "The relocation checkpoint could not be saved."); }
+    reportCheckpoint(checkpoint);
   };
   const confirm = async (home: RunningHome, placement: SessionPlacement, startPending?: V0Refusal) => {
     const exact = ports.confirmPending?.bind(ports);
@@ -177,8 +188,9 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
   };
   const check = async (source: SettledHome): Promise<RelocateCheckpoint> => {
     if (source.state === "stopped") value(await requireStoppedPlacements().verifyStoppedSource(source));
-    moveId = ports.newMoveId();
-    const plan = value(await ports.check(request, source, moveId));
+    const allocated = ports.newMoveId();
+    reportMoveId(allocated);
+    const plan = value(await ports.check(request, source, allocated));
     return { plan, completed: ["check"], captured: null, installed: null, terminal: null, result: null };
   };
   try {
@@ -191,6 +203,7 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
       let initialPlacement: SessionPlacement | undefined;
       if (!home) {
         const machineId = value(await ports.initialSource(request.sessionId));
+        reportSource(machineId);
         const candidate: RunningHome = { sessionId: request.sessionId, machineId,
           epoch: ports.initialEpoch?.(request.sessionId) ?? 1, state: "running", destination: null, moveId: null, updatedAt: 0 };
         if (machineId === request.destinationMachine) {
@@ -219,9 +232,12 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
           }
         } catch { /* An authoritative settled home can resume without a journal. */ }
         if (pending && recovery) {
-          moveId = home.moveId;
+          reportSource(pending.plan.source.machineId);
+          reportMoveId(home.moveId, true);
+          reportCheckpoint(pending);
           const { placement, disposition } = recovery;
           step = "commit-home";
+          entering(step);
           if (disposition === "relocated" && ports.requireWorkspaceConfigCheck && installConfigChanges(pending.installed!)?.length !== 0)
             refuse("install-failed", "This move did not verify unchanged project config.",
               `Run spider roam stop ${request.sessionId}, review the destination's project config, then run spider roam start ${request.sessionId}.`);
@@ -229,48 +245,54 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
           value(await ports.publishHome(home, home.machineId));
           value(await ports.activate(home, placement));
           step = "start-destination";
+          entering(step);
           const started = await start(home, placement);
           step = "confirm";
           const timing = started.confirmed ? undefined : beginTiming(step);
           const confirmed = started.confirmed ?? await confirm(home, placement);
-          const result = { moveId, home, placement, terminal: confirmed.terminal, disposition,
+          const result = { moveId: home.moveId, home, placement, terminal: confirmed.terminal, disposition,
             ...(disposition === "relocated" ? branchAdvice(home, pending.installed, pending.captured) : {}) };
           await save({ ...pending, completed: disposition === "relocated" ? steps : pending.completed,
             terminal: confirmed.terminal, result }, timing);
           return { ok: true, value: result };
         }
       }
+      reportSource(home.machineId);
       if (home.state !== "moving" && home.machineId === request.destinationMachine) {
         moveId = home.moveId;
         if (home.state === "stopped") return stoppedReply(home, "already-home");
         const placement = initialPlacement ?? value(await ports.locate(home.machineId, request.sessionId));
         step = "commit-home";
+        entering(step);
         value(await ports.publishHome(home, home.machineId));
         value(await ports.activate(home, placement));
         const localPid = await ports.unlabelledLocalRunner?.(home);
         if (localPid) return { ok: true, value: { moveId, home, placement,
           terminal: `pid:${localPid}`, localPid, disposition: "already-home" } };
         step = "start-destination";
+        entering(step);
         const started = await start(home, placement);
         step = "confirm";
+        if (!started.confirmed) entering(step);
         const confirmed = started.confirmed ?? await confirm(home, placement);
         return { ok: true, value: { moveId, home, placement, terminal: confirmed.terminal, disposition: "already-home" } };
       }
       let checkpoint: RelocateCheckpoint;
       if (home.state === "moving") {
-        moveId = home.moveId;
+        reportMoveId(home.moveId, true);
         if (request.destinationMachine !== home.machineId && request.destinationMachine !== home.destination) {
           refuse("move-in-progress", "The session is already moving to another destination.",
             `Finish spider roam relocate ${request.sessionId} ${home.destination}, or undo with spider roam relocate ${request.sessionId} ${home.machineId}.`);
         }
         step = "mark-moving";
         let pending: RelocateCheckpoint | null;
-        try { pending = await ports.journal.load(moveId); } catch { pending = null; }
+        try { pending = await ports.journal.load(home.moveId); } catch { pending = null; }
         if (!matchesMoving(pending, home)) {
           refuse("journal-unavailable", "The relocation checkpoint is missing or unreadable.",
             `Use spider roam set-home ${request.sessionId} ${home.machineId} --force only with a local backup; unsynced work can be lost.`);
         }
         checkpoint = pending;
+        reportCheckpoint(pending);
       } else if (checkedFirst) {
         checkpoint = checkedFirst;
       } else {
@@ -294,10 +316,12 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
           await complete(step, timing);
         }
         step = "stop-source";
+        entering(step);
         value(await ports.stopSource(plan, moving));
         const restored: SettledHome = { ...home, state: plan.source.state, destination: null,
           epoch: home.epoch + 1, updatedAt: plan.startedAt };
         step = "commit-home";
+        entering(step);
         if (restored.state === "stopped") {
           await cas(home, restored);
           await save({ ...checkpoint, result: { moveId: plan.moveId, home: restored, disposition: "undone" } });
@@ -307,11 +331,12 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
         await cas(home, restored);
         value(await ports.publishHome(restored, restored.machineId));
         step = "start-destination";
+        entering(step);
         const started = await start(restored, plan.sourcePlacement);
         step = "confirm";
         const timing = started.confirmed ? undefined : beginTiming(step);
         const confirmed = started.confirmed ?? await confirm(restored, plan.sourcePlacement);
-        const result = { moveId, home: restored, placement: plan.sourcePlacement,
+        const result = { moveId: plan.moveId, home: restored, placement: plan.sourcePlacement,
           terminal: confirmed.terminal, disposition: "undone" as const };
         await save({ ...checkpoint, terminal: confirmed.terminal, result }, timing);
         return { ok: true, value: result };

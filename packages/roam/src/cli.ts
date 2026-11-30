@@ -69,6 +69,7 @@ const HELP = `Usage: spider <command>
   spider roam provision <machine> --use-destination-auth [--release <tarball>] [--yes] [--operation-id <id>]
   spider roam provision <machine> [--release <tarball>] [--no-settings] [--skill <name>]... [--yes --consent copilot-auth] [--consent-provider <name>]... [--operation-id <id>]
   spider roam provision <machine> --replace-core-pin [other provision options]
+    Ordinary upgrades of enrolled boxes also accept [--node <path>] [--core-unit <name>].
   spider roam intercom enroll --graph <file> [--operation <id>]
   spider roam intercom cancel <pair-id>
   spider roam intercom revoke <pair-id> [--fence-epoch <historical-epoch>] [--json]

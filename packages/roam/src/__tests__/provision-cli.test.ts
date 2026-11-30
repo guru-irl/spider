@@ -1137,6 +1137,38 @@ it("ordinary upgrade repairs an enrolled route with explicit node and core unit 
   expect(f.reservations.get(f.peer.alias)).toEqual(saved);
 });
 
+it.each([
+  ["--node", "node", "/home/demo/new-bin/node"],
+  ["--core-unit", "coreUnit", "new-core.service"],
+] as const)("ordinary upgrade accepts %s through argv and repairs the route", async (flag, field, value) => {
+  const f = enrollmentFixture(true), saved = f.seedLegacyPeer();
+  await withProvisionConfiguration(f.root, () => f.reservations.importLegacy());
+  const updated = { ...f.peer, [field]: value };
+  f.addTarget(saved.alias, saved.core.remote, { ...f.paths, [field]: value }, saved.machineId);
+  let output = "", errors = "";
+  const code = await main(["roam", "provision", saved.alias, flag, value, "--yes", "--use-destination-auth",
+    "--release", f.release, "--operation-id", "argv-upgrade", "--json"],
+    { out: text => output += text, err: text => errors += text });
+  expect(code, errors).toBe(0);
+  expect(JSON.parse(output)).toMatchObject({ code: 0, reason: "installed" });
+  const config = readLocalIdentity(f.root);
+  expect(config.peers).toEqual([updated]);
+  expect(readV0Routes(f.root, config).sendTo).toEqual([updated]);
+  expect(f.reservations.get(saved.alias)).toEqual(saved);
+});
+
+it.each([["--node", "/home/demo/bin/node"], ["--core-unit", "herdr-core.service"]] as const)(
+  "refuses %s on an abandon request", async (flag, value) => {
+    const f = enrollmentFixture(), saved = f.seedLegacyPeer();
+    const before = [f.configFile, f.routeFile, f.reservationFile].map(file => readFileSync(file));
+    let output = "";
+    const code = await main(["roam", "provision", saved.alias, "--enroll", "--abandon", flag, value, "--json"],
+      { out: text => output += text, err() {} });
+    expect(code).toBe(2);
+    expect(JSON.parse(output)).toMatchObject({ code: 2, reason: "invalid-arguments" });
+    expect([f.configFile, f.routeFile, f.reservationFile].map(file => readFileSync(file))).toEqual(before);
+  });
+
 it("names the unconfirmed fields when an ordinary upgrade cannot repair a reserved route", async () => {
   const f = enrollmentFixture(true);
   f.seedLegacyPeer();

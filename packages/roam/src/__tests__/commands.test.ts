@@ -7,7 +7,7 @@ import { openFreezeJournal } from "../journal";
 import { MoveCompositionError } from "../move-failure";
 import type { MovePorts } from "../contracts";
 import { DEFAULT_LIMITS, type RoamConfig } from "../contracts";
-import { controlRefusal, controlText, parsePublicControl, resolveControlMachine, resolveControlSession, safeControlOutcome, sourceCleanupStatusText } from "../commands";
+import { controlRefusal, controlText, parseProvisionOptions, parsePublicControl, resolveControlMachine, resolveControlSession, safeControlOutcome, sourceCleanupStatusText } from "../commands";
 
 const HUB = "00000000-0000-4000-8000-000000000001", BOX = "00000000-0000-4000-8000-000000000002";
 const controls = [
@@ -71,6 +71,17 @@ it("exposes only the removal alias and UUID in the value", () => {
     .toEqual({ ...base, operationId: "", value: null });
   expect(safeControlOutcome({ ...base, code: 1, reason: "peer-mismatch", value: { alias: "box-1", machineId: BOX } }, "removal").value)
     .toBeNull();
+});
+
+it("parses validated ordinary upgrade overrides and refuses other enrollment paths", () => {
+  expect(parseProvisionOptions("box-1", ["--node", "/home/demo/bin/node", "--core-unit", "herdr-core.service"]))
+    .toMatchObject({ node: "/home/demo/bin/node", coreUnit: "herdr-core.service" });
+  for (const flags of [
+    ["--node", "relative/node"], ["--node", "/home/demo/../node"], ["--node", "/"],
+    ["--core-unit", "invalid"], ["--core-unit", "bad@.service"],
+    ["--hc", "/home/demo/hc"], ["--box-root", "/home/demo/root"],
+    ["--npm-prefix", "/home/demo/npm"], ["--agent-dir", "/home/demo/agent"],
+  ]) expect(parseProvisionOptions("box-1", flags)).toBeNull();
 });
 
 it("parses an explicit core-pin replacement once", () => {

@@ -44,11 +44,12 @@ function fixture(t, { phaseAware = true } = {}) {
   put('scripts/test-durations.json', JSON.stringify({ [tests[0]]: 120 }));
   put(tests[0], 'export {};');
   const legacy = commit();
-  for (const file of ['select.mjs', 'run.mjs', 'manifest.mjs', 'fixture-bundles.mjs', 'github.mjs',
+  for (const file of ['select.mjs', 'run.mjs', 'manifest.mjs', 'fixture-bundles.mjs', 'github.mjs', 'balance.mjs',
     'artifact-routing.mjs', 'bundle-keys.mjs', 'bundle-consumers.mjs', 'old-path.mjs', 'old-path-tests.json',
     'run-exact.mjs', 'run-phases.mjs', 'run-root-shard.mjs']) {
     put(`scripts/selection/${file}`, readFileSync(new URL(`./${file}`, import.meta.url)));
   }
+  put('scripts/selection/pr-timings.json', '{}');
   if (phaseAware) put('scripts/test-shards.ts', partitioner);
   const base = commit();
 
@@ -274,13 +275,14 @@ test('no-map PR fallback and execution both use the base old-path policy, not th
   const selected = select();
   assert.equal(selected.status, 0, selected.stderr);
   assert.equal(selection().head, head);
-  assertFullSelection(selection(), 'no usable ancestor selection map', phasedGroups);
+  assertFullSelection(selection(), 'no usable ancestor selection map',
+    [[oldTest], [ordinary[0]], [ordinary[1]], [ordinary[2]], [ordinary[3], ordinary[4]]]);
   assert.equal(restore('tests', published()).status, 0);
-  const tested = run('tests', 'Test selected group');
-  assert.equal(tested.status, 0, tested.stdout + tested.stderr);
-  for (const [phase, file] of [['ordinary', ordinary[4]], ['serial', oldTest]]) {
-    const report = JSON.parse(readFileSync(join(root, dirname(selectionPath), `${phase}-group-1.json`), 'utf8'));
-    assert.deepEqual(report.testResults.map(row => row.name.slice(root.length + 1)), [file]);
+  for (const [group, phase, files] of [[1, 'serial', [oldTest]], [5, 'ordinary', ordinary.slice(3)]]) {
+    const tested = run('tests', 'Test selected group', {}, group);
+    assert.equal(tested.status, 0, tested.stdout + tested.stderr);
+    const report = JSON.parse(readFileSync(join(root, dirname(selectionPath), `${phase}-group-${group}.json`), 'utf8'));
+    assert.deepEqual(report.testResults.map(row => row.name.slice(root.length + 1)).sort(), files.sort());
   }
 });
 

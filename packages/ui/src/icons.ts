@@ -75,7 +75,7 @@ export type IconRole = keyof typeof ICONS;
 const TOOL_CARD_NERD_ICONS: ReadonlyMap<string, string> = new Map([
   ["exec_file", "\uF1C9"], // file-code
   ["batch", "\uEEA8"], // layer-group
-  ["run", "\uEE0D"], // robot
+  ["run", ICONS.agent.nerd.trimEnd()], // robot outline, the same glyph as subagent rows
   ["search", "\uF002"], ["recall", "\uF002"], // search
   ["remember", "\uF02E"], // bookmark
   ["todo", "\uF0AE"], // tasks

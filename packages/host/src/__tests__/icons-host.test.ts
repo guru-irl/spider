@@ -44,7 +44,7 @@ describe("host icon rendering", () => {
   });
 
   it.each([
-    ["exec", "\u{F0BCA}"], ["exec_file", "\uF1C9"], ["batch", "\uEEA8"], ["run", "\uEE0D"],
+    ["exec", "\u{F0BCA}"], ["exec_file", "\uF1C9"], ["batch", "\uEEA8"], ["run", "\u{F167A}"],
     ["search", "\uF002"], ["recall", "\uF002"], ["remember", "\uF02E"], ["todo", "\uF0AE"],
     ["fetch", "\uF0AC"], ["index", "\uF1C0"], ["message", "\uF1D8"], ["notify", "\uF0F3"],
     ["kill", "\uF04D"], ["loop", "\uF017"], ["schedule", "\uF017"], ["control", "\uF1DE"],
@@ -150,7 +150,7 @@ describe("host icon rendering", () => {
     expect(nerd.join("\n")).toContain("\u{F002A}");
     expect(text.join("\n")).not.toContain("cancelled");
     expect(nerd.join("\n")).not.toContain("cancelled");
-    expect(nerd.join("\n")).toContain("\uEE0D  run");
+    expect(nerd.join("\n")).toContain("\u{F167A}  run");
     expectWidthDelta(text, nerd, "run", 0);
     expectFits(text, nerd);
     const report = { data: { status: "failed", errors: [], memoryStaged: 0, skillsStaged: 0, todosAdded: 0 } };

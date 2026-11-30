@@ -37,6 +37,8 @@ export interface PaneServicePorts extends Pick<PaneLifecyclePorts, 'validateTarg
   releaseLocalSources?(excluded: PaneSourceExcluded, retired: readonly PanePresentation[]): Promise<void>;
   inventory(machine: MachineChoice, signal: AbortSignal, cursor?: string | null): Promise<PaneInventoryPage>;
   reconcileInventory?(inventory: PrivatePaneInventory): Promise<void>;
+  /** Confirm session exit and preserve an in-flight handoff, even if its old terminal ended. */
+  agentSessionEnded?(presentation: PanePresentation, terminalEnded: boolean): Promise<boolean>;
   targetFacts(presentations: readonly PanePresentation[], signal: AbortSignal): Promise<Readonly<Record<string, PaneTerminalFacts>>>;
   renewLeases(machine: MachineChoice, signal: AbortSignal): Promise<void>;
   appCapabilities(): Promise<AppPaneCapabilities>;
@@ -171,6 +173,7 @@ export function createPaneService(ports: PaneServicePorts): PaneService {
   }
   async function pruneHistory(checkTargets: boolean) {
     const state = await ports.store.read(), removed: PanePresentation[] = [];
+    const ended = new Map<string, number>();
     if (checkTargets) {
       let index = 0;
       const cancellation = new AbortController(), timer = setTimeout(() => cancellation.abort(), 5000);
@@ -181,21 +184,37 @@ export function createPaneService(ports: PaneServicePorts): PaneService {
           if (p.visibility === 'closing' || p.visibility === 'ended' || p.target.createdMs <= 0 || p.conversion) continue;
           const machine = machines.find(machine => machine.coreId === p.target.coreId);
           if (machine?.state !== 'connected') continue;
-          const source = inventories.get(machine.key);
-          if (!source?.complete || source.stale) continue;
-          if (source.rows.some(row => row.target?.coreId === p.target.coreId && row.target.terminalId === p.target.terminalId && row.target.createdMs !== p.target.createdMs)) { removed.push(p); continue; }
-          const key = `${p.target.coreId}/${p.target.terminalId}`;
-          try {
-            const cached = facts[key];
-            const terminal = cached?.createdMs === p.target.createdMs ? cached.terminal : await ports.hc.get(p.target.address, { signal });
-            if (terminal.state === 'finished') removed.push(p);
-          } catch (error) {
-            if (error instanceof HerdrError && error.code === 'not_found') removed.push(p);
+          const session = p.role === 'agent' && p.target.kind === 'session' && p.target.generation !== null;
+          const source = authoritative(machine) ? inventories.get(machine.key) : undefined;
+          // A qualified local terminal lookup does not depend on other sessions' inventory.
+          if (!source && !(session && machine.alias === null)) continue;
+          let terminalEnded = source?.rows.some(row => row.target?.coreId === p.target.coreId && row.target.terminalId === p.target.terminalId && row.target.createdMs !== p.target.createdMs) ?? false;
+          if (!terminalEnded) {
+            const key = `${p.target.coreId}/${p.target.terminalId}`;
+            try {
+              const cached = facts[key];
+              const terminal = cached?.createdMs === p.target.createdMs ? cached.terminal : await ports.hc.get(p.target.address, { signal });
+              terminalEnded = terminal.state === 'finished';
+            } catch (error) {
+              terminalEnded = error instanceof HerdrError && error.code === 'not_found';
+            }
           }
+          if (signal.aborted) return;
+          if (session && ports.agentSessionEnded) {
+            if (!terminalEnded && source?.rows.some(row => row.sessionId === p.target.sessionId && row.generation === p.target.generation
+              && row.target?.address === p.target.address && row.target.createdMs === p.target.createdMs)) continue;
+            try { if (!await ports.agentSessionEnded(p, terminalEnded)) continue; }
+            catch { continue; /* Unavailable session or home evidence does not prove exit. */ }
+          } else if (!terminalEnded) continue;
+          if (signal.aborted) return;
+          if (p.role === 'agent') ended.set(p.id, p.revision);
+          else removed.push(p);
         }
       })); } finally { clearTimeout(timer); }
     }
-    if (removed.length || state.presentations.some(p => p.visibility === 'ended')) await ports.store.update(current => prunePaneHistory(current, removed));
+    if (ended.size) await ports.store.update(current => ({ ...current, presentations: current.presentations.map(p =>
+      ended.get(p.id) === p.revision ? { ...p, visibility: 'ended', revision: p.revision + 1 } : p) }));
+    if (ended.size || removed.length || state.presentations.some(p => p.visibility === 'ended')) await ports.store.update(current => prunePaneHistory(current, removed));
   }
   function kickRefresh() {
     if (!initialized || stopped || activeRequests || queuedRequests || refreshing || !refreshRequested) return;

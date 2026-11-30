@@ -51,7 +51,7 @@ it("keeps the existing cover when another adapter cannot be replaced", () => {
   const covering = new WeakSet<Component>();
   Object.defineProperty(tui, Symbol.for("spider.cover-transcript-images"), { value: covering });
   Object.defineProperty(tui, "compositeOverlays", { configurable: false, value: (lines: string[]) =>
-    covering.has(panel) ? lines.map(line => line.replace(/\x1b_G[^\x1b]*\x1b\\\\/gu, "")) : lines });
+    covering.has(panel) ? lines.map(line => line.replace(/\x1b_G[^\x1b]*\x1b\\/gu, "")) : lines });
   coverTranscript(tui as unknown as TUI, panel);
   expect(tui.compositeOverlays([image])).toEqual(["beforeafter"]);
 });

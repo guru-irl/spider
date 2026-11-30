@@ -42,12 +42,12 @@ function coveringOverlays(tui: TUI): WeakSet<Component> | undefined {
   let covering = raw[maskKey];
   if (!covering?.spiderAdapter) {
     if (!Object.isExtensible(raw) || !Array.isArray(raw.overlayStack) ||
-        typeof raw.compositeOverlays !== "function" || typeof raw.isOverlayVisible !== "function") return;
+        typeof raw.compositeOverlays !== "function" || typeof raw.isOverlayVisible !== "function") return covering;
     const descriptor = Object.getOwnPropertyDescriptor(raw, "compositeOverlays");
-    if (descriptor && !descriptor.configurable) return;
+    if (descriptor && !descriptor.configurable) return covering;
     const legacy = covering;
     covering ??= new WeakSet<Component>();
-    if (!Object.isExtensible(covering)) return;
+    if (!Object.isExtensible(covering) || (legacy && Object.getOwnPropertyDescriptor(covering, "has")?.configurable === false)) return covering;
     const composite = raw.compositeOverlays;
     const adapter: NonNullable<CoveringSet["spiderAdapter"]> = { run: () => [] };
     covering.spiderAdapter = adapter;

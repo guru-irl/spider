@@ -44,12 +44,17 @@ export function withProvisionConfiguration<T>(root: string, work: () => T | Prom
 }
 
 /** An enabled hub already has a journal. Missing evidence is not an empty revocation list. */
-export function assertProvisionPeerActive(root: string, machineId: string): void {
-  let revoked: boolean | undefined;
-  try { revoked = readPeerReservationDatabase(join(root, "roam", "journal.db"), db => isRevoked(db, machineId)); }
-  catch { throw new Error("provision-revocations-unverified"); }
+export function readProvisionRevocations(root: string, machineIds: readonly string[]): ReadonlySet<string> {
+  let revoked: ReadonlySet<string> | undefined;
+  try {
+    revoked = readPeerReservationDatabase(join(root, "roam", "journal.db"), db =>
+      new Set([...new Set(machineIds)].filter(id => isRevoked(db, id))));
+  } catch { throw new Error("provision-revocations-unverified"); }
   if (revoked === undefined) throw new Error("provision-revocations-unverified");
-  if (revoked) throw new Error("machine-revoked");
+  return revoked;
+}
+export function assertProvisionPeerActive(root: string, machineId: string): void {
+  if (readProvisionRevocations(root, [machineId]).has(machineId)) throw new Error("machine-revoked");
 }
 function assertCurrentEnrollment(root: string, saved: EnrollmentReservation): void {
   const config = readLocalIdentity(root), store = openPeerReservations(root);

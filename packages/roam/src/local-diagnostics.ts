@@ -44,7 +44,7 @@ import { publicationDiagnostics } from "./intercom-publication";
 import { formatRevocationGates } from "./cause-codes";
 import { inspectIntercomReadiness, intercomReadinessDiagnostics, validIntercomReadiness, type IntercomReadiness } from "./intercom-readiness";
 import { readPrivateBytes } from "./selected-files";
-import { readWithheldManagedRouteAliases } from "./peer-publication";
+import { PeerRouteJournalError, readWithheldManagedRouteAliases } from "./peer-publication";
 import { readV0Routes, type V0Routes } from "./relocate/intercom-routes";
 import { readManagedHome } from "./relocate/home";
 import { invalidStopRecordRows } from "./relocate/local-records";
@@ -564,6 +564,8 @@ export function localRelayDiagnostics(root: string, config: RoamConfig, atMs?: n
         reason: `managed-route-withheld:${alias}` }));
     }
   } catch (error) {
+    if (error instanceof PeerRouteJournalError) return [{ severity: "warning", repairCommand: null,
+      reason: "intercom-journal-unavailable: Cannot verify peer revocations. Inspect roam/journal.db." }];
     const absent = missing(error) && !existsSync(join(root, "roam", "intercom-v0.json"));
     return [{ severity: absent ? "info" : "warning", repairCommand: null, reason: absent
       ? "intercom-relay-config-missing: No local roam/intercom-v0.json."

@@ -20,6 +20,7 @@ import { getProvisionRemoteScript, UnsupportedProvisioningNodeError } from "../p
 import { readLocalIdentity } from "../runtime";
 import { readV0Routes } from "../relocate/intercom-routes";
 import * as registry from "@spider/herdr/sessions/registry";
+import { HerdrError } from "@spider/herdr/client/parse";
 import * as bytesClient from "../../../herdr/src/client/bytes";
 import * as coreClient from "../../../herdr/src/client/hc";
 import * as liveness from "../../../herdr/src/client/liveness";
@@ -305,6 +306,35 @@ it("prunes the completed source snapshot and safely replays without repacking", 
   expect(readFileSync(join(unrelated, "prune-done", "keep"), "utf8")).toBe("unrelated");
   expect(install).toHaveBeenCalledTimes(1);
 }, 5000);
+
+it.each(["success", "failed"] as const)("replays a saved %s enrollment without probing a disabled hub", async releaseReply => {
+  const f = enrollmentFixture(); f.remote.releaseReply = releaseReply;
+  const first = await f.run();
+  expect(first).toMatchObject({ code: releaseReply === "success" ? 0 : 1, operationId: "first-op" });
+  const config = JSON.parse(readFileSync(f.configFile, "utf8"));
+  writeFileSync(f.configFile, JSON.stringify({ ...config, enabled: false }));
+  f.remote.connected = false;
+  const before = f.journal.read("first-op"), actions = [...f.remote.actions];
+  const probes = vi.mocked(coreClient.invokeCli).mock.calls.length;
+  expect(await f.run({ ...f.request, yes: false, release: undefined, operationId: undefined })).toEqual(first);
+  expect(f.journal.read("first-op")).toEqual(before);
+  await expect(f.run({ ...f.request, enroll: { ...f.paths, node: "/home/demo/wrong-node" } }))
+    .resolves.toMatchObject({ code: 1, reason: "provision-enrollment-conflict" });
+  writeFileSync(f.release, "changed-release");
+  await expect(f.run()).resolves.toMatchObject({ code: 1, reason: "release-arguments-changed" });
+  f.forget(f.reservations.get(f.remote.alias)!.machineId);
+  await expect(f.run({ ...f.request, release: undefined })).resolves.toMatchObject({ code: 1, reason: "machine-revoked" });
+  expect(vi.mocked(coreClient.invokeCli).mock.calls).toHaveLength(probes);
+  expect(f.remote.actions).toEqual(actions);
+});
+
+it("does not start a new enrollment on a disabled hub", async () => {
+  const f = enrollmentFixture(), config = JSON.parse(readFileSync(f.configFile, "utf8"));
+  writeFileSync(f.configFile, JSON.stringify({ ...config, enabled: false }));
+  await expect(f.run()).resolves.toMatchObject({ code: 1, reason: "provision-enroll-requires-enabled-hub" });
+  expect(f.reservations.get(f.remote.alias)).toBeNull();
+  expect(vi.mocked(coreClient.invokeCli).mock.calls).toEqual([]);
+});
 
 it("a completed provisioning replay refuses newly observed pair state", async () => {
   const f = fixture(), agent = join(f.root, "agent"); mkdirSync(agent, { mode: 0o700 });
@@ -1204,6 +1234,64 @@ it.each(["MaC", "ALL", HUB])("refuses the reserved enrollment name %s before pro
   expect(vi.mocked(coreClient.invokeCli).mock.calls).toHaveLength(probes);
   expect(f.reservations.get(target)).toBeNull();
   expect(f.remote.actions).toEqual([]);
+});
+
+it("identifies a changed setup file without treating it as another enrollment", async () => {
+  const f = enrollmentFixture(); f.seedLegacyPeer();
+  await withProvisionConfiguration(f.root, () => f.reservations.importLegacy());
+  writeFileSync(f.reservationFile, `${readFileSync(f.reservationFile, "utf8")}\n`);
+  const next = f.addTarget("new-box", "new-core");
+  const result = await f.enroll(next, "next-op");
+  expect(result.envelope).toMatchObject({ code: 1, reason: "provision-reservation-import-conflict" });
+  expect(result.errors).toContain("roam/setup-peer.json");
+  expect(f.reservations.get(next.alias)).toBeNull();
+});
+
+it("enrolls despite a revoked unreserved peer that no longer has a Herdr route", async () => {
+  const f = enrollmentFixture(), old = { ...f.peer, alias: "forgotten-box" };
+  f.writePeers([old]); f.writeRoutes({ version: 1, sendTo: [old], acceptFrom: [] });
+  f.forget(old.machineId);
+  await expect(f.run()).resolves.toMatchObject({ code: 0 });
+  const config = readLocalIdentity(f.root);
+  expect(config.peers.map(peer => peer.alias)).toEqual([old.alias, f.remote.alias]);
+  expect(readV0Routes(f.root, config).sendTo.map(peer => peer.alias)).toEqual([f.remote.alias]);
+});
+
+it.each([
+  ["machine-not-found", 1, "provision-configured-peer-unavailable"],
+  ["machine-ambiguous", 1, "provision-configured-peer-unavailable"],
+  ["cli-timeout", 3, "provision-core-unverified"],
+] as const)("names a configured peer when its core observation fails with %s", async (fault, code, reason) => {
+  const f = enrollmentFixture(), old = { ...f.peer, alias: "existing-box" };
+  f.writePeers([old]);
+  const cli = vi.mocked(coreClient.invokeCli), invoke = cli.getMockImplementation()!;
+  let machineLists = 0;
+  cli.mockImplementation(async (...args) => {
+    if (args[1][0] === "machine" && ++machineLists === 2) {
+      if (fault === "cli-timeout") throw new HerdrError(fault, "fixture private error");
+      if (fault === "machine-ambiguous") return { machines: [
+        { name: old.alias, state: "connected", id: "old-core" }, { name: old.alias, state: "connected", id: "other-core" },
+      ] };
+      return { machines: [{ name: f.remote.alias, host: "build-box.example", target: "build-box.example",
+        state: "connected", id: f.remote.coreId }] };
+    }
+    return invoke(...args);
+  });
+  await expect(f.run()).resolves.toMatchObject({ code, reason });
+  const error = f.err.join("");
+  expect(error).toContain(old.alias);
+  if (code === 1) expect(error).toContain(fault);
+  expect(error).not.toContain("fixture private error");
+  expect(f.reservations.get(f.remote.alias)).toBeNull();
+  expect(f.remote.actions).toEqual([]);
+});
+
+it("names the exact removal command when enrollment selects a forgotten alias", async () => {
+  const f = enrollmentFixture(), saved = f.seedLegacyPeer();
+  f.forget(saved.machineId);
+  await expect(f.run({ ...f.request, target: saved.alias.toUpperCase() })).resolves.toMatchObject({ code: 1, reason: "machine-revoked" });
+  expect(f.err.join("")).toContain(`spider roam remove ${saved.alias} --from ${saved.machineId}`);
+  expect(vi.mocked(coreClient.invokeCli).mock.calls).toEqual([]);
 });
 
 it("refuses an occupied alias or an unavailable target before creating a reservation or staging a release", async () => {

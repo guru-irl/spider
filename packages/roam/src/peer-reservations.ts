@@ -32,6 +32,13 @@ export interface ProvisionAttemptBinding {
   operationId: string;
   installOperationId: string;
 }
+export class ConfiguredPeerCoreError extends Error {
+  constructor(readonly alias: string, readonly problem: "machine-not-found" | "machine-ambiguous" | "unverified" | "already-assigned") {
+    super(problem === "unverified" ? "provision-core-unverified" : problem === "already-assigned" ? "provision-enrollment-conflict"
+      : "provision-configured-peer-unavailable");
+  }
+}
+
 export interface PeerReservations {
   get(alias: string): EnrollmentReservation | null;
   list(): readonly EnrollmentReservation[];
@@ -202,8 +209,10 @@ function bind(db: Db, root: string, binding: ProvisionAttemptBinding, source: "n
 function assertAvailableCore(db: Db, hub: RoamConfig, routes: readonly Peer[], core: CoreFence,
     configuredCores: FreshEnrollmentRequest["configuredCores"]): void {
   const reservations = listRows(db, hub);
-  if (reservations.some(row => row.core.remote === core.remote)) throw conflict();
+  const assigned = reservations.find(row => row.core.remote === core.remote);
+  if (assigned) throw new ConfiguredPeerCoreError(assigned.alias, "already-assigned");
   for (const peer of [...hub.peers, ...routes]) {
+    if (isRevoked(db, peer.machineId)) continue;
     const matching = reservations.filter(row => matchesSlot(row, peer.alias, peer.machineId));
     if (matching.length) {
       if (matching.length !== 1 || matching[0].alias !== peer.alias || matching[0].machineId !== peer.machineId) throw conflict();
@@ -211,8 +220,8 @@ function assertAvailableCore(db: Db, hub: RoamConfig, routes: readonly Peer[], c
     }
     const observed = configuredCores?.filter(row => matchesSlot(row, peer.alias, peer.machineId));
     if (observed?.length !== 1 || observed[0].alias !== peer.alias || observed[0].machineId !== peer.machineId ||
-        !parseProvisionCore({ local: core.local, remote: observed[0].coreId })) throw new Error("provision-core-unverified");
-    if (observed[0].coreId === core.remote) throw conflict();
+        !parseProvisionCore({ local: core.local, remote: observed[0].coreId })) throw new ConfiguredPeerCoreError(peer.alias, "unverified");
+    if (observed[0].coreId === core.remote) throw new ConfiguredPeerCoreError(peer.alias, "already-assigned");
   }
 }
 function hasTable(db: Db, name: string): boolean {
@@ -226,7 +235,8 @@ function inspectLegacy(db: Db, root: string, hub: RoamConfig) {
     db.prepare("SELECT hub_machine_id,legacy_digest FROM roam_peer_reservation_import WHERE id=1").get() as
       { hub_machine_id: string; legacy_digest: string | null } | undefined : undefined;
   if (receipt) {
-    if (receipt.hub_machine_id !== hub.machineId || receipt.legacy_digest !== digest) throw conflict();
+    if (receipt.hub_machine_id !== hub.machineId) throw conflict();
+    if (bytes !== undefined && receipt.legacy_digest !== digest) throw new Error("provision-reservation-import-conflict");
     return null;
   }
   if (bytes === undefined) return { digest, saved: null };

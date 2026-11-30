@@ -8,6 +8,8 @@ import { parseV0AgentReply, parseV0AgentRequest, parseV0BrokerReply, parseV0Rela
 import type { LocalSessionInfo, RemoteSessionInfo } from "@spider/intercom/types";
 import { DEFAULT_LIMITS, type CallOptions, type Peer, type Transport } from "../contracts";
 import { main } from "../cli";
+import { openJournal } from "../journal";
+import { localRelayDiagnostics } from "../local-diagnostics";
 import { createV0Intercom, hasV0IntercomConfig } from "../relocate/intercom";
 import { readV0Routes } from "../relocate/intercom-routes";
 import { readLocalIdentity } from "../runtime";
@@ -873,6 +875,20 @@ describe("roaming v0 intercom", () => {
     }) });
     expect(await prepare({ to: "box/ben", from: alice, locals: [alice] })).toEqual({ kind: "refused", code: "invalid-config" });
     expect(exec).not.toHaveBeenCalled();
+  });
+
+  it("diagnoses an unreadable route journal without blaming the valid route file", async () => {
+    const f = paired(), file = join(f.sender.root, "roam", "journal.db");
+    openJournal(file);
+    const plan = await remotePlan(f.intercom), calls = f.calls.length;
+    chmodSync(file, 0o644);
+    const config = readLocalIdentity(f.sender.root);
+    expect(() => readV0Routes(f.sender.root, config)).toThrow("Cannot verify peer revocations");
+    expect(localRelayDiagnostics(f.sender.root, config)).toContainEqual(expect.objectContaining({ severity: "warning",
+      reason: expect.stringMatching(/^intercom-journal-unavailable: .*roam\/journal\.db/) }));
+    expect(await f.intercom.prepare({ to: "box/ben", from: alice, locals: [alice] })).toEqual({ kind: "refused", code: "unreachable" });
+    expect(await plan.send(message)).toEqual({ kind: "refused", code: "unreachable" });
+    expect(f.calls).toHaveLength(calls);
   });
 
   it("rejects unsafe v0 configuration without falling back to legacy routing", async () => {

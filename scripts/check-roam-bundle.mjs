@@ -10,7 +10,8 @@ const sameEntries = (found, expected) => found.length === expected.length && fou
 
 function checkImports(code, path) {
   const scanStarted = performance.now();
-  const tree = ts.createSourceFile(path, code, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+  // The visitor does not use node.parent and supplies the source file to getText.
+  const tree = ts.createSourceFile(path, code, ts.ScriptTarget.Latest, false, ts.ScriptKind.JS);
   if (tree.parseDiagnostics.length) throw new Error(`invalid roaming JavaScript: ${path}`);
   const visit = node => {
     if (ts.isStringLiteralLike(node) && node.text.trim() === "A runtime request file is required") {

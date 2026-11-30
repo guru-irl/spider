@@ -17,8 +17,8 @@ vi.mock("node:fs/promises", async importOriginal => {
   return { ...fs, async open(...args: Parameters<typeof fs.open>) {
     const handle = await fs.open(...args);
     if (typeof args[0] === "string" && pairScenarioOwnsPath(args[0])) {
-      const sync = handle.sync.bind(handle);
-      handle.sync = async () => { const start = performance.now(); try { return await sync(); } finally { syncStats.asyncMs += performance.now() - start; syncStats.asyncCount++; } };
+      // These test peers never restart. Keep writes and renames, not fsync.
+      handle.sync = async () => { syncStats.asyncCount++; };
     }
     return handle;
   } };

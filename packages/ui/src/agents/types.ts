@@ -5,6 +5,10 @@ import { SPIDER_BLUE } from "../accent-palette.js";
 
 export type AgentStatus = "queued" | "running" | "paused" | "done" | "failed" | "cancelled";
 
+export function isAgentActive(status: AgentStatus): boolean {
+  return status === "running" || status === "queued" || status === "paused";
+}
+
 /** An event read from run_events, distinct from an unpersisted bus notification. */
 export type StoredRunEvent = RunEvent & { id: number };
 
@@ -75,6 +79,11 @@ export function renderRoleAccent(theme: ThemeAdapter, role: string, text: string
   return theme.roleTint?.(color, text, strength) ?? theme.fg(strength < 0.5 ? "dim" : "accent", text);
 }
 
+export function renderRoleLabel(theme: ThemeAdapter, role: string, text = role): string {
+  const colored = renderRoleAccent(theme, role, text);
+  return theme.italic?.(colored) ?? colored;
+}
+
 export function agentGlyph(theme: ThemeAdapter): string {
   return icon(theme.iconStyle, "agent");
 }
@@ -88,12 +97,6 @@ export function activityText(theme: ThemeAdapter, text: string, isError: boolean
   return marker ? icon(theme.iconStyle, isError ? "failure" : "success") + text.slice(marker.length) : text;
 }
 
-export interface FooterModel {
-  visible: AgentSnapshot[];
-  overflow?: {
-    running: number; queued: number; paused: number; done: number; failed: number; cancelled: number; hidden: number;
-  };
-}
 export interface GridLayout { rows: number; cols: number; perPage: number; pages: number; page: number; }
 export interface LineChange { index: number; line: string; }
 export interface LineDiff { changed: LineChange[]; removedFrom?: number; lengthChanged: boolean; }

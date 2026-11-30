@@ -1,5 +1,5 @@
 import type { AgentSnapshot, HandoffEdge, RunEvent, RunRow, RunSource, RunCostFormatter, StoredRunEvent } from "./types";
-import { orderFooterAgents } from "./footer-model";
+import { isAgentActive } from "./types";
 
 const RETENTION_MS = 10_000;
 const TAIL_CAP = 20;
@@ -63,8 +63,6 @@ export class AgentStore {
   private listeners = new Set<Listener>();
   private off?: () => void;
   private now: () => number;
-  private selecting = false;
-  private sel = 0;
 
   constructor(private src: RunSource, now: () => number = Date.now, private formatRunCost?: RunCostFormatter) { this.now = now; }
 
@@ -78,15 +76,14 @@ export class AgentStore {
   onChange(fn: Listener): () => void { this.listeners.add(fn); return () => this.listeners.delete(fn); }
 
   snapshot(): AgentSnapshot[] {
-    this.evict();
-    // Pinned agents float to the top (stable within group), so they stay visible in the
-    // footer's limited window and at the head of the grid list.
+    this.expireFinished();
+    // Pinned agents float to the top in lists that use snapshot order.
     const all = [...this.agents.values()];
     return all.sort((a, b) => (this.pins.has(b.runId) ? 1 : 0) - (this.pins.has(a.runId) ? 1 : 0));
   }
 
   /** Pin state is session-lived (survives grid close/reopen) and exempts a run from
-   *  retention eviction, so a pinned agent stays in the footer + grid after it finishes. */
+   *  retention eviction, so a pinned agent stays in the session's lists after it finishes. */
   togglePin(id: string): boolean { if (this.pins.has(id)) { this.pins.delete(id); this.emit(); return false; } this.pins.add(id); this.emit(); return true; }
   isPinned(id: string): boolean { return this.pins.has(id); }
   pinnedIds(): string[] { return [...this.pins]; }
@@ -103,33 +100,11 @@ export class AgentStore {
 
   edges(): HandoffEdge[] { return this.handoffs; }
 
-  /** Footer selection (/agents or alt+shift+up): the footer widget itself renders a ▸ cursor on the
-   *  selected row while a key-capturing overlay drives the index — so the footer stays put
-   *  (the chat/editor never move). Selection follows the footer's display order. */
-  beginSelect(): void { const n = this.snapshot().length; if (n === 0) return; this.selecting = true; if (this.sel < 0 || this.sel >= n) this.sel = 0; this.emit(); }
-  endSelect(): void { this.selecting = false; this.emit(); }
-  isSelecting(): boolean { return this.selecting; }
-  moveSelect(delta: number): void {
-    if (!this.selecting) return;
-    const n = this.snapshot().length;
-    if (n === 0) { this.sel = 0; return; }
-    this.sel = Math.min(this.sel, n - 1);
-    // Wrap around: up from the top row lands on the bottom, and vice-versa.
-    this.sel = (((this.sel + delta) % n) + n) % n;
-    this.emit();
-  }
-  selectedRunId(): string | undefined {
-    if (!this.selecting) return undefined;
-    const agents = orderFooterAgents(this.snapshot());
-    this.sel = Math.max(0, Math.min(this.sel, agents.length - 1));
-    return agents[this.sel]?.runId;
-  }
-
   /** Full chronological event log for one run (assistant text + tool calls/results). */
   events(runId: string): StoredRunEvent[] { return this.src.listEvents?.(runId) ?? []; }
 
-  hasRunning(): boolean {
-    for (const a of this.agents.values()) if (a.status === "running" || a.status === "queued") return true;
+  hasActive(): boolean {
+    for (const agent of this.agents.values()) if (isAgentActive(agent.status)) return true;
     return false;
   }
 
@@ -167,13 +142,15 @@ export class AgentStore {
     this.emit();
   }
 
-  private evict(): void {
+  /** Drop expired rows and tell a live view whether it needs to repaint. */
+  expireFinished(): boolean {
+    const before = this.agents.size;
     const cutoff = this.now() - RETENTION_MS;
     for (const [id, a] of this.agents) {
       if (this.pins.has(id)) continue; // pinned runs are never evicted
-      const finished = a.status === "done" || a.status === "failed" || a.status === "cancelled";
-      if (finished && a.endedAt !== undefined && a.endedAt < cutoff) this.agents.delete(id);
+      if (!isAgentActive(a.status) && a.endedAt !== undefined && a.endedAt < cutoff) this.agents.delete(id);
     }
+    return this.agents.size !== before;
   }
 
   private emit(): void { for (const fn of this.listeners) { try { fn(); } catch { /* isolate */ } } }

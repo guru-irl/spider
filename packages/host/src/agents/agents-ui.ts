@@ -1,7 +1,7 @@
 // packages/host/src/agents/agents-ui.ts
 import type { Db } from "@spider/db-core";
-import { Key, matchesKey, type Component as PiComponent, type OverlayHandle, type TUI, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
-import { AgentStore, AgentFooter, AgentDetail, coverTranscript, prepareTranscriptCover, type AgentActions, type DockLink, type IconStyle, type RunCostFormatter } from "@spider/ui";
+import type { Component as PiComponent, OverlayHandle, TUI, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
+import { AgentStore, AgentFooter, AgentDetail, AgentsTable, coverTranscript, FULLSCREEN_READER_OVERLAY, prepareTranscriptCover, type AgentActions, type DockLink, type IconStyle, type RunCostFormatter } from "@spider/ui";
 import { createRunSource } from "./run-source";
 import { startDetailRefresh } from "./detail-refresh";
 import { GEOMETRY_WAITING, installPiDockGeometry, type DockGeometryAdapter } from "./pi-dock-geometry";
@@ -64,9 +64,9 @@ export function registerAgentsUI(pi: HostPi): AgentsUIRegistration {
     if (!current) throw new Error("Spider agents view is unavailable in this session.");
     await current();
   };
-  pi.registerCommand?.("agents", { description: "Open the spider agents selector", handler: open });
+  pi.registerCommand?.("agents", { description: "Open the Spider agents table", handler: open });
   try {
-    pi.registerShortcut?.("alt+shift+up", { description: "Open the spider agents selector", handler: open });
+    pi.registerShortcut?.("alt+shift+up", { description: "Open the Spider agents table", handler: open });
   } catch { /* the command remains available */ }
   return {
     open,
@@ -104,46 +104,8 @@ function watchOverlayRemoval(tui: TUI, onRemoval: () => void): () => void {
   } catch { notify = undefined; return () => {}; }
 }
 
-/** One footer ticker supplies elapsed-time repaints to both the list and an open detail. */
-function selfTick(tui: unknown, store: AgentStore): () => void {
-  const rr = () => (tui as { requestRender?: () => void }).requestRender?.();
-  const off = store.onChange(rr);
-  const timer = setInterval(() => { if (store.hasRunning()) rr(); }, 100);
-  (timer as unknown as { unref?: () => void }).unref?.();
-  return () => { clearInterval(timer); off(); };
-}
-
-export interface SelectorController {
-  moveSelect(delta: number): void;
-  drill(): void;
-  close(reason: "escape" | "interrupt"): void;
-  repaint(): void;
-}
-
-export interface OverlayComponent {
-  render(w: number): string[];
-  invalidate(): void;
-  handleInput(data: string): void;
-}
-
-/** The selector is a key sink; a separate overlay owns all detail input. */
-export function buildAgentsSelector(ctrl: SelectorController): OverlayComponent {
-  return {
-    render: () => [],
-    invalidate() {},
-    handleInput(data) {
-      if (matchesKey(data, Key.down)) ctrl.moveSelect(1);
-      else if (matchesKey(data, Key.up)) ctrl.moveSelect(-1);
-      else if (matchesKey(data, Key.enter)) ctrl.drill();
-      else if (matchesKey(data, Key.escape)) { ctrl.close("escape"); return; }
-      else if (matchesKey(data, Key.ctrl("c"))) { ctrl.close("interrupt"); return; }
-      ctrl.repaint();
-    },
-  };
-}
-
 type Phase = "opening" | "open" | "closed";
-type SelectorClose = "escape" | "interrupt" | "empty" | "shutdown";
+type TableClose = "escape" | "interrupt" | "shutdown";
 interface Interaction {
   phase: Phase;
   component?: PiComponent;
@@ -153,11 +115,10 @@ interface Interaction {
   doneCalled: boolean;
   untrack?: () => void;
 }
-interface SelectorInteraction extends Interaction {
+interface TableInteraction extends Interaction {
   tui?: TUI;
-  close?: SelectorClose;
+  close?: TableClose;
   compat?: string;
-  offEmpty?: () => void;
 }
 interface DetailInteraction extends Interaction {
   runId: string;
@@ -175,7 +136,7 @@ export function installAgentsUI(pi: HostPi, ctx: { ui: HostUi }, deps: Deps): ()
   let mounted = false;
   let disposed = false;
   let footerTui: TUI | undefined;
-  let selector: SelectorInteraction | undefined;
+  let table: TableInteraction | undefined;
   let detail: DetailInteraction | undefined;
   let geometry: DockGeometryAdapter | undefined;
   let offGeometry: (() => void) | undefined;
@@ -183,11 +144,11 @@ export function installAgentsUI(pi: HostPi, ctx: { ui: HostUi }, deps: Deps): ()
   let retirementPoll: ReturnType<typeof setInterval> | undefined;
   let retirementFallback: ReturnType<typeof setTimeout> | undefined;
   let checkQueued = false;
-  const repaint = () => (selector?.tui ?? footerTui)?.requestRender();
+  const repaint = () => (table?.tui ?? footerTui)?.requestRender();
 
   const syncWidget = () => {
     const active = !disposed && (
-      (deps.showFooter !== false && store.snapshot().length > 0) || Boolean(deps.decisionDock?.dockLinks().length)
+      (deps.showFooter !== false && store.hasActive()) || Boolean(deps.decisionDock?.dockLinks().length)
     );
     if (active && !mounted) {
       ctx.ui.setWidget(WIDGET, (tui: unknown, theme: unknown) => {
@@ -196,14 +157,14 @@ export function installAgentsUI(pi: HostPi, ctx: { ui: HostUi }, deps: Deps): ()
         prepareTranscriptCover(widgetTui);
         const footer = new AgentFooter(store, piTheme(theme as never, deps.iconStyle, deps.spiderGlyphs, deps.modelName), {
           showAgents: deps.showFooter !== false,
+          openAgents: () => { void openOverlay(); },
           decisionLinks: deps.decisionDock ? () => deps.decisionDock!.dockLinks() : undefined,
         });
-        const stop = selfTick(tui, store);
         return {
           render: (width: number) => footer.render(width),
           invalidate: () => footer.invalidate(),
           handleMouse: (event: TuiMouseEvent) => footer.handleMouse(event),
-          dispose: () => { stop(); if (footerTui === widgetTui) footerTui = undefined; },
+          dispose: () => { if (footerTui === widgetTui) footerTui = undefined; },
         };
       }, { placement: "aboveEditor" });
       mounted = true;
@@ -214,14 +175,14 @@ export function installAgentsUI(pi: HostPi, ctx: { ui: HostUi }, deps: Deps): ()
   };
 
   const releaseGeometry = (force = false) => {
-    if (!force && (selector || detail)) return;
+    if (!force && (table || detail)) return;
     if (retirementPoll) clearInterval(retirementPoll);
     if (retirementFallback) clearTimeout(retirementFallback);
     retirementPoll = undefined; retirementFallback = undefined;
     offGeometry?.(); offGeometry = undefined;
     stopOverlayWatch?.(); stopOverlayWatch = undefined;
     geometry?.dispose();
-    if (!selector && !detail) geometry = undefined;
+    if (!table && !detail) geometry = undefined;
   };
   const notifyDetail = (state: DetailInteraction, text: string) => {
     if (state.notified) return;
@@ -237,7 +198,7 @@ export function installAgentsUI(pi: HostPi, ctx: { ui: HostUi }, deps: Deps): ()
     if (!geometry) return;
     offGeometry?.(); offGeometry = undefined;
     geometry.retire();
-    if (!selector && !detail) { releaseGeometry(); return; }
+    if (!table && !detail) { releaseGeometry(); return; }
     if (retirementFallback) return;
     retirementPoll = setInterval(requestCheck, RETIRED_CHECK_MS);
     retirementFallback = setTimeout(() => releaseGeometry(true), RETIRED_RELEASE_MS);
@@ -252,18 +213,15 @@ export function installAgentsUI(pi: HostPi, ctx: { ui: HostUi }, deps: Deps): ()
     state.stopRefresh?.(); state.stopRefresh = undefined;
     state.view?.dispose(); state.view = undefined;
     if (detail === state) detail = undefined;
-    if (selector && !disposed && store.snapshot().length === 0 && !selector.close) selector.close = "empty";
     releaseGeometry();
     requestCheck();
   };
-  const cleanupSelector = (state: SelectorInteraction) => {
+  const cleanupTable = (state: TableInteraction) => {
     if (state.phase === "closed") return;
     state.phase = "closed";
     state.handle = undefined;
-    state.offEmpty?.(); state.offEmpty = undefined;
     state.untrack?.(); state.untrack = undefined;
-    if (selector === state) selector = undefined;
-    store.endSelect();
+    if (table === state) table = undefined;
     releaseGeometry();
     repaint();
   };
@@ -274,7 +232,7 @@ export function installAgentsUI(pi: HostPi, ctx: { ui: HostUi }, deps: Deps): ()
     catch {
       // Pi can throw while consulting a foreign visibility callback during focus restoration.
       if (handle.isFocused()) {
-        try { selector?.tui?.setFocus(state.preFocus ?? null); } catch { /* host focus is unavailable */ }
+        try { table?.tui?.setFocus(state.preFocus ?? null); } catch { /* host focus is unavailable */ }
       }
     }
   };
@@ -297,15 +255,15 @@ export function installAgentsUI(pi: HostPi, ctx: { ui: HostUi }, deps: Deps): ()
         currentDetail.done();
       } else hideClosing(currentDetail);
     }
-    const currentSelector = selector;
-    if (currentSelector?.close && currentSelector.phase === "open" && !currentSelector.doneCalled && currentSelector.done) {
-      if (currentSelector.compat) {
-        if (!detail) { currentSelector.doneCalled = true; currentSelector.done(); }
-      } else if (currentSelector.component && geometry) {
-        if (!detail && geometry.isTop(currentSelector.component)) {
-          currentSelector.doneCalled = true;
-          currentSelector.done();
-        } else if (!geometry.isTop(currentSelector.component)) hideClosing(currentSelector);
+    const currentTable = table;
+    if (currentTable?.close && currentTable.phase === "open" && !currentTable.doneCalled && currentTable.done) {
+      if (currentTable.compat) {
+        if (!detail) { currentTable.doneCalled = true; currentTable.done(); }
+      } else if (currentTable.component && geometry) {
+        if (!detail && geometry.isTop(currentTable.component)) {
+          currentTable.doneCalled = true;
+          currentTable.done();
+        } else if (!geometry.isTop(currentTable.component)) hideClosing(currentTable);
       }
     }
   };
@@ -313,33 +271,31 @@ export function installAgentsUI(pi: HostPi, ctx: { ui: HostUi }, deps: Deps): ()
     if (state.phase !== "opening") return;
     state.handle = handle;
     state.phase = "open";
-    const closing = state === detail ? detail?.close ?? true : state === selector ? !!selector?.close : true;
-    if (!disposed && !closing && (state === selector && selector?.compat ||
+    const closing = state === detail ? detail?.close ?? true : state === table ? !!table?.close : true;
+    if (!disposed && !closing && (state === table && table?.compat ||
         (state.component && geometry?.isTop(state.component)))) handle.focus();
     requestCheck();
   };
-  const closeSelector = (reason: "escape" | "interrupt") => {
-    if (!selector) return;
-    if (selector.compat && selector.done && !selector.doneCalled) {
-      selector.doneCalled = true;
-      selector.done();
+  const closeTable = (reason: "escape" | "interrupt") => {
+    if (!table) return;
+    if (table.compat && table.done && !table.doneCalled) {
+      table.doneCalled = true;
+      table.done();
       return;
     }
     if (detail) {
       detail.close = true;
-      if (reason === "interrupt") selector.close = "interrupt";
-    } else selector.close = reason;
+      if (reason === "interrupt") table.close = "interrupt";
+    } else table.close = reason;
     requestCheck();
   };
 
-  const openDetail = () => {
-    if (disposed || !selector || detail) return;
-    if (selector.compat) {
-      ctx.ui.notify(compatibilityNotice(selector.compat, deps.piVersion), "info");
+  const openDetail = (runId: string) => {
+    if (disposed || !table || table.close || detail) return;
+    if (table.compat) {
+      ctx.ui.notify(compatibilityNotice(table.compat, deps.piVersion), "info");
       return;
     }
-    const runId = store.selectedRunId();
-    if (!runId) return;
     const reading = geometry?.read();
     if (!reading || reading.kind !== "ready") {
       ctx.ui.notify("Agent detail unavailable: terminal geometry could not be measured", "info");
@@ -366,7 +322,7 @@ export function installAgentsUI(pi: HostPi, ctx: { ui: HostUi }, deps: Deps): ()
         });
         state.view = view;
         view.onBack(target => {
-          if (target === "chat" && selector) selector.close = "interrupt";
+          if (target === "chat" && table) table.close = "interrupt";
           if (target === "size") notifyDetail(state, "Agent detail needs a larger terminal");
           state.close = true;
           requestCheck();
@@ -429,19 +385,12 @@ export function installAgentsUI(pi: HostPi, ctx: { ui: HostUi }, deps: Deps): ()
     }
   };
 
-  const offChange = store.onChange(syncWidget);
-  const offDock = deps.decisionDock?.subscribe(() => { syncWidget(); repaint(); });
-  syncWidget();
-
   const openOverlay = async () => {
-    if (disposed || selector) return;
-    if (deps.showFooter === false) { ctx.ui.notify("Spider agents footer is disabled (ui.footer)", "info"); return; }
-    if (store.snapshot().length === 0) { ctx.ui.notify("No active spider agents", "info"); return; }
-    const state: SelectorInteraction = { phase: "opening", doneCalled: false };
-    selector = state;
-    store.beginSelect();
+    if (disposed || table) return;
+    const state: TableInteraction = { phase: "opening", doneCalled: false };
+    table = state;
     try {
-      await ctx.ui.custom<void>((tui, _theme, _kb, done) => {
+      await ctx.ui.custom<void>((tui, theme, _kb, done) => {
         state.tui = tui as TUI;
         state.done = () => done();
         prepareTranscriptCover(state.tui); // The active renderer may have changed since the widget mounted.
@@ -455,48 +404,49 @@ export function installAgentsUI(pi: HostPi, ctx: { ui: HostUi }, deps: Deps): ()
           offGeometry = geometry.onChange(requestCheck);
           stopOverlayWatch = watchOverlayRemoval(state.tui, () => { if (disposed) requestCheck(); });
         }
-        if (!disposed) {
-          state.offEmpty = store.onChange(() => {
-            if (store.snapshot().length === 0) {
-              if (compat && !state.doneCalled) { state.doneCalled = true; done(); }
-              else if (!compat) {
-                if (!state.close) state.close = "empty";
-                requestCheck();
-              }
-            } else if (state.close === "empty") state.close = undefined;
-          });
-          if (store.snapshot().length === 0 && !state.close) state.close = "empty";
-        }
-        const ctrl: SelectorController = {
-          moveSelect: delta => { if (!disposed) store.moveSelect(delta); },
+        const terminal = state.tui;
+        const view = new AgentsTable(store, {
+          theme: piTheme(theme as never, deps.iconStyle, deps.spiderGlyphs, deps.modelName),
+          height: () => terminal.terminal.rows,
+          requestRender: repaint,
           drill: openDetail,
-          close: closeSelector,
-          repaint,
-        };
-        const sink = buildAgentsSelector(ctrl);
+          close: closeTable,
+          formatRunCost: deps.formatRunCost,
+        });
         const component: PiComponent & { dispose(): void } = {
-          render: width => sink.render(width),
-          invalidate: () => sink.invalidate(),
-          handleInput: data => { if (!disposed) sink.handleInput(data); },
-          dispose: () => cleanupSelector(state),
+          // Preserve the existing detail layout over the chat and reveal the table again on Esc.
+          render: width => disposed || (detail?.handle && !detail.handle.isHidden()) ? [] : view.render(width),
+          invalidate: () => view.invalidate(),
+          handleInput: data => { if (!disposed) view.handleInput(data); },
+          handleMouse: event => !disposed && !detail ? view.handleMouse(event) : undefined,
+          dispose: () => cleanupTable(state),
         };
         state.component = component;
         if (!compat) {
           if (disposed) retireGeometry();
-          else state.untrack = geometry?.track(component);
+          else state.untrack = geometry?.track(component, "table");
         }
-        return component;
+        return coverTranscript(terminal, component);
       }, {
-        overlay: true,
-        overlayOptions: { anchor: "bottom-left", width: 1, maxHeight: 1 },
+        ...FULLSCREEN_READER_OVERLAY,
         onHandle: (handle: OverlayHandle) => onHandle(state, handle),
       });
     } catch {
       if (!disposed) ctx.ui.notify("Spider agents unavailable: terminal geometry could not be measured", "info");
     } finally {
-      if (selector === state && state.phase !== "closed") cleanupSelector(state);
+      if (table === state && state.phase !== "closed") cleanupTable(state);
     }
   };
+
+  const onChange = () => { syncWidget(); repaint(); };
+  const offChange = store.onChange(onChange);
+  const offDock = deps.decisionDock?.subscribe(onChange);
+  syncWidget();
+  // One ticker covers the running mark and elapsed time, and lets the table observe retention expiry.
+  const ticker = setInterval(() => {
+    if ((mounted || table) && (store.hasActive() || (table && !detail && store.expireFinished()))) repaint();
+  }, 100);
+  ticker.unref();
 
   const registration = deps.registration ?? registerAgentsUI(pi);
   const deactivate = registration.activate(openOverlay);
@@ -504,15 +454,14 @@ export function installAgentsUI(pi: HostPi, ctx: { ui: HostUi }, deps: Deps): ()
     if (disposed) return;
     disposed = true;
     deactivate(); offChange(); offDock?.(); store.stop();
-    selector?.offEmpty?.();
-    if (selector) selector.offEmpty = undefined;
+    clearInterval(ticker);
     if (mounted) { ctx.ui.setWidget(WIDGET, undefined); mounted = false; }
     if (detail) {
       detail.stopRefresh?.(); detail.stopRefresh = undefined;
       detail.view?.dispose(); detail.view = undefined;
       detail.close = true;
     }
-    if (selector) selector.close = "shutdown";
+    if (table) table.close = "shutdown";
     retireGeometry();
     requestCheck();
     releaseGeometry();

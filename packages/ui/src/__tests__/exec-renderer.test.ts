@@ -68,8 +68,8 @@ describe("exec renderer", () => {
     const commands = Array.from({ length: 8 }, (_, i) => `echo line ${i + 1}`);
     const lines = renderExecCall({ kind: "batch", commands }, { theme: id, width: 40, expanded });
     expect(lines[0]).toBe(" ◆  batch");
-    expect(lines.slice(1)).toEqual(expanded ? commands.map(command => `    ${command}`)
-      : ["    echo line 1", "    echo line 2", "    … +6 more lines"]);
+    expect(lines.slice(1)).toEqual(expanded ? commands.map(command => ` $  ${command}`)
+      : [" $  echo line 1", " $  echo line 2", "    … +6 more lines"]);
     expect(lines.every(line => visibleWidth(line) <= 40)).toBe(true);
   });
   it("result body carries ✓/exit/lines and the indexed note — but NOT a repeated 🕸 spider header", () => {
@@ -103,7 +103,7 @@ describe("exec renderer", () => {
       expect(output).not.toContain("echo done");
     }
     const call = renderExecCall(details, { theme: id, width: 60, expanded: true });
-    expect(call.slice(1)).toEqual(["    cd /x", "    npm test", "    echo done"]);
+    expect(call.slice(1)).toEqual([" $  cd /x", "    npm test", "    echo done"]);
   });
 
   it("a detached result never renders exit 0 / ✓ — it shows detached/exit unknown plus the log and receipt paths", () => {

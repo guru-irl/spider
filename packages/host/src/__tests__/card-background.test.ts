@@ -116,10 +116,10 @@ describe("card background through the right edge", () => {
     expect(failed.at(-1)).toBe(`${distinct.fg("dim", "▘")}\x1b[38;5;162m${"▀".repeat(29)}\x1b[39m`);
     checkCard(failed, 30, backgrounds.toolErrorBg);
     for (const [severity, marker, token] of [
-      ["blocked", "× blocked", "toolErrorBg"],
-      ["question", "? question", "toolPendingBg"],
-      ["warning", "▲ warning", "toolPendingBg"],
-      ["unexpected", "▲ warning", "toolPendingBg"],
+      ["blocked", "×  blocked", "toolErrorBg"],
+      ["question", "?  question", "toolPendingBg"],
+      ["warning", "▲  warning", "toolPendingBg"],
+      ["unexpected", "▲  warning", "toolPendingBg"],
     ]) {
       const message = { details: { runId: "beb58fc6-193f-4247-bb38-c59612f6985d", severity, name: "tia-3", agent: "worker", summary: "short" } };
       const rows = renderEscalationMessage(message, {}, distinct).render(80);
@@ -170,8 +170,8 @@ describe("card background through the right edge", () => {
       checkCard(rows, width);
       const text = rows.map((row) => stripTerminalSequences(row).replace(/^▌/u, "").trim());
       expect(text[2]).toBe("");
-      expect(text[3]).toMatch(/^▲ warning · /u);
-      const body = text.slice(3, -1).join(" ").replace(/^▲ warning · /u, "");
+      expect(text[3]).toMatch(/^▲  warning · /u);
+      const body = text.slice(3, -1).join(" ").replace(/^▲  warning · /u, "");
       expect(body.replace(/\s+/gu, " ").trim()).toBe(summary.replace(/\s+/gu, " "));
       expect(text.join("\n")).not.toContain("identifier-");
     }
@@ -182,7 +182,7 @@ describe("card background through the right edge", () => {
     const rows = renderEscalationMessage({ details: { runId: "id", severity: "question", name: "worker", summary } }, {}, theme).render(width);
     checkCard(rows, width);
     const visible = rows.map((row) => row.replace(/\x1b\[[0-9;]*m/g, "").replace(/^▌/u, "").trim());
-    const body = visible.slice(3, -1).join("").replace(/^\? question · /u, "");
+    const body = visible.slice(3, -1).join("").replace(/^\?  question · /u, "");
     expect(body).toBe(summary);
   });
 

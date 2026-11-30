@@ -1,11 +1,12 @@
 import { createHalfBox } from "./input-band/box.js";
-import { isShippedToolCard, renderCardTitle } from "./input-band/card-title.js";
+import { cardTitleSeparator, isShippedToolCard, renderCardTitle } from "./input-band/card-title.js";
+import { cleanTargetLabel, type SessionTargetName } from "./intercom-session-names.js";
 import { withClickExpansion } from "./message-click-expansion.js";
 import type { ExtensionAPI, MessageRenderer, Theme } from "@earendil-works/pi-coding-agent";
-import { Text, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component } from "@earendil-works/pi-tui";
+import { truncateToWidth, wrapTextWithAnsi, type Component } from "@earendil-works/pi-tui";
 import { intercomTerminalText } from "@spider/intercom/terminal-text";
 import type { Message, SessionInfo } from "@spider/intercom/types";
-import { cardDetailIndent, fitResultLines, flushLeft, icon, type IconStyle } from "@spider/ui";
+import { cardDetailIndent, cardMarker, fitResultLines, flushLeft, icon, type IconStyle } from "@spider/ui";
 
 export { localMachineLabel } from "../../herdr/src/machine-label.js";
 
@@ -19,7 +20,7 @@ type IntercomCommand = "intercom" | "contact_supervisor";
 
 function callCard(
   command: IntercomCommand, args: Record<string, unknown>, theme: Theme,
-  style: IconStyle, supervisor: string | undefined,
+  style: IconStyle, supervisor: string | undefined, sessionTargetName?: SessionTargetName,
 ): Component {
   const action = command === "intercom"
     ? typeof args.action === "string" ? args.action : "intercom"
@@ -27,7 +28,8 @@ function callCard(
   const target = command === "intercom"
     ? typeof args.to === "string" ? args.to.trim() : undefined
     : supervisor;
-  let details = action + (target ? ` ${icon("text", "arrowRight")} ${target}` : "");
+  const targetLabel = target ? sessionTargetName?.(target) ?? cleanTargetLabel(target) : undefined;
+  let details = action + (targetLabel ? ` ${icon("text", "arrowRight")} ${targetLabel}` : "");
   const interview = args.interview && typeof args.interview === "object"
     ? args.interview as { title?: unknown } : undefined;
   if (command === "contact_supervisor" && typeof interview?.title === "string" && interview.title.trim()) {
@@ -37,7 +39,7 @@ function callCard(
   if (command === "intercom" && count) details += ` (${count} attachment${count === 1 ? "" : "s"})`;
   const preview = previewText(args.message);
   const { title, pill } = renderCardTitle(theme, command, command, style, { color: "dim", background: "toolPendingBg" });
-  const rows = [` ${title}${pill ? "" : " "}· ${theme.fg("muted", details)}`];
+  const rows = [` ${title}${cardTitleSeparator(pill)}${theme.fg("muted", details)}`];
   const indent = cardDetailIndent();
   if (preview) rows.push(indent + theme.fg("dim", preview));
   return { render: width => fitResultLines(rows, width, true, indent.length), invalidate() {} };
@@ -66,13 +68,34 @@ function routeFromDetails(details: ResultDetails | undefined) {
   return { alias, skips, suffix };
 }
 
+function nameReceiptTarget(text: string, action: string | undefined, target?: string, name?: string): string {
+  if (!target || !name || name === target) return text;
+  // Update only the generated heading, never mentions of the ID in a reply body.
+  const end = text.indexOf("\n");
+  const heading = end < 0 ? text : text.slice(0, end);
+  const tail = end < 0 ? "" : text.slice(end);
+  if (action === "ask" && heading === `Reply from ${target}:`) return `Reply from ${name}:${tail}`;
+  if (action === "send") {
+    for (const prefix of ["Message sent to ", "Reply sent to ", "Sent to "]) {
+      const address = prefix + target;
+      if (heading === address || heading.startsWith(address + " (")) {
+        return prefix + name + heading.slice(address.length) + tail;
+      }
+    }
+    const failed = `Message to "${target}" was not delivered:`;
+    if (heading.startsWith(failed)) return `Message to "${name}" was not delivered:${heading.slice(failed.length)}${tail}`;
+  }
+  return text;
+}
+
 function resultCard(
   command: IntercomCommand, result: ResultContent, partial: boolean, expanded: boolean,
   isError: boolean, action: string | undefined, theme: Theme, style: IconStyle,
+  target?: string, displayTarget?: string,
 ): Component {
   if (partial) {
-    const text = command === "intercom" ? " Intercom working..." : " Waiting for supervisor...";
-    return new Text(theme.fg("warning", text), 0, 0);
+    const text = command === "intercom" ? "Intercom working..." : "Waiting for supervisor...";
+    return { render: width => [truncateToWidth(cardDetailIndent() + theme.fg("warning", text), width, "…")], invalidate() {} };
   }
   const details = result.details as ResultDetails | undefined;
   const failed = isError || details?.error === true || details?.delivered === false;
@@ -85,7 +108,7 @@ function resultCard(
   let content = result.content?.find(item => item.type === "text" && typeof item.text === "string")?.text ?? "";
   const strippedRoute = route !== undefined && content.endsWith(route.suffix);
   if (strippedRoute) content = content.slice(0, -route.suffix.length);
-  content = intercomTerminalText(content).replace(/\*\*/g, "");
+  content = nameReceiptTarget(intercomTerminalText(content).replace(/\*\*/g, ""), action, target, displayTarget);
   if (!expanded) {
     // Change the display copy only; the original result remains model-facing.
     content = content.replace(/(^|[ \t]+)\(ID [^)]+\)([ \t]*)/gm, (_match, before: string, after: string) => before && after ? " " : "");
@@ -105,10 +128,10 @@ function resultCard(
       }).join("\n");
     }
   }
-  const marker = icon(style, role);
-  const indent = " ".repeat(visibleWidth(` ${marker} `));
+  const marker = cardMarker(theme.fg(color, icon(style, role)));
+  const indent = cardDetailIndent();
   const rows = content.split("\n").map((line, index) => index === 0
-    ? ` ${theme.fg(color, `${marker} `)}${theme.fg(failed ? "error" : "text", line)}`
+    ? `${marker}${theme.fg(failed ? "error" : "text", line)}`
     : `${indent}${theme.fg(failed ? "error" : "text", line)}`);
   if (strippedRoute && route?.alias) {
     rows.push(indent + theme.fg("dim", `${icon(style, "arrowRight")} ${failed ? "tried" : routeVerb} via ${intercomTerminalText(route.alias)}`));
@@ -144,7 +167,7 @@ class IncomingIntercomCard implements Component {
     const machine = from.remote ? from.machineAlias : this.localMachineName;
     const { title, pill } = renderCardTitle(this.theme, "intercom", "intercom", this.style, { color: "dim", background: "customMessageBg" });
     const subject = this.theme.fg("muted", intercomTerminalText(`from ${sender} · ${machine}`));
-    const lines = [truncateToWidth(`${title}${pill ? "" : " "}· ${subject}`, width, "")];
+    const lines = [truncateToWidth(`${title}${cardTitleSeparator(pill)}${subject}`, width, "")];
     if (this.collapsed) {
       this.collapsedPreview ??= this.bodyText.replace(/\s+/g, " ").trim();
       lines.push(truncateToWidth(prefix + this.theme.fg("text", this.collapsedPreview), width, ""));
@@ -175,7 +198,7 @@ type RegisteredTool = Parameters<ExtensionAPI["registerTool"]>[0];
 const INCOMING_MESSAGE_TYPE = "intercom_message";
 
 /** Replace only presentation hooks; the fork keeps its execute and result objects. */
-export function withIntercomCards(pi: ExtensionAPI, iconStyle: () => IconStyle, localMachineName: string): ExtensionAPI {
+export function withIntercomCards(pi: ExtensionAPI, iconStyle: () => IconStyle, localMachineName: string, sessionTargetName?: SessionTargetName): ExtensionAPI {
   // Pi restores saved messages before session_start on reload. The fork starts later.
   pi.registerMessageRenderer?.(INCOMING_MESSAGE_TYPE, withClickExpansion((message, options, theme) => {
     const details = message.details as IncomingDetails | undefined;
@@ -194,13 +217,14 @@ export function withIntercomCards(pi: ExtensionAPI, iconStyle: () => IconStyle, 
         ...tool,
         renderCall: (args, theme) => {
           const params = args && typeof args === "object" ? args as Record<string, unknown> : {};
-          return flushLeft(callCard(command, params, theme, iconStyle(), supervisor));
+          return flushLeft(callCard(command, params, theme, iconStyle(), supervisor, sessionTargetName));
         },
         renderResult: (result, options, theme, context) => {
           const args = context.args as Record<string, unknown> | undefined;
           const action = typeof args?.action === "string" ? args.action : undefined;
+          const to = typeof args?.to === "string" ? args.to.trim() : undefined;
           return flushLeft(resultCard(command, result, options.isPartial, context.expanded ?? options.expanded,
-            context.isError, action, theme, iconStyle()));
+            context.isError, action, theme, iconStyle(), to, to ? sessionTargetName?.(to) : undefined));
         },
       };
       return target.registerTool(wrapped);

@@ -22,15 +22,15 @@ describe("render-result exec/index wiring (Phase 8)", () => {
     const args = { action: "exec", code: commands.join("\n") };
     const call = renderSpiderCall(args, theme, { expanded }).render(80);
     const result = renderSpiderResult({ details: { stdout: "ready", exitCode: 0 } }, { expanded }, theme, { args }).render(80);
-    const callRows = expanded ? commands.map(command => `    ${command}`) : ["    echo line 1", "    echo line 2", "    … +6 more lines"];
-    expect([...call, ...result]).toEqual([" $  exec", ...callRows, "", " ✓ exit 0 · 1 line", "    ready"]);
+    const callRows = expanded ? commands.map((command, i) => `${i === 0 ? " $  " : "    "}${command}`) : [" $  echo line 1", "    echo line 2", "    … +6 more lines"];
+    expect([...call, ...result]).toEqual([" ◆  exec", ...callRows, "", " ✓  exit 0 · 1 line", "    ready"]);
   });
 
   it("puts the result directly below a call with no command details", () => {
     const args = { action: "batch", commands: [] };
     const call = renderSpiderCall(args, theme, {}).render(80);
     const result = renderSpiderResult({ details: [] }, {}, theme, { args }).render(80);
-    expect([...call, ...result]).toEqual([" ◆  batch", " ● no commands · 0 lines"]);
+    expect([...call, ...result]).toEqual([" ◆  batch", " ●  no commands · 0 lines"]);
   });
 
   it("aligns details under the title for memory content", () => {
@@ -67,21 +67,21 @@ describe("render-result exec/index wiring (Phase 8)", () => {
       expect(rows.every((row) => visibleWidth(row) <= 80), name).toBe(true);
       expect(rows.some((row) => visible(row).endsWith("…")), name).toBe(true);
     }
-    expect(visible(run[1])).toBe("    ↳ " + "x".repeat(74));
+    expect(visible(run[1])).toBe(" ↳  " + "x".repeat(76));
     expect(run.filter((row) => visible(row).endsWith("…"))).toHaveLength(2);
     expect(run.filter((row) => visible(row).endsWith("…")).map((row) => visible(row))).toEqual([
-      "      " + "x".repeat(73) + "…",
-      "    ↑ " + "x".repeat(73) + "…",
+      "    " + "x".repeat(75) + "…",
+      " ↑  " + "x".repeat(75) + "…",
     ]);
-    expect(fallback.map(visible)).toEqual([" " + "x".repeat(78) + "…"]);
+    expect(fallback.map(visible)).toEqual(["    " + "x".repeat(75) + "…"]);
     expect(visible(memory.at(-1) ?? "")).toBe("    " + "x".repeat(75) + "…");
   });
 
   it.each([
-    ["models set", { ok: true, role: "worker", ref: "x".repeat(200) }, { command: "models" }, " ✓ set worker → "],
-    ["models cleared", { ok: true, cleared: true, role: "x".repeat(200) }, { command: "models" }, " ✓ clear "],
+    ["models set", { ok: true, role: "worker", ref: "x".repeat(200) }, { command: "models" }, " ✓  set worker → "],
+    ["models cleared", { ok: true, cleared: true, role: "x".repeat(200) }, { command: "models" }, " ✓  clear "],
     ["models shadow", { ok: true, role: "worker", ref: "ok", shadowedBy: { ref: "x".repeat(200), file: "local" } }, { command: "models" }, "    This worktree overrides it with "],
-    ["config set", { ok: true, key: "option", value: "x".repeat(200) }, { command: "config" }, " ✓ set option → "],
+    ["config set", { ok: true, key: "option", value: "x".repeat(200) }, { command: "config" }, " ✓  set option → "],
     ["config errors", { config: {}, errors: ["x".repeat(200)] }, { command: "config" }, "    x"],
     ["memory status content", { entries: [{ category: "insight", content: "x".repeat(200) }] }, { command: "memory", sub: "status" }, "    x"],
   ] as const)("collapsed %s ends at width 80 with an ellipsis", (_name, details, args, prefix) => {
@@ -97,7 +97,7 @@ describe("render-result exec/index wiring (Phase 8)", () => {
     const raw = `\x1b[31m${"x".repeat(200)}\x1b[0m`;
     const rows = renderSpiderResult({ content: [{ type: "text", text: raw }] },
       { expanded: false }, theme, { args: { action: "unknown" } }).render(80);
-    expect(rows.map((row) => row.replace(/\x1b\[[0-9;]*m/g, ""))).toEqual([" " + "x".repeat(78) + "…"]);
+    expect(rows.map((row) => row.replace(/\x1b\[[0-9;]*m/g, ""))).toEqual(["    " + "x".repeat(75) + "…"]);
     expect(rows.join("")).not.toContain("\x1b[31m");
   });
 
@@ -250,7 +250,7 @@ describe("render-result exec/index wiring (Phase 8)", () => {
     const outputTheme = { ...theme, fg: (token: string, text: string) => token === "toolOutput" ? `\x1b[32m${text}\x1b[39m` : text };
     const rows = renderSpiderResult({ details: [{ kind: "content", title: "item", snippet: "x".repeat(180) }] },
       { expanded: true }, outputTheme, { args: { action: "search" } }).render(30);
-    const snippet = rows.filter(row => /^ {14}x/u.test(row.replace(/\x1b\[[0-9;]*m/g, "")));
+    const snippet = rows.filter(row => /^ {4}x/u.test(row.replace(/\x1b\[[0-9;]*m/g, "")));
     expect(snippet.length).toBeGreaterThan(1);
     expect(snippet.every((row) => row.includes("\x1b[32m"))).toBe(true);
     expect((snippet.join("").match(/x+/gu) ?? []).join("")).toBe("x".repeat(180));
@@ -259,15 +259,15 @@ describe("render-result exec/index wiring (Phase 8)", () => {
   it.each([
     ["recall", { action: "recall" }],
     ["pending", { action: "control", command: "memory", sub: "pending" }],
-  ] as const)("expanded %s aligns continuation under the pill's content", (name, args) => {
+  ] as const)("expanded %s aligns continuation under the card text column", (_name, args) => {
     const payload = "x".repeat(180);
     const rows = renderSpiderResult({ details: [{ category: "insight", content: payload, uuid: "record-1" }] },
       { expanded: true }, theme, { args }).render(30);
-    const column = name === "recall" ? 14 : 16;
+    const column = 16;
     const start = rows.findIndex(row => row.includes(" insight "));
     expect(start).toBeGreaterThanOrEqual(0);
     expect(rows[start].indexOf("x")).toBe(column);
-    expect(rows[start + 1]).toMatch(new RegExp(`^ {${column}}x`, "u"));
+    expect(rows[start + 1]).toMatch(/^ {4}x/u);
     expect((rows.join("").match(/x+/gu) ?? []).join("")).toBe(payload);
     expect(rows.every(row => visibleWidth(row) <= 30)).toBe(true);
   });
@@ -275,7 +275,7 @@ describe("render-result exec/index wiring (Phase 8)", () => {
   it("expanded run output marks the payload at column 4", () => {
     const rendered = renderSpiderResult({ details: { run: { status: "done", result: "payload" } } },
       { expanded: true }, theme, { args: { action: "run" } }).render(80);
-    expect(rendered).toContain("    ↑ payload");
+    expect(rendered).toContain(" ↑  payload");
   });
 
   it("collapsed exec still shows one shortened preview row", () => {
@@ -312,7 +312,7 @@ describe("render-result exec/index wiring (Phase 8)", () => {
   it("leaves collapsed stderr hidden as on main", () => {
     const rows = renderSpiderResult({ details: { stdout: "", stderr: "private error", exitCode: 1 } },
       { expanded: false }, theme, { args: { action: "exec", code: "run" } }).render(80);
-    expect(rows.join("\n")).toContain("× exit 1 · 0 lines");
+    expect(rows.join("\n")).toContain("×  exit 1 · 0 lines");
     expect(rows.join("\n")).not.toContain("stderr");
     expect(rows.join("\n")).not.toContain("private error");
   });

@@ -40,6 +40,6 @@ describe("renderRememberResult", () => {
   it("omits the content line when nothing was passed (still renders status)", () => {
     const out = renderRememberResult({ status: "staged", uuid: "abcd1234" }).render(120);
     expect(out).toHaveLength(1);
-    expect(out[0]).toMatch(/○ staged/);
+    expect(out[0]).toBe(" ○  staged");
   });
 });

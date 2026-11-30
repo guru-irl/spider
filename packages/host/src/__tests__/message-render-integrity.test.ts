@@ -25,7 +25,7 @@ describe("message delivery rendering", () => {
   it("shows the resolved run name in both the status and refusal", () => {
     const runId = "5f3b8190-92e9-4ad5-8a01-d823e4bf0e09";
     const text = render({ runId, runName: "tia-3", delivery: "refused", error: `Subagent ${runId} is done. Start a fresh run.` }, runId.slice(0, 8));
-    expect(text).toContain(" × → tia-3 · refused");
+    expect(text).toContain(" ×  → tia-3 · refused");
     expect(text).toContain("tia-3 is done. Start a fresh run.");
     expect(text).not.toContain(runId.slice(0, 8));
   });

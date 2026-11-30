@@ -29,7 +29,7 @@ const pending: DisabledForgetResult = {
 it("the installed CLI forgets locally when disabled without running legacy recovery", async () => {
   const f = command(), recover = vi.spyOn(disabledForget, "runDisabledForget").mockResolvedValue(pending);
   const forget = vi.spyOn(controls, "forgetV0Peer").mockResolvedValue({ code: 0, reason: "machine-forgotten", message: "Forgot the box." });
-  expect(await main(["roam", "forget", "box.invalid", "--confirm", "destroyed box.invalid", "--json"], f.io)).toBe(0);
+  expect(await main(["roam", "forget", "box.invalid", "--confirm", `destroyed ${BOX}`, "--json"], f.io)).toBe(0);
   expect(forget).toHaveBeenCalledExactlyOnceWith(expect.any(String), BOX);
   expect(recover).not.toHaveBeenCalled();
   expect(JSON.parse(f.out.join(""))).toMatchObject({ code: 0, reason: "machine-forgotten" });

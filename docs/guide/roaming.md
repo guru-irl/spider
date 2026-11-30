@@ -10,6 +10,12 @@ Run enrollment and removal on the Mac hub. Run each box's enable and disable com
 4. From a terminal on the enrolled box's Herdr core, run the enable command printed by enrollment. Enrollment leaves the box disabled until you run that command.
 5. Map the repository on both the hub and the box with `spider roam repo map <repo-key> <checkout-path>`. On the box, use the same installed CLI and root as in the enable command. On the hub, use `spider roam doctor <alias>` to check the box and `spider roam sync <alias>` to sync it. Omit the alias from `sync` to sync all enrolled boxes.
 
+If enrollment fails and the command says the attempt can be abandoned, run the command you used to add the box with the alias and `--enroll --abandon`, without the other flags. Then enroll again with a fresh box root, npm prefix, and agent directory.
+
+After the hub imports `setup-peer.json`, a missing file does not block changes. If the file is present but its digest differs from the imported copy, the hub refuses changes.
+
+If you repeat a completed enrollment while the hub is disabled, the command returns the saved result without contacting Herdr. Doctor reports a journal fault as `intercom-journal-unavailable`.
+
 ## Forget and remove a box
 
 1. Before you retire the box, move every session home off it, including stopped homes. Use `spider roam status` on the hub to check those homes and any unfinished work. Wait for any sync with the box to finish before forgetting it. Wait for in-flight relocations to finish before removal.
@@ -23,4 +29,4 @@ Removal does not delete files or stop services on the old box. Teardown remains 
 
 ## Enroll the alias again
 
-Update the Herdr machine route for the alias so it reaches the replacement box before you enroll it. Follow the enrollment procedure with fresh roots and a new operation ID. The replacement gets a new UUID even though it uses the same alias. Enable roaming on the replacement and map its repositories again. The old UUID stays revoked.
+Update the Herdr machine route for the alias so it reaches the replacement box before you enroll it. Follow the enrollment procedure with fresh roots and a new operation ID. The replacement gets a new UUID even though it uses the same alias. Enable roaming on the replacement and map its repositories again. The old UUID stays revoked. A forgotten machine ID remains refused.

@@ -372,8 +372,9 @@ export class DecisionScreen implements Component {
     this.viewport = undefined;
     const keys: [string, string][] = [["Tab", "decision"], ["↑↓", "option"]];
     if (this.active?.multiSelect) keys.push(["Space", "toggle"]);
-    keys.push(["Enter", "answer"], [this.editor === "custom" ? "Alt+n" : "n", "note"], ["Esc", "close"]);
-    return renderDecisionFrame(width, this.ports, "Decisions", `${this.rows.length} open`, keys, rect => this.renderBody(width, rect));
+    keys.push(["Enter", "answer"], [this.editor === "custom" ? "Alt+n" : "n", "note"]);
+    const context = [this.ports.projectPath, this.ports.sessionName].filter(Boolean).join(" · ");
+    return renderDecisionFrame(width, this.ports, "Decisions", `${this.rows.length} open`, keys, rect => this.renderBody(width, rect), context);
   }
 
   private renderBody(width: number, { top, height: bodyHeight, margin }: FrameBody): string[] {

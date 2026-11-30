@@ -362,7 +362,7 @@ it("opens identical Status frames via the dock, /status, and Option+Shift+S CSI-
   const status = app.screen();
   expect(status.slice(0, 3).map(row => row.trim())).toEqual(["Status · stock · updated 12m ago", "", report.headline]);
   const footer = status.findIndex(row => row.includes("Esc close"));
-  expect(status[footer]?.trim()).toBe(`Esc close   ${hint} open from chat`);
+  expect(status[footer]?.trim()).toBe(`Esc close   ↑↓ focus   Enter open decision   ${hint} open from chat`);
   expect(status[footer - 1]?.trim()).toBe("");
   expect(status[footer - 2]?.trim()).toBe("• Counts may be stale.");
   app.send("\x1b");

@@ -124,16 +124,30 @@ function matchingClaim(history: ProvisionHistory | null, binding: ProvisionAttem
   const claim = onlyAction(history, "provision-identity-claimed");
   return !!claim && Object.keys(claim).length === 1 && claim.machineId === binding.machineId;
 }
+function managedReleaseHash(cli: string, npmPrefix: string): string | undefined {
+  const prefix = `${posix.join(npmPrefix, "spider-releases")}/`;
+  if (!cli.startsWith(prefix)) return undefined;
+  return /^([a-f0-9]{64})\/node_modules\/@guru-irl\/spider\/dist\/roam\/cli\.mjs$/.exec(cli.slice(prefix.length))?.[1];
+}
+
+/** A legacy ordinary upgrade could update the config launcher without updating the route. */
+export function matchesReservedPeerRoute(saved: EnrollmentReservation, peer: Peer | null, route: Peer | null): boolean {
+  if (!peer || !route || peer.alias !== saved.alias || peer.machineId !== saved.machineId) return false;
+  if (isDeepStrictEqual(peer, route)) return true;
+  const { npmPrefix } = saved.paths;
+  return isDeepStrictEqual(peer, { ...route, cli: peer.cli }) &&
+    !!managedReleaseHash(peer.cli, npmPrefix) && !!managedReleaseHash(route.cli, npmPrefix);
+}
+
 function checkLegacyProjection(db: Db, root: string, hub: RoamConfig, saved: EnrollmentReservation): void {
   const configured = matchingSlot(hub.peers, saved), routed = matchingSlot(directRoutes(root, hub), saved);
   if (!configured) { if (routed) throw conflict(); return; }
   const { paths } = saved;
-  const prefix = `${posix.join(paths.npmPrefix, "spider-releases")}/`;
-  const releaseHash = /^([a-f0-9]{64})\/node_modules\/@guru-irl\/spider\/dist\/roam\/cli\.mjs$/.exec(configured.cli.slice(prefix.length))?.[1];
+  const releaseHash = managedReleaseHash(configured.cli, paths.npmPrefix);
   if (configured.node !== paths.node || configured.core !== paths.core || configured.globalRoot !== paths.globalRoot ||
       configured.agentDir !== paths.agentDir || configured.coreUnit !== paths.coreUnit || configured.pi !== posix.join(paths.npmPrefix, "bin", "pi") ||
-      !configured.cli.startsWith(prefix) || !releaseHash) throw conflict();
-  if (routed) { if (!isDeepStrictEqual(routed, configured)) throw conflict(); return; }
+      !releaseHash) throw conflict();
+  if (routed) { if (!matchesReservedPeerRoute(saved, configured, routed)) throw conflict(); return; }
 
   // Old enrollment wrote config first. It could not reach that step before claim.
   const binding = enrollmentBinding(saved);

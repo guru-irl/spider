@@ -4,7 +4,7 @@ import { appendFile, cp, realpath, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { cachedBuild, privateCacheBase, runFingerprint, stampedBuild, writeBuildStamp } from './test-bundle-cache.mjs';
+import { cachedBuild, privateCacheBase, runFingerprint, stampedBuild, workspaceFingerprint, writeBuildStamp } from './test-bundle-cache.mjs';
 
 const sourcePaths = ['packages', 'scripts', 'package.json', 'package-lock.json', '.gitignore', 'tsconfig.json', 'tsconfig.base.json',
   'vitest.config.ts', 'vitest.setup.ts', 'vitest.herdr-global-setup.ts', 'vite.config.mjs', 'vite.dashboard.config.mjs',
@@ -28,17 +28,23 @@ export async function testBundleOptions(kind, variant = '', env = process.env) {
     nodeOptions: env.NODE_OPTIONS ?? '', variables, maps: env.SPIDER_SELECTION_DIR ?? '',
     sourcemap: env.SPIDER_BUILD_SOURCEMAP ?? '', mapArchive: env.SPIDER_SELECTION_MAPS ?? '' });
   return { root, paths: sourcePaths, cacheRoot, run, extra, kind, variant,
-    stamp: join(cacheRoot, 'stamps', `${kind}.json`) };
+    watch: env.SPIDER_TEST_BUNDLE_WATCH === '1', stamp: join(cacheRoot, 'stamps', `${kind}.json`) };
 }
 
-async function fixtureKey({ root, paths, cacheRoot, run, extra, kind, variant = '' }) {
-  const identity = JSON.stringify([root, paths, cacheRoot, run, extra]);
-  let pending = fingerprintMemo.get(identity);
-  if (!pending) {
-    pending = runFingerprint({ root, paths, cacheRoot, run, extra }).catch(error => { fingerprintMemo.delete(identity); throw error; });
-    fingerprintMemo.set(identity, pending);
+async function fixtureKey({ root, paths, cacheRoot, run, extra, kind, variant = '', watch = false }) {
+  let fingerprint;
+  if (watch) {
+    // Watch workers may survive reruns, so neither the disk nor process memo is fresh.
+    fingerprint = await workspaceFingerprint(root, paths, extra);
+  } else {
+    const identity = JSON.stringify([root, paths, cacheRoot, run, extra]);
+    let pending = fingerprintMemo.get(identity);
+    if (!pending) {
+      pending = runFingerprint({ root, paths, cacheRoot, run, extra }).catch(error => { fingerprintMemo.delete(identity); throw error; });
+      fingerprintMemo.set(identity, pending);
+    }
+    fingerprint = await pending;
   }
-  const fingerprint = await pending;
   return digest(JSON.stringify(['fixture-v1', kind, fingerprint, run, extra, variant]));
 }
 

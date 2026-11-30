@@ -228,6 +228,43 @@ test('a later test run fingerprints its own workspace state', async () => {
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
+test('watch reruns rebuild after a source edit instead of reusing prepared output', async () => {
+  const { cacheFixture, stampFixture } = await import('../test-bundle-fixtures.mjs');
+  const setup = new URL('../../vitest.herdr-global-setup.ts', import.meta.url).href;
+  const fixture = new URL('../test-bundle-fixtures.mjs', import.meta.url).href;
+  const probe = `const { setup } = await import(${JSON.stringify(setup)});
+    setup({ config: { watch: true } });
+    const { testBundleOptions } = await import(${JSON.stringify(fixture)});
+    console.log(JSON.stringify((await testBundleOptions('roam')).watch));`;
+  assert.equal(execFileSync(process.execPath, ['--input-type=module', '-e', probe], { encoding: 'utf8' }).trim(), 'true');
+  const parent = resolve('.spider/scratch');
+  await mkdir(parent, { recursive: true });
+  const root = await mkdtemp(join(parent, 'bundle-cache-watch-'));
+  try {
+    const git = (...args) => execFileSync('git', args, { cwd: root, stdio: 'ignore' });
+    git('init', '-q');
+    await mkdir(join(root, 'src'));
+    const source = join(root, 'src', 'entry.ts');
+    await writeFile(source, 'one');
+    git('add', 'src');
+    const output = join(root, 'prepared'); await mkdir(output);
+    await writeFile(join(output, 'bundle'), 'one');
+    const options = { root, paths: ['src'], run: 'watch-run', extra: 'mode', kind: 'fixture', watch: true,
+      cacheRoot: join(root, 'cache'), prebuilt: output, stamp: join(root, 'stamp.json') };
+    await stampFixture(options);
+    let builds = 0;
+    const request = () => cacheFixture({ ...options, build: async out => {
+      builds++; await writeFile(join(out, 'bundle'), await readFile(source));
+    } });
+    assert.equal(await readFile(join(await request(), 'bundle'), 'utf8'), 'one');
+    assert.equal(builds, 0);
+    await writeFile(source, 'two');
+    assert.equal(await readFile(join(await request(), 'bundle'), 'utf8'), 'two');
+    assert.equal(await readFile(join(await request(), 'bundle'), 'utf8'), 'two');
+    assert.equal(builds, 1);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
 test('prebuilt output is reused only while its stamp and bytes match', async () => {
   const { writeBuildStamp, stampedBuild } = await import(helper.href);
   const parent = resolve('.spider/scratch');

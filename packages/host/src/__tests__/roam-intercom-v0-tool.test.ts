@@ -1291,10 +1291,18 @@ it("refuses unsupported remote ask options without dispatching", async () => {
 });
 
 it("delivers pinned local roaming sends and asks to the live endpoint", async () => {
-  const received: any[] = [], errors: unknown[] = [];
+  const received: any[] = [];
+  let rejectReply!: (error: unknown) => void;
+  let reply: Promise<void> | undefined;
+  const replyError = new Promise<never>((_, reject) => { rejectReply = reject; });
   const onMessage = (from: any, incoming: any) => {
     received.push(incoming);
-    if (incoming.expectsReply) void observer.send(from.id, { text: "local answer", replyTo: incoming.id }).catch(error => errors.push(error));
+    if (incoming.expectsReply) {
+      reply = observer.send(from.id, { text: "local answer", replyTo: incoming.id }).then(result => {
+        if (!result.delivered) throw new Error(result.reason ?? "Observer reply was not delivered");
+      });
+      void reply.catch(rejectReply);
+    }
   };
   observer.on("message", onMessage);
   const prepare: V0Prepare = async ({ locals }) => {
@@ -1303,16 +1311,15 @@ it("delivers pinned local roaming sends and asks to the live endpoint", async ()
   };
   const f = await fixture({ homeEpoch: () => 7, prepare });
   const abort = new AbortController();
-  let pending: Promise<any> | undefined, settled: any;
+  let pending: Promise<any> | undefined;
   try {
     const send = await f.tool.execute("send", { action: "send", to: "observer", message: "local update" }, new AbortController().signal, undefined, f.ctx);
     expect(send.details).toMatchObject({ delivered: true, delivery: "socket_delivered" });
-    pending = f.tool.execute("ask", { action: "ask", to: "observer", message: "local question" }, abort.signal, undefined, f.ctx)
-      .then((result: any) => { settled = result; return result; });
-    await vi.waitFor(() => expect(Boolean(settled) || errors.length > 0).toBe(true));
+    pending = f.tool.execute("ask", { action: "ask", to: "observer", message: "local question" }, abort.signal, undefined, f.ctx);
+    const settled = await Promise.race([pending, replyError]);
     expect(settled.content[0].text).toContain("local answer");
+    await reply;
     expect(received.map(message => message.content.text)).toEqual(["local update", "local question"]);
-    expect(errors).toEqual([]);
   } finally { abort.abort(); await pending; observer.off("message", onMessage); await f.cleanup(); }
 });
 

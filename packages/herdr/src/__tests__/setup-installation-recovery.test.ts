@@ -6,10 +6,11 @@ import { mkdir, readFile, writeFile, symlink } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
 import { expect, test, vi } from 'vitest';
 import { type MachineName, panelIpcArgv, type IpcDescriptor, type SessionIpcRequest } from '../contracts.js';
-import { setupHerdr, rollbackHerdr } from '../setup/installer.js';
+import { setupHerdr, rollbackHerdr, undoHerdrUpgrade } from '../setup/installer.js';
 import { doctorHerdr } from '../setup/doctor.js';
 import { runHerdrCli, type HerdrCliPorts } from '../setup/cli.js';
-import { readJournal, withSetupLock } from '../setup/backup.js';
+import { applyFiles, mergeKeys, prepareBackups, readJournal, saveJournal, validateFiles, withSetupLock, type KeySections } from '../setup/backup.js';
+import type { InstallFile } from '../setup/installer.js';
 import { fixture as processFixture, hash, realFs, registerSetupCleanup } from './setup-fixture.js';
 import { createInProcessHerdrHarness } from './setup-inprocess-harness.js';
 
@@ -433,10 +434,178 @@ test('doctor does not inspect app or core placement when no repair record exists
 });
 
 const sectionKeys = {
-  global: { 'cmd-p': 'mod.open:spider-picker', 'cmd-n': { command: 'space.new', args: { machine: '' } }, 'cmd-t': 'mod.open:spider-machine-picker', 'cmd-d': 'mod.open:spider-machine-picker-right', 'cmd-shift-d': 'mod.open:spider-machine-picker-down' },
+  global: { 'cmd-p': 'mod.open:spider-picker', 'cmd-n': { command: 'space.new', args: { machine: '' } } },
   'layout:Spider': { 'cmd-shift-e': 'spider-pane.park', 'cmd-shift-w': 'spider-pane.close' },
 } as const;
 const legacyTerminalKeys = { 'cmd-shift-a': 'send:\u001b[97;6u' };
+const stockPaneKeys = { 'cmd-t': 'tab.new', 'cmd-d': 'pane.split:right', 'cmd-shift-d': 'pane.split:down' };
+const pickerPaneKeys = { 'cmd-t': 'mod.open:spider-machine-picker', 'cmd-d': 'mod.open:spider-machine-picker-right', 'cmd-shift-d': 'mod.open:spider-machine-picker-down' };
+
+const legacyPickerRecipe = { ...sectionKeys, global: { ...sectionKeys.global, ...pickerPaneKeys } };
+const customPaneKeys = { 'cmd-t': { command: 'tab.new', args: { title: 'Mine' } }, 'cmd-d': 'my.right', 'cmd-shift-d': 'my.down' };
+
+// Use the legacy install plan with the real compare-write and journal code.
+// This also lets the fixture model earlier recipes that allowed a custom baseline.
+async function applyLegacyPickerRecipe(root: string, path: string, keys: KeySections = legacyPickerRecipe, allowCustomBaseline = false) {
+  const before = await readFile(path);
+  const existing = JSON.parse(before.toString());
+  const input = allowCustomBaseline ? Buffer.from(JSON.stringify({ ...existing, global: { ...existing.global, ...keys.global } })) : before;
+  const file: InstallFile = {
+    path, expected: hash(before), bytes: mergeKeys(input, keys, {}, true), keys,
+    managed: { kind: 'keys', sections: Object.fromEntries(Object.entries(keys).map(([section, bindings]) => [section, Object.keys(bindings)])) },
+  };
+  const journal = await readJournal(root);
+  await validateFiles([file], journal);
+  await prepareBackups(root, [file], journal);
+  return applyFiles(root, [file], journal);
+}
+
+async function installedPickerKeys(baseline: KeySections['global'] = stockPaneKeys, recipe: KeySections = legacyPickerRecipe, onlyKeys = false) {
+  const f = await fixture(), path = join(f.request.config.app.home, 'keys.json');
+  await writeFile(path, JSON.stringify({ global: { ...baseline, 'cmd-shift-w': 'pane.close' } }));
+  const original = f.parts.installFiles;
+  const planKeys = (keys: KeySections, terminalKeys = legacyTerminalKeys) => {
+    f.parts.installFiles = async (r, c) => [...await original(r, c), { path, expected: hash(await readFile(path)), bytes: Buffer.alloc(0), terminalKeys, keys }];
+  };
+  await applyLegacyPickerRecipe(f.request.journalRoot, path, recipe, baseline === customPaneKeys);
+  if (!onlyKeys) {
+    planKeys(recipe);
+    await setupHerdr(f.request, f.parts);
+  }
+  planKeys(sectionKeys);
+  return { ...f, path, planKeys };
+}
+
+test.each([
+  ['still installed', customPaneKeys, pickerPaneKeys, customPaneKeys, true],
+  ['deleted by hand', stockPaneKeys, {}, stockPaneKeys, true],
+  ['originally absent', {}, pickerPaneKeys, {}, true],
+  ['still absent', {}, {}, {}, false],
+  ['stock', customPaneKeys, stockPaneKeys, stockPaneKeys, false],
+  ['custom', stockPaneKeys, customPaneKeys, customPaneKeys, false],
+] as const)('setup releases retired shortcuts that are %s', async (_case, baseline, current, expected, didWrite) => {
+  const f = await installedPickerKeys(baseline);
+  const keys = JSON.parse(await readFile(f.path, 'utf8'));
+  for (const key of Object.keys(pickerPaneKeys)) delete keys.global[key];
+  Object.assign(keys.global, current);
+  const before = Buffer.from(JSON.stringify(keys));
+  await writeFile(f.path, before);
+
+  const first = await setupHerdr(f.request, f.parts);
+  expect(first.writes.filter(path => path === f.path)).toEqual(didWrite ? [f.path] : []);
+  const after = await readFile(f.path);
+  expect(JSON.parse(after.toString())).toEqual({ ...keys, global: { ...sectionKeys.global, 'cmd-shift-w': 'pane.close', ...expected } });
+  if (!didWrite) expect(after).toEqual(before);
+  const journalPath = join(f.request.journalRoot, 'journal.json'), journalBytes = await readFile(journalPath);
+  const entry = (await readJournal(f.request.journalRoot)).entries.find(entry => entry.path === f.path)!;
+  for (const key of Object.keys(pickerPaneKeys)) {
+    expect(entry.keys?.global).not.toHaveProperty(key);
+    expect(entry.keysBefore?.global).not.toHaveProperty(key);
+    expect(entry.managed?.kind === 'keys' && entry.managed.sections.global).not.toContain(key);
+  }
+  expect((await setupHerdr(f.request, f.parts)).writes).toEqual([]);
+  expect(await readFile(f.path)).toEqual(after);
+  expect(await readFile(journalPath)).toEqual(journalBytes);
+  await rollbackHerdr(f.request, f.parts);
+  expect(JSON.parse(await readFile(f.path, 'utf8')).global).toEqual({ 'cmd-shift-w': 'pane.close', ...expected });
+});
+
+test('setup restores stock when the legacy journal did not record key baselines', async () => {
+  const f = await installedPickerKeys({});
+  const journal = await readJournal(f.request.journalRoot);
+  delete journal.entries.find(entry => entry.path === f.path)!.keysBefore;
+  await saveJournal(f.request.journalRoot, journal);
+
+  await setupHerdr(f.request, f.parts);
+
+  expect(JSON.parse(await readFile(f.path, 'utf8')).global).toEqual({ ...sectionKeys.global, 'cmd-shift-w': 'pane.close', ...stockPaneKeys });
+});
+
+test.each([
+  ['stock', stockPaneKeys, stockPaneKeys],
+  ['custom', customPaneKeys, customPaneKeys],
+  ['absent', {}, {}],
+  ['stock already put back over an absent baseline', {}, stockPaneKeys],
+] as const)('full rollback is clean after undoing migration with %s shortcuts', async (_case, baseline, expected) => {
+  const f = await installedPickerKeys(baseline);
+  if (_case === 'stock already put back over an absent baseline') {
+    const keys = JSON.parse(await readFile(f.path, 'utf8'));
+    await writeFile(f.path, JSON.stringify({ ...keys, global: { ...keys.global, ...stockPaneKeys } }));
+  }
+  f.planKeys(sectionKeys, { 'cmd-shift-a': 'send:\u001b[99;6u' });
+  await setupHerdr(f.request, f.parts);
+  await undoHerdrUpgrade(f.request, f.parts);
+  expect((await readJournal(f.request.journalRoot)).entries.find(entry => entry.path === f.path)?.keys?.global).toMatchObject(pickerPaneKeys);
+  await rollbackHerdr(f.request, f.parts);
+
+  expect(f.warnings).not.toContainEqual(expect.stringContaining('partially restored'));
+  expect((await readJournal(f.request.journalRoot)).entries.find(entry => entry.path === f.path)).toBeUndefined();
+  expect(JSON.parse(await readFile(f.path, 'utf8')).global).toEqual({ 'cmd-shift-w': 'pane.close', ...expected });
+});
+
+const lostPickerBaselines: [string, KeySections, boolean][] = [
+  ['the same picker commands', legacyPickerRecipe, false],
+  ['an object binding and a different picker command', { ...legacyPickerRecipe, global: { ...legacyPickerRecipe.global, 'cmd-t': { command: 'mod.open', args: { name: 'spider-machine-picker-older' } }, 'cmd-d': pickerPaneKeys['cmd-shift-d'] } }, true],
+];
+
+test.each(lostPickerBaselines)('setup replaces a lost baseline containing %s with stock', async (_case, firstRecipe, allowCustomBaseline) => {
+  const f = await installedPickerKeys(stockPaneKeys, firstRecipe, true);
+  const request = { ...f.request, journalRoot: join(f.h.root, 'fresh-journal') };
+  // Reinstall the legacy recipe with the same keys.json but a fresh journal.
+  const adopted = await applyLegacyPickerRecipe(request.journalRoot, f.path, legacyPickerRecipe, allowCustomBaseline);
+  if (!allowCustomBaseline) expect(adopted).toEqual([]);
+  const entry = (await readJournal(request.journalRoot)).entries.find(entry => entry.path === f.path)!;
+  for (const key of Object.keys(pickerPaneKeys))
+    expect(entry.keysBefore?.global[key]).toEqual({ present: true, value: firstRecipe.global[key] });
+
+  f.planKeys(sectionKeys);
+  await setupHerdr(request, f.parts);
+  expect(JSON.parse(await readFile(f.path, 'utf8')).global).toEqual({ ...sectionKeys.global, 'cmd-shift-w': 'pane.close', ...stockPaneKeys });
+  await undoHerdrUpgrade(request, f.parts);
+  await rollbackHerdr(request, f.parts);
+
+  expect(f.warnings).not.toContainEqual(expect.stringContaining('partially restored'));
+  expect((await readJournal(request.journalRoot)).entries.find(entry => entry.path === f.path)).toBeUndefined();
+  expect(JSON.parse(await readFile(f.path, 'utf8')).global).toEqual({ ...sectionKeys.global, 'cmd-shift-w': 'pane.close', ...stockPaneKeys });
+});
+
+test('setup accepts deleted picker keys when updating a managed terminal key', async () => {
+  const f = await installedPickerKeys();
+  const before = JSON.parse(await readFile(f.path, 'utf8'));
+  for (const key of Object.keys(pickerPaneKeys)) delete before.global[key];
+  await writeFile(f.path, JSON.stringify(before));
+  const terminal = { 'cmd-shift-a': 'send:\u001b[99;6u' };
+  f.planKeys(sectionKeys, terminal);
+  expect((await setupHerdr(f.request, f.parts)).writes).toContain(f.path);
+  expect(JSON.parse(await readFile(f.path, 'utf8'))).toEqual({ ...before, global: { ...before.global, ...stockPaneKeys }, terminal });
+});
+
+test('setup can retry retiring keys after a failed keys file write', async () => {
+  const f = await installedPickerKeys();
+  vi.mocked(fs.rename).mockImplementation(async (source, target) => {
+    if (target === f.path) throw new Error('test keys write failure');
+    return realFs.rename(source, target);
+  });
+  try { await expect(setupHerdr(f.request, f.parts)).rejects.toThrow('test keys write failure'); }
+  finally { vi.mocked(fs.rename).mockImplementation(realFs.rename); }
+  expect(JSON.parse(await readFile(f.path, 'utf8')).global).toMatchObject(pickerPaneKeys);
+  expect((await readJournal(f.request.journalRoot)).entries.find(entry => entry.path === f.path)?.keys?.global).toMatchObject(pickerPaneKeys);
+  expect((await setupHerdr(f.request, f.parts)).writes).toContain(f.path);
+  expect(JSON.parse(await readFile(f.path, 'utf8')).global).toEqual({ ...sectionKeys.global, 'cmd-shift-w': 'pane.close', ...stockPaneKeys });
+});
+
+test('undoing an upgrade does not restore retired picker keys over later edits', async () => {
+  const f = await installedPickerKeys();
+  f.planKeys(sectionKeys, { 'cmd-shift-a': 'send:\u001b[99;6u' });
+  await setupHerdr(f.request, f.parts);
+  const after = JSON.parse(await readFile(f.path, 'utf8'));
+  Object.assign(after.global, { 'cmd-t': 'tab.new', 'cmd-d': 'my.right' });
+  await writeFile(f.path, JSON.stringify(after));
+  await undoHerdrUpgrade(f.request, f.parts);
+  const restored = JSON.parse(await readFile(f.path, 'utf8'));
+  expect(restored.global).toEqual({ ...sectionKeys.global, 'cmd-shift-w': 'pane.close', ...stockPaneKeys, 'cmd-d': 'my.right' });
+  expect(restored.terminal).toEqual(legacyTerminalKeys);
+});
 
 test('setup refuses absent native keys before any other installation changes', async () => {
   const f = await fixture(), path = join(f.request.config.app.home, 'keys.json');

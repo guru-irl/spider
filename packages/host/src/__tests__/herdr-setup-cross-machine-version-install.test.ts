@@ -50,5 +50,7 @@ test.each(['0.1.13', '0.1.16'] as const)('a lost version after staging installs 
   const recovered = await setupHerdr(f.request, f.parts);
   expect(recovered.doctor.failures).toEqual([]);
   expect((await stat(join(home, 'mods/spider-machine-picker/main.js'))).isFile()).toBe(true);
-  expect(JSON.parse(await readFile(join(home, 'keys.json'), 'utf8')).global['cmd-t']).toBe('mod.open:spider-machine-picker');
+  const recoveredKeys = JSON.parse(await readFile(join(home, 'keys.json'), 'utf8'));
+  for (const key of ['cmd-t', 'cmd-d', 'cmd-shift-d']) expect(recoveredKeys.global[key]).toEqual(stockKeys.global[key]);
+  expect(recoveredKeys['layout:Spider']['cmd-shift-w']).toBe('spider-pane.close');
 });

@@ -41,7 +41,7 @@ test('unreadable app version skips picker keys while install and doctor remain a
   await expect(f.parts.stageLook(request, f.context, 'export')).rejects.toMatchObject({ code: 'upstream-version-unavailable' });
 });
 
-test('unreadable app version leaves existing picker files and bindings alone', async () => {
+test('unreadable app version leaves existing picker files and layout close alone during planning', async () => {
   const f = await bareFixture(), home = f.h.directories.app;
   const request = { ...f.request, config: { ...f.request.config, app: { ...f.request.config.app, binary: join(f.h.root, 'missing-app') } } };
   const keyPath = join(home, 'keys.json'), before = await readFile(keyPath);
@@ -57,7 +57,7 @@ test('unreadable app version leaves existing picker files and bindings alone', a
   const files = await f.parts.installFiles(request, f.context);
   expect(files.some(file => file.path === picker)).toBe(false);
   expect(files.find(file => file.path === keyPath)?.keys?.global).not.toHaveProperty('cmd-t');
-  expect(files.find(file => file.path === keyPath)?.retainedKeys?.global['cmd-t']).toBe('mod.open:spider-machine-picker');
+  expect(files.find(file => file.path === keyPath)?.retainedKeys?.global ?? {}).not.toHaveProperty('cmd-t');
   expect(files.find(file => file.path === keyPath)?.retainedKeys?.['layout:Spider']['cmd-shift-w']).toBe('spider-pane.close');
   expect(await readFile(keyPath)).toEqual(installed);
   expect(await readFile(picker, 'utf8')).toBe('// installed picker\n');
@@ -67,6 +67,7 @@ test('unreadable app version leaves existing picker files and bindings alone', a
     expect.objectContaining({ message: expect.stringMatching(/version.*picker|picker.*version/i) }),
   ]);
   expect(result.warnings?.find(warning => warning.code === 'picker-version-unavailable')?.message).toMatch(/existing.*left in place/i);
+  expect(result.warnings).toContainEqual(expect.objectContaining({ code: 'retired-picker-binding', message: expect.stringContaining('cmd-t') }));
   expect(result.failures.some(failure => failure.message.includes('cmd-shift-w'))).toBe(false);
   expect(result.failures.some(failure => failure.code === 'legacy-picker-binding')).toBe(false);
 });

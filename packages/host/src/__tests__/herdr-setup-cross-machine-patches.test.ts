@@ -160,8 +160,9 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     expect(agents).toContain('spider-look:a-notification-import');
     expect(agents).toContain('spider-look:a-notification-arrival');
     const keyFile = (await f.parts.installFiles(f.request, context)).find(file => file.path.endsWith('/keys.json'))!;
-    for (const [key, name] of [['cmd-t', 'spider-machine-picker'], ['cmd-d', 'spider-machine-picker-right'], ['cmd-shift-d', 'spider-machine-picker-down']] as const) {
-      expect(keyFile.keys?.global?.[key]).toBe(`mod.open:${name}`);
+    for (const key of ['cmd-t', 'cmd-d', 'cmd-shift-d']) expect(keyFile.keys?.global).not.toHaveProperty(key);
+    expect(keyFile.keys?.['layout:Spider']?.['cmd-shift-w']).toBe('spider-pane.close');
+    for (const name of ['spider-machine-picker', 'spider-machine-picker-right', 'spider-machine-picker-down']) {
       for (const file of ['main.js', 'picker.js', 'mod.json', 'config.json']) expect(files.some(entry => entry.path === join(f.h.directories.app, 'mods', name, file))).toBe(true);
     }
   });

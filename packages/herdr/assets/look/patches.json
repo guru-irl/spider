@@ -624,7 +624,7 @@
       {
         "id": "tab-autohide-pill",
         "anchor": "      return h_flex().id(`tab-${c.id}`).h(29).px(10).gap(7).rounded(7).items_center().flex_none().text_size(12.8)",
-        "replacement": "      const hovered = this.hoveredTab === c.id;\n      const tab = h_flex().id(`tab-${c.id}`).h(20).px(10).gap(6).rounded(4).items_center().flex_none().text_size(12)"
+        "replacement": "      const hovered = this.hoveredTab === c.id;\n      const tab = h_flex().id(`tab-${c.id}`).h(20).px(10).gap(6).rounded(0).items_center().flex_none().text_size(12)"
       },
       {
         "id": "tab-autohide-rename",
@@ -1738,7 +1738,7 @@
           {
             "id": "tab-autohide-pill",
             "anchor": "      return h_flex().id(`tab-${c.id}`).h(29).px(10).gap(7).rounded(7).items_center().flex_none().text_size(12.8)",
-            "replacement": "      const hovered = this.hoveredTab === c.id;\n      const tab = h_flex().id(`tab-${c.id}`).h(20).px(10).gap(6).rounded(4).items_center().flex_none().text_size(12)",
+            "replacement": "      const hovered = this.hoveredTab === c.id;\n      const tab = h_flex().id(`tab-${c.id}`).h(20).px(10).gap(6).rounded(0).items_center().flex_none().text_size(12)",
             "file": "main.js"
           },
           {
@@ -1902,7 +1902,7 @@
         "picker/mod.json": "ca186ee1f13241f1f9b8facf092138214ca840a6a4d2865618a21934ffcda34d",
         "spaces/main.js": "dae4eccc00a521c88875e25435f902e019783f8a4d224f36e7723c5f3031732f",
         "spaces/mod.json": "8357ce89d375376872b6db414b9555b26936b2e9d61e44275dc2e2bfe2a5783e",
-        "tabs/main.js": "d7643a0db7fa1bac9c1683d7158f4f3876aae287c547548c2776849b9c63ceaa",
+        "tabs/main.js": "6584b543bd80594c73dbd71a733317e406b020429c15d8f30b71f67fd84b13b3",
         "tabs/mod.json": "bd2a09edf56933dd318e75ce134b2c48aed56010b825f3c936f92a995e686c4d",
         "tabs/win-close.svg": "bc46f314ea68818459856618e10f694e53cccd947b3069286f1988927e8a1fac",
         "tabs/win-max.svg": "d8f2df2b1c3b3416ab765be0ad0b6f453f4c89e0c01ac01e4e10bd12e01b109a",
@@ -3271,7 +3271,7 @@
           {
             "id": "tab-autohide-pill",
             "anchor": "      return h_flex().id(`tab-${c.id}`).h(29).px(10).gap(7).rounded(7).items_center().flex_none().text_size(12.8)",
-            "replacement": "      const hovered = this.hoveredTab === c.id;\n      const tab = h_flex().id(`tab-${c.id}`).h(20).px(10).gap(6).rounded(4).items_center().flex_none().text_size(12)",
+            "replacement": "      const hovered = this.hoveredTab === c.id;\n      const tab = h_flex().id(`tab-${c.id}`).h(20).px(10).gap(6).rounded(0).items_center().flex_none().text_size(12)",
             "file": "main.js"
           },
           {
@@ -3453,7 +3453,7 @@
         "picker/mod.json": "ca186ee1f13241f1f9b8facf092138214ca840a6a4d2865618a21934ffcda34d",
         "spaces/main.js": "cf8839106c224bdf1385c146cfad5f148463cd3684b0d8c8e0640828be2d5900",
         "spaces/mod.json": "8357ce89d375376872b6db414b9555b26936b2e9d61e44275dc2e2bfe2a5783e",
-        "tabs/main.js": "4b94482d8da346580109ae4caffc397f68f213ba03d028e88fe15f871e34a31c",
+        "tabs/main.js": "c632f37ebc5a56b37263b826d4e25293bc15535edfe4bef112e7a85e93cab749",
         "tabs/mod.json": "bd2a09edf56933dd318e75ce134b2c48aed56010b825f3c936f92a995e686c4d",
         "tabs/win-close.svg": "bc46f314ea68818459856618e10f694e53cccd947b3069286f1988927e8a1fac",
         "tabs/win-max.svg": "d8f2df2b1c3b3416ab765be0ad0b6f453f4c89e0c01ac01e4e10bd12e01b109a",
@@ -4842,7 +4842,7 @@
           {
             "id": "tab-autohide-pill",
             "anchor": "      return h_flex().id(`tab-${c.id}`).h(29).px(10).gap(7).rounded(7).items_center().flex_none().text_size(12.8)",
-            "replacement": "      const hovered = this.hoveredTab === c.id;\n      const tab = h_flex().id(`tab-${c.id}`).h(20).px(10).gap(6).rounded(4).items_center().flex_none().text_size(12)",
+            "replacement": "      const hovered = this.hoveredTab === c.id;\n      const tab = h_flex().id(`tab-${c.id}`).h(20).px(10).gap(6).rounded(0).items_center().flex_none().text_size(12)",
             "file": "main.js"
           },
           {
@@ -5024,7 +5024,7 @@
         "picker/mod.json": "ca186ee1f13241f1f9b8facf092138214ca840a6a4d2865618a21934ffcda34d",
         "spaces/main.js": "d835ef1585180cb6af837c8acd66e49770d00073568cb011cf136da003a5e5a7",
         "spaces/mod.json": "8357ce89d375376872b6db414b9555b26936b2e9d61e44275dc2e2bfe2a5783e",
-        "tabs/main.js": "4b94482d8da346580109ae4caffc397f68f213ba03d028e88fe15f871e34a31c",
+        "tabs/main.js": "c632f37ebc5a56b37263b826d4e25293bc15535edfe4bef112e7a85e93cab749",
         "tabs/mod.json": "bd2a09edf56933dd318e75ce134b2c48aed56010b825f3c936f92a995e686c4d",
         "tabs/win-close.svg": "bc46f314ea68818459856618e10f694e53cccd947b3069286f1988927e8a1fac",
         "tabs/win-max.svg": "d8f2df2b1c3b3416ab765be0ad0b6f453f4c89e0c01ac01e4e10bd12e01b109a",

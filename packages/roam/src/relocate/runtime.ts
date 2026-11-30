@@ -15,6 +15,7 @@ import { openOutgoingStaging } from "../staging";
 import { createHomeStore, readManagedHome, type HubHomeStore } from "./home";
 import { moveMachineLabel } from "./move-progress";
 import { readInterruptedMoves } from "./move-progress-recovery";
+import { readConfirmedMoveArrivals } from "./move-presentation";
 import { withV0HomeLifecycle } from "./home-lifecycle";
 import { relocate, type StoppedPlacementPorts } from "./relocate";
 import { setHome, type ForceHomePorts } from "./set-home";
@@ -30,7 +31,7 @@ import { checkMacSourceWriters, exactHome, localHerdrConnection } from "./local"
 import { parseCaptured } from "./journal";
 import { resolveVerifiedArtifact } from "./transfer";
 import { createHomeSupervisor } from "./supervisor";
-import { serveV0Control, summarizeSync, type V0HubControlServices, type V0PlacementControlServices, type V0ProgressControl, type V0SessionControlServices, type V0SyncOutcome } from "./service";
+import { serveV0Control, summarizeSync, type V0HubControlServices, type V0PlacementControlServices, type V0PresentationControl, type V0ProgressControl, type V0SessionControlServices, type V0SyncOutcome } from "./service";
 import type { RelocateAdapterOptions, HomeStore, RelocateHome, RunningHome, SessionId, SetHomeRequest, V0Result } from "./types";
 
 export interface V0RuntimeOverrides {
@@ -48,7 +49,7 @@ export interface V0Runtime {
   homes: HubHomeStore;
   operations: SessionOperations;
   sync: ReturnType<typeof createSync>;
-  services: V0HubControlServices & V0SessionControlServices & V0ProgressControl;
+  services: V0HubControlServices & V0SessionControlServices & V0ProgressControl & V0PresentationControl;
   stopSession(request: StopRequest): Promise<SessionOutcome>;
   startSession(request: StartRequest): Promise<SessionOutcome>;
   sessionStatus(id: SessionId): Promise<SessionStatus>;
@@ -235,6 +236,13 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
     }
     return {options,adapters,homes,operations,sync,services:{
       moveProgress: operations.moveProgress,
+      movePresentation(moveId) {
+        if (!liveHub || !revocationDb || !config.enabled) return [];
+        const peers = config.peers;
+        return readConfirmedMoveArrivals(revocationDb, config.machineId, localClock.now(), moveId,
+          id => operations.activeMove(id) ? null : readManagedHome(core.db, id),
+          machineId => machineId === config.machineId ? null : peers.find(peer => peer.machineId === machineId)?.alias);
+      },
       async stop(request) {
         if (!liveHub || !stop) return actionRefusal(request, "mac-hub-required");
         if (!config.enabled) return actionRefusal(request, "roaming-disabled");

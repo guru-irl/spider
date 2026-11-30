@@ -68,7 +68,7 @@ Run `spider roam --help` for the installed commands. Add `--json` at the end for
 
 Run `spider roam sync` on the Mac to request a round through the running v0 hub's `relocate.sock`. Omit the machine to sync all eligible peers. With a machine alias or UUID, only that peer exchanges rows and artifacts. The hub may still read other peers' store inventories to check first-home safety. For a dash-prefixed alias, use `spider roam sync -- <alias>` or `spider roam sync --machine <alias>`. Doctor accepts the same forms. Sync does not enable roaming or start a service.
 
-`spider roam forget <machine> --confirm "destroyed <machine UUID or alias>"` records revocation. It does not change homes or restore files. Use it only after confirming the machine is destroyed. If it can still run, stop its supervisor before reassigning any home. A running copy on the old machine can overlap with the new one.
+`spider roam forget <machine> --confirm "destroyed <machine UUID>"` records revocation. You can select the machine by alias, but the confirmation must name its UUID. It does not change homes or restore files. Use it only after confirming the machine is destroyed. If it can still run, stop its supervisor before reassigning any home. A running copy on the old machine can overlap with the new one.
 
 On macOS, the installed `dist/roam/cli.mjs` starts the service with `roam hub-v0`. The default launchd label is `com.spider.roam.hub-v0`. Other roots use a suffix derived from the canonical root. Disable removes only a service definition it can prove belongs to that root. It does not clear captured data or change another machine's participation. Disable refuses if this machine is the source or destination of a known moving v0 home.
 

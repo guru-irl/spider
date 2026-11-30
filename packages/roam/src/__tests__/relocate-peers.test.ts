@@ -460,7 +460,7 @@ it.each([true, false])("forget records a revocation without a legacy hub (enable
   try {
     const before = await runtime.homes.initialize(sessionId, box);
     const out = vi.fn(), err = vi.fn();
-    expect(await main(["roam", "forget", "box-0.invalid", "--confirm", "destroyed box-0.invalid", "--json"], { out, err })).toBe(0);
+    expect(await main(["roam", "forget", "box-0.invalid", "--confirm", `destroyed ${box}`, "--json"], { out, err })).toBe(0);
     expect(JSON.parse(out.mock.calls.flat().join(""))).toMatchObject({ code: 0, reason: "machine-forgotten" });
     const db = openDb(f.journalFile, { fileMustExist: true, checkpointOnClose: false });
     try { expect(isRevoked(db, box)).toBe(true); } finally { db.close(); }

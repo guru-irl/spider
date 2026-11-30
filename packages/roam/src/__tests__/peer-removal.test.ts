@@ -129,6 +129,25 @@ it("removes only the forgotten peer on a disabled hub and can enroll the alias a
   expect(readV0Routes(f.root, readLocalIdentity(f.root)).sendTo.map(peer => peer.machineId)).toEqual([a.machineId, replacement.claimed]);
 });
 
+it("refuses an alias confirmation after the alias is enrolled again", async () => {
+  const { f, peer } = await enrolled();
+  expectRemoved(await remove(peer), peer);
+  const replacement = f.addTarget(peer.alias, f.remote.coreId, { ...f.remote.paths,
+    globalRoot: "/home/demo/new-spider", npmPrefix: "/home/demo/new-runtime", agentDir: "/home/demo/new-agent" });
+  const install = await f.enroll(replacement);
+  expect(install.code, install.errors).toBe(0);
+  expect(replacement.claimed).not.toBe(peer.machineId);
+  const before = state(f);
+
+  const refused = await command("forget", peer.alias, "--confirm", `destroyed ${peer.alias}`);
+  expect(refused.code).toBe(2);
+  expect(refused.result.reason).toBe("destroyed-machine-confirmation-required");
+  expect(refused.stderr).toContain(`--confirm "destroyed ${replacement.claimed}"`);
+  expect(readLocalIdentity(f.root).peers).toMatchObject([{ alias: peer.alias, machineId: replacement.claimed }]);
+  expect(readPeerRevocation(f.root, replacement.claimed!)).toBe(false);
+  expect(state(f)).toEqual(before);
+});
+
 it("replays a removal without an explicit ID after journal pruning", async () => {
   const { f, peer } = await enrolled();
   const done = await remove(peer, { id: null });

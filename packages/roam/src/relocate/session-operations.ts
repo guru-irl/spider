@@ -72,7 +72,7 @@ export function createSessionOperations({ clock = realClock, monotonicNow = () =
       const requestId = randomUUID();
       let progress: MoveProgress = {
         sessionId: id, requestId, moveId: null, state: "queued", revision: 1, updatedAt: clock.now(),
-        sourceLabel: unknownMachine, destinationLabel: unknownMachine, startedAt: null, phase: null,
+        sourceLabel: unknownMachine, destinationLabel: moveMachineLabel(labels()?.get(destinationMachine)), startedAt: null, phase: null,
         phaseStartedAt: null, completedPhases: [], elapsedMs: null, outcome: null, availability: { state: "unknown" },
       };
       pending.set(requestId, progress);

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import * as fs from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { afterEach, expect, test, vi } from 'vitest';
 import { HerdrError } from '../client/parse.js';
 import { digest, readJournal, saveJournal, snapshot } from '../setup/backup.js';
@@ -9,15 +10,15 @@ import * as installer from '../setup/installer.js';
 import { undoHerdrUpgrade, rollbackHerdr, setupHerdr } from '../setup/installer.js';
 import { runHerdrCli } from '../setup/cli.js';
 import { doctorHerdr } from '../setup/doctor.js';
-import { beginRunCheckpoint, recordCheckpointWrites, readCheckpoint, finishRunCheckpoint } from '../setup/checkpoint.js';
+import { beginRunCheckpoint, recordCheckpointIntents, recordCheckpointWrites, readCheckpoint, finishRunCheckpoint } from '../setup/checkpoint.js';
 
 vi.mock('node:fs/promises', async importOriginal => {
   const actual = await importOriginal<typeof fs>();
-  return { ...actual, rename: vi.fn(actual.rename), link: vi.fn(actual.link), unlink: vi.fn(actual.unlink) };
+  return { ...actual, rename: vi.fn(actual.rename), link: vi.fn(actual.link), unlink: vi.fn(actual.unlink), readFile: vi.fn(actual.readFile) };
 });
 const real = await vi.importActual<typeof fs>('node:fs/promises');
 import { roots, installedLayout, nativeLayout, put, values, fixture, metadataRepeat } from './setup-checkpoint-fixture.js';
-afterEach(async () => { vi.mocked(fs.rename).mockImplementation(real.rename); vi.mocked(fs.link).mockImplementation(real.link); vi.mocked(fs.unlink).mockImplementation(real.unlink); for (const root of roots.splice(0)) await fs.rm(root, { recursive: true, force: true }); });
+afterEach(async () => { vi.mocked(fs.rename).mockImplementation(real.rename); vi.mocked(fs.link).mockImplementation(real.link); vi.mocked(fs.unlink).mockImplementation(real.unlink); vi.mocked(fs.readFile).mockImplementation(real.readFile); for (const root of roots.splice(0)) await fs.rm(root, { recursive: true, force: true }); });
 
 test('undo restores the first failed-attempt checkpoint after a successful retry, including legacy files and registry', async () => {
   const f = await fixture(); f.fail(true);
@@ -407,4 +408,50 @@ test('full rollback removes a valid endpoint registry from an installation witho
   expect((await snapshot(f.paths.registry)).hash).not.toBeNull();
   await rollbackHerdr(f.request, f.parts);
   expect((await snapshot(f.paths.registry)).hash).toBeNull();
+});
+
+
+test('one checkpoint blob serves several intents with identical content', async () => {
+  const parent = resolve('.spider/scratch/checkpoint-fixtures'); await fs.mkdir(parent, { recursive: true });
+  const root = await fs.mkdtemp(join(parent, 'proof-')); roots.push(root);
+  const files = ['first', 'second', 'third'].map(path => ({ path: join(root, path), bytes: Buffer.from('identical file contents'), expected: null }));
+  const checkpoint = await beginRunCheckpoint(root, files.map(file => file.path));
+  const blob = join(root, 'backups', `checkpoint-${digest(files[0]!.bytes)}`), reads: string[] = [];
+  vi.mocked(fs.readFile).mockImplementation((async (...args: Parameters<typeof real.readFile>) => {
+    if (args[0] === blob) reads.push(String(args[0]));
+    return real.readFile(...args);
+  }) as typeof fs.readFile);
+  await recordCheckpointIntents(root, checkpoint, files, await readJournal(root));
+  expect(checkpoint.runs[0]!.planned.map(file => file.path)).toEqual(files.map(file => file.path));
+  expect(reads).toEqual([]);
+  expect(await fs.readFile(blob, 'utf8')).toBe('identical file contents');
+  await fs.writeFile(blob, 'modified on disk');
+  await expect(recordCheckpointIntents(root, checkpoint, files, await readJournal(root))).rejects.toMatchObject({ code: 'backup-verification-failed' });
+});
+
+test('failed intent recording waits for a started peer and leaves the checkpoint unpublished', async () => {
+  const parent = resolve('.spider/scratch/checkpoint-fixtures'); await fs.mkdir(parent, { recursive: true });
+  const root = await fs.mkdtemp(join(parent, 'proof-')); roots.push(root);
+  const gate = Promise.withResolvers<void>(), entered = Promise.withResolvers<void>();
+  let attempt: Promise<unknown> | undefined;
+  try {
+    const files = ['first', 'second'].map(path => ({ path: join(root, path), bytes: Buffer.from(path), expected: null }));
+    const checkpoint = await beginRunCheckpoint(root, files.map(file => file.path));
+    const saved = join(root, 'checkpoint.json'), before = await fs.readFile(saved);
+    const backup = (file: (typeof files)[number]) => join(root, 'backups', `checkpoint-${digest(file.bytes)}`);
+    await fs.mkdir(join(root, 'backups'), { recursive: true });
+    await fs.writeFile(backup(files[0]!), 'corrupt', { mode: 0o600 });
+    await fs.writeFile(backup(files[1]!), files[1]!.bytes, { mode: 0o600 });
+    vi.mocked(fs.readFile).mockImplementation((async (...args: Parameters<typeof real.readFile>) => {
+      if (args[0] === backup(files[1]!)) { entered.resolve(); await gate.promise; }
+      return real.readFile(...args);
+    }) as typeof fs.readFile);
+    attempt = recordCheckpointIntents(root, checkpoint, files, await readJournal(root)).catch(error => error);
+    expect(await Promise.race([entered.promise.then(() => 'peer started'), attempt.then(() => 'finished'), delay(5000, 'not started', { ref: false })])).toBe('peer started');
+    expect(await Promise.race([attempt.then(() => 'finished'), delay(150, 'waiting')])).toBe('waiting');
+    gate.resolve();
+    expect(await attempt).toMatchObject({ code: 'backup-verification-failed' });
+    expect(checkpoint.runs[0]!.planned).toEqual([]);
+    expect(await fs.readFile(saved)).toEqual(before);
+  } finally { gate.resolve(); await attempt; }
 });

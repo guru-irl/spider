@@ -385,7 +385,7 @@ describe('machine consoles in the agent tree', () => {
 });
 
 describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar without machine controls (requires SPIDER_HERDR_MOD_FIXTURE; no app window)', () => {
-  const props = { modId: 'spider-agents', labelContract: HerdrLabelContract, labelFont: 'Glass Label', machines: configured };
+  const props = { modId: 'spider-agents', labelContract: HerdrLabelContract, labelFont: 'Example Label', machines: configured };
   async function agentsView(extra: Record<string, unknown> = {}, store = new Map<string, unknown>()) {
     const clones = await applyLookPatches(await currentClones(), shippedPatches as LookPatchSet);
     const Agents = loadView(clones.agents.files['main.js'], { agents: () => [], terminals: () => [], panes: () => [], focused: () => null, spaces: () => [], theme: () => palette,

@@ -7,7 +7,7 @@ import { installFresh } from '../native/installation.js';
 import { validateInstalledLook } from '../native/installed-look.js';
 
 export const scenarios: readonly ScenarioDefinition[] = [{
-  id: storyId('S52'), title: 'First setup installs the neutral look, exact palette, fonts and unchanged paste mapping', tiers: ['headless', 'app'],
+  id: storyId('S52'), title: 'First setup installs the neutral look and exact palette without changing paste mapping', tiers: ['headless', 'app'],
   async run(suite) {
     if (suite.options.tier === 'app') {
       await suite.evidence('native-first-load-prerequisite.json', { prerequisite: 'P2-native-rendered-ui-input-hook', coverage: 'installed documents are checked separately in headless; actual native first load and font readiness need the approved batch' });
@@ -33,8 +33,11 @@ export const scenarios: readonly ScenarioDefinition[] = [{
     await suite.evidence('installed-look-observations.json', observations);
     await suite.evidence('installed-look-contrast.json', validateInstalledLook(observations));
     expect((observations.keys.global as Record<string, unknown>)['ctrl-shift-f']).toBe(previousKeys.global['ctrl-shift-f']);
-    const fonts = ['GoogleSansFlex.ttf', 'GlassLabel-Bold.ttf'];
-    for (const font of fonts) expect((await readFile(suite.ownPath(join(installed.appHome, 'fonts', font)))).length, `installed font ${font}`).toBeGreaterThan(1024);
+    const fonts = ['GoogleSansFlex.ttf', 'GlassLabel-Bold.ttf', 'GoogleSansFlex-OFL.txt', 'GoogleSansFlex-TRADEMARKS.md'];
+    for (const font of fonts) {
+      const file = await lstat(suite.ownPath(join(installed.appHome, 'fonts', font))).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
+      expect(file, `retired font ${font}`).toBeNull();
+    }
     const checks: object[] = [];
     expect(Object.keys(installed.mods).filter(name => name.startsWith('spider-')).sort()).toEqual(['spider-agents', 'spider-chrome', 'spider-pane', 'spider-panel', 'spider-rail', 'spider-spaces', 'spider-tabs']);
     const retired = await lstat(suite.ownPath(join(installed.appHome, 'mods/spider-machines'))).catch(error => { if (error.code === 'ENOENT') return null; throw error; });

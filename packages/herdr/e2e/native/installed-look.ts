@@ -33,7 +33,7 @@ export function validateInstalledLook(raw: unknown): InstalledLookReport {
   equal(appTheme.ansi, ansi, 'ANSI palette');
   equal(object(appTheme.colors).accent, '#d9d9db', 'app accent');
   equal(layout.theme, 'spider-glass', 'layout theme');
-  equal(layout.ui_font, 'Google Sans Flex', 'body font');
+  equal(layout.ui_font, 'CaskaydiaCove Nerd Font', 'body font');
   equal(layout.terminal_opacity, 0, 'terminal opacity');
   equal(layout.terminal_padding, [13, 13], 'terminal padding');
   const colors = object(layout.colors);

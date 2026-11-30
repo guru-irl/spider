@@ -7,7 +7,7 @@ import { composite, contrastRatio } from '../look/contrast.js';
 import theme from '../../assets/themes/spider-glass.json' with { type: 'json' };
 
 const layouts = new URL('./fixtures/herdr-0.1.12/layouts/', import.meta.url);
-const names = { agents: 'spider-agents', spaces: 'spider-spaces', pane: 'spider-pane', tabs: 'spider-tabs', spider: 'spider-panel', chrome: 'spider-chrome', bodyFont: 'Google Sans Flex' };
+const names = { agents: 'spider-agents', spaces: 'spider-spaces', pane: 'spider-pane', tabs: 'spider-tabs', spider: 'spider-panel', chrome: 'spider-chrome', bodyFont: 'CaskaydiaCove Nerd Font' };
 async function source(): Promise<any> {
   return JSON.parse(await readFile(new URL('main.json', layouts), 'utf8'));
 }

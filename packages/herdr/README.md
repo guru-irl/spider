@@ -1,6 +1,6 @@
 # @spider/herdr
 
-This package integrates spider with Herdr, a terminal workspace made of the `hc` core and the `herdr-app` window. It contains the `hc` and app clients, the status adapter, the session feed and its IPC endpoint, remote execution, agent consoles, the job monitor, subagent viewers, session records and resume, spaces setup, role templates, the SSH routing policy, the installer, and the doctor. Its assets are the Herdr mods, patches for cloned Herdr mods, themes, key bindings, and fonts.
+This package integrates spider with Herdr, a terminal workspace made of the `hc` core and the `herdr-app` window. It contains the `hc` and app clients, the status adapter, the session feed and its IPC endpoint, remote execution, agent consoles, the job monitor, subagent viewers, session records and resume, spaces setup, role templates, the SSH routing policy, the installer, and the doctor. Its assets are the Herdr mods, patches for cloned Herdr mods, themes, and key bindings.
 
 For setup and use, see the [Herdr integration guide](../../docs/guide/herdr.md).
 
@@ -43,7 +43,7 @@ This package does not own:
 | `assets/shared/feed.js` | The feed parser shared by the mods. Setup copies it into each mod that uses it. |
 | `assets/agents/connections.js` | Native machine state classification shared by the machine UI and roaming hub through `@spider/herdr/machine-connections`. |
 | `assets/agents/children.js` | The projection of runs, consoles, and jobs into sidebar rows. Setup copies it into the cloned agents mod. |
-| `assets/look/`, `assets/themes/`, `assets/fonts/` | Patches, layout edits, the Herdr and pi themes, and the bundled fonts. |
+| `assets/look/`, `assets/themes/` | Patches, layout edits, and the Herdr and pi themes. |
 | `assets/keys.json` | The five terminal key bindings. |
 | `assets/shell/resume.sh` | The resume hook that the rc block sources. |
 | `assets/templates/` | The role template and role instructions. |
@@ -115,4 +115,4 @@ The default suite runs every scenario against a fake `hc` (`src/__tests__/fake-h
 
 ## License
 
-The code is MIT. The bundled fonts are under the SIL Open Font License 1.1. Portions of `assets/look/patches.json` are derived from Herdr's built-in mods under the Apache License 2.0. The package license is `MIT AND OFL-1.1 AND Apache-2.0`. See [LICENSE](LICENSE), the notices in `assets/fonts/`, and `assets/look/NOTICE`.
+The code is MIT. Portions of `assets/look/patches.json` are derived from Herdr's built-in mods under the Apache License 2.0. The package license is `MIT AND Apache-2.0`. See [LICENSE](LICENSE) and `assets/look/NOTICE`.

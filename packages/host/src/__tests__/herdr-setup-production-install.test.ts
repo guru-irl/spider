@@ -4,6 +4,7 @@ import { join, dirname } from 'node:path';
 import { setupHerdr } from '../../../herdr/src/setup/installer.js';
 import { runHerdrCli } from '../../../herdr/src/setup/cli.js';
 import { readJournal, digest } from '../../../herdr/src/setup/backup.js';
+import { fontFixture } from '../../../herdr/src/__tests__/font-fixture.js';
 import { cleanup } from './herdr-setup-fixture.js';
 import { focusedSetupFixture } from './herdr-setup-focused-fixture.js';
 import { editUnrelated } from './herdr-setup-production-helpers.js';
@@ -69,11 +70,15 @@ test('production installs italic identities and sharp chrome in owned clones', a
 
 test('production layout passes selected font families and retention to the consuming mods', async () => {
   const f = await focusedSetupFixture();
-  const fonts = join(f.root, 'packages/herdr/assets/fonts');
+  const fonts = join(f.h.root, 'custom-fonts');
+  await mkdir(fonts);
+  await writeFile(join(fonts, 'label.ttf'), fontFixture('Example Label'));
+  await writeFile(join(fonts, 'paths.ttf'), fontFixture('Example Paths'));
+  await writeFile(join(fonts, 'LICENSE.txt'), 'Example licence');
   const config = JSON.parse(await readFile(f.request.configPath, 'utf8'));
   config.fonts = {
-    label: { path: join(fonts, 'GoogleSansFlex.ttf'), license: join(fonts, 'GoogleSansFlex-OFL.txt') },
-    paths: { path: join(fonts, 'GlassLabel-Bold.ttf'), license: join(fonts, 'GoogleSansFlex-OFL.txt') },
+    label: { path: join(fonts, 'label.ttf'), license: join(fonts, 'LICENSE.txt') },
+    paths: { path: join(fonts, 'paths.ttf'), license: join(fonts, 'LICENSE.txt') },
   };
   config.limits = { completedRows: 7, completedHours: 3 };
   await writeFile(f.request.configPath, JSON.stringify(config));
@@ -83,10 +88,10 @@ test('production layout passes selected font families and retention to the consu
   const contents: any[] = [];
   const visit = (node: any) => { if (node?.content?.mod) contents.push(node.content); if (node?.content?.pane?.header) visit(node.content.pane.header); for (const child of node?.children ?? []) visit(child); };
   visit(layout);
-  expect(contents.find(c => c.mod === 'spider-agents')?.props).toMatchObject({ labelFont: 'Google Sans Flex', retention: { completedRows: 7, completedHours: 3 }, notifications: { sound: true } });
+  expect(contents.find(c => c.mod === 'spider-agents')?.props).toMatchObject({ labelFont: 'Example Label', retention: { completedRows: 7, completedHours: 3 }, notifications: { sound: true } });
   expect(contents.find(c => c.mod === 'spider-panel')?.props).toMatchObject({ retention: { completedRows: 7, completedHours: 3 } });
-  expect(contents.find(c => c.mod === 'spider-spaces')?.props).toMatchObject({ labelFont: 'Google Sans Flex' });
-  expect(contents.find(c => c.mod === 'spider-pane')?.props).toMatchObject({ pathFont: 'Glass Label' });
+  expect(contents.find(c => c.mod === 'spider-spaces')?.props).toMatchObject({ labelFont: 'Example Label' });
+  expect(contents.find(c => c.mod === 'spider-pane')?.props).toMatchObject({ pathFont: 'Example Paths' });
 });
 
 test('production refuses an unowned same-named mod before any backup', async () => {

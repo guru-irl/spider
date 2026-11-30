@@ -67,7 +67,7 @@ describe('Herdr UI theme accents', () => {
 
 describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar look on the current built-ins (requires SPIDER_HERDR_MOD_FIXTURE; no app window)', () => {
   afterEach(() => vi.unstubAllGlobals());
-  const props = { modId: 'spider-agents', labelContract: HerdrLabelContract, labelFont: 'Glass Label' };
+  const props = { modId: 'spider-agents', labelContract: HerdrLabelContract, labelFont: 'Example Label' };
 
   async function railFixture(colors = palette) {
     const clones = await applyLookPatches(await currentClones(), shippedPatches as LookPatchSet);

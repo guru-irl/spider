@@ -6,7 +6,11 @@ import { priceCall } from "../usage/price.js";
 import type { ModelRef } from "../usage/types.js";
 import type { InputBandHost } from "./index.js";
 
-type Mode = { chatContainer: Container; addCacheMissNotice(miss: { missedTokens: number }): void };
+const PATCH = Symbol.for("spider.cache-miss.notice");
+type Miss = { missedTokens: number };
+type Binding = { active: boolean; run: (mode: Mode, miss: Miss, native: () => void) => void };
+type Slot = { native: Mode["addCacheMissNotice"]; wrapped: Mode["addCacheMissNotice"]; current?: Binding };
+type Mode = { chatContainer: Container; addCacheMissNotice(miss: Miss): void; [PATCH]?: Slot };
 type Options = { theme(): Theme; iconStyle(): IconStyle; model(): ModelRef | undefined };
 const STOCK_NOTICE = /^Cache miss(?: after (model switch|\d+m idle))?: (\S+ tokens re-billed)(?: \((~\$\d+\.\d{2})\))?$/u;
 
@@ -28,18 +32,27 @@ export function installCacheMissNotice(host: InputBandHost, options: Options): (
   const { Spacer, Text } = host;
   if (!mode || !Spacer || !Text || typeof mode.addCacheMissNotice !== "function" ||
       !Object.getOwnPropertyDescriptor(mode, "addCacheMissNotice")?.writable) return () => {};
-  const native = mode.addCacheMissNotice;
-  const source = Function.prototype.toString.call(native);
-  if (!["formatTokens(miss.missedTokens)", "tokens re-billed", "this.chatContainer.addChild(new Spacer(1))",
-    "this.chatContainer.addChild(new ThemedText", 'theme.fg("warning"'].every(part => source.includes(part))) return () => {};
-
-  let active = true;
-  const wrap: Mode["addCacheMissNotice"] = function (this: Mode, miss) {
-    const children = this.chatContainer?.children;
+  let slot = Object.hasOwn(mode, PATCH) ? mode[PATCH] : undefined;
+  if (!slot) {
+    const native = mode.addCacheMissNotice;
+    const source = Function.prototype.toString.call(native);
+    if (!["formatTokens(miss.missedTokens)", "tokens re-billed", "this.chatContainer.addChild(new Spacer(1))",
+      "this.chatContainer.addChild(new ThemedText", 'theme.fg("warning"'].every(part => source.includes(part))) return () => {};
+    const next: Slot = { native, wrapped: function (this: Mode, miss) {
+      const current = next.current;
+      if (current) current.run(this, miss, () => native.call(this, miss));
+      else native.call(this, miss);
+    } };
+    Object.defineProperty(mode, PATCH, { value: next, configurable: true });
+    mode.addCacheMissNotice = next.wrapped;
+    slot = next;
+  }
+  const current: Binding = { active: true, run: (instance, miss, native) => {
+    const children = instance.chatContainer?.children;
     const before = children?.length;
     // Pi owns the emission threshold, idle threshold, and token formatting.
-    native.call(this, miss);
-    if (!active || !children || before === undefined || this.chatContainer.children !== children || children.length !== before + 2) return;
+    native();
+    if (!current.active || !children || before === undefined || instance.chatContainer.children !== children || children.length !== before + 2) return;
     const [spacer, notice] = [children[before], children[before + 1]];
     if (!(spacer instanceof Spacer) || spacer.render(1).length !== 1 || !(notice instanceof Text)) return;
     const nativeRender = notice.render;
@@ -52,17 +65,23 @@ export function installCacheMissNotice(host: InputBandHost, options: Options): (
     const details = [reason, tokens, cost].filter(Boolean).join(" · ");
     const styled = new Text("", 1, 0);
     notice.render = width => {
-      if (!active) return nativeRender.call(notice, width);
+      if (!current.active) return nativeRender.call(notice, width);
       if (width < 1) return [];
       const theme = options.theme();
       const title = theme.fg("warning", `${icon(options.iconStyle(), "cacheMiss")} Cache miss`);
       styled.setText(truncateToWidth(title + theme.fg("dim", ` · ${details}`), width > 2 ? width - 2 : width));
       return styled.render(width);
     };
-  };
-  mode.addCacheMissNotice = wrap;
+  } };
+  slot.current = current;
+  const installed = slot;
   return () => {
-    active = false;
-    if (mode.addCacheMissNotice === wrap) mode.addCacheMissNotice = native;
+    current.active = false;
+    if (installed.current !== current) return;
+    installed.current = undefined;
+    if (mode.addCacheMissNotice === installed.wrapped) {
+      mode.addCacheMissNotice = installed.native;
+      delete mode[PATCH];
+    }
   };
 }

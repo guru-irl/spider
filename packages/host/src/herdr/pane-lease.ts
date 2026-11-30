@@ -12,3 +12,31 @@ if(value.state==='stopped'){if(value.expiresAt!==0)fail();try{fs.unlinkSync(file
 else{const temporary=file+'.'+crypto.randomUUID()+'.new';const fd=fs.openSync(temporary,fs.constants.O_WRONLY|fs.constants.O_CREAT|fs.constants.O_EXCL,0o600);try{fs.writeFileSync(fd,bytes);fs.fsyncSync(fd)}finally{fs.closeSync(fd)}fs.renameSync(temporary,file)}
 }catch(error){process.stderr.write('pane-lease-unsafe\n');process.exitCode=1}
 `;
+
+// Run on the selected console machine. The binding is shared with a live
+// runtime, so publishing it in place would expose a truncated document.
+export const CONSOLE_BINDING_WRITER: string = String.raw`
+try {
+  const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto');
+  const [root, file] = process.argv.slice(1), uid = process.getuid?.();
+  const fail = () => { throw new Error('console-binding-unsafe'); };
+  const check = (name, privateRoot) => {
+    const info = fs.lstatSync(name);
+    if (info.isSymbolicLink() || !info.isDirectory() || uid !== undefined && (info.uid !== uid || privateRoot && (info.mode & 0o077) !== 0)) fail();
+  };
+  if (!path.isAbsolute(root) || fs.realpathSync(root) !== root || !path.isAbsolute(file) || path.resolve(file) !== file) fail();
+  check(root, true);
+  const parts = path.relative(root, file).split(path.sep);
+  if (parts.length !== 3 || parts[0] !== '.consoles' || !/^[a-f0-9]{32}$/.test(parts[1]) || parts[2] !== 'view-lease.json') fail();
+  const parent = path.join(root, parts[0], parts[1]);
+  check(path.join(root, parts[0]), false); check(parent, false);
+  const bytes = fs.readFileSync(0); if (bytes.length > 4096) fail();
+  const temporary = file + '.' + crypto.randomUUID() + '.new';
+  let created = false;
+  try {
+    const fd = fs.openSync(temporary, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600); created = true;
+    try { fs.writeFileSync(fd, bytes); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+    fs.renameSync(temporary, file);
+  } catch (error) { if (created) { try { fs.unlinkSync(temporary); } catch {} } throw error; }
+} catch (error) { process.stderr.write('console-binding-unsafe\n'); process.exitCode = 1; }
+`;

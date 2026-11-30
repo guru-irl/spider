@@ -1,10 +1,5 @@
-import { readFileSync } from "node:fs";
-import { createRequire } from "node:module";
-import { pathToFileURL } from "node:url";
 import { Spacer, type Component } from "@earendil-works/pi-tui";
-import ts from "typescript";
-import { expect, it } from "vitest";
-import { joinToolCards } from "../tool-card-join.js";
+import { expect, it, vi } from "vitest";
 
 it("uses the latest mouse translation code on a cached container", async () => {
   const clicks: number[] = [];
@@ -24,21 +19,29 @@ it("uses the latest mouse translation code on a cached container", async () => {
       }
     },
   };
-  const draw = (join: typeof joinToolCards) => join(container, container.render(), 10,
-    child => child === first || child === second, (row, edge) => row === edge);
-  const click = () => container.handleMouse({ type: "click", button: "left", x: 0, y: 4, width: 10, height: 6 });
-  draw(joinToolCards);
-  click();
-  expect(clicks).toEqual([0]);
+  // Model an older release with a distinguishable mouse translation.
+  const legacy: { layout?: typeof childLines; mouse?: Component["handleMouse"] } = {};
+  Object.defineProperty(container, Symbol.for("spider.tool-card-join.mouse"), { value: legacy });
+  const nativeMouse = container.handleMouse;
+  container.handleMouse = function (event) {
+    const translated = legacy.layout;
+    if (!translated) return nativeMouse.call(this, event);
+    const previous = this.childLines;
+    this.childLines = translated;
+    try { return nativeMouse.call(this, { ...event, x: event.x + 5 }); }
+    finally { this.childLines = previous; }
+  };
 
-  const source = readFileSync(new URL("../tool-card-join.ts", import.meta.url), "utf8");
-  const changed = source.replace("const previous = cached.childLines;", "event = { ...event, x: event.x + 5 }; const previous = cached.childLines;")
-    .replace('"@earendil-works/pi-tui"', JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve("@earendil-works/pi-tui")).href));
-  expect(source).toContain("const previous = cached.childLines;");
-  const js = ts.transpileModule(changed, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ESNext } }).outputText;
-  const url = `data:text/javascript;base64,${Buffer.from(js).toString("base64")}`;
-  const next = await import(/* @vite-ignore */ url) as typeof import("../tool-card-join.js");
+  const firstVersion = await import("../tool-card-join.js");
+  const draw = (join: typeof firstVersion.joinToolCards) => join(container, container.render(), 10,
+    child => child === first || child === second, (row, edge) => row === edge);
+  draw(firstVersion.joinToolCards);
+  let staleCalls = 0;
+  legacy.mouse = () => { staleCalls++; return { handled: true }; };
+  vi.resetModules();
+  const next = await import("../tool-card-join.js");
   draw(next.joinToolCards);
-  click();
-  expect(clicks).toEqual([0, 5]);
+  container.handleMouse({ type: "click", button: "left", x: 0, y: 4, width: 10, height: 6 });
+  expect(clicks).toEqual([0]);
+  expect(staleCalls).toBe(0);
 });

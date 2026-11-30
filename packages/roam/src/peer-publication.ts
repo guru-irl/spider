@@ -5,7 +5,7 @@ import { parseConfig, readPeer } from "./config";
 import type { Peer, RoamConfig } from "./contracts";
 import { openJournal, readPeerReservationDatabase, readProvisionHistory } from "./journal";
 import { openPeerReservations } from "./peer-reservations";
-import { readFirstBoxFile, validFirstBoxOperationId } from "./provision-first-box";
+import { readPrivateProvisionJson, validProvisionOperationId } from "./provision-input";
 import { isV0Alias, parseV0RouteFile, V0_ROUTE_MAX_BYTES, type V0RouteFile } from "./relocate/intercom-routes";
 import { readLocalIdentity } from "./runtime";
 
@@ -33,7 +33,7 @@ function object(value: unknown): Record<string, unknown> {
 function readIntent(value: unknown): PeerPublicationIntent {
   const raw = object(value);
   const { operationId, alias, before, after } = raw;
-  if (!validFirstBoxOperationId(operationId) || !isV0Alias(alias) || Object.keys(raw).length !== 4) throw conflict();
+  if (!validProvisionOperationId(operationId) || !isV0Alias(alias) || Object.keys(raw).length !== 4) throw conflict();
   function readSlots(value: unknown): PeerPublicationSlots {
     const slots = object(value);
     if (Object.keys(slots).length !== 2) throw conflict();
@@ -67,8 +67,8 @@ function readHubFiles(root: string) {
   let raw: unknown, rawRoutes: unknown, hub: RoamConfig;
   try {
     hub = readLocalIdentity(root);
-    raw = readFirstBoxFile(configFile, CONFIG_MAX_BYTES);
-    rawRoutes = readFirstBoxFile(routeFile, V0_ROUTE_MAX_BYTES);
+    raw = readPrivateProvisionJson(configFile, CONFIG_MAX_BYTES);
+    rawRoutes = readPrivateProvisionJson(routeFile, V0_ROUTE_MAX_BYTES);
   } catch { throw pending(); }
   if (hub.role !== "hub" || hub.intercom.enabled) throw conflict();
   const config = object(raw), route = object(rawRoutes);
@@ -81,6 +81,11 @@ function readHubFiles(root: string) {
   return { directory, configFile, routeFile, hub, routes, config, route };
 }
 type HubFiles = ReturnType<typeof readHubFiles>;
+
+export function readDirectPeerRoster(root: string): { config: RoamConfig; routes: readonly Peer[] } {
+  const { hub, routes } = readHubFiles(root);
+  return { config: hub, routes: routes.sendTo };
+}
 
 function slotIndex(entries: readonly Peer[], alias: string, ids: readonly string[]): number {
   let index = -1;

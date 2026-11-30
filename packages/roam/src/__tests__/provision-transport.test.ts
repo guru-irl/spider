@@ -6,23 +6,23 @@ import * as bytesClient from "../../../herdr/src/client/bytes";
 import * as coreClient from "../../../herdr/src/client/hc";
 import * as liveness from "../../../herdr/src/client/liveness";
 import { HerdrError } from "../../../herdr/src/client/parse";
-import { readFirstBoxReservation, reserveFirstBox } from "../provision-first-box";
+import { withProcessLock } from "@spider/herdr/sessions/registry";
+import { openPeerReservations, type EnrollmentReservation, type FreshEnrollmentRequest } from "../peer-reservations";
 import * as transportModule from "../transport";
+import type { ProvisionTransport } from "../transport";
 import { BOOTSTRAP_HOME_SCRIPT, BOOTSTRAP_AGENT_DIRECTORY_SCRIPT, BOOTSTRAP_SCRIPT, BOOTSTRAP_SETTINGS_SCRIPT } from "../bootstrap-script";
 import { selectedSettingsDigests } from "../selected-files";
-import type { SettingsDestinationPreview, SettingsKeyDigest } from "../selected-files";
-import type { Journal, Peer, Transport } from "../contracts";
+import type { Journal, Peer } from "../contracts";
 import { bootstrapPeer, inventoryEnvelope } from "./bootstrap-fixture";
 
 type CoreFence = { local: string; remote: string };
 const coreFence: CoreFence = { local: "local-core", remote: "remote-core" };
-type ProvisionTransport = { transport: Transport; probeAgentDirectory(peer: Peer, home: string): Promise<{ status: "default" | "custom" | "unknown"; core: CoreFence }>;
-  previewSettings(peer: Peer, home: string, entries: readonly SettingsKeyDigest[], maximum: number, core: CoreFence, selectedPaths?: readonly string[]): Promise<SettingsDestinationPreview>;
-  claimIdentity(peer: Peer, operationId: string, core: CoreFence): Promise<{ machineId: string; coreId: string }>;
-  executeProvision(peer: Peer, request: Record<string, unknown>): Promise<unknown>;
-  launchRelease(peer: Peer, operationId: string, requestFile: string): Promise<{ terminal: string }> };
-type Factory = (options: { binary: string; env: Readonly<NodeJS.ProcessEnv>; enrolled: readonly Peer[] }, journal: Journal, firstBox?: { alias: string; core: CoreFence }) => ProvisionTransport;
-const create = (transportModule as typeof transportModule & { createProvisionTransport?: Factory }).createProvisionTransport;
+const create = transportModule.createProvisionTransport;
+function enrollmentFor(peer: Peer): EnrollmentReservation {
+  return { version: 1, hubMachineId: "00000000-0000-4000-8000-000000000002", machineId: peer.machineId, alias: peer.alias,
+    paths: { node: peer.node, core: peer.core, globalRoot: peer.globalRoot, npmPrefix: "/home/fixture/install",
+      agentDir: peer.agentDir ?? "/home/fixture/agent" }, core: coreFence, operationId: "op" };
+}
 
 afterEach(() => { vi.restoreAllMocks(); });
 
@@ -715,13 +715,13 @@ it("does not claim or resolve an identity after the reserved exact route changes
   vi.mocked(coreClient.invokeCli).mockImplementation(async (_binary, argv) => argv[0] === "server"
     ? { core: { id: "local-core" }, version: "0.1.16" }
     : { machines: [{ name: bootstrapPeer.alias, id: "replacement-core", state: "connected" }] });
-  const port = create!(f.options, f.journal, { alias: bootstrapPeer.alias, core: coreFence });
+  const port = create!(f.options, f.journal, enrollmentFor(bootstrapPeer));
   await expect(port.claimIdentity(bootstrapPeer, "op-1", coreFence)).rejects.toMatchObject({ code: "core-changed", retryable: true });
   await expect(port.transport.resolve(bootstrapPeer)).rejects.toMatchObject({ code: "core-changed", retryable: true });
   expect(f.calls).toEqual([]);
 });
 
-it("runs the actual first-box claim, refusing an occupied root and reusing a matching identity", async () => {
+it("runs the actual fresh claim, refusing an occupied root and reusing a matching identity", async () => {
   const home = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, "first-claim-"));
   try {
     const peer = { ...bootstrapPeer, globalRoot: join(home, "roaming"), core: join(home, "hc") };
@@ -740,7 +740,7 @@ it("runs the actual first-box claim, refusing an occupied root and reusing a mat
       expect(run.status, run.stderr).toBe(0);
       return Buffer.from(run.stdout);
     });
-    const port = create!(f.options, f.journal, { alias: peer.alias, core: coreFence });
+    const port = create!(f.options, f.journal, enrollmentFor(peer));
     const claim = () => port.claimIdentity(peer, "op-1", coreFence);
     const identity = join(peer.globalRoot, "roam", "machine.json");
     await expect(claim()).rejects.toMatchObject({ code: "unsafe-identity" });
@@ -757,34 +757,42 @@ it("runs the actual first-box claim, refusing an occupied root and reusing a mat
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
-it("reuses one private first-box reservation and refuses changed inputs or a second box", async () => {
+it("keeps independent reservations private, reuses only exact options, and refuses an unsafe legacy file", async () => {
   const root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, "reserve-"));
   try {
     const roam = join(root, "roam"), hubMachineId = "00000000-0000-4000-8000-000000000002";
     mkdirSync(roam, { mode: 0o700 });
     writeFileSync(join(roam, "machine.json"), JSON.stringify({ machineId: hubMachineId }), { mode: 0o600 });
+    writeFileSync(join(roam, "intercom-v0.json"), JSON.stringify({ version: 1, sendTo: [], acceptFrom: [] }), { mode: 0o600 });
     const config = { enabled: false, role: "hub", machineId: hubMachineId, hubMachineId, coreUnit: "launchd", peers: [] };
     const configure = () => writeFileSync(join(roam, "config.json"), JSON.stringify(config), { mode: 0o600 });
     const request = { alias: "build-box", core: coreFence, operationId: "first-op", paths: {
       core: bootstrapPeer.core, node: bootstrapPeer.node, globalRoot: bootstrapPeer.globalRoot,
       npmPrefix: "/home/fixture/install", agentDir: "/home/fixture/agent",
     } };
+    const store = openPeerReservations(root), lock = <T>(work: () => T) => withProcessLock(roam, "roam-configuration", async () => work());
+    const reserve = (input: FreshEnrollmentRequest) => lock(() => store.reserve(input));
     configure();
-    await expect(reserveFirstBox(root, request)).rejects.toMatchObject({ message: "provision-enroll-requires-enabled-hub" });
-    await expect(readFirstBoxReservation(root)).resolves.toBeNull();
+    await expect(reserve(request)).rejects.toMatchObject({ message: "provision-enroll-requires-enabled-hub" });
+    expect(store.get(request.alias)).toBeNull();
     config.enabled = true; configure();
-    const saved = await reserveFirstBox(root, request);
+    const saved = await reserve(request);
     expect(saved).toEqual({ version: 1, hubMachineId, machineId: expect.stringMatching(/^[a-f0-9-]{36}$/), ...request });
     expect(saved.machineId).not.toBe(hubMachineId);
-    const file = join(roam, "setup-peer.json"), bytes = readFileSync(file);
+    const file = join(roam, "journal.db"), legacy = join(roam, "setup-peer.json");
     expect(lstatSync(file).mode & 0o7777).toBe(0o600);
     expect(lstatSync(file).nlink).toBe(1);
-    await expect(reserveFirstBox(root, { ...request, operationId: undefined })).resolves.toEqual(saved);
-    await expect(reserveFirstBox(root, { ...request, paths: { ...request.paths, node: "/different/node" } })).rejects.toThrow();
-    await expect(reserveFirstBox(root, { ...request, alias: "second-box" })).rejects.toThrow();
-    await expect(reserveFirstBox(root, { ...request, core: { ...coreFence, remote: "replacement-core" } })).rejects.toMatchObject({ message: "provision-core-changed" });
-    expect(readFileSync(file)).toEqual(bytes);
-    chmodSync(file, 0o644);
-    await expect(readFirstBoxReservation(root)).rejects.toThrow();
+    expect(existsSync(legacy)).toBe(false);
+    await expect(reserve({ ...request, operationId: undefined })).resolves.toEqual(saved);
+    await expect(reserve({ ...request, paths: { ...request.paths, node: "/different/node" } })).rejects.toThrow();
+    await expect(reserve({ ...request, alias: "second-box" })).rejects.toThrow();
+    await expect(reserve({ ...request, core: { ...coreFence, remote: "replacement-core" } })).rejects.toMatchObject({ message: "provision-core-changed" });
+    await expect(reserve({ ...request, alias: "second-box", core: { ...coreFence, remote: "second-core" }, operationId: "second-op" }))
+      .resolves.toMatchObject({ alias: "second-box", operationId: "second-op" });
+    expect(store.get(request.alias)).toEqual(saved);
+    writeFileSync(legacy, JSON.stringify(saved), { mode: 0o644 });
+    chmodSync(legacy, 0o644);
+    await expect(lock(() => store.importLegacy())).rejects.toThrow("provision-reservation-invalid");
+    expect(store.get(request.alias)).toEqual(saved);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

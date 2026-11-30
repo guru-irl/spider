@@ -17,7 +17,7 @@ import { confirmProvision, pinProvisionRelease, runProvisionCli, stageProvisionR
 import { healthyInventory, inventoryEnvelope } from "./bootstrap-fixture";
 import { BOOTSTRAP_HOME_SCRIPT, BOOTSTRAP_AGENT_DIRECTORY_SCRIPT, BOOTSTRAP_IDENTITY_SCRIPT, BOOTSTRAP_LEGACY_PAIR_SCRIPT, BOOTSTRAP_SCRIPT, BOOTSTRAP_SETTINGS_SCRIPT } from "../bootstrap-script";
 import { getProvisionRemoteScript, UnsupportedProvisioningNodeError } from "../provision-remote-script";
-import { readFirstBoxReservation } from "../provision-first-box";
+import { openPeerReservations, type EnrollmentReservation } from "../peer-reservations";
 import { readLocalIdentity } from "../runtime";
 import { readV0Routes } from "../relocate/intercom-routes";
 import { revokeMachine } from "../revocation";
@@ -664,7 +664,7 @@ it("pins the release hash across retry and refuses a symlink override", async ()
   await expect(pinProvisionRelease(link, 1024)).rejects.toThrow("release");
 }, 5000);
 
-function firstBoxFixture(ordinary = false) {
+function enrollmentFixture(ordinary = false) {
   const f = fixture(), agent = join(f.root, "agent"), herdr = join(f.root, "herdr"), routeFile = join(f.root, "roam", "intercom-v0.json");
   mkdirSync(herdr, { mode: 0o700 }); mkdirSync(agent, { mode: 0o700 });
   const paths = { node: "/home/demo/bin/node", core: "/home/demo/bin/hc", globalRoot: "/home/demo/spider",
@@ -681,20 +681,40 @@ function firstBoxFixture(ordinary = false) {
   writeFileSync(join(herdr, "config.json"), JSON.stringify({ mode: "core-only", enabled: true,
     core: { binary: "/fixture/hc", config: "/fixture/core.toml" }, globalRoot: f.root, agentDirectory: agent, shellRc: "/fixture/.zshrc", machines: [] }), { mode: 0o600 });
   vi.stubEnv("PI_CODING_AGENT_DIR", agent); vi.stubEnv("HC_SOCKET", join(process.env.SPIDER_GLOBAL_ROOT!, "first-box-hc.sock")); vi.stubEnv("HC_SESSION", "first-box");
-  const remote = { claimed: ordinary ? f.request.machineId : null as string | null, coreId: "remote-core", connected: true, enabled: false,
-    prepared: false, installs: 0, loseSetup: false, loseClaim: false, releaseReply: "success" as "success" | "failed" | "lost",
-    afterSetup: (_machineId: string) => {}, actions: [] as string[],
-    legacyPairs: "legacy-upgrade-ready" as string };
+  const addTarget = (alias: string, coreId: string, destination = paths, claimed: string | null = null) => {
+    const installedCli = `${destination.npmPrefix}/spider-releases/${releaseHash}/node_modules/@guru-irl/spider/dist/roam/cli.mjs`;
+    const peer = { ...basePeer, alias, node: destination.node, core: destination.core, coreUnit: destination.coreUnit,
+      globalRoot: destination.globalRoot, agentDir: destination.agentDir, pi: `${destination.npmPrefix}/bin/pi`, cli: installedCli };
+    const remote = { alias, paths: destination, peer, installedCli, claimed, coreId, connected: true, enabled: false,
+      prepared: false, installs: 0, loseSetup: false, loseClaim: false, invalidSetup: false, releaseReply: "success" as "success" | "failed" | "lost",
+      afterSetup: (_machineId: string): void | Promise<void> => {}, actions: [] as string[],
+      legacyPairs: "legacy-upgrade-ready" as string };
+    targets.set(alias, remote);
+    return remote;
+  };
+  const basePeer = peer;
+  const targets = new Map<string, ReturnType<typeof addTarget>>();
+  const remote = addTarget(target, "remote-core", paths, ordinary ? f.request.machineId : null);
+  function requestedTarget(argv: readonly string[]) {
+    const name = argv[argv.indexOf("--on") + 1], target = targets.get(name);
+    if (!target) throw new Error(`Unexpected fixture target: ${name}`);
+    return target;
+  }
   const envelope = (value: unknown) => Buffer.from(JSON.stringify(value));
   vi.spyOn(liveness, "requireCoreAvailable").mockResolvedValue(undefined);
   vi.spyOn(coreClient, "invokeCli").mockImplementation(async (_binary, argv) => {
     if (argv[0] === "server") return { core: { id: "local-core" }, version: "0.1.16" };
-    if (argv[0] === "machine") return { machines: [{ name: target, state: remote.connected ? "connected" : "disconnected", id: remote.coreId }] };
+    if (argv[0] === "machine") return { machines: [...targets.values()].map(item => ({ name: item.alias,
+      state: item.connected ? "connected" : "disconnected", id: item.coreId })) };
     if (argv[0] === "file") return { ok: true };
-    if (argv[0] === "run") { remote.installs++; remote.actions.push("install-release"); return { address: "build-box/t1" }; }
+    if (argv[0] === "run") {
+      const target = requestedTarget(argv);
+      target.installs++; target.actions.push("install-release"); return { address: `${target.alias}/t1` };
+    }
     throw new Error("unexpected Herdr command");
   });
   vi.spyOn(bytesClient, "invokeBytes").mockImplementation(async (_binary, argv, _env, options) => {
+    const remote = requestedTarget(argv), { paths, peer, installedCli } = remote;
     if (argv.includes("cat")) return envelope({ machineId: remote.claimed });
     if (argv.includes(BOOTSTRAP_HOME_SCRIPT)) return envelope("/home/demo");
     if (argv.includes(BOOTSTRAP_AGENT_DIRECTORY_SCRIPT)) return envelope({ version: 1, kind: "agent-directory", value: "default" });
@@ -714,12 +734,13 @@ function firstBoxFixture(ordinary = false) {
       remote.actions.push("box-setup");
       expect(argv.slice(argv.indexOf("--") + 1)).toEqual(["/usr/bin/env", `SPIDER_ROAM_PI=${peer.pi}`, `PI_CODING_AGENT_DIR=${paths.agentDir}`,
         paths.node, installedCli, "--global-root", paths.globalRoot, "roam", "agent", "--v0", "setup"]);
-      expect(request).toEqual({ version: 1, machineId: remote.claimed, hubMachineId: HUB, coreId: "remote-core", agentDir: paths.agentDir });
+      expect(request).toEqual({ version: 1, machineId: remote.claimed, hubMachineId: HUB, coreId: remote.coreId, agentDir: paths.agentDir });
       expect(remote.installs).toBe(1);
       expect(remote.actions.at(-2)).toBe("switchover");
       if (remote.loseSetup) throw new HerdrError("cli-timeout", "private remote diagnostics");
-      remote.afterSetup(request.machineId);
-      return envelope({ version: 1, kind: "v0-setup", machineId: remote.claimed, hubMachineId: HUB, coreId: "remote-core" });
+      await remote.afterSetup(request.machineId);
+      return envelope({ version: 1, kind: "v0-setup", machineId: remote.invalidSetup ? f.request.machineId : remote.claimed,
+        hubMachineId: HUB, coreId: remote.coreId });
     }
     remote.actions.push(request.action);
     let value: unknown;
@@ -752,15 +773,35 @@ function firstBoxFixture(ordinary = false) {
     const journal = openDb(join(f.root, "roam", "journal.db"));
     try { revokeMachine(journal, machineId); } finally { journal.close(); }
   }
-  const reservationFile = join(f.root, "roam", "setup-peer.json");
+  const reservationFile = join(f.root, "roam", "setup-peer.json"), configFile = join(f.root, "roam", "config.json");
+  const reservations = openPeerReservations(f.root);
+  const writePeers = (peers: readonly unknown[]) => writeFileSync(configFile, JSON.stringify({ ...JSON.parse(readFileSync(configFile, "utf8")), peers }));
+  const writeLegacy = (saved: EnrollmentReservation) => writeFileSync(reservationFile, JSON.stringify(saved), { mode: 0o600 });
+  function seedLegacyPeer() {
+    const saved: EnrollmentReservation = { version: 1, alias: target, machineId: peer.machineId, hubMachineId: HUB,
+      paths, core: { local: "local-core", remote: "remote-core" }, operationId: "legacy-op" };
+    remote.claimed = peer.machineId;
+    writeLegacy(saved);
+    writePeers([peer]); writeRoutes({ version: 1, sendTo: [peer], acceptFrom: [] });
+    return saved;
+  }
+  async function enroll(box: ReturnType<typeof addTarget>, operationId?: string) {
+    const argv = ["roam", "provision", box.alias, "--enroll", "--use-destination-auth", "--yes", "--release", f.release,
+      "--node", box.paths.node, "--hc", box.paths.core, "--box-root", box.paths.globalRoot, "--npm-prefix", box.paths.npmPrefix,
+      "--agent-dir", box.paths.agentDir, "--core-unit", box.paths.coreUnit, ...(operationId ? ["--operation-id", operationId] : []), "--json"];
+    let output = "", errors = "";
+    const code = await main(argv, { out: chunk => output += chunk, err: chunk => errors += chunk });
+    return { code, errors, envelope: JSON.parse(output) };
+  }
   vi.stubEnv("SPIDER_GLOBAL_ROOT", f.root);
-  return { ...f, paths, installedCli, peer, remote, request, routeFile, reservationFile, writeRoutes, out, err, forget,
+  return { ...f, paths, installedCli, peer, remote, request, configFile, routeFile, reservationFile, reservations, addTarget,
+    writePeers, writeRoutes, writeLegacy, seedLegacyPeer, enroll, out, err, forget,
     abandon: (target = request.target) => main(["roam", "provision", target, "--enroll", "--abandon"], io),
     run: (input: ProvisionCliRequest = request, options: Parameters<typeof runProvisionCli>[2] = { tty: false }) => runProvisionCli(input, io, options) };
 }
 
 it.each([false, true])("closes the outer and child after successful provision (ordinary=%s)", async ordinary => {
-  const f = firstBoxFixture(ordinary);
+  const f = enrollmentFixture(ordinary);
   const request = { ...f.request, operationId: "trial" };
   const result = await f.run(request);
   expect(result, f.err.join("")).toMatchObject({ code: 0, operationId: ordinary ? "trial-install" : "trial" });
@@ -777,7 +818,7 @@ it.each([false, true])("closes the outer and child after successful provision (o
 });
 
 it.each([false, true])("closes a declined operation without letting a later yes restart it (ordinary=%s)", async ordinary => {
-  const f = firstBoxFixture(ordinary), request = { ...f.request, operationId: "trial" };
+  const f = enrollmentFixture(ordinary), request = { ...f.request, operationId: "trial" };
   await expect(f.run(request, { tty: true, ask: async () => "no" })).resolves
     .toMatchObject({ code: 1, reason: "consent-refused" });
   expect(f.journal.lookupOperation("trial")?.state).toBe("done");
@@ -794,7 +835,7 @@ it.each([false, true])("closes a declined operation without letting a later yes 
 });
 
 it.each([false, true])("prints a usable next step after declined provision (ordinary=%s)", async ordinary => {
-  const f = firstBoxFixture(ordinary), request = { ...f.request, operationId: "trial" };
+  const f = enrollmentFixture(ordinary), request = { ...f.request, operationId: "trial" };
   const decline = { code: 1, reason: "consent-refused", repairCommand: null };
   const abandonCommand = `spider roam provision ${request.target} --enroll --abandon`;
   const checkHint = (output: string) => {
@@ -809,11 +850,11 @@ it.each([false, true])("prints a usable next step after declined provision (ordi
   await expect(f.run({ ...request, release: undefined })).resolves.toMatchObject(decline);
   checkHint(f.err.slice(previousMessages).join(""));
   expect(f.remote.actions).toEqual([]);
-  const saved = ordinary ? null : await readFirstBoxReservation(f.root);
+  const saved = ordinary ? null : f.reservations.get(f.request.target);
   if (!ordinary) {
     expect(saved).toMatchObject({ alias: request.target, operationId: "trial" });
     await expect(f.abandon()).resolves.toBe(0);
-    expect(await readFirstBoxReservation(f.root)).toBeNull();
+    expect(f.reservations.get(f.request.target)).toBeNull();
   }
   const next = await f.run({ ...request, operationId: undefined });
   expect(next, f.err.join("")).toMatchObject({ code: 0, operationId: expect.any(String) });
@@ -829,7 +870,7 @@ it.each([false, true])("prints a usable next step after declined provision (ordi
 });
 
 it("finishes a known preflight refusal without creating a child operation", async () => {
-  const f = firstBoxFixture(), request = { ...f.request, operationId: "trial" };
+  const f = enrollmentFixture(), request = { ...f.request, operationId: "trial" };
   f.remote.legacyPairs = "legacy-upgrade-blocked";
   await expect(f.run(request)).resolves.toMatchObject({ code: 1, reason: "legacy-pair-present" });
   expect(f.journal.lookupOperation("trial")?.state).toBe("done");
@@ -838,7 +879,7 @@ it("finishes a known preflight refusal without creating a child operation", asyn
 });
 
 it("closes both provision rows only after a validated failed release receipt", async () => {
-  const f = firstBoxFixture(), request = { ...f.request, operationId: "trial" };
+  const f = enrollmentFixture(), request = { ...f.request, operationId: "trial" };
   f.remote.releaseReply = "failed";
   await expect(f.run(request)).resolves.toMatchObject({ code: 1, reason: "npm-install-failed", operationId: "trial" });
   expect(f.journal.read("trial").at(-1)?.result).toEqual({ code: 1, reason: "npm-install-failed",
@@ -857,7 +898,7 @@ it("closes both provision rows only after a validated failed release receipt", a
 });
 
 it("keeps ordinary provision pending when its install lock is busy", async () => {
-  const f = firstBoxFixture(true), request = { ...f.request, operationId: "trial" };
+  const f = enrollmentFixture(true), request = { ...f.request, operationId: "trial" };
   const lock = registry.withProcessLock;
   vi.spyOn(registry, "withProcessLock").mockImplementation(async (directory, key, work, options) => {
     if (key === `provision:${f.peer.machineId}`) throw Object.assign(new Error("fixture busy"), { code: "lock-timeout" });
@@ -870,7 +911,7 @@ it("keeps ordinary provision pending when its install lock is busy", async () =>
 });
 
 it("keeps ordinary provision pending if an identity claim reply is lost", async () => {
-  const f = firstBoxFixture(true), request = { ...f.request, operationId: "trial" };
+  const f = enrollmentFixture(true), request = { ...f.request, operationId: "trial" };
   f.remote.loseClaim = true;
   await expect(f.run(request)).resolves.toMatchObject({ code: 3, reason: "cli-timeout", operationId: "trial-install" });
   expect(f.remote.actions).toEqual(["claim"]);
@@ -879,7 +920,7 @@ it("keeps ordinary provision pending if an identity claim reply is lost", async 
 });
 
 it("leaves a lost installer reply pending and does not finish it for changed arguments", async () => {
-  const f = firstBoxFixture(true), request = { ...f.request, operationId: "trial" };
+  const f = enrollmentFixture(true), request = { ...f.request, operationId: "trial" };
   f.remote.releaseReply = "lost";
   await expect(f.run(request)).resolves.toMatchObject({ code: 3, reason: "cli-timeout", operationId: "trial-install" });
   const outer = f.journal.read("trial"), child = f.journal.read("trial-install"), calls = [...f.remote.actions];
@@ -900,39 +941,54 @@ it("leaves a lost installer reply pending and does not finish it for changed arg
   expect(f.remote.installs).toBe(1);
 });
 
-it("first-box consent refusal never claims or installs", async () => {
-  const f = firstBoxFixture();
+it("enrollment consent refusal never claims or installs", async () => {
+  const f = enrollmentFixture();
   const prompts: string[] = [];
   await expect(f.run(f.request, { tty: true, async ask(text) { prompts.push(text); return "no"; } }))
     .resolves.toMatchObject({ code: 1, reason: "consent-refused", operationId: "first-op" });
   expect(prompts[0]).toMatch(/enable.*separate|enable.*locally/i);
   expect(f.remote.actions).toEqual([]);
   expect(readLocalIdentity(f.root).peers).toEqual([]);
-  expect(await readFirstBoxReservation(f.root)).toMatchObject({ alias: "build-box", operationId: "first-op" });
+  expect(f.reservations.get(f.request.target)).toMatchObject({ alias: "build-box", operationId: "first-op" });
 });
 
-it.each(["lost receipt", "conflicting route", "failed route write"] as const)("reconciles first provision after a %s without another install or participation write", async failure => {
-  const f = firstBoxFixture();
-  const other = { ...f.peer, alias: "other-box" };
+it.each(["lost receipt", "wrong receipt", "late conflicting route", "failed route write", "failed config write"] as const)(
+  "reconciles enrollment after a %s without another install or participation write", async failure => {
+  const f = enrollmentFixture();
+  const other = { ...f.peer, machineId: "00000000-0000-4000-8000-000000000003" };
+  let conflict: Buffer | undefined;
   if (failure === "lost receipt") f.remote.loseSetup = true;
-  if (failure === "conflicting route") f.writeRoutes({ version: 1, sendTo: [other], acceptFrom: [] });
+  if (failure === "wrong receipt") f.remote.invalidSetup = true;
+  if (failure === "late conflicting route") f.remote.afterSetup = () => {
+    f.writeRoutes({ version: 1, sendTo: [other], acceptFrom: [] });
+    conflict = readFileSync(f.routeFile);
+  };
   const write = registry.writePrivateJson;
   const writer = vi.spyOn(registry, "writePrivateJson").mockImplementation(async (file, ...args) => {
-    if (failure === "failed route write" && file === f.routeFile) throw new Error("fixture write failed");
+    if (failure === "failed route write" && file === f.routeFile || failure === "failed config write" && file === f.configFile)
+      throw new Error("fixture write failed");
     return write(file, ...args);
   });
   const before = readFileSync(f.routeFile);
   await expect(f.run()).resolves.toMatchObject({ code: 3, operationId: "first-op", repairCommand: null });
   writer.mockRestore();
-  expect(readLocalIdentity(f.root).peers).toHaveLength(failure === "failed route write" ? 1 : 0);
-  expect(readFileSync(f.routeFile)).toEqual(before);
+  const halfPublished = readLocalIdentity(f.root);
+  expect(halfPublished.peers).toEqual([]);
+  if (failure === "failed config write") {
+    expect(JSON.parse(readFileSync(f.routeFile, "utf8")).sendTo).toEqual([{ ...f.peer, machineId: f.remote.claimed }]);
+    expect(readV0Routes(f.root, halfPublished).sendTo).toEqual([]);
+  } else {
+    expect(readFileSync(f.routeFile)).toEqual(conflict ?? before);
+    expect(readV0Routes(f.root, halfPublished).sendTo).toEqual([]);
+  }
   expect(f.remote.actions).toContain("box-setup");
-  const reserved = await readFirstBoxReservation(f.root);
+  const reserved = f.reservations.get(f.request.target);
   expect(reserved?.machineId).toBe(f.remote.claimed);
   expect(f.remote.installs).toBe(1);
   expect(f.err.join("")).not.toContain("private remote diagnostics");
-  if (failure === "lost receipt") f.remote.loseSetup = false;
-  if (failure === "conflicting route") f.writeRoutes();
+  f.remote.loseSetup = false;
+  f.remote.invalidSetup = false;
+  if (failure === "late conflicting route") { f.remote.afterSetup = () => {}; f.writeRoutes(); }
   const result = await f.run({ ...f.request, operationId: undefined, release: undefined });
   expect(result).toMatchObject({ code: 0, operationId: "first-op", value: { installedCli: f.installedCli } });
   const config = readLocalIdentity(f.root);
@@ -956,65 +1012,111 @@ it.each(["lost receipt", "conflicting route", "failed route write"] as const)("r
   expect(f.remote.actions).toEqual(snapshot);
 });
 
-it("abandons the named unconsented reservation and accepts corrected paths", async () => {
-  const f = firstBoxFixture();
-  await expect(f.run({ ...f.request, enroll: { ...f.paths, node: "/home/demo/wrong-node" } }, { tty: true, async ask() { return "no"; } }))
+it("abandons only the named unconsented reservation while another alias can enroll", async () => {
+  const f = enrollmentFixture(), wrongPaths = { ...f.paths, node: "/home/demo/wrong-node" };
+  await expect(f.run({ ...f.request, enroll: wrongPaths }, { tty: true, async ask() { return "no"; } }))
     .resolves.toMatchObject({ code: 1, reason: "consent-refused" });
-  await expect(f.run({ ...f.request, target: "other-box" })).resolves.toMatchObject({ code: 1, reason: "provision-first-box-conflict" });
+  const original = JSON.stringify(f.reservations.get(f.request.target));
+  expect(JSON.parse(original)).toMatchObject({ paths: wrongPaths });
+  await expect(f.run()).resolves.toMatchObject({ code: 1, reason: "provision-enrollment-conflict" });
   expect(f.err.join("")).toContain("Reserved box: build-box");
   expect(f.err.join("")).toContain("/home/demo/wrong-node");
   expect(f.err.join("")).toContain("Box identity claim: not started");
   await expect(f.abandon("other-box")).resolves.toBe(1);
-  expect(existsSync(f.reservationFile)).toBe(true);
+  const other = f.addTarget("other-box", "other-core");
+  expect((await f.enroll(other, "other-op")).envelope).toMatchObject({ code: 0, operationId: "other-op" });
+  expect(JSON.stringify(f.reservations.get(f.request.target))).toBe(original);
   await expect(f.abandon()).resolves.toBe(0);
-  expect(existsSync(f.reservationFile)).toBe(false);
+  expect(f.reservations.get(f.request.target)).toBeNull();
   expect(f.remote.actions).toEqual([]);
   await expect(f.run({ ...f.request, operationId: "corrected-op" })).resolves.toMatchObject({ code: 0 });
-  expect(readLocalIdentity(f.root).peers).toHaveLength(1);
+  expect(readLocalIdentity(f.root).peers.map(p => p.alias)).toEqual([other.alias, f.request.target]);
 });
 
 it("does not claim after another command abandons its pending consent prompt", async () => {
-  const f = firstBoxFixture();
+  const f = enrollmentFixture();
   const result = await f.run(f.request, { tty: true, async ask() {
     expect(await f.abandon()).toBe(0);
     return "yes";
   } });
-  expect(result).toMatchObject({ code: 1, reason: "provision-first-box-conflict" });
+  expect(result).toMatchObject({ code: 1, reason: "provision-enrollment-conflict" });
+  expect(f.reservations.get(f.request.target)).toBeNull();
   expect(f.remote.actions).toEqual([]);
   expect(existsSync(f.reservationFile)).toBe(false);
 });
 
 it("refuses to abandon a claimed reservation even before the peer is published", async () => {
-  const f = firstBoxFixture();
+  const f = enrollmentFixture();
   f.remote.loseSetup = true;
   await expect(f.run()).resolves.toMatchObject({ code: 3 });
   expect(f.remote.claimed).not.toBeNull();
   expect(readLocalIdentity(f.root).peers).toEqual([]);
-  const before = readFileSync(f.reservationFile);
+  const before = f.reservations.get(f.request.target);
+  expect(before?.machineId).toBe(f.remote.claimed);
   await expect(f.abandon()).resolves.toBe(1);
-  expect(readFileSync(f.reservationFile)).toEqual(before);
+  expect(f.reservations.get(f.request.target)).toEqual(before);
   expect(f.err.join("")).toContain("Box identity claim: confirmed");
   expect(f.err.join("")).toMatch(/remove the claimed roaming root on the box/i);
   expect(f.err.join("")).not.toContain(f.remote.claimed);
 });
 
-it("refuses a changed first-box core without advising an impossible retry", async () => {
-  const f = firstBoxFixture();
+it("refuses a changed enrollment core without advising an impossible retry", async () => {
+  const f = enrollmentFixture();
   await expect(f.run(f.request, { tty: true, async ask() { f.remote.coreId = "replacement-core"; return "yes"; } }))
     .resolves.toMatchObject({ code: 1, reason: "provision-core-changed", operationId: "first-op" });
-  const saved = await readFirstBoxReservation(f.root);
+  const saved = f.reservations.get(f.request.target);
   expect(saved?.core.remote).toBe("remote-core");
   expect(f.remote.actions).toEqual([]);
   await expect(f.run()).resolves.toMatchObject({ code: 1, reason: "provision-core-changed", operationId: "first-op" });
   expect(f.err.join("")).toContain("Reserved box: build-box");
   expect(f.err.join("")).toContain("Box identity claim: unconfirmed");
-  expect(f.err.join("")).not.toContain("Repeat first-box provision");
+  expect(f.err.join("")).not.toContain("Repeat enrollment with the original");
   await expect(f.abandon()).resolves.toBe(1);
-  expect(await readFirstBoxReservation(f.root)).toEqual(saved);
+  expect(f.reservations.get(f.request.target)).toEqual(saved);
 });
 
-it("refuses a first-box replay when old pair state appears on the box", async () => {
-  const f = firstBoxFixture();
+it("imports a config-first interrupted legacy install and checks setup again before restoring its route", async () => {
+  const f = enrollmentFixture();
+  const write = registry.writePrivateJson;
+  const writer = vi.spyOn(registry, "writePrivateJson").mockImplementation(async (file, ...args) => {
+    if (file === f.routeFile) throw new Error("fixture old writer interrupted");
+    return write(file, ...args);
+  });
+  await expect(f.run()).resolves.toMatchObject({ code: 3 });
+  writer.mockRestore();
+  const saved = f.reservations.get(f.request.target);
+  expect(saved?.machineId).toBe(f.remote.claimed);
+  f.writeLegacy(saved!);
+  f.writePeers([{ ...f.peer, machineId: saved!.machineId }]);
+  // Model the old writer's durable prefix. It had consent, a claim, and
+  // the config write, but neither a publication intent nor SQLite reservation.
+  const db = openDb(join(f.root, "roam", "journal.db"));
+  try {
+    db.prepare("DELETE FROM roam_operation_actions WHERE operation_id='first-op' AND action='peer-publish-intent'").run();
+    if (db.prepare("SELECT 1 FROM sqlite_schema WHERE name='roam_peer_reservations'").get()) {
+      db.exec("DELETE FROM roam_peer_reservations; DELETE FROM roam_peer_reservation_import; DELETE FROM roam_provision_attempts");
+    }
+  } finally { db.close(); }
+  const legacyBytes = readFileSync(f.reservationFile), oldConfig = readFileSync(f.configFile);
+  expect(f.journal.lookupOperation("first-op")?.state).toBe("pending");
+  expect(readV0Routes(f.root, readLocalIdentity(f.root)).sendTo).toEqual([]);
+  f.remote.invalidSetup = true;
+  await expect(f.run({ ...f.request, operationId: undefined, release: undefined })).resolves.toMatchObject({ code: 3 });
+  expect(f.reservations.get(f.request.target)).toEqual(saved);
+  expect(readV0Routes(f.root, readLocalIdentity(f.root)).sendTo).toEqual([]);
+  expect(f.journal.lookupOperation("first-op")?.state).toBe("pending");
+  f.remote.invalidSetup = false;
+  await expect(f.run({ ...f.request, operationId: undefined, release: undefined })).resolves.toMatchObject({ code: 0, operationId: "first-op" });
+  expect(readFileSync(f.reservationFile)).toEqual(legacyBytes);
+  expect(readFileSync(f.configFile)).toEqual(oldConfig);
+  expect(readV0Routes(f.root, readLocalIdentity(f.root)).sendTo).toEqual(readLocalIdentity(f.root).peers);
+  expect(f.remote.installs).toBe(1);
+  expect(f.remote.actions.filter(action => action === "box-setup")).toHaveLength(3);
+  expect(f.remote.enabled).toBe(false);
+});
+
+it("refuses an enrollment replay when old pair state appears on the box", async () => {
+  const f = enrollmentFixture();
   const db = openDb(join(f.root, "roam", "journal.db"));
   try {
     db.exec(`CREATE TRIGGER stop_outer_finish BEFORE INSERT ON roam_operation_actions
@@ -1039,16 +1141,29 @@ it("refuses a first-box replay when old pair state appears on the box", async ()
   expect(f.remote.enabled).toBe(false);
 });
 
-it("keeps first-box provisioning pending when it cannot verify the core", async () => {
-  const f = firstBoxFixture();
+it("keeps enrollment pending when it cannot verify the core", async () => {
+  const f = enrollmentFixture();
   await expect(f.run(f.request, { tty: true, async ask() { f.remote.connected = false; return "yes"; } }))
     .resolves.toMatchObject({ code: 3, reason: "provision-core-unverified" });
-  expect(existsSync(f.reservationFile)).toBe(true);
+  expect(f.reservations.get(f.request.target)).toMatchObject({ operationId: "first-op" });
+  expect(existsSync(f.reservationFile)).toBe(false);
   expect(f.remote.actions).toEqual([]);
 });
 
+it("does not claim an ordinary peer forgotten while the user is deciding", async () => {
+  const f = enrollmentFixture(true);
+  await expect(f.run(f.request, { tty: true, async ask() {
+    f.forget(f.peer.machineId);
+    return "yes";
+  } })).resolves.toMatchObject({ code: 1, reason: "machine-revoked" });
+  expect(f.remote.actions).toEqual([]);
+  expect(f.journal.read("first-op").map(row => row.action)).not.toContain("human-consent");
+  expect(f.journal.lookupOperation("first-op")?.state).toBe("pending");
+  expect(readLocalIdentity(f.root).peers).toEqual([f.peer]);
+});
+
 it("ordinary provision writes participation without pair repair", async () => {
-  const f = firstBoxFixture(true);
+  const f = enrollmentFixture(true);
   const result = await f.run();
   expect(result, f.err.join("")).toMatchObject({ code: 0 });
   expect(f.remote.actions).not.toContain("pair-unit-repair");
@@ -1056,8 +1171,103 @@ it("ordinary provision writes participation without pair repair", async () => {
   expect(f.remote.actions).not.toContain("box-setup");
 });
 
+it("enrolls three independent aliases in parallel beside the imported box and replays one by name", async () => {
+  const f = enrollmentFixture(), legacy = f.seedLegacyPeer();
+  const oldBytes = readFileSync(f.reservationFile), configuredA = readLocalIdentity(f.root).peers[0];
+  const routeA = readV0Routes(f.root, readLocalIdentity(f.root)).sendTo[0];
+  const remotes = ["box-b", "box-c", "box-d"].map(alias => f.addTarget(alias, `core-${alias}`));
+  let setupRequests = 0, releaseSetup!: () => void;
+  const allAtSetup = new Promise<void>(resolve => { releaseSetup = resolve; });
+  for (const remote of remotes) remote.afterSetup = async () => {
+    if (++setupRequests === remotes.length) releaseSetup();
+    await allAtSetup;
+  };
+  const results = await Promise.all(remotes.map(remote => f.enroll(remote, `enroll-${remote.alias}`)));
+  for (const [i, remote] of remotes.entries()) {
+    expect(results[i].code, results[i].errors).toBe(0);
+    expect(results[i].envelope).toMatchObject({ operationId: `enroll-${remote.alias}`, value: { installedCli: remote.installedCli } });
+    expect(remote.actions.filter(action => action === "box-setup")).toEqual(["box-setup"]);
+    expect(remote.actions).not.toContain("roaming-enabled");
+    expect(remote.enabled).toBe(false);
+    expect(f.reservations.get(remote.alias)).toMatchObject({ machineId: remote.claimed, core: { remote: remote.coreId } });
+  }
+  const config = readLocalIdentity(f.root), byAlias = (a: { alias: string }, b: { alias: string }) => a.alias.localeCompare(b.alias);
+  expect(new Set(config.peers.map(peer => peer.machineId)).size).toBe(4);
+  expect(config.peers[0]).toEqual(configuredA);
+  expect(readV0Routes(f.root, config).sendTo[0]).toEqual(routeA);
+  expect([...readV0Routes(f.root, config).sendTo].sort(byAlias)).toEqual([...config.peers].sort(byAlias));
+  expect(f.reservations.get(legacy.alias)).toEqual(legacy);
+  expect(readFileSync(f.reservationFile)).toEqual(oldBytes);
+  const b = remotes[0], savedB = f.reservations.get(b.alias)!;
+  const actions = [...b.actions], before = [readFileSync(f.configFile), readFileSync(f.routeFile)];
+  expect((await f.enroll(b)).envelope).toEqual(results[0].envelope);
+  expect(b.actions).toEqual(actions);
+  expect(b.installs).toBe(1);
+  const d = f.addTarget("unused-box", "unused-core");
+  expect((await f.enroll(d, "enroll-box-b-install")).envelope).toMatchObject({ code: 1, reason: "provision-operation-arguments-changed" });
+  expect(d.actions).toEqual([]);
+  expect(existsSync(join(f.root, "roam", "provision-source", "enroll-box-b-install"))).toBe(false);
+  expect(f.reservations.get(d.alias)).toBeNull();
+  b.connected = false;
+  expect((await f.enroll(b)).envelope).toMatchObject({ code: 3, reason: "provision-core-unverified", operationId: savedB.operationId });
+  expect(f.reservations.get(b.alias)).toEqual(savedB);
+  b.connected = true;
+  const oldCore = b.coreId;
+  b.coreId = "replacement-core";
+  expect((await f.enroll(b)).envelope).toMatchObject({ code: 1, reason: "provision-core-changed" });
+  b.coreId = oldCore;
+  writeFileSync(f.release, "changed-release");
+  expect((await f.enroll(b)).envelope).toMatchObject({ code: 1, reason: "release-arguments-changed" });
+  writeFileSync(f.release, "release-one");
+  b.paths = { ...b.paths, agentDir: "/home/demo/new-agent" };
+  expect((await f.enroll(b)).envelope).toMatchObject({ code: 1, reason: "provision-enrollment-conflict" });
+  b.paths = savedB.paths as typeof b.paths;
+  f.forget(savedB.machineId);
+  expect((await f.enroll(b)).envelope).toMatchObject({ code: 1, reason: "machine-revoked" });
+  expect(b.actions).toEqual(actions);
+  expect([readFileSync(f.configFile), readFileSync(f.routeFile)]).toEqual(before);
+});
+
+it.each(["MaC", "ALL", HUB])("refuses the reserved enrollment name %s before probing Herdr", async target => {
+  const f = enrollmentFixture();
+  const probes = vi.mocked(coreClient.invokeCli).mock.calls.length;
+  await expect(f.run({ ...f.request, target })).resolves.toMatchObject({ code: 1, reason: "provision-enrollment-conflict" });
+  expect(vi.mocked(coreClient.invokeCli).mock.calls).toHaveLength(probes);
+  expect(f.reservations.get(target)).toBeNull();
+  expect(f.remote.actions).toEqual([]);
+});
+
+it("refuses an occupied alias or an unavailable target before creating a reservation or staging a release", async () => {
+  const f = enrollmentFixture();
+  f.writeRoutes({ version: 1, sendTo: [f.peer], acceptFrom: [] });
+  const previous = readFileSync(f.routeFile);
+  await expect(f.run()).resolves.toMatchObject({ code: 1, reason: "provision-peer-state-conflict" });
+  expect(readFileSync(f.routeFile)).toEqual(previous);
+  expect(f.reservations.get(f.request.target)).toBeNull();
+  expect(f.remote.actions).toEqual([]);
+  expect(existsSync(join(f.root, "roam", "provision-source", "first-op"))).toBe(false);
+  f.writeRoutes();
+  f.remote.connected = false;
+  await expect(f.run()).resolves.toMatchObject({ code: 1, reason: "provision-target-unavailable" });
+  expect(f.reservations.get(f.request.target)).toBeNull();
+  expect(f.remote.actions).toEqual([]);
+});
+
+it("upgrades the exact managed route with the configured launcher in ordinary mode", async () => {
+  const f = enrollmentFixture(true), saved = f.seedLegacyPeer();
+  const old = { ...f.peer, cli: f.peer.cli.replace(/[a-f0-9]{64}/, "b".repeat(64)) };
+  f.writePeers([old]); f.writeRoutes({ version: 1, sendTo: [old], acceptFrom: [] });
+  const result = await f.run();
+  expect(result, f.err.join("")).toMatchObject({ code: 0, operationId: "first-op-install" });
+  const config = readLocalIdentity(f.root);
+  expect(config.peers).toEqual([f.peer]);
+  expect(readV0Routes(f.root, config).sendTo).toEqual([f.peer]);
+  expect(f.reservations.get(saved.alias)).toEqual(saved);
+  expect(f.remote.actions).not.toContain("box-setup");
+});
+
 it("does not publish a now-revoked box even after a valid setup receipt", async () => {
-  const f = firstBoxFixture();
+  const f = enrollmentFixture();
   f.remote.afterSetup = f.forget;
   await expect(f.run()).resolves.toMatchObject({ code: 3, operationId: "first-op" });
   const config = readLocalIdentity(f.root);

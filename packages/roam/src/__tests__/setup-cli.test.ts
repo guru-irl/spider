@@ -178,7 +178,7 @@ it.each([
   [...enroll, "--release", "relative.tgz"],
   [...base, "--enroll", "--node", "relative", ...paths.slice(2), "--use-destination-auth"],
   [...base, "--enroll", ...paths, "--use-destination-auth", "--operation-id", "bad:operation"],
-].map(args => ({ args })))('rejects invalid first provision without files or probes: $args', async ({ args }) => {
+].map(args => ({ args })))('rejects invalid enrollment without files or probes: $args', async ({ args }) => {
   const f = fixture(), run = vi.spyOn(provision, "runProvisionCli"), observe = vi.spyOn(transport, "observeProvisionRoute");
   expect(parsePublicControl(args)).toBeNull();
   const { code, out } = await invoke([...args, "--json"]);
@@ -188,7 +188,7 @@ it.each([
   expect(existsSync(f.root)).toBe(false);
 });
 
-it("reports the first provision's installed CLI in JSON and gives a box command in text mode", async () => {
+it("reports the enrollment's installed CLI in JSON and gives a box command in text mode", async () => {
   const f = fixture();
   mkdirSync(f.file("roam"), { recursive: true, mode: 0o700 });
   save(f.file("roam/machine.json"), { machineId: HUB });

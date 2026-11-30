@@ -2,7 +2,6 @@ import {
   AssistantMessageComponent, BranchSummaryMessageComponent, CompactionSummaryMessageComponent,
   CustomEditor, CustomMessageComponent, InteractiveMode, SkillInvocationMessageComponent, Theme,
   ToolExecutionComponent, UserMessageComponent, getMarkdownTheme, getSelectListTheme, initTheme,
-  type MessageRenderer,
 } from "@earendil-works/pi-coding-agent";
 import {
   Box, Container, KeybindingsManager, Markdown, Spacer, Text, TruncatedText, TUI_KEYBINDINGS,
@@ -56,7 +55,7 @@ function frame(style: IconStyle = "nerd") {
     "spider.command": withClickExpansion((message, options, t) => renderCommandOutput(message, options, t, style)),
     "spider.escalation": (message: any, options: any, t: any) => renderEscalationMessage(message, options, t, style),
   };
-  registerDecisionAnswerBand({ registerMessageRenderer: (name: string, render: MessageRenderer) => { renderers[name] = render; } },
+  registerDecisionAnswerBand({ registerMessageRenderer: (name, render) => { renderers[name] = render; } },
     { inputBand: () => true, iconStyle: () => style });
   const chat = new Container();
   const mode = Object.assign(Object.create(InteractiveMode.prototype), {

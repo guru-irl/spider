@@ -34,7 +34,7 @@ function paintedEdge(row: string, side: "top" | "bottom") {
   const prefix = row.slice(0, ink.index);
   const cap = stripTerminalSequences(prefix);
   const bar = cap === "" ? undefined : prefix.replace(OSC, "");
-  return { ink: ink[0], code: ink[1]!, cap, bar, controls: prefix.match(OSC)?.join("") ?? "" };
+  return { ink: ink[0], code: ink[1]!, bar, controls: prefix.match(OSC)?.join("") ?? "" };
 }
 
 /** A top-half glyph inks the upper card; its background inks the lower half. */
@@ -42,15 +42,9 @@ export function composeHalfEdges(upper: string, lower: string, width: number): s
   const bottom = paintedEdge(upper, "bottom"), top = paintedEdge(lower, "top");
   if (!bottom || !top) return undefined;
   const lowerBg = `\x1b[${top.code.startsWith("38;") ? `48${top.code.slice(2)}` : Number(top.code) + 10}m`;
-  let bar = bottom.bar ?? top.bar;
-  if (bottom.bar && top.bar) {
-    // There is one foreground color per cell. Keep the upper bar's color at
-    // the seam and use the lower card's color on its first full row.
-    const upperLeft = bottom.cap === BAND_GLYPHS.barBottom;
-    const lowerLeft = top.cap === BAND_GLYPHS.barTop;
-    const glyph = upperLeft ? lowerLeft ? BAND_GLYPHS.bar : "▚" : lowerLeft ? "▞" : BAND_GLYPHS.barRight;
-    bar = bottom.bar.replace(bottom.cap, glyph);
-  }
+  // There is one foreground color per cell. Keep the upper bar's color at
+  // the seam and use the lower card's color on its first full row.
+  const bar = bottom.bar && top.bar ? bottom.bar.replace(BAND_GLYPHS.barBottom, BAND_GLYPHS.bar) : bottom.bar ?? top.bar;
   return bottom.controls + (bar ?? "") + bottom.ink + lowerBg + BAND_GLYPHS.bottom.repeat(width - Number(Boolean(bar))) + "\x1b[39m\x1b[49m";
 }
 
@@ -63,10 +57,8 @@ export function isHalfEdge(row: string, edge: "top" | "bottom", width: number): 
   const fill = BAND_GLYPHS[edge];
   if (plain === fill.repeat(width)) return true;
   if (width <= 0 || plain.length !== width) return false;
-  const top = edge === "top";
-  const left = top ? BAND_GLYPHS.barTop : BAND_GLYPHS.barBottom;
-  const right = top ? BAND_GLYPHS.barTopRight : BAND_GLYPHS.barBottomRight;
-  return (plain[0] === left || plain[0] === right) && plain.slice(1) === fill.repeat(width - 1);
+  const cap = edge === "top" ? BAND_GLYPHS.barTop : BAND_GLYPHS.barBottom;
+  return plain[0] === cap && plain.slice(1) === fill.repeat(width - 1);
 }
 
 function field(value: unknown, key: string): unknown {

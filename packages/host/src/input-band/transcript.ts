@@ -46,9 +46,9 @@ export function renderSentBand({ width, rows, colors, bar, caret, osc }: {
   const inner = width - 1 - caretWidth;
   const first = rows.findIndex(row => stripTerminalSequences(row).trim() !== "");
   const indent = " ".repeat(caretWidth);
-  return [(osc ? OSC_START : "") + bar(BAND_GLYPHS.barTopRight) + halfEdge(colors.ink, width - 1, "top"),
-    ...rows.map((row, i) => bar(BAND_GLYPHS.barRight) + stripRow(row, colors.bg, inner, i === first ? caret : indent)),
-    (osc ? OSC_END : "") + bar(BAND_GLYPHS.barBottomRight) + halfEdge(colors.ink, width - 1, "bottom")];
+  return [(osc ? OSC_START : "") + bar(BAND_GLYPHS.barTop) + halfEdge(colors.ink, width - 1, "top"),
+    ...rows.map((row, i) => bar(BAND_GLYPHS.bar) + stripRow(row, colors.bg, inner, i === first ? caret : indent)),
+    (osc ? OSC_END : "") + bar(BAND_GLYPHS.barBottom) + halfEdge(colors.ink, width - 1, "bottom")];
 }
 
 export function installTranscriptBands(host: InputBandHost, options: Options): () => void {
@@ -129,9 +129,7 @@ export function installTranscriptBands(host: InputBandHost, options: Options): (
     const User = host.UserMessageComponent;
     const isCard = (child: Component) =>
       !!(host.CompactionSummaryMessageComponent && child instanceof host.CompactionSummaryMessageComponent) || isSpiderMessageOrEntry(child);
-    const edge = (row: string, side: "top" | "bottom", cols: number) => isHalfEdge(row, side, cols) ||
-      stripTerminalSequences(row) === (side === "top" ? BAND_GLYPHS.barTop : BAND_GLYPHS.barBottom) + BAND_GLYPHS[side].repeat(cols - 1);
-    return joinToolCards(this, rows, width, child => child instanceof Tool, edge, {
+    return joinToolCards(this, rows, width, child => child instanceof Tool, isHalfEdge, {
       Spacer: host.Spacer,
       isCard,
       isUser: User ? child => child instanceof User : undefined,

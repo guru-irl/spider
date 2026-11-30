@@ -11,10 +11,10 @@ import { privateDirectory } from "../staging";
 import { decodeManagedHome } from "./home";
 import { assertPrivateV0Socket, v0SocketPath } from "./control-socket";
 import { MOVE_PROGRESS_KIND, requestMoveProgress } from "./move-progress-client";
-import { MOVE_PRESENTATION_KIND, isPresentationMoveId, type ConfirmedMoveArrival } from "./move-presentation-client";
+import { MOVE_PRESENTATION_KIND, isPresentationMoveId, type ConfirmedMoveArrival, type MovePresentationRequest } from "./move-presentation-client";
 import { isConfigReviewGeneration, parseWorkspaceConfigHold } from "./project-config";
 import type { SettledRelocateOutcome } from "./relocate";
-import type { RelocateId, RelocateRequest, SessionId, SetHomeRequest, SettledHome, V0ControlServices, V0Result } from "./types";
+import type { RelocateRequest, SessionId, SetHomeRequest, SettledHome, V0ControlServices, V0Result } from "./types";
 import type { SessionOutcome, SessionStatus, StartRequest, StopRequest } from "./session-stop-types";
 
 export async function runV0Service(start: () => Promise<{ stop(): Promise<void> }>): Promise<void> {
@@ -42,7 +42,7 @@ export interface V0ProgressControl {
   moveProgress(): readonly MoveProgress[];
 }
 export interface V0PresentationControl {
-  movePresentation(moveId?: RelocateId): readonly ConfirmedMoveArrival[];
+  movePresentation(request: MovePresentationRequest): readonly ConfirmedMoveArrival[];
 }
 export interface V0SessionControlServices {
   stop(request: StopRequest): Promise<SessionOutcome>;
@@ -88,7 +88,7 @@ type Request = { version: 1; kind: "relocate"; request: RelocateRequest } | { ve
   | { version: 1; kind: "sync"; request: SyncRequest } | { version: 1; kind: "stop"; request: StopRequest }
   | { version: 1; kind: "start"; request: StartRequest } | { version: 1; kind: "session-status"; request: { sessionId: SessionId } }
   | { version: 1; kind: typeof MOVE_PROGRESS_KIND; request: Record<string, never> }
-  | { version: 1; kind: typeof MOVE_PRESENTATION_KIND; request: { moveId?: RelocateId } };
+  | { version: 1; kind: typeof MOVE_PRESENTATION_KIND; request: MovePresentationRequest };
 const sessionId = (value: unknown): value is SessionId => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(value);
 const exactKeys = (value: Record<string, unknown>, keys: readonly string[]) =>
   Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
@@ -101,10 +101,11 @@ function parse(bytes: Buffer): Request {
     return { version: 1, kind: MOVE_PROGRESS_KIND, request: {} };
   }
   if (value.kind === MOVE_PRESENTATION_KIND) {
-    if (exactKeys(r, [])) return { version: 1, kind: MOVE_PRESENTATION_KIND, request: {} };
-    if (exactKeys(r, ["moveId"]) && isPresentationMoveId(r.moveId))
-      return { version: 1, kind: MOVE_PRESENTATION_KIND, request: { moveId: r.moveId } };
-    throw new Error("Invalid move presentation request");
+    const { moveId, includeUndone } = r;
+    if (Object.keys(r).some(key => key !== "moveId" && key !== "includeUndone") ||
+        moveId !== undefined && !isPresentationMoveId(moveId) || includeUndone !== undefined && includeUndone !== true)
+      throw new Error("Invalid move presentation request");
+    return { version: 1, kind: MOVE_PRESENTATION_KIND, request: { moveId, includeUndone } };
   }
   if (value.kind === "sync") {
     const keys = Object.keys(r);
@@ -248,7 +249,7 @@ export async function serveV0Control(root: string, services: V0HubControlService
         }
         if (request.kind === MOVE_PRESENTATION_KIND) {
           if (!services.movePresentation) { await send({ version: 1, error: "unsupported-control" }); return; }
-          await send({ version: 1, kind: request.kind, result: services.movePresentation(request.request.moveId) });
+          await send({ version: 1, kind: request.kind, result: services.movePresentation(request.request) });
           return;
         }
         if (request.kind === "stop" || request.kind === "start" || request.kind === "session-status") {

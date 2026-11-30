@@ -244,10 +244,10 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
     }
     return {options,adapters,homes,operations,sync,services:{
       moveProgress: operations.moveProgress,
-      movePresentation(moveId) {
+      movePresentation(request) {
         if (!liveHub || !revocationDb || !config.enabled) return [];
         const peers = config.peers;
-        return readConfirmedMoveArrivals(revocationDb, config.machineId, localClock.now(), moveId,
+        return readConfirmedMoveArrivals(revocationDb, config.machineId, localClock.now(), request,
           id => operations.activeMove(id) ? null : readManagedHome(core.db, id),
           machineId => machineId === config.machineId ? null : peers.find(peer => peer.machineId === machineId)?.alias);
       },

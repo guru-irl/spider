@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { afterEach, expect, test, vi } from 'vitest';
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { openDb, paths } from '@spider/db-core';
@@ -20,6 +20,9 @@ import { createRoamPlacement, createRoamPresentationOperations, rememberRoamSlot
 import { serveV0Control } from '../../../roam/src/relocate/service.js';
 import type { RelocateId } from '../../../roam/src/relocate/types.js';
 import { requestMovePresentation, type ConfirmedMoveArrival } from '../../../roam/src/relocate/move-presentation-client.js';
+import * as movePresentationClient from '../../../roam/src/relocate/move-presentation-client.js';
+import * as moveProgressClient from '../../../roam/src/relocate/move-progress-client.js';
+import { requestV0Read } from '../../../roam/src/relocate/control-socket.js';
 import type { MoveProgress } from '../../../herdr/assets/shared/feed.js';
 import { readMovePresentationReceipt } from '../herdr/pane-move-receipts.js';
 const boundary = vi.hoisted(() => ({ client: null as HcClient | null, title: 'Example', facts: vi.fn(), app: {} as Record<string, unknown>, rows: [] as PaneAgentRow[], localComplete: true, remote: vi.fn(), auxiliary: null as PresentedAuxiliaryOptions | null, auxiliaryActor: null as PresentedAuxiliaryPanes | null, terminals: new Map<string, TerminalSummary>(), layout: { spaces: [] } as unknown }));
@@ -245,7 +248,7 @@ async function movedSession(options: { native?: boolean; missingTab?: boolean; k
   let focusAtAcknowledgment: typeof focused | null = null;
   let placeholder: (typeof focused & { operationId: string }) | null = null;
   let fallbackTab = false;
-  const spaces = () => [{ id: 'remote', name: 'Remote', machine: 'box.invalid', tabs: [] },
+  const spaces = () => [{ id: 'remote', name: 'Remote', machine: 'box-1.invalid', tabs: [] },
     { id: 'work', name: 'Work', machine: null, tabs: options.missingTab ? [] : [{ id: 'remembered', name: 'Remembered' }] },
     { id: 'local', name: 'Local', active: true, machine: null, tabs: [{ id: 'current', name: 'Current' }, ...(fallbackTab ? [{ id: 'new-tab', name: 'New tab' }] : [])] }];
   const observeLayout = () => { boundary.layout = { spaces: spaces().map(space => ({ ...space,
@@ -459,16 +462,16 @@ test('a failed progress read leaves the hold file alone even when a hold is due 
   const service = await sourceExitGap(f);
   const original = await f.holds();
   now = f.move.confirmedAt + 10 * 60_000;
+  f.updateStatus('expired');
   f.setProgressUnavailable(true);
   await service.reconcile();
   expect(await f.holds()).toEqual(original);
   f.setProgressUnavailable(false);
-  f.updateStatus('expired');
   await service.reconcile();
   expect(await f.holds()).toEqual({ version: 1, holds: [] });
 });
 
-test.each(['failed', 'undone'] as const)('releases the held tab when the move is %s', async state => {
+test.each(['failed', 'undone'] as const)('releases the held tab for %s progress without a local undo arrival', async state => {
   const f = await movedSession();
   f.updateStatus('moving');
   const service = await sourceExitGap(f);
@@ -477,6 +480,127 @@ test.each(['failed', 'undone'] as const)('releases the held tab when the move is
   await service.reconcile();
   expect(await f.holds()).toEqual({ version: 1, holds: [] });
   expect(f.keep).toEqual([]);
+});
+
+test('an active move still has its saved tab after ten minutes without a new progress revision', async () => {
+  let now = Date.now();
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const f = await movedSession();
+  f.updateStatus('moving');
+  const service = await sourceExitGap(f);
+  now += 11 * 60_000;
+  await service.reconcile();
+  expect(await f.holds()).toMatchObject({ version: 1, holds: [{ moveId: f.move.moveId, ...f.remembered }] });
+});
+
+function enableUndoArrivalFixture() {
+  // The roam worker owns the new protocol field and its decoder. Exercise the
+  // pane consumer while still round-tripping the fixture through the hub socket.
+  vi.spyOn(movePresentationClient, 'requestMovePresentation').mockImplementation(async (root, moveId) =>
+    await requestV0Read(root, movePresentationClient.MOVE_PRESENTATION_KIND, moveId === undefined ? {} : { moveId }) as ConfirmedMoveArrival[]);
+}
+
+test('a local undo keeps the held tab until the restored native session is placed once', async () => {
+  enableUndoArrivalFixture();
+  const f = await movedSession({ native: true });
+  f.updateStatus('moving');
+  const service = await sourceExitGap(f);
+  f.updateStatus('undone');
+  const arrival = { ...f.move, outcome: 'undone' as const };
+  f.addArrival(arrival);
+  await service.reconcile();
+  expect(await f.holds()).toMatchObject({ version: 1, holds: [{ sessionId: arrival.sessionId, moveId: arrival.moveId, ...f.remembered }] });
+  boundary.rows = [f.row];
+  await service.reconcile();
+  expect(f.keep).toEqual([{ ...f.remembered, pane: 'moved-pane' }]);
+  expect(await readMovePresentationReceipt(f.root, arrival)).toBe('presented');
+  expect(await f.holds()).toEqual({ version: 1, holds: [] });
+  f.closeView();
+  await service.reconcile();
+  expect(f.keep).toHaveLength(1);
+});
+
+test('an undo arrival on another machine does not open a pane on this Mac', async () => {
+  enableUndoArrivalFixture();
+  const f = await movedSession();
+  f.updateStatus('undone');
+  const arrival = { ...f.move, outcome: 'undone' as const };
+  f.addArrival(arrival);
+  await f.runtime.createService().reconcile();
+  expect(f.keep).toEqual([]);
+  expect(await readMovePresentationReceipt(f.root, arrival)).toBeNull();
+});
+
+test('a failed final receipt releases the held tab without recreating it', async () => {
+  const f = await movedSession({ keepFails: true });
+  const service = await sourceExitGap(f);
+  expect(await f.holds()).toMatchObject({ version: 1, holds: [{ moveId: f.move.moveId }] });
+  boundary.rows = [f.row];
+  await service.reconcile();
+  expect(await readMovePresentationReceipt(f.root, f.move)).toBe('failed');
+  expect(await f.holds()).toEqual({ version: 1, holds: [] });
+  await service.reconcile();
+  expect(await f.holds()).toEqual({ version: 1, holds: [] });
+});
+
+test.each(['alias', 'execution target'] as const)('rechecks the %s if it changes during layout discovery', async changed => {
+  const f = await movedSession();
+  const spaces = boundary.app.listSpaces as () => Promise<unknown>;
+  const originalMachines = f.hc.machines.bind(f.hc);
+  const machineList = vi.spyOn(f.hc, 'machines');
+  const listSpaces = vi.fn(spaces).mockImplementationOnce(async () => {
+    if (changed === 'alias') machineList.mockImplementation(async () => (await originalMachines()).map(machine => ({ ...machine, aliases: [] })));
+    else boundary.rows = [];
+    return spaces();
+  });
+  boundary.app.listSpaces = listSpaces;
+  await f.runtime.createService().reconcile();
+  expect(f.command).not.toHaveBeenCalled();
+  expect(f.hc.run).not.toHaveBeenCalled();
+  expect(await readMovePresentationReceipt(f.root, f.move)).toBeNull();
+});
+
+test('receipt cleanup removes day-old evidence but keeps an active move and recent evidence', async () => {
+  const f = await movedSession();
+  const old = { ...f.move, moveId: 'v0-22222222-3333-4444-8555-666666666666' };
+  const recent = { ...f.move, moveId: 'v0-33333333-4444-4555-8666-777777777777' };
+  const path = (key: { moveId: string }) => join(f.root, 'herdr', 'panes', 'move-presentations', hash(key.moveId) + '.json');
+  const oldTime = new Date(Date.now() - 25 * 60 * 60_000);
+  for (const key of [old, recent, f.move]) {
+    await writePrivateJson(path(key), { version: 1, sessionId: key.sessionId, moveId: key.moveId, homeEpoch: key.homeEpoch, state: 'failed' });
+  }
+  await utimes(path(old), oldTime, oldTime);
+  await utimes(path(f.move), oldTime, oldTime);
+  await f.runtime.createService().reconcile();
+  expect(await readMovePresentationReceipt(f.root, old)).toBeNull();
+  expect(await readMovePresentationReceipt(f.root, recent)).toBe('failed');
+  expect(await readMovePresentationReceipt(f.root, f.move)).toBe('failed');
+  expect(f.keep).toEqual([]);
+});
+
+test.each(['progress', 'arrivals'] as const)('user pane actions run while the hub %s list is blocked', async kind => {
+  const f = await movedSession();
+  let entered!: () => void, release!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  if (kind === 'progress') {
+    const read = moveProgressClient.requestMoveProgress;
+    vi.spyOn(moveProgressClient, 'requestMoveProgress').mockImplementation(async (...args) => { entered(); await gate; return read(...args); });
+  } else {
+    const read = movePresentationClient.requestMovePresentation;
+    vi.spyOn(movePresentationClient, 'requestMovePresentation').mockImplementation(async (root, moveId) => {
+      if (moveId === undefined) { entered(); await gate; }
+      return read(root, moveId);
+    });
+  }
+  const service = f.runtime.createService(), refreshing = service.reconcile();
+  let watchdog: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await started;
+    const action = service.request({ version: 1, op: 'park', operationId: 'park-closed-pane', presentationId: 'closed-pane', expectedRevision: 1 });
+    const reply = await Promise.race([action, new Promise(resolve => { watchdog = setTimeout(() => resolve('blocked'), 1000); })]);
+    expect(reply).toMatchObject({ outcome: { status: 'refused', reason: 'stale-presentation' } });
+  } finally { clearTimeout(watchdog); release(); await refreshing; }
 });
 
 test('a held tab belongs only to its session and move', async () => {

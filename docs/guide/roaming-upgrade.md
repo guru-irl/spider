@@ -28,7 +28,7 @@ may read a private queue snapshot. An unverified inventory is not clearance.
 Do not clear a flag, move files, start an old service, or use `forget` to make the
 check pass. Archive work requires separate approval.
 
-`spider roam provision` reports `legacy-pair-present` when it finds old pair state and `legacy-pair-unverified` when it cannot verify the destination. It does not restart pair units. Follow the retirement steps above and recheck both endpoints before retrying.
+`spider roam enroll` and `spider roam upgrade` report `legacy-pair-present` when they find old pair state and `legacy-pair-unverified` when they cannot verify the destination. They do not restart pair units. Follow the retirement steps above and recheck both endpoints before retrying.
 
 ## Inspect every affected machine
 

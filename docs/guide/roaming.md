@@ -6,11 +6,11 @@ Run enrollment and removal on the Mac hub. Run each box's enable and disable com
 
 1. Keep roaming enabled on the hub. Choose an unused alias and check that its Herdr route reaches the intended Linux box. Use a separate Linux user service environment for each box.
 2. Choose fresh paths for the Spider root, npm prefix, and Pi agent directory. Sign in to Pi in that agent directory before enrollment. Enrollment does not copy credentials or agent settings.
-3. Run `spider --help` on the hub and follow the enrollment form. Check the destination paths and release before confirming. If the result is pending, repeat the same request with the same operation ID, if one was assigned. Use the abandon form only for an unpublished attempt that the command confirms can be abandoned.
+3. Run `spider roam enroll <alias>` on the hub with the paths and authentication options shown in `spider --help`. Check the destination paths and release before confirming. If the result is pending, repeat the same request with the same operation ID, if one was assigned. Use the abandon form only for an unpublished attempt that the command confirms can be abandoned.
 4. From a terminal on the enrolled box's Herdr core, run the enable command printed by enrollment. Enrollment leaves the box disabled until you run that command.
 5. Map the repository on both the hub and the box with `spider roam repo map <repo-key> <checkout-path>`. On the box, use the same installed CLI and root as in the enable command. On the hub, use `spider roam doctor <alias>` to check the box and `spider roam sync <alias>` to sync it. Omit the alias from `sync` to sync all enrolled boxes.
 
-If enrollment fails and the command says the attempt can be abandoned, run the command you used to add the box with the alias and `--enroll --abandon`, without the other flags. Then enroll again with a fresh box root, npm prefix, and agent directory.
+If enrollment fails and the command says the attempt can be abandoned, run `spider roam enroll <alias> --abandon` without the other flags. Then enroll again with a fresh box root, npm prefix, and agent directory.
 
 After the hub imports `setup-peer.json`, a missing file does not block changes. If the file is present but its digest differs from the imported copy, the hub refuses changes.
 

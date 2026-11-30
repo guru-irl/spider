@@ -20,7 +20,7 @@ spider control command:"config" op:"unset" key:"memory.reviewer.model" scope:"re
 
 Roaming uses a separate `<global-root>/roam/config.json`. Its top-level `coreUnit` describes that machine, not every destination. A hub peer's optional `coreUnit` records the destination's systemd unit for diagnostics. It does not choose which core the supervisor starts.
 
-For an enrolled box, run its normal release upgrade on the hub without `--enroll` or its required paths. Add `--core-unit <unit>` to change the unit, `--node <path>` to change the Node executable, or both. Keep your usual authentication options. The upgrade updates the config and direct route together. Do not edit the enrolled peer in `config.json`.
+For an enrolled box, run `spider roam upgrade <alias>` on the hub. Add `--core-unit <unit>` to change the unit, `--node <path>` to change the Node executable, or both. Keep your usual authentication options. The upgrade updates the config and direct route together. Do not edit the enrolled peer in `config.json`.
 
 For a manually configured box, set `coreUnit` in its existing peer entry:
 

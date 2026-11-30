@@ -1,6 +1,6 @@
 # @spider/roam
 
-Roaming replicates portable records and lets the Mac hub relocate a Pi session and its Git work to another machine. See the [roaming architecture](../../docs/architecture/roaming.md) for commands, store rules, and session ownership.
+Roaming replicates portable records and lets the Mac hub relocate a Pi session and its Git work to another machine. See the [roaming guide](../../docs/guide/roaming.md) for box commands and the [roaming architecture](../../docs/architecture/roaming.md) for store rules and session ownership.
 
 ## Roaming v0 service controls
 
@@ -11,18 +11,9 @@ an old service. Enable refuses unfinished or unverified legacy work.
 `spider roam disable` removes the local v0 service. It refuses if this machine
 is the source or destination of a moving v0 home it knows about.
 
-Run `spider roam provision <machine>` from the hub to install and verify the
-release. Provisioning does not write, reload, or toggle a roaming service.
-`installed`, `hostingReady`, and the `enabled` participation flag do not report
-service status. To start hosting, run `spider roam enable` locally on the box
-when it is ready.
+Run `spider roam upgrade <machine>` from the hub to install and verify the release. The upgrade does not write, reload, or toggle a roaming service. `installed`, `hostingReady`, and the `enabled` participation flag do not report service status. To start hosting, run `spider roam enable` locally on the box when it is ready.
 
-To replace a core pin, finish or undo moves and move homes off the box first.
-Disable roaming on the hub and locally on the box. If an owned legacy supervisor
-is still active, follow the approved stop procedure before retrying
-`spider roam provision <machine> --replace-core-pin` on the hub with the same
-authentication options. See [Replace an enrolled core pin](../../docs/architecture/roaming.md#replace-an-enrolled-core-pin).
-Re-enable v0 locally on the box when ready.
+To replace a core pin, finish or undo moves and move homes off the box first. Disable roaming on the hub and locally on the box. If an owned legacy supervisor is still active, follow the approved stop procedure before retrying `spider roam upgrade <machine> --replace-core-pin` on the hub with the same authentication options. See [Roaming core units](../../docs/guide/configuration.md#roaming-core-units). Re-enable v0 locally on the box when ready.
 
 Run `spider roam relocate <session> <machine>` on the Mac with the source and destination reachable. Use `mac` as the destination to return a session. If a relocation is interrupted, rerun it with the same destination. Before the new home is committed, you can rerun it with the source to undo a partial move. After commit, a move back is a new relocation.
 
@@ -461,14 +452,7 @@ capture and participation flags change. The response includes an allowlisted
 `causeCode` without broker stderr, exception text, or private paths. A broker
 that answers health but lacks federation support remains blocked.
 
-If enable reports `intercom-pair-unit-unavailable`, reprovision each affected
-box with `spider roam provision <machine>` and retry enable. After consent and
-identity checks, provisioning reconciles stopped, recorded active pair units.
-It refuses mismatched or fenced units, skips revoked pairs, and leaves foreign
-units alone. Use a new provisioning operation after a later stop; replaying a
-completed operation returns its saved result. Doctor stays read-only. With
-roaming disabled, pair connectors may restart, but provisioning does not enable
-the box or start its broker, supervisor, or hosted sessions.
+In the pre-cut release, a repair after `intercom-pair-unit-unavailable` reconciled stopped, recorded active pair units after consent and identity checks. It refused mismatched or fenced units, skipped revoked pairs, and left foreign units alone. A later stop required a new operation because a completed operation replayed its saved result. Doctor remained read-only. With roaming disabled, pair connectors could restart, but the repair did not enable the box or start its broker, supervisor, or hosted sessions. For the current release, follow the [pair retirement steps](../../docs/guide/roaming-upgrade.md#retire-old-pair-connections-before-choosing-the-release) before upgrading.
 
 ## Packaged hub service
 
@@ -522,10 +506,7 @@ npm links keep their existing checked-target allowance. Install refusals name
 the path, mode, uid, and exact repair advice. An unprotected writable path
 reports `chmod go-w` for that path; owner and link failures require replacement.
 
-Protected install entries add no JSON repairs because their modes do not
-change. Agent repairs and receipt-backed installer tightening remain unchanged.
-The inventory probe recognizes the same protection, so doctor's reprovision
-advice can reach an installed runtime instead of another bin-mode refusal.
+Protected install entries add no JSON repairs because their modes do not change. Agent repairs and receipt-backed installer tightening remain unchanged. The inventory probe recognizes the same protection, so doctor's upgrade advice can reach an installed runtime instead of another bin-mode refusal.
 
 ## Stop and start
 

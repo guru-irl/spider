@@ -1,5 +1,5 @@
 import {
-  matchesKey, visibleWidth, wrapTextWithAnsi,
+  matchesKey, stripTerminalSequences, visibleWidth, wrapTextWithAnsi,
   type Component, type TuiMouseEvent, type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
 import { ReaderPane } from "../components/reader.js";
@@ -166,7 +166,9 @@ export class StatusScreen implements Component {
       if (rows.length) rows.push("", "");
       const current = sessionId === currentSessionId;
       const previous = this.previousReports.get(sessionId);
-      write(theme.fg("muted", `${sessionName}${current ? " · current session" : ""}`) + theme.fg("dim", ` · ${statusAge(createdAt, now).label}`));
+      if (!current) {
+        write(theme.fg("muted", sessionName) + theme.fg("dim", ` · ${statusAge(createdAt, now).label}`));
+      }
       write(marked(theme.bold(theme.fg("text", report.headline)), report.headline !== previous?.headline));
       section("Done", report.done, previous?.done, "✓ ");
       section("Now", report.now, previous?.now);
@@ -179,11 +181,11 @@ export class StatusScreen implements Component {
 
   render(width: number): string[] {
     this.viewport = undefined;
-    const latest = this.reports[0];
-    const subtitle = latest ? `updated ${statusAge(latest.createdAt, this.ports.now()).label}` : "";
-    const keys: [string, string][] = this.waiting.length ? [["↑↓", "focus"], ["Enter", "open decision"]] : [];
-    keys.push(["Esc", "close"]);
-    return renderDecisionFrame(width, this.ports, "Status", subtitle, keys, ({ top, height, margin }) => {
+    const current = this.reports.find(row => row.sessionId === this.ports.currentSessionId);
+    const name = stripTerminalSequences(current?.sessionName || this.ports.sessionName)
+      .replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/gu, " ").trim() || "Untitled session";
+    const age = current ? ` · updated ${statusAge(current.createdAt, this.ports.now()).label}` : "";
+    return renderDecisionFrame(width, this.ports, "Status", name + age, [], ({ top, height, margin }) => {
       const paneWidth = width - margin;
       this.viewport = { x: margin, y: top, width: paneWidth, height };
       let rows = this.pane.render(paneWidth, height);

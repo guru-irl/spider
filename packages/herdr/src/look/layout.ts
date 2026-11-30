@@ -110,7 +110,7 @@ export function buildGlassLayout(currentMain: unknown, names: CloneNames, instal
     spaces.size = structuredClone(edits.spaces.size);
     delete spaces.min;
   }
-  work.padding = edits.workBody.padding;
+  work.padding = isDeepStrictEqual(oldWork?.padding, [0, 6]) ? edits.workBody.padding : retained(oldWork, 'padding', 8, edits.workBody.padding);
   work.gap = retained(oldWork, 'gap', 8, 6);
   active[0].border = retained(oldActive, 'border', undefined, retained(active[0], 'border', undefined, edits.main.border));
   Object.assign(pane, structuredClone(edits.pane)); delete pane.shadow;

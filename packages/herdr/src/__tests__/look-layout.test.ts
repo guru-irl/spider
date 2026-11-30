@@ -25,9 +25,10 @@ describe('generated glass layout', () => {
     expect(buildGlassLayout(layout, { ...names, release: '0.1.18' }).cell_background_opacity).toBe(0);
   });
 
-  it.each(['0.1.13', '0.1.16', '0.1.18'])('uses opaque overlay tokens on %s', async release => {
+  it.each(['0.1.13', '0.1.16', '0.1.18'])('keeps the tab block transparent and overlays opaque on %s', async release => {
     const result = buildGlassLayout(await source(), { ...names, release });
-    expect(result.colors).toMatchObject({ popover: '#161618', surface: '#161618' });
+    expect.soft(result.colors).toMatchObject({ popover: '#161618', surface: '#161618' });
+    expect.soft(nodes(result).find(node => node.id === 'tabs')).not.toHaveProperty('background');
   });
 
   it('defaults the UI to CaskaydiaCove while preserving an explicit override', async () => {
@@ -92,7 +93,7 @@ describe('generated glass layout', () => {
     const result = buildGlassLayout(await source(), { ...names, release: '0.1.16' });
     const colors = result.colors as Record<string, string>;
     const pane = nodes(result).find(node => node.content?.tab === 'active').content.pane;
-    const surfaces: Record<string, string> = Object.fromEntries(['sidebar', 'panel', 'tabs'].map(id => [id, nodes(result).find(node => node.id === id).background]));
+    const surfaces: Record<string, string> = Object.fromEntries(['sidebar', 'panel'].map(id => [id, nodes(result).find(node => node.id === id).background]));
     surfaces.pane = pane.background;
     const report = Object.entries(surfaces).map(([surface, paint]) => {
       const pairs = ['foreground', 'muted', 'dim'].flatMap(token => ['#00000000', colors.hover, colors.selected, colors.input, ...(token === 'dim' ? [] : [colors.raised])].map(fill => {
@@ -146,7 +147,7 @@ describe('generated glass layout', () => {
     const on = buildGlassLayout(await source(), names);
     const off = buildGlassLayout(await source(), { ...names, autoHideTabs: false });
     expect(nodes(on).find(node => node.id === 'tabs').size).not.toEqual(nodes(off).find(node => node.id === 'tabs').size);
-    expect(nodes(off).find(node => node.id === 'tabs')).toMatchObject({ size: { px: 36 }, window_drag: true, content: { props: { autoHideTabs: false } } });
+    expect(nodes(off).find(node => node.id === 'tabs')).toMatchObject({ size: { px: 26 }, window_drag: true, content: { props: { autoHideTabs: false } } });
   });
   it('places a fixed square rail after flexible work and keeps the existing dock stack', async () => {
     const input = JSON.parse(await readFile(new URL('./fixtures/herdr-0.1.18/layouts/main.json', import.meta.url), 'utf8'));
@@ -160,6 +161,17 @@ describe('generated glass layout', () => {
     expect(nodes(result).find(node => node.id === 'panel')).toMatchObject({ hidden: true, radius: 0, size: { px: 368 }, background: '#16161833', padding: 5 });
     expect(nodes(result).find(node => node.id === 'panel-body').children.map((child: { id: string }) => child.id)).toEqual(['files', 'changes', 'spider']);
     expect(input).toEqual(before);
+  });
+  it('takes out the old side and bottom insets when updating an installed layout', async () => {
+    const stock = await source();
+    const installed = buildGlassLayout(stock, names);
+    nodes(installed).find(node => node.id === 'work-body').padding = [0, 6];
+    nodes(installed).find(node => node.id === 'work').children.push({ id: 'work-foot', type: 'row', size: { px: 6 }, children: [] });
+    const result = buildGlassLayout(stock, { ...names, rail: 'spider-rail' }, installed);
+    const work = nodes(result).find(node => node.id === 'work');
+    expect.soft(work.children.map((node: { id: string }) => node.id)).toEqual(['tabs', 'work-body']);
+    expect.soft(work.children[1]).toMatchObject({ padding: 0, gap: 6 });
+    expect.soft(nodes(result).find(node => node.id === 'main').content.pane).toMatchObject({ gap: 0 });
   });
   it('does not install the workspace status mod', async () => {
     const result = buildGlassLayout(await source(), names);

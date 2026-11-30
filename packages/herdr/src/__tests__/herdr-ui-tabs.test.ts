@@ -7,7 +7,7 @@ import { loadPublishedSpacesARecipe, loadSpacesAFiles, replaySpacesARecipe } fro
 import { createUiModules, createHostModule, initView } from './strict-mod-api.mjs';
 
 const fixture = new URL('./fixtures/herdr-0.1.12/mods/', import.meta.url);
-const colors = { chrome: '#00000000', raised: '#ffffff1c', selected: '#ffffff14', foreground: '#eeeeee', muted: '#aaaaaa', dim: '#777777', hover: '#ffffff12', border: '#00000000', popover: '#161618f0', input: '#ffffff0f', accent: '#dddddd', background: '#161618' };
+const colors = { chrome: '#00000000', raised: '#ffffff1c', selected: '#ffffff14', foreground: '#eeeeee', muted: '#aaaaaa', dim: '#777777', hover: '#ffffff12', border: '#00000000', popover: '#161618f0', input: '#ffffff0f', accent: '#dddddd', working: '#aaaaaa', blocked: '#ee9988', done: '#88ccaa', background: '#161618' };
 function nodes(root: any): any[] {
   if (!root || typeof root !== 'object') return [];
   return [root, ...(root.items ?? []).flatMap(nodes), ...['content', 'trigger'].flatMap(key => nodes(root.styles?.[key]?.[0]))];
@@ -24,12 +24,12 @@ async function baseTabsSource() {
 async function scene(autoHideTabs = true, buttons = false, options: { deferLayout?: boolean; savedHeight?: number; zoom?: number; source?: string; blockId?: string } = {}) {
   const source = options.source ?? await baseTabsSource();
   const ui = createUiModules(), kit = ui['gpui-kit'], base = ui['gpui-base'];
-  const space = { id: 'one', name: 'Example', active: true, machine: undefined as string | undefined, tabs: [{ id: 'a', name: 'First', active: true }, { id: 'b', name: 'Second', active: false }] };
+  const space: { id: string; name: string; active: boolean; machine?: string; tabs: { id: string; name: string; active: boolean; status?: string }[] } = { id: 'one', name: 'Example', active: true, tabs: [{ id: 'a', name: 'First', active: true }, { id: 'b', name: 'Second', active: false }] };
   const calls: unknown[] = [], overlays: unknown[] = [], storage = new Map<string, string>(), sharedValues = new Map<string, unknown>();
   let agentSource = async (): Promise<any[]> => [];
   const id = options.blockId ?? 'tabs';
   const props = { autoHideTabs, ...(autoHideTabs ? { autoHideTabsBlock: id } : {}) };
-  const tabBlock = { id, window_drag: true, size: { px: options.savedHeight ?? (autoHideTabs ? 6 : 36) } };
+  const tabBlock = { id, window_drag: true, size: { px: options.savedHeight ?? (autoHideTabs ? 6 : 26) } };
   const resizeCalls: unknown[] = [];
   const queue: number[] = [];
   const applyLayout = () => { const px = queue.shift(); if (px !== undefined) tabBlock.size = { px }; };
@@ -78,18 +78,18 @@ test('the resting strip replaces the tab row without resizing any terminal', asy
 });
 test('hover resizes once before painting, then restores the six pixel strip after the fade', async () => {
   vi.useFakeTimers(); const s = await scene(); s.enter();
-  expect(s.byId('tabs-revealed')?.styles.h).toEqual([36]);
-  expect(s.tabBlock.size.px).toBe(52);
+  expect(s.byId('tabs-revealed')?.styles.h).toEqual([26]);
+  expect(s.tabBlock.size.px).toBe(34);
   s.event('tabs-revealed', 'on_hover', true);
   vi.advanceTimersByTime(16); s.render();
   s.leave(); vi.advanceTimersByTime(300 + SLIDE - 1);
   expect(s.leaving()).toBe(true);
-  expect(s.tabBlock.size.px).toBe(52);
-  expect(s.resizeCalls).toEqual([{ id: 'tabs', px: 52 }]);
+  expect(s.tabBlock.size.px).toBe(34);
+  expect(s.resizeCalls).toEqual([{ id: 'tabs', px: 34 }]);
   vi.advanceTimersByTime(1);
   expect(s.full()).toBe(false);
   expect(s.tabBlock.size.px).toBe(6);
-  expect(s.resizeCalls).toEqual([{ id: 'tabs', px: 52 }, { id: 'tabs', px: 6 }]);
+  expect(s.resizeCalls).toEqual([{ id: 'tabs', px: 34 }, { id: 'tabs', px: 6 }]);
 });
 test('waiting for the host to make room cannot paint over a terminal or repeat the request', async () => {
   vi.useFakeTimers(); const s = await scene(true, false, { deferLayout: true }); s.enter();
@@ -97,7 +97,7 @@ test('waiting for the host to make room cannot paint over a terminal or repeat t
   vi.advanceTimersByTime(16);
   expect(s.full()).toBe(false);
   expect(s.full()).toBe(false);
-  expect(s.resizeCalls).toEqual([{ id: 'tabs', px: 52 }]);
+  expect(s.resizeCalls).toEqual([{ id: 'tabs', px: 34 }]);
   s.applyLayout();
   expect(s.full()).toBe(true);
 });
@@ -109,15 +109,14 @@ test('a late open acknowledgement cannot put the bar back after the pointer leav
   s.applyLayout(); expect(s.full()).toBe(false);
   s.applyLayout(); expect(s.full()).toBe(false);
   expect(s.tabBlock.size.px).toBe(6);
-  expect(s.resizeCalls).toEqual([{ id: 'tabs', px: 52 }, { id: 'tabs', px: 6 }]);
+  expect(s.resizeCalls).toEqual([{ id: 'tabs', px: 34 }, { id: 'tabs', px: 6 }]);
 });
-test('the composed Herdr 0.1.18 mod resizes its configured block', async () => {
-  const version = '0.1.18';
+test.each(['0.1.13', '0.1.16', '0.1.18'] as const)('the composed Herdr %s mod resizes its configured block', async version => {
   const recipe = loadPublishedSpacesARecipe(version);
   const source = replaySpacesARecipe(version, loadSpacesAFiles(version), recipe.aFragments, recipe).tabs['main.js'];
   const s = await scene(true, false, { source, blockId: 'custom-tabs' }); s.enter();
   expect(s.full()).toBe(true);
-  expect(s.resizeCalls).toEqual([{ id: 'custom-tabs', px: 52 }]);
+  expect(s.resizeCalls).toEqual([{ id: 'custom-tabs', px: 34 }]);
 });
 test('restores a previously saved open height when a fresh view starts hidden', async () => {
   const s = await scene(true, false, { savedHeight: 52 });
@@ -129,7 +128,7 @@ test('restores a previously saved open height when a fresh view starts hidden', 
 test('reserves room for the same popup at half zoom', async () => {
   const s = await scene(true, false, { zoom: 0.5 }); s.enter();
   expect(s.full()).toBe(true);
-  expect(s.resizeCalls).toEqual([{ id: 'tabs', px: 104 }]);
+  expect(s.resizeCalls).toEqual([{ id: 'tabs', px: 68 }]);
 });
 test('the bar matches the entire measured work strip', async () => {
   vi.useFakeTimers(); const s = await scene(); s.event('tabs-strip', 'on_size_change', { width: 792, height: 6 }); s.enter(); vi.advanceTimersByTime(16);
@@ -151,29 +150,73 @@ test('the bar fades in at a fixed native offset with square full-height controls
   expect(holder()?.styles.opacity).toEqual([1]); expect(s.byId('tabs-popup')?.styles.top).toEqual([8]);
   expect(s.byId('tabs-popup')?.styles.left).toEqual([0]); expect(holder()?.styles.w).toEqual([792]);
   expect(bar()?.styles.rounded).toBeUndefined(); expect(bar()?.styles.border_1).toBeUndefined();
-  expect(bar()?.styles.h).toEqual([36]); expect(holder()?.styles.h).toEqual([36]);
-  const first = s.byId('tab-a'), last = s.byId('tab-b'), add = s.byId('tab-new');
-  expect(first?.styles).toMatchObject({ h_full: [], border_r: [1], border_color: ['#38383a'], bg: ['#ffffff19'] });
-  expect(first?.styles.rounded).toBeUndefined();
-  expect(s.byId('tab-accent-a')?.styles).toMatchObject({ top: [0], h: [2], bg: [colors.accent] });
-  expect(s.byId('tab-accent-b')).toBeUndefined(); expect(last?.styles.bg).toEqual([colors.chrome]);
-  expect(add?.styles.size).toEqual([36]); expect(add?.styles.rounded).toBeUndefined();
-  const tabIds = nodes(s.byId('tab-scroll')).map(node => node.styles.id?.[0]).filter(id => id === 'tab-a' || id === 'tab-b' || id === 'tab-new');
-  expect(tabIds).toEqual(['tab-a', 'tab-b', 'tab-new']);
-  expect(s.byId('tabs-bottom-rule')?.styles).toMatchObject({ bottom: [0], h: [1], bg: ['#38383a'] });
+  expect(bar()?.styles.h).toEqual([26]); expect(holder()?.styles.h).toEqual([26]);
+  expect(bar()?.styles.bg).toBeUndefined();
+  expect(s.byId('tabs-strip')?.styles.bg).toBeUndefined();
   for (const id of ['panel-files', 'panel-changes', 'panel-spider']) expect(s.byId(id)).toBeUndefined();
+});
+test.each(['0.1.12', '0.1.13', '0.1.16', '0.1.18'] as const)('Herdr %s renders compact, borderless tabs over the window glass', async version => {
+  const recipe = version === '0.1.12' ? undefined : loadPublishedSpacesARecipe(version);
+  const source = version === '0.1.12' || !recipe ? undefined : replaySpacesARecipe(version, loadSpacesAFiles(version), recipe.aFragments, recipe).tabs['main.js'];
+  const s = await scene(false, true, { source });
+  const first = s.byId('tab-a'), last = s.byId('tab-b'), add = s.byId('tab-new'), scroll = s.byId('tab-scroll');
+  const chip = { h: [20], px: [10], rounded: [4], text_size: [12], items_center: [] };
+  expect.soft(first?.styles).toMatchObject({ ...chip, bg: ['#ffffff1f'], text_color: [colors.foreground] });
+  expect.soft(last?.styles).toMatchObject({ ...chip, bg: ['#ffffff0d'], text_color: [colors.muted] });
+  expect.soft(add?.styles).toMatchObject({ size: [20], rounded: [4] });
+  expect.soft(add?.styles.bg).toBeUndefined();
+  const kit = createUiModules()['gpui-kit'];
+  expect.soft(last?.styles.hover?.[0](kit.div()).styles.bg).toEqual(['#ffffff17']);
+  expect.soft(add?.styles.hover?.[0](kit.div()).styles.bg).toEqual(['#ffffff17']);
+  expect.soft(scroll?.styles).toMatchObject({ gap: [4], items_center: [] });
+  expect.soft(scroll?.items.map((tab: any) => tab.styles.id[0])).toEqual(['tab-a', 'tab-b', 'tab-new']);
+  const row = s.render();
+  expect.soft(row.styles.bg).toBeUndefined();
+  expect.soft(s.byId('tabs-bottom-rule')).toBeUndefined();
+  expect.soft(s.byId('tab-accent-a')).toBeUndefined();
+  for (const node of [row, first, last, add, scroll]) {
+    expect.soft(Object.keys(node.styles).filter(key => key.startsWith('border'))).toEqual([]);
+  }
+  for (const id of ['minimize', 'maximize', 'close-window']) expect.soft(s.byId(id)?.styles.size).toEqual([26]);
+});
+test('hover replaces only that tab’s status with a close button in the same slot', async () => {
+  const s = await scene(false);
+  s.space.tabs[0]!.status = 'working'; s.space.tabs[1]!.status = 'done';
+  const slot = (id: string) => s.byId(`tab-${id}`).items.at(-1);
+  expect.soft(s.byId('close-a')).toBeUndefined();
+  expect.soft(s.byId('close-b')).toBeUndefined();
+  expect.soft(slot('a')?.styles.size).toEqual([12]);
+  expect.soft(slot('a')?.items[0]?.styles.frames).toBeDefined();
+  expect.soft(slot('b')?.items[0]?.styles.bg).toEqual([colors.done]);
+  s.event('tab-b', 'on_hover', true);
+  expect(s.byId('close-a')).toBeUndefined();
+  expect(slot('b')?.styles.size).toEqual([12]);
+  expect(slot('b')?.items).toEqual([s.byId('close-b')]);
+  s.event('close-b', 'on_mouse_down', 'left', {});
+  s.event('close-b', 'on_mouse_up', 'left', {});
+  s.event('close-b', 'on_click', {});
+  expect(s.calls).toEqual([['tab.close', { id: 'b' }]]);
+  s.event('tab-a', 'on_hover', true);
+  s.event('tab-b', 'on_hover', false);
+  expect(s.byId('close-a')).toBeDefined();
+  expect(s.byId('close-b')).toBeUndefined();
+  expect(slot('a')?.styles.size).toEqual([12]);
+  s.event('tab-a', 'on_hover', false);
+  expect(s.byId('close-a')).toBeUndefined();
+  expect(slot('a')?.items[0]?.styles.frames).toBeDefined();
+  expect(slot('b')?.items[0]?.styles.bg).toEqual([colors.done]);
 });
 test('the popup hit area follows only the visible bar through fade-out', async () => {
   vi.useFakeTimers(); const s = await scene(); s.event('tabs-strip', 'on_size_change', { width: 792, height: 6 });
   expect(s.byId('tabs-popup')?.styles.content).toBeUndefined();
   s.enter(); vi.advanceTimersByTime(16);
   expect(s.byId('tabs-slide')?.styles.w).toEqual([792]);
-  expect(s.byId('tabs-slide')?.styles.h).toEqual([36]);
+  expect(s.byId('tabs-slide')?.styles.h).toEqual([26]);
   expect(s.byId('tabs-revealed')?.styles.left ?? [0]).toEqual([0]);
   expect(s.byId('tabs-revealed')?.styles.top ?? [0]).toEqual([0]);
   s.leave(); vi.advanceTimersByTime(300);
   expect(s.byId('tabs-slide')?.styles.w).toEqual([792]);
-  expect(s.byId('tabs-slide')?.styles.h).toEqual([36]);
+  expect(s.byId('tabs-slide')?.styles.h).toEqual([26]);
   vi.advanceTimersByTime(SLIDE);
   expect(s.byId('tabs-popup')?.styles.content).toBeUndefined();
   expect(s.byId('tab-a')).toBeUndefined();
@@ -196,7 +239,7 @@ test('a context menu keeps the bar open until dismissal', async () => {
   vi.useFakeTimers(); const s = await scene(); s.enter();
   s.event('tab-a', 'on_mouse_down', 'right', {}); s.leave();
   vi.advanceTimersByTime(2000); expect(s.full()).toBe(true);
-  expect(s.resizeCalls).toEqual([{ id: 'tabs', px: 52 }]);
+  expect(s.resizeCalls).toEqual([{ id: 'tabs', px: 34 }]);
   expect(s.byId('tabs-context-menu')).toBeDefined();
   s.event('tabs-context-menu', 'on_key_down', { key: 'escape', modifiers: {}, stop_propagation() {} });
   vi.advanceTimersByTime(300); expect(s.leaving()).toBe(true); vi.advanceTimersByTime(SLIDE); expect(s.full()).toBe(false);

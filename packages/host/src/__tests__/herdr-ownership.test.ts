@@ -145,14 +145,18 @@ test('bad terminal files cannot interrupt cleanup when a live core is replaced',
   const f = await fixture();
   try {
     const m = f.mounted(); await f.start(); expect(m.enabled()).toBe(true);
+    const old = m.owner()!.terminal;
+    expect(await f.registry.get(old)).not.toBeNull();
     await writeFile(join(f.h.directories.global, 'herdr/terminals/aa-bad.json'), '{', { mode: 0o600 });
     await f.h.scenario({ steps: [{ argvPrefix: ['server', 'status'], reply: { version: '0.1.16', pid: process.pid, core: { id: 'replacement-core' } } }] });
     // Only tool calls that name a machine with `on` check the core, so a remote
     // call is what notices the replaced core. It is refused with the retired
-    // pane notice while cleanup runs.
+    // pane notice after cleanup.
     expect(await m.guard({ toolName: 'spider', input: { action: 'exec', on: 'remote.invalid', language: 'shell', code: 'true' } })).toEqual({ block: true, reason: HERDR_NOTICES.retired.text });
     expect(m.enabled()).toBe(false); expect(m.owner()).toBeNull();
     const feed = JSON.parse(await readFile(f.feed, 'utf8'));
     expect(await isCoreAvailable({ HC_SOCKET: feed.ipc.address })).toBe(false);
+    expect.soft(f.errors.map(String)).toEqual([expect.stringContaining('aa-bad.json')]);
+    expect(await f.registry.get(old)).toBeNull();
   } finally { for (const m of mounts.splice(0)) await m.dispose(); await f.h.close(); }
 }, 60000);

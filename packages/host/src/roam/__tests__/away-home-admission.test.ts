@@ -523,7 +523,7 @@ it("a durably published fence still refuses after a fault before the away CAS co
   const undoPorts: RelocatePorts = { ...forcePorts,
     initialSource: unexpected, check: unexpected, pullSource: unexpected, pushDestination: unexpected, installDestination: unexpected,
     stopSource: async () => ({ ok: true, value: undefined }),
-    journal: { save: unexpected, load: async () => ({
+    journal: { save: unexpected, refuse: unexpected, load: async () => ({
       plan: { moveId: move, source, sourcePlacement: sourcePlacement.value, destinationPlacement: destinationPlacement.value,
         startedAt: moving.updatedAt, destinationPrerequisites: [] },
       completed: ["check", "mark-moving"], captured: null, installed: null, terminal: null, result: null,

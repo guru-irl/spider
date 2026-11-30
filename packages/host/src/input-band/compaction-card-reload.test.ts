@@ -17,6 +17,7 @@ it("runs the new compaction receipt renderer under the same patch key", async ()
   const plain = () => card.render(80).map(stripTerminalSequences).join("\n");
   const first = installCompactionCard(host, options);
   try { expect(plain()).toContain("◐  compaction"); } finally { first(); }
+  const existing = card;
   vi.resetModules();
   vi.doMock("@spider/ui", async load => {
     const ui = await load<typeof import("@spider/ui")>();
@@ -27,6 +28,9 @@ it("runs the new compaction receipt renderer under the same patch key", async ()
     // Pi rebuilds transcript components during reload but retains their prototypes.
     card = new Summary({ role: "compactionSummary", summary: "Summary", tokensBefore: 100, timestamp: 0 });
     const stop = next.installCompactionCard(host, options);
-    try { expect(plain()).toContain("X  compaction"); } finally { stop(); }
+    try {
+      expect(plain()).toContain("X  compaction");
+      expect(existing.render(80).map(stripTerminalSequences).join("\n")).toContain("X  compaction");
+    } finally { stop(); }
   } finally { vi.doUnmock("@spider/ui"); vi.resetModules(); }
 });

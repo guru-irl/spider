@@ -1029,7 +1029,7 @@
           "id": "b-pane-service-close",
           "file": "main.js",
           "anchor": "this.spiderClosed = true; this.spiderRefreshTimer?.cancel?.();",
-          "replacement": "this.spiderClosed = true; this.spiderPaneService?.close(); this.spiderRefreshTimer?.cancel?.();"
+          "replacement": "this.spiderClosed = true; this.spiderMoveFeedTimer?.cancel?.(); this.spiderMoveDisplays?.close(); this.spiderPaneService?.close(); this.spiderRefreshTimer?.cancel?.();"
         },
         {
           "id": "b-navigation-console-owners",
@@ -1072,12 +1072,6 @@
           "file": "main.js",
           "anchor": "this.spiderFeeds = loaded.feeds;",
           "replacement": "this.spiderFeeds = loaded.feeds;\n      if (loaded.moves !== undefined) this.spiderMoveDisplays ??= createMoveDisplays({ shared, setShared, openOverlay, closeOverlay });\n      this.spiderMoveDisplays?.observe(loaded.moves, loaded.feeds);"
-        },
-        {
-          "id": "b-move-close",
-          "file": "main.js",
-          "anchor": "this.spiderClosed = true; this.spiderPaneService?.close();",
-          "replacement": "this.spiderClosed = true; this.spiderMoveFeedTimer?.cancel?.(); this.spiderMoveDisplays?.close(); this.spiderPaneService?.close();"
         },
         {
           "id": "b-move-sidebar-compact",
@@ -1258,7 +1252,7 @@
       }
     },
     "0.1.18": {
-      "recordsHash": "774837e54fc5f0b26547a8eeeb8dd60948ca00cb6648cc9a1fef207657699278",
+      "recordsHash": "9c5f0da12fbb57dc417dea8eb81a28e033098318f9b9811fc13274553f29c018",
       "inputHashes": {
         "agents/main.js": "2cc0a961a4bb55702a37fe3335275600a27cfdc471c97d4615cfcccfe9fdcd66",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
@@ -1281,7 +1275,7 @@
         "tabs/win-restore.svg": "69ccde33c78d83ce39972ef129e158dd09fb19d3002bd709047801802fbad51d"
       },
       "outputHashes": {
-        "agents/main.js": "5d4d0f03b427263ff4834df27793be2bad07d3c14371a8abee9db934adc0f62d",
+        "agents/main.js": "f09b39cc83cad5fb0c4b47c4815f30035d5519565a9406c6b9404f7cfd00cb2d",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
         "menu/main.js": "1457bba3b42e5fc0c88dcc2a3df9ae8f00b56748357252f74823f8bb2c2e9389",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",

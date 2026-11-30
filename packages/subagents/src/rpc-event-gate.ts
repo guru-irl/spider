@@ -16,7 +16,7 @@ export type EventSink = (event: RpcEvent) => void;
 interface Buffered { seq: number; event: RpcEvent; bytes: number }
 interface Lane { queue: Buffered[]; bytes: number; dropped: number }
 
-/** v1 data retained by a live pipe; change its layout only with a new dispatch key. */
+/** v1 data and gate operation signatures are fixed; changing either requires a new dispatch version and key. */
 export interface EventGateState {
   sink?: EventSink;
   buffering: boolean;
@@ -104,7 +104,7 @@ export function reportEvent(state: EventGateState, event: RpcEvent): void {
   lane.bytes += item.bytes;
   const maxCount = isPersisted ? MAX_BUFFERED_PERSISTED : MAX_BUFFERED_EVENTS;
   const maxBytes = isPersisted ? MAX_BUFFERED_PERSISTED_BYTES : MAX_BUFFERED_BYTES;
-  while (lane.queue.length > maxCount || lane.bytes > maxBytes) {
+  while (lane.queue.length > maxCount || (lane.bytes > maxBytes && lane.queue.length > 0)) {
     lane.bytes -= lane.queue.shift()!.bytes;
     lane.dropped++;
   }

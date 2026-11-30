@@ -24,9 +24,10 @@ function hub(): Map<string, Set<Listener>> {
 export const LIVE_EVENT_TYPES: readonly string[] = ['agent_start', 'agent_end', 'message_start', 'message_update', 'message_end', 'tool_execution_start', 'tool_execution_update', 'tool_execution_end'];
 // A retained Runner sink calls this entry point; the versioned slot carries the
 // publisher from the latest module load rather than the one that spawned the child.
+// The v1 publisher signature is fixed; changing it requires a new version and key.
 export function publishLiveRunEvent(runId: string, event: Record<string, any>): void {
-  const current = globals[PUBLISH] as typeof publish;
-  current(runId, event);
+  const current = globals[PUBLISH];
+  (typeof current === 'function' ? current as typeof publish : publish)(runId, event);
 }
 function publish(runId: string, event: Record<string, any>): void {
   if (event?.type === 'agent_start' || event?.type === 'agent_end') {

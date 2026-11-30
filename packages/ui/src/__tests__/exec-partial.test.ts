@@ -31,4 +31,21 @@ describe("exec result while still running (isPartial)", () => {
     const out = renderExecResult(d as any, { theme: id, width: 60, expanded: false }).join("\n");
     for (const l of ["l1", "l2", "l3", "l4"]) expect(out).toContain(l);
   });
+
+  // The user (11-30): the running dot is gray, not the accent. Same for the other
+  // in-flight states, whose outcome isn't known yet.
+  const tokens = { fg: (t: string, s: string) => `<${t}>${s}</${t}>`, bold: (s: string) => s, italic: (s: string) => s } as any;
+  const states: [string, Record<string, unknown>][] = [
+    ["running", { ...base, running: true }],
+    ["detached", { ...base, exitCode: null, detached: { pid: 42 } }],
+    ["timed out, outcome unknown", { ...base, exitCode: null, outcome: "unknown", detached: { pid: 42 } }],
+    ["exit unknown", { ...base, exitCode: null, outcome: "unknown" }],
+  ];
+  for (const [name, details] of states) {
+    it(`draws the ${name} dot in gray, never the accent`, () => {
+      const out = renderExecResult(details as any, { theme: tokens, width: 80, expanded: false }).join("\n");
+      expect(out).toMatch(/<muted>●<\/muted>/);
+      expect(out).not.toContain("<accent>");
+    });
+  }
 });

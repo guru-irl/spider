@@ -69,7 +69,7 @@ export function renderExecResult(details: ExecDetails, ctx: RenderCtx): string[]
   // looks like success. Show a running marker and every line streamed so far — the whole
   // point of streaming is watching it arrive, so the collapsed 1-line preview is wrong here.
   if (details.running) {
-    out.push(trim(`${cardMarker(statusIcon(theme, "on"))}${theme.fg("muted", "running…")}`, width, ""));
+    out.push(trim(`${cardMarker(statusIcon(theme, "pending"))}${theme.fg("muted", "running…")}`, width, ""));
     for (const p of details.preview ?? []) {
       out.push(trim(`${cardDetailIndent()}${theme.fg("toolOutput", terminalOutput(p))}`, width, ""));
     }
@@ -109,8 +109,8 @@ export function renderExecResult(details: ExecDetails, ctx: RenderCtx): string[]
     const indeterminate = details.outcome === "unknown";
     out.push(trim(
       indeterminate
-        ? `${cardMarker(statusIcon(theme, "on"))}${theme.fg("muted", `${timeoutLabel("outcome unknown")} · ${lineCount(details.outLines)}`)}`
-        : `${cardMarker(statusIcon(theme, "on"))}${theme.fg("muted", `detached · pid ${d.pid ?? "?"} · exit unknown · ${lineCount(details.outLines)} so far`)}`,
+        ? `${cardMarker(statusIcon(theme, "pending"))}${theme.fg("muted", `${timeoutLabel("outcome unknown")} · ${lineCount(details.outLines)}`)}`
+        : `${cardMarker(statusIcon(theme, "pending"))}${theme.fg("muted", `detached · pid ${d.pid ?? "?"} · exit unknown · ${lineCount(details.outLines)} so far`)}`,
       width, ""));
     if (d.jobDir) out.push(trim(`${cardDetailIndent()}${theme.fg("muted", `logs: ${terminalOutput(d.jobDir)}`)}`, width, ""));
     // m-1: both sinks now word this row's receipt disclosure identically —
@@ -169,7 +169,7 @@ export function renderExecResult(details: ExecDetails, ctx: RenderCtx): string[]
   // and must render as a real, visible failure, never neutral.
   if (details.exitCode === null) {
     const known = details.outcome === "signal" || details.outcome === "spawn-error";
-    const icon = known ? statusIcon(theme, "fail") : statusIcon(theme, "on");
+    const icon = known ? statusIcon(theme, "fail") : statusIcon(theme, "pending");
     // M-b/m-4: an empty batch (no commands at all) is neutral "no commands",
     // not the generic "exit unknown" wording reserved for a genuinely
     // indeterminate single result — the two are different situations that

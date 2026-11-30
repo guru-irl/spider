@@ -11,29 +11,18 @@ import { scenario, cleanupPairScenarios, pairScenarioOwnsPath } from "./intercom
 import { provisionIntercomEnrollment } from "../intercom-enrollment";
 import { safeCauseCode } from "../cause-codes";
 
-const syncStats = vi.hoisted(() => ({ syncMs: 0, syncCount: 0, asyncMs: 0, asyncCount: 0 }));
 vi.mock("node:fs/promises", async importOriginal => {
   const fs = await importOriginal<typeof import("node:fs/promises")>();
-  return { ...fs, async open(...args: Parameters<typeof fs.open>) {
-    const handle = await fs.open(...args);
-    if (typeof args[0] === "string" && pairScenarioOwnsPath(args[0])) {
-      // These test peers never restart. Keep writes and renames, not fsync.
-      handle.sync = async () => { syncStats.asyncCount++; };
-    }
-    return handle;
-  } };
-});
-vi.mock("node:fs", async importOriginal => {
-  const fs = await importOriginal<typeof import("node:fs")>();
-  const fixtureFds = new Set<number>();
-  return { ...fs, openSync(...args: Parameters<typeof fs.openSync>) {
-    const fd = fs.openSync(...args);
-    if (typeof args[0] === "string" && pairScenarioOwnsPath(args[0])) fixtureFds.add(fd);
-    return fd;
-  }, fsyncSync(fd: number) {
-    if (!fixtureFds.has(fd)) return fs.fsyncSync(fd);
-    const start = performance.now(); try { return fs.fsyncSync(fd); } finally { syncStats.syncMs += performance.now() - start; syncStats.syncCount++; }
-  }, closeSync(fd: number) { fixtureFds.delete(fd); fs.closeSync(fd); } };
+  return {
+    ...fs,
+    async open(...args: Parameters<typeof fs.open>) {
+      const handle = await fs.open(...args);
+      const [file] = args;
+      // The fixture peers never restart. Keep writes and renames, not fsync.
+      if (typeof file === "string" && pairScenarioOwnsPath(file)) handle.sync = async () => {};
+      return handle;
+    },
+  };
 });
 
 const A = "00000000-0000-4000-8000-000000000001", B = "00000000-0000-4000-8000-000000000002";
@@ -42,33 +31,24 @@ it.each([
   { side: "connect" as const, state: "pending" }, { side: "host" as const, state: "pending" },
   { side: "connect" as const, state: "active" }, { side: "host" as const, state: "active" },
 ])("doctor names the missing $state $side unit and its hub repair", async ({ side, state }) => {
-  Object.assign(syncStats, { syncMs: 0, syncCount: 0, asyncMs: 0, asyncCount: 0 });
-  let phaseStarted = performance.now();
-  const phase = (name: string) => { const now = performance.now(); console.log(`DOCTOR_PHASE ${state}-${side} ${name} ${(now - phaseStarted).toFixed(1)} ms sync=${syncStats.syncCount}/${syncStats.syncMs.toFixed(1)} async=${syncStats.asyncCount}/${syncStats.asyncMs.toFixed(1)}`); phaseStarted = now; };
   const f = await scenario();
-  phase("scenario");
   const enrollment = state === "pending" ? { ...f.enrollment, connect: async (...args: Parameters<typeof f.enrollment.connect>) => {
     await f.enrollment.connect(...args); return "peer-port-unreachable" as const;
   } } : f.enrollment;
   expect((await provisionIntercomEnrollment(f.request, enrollment)).code).toBe(state === "pending" ? 3 : 0);
-  phase("enrollment");
   const local = side === "connect" ? f.source : f.target, ports = f.locals.get(local.machineId)!;
   const row = (await createIntercomRegistry(local.globalRoot).get("pair-1"))!; unlinkSync(row.unit!.file);
   const config = parseConfig(JSON.parse(readFileSync(join(local.globalRoot, "roam", "config.json"), "utf8")));
-  phase("registry-unlink-config");
   const { inspectLocalIntercomDoctor } = await import("../intercom-doctor");
-  phase("import");
   const diagnostics = await inspectLocalIntercomDoctor({ root: local.globalRoot, config, agentDir: ports.home, resourcePorts: ports, run: ports.run,
     features: async () => [], inspectSsh: async () => ({ targetMachineId: local.machineId, sshUser: "fixture", hostKeys: [] }),
     link: async () => ({ status: "down", reason: "link-down" }) });
-  phase("doctor");
   expect(diagnostics).toContainEqual({ severity: "block", reason: `intercom-pair-unit-missing: The ${side} unit for pair-1 is missing. ${state === "pending" ? "See the retirement steps in docs/guide/roaming-upgrade.md." : "Run the repair on the hub."}`,
     repairCommand: state === "pending" ? "See docs/guide/roaming-upgrade.md" : "spider roam intercom revoke pair-1" });
   expect(diagnostics.some(item => item.reason.startsWith("intercom-pair-unit-unavailable"))).toBe(false);
   expect(safeCauseCode("intercom-pair-unit-missing")).toBe("intercom-pair-unit-missing");
   expect(safeCauseCode("intercom-pair-unit-missing: private detail")).toBeUndefined();
   expect(row.state).toBe(state);
-  phase("assertions");
 }, 5000);
 
 it("reports connector, host-key, legacy extension, broker feature and link issues without repair", async () => {

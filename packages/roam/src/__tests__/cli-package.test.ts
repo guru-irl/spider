@@ -433,46 +433,35 @@ it("the packaged roaming doctor reads actual loaded builds and leaves stores unc
 }, 5000);
 
 it("packed entries have no pi imports", async () => {
-  let phaseStarted = performance.now();
-  const phase = (name: string) => { const now = performance.now(); console.log(`PACK_PHASE ${name} ${(now - phaseStarted).toFixed(1)} ms`); phaseStarted = now; };
   const root = fixture();
   const env = { ...process.env, HOME: root, TMPDIR: root };
   const packageRoot = join(root, "package"), unpacked = join(root, "unpacked"), archive = join(root, "fixture.tar");
   mkdirSync(join(packageRoot, "dist"), { recursive: true });
   mkdirSync(unpacked);
-  phase("setup");
   copyBuiltRoamEntries(builtRoamEntries, join(packageRoot, "dist", "roam"));
-  phase("copy-entries");
   cpSync(resolve("package.json"), join(packageRoot, "package.json"));
-  phase("copy-manifest");
   execFileSync("tar", ["-cf", archive, "-C", root, "package"], { timeout: 2000 });
-  phase("tar-create");
   const extracted = spawnSync("tar", ["-xvf", archive, "-C", unpacked], { encoding: "utf8", timeout: 2000 });
   expect(extracted.status).toBe(0);
   // GNU tar writes names to stdout; bsdtar writes "x name" to stderr.
   const paths = `${extracted.stdout}\n${extracted.stderr}`.split("\n").map(path => path.replace(/^x /, ""));
-  phase("tar-extract-list");
   const manifest = JSON.parse(readFileSync(join(unpacked, "package", "package.json"), "utf8")) as { bin: { spider: string }; files: string[] };
   expect(manifest.bin.spider).toBe("dist/roam/cli.mjs");
   expect(manifest.files).toContain("dist");
   expect(paths).toEqual(expect.arrayContaining(["package/dist/roam/cli.mjs", "package/dist/roam/supervisor.mjs"]));
   expect(() => assertRoamBundle(join(unpacked, "package"))).not.toThrow();
-  phase("manifest-and-bundle");
   for (const file of ["dist/roam/cli.mjs", "dist/roam/supervisor.mjs"]) {
     const entry = join(unpacked, "package", file);
     const source = readFileSync(entry, "utf8");
     expect(source).not.toMatch(/(?:from\s*|import\s*\(|require\s*\()\s*["']@earendil-works\/pi-/);
     expect(source.startsWith("#!/usr/bin/env node\n")).toBe(true);
     if (process.platform !== "win32") expect(statSync(join(builtRoamEntries, file.split("/").at(-1)!)).mode & 0o777).toBe(0o700);
-    phase(`${file}-inspect`);
     const result = spawnSync(process.execPath, [entry, "--help"], { cwd: root, env: { ...env, SPIDER_GLOBAL_ROOT: join(root, "global") }, encoding: "utf8", timeout: 2000 });
-    phase(`${file}-help`);
     expect(result.status).toBe(0);
     expect(result.stdout).toMatch(/usage:/i);
     expect(result.stderr).toBe("");
   }
   const supervisor = spawnSync(process.execPath, [join(unpacked, "package", "dist/roam/supervisor.mjs")], { cwd: root, env, encoding: "utf8", timeout: 2000 });
-  phase("supervisor-refusal");
   expect(supervisor.status).toBe(1);
   expect(supervisor.stderr).toMatch(/hosting.*unavailable/i);
   expect(existsSync(join(root, "global"))).toBe(false);

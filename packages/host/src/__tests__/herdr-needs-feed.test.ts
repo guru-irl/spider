@@ -148,8 +148,8 @@ it('projects the published decision count and status in Notifications', async ()
   expect(model.health).toBe('ready');
   expect(model.counts).toEqual({ all: 2, decisions: 2, status: 1 });
   expect(model.rows).toEqual(expect.arrayContaining([
-    expect.objectContaining({ kind: 'decisions', title: 'Owner is waiting on 2 decisions', detail: 'Retry policy' }),
-    expect.objectContaining({ kind: 'status', title: 'Owner posted a status update', detail: 'Cache planning' }),
+    expect.objectContaining({ kind: 'decisions', name: 'Owner', action: 'is waiting on 2 decisions', detail: 'Retry policy' }),
+    expect.objectContaining({ kind: 'status', name: 'Owner', action: 'posted a status update', detail: 'Cache planning' }),
   ]));
 });
 

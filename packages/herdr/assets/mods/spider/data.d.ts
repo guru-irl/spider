@@ -43,7 +43,7 @@ export function pressDockButton(layout: unknown, spaceId: string | null, button:
   run(command: string, args: Record<string, string>): unknown;
 }): void;
 export type NotificationFeedRead = 'pending' | 'ready' | 'failed';
-interface SpaceNotificationBase { key: string; sessionId: SessionId; title: string }
+interface SpaceNotificationBase { key: string; sessionId: SessionId; name: string; action: string; labels: Readonly<Record<string, string>> }
 export type SpaceNotification = SpaceNotificationBase & (
   | { kind: 'decisions'; detail: string | null; at: number | null }
   | { kind: 'status'; detail: string; at: number; unread: boolean }

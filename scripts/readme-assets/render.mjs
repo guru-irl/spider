@@ -18,6 +18,7 @@ import { SPACE_SLOT, SPACE_ROW, SPACES_TOP, SPACES_BOTTOM } from '../../packages
 import { projectSpaceNotifications, relativeAge } from '../../packages/herdr/assets/mods/spider/data.js';
 import { createUiModules } from '../../packages/herdr/src/__tests__/strict-mod-api.mjs';
 import { assignSpaceIdentities, identityPill } from '../../packages/herdr/assets/shared/look.js';
+import { italicName } from '../../packages/herdr/assets/shared/italic.js';
 
 const src = fileURLToPath(new URL('.', import.meta.url));
 const root = resolve(src, '../..');
@@ -409,6 +410,8 @@ function modHtml(node) {
   if (s.px) css.push(`padding-inline:${s.px[0]}px`);
   if (s.py) css.push(`padding-block:${s.py[0]}px`);
   if (s.w_full || s.size_full) css.push('width:100%');
+  if (s.max_w_full) css.push('max-width:100%');
+  if (s.max_w_1_2) css.push('max-width:50%');
   if (s.h_full || s.size_full) css.push('height:100%');
   if (node.htmlDirection || s.flex) css.push('display:flex', `flex-direction:${node.htmlDirection ?? 'row'}`);
   if (s.items_center) css.push('align-items:center');
@@ -416,6 +419,8 @@ function modHtml(node) {
   if (s.items_start) css.push('align-items:flex-start');
   if (s.flex_1) css.push('flex:1');
   if (s.flex_none) css.push('flex:none');
+  if (s.flex_shrink_0) css.push('flex-shrink:0');
+  if (s.overflow_hidden) css.push('overflow:hidden');
   if (s.truncate) css.push('overflow:hidden', 'text-overflow:ellipsis', 'white-space:nowrap');
   if (s.font_semibold) css.push('font-weight:600');
   if (s.overflow_y_scroll || s.overflow_y_scrollbar) css.push('overflow-y:auto');
@@ -423,7 +428,7 @@ function modHtml(node) {
   if (node.svgPath) assert.ok(svgMarkup, `Unknown mod icon ${node.svgPath}`);
   const id = s.id ? ` data-mod-id="${escape(s.id[0])}"` : '';
   const classes = node.svgPath ? ` class="mod-svg${iconByPath[node.svgPath] === 'brand' ? ' brand-mark' : ''}"` : '';
-  return `<div${id}${classes} style="${css.join(';')}">${svgMarkup ?? ''}${node.items.map(modHtml).join('')}</div>`;
+  return `<div${id}${classes} style="${css.join(';')}">${svgMarkup ?? ''}${node.richHtml ?? node.items.map(modHtml).join('')}</div>`;
 }
 const chromePatch = patches.mods['workspace-chrome'].find(patch => patch.id === 'square-sidebar-chrome').replacement;
 const chromeClass = new Function('View', 'div', 'svg', 'image', 'h_flex', 'v_flex', 'theme', 'narrow', 'props', 'updates', 'run', 'toggleSidebar',
@@ -463,15 +468,10 @@ const feed = { sessionId: owner, lifecycle: 'live', updatedAt: now, needs: { ope
   owner: { name: owner, terminal: { address: 'pi-1', terminalId: 'pi-1', coreId: 'demo' } } };
 const notices = projectSpaceNotifications({ feeds: [feed], space, now, read: 'ready', errors: [],
   scope: { spaces: [space], panes: [{ terminal: 'pi-1', tab: 'work' }], terminals: [{ address: 'pi-1', state: 'live', labels }], liveOwners: new Set([owner]) } });
-assert.deepEqual(notices.rows.map(row => row.title), [`${owner} is waiting on 2 decisions`, `${owner} posted a status update`]);
-const method = panelSource.slice(panelSource.indexOf('  notificationsView('), panelSource.indexOf('  render(cx) {', panelSource.indexOf('  notificationsView(')));
-assert.ok(method.startsWith('  notificationsView(') && method.includes('row.title'));
-const makePanel = new Function('div', 'svg', 'h_flex', 'v_flex', 'relativeAge', `
-  const NOTIFICATION_ICONS = 'mods/spider-rail/icons', CARD_BORDER = '#38383a';
-  const NOTIFICATION_TITLE = { all: 'Notifications' }, NOTIFICATION_EMPTY = { all: 'No notifications in this space.' };
-  const NOTIFICATION_HEALTH = { pending: 'Loading notifications…', stale: 'Some notification feeds are stale.', failed: 'Notifications are unavailable.' };
-  return class { ${method} };`)(div, svg, h_flex, v_flex, relativeAge);
-const panel = new makePanel(); panel.notifications = () => notices;
+assert.deepEqual(notices.rows.map(row => `${row.name} ${row.action}`), [`${owner} is waiting on 2 decisions`, `${owner} posted a status update`]);
+const panelPorts = { View, div, svg, h_flex, v_flex, TextView: ui['gpui-base'].TextView, relativeAge, identityPill, italicName, theme: () => fixtureTheme };
+const Panel = new Function('ports', `const {${Object.keys(panelPorts).join(',')}}=ports;${cleanModule(panelSource)};return SpiderPanel;`)(panelPorts);
+const panel = new Panel(); panel.notifications = () => notices;
 const panelHtml = modHtml(panel.notificationsView(v_flex(), div().child('×'), space, 'all', now));
 const railRows = [['files', 'files'], ['changes', 'changes'], ['sessions', 'sessions'], ['all', 'bell'], ['decisions', 'decisions'], ['status', 'status']];
 const rail = open => `<aside class="rail">${railRows.map(([id, name], i) => `${i === 3 ? '<div class="rail-divider"></div>' : ''}<div class="rail-cell ${open && id === 'all' ? 'selected' : ''}">${icon(name)}${notices.counts[id] ? `<sup>${notices.counts[id]}</sup>` : ''}</div>`).join('')}</aside>`;
@@ -634,7 +634,9 @@ try {
     }
     if (title === 'herdr') {
       assert.equal((await page.locator('.notice-panel').boundingBox()).width, geometry.panel);
-      assert.deepEqual((await page.locator('[data-mod-id^=notification-]').allTextContents()).map(text => text.trim()), notices.rows.map(row => row.title + row.detail + relativeAge(now - row.at)));
+      const titles = page.locator('[data-mod-id^=notification-]');
+      assert.deepEqual((await titles.allTextContents()).map(text => text.trim()), notices.rows.map(row => row.name + row.action + row.detail + relativeAge(now - row.at)));
+      assert.deepEqual(await titles.locator('i').allTextContents(), notices.rows.map(row => row.name));
     }
     const text = await page.locator('main').innerText();
     assert.doesNotMatch(text, /\b(?:AIC|credits?|budget|no-model|no model yet|gpt|claude|gemini|llama|mistral)\b|\$\d|\/(?:Users|home)\//i);

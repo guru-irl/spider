@@ -4,6 +4,10 @@ import { dirname } from "node:path";
 import { performance } from "node:perf_hooks";
 import { isDeepStrictEqual } from "node:util";
 import type { Db } from "../db";
+import type { ValidatedScopedExchange } from "./scoped-codec";
+import { portableEnvelope, proveCommittedScopedClosure, proveScopedPrefix, readScopedCursor } from "./scoped-prefix";
+import { readScopedReceipt, writeScopedReceipt, type ScopedReceipt } from "./scoped-receipts";
+import type { ScopedPresentReceiver } from "./scoped-types";
 import { assertRecordChange, isRoamUuid, normalizeHomeProjection } from "./codec";
 import { DESCRIPTORS } from "./descriptors";
 import { compareHlc, observeHlc } from "./hlc";
@@ -79,7 +83,7 @@ interface Meta {
 interface ClockRow { hlc_ms: number; hlc_count: number; origin_machine: string; origin_stream: string }
 interface Version extends ClockRow { change_id: string; deleted: number; writer_session: string | null }
 interface StoredChange extends ClockRow {
-  change_id: string; entity: Entity; row_key: string; op: "put" | "delete"; writer_session: string | null;
+  seq: number; change_id: string; entity: Entity; row_key: string; op: "put" | "delete"; writer_session: string | null;
   writer_epoch: number | null; schema_version: 14; portable_json: string | null;
 }
 type BaseRow = { rowid: number; body: JsonObject };
@@ -161,7 +165,7 @@ function checkIdentity(db: Db, change: Change, old: Version | undefined): void {
 }
 
 function authorizePeerChange(db: Db, change: Change, old: Version | undefined, sender: MachineId,
-  hub: MachineId, sessionHome: SessionHome): boolean {
+  hub: MachineId, sessionHome: SessionHome, recordConflict: boolean): boolean {
   const descriptor = DESCRIPTORS[change.entity];
   const column = descriptor.sessionColumn;
   const before = !old || column !== null ? baseRow(db, descriptor, change.rowKey) : null;
@@ -184,7 +188,7 @@ function authorizePeerChange(db: Db, change: Change, old: Version | undefined, s
     }
   }
   if (peerMayWrite(sender, change, existing, unhomed ? null : home)) return true;
-  if (unhomedSession && before && typeof before.body.origin_machine === "string" &&
+  if (recordConflict && unhomedSession && before && typeof before.body.origin_machine === "string" &&
       peerMayRecordOriginConflict(sender, hub, change.body!.origin_machine as string,
         { origin: before.body.origin_machine, author: old?.origin_machine ?? null })) {
     // Two independent peer copies can indicate a first-home conflict without
@@ -258,6 +262,202 @@ function writeWinner(db: Db, change: Change, meta: Meta, effects: ReplicaWriter,
 }
 
 type ApplyOptions = { hubMachine: MachineId; effects: ReplicaEffects; now: number; sessionHome: SessionHome };
+export type ScopedAdmission = { receiver: ScopedPresentReceiver; assertCurrent: () => void };
+
+function assertApplyOptions(options: ApplyOptions): void {
+  if (!Number.isSafeInteger(options.now) || options.now < 0 || !isRoamUuid(options.hubMachine) ||
+      typeof options.sessionHome !== "function" || typeof options.effects?.begin !== "function" || typeof options.effects?.committed !== "function") {
+    throw new Error("Invalid roaming apply options");
+  }
+}
+
+function assertAuthorAndClock(change: Change, sender: MachineId, options: ApplyOptions): void {
+  if (change.entity === "session_homes" && !hubMayPublishHome(options.hubMachine, sender, change.clock.machine))
+    throw new Error("Roaming home change did not originate on the hub");
+  if (change.clock.ms > options.now && change.clock.ms - options.now > MAX_FUTURE_SKEW_MS)
+    throw new Error("Remote roaming clock exceeds future skew limit");
+}
+
+function prepareChangeLookup(db: Db) {
+  return db.prepare(`SELECT seq, change_id, entity, row_key, op, hlc_ms, hlc_count, origin_machine, origin_stream,
+    writer_session, writer_epoch, schema_version, coalesce(wire_json, body_json) AS portable_json
+    FROM roam_changes WHERE change_id = ?`);
+}
+
+function prepareVersionLookup(db: Db) {
+  return db.prepare(`SELECT v.change_id, v.hlc_ms, v.hlc_count, v.origin_machine, v.origin_stream, v.deleted, c.writer_session
+    FROM roam_versions v LEFT JOIN roam_changes c ON c.change_id = v.change_id WHERE v.entity = ? AND v.row_key = ?`);
+}
+
+function assertScopedOwner(db: Db, change: Change, old: Version | undefined): void {
+  const descriptor = DESCRIPTORS[change.entity];
+  if (descriptor.sessionColumn === null) return;
+  // In particular, a delete's incoming writer is not evidence about the target.
+  const before = baseRow(db, descriptor, change.rowKey)?.body;
+  if ((before && before[descriptor.sessionColumn] !== change.writerSession) ||
+    (old && old.writer_session !== change.writerSession)) throw new Error("Scoped row ownership does not match the session");
+  if (before && change.body && descriptor.immutable.some(column => before[column] !== change.body![column])) {
+    throw new Error("Scoped immutable row ownership changed");
+  }
+}
+
+type MergeMode = { kind: "normal"; skipped: RowSkipCounts } | { kind: "scoped" };
+
+/** Shared row merger. The caller owns the transaction and its acknowledgment. */
+function mergeChanges(db: Db, records: readonly RecordChange[], meta: Meta, options: ApplyOptions,
+  sender: MachineId, peer: MachineId | null, mode: MergeMode): { changed: boolean; changedMemory: boolean } {
+  db.prepare("UPDATE roam_meta SET importing = 1 WHERE id = 1").run();
+  let local: Hlc = { ms: meta.hlc_ms, count: meta.hlc_count, machine: meta.machine_id, stream: meta.stream_id };
+  let changed = false;
+  let changedMemory = false;
+  const writer = options.effects.begin(db);
+  const findChange = prepareChangeLookup(db);
+  const findVersion = prepareVersionLookup(db);
+  const append = db.prepare(`INSERT INTO roam_changes
+    (change_id, entity, row_key, op, hlc_ms, hlc_count, origin_machine, origin_stream, writer_session, writer_epoch, schema_version, body_json, wire_json)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`);
+  const version = db.prepare(`INSERT INTO roam_versions
+    (entity, row_key, change_id, hlc_ms, hlc_count, origin_machine, origin_stream, deleted) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(entity, row_key) DO UPDATE SET change_id = excluded.change_id, hlc_ms = excluded.hlc_ms,
+    hlc_count = excluded.hlc_count, origin_machine = excluded.origin_machine, origin_stream = excluded.origin_stream, deleted = excluded.deleted`);
+  for (const record of records) {
+    const { seq: _sequence, ...change } = record;
+    if (mode.kind === "scoped") assertAuthorAndClock(change, sender, options);
+    if (peer !== null) change.body = stagePeerMemoryBody(change.entity, change.body);
+    const seen = findChange.get(change.changeId) as StoredChange | undefined;
+    if (seen) {
+      if (!sameEnvelope(seen, change, options.hubMachine)) throw new Error(`Roaming change ID ${change.changeId} has a different envelope`);
+      continue;
+    }
+    const old = findVersion.get(change.entity, change.rowKey) as Version | undefined;
+    if (mode.kind === "scoped") {
+      if (peer !== null && peerRowSkip(peer, change.clock.machine, change.entity)) {
+        throw new Error("Unproved relayed scoped row");
+      }
+      assertScopedOwner(db, change, old);
+    }
+    if (peer !== null && !authorizePeerChange(db, change, old, peer, options.hubMachine, options.sessionHome, mode.kind === "normal")) {
+      if (mode.kind === "scoped") throw new Error("Scoped row lacks peer authority");
+      mode.skipped.unauthorized++;
+      continue;
+    }
+    if (change.entity === "session_homes") checkHome(db, change);
+    if (change.writerSession !== null) {
+      db.prepare(`INSERT INTO roam_sessions(session_id, epoch, state) VALUES (?, ?, 'retired')
+        ON CONFLICT(session_id) DO NOTHING`).run(change.writerSession, change.writerEpoch);
+    }
+    checkIdentity(db, change, old);
+    const comparison = old ? compareHlc(change.clock, asClock(old)) : 1;
+    if (comparison === 0) throw new Error(`Equal roaming clocks conflict for ${change.entity}/${change.rowKey}`);
+    if (change.entity === "session_homes" && old && comparison < 0) {
+      const existing = baseRow(db, DESCRIPTORS.session_homes, change.rowKey);
+      if (existing && (change.body!.epoch as number) > (existing.body.epoch as number)) {
+        throw new Error(`Roaming home epoch conflicts with its clock for ${change.rowKey}`);
+      }
+    }
+    local = observeHlc(local, change.clock, options.now);
+    append.run(change.changeId, change.entity, change.rowKey, change.op, change.clock.ms, change.clock.count,
+      change.clock.machine, change.clock.stream, change.writerSession, change.writerEpoch, change.schema,
+      change.body === null ? null : JSON.stringify(change.body));
+    if (comparison > 0) {
+      writeWinner(db, change, meta, writer, options.sessionHome, peer);
+      version.run(change.entity, change.rowKey, change.changeId, change.clock.ms, change.clock.count,
+        change.clock.machine, change.clock.stream, change.op === "delete" ? 1 : 0);
+      changed = true;
+      if (change.entity === "memory" || change.entity === "global_memory") changedMemory = true;
+    }
+  }
+  db.prepare("UPDATE roam_meta SET importing = 0, hlc_ms = ?, hlc_count = ? WHERE id = 1").run(local.ms, local.count);
+  return { changed, changedMemory };
+}
+
+function assertScopedAdmission(db: Db, exchange: ValidatedScopedExchange, options: Pick<ApplyOptions, "hubMachine"> & ScopedAdmission): void {
+  const { hubMachine, cursor } = exchange.header.intent;
+  const { sender, receiver } = cursor;
+  const admitted = options.receiver;
+  if (hubMachine !== options.hubMachine || (receiver.kind === "present" ? !isDeepStrictEqual(receiver, admitted) :
+    receiver.machineId !== admitted.store.machineId || receiver.storeKey !== admitted.store.storeKey)) {
+    throw new Error("Scoped receiver identity does not match admission");
+  }
+  const current = readScopedCursor(db, sender, admitted);
+  if (db.prepare("SELECT 1 FROM roam_cursors WHERE peer_machine = ? AND peer_stream = ?").get(FENCE_MACHINE, FENCE_STREAM)) {
+    throw new MappingFenceError(sender.storeKey);
+  }
+  if (current.after < cursor.after) throw new CursorMismatchError();
+  options.assertCurrent();
+}
+
+/** Prove committed state after scoped apply or normal sync, without relying on a receipt. */
+export function assertScopedReadBack(db: Db, exchange: ValidatedScopedExchange, options: Pick<ApplyOptions, "hubMachine"> & ScopedAdmission): void {
+  const read = () => {
+    assertScopedAdmission(db, exchange, options);
+    proveCommittedScopedClosure(db, exchange);
+    const findChange = prepareChangeLookup(db);
+    const findVersion = prepareVersionLookup(db);
+    const affected = new Map<string, RecordChange>();
+    for (const record of exchange.records) {
+      const { seq: _sequence, ...change } = record;
+      const seen = findChange.get(change.changeId) as StoredChange | undefined;
+      if (!seen || !sameEnvelope(seen, change, options.hubMachine)) throw new Error("Scoped ledger envelope is not durable");
+      const key = `${record.entity}:${record.rowKey}`;
+      const previous = affected.get(key);
+      if (!previous || compareHlc(record.clock, previous.clock) > 0) affected.set(key, record);
+    }
+    for (const record of affected.values()) {
+      const version = findVersion.get(record.entity, record.rowKey) as Version | undefined;
+      if (!version) throw new Error("Missing winning scoped row version");
+      assertScopedOwner(db, record, version);
+      const row = findChange.get(version.change_id) as StoredChange | undefined;
+      const winner = row && portableEnvelope(row);
+      const comparison = compareHlc(asClock(version), record.clock);
+      if (!winner || winner.entity !== record.entity || winner.rowKey !== record.rowKey ||
+        version.deleted !== (winner.op === "delete" ? 1 : 0) || compareHlc(winner.clock, asClock(version)) !== 0 ||
+        comparison < 0 || (comparison === 0 && winner.changeId !== record.changeId)) throw new Error("Unproved winning scoped version");
+      assertRecordChange(winner, options.receiver.store.storeKey);
+      const current = baseRow(db, DESCRIPTORS[record.entity], record.rowKey)?.body ?? null;
+      if (isDeepStrictEqual(current, winner.body)) continue;
+      // A store can already hold its own local body when the frame relays its
+      // portable envelope back to it. Only that same originating stream qualifies.
+      if (winner.op === "put" && winner.clock.machine === options.receiver.store.machineId &&
+        winner.clock.stream === options.receiver.store.stream) {
+        const local = db.prepare("SELECT body_json FROM roam_changes WHERE change_id = ?").pluck().get(winner.changeId) as string | null;
+        if (local && isDeepStrictEqual(current, JSON.parse(local))) continue;
+      }
+      throw new Error("Scoped winning projection or tombstone is not durable");
+    }
+    options.assertCurrent();
+  };
+  if (db.raw.inTransaction) read();
+  else db.raw.transaction(read)();
+}
+
+export function applyScopedExchange(db: Db, exchange: ValidatedScopedExchange, options: ApplyOptions & ScopedAdmission): ScopedReceipt {
+  assertApplyOptions(options);
+  if (db.raw.inTransaction) throw new Error("Cannot apply a scoped exchange inside an open transaction");
+  const { intent, cut } = exchange.header;
+  const { sender } = intent.cursor;
+  const receipt: ScopedReceipt = { intent, receiver: options.receiver, cut, sha256: exchange.sha256 };
+  const committed = db.raw.transaction(() => {
+    assertScopedAdmission(db, exchange, options);
+    const before = readScopedReceipt(db, intent.operationId);
+    if (before) {
+      if (!isDeepStrictEqual(before, receipt)) throw new Error("Conflicting scoped receipt for this operation");
+      assertScopedReadBack(db, exchange, options);
+      return before;
+    }
+    proveScopedPrefix(db, exchange);
+    const meta = db.prepare("SELECT machine_id, stream_id, store_key, hlc_ms, hlc_count, importing, roamable, problem FROM roam_meta WHERE id = 1")
+      .get() as Meta;
+    const peer = meta.machine_id === options.hubMachine && sender.machineId !== options.hubMachine ? sender.machineId : null;
+    mergeChanges(db, exchange.records, meta, options, sender.machineId, peer, { kind: "scoped" });
+    assertScopedReadBack(db, exchange, options);
+    writeScopedReceipt(db, receipt);
+    return receipt;
+  }).immediate();
+  // An effect can fail after commit. Replay validates the rows and repeats it.
+  options.effects.committed(sender.storeKey);
+  return committed;
+}
 
 /** Apply a snapshot validated against the transport's sender, and receipt it only after commit. */
 export function applyBatch(db: Db, batch: ValidatedBatch, options: ApplyOptions): ApplyReceipt {
@@ -271,10 +471,7 @@ export function applyMappingBatch(db: Db, batch: ValidatedBatch, options: ApplyO
 
 function apply(db: Db, batch: ValidatedBatch, options: ApplyOptions, unassignedTarget: boolean): ApplyReceipt {
   const started = performance.now();
-  if (!Number.isSafeInteger(options.now) || options.now < 0 || !isRoamUuid(options.hubMachine) ||
-      typeof options.sessionHome !== "function" || typeof options.effects?.begin !== "function" || typeof options.effects?.committed !== "function") {
-    throw new Error("Invalid roaming apply options");
-  }
+  assertApplyOptions(options);
   if (db.raw.inTransaction) throw new Error("Cannot apply a roaming batch inside an open transaction");
   const changes = readChanges(batch);
   const header = batch.header;
@@ -303,72 +500,13 @@ function apply(db: Db, batch: ValidatedBatch, options: ApplyOptions, unassignedT
       const skip = peer !== null ? peerRowSkip(peer, change.clock.machine, change.entity)
         : receivingOnHub && change.entity === "session_homes" ? "home" : null;
       if (skip) { skipped[skip]++; return false; }
-      if (change.entity === "session_homes" && !hubMayPublishHome(options.hubMachine, header.senderMachine, change.clock.machine))
-        throw new Error("Roaming home change did not originate on the hub");
-      if (change.clock.ms > options.now && change.clock.ms - options.now > MAX_FUTURE_SKEW_MS)
-        throw new Error("Remote roaming clock exceeds future skew limit");
+      assertAuthorAndClock(change, header.senderMachine, options);
       return true;
     });
     const cursor = db.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine = ? AND peer_stream = ?")
       .get(header.senderMachine, header.senderStream) as { last_seq: number } | undefined;
     if ((cursor?.last_seq ?? 0) !== header.after) throw new CursorMismatchError();
-    db.prepare("UPDATE roam_meta SET importing = 1 WHERE id = 1").run();
-    let local: Hlc = { ms: meta.hlc_ms, count: meta.hlc_count, machine: meta.machine_id, stream: meta.stream_id };
-    let changed = false;
-    let changedMemory = false;
-    const writer = options.effects.begin(db);
-    const findChange = db.prepare(`SELECT change_id, entity, row_key, op, hlc_ms, hlc_count, origin_machine, origin_stream,
-      writer_session, writer_epoch, schema_version, coalesce(wire_json, body_json) AS portable_json
-      FROM roam_changes WHERE change_id = ?`);
-    const findVersion = db.prepare(`SELECT v.change_id, v.hlc_ms, v.hlc_count, v.origin_machine, v.origin_stream, v.deleted, c.writer_session
-      FROM roam_versions v LEFT JOIN roam_changes c ON c.change_id = v.change_id WHERE v.entity = ? AND v.row_key = ?`);
-    const append = db.prepare(`INSERT INTO roam_changes
-      (change_id, entity, row_key, op, hlc_ms, hlc_count, origin_machine, origin_stream, writer_session, writer_epoch, schema_version, body_json, wire_json)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`);
-    const version = db.prepare(`INSERT INTO roam_versions
-      (entity, row_key, change_id, hlc_ms, hlc_count, origin_machine, origin_stream, deleted) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(entity, row_key) DO UPDATE SET change_id = excluded.change_id, hlc_ms = excluded.hlc_ms,
-      hlc_count = excluded.hlc_count, origin_machine = excluded.origin_machine, origin_stream = excluded.origin_stream, deleted = excluded.deleted`);
-    for (const record of applicable) {
-      const { seq: _sequence, ...change } = record;
-      if (peer !== null) change.body = stagePeerMemoryBody(change.entity, change.body);
-      const seen = findChange.get(change.changeId) as StoredChange | undefined;
-      if (seen) {
-        if (!sameEnvelope(seen, change, options.hubMachine)) throw new Error(`Roaming change ID ${change.changeId} has a different envelope`);
-        continue;
-      }
-      const old = findVersion.get(change.entity, change.rowKey) as Version | undefined;
-      if (peer !== null && !authorizePeerChange(db, change, old, peer, options.hubMachine, options.sessionHome)) {
-        skipped.unauthorized++;
-        continue;
-      }
-      if (change.entity === "session_homes") checkHome(db, change);
-      if (change.writerSession !== null) {
-        db.prepare(`INSERT INTO roam_sessions(session_id, epoch, state) VALUES (?, ?, 'retired')
-          ON CONFLICT(session_id) DO NOTHING`).run(change.writerSession, change.writerEpoch);
-      }
-      checkIdentity(db, change, old);
-      const comparison = old ? compareHlc(change.clock, asClock(old)) : 1;
-      if (comparison === 0) throw new Error(`Equal roaming clocks conflict for ${change.entity}/${change.rowKey}`);
-      if (change.entity === "session_homes" && old && comparison < 0) {
-        const existing = baseRow(db, DESCRIPTORS.session_homes, change.rowKey);
-        if (existing && (change.body!.epoch as number) > (existing.body.epoch as number)) {
-          throw new Error(`Roaming home epoch conflicts with its clock for ${change.rowKey}`);
-        }
-      }
-      local = observeHlc(local, change.clock, options.now);
-      append.run(change.changeId, change.entity, change.rowKey, change.op, change.clock.ms, change.clock.count,
-        change.clock.machine, change.clock.stream, change.writerSession, change.writerEpoch, change.schema,
-        change.body === null ? null : JSON.stringify(change.body));
-      if (comparison > 0) {
-        writeWinner(db, change, meta, writer, options.sessionHome, peer);
-        version.run(change.entity, change.rowKey, change.changeId, change.clock.ms, change.clock.count,
-          change.clock.machine, change.clock.stream, change.op === "delete" ? 1 : 0);
-        changed = true;
-        if (change.entity === "memory" || change.entity === "global_memory") changedMemory = true;
-      }
-    }
-    db.prepare("UPDATE roam_meta SET importing = 0, hlc_ms = ?, hlc_count = ? WHERE id = 1").run(local.ms, local.count);
+    const { changed, changedMemory } = mergeChanges(db, applicable, meta, options, header.senderMachine, peer, { kind: "normal", skipped });
     db.prepare(`INSERT INTO roam_cursors(peer_machine, peer_stream, last_seq) VALUES (?, ?, ?)
       ON CONFLICT(peer_machine, peer_stream) DO UPDATE SET last_seq = excluded.last_seq`)
       .run(header.senderMachine, header.senderStream, header.through);

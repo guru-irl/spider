@@ -6,10 +6,7 @@
       "args": {
         "machine": ""
       }
-    },
-    "cmd-t": "mod.open:spider-machine-picker",
-    "cmd-d": "mod.open:spider-machine-picker-right",
-    "cmd-shift-d": "mod.open:spider-machine-picker-down"
+    }
   },
   "layout:Spider": {
     "cmd-shift-e": "spider-pane.park",

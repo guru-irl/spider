@@ -1146,12 +1146,17 @@ function planKeyRollback(current: Buffer | null, original: Buffer | null, entry:
   for (const [section, fields] of Object.entries(part.sections)) {
     const source = object(json[section] ?? {});
     for (const key of fields) {
-      const baseline = entry.keysBefore?.[section]?.[key] ?? keyBaseline(original, section, key);
+      const recordedBaseline = entry.keysBefore?.[section]?.[key];
+      const baseline = recordedBaseline ?? keyBaseline(original, section, key);
       const actual: KeyBaseline = Object.hasOwn(source, key) ? { present: true, value: source[key] } : { present: false };
-      if (canonicalJson(actual) === canonicalJson(baseline)) continue;
       const installed = entry.keys![section][key];
+      const retired = section === 'global' && Object.hasOwn(RETIRED_PANE_PICKER_KEYS, key) && installed === RETIRED_PANE_PICKER_KEYS[key].picker
+        ? RETIRED_PANE_PICKER_KEYS[key] : undefined;
+      const restore = retired ? retiredPaneRestore(recordedBaseline, retired.stock) : baseline;
+      // Upgrade undo can bring back the old ownership without reverting the restored key.
+      if (canonicalJson(actual) === canonicalJson(restore) || retired && actual.present && actual.value === retired.stock) continue;
       if (installed === null ? !actual.present : actual.present && canonicalJson(actual.value) === canonicalJson(installed)) {
-        if (baseline.present) source[key] = baseline.value;
+        if (restore.present) source[key] = restore.value;
         else delete source[key];
         changed = true;
       } else {
@@ -1340,7 +1345,50 @@ export function stageLayoutKeyRename(bytes: Buffer, desired: KeySections, owned:
   }
   return { bytes: moved.length ? Buffer.from(JSON.stringify(input)) : bytes, desired: planned, owned: authorized };
 }
-export function mergeKeys(bytes: Buffer | null, desiredSections: KeySections, ownedSections: KeySections, overwrite: boolean, options: { ignoredKeys?: KeyFields } = {}): Buffer {
+export const RETIRED_PANE_PICKER_KEYS: Readonly<Record<string, { picker: string; stock: string }>> = {
+  'cmd-t': { picker: 'mod.open:spider-machine-picker', stock: 'tab.new' },
+  'cmd-d': { picker: 'mod.open:spider-machine-picker-right', stock: 'pane.split:right' },
+  'cmd-shift-d': { picker: 'mod.open:spider-machine-picker-down', stock: 'pane.split:down' },
+};
+
+type RetiredPaneKey = { key: string; picker: string; restore: KeyBaseline };
+
+function retiredPaneRestore(baseline: KeyBaseline | undefined, stock: string): KeyBaseline {
+  if (baseline) {
+    if (!baseline.present) return baseline;
+    const value = baseline.value;
+    const picker = typeof value === 'string'
+      ? Object.values(RETIRED_PANE_PICKER_KEYS).some(binding => binding.picker === value)
+      : typeof value === 'object' && isKeyBinding(value) && value.command === 'mod.open' && typeof value.args?.name === 'string' && value.args.name.startsWith('spider-machine-picker');
+    if (!picker) return baseline;
+  }
+  return { present: true, value: stock };
+}
+
+export function planRetiredPanePickerKeys(owned: KeySections, desired: KeySections, baselines?: KeyBaselines): RetiredPaneKey[] {
+  return Object.entries(RETIRED_PANE_PICKER_KEYS).flatMap(([key, { picker, stock }]) =>
+    owned.global?.[key] === picker && !Object.hasOwn(desired.global ?? {}, key)
+      ? [{ key, picker, restore: retiredPaneRestore(baselines?.global?.[key], stock) }] : []);
+}
+
+export function releaseRetiredPanePickerKeys(entry: BackupEntry, keys: readonly string[]): void {
+  if (!entry.keys || entry.managed?.kind !== 'keys') return;
+  const keepGlobal = <T>(sections: Readonly<Record<string, Readonly<Record<string, T>>>>) => {
+    const { global, ...rest } = sections;
+    const remaining = Object.entries(global ?? {}).filter(([key]) => !keys.includes(key));
+    return remaining.length ? { ...rest, global: Object.fromEntries(remaining) } : rest;
+  };
+  entry.keys = keepGlobal(entry.keys);
+  if (entry.keysBefore) entry.keysBefore = keepGlobal(entry.keysBefore);
+  if (entry.keySectionsBefore && !entry.keys.global) {
+    const { global: _global, ...remaining } = entry.keySectionsBefore;
+    entry.keySectionsBefore = remaining;
+  }
+  entry.managed = { kind: 'keys', sections: Object.fromEntries(Object.entries(entry.keys).map(([section, bindings]) => [section, Object.keys(bindings)])) };
+  entry.managedAfter = keyProjection(entry.keys, entry.managed);
+}
+
+export function mergeKeys(bytes: Buffer | null, desiredSections: KeySections, ownedSections: KeySections, overwrite: boolean, options: { ignoredKeys?: KeyFields; retiringPaneKeys?: readonly RetiredPaneKey[] } = {}): Buffer {
   if (bytes === null) throw new HerdrError('keys-defaults-missing', missingKeyMapMessage);
   let settings: Record<string, unknown>;
   try { settings = object(JSON.parse(bytes.toString('utf8'))); }
@@ -1360,6 +1408,7 @@ export function mergeKeys(bytes: Buffer | null, desiredSections: KeySections, ow
         throw new HerdrError('key-binding-conflict', `${section}.cmd-shift-w needs repair`);
     }
   }
+  const sortedKeys = (bindings: Record<string, unknown>) => Object.fromEntries(Object.entries(bindings).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
   for (const [section, desired] of Object.entries(desiredSections)) {
     const currentSection = sectionValues(section);
     for (const [key, value] of Object.entries(desired)) {
@@ -1369,17 +1418,32 @@ export function mergeKeys(bytes: Buffer | null, desiredSections: KeySections, ow
         throw new HerdrError('setup-journal-invalid', 'Invalid managed key binding');
       if (current !== undefined && !isKeyBinding(current))
         throw new HerdrError('key-binding-conflict', `Invalid ${section} key: ${key}`);
-      const creationBaseline: Readonly<Record<string, string>> = { 'cmd-t': 'tab.new', 'cmd-d': 'pane.split:right', 'cmd-shift-d': 'pane.split:down' };
-      const strict = section === 'global' && Object.hasOwn(creationBaseline, key) || section === SPIDER_LAYOUT_KEYS && key === 'cmd-shift-w';
-      const bStock = section === 'global' && Object.hasOwn(creationBaseline, key) && current === creationBaseline[key] || section === SPIDER_LAYOUT_KEYS && key === 'cmd-shift-w' && current === 'pane.close';
-      const stock = bStock || section === 'global' && (key === 'cmd-p' && current === 'mod.open:picker' || key === 'cmd-n' && current === 'space.new');
+      const strict = section === SPIDER_LAYOUT_KEYS && key === 'cmd-shift-w';
+      const stock = strict && current === 'pane.close'
+        || section === 'global' && (key === 'cmd-p' && current === 'mod.open:picker' || key === 'cmd-n' && current === 'space.new');
       if (current !== undefined && canonicalJson(current) !== canonicalJson(value) && (strict || canonicalJson(current) !== canonicalJson(owned)) && !stock && (!overwrite || strict))
         throw new HerdrError('key-binding-conflict', `Unowned ${section} key: ${key}`);
       if (value === null) delete currentSection[key];
       else currentSection[key] = value;
     }
     if (!Object.keys(currentSection).length && Object.values(desired).some(binding => binding === null)) delete settings[section];
-    else settings[section] = Object.fromEntries(Object.entries(currentSection).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
+    else settings[section] = sortedKeys(currentSection);
+  }
+  if (options.retiringPaneKeys?.length) {
+    const global = sectionValues('global');
+    let changed = false;
+    for (const { key, picker, restore } of options.retiringPaneKeys) {
+      const present = Object.hasOwn(global, key);
+      if (present && global[key] !== picker) continue;
+      if (restore.present) global[key] = restore.value;
+      else if (present) delete global[key];
+      else continue;
+      changed = true;
+    }
+    if (changed) {
+      if (Object.keys(global).length) settings.global = sortedKeys(global);
+      else delete settings.global;
+    }
   }
   return Buffer.from(JSON.stringify(settings, null, 2) + '\n');
 }

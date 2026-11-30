@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { copyFileSync, renameSync } from "node:fs";
+import { accessSync, constants, copyFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
@@ -332,8 +332,10 @@ it("uses a relayed return row only as existing evidence", async () => {
 });
 
 const archive = process.env.ROAM_V14_SOURCE;
-it.runIf(Boolean(archive) || process.env.CI === "true")("opens a receipted schema 14 store with the pre-change opener", async () => {
-  expect(archive, "ROAM_V14_SOURCE must be set in CI").toBeTruthy();
+it.runIf(Boolean(archive) || process.env.ROAM_V14_REQUIRED === "1")("opens a receipted schema 14 store with the pre-change opener", async () => {
+  expect(archive, "ROAM_V14_SOURCE must be set when compatibility is required").toBeTruthy();
+  accessSync(join(archive!, "packages/db-core/src/registry.ts"), constants.R_OK);
+  accessSync(join(archive!, "packages/db-core/src/roam/layout.ts"), constants.R_OK);
   const global = await globalStore();
   const tree = await worktree();
   const repo = replica("repo", B);

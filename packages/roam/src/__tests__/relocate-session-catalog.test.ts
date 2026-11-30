@@ -103,7 +103,7 @@ describe("exact relocation session catalog lookup", () => {
     expect(resolveControlSession("local-session", v0SessionCatalog(global).sessions)).toEqual({ sessionId: "local-session" });
   });
 
-  it("falls back for a stale or unsafe registration hint", () => {
+  it("falls back without changing store bytes or registry, allowing WAL side files", () => {
     for (const scenario of ["missing", "no-registration", "wrong-machine", "wrong-origin", "wrong-schema", "wrong-key", "malformed-key", "name", "no-row", "unsafe"] as const) {
       const { root, global } = fixture();
       const project = addProject(global, root, "bound", scenario === "name"

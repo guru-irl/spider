@@ -301,7 +301,7 @@ function firstRow(component: PrefetchComponent | undefined, width: number, pendi
     const cached = saved.pending;
     saved.pending = undefined;
     const original = saved.render;
-    const current: Component["render"] = function (nextWidth) {
+    const current: Component["render"] = function (this: Component, nextWidth) {
       if (cached?.width === nextWidth) return cached.lines;
       return original.call(this, nextWidth);
     };

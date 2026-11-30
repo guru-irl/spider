@@ -30,7 +30,7 @@ type Layout = { owner: Options; container: Surface; stock: Component[]; styled: 
 type State = { layout?: Layout; key?: string; bill?: CompactionBill; usage?: unknown };
 type Slot = {
   options?: Options; installed?: true; active?: { options: Options }; states?: WeakMap<Card, State>;
-  render?: (card: Card, width: number, native: () => string[]) => string[];
+  render?: (card: Card, width: number, native: () => ReturnType<Card["render"]>) => ReturnType<Card["render"]>;
   notice?: (mode: Mode, notice: unknown, native: () => void) => void;
 };
 

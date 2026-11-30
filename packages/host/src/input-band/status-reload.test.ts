@@ -16,7 +16,7 @@ it("runs the new status renderer after reinstalling under the same key", async (
     defaultEditor: { setWorkingStatusIndicator() {} }, editor: {}, statusContainer: new Container(),
   });
   const paint = () => {
-    const indicator = Object.assign(new Loader({ requestRender() {} } as any, (s: string) => s, (s: string) => s, "Status"), { kind: "retry", dispose() { this.stop(); } });
+    const indicator = Object.assign(new Loader({ requestRender() {} } as any, (s: string) => s, (s: string) => s, "Status"), { kind: "retry", dispose(this: Loader) { this.stop(); } });
     view.showStatusIndicator(indicator);
     const output = stripTerminalSequences(view.statusContainer.render(40).join("\n"));
     indicator.stop();
@@ -56,7 +56,7 @@ it("replaces a status wrapper already installed by the previous release", () => 
   const view = Object.assign(Object.create(prototype), {
     defaultEditor: { setWorkingStatusIndicator() {} }, editor: {}, statusContainer: new Container(),
   });
-  const indicator = Object.assign(new Loader({ requestRender() {} } as any, (s: string) => s, (s: string) => s, "Status"), { kind: "retry", dispose() { this.stop(); } });
+  const indicator = Object.assign(new Loader({ requestRender() {} } as any, (s: string) => s, (s: string) => s, "Status"), { kind: "retry", dispose(this: Loader) { this.stop(); } });
   const stop = installMoonStatus(host, () => theme, () => "text");
   try {
     view.showStatusIndicator(indicator);
@@ -81,7 +81,7 @@ it("keeps a newer activation when it replaces a legacy wrapper during status dis
   const view = Object.assign(Object.create(prototype), {
     defaultEditor: { setWorkingStatusIndicator() {} }, editor: {}, statusContainer: new Container(),
   });
-  const indicator = Object.assign(new Loader({ requestRender() {} } as any, (s: string) => s, (s: string) => s, "Status"), { kind: "retry", dispose() { this.stop(); } });
+  const indicator = Object.assign(new Loader({ requestRender() {} } as any, (s: string) => s, (s: string) => s, "Status"), { kind: "retry", dispose(this: Loader) { this.stop(); } });
   const first = installMoonStatus(host, () => theme, () => "text");
   const stops: Array<() => void> = [];
   reactivate = () => { reactivate = undefined; first(); stops.push(installMoonStatus(host, () => theme, () => "nerd")); };
@@ -106,7 +106,7 @@ it("keeps one wrapper after 20 activations and restores Pi's spinner", () => {
     expect(prototype.showStatusIndicator).toBe(wrapped);
     stop();
   }
-  const indicator = Object.assign(new Loader({ requestRender() {} } as any, (s: string) => s, (s: string) => s, "Status"), { kind: "retry", dispose() { this.stop(); } });
+  const indicator = Object.assign(new Loader({ requestRender() {} } as any, (s: string) => s, (s: string) => s, "Status"), { kind: "retry", dispose(this: Loader) { this.stop(); } });
   try {
     view.showStatusIndicator(indicator);
     expect(stripTerminalSequences(view.statusContainer.render(40).join("\n"))).toContain("⠋ Status");

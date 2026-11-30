@@ -1,4 +1,4 @@
-import { InteractiveMode, Theme, initTheme } from "@earendil-works/pi-coding-agent";
+import { CustomEditor, InteractiveMode, Theme, initTheme } from "@earendil-works/pi-coding-agent";
 import { Container, Spacer, Text, stripTerminalSequences } from "@earendil-works/pi-tui";
 import { expect, it, vi } from "vitest";
 import glass from "../../../herdr/assets/themes/dracula-plus-glass.json" with { type: "json" };
@@ -14,7 +14,7 @@ it("uses the new warming renderer when other wrappers survive reload", async () 
   initTheme("dark", false);
   class Mode extends InteractiveMode {}
   const prototype = Mode.prototype as unknown as { addCacheWarmingUsage(entry: typeof warm): void; addMessageToChat(message: unknown): void };
-  const host = { InteractiveMode: Mode, Spacer, Text };
+  const host = { CustomEditor, InteractiveMode: Mode, Spacer, Text };
   const first = installCacheWarmNotice(host, () => theme);
   const previousWarm = prototype.addCacheWarmingUsage, previousMessage = prototype.addMessageToChat;
   prototype.addCacheWarmingUsage = function (entry) { previousWarm.call(this, entry); };

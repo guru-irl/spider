@@ -1,0 +1,24 @@
+# Manage roaming boxes
+
+Run enrollment and removal on the Mac hub. Run each box's enable and disable commands from a terminal on that box's Herdr core.
+
+## Enroll another box
+
+1. Keep roaming enabled on the hub. Choose an unused alias and check that its Herdr route reaches the intended Linux box. Use a separate Linux user service environment for each box.
+2. Choose fresh paths for the Spider root, npm prefix, and Pi agent directory. Sign in to Pi in that agent directory before enrollment. Enrollment does not copy credentials or agent settings.
+3. Run `spider --help` on the hub and follow the enrollment form. Check the destination paths and release before confirming. If the result is pending, repeat the same request with the same operation ID, if one was assigned. Use the abandon form only for an unpublished attempt that the command confirms can be abandoned.
+4. From a terminal on the enrolled box's Herdr core, run the enable command printed by enrollment. Enrollment leaves the box disabled until you run that command.
+5. Map the repository on both the hub and the box with `spider roam repo map <repo-key> <checkout-path>`. On the box, use the same installed CLI and root as in the enable command. On the hub, use `spider roam doctor <alias>` to check the box and `spider roam sync <alias>` to sync it. Omit the alias from `sync` to sync all enrolled boxes.
+
+## Forget and remove a box
+
+1. Before you retire the box, move every session home off it, including stopped homes. Use `spider roam status` on the hub to check those homes and any unfinished work. Wait for in-flight relocations to finish before removal.
+2. If the box is still reachable, run `spider roam disable` on its Herdr core. Retire the box and make sure it can no longer run roaming services or sessions. Confirm destruction only after the old environment cannot run again.
+3. On the hub, note the UUID that belongs to the alias. Run `spider roam forget <box-uuid> --confirm "destroyed <box-uuid>"`. Forget revokes the UUID. It does not move sessions or remove the alias.
+4. On the hub, run `spider roam remove <alias> --from <box-uuid>` and confirm the exact alias and UUID. Removal clears the alias, direct route, and enrollment record. It leaves the old UUID revoked. If removal is pending, follow the printed command to resume with the same operation ID.
+
+Removal does not delete files or stop services on the old box. Teardown remains a separate step.
+
+## Enroll the alias again
+
+Point the Herdr alias at the replacement box. Follow the enrollment procedure with fresh roots and a new operation ID. The replacement gets a new UUID even though it uses the same alias. Enable roaming on the replacement and map its repositories again. The old UUID stays revoked.

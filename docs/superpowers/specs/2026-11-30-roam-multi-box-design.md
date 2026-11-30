@@ -1,8 +1,10 @@
 # Enroll more boxes and rebind a box in roaming v0
 
-The Mac is the only hub. Enroll a second, third, or fourth Linux box without restarting the hub or editing the first box's records. Rebind an enrolled alias to fresh private roots on the **same box**, with a new Spider machine ID. Rebind does not move sessions or data. The old identity stops being usable; its files stay on disk for separate teardown.
+The Mac is the only hub. Enroll more Linux boxes without restarting the hub or editing the other boxes' records. Phase 1 supports enrollment, forgetting and removing a box, and fresh enrollment of the same alias. The old UUID stays revoked. The old files stay on disk for separate teardown.
 
-This design describes proposed behavior. Code references are to `d35b1b3d2`. The starting deployment is one configured box on a direct v0 route, with a matching first-enrollment reservation. The hub may be disabled. Bring the hub up for new enrollment; keep it stopped for rebind. Keep the existing enable refusal until old pair state is retired. There is no override.
+Plan tasks 7 through 9 are deferred to phase 2. The rebind design below is preserved for that phase and is not part of the phase 1 command contract. Rebind would give a drained alias fresh roots on the **same box**, with a new Spider machine ID, without moving sessions or copying data.
+
+The starting deployment is one configured box on a direct v0 route, with a matching first-enrollment reservation. Bring the hub up for new enrollment. Keep the existing enable refusal until old pair state is retired. There is no override. Code references describing that starting deployment are to `d35b1b3d2`.
 
 ## State and ownership
 
@@ -32,13 +34,19 @@ spider roam provision <alias> --enroll --node <path> --hc <path> --box-root <pat
   --npm-prefix <path> --agent-dir <path> --use-destination-auth
   [--core-unit <unit>] [--release <tarball>] [--operation-id <id>] [--yes] [--json]
 spider roam provision <alias> --enroll --abandon [--json]
+spider roam remove <alias> --from <uuid> [--operation-id <id>] [--yes] [--json]
+```
+
+Deferred phase 2 forms:
+
+```text
 spider roam rebind <alias> --from <old-uuid> --operation-id <id> --node <path> --hc <path>
   --box-root <path> --npm-prefix <path> --agent-dir <path> --use-destination-auth
   [--core-unit <unit>] [--release <tarball>] [--yes] [--json]
 spider roam rebind <alias> --abandon --operation-id <id> [--json]
 ```
 
-The line breaks show continued arguments. Run both commands on the Mac. Use the existing absolute normalized path, unit, and operation ID validators. `--from` is the current lowercase UUIDv4 for that alias. It prevents an old command from retiring a different binding. The rebind operation ID is required so a retry can find the original attempt after the alias points to a new ID. Enrollment generates an ID if omitted and reuses the saved ID for that alias on retry. `--yes` records explicit noninteractive consent. On a TTY, show the selected roots and release before asking for consent. Rebind also shows the old and new identity and says that the old identity cannot be restored after commit starts. Neither command copies credentials or agent settings. Sign in at the destination agent directory first. Reject copy options, `--replace-core-pin`, and flags from the other forms.
+The line breaks show continued arguments. Run these commands on the Mac hub. Use the existing absolute normalized path, unit, and operation ID validators. `--from` is the current lowercase UUIDv4 for that alias. It prevents an old command from retiring a different binding. The rebind operation ID is required so a retry can find the original attempt after the alias points to a new ID. Enrollment generates an ID if omitted and reuses the saved ID for that alias on retry. `--yes` records explicit noninteractive consent. On a TTY, show the selected roots and release before asking for consent. Rebind also shows the old and new identity and says that the old identity cannot be restored after commit starts. Neither command copies credentials or agent settings. Sign in at the destination agent directory first. Reject copy options, `--replace-core-pin`, and flags from the other forms.
 
 Use a separate verb for rebind because it retires an identity. A changed enrollment command must never imply replacement. `--replace-core-pin` changes a core pin at an existing identity, not its roots. `forget` means a destroyed machine and cannot serve as rebind. Ordinary `provision <machine>` still accepts its existing alias or UUID and auth modes. It does not enroll unseen peers. If it updates a managed direct peer's CLI path, update that peer's matching route in the same publication, without changing its reservation or machine ID. Do not add a direct route for an unmanaged peer as a side effect of ordinary provision.
 
@@ -62,7 +70,22 @@ With `--json`, emit one bounded outcome on stdout. Put progress and consent on s
 
 No enrollment step enables a box, restarts the hub, or changes the other boxes' reservations, peer entries, or routes. Use the live roster reread in `relocate/runtime.ts:83-118,374-391` and `sync.ts:467-490` to pick up completed enrollment. `sync <alias>` targets only that box. `sync` with no selector uses every enrolled, non-revoked box, within the existing concurrency limit.
 
-## Rebind in a maintenance window
+## Remove a forgotten box in phase 1
+
+Run `spider roam remove <alias> --from <uuid> [--operation-id <id>] [--yes] [--json]` on the hub. The alias must name exactly the lowercase UUIDv4 passed to `--from`. The journal must already record a revocation for that UUID from an earlier forget with the destroyed confirmation. Removal never revokes by itself.
+
+Read durable evidence before removing anything. No `session_homes` row may name the UUID, including stopped and legacy rows. No incomplete operation may involve it. Treat unknown attribution as involved. No move may be in flight on the hub, even for another peer.
+
+Record the exact entries and the intended removal in the journal. Use checked publication to remove the peer and direct route. Commit reservation removal with the completed outcome. Keep the revocation permanently. The hub does not contact the box or change homes. A fresh enrollment can use the same alias and fresh roots, but it gets a new UUID.
+
+| Code | Removal outcome |
+| --- | --- |
+| `0` | `peer-removed`, including an exact completed replay. |
+| `1` | `peer-mismatch`, `peer-not-revoked`, `peer-has-homes`, `peer-operation-incomplete`, or `peer-move-in-flight` for a failed prerequisite. A new removal also refuses without confirmation. |
+| `2` | `invalid-arguments`. |
+| `3` | `remove-pending` for a busy lock, unreadable evidence, or interrupted publication. Resume with the original operation ID. |
+
+## Rebind in a maintenance window (phase 2, deferred)
 
 ### Preconditions
 
@@ -125,6 +148,6 @@ The audit searched tracked roam source and tests, `packages/host/src/roam`, and 
 
 ## User guide and limits
 
-Add `docs/guide/roaming.md` with two procedures: enroll another box with a destination sign-in, and rebind an alias after moving its homes off and disabling both ends. Include per-box enable, `doctor`, targeted and all-box `sync`, repository mapping, how to repeat the same operation, when abandon is safe, and why teardown is separate. Link to it from the roaming section in `docs/guide/herdr.md`. Use "enrollment" in the guide. Point readers to the enrollment form in `spider --help` instead of quoting the current subcommand name in the new guide. Use placeholders only and omit old pairing system discussion. Leave the existing upgrade guide and enable rule intact.
+The [roaming guide](../../guide/roaming.md) covers enrolling another box, forgetting and removing a retired box, and enrolling its alias again. It covers destination sign-in, per-box enable, repository mapping, targeted and all-box sync, and how to resume pending work. It uses placeholders and points to `spider --help` for enrollment syntax. The [Herdr guide](../../guide/herdr.md#exact-roaming-sessions) links to it from the roaming section.
 
-Out of scope: live rebind, restoring a retired UUID, assigning or migrating homes, copying DBs, transcripts, workspaces, credentials, or repo maps, changing Herdr core identity, deleting old or abandoned roots, enrolling the same Linux user namespace twice, editing version-2 relay topology, and automating rollout or legacy retirement. No product implementation is part of this design commit.
+Out of scope: live rebind, restoring a retired UUID, assigning or migrating homes, copying DBs, transcripts, workspaces, credentials, or repo maps, changing Herdr core identity, deleting old or abandoned roots, enrolling the same Linux user namespace twice, editing version-2 relay topology, and automating rollout or legacy retirement. The rebind command and its flags remain out of scope for phase 1.

@@ -11,36 +11,38 @@ import { requestMoveProgress } from '../../../roam/src/relocate/move-progress-cl
 import type { MoveProgress } from '../../../herdr/assets/shared/feed.js';
 import { readMovePresentationReceipt, writeMovePresentationReceipt } from './pane-move-receipts.js';
 
-// The destination can confirm its pi ID lock before the pane inventory observes its feed.
-const INVENTORY_GRACE_MS = 15_000;
+// A confirmed move can be visible to the hub before its destination feed appears.
+const ARRIVAL_RETRY_MS = 2 * 60_000;
 
 interface Ports {
   root: string;
   hc: Pick<HcClient, 'identity' | 'machines'>;
   clock(): number;
+  currentSource(coreId: string, since: number): boolean;
   validateTarget(target: PaneTarget, cause: 'handoff'): Promise<PaneTarget>;
   presentReady(move: ConfirmedMoveArrival, target: PaneTarget, operationId: string, claim: () => Promise<boolean>): Promise<PaneActionOutcome>;
   presented(move: ConfirmedMoveArrival): Promise<void>;
 }
 
-async function findTarget(move: ConfirmedMoveArrival, rows: readonly PaneAgentRow[], hc: Ports['hc']): Promise<PaneTarget | null> {
+async function resolveMoveCore(move: ConfirmedMoveArrival, hc: Ports['hc']): Promise<string | null> {
+  const { alias } = move;
+  if (alias === null) return (await hc.identity()).coreId;
+  const cores = (await hc.machines()).filter(machine => machine.state === 'connected' && (machine.name === alias || machine.aliases.includes(alias)));
+  return cores.length === 1 ? cores[0].id : null;
+}
+
+function findTarget(move: ConfirmedMoveArrival, rows: readonly PaneAgentRow[], core: string): PaneTarget | null {
   const sessionId: string = move.sessionId;
   const matches = rows.flatMap(row => {
     const { target } = row;
-    if (!target || row.unavailableReason !== null || row.status === 'unreachable' || target.kind !== 'session' ||
+    if (!target || target.coreId !== core || row.unavailableReason !== null || row.status === 'unreachable' || target.kind !== 'session' ||
         target.sessionId !== sessionId || target.terminalId !== move.terminalId || target.homeEpoch !== move.homeEpoch ||
         target.createdMs <= 0 || !target.generation || target.identityLabels['spider.kind'] !== 'session' ||
         target.identityLabels['spider.session'] !== sessionId || target.identityLabels['spider.machine'] !== move.machineId ||
         target.identityLabels['spider.roam.epoch'] !== String(move.homeEpoch)) return [];
     return [target];
   });
-  if (!matches.length) return null;
-  const { alias } = move;
-  const cores = alias === null ? [(await hc.identity()).coreId] : (await hc.machines())
-    .filter(machine => machine.state === 'connected' && (machine.name === alias || machine.aliases.includes(alias))).map(machine => machine.id);
-  if (cores.length !== 1) return null;
-  const targets = matches.filter(target => target.coreId === cores[0]);
-  return targets.length === 1 ? targets[0] : null;
+  return matches.length === 1 ? matches[0] : null;
 }
 
 export async function readMovesAwaitingPresentation(root: string, signal: AbortSignal): Promise<readonly MoveProgress[]> {
@@ -66,12 +68,16 @@ export async function reconcileMovePresentations(rows: readonly PaneAgentRow[], 
         if (previous === 'claimed') await writeMovePresentationReceipt(root, move, 'failed');
         return;
       }
-      let target = await findTarget(move, rows, ports.hc).catch(() => null);
-      if (target) {
-        const verified = await ports.validateTarget(target, 'handoff').catch(() => null);
-        target = verified && samePaneTarget(target, verified) ? verified : null;
-      }
-      if (!target && ports.clock() - move.confirmedAt < INVENTORY_GRACE_MS) return;
+      const expired = () => ports.clock() - move.confirmedAt >= ARRIVAL_RETRY_MS;
+      const core = expired() ? null : await resolveMoveCore(move, ports.hc).catch(() => null);
+      const candidate = core && findTarget(move, rows, core);
+      const verified = candidate ? await ports.validateTarget(candidate, 'handoff').catch(() => null) : null;
+      const target = candidate && verified && samePaneTarget(candidate, verified) ? verified : null;
+      // Even a complete scan can precede feed registration. Require positive evidence
+      // from the current destination before giving up early on a missing target.
+      const overtaken = !candidate && core && ports.currentSource(core, move.confirmedAt) && rows.some(({ target, unavailableReason }) =>
+        unavailableReason === null && target?.coreId === core && target.sessionId === String(move.sessionId) &&
+        target.homeEpoch !== null && target.homeEpoch > move.homeEpoch);
       const isCurrent = async () => {
         const [current] = await requestMovePresentation(root, move.moveId);
         return isDeepStrictEqual(current, move);
@@ -79,13 +85,16 @@ export async function reconcileMovePresentations(rows: readonly PaneAgentRow[], 
       let claimed = false;
       const claim = async () => {
         // Target validation and layout discovery can take time. Recheck before any effect.
-        if (!await isCurrent()) return false;
+        if (expired() || !await isCurrent()) return false;
         await writeMovePresentationReceipt(root, move, 'claimed');
         claimed = true;
         return true;
       };
-      const reply = target ? await ports.presentReady(move, target, 'v0-ready-' + hash(move.moveId), claim).catch(() => null) : null;
-      if (!claimed && !await isCurrent()) return;
+      const reply = target && !expired() ? await ports.presentReady(move, target, 'v0-ready-' + hash(move.moveId), claim).catch(() => null) : null;
+      if (!claimed) {
+        const finalRefusal = reply?.status === 'refused' && ['readiness-unverified', 'stale-presentation'].includes(reply.reason);
+        if ((!expired() && !overtaken && !finalRefusal) || !await isCurrent()) return;
+      }
       const presented = claimed && reply?.status === 'complete';
       await writeMovePresentationReceipt(root, move, presented ? 'presented' : 'failed');
       if (presented) await ports.presented(move);

@@ -280,7 +280,7 @@ async function movedSession(options: { native?: boolean; missingTab?: boolean; k
       if (terminal !== display || !placed) throw new HerdrError('owner-unplaced', 'Not placed');
       return placed;
     }, command });
-  return { ...f, move, row, remembered, keep, command, closeView: () => { placed = null; },
+  return { ...f, move, row, remembered, keep, command, focusedPane: () => focused, closeView: () => { placed = null; },
     updateStatus: (value: typeof status) => { status = value; }, addArrival: (arrival: ConfirmedMoveArrival) => { other = arrival; },
     setProgressUnavailable: (value: boolean) => { progressUnavailable = value; },
     holds: () => readPrivateJson(join(f.root, 'herdr', 'panes', 'move-slot-holds.json')) };
@@ -326,11 +326,60 @@ test('a native arrival with no saved tab is placed in the new tab', async () => 
   expect(f.hc.run).not.toHaveBeenCalled();
 });
 
-test.each([{ staleEpoch: true }, { superseded: true }, { changesWhileReadingLayout: true }])('refuses a stale move before any layout effect (%j)', async options => {
+test('retries a 20-second-old arrival missing from one inventory', async () => {
+  const f = await movedSession();
+  const service = f.runtime.createService();
+  boundary.rows = [];
+  await service.reconcile();
+  expect(await readMovePresentationReceipt(f.root, f.move)).toBeNull();
+  boundary.rows = [f.row];
+  await service.reconcile();
+  expect(f.keep).toEqual([{ ...f.remembered, pane: 'moved-pane' }]);
+  expect(await readMovePresentationReceipt(f.root, f.move)).toBe('presented');
+});
+
+test('retries a focused-pane error before claiming the move', async () => {
+  const f = await movedSession();
+  const service = f.runtime.createService();
+  boundary.app.focusedPane = vi.fn(async () => f.focusedPane())
+    .mockRejectedValueOnce(new HerdrError('app-disconnected', 'Focus read failed'));
+  await service.reconcile();
+  expect(await readMovePresentationReceipt(f.root, f.move)).toBeNull();
+  expect(f.command).not.toHaveBeenCalled();
+  await service.reconcile();
+  expect(f.keep).toEqual([{ ...f.remembered, pane: 'moved-pane' }]);
+  expect(await readMovePresentationReceipt(f.root, f.move)).toBe('presented');
+});
+
+test('records failure after two minutes even if the destination inventory is unavailable', async () => {
+  let now = Date.now();
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const f = await movedSession({ native: true });
+  f.move.confirmedAt = now - 119_000;
+  boundary.localComplete = false;
+  boundary.rows = [];
+  const service = f.runtime.createService();
+  await service.reconcile();
+  expect(await readMovePresentationReceipt(f.root, f.move)).toBeNull();
+  now += 2_000;
+  await service.reconcile();
+  expect(await readMovePresentationReceipt(f.root, f.move)).toBe('failed');
+  expect(f.command).not.toHaveBeenCalled();
+});
+
+test.each([{ superseded: true }, { changesWhileReadingLayout: true }])('refuses a stale move before any layout effect (%j)', async options => {
   const f = await movedSession(options);
   await f.runtime.createService().reconcile();
   expect(f.command).not.toHaveBeenCalled();
   expect(f.hc.run).not.toHaveBeenCalled();
+});
+
+test('a current destination row at a newer home epoch precludes placing the old move', async () => {
+  const f = await movedSession({ staleEpoch: true });
+  boundary.localComplete = false; // An unrelated source is not required for this decision.
+  await f.runtime.createService().reconcile();
+  expect(await readMovePresentationReceipt(f.root, f.move)).toBe('failed');
+  expect(f.command).not.toHaveBeenCalled();
 });
 
 async function sourceExitGap(f: Awaited<ReturnType<typeof movedSession>>) {

@@ -38,7 +38,7 @@ export interface PaneServicePorts extends Pick<PaneLifecyclePorts, 'validateTarg
   sourceSelection?(): Promise<PaneSourceSelection>;
   releaseLocalSources?(excluded: PaneSourceExcluded, retired: readonly PanePresentation[]): Promise<void>;
   inventory(machine: MachineChoice, signal: AbortSignal, cursor?: string | null): Promise<PaneInventoryPage>;
-  reconcileInventory?(inventory: PrivatePaneInventory, moveSlots: PaneMoveSlotAccess): Promise<void>;
+  reconcileInventory?(inventory: PrivatePaneInventory, moveSlots: PaneMoveSlotAccess, currentSource: (coreId: string, since: number) => boolean): Promise<void>;
   /** Current hub progress, excluding moves the local presenter has acknowledged. */
   moveProgress?(signal: AbortSignal): Promise<readonly MoveProgress[]>;
   /** Confirm session exit and preserve an in-flight handoff, even if its old terminal ended. */
@@ -62,7 +62,7 @@ export function createPaneService(ports: PaneServicePorts): PaneService {
   let machines: readonly MachineChoice[] = [];
   let sourceSelection: PaneSourceSelection | undefined;
   let facts: Readonly<Record<string, PaneTerminalFacts>> = {};
-  const inventories = new Map<string, PrivatePaneInventory & Pick<MachineChoice, 'coreId' | 'machineId'>>();
+  const inventories = new Map<string, PrivatePaneInventory & Pick<MachineChoice, 'coreId' | 'machineId'> & { updatedAt: number | null }>();
   const retry = new Map<string, { after: number; failures: number }>();
   const pending = new Map<string, Promise<void>>();
   const replay = new Map<string, { bytes: string; reply: Promise<PaneServiceReply>; settledAt: number | null }>();
@@ -118,7 +118,7 @@ export function createPaneService(ports: PaneServicePorts): PaneService {
         // the cached rows marked unreachable when the machine is disconnected or the read fails.
         const snapshot = await readInventory(machine, abort.signal);
         if (!connected && snapshot.rows.length === 0 && inventories.has(machine.key)) unreachable(machine.key);
-        else inventories.set(machine.key, { rows: snapshot.rows, complete: snapshot.complete, stale: snapshot.stale, coreId: machine.coreId, machineId: machine.machineId });
+        else inventories.set(machine.key, { rows: snapshot.rows, complete: snapshot.complete, stale: snapshot.stale, coreId: machine.coreId, machineId: machine.machineId, updatedAt: snapshot.updatedAt });
         if (connected && snapshot.stale) {
           const failures = (retry.get(machine.key)?.failures ?? 0) + 1;
           retry.set(machine.key, { failures, after: ports.clock() + Math.min(1000 * 2 ** Math.min(failures - 1, 4), 10000) });
@@ -262,7 +262,8 @@ export function createPaneService(ports: PaneServicePorts): PaneService {
         await renewLease(machine);
       })]);
       await serialize(async () => {
-        await ports.reconcileInventory?.(privateInventory(), moveSlots);
+        await ports.reconcileInventory?.(privateInventory(), moveSlots, (coreId, since) => machines.some(machine =>
+          machine.coreId === coreId && authoritative(machine) && (inventories.get(machine.key)?.updatedAt ?? -Infinity) >= since));
         try { facts = await ports.targetFacts((await ports.store.read()).presentations.filter(p => p.visibility === 'visible'), abort.signal); } catch { /* Keep the last verified display facts. */ }
         const before = await ports.store.read();
         for (const p of before.presentations) {

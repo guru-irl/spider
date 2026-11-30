@@ -272,9 +272,15 @@ it("keeps the active footer mounted while the table is open (#50)", async () => 
 
 it("repeated entry commands cannot stack Agents covers", async () => {
   const h = realCustomHarness(seededDb("aui-repeated", 1));
-  await h.start();
+  const [, shortcut] = h.pi.registerShortcut.mock.calls.find(([key]) => key === "alt+shift+up")!;
+  const [, command] = h.pi.registerCommand.mock.calls.find(([name]) => name === "agents")!;
+  void shortcut.handler({});
+  void shortcut.handler({});
+  await h.settle();
   const focus = h.focused();
-  await h.start();
+  void command.handler("");
+  await h.settle();
+  expect(h.ui.custom).toHaveBeenCalledTimes(1);
   expect(h.stack()).toHaveLength(1);
   expect(h.focused()).toBe(focus);
   await h.send("\x1b");

@@ -18,15 +18,17 @@ beforeEach(() => {
   mkdirSync(bin);
   // Only replace Git's read-only tracked-file listing. No fixture changes a Git index.
   const git = join(bin, "git");
-  writeFileSync(git, `#!${process.execPath}
-import { readFileSync } from 'node:fs';
-const args = process.argv.slice(2);
-if (!args.includes('ls-files') || !args.includes('-z')) process.exit(2);
-const paths = JSON.parse(readFileSync('tracked-npmrc.json', 'utf8'));
-process.stdout.write(paths.map(p => p + '\\0').join(''));
+  writeFileSync(git, `#!/bin/sh
+files=0
+nul=0
+for arg in "$@"; do
+  case "$arg" in ls-files) files=1 ;; -z) nul=1 ;; esac
+done
+[ "$files" = 1 ] && [ "$nul" = 1 ] || exit 2
+exec /bin/cat tracked-npmrc.paths
 `);
   chmodSync(git, 0o755);
-  writeFileSync(join(fixture, "tracked-npmrc.json"), "[]");
+  writeFileSync(join(fixture, "tracked-npmrc.paths"), "");
 });
 
 type Entry = { resolved?: string; integrity?: string; link?: boolean; name?: string; version?: string };
@@ -46,7 +48,7 @@ function contents(): string { return readFileSync(join(fixture, "package-lock.js
 function npmrc(path: string, text: string, tracked = true): void {
   mkdirSync(dirname(join(fixture, path)), { recursive: true });
   writeFileSync(join(fixture, path), text);
-  writeFileSync(join(fixture, "tracked-npmrc.json"), JSON.stringify(tracked ? [path] : []));
+  writeFileSync(join(fixture, "tracked-npmrc.paths"), tracked ? `${path}\0` : "");
 }
 
 const sha1 = "sha1-wFsiG8cEN4R7p1ccHhf/yUIB7Kw=";

@@ -220,7 +220,7 @@ async function movedSession(options: { missingTab?: boolean; keepFails?: boolean
     availability: status === 'relocated' || status === 'undone' ? { state: 'running', homeEpoch: move.homeEpoch, machineLabel: 'Build box' } : { state: 'unknown' },
   }];
   const hub = await serveV0Control(f.root, { relocate: noMutation, setHome: noMutation, sync: noMutation, moveProgress: progress,
-    movePresentation: moveId => [...(status === 'relocated' ? [move] : []), ...(other ? [other] : [])]
+    movePresentation: ({ moveId }) => [...(status === 'relocated' ? [move] : []), ...(other ? [other] : [])]
       .filter(row => moveId === undefined || !superseded && row.moveId === moveId) });
   hubSockets.push(hub.close);
 

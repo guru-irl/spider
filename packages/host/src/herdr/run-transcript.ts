@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { bus, getBinding, openGlobalReadOnly, type Db } from '@spider/db-core';
+import { bus, getBinding, openGlobalReadOnly, paths, type Db } from '@spider/db-core';
 import { isRoamUuid } from '@spider/db-core/roam/codec';
 import { RunStore, type RunRow } from '../../../subagents/src/run-store.js';
 import { getChild } from '../../../subagents/src/coordinators.js';
 import { openSessionHistoryDb } from '../session-run-db.js';
 import { createHash } from 'node:crypto';
-import { openSync, readSync, closeSync, fstatSync, realpathSync, readdirSync, constants } from 'node:fs';
+import { openSync, readSync, closeSync, existsSync, fstatSync, realpathSync, readdirSync, constants } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import type { Owner, RunId, Disposable, RunSummary } from '../../../herdr/src/contracts.js';
 import type { RunCursor, RunViewFrame, RunViewEvent, RunViewInfo } from '../../../herdr/src/contracts.js';
@@ -39,13 +39,14 @@ function liveEvent(event: Record<string, any>): ({ type: string } & Record<strin
     default: return null;
   }
 }
-export interface RunTranscriptSourceOptions {
-  owner(): Owner | null;
+export interface RunTranscriptOwner { sessionId: string; cwd: string; generation: string }
+export interface RunTranscriptSourceOptions<T extends RunTranscriptOwner = Owner> {
+  owner(): T | null;
   /** Returns a fresh, caller-owned handle. The source closes it on cancellation or rejection. */
-  resolveDb?(owner: Owner): { db: Db; dbPath: string };
+  resolveDb?(owner: T): { db: Db; dbPath: string };
   /** Optional fresh read-only binding handle; also owned and closed by this source. */
   openBindingDb?(): Db | undefined;
-  transcriptRoots(owner: Owner): readonly string[]; pageBytes?: number; pollMs?: number;
+  transcriptRoots(owner: T): readonly string[]; pageBytes?: number; pollMs?: number;
   /** Raw records are capped at 100 MiB; an oversized tail is reported as a gap. */
   recordBytes?: number;
   modelContextWindow?(model: string): number | undefined;
@@ -63,8 +64,8 @@ const bytes = (text: string | Buffer, max: number): string => {
   while (end > 0 && end < buffer.length && (buffer[end] & 0xc0) === 0x80) end--;
   return buffer.subarray(0, end).toString('utf8');
 };
-function runSummary(row: RunRow, owner: Owner): RunSummary {
-  return { id: row.id as RunId, ownerSessionId: owner.sessionId, name: row.name, status: row.status, childMode: row.child_mode ?? 'print',
+function runSummary(row: RunRow, owner: RunTranscriptOwner): RunSummary {
+  return { id: row.id as RunId, ownerSessionId: owner.sessionId as RunSummary['ownerSessionId'], name: row.name, status: row.status, childMode: row.child_mode ?? 'print',
     canSteer: row.status === 'running' && row.child_mode === 'rpc' && Boolean(getChild(owner.sessionId, row.id)?.steer),
     startedAt: row.started_at, finishedAt: row.ended_at, viewer: null, result: row.result ? bytes(row.result, 8192) : null };
 }
@@ -176,7 +177,16 @@ function recordedTranscriptRoots(db: Db, sessionId: string, runId: RunId): Recor
     || basename(location.directory) !== runId || basename(dirname(location.directory)) !== 'subagent-sessions') throw error('unsafe-transcript-path');
   return { roots: [dirname(dirname(location.directory))] };
 }
-export function createRunTranscriptSource(options: RunTranscriptSourceOptions): RunTranscriptSource {
+/** Read an owned run in its parent Pi without a terminal, feed, or IPC endpoint. */
+export function createInProcessRunTranscriptSource(
+  options: Omit<RunTranscriptSourceOptions<RunTranscriptOwner>, 'transcriptRoots'>,
+): RunTranscriptSource {
+  return createRunTranscriptSource({ ...options, pollMs: options.pollMs ?? 1000,
+    transcriptRoots: owner => [paths.scratch('project', owner.cwd)].filter(root => existsSync(root)),
+  });
+}
+
+export function createRunTranscriptSource<T extends RunTranscriptOwner>(options: RunTranscriptSourceOptions<T>): RunTranscriptSource {
   const subscriptions = new Set<() => void>(); let disposed = false;
   const recordLimit = Math.max(65536, Math.min(options.recordBytes ?? 100 * 1024 * 1024, 100 * 1024 * 1024));
   const encode = (position: Position): RunCursor => {

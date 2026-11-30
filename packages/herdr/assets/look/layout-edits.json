@@ -10,7 +10,8 @@
         "background": { "gradient": ["#18181ab3", "#22201eb3"], "angle": 176 }
       },
       "colors": { "background": "#00000000", "popover": "#161618" },
-      "paneBackground": "#16161833"
+      "paneBackground": "#16161833",
+      "workBody": { "padding": [1, 0] }
     }
   },
   "blur": {

@@ -28,6 +28,7 @@ export interface MoveProgress {
   outcome: 'relocated' | 'undone' | 'failed' | null;
   finishedAt?: number;
   reasonCode?: string;
+  presentation?: { state: 'failed'; reasonCode: 'presentation-failed'; message: string };
   availability: MoveAvailability;
   recoveryActions?: readonly ('retry-same-route' | 'undo-to-source')[];
 }

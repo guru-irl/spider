@@ -3,6 +3,15 @@ import type { FeedMoves, MoveProgress } from '../../../herdr/assets/shared/feed.
 import type { MovePoller } from '../../../herdr/src/feed/reader.js';
 import { readLocalRoamIdentity } from '../../../roam/src/local-identity.js';
 import { requestMoveProgress } from '../../../roam/src/relocate/move-progress-client.js';
+import { readMovePresentationReceipt } from './pane-move-receipts.js';
+
+async function displayMove(root: string, row: MoveProgress): Promise<MoveProgress> {
+  const { moveId, sessionId, availability } = row;
+  if (row.state !== 'settled' || row.outcome !== 'relocated' || availability.state !== 'running' || moveId === null) return row;
+  const state = await readMovePresentationReceipt(root, { moveId, sessionId, homeEpoch: availability.homeEpoch }).catch(() => null);
+  return state !== 'failed' ? row : { ...row, presentation: { state: 'failed', reasonCode: 'presentation-failed',
+    message: `Moved to ${availability.machineLabel}. Reopen the session to connect.` } };
+}
 
 export function createFeedMovePoller(feedRoot: string,
   read: (root: string, signal: AbortSignal) => Promise<readonly MoveProgress[]> = requestMoveProgress): MovePoller {
@@ -24,7 +33,8 @@ export function createFeedMovePoller(feedRoot: string,
       if (backoffTicks > 0) { backoffTicks--; return; }
       try {
         const records = await read(root, abort.signal);
-        if (!abort.signal.aborted) moves = Object.fromEntries(records.map(row => [row.sessionId, row]));
+        const projected = await Promise.all(records.map(row => displayMove(root, row)));
+        if (!abort.signal.aborted) moves = Object.fromEntries(projected.map(row => [row.sessionId, row]));
         failures = 0;
       } catch {
         // Keep the last snapshot so the UI can report a stale heartbeat.

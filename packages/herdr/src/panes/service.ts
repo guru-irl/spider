@@ -10,6 +10,8 @@ import { HerdrError } from '../client/parse.js';
 import { withHcOperation } from '../client/operation.js';
 import { paneSnapshot } from './snapshot.js';
 import { prunePaneHistory } from './retention.js';
+import { createPaneMoveSlots, type PaneMoveSlotAccess } from './move-slots.js';
+import type { MoveProgress } from '../../assets/shared/feed.js';
 import { encodePaneServiceRequest, parsePaneServiceRequest, parsePaneServiceReply, parsePanePresentation } from './codec.js';
 import { createPaneInventoryCache, createPaneServiceInventory, filterInventoryConsoles } from './inventory.js';
 import { HERDR_LABELS } from '../contracts.js';
@@ -36,7 +38,9 @@ export interface PaneServicePorts extends Pick<PaneLifecyclePorts, 'validateTarg
   sourceSelection?(): Promise<PaneSourceSelection>;
   releaseLocalSources?(excluded: PaneSourceExcluded, retired: readonly PanePresentation[]): Promise<void>;
   inventory(machine: MachineChoice, signal: AbortSignal, cursor?: string | null): Promise<PaneInventoryPage>;
-  reconcileInventory?(inventory: PrivatePaneInventory): Promise<void>;
+  reconcileInventory?(inventory: PrivatePaneInventory, moveSlots: PaneMoveSlotAccess): Promise<void>;
+  /** Current hub progress, excluding moves the local presenter has acknowledged. */
+  moveProgress?(signal: AbortSignal): Promise<readonly MoveProgress[]>;
   /** Confirm session exit and preserve an in-flight handoff, even if its old terminal ended. */
   agentSessionEnded?(presentation: PanePresentation, terminalEnded: boolean): Promise<boolean>;
   targetFacts(presentations: readonly PanePresentation[], signal: AbortSignal): Promise<Readonly<Record<string, PaneTerminalFacts>>>;
@@ -79,6 +83,7 @@ export function createPaneService(ports: PaneServicePorts): PaneService {
   let renewalSweep: Promise<void> | null = null;
   const abort = new AbortController();
   const cache = createPaneInventoryCache(ports.root);
+  const moveSlots = createPaneMoveSlots(ports.root);
   const inventoryOptions = { root: ports.root, readPage: ports.inventory, clock: ports.clock };
   let readInventory = createPaneServiceInventory(inventoryOptions);
   const lifecycle: PaneLifecyclePorts = { store: ports.store, hc: ports.hc, app: ports.app, validateTarget: ports.validateTarget, closeSession: ports.closeSession };
@@ -212,9 +217,15 @@ export function createPaneService(ports: PaneServicePorts): PaneService {
         }
       })); } finally { clearTimeout(timer); }
     }
+    const prune = ended.size > 0 || removed.length > 0 || state.presentations.some(p => p.visibility === 'ended');
+    // Capture before pruning the last source presentation, which also removes its ordinary slot and choice.
+    if (ports.moveProgress && (!checkTargets || prune)) {
+      const moves = await ports.moveProgress(abort.signal).catch(() => []);
+      if (!abort.signal.aborted) await moveSlots.sync(state, moves).catch(() => { /* An unsafe hold never authorizes placement. */ });
+    }
     if (ended.size) await ports.store.update(current => ({ ...current, presentations: current.presentations.map(p =>
       ended.get(p.id) === p.revision ? { ...p, visibility: 'ended', revision: p.revision + 1 } : p) }));
-    if (ended.size || removed.length || state.presentations.some(p => p.visibility === 'ended')) await ports.store.update(current => prunePaneHistory(current, removed));
+    if (prune) await ports.store.update(current => prunePaneHistory(current, removed));
   }
   function kickRefresh() {
     if (!initialized || stopped || activeRequests || queuedRequests || refreshing || !refreshRequested) return;
@@ -251,7 +262,7 @@ export function createPaneService(ports: PaneServicePorts): PaneService {
         await renewLease(machine);
       })]);
       await serialize(async () => {
-        await ports.reconcileInventory?.(privateInventory());
+        await ports.reconcileInventory?.(privateInventory(), moveSlots);
         try { facts = await ports.targetFacts((await ports.store.read()).presentations.filter(p => p.visibility === 'visible'), abort.signal); } catch { /* Keep the last verified display facts. */ }
         const before = await ports.store.read();
         for (const p of before.presentations) {

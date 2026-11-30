@@ -3,12 +3,14 @@
 import { isDeepStrictEqual } from 'node:util';
 import { lstat } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
-import type { AppClient, HcClient, Owner, OwnerPlacement, SessionId, SpaceId, TabId, TerminalAddress, TerminalSummary } from './contracts.js';
-import type { PaneActionOutcome, PanePresentation, PaneServiceReply, PaneServiceRequest, PaneTarget } from './panes/types.js';
+import type { AppClient, AppSpaceInfo, HcClient, Owner, OwnerPlacement, SessionId, SpaceId, TabId, TerminalAddress, TerminalSummary } from './contracts.js';
+import type { PaneActionOutcome, PanePresentation, PaneServiceReply, PaneServiceRequest, PaneSlot, PaneTarget, PlacementState } from './panes/types.js';
 import { samePaneTarget } from './panes/lifecycle.js';
 import { HERDR_LABELS } from './contracts.js';
 import { HerdrError } from './client/parse.js';
 import { placePaneWithoutFocus } from './jobs/placement.js';
+import type { ExistingPaneDestination } from './spaces/move.js';
+import { activeLocalSpace } from './spaces/open.js';
 import { createPanePlacementStore, inspectPanePlacement } from './panes/store.js';
 import { parsePaneServiceRequest, parsePaneServiceReply } from './panes/codec.js';
 import { hash, privateDirectory, readPrivateJson, writePrivateJson, withProcessLock, type TerminalRegistry } from './sessions/registry.js';
@@ -93,6 +95,19 @@ export async function rememberRoamSlot(stateRoot: string, session: string, slot:
   await withProcessLock(stateRoot, 'roam-placement-effects', async () => {
     await createPanePlacementStore(stateRoot).update(state => { setSlot(state, session, slot); return state; });
   });
+}
+
+/** Reuse the remembered local tab if it still exists; otherwise open a tab in the fallback space. */
+export function selectRoamArrivalSlot(state: PlacementState, session: SessionId, previous: PanePresentation | null,
+  spaces: readonly AppSpaceInfo[], focused: OwnerPlacement | null, held: PaneSlot | null): ExistingPaneDestination | null {
+  const local = spaces.filter(space => space.machine === null);
+  const slot = state.choices.find(row => row.session === session) ?? held ?? state.slots.find(row => row.session === session) ?? previous?.slot;
+  if (slot) {
+    const space = local.find(space => space.id === slot.space), tab = space?.tabs.find(tab => tab.id === slot.tab);
+    if (space && tab) return { space: space.id, tab: tab.id, pane: null };
+  }
+  const fallback = activeLocalSpace(local, focused) ?? local[0];
+  return fallback ? { space: fallback.id, tab: null, pane: null } : null;
 }
 
 export interface RoamPresentationOperations {

@@ -6,7 +6,9 @@ import { createReplica } from "@spider/db-core/testutil";
 import { withProcessLock } from "@spider/herdr/sessions/registry";
 import type { Peer } from "../contracts";
 import { openJournal } from "../journal";
+import { publishDirectPeerLocked, readDirectPeerIntent } from "../peer-publication";
 import { openPeerReservations, type EnrollmentReservation, type FreshEnrollmentRequest, type PeerReservations, type ProvisionAttemptBinding } from "../peer-reservations";
+import { prepareOrdinaryPublicationLocked } from "../provision-config";
 import { readPeerRevocation } from "../revocation";
 
 const HUB = "10000000-0000-4000-8000-000000000001";
@@ -102,6 +104,44 @@ it("imports an exact already published peer and route without inventing success"
   expect(f.journal.lookupOperation("trial")).toBeNull();
   expect(readFileSync(f.config)).toEqual(config);
   expect(readFileSync(f.routes)).toEqual(routes);
+});
+
+it("lets another alias enroll when the legacy config and route differ only by release", async () => {
+  const original = peer(LEGACY), upgraded = { ...original, cli: original.cli.replace(HASH, "b".repeat(64)) };
+  const f = fixture([upgraded]); f.route([original]); f.write(f.legacy, LEGACY);
+  const before = [f.config, f.routes].map(file => readFileSync(file));
+  const added = await f.locked(store => store.reserve(fresh("box-b", "other-op", "core-b")));
+  expect(f.store().list()).toEqual([LEGACY, added]);
+  expect([f.config, f.routes].map(file => readFileSync(file))).toEqual(before);
+});
+
+it("converges a reserved route at another release and records its actual publication preimage", async () => {
+  const original = peer(LEGACY), upgraded = { ...original, cli: original.cli.replace(HASH, "b".repeat(64)) };
+  const f = fixture([original]); f.route([original]); f.write(f.legacy, LEGACY);
+  await f.locked(store => store.importLegacy());
+  f.configure([upgraded]);
+  const binding = ordinary("box-a", BOX, "converge");
+  await f.locked(async store => {
+    store.bindAttempt(binding);
+    f.journal.begin(operation({ ...LEGACY, operationId: binding.operationId }));
+    const intent = prepareOrdinaryPublicationLocked(f.root, upgraded, upgraded, binding.operationId);
+    if (!intent) throw new Error("Missing managed publication");
+    await publishDirectPeerLocked(f.root, intent);
+  });
+  expect(JSON.parse(readFileSync(f.routes, "utf8")).sendTo).toEqual([upgraded]);
+  expect(readDirectPeerIntent(f.root, binding.operationId)?.before).toEqual({ peer: upgraded, route: original });
+  expect(f.store().get("box-a")).toEqual(LEGACY);
+});
+
+it.each([
+  { node: "/home/demo/other-node" },
+  { cli: "/home/demo/other-runtime/bin/spider" },
+  { cli: peer(LEGACY).cli.replace(HASH, "x".repeat(64)) },
+])("refuses legacy route drift outside the managed release pattern: %j", async change => {
+  const original = peer(LEGACY), f = fixture([original]);
+  f.route([{ ...original, ...change }]); f.write(f.legacy, LEGACY);
+  await expect(f.locked(store => store.importLegacy())).rejects.toThrow("provision-enrollment-conflict");
+  expect(f.store().list()).toEqual([]);
 });
 
 it("imports a config-only interrupted legacy enrollment with matching consent and claim, leaving it pending", async () => {

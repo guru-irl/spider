@@ -58,7 +58,7 @@ async function fixture(spaces: HerdrConfig['spaces'] = []) {
   const config = parseHerdrConfig({ mode: 'full', app: { binary: '/owned/app', home: join(root, 'app') }, core: { binary: '/owned/hc', config: join(root, 'core.toml') }, globalRoot: root, agentDirectory: join(root, 'agent'), shellRc: join(root, 'shellrc'),
     machines: ['box-1.invalid', 'box-2.invalid'].map(name => ({ name, paneSource: true, nodePath: '/usr/bin/node', runtime: { directory: '/home/example/runtime', commands: {} } })), spaces });
   const hc = { identity: async () => ({ coreId: 'core-local', socket: '/owned/core.sock', sessionNamespace: 'fixture' }),
-    machines: async () => [{ id: 'core-remote', name: 'box-1.invalid', aliases: ['build-box'], state: 'connected' }],
+    machines: async () => [{ id: 'core-remote', name: 'box-1.invalid', aliases: ['build-box.invalid'], state: 'connected' }],
     get: vi.fn(async address => boundary.terminals.get(String(address).split('/').at(-1)!) ?? { address, state: 'live' }),
     run: vi.fn(async request => { const address = 'proxy-1'; boundary.terminals.set(address, { address: address as never, state: 'live', labels: request.labels, parent: null, status: null, exitCode: null, reason: null, signal: null, finishedAt: null, cols: 80, rows: 24 }); return { address, coreId: 'core-local' }; }),
     events: () => ({ ready: Promise.resolve(), subscribe: (listener: Parameters<ReturnType<HcClient['events']>['subscribe']>[0]) => { listener({ type: 'snapshot', seq: 1, terminals: [...boundary.terminals.values()] }); return () => {}; }, dispose() {} }),
@@ -177,7 +177,7 @@ test('a move retains the native agent until its home leaves the source', async (
     const service = runtime.createService();
     await service.reconcile();
     expect((await runtime.store.read()).presentations).toEqual([p]);
-    db.prepare("UPDATE session_homes SET machine_id='build-box', epoch=2, state='running' WHERE session_id=?").run(p.target.sessionId);
+    db.prepare("UPDATE session_homes SET machine_id='build-box.invalid', epoch=2, state='running' WHERE session_id=?").run(p.target.sessionId);
     await service.reconcile();
     expect((await runtime.store.read()).presentations).toEqual([]);
   } finally { db.close(); }
@@ -203,7 +203,7 @@ async function movedSession(options: { missingTab?: boolean; keepFails?: boolean
   const row = sessionRow('moved-generation');
   const move: ConfirmedMoveArrival = { sessionId: row.sessionId as unknown as ConfirmedMoveArrival['sessionId'],
     moveId: 'v0-11111111-2222-4333-8444-555555555555' as RelocateId, machineId: '22222222-2222-4222-8222-222222222222',
-    alias: 'build-box', homeEpoch: 3, terminalId: row.target!.terminalId, confirmedAt: Date.now() - 20_000 };
+    alias: 'build-box.invalid', homeEpoch: 3, terminalId: row.target!.terminalId, confirmedAt: Date.now() - 20_000 };
   row.target = { ...row.target!, homeEpoch: options.staleEpoch ? 4 : 3, identityLabels: {
     'spider.kind': 'session', 'spider.session': move.sessionId, 'spider.machine': move.machineId, 'spider.roam.epoch': '3',
   } };
@@ -231,7 +231,7 @@ async function movedSession(options: { missingTab?: boolean; keepFails?: boolean
   let placed: typeof focused | null = null;
   let placeholder: (typeof focused & { operationId: string }) | null = null;
   let fallbackTab = false;
-  const spaces = () => [{ id: 'remote', name: 'Remote', machine: 'box', tabs: [] },
+  const spaces = () => [{ id: 'remote', name: 'Remote', machine: 'box.invalid', tabs: [] },
     { id: 'work', name: 'Work', machine: null, tabs: options.missingTab ? [] : [{ id: 'remembered', name: 'Remembered' }] },
     { id: 'local', name: 'Local', active: true, machine: null, tabs: [{ id: 'current', name: 'Current' }, ...(fallbackTab ? [{ id: 'new-tab', name: 'New tab' }] : [])] }];
   const observeLayout = () => { boundary.layout = { spaces: spaces().map(space => ({ ...space,

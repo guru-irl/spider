@@ -11,7 +11,7 @@ import { storeScope } from "@spider/db-core/roam/codec";
 import { isPermissionRepairCommand, isPermissionTighteningCount, isAgentModeRepairs, isAgentModeRefusal } from "./provision-permissions";
 import { isMachineId } from "./machine-id";
 import type { ProvisionCliRequest } from "./provision-cli";
-import { validFirstBoxAlias, validFirstBoxCoreUnit, validFirstBoxPath } from "./provision-first-box";
+import { validEnrollmentAlias, validProvisionCoreUnit, validProvisionOperationId, validProvisionPath } from "./provision-input";
 import { parseFirstHomeWithheld } from "./first-home-diagnostics";
 
 export type PublicControl =
@@ -68,10 +68,10 @@ export function parsePublicControl(input: readonly string[]): PublicControl | nu
   }
   return null;
 }
-const firstBoxFlags = ["--node", "--hc", "--box-root", "--npm-prefix", "--agent-dir", "--core-unit"];
+const enrollmentFlags = ["--node", "--hc", "--box-root", "--npm-prefix", "--agent-dir", "--core-unit"];
 const copyFlags = ["--skill", "--consent-provider", "--no-settings", "--consent"];
 const provisionSwitches = new Set(["--yes", "--replace-core-pin", "--use-destination-auth", "--no-settings", "--enroll", "--abandon"]);
-const provisionValues = new Set(["--release", "--operation-id", "--consent", "--skill", "--consent-provider", ...firstBoxFlags]);
+const provisionValues = new Set(["--release", "--operation-id", "--consent", "--skill", "--consent-provider", ...enrollmentFlags]);
 
 export function parseProvisionOptions(target: string, args: readonly string[]): Omit<ProvisionCliRequest, "root"> | null {
   if (!plain(target)) return null;
@@ -83,7 +83,7 @@ export function parseProvisionOptions(target: string, args: readonly string[]): 
     if (provisionSwitches.has(flag)) continue;
     if (!provisionValues.has(flag)) return null;
     const value = args[++index];
-    if (firstBoxFlags.includes(flag) && flag !== "--core-unit" ? !validFirstBoxPath(value) : !plain(value)) return null;
+    if (enrollmentFlags.includes(flag) && flag !== "--core-unit" ? !validProvisionPath(value) : !plain(value)) return null;
     if (flag === "--skill") skills.push(value);
     else if (flag === "--consent-provider") consentedProviders.push(value);
     else values.set(flag, value);
@@ -92,13 +92,13 @@ export function parseProvisionOptions(target: string, args: readonly string[]): 
   if (release !== undefined && !isAbsolute(release)) return null;
   const input = { target, release, operationId, yes: seen.has("--yes"), consent: values.get("--consent") ?? null, skills, consentedProviders,
     noSettings: seen.has("--no-settings"), useDestinationAuth: seen.has("--use-destination-auth"), replaceCorePin: seen.has("--replace-core-pin") };
-  if (seen.has("--abandon")) return seen.has("--enroll") && seen.size === 2 && validFirstBoxAlias(target) ? { ...input, abandon: true } : null;
-  if (!seen.has("--enroll")) return firstBoxFlags.some(flag => seen.has(flag)) ? null : input;
-  if (!validFirstBoxAlias(target) || !input.useDestinationAuth || copyFlags.some(flag => seen.has(flag)) || input.replaceCorePin ||
-      release !== undefined && !validFirstBoxPath(release) || operationId !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(operationId)) return null;
+  if (seen.has("--abandon")) return seen.has("--enroll") && seen.size === 2 && validEnrollmentAlias(target) ? { ...input, abandon: true } : null;
+  if (!seen.has("--enroll")) return enrollmentFlags.some(flag => seen.has(flag)) ? null : input;
+  if (!validEnrollmentAlias(target) || !input.useDestinationAuth || copyFlags.some(flag => seen.has(flag)) || input.replaceCorePin ||
+      release !== undefined && !validProvisionPath(release) || operationId !== undefined && !validProvisionOperationId(operationId)) return null;
   const node = values.get("--node"), core = values.get("--hc"), globalRoot = values.get("--box-root"), npmPrefix = values.get("--npm-prefix");
   const agentDir = values.get("--agent-dir"), coreUnit = values.get("--core-unit");
-  if (!node || !core || !globalRoot || !npmPrefix || !agentDir || coreUnit !== undefined && !validFirstBoxCoreUnit(coreUnit)) return null;
+  if (!node || !core || !globalRoot || !npmPrefix || !agentDir || coreUnit !== undefined && !validProvisionCoreUnit(coreUnit)) return null;
   return { ...input, enroll: { node, core, globalRoot, npmPrefix, agentDir, ...(coreUnit === undefined ? {} : { coreUnit }) } };
 }
 
@@ -119,7 +119,7 @@ export function resolveControlMachine(target: string, config: RoamConfig): strin
   return matches.length === 1 ? matches[0].machineId : null;
 }
 const token = (value: unknown): string | null => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,255}$/.test(value) ? value : null;
-export type ControlOutcomeScope = "setup" | "first-provision";
+export type ControlOutcomeScope = "setup" | "enrollment";
 export type SafeControlOutcome = Outcome<unknown> & { refusal?: MoveRefusal };
 const syncReasons = new Set(["Synchronization complete", "Synchronization needs attention", "Hub synchronization is disabled", "Machine is not enrolled",
   "Peer store is quarantined", "Peer store is quarantined or invalid", "Operation journal result is pending reconciliation", "Peer operation is pending reconciliation",
@@ -162,8 +162,8 @@ export function safeControlOutcome(result: Outcome<unknown> & { refusal?: unknow
   const value: Record<string, unknown> = {};
   if (raw) {
     if (scope === "setup" && result.code === 0 && result.reason === "setup-complete" && isMachineId(raw.machineId)) value.machineId = raw.machineId;
-    if (scope === "first-provision" && result.code === 0 && ["installed", "installed-hosting-disabled"].includes(result.reason) &&
-        validFirstBoxPath(raw.installedCli)) value.installedCli = raw.installedCli;
+    if (scope === "enrollment" && result.code === 0 && ["installed", "installed-hosting-disabled"].includes(result.reason) &&
+        validProvisionPath(raw.installedCli)) value.installedCli = raw.installedCli;
     if (result.code === 0 && ["moved", "same-home", "rolled-back"].includes(result.reason) && typeof raw.destinationRoot === "string" && isAbsolute(raw.destinationRoot) && raw.destinationRoot.length <= 4096 && !/[\u0000-\u001f\u007f]/.test(raw.destinationRoot)) value.destinationRoot = raw.destinationRoot;
     if (result.reason === "store-prune-failed" && raw.failure && typeof raw.failure === "object" && !Array.isArray(raw.failure)) {
       const failure = raw.failure as Record<string, unknown>;

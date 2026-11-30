@@ -2,8 +2,9 @@ import { afterEach, expect, it } from "vitest";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { openDb } from "@spider/db-core";
-import type { Journal, Transport } from "../contracts";
-import type { JsonObject } from "@spider/db-core/roam/types";
+import type { Transport } from "../contracts";
+import { openJournal } from "../journal";
+import { persistProvisionPeer } from "../provision-config";
 import { DEFAULT_LIMITS } from "../contracts";
 import { readLocalIdentity } from "../runtime";
 import { bootstrapPeer } from "./bootstrap-fixture";
@@ -19,10 +20,7 @@ function fixture() {
   const machineId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
   writeFileSync(join(roam, "machine.json"), JSON.stringify({ machineId }), { mode: 0o600 });
   writeFileSync(join(roam, "config.json"), JSON.stringify({ enabled: false, role: "hub", machineId, hubMachineId: machineId, peers: [], coreUnit: "herdr-core.service" }), { mode: 0o600 });
-  const records = new Map<string, Array<{ action: string; result: JsonObject }>>();
-  const journal: Journal = { begin: () => ({ kind: "new", result: null }), record(id, action, result) {
-    records.set(id, [...(records.get(id) ?? []), { action, result }]);
-  }, read: id => records.get(id) ?? [] };
+  const journal = openJournal(join(roam, "journal.db"));
   const transport: Transport = { async resolve(peer) { return peer; }, async bootstrapProbe() { throw new Error("unexpected probe"); },
     async exec() { throw new Error("unexpected exec"); }, async run() { throw new Error("unexpected run"); }, async read() { throw new Error("unexpected read"); }, async write() { throw new Error("unexpected write"); } };
   const core = { local: "fixture-local-core", remote: "fixture-core" }, claims: typeof core[] = [], participation: boolean[] = [];
@@ -34,7 +32,7 @@ function fixture() {
     async claimIdentity(_peer: unknown, _id: string, value: typeof core) { claims.push(value); return { machineId: bootstrapPeer.machineId, coreId: "fixture-core" }; },
     async executeProvision(_peer: unknown, request: Record<string, unknown>) {
       expect(request.action).toBe("roaming-enabled");
-      expect(records.get(String(request.operationId))?.some(row => row.action === "provision-consent" && row.result.approved === true &&
+      expect(journal.read(String(request.operationId)).some(row => row.action === "provision-consent" && row.result.approved === true &&
         row.result.machineId === bootstrapPeer.machineId && row.result.enabled === request.enabled)).toBe(true);
       participation.push(request.enabled as boolean); return { enabled: request.enabled };
     }, async launchRelease() { return { terminal: "box-1.invalid/t1" }; } };
@@ -43,7 +41,8 @@ function fixture() {
     source: { agentRoot: root, releaseFile: join(root, "release.tgz"), piProviders: [] },
     destination: { home: "/home/fixture", agentDir: "/home/fixture/.pi/agent", npmPrefix: "/home/fixture/.local", supervisor: "/home/fixture/.local/supervisor.mjs" },
     release: { pi: "1.2.0", intercom: "spider-owned", spiderSha256: "a".repeat(64), nodeRange: "22.23.4 || 26.4.0" },
-    present: async () => {}, confirm: async () => true, report: async () => {}, resources: async () => ({}), bootId: async () => "fixture", lockOptions: options });
+    present: async () => {}, confirm: async () => true, report: async () => {}, resources: async () => ({}), bootId: async () => "fixture", lockOptions: options,
+    persistPeer: (peer: typeof bootstrapPeer) => persistProvisionPeer(root, peer, options) });
   return { root, roam, machineId, ports, transport, core, claims, participation, previews };
 }
 

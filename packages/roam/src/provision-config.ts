@@ -1,92 +1,144 @@
-import { closeSync, constants, fsyncSync, lstatSync, openSync, readFileSync } from "node:fs";
+import { closeSync, constants, fsyncSync, openSync, readFileSync } from "node:fs";
 import { join, posix } from "node:path";
-import { openDbReadOnly } from "@spider/db-core";
+import { isDeepStrictEqual } from "node:util";
 import { withProcessLock, writePrivateJson, type ProcessLockOptions } from "@spider/herdr/sessions/registry";
-import { parseConfig, readPeer } from "./config";
-import type { Peer } from "./contracts";
+import { parseConfig } from "./config";
+import type { Peer, RoamConfig } from "./contracts";
 import { loadHerdrConfig } from "./host-config";
-import { readFirstBoxFile, readFirstBoxReservation, type FirstBoxReservation } from "./provision-first-box";
+import { readPeerReservationDatabase } from "./journal";
+import { readDirectPeerIntent, readDirectPeerSlots, preflightDirectPeerLocked, publishDirectPeerLocked, type PeerPublicationIntent } from "./peer-publication";
+import { openPeerReservations, type EnrollmentReservation } from "./peer-reservations";
+import { readPrivateProvisionJson } from "./provision-input";
 import { isRevoked } from "./revocation";
 import { readLocalIdentity } from "./runtime";
 import { createIntercomRegistry } from "./intercom-registry";
 import type { IntercomEnrollmentPair } from "./provision-contracts";
 
-/** Store the destination's absolute launcher paths without replacing another identity. */
-export async function persistProvisionPeer(root: string, peer: Peer, options: ProcessLockOptions = {}, firstBox?: FirstBoxReservation): Promise<void> {
-  if (firstBox) return firstBoxPublication(root, peer, firstBox, true, options);
-  const initial = readLocalIdentity(root);
-  if (initial.role !== "hub") throw new Error("Peer configuration requires the hub");
-  const directory = join(root, "roam"), file = join(directory, "config.json");
-  await withProcessLock(directory, "roam-configuration", async () => {
-    const current = readLocalIdentity(root);
-    if (current.role !== "hub" || current.machineId !== initial.machineId) throw new Error("Roaming configuration changed");
-    const conflicts = current.peers.filter(item => item.alias === peer.alias || item.machineId === peer.machineId);
-    if (conflicts.some(item => item.alias !== peer.alias || item.machineId !== peer.machineId) || conflicts.length > 1) {
-      throw new Error("Peer identity or alias already belongs to another machine");
-    }
-    const raw: unknown = JSON.parse(readFileSync(file, "utf8"));
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("Invalid roaming configuration");
-    const peers = conflicts.length ? current.peers.map(item => item.machineId === peer.machineId ? peer : item) : [...current.peers, peer];
-    const next = { ...raw, peers }, validated = parseConfig(next);
-    await writePrivateJson(file, next);
-    const saved = readLocalIdentity(root);
-    if (JSON.stringify(saved) !== JSON.stringify(validated)) throw new Error("Cannot verify peer configuration");
-  }, options);
+const equal = isDeepStrictEqual;
+const conflict = () => new Error("provision-peer-state-conflict");
+const pending = () => new Error("provision-peer-publication-unconfirmed");
+const configLimit = 1024 * 1024;
+const placeholderHash = "0".repeat(64);
+
+type EnrollmentProjection = Pick<EnrollmentReservation, "alias" | "machineId" | "paths" | "operationId">;
+export function provisionReleasePaths(npmPrefix: string, hash: string): { cli: string; supervisor: string } {
+  const root = posix.join(npmPrefix, "spider-releases", hash, "node_modules", "@guru-irl", "spider", "dist", "roam");
+  return { cli: posix.join(root, "cli.mjs"), supervisor: posix.join(root, "supervisor.mjs") };
+}
+export function enrollmentPeer(saved: Pick<EnrollmentReservation, "alias" | "machineId" | "paths">, hash: string): Peer {
+  const { paths, alias, machineId } = saved;
+  // The key order is part of the legacy serialized firstBoxContext digest.
+  return { machineId, alias, node: paths.node, core: paths.core, globalRoot: paths.globalRoot,
+    agentDir: paths.agentDir, pi: posix.join(paths.npmPrefix, "bin", "pi"), cli: provisionReleasePaths(paths.npmPrefix, hash).cli,
+    ...(paths.coreUnit ? { coreUnit: paths.coreUnit } : {}) };
+}
+function matchesEnrollment(peer: Peer, saved: EnrollmentProjection): boolean {
+  const prefix = `${posix.join(saved.paths.npmPrefix, "spider-releases")}/`;
+  const hash = peer.cli.startsWith(prefix) ? peer.cli.slice(prefix.length).split("/", 1)[0] : "";
+  return /^[a-f0-9]{64}$/.test(hash) && equal(peer, enrollmentPeer(saved, hash));
+}
+
+export function withProvisionConfiguration<T>(root: string, work: () => T | Promise<T>, options?: ProcessLockOptions): Promise<T> {
+  return withProcessLock(join(root, "roam"), "roam-configuration", async () => work(), options);
 }
 
 /** An enabled hub already has a journal. Missing evidence is not an empty revocation list. */
-export function assertFirstBoxNotRevoked(root: string, machineId: string): void {
-  const file = join(root, "roam", "journal.db");
-  let revoked: boolean;
-  try {
-    for (const suffix of ["", "-wal", "-shm"]) {
-      let stat;
-      try { stat = lstatSync(file + suffix); }
-      catch (error) { if (suffix && (error as NodeJS.ErrnoException).code === "ENOENT") continue; throw error; }
-      if (!stat.isFile() || stat.uid !== process.getuid?.() || stat.nlink !== 1 || (stat.mode & 0o7777) !== 0o600) throw new Error("Unsafe hub journal");
-    }
-    const db = openDbReadOnly(file);
-    if (!db) throw new Error("Missing hub journal");
-    try { revoked = isRevoked(db, machineId); } finally { db.close(); }
-  } catch { throw new Error("provision-revocations-unverified"); }
+export function assertProvisionPeerActive(root: string, machineId: string): void {
+  let revoked: boolean | undefined;
+  try { revoked = readPeerReservationDatabase(join(root, "roam", "journal.db"), db => isRevoked(db, machineId)); }
+  catch { throw new Error("provision-revocations-unverified"); }
+  if (revoked === undefined) throw new Error("provision-revocations-unverified");
   if (revoked) throw new Error("machine-revoked");
 }
-
-export async function verifyFirstBoxPublication(root: string, peer: Peer, firstBox: FirstBoxReservation): Promise<void> {
-  return firstBoxPublication(root, peer, firstBox, false, {});
+function assertCurrentEnrollment(root: string, saved: EnrollmentReservation): void {
+  const config = readLocalIdentity(root), store = openPeerReservations(root);
+  if (config.role !== "hub" || config.machineId !== saved.hubMachineId || !config.enabled) throw conflict();
+  assertProvisionPeerActive(root, saved.machineId);
+  store.importLegacy();
+  if (!equal(store.get(saved.alias), saved)) throw conflict();
+  const herdr = loadHerdrConfig(root);
+  if (process.env.PI_CODING_AGENT_DIR !== undefined && process.env.PI_CODING_AGENT_DIR !== herdr.agentDirectory) throw conflict();
 }
 
-async function firstBoxPublication(root: string, peer: Peer, firstBox: FirstBoxReservation, publish: boolean, options: ProcessLockOptions): Promise<void> {
-  const directory = join(root, "roam"), configFile = join(directory, "config.json"), routeFile = join(directory, "intercom-v0.json");
-  // Validate the root before handing it to the process-lock writer.
-  readLocalIdentity(root);
-  await withProcessLock(directory, "roam-configuration", async () => {
-    const conflict = () => new Error("provision-first-box-conflict");
-    const saved = await readFirstBoxReservation(root), config = readLocalIdentity(root);
-    if (!saved || JSON.stringify(saved) !== JSON.stringify(firstBox) || config.role !== "hub" ||
-        config.machineId !== saved.hubMachineId || !config.enabled || config.intercom.enabled) throw conflict();
-    assertFirstBoxNotRevoked(root, saved.machineId);
-    const { paths } = saved;
-    if (peer.alias !== saved.alias || peer.machineId !== saved.machineId || peer.agentDir !== paths.agentDir || peer.globalRoot !== paths.globalRoot ||
-        peer.core !== paths.core || peer.node !== paths.node || peer.coreUnit !== paths.coreUnit || peer.pi !== posix.join(paths.npmPrefix, "bin", "pi")) throw conflict();
-    const prefix = posix.join(paths.npmPrefix, "spider-releases") + "/";
-    if (!peer.cli.startsWith(prefix) || !/^[a-f0-9]{64}\/node_modules\/@guru-irl\/spider\/dist\/roam\/cli\.mjs$/.test(peer.cli.slice(prefix.length))) throw conflict();
-    const raw = readFirstBoxFile(configFile, 1024 * 1024), active = parseConfig(raw);
-    if (JSON.stringify(active) !== JSON.stringify(config)) throw conflict();
-    const routes = readFirstBoxFile(routeFile, 64 * 1024);
-    if (!routes || typeof routes !== "object" || Array.isArray(routes) || !("version" in routes) || routes.version !== 1 ||
-        !("sendTo" in routes) || !Array.isArray(routes.sendTo) || !("acceptFrom" in routes) || !Array.isArray(routes.acceptFrom) || routes.acceptFrom.length ||
-        Object.keys(routes).length !== 3) throw conflict();
-    const sendTo = routes.sendTo.map(readPeer), pinnedPeer = readPeer(peer), encoded = JSON.stringify(pinnedPeer);
-    const matches = (peers: readonly Peer[]) => peers.length === 1 && JSON.stringify(peers[0]) === encoded;
-    const enrolled = matches(active.peers), routed = matches(sendTo);
-    if (active.peers.length && !enrolled || sendTo.length && !routed || !publish && !(enrolled && routed)) throw conflict();
-    const herdr = loadHerdrConfig(root);
-    if (process.env.PI_CODING_AGENT_DIR !== undefined && process.env.PI_CODING_AGENT_DIR !== herdr.agentDirectory) throw conflict();
-    const next = { ...raw as Record<string, unknown>, peers: [pinnedPeer] };
-    parseConfig(next);
-    if (!enrolled) await writePrivateJson(configFile, next);
-    if (!routed) await writePrivateJson(routeFile, { version: 1, sendTo: [pinnedPeer], acceptFrom: [] }, undefined, 64 * 1024);
+/** Use a fixed-width release hash for capacity before a release or UUID is assigned. */
+export function prepareEnrollmentPublicationLocked(root: string, candidate: EnrollmentProjection,
+    reservations: readonly EnrollmentReservation[], installed?: Peer): PeerPublicationIntent {
+  const { alias, machineId, operationId } = candidate;
+  const recorded = readDirectPeerIntent(root, operationId);
+  let intent: PeerPublicationIntent;
+  if (recorded) {
+    const desired = recorded.after.peer;
+    if (!desired || !matchesEnrollment(desired, candidate) || installed && !equal(installed, desired)) throw pending();
+    intent = recorded;
+  } else {
+    const before = readDirectPeerSlots(root, alias, machineId);
+    if (before.route && !equal(before.peer, before.route) || before.peer && !matchesEnrollment(before.peer, candidate)) throw conflict();
+    if (before.peer && installed && !equal(before.peer, installed)) throw pending();
+    const desired = installed ?? before.peer ?? enrollmentPeer(candidate, placeholderHash);
+    intent = { operationId, alias, before, after: { peer: desired, route: desired } };
+  }
+  preflightDirectPeerLocked(root, intent, reservations.map(saved => enrollmentPeer(saved, placeholderHash)));
+  return intent;
+}
+
+/** Only an exact managed binding receives an ordinary launcher update in both files. */
+export function prepareOrdinaryPublicationLocked(root: string, before: Peer, peer: Peer, operationId: string): PeerPublicationIntent | null {
+  const store = openPeerReservations(root), recorded = readDirectPeerIntent(root, operationId), managed = store.get(peer.alias);
+  if (!managed) {
+    if (recorded) throw pending();
+    return null;
+  }
+  if (managed.alias !== peer.alias || managed.machineId !== peer.machineId) throw conflict();
+  const slots = recorded?.before ?? readDirectPeerSlots(root, peer.alias, peer.machineId);
+  if (!recorded && (!equal(slots.peer, before) || !equal(slots.route, before))) throw conflict();
+  const intent = { operationId, alias: peer.alias, before: slots, after: { peer, route: peer } };
+  preflightDirectPeerLocked(root, intent);
+  return intent;
+}
+
+export async function publishProvisionPeer(root: string, intent: PeerPublicationIntent, enrollment?: EnrollmentReservation): Promise<void> {
+  try {
+    await withProvisionConfiguration(root, async () => {
+      if (enrollment) assertCurrentEnrollment(root, enrollment);
+      else assertProvisionPeerActive(root, intent.after.peer!.machineId);
+      await publishDirectPeerLocked(root, intent);
+    });
+  } catch { throw Object.assign(pending(), { code: "provision-peer-publication-unconfirmed" }); }
+}
+
+export async function verifyProvisionPublication(root: string, peer: Peer, enrollment?: EnrollmentReservation): Promise<void> {
+  try {
+    await withProvisionConfiguration(root, () => {
+      if (enrollment) assertCurrentEnrollment(root, enrollment);
+      else assertProvisionPeerActive(root, peer.machineId);
+      if (!equal(readDirectPeerSlots(root, peer.alias, peer.machineId), { peer, route: peer })) throw pending();
+    });
+  } catch { throw pending(); }
+}
+
+/** Keep the config-only projection for ordinary peers without a managed direct route. */
+export async function persistProvisionPeer(root: string, peer: Peer, options: ProcessLockOptions = {}, expected?: Peer): Promise<void> {
+  const initial = readLocalIdentity(root);
+  if (initial.role !== "hub") throw conflict();
+  const file = join(root, "roam", "config.json");
+  await withProvisionConfiguration(root, async () => {
+    const current: RoamConfig = readLocalIdentity(root);
+    if (current.role !== "hub" || current.machineId !== initial.machineId) throw conflict();
+    const conflicts = current.peers.filter(item => item.alias.toLowerCase() === peer.alias.toLowerCase() || item.machineId === peer.machineId);
+    if (conflicts.some(item => item.alias !== peer.alias || item.machineId !== peer.machineId) || conflicts.length > 1) throw conflict();
+    const existing = conflicts[0];
+    if (expected) {
+      assertProvisionPeerActive(root, peer.machineId);
+      if (!equal(existing, expected) && !equal(existing, peer)) throw conflict();
+    }
+    if (equal(existing, peer)) return;
+    const raw = readPrivateProvisionJson(file, configLimit);
+    if (!raw || typeof raw !== "object" || Array.isArray(raw) || !equal(parseConfig(raw), current)) throw conflict();
+    const source = raw as { peers?: unknown[] }, peers = [...(source.peers ?? [])];
+    if (existing) peers[current.peers.indexOf(existing)] = peer; else peers.push(peer);
+    const next = { ...raw, peers }, validated = parseConfig(next);
+    await writePrivateJson(file, next, undefined, configLimit);
+    if (!equal(readLocalIdentity(root), validated)) throw pending();
   }, options);
 }
 

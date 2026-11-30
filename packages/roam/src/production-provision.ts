@@ -1,10 +1,11 @@
 import { join } from "node:path";
 import { withProcessLock, type ProcessLockOptions } from "@spider/herdr/sessions/registry";
 import type { Journal, Limits, Peer } from "./contracts";
-import type { ProvisionPorts } from "./provision-contracts";
+import type { ProvisionInstallOutcome, ProvisionPorts, ProvisionRequest } from "./provision-contracts";
 import { createHcProvisionAdapter } from "./provision-adapter";
-import type { FirstBoxReservation } from "./provision-first-box";
-import { persistProvisionPeer } from "./provision-config";
+import type { EnrollmentReservation } from "./peer-reservations";
+import { assertProvisionPeerActive, enrollmentPeer } from "./provision-config";
+import { provision } from "./provision";
 import { createProvisionLock } from "./provision-lock";
 import type { ProvisionTransport } from "./transport";
 import { openLocalCore, readLocalIdentity } from "./runtime";
@@ -15,7 +16,8 @@ export interface ProductionProvisionOptions {
   source: ProvisionPorts["source"]; destination: ProvisionPorts["destination"];
   release: ProvisionPorts["release"]; configuredClis?: ProvisionPorts["configuredClis"];
   present: ProvisionPorts["present"]; confirm: ProvisionPorts["confirm"]; report: ProvisionPorts["report"];
-  resources: ProvisionPorts["resources"]; bootId: ProvisionPorts["bootId"]; lockOptions?: ProcessLockOptions; firstBox?: FirstBoxReservation;
+  resources: ProvisionPorts["resources"]; bootId: ProvisionPorts["bootId"]; lockOptions?: ProcessLockOptions;
+  enrollment?: EnrollmentReservation; persistPeer: ProvisionPorts["persistPeer"];
 }
 function samePeer(a: Peer, b: Peer): boolean {
   return a.machineId === b.machineId && a.alias === b.alias && a.node === b.node && a.pi === b.pi &&
@@ -30,6 +32,7 @@ export async function setProvisionParticipation(input: Pick<ProductionProvisionO
     if (config.role !== "hub" || config.machineId !== input.hubMachineId || !config.peers.some(peer => samePeer(peer, input.peer))) {
       throw new Error("machine-not-enrolled");
     }
+    assertProvisionPeerActive(input.root, input.peer.machineId);
     if (config.enabled && input.ready === null) return;
     await setEnrolledPeerEnabled({ config, peer: input.peer, enabled: config.enabled && input.ready === true,
       journal: input.journal, transport: input.transport });
@@ -39,7 +42,7 @@ export async function setProvisionParticipation(input: Pick<ProductionProvisionO
 /** Bind production effects to one peer and operation; UI and resource probes stay injected. */
 export function createProductionProvisionPorts(input: ProductionProvisionOptions): ProvisionPorts {
   const adapter = createHcProvisionAdapter({ peer: input.peer, operationId: input.operationId, destination: input.destination,
-    limits: input.limits, transport: input.transport, piProviders: input.source.piProviders, firstBox: input.firstBox });
+    limits: input.limits, transport: input.transport, piProviders: input.source.piProviders, enrollment: input.enrollment });
   const lock = createProvisionLock(input.root, input.lockOptions);
   return {
     hubMachineId: input.hubMachineId, transport: input.transport.transport, journal: input.journal, limits: input.limits, ...(input.peer.coreUnit ? { coreUnit: input.peer.coreUnit } : {}),
@@ -76,7 +79,7 @@ export function createProductionProvisionPorts(input: ProductionProvisionOptions
     }, async claimIdentity(peer, operationId, core) {
       if (!samePeer(input.peer, peer) || operationId !== input.operationId) throw new Error("Provision target changed");
       const claimed = await input.transport.claimIdentity(peer, operationId, core);
-      if (input.firstBox && claimed.machineId === peer.machineId && claimed.coreId === core.remote &&
+      if (input.enrollment && claimed.machineId === peer.machineId && claimed.coreId === core.remote &&
           !input.journal.read(operationId).some(row => row.action === "provision-identity-claimed" && row.result.machineId === peer.machineId)) {
         input.journal.record(operationId, "provision-identity-claimed", { machineId: peer.machineId });
       }
@@ -84,11 +87,31 @@ export function createProductionProvisionPorts(input: ProductionProvisionOptions
     } },
     async persistPeer(peer) {
       if (!samePeer(input.peer, peer)) throw new Error("Provision target changed");
-      await persistProvisionPeer(input.root, peer, input.lockOptions, input.firstBox);
+      await input.persistPeer(peer);
     },
     async setParticipation(peer, ready) {
       if (!samePeer(input.peer, peer)) throw new Error("Provision target changed");
-      if (!input.firstBox) await setProvisionParticipation({ ...input, peer, ready });
+      if (!input.enrollment) await setProvisionParticipation({ ...input, peer, ready });
     },
   };
+}
+
+export interface FreshInstallRequest {
+  reservation: EnrollmentReservation;
+  releaseHash: string;
+  expectedFiles?: ProvisionRequest["expectedFiles"];
+  expectedSelectionDigest?: string;
+}
+export type FreshInstallPorts = ProvisionPorts;
+
+/** A fresh root uses destination sign-in and never copies hub agent files. */
+export function installFreshPeer(input: FreshInstallRequest, ports: FreshInstallPorts): Promise<ProvisionInstallOutcome> {
+  const { reservation, releaseHash, expectedFiles, expectedSelectionDigest } = input;
+  const id = `${reservation.operationId}-install`, peer = enrollmentPeer(reservation, releaseHash);
+  if (ports.hubMachineId !== reservation.hubMachineId || ports.release.spiderSha256 !== releaseHash ||
+      ports.destination.npmPrefix !== reservation.paths.npmPrefix || ports.destination.agentDir !== reservation.paths.agentDir) {
+    throw new Error("provision-enrollment-conflict");
+  }
+  return provision({ operation: { id, kind: "provision", machineId: peer.machineId, expectedEpoch: null, args: {} },
+    peer, selected: [], includeAuth: false, requireDestinationAuth: true, confirmedProviders: [], expectedFiles, expectedSelectionDigest }, ports);
 }

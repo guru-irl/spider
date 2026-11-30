@@ -18,9 +18,10 @@ export async function planToastFiles(version: string, appHome: string, assets: s
   const stock = await snapshot(join(appHome, 'mods/toast/main.js'));
   const manifest = await snapshot(join(appHome, 'mods/toast/mod.json'));
   if (!stock.bytes || stock.hash !== hash || manifest.hash !== manifestHash) throw new HerdrError('upstream-source-mismatch', `The ${version} stock toast differs from the verified source`);
-  const names = ['NOTICE', 'filter.js', 'main.js', 'mod.json'];
+  const moveProgress = version === '0.1.18';
+  const names = ['NOTICE', 'filter.js', 'main.js', 'mod.json', ...(moveProgress ? ['move-progress.js', 'shared/move-progress.js'] : [])];
   const files = await Promise.all(names.map(async name => {
-    const source = await snapshot(join(assets, name === 'main.js' ? asset : name));
+    const source = await snapshot(join(assets, name === 'main.js' ? asset : name.startsWith('shared/') ? `../${name}` : name));
     if (!source.bytes) throw new HerdrError('toast-assets-missing', `The packaged toast is missing ${name}`);
     return { path: join(appHome, 'mods/spider-toast', name), bytes: source.bytes };
   }));
@@ -28,9 +29,11 @@ export async function planToastFiles(version: string, appHome: string, assets: s
   const propsAnchor = '    const p = props() ?? {};';
   const source = stock.bytes.toString('utf8');
   if (source.split(importAnchor).length !== 2 || source.split(propsAnchor).length !== 2) throw new HerdrError('upstream-source-mismatch', 'The toast source anchors differ');
+  const moveImport = moveProgress ? '\nimport { renderMoveToast } from "./move-progress.js";' : '';
+  const moveView = moveProgress ? '\n    if (p.moveDisplay) return renderMoveToast(p, t, this.moveWidth).on_size_change((size, current) => {\n      if (this.moveWidth !== size.width) { this.moveWidth = size.width; current.notify(); }\n    });' : '';
   const derived = `// SPDX-License-Identifier: Apache-2.0\n// Derived from Herdr ${version}; see NOTICE.\n`
-    + source.replace(importAnchor, importAnchor + '\nimport { automaticAgentAlert } from "./filter.js";')
-      .replace(propsAnchor, propsAnchor + '\n    if (automaticAgentAlert(p)) { closeOverlay(p.overlay); return div(); }');
+    + source.replace(importAnchor, importAnchor + '\nimport { automaticAgentAlert } from "./filter.js";' + moveImport)
+      .replace(propsAnchor, propsAnchor + moveView + '\n    if (automaticAgentAlert(p)) { closeOverlay(p.overlay); return div(); }');
   if (!files.find(file => file.path.endsWith('/main.js'))!.bytes.equals(Buffer.from(derived))) throw new HerdrError('toast-recipe-mismatch', 'The packaged toast does not match the verified guarded recipe');
   return files;
 }

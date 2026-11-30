@@ -16,6 +16,7 @@ import { HerdrLabelContract } from '../contracts.js';
 import { createUiModules } from './strict-mod-api.mjs';
 import { loadPublishedSpacesARecipe, loadSpacesAFiles, replaySpacesARecipe, type SpacesAVersion } from './spaces-a-fixture.js';
 import { replaySpacesBRecipe } from './spaces-b-fixture.js';
+import { moveRecord, moveReader } from './move-progress-fixture.js';
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -73,22 +74,33 @@ function fixture(version: SpacesAVersion, count: number, finished: number, prese
   const commands: ((command: string) => void)[] = [], sharedState = new Map<string, unknown>(), execCalls: unknown[][] = [], runCalls: unknown[][] = [];
   const nextCommand = () => new Promise<string>(resolve => commands.push(resolve));
   const modules = createUiModules(), kit = modules['gpui-kit'], base = modules['gpui-base'];
+  const moveExports = (asset: string, names: string) => {
+    const source = readFileSync(new URL(`../../assets/${asset}`, import.meta.url), 'utf8').replace(/^import .*;\s*$/gm, '').replace(/^export /gm, '');
+    return new Function('div', 'h_flex', `${source}; return { ${names} };`)(kit.div, base.h_flex);
+  };
+  const moves = version === '0.1.18' && presented ? {
+    ...moveExports('shared/move-progress.js', 'createMoveDisplays, selectMoveRows'),
+    ...moveExports('agents/move-rows.js', 'renderMoveRow, renderMoveStatus'),
+  } : {};
   const palette = new Proxy({}, { get: () => '#808080' });
   const config = { modId: 'spider-agents', feedRoot: 'feeds', nodePath: 'node', cliPath: 'cli', labelContract: contract, ...(presented ? { paneServiceConfigured: true } : {}), retention: { completedRows: 50, completedHours: 24 } };
   const storage = new Map<string, string>(), storageWrites: [string, string][] = [];
   const host: Record<string, any> = {
-    ...children, ...grouping, ...connections, ...consoleGroups, ...look, ...feed, ...navigation, ...paneServiceState, ...kit, ...base, beginPresentationDrag,
+    ...children, ...grouping, ...connections, ...consoleGroups, ...look, ...feed, ...navigation, ...paneServiceState, ...kit, ...base, ...moves, beginPresentationDrag,
     projectAgentChildren: (...args: Parameters<typeof children.projectAgentChildren>) => { const rows = children.projectAgentChildren(...args); projections++; projectedFinished += rows.filter(row => row.retained).length; return rows; },
     projectNavigation: (snapshot: Parameters<typeof navigation.projectNavigation>[0]) => { navigationProjections++; if (state.throwNavigation) { state.throwNavigation = false; throw new Error('projection failed'); } return navigation.projectNavigation(snapshot); }, describeOpenFailure,
     requestPaneService: async (_config: unknown, _exec: unknown, request: any) => {
       if (request.op === 'snapshot') return state.paneSnapshot ?? null;
       (state.paneRequests ??= []).push(request); return { status: 'complete' };
     },
-    createFeedReader: () => ({ read: async () => { if (state.throwFeed) throw new Error('read failed'); return { feeds: state.feeds, errors: state.errors }; }, stamps: () => new Map(state.feeds.map((item: any) => [item.sessionId, String(item.stamp ?? item.revision)])), close: async () => {} }),
+    createFeedReader: () => ({ read: async () => {
+      if (state.throwFeed) throw new Error('read failed');
+      return { feeds: state.feeds, errors: state.errors, moves: state.moves };
+    }, stamps: () => new Map(state.feeds.map((item: any) => [item.sessionId, String(item.stamp ?? item.revision)])), close: async () => {} }),
     initMoveMenu() {}, renderMoveMenu() {}, herdr: { checking: () => false }, props: () => config,
     agents: () => { agentReads++; return structuredClone(state.agents); }, terminals: () => structuredClone(state.terminals), panes: () => structuredClone(state.panes), spaces: () => structuredClone(state.spaces), machines: () => structuredClone(state.machines),
     focused: () => structuredClone(state.focus), theme: () => palette, shared: (key: string) => sharedState.get(key) ?? null, setShared: (key: string, value: unknown) => sharedState.set(key, value), setAgentOrder() {},
-    layout: () => ({ id: 'sidebar', size: { px: 268 } }), window: () => ({ platform: 'macos' }),
+    layout: () => ({ id: 'sidebar', size: { px: state.sidebarWidth ?? 268 } }), window: () => ({ platform: 'macos' }),
     run: (...args: unknown[]) => { runCalls.push(args); }, openOverlay() {}, closeOverlay() {}, nextCommand,
     watchFolder: () => {
       let fire!: () => void;
@@ -122,6 +134,32 @@ function fixture(version: SpacesAVersion, count: number, finished: number, prese
     async ready() { await flush(); await view.spiderConnections.refresh(); view.spiderRequestRefresh(); await flush(); },
   };
 }
+
+it('keeps one move row in the composed sidebar when the terminal exits or the sidebar narrows', async () => {
+  const h = fixture('0.1.18', 1, 0, true), now = Date.now();
+  try {
+    h.state.feeds[0].owner.name = 'spiderman';
+    h.state.terminals[0].labels['spider.kind'] = 'session';
+    const move = moveRecord({ sessionId: 's0', updatedAt: now, startedAt: now - 12_300, phaseStartedAt: now - 9000 });
+    await h.ready();
+    h.state.moves = (await moveReader([{ moves: { s0: move } }]).read()).moves;
+    h.view.spiderReloadAt = null;
+    await h.view.reloadSpiderFeeds();
+    h.view.spiderRequestRefresh(); await h.flush();
+    const currentText = () => h.text(h.render());
+    expect(currentText().filter(value => value === 'Copying · 12 s')).toHaveLength(1);
+    expect(currentText()).toContain('spiderman');
+    h.state.agents = []; h.state.terminals = []; h.state.feeds = []; h.state.panes = [];
+    h.view.spiderReloadAt = null;
+    await h.view.reloadSpiderFeeds();
+    h.view.spiderRequestRefresh(); await h.flush();
+    expect(currentText().filter(value => value === 'Copying · 12 s')).toHaveLength(1);
+    expect(currentText()).toContain('spiderman');
+    expect(currentText().join(' ')).not.toContain('No agent status yet.');
+    h.state.sidebarWidth = 120;
+    expect(currentText()).toEqual(expect.arrayContaining(['spiderman', '◆', 'Copying · 12 s']));
+  } finally { await h.view.close(); }
+});
 
 it('exposes stable content stamps while heartbeats change and new content replaces a feed', async () => {
   const snapshots = [

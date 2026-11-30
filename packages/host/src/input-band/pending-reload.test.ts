@@ -3,7 +3,6 @@ import {
   type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
 import { Container, Markdown, Spacer, Text, TruncatedText, TuiAltScreen, stripTerminalSequences, truncateToWidth, visibleWidth, type Component, type Terminal } from "@earendil-works/pi-tui";
-import { writeFileSync } from "node:fs";
 import { beforeEach, expect, it, vi } from "vitest";
 import glass from "../../../herdr/assets/themes/dracula-plus-glass.json" with { type: "json" };
 import { registerCopyButtons } from "../copy-buttons/index.js";
@@ -158,9 +157,6 @@ it.each([
     instance.runtimeHost.session.isStreaming = true;
     const after = await frame();
     const rows = after.map(row => stripTerminalSequences(row).trimEnd());
-    if (name === "one steering message" && process.env.SPIDER_QUEUE_PREVIEW_ROWS) {
-      writeFileSync(process.env.SPIDER_QUEUE_PREVIEW_ROWS, JSON.stringify({ before, after }));
-    }
     expect(rows).toContain(" I’m checking the latest changes.");
     const first = rows.findIndex(row => row.startsWith(caret));
     expect(first).toBeGreaterThan(0);

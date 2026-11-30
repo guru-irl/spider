@@ -31,34 +31,78 @@ interface CommandPorts<HubObservation> {
 const machineId = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value);
 const field = (value: unknown, key: string): unknown => value && typeof value === 'object' && Object.hasOwn(value, key) ? (value as Record<string, unknown>)[key] : undefined;
 
-/** Ports observe the product files between commands. This driver never writes them. */
-export async function runRoamSetupCommands<T>(input: RoamSetupInputs, ports: CommandPorts<T>): Promise<{ hubId: string; boxId: string; box: FixtureCommand }> {
-  const run = async (target: FixtureCommand, argv: readonly string[], reasons: readonly string[]): Promise<unknown> => {
-    const result = await ports.run(target, ['roam', ...argv, '--json']);
+export type RoamBoxInput = RoamSetupInputs['box'] & {
+  alias: string;
+  operationId: string;
+  destination: string;
+};
+export interface RoamRosterInputs extends Pick<RoamSetupInputs, 'hub' | 'hubCore' | 'release' | 'repoKey' | 'source'> {
+  boxes: readonly RoamBoxInput[];
+}
+export interface RosterCommandPorts<HubObservation = unknown> {
+  run: CommandPorts<HubObservation>['run'];
+  beforeProvision: CommandPorts<HubObservation>['beforeProvision'];
+  afterProvision(hubId: string, box: FixtureCommand, before: HubObservation, input: RoamBoxInput): Promise<string>;
+}
+
+function checkedRoamCommand(run: RosterCommandPorts['run']) {
+  return async (target: FixtureCommand, argv: readonly string[], reasons: readonly string[]): Promise<unknown> => {
+    const result = await run(target, ['roam', ...argv, '--json']);
     if (result.code !== 0 || !reasons.includes(result.reason)) {
       const message = result.message?.slice(0, 2000);
       throw new Error(`roam ${argv[0]} failed: ${result.reason}${message ? `: ${message}` : ''}`);
     }
     return result.value;
   };
-  const { hub, box, hubCore, alias, release, operationId, repoKey, source, destination } = input;
-  const hubId = field(await run(hub, ['setup', '--hc', hubCore], ['setup-complete']), 'machineId');
-  if (!machineId(hubId)) throw new Error('setup did not return a machine ID');
-  await run(hub, ['enable'], ['roaming-enabled']);
-  const before = await ports.beforeProvision(hubId);
-  const provision = await run(hub, ['provision', alias, '--enroll', '--node', box.node, '--hc', box.core,
+}
+
+/** Enroll one box against a running hub, optionally mapping the source before the first destination. */
+export async function enrollRoamBox<T>(input: Pick<RoamRosterInputs, 'hub' | 'release' | 'repoKey'>, box: RoamBoxInput,
+  hubId: string, before: T, ports: RosterCommandPorts<T>, existingIds: ReadonlySet<string>, source?: string): Promise<RoamingFixtureMachine> {
+  const run = checkedRoamCommand(ports.run);
+  const { hub, release, repoKey } = input;
+  const provision = await run(hub, ['provision', box.alias, '--enroll', '--node', box.node, '--hc', box.core,
     '--box-root', box.root, '--npm-prefix', box.prefix, '--agent-dir', box.agent, '--core-unit', box.coreUnit,
-    '--release', release, '--operation-id', operationId, '--use-destination-auth', '--yes'], ['installed', 'installed-hosting-disabled']);
+    '--release', release, '--operation-id', box.operationId, '--use-destination-auth', '--yes'], ['installed', 'installed-hosting-disabled']);
   const installedCli = field(provision, 'installedCli');
   if (typeof installedCli !== 'string' || installedCli.length > 4096 || !isAbsolute(installedCli) || resolve(installedCli) !== installedCli ||
       !installedCli.startsWith(`${box.prefix}/`) || basename(installedCli) !== 'cli.mjs') throw new Error('provision did not return an installed CLI');
   const installed: FixtureCommand = { side: 'dest', node: box.node, cli: installedCli, env: box.env };
-  const boxId = await ports.afterProvision(hubId, installed, before);
-  if (!machineId(boxId) || boxId === hubId) throw new Error('provision did not publish a distinct box identity');
+  const id = await ports.afterProvision(hubId, installed, before, box);
+  if (!machineId(id) || id === hubId || existingIds.has(id)) throw new Error('provision did not publish a distinct box identity');
   await run(installed, ['enable'], ['roaming-enabled']);
-  await run(hub, ['repo', 'map', repoKey, source], ['repository-mapped']);
-  await run(installed, ['repo', 'map', repoKey, destination], ['repository-mapped']);
-  return { hubId, boxId, box: installed };
+  if (source !== undefined) await run(hub, ['repo', 'map', repoKey, source], ['repository-mapped']);
+  await run(installed, ['repo', 'map', repoKey, box.destination], ['repository-mapped']);
+  return { ...installed, id, root: box.root, agent: box.agent };
+}
+
+/** Ports observe the product files between commands. This driver never writes them. */
+export async function runRoamEnrollmentCommands<T>(input: RoamRosterInputs, ports: RosterCommandPorts<T>):
+  Promise<{ hubId: string; boxes: ReadonlyMap<string, RoamingFixtureMachine> }> {
+  const { hub, hubCore, source } = input;
+  if (input.boxes.length === 0 || new Set(input.boxes.map(box => box.alias.toLowerCase())).size !== input.boxes.length ||
+      new Set(input.boxes.map(box => box.operationId)).size !== input.boxes.length) throw new Error('expected distinct roster aliases and operation IDs');
+  const run = checkedRoamCommand(ports.run);
+  const hubId = field(await run(hub, ['setup', '--hc', hubCore], ['setup-complete']), 'machineId');
+  if (!machineId(hubId)) throw new Error('setup did not return a machine ID');
+  await run(hub, ['enable'], ['roaming-enabled']);
+  const before = await ports.beforeProvision(hubId);
+  const boxes = new Map<string, RoamingFixtureMachine>(), ids = new Set<string>();
+  for (const box of input.boxes) {
+    const installed = await enrollRoamBox(input, box, hubId, before, ports, ids, boxes.size === 0 ? source : undefined);
+    boxes.set(box.alias, installed);
+    ids.add(installed.id);
+  }
+  return { hubId, boxes };
+}
+
+export async function runRoamSetupCommands<T>(input: RoamSetupInputs, ports: CommandPorts<T>): Promise<{ hubId: string; boxId: string; box: FixtureCommand }> {
+  const { alias, operationId, destination } = input;
+  const { hubId, boxes } = await runRoamEnrollmentCommands({ ...input, boxes: [{ ...input.box, alias, operationId, destination }] }, {
+    ...ports, afterProvision: (id, host, before) => ports.afterProvision(id, host, before),
+  });
+  const { id: boxId, side, node, cli, env } = boxes.get(alias)!;
+  return { hubId, boxId, box: { side, node, cli, env } };
 }
 
 const INSTALL = 'setup-provision';

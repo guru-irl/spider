@@ -262,7 +262,7 @@ describe("relocate adapters", () => {
     await adapter.save(first);
     expect(await createRelocateJournal(openJournal(file), hub).load(first.plan.moveId)).toEqual(first);
     const second: RelocateCheckpoint = { ...first, completed: ["check", "mark-moving"] };
-    const timing = { startedAt: 1234, endedAt: 1249, elapsedMs: 7.5 };
+    const timing = { step: "mark-moving" as const, startedAt: 1234, endedAt: 1249, elapsedMs: 7.5 };
     await adapter.save(second, timing);
     expect(journal.read(first.plan.moveId).filter(row => row.action === "relocate-checkpoint").map(row => row.result)).toEqual([
       { checkpoint: first }, { checkpoint: second, timing },

@@ -40,6 +40,12 @@ function splitRow(left: string, right: string, width: number): string {
 
 const hits = (rect: Hit, { x, y }: TuiMouseEvent) => y === rect.y && x >= rect.x && x < rect.x + rect.width;
 
+export interface ReaderAnchor { item: object; offset: number }
+interface ReaderPaneOptions {
+  followEnd?: boolean;
+  anchor?: { at(row: number): ReaderAnchor | undefined; locate(anchor: ReaderAnchor): number | undefined };
+}
+
 /** Scrollable content in an already-positioned rectangle. Mouse coordinates are local to the pane. */
 export class ReaderPane {
   private readonly scroll: ScrollView;
@@ -48,8 +54,10 @@ export class ReaderPane {
   private width = 0;
   private paintedTop = 0;
 
-  constructor(content: Component, private readonly env: Pick<ReaderEnvironment, "theme" | "requestRender">) {
+  constructor(content: Component, private readonly env: Pick<ReaderEnvironment, "theme" | "requestRender">,
+    private readonly options: ReaderPaneOptions = {}) {
     this.scroll = new ScrollView(content, {
+      follow: options.followEnd ? "end" : "none",
       scrollbar: "auto",
       scrollbarTrackStyle: text => this.env.theme.fg("scrollbarTrack", text),
       scrollbarThumbStyle: text => this.env.theme.fg("scrollbarThumb", text),
@@ -91,6 +99,7 @@ export class ReaderPane {
   }
 
   get canScroll(): boolean { return this.maxScrollTop > 0; }
+  get following(): boolean { return this.scroll.isFollowingEnd; }
 
   get progress(): number {
     return this.maxScrollTop ? Math.round(100 * this.scroll.scrollTop / this.maxScrollTop) : 0;
@@ -114,10 +123,15 @@ export class ReaderPane {
   render(width: number, height: number): string[] {
     this.width = width;
     const contentWidth = Math.max(0, width - 1);
-    if (this.content?.width !== contentWidth) {
+    const replacesRows = this.content?.width !== contentWidth;
+    const top = this.scroll.scrollTop;
+    const preserveTop = this.options.followEnd && !this.following && (replacesRows || height !== this.scroll.viewportHeight);
+    const anchor = preserveTop ? this.options.anchor?.at(top) : undefined;
+    if (!this.content || replacesRows) {
       this.content = { width: contentWidth, lines: contentWidth > 0 ? this.scroll.render(contentWidth) : [] };
     }
     this.scroll.updateLayout(this.content.lines.length, height, this.env.requestRender);
+    if (preserveTop) this.scroll.scrollTo(anchor ? this.options.anchor?.locate(anchor) ?? top : top, { disableFollow: true });
     this.paintedTop = this.scroll.scrollTop;
     const thumb = this.maxScrollTop > 0 && this.scroll.isScrollbarVisible ? this.thumb() : undefined;
     return Array.from({ length: height }, (_, row) => {

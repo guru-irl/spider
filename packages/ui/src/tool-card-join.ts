@@ -14,6 +14,17 @@ const MOUSE_PATCH = Symbol.for("spider.tool-card-join.mouse");
 type CardEdge = (row: string, edge: "top" | "bottom", width: number) => boolean;
 type SpacerClass = abstract new (...args: never[]) => unknown;
 
+/** Read the painted child heights, including any removed spacer rows. */
+export function paintedChildHeights(container: Container, width: number, rowCount: number): number[] | undefined {
+  const cached = container as CachedContainer;
+  const mouse = (container as { mouseLayout?: MouseLayout }).mouseLayout;
+  const layout = cached[MOUSE_PATCH]?.layout ?? cached.childLines;
+  const heights = mouse?.width === width ? mouse.children?.map(child => child.height)
+    : layout?.width === width && layout.lines.length === rowCount ? layout.parts.map(part => part.length) : undefined;
+  return heights?.length === container.children.length && heights.every(height => Number.isInteger(height) && height >= 0)
+    && heights.reduce((total, height) => total + height, 0) === rowCount ? heights : undefined;
+}
+
 export interface JoinToolCardOptions {
   /** The active host's Spacer class (bundled Pi has its own pi-tui copy). */
   Spacer?: SpacerClass;

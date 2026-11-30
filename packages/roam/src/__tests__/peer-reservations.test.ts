@@ -302,6 +302,25 @@ it("does not record a late yes for an abandoned reservation even when the alias 
   expect(f.journal.read("new-id")).toEqual([{ action: "human-consent", result: { machineId: replacement.machineId } }]);
 });
 
+it("commits pre-consent abandonment and both journal completions together", async () => {
+  const f = fixture(), saved = await f.locked(store => store.reserve(fresh("box-a", "trial")));
+  f.journal.begin(operation(saved)); f.journal.begin(operation(saved, true));
+  const ids = ["trial", "trial-install"];
+  const db = openDb(f.file);
+  try {
+    db.exec(`CREATE TRIGGER stop_abandon BEFORE DELETE ON roam_peer_reservations BEGIN
+      SELECT RAISE(ABORT, 'fixture interrupted reservation removal');
+    END`);
+    await expect(f.locked(store => store.abandon("box-a"))).rejects.toThrow("fixture interrupted reservation removal");
+    expect(f.store().get("box-a")).toEqual(saved);
+    expect(ids.map(id => f.journal.lookupOperation(id)?.state)).toEqual(["pending", "pending"]);
+    db.exec("DROP TRIGGER stop_abandon");
+  } finally { db.close(); }
+  await expect(f.locked(store => store.abandon("box-a"))).resolves.toBe("trial");
+  expect(f.store().get("box-a")).toBeNull();
+  expect(ids.map(id => f.journal.lookupOperation(id)?.state)).toEqual(["done", "done"]);
+});
+
 it("does not record consent or abandon when a reservation has lost its attempt owner", async () => {
   const f = fixture(), saved = await f.locked(store => store.reserve(fresh("box-a", "trial")));
   f.journal.begin(operation(saved));

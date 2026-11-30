@@ -17,7 +17,7 @@ export interface ProductionProvisionOptions {
   release: ProvisionPorts["release"]; configuredClis?: ProvisionPorts["configuredClis"];
   present: ProvisionPorts["present"]; confirm: ProvisionPorts["confirm"]; report: ProvisionPorts["report"];
   resources: ProvisionPorts["resources"]; bootId: ProvisionPorts["bootId"]; lockOptions?: ProcessLockOptions;
-  enrollment?: EnrollmentReservation; persistPeer: ProvisionPorts["persistPeer"];
+  enrollment?: EnrollmentReservation; persistPeer: ProvisionPorts["persistPeer"]; beginInstall?: ProvisionPorts["beginInstall"];
 }
 function samePeer(a: Peer, b: Peer): boolean {
   return a.machineId === b.machineId && a.alias === b.alias && a.node === b.node && a.pi === b.pi &&
@@ -49,6 +49,7 @@ export function createProductionProvisionPorts(input: ProductionProvisionOptions
     ...(input.configuredClis ? { configuredClis: input.configuredClis } : {}),
     source: input.source, destination: input.destination, release: input.release,
     confirm: input.confirm, present: input.present, report: input.report, resources: input.resources, bootId: input.bootId,
+    beginInstall: input.beginInstall,
     transfer: adapter, verifyPeer: adapter.verifyPeer, permissionTightening: adapter.permissionTightening,
     withPeerLock: lock,
     async assertCorePinReplaceIdle(peer) {

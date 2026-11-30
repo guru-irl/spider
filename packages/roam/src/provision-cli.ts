@@ -7,7 +7,7 @@ import { dirname, isAbsolute, join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { createInterface } from "node:readline/promises";
-import type { Journal, Outcome, Peer } from "./contracts";
+import type { Journal, Operation, Outcome, Peer } from "./contracts";
 import { privateDirectory } from "@spider/herdr/sessions/registry";
 import { assertTestConfigPath } from "@spider/db-core";
 import { openJournal } from "./journal";
@@ -27,7 +27,7 @@ import { RELEASE_ENTRIES } from "./release-request";
 import { parseBuildId } from "../../../scripts/build-id.mjs";
 import { describeSelectedFiles, prepareSelectedFiles, readPrivateBytes, SelectedFilesError } from "./selected-files";
 import { AuthError, previewPiAuthBytes } from "./auth";
-import { isProvisionFailureReason, isProvisionSuccessReason, provisionDisposition, type ProvisionPreview,
+import { isProvisionFailureReason, isProvisionSuccessReason, provisionDisposition, provisionReservationAbandoned, type ProvisionPreview,
   type ProvisionResult, type ProvisionTerminalReceipt } from "./provision-contracts";
 import { isPermissionTighteningCount, MAX_PERMISSION_TIGHTENINGS, isAgentModeRepairs } from "./provision-permissions";
 
@@ -283,7 +283,7 @@ async function abandonEnrollment(root: string, alias: string): Promise<string> {
   })));
 }
 
-function recordCheckedConsent(root: string, work: () => void): Promise<void> {
+function withCheckedConfiguration<T>(root: string, work: () => T): Promise<T> {
   return withProvisionConfiguration(root, () => configurationEvidence(work)).catch(error => {
     const lock = error && typeof error.code === "string" && (/^lock-/.test(error.code) || error.code === "invalid-lock-ticket");
     const reason = lock ? "provision-lock-unavailable" : error.message;
@@ -292,7 +292,7 @@ function recordCheckedConsent(root: string, work: () => void): Promise<void> {
 }
 
 export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionCliIO, options: ProvisionCliOptions = {}): Promise<Outcome<ProvisionResult>> {
-  let operationId = input.operationId ?? "";
+  let operationId = input.operationId ?? "", reservedForRun: EnrollmentReservation | undefined;
   const refused = (code: 1 | 2 | 3, reason: string): Outcome<ProvisionResult> => ({ code, reason, operationId, home: null, epoch: null, repairCommand: null, value: null });
   const retryEnrollment = () => io.err(`Repeat enrollment with the original --enroll options and --operation-id ${operationId}.\n`);
   const { node, coreUnit } = input;
@@ -314,8 +314,9 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
     if (initial.role !== "hub") throw new Error("provision-requires-hub");
     if (input.abandon) {
       operationId = await abandonEnrollment(input.root, input.target);
+      await cleanAbandonedSource(operationId);
       io.out("Enrollment reservation removed. Use a new operation ID or omit it. If the box already has a claimed identity, enroll with fresh roots.\n");
-      return { code: 0, reason: "provision-reservation-abandoned", operationId, home: null, epoch: null, repairCommand: null, value: null };
+      return { code: 0, reason: provisionReservationAbandoned, operationId, home: null, epoch: null, repairCommand: null, value: null };
     }
     const alias = paths ? input.target : configuredPeer(initial.peers).alias;
     return await createProvisionAliasLock(input.root)(alias, () => runLocked(paths || undefined, initial.machineId, alias));
@@ -356,6 +357,20 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
       }
     }
     return refused(uncertain ? 3 : 1, reason);
+  } finally {
+    if (reservedForRun) try {
+      const current = openPeerReservations(input.root).get(reservedForRun.alias);
+      if (!equal(current, reservedForRun)) {
+        // Staging may have raced the abandon command's cleanup. A missing
+        // journal is not proof that the reservation was removed.
+        assertProvisionPeerActive(input.root, reservedForRun.hubMachineId);
+        await cleanAbandonedSource(reservedForRun.operationId);
+      }
+    } catch { /* Leave staged evidence if the reservation cannot be verified. */ }
+  }
+  async function cleanAbandonedSource(id: string): Promise<void> {
+    try { await removeProvisionSource(input.root, id); }
+    catch { io.err(`Cannot remove the staged release for operation ${id}.\n`); }
   }
   function configuredPeer(peers: readonly Peer[]): Peer {
     const candidates = peers.filter(peer => peer.alias === input.target || peer.machineId === input.target);
@@ -375,7 +390,7 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
     if (paths) {
       if (!config.enabled) throw new Error("provision-enroll-requires-enabled-hub");
       herdr = loadHerdrConfig(input.root);
-      enrollment = await reserveEnrollment(input, paths, herdr.core.binary);
+      reservedForRun = enrollment = await reserveEnrollment(input, paths, herdr.core.binary);
       operationId = enrollment.operationId;
     }
     const agentRoot = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
@@ -470,8 +485,18 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
     for (const file of files) io.out(`Selected ${safe(file.path)}: ${file.size} bytes, mode ${file.mode.toString(8)}. Destination: ${safe(posix.join(agentDir, file.path))}\n`);
     const request: ConsentRequest = { operationId, target: peer.alias, machineId: peer.machineId, hubMachineId: config.machineId, files, releaseHash: pinned.sha256, providers, selectionDigest, useDestinationAuth: input.useDestinationAuth, replaceCorePin: input.replaceCorePin,
       ...(enrollment ? { firstBoxContext: contextDigest } : {}), ...(hasOverrides ? { peerOverrides: overrides } : {}) };
-    // Reserve the byte identity before any remote observation. Consent itself is recorded after inventory.
-    const attempt = journal.begin(consentOperation(request));
+    // An abandon can win before consent, including before either row begins.
+    // Check the reservation and begin under the same short lock as abandon.
+    const savedEnrollment = enrollment;
+    const beginEnrollment = savedEnrollment && ((operation: Operation) => withCheckedConfiguration(input.root, () => {
+      const live = readLocalIdentity(input.root);
+      if (live.role !== "hub" || live.machineId !== hubMachineId || !live.enabled ||
+          !equal(openPeerReservations(input.root).get(alias), savedEnrollment)) throw new Error("provision-enrollment-conflict");
+      assertProvisionPeerActive(input.root, savedEnrollment.machineId);
+      return journal.begin(operation);
+    }));
+    const operation = consentOperation(request);
+    const attempt = beginEnrollment ? await beginEnrollment(operation) : journal.begin(operation);
     if (savedRequest && savedRequest.contextDigest !== contextDigest) throw new Error("Operation ID already has different arguments");
     if (completed && attempt.kind !== "done" || replay && journal.lookupOperation(installOperationId)?.machineId !== peer.machineId)
       throw new Error("invalid-journal-result");
@@ -528,14 +553,14 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
         value: { hostingReady: saved.hostingReady, permissionTightenings, ...(enrollment ? { installedCli: peer.cli } : {}), ...(repairs !== undefined ? { privateModeRepairs: repairs } : {}) } };
     }
     let shownSettings: { fingerprint: string | null; keys: readonly string[] } = { fingerprint: null, keys: [] };
-    const ports = createProductionProvisionPorts({ enrollment, persistPeer: updated => publication
+    const ports = createProductionProvisionPorts({ enrollment, beginInstall: beginEnrollment, persistPeer: updated => publication
       ? publishProvisionPeer(input.root, publication, enrollment) : persistProvisionPeer(input.root, updated, undefined, configured), root: input.root, hubMachineId: config.machineId, peer, operationId: `${operationId}-install`, transport, journal, limits: config.limits,
       source: { agentRoot, releaseFile: pinned.file, piProviders: input.useDestinationAuth ? [] : ["github-copilot"] }, destination,
       release: { pi: "1.2.0", intercom: "spider-owned", spiderSha256: pinned.sha256, nodeRange: "22.23.4 || 26.4.0" },
       async present(preview) { shownSettings = { fingerprint: preview.settingsFingerprint, keys: [...preview.settingsKeys] }; presentInventory(preview, io.out); },
       async confirm() { return confirmProvision(journal, { ...request, settingsFingerprint: shownSettings.fingerprint, settingsKeys: shownSettings.keys },
         { tty, yes: input.yes, consent: input.consent, consentedProviders: input.consentedProviders, actor: userInfo().username, now: Date.now,
-        recordConsent: record => recordCheckedConsent(input.root, () => {
+        recordConsent: record => withCheckedConfiguration(input.root, () => {
           const live = readLocalIdentity(input.root);
           if (live.role !== "hub" || live.machineId !== hubMachineId) throw new Error("provision-enrollment-conflict");
           if (enrollment) {
@@ -555,6 +580,9 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
       expectedFiles: selectedFiles, expectedSelectionDigest: selectionDigest }, ports)
       : await provision({ operation: { id: installOperationId, kind: "provision", machineId: peer.machineId, expectedEpoch: null, args: {} },
       peer, selected, replaceCorePin: input.replaceCorePin, includeAuth: !input.useDestinationAuth, requireDestinationAuth: input.useDestinationAuth, confirmedProviders: providers, expectedAuthBytes: size, expectedFiles: selectedFiles, expectedSelectionDigest: selectionDigest }, ports);
+    const lostReservation = savedEnrollment && result.code !== 0 && configurationEvidence(() =>
+      !equal(openPeerReservations(input.root).get(alias), savedEnrollment));
+    if (lostReservation) throw new Error("provision-enrollment-conflict");
     if (enrollment && result.reason === "core-changed") throw new Error("provision-core-changed");
     if (enrollment && result.reason === "core-unavailable") throw new Error("provision-core-unverified");
     if (enrollment && ["provision-enrollment-conflict", "machine-revoked"].includes(result.reason)) throw new Error(result.reason);

@@ -8,7 +8,7 @@ import type { Operation, Peer, RoamConfig } from "./contracts";
 import { migratePeerReservationTables, readPeerReservationDatabase, readProvisionHistory, recordPeerRemovalDone, withPeerReservationDatabase,
   type ProvisionHistory } from "./journal";
 import { isMachineId } from "./machine-id";
-import { isProvisionFailureReason, type CoreFence } from "./provision-contracts";
+import { isProvisionFailureReason, provisionReservationAbandoned, type CoreFence } from "./provision-contracts";
 import { MAX_RESERVATION_BYTES, parseProvisionCore, parseEnrollmentPaths, parseEnrollmentReservation, readPrivateProvisionJson,
   readLegacyReservationBytes, validEnrollmentAlias, validProvisionOperationId, type EnrollmentPaths, type EnrollmentReservation } from "./provision-input";
 import { isV0Alias, parseV0RouteFile, V0_ROUTE_MAX_BYTES } from "./relocate/intercom-routes";
@@ -264,7 +264,8 @@ function importLegacy(db: Db, root: string, hub: RoamConfig): void {
   db.prepare("INSERT INTO roam_peer_reservation_import(id,hub_machine_id,legacy_digest) VALUES(1,?,?)").run(hub.machineId, digest);
 }
 
-function abandonEvidence(db: Db, root: string, hub: RoamConfig, saved: EnrollmentReservation): "unclaimed" | "claimed" {
+type AbandonEvidence = { claim: "unclaimed"; outerPending: boolean; childPending: boolean } | { claim: "claimed" };
+function abandonEvidence(db: Db, root: string, hub: RoamConfig, saved: EnrollmentReservation): AbandonEvidence {
   const refusal = () => new Error("provision-abandon-refused");
   if ([...hub.peers, ...directRoutes(root, hub)].some(peer => matchesSlot(peer, saved.alias, saved.machineId))) throw refusal();
   const binding = enrollmentBinding(saved);
@@ -283,10 +284,24 @@ function abandonEvidence(db: Db, root: string, hub: RoamConfig, saved: Enrollmen
   const beforeConsent = !outer?.actions.some(row => row.action === "human-consent") &&
     !child?.actions.some(row => row.action === "provision-consent" || row.action === "provision-identity-claimed");
   const preEffect = (reason: unknown) => reason === "consent-refused" || reason === "legacy-pair-present";
-  if (beforeConsent && (!outerResult || preEffect(outerResult.reason)) && (!childResult || preEffect(childResult.reason))) return "unclaimed";
+  if (beforeConsent && (!outerResult || preEffect(outerResult.reason)) && (!childResult || preEffect(childResult.reason))) {
+    return { claim: "unclaimed", outerPending: outer?.result === null, childPending: child?.result === null };
+  }
   if (outerResult && childResult && outerResult.reason === childResult.reason && !preEffect(outerResult.reason) &&
-      matchingConsent(outer, binding) && matchingApproval(child, binding) && matchingClaim(child, binding)) return "claimed";
+      matchingConsent(outer, binding) && matchingApproval(child, binding) && matchingClaim(child, binding)) return { claim: "claimed" };
   throw refusal();
+}
+function finishUnclaimedAttempt(db: Db, saved: EnrollmentReservation, evidence: Extract<AbandonEvidence, { claim: "unclaimed" }>): void {
+  const operationId = saved.operationId, installOperationId = installId(operationId), reason = provisionReservationAbandoned;
+  const done = (id: string, result: string) => {
+    const updated = db.prepare("UPDATE roam_operations SET result_json=?,completed_at=? WHERE operation_id=? AND result_json IS NULL AND completed_at IS NULL")
+      .run(result, Date.now(), id);
+    if (updated.changes !== 1) throw invalid();
+    db.prepare("INSERT INTO roam_operation_actions(operation_id,action,result_json) VALUES (?,'done',?)").run(id, result);
+  };
+  if (evidence.outerPending) done(operationId, JSON.stringify({ code: 1, installOperationId, operationId, reason }));
+  if (evidence.childPending) done(installOperationId, JSON.stringify({ code: 1, epoch: null, home: null,
+    operationId: installOperationId, reason, repairCommand: null, value: null }));
 }
 function removeReservation(db: Db, saved: EnrollmentReservation): string {
   const deleted = db.prepare("DELETE FROM roam_peer_reservations WHERE alias_key=? AND machine_id=? AND operation_id=?")
@@ -398,8 +413,10 @@ export function openPeerReservations(root: string): PeerReservations {
           const saved = getRow(db, hub, alias);
           if (!saved) throw new Error("provision-reservation-missing");
           if (saved.alias !== alias) throw conflict();
-          return abandonEvidence(db, root, hub, saved) === "claimed" && !isRevoked(db, saved.machineId)
-            ? { fence: saved } : { removed: removeReservation(db, saved) };
+          const evidence = abandonEvidence(db, root, hub, saved);
+          if (evidence.claim === "claimed" && !isRevoked(db, saved.machineId)) return { fence: saved };
+          if (evidence.claim === "unclaimed") finishUnclaimedAttempt(db, saved, evidence);
+          return { removed: removeReservation(db, saved) };
         });
         if (outcome.removed !== undefined) return outcome.removed;
         const saved = outcome.fence;

@@ -15,7 +15,7 @@ import { confirmProvision, pinProvisionRelease, stageProvisionRelease, type Prov
 import { withProvisionConfiguration } from "../provision-config";
 import { runLocalDoctor } from "../local-diagnostics";
 import { healthyInventory, inventoryEnvelope } from "./bootstrap-fixture";
-import { BOOTSTRAP_AGENT_DIRECTORY_SCRIPT, BOOTSTRAP_IDENTITY_SCRIPT, BOOTSTRAP_SCRIPT, BOOTSTRAP_SETTINGS_SCRIPT } from "../bootstrap-script";
+import { BOOTSTRAP_AGENT_DIRECTORY_SCRIPT, BOOTSTRAP_HOME_SCRIPT, BOOTSTRAP_IDENTITY_SCRIPT, BOOTSTRAP_SCRIPT, BOOTSTRAP_SETTINGS_SCRIPT } from "../bootstrap-script";
 import { getProvisionRemoteScript, UnsupportedProvisioningNodeError } from "../provision-remote-script";
 import { readLocalIdentity } from "../runtime";
 import { readV0Routes } from "../relocate/intercom-routes";
@@ -919,17 +919,48 @@ it("abandons only the named unconsented reservation while another alias can enro
   expect(readLocalIdentity(f.root).peers.map(p => p.alias)).toEqual([other.alias, f.request.target]);
 });
 
-it("does not claim after another command abandons its pending consent prompt", async () => {
-  const f = enrollmentFixture();
+it("closes both journal rows and clears staging when abandon wins at the consent prompt", async () => {
+  const f = enrollmentFixture(), ids = ["first-op", "first-op-install"], staged = join(f.root, "roam", "provision-source", "first-op");
+  let afterAbandon: unknown;
   const result = await f.run(f.request, { tty: true, async ask() {
+    expect(ids.map(id => f.journal.lookupOperation(id)?.state)).toEqual(["pending", "pending"]);
+    expect(existsSync(join(staged, "release.tgz"))).toBe(true);
     expect(await f.abandon()).toBe(0);
+    afterAbandon = { states: ids.map(id => f.journal.lookupOperation(id)?.state), staged: existsSync(staged) };
     return "yes";
   } });
+  expect(afterAbandon).toEqual({ states: ["done", "done"], staged: false });
   expect(result).toMatchObject({ code: 1, reason: "provision-enrollment-conflict" });
   expect(f.reservations.get(f.request.target)).toBeNull();
   expect(f.remote.actions).toEqual([]);
   expect(existsSync(f.reservationFile)).toBe(false);
+  expect(existsSync(staged)).toBe(false);
+  for (const id of ids) {
+    expect(f.journal.read(id)).toEqual([{ action: "done", result: expect.objectContaining({ code: 1, reason: "provision-reservation-abandoned", operationId: id }) }]);
+  }
 });
+
+it.each([
+  ["outer", BOOTSTRAP_HOME_SCRIPT], ["install", BOOTSTRAP_SCRIPT], ["install with removed staging", BOOTSTRAP_AGENT_DIRECTORY_SCRIPT],
+] as const)("does not begin the %s row after abandon wins an earlier observation", async (row, probe) => {
+    const f = enrollmentFixture(), invoke = vi.mocked(bytesClient.invokeBytes).getMockImplementation()!;
+    let abandoned = false;
+    vi.mocked(bytesClient.invokeBytes).mockImplementation(async (...args) => {
+      if (!abandoned && args[1].includes(probe)) {
+        expect(await f.abandon()).toBe(0);
+        abandoned = true;
+      }
+      return invoke(...args);
+    });
+    const result = await f.run();
+    expect(abandoned).toBe(true);
+    expect(f.journal.lookupOperation("first-op-install")).toBeNull();
+    if (row === "outer") expect(f.journal.lookupOperation("first-op")).toBeNull();
+    else expect(f.journal.lookupOperation("first-op")?.state).toBe("done");
+    expect(result).toMatchObject({ code: 1, reason: "provision-enrollment-conflict" });
+    expect(existsSync(join(f.root, "roam", "provision-source", "first-op"))).toBe(false);
+    expect(f.remote.actions).toEqual([]);
+  });
 
 it("refuses to abandon a claimed reservation even before the peer is published", async () => {
   const f = enrollmentFixture();

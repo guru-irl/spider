@@ -114,12 +114,16 @@ export function parseProvisionOptions(target: string, args: readonly string[]): 
   const input = { target, release, operationId, yes: seen.has("--yes"), consent: values.get("--consent") ?? null, skills, consentedProviders,
     noSettings: seen.has("--no-settings"), useDestinationAuth: seen.has("--use-destination-auth"), replaceCorePin: seen.has("--replace-core-pin") };
   if (seen.has("--abandon")) return seen.has("--enroll") && seen.size === 2 && validEnrollmentAlias(target) ? { ...input, abandon: true } : null;
-  if (!seen.has("--enroll")) return enrollmentFlags.some(flag => seen.has(flag)) ? null : input;
-  if (!validEnrollmentAlias(target) || !input.useDestinationAuth || copyFlags.some(flag => seen.has(flag)) || input.replaceCorePin ||
-      release !== undefined && !validProvisionPath(release) || operationId !== undefined && !validProvisionOperationId(operationId)) return null;
   const node = values.get("--node"), core = values.get("--hc"), globalRoot = values.get("--box-root"), npmPrefix = values.get("--npm-prefix");
   const agentDir = values.get("--agent-dir"), coreUnit = values.get("--core-unit");
-  if (!node || !core || !globalRoot || !npmPrefix || !agentDir || coreUnit !== undefined && !validProvisionCoreUnit(coreUnit)) return null;
+  if (coreUnit !== undefined && !validProvisionCoreUnit(coreUnit)) return null;
+  if (!seen.has("--enroll")) {
+    if (["--hc", "--box-root", "--npm-prefix", "--agent-dir"].some(flag => seen.has(flag))) return null;
+    return { ...input, ...(node === undefined ? {} : { node }), ...(coreUnit === undefined ? {} : { coreUnit }) };
+  }
+  if (!validEnrollmentAlias(target) || !input.useDestinationAuth || copyFlags.some(flag => seen.has(flag)) || input.replaceCorePin ||
+      release !== undefined && !validProvisionPath(release) || operationId !== undefined && !validProvisionOperationId(operationId)) return null;
+  if (!node || !core || !globalRoot || !npmPrefix || !agentDir) return null;
   return { ...input, enroll: { node, core, globalRoot, npmPrefix, agentDir, ...(coreUnit === undefined ? {} : { coreUnit }) } };
 }
 

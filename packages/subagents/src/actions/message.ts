@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { sendIntercom } from "../intercom";
 import { getChild } from "../coordinators";
 import { isLocalRun } from "../roam-origin";
+import type { SteerAck } from "../rpc-child";
 
 interface TargetRun { id: string; name: string | null; agent: string; status: string; session_id: string; child_mode: string; intercom_session: string | null; }
 function childTarget(db: Db | undefined, target: string, sessionId: string): TargetRun[] {
@@ -16,12 +17,82 @@ function childTarget(db: Db | undefined, target: string, sessionId: string): Tar
   return exact ? [exact] : rows;
 }
 
+type RunLabel = { runId: string; runName?: string };
+const labelFor = (run: TargetRun): RunLabel => ({ runId: run.id, ...(run.name?.trim() ? { runName: run.name } : {}) });
+const SLASH_REFUSAL = "Steer text starting with '/' can be expanded by the child as a skill or prompt template, or rejected as an extension command; RPC steer has no literal-text option. Rephrase so it does not start with '/'.";
+const MAX_STEER_BYTES = 16 * 1024;
+
+type Delivery = NonNullable<SteerAck["delivery"]>;
+type OwnedDisposition = { [D in Delivery]: {
+  delivery: D;
+  accepted: D extends "refused" | "no reply yet, delivery unknown" ? false : true;
+  delivered: D extends "delivered" ? true : false;
+} }[Delivery];
+export type OwnedSteerReply = OwnedDisposition & Partial<RunLabel> & Omit<SteerAck, keyof OwnedDisposition | "queued"> & {
+  queued: boolean; recipientAcknowledged: false; warning?: string;
+};
+export interface OwnedSteerContext { db?: Db; sessionId: string; isCurrent?(): boolean }
+interface OwnedSteerResult { content: string; isError: boolean; details: OwnedSteerReply }
+
+function refusedSteer(error: string, label?: RunLabel): OwnedSteerResult {
+  return { content: `Message refused: ${error}`, isError: true,
+    details: { error, accepted: false, delivered: false, queued: false, delivery: "refused", recipientAcknowledged: false, ...label } };
+}
+function runSteerBlock(db: Db, run: TargetRun): string | undefined {
+  if (!isLocalRun(db, run.id)) return `Subagent ${run.id} is history from another machine.`;
+  if (["done", "failed", "cancelled"].includes(run.status)) return `Subagent ${run.id} is ${run.status}. Messaging cannot resume it. Start a fresh run with the corrected brief.`;
+  if (run.status !== "running") return `Subagent ${run.id} is ${run.status}, not running. It cannot accept a steer.`;
+  if (run.child_mode !== "rpc") return `Subagent ${run.id} is a one-shot headless print-mode child. Messages cannot steer it. Cancel and confirm termination before starting a new run.`;
+}
+function recordSteer(db: Db, run: TargetRun, text: string, payload: { delivery: string } & Record<string, unknown>): string | undefined {
+  try { appendRunEvent(db, { runId: run.id, sessionId: run.session_id, ts: Date.now(), type: "steer", summary: `Steer ${payload.delivery}: ${text}`, payload }); }
+  catch { return "The steer transport result is unchanged, but its run event could not be recorded."; }
+}
+
+/** Send to an exact run in its active owning session. Never resolve a peer or a run prefix. */
+export async function steerOwnedRun(runId: string, text: string, ctx: OwnedSteerContext): Promise<OwnedSteerResult> {
+  let label: RunLabel = { runId };
+  const refuse = (error: string) => refusedSteer(error, label);
+  try {
+    if (ctx.isCurrent?.() === false) return refuse("The owning session is no longer active.");
+    const db = ctx.db;
+    const run = db?.prepare("SELECT id,name,agent,status,session_id,child_mode,intercom_session FROM runs WHERE id=? AND session_id=?")
+      .get(runId, ctx.sessionId) as TargetRun | undefined;
+    if (!db || !run || !ctx.sessionId) return refuse("Run is not owned by this session.");
+    label = labelFor(run);
+    const blocked = runSteerBlock(db, run);
+    if (blocked) return refuse(blocked);
+    if (!text.trim()) return refuse("Steer text must not be blank.");
+    if (Buffer.byteLength(text, "utf8") > MAX_STEER_BYTES) return refuse("Steer text exceeds 16 KiB.");
+    if (text.trimStart().startsWith("/")) {
+      recordSteer(db, run, text, { accepted: false, delivered: false, delivery: "refused", error: SLASH_REFUSAL });
+      return refuse(SLASH_REFUSAL);
+    }
+    const child = getChild(ctx.sessionId, run.id);
+    if (!child?.steer) return refuse(`Subagent ${run.id} has no live RPC pipe in its owning session. It may have completed or been stopped; start a fresh run.`);
+    const ack = await child.steer(text);
+    const delivery = ack.delivery === "consumed by an extension, not delivered" ? ack.delivery : ack.delivered ? "delivered" : ack.delivery === "no reply yet, delivery unknown" ? ack.delivery : ack.accepted || ack.childAccepted ? "accepted but not confirmed" : "refused";
+    const warning = recordSteer(db, run, text, { transport: "rpc", ...ack, delivery });
+    if (delivery === "refused") {
+      return refuse(ack.error?.startsWith("Not sent:")
+        ? `Steer to Subagent ${run.id} was not sent: ${ack.error.slice("Not sent:".length).trim()}`
+        : `Subagent ${run.id} did not confirm steering acceptance: ${ack.error ?? "unconfirmed"}`);
+    }
+    const queuedGuidance = delivery === "accepted but not confirmed" && ack.queued && !ack.error
+      ? " It is queued in the child. pi delivers it at the child's next turn boundary unless the run ends first. The final state appears in the run's events and completion summary; do not resend."
+      : "";
+    return { content: `Message to child ${run.id}: ${delivery}.${delivery === "consumed by an extension, not delivered" ? " The input was consumed in the child, not delivered to the model." : ""}${queuedGuidance}${delivery === "no reply yet, delivery unknown" ? ack.error ? " The steer was not delivered and the run has ended. Start a fresh run if the instruction still matters." : " The steer was written and may still be delivered; do not resend." : ""}${ack.transformed ? " Child input transformed the text." : ""}${ack.error ? ` ${ack.error}` : ""}`, isError: false,
+      details: { ...ack, ...label, accepted: delivery !== "no reply yet, delivery unknown", delivered: ack.delivered === true, queued: ack.queued === true && !ack.error, delivery, recipientAcknowledged: false, ...(warning ? { warning } : {}) } as OwnedSteerReply };
+  } catch (error) {
+    return refuse(`message failed: ${String((error as Error)?.message ?? error)}`);
+  }
+}
+
 /** Peer transport resolves its route before persistence. Live RPC children use their owner's stdin directly. */
 export function makeMessageHandler(): (args: any, ctx: any) => Promise<{ content: string; isError: boolean; details: any }> {
   return async function messageHandler(args: any, ctx: any) {
-    let runLabel: { runId: string; runName?: string } | undefined;
-    const refuse = (error: string) => ({ content: `Message refused: ${error}`, isError: true,
-      details: { error, accepted: false, delivered: false, queued: false, delivery: "refused", recipientAcknowledged: false, ...runLabel } });
+    let runLabel: RunLabel | undefined;
+    const refuse = (error: string) => refusedSteer(error, runLabel);
     let remoteDb: Db | undefined;
     try {
       const to = typeof args.to === "string" ? args.to.trim() : "";
@@ -44,42 +115,18 @@ export function makeMessageHandler(): (args: any, ctx: any) => Promise<{ content
           if (matches.length === 0) return refuse(`Subagent ${route.run_id}'s launch record is unavailable; steering was not attempted.`);
         }
       }
-      let warning: string | undefined;
-      const recordSteer = (run: TargetRun, payload: any) => {
-        try { appendRunEvent(eventDb, { runId: run.id, sessionId: run.session_id, ts: Date.now(), type: "steer", summary: `Steer ${payload.delivery}: ${args.message}`, payload }); }
-        catch { warning = "The steer transport result is unchanged, but its run event could not be recorded."; }
-      };
       let destination = to;
       let run: TargetRun | undefined;
       if (matches.length > 1) return refuse(`Target '${to}' matches multiple subagent runs. Use a full run ID.`);
       if (matches.length === 1) {
         run = matches[0];
-        runLabel = { runId: run.id, ...(run.name?.trim() ? { runName: run.name } : {}) };
-        if (!isLocalRun(eventDb, run.id)) return refuse(`Subagent ${run.id} is history from another machine.`);
-        if (["done", "failed", "cancelled"].includes(run.status)) return refuse(`Subagent ${run.id} is ${run.status}. Messaging cannot resume it. Start a fresh run with the corrected brief.`);
-        if (run.status !== "running") return refuse(`Subagent ${run.id} is ${run.status}, not running. It cannot accept a steer.`);
-        if (run.child_mode !== "rpc") return refuse(`Subagent ${run.id} is a one-shot headless print-mode child. Messages cannot steer it. Cancel and confirm termination before starting a new run.`);
+        runLabel = labelFor(run);
+        if (run.session_id === ctx.sessionId) return await steerOwnedRun(run.id, args.message, { db: eventDb, sessionId: ctx.sessionId });
+        const blocked = runSteerBlock(eventDb, run);
+        if (blocked) return refuse(blocked);
         if (args.message.trimStart().startsWith("/")) {
-          const error = "Steer text starting with '/' can be expanded by the child as a skill or prompt template, or rejected as an extension command; RPC steer has no literal-text option. Rephrase so it does not start with '/'.";
-          recordSteer(run, { accepted: false, delivered: false, delivery: "refused", error });
-          return refuse(error);
-        }
-        if (run.session_id === ctx.sessionId) {
-          const child = getChild(ctx.sessionId, run.id);
-          if (!child?.steer) return refuse(`Subagent ${run.id} has no live RPC pipe in its owning session. It may have completed or been stopped; start a fresh run.`);
-          const ack = await child.steer(args.message);
-          const delivery = ack.delivery === "consumed by an extension, not delivered" ? ack.delivery : ack.delivered ? "delivered" : ack.delivery === "no reply yet, delivery unknown" ? ack.delivery : ack.accepted || ack.childAccepted ? "accepted but not confirmed" : "refused";
-          recordSteer(run, { transport: "rpc", ...ack, delivery });
-          if (delivery === "refused") {
-            return refuse(ack.error?.startsWith("Not sent:")
-              ? `Steer to Subagent ${run.id} was not sent: ${ack.error.slice("Not sent:".length).trim()}`
-              : `Subagent ${run.id} did not confirm steering acceptance: ${ack.error ?? "unconfirmed"}`);
-          }
-          const queuedGuidance = delivery === "accepted but not confirmed" && ack.queued && !ack.error
-            ? " It is queued in the child. pi delivers it at the child's next turn boundary unless the run ends first. The final state appears in the run's events and completion summary; do not resend."
-            : "";
-          return { content: `Message to child ${run.id}: ${delivery}.${delivery === "consumed by an extension, not delivered" ? " The input was consumed in the child, not delivered to the model." : ""}${queuedGuidance}${delivery === "no reply yet, delivery unknown" ? ack.error ? " The steer was not delivered and the run has ended. Start a fresh run if the instruction still matters." : " The steer was written and may still be delivered; do not resend." : ""}${ack.transformed ? " Child input transformed the text." : ""}${ack.error ? ` ${ack.error}` : ""}`, isError: false,
-            details: { ...ack, ...runLabel, accepted: delivery !== "no reply yet, delivery unknown", delivered: ack.delivered === true, queued: ack.queued === true && !ack.error, delivery, recipientAcknowledged: false, ...(warning ? { warning } : {}) } };
+          recordSteer(eventDb, run, args.message, { accepted: false, delivered: false, delivery: "refused", error: SLASH_REFUSAL });
+          return refuse(SLASH_REFUSAL);
         }
         if (!run.intercom_session) return refuse(`This run is owned by session ${run.session_id}; steer it from there, or check bundled intercom readiness and launch a new run.`);
         destination = run.intercom_session;
@@ -88,7 +135,7 @@ export function makeMessageHandler(): (args: any, ctx: any) => Promise<{ content
         to: destination, message: args.message, fromSession: ctx.sessionId,
         kind: args.kind, timeoutMs: args.timeoutMs, ephemeral: !!run,
       });
-      if (run) recordSteer(run, { transport: "intercom", ...res, accepted: res.acceptance.accepted, delivered: false, delivery: res.delivered ? "accepted but not confirmed" : res.deliveryState === "unknown" && !res.brokerRefused ? "no reply yet, delivery unknown" : "refused" });
+      const warning = run && recordSteer(eventDb, run, args.message, { transport: "intercom", ...res, accepted: res.acceptance.accepted, delivered: false, delivery: res.delivered ? "accepted but not confirmed" : res.deliveryState === "unknown" && !res.brokerRefused ? "no reply yet, delivery unknown" : "refused" });
       if (run && (res.timedOut || res.deliveryState === "unknown" && !res.brokerRefused)) return { content: `Message to child ${run.id}: no reply yet, delivery unknown. The steer may still be delivered; do not resend. ${res.error ?? ""}`, isError: false,
         details: { ...res, accepted: res.acceptance.accepted, delivered: false, delivery: "no reply yet, delivery unknown", ...runLabel, ...(warning ? { warning } : {}) } };
       if (run && res.delivered) return { content: `Message to child ${run.id}: accepted but not confirmed. Broker acceptance is not evidence of conversation entry.`, isError: false,

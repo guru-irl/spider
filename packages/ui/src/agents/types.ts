@@ -45,7 +45,7 @@ export interface RunSource {
 }
 
 export interface AgentActions {
-  message(runId: string): void | Promise<void>;
+  message(runId: string, text: string): unknown;
   interrupt(runId: string): void | Promise<void>;
   resume(runId: string): void | Promise<void>;
   follow(runId: string): void;

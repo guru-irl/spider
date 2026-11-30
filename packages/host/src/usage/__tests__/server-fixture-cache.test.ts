@@ -7,7 +7,14 @@ import { expect, test, vi } from 'vitest';
 const build = vi.hoisted(() => vi.fn<typeof import('vite').build>());
 vi.mock('vite', async importOriginal => {
   const actual = await importOriginal<typeof import('vite')>();
-  return { ...actual, build: build.mockImplementation(actual.build) };
+  return { ...actual, build: build.mockImplementation(async options => {
+    const outDir = options?.build?.outDir;
+    if (typeof outDir !== 'string') throw new Error('Missing fixture output directory');
+    const { writeFile } = await import('node:fs/promises');
+    const { join } = await import('node:path');
+    await writeFile(join(outDir, 'bundle.mjs'), `export const build = ${JSON.stringify(options?.define?.__SPIDER_BUILD__)};`);
+    return { output: [] } as Awaited<ReturnType<typeof actual.build>>;
+  }) };
 });
 
 test('usage process fixtures share one SSR build but own separate copies', async () => {

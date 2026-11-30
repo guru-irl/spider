@@ -6,7 +6,7 @@ import causeCodeSource from "./cause-codes.ts?raw";
 import helperErrorSource from "../../intercom/src/helper-errors.ts?raw";
 import fixtureGuardSource from "../../db-core/src/db.ts?raw";
 import localStateSource from "../../db-core/src/roam/local-state.ts?raw";
-import runtimeSource from "./runtime.ts?raw";
+import localIdentitySource from "./local-identity.ts?raw";
 import configSource from "./config.ts?raw";
 import machineIdSource from "./machine-id.ts?raw";
 import { DEFAULT_INTERCOM_LIMITS, DEFAULT_LIMITS } from "./contracts";
@@ -27,8 +27,6 @@ const guardStart = fixtureGuardSource.indexOf("function assertTestFixturePath");
 const guardEnd = fixtureGuardSource.indexOf("\nfunction isWindows", guardStart);
 const localStart = localStateSource.indexOf("const machine =");
 const localEnd = localStateSource.indexOf("\nfunction localValue", localStart);
-const identityStart = runtimeSource.indexOf("export function readLocalIdentity(");
-const identityEnd = runtimeSource.indexOf("/** This never creates a replacement identity", identityStart);
 const remoteConfig = configSource
   .replace('import { readFileSync } from "node:fs";', "")
   .replace('import { basename, isAbsolute, resolve } from "node:path";', "")
@@ -36,9 +34,14 @@ const remoteConfig = configSource
   .replace('import { isMachineId } from "./machine-id";', "")
   .replace('import type { IntercomConfig, IntercomConnectorRecipe, IntercomLimits, IntercomRoute, Limits, Peer, RoamConfig } from "./contracts";', "")
   .replace(/^export /gm, "");
-const remoteIdentity = runtimeSource.slice(identityStart, identityEnd);
-if ([pairStart, snapshotStart, publicationStart, publicationEnd, causeStart, causeEnd, guardStart, guardEnd, localStart, localEnd,
-  identityStart, identityEnd].some(offset => offset < 0) || identityEnd <= identityStart || remoteConfig.includes("import "))
+const remoteIdentity = localIdentitySource
+  .replace('import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from "node:fs";', "")
+  .replace('import { isAbsolute, join, resolve } from "node:path";', "")
+  .replace('import { parseConfig } from "./config";', "")
+  .replace('import type { RoamConfig } from "./contracts";', "")
+  .replace(/^export /gm, "");
+if ([pairStart, snapshotStart, publicationStart, publicationEnd, causeStart, causeEnd, guardStart, guardEnd, localStart, localEnd]
+  .some(offset => offset < 0) || remoteConfig.includes("import ") || remoteIdentity.includes("import "))
   throw new Error("Cannot assemble legacy pair inventory");
 
 export const BOOTSTRAP_LEGACY_PAIR_SCRIPT: string = `
@@ -57,6 +60,9 @@ return parseConfig;
 })();
 ${fixtureGuardSource.slice(guardStart, guardEnd)}
 ${remoteIdentity}
+function readLocalIdentity(root: string): RoamConfig {
+  return readLocalRoamIdentity(root, assertTestConfigPath);
+}
 ${helperErrorSource}
 ${causeCodeSource.slice(causeStart, causeEnd)}
 ${publicationSource.slice(publicationStart, publicationEnd)}

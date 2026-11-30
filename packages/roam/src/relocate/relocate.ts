@@ -121,7 +121,11 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
   stoppedPlacements: StoppedPlacementPorts;
   requireWorkspaceConfigCheck: true;
   queueSourceSync(machineId: string): void;
-}>, readiness?: Readiness, progress?: RelocateProgressObserver): Promise<SettledRelocateOutcome> {
+}>, readiness?: Readiness, observer?: RelocateProgressObserver): Promise<SettledRelocateOutcome> {
+  const progress: RelocateProgressObserver | undefined = observer && (event => {
+    try { observer(event); }
+    catch { /* Display progress is not part of relocation. */ }
+  });
   let home: RelocateHome | null = null;
   let moveId: RelocateId | null = null;
   let step: RelocateStep = "check";

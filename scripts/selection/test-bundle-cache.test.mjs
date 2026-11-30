@@ -76,6 +76,28 @@ test('separate recorder directories do not reuse each other’s fixture side eff
   }
 });
 
+test('the test-environment fingerprint is available before workers start', async () => {
+  const { cleanupLocalTestBundles, primeTestBundleFingerprint } = await import('../test-bundle-fixtures.mjs');
+  assert.equal(typeof primeTestBundleFingerprint, 'function');
+  const savedRun = process.env.SPIDER_HERDR_TEST_RUN_ID, savedCi = process.env.GITHUB_RUN_ID;
+  try {
+    delete process.env.GITHUB_RUN_ID;
+    process.env.SPIDER_HERDR_TEST_RUN_ID = randomUUID();
+    await primeTestBundleFingerprint();
+    const fixture = new URL('../test-bundle-fixtures.mjs', import.meta.url).href;
+    const script = `const h = await import(${JSON.stringify(fixture)}), { writeFile } = await import('node:fs/promises'), { join } = await import('node:path');
+      await h.cacheFixture({ ...await h.testBundleOptions('usage-ssr', 'probe'), build: out => writeFile(join(out, 'bundle'), 'complete') });`;
+    const env = { ...process.env, PATH: '/no-such-git', NODE_ENV: process.env.NODE_ENV || 'test', TEST: 'true', VITEST: 'true' };
+    execFileSync(process.execPath, ['--input-type=module', '-e', script], { env, stdio: 'pipe' });
+  } finally {
+    try { await cleanupLocalTestBundles(); }
+    finally {
+      if (savedRun === undefined) delete process.env.SPIDER_HERDR_TEST_RUN_ID; else process.env.SPIDER_HERDR_TEST_RUN_ID = savedRun;
+      if (savedCi === undefined) delete process.env.GITHUB_RUN_ID; else process.env.GITHUB_RUN_ID = savedCi;
+    }
+  }
+});
+
 test('an unchanged input returns the first completed build', async () => {
   assert.ok(existsSync(helper), 'the test-bundle cache helper exists');
   const { cachedBuild } = await import(helper.href);

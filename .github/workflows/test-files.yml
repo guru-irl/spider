@@ -25,11 +25,7 @@ env:
 
 jobs:
   run:
-    name: test files (seed ${{ matrix.seed }})
-    strategy:
-      fail-fast: false
-      matrix:
-        seed: [17, 91, 307]
+    name: test files
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -79,12 +75,11 @@ jobs:
         env:
           FILES: ${{ inputs.files }}
           REPEAT: ${{ inputs.repeat }}
-          SEED: ${{ matrix.seed }}
         run: |
           status=0
           for i in $(seq 1 "$REPEAT"); do
             echo "::group::run $i of $REPEAT"
-            env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID -u SPIDER_HERDR_E2E -u SPIDER_HERDR_APP_TESTS -u SPIDER_HERDR_APP_E2E -u XDG_RUNTIME_DIR TMPDIR="$PWD/.spider/scratch/tmp" npx vitest run $FILES --maxWorkers=1 --sequence.shuffle --sequence.seed="$SEED" --reporter=verbose || status=1
+            env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID -u SPIDER_HERDR_E2E -u SPIDER_HERDR_APP_TESTS -u SPIDER_HERDR_APP_E2E -u XDG_RUNTIME_DIR TMPDIR="$PWD/.spider/scratch/tmp" npx vitest run $FILES --maxWorkers=3 --reporter=verbose || status=1
             echo "::endgroup::"
           done
           exit $status

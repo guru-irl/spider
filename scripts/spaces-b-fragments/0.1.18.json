@@ -230,25 +230,25 @@
       "id": "b-move-imports",
       "file": "main.js",
       "anchor": "import { FEED_REFRESH_MS, createFeedReader, panelIpcArgv, parseSessionIpcReply } from \"./shared/feed.js\";",
-      "replacement": "import { FEED_REFRESH_MS, createFeedReader, panelIpcArgv, parseSessionIpcReply } from \"./shared/feed.js\";\nimport { createMoveDisplays, selectMoveRows } from \"./shared/move-progress.js\";\nimport { renderMoveRow, renderMoveStatus, withMoveDetail } from \"./move-rows.js\";\nconst MOVE_REFRESH_MS = 1000;"
+      "replacement": "import { FEED_REFRESH_MS, createFeedReader, panelIpcArgv, parseSessionIpcReply } from \"./shared/feed.js\";\nimport { createMoveDisplays, movePopupBounds, selectMoveRows } from \"./shared/move-progress.js\";\nimport { renderMoveRow, renderMoveStatus, withMoveDetail } from \"./move-rows.js\";\nconst MOVE_REFRESH_MS = 1000;\nconst moveFeedDue = view => Date.now() - (view.spiderReloadAt ?? -Infinity) >= (view.spiderMoveDisplays?.hasLive() ? MOVE_REFRESH_MS : FEED_REFRESH_MS);"
     },
     {
       "id": "b-move-feed-tick",
       "file": "main.js",
-      "anchor": "cx.timer.every(FEED_REFRESH_MS, cx => {\n        if (this.spiderClosed || this.spiderLoading) return;",
-      "replacement": "this.spiderMoveFeedTimer = cx.timer.every(MOVE_REFRESH_MS, cx => {\n        if (this.spiderClosed) return;\n        this.spiderMoveDisplays?.tick();\n        if (window()?.visible === false || this.spiderLoading) return;"
+      "anchor": "watchFeeds(cx);\n      cx.timer.every(FEED_REFRESH_MS, cx => {\n        if (this.spiderClosed || this.spiderLoading) return;",
+      "replacement": "this.spiderMoveDisplays = createMoveDisplays({ shared, setShared, openOverlay, closeOverlay, sessionStorage: globalThis.window.sessionStorage,\n        getBounds: () => movePopupBounds(globalThis.window.viewport_size(), layout(), herdr.settings().zoom), platform: () => window()?.platform });\n      this.spiderMoveDisplays.tick();\n      watchFeeds(cx);\n      this.spiderMoveFeedTimer = cx.timer.every(MOVE_REFRESH_MS, cx => {\n        if (this.spiderClosed) return;\n        this.spiderMoveDisplays.tick();\n        if (window()?.visible === false || this.spiderLoading || !moveFeedDue(this)) return;"
     },
     {
       "id": "b-move-feed-interval",
       "file": "main.js",
       "anchor": "Date.now() - (this.spiderReloadAt ?? -Infinity) < FEED_REFRESH_MS",
-      "replacement": "Date.now() - (this.spiderReloadAt ?? -Infinity) < (this.spiderMoveDisplays ? MOVE_REFRESH_MS : FEED_REFRESH_MS)"
+      "replacement": "!moveFeedDue(this)"
     },
     {
       "id": "b-move-feed-observe",
       "file": "main.js",
       "anchor": "this.spiderFeeds = loaded.feeds;",
-      "replacement": "this.spiderFeeds = loaded.feeds;\n      if (loaded.moves !== undefined) this.spiderMoveDisplays ??= createMoveDisplays({ shared, setShared, openOverlay, closeOverlay });\n      this.spiderMoveDisplays?.observe(loaded.moves, loaded.feeds);"
+      "replacement": "this.spiderFeeds = loaded.feeds;\n      this.spiderMoveDisplays?.observe(loaded.moves, loaded.feeds);"
     },
     {
       "id": "b-move-sidebar-compact",

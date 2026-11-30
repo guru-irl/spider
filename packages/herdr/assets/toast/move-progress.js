@@ -2,23 +2,25 @@
 // Copyright (c) 2026 Gurupungav Narayanan
 import { div } from 'gpui-kit';
 import { h_flex, v_flex } from 'gpui-base';
-import { closeOverlay, shared } from 'herdr';
-import { MOVE_DISPLAYS_KEY } from './shared/move-progress.js';
+import { closeOverlay, setShared, shared } from 'herdr';
+import { dismissMoveToast, MOVE_POPUPS_KEY } from './shared/move-progress.js';
 
 const mono = 'CaskaydiaCove Nerd Font';
 const CHECKLIST_MIN_WIDTH = 200;
 
 export function renderMoveToast(props, theme, width = 336) {
-  const { sessionId, requestId } = props.moveDisplay;
-  const displays = shared(MOVE_DISPLAYS_KEY);
-  const view = displays && Object.hasOwn(displays, sessionId) ? displays[sessionId] : null;
+  const { requestId } = props.moveDisplay;
+  const popups = shared(MOVE_POPUPS_KEY);
+  const view = popups && Object.hasOwn(popups, props.overlay) ? popups[props.overlay] : null;
   if (!view || view.requestId !== requestId) return div();
+  const cardWidth = props.moveDisplay.width ?? 336;
+  width = Math.min(width, cardWidth);
   const compact = width < CHECKLIST_MIN_WIDTH;
   const showClock = view.elapsed && !compact && !view.title.endsWith(` · ${view.elapsed}`);
   const line = (text, color = theme.muted) => div().min_w(0).text_size(12).text_color(color).whitespace_normal().child(text);
   const step = () => line(view.stepDetail).pl(compact ? 0 : 14).text_size(11);
-  const dismiss = (_event, cx) => { cx.stop_propagation(); closeOverlay(props.overlay); };
-  return v_flex().id('spider-move-toast').w(336).max_w_full().min_w(0).px(10).py(7).gap(4)
+  const dismiss = (_event, cx) => { cx.stop_propagation(); dismissMoveToast(props.overlay, shared, setShared, closeOverlay); };
+  return v_flex().id('spider-move-toast').w(cardWidth).max_w_full().min_w(0).h_full().overflow_y_scroll().px(10).py(7).gap(4)
     .rounded(0).border_1().border_color(theme.border ?? '#45454d').bg(theme.popover).font_family(mono)
     .child(h_flex().min_w(0).items_center().gap(6)
       .child(line(view.title, theme.foreground).flex_1().font_semibold())

@@ -25,6 +25,18 @@ const finished = (outcome: string, changes: Record<string, unknown> = {}) => ({
   state: 'settled', outcome, finishedAt: updatedAt, phase: outcome === 'failed' ? 'copying' : 'done', ...changes,
 });
 const running = (machineLabel: string) => ({ state: 'running', machineLabel, homeEpoch: 5 });
+const retryId = '99999999-9999-4999-8999-999999999999';
+const queued = { state: 'queued', moveId: null, startedAt: null, phase: null, phaseStartedAt: null,
+  elapsedMs: null, completedPhases: [] };
+const alreadyHome = { state: 'settled', sourceLabel: 'Build box', phase: 'starting', completedPhases: [],
+  startedAt: updatedAt - 3000, phaseStartedAt: updatedAt - 1000, elapsedMs: 3000, outcome: null,
+  availability: running('Build box') };
+const arrived = finished('relocated', { elapsedMs: 28_000, availability: running('Build box'), revision: 15 });
+const reopen = { state: 'failed', reasonCode: 'presentation-failed', message: 'A raw hub error must not appear.' };
+const failed = finished('failed', { reasonCode: 'transfer-failed' });
+function dismiss(card: Element) {
+  node(card, 'spider-move-dismiss').events.on_click(null, { stop_propagation() {} });
+}
 
 it('stages the move branch and its dependencies with the verified 0.1.18 toast clone', async () => {
   const home = fileURLToPath(new URL('./fixtures/herdr-0.1.18', import.meta.url));
@@ -53,39 +65,57 @@ it('lets the validated move display take precedence over the machine and local s
   expect(elements(pill).some(el => el.styles.frames)).toBe(false);
 });
 
-function displayFixture() {
+type Popup = { mod: string; kind: string; props: object; at: { x: number; y: number }; width: number; height: number; key: string };
+
+function displayFixture(platform = 'macos') {
   let now = updatedAt, nextOverlay = 1;
-  const dialogs = new Map<string, { mod: string; kind: string; props: object }>();
+  const dialogs = new Map<string, Popup>();
   const sharedState = new Map<string, any>();
   const shared = (key: string) => sharedState.get(key);
   const closeOverlay = (id: string) => { dialogs.delete(id); };
-  const overlay = (spec: { mod: string; kind: string; props: object }) => {
+  const overlay = (spec: Popup) => {
     const id = `overlay-${nextOverlay++}`; dialogs.set(id, spec); return id;
   };
-  const progress = load('shared/move-progress.js', {}, '{ MOVE_DISPLAYS_KEY, createMoveDisplays, selectMoveRows }');
-  const displays = progress.createMoveDisplays({ shared, setShared: (key: string, value: any) => sharedState.set(key, value), openOverlay: overlay, closeOverlay });
+  const progress = load('shared/move-progress.js', {}, '{ MOVE_DISPLAYS_KEY, MOVE_POPUPS_KEY, createMoveDisplays, dismissMoveToast, movePopupBounds, selectMoveRows }');
+  const setShared = (key: string, value: any) => sharedState.set(key, value);
+  const saved = new Map<string, string>();
+  const sessionStorage = { getItem: (key: string) => saved.get(key) ?? null, setItem: (key: string, value: string) => saved.set(key, value), removeItem: (key: string) => saved.delete(key) };
+  const layout = { id: 'root', type: 'row', divider: { width: 1 }, children: [
+    { id: 'sidebar', size: { px: 268 } },
+    { id: 'work', type: 'column', children: [
+      { id: 'tabs', size: { px: 42 } },
+      { id: 'work-body', type: 'row', padding: 8, gap: 8, children: [{ id: 'main' }, { id: 'panel', size: { px: 368 } }] },
+      { id: 'status', size: { px: 28 } },
+    ] },
+  ] };
+  const viewport = { width: 1440, height: 900 };
+  const create = () => progress.createMoveDisplays({ shared, setShared, openOverlay: overlay, closeOverlay, sessionStorage,
+    getBounds: () => progress.movePopupBounds(viewport, layout, 1), platform: () => platform });
+  let displays = create();
   const machinePill = load('pane/machine.js', scope, 'renderMachinePill');
   const agentRows = load('agents/move-rows.js', scope, '{ renderMoveStatus, renderMoveRow }');
-  const toast = load('toast/move-progress.js', { ...scope, ...progress, shared, closeOverlay }, 'renderMoveToast');
+  const toast = load('toast/move-progress.js', { ...scope, ...progress, shared, setShared, closeOverlay }, 'renderMoveToast');
   const feedOwner = { sessionId, owner: { name: 'spiderman' } };
   return {
-    dialogs, displays,
-    read: () => shared(progress.MOVE_DISPLAYS_KEY),
-    selectRows: (list: any[], parked: any[], terminals: any[]) => progress.selectMoveRows(list, parked, terminals, shared(progress.MOVE_DISPLAYS_KEY)),
+    dialogs, viewport, reload() { displays = create(); },
+    selectRows: (list: any[], parked: any[], terminals: any[]) => progress.selectMoveRows(list, parked, terminals, displays.value()),
     async observe(changes: Record<string, unknown> = {}) {
       const active = changes.state === undefined || changes.state === 'active';
       const record = moveRecord({ elapsedMs: 12_300, ...(active ? {} : { step: undefined, stepStartedAt: undefined }), ...changes });
       const reader = moveReader([{ moves: { [sessionId]: record } }]);
       displays.observe((await reader.read()).moves, [feedOwner], now);
     },
+    async snapshot(moves: unknown) {
+      displays.observe((await moveReader([{ moves }]).read()).moves, [feedOwner], now);
+    },
     tick(at: number) { now = at; displays.tick(now); },
-    toast: (width = 336) => {
-      const [id, spec] = [...dialogs][0]!;
+    toast: (width = 336, at = 0) => {
+      const [id, spec] = [...dialogs][at]!;
       expect(spec).toMatchObject({ mod: 'spider-toast', kind: 'window' });
       return toast({ overlay: id, ...spec.props }, palette, width) as Element;
     },
     pill: (label = 'Laptop', feedback: object | null = null) => machinePill({ label, known: true }, palette, 'CaskaydiaCove Nerd Font', {
-      header: { address: 't1', labels }, pane: 'p1', host: { shared: (key: string) => key.startsWith('spider.agent-roam:') ? feedback : shared(key) },
+      header: { address: 't1', labels }, pane: 'p1', host: { shared: (key: string) => key.startsWith('spider.agent-roam:') ? feedback : shared(key), openOverlay: overlay },
     }) as Element,
     sidebar: (compact = false, width = compact ? 120 : 268) => agentRows.renderMoveRow(shared(progress.MOVE_DISPLAYS_KEY)[sessionId], palette, compact, width) as Element,
   };
@@ -219,4 +249,146 @@ it('projects one sidebar row across the owner gap and prefers a live presentatio
   const arrived = h.selectRows([old, newOwner], [], []);
   expect(arrived.list).toEqual([newOwner]);
   expect(arrived.missing).toEqual([]);
+});
+
+
+it('keeps an active status when moves is absent or invalid, then clears it when a valid snapshot drops it', async () => {
+  const h = displayFixture(); await h.observe();
+  await h.snapshot(undefined);
+  expect(text(h.pill())).toEqual(['Copying · 12 s']);
+  await h.snapshot({ [sessionId]: { invalid: true } });
+  h.tick(updatedAt + 10_000);
+  expect(text(h.pill())).toEqual(['Status unavailable']);
+  await h.snapshot({});
+  expect(h.dialogs.size).toBe(0);
+  expect(text(h.pill())).toEqual(['Laptop']);
+  expect(h.pill().events.on_click).toBeTypeOf('function');
+  expect(h.selectRows([], [], []).missing).toEqual([]);
+});
+
+it.each([failed, finished('undone')])('removes a dropped $outcome from the sidebar and pill', async result => {
+  const h = displayFixture(); await h.observe(result);
+  expect(h.selectRows([], [], []).missing).toHaveLength(1);
+  await h.snapshot({});
+  expect(h.dialogs.size).toBe(0);
+  expect(text(h.pill())).toEqual(['Laptop']);
+  expect(h.selectRows([], [], []).missing).toEqual([]);
+});
+
+it.each([failed, finished('undone')])('clears a dismissed $outcome while the hub still lists it', async result => {
+  const h = displayFixture(); await h.observe(result);
+  dismiss(h.toast()); h.tick(updatedAt + 1000);
+  await h.observe({ ...result, revision: 15 });
+  expect(h.dialogs.size).toBe(0);
+  expect(text(h.pill())).toEqual(['Laptop']);
+  expect(h.pill().events.on_click).toBeTypeOf('function');
+  expect(h.selectRows([], [], []).missing).toEqual([]);
+});
+
+it('shows an already-home result without a checklist or a moving row or pill', async () => {
+  const h = displayFixture(); await h.observe(alreadyHome);
+  expect(text(h.toast())).toEqual(['spiderman is already on Build box', '×']);
+  expect(text(h.pill('Build box'))).toEqual(['Build box']);
+  expect(h.pill('Build box').events.on_click).toBeTypeOf('function');
+  expect(h.selectRows([], [], []).missing).toEqual([]);
+  h.tick(updatedAt + 5999);
+  expect(h.dialogs.size).toBe(1);
+  h.tick(updatedAt + 10_000);
+  expect(h.dialogs.size).toBe(0);
+  expect(text(h.pill('Build box'))).toEqual(['Build box']);
+});
+
+it.each([['macos', 'Cmd-P'], ['linux', 'Ctrl-P']])('shows the local reopen copy on %s and keeps it until dismissed', async (platform, key) => {
+  const h = displayFixture(platform); await h.observe({ ...arrived, presentation: reopen });
+  const expected = `Couldn't open it in this tab. Press ${key} and choose the session to open it.`;
+  expect(text(h.toast())).toEqual(['spiderman is now on Build box · 28 s', '×', expected]);
+  h.tick(updatedAt + 60_000);
+  expect(text(h.toast())).toContain(expected);
+  dismiss(h.toast()); h.tick(updatedAt + 61_000);
+  await h.observe({ ...arrived, revision: 16, presentation: reopen });
+  expect(h.dialogs.size).toBe(0);
+});
+
+it('reopens an expired arrival once when the presentation failure arrives later', async () => {
+  const h = displayFixture(); await h.observe(arrived);
+  const first = [...h.dialogs.keys()][0];
+  h.tick(updatedAt + 7000);
+  expect(h.dialogs.size).toBe(0);
+  // The helper adds the receipt without changing the hub's revision.
+  await h.observe({ ...arrived, presentation: reopen });
+  expect([...h.dialogs.keys()]).not.toContain(first);
+  expect(h.dialogs.size).toBe(1);
+  expect(text(h.toast())).toContain("Couldn't open it in this tab. Press Cmd-P and choose the session to open it.");
+  dismiss(h.toast()); h.tick(updatedAt + 8000);
+  await h.observe({ ...arrived, revision: 17, presentation: reopen });
+  expect(h.dialogs.size).toBe(0);
+});
+
+it('updates an open arrival in place and keeps the hint if the helper omits the receipt later', async () => {
+  const h = displayFixture(); await h.observe(arrived);
+  const ids = [...h.dialogs.keys()];
+  await h.observe({ ...arrived, presentation: reopen });
+  h.tick(updatedAt + 7000);
+  await h.observe({ ...arrived, revision: 16 });
+  expect([...h.dialogs.keys()]).toEqual(ids);
+  expect(text(h.toast())).toContain("Couldn't open it in this tab. Press Cmd-P and choose the session to open it.");
+});
+
+it('keeps queued moves queued without a heartbeat', async () => {
+  const h = displayFixture(); await h.observe(queued);
+  h.tick(updatedAt + 60_000);
+  expect(text(h.toast())).toContain('Waiting to move');
+  expect(text(h.pill())).toEqual(['Waiting to move']);
+});
+
+it.each([
+  [failed, 'Copy to Build box failed.', false],
+  [finished('undone'), 'The move was reversed.', false],
+  [arrived, 'spiderman is now on Build box · 28 s', true],
+  [{ ...arrived, presentation: reopen }, "Couldn't open it in this tab. Press Cmd-P and choose the session to open it.", false],
+] as const)('leaves the previous $outcome popup in place when a retry takes over', async (result, previousText, expires) => {
+  const h = displayFixture(); await h.observe(result);
+  const [previousId] = h.dialogs.keys();
+  await h.observe({ ...queued, requestId: retryId, revision: 1 });
+  expect(text(h.pill())).toEqual(['Waiting to move']);
+  expect(text(h.sidebar())).toContain('Waiting to move');
+  expect(h.dialogs.size).toBe(2);
+  expect(text(h.toast())).toContain(previousText);
+  expect(text(h.toast(336, 1))).toContain('Waiting to move');
+  expect(new Set([...h.dialogs.values()].map(spec => spec.key)).size).toBe(2);
+  h.tick(updatedAt + 6000);
+  if (!expires) { expect(h.dialogs.has(previousId!)).toBe(true); dismiss(h.toast()); h.tick(updatedAt + 7000); }
+  expect(h.dialogs.has(previousId!)).toBe(false);
+  expect(text(h.pill())).toEqual(['Waiting to move']);
+});
+
+it('opens concurrent cards at the bottom right of the workspace, inset from the panel', async () => {
+  const h = displayFixture();
+  await h.snapshot({ [sessionId]: moveRecord(), 'session-2': moveRecord({ sessionId: 'session-2', requestId: retryId }) });
+  const [first, second] = [...h.dialogs.values()];
+  expect(first?.key).toBe('spider-move:session-1');
+  expect(second?.key).toBe('spider-move:session-2');
+  expect(first!.at.x + first!.width).toBe(1440 - 8 - 368 - 8 - 16);
+  expect(first!.at.y + first!.height).toBe(900 - 28 - 8 - 16);
+  expect(second!.at.y + second!.height + 8).toBe(first!.at.y);
+  expect(second!.at.x).toBe(first!.at.x);
+  expect(second!.at.y).toBeGreaterThan(42);
+});
+
+it('keeps the row without opening a card if neither sidebar leaves room for it', async () => {
+  const h = displayFixture(); h.viewport.width = 750;
+  await h.observe();
+  expect(h.dialogs.size).toBe(0);
+  expect(text(h.sidebar())).toContain('Copying · 12 s');
+});
+
+it.each(['open', 'dismissed'])('does not duplicate a %s failure after the sidebar hot-reloads', async mode => {
+  const h = displayFixture(); await h.observe(failed);
+  if (mode === 'dismissed') dismiss(h.toast());
+  const ids = [...h.dialogs.keys()];
+  h.reload();
+  await h.observe({ ...failed, revision: 15 });
+  expect([...h.dialogs.keys()]).toEqual(ids);
+  if (mode === 'open') expect(text(h.toast())).toContain('Copy to Build box failed.');
+  else expect(text(h.pill())).toEqual(['Laptop']);
 });

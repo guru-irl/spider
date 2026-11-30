@@ -35,6 +35,12 @@ function remove(peer: Pick<Peer, "alias" | "machineId">, { id = REMOVE, yes = tr
 } = {}) {
   return invoke(["remove", peer.alias, "--from", peer.machineId, ...(id ? ["--operation-id", id] : []), ...(yes ? ["--yes"] : [])], confirmation);
 }
+async function removeText(peer: Pick<Peer, "alias" | "machineId">) {
+  const err: string[] = [];
+  const code = await main(["roam", "remove", peer.alias, "--from", peer.machineId, "--yes"],
+    { out: () => {}, err: chunk => err.push(chunk) });
+  return { code, stderr: err.join("") };
+}
 async function forget(peer: Peer) {
   expect((await command("forget", peer.alias, "--confirm", `destroyed ${peer.machineId}`)).result)
     .toMatchObject({ code: 0, reason: "machine-forgotten" });
@@ -184,10 +190,18 @@ it("does not borrow an ID reserved before a provision actually begins", async ()
   expect(state(f)).toEqual(before);
 });
 
-it("rejects malformed arguments without touching the hub", async () => {
-  const { f, peer } = await enrolled();
+it.each([
+  { name: "a malformed UUID", flags: ["--from", "not-a-uuid", "--yes"] },
+  { name: "missing --from", flags: ["--yes"] },
+  { name: "missing --from value", flags: ["--from"] },
+  { name: "duplicate --from", flags: ["--from", OTHER, "--from", OTHER] },
+  { name: "duplicate --operation-id", flags: ["--from", OTHER, "--operation-id", REMOVE, "--operation-id", REMOVE] },
+  { name: "duplicate --yes", flags: ["--from", OTHER, "--yes", "--yes"] },
+  { name: "an unknown flag", flags: ["--from", OTHER, "--not-a-flag"] },
+])("rejects $name without touching the hub", async ({ flags }) => {
+  const f = enrollmentFixture(true);
   const before = state(f);
-  expect((await command("remove", peer.alias, "--from", "not-a-uuid", "--yes")).result).toMatchObject({ code: 2, reason: "invalid-arguments" });
+  expect(await command("remove", f.peer.alias, ...flags)).toMatchObject({ code: 2, result: { code: 2, reason: "invalid-arguments" } });
   expect(state(f)).toEqual(before);
 });
 
@@ -197,6 +211,8 @@ it("checks the exact case and from UUID before reading revocation", async () => 
   for (const request of [{ ...peer, alias: peer.alias.toUpperCase() }, { ...peer, machineId: OTHER }]) {
     expect((await remove(request)).result).toMatchObject({ code: 1, reason: "peer-mismatch" });
   }
+  expect(await removeText({ ...peer, machineId: OTHER })).toMatchObject({ code: 1,
+    stderr: expect.stringMatching(/^peer-mismatch\. .*spider roam status.*alias and UUID[^\n]*\n$/) });
   expect(state(f)).toEqual(before);
 });
 
@@ -204,6 +220,8 @@ it("refuses peer-not-revoked when forget was skipped", async () => {
   const { f, peer } = await enrolled({ forgotten: false });
   const before = state(f);
   expect((await remove(peer)).result).toMatchObject({ code: 1, reason: "peer-not-revoked" });
+  expect(await removeText(peer)).toMatchObject({ code: 1, stderr: expect.stringContaining(
+    `spider roam forget ${peer.machineId} --confirm "destroyed ${peer.machineId}"\n`) });
   expect(readPeerRevocation(f.root, peer.machineId)).toBe(false);
   expect(state(f)).toEqual(before);
 });
@@ -213,6 +231,8 @@ it.each(["running", "stopped", null] as const)("refuses peer-has-homes for a raw
   addHome(f, peer.machineId, homeState);
   const before = state(f);
   expect((await remove(peer)).result).toMatchObject({ code: 1, reason: "peer-has-homes" });
+  expect(await removeText(peer)).toMatchObject({ code: 1,
+    stderr: expect.stringMatching(/^peer-has-homes\. .*spider roam status.*homes[^\n]*\n$/) });
   expect(state(f)).toEqual(before);
 });
 
@@ -234,6 +254,8 @@ it("treats a readable but unattributed operation as involving the peer", async (
   f.journal.begin({ id: "pending-import", kind: "artifact-transfer", machineId: HUB, expectedEpoch: null, args: {} });
   const before = state(f);
   expect((await remove(peer)).result).toMatchObject({ code: 1, reason: "peer-operation-incomplete" });
+  expect(await removeText(peer)).toMatchObject({ code: 1,
+    stderr: expect.stringMatching(/^peer-operation-incomplete\. .*spider roam status.*unfinished work[^\n]*\n$/) });
   expect(state(f)).toEqual(before);
 });
 
@@ -242,6 +264,8 @@ it("refuses peer-move-in-flight for a hub move before the home changes", async (
   f.journal.begin({ id: MOVE, kind: "relocate-v0", machineId: HUB, expectedEpoch: 1, args: {} });
   const before = state(f);
   expect((await remove(peer)).result).toMatchObject({ code: 1, reason: "peer-move-in-flight" });
+  expect(await removeText(peer)).toMatchObject({ code: 1,
+    stderr: expect.stringMatching(/^peer-move-in-flight\. .*move.*finish[^\n]*\n$/) });
   expect(state(f)).toEqual(before);
 });
 
@@ -332,10 +356,10 @@ it("declines without journaling and allows a later confirmation of the same ID",
   expectRemoved(await remove(peer, { yes: false, confirmation: async () => "yes" }), peer);
 });
 
-it("requires provision-consent-required without a TTY or --yes", async () => {
+it("uses a removal-specific reason for missing consent without a TTY or --yes", async () => {
   const { f, peer } = await enrolled();
   const before = state(f);
-  expect((await remove(peer, { yes: false })).result).toMatchObject({ code: 1, reason: "provision-consent-required" });
+  expect((await remove(peer, { yes: false })).result).toMatchObject({ code: 1, reason: "remove-consent-required" });
   expect(state(f)).toEqual(before);
 });
 

@@ -80,6 +80,10 @@ it("reports real cached status and leaves stores, sidecars, journal and config u
       logBytes: expectedLogBytes, versionBytes: expectedVersionBytes }));
     expect(status.warnings).toContainEqual({ machineId: BOX, kind: "unreachable" });
     expect(status.suspensions).toContainEqual({ machineId: BOX, sessionId: "session-a", epoch: 3 });
+    out.length = 0;
+    expect(await main(["roam", "status"], { out: text => out.push(text), err: text => err.push(text) })).toBe(0);
+    expect(out.join("")).toContain(`Peer box-1.invalid (${BOX}): connected`);
+    expect(err).toEqual([]);
     expect(snapshot(root)).toEqual(before);
   } finally { project.close(); global.close(); }
 }, 5000);

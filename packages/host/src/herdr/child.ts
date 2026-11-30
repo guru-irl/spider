@@ -203,32 +203,37 @@ export function mountChildHerdr(pi: ExtensionAPI, options: HostHerdrOptions, job
     onMachineAvailable: listener => need(client).onMachineAvailable(listener) });
   offs.push(registrationPi.on('session_shutdown', async () => { await closeResources(); await presence.remove(identity); context = null; }));
   // Active children read hc; inactive children retain their parent's read-only policy.
-  const transportPolicy = createTransportPolicy(createSshPolicyReader(async () => {
+  const readSnapshot = async (probeOnFailure: boolean) => {
     if (!owner) return inheritedDescriptor ? readMachineSnapshot(inheritedDescriptor) : null;
     const terminal = need(owner).terminal;
     let machines: Awaited<ReturnType<HcClient['machines']>>;
     try { machines = await hc.machines(); }
     catch {
-      await probeCore();
+      if (probeOnFailure) await probeCore();
       return inheritedDescriptor ? readMachineSnapshot(inheritedDescriptor) : null;
     }
     const snapshot: MachineSnapshot = { version: 1, identity: terminal, fetchedAt: Date.now(), machines: machines.map(machine => ({ id: machine.id, name: machine.name, targets: [...new Set([machine.name, ...machine.aliases, ...(need(config).machines.find(m => m.name === machine.name)?.aliases ?? [])])] })) };
     return snapshot;
-  }), () => process.env);
-  const withCause = async (decision: ReturnType<typeof transportPolicy.checkShell>) => {
-    const result = await decision;
-    return result.kind === 'refuse' && !owner ? { ...result, reason: `${inactiveHerdrGuardNotice(inactiveReason)} ${result.reason}` } : result;
   };
-  const policy = { checkArgv: (argv: readonly string[]) => withCause(transportPolicy.checkArgv(argv)), checkShell: (code: string) => withCause(transportPolicy.checkShell(code)) };
-  const routing: RoutingPorts = { policy, environmentPolicy: env => environment(env), currentOwner: () => owner, createBashTool, createLocalBashOperations,
+  const makePolicy = (probeOnFailure: boolean) => {
+    const transportPolicy = createTransportPolicy(createSshPolicyReader(() => readSnapshot(probeOnFailure)), () => process.env);
+    const withCause = async (decision: ReturnType<typeof transportPolicy.checkShell>) => {
+      const result = await decision;
+      return result.kind === 'refuse' && !owner ? { ...result, reason: `${inactiveHerdrGuardNotice(inactiveReason)} ${result.reason}` } : result;
+    };
+    return { checkArgv: (argv: readonly string[]) => withCause(transportPolicy.checkArgv(argv)), checkShell: (code: string) => withCause(transportPolicy.checkShell(code)) };
+  };
+  const routing: RoutingPorts = { policy: makePolicy(true), environmentPolicy: env => environment(env), currentOwner: () => owner, createBashTool, createLocalBashOperations,
     enabled: () => Boolean(owner || inheritedDescriptor), readShellFile: async (file, on) => on ? need(remoteFiles).read(file, on as MachineName) : readFile(resolve(context?.cwd ?? process.cwd(), file), 'utf8'),
   };
+  const localRouting: RoutingPorts = { ...routing, policy: makePolicy(false) };
   return { owner: () => owner, enabled: () => Boolean(owner && config && config.enabled !== false), queueNotification: () => false, findKillJobs: id => findOwnedKillJobs(id, need(owner), jobJournalRoot(need(config).globalRoot)), killJob: id => killOwnedJob(id, need(owner), hc, need(config).machines, jobJournalRoot(need(config).globalRoot), remote), execution: () => ({ ...(owner ? { owner } : {}), ...(remote ? { remote } : {}), ...(!remote ? { remoteUnavailableReason: remoteUnavailableReason ?? HERDR_NOTICES.remoteDisabled.text } : {}), environmentPolicy: env => environment(env) }), guard: async event => {
-      await probeCore();
+      const on = event.input.on !== undefined;
+      if (on) await probeCore();
       if (!coreLost && !remote && remoteUnavailableReason && event.input.on !== undefined) return { block: true, reason: remoteUnavailableReason };
       if (!owner && event.input.on !== undefined) return { block: true, reason: coreLost ? HERDR_NOTICES.childCoreLost.text : HERDR_NOTICES.remoteDisabled.text };
-      const refusal = await guardHerdrToolCall(event, routing);
-      if (refusal) await probeCore();
+      const refusal = await guardHerdrToolCall(event, on ? routing : localRouting);
+      if (refusal && on) await probeCore();
       if (coreLost) return event.input.on !== undefined ? { block: true, reason: HERDR_NOTICES.childCoreLost.text } : undefined;
       return refusal;
     },

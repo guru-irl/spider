@@ -7,8 +7,10 @@ import { resolve, join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
+import { setTimeout as delay } from 'node:timers/promises';
 import { resetProcessStartTimeForTests } from '../../../subagents/src/process-identity.js';
 import { createHerdrHarness } from '../../../herdr/src/__tests__/testutil.js';
+import * as liveness from '../../../herdr/src/client/liveness.js';
 import { runtimeInstallPath, setupHerdr, standardHerdrConfigPath } from '../../../herdr/src/setup/installer.js';
 import { createMachineCache } from '../../../herdr/src/ssh/cache.js';
 import { createExecutionEnvironmentPolicy, installSshShim, sshShimDirectory } from '../../../herdr/src/ssh/shim.js';
@@ -117,6 +119,72 @@ it('a child outside Herdr keeps inherited managed-destination enforcement on eve
   } finally { await f.close(); }
 }, 30000);
 
+it('a child local read does not wait for an in-flight core probe', async () => {
+  const f = await childFixture();
+  let release: ((live: boolean) => void) | undefined;
+  let earlier: Promise<unknown> | undefined;
+  let local: Promise<unknown> | undefined;
+  try {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const mount = f.mount(); await f.emit('session_start'); expect(mount.enabled()).toBe(true);
+    let started!: () => void;
+    const probing = new Promise<void>(resolve => { started = resolve; });
+    vi.spyOn(liveness, 'isCoreAvailable').mockImplementationOnce(() => new Promise(resolve => { release = resolve; started(); }));
+    earlier = mount.guard({ toolName: 'spider', input: { action: 'exec', on: 'remote.invalid', language: 'shell', code: 'true' } });
+    await probing;
+    local = mount.guard({ toolName: 'read', input: { path: 'example.txt' } });
+    const result = await Promise.race([local, delay(500).then(() => 'waited for the probe')]);
+    expect(result).toBeUndefined();
+  } finally {
+    release?.(true); await earlier; await local;
+    await f.close(); vi.useRealTimers();
+  }
+}, 30000);
+
+it('a child local SSH refusal does not wait for a probe when inventory fails', async () => {
+  const f = await childFixture();
+  let release: ((live: boolean) => void) | undefined;
+  let earlier: Promise<unknown> | undefined;
+  let local: Promise<unknown> | undefined;
+  try {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const mount = f.mount(); await f.emit('session_start'); expect(mount.enabled()).toBe(true);
+    let started!: () => void;
+    const probing = new Promise<void>(resolve => { started = resolve; });
+    vi.spyOn(liveness, 'isCoreAvailable').mockImplementationOnce(() => new Promise(resolve => { release = resolve; started(); }));
+    earlier = mount.guard({ toolName: 'spider', input: { action: 'exec', on: 'remote.invalid', language: 'shell', code: 'true' } });
+    await probing;
+    await f.h.scenario({ steps: [{ argvPrefix: ['machine', 'ls'], stderr: 'inventory unavailable', exitCode: 1 }] });
+    local = mount.guard({ toolName: 'bash', input: { command: 'ssh managed.invalid true' } });
+    const result = await Promise.race([local, delay(500).then(() => 'waited for the probe')]);
+    expect(result).toMatchObject({ block: true, reason: expect.stringContaining('on:remote.invalid') });
+  } finally {
+    release?.(true); await earlier; await local;
+    await f.h.scenario({}); await f.close(); vi.useRealTimers();
+  }
+}, 30000);
+
+it('a child remote call still waits for an in-flight core probe', async () => {
+  const f = await childFixture();
+  let release: ((live: boolean) => void) | undefined;
+  let earlier: Promise<unknown> | undefined;
+  let later: Promise<unknown> | undefined;
+  try {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const mount = f.mount(); await f.emit('session_start'); expect(mount.enabled()).toBe(true);
+    let started!: () => void;
+    const probing = new Promise<void>(resolve => { started = resolve; });
+    vi.spyOn(liveness, 'isCoreAvailable').mockImplementationOnce(() => new Promise(resolve => { release = resolve; started(); }));
+    const call = { toolName: 'spider', input: { action: 'exec', on: 'remote.invalid', language: 'shell', code: 'true' } };
+    earlier = mount.guard(call); await probing;
+    later = mount.guard(call);
+    expect(await Promise.race([later.then(() => 'finished'), delay(500).then(() => 'waiting')])).toBe('waiting');
+  } finally {
+    release?.(true); await earlier; await later;
+    await f.close(); vi.useRealTimers();
+  }
+}, 30000);
+
 async function proveCoreLoss(mode: 'fake' | 'hc') {
   const f = await childFixture(mode, true);
   try {
@@ -125,13 +193,13 @@ async function proveCoreLoss(mode: 'fake' | 'hc') {
     expect(await mount.guard({ toolName: 'bash', input: { command: 'ssh managed.invalid true' } })).toMatchObject({ block: true });
     await f.h.cli(['server', 'stop', '--json']);
     expect(await mount.guard({ toolName: 'bash', input: { command: 'ssh unmanaged.invalid true' } })).toBeUndefined();
+    const remoteCall = { toolName: 'spider', input: { action: 'exec', language: 'shell', on: 'remote.invalid', code: 'true' } };
+    const message = "Herdr stopped responding while this subagent was running, so it can't run commands on other machines for the rest of this run. Finish without remote commands, or report back so the parent can start a new run.";
+    expect(await mount.guard(remoteCall)).toEqual({ block: true, reason: message });
     expect(mount.enabled()).toBe(false); expect(mount.owner()).toBeNull();
     const env = mount.execution().environmentPolicy(process.env);
     expect(env.SPIDER_HERDR_SSH_DESCRIPTOR).toBeUndefined();
     expect(env.PATH?.split(':')).not.toContain(f.shim.shimDirectory);
-    const remoteCall = { toolName: 'spider', input: { action: 'exec', language: 'shell', on: 'remote.invalid', code: 'true' } };
-    const message = "Herdr stopped responding while this subagent was running, so it can't run commands on other machines for the rest of this run. Finish without remote commands, or report back so the parent can start a new run.";
-    expect(await mount.guard(remoteCall)).toEqual({ block: true, reason: message });
     for (const command of [...managedCommands, 'scp f unmanaged.invalid:/x']) {
       expect(await mount.guard({ toolName: 'bash', input: { command } })).toBeUndefined();
     }
@@ -268,7 +336,7 @@ it('a transient child inventory failure uses the inherited policy, not a parser 
   } finally { await f.h.scenario({}); await f.close(); }
 }, 30000);
 
-it('core loss between the socket probe and machine inventory still allows ordinary SSH', async () => {
+it('core loss during machine inventory still allows ordinary SSH', async () => {
   const f = await childFixture();
   const hc = await import('../../../herdr/src/client/hc.js'), create = hc.createHcClient;
   const clients = vi.spyOn(hc, 'createHcClient').mockImplementation(options => {
@@ -280,6 +348,7 @@ it('core loss between the socket probe and machine inventory still allows ordina
     const mount = f.mount(); await f.emit('session_start');
     expect(mount.enabled()).toBe(true);
     expect(await mount.guard({ toolName: 'bash', input: { command: 'ssh unmanaged.invalid true' } })).toBeUndefined();
+    expect(await mount.guard({ toolName: 'spider', input: { on: 'remote.invalid' } })).toMatchObject({ block: true });
     expect(mount.enabled()).toBe(false);
     expect(mount.execution().environmentPolicy(process.env).SPIDER_HERDR_SSH_DESCRIPTOR).toBeUndefined();
     expect(f.errors).toHaveLength(1);

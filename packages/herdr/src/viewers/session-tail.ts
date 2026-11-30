@@ -14,6 +14,10 @@ export interface SessionTailRead {
   /** The file does not exist yet, or is not a plain file. */
   missing: boolean;
   invalid: number;
+  /** Another bounded read can consume more bytes already on disk. */
+  hasMore: boolean;
+  /** Bytes at EOF have not formed a complete record yet. */
+  incompleteTail: boolean;
 }
 export interface SessionTailOptions {
   /** The first read starts at most this many bytes from the end. */
@@ -34,7 +38,8 @@ export class SessionTail {
     this.recordBytes = Math.max(4096, options.recordBytes ?? 1024 * 1024);
   }
   read(): SessionTailRead {
-    const result: SessionTailRead = { entries: [], cwd: this.cwd, truncatedHead: false, reset: false, missing: false, invalid: 0 };
+    const result: SessionTailRead = { entries: [], cwd: this.cwd, truncatedHead: false, reset: false, missing: false, invalid: 0,
+      hasMore: false, incompleteTail: this.discarding || this.pending.length > 0 };
     let fd: number;
     try { fd = openSync(this.path, constants.O_RDONLY | constants.O_NOFOLLOW); } catch { result.missing = true; return result; }
     try {
@@ -42,7 +47,8 @@ export class SessionTail {
       if (!stat.isFile() || stat.nlink !== 1) { result.missing = true; return result; }
       const identity = `${stat.dev}:${stat.ino}`;
       if (this.started && (identity !== this.identity || stat.size < this.offset)) {
-        this.offset = 0; this.pending = Buffer.alloc(0); this.started = false; this.discarding = false; result.reset = true;
+        this.offset = 0; this.pending = Buffer.alloc(0); this.started = false; this.discarding = false;
+        this.cwd = null; result.reset = true; result.incompleteTail = false;
       }
       this.identity = identity;
       let skipPartial = false;
@@ -71,6 +77,8 @@ export class SessionTail {
       const remaining = data.subarray(start);
       if (remaining.length > this.recordBytes) this.discarding = true;
       this.pending = this.discarding ? Buffer.alloc(0) : Buffer.from(remaining);
+      result.hasMore = read > 0 && this.offset < stat.size;
+      result.incompleteTail = this.discarding || this.pending.length > 0;
       return result;
     } finally { closeSync(fd); }
   }

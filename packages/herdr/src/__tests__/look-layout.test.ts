@@ -137,6 +137,34 @@ describe('generated glass layout', () => {
     expect(result.find(node => node.id === 'spaces')).toMatchObject({ min: 90, size: { weight: 1 }, content: { mod: 'spider-spaces' } });
   });
 
+  it.each(['fresh', 'upgrade'])('keeps the outline off both window edges in a %s 0.1.18 layout', async mode => {
+    const stock = JSON.parse(await readFile(new URL('./fixtures/herdr-0.1.18/layouts/main.json', import.meta.url), 'utf8'));
+    const settings = { ...names, release: '0.1.18' };
+    const installed = mode === 'upgrade' ? buildGlassLayout(stock, settings) : undefined;
+    if (installed) nodes(installed).find(node => node.id === 'work-body').padding = 0;
+
+    const result = nodes(buildGlassLayout(stock, settings, installed));
+    const tabs = result.find(node => node.id === 'tabs');
+    const workBody = result.find(node => node.id === 'work-body');
+    const [vertical, horizontal] = Array.isArray(workBody.padding) ? workBody.padding : [workBody.padding, workBody.padding];
+    const deviceScale = 2;
+    // The neutral main border starts after this strip of glass; the focus ring paints inside it.
+    expect.soft(vertical * deviceScale).toBeGreaterThanOrEqual(1);
+    expect.soft(vertical * deviceScale).toBeLessThanOrEqual(2);
+    expect.soft(horizontal).toBe(0);
+    expect.soft(tabs.size.px).toBe(0);
+    expect.soft(result.find(node => node.id === 'work').children.map((node: { id: string }) => node.id)).toEqual(['tabs', 'work-body']);
+  });
+
+  it('preserves custom 0.1.18 work padding on upgrade', async () => {
+    const stock = await source();
+    const settings = { ...names, release: '0.1.18' };
+    const installed = buildGlassLayout(stock, settings);
+    nodes(installed).find(node => node.id === 'work-body').padding = [3, 7];
+    const result = buildGlassLayout(stock, settings, installed);
+    expect(nodes(result).find(node => node.id === 'work-body').padding).toEqual([3, 7]);
+  });
+
   it('reserves six pixels for tabs and keeps native window dragging', async () => {
     const result = buildGlassLayout(await source(), names);
     expect(nodes(result).find(node => node.id === 'tabs')).toMatchObject({ size: { px: 6 }, window_drag: true, content: { mod: 'spider-tabs', props: { autoHideTabs: true } } });

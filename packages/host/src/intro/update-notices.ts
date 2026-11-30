@@ -4,6 +4,9 @@ import { terminalOutput, type StartupHeader, type StartupUpdateNotice } from "@s
 type NoticeKind = StartupUpdateNotice["kind"];
 type NoticeHost = { readonly prototype: object };
 type Mode = { customHeader?: unknown };
+const PATCH = Symbol.for("spider.intro.update-notices");
+type Binding = { handle: (mode: Mode, input: unknown, native: () => unknown) => unknown };
+type Patch = { descriptor: PropertyDescriptor; wrapped: (this: Mode, input: unknown) => unknown; current?: Binding };
 
 // SHA-256 of Function.prototype.toString.call(method), without normalization.
 // Both pi 1.5.2 and 1.6.0 match within each distribution.
@@ -33,19 +36,35 @@ function readNotice(kind: NoticeKind, input: unknown): StartupUpdateNotice | und
 }
 
 export function installUpdateNotices(host: NoticeHost, activeHeader: () => StartupHeader | undefined, off: boolean): () => void {
-  const { prototype } = host;
+  const prototype = host.prototype as { [PATCH]?: Map<NoticeKind, Patch> };
+  let patches = Object.hasOwn(prototype, PATCH) ? prototype[PATCH] : undefined;
+  if (!patches) {
+    if (!Object.isExtensible(prototype)) return () => {};
+    patches = new Map();
+    Object.defineProperty(prototype, PATCH, { value: patches, configurable: true });
+  }
+  const installed = patches;
   const restore: (() => void)[] = [];
-  let active = true;
   for (const kind of ["release", "packages"] as const) {
     const { name, sources } = KNOWN[kind];
-    const descriptor = Object.getOwnPropertyDescriptor(prototype, name);
-    const original = descriptor?.value;
-    if (!descriptor?.writable || typeof original !== "function") continue;
-    const digest = createHash("sha256").update(Function.prototype.toString.call(original)).digest("hex");
-    if (!sources.some(hash => hash === digest)) continue;
-    const wrapped = function (this: Mode, input: unknown) {
-      const header = active ? activeHeader() : undefined;
-      if (header && this.customHeader === header) {
+    let patch = installed.get(kind);
+    if (!patch) {
+      const descriptor = Object.getOwnPropertyDescriptor(prototype, name);
+      const original = descriptor?.value;
+      if (!descriptor?.writable || typeof original !== "function") continue;
+      const digest = createHash("sha256").update(Function.prototype.toString.call(original)).digest("hex");
+      if (!sources.some(hash => hash === digest)) continue;
+      const next: Patch = { descriptor, wrapped: function (this: Mode, input: unknown) {
+        const current = next.current;
+        return current ? current.handle(this, input, () => original.call(this, input)) : original.call(this, input);
+      } };
+      Object.defineProperty(prototype, name, { ...descriptor, value: next.wrapped });
+      installed.set(kind, next);
+      patch = next;
+    }
+    const current: Binding = { handle: (mode, input, native) => {
+      const header = activeHeader();
+      if (header && mode.customHeader === header) {
         if (off) return;
         const notice = readNotice(kind, input);
         if (notice) {
@@ -53,12 +72,22 @@ export function installUpdateNotices(host: NoticeHost, activeHeader: () => Start
           return;
         }
       }
-      return original.call(this, input);
-    };
-    Object.defineProperty(prototype, name, { ...descriptor, value: wrapped });
+      return native();
+    } };
+    patch.current = current;
+    const selected = patch;
     restore.push(() => {
-      if (Object.getOwnPropertyDescriptor(prototype, name)?.value === wrapped) Object.defineProperty(prototype, name, descriptor);
+      if (selected.current !== current) return;
+      selected.current = undefined;
+      if (Object.getOwnPropertyDescriptor(prototype, name)?.value === selected.wrapped) {
+        Object.defineProperty(prototype, name, selected.descriptor);
+        installed.delete(kind);
+      }
     });
   }
-  return () => { active = false; restore.forEach(release => release()); };
+  if (installed.size === 0) delete prototype[PATCH];
+  return () => {
+    restore.forEach(release => release());
+    if (installed.size === 0 && prototype[PATCH] === installed) delete prototype[PATCH];
+  };
 }

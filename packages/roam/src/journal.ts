@@ -9,8 +9,11 @@ import type { JsonObject, StoreKey } from "@spider/db-core/roam/types";
 import { storeScope } from "@spider/db-core/roam/codec";
 import type { Journal, JournalOperationState, Operation } from "./contracts";
 import { isMachineId } from "./machine-id";
+import { openDiagnosticSnapshot } from "./diagnostic-snapshot";
 import { isProvisionFailureReason, isProvisionSuccessReason, type ProvisionTerminalReceipt } from "./provision-contracts";
 import { isAgentModeRepairs, isPermissionTighteningCount } from "./provision-permissions";
+
+export const peerRemovalKind: "remove-peer" = "remove-peer";
 
 function unsafe(): Error { return new Error("Unsafe journal path or symlink"); }
 
@@ -119,6 +122,11 @@ function checkPeerReservationDatabase(file: string): boolean {
   return exists;
 }
 
+/** Inspect a verified copy without opening or repairing the source database. */
+export function openPrivateJournalSnapshot(file: string): Db | undefined {
+  return checkPeerReservationDatabase(file) ? openDiagnosticSnapshot(file) : undefined;
+}
+
 /** Each reservation callback uses this checked, private journal connection. */
 export function readPeerReservationDatabase<T>(file: string, read: (db: Db) => T): T | undefined {
   if (!checkPeerReservationDatabase(file)) return undefined;
@@ -179,6 +187,17 @@ export function readProvisionHistory(db: Db, id: string): ProvisionHistory | nul
       (result ? row.completed_at === null || done.length !== 1 || canonical(done[0].result) !== canonical(result) : done.length !== 0)) throw invalid();
   return { kind: row.kind, machineId: row.machine_id, expectedEpoch: row.expected_epoch, result, actions };
 }
+/** Look up a request without allowing a read-only preflight to begin or repair it. */
+export function readBoundOperation(db: Db, operation: Operation): null | { kind: "mismatch" | "pending" } | { kind: "done"; result: JsonObject } {
+  const row = db.prepare("SELECT digest FROM roam_operations WHERE operation_id=?").get(operation.id) as { digest: unknown } | undefined;
+  if (!row) return null;
+  if (row.digest !== digest(operation)) return { kind: "mismatch" };
+  const history = readProvisionHistory(db, operation.id);
+  if (!history || history.kind !== operation.kind || history.machineId !== operation.machineId || history.expectedEpoch !== operation.expectedEpoch ||
+      history.result !== null && history.actions.at(-1)?.action !== "done") throw new Error("Invalid operation replay evidence");
+  return history.result ? { kind: "done", result: history.result } : { kind: "pending" };
+}
+
 function provisionMarker(value: JsonObject | null | undefined, id: string):
     { installOperationId: string; releaseHash: string; contextDigest: string } | null {
   if (!value || Object.keys(value).length !== 3 || value.installOperationId !== `${id}-install` ||
@@ -208,10 +227,19 @@ function provisionSuccess(db: Db, outer: ProvisionRow, marker: NonNullable<Retur
       value.privateModeRepairs !== undefined && !isAgentModeRepairs(value.privateModeRepairs)) return null;
   return { code: 0, reason: child.reason, ...marker };
 }
-function writeProvisionDone(db: Db, id: string, receipt: ProvisionTerminalReceipt): void {
-  const encoded = objectJson({ ...receipt, operationId: id });
+function writeOperationDone(db: Db, id: string, encoded: string): void {
   db.prepare("INSERT INTO roam_operation_actions(operation_id,action,result_json) VALUES (?,'done',?)").run(id, encoded);
   db.prepare("UPDATE roam_operations SET result_json=?,completed_at=? WHERE operation_id=?").run(encoded, Date.now(), id);
+}
+function writeProvisionDone(db: Db, id: string, receipt: ProvisionTerminalReceipt): void {
+  writeOperationDone(db, id, objectJson({ ...receipt, operationId: id }));
+}
+
+/** Complete removal on the same connection and transaction that retires the reservation. */
+export function recordPeerRemovalDone(db: Db, operation: Operation, result: JsonObject): void {
+  if (!db.raw.inTransaction || operation.kind !== peerRemovalKind || readBoundOperation(db, operation)?.kind !== "pending")
+    throw new Error("Cannot complete unbound peer removal");
+  writeOperationDone(db, operation.id, objectJson(result));
 }
 function repairCompletedProvisions(db: Db): void {
   const rows = db.prepare(`SELECT ${provisionColumns} FROM roam_operations o WHERE kind='provision-cli'
@@ -381,8 +409,8 @@ export function openJournal(file: string): ArtifactJournal {
           if (action === "done" && row.result_json === encoded) return;
           throw new Error("Operation already completed");
         }
-        db.prepare("INSERT INTO roam_operation_actions(operation_id, action, result_json) VALUES (?, ?, ?)").run(id, action, encoded);
-        if (action === "done") db.prepare("UPDATE roam_operations SET result_json = ?, completed_at=? WHERE operation_id = ?").run(encoded, Date.now(), id);
+        if (action === "done") writeOperationDone(db, id, encoded);
+        else db.prepare("INSERT INTO roam_operation_actions(operation_id, action, result_json) VALUES (?, ?, ?)").run(id, action, encoded);
       }).immediate());
     },
     finishProvision(id, receipt) {
@@ -457,8 +485,8 @@ export function openJournal(file: string): ArtifactJournal {
         for (const row of rows) {
           const parentId = row.operation_id.endsWith("-install") ? row.operation_id.slice(0, -"-install".length) : null;
           if (reservation?.get(row.machine_id, row.operation_id, parentId)) continue;
-          // Destruction recovery receipts remain proof for old move reconciliation and same-ID retry.
-          if (row.kind === "forget-machine" || row.kind === "restore-destroyed-home") continue;
+          // Keep the receipts that bind permanent identity changes to their original request.
+          if (row.kind === "forget-machine" || row.kind === "restore-destroyed-home" || row.kind === peerRemovalKind) continue;
           if (row.kind === "provision" && parentId && db.prepare(`SELECT 1 FROM roam_operations
             WHERE operation_id=? AND kind='provision-cli' AND result_json IS NULL`).get(parentId)) continue;
           const refs = rowReferences(db, row);

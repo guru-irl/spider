@@ -4,8 +4,8 @@ import { join, posix } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { Db } from "@spider/db-core";
 import type { MachineId } from "@spider/db-core/roam/types";
-import type { Peer, RoamConfig } from "./contracts";
-import { migratePeerReservationTables, readPeerReservationDatabase, readProvisionHistory, withPeerReservationDatabase,
+import type { Operation, Peer, RoamConfig } from "./contracts";
+import { migratePeerReservationTables, readPeerReservationDatabase, readProvisionHistory, recordPeerRemovalDone, withPeerReservationDatabase,
   type ProvisionHistory } from "./journal";
 import { isMachineId } from "./machine-id";
 import { isProvisionFailureReason, type CoreFence } from "./provision-contracts";
@@ -43,6 +43,8 @@ export interface PeerReservations {
   claimState(expected: EnrollmentReservation): "confirmed" | "unconfirmed" | "not started";
   /** After consent, the caller must also hold the alias's provision lock. */
   abandon(alias: string): string;
+  /** Once both hub slots are absent, release the alias and finish together. */
+  finishRemoval(operation: Operation): void;
 }
 
 type ReservationRow = { alias_key: string; machine_id: string; operation_id: string; reservation_json: string };
@@ -199,23 +201,46 @@ function assertAvailableCore(db: Db, hub: RoamConfig, routes: readonly Peer[], c
     if (observed[0].coreId === core.remote) throw conflict();
   }
 }
-function importLegacy(db: Db, root: string, hub: RoamConfig): void {
+function hasTable(db: Db, name: string): boolean {
+  return !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
+}
+function inspectLegacy(db: Db, root: string, hub: RoamConfig) {
   let bytes: Buffer | undefined;
   try { bytes = readLegacyReservationBytes(root); } catch { throw invalid(); }
   const digest = bytes === undefined ? null : createHash("sha256").update(bytes).digest("hex");
-  const receipt = db.prepare("SELECT hub_machine_id,legacy_digest FROM roam_peer_reservation_import WHERE id=1").get() as
-    { hub_machine_id: string; legacy_digest: string | null } | undefined;
+  const receipt = hasTable(db, "roam_peer_reservation_import") ?
+    db.prepare("SELECT hub_machine_id,legacy_digest FROM roam_peer_reservation_import WHERE id=1").get() as
+      { hub_machine_id: string; legacy_digest: string | null } | undefined : undefined;
   if (receipt) {
     if (receipt.hub_machine_id !== hub.machineId || receipt.legacy_digest !== digest) throw conflict();
-    return;
+    return null;
   }
-  if (bytes !== undefined) {
-    let saved: EnrollmentReservation;
-    try { saved = parseEnrollmentReservation(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes))); }
-    catch { throw invalid(); }
-    if (saved.hubMachineId !== hub.machineId) throw conflict();
-    assertEnrollmentAlias(saved.alias);
-    checkLegacyProjection(db, root, hub, saved);
+  if (bytes === undefined) return { digest, saved: null };
+  let saved: EnrollmentReservation;
+  try { saved = parseEnrollmentReservation(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes))); }
+  catch { throw invalid(); }
+  if (saved.hubMachineId !== hub.machineId) throw conflict();
+  assertEnrollmentAlias(saved.alias);
+  checkLegacyProjection(db, root, hub, saved);
+  return { digest, saved };
+}
+
+/** A never-imported legacy binding can be removed, but a retired one cannot reappear. */
+export function readRemovalReservation(db: Db, root: string, hub: RoamConfig, alias: string): EnrollmentReservation | null {
+  const legacy = inspectLegacy(db, root, hub)?.saved;
+  const saved = hasTable(db, "roam_peer_reservations") ? getRow(db, hub, alias) : null;
+  return saved ?? (legacy && aliasKey(legacy.alias) === aliasKey(alias) ? legacy : null);
+}
+
+export function isProvisionAttemptId(db: Db, id: string): boolean {
+  return hasTable(db, "roam_provision_attempts") && !!db.prepare("SELECT 1 FROM roam_provision_attempts WHERE operation_id=? OR install_operation_id=?").get(id, id);
+}
+
+function importLegacy(db: Db, root: string, hub: RoamConfig): void {
+  const pending = inspectLegacy(db, root, hub);
+  if (!pending) return;
+  const { digest, saved } = pending;
+  if (saved) {
     const collisions = listRows(db, hub).filter(row => matchesSlot(row, saved.alias, saved.machineId) ||
       row.operationId === saved.operationId || row.core.remote === saved.core.remote);
     if (collisions.some(row => !isDeepStrictEqual(row, saved))) throw conflict();
@@ -259,8 +284,7 @@ function removeReservation(db: Db, saved: EnrollmentReservation): string {
 export function openPeerReservations(root: string): PeerReservations {
   const file = join(root, "roam", "journal.db");
   const read = <T>(fallback: T, lookup: (db: Db, hub: RoamConfig) => T): T =>
-    readPeerReservationDatabase(file, db => db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='roam_peer_reservations'").get()
-      ? lookup(db, hubConfig(root)) : fallback) ?? fallback;
+    readPeerReservationDatabase(file, db => hasTable(db, "roam_peer_reservations") ? lookup(db, hubConfig(root)) : fallback) ?? fallback;
   const transaction = <T>(db: Db, hub: RoamConfig, write: () => T): T => db.raw.transaction(() => {
     migratePeerReservationTables(db);
     importLegacy(db, root, hub);
@@ -340,6 +364,18 @@ export function openPeerReservations(root: string): PeerReservations {
       });
       if (!state) throw invalid();
       return state;
+    },
+    finishRemoval(operation) {
+      const { alias } = operation.args, { machineId, id } = operation;
+      if (!validEnrollmentAlias(alias)) throw invalid();
+      update((db, hub) => {
+        const saved = getRow(db, hub, alias);
+        if (!saved || saved.alias !== alias || saved.machineId !== machineId ||
+            !isRevoked(db, machineId) || [...hub.peers, ...directRoutes(root, hub)].some(peer => matchesSlot(peer, alias, machineId)))
+          throw conflict();
+        removeReservation(db, saved);
+        recordPeerRemovalDone(db, operation, { operationId: id, alias, machineId });
+      });
     },
     abandon(alias) {
       const hub = hubConfig(root);

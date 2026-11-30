@@ -24,6 +24,7 @@ import { spawnBrokerIfNeeded } from "@spider/intercom/broker/spawn";
 import { setupBox, setupFailureText, setupHub } from "./setup";
 import { validProvisionPath } from "./provision-input";
 import { runProvisionCli } from "./provision-cli";
+import { removePeer } from "./peer-removal";
 import { observeLocalHosting } from "./production-supervisor";
 import { homedir, userInfo } from "node:os";
 import { isAbsolute, join, posix, resolve } from "node:path";
@@ -74,6 +75,7 @@ const HELP = `Usage: spider <command>
   spider roam stop <session> [--now] [--json]
   spider roam start <session> [--json]
   spider roam forget <machine> --confirm "destroyed <machine UUID or alias>"
+  spider roam remove <alias> --from <uuid> [--operation-id <id>] [--yes] [--json]
   spider roam stores prune [--confirm]
   spider roam repo map <repo-key> <path>
   spider roam memory tag <store-key> <uuid> <machine|all>
@@ -90,6 +92,7 @@ Enrollment leaves box enable as a separate local step.
 Anyone with the user's shell access can invoke it. While disabled, provision does not enable the box or start hosting.
 Before forget, confirm the machine is destroyed. If it can still run, stop its supervisor before reassigning any homes, or two copies can run.
 Forget records revocation. It does not change homes or restore files.
+Remove clears a forgotten peer's hub entries. It keeps the revocation and leaves the box untouched.
 Exit codes: 0 complete, 1 refused, 2 invalid arguments, 3 durable pending, reconciliation needed, or outcome unknown.
 `;
 
@@ -319,6 +322,16 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
         return emitOutcome(io, outcome(2, "destroyed-machine-confirmation-required"), jsonOutput);
       }
       return emitOutcome(io, outcome(2, "invalid-arguments"), jsonOutput, argv[0] === "roam" && argv[1] === "provision" ? "Invalid provisioning arguments.\n" : "Invalid arguments. Run spider --help for usage.\n");
+    }
+    if (control.kind === "remove") {
+      const confirm = options?.v0?.confirmation ?? (process.stdin.isTTY && process.stderr.isTTY ? readV0Confirmation : undefined);
+      const result = await removePeer(root, control, confirm);
+      const retry = `spider roam remove ${control.alias} --from ${control.from} --operation-id ${result.operationId} --yes`;
+      const message = result.code === 0 ? `Removed ${control.alias} from the hub. Its UUID remains revoked.\n`
+        : result.reason === "remove-pending" ? `remove-pending. Retry the same request: ${retry}\n`
+        : result.reason === "provision-consent-required" ? "provision-consent-required. Pass --yes to run without a terminal.\n" : undefined;
+      if (jsonOutput && result.code === 3 && message) io.err(message);
+      return emitOutcome(io, result, jsonOutput, message, "removal");
     }
     let publicConfig: ReturnType<typeof readLocalIdentity> | undefined;
     try {

@@ -29,6 +29,6 @@ const herdr = 'packages/herdr/src/__tests__/';
 // The feed reader's server child re-executes the same entry. The warning
 // case passes --bad and never opens a view. The complete viewer exercises
 // the alternate path that imports the sibling viewer-pi module.
-review(`${herdr}feed-reader-server.test.ts`, 'cc262220d92113b1a38285d6d003212a84e75bdc', ['dist/herdr/feed-reader.mjs']);
+review(`${herdr}feed-reader-server.test.ts`, '24af1cfb223f73aabee47a8ddb5505ec96e4266b', ['dist/herdr/feed-reader.mjs']);
 review(`${herdr}herdr-viewer-warning.test.ts`, 'a0ee54873782a38a000bfe7c638ae731baf13816', ['dist/herdr/viewer.mjs']);
 review(`${herdr}viewer-entry.test.ts`, 'ce6e629b54051fb7f0a23c6f5d156c07a45647b3', ['dist/herdr/viewer.mjs', 'dist/herdr/viewer-pi.mjs']);

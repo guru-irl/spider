@@ -198,7 +198,7 @@ test('a discovered remote session without a slot opens in its configured space',
     .toMatchObject({ outcome: { status: 'complete', presentation: { target: { generation: 'gen-2' } } } });
   expect((await runtime.store.read()).presentations).toHaveLength(1); expect(hc.run).toHaveBeenCalledTimes(1);
 });
-async function movedSession(options: { native?: boolean; missingTab?: boolean; keepFails?: boolean; staleEpoch?: boolean; superseded?: boolean; changesWhileReadingLayout?: boolean } = {}) {
+async function movedSession(options: { native?: boolean; missingTab?: boolean; keepFails?: boolean; startsInDestination?: boolean; staleEpoch?: boolean; superseded?: boolean; changesWhileReadingLayout?: boolean } = {}) {
   const f = await fixture();
   const row = sessionRow('moved-generation');
   const move: ConfirmedMoveArrival = { sessionId: row.sessionId as unknown as ConfirmedMoveArrival['sessionId'],
@@ -239,8 +239,10 @@ async function movedSession(options: { native?: boolean; missingTab?: boolean; k
   const remembered = { space: 'work', tab: 'remembered' } as const;
   const fallback = { space: 'local', tab: 'current' } as const;
   await rememberRoamSlot(join(f.root, 'roam', 'placement'), row.sessionId, remembered as never);
-  let focused = { ...fallback, pane: 'local-anchor' } as { space: string; tab: string; pane: string };
+  const originalFocus = options.startsInDestination ? { ...remembered, pane: 'work-anchor' } : { ...fallback, pane: 'local-anchor' };
+  let focused: { space: string; tab: string; pane: string } = originalFocus;
   let placed: typeof focused | null = null;
+  let focusAtAcknowledgment: typeof focused | null = null;
   let placeholder: (typeof focused & { operationId: string }) | null = null;
   let fallbackTab = false;
   const spaces = () => [{ id: 'remote', name: 'Remote', machine: 'box.invalid', tabs: [] },
@@ -263,13 +265,19 @@ async function movedSession(options: { native?: boolean; missingTab?: boolean; k
       placeholder = { space: 'local', tab: 'new-tab', pane: 'placeholder', operationId: args.props!.operationId }; observeLayout();
       return { space: 'local', tab: 'new-tab', pane: placeholder.pane };
     }
-    if (name === 'pane.focus' && placeholder && args.pane === placeholder.pane) focused = { space: placeholder.space, tab: placeholder.tab, pane: placeholder.pane };
+    if (name === 'pane.focus') {
+      if (placeholder && args.pane === placeholder.pane) focused = { space: placeholder.space, tab: placeholder.tab, pane: placeholder.pane };
+      else if (placed && args.pane === placed.pane) focused = placed;
+      else if (args.pane === originalFocus.pane) focused = originalFocus;
+      else throw new Error('Unrecognized pane focus');
+    }
     if (name === 'terminal.keep') {
       if (args.terminal !== display || focused.pane !== placeholder?.pane) throw new Error('Expected a local display and a verified anchor');
       const target = { space: focused.space, tab: focused.tab, pane: 'moved-pane' };
       keep.push(target);
       if (options.keepFails) return { error: { code: 'app-disconnected', message: 'Fixture layout write failed' } };
       placed = target;
+      focused = target;
     }
     if (name === 'pane.close' && args.pane === placeholder?.pane) { placeholder = null; observeLayout(); }
     return {};
@@ -278,9 +286,11 @@ async function movedSession(options: { native?: boolean; missingTab?: boolean; k
   Object.assign(boundary.app, { listSpaces: async () => { if (options.changesWhileReadingLayout) superseded = true; return spaces(); }, focusedPane: async () => focused,
     ownerPlacement: async (terminal: string) => {
       if (terminal !== display || !placed) throw new HerdrError('owner-unplaced', 'Not placed');
+      focusAtAcknowledgment ??= focused;
       return placed;
     }, command });
-  return { ...f, move, row, remembered, keep, command, focusedPane: () => focused, closeView: () => { placed = null; },
+  return { ...f, move, row, remembered, keep, command, originalFocus, focusedPane: () => focused,
+    focusAtAcknowledgment: () => focusAtAcknowledgment, closeView: () => { placed = null; },
     updateStatus: (value: typeof status) => { status = value; }, addArrival: (arrival: ConfirmedMoveArrival) => { other = arrival; },
     setProgressUnavailable: (value: boolean) => { progressUnavailable = value; },
     holds: () => readPrivateJson(join(f.root, 'herdr', 'panes', 'move-slot-holds.json')) };
@@ -324,6 +334,29 @@ test('a native arrival with no saved tab is placed in the new tab', async () => 
   expect((await f.runtime.store.read()).presentations).toMatchObject([{ mode: 'native', target: { alias: null }, slot }]);
   expect(await readMovePresentationReceipt(f.root, f.move)).toBe('presented');
   expect(f.hc.run).not.toHaveBeenCalled();
+});
+
+test.each([{ native: false }, { native: true, missingTab: true }])('an arrival restores focus before acknowledging its placement (%j)', async options => {
+  const f = await movedSession(options);
+  await f.runtime.createService().reconcile();
+  const slot = options.native ? { space: 'local', tab: 'new-tab', pane: 'moved-pane' } : { ...f.remembered, pane: 'moved-pane' };
+  expect(f.keep).toEqual([slot]);
+  expect((await f.runtime.store.read()).presentations).toMatchObject([{ slot }]);
+  expect(f.focusAtAcknowledgment()).toEqual(f.originalFocus);
+  expect(f.focusedPane()).toEqual(f.originalFocus);
+});
+
+test('an arrival can focus the new pane when already in the destination tab', async () => {
+  const f = await movedSession({ startsInDestination: true });
+  await f.runtime.createService().reconcile();
+  expect(f.focusedPane()).toEqual({ ...f.remembered, pane: 'moved-pane' });
+});
+
+test('a rejected keep command still restores focus to the original pane', async () => {
+  const f = await movedSession({ keepFails: true });
+  await f.runtime.createService().reconcile();
+  expect(f.keep).toHaveLength(1);
+  expect(f.focusedPane()).toEqual(f.originalFocus);
 });
 
 test('retries a 20-second-old arrival missing from one inventory', async () => {

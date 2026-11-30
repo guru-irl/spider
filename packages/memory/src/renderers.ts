@@ -18,8 +18,10 @@ export function renderMemoryCategoryPill(theme: ThemeAdapter, category: string):
 function memoryRows(prefix: string, text: string, width: number, expanded: boolean): string[] {
   const column = visibleWidth(prefix);
   if (!expanded || width <= column) return fitResultLines([prefix + text], width, expanded, CARD_TEXT_COLUMN);
-  const lines = wrapTextWithAnsi(text, width - column).filter(line => stripTerminalSequences(line).trim());
-  return (lines.length ? lines : [""]).map((line, i) => (i ? cardDetailIndent() : prefix) + line);
+  // Reserve the space taken by the pill on the first row only, then paint it back in.
+  const offset = " ".repeat(column - CARD_TEXT_COLUMN);
+  const [first = "", ...rest] = wrapTextWithAnsi(offset + text, width - CARD_TEXT_COLUMN);
+  return [prefix + first.slice(offset.length), ...rest.filter(line => stripTerminalSequences(line).trim()).map(line => cardDetailIndent() + line)];
 }
 
 export function renderRememberResult(

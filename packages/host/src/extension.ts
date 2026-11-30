@@ -1044,8 +1044,10 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     hasRoamIdentity = true;
   } catch { /* Missing or unreadable configuration leaves roaming disabled. */ }
   let intercom: ReturnType<typeof registerIntercomOnce> | undefined;
-  const sessionTargetName = registerIntercomSessionNames(activity.pi);
+  let intercomSessionNames: ReturnType<typeof registerIntercomSessionNames> | undefined;
+  const sessionTargetName = (target: string) => intercomSessionNames?.lookup(target);
   try {
+    intercomSessionNames = registerIntercomSessionNames(activity.pi.events);
     const v0Factory = ports.v0Intercom ?? { hasConfig: hasV0IntercomConfig, create: createV0Intercom };
     const v0Configured = hasRoamIdentity && !legacyIntercomEnabled && v0Factory.hasConfig(paths.globalRoot);
     const v0Intercom = v0Configured && roamingEnabled ? v0Factory.create(paths.globalRoot) : undefined;
@@ -1062,6 +1064,8 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     if (!v0Configured) registerRoamIntercom(activity.pi, createHostIntercomPorts(admission));
     intercom = registerIntercomOnce(withIntercomCards(activity.pi, () => iconStyle(), localMachineLabel(), sessionTargetName), ports.intercomBroker, v0);
   } catch {
+    intercomSessionNames?.dispose();
+    intercomSessionNames = undefined;
     hostPi.on("session_start", (_event, ctx) => {
       const message = "Intercom is unavailable in this session. Spider's other features still work.";
       const context = ctx as ExtensionContext;
@@ -1130,7 +1134,10 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   let currentSessionId = "";
   const embeddings = new HostEmbeddingRuntime(() => currentContext, resolveEmbedder, { admitted: ordinaryWorkAllowed, enabled: project => embeddingDrainEnabled(path.dirname(project.dbPath)) });
   // Fence embedding writes before later shutdown hooks await other background work.
-  pi.on("session_shutdown", async () => { await embeddings.stop(); });
+  pi.on("session_shutdown", async () => {
+    await embeddings.stop();
+    intercomSessionNames?.dispose();
+  });
   const routingDbs = new Map<string, Db>();
   const routingProject = () => resolveProject(cwdOf(currentContext) ?? process.cwd(), {
     sessionId: sessionIdOf(currentContext) || undefined, explicitCwd: false,

@@ -16,7 +16,7 @@ describe("exec output terminal controls", () => {
     expect(output).not.toContain("example.test");
     expect(output.replace(/\x1b\[[0-9;]*m/g, "")).not.toMatch(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/);
     const styled = render("other", { content: [{ type: "text", text: "\x1b[31mred\x1b[0m" }] }, expanded);
-    expect(styled).toBe(expanded ? " \x1b[31mred\x1b[0m" : " red");
+    expect(styled).toBe(expanded ? "    \x1b[31mred\x1b[0m" : "    red");
   });
 
   it.each([false, true])("filters structured search result fields (expanded=%s)", expanded => {

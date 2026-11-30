@@ -172,7 +172,7 @@ export function createPiRunView(options: PiRunViewOptions): PiRunView {
       component = new ToolExecutionComponent(name, id, args, toolOptions, definition(name) as never, ui, cwd ?? process.cwd());
       const render = component.render;
       component.render = function (width) {
-        bindToolCardShell(this, padded, () => true);
+        bindToolCardShell(this, padded, () => true, { titleHighlight: name === 'spider' });
         return render.call(this, width);
       };
       component.setExpanded(expanded);

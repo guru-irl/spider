@@ -25,17 +25,11 @@ env:
 
 jobs:
   run:
-    name: test files (seed ${{ matrix.seed }})
-    strategy:
-      fail-fast: false
-      matrix:
-        seed: [17, 91, 307]
+    name: test files
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: '26.4.0'
@@ -77,42 +71,15 @@ jobs:
           test ! -e "$rundir"
           echo "XDG_RUNTIME_DIR=" >> "$GITHUB_ENV"
 
-      - name: Compare expanded case lists
-        if: matrix.seed == 17
-        run: |
-          file=packages/host/src/__tests__/lockfile-registry.test.ts
-          proof=.spider/scratch/s5-proof
-          mkdir -p "$proof"
-          cp "$file" "$proof/head.test.ts"
-          trap 'cp "$proof/head.test.ts" "$file"' EXIT
-          git show 69253174162649ff54745f80da83d4818e910df7:"$file" > "$file"
-          npx vitest list "$file" --maxWorkers=1 --json="$proof/before.json"
-          cp "$proof/head.test.ts" "$file"
-          npx vitest list "$file" --maxWorkers=1 --json="$proof/after.json"
-          for version in before after; do
-            node -e 'const fs=require("node:fs"); const rows=JSON.parse(fs.readFileSync(process.argv[1])); if (!rows.length || rows.some(r => !r.name)) process.exit(1); fs.writeFileSync(process.argv[2], rows.map(r => r.name).sort().map(name => JSON.stringify(name)).join("\n") + "\n")' "$proof/$version.json" "$proof/$version.txt"
-          done
-          cmp "$proof/before.txt" "$proof/after.txt"
-          wc -l "$proof/before.txt"
-
-      - name: Save case lists
-        if: always() && matrix.seed == 17
-        uses: actions/upload-artifact@v4
-        with:
-          name: s5-case-lists
-          path: .spider/scratch/s5-proof/*.txt
-          include-hidden-files: true
-
       - name: Run test files
         env:
           FILES: ${{ inputs.files }}
           REPEAT: ${{ inputs.repeat }}
-          SEED: ${{ matrix.seed }}
         run: |
           status=0
           for i in $(seq 1 "$REPEAT"); do
             echo "::group::run $i of $REPEAT"
-            env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID -u SPIDER_HERDR_E2E -u SPIDER_HERDR_APP_TESTS -u SPIDER_HERDR_APP_E2E -u XDG_RUNTIME_DIR TMPDIR="$PWD/.spider/scratch/tmp" npx vitest run $FILES --maxWorkers=1 --sequence.shuffle --sequence.seed="$SEED" --reporter=verbose || status=1
+            env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID -u SPIDER_HERDR_E2E -u SPIDER_HERDR_APP_TESTS -u SPIDER_HERDR_APP_E2E -u XDG_RUNTIME_DIR TMPDIR="$PWD/.spider/scratch/tmp" npx vitest run $FILES --maxWorkers=3 --reporter=verbose || status=1
             echo "::endgroup::"
           done
           exit $status

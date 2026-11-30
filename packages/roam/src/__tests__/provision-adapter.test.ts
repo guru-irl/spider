@@ -1876,13 +1876,13 @@ it.each([
   { extra: { coreId: "another-core" }, valid: false },
   { extra: { unexpected: true }, valid: false },
   { extra: {}, valid: true },
-])("requires the exact receipt after first-box switchover: $extra", async ({ extra, valid }) => {
+])("requires the exact receipt after fresh enrollment switchover: $extra", async ({ extra, valid }) => {
   const f = fixture(), hubMachineId = "22222222-2222-4222-8222-222222222222";
   const peer = { ...f.peer, agentDir: f.agentDir }, events: string[] = [];
-  const firstBox = { version: 1 as const, alias: peer.alias, hubMachineId, machineId: peer.machineId, operationId: "op",
+  const enrollment = { version: 1 as const, alias: peer.alias, hubMachineId, machineId: peer.machineId, operationId: "op",
     core: { local: "other-core", remote: "fixture-core" }, paths: { node: peer.node, core: peer.core, globalRoot: peer.globalRoot,
       agentDir: f.agentDir, npmPrefix: f.npmPrefix } };
-  const adapter = create!({ ...f.options, peer, firstBox, transport: {
+  const adapter = create!({ ...f.options, peer, enrollment, transport: {
     ...f.remote, async executeProvision(_target: Peer, request: Record<string, unknown>) {
       events.push(String(request.action)); return { status: "migration-pending" };
     },

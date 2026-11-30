@@ -9,15 +9,14 @@ import { migratePeerReservationTables, readPeerReservationDatabase, readProvisio
   type ProvisionHistory } from "./journal";
 import { isMachineId } from "./machine-id";
 import { isProvisionFailureReason, type CoreFence } from "./provision-contracts";
-import { MAX_FIRST_BOX_RESERVATION_BYTES, parseFirstBoxCore, parseFirstBoxPaths, parseFirstBoxReservation, readFirstBoxFile,
-  readFirstBoxReservationBytes, validFirstBoxAlias, validFirstBoxOperationId, type FirstBoxPaths, type FirstBoxReservation } from "./provision-first-box";
+import { MAX_RESERVATION_BYTES, parseProvisionCore, parseEnrollmentPaths, parseEnrollmentReservation, readPrivateProvisionJson,
+  readLegacyReservationBytes, validEnrollmentAlias, validProvisionOperationId, type EnrollmentPaths, type EnrollmentReservation } from "./provision-input";
 import { isV0Alias, parseV0RouteFile, V0_ROUTE_MAX_BYTES } from "./relocate/intercom-routes";
 import { isRevoked, revokeMachine } from "./revocation";
 import { readLocalIdentity } from "./runtime";
 
 export type { CoreFence } from "./provision-contracts";
-export type EnrollmentPaths = FirstBoxPaths;
-export type EnrollmentReservation = FirstBoxReservation;
+export type { EnrollmentPaths, EnrollmentReservation } from "./provision-input";
 export interface FreshEnrollmentRequest {
   alias: string;
   paths: EnrollmentPaths;
@@ -41,6 +40,7 @@ export interface PeerReservations {
   reserve(request: FreshEnrollmentRequest): EnrollmentReservation;
   bindAttempt(binding: ProvisionAttemptBinding): void;
   recordConsent(expected: EnrollmentReservation, record: () => void): void;
+  claimState(expected: EnrollmentReservation): "confirmed" | "unconfirmed" | "not started";
   /** After consent, the caller must also hold the alias's provision lock. */
   abandon(alias: string): string;
 }
@@ -59,7 +59,7 @@ function hubConfig(root: string): RoamConfig {
   return config;
 }
 function directRoutes(root: string, hub: RoamConfig): readonly Peer[] {
-  const value = readFirstBoxFile(join(root, "roam", "intercom-v0.json"), V0_ROUTE_MAX_BYTES);
+  const value = readPrivateProvisionJson(join(root, "roam", "intercom-v0.json"), V0_ROUTE_MAX_BYTES);
   if (value === undefined || hub.intercom.enabled) throw new Error("provision-peer-state-conflict");
   const routes = parseV0RouteFile(value, hub);
   if (routes.version !== 1) throw new Error("provision-route-version-unsupported");
@@ -73,13 +73,13 @@ function matchingSlot(peers: readonly Peer[], saved: EnrollmentReservation): Pee
   if (slots.length > 1 || slots.some(peer => peer.alias !== saved.alias || peer.machineId !== saved.machineId)) throw conflict();
   return slots[0];
 }
-function validateEnrollmentAlias(alias: string): void {
+export function assertEnrollmentAlias(alias: string): void {
   const key = aliasKey(alias);
   if (key === "mac" || key === "all" || isMachineId(key)) throw conflict();
 }
 function readRow(row: ReservationRow, hub: RoamConfig): EnrollmentReservation {
-  if (Buffer.byteLength(row.reservation_json) > MAX_FIRST_BOX_RESERVATION_BYTES) throw invalid();
-  const saved = parseFirstBoxReservation(JSON.parse(row.reservation_json));
+  if (Buffer.byteLength(row.reservation_json) > MAX_RESERVATION_BYTES) throw invalid();
+  const saved = parseEnrollmentReservation(JSON.parse(row.reservation_json));
   if (row.alias_key !== aliasKey(saved.alias) || row.machine_id !== saved.machineId || row.operation_id !== saved.operationId ||
       saved.hubMachineId !== hub.machineId) throw invalid();
   return saved;
@@ -93,7 +93,7 @@ function listRows(db: Db, hub: RoamConfig): EnrollmentReservation[] {
 }
 function insertReservation(db: Db, saved: EnrollmentReservation): void {
   const value = JSON.stringify(saved);
-  if (Buffer.byteLength(value) > MAX_FIRST_BOX_RESERVATION_BYTES) throw invalid();
+  if (Buffer.byteLength(value) > MAX_RESERVATION_BYTES) throw invalid();
   db.prepare("INSERT INTO roam_peer_reservations(alias_key,machine_id,operation_id,reservation_json) VALUES(?,?,?,?)")
     .run(aliasKey(saved.alias), saved.machineId, saved.operationId, value);
 }
@@ -195,13 +195,13 @@ function assertAvailableCore(db: Db, hub: RoamConfig, routes: readonly Peer[], c
     }
     const observed = configuredCores?.filter(row => matchesSlot(row, peer.alias, peer.machineId));
     if (observed?.length !== 1 || observed[0].alias !== peer.alias || observed[0].machineId !== peer.machineId ||
-        !parseFirstBoxCore({ local: core.local, remote: observed[0].coreId })) throw new Error("provision-core-unverified");
+        !parseProvisionCore({ local: core.local, remote: observed[0].coreId })) throw new Error("provision-core-unverified");
     if (observed[0].coreId === core.remote) throw conflict();
   }
 }
 function importLegacy(db: Db, root: string, hub: RoamConfig): void {
   let bytes: Buffer | undefined;
-  try { bytes = readFirstBoxReservationBytes(root); } catch { throw invalid(); }
+  try { bytes = readLegacyReservationBytes(root); } catch { throw invalid(); }
   const digest = bytes === undefined ? null : createHash("sha256").update(bytes).digest("hex");
   const receipt = db.prepare("SELECT hub_machine_id,legacy_digest FROM roam_peer_reservation_import WHERE id=1").get() as
     { hub_machine_id: string; legacy_digest: string | null } | undefined;
@@ -211,10 +211,10 @@ function importLegacy(db: Db, root: string, hub: RoamConfig): void {
   }
   if (bytes !== undefined) {
     let saved: EnrollmentReservation;
-    try { saved = parseFirstBoxReservation(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes))); }
+    try { saved = parseEnrollmentReservation(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes))); }
     catch { throw invalid(); }
     if (saved.hubMachineId !== hub.machineId) throw conflict();
-    validateEnrollmentAlias(saved.alias);
+    assertEnrollmentAlias(saved.alias);
     checkLegacyProjection(db, root, hub, saved);
     const collisions = listRows(db, hub).filter(row => matchesSlot(row, saved.alias, saved.machineId) ||
       row.operationId === saved.operationId || row.core.remote === saved.core.remote);
@@ -258,11 +258,9 @@ function removeReservation(db: Db, saved: EnrollmentReservation): string {
 
 export function openPeerReservations(root: string): PeerReservations {
   const file = join(root, "roam", "journal.db");
-  const read = <T>(fallback: T, lookup: (db: Db, hub: RoamConfig) => T): T => {
-    const hub = hubConfig(root);
-    return readPeerReservationDatabase(file, db => db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='roam_peer_reservations'").get()
-      ? lookup(db, hub) : fallback) ?? fallback;
-  };
+  const read = <T>(fallback: T, lookup: (db: Db, hub: RoamConfig) => T): T =>
+    readPeerReservationDatabase(file, db => db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='roam_peer_reservations'").get()
+      ? lookup(db, hubConfig(root)) : fallback) ?? fallback;
   const transaction = <T>(db: Db, hub: RoamConfig, write: () => T): T => db.raw.transaction(() => {
     migratePeerReservationTables(db);
     importLegacy(db, root, hub);
@@ -277,11 +275,11 @@ export function openPeerReservations(root: string): PeerReservations {
     list() { return read<readonly EnrollmentReservation[]>([], listRows); },
     importLegacy() { update(() => {}); },
     reserve(request) {
-      const { alias, operationId } = request, paths = parseFirstBoxPaths(request.paths), core = parseFirstBoxCore(request.core);
-      if (!validFirstBoxAlias(alias) || !paths || !core || operationId !== undefined && !validFirstBoxOperationId(operationId)) {
+      const { alias, operationId } = request, paths = parseEnrollmentPaths(request.paths), core = parseProvisionCore(request.core);
+      if (!validEnrollmentAlias(alias) || !paths || !core || operationId !== undefined && !validProvisionOperationId(operationId)) {
         throw new Error("invalid-provision-arguments");
       }
-      validateEnrollmentAlias(alias);
+      assertEnrollmentAlias(alias);
       return update((db, hub) => {
         if (!hub.enabled) throw new Error("provision-enroll-requires-enabled-hub");
         const existing = getRow(db, hub, alias), routes = directRoutes(root, hub);
@@ -303,7 +301,7 @@ export function openPeerReservations(root: string): PeerReservations {
       });
     },
     bindAttempt(binding) {
-      if (!validFirstBoxOperationId(binding.operationId) || binding.installOperationId !== installId(binding.operationId) ||
+      if (!validProvisionOperationId(binding.operationId) || binding.installOperationId !== installId(binding.operationId) ||
           !isV0Alias(binding.alias) || !isMachineId(binding.machineId) || (binding.mode !== "ordinary" && binding.mode !== "enroll")) {
         throw new Error("invalid-provision-arguments");
       }
@@ -329,6 +327,19 @@ export function openPeerReservations(root: string): PeerReservations {
       });
       // Do not call journal.record through a second connection while holding a SQLite write transaction.
       record();
+    },
+    claimState(expected) {
+      const state = read<ReturnType<PeerReservations["claimState"]> | null>(null, (db, hub) => {
+        const binding = enrollmentBinding(expected);
+        if (!isDeepStrictEqual(getRow(db, hub, binding.alias), expected) || !ownsAttempt(db, binding)) throw conflict();
+        const outer = readProvisionHistory(db, binding.operationId), child = readProvisionHistory(db, binding.installOperationId);
+        if (outer && !sameOperation(outer, "provision-cli", expected.machineId) || child && !sameOperation(child, "provision", expected.machineId)) throw invalid();
+        if (matchingClaim(child, binding) || child?.result?.code === 0) return "confirmed";
+        return outer?.actions.some(row => row.action === "human-consent") || child?.actions.some(row => row.action === "provision-consent")
+          ? "unconfirmed" : "not started";
+      });
+      if (!state) throw invalid();
+      return state;
     },
     abandon(alias) {
       const hub = hubConfig(root);

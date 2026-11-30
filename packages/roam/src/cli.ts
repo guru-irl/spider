@@ -22,7 +22,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { spawnBrokerIfNeeded } from "@spider/intercom/broker/spawn";
 import { setupBox, setupFailureText, setupHub } from "./setup";
-import { validFirstBoxPath } from "./provision-first-box";
+import { validProvisionPath } from "./provision-input";
 import { runProvisionCli } from "./provision-cli";
 import { observeLocalHosting } from "./production-supervisor";
 import { homedir, userInfo } from "node:os";
@@ -61,10 +61,10 @@ const HELP = `Usage: spider <command>
   spider roam sync [machine]
   spider roam enable|disable
   spider roam doctor [machine]
-  spider roam provision <machine> --enroll --node <path> --hc <path> --box-root <path>
+  spider roam provision <alias> --enroll --node <path> --hc <path> --box-root <path>
     --npm-prefix <path> --agent-dir <path> --use-destination-auth [--core-unit <name>]
     [--release <tarball>] [--yes] [--operation-id <id>] [--json]
-  spider roam provision <machine> --enroll --abandon [--json]
+  spider roam provision <alias> --enroll --abandon [--json]
   spider roam provision <machine> --use-destination-auth [--release <tarball>] [--yes] [--operation-id <id>]
   spider roam provision <machine> [--release <tarball>] [--no-settings] [--skill <name>]... [--yes --consent copilot-auth] [--consent-provider <name>]... [--operation-id <id>]
   spider roam provision <machine> --replace-core-pin [other provision options]
@@ -86,7 +86,7 @@ For sync or doctor, use -- <machine> or --machine <machine> for names starting w
 Prefer --use-destination-auth --yes for a destination that is already signed in.
 This mode selects no hub agent files, including auth, models, settings, and skills.
 The destination manages those files. Copy-selection and copy-consent flags apply only to the other provision mode.
-First-box enrollment leaves box enable as a separate local step.
+Enrollment leaves box enable as a separate local step.
 Anyone with the user's shell access can invoke it. While disabled, provision does not enable the box or start hosting.
 Before forget, confirm the machine is destroyed. If it can still run, stop its supervisor before reassigning any homes, or two copies can run.
 Forget records revocation. It does not change homes or restore files.
@@ -166,7 +166,7 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
   if (argv[0] === "roam" && argv[1] === "setup") {
     const json = argv.at(-1) === "--json", args = argv.slice(2, json ? -1 : undefined);
     const use = "Use spider roam setup [--hc <absolute path>] [--json].\n";
-    if (args.length && (args.length !== 2 || args[0] !== "--hc" || !validFirstBoxPath(args[1]))) {
+    if (args.length && (args.length !== 2 || args[0] !== "--hc" || !validProvisionPath(args[1]))) {
       return emitOutcome(io, outcome(2, "setup-invalid-arguments"), json, use);
     }
     const result = await setupHub(root, { hc: args[1] });
@@ -336,10 +336,10 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
       if (!request) return emitOutcome(io, outcome(2, "invalid-arguments"), jsonOutput, "Invalid provisioning arguments.\n");
       const provisionIO = jsonOutput ? { out: io.err, err: io.err } : io;
       const result = await runProvisionCli({ root, ...request }, provisionIO, { bundleUrl: options?.bundleUrl });
-      if (jsonOutput) return emitOutcome(io, result, true, undefined, request.enroll ? "first-provision" : undefined);
+      if (jsonOutput) return emitOutcome(io, result, true, undefined, request.enroll ? "enrollment" : undefined);
       if (request.enroll) {
         const { globalRoot, npmPrefix, node } = request.enroll;
-        const value = safeControlOutcome(result, "first-provision").value as { installedCli?: string } | null;
+        const value = safeControlOutcome(result, "enrollment").value as { installedCli?: string } | null;
         if (value?.installedCli) {
           const quote = (path: string) => /^[A-Za-z0-9_./@-]+$/.test(path) ? path : `'${path.replace(/'/g, "'\\''")}'`;
           io.out(`Installed CLI: ${value.installedCli}\n`);

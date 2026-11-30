@@ -5,6 +5,7 @@ import { readPeer } from "../config";
 import type { Peer, RoamConfig } from "../contracts";
 import { loadHerdrConfig } from "../host-config";
 import { isMachineId } from "../machine-id";
+import { readPublishedDirectPeers } from "../peer-publication";
 
 export const V0_ROUTE_MAX_BYTES: number = 64 * 1024;
 interface V0RoutePeers {
@@ -99,5 +100,6 @@ export function readV0Routes(root: string, config: RoamConfig): V0Routes {
   const agentDir = loadHerdrConfig(root).agentDirectory;
   if (!isAbsolute(agentDir) || process.env.PI_CODING_AGENT_DIR !== undefined && process.env.PI_CODING_AGENT_DIR !== agentDir)
     throw new Error("Intercom agent directory mismatch");
-  return { ...routes, agentDir, relays: routes.version === 2 ? routes.relays ?? [] : [], linkTo: routes.version === 2 ? routes.linkTo ?? [] : [] };
+  return { ...routes, sendTo: readPublishedDirectPeers(root, config, routes), agentDir,
+    relays: routes.version === 2 ? routes.relays ?? [] : [], linkTo: routes.version === 2 ? routes.linkTo ?? [] : [] };
 }

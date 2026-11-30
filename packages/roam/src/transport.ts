@@ -12,6 +12,7 @@ import { isMachineId } from './machine-id';
 import { normalizeConfiguredClis, normalizeCoreUnit, parseBootstrapInventory, sanitizeBootstrapError } from './bootstrap-reply';
 import type { BootstrapPeer, CallOptions, Journal, Peer, Transport } from './contracts';
 import type { AgentDirectoryProbe, CoreFence, LegacyPairStatus } from './provision-contracts';
+import type { EnrollmentReservation } from "./peer-reservations";
 import { LEGACY_PAIR_INVENTORY_FAILURES } from './provision-contracts';
 import { validSettingsDigests, validSelectedPaths } from './selected-files';
 import { destinationPermissionPath, isPermissionTighteningCount, permissionTreeRoot, isAgentModeFailure, isInstallModeFailure, isAgentModeRepairs, isAgentModePreview, agentModeRefusal } from './provision-permissions';
@@ -100,7 +101,7 @@ export interface ProvisionTransport {
   launchRelease(peer: Peer, operationId: string, requestFile: string): Promise<{ terminal: string }>;
 }
 
-type FirstBoxRoute = { alias: string; core: CoreFence };
+type EnrollmentRoute = Pick<EnrollmentReservation, "alias" | "core">;
 
 async function observeRoute(binary: string, env: Readonly<NodeJS.ProcessEnv>, alias: string, signal: AbortSignal, exactOnly: boolean): Promise<{ core: CoreObservation; connected: boolean }> {
   const call = { timeoutMs: DEFAULT_LIMITS.controlMs, signal };
@@ -123,15 +124,19 @@ async function observeRoute(binary: string, env: Readonly<NodeJS.ProcessEnv>, al
 }
 
 /** Select an exact connected name without probing or trusting the box's Spider identity. */
-export async function observeProvisionRoute(options: Pick<TransportOptions, 'binary' | 'env'>, alias: string): Promise<CoreFence> {
+export async function observeProvisionRoute(options: Pick<TransportOptions, 'binary' | 'env'>, alias: string, configured = false): Promise<CoreFence> {
   createArgvClient(options); // Apply the same socket/isolation guard as provision transport.
   const env = Object.freeze({ ...options.env, HC_SOCKET: selectedSocket(options.env) });
-  try { return (await observeRoute(options.binary, env, alias, AbortSignal.timeout(DEFAULT_LIMITS.controlMs), true)).core; }
+  try {
+    const { core } = await observeRoute(options.binary, env, alias, AbortSignal.timeout(DEFAULT_LIMITS.controlMs), !configured);
+    if (!validCore(core) || core.local === core.remote) throw new HerdrError("invalid-reply", "Cannot verify the configured core");
+    return core;
+  }
   catch (error) { throw sanitizeBootstrapError(error); }
 }
 
-function transportPorts(options: TransportOptions, journal?: Journal, reservation?: FirstBoxRoute): ProvisionTransport {
-  const firstBox = reservation && { alias: reservation.alias, core: { ...reservation.core } };
+function transportPorts(options: TransportOptions, journal?: Journal, reservation?: EnrollmentRoute): ProvisionTransport {
+  const pinnedEnrollment = reservation && { alias: reservation.alias, core: { ...reservation.core } };
   const binary = options.binary;
   const client = createArgvClient({ binary, env: options.env });
   const env = Object.freeze({ ...options.env, HC_SOCKET: selectedSocket(options.env) });
@@ -140,14 +145,14 @@ function transportPorts(options: TransportOptions, journal?: Journal, reservatio
   const provisionCores = new Map<string, CoreObservation>();
 
   async function observe(alias: string, signal: AbortSignal) {
-    if (!firstBox) return observeRoute(binary, env, alias, signal, false);
-    if (alias !== firstBox.alias) throw new HerdrError('machine-not-enrolled', 'The requested machine is not reserved');
+    if (!pinnedEnrollment) return observeRoute(binary, env, alias, signal, false);
+    if (alias !== pinnedEnrollment.alias) throw new HerdrError('machine-not-enrolled', 'The requested machine is not reserved');
     // Any missing or ambiguous observation after reservation is uncertainty, not
     // permission to direct work to a replacement or to reserve a different UUID.
     let observation;
     try { observation = await observeRoute(binary, env, alias, signal, true); }
     catch { throw new HerdrError('core-unavailable', 'Cannot verify the reserved Herdr route'); }
-    if (!sameCore(observation.core, firstBox.core)) throw coreChanged();
+    if (!sameCore(observation.core, pinnedEnrollment.core)) throw coreChanged();
     return observation;
   }
 
@@ -374,7 +379,7 @@ function transportPorts(options: TransportOptions, journal?: Journal, reservatio
     async executeProvision(peer, request) {
       const state = resolved(peer);
       if (!request || typeof request !== 'object' || typeof request.action !== 'string' || !isProvisionAction(request.action) ||
-          request.action === 'roaming-enabled' && (firstBox || Object.hasOwn(request, 'restoreAutostart')) ||
+          request.action === 'roaming-enabled' && (pinnedEnrollment || Object.hasOwn(request, 'restoreAutostart')) ||
           typeof request.operationId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(request.operationId) ||
           request.machineId !== state.peer.machineId || request.globalRoot !== state.peer.globalRoot || request.node !== state.peer.node ||
           request.pi !== state.peer.pi || request.cli !== state.peer.cli) throw new HerdrError('invalid-provision-request', 'Invalid provisioning request');
@@ -641,7 +646,7 @@ function transportPorts(options: TransportOptions, journal?: Journal, reservatio
       try {
         const result = await bracket({ kind: 'bootstrap', peer: target }, undefined, DEFAULT_LIMITS.controlMs, async (signal, remainingMs, core) => {
           if (!sameCore(core, expectedCore)) throw coreChanged();
-          const stdin = Buffer.from(JSON.stringify({ globalRoot: target.globalRoot, machineId: peer.machineId, core: peer.core, coreId: core.remote, operationId, ...(firstBox ? { fresh: true } : {}) }));
+          const stdin = Buffer.from(JSON.stringify({ globalRoot: target.globalRoot, machineId: peer.machineId, core: peer.core, coreId: core.remote, operationId, ...(pinnedEnrollment ? { fresh: true } : {}) }));
           const bytes = await client.exec(target.alias, [target.node, '--input-type=module-typescript', '-e', BOOTSTRAP_IDENTITY_SCRIPT],
             { timeoutMs: remainingMs, maxBytes: 16 * 1024, stdin, signal });
           let reply: Record<string, unknown>;
@@ -679,6 +684,6 @@ export function createTransport(options: TransportOptions): Transport {
 }
 
 /** A narrow pre-enrollment identity operation, separate from ordinary transport. */
-export function createProvisionTransport(options: TransportOptions, journal: Journal, firstBox?: FirstBoxRoute): ProvisionTransport {
-  return transportPorts(options, journal, firstBox);
+export function createProvisionTransport(options: TransportOptions, journal: Journal, enrollment?: EnrollmentReservation): ProvisionTransport {
+  return transportPorts(options, journal, enrollment);
 }

@@ -205,6 +205,8 @@ After setup finishes placing a session, it treats the session as closed by hand 
 
 ### Exact roaming sessions
 
+See [manage roaming boxes](roaming.md) to enroll another box, forget and remove a box, or reuse its alias.
+
 A v0 relocation launches Pi with the checked absolute executable and the exact installed session file. It does not rely on the core's `PATH` to find Pi. For a running home, relocation confirms that Pi holds the session-ID lock on the destination.
 
 Run relocation from the Mac with `spider roam relocate <session> <machine>`. If it is interrupted, retry the same command. Run `spider roam doctor` to inspect prerequisites. Do not open a second copy of the session or remove its ownership records to bypass a refusal. See [relocate a session](../architecture/roaming.md#relocate-a-session).

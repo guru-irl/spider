@@ -2,9 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans for inline work or superpowers:subagent-driven-development if separately approved. Steps use checkbox (`- [ ]`) syntax for tracking. This is a plan for later implementation, not authorization to start it.
 
-**Goal:** Enroll independent Linux boxes on one Mac hub, rebind a drained box to fresh roots, and close provision operations in the journal.
+**Goal:** Enroll independent Linux boxes on one Mac hub, remove a forgotten box, reuse its alias, and close finished installation operations in the journal. Deferred phase 2 adds rebind for a drained box.
 
-**Architecture:** Keep `config.json` and `intercom-v0.json` as checked projections of journaled changes. Import reservations into an alias-keyed table in the private hub journal, and use the existing installer for every fresh root. Rebind runs with the hub stopped and fences the old UUID before the new binding can serve.
+**Architecture:** Keep `config.json` and `intercom-v0.json` as checked projections of journaled changes. Import reservations into an alias-keyed table in the private hub journal, and use the existing installer for every fresh root. Phase 1 uses forget and removal before a fresh enrollment. The deferred rebind design keeps the hub stopped and fences the old UUID before the new binding can serve.
 
 **Tech stack:** TypeScript, SQLite, Vitest, the existing Herdr transport, launchd, and systemd user services.
 
@@ -34,11 +34,11 @@
 | Start | **1** journal completion, **2** route limits, **6** rebind evidence. |
 | 1 | **3** reservation storage. It can overlap **2** and **6**. |
 | 2 and 3 | **4** publication helper. It can overlap **6**. |
-| 1 through 4 | **5** enrollment wiring. It can overlap **7** after 6 and **8** after 3. Task 5 owns CLI and transport edits until it is green. |
-| 4 | **8** maintenance gate. It can overlap **5** and **7**. Task 8 owns v0 runtime, service control, and disabled forget until it is green. |
-| 6 | **7** box-side retirement. It can overlap **3**, **4**, **5**, and **8**. Wire its private CLI and bootstrap dispatch in Task 9, not here. |
-| 5, 6, 7, and 8 | **9** explicit rebind and cutover. This is the first task to compose those interfaces. |
-| 9 | **10** packed Herdr coverage and guide. |
+| 1 through 4 | **5** enrollment wiring. |
+| 4 and 6 | **R** removal of a forgotten peer. |
+| 5, 6, and R | **10** packed Herdr coverage and guide. |
+
+Tasks **7**, **8**, and **9** are deferred to phase 2. Their design stays below for later implementation. Task 7 depends on 6. Task 8 depends on 4. Task 9 combines 5, 6, 7, and 8. Phase 1 does not add a rebind command or flags.
 
 File lists are relative to the repository root. Unless a path starts with `packages/`, `docs/`, or `scripts/`, paths in tasks 1 through 9 are relative to `packages/roam/src/`. Later tasks may extend an earlier test file only after the earlier task is green.
 
@@ -118,7 +118,7 @@ Use `npm test -- <one-file> --maxWorkers=1` for the one permitted local test fil
 - [ ] **Green:** Inspect the authoritative home and journal rows with existing decoders. Use the `sync-peer` batch, typed move records, and exact transition evidence to attribute work, not the digest or string search. Distinguish authoritative moves from settled participant copies. Require complete, stable evidence. Do not mutate DBs in this function.
 - [ ] **Accept:** Every precondition fails for its own literal reason; fully drained evidence passes. The before and after logical DB snapshots match. Commit the task files.
 
-### Task 7: Retire an exact old root without deleting it
+### Task 7: Retire an exact old root without deleting it (phase 2, deferred)
 
 **Files:** Create `rebind-source.ts` and `__tests__/rebind-source.test.ts`. Modify `config.ts` for the retired-state refusal. Task 9 owns remote dispatch and the packaged CLI entry points.
 
@@ -129,7 +129,7 @@ Use `npm test -- <one-file> --maxWorkers=1` for the one permitted local test fil
 - [ ] **Green:** Under the old root's lock, verify no old unit or owner and recheck both identities and the pending work evidence. Write the exact `retiredBy` field and fsync. Make the existing active config parser reject that field specifically. Keep the existing refusal for unknown fields. Only the private retirement reader can accept and verify a previously retired preimage.
 - [ ] **Accept:** No DB, identity, release, transcript, or unit file changes. The same receipt survives reopen and the old active readers refuse. Commit the task files.
 
-### Task 8: Keep the hub stopped while a rebind is open
+### Task 8: Keep the hub stopped while a rebind is open (phase 2, deferred)
 
 **Files:** Create `rebind-state.ts` and `__tests__/rebind-state.test.ts`. Modify `production-controls.ts`, `relocate/runtime.ts`, `local-diagnostics.ts`, and `packages/host/src/roam/disabled-forget.ts`. Tests: `__tests__/cli-controls.test.ts`, `__tests__/relocate-runtime.test.ts`, and `packages/host/src/roam/__tests__/roam-disabled-forget.test.ts`.
 
@@ -140,7 +140,7 @@ Use `npm test -- <one-file> --maxWorkers=1` for the one permitted local test fil
 - [ ] **Green:** Derive the maintenance gate from the unfinished journal attempt. Check it under the locks that protect each writer. Keep enable's old pair check, even after clearing the gate. While pending, status is cached and reports the attempt without treating either slot as active. No runtime automatically clears or resumes a rebind.
 - [ ] **Accept:** A competing start, configuration change or offline home action cannot slip between a successful idle check and the durable intent. Confirm `roam-hub` is released before remote work. Run all owned files separately and commit the task files.
 
-### Task 9: Wire rebind, permanent UUID fencing, and forward recovery
+### Task 9: Wire rebind, permanent UUID fencing, and forward recovery (phase 2, deferred)
 
 **Files:** Create `rebind-cli.ts` and `__tests__/rebind-cli.test.ts`. Modify `rebind-state.ts`, `journal.ts`, `revocation.ts`, `commands.ts`, `cli.ts`, `production-controls.ts`, `provision-cli.ts`, `provision-config.ts`, `transport.ts`, `bootstrap-script.ts`, `relocate/intercom-routes.ts`, and `relocate/remote.ts`. Tests also cover `__tests__/commands.test.ts`, `__tests__/cli-controls.test.ts`, `__tests__/provision-transport.test.ts`, `__tests__/relocate-runtime.test.ts`, and `__tests__/relocate-intercom.test.ts`.
 
@@ -153,13 +153,22 @@ Use `npm test -- <one-file> --maxWorkers=1` for the one permitted local test fil
 - [ ] **Green:** Wire the new verb, errors, and exact ID checks. Extend `safeControlOutcome` for the four allowlisted rebind value fields, and check one JSON outcome with diagnostics only on stderr; never serialize a raw receipt. Reuse the fresh setup with no publisher until the cutover. Record intent before remote retirement. Use the single hub configuration lock for checked writes and the final reservation/fence/result commit. Treat revocation as an identity fence in live transport, v0 ingress and direct Intercom, including stale handles, not just as a removed array entry. Safe replay matches the journal before resolving the current alias. Respect the terminal and abandon rules in the spec. No remote effect may run under the hub config lock.
 - [ ] **Accept:** Run the named files separately; exercise 0, 1, 2, and 3 exit classes with real saved state. Check `roam status` no longer lists completed provision or rebind IDs, no home epochs change, and no early replacement is selectable. Commit the task files.
 
-### Task 10: Exercise packed enrollment and rebind, then write the guide
+### Task R: Remove a forgotten peer
 
-**Files:** `packages/herdr/e2e/fixtures/roam-setup.ts`, `packages/herdr/e2e/fixtures/roam-relays.ts` (reuse or extend owned-core allocation without changing relay assertions), new `packages/herdr/e2e/fixtures/roam-multi-box.ts`, new `packages/herdr/e2e/scenarios/roam-multi-box.test.ts`, `packages/herdr/e2e/harness/__tests__/roam-relocate-startup.test.ts`, and `scripts/herdr-e2e.mjs` for story `R23`. Guide: new `docs/guide/roaming.md` and the link in `docs/guide/herdr.md`.
+Run `spider roam remove <alias> --from <uuid> [--operation-id <id>] [--yes] [--json]` on the Mac hub. The hub may be enabled or disabled.
 
-**Interface:** Add `runRoamEnrollmentCommands(input: RoamRosterInputs, ports: RosterCommandPorts): Promise<{ hubId: string; boxes: ReadonlyMap<string, RoamingFixtureMachine> }>` with setup and hub enable once, then per-alias enrollment, enable, and mapping. Keep `runRoamSetupCommands` as the one-box fixture wrapper for R18 and R20. Reuse the existing packed executable and service-manager ports with isolated directories, one core socket and one unit directory per box. Use each box's owned `env` for direct `suite.invoke` calls. Keep the existing two-valued `Side` API for legacy fixtures; add an alias to the new roster inputs rather than treating an extra core as `dest`.
+- [ ] **Red:** Drive the public remove command against real hub state. Require the exact alias and UUIDv4, an existing revocation from forget with destroyed confirmation, no homes on that UUID including stopped or legacy rows, no incomplete operation involving that UUID, and no move in flight on the hub. Treat unknown operation attribution as involved.
+- [ ] **Green:** Use Task 6's durable evidence and Task 4's checked publication. Record the removal intent before removing the exact peer and direct route. Commit the reservation removal with the completed outcome. Replay with the same operation ID. The revocation is permanent, and removal does not contact the box or change homes.
+- [ ] **Accept:** Expect code 0 `peer-removed`, including completed replay. Expect code 1 `peer-mismatch`, `peer-not-revoked`, `peer-has-homes`, `peer-operation-incomplete`, or `peer-move-in-flight` for a failed prerequisite. Expect code 2 `invalid-arguments` for invalid syntax and code 3 `remove-pending` for a busy lock, unreadable evidence, or interrupted publication. Verify that fresh enrollment can reuse the alias but cannot reuse the revoked UUID.
 
-- [ ] **Red:** Extend the setup driver test to pass a roster with four aliases. Assert one hub enable and four distinct public enrollment commands, each with its own operation ID. The first accepted result must not end the loop. Add a packed story that runs on a pre-feature build for the initial red: enroll A, then B (base fails on B), then C and D on the final build. Assert four distinct UUIDs, real per-box schema and Herdr routes, and the same original hub PID and socket across enrollment. Preserve both clones mapped in the existing one-box regression.
-- [ ] **Run red:** Run the setup driver test file. For `R23`, run the new story on the base in Linux CI with its harness registration present. Expect B's first-box conflict, not a harness or socket error. In the post-enrollment phase, disable a drained B and the hub, rebind while A's data is preserved, enable again, map the new root, and verify targeted sync and a round trip with one owner. Assert the old UUID is rejected and the old root still exists. Keep all fixture teardown and deadline rules.
-- [ ] **Green:** Generalize the driver without hand-writing product files. Supply only external prerequisites in the new story: owned cores/routes, sign-in fixture, offline release and platform service adapter. Existing stories keep their scope and assertions. Register R23 for explicit selection in the existing headless runner; do not change story timeouts or the default tiers. Add the guide after the end-to-end command flow is green. Keep actual enrollment syntax in CLI help and write only the user-facing term in the guide.
-- [ ] **Accept:** Run `npm run test:herdr:e2e -- --built --tier headless --story R23,R18,R20,R22` on Linux CI with the usual fixture guard, and the normal build, `typecheck:herdr:e2e`, and root test gates. The fixture leaves no services, sockets, or files outside its owned directories. Check the new guide and link for generic paths and permitted terms. Commit the task files. A separate approved rollout window, not this plan, is required for real boxes.
+### Task 10: Exercise packed enrollment and removal, then write the guide
+
+**Files:** `packages/herdr/e2e/fixtures/roam-setup.ts`, `packages/herdr/e2e/fixtures/roam-relays.ts`, new `packages/herdr/e2e/fixtures/roam-multi-box.ts`, new `packages/herdr/e2e/scenarios/roam-multi-box.test.ts`, `packages/herdr/e2e/harness/__tests__/roam-relocate-startup.test.ts`, the runner contract, and `scripts/herdr-e2e.mjs` for story `R23`. Guide: new `docs/guide/roaming.md` and the link in `docs/guide/herdr.md`.
+
+**Interface:** Add `runRoamEnrollmentCommands(input: RoamRosterInputs, ports: RosterCommandPorts): Promise<{ hubId: string; boxes: ReadonlyMap<string, RoamingFixtureMachine> }>` with setup and hub enable once, then per-alias enrollment, enable, and repository mapping. Keep `runRoamSetupCommands` as the one-box fixture wrapper for R18 and R20. Reuse the packed executable and service-manager ports with isolated directories, one core socket and one unit directory per box. Use each box's owned `env` for direct `suite.invoke` calls. Keep the two-valued `Side` API for legacy fixtures and give the roster inputs an explicit alias.
+
+- [ ] **Red:** Give the setup driver test four aliases. Assert one hub enable and four distinct public enrollment commands, each with its own operation ID. The first accepted result must not end the loop. Preserve both repository mappings in the existing one-box regression.
+- [ ] **Packed red:** Run R23 on pre-feature Linux CI with its fixture and registration present. Enroll A, then B. Expect the first-box conflict at B, not a fixture or socket error.
+- [ ] **Packed green:** Enroll A and B on separate owned cores. Assert distinct UUIDs, real per-box schema and Herdr routes, and the same hub PID and socket across enrollment. Stop B's services, use forget with the destroyed confirmation, and remove B by exact UUID. Assert that B's config, route, and reservation entries are gone and that A's entries are byte-identical. Enroll B again with fresh roots on a fresh owned core. Assert a new UUID and named revocation refusals for the old UUID. Relocate a session from the hub to the new B and back. Verify one owner at each observed step.
+- [ ] **Accept:** Supply only external prerequisites in R23. Keep R18, R20, and all story timeouts unchanged. Register R23 for serial explicit selection without changing any default tier. Run `npm run test:herdr:e2e -- --built --tier headless --story R23,R18,R20,R22` on Linux CI with the usual fixture guard. Run the build, root and Herdr end-to-end typechecks, and repository guards. The fixture leaves no services, sockets, or files outside its owned directories.
+- [ ] **Guide:** Explain how to enroll another box, forget and remove a box, and enroll its alias again. Use placeholders and point to `spider --help` for enrollment syntax. Check the guide and the new Herdr link for public text. Real boxes require a separate approved rollout window.

@@ -54,13 +54,47 @@ function tagDbOpen(file: string, tag: string, openedBy: string[]) {
   });
 }
 
+async function loadSubagents() {
+  const subagents = await import("../index");
+  subagents.registerSubagentActions({ registerAction() {} }, { on() {} });
+  return subagents;
+}
+
+it("refreshes the registry at activation and keeps the new code when an older callback runs", async () => {
+  const db = runDb();
+  const openedBy: string[] = [];
+  tagDbOpen(db.path, "first", openedBy);
+  const first = await loadSubagents();
+  const before = startRun(db, "before-activation");
+  const after = startRun(db, "after-activation");
+  first.registerShared(child(before, db.path, "before-activation").init);
+  first.registerShared(child(after, db.path, "after-activation").init);
+  first.parkSession("before-activation");
+  const dispose = (sessionId: string) => first.sharedRegistry().disposeSession(sessionId, "owner stopped");
+  openedBy.length = 0;
+
+  vi.resetModules();
+  tagDbOpen(db.path, "second", openedBy);
+  await import("../index");
+  await dispose("before-activation");
+  expect.soft(openedBy).toEqual(["first"]);
+
+  await loadSubagents();
+  first.parkSession("after-activation");
+  openedBy.length = 0;
+  await dispose("after-activation");
+  expect(openedBy).toEqual(["second"]);
+  expect(db.store.get(before)?.status).toBe("cancelled");
+  expect(db.store.get(after)?.status).toBe("cancelled");
+});
+
 it("runs the latest session disposer on the old v1 registry without replacing its data", async () => {
   const db = runDb();
   const id = startRun(db, "owner");
   const otherId = startRun(db, "other");
   const openedBy: string[] = [];
   tagDbOpen(db.path, "first", openedBy);
-  const first = await import("../child-registry");
+  const first = await loadSubagents();
   const a = child(id, db.path), b = child(otherId, db.path, "other");
   first.registerShared(a.init);
   const other = first.registerShared(b.init);
@@ -71,7 +105,7 @@ it("runs the latest session disposer on the old v1 registry without replacing it
 
   vi.resetModules();
   tagDbOpen(db.path, "second", openedBy);
-  const second = await import("../child-registry");
+  const second = await loadSubagents();
   expect(second.sharedRegistry()).toBe(registry);
   await registry.disposeSession("owner", "owner stopped");
 
@@ -87,7 +121,7 @@ it("runs the latest exit sweep through the same process listener", async () => {
   const db = runDb();
   const openedBy: string[] = [];
   tagDbOpen(db.path, "first", openedBy);
-  const first = await import("../child-registry");
+  const first = await loadSubagents();
   const id = startRun(db, "owner");
   first.registerShared(child(id, db.path).init);
   first.parkSession("owner");
@@ -97,7 +131,7 @@ it("runs the latest exit sweep through the same process listener", async () => {
 
   vi.resetModules();
   tagDbOpen(db.path, "second", openedBy);
-  await import("../child-registry");
+  await loadSubagents();
   expect(testExitListeners()).toEqual(listeners);
   runExitListeners();
 
@@ -137,7 +171,7 @@ it("upgrades the legacy boolean exit hook and leaves no detached child for the o
     checkProcessIdentity: () => ({ matches: true }),
   }));
 
-  const next = await import("../child-registry");
+  const next = await loadSubagents();
   const upgraded = next.sharedRegistry();
   expect(upgraded).toBe(legacy);
   expect(acceptsLegacyV1(upgraded)).toBe(true);
@@ -164,8 +198,9 @@ it("replaces a malformed v1 registry without installing v1 code in a foreign reg
   teardown.push(() => { delete globals[foreignKey]; });
   globals[registryKey] = malformed;
 
-  const next = await import("../child-registry");
-  expect(next.sharedRegistry()).not.toBe(malformed);
+  const next = await loadSubagents();
+  expect(globals[registryKey]).not.toBe(malformed);
+  expect(next.sharedRegistry()).toBe(globals[registryKey]);
   expect(globals[foreignKey]).toBe(foreign);
   expect(foreign.disposeSession).toBe(dispose);
   expect([...foreign.tailCursors]).toEqual([["other", 8]]);
@@ -185,7 +220,7 @@ it("delivers an exit from the original wait observer through the latest completi
     });
   }
   tagCompletion("first");
-  const first = await import("../child-registry");
+  const first = await loadSubagents();
   const { path } = runDb();
   const a = child("runs-across-reload", path);
   const entry = first.registerShared(a.init);
@@ -195,7 +230,7 @@ it("delivers an exit from the original wait observer through the latest completi
 
   vi.resetModules();
   tagCompletion("second");
-  const second = await import("../child-registry");
+  const second = await loadSubagents();
   const sink = vi.fn();
   expect(second.adoptShared("owner", e => { e.sink = sink; }).adopted).toEqual([entry.runId]);
   deliveredBy.length = 0;
@@ -215,7 +250,7 @@ it("expires with the latest code at the original deadline even after refused ado
   const db = runDb();
   const openedBy: string[] = [];
   tagDbOpen(db.path, "first", openedBy);
-  const first = await import("../child-registry");
+  const first = await loadSubagents();
   const id = startRun(db, "owner");
   const a = child(id, db.path);
   first.registerShared(a.init);
@@ -225,7 +260,7 @@ it("expires with the latest code at the original deadline even after refused ado
 
   vi.resetModules();
   tagDbOpen(db.path, "second", openedBy);
-  const next = await import("../child-registry");
+  const next = await loadSubagents();
   const bId = startRun(db, "refused");
   const b = child(bId, db.path, "refused");
   // Park via the retained first module too: it may not overwrite the latest slot.

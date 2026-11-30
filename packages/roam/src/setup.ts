@@ -12,11 +12,12 @@ import type { MachineId } from "@spider/db-core/roam/types";
 import { observeCoreIdentity } from "@spider/herdr/client/hc";
 import { parseHerdrConfig } from "@spider/herdr/config";
 import { syncStateDirectory, withProcessLock, writePrivateJson } from "@spider/herdr/sessions/registry";
-import { parseConfig, readPeer } from "./config";
+import { parseConfig } from "./config";
 import type { Outcome, RoamConfig } from "./contracts";
 import { openDiagnosticSnapshot } from "./diagnostic-snapshot";
 import { readSupervisorCorePin, supervisorCoreEnvironment } from "./enrollment";
 import { isMachineId } from "./machine-id";
+import { parseV0RouteFile, V0_ROUTE_MAX_BYTES } from "./relocate/intercom-routes";
 
 export type BoxSetupRequest = { version: 1; machineId: MachineId; hubMachineId: MachineId; coreId: string; agentDir: string };
 export type BoxSetupReceipt = { version: 1; kind: "v0-setup"; machineId: MachineId; hubMachineId: MachineId; coreId: string };
@@ -124,8 +125,8 @@ function json(file: string, maximum = MAX_JSON, mode: FileMode = "private"): unk
   const value = text(file, maximum, mode);
   return value === undefined ? undefined : JSON.parse(value) as unknown;
 }
-function publish(file: string, value: unknown): Promise<void> {
-  return writePrivateJson(file, value, async (source, target) => { await link(source, target); await unlink(source); });
+function publish(file: string, value: unknown, maximum?: number): Promise<void> {
+  return writePrivateJson(file, value, async (source, target) => { await link(source, target); await unlink(source); }, maximum);
 }
 function localState(root: string): Prepared {
   if (!directory(root, false) || !directory(join(root, "roam"), true)) throw refusal();
@@ -196,21 +197,25 @@ function herdrState(root: string, desired: HerdrSelection, box: boolean, mustExi
     core: { binary: desired.binary, config: coreConfig }, machines: [] } };
 }
 function checkRoutes(value: unknown, config: RoamConfig | null) {
-  if (!exact(value, ["version", "sendTo", "acceptFrom"]) || value.version !== 1 || !Array.isArray(value.sendTo) || !Array.isArray(value.acceptFrom)) throw refusal();
-  if (config?.role === "box") {
-    if (value.sendTo.length !== 0 || !isDeepStrictEqual(value.acceptFrom, [{ machineId: config.hubMachineId, alias: "mac" }])) throw refusal();
+  if (!config) {
+    // A setup interrupted before publishing the hub config can only have empty routes.
+    if (!isDeepStrictEqual(value, { version: 1, sendTo: [], acceptFrom: [] })) throw refusal();
+    return;
+  }
+  const routes = parseV0RouteFile(value, config);
+  if (routes.version !== 1) throw refusal();
+  if (config.role === "box") {
+    if (routes.sendTo.length !== 0 || !isDeepStrictEqual(routes.acceptFrom, [{ machineId: config.hubMachineId, alias: "mac" }])) throw refusal();
   } else {
-    const peers = config?.peers ?? [];
-    if (value.acceptFrom.length !== 0 || value.sendTo.length > 8 || value.sendTo.length > peers.length) throw refusal();
-    const outbound = value.sendTo.map(readPeer);
-    if (new Set(outbound.map(peer => peer.machineId)).size !== outbound.length || outbound.some(peer => !peer.agentDir || !peers.some(entry => isDeepStrictEqual(entry, peer)))) throw refusal();
+    const peers = new Map(config.peers.map(peer => [peer.machineId, peer]));
+    if (routes.sendTo.some(peer => !isDeepStrictEqual(peers.get(peer.machineId), peer))) throw refusal();
   }
 }
 async function prepare(state: Prepared, desired: HerdrSelection, box: boolean): Promise<MachineId> {
   const { root, config, identity } = state;
   const database = join(root, "spider.db"), routesFile = join(root, "roam", "intercom-v0.json");
   const verifyOnly = box ? config?.enabled === true : config !== null;
-  const db = inspectDatabase(database, identity), routes = json(routesFile, 64 * 1024);
+  const db = inspectDatabase(database, identity), routes = json(routesFile, V0_ROUTE_MAX_BYTES);
   if (verifyOnly && (db !== "prepared" || routes === undefined)) throw refusal("setup-published-state-missing");
   const herdr = herdrState(root, desired, box, verifyOnly);
   if (routes !== undefined) checkRoutes(routes, config);
@@ -221,10 +226,10 @@ async function prepare(state: Prepared, desired: HerdrSelection, box: boolean): 
     await publish(herdr.file, herdr.create);
   }
   if (routes === undefined) await publish(routesFile, { version: 1, sendTo: [],
-    acceptFrom: box ? [{ machineId: config!.hubMachineId, alias: "mac" }] : [] });
+    acceptFrom: box ? [{ machineId: config!.hubMachineId, alias: "mac" }] : [] }, V0_ROUTE_MAX_BYTES);
   if (inspectDatabase(database, machineId) !== "prepared") throw refusal("setup-published-state-missing");
   herdrState(root, desired, box, true);
-  const publishedRoutes = json(routesFile, 64 * 1024);
+  const publishedRoutes = json(routesFile, V0_ROUTE_MAX_BYTES);
   if (publishedRoutes === undefined) throw refusal("setup-published-state-missing");
   checkRoutes(publishedRoutes, config);
   return machineId;

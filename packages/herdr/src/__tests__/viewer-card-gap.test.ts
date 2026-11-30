@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { afterEach, expect, test } from 'vitest';
-import { Container, Text, stripTerminalSequences, type TuiMouseEvent } from '@earendil-works/pi-tui';
-import { createEditToolDefinition } from '@earendil-works/pi-coding-agent';
+import { Box, Container, Text, stripTerminalSequences, type TUI, type TuiMouseEvent } from '@earendil-works/pi-tui';
+import { CustomEditor, ToolExecutionComponent, createEditToolDefinition } from '@earendil-works/pi-coding-agent';
+import { flushLeft } from '@spider/ui';
+import { accentFixtureTheme } from '../../../host/src/__tests__/fixtures/accent-theme.js';
+import { installTranscriptBands } from '../../../host/src/input-band/transcript.js';
+import { renderSpiderCall, renderSpiderResult } from '../../../host/src/render-result.js';
 import { createPiRunView, type PiRunView } from '../viewers/pi-app.js';
 
 const views: PiRunView[] = [];
@@ -46,6 +50,34 @@ test.each([false, true])('adjacent viewer cards have chat half-edges with hidden
   expect(bottom).toBeDefined();
   expect(rendered[first + 1]).toBe(`\x1b[${bottom}m${'▀'.repeat(40)}\x1b[39m`);
   expect(rendered[first + 2]).toBe(`\x1b[${top}m${'▄'.repeat(40)}\x1b[39m`);
+});
+
+test('paints the same leading title-pill cell as the Pi transcript', () => {
+  const ui = { requestRender() {} } as unknown as TUI;
+  const view = createPiRunView({ ui, runName: 'test', ownerName: null, cwd: '/work/project', themeName: 'dark' });
+  views.push(view);
+  const args = { action: 'exec', code: 'true' };
+  const result = { content: [], details: { exitCode: 0 }, isError: false };
+  view.live({ type: 'tool_execution_start', toolCallId: 'call', toolName: 'spider', args });
+  view.live({ type: 'tool_execution_end', toolCallId: 'call', toolName: 'spider', result, isError: false });
+  const titleRow = (rows: string[]) => rows.find(row => stripTerminalSequences(row).includes('◆  exec')) ?? '';
+  const viewerTitle = titleRow(view.render(64));
+
+  const stop = installTranscriptBands({ Box, CustomEditor, ToolExecutionComponent }, {
+    inputBand: true, theme: accentFixtureTheme, iconStyle: () => 'text',
+  });
+  try {
+    const card = new ToolExecutionComponent('spider', 'call', args, { outputPad: 1 }, {
+      renderCall: (args, theme, context) => flushLeft(renderSpiderCall(args, theme, context)),
+      renderResult: (result, options, theme, context) => flushLeft(renderSpiderResult(result, options, theme, context)),
+    }, ui, '/work/project');
+    card.updateResult(result, false);
+    const piTitle = titleRow(card.render(64));
+    const pill = (row: string) => row.match(/\x1b\[(?:48;[0-9;]+|4[0-7]|10[0-7])m\x1b\[1m ?◆  exec /u)?.[0];
+    expect(pill(piTitle)).toContain(' ◆  exec ');
+    expect(pill(viewerTitle)).toBe(pill(piTitle));
+    expect(stripTerminalSequences(viewerTitle).indexOf('◆')).toBe(stripTerminalSequences(piTitle).indexOf('◆'));
+  } finally { stop(); }
 });
 
 test('generic fallback and native edit headers use half-edges', () => {

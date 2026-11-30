@@ -700,8 +700,8 @@ export function mountHerdr(pi: ExtensionAPI, options: HostHerdrOptions, testTimi
         const result = await makeMessageHandler()({ to: id, message: text }, options.actionContext(need(context)));
         return result.details as SteerReply;
       }, openView: view => { needAppConfig(); return views[view](need(context)); },
-      openStatus: options.notificationScreens?.openStatus,
-      openDecisions: options.notificationScreens?.openDecisions,
+      openStatus: options.notificationScreens ? () => options.notificationScreens!.openStatus() : undefined,
+      openDecisions: options.notificationScreens ? () => options.notificationScreens!.openDecisions() : undefined,
       openSession: async (destination, signal, openOptions) => {
         if (owner !== current || stopped) throw new HerdrError('wrong-generation', 'Session owner is no longer active');
         const selected = needAppConfig(), activeSignal = AbortSignal.any([observerAbort.signal, ...(signal ? [signal] : [])]);

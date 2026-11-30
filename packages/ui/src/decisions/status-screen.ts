@@ -197,7 +197,7 @@ export class StatusScreen implements Component {
           rows = this.pane.render(paneWidth, height);
         }
       }
-      return rows.map(row => " ".repeat(margin) + row);
+      return { rows: rows.map(row => " ".repeat(margin) + row), canScroll: this.pane.canScroll };
     });
   }
 }

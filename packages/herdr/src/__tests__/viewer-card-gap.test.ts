@@ -73,7 +73,7 @@ test('paints the same leading title-pill cell as the Pi transcript', () => {
     }, ui, '/work/project');
     card.updateResult(result, false);
     const piTitle = titleRow(card.render(64));
-    const pill = (row: string) => row.match(/\x1b\[(?:48;[0-9;]+|4[0-7]|10[0-7])m\x1b\[1m ?◆  exec /u)?.[0];
+    const pill = (row: string) => row.match(/\x1b\[(?:38;[0-9;]+|3[0-7]|9[0-7])m\x1b\[(?:48;[0-9;]+|4[0-7]|10[0-7])m\x1b\[1m\x1b\[7m ◆  exec \x1b\[27m/u)?.[0];
     expect(pill(piTitle)).toContain(' ◆  exec ');
     expect(pill(viewerTitle)).toBe(pill(piTitle));
     expect(stripTerminalSequences(viewerTitle).indexOf('◆')).toBe(stripTerminalSequences(piTitle).indexOf('◆'));

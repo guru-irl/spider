@@ -126,6 +126,7 @@ it("late moving publication cannot outrun undo", async () => {
     expect(homeOf(c.scoped.global, id)).toEqual(c.moving);
     expect(readSessionState(c.scoped.worktree, id)).toEqual(membership);
     expect(homeOf(c.source.global, id)).toEqual(restored);
+    // Fixture stand-in for the hub check; replace when the production check is wired.
     expect(c.hubAcknowledges(late.value[0])).toBe(false);
     await c.sync(c.scoped);
     await c.sync(c.full);

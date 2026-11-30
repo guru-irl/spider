@@ -86,6 +86,7 @@ export interface PiRunView {
   editor: Editor | null;
   getDraft(): string;
   clearDraft(): void;
+  readonly completedAssistantMessages: number;
   render(width: number): string[];
   footerLines(width: number): string[];
   addEntries(entries: readonly unknown[]): void;
@@ -168,6 +169,7 @@ export function createPiRunView(options: PiRunViewOptions): PiRunView {
   const tools = new Map<string, InstanceType<typeof ToolExecutionComponent>>();
   const streaming = new Map<string, InstanceType<typeof AssistantMessageComponent>>();
   const finished = new Set<string>(); // Message keys whose final content is shown.
+  let completedAssistantMessages = 0;
   const users = new Set<string>();
   const steers: { text: string; state: string; failed: boolean; sentAt: number }[] = [];
   let cwd = options.cwd; let ownerName = sanitize(options.ownerName); let runName = sanitize(options.runName);
@@ -289,6 +291,7 @@ export function createPiRunView(options: PiRunViewOptions): PiRunView {
         const key = messageKey(message);
         const live = key ? streaming.get(key) : undefined;
         if (key && finished.has(key) && !live) break;
+        completedAssistantMessages++;
         noteAssistant(message, entry);
         if (live) { live.updateContent(message as never, false); streaming.delete(key!); }
         else add(new AssistantMessageComponent(message as never, hideThinking, markdown, undefined, outputPad));
@@ -438,6 +441,7 @@ export function createPiRunView(options: PiRunViewOptions): PiRunView {
   return {
     root,
     parts: { history: hiddenNotice, transcript: chat, steers: pending, composer: editorSlot, footer: footerBox },
+    get completedAssistantMessages() { return completedAssistantMessages; },
     get editor() { return editor; },
     set editor(value) { editor = value; },
     getDraft: () => (editor ?? parkedEditor)?.getText() ?? '',
@@ -502,7 +506,7 @@ export function createPiRunView(options: PiRunViewOptions): PiRunView {
           if (!component) { component = new AssistantMessageComponent(undefined, hideThinking, markdown, undefined, outputPad); streaming.set(key, component); add(component); }
           component.updateContent(message as never, event.type !== 'message_end');
           assistantTools(message, event.type === 'message_end');
-          if (event.type === 'message_end') { streaming.delete(key); remember(finished, key); noteAssistant(message); }
+          if (event.type === 'message_end') { streaming.delete(key); remember(finished, key); completedAssistantMessages++; noteAssistant(message); }
           break;
         }
         case 'tool_execution_start': if (typeof event.toolCallId === 'string') toolComponent(event.toolCallId, String(event.toolName), event.args).markExecutionStarted(); break;

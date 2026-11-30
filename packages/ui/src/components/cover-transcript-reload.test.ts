@@ -29,3 +29,29 @@ it("uses the new masking code on a renderer that survives reload", async () => {
   next.coverTranscript(tui as unknown as TUI, panel);
   expect(tui.compositeOverlays([image])).toEqual(["beforeafter NEW"]);
 });
+
+it("migrates an older adapter once without applying both masks", () => {
+  const tui = renderer();
+  const covering = new WeakSet<Component>();
+  Object.defineProperty(tui, Symbol.for("spider.cover-transcript-images"), { value: covering });
+  tui.compositeOverlays = lines => covering.has(panel) ? lines.map(line => `${line} OLD`) : lines;
+  coverTranscript(tui as unknown as TUI, panel);
+  const wrapped = tui.compositeOverlays;
+  for (let i = 0; i < 20; i++) {
+    coverTranscript(tui as unknown as TUI, panel);
+    expect(tui.compositeOverlays).toBe(wrapped);
+  }
+  expect(tui.compositeOverlays([image])).toEqual(["beforeafter"]);
+  tui.overlayStack = [];
+  expect(tui.compositeOverlays([image])).toEqual([image]);
+});
+
+it("keeps the existing cover when another adapter cannot be replaced", () => {
+  const tui = renderer();
+  const covering = new WeakSet<Component>();
+  Object.defineProperty(tui, Symbol.for("spider.cover-transcript-images"), { value: covering });
+  Object.defineProperty(tui, "compositeOverlays", { configurable: false, value: (lines: string[]) =>
+    covering.has(panel) ? lines.map(line => line.replace(/\x1b_G[^\x1b]*\x1b\\\\/gu, "")) : lines });
+  coverTranscript(tui as unknown as TUI, panel);
+  expect(tui.compositeOverlays([image])).toEqual(["beforeafter"]);
+});

@@ -123,6 +123,29 @@ export function renderMachinePill(fact, theme, font, control) {
 const absolute = value => typeof value === 'string' && (/^\//.test(value) || /^[a-zA-Z]:[\\/]/.test(value)) && !value.includes('\0');
 const operationId = () => Date.now().toString(36) + Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
 
+// Every pane header reads one shared snapshot. Herdr runs each request as a new node process, so a
+// request per header every 5 s grows with the number of panes and queues them all on the pane service.
+const HEADER_SNAPSHOT_REUSE_MS = 4000;
+const headerSnapshot = { inflight: null, reply: null, at: 0 };
+async function fetchHeaderSnapshot(host, config) {
+  const request = { version: 1, op: 'snapshot', operationId: operationId() };
+  const result = await host.exec(config.nodePath, [config.cliPath, 'panes', 'request', '--json', JSON.stringify(request)], { timeout: 5000 });
+  const reply = result.code === 0 ? JSON.parse(result.stdout) : null;
+  return reply?.version === 1 && reply.kind === 'snapshot' && Array.isArray(reply.presentations) && reply.targetFacts && typeof reply.targetFacts === 'object' ? reply : null;
+}
+function readHeaderSnapshot(host, config) {
+  const age = Date.now() - headerSnapshot.at;
+  // A clock that stepped backwards gives a negative age; treat that reply as stale.
+  if (headerSnapshot.reply && age >= 0 && age < HEADER_SNAPSHOT_REUSE_MS) return Promise.resolve(headerSnapshot.reply);
+  if (headerSnapshot.inflight) return headerSnapshot.inflight;
+  // Settle in callbacks, which run after the assignment below, so a failed request never stays cached.
+  const pending = fetchHeaderSnapshot(host, config).then(
+    reply => { headerSnapshot.inflight = null; if (reply) { headerSnapshot.reply = reply; headerSnapshot.at = Date.now(); } return reply; },
+    error => { headerSnapshot.inflight = null; throw error; });
+  headerSnapshot.inflight = pending;
+  return pending;
+}
+
 export function initPaneHeaderProjection(view, cx, host) {
   const state = view.machineProjection = { closed: false, pending: false, timer: null };
   if (!cx || host.checking?.()) return;
@@ -135,10 +158,8 @@ export function initPaneHeaderProjection(view, cx, host) {
         if (state.pending || state.closed) return;
         state.pending = true;
         try {
-          const request = { version: 1, op: 'snapshot', operationId: operationId() };
-          const result = await host.exec(config.nodePath, [config.cliPath, 'panes', 'request', '--json', JSON.stringify(request)], { timeout: 5000 });
-          const reply = result.code === 0 ? JSON.parse(result.stdout) : null;
-          if (!state.closed && reply?.version === 1 && reply.kind === 'snapshot' && Array.isArray(reply.presentations) && reply.targetFacts && typeof reply.targetFacts === 'object') {
+          const reply = await readHeaderSnapshot(host, config);
+          if (!state.closed && reply) {
             view.machineSnapshot = { presentations: reply.presentations, targetFacts: reply.targetFacts };
             context.notify();
           }

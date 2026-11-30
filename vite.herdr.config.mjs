@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 import { defineConfig } from 'vite';
 import { builtinModules } from 'node:module';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { captureBuildId, formatBuildId } from './scripts/build-id.mjs';
 import { archiveMaps, sourcemap } from './scripts/selection/build-maps.mjs';
 
 const entries = {
@@ -22,7 +25,12 @@ const builtins = new Set(builtinModules.flatMap(name => [name, `node:${name}`]))
 export default defineConfig(({ mode }) => {
   const entry = entries[mode];
   if (!entry) throw new Error(`Unknown Herdr build entry: ${mode}`);
+  const buildMarker = mode === 'feed-reader' ? formatBuildId(captureBuildId({
+    cwd: fileURLToPath(new URL('.', import.meta.url)),
+    version: process.env.SPIDER_RELEASE_VERSION ?? JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version,
+  })) : null;
   return {
+    define: buildMarker ? { __SPIDER_FEED_READER_BUILD__: JSON.stringify(buildMarker) } : {},
     plugins: archiveMaps('herdr'),
     ssr: { target: 'node', noExternal: true },
     build: {
@@ -32,7 +40,7 @@ export default defineConfig(({ mode }) => {
         external: id => builtins.has(id) || peers.some(peer => id === peer || id.startsWith(`${peer}/`)),
         output: {
           format: 'es', entryFileNames: `${mode}.mjs`, codeSplitting: false,
-          banner: `/*! SPDX-License-Identifier: MIT — Herdr runtime. See NOTICE.md. SPIDER_HERDR_RUNTIME_ENTRY=${mode === 'remote-runtime'} SPIDER_PANE_ENDPOINT_ENTRY=${mode === 'pane-endpoint'} */`,
+          banner: `/*! SPDX-License-Identifier: MIT — Herdr runtime. See NOTICE.md. SPIDER_HERDR_RUNTIME_ENTRY=${mode === 'remote-runtime'} SPIDER_PANE_ENDPOINT_ENTRY=${mode === 'pane-endpoint'}${buildMarker ? ` ${buildMarker}` : ''} */`,
         },
       },
     },

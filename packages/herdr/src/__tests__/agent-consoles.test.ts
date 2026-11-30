@@ -1,12 +1,18 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { createHash } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import type { Writable } from 'node:stream';
+import * as paneLease from '../../../host/src/herdr/pane-lease.js';
 import { openRetainedConsole } from './console-view-fixture.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { connect } from 'node:net';
+import { atomicRuntimeFile, encodeRuntimePublication, parseRuntimePublication } from '../remote/runtime.js';
 import { paths } from '@spider/db-core';
 import type { ExtensionAPI, ExtensionContext, SessionShutdownEvent } from '@earendil-works/pi-coding-agent';
 import type { HcClient, JobHandle, JobId, MachineName, Owner, RunId, TerminalAddress, TerminalSummary } from '../contracts.js';
@@ -54,12 +60,101 @@ function withStaleConsoleSnapshots(hc: HcClient): HcClient {
       ? { ...event, terminals: event.terminals.filter(terminal => terminal.labels['spider.kind'] !== 'remote-console') } : event)) };
   } };
 }
+// The fake cores share the test filesystem. Pause the actual writer before
+// rename, or after truncation if the writer tries to write the live file.
+const pauseBindingWrite = String.raw`
+{
+  const fs = require('node:fs');
+  const { renameSync, writeFileSync } = fs, file = process.argv[2];
+  const pause = () => {
+    fs.writeSync(1, 'ready');
+    if (fs.readSync(3, Buffer.alloc(1)) !== 1) throw new Error('Test did not release the writer');
+  };
+  fs.renameSync = (from, to) => { if (to === file) pause(); renameSync(from, to); };
+  fs.writeFileSync = (target, ...args) => {
+    if (target === file) { writeFileSync(file, ''); pause(); }
+    writeFileSync(target, ...args);
+  };
+}
+`;
+async function writeViewBinding(node: string, file: string, bytes: Buffer, observe?: () => Promise<void>): Promise<void> {
+  // The regression also runs against the base, which uses hc.fileWrite.
+  const writer: unknown = Reflect.get(paneLease, 'CONSOLE_BINDING_WRITER');
+  if (typeof writer !== 'string') throw new Error('Missing console binding writer');
+  const child = spawn(node, ['-e', (observe ? pauseBindingWrite : '') + writer, dirname(dirname(dirname(file))), file],
+    { stdio: ['pipe', 'pipe', 'pipe', 'pipe'] });
+  const release = child.stdio[3] as Writable;
+  let error = '';
+  child.stderr.on('data', chunk => { error += chunk.toString(); });
+  const closed = once(child, 'close');
+  const input = once(child.stdin, 'finish');
+  try {
+    if (observe) {
+      const paused = Promise.race([once(child.stdout, 'data'), closed.then(() => { throw new Error(`Binding writer did not pause: ${error}`); })]);
+      child.stdin.end(bytes);
+      await Promise.all([input, paused]);
+      await observe();
+      release.end('1');
+      await closed;
+    } else {
+      child.stdin.end(bytes);
+      await Promise.all([input, closed]);
+    }
+    const [code] = await closed;
+    if (code !== 0) throw new Error(`Binding writer failed: ${error}`);
+  } finally { release.destroy(); child.kill(); }
+}
+
 it('creates one named, labelled remote console under parallel command launches', async () => {
   const { h, launch, remoteConsoles } = await fixture(); const module = api();
-  const hc = withStaleConsoleSnapshots(h.hc);
+  const stale = withStaleConsoleSnapshots(h.hc);
+  let firstAddress: TerminalAddress | undefined, bindingWrites = 0;
+  let outcome: 'continued' | 'finished' | undefined;
+  const duringSecondWrite = async (on: MachineName, file: string, write: (observe?: () => Promise<void>) => Promise<void>) => {
+    if (++bindingWrites !== 2) return write();
+    const socket = connect(h.remoteSocket);
+    let output = '';
+    let ready!: (started: boolean) => void, observed!: (result: 'continued' | 'finished') => void;
+    const started = new Promise<boolean>(resolve => { ready = resolve; });
+    const read = new Promise<'continued' | 'finished'>(resolve => { observed = resolve; });
+    socket.on('connect', () => socket.write(JSON.stringify({ argv: ['attach', firstAddress!.split('/').at(-1)] }) + '\n'));
+    socket.on('data', chunk => {
+      output += chunk.toString();
+      if (output.includes('Builder · remote.invalid')) ready(true);
+      if (output.includes('binding read observed')) observed('continued');
+    });
+    socket.on('end', () => { ready(false); observed('finished'); });
+    socket.on('error', () => { ready(false); observed('finished'); });
+    try {
+      expect(await started, 'the first console printed its title').toBe(true);
+      await write(async () => {
+        // A new title proves the runtime passed its lease check after the pause.
+        const metadataFile = join(dirname(file), 'console.json');
+        const metadata = await h.hc.fileRead(on, metadataFile);
+        await atomicRuntimeFile(metadataFile, encodeRuntimePublication({ ...parseRuntimePublication(metadata), title: 'binding read observed' }));
+        try { outcome = await read; } finally { await atomicRuntimeFile(metadataFile, metadata); }
+      });
+    } finally { socket.destroy(); }
+  };
+  const hc: HcClient = { ...stale,
+    run: async request => {
+      const handle = await stale.run(request);
+      if (request.labels['spider.kind'] === 'remote-console') firstAddress ??= handle.address;
+      return handle;
+    },
+    fileWrite: async (on, file, bytes, options) => file.endsWith('/view-lease.json')
+      ? duringSecondWrite(on, file, async observe => {
+        if (observe) { await writeFile(file, ''); await observe(); }
+        await stale.fileWrite(on, file, bytes, options);
+      })
+      : stale.fileWrite(on, file, bytes, options),
+  };
+  const publishViewLease: HcClient['fileWrite'] = (on, file, bytes) =>
+    duringSecondWrite(on, file, observe => writeViewBinding(h.nodeBinary, file, bytes, observe));
   const requests = await Promise.all(Array.from({ length: 8 }, () => launch({ ...h.owner!, name: 'Builder' })));
-  const consoles = await Promise.all(requests.map(request => module.ensureAgentConsole(request, hc, h.localEnv)));
+  const consoles = await Promise.all(requests.map(request => module.ensureAgentConsole(request, hc, h.localEnv, publishViewLease)));
   const calls = await remoteConsoles(); expect(calls, 'parallel view opens must issue one hc run').toHaveLength(1);
+  expect(outcome).toBe('continued');
   expect(new Set(consoles.map(console => console?.address)).size).toBe(1);
   const argv = calls[0].argv;
   expect(argv).toContain('--on'); expect(argv[argv.indexOf('--on') + 1]).toBe('remote.invalid'); expect(argv).toContain('--bg'); expect(argv).toContain('--no-notify'); expect(argv).toContain('--outlive-parent');
@@ -276,8 +371,9 @@ it.each(['new', 'resume', 'fork', 'quit'] as const)('closes a top-level console 
   const { h, launch } = reason === 'quit' ? await fixture() : lifecycleFixture(reason);
   const request = await launch();
   const store = reason === 'quit' ? null : await consoleModule.ensureAgentConsole(request, h.hc, h.localEnv);
+  const client = { ...h.hc, publishViewLease: h.hc.fileWrite };
   const console = reason === 'quit' ? await openRetainedConsole(request, h.hc, h.localEnv)
-    : await consoleModule.openAgentConsoleView({ ...request, displayLeaseFile: '/fixture/display-lease.json' }, h.hc, h.localEnv);
+    : await consoleModule.openAgentConsoleView({ ...request, displayLeaseFile: '/fixture/display-lease.json' }, client, h.localEnv);
   if (reason !== 'quit') expect(store).not.toBeNull();
   const module = api(); const event = events();
   const registration = module.registerAgentConsoleLifecycle(event.pi, { hc: h.hc, currentOwner: () => h.owner, env: h.localEnv });

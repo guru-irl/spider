@@ -11,6 +11,63 @@ const protocol = (effects: string[]) => effects.filter(e => !e.startsWith("save-
 afterEach(assertSafeHistories);
 
 describe("relocate", () => {
+  it("records the elapsed work for each step of a first move", async () => {
+    const s = state(); s.home = null;
+    const p = ports(s);
+    let wall = 1_000, monotonic = 100;
+    const advance = (ms: number) => { wall += ms * 10; monotonic += ms; };
+    const read = p.homes.read, initialize = p.homes.initialize, swap = p.homes.compareAndSwap;
+    const initialSource = p.initialSource, check = p.check, publish = p.publishHome;
+    const stop = p.stopSource, pull = p.pullSource, push = p.pushDestination;
+    const install = p.installDestination, start = p.start, confirm = p.confirm, save = p.journal.save;
+    p.homes.read = async (...args) => { const result = await read(...args); advance(2); return result; };
+    p.initialSource = async (...args) => { const result = await initialSource(...args); advance(3); return result; };
+    p.check = async (...args) => { const result = await check(...args); advance(5); return result; };
+    p.homes.initialize = async (...args) => { const result = await initialize(...args); advance(7); return result; };
+    p.homes.compareAndSwap = async (...args) => { const result = await swap(...args); advance(args[1].state === "moving" ? 11 : 31); return result; };
+    p.publishHome = async (...args) => { const result = await publish(...args); advance(args[0].state === "moving" ? 13 : 37); return result; };
+    p.stopSource = async (...args) => { const result = await stop(...args); advance(17); return result; };
+    p.pullSource = async (...args) => { const result = await pull(...args); advance(19); return result; };
+    p.pushDestination = async (...args) => { const result = await push(...args); advance(23); return result; };
+    p.installDestination = async (...args) => { const result = await install(...args); advance(29); return result; };
+    p.start = async (...args) => { const result = await start(...args); advance(41); return result; };
+    p.confirm = async (...args) => { const result = await confirm(...args); advance(43); return result; };
+    const records: { step: string | undefined; timing: unknown }[] = [];
+    p.journal.save = async (checkpoint: RelocateCheckpoint, timing?: { startedAt: number; endedAt: number; elapsedMs: number }) => {
+      records.push({ step: checkpoint.completed.at(-1), timing });
+      await save(checkpoint);
+      advance(50);
+    };
+    const clock = { now: () => wall, later: readyClock.later };
+    expect(await relocate(request, p, { clock, timeoutMs: 1_000, monotonicNow: () => monotonic })).toMatchObject({ ok: true });
+    expect(records).toEqual([
+      { step: "check", timing: { startedAt: 1000, endedAt: 1100, elapsedMs: 10 } },
+      { step: "mark-moving", timing: { startedAt: 1600, endedAt: 1910, elapsedMs: 31 } },
+      { step: "stop-source", timing: { startedAt: 2410, endedAt: 2580, elapsedMs: 17 } },
+      { step: "pull-source", timing: { startedAt: 3080, endedAt: 3270, elapsedMs: 19 } },
+      { step: "push-destination", timing: { startedAt: 3770, endedAt: 4000, elapsedMs: 23 } },
+      { step: "install-destination", timing: { startedAt: 4500, endedAt: 4790, elapsedMs: 29 } },
+      { step: "commit-home", timing: { startedAt: 5290, endedAt: 5970, elapsedMs: 68 } },
+      { step: "start-destination", timing: { startedAt: 6470, endedAt: 6880, elapsedMs: 41 } },
+      { step: "confirm", timing: { startedAt: 7380, endedAt: 7810, elapsedMs: 43 } },
+    ]);
+  });
+
+  it("resumes a checkpoint without timing and times only the remaining steps", async () => {
+    const s = state(); s.failAfter = "save-mark-moving";
+    expect(await relocate(request, ports(s))).toMatchObject({ ok: false, step: "mark-moving" });
+    const p = ports(s), save = p.journal.save;
+    const records: { step: string | undefined; timing: unknown }[] = [];
+    p.journal.save = async (checkpoint: RelocateCheckpoint, timing?: { startedAt: number; endedAt: number; elapsedMs: number }) => {
+      records.push({ step: checkpoint.completed.at(-1), timing });
+      await save(checkpoint);
+    };
+    const clock = { now: () => 1_000, later: readyClock.later };
+    expect(await relocate(request, p, { clock, timeoutMs: 1_000, monotonicNow: () => 100 })).toMatchObject({ ok: true });
+    expect(records).toEqual(["stop-source", "pull-source", "push-destination", "install-destination", "commit-home", "start-destination", "confirm"]
+      .map(step => ({ step, timing: { startedAt: 1_000, endedAt: 1_000, elapsedMs: 0 } })));
+  });
+
   // Missing awaits, wrong CAS epochs, or start-before-commit violate these public port effects.
   it("relocates through all nine steps", async () => {
     const s = state();

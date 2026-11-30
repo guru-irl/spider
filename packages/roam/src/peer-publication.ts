@@ -4,7 +4,7 @@ import { syncStateDirectory, writePrivateJson } from "@spider/herdr/sessions/reg
 import { parseConfig, readPeer } from "./config";
 import type { Peer, RoamConfig } from "./contracts";
 import { openJournal, readPeerReservationDatabase, readProvisionHistory } from "./journal";
-import { openPeerReservations } from "./peer-reservations";
+import { openPeerReservations, type EnrollmentReservation } from "./peer-reservations";
 import { readPrivateProvisionJson, validProvisionOperationId } from "./provision-input";
 import { isV0Alias, parseV0RouteFile, V0_ROUTE_MAX_BYTES, type V0RouteFile } from "./relocate/intercom-routes";
 import { isRevoked } from "./revocation";
@@ -21,9 +21,13 @@ export interface PeerPublicationIntent {
   after: PeerPublicationSlots;
 }
 
+export class PeerPublicationConflict extends Error {
+  constructor(readonly detail?: string) { super("provision-peer-state-conflict"); }
+}
+
 const CONFIG_MAX_BYTES = 1024 * 1024;
 const action = "peer-publish-intent";
-const conflict = () => new Error("provision-peer-state-conflict");
+const conflict = () => new PeerPublicationConflict();
 const pending = () => new Error("provision-peer-publication-unconfirmed");
 const equal = isDeepStrictEqual;
 
@@ -88,19 +92,21 @@ export function readDirectPeerRoster(root: string): { config: RoamConfig; routes
   return { config: hub, routes: routes.sendTo };
 }
 
-function slotIndex(entries: readonly Peer[], alias: string, ids: readonly string[]): number {
+function slotIndex(entries: readonly Peer[], alias: string, ids: readonly string[], slot?: "config entry" | "direct route"): number {
   let index = -1;
   for (const [i, peer] of entries.entries()) {
     if (peer.alias.toLowerCase() !== alias.toLowerCase() && !ids.includes(peer.machineId)) continue;
-    if (index >= 0 || peer.alias !== alias || !ids.includes(peer.machineId)) throw conflict();
+    if (index >= 0 || peer.alias !== alias || !ids.includes(peer.machineId)) {
+      throw new PeerPublicationConflict(slot && `The ${slot} has a conflicting alias or machine ID.`);
+    }
     index = i;
   }
   return index;
 }
 export function readDirectPeerSlots(root: string, alias: string, machineId: string): PeerPublicationSlots {
   const { hub, routes } = readHubFiles(root);
-  return { peer: hub.peers[slotIndex(hub.peers, alias, [machineId])] ?? null,
-    route: routes.sendTo[slotIndex(routes.sendTo, alias, [machineId])] ?? null };
+  return { peer: hub.peers[slotIndex(hub.peers, alias, [machineId], "config entry")] ?? null,
+    route: routes.sendTo[slotIndex(routes.sendTo, alias, [machineId], "direct route")] ?? null };
 }
 
 function replace(entries: readonly unknown[], index: number, after: Peer | null): readonly unknown[] {
@@ -177,15 +183,24 @@ export async function publishDirectPeerLocked(root: string, requested: PeerPubli
   } catch (error) { throw durable ? pending() : error; }
 }
 
+function mismatchedRouteOwners(route: Peer, peers: readonly Peer[], reserved: readonly EnrollmentReservation[]): readonly EnrollmentReservation[] {
+  const owners = reserved.filter(row => row.machineId === route.machineId || row.alias.toLowerCase() === route.alias.toLowerCase());
+  return owners.length === 1 && owners[0].machineId === route.machineId && owners[0].alias === route.alias &&
+    peers.some(peer => equal(peer, route)) ? [] : owners;
+}
+
+export function readWithheldManagedRouteAliases(root: string): readonly string[] {
+  const reserved = openPeerReservations(root).list();
+  if (!reserved.length) return [];
+  const { hub, routes } = readHubFiles(root);
+  return [...new Set(routes.sendTo.flatMap(route => mismatchedRouteOwners(route, hub.peers, reserved).map(owner => owner.alias)))];
+}
+
 /** Direct routes must pass the UUID fence; reserved identities also need the exact config entry. */
 export function readPublishedDirectPeers(root: string, config: RoamConfig, routes: V0RouteFile): readonly Peer[] {
   if (config.role !== "hub" || routes.version !== 1 || !routes.sendTo.length) return routes.sendTo;
   const reserved = openPeerReservations(root).list();
-  const published = routes.sendTo.filter(route => {
-    const owners = reserved.filter(row => row.machineId === route.machineId || row.alias.toLowerCase() === route.alias.toLowerCase());
-    return !owners.length || owners.length === 1 && owners[0].machineId === route.machineId && owners[0].alias === route.alias &&
-      config.peers.some(peer => equal(peer, route));
-  });
+  const published = routes.sendTo.filter(route => !mismatchedRouteOwners(route, config.peers, reserved).length);
   // Retiring a reservation must not turn a forgotten UUID into a usable manual route.
   return !published.length ? published : readPeerReservationDatabase(join(root, "roam", "journal.db"),
     db => published.filter(peer => !isRevoked(db, peer.machineId))) ?? published;

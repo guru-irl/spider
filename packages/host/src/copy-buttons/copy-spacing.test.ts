@@ -74,7 +74,7 @@ function plain(component: Component, width = 60) { return component.render(width
 function tool(name: string, tui: TuiAltScreen) { return new ToolExecutionComponent(name, name, {}, { outputPad: 1 }, undefined, tui, "/project"); }
 
 describe("fullscreen reply seams", () => {
-  it("shares the reply outline seam with a following Spider card, before and during hover", () => {
+  it("keeps Pi's spacer before a following Spider card, before and during hover", () => {
     vi.stubEnv("COLORTERM", "truecolor");
     const app = fixture();
     const stop = installTranscriptBands({ AssistantMessageComponent, CustomEditor, CustomMessageComponent, ToolExecutionComponent,
@@ -90,18 +90,18 @@ describe("fullscreen reply seams", () => {
       const before = plain(app.chat);
       const reply = before.findIndex(line => line.includes("Reply"));
       expect(before[reply + 1]).toBe(" ".repeat(60));
-      expect(before[reply + 2]).toBe(`▖${"▄".repeat(59)}`);
+      expect(before.slice(reply + 2, reply + 4)).toEqual(["", `▖${"▄".repeat(59)}`]);
       app.move("Reply"); app.screen();
       const after = plain(app.chat);
       expect(after).toHaveLength(before.length);
       expect(after[reply + 1]).toMatch(/^╰.*╯$/u);
-      expect(after[reply + 2]).toBe(`▖${"▄".repeat(59)}`);
+      expect(after.slice(reply + 2, reply + 4)).toEqual(["", `▖${"▄".repeat(59)}`]);
       expect(after.join("\n")).not.toContain("Expanded line");
       app.click("command");
       expect(app.screen().join("\n")).toContain("Expanded line");
     } finally { stop(); app.shutdown(); }
   });
-  it.each(["spider.subagent_done", "spider.escalation", "intercom_message", "spider.organism"])("shares the copy seam with %s", kind => {
+  it.each(["spider.subagent_done", "spider.escalation", "intercom_message", "spider.organism"])("keeps Pi's spacer before %s", kind => {
     vi.stubEnv("COLORTERM", "truecolor");
     const app = fixture();
     const stop = installTranscriptBands({ AssistantMessageComponent, CustomEditor, CustomMessageComponent, ToolExecutionComponent,
@@ -130,12 +130,34 @@ describe("fullscreen reply seams", () => {
       const reply = before.findIndex(line => line.includes("Reply"));
       const edge = kind === "spider.organism" ? `▖${"▄".repeat(59)}` : "▄".repeat(60);
       expect(before[reply + 1]).toBe(" ".repeat(60));
-      expect(before[reply + 2]).toBe(edge);
+      expect(before.slice(reply + 2, reply + 4)).toEqual(["", edge]);
       app.move("Reply"); app.screen();
       const after = plain(app.chat);
       expect(after).toHaveLength(before.length);
       expect(after[reply + 1]).toMatch(/^╰.*╯$/u);
-      expect(after[reply + 2]).toBe(edge);
+      expect(after.slice(reply + 2, reply + 4)).toEqual(["", edge]);
+    } finally { stop(); app.shutdown(); }
+  });
+
+  it.each(["sent", "tool"] as const)("keeps Pi's spacer before a boxed %s after a reply", kind => {
+    const app = fixture();
+    initTheme("dark", false);
+    const colors = Object.fromEntries(Object.entries(glass.colors).map(([role, value]) => [role, glass.vars[value as keyof typeof glass.vars] ?? value]));
+    const glassTheme = new Theme(colors as ConstructorParameters<typeof Theme>[0], colors as ConstructorParameters<typeof Theme>[1], "truecolor");
+    const stop = installTranscriptBands({ AssistantMessageComponent, CustomEditor, CustomMessageComponent, ToolExecutionComponent,
+      UserMessageComponent, Box, Markdown, Spacer, Text }, { inputBand: true, theme: () => glassTheme, iconStyle: () => "text" });
+    try {
+      app.chat.addChild(app.assistant);
+      if (kind === "sent") {
+        app.chat.addChild(new Spacer(1));
+        app.chat.addChild(new UserMessageComponent("User next", theme, 1));
+      } else {
+        app.chat.addChild(tool("tool-next", app.tui));
+      }
+      app.screen();
+      const rows = plain(app.chat);
+      const reply = rows.findIndex(line => line.includes("Reply"));
+      expect(rows.slice(reply + 1, reply + 4)).toEqual([" ".repeat(60), "", `▖${"▄".repeat(59)}`]);
     } finally { stop(); app.shutdown(); }
   });
 

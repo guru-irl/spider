@@ -93,18 +93,25 @@ function captureAgentMachinePane({ pane, header, binding }) {
 
 export function renderMachinePill(fact, theme, font, control) {
   const capture = control && captureAgentMachinePane(control), host = control?.host;
-  const feedback = capture && host?.shared ? readAgentRoamFeedback(host, capture.sessionId) : null;
+  const displays = capture && host?.shared?.('spider.move-displays');
+  const display = displays && Object.hasOwn(displays, capture.sessionId) ? displays[capture.sessionId] : null;
+  const move = display?.kind === 'completed' ? null : display;
+  const feedback = !move && capture && host?.shared ? readAgentRoamFeedback(host, capture.sessionId) : null;
   const pending = feedback?.kind === 'pending';
-  const confirmed = feedback?.kind === 'complete' && feedback.epoch >= (control.binding?.target.homeEpoch ?? 0);
-  const label = pending || confirmed ? feedback.label : fact.label;
-  const pill = div().id('spider-machine-pill').flex_shrink_1().min_w(0).max_w(pending ? 220 : 150).truncate().px(8).h(18).flex().items_center()
-    .rounded(0).bg('#ffffff14').font_family(font).text_size(11).text_color(theme.muted ?? theme.dim ?? theme.foreground).tooltip(label);
+  const homeEpoch = control?.binding?.target.homeEpoch;
+  const confirmed = feedback?.kind === 'complete' && feedback.epoch !== display?.homeEpoch && feedback.epoch >= (homeEpoch ?? 0);
+  const locked = pending || ['queued', 'active', 'stale', 'interrupted'].includes(move?.kind);
+  const arrivalElsewhere = move?.arrivalMachine && (!fact.known || fact.label !== move.arrivalMachine || (homeEpoch != null && homeEpoch !== move.arrivalEpoch));
+  const label = move ? (arrivalElsewhere ? `Moved to ${move.arrivalMachine}` : move.paneLabel) : pending || confirmed ? feedback.label : fact.label;
+  const pill = div().id('spider-machine-pill').flex_shrink_1().min_w(0).max_w(pending || move ? 220 : 150).truncate().px(8).h(18).flex().items_center()
+    .rounded(0).bg(move?.accent ? '#202633' : '#ffffff14').font_family(font).text_size(11)
+    .text_color(move?.accent ?? theme.muted ?? theme.dim ?? theme.foreground).tooltip(arrivalElsewhere ? `${label}. Reopen the session to connect.` : move?.tooltip ?? label);
   if (!capture) return pill.child(label);
   pill.gap(4)
-    .when(Boolean(host?.openOverlay && !pending), el => el.cursor_pointer().hover(style => style.bg(theme.hover ?? '#ffffff12'))
+    .when(Boolean(host?.openOverlay && !locked), el => el.cursor_pointer().hover(style => style.bg(theme.hover ?? '#ffffff12'))
       .on_click((_event, cx) => {
         cx.stop_propagation();
-        if (readAgentRoamFeedback(host, capture.sessionId)?.kind !== 'pending')
+        if (move || readAgentRoamFeedback(host, capture.sessionId)?.kind !== 'pending')
           host.openOverlay({ mod: 'spider-agent-machine-menu', kind: 'popup', frame: 'none', width: 310, props: capture });
       }))
     .when(pending, el => el.child(div().flex_none().text_color(theme.working ?? theme.foreground).font_family('CaskaydiaCove Nerd Font').frames(workingMoonFrames, 1000 / workingMoonFrames.length)))

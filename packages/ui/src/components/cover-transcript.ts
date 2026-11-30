@@ -3,8 +3,10 @@ import type { Component, TUI } from "@earendil-works/pi-tui";
 // The same Pi renderer can survive a Spider reload. Keep one adapter per renderer.
 const maskKey = Symbol.for("spider.cover-transcript-images");
 type OverlayEntry = { component: Component };
+type Composite = (this: PiCompositor, lines: string[], width: number, height: number) => string[];
+type CoveringSet = WeakSet<Component> & { spiderAdapter?: { run: (self: PiCompositor, composite: Composite, lines: string[], width: number, height: number) => string[] } };
 interface PiCompositor extends TUI {
-  [maskKey]?: WeakSet<Component>;
+  [maskKey]?: CoveringSet;
   overlayStack: OverlayEntry[];
   isOverlayVisible(entry: OverlayEntry): boolean;
   compositeOverlays(lines: string[], width: number, height: number): string[];
@@ -37,27 +39,40 @@ function coveringOverlays(tui: TUI): WeakSet<Component> | undefined {
   // InteractiveMode passes a stable reference that forwards valueOf() to the current renderer.
   const raw = tui?.valueOf() as PiCompositor | undefined;
   if (!raw) return;
-  if (raw[maskKey]) return raw[maskKey];
-  if (!Object.isExtensible(raw) || !Array.isArray(raw.overlayStack) ||
-      typeof raw.compositeOverlays !== "function" || typeof raw.isOverlayVisible !== "function") return;
-  const descriptor = Object.getOwnPropertyDescriptor(raw, "compositeOverlays");
-  if (descriptor && !descriptor.configurable) return;
-  const covering = new WeakSet<Component>();
-  const composite = raw.compositeOverlays;
-  Object.defineProperty(raw, "compositeOverlays", {
-    configurable: true, writable: true, enumerable: descriptor?.enumerable ?? false,
-    value(this: PiCompositor, lines: string[], width: number, height: number) {
-      if (this.overlayStack.some(entry => covering.has(entry.component) && this.isOverlayVisible(entry))) {
-        // Pi 1.5.2 passes image rows through overlays. Pi 1.6 clips intersections,
-        // but an image beside an overlay can still suppress the text on its anchor row.
-        // Leave the document intact and let Pi delete and restore placements in its frame diff.
-        lines = maskViewportImages(lines, this.terminal.rows);
-      }
-      return composite.call(this, lines, width, height);
-    },
-  });
-  Object.defineProperty(raw, maskKey, { value: covering });
-  return covering;
+  let covering = raw[maskKey];
+  if (!covering?.spiderAdapter) {
+    if (!Object.isExtensible(raw) || !Array.isArray(raw.overlayStack) ||
+        typeof raw.compositeOverlays !== "function" || typeof raw.isOverlayVisible !== "function") return;
+    const descriptor = Object.getOwnPropertyDescriptor(raw, "compositeOverlays");
+    if (descriptor && !descriptor.configurable) return;
+    const legacy = covering;
+    covering ??= new WeakSet<Component>();
+    if (!Object.isExtensible(covering)) return;
+    const composite = raw.compositeOverlays;
+    const adapter: NonNullable<CoveringSet["spiderAdapter"]> = { run: () => [] };
+    covering.spiderAdapter = adapter;
+    // An older wrapper still reads this set. Retire only that wrapper's test;
+    // the current adapter uses the native WeakSet method on the same members.
+    if (legacy) Object.defineProperty(covering, "has", { value: () => false, configurable: true });
+    Object.defineProperty(raw, "compositeOverlays", {
+      configurable: true, writable: true, enumerable: descriptor?.enumerable ?? false,
+      value(this: PiCompositor, lines: string[], width: number, height: number) {
+        return adapter.run(this, composite, lines, width, height);
+      },
+    });
+    if (!legacy) Object.defineProperty(raw, maskKey, { value: covering });
+  }
+  const current = covering;
+  current.spiderAdapter!.run = (self, composite, lines, width, height) => {
+    if (self.overlayStack.some(entry => WeakSet.prototype.has.call(current, entry.component) && self.isOverlayVisible(entry))) {
+      // Pi 1.5.2 passes image rows through overlays. Pi 1.6 clips intersections,
+      // but an image beside an overlay can still suppress the text on its anchor row.
+      // Leave the document intact and let Pi delete and restore placements in its frame diff.
+      lines = maskViewportImages(lines, self.terminal.rows);
+    }
+    return composite.call(self, lines, width, height);
+  };
+  return current;
 }
 
 /** Mark a Pi overlay as covering the transcript. Hidden and removed overlays stop masking on the next frame. */

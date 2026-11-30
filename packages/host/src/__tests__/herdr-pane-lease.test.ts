@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { spawnSync } from 'node:child_process';
-import { chmod, mkdir, mkdtemp, rm, stat, readFile, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, rename, rm, stat, readFile, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { paths } from '@spider/db-core';
 import { expect, test } from 'vitest';
@@ -12,15 +12,27 @@ test('console binding publication stays within a private runtime root', async ()
     const directory = join(root, '.consoles', 'a'.repeat(32)); await mkdir(directory, { recursive: true });
     const file = join(directory, 'view-lease.json'), outside = join(root, 'outside');
     const run = (target: string, input = 'binding') => spawnSync(process.execPath, ['-e', CONSOLE_BINDING_WRITER, root, target], { input, encoding: 'utf8' });
+    const expectUnsafe = async (target: string, input?: string) => {
+      const result = run(target, input);
+      expect(result.status).toBe(1);
+      expect(result.stderr).toBe('console-binding-unsafe\n');
+      expect((await readdir(directory)).filter(name => name.endsWith('.new'))).toEqual([]);
+    };
     expect(run(file, 'first').status).toBe(0); expect(await readFile(file, 'utf8')).toBe('first');
     expect((await stat(file)).mode & 0o777).toBe(0o600);
     expect(run(file, 'second').status).toBe(0); expect(await readFile(file, 'utf8')).toBe('second');
     await writeFile(outside, 'untouched'); await rm(file); await symlink(outside, file);
     expect(run(file, 'third').status).toBe(0); expect(await readFile(outside, 'utf8')).toBe('untouched'); expect(await readFile(file, 'utf8')).toBe('third');
-    expect(run(outside).status).toBe(1); expect(run(`${directory}/../${'a'.repeat(32)}/view-lease.json`).status).toBe(1);
-    expect(run(file, 'x'.repeat(4097)).status).toBe(1);
-    await chmod(root, 0o755); expect(run(file).status).toBe(1); await chmod(root, 0o700);
-    await rm(directory, { recursive: true }); await symlink(root, directory); expect(run(file).status).toBe(1);
+    await expectUnsafe(outside); await expectUnsafe(`${directory}/../${'a'.repeat(32)}/view-lease.json`);
+    await expectUnsafe(file, 'x'.repeat(4097));
+    await chmod(root, 0o755); await expectUnsafe(file); await chmod(root, 0o700);
+    await rm(directory, { recursive: true }); await symlink(root, directory); await expectUnsafe(file);
+    await rm(directory); await mkdir(directory);
+    const consoles = join(root, '.consoles'), realConsoles = join(root, 'real-consoles');
+    await rename(consoles, realConsoles); await symlink(realConsoles, consoles);
+    await expectUnsafe(file);
+    await rm(consoles); await rename(realConsoles, consoles);
+    await mkdir(file); await expectUnsafe(file);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 test('a stopped console lease removes its mirror and repeated removal is safe', async () => {

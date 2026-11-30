@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
+import { openDb } from "@spider/db-core";
 import { recordLocation } from "@spider/db-core/roam/catalog";
 import { writeLocal } from "@spider/db-core/roam/local-state";
 import { mapWorkspace } from "@spider/db-core/roam/repo-map";
@@ -230,6 +231,20 @@ async function fixture({ startRunning = false, targetMachine = destination, exis
   };
 }
 
+function expectCompletedMove(root: string, home: StoppedHome, disposition: "relocated" | "undone") {
+  const db = openDb(join(root, "roam", "journal.db"), { fileMustExist: true, checkpointOnClose: false });
+  try {
+    const result = { moveId: home.moveId, home, disposition };
+    const row = db.prepare("SELECT kind,result_json FROM roam_operations WHERE operation_id=?").get(home.moveId) as { kind: string; result_json: string | null };
+    expect(row.kind).toBe("relocate-v0");
+    expect(row.result_json && JSON.parse(row.result_json)).toEqual({ result });
+    const actions = db.prepare("SELECT action,result_json FROM roam_operation_actions WHERE operation_id=? AND action='done'").all(home.moveId) as { action: string; result_json: string }[];
+    expect(actions.map(action => ({ action: action.action, result: JSON.parse(action.result_json) }))).toEqual([{ action: "done", result: { result } }]);
+    const incomplete = db.prepare("SELECT operation_id FROM roam_operations WHERE result_json IS NULL ORDER BY operation_id").all() as { operation_id: string }[];
+    expect(incomplete.map(row => row.operation_id)).not.toContain(home.moveId);
+  } finally { db.close(); }
+}
+
 it("returns a session to its existing Mac checkout without starting it when config changed", async () => {
   const f = await fixture({ startRunning: true, targetMachine: mac });
   const paths = [".pi/settings.json"];
@@ -240,6 +255,8 @@ it("returns a session to its existing Mac checkout without starting it when conf
   const reply = await f.relocate();
   expect(reply, JSON.stringify(f.cache.current(id))).toMatchObject({ ok: true, value: { disposition: "relocated", home: { machineId: mac, state: "stopped", epoch: 10 },
     stop: { status: "stopped", workspaceConfigHold: hold } } });
+  if (!reply.ok || reply.value.home.state !== "stopped") throw new Error("Expected a stopped home");
+  expectCompletedMove(f.hub.root, reply.value.home, "relocated");
   expect(readFileSync(originalSettings, "utf8")).toBe('{"quietStartup":true}\n');
   expect(await f.runtime.sessionStatus(id)).toMatchObject({ status: "stopped", workspaceConfigHold: hold });
   expect(f.membership(f.target)).toEqual({ epoch: 10, state: "frozen" });
@@ -392,16 +409,18 @@ it.each(["install", "lost commit reply", "undo", "rollback"] as const)("keeps st
     if (action === "rollback") expect(f.copies).toHaveLength(0);
     expect(f.membership(f.src)).toEqual({ epoch: 10, state: "frozen" });
   }
+  if (action !== "rollback") expectCompletedMove(f.hub.root, committed as StoppedHome, action === "undo" ? "undone" : "relocated");
   const before = f.copies;
   const repeat = await f.relocate(machineId);
   expect(repeat).toMatchObject({ ok: true, value: { home: committed, disposition: "already-home", stop: { homeEpoch: 10, status: "stopped" } } });
   if (repeat.ok) expect(repeat.value).not.toHaveProperty("terminal");
   expect(f.copies).toEqual(before);
   expect(f.activationOrLaunchEffects).toEqual([]);
+  if (action !== "rollback") expectCompletedMove(f.hub.root, committed as StoppedHome, action === "undo" ? "undone" : "relocated");
   if (machineId === destination) {
     expect(await f.moveJournal.load(committed!.moveId!)).toMatchObject({
       completed: ["check", "mark-moving", "stop-source", "pull-source", "push-destination", "install-destination", "commit-home"],
-      terminal: null, result: null,
+      terminal: null, result: { moveId: committed!.moveId, home: committed, disposition: "relocated" },
     });
   }
 });

@@ -10,7 +10,7 @@ import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-a
 import { createBashTool, createLocalBashOperations, getAgentDir } from '@earendil-works/pi-coding-agent';
 import { colorToHex } from '@earendil-works/pi-tui';
 import { bus, openGlobal, openGlobalReadOnly, openRepo, resolveProject, paths } from '@spider/db-core';
-import { RunStore, makeKillHandler, makeMessageHandler, teardownSessionAsync } from '@spider/subagents';
+import { RunStore, makeKillHandler, steerOwnedRun, teardownSessionAsync, type OwnedSteerContext } from '@spider/subagents';
 import { processStartTime } from '../../../subagents/src/process-identity.js';
 import { createRemoteFileResolver } from './remote-file.js';
 import { resolveMachine } from './machine.js';
@@ -23,7 +23,7 @@ import { parseHerdrConfig } from '@spider/herdr/config';
 import { registerHerdrStatusContribution } from '@spider/herdr/status/register';
 import { publishSessionFeed, publishSessionHeartbeat, sessionFeedWritePending, coalesceFeedWrites } from '@spider/herdr/feed/publisher';
 import { FEED_DISCONNECT_MS } from '../../../herdr/assets/shared/feed.js';
-import { startSessionEndpoint, type SessionEndpoint } from '@spider/herdr/feed/ipc-server';
+import { startSessionEndpoint, type SessionEndpoint, type SessionEndpointPorts } from '@spider/herdr/feed/ipc-server';
 import { createAuxiliaryPanes, type AuxiliaryPaneActor } from '@spider/herdr/jobs/placement';
 import { openRemoteObserver, type ObserverHandle } from '@spider/herdr/jobs/observer';
 import { HERDR_KINDS, HERDR_LABELS } from '@spider/herdr';
@@ -54,7 +54,7 @@ import { HerdrError } from '@spider/herdr/client/parse';
 import { trackAvailability } from '@spider/herdr/client/availability';
 import { HERDR_NOTICES, VIEW_ON_MAC_MESSAGE, herdrErrorNotice, remoteUnavailableNotice, inactiveHerdrNotice, type InactiveReason } from '@spider/herdr/notices';
 import { shouldNotifyHerdrError } from './notice-deduper.js';
-import type { HcClient, HerdrConfig, Owner, Disposable, AuxiliaryPanes, RunId, JobId, JobRecord, MachineName, TerminalAddress, RemoteExecutionPort, ExecutionEnvironmentPolicy, SessionFeed, SteerReply, TerminalIdentity, CoreIdentity } from '@spider/herdr';
+import type { HcClient, HerdrConfig, Owner, Disposable, AuxiliaryPanes, RunId, JobId, JobRecord, MachineName, TerminalAddress, RemoteExecutionPort, ExecutionEnvironmentPolicy, SessionFeed, TerminalIdentity, CoreIdentity } from '@spider/herdr';
 import { createHerdrDataSource } from './data-source.js';
 import { createRunTranscriptSource } from './run-transcript.js';
 import { createHerdrViews } from './views.js';
@@ -70,6 +70,16 @@ import { coreStartedAt, disabledHerdrEnvironment, verifiedHerdrFile, readAppLayo
 export const RECORDED_TRANSCRIPT_QUERY = "SELECT payload FROM run_events WHERE run_id=? AND +session_id=? AND type='child_transcript' ORDER BY id DESC LIMIT 1";
 
 export type { HostHerdrOptions } from './ports.js';
+
+/** The IPC server keeps its wire validation and returns this acknowledgement unchanged. */
+export function bindHerdrRunSteer(sessionId: string, isCurrent: () => boolean, actionContext: () => unknown): SessionEndpointPorts['steerRun'] {
+  return async (id, text) => {
+    const ctx = isCurrent() ? actionContext() as OwnedSteerContext | undefined : undefined;
+    return (await steerOwnedRun(id, text, { db: ctx?.db, sessionId,
+      isCurrent: () => isCurrent() && ctx?.sessionId === sessionId,
+    })).details;
+  };
+}
 
 const INACTIVE_NOTICE = Symbol.for('spider.herdr.inactive-notices.v1');
 interface InactiveNotice { sessions: Set<string>; displayed: boolean; configWarnings?: Set<string>; terminal?: TerminalIdentity; ownershipNotices?: Set<string>; recoveryNotices?: Set<string>; errorNoticeTimes?: Map<string, Map<string, number>>; outages?: Map<string, Set<string>>; registryWarnings?: Set<string> }
@@ -696,10 +706,9 @@ export function mountHerdr(pi: ExtensionAPI, options: HostHerdrOptions, testTimi
       currentOwner: () => owner, liveCapabilities: () => status.currentStatus(current),
       ownsRun: id => withStore(current, store => store.get(id)?.session_id === current.sessionId),
       subscribeRun: (id, cursor, emit, options) => ({ dispose: need(transcript).subscribe(id, cursor, emit, options) }),
-      steerRun: async (id, text) => {
-        const result = await makeMessageHandler()({ to: id, message: text }, options.actionContext(need(context)));
-        return result.details as SteerReply;
-      }, openView: view => { needAppConfig(); return views[view](need(context)); },
+      steerRun: bindHerdrRunSteer(current.sessionId, () => !stopped && owner === current && options.admitted?.() !== false,
+        () => options.actionContext(need(context))),
+      openView: view => { needAppConfig(); return views[view](need(context)); },
       openSession: async (destination, signal, openOptions) => {
         if (owner !== current || stopped) throw new HerdrError('wrong-generation', 'Session owner is no longer active');
         const selected = needAppConfig(), activeSignal = AbortSignal.any([observerAbort.signal, ...(signal ? [signal] : [])]);

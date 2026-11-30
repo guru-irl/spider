@@ -1,23 +1,23 @@
 // packages/host/src/agents/actions.ts
 import type { AgentActions } from "@spider/ui";
+import { steerOwnedRun, type OwnedSteerContext } from "@spider/subagents";
 
-// `interrupt`/`resume`/`message` still have no per-run control surface in
-// @spider/subagents and degrade to a toast. `kill` IS wired: it dispatches the
-// spider `kill` action for the selected run.
+// `interrupt` and `resume` still have no per-run control surface.
 export function createAgentActions(
   _pi: unknown,
   ctx: {
     ui: { notify(t: string, level: "info" | "error"): void };
     dispatch?: (action: string, args: Record<string, unknown>) => Promise<unknown>;
+    steer: OwnedSteerContext;
   },
-): AgentActions {
+) {
   const unavailable = (command: string) => {
     try {
       ctx.ui.notify(`agent ${command} unavailable`, "error");
     } catch { /* toast is best-effort; never throw from an interaction key */ }
   };
   return {
-    message: () => unavailable("message"),
+    message: async (runId, text) => (await steerOwnedRun(runId, text, ctx.steer)).details,
     interrupt: () => unavailable("interrupt"),
     resume: () => unavailable("resume"),
     follow: () => { /* UI-local pin; no runtime call */ },
@@ -33,5 +33,5 @@ export function createAgentActions(
         throw new Error(message);
       }
     },
-  };
+  } satisfies AgentActions;
 }

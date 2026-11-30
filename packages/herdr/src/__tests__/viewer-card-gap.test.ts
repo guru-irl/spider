@@ -60,7 +60,7 @@ test('paints the same leading title-pill cell as the Pi transcript', () => {
   const result = { content: [], details: { exitCode: 0 }, isError: false };
   view.live({ type: 'tool_execution_start', toolCallId: 'call', toolName: 'spider', args });
   view.live({ type: 'tool_execution_end', toolCallId: 'call', toolName: 'spider', result, isError: false });
-  const titleRow = (rows: string[]) => rows.find(row => stripTerminalSequences(row).includes('◆  exec')) ?? '';
+  const titleRow = (rows: readonly string[]) => rows.find(row => stripTerminalSequences(row).includes('◆  exec')) ?? '';
   const viewerTitle = titleRow(view.render(64));
 
   const stop = installTranscriptBands({ Box, CustomEditor, ToolExecutionComponent }, {

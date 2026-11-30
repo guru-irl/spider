@@ -21,7 +21,7 @@ export class FakeTerminal implements Terminal {
   private resized?: () => void;
   private readonly graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
-  constructor(columns: number, rows: number) {
+  constructor(columns: number, rows: number, private readonly options: { eraseKittyImagesOnFullClear?: boolean } = {}) {
     this.columns = columns; this.rows = rows;
     this.cells = this.blankScreen();
   }
@@ -64,8 +64,14 @@ export class FakeTerminal implements Terminal {
     else if (command === "C") this.col = Math.min(this.columns - 1, this.col + first);
     else if (command === "D") this.col = Math.max(0, this.col - first);
     else if (command === "G") this.col = Math.max(0, Math.min(this.columns - 1, first - 1));
-    else if (command === "J" && (nums[0] === 2 || nums[0] === 3)) this.cells = this.blankScreen();
-    else if (command === "K") {
+    else if (command === "J" && (nums[0] === 2 || nums[0] === 3)) {
+      this.cells = this.blankScreen();
+      // In the alternate screen, Kitty/Ghostty ED2 drops placements and frees unused uploads.
+      if (nums[0] === 2 && this.options.eraseKittyImagesOnFullClear) {
+        this.kittyPlacements.clear();
+        this.kittyUploads.clear();
+      }
+    } else if (command === "K") {
       const from = nums[0] === 2 ? 0 : this.col;
       const to = nums[0] === 1 ? this.col + 1 : this.columns;
       for (let x = from; x < to; x++) this.cells[this.row]![x] = " ";

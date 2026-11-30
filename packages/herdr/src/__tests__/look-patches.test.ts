@@ -103,7 +103,7 @@ describe('glass layout', () => {
     expect(tabs.size).toEqual({ px: autoHideTabs ? 6 : 26 });
     expect(tabs.content).toEqual({ mod: 'glass-tabs', props: { autoHideTabs, ...(autoHideTabs ? { autoHideTabsBlock: 'custom-tabs' } : {}) } });
   });
-  it('keeps pane gaps and outlines but clears the saved outer inset on upgrade', () => {
+  it('keeps custom pane gaps, outlines, and work padding on upgrade', () => {
     const source = layoutFixture();
     const installed = buildGlassLayout(source, names);
     const pane = (findNode(installed, 'main')!.content as any).pane;
@@ -116,7 +116,7 @@ describe('glass layout', () => {
     expect((findNode(result, 'main')!.content as any).pane).toMatchObject({ gap: 3, radius: 4, border: { width: 2, color: '#222222' }, focus: { width: 2, color: 'accent' } });
     expect(findNode(result, 'main')!.border).toEqual({ width: 2, color: '#222222' });
     expect(findNode(result, 'panel')!.radius).toBe(7);
-    expect(findNode(result, 'work-body')).toMatchObject({ padding: 0, gap: 10 });
+    expect(findNode(result, 'work-body')).toMatchObject({ padding: [2, 9], gap: 10 });
   });
   it('upgrades the former transparent pane borders', () => {
     const source = layoutFixture();

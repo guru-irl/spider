@@ -10,7 +10,6 @@ import { renderInsights } from "../screens/insights-view.js";
 import { renderMessageResult } from "../renderers/message.js";
 import { renderExecCall, renderExecResult } from "../renderers/exec.js";
 import { renderGridCell } from "../agents/grid-cell.js";
-import { AgentDetail } from "../agents/agent-detail.js";
 import { applyEvent } from "../agents/store.js";
 import { renderModels } from "../screens/models-view.js";
 import { renderConfig } from "../screens/config-view.js";
@@ -25,15 +24,10 @@ const agent: AgentSnapshot = {
 };
 
 describe("icon styles in rendered rows", () => {
-  it("italicizes the agent role in both grid and detail", () => {
+  it("italicizes the agent role in the grid", () => {
     const styled: ThemeAdapter = { ...theme("text"), italic: text => `<i>${text}</i>` };
     const opts = { agent, width: 100, height: 2, focused: false, pinned: false, now: 0 };
     expect(renderGridCell(styled, opts).join("\n")).toContain("<i>worker</i>");
-    const detail = new AgentDetail("one", styled, { viewport: () => ({ safeHeight: 15 }), requestRender: () => {} });
-    try {
-      detail.update({ kind: "loaded", run: agent, events: [] });
-      expect(detail.render(100).join("\n")).toContain("<i>worker</i>");
-    } finally { detail.dispose(); }
   });
   it.each(["text", "nerd"] as const)("keeps copy and copied icons equally wide in %s style", style => {
     expect(() => icon(style, "copied")).not.toThrow();
@@ -128,18 +122,6 @@ describe("icon styles in rendered rows", () => {
     expect(renderMessageResult(details, { theme: theme("nerd"), width: 100 }).join("\n")).toContain("\u{F01F0}? worker");
   });
 
-  it("uses a plain arrow for tool intents in agent detail", () => {
-    for (const style of ["text", "nerd"] as const) {
-      const detail = new AgentDetail("one", theme(style), { viewport: () => ({ safeHeight: 15 }), requestRender: () => {} });
-      try {
-        detail.update({ kind: "loaded", run: agent, events: [{ id: 1, runId: "one", sessionId: "s", ts: 1, type: "tool_intent", summary: "read files" }] });
-        const output = detail.render(100).join("\n");
-        expect(output).toContain("→ read files");
-        expect(output).not.toContain("\u{F01F0}");
-      } finally { detail.dispose(); }
-    }
-  });
-
   it("keeps reply and broadcast status slots aligned in both styles", () => {
     for (const [verb, textIcon, nerdIcon] of [["reply", "←", "\u{F0F20}"], ["broadcast", "»", "\u{F0B23}"]] as const) {
       const details = { verb, to: "worker", body: "", delivered: true };
@@ -181,10 +163,6 @@ describe("icon styles in rendered rows", () => {
     const log = applyEvent(agent, { ...event, type: "log", summary: "✗ user text" });
     expect(renderGridCell(theme("nerd"), { agent: log, width: 100, height: 3, focused: false, pinned: false, now: 0 }).join("\n"))
       .toContain("✗ user text");
-    const detail = new AgentDetail("one", theme("nerd"), { viewport: () => ({ safeHeight: 15 }), requestRender: () => {} });
-    detail.update({ kind: "loaded", run: agent, events: [{ ...event, id: 1 }] });
-    try { expect(detail.render(100).join("\n")).toContain("\u{F0156}  read — failed"); }
-    finally { detail.dispose(); }
   });
 
   it("styles generated success markers while preserving ordinary log text", () => {
@@ -194,10 +172,6 @@ describe("icon styles in rendered rows", () => {
     expect(formatAgentLine(theme("nerd"), snapshot, 100, 0)).not.toContain("read — done");
     const opts = { agent: snapshot, width: 100, height: 3, focused: false, pinned: false, now: 0 };
     expect(renderGridCell(theme("nerd"), opts).join("\n")).toContain("\u{F012C}  read — done");
-    const detail = new AgentDetail("one", theme("nerd"), { viewport: () => ({ safeHeight: 15 }), requestRender: () => {} });
-    detail.update({ kind: "loaded", run: agent, events: [{ ...event, id: 1 }] });
-    try { expect(detail.render(100).join("\n")).toContain("\u{F012C}  read — done"); }
-    finally { detail.dispose(); }
     const log = applyEvent(agent, { ...event, type: "log", summary: "✓ user text" });
     expect(renderGridCell(theme("nerd"), { agent: log, width: 100, height: 3, focused: false, pinned: false, now: 0 }).join("\n"))
       .toContain("✓ user text");
@@ -219,56 +193,6 @@ describe("icon styles in rendered rows", () => {
     expect(grid.join("\n")).toContain("\u{F0156}  read");
     expect(snapshot.recentActivityErrors?.at(-2)).toBe(true);
     expect(snapshot.recentActivityErrors?.at(-1)).toBeUndefined();
-  });
-
-  it("renders handoffs and kill warnings in agent detail", () => {
-    const opts = { now: () => 0, viewport: () => ({ safeHeight: 15 }), requestRender: () => {} };
-    const text = new AgentDetail("one", theme("text"), opts);
-    const nerd = new AgentDetail("one", theme("nerd"), opts);
-    try {
-      for (const detail of [text, nerd]) {
-        detail.update({ kind: "loaded", run: agent, events: [{ id: 1, runId: "one", sessionId: "s", ts: 1, type: "handoff", summary: "next" }] });
-        detail.onKill(() => {});
-        detail.render(80);
-        detail.handleInput("k");
-      }
-      const a = text.render(80), b = nerd.render(80);
-      expect(a.join("\n")).toContain("→ next");
-      expect(b.join("\n")).toContain("\u{F19B0}  next");
-      expect(a.join("\n")).toContain("▲ k again to kill");
-      expect(b.join("\n")).toContain("\u{F002A}  k again to kill");
-      expect(a[0]).toContain("◇ scribe");
-      expect(b[0]).toContain("\u{F167A}  scribe");
-      expect(b.map(visibleWidth)).toEqual(a.map(visibleWidth));
-    } finally { text.dispose(); nerd.dispose(); }
-  });
-
-  it("styles failed detail status and live failed activity", () => {
-    const detail = new AgentDetail("one", theme("nerd"), { viewport: () => ({ safeHeight: 15 }), requestRender: () => {} });
-    try {
-      detail.update({ kind: "loaded", run: { ...agent, status: "failed" }, events: [] });
-      expect(detail.render(80)[0]).toContain("\u{F0156}  failed");
-      detail.update({ kind: "loaded", run: { ...agent, activity: "✗ read — failed", activityIsError: true }, events: [] });
-      expect(detail.render(80).join("\n")).toContain("\u{F0156}  read — failed");
-    } finally { detail.dispose(); }
-  });
-
-  it("keeps narrow kill confirmation actionable when the icon does not fit", () => {
-    for (const style of ["text", "nerd"] as const) {
-      const killed: string[] = [];
-      const detail = new AgentDetail("one", theme(style), { viewport: () => ({ safeHeight: 15 }), requestRender: () => {} });
-      try {
-        detail.update({ kind: "loaded", run: agent, events: [] });
-        detail.onKill(id => killed.push(id));
-        detail.render(24);
-        detail.handleInput("k");
-        const controls = detail.render(24).at(-2)!;
-        expect(controls).toContain("k again to kill");
-        expect(controls).toContain("Esc");
-        detail.handleInput("k");
-        expect(killed).toEqual(["one"]);
-      } finally { detail.dispose(); }
-    }
   });
 
   it("aligns expanded command output in both icon styles", () => {

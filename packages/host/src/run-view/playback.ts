@@ -6,7 +6,7 @@ import type { PiRunView, ViewState } from '@spider/herdr/viewers/pi-app';
 import type { RunTranscriptSource } from '../herdr/run-transcript.js';
 
 const TERMINAL = new Set<RunSummary['status']>(['done', 'failed', 'cancelled']);
-const FALLBACK_EVENTS = new Set(['message', 'tool_intent', 'tool_result', 'warning', 'escalation', 'handoff', 'log', 'error']);
+const FALLBACK_EVENTS = new Set(['message', 'tool_intent', 'tool_result', 'log', 'error']);
 const UNAVAILABLE = 'The owning session is unavailable. The saved log is read-only.';
 const FILE_UNAVAILABLE = 'Saved transcript is unavailable.';
 

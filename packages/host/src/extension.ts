@@ -45,7 +45,7 @@ import { trackReloadActivity } from "./reload-activity.js";
 import { createTimeMath } from "./loop/time-math";
 import { registerUsage } from "./usage/mount.js";
 import { makeRunCostFormatter } from "./run-credits.js";
-import { modelName } from "./model-name.js";
+import { modelName, modelContextWindow } from "./model-name.js";
 import { registerUsageDashboardCommand } from "./usage/dashboard-command.js";
 import { RETIRED_NOTIFY, dispatch, registerAction as registerGlobalAction, clearActions, type ActionHandler, type ActionCtx, type SpiderArgs } from "./dispatch";
 import { registerSlashCommands } from "./slash";
@@ -106,7 +106,7 @@ import { openSessionHistoryDb, openSessionRunDb } from "./session-run-db";
 import { registerIntro } from "./intro/index.js";
 export { openSessionRunDb } from "./session-run-db";
 import { mountAgentsUI } from "./agents/mount";
-import { registerAgentsUI } from "./agents/agents-ui";
+import { registerAgentsUI, type RunViewHost } from "./agents/agents-ui";
 import { STALE_SHIM_NOTICE } from "./shim-version";
 import { renderSpiderResult, renderSpiderCall, renderSubagentDone, renderCommandOutput, renderEscalationMessage, renderOrganismEntry } from "./render-result";
 import { modelReviewer } from "./memory-reviewer";
@@ -986,7 +986,7 @@ async function dispatchWithDoctorSnapshot(
 
 type V0IntercomFactory = { hasConfig(root: string): boolean; create(root: string): { prepare: V0Prepare; prepareReply?: V0PrepareReply } };
 
-export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBroker?: IntercomBrokerPort; bootId?: () => Promise<string>; copyButtons?: { host: CopyButtonsHost; copy: (text: string) => Promise<void> }; inputBand?: InputBandHost; piVersion?: string; v0Intercom?: V0IntercomFactory; decisions?: DecisionSessionPorts } = {}): void {
+export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBroker?: IntercomBrokerPort; bootId?: () => Promise<string>; copyButtons?: { host: CopyButtonsHost; copy: (text: string) => Promise<void> }; inputBand?: InputBandHost; runView?: RunViewHost; piVersion?: string; v0Intercom?: V0IntercomFactory; decisions?: DecisionSessionPorts } = {}): void {
   // Admission must be the first session_start registration, before any producer opens a writer.
   const admissionPorts = createAdmissionPorts(ports.bootId ? { bootId: ports.bootId } : {});
   let activationContext: ExtensionContext | undefined;
@@ -1556,6 +1556,11 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   const usageCommand = registerUsageDashboardCommand(pi as unknown as ExtensionAPI, loadedBundle.url);
   const usageService = registerUsage(pi as unknown as ExtensionAPI, loadedBundle.url, ordinaryWorkAllowed);
   setForHost(usageServices, usageService);
+  const viewerCreditFactor = () => {
+    const calibration = usageServices.get(pi)?.snapshot()?.calibration;
+    return calibration?.status === 'calibrated' && typeof calibration.factor === 'number'
+      && Number.isFinite(calibration.factor) && calibration.factor >= 0 ? calibration.factor : null;
+  };
 
   // Register session-gated superpowers after admission. The machine-level AGENTS.md
   // block was prepared before Pi loaded context; skill discovery is provided by hooks.ts.
@@ -1585,7 +1590,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     return undefined;
   });
 
-  // Mount the agents UI (configured footer + Alt+Shift+Up selector + /agents) on session_start.
+  // Mount the agents dock, table, and run view on session_start.
   // pi.on chains, so this runs alongside the currentSessionId updater above. The
   // mount is best-effort — never break the session if the UI can't initialize.
   pi.on("session_start", (_event: any, ctx: any) => {
@@ -1603,6 +1608,10 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
         decisionDock: decisionScreens.ready() && typeof ctx.ui?.setWidget === "function" ? decisionScreens : undefined,
         admitted: ordinaryWorkAllowed,
         piVersion: ports.piVersion,
+        runView: ports.runView,
+        ownerName: ctx.sessionManager?.getSessionName?.(),
+        modelContextWindow: ref => modelContextWindow(ctx.modelRegistry, ref),
+        creditFactor: viewerCreditFactor,
         formatRunCost: makeRunCostFormatter(() => usageServices.get(pi)?.snapshot()),
         modelName: displayModel,
         dispatch: (action, args) => {
@@ -1669,11 +1678,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       ...(process.env.PI_SUBAGENT_CHILD === '1' ? { reportError: (error: unknown, notice?: string) => { process.stderr.write((notice ?? herdrErrorNotice(error)) + '\n'); } } : {}),
       packageRoot: herdrPackageRoot,
       admitted: ordinaryWorkAllowed,
-      viewerCreditFactor: () => {
-        const calibration = usageServices.get(pi)?.snapshot()?.calibration;
-        return calibration?.status === 'calibrated' && typeof calibration.factor === 'number'
-          && Number.isFinite(calibration.factor) && calibration.factor >= 0 ? calibration.factor : null;
-      },
+      viewerCreditFactor,
       actionContext: ctx => buildActionCtx(pi, { action: "message" }, sessionIdOf(ctx), cwdOf(ctx) ?? process.cwd(), undefined, ctx.modelRegistry, undefined, parentModelOf(ctx)),
       killAction: (ctx, id) => {
         const args: SpiderArgs = { action: "kill", id };

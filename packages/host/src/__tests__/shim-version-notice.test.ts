@@ -70,10 +70,10 @@ it("reports a stale shim on startup and in doctor while the agents list stays us
 
   const open = f.commands.get("agents")!.handler("", f.ctx);
   await f.h.settle();
-  expect(f.h.focuses).toEqual(["selector"]);
+  expect(f.h.stack()).toHaveLength(1);
   expect(f.h.focused()).not.toBe(f.h.view.editor);
   await f.h.send("\r");
-  expect(f.h.ui.notify).toHaveBeenCalledWith("Run detail needs a relinked spider shim: run npm run link (or npm run dev:link) and restart pi", "info");
+  expect(f.h.ui.notify).toHaveBeenCalledWith("Run view needs a relinked Spider shim: run npm run link (or npm run dev:link) and restart pi", "info");
   expect(f.h.ui.custom).toHaveBeenCalledTimes(1);
   await f.h.send("\u001b");
   await open;

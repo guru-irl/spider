@@ -63,10 +63,31 @@ test.each(['recorded', 'unsafe', 'foreign origin'] as const)('both entries make 
     return frames;
   };
   const frames = read(embedded);
-  expect(frames).toEqual(read(ipc));
+  const ipcFrames = read(ipc);
+  if (kind === 'unsafe') {
+    expect(frames[0]).toEqual(ipcFrames[0]);
+    expect(frames.find(frame => frame.kind === 'snapshot')?.data.view?.sessionFile).toBeNull();
+  } else expect(frames).toEqual(ipcFrames);
   if (kind === 'recorded') expect(frames[0]).toMatchObject({ kind: 'snapshot', data: { view: { sessionFile: file } } });
   else if (kind === 'unsafe') expect(frames[0]).toMatchObject({ kind: 'gap', data: { reason: 'unsafe-transcript-path' } });
   else expect(frames[0]).toMatchObject({ kind: 'gap', data: { reason: `Transcript unavailable on this machine. Origin machine: ${origin}` } });
+});
+
+test('an unsafe saved file never supplies content, but owned recorded events still do', () => {
+  const { db, owner, run, embedded, directory, record } = fixture();
+  record({ directory });
+  const outside = join(directory, '..', 'not-the-child.jsonl');
+  writeFileSync(outside, 'Unverified contents');
+  symlinkSync(outside, join(directory, 'the-child.jsonl'));
+  appendRunEvent(db, { runId: run, sessionId: owner.sessionId, ts: 1, type: 'message', summary: 'Owned recorded answer' });
+  const frames: RunViewFrame[] = [];
+  const off = embedded.subscribe(run, null, frame => frames.push(frame), { view: RUN_VIEW_PROTOCOL });
+  try {
+    expect(frames).toContainEqual(expect.objectContaining({ kind: 'gap', data: { reason: 'unsafe-transcript-path' } }));
+    expect(frames).toContainEqual(expect.objectContaining({ kind: 'snapshot', data: expect.objectContaining({ view: expect.objectContaining({ sessionFile: null }) }) }));
+    expect(JSON.stringify(frames)).toContain('Owned recorded answer');
+    expect(JSON.stringify(frames)).not.toContain('Unverified contents');
+  } finally { off(); }
 });
 
 test('changing the activation stops the in-process reader before new events can arrive', () => {

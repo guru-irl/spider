@@ -43,7 +43,7 @@ Token totals are input plus cache read plus cache write plus output. Reasoning a
 
 Model usage owned by a tool is counted once, from the final top-level tool result. Nested execution events do not add it again. Run summaries put it in an unattributed tools bucket instead of assigning it to the last chat model. The dashboard does not work out provider or model prices from that total.
 
-The ledger stores pi's recorded response duration, falling back to the legacy `latencyMs`. It also stores the thinking level the response requested, separately from the provider's own effort setting. Missing values stay unknown. In `/agents`, run details show the known response and tool times next to each event. Tool times that overlap are not added together as the run's elapsed time.
+The ledger stores pi's recorded response duration, falling back to the legacy `latencyMs`. It also stores the thinking level the response requested, separately from the provider's own effort setting. Missing values stay unknown. The run view in `/agents` lists recent recorded response and tool times above the transcript. Tool times that overlap are not added together as the run's elapsed time.
 
 The billing month ends at the account counter's reset date, in UTC. Without usable counter evidence, the billing month is the UTC calendar month. The used amount comes from the account counter when there is a valid reading in the period. Otherwise it comes from pi's corrected usage for the month so far. The account counter includes usage outside pi and on other machines.
 

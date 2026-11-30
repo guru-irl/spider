@@ -59,7 +59,8 @@ router once per dispatch, then hands control to those packages.
 | `routing/autoindex.ts` | Writes tool output at or above the size threshold to the content store. |
 | `routing/overrides.ts` | The edit and write tool overrides (description checks, patch line counts). |
 | `hooks.ts` | Registers the pi lifecycle hooks. These add the frozen `spider_memory` prompt section on user and custom-message `before_agent_start`, upsert the session on `session_start`, add skill paths on `resources_discover`, and pass through the compact and shutdown events. |
-| `agents/agents-ui.ts` | The live agents UI. It has a footer widget above the editor, the Option+Shift+Up covering table, and the `/agents` command. |
+| `agents/agents-ui.ts` | Mounts the agent dock. The Agents table and run view share one cover over the parent transcript. |
+| `run-view/` | Draws the child transcript, composer and usage footer. Reads the same verified transcript source as the Herdr viewer and sends steers through the owned-run action. |
 | `agents/run-source.ts` | Reads `runs` and `run_events` for the current session from the DB and subscribes to the `run_events` bus. |
 | `agents/actions.ts` | Agent interaction stubs for the UI (message, interrupt, resume, follow). Failures are ignored. |
 | `legacy-removal.ts` | Tries to unregister the deprecated legacy tool names so that `spider` replaces them. Failures are ignored. |

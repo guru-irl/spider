@@ -5,20 +5,12 @@ import { resolve } from "node:path";
 import { openDbAt, appendRunEvent, type Db } from "@spider/db-core";
 import { RunStore, recordRunUsage, Runner, RunEventTailer } from "@spider/subagents";
 import { createEventGate } from "../../../subagents/src/rpc-child";
-import { AgentStore, AgentDetail } from "@spider/ui";
 import { makeAsyncNotifier } from "../../../subagents/src/actions/run";
 import { createRunSource } from "../agents/run-source";
 import { renderSubagentDone, renderSpiderResult } from "../render-result";
 const dbs: Db[] = [], files: string[] = [];
 afterEach(() => { for (const db of dbs.splice(0)) db.close(); vi.restoreAllMocks(); for (const path of files.splice(0)) rmSync(path, { force: true }); });
 const theme = { fg: (_t: string, s: string) => s, bg: (_t: string, s: string) => s, bold: (s: string) => s, italic: (s: string) => s, glyph: "🕸" };
-function renderDetail(store: AgentStore, id: string): string {
-  const detail = new AgentDetail(id, theme, { viewport: () => ({ safeHeight: 20 }), requestRender: () => {} });
-  detail.update({ kind: "loaded", run: store.getById(id), events: store.events(id) });
-  const rendered = detail.render(120).join("\n");
-  detail.dispose();
-  return rendered;
-}
 const usage = { input: 1_000_000, output: 200_000, cacheRead: 0, cacheWrite: 0, totalTokens: 1_200_000,
   cost: { input: 0.5, output: 0.34, cacheRead: 0, cacheWrite: 0, total: 0.84 } };
 function fixture() {
@@ -27,7 +19,7 @@ function fixture() {
   return { db, runs, id, path };
 }
 // Break: an unknown-model compaction is omitted, a warm usage memo is stale, or a surface drops the count.
-it("renders two stored compactions, including one with unknown model, on every usage surface", async () => {
+it("renders two stored compactions, including one with unknown model, in recorded facts and both completion cards", async () => {
   const f = fixture(), messages: any[] = [];
   let event!: (event: Record<string, any>) => void;
   let finish!: (value: { exitCode: number; result: string }) => void;
@@ -42,18 +34,16 @@ it("renders two stored compactions, including one with unknown model, on every u
     },
   });
   const run = runner.runAsync({ agent: "worker", name: "compactor", task: "fixture", context: "fresh" });
-  const source = createRunSource(f.db, "owner"), store = new AgentStore(source); store.start();
+  const source = createRunSource(f.db, "owner");
+  const off = source.subscribe(() => {});
   try {
     expect(source.getRun(run.id)?.compactionCount).toBeUndefined(); // Warm cache with no data.
     event({ type: "compaction_end", aborted: false, result: { summary: "first", usage } });
-    expect(renderDetail(store, run.id)).toContain("1 compaction");
+    expect(source.getRun(run.id)?.compactionCount).toBe(1);
     event({ type: "message_start", message: { role: "assistant", provider: "fixture", model: "actual" } });
     event({ type: "entry_appended", entry: { type: "compaction", id: "boundary", summary: "second", usage } });
     const want = "1.2M tokens · $0.84 · 2 compactions";
-    expect(renderDetail(store, run.id)).toContain(want);
-    const restored = new AgentStore(createRunSource(f.db, "owner")); restored.start();
-    try { expect(renderDetail(restored, run.id)).toContain(want); }
-    finally { restored.stop(); }
+    expect(source.getRun(run.id)).toMatchObject({ token_count: 1_200_000, cost: 0.84, compactionCount: 2 });
     finish({ exitCode: 0, result: "fixture report" }); await new Promise(resolve => setImmediate(resolve));
     expect(messages[0].content.split("\n")[1]).toBe("1,200,000 tokens · $0.84 · 2 compactions");
     expect(messages[0].details.compactionCount).toBe(2);
@@ -62,7 +52,7 @@ it("renders two stored compactions, including one with unknown model, on every u
       const result = { details: { run: source.getRun(run.id) } };
       expect(renderSpiderResult(result, { expanded }, theme, { args: { action: "run" } }).render(120).join("\n")).toContain(want);
     }
-  } finally { finish({ exitCode: 0, result: "fixture report" }); await new Promise(resolve => setImmediate(resolve)); store.stop(); }
+  } finally { finish({ exitCode: 0, result: "fixture report" }); await new Promise(resolve => setImmediate(resolve)); off(); }
 });
 
 it("refreshes and caches count-only compactions without per-render event scans", () => {
@@ -136,18 +126,6 @@ it("shows unpriced compactions on a terminal run even without accounted tokens",
   expect(renderSpiderResult(result, { expanded: true }, theme, { args: { action: "run" } }).render(120).join("\n")).toContain("0 tokens · 1 compaction");
 });
 
-// Break: the host omits event costs from source rows, or the UI hides live and restored totals.
-it("injects live and restored tokens and cost into the agents run detail", () => {
-  const f = fixture(), store = new AgentStore(createRunSource(f.db, "owner")); store.start();
-  try {
-    recordRunUsage(f.db, f.id, { provider: "fixture", model: "actual", usage });
-    expect(renderDetail(store, f.id)).toContain("1.2M tokens · $0.84");
-    store.stop();
-    const restored = new AgentStore(createRunSource(f.db, "owner")); restored.start();
-    try { expect(renderDetail(restored, f.id)).toContain("1.2M tokens · $0.84"); }
-    finally { restored.stop(); }
-  } finally { store.stop(); }
-});
 it("memoizes run cost across getRun and listActive until token_count changes", () => {
   const f = fixture(), source = createRunSource(f.db, "owner");
   recordRunUsage(f.db, f.id, { provider: "fixture", model: "actual", usage });

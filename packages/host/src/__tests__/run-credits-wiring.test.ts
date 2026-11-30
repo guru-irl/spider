@@ -2,13 +2,14 @@ import { withPiEvents, hostUnitPorts } from './fixtures/pi-events';
 import { afterEach, expect, it, vi } from "vitest";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { setGlobalDbPathForTests, type Db } from "@spider/db-core";
+import { appendRunEvent, setGlobalDbPathForTests, type Db } from "@spider/db-core";
 import { RunStore, recordRunUsage } from "@spider/subagents";
 import spiderExtension, { buildActionCtx } from "../extension";
-import { mountAgentsUI } from "../agents/mount";
 import { makeAsyncNotifier } from "../../../subagents/src/actions/run";
 import { assertPreflightIsolation, assertPostOpenIsolation, gitInit } from "./fixture-safety";
-import { agentsHostFixture } from "./fixtures/agents-host";
+import * as hostPi from "@earendil-works/pi-coding-agent";
+import * as hostTui from "@earendil-works/pi-tui";
+import { testRunViewTui } from "./fixtures/run-view-tui";
 const state = vi.hoisted(() => ({ factor: 2 }));
 // The external worker boundary is replaced, not the host conversion or renderers.
 vi.mock("../usage/mount", () => ({ registerUsage: () => ({ reload() {}, doctor: async () => ({ ok: true, lines: [] }),
@@ -29,7 +30,9 @@ function fixture() {
   const tools: any[] = [], hooks = new Map<string, Function[]>(), commands = new Map<string, any>();
   const pi = { on: (name: string, callback: Function) => { const list = hooks.get(name) ?? []; list.push(callback); hooks.set(name, list); },
     registerTool: (tool: any) => tools.push(tool), registerCommand: (name: string, def: any) => commands.set(name, def) };
-  vi.stubEnv("PI_SUBAGENT_CHILD", "1"); spiderExtension(withPiEvents(pi), { ...hostUnitPorts, piVersion: "1.2.0" }); vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  vi.stubEnv("PI_SUBAGENT_CHILD", "1");
+  spiderExtension(withPiEvents(pi), { ...hostUnitPorts, piVersion: hostPi.VERSION, runView: { components: { ...hostPi, ...hostTui } } });
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
   const ctx = buildActionCtx(pi, { action: "run" }, "owner", root); handles.push(ctx.db, ctx.repoDb, ctx.globalDb);
   assertPostOpenIsolation(ctx, { worktree: root, repo: root, global: root });
   const runs = new RunStore(ctx.db), { id } = runs.create({ sessionId: "owner", agent: "worker" });
@@ -55,28 +58,19 @@ it("injects snapshot calibration into the registered run-card renderer", () => {
   expect(rendered.render(120).join("\n")).toContain("1.2k tokens · 90 AIC");
 });
 // Break: the extension's real session mount forgets the formatter, even though a manual mount works.
-it("calibrates the agents detail through the extension session-start mount", async () => {
-  state.factor = 2; const f = fixture(), terminal = agentsHostFixture();
+it("calibrates recorded run facts through the extension session-start mount", async () => {
+  state.factor = 2; const f = fixture(), terminal = testRunViewTui('fullscreen');
   const ctx = { cwd: f.root, mode: "rpc", hasUI: true, ui: terminal.ui, sessionManager: { getSessionId: () => "owner" } };
   try {
     for (const hook of f.hooks.get("session_start") ?? []) await hook({}, ctx);
     const pending = f.commands.get("agents").handler();
     await terminal.settle(); await terminal.send("\r");
-    const detail = terminal.focused()!;
-    expect(detail.render(96).join("\n")).toContain("1.2k tokens · 60 AIC");
+    expect(terminal.screen()).toContain("1,200 tokens · 60 AIC");
     state.factor = 3;
-    expect(detail.render(96).join("\n")).toContain("1.2k tokens · 90 AIC");
+    appendRunEvent(f.ctx.db, { runId: f.id, sessionId: "owner", type: "log", ts: Date.now() });
+    await terminal.settle();
+    expect(terminal.screen()).toContain("1,200 tokens · 90 AIC");
     await terminal.send("\u001b"); await terminal.send("\u001b"); await pending;
-
-    let open!: () => Promise<void>;
-    const pi = { registerCommand: (_name: string, def: { handler: () => Promise<void> }) => { open = def.handler; }, registerShortcut() {} };
-    const dispose = mountAgentsUI(pi as never, { ui: terminal.ui } as never, { db: f.ctx.db, sessionId: "owner", cwd: f.root,
-      formatRunCost: () => "60 AIC", piVersion: "1.2.0" });
-    try {
-      const direct = open(); await terminal.settle(); await terminal.send("\r");
-      expect(terminal.focused()!.render(96).join("\n")).toContain("1.2k tokens · 60 AIC");
-      await terminal.send("\u001b"); await terminal.send("\u001b"); await direct;
-    } finally { dispose(); }
   } finally {
     for (const hook of f.hooks.get("session_shutdown") ?? []) await hook({}, ctx);
     await terminal.settle(); terminal.close();

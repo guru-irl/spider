@@ -135,8 +135,6 @@ export function createRunViewOverlay(o: RunViewOverlayOptions): RunViewOverlay {
     if (!next.canStop && stop.kind !== 'error') { stop = { kind: 'idle' }; clearConfirm(); }
     if (newSnapshot) updateFacts(); else { pane.invalidate(); request(); }
   } });
-  const ageTimer = setInterval(() => { if (state.run?.status === 'running') request(); }, 1000);
-  ageTimer.unref?.();
 
   function header(width: number): string {
     const status = state.run?.status ?? facts?.status;
@@ -245,7 +243,7 @@ export function createRunViewOverlay(o: RunViewOverlayOptions): RunViewOverlay {
     },
     dispose() {
       if (disposed) return;
-      disposed = true; clearInterval(ageTimer); clearConfirm();
+      disposed = true; clearConfirm();
       offFacts?.(); offPlayback(); pane.dispose(); view.dispose();
     },
   };

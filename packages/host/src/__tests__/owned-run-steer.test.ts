@@ -60,7 +60,7 @@ test.each([
   });
   const isCurrent = () => !scenario.stale;
   const context = { db, sessionId: owner.sessionId, isCurrent };
-  const actions = createAgentActions({}, { ui: { notify() {} }, steer: context });
+  const actions = createAgentActions({ steer: context });
   const text = scenario.text ?? 'Check keyboard navigation';
   try {
     const acknowledgement = await actions.message(run, text);

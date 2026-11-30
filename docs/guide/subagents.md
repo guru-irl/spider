@@ -10,7 +10,7 @@
 - Spider stops asking for warming once the parent has been idle for `subagents.keepCacheWarmMaxIdleMinutes`, 60 by default, and pi then makes its own decision. The clock restarts at each parent turn.
 - A subagent that sends nothing for 60 minutes stops holding warming. Any child event resets this clock and leaves the run status unchanged.
 - Model calls, compactions, cache warming and spider reviewer calls inside a child count toward the dispatching session's pi footer, `/session` and RPC totals once the run finishes. Failed and killed runs count too.
-- Run cards, completion messages and run details in `/agents` show tokens and cost.
+- Run cards, completion messages, and the run view in `/agents` show tokens and cost.
 - Optional [per-model compaction](compaction.md#children) uses each child's own model and thinking level at tool-turn boundaries, never at `agent_end`.
 - When successful compactions are recorded, the usage line ends with `1 compaction` or `N compactions`. Aborted compactions do not count. Successful compactions still count when model usage accounting is unavailable.
 - With zero compactions, or no compaction records for the run, the usage line stays the same. Reload keeps the accounting and the compaction counts.
@@ -86,7 +86,7 @@ To protect the working tree from accidental edits by a reviewer, keep the review
 
 - Kill accepts a full ID, a unique prefix, a run name, or `"all"` for the active runs of this session.
 - Spider stops the whole process group, so descendant processes stop too. Once a run is cancelled, a later `cancel()` or `finish()` cannot mark it as done.
-- To kill from the run details UI, press `k` twice within the confirmation interval.
+- To stop a child from its run view, press `Alt+X` twice within three seconds. The cancelled transcript stays open.
 - Escape is handled by pi. It can dismiss a dialog or abort the parent's turn, but it does not stop background subagents.
 - Shutdown affects only the session that is ending. In an SDK host with several sessions, shutting down session A does not stop session B's children.
 
@@ -151,6 +151,23 @@ The supervisor saves the terminal result before it exits and closes its listener
 - Peer messages are saved durably before the broker delivers them. Unconfirmed messages stay queued and are retried when the target session starts.
 - Broker acceptance does not prove that the recipient acknowledged the message or that it entered the conversation, so spider reports it as unconfirmed.
 - Unlike peer messages, run steers are not saved, and spider does not retry them.
+
+## Read or steer a child from the parent session
+
+1. Open `/agents`, press `Option+Shift+↑`, or click the agent dock.
+2. Select a row and press `Enter`. To open a run directly, use `/agents <run-id>`.
+3. To steer a running RPC child with a live pipe, type in the run view's composer and press `Enter`. The text goes to that child, not to the parent conversation.
+
+| Control | Result |
+| --- | --- |
+| `PgUp`, `PgDn`, or wheel | Scroll the child's transcript. `Alt+↑` and `Alt+↓` scroll a line while the composer is active. |
+| `End` | Return to the latest output and resume following. |
+| `Esc` | Clear an unsent draft first. With an empty draft, return to the same Agents row or to chat after a direct open. |
+| `Alt+X` twice within three seconds | Stop the active run. Leave its transcript open. |
+
+A steer can be sending, accepted but not confirmed, delivered, or not delivered. Delivery confirms a child conversation entry, not that the model used the text. If the view says **Delivery unknown. Do not resend.**, the text may still arrive. Accepted input can wait for the child's next turn.
+
+Finished runs, print children, and runs without a live owning RPC pipe are read-only. When the saved transcript is unavailable, the view shows recorded events instead. A window smaller than 24 columns or 9 rows hides the composer. `Esc` still works. The full run view supports Pi 1.5.2 and 1.6.0. Other versions keep the Agents table.
 
 ## Viewers in Herdr
 

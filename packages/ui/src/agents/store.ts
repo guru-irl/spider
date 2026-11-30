@@ -1,4 +1,4 @@
-import type { AgentSnapshot, HandoffEdge, RunEvent, RunRow, RunSource, RunCostFormatter, StoredRunEvent } from "./types";
+import type { AgentSnapshot, HandoffEdge, RunEvent, RunRow, RunSource, RunCostFormatter } from "./types";
 import { isAgentActive } from "./types";
 
 const RETENTION_MS = 10_000;
@@ -89,7 +89,7 @@ export class AgentStore {
   pinnedIds(): string[] { return [...this.pins]; }
 
   /** Look up one run even if it has been evicted from the live snapshot (reads the row).
-   *  The detail view uses this so drilling into a just-finished run isn't a blank screen. */
+   *  The run view can read a finished run after it leaves the table. */
   getById(id: string): AgentSnapshot | undefined {
     const cached = this.agents.get(id);
     const row = cached ? undefined : this.src.getRun(id);
@@ -99,9 +99,6 @@ export class AgentStore {
   }
 
   edges(): HandoffEdge[] { return this.handoffs; }
-
-  /** Full chronological event log for one run (assistant text + tool calls/results). */
-  events(runId: string): StoredRunEvent[] { return this.src.listEvents?.(runId) ?? []; }
 
   hasActive(): boolean {
     for (const agent of this.agents.values()) if (isAgentActive(agent.status)) return true;

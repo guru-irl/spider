@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { createSessionOperations } from "../relocate/session-operations";
+import { createSessionOperations, MOVE_PROGRESS_ELAPSED_MS_LIMIT } from "../relocate/session-operations";
+import { isMoveProgress, MOVE_ELAPSED_MS_LIMIT } from "../../../herdr/assets/shared/feed.js";
 import { relocate, type SettledRelocateOutcome } from "../relocate/relocate";
 import type { RelocateId, RelocateRequest, SessionId, StoppedHome } from "../relocate/types";
 import { assertSafeHistories, deferred, destination, ports, request, sessionId, source, state } from "./relocate-fakes";
@@ -32,11 +33,13 @@ it("publishes a queued request, then admission and heartbeat with strictly risin
   try {
     const [queued] = ops.moveProgress();
     expect(queued).toMatchObject({ state: "queued", revision: 1, moveId: null, startedAt: null, phase: null, elapsedMs: null });
+    expect(isMoveProgress(queued)).toBe(true);
     await vi.advanceTimersByTimeAsync(500);
     expect(ops.moveProgress()).toEqual([queued]);
     holdTurn.resolve(); await before; await admitted.promise;
     const [active] = ops.moveProgress();
     expect(active).toMatchObject({ requestId: queued.requestId, state: "active", startedAt: 10_500, destinationLabel: "Build box", elapsedMs: 0 });
+    expect(isMoveProgress(active)).toBe(true);
     expect(active.revision).toBeGreaterThan(queued.revision);
     await vi.advanceTimersByTimeAsync(2_000);
     const [heartbeat] = ops.moveProgress();
@@ -47,11 +50,40 @@ it("publishes a queued request, then admission and heartbeat with strictly risin
     expect(result).toMatchObject({ state: "settled", moveId: "v0-move-1", outcome: "relocated", finishedAt: 12_500, elapsedMs: 2_000,
       phase: "done", sourceLabel: "Laptop", destinationLabel: "Build box", completedPhases: ["preparing", "stopping", "copying", "starting"],
       availability: { state: "running", machineLabel: "Build box", homeEpoch: 3 } });
+    expect(isMoveProgress(result)).toBe(true);
     expect(result.revision).toBeGreaterThan(heartbeat.revision);
     expect(result).not.toHaveProperty("step");
     expect(result).not.toHaveProperty("expectedDurationMs");
     expect(JSON.stringify(result)).not.toContain("terminal-destination");
   } finally { holdTurn.resolve(); holdMove.resolve(); await moving; }
+});
+
+it("shares the seven-day elapsed limit with the feed validator", () => {
+  expect(MOVE_PROGRESS_ELAPSED_MS_LIMIT).toBe(MOVE_ELAPSED_MS_LIMIT);
+  expect(MOVE_ELAPSED_MS_LIMIT).toBe(604_800_000);
+});
+
+it.each([
+  ["fractional", 1.75, 1],
+  ["negative", -0.5, 0],
+  ["over seven days", 604_800_001.5, 604_800_000],
+] as const)("publishes bounded whole milliseconds for %s elapsed time", async (_name, elapsed, expected) => {
+  let monotonic = 100;
+  const ops = createSessionOperations({ clock, monotonicNow: () => monotonic, machineLabels });
+  const admitted = deferred(), finish = deferred();
+  const moving = ops.relocate(request, async (_mark, publish) => {
+    monotonic = 100 + elapsed;
+    publish({ kind: "source", machineId: source });
+    admitted.resolve();
+    await finish.promise;
+    return notAllowed;
+  }, async () => null);
+  try {
+    await admitted.promise;
+    const [row] = ops.moveProgress();
+    expect(row.elapsedMs).toBe(expected);
+    expect(isMoveProgress(row)).toBe(true);
+  } finally { finish.resolve(); await moving; }
 });
 
 it.each(["success", "refusal", "throw"] as const)("clears the active heartbeat on %s", async ending => {
@@ -72,6 +104,7 @@ it.each(["success", "refusal", "throw"] as const)("clears the active heartbeat o
     expect(JSON.stringify(ops.moveProgress())).not.toContain("private");
   }
   const settled = ops.moveProgress();
+  expect(settled.every(isMoveProgress)).toBe(true);
   expect(vi.getTimerCount()).toBe(0);
   await vi.advanceTimersByTimeAsync(5_000);
   expect(ops.moveProgress()).toEqual(settled);

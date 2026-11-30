@@ -33,6 +33,7 @@ export interface MoveProgress {
   recoveryActions?: readonly ('retry-same-route' | 'undo-to-source')[];
 }
 export const MOVE_PROGRESS_LIMIT: number;
+export const MOVE_ELAPSED_MS_LIMIT: number;
 export function isMoveProgress(value: unknown): value is MoveProgress;
 export type FeedMoves = Readonly<Record<string, MoveProgress>>;
 export interface FeedSnapshot { feeds: SessionFeed[]; errors: { source: string; message: string }[]; moves?: FeedMoves }

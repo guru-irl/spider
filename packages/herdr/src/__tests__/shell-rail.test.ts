@@ -32,17 +32,29 @@ const show = ['layout.show', { id: 'panel' }], hide = ['layout.hide', { id: 'pan
 const write = (filter: string, space = 'a') => ['shared', `spider.dock-view/${space}`, { view: 'notifications', filter }];
 
 describe('notification rail dock interactions', () => {
-  it('opens unfiltered from closed, collapses filtered Notifications with the bell, and resets on reopen', () => {
+  it('opens unfiltered Notifications from a hidden dock', () => {
     const s = scene();
-    expect(s.pressed()).toBe(null);
-    expect(s.click('decisions')).toEqual([write('decisions'), select('spider'), show]);
-    expect(s.pressed()).toBe('decisions');
-    expect(s.click('all')).toEqual([hide]);
     expect(s.pressed()).toBe(null);
     expect(s.click('all')).toEqual([write('all'), select('spider'), show]);
     expect(s.pressed()).toBe('all');
+  });
+
+  it.each(['decisions', 'status'] as const)('switches from %s to all Notifications without hiding the dock', filter => {
+    const s = scene();
+    s.click(filter);
+    expect(s.pressed()).toBe(filter);
+    expect(s.click('all')).toEqual([write('all')]);
+    expect(s.panel.hidden).toBe(false);
+    expect(s.pressed()).toBe('all');
+  });
+
+  it('closes the visible unfiltered view and reopens it without rewriting its selection', () => {
+    const s = scene();
+    s.click('all');
     expect(s.click('all')).toEqual([hide]);
-    expect(s.click('all')).toEqual([select('spider'), show]); // do not rewrite an unchanged filter
+    expect(s.pressed()).toBe(null);
+    expect(s.click('all')).toEqual([select('spider'), show]);
+    expect(s.pressed()).toBe('all');
   });
 
   it('changes filters without a layout command and collapses only the requested active filter', () => {

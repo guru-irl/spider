@@ -5,6 +5,7 @@ import { createUiModules, initView } from './strict-mod-api.mjs';
 import { describe, expect, it } from 'vitest';
 import * as data from '../../assets/mods/spider/data.js';
 import { italicName } from '../../assets/shared/italic.js';
+import { identityPill } from '../../assets/shared/look.js';
 import { parseFeed } from '../../assets/shared/feed.js';
 import type { SessionFeed, SessionNeeds } from '../contracts.js';
 
@@ -106,7 +107,7 @@ function elements(root: any): any[] {
 }
 const textOf = (root: any) => elements(root).flatMap(node => (node.items ?? []).filter((item: unknown) => typeof item === 'string'));
 
-function views() {
+function views(ownerLabels: Record<string, string> = {}) {
   const ui = createUiModules();
   const sessionFeeds = [feed('planner', { ...decision(40_000, 2), status: update }), feed('worker', decision(45_000))];
   for (const feed of sessionFeeds) feed.updatedAt = Date.now();
@@ -120,7 +121,7 @@ function views() {
   const configFor = (id: string) => { config = { ...config, modId: id }; };
   const herdr = {
     props: () => config, shared: (key: string) => storage.get(key), setShared: (key: string, value: unknown) => { storage.set(key, value); calls.push(['shared', key, value]); },
-    spaces: () => [active], panes: () => sessionFeeds.map(item => pane(item.sessionId)), terminals: () => sessionFeeds.map((item, index) => ({ ...terminal(item.sessionId), pid: 100 + index })), layout: () => layout,
+    spaces: () => [active], panes: () => sessionFeeds.map(item => pane(item.sessionId)), terminals: () => sessionFeeds.map((item, index) => ({ ...terminal(item.sessionId, 'live', index === 0 ? ownerLabels : {}), pid: 100 + index })), layout: () => layout,
     theme: () => ({ foreground: '#ececed', muted: '#b4b4b5', dim: '#9e9ea0', hover: '#ffffff12', accent: '#d9d9db' }),
     run: (command: string, args: Record<string, string>) => { calls.push([command, args]);
       if (command === 'layout.select') stack.active = args.child!;
@@ -152,7 +153,7 @@ function views() {
     const path = new URL(`../../assets/mods/${name}/main.js`, import.meta.url);
     const source = readFileSync(path, 'utf8').replace(/^import .*;\s*$/gm, '').replace('export default class ', 'class ');
     const className = /class (\w+) extends View/.exec(source)![1];
-    const api = { ...ui['gpui-kit'], ...ui['gpui-base'], ...data, ...herdr, herdr, italicName, createFeedReader, FEED_REFRESH_MS: 5000,
+    const api = { ...ui['gpui-kit'], ...ui['gpui-base'], ...data, ...herdr, herdr, italicName, identityPill, createFeedReader, FEED_REFRESH_MS: 5000,
       soundNotifications: () => [], observeNotificationSounds: () => undefined };
     const View = new Function('api', `const { ${Object.keys(api).join(', ')} } = api; ${source}; return ${className};`)(api);
     const view = initView(new View(), cx);
@@ -189,6 +190,7 @@ it('renders the six square rail buttons and derives badges before the panel moun
   expect(rail.byId('rail-all-pressed')).toBeUndefined();
   rail.click('rail-all');
   expect(rail.byId('rail-decisions-pressed')).toBeUndefined();
+  expect(rail.byId('rail-all-pressed')).toBeDefined();
   s.setFailed(true);
   s.ticks[0]!.tick(); await s.drain();
   expect(textOf(rail.byId('rail-all-count'))).toEqual(['?']);
@@ -202,8 +204,8 @@ it('renders one Notifications view with the live filter, separate from Sessions'
   const s = views(), panel = s.load('spider'); await s.drain();
   s.storage.set('spider.dock-view/work', { view: 'notifications', filter: 'all' });
   expect(textOf(panel.byId('notifications-header'))).toContain('Notifications');
-  expect(textOf(panel.byId('notifications-list')).filter(value => value.includes('posted') || value.includes('is waiting'))).toEqual([
-    'planner posted a status update', 'worker is waiting on 1 decision', 'planner is waiting on 2 decisions',
+  expect(elements(panel.byId('notifications-list')).flatMap(node => node.styles.accessibility_label ?? [])).toEqual([
+    'planner posted a status update, unread', 'worker is waiting on 1 decision', 'planner is waiting on 2 decisions',
   ]);
   expect(panel.byId('spider-sessions')).toBeUndefined();
   s.storage.set('spider.dock-view/work', { view: 'notifications', filter: 'decisions' });
@@ -217,6 +219,46 @@ it('renders one Notifications view with the live filter, separate from Sessions'
   s.storage.set('spider.dock-view/work', { view: 'sessions' });
   expect(panel.byId('spider-sessions')).toBeDefined();
   expect(panel.byId('notifications-header')).toBeUndefined();
+  await panel.view.close();
+});
+
+it('renders each agent name as an italic highlight and keeps the action plain', async () => {
+  const s = views({ 'spider.session-accent': 'planner:#e0bcf6' }), panel = s.load('spider'); await s.drain();
+  s.storage.set('spider.dock-view/work', { view: 'notifications', filter: 'all' });
+  const list = panel.byId('notifications-list');
+  for (const [title, name, action, background, color] of [
+    ['planner posted a status update', 'planner', 'posted a status update', '#e0bcf633', '#e0bcf6'],
+    ['worker is waiting on 1 decision', 'worker', 'is waiting on 1 decision', '#82aaff33', '#ececed'],
+    ['planner is waiting on 2 decisions', 'planner', 'is waiting on 2 decisions', '#e0bcf633', '#e0bcf6'],
+  ]) {
+    const headline = elements(list).find(node => node.styles.tooltip?.[0] === title);
+    expect(headline?.styles.text_size).toEqual([11.5]);
+    const [badge, suffix] = headline?.items ?? [];
+    expect(badge?.styles).toMatchObject({ bg: [background], px: [4] });
+    expect(badge?.items[0]).toMatchObject({ richHtml: `<i>${name}</i>`, styles: { text_color: [color] } });
+    expect(suffix?.items).toEqual([action]);
+    expect(suffix?.styles.bg).toBeUndefined();
+    expect(suffix?.styles.font_semibold).toBeUndefined();
+  }
+  await panel.view.close();
+});
+
+it('bounds a long name without interpreting its markup or losing the full tooltip', async () => {
+  const s = views(), panel = s.load('spider'); await s.drain();
+  s.storage.set('spider.dock-view/work', { view: 'notifications', filter: 'all' });
+  const source = feed('planner', { openDecisions: 0, waiting: false, status: update });
+  source.updatedAt = Date.now();
+  const longName = '<a href="x">Build & review a very long release branch</a>';
+  source.owner.name = longName;
+  s.setFeeds([source]); await panel.view.reload(s.cx);
+  const headline = elements(panel.byId('notifications-list')).find(node => node.styles.tooltip?.[0] === `${longName} posted a status update`);
+  const [badge, suffix] = headline?.items ?? [];
+  expect(badge?.styles).toMatchObject({ min_w: [0], max_w_1_2: [] });
+  expect(badge?.items[0]).toMatchObject({
+    richHtml: '<i>&lt;a href=&quot;x&quot;&gt;Build &amp; review a very long release branch&lt;/a&gt;</i>',
+    styles: { truncate: [] },
+  });
+  expect(suffix?.items).toEqual(['posted a status update']);
   await panel.view.close();
 });
 

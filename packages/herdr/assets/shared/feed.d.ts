@@ -5,7 +5,32 @@ export const FEED_DISCONNECT_MS: number;
 export const FEED_REFRESH_MS: number;
 export function parseFeed(text: string): SessionFeed | null;
 export function applyFeedHeartbeat(feed: SessionFeed, text: string | null): SessionFeed;
-export interface FeedSnapshot { feeds: SessionFeed[]; errors: { source: string; message: string }[] }
+export type MovePhase = 'preparing' | 'stopping' | 'copying' | 'starting';
+export interface MoveRecord {
+  sessionId: string;
+  requestId: string;
+  moveId: string | null;
+  state: 'queued' | 'active' | 'interrupted' | 'settled';
+  revision: number;
+  updatedAt: number;
+  sourceLabel: string;
+  destinationLabel: string;
+  startedAt: number | null;
+  phase: MovePhase | 'done' | null;
+  phaseStartedAt: number | null;
+  step?: string;
+  stepStartedAt?: number;
+  completedPhases: MovePhase[];
+  elapsedMs: number | null;
+  expectedDurationMs?: number;
+  estimateSampleCount?: number;
+  outcome: 'relocated' | 'undone' | 'failed' | null;
+  finishedAt?: number;
+  reasonCode?: string;
+  availability?: { state: 'unknown' } | { state: 'running' | 'stopped'; machineLabel: string; homeEpoch: number };
+  recoveryActions?: ('retry-same-route' | 'undo-to-source')[];
+}
+export interface FeedSnapshot { feeds: SessionFeed[]; errors: { source: string; message: string }[]; moves?: Record<string, MoveRecord> }
 export function createFeedReader(config: { nodePath: string; cliPath: string; feedRoot: string }, ports: {
   exec(command: string, args: string[]): Promise<{ code: number; stdout: string; stderr: string }>;
   fetch(url: string, options: { method: string; headers: Record<string, string>; body: string }): Promise<{ ok: boolean; json(): Promise<unknown> }>;

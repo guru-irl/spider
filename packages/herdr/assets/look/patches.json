@@ -4984,7 +4984,7 @@
           "sourceMod": "toast",
           "sourceFile": "main.js",
           "sourceHash": "4be29bedfe89622626f16284e93c8cc1323c8aef0ca648f23a5b6ace128267c6",
-          "outputHash": "332e06f6d637f7a0e45bb64c829f6cd1e664ee40185e3489cce11ec104af6a73",
+          "outputHash": "ad6c2ec17e95b44bf3eaa563c533d9b9e3d8cbd4813c3d05dc9fb3e302c29c3f",
           "asset": "toast/main-0.1.18.js"
         },
         {
@@ -5068,7 +5068,7 @@
         "workspace-chrome/x.svg": "c1e53fc9bbe1a0a0b8183bcacf5ab7dbf160fd1f082594de3dcbba1cd5a71614",
         "spider-picker/main.js": "bd61e19f7b6912446e68c456920c49e1de59188087b59af73b1a35ca998d9b8c",
         "spider-picker/mod.json": "8250cbc0abca573439818f00293abf999b4e516984d1dcae6ff7dccb978ef355",
-        "spider-toast/main.js": "332e06f6d637f7a0e45bb64c829f6cd1e664ee40185e3489cce11ec104af6a73",
+        "spider-toast/main.js": "ad6c2ec17e95b44bf3eaa563c533d9b9e3d8cbd4813c3d05dc9fb3e302c29c3f",
         "spider-toast/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d"
       },
       "markers": {

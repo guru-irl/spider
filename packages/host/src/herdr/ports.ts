@@ -397,6 +397,14 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
     ...(hasToast ? ['toast'] : []),
   ];
   const filesFor = async (files: readonly StagedFile[], context: SetupContext): Promise<InstallFile[]> => Promise.all(files.map(async file => ({ ...file, expected: file.terminalKeys || file.keys ? (await snapshot(file.path)).hash : context.installed[file.path] ?? null, collision: file.terminalKeys || file.keys ? 'key' as const : 'clone' as const })));
+  const moveSidebarFiles = async (appHome: string, release?: string): Promise<StagedFile[]> => {
+    if (release !== '0.1.18') return [];
+    const assets = join(packageRoot, 'packages/herdr/assets'), directory = join(appHome, 'mods/spider-agents');
+    const copies = [['agents/move-rows.js', 'move-rows.js'], ['shared/move-progress.js', 'shared/move-progress.js']] as const;
+    return Promise.all(copies.map(async ([asset, path]) => ({
+      path: join(directory, path), bytes: await readFile(join(assets, asset)),
+    })));
+  };
   const panelFiles = async (release?: string, paneEnabled = false) => {
     const assets = join(packageRoot, 'packages/herdr/assets');
     const files = await assetFiles(join(assets, 'mods/spider'));
@@ -722,7 +730,8 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
     const fonts = await prepareFonts(request.config.fonts ?? {}, { bundledRoot: join(assets, 'fonts'), readFile });
     const files: StagedFile[] = [];
     for (const kind of kinds) for (const [name, source] of Object.entries(patched[kind]!.files)) files.push({ path: join(request.config.app.home, 'mods', patched[kind]!.name, name), bytes: Buffer.from(name === 'mod.json' ? JSON.stringify({ ...JSON.parse(source), clonedFrom: patched[kind]!.clonedFrom, patchState: patched[kind]!.patchState }) : source) });
-    for (const file of await assetFiles(join(assets, 'agents'))) if (file.relative !== 'children.js') files.push({ path: join(request.config.app.home, 'mods/spider-agents', file.relative), bytes: file.bytes });
+    for (const file of await assetFiles(join(assets, 'agents'))) if (!['children.js', 'move-rows.js'].includes(file.relative)) files.push({ path: join(request.config.app.home, 'mods/spider-agents', file.relative), bytes: file.bytes });
+    files.push(...await moveSidebarFiles(request.config.app.home, appVersion));
     files.push({ path: join(request.config.app.home, 'mods/spider-agents/sound.js'), bytes: await readFile(join(assets, 'mods/spider/sound.js')) });
     for (const file of await assetFiles(join(assets, 'spaces'))) files.push({ path: join(request.config.app.home, 'mods/spider-spaces', file.relative), bytes: file.bytes });
     files.push(...await pickerFiles(request, context, fonts.families, [...kinds.map(kind => patched[kind]!.name), ...auxiliaryModIds(patches)], inspection, appVersion));
@@ -992,6 +1001,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
         if (config.bytes !== null && config.mode !== 0o600) return failure('picker-config-insecure', 'Picker config must have mode 0600', `Set mode 0600 on ${configPath}, then rerun doctor.`);
         for (const file of await panelFiles(release, Boolean(selected?.crossMachine))) files.push({ path: join(request.config.app.home, 'mods/spider-panel', file.relative), bytes: file.bytes, expected: null });
         files.push(...(await railFiles(request.config.app.home)).map(file => ({ ...file, expected: null })));
+        files.push(...(await moveSidebarFiles(request.config.app.home, release)).map(file => ({ ...file, expected: null })));
         for (const mod of context.modProps.filter(copy => !['spider-toast', 'spider-rail'].includes(copy.props.modId))) for (const name of ['feed.js', 'look.js', 'italic.js', 'open-failure.js', 'presentations.js', ...(selected?.crossMachine && ['spider-agents', 'spider-panel', 'spider-picker'].includes(mod.props.modId) ? ['pane-service-state.js'] : [])]) files.push({ path: join(mod.directory, 'shared', name), bytes: await readFile(join(packageRoot, 'packages/herdr/assets/shared', name)), expected: null });
         const toast = await planToastFiles(release!, request.config.app.home, join(packageRoot, 'packages/herdr/assets/toast'));
         files.push(...toast.map(file => ({ ...file, expected: null })));

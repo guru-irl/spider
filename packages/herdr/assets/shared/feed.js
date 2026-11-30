@@ -74,6 +74,57 @@ const needs = optional(v => exactShape(v, {
   status: optional(v => exactShape(v, { at: count, headline: boundedLine(240) })),
 }));
 
+const MOVE_LIMIT = 256;
+const moveId = boundedLine(256), moveCode = boundedLine(128), labelBytes = boundedLine(96);
+const machineLabel = v => labelBytes(v) && Boolean(v.trim()) && !/[\u202a-\u202e\u2066-\u2069]/.test(v);
+const movePhases = ['preparing', 'stopping', 'copying', 'starting'];
+const boundedSet = (values) => v => Array.isArray(v) && v.length <= values.length && v.every(one(values)) && new Set(v).size === v.length;
+const duration = v => num(v) && v >= 0 && v <= Number.MAX_SAFE_INTEGER;
+const positiveDuration = v => duration(v) && v > 0;
+const positiveCount = v => count(v) && v > 0;
+const moveAvailability = v => v?.state === 'unknown' ? exactShape(v, { state: one(['unknown']) })
+  : exactShape(v, { state: one(['running', 'stopped']), machineLabel, homeEpoch: count });
+const moveRecord = v => exactShape(v, {
+  sessionId: moveId, requestId: moveId, moveId: nullable(moveId), state: one(['queued', 'active', 'interrupted', 'settled']),
+  revision: count, updatedAt: count, sourceLabel: machineLabel, destinationLabel: machineLabel,
+  startedAt: nullable(count), phase: nullable(one([...movePhases, 'done'])), phaseStartedAt: nullable(count),
+  step: optional(moveCode), stepStartedAt: optional(count), completedPhases: boundedSet(movePhases), elapsedMs: nullable(duration),
+  expectedDurationMs: optional(positiveDuration), estimateSampleCount: optional(positiveCount),
+  outcome: nullable(one(['relocated', 'undone', 'failed'])), finishedAt: optional(count), reasonCode: optional(moveCode),
+  availability: optional(moveAvailability), recoveryActions: optional(boundedSet(['retry-same-route', 'undo-to-source'])),
+}) && (v.step === undefined) === (v.stepStartedAt === undefined)
+  && (v.state === 'settled' ? v.outcome !== null && v.finishedAt !== undefined : v.outcome === null && v.finishedAt === undefined)
+  && (v.phase === 'done') === (v.outcome === 'relocated' || v.outcome === 'undone')
+  && (v.state !== 'queued' || v.startedAt === null && v.phase === null && v.phaseStartedAt === null && v.elapsedMs === null && !v.completedPhases.length)
+  && (v.state !== 'active' || v.phase !== null);
+
+function readMoves(value, sessions, requests) {
+  if (!obj(value)) return undefined;
+  const entries = Object.entries(value);
+  if (entries.length > MOVE_LIMIT) return undefined;
+  const remember = (map, key, record, limit) => {
+    map.delete(key); map.set(key, record);
+    if (map.size > limit) map.delete(map.keys().next().value);
+  };
+  const moves = [];
+  for (const [session, record] of entries) {
+    if (!moveRecord(record) || record.sessionId !== session) continue;
+    const current = sessions.get(session), request = requests.get(record.requestId);
+    if (request && request !== session) continue;
+    const same = current?.requestId === record.requestId;
+    // Revisions belong to a request. A replaced request cannot take back the
+    // session, even if a delayed heartbeat gives it a later timestamp.
+    if (same ? record.revision <= current.revision : (current && request) || record.updatedAt < (current?.updatedAt ?? 0)) {
+      moves.push([session, current]);
+      continue;
+    }
+    remember(sessions, session, record, MOVE_LIMIT);
+    remember(requests, record.requestId, session, MOVE_LIMIT * 4);
+    moves.push([session, record]);
+  }
+  return Object.fromEntries(moves);
+}
+
 export function parseFeed(text) {
   if (typeof text !== 'string' || utf8Size(text) > 1024 * 1024) return null;
   try {
@@ -102,6 +153,7 @@ export function applyFeedHeartbeat(feed, text) {
 /** Reuse one helper per mod copy and transfer only changed, validated feeds. */
 export function createFeedReader(config, ports) {
   let connection = null, starting = null, closed = false, closing = null, cache = new Map();
+  const moveSessions = new Map(), moveRequests = new Map();
   let failures = 0, retryAt = 0, lastFailure = new Error('Feed read failed');
   const failed = error => {
     lastFailure = error; retryAt = Date.now() + Math.min(60000, 5000 * 2 ** Math.min(failures++, 4));
@@ -172,7 +224,9 @@ export function createFeedReader(config, ports) {
           if (entry.ownerLive === true) liveOwners.add(entry.source);
         }
         for (const error of snapshot.errors) if (typeof error?.source !== 'string' || typeof error.message !== 'string') throw new Error('Invalid feed snapshot');
-        cache = next; failures = 0; retryAt = 0; return { feeds, errors: snapshot.errors, ...(options.ownerTerminals ? { liveOwners } : {}) };
+        const moves = readMoves(snapshot.moves, moveSessions, moveRequests);
+        cache = next; failures = 0; retryAt = 0;
+        return { feeds, errors: snapshot.errors, ...(moves === undefined ? {} : { moves }), ...(options.ownerTerminals ? { liveOwners } : {}) };
       } catch (error) {
         if (connection === target) {
           connection = null;
@@ -185,7 +239,7 @@ export function createFeedReader(config, ports) {
     stamps() { return new Map([...cache].map(([source, value]) => [source, value.stamp])); },
     close() {
       if (closing) return closing;
-      closed = true; cache.clear();
+      closed = true; cache.clear(); moveSessions.clear(); moveRequests.clear();
       closing = (async () => {
         starting?.catch(() => {});
         const target = connection; connection = null;

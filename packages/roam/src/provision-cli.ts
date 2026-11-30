@@ -155,6 +155,11 @@ function reportPermissionTightening(count: number | null, out: (text: string) =>
 function reportDestinationEnable(target: string, out: (text: string) => void): void {
   out(`Run spider roam enable locally on ${safe(target)} when the box is ready to host.\n`);
 }
+function reportDeclinedProvision(firstBox: FirstBoxReservation | undefined, err: (text: string) => void): void {
+  err(firstBox
+    ? `consent-refused. Run spider roam provision ${firstBox.alias} --enroll --abandon, then rerun the original enrollment without --operation-id.\n`
+    : "consent-refused. Rerun without --operation-id to start a new provision attempt.\n");
+}
 function presentInventory(preview: ProvisionPreview, out: (text: string) => void): void {
   const value = preview.inventory;
   out(`Inventory for ${safe(preview.target)}: ${safe(value.platform)}, Node ${safe(value.nodeVersion)}, pi ${safe(value.piVersion ?? "missing")}.\n`);
@@ -332,7 +337,8 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: { out(text
       if (!refusalRequest || saved?.code !== 1 || saved.operationId !== operationId || saved.installOperationId !== installOperationId ||
           !isProvisionFailureReason(saved.reason)) throw new Error("invalid-journal-result");
       await removeProvisionSource(input.root, operationId);
-      io.err(`${saved.reason}. Start a new provision attempt with a new operation ID.\n`);
+      if (saved.reason === "consent-refused") reportDeclinedProvision(firstBox, io.err);
+      else io.err(`${saved.reason}. Start a new provision attempt with a new operation ID.\n`);
       return { ...refused(1, saved.reason), operationId: firstBox ? operationId : installOperationId };
     }
     if (replay) {
@@ -414,7 +420,8 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: { out(text
     if (result.reason === "npm-install-failed") io.err(`The destination's ${safe(posix.join(peer.globalRoot, "roam", "provision", `${operationId}-install`, "release-receipt.json"))} contains structured npm failure details. Fix the installation error, then retry with a new operation ID.\n`);
     if (!firstBox && ["peer-core-unit-required", "peer-core-unit-ambiguous"].includes(result.reason)) io.err("Set coreUnit on this destination's peer entry in the hub roaming config, then retry.\n");
     if (result.code === 0 && result.value) reportPermissionTightening(result.value.permissionTightenings, io.out);
-    (result.code === 0 ? io.out : io.err)(`${safe(result.reason)}\n`);
+    if (result.code === 1 && disposition === "terminal" && result.reason === "consent-refused") reportDeclinedProvision(firstBox, io.err);
+    else (result.code === 0 ? io.out : io.err)(`${safe(result.reason)}\n`);
     if (result.code === 0 && !firstBox) reportDestinationEnable(peer.alias, io.out);
     if (!firstBox) return result;
     const uncertain = result.code === 3 || ["machine-not-found", "machine-ambiguous", "cli-timeout", "cli-aborted",

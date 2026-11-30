@@ -28,27 +28,27 @@ export interface FirstBoxReservation {
   operationId: string;
 }
 
-const MAX_RESERVATION_BYTES = 64 * 1024;
+export const MAX_FIRST_BOX_RESERVATION_BYTES: number = 64 * 1024;
 const FILE = "setup-peer.json";
 const unsafeText = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/;
 const pathKeys = ["node", "core", "globalRoot", "npmPrefix", "agentDir"] as const;
 const exact = (value: object, keys: string) => Object.keys(value).sort().join(",") === keys;
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
-const operation = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(value);
+export const validFirstBoxOperationId = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(value);
 const text = (value: unknown): value is string => typeof value === "string" && value.length > 0 && value.length <= 4096 && value.trim() === value && !unsafeText.test(value);
 export const validFirstBoxAlias = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z0-9_][A-Za-z0-9._-]{0,254}$/.test(value);
 export const validFirstBoxPath = (value: unknown): value is string => text(value) && value !== "/" && posix.isAbsolute(value) && posix.resolve(value) === value;
 export const validFirstBoxCoreUnit = (value: unknown): value is string => typeof value === "string" && value.length <= 255 &&
   /^[A-Za-z0-9][A-Za-z0-9_.@:-]*\.service$/.test(value) && !value.endsWith("@.service");
 
-function paths(value: unknown): FirstBoxPaths | null {
+export function parseFirstBoxPaths(value: unknown): FirstBoxPaths | null {
   if (!record(value) || Object.keys(value).some(key => key !== "coreUnit" && !pathKeys.some(name => name === key))) return null;
   const { node, core, globalRoot, npmPrefix, agentDir, coreUnit } = value;
   if (!validFirstBoxPath(node) || !validFirstBoxPath(core) || !validFirstBoxPath(globalRoot) ||
       !validFirstBoxPath(npmPrefix) || !validFirstBoxPath(agentDir) || coreUnit !== undefined && !validFirstBoxCoreUnit(coreUnit)) return null;
   return { node, core, globalRoot, npmPrefix, agentDir, ...(coreUnit === undefined ? {} : { coreUnit }) };
 }
-function fence(value: unknown): CoreFence | null {
+export function parseFirstBoxCore(value: unknown): CoreFence | null {
   if (!record(value) || !exact(value, "local,remote") || !text(value.local) || !text(value.remote) || value.local === value.remote) return null;
   return { local: value.local, remote: value.remote };
 }
@@ -63,7 +63,7 @@ function reservationDirectory(root: string): string {
 }
 
 /** Read bounded private state in an already verified roaming directory without following links. */
-export function readFirstBoxFile(file: string, maximumBytes: number): unknown | undefined {
+function readFirstBoxBytes(file: string, maximumBytes: number): Buffer | undefined {
   let fd: number;
   try { fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
@@ -81,19 +81,31 @@ export function readFirstBoxFile(file: string, maximumBytes: number): unknown | 
     }
     const after = fstatSync(fd);
     if (count !== info.size || after.size !== info.size || after.mtimeMs !== info.mtimeMs || after.ctimeMs !== info.ctimeMs) throw new Error("provision-private-file-changed");
-    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, count))) as unknown;
+    return bytes.subarray(0, count);
   } finally { closeSync(fd); }
 }
 
-export async function readFirstBoxReservation(root: string): Promise<FirstBoxReservation | null> {
-  const value = readFirstBoxFile(join(reservationDirectory(root), FILE), MAX_RESERVATION_BYTES);
-  if (value === undefined) return null;
+export function readFirstBoxFile(file: string, maximumBytes: number): unknown | undefined {
+  const bytes = readFirstBoxBytes(file, maximumBytes);
+  return bytes === undefined ? undefined : JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as unknown;
+}
+
+export function readFirstBoxReservationBytes(root: string): Buffer | undefined {
+  return readFirstBoxBytes(join(reservationDirectory(root), FILE), MAX_FIRST_BOX_RESERVATION_BYTES);
+}
+
+export function parseFirstBoxReservation(value: unknown): FirstBoxReservation {
   if (!record(value) || !exact(value, "alias,core,hubMachineId,machineId,operationId,paths,version") || value.version !== 1 ||
       !isMachineId(value.hubMachineId) || !isMachineId(value.machineId) || value.hubMachineId === value.machineId ||
-      !validFirstBoxAlias(value.alias) || !operation(value.operationId)) throw new Error("provision-reservation-invalid");
-  const core = fence(value.core), destination = paths(value.paths);
+      !validFirstBoxAlias(value.alias) || !validFirstBoxOperationId(value.operationId)) throw new Error("provision-reservation-invalid");
+  const core = parseFirstBoxCore(value.core), destination = parseFirstBoxPaths(value.paths);
   if (!core || !destination) throw new Error("provision-reservation-invalid");
   return { version: 1, hubMachineId: value.hubMachineId, machineId: value.machineId, alias: value.alias, core, paths: destination, operationId: value.operationId };
+}
+
+export async function readFirstBoxReservation(root: string): Promise<FirstBoxReservation | null> {
+  const bytes = readFirstBoxReservationBytes(root);
+  return bytes === undefined ? null : parseFirstBoxReservation(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
 }
 
 export function firstBoxClaimState(root: string, saved: FirstBoxReservation): "confirmed" | "unconfirmed" | "not started" {
@@ -134,8 +146,8 @@ export async function abandonFirstBox(root: string, alias: string): Promise<stri
 }
 
 export async function reserveFirstBox(root: string, request: { alias: string; paths: FirstBoxPaths; core: CoreFence; operationId?: string }): Promise<FirstBoxReservation> {
-  const { alias, operationId } = request, destination = paths(request.paths), core = fence(request.core);
-  if (!validFirstBoxAlias(alias) || !destination || !core || operationId !== undefined && !operation(operationId)) throw new Error("invalid-provision-arguments");
+  const { alias, operationId } = request, destination = parseFirstBoxPaths(request.paths), core = parseFirstBoxCore(request.core);
+  if (!validFirstBoxAlias(alias) || !destination || !core || operationId !== undefined && !validFirstBoxOperationId(operationId)) throw new Error("invalid-provision-arguments");
   const directory = reservationDirectory(root), file = join(directory, FILE);
   return withProcessLock(directory, "roam-configuration", async () => {
     const hub = readLocalIdentity(root);
@@ -152,7 +164,7 @@ export async function reserveFirstBox(root: string, request: { alias: string; pa
     }
     const saved: FirstBoxReservation = { version: 1, hubMachineId: hub.machineId, machineId: randomUUID(), alias, core, paths: destination,
       operationId: operationId ?? randomUUID() };
-    await writePrivateJson(file, saved, async (source, target) => { await link(source, target); await unlink(source); }, MAX_RESERVATION_BYTES);
+    await writePrivateJson(file, saved, async (source, target) => { await link(source, target); await unlink(source); }, MAX_FIRST_BOX_RESERVATION_BYTES);
     return saved;
   });
 }

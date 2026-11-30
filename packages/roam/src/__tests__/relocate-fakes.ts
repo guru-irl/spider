@@ -47,7 +47,6 @@ function capture(plan: RelocatePlan): CapturedSession {
 export interface FakeState {
   home: RelocateHome | null;
   journal: Map<RelocateId, RelocateCheckpoint>;
-  refusedMoves: Map<RelocateId, V0Refusal>;
   replicaHomes: Map<MachineId, RelocateHome>;
   captures: Map<RelocateId, CapturedSession>;
   pushed: Set<RelocateId>;
@@ -77,7 +76,7 @@ export function assertSafeHistories(): void {
   for (const s of histories.splice(0)) expect(s.safetyViolations).toEqual([]);
 }
 export function state(): FakeState {
-  const result: FakeState = { home: running(), journal: new Map(), refusedMoves: new Map(), replicaHomes: new Map([[source, running()]]), captures: new Map(), pushed: new Set(),
+  const result: FakeState = { home: running(), journal: new Map(), replicaHomes: new Map([[source, running()]]), captures: new Map(), pushed: new Set(),
     installed: new Map(), snapshots: new Set(), segments: new Set(), seeds: new Set(),
     backups: new Set([source]), processes: new Set([source]), effects: [], attempts: [], safetyViolations: [], homesWritten: [],
     ids: 0, locked: false, moveSource: source, moveDestination: destination, stopAcknowledged: false, failAfter: null, failBefore: null,
@@ -142,7 +141,6 @@ export function ports(s: FakeState): RelocatePorts & {confirmPending: RelocatePo
     },
     journal: {
       load: async id => { before("load"); return structuredClone(s.journal.get(id) ?? null); },
-      refuse: async (id: RelocateId, refusal: V0Refusal) => { expect(s.locked).toBe(true); s.refusedMoves.set(id, refusal); },
       save: async cp => {
         before("save"); s.journal.set(cp.plan.moveId, structuredClone(cp));
         effect(`save-${cp.completed.at(-1) ?? "empty"}`);

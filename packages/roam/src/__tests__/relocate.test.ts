@@ -385,14 +385,19 @@ describe("relocate", () => {
     if (when === "before") s.failBefore = "publish-source-moving";
     else s.failAfter = "publish-source-moving";
     const result = await relocate(request, ports(s));
-    expect(result).toMatchObject({ ok: false, step: "mark-moving", refusal: { code: "sync-failed" },
-      home: { machineId: source, state: "running", epoch: 3, moveId: "v0-move-1" } });
+    expect(result).toMatchObject({ ok: false, step: "mark-moving", refusal: {
+      code: "sync-failed", message: "Relocation could not finish mark-moving.",
+      nextStep: "Run spider roam relocate session-1 source to finish undoing this move, then retry.",
+    }, home: { machineId: source, state: "running", epoch: 3, moveId: "v0-move-1" } });
     expect(s.home).toMatchObject({ machineId: source, state: "running", epoch: 3 });
     expect(s.effects).not.toContain("install-destination"); expect(s.effects).not.toContain("start-destination");
     expect(s.processes).toEqual(new Set([source]));
     expect(s.homesWritten).toHaveLength(2);
-    // The rollback leaves the move open: relocating to the source finishes the undo.
-    expect(s.refusedMoves.size).toBe(0);
+    const moveId = s.home!.moveId!;
+    expect(s.journal.get(moveId)?.result).toBeNull();
+    const undone = await relocate({ sessionId, destinationMachine: source }, ports(s));
+    expect(undone).toMatchObject({ ok: true, value: { moveId, disposition: "undone", home: s.home } });
+    expect(s.journal.get(moveId)?.result).toMatchObject({ moveId, disposition: "undone", home: s.home });
   });
 
   it("tells the user to close a blocked Mac pi before retrying commit", async () => {

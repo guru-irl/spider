@@ -1,9 +1,10 @@
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { createConnection } from "node:net";
+import { createConnection, createServer } from "node:net";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { migrate, openDb } from "@spider/db-core";
 import { testTmpDir } from "@spider/intercom/test-support";
+import type { MoveProgress } from "../../../herdr/assets/shared/feed.js";
 import { openJournal } from "../journal";
 import { createRelocateJournal } from "../relocate/journal";
 import { requestMovePresentation } from "../relocate/move-presentation-client";
@@ -126,6 +127,32 @@ it("does not recover a pending operation recorded by a different machine", async
   const server = await startV0Hub(root);
   dispose.push(server.stop);
   expect(await requestV0Services(root).moveProgress()).toEqual([]);
+});
+
+describe("move progress row validation", () => {
+  const good: MoveProgress = { sessionId: id, requestId: "some-request", moveId: null, state: "queued", revision: 1, updatedAt: 12,
+    sourceLabel: "Laptop", destinationLabel: "Build box", startedAt: null, phase: null, phaseStartedAt: null,
+    completedPhases: [], elapsedMs: null, outcome: null, availability: { state: "unknown" } };
+  const bad = { ...good, sessionId: "bad-session", revision: -1 };
+  const reply = (result: unknown) => ({ version: 1, kind: "move-progress", result });
+
+  it("only sends valid rows to the socket client", async () => {
+    const { root, db, socket } = fixture(); db.close();
+    const runtime = createV0Runtime(root, { liveHub: true });
+    dispose.push(runtime.close);
+    const server = await serveV0Control(root, { ...runtime.services, moveProgress: () => [bad, good] });
+    dispose.push(server.close);
+    expect(await raw(socket, { version: 1, kind: "move-progress", request: {} })).toEqual(reply([good]));
+  });
+
+  it("keeps valid rows when an older hub sends a malformed row", async () => {
+    const { root, db, socket } = fixture(); db.close();
+    const server = createServer(client => client.once("data", () => client.end(`${JSON.stringify(reply([bad, good]))}\n`)));
+    await new Promise<void>((ready, reject) => server.once("error", reject).listen(socket, ready));
+    dispose.push(() => new Promise<void>((done, reject) => server.close(error => error ? reject(error) : done())));
+    chmodSync(socket, 0o600);
+    await expect(requestV0Services(root).moveProgress()).resolves.toEqual([good]);
+  });
 });
 
 describe('private move presentation', () => {

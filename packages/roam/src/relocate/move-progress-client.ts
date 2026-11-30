@@ -5,7 +5,8 @@ export const MOVE_PROGRESS_KIND = "move-progress";
 
 export async function requestMoveProgress(root: string, signal?: AbortSignal): Promise<readonly MoveProgress[]> {
   const result = await requestV0Read(root, MOVE_PROGRESS_KIND, {}, signal);
-  if (!Array.isArray(result) || result.length > MOVE_PROGRESS_LIMIT || !result.every(isMoveProgress) ||
-      new Set(result.map(row => row.sessionId)).size !== result.length) throw new Error("Invalid move progress reply");
-  return result;
+  if (!Array.isArray(result) || result.length > MOVE_PROGRESS_LIMIT) throw new Error("Invalid move progress reply");
+  const rows = result.filter(isMoveProgress);
+  if (new Set(rows.map(row => row.sessionId)).size !== rows.length) throw new Error("Invalid move progress reply");
+  return rows;
 }

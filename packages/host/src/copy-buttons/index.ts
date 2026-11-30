@@ -266,7 +266,7 @@ const SPACING = Symbol.for("spider.copy-buttons.spacing");
 type SpacedComponent = Component & { [SPACING]?: SpacingPatch };
 
 // Tools and Spider cards own leading spacers; Pi inserts a sibling spacer
-// before user messages. Suppress only the row already supplied by a reply.
+// before user messages. Only plain content can share a reply's frame row.
 function patchFollowingSpace(component: SpacedComponent, suppress: (width: number, rows?: readonly string[]) => boolean): void {
   const existing = component[SPACING];
   if (existing) { existing.suppress = suppress; return; }
@@ -337,8 +337,10 @@ function reconcileTranscriptSeams(tui: TUI, host: CopyButtonsHost, state: State)
       if (spaced) {
         patchFollowingSpace(spaced, (width, rows) => {
           const index = children.indexOf(current);
-          return state.enabled && state.options.isFullscreen() && width >= 3 && index > 0 && !!previousBoundary(children, index) &&
-            (!spider || !!rows && rows.length > 1 && isHalfEdge(rows[1]!, "top", width));
+          if (!state.enabled || !state.options.isFullscreen() || width < 3 || index < 1 || !previousBoundary(children, index) || spider) return false;
+          const top = current instanceof host.Spacer ? children[index + 1]?.render(width)[0]
+            : current instanceof host.ToolExecutionComponent ? rows?.[1] : undefined;
+          return top === undefined || !isHalfEdge(top, "top", width);
         });
       }
     }

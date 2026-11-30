@@ -51,7 +51,9 @@ it.each(['new', 'resume', 'fork'].flatMap(reason => [{ reason, gated: false }, {
   let teardownHeld = false, overlappingDisposal = false;
   const teardownGate = new Promise<void>(resolve => { releaseTeardown = resolve; });
   const teardownEntered = new Promise<void>(resolve => { enteredTeardown = resolve; });
-  vi.spyOn(hcModule, 'createHcClient').mockImplementation(options => { const client = originalClient(options); return { ...client, dispose: async () => { disposals++; if (teardownHeld) overlappingDisposal = true; await client.dispose(); } }; });
+  let clientDisposed!: () => void;
+  const firstDisposal = new Promise<void>(resolve => { clientDisposed = resolve; });
+  vi.spyOn(hcModule, 'createHcClient').mockImplementation(options => { const client = originalClient(options); return { ...client, dispose: async () => { disposals++; clientDisposed(); if (teardownHeld) overlappingDisposal = true; await client.dispose(); } }; });
   vi.spyOn(paneModule, 'createAuxiliaryPanes').mockImplementation(options => { const panes = originalPanes(options); return { ...panes, dispose: async () => { await panes.dispose(); if (fail) { fail = false; enteredTeardown(); if (gated) { teardownHeld = true; await teardownGate; teardownHeld = false; } throw new Error('Pane cleanup failed'); } } }; });
   const hooks = new Map<string, Set<Function>>(), warnings: string[] = [];
   const pi = { on(name: string, handler: Function) { if (!hooks.has(name)) hooks.set(name, new Set()); hooks.get(name)!.add(handler); return () => hooks.get(name)!.delete(handler); }, sendMessage() {}, registerTool() {}, registerShortcut() {}, getSessionName: () => undefined } as unknown as ExtensionAPI;
@@ -80,6 +82,9 @@ it.each(['new', 'resume', 'fork'].flatMap(reason => [{ reason, gated: false }, {
     } else {
       await lost;
       await expect.poll(() => mount.enabled(), { timeout: 5000, interval: 25 }).toBe(false);
+      // A local tool call doesn't check the core, so the core monitor runs this
+      // teardown in the background. Wait for its client disposal, then count it.
+      await firstDisposal;
       expect(disposals).toBe(1);
       await f.listenCore(); await emit('session_start', { reason });
     }

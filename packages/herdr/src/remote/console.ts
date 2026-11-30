@@ -229,9 +229,12 @@ export function createPaneConsoleDiscovery(ports: PaneConsoleDiscoveryPorts): (o
     } catch { return null; }
   };
 }
-type ConsoleViewClient = HcClient & Partial<HcLiveTerminalLookup>;
+export type ConsoleViewClient = HcClient & Partial<HcLiveTerminalLookup> & {
+  /** Replace the binding atomically so a live console never reads a partial write. */
+  publishViewLease(on: MachineName, file: string, bytes: Buffer): Promise<void>;
+};
 /** Reuse the same view operation on its selected source, without a self alias. */
-export async function openSourceAgentConsoleView(request: AgentConsoleLaunch & { displayLeaseFile: string }, hc: ConsoleViewClient, expectedCoreId: CoreId, env: Readonly<NodeJS.ProcessEnv> = process.env): Promise<AgentConsoleHandle | null> {
+export async function openSourceAgentConsoleView(request: AgentConsoleLaunch & { displayLeaseFile: string }, hc: HcClient & Partial<HcLiveTerminalLookup>, expectedCoreId: CoreId, env: Readonly<NodeJS.ProcessEnv> = process.env): Promise<AgentConsoleHandle | null> {
   const identity = await hc.identity();
   if (identity.coreId !== expectedCoreId) throw new HerdrError('console-core-mismatch', 'Console source core changed');
   const root = resolve(request.target.directory);
@@ -247,6 +250,7 @@ export async function openSourceAgentConsoleView(request: AgentConsoleLaunch & {
     }
     return path;
   };
+  const writeSourceFile: HcClient['fileWrite'] = async (on, file, bytes) => atomicRuntimeFile(await sourcePath(on, file), bytes);
   const source: ConsoleViewClient = { ...hc,
     // This is an explicit transport adapter for an already verified local core,
     // not a machine registry publication or an alias routing fallback.
@@ -256,7 +260,8 @@ export async function openSourceAgentConsoleView(request: AgentConsoleLaunch & {
       const { on: _on, ...local } = input; return hc.run(local);
     },
     fileRead: async (on, file) => readBoundedFile(await sourcePath(on, file), 65536),
-    fileWrite: async (on, file, bytes) => { await atomicRuntimeFile(await sourcePath(on, file), bytes); },
+    fileWrite: writeSourceFile,
+    publishViewLease: writeSourceFile,
   };
   return openAgentConsoleView(request, source, env);
 }
@@ -300,7 +305,7 @@ export async function openAgentConsoleView(request: AgentConsoleLaunch & { displ
       const metadata = parseRuntimePublication(await hc.fileRead(request.on, join(store.directory, 'console.json')));
       await hc.fileWrite(request.on, join(store.directory, 'console.json'), encodeRuntimePublication({ ...metadata, start: await commandCount(hc, request.on, store.directory) }));
     }
-    await hc.fileWrite(request.on, join(store.directory, 'view-lease.json'), encodeRuntimePublication({ version: 1, file: request.displayLeaseFile,
+    await hc.publishViewLease(request.on, join(store.directory, 'view-lease.json'), encodeRuntimePublication({ version: 1, file: request.displayLeaseFile,
       sessionId: owner.sessionId, generation: owner.generation, consoleId: store.consoleId }));
     if (existing) return remember({ address: cachedAddress ?? existing.address, coreId: machine.id });
     const name = 'console-' + createHash('sha256').update(key).digest('hex').slice(0, 20);

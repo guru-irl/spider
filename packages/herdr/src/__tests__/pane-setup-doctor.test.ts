@@ -42,7 +42,7 @@ test.each([
   ['mod.open:spider-machine-picker', false, false],
   [undefined, false, false],
 ] as const)('doctor checks retired shortcuts without failing (current=%s, owned=%s)', (current, recorded, warns) => {
-  const ownedKeys = recorded ? { global: { 'cmd-t': 'mod.open:spider-machine-picker' } } : {};
+  const ownedKeys: KeySections = recorded ? { global: { 'cmd-t': 'mod.open:spider-machine-picker' } } : {};
   const keys = { ...b, global: { ...stock().global, ...b.global, 'cmd-t': current } };
   const result = checkManagedKeyBindings(Buffer.from(JSON.stringify(keys)), b, { ownedKeys });
   expect(result.failures).toEqual([]);

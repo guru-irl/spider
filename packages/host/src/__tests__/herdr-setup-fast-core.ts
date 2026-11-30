@@ -59,7 +59,7 @@ export function installFastCoreTransport(h: HerdrHarness): () => void {
       let error: Record<string, unknown>;
       try { error = object(object(parseJson(stderr)).error); text(error.kind); text(error.message); }
       catch { throw new HerdrError('cli-exit', `CLI exited with ${reply.exitCode}`, { exitCode: reply.exitCode, signal: null, stderr: stderr.toString('utf8'), stdout: '' }); }
-      throw new HerdrError(text(error.kind), text(error.message), { exitCode: reply.exitCode, signal: null, hint: error.hint });
+      throw new HerdrError(text(error.kind), text(error.message), { exitCode: reply.exitCode, signal: null, hint: error.hint, ...transport.hcErrorContext(argv) });
     }
     const bytes = typeof reply.bytesBase64 === 'string' ? Buffer.from(reply.bytesBase64, 'base64')
       : Buffer.from((typeof reply.raw === 'string' ? reply.raw : String(JSON.stringify(reply.result))) + '\n');

@@ -1,4 +1,4 @@
-import { afterEach, expect, it, vi } from "vitest";
+import { expect, it, vi } from "vitest";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, lstatSync, readFileSync, renameSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -6,36 +6,23 @@ import { createHash } from "node:crypto";
 import { RELEASE_ENTRIES, releaseRequestDigest, type ReleaseArguments } from "../release-request";
 import { beginRelease, finishRelease, inspectRelease } from "../release-receipt";
 import { openDb } from "@spider/db-core";
-import { createReplica } from "@spider/db-core/testutil";
 import { main } from "../cli";
 import * as transportModule from "../transport";
 import * as hubModule from "../production-hub";
 import * as provisionModule from "../provision";
 import { DEFAULT_LIMITS } from "../contracts";
-import { openJournal } from "../journal";
-import { confirmProvision, pinProvisionRelease, runProvisionCli, stageProvisionRelease, type ProvisionCliRequest } from "../provision-cli";
+import { confirmProvision, pinProvisionRelease, stageProvisionRelease, type ProvisionCliRequest } from "../provision-cli";
 import { healthyInventory, inventoryEnvelope } from "./bootstrap-fixture";
-import { BOOTSTRAP_HOME_SCRIPT, BOOTSTRAP_AGENT_DIRECTORY_SCRIPT, BOOTSTRAP_IDENTITY_SCRIPT, BOOTSTRAP_LEGACY_PAIR_SCRIPT, BOOTSTRAP_SCRIPT, BOOTSTRAP_SETTINGS_SCRIPT } from "../bootstrap-script";
+import { BOOTSTRAP_AGENT_DIRECTORY_SCRIPT, BOOTSTRAP_IDENTITY_SCRIPT, BOOTSTRAP_SCRIPT, BOOTSTRAP_SETTINGS_SCRIPT } from "../bootstrap-script";
 import { getProvisionRemoteScript, UnsupportedProvisioningNodeError } from "../provision-remote-script";
-import { openPeerReservations, type EnrollmentReservation } from "../peer-reservations";
 import { readLocalIdentity } from "../runtime";
 import { readV0Routes } from "../relocate/intercom-routes";
-import { revokeMachine } from "../revocation";
-import { HerdrError } from "@spider/herdr/client/parse";
 import * as registry from "@spider/herdr/sessions/registry";
 import * as bytesClient from "../../../herdr/src/client/bytes";
 import * as coreClient from "../../../herdr/src/client/hc";
 import * as liveness from "../../../herdr/src/client/liveness";
-const HUB = "00000000-0000-4000-8000-000000000001";
-const fixtures: ReturnType<typeof createReplica>[] = [];
-afterEach(() => { for (const f of fixtures.splice(0)) f.close(); vi.restoreAllMocks(); vi.unstubAllEnvs(); });
-function fixture() {
-  const f = createReplica("global", HUB); fixtures.push(f);
-  const journal = openJournal(join(f.root, "roam", "journal.db")), release = join(f.root, "release.tgz"); writeFileSync(release, "release-one", { mode: 0o600 });
-  const request = { operationId: "provision-1", target: "box-1.invalid", machineId: "00000000-0000-4000-8000-000000000002", hubMachineId: HUB,
-    files: [{ path: "auth.json", size: 12, mode: 0o600 }], releaseHash: "a".repeat(64) };
-  return { ...f, journal, release, request };
-}
+import { enrollmentFixture, HUB, provisionFixture as fixture } from "./fixtures/enrollment";
+
 it.each([
   [true, "y", false, null, true], [true, "n", false, null, false],
   [false, "", false, null, false], [false, "", true, null, false], [false, "", true, "copilot-auth", true],
@@ -663,142 +650,6 @@ it("pins the release hash across retry and refuses a symlink override", async ()
   const link = join(f.root, "linked.tgz"); symlinkSync(f.release, link);
   await expect(pinProvisionRelease(link, 1024)).rejects.toThrow("release");
 }, 5000);
-
-function enrollmentFixture(ordinary = false) {
-  const f = fixture(), agent = join(f.root, "agent"), herdr = join(f.root, "herdr"), routeFile = join(f.root, "roam", "intercom-v0.json");
-  mkdirSync(herdr, { mode: 0o700 }); mkdirSync(agent, { mode: 0o700 });
-  const paths = { node: "/home/demo/bin/node", core: "/home/demo/bin/hc", globalRoot: "/home/demo/spider",
-    agentDir: "/home/demo/agent", npmPrefix: "/home/demo/runtime", coreUnit: "herdr-core.service" };
-  const target = "build-box", releaseHash = createHash("sha256").update("release-one").digest("hex");
-  const installedCli = `${paths.npmPrefix}/spider-releases/${releaseHash}/node_modules/@guru-irl/spider/dist/roam/cli.mjs`;
-  const peer = { machineId: f.request.machineId, alias: target, node: paths.node, core: paths.core, globalRoot: paths.globalRoot,
-    agentDir: paths.agentDir, coreUnit: paths.coreUnit, pi: `${paths.npmPrefix}/bin/pi`, cli: installedCli };
-  writeFileSync(join(f.root, "roam", "machine.json"), JSON.stringify({ machineId: HUB }), { mode: 0o600 });
-  writeFileSync(join(f.root, "roam", "config.json"), JSON.stringify({ enabled: true, role: "hub", machineId: HUB, hubMachineId: HUB,
-    peers: ordinary ? [peer] : [], coreUnit: "launchd" }), { mode: 0o600 });
-  const writeRoutes = (value: unknown = { version: 1, sendTo: [], acceptFrom: [] }) => writeFileSync(routeFile, JSON.stringify(value), { mode: 0o600 });
-  writeRoutes();
-  writeFileSync(join(herdr, "config.json"), JSON.stringify({ mode: "core-only", enabled: true,
-    core: { binary: "/fixture/hc", config: "/fixture/core.toml" }, globalRoot: f.root, agentDirectory: agent, shellRc: "/fixture/.zshrc", machines: [] }), { mode: 0o600 });
-  vi.stubEnv("PI_CODING_AGENT_DIR", agent); vi.stubEnv("HC_SOCKET", join(process.env.SPIDER_GLOBAL_ROOT!, "first-box-hc.sock")); vi.stubEnv("HC_SESSION", "first-box");
-  const addTarget = (alias: string, coreId: string, destination = paths, claimed: string | null = null) => {
-    const installedCli = `${destination.npmPrefix}/spider-releases/${releaseHash}/node_modules/@guru-irl/spider/dist/roam/cli.mjs`;
-    const peer = { ...basePeer, alias, node: destination.node, core: destination.core, coreUnit: destination.coreUnit,
-      globalRoot: destination.globalRoot, agentDir: destination.agentDir, pi: `${destination.npmPrefix}/bin/pi`, cli: installedCli };
-    const remote = { alias, paths: destination, peer, installedCli, claimed, coreId, connected: true, enabled: false,
-      prepared: false, installs: 0, loseSetup: false, loseClaim: false, invalidSetup: false, releaseReply: "success" as "success" | "failed" | "lost",
-      afterSetup: (_machineId: string): void | Promise<void> => {}, actions: [] as string[],
-      legacyPairs: "legacy-upgrade-ready" as string };
-    targets.set(alias, remote);
-    return remote;
-  };
-  const basePeer = peer;
-  const targets = new Map<string, ReturnType<typeof addTarget>>();
-  const remote = addTarget(target, "remote-core", paths, ordinary ? f.request.machineId : null);
-  function requestedTarget(argv: readonly string[]) {
-    const name = argv[argv.indexOf("--on") + 1], target = targets.get(name);
-    if (!target) throw new Error(`Unexpected fixture target: ${name}`);
-    return target;
-  }
-  const envelope = (value: unknown) => Buffer.from(JSON.stringify(value));
-  vi.spyOn(liveness, "requireCoreAvailable").mockResolvedValue(undefined);
-  vi.spyOn(coreClient, "invokeCli").mockImplementation(async (_binary, argv) => {
-    if (argv[0] === "server") return { core: { id: "local-core" }, version: "0.1.16" };
-    if (argv[0] === "machine") return { machines: [...targets.values()].map(item => ({ name: item.alias,
-      state: item.connected ? "connected" : "disconnected", id: item.coreId })) };
-    if (argv[0] === "file") return { ok: true };
-    if (argv[0] === "run") {
-      const target = requestedTarget(argv);
-      target.installs++; target.actions.push("install-release"); return { address: `${target.alias}/t1` };
-    }
-    throw new Error("unexpected Herdr command");
-  });
-  vi.spyOn(bytesClient, "invokeBytes").mockImplementation(async (_binary, argv, _env, options) => {
-    const remote = requestedTarget(argv), { paths, peer, installedCli } = remote;
-    if (argv.includes("cat")) return envelope({ machineId: remote.claimed });
-    if (argv.includes(BOOTSTRAP_HOME_SCRIPT)) return envelope("/home/demo");
-    if (argv.includes(BOOTSTRAP_AGENT_DIRECTORY_SCRIPT)) return envelope({ version: 1, kind: "agent-directory", value: "default" });
-    if (argv.includes(BOOTSTRAP_SETTINGS_SCRIPT)) return envelope({ version: 1, kind: "settings-preview", value: { fingerprint: "a".repeat(64), digests: [] } });
-    if (argv.includes(BOOTSTRAP_SCRIPT)) return envelope(inventoryEnvelope({ ...healthyInventory(), pi: peer.pi,
-      roaming: remote.claimed ? { rootExists: true, rootSafe: true, identityExists: true, machineId: remote.claimed } : healthyInventory().roaming }));
-    if (argv.includes(BOOTSTRAP_LEGACY_PAIR_SCRIPT)) return envelope({ version: 1, kind: "legacy-pair", value: remote.legacyPairs });
-    const request = JSON.parse(options.stdin!.toString("utf8"));
-    if (argv.includes(BOOTSTRAP_IDENTITY_SCRIPT)) {
-      remote.actions.push("claim"); remote.claimed ??= request.machineId;
-      expect(request.machineId).toBe(remote.claimed);
-      if (!ordinary) expect(request.fresh).toBe(true);
-      if (remote.loseClaim) throw new HerdrError("cli-timeout", "private remote diagnostics");
-      return envelope({ version: 1, kind: "identity", machineId: remote.claimed, coreId: remote.coreId });
-    }
-    if (argv.at(-1) === "setup") {
-      remote.actions.push("box-setup");
-      expect(argv.slice(argv.indexOf("--") + 1)).toEqual(["/usr/bin/env", `SPIDER_ROAM_PI=${peer.pi}`, `PI_CODING_AGENT_DIR=${paths.agentDir}`,
-        paths.node, installedCli, "--global-root", paths.globalRoot, "roam", "agent", "--v0", "setup"]);
-      expect(request).toEqual({ version: 1, machineId: remote.claimed, hubMachineId: HUB, coreId: remote.coreId, agentDir: paths.agentDir });
-      expect(remote.installs).toBe(1);
-      expect(remote.actions.at(-2)).toBe("switchover");
-      if (remote.loseSetup) throw new HerdrError("cli-timeout", "private remote diagnostics");
-      await remote.afterSetup(request.machineId);
-      return envelope({ version: 1, kind: "v0-setup", machineId: remote.invalidSetup ? f.request.machineId : remote.claimed,
-        hubMachineId: HUB, coreId: remote.coreId });
-    }
-    remote.actions.push(request.action);
-    let value: unknown;
-    switch (request.action) {
-      case "enrollment": value = "enrolled"; break;
-      case "prepare": case "clear-secrets": case "pair-unit-repair": value = true; break;
-      case "release-observe":
-        if (remote.installs && remote.releaseReply === "lost") throw new HerdrError("cli-timeout", "private remote diagnostics");
-        value = !remote.installs ? { state: "absent", prepared: remote.prepared }
-          : remote.releaseReply === "failed" ? { state: "failed", reason: "npm-install-failed" }
-          : { state: "finished", value: { pi: peer.pi, cli: installedCli, supervisor: installedCli.replace(/cli\.mjs$/, "supervisor.mjs") } };
-        break;
-      case "release-prepare": remote.prepared = true; value = true; break;
-      case "switchover": value = { status: "migration-pending" }; break;
-      case "verify":
-        expect(request.inspectPairUnits).toBeUndefined();
-        value = { piSignedIn: true, nativeSqlite: true, extensionLoaded: true, exactSession: true, privateModes: true, bundledIntercom: true,
-          intercomUnique: true, legacyDrained: true, federation: true, corePin: "ready",
-          intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-private-agent", federation: "federation-v1", otherExtensions: [] } }; break;
-      case "roaming-enabled": remote.enabled = request.enabled; value = { enabled: remote.enabled }; break;
-      case "permission-summary": value = { changed: 0 }; break;
-      default: throw new Error(`unexpected provision action: ${request.action}`);
-    }
-    return envelope({ version: 1, kind: "provision", value });
-  });
-  const request = { root: f.root, target, yes: true, useDestinationAuth: true, consent: null, operationId: "first-op",
-    release: f.release, ...(ordinary ? {} : { enroll: paths }) };
-  const out: string[] = [], err: string[] = [], io = { out: (text: string) => out.push(text), err: (text: string) => err.push(text) };
-  function forget(machineId: string) {
-    const journal = openDb(join(f.root, "roam", "journal.db"));
-    try { revokeMachine(journal, machineId); } finally { journal.close(); }
-  }
-  const reservationFile = join(f.root, "roam", "setup-peer.json"), configFile = join(f.root, "roam", "config.json");
-  const reservations = openPeerReservations(f.root);
-  const writePeers = (peers: readonly unknown[]) => writeFileSync(configFile, JSON.stringify({ ...JSON.parse(readFileSync(configFile, "utf8")), peers }));
-  const writeLegacy = (saved: EnrollmentReservation) => writeFileSync(reservationFile, JSON.stringify(saved), { mode: 0o600 });
-  function seedLegacyPeer() {
-    const saved: EnrollmentReservation = { version: 1, alias: target, machineId: peer.machineId, hubMachineId: HUB,
-      paths, core: { local: "local-core", remote: "remote-core" }, operationId: "legacy-op" };
-    remote.claimed = peer.machineId;
-    writeLegacy(saved);
-    writePeers([peer]); writeRoutes({ version: 1, sendTo: [peer], acceptFrom: [] });
-    return saved;
-  }
-  async function enroll(box: ReturnType<typeof addTarget>, operationId?: string) {
-    const argv = ["roam", "provision", box.alias, "--enroll", "--use-destination-auth", "--yes", "--release", f.release,
-      "--node", box.paths.node, "--hc", box.paths.core, "--box-root", box.paths.globalRoot, "--npm-prefix", box.paths.npmPrefix,
-      "--agent-dir", box.paths.agentDir, "--core-unit", box.paths.coreUnit, ...(operationId ? ["--operation-id", operationId] : []), "--json"];
-    let output = "", errors = "";
-    const code = await main(argv, { out: chunk => output += chunk, err: chunk => errors += chunk });
-    return { code, errors, envelope: JSON.parse(output) };
-  }
-  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.root);
-  return { ...f, paths, installedCli, peer, remote, request, configFile, routeFile, reservationFile, reservations, addTarget,
-    writePeers, writeRoutes, writeLegacy, seedLegacyPeer, enroll, out, err, forget,
-    abandon: (target = request.target) => main(["roam", "provision", target, "--enroll", "--abandon"], io),
-    run: (input: ProvisionCliRequest = request, options: Parameters<typeof runProvisionCli>[2] = { tty: false }) => runProvisionCli(input, io, options) };
-}
 
 it.each([false, true])("closes the outer and child after successful provision (ordinary=%s)", async ordinary => {
   const f = enrollmentFixture(ordinary);

@@ -424,6 +424,7 @@
       "packages/roam/src/__tests__/hub-entry.test.ts",
       "packages/roam/src/__tests__/hub-service-package.test.ts",
       "packages/roam/src/__tests__/intercom-acceptance.test.ts",
+      "packages/roam/src/__tests__/fixtures/enrollment.ts",
       "packages/roam/src/__tests__/intercom-bridge-broker.test.ts",
       "packages/roam/src/__tests__/intercom-enrollment.test.ts",
       "packages/roam/src/__tests__/intercom-helper.test.ts",

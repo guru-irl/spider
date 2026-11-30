@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { Db } from "@spider/db-core";
 import { assertBatchHeader, storeScope } from "@spider/db-core/roam/codec";
 import { localEntries } from "@spider/db-core/roam/local-state";
+import { peerRemovalKind } from "./journal";
 import { isMachineId } from "./machine-id";
 import { decodeManagedHome, readManagedHome, sameManagedHome } from "./relocate/home";
 import { object, parseCaptured, parseCheckpoint, parsePlacement, parsePlan, text } from "./relocate/journal";
@@ -31,7 +32,7 @@ export type RebindEvidenceInput = Readonly<{
   oldMachineId: string;
   hubMachineId: string;
 }> & (
-  | { readonly scope: "hub" }
+  | { readonly scope: "hub"; readonly removalOperationId?: string }
   | { readonly scope: "box"; readonly hubMoves: readonly AuthoritativeHubMoveReceipt[];
       /** A root-wide observation from the caller's owner probes, not cached status. */
       readonly ownerState: "absent" | "present" | "unknown" }
@@ -233,7 +234,7 @@ function hasUnboundMirror(global: Db, journal: Db, localMachineId: string): bool
 // on the local machine is not equivalent: its sender may not be in the row.
 const peerTargetKinds = new Set([
   "artifact-pull", "artifact-transfer", "enable-capture", "export", "import", "release-export",
-  "provision", "provision-cli", "sync-mirror",
+  "provision", "provision-cli", "sync-mirror", peerRemovalKind,
 ]);
 
 function operationPeer(operation: JournalOperation, localMachineId: string, acceptPeers: ReadonlyMap<string, string>): string | undefined {
@@ -361,34 +362,42 @@ export function inspectRebindEvidence(input: RebindEvidenceInput): RebindEvidenc
     const localMachineId = input.scope === "hub" ? input.hubMachineId : input.oldMachineId;
     const { global, journal } = verifiedSnapshots(input.snapshots, localMachineId);
     const homes = readHomes(global);
+    const removalId = input.scope === "hub" ? input.removalOperationId : undefined;
+    const ownsHome = homes.some(home => home.machineId === input.oldMachineId);
+    const hasHomes = { kind: "blocked", reason: "rebind-peer-has-homes" } as const;
+    const inFlight = { kind: "blocked", reason: "rebind-move-in-flight" } as const;
+    const incomplete = { kind: "blocked", reason: "rebind-operation-incomplete" } as const;
+    if (removalId && ownsHome) return hasHomes;
     const operations = readPendingOperations(journal);
-    if (homes.some(home => home.state === "moving" &&
-          (input.scope === "hub" || home.machineId === input.oldMachineId || home.destination === input.oldMachineId)) ||
-        input.scope === "hub" && operations.some(operation => operation.kind === "move" || operation.kind === "relocate-v0"))
-      return { kind: "blocked", reason: "rebind-move-in-flight" };
-    if (homes.some(home => home.machineId === input.oldMachineId))
-      return { kind: "blocked", reason: "rebind-peer-has-homes" };
+    const moveOperation = (op: JournalOperation) => op.kind === "move" || op.kind === "relocate-v0";
+    const movesInFlight = homes.some(home => home.state === "moving" &&
+        (input.scope === "hub" || home.machineId === input.oldMachineId || home.destination === input.oldMachineId)) ||
+      input.scope === "hub" && operations.some(moveOperation);
+    if (!removalId && movesInFlight) return inFlight;
+    if (ownsHome) return hasHomes;
 
     const sync = readPendingSync(global, localMachineId);
     const activeFreeze = hasActiveFreeze(journal);
     if (sync.pendingPeers.has(input.oldMachineId) || hasUnsettledTransition(global, input.oldMachineId) ||
         input.scope === "box" && (input.ownerState === "present" || activeFreeze || hasLocalPlacementWork(global, localMachineId)))
-      return { kind: "blocked", reason: "rebind-operation-incomplete" };
+      return incomplete;
     const unresolvedLegacyCas = global.prepare("SELECT 1 FROM roam_home_actions WHERE cancelled=0 AND committed_home_json IS NULL LIMIT 1").get();
     // A hub freeze or CAS alone does not name both endpoints.
     let unattributed = !!unresolvedLegacyCas || hasUnboundMirror(global, journal, localMachineId) ||
       (input.scope === "box" ? input.ownerState !== "absent" : activeFreeze);
     for (const operation of operations) {
+      if (removalId && (moveOperation(operation) ||
+          operation.kind === peerRemovalKind && operation.id === removalId && operation.machineId === input.oldMachineId)) continue;
       if (input.scope === "box" && operation.kind === "relocate-v0") {
         if (!participantSettled(global, journal, operation, input)) unattributed = true;
         continue;
       }
       const peer = operationPeer(operation, localMachineId, sync.acceptPeers);
-      if (operation.machineId === input.oldMachineId || peer === input.oldMachineId)
-        return { kind: "blocked", reason: "rebind-operation-incomplete" };
+      if (operation.machineId === input.oldMachineId || peer === input.oldMachineId) return incomplete;
       if (peer === undefined || input.scope === "box") unattributed = true;
     }
-    return unattributed ? { kind: "unknown", reason: "rebind-pending" } : { kind: "clear" };
+    if (unattributed) return removalId ? incomplete : { kind: "unknown", reason: "rebind-pending" };
+    return movesInFlight ? inFlight : { kind: "clear" };
   } catch {
     return { kind: "unknown", reason: "rebind-pending" };
   }

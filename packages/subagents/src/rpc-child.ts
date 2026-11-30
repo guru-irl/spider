@@ -66,17 +66,18 @@ export interface EventGate {
 
 // Old pipe/registry callbacks retain the v1 data but look up every operation.
 // A gate created before this dispatcher existed keeps its original methods.
+// The v1 operation signatures are fixed; changing one requires a new version and key.
 const GATE_V1 = Symbol.for("spider.rpcEventGate.v1");
 const gateOps = { reportEvent, unbindEventSink, bindEventSink };
-const globals = globalThis as typeof globalThis & { [GATE_V1]: typeof gateOps };
+const globals = globalThis as typeof globalThis & { [GATE_V1]?: Partial<typeof gateOps> | null };
 globals[GATE_V1] = gateOps;
 
 export function createEventGate(initial?: EventSink, requestedModel?: string): EventGate {
   const state = newEventGateState(initial, requestedModel);
   return {
-    report: event => globals[GATE_V1].reportEvent(state, event),
-    unbind: () => globals[GATE_V1].unbindEventSink(state),
-    bind: next => globals[GATE_V1].bindEventSink(state, next),
+    report: event => { const op = globals[GATE_V1]?.reportEvent; (typeof op === "function" ? op : reportEvent)(state, event); },
+    unbind: () => { const op = globals[GATE_V1]?.unbindEventSink; (typeof op === "function" ? op : unbindEventSink)(state); },
+    bind: next => { const op = globals[GATE_V1]?.bindEventSink; (typeof op === "function" ? op : bindEventSink)(state, next); },
   };
 }
 

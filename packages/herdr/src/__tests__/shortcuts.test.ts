@@ -107,7 +107,6 @@ test('the additive terminal keys emit only CSI-u and preserve Ctrl-V image paste
   expect(Object.keys(patch)).toEqual(['global', 'layout:Spider', 'terminal']);
   expect(patch.global).toEqual({
     'cmd-p': 'mod.open:spider-picker', 'cmd-n': { command: 'space.new', args: { machine: '' } },
-    'cmd-t': 'mod.open:spider-machine-picker', 'cmd-d': 'mod.open:spider-machine-picker-right', 'cmd-shift-d': 'mod.open:spider-machine-picker-down',
   });
   expect(patch['layout:Spider']).toEqual({ 'cmd-shift-e': 'spider-pane.park', 'cmd-shift-w': 'spider-pane.close' });
   expect(Object.keys(patch.terminal)).toEqual(['cmd-shift-a', 'cmd-shift-o', 'cmd-shift-u', 'cmd-shift-m', 'cmd-shift-k']);

@@ -109,7 +109,7 @@ test('0.1.12 refuses previously owned pickers until rollback restores stock keys
   const keys = { global: { 'cmd-t': 'mod.open:spider-machine-picker', 'cmd-d': 'mod.open:spider-machine-picker-right', 'cmd-shift-d': 'mod.open:spider-machine-picker-down' }, 'layout:Spider': { 'cmd-shift-w': 'spider-pane.close' } };
   const picker = join(home, 'mods/spider-machine-picker/main.js');
   const plans: InstallFile[] = [
-    { path, expected: digest(baseline), bytes: mergeKeys(baseline, keys, {}, false), keys, managed: { kind: 'keys', sections: { global: ['cmd-t', 'cmd-d', 'cmd-shift-d'], 'layout:Spider': ['cmd-shift-w'] } } },
+    { path, expected: digest(baseline), bytes: mergeKeys(baseline, keys, {}, true), keys, managed: { kind: 'keys', sections: { global: ['cmd-t', 'cmd-d', 'cmd-shift-d'], 'layout:Spider': ['cmd-shift-w'] } } },
     { path: picker, expected: null, bytes: Buffer.from('// old owned picker\n') },
   ];
   const journal = await readJournal(f.request.journalRoot);
@@ -121,7 +121,7 @@ test('0.1.12 refuses previously owned pickers until rollback restores stock keys
   expect(await readFile(path)).toEqual(installedKeys);
   expect(await readFile(picker, 'utf8')).toBe('// old owned picker\n');
   const doctor = await f.ports.doctorParts(f.request);
-  expect((await doctor.inspect('keys', f.request)).failures).toContainEqual(expect.objectContaining({ code: 'legacy-picker-binding', message: expect.stringContaining('cmd-t'), repair: expect.stringContaining(command) }));
+  expect((await doctor.inspect('keys', f.request)).failures).toContainEqual(expect.objectContaining({ code: 'legacy-picker-binding', message: expect.stringContaining('cmd-shift-w'), repair: expect.stringContaining(command) }));
   await rollbackHerdr(f.request, f.parts);
   expect(JSON.parse(await readFile(path, 'utf8'))).toEqual(stock);
   await expect(stat(picker)).rejects.toMatchObject({ code: 'ENOENT' });
@@ -130,9 +130,9 @@ test('0.1.12 refuses previously owned pickers until rollback restores stock keys
 test('0.1.12 refuses an unowned stale picker binding without changing it', async () => {
   const f = await fastFixture(), path = join(f.h.directories.app, 'keys.json');
   const keys = JSON.parse(await readFile(path, 'utf8'));
-  keys.global['cmd-d'] = 'mod.open:spider-machine-picker-right';
+  keys.global['cmd-p'] = 'mod.open:spider-machine-picker-right';
   await writeFile(path, JSON.stringify(keys));
-  await expect(setupHerdr(f.request, f.parts)).rejects.toMatchObject({ code: 'legacy-picker-binding', message: expect.stringContaining('global.cmd-d') });
+  await expect(setupHerdr(f.request, f.parts)).rejects.toMatchObject({ code: 'legacy-picker-binding', message: expect.stringContaining('global.cmd-p') });
   expect(JSON.parse(await readFile(path, 'utf8'))).toEqual(keys);
   expect((await (await f.ports.doctorParts(f.request)).inspect('keys', f.request)).failures).toContainEqual(expect.objectContaining({ code: 'legacy-picker-binding', repair: expect.stringContaining('stock') }));
 });

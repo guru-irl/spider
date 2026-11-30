@@ -28,9 +28,7 @@ test('ships picker and local new-space bindings with layout-scoped send back', a
   const keys = JSON.parse(await readFile(new URL('../../assets/keys.json', import.meta.url), 'utf8'));
   expect(keys.global['cmd-p']).toBe('mod.open:spider-picker');
   expect(keys.global['cmd-n']).toEqual({ command: 'space.new', args: { machine: '' } });
-  expect(keys.global['cmd-t']).toBe('mod.open:spider-machine-picker');
-  expect(keys.global['cmd-d']).toBe('mod.open:spider-machine-picker-right');
-  expect(keys.global['cmd-shift-d']).toBe('mod.open:spider-machine-picker-down');
+  for (const key of ['cmd-t', 'cmd-d', 'cmd-shift-d']) expect(keys.global).not.toHaveProperty(key);
   expect(keys['layout:Spider']['cmd-shift-w']).toBe('spider-pane.close');
   expect(keys['layout:Spider']['cmd-shift-e']).toBe('spider-pane.park');
   expect(keys.global['cmd-shift-e']).toBeUndefined();

@@ -10,27 +10,46 @@ import type { KeySections } from '../setup/backup.js';
 import type { InstallFile } from '../setup/installer.js';
 vi.mock('node:child_process', async original => { const actual = await original<typeof import('node:child_process')>(); return { ...actual, execFileSync: (...args: Parameters<typeof actual.execFileSync>) => args[0] === 'ps' && args[1]?.[0] === '-U' ? '' : actual.execFileSync(...args) }; });
 const b = {
-  global: { 'cmd-p': 'mod.open:spider-picker', 'cmd-n': { command: 'space.new', args: { machine: '' } }, 'cmd-t': 'mod.open:spider-machine-picker', 'cmd-d': 'mod.open:spider-machine-picker-right', 'cmd-shift-d': 'mod.open:spider-machine-picker-down' },
+  global: { 'cmd-p': 'mod.open:spider-picker', 'cmd-n': { command: 'space.new', args: { machine: '' } } },
   'layout:Spider': { 'cmd-shift-e': 'spider-pane.park', 'cmd-shift-w': 'spider-pane.close' },
 } as const satisfies KeySections;
 const stock = () => ({ global: { 'cmd-p': 'mod.open:picker', 'cmd-n': 'space.new', 'cmd-t': 'tab.new', 'cmd-d': 'pane.split:right', 'cmd-shift-d': 'pane.split:down', 'cmd-shift-w': 'pane.close', 'cmd-f': 'terminal.search' }, terminal: { 'ctrl-v': 'terminal.paste_image' } });
-test('B extends A managed key ownership without changing native close behaviour', async () => {
+test('cross-machine bindings preserve native creation and close outside Spider', async () => {
   const shipped = JSON.parse(await readFile(new URL('../../assets/keys.json', import.meta.url), 'utf8'));
-  expect(shipped.global).toMatchObject(b.global); expect(shipped['layout:Spider']).toEqual(b['layout:Spider']);
-  const keys = JSON.parse(mergeKeys(Buffer.from(JSON.stringify(stock())), b, {}, false).toString());
+  expect(shipped.global).toEqual(b.global); expect(shipped['layout:Spider']).toEqual(b['layout:Spider']);
+  const keys = JSON.parse(mergeKeys(Buffer.from(JSON.stringify(stock())), shipped, {}, false).toString());
   for (const layout of ['main', 'terminals', 'win98']) expect(keys[`layout:${layout}`]?.['cmd-shift-w'] ?? keys.global['cmd-shift-w']).toBe('pane.close');
-  expect(keys['layout:Spider']['cmd-shift-w']).toBe('spider-pane.close'); expect(keys.global['cmd-n']).toEqual(b.global['cmd-n']);
-  expect(keys.global['cmd-f']).toBe('terminal.search'); expect(keys.terminal['ctrl-v']).toBe('terminal.paste_image');
-  expect(checkManagedKeyBindings(Buffer.from(JSON.stringify(keys)), b).failures).toEqual([]);
+  expect(keys['layout:Spider']['cmd-shift-w']).toBe('spider-pane.close');
+  expect(keys.global).toEqual({ ...stock().global, ...b.global });
+  expect(keys.terminal['ctrl-v']).toBe('terminal.paste_image');
+  expect(checkManagedKeyBindings(Buffer.from(JSON.stringify(keys)), shipped).failures).toEqual([]);
 });
-test('stock creation and close bindings migrate but user keys refuse', () => {
-  const bytes = Buffer.from(JSON.stringify(stock())), installed = mergeKeys(bytes, b, {}, false);
+test('stock layout close migrates but custom layout close refuses even with overwrite', () => {
+  const installed = mergeKeys(Buffer.from(JSON.stringify({ ...stock(), 'layout:Spider': { 'cmd-shift-w': 'pane.close' } })), b, {}, false);
   expect(mergeKeys(installed, b, b, false)).toEqual(installed);
-  for (const key of ['cmd-t', 'cmd-d', 'cmd-shift-d']) for (const overwrite of [false, true]) {
-    const keys = stock(); keys.global[key as 'cmd-t'] = 'foreign.action'; const original = Buffer.from(JSON.stringify(keys));
-    expect(() => mergeKeys(original, b, {}, overwrite)).toThrowError(expect.objectContaining({ code: 'key-binding-conflict' })); expect(JSON.parse(original.toString())).toEqual(keys);
+  for (const overwrite of [false, true]) {
+    const keys = { ...stock(), 'layout:Spider': { 'cmd-shift-w': 'foreign.action' } };
+    const original = Buffer.from(JSON.stringify(keys));
+    expect(() => mergeKeys(original, b, {}, overwrite)).toThrowError(expect.objectContaining({ code: 'key-binding-conflict' }));
+    expect(JSON.parse(original.toString())).toEqual(keys);
   }
-  expect(() => mergeKeys(Buffer.from(JSON.stringify({ 'layout:Spider': { 'cmd-shift-w': 'foreign.action' } })), b, {}, true)).toThrow();
+});
+test.each([
+  ['mod.open:spider-machine-picker', true, true],
+  [undefined, true, true],
+  ['tab.new', true, false],
+  ['my.tab', true, false],
+  ['mod.open:spider-machine-picker', false, false],
+  [undefined, false, false],
+] as const)('doctor checks retired shortcuts without failing (current=%s, owned=%s)', (current, recorded, warns) => {
+  const ownedKeys = recorded ? { global: { 'cmd-t': 'mod.open:spider-machine-picker' } } : {};
+  const keys = { ...b, global: { ...stock().global, ...b.global, 'cmd-t': current } };
+  const result = checkManagedKeyBindings(Buffer.from(JSON.stringify(keys)), b, { ownedKeys });
+  expect(result.failures).toEqual([]);
+  expect(result.warnings).toEqual(warns ? [{
+    item: 'keys', code: 'retired-picker-binding', message: expect.stringContaining('global.cmd-t'),
+    repair: "Rerun setup to restore Herdr's stock shortcut.",
+  }] : []);
 });
 test('B key ownership rolls back only unchanged fields', async () => {
   const f = await createClientFixture();
@@ -38,9 +57,9 @@ test('B key ownership rolls back only unchanged fields', async () => {
     const root = join(f.root, 'setup'), path = join(f.root, 'keys.json'), original = Buffer.from(JSON.stringify(stock())); await writeFile(path, original);
     const journal = await readJournal(root), file: InstallFile = { path, expected: digest(original), bytes: mergeKeys(original, b, {}, false), keys: b, managed: { kind: 'keys', sections: Object.fromEntries(Object.entries(b).map(([section, keys]) => [section, Object.keys(keys)])) } };
     await validateFiles([file], journal); await prepareBackups(root, [file], journal); await applyFiles(root, [file], journal);
-    const edited = JSON.parse(await readFile(path, 'utf8')); edited.global['cmd-d'] = 'my.split'; await writeFile(path, JSON.stringify(edited));
+    const edited = JSON.parse(await readFile(path, 'utf8')); edited.global['cmd-p'] = 'my.picker'; await writeFile(path, JSON.stringify(edited));
     await rollbackFiles(root, await readJournal(root), { warn: () => {} }); const result = JSON.parse(await readFile(path, 'utf8'));
-    expect(result.global).toEqual({ ...stock().global, 'cmd-d': 'my.split' }); expect(result['layout:Spider']).toBeUndefined(); expect(result.terminal).toEqual(stock().terminal);
+    expect(result.global).toEqual({ ...stock().global, 'cmd-p': 'my.picker' }); expect(result['layout:Spider']).toBeUndefined(); expect(result.terminal).toEqual(stock().terminal);
   } finally { await f.close(); }
 });
 afterEach(() => vi.restoreAllMocks());

@@ -273,7 +273,11 @@ function clearHover(state: State): void {
   state.options.requestRender();
 }
 
-type PrefetchedRender = { pending?: { width: number; lines: ReturnType<Component["render"]> }; render: Component["render"] };
+type PrefetchedRender = {
+  pending?: { width: number; lines: ReturnType<Component["render"]> }; render: Component["render"];
+  installed?: true; legacy?: boolean; baseRender?: Component["render"]; baseInvalidate?: Component["invalidate"];
+  dispatch?: Component["render"]; invalidate?: Component["invalidate"];
+};
 const PREFETCH = Symbol.for("spider.copy-buttons.prefetch");
 type PrefetchComponent = Component & { [PREFETCH]?: PrefetchedRender };
 
@@ -282,18 +286,33 @@ type PrefetchComponent = Component & { [PREFETCH]?: PrefetchedRender };
 function firstRow(component: PrefetchComponent | undefined, width: number, pending: Set<PrefetchedRender>): string | undefined {
   if (!component) return undefined;
   let slot = component[PREFETCH];
-  if (!slot) {
-    slot = component[PREFETCH] = { render: component.render };
-    const saved = slot;
-    component.render = function (nextWidth) {
-      const cached = saved.pending;
-      saved.pending = undefined;
-      if (cached?.width === nextWidth) return cached.lines;
-      return saved.render.call(this, nextWidth);
-    };
-    const invalidate = component.invalidate;
-    component.invalidate = function () { saved.pending = undefined; invalidate.call(this); };
+  const legacy = !!slot;
+  if (!slot) slot = component[PREFETCH] = { render: component.render };
+  const saved = slot;
+  if (!saved.installed) {
+    saved.legacy = legacy;
+    saved.baseRender = component.render;
+    saved.baseInvalidate = component.invalidate;
+    component.render = function (nextWidth) { return saved.dispatch!.call(this, nextWidth); };
+    component.invalidate = function () { saved.invalidate!.call(this); };
+    saved.installed = true;
   }
+  saved.dispatch = function (nextWidth) {
+    const cached = saved.pending;
+    saved.pending = undefined;
+    const original = saved.render;
+    const current: Component["render"] = function (nextWidth) {
+      if (cached?.width === nextWidth) return cached.lines;
+      return original.call(this, nextWidth);
+    };
+    if (!saved.legacy) return current.call(this, nextWidth);
+    // Let an older wrapper and any wrappers above it run, but supply the probe
+    // through its original-render slot rather than applying prefetch twice.
+    saved.render = current;
+    try { return saved.baseRender!.call(this, nextWidth); }
+    finally { saved.render = original; }
+  };
+  saved.invalidate = function () { saved.pending = undefined; saved.baseInvalidate!.call(this); };
   let cached = slot.pending;
   if (!cached || cached.width !== width) {
     cached = { width, lines: slot.render.call(component, width) };
@@ -303,26 +322,40 @@ function firstRow(component: PrefetchComponent | undefined, width: number, pendi
   return cached.lines[0];
 }
 
-type SpacingPatch = { suppress: (width: number, rows?: readonly string[]) => boolean; skipped: boolean };
+type SpacingPatch = {
+  suppress: (width: number, rows?: readonly string[]) => boolean; skipped: boolean; installed?: true;
+  baseRender?: Component["render"]; baseMouse?: Component["handleMouse"];
+  render?: Component["render"]; mouse?: Component["handleMouse"];
+};
 const SPACING = Symbol.for("spider.copy-buttons.spacing");
 type SpacedComponent = Component & { [SPACING]?: SpacingPatch };
 
 // Tools and Spider cards own leading spacers; Pi inserts a sibling spacer
 // before user messages. Only plain content can share a reply's frame row.
 function patchFollowingSpace(component: SpacedComponent, suppress: (width: number, rows?: readonly string[]) => boolean): void {
-  const existing = component[SPACING];
-  if (existing) { existing.suppress = suppress; return; }
-  const patch: SpacingPatch = { suppress, skipped: false };
+  const patch: SpacingPatch = component[SPACING] ?? { suppress: () => false, skipped: false };
   component[SPACING] = patch;
-  const render = component.render;
-  component.render = function (width) {
+  if (!patch.installed) {
+    patch.baseRender = component.render;
+    patch.baseMouse = component.handleMouse;
+    // Older wrappers consult this field; leave their spacing inactive.
+    patch.suppress = () => false;
+    component.render = function (width) { return patch.render!.call(this, width); };
+    if (patch.baseMouse) component.handleMouse = function (event) { return patch.mouse!.call(this, event); };
+    patch.installed = true;
+  }
+  const render = patch.baseRender!;
+  patch.render = function (width) {
     const lines = render.call(this, width);
-    patch.skipped = patch.suppress(width, lines) && lines.length > 0 && stripTerminalSequences(lines[0]).trim() === "";
+    patch.skipped = suppress(width, lines) && lines.length > 0 && stripTerminalSequences(lines[0]).trim() === "";
     return patch.skipped ? lines.slice(1) : lines;
   };
-  const handleMouse = component.handleMouse;
-  if (handleMouse) component.handleMouse = function (event) {
-    return handleMouse.call(this, patch.skipped ? { ...event, y: event.y + 1, height: event.height + 1 } : event);
+  const handleMouse = patch.baseMouse;
+  if (handleMouse) patch.mouse = function (event) {
+    const skipped = patch.skipped;
+    patch.skipped = false;
+    try { return handleMouse.call(this, skipped ? { ...event, y: event.y + 1, height: event.height + 1 } : event); }
+    finally { patch.skipped = skipped; }
   };
 }
 

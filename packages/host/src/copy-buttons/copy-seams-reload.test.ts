@@ -47,3 +47,47 @@ it("uses new prefetch behavior on an already patched component", async () => {
     expect(component.render(20)).toEqual(["body NEW"]);
   } finally { delete global[key]; }
 });
+
+it("migrates older prefetch without dropping a later wrapper or re-rendering", async () => {
+  global[key] = { stripTerminalSequences };
+  try {
+    const next = await load(source);
+    let renders = 0, outerCalls = 0;
+    const component: Component = { render: () => { renders++; return ["body"]; }, invalidate() {} };
+    const legacy = { render: component.render, pending: undefined as { width: number; lines: string[] } | undefined };
+    (component as unknown as Record<symbol, unknown>)[Symbol.for("spider.copy-buttons.prefetch")] = legacy;
+    component.render = function (width) {
+      const cached = legacy.pending;
+      legacy.pending = undefined;
+      return cached?.width === width ? cached.lines : legacy.render.call(this, width);
+    };
+    const previous = component.render;
+    component.render = function (width) { outerCalls++; return previous.call(this, width).map(line => line + " EXT"); };
+    expect(next.firstRow(component, 20, new Set())).toBe("body");
+    expect(component.render(20)).toEqual(["body EXT"]);
+    expect(renders).toBe(1);
+    expect(outerCalls).toBe(1);
+  } finally { delete global[key]; }
+});
+
+it("migrates older spacing without translating mouse coordinates twice", async () => {
+  global[key] = { stripTerminalSequences };
+  try {
+    const next = await load(source);
+    const received: number[] = [];
+    const component: Component = { render: () => ["", "body"], invalidate() {}, handleMouse: event => { received.push(event.y); return undefined; } };
+    const legacy = { suppress: () => true, skipped: false };
+    (component as unknown as Record<symbol, unknown>)[Symbol.for("spider.copy-buttons.spacing")] = legacy;
+    const render = component.render, mouse = component.handleMouse!;
+    component.render = function (width) {
+      const lines = render.call(this, width);
+      legacy.skipped = legacy.suppress() && lines.length > 0 && stripTerminalSequences(lines[0]).trim() === "";
+      return legacy.skipped ? lines.slice(1) : lines;
+    };
+    component.handleMouse = function (event) { return mouse.call(this, legacy.skipped ? { ...event, y: event.y + 1, height: event.height + 1 } : event); };
+    next.patchFollowingSpace(component, () => true);
+    expect(component.render(20)).toEqual(["body"]);
+    expect(component.handleMouse!({ type: "click", button: "left", x: 0, y: 0, screenX: 0, screenY: 0, width: 20, height: 1, shift: false, alt: false, ctrl: false })).toBeUndefined();
+    expect(received).toEqual([1]);
+  } finally { delete global[key]; }
+});

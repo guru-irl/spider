@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { openDb } from '@spider/db-core';
@@ -8,7 +8,8 @@ import type { MachineId } from '@spider/db-core/roam/types';
 import { openJournal } from '../../../roam/src/journal.js';
 import { createRelocateJournal } from '../../../roam/src/relocate/journal.js';
 import type { RelocateCheckpoint, RelocateId, SessionId } from '../../../roam/src/relocate/types.js';
-import { formatRelocateTiming, readRelocateTimings, summarizeRelocateTiming } from './relocate-timing.js';
+import { formatRelocateTiming, readRelocateCallWindows, readRelocateTimings, summarizeRelocateTiming } from './relocate-timing.js';
+import { attributeRelocateCalls } from './relocate-calls.js';
 
 const hub = '11111111-1111-4111-8111-111111111111' as MachineId;
 const box = '22222222-2222-4222-8222-222222222222' as MachineId;
@@ -61,6 +62,32 @@ describe('relocation checkpoint timing reader', () => {
       { step: 'commit-home', elapsedMs: 6.5 }, { step: 'start-destination', elapsedMs: 7.5 },
       { step: 'confirm', elapsedMs: 8.5 },
     ]);
+  });
+
+  it('reads the actual wall-clock windows for the selected completed move', async () => {
+    const file = await writeMove({ included: true });
+    const windows = readRelocateCallWindows(file, moveId, readRelocateTimings(file, moveId));
+    expect(windows).toEqual(names.map((step, index) => step === 'confirm'
+      ? { step, startedAt: null, endedAt: null }
+      : { step, startedAt: 100 + index * 10, endedAt: 105 + index * 10 }));
+  });
+
+  it('attributes recorded calls to the selected move journal windows', async () => {
+    const file = await writeMove();
+    const calls = join(roots[roots.length - 1], 'calls.jsonl');
+    writeFileSync(calls, JSON.stringify({ startedAt: 103, endedAt: 112, subcommand: 'exec', target: 'box.invalid', command: '/usr/bin/env', kind: 'data' }) + '\n');
+    const windows = readRelocateCallWindows(file, moveId, readRelocateTimings(file, moveId));
+    const result = attributeRelocateCalls(calls, windows);
+    expect(result.slice(0, 2)).toEqual([
+      { step: 'check', counts: [{ subcommand: 'exec', command: '/usr/bin/env', kind: 'data', count: 1 }], callMs: 2, uncoveredMs: 3 },
+      { step: 'mark-moving', counts: [{ subcommand: 'exec', command: '/usr/bin/env', kind: 'data', count: 1 }], callMs: 2, uncoveredMs: 3 },
+    ]);
+  });
+
+  it.each(['null', 'true', '"bad"', '-1', '9999'])('rejects invalid checkpoint start %s', async value => {
+    const file = await writeMove();
+    change(file, `UPDATE roam_operation_actions SET result_json=json_set(result_json,'$.timing.startedAt',json('${value}')) WHERE operation_id='${moveId}' AND json_extract(result_json,'$.timing.step')='check'`);
+    expect(() => readRelocateCallWindows(file, moveId, readRelocateTimings(file, moveId))).toThrow();
   });
 
   it('rejects a move ID with no checkpoint rows', async () => {

@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import type { Suite } from '../suite.js';
 
-const state = vi.hoisted(() => ({ source: '', file: '', ready: false,
+const state = vi.hoisted(() => ({ source: '', file: '', ready: false, wrapper: undefined as string | undefined,
   hub: '00000000-0000-4000-8000-000000000001', box: '00000000-0000-4000-8000-000000000002', session: '00000000-0000-4000-8000-000000000004' }));
-vi.mock('../../fixtures/roam-setup.js', () => ({ prepareRoamingFixture: async (suite: Suite) => {
-  state.ready = true;
+vi.mock('../../fixtures/roam-setup.js', () => ({ prepareRoamingFixture: async (suite: Suite, input: { hubCoreWrapper?: string }) => {
+  state.ready = true; state.wrapper = input.hubCoreWrapper;
   return { hub: { id: state.hub, root: suite.directories.SPIDER_GLOBAL_ROOT, agent: suite.directories.PI_CODING_AGENT_DIR,
     env: suite.env, side: 'local', node: process.execPath, cli: suite.packed.roamCli },
     box: { id: state.box, root: join(suite.root, 'bg'), agent: join(suite.root, 'ba'), env: suite.env, side: 'dest',
@@ -34,7 +35,7 @@ vi.mock('../../../../roam/src/relocate/local-process.js', () => ({ localProcessT
 import { relocateFixture } from '../../fixtures/roam-relocate.js';
 
 describe('relocation fixture without diagnostics', () => {
-  it('still invokes relocate when source process-tree observation is unavailable', async () => {
+  it('invokes relocate without process-tree diagnostics and opts into call recording', async () => {
     const root = mkdtempSync(join(process.cwd(), '.spider/scratch/relocate-nodiag-'));
     const agent = join(root, 'agent'), global = join(root, 'global');
     state.source = join(root, 'source'); state.file = join(agent, 'sessions', 'session.jsonl'); state.ready = false;
@@ -71,6 +72,20 @@ describe('relocation fixture without diagnostics', () => {
         await expect(fixture.relocate(state.session, 'fixture.invalid')).resolves.toMatchObject({ terminal: 't2' });
         expect(invoke.mock.calls.some(([, args]) => args.includes('relocate'))).toBe(true);
       } finally { await fixture.close(); }
+      expect(state.wrapper).toBeUndefined();
+      const bin = join(root, 'bin'), real = join(bin, 'real-hc');
+      mkdirSync(bin, { recursive: true });
+      writeFileSync(real, '#!/usr/bin/env node\nprocess.stdout.write("real output");\n', { mode: 0o700 });
+      const cores = suite.cores!;
+      cores.wrapper = real as typeof cores.wrapper;
+      const measured = await relocateFixture(suite, { measureCalls: true });
+      try {
+        expect(state.wrapper).toBe(join(bin, 'relocate-hc'));
+        const result = spawnSync(state.wrapper!, ['server', 'status', '--json'], { encoding: 'utf8' });
+        expect(result.status).toBe(0); expect(result.stdout).toBe('real output');
+        const row = JSON.parse(readFileSync(join(root, 'relocate-calls.jsonl'), 'utf8'));
+        expect(row).toMatchObject({ subcommand: 'server status', target: null, command: null, kind: null });
+      } finally { await measured.close(); }
     } finally {
       Object.defineProperty(process, 'platform', previousPlatform);
       rmSync(root, { recursive: true, force: true });

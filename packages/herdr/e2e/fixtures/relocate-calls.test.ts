@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Gurupungav Narayanan
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, describe, expect, it } from 'vitest';
+import { attributeRelocateCalls, formatRelocateCalls } from './relocate-calls.js';
+
+const roots: string[] = [];
+afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+function root(): string {
+  const parent = join(process.cwd(), '.spider/scratch');
+  mkdirSync(parent, { recursive: true });
+  const value = mkdtempSync(join(parent, 'call-test-')); roots.push(value); return value;
+}
+const windows = [{ step: 'check', startedAt: 100, endedAt: 110 },
+  { step: 'mark-moving', startedAt: 110, endedAt: 120 }] as const;
+function call(startedAt: number, endedAt: number, subcommand = 'exec', kind: string | null = 'home') {
+  return { startedAt, endedAt, subcommand, target: 'box.invalid', command: '/usr/bin/env', kind };
+}
+function log(lines: unknown[]): string {
+  const file = join(root(), 'calls.jsonl');
+  writeFileSync(file, lines.map(line => JSON.stringify(line)).join('\n') + (lines.length ? '\n' : ''));
+  return file;
+}
+
+describe('relocation call attribution', () => {
+  it('clips calls at step boundaries and excludes calls that only touch a boundary', () => {
+    const result = attributeRelocateCalls(log([call(95, 100), call(98, 103), call(108, 112), call(120, 122)]), windows);
+    expect(result).toEqual([
+      { step: 'check', counts: [{ subcommand: 'exec', command: '/usr/bin/env', kind: 'home', count: 2 }], callMs: 5, uncoveredMs: 5 },
+      { step: 'mark-moving', counts: [{ subcommand: 'exec', command: '/usr/bin/env', kind: 'home', count: 1 }], callMs: 2, uncoveredMs: 8 },
+    ]);
+  });
+  it('sums overlapping calls but subtracts their union from the uncovered time', () => {
+    const result = attributeRelocateCalls(log([call(101, 107), call(104, 109, 'exec', 'data')]), windows);
+    expect(result[0]).toEqual({ step: 'check', counts: [
+      { subcommand: 'exec', command: '/usr/bin/env', kind: 'data', count: 1 },
+      { subcommand: 'exec', command: '/usr/bin/env', kind: 'home', count: 1 },
+    ], callMs: 11, uncoveredMs: 2 });
+  });
+  it('ignores a call outside every step and handles an empty log', () => {
+    const expected = windows.map(({ step }) => ({ step, counts: [], callMs: 0, uncoveredMs: 10 }));
+    expect(attributeRelocateCalls(log([call(121, 130)]), windows)).toEqual(expected);
+    expect(attributeRelocateCalls(log([]), windows)).toEqual(expected);
+  });
+  it('reports an untimed confirmation without inventing a window', () => {
+    expect(attributeRelocateCalls(log([call(100, 102)]), [{ step: 'confirm', startedAt: null, endedAt: null }]))
+      .toEqual([{ step: 'confirm', counts: [], callMs: 0, uncoveredMs: null }]);
+  });
+  it('prints the same grouped counts and durations as the evidence', () => {
+    const [row] = attributeRelocateCalls(log([call(101, 107), call(104, 109, 'exec', 'data')]), windows);
+    expect(formatRelocateCalls('outward', row)).toBe('R18 calls outward check counts=[exec /usr/bin/env data=1, exec /usr/bin/env home=1] call=11ms uncovered=2ms');
+  });
+  it('rejects malformed or partial log records without printing their contents', () => {
+    const file = join(root(), 'bad.jsonl'); writeFileSync(file, '{"startedAt":');
+    expect(() => attributeRelocateCalls(file, windows)).toThrow('Invalid call log');
+  });
+});
+
+describe('hc call wrapper', () => {
+  it('passes arguments, stdin, stdout, stderr and the exit code through without logging the body', () => {
+    const dir = root(), real = join(dir, 'real.mjs'), file = join(dir, 'calls.jsonl');
+    writeFileSync(real, `#!/usr/bin/env node\nlet data = ''; for await (const chunk of process.stdin) data += chunk;\nprocess.stdout.write(JSON.stringify({ args: process.argv.slice(2), data })); process.stderr.write('fixture stderr'); process.exitCode = 37;\n`, { mode: 0o700 });
+    writeFileSync(file, '', { mode: 0o600 });
+    const program = fileURLToPath(new URL('./roam-hc-calls.mjs', import.meta.url));
+    const args = ['exec', '--on', 'box.invalid', '--timeout', '4', '--stdin', '--', '/usr/bin/env', 'roam', 'agent', '--v0'];
+    const input = '{"version":1,"kind":"home","secret":"fixture-private-value"}';
+    const result = spawnSync(process.execPath, [program, real, file, ...args], { input, encoding: 'utf8' });
+    expect(result.status).toBe(37);
+    expect(result.stdout).toBe(JSON.stringify({ args, data: input }));
+    expect(result.stderr).toBe('fixture stderr');
+    const raw = readFileSync(file, 'utf8');
+    expect(raw).not.toContain('fixture-private-value');
+    const row = JSON.parse(raw);
+    expect(row).toEqual({ startedAt: expect.any(Number), endedAt: expect.any(Number), subcommand: 'exec', target: 'box.invalid', command: '/usr/bin/env', kind: 'home' });
+    expect(row.endedAt).toBeGreaterThanOrEqual(row.startedAt);
+  });
+  it('passes through non-agent calls without scanning their input for a kind', () => {
+    const dir = root(), real = join(dir, 'real.mjs'), file = join(dir, 'calls.jsonl');
+    writeFileSync(real, `#!/usr/bin/env node\nprocess.stdin.pipe(process.stdout); process.stderr.write('ok');\n`, { mode: 0o700 });
+    writeFileSync(file, '', { mode: 0o600 });
+    const program = fileURLToPath(new URL('./roam-hc-calls.mjs', import.meta.url));
+    const args = ['file', 'write', '--on=box.invalid', '--', '/fixture'];
+    const input = JSON.stringify({ version: 1, kind: 'home', secret: 'private-sentinel' });
+    const result = spawnSync(process.execPath, [program, real, file, ...args], { input, encoding: 'utf8' });
+    expect(result.status).toBe(0); expect(result.stdout).toBe(input); expect(result.stderr).toBe('ok');
+    const raw = readFileSync(file, 'utf8');
+    expect(raw).not.toContain('private-sentinel');
+    expect(JSON.parse(raw)).toMatchObject({ subcommand: 'file write', target: 'box.invalid', command: null, kind: null });
+  });
+  it('does not extract an unknown kind or one hidden after another field', () => {
+    const dir = root(), real = join(dir, 'real.mjs'), file = join(dir, 'calls.jsonl');
+    writeFileSync(real, '#!/usr/bin/env node\nprocess.stdin.resume();\n', { mode: 0o700 });
+    writeFileSync(file, '', { mode: 0o600 });
+    const program = fileURLToPath(new URL('./roam-hc-calls.mjs', import.meta.url));
+    const args = ['exec', '--on', 'box.invalid', '--stdin', '--', '/usr/bin/env', 'roam', 'agent', '--v0'];
+    for (const input of [JSON.stringify({ version: 1, kind: 'private-sentinel' }), JSON.stringify({ secret: 'private-sentinel', kind: 'home' })]) {
+      expect(spawnSync(process.execPath, [program, real, file, ...args], { input }).status).toBe(0);
+    }
+    const raw = readFileSync(file, 'utf8');
+    expect(raw).not.toContain('private-sentinel');
+    expect(raw.trimEnd().split('\n').map(line => JSON.parse(line).kind)).toEqual([null, null]);
+  });
+});

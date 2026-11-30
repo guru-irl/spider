@@ -217,7 +217,7 @@ describe("I6: the parent is told when a reload dropped later pipeline stages", (
 });
 
 describe("I2: a failed adoption is reported and the child stays under a TTL", () => {
-  it("notifies the user, keeps the entry detached, and re-arms the timer", async () => {
+  it("notifies the user, keeps the entry detached, and keeps the original TTL", async () => {
     const dbA = freshDb(), dbOther = freshDb();
     const child = fakeChild();
     const A = activation(dbA);

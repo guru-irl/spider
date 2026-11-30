@@ -53,3 +53,18 @@ it("uses the latest live-event filter from a callback held by a running child", 
   expect(after).toEqual(["message_end", "agent_end"]);
   expect(next.liveRunWorking(run.id)).toBe(false);
 });
+
+it("publishes through the original code when the publisher slot is malformed", async () => {
+  const live = await import("../live-events");
+  const key = Symbol.for("spider.liveRunPublisher.v1");
+  const globals = globalThis as Record<symbol, unknown>;
+  const original = globals[key];
+  const seen: string[] = [];
+  const unsubscribe = live.subscribeLiveRunEvents("malformed-publisher", event => seen.push(event.type));
+  globals[key] = 42;
+  try {
+    live.publishLiveRunEvent("malformed-publisher", { type: "agent_start" });
+    expect(seen).toEqual(["agent_start"]);
+    expect(live.liveRunWorking("malformed-publisher")).toBe(true);
+  } finally { globals[key] = original; unsubscribe(); }
+});

@@ -85,7 +85,7 @@ function fixture(version: SpacesAVersion, count: number, finished: number, prese
   const palette = new Proxy({}, { get: () => '#808080' });
   const config = { modId: 'spider-agents', feedRoot: 'feeds', nodePath: 'node', cliPath: 'cli', labelContract: contract, ...(presented ? { paneServiceConfigured: true } : {}), retention: { completedRows: 50, completedHours: 24 } };
   const openPopups = new Map<string, unknown>();
-  let overlaySequence = 0;
+  let overlaySequence = 0, sharedWrites = 0;
   const storage = new Map<string, string>(), storageWrites: [string, string][] = [];
   const host: Record<string, any> = {
     ...children, ...grouping, ...connections, ...consoleGroups, ...look, ...feed, ...navigation, ...paneServiceState, ...kit, ...base, ...moves, beginPresentationDrag,
@@ -102,7 +102,7 @@ function fixture(version: SpacesAVersion, count: number, finished: number, prese
     }, stamps: () => new Map(state.feeds.map((item: any) => [item.sessionId, String(item.stamp ?? item.revision)])), close: async () => {} }),
     initMoveMenu() {}, renderMoveMenu() {}, herdr: { checking: () => false, settings: () => ({ zoom: 1 }) }, props: () => config,
     agents: () => { agentReads++; return structuredClone(state.agents); }, terminals: () => structuredClone(state.terminals), panes: () => structuredClone(state.panes), spaces: () => structuredClone(state.spaces), machines: () => structuredClone(state.machines),
-    focused: () => structuredClone(state.focus), theme: () => palette, shared: (key: string) => sharedState.get(key) ?? null, setShared: (key: string, value: unknown) => sharedState.set(key, value), setAgentOrder() {},
+    focused: () => structuredClone(state.focus), theme: () => palette, shared: (key: string) => sharedState.get(key) ?? null, setShared: (key: string, value: unknown) => { sharedWrites++; sharedState.set(key, value); }, setAgentOrder() {},
     layout: () => ({ id: 'root', type: 'row', children: [
       { id: 'sidebar', size: { px: state.sidebarWidth ?? 268 } },
       { id: 'work', type: 'column', children: [{ id: 'work-body', type: 'row', children: [{ id: 'main' }] }] },
@@ -133,6 +133,7 @@ function fixture(version: SpacesAVersion, count: number, finished: number, prese
   return {
     state, config, view, cx, watches, timers, flush, step, render, text, storage, storageWrites, sharedState, execCalls, runCalls, openPopups,
     get feedReads() { return feedReads; },
+    get sharedWrites() { return sharedWrites; },
     get historyReads() { return historyReads; },
     get allHistoryReads() { return allHistoryReads; },
     get notifications() { return notifications; },
@@ -219,6 +220,45 @@ it.each([['arrival', 'relocated'], ['already home', null]])('uses the fast caden
     expect(h.feedReads - before).toBe(6);
   } finally { await h.view.close(); }
 });
+
+it.each([['one active move', 1, false], ['four concurrent moves', 4, false], ['a settled failure', 1, true]] as const)(
+  'keeps the existing render budget at one-second polls with %s', async (_label, count, failed) => {
+    let now = 1_000_000; vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const h = fixture('0.1.18', 100, 48, true);
+    for (let i = 0; i < count; i++) h.state.terminals[i * 2].labels['spider.kind'] = 'session';
+    const moves = (revision: number) => Object.fromEntries(Array.from({ length: count }, (_, i) => [`s${i}`, moveRecord({
+      sessionId: `s${i}`, requestId: `77777777-7777-4777-8777-77777777777${i}`, revision, updatedAt: now, elapsedMs: 12_300,
+      ...(failed ? { state: 'settled', outcome: 'failed', finishedAt: 1_000_000, reasonCode: 'transfer-failed', step: undefined, stepStartedAt: undefined } : {}),
+    })]));
+    try {
+      h.state.moves = moves(14);
+      await h.ready();
+      const first = h.text(h.render()); await h.flush();
+      expect(first.filter(value => value === (failed ? 'Move failed' : 'Copying · 12 s'))).toHaveLength(count);
+      expect(h.openPopups.size).toBe(count);
+      const before = h.feedReads, renderHistory = h.historyReads, totalHistory = h.allHistoryReads, notices = h.notifications, writes = h.sharedWrites;
+      for (let i = 0; i < 3; i++) {
+        now += 1000; h.state.moves = moves(15 + i);
+        await h.timers.find(timer => timer.ms === 1000)!.callback(h.cx); await h.flush();
+        const rendered = h.text(h.render()); await h.flush();
+        expect(rendered).toContain('Active 99');
+        expect(rendered.filter(value => value === '48 finished')).toHaveLength(100);
+      }
+      expect(h.feedReads - before).toBe(3);
+      expect(h.historyReads - renderHistory).toBeLessThan(500);
+      expect(h.allHistoryReads - totalHistory).toBeLessThan(500);
+      expect(h.notifications).toBe(notices);
+      expect(h.sharedWrites).toBe(writes);
+      expect(h.openPopups.size).toBe(count);
+      h.state.moves = {};
+      now += 1000; await h.timers.find(timer => timer.ms === 1000)!.callback(h.cx); await h.flush();
+      expect(h.openPopups.size).toBe(0);
+      expect(h.text(h.render())).not.toContain(failed ? 'Move failed' : 'Copying · 12 s');
+      now += 1000; await h.timers.find(timer => timer.ms === 1000)!.callback(h.cx); await h.flush();
+      expect(h.feedReads - before).toBe(4);
+    } finally { await h.view.close(); }
+  },
+);
 
 it('exposes stable content stamps while heartbeats change and new content replaces a feed', async () => {
   const snapshots = [

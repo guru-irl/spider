@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import { basename, dirname, posix } from "node:path";
 import type { JsonObject } from "@spider/db-core/roam/types";
-import type { Outcome, Peer } from "./contracts";
-import type { AgentDirectoryProbe, ProvisionPorts, ProvisionRequest, ProvisionResult } from "./provision-contracts";
-import { LEGACY_PAIR_INVENTORY_FAILURES, MISSING_NODE_TYPE_STRIPPING_MESSAGE } from "./provision-contracts";
+import type { Peer } from "./contracts";
+import type { AgentDirectoryProbe, ProvisionFailureReason, ProvisionInstallOutcome, ProvisionPorts, ProvisionRequest, ProvisionResult } from "./provision-contracts";
+import { isProvisionFailureReason, LEGACY_PAIR_INVENTORY_FAILURES, MISSING_NODE_TYPE_STRIPPING_MESSAGE, provisionDisposition, VerifiedReleaseFailure } from "./provision-contracts";
 import { AuthError, copyPiAuth, hasProvisionConsent, previewPiAuthBytes } from "./auth";
 import { inventory } from "./inventory";
 import { isMachineId } from "./machine-id";
@@ -19,8 +19,10 @@ function selectedFileDigests(selected: PreparedFiles) {
 export function provisionSelectionDigest(selected: PreparedFiles): string {
   return createHash("sha256").update(JSON.stringify(selectedFileDigests(selected))).digest("hex");
 }
-function result(operationId: string, code: 0 | 1 | 2 | 3, reason: string, value: ProvisionResult | null): Outcome<ProvisionResult> {
-  return { code, reason, operationId, home: null, epoch: null, repairCommand: null, value };
+function result(operationId: string, code: 0 | 1 | 2 | 3, reason: string, value: ProvisionResult | null,
+    disposition: "terminal" | "pending" = code === 0 ? "terminal" : "pending"): ProvisionInstallOutcome {
+  return Object.defineProperty({ code, reason, operationId, home: null, epoch: null, repairCommand: null, value },
+    provisionDisposition, { value: disposition });
 }
 export function legacyPairRefusal(status: unknown): "legacy-pair-present" | "legacy-pair-unverified" | typeof LEGACY_PAIR_INVENTORY_FAILURES[keyof typeof LEGACY_PAIR_INVENTORY_FAILURES] | null {
   if (status === "legacy-upgrade-ready") return null;
@@ -99,19 +101,25 @@ function safeReason(error: unknown): string {
 }
 
 /** Install selected files only after a target-bound consent record exists. */
-export async function provision(input: ProvisionRequest, ports: ProvisionPorts): Promise<Outcome<ProvisionResult>> {
+export async function provision(input: ProvisionRequest, ports: ProvisionPorts): Promise<ProvisionInstallOutcome> {
   const operationId = typeof input?.operation?.id === "string" ? input.operation.id : "";
   if (!input?.peer || !isMachineId(input.peer.machineId)) return result(operationId, 1, "invalid-provision-request", null);
   try { validate(input, ports); } catch (error) { return result(operationId, 1, safeReason(error), null); }
   try { return await ports.withPeerLock(input.peer.machineId, () => provisionLocked(input, ports)); }
   catch (error) {
     const reason = safeReason(error);
-    return result(operationId, 1, reason === "provision-failed" ? "provision-lock-unavailable" : reason, null);
+    return reason === "provision-failed" ? result(operationId, 3, "provision-lock-unavailable", null) : result(operationId, 1, reason, null);
   }
 }
 
-async function provisionLocked(input: ProvisionRequest, ports: ProvisionPorts): Promise<Outcome<ProvisionResult>> {
-  const operationId = typeof input?.operation?.id === "string" ? input.operation.id : "";
+async function provisionLocked(input: ProvisionRequest, ports: ProvisionPorts): Promise<ProvisionInstallOutcome> {
+  const operationId = input.operation.id;
+  const finishRefusal = (reason: ProvisionFailureReason) => {
+    const outcome = result(operationId, 1, reason, null, "terminal");
+    try { ports.journal.record(operationId, "done", outcome as unknown as JsonObject); }
+    catch { return result(operationId, 3, "provision-completion-unconfirmed", null); }
+    return outcome;
+  };
   let mutated = false;
   let credentialFiles: PreparedFiles["credentialFiles"] = [];
   try {
@@ -157,7 +165,10 @@ async function provisionLocked(input: ProvisionRequest, ports: ProvisionPorts): 
       ...(ports.coreUnit ? { coreUnit: ports.coreUnit } : {}) });
     const observed = await inspectPeer();
     const pairRefusal = legacyPairRefusal(observed.legacyPairs);
-    if (pairRefusal) return result(operationId, 1, pairRefusal, null);
+    if (pairRefusal) {
+      const disposition = pairRefusal === "legacy-pair-present" && ports.journal.lookupOperation?.(operationId) === null ? "terminal" : "pending";
+      return result(operationId, 1, pairRefusal, null, disposition);
+    }
     if (input.requireDestinationAuth && (checkedSettings.agentModes ? !checkedSettings.agentModes.authPresent :
         !observed.auth.pi.present || !observed.auth.pi.readable || !observed.auth.pi.modeSafe)) {
       throw Object.assign(new Error("Destination sign-in required"), { code: observed.auth.pi.present ? "destination-auth-unsafe" : "destination-auth-missing" });
@@ -175,6 +186,9 @@ async function provisionLocked(input: ProvisionRequest, ports: ProvisionPorts): 
     const prior = ports.journal.begin(operation);
     if (prior.kind === "done") {
       const saved = prior.result;
+      if (saved?.code === 1 && saved.operationId === operationId && saved.value === null && isProvisionFailureReason(saved.reason)) {
+        return result(operationId, 1, saved.reason, null, "terminal");
+      }
       if (!saved || saved.code !== 0 || !saved.value || typeof saved.value !== "object" || Array.isArray(saved.value) ||
           typeof saved.value.hostingReady !== "boolean" ||
           saved.value.permissionTightenings != null && !isPermissionTighteningCount(saved.value.permissionTightenings) ||
@@ -210,7 +224,7 @@ async function provisionLocked(input: ProvisionRequest, ports: ProvisionPorts): 
       providers: [...input.confirmedProviders], warnings: ["Hand-edited selected files may need re-editing after provisioning.",
         ...(input.replaceCorePin ? ["The stopped box's enrolled core pin will be replaced; both identities are journaled."] : [])] });
     if (!consent) {
-      if (!await ports.confirm(peer.alias, [...input.confirmedProviders])) return result(operationId, 1, "consent-refused", null);
+      if (!await ports.confirm(peer.alias, [...input.confirmedProviders])) return finishRefusal("consent-refused");
       ports.journal.record(operationId, "provision-consent", { approved: true, enablesRoaming: true, target: peer.alias, machineId: peer.machineId,
         providers: [...input.confirmedProviders], requestDigest: digest,
         settingsPreview: approvedSettings ? { fingerprint: approvedSettings.fingerprint, changedKeys: [...approvedSettings.changedKeys] } : null });
@@ -222,10 +236,11 @@ async function provisionLocked(input: ProvisionRequest, ports: ProvisionPorts): 
     if (selectedAuthSize !== null && authSize() !== selectedAuthSize) throw new AuthError("auth-preview-changed");
     const currentPairs = legacyPairRefusal((await inspectPeer()).legacyPairs);
     if (currentPairs) return result(operationId, 1, currentPairs, null);
+    // A missing claim reply cannot prove that the box left its identity alone.
+    mutated = true;
     const identity = await ports.bootstrap.claimIdentity(peer, operationId, agentDirectory.core);
     if (identity.machineId !== peer.machineId) throw Object.assign(new Error("Identity mismatch"), { code: "machine-mismatch" });
     if (identity.coreId !== agentDirectory.core.remote) throw Object.assign(new Error("Core changed"), { code: "core-changed" });
-    mutated = true;
     const privateModeRepairs = currentSettings.agentModes ? await ports.transfer.repairAgentDirectory(peer) : undefined;
     if (input.replaceCorePin) await ports.assertCorePinReplaceIdle(peer);
     const replacement = await ports.transfer.enroll(peer, ports.hubMachineId, coreUnit, input.replaceCorePin);
@@ -234,8 +249,14 @@ async function provisionLocked(input: ProvisionRequest, ports: ProvisionPorts): 
       ports.journal.record(operationId, "core-pin-replaced", { ...replacement });
     }
     await ports.transfer.cleanupSecrets(peer);
-    const installed = await ports.transfer.installRelease(peer, { bytes: release, sha256: ports.release.spiderSha256,
-      npmPrefix: ports.destination.npmPrefix, globalRoot: peer.globalRoot, pi: ports.release.pi, intercom: ports.release.intercom });
+    let installed;
+    try {
+      installed = await ports.transfer.installRelease(peer, { bytes: release, sha256: ports.release.spiderSha256,
+        npmPrefix: ports.destination.npmPrefix, globalRoot: peer.globalRoot, pi: ports.release.pi, intercom: ports.release.intercom });
+    } catch (error) {
+      if (error instanceof VerifiedReleaseFailure) return finishRefusal(error.reason);
+      throw error;
+    }
     if (installed.pi !== peer.pi || installed.cli !== peer.cli || installed.supervisor !== ports.destination.supervisor) throw new Error("invalid-release-path");
     await ports.transfer.installFiles(peer, selected.files, approvedSettings?.fingerprint);
     if (selected.credentialFiles.length) {

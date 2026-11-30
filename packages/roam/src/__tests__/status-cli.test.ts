@@ -84,6 +84,31 @@ it("reports real cached status and leaves stores, sidecars, journal and config u
   } finally { project.close(); global.close(); }
 }, 5000);
 
+it("shows a historical provision as incomplete until a writable journal open repairs it", async () => {
+  const root = fixture(); configure(root);
+  const db = openDb(join(root, "spider.db"));
+  try { migrate(db, "global", { machineId: HUB, globalRoot: root }); } finally { db.close(); }
+  const file = join(root, "roam", "journal.db"), journal = openJournal(file), releaseHash = "a".repeat(64);
+  const operation = { id: "trial", machineId: BOX, expectedEpoch: null, kind: "provision-cli", args: {} };
+  journal.begin(operation);
+  journal.begin({ ...operation, id: "trial-install", kind: "provision" });
+  journal.record("trial", "human-consent", { actor: "fixture-user", at: 123, operationId: "trial", machineId: BOX,
+    target: "box-1.invalid", consent: "destination-auth", providers: [], files: [], releaseHash, settingsFingerprint: null, settingsKeys: [] });
+  journal.record("trial-install", "done", { code: 0, reason: "installed", operationId: "trial-install",
+    value: { hostingReady: true, permissionTightenings: 0 }, home: null, epoch: null, repairCommand: null });
+  journal.record("trial", "provision-completed", { installOperationId: "trial-install", releaseHash, contextDigest: "b".repeat(64) });
+  const incompleteIds = async () => {
+    const before = snapshot(root), out: string[] = [], err: string[] = [];
+    expect(await main(["roam", "status", "--json"], { out: text => out.push(text), err: text => err.push(text) })).toBe(0);
+    expect(err).toEqual([]);
+    expect(snapshot(root)).toEqual(before);
+    return (JSON.parse(out.join("")).incompleteOperations as { id: string }[]).map(row => row.id);
+  };
+  expect(await incompleteIds()).toContain("trial");
+  openJournal(file);
+  expect(await incompleteIds()).not.toContain("trial");
+});
+
 it("shows the last local supervisor refusal without treating it as a current failure", async () => {
   const root=fixture();configure(root);
   const db=openDb(join(root,"spider.db"));

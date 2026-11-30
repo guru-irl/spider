@@ -22,7 +22,8 @@ import { RELEASE_ENTRIES } from "./release-request";
 import { parseBuildId } from "../../../scripts/build-id.mjs";
 import { describeSelectedFiles, prepareSelectedFiles, readPrivateBytes, SelectedFilesError } from "./selected-files";
 import { AuthError, previewPiAuthBytes } from "./auth";
-import type { ProvisionPreview, ProvisionResult } from "./provision-contracts";
+import { isProvisionFailureReason, isProvisionSuccessReason, provisionDisposition, type ProvisionPreview,
+  type ProvisionResult, type ProvisionTerminalReceipt } from "./provision-contracts";
 import { isPermissionTighteningCount, MAX_PERMISSION_TIGHTENINGS, isAgentModeRepairs } from "./provision-permissions";
 
 interface ConsentRequest { operationId: string; target: string; machineId: string; hubMachineId: string;
@@ -260,19 +261,23 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: { out(text
     operationId = firstBox?.operationId ?? input.operationId ?? randomUUID();
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(operationId)) throw new Error("invalid-provision-operation");
     const journal = openJournal(join(input.root, "roam", "journal.db"));
-    const completed = journal.read(operationId).find(row => row.action === "provision-completed")?.result;
-    const done = journal.read(`${operationId}-install`).find(row => row.action === "done")?.result;
-    const consent = journal.read(operationId).find(row => row.action === "human-consent")?.result;
-    const replay = !!completed || !!firstBox && !!done;
-    if (completed && (typeof completed.releaseHash !== "string" || !/^[a-f0-9]{64}$/.test(completed.releaseHash) ||
-        typeof completed.contextDigest !== "string" || !/^[a-f0-9]{64}$/.test(completed.contextDigest) ||
-        completed.installOperationId !== `${operationId}-install` || consent?.releaseHash !== completed.releaseHash) ||
-        replay && (done?.code !== 0 || done.operationId !== `${operationId}-install` || !["installed", "installed-hosting-disabled"].includes(String(done.reason)) ||
+    const installOperationId = `${operationId}-install`;
+    const outerActions = journal.read(operationId);
+    const completed = outerActions.find(row => row.action === "provision-completed")?.result;
+    const savedRefusal = outerActions.find(row => row.action === "done")?.result.code === 1;
+    const refusalRequest = savedRefusal ? outerActions.find(row => row.action === "provision-terminal-request")?.result : undefined;
+    const savedRequest = completed ?? refusalRequest;
+    const done = journal.read(installOperationId).find(row => row.action === "done")?.result;
+    const replay = !!completed || !!firstBox && done?.code === 0;
+    if (savedRefusal && (!refusalRequest || completed) || savedRequest && (typeof savedRequest.releaseHash !== "string" ||
+        !/^[a-f0-9]{64}$/.test(savedRequest.releaseHash) || typeof savedRequest.contextDigest !== "string" ||
+        !/^[a-f0-9]{64}$/.test(savedRequest.contextDigest) || savedRequest.installOperationId !== installOperationId) ||
+        replay && (done?.code !== 0 || done.operationId !== installOperationId || !isProvisionSuccessReason(done.reason) ||
         !done.value || typeof done.value !== "object" || Array.isArray(done.value) || typeof done.value.hostingReady !== "boolean" ||
         done.value.permissionTightenings != null && !isPermissionTighteningCount(done.value.permissionTightenings))) throw new Error("invalid-journal-result");
-    const pinned = completed ? { file: join(input.root, "roam", "provision-source", operationId, "release.tgz"), sha256: completed.releaseHash as string }
+    const pinned = savedRequest ? { file: join(input.root, "roam", "provision-source", operationId, "release.tgz"), sha256: savedRequest.releaseHash as string }
       : await stageProvisionRelease({ root: input.root, operationId, release: input.release, maximum: config.limits.agentBytes, bundleUrl: options.bundleUrl });
-    if (completed && input.release) {
+    if (savedRequest && input.release) {
       const supplied = await pinProvisionRelease(input.release, config.limits.agentBytes);
       try { if (supplied.sha256 !== pinned.sha256) throw new Error("release-arguments-changed"); }
       finally { supplied.bytes.fill(0); }
@@ -303,8 +308,33 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: { out(text
     const request: ConsentRequest = { operationId, target: peer.alias, machineId: peer.machineId, hubMachineId: config.machineId, files, releaseHash: pinned.sha256, providers, selectionDigest, useDestinationAuth: input.useDestinationAuth, replaceCorePin: input.replaceCorePin,
       ...(firstBox ? { firstBoxContext: contextDigest } : {}) };
     // Reserve the byte identity before any remote observation. Consent itself is recorded after inventory.
-    journal.begin(consentOperation(request));
-    if (completed && completed.contextDigest !== contextDigest) throw new Error("Operation ID already has different arguments");
+    const attempt = journal.begin(consentOperation(request));
+    if (savedRequest && savedRequest.contextDigest !== contextDigest) throw new Error("Operation ID already has different arguments");
+    if (completed && attempt.kind !== "done" || replay && journal.lookupOperation(installOperationId)?.machineId !== peer.machineId)
+      throw new Error("invalid-journal-result");
+    const evidence = { installOperationId, releaseHash: pinned.sha256, contextDigest };
+    const finish = (receipt: ProvisionTerminalReceipt): boolean => {
+      try {
+        if (receipt.code === 1 && !journal.read(operationId).some(row => row.action === "provision-terminal-request")) {
+          // A denied prompt may have no consent record. Keep the release and context for exact refusal replay.
+          journal.record(operationId, "provision-terminal-request", evidence);
+        }
+        journal.finishProvision(operationId, receipt);
+        return true;
+      } catch { return false; }
+    };
+    const finishUnconfirmed = () => {
+      io.err("provision-completion-unconfirmed. Retry provisioning with the original operation ID.\n");
+      return { ...refused(3, "provision-completion-unconfirmed"), operationId: firstBox ? operationId : installOperationId };
+    };
+    if (attempt.kind === "done" && attempt.result?.code !== 0) {
+      const saved = attempt.result;
+      if (!refusalRequest || saved?.code !== 1 || saved.operationId !== operationId || saved.installOperationId !== installOperationId ||
+          !isProvisionFailureReason(saved.reason)) throw new Error("invalid-journal-result");
+      await removeProvisionSource(input.root, operationId);
+      io.err(`${saved.reason}. Start a new provision attempt with a new operation ID.\n`);
+      return { ...refused(1, saved.reason), operationId: firstBox ? operationId : installOperationId };
+    }
     if (replay) {
       let pairReason: ReturnType<typeof legacyPairRefusal>;
       try {
@@ -318,11 +348,11 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: { out(text
       if (firstBox) {
         try { await verifyFirstBoxPublication(input.root, peer, firstBox); }
         catch { throw new Error("provision-peer-publication-unconfirmed"); }
-        if (!completed) journal.record(operationId, "provision-completed", { installOperationId: `${operationId}-install`, releaseHash: pinned.sha256, contextDigest });
       } else {
         try { await setProvisionParticipation({ root: input.root, hubMachineId: config.machineId, peer, ready: null, journal, transport }); }
         catch { io.err("provision-participation-unconfirmed. Retry provisioning or run spider roam disable.\n"); return refused(3, "provision-participation-unconfirmed"); }
       }
+      if (!isProvisionSuccessReason(done!.reason) || !finish({ code: 0, reason: done!.reason, ...evidence })) return finishUnconfirmed();
       await removeProvisionSource(input.root, operationId);
       const saved = done!.value as { hostingReady: boolean; permissionTightenings?: number | null };
       const permissionTightenings = saved.permissionTightenings ?? null;
@@ -367,8 +397,12 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: { out(text
     if (result.reason === "destination-permissions-unsafe" && result.repairCommand) {
       io.err(`Unsafe permissions on ${safe(peer.alias)}. On the box, run ${result.repairCommand}.\n`);
     }
-    if (result.code === 0 && journal.read(`${operationId}-install`).some(row => row.action === "done" && row.result.code === 0)) {
-      journal.record(operationId, "provision-completed", { installOperationId: `${operationId}-install`, releaseHash: pinned.sha256, contextDigest });
+    const disposition = result[provisionDisposition];
+    if (result.code === 0 && (disposition === "terminal" || journal.read(installOperationId).some(row => row.action === "done" && row.result.code === 0))) {
+      if (!isProvisionSuccessReason(result.reason) || !finish({ code: 0, reason: result.reason, ...evidence })) return finishUnconfirmed();
+      await removeProvisionSource(input.root, operationId);
+    } else if (result.code === 1 && disposition === "terminal") {
+      if (!isProvisionFailureReason(result.reason) || !finish({ code: 1, reason: result.reason, installOperationId })) return finishUnconfirmed();
       await removeProvisionSource(input.root, operationId);
     }
     if (result.reason === "release-pending" && !firstBox) {

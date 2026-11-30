@@ -4,7 +4,7 @@ import { HerdrError } from "@spider/herdr/client/parse";
 import type { AuthPorts, AuthStage } from "./auth";
 import type { Limits, Peer } from "./contracts";
 import type { ProvisionDestination, ProvisionPorts, ProvisionVerification } from "./provision-contracts";
-import { MISSING_NODE_TYPE_STRIPPING_MESSAGE } from "./provision-contracts";
+import { MISSING_NODE_TYPE_STRIPPING_MESSAGE, VerifiedReleaseFailure } from "./provision-contracts";
 import { UnsupportedProvisioningNodeError } from "./provision-remote-script";
 import type { SelectedFile } from "./selected-files";
 import { assertCredentialSelectedFile, assertPublicSelectedFile } from "./selected-files";
@@ -218,7 +218,10 @@ export function createHcProvisionAdapter(options: AdapterOptions): HcProvisionAd
       const deadline = Date.now() + limits.importMs;
       for (;;) {
         if (observation.state === "finished") return observation.value;
-        if (observation.state === "failed") throw new HerdrError(observation.reason, "Release installation failed");
+        if (observation.state === "failed") {
+          if (typeof observation.reason !== "string") throw new HerdrError("invalid-provision-reply", "Invalid release failure receipt");
+          throw new VerifiedReleaseFailure(observation.reason);
+        }
         if (observation.state === "absent" && observation.prepared && !launched && attempts < 2) {
           attempts++;
           try { await transport.launchRelease(await handle(target), operationId, join(stage, "release-request")); launched = true; }

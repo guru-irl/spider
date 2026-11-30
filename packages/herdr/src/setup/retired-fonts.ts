@@ -8,7 +8,7 @@ import { snapshot, type SetupJournal } from './backup.js';
 import type { InstallFile } from './installer.js';
 
 const retiredNames = ['GoogleSansFlex.ttf', 'GlassLabel-Bold.ttf', 'GoogleSansFlex-OFL.txt', 'GoogleSansFlex-TRADEMARKS.md'];
-export const retiredFontPaths = (home: string) => retiredNames.map(name => join(home, 'fonts', name));
+export const retiredFontPaths = (home: string): string[] => retiredNames.map(name => join(home, 'fonts', name));
 
 export async function retiredFonts(home: string, journal: SetupJournal, replaceChanged = false, fonts?: HerdrConfig['fonts'], pending: ReadonlyMap<string, string | null> = new Map(), planOnly = false, warn?: (message: string) => void): Promise<InstallFile[]> {
   const canonical = async (path: string) => realpath(path).catch(error => { if (error.code === 'ENOENT') return resolve(path); throw error; });

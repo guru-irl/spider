@@ -175,6 +175,9 @@ it('renders the six square rail buttons and derives badges before the panel moun
     expect(button.styles.rounded).toBeUndefined();
     expect(elements(button).some(node => node.styles.size?.[0] === 15)).toBe(true);
   }
+  const frame = rail.render();
+  expect(frame.styles.border_l).toBeUndefined();
+  expect(frame.items.filter((item: any) => item.styles?.left?.[0] === 0 && item.styles?.top?.[0] === 0 && item.styles?.bottom?.[0] === 0)).toEqual([]);
   expect(rail.byId('rail-divider')).toBeDefined();
   for (const [button, count, label] of [['all', '3', 'Notifications: 3 items'], ['decisions', '3', 'Decisions: 3 open decisions'], ['status', '1', 'Status updates: 1 status update']]) {
     expect(textOf(rail.byId(`rail-${button}-count`))).toEqual([count]);

@@ -70,6 +70,7 @@ it("unproved or oversize repo delta waits for full sync before the first prompt"
         scopedPrompt = await firstPrompt(c, c.scoped);
         return scopedPrompt;
       })();
+      // Fixture stand-in for the first-prompt barrier; replace when it is wired.
       expect(scopedPrompt).toBeUndefined();
       release();
       const afterSync = await pending;

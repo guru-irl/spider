@@ -245,3 +245,70 @@ it("expires with the latest code at the original deadline even after refused ado
   expect(db.store.get(id)?.status).toBe("cancelled");
   expect(db.store.get(bId)?.status).toBe("cancelled");
 });
+
+it("delivers an observed completion when the completion slot is malformed", async () => {
+  const registry = await import("../child-registry");
+  const { path } = runDb();
+  const a = child("malformed-observer", path);
+  const entry = registry.registerShared(a.init);
+  const sink = vi.fn();
+  registry.setSink(entry.runId, sink);
+  (registry.sharedRegistry() as unknown as Record<string, unknown>).deliverCompletion = 42;
+  a.finish({ exitCode: 0, result: "done" });
+  await Promise.resolve();
+  expect(sink.mock.calls).toEqual([[entry, { exitCode: 0, result: "done" }]]);
+});
+
+it("delivers an already finished child when setting a sink with a malformed completion slot", async () => {
+  const registry = await import("../child-registry");
+  const { path } = runDb();
+  const a = child("malformed-sink", path);
+  const entry = registry.registerShared(a.init);
+  a.finish({ exitCode: 0, result: "done" });
+  await Promise.resolve();
+  (registry.sharedRegistry() as unknown as Record<string, unknown>).deliverCompletion = 42;
+  const sink = vi.fn();
+  registry.setSink(entry.runId, sink);
+  expect(sink.mock.calls).toEqual([[entry, { exitCode: 0, result: "done" }]]);
+});
+
+it("delivers an already finished child on adoption with a malformed completion slot", async () => {
+  const registry = await import("../child-registry");
+  const { path } = runDb();
+  const a = child("malformed-adoption", path);
+  const entry = registry.registerShared(a.init);
+  registry.parkSession("owner");
+  a.finish({ exitCode: 0, result: "done" });
+  await Promise.resolve();
+  (registry.sharedRegistry() as unknown as Record<string, unknown>).deliverCompletion = 42;
+  const sink = vi.fn();
+  expect(registry.adoptShared("owner", e => { e.sink = sink; }).adopted).toEqual([entry.runId]);
+  expect(sink.mock.calls).toEqual([[entry, { exitCode: 0, result: "done" }]]);
+});
+
+it("expires a detached child when the expiry slot is malformed", async () => {
+  vi.useFakeTimers();
+  const registry = await import("../child-registry");
+  const { path } = runDb();
+  const a = child("malformed-expiry", path);
+  const entry = registry.registerShared(a.init);
+  const expired = vi.fn();
+  registry.parkSession("owner", { ttlMs: 100, onExpire: expired });
+  (registry.sharedRegistry() as unknown as Record<string, unknown>).expire = 42;
+  await vi.advanceTimersByTimeAsync(100);
+  expect(a.init.handle.kill).toHaveBeenCalledOnce();
+  expect(expired).toHaveBeenCalledExactlyOnceWith(entry);
+  expect(registry.getShared(entry.runId)).toBeUndefined();
+});
+
+it("sweeps detached children on exit when the sweep slot is malformed", async () => {
+  const db = runDb();
+  const registry = await import("../child-registry");
+  const id = startRun(db, "owner");
+  registry.registerShared(child(id, db.path).init);
+  registry.parkSession("owner");
+  (globals[exitKey] as Record<string, unknown>).sweep = 42;
+  runExitListeners();
+  expect(registry.getShared(id)).toBeUndefined();
+  expect(db.store.get(id)?.status).toBe("cancelled");
+});

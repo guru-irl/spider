@@ -41,7 +41,7 @@ const resultPrefix = new RegExp(`^([ \\t]*(?:(?:\\d+\\.[ \\t]+)?(?:[│✓✗⚠
 // Raw rows include one lead cell. The mounted card supplies that cell as padding
 // and adds the separate bar column, putting the glyph at cell 2 and text at 5.
 const CARD_GLYPH_COLUMN = 1;
-export const CARD_TEXT_COLUMN = CARD_GLYPH_COLUMN + CARD_TITLE_ICON_WIDTH + 1;
+export const CARD_TEXT_COLUMN: number = CARD_GLYPH_COLUMN + CARD_TITLE_ICON_WIDTH + 1;
 
 export function cardDetailIndent(): string {
   return " ".repeat(CARD_TEXT_COLUMN);

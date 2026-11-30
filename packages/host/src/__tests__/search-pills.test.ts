@@ -38,8 +38,7 @@ describe("search result pills", () => {
     expect(plain(out[header])).toContain("Render cache safely.");
     expect(plain(out[header])).not.toContain("Memory");
     expect(plain(out[header + 1]).trim()).toBe("Keep the cache warm for rendering.");
-    const titleCol = visibleWidth(plain(out[header]).split("Render")[0]);
-    expect(visibleWidth(plain(out[header + 1]).split("Keep")[0])).toBe(titleCol);
+    expect(visibleWidth(plain(out[header + 1]).split("Keep")[0])).toBe(4);
   });
 
   it("uses an earlier newline instead of a later sentence end for the memory title", () => {
@@ -74,11 +73,10 @@ describe("search result pills", () => {
     expect(out.map(plain).join(" ")).toContain("prerender");
   });
 
-  it("aligns snippets below each title and uses tool output color", () => {
+  it("aligns snippets on the card text column and uses tool output color", () => {
     const out = render([{ kind: "content", title: "Render guide", source: "guide.md", snippet: "Read the cache guide for more details." }]);
     const head = out.findIndex(row => plain(row).includes("Render guide"));
-    const titleCol = visibleWidth(plain(out[head]).split("Render")[0]);
-    expect(visibleWidth(plain(out[head + 1]).split("Read")[0])).toBe(titleCol);
+    expect(visibleWidth(plain(out[head + 1]).split("Read")[0])).toBe(4);
     expect(out[head + 1]).toContain("\x1b[38;2;166;166;167m");
   });
 

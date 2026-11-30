@@ -25,7 +25,7 @@ describe("memory category cards", () => {
       expect(rows[i]).toContain(`\x1b[38;2;${colors[i]}m`);
       expect(rows[i]).toMatch(/\x1b\[48;2;\d+;\d+;\d+m/);
       expect(rows[i]).toContain(`\x1b[1m ${categories[i]} \x1b[22m`);
-      expect(visibleWidth(plain(rows[i]).split(`content${i}`)[0])).toBe(14);
+      expect(visibleWidth(plain(rows[i]).split(`content${i}`)[0])).toBe(16);
     }
     expect(rows[0]).toContain("\x1b[48;2;56;45;66m");
     expect(rows[2]).toContain("\x1b[38;2;155;155;156m (https://example.org)");
@@ -34,7 +34,7 @@ describe("memory category cards", () => {
     expect(plain(rows[7])).toContain("7 matches");
   });
 
-  it("wraps expanded recall below the content column and truncates collapsed records", () => {
+  it("wraps expanded recall on the card text column and truncates collapsed records", () => {
     const content = "first second third fourth fifth sixth seventh eighth ninth tenth eleventh";
     const args = { action: "recall" }, recs = [record("failure", content)];
     const collapsed = render(args, recs, false, "nerd", 36);
@@ -42,8 +42,8 @@ describe("memory category cards", () => {
     const rows = render(args, recs, true, "nerd", 36);
     const body = rows.slice(0, -1).map(plain);
     expect(body.length).toBeGreaterThan(1);
-    expect(body[1].startsWith(" ".repeat(14))).toBe(true);
-    expect(body.map((s, i) => i ? s.trim() : s.slice(14)).join(" ")).toBe(content);
+    expect(body.slice(1).every(row => /^ {4}\S/u.test(row))).toBe(true);
+    expect(body.map((s, i) => i ? s.trim() : s.slice(16)).join(" ")).toBe(content);
     expect(rows.every(row => visibleWidth(row) <= 36)).toBe(true);
   });
 
@@ -61,7 +61,7 @@ describe("memory category cards", () => {
 
   it("keeps explicit content lines aligned and mutes the empty state", () => {
     const rows = render({ action: "recall" }, [record("insight", "first line\nsecond line")], true, "nerd", 50).map(plain);
-    expect(rows[1]).toBe(" ".repeat(14) + "second line");
+    expect(rows[1]).toBe("    second line");
     const empty = render({ action: "recall" }, []);
     expect(plain(empty[0])).toContain("(no matches)");
     expect(empty[0]).toContain("\x1b[38;2;166;166;167m");

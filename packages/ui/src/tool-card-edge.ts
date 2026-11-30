@@ -103,7 +103,7 @@ function paintTitleGutter(row: string, bg: string): string {
 
 interface MouseLayout { width: number; height: number; originalHeight: number; skipped: number; inset: number; gap?: number }
 
-export function bindHalfBox(component: Component, enabled: () => boolean, bar?: Bar, titleGap = false, titleHighlight = titleGap): boolean {
+export function bindHalfBox(component: Component, enabled: () => boolean, bar?: Bar, titleGap = false, titleHighlight: boolean = titleGap): boolean {
   const shell = component as Component & { [HALF_BOX]?: Binding };
   if (shell[HALF_BOX]) { Object.assign(shell[HALF_BOX], { enabled, bar, titleGap, titleHighlight }); return false; }
   const binding: Binding = { enabled, bar, titleGap, titleHighlight };

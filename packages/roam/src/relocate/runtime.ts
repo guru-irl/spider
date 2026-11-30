@@ -28,7 +28,7 @@ import type { SessionOutcome, SessionStatus, StartRequest, StopRequest } from ".
 import { createRelocateAdapters } from "./adapters";
 import { createV0SyncTransport, createV0ArtifactTransport, guardV0PeerTransport, handleRelocateAgent, refusal } from "./remote";
 import { checkMacSourceWriters, exactHome, localHerdrConnection } from "./local";
-import { parseCaptured } from "./journal";
+import { parseCaptured, pendingRelocateCheckpoints } from "./journal";
 import { resolveVerifiedArtifact } from "./transfer";
 import { createHomeSupervisor } from "./supervisor";
 import { serveV0Control, summarizeSync, type V0HubControlServices, type V0PlacementControlServices, type V0PresentationControl, type V0ProgressControl, type V0SessionControlServices, type V0SyncOutcome } from "./service";
@@ -184,6 +184,14 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
     const setHomePorts: ForceHomePorts = {
       ...adapters.setHome,
       homes: { ...homes, compareAndSwap: (expected, next) => homes.compareAndSwap(expected, next, checkMacSource) },
+      closeMoves(sessionId) {
+        if (!isHub || !revocationDb) return;
+        const superseded = [];
+        for (const { plan } of pendingRelocateCheckpoints(revocationDb, config.machineId)) {
+          if (plan.source.sessionId === sessionId) superseded.push(plan.moveId);
+        }
+        for (const moveId of superseded) journal.cancel(moveId);
+      },
       commitStopped(expected, home) {
         const operationId = home.moveId;
         if (!operationId) throw new Error("A stopped force requires a move ID");

@@ -6,6 +6,7 @@ type ReplicationAvailability = Pick<RoamConfig, "enabled" | "machineId">;
 
 export type ForceHomePorts = SetHomePorts & {
   commitStopped?(expected: RelocateHome, home: StoppedHome): Promise<HomeCasResult>;
+  closeMoves?(sessionId: SetHomeRequest["sessionId"]): void;
 };
 
 export function setHomeReplicationRefusal(destination: string, replication: ReplicationAvailability): V0Refusal | null {
@@ -51,6 +52,8 @@ export async function setHome(request: SetHomeRequest, ports: ForceHomePorts, re
         if (!changed) return refuse("home-unavailable", "This service cannot save a stopped home assignment.",
           "Update the Mac roaming service, then retry set-home --force.");
         if (changed.kind === "conflict") return refuse("home-conflict", "The home changed before reassignment.", "Read the current home and confirm its reassignment again.");
+        try { ports.closeMoves?.(sessionId); }
+        catch { /* The new home is durable even if the journal cannot be closed. */ }
         // The hub publishes and reconciles this row after releasing the operation lock.
         if (next.state === "stopped") return {ok:true,value:next};
         failure = "install-failed";

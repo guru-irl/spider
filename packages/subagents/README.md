@@ -31,7 +31,7 @@ This package owns:
 This package does not own:
 
 - Rendering. `@spider/ui` reads the `runs` and `run_events` tables that this
-  package writes. It owns the agents selector, the detail view, and the footer.
+  package writes. It owns the Agents table, the detail view, and the agent dock.
 - Per-run UI controls. `spider message` can steer running RPC children, but
   this package does not implement the agents UI.
 - The structured-output capture runtime from upstream pi-subagents. Only the

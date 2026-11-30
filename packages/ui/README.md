@@ -82,10 +82,11 @@ This package does not do the following, by design:
 
 | File | What it does |
 | --- | --- |
-| `types.ts` | Shared types: `AgentStatus`, `RunRow`, `AgentSnapshot`, `HandoffEdge`, `RunSource`, `AgentActions`, `ThemeAdapter`, `FooterModel`, `GridLayout`, `LineChange`/`LineDiff`, `STATUS_GLYPH`, `statusToken`. |
+| `types.ts` | Shared types: `AgentStatus`, `RunRow`, `AgentSnapshot`, `HandoffEdge`, `RunSource`, `AgentActions`, `ThemeAdapter`, `GridLayout`, `LineChange`/`LineDiff`, `STATUS_GLYPH`, `statusToken`. |
 | `store.ts` | `AgentStore` subscribes to a `RunSource` and turns `RunRow`/`RunEvent` into `AgentSnapshot`s. It tracks pin state and a selection cursor for the footer, and removes finished agents after a retention window. |
-| `footer-model.ts` | `buildFooterModel` sorts agents by status priority and recency, limits how many are visible, and sums up the rest as an overflow count. |
-| `footer.ts` | `AgentFooter` (the live status-line component), plus `formatDuration` and the shared one-line formatter `formatAgentLine`. The footer, the list, and the grid all use that formatter. |
+| `footer-model.ts` | `orderFooterAgents` sorts the Agents table by status and recency. |
+| `footer.ts` | `AgentFooter` renders the active agent summary and right-aligned dock links. The module also exports time and model labels for other agent views. |
+| `agents-table.ts` | `AgentsTable` renders the covering table and passes the selected run to the existing detail drill. |
 | `agent-list.ts` | `AgentList` is an agent selector with no frame, driven by the arrow keys. Enter opens an agent and Escape closes the list. |
 | `grid-cell.ts` | `renderGridCell` and `wrapText` draw one multi-line cell of the live agents grid (header, meta line, task, and the tail of recent activity). |
 | `agent-detail.ts` | `AgentDetail` is a bordered overlay with one agent's status, its instructions, and its full event conversation in time order. |
@@ -120,11 +121,11 @@ The exports below come from `packages/ui/src/index.ts`.
 
 | Export | Purpose |
 | --- | --- |
-| `AgentStatus`, `RunRow`, `AgentSnapshot`, `HandoffEdge`, `RunSource`, `AgentActions`, `ThemeAdapter`, `FooterModel`, `GridLayout`, `LineChange`, `LineDiff`, `RunEvent` (types), `STATUS_GLYPH`, `statusToken` | The shared agent data model. It includes the two interfaces (`RunSource`, `AgentActions`) that `@spider/host` implements to connect this package to the database and to command dispatch. |
+| `AgentStatus`, `RunRow`, `AgentSnapshot`, `HandoffEdge`, `RunSource`, `AgentActions`, `ThemeAdapter`, `GridLayout`, `LineChange`, `LineDiff`, `RunEvent` (types), `STATUS_GLYPH`, `statusToken` | The shared agent data model. It includes the two interfaces (`RunSource`, `AgentActions`) that `@spider/host` implements to connect this package to the database and to command dispatch. |
 | `AgentStore`, `projectRow`, `applyEvent` | The client-side store. `projectRow` turns a DB row into a snapshot. `applyEvent` adds one `run_events` row to a snapshot's activity tail. `AgentStore` handles subscription, pinning, selection, and removal. |
 | `FrameScheduler` | Merges repaint requests within each frame. |
 | `diffLines`, `hasChanges` | A line-level diff that tells whether a repaint is needed. |
-| `buildFooterModel` | Sorts agents for the footer, limits how many show, and adds an overflow summary. |
+| `AgentsTable` | The covering, selectable table of active and retained runs. |
 | `AgentFooter`, `formatDuration`, `formatAgentLine` | The live footer widget and its formatting helpers. |
 | `AgentList` | The agent selector driven by the arrow keys. |
 | `renderGridCell` | One cell of the live grid of agents. |

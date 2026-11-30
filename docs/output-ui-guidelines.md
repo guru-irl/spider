@@ -211,16 +211,9 @@ transcript. The text set uses
 `◐ ◓ ◑ ◒` when working and `○` when idle. Pi still handles Esc and shows its
 compaction and retry notices.
 
-An agent footer row shows `<mark> <italic role> <bold name> · model · thinking · turns · elapsed`.
-Use Pi's model display name when the registry has one. Otherwise, show the short model ID.
-Omit missing model and thinking fields. Do not show activity in the footer.
-With up to three agents, show one row per agent. With four or more, show two
-agent rows and a summary row with status totals and the number of hidden
-agents. In fullscreen mode, the mouse wheel over the footer scrolls its agent
-rows. In `/agents`, the up and down keys move the selection in display order
-and reveal hidden rows. The summary stays visible as the rows scroll. While
-selecting, it shows `↓ view more` on the left and the total number of subagents
-on the right. At the end of the list, the arrow points up.
+The agent dock shows one row for running, queued, and paused agents. One active agent keeps its role, name, turns, and elapsed time. Multiple active agents show the two largest role counts and an `others` count if needed. Role names and counts are italic and use the same role color. Decision and status links are right-aligned and compact before role groups are dropped.
+
+Click the agent summary or use `/agents` to open the covering table. The table puts active runs first and keeps finished runs while the store retains them. The arrow keys select a row. `Enter` opens that agent's details, and `Esc` returns to the table.
 The `/agents` views and run cards use the same role colors. Worker uses the
 session accent, which defaults to Spider blue (`#82aaff`). The default colors
 for the other roles are reviewer `#ffb86c`, scout `#8be9fd`, planner `#c792ea`,

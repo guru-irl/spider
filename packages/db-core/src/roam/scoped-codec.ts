@@ -109,6 +109,7 @@ function assertScope(record: RecordChange, intent: ScopedIntent): void {
   } else if (intent.role === "worktree") {
     const sessionColumn = DESCRIPTORS[record.entity].sessionColumn!;
     if (record.writerSession !== intent.sessionId) throw new Error("Out-of-scope scoped writer");
+    // Restates the writer and record-validator invariant if either check changes.
     if ((record.body && record.body[sessionColumn] !== intent.sessionId) ||
       (record.entity === "sessions" && record.rowKey !== intent.sessionId)) throw new Error("Out-of-scope scoped row");
   } else if (record.entity !== (intent.role === "outward-global" ? "global_memory" : intent.role === "outward-repo" ? "memory" : null) ||

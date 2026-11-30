@@ -30,7 +30,7 @@ export function renderInputBand(theme: Theme, width: number, rows: string[], col
 
 // The shim supplies the running Pi's class, not the native bundle's other copy.
 export function createBandEditor(Base: typeof CustomEditor): new (
-  tui: TUI, theme: EditorTheme, keys: KeybindingsManager, readTheme: () => Theme,
+  tui: TUI, theme: EditorTheme, keys: KeybindingsManager, readTheme: () => Theme, prompts?: string[],
 ) => CustomEditor {
   return class BandEditor extends Base {
     private edges?: { top?: Edge; bottom?: Edge };
@@ -42,17 +42,17 @@ export function createBandEditor(Base: typeof CustomEditor): new (
     private requestedPadding = 0;
     private unsupportedBorders = false;
 
-    constructor(tui: TUI, theme: EditorTheme, keys: KeybindingsManager, private readTheme: () => Theme) {
+    constructor(tui: TUI, theme: EditorTheme, keys: KeybindingsManager, private readTheme: () => Theme, private prompts = history) {
       super(tui, theme, keys, { paddingX: 0 });
-      for (const prompt of history) super.addToHistory(prompt);
+      for (const prompt of prompts) super.addToHistory(prompt);
     }
 
     override addToHistory(text: string): void {
       super.addToHistory(text);
       const prompt = text.trim();
-      if (!prompt || prompt === history.at(-1)) return;
-      history.push(prompt);
-      if (history.length > 100) history.shift();
+      if (!prompt || prompt === this.prompts.at(-1)) return;
+      this.prompts.push(prompt);
+      if (this.prompts.length > 100) this.prompts.shift();
     }
 
     // The band has a fixed left inset, but stock layout still uses Pi's setting.

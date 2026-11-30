@@ -9,6 +9,7 @@ const legacy = ["cli.mjs", "supervisor.mjs"];
 const sameEntries = (found, expected) => found.length === expected.length && found.every((name, i) => name === expected[i]);
 
 function checkImports(code, path) {
+  const scanStarted = performance.now();
   const tree = ts.createSourceFile(path, code, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
   if (tree.parseDiagnostics.length) throw new Error(`invalid roaming JavaScript: ${path}`);
   const visit = node => {
@@ -31,6 +32,7 @@ function checkImports(code, path) {
   };
   visit(tree);
   if (code.includes("node_modules/@earendil-works/pi-")) throw new Error(`pi import in roaming entry: ${path}`);
+  if (path.includes("/unpacked/package/")) console.log(`PACK_SCAN ${path.split("/").at(-1)} ${(performance.now() - scanStarted).toFixed(1)} ms`);
 }
 
 function checkHelper(code, path) {

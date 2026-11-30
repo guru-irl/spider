@@ -492,3 +492,31 @@ it("shows safe inspection causes and legacy guidance in doctor and cached status
     }
   } finally { global.close(); }
 });
+
+it("a session status reads only the global store and that one session", async () => {
+  const root = fixture(); configure(root);
+  const global = openDb(join(root, "spider.db")), broken = join(root, "broken-project.db");
+  try {
+    migrate(global, "global", { machineId: HUB, globalRoot: root });
+    writeFileSync(broken, "not a database");
+    global.prepare("INSERT INTO projects(project_key,real_path,db_path,created_at,last_seen_at) VALUES (?,?,?,1,1)").run("broken-project", root, broken);
+    for (const [id, epoch] of [["session-a", 3], ["session-b", 2]] as const)
+      global.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at,state,destination) VALUES (?,?,?,NULL,100,'running',NULL)").run(id, BOX, epoch);
+  } finally { global.close(); }
+  const run = async (argv: string[]) => {
+    const out: string[] = [], err: string[] = [];
+    const exit = await main(argv, { out: text => out.push(text), err: text => err.push(text) });
+    return { exit, err, reply: JSON.parse(out.join("")) };
+  };
+  const full = await run(["roam", "status", "--json"]);
+  expect(full.exit).toBe(0);
+  expect(JSON.stringify(full.reply.diagnostics)).toContain("broken-project");
+  expect(full.reply.sessions.map((row: { sessionId: string }) => row.sessionId).sort()).toEqual(["session-a", "session-b"]);
+  const scoped = await run(["roam", "status", "session-a", "--json"]);
+  expect(scoped.exit).toBe(0); expect(scoped.err).toEqual([]);
+  expect(scoped.reply).toMatchObject({ enabled: true, role: "hub", hubMachineId: HUB, available: true });
+  expect(scoped.reply.sessions).toEqual([expect.objectContaining({ sessionId: "session-a", machineId: BOX, homeEpoch: 3, homeState: "running" })]);
+  expect(scoped.reply.peers).toEqual([expect.objectContaining({ machineId: BOX, alias: "box-1.invalid" })]);
+  expect(scoped.reply.stores.map((store: { key: string }) => store.key)).toEqual(["global"]);
+  expect(JSON.stringify(scoped.reply.diagnostics)).not.toContain("broken-project");
+});

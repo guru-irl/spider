@@ -6,7 +6,7 @@ import { parseConfig } from "./config";
 import type { Peer, RoamConfig } from "./contracts";
 import { loadHerdrConfig } from "./host-config";
 import { readPeerReservationDatabase } from "./journal";
-import { readDirectPeerIntent, readDirectPeerSlots, preflightDirectPeerLocked, publishDirectPeerLocked, type PeerPublicationIntent } from "./peer-publication";
+import { PeerPublicationConflict, readDirectPeerIntent, readDirectPeerSlots, preflightDirectPeerLocked, publishDirectPeerLocked, type PeerPublicationIntent } from "./peer-publication";
 import { matchesReservedPeerRoute, openPeerReservations, type EnrollmentReservation } from "./peer-reservations";
 import { readPrivateProvisionJson } from "./provision-input";
 import { isRevoked } from "./revocation";
@@ -21,6 +21,7 @@ const configLimit = 1024 * 1024;
 const placeholderHash = "0".repeat(64);
 
 type EnrollmentProjection = Pick<EnrollmentReservation, "alias" | "machineId" | "paths" | "operationId">;
+export type OrdinaryPeerOverrides = Pick<Partial<Peer>, "node" | "coreUnit">;
 export function provisionReleasePaths(npmPrefix: string, hash: string): { cli: string; supervisor: string } {
   const root = posix.join(npmPrefix, "spider-releases", hash, "node_modules", "@guru-irl", "spider", "dist", "roam");
   return { cli: posix.join(root, "cli.mjs"), supervisor: posix.join(root, "supervisor.mjs") };
@@ -81,16 +82,33 @@ export function prepareEnrollmentPublicationLocked(root: string, candidate: Enro
   return intent;
 }
 
-/** Only an exact managed binding receives an ordinary launcher update in both files. */
-export function prepareOrdinaryPublicationLocked(root: string, before: Peer, peer: Peer, operationId: string): PeerPublicationIntent | null {
+/** Journal both entries, including any drift that the requested upgrade can repair. */
+export function prepareOrdinaryPublicationLocked(root: string, before: Peer, peer: Peer, operationId: string,
+    overrides: OrdinaryPeerOverrides = {}): PeerPublicationIntent | null {
   const store = openPeerReservations(root), recorded = readDirectPeerIntent(root, operationId), managed = store.get(peer.alias);
   if (!managed) {
     if (recorded) throw pending();
     return null;
   }
-  if (managed.alias !== peer.alias || managed.machineId !== peer.machineId) throw conflict();
+  if (managed.alias !== peer.alias || managed.machineId !== peer.machineId) {
+    throw new PeerPublicationConflict("The config entry does not match the reserved alias and machine ID.");
+  }
   const slots = recorded?.before ?? readDirectPeerSlots(root, peer.alias, peer.machineId);
-  if (!recorded && (!equal(slots.peer, before) || !matchesReservedPeerRoute(managed, before, slots.route))) throw conflict();
+  if (!recorded) {
+    if (!equal(slots.peer, before)) throw new PeerPublicationConflict("The config entry changed during the upgrade.");
+    if (!slots.route) throw new PeerPublicationConflict("The direct route is missing.");
+    const comparable = { ...slots.route };
+    if (overrides.node !== undefined) comparable.node = before.node;
+    if (overrides.coreUnit !== undefined) {
+      if (before.coreUnit === undefined) delete comparable.coreUnit;
+      else comparable.coreUnit = before.coreUnit;
+    }
+    if (!matchesReservedPeerRoute(managed, before, comparable)) {
+      const fields = [...new Set([...Object.keys(before), ...Object.keys(comparable)])] as (keyof Peer)[];
+      const changed = fields.filter(field => before[field] !== comparable[field]);
+      throw new PeerPublicationConflict(`The config entry and direct route differ in ${changed.join(", ")}.`);
+    }
+  }
   const intent = { operationId, alias: peer.alias, before: slots, after: { peer, route: peer } };
   preflightDirectPeerLocked(root, intent);
   return intent;

@@ -18,11 +18,11 @@ spider control command:"config" op:"unset" key:"memory.reviewer.model" scope:"re
 
 ## Roaming core units
 
-Roaming uses a separate `<global-root>/roam/config.json`. Its top-level
-`coreUnit` describes that machine, not every destination. A hub peer's optional
-`coreUnit` records diagnostic systemd unit metadata on that destination. It does
-not create a dependency or choose the core the supervisor starts. For example,
-these fields belong in the existing peer entry for `box-1.invalid`:
+Roaming uses a separate `<global-root>/roam/config.json`. Its top-level `coreUnit` describes that machine, not every destination. A hub peer's optional `coreUnit` records the destination's systemd unit for diagnostics. It does not choose which core the supervisor starts.
+
+For an enrolled box, run its normal release upgrade on the hub without `--enroll` or its required paths. Add `--core-unit <unit>` to change the unit, `--node <path>` to change the Node executable, or both. Keep your usual authentication options. The upgrade updates the config and direct route together. Do not edit the enrolled peer in `config.json`.
+
+For a manually configured box, set `coreUnit` in its existing peer entry:
 
 ```json
 {
@@ -31,31 +31,13 @@ these fields belong in the existing peer entry for `box-1.invalid`:
 }
 ```
 
-Keep the peer's other fields. If `coreUnit` is omitted, provisioning discovers
-a unit whose main PID matches the peer's configured `core` and verifies the
-core identity. Discovery includes `hc-serve-<hex>.service` names. Zero matches
-return `peer-core-unit-required`. Several matches return
-`peer-core-unit-ambiguous`. Set the peer's `coreUnit` to resolve either refusal.
-Discovery verifies unit ownership and safe directories. Transient unit names
-can change after a core restart, so do not treat them as persistent service names.
-A missing recorded unit does not block provisioning when the core socket is
-owned by the user. Startup trusts the enrolled executable, identity, socket,
-namespace, and XDG directories in private `roam/core.json`, not the unit name.
+Keep the peer's other fields. If you omit `coreUnit`, the installer looks for a unit whose main PID matches the configured `core` and verifies the core identity. Discovery includes `hc-serve-<hex>.service` names. Zero matches return `peer-core-unit-required`. Several matches return `peer-core-unit-ambiguous`. Set the unit as described above to resolve either refusal.
 
-Provisioning installs and verifies the release without changing the roaming
-service. Reprovisioning a box set up by an older release leaves its legacy
-unit running the previous release; `spider roam enable` run locally on the
-destination replaces it. `installed`, `hostingReady`, and the `enabled` participation flag
-are not service status. Run `spider roam enable` locally on the destination
-when it is ready. Follow the [legacy upgrade procedure](roaming-upgrade.md)
-before replacing an old service.
+Discovery checks unit ownership and directories. A core restart can change a transient unit name. A missing recorded unit does not block an upgrade when the user owns the core socket. Startup trusts the enrolled executable, identity, socket, namespace, and XDG directories in private `roam/core.json`, not the unit name.
 
-To replace a core pin, finish or undo moves and move homes off the box. Disable
-roaming on the hub and locally on the box. If an owned legacy supervisor is
-still active, follow the approved stop procedure in
-[Stop an owned legacy supervisor](roaming-upgrade.md#stop-an-owned-legacy-supervisor).
-Retry `spider roam provision <machine> --replace-core-pin` on the hub with the
-same authentication options. Re-enable v0 locally on the destination when ready.
+An upgrade installs and verifies the release without changing the roaming service. A legacy unit keeps running the previous release until you run `spider roam enable` locally on the destination. Follow the [legacy upgrade procedure](roaming-upgrade.md) before replacing an old service. `installed`, `hostingReady`, and `enabled` do not report the service status.
+
+To replace a core pin, finish or undo moves and move homes off the box. Disable roaming on the hub and on the box. If an owned legacy supervisor is still active, follow [Stop an owned legacy supervisor](roaming-upgrade.md#stop-an-owned-legacy-supervisor). Repeat the box upgrade on the hub with `--replace-core-pin` and the same authentication options. Re-enable v0 locally on the destination when ready.
 
 ## Results and unset behavior
 

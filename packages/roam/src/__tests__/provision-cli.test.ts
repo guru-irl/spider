@@ -12,6 +12,8 @@ import * as hubModule from "../production-hub";
 import * as provisionModule from "../provision";
 import { DEFAULT_LIMITS } from "../contracts";
 import { confirmProvision, pinProvisionRelease, stageProvisionRelease, type ProvisionCliRequest } from "../provision-cli";
+import { withProvisionConfiguration } from "../provision-config";
+import { runLocalDoctor } from "../local-diagnostics";
 import { healthyInventory, inventoryEnvelope } from "./bootstrap-fixture";
 import { BOOTSTRAP_AGENT_DIRECTORY_SCRIPT, BOOTSTRAP_IDENTITY_SCRIPT, BOOTSTRAP_SCRIPT, BOOTSTRAP_SETTINGS_SCRIPT } from "../bootstrap-script";
 import { getProvisionRemoteScript, UnsupportedProvisioningNodeError } from "../provision-remote-script";
@@ -1012,6 +1014,58 @@ it("does not claim an ordinary peer forgotten while the user is deciding", async
   expect(f.journal.lookupOperation("first-op")?.state).toBe("pending");
   expect(readLocalIdentity(f.root).peers).toEqual([f.peer]);
 });
+
+it("doctor names an enrolled alias whose direct route was withheld after a config edit", async () => {
+  const f = enrollmentFixture(true);
+  f.seedLegacyPeer();
+  await withProvisionConfiguration(f.root, () => f.reservations.importLegacy());
+  f.writePeers([{ ...f.peer, coreUnit: "changed-core.service" }]);
+  expect(readV0Routes(f.root, readLocalIdentity(f.root)).sendTo).toEqual([]);
+  const report = await runLocalDoctor({ root: f.root, hubLaunchd: { plistDir: join(f.root, "launchd") },
+    hubService: async () => ({ running: true, socketAvailable: true, lastExitCode: 0 }) });
+  expect(report.diagnostics).toContainEqual(expect.objectContaining({ severity: "warning", reason: `managed-route-withheld:${f.peer.alias}` }));
+});
+
+it("ordinary upgrade repairs an enrolled route with explicit node and core unit choices", async () => {
+  const f = enrollmentFixture(true), saved = f.seedLegacyPeer();
+  await withProvisionConfiguration(f.root, () => f.reservations.importLegacy());
+  const updated = { ...f.peer, node: "/home/demo/new-bin/node", coreUnit: "changed-core.service" };
+  f.writePeers([{ ...f.peer, node: "/home/demo/edited-bin/node", coreUnit: "edited-core.service" }]);
+  expect(readV0Routes(f.root, readLocalIdentity(f.root)).sendTo).toEqual([]);
+  f.addTarget(saved.alias, saved.core.remote, { ...f.paths, node: updated.node, coreUnit: updated.coreUnit }, saved.machineId);
+  const request = { ...f.request, node: updated.node, coreUnit: updated.coreUnit };
+  const result = await f.run(request);
+  expect(result, f.err.join("")).toMatchObject({ code: 0, operationId: "first-op-install" });
+  const config = readLocalIdentity(f.root);
+  expect(config.peers).toEqual([updated]);
+  expect(readV0Routes(f.root, config).sendTo).toEqual([updated]);
+  expect(JSON.parse(readFileSync(f.routeFile, "utf8")).sendTo).toEqual([updated]);
+  expect(f.reservations.get(f.peer.alias)).toEqual(saved);
+});
+
+it("names the unconfirmed fields when an ordinary upgrade cannot repair a reserved route", async () => {
+  const f = enrollmentFixture(true);
+  f.seedLegacyPeer();
+  await withProvisionConfiguration(f.root, () => f.reservations.importLegacy());
+  f.writePeers([{ ...f.peer, coreUnit: "changed-core.service", globalRoot: "/home/demo/another-root" }]);
+  const before = [f.configFile, f.routeFile].map(file => readFileSync(file));
+  const request = { ...f.request, coreUnit: "changed-core.service" };
+  await expect(f.run(request)).resolves.toMatchObject({ code: 1, reason: "provision-peer-state-conflict" });
+  expect(f.err.join("")).toContain("globalRoot");
+  expect([f.configFile, f.routeFile].map(file => readFileSync(file))).toEqual(before);
+  expect(f.remote.actions).toEqual([]);
+});
+
+it.each([["npm-not-found", "--node <path>"], ["peer-core-unit-required", "--core-unit <unit>"]] as const)(
+  "points an enrolled peer with %s to the ordinary upgrade flag instead of a config edit", async (reason, flag) => {
+    const f = enrollmentFixture(true);
+    f.seedLegacyPeer();
+    vi.spyOn(provisionModule, "provision").mockResolvedValue({ code: 1, reason,
+      operationId: "first-op-install", home: null, epoch: null, repairCommand: null, value: null });
+    await expect(f.run()).resolves.toMatchObject({ code: 1, reason });
+    expect(f.err.join("")).toContain(`spider roam provision ${f.peer.alias} ${flag}`);
+    expect(f.err.join("")).not.toContain("peer entry in the hub roaming config");
+  });
 
 it("ordinary provision writes participation without pair repair", async () => {
   const f = enrollmentFixture(true);

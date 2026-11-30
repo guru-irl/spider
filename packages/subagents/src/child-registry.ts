@@ -4,11 +4,8 @@
 // dies with the old build. The OS process (and with it every ChildProcess and its pipes)
 // survives, so the live handles are parked on globalThis under a VERSIONED Symbol.for key.
 //
-// Contract (version 1) is plain data plus one method:
-//   { version: 1, entries: Map<runId, SharedChildEntry>, tailCursors: Map<sessionId, number>,
-//     disposeSession(sessionId, reason): Promise<void> }
-// All behaviour lives in the module functions below and operates on that shared data, so a
-// different build with the same version reads and writes the same structure. Anything that
+// The v1 contract is entries, tailCursors, and disposeSession. Same-version builds may
+// replace implementation slots without moving the data or invalidating older readers. Anything that
 // changes existing field meanings MUST bump CHILD_REGISTRY_VERSION (new key). New lifetime
 // states must remain ignored by older exit and expiry hooks. A build never
 // reads a version it does not implement; foreign versions are only ever cleaned up through
@@ -16,13 +13,14 @@
 //
 // Session scope: the registry is process-wide but every operation names ONE session (park on
 // reload, adopt, dispose on quit/new/resume/fork, the TTL). A reload or quit of session A never
-// touches session B's children. The closures an older build left on an entry (`deliver`, the
-// expiry timer) keep running after a newer build adopts it, so their behaviour is part of the
-// contract too, not only the shape of the data.
+// touches session B's children. Wait observers and timers created before the slots existed
+// cannot be rebound. They still use the same entries and the current activation's sink.
 import { appendRunEvent, commandEnv, openDb, type Db } from "@spider/db-core";
 import { isLocalRun } from "./roam-origin";
 import { execFileSync } from "node:child_process";
-import { PERSISTED_EVENT_TYPES, type SteerAck } from "./rpc-child";
+import type { SteerAck } from "./rpc-child";
+import { PERSISTED_EVENT_TYPES } from "./schemas";
+import { deliverCompletion } from "./completion-delivery";
 import { recordRunUsage, warnUsage } from "./usage";
 import { RunStore } from "./run-store";
 import { emitStatus } from "./run-events";
@@ -78,7 +76,7 @@ export interface SharedChildEntry {
   state: "attached" | "detached" | "independent";
   detachedAt?: number;
   timer?: ReturnType<typeof setTimeout>;
-  /** How the current TTL timer was armed, so a failed adoption can re-arm it identically. */
+  /** How the timer was armed, retained for v1 readers that re-arm after failed adoption. */
   detachOpts?: DetachOpts;
   /** Set once, by the registry's single wait() observer. */
   exit?: ExitInfo;
@@ -94,6 +92,9 @@ export interface ChildRegistryV1 {
   tailCursors: Map<string, number>;
   /** Minimum contract every version must offer: kill what this registry holds for ONE session. */
   disposeSession(sessionId: string, reason: string): Promise<void>;
+  /** Optional on a v1 registry created by a build without reload dispatch. */
+  deliverCompletion?: typeof deliverCompletion;
+  expire?: typeof expire;
 }
 
 function isRegistryV1(value: unknown): value is ChildRegistryV1 {
@@ -123,6 +124,8 @@ function makeRegistry(): ChildRegistryV1 {
     entries: new Map(),
     tailCursors: new Map(),
     disposeSession: (sessionId, reason) => disposeOwnSession(registry, sessionId, reason),
+    deliverCompletion,
+    expire,
   };
   return registry;
 }
@@ -151,17 +154,6 @@ export interface SharedInit {
   survivable: boolean;
 }
 
-function deliver(entry: SharedChildEntry): void {
-  if (entry.claimed || !entry.sink || entry.state !== "attached" || !entry.exit) return;
-  entry.claimed = true;
-  const sink = entry.sink;
-  const exit = entry.exit;
-  try {
-    const out = sink(entry, exit);
-    if (out && typeof (out as Promise<unknown>).catch === "function") (out as Promise<unknown>).catch(() => {});
-  } catch { /* a sink failure must not break the observer */ }
-}
-
 /** Register a live child and attach the ONE exit observer. */
 export function registerShared(init: SharedInit): SharedChildEntry {
   const reg = sharedRegistry();
@@ -169,7 +161,7 @@ export function registerShared(init: SharedInit): SharedChildEntry {
     ...init, pid: init.handle.pid, startTime: init.handle.startTime, state: "attached", claimed: false,
   };
   reg.entries.set(init.runId, entry);
-  const settle = (exit: ExitInfo) => { entry.exit = exit; deliver(entry); };
+  const settle = (exit: ExitInfo) => { entry.exit = exit; (reg.deliverCompletion ?? deliverCompletion)(entry); };
   let wait: Promise<ExitInfo>;
   try { wait = init.handle.wait(); } catch (error) { wait = Promise.reject(error); }
   wait.then(settle, error => settle({ exitCode: 1, result: `Child wait failed: ${String(error)}` }));
@@ -178,10 +170,11 @@ export function registerShared(init: SharedInit): SharedChildEntry {
 
 /** Install (or replace) the completion sink of an attached entry. */
 export function setSink(runId: string, sink: CompletionSink | undefined): void {
-  const entry = sharedRegistry().entries.get(runId);
+  const reg = sharedRegistry();
+  const entry = reg.entries.get(runId);
   if (!entry) return;
   entry.sink = sink;
-  deliver(entry);
+  (reg.deliverCompletion ?? deliverCompletion)(entry);
 }
 
 export function releaseShared(runId: string): void {
@@ -270,11 +263,11 @@ function bufferedLossNotes(db: Db, entry: SharedChildEntry): string[] {
   return notes;
 }
 
-function armTimer(entry: SharedChildEntry, opts: DetachOpts): void {
+function armTimer(reg: ChildRegistryV1, entry: SharedChildEntry, opts: DetachOpts): void {
   clearTimeout(entry.timer);
   if (entry.handle.durable) { entry.timer = undefined; return; }
   entry.detachOpts = opts;
-  entry.timer = setTimeout(() => { void expire(entry, opts); }, opts.ttlMs ?? DEFAULT_DETACH_TTL_MS);
+  entry.timer = setTimeout(() => { void (reg.expire ?? expire)(entry, opts); }, opts.ttlMs ?? DEFAULT_DETACH_TTL_MS);
   entry.timer.unref?.();
 }
 
@@ -344,7 +337,7 @@ export function parkSession(sessionId: string, opts: DetachOpts = {}): SharedChi
     recordChainInterruption(entry, opts.durableOnly === true);
     try { entry.handle.unbindEvents?.(); } catch { /* best-effort */ }
     if (opts.durableOnly && entry.handle.durable) entry.handle.release?.();
-    armTimer(entry, opts);
+    armTimer(reg, entry, opts);
     parked = true;
   }
   if (parked) installExitHook();
@@ -361,10 +354,9 @@ export interface AdoptResult { adopted: string[]; refused: Array<{ runId: string
 
 /**
  * Re-adopt this session's detached children. `claim` receives each adoptable entry (already
- * marked attached, TTL cleared) and must install the new sink and rebind events. Entries owned
- * by another session or already attached are refused and left untouched. If `claim` throws, the
- * entry goes back to detached with its TTL RE-ARMED (a refused child is never left running without
- * a time limit) and the refusal carries the error.
+ * marked attached) and must install the new sink and rebind events. Entries owned by another
+ * session or already attached are refused and left untouched. Adoption is synchronous, so the
+ * existing timer can stay armed through `claim`. A refusal keeps its original deadline.
  */
 export function adoptShared(sessionId: string, claim: (entry: SharedChildEntry) => void): AdoptResult {
   const reg = sharedRegistry();
@@ -372,22 +364,21 @@ export function adoptShared(sessionId: string, claim: (entry: SharedChildEntry) 
   for (const entry of [...reg.entries.values()]) {
     if (entry.state === "attached") { result.refused.push({ runId: entry.runId, reason: "already attached" }); continue; }
     if (entry.sessionId !== sessionId) { result.refused.push({ runId: entry.runId, reason: "owned by another session" }); continue; }
-    const opts = entry.detachOpts ?? {};
-    clearTimeout(entry.timer);
-    entry.timer = undefined;
+    const { detachedAt, timer } = entry;
     entry.state = "attached";
     entry.detachedAt = undefined;
     try { claim(entry); } catch (error) {
       entry.state = entry.handle.durable ? "independent" : "detached";
-      entry.detachedAt = Date.now();
+      entry.detachedAt = detachedAt;
       entry.sink = undefined;
       try { entry.handle.unbindEvents?.(); } catch { /* best-effort */ }
-      armTimer(entry, opts);
       result.refused.push({ runId: entry.runId, reason: `adoption failed: ${String((error as Error)?.message ?? error)}` });
       continue;
     }
+    clearTimeout(timer);
+    if (entry.timer === timer) entry.timer = undefined;
     result.adopted.push(entry.runId);
-    deliver(entry);
+    (reg.deliverCompletion ?? deliverCompletion)(entry);
   }
   return result;
 }
@@ -457,8 +448,13 @@ export function sweepDetachedOnExit(probes: ExitSweepProbes = {}): void {
       }).trim());
     } catch { /* no safe group signalling without the host's group id */ }
   }
-  for (const e of [...sharedRegistry().entries.values()]) {
-    if (e.state !== "detached" || e.handle.durable) continue;
+  const reg = sharedRegistry();
+  for (const e of [...reg.entries.values()]) {
+    if (e.state !== "detached" || e.handle.durable || reg.entries.get(e.runId) !== e) continue;
+    // The pre-dispatch exit listener may still run after this one. It scans this
+    // same map, so remove entries we take responsibility for before reaping them.
+    reg.entries.delete(e.runId);
+    clearTimeout(e.timer);
     const finished = !!e.exit;
     if (!finished && e.pid !== undefined && Number.isInteger(e.pid) && e.pid > 1 && e.pid !== process.pid
       && (process.platform === "win32" || (Number.isInteger(ownGroup) && ownGroup! > 0 && e.pid !== ownGroup))
@@ -470,12 +466,40 @@ export function sweepDetachedOnExit(probes: ExitSweepProbes = {}): void {
   }
 }
 
+interface ExitHookV1 {
+  version: 1;
+  sweep: typeof sweepDetachedOnExit;
+}
+
+function isExitHookV1(value: unknown): value is ExitHookV1 {
+  const hook = value as Partial<ExitHookV1> | undefined;
+  return hook?.version === CHILD_REGISTRY_VERSION && typeof hook.sweep === "function";
+}
+
 function installExitHook(): void {
   const g = globalThis as Record<symbol, unknown>;
-  if (g[EXIT_HOOK]) return;
-  g[EXIT_HOOK] = true;
-  process.once("exit", () => { try { sweepDetachedOnExit(); } catch { /* exiting */ } });
+  const existing = g[EXIT_HOOK];
+  if (isExitHookV1(existing)) return;
+  const hook: ExitHookV1 = { version: CHILD_REGISTRY_VERSION, sweep: sweepDetachedOnExit };
+  g[EXIT_HOOK] = hook;
+  const run = () => { try { hook.sweep(); } catch { /* exiting */ } };
+  // The boolean marker doesn't expose the old listener. Run ahead of it and consume
+  // the detached entries so the old listener can stay installed without reaping twice.
+  if (existing === true) process.prependOnceListener("exit", run);
+  else process.once("exit", run);
 }
+
+// Refresh once at load, not on sharedRegistry() calls from retained callbacks.
+const globals = globalThis as Record<symbol, unknown>;
+if (globals[CHILD_REGISTRY_KEY] !== undefined) {
+  const registry = sharedRegistry();
+  registry.disposeSession = (sessionId, reason) => disposeOwnSession(registry, sessionId, reason);
+  registry.deliverCompletion = deliverCompletion;
+  registry.expire = expire;
+}
+const exitHook = globals[EXIT_HOOK];
+if (isExitHookV1(exitHook)) exitHook.sweep = sweepDetachedOnExit;
+else if (exitHook !== undefined) installExitHook();
 
 /** Test helper: drop every timer and entry without killing anything. */
 export function resetSharedRegistryForTests(): void {

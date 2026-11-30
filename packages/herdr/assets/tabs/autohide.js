@@ -25,10 +25,10 @@ function shortcut(name) {
 const KNOWN = "new-menu.agents";
 const FADE_MS = 140;
 const STRIP_HEIGHT = 6;
-export const TAB_BAR_HEIGHT = 36;
-// Keep the native popup's 8 px top inset and leave the same inset below the row.
+export const TAB_BAR_HEIGHT = 26;
+// The native popup snaps to an 8 px window margin. Reserve that above the row only.
 const NATIVE_POPUP_TOP_OFFSET = 8;
-const EXPANDED_HEIGHT = TAB_BAR_HEIGHT + 2 * NATIVE_POPUP_TOP_OFFSET;
+const EXPANDED_HEIGHT = NATIVE_POPUP_TOP_OFFSET + TAB_BAR_HEIGHT;
 
 export function initTabAutoHide(view, cx) {
   const state = view.tabAuto = { visible: false, opaque: false, leaving: false, fadeTimer: null, strip: false, row: false, width: 0, menu: null, rename: null, plus: false, agents: [], handle: cx.focus_handle() };
@@ -168,10 +168,10 @@ export function initTabAutoHide(view, cx) {
       if (state.plus && state.request === request) cx.notify();
     });
   };
-  state.wrapTab = (tab, item) => Popup.new(`tabs-item-${tab.id}`, item).flex_none().h_full().anchor("top_left")
+  state.wrapTab = (tab, item) => Popup.new(`tabs-item-${tab.id}`, item).flex_none().anchor("top_left")
     .when(state.menu?.tab.id === tab.id, el => el.content(contextMenu()))
     .when(state.rename?.tab.id === tab.id, el => el.content(renameMenu()));
-  state.wrapNew = button => Popup.new("tabs-new-popup", button).flex_none().h_full().anchor("top_right").when(state.plus, el => el.content(newMenu()));
+  state.wrapNew = button => Popup.new("tabs-new-popup", button).flex_none().anchor("top_right").when(state.plus, el => el.content(newMenu()));
   state.hover = (area, hovered, cx) => { state[area] = hovered; if (hovered) show(cx); else hide(); };
   state.hold = () => show(cx);
   state.release = () => { hide(); cx.notify(); };
@@ -192,12 +192,12 @@ export function renderTabAutoHide(view, row, block) {
       run("layout.resize", { id: block.id, px: height });
     }
   }
-  const strip = div().id("tabs-strip").w_full().h(STRIP_HEIGHT).bg(theme().chrome)
+  const strip = div().id("tabs-strip").w_full().h(STRIP_HEIGHT)
     .on_hover((hovered, cx) => state.hover("strip", hovered, cx))
     .on_size_change((size, cx) => { if (state.width !== size.width) { state.width = size.width; cx.notify(); } });
   const width = state.width;
   const painted = state.opaque || state.leaving;
-  const bar = row.id("tabs-revealed").h(TAB_BAR_HEIGHT).w(width).bg(theme().popover)
+  const bar = row.id("tabs-revealed").h(TAB_BAR_HEIGHT).w(width)
     .when(!painted, el => el.invisible())
     .on_hover((hovered, cx) => state.hover("row", hovered, cx));
   const paintWidth = painted ? width : 0, paintHeight = painted ? TAB_BAR_HEIGHT : 0;

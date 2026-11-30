@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { describe, expect, test } from 'vitest';
 import patches from '../../assets/look/patches.json' with { type: 'json' };
-import { applyLookPatches, type HerdrClones, type LookPatchSet } from '../look/patches.js';
+import { applyLookPatches, applyModPatches, selectLookPatches, type HerdrClones, type LookPatchSet } from '../look/patches.js';
 import { buildGlassLayout } from '../look/layout.js';
 import { createUiModules, createHostModule, tabBarHeight } from './strict-mod-api.mjs';
 
@@ -77,6 +77,17 @@ describe('Spider tabs against shipped Herdr 0.1.12', () => {
       await expect(applyLookPatches(changed, recognized as LookPatchSet)).rejects.toMatchObject({ code: 'patch-anchor-mismatch', message: expect.stringContaining('tabs:') });
       expect(changed).toEqual(before);
     }
+  });
+
+  test.each(['0.1.13', '0.1.16', '0.1.18'])('Herdr %s refuses a changed stock tab shape before writing anything', async version => {
+    const stock = await readFile(new URL(`./fixtures/herdr-${version}/mods/tabs/main.js`, import.meta.url), 'utf8');
+    const recipe = selectLookPatches(patches as LookPatchSet, version);
+    expect(applyModPatches({ 'main.js': stock }, recipe.mods.tabs)['main.js']).toContain('spider-look:tab-chip-fill');
+    const unknown = stock.replace('.h(29).px(10)', '.h(30).px(10)');
+    expect(unknown).not.toBe(stock);
+    const files = { 'main.js': unknown };
+    expect(() => applyModPatches(files, recipe.mods.tabs, 'tabs')).toThrow(/expected one anchor for tab-autohide-pill/);
+    expect(files).toEqual({ 'main.js': unknown });
   });
 
   test('patching the tabs clone is idempotent and detects later edits', async () => {

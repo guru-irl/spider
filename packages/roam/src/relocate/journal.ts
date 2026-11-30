@@ -99,7 +99,16 @@ export function parseCheckpoint(value: unknown): RelocateCheckpoint {
     if (installed.workspaceConfigChanges !== undefined) parseWorkspaceConfigChanges(installed.workspaceConfigChanges);
   }
   nullableText(c.terminal);
-  if (c.result !== null) { const r = object(c.result); const h = parseHome(r.home); parsePlacement(r.placement); nullableText(r.moveId); text(r.terminal); if (h.state !== "running" || h.sessionId !== p.source.sessionId || !["relocated", "already-home", "undone"].includes(r.disposition as string)) throw new Error("Invalid relocate result"); }
+  if (c.result !== null) {
+    const r = object(c.result), h = parseHome(r.home);
+    if (h.sessionId !== p.source.sessionId) throw new Error("Invalid relocate result");
+    if (h.state === "stopped") {
+      if (r.moveId !== p.moveId || h.moveId !== p.moveId || !["relocated", "undone"].includes(r.disposition as string)) throw new Error("Invalid relocate result");
+    } else {
+      parsePlacement(r.placement); nullableText(r.moveId); text(r.terminal);
+      if (h.state !== "running" || !["relocated", "already-home", "undone"].includes(r.disposition as string)) throw new Error("Invalid relocate result");
+    }
+  }
   return value as RelocateCheckpoint;
 }
 export function json(value: unknown): JsonObject { return JSON.parse(JSON.stringify(value)) as JsonObject; }

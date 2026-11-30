@@ -74,7 +74,7 @@ const HELP = `Usage: spider <command>
   spider roam intercom revoke <pair-id> [--fence-epoch <historical-epoch>] [--json]
   spider roam stop <session> [--now] [--json]
   spider roam start <session> [--json]
-  spider roam forget <machine> --confirm "destroyed <machine UUID or alias>"
+  spider roam forget <machine> --confirm "destroyed <machine UUID>"
   spider roam remove <alias> --from <uuid> [--operation-id <id>] [--yes] [--json]
   spider roam stores prune [--confirm]
   spider roam repo map <repo-key> <path>
@@ -313,7 +313,7 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
   if (publicInput) {
     const control = parsePublicControl(argv);
     const forgetWarning = (machine: string | null) =>
-      `Confirm the box is destroyed. If it can still run, stop its supervisor before reassigning any homes, or two copies can run. Forget records revocation. It does not change homes or restore files. Pass --confirm "destroyed ${machine ?? "<machine>"}" to proceed.`;
+      `Confirm the box is destroyed. If it can still run, stop its supervisor before reassigning any homes, or two copies can run. Forget records revocation. It does not change homes or restore files. Pass --confirm "destroyed ${machine ?? "<machine UUID>"}" to proceed.`;
     if (!control) {
       if (argv[0] === "roam" && argv[1] === "forget") {
         let machine: string | null = null;
@@ -365,7 +365,7 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
     if (control.kind === "forget" && publicConfig) {
       const machine = resolveControlMachine(control.machine, publicConfig);
       if (!machine || machine === publicConfig.hubMachineId) return emitOutcome(io, outcome(2, "machine-not-enrolled"), jsonOutput);
-      if (control.confirmation !== `destroyed ${machine}` && control.confirmation !== `destroyed ${control.machine}`) {
+      if (control.confirmation !== `destroyed ${machine}`) {
         io.err(`${forgetWarning(machine)}\n`);
         return emitOutcome(io, outcome(2, "destroyed-machine-confirmation-required"), jsonOutput);
       }

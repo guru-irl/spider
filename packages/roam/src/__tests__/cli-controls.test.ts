@@ -879,10 +879,10 @@ it.each([["roam", "forget", "box-1.invalid"], ["roam", "forget", "box-1.invalid"
   expect(f.calls).toEqual([]);
 }, 5000);
 
-it("normalizes an explicitly confirmed box alias to the enrolled UUID before forget", async () => {
+it("forgets a box selected by alias when the confirmation names its UUID", async () => {
   const f = await fixture(), file = join(f.root, "roam/config.json"), config = JSON.parse(readFileSync(file, "utf8"));
   config.peers[0].alias = "box-1.invalid"; writeFileSync(file, JSON.stringify(config), { mode: 0o600 });
-  expect(await f.invoke(["roam", "forget", "box-1.invalid", "--confirm", "destroyed box-1.invalid"])).toBe(0);
+  expect(await f.invoke(["roam", "forget", "box-1.invalid", "--confirm", `destroyed ${BOX}`])).toBe(0);
   expect(f.out.join("")).toMatch(/recorded revocation.*did not change.*homes or restore files/i);
   expect(f.calls).toEqual([]);
   const journal = openDb(join(f.root, "roam", "journal.db"), { fileMustExist: true });
@@ -897,7 +897,7 @@ it("disabled forget invokes only the confirmed typed port and returns its real p
     results: [{ sessionId: home.sessionId, code: 0, reason: "restored", home, presentation: "pending", repairCommand: null }] };
   const calls: Array<{ machine: string; confirmed: true }> = [];
   const runDisabledForget = async (input: { machine: string; confirmed: true }): Promise<typeof actual> => { calls.push(input); return actual; };
-  expect(await main(["roam", "forget", "box-1.invalid", "--confirm", "destroyed box-1.invalid", "--json"],
+  expect(await main(["roam", "forget", "box-1.invalid", "--confirm", `destroyed ${BOX}`, "--json"],
     { out: text => f.out.push(text), err: text => f.err.push(text) }, { runDisabledForget })).toBe(0);
   expect(calls).toEqual([{ machine: BOX, confirmed: true }]);
   expect(JSON.parse(f.out.join(""))).toEqual(actual);

@@ -49,7 +49,11 @@ export type ProvisionFailureReason = ReleaseReason | "consent-refused" | "legacy
 /** The pinned box returned a validated failed receipt for this release attempt. */
 export class VerifiedReleaseFailure extends Error {
   readonly code: ReleaseReason;
-  constructor(readonly reason: ReleaseReason) { super("Release installation failed"); this.code = reason; }
+  readonly reason: ReleaseReason;
+  constructor(reason: ReleaseReason) {
+    super("Release installation failed");
+    this.code = this.reason = reason;
+  }
 }
 export type ProvisionTerminalReceipt = { installOperationId: string } & (
   | { code: 0; reason: ProvisionSuccessReason; releaseHash: string; contextDigest: string }

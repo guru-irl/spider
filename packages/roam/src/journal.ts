@@ -3,7 +3,7 @@ import type { IntercomIntakeFence } from "@spider/intercom/protocol";
 import { isIntercomIntakeFence } from "../../intercom/src/broker/protocol";
 import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, parse, resolve } from "node:path";
-import { assertTestConfigPath, openDb, withRetry } from "@spider/db-core";
+import { assertTestConfigPath, openDb, openDbReadOnly, withRetry } from "@spider/db-core";
 import type { Db } from "@spider/db-core";
 import type { JsonObject, StoreKey } from "@spider/db-core/roam/types";
 import { storeScope } from "@spider/db-core/roam/codec";
@@ -39,13 +39,14 @@ function makeDirectoryPrivate(path: string): void {
   } finally { closeSync(fd); }
 }
 
-function checkSidecar(file: string): void {
+function checkSidecar(file: string, singleLink = false): boolean {
   let stat: ReturnType<typeof lstatSync>;
   try { stat = lstatSync(file); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; throw error; }
-  if (stat.isSymbolicLink()) throw unsafe();
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
+  if (stat.isSymbolicLink() || singleLink && stat.nlink !== 1) throw unsafe();
   checkOwned(stat, false);
   if (process.platform !== "win32" && (stat.mode & 0o7777) !== 0o600) throw unsafe();
+  return true;
 }
 
 function prepareFile(file: string): void {
@@ -109,6 +110,27 @@ function digest(operation: Operation): string {
   return createHash("sha256").update(input).digest("hex");
 }
 
+function checkPeerReservationDatabase(file: string): boolean {
+  assertTestConfigPath(file);
+  const exists = checkSidecar(file, true);
+  for (const suffix of ["-wal", "-shm", "-journal"]) {
+    if (checkSidecar(file + suffix, true) && !exists) throw unsafe();
+  }
+  return exists;
+}
+
+/** Each reservation callback uses this checked, private journal connection. */
+export function readPeerReservationDatabase<T>(file: string, read: (db: Db) => T): T | undefined {
+  if (!checkPeerReservationDatabase(file)) return undefined;
+  const db = openDbReadOnly(file);
+  if (!db) throw unsafe();
+  try { return db.raw.transaction(() => read(db)).deferred(); } finally { db.close(); }
+}
+export function withPeerReservationDatabase<T>(file: string, work: (db: Db) => T): T {
+  checkPeerReservationDatabase(file);
+  return withDatabase(file, work);
+}
+
 function parseResult(text: string): JsonObject {
   const value: unknown = JSON.parse(text);
   objectJson(value);
@@ -134,6 +156,28 @@ function provisionAction(db: Db, id: string, action: string): JsonObject | null 
   const rows = db.prepare("SELECT DISTINCT result_json FROM roam_operation_actions WHERE operation_id=? AND action=? LIMIT 2")
     .all(id, action) as { result_json: string }[];
   return rows.length === 0 ? undefined : rows.length === 1 ? decodeProvisionEvidence(rows[0].result_json) : null;
+}
+export interface ProvisionHistory {
+  kind: string; machineId: string; expectedEpoch: number | null; result: JsonObject | null;
+  actions: readonly { action: string; result: JsonObject }[];
+}
+/** Use the caller's transaction so the attempt and its actions have one snapshot. */
+export function readProvisionHistory(db: Db, id: string): ProvisionHistory | null {
+  const row = provisionRow(db, id);
+  if (!row) return null;
+  const invalid = () => new Error("provision-reservation-invalid");
+  if (!isMachineId(row.machine_id)) throw invalid();
+  const result = row.result_json === null ? null : decodeProvisionEvidence(row.result_json);
+  const actions = (db.prepare("SELECT action,result_json FROM roam_operation_actions WHERE operation_id=? ORDER BY seq LIMIT 257")
+    .all(id) as { action: string; result_json: string }[]).map(row => {
+      const decoded = decodeProvisionEvidence(row.result_json);
+      if (!decoded) throw invalid();
+      return { action: row.action, result: decoded };
+    });
+  const done = actions.filter(item => item.action === "done");
+  if (actions.length > 256 || row.result_json !== null && !result ||
+      (result ? row.completed_at === null || done.length !== 1 || canonical(done[0].result) !== canonical(result) : done.length !== 0)) throw invalid();
+  return { kind: row.kind, machineId: row.machine_id, expectedEpoch: row.expected_epoch, result, actions };
 }
 function provisionMarker(value: JsonObject | null | undefined, id: string):
     { installOperationId: string; releaseHash: string; contextDigest: string } | null {
@@ -208,7 +252,7 @@ export interface ArtifactJournal extends Journal {
   finishProvision(id: string, receipt: ProvisionTerminalReceipt): void;
   prune(now: number, retentionMs: number, retained?: (value: string) => boolean): string[];
 }
-type ReferenceRow = { operation_id: string; kind: string; result_json: string | null; references_json: string | null; released: number; completed_at: number | null };
+type ReferenceRow = { operation_id: string; machine_id: string; kind: string; result_json: string | null; references_json: string | null; released: number; completed_at: number | null };
 function rowReferences(db: Db, row: ReferenceRow): Set<string> {
   const refs = new Set<string>(row.references_json === null ? [] : JSON.parse(row.references_json) as string[]);
   for (const action of db.prepare("SELECT result_json FROM roam_operation_actions WHERE operation_id=?").all(row.operation_id) as { result_json: string }[])
@@ -224,10 +268,8 @@ export function releaseJournalArtifact(journal: Journal, value: string): void {
 // Keep its diagnostic separate from authoritative operation state.
 export const relocateStopCheckFailed = "relocate-stop-check-failed";
 
-/** A local operation journal. Each call closes its SQLite handle after commit. */
-export function openJournal(file: string): ArtifactJournal {
-  withDatabase(file, db => {
-    db.raw.transaction(() => db.exec(`
+function migrateJournal(db: Db): void {
+  db.exec(`
       CREATE TABLE IF NOT EXISTS roam_operations (
         operation_id TEXT PRIMARY KEY,
         machine_id TEXT NOT NULL,
@@ -254,17 +296,38 @@ export function openJournal(file: string): ArtifactJournal {
       CREATE TABLE IF NOT EXISTS roam_journal_sweep (
         id INTEGER PRIMARY KEY CHECK(id=1), completed_at INTEGER NOT NULL, operation_id TEXT NOT NULL
       );
-    `)).immediate();
-    db.raw.transaction(() => {
-      const columns = new Set((db.raw.pragma("table_info(roam_operations)") as { name: string }[]).map(row => row.name));
-      for (const [name, ddl] of [["references_json", "TEXT"], ["released", "INTEGER NOT NULL DEFAULT 0"], ["completed_at", "INTEGER"]])
-        if (!columns.has(name)) db.exec(`ALTER TABLE roam_operations ADD COLUMN ${name} ${ddl}`);
-      db.prepare("UPDATE roam_operations SET completed_at=? WHERE result_json IS NOT NULL AND completed_at IS NULL").run(Date.now());
-      db.exec("CREATE INDEX IF NOT EXISTS roam_operations_completed ON roam_operations(completed_at)");
-      db.exec("CREATE INDEX IF NOT EXISTS roam_operations_retention ON roam_operations(completed_at,operation_id)");
-      repairCompletedProvisions(db);
-    }).immediate();
-  });
+    `);
+  const columns = new Set((db.raw.pragma("table_info(roam_operations)") as { name: string }[]).map(row => row.name));
+  for (const [name, ddl] of [["references_json", "TEXT"], ["released", "INTEGER NOT NULL DEFAULT 0"], ["completed_at", "INTEGER"]])
+    if (!columns.has(name)) db.exec(`ALTER TABLE roam_operations ADD COLUMN ${name} ${ddl}`);
+  db.prepare("UPDATE roam_operations SET completed_at=? WHERE result_json IS NOT NULL AND completed_at IS NULL").run(Date.now());
+  db.exec("CREATE INDEX IF NOT EXISTS roam_operations_completed ON roam_operations(completed_at)");
+  db.exec("CREATE INDEX IF NOT EXISTS roam_operations_retention ON roam_operations(completed_at,operation_id)");
+  repairCompletedProvisions(db);
+}
+
+/** Set up reservation storage only for a hub writer, inside its short SQLite transaction. */
+export function migratePeerReservationTables(db: Db): void {
+  migrateJournal(db);
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS roam_peer_reservations (
+      alias_key TEXT PRIMARY KEY NOT NULL, machine_id TEXT NOT NULL UNIQUE,
+      operation_id TEXT NOT NULL UNIQUE, reservation_json TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS roam_peer_reservation_import (
+      id INTEGER PRIMARY KEY CHECK(id=1), hub_machine_id TEXT NOT NULL, legacy_digest TEXT
+    );
+    CREATE TABLE IF NOT EXISTS roam_provision_attempts (
+      operation_id TEXT PRIMARY KEY NOT NULL, install_operation_id TEXT NOT NULL UNIQUE,
+      alias TEXT NOT NULL, machine_id TEXT NOT NULL, mode TEXT NOT NULL CHECK(mode IN ('ordinary','enroll','rebind')),
+      CHECK(install_operation_id=operation_id || '-install')
+    );
+  `);
+}
+
+/** A local operation journal. Each call closes its SQLite handle after commit. */
+export function openJournal(file: string): ArtifactJournal {
+  withDatabase(file, db => db.raw.transaction(() => migrateJournal(db)).immediate());
   const referenceCheck = (): ((value: string) => boolean) => withDatabase(file, db => {
     if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='freeze_journal'").get() &&
         db.prepare("SELECT 1 FROM freeze_journal WHERE state IS NULL OR state NOT IN ('complete','aborted') LIMIT 1").get()) return () => true;
@@ -389,11 +452,15 @@ export function openJournal(file: string): ArtifactJournal {
         const last = rows.at(-1);
         if (last) db.prepare("INSERT INTO roam_journal_sweep VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET completed_at=excluded.completed_at,operation_id=excluded.operation_id")
           .run(last.completed_at, last.operation_id);
+        const reservation = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='roam_peer_reservations'").get()
+          ? db.prepare("SELECT 1 FROM roam_peer_reservations WHERE machine_id=? AND operation_id IN (?,?)") : null;
         for (const row of rows) {
+          const parentId = row.operation_id.endsWith("-install") ? row.operation_id.slice(0, -"-install".length) : null;
+          if (reservation?.get(row.machine_id, row.operation_id, parentId)) continue;
           // Destruction recovery receipts remain proof for old move reconciliation and same-ID retry.
           if (row.kind === "forget-machine" || row.kind === "restore-destroyed-home") continue;
-          if (row.kind === "provision" && row.operation_id.endsWith("-install") && db.prepare(`SELECT 1 FROM roam_operations
-            WHERE operation_id=? AND kind='provision-cli' AND result_json IS NULL`).get(row.operation_id.slice(0, -"-install".length))) continue;
+          if (row.kind === "provision" && parentId && db.prepare(`SELECT 1 FROM roam_operations
+            WHERE operation_id=? AND kind='provision-cli' AND result_json IS NULL`).get(parentId)) continue;
           const refs = rowReferences(db, row);
           if (artifactKinds.has(row.kind) && !row.released && refs.size) continue;
           const values = [row.operation_id, ...(row.result_json ? resultReferences(parseResult(row.result_json)) : [])];

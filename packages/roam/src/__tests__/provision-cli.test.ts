@@ -793,6 +793,41 @@ it.each([false, true])("closes a declined operation without letting a later yes 
   expect(f.journal.read("trial")).toEqual(before);
 });
 
+it.each([false, true])("prints a usable next step after declined provision (ordinary=%s)", async ordinary => {
+  const f = firstBoxFixture(ordinary), request = { ...f.request, operationId: "trial" };
+  const decline = { code: 1, reason: "consent-refused", repairCommand: null };
+  const abandonCommand = `spider roam provision ${request.target} --enroll --abandon`;
+  const checkHint = (output: string) => {
+    expect(output).toContain("without --operation-id");
+    expect(output).not.toContain("--operation-id trial");
+    if (ordinary) expect(output).not.toContain(abandonCommand);
+    else expect(output).toContain(abandonCommand);
+  };
+  await expect(f.run(request, { tty: true, ask: async () => "no" })).resolves.toMatchObject(decline);
+  checkHint(f.err.join(""));
+  const old = f.journal.read("trial"), previousMessages = f.err.length;
+  await expect(f.run({ ...request, release: undefined })).resolves.toMatchObject(decline);
+  checkHint(f.err.slice(previousMessages).join(""));
+  expect(f.remote.actions).toEqual([]);
+  const saved = ordinary ? null : await readFirstBoxReservation(f.root);
+  if (!ordinary) {
+    expect(saved).toMatchObject({ alias: request.target, operationId: "trial" });
+    await expect(f.abandon()).resolves.toBe(0);
+    expect(await readFirstBoxReservation(f.root)).toBeNull();
+  }
+  const next = await f.run({ ...request, operationId: undefined });
+  expect(next, f.err.join("")).toMatchObject({ code: 0, operationId: expect.any(String) });
+  expect(next.operationId).not.toBe(ordinary ? "trial-install" : "trial");
+  expect(f.journal.read("trial")).toEqual(old);
+  expect(f.remote.installs).toBe(1);
+  if (!ordinary) {
+    expect(next.value).toMatchObject({ installedCli: f.installedCli });
+    expect(readLocalIdentity(f.root).peers).toMatchObject([{ alias: request.target, machineId: f.remote.claimed }]);
+    expect(f.remote.claimed).not.toBe(saved?.machineId);
+    expect(f.remote.enabled).toBe(false);
+  }
+});
+
 it("finishes a known preflight refusal without creating a child operation", async () => {
   const f = firstBoxFixture(), request = { ...f.request, operationId: "trial" };
   f.remote.legacyPairs = "legacy-upgrade-blocked";

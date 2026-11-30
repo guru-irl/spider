@@ -6,7 +6,7 @@ import type { Peer, RoamConfig } from "../contracts";
 import { loadHerdrConfig } from "../host-config";
 import { isMachineId } from "../machine-id";
 
-export const V0_ROUTE_MAX_BYTES = 64 * 1024;
+export const V0_ROUTE_MAX_BYTES: number = 64 * 1024;
 interface V0RoutePeers {
   sendTo: readonly Peer[];
   acceptFrom: readonly RelayPeer[];

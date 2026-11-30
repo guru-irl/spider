@@ -17,14 +17,19 @@ export interface MoveProgress {
   sourceLabel: string;
   destinationLabel: string;
   startedAt: number | null;
+  /** Queued moves have no phase; active moves cannot be done. */
   phase: MovePhase | 'done' | null;
+  /** Null while queued. */
   phaseStartedAt: number | null;
+  /** Step and stepStartedAt are both absent while queued and otherwise appear together. */
   step?: string;
   stepStartedAt?: number;
   completedPhases: readonly MovePhase[];
+  /** Null while queued; otherwise null or a safe integer in [0, MOVE_ELAPSED_MS_LIMIT]. */
   elapsedMs: number | null;
   expectedDurationMs?: number;
   estimateSampleCount?: number;
+  /** Null while active or queued; paired with finishedAt when non-null. */
   outcome: 'relocated' | 'undone' | 'failed' | null;
   finishedAt?: number;
   reasonCode?: string;

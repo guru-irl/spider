@@ -18,6 +18,7 @@ import { invokeCli } from '../../../herdr/src/client/hc.js';
 import { invokeCli as invokeAppCli } from '../../../herdr/src/client/cli-transport.js';
 import { isCoreAvailable } from '../../../herdr/src/client/liveness.js';
 import { HerdrError, object } from '../../../herdr/src/client/parse.js';
+import { observeFeedWriter } from '../../../herdr/src/feed/writer.js';
 import type { CoreIdentity, HcClient, HerdrConfig, MachineName, Owner, OwnerPlacement, RunId, ConsoleId, TerminalAddress, TerminalHandle } from '../../../herdr/src/contracts.js';
 import { createPresentedAuxiliaryPanes } from '../../../herdr/src/panes/auxiliary.js';
 import { readAppPaneCapabilities } from '../../../herdr/src/panes/capabilities.js';
@@ -377,6 +378,26 @@ export function createPaneRuntime(input: {
       }
     },
     reconcileInventory: async inventory => { if (app) await reconcilePaneRegistrations({ store, localCoreId: (await identity()).coreId, rows: inventory.rows, nativePlacement: target => app.ownerPlacement(paneAddress(target.terminalId)).catch(() => null) }); },
+    async agentSessionEnded(presentation, terminalEnded) {
+      const target = presentation.target;
+      if (!target.sessionId || !target.generation) return terminalEnded;
+      if (!terminalEnded) {
+        if (target.alias !== null || target.coreId !== (await identity()).coreId) return false;
+        // A shell can outlive pi. A missing or live writer is not evidence of exit.
+        const writer = await observeFeedWriter(join(config.globalRoot, 'herdr'), target.sessionId);
+        if (writer.kind !== 'dead' || writer.generation !== target.generation) return false;
+      }
+      const db = openDbReadOnly(join(config.globalRoot, 'spider.db'), { busyTimeoutMs: 100 });
+      let home: { state?: string | null } | undefined;
+      try {
+        if (db?.prepare("SELECT 1 FROM sqlite_master WHERE name='session_homes'").get()) {
+          home = db.prepare('SELECT * FROM session_homes WHERE session_id=?').get(target.sessionId) as typeof home;
+        }
+      } finally { db?.close(); }
+      if (home?.state === 'moving') return false;
+      // The old move path has no moving home state. Its exact capture preserves the view for readiness.
+      return home?.state != null || !await readPaneHandoff(root, presentation);
+    },
     inventory: (machine, _signal, cursor) => inventory(machine, cursor), validateTarget,
     async closeSession(target, operationId) {
       const machine = await findMachine(target.coreId);

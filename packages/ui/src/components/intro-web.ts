@@ -58,7 +58,8 @@ const spinFrames: Animation = ({ spokes, innerRings, rim, finished }) => {
   const hold = (spider: Point, loose?: Strand) => {
     frames.push({ at: frames.length * FRAME_MS, strands: loose ? [...strands, loose] : [...strands], spider });
   };
-  for (const y of [3, 5, 9, 15, 23, HUB[1]]) {
+  // The lifted web hides dot rows 0-7, so the drop starts at row 9.
+  for (const y of [9, 12, 15, 19, 23, HUB[1]]) {
     const spider = [HUB[0], y] as const;
     hold(spider, silk(spider));
   }

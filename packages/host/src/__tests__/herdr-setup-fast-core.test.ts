@@ -50,6 +50,55 @@ test('the fast core transport matches the CLI for replies, remote files and erro
   expect(await h.remainingOwnedResources()).toEqual([]);
 });
 
+test('the fast core transport matches lifecycle replies and hinted errors', async () => {
+  const h = await createHerdrHarness('fake');
+  const processInvoke = transport.invokeCli;
+  let restore = () => {};
+  try {
+    await h.start();
+    const processCall = (argv: string[]) => processInvoke(h.hcBinary, argv, h.localEnv);
+    restore = installFastCoreTransport(h);
+    const fastCall = (argv: string[]) => transport.invokeCli(h.hcBinary, argv, h.localEnv);
+    const run = ['run', '--json', '--no-parent', '--', process.execPath, '-e', 'setInterval(() => {}, 1000)'];
+    const processRun = await processCall(run) as Record<string, unknown>;
+    const fastRun = await fastCall(run) as Record<string, unknown>;
+    const withoutGeneratedFields = ({ address: _address, pid: _pid, created_ms: _created, ...rest }: Record<string, unknown>) => rest;
+    expect(withoutGeneratedFields(fastRun)).toEqual(withoutGeneratedFields(processRun));
+    expect(processRun.address).toMatch(/^t\d+$/);
+    expect(fastRun.address).toMatch(/^t\d+$/);
+    expect(fastRun.address).not.toBe(processRun.address);
+    const a = processRun.address as string, b = fastRun.address as string;
+    for (const [command, options] of [
+      ['label', ['fixture=value', '--json']],
+      ['keep', ['--json']],
+      ['get', ['--json']],
+    ] as const) {
+      const processReply = await processCall([command, a, ...options]) as Record<string, unknown>;
+      const fastReply = await fastCall([command, b, ...options]) as Record<string, unknown>;
+      expect(withoutGeneratedFields(fastReply), command).toEqual(withoutGeneratedFields(processReply));
+      expect(fastReply.labels).toMatchObject({ fixture: 'value' });
+    }
+    for (const command of ['kill', 'rm']) {
+      expect(await fastCall([command, b, '--json']), command).toEqual(await processCall([command, a, '--json']));
+    }
+    await h.scenario({ steps: [{ argvPrefix: ['get', 't-hinted'], stderr: { error: { kind: 'blocked', message: 'Needs approval', hint: 'Review it' } }, exitCode: 7 }] });
+    const mapped = (call: (argv: string[]) => Promise<unknown>) => call(['get', 't-hinted', '--json']).then(
+      () => null, error => ({ code: error.code, message: error.message, details: error.details }),
+    );
+    const processError = await mapped(processCall);
+    expect(processError).toMatchObject({ code: 'blocked', message: 'Needs approval', details: { exitCode: 7, signal: null, hint: 'Review it', command: 'get', address: 't-hinted' } });
+    expect(await mapped(fastCall)).toEqual(processError);
+    const calls = await h.calls();
+    for (const command of ['run', 'label', 'keep', 'get', 'kill', 'rm']) {
+      expect(calls.some(call => call.argv[0] === command && 'pid' in call && call.pid === process.pid), command).toBe(true);
+      expect(calls.some(call => call.argv[0] === command && 'pid' in call && call.pid !== process.pid), command).toBe(true);
+    }
+  } finally {
+    try { restore(); } finally { await h.close(); }
+  }
+  expect(await h.remainingOwnedResources()).toEqual([]);
+});
+
 test('the fast core transport can be installed before the isolated cores start', async () => {
   const h = await createHerdrHarness('fake');
   let restore = () => {};

@@ -8,8 +8,15 @@ import type { InputBandHost } from "./index.js";
 type Entry = { type: "usage"; kind: "cache_warm"; provider: string; model: string; timestamp: string;
   usage: UsageTokens & { cost: { total: number } }; note?: string };
 type Notice = { component: Component; total: { cost: number }; note?: string };
+const PATCH = Symbol.for("spider.cache-warm.notice");
 type Mode = { chatContainer: Container; settingsManager: { getShowCacheMissNotices(): boolean };
-  cacheWarmingNotice?: Notice; addCacheWarmingUsage(entry: Entry): void; addMessageToChat(message: { role: string }, options?: unknown): void };
+  cacheWarmingNotice?: Notice; addCacheWarmingUsage(entry: Entry): void; addMessageToChat(message: { role: string }, options?: unknown): void; [PATCH]?: Slot };
+type Slot = {
+  nativeWarm: Mode["addCacheWarmingUsage"]; nativeMessage: Mode["addMessageToChat"];
+  wrappedWarm: Mode["addCacheWarmingUsage"]; wrappedMessage: Mode["addMessageToChat"];
+  warmAttached: boolean; messageAttached: boolean;
+  current?: { warm: Mode["addCacheWarmingUsage"]; message: Mode["addMessageToChat"] };
+};
 type Group = { spacer: Component; component: Component; count: number; aic: number | undefined; notes: string[] };
 type Detached = { spacer: Component; component: Component; next: Component | undefined };
 type View = { container: Container; children: Component[]; group?: Group; detached: Detached[] };
@@ -20,13 +27,39 @@ export function installCacheWarmNotice(host: InputBandHost, theme: () => Theme):
   const mode = host.InteractiveMode?.prototype as unknown as Mode | undefined;
   const { Spacer, Text } = host;
   if (!mode || !Spacer || !Text || typeof mode.addCacheWarmingUsage !== "function" || typeof mode.addMessageToChat !== "function") return () => {};
-  const nativeWarm = mode.addCacheWarmingUsage;
-  const nativeMessage = mode.addMessageToChat;
-  const source = Function.prototype.toString.call(nativeWarm);
-  if (!["this.settingsManager.getShowCacheMissNotices", "this.cacheWarmingNotice", "this.chatContainer.children.at(-1)",
-    "formatCacheWarmingUsage", "new Spacer(1)", "this.chatContainer.addChild"].every(part => source.includes(part)) ||
-    !Function.prototype.toString.call(nativeMessage).includes("UserMessageComponent")) return () => {};
-
+  let slot = Object.hasOwn(mode, PATCH) ? mode[PATCH] : undefined;
+  if (!slot) {
+    const nativeWarm = mode.addCacheWarmingUsage;
+    const nativeMessage = mode.addMessageToChat;
+    const source = Function.prototype.toString.call(nativeWarm);
+    if (!["this.settingsManager.getShowCacheMissNotices", "this.cacheWarmingNotice", "this.chatContainer.children.at(-1)",
+      "formatCacheWarmingUsage", "new Spacer(1)", "this.chatContainer.addChild"].every(part => source.includes(part)) ||
+      !Function.prototype.toString.call(nativeMessage).includes("UserMessageComponent")) return () => {};
+    const next: Slot = {
+      nativeWarm, nativeMessage, warmAttached: false, messageAttached: false,
+      wrappedWarm: function (this: Mode, entry) {
+        return (next.current?.warm ?? next.nativeWarm).call(this, entry);
+      },
+      wrappedMessage: function (this: Mode, message, options) {
+        return (next.current?.message ?? next.nativeMessage).call(this, message, options);
+      },
+    };
+    Object.defineProperty(mode, PATCH, { value: next, configurable: true });
+    slot = next;
+  }
+  const installed = slot;
+  if (!installed.warmAttached) {
+    installed.nativeWarm = mode.addCacheWarmingUsage;
+    mode.addCacheWarmingUsage = installed.wrappedWarm;
+    installed.warmAttached = true;
+  }
+  if (!installed.messageAttached) {
+    installed.nativeMessage = mode.addMessageToChat;
+    mode.addMessageToChat = installed.wrappedMessage;
+    installed.messageAttached = true;
+  }
+  const nativeWarm: Mode["addCacheWarmingUsage"] = function (this: Mode, entry) { return installed.nativeWarm.call(this, entry); };
+  const nativeMessage: Mode["addMessageToChat"] = function (this: Mode, message, options) { return installed.nativeMessage.call(this, message, options); };
   let active = true;
   const views = new Map<Mode, View>();
   const originals = new WeakMap<Component, Component["render"]>();
@@ -84,13 +117,23 @@ export function installCacheWarmNotice(host: InputBandHost, theme: () => Theme):
     }
     return nativeMessage.call(this, message, options);
   };
-  mode.addCacheWarmingUsage = wrapWarm;
-  mode.addMessageToChat = wrapMessage;
+  const current = { warm: wrapWarm, message: wrapMessage };
+  installed.current = current;
   return () => {
     if (!active) return;
     active = false;
-    if (mode.addCacheWarmingUsage === wrapWarm) mode.addCacheWarmingUsage = nativeWarm;
-    if (mode.addMessageToChat === wrapMessage) mode.addMessageToChat = nativeMessage;
+    if (installed.current === current) {
+      installed.current = undefined;
+      if (mode.addCacheWarmingUsage === installed.wrappedWarm) {
+        mode.addCacheWarmingUsage = installed.nativeWarm;
+        installed.warmAttached = false;
+      }
+      if (mode.addMessageToChat === installed.wrappedMessage) {
+        mode.addMessageToChat = installed.nativeMessage;
+        installed.messageAttached = false;
+      }
+      if (!installed.warmAttached && !installed.messageAttached) delete mode[PATCH];
+    }
     // Restore the original stock rows in their original positions when possible.
     for (const { container, children, detached } of views.values()) {
       if (container.children !== children) continue;

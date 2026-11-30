@@ -1,5 +1,5 @@
 import { stripTerminalSequences, visibleWidth, type TuiMouseEvent } from "@earendil-works/pi-tui";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { writeFileSync } from "node:fs";
 import type { ThemeAdapter } from "../agents/types.js";
 import { DecisionScreen, type DecisionId, type DecisionView } from "./decision-screen.js";
@@ -20,7 +20,10 @@ const peer: StatusView = {
 };
 const waiting = [{ id: "D1" as const, title: "Cache strategy" }, { id: "D2" as const, title: "Release timing" }];
 const cleanups: (() => void)[] = [];
-afterEach(() => { for (const dispose of cleanups.splice(0)) dispose(); });
+afterEach(() => {
+  for (const dispose of cleanups.splice(0)) dispose();
+  vi.useRealTimers();
+});
 
 function fixture(options: {
   reports?: readonly StatusView[];
@@ -178,6 +181,26 @@ it("scrolls long reports without moving the frame, and reveals waiting items by 
   expect(focused[0]).toBe(initial[0]);
   expect(focused.slice(-2).map(row => row.trim())).toEqual(["", footer]);
   expect(focused.join("\n")).toContain("▸ Release timing");
+});
+
+it("keeps the footer in place when the scrollbar hides on blank report rows", () => {
+  vi.useFakeTimers();
+  const first = { ...report, report: { ...report.report, now: [], next: [], risks: [] } };
+  const app = fixture({ height: 7 });
+  app.change([first, peer], []);
+  app.rows(60);
+  for (let step = 0; step < 3; step++) app.key("\x1b[B");
+
+  const visible = app.rows(60);
+  expect(visible[2]).toContain("Profiled the endpoint.");
+  expect(visible[4]).toMatch(/[│┃]$/u);
+  expect(visible.slice(-2).map(row => row.trim())).toEqual(["", "Esc close"]);
+
+  vi.advanceTimersByTime(1500);
+  const hidden = app.rows(60);
+  expect(hidden.findIndex(row => row.includes("Esc close"))).toBe(visible.findIndex(row => row.includes("Esc close")));
+  expect(hidden[2]).toContain("Profiled the endpoint.");
+  expect(hidden.slice(3, 6).map(row => row.trim())).toEqual(["", "", ""]);
 });
 
 it("captures the staged README decisions demo", () => {

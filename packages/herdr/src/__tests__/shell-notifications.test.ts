@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest';
 import * as data from '../../assets/mods/spider/data.js';
 import { italicName } from '../../assets/shared/italic.js';
 import { identityPill } from '../../assets/shared/look.js';
-import { parseFeed } from '../../assets/shared/feed.js';
+import { panelIpcArgv, parseFeed, parsePanelIpcArgv, parseSessionIpcReply } from '../../assets/shared/feed.js';
 import type { SessionFeed, SessionNeeds } from '../contracts.js';
 
 const now = 60_000;
@@ -107,17 +107,23 @@ function elements(root: any): any[] {
 }
 const textOf = (root: any) => elements(root).flatMap(node => (node.items ?? []).filter((item: unknown) => typeof item === 'string'));
 
-function views(ownerLabels: Record<string, string> = {}) {
+function views(ownerLabels: Record<string, string> = {}, withIpc = false) {
   const ui = createUiModules();
   const sessionFeeds = [feed('planner', { ...decision(40_000, 2), status: update }), feed('worker', decision(45_000))];
-  for (const feed of sessionFeeds) feed.updatedAt = Date.now();
+  for (const feed of sessionFeeds) {
+    feed.updatedAt = Date.now();
+    if (withIpc) feed.ipc = { address: `/fixture/${feed.sessionId}.sock`, capabilityFile: `/fixture/${feed.sessionId}.cap` };
+  }
   const stack = { id: 'panel-body', active: 'files', type: 'stack', children: [
     { id: 'files', content: { mod: 'files' } }, { id: 'changes', content: { mod: 'changes' } }, { id: 'spider', content: { mod: 'spider-panel' } },
   ] };
   const panel = { id: 'panel', hidden: true, children: [stack] }, layout = { id: 'root', children: [panel] };
   const storage = new Map<string, unknown>(), calls: unknown[] = [], ticks: { ms: number; tick: () => void }[] = [];
   const sources: { id: string; reads: number; closes: number }[] = [], requests = new Map<string, unknown>();
-  let fail = false, snapshot = sessionFeeds, config = { modId: 'spider-rail', feedRoot: '/fixture/feeds', cliPath: '/fixture/cli.mjs', nodePath: '/fixture/node', configPath: '/fixture/config.json', rail: true };
+  let fail = false, snapshot = sessionFeeds;
+  let checkIdentity = () => {};
+  let config = { modId: 'spider-rail', feedRoot: '/fixture/feeds', cliPath: '/fixture/cli.mjs', nodePath: '/fixture/node', configPath: '/fixture/config.json', rail: true,
+    labelContract: { labels: { ownerCore: 'spider.owner-core' }, kinds: { session: 'session' } } };
   const configFor = (id: string) => { config = { ...config, modId: id }; };
   const herdr = {
     props: () => config, shared: (key: string) => storage.get(key), setShared: (key: string, value: unknown) => { storage.set(key, value); calls.push(['shared', key, value]); },
@@ -128,7 +134,17 @@ function views(ownerLabels: Record<string, string> = {}) {
       if (command === 'layout.show') panel.hidden = false;
       if (command === 'layout.hide') panel.hidden = true;
     },
-    exec: async () => { throw new Error('Fixture did not expect a subprocess'); },
+    hc: async (args: string[]) => {
+      if (args.join(' ') !== 'server status --json') throw new Error('Unexpected identity query');
+      checkIdentity();
+      return { code: 0, stdout: JSON.stringify({ core: { id: 'core' } }) };
+    },
+    exec: async (command: string, args: string[]) => {
+      const parsed = parsePanelIpcArgv([command, ...args]);
+      if (!withIpc || !parsed || !['openStatus', 'openDecisions'].includes(parsed.request.op)) throw new Error('Unexpected IPC request');
+      calls.push(['ipc', parsed.descriptor.sessionId, parsed.request]);
+      return { code: 0, stdout: JSON.stringify({ ok: true, op: parsed.request.op }) };
+    },
     watchFolder() {
       let cancel!: () => void;
       const promise = new Promise<void>(resolve => { cancel = resolve; });
@@ -153,7 +169,7 @@ function views(ownerLabels: Record<string, string> = {}) {
     const path = new URL(`../../assets/mods/${name}/main.js`, import.meta.url);
     const source = readFileSync(path, 'utf8').replace(/^import .*;\s*$/gm, '').replace('export default class ', 'class ');
     const className = /class (\w+) extends View/.exec(source)![1];
-    const api = { ...ui['gpui-kit'], ...ui['gpui-base'], ...data, ...herdr, herdr, italicName, identityPill, createFeedReader, FEED_REFRESH_MS: 5000,
+    const api = { ...ui['gpui-kit'], ...ui['gpui-base'], ...data, ...herdr, herdr, italicName, identityPill, createFeedReader, FEED_REFRESH_MS: 5000, panelIpcArgv, parseSessionIpcReply,
       soundNotifications: () => [], observeNotificationSounds: () => undefined };
     const View = new Function('api', `const { ${Object.keys(api).join(', ')} } = api; ${source}; return ${className};`)(api);
     const view = initView(new View(), cx);
@@ -161,8 +177,10 @@ function views(ownerLabels: Record<string, string> = {}) {
     const byId = (id: string) => elements(render()).find(node => node.styles.id?.[0] === id);
     return { view, render, byId, click(id: string) { byId(id).events.on_click({}, cx); } };
   };
-  const drain = async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); };
-  return { load, cx, drain, storage, calls, ticks, sources, requests, setFailed(value: boolean) { fail = value; }, setFeeds(value: SessionFeed[]) { snapshot = value; } };
+  const drain = async () => { await new Promise<void>(resolve => setImmediate(resolve)); };
+  return { load, cx, drain, storage, calls, ticks, sources, requests, sessionFeeds,
+    onIdentityCheck(fn: () => void) { checkIdentity = fn; },
+    setFailed(value: boolean) { fail = value; }, setFeeds(value: SessionFeed[]) { snapshot = value; } };
 }
 
 it('renders the six square rail buttons and derives badges before the panel mounts', async () => {
@@ -288,4 +306,111 @@ it('marks a status timestamp seen only while the dock shows status rows', async 
   rail.click('rail-all'); tick();
   expect(s.storage.get(key)).toEqual([['planner', 55_000]]);
   await panel.view.close(); await rail.view.close();
+});
+
+const dock = 'spider.dock-view/work';
+const dismissed = 'spider.notifications.dismissed';
+const statusKey = '["status","planner",50000]';
+const decisionKey = '["decision","planner","d1"]';
+
+it('dismisses one row without opening it and drops it from the rail count', async () => {
+  const s = views({}, true), rail = s.load('spider-rail'), panel = s.load('spider'); await s.drain();
+  s.storage.set(dock, { view: 'notifications', filter: 'all' });
+  const close = panel.byId(`dismiss-notification-${statusKey}`);
+  expect(close?.styles.tooltip).toEqual(['Dismiss']);
+  close.events.on_key_down({ keystroke: { key: 'space' } }, s.cx);
+  await s.drain();
+  expect(s.storage.get(dismissed)).toEqual([statusKey]);
+  expect(panel.byId(`notification-${statusKey}`)).toBeUndefined();
+  expect(rail.byId('rail-status-count')).toBeUndefined();
+  expect(textOf(rail.byId('rail-all-count'))).toEqual(['2']);
+  expect(s.calls.filter(([op]: any) => op === 'pane.focus' || op === 'ipc')).toEqual([]);
+  expect(s.sessionFeeds[0]!.needs?.status).toEqual(update);
+  await panel.view.close(); await rail.view.close();
+});
+
+it('clears only the displayed filter and leaves open decisions intact', async () => {
+  const s = views(), rail = s.load('spider-rail'), panel = s.load('spider'); await s.drain();
+  s.storage.set(dock, { view: 'notifications', filter: 'decisions' });
+  const header = panel.byId('notifications-header');
+  expect(header.items.map((item: any) => item.styles.id?.[0]).slice(-2)).toEqual(['notifications-clear', 'panel-close']);
+  panel.click('notifications-clear');
+  expect(s.storage.get(dismissed)).toEqual(['["decision","worker","d1"]', decisionKey]);
+  expect(textOf(panel.byId('notifications-list'))).toContain('No open decisions in this space.');
+  expect(rail.byId('rail-decisions-count')).toBeUndefined();
+  expect(textOf(rail.byId('rail-all-count'))).toEqual(['1']);
+  expect(textOf(rail.byId('rail-status-count'))).toEqual(['1']);
+  expect(s.sessionFeeds.map(source => source.needs?.openDecisions)).toEqual([2, 1]);
+  await panel.view.close(); await rail.view.close();
+});
+
+it('keeps only the latest 512 dismissals and shows new occurrences after remount', async () => {
+  const s = views(), panel = s.load('spider'); await s.drain();
+  s.storage.set(dock, { view: 'notifications', filter: 'all' });
+  s.storage.set(dismissed, Array.from({ length: 512 }, (_, index) => `["status","other",${index}]`));
+  const clear = panel.byId('notifications-clear');
+  expect(clear?.events.on_click).toBeTypeOf('function');
+  clear.events.on_click({}, s.cx);
+  const stored = s.storage.get(dismissed) as string[];
+  expect(stored).toHaveLength(512);
+  expect(stored[0]).toBe('["status","other",3]');
+  expect(stored.slice(-3)).toEqual([statusKey, '["decision","worker","d1"]', decisionKey]);
+  await panel.view.close();
+
+  const remounted = s.load('spider'); await s.drain();
+  expect(textOf(remounted.byId('notifications-list'))).toContain('No notifications in this space.');
+  const replacement = feed('planner', { ...decision(51_000, 3), decision: { id: 'd2', at: 51_000, preview: 'A new choice' }, status: { at: 52_000, headline: 'A newer report' } });
+  replacement.updatedAt = Date.now();
+  s.setFeeds([replacement, s.sessionFeeds[1]!]); await remounted.view.reload(s.cx);
+  expect(textOf(remounted.byId('notifications-list'))).toEqual(expect.arrayContaining(['A new choice', 'A newer report']));
+  expect(remounted.byId('notification-["decision","worker","d1"]')).toBeUndefined();
+  await remounted.view.close();
+});
+
+it.each([
+  { key: statusKey, event: 'on_click', input: {}, op: 'openStatus' },
+  { key: decisionKey, event: 'on_key_down', input: { keystroke: { key: 'enter' } }, op: 'openDecisions' },
+  { key: decisionKey, event: 'on_key_down', input: { key: 'space' }, op: 'openDecisions' },
+])('focuses the owner terminal before $op via $event $input', async ({ key, event, input, op }) => {
+  const s = views({}, true), panel = s.load('spider'); await s.drain();
+  s.storage.set(dock, { view: 'notifications', filter: 'all' });
+  const body = panel.byId(`notification-body-${key}`);
+  expect(body?.events[event]).toBeTypeOf('function');
+  body.events[event](input, s.cx);
+  await s.drain();
+  expect(s.calls.slice(0, 2)).toEqual([['pane.focus', { terminal: 'planner' }], ['ipc', 'planner', { op, generation: 'g' }]]);
+  expect(s.storage.get('spider.notifications.statusSeen')).toEqual(op === 'openStatus' ? [['planner', 50_000]] : undefined);
+  expect(panel.byId(`notification-${key}`)).toBeDefined();
+  expect(s.storage.has(dismissed)).toBe(false);
+  await panel.view.close();
+});
+
+it.each(['before reload', 'during the identity check'])('does not focus or open when the generation changes %s', async when => {
+  const s = views({}, true), panel = s.load('spider'); await s.drain();
+  s.storage.set(dock, { view: 'notifications', filter: 'all' });
+  const body = panel.byId(`notification-body-${statusKey}`);
+  expect(body?.events.on_click).toBeTypeOf('function');
+  const replace = () => {
+    const [old, worker] = s.sessionFeeds as [SessionFeed, SessionFeed];
+    const generation = 'replacement' as SessionFeed['generation'];
+    s.setFeeds([{ ...old, generation, owner: { ...old.owner, generation } }, worker]);
+  };
+  if (when === 'before reload') replace();
+  else s.onIdentityCheck(replace);
+  body.events.on_click({}, s.cx);
+  await s.drain();
+  expect(s.calls).toEqual([]);
+  await panel.view.close();
+});
+
+it('leaves a row without an owner endpoint dismissible but not openable', async () => {
+  const s = views(), panel = s.load('spider'); await s.drain();
+  s.storage.set(dock, { view: 'notifications', filter: 'all' });
+  const body = panel.byId(`notification-body-${statusKey}`);
+  expect(body?.styles.tooltip).toEqual(['Owner unavailable']);
+  expect(body.events.on_click).toBeUndefined();
+  expect(body.styles.tab_index).toBeUndefined();
+  panel.click(`dismiss-notification-${statusKey}`);
+  expect(panel.byId(`notification-${statusKey}`)).toBeUndefined();
+  await panel.view.close();
 });

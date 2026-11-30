@@ -391,7 +391,8 @@ describe("relocate", () => {
     expect(s.effects).not.toContain("install-destination"); expect(s.effects).not.toContain("start-destination");
     expect(s.processes).toEqual(new Set([source]));
     expect(s.homesWritten).toHaveLength(2);
-    expect(s.refusedMoves.get("v0-move-1" as RelocateId)).toEqual(result.ok ? undefined : result.refusal);
+    // The rollback leaves the move open: relocating to the source finishes the undo.
+    expect(s.refusedMoves.size).toBe(0);
   });
 
   it("tells the user to close a blocked Mac pi before retrying commit", async () => {

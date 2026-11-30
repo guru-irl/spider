@@ -237,7 +237,10 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
           if (pending && pending.result === null) {
             if (pending.installed && sameHome(committedHome(pending.plan), home)) {
               recovery = { placement: pending.installed.placement, disposition: "relocated" };
-            } else if (pending.completed.includes("mark-moving") && sameHome(restoredHome(pending.plan), home)) {
+            } else if (sameHome(restoredHome(pending.plan), home)) {
+              // A mark-moving rollback restores the home but leaves its move open,
+              // because the source placement is not reactivated yet. Relocating to
+              // the source finishes that undo.
               recovery = { placement: pending.plan.sourcePlacement, disposition: "undone" };
             }
           }
@@ -366,8 +369,9 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
             // Its loop can reactivate on later sync if the source is unreachable.
             try { value(await ports.publishHome(restored, restored.machineId)); } catch { /* keep the original refusal */ }
           }
-          try { await ports.journal.refuse(plan.moveId, refusalForError(error)); }
-          catch { /* The restored home is authoritative. Keep the original refusal. */ }
+          // The move stays open: this rollback restores the home but does not
+          // reactivate the source placement. Relocating to the source finishes the
+          // undo and closes the move.
           throw error;
         }
         await complete(step, markTiming);

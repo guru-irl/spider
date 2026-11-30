@@ -285,7 +285,13 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
       reportSource(home.machineId);
       if (home.state !== "moving" && home.machineId === request.destinationMachine) {
         moveId = home.moveId;
-        if (home.state === "stopped") return stoppedReply(home, "already-home");
+        if (home.state === "stopped") {
+          const pending = await loadCheckpoint(home);
+          if (matchesRestored(pending, home)) {
+            await save({ ...pending, result: { moveId: pending.plan.moveId, home, disposition: "undone" } });
+          }
+          return stoppedReply(home, "already-home");
+        }
         const placement = initialPlacement ?? value(await ports.locate(home.machineId, request.sessionId));
         step = "commit-home";
         entering(step);

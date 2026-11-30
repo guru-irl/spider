@@ -23,7 +23,6 @@ test.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('production setup installs ta
   const result = await setupHerdr(f.request, f.parts);
   expect(result.writes).toContain(join(app, 'mods/spider-tabs/main.js'));
   const source = await readFile(join(app, 'mods/spider-tabs/main.js'), 'utf8');
-  expect(source).toContain('.size(TAB_BAR_HEIGHT)');
   expect(source).not.toContain('panelButton(');
   const icon = await readFile(join(app, 'mods/spider-tabs/spider.svg'), 'utf8');
   expect(icon).toContain('viewBox="0 0 56 56"');
@@ -31,12 +30,12 @@ test.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('production setup installs ta
   const layout = JSON.parse(await readFile(join(app, 'layouts/Spider.json'), 'utf8'));
   const work = layout.children.find((node: { id: string }) => node.id === 'work');
   const tabs = work?.children.find((node: { id: string }) => node.id === 'tabs');
-  expect(tabs).toMatchObject({ content: { mod: 'spider-tabs' } });
+  expect(tabs).toMatchObject({ size: { px: 6 }, content: { mod: 'spider-tabs', props: { autoHideTabs: true } } });
   const manifest = JSON.parse(await readFile(join(app, 'mods/spider-tabs/mod.json'), 'utf8'));
   expect(manifest.clonedFrom).toEqual({ name: 'tabs', version: '0.1.12' });
   const doctor = await f.ports.doctorParts(f.request);
   for (const item of ['clones', 'patch-version', 'layout-theme'] as const) expect((await doctor.inspect(item, f.request)).failures).toEqual([]);
-  await writeFile(join(app, 'mods/spider-tabs/main.js'), source.replace('.size(TAB_BAR_HEIGHT)', '.size(37)'));
+  await writeFile(join(app, 'mods/spider-tabs/main.js'), `${source}\n// Local edit\n`);
   expect((await doctor.inspect('clones', f.request)).failures).toEqual([expect.objectContaining({ code: 'installed-artifact-changed' })]);
   expect((await doctor.inspect('patch-version', f.request)).failures).toEqual([expect.objectContaining({ code: 'patch-marker-mismatch' })]);
   await writeFile(join(app, 'mods/spider-tabs/main.js'), source);

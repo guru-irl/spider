@@ -42,7 +42,7 @@ function fixture(version: SpacesAVersion, count: number, finished: number, prese
   const now = Date.now(), contract = HerdrLabelContract;
   const state: any = { agents: [], terminals: [], panes: [], spaces: [{ id: 'space', name: 'Work', tabs: [] }], feeds: [], errors: [],
     focus: { space: 'space', tab: 'tab0', pane: 'pane0', agent: 't0' }, machines: [{ name: null, layout: 'ready' }], inventory: [] };
-  let rendering = false, historyReads = 0, allHistoryReads = 0, notifications = 0, agentReads = 0, projections = 0, projectedFinished = 0, navigationProjections = 0;
+  let rendering = false, historyReads = 0, allHistoryReads = 0, notifications = 0, agentReads = 0, projections = 0, projectedFinished = 0, navigationProjections = 0, feedReads = 0;
   for (let i = 0; i < count; i++) {
     const address = `t${i}`, sessionId = `s${i}`, tab = `tab${i}`, pane = `pane${i}`, live = `live${i}`;
     const program = { key: 'agent', name: 'Agent', icon: null, agent: true };
@@ -79,11 +79,13 @@ function fixture(version: SpacesAVersion, count: number, finished: number, prese
     return new Function('div', 'h_flex', 'v_flex', `${source}; return { ${names} };`)(kit.div, base.h_flex, base.v_flex);
   };
   const moves = version === '0.1.18' && presented ? {
-    ...moveExports('shared/move-progress.js', 'createMoveDisplays, selectMoveRows'),
+    ...moveExports('shared/move-progress.js', 'createMoveDisplays, movePopupBounds, selectMoveRows'),
     ...moveExports('agents/move-rows.js', 'renderMoveRow, renderMoveStatus, withMoveDetail'),
   } : {};
   const palette = new Proxy({}, { get: () => '#808080' });
   const config = { modId: 'spider-agents', feedRoot: 'feeds', nodePath: 'node', cliPath: 'cli', labelContract: contract, ...(presented ? { paneServiceConfigured: true } : {}), retention: { completedRows: 50, completedHours: 24 } };
+  const openPopups = new Map<string, unknown>();
+  let overlaySequence = 0;
   const storage = new Map<string, string>(), storageWrites: [string, string][] = [];
   const host: Record<string, any> = {
     ...children, ...grouping, ...connections, ...consoleGroups, ...look, ...feed, ...navigation, ...paneServiceState, ...kit, ...base, ...moves, beginPresentationDrag,
@@ -94,14 +96,21 @@ function fixture(version: SpacesAVersion, count: number, finished: number, prese
       (state.paneRequests ??= []).push(request); return { status: 'complete' };
     },
     createFeedReader: () => ({ read: async () => {
+      feedReads++;
       if (state.throwFeed) throw new Error('read failed');
       return { feeds: state.feeds, errors: state.errors, moves: state.moves };
     }, stamps: () => new Map(state.feeds.map((item: any) => [item.sessionId, String(item.stamp ?? item.revision)])), close: async () => {} }),
-    initMoveMenu() {}, renderMoveMenu() {}, herdr: { checking: () => false }, props: () => config,
+    initMoveMenu() {}, renderMoveMenu() {}, herdr: { checking: () => false, settings: () => ({ zoom: 1 }) }, props: () => config,
     agents: () => { agentReads++; return structuredClone(state.agents); }, terminals: () => structuredClone(state.terminals), panes: () => structuredClone(state.panes), spaces: () => structuredClone(state.spaces), machines: () => structuredClone(state.machines),
     focused: () => structuredClone(state.focus), theme: () => palette, shared: (key: string) => sharedState.get(key) ?? null, setShared: (key: string, value: unknown) => sharedState.set(key, value), setAgentOrder() {},
-    layout: () => ({ id: 'sidebar', size: { px: state.sidebarWidth ?? 268 } }), window: () => ({ platform: 'macos' }),
-    run: (...args: unknown[]) => { runCalls.push(args); }, openOverlay() {}, closeOverlay() {}, nextCommand,
+    layout: () => ({ id: 'root', type: 'row', children: [
+      { id: 'sidebar', size: { px: state.sidebarWidth ?? 268 } },
+      { id: 'work', type: 'column', children: [{ id: 'work-body', type: 'row', children: [{ id: 'main' }] }] },
+    ] }), window: () => ({ platform: 'macos' }),
+    globalThis: { window: { viewport_size: () => ({ width: 1440, height: 900 }),
+      sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    } },
+    run: (...args: unknown[]) => { runCalls.push(args); }, openOverlay(spec: unknown) { const id = `overlay-${++overlaySequence}`; openPopups.set(id, spec); return id; }, closeOverlay(id: string) { openPopups.delete(id); }, nextCommand,
     watchFolder: () => {
       let fire!: () => void;
       const promise = new Promise<void>(resolve => { fire = resolve; });
@@ -122,7 +131,8 @@ function fixture(version: SpacesAVersion, count: number, finished: number, prese
   const render = () => { rendering = true; try { return view.render(cx); } finally { rendering = false; } };
   const text = (node: any): string[] => typeof node === 'string' ? [node] : node && typeof node === 'object' ? (node.items ?? []).flatMap(text) : [];
   return {
-    state, config, view, cx, watches, timers, flush, step, render, text, storage, storageWrites, sharedState, execCalls, runCalls,
+    state, config, view, cx, watches, timers, flush, step, render, text, storage, storageWrites, sharedState, execCalls, runCalls, openPopups,
+    get feedReads() { return feedReads; },
     get historyReads() { return historyReads; },
     get allHistoryReads() { return allHistoryReads; },
     get notifications() { return notifications; },
@@ -160,6 +170,53 @@ it('keeps one move row in the composed sidebar when the terminal exits or the si
     h.state.sidebarWidth = 120;
     expect(currentText()).toEqual(expect.arrayContaining(['spiderman', '◆', 'Starting · 12 s']));
     expect(currentText()).not.toContain('Saving the new session location');
+  } finally { await h.view.close(); }
+});
+
+it('polls the helper every five seconds when moves is empty and every second while a move is live', async () => {
+  let now = 1_000_000; vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const h = fixture('0.1.18', 1, 0, true); h.state.moves = {};
+  const tick = async () => { now += 1000; await h.timers.find(timer => timer.ms === 1000)!.callback(h.cx); await h.flush(); };
+  try {
+    await h.ready(); const before = h.feedReads, notices = h.notifications;
+    for (let i = 0; i < 4; i++) await tick();
+    expect(h.feedReads).toBe(before);
+    expect(h.notifications).toBe(notices);
+    h.state.moves = { s0: moveRecord({ sessionId: 's0', updatedAt: now, elapsedMs: 12_300 }) };
+    await tick();
+    expect(h.feedReads).toBe(before + 1);
+    await tick();
+    expect(h.feedReads).toBe(before + 2);
+    expect(h.text(h.render())).toContain('Copying · 12 s');
+    h.state.moves = {};
+    await tick();
+    expect(h.feedReads).toBe(before + 3);
+    expect(h.text(h.render())).not.toContain('Copying · 12 s');
+    for (let i = 0; i < 4; i++) await tick();
+    expect(h.feedReads).toBe(before + 3);
+    await tick();
+    expect(h.feedReads).toBe(before + 4);
+  } finally { await h.view.close(); }
+});
+
+it.each([['arrival', 'relocated'], ['already home', null]])('uses the fast cadence until the %s notice closes', async (_label, outcome) => {
+  const start = 1_000_000;
+  let now = start; vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const h = fixture('0.1.18', 1, 0, true);
+  h.state.moves = { s0: moveRecord({ sessionId: 's0', updatedAt: start, startedAt: start - 3000,
+    state: 'settled', outcome, ...(outcome ? { phase: 'done', finishedAt: start } : { phase: 'starting' }), phaseStartedAt: start,
+    step: undefined, stepStartedAt: undefined, availability: { state: 'running', machineLabel: 'Build box', homeEpoch: 5 } }) };
+  const tick = async () => { now += 1000; await h.timers.find(timer => timer.ms === 1000)!.callback(h.cx); await h.flush(); };
+  try {
+    await h.ready(); const before = h.feedReads;
+    for (let i = 0; i < 5; i++) await tick();
+    expect(h.openPopups.size).toBe(1);
+    expect(h.feedReads - before).toBe(5);
+    await tick();
+    expect(h.openPopups.size).toBe(0);
+    expect(h.feedReads - before).toBe(5);
+    for (let i = 0; i < 4; i++) await tick();
+    expect(h.feedReads - before).toBe(6);
   } finally { await h.view.close(); }
 });
 

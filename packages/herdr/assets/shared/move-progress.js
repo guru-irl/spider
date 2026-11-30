@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 export const MOVE_DISPLAYS_KEY = 'spider.move-displays';
+export const MOVE_POPUPS_KEY = 'spider.move-popups';
+const MOVE_MODEL_KEY = 'spider.move-model';
 const STALE_MS = 10_000;
 const ARRIVAL_MS = 6_000;
 const MAX_SESSIONS = 64;
@@ -20,6 +22,7 @@ const unknown = ['The move outcome could not be verified.', beforeOpening];
 
 // Only the reason code selects this copy. Never show a hub error or command.
 const reasonCopy = {
+  'presentation-failed': ({ platform }) => [null, `Couldn't open it in this tab. Press ${platform === 'macos' ? 'Cmd-P' : 'Ctrl-P'} and choose the session to open it.`],
   'invalid-arguments': () => ['This move request is invalid.', 'Choose the session and destination again.'],
   'mac-required': () => ['This move must start on the Mac hub.', 'Open the session menu there.'],
   'replication-disabled': () => ['Session moves are turned off.', 'Enable roaming on the Mac hub, then try again.'],
@@ -76,27 +79,36 @@ function namedOwner(record, name) {
   return name.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ').trim().slice(0, 100) || null;
 }
 
-function displayMove(record, name, now) {
+function displayMove(record, name, now, platform) {
   const { state, outcome, destinationLabel: destination, sourceLabel: source } = record;
   const route = `${source} → ${destination}`;
   const elapsed = record.elapsedMs === null ? null : `${Math.floor(record.elapsedMs / 1000)} s`;
   const timed = label => elapsed ? `${label} · ${elapsed}` : label;
   const base = { requestId: record.requestId, name: name ?? 'Session', route, elapsed };
   const notice = (kind, short, mark, [title, detail]) => ({ ...base, kind, short, paneLabel: short, mark, title, detail, tooltip: `${title} ${detail}` });
+  if (state === 'settled' && outcome === null) {
+    if (now >= record.updatedAt + ARRIVAL_MS) return null;
+    return { ...base, kind: 'already-home', elapsed: null, title: `${base.name} is already on ${destination}` };
+  }
   if (outcome === 'relocated') {
+    const title = timed(`${base.name} is now on ${destination}`);
+    if (record.presentation?.state === 'failed' && record.presentation.reasonCode === 'presentation-failed') {
+      const [, detail] = recovery({ reasonCode: record.presentation.reasonCode, platform }, unknown);
+      return { ...notice('reopen', destination, '✓', [title, detail]), paneLabel: `Now on ${destination}`,
+        arrivalMachine: destination, arrivalEpoch: record.availability?.homeEpoch, accent: ACCENT };
+    }
     if (now >= record.finishedAt + ARRIVAL_MS) return null;
     if (onMachine(record, destination, 'stopped')) {
       const [title, detail] = recovery(record, ['The session is stopped.', `Start it on ${destination} when ready.`]);
       return { ...notice('arrival', timed(`Moved to ${destination} · Stopped`), '✓', [title, detail]), paneLabel: `Moved to ${destination} · Stopped` };
     }
     if (!onMachine(record, destination, 'running')) return notice('arrival', `Moved to ${destination}`, '✓', [`Moved to ${destination}.`, checkLocation]);
-    const title = timed(`${name ?? 'Session'} is now on ${destination}`);
     return { ...base, kind: 'arrival', short: destination, paneLabel: `Now on ${destination}`, arrivalMachine: destination, arrivalEpoch: record.availability.homeEpoch, mark: '✓', title, tooltip: title, accent: ACCENT };
   }
   if (outcome === 'failed') return notice('failed', 'Move failed', 'ⓘ', recovery(record, unknown));
   if (outcome === 'undone') return notice('undone', 'Move undone', '↶', recovery(record, reasonCopy.undone(record)));
   if (state === 'interrupted') return notice('interrupted', 'Move interrupted', 'ⓘ', recovery(record, ['Move interrupted.', checkLocation]));
-  if (now - record.updatedAt >= STALE_MS) return notice('stale', 'Status unavailable', 'ⓘ', ['Move status unavailable.', checkLocation]);
+  if (state === 'active' && now - record.updatedAt >= STALE_MS) return notice('stale', 'Status unavailable', 'ⓘ', ['Move status unavailable.', checkLocation]);
   const short = state === 'queued' ? 'Waiting to move' : timed(phases[record.phase] ?? 'Moving');
   const checklist = Object.entries(phases).map(([phase, label]) => {
     const current = record.phase === phase, done = record.completedPhases.includes(phase) && !current;
@@ -107,71 +119,186 @@ function displayMove(record, name, now) {
     title: `Moving ${name ?? 'session'}`, tooltip: `${short} · ${route}`, checklist, stepDetail };
 }
 
-/** One owner for move presentation and overlays. Refreshes never reopen a dismissed request. */
-export function createMoveDisplays({ shared, setShared, openOverlay, closeOverlay }) {
-  const records = new Map(), retired = new Set();
-  let value = null, stamp = JSON.stringify(shared(MOVE_DISPLAYS_KEY) ?? null);
-  const removeOverlay = entry => {
-    if (entry.overlay) closeOverlay(entry.overlay);
-    entry.overlay = null;
+// The supported 0.1.18 look has fixed-pixel chrome around a flexible work body.
+// Match the native toast inset and gap inside the terminal's part of that layout.
+export function movePopupBounds(viewport, layout, zoom = 1) {
+  const child = (node, id) => node?.children?.find(item => item.id === id && !item.hidden);
+  const fixed = node => node ? Math.max(node.min ?? 0, Math.min(node.max ?? Infinity, node.size?.px ?? 0)) : 0;
+  const padding = (node, axis) => Array.isArray(node?.padding) ? node.padding[axis] : node?.padding ?? 0;
+  const separator = node => (node.gap ?? 0) + (node.divider?.width ?? 0);
+  const work = child(layout, 'work'), body = child(work, 'work-body');
+  if (!viewport || !child(body, 'main')) return null;
+  const sidebar = child(layout, 'sidebar'), panel = child(body, 'panel'), tabs = child(work, 'tabs'), status = child(work, 'status');
+  const x = 16 + padding(layout, 1) + padding(work, 1) + padding(body, 1);
+  const y = 16 + padding(layout, 0) + padding(work, 0) + padding(body, 0);
+  return {
+    left: (x + (sidebar ? fixed(sidebar) + separator(layout) : 0)) * zoom,
+    right: viewport.width - (x + (panel ? fixed(panel) + separator(body) : 0)) * zoom,
+    top: (y + (tabs ? fixed(tabs) + separator(work) : 0)) * zoom,
+    bottom: viewport.height - (y + (status ? fixed(status) + separator(work) : 0)) * zoom,
+    zoom,
   };
-  const publish = next => {
-    const key = JSON.stringify(next);
-    if (key !== stamp) { setShared(MOVE_DISPLAYS_KEY, next); stamp = key; }
+}
+
+const hidesRowOnDismiss = view => ['failed', 'undone', 'arrival', 'reopen'].includes(view?.kind);
+const showsResult = view => hidesRowOnDismiss(view) || view?.kind === 'already-home';
+
+/** A toast can close itself without touching a newer request for the same session. */
+export function dismissMoveToast(id, shared, setShared, closeOverlay) {
+  const popups = shared(MOVE_POPUPS_KEY);
+  if (popups && Object.hasOwn(popups, id)) {
+    delete popups[id];
+    setShared(MOVE_POPUPS_KEY, Object.keys(popups).length ? popups : null);
+  }
+  closeOverlay(id);
+}
+
+/** The latest request owns the row and pill. Its window has its own lifetime. */
+export function createMoveDisplays({ shared, setShared, openOverlay, closeOverlay, sessionStorage, getBounds, platform = () => 'macos' }) {
+  // Herdr reloads a view under the same policy, but starts a fresh JS object.
+  // Keep the model there in memory so overlay IDs can't survive an app restart.
+  let saved = sessionStorage?.getItem(MOVE_MODEL_KEY);
+  const restored = saved ? JSON.parse(saved) : {};
+  const records = new Map(restored.records), results = new Map(restored.results), retired = new Set(restored.retired);
+  let value = null, live = false;
+  let displayStamp = JSON.stringify(shared(MOVE_DISPLAYS_KEY) ?? null);
+  let popupStamp = JSON.stringify(shared(MOVE_POPUPS_KEY) ?? null);
+  const persist = () => {
+    if (!sessionStorage) return;
+    if (!records.size && !results.size && !retired.size) {
+      if (saved != null) { sessionStorage.removeItem(MOVE_MODEL_KEY); saved = null; }
+      return;
+    }
+    const next = JSON.stringify({ records: [...records], results: [...results], retired: [...retired] });
+    if (saved !== next) { sessionStorage.setItem(MOVE_MODEL_KEY, next); saved = next; }
+  };
+  const removeOverlay = entry => {
+    if (entry.popup) closeOverlay(entry.popup.id);
+    entry.popup = null;
+  };
+  const publish = (displays, popups) => {
+    const nextDisplay = JSON.stringify(displays), nextPopup = JSON.stringify(popups);
+    if (nextDisplay !== displayStamp) { setShared(MOVE_DISPLAYS_KEY, displays); displayStamp = nextDisplay; }
+    if (nextPopup !== popupStamp) { setShared(MOVE_POPUPS_KEY, popups); popupStamp = nextPopup; }
   };
   const tick = (now = Date.now()) => {
-    const displays = [], completed = [], unopened = [];
-    for (const [sessionId, entry] of records) {
-      const view = displayMove(entry.record, entry.name, now);
-      if (!view) {
-        if (entry.overlay) removeOverlay(entry);
-        if (entry.record.availability?.homeEpoch !== undefined) completed.push([sessionId, { kind: 'completed', homeEpoch: entry.record.availability.homeEpoch }]);
-        continue;
+    if (!records.size && !results.size && displayStamp === 'null' && popupStamp === 'null') {
+      live = false; persist(); return;
+    }
+    const currentPlatform = platform() ?? 'macos';
+    const previousPopups = shared(MOVE_POPUPS_KEY) ?? {};
+    const displays = [], completed = [], popups = [], unopened = [], occupied = [];
+    live = false;
+    const updatePopup = (entry, view) => {
+      if (!entry.popup) return;
+      if (!Object.hasOwn(previousPopups, entry.popup.id)) {
+        entry.popup = null;
+        entry.dismissed = true;
+      } else if (!view) removeOverlay(entry);
+      else {
+        if (view.kind === 'reopen') entry.shownReopen = true;
+        popups.push([entry.popup.id, view]);
+        occupied.push(entry.popup);
       }
-      displays.push([sessionId, view]);
-      if (!entry.opened) unopened.push([sessionId, entry]);
+    };
+    for (const [id, entry] of results) {
+      updatePopup(entry, displayMove(entry.record, entry.name, now, currentPlatform));
+      if (!entry.popup) results.delete(id);
     }
+    for (const [session, entry] of records) {
+      const view = displayMove(entry.record, entry.name, now, currentPlatform);
+      updatePopup(entry, view);
+      const inFlight = ['active', 'queued'].includes(entry.record.state);
+      const dismissed = entry.dismissed && !(view?.kind === 'reopen' && !entry.shownReopen);
+      if (inFlight || (!dismissed && ['arrival', 'already-home'].includes(view?.kind))) live = true;
+      if (!view || view.kind === 'already-home' || dismissed && hidesRowOnDismiss(view)) {
+        const homeEpoch = entry.record.availability?.homeEpoch;
+        if (homeEpoch !== undefined) completed.push([session, { kind: 'completed', homeEpoch }]);
+      } else displays.push([session, view]);
+      if (view && !entry.popup && (!entry.shown || view.kind === 'reopen' && !entry.shownReopen)) unopened.push([entry, view]);
+    }
+    const bounds = unopened.length ? getBounds?.() : null;
+    if (bounds) for (const [entry, view] of unopened) {
+      const { record: { sessionId, requestId } } = entry;
+      const { zoom } = bounds;
+      const width = Math.min(336, (bounds.right - bounds.left) / zoom);
+      const height = view.kind === 'already-home' ? 52 : showsResult(view) ? 96 : 152;
+      const gap = 8 * zoom;
+      let bottom = bounds.bottom;
+      for (const popup of [...occupied].sort((a, b) => b.bottom - a.bottom)) {
+        if (bottom - height * zoom >= popup.bottom + gap) break;
+        bottom = Math.min(bottom, popup.top - gap);
+      }
+      const at = { x: bounds.right - width * zoom, y: bottom - height * zoom };
+      if (width < 160 || at.y < bounds.top) continue;
+      const sessionKey = `spider-move:${sessionId}`;
+      // A repeated key replaces its window. Use a request suffix only if the
+      // previous result is still holding the session's remembered spot.
+      const key = occupied.some(popup => popup.key === sessionKey) ? `${sessionKey}:${requestId}` : sessionKey;
+      const id = openOverlay({ mod: 'spider-toast', kind: 'window', frame: 'none', key, at, width, height,
+        props: { moveDisplay: { sessionId, requestId, width } } });
+      entry.popup = { id, key, top: at.y, bottom };
+      entry.shown = true;
+      if (view.kind === 'reopen') entry.shownReopen = true;
+      popups.push([id, view]);
+      occupied.push(entry.popup);
+    }
+    live ||= popups.length > 0;
     value = displays.length ? Object.fromEntries(displays) : null;
-    publish(completed.length ? { ...value, ...Object.fromEntries(completed) } : value);
-    for (const [sessionId, entry] of unopened) {
-      // A regular notification is fixed-height and always expires in Herdr
-      // 0.1.18. A frame-free window fits the checklist and doesn't take focus.
-      entry.overlay = openOverlay({ mod: 'spider-toast', kind: 'window', frame: 'none', props: { moveDisplay: { sessionId, requestId: entry.record.requestId } } });
-      entry.opened = true;
-    }
+    publish(completed.length ? Object.fromEntries([...displays, ...completed]) : value,
+      popups.length ? Object.fromEntries(popups) : null);
+    persist();
   };
   return {
     value: () => value,
+    hasLive: () => live,
     observe(moves, feeds, now = Date.now()) {
-      if (moves) {
+      // The decoder leaves out a missing or malformed collection. Only a
+      // validated collection (including {}) is evidence a move disappeared.
+      if (moves != null) {
+        for (const [session, entry] of records) if (!Object.hasOwn(moves, session)) {
+          removeOverlay(entry); records.delete(session);
+        }
+        for (const [id, entry] of results) if (!Object.hasOwn(moves, entry.record.sessionId)) {
+          removeOverlay(entry); results.delete(id);
+        }
         const names = new Map(feeds.map(feed => [feed.sessionId, feed.owner.name]));
         for (const [session, incoming] of Object.entries(moves)) {
           const previous = records.get(session);
           const same = previous?.record.requestId === incoming.requestId;
           if (!same && retired.has(`${session}:${incoming.requestId}`)) continue;
-          // A newly selected request may have queued before the previous move's
-          // last heartbeat. Only compare revisions within the same request.
-          const record = same && incoming.revision <= previous.record.revision ? previous.record : incoming;
+          // Only compare revisions within the same request.
+          let record = same && incoming.revision <= previous.record.revision ? previous.record : incoming;
+          if (same && record.state === 'settled' && record.outcome === 'relocated') {
+            // Herdr's helper can attach a reopen receipt without a hub revision.
+            // A later poll that can't read it doesn't undo a known failure.
+            const presentation = previous.record.presentation ?? (record.revision === incoming.revision ? incoming.presentation : undefined);
+            if (presentation && presentation !== record.presentation) record = { ...record, presentation };
+          }
           if (previous && !same) {
-            retired.add(`${session}:${previous.record.requestId}`);
+            const id = `${session}:${previous.record.requestId}`;
+            retired.add(id);
             if (retired.size > MAX_RETIRED_REQUESTS) retired.delete(retired.values().next().value);
-            removeOverlay(previous);
+            if (previous.popup && showsResult(displayMove(previous.record, previous.name, now, platform() ?? 'macos'))) results.set(id, previous);
+            else removeOverlay(previous);
           }
           const name = namedOwner(record, names.get(session)) ?? previous?.name;
-          records.delete(session);
           records.set(session, { ...(same ? previous : {}), name, record });
         }
-        while (records.size > MAX_SESSIONS) {
-          const key = records.keys().next().value;
-          removeOverlay(records.get(key)); records.delete(key);
+        // The feed decoder caps the live sessions. Bound detached results too.
+        while (results.size > MAX_SESSIONS) {
+          const id = results.keys().next().value;
+          removeOverlay(results.get(id)); results.delete(id);
         }
       }
       tick(now);
     },
     tick,
     close() {
-      for (const entry of records.values()) removeOverlay(entry);
-      records.clear(); retired.clear(); value = null; publish(null);
+      for (const entry of [...records.values(), ...results.values()]) removeOverlay(entry);
+      records.clear(); results.clear(); retired.clear(); value = null; live = false;
+      sessionStorage?.removeItem(MOVE_MODEL_KEY);
+      publish(null, null);
     },
   };
 }

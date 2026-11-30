@@ -1053,25 +1053,25 @@
           "id": "b-move-imports",
           "file": "main.js",
           "anchor": "import { FEED_REFRESH_MS, createFeedReader, panelIpcArgv, parseSessionIpcReply } from \"./shared/feed.js\";",
-          "replacement": "import { FEED_REFRESH_MS, createFeedReader, panelIpcArgv, parseSessionIpcReply } from \"./shared/feed.js\";\nimport { createMoveDisplays, selectMoveRows } from \"./shared/move-progress.js\";\nimport { renderMoveRow, renderMoveStatus, withMoveDetail } from \"./move-rows.js\";\nconst MOVE_REFRESH_MS = 1000;"
+          "replacement": "import { FEED_REFRESH_MS, createFeedReader, panelIpcArgv, parseSessionIpcReply } from \"./shared/feed.js\";\nimport { createMoveDisplays, movePopupBounds, selectMoveRows } from \"./shared/move-progress.js\";\nimport { renderMoveRow, renderMoveStatus, withMoveDetail } from \"./move-rows.js\";\nconst MOVE_REFRESH_MS = 1000;\nconst moveFeedDue = view => Date.now() - (view.spiderReloadAt ?? -Infinity) >= (view.spiderMoveDisplays?.hasLive() ? MOVE_REFRESH_MS : FEED_REFRESH_MS);"
         },
         {
           "id": "b-move-feed-tick",
           "file": "main.js",
-          "anchor": "cx.timer.every(FEED_REFRESH_MS, cx => {\n        if (this.spiderClosed || this.spiderLoading) return;",
-          "replacement": "this.spiderMoveFeedTimer = cx.timer.every(MOVE_REFRESH_MS, cx => {\n        if (this.spiderClosed) return;\n        this.spiderMoveDisplays?.tick();\n        if (window()?.visible === false || this.spiderLoading) return;"
+          "anchor": "watchFeeds(cx);\n      cx.timer.every(FEED_REFRESH_MS, cx => {\n        if (this.spiderClosed || this.spiderLoading) return;",
+          "replacement": "this.spiderMoveDisplays = createMoveDisplays({ shared, setShared, openOverlay, closeOverlay, sessionStorage: globalThis.window.sessionStorage,\n        getBounds: () => movePopupBounds(globalThis.window.viewport_size(), layout(), herdr.settings().zoom), platform: () => window()?.platform });\n      this.spiderMoveDisplays.tick();\n      watchFeeds(cx);\n      this.spiderMoveFeedTimer = cx.timer.every(MOVE_REFRESH_MS, cx => {\n        if (this.spiderClosed) return;\n        this.spiderMoveDisplays.tick();\n        if (window()?.visible === false || this.spiderLoading || !moveFeedDue(this)) return;"
         },
         {
           "id": "b-move-feed-interval",
           "file": "main.js",
           "anchor": "Date.now() - (this.spiderReloadAt ?? -Infinity) < FEED_REFRESH_MS",
-          "replacement": "Date.now() - (this.spiderReloadAt ?? -Infinity) < (this.spiderMoveDisplays ? MOVE_REFRESH_MS : FEED_REFRESH_MS)"
+          "replacement": "!moveFeedDue(this)"
         },
         {
           "id": "b-move-feed-observe",
           "file": "main.js",
           "anchor": "this.spiderFeeds = loaded.feeds;",
-          "replacement": "this.spiderFeeds = loaded.feeds;\n      if (loaded.moves !== undefined) this.spiderMoveDisplays ??= createMoveDisplays({ shared, setShared, openOverlay, closeOverlay });\n      this.spiderMoveDisplays?.observe(loaded.moves, loaded.feeds);"
+          "replacement": "this.spiderFeeds = loaded.feeds;\n      this.spiderMoveDisplays?.observe(loaded.moves, loaded.feeds);"
         },
         {
           "id": "b-move-sidebar-compact",
@@ -1252,7 +1252,7 @@
       }
     },
     "0.1.18": {
-      "recordsHash": "9c5f0da12fbb57dc417dea8eb81a28e033098318f9b9811fc13274553f29c018",
+      "recordsHash": "4029c136afc1b0294d708480b7afcb8b1d4fbd64c3b7dfaf71c0fbe40046dd10",
       "inputHashes": {
         "agents/main.js": "2cc0a961a4bb55702a37fe3335275600a27cfdc471c97d4615cfcccfe9fdcd66",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
@@ -1275,7 +1275,7 @@
         "tabs/win-restore.svg": "69ccde33c78d83ce39972ef129e158dd09fb19d3002bd709047801802fbad51d"
       },
       "outputHashes": {
-        "agents/main.js": "f09b39cc83cad5fb0c4b47c4815f30035d5519565a9406c6b9404f7cfd00cb2d",
+        "agents/main.js": "f35a8bb903926ef210feb4a6ccbe7b70bda3497344b1ce1b23fea90eb5ea117e",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
         "menu/main.js": "1457bba3b42e5fc0c88dcc2a3df9ae8f00b56748357252f74823f8bb2c2e9389",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",

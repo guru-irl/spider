@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { openDbReadOnly } from '@spider/db-core';
+import type { CallWindow } from './relocate-calls.js';
 
 const steps = ['check', 'mark-moving', 'stop-source', 'pull-source', 'push-destination',
   'install-destination', 'commit-home', 'start-destination', 'confirm'] as const;
@@ -16,6 +17,34 @@ export function summarizeRelocateTiming(direction: RelocateMeasurement['directio
 export function formatRelocateTiming(measurement: RelocateMeasurement): string {
   const values = measurement.steps.map(({ step, elapsedMs }) => `${step}: ${typeof elapsedMs === 'number' ? `${elapsedMs.toFixed(2)}ms` : elapsedMs}`);
   return `R18 move ${measurement.direction} total=${measurement.totalMs.toFixed(2)}ms ${values.join(' ')} unattributed=${measurement.unattributedMs.toFixed(2)}ms`;
+}
+
+/** Read the wall-clock bounds for the already validated, completed move. */
+export function readRelocateCallWindows(file: string, moveId: string, timings: readonly RelocateTiming[]): CallWindow[] {
+  const db = openDbReadOnly(file);
+  if (!db) throw new Error(`Move timing journal is missing: ${file}`);
+  try {
+    const rows = db.prepare(`SELECT json_extract(result_json, '$.timing.step') AS step,
+      json_extract(result_json, '$.timing.startedAt') AS started_at,
+      json_extract(result_json, '$.timing.endedAt') AS ended_at,
+      json_type(result_json, '$.timing.startedAt') AS start_type,
+      json_type(result_json, '$.timing.endedAt') AS end_type
+      FROM roam_operation_actions WHERE operation_id = ? AND action = 'relocate-checkpoint'
+        AND json_type(result_json, '$.timing') = 'object' ORDER BY seq`).all(moveId) as
+      { step: unknown; started_at: unknown; ended_at: unknown; start_type: unknown; end_type: unknown }[];
+    const expected = timings.filter(timing => typeof timing.elapsedMs === 'number');
+    if (rows.length !== expected.length) throw new Error(`Missing call windows for ${moveId}`);
+    let index = 0;
+    return timings.map(timing => {
+      if (timing.elapsedMs === 'included in start') return { step: timing.step, startedAt: null, endedAt: null };
+      const row = rows[index++];
+      if (row.step !== timing.step || row.start_type !== 'integer' || row.end_type !== 'integer'
+        || typeof row.started_at !== 'number' || typeof row.ended_at !== 'number'
+        || !Number.isSafeInteger(row.started_at) || !Number.isSafeInteger(row.ended_at)
+        || row.started_at < 0 || row.ended_at < row.started_at) throw new Error(`Invalid call window for ${timing.step}`);
+      return { step: timing.step, startedAt: row.started_at, endedAt: row.ended_at };
+    });
+  } finally { db.close(); }
 }
 
 /** Read only a completed fresh move's journal; never infer missing step durations. */

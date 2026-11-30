@@ -12,7 +12,7 @@ import { registerScenarios, storyId, type ScenarioDefinition } from '../harness/
 import type { Suite } from '../harness/suite.js';
 
 async function roundTrip(suite: Suite): Promise<void> {
-  const started = Date.now(), fixture = await relocateFixture(suite);
+  const started = Date.now(), fixture = await relocateFixture(suite, { measureCalls: true });
   const { hub, box, original } = fixture, id = original.sessionId;
   try {
     expect(fixture.home()).toBeNull();

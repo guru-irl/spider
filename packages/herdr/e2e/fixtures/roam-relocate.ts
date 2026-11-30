@@ -3,6 +3,7 @@
 import { readFile, readlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { fileURLToPath } from 'node:url';
 import { expect } from 'vitest';
 import { openDb } from '@spider/db-core';
 import { processStartIdentity } from '../../src/jobs/handoff.js';
@@ -14,7 +15,9 @@ import type { Suite } from '../harness/suite.js';
 import { deadline, waitFor } from '../harness/wait.js';
 import { mark } from './child-scripts.js';
 import { assertNativeLaunch } from './relocate-assertions.js';
-import { formatRelocateTiming, readRelocateTimings, summarizeRelocateTiming, type RelocateMeasurement } from './relocate-timing.js';
+import { formatRelocateTiming, readRelocateCallWindows, readRelocateTimings, summarizeRelocateTiming, type RelocateMeasurement } from './relocate-timing.js';
+import { attributeRelocateCalls, formatRelocateCalls } from './relocate-calls.js';
+import { shellQuote } from './payloads/index.js';
 import { prepareRoamingFixture, type RoamingFixtureMachine as Machine } from './roam-setup.js';
 
 export interface RelocateOwner { pid: number; terminal: string; sessionId: string; file: string; cwd: string }
@@ -31,7 +34,7 @@ export interface RelocateFixture {
 }
 
 /** Start real packaged v0 services and a native Pi, but never create its session state. */
-export async function relocateFixture(suite: Suite, { hubCoreWrapper }: { hubCoreWrapper?: string } = {}): Promise<RelocateFixture> {
+export async function relocateFixture(suite: Suite, { hubCoreWrapper, measureCalls = false }: { hubCoreWrapper?: string; measureCalls?: boolean } = {}): Promise<RelocateFixture> {
   const cores = suite.cores;
   if (!cores || process.platform !== 'linux') throw new Error('v0 relocation needs the two owned Linux fixture cores');
   const source = await suite.project('relocate-source');
@@ -48,6 +51,16 @@ export async function relocateFixture(suite: Suite, { hubCoreWrapper }: { hubCor
   await git(source, ['commit', '-qm', 'fixture content']);
   await git(suite.root, ['clone', '-q', source, destination]);
 
+  let callLog: string | undefined;
+  if (measureCalls) {
+    if (hubCoreWrapper) throw new Error('call timing cannot replace another fixture wrapper');
+    callLog = suite.ownPath(join(suite.root, 'relocate-calls.jsonl'));
+    const wrapper = suite.ownPath(join(suite.root, 'bin', 'relocate-hc'));
+    const program = fileURLToPath(new URL('./roam-hc-calls.mjs', import.meta.url));
+    await writeFile(callLog, '', { mode: 0o600, flag: 'wx' });
+    await writeFile(wrapper, `#!/bin/sh\nexec ${shellQuote(process.execPath)} ${shellQuote(program)} ${shellQuote(cores.wrapper)} ${shellQuote(callLog)} "$@"\n`, { mode: 0o700, flag: 'wx' });
+    hubCoreWrapper = wrapper;
+  }
   const { hub, box, close } = await prepareRoamingFixture(suite, { source, destination, hubCoreWrapper });
   try {
     // No --session, ID, transcript, membership or home is provided here.
@@ -157,6 +170,13 @@ export async function relocateFixture(suite: Suite, { hubCoreWrapper }: { hubCor
         const measurement = summarizeRelocateTiming(timingDirection, value.moveId, totalMs, steps);
         console.log(formatRelocateTiming(measurement));
         await suite.evidence(`R18-move-${timingDirection}.json`, measurement);
+        if (callLog) {
+          const windows = readRelocateCallWindows(join(hub.root, 'roam', 'journal.db'), value.moveId, steps);
+          const callSteps = attributeRelocateCalls(callLog, windows);
+          if (!callSteps.some(step => step.counts.length)) throw new Error(`No instrumented calls for ${timingDirection} move`);
+          for (const step of callSteps) console.log(formatRelocateCalls(timingDirection, step));
+          await suite.evidence(`R18-move-calls-${timingDirection}.json`, { direction: timingDirection, moveId: value.moveId, steps: callSteps });
+        }
       }
       return { terminal: value.terminal, file: placement.file, cwd: placement.cwd };
     };

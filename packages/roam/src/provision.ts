@@ -183,7 +183,7 @@ async function provisionLocked(input: ProvisionRequest, ports: ProvisionPorts): 
       includeAuth: input.includeAuth, ...(input.replaceCorePin ? { replaceCorePin: true } : {}), requireDestinationAuth: input.requireDestinationAuth, selectedAuthSize, expectedAuthBytes: input.expectedAuthBytes, expectedFiles: input.expectedFiles, expectedSelectionDigest: input.expectedSelectionDigest, providers: [...input.confirmedProviders].sort(), piProviders: [...ports.source.piProviders].sort(), source: ports.source,
       destination: ports.destination, release: ports.release, limits: ports.limits, coreUnit })).digest("hex");
     const operation = { ...input.operation, args: { requestDigest: digest } };
-    const prior = ports.journal.begin(operation);
+    const prior = ports.beginInstall ? await ports.beginInstall(operation) : ports.journal.begin(operation);
     if (prior.kind === "done") {
       const saved = prior.result;
       if (saved?.code === 1 && saved.operationId === operationId && saved.value === null && isProvisionFailureReason(saved.reason)) {

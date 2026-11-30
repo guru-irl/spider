@@ -81,44 +81,43 @@ for (const version of ['0.1.13', '0.1.16', '0.1.18'] as const) {
     for (const marker of ['controlled-session-close', 'spider-header-name', 'style-2', 'a-pane-park']) expect(output.pane!['main.js']).toContain(`/* spider-look:${marker} */`);
   });
 
-  test.each([false, true])(`${version}: tab plus shows machines before new menu (autohide %s)`, autoHide => {
+  test.each([
+    { autoHide: false, remoteActive: false }, { autoHide: true, remoteActive: false },
+    { autoHide: false, remoteActive: true }, { autoHide: true, remoteActive: true },
+  ])(`${version}: tab plus opens the program menu immediately (autohide $autoHide, remote $remoteActive)`, ({ autoHide, remoteActive }) => {
     const h = environment(); h.state.props = { autoHideTabs: autoHide };
+    if (remoteActive) h.state.spaces = [{ ...h.state.spaces[0], active: false }, { id: 'box-2.invalid/s2', machine: remote.alias, active: true, tabs: [] }];
     const output = replaySpacesBRecipe(version, loadSpacesAFiles(version), fragments(version));
     const tabs = view(output.tabs!['main.js']!, 'Tabs', h.ports, inertCx);
     const root = tabs.render(inertCx); byId(root, 'tab-new').events.on_click({}, cx);
-    expect(h.calls.filter(c => c[0] === 'overlay').map(c => c[1].mod)).toEqual(['spider-machine-picker']);
-    expect(h.calls.find(c => c[0] === 'overlay')[1].props.continuation).toBe('menu');
-    expect(h.calls.filter(c => c[0] === 'run' || c[0] === 'oldMenu')).toEqual([]);
+    expect(h.calls.filter(c => ['overlay', 'run', 'request', 'oldMenu'].includes(c[0]))).toEqual(autoHide && !remoteActive
+      ? [['oldMenu']]
+      : [['overlay', { mod: 'spider-new-menu', kind: 'popup', width: 250, height: 512 }]]);
     if (version !== '0.1.13') expect(byId(root, 'tab-scroll').styles.track_scroll).toBeDefined();
   });
 
-  test(`${version}: header split buttons preserve their clicked anchor`, () => {
-    const h = environment(); h.state.props = { pane: 'pane-1' };
+  test.each([['r', 'right'], ['d', 'down']] as const)(`${version}: header split %s runs natively on the clicked pane`, (button, direction) => {
+    const h = environment(); h.state.props = { pane: 'pane-1' }; h.state.focus = { ...h.state.focus, pane: 'pane-other' };
     const output = replaySpacesBRecipe(version, loadSpacesAFiles(version), fragments(version));
     const pane = view(output.pane!['main.js']!, 'Pane', h.ports, inertCx); pane.hovered = true;
-    for (const [id, place] of [['ph-r-pane-1', 'right'], ['ph-d-pane-1', 'down']] as const) {
-      h.calls.length = 0; byId(pane.render(cx), id).events.on_click({}, cx);
-      expect(h.calls.filter(c => c[0] === 'overlay').map(c => c[1].mod)).toEqual(['spider-machine-picker']);
-      expect(h.calls.find(c => c[0] === 'overlay')[1].props.intent).toMatchObject({ place, anchor: { space: 's1', tab: 'tab-1', pane: 'pane-1' } });
-      expect(h.calls.filter(c => c[0] === 'run')).toEqual([]);
-    }
+    byId(pane.render(cx), `ph-${button}-pane-1`).events.on_click({}, cx);
+    expect(h.calls.filter(c => ['overlay', 'run', 'request'].includes(c[0]))).toEqual([['run', 'pane.split', { direction, pane: 'pane-1' }]]);
   });
 
-  test(`${version}: menu split and new-tab entries await a machine`, () => {
+  test.each([['Split right', 'right'], ['Split down', 'down']] as const)(`${version}: context menu %s runs natively`, (label, direction) => {
     const h = environment(); const output = replaySpacesBRecipe(version, loadSpacesAFiles(version), fragments(version));
     h.state.props = { tab: 'pane', target: { pane: 'pane-1', terminal: 't1' }, overlay: 'old' };
     const menu = view(output.menu!['main.js']!, 'Menu', h.ports, inertCx);
-    for (const [label, place] of [['Split right', 'right'], ['Split down', 'down']] as const) {
-      h.calls.length = 0;
-      flat(menu.render(cx)).find(node => /^mi-\d+$/.test(node.styles?.id?.[0]) && texts(node).includes(label)).events.on_click({}, cx);
-      expect(h.calls.filter(c => c[0] === 'overlay').map(c => c[1].mod)).toEqual(['spider-machine-picker']);
-      expect(h.calls.find(c => c[0] === 'overlay')[1].props.intent).toMatchObject({ place, anchor: { pane: 'pane-1' } });
-      expect(h.calls.filter(c => c[0] === 'run')).toEqual([]);
-    }
+    flat(menu.render(cx)).find(node => /^mi-\d+$/.test(node.styles?.id?.[0]) && texts(node).includes(label)).events.on_click({}, cx);
+    expect(h.calls).toEqual([['close', 'old'], ['run', 'pane.split', { direction, pane: 'pane-1' }]]);
+  });
+
+  test(`${version}: context menu New tab runs natively`, () => {
+    const h = environment(); const output = replaySpacesBRecipe(version, loadSpacesAFiles(version), fragments(version));
     h.state.props = { tab: 'tab', target: { id: 'tab-1', space: 's1' }, overlay: 'old' };
-    h.calls.length = 0; byId(menu.render(cx), 'mi-1').events.on_click({}, cx);
-    expect(h.calls.filter(c => c[0] === 'overlay').map(c => c[1].mod)).toEqual(['spider-machine-picker']);
-    expect(h.calls.filter(c => c[0] === 'run')).toEqual([]);
+    const menu = view(output.menu!['main.js']!, 'Menu', h.ports, inertCx);
+    byId(menu.render(cx), 'mi-1').events.on_click({}, cx);
+    expect(h.calls).toEqual([['close', 'old'], ['run', 'tab.new', { space: 's1' }]]);
   });
 
   test(`${version}: layout terminal block has no split action`, () => {
@@ -151,26 +150,16 @@ for (const version of ['0.1.13', '0.1.16', '0.1.18'] as const) {
     expect(h.calls.filter(c => c[0] === 'request' && c[1].op === 'open')).toHaveLength(1);
   });
 
-  test(`${version}: menu without a selection ticket opens a picker`, async () => {
+  test.each(['terminal', 'agent click', 'agent key'] as const)(`${version}: program menu opens %s locally even from a remote space`, async program => {
     const h = environment(); h.state.props = { overlay: 'menu' };
+    h.state.spaces = [{ ...h.state.spaces[0], active: false }, { id: 'box-2.invalid/s2', machine: remote.alias, active: true, tabs: [] }];
     const output = replaySpacesBRecipe(version, loadSpacesAFiles(version), fragments(version));
     const menu = view(output['new-menu']!['main.js']!, 'NewMenu', h.ports);
     await vi.waitFor(() => expect(byId(menu.render(), 'pi')).toBeDefined());
-    byId(menu.render(), 'terminal').events.on_click();
-    expect(h.calls.filter(c => c[0] === 'overlay').map(c => c[1].mod)).toEqual(['spider-machine-picker']);
-    expect(h.calls.filter(c => c[0] === 'run')).toEqual([]);
-  });
-
-  test(`${version}: direct new-menu keyboard agent selection opens a picker`, async () => {
-    const h = environment(); h.state.props = { overlay: 'menu' };
-    const output = replaySpacesBRecipe(version, loadSpacesAFiles(version), fragments(version));
-    const menu = view(output['new-menu']!['main.js']!, 'NewMenu', h.ports);
-    await vi.waitFor(() => expect(byId(menu.render(), 'pi')).toBeDefined());
-    menu.render().events.on_key_down({ key: '1', modifiers: {} });
-    const opened = h.calls.filter(c => c[0] === 'overlay');
-    expect(opened.map(c => c[1].mod)).toEqual(['spider-machine-picker']);
-    expect(opened[0][1].props.intent.program).toEqual({ kind: 'agent', key: 'pi' });
-    expect(h.calls.filter(c => c[0] === 'run')).toEqual([]);
+    if (program === 'agent key') menu.render().events.on_key_down({ key: '1', modifiers: {} });
+    else byId(menu.render(), program === 'terminal' ? 'terminal' : 'pi').events.on_click();
+    const args = program === 'terminal' ? { space: 's1' } : { name: 'Pi', space: 's1', argv: ['pi', '--local'] };
+    expect(h.calls).toEqual([['knownAgents', { on: null }], ['close', 'menu'], ['run', 'tab.new', args]]);
   });
 
   test(`${version}: expired menu selection cannot open or fall back to another picker`, async () => {

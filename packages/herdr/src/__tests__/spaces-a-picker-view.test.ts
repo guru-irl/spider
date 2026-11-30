@@ -673,49 +673,23 @@ it('surfaces an uncertain IPC result without retrying it', async () => {
   await h.view.close();
 });
 
-it('opens the machine picker in a local space after remote focus and keeps new space local', async () => {
-  const tab = host({ config: 'missing' }); await tab.view.ready;
-  tab.state.spaces = [{ ...localSpace, active: false }, { ...remoteSpace, active: true }]; tab.state.focus = { space: remoteSpace.id, tab: remoteSpace.tabs[0].id, pane: 'remote-pane' };
-  await tab.view.activate('new-tab');
-  expect(tab.calls.find(call => call[0] === 'openOverlay')?.[1]).toMatchObject({ mod: 'spider-machine-picker', props: { continuation: 'menu', intent: { space: 's1', place: 'tab', anchor: null } } });
-  expect(tab.calls.filter(call => call[0] === 'run' && call[1] === 'tab.new')).toEqual([]);
-  const space = host({ config: 'missing' }); await space.view.ready;
-  space.state.spaces = [{ ...localSpace, active: false }, { ...remoteSpace, active: true }]; space.state.focus = tab.state.focus;
-  await space.view.activate('new-space');
-  expect(space.calls).toContainEqual(['run', 'space.new', { machine: '' }]);
-});
-
-it('creates a local tab directly when the machine picker is absent', async () => {
-  const h = host({ config: 'missing', machinePicker: false }); await h.view.ready;
+it.each([true, false])('opens a local tab after remote focus without checking the machine picker (installed: %s)', async machinePicker => {
+  const h = host({ config: 'missing', machinePicker }); await h.view.ready;
   h.state.spaces = [{ ...localSpace, active: false }, { ...remoteSpace, active: true }];
   h.state.focus = { space: remoteSpace.id, tab: remoteSpace.tabs[0].id, pane: 'remote-pane' };
-  await h.view.activate('new-tab');
-  expect(h.calls).toContainEqual(['run', 'tab.new', { space: 's1' }]);
-  expect(h.calls.filter(call => call[0] === 'openOverlay')).toEqual([]);
-  expect(h.calls).toContainEqual(['closeOverlay', 'overlay']);
+  h.calls.length = 0;
+  const row = id(h.view.render(), 'pk-new-tab');
+  row.events.on_click({}, h.cx);
+  await h.state.closed;
+  expect(h.calls).toEqual([['run', 'tab.new', { space: 's1' }], ['closeOverlay', 'overlay']]);
 });
 
-it('does not open a tab if the picker closes or the local space disappears during the installation check', async () => {
-  for (const change of ['close', 'remove-space']) {
-    const h = host({ config: 'missing' }); await h.view.ready;
-    let finish!: (value: string | null) => void;
-    h.herdr.readTextFile = () => new Promise(resolve => { finish = resolve; });
-    const activation = h.view.activate('new-tab');
-    if (change === 'close') await h.view.close();
-    else h.state.spaces = [remoteSpace];
-    finish(null); await activation;
-    expect(h.calls.filter(call => call[0] === 'openOverlay' || call[0] === 'run' && call[1] === 'tab.new')).toEqual([]);
-    if (change === 'remove-space') { expect(h.view.problem).toBe('No local space is available'); await h.view.close(); }
-  }
-});
-
-it('reports an installation check error instead of assuming the picker is absent', async () => {
+it('opens a local space when focus is remote', async () => {
   const h = host({ config: 'missing' }); await h.view.ready;
-  h.herdr.readTextFile = async () => { throw new Error('Cannot read mod manifest'); };
-  await h.view.activate('new-tab');
-  expect(h.view.problem).toBe('Cannot read mod manifest');
-  expect(h.calls.filter(call => call[0] === 'openOverlay' || call[0] === 'run' && call[1] === 'tab.new')).toEqual([]);
-  await h.view.close();
+  h.state.spaces = [{ ...localSpace, active: false }, { ...remoteSpace, active: true }];
+  h.state.focus = { space: remoteSpace.id, tab: remoteSpace.tabs[0].id, pane: 'remote-pane' };
+  await h.view.activate('new-space');
+  expect(h.calls).toContainEqual(['run', 'space.new', { machine: '' }]);
 });
 
 it('disables new tab with a reason when no local space exists', async () => {

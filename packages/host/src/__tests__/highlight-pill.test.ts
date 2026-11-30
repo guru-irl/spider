@@ -11,9 +11,7 @@ describe("highlight pills", () => {
     const row = renderHighlightPill(theme, "#c792ea", "preference", "tint");
     expect(plain(row)).toBe(" preference ");
     expect(visibleWidth(row)).toBe(12);
-    expect(row).toContain("\x1b[38;2;199;146;234m");
-    expect(row).toContain("\x1b[48;2;56;45;66m");
-    expect(row).toContain("\x1b[1m preference \x1b[22m");
+    expect(row).toBe("\x1b[38;2;56;45;66m\x1b[48;2;199;146;234m\x1b[1m\x1b[7m preference \x1b[27m\x1b[22m\x1b[49m\x1b[39m");
   });
 
   it.each([
@@ -25,16 +23,18 @@ describe("highlight pills", () => {
     const row = renderHighlightPill(theme, color, label, "solid");
     expect(plain(row)).toBe(` ${label} `);
     expect(visibleWidth(row)).toBe(label.length + 2);
-    expect(row).toContain(`\x1b[48;2;${rgb}m`);
-    expect(row).toContain("\x1b[38;2;16;16;18m");
-    expect(row).toContain(`\x1b[1m ${label} \x1b[22m`);
+    expect(row).toBe(`\x1b[38;2;${rgb}m\x1b[48;2;16;16;18m\x1b[1m\x1b[7m ${label} \x1b[27m\x1b[22m\x1b[49m\x1b[39m`);
   });
 
   it.each(["muted", "gray"])("renders %s solid status as a gray background with theme text", color => {
     const row = renderHighlightPill(theme, color, "run", "solid");
     expect(plain(row)).toBe(" run ");
-    expect(row).toContain("\x1b[48;2;69;69;70m");
-    expect(row).toContain("\x1b[38;2;229;229;231m");
+    expect(row).toContain("\x1b[38;2;69;69;70m\x1b[48;2;229;229;231m\x1b[1m\x1b[7m run \x1b[27m");
+  });
+
+  it("keeps the entire label opaque even when its input contains style resets", () => {
+    const row = renderHighlightPill(theme, "success", "\x1b[31mex\x1b[0mi\x1b[27mt", "solid");
+    expect(row).toBe("\x1b[38;2;80;250;123m\x1b[48;2;16;16;18m\x1b[1m\x1b[7m exit \x1b[27m\x1b[22m\x1b[49m\x1b[39m");
   });
 
   it("counts terminal cells for wide labels", () => {

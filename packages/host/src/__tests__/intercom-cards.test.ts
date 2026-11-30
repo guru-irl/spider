@@ -379,7 +379,7 @@ it.each(["nerd", "text"] as const)("puts the %s intercom icon inside a themed ti
   const h = await fixture(style);
   const theme = accentFixtureTheme();
   const glyph = style === "nerd" ? "\uEFC0" : "◆";
-  const paint = { fg: parseColor("#101012"), bg: theme.colors.dim, bold: true };
+  const paint = { fg: theme.colors.dim, bg: parseColor("#101012"), bold: true, inverse: true };
   const tool = h.tools.find(tool => tool.name === "intercom");
   expect(call(tool, { action: "list" }, theme)).toContain(theme.style(`${glyph}  intercom `, paint));
   const render = h.renderers.get("intercom_message")!;

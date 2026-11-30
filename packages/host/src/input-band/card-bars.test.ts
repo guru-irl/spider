@@ -43,7 +43,7 @@ function update(component: ToolExecutionComponent, details: unknown, isError = f
 describe("solid tool title pills", () => {
   function expectTitle(rows: readonly string[], color: "dim" | "success" | "error" | "warning" | "accent", title: string) {
     check(rows, color);
-    const pill = theme.style(` ${title} `, { fg: parseColor("#101012"), bg: theme.colors[color], bold: true });
+    const pill = theme.style(` ${title} `, { fg: theme.colors[color], bg: parseColor("#101012"), bold: true, inverse: true });
     // The card reopens its own background immediately after the pill's reset.
     expect(rows.join("\n")).toContain(pill.slice(0, -"\x1b[39m".length));
   }

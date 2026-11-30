@@ -29,29 +29,75 @@ describe('relocation call attribution', () => {
   it('clips calls at step boundaries and excludes calls that only touch a boundary', () => {
     const result = attributeRelocateCalls(log([call(95, 100), call(98, 103), call(108, 112), call(120, 122)]), windows);
     expect(result).toEqual([
-      { step: 'check', counts: [{ subcommand: 'exec', command: '/usr/bin/env', kind: 'home', count: 2 }], callMs: 5, uncoveredMs: 5 },
-      { step: 'mark-moving', counts: [{ subcommand: 'exec', command: '/usr/bin/env', kind: 'home', count: 1 }], callMs: 2, uncoveredMs: 8 },
+      { step: 'check', counts: [{ subcommand: 'exec', command: '/usr/bin/env', kind: 'home', count: 2, durationMs: 5 }], callMs: 5, uncoveredMs: 5, startupMs: 0 },
+      { step: 'mark-moving', counts: [{ subcommand: 'exec', command: '/usr/bin/env', kind: 'home', count: 1, durationMs: 2 }], callMs: 2, uncoveredMs: 8, startupMs: 0 },
     ]);
   });
   it('sums overlapping calls but subtracts their union from the uncovered time', () => {
     const result = attributeRelocateCalls(log([call(101, 107), call(104, 109, 'exec', 'data')]), windows);
     expect(result[0]).toEqual({ step: 'check', counts: [
-      { subcommand: 'exec', command: '/usr/bin/env', kind: 'data', count: 1 },
-      { subcommand: 'exec', command: '/usr/bin/env', kind: 'home', count: 1 },
-    ], callMs: 11, uncoveredMs: 2 });
+      { subcommand: 'exec', command: '/usr/bin/env', kind: 'data', count: 1, durationMs: 5 },
+      { subcommand: 'exec', command: '/usr/bin/env', kind: 'home', count: 1, durationMs: 6 },
+    ], callMs: 11, uncoveredMs: 2, startupMs: 0 });
   });
   it('ignores a call outside every step and handles an empty log', () => {
-    const expected = windows.map(({ step }) => ({ step, counts: [], callMs: 0, uncoveredMs: 10 }));
+    const expected = windows.map(({ step }) => ({ step, counts: [], callMs: 0, uncoveredMs: 10, startupMs: 0 }));
     expect(attributeRelocateCalls(log([call(121, 130)]), windows)).toEqual(expected);
     expect(attributeRelocateCalls(log([]), windows)).toEqual(expected);
   });
   it('reports an untimed confirmation without inventing a window', () => {
     expect(attributeRelocateCalls(log([call(100, 102)]), [{ step: 'confirm', startedAt: null, endedAt: null }]))
-      .toEqual([{ step: 'confirm', counts: [], callMs: 0, uncoveredMs: null }]);
+      .toEqual([{ step: 'confirm', counts: [], callMs: 0, uncoveredMs: null, startupMs: 0 }]);
+  });
+  it('sums clipped overlapping durations by kind across a boundary', () => {
+    const result = attributeRelocateCalls(log([
+      call(98, 103), call(101, 107), call(104, 109, 'exec', 'data'), call(108, 112),
+    ]), windows);
+    expect(result).toEqual([
+      { step: 'check', counts: [
+        { subcommand: 'exec', command: '/usr/bin/env', kind: 'data', count: 1, durationMs: 5 },
+        { subcommand: 'exec', command: '/usr/bin/env', kind: 'home', count: 3, durationMs: 11 },
+      ], callMs: 16, uncoveredMs: 0, startupMs: 0 },
+      { step: 'mark-moving', counts: [
+        { subcommand: 'exec', command: '/usr/bin/env', kind: 'home', count: 1, durationMs: 2 },
+      ], callMs: 2, uncoveredMs: 8, startupMs: 0 },
+    ]);
+  });
+  it('keeps subcommands and remote commands in separate duration groups', () => {
+    const [row] = attributeRelocateCalls(log([
+      call(101, 104), { ...call(102, 106, 'exec', null), command: '/bin/cat' },
+      { ...call(104, 108, 'machine ls', null), command: null },
+      { ...call(106, 110, 'server status', null), command: null },
+    ]), windows);
+    expect(row.counts).toEqual([
+      { subcommand: 'exec', command: '/bin/cat', kind: null, count: 1, durationMs: 4 },
+      { subcommand: 'exec', command: '/usr/bin/env', kind: 'home', count: 1, durationMs: 3 },
+      { subcommand: 'machine ls', command: null, kind: null, count: 1, durationMs: 4 },
+      { subcommand: 'server status', command: null, kind: null, count: 1, durationMs: 4 },
+    ]);
+    expect(row.callMs).toBe(15);
+    expect(row.uncoveredMs).toBe(1);
+  });
+  it('sums startup for attributed calls and accepts old records without it', () => {
+    const [row] = attributeRelocateCalls(log([
+      { ...call(101, 103), startupMs: 2 }, call(105, 107), { ...call(108, 109), startupMs: 4 },
+      { ...call(120, 122), startupMs: 9 },
+    ]), windows);
+    expect(row.startupMs).toBe(6);
+    expect(row.uncoveredMs).toBe(5);
   });
   it('prints the same grouped counts and durations as the evidence', () => {
-    const [row] = attributeRelocateCalls(log([call(101, 107), call(104, 109, 'exec', 'data')]), windows);
-    expect(formatRelocateCalls('outward', row)).toBe('R18 calls outward check counts=[exec /usr/bin/env data=1, exec /usr/bin/env home=1] call=11ms uncovered=2ms');
+    const [row] = attributeRelocateCalls(log([
+      { ...call(101, 107), startupMs: 4 }, { ...call(104, 109, 'exec', 'data'), startupMs: 3 },
+    ]), windows);
+    expect(formatRelocateCalls('outward', row)).toBe('R18 calls outward check counts=[exec /usr/bin/env data=1/5ms, exec /usr/bin/env home=1/6ms] call=11ms uncovered=2ms startup=7ms');
+    const [untimed] = attributeRelocateCalls(log([]), [{ step: 'confirm', startedAt: null, endedAt: null }]);
+    expect(formatRelocateCalls('return', untimed)).toBe('R18 calls return confirm counts=[] call=0ms uncovered=included in start startup=0ms');
+  });
+  it('rejects invalid startup measurements', () => {
+    for (const startupMs of [-1, null, '2', 1.5]) {
+      expect(() => attributeRelocateCalls(log([{ ...call(101, 103), startupMs }]), windows)).toThrow('Invalid call log');
+    }
   });
   it('rejects malformed or partial log records without printing their contents', () => {
     const file = join(root(), 'bad.jsonl'); writeFileSync(file, '{"startedAt":');
@@ -74,8 +120,10 @@ describe('hc call wrapper', () => {
     const raw = readFileSync(file, 'utf8');
     expect(raw).not.toContain('fixture-private-value');
     const row = JSON.parse(raw);
-    expect(row).toEqual({ startedAt: expect.any(Number), endedAt: expect.any(Number), subcommand: 'exec', target: 'box.invalid', command: '/usr/bin/env', kind: 'home' });
+    expect(row).toEqual({ startedAt: expect.any(Number), endedAt: expect.any(Number), subcommand: 'exec', target: 'box.invalid', command: '/usr/bin/env', kind: 'home', startupMs: expect.any(Number) });
     expect(row.endedAt).toBeGreaterThanOrEqual(row.startedAt);
+    expect(Number.isSafeInteger(row.startupMs)).toBe(true);
+    expect(row.startupMs).toBeGreaterThan(0);
   });
   it('passes through non-agent calls without scanning their input for a kind', () => {
     const dir = root(), real = join(dir, 'real.mjs'), file = join(dir, 'calls.jsonl');
@@ -88,7 +136,7 @@ describe('hc call wrapper', () => {
     expect(result.status).toBe(0); expect(result.stdout).toBe(input); expect(result.stderr).toBe('ok');
     const raw = readFileSync(file, 'utf8');
     expect(raw).not.toContain('private-sentinel');
-    expect(JSON.parse(raw)).toMatchObject({ subcommand: 'file write', target: 'box.invalid', command: null, kind: null });
+    expect(JSON.parse(raw)).toMatchObject({ subcommand: 'file write', target: 'box.invalid', command: null, kind: null, startupMs: expect.any(Number) });
   });
   it('does not extract an unknown kind or one hidden after another field', () => {
     const dir = root(), real = join(dir, 'real.mjs'), file = join(dir, 'calls.jsonl');

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
+const startupMs = Math.round(process.uptime() * 1000);
 import { appendFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 
@@ -47,7 +48,7 @@ function finish(code, signal) {
   if (finished) return;
   finished = true;
   const endedAt = Date.now();
-  try { appendFileSync(log, JSON.stringify({ startedAt, endedAt, subcommand, target, command, kind }) + '\n', { mode: 0o600 }); }
+  try { appendFileSync(log, JSON.stringify({ startedAt, endedAt, subcommand, target, command, kind, startupMs }) + '\n', { mode: 0o600 }); }
   catch { /* Leave the CLI's exit unchanged. The reader detects a missing log. */ }
   if (signal) { process.removeAllListeners(signal); process.kill(process.pid, signal); }
   else process.exit(code ?? 1);

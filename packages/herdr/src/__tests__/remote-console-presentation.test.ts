@@ -6,7 +6,7 @@ import { readRetainedAgentConsole, ensureAgentConsole, openAgentConsoleView, ope
 import { encodeRuntimePublication, runRemoteConsole } from '../remote/runtime.js';
 import { openPaneConsole, stopPaneViewer, type PaneViewPorts } from '../../../host/src/herdr/pane-views.js';
 import { parsePaneTarget } from '../panes/codec.js';
-import type { AgentConsoleLaunch } from '../remote/console.js';
+import type { AgentConsoleLaunch, ConsoleViewClient } from '../remote/console.js';
 import type { HcClient, HcRunRequest, TerminalAddress, TerminalSummary, MachineName, Owner, JobPort, RunId } from '../contracts.js';
 import type { PaneTarget, PaneTerminalFacts } from '../panes/types.js';
 async function fixture() {
@@ -15,7 +15,7 @@ async function fixture() {
     terminal: { coreId: 'owner-core', terminalId: 't7', address: 'box-1.invalid/t7', socket: '/fixture/core.sock', sessionNamespace: 'fixture' } } as Owner;
   const on = 'box-2.invalid' as MachineName, core = 'console-core' as Owner['terminal']['coreId'];
   const launches: HcRunRequest[] = [], killed: TerminalAddress[] = [], files = new Map<string, Buffer>(), terminals = new Map<TerminalAddress, TerminalSummary>();
-  const hc: HcClient = {
+  const hc: ConsoleViewClient = {
     identity: async () => ({ coreId: core, socket: '/fixture/console.sock', sessionNamespace: 'fixture' }), caller: async () => { throw new Error('No caller lookup'); },
     machines: async () => [{ id: core, name: on, aliases: [], state: 'connected', sessionNamespace: 'fixture', runtime: null }],
     run: async request => { launches.push(request); const address = `${on}/t${launches.length}` as TerminalAddress;
@@ -26,6 +26,7 @@ async function fixture() {
     kill: async address => { killed.push(address); terminals.delete(address); }, rm: async address => { terminals.delete(address); }, read: async () => '',
     setLabels: async (address, labels) => { const terminal = await hc.get(address); terminal.labels = { ...terminal.labels, ...Object.fromEntries(Object.entries(labels).filter((e): e is [string,string] => e[1] !== null)) }; },
     fileRead: async (_on, file) => { const value = files.get(file); if (!value) throw Object.assign(new Error('missing'), { code: 'ENOENT' }); return value; }, fileWrite: async (_on, file, bytes) => { files.set(file, bytes); },
+    publishViewLease: async (_on, file, bytes) => { files.set(file, bytes); },
     events: () => ({ ready: Promise.resolve(), lookup: async address => terminals.get(address) ?? null, subscribe(listener) { listener({ type: 'snapshot', seq: 1, terminals: [...terminals.values()] }); return () => {}; }, dispose() {} }),
   };
   const request: AgentConsoleLaunch = { owner, on, target: { on, cwd: null, directory: root, commands: {}, environment: {}, nodePath: '/fixture/node', runtimePath: '/fixture/runtime.mjs', runtimeSha256: 'a'.repeat(64) }, source: { kind: 'code', language: 'shell', code: 'echo output' } };

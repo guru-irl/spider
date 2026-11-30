@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { PANE_LEASE_WRITER } from './pane-lease.js';
+import { CONSOLE_BINDING_WRITER, PANE_LEASE_WRITER } from './pane-lease.js';
 import { createArgvClient } from '../../../herdr/src/client/argv-client.js';
 import { join, basename } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -9,7 +9,7 @@ import { openDbReadOnly } from '@spider/db-core';
 import { HerdrError } from '../../../herdr/src/client/parse.js';
 import { invokeCli } from '../../../herdr/src/client/hc.js';
 import { paneId, parseConsoleId, parsePaneTerminal, parsePaneTarget } from '../../../herdr/src/panes/codec.js';
-import { createPaneConsoleDiscovery, readRetainedAgentConsole, openAgentConsoleView } from '../../../herdr/src/remote/console.js';
+import { createPaneConsoleDiscovery, readRetainedAgentConsole, openAgentConsoleView, type ConsoleViewClient } from '../../../herdr/src/remote/console.js';
 import { encodeRuntimePublication } from '../../../herdr/src/remote/runtime.js';
 import { runtimeInstallPath } from '../../../herdr/src/setup/installer.js';
 import { createViewerLauncher } from '../../../herdr/src/viewers/register.js';
@@ -75,10 +75,15 @@ export function createPaneSourceEffects(input: {
     if (matches.length !== 1) throw new HerdrError('machine-changed', 'Console machine is unavailable');
     return matches[0];
   };
-  const boundConsoleClient = (machine: HerdrConfig['machines'][number], coreId: string): HcClient => ({ ...hc,
+  const boundConsoleClient = (machine: HerdrConfig['machines'][number], coreId: string): ConsoleViewClient => ({ ...hc,
     async machines() { const selected = await configuredRoute(machine); if (selected.id !== coreId) throw new HerdrError('machine-changed', 'Console route changed'); return [{ ...selected, name: machine.name }]; },
     async run(value) { const selected = await configuredRoute(machine); if (selected.id !== coreId) throw new HerdrError('machine-changed', 'Console route changed'); return hc.run({ ...value, on: coreId as MachineName }); },
     fileRead: (_on, path) => hc.fileRead(coreId as MachineName, path), fileWrite: (_on, path, bytes) => hc.fileWrite(coreId as MachineName, path, bytes),
+    async publishViewLease(_on, file, bytes) {
+      const selected = await configuredRoute(machine); if (selected.id !== coreId) throw new HerdrError('machine-changed', 'Console route changed');
+      if (!machine.nodePath) throw new HerdrError('pane-node-unconfigured', 'Console Node executable is not configured');
+      await argv.exec(coreId, [machine.nodePath, '-e', CONSOLE_BINDING_WRITER, machine.runtime.directory, file], { timeoutMs: 5000, maxBytes: 1024, stdin: bytes });
+    },
   });
   const retainedConsoles = async (owner: Owner, scope?: { coreIds: readonly string[] } | { machineKey: string }) => {
     await currentOwner(owner);

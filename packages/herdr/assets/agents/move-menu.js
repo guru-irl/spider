@@ -239,7 +239,7 @@ export function renderMoveMenu(view, cx) {
   const scroll = list.w_full().overflow_y_scroll().when(Boolean(view.moveScroll), el => el.track_scroll(view.moveScroll));
   return root.child(v_flex().relative().flex_none().h(Math.min(380, height))
     .child(scroll.children(items.map(item => {
-      if (item.kind === 'separator') return div().mx(7).my(SEPARATOR_MARGIN).h(SEPARATOR_HEIGHT - 2 * SEPARATOR_MARGIN).flex_none().bg(t.border);
+      if (item.kind === 'separator') return div().mx(7).my(SEPARATOR_MARGIN).h(SEPARATOR_HEIGHT - 2 * SEPARATOR_MARGIN).flex_none().bg('#58585b');
       if (item.kind === 'heading') return div().h(HEADING_HEIGHT).flex_none().px(8).pb(3).flex().items_end().text_size(11).font_medium().text_color(t.muted).child(item.label);
       const index = selectable.indexOf(item);
       return h_flex().id(`move-${item.id}`).h(ROW_HEIGHT).flex_none().px(8).rounded(7).items_center().text_color(item.disabled ? t.dim : t.foreground)

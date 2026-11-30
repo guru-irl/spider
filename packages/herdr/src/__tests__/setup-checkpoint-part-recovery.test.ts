@@ -40,8 +40,8 @@ test.each(['upgrade undo', 'full rollback'])('%s restores the saved padding and 
   expect(nodes(installed).find(node => node.id === 'work-foot')).toBeUndefined();
   expect(nodes(installed).find(node => node.id === 'work-body')).toMatchObject({ padding: 0, gap: 6 });
   const main = nodes(installed).find(node => node.id === 'main');
-  expect(main.border).toEqual({ width: 0.5, color: '#38383a' });
-  expect(main.content.pane).toMatchObject({ gap: 0, radius: 0, border: { width: 0.5, color: '#38383a' }, focus: { width: 0.5, color: 'accent' } });
+  expect(main.border).toEqual({ width: 0.5, color: '#58585b' });
+  expect(main.content.pane).toMatchObject({ gap: 0, radius: 0, border: { width: 0.5, color: '#58585b' }, focus: { width: 0.5, color: 'accent' } });
   if (method === 'upgrade undo') await undoHerdrUpgrade(f.request, f.parts);
   else await rollbackHerdr(f.request, f.parts);
   expect(JSON.parse(await fs.readFile(f.paths.layout, 'utf8'))).toEqual(before);

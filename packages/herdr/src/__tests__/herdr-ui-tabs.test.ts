@@ -298,6 +298,7 @@ test.each(['   ', 'First', ' First '])('rename dismisses without sending the inv
 test('the plus menu holds the row open until it closes', async () => {
   vi.useFakeTimers(); const s = await scene(); s.enter(); s.event('tab-new', 'on_click', {}); s.leave();
   vi.advanceTimersByTime(2000); expect(s.byId('tabs-new-menu')).toBeDefined();
+  expect(nodes(s.byId('tabs-new-menu')).map(node => node.styles)).toContainEqual(expect.objectContaining({ h: [1], bg: ['#58585b'] }));
   s.event('tabs-new-menu', 'on_key_down', { key: 'escape', modifiers: {} });
   vi.advanceTimersByTime(300); expect(s.leaving()).toBe(true); vi.advanceTimersByTime(SLIDE); expect(s.full()).toBe(false);
 });

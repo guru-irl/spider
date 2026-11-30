@@ -354,7 +354,7 @@ it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s keeps 30 pt rows and 22 pt 
       expect.soft(slot && style(slot, 'justify_center')).toEqual([]);
     }
     expect.soft(style(all(root)[0]!, 'border_b')).toEqual([1]);
-    expect.soft(style(all(root)[0]!, 'border_color')).toEqual(['#38383a']);
+    expect.soft(style(all(root)[0]!, 'border_color')).toEqual(['#58585b']);
     expect.soft(text(root)).not.toContain('Spaces');
     const add = rows.find(row => row.id === 'space-new');
     expect.soft(style(add!, 'tooltip')).toEqual(['New space']);
@@ -430,7 +430,7 @@ it('shares the 44 pt brand and Settings icon slots and keeps the footer rule in 
     footer = true;
     const foot = all(new Chrome().render());
     expect.soft(style(foot[0]!, 'border_t')).toEqual([1]);
-    expect.soft(style(foot[0]!, 'border_color')).toEqual(['#38383a']);
+    expect.soft(style(foot[0]!, 'border_color')).toEqual(['#58585b']);
     const settings = foot.find(node => node.id === 'settings')!;
     const slot = settings.items.flatMap(all).find(node => style(node, 'w')?.[0] === 44);
     expect.soft(slot && style(slot, 'justify_center')).toEqual([]);

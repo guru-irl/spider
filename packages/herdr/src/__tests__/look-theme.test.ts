@@ -47,6 +47,13 @@ describe('glass themes and fonts', () => {
     expect(herdrTheme.colors.accent).toBe('#d9d9db');
     expect(rows.find(row => row.token === 'toolTitle')?.foreground).toBe('#f8f8f2');
   });
+  it('matches pi muted borders and the scrollbar track to the Herdr pane divider', async () => {
+    const { rows } = checkThemeContrast(await loadPiTheme());
+    expect(rows.find(row => row.token === 'border')?.foreground).toBe('#656567');
+    for (const token of ['borderMuted', 'scrollbarTrack']) {
+      expect(rows.find(row => row.token === token)?.foreground, token).toBe('#58585b');
+    }
+  });
   it('both themes preserve neutral backgrounds and readable pi roles', async () => {
     const theme = await loadPiTheme();
     const herdr = JSON.parse(await readFile(join(assets, 'themes/spider-glass.json'), 'utf8'));

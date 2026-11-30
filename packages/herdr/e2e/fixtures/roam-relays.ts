@@ -62,7 +62,7 @@ function checked(result: HcResult, what: string): Record<string, unknown> {
   return result.json as Record<string, unknown>;
 }
 
-export async function extraCore(suite: Suite, namespace: 'b' | 'c', side: 'relay-target' | 'relay-backup' | 'direct-target'): Promise<V0FixtureCore> {
+export async function extraCore(suite: Suite, namespace: 'b' | 'c', side: 'relay-target' | 'relay-backup' | 'direct-target' | 'box-b' | 'box-next'): Promise<V0FixtureCore> {
   const cores = suite.cores!;
   const env: Record<string, string> = { ...cores.dest.env, HC_SESSION: namespace, HOME: suite.ownPath(join(suite.root, `h${namespace}`)),
     TMPDIR: suite.ownPath(join(suite.root, `t${namespace}`)), XDG_CONFIG_HOME: suite.ownPath(join(suite.root, `c${namespace}`)) };

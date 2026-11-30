@@ -379,6 +379,17 @@ describe('runner boundary and report', () => {
     expect(selectScenarios(definitions, options).map(({ id, tiers }: { id: string; tiers: string[] }) => ({ id, tiers })))
       .toEqual([{ id: 'R22', tiers: ['headless'] }]);
   });
+  it('discovers and selects R23 explicitly as one serial headless story', async () => {
+    const options = parseOptions(['--tier', 'headless', '--story', 'R23'], {});
+    expect(options.ids).toEqual(['R23']);
+    expect(storyWorkers(options)).toBe(1);
+    expect(Object.values(profileIds).flat()).not.toContain('R23');
+    expect(parseOptions(['--tier', 'headless', '--task', 'roam'], {}).ids).not.toContain('R23');
+    // @ts-ignore Vite provides import.meta.glob during test transformation.
+    const definitions = await discoverScenarios(import.meta.glob('./roam-multi-box.test.ts'));
+    expect(selectScenarios(definitions, options).map(({ id, tiers }: { id: string; tiers: string[] }) => ({ id, tiers })))
+      .toEqual([{ id: 'R23', tiers: ['headless'] }]);
+  });
   it('pins the Linux release and selects registered headless stories for CI', async () => {
     const file = resolve('packages/herdr/e2e/controls/ci-stories.json');
     expect(existsSync(file)).toBe(true);
@@ -593,11 +604,12 @@ describe('runner boundary and report', () => {
       { id: 'S54', tier: 'ci', result: 'blocked', evidence: 'S54.json', reason: 'native-input' },
       { id: 'S55', tier: 'ci', result: 'failed', evidence: 'S55.json', reason: 'cleanup failed' },
     ]);
-    expect(matrix).toHaveLength(75);
+    expect(matrix).toHaveLength(76);
     expect(matrix.find((x: { id: string }) => x.id === 'R14').result).toBe('not exercised');
     expect(matrix.find((x: { id: string }) => x.id === 'R18').result).toBe('not exercised');
     expect(matrix.find((x: { id: string }) => x.id === 'R20').result).toBe('not exercised');
     expect(matrix.find((x: { id: string }) => x.id === 'R22').result).toBe('not exercised');
+    expect(matrix.find((x: { id: string }) => x.id === 'R23').result).toBe('not exercised');
     expect(matrix.find((x: { id: string }) => x.id === 'S01').result).toBe('not exercised');
     expect(matrix.find((x: { id: string }) => x.id === 'S56').result).toBe('failed');
     expect(complete(matrix, ['S52'])).toBe(true);

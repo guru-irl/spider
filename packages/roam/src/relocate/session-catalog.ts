@@ -6,7 +6,9 @@ import { listStoreKeys } from "../store-inventory";
 import { readManagedHome } from "./home";
 import type { SessionId } from "./types";
 
-/** A stale registration can outlive its checkout. Unsafe paths still throw. */
+/** A stale registration can outlive its checkout. Unsafe paths still throw.
+ * Opening a closed WAL-mode store read-only can create -wal and -shm files.
+ */
 export function readAvailableProjectDb<T>(file: string, read: (db: Db) => T): T | undefined {
   let db: Db | undefined;
   try {

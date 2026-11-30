@@ -300,6 +300,7 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
         step = "commit-home";
         if (restored.state === "stopped") {
           await cas(home, restored);
+          await save({ ...checkpoint, result: { moveId: plan.moveId, home: restored, disposition: "undone" } });
           return stoppedReply(restored, "undone");
         }
         value(await ports.activate(restored, plan.sourcePlacement));
@@ -371,15 +372,16 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
       const commitTiming = beginTiming(step);
       if (committed.state === "stopped" || hold) {
         const stopped: StoppedHome = { ...committed, state: "stopped" };
+        const result = { moveId: plan.moveId, home: stopped, disposition: "relocated" as const };
         try { await cas(moving, stopped, hold && { hold, placement: installed.placement }); }
         catch (error) {
           // The CAS read-back can prove commit even when its reply is lost.
           if (home && sameHome(home, stopped)) {
-            try { await complete(step, commitTiming); } catch { /* Keep the original refusal. */ }
+            try { await complete(step, commitTiming, { result }); } catch { /* Keep the original refusal. */ }
           }
           throw error;
         }
-        await complete(step, commitTiming);
+        await complete(step, commitTiming, { result });
         return stoppedReply(stopped, "relocated");
       }
       await cas(moving, committed);

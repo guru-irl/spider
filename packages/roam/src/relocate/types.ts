@@ -109,6 +109,11 @@ export interface RelocateSuccess {
   // lane 3: move-10
   localPid?: number;
 }
+export interface StoppedRelocateResult {
+  moveId: RelocateId;
+  home: StoppedHome;
+  disposition: "relocated" | "undone";
+}
 export type RelocateOutcome =
   | { ok: true; value: RelocateSuccess }
   | { ok: false; refusal: V0Refusal; step: RelocateStep; home: RelocateHome | null; moveId: RelocateId | null };
@@ -119,7 +124,7 @@ export interface RelocateCheckpoint {
   captured: CapturedSession | null;
   installed: InstalledSession | null;
   terminal: string | null;
-  result: RelocateSuccess | null;
+  result: RelocateSuccess | StoppedRelocateResult | null;
 }
 export interface RelocateJournal {
   load(moveId: RelocateId): Promise<RelocateCheckpoint | null>;

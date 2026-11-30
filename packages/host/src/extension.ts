@@ -1022,7 +1022,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   registerCompactionReader(pi as unknown as ExtensionAPI);
   if (ports.inputBand) {
     let bandConfig: Record<string, unknown> | undefined;
-    registerInputBand(pi as unknown as ExtensionAPI, ports.inputBand, cwd => {
+    registerInputBand(pi as unknown as ExtensionAPI, { ...ports.inputBand, piVersion: ports.piVersion }, cwd => {
       const { config } = configValues(cwd);
       return bandConfig = { "ui.inputBand": config["ui.inputBand"], "ui.icons": config["ui.icons"] };
     }, compactionStatus);

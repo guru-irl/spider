@@ -2,6 +2,7 @@ import type { ExtensionAPI, ExtensionUIContext } from "@earendil-works/pi-coding
 import { isIconStyle } from "@spider/ui";
 import { createBandEditor } from "./editor.js";
 import { installSelectionHighlight } from "./selection.js";
+import { installKittyRedraw } from "./kitty-redraw.js";
 import { installTranscriptBands } from "./transcript.js";
 import { installPendingBands } from "./pending.js";
 import { installCompactionCard } from "./compaction-card.js";
@@ -15,7 +16,7 @@ import { modelName } from "../model-name.js";
 
 type Pi = typeof import("@earendil-works/pi-coding-agent");
 type PiTui = typeof import("@earendil-works/pi-tui");
-export type InputBandHost = Pick<Pi, "CustomEditor"> & Partial<Pick<Pi,
+export type InputBandHost = Pick<Pi, "CustomEditor"> & { piVersion?: string } & Partial<Pick<Pi,
   "InteractiveMode" | "UserMessageComponent" | "AssistantMessageComponent" | "ToolExecutionComponent" | "CustomMessageComponent" |
   "BranchSummaryMessageComponent" | "CompactionSummaryMessageComponent" | "SkillInvocationMessageComponent"> &
   Pick<PiTui, "Box" | "Text" | "Markdown" | "Spacer" | "TruncatedText">>;
@@ -32,12 +33,12 @@ export function registerInputBand(pi: Pick<ExtensionAPI, "on">, host: InputBandH
   let releaseStatus: (() => void) | undefined;
   let releaseQueueStatus: (() => void) | undefined;
   let releaseReload: (() => void) | undefined;
-  let releaseSelection: (() => void) | undefined;
+  let releaseViewport: (() => void) | undefined;
   pi.on("session_start", (event, ctx) => {
     releaseEditor?.();
     releaseEditor = undefined;
-    releaseSelection?.();
-    releaseSelection = undefined;
+    releaseViewport?.();
+    releaseViewport = undefined;
     releaseTranscript?.();
     releaseTranscript = undefined;
     releasePending?.();
@@ -57,12 +58,14 @@ export function registerInputBand(pi: Pick<ExtensionAPI, "on">, host: InputBandH
     if (ctx.mode !== "tui" || !ctx.hasUI) return;
     if (typeof ctx.ui.setWidget === "function") {
       ctx.ui.setWidget("spider-selection-highlight", tui => {
-        releaseSelection?.();
-        const release = installSelectionHighlight(tui);
-        releaseSelection = release;
+        releaseViewport?.();
+        const releaseSelection = installSelectionHighlight(tui);
+        const releaseKitty = installKittyRedraw(tui, host.piVersion);
+        const release = () => { releaseKitty(); releaseSelection(); };
+        releaseViewport = release;
         return { render: () => [], invalidate: () => {}, dispose: () => {
           release();
-          if (releaseSelection === release) releaseSelection = undefined;
+          if (releaseViewport === release) releaseViewport = undefined;
         } };
       });
     }
@@ -129,7 +132,7 @@ export function registerInputBand(pi: Pick<ExtensionAPI, "on">, host: InputBandH
   });
   pi.on("session_shutdown", () => {
     releaseEditor?.(); releaseEditor = undefined;
-    releaseSelection?.(); releaseSelection = undefined;
+    releaseViewport?.(); releaseViewport = undefined;
     releaseTranscript?.(); releaseTranscript = undefined;
     releasePending?.(); releasePending = undefined;
     releaseCompaction?.(); releaseCompaction = undefined;

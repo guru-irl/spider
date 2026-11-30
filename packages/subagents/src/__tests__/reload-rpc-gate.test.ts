@@ -81,6 +81,7 @@ it("reports RPC events with the latest gate while replaying the old buffer in or
   tagToolUsage("first");
   tagReplay("first");
   const first = await import("../rpc-child");
+  (await import("../index")).registerSubagentActions({ registerAction() {} }, { on() {} });
   const { child, report } = rpcPipe();
   const rpc = first.ownRpcChild(child, "fixture task");
   const toolResult = (toolCallId: string) => ({ type: "message_end", message: { role: "toolResult", toolCallId, usage: { input: 1 } } });
@@ -91,7 +92,7 @@ it("reports RPC events with the latest gate while replaying the old buffer in or
   vi.resetModules();
   tagToolUsage("second");
   tagReplay("second");
-  await import("../rpc-child");
+  (await import("../index")).registerSubagentActions({ registerAction() {} }, { on() {} });
   report(toolResult("two"));
   const replay: unknown[] = [];
   const replayCode: unknown[] = [];

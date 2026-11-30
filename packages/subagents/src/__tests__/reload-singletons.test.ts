@@ -7,6 +7,8 @@ import { testScratchPath } from "./helpers/testutil";
 
 const registryKey = Symbol.for("spider.childRegistry.v1");
 const exitKey = Symbol.for("spider.childRegistry.v1.exitHook");
+const gateKey = Symbol.for("spider.rpcEventGate.v1");
+const publisherKey = Symbol.for("spider.liveRunPublisher.v1");
 const globals = globalThis as Record<symbol, unknown>;
 const rawExitListeners = () => process.rawListeners("exit") as Array<(code: number) => void>;
 const originalExitListeners = new Set(rawExitListeners());
@@ -67,25 +69,43 @@ it("refreshes the registry at activation and keeps the new code when an older ca
   const first = await loadSubagents();
   const before = startRun(db, "before-activation");
   const after = startRun(db, "after-activation");
+  const again = startRun(db, "first-again");
   first.registerShared(child(before, db.path, "before-activation").init);
   first.registerShared(child(after, db.path, "after-activation").init);
+  first.registerShared(child(again, db.path, "first-again").init);
   first.parkSession("before-activation");
-  const dispose = (sessionId: string) => first.sharedRegistry().disposeSession(sessionId, "owner stopped");
+  const registry = first.sharedRegistry();
+  const exitHook = globals[exitKey] as { sweep: unknown };
+  const slots = () => ({ completion: registry.deliverCompletion, expire: registry.expire, sweep: exitHook.sweep,
+    gate: globals[gateKey], publisher: globals[publisherKey] });
+  const firstSlots = slots();
+  const dispose = (sessionId: string) => registry.disposeSession(sessionId, "owner stopped");
   openedBy.length = 0;
 
   vi.resetModules();
   tagDbOpen(db.path, "second", openedBy);
   await import("../index");
+  for (const key of Object.keys(firstSlots) as Array<keyof typeof firstSlots>) expect.soft(slots()[key], `import changed ${key}`).toBe(firstSlots[key]);
   await dispose("before-activation");
   expect.soft(openedBy).toEqual(["first"]);
 
   await loadSubagents();
+  const secondSlots = slots();
+  for (const key of Object.keys(firstSlots) as Array<keyof typeof firstSlots>) expect.soft(secondSlots[key]).not.toBe(firstSlots[key]);
   first.parkSession("after-activation");
   openedBy.length = 0;
   await dispose("after-activation");
   expect(openedBy).toEqual(["second"]);
+
+  first.registerSubagentActions({ registerAction() {} }, { on() {} });
+  for (const key of Object.keys(firstSlots) as Array<keyof typeof firstSlots>) expect.soft(slots()[key], `first activation did not restore ${key}`).toBe(firstSlots[key]);
+  first.parkSession("first-again");
+  openedBy.length = 0;
+  await dispose("first-again");
+  expect(openedBy).toEqual(["first"]);
   expect(db.store.get(before)?.status).toBe("cancelled");
   expect(db.store.get(after)?.status).toBe("cancelled");
+  expect(db.store.get(again)?.status).toBe("cancelled");
 });
 
 it("runs the latest session disposer on the old v1 registry without replacing its data", async () => {

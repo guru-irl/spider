@@ -26,7 +26,9 @@ export function readScopedStoreIdentity(db: Db): ScopedPresentReceiver {
     const file = realpathSync(db.raw.name);
     const stat = statSync(file, { bigint: true });
     if (!stat.isFile()) throw new Error("Scoped store is not a file");
-    const instance = createHash("sha256").update(JSON.stringify([file, String(stat.dev), String(stat.ino)])).digest("hex");
+    const fields = [file, String(stat.dev), String(stat.ino)];
+    if (stat.birthtimeNs !== 0n) fields.push(String(stat.birthtimeNs));
+    const instance = createHash("sha256").update(JSON.stringify(fields)).digest("hex");
     return { kind: "present", store: { machineId, stream, storeKey }, instance };
   });
 }

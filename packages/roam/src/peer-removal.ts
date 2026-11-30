@@ -81,7 +81,7 @@ export async function removePeer(root: string, request: RemovalControl, confirm?
     if ("code" in initial) return initial;
     let confirmed = request.yes;
     if (initial.kind === "new" && !confirmed) {
-      if (!confirm) return outcome(id, 1, "provision-consent-required");
+      if (!confirm) return outcome(id, 1, "remove-consent-required");
       const answer = await confirm(`Remove ${alias} (${machineId}) from this hub? This removes the config entry, direct route and reservation. The revocation stays permanent. [y/N] `);
       confirmed = /^(?:y|yes)$/i.test(answer?.trim() ?? "");
       if (!confirmed) return outcome(id, 1, "consent-refused");

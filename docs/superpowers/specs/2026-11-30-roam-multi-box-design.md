@@ -81,7 +81,7 @@ Record the exact entries and the intended removal in the journal. Use checked pu
 | Code | Removal outcome |
 | --- | --- |
 | `0` | `peer-removed`, including an exact completed replay. |
-| `1` | `peer-mismatch`, `peer-not-revoked`, `peer-has-homes`, `peer-operation-incomplete`, or `peer-move-in-flight` for a failed prerequisite. A new removal also refuses without confirmation. |
+| `1` | `roaming-config-unavailable` if the config cannot be read, `mac-hub-required` on a box, or `peer-route-unsupported` for a version 2 route file. Failed peer prerequisites return `peer-mismatch`, `peer-not-revoked`, `peer-has-homes`, `peer-operation-incomplete`, or `peer-move-in-flight`. A new removal returns `remove-consent-required` when there is no terminal or `--yes`, or `consent-refused` when the user declines. |
 | `2` | `invalid-arguments`. |
 | `3` | `remove-pending` for a busy lock, unreadable evidence, or interrupted publication. Resume with the original operation ID. |
 

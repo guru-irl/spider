@@ -29,8 +29,8 @@ describe('relocation call attribution', () => {
   it('clips calls at step boundaries and excludes calls that only touch a boundary', () => {
     const result = attributeRelocateCalls(log([call(95, 100), call(98, 103), call(108, 112), call(120, 122)]), windows);
     expect(result).toEqual([
-      { step: 'check', counts: [{ subcommand: 'exec', command: '/usr/bin/env', kind: 'home', count: 2, durationMs: 5 }], callMs: 5, uncoveredMs: 5, startupMs: 0 },
-      { step: 'mark-moving', counts: [{ subcommand: 'exec', command: '/usr/bin/env', kind: 'home', count: 1, durationMs: 2 }], callMs: 2, uncoveredMs: 8, startupMs: 0 },
+      { step: 'check', counts: [{ subcommand: 'exec', command: '/usr/bin/env', kind: 'home', count: 2, durationMs: 5 }], callMs: 5, uncoveredMs: 5, startupMs: 0, localMs: 5 },
+      { step: 'mark-moving', counts: [{ subcommand: 'exec', command: '/usr/bin/env', kind: 'home', count: 1, durationMs: 2 }], callMs: 2, uncoveredMs: 8, startupMs: 0, localMs: 8 },
     ]);
   });
   it('sums overlapping calls but subtracts their union from the uncovered time', () => {
@@ -38,16 +38,16 @@ describe('relocation call attribution', () => {
     expect(result[0]).toEqual({ step: 'check', counts: [
       { subcommand: 'exec', command: '/usr/bin/env', kind: 'data', count: 1, durationMs: 5 },
       { subcommand: 'exec', command: '/usr/bin/env', kind: 'home', count: 1, durationMs: 6 },
-    ], callMs: 11, uncoveredMs: 2, startupMs: 0 });
+    ], callMs: 11, uncoveredMs: 2, startupMs: 0, localMs: 2 });
   });
   it('ignores a call outside every step and handles an empty log', () => {
-    const expected = windows.map(({ step }) => ({ step, counts: [], callMs: 0, uncoveredMs: 10, startupMs: 0 }));
+    const expected = windows.map(({ step }) => ({ step, counts: [], callMs: 0, uncoveredMs: 10, startupMs: 0, localMs: 10 }));
     expect(attributeRelocateCalls(log([call(121, 130)]), windows)).toEqual(expected);
     expect(attributeRelocateCalls(log([]), windows)).toEqual(expected);
   });
   it('reports an untimed confirmation without inventing a window', () => {
     expect(attributeRelocateCalls(log([call(100, 102)]), [{ step: 'confirm', startedAt: null, endedAt: null }]))
-      .toEqual([{ step: 'confirm', counts: [], callMs: 0, uncoveredMs: null, startupMs: 0 }]);
+      .toEqual([{ step: 'confirm', counts: [], callMs: 0, uncoveredMs: null, startupMs: 0, localMs: null }]);
   });
   it('sums clipped overlapping durations by kind across a boundary', () => {
     const result = attributeRelocateCalls(log([
@@ -57,10 +57,10 @@ describe('relocation call attribution', () => {
       { step: 'check', counts: [
         { subcommand: 'exec', command: '/usr/bin/env', kind: 'data', count: 1, durationMs: 5 },
         { subcommand: 'exec', command: '/usr/bin/env', kind: 'home', count: 3, durationMs: 11 },
-      ], callMs: 16, uncoveredMs: 0, startupMs: 0 },
+      ], callMs: 16, uncoveredMs: 0, startupMs: 0, localMs: 0 },
       { step: 'mark-moving', counts: [
         { subcommand: 'exec', command: '/usr/bin/env', kind: 'home', count: 1, durationMs: 2 },
-      ], callMs: 2, uncoveredMs: 8, startupMs: 0 },
+      ], callMs: 2, uncoveredMs: 8, startupMs: 0, localMs: 8 },
     ]);
   });
   it('keeps subcommands and remote commands in separate duration groups', () => {
@@ -78,21 +78,38 @@ describe('relocation call attribution', () => {
     expect(row.callMs).toBe(15);
     expect(row.uncoveredMs).toBe(1);
   });
-  it('sums startup for attributed calls and accepts old records without it', () => {
+  it('clips startup across steps and subtracts overlapping calls and startup intervals', () => {
+    const result = attributeRelocateCalls(log([
+      { ...call(104, 106), startupMs: 4 },
+      { ...call(108, 112), startupMs: 4 },
+      { ...call(115, 117), startupMs: 8 },
+    ]), windows);
+    expect(result.map(({ uncoveredMs, startupMs, localMs }) => ({ uncoveredMs, startupMs, localMs }))).toEqual([
+      { uncoveredMs: 6, startupMs: 6, localMs: 0 },
+      { uncoveredMs: 6, startupMs: 3, localMs: 3 },
+    ]);
+  });
+  it('counts startup in a step even when its call begins at the next boundary', () => {
+    const result = attributeRelocateCalls(log([{ ...call(120, 122), startupMs: 3 }]), windows);
+    expect(result[1].startupMs).toBe(3);
+    expect(result[1].localMs).toBe(7);
+  });
+  it('counts uncovered startup and accepts old records without it', () => {
     const [row] = attributeRelocateCalls(log([
       { ...call(101, 103), startupMs: 2 }, call(105, 107), { ...call(108, 109), startupMs: 4 },
       { ...call(120, 122), startupMs: 9 },
     ]), windows);
-    expect(row.startupMs).toBe(6);
+    expect(row.startupMs).toBe(3);
     expect(row.uncoveredMs).toBe(5);
+    expect(row.localMs).toBe(2);
   });
   it('prints the same grouped counts and durations as the evidence', () => {
     const [row] = attributeRelocateCalls(log([
       { ...call(101, 107), startupMs: 4 }, { ...call(104, 109, 'exec', 'data'), startupMs: 3 },
     ]), windows);
-    expect(formatRelocateCalls('outward', row)).toBe('R18 calls outward check counts=[exec /usr/bin/env data=1/5ms, exec /usr/bin/env home=1/6ms] call=11ms uncovered=2ms startup=7ms');
+    expect(formatRelocateCalls('outward', row)).toBe('R18 calls outward check counts=[exec /usr/bin/env data=1/5ms, exec /usr/bin/env home=1/6ms] call=11ms uncovered=2ms startup=1ms local=1ms');
     const [untimed] = attributeRelocateCalls(log([]), [{ step: 'confirm', startedAt: null, endedAt: null }]);
-    expect(formatRelocateCalls('return', untimed)).toBe('R18 calls return confirm counts=[] call=0ms uncovered=included in start startup=0ms');
+    expect(formatRelocateCalls('return', untimed)).toBe('R18 calls return confirm counts=[] call=0ms uncovered=included in start startup=0ms local=included in start');
   });
   it('rejects invalid startup measurements', () => {
     for (const startupMs of [-1, null, '2', 1.5]) {

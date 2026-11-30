@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 export type CallWindow = { step: string; startedAt: number | null; endedAt: number | null };
 type Call = { startedAt: number; endedAt: number; subcommand: string; target: string | null; command: string | null; kind: string | null; startupMs?: number };
 type Count = { subcommand: string; command: string | null; kind: string | null; count: number; durationMs: number };
-export type StepCalls = { step: string; counts: Count[]; callMs: number; uncoveredMs: number | null; startupMs: number };
+export type StepCalls = { step: string; counts: Count[]; callMs: number; uncoveredMs: number | null; startupMs: number; localMs: number | null };
 
 function readCalls(file: string): Call[] {
   const text = readFileSync(file, 'utf8');
@@ -26,35 +26,45 @@ function readCalls(file: string): Call[] {
   });
 }
 
-/** Attribute half-open intervals to every step they overlap; uncovered time uses their union.
- * Startup is summed per attributed call, not clipped or unioned with other work. */
+function unionMs(intervals: [number, number][]): number {
+  intervals.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  let covered = 0, end = 0;
+  for (const [from, to] of intervals) { covered += Math.max(0, to - Math.max(from, end)); end = Math.max(end, to); }
+  return covered;
+}
+
+/** Attribute half-open intervals to every step they overlap; uncovered time uses their union. */
 export function attributeRelocateCalls(file: string, windows: readonly CallWindow[]): StepCalls[] {
   const calls = readCalls(file);
   return windows.map(({ step, startedAt, endedAt }) => {
-    if (startedAt === null && endedAt === null) return { step, counts: [], callMs: 0, uncoveredMs: null, startupMs: 0 };
+    if (startedAt === null && endedAt === null) return { step, counts: [], callMs: 0, uncoveredMs: null, startupMs: 0, localMs: null };
     if (startedAt === null || endedAt === null || !Number.isSafeInteger(startedAt) || !Number.isSafeInteger(endedAt)
       || startedAt < 0 || endedAt < startedAt) throw new Error(`Invalid call window for ${step}`);
-    const intervals: [number, number][] = [];
+    const intervals: [number, number][] = [], startupIntervals: [number, number][] = [];
     const groups = new Map<string, Count>();
-    let callMs = 0, startupMs = 0;
+    let callMs = 0;
     for (const call of calls) {
+      const startupStart = Math.max(startedAt, call.startedAt - (call.startupMs ?? 0));
+      const startupEnd = Math.min(endedAt, call.startedAt);
+      if (startupEnd > startupStart) startupIntervals.push([startupStart, startupEnd]);
       const start = Math.max(startedAt, call.startedAt), end = Math.min(endedAt, call.endedAt);
       if (end <= start) continue;
       const durationMs = end - start;
-      intervals.push([start, end]); callMs += durationMs; startupMs += call.startupMs ?? 0;
+      intervals.push([start, end]); callMs += durationMs;
       const key = JSON.stringify([call.subcommand, call.command, call.kind]);
       const current = groups.get(key);
       if (current) { current.count++; current.durationMs += durationMs; }
       else groups.set(key, { subcommand: call.subcommand, command: call.command, kind: call.kind, count: 1, durationMs });
     }
-    intervals.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
-    let covered = 0, end = startedAt;
-    for (const [from, to] of intervals) { covered += Math.max(0, to - Math.max(from, end)); end = Math.max(end, to); }
+    const covered = unionMs(intervals);
+    const uncoveredMs = endedAt - startedAt - covered;
+    // The combined union minus call coverage leaves only uncovered startup.
+    const startupMs = unionMs([...intervals, ...startupIntervals]) - covered;
     const counts = [...groups.values()].sort((a, b) => JSON.stringify([a.subcommand, a.command, a.kind]).localeCompare(JSON.stringify([b.subcommand, b.command, b.kind])));
-    return { step, counts, callMs, uncoveredMs: endedAt - startedAt - covered, startupMs };
+    return { step, counts, callMs, uncoveredMs, startupMs, localMs: uncoveredMs - startupMs };
   });
 }
 export function formatRelocateCalls(direction: 'outward' | 'return', row: StepCalls): string {
   const counts = row.counts.map(({ subcommand, command, kind, count, durationMs }) => `${[subcommand, command, kind].filter(Boolean).join(' ')}=${count}/${durationMs}ms`);
-  return `R18 calls ${direction} ${row.step} counts=[${counts.join(', ')}] call=${row.callMs}ms uncovered=${row.uncoveredMs === null ? 'included in start' : `${row.uncoveredMs}ms`} startup=${row.startupMs}ms`;
+  return `R18 calls ${direction} ${row.step} counts=[${counts.join(', ')}] call=${row.callMs}ms uncovered=${row.uncoveredMs === null ? 'included in start' : `${row.uncoveredMs}ms`} startup=${row.startupMs}ms local=${row.localMs === null ? 'included in start' : `${row.localMs}ms`}`;
 }

@@ -79,8 +79,8 @@ describe('relocation checkpoint timing reader', () => {
     const windows = readRelocateCallWindows(file, moveId, readRelocateTimings(file, moveId));
     const result = attributeRelocateCalls(calls, windows);
     expect(result.slice(0, 2)).toEqual([
-      { step: 'check', counts: [{ subcommand: 'exec', command: '/usr/bin/env', kind: 'data', count: 1, durationMs: 2 }], callMs: 2, uncoveredMs: 3, startupMs: 0 },
-      { step: 'mark-moving', counts: [{ subcommand: 'exec', command: '/usr/bin/env', kind: 'data', count: 1, durationMs: 2 }], callMs: 2, uncoveredMs: 3, startupMs: 0 },
+      { step: 'check', counts: [{ subcommand: 'exec', command: '/usr/bin/env', kind: 'data', count: 1, durationMs: 2 }], callMs: 2, uncoveredMs: 3, startupMs: 0, localMs: 3 },
+      { step: 'mark-moving', counts: [{ subcommand: 'exec', command: '/usr/bin/env', kind: 'data', count: 1, durationMs: 2 }], callMs: 2, uncoveredMs: 3, startupMs: 0, localMs: 3 },
     ]);
   });
 

@@ -9,6 +9,7 @@ export type TestBundleOptions = {
   stamp: string;
 };
 export function testBundleOptions(kind: string, variant?: string): Promise<TestBundleOptions>;
+export function primeTestBundleFingerprint(): Promise<void>;
 export function stampFixture(options: TestBundleOptions & { prebuilt: string }): Promise<void>;
 export function cacheFixture(options: TestBundleOptions & { prebuilt?: string; build(out: string): Promise<void> }): Promise<string>;
 export function cleanupLocalTestBundles(): Promise<void>;

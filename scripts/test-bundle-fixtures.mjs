@@ -12,21 +12,21 @@ const sourcePaths = ['packages', 'scripts', 'package.json', 'package-lock.json',
 const fingerprintMemo = new Map();
 const digest = value => createHash('sha256').update(value).digest('hex');
 
-export async function testBundleOptions(kind, variant = '') {
+export async function testBundleOptions(kind, variant = '', env = process.env) {
   const root = await realpath(fileURLToPath(new URL('..', import.meta.url)));
-  const run = process.env.GITHUB_RUN_ID
-    ? [process.env.GITHUB_RUN_ID, process.env.GITHUB_RUN_ATTEMPT, process.env.GITHUB_JOB].join(':')
-    : process.env.SPIDER_HERDR_TEST_RUN_ID ?? `process:${process.pid}`;
-  const temp = process.env.GITHUB_RUN_ID && process.env.RUNNER_TEMP ? process.env.RUNNER_TEMP : tmpdir();
+  const run = env.GITHUB_RUN_ID
+    ? [env.GITHUB_RUN_ID, env.GITHUB_RUN_ATTEMPT, env.GITHUB_JOB].join(':')
+    : env.SPIDER_HERDR_TEST_RUN_ID ?? `process:${process.pid}`;
+  const temp = env.GITHUB_RUN_ID && env.RUNNER_TEMP ? env.RUNNER_TEMP : tmpdir();
   const cacheRoot = join(await privateCacheBase(temp), digest(root), digest(run));
-  const variables = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.startsWith('VITE_')).sort(([a], [b]) => a.localeCompare(b)));
+  const variables = Object.fromEntries(Object.entries(env).filter(([key]) => key.startsWith('VITE_')).sort(([a], [b]) => a.localeCompare(b)));
   // The recorder test builds these kinds in npm and Vitest environments and
   // rejects the change if their bytes ever diverge across these variables.
   const environment = kind === 'roam' || kind === 'intercom' || kind === 'runtime' ? {} : {
-    nodeEnv: process.env.NODE_ENV ?? '', test: process.env.TEST ?? '', vitest: process.env.VITEST ?? '' };
+    nodeEnv: env.NODE_ENV ?? '', test: env.TEST ?? '', vitest: env.VITEST ?? '' };
   const extra = JSON.stringify({ platform: process.platform, arch: process.arch, ...environment,
-    nodeOptions: process.env.NODE_OPTIONS ?? '', variables, maps: process.env.SPIDER_SELECTION_DIR ?? '',
-    sourcemap: process.env.SPIDER_BUILD_SOURCEMAP ?? '', mapArchive: process.env.SPIDER_SELECTION_MAPS ?? '' });
+    nodeOptions: env.NODE_OPTIONS ?? '', variables, maps: env.SPIDER_SELECTION_DIR ?? '',
+    sourcemap: env.SPIDER_BUILD_SOURCEMAP ?? '', mapArchive: env.SPIDER_SELECTION_MAPS ?? '' });
   return { root, paths: sourcePaths, cacheRoot, run, extra, kind, variant,
     stamp: join(cacheRoot, 'stamps', `${kind}.json`) };
 }
@@ -40,6 +40,11 @@ async function fixtureKey({ root, paths, cacheRoot, run, extra, kind, variant = 
   }
   const fingerprint = await pending;
   return digest(JSON.stringify(['fixture-v1', kind, fingerprint, run, extra, variant]));
+}
+
+export async function primeTestBundleFingerprint() {
+  const env = { ...process.env, NODE_ENV: process.env.NODE_ENV || 'test', TEST: 'true', VITEST: 'true' };
+  await runFingerprint(await testBundleOptions('usage-ssr', '', env));
 }
 
 export async function stampFixture(options) {

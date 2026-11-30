@@ -8,7 +8,7 @@ import type { InputBandHost } from "./index.js";
 type Details = { label?: string; percent?: number; trigger?: CompactionStatusState["current"] };
 const PATCH = Symbol.for("spider.status.moon");
 type Options = { theme: () => Theme; iconStyle: () => IconStyle; details?: () => Details };
-type Slot = { options?: Options };
+type Slot = { options?: Options; decorate?: (mode: Mode, indicator: Indicator, options: Options) => void };
 type Indicator = {
   kind?: unknown; message?: unknown; render?: Component["render"]; getRenderedIndicator?: () => string;
   setIndicator?: (options: { frames: string[]; intervalMs: number }) => void;
@@ -113,21 +113,24 @@ export function installMoonStatus(host: InputBandHost, theme: () => Theme, iconS
     prototype.showStatusIndicator = function (indicator) {
       show.call(this, indicator);
       const options = slot.options;
-      if (!options || !indicator || typeof indicator.setIndicator !== "function" ||
-          (indicator.kind !== "compaction" && indicator.kind !== "branchSummary" && indicator.kind !== "retry")) return;
-      try {
-        const current = options.theme();
-        const frames = ACTIVITY_FRAMES[options.iconStyle()].working;
-        const color = indicator.kind === "retry" ? "warning" : "accent";
-        indicator.setIndicator({ frames: frames.map(frame => current.fg(color, frame)), intervalMs: MOON_CYCLE_MS / frames.length });
-        if (indicator.kind === "compaction" && this.statusContainer?.children?.length === 1 && this.statusContainer.children[0] === indicator) {
-          decorateCompaction(indicator, options, slot);
-        }
-      } catch { /* An unsupported host keeps Pi's own indicator. */ }
+      if (options) slot.decorate?.(this, indicator, options);
     };
   }
   const slot = prototype[PATCH]!;
   const options = { theme, iconStyle, details };
+  slot.decorate = (mode, indicator, options) => {
+    if (!indicator || typeof indicator.setIndicator !== "function" ||
+        (indicator.kind !== "compaction" && indicator.kind !== "branchSummary" && indicator.kind !== "retry")) return;
+    try {
+      const current = options.theme();
+      const frames = ACTIVITY_FRAMES[options.iconStyle()].working;
+      const color = indicator.kind === "retry" ? "warning" : "accent";
+      indicator.setIndicator({ frames: frames.map(frame => current.fg(color, frame)), intervalMs: MOON_CYCLE_MS / frames.length });
+      if (indicator.kind === "compaction" && mode.statusContainer?.children?.length === 1 && mode.statusContainer.children[0] === indicator) {
+        decorateCompaction(indicator, options, slot);
+      }
+    } catch { /* An unsupported host keeps Pi's own indicator. */ }
+  };
   slot.options = options;
   return () => { if (slot.options === options) slot.options = undefined; };
 }

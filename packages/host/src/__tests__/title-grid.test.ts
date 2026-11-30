@@ -1,7 +1,7 @@
 import { EventEmitter } from "node:events";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CustomEditor, initTheme, ToolExecutionComponent, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { Box, stripTerminalSequences, visibleWidth, type TUI } from "@earendil-works/pi-tui";
+import { Box, parseColor, stripTerminalSequences, visibleWidth, type TUI } from "@earendil-works/pi-tui";
 import { flushLeft, type IconStyle } from "@spider/ui";
 import { INTERCOM_EXTENSION_REGISTER_EVENT, INTERCOM_EXTENSION_REGISTRY_READY_EVENT, type IntercomExtensionChannel, type IntercomExtensionRegistration } from "@spider/intercom/extension-api";
 import type { SessionInfo } from "@spider/intercom/types";
@@ -28,7 +28,7 @@ function column(row: string | undefined, text: string): number {
 
 function pillColumn(row: string, label: string, color: "dim" | "success"): number {
   const sentinel = "\0";
-  const sample = theme.style(sentinel, { bg: theme.colors[color] });
+  const sample = theme.style(sentinel, { fg: theme.colors[color], bg: parseColor("#101012"), bold: true, inverse: true });
   const start = sample.slice(0, sample.indexOf(sentinel));
   const at = row.lastIndexOf(start, row.indexOf(label));
   return at < 0 ? -1 : visibleWidth(row.slice(0, at));

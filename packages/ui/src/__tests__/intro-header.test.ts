@@ -139,6 +139,14 @@ describe("Hinge startup header", () => {
 });
 
 describe("Startup layout", () => {
+  it("paints the update pill in opaque warning color without inverting the message", () => {
+    const view = new ui.StartupHeader({ ...theme, colors: { ...theme.colors, warning: parseColor("#ffcb6b") } }, facts,
+      { requestRender() {}, openResources() {}, reducedMotion: true });
+    view.showUpdateNotice({ kind: "release", version: "2.0.0" });
+    const row = view.render(60).at(-1)!;
+    expect(row).toContain("\x1b[38;2;255;203;107m\x1b[48;2;16;16;18m\x1b[1m\x1b[7m ↑ update \x1b[27m\x1b[22m\x1b[49m\x1b[39m pi 2.0.0");
+  });
+
   it.each([[60, 33], [80, 48], [100, 68], [120, 76]])(
     "starts with the text and keeps the art in the right rig at %i columns", (width, rigLeft) => {
       const { view } = makeHeader();

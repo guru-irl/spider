@@ -56,8 +56,8 @@ describe("assistant status notices", () => {
     activate();
     const rows = assistant(message(reason, error)).render(80);
     expect(notice(rows)).toMatch(expected);
-    expect(rows.at(-1)).toContain(`\x1b[38;2;${color}m`);
-    expect(rows.at(-1)).toContain("\x1b[48;2;");
+    expect(rows.at(-1)).toContain(`\x1b[48;2;${color}m\x1b[1m\x1b[7m`);
+    expect(rows.at(-1)).toContain("\x1b[27m\x1b[22m\x1b[49m");
   });
 
   it("retains Pi's unknown error message when no message was supplied", () => {

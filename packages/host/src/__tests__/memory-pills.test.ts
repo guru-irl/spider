@@ -22,12 +22,12 @@ describe("memory category cards", () => {
     expect(rows).toHaveLength(8);
     for (let i = 0; i < categories.length; i++) {
       expect(plain(rows[i])).toContain(` ${categories[i]} `);
-      expect(rows[i]).toContain(`\x1b[38;2;${colors[i]}m`);
-      expect(rows[i]).toMatch(/\x1b\[48;2;\d+;\d+;\d+m/);
-      expect(rows[i]).toContain(`\x1b[1m ${categories[i]} \x1b[22m`);
+      expect(rows[i]).toContain(`\x1b[48;2;${colors[i]}m`);
+      expect(rows[i]).toMatch(/\x1b\[38;2;\d+;\d+;\d+m/);
+      expect(rows[i]).toContain(`\x1b[1m\x1b[7m ${categories[i]} \x1b[27m\x1b[22m`);
       expect(visibleWidth(plain(rows[i]).split(`content${i}`)[0])).toBe(16);
     }
-    expect(rows[0]).toContain("\x1b[48;2;56;45;66m");
+    expect(rows[0]).toContain("\x1b[38;2;56;45;66m");
     expect(rows[2]).toContain("\x1b[38;2;155;155;156m (https://example.org)");
     expect(rows[0]).toContain("\x1b[38;2;166;166;167mcontent0");
     expect(rows[7]).toContain("\x1b[38;2;155;155;156m");
@@ -55,8 +55,8 @@ describe("memory category cards", () => {
     const alt = new Theme(colors as ConstructorParameters<typeof Theme>[0], colors as ConstructorParameters<typeof Theme>[1], "truecolor");
     const pending = render({ action: "recall" }, [record("preference", "value")], false, "nerd", 90, "toolPendingBg", alt)[0];
     const error = render({ action: "recall" }, [record("preference", "value")], false, "nerd", 90, "toolErrorBg", alt)[0];
-    expect(pending).toContain("\x1b[48;2;81;70;89m");
-    expect(error).toContain("\x1b[48;2;106;95;114m");
+    expect(pending).toContain("\x1b[38;2;81;70;89m");
+    expect(error).toContain("\x1b[38;2;106;95;114m");
   });
 
   it("keeps explicit content lines aligned and mutes the empty state", () => {
@@ -79,7 +79,7 @@ describe("memory category cards", () => {
     const rows = render({ action: "recall" }, [record("insight", "value")], false, "text");
     expect(plain(rows[0])).not.toMatch(/[]/);
     expect(plain(rows[0])).toContain(" insight ");
-    expect(rows[0]).toContain("\x1b[48;2;");
+    expect(rows[0]).toContain("\x1b[7m insight \x1b[27m");
   });
 
   it.each([
@@ -87,7 +87,7 @@ describe("memory category cards", () => {
   ])("renders the %s receipt with pill, scope and outcome", (status, outcome) => {
     const rows = render({ action: "remember" }, { status, category: "preference", scope: "repo", content: "A fact", reason: "useful" });
     expect(plain(rows[0])).toMatch(new RegExp(`preference.*repo.*${outcome}`));
-    expect(rows[0]).toContain("\x1b[48;2;56;45;66m");
+    expect(rows[0]).toContain("\x1b[38;2;56;45;66m");
     expect(plain(rows.join("\n"))).toContain("A fact");
     expect(plain(rows.join("\n"))).toContain("useful");
   });
@@ -108,9 +108,9 @@ describe("memory category cards", () => {
     const rows = render({ action: "control", command: "memory", sub: "pending" }, [record("tool-quirk", "Pending fact")]);
     const row = rows.find(row => plain(row).includes("Pending fact"))!;
     expect(plain(row)).toContain(" tool-quirk ");
-    expect(row).toContain("\x1b[38;2;255;184;108m");
+    expect(row).toContain("\x1b[48;2;255;184;108m");
     const bg = "\x1b[48;2;16;16;18m";
     const boxed = stripRow(row, bg, 90);
-    expect(boxed).toMatch(/\x1b\[49m\x1b\[48;2;16;16;18m/);
+    expect(boxed).toMatch(/\x1b\[27m\x1b\[22m\x1b\[49m\x1b\[48;2;16;16;18m/);
   });
 });

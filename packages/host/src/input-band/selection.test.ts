@@ -154,15 +154,26 @@ describe("fullscreen selection", () => {
     release();
   });
 
-  it("disables inverse inside the selection without changing the cells after it", () => {
-    const tui = new TuiAltScreen(terminal) as unknown as SelectionScreen;
+  it.each([
+    ["38;2;80;250;123;48;2;6;6;7", "rgb(80,250,123)", "rgb(6,6,7)"],
+    ["38;5;27;48;5;7", "index(27)", "index(7)"],
+  ])("keeps reverse-video pill ink and clipboard text when selected (%s)", async (sgr, fill, ink) => {
+    const copied: string[] = [];
+    const tui = new TuiAltScreen(terminal, false, undefined, { copySelection: async text => { copied.push(text); return true; } }) as unknown as SelectionScreen;
     const release = installSelectionHighlight(tui as unknown as TuiAltScreen);
     tui.selectionAnchor = { row: 0, col: 2 };
-    tui.selectionFocus = { row: 0, col: 4, boundary: true };
-    const drawn = cells(tui.applySelection(["\x1b[38;2;80;250;123m\x1b[48;2;6;6;7m\x1b[7mABCDEF\x1b[27m"])[0]);
-    expect(drawn[1]).toMatchObject({ fg: "rgb(6,6,7)", bg: "rgb(80,250,123)" });
-    expect(drawn[2]).toMatchObject({ fg: "rgb(80,250,123)", bg: blue });
-    expect(drawn[4]).toMatchObject({ fg: "rgb(6,6,7)", bg: "rgb(80,250,123)" });
+    tui.selectionFocus = { row: 0, col: 6, boundary: true };
+    const row = `\x1b[${sgr}m\x1b[7mABCD\x1b[27;49mEFG`;
+    tui.previousScreen = tui.applySelection([row]);
+    const drawn = cells(tui.previousScreen[0]);
+    expect(drawn[1]).toMatchObject({ fg: ink, bg: fill });
+    expect(drawn.slice(2, 6)).toEqual([
+      { char: "C", fg: ink, bg: blue }, { char: "D", fg: ink, bg: blue },
+      { char: "E", fg: fill, bg: blue }, { char: "F", fg: fill, bg: blue },
+    ]);
+    expect(drawn[6]).toMatchObject({ fg: fill, bg: "default" });
+    expect(await tui.copySelectionToClipboard()).toBe(true);
+    expect(copied).toEqual(["CDEF"]);
     release();
   });
 

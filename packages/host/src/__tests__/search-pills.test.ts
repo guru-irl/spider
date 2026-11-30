@@ -21,10 +21,8 @@ describe("search result pills", () => {
     const memory = out.find(row => plain(row).includes(" preference ")) ?? "";
     const content = out.find(row => plain(row).includes(" content ")) ?? "";
     expect(plain(memory)).toContain(" preference ");
-    expect(memory).toContain("\x1b[38;2;199;146;234m");
-    expect(memory).toContain("\x1b[48;2;56;45;66m");
-    expect(content).toContain("\x1b[38;2;166;166;167m");
-    expect(content).toContain("\x1b[48;2;49;49;51m");
+    expect(memory).toContain("\x1b[38;2;56;45;66m\x1b[48;2;199;146;234m\x1b[1m\x1b[7m preference \x1b[27m");
+    expect(content).toContain("\x1b[38;2;49;49;51m\x1b[48;2;166;166;167m\x1b[1m\x1b[7m content \x1b[27m");
     expect(out.map(plain).join("\n")).toContain(" session ");
     expect(out.map(plain).join("\n")).toContain(" todo ");
     expect(out[0]).toContain("\x1b[38;2;155;155;156m");
@@ -105,7 +103,7 @@ describe("search result pills", () => {
     expect(text).toContain(" preference ");
     expect(text).toContain(" content ");
     expect(text).not.toMatch(/[]/);
-    expect(out.join("\n")).toContain("\x1b[48;2;");
+    expect(out.join("\n")).toContain("\x1b[7m preference \x1b[27m");
   });
 
   it("fits long memory titles while keeping the remaining text in expanded output", () => {

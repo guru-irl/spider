@@ -83,12 +83,12 @@ it("keeps a newer activation when it replaces a legacy wrapper during status dis
   });
   const indicator = Object.assign(new Loader({ requestRender() {} } as any, (s: string) => s, (s: string) => s, "Status"), { kind: "retry", dispose() { this.stop(); } });
   const first = installMoonStatus(host, () => theme, () => "text");
-  let next: (() => void) | undefined;
-  reactivate = () => { reactivate = undefined; first(); next = installMoonStatus(host, () => theme, () => "nerd"); };
+  const stops: Array<() => void> = [];
+  reactivate = () => { reactivate = undefined; first(); stops.push(installMoonStatus(host, () => theme, () => "nerd")); };
   try {
     view.showStatusIndicator(indicator);
     expect(stripTerminalSequences(view.statusContainer.render(40).join("\n"))).toContain("\uE3E3 Status");
-  } finally { next?.(); first(); indicator.stop(); vi.clearAllTimers(); vi.useRealTimers(); }
+  } finally { stops.forEach(stop => stop()); first(); indicator.stop(); vi.clearAllTimers(); vi.useRealTimers(); }
 });
 
 it("keeps one wrapper after 20 activations and restores Pi's spinner", () => {

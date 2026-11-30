@@ -154,6 +154,24 @@ it("upgrades the legacy boolean exit hook and leaves no detached child for the o
   expect(db.store.get(otherId)).toMatchObject({ status: "cancelled", result: "stopped using the v1 contract" });
 });
 
+it("replaces a malformed v1 registry without installing v1 code in a foreign registry", async () => {
+  const foreignKey = Symbol.for("spider.childRegistry.v2");
+  const dispose = vi.fn(async () => {});
+  const foreign = { version: 2, entries: new Map(), tailCursors: new Map([["other", 8]]), disposeSession: dispose };
+  const malformed = { version: 1, entries: new Map(), tailCursors: new Map(), disposeSession: false };
+  globals[foreignKey] = foreign;
+  teardown.push(() => { delete globals[foreignKey]; });
+  globals[registryKey] = malformed;
+
+  const next = await import("../child-registry");
+  expect(next.sharedRegistry()).not.toBe(malformed);
+  expect(globals[foreignKey]).toBe(foreign);
+  expect(foreign.disposeSession).toBe(dispose);
+  expect([...foreign.tailCursors]).toEqual([["other", 8]]);
+  await next.disposeSessionRegistries("owner", "quit");
+  expect(dispose).toHaveBeenCalledExactlyOnceWith("owner", "quit");
+});
+
 it("delivers an exit from the original wait observer through the latest completion code exactly once", async () => {
   const deliveredBy: string[] = [];
   function tagCompletion(tag: string) {

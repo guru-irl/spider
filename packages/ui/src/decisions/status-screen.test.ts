@@ -22,7 +22,13 @@ const waiting = [{ id: "D1" as const, title: "Cache strategy" }, { id: "D2" as c
 const cleanups: (() => void)[] = [];
 afterEach(() => { for (const dispose of cleanups.splice(0)) dispose(); });
 
-function fixture(options: { reports?: readonly StatusView[]; previousView?: StatusSeenSnapshot; height?: number } = {}) {
+function fixture(options: {
+  reports?: readonly StatusView[];
+  previousView?: StatusSeenSnapshot;
+  height?: number;
+  sessionName?: string;
+  shortcutHint?: string;
+} = {}) {
   let reports = options.reports ?? [report];
   let decisions: readonly { id: DecisionId; title: string }[] = waiting;
   const height = options.height ?? 38;
@@ -31,7 +37,7 @@ function fixture(options: { reports?: readonly StatusView[]; previousView?: Stat
     readStatus: () => reports, readOpen: () => decisions, currentSessionId: "stock", previousView: options.previousView,
     openDecision: id => effects.push(id), close: () => effects.push("closed"), height: () => height, now: () => now, requestRender() {},
     theme: { fg: (_, text) => text, bg: (_, text) => text, bold: text => text, glyph: "*" },
-    projectPath: "~/code/shop-api", sessionName: "spiderman", shortcutHint: "Option+Shift+S",
+    projectPath: "~/code/shop-api", sessionName: options.sessionName ?? "spiderman", shortcutHint: options.shortcutHint,
   });
   cleanups.push(() => screen.dispose());
   const rows = (width = 80) => screen.render(width).map(stripTerminalSequences);
@@ -49,6 +55,36 @@ function fixture(options: { reports?: readonly StatusView[]; previousView?: Stat
   };
 }
 
+it.each([60, 100])("shows one Status header at %i columns, with or without a report", width => {
+  const current = fixture().rows(width).map(row => row.trim());
+  expect(current.slice(0, 3)).toEqual(["Status · spiderman · updated 12m ago", "", report.report.headline]);
+  expect(current.join("\n")).not.toMatch(/~\/code\/shop-api|current session/u);
+
+  const empty = fixture({ reports: [], sessionName: "" }).rows(width).map(row => row.trim());
+  expect(empty.slice(0, 3)).toEqual(["Status · Untitled session", "", "No status report yet."]);
+  expect(empty.join("\n")).not.toContain("~/code/shop-api");
+});
+
+it.each([60, 100])("puts one blank row between the Status body and footer at %i columns", width => {
+  for (const reports of [[], [report]]) {
+    for (const shortcutHint of [undefined, "Option+Shift+S"]) {
+      for (const height of [5, 38]) {
+        const app = fixture({ reports, height, shortcutHint });
+        if (!reports.length) app.change(reports, []);
+        const rows = app.rows(width).map(row => row.trim());
+        const lastBodyLine = height === 5
+          ? reports.length ? report.report.headline : "No status report yet."
+          : reports.length ? "• Counts may be stale." : "No status report yet.";
+        const end = rows.indexOf(lastBodyLine);
+        expect(end, rows.join("\n")).toBeGreaterThan(0);
+        const footer = shortcutHint ? "Esc close   Option+Shift+S open from chat" : "Esc close";
+        expect(rows.slice(end + 1, rows.findLastIndex(Boolean) + 1)).toEqual(["", footer]);
+        expect(rows).toHaveLength(height);
+      }
+    }
+  }
+});
+
 it("shows the current report and new items since the last view", () => {
   const app = fixture({ previousView: {
     reports: [{ sessionId: "stock", report: { ...report.report, done: ["Profiled the endpoint.", "Check the release path."], now: ["Compare cache reads."] } }],
@@ -56,30 +92,28 @@ it("shows the current report and new items since the last view", () => {
   } });
   for (const width of [80, 120]) {
     const rows = app.rows(width).map(row => row.trim());
-    expect(rows[0]).toBe("Status · updated 12m ago");
-    expect(rows[2]).toBe("~/code/shop-api · spiderman");
     const order = ["Done", "Now", "Next", "Waiting on you", "Risks"].map(label => rows.indexOf(label));
     expect(order[0]).toBeGreaterThan(0);
     expect(order).toEqual([...order].sort((a, b) => a - b));
     expect(rows.filter(row => row.endsWith("new"))).toEqual(["• Check the release path.  new"]);
-    expect(rows.at(-2)).toContain("Open from chat: Option+Shift+S");
-    expect(rows.at(-1)).toContain("Esc close");
     expect(rows.every(row => visibleWidth(row) <= width)).toBe(true);
   }
   expect(fixture().rows().join("\n")).not.toMatch(/  new\b/u);
 });
 
-it("shows peer reports newest first with a current-session mark and only one Waiting on you section", () => {
+it("keeps peer reports in order without using a peer's name or age in the header", () => {
   const app = fixture({ reports: [peer, report] });
   const text = app.rows().join("\n");
   expect(text.indexOf(peer.report.headline)).toBeLessThan(text.indexOf(report.report.headline));
+  expect(app.rows()[0]?.trim()).toBe("Status · spiderman · updated 12m ago");
   expect(text).toContain(peer.sessionName);
-  expect(text).toMatch(/spiderman.*current session/u);
+  expect(text).not.toContain("current session");
   expect(text.match(/Waiting on you/g)).toHaveLength(1);
   expect(text).toContain("Cache strategy");
   expect(text).toContain("Release timing");
   app.change([peer], [waiting[0]!]);
   const emptyLocal = app.rows().join("\n");
+  expect(app.rows()[0]?.trim()).toBe("Status · spiderman");
   expect(emptyLocal).toContain("No status report yet.");
   expect(emptyLocal).toContain(peer.report.headline);
   expect(emptyLocal).not.toContain("Release timing");
@@ -126,13 +160,15 @@ it("opens the selected waiting decision by key and only clicks the painted label
 
 it("scrolls long reports without moving the frame, and reveals waiting items by keyboard", () => {
   const long = { ...report, report: { ...report.report, done: Array.from({ length: 28 }, (_, i) => `Done item ${i + 1}.`) } };
-  const app = fixture({ reports: [long], height: 18 });
+  const app = fixture({ reports: [long], height: 18, shortcutHint: "Option+Shift+S" });
+  const footer = "Esc close   Option+Shift+S open from chat";
   const initial = app.rows();
   expect(initial.join("\n")).toContain("Done item 1.");
   expect(initial.join("\n")).not.toContain("Done item 28.");
   expect(app.mouse("wheel", 16, 8, 5)?.handled).toBe(true);
   const wheeled = app.rows();
   expect(wheeled).not.toEqual(initial);
+  expect(wheeled.slice(-2).map(row => row.trim())).toEqual(["", footer]);
   app.key("\x1b[6~");
   expect(app.rows()).not.toEqual(wheeled);
   app.key("\x1b[5~");
@@ -140,7 +176,7 @@ it("scrolls long reports without moving the frame, and reveals waiting items by 
   app.key("\x1b[B");
   const focused = app.rows();
   expect(focused[0]).toBe(initial[0]);
-  expect(focused.at(-1)).toBe(initial.at(-1));
+  expect(focused.slice(-2).map(row => row.trim())).toEqual(["", footer]);
   expect(focused.join("\n")).toContain("▸ Release timing");
 });
 
@@ -185,7 +221,7 @@ it("captures the staged README decisions demo", () => {
     expect(plain(rows.decisions)).toContain(decision.title);
     expect(plain(rows.status)).toContain(decision.title);
   }
-  expect(plain(rows.status)).toContain("Status · updated 12m ago");
+  expect(plain(rows.status)).toContain("Status · spiderman · updated 12m ago");
   expect(plain(rows.status).match(/^\s*Risks\s*$/gm)).toHaveLength(1);
   const path = process.env.SPIDER_DECISIONS_CAPTURE;
   if (path) writeFileSync(path, JSON.stringify(rows));

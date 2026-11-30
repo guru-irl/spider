@@ -43,12 +43,14 @@ export function mountAgentsUI(
 ): () => void {
   if (opts.admitted?.() === false) return () => {};
   const { db, sessionId } = opts;
+  let active = true;
+  const isCurrent = () => active && opts.admitted?.() !== false;
   const dispatch = opts.dispatch && (async (action: string, args: Record<string, unknown>) => {
-    if (opts.admitted?.() === false) throw new Error("Session ownership is not available; run /spider roam doctor.");
+    if (!isCurrent()) throw new Error("Session ownership is not available; run /spider roam doctor.");
     return opts.dispatch!(action, args);
   });
 
-  return installAgentsUI(pi, ctx, {
+  const dispose = installAgentsUI(pi, ctx, {
     db,
     sessionId,
     showFooter: controlConfig("get", opts.cwd, "ui.footer") !== false,
@@ -62,6 +64,8 @@ export function mountAgentsUI(
     actions: dispatch ? createAgentActions(pi, {
       ui: ctx.ui,
       dispatch,
+      steer: { db, sessionId, isCurrent },
     }) : undefined,
   });
+  return Object.assign(() => { active = false; dispose(); }, dispose);
 }

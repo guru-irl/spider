@@ -43,6 +43,7 @@ export function sessionIdFromCtx(ctx: unknown): string {
 }
 
 export { makeRunHandler, makeMessageHandler, makeKillHandler, adoptReloadedChildren };
+export { steerOwnedRun, type OwnedSteerContext, type OwnedSteerReply } from "./actions/message";
 
 /**
  * Register the `run`/`message`/`kill` actions on a structural host (`host.registerAction`).

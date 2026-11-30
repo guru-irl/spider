@@ -76,9 +76,12 @@ function oldQueueRenderer(Mode: typeof InteractiveMode) {
     const rows = [...steering, ...followUp];
     if (!rows.length) return;
     this.pendingMessagesContainer.children = rows.map(message => ({
-      invalidate() {}, render: columns => renderInputBand(theme, columns, [
-        `\u{F051F}  ${truncateToWidth(message.split("\n", 1)[0], columns - 5)}`,
-      ])!.slice(0, 2),
+      invalidate() {},
+      render(columns) {
+        const content = truncateToWidth(message.split("\n", 1)[0], columns - 5);
+        const painted = renderInputBand(theme, columns, [`${theme.fg("dim", "\u{F051F} ")} ${theme.fg("dim", content)}`])!;
+        return ["▖", "▌"].map((glyph, index) => painted[index].replace(theme.fg("accent", glyph), theme.fg("dim", glyph)));
+      },
     }));
   };
   return () => { slot.options = undefined; };
@@ -140,6 +143,11 @@ it.each([
     emit("session_start", "startup");
     instance.runtimeHost.session.isStreaming = true;
     const before = await frame();
+    const oldRows = before.map(row => stripTerminalSequences(row).trimEnd());
+    const oldFirst = oldRows.findIndex(row => row.startsWith(caret));
+    expect(oldFirst).toBeGreaterThan(0);
+    expect(oldRows.slice(oldFirst - 1, oldFirst + 1)).toEqual([top, content[0]]);
+    expect(oldRows[oldFirst + 1]).not.toBe(bottom);
     instance.runtimeHost.session.isStreaming = false;
     stopOldQueue();
     emit("session_shutdown", "reload");

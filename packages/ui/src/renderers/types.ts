@@ -215,10 +215,12 @@ export interface MessageDetails {
   error?: string;
 }
 
-type St = "ok" | "fail" | "warn" | "on" | "off" | "paused";
+type St = "ok" | "fail" | "warn" | "on" | "off" | "paused" | "pending";
 const ICON: Record<St, { role: IconRole; token: string }> = {
   ok: { role: "success", token: "success" }, fail: { role: "failure", token: "error" }, warn: { role: "warning", token: "warning" },
   on: { role: "running", token: "accent" }, off: { role: "open", token: "muted" }, paused: { role: "paused", token: "muted" },
+  // Still running or outcome not known yet: the same dot, in gray rather than the accent.
+  pending: { role: "running", token: "muted" },
 };
 
 /** Status glyph in its semantic color (glyph + color, never color-only). */

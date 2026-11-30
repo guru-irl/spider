@@ -147,6 +147,24 @@ it("lists the held checkout paths even when the most recent record is a Stop", a
   expect(await f.runtime.sessionStatus(id)).toMatchObject({ status: "stopped", workspaceConfigHold });
 });
 
+it("directs a running move back to its managed source after a publication rollback", async () => {
+  const f = await fixture({ startRunning: true });
+  f.config.peers.find(peer => peer.machineId === source)!.alias = "source-box";
+  f.failMovingPublication();
+  const nextStep = `Run spider roam relocate ${id} source-box to finish undoing this move, then retry.`;
+  const failed = await f.relocate();
+  expect.soft(failed).toMatchObject({ ok: false, step: "mark-moving", refusal: {
+    code: "sync-failed", message: "The peer home could not be read back.", nextStep,
+  } });
+  expect(f.membership(f.src)).toEqual({ epoch: 8, state: "active" });
+  expect(await f.relocate()).toMatchObject({ ok: false, step: "check", moveId: null, refusal: { code: "move-in-progress", nextStep } });
+  const restored = await f.relocate(source);
+  expect(restored).toMatchObject({ ok: true, value: { disposition: "undone", home: { machineId: source, epoch: 10, state: "running" } } });
+  if (!restored.ok) throw new Error("Expected the managed source to finish the undo");
+  expect(f.membership(f.src)).toEqual({ epoch: 10, state: "active" });
+  expect(await f.moveJournal.load(restored.value.moveId!)).toMatchObject({ result: { disposition: "undone", home: restored.value.home } });
+});
+
 it.each(["install", "lost commit reply", "undo", "rollback"] as const)("keeps stopped through install, undo, and rollback: %s", async action => {
   const f = await fixture();
   if (action === "rollback") f.failMovingPublication();

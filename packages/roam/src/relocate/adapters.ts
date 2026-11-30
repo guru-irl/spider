@@ -8,6 +8,7 @@ import { resolveParticipantPi } from "../launcher";
 import { pullArtifact, stageArtifact, transferArtifact } from "../artifacts";
 import { storedManifestLimits } from "../artifact-layout";
 import type { Peer } from "../contracts";
+import { resolveControlMachine } from "../commands";
 import { createRelocateJournal, parseCaptured, parseHome, parsePlacement, parsePlan, text, object } from "./journal";
 import { callV0, createV0ArtifactTransport, decodeStopObservation, handleRelocateAgent, refusal, reviewLocalCheckout } from "./remote";
 import { createLocalRuntime, exactHome, inspectLocalSource, inspectLocalDestination, seedLocalPlacement, captureOrdinarySource, requestLocalStop, SessionSeedBusy, seedBusyRefusal, type LocalSource } from "./local";
@@ -262,6 +263,12 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
     if(!hub)throw new Error("Only the hub may mutate a v0 home");return withProcessLock(join(options.root,"roam","v0-locks"),id,run,{timeoutMs:options.limits.controlMs});
   },...machines};
   const ports:ExactRelocatePorts={...shared,journal,initialSource,check,requireWorkspaceConfigCheck:true,
+    relocateMachineTarget(machineId) {
+      if (machineId === options.config.hubMachineId) return "mac";
+      const alias = options.config.peers.find(peer => peer.machineId === machineId)?.alias;
+      return alias && /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(alias) && resolveControlMachine(alias, options.config) === machineId
+        ? alias : machineId;
+    },
     confirmPending:(home,placement)=>machines.confirm(home,placement,true),
     async stopSource(plan,moving){
       if(plan.source.machineId===options.config.machineId){

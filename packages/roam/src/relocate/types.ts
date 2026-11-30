@@ -142,6 +142,7 @@ export interface SessionMachinePorts {
 export interface RelocatePorts extends SessionMachinePorts {
   homes: HomeStore;
   journal: RelocateJournal;
+  relocateMachineTarget?(machineId: MachineId): string;
   newMoveId(): RelocateId;
   withSession<T>(sessionId: SessionId, run: () => Promise<T>): Promise<T>;
   initialSource(sessionId: SessionId): Promise<V0Result<MachineId>>;

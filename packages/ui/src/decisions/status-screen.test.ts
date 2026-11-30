@@ -73,7 +73,7 @@ it.each([60, 100])("puts one blank row between the Status body and footer at %i 
     for (const shortcutHint of [undefined, "Option+Shift+S"]) {
       for (const height of [5, 38]) {
         const app = fixture({ reports, height, shortcutHint });
-        if (!reports.length) app.change(reports, []);
+        app.change(reports, []);
         const rows = app.rows(width).map(row => row.trim());
         const lastBodyLine = height === 5
           ? reports.length ? report.report.headline : "No status report yet."
@@ -86,6 +86,22 @@ it.each([60, 100])("puts one blank row between the Status body and footer at %i 
       }
     }
   }
+});
+
+it.each([
+  [100, "Esc close   ↑↓ focus   Enter open decision   Option+Shift+S open from chat"],
+  [60, "Esc close   ↑↓ focus   Enter open decision"],
+  [24, "Esc close   ↑↓ focus"],
+  [12, "Esc close"],
+])("fits waiting-decision hints in priority order at %i columns", (width, expected) => {
+  const app = fixture({ shortcutHint: "Option+Shift+S" });
+  expect(app.rows(width).find(row => row.includes("Esc close"))?.trim()).toBe(expected);
+});
+
+it.each([60, 100])("omits decision hints when none are waiting at %i columns", width => {
+  const app = fixture({ shortcutHint: "Option+Shift+S" });
+  app.change([report], []);
+  expect(app.rows(width).find(row => row.includes("Esc close"))?.trim()).toBe("Esc close   Option+Shift+S open from chat");
 });
 
 it("shows the current report and new items since the last view", () => {
@@ -164,7 +180,7 @@ it("opens the selected waiting decision by key and only clicks the painted label
 it("scrolls long reports without moving the frame, and reveals waiting items by keyboard", () => {
   const long = { ...report, report: { ...report.report, done: Array.from({ length: 28 }, (_, i) => `Done item ${i + 1}.`) } };
   const app = fixture({ reports: [long], height: 18, shortcutHint: "Option+Shift+S" });
-  const footer = "Esc close   Option+Shift+S open from chat";
+  const footer = "Esc close   ↑↓ focus   Enter open decision   Option+Shift+S open from chat";
   const initial = app.rows();
   expect(initial.join("\n")).toContain("Done item 1.");
   expect(initial.join("\n")).not.toContain("Done item 28.");

@@ -173,6 +173,7 @@ jobs:
           test ! -e "$rundir"
 
       - name: Run headless story
+        id: headless_story
         timeout-minutes: ${{ matrix.timeout }}
         env:
           STORY: ${{ matrix.story }}
@@ -197,6 +198,18 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 7
+
+      - name: Upload R23 evidence
+        if: "!cancelled() && matrix.story == 'R23' && (steps.headless_story.outcome == 'success' || steps.headless_story.outcome == 'failure')"
+        uses: actions/upload-artifact@v4
+        with:
+          name: herdr-headless-evidence-R23
+          path: |
+            .spider/scratch/e2/*/stories/R23.json
+            .spider/scratch/e2/_evidence/R23/
+          include-hidden-files: true
+          if-no-files-found: ${{ steps.headless_story.outcome == 'success' && 'error' || 'warn' }}
+          retention-days: 3
 
       - name: Archive failure artifacts
         if: failure()

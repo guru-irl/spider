@@ -189,6 +189,25 @@ describe('headless story matrix', () => {
     expect(matrixFor('').map(row => row.story)).not.toContain('R22');
   });
 
+  it('uploads R23 evidence after either explicit story outcome without adding it to the default matrix', () => {
+    expect(matrixFor('R23').map(row => row.story)).toEqual(['R23']);
+    expect(matrixFor('').map(row => row.story)).not.toContain('R23');
+
+    const job = workflow('herdr-stories').jobs.stories!;
+    const run = step(job, 'Run headless story');
+    const upload = step(job, 'Upload R23 evidence');
+    expect(upload?.uses).toBe('actions/upload-artifact@v4');
+    expect(job.steps.indexOf(upload)).toBeGreaterThan(job.steps.indexOf(run));
+    expect(upload.if).toBe(`!cancelled() && matrix.story == 'R23' && (steps.${run.id}.outcome == 'success' || steps.${run.id}.outcome == 'failure')`);
+    expect(upload.with).toMatchObject({
+      name: 'herdr-headless-evidence-R23', 'include-hidden-files': true, 'retention-days': 3,
+      'if-no-files-found': `\${{ steps.${run.id}.outcome == 'success' && 'error' || 'warn' }}`,
+    });
+    expect(upload.with?.path?.trim().split('\n')).toEqual([
+      '.spider/scratch/e2/*/stories/R23.json', '.spider/scratch/e2/_evidence/R23/',
+    ]);
+  });
+
   it('includes the relay story in the default CI matrix', () => {
     expect(matrixFor('')).toContainEqual({ story: 'R19', timeout: 3 });
   });

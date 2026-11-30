@@ -302,6 +302,7 @@ it("wires an injected roaming factory for an admitted running home", async () =>
   const runtimeModule = await import("@spider/roam/runtime");
   const { default: spiderExtension } = await import("../extension.js");
   const root = mkdtempSync(join(testTmpDir(), "host-"));
+  const previousRoot = paths.globalRoot;
   const previousCeiling = process.env.GIT_CEILING_DIRECTORIES;
   process.env.GIT_CEILING_DIRECTORIES = testTmpDir();
   const manager = SessionManager.create(root, join(root, "sessions"));
@@ -323,6 +324,7 @@ it("wires an injected roaming factory for an admitted running home", async () =>
   const commands: string[] = [];
   Object.assign(host.pi, { registerCommand(name: string) { commands.push(name); } });
   try {
+    paths.globalRoot = root;
     spiderExtension(host.pi as never, { v0Intercom: factory, piVersion: "1.2.0" } as never);
     for (const handler of host.hooks.get("session_start") ?? []) {
       await handler({}, host.ctx);
@@ -349,11 +351,15 @@ it("wires an injected roaming factory for an admitted running home", async () =>
     expect(commands).toContain("spider");
     expect(commands).not.toContain("move");
   } finally {
-    for (const handler of host.hooks.get("session_shutdown") ?? []) await handler({ reason: "quit" }, host.ctx);
-    vi.restoreAllMocks();
-    if (previousCeiling === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
-    else process.env.GIT_CEILING_DIRECTORIES = previousCeiling;
-    rmSync(root, { recursive: true, force: true });
+    try {
+      for (const handler of host.hooks.get("session_shutdown") ?? []) await handler({ reason: "quit" }, host.ctx);
+    } finally {
+      paths.globalRoot = previousRoot;
+      vi.restoreAllMocks();
+      if (previousCeiling === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
+      else process.env.GIT_CEILING_DIRECTORIES = previousCeiling;
+      rmSync(root, { recursive: true, force: true });
+    }
   }
 });
 
@@ -401,6 +407,7 @@ it.each([
   const hostIntercom = await import("../roam/intercom.js");
   const { default: spiderExtension } = await import("../extension.js");
   const root = mkdtempSync(join(testTmpDir(), "host-gate-"));
+  const previousRoot = paths.globalRoot;
   const previousCeiling = process.env.GIT_CEILING_DIRECTORIES, previousChild = process.env.PI_SUBAGENT_CHILD;
   process.env.GIT_CEILING_DIRECTORIES = testTmpDir();
   process.env.PI_SUBAGENT_CHILD = scenario.child ? "1" : "0";
@@ -421,6 +428,7 @@ it.each([
   const host = createHostSessionFixture({ cwd: root, sessionId, sessionName: "host-gate", sessionManager: manager });
   if (scenario.child) host.ctx.mode = "rpc";
   try {
+    paths.globalRoot = root;
     spiderExtension(host.pi as never, { v0Intercom: factory, piVersion: "1.2.0" } as never);
     for (const handler of host.hooks.get("session_start") ?? []) {
       await handler({}, host.ctx);
@@ -447,11 +455,15 @@ it.each([
     }
     expect(prepare).toHaveBeenCalledTimes(scenario.create && scenario.kind === "ordinary" && scenario.home !== "moving" ? 1 : 0);
   } finally {
-    for (const handler of host.hooks.get("session_shutdown") ?? []) await handler({ reason: "quit" }, host.ctx);
-    vi.restoreAllMocks();
-    if (previousCeiling === undefined) delete process.env.GIT_CEILING_DIRECTORIES; else process.env.GIT_CEILING_DIRECTORIES = previousCeiling;
-    if (previousChild === undefined) delete process.env.PI_SUBAGENT_CHILD; else process.env.PI_SUBAGENT_CHILD = previousChild;
-    rmSync(root, { recursive: true, force: true });
+    try {
+      for (const handler of host.hooks.get("session_shutdown") ?? []) await handler({ reason: "quit" }, host.ctx);
+    } finally {
+      paths.globalRoot = previousRoot;
+      vi.restoreAllMocks();
+      if (previousCeiling === undefined) delete process.env.GIT_CEILING_DIRECTORIES; else process.env.GIT_CEILING_DIRECTORIES = previousCeiling;
+      if (previousChild === undefined) delete process.env.PI_SUBAGENT_CHILD; else process.env.PI_SUBAGENT_CHILD = previousChild;
+      rmSync(root, { recursive: true, force: true });
+    }
   }
 });
 

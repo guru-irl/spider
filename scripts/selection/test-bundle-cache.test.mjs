@@ -53,6 +53,39 @@ test('local run cleanup removes only the local run cache', async () => {
   }
 });
 
+test('teardown removes owned fixtures even when bundle cleanup fails', async () => {
+  const parent = resolve('.spider/scratch');
+  await mkdir(parent, { recursive: true });
+  const root = await mkdtemp(join(parent, 'bundle-teardown-test-'));
+  try {
+    const setup = new URL('../../vitest.herdr-global-setup.ts', import.meta.url).href;
+    const script = `
+      import assert from 'node:assert/strict';
+      import { chmod, mkdir, rm, writeFile } from 'node:fs/promises';
+      import { existsSync } from 'node:fs';
+      import { join } from 'node:path';
+      const { setup, teardown } = await import(${JSON.stringify(setup)});
+      delete process.env.GITHUB_RUN_ID;
+      setup({ config: { watch: false } });
+      const badTemp = join(process.cwd(), 'bad-temp');
+      await mkdir(badTemp); await chmod(badTemp, 0o777);
+      process.env.TMPDIR = badTemp;
+      const owned = join(process.cwd(), '.spider/scratch/h/owned');
+      await mkdir(owned, { recursive: true });
+      await writeFile(join(owned, 'test-owner.json'), JSON.stringify({
+        runId: process.env.SPIDER_HERDR_TEST_RUN_ID, mode: 'fake', binary: join(owned, 'hc')
+      }));
+      let failure;
+      try { await teardown(); } catch (error) { failure = error; }
+      assert.equal(existsSync(owned), false, 'owned fixture should be removed');
+      assert.match(String(failure), /Herdr test teardown failed:.*private or sticky/);
+      await rm(join(process.cwd(), '.spider/scratch/h'), { recursive: true });
+      await assert.rejects(teardown(), /Herdr test teardown failed:.*private or sticky/);
+    `;
+    execFileSync(process.execPath, ['--input-type=module', '-e', script], { cwd: root, stdio: 'pipe' });
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
 test('separate recorder directories do not reuse each other’s fixture side effects', async () => {
   const { cacheFixture, testBundleOptions } = await import('../test-bundle-fixtures.mjs');
   const savedRun = process.env.SPIDER_HERDR_TEST_RUN_ID, savedCi = process.env.GITHUB_RUN_ID, savedMap = process.env.SPIDER_SELECTION_DIR;

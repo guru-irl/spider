@@ -256,7 +256,10 @@ it("opens the same Decisions overlay from CSI-u and the dock link", async () => 
   expect(app.screen()).toEqual(overlay);
   expect(app.overlays).toHaveLength(2);
   expect(dock[y]?.trimEnd()).toMatch(/1 open decision$/u);
-  expect(overlay.at(-2)?.trimEnd()).toContain(`Open from chat: ${hint}`);
+  const footer = overlay.findIndex(row => row.includes("Esc close"));
+  expect(overlay[footer]?.trimEnd().endsWith(`Esc close   ${hint} open from chat`)).toBe(true);
+  expect(overlay[footer - 1]?.trim()).toBe("");
+  expect(overlay[footer - 2]?.trim()).not.toBe("");
 });
 
 it.each(["alt+k", "off"])("shows the configured Decisions hint only inside the screen (%s)", async shortcut => {
@@ -272,11 +275,9 @@ it.each(["alt+k", "off"])("shows the configured Decisions hint only inside the s
   expect(screen.join("\n")).toContain("Decisions · 1 open");
   expect(dock?.trimEnd()).toMatch(/1 open decision$/u);
   expect(screen.join("\n")).not.toContain(`${alt}+Shift+D`);
-  if (shortcut === "off") {
-    expect(screen.join("\n")).not.toContain("Open from chat:");
-  } else {
-    expect(screen.at(-2)?.trimEnd()).toContain(`Open from chat: ${alt}+K`);
-  }
+  const footer = screen.find(row => row.includes("Esc close"))?.trimEnd();
+  expect(footer?.endsWith(shortcut === "off" ? "Esc close" : `Esc close   ${alt}+K open from chat`)).toBe(true);
+  if (shortcut === "off") expect(screen.join("\n")).not.toContain("open from chat");
 });
 
 it("clicks only the right-aligned link and keeps the editor", async () => {
@@ -359,9 +360,11 @@ it("opens identical Status frames via the dock, /status, and Option+Shift+S CSI-
   expect(dock?.trimEnd()).toMatch(/1 open decision +\u{EDA6} {2}status · 12m ago$/u);
   await click(app, "status ·");
   const status = app.screen();
-  expect(status[0]).toContain("Status · updated 12m ago");
-  expect(status.join("\n")).toContain(report.headline);
-  expect(status.at(-2)).toContain(`Open from chat: ${hint}`);
+  expect(status.slice(0, 3).map(row => row.trim())).toEqual(["Status · stock · updated 12m ago", "", report.headline]);
+  const footer = status.findIndex(row => row.includes("Esc close"));
+  expect(status[footer]?.trim()).toBe(`Esc close   ${hint} open from chat`);
+  expect(status[footer - 1]?.trim()).toBe("");
+  expect(status[footer - 2]?.trim()).toBe("• Counts may be stale.");
   app.send("\x1b");
   expect(app.keys.has("alt+shift+s")).toBe(true);
   expect(matchesKey("\x1bS", "alt+shift+s")).toBe(false);
@@ -420,7 +423,7 @@ it("uses the previous view after reload even when its report version was pruned"
   await reloaded.run({ ...setStatus, headline: "A live update after reload." });
   expect(reloaded.screen().join("\n")).toContain("A live update after reload.");
   await reloaded.stop();
-  expect(reloaded.screen().join("\n")).not.toContain("Status · updated");
+  expect(reloaded.screen().join("\n")).not.toContain("Status · stock");
 });
 
 it("shows only the current session's report and age when a peer in the project has a newer report", async () => {
@@ -440,7 +443,7 @@ it("shows only the current session's report and age when a peer in the project h
   expect.soft(dock?.trimEnd()).toMatch(/status · 35m ago$/u);
   await click(reloaded, "status ·");
   const lines = reloaded.screen();
-  expect.soft(lines[0]).toContain("Status · updated 35m ago");
+  expect.soft(lines[0]).toContain("Status · stock · updated 35m ago");
   expect(lines.join("\n")).toContain(report.headline);
   expect.soft(lines.join("\n")).not.toContain(peerHeadline);
   const seen = reloaded.session.getEntries().findLast(row => row.type === "custom" && row.customType === "spider.status-seen");
@@ -457,9 +460,9 @@ it("repaints the dock and the open report at age boundaries and cancels the time
   expect(app.screen().join("\n")).toContain("status · just now");
   void app.commands.get("status")?.();
   await Promise.resolve();
-  expect(app.screen()[0]).toContain("Status · updated just now");
+  expect(app.screen()[0]).toContain("Status · stock · updated just now");
   vi.advanceTimersByTime(60_000);
-  expect(app.screen()[0]).toContain("Status · updated 1m ago");
+  expect(app.screen()[0]).toContain("Status · stock · updated 1m ago");
   app.send("\x1b");
   expect(app.screen().join("\n")).toContain("status · 1m ago");
   await app.stop();
@@ -504,11 +507,11 @@ it("keeps Decisions on a colliding chord and leaves both Status fallbacks usable
   const dock = app.screen().find(row => row.includes("status ·"));
   expect(dock?.trimEnd()).toMatch(/status · just now$/u);
   await click(app, "status ·");
-  expect(app.screen()[0]).toContain("Status · updated");
+  expect(app.screen()[0]).toContain("Status · stock · updated");
   app.send("\x1b");
   void app.commands.get("status")?.();
   await Promise.resolve();
-  expect(app.screen()[0]).toContain("Status · updated");
+  expect(app.screen()[0]).toContain("Status · stock · updated");
 });
 
 it.each(["alt+k", "off"])("keeps Status available with decisions.statusKey set to %s", async statusKey => {
@@ -520,8 +523,9 @@ it.each(["alt+k", "off"])("keeps Status available with decisions.statusKey set t
   if (statusKey === "off") void app.commands.get("status")?.();
   else app.send("\x1b[107;3u");
   await Promise.resolve();
-  expect(app.screen()[0]).toContain("Status · updated");
-  expect(app.screen().at(-2)?.trim()).toBe(statusKey === "off" ? "" : `Open from chat: ${alt}+K`);
+  const screen = app.screen();
+  expect(screen[0]).toContain("Status · stock · updated");
+  expect(screen.find(row => row.includes("Esc close"))?.trim()).toBe(statusKey === "off" ? "Esc close" : `Esc close   ${alt}+K open from chat`);
 });
 
 it("highlights fenced Markdown previews without printing the fences", async () => {

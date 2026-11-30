@@ -33,9 +33,9 @@ it("joins cards and routes clicks on repeated cached pi 1.6 layouts", () => {
   };
   const draw = () => joinToolCards(container, container.render(), 10,
     child => child === first || child === second, (row, edge) => row === edge);
-  expect(draw()).toEqual(["top", "first", "bottom", "second", "bottom"]);
-  expect(draw()).toEqual(["top", "first", "bottom", "second", "bottom"]);
-  expect(container.handleMouse({ type: "click", button: "left", x: 0, y: 3, width: 10, height: 5 })).toEqual({ handled: true });
+  expect(draw()).toEqual(["top", "first", "bottom", "top", "second", "bottom"]);
+  expect(draw()).toEqual(["top", "first", "bottom", "top", "second", "bottom"]);
+  expect(container.handleMouse({ type: "click", button: "left", x: 0, y: 4, width: 10, height: 6 })).toEqual({ handled: true });
   expect(clicks).toEqual(["second:1"]);
   expect(childLines.lines).toEqual(["top", "first", "bottom", "", "top", "second", "bottom"]);
   clicks.length = 0;
@@ -68,9 +68,9 @@ it("preserves child mouse coordinates when a cached card owns its spacer", () =>
   };
   const draw = () => joinToolCards(container, container.render(), 10,
     child => child === first || child === second, (row, edge) => row === edge);
-  expect(draw()).toEqual(["top", "first", "bottom", "second", "bottom"]);
-  expect(draw()).toEqual(["top", "first", "bottom", "second", "bottom"]);
-  container.handleMouse({ type: "click", button: "left", x: 0, y: 3, width: 10, height: 5 });
+  expect(draw()).toEqual(["top", "first", "bottom", "top", "second", "bottom"]);
+  expect(draw()).toEqual(["top", "first", "bottom", "top", "second", "bottom"]);
+  container.handleMouse({ type: "click", button: "left", x: 0, y: 4, width: 10, height: 6 });
   expect(clicks).toEqual([2]);
   expect(container.childLines).toBe(childLines);
 });

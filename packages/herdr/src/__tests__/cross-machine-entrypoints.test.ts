@@ -16,7 +16,7 @@ function makePorts() {
 }
 const open = (intent: unknown, ports: unknown) => (actions as any).openMachinePicker(intent, ports);
 
-it('tab plus shows machines before new menu', () => {
+it('an explicit menu intent can still show the machine picker first', () => {
   const h = makePorts(); open({ place: 'tab', program: 'menu' }, h.ports);
   expect(h.overlays).toHaveLength(1);
   expect(h.overlays[0]).toMatchObject({ mod: 'spider-machine-picker', props: { continuation: 'menu', machineKey: 'box-1.invalid', intent: { space: 's1', place: 'tab', program: { kind: 'shell' } } } });
@@ -55,7 +55,7 @@ it('new menu consumes one selection ticket, bound to its operation', () => {
   expect((actions as any).consumeMenuTicket(ticket, store)).toBeNull();
 });
 
-it('split entry captures the clicked pane instead of the later focus', () => {
+it('an explicit picker request captures its pane instead of the later focus', () => {
   const overlays: any[] = [];
   const host: any = { focused: () => ({ space: 's1', tab: 'tab-2', pane: 'pane-other' }),
     spaces: () => [{ id: 's1', machine: null, tabs: [{ id: 'tab-1' }, { id: 'tab-2' }] }],

@@ -4,18 +4,6 @@
     "0.1.13": {
       "pane": [
         {
-          "id": "b-pane-entry-imports",
-          "file": "main.js",
-          "anchor": "import { identityPill } from \"./shared/look.js\";",
-          "replacement": "import { identityPill } from \"./shared/look.js\";\nimport { openPickerFromHost } from \"./machines/actions.js\";"
-        },
-        {
-          "id": "b-pane-split-entry",
-          "file": "main.js",
-          "anchor": "/* spider-look:confirm-session-close */        if (command === \"pane.close\") this.closePane(args);\n        else run(command, args);",
-          "replacement": "/* spider-look:confirm-session-close */        if (command === \"pane.close\") this.closePane(args);\n        else if (command === \"pane.split\") openPickerFromHost({ place: args.direction, program: { kind: \"shell\" }, pane: args.pane }, herdrApi);\n        else run(command, args);"
-        },
-        {
           "id": "b-pane-machine-import",
           "file": "main.js",
           "anchor": "import { middlePath } from \"./shared/feed.js\";",
@@ -120,16 +108,10 @@
       ],
       "tabs": [
         {
-          "id": "b-tabs-entry-imports",
-          "file": "main.js",
-          "anchor": "import { initTabAutoHide, renderTabAutoHide, closeTabAutoHide, TAB_BAR_HEIGHT } from \"./autohide.js\";",
-          "replacement": "import { initTabAutoHide, renderTabAutoHide, closeTabAutoHide, TAB_BAR_HEIGHT } from \"./autohide.js\";\nimport * as machineHerdr from \"herdr\";\nimport { openPickerFromHost } from \"./machines/actions.js\";"
-        },
-        {
           "id": "b-tabs-plus-entry",
           "file": "main.js",
           "anchor": "this.tabAuto ? this.tabAuto.newMenu(cx) : openOverlay({ mod: \"new-menu\", kind: \"popup\", width: 250, height: 512 })",
-          "replacement": "openPickerFromHost({ place: \"tab\", program: \"menu\", space: space?.id }, machineHerdr)"
+          "replacement": "this.tabAuto && spaces().some(s => s.active && s.machine === null) ? this.tabAuto.newMenu(cx) : openOverlay({ mod: \"spider-new-menu\", kind: \"popup\", width: 250, height: 512 })"
         },
         {
           "id": "b-navigation-drop-import",
@@ -146,28 +128,16 @@
       ],
       "menu": [
         {
-          "id": "b-menu-entry-imports",
-          "file": "main.js",
-          "anchor": "/* spider-look:a-menu-notify */import { run, props, closeOverlay, openOverlay, theme, keys, terminals, spaces, panes, exec, notify } from \"herdr\";",
-          "replacement": "/* spider-look:a-menu-notify */import { run, props, closeOverlay, openOverlay, theme, keys, terminals, spaces, panes, exec, notify } from \"herdr\";\nimport * as machineHerdr from \"herdr\";\nimport { openPickerFromHost } from \"./machines/actions.js\";"
-        },
-        {
           "id": "b-menu-model-splits",
           "file": "main.js",
           "anchor": "        [\"Split right\", \"pane.split\", { direction: \"right\", pane: tg.pane }],\n        [\"Split down\", \"pane.split\", { direction: \"down\", pane: tg.pane }],",
           "replacement": "        ...(panes().some(pane => pane.pane === tg.pane) ? [\n          [\"Split right\", \"pane.split\", { direction: \"right\", pane: tg.pane }],\n          [\"Split down\", \"pane.split\", { direction: \"down\", pane: tg.pane }],\n        ] : []),"
         },
         {
-          "id": "b-menu-creation-entry",
-          "file": "main.js",
-          "anchor": "    if (it[1] === \"worktree\") openOverlay(",
-          "replacement": "    if (it[1] === \"pane.split\") openPickerFromHost({ place: it[2].direction, program: { kind: \"shell\" }, pane: it[2].pane }, machineHerdr);\n    else if (it[1] === \"tab.new\") openPickerFromHost({ place: \"tab\", program: { kind: \"shell\" }, space: it[2].space }, machineHerdr);\n    else if (it[1] === \"worktree\") openOverlay("
-        },
-        {
           "id": "b-menu-action-import",
           "file": "main.js",
           "anchor": "import { v_flex, h_flex } from \"gpui-base\";",
-          "replacement": "import { v_flex, h_flex } from \"gpui-base\";\nimport { routeMenuPaneCommand } from \"./actions.js\";"
+          "replacement": "import { v_flex, h_flex } from \"gpui-base\";\nimport * as machineHerdr from \"herdr\";\nimport { routeMenuPaneCommand } from \"./actions.js\";"
         },
         {
           "id": "b-menu-proxy-park-row",
@@ -199,7 +169,7 @@
           "id": "b-new-menu-destination",
           "file": "main.js",
           "anchor": "    const machine = spaces().find(s => s.active)?.machine;",
-          "replacement": "    const ticket = props()?.machineTicket;\n    const selection = ticket ? peekMenuTicket(ticket, machineHerdr) : null;\n    const machine = selection ? selection.alias : spaces().find(s => s.active)?.machine;"
+          "replacement": "    const ticket = props()?.machineTicket;\n    const selection = ticket ? peekMenuTicket(ticket, machineHerdr) : null;\n    const machine = selection?.alias ?? null;"
         },
         {
           "id": "b-new-menu-invalid-ticket",
@@ -208,22 +178,28 @@
           "replacement": "    this.handle.focus();\n    if (ticket && !selection) { this.agents = []; this.failed = true; return; }\n    cx.spawn(async cx => {"
         },
         {
+          "id": "b-new-menu-local-space",
+          "file": "main.js",
+          "anchor": "    const space = spaces().find(s => s.active);",
+          "replacement": "    const list = spaces(), ticket = props()?.machineTicket;\n    const space = list.find(s => s.active);\n    const local = space?.machine === null ? space : list.find(s => s.machine === null);\n    const canCreate = Boolean(ticket || local);\n    const createTab = (program, args) => {\n      if (ticket) void chooseMenuProgram(ticket, program, space?.id, machineHerdr);\n      else if (local) run(\"tab.new\", { space: local.id, ...args });\n    };"
+        },
+        {
           "id": "b-new-menu-keyboard-entry",
           "file": "main.js",
-          "anchor": "run(\"tab.new\", { name: agent.name, space: space?.id, argv: agent.run });",
-          "replacement": "void chooseMenuProgram(props()?.machineTicket, { kind: \"agent\", key: agent.key }, space?.id, machineHerdr);"
+          "anchor": "        if (!agent) return;\n        closeOverlay(props().overlay);\n        run(\"tab.new\", { name: agent.name, space: space?.id, argv: agent.run });",
+          "replacement": "        if (!agent || !canCreate) return;\n        closeOverlay(props().overlay);\n        createTab({ kind: \"agent\", key: agent.key }, { name: agent.name, argv: agent.run });"
         },
         {
           "id": "b-new-menu-terminal-entry",
           "file": "main.js",
-          "anchor": "() => run(\"tab.new\", { space: space?.id })",
-          "replacement": "() => { void chooseMenuProgram(props()?.machineTicket, { kind: \"shell\" }, space?.id, machineHerdr); }"
+          "anchor": "() => run(\"tab.new\", { space: space?.id }), shortcut(\"tab.new\")",
+          "replacement": "() => createTab({ kind: \"shell\" }), shortcut(\"tab.new\"), canCreate"
         },
         {
           "id": "b-new-menu-agent-entry",
           "file": "main.js",
-          "anchor": "() => run(\"tab.new\", { name: a.name, space: space?.id, argv: a.run })",
-          "replacement": "() => { void chooseMenuProgram(props()?.machineTicket, { kind: \"agent\", key: a.key }, space?.id, machineHerdr); }"
+          "anchor": "() => run(\"tab.new\", { name: a.name, space: space?.id, argv: a.run }), a.installed ? (i < 9 ? String(i + 1) : \"\") : \"not installed\", a.installed",
+          "replacement": "() => createTab({ kind: \"agent\", key: a.key }, { name: a.name, argv: a.run }), a.installed ? (i < 9 ? String(i + 1) : \"\") : \"not installed\", a.installed && canCreate"
         }
       ],
       "agents": [
@@ -358,18 +334,6 @@
     "0.1.16": {
       "pane": [
         {
-          "id": "b-pane-entry-imports",
-          "file": "main.js",
-          "anchor": "import { identityPill } from \"./shared/look.js\";",
-          "replacement": "import { identityPill } from \"./shared/look.js\";\nimport { openPickerFromHost } from \"./machines/actions.js\";"
-        },
-        {
-          "id": "b-pane-split-entry",
-          "file": "main.js",
-          "anchor": "/* spider-look:confirm-session-close */        if (command === \"pane.close\") this.closePane(args);\n        else run(command, args);",
-          "replacement": "/* spider-look:confirm-session-close */        if (command === \"pane.close\") this.closePane(args);\n        else if (command === \"pane.split\") openPickerFromHost({ place: args.direction, program: { kind: \"shell\" }, pane: args.pane }, herdrApi);\n        else run(command, args);"
-        },
-        {
           "id": "b-pane-machine-import",
           "file": "main.js",
           "anchor": "import { middlePath } from \"./shared/feed.js\";",
@@ -474,16 +438,10 @@
       ],
       "tabs": [
         {
-          "id": "b-tabs-entry-imports",
-          "file": "main.js",
-          "anchor": "import { initTabAutoHide, renderTabAutoHide, closeTabAutoHide, TAB_BAR_HEIGHT } from \"./autohide.js\";",
-          "replacement": "import { initTabAutoHide, renderTabAutoHide, closeTabAutoHide, TAB_BAR_HEIGHT } from \"./autohide.js\";\nimport * as machineHerdr from \"herdr\";\nimport { openPickerFromHost } from \"./machines/actions.js\";"
-        },
-        {
           "id": "b-tabs-plus-entry",
           "file": "main.js",
           "anchor": "this.tabAuto ? this.tabAuto.newMenu(cx) : openOverlay({ mod: \"new-menu\", kind: \"popup\", width: 250, height: 512 })",
-          "replacement": "openPickerFromHost({ place: \"tab\", program: \"menu\", space: space?.id }, machineHerdr)"
+          "replacement": "this.tabAuto && spaces().some(s => s.active && s.machine === null) ? this.tabAuto.newMenu(cx) : openOverlay({ mod: \"spider-new-menu\", kind: \"popup\", width: 250, height: 512 })"
         },
         {
           "id": "b-navigation-drop-import",
@@ -500,22 +458,10 @@
       ],
       "menu": [
         {
-          "id": "b-menu-entry-imports",
-          "file": "main.js",
-          "anchor": "/* spider-look:a-menu-notify */import { run, props, closeOverlay, openOverlay, theme, keys, terminals, spaces, panes, exec, notify } from \"herdr\";",
-          "replacement": "/* spider-look:a-menu-notify */import { run, props, closeOverlay, openOverlay, theme, keys, terminals, spaces, panes, exec, notify } from \"herdr\";\nimport * as machineHerdr from \"herdr\";\nimport { openPickerFromHost } from \"./machines/actions.js\";"
-        },
-        {
-          "id": "b-menu-creation-entry",
-          "file": "main.js",
-          "anchor": "    if (it[1] === \"worktree\") openOverlay(",
-          "replacement": "    if (it[1] === \"pane.split\") openPickerFromHost({ place: it[2].direction, program: { kind: \"shell\" }, pane: it[2].pane }, machineHerdr);\n    else if (it[1] === \"tab.new\") openPickerFromHost({ place: \"tab\", program: { kind: \"shell\" }, space: it[2].space }, machineHerdr);\n    else if (it[1] === \"worktree\") openOverlay("
-        },
-        {
           "id": "b-menu-action-import",
           "file": "main.js",
           "anchor": "import { v_flex, h_flex } from \"gpui-base\";",
-          "replacement": "import { v_flex, h_flex } from \"gpui-base\";\nimport { routeMenuPaneCommand } from \"./actions.js\";"
+          "replacement": "import { v_flex, h_flex } from \"gpui-base\";\nimport * as machineHerdr from \"herdr\";\nimport { routeMenuPaneCommand } from \"./actions.js\";"
         },
         {
           "id": "b-menu-proxy-park-row",
@@ -547,7 +493,7 @@
           "id": "b-new-menu-destination",
           "file": "main.js",
           "anchor": "    const machine = spaces().find(s => s.active)?.machine;",
-          "replacement": "    const ticket = props()?.machineTicket;\n    const selection = ticket ? peekMenuTicket(ticket, machineHerdr) : null;\n    const machine = selection ? selection.alias : spaces().find(s => s.active)?.machine;"
+          "replacement": "    const ticket = props()?.machineTicket;\n    const selection = ticket ? peekMenuTicket(ticket, machineHerdr) : null;\n    const machine = selection?.alias ?? null;"
         },
         {
           "id": "b-new-menu-invalid-ticket",
@@ -556,22 +502,28 @@
           "replacement": "    this.handle.focus();\n    if (ticket && !selection) { this.agents = []; this.failed = true; return; }\n    cx.spawn(async cx => {"
         },
         {
+          "id": "b-new-menu-local-space",
+          "file": "main.js",
+          "anchor": "    const space = spaces().find(s => s.active);",
+          "replacement": "    const list = spaces(), ticket = props()?.machineTicket;\n    const space = list.find(s => s.active);\n    const local = space?.machine === null ? space : list.find(s => s.machine === null);\n    const canCreate = Boolean(ticket || local);\n    const createTab = (program, args) => {\n      if (ticket) void chooseMenuProgram(ticket, program, space?.id, machineHerdr);\n      else if (local) run(\"tab.new\", { space: local.id, ...args });\n    };"
+        },
+        {
           "id": "b-new-menu-keyboard-entry",
           "file": "main.js",
-          "anchor": "run(\"tab.new\", { name: agent.name, space: space?.id, argv: agent.run });",
-          "replacement": "void chooseMenuProgram(props()?.machineTicket, { kind: \"agent\", key: agent.key }, space?.id, machineHerdr);"
+          "anchor": "        if (!agent) return;\n        closeOverlay(props().overlay);\n        run(\"tab.new\", { name: agent.name, space: space?.id, argv: agent.run });",
+          "replacement": "        if (!agent || !canCreate) return;\n        closeOverlay(props().overlay);\n        createTab({ kind: \"agent\", key: agent.key }, { name: agent.name, argv: agent.run });"
         },
         {
           "id": "b-new-menu-terminal-entry",
           "file": "main.js",
-          "anchor": "() => run(\"tab.new\", { space: space?.id })",
-          "replacement": "() => { void chooseMenuProgram(props()?.machineTicket, { kind: \"shell\" }, space?.id, machineHerdr); }"
+          "anchor": "() => run(\"tab.new\", { space: space?.id }), shortcut(\"tab.new\")",
+          "replacement": "() => createTab({ kind: \"shell\" }), shortcut(\"tab.new\"), canCreate"
         },
         {
           "id": "b-new-menu-agent-entry",
           "file": "main.js",
-          "anchor": "() => run(\"tab.new\", { name: a.name, space: space?.id, argv: a.run })",
-          "replacement": "() => { void chooseMenuProgram(props()?.machineTicket, { kind: \"agent\", key: a.key }, space?.id, machineHerdr); }"
+          "anchor": "() => run(\"tab.new\", { name: a.name, space: space?.id, argv: a.run }), a.installed ? (i < 9 ? String(i + 1) : \"\") : \"not installed\", a.installed",
+          "replacement": "() => createTab({ kind: \"agent\", key: a.key }, { name: a.name, argv: a.run }), a.installed ? (i < 9 ? String(i + 1) : \"\") : \"not installed\", a.installed && canCreate"
         }
       ],
       "agents": [
@@ -706,18 +658,6 @@
     "0.1.18": {
       "pane": [
         {
-          "id": "b-pane-entry-imports",
-          "file": "main.js",
-          "anchor": "import { identityPill } from \"./shared/look.js\";",
-          "replacement": "import { identityPill } from \"./shared/look.js\";\nimport { openPickerFromHost } from \"./machines/actions.js\";"
-        },
-        {
-          "id": "b-pane-split-entry",
-          "file": "main.js",
-          "anchor": "/* spider-look:confirm-session-close */        if (command === \"pane.close\") this.closePane(args);\n        else run(command, args);",
-          "replacement": "/* spider-look:confirm-session-close */        if (command === \"pane.close\") this.closePane(args);\n        else if (command === \"pane.split\") openPickerFromHost({ place: args.direction, program: { kind: \"shell\" }, pane: args.pane }, herdrApi);\n        else run(command, args);"
-        },
-        {
           "id": "b-pane-machine-import",
           "file": "main.js",
           "anchor": "import { middlePath } from \"./shared/feed.js\";",
@@ -822,16 +762,10 @@
       ],
       "tabs": [
         {
-          "id": "b-tabs-entry-imports",
-          "file": "main.js",
-          "anchor": "import { initTabAutoHide, renderTabAutoHide, closeTabAutoHide, TAB_BAR_HEIGHT } from \"./autohide.js\";",
-          "replacement": "import { initTabAutoHide, renderTabAutoHide, closeTabAutoHide, TAB_BAR_HEIGHT } from \"./autohide.js\";\nimport * as machineHerdr from \"herdr\";\nimport { openPickerFromHost } from \"./machines/actions.js\";"
-        },
-        {
           "id": "b-tabs-plus-entry",
           "file": "main.js",
           "anchor": "this.tabAuto ? this.tabAuto.newMenu(cx) : openOverlay({ mod: \"new-menu\", kind: \"popup\", width: 250, height: 512 })",
-          "replacement": "openPickerFromHost({ place: \"tab\", program: \"menu\", space: space?.id }, machineHerdr)"
+          "replacement": "this.tabAuto && spaces().some(s => s.active && s.machine === null) ? this.tabAuto.newMenu(cx) : openOverlay({ mod: \"spider-new-menu\", kind: \"popup\", width: 250, height: 512 })"
         },
         {
           "id": "b-navigation-drop-import",
@@ -848,22 +782,10 @@
       ],
       "menu": [
         {
-          "id": "b-menu-entry-imports",
-          "file": "main.js",
-          "anchor": "/* spider-look:a-menu-notify */import { run, props, closeOverlay, openOverlay, theme, keys, terminals, spaces, panes, exec, notify } from \"herdr\";",
-          "replacement": "/* spider-look:a-menu-notify */import { run, props, closeOverlay, openOverlay, theme, keys, terminals, spaces, panes, exec, notify } from \"herdr\";\nimport * as machineHerdr from \"herdr\";\nimport { openPickerFromHost } from \"./machines/actions.js\";"
-        },
-        {
-          "id": "b-menu-creation-entry",
-          "file": "main.js",
-          "anchor": "    if (it[1] === \"worktree\") openOverlay(",
-          "replacement": "    if (it[1] === \"pane.split\") openPickerFromHost({ place: it[2].direction, program: { kind: \"shell\" }, pane: it[2].pane }, machineHerdr);\n    else if (it[1] === \"tab.new\") openPickerFromHost({ place: \"tab\", program: { kind: \"shell\" }, space: it[2].space }, machineHerdr);\n    else if (it[1] === \"worktree\") openOverlay("
-        },
-        {
           "id": "b-menu-action-import",
           "file": "main.js",
           "anchor": "import { v_flex, h_flex } from \"gpui-base\";",
-          "replacement": "import { v_flex, h_flex } from \"gpui-base\";\nimport { routeMenuPaneCommand } from \"./actions.js\";"
+          "replacement": "import { v_flex, h_flex } from \"gpui-base\";\nimport * as machineHerdr from \"herdr\";\nimport { routeMenuPaneCommand } from \"./actions.js\";"
         },
         {
           "id": "b-menu-proxy-park-row",
@@ -895,7 +817,7 @@
           "id": "b-new-menu-destination",
           "file": "main.js",
           "anchor": "    const machine = spaces().find(s => s.active)?.machine;",
-          "replacement": "    const ticket = props()?.machineTicket;\n    const selection = ticket ? peekMenuTicket(ticket, machineHerdr) : null;\n    const machine = selection ? selection.alias : spaces().find(s => s.active)?.machine;"
+          "replacement": "    const ticket = props()?.machineTicket;\n    const selection = ticket ? peekMenuTicket(ticket, machineHerdr) : null;\n    const machine = selection?.alias ?? null;"
         },
         {
           "id": "b-new-menu-invalid-ticket",
@@ -904,22 +826,28 @@
           "replacement": "    this.handle.focus();\n    if (ticket && !selection) { this.agents = []; this.failed = true; return; }\n    cx.spawn(async cx => {"
         },
         {
+          "id": "b-new-menu-local-space",
+          "file": "main.js",
+          "anchor": "    const space = spaces().find(s => s.active);",
+          "replacement": "    const list = spaces(), ticket = props()?.machineTicket;\n    const space = list.find(s => s.active);\n    const local = space?.machine === null ? space : list.find(s => s.machine === null);\n    const canCreate = Boolean(ticket || local);\n    const createTab = (program, args) => {\n      if (ticket) void chooseMenuProgram(ticket, program, space?.id, machineHerdr);\n      else if (local) run(\"tab.new\", { space: local.id, ...args });\n    };"
+        },
+        {
           "id": "b-new-menu-keyboard-entry",
           "file": "main.js",
-          "anchor": "run(\"tab.new\", { name: agent.name, space: space?.id, argv: agent.run });",
-          "replacement": "void chooseMenuProgram(props()?.machineTicket, { kind: \"agent\", key: agent.key }, space?.id, machineHerdr);"
+          "anchor": "        if (!agent) return;\n        closeOverlay(props().overlay);\n        run(\"tab.new\", { name: agent.name, space: space?.id, argv: agent.run });",
+          "replacement": "        if (!agent || !canCreate) return;\n        closeOverlay(props().overlay);\n        createTab({ kind: \"agent\", key: agent.key }, { name: agent.name, argv: agent.run });"
         },
         {
           "id": "b-new-menu-terminal-entry",
           "file": "main.js",
-          "anchor": "() => run(\"tab.new\", { space: space?.id })",
-          "replacement": "() => { void chooseMenuProgram(props()?.machineTicket, { kind: \"shell\" }, space?.id, machineHerdr); }"
+          "anchor": "() => run(\"tab.new\", { space: space?.id }), shortcut(\"tab.new\")",
+          "replacement": "() => createTab({ kind: \"shell\" }), shortcut(\"tab.new\"), canCreate"
         },
         {
           "id": "b-new-menu-agent-entry",
           "file": "main.js",
-          "anchor": "() => run(\"tab.new\", { name: a.name, space: space?.id, argv: a.run })",
-          "replacement": "() => { void chooseMenuProgram(props()?.machineTicket, { kind: \"agent\", key: a.key }, space?.id, machineHerdr); }"
+          "anchor": "() => run(\"tab.new\", { name: a.name, space: space?.id, argv: a.run }), a.installed ? (i < 9 ? String(i + 1) : \"\") : \"not installed\", a.installed",
+          "replacement": "() => createTab({ kind: \"agent\", key: a.key }, { name: a.name, argv: a.run }), a.installed ? (i < 9 ? String(i + 1) : \"\") : \"not installed\", a.installed && canCreate"
         }
       ],
       "agents": [
@@ -1150,7 +1078,7 @@
   },
   "checks": {
     "0.1.13": {
-      "recordsHash": "c8e41220f153fc2ae7e49a67608b1833ef73978f56a8ca3f012151ab664f3bdc",
+      "recordsHash": "3ed3d0d8d47ea5a8c0405d553acfe4ddbb4031bf74e8dd86a14b09913f2191e3",
       "inputHashes": {
         "agents/main.js": "dc18c1ed0f7d192210cb1dbeed0eeb1622d20a51db640ebaaaebd2c23b254569",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
@@ -1175,18 +1103,18 @@
       "outputHashes": {
         "agents/main.js": "37ae5bd92472e4b1e0c04a41446d49440e918886009379e0647f240bf65df637",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
-        "menu/main.js": "5ef45102f05cebae0a617564613f195e993130c42d0f0ad56797f6e82c9d09e0",
+        "menu/main.js": "5e42755adfc73c639e7ba71f5b874142374add9be582545074f27d18f601d1cf",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
-        "new-menu/main.js": "6812b67392746317ae25f9f819d3ec6212ff151828f1284df6a17187c04157b5",
+        "new-menu/main.js": "d791282e0c629d5d18349e590f63ccee1b34356dcb1c696cfcde853b673fd422",
         "new-menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
         "pane/close.svg": "532eb25ce41976594b69b3735e1e2f892f18f39288da7e420832b9ee66dc4ff6",
-        "pane/main.js": "5fcc1f67089cec8975a4b2ed279725ec7f1f9129bcbba6b2e61f3e66e5c986c1",
+        "pane/main.js": "b6328941832a6f3a348c933e897b19692aa926021d56ab7724a66bba869b3e29",
         "pane/mod.json": "a10f79e972a197d0d51b37009180ac0e5518add50d601844b73cfb06539e2989",
         "pane/split-down.svg": "a9cbd394b0fe8bbb1881480dfb84072c2493f85e335b0b4c7de94b53d4a10d69",
         "pane/split-right.svg": "55b7bb600aad8463103f8848219ca8bcdc4cc620cdcb52325dde007f8275a637",
         "pane/unzoom.svg": "a061af514f83278f3b5f0bea6388b116ce66969897b202cd5709f4970b8750c6",
         "pane/zoom.svg": "e2d29d06235819c0b617029291adc8a9f4d31dc59264a50e97e55470e9ad2823",
-        "tabs/main.js": "907bf88f4502de28f6ca49d583a92e5b80334f088a866f52d82f806d18080140",
+        "tabs/main.js": "6574f1bfae5a76db858e08413c918a54fb98004eb227c0a7ba8653a87cf70eb3",
         "tabs/mod.json": "bd2a09edf56933dd318e75ce134b2c48aed56010b825f3c936f92a995e686c4d",
         "tabs/win-close.svg": "bc46f314ea68818459856618e10f694e53cccd947b3069286f1988927e8a1fac",
         "tabs/win-max.svg": "d8f2df2b1c3b3416ab765be0ad0b6f453f4c89e0c01ac01e4e10bd12e01b109a",
@@ -1201,7 +1129,7 @@
       }
     },
     "0.1.16": {
-      "recordsHash": "fe0729f925f57594cb4dd919791ff3dab6089f95be376f5fad76b64d2ebd8566",
+      "recordsHash": "32d4dc6200083291fd508584c46729edb7f952a49452a12d84776e0beb9e7ebf",
       "inputHashes": {
         "agents/main.js": "f70f423f434ca8e94f937f55adf18ef571da8bfc40a7d5bf984cf25fceae72ab",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
@@ -1226,18 +1154,18 @@
       "outputHashes": {
         "agents/main.js": "23f7e2108cd85519416d5b85a4c30b8e8bcd47e60ca7c1fdb63aadd8b0361de5",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
-        "menu/main.js": "06bc53750bb00caf29578d72a134229171d3fd167bdae3c89fe38bc8137929dd",
+        "menu/main.js": "0a01cd643742b531152c273c21258802d62a990d5dbfc5559e1bd07f1f783f24",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
-        "new-menu/main.js": "84110b585e4de7546e21a99320d9c2c418ff70c950e5829b89ecc3bf124e03dd",
+        "new-menu/main.js": "7945aa416d069b473828471b66ef29034764a710ddf2cefcbb5c32a6d98acc0b",
         "new-menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
         "pane/close.svg": "532eb25ce41976594b69b3735e1e2f892f18f39288da7e420832b9ee66dc4ff6",
-        "pane/main.js": "fc6dd358ca99a9294f6ae0ae4817bc54d9c8baae9ab585e8fd63962a80aa92f4",
+        "pane/main.js": "b87d40a6247778f873cc88e4f6fce9e8a865c64505632aafc3c0360ac514adf8",
         "pane/mod.json": "a10f79e972a197d0d51b37009180ac0e5518add50d601844b73cfb06539e2989",
         "pane/split-down.svg": "a9cbd394b0fe8bbb1881480dfb84072c2493f85e335b0b4c7de94b53d4a10d69",
         "pane/split-right.svg": "55b7bb600aad8463103f8848219ca8bcdc4cc620cdcb52325dde007f8275a637",
         "pane/unzoom.svg": "a061af514f83278f3b5f0bea6388b116ce66969897b202cd5709f4970b8750c6",
         "pane/zoom.svg": "e2d29d06235819c0b617029291adc8a9f4d31dc59264a50e97e55470e9ad2823",
-        "tabs/main.js": "3d71f804d52968f0f59d1bf10df1ff031cced5b32d85ba202d4f6512eee87e7a",
+        "tabs/main.js": "1971731826f9e60894796961e628a5a44fcf33ea605d43fe33decb35b9951c4f",
         "tabs/mod.json": "bd2a09edf56933dd318e75ce134b2c48aed56010b825f3c936f92a995e686c4d",
         "tabs/win-close.svg": "bc46f314ea68818459856618e10f694e53cccd947b3069286f1988927e8a1fac",
         "tabs/win-max.svg": "d8f2df2b1c3b3416ab765be0ad0b6f453f4c89e0c01ac01e4e10bd12e01b109a",
@@ -1252,7 +1180,7 @@
       }
     },
     "0.1.18": {
-      "recordsHash": "4029c136afc1b0294d708480b7afcb8b1d4fbd64c3b7dfaf71c0fbe40046dd10",
+      "recordsHash": "748c977637128ba589bc0c6992fe4505dcc7df357415e9f37a7b2eb48f5c69b9",
       "inputHashes": {
         "agents/main.js": "2cc0a961a4bb55702a37fe3335275600a27cfdc471c97d4615cfcccfe9fdcd66",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
@@ -1277,18 +1205,18 @@
       "outputHashes": {
         "agents/main.js": "f35a8bb903926ef210feb4a6ccbe7b70bda3497344b1ce1b23fea90eb5ea117e",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
-        "menu/main.js": "1457bba3b42e5fc0c88dcc2a3df9ae8f00b56748357252f74823f8bb2c2e9389",
+        "menu/main.js": "47aa07769d95a86cc0b1793fc39bb87e9f0e16fb9cd1c62ea2dfcad0a1b1d566",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
-        "new-menu/main.js": "84110b585e4de7546e21a99320d9c2c418ff70c950e5829b89ecc3bf124e03dd",
+        "new-menu/main.js": "7945aa416d069b473828471b66ef29034764a710ddf2cefcbb5c32a6d98acc0b",
         "new-menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
         "pane/close.svg": "532eb25ce41976594b69b3735e1e2f892f18f39288da7e420832b9ee66dc4ff6",
-        "pane/main.js": "bc5bcfd5a729a1dc06863f4a23d66430d3b3af71373edf4646c3e560d0ebc0e5",
+        "pane/main.js": "1ef3e50ea4cd1b27eb4fc5c8226f9b5a6bd14bd2f06d335b3bb0ea96df2d3f32",
         "pane/mod.json": "a10f79e972a197d0d51b37009180ac0e5518add50d601844b73cfb06539e2989",
         "pane/split-down.svg": "a9cbd394b0fe8bbb1881480dfb84072c2493f85e335b0b4c7de94b53d4a10d69",
         "pane/split-right.svg": "55b7bb600aad8463103f8848219ca8bcdc4cc620cdcb52325dde007f8275a637",
         "pane/unzoom.svg": "a061af514f83278f3b5f0bea6388b116ce66969897b202cd5709f4970b8750c6",
         "pane/zoom.svg": "e2d29d06235819c0b617029291adc8a9f4d31dc59264a50e97e55470e9ad2823",
-        "tabs/main.js": "3d71f804d52968f0f59d1bf10df1ff031cced5b32d85ba202d4f6512eee87e7a",
+        "tabs/main.js": "1971731826f9e60894796961e628a5a44fcf33ea605d43fe33decb35b9951c4f",
         "tabs/mod.json": "bd2a09edf56933dd318e75ce134b2c48aed56010b825f3c936f92a995e686c4d",
         "tabs/win-close.svg": "bc46f314ea68818459856618e10f694e53cccd947b3069286f1988927e8a1fac",
         "tabs/win-max.svg": "d8f2df2b1c3b3416ab765be0ad0b6f453f4c89e0c01ac01e4e10bd12e01b109a",

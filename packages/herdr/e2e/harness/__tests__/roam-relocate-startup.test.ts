@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { main } from '../../../../roam/src/cli.js';
 import { enterHostingEnvironment } from '../../fixtures/roam-hosting.js';
-import { invokeFixtureEnable, runRoamSetupCommands, type FixtureCommand, type RoamSetupInputs } from '../../fixtures/roam-setup.js';
+import { invokeFixtureEnable, runRoamEnrollmentCommands, runRoamSetupCommands, type FixtureCommand, type RoamSetupInputs } from '../../fixtures/roam-setup.js';
 
 const hubId = '00000000-0000-4000-8000-000000000001';
 const boxId = '00000000-0000-4000-8000-000000000002';
@@ -76,6 +76,44 @@ describe('relocation fixture setup', () => {
       [hub, ['roam', 'repo', 'map', 'fixture-repo', '/fixture/source', '--json']],
       [box, ['roam', 'repo', 'map', 'fixture-repo', '/fixture/box/clone', '--json']],
     ]);
+  });
+
+  it('enables the hub once and enrolls all four aliases after the first success', async () => {
+    const aliases = ['box-a', 'box-b', 'box-c', 'box-d'];
+    const boxes = aliases.map((alias, index) => {
+      const base = `/fixture/${alias}`;
+      return { alias, operationId: `enroll-${alias}`, destination: `${base}/clone`, id: `00000000-0000-4000-8000-00000000000${index + 2}`,
+        node: `${base}/node`, core: `${base}/hc`, coreUnit: 'herdr-core.service', root: `${base}/spider`, prefix: `${base}/runtime`,
+        agent: `${base}/agent`, env: { HC_SESSION: alias }, cli: `${base}/runtime/cli.mjs` };
+    });
+    const calls: { host: FixtureCommand; argv: readonly string[] }[] = [];
+    const run = async (host: FixtureCommand, argv: readonly string[]) => {
+      calls.push({ host, argv });
+      switch (argv[1]) {
+        case 'setup': return { code: 0, reason: 'setup-complete', value: { machineId: hubId } };
+        case 'provision': return { code: 0, reason: 'installed', value: { installedCli: boxes.find(box => box.alias === argv[2])?.cli } };
+        case 'enable': return { code: 0, reason: 'roaming-enabled', value: null };
+        case 'repo': return { code: 0, reason: 'repository-mapped', value: null };
+        default: throw new Error(`unexpected command: ${argv.join(' ')}`);
+      }
+    };
+    const ports = {
+      run,
+      async beforeProvision() { return null; },
+      async afterProvision(_id: string, host: FixtureCommand) { return boxes.find(box => box.cli === host.cli)!.id; },
+    };
+    const result = await runRoamEnrollmentCommands({ ...input, boxes }, ports);
+    expect(calls.filter(({ host, argv }) => host === hub && argv[1] === 'enable')).toHaveLength(1);
+    const enrollments = calls.filter(({ host, argv }) => host === hub && argv[1] === 'provision');
+    expect(enrollments.map(({ argv }) => [argv[2], argv[3], argv[argv.indexOf('--operation-id') + 1]])).toEqual([
+      ['box-a', '--enroll', 'enroll-box-a'], ['box-b', '--enroll', 'enroll-box-b'],
+      ['box-c', '--enroll', 'enroll-box-c'], ['box-d', '--enroll', 'enroll-box-d'],
+    ]);
+    expect(calls.filter(({ host, argv }) => host !== hub && argv[1] === 'enable').map(({ host }) => host.env.HC_SESSION)).toEqual(aliases);
+    expect(calls.filter(({ argv }) => argv[1] === 'repo').map(({ argv }) => argv[4])).toEqual([input.source, ...boxes.map(box => box.destination)]);
+    expect(result.hubId).toBe(hubId);
+    expect([...result.boxes].map(([alias, box]) => [alias, box.id, box.cli, box.root, box.agent])).toEqual(
+      boxes.map(box => [box.alias, box.id, box.cli, box.root, box.agent]));
   });
 
   it('does not provision if hub enable fails or invoke a relative CLI from a receipt', async () => {

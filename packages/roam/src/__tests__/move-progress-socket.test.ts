@@ -240,7 +240,9 @@ it("answers a progress read while the same session's turn is held", async () => 
   try {
     const frame = await raw(socket, { version: 1, kind: "move-progress", request: { extra: true } });
     expect(frame).toEqual({ version: 1, error: "invalid-arguments" });
-    await expect(requestV0Services(root).moveProgress()).resolves.toMatchObject([{ sessionId: id, state: "queued", moveId: null }]);
+    await expect(requestV0Services(root).moveProgress()).resolves.toMatchObject([{
+      sessionId: id, state: "queued", moveId: null, sourceLabel: "Unknown machine", destinationLabel: "Build box",
+    }]);
     chmodSync(socket, 0o644);
     await expect(requestV0Services(root).moveProgress()).rejects.toThrow("Unsafe v0 socket");
   } finally { release.resolve(); await held; await pending; }

@@ -46,13 +46,9 @@ broker accepted the socket write, not that the recipient read the message.
 There is no remote mailbox or automatic retry. If delivery is unknown, check
 the recipient before sending again.
 
-Enable roaming and disable legacy intercom federation in the existing roaming
-configuration. On each participating machine, put `intercom-v0.json` in the
-`roam` directory under its global root. It must be a regular file owned by the
-current user, with mode `0600`, one link, and a size of at most 64 KiB. Do not
-use a symlink. Each list accepts at most eight entries. Each `sendTo` entry
-needs an absolute `agentDir` that matches the target's configured Herdr agent
-directory.
+Enable roaming and disable legacy intercom federation in the existing roaming configuration. On each participating machine, put `intercom-v0.json` in the `roam` directory under its global root. It must be a regular file owned by the current user, with mode `0600`, one link, and a size of at most 64 KiB. Do not use a symlink.
+
+The 64 KiB file limit, not an entry count, bounds `sendTo` in a version 1 hub file. The hub's version 1 `acceptFrom` must be empty. All other `sendTo` and `acceptFrom` lists accept at most eight entries. Each `sendTo` entry needs an absolute `agentDir` that matches the target's configured Herdr agent directory.
 
 With legacy federation disabled, the presence of this file turns off the
 legacy intercom adapter, even if the file is invalid. An invalid file refuses

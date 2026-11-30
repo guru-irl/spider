@@ -114,6 +114,20 @@ it("retains an interrupted attempt's request ID across hub restarts", async () =
   expect(second).toMatchObject([{ sessionId: id, moveId, state: "interrupted", requestId: first[0].requestId }]);
 });
 
+it("does not recover a pending operation recorded by a different machine", async () => {
+  const { root, db, journal } = fixture();
+  const moveId = "v0-33333333-3333-4333-8333-333333333333" as RelocateId;
+  const saved = checkpoint(id, moveId);
+  try {
+    db.prepare("INSERT INTO session_homes (session_id,machine_id,epoch,move_id,updated_at,state,destination) VALUES (?,?,?,?,?,?,?)")
+      .run(id, hub, 2, moveId, saved.plan.startedAt, "moving", box);
+    await createRelocateJournal(journal, box).save(saved);
+  } finally { db.close(); }
+  const server = await startV0Hub(root);
+  dispose.push(server.stop);
+  expect(await requestV0Services(root).moveProgress()).toEqual([]);
+});
+
 describe('private move presentation', () => {
   const moveId = 'v0-11111111-2222-4333-8444-555555555555' as RelocateId;
   const terminalId = 'private-destination-terminal';

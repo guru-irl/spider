@@ -173,6 +173,20 @@ describe('generated glass layout', () => {
     expect.soft(work.children[1]).toMatchObject({ padding: 0, gap: 6 });
     expect.soft(nodes(result).find(node => node.id === 'main').content.pane).toMatchObject({ gap: 0 });
   });
+  it.each([
+    { padding: 8, expected: 0 },
+    { padding: [0, 6], expected: 0 },
+    { padding: 0, expected: 0 },
+    { padding: 12, expected: 12 },
+    { padding: [3, 7], expected: [3, 7] },
+  ])('upgrades owned padding and keeps custom padding $padding', async ({ padding, expected }) => {
+    const stock = await source();
+    const installed = buildGlassLayout(stock, names);
+    nodes(installed).find(node => node.id === 'work-body').padding = padding;
+    const result = buildGlassLayout(stock, names, installed);
+    expect(nodes(result).find(node => node.id === 'work-body').padding).toEqual(expected);
+  });
+
   it('does not install the workspace status mod', async () => {
     const result = buildGlassLayout(await source(), names);
     expect(nodes(result).map(node => node.content?.mod).filter(Boolean)).not.toContain('workspace-status');

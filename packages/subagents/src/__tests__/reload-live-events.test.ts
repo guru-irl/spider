@@ -22,6 +22,7 @@ function runDb() {
 it("uses the latest live-event filter from a callback held by a running child", async () => {
   const { db, path, store } = runDb();
   const first = await import("../live-events");
+  (await import("../index")).registerSubagentActions({ registerAction() {} }, { on() {} });
   const { Runner } = await import("../runner");
   const tailer = new RunEventTailer(db);
   teardown.push(() => tailer.stop());
@@ -43,6 +44,7 @@ it("uses the latest live-event filter from a callback held by a running child", 
 
   vi.resetModules();
   const next = await import("../live-events");
+  (await import("../index")).registerSubagentActions({ registerAction() {} }, { on() {} });
   expect(next.liveRunWorking(run.id)).toBe(true);
   const after: string[] = [];
   teardown.push(next.subscribeLiveRunEvents(run.id, event => after.push(event.type)));

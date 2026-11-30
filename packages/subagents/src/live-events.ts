@@ -23,7 +23,7 @@ function hub(): Map<string, Set<Listener>> {
 /** Event types a viewer can render live. Everything else reaches it through the transcript. */
 export const LIVE_EVENT_TYPES: readonly string[] = ['agent_start', 'agent_end', 'message_start', 'message_update', 'message_end', 'tool_execution_start', 'tool_execution_update', 'tool_execution_end'];
 // A retained Runner sink calls this entry point; the versioned slot carries the
-// publisher from the latest module load rather than the one that spawned the child.
+// publisher from the latest activation rather than the one that spawned the child.
 // The v1 publisher signature is fixed; changing it requires a new version and key.
 export function publishLiveRunEvent(runId: string, event: Record<string, any>): void {
   const current = globals[PUBLISH];
@@ -38,7 +38,7 @@ function publish(runId: string, event: Record<string, any>): void {
   // A viewer can never break the child pipe that reports these events.
   for (const listener of [...listeners]) { try { listener(event); } catch { /* preview only */ } }
 }
-globals[PUBLISH] = publish;
+export function refreshLiveRunPublisherForActivation(): void { globals[PUBLISH] = publish; }
 
 export function subscribeLiveRunEvents(runId: string, listener: Listener): () => void {
   const map = hub(); let listeners = map.get(runId);

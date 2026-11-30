@@ -27,6 +27,14 @@ import { makeMessageHandler } from "./actions/message";
 import { makeKillHandler } from "./actions/kill";
 import { listChildSessions, detachForReload } from "./coordinators";
 import { refreshChildRegistryForActivation } from "./child-registry";
+import { refreshRpcEventGateForActivation } from "./rpc-child";
+import { refreshLiveRunPublisherForActivation } from "./live-events";
+
+function refreshSubagentSlotsForActivation(): void {
+  refreshChildRegistryForActivation();
+  refreshRpcEventGateForActivation();
+  refreshLiveRunPublisherForActivation();
+}
 
 /** The session a pi event context belongs to ("" when the context does not say). */
 export function sessionIdFromCtx(ctx: unknown): string {
@@ -48,7 +56,7 @@ export function registerSubagentActions(host: { registerAction: (name: string, h
     try { attachChildReporter(pi); } catch { /* best-effort */ }
     return;
   }
-  refreshChildRegistryForActivation();
+  refreshSubagentSlotsForActivation();
   host.registerAction("run", makeRunHandler());
   host.registerAction("message", makeMessageHandler());
   host.registerAction("kill", makeKillHandler());

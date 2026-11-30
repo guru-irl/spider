@@ -292,6 +292,23 @@ test('production stop dispatch targets the captured run and leaves the transcrip
   expect(f.screen()).toContain('Saved child output.');
 });
 
+test('notifies once when stop fails after Esc returns to the Agents table', async () => {
+  let reject!: (error: Error) => void;
+  const dispatch = vi.fn(() => new Promise<never>((_resolve, fail) => { reject = fail; }));
+  const f = fixture('fullscreen', { dispatch });
+  const notify = vi.spyOn(f.ui, 'notify');
+  await f.table(); await f.send(enter);
+  await f.send('\x1bx'); await f.send('\x1bx');
+  expect(dispatch).toHaveBeenCalledExactlyOnceWith('kill', { id: f.run.id });
+  await f.send(esc);
+  expect(selected(f.screen())).toContain('catalog-check');
+  expect(f.screen()).not.toContain('Saved child output.');
+  expect(notify).not.toHaveBeenCalled();
+  reject(new Error('dispatch rejected'));
+  await f.settle();
+  expect(notify).toHaveBeenCalledExactlyOnceWith('Could not stop the run. dispatch rejected', 'error');
+});
+
 test.each([
   [() => Promise.reject(new Error('dispatch rejected')), 'dispatch rejected'],
   [() => Promise.resolve({ error: 'handler unavailable' }), 'handler unavailable'],
@@ -299,9 +316,11 @@ test.each([
   [() => Promise.resolve({ isError: true, details: { error: 'failure detail' } }), 'failure detail'],
 ] as const)('reports a dispatch failure inline: %s', async (dispatch, message) => {
   const f = fixture('fullscreen', { dispatch });
+  const notify = vi.spyOn(f.ui, 'notify');
   await f.direct(); await f.send('\x1bx'); await f.send('\x1bx');
   expect(f.screen()).toContain(`Could not stop the run. ${message}`);
   expect(f.screen()).toContain('Saved child output.');
+  expect(notify).not.toHaveBeenCalled();
 });
 
 test('an unsupported Pi keeps the table available and leaves focus there', async () => {

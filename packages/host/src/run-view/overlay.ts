@@ -28,6 +28,7 @@ export interface RunViewOverlayOptions {
   readNotices?(): readonly string[];
   message?(text: string): Promise<SteerReply | null>;
   kill?(runId: RunId): void | Promise<void>;
+  notify?(text: string): void;
   isCurrent?(): boolean;
   iconStyle?: IconStyle;
   spiderGlyphs?: boolean;
@@ -161,9 +162,10 @@ export function createRunViewOverlay(o: RunViewOverlayOptions): RunViewOverlay {
     }
     clearConfirm(); stop = { kind: 'pending' }; request();
     void Promise.resolve().then(() => { if (!disposed && current()) return o.kill!(runId); }).catch(error => {
-      if (disposed) return;
       const reason = oneLine(error instanceof Error ? error.message : String(error)).trim().slice(0, 120);
-      stop = { kind: 'error', message: `Could not stop the run. ${reason}` }; request();
+      const message = `Could not stop the run. ${reason}`;
+      if (disposed) { o.notify?.(message); return; }
+      stop = { kind: 'error', message }; request();
     });
   }
   const scroll = (move: () => void) => { move(); if (pane.following) unread = 0; request(); };

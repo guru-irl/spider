@@ -304,6 +304,20 @@ it("refuses a conflicting legacy reservation instead of declaring removal pendin
   expect(state(f)).toEqual(before);
 });
 
+it("refuses removal when the imported legacy reservation has changed", async () => {
+  const f = enrollmentFixture();
+  const legacy = f.seedLegacyPeer();
+  await withProvisionConfiguration(f.root, async () => { f.reservations.importLegacy(); });
+  f.writeLegacy({ ...legacy, operationId: "changed-legacy-op" });
+  await forget(f.peer);
+  const before = state(f);
+  const raw = readFileSync(f.reservationFile);
+
+  expect(await remove(f.peer)).toMatchObject({ code: 1, result: { code: 1, reason: "peer-mismatch" }, stderr: "" });
+  expect(state(f)).toEqual(before);
+  expect(readFileSync(f.reservationFile)).toEqual(raw);
+});
+
 it("returns remove-pending for unreadable evidence and for a busy configuration lock", async () => {
   const { f, peer } = await enrolled();
   const before = state(f);
@@ -336,6 +350,30 @@ it("refuses to remove an alias whose managed route no longer matches", async () 
   const before = state(f);
   expect((await remove(peer)).result).toMatchObject({ code: 1, reason: "peer-mismatch" });
   expect(state(f)).toEqual(before);
+});
+
+it.each([false, true])("removes a first box with an older managed route release (interrupted=%s)", async interrupted => {
+  const f = enrollmentFixture();
+  f.seedLegacyPeer();
+  const olderRoute = { ...f.peer, cli: f.peer.cli.replace(/[a-f0-9]{64}/, "0".repeat(64)) };
+  expect(olderRoute.cli).not.toBe(f.peer.cli);
+  f.writeRoutes({ version: 1, sendTo: [olderRoute], acceptFrom: [] });
+  await forget(f.peer);
+
+  if (interrupted) {
+    const write = registry.writePrivateJson;
+    const stop = vi.spyOn(registry, "writePrivateJson").mockImplementation(async (file, value, ...options) => {
+      await write(file, value, ...options);
+      if (file === f.routeFile) throw new Error("Interrupted after route rename");
+    });
+    try {
+      expect(await remove(f.peer)).toMatchObject({ code: 3, result: { code: 3, reason: "remove-pending" } });
+    } finally { stop.mockRestore(); }
+    expect(rowBytes(f, f.peer.alias)).toEqual([JSON.stringify(f.peer), undefined, expect.any(String)]);
+  }
+  expectRemoved(await remove(f.peer, { yes: !interrupted }), f.peer);
+  expect(rowBytes(f, f.peer.alias)).toEqual([undefined, undefined, undefined]);
+  expect(readPeerRevocation(f.root, f.peer.machineId)).toBe(true);
 });
 
 it("does not remove a hand-configured peer without a managed reservation", async () => {

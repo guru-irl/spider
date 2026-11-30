@@ -1,5 +1,5 @@
 import { afterEach, expect, it } from "vitest";
-import { existsSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { openDb } from "@spider/db-core";
 import { createReplica } from "@spider/db-core/testutil";
@@ -9,7 +9,7 @@ import { openJournal } from "../journal";
 import { publishDirectPeerLocked, readDirectPeerIntent } from "../peer-publication";
 import { openPeerReservations, type EnrollmentReservation, type FreshEnrollmentRequest, type PeerReservations, type ProvisionAttemptBinding } from "../peer-reservations";
 import { prepareOrdinaryPublicationLocked } from "../provision-config";
-import { readPeerRevocation } from "../revocation";
+import { readPeerRevocation, revokeMachine } from "../revocation";
 
 const HUB = "10000000-0000-4000-8000-000000000001";
 const BOX = "10000000-0000-4000-8000-000000000002";
@@ -189,24 +189,35 @@ it("refuses an initial import that conflicts with an existing alias row", async 
   expect(f.store().list()).toEqual([saved]);
 });
 
-it("treats a changed or removed legacy file as a writer conflict, not a second import", async () => {
+it("refuses a changed legacy file with an import-specific reason", async () => {
   const f = fixture(); f.write(f.legacy, LEGACY);
   await f.locked(store => store.importLegacy());
-  const original = readFileSync(f.legacy);
-  writeFileSync(f.legacy, Buffer.concat([original, Buffer.from("\n")]));
-  await expect(f.locked(store => store.importLegacy())).rejects.toThrow("provision-enrollment-conflict");
+  writeFileSync(f.legacy, Buffer.concat([readFileSync(f.legacy), Buffer.from("\n")]));
   await expect(f.locked(store => store.reserve(fresh("box-b", "other-op", "core-b"))))
-    .rejects.toThrow("provision-enrollment-conflict");
-  unlinkSync(f.legacy);
-  await expect(f.locked(store => store.importLegacy())).rejects.toThrow("provision-enrollment-conflict");
+    .rejects.toThrow("provision-reservation-import-conflict");
   expect(f.store().list()).toEqual([LEGACY]);
+});
+
+it("allows another writer after the imported setup file is no longer present", async () => {
+  const f = fixture(); f.write(f.legacy, LEGACY);
+  await f.locked(store => store.importLegacy());
+  unlinkSync(f.legacy);
+  const added = await f.locked(store => store.reserve(fresh("box-b", "other-op", "core-b")));
+  expect(f.store().list()).toEqual([LEGACY, added]);
+  expect(existsSync(f.legacy)).toBe(false);
+});
+
+it("refuses a legacy setup file with public read permission", async () => {
+  const f = fixture(); f.write(f.legacy, LEGACY); chmodSync(f.legacy, 0o644);
+  await expect(f.locked(store => store.importLegacy())).rejects.toThrow("provision-reservation-invalid");
+  expect(f.store().list()).toEqual([]);
 });
 
 it("records verified absence and refuses a legacy file introduced later", async () => {
   const f = fixture();
   const saved = await f.locked(store => store.reserve(fresh("box-b", "other-op", "core-b")));
   f.write(f.legacy, LEGACY);
-  await expect(f.locked(store => store.importLegacy())).rejects.toThrow("provision-enrollment-conflict");
+  await expect(f.locked(store => store.importLegacy())).rejects.toThrow("provision-reservation-import-conflict");
   expect(f.store().list()).toEqual([saved]);
 });
 
@@ -286,6 +297,16 @@ it("refuses remote core reuse across both reserved and unreserved configured ali
   await expect(f.locked(store => store.reserve({ ...fresh("box-c", "third", "core-b"), configuredCores: unreserved })))
     .rejects.toThrow("provision-enrollment-conflict");
   expect(f.store().list()).toEqual([saved]);
+});
+
+it("does not require a core observation for a revoked unreserved peer", async () => {
+  const retired = peer({ ...LEGACY, alias: "retired-box" }), f = fixture([retired]);
+  f.route([retired]);
+  const db = openDb(f.file);
+  try { revokeMachine(db, retired.machineId); } finally { db.close(); }
+  const added = await f.locked(store => store.reserve(fresh("box-b", "next-op", "core-b")));
+  expect(f.store().list()).toEqual([added]);
+  expect(readPeerRevocation(f.root, retired.machineId)).toBe(true);
 });
 
 it("does not record a late yes for an abandoned reservation even when the alias is reserved again", async () => {

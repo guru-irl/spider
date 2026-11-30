@@ -16,6 +16,7 @@ import {
 import type { LocalSessionInfo } from "@spider/intercom/types";
 import { DEFAULT_LIMITS, type Peer, type RoamConfig, type Transport } from "../contracts";
 import { isMachineId } from "../machine-id";
+import { PeerRouteJournalError } from "../peer-publication";
 import { readLocalIdentity } from "../runtime";
 import { createTransport } from "../transport";
 import { createHomeStore } from "./home";
@@ -57,6 +58,9 @@ function homeCode(home: RelocateHome | null, machineId: string, epoch: number | 
   return null;
 }
 function refused(code: V0Code): V0Refused { return { kind: "refused", code }; }
+function routeReadRefusal(error: unknown): V0Code {
+  return error instanceof PeerRouteJournalError ? "unreachable" : "invalid-config";
+}
 function localMatches(scoped: readonly LocalSessionInfo[], to: string): LocalSessionInfo[] {
   const exact = scoped.filter(item => item.id === to || item.address?.sessionId === to);
   if (exact.length) return exact;
@@ -223,9 +227,9 @@ export function createV0Intercom(root: string, deps: V0IntercomDeps = {}): {
     const deadline = performance.now() + V0_INTERCOM_MS;
     const selector = selectedTarget(to);
     if (!selector) return refused("invalid");
-    let config: RoamConfig | undefined, configured: V0Routes | undefined;
+    let config: RoamConfig | undefined, configured: V0Routes | undefined, routeFailure: V0Code = "invalid-config";
     try { config = readLocalIdentity(root); configured = readV0Routes(root, config); }
-    catch { /* Neither identity nor routes are needed to reach a known local peer. */ }
+    catch (error) { routeFailure = routeReadRefusal(error); }
     let all: readonly RelocateHome[] | null = null;
     if (config) {
       const identity = config;
@@ -246,7 +250,7 @@ export function createV0Intercom(root: string, deps: V0IntercomDeps = {}): {
         if (local.length > 1) return refused("ambiguous");
         if (local.length === 1) return pinLocal(from, local[0]);
       }
-      return refused(configured ? "home-unreadable" : "invalid-config");
+      return refused(configured ? "home-unreadable" : routeFailure);
     }
     const { machineId, hubMachineId, role } = config;
     const senderHome = byId(from.address?.sessionId ?? from.id);
@@ -412,7 +416,7 @@ export function createV0Intercom(root: string, deps: V0IntercomDeps = {}): {
     async function revalidate(target: RelayTarget, pinnedPeer: Peer | undefined, deadline: number, abort?: AbortSignal) {
       let identity: RoamConfig, current: V0Routes;
       try { identity = readLocalIdentity(root); current = readV0Routes(root, identity); }
-      catch { return refused("invalid-config"); }
+      catch (error) { return refused(routeReadRefusal(error)); }
       if (identity.machineId !== machineId || current.agentDir !== agentDir) return refused("changed");
       try {
         const code = await bounded(deadline, abort, () => withHomes(root, identity, async homes => {
@@ -477,7 +481,7 @@ export function createV0Intercom(root: string, deps: V0IntercomDeps = {}): {
     if (!source) return refused("changed");
     let config: RoamConfig, routes: V0Routes;
     try { config = readLocalIdentity(root); routes = readV0Routes(root, config); }
-    catch { return refused("invalid-config"); }
+    catch (error) { return refused(routeReadRefusal(error)); }
     if (routes.version !== 2) return refused("changed");
     let grant;
     try { grant = await bounded(deadline, signal, s => authorizeV0RelayReply(routes.agentDir, source, askId, s)); }
@@ -535,7 +539,7 @@ function createV0AgentReceiver(root: string, broker: typeof requestV0Broker) {
     if (request.toMachineId !== config.machineId || wire.version === 1 && config.role === "hub")
       return envelope(refused("unauthorized"));
     let configured: V0Routes;
-    try { configured = readV0Routes(root, config); } catch { return envelope(refused("invalid-config")); }
+    try { configured = readV0Routes(root, config); } catch (error) { return envelope(refused(routeReadRefusal(error))); }
     const thread = wire.version === 2 ? wire.thread : undefined;
     if (wire.version === 2) {
       if (configured.version !== 2 || wire.relayId !== null && !configured.relays.includes(wire.relayId)) return envelope(refused("unauthorized"));
@@ -619,7 +623,7 @@ export function createV0RelayForwarder(root: string, deps: V0IntercomDeps = {}):
     const handOff = () => { attempted = true; };
     let config: RoamConfig, configured: V0Routes;
     try { config = readLocalIdentity(root); configured = readV0Routes(root, config); }
-    catch { return refuse("invalid-config"); }
+    catch (error) { return refuse(routeReadRefusal(error)); }
     if (configured.version !== 2 || !configured.relays.includes(config.machineId)) return refuse("unauthorized");
     const local = target.machineId === config.machineId;
     const hub = target.machineId === config.hubMachineId;
@@ -668,7 +672,7 @@ export function createV0RelayForwarder(root: string, deps: V0IntercomDeps = {}):
 
       let identity: RoamConfig, current: V0Routes;
       try { identity = readLocalIdentity(root); current = readV0Routes(root, identity); }
-      catch { return refuse("invalid-config"); }
+      catch (error) { return refuse(routeReadRefusal(error)); }
       if (identity.machineId !== config.machineId || identity.hubMachineId !== config.hubMachineId ||
           identity.role !== config.role || current.agentDir !== configured.agentDir) return refuse("changed");
       if (current.version !== 2 || !current.relays.includes(identity.machineId)) return refuse("unauthorized");

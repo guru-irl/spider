@@ -13,6 +13,7 @@ import { createSessionStopStore } from "../relocate/session-stop-store";
 import type { StopObservation } from "../relocate/session-stop-types";
 import type { CapturedSession, InstalledSession, RelocateCheckpoint, RelocateHome, RelocateId, RelocatePlan,
   RunningHome, SessionId, SessionPlacement, StoppedHome } from "../relocate/types";
+import { destination, id as stoppedSessionId, mac, source, stoppedRelocateFixture } from "./fixtures/stopped-relocate";
 
 const HUB = "11111111-1111-4111-8111-111111111111";
 const OLD = "22222222-2222-4222-8222-222222222222";
@@ -345,6 +346,58 @@ describe("hub retirement evidence", () => {
 });
 
 describe("authoritative hub move receipts", () => {
+  function readStoppedMove<T>(f: Awaited<ReturnType<typeof stoppedRelocateFixture>>,
+    read: (snapshots: Parameters<typeof inspectRebindEvidence>[0]["snapshots"]) => T): T {
+    const global = openDiagnosticSnapshot(f.hub.db.raw.name);
+    try {
+      const journal = openDiagnosticSnapshot(join(f.hub.root, "roam", "journal.db"));
+      try { return read({ global, journal }); }
+      finally { journal?.close(); }
+    } finally { global?.close(); }
+  }
+
+  it.each([["relocated", source], ["undone", destination]] as const)(
+    "accepts a real %s stopped relocation as settled", async (disposition, drainedPeer) => {
+      const f = await stoppedRelocateFixture();
+      if (disposition === "undone") {
+        f.faultAtCommit("before");
+        expect(await f.relocate()).toMatchObject({ ok: false, step: "commit-home", home: { state: "moving" } });
+      }
+      const reply = await f.relocate(disposition === "undone" ? source : destination);
+      if (!reply.ok) throw new Error(`Stopped move did not settle: ${reply.step}`);
+      expect(reply.value).toMatchObject({ disposition, home: { state: "stopped", epoch: 10 } });
+      readStoppedMove(f, snapshots => {
+        expect(readAuthoritativeHubMoveReceipt(snapshots, mac, reply.value.moveId!)).toEqual({
+          hubMachineId: mac, operationId: reply.value.moveId, disposition, settledHome: reply.value.home,
+          sourceMachineId: source, destinationMachineId: destination, sourceEpoch: 8,
+          planDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
+        });
+        expect(inspectRebindEvidence({ snapshots, oldMachineId: drainedPeer, hubMachineId: mac, scope: "hub" })).toEqual(clear);
+      });
+    });
+
+  it("blocks a real unfinished stopped relocation without a result or done action", async () => {
+    const f = await stoppedRelocateFixture();
+    // The home can commit before the terminal checkpoint is written.
+    const writer = openDb(join(f.hub.root, "roam", "journal.db"), { fileMustExist: true });
+    try {
+      writer.exec(`CREATE TRIGGER interrupt_stopped_result BEFORE INSERT ON roam_operation_actions
+        WHEN NEW.action = 'relocate-checkpoint' AND json_type(NEW.result_json, '$.checkpoint.result') = 'object'
+        BEGIN SELECT RAISE(ABORT, 'fixture interrupted terminal checkpoint'); END`);
+    } finally { writer.close(); }
+    expect(await f.relocate()).toMatchObject({ ok: false, step: "commit-home" });
+    const home = await f.runtime.homes.read(stoppedSessionId);
+    expect(home).toMatchObject({ state: "stopped", epoch: 10 });
+    readStoppedMove(f, snapshots => {
+      expect(snapshots.journal?.prepare("SELECT result_json FROM roam_operations WHERE operation_id=?").get(home!.moveId!))
+        .toEqual({ result_json: null });
+      expect(snapshots.journal?.prepare("SELECT 1 FROM roam_operation_actions WHERE operation_id=? AND action='done'").get(home!.moveId!))
+        .toBeUndefined();
+      expect(readAuthoritativeHubMoveReceipt(snapshots, mac, home!.moveId!)).toBeNull();
+      expect(inspectRebindEvidence({ snapshots, oldMachineId: source, hubMachineId: mac, scope: "hub" })).toEqual(inFlight);
+    });
+  });
+
   it("exports the validated move binding and current settled home without paths or raw actions", async () => {
     const f = fixture();
     const finished = await saveCompleted(f, plan(OLD, OTHER));

@@ -4,7 +4,7 @@ import * as ui from "../index";
 describe("@spider/ui Phase 5 surface", () => {
   it("re-exports agent UI symbols", () => {
     for (const name of [
-      "AgentStore", "AgentFooter", "AgentList", "AgentDetail", "FrameScheduler",
+      "AgentStore", "AgentFooter", "AgentList", "AgentsTable", "FrameScheduler",
       "diffLines", "hasChanges", "AgentsTable",
       "renderGridCell", "renderProgressBar", "renderDiffView", "renderTable", "moonFrame",
       "STATUS_GLYPH", "statusToken", "formatDuration",

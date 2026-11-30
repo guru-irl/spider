@@ -68,6 +68,11 @@ it.each(["package", "linked"])("passes pi's actual bundled classes through the %
         result?.copyButtons?.copy !== pi.copyToClipboard) {
       throw new Error('bridge did not pass host classes and clipboard');
     }
+    const classes = result?.runView?.components;
+    for (const [module, names] of [[pi, ['AssistantMessageComponent', 'ToolExecutionComponent', 'UserMessageComponent', 'CustomEditor']],
+        [tui, ['Container', 'Editor', 'Box', 'Spacer', 'Text', 'TruncatedText']]]) {
+      for (const name of names) if (classes?.[name] !== module[name]) throw new Error('bridge did not pass host ' + name);
+    }
     const id = s => s;
     const theme = Object.fromEntries(['heading','link','linkUrl','code','codeBlock','codeBlockBorder','quote','quoteBorder','hr','listBullet','bold','italic','strikethrough','underline'].map(k => [k, id]));
     const assistant = new pi.AssistantMessageComponent(undefined, false, theme, undefined, 0);

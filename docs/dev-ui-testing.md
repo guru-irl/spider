@@ -1,6 +1,6 @@
 # Spider / realtime dev loop + manual UI test plan
 
-This page describes a live loop for working on the subagents UI (the dock and the Agents table) against a real pi.
+Use this loop to check the agent dock, the Agents table, and the run view in Pi.
 
 ## How the loop works
 - Vite 8 (Rolldown + Oxc) bundles `packages/host/src/extension.ts` into `dist/extension.js`
@@ -38,12 +38,17 @@ Edit a UI file. Vite rebuilds, and terminal 1 shows `built in NNms`. Type `/relo
 ### C. Dock and table with a live agent
 - [ ] Start a subagent. The dock above the editor shows the agent name, role, animated mark, and elapsed time.
 - [ ] Start a second subagent. The dock replaces the name with role counts on the same row.
-- [ ] Click the dock summary. Use the arrow keys to select a run. `Enter` opens its details, and `Esc` returns to the table.
+- [ ] Click the dock summary. Select a run with the arrow keys and press `Enter`. The child transcript replaces the table without exposing the parent chat.
+- [ ] Type a steer and press `Enter`. Check that it reaches the child once. Check that the parent draft and cursor are unchanged.
+- [ ] Type a draft. Press `Esc` to clear it. Press `Esc` again to return to the same row.
+- [ ] Press `PgUp` while a reply streams. The top message stays in place. Press `End` to follow new replies again.
+- [ ] Open `/agents <run-id>`. Shrink the window below 24 columns or 9 rows. The view hides the composer and still lets you leave with `Esc`.
+- [ ] Press `Alt+X` twice within three seconds on an active run. Confirm that the cancelled transcript stays open and read-only.
 - [ ] When a run finishes, the dock stops counting it. Its status and final elapsed time remain in the table until the run expires.
 
 ### D. Handoff edges (chain / pipeline)
 - [ ] Ask: *"use spider to run a chain: step 1 a scout lists files, step 2 a worker summarizes step 1."*
-- [ ] Inspect the runs in the footer, and their details, as stage 1 hands off to stage 2.
+- [ ] Open the first run in the table. Check for the recorded handoff as stage 2 starts.
 
 ### E. renderResult (themed tool output)
 - [ ] Run `spider remember` (to stage a memory), `recall`, and `search`. Each tool result renders as a

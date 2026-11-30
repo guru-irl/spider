@@ -9,9 +9,6 @@ export function isAgentActive(status: AgentStatus): boolean {
   return status === "running" || status === "queued" || status === "paused";
 }
 
-/** An event read from run_events, distinct from an unpersisted bus notification. */
-export type StoredRunEvent = RunEvent & { id: number };
-
 export type RunUsageCosts = readonly { provider?: string; model?: string; cost: number;
   usage?: { input: number; output: number; cacheRead: number; cacheWrite: number; cacheWrite1h?: number; reasoning?: number; totalTokens?: number };
   at?: number; aggregate?: boolean }[];
@@ -40,16 +37,6 @@ export interface RunSource {
   listActive(): RunRow[];
   getRun(runId: string): RunRow | undefined;
   subscribe(fn: (e: RunEvent) => void): () => void;
-  /** All run_events for one run, chronological — powers the detail conversation view. */
-  listEvents?(runId: string): StoredRunEvent[];
-}
-
-export interface AgentActions {
-  message(runId: string, text: string): unknown;
-  interrupt(runId: string): void | Promise<void>;
-  resume(runId: string): void | Promise<void>;
-  follow(runId: string): void;
-  kill(runId: string): void | Promise<void>;
 }
 
 export type PillVariant = "tint" | "solid";

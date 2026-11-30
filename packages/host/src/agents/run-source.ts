@@ -1,28 +1,26 @@
 // packages/host/src/agents/run-source.ts
 import { bus, type Db } from "@spider/db-core";
-import type { RunEvent, RunRow, RunSource, RunUsageCosts, StoredRunEvent } from "@spider/ui";
+import { formatDuration, type RunEvent, type RunRow, type RunSource, type RunUsageCosts } from "@spider/ui";
 import { runUsageSummary, sumUsage } from "@spider/subagents";
 
 const RETENTION_MS = 10_000;
 
-interface StoredEventRow {
-  id: number;
-  run_id: string | null;
-  session_id: string;
-  ts: number;
-  type: string;
-  tool: string | null;
-  summary: string | null;
-  payload: string | null;
+function duration(ms: number): string {
+  return ms < 1000 ? `${Math.round(ms)}ms` : ms < 60_000 ? `${(ms / 1000).toFixed(1)}s` : formatDuration(ms);
 }
 
-export function createRunSource(db: Db, sessionId: string): RunSource {
+export function createRunSource(db: Db, sessionId: string): RunSource & { listNotices(runId: string): string[] } {
   const listStmt = db.prepare(
     `SELECT * FROM runs WHERE session_id = ? AND (ended_at IS NULL OR ended_at > ?) ORDER BY started_at ASC`);
-  const getStmt = db.prepare(`SELECT * FROM runs WHERE id = ?`);
-  const eventsStmt = db.prepare(
-    `SELECT id, run_id, session_id, ts, type, tool, summary, payload FROM run_events WHERE run_id = ? ORDER BY ts ASC, id ASC`);
-  const safeParse = (s: unknown): unknown => { if (typeof s !== "string") return undefined; try { return JSON.parse(s); } catch { return undefined; } };
+  const getStmt = db.prepare(`SELECT * FROM runs WHERE id = ? AND session_id = ?`);
+  const noticesStmt = db.prepare(`SELECT type, tool,
+    CASE WHEN type NOT IN ('message', 'tool_result') THEN substr(summary, 1, 2000) END AS summary,
+    CASE WHEN type IN ('message', 'tool_result') AND json_valid(payload) THEN json_extract(payload, '$.durationMs') END AS ms
+    FROM run_events WHERE run_id = ? AND +session_id = ? AND (
+      (type IN ('warning', 'handoff', 'escalation') AND summary IS NOT NULL) OR
+      (type IN ('message', 'tool_result') AND CASE WHEN json_valid(payload) THEN
+        json_type(payload, '$.durationMs') IN ('integer', 'real') AND json_extract(payload, '$.durationMs') >= 0 END)
+    ) ORDER BY id DESC LIMIT 20`);
   const costs = new Map<string, { tokens: number | undefined; cost: number; usageCosts: RunUsageCosts; compactionCount?: number }>();
   const withCost = (row: RunRow): RunRow => {
     let cached = costs.get(row.id);
@@ -38,20 +36,16 @@ export function createRunSource(db: Db, sessionId: string): RunSource {
       return (listStmt.all(sessionId, Date.now() - RETENTION_MS) as RunRow[]).map(withCost);
     },
     getRun(runId: string): RunRow | undefined {
-      const row = getStmt.get(runId) as RunRow | undefined;
+      const row = getStmt.get(runId, sessionId) as RunRow | undefined;
       return row ? withCost(row) : undefined;
     },
-    listEvents(runId: string): StoredRunEvent[] {
-      return (eventsStmt.all(runId) as StoredEventRow[]).map((r) => ({
-        id: r.id,
-        runId: r.run_id ?? undefined,
-        sessionId: r.session_id,
-        ts: r.ts,
-        type: r.type,
-        tool: r.tool ?? undefined,
-        summary: r.summary ?? undefined,
-        payload: safeParse(r.payload),
-      }));
+    listNotices(runId: string): string[] {
+      const rows = noticesStmt.all(runId, sessionId) as { type: string; tool: string | null; summary: string | null; ms: number | null }[];
+      return rows.reverse().flatMap(({ type, tool, summary, ms }) => {
+        if (ms !== null && Number.isFinite(ms)) return [type === 'message' ? `response time ${duration(ms)}`
+          : `tool time ${duration(ms)}${tool ? ` · ${tool}` : ''}`];
+        return summary ? [`${type}: ${summary}`] : [];
+      });
     },
     subscribe(fn: (e: RunEvent) => void): () => void {
       return bus.on((e) => {

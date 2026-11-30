@@ -1,8 +1,7 @@
 import {
   Container, Image, ScrollView, TuiAltScreen, TuiMainScreen, VStack, visibleWidth,
-  type Component, type OverlayHandle, type Terminal, type TUI,
+  type Component, type Terminal, type TUI,
 } from "@earendil-works/pi-tui";
-import { installPiDockGeometry, type DockGeometryAdapter } from "../../agents/pi-dock-geometry";
 
 interface ImagePlacement { row: number; col: number; columns: number; rows: number; }
 
@@ -144,7 +143,6 @@ export function transcriptTestImage(imageId = 42, maxHeightCells = 7): Image {
 
 const component = (rows: () => string[]): Component => ({ render: () => rows(), invalidate() {} });
 const container = (child: Component): Container => { const result = new Container(); result.addChild(child); return result; };
-const markers = ["[pending]", "[status]", "[above]", "[editor]", "[below]", "[footer]"] as const;
 
 export interface FixtureEditor extends Component {
   focused: boolean;
@@ -158,24 +156,7 @@ export interface AgentsTuiFixture {
   tui: TUI;
   editor: FixtureEditor;
   terminal: FakeTerminal;
-  geometry: DockGeometryAdapter;
-  root: VStack;
-  dock: VStack;
-  transcript: ScrollView;
   children: Container[];
-  detail: Component;
-  original: { render?: PropertyDescriptor; composite?: PropertyDescriptor; doRender?: PropertyDescriptor; dockRender?: PropertyDescriptor };
-  observedHeights: number[];
-  openDetail(): void;
-  closeDetail(): void;
-  detailRows(): string[];
-  markerPositions(): Record<string, { row: number; col: number } | undefined>;
-  growEditorBy(rows: number): void;
-  setDocumentRows(rows: number): void;
-  baseRows(): number;
-  renderedRows(): number;
-  renderBaseFrame(): void;
-  lastDetailHeight(): number | undefined;
   dispose(): void;
 }
 
@@ -185,8 +166,8 @@ export function agentsTuiFixture(
 ): AgentsTuiFixture {
   if (opts.dockRows < 8) throw new Error("fixture dock needs at least eight rows");
   const terminal = new FakeTerminal(opts.columns, opts.rows);
-  let documentRows = opts.documentRows;
-  let editorRows = opts.dockRows - 5;
+  const { documentRows } = opts;
+  const editorRows = opts.dockRows - 5;
   const document = new Container();
   document.addChild(component(() => []));
   document.addChild(component(() => []));
@@ -224,56 +205,7 @@ export function agentsTuiFixture(
   const tui: TUI = mode === "fullscreen" ? new TuiAltScreen(terminal, false, undefined, { mouse: false, wheelScrollLines: 3 }) : new TuiMainScreen(terminal);
   for (const child of children) tui.addChild(child);
   if (tui instanceof TuiAltScreen) tui.setLayoutRoot(root);
-  const original = {
-    render: Object.getOwnPropertyDescriptor(tui, "render"),
-    composite: Object.getOwnPropertyDescriptor(tui, "compositeOverlays"),
-    doRender: Object.getOwnPropertyDescriptor(tui, "doRender"),
-    dockRender: Object.getOwnPropertyDescriptor(dock, "render"),
-  };
-  const geometry = installPiDockGeometry(tui, "1.2.0");
-  let detailRows: string[] = [];
-  const observedHeights: number[] = [];
-  const detail: Component = {
-    render(width) {
-      const reading = geometry.read();
-      const height = reading.kind === "ready" ? reading.safeHeight : 0;
-      observedHeights.push(height);
-      detailRows = Array.from({ length: height }, (_, i) => (`DETAIL-${i}`).padEnd(width, "·"));
-      return detailRows;
-    },
-    invalidate() {},
-  };
-  let handle: OverlayHandle | undefined;
-  let untrack: (() => void) | undefined;
   tui.start();
   tui.renderNow();
-  return {
-    tui, editor: editorInput, terminal, geometry, root, dock, transcript, children, detail, original, observedHeights,
-    openDetail() {
-      untrack = geometry.track(detail);
-      handle = tui.showOverlay(detail, { anchor: "top-center", width: "80%", minWidth: 24, maxHeight: "100%" });
-      tui.renderNow();
-    },
-    closeDetail() {
-      handle?.hide(); handle = undefined; untrack?.(); untrack = undefined;
-      tui.renderNow();
-    },
-    detailRows: () => [...detailRows],
-    markerPositions() {
-      const screen = terminal.screen();
-      return Object.fromEntries(markers.map(marker => {
-        const row = screen.findIndex(line => line.includes(marker));
-        return [marker, row < 0 ? undefined : { row, col: screen[row]!.indexOf(marker) }];
-      }));
-    },
-    growEditorBy(rows: number) { editorRows += rows; },
-    setDocumentRows(rows: number) { documentRows = rows; },
-    baseRows: () => children.reduce((sum, child) => sum + child.render(terminal.columns).length, 0),
-    renderedRows: () => mode === "regular"
-      ? (tui as unknown as { previousLines: string[] }).previousLines.length
-      : (tui as TuiAltScreen).getScreenLines().length,
-    renderBaseFrame() { tui.renderNow(); },
-    lastDetailHeight: () => observedHeights.at(-1),
-    dispose() { untrack?.(); geometry.dispose(); tui.stop({ preserveScreen: true }); },
-  };
+  return { tui, editor: editorInput, terminal, children, dispose() { tui.stop({ preserveScreen: true }); } };
 }

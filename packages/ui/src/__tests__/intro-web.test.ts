@@ -42,6 +42,15 @@ function diagonals(ink: Dot[], [x, y]: Dot, radius: number) {
 }
 
 describe("Intro web artwork", () => {
+  it("shows the spider dropping from the first spin frame when the web is lifted", () => {
+    // The intro lifts the web two rows, hiding dot rows 0-7 above the header.
+    const spiderRows = SPIN.frames.slice(0, 5).map((_, i) => SPIN.draw(theme, 30, i, { height: 12, lift: 2 })
+      .findIndex(line => line.includes(`38;2;${purple}m`)));
+    expect(spiderRows.every(row => row >= 0)).toBe(true);
+    expect(spiderRows[1]).toBeGreaterThan(spiderRows[0]!);
+    expect(spiderRows).toEqual([...spiderRows].sort((a, b) => a - b));
+    expect(new Set(spiderRows).size).toBeGreaterThanOrEqual(4);
+  });
   it("paints the spin sprite purple, with gray silk and a brighter white rim", () => {
     const start = SPIN.draw(theme, 30, 0).join("");
     expect(start).toContain(`\x1b[38;2;${purple}m⡵`);

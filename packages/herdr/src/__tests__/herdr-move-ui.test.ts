@@ -7,7 +7,7 @@ import { projectAgentChildren } from '../../assets/agents/children.js';
 import { panelIpcArgv, parseSessionIpcReply, FEED_DISCONNECT_MS } from '../../assets/shared/feed.js';
 import { HerdrLabelContract } from '../contracts.js';
 
-type Node = { id?: string; scrollbar?: string; scrolling?: boolean; scrollHandle?: unknown; absolute?: boolean; height?: number; marginY?: number; paddingTop?: number; paddingBottom?: number; flexNone?: boolean; mode?: string; textSize?: number; disabled?: boolean; events: Record<string, Function>; items: unknown[] };
+type Node = { id?: string; scrollbar?: string; scrolling?: boolean; scrollHandle?: unknown; absolute?: boolean; height?: number; background?: string; marginY?: number; paddingTop?: number; paddingBottom?: number; flexNone?: boolean; mode?: string; textSize?: number; disabled?: boolean; events: Record<string, Function>; items: unknown[] };
 const data = new WeakMap<object, Node>();
 function element(): any {
   const node: Node = { events: {}, items: [] };
@@ -17,6 +17,7 @@ function element(): any {
     if (key === 'children') return (values: unknown[]) => { node.items.push(...values); return proxy; };
     if (key === 'id') return (id: string) => { node.id = id; return proxy; };
     if (key === 'h') return (height: number) => { node.height = height; return proxy; };
+    if (key === 'bg') return (background: string) => { node.background = background; return proxy; };
     if (key === 'my') return (marginY: number) => { node.marginY = marginY; return proxy; };
     if (key === 'pt') return (paddingTop: number) => { node.paddingTop = paddingTop; return proxy; };
     if (key === 'pb') return (paddingBottom: number) => { node.paddingBottom = paddingBottom; return proxy; };
@@ -75,6 +76,7 @@ it('gives the main menu enough height for its actions and separator', async () =
   expect(texts(root)).toContain('Move to tab');
   const list = byId(root, 'move-menu-items');
   expect(list.height).toBe(102);
+  expect(listChildren(list).find(child => child.height === 1)?.background).toBe('#58585b');
   expect(list.height).toBe(totalHeight(list));
   expect(list.flexNone).toBe(true);
   expect(listChildren(list).every(child => child.flexNone)).toBe(true);

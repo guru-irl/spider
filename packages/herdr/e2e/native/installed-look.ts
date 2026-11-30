@@ -58,11 +58,11 @@ export function validateInstalledLook(raw: unknown): InstalledLookReport {
   if (panes.length !== 1 || work.length !== 1 || panels.length !== 1) throw new Error('installed-look: expected one active pane, work-body and panel');
   equal(work[0].gap, 6, 'work gap'); equal(work[0].padding, 0, 'work padding');
   equal(panes[0].gap, 0, 'pane gap'); equal(panes[0].radius, 0, 'pane radius'); equal(panes[0].background, '#161618f0', 'text pane background');
-  equal(frames[0].border, { width: 0.5, color: '#38383a' }, 'main border');
-  equal(panes[0].border, { width: 0.5, color: '#38383a' }, 'pane border');
+  equal(frames[0].border, { width: 0.5, color: '#58585b' }, 'main border');
+  equal(panes[0].border, { width: 0.5, color: '#58585b' }, 'pane border');
   equal(panes[0].focus, { width: 0.5, color: 'accent' }, 'pane focus');
   equal(panels[0].radius, 0, 'panel radius');
-  equal(panels[0].border, { width: 1, color: '#38383a' }, 'panel border');
+  equal(panels[0].border, { width: 1, color: '#58585b' }, 'panel border');
   equal(panels[0].padding, 5, 'panel padding');
   equal(panels[0].background, '#161618f0', 'panel background');
   noEdges(layout, new Set([panes[0], panels[0], frames[0]]));

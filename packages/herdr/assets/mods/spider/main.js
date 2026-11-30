@@ -13,8 +13,8 @@ import { identityPill } from './shared/look.js';
 import { createDecisionToasts, observeNotificationSounds, soundNotifications } from './sound.js';
 
 // Neutral chrome: colour only marks failure (danger) and needs-you (amber).
-const HAIRLINE = '#2f2f32', FAINT = '#232325', RAIL = '#3a3a3d', TRACK = '#242426', HATCH = '#55555a', TODAY = '#8a8a8e', INK = '#e6e6e8', DANGER = '#ff6b6b', AMBER = '#f2c063';
-const PILL = '#ffffff0d', CODE = '#ffffff12', POPOVER = '#1c1c1e', CARD_BORDER = '#38383a';
+const HAIRLINE = '#2f2f32', RAIL = '#3a3a3d', TRACK = '#242426', HATCH = '#55555a', TODAY = '#8a8a8e', INK = '#e6e6e8', DANGER = '#ff6b6b', AMBER = '#f2c063';
+const PILL = '#ffffff0d', CODE = '#ffffff12', POPOVER = '#1c1c1e', CARD_BORDER = '#58585b';
 // Herdr has no robot or bell icon; spider ships them with its agents mod.
 const OWN_ICONS = 'mods/spider-agents';
 const PANEL_TICK_MS = 2000;
@@ -455,7 +455,7 @@ export default class SpiderPanel extends View {
   /** The month's credits as a slim pace track pinned to the panel's bottom edge. */
   paceBar(pace, cx) {
     const t = theme(), mono = this.mono(), danger = t.ansi1 ?? DANGER;
-    const footer = h_flex().id('spider-pace').flex_none().w_full().h(40).px(16).gap(10).items_center().border_t(1).border_color(HAIRLINE);
+    const footer = h_flex().id('spider-pace').flex_none().w_full().h(40).px(16).gap(10).items_center().border_t(1).border_color(CARD_BORDER);
     if (pace.state === 'unavailable') return footer.child(div().text_size(12).text_color(t.dim).tooltip(pace.reason).child('Usage unavailable'));
     const pct = f => `${(f * 100).toFixed(2)}%`, scaled = pace.state === 'ok', ink = scaled && pace.over ? danger : INK;
     const month = (pace.labels.month ?? 'Month').split(' ')[0];
@@ -528,7 +528,7 @@ export default class SpiderPanel extends View {
       .child(div().text_size(11.5).text_color(t.dim).child('Check the installation in a shell:'))
       .child(this.pill({ type: 'command', text: doctorCommand(this.config) }, 'spider-doctor-command'));
     const rows = model.sessions.length
-      ? v_flex().w_full().children(model.sessions.map((row, index) => { const item = this.sessionRow(row, cx); return index ? item.border_t(1).border_color(FAINT) : item; }))
+      ? v_flex().w_full().children(model.sessions.map((row, index) => { const item = this.sessionRow(row, cx); return index ? item.border_t(1).border_color(CARD_BORDER) : item; }))
       : null;
     if (problems.sessions) return v_flex().w_full().gap(6)
       .child(v_flex().id('spider-sessions-unread').gap(2)
@@ -704,7 +704,7 @@ export default class SpiderPanel extends View {
                 .child(div().flex_1().min_w(0).truncate().text_size(11.5)
                   .when(Boolean(row.detail), detail => detail.tooltip(row.detail).child(row.detail)))
                 .when(row.at !== null, detail => detail.child(div().flex_none().text_size(11).child(relativeAge(now - row.at)))))));
-          return h_flex().id(`notification-${row.key}`).w_full().gap(4).items_center().border_b(1).border_color('#38383ab3')
+          return h_flex().id(`notification-${row.key}`).w_full().gap(4).items_center().border_b(1).border_color('#58585bb3')
             .child(body).child(this.dismissControl(`dismiss-notification-${row.key}`, cx => this.dismissSpaceNotifications([row], cx)));
         })));
   }
@@ -748,7 +748,7 @@ export default class SpiderPanel extends View {
         .when(home && count > 0, e => e.child(v_flex().id('spider-notifications').gap(6).pb(12)
           .when(Boolean(selection), group => group.child(div().text_size(12).font_medium().text_color(this.muted()).child('Intentional notices')))
           .children(model.notifications.map(item => this.notificationRow(item, model, cx)))))
-        .when(home, e => e.child(v_flex().id('spider-sessions').w_full().border_t(1).border_color(HAIRLINE).pt(12)
+        .when(home, e => e.child(v_flex().id('spider-sessions').w_full().border_t(1).border_color(CARD_BORDER).pt(12)
           .child(h_flex().w_full().pb(4).items_center().text_size(12).font_medium().text_color(this.muted())
             .child(div().flex_1().when(!selection, label => label.child('Sessions')))
             .when(model.sessions.length > 0, e => e.child(div().w(48).text_right().tooltip('Credits used this month').child('AIC')).child(div().w(21))))

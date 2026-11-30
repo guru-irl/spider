@@ -101,7 +101,7 @@ for (const version of ['0.1.13', '0.1.16', '0.1.18'] as const) {
     const work = layout.children.find((node: { id: string }) => node.id === 'work');
     const workBody = work.children.find((node: { id: string }) => node.id === 'work-body');
     const pane = workBody.children.find((node: { content?: { tab?: string } }) => node.content?.tab === 'active').content.pane;
-    expect(pane.border).toMatchObject({ width: 0.5, color: '#38383a' });
+    expect(pane.border).toMatchObject({ width: 0.5, color: '#58585b' });
     expect(pane.focus).toMatchObject({ width: 0.5, color: 'accent' });
     expect(await readFile(join(home, 'mods/toast/main.js'))).toEqual(stockToast);
     if (hasNativeToast) expect(await readFile(join(home, 'mods/spider-toast/main.js'), 'utf8')).toBe(expected['spider-toast']!['main.js']);

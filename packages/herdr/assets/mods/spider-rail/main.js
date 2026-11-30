@@ -8,7 +8,7 @@ import { createFeedReader, FEED_REFRESH_MS } from './shared/feed.js';
 import { dockPressedButton, ownerReadOptions, panelConfigProblem, pressDockButton, projectSpaceNotifications, readDockSelection, SPACE_NOTIFICATION_DISMISSED_KEY, spaceNotificationDismissals } from './data.js';
 
 const RAIL_WIDTH = 44, CELL_HEIGHT = 40, ICON_SIZE = 15, COUNT_SIZE = 9;
-const EDGE = '#38383a', MUTED = '#b4b4b5', SELECTED = '#ececed', PRESSED = '#ffffff1a';
+const EDGE = '#58585b', MUTED = '#b4b4b5', SELECTED = '#ececed', PRESSED = '#ffffff1a';
 const NAVIGATION = [
   ['files', 'Files', 'folder_open'], ['changes', 'Changes', 'compare_arrows'], ['sessions', 'Sessions', 'terminal'],
 ];

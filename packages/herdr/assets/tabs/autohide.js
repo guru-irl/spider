@@ -144,7 +144,7 @@ export function initTabAutoHide(view, cx) {
         .children(choices.map((agent, index) => row(`tabs-agent-${agent.key}`, agent.tint ? svg(agent.icon).size(14).text_color(t.foreground) : image(agent.icon).size(14), agent.name,
           cx => activate(() => run("tab.new", { name: agent.name, space: space?.id, argv: agent.run }), cx), agent.installed ? (index < 9 ? String(index + 1) : "") : "not installed", agent.installed)))
         .when(!state.agents.length, el => el.child(div().px(9).py(6).text_color(t.dim).child(state.failed ? "Could not load agents" : "Checking installed agents..."))))
-      .child(div().h(1).mx(4).my(5).bg(t.border))
+      .child(div().h(1).mx(4).my(5).bg('#58585b'))
       .child(row("tabs-new-space", div().w(14).child("+"), "New space", cx => activate(() => run("space.new"), cx), shortcut("space.new")))
       .child(row("tabs-new-worktree", svg("mods/spider-chrome/branch.svg").size(14), "New worktree...", cx => activate(() => openOverlay({ mod: "worktree", kind: "dialog", width: 460, height: 280, props: { space: space?.id, folder: panes().find(pane => pane.focused)?.cwd, action: "new" } }), cx), "", Boolean(space)))
       .child(row("tabs-open-worktree", svg("mods/spider-chrome/branch.svg").size(14), "Open worktree...", cx => activate(() => openOverlay({ mod: "worktree", kind: "dialog", width: 560, height: 480, props: { space: space?.id, folder: panes().find(pane => pane.focused)?.cwd, action: "open" } }), cx), "", Boolean(space)));

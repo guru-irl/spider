@@ -143,7 +143,7 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar look on the curr
     const footer = data.get(new Chrome().render())!;
     expect(call(footer, 'size_full')).toEqual([]);
     expect(call(footer, 'border_t')).toEqual([1]);
-    expect(call(footer, 'border_color')).toEqual(['#38383a']);
+    expect(call(footer, 'border_color')).toEqual(['#58585b']);
   });
 
   it('fits grouped and pending rows using the same geometry in both widths', async () => {
@@ -161,7 +161,7 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar look on the curr
       expect(call(outer, 'pt')).toEqual([4]);
       expect(call(outer, 'pb')).toEqual([8]);
       expect(call(outer, 'border_b')).toEqual([1]);
-      expect(call(outer, 'border_color')).toEqual(['#38383a']);
+      expect(call(outer, 'border_color')).toEqual(['#58585b']);
     }
     expect(seen).toEqual(Array(2).fill(['machine-local', 'space-a', 'space-b', 'machine-alpha.invalid', 'space-c', 'space-new']));
     expect(commands.filter(([name]) => name === 'layout.resize')).toEqual([['layout.resize', { id: 'spaces', px: 193 }]]);

@@ -262,9 +262,9 @@ describe('installed agents sidebar', () => {
     for (const path of paths) expect(old.writes).toContain(join(appHome, path));
     expect(old.probes).toEqual([]);
     const installed = JSON.parse(await readFile(join(appHome, 'layouts/Spider.json'), 'utf8'));
-    expect(find(installed, 'main').border).toEqual({ width: 0.5, color: '#38383a' });
-    expect(find(installed, 'main').content.pane.border).toEqual({ width: 0.5, color: '#38383a' });
-    expect(find(installed, 'panel')).toMatchObject({ radius: 0, border: { width: 1, color: '#38383a' }, padding: 5, background: '#161618f0' });
+    expect(find(installed, 'main').border).toEqual({ width: 0.5, color: '#58585b' });
+    expect(find(installed, 'main').content.pane.border).toEqual({ width: 0.5, color: '#58585b' });
+    expect(find(installed, 'panel')).toMatchObject({ radius: 0, border: { width: 1, color: '#58585b' }, padding: 5, background: '#161618f0' });
     expect(find(installed, 'status')).toBeUndefined();
     expect(await readFile(join(appHome, 'mods/spider-agents/main.js'), 'utf8')).not.toContain('filterControls');
     expect(await readFile(join(appHome, 'mods/spider-tabs/spider.svg'), 'utf8')).toContain('viewBox="0 0 56 56"');

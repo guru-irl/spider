@@ -197,7 +197,7 @@ it('renders the six square rail buttons and derives badges before the panel moun
   const frame = rail.render();
   expect(frame.styles.border_l).toBeUndefined();
   expect(frame.items.filter((item: any) => item.styles?.left?.[0] === 0 && item.styles?.top?.[0] === 0 && item.styles?.bottom?.[0] === 0)).toEqual([]);
-  expect(rail.byId('rail-divider')).toBeDefined();
+  expect(rail.byId('rail-divider')?.styles).toMatchObject({ h: [1], bg: ['#58585b'] });
   for (const [button, count, label] of [['all', '3', 'Notifications: 3 items'], ['decisions', '3', 'Decisions: 3 open decisions'], ['status', '1', 'Status updates: 1 status update']]) {
     expect(textOf(rail.byId(`rail-${button}-count`))).toEqual([count]);
     expect(rail.byId(`rail-${button}`).styles).toMatchObject({ tooltip: [label], accessibility_label: [label] });
@@ -222,7 +222,11 @@ it('renders one Notifications view with the live filter, separate from Sessions'
   const s = views(), panel = s.load('spider'); await s.drain();
   s.storage.set('spider.dock-view/work', { view: 'notifications', filter: 'all' });
   expect(textOf(panel.byId('notifications-header'))).toContain('Notifications');
-  expect(elements(panel.byId('notifications-list')).flatMap(node => node.styles.accessibility_label ?? []).filter(label => label !== 'Dismiss')).toEqual([
+  expect(panel.byId('notifications-header')?.styles).toMatchObject({ border_b: [1], border_color: ['#58585b'] });
+  const list = panel.byId('notifications-list');
+  expect(list.items).toHaveLength(3);
+  for (const row of list.items) expect(row.styles).toMatchObject({ border_b: [1], border_color: ['#58585bb3'] });
+  expect(elements(list).flatMap(node => node.styles.accessibility_label ?? []).filter(label => label !== 'Dismiss')).toEqual([
     'planner posted a status update, unread', 'worker is waiting on 1 decision', 'planner is waiting on 2 decisions',
   ]);
   expect(panel.byId('spider-sessions')).toBeUndefined();

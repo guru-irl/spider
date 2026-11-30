@@ -69,6 +69,8 @@ type MarkdownBinding = {
   md: Markdown;
   baseRender: MarkdownInternals["render"];
   seam: Seam;
+  tokenNew?: true;
+  tokenPatch?: { mark: typeof markBlockEnd; strip: typeof stripBlockMarkers };
   content?: BindingContent;
   renderedPadding?: number;
   targets?: { activation: object; blocks: ReturnType<typeof sourceBoundaries>; reply?: CopyTarget };
@@ -86,17 +88,8 @@ function bindMarkdown(md: BoundMarkdown, patch: Patch, group: object, content: B
   if (!binding) {
     const self = md as unknown as MarkdownInternals;
     if (self.handleMouse) return;
-    const slot: MarkdownBinding = { md, baseRender: self.render, seam: { group } };
+    const slot: MarkdownBinding = { md, baseRender: self.render, seam: { group }, tokenNew: true };
     md[BINDING] = binding = slot;
-    const renderToken = self.renderToken;
-    let depth = 0;
-    self.renderToken = (token, width, nextTokenType, styleContext) => {
-      const top = depth++ === 0;
-      try {
-        const lines = renderToken.call(md, token, width, nextTokenType, styleContext);
-        return top ? markBlockEnd(token, lines) : lines;
-      } finally { depth--; }
-    };
     self.render = width => patch.markdown!.render(slot, patch.state, width);
     self.handleMouse = event => patch.markdown!.handleMouse(slot, patch.state, event);
     // A reused slot may already contain unmarked lines from before attachment.
@@ -114,6 +107,25 @@ function bindMarkdown(md: BoundMarkdown, patch: Patch, group: object, content: B
 function renderMarkdown(slot: MarkdownBinding, state: State, width: number): string[] {
   const { md, seam, content } = slot;
   const self = md as unknown as MarkdownInternals;
+  if (!slot.tokenPatch) {
+    const tokenPatch = slot.tokenPatch = { mark: markBlockEnd, strip: stripBlockMarkers };
+    const renderToken = self.renderToken;
+    const legacy = !slot.tokenNew;
+    let depth = 0;
+    self.renderToken = (token, width, nextTokenType, styleContext) => {
+      const top = depth++ === 0;
+      try {
+        const lines = renderToken.call(md, token, width, nextTokenType, styleContext);
+        return top ? tokenPatch.mark(token, legacy ? lines.map(tokenPatch.strip) : lines) : lines;
+      } finally { depth--; }
+    };
+    md.invalidate();
+  } else if (slot.tokenPatch.mark !== markBlockEnd || slot.tokenPatch.strip !== stripBlockMarkers) {
+    slot.tokenPatch.mark = markBlockEnd;
+    slot.tokenPatch.strip = stripBlockMarkers;
+    slot.targets = slot.layout = slot.unframed = slot.out = undefined;
+    md.invalidate();
+  }
   const frame = !!content && state.enabled && state.options.isFullscreen() && width >= 3;
   const paddingX = self.paddingX;
   const readablePadding = typeof paddingX === "number" && Number.isSafeInteger(paddingX) && paddingX >= 0 ? paddingX : undefined;

@@ -126,7 +126,7 @@ describe('formatting', () => {
 });
 
 describe('panel demarcations (rendered by the strict mod API)', () => {
-  test('a bell with the count instead of a title, a hairline above sessions, fainter lines between rows, and a rail along an expanded session', async () => {
+  test('a notification bell, matching dividers above and between session rows, and a rail along an expanded session', async () => {
     const two = feed('second', 'space-3');
     const output = await runPanelScene<{ bell: unknown[]; sessions: unknown[]; rows: unknown[]; rail: unknown; header: unknown[]; text: string[] }>(`const a=JSON.parse(files[0]);a.updatedAt=Date.now();
       a.status={native:'blocked',effective:'blocked',message:'Approve?'};a.todos={rows:[{seq:1,sessionId:a.sessionId,text:'Ship it',done:false}],total:1,truncated:false};
@@ -140,8 +140,8 @@ describe('panel demarcations (rendered by the strict mod API)', () => {
         header:['font_medium' in header.styles,texts(header)],text:texts(tree)}));`, feed('first', 'space-3'));
     expect(output.bell).toEqual([0, []]);
     expect(output.text).not.toContain('Needs you');
-    expect(output.sessions).toEqual([1, '#2f2f32', 12]);
-    expect(output.rows).toEqual([1, '#232325']);
+    expect(output.sessions).toEqual([1, '#58585b', 12]);
+    expect(output.rows).toEqual([1, '#58585b']);
     expect(output.rail).toEqual([1.5, '#3a3a3d', expect.arrayContaining(['Ship it', 'All todos, runs and usage'])]);
     expect(output.header).toEqual([true, ['Sessions', 'AIC']]);
   });

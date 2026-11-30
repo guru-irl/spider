@@ -56,7 +56,10 @@ it("rebuilds interrupted attempts on hub start from a real open journal, without
   const committedMove = "v0-44444444-4444-4444-8444-444444444444" as RelocateId;
   const doneMove = "v0-55555555-5555-4555-8555-555555555555" as RelocateId;
   const unknownMove = "v0-66666666-6666-4666-8666-666666666666" as RelocateId;
+  const rolledBackMove = "v0-77777777-7777-4777-8777-777777777777" as RelocateId;
+  const oldMove = "v0-88888888-8888-4888-8888-888888888888" as RelocateId;
   const committedId = "session-committed" as SessionId, doneId = "session-done" as SessionId, unknownId = "session-unknown" as SessionId;
+  const rolledBackId = "session-rolled-back" as SessionId;
   const seed = createRelocateJournal(journal, hub);
   const open = checkpoint(id, openMove), committed = checkpoint(committedId, committedMove), done = checkpoint(doneId, doneMove);
   try {
@@ -67,16 +70,20 @@ it("rebuilds interrupted attempts on hub start from a real open journal, without
     await seed.save(committed);
     writeHome.run(unknownId, box, 3, "invalid-home-move-id", 12345, "running", null);
     await seed.save(checkpoint(unknownId, unknownMove));
+    const rolledBack = checkpoint(rolledBackId, rolledBackMove);
+    writeHome.run(rolledBackId, hub, 3, rolledBackMove, rolledBack.plan.startedAt, "running", null);
+    await seed.save({ ...rolledBack, completed: ["check"] });
+    writeHome.run(doneId, box, 3, doneMove, done.plan.startedAt, "stopped", null);
+    await seed.save(checkpoint(doneId, oldMove));
     await seed.save({ ...done, result: { moveId: doneMove,
       home: { ...done.plan.source, machineId: box, epoch: 3, moveId: doneMove, state: "stopped" }, disposition: "relocated" } });
   } finally { db.close(); }
-  const ids = [openMove, committedMove, doneMove, unknownMove];
+  const ids = [openMove, committedMove, doneMove, unknownMove, rolledBackMove, oldMove];
   const before = ids.map(moveId => journal.read(moveId));
   const server = await startV0Hub(root);
   dispose.push(server.stop);
   const result = await raw(socket, { version: 1, kind: "move-progress", request: {} });
   expect(result).toMatchObject({ version: 1, kind: "move-progress", result: [
-    { sessionId: unknownId, moveId: unknownMove, state: "interrupted", availability: { state: "unknown" } },
     { sessionId: committedId, moveId: committedMove, state: "interrupted", revision: 1, startedAt: null, elapsedMs: null,
       outcome: null, phase: "starting", reasonCode: "start-pending", availability: { state: "unknown" } },
     { sessionId: id, moveId: openMove, state: "interrupted", phase: "preparing", completedPhases: ["preparing"], destinationLabel: "Build box" },
@@ -85,6 +92,26 @@ it("rebuilds interrupted attempts on hub start from a real open journal, without
   expect(await requestV0Services(root).moveProgress()).toEqual((result as { result: unknown }).result);
   expect(ids.map(moveId => journal.read(moveId))).toEqual(before);
   expect(journal.lookupOperation(openMove)?.state).toBe("pending");
+});
+
+it("retains an interrupted attempt's request ID across hub restarts", async () => {
+  const { root, db, journal } = fixture();
+  const moveId = "v0-33333333-3333-4333-8333-333333333333" as RelocateId;
+  const saved = checkpoint(id, moveId);
+  try {
+    db.prepare("INSERT INTO session_homes (session_id,machine_id,epoch,move_id,updated_at,state,destination) VALUES (?,?,?,?,?,?,?)")
+      .run(id, hub, 2, moveId, saved.plan.startedAt, "moving", box);
+    // A crash after the moving CAS but before publication still needs a row.
+    await createRelocateJournal(journal, hub).save({ ...saved, completed: ["check"] });
+  } finally { db.close(); }
+  async function readAfterStart() {
+    const server = await startV0Hub(root);
+    try { return await requestV0Services(root).moveProgress(); }
+    finally { await server.stop(); }
+  }
+  const first = await readAfterStart(), second = await readAfterStart();
+  expect(first).toMatchObject([{ sessionId: id, moveId, state: "interrupted", requestId: expect.any(String) }]);
+  expect(second).toMatchObject([{ sessionId: id, moveId, state: "interrupted", requestId: first[0].requestId }]);
 });
 
 describe('private move presentation', () => {

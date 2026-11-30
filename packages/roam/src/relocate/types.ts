@@ -128,6 +128,7 @@ export interface RelocateCheckpoint {
 }
 export interface RelocateJournal {
   load(moveId: RelocateId): Promise<RelocateCheckpoint | null>;
+  refuse(moveId: RelocateId, refusal: V0Refusal): Promise<void>;
   save(checkpoint: RelocateCheckpoint, timing?: { step: RelocateStep; startedAt: number; endedAt: number; elapsedMs: number }): Promise<void>;
 }
 

@@ -11,6 +11,7 @@ import { inspectIdLock } from "@spider/herdr/sessions/id-lock";
 import { main } from "../cli";
 import { DEFAULT_LIMITS, disabledIntercom, type Clock, type Peer, type RoamConfig, type Transport } from "../contracts";
 import { readAwayHomeFence, withAwayHomeFenceLock, publishAwayHomeFence } from "../relocate/away-home";
+import { createRelocateJournal } from "../relocate/journal";
 import { createLocalIO, createLocalRuntime } from "../relocate/local";
 import * as processes from "../relocate/local-process";
 import { handleRelocateAgent, type RelocateAgentRequest } from "../relocate/remote";
@@ -155,6 +156,25 @@ function fixture(initial: RelocateHome = running, enabled = true) {
     },
   };
 }
+
+it("force closes the session's open move operations after assigning its new home", async () => {
+  const f = fixture(moving);
+  const journal = f.runtime.options.journal;
+  const writer = createRelocateJournal(journal, macId);
+  const olderMove = "v0-eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee" as RelocateId;
+  const unrelatedMove = "v0-ffffffff-ffff-4fff-8fff-ffffffffffff" as RelocateId;
+  const otherSession = "unrelated" as SessionId;
+  for (const [operationId, sessionId] of [[moveId, id], [olderMove, id], [unrelatedMove, otherSession]] as const) {
+    const placement = (machineId: string): SessionPlacement => ({ sessionId, machineId, historyMachine: aId,
+      repoKey: "fixture-repo", workspaceId: "fixture-workspace", repository: "/repo", cwd: "/repo", file: "/session.jsonl", stores: ["global"] });
+    await writer.save({ plan: { moveId: operationId, source: { ...running, sessionId, moveId: null },
+      sourcePlacement: placement(aId), destinationPlacement: placement(macId), startedAt: 8, destinationPrerequisites: [] },
+      completed: ["check", "mark-moving"], result: null, terminal: null, captured: null, installed: null });
+  }
+  expect(await f.force(bId)).toMatchObject({ ok: true, value: { machineId: bId, epoch: 9 } });
+  for (const operationId of [moveId, olderMove]) expect(journal.read(operationId).at(-1)?.action).toBe("done");
+  expect(journal.read(unrelatedMove).at(-1)?.action).toBe("relocate-checkpoint");
+});
 
 it("B confirming does not clear an unreachable A", async () => {
   const f = fixture();

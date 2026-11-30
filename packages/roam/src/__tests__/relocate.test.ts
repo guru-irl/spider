@@ -391,6 +391,7 @@ describe("relocate", () => {
     expect(s.effects).not.toContain("install-destination"); expect(s.effects).not.toContain("start-destination");
     expect(s.processes).toEqual(new Set([source]));
     expect(s.homesWritten).toHaveLength(2);
+    expect(s.refusedMoves.get("v0-move-1" as RelocateId)).toEqual(result.ok ? undefined : result.refusal);
   });
 
   it("tells the user to close a blocked Mac pi before retrying commit", async () => {

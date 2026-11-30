@@ -1,4 +1,5 @@
 import { isAbsolute } from "node:path";
+import type { Db } from "@spider/db-core";
 import type { MachineId, JsonObject } from "@spider/db-core/roam/types";
 import { storeScope } from "@spider/db-core/roam/codec";
 import { isMachineId } from "../machine-id";
@@ -124,6 +125,23 @@ export function readInstalledPlacement(journal: Journal, moveId: RelocateId): Se
 function canonical(value: unknown): string {
   return JSON.stringify(value, (_key, v: unknown) => v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => a.localeCompare(b))) : v);
 }
+export function* pendingRelocateCheckpoints(db: Db, hub: MachineId): Iterable<RelocateCheckpoint> {
+  // A begin without a checkpoint contains only a digest, not a session ID.
+  const rows = db.prepare(`SELECT op.operation_id, action.result_json
+    FROM roam_operations op JOIN roam_operation_actions action ON action.seq = (
+      SELECT seq FROM roam_operation_actions WHERE operation_id = op.operation_id
+        AND action = 'relocate-checkpoint' ORDER BY seq DESC LIMIT 1
+    )
+    WHERE op.kind = 'relocate-v0' AND op.result_json IS NULL AND op.machine_id = ?
+    ORDER BY action.seq DESC`).iterate(hub) as Iterable<{operation_id: string; result_json: string}>;
+  for (const row of rows) {
+    try {
+      const checkpoint = parseCheckpoint(object(JSON.parse(row.result_json)).checkpoint);
+      if (checkpoint.plan.moveId === row.operation_id) yield checkpoint;
+    } catch { /* Missing or malformed evidence cannot identify a move. */ }
+  }
+}
+
 export function createRelocateJournal(journal: Journal, hubMachineId: MachineId): RelocateJournal {
   function load(moveId: string): RelocateCheckpoint | null {
     const rows = journal.read(moveId).filter(row => row.action === "relocate-checkpoint");
@@ -138,6 +156,7 @@ export function createRelocateJournal(journal: Journal, hubMachineId: MachineId)
   }
   return {
     async load(moveId) { return load(moveId); },
+    async refuse(moveId, refusal) { journal.record(moveId, "done", json({ result: { ok: false, refusal } })); },
     async save(value, timing) {
       const checkpoint = parseCheckpoint(value), plan = checkpoint.plan;
       const begun = journal.begin({id:plan.moveId,machineId:hubMachineId,expectedEpoch:plan.source.epoch,kind:"relocate-v0",args:json({plan})});

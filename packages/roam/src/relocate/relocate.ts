@@ -126,6 +126,13 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
   let moveId: RelocateId | null = null;
   let step: RelocateStep = "check";
   let entered = false;
+  const refusalForError = (error: unknown): V0Refusal => {
+    if (error instanceof PortRefusal) return error.refusal;
+    if (error instanceof AwayHomeRecoveryRequired) return error.refusal(request.sessionId);
+    if (error instanceof MacSessionOccupied) return error.refusal(`spider roam relocate ${request.sessionId} ${request.destinationMachine}`);
+    return { code: failureCodes[step], message: `Relocation could not finish ${step}.`,
+      nextStep: `Retry spider roam relocate ${request.sessionId} ${request.destinationMachine}.` };
+  };
   function refuse(code: V0RefusalCode, message: string, nextStep =
     `Retry spider roam relocate ${request.sessionId} ${request.destinationMachine}.`): never {
     throw new PortRefusal({ code, message, nextStep });
@@ -226,7 +233,7 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
           if (pending && pending.result === null) {
             if (pending.installed && sameHome(committedHome(pending.plan), home)) {
               recovery = { placement: pending.installed.placement, disposition: "relocated" };
-            } else if (sameHome(restoredHome(pending.plan), home)) {
+            } else if (pending.completed.includes("mark-moving") && sameHome(restoredHome(pending.plan), home)) {
               recovery = { placement: pending.plan.sourcePlacement, disposition: "undone" };
             }
           }
@@ -355,6 +362,8 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
             // Its loop can reactivate on later sync if the source is unreachable.
             try { value(await ports.publishHome(restored, restored.machineId)); } catch { /* keep the original refusal */ }
           }
+          try { await ports.journal.refuse(plan.moveId, refusalForError(error)); }
+          catch { /* The restored home is authoritative. Keep the original refusal. */ }
           throw error;
         }
         await complete(step, markTiming);
@@ -428,21 +437,12 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
       return { ok: true, value: result };
     });
   } catch (error) {
-    if (error instanceof AwayHomeRecoveryRequired) {
-      return { ok: false, step, home, moveId, refusal: error.refusal(request.sessionId) };
-    }
-    if (error instanceof MacSessionOccupied) {
-      return { ok: false, step, home, moveId, refusal: error.refusal(`spider roam relocate ${request.sessionId} ${request.destinationMachine}`) };
-    }
     if (!entered && error instanceof Error && error.name === "HerdrError" && "code" in error && error.code === "lock-occupied") {
       return { ok: false, step, home, moveId, refusal: {
         code: "session-busy", message: "Another operation on this session is still in progress.",
         nextStep: "Wait for that operation to finish, then retry relocation.",
       } };
     }
-    return { ok: false, step, home, moveId, refusal: error instanceof PortRefusal ? error.refusal : {
-      code: failureCodes[step], message: `Relocation could not finish ${step}.`,
-      nextStep: `Retry spider roam relocate ${request.sessionId} ${request.destinationMachine}.`,
-    } };
+    return { ok: false, step, home, moveId, refusal: refusalForError(error) };
   }
 }

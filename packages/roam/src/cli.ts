@@ -62,13 +62,13 @@ const HELP = `Usage: spider <command>
   spider roam sync [machine]
   spider roam enable|disable
   spider roam doctor [machine]
-  spider roam provision <alias> --enroll --node <path> --hc <path> --box-root <path>
+  spider roam enroll <alias> --node <path> --hc <path> --box-root <path>
     --npm-prefix <path> --agent-dir <path> --use-destination-auth [--core-unit <name>]
     [--release <tarball>] [--yes] [--operation-id <id>] [--json]
-  spider roam provision <alias> --enroll --abandon [--json]
-  spider roam provision <machine> --use-destination-auth [--release <tarball>] [--yes] [--operation-id <id>]
-  spider roam provision <machine> [--release <tarball>] [--no-settings] [--skill <name>]... [--yes --consent copilot-auth] [--consent-provider <name>]... [--operation-id <id>]
-  spider roam provision <machine> --replace-core-pin [other provision options]
+  spider roam enroll <alias> --abandon [--json]
+  spider roam upgrade <machine> --use-destination-auth [--release <tarball>] [--yes] [--operation-id <id>]
+  spider roam upgrade <machine> [--release <tarball>] [--no-settings] [--skill <name>]... [--yes --consent copilot-auth] [--consent-provider <name>]... [--operation-id <id>]
+  spider roam upgrade <machine> --replace-core-pin [other upgrade options]
     Ordinary upgrades of enrolled boxes also accept [--node <path>] [--core-unit <name>].
   spider roam intercom enroll --graph <file> [--operation <id>]
   spider roam intercom cancel <pair-id>
@@ -88,9 +88,9 @@ Stop and start accept their flags in any order. Use -- before a session name sta
 For sync or doctor, use -- <machine> or --machine <machine> for names starting with a dash.
 Prefer --use-destination-auth --yes for a destination that is already signed in.
 This mode selects no hub agent files, including auth, models, settings, and skills.
-The destination manages those files. Copy-selection and copy-consent flags apply only to the other provision mode.
+The destination manages those files. Copy-selection and copy-consent flags apply only when copying hub agent files.
 Enrollment leaves box enable as a separate local step.
-Anyone with the user's shell access can invoke it. While disabled, provision does not enable the box or start hosting.
+Anyone with the user's shell access can invoke it. While disabled, an upgrade does not enable the box or start hosting.
 Before forget, confirm the machine is destroyed. If it can still run, stop its supervisor before reassigning any homes, or two copies can run.
 Forget records revocation. It does not change homes or restore files.
 Remove clears a forgotten peer's hub entries. It keeps the revocation and leaves the box untouched.

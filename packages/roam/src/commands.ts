@@ -65,8 +65,11 @@ export function parsePublicControl(input: readonly string[]): PublicControl | nu
     try { if (storeScope(b) === "worktree") return null; } catch { return null; }
     return { kind: "memory-tag", storeKey: b, uuid: c, machine };
   }
-  if (command === "provision" && plain(a) && parseProvisionOptions(a, args.slice(3))) {
-    return { kind: "provision", machine: a, options: args.slice(3) };
+  if (["provision", "enroll", "upgrade"].includes(command) && plain(a)) {
+    const flags = args.slice(3);
+    if (command !== "provision" && flags.includes("--enroll") || command === "upgrade" && flags.includes("--abandon")) return null;
+    const options = command === "enroll" ? ["--enroll", ...flags] : flags;
+    if (parseProvisionOptions(a, options)) return { kind: "provision", machine: a, options };
   }
   return null;
 }

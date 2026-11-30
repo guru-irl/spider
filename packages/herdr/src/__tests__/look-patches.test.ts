@@ -100,8 +100,8 @@ describe('glass layout', () => {
     const source = JSON.parse(await readFile(new URL('./fixtures/herdr-0.1.18/layouts/main.json', import.meta.url), 'utf8'));
     findNode(source, 'tabs')!.id = 'custom-tabs';
     const tabs = findNode(buildGlassLayout(source, { ...names, release: '0.1.18', autoHideTabs }), 'custom-tabs')!;
-    expect(tabs.size).toEqual({ px: autoHideTabs ? 6 : 26 });
-    expect(tabs.content).toEqual({ mod: 'glass-tabs', props: { autoHideTabs, ...(autoHideTabs ? { autoHideTabsBlock: 'custom-tabs' } : {}) } });
+    expect.soft(tabs.size).toEqual({ px: autoHideTabs ? 0 : 26 });
+    expect.soft(tabs.content).toEqual({ mod: 'glass-tabs', props: { autoHideTabs, ...(autoHideTabs ? { autoHideTabsBlock: 'custom-tabs', autoHideTabsEdge: true } : {}) } });
   });
   it('keeps pane gaps and outlines but clears the saved outer inset on upgrade', () => {
     const source = layoutFixture();

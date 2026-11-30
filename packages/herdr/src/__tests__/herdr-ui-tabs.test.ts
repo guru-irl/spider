@@ -21,14 +21,14 @@ async function baseTabsSource() {
   for (const kind of ['agents', 'spaces', 'pane', 'tabs', 'workspace-chrome'] as const) clones[kind] = { name: `spider-${kind}`, clonedFrom: { name: kind, version: '0.1.12' }, files: { 'main.js': await readFile(new URL(`${kind}/main.js`, fixture), 'utf8'), 'mod.json': await readFile(new URL(`${kind}/mod.json`, fixture), 'utf8') } };
   return (await applyLookPatches(clones, patches as LookPatchSet)).tabs.files['main.js'];
 }
-async function scene(autoHideTabs = true, buttons = false, options: { deferLayout?: boolean; savedHeight?: number; zoom?: number; source?: string; blockId?: string } = {}) {
+async function scene(autoHideTabs = true, buttons = false, options: { deferLayout?: boolean; savedHeight?: number; zoom?: number; source?: string; blockId?: string; edge?: boolean } = {}) {
   const source = options.source ?? await baseTabsSource();
   const ui = createUiModules(), kit = ui['gpui-kit'], base = ui['gpui-base'];
   const space: { id: string; name: string; active: boolean; machine?: string; tabs: { id: string; name: string; active: boolean; status?: string }[] } = { id: 'one', name: 'Example', active: true, tabs: [{ id: 'a', name: 'First', active: true }, { id: 'b', name: 'Second', active: false }] };
   const calls: unknown[] = [], overlays: unknown[] = [], storage = new Map<string, string>(), sharedValues = new Map<string, unknown>();
   let agentSource = async (): Promise<any[]> => [];
   const id = options.blockId ?? 'tabs';
-  const props = { autoHideTabs, ...(autoHideTabs ? { autoHideTabsBlock: id } : {}) };
+  const props = { autoHideTabs, ...(autoHideTabs ? { autoHideTabsBlock: id } : {}), ...(options.edge ? { autoHideTabsEdge: true } : {}) };
   const tabBlock = { id, window_drag: true, size: { px: options.savedHeight ?? (autoHideTabs ? 6 : 26) } };
   const resizeCalls: unknown[] = [];
   const queue: number[] = [];
@@ -46,6 +46,12 @@ async function scene(autoHideTabs = true, buttons = false, options: { deferLayou
         if (id === tabBlock.id) queue.push(px);
       }, openOverlay: (spec: unknown) => overlays.push(spec), closeOverlay() {}, setShared(key: string, value: unknown) { sharedValues.set(key, value); },
     }), localStorage: { getItem: (key: string) => storage.get(key) ?? null, setItem: (key: string, value: string) => storage.set(key, value) } };
+  // The shared API fixture predates 0.1.18, which added the window-scoped observer.
+  if (options.edge) ports.div = () => {
+    const el = kit.div();
+    el.on_window_mouse_move = (handler: Function) => { el.styles.on_window_mouse_move = [handler]; return el; };
+    return el;
+  };
   delete ports.Tabs;
   try { Object.assign(ports, compile(await readFile(new URL('../../assets/tabs/autohide.js', import.meta.url), 'utf8'), ports, '({ initTabAutoHide, renderTabAutoHide, closeTabAutoHide, TAB_BAR_HEIGHT })')); } catch (error: any) { if (error.code !== 'ENOENT') throw error; }
   const cx: any = { notify: vi.fn(), stop_propagation() {}, focus_handle: () => ({ focus() {} }), spawn: (fn: Function) => fn(cx), timer: { after: (ms: number, fn: Function) => { const id = setTimeout(() => fn(cx), ms); return { cancel: () => clearTimeout(id) }; } } };
@@ -75,6 +81,34 @@ test('the resting strip replaces the tab row without resizing any terminal', asy
   expect(s.byId('tab-a')).toBeUndefined();
   expect(s.byId('tabs-popup')?.styles.content).toBeUndefined();
   expect(s.resizeCalls).toEqual([]);
+});
+test('the 0.1.18 window edge reveals the bar without reserving any space while hidden', async () => {
+  vi.useFakeTimers();
+  const s = await scene(true, false, { edge: true, savedHeight: 6 });
+  expect(s.full()).toBe(false);
+  expect.soft(s.tabBlock.size.px).toBe(0);
+  expect.soft(s.byId('tabs-strip')?.styles.h).toEqual([0]);
+  const move = (x: number, y: number, pressed_button?: string) => s.event('tabs-strip', 'on_window_mouse_move', {
+    local_position: { x, y }, bounds: { x: 200, y: 0, width: 792, height: 0 }, pressed_button,
+  });
+  move(-1, 2);
+  move(792, 2);
+  move(20, 6);
+  move(20, -1);
+  move(20, 2, 'left');
+  expect(s.resizeCalls).toEqual([{ id: 'tabs', px: 0 }]);
+  move(20, 2);
+  expect(s.full()).toBe(true);
+  s.enter();
+  s.event('tabs-revealed', 'on_hover', true);
+  vi.advanceTimersByTime(500);
+  expect(s.byId('tabs-slide')?.styles.w).toEqual([792]);
+  expect(s.tabBlock.size.px).toBe(34);
+  s.leave();
+  vi.advanceTimersByTime(300 + SLIDE);
+  expect(s.full()).toBe(false);
+  expect(s.tabBlock.size.px).toBe(0);
+  expect(s.resizeCalls).toEqual([{ id: 'tabs', px: 0 }, { id: 'tabs', px: 34 }, { id: 'tabs', px: 0 }]);
 });
 test('hover resizes once before painting, then restores the six pixel strip after the fade', async () => {
   vi.useFakeTimers(); const s = await scene(); s.enter();
@@ -155,12 +189,12 @@ test('the bar fades in at a fixed native offset with square full-height controls
   expect(s.byId('tabs-strip')?.styles.bg).toBeUndefined();
   for (const id of ['panel-files', 'panel-changes', 'panel-spider']) expect(s.byId(id)).toBeUndefined();
 });
-test.each(['0.1.12', '0.1.13', '0.1.16', '0.1.18'] as const)('Herdr %s renders compact, borderless tabs over the window glass', async version => {
+test.each(['0.1.12', '0.1.13', '0.1.16', '0.1.18'] as const)('Herdr %s renders compact, square, borderless tabs over the window glass', async version => {
   const recipe = version === '0.1.12' ? undefined : loadPublishedSpacesARecipe(version);
   const source = version === '0.1.12' || !recipe ? undefined : replaySpacesARecipe(version, loadSpacesAFiles(version), recipe.aFragments, recipe).tabs['main.js'];
   const s = await scene(false, true, { source });
   const first = s.byId('tab-a'), last = s.byId('tab-b'), add = s.byId('tab-new'), scroll = s.byId('tab-scroll');
-  const chip = { h: [20], px: [10], rounded: [4], text_size: [12], items_center: [] };
+  const chip = { h: [20], px: [10], rounded: [0], text_size: [12], items_center: [] };
   expect.soft(first?.styles).toMatchObject({ ...chip, bg: ['#ffffff1f'], text_color: [colors.foreground] });
   expect.soft(last?.styles).toMatchObject({ ...chip, bg: ['#ffffff0d'], text_color: [colors.muted] });
   expect.soft(add?.styles).toMatchObject({ size: [20], rounded: [4] });

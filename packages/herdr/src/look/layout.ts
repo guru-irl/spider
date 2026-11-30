@@ -112,7 +112,11 @@ export function buildGlassLayout(currentMain: unknown, names: CloneNames, instal
     spaces.size = structuredClone(edits.spaces.size);
     delete spaces.min;
   }
-  work.padding = isDeepStrictEqual(oldWork?.padding, [0, 6]) ? edits.workBody.padding : retained(oldWork, 'padding', 8, edits.workBody.padding);
+  // Leave a line of glass outside both outlines without moving the tab hover target.
+  const workPadding = names.release === '0.1.18' ? [1, 0] : edits.workBody.padding;
+  const oldPadding = oldWork?.padding;
+  work.padding = oldPadding === edits.workBody.padding || isDeepStrictEqual(oldPadding, [0, 6])
+    ? workPadding : retained(oldWork, 'padding', 8, workPadding);
   work.gap = retained(oldWork, 'gap', 8, 6);
   active[0].border = retained(oldActive, 'border', undefined, retained(active[0], 'border', undefined, edits.main.border));
   Object.assign(pane, structuredClone(edits.pane)); delete pane.shadow;

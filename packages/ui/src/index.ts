@@ -92,8 +92,8 @@ export * from "./agents/types";
 export { AgentStore, projectRow, applyEvent } from "./agents/store";
 export { FrameScheduler } from "./agents/coalesce";
 export { diffLines, hasChanges } from "./agents/diff";
-export { buildFooterModel } from "./agents/footer-model";
 export { AgentFooter, formatDuration, formatAgentLine, shortModel } from "./agents/footer";
+export { AgentsTable } from "./agents/agents-table";
 export { AgentList } from "./agents/agent-list";
 export { renderGridCell } from "./agents/grid-cell";
 export { AgentDetail } from "./agents/agent-detail";
@@ -104,7 +104,7 @@ export { FULLSCREEN_READER_OVERLAY, ReaderPane, TabbedReader, type ReaderDocumen
 export { coverTranscript, prepareTranscriptCover } from "./components/cover-transcript.js";
 export { DecisionScreen, renderDecisionPreview, type DecisionScreenPorts, type DecisionView, type ScreenDraft } from "./decisions/decision-screen.js";
 export { StatusScreen, statusAge, type StatusSeenSnapshot, type StatusView } from "./decisions/status-screen.js";
-export { DecisionLinks, type DockLink } from "./decisions/links.js";
+export type { DockLink } from "./decisions/links.js";
 export { renderDiffView } from "./components/diff-view";
 export { renderTable } from "./components/table";
 export { StartupHeader, type IntroTheme, type StartupFacts, type StartupResourceCounts, type StartupSessionStats } from "./components/intro-header.js";

@@ -564,7 +564,7 @@ const agentRows = (count: number): RunRow[] => Array.from({ length: count }, (_,
   id: `agent-${n}`, session_id: "stock", agent: "worker", name: `helper-${n + 1}`, status: "running", started_at: 0, step_count: 7, token_count: 0,
 }));
 
-it.each([0, 1, 2, 3, 5])("fits both links with %i agents and hides them while picking", count => {
+it.each([0, 1, 2, 3, 5])("fits both links in one row with %i agents", count => {
   const store = new AgentStore({ listActive: () => agentRows(count), getRun: () => undefined, subscribe: () => () => {} });
   store.start();
   cleanups.push(() => store.stop());
@@ -573,21 +573,14 @@ it.each([0, 1, 2, 3, 5])("fits both links with %i agents and hides them while pi
   ];
   const footer = new AgentFooter(store, theme, { decisionLinks: () => links, now: () => 53_000 });
   const rows = footer.render(80).map(stripTerminalSequences);
-  expect(rows).toHaveLength(Math.min(3, count + 1));
-  expect(rows.at(-1)).toMatch(/\u{F24E} {2}2 open decisions +\u{EDA6} {2}status · 12m ago$/u);
-  if (count >= 3) expect(rows.at(-1)).toContain(`+${count - 2} more`);
-  if (count) {
-    store.beginSelect();
-    let picked = footer.render(80).map(stripTerminalSequences).join("\n");
-    expect(picked).not.toContain("open decisions");
-    if (count >= 3) expect(picked).toContain("view more");
-    store.endSelect();
-    picked = footer.render(80).map(stripTerminalSequences).join("\n");
-    expect(picked).toContain("open decisions");
-  }
+  expect(rows).toHaveLength(1);
+  expect(rows[0]).toMatch(/\u{F24E} {2}2 (?:open )?decisions +\u{EDA6} {2}status · 12m ago$/u);
+  if (count === 0) expect(rows[0]).toContain("2 open decisions");
+  if (count === 1) expect(rows[0]).toContain("helper-1");
+  if (count > 1) expect(rows[0]).toContain(`${count} workers`);
 });
 
-it("drops status before moving Decisions onto its own row and clicks only painted links", () => {
+it("opens painted status and decision links on their own row or the shared row", () => {
   const clicked: string[] = [];
   const store = new AgentStore({ listActive: () => agentRows(5), getRun: () => undefined, subscribe: () => () => {} });
   store.start();
@@ -598,18 +591,20 @@ it("drops status before moving Decisions onto its own row and clicks only painte
   ];
   const footer = new AgentFooter(store, theme, { decisionLinks: () => links });
   const rows = footer.render(80).map(stripTerminalSequences);
-  expect(rows[2]).toContain("2 open decisions (Option+Shift+D)");
-  const statusX = rows[2]!.indexOf("status");
-  const statusPress = { type: "press" as const, button: "left" as const, x: statusX, y: 2, width: 80, height: 3, screenX: statusX, screenY: 2, shift: false, alt: false, ctrl: false };
+  expect(rows[0]).toContain("2 decisions (Option+Shift+D)");
+  const statusX = rows[0]!.indexOf("status");
+  const statusPress = { type: "press" as const, button: "left" as const, x: statusX, y: 0, width: 80, height: 1, screenX: statusX, screenY: 0, shift: false, alt: false, ctrl: false };
   expect(footer.handleMouse(statusPress)?.handled).toBe(true);
   expect(clicked).toEqual([]);
   expect(footer.handleMouse({ ...statusPress, type: "click" })?.handled).toBe(true);
   expect(clicked).toEqual(["status"]);
-  expect(footer.render(54).map(stripTerminalSequences).at(-1)).toMatch(/\+3 more +.*2 open decisions +.*status · 12m ago$/u);
-  expect(footer.render(33).map(stripTerminalSequences).at(-1)).toMatch(/\+3 more +.*2 open decisions$/u);
-  expect(footer.render(24).map(stripTerminalSequences).slice(-2)).toEqual([expect.stringMatching(/\+3 more$/u), expect.stringMatching(/2 open decisions$/u)]);
+  const compact = footer.render(18).map(stripTerminalSequences);
+  expect(compact).toEqual([expect.stringMatching(/5 workers$/u), expect.stringMatching(/\u{F24E} +2$/u)]);
   expect(footer.handleMouse({ ...statusPress, type: "click" })).toBeUndefined();
-  expect(clicked).toEqual(["status"]);
+  const decisionPress = { ...statusPress, x: 17, y: 1, screenX: 17, screenY: 1, width: 18, height: 2 };
+  expect(footer.handleMouse(decisionPress)?.handled).toBe(true);
+  expect(footer.handleMouse({ ...decisionPress, type: "click" })?.handled).toBe(true);
+  expect(clicked).toEqual(["status", "decisions"]);
 });
 
 it.each([undefined, "ALT+SHIFT+K", "off", "reserved"])("keeps the command available with shortcut setting %s", value => {

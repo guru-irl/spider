@@ -14,8 +14,8 @@ type FrameContent = { rows: string[]; canScroll: boolean };
 type KeyHints = readonly (readonly [string, string])[];
 
 export function renderDecisionFrame(
-  width: number, ports: DecisionFramePorts, title: string, subtitle: string,
-  keys: { beforeClose?: KeyHints; afterClose?: KeyHints }, body: (rect: FrameBody) => FrameContent, context?: string,
+  width: number, ports: Pick<DecisionFramePorts, "height" | "theme" | "shortcutHint">, title: string, subtitle: string,
+  keys: { beforeClose?: KeyHints; afterClose?: KeyHints; bottomShortcut?: string }, body: (rect: FrameBody) => FrameContent, context?: string,
 ): string[] {
   const height = ports.height();
   if (height <= 0 || width <= 0) return [];
@@ -27,12 +27,15 @@ export function renderDecisionFrame(
   const rows = [fit(header)];
   if (context && height >= 7) rows.push("", fit(theme.fg("muted", context)), "");
   else if (height >= 5) rows.push("");
-  const footerHeight = height >= 4 ? 2 : height >= 3 ? 1 : 0;
+  const separateHint = keys.bottomShortcut && height >= 6 ? keys.bottomShortcut : undefined;
+  const footerHeight = separateHint ? 3 : height >= 4 ? 2 : height >= 3 ? 1 : 0;
   const content = body({ top: rows.length, height: height - rows.length - footerHeight, margin });
   const end = content.canScroll ? content.rows.length : content.rows.findLastIndex(row => stripTerminalSequences(row).trim() !== "") + 1;
   rows.push(...content.rows.slice(0, end));
   if (footerHeight) {
-    if (footerHeight === 2) rows.push("");
+    if (keys.bottomShortcut) while (rows.length < height - footerHeight) rows.push("");
+    if (footerHeight >= 2) rows.push("");
+    if (separateHint) rows.push(fit(theme.fg("dim", "Open from chat: ") + theme.fg("accent", separateHint)));
     const separator = "   ";
     const keyHint = ([key, hint]: readonly [string, string]) => theme.fg("accent", key) + theme.fg("dim", ` ${hint}`);
     const fits = (line: string) => margin + visibleWidth(line) <= width;

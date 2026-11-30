@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { Container, visibleWidth } from "@earendil-works/pi-tui";
-import { formatAgentLine, renderGridCell, AgentDetail, AgentFooter, AgentStore } from "@spider/ui";
+import { visibleWidth } from "@earendil-works/pi-tui";
+import { formatAgentLine, renderGridCell, AgentDetail, AgentsTable, AgentStore } from "@spider/ui";
 import type { AgentSnapshot, ThemeAdapter } from "@spider/ui";
 import { renderSpiderResult, renderSubagentDone } from "../render-result.js";
 import { renderUsageFooter, type FooterInput } from "../usage/footer.js";
@@ -68,19 +68,14 @@ describe("model display names", () => {
     const registry = { find: () => model, getAll: () => [model], getAvailable: () => [model] } as unknown as ExtensionContext["modelRegistry"];
     expect(modelContextWindow(registry, "example/model")).toBeUndefined();
   });
-  it.each([72, 120])("aligns agent and usage footer model sides at %i columns", (width) => {
+  it("shows the catalog model name in the Agents table and usage footer", () => {
     const source = { listActive: () => [{ id: "r1", session_id: "s", agent: "reviewer", name: "review", status: "running" as const,
       model: agent.model, thinking: "xhigh", step_count: 2, token_count: 0, started_at: 0 }],
       getRun: () => undefined, subscribe: () => () => {} };
     const store = new AgentStore(source); store.start();
-    const rows = new Container();
-    rows.addChild(new AgentFooter(store, theme, { now: () => 0 }));
-    rows.addChild({ render: (w: number) => renderUsageFooter(footer, w), invalidate() {} });
-    const [row, heading] = rows.render(width);
-    expect(row).toMatch(/Claude Opus 5\.5 · xhigh$/);
-    expect(heading).toMatch(/Claude Opus 5\.5 · xhigh$/);
-    expect(visibleWidth(row!)).toBe(width);
-    expect(visibleWidth(heading!)).toBe(width);
+    const table = new AgentsTable(store, { theme, height: () => 12, now: () => 0, drill() {}, close() {}, requestRender() {} });
+    expect(table.render(120).find(line => line.includes("reviewer"))).toMatch(/Claude Opus 5\.5 +xhigh/);
+    expect(renderUsageFooter(footer, 120)[0]).toMatch(/Claude Opus 5\.5 · xhigh$/);
     store.stop();
   });
   it("shows the display name and thinking in agent rows, grid and detail", () => {

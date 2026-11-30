@@ -9,7 +9,7 @@ import { openDb, migrate, bus, type Db } from "@spider/db-core";
 import { VERSION } from "@earendil-works/pi-coding-agent";
 import { Container, TuiAltScreen, getCapabilities, setCapabilities, stripTerminalSequences, visibleWidth, type Component, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { scratchDbPath, cleanupScratch } from "@spider/db-core/testutil";
-import { installAgentsUI, registerAgentsUI, buildAgentsSelector } from "../agents/agents-ui";
+import { installAgentsUI, registerAgentsUI } from "../agents/agents-ui";
 import { AgentStore, type AgentActions } from "@spider/ui";
 import { createRunSource } from "../agents/run-source";
 import { agentsHostFixture } from "./fixtures/agents-host";
@@ -66,14 +66,14 @@ function watchDetailReads(db: Db) {
   return { counts, restore: () => spy.mockRestore() };
 }
 
-function realCustomHarness(db: Db, options: { mode?: "regular" | "fullscreen"; piVersion?: string | null; mountCwd?: string; documentRows?: number; actions?: AgentActions; iconStyle?: "text" | "nerd"; modelName?: (id: string) => string | undefined; formatRunCost?: () => string } = {}) {
+function realCustomHarness(db: Db, options: { mode?: "regular" | "fullscreen"; piVersion?: string | null; mountCwd?: string; documentRows?: number; actions?: AgentActions; iconStyle?: "text" | "nerd"; modelName?: (id: string) => string | undefined; formatRunCost?: () => string; showFooter?: boolean } = {}) {
   const h = agentsHostFixture(options);
   const pi = { registerShortcut: vi.fn(), registerCommand: vi.fn() };
   const piVersion = options.piVersion === null ? undefined : options.piVersion ?? "1.2.0";
   const dispose = (options.mountCwd
     ? mountAgentsUI(pi, { ui: h.ui } as never, { db, sessionId: "s", cwd: options.mountCwd, piVersion } as never)
     : installAgentsUI(pi, { ui: h.ui } as never, { db, sessionId: "s", piVersion, actions: options.actions, iconStyle: options.iconStyle,
-      modelName: options.modelName, formatRunCost: options.formatRunCost } as never)) as (() => void) & { openOverlay(): Promise<void> };
+      modelName: options.modelName, formatRunCost: options.formatRunCost, showFooter: options.showFooter } as never)) as (() => void) & { openOverlay(): Promise<void> };
   const compositor = Reflect.get(h.view.tui, "compositeOverlays");
   const start = async () => { void dispose.openOverlay(); await h.settle(); };
   closeHarnesses.push(async () => { dispose(); h.releaseHeld(); await h.settle(); h.close(); });
@@ -312,35 +312,29 @@ it("has a visible empty state and no input trap after the last run disappears", 
   expect(tableRows(h)[0]?.trim()).toBe("No agents");
 });
 
-const th = { fg: (_t: string, s: string) => s, bg: (_t: string, s: string) => s, bold: (s: string) => s, italic: (s: string) => s, glyph: "🕸" };
-
-it("selector routes arrows, Enter, Esc and Ctrl+C without forwarding detail input", () => {
-  const calls: string[] = [];
-  const ctrl = {
-    moveSelect: (delta: number) => calls.push(`move${delta}`),
-    drill: () => calls.push("drill"),
-    close: (reason: "escape" | "interrupt") => calls.push(reason),
-    repaint: () => {},
-  };
-  const selector = buildAgentsSelector(ctrl);
-  expect(selector.render(120)).toEqual([]);
-  selector.handleInput("\x1b[B"); selector.handleInput("\x1b[A"); selector.handleInput("\r");
-  selector.handleInput("k"); selector.handleInput("\u001b"); selector.handleInput("\x03");
-  expect(calls).toEqual(["move1", "move-1", "drill", "escape", "interrupt"]);
+it("expires the last finished run and repaints without another run event", async () => {
+  vi.useFakeTimers();
+  try {
+    const db = seededDb("aui-table-tick", 1);
+    const h = realCustomHarness(db);
+    await h.start();
+    const now = Date.now();
+    db.prepare("UPDATE runs SET status = 'done', ended_at = ?, started_at = ? WHERE id = 'r1'").run(now, now - 7_000);
+    bus.emit({ sessionId: "s", runId: "r1", ts: now, type: "status" });
+    await h.settle();
+    expect(tableRows(h)[0]?.trim()).toBe("Agents · 1 done");
+    expect(tableRows(h).find(row => /\bone\b/u.test(row))).toContain("7s");
+    const request = vi.spyOn(h.view.tui, "requestRender");
+    try {
+      vi.advanceTimersByTime(10_100);
+      expect(request).toHaveBeenCalled();
+      await h.settle();
+      expect(tableRows(h)[0]?.trim()).toBe("No agents");
+    } finally { request.mockRestore(); }
+  } finally { vi.useRealTimers(); }
 });
 
-it("opens the pure key-sink selector and focuses it once through onHandle", async () => {
-  const h = realCustomHarness(seededDb("aui-anchor"));
-  await h.start();
-  expect(h.ui.custom).toHaveBeenCalledTimes(1);
-  expect(h.ui.custom.mock.calls[0]![1]).toMatchObject({ overlay: true });
-  expect(h.focuses).toEqual(["selector"]);
-  expect(h.focused()?.render(120)).toEqual([]);
-  await h.send("\u001b");
-  expect(h.focused()).toBe(h.view.editor);
-});
-
-it("keeps the footer mounted while the selector is open (footer stays static, no suppression) (#50)", async () => {
+it("keeps the active footer mounted while the table is open (#50)", async () => {
   const db = openDb(scratchDbPath("aui-suppress")); opened.push(db); migrate(db, "project");
   db.prepare(`INSERT INTO runs (id, session_id, agent, status, step_count, token_count, started_at)
               VALUES ('r1','s','worker','running',1,0,0)`).run();
@@ -361,10 +355,11 @@ it("keeps the footer mounted while the selector is open (footer stays static, no
 it("enter opens one real detail without changing footer rows or dock positions", async () => {
   const db = seededDb("aui-detail");
   const h = realCustomHarness(db);
-  await h.start();
   const footer = h.ui.widgets.get("spider-agents")!;
   const beforeRows = footer.render(120).length;
+  await h.settle();
   const beforeDock = h.view.markerPositions();
+  await h.start();
   h.view.terminal.send("\r"); h.view.terminal.send("\r");
   await h.settle();
   expect(h.ui.custom).toHaveBeenCalledTimes(2);
@@ -384,7 +379,7 @@ it("enter opens one real detail without changing footer rows or dock positions",
   expect(h.focuses).toEqual(["selector", "detail"]);
 });
 
-it.each(["fullscreen", "regular"] as const)("hides images in %s Agent detail but not the selector", async mode => {
+it.each(["fullscreen", "regular"] as const)("hides images in the %s Agents table and detail", async mode => {
   const caps = getCapabilities();
   setCapabilities({ ...caps, images: "kitty" });
   closeHarnesses.push(async () => setCapabilities(caps));
@@ -401,8 +396,10 @@ it.each(["fullscreen", "regular"] as const)("hides images in %s Agent detail but
   const placement = terminal.kittyPlacements.get(42);
   expect(placement).toBeDefined();
   await h.start();
-  expect(terminal.kittyPlacements.get(42)).toEqual(placement);
+  expect(terminal.kittyPlacements.size).toBe(0);
   await h.send("\r");
+  expect(terminal.kittyPlacements.size).toBe(0);
+  await h.send("\x1b");
   expect(terminal.kittyPlacements.size).toBe(0);
   await h.send("\x1b");
   expect(terminal.kittyPlacements.get(42)).toEqual(placement);
@@ -444,7 +441,7 @@ it("Ctrl+C closes the detail and selector in top-first order", async () => {
   expect(h.focused()).toBe(h.view.editor);
 });
 
-it("keeps retained detail readable after the list empties, then closes the empty selector", async () => {
+it("keeps retained detail readable after the table empties", async () => {
   const db = seededDb("aui-retention", 1, 3);
   const h = realCustomHarness(db);
   await h.start(); await h.send("\r");
@@ -458,17 +455,9 @@ it("keeps retained detail readable after the list empties, then closes the empty
   expect(detail.render(96).join("\n")).toContain("message-002");
   expect(h.completions).toEqual([]);
   await h.send("\u001b");
-  expect(h.completions).toEqual(["detail", "selector"]);
-  expect(h.focused()).toBe(h.view.editor);
-});
-
-it("closes an empty selector when no detail is open", async () => {
-  const db = seededDb("aui-empty-selector", 1);
-  const h = realCustomHarness(db); await h.start();
-  db.prepare("UPDATE runs SET status = 'done', ended_at = ? WHERE id = 'r1'").run(Date.now() - 20_000);
-  bus.emit({ sessionId: "s", runId: "r1", ts: Date.now(), type: "status" });
-  await h.settle();
-  expect(h.completions).toEqual(["selector"]);
+  expect(h.completions).toEqual(["detail"]);
+  expect(tableRows(h)[0]?.trim()).toBe("No agents");
+  await h.send("\u001b");
   expect(h.focused()).toBe(h.view.editor);
 });
 
@@ -838,9 +827,10 @@ it("routes pi wheel events only to conversation rows and does not capture drag",
 
 it("preserves a short regular document and dock while opening detail", async () => {
   const h = realCustomHarness(seededDb("aui-short-regular", 1), { mode: "regular", documentRows: 6 });
-  await h.start();
+  await h.settle();
   const before = h.view.markerPositions();
   const rows = h.view.baseRows();
+  await h.start();
   await h.send("\r");
   expect(h.view.markerPositions()).toEqual(before);
   expect(h.view.baseRows()).toBe(rows);
@@ -919,7 +909,7 @@ it.each(incompatibleHosts)("keeps the list usable and refuses detail on $name", 
   const selector = h.focused();
   expect(selector).not.toBe(h.view.editor);
   expect(h.focuses).toEqual(["selector"]);
-  const selectedLine = () => h.ui.widgets.get("spider-agents")!.render(120).find(line => line.startsWith("▸ "));
+  const selectedLine = () => tableRows(h).find(line => line.trimStart().startsWith("▸ "));
   expect(selectedLine()).toContain("two");
   await h.send("\x1b[B");
   expect(selectedLine()).toContain("one");
@@ -936,7 +926,7 @@ it.each(incompatibleHosts)("keeps the list usable and refuses detail on $name", 
   expect(h.view.editor.cursor).toBe(4);
 });
 
-it("opens the legacy list when an incompatible host's focus accessor throws", async () => {
+it("opens the table when an incompatible host's focus accessor throws", async () => {
   const h = realCustomHarness(seededDb("aui-compat-focus-accessor", 1), { piVersion: "1.2.1" });
   const original = Object.getOwnPropertyDescriptor(h.view.tui, "getFocusedComponent");
   Object.defineProperty(h.view.tui, "getFocusedComponent", { configurable: true, get() { throw new Error("changed focus API"); } });
@@ -959,12 +949,14 @@ it.each(incompatibleHosts)("Ctrl+C closes the list on $name", async ({ name, piV
   expect(h.focused()).toBe(h.view.editor);
 });
 
-it.each(incompatibleHosts)("closes the list when all runs disappear on $name", async ({ name, piVersion, layout }) => {
+it.each(incompatibleHosts)("can close the empty table on $name", async ({ name, piVersion, layout }) => {
   const { db, h } = incompatibleHarness(`${name}-empty`, piVersion, layout);
   await h.start();
   db.prepare("UPDATE runs SET status = 'done', ended_at = ?").run(Date.now() - 20_000);
   for (const runId of ["r1", "r2"]) bus.emit({ sessionId: "s", runId, ts: Date.now(), type: "status" });
   await h.settle();
+  expect(tableRows(h)[0]?.trim()).toBe("No agents");
+  await h.send("\u001b");
   expect(h.completions).toEqual(["selector"]);
   expect(h.focused()).toBe(h.view.editor);
 });
@@ -1194,27 +1186,15 @@ it("disarms immediately when a selected run completes before history refresh", a
   } finally { vi.useRealTimers(); }
 });
 
-it("does not open the selector (input trap) when there are no agents (#trap)", async () => {
-  const db = openDb(scratchDbPath("aui-noagents")); opened.push(db); migrate(db, "project");
-  const ui = fakeUi();
-  const pi = { registerShortcut: vi.fn(), registerCommand: vi.fn(), on: vi.fn() };
-  const dispose: any = installAgentsUI(pi as never, { ui } as never, { db, sessionId: "s" });
-  await dispose.openOverlay();               // no agents inserted
-  expect(ui.custom).not.toHaveBeenCalled();  // never opens a key-sink over an empty footer
-  expect(ui.notify).toHaveBeenCalled();
-  dispose();
-});
-
-it("does not open an invisible selector when the footer is disabled", async () => {
-  const db = openDb(scratchDbPath("aui-footer-off")); opened.push(db); migrate(db, "project");
-  db.prepare(`INSERT INTO runs (id, session_id, agent, status, step_count, token_count, started_at)
-              VALUES ('r1','footer-off','worker','running',1,0,0)`).run();
-  const ui = fakeUi();
-  const dispose = installAgentsUI({ registerShortcut: vi.fn() }, { ui }, { db, sessionId: "footer-off", showFooter: false }) as (() => void) & { openOverlay(): Promise<void> };
-  await dispose.openOverlay();
-  expect(ui.custom).not.toHaveBeenCalled();
-  expect(ui.notify).toHaveBeenCalled();
-  dispose();
+it("opens the table from /agents with the dock disabled", async () => {
+  const h = realCustomHarness(seededDb("aui-table-without-dock", 1), { showFooter: false });
+  const [, command] = h.pi.registerCommand.mock.calls.find(([name]) => name === "agents")!;
+  expect(h.ui.widgets.has("spider-agents")).toBe(false);
+  void command.handler();
+  await h.settle();
+  expect(tableRows(h)[0]?.trim()).toBe("Agents · 1 running");
+  await h.send("\u001b");
+  expect(h.focused()).toBe(h.view.editor);
 });
 
 it("production mount suppresses the active agents footer when ui.footer is false", () => {

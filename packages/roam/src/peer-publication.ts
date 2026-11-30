@@ -205,15 +205,22 @@ export function readWithheldManagedRouteAliases(root: string): readonly string[]
   return [...new Set(routes.sendTo.flatMap(route => mismatchedRouteOwners(route, hub.peers, reserved).map(owner => owner.alias)))];
 }
 
-/** Direct routes must pass the UUID fence; reserved identities also need the exact config entry. */
-export function readPublishedDirectPeers(root: string, config: RoamConfig, routes: V0RouteFile): readonly Peer[] {
-  if (config.role !== "hub" || routes.version !== 1 || !routes.sendTo.length) return routes.sendTo;
-  const reserved = readRouteReservations(root);
-  const published = routes.sendTo.filter(route => !mismatchedRouteOwners(route, config.peers, reserved).length);
-  if (!published.length) return published;
-  // Retiring a reservation must not turn a forgotten UUID into a usable manual route.
+/** Retiring a reservation must not turn a forgotten UUID into a usable manual route. */
+export function filterRevokedHubPeers<P extends Pick<Peer, "machineId">>(root: string, config: Pick<RoamConfig, "role">, peers: readonly P[]): readonly P[] {
+  if (config.role !== "hub" || !peers.length) return peers;
   try {
     return readPeerReservationDatabase(join(root, "roam", "journal.db"),
-      db => published.filter(peer => !isRevoked(db, peer.machineId))) ?? published;
+      db => peers.filter(peer => !isRevoked(db, peer.machineId))) ?? peers;
   } catch (error) { throw new PeerRouteJournalError(error); }
+}
+
+/** Direct routes must pass the UUID fence; reserved v1 identities also need the exact config entry. */
+export function readPublishedDirectPeers(root: string, config: RoamConfig, routes: V0RouteFile): readonly Peer[] {
+  if (config.role !== "hub" || !routes.sendTo.length) return routes.sendTo;
+  let published = routes.sendTo;
+  if (routes.version === 1) {
+    const reserved = readRouteReservations(root);
+    published = published.filter(route => !mismatchedRouteOwners(route, config.peers, reserved).length);
+  }
+  return filterRevokedHubPeers(root, config, published);
 }

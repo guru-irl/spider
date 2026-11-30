@@ -277,7 +277,7 @@
       "packages/host/src/extension.ts",
       "packages/herdr/src/bin/cli.ts",
       "packages/host/src/herdr/bin/pane-endpoint-main.ts",
-      "packages/herdr/src/bin/feed-reader.ts",
+      "packages/host/src/herdr/bin/feed-reader.ts",
       "packages/herdr/src/bin/viewer.ts",
       "packages/herdr/src/viewers/pi-main.ts",
       "packages/herdr/src/remote/runtime-entry.ts",

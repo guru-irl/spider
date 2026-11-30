@@ -6,7 +6,7 @@ import { archiveMaps, sourcemap } from './scripts/selection/build-maps.mjs';
 const entries = {
   cli: 'packages/herdr/src/bin/cli.ts',
   'pane-endpoint': 'packages/host/src/herdr/bin/pane-endpoint-main.ts',
-  'feed-reader': 'packages/herdr/src/bin/feed-reader.ts',
+  'feed-reader': 'packages/host/src/herdr/bin/feed-reader.ts',
   viewer: 'packages/herdr/src/bin/viewer.ts',
   'viewer-pi': 'packages/herdr/src/viewers/pi-main.ts',
   'remote-runtime': 'packages/herdr/src/remote/runtime-entry.ts',

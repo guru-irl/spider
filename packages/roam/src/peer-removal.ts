@@ -5,7 +5,7 @@ import type { Operation, Outcome } from "./contracts";
 import { openDiagnosticSnapshot } from "./diagnostic-snapshot";
 import { openJournal, openPrivateJournalSnapshot, peerRemovalKind, readBoundOperation } from "./journal";
 import { preflightDirectPeerLocked, publishDirectPeerLocked, readDirectPeerIntent, readDirectPeerSlots, type PeerPublicationIntent } from "./peer-publication";
-import { isProvisionAttemptId, openPeerReservations, readRemovalReservation } from "./peer-reservations";
+import { isProvisionAttemptId, matchesReservedPeerRoute, openPeerReservations, readRemovalReservation } from "./peer-reservations";
 import { withProvisionConfiguration } from "./provision-config";
 import { inspectRebindEvidence } from "./rebind-evidence";
 import { isRevoked } from "./revocation";
@@ -59,12 +59,12 @@ function inspectRemoval(root: string, journalFile: string, operation: Operation,
     if (!saved || saved.alias !== alias || saved.machineId !== machineId || saved.operationId === id || `${saved.operationId}-install` === id)
       return recorded ? pending() : mismatch();
     if (recorded) {
-      if (recorded.alias !== alias || recorded.before.peer?.machineId !== machineId ||
-          !isDeepStrictEqual(recorded.before.peer, recorded.before.route) || recorded.after.peer || recorded.after.route) return pending();
+      if (recorded.alias !== alias || !matchesReservedPeerRoute(saved, recorded.before.peer, recorded.before.route) ||
+          recorded.after.peer || recorded.after.route) return pending();
       return { kind: "resume", intent: recorded };
     }
     const before = readDirectPeerSlots(root, alias, machineId);
-    if (!before.peer || !isDeepStrictEqual(before.peer, before.route)) return mismatch();
+    if (!matchesReservedPeerRoute(saved, before.peer, before.route)) return mismatch();
     return { kind: prior ? "resume" : "new", intent: { operationId: id, alias, before, after: { peer: null, route: null } } };
   } finally { journal.close(); }
 }
@@ -104,6 +104,7 @@ export async function removePeer(root: string, request: RemovalControl, confirm?
         case "provision-route-version-unsupported": return outcome(id, 1, "peer-route-unsupported");
         case "provision-peer-state-conflict":
         case "provision-enrollment-conflict":
+        case "provision-reservation-import-conflict":
         case "provision-operation-arguments-changed":
         case "provision-roster-too-large": return outcome(id, 1, "peer-mismatch");
       }

@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { initTheme, ToolExecutionComponent, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { CustomEditor, initTheme, ToolExecutionComponent, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Box, stripTerminalSequences, visibleWidth, type TUI } from "@earendil-works/pi-tui";
 import { flushLeft, type IconStyle } from "@spider/ui";
 import { INTERCOM_EXTENSION_REGISTER_EVENT, INTERCOM_EXTENSION_REGISTRY_READY_EVENT, type IntercomExtensionChannel, type IntercomExtensionRegistration } from "@spider/intercom/extension-api";
@@ -16,7 +16,7 @@ const tui = { requestRender() {} } as unknown as TUI;
 let stop: () => void;
 beforeEach(() => {
   initTheme("dark", false);
-  stop = installTranscriptBands({ Box, ToolExecutionComponent }, { inputBand: true, theme: () => theme, iconStyle: () => "text" });
+  stop = installTranscriptBands({ Box, CustomEditor, ToolExecutionComponent }, { inputBand: true, theme: () => theme, iconStyle: () => "text" });
 });
 afterEach(() => stop());
 
@@ -70,12 +70,11 @@ it("uses a live roster snapshot for names without querying the broker during ren
   const unnamed = makeSession("019f0893-abcd", "s-019f0893", true);
   const listSessions = vi.fn(async () => [named, unnamed]);
   let registration!: IntercomExtensionRegistration;
-  let shutdown!: () => void;
   bus.on(INTERCOM_EXTENSION_REGISTER_EVENT, value => { registration = value; });
-  const lookup = registerIntercomSessionNames({
-    events: { on(event, handler) { bus.on(event, handler); return () => { bus.off(event, handler); }; }, emit: (event, data) => { bus.emit(event, data); } },
-    on: (_event, handler: () => void) => { shutdown = handler; },
-  } as Pick<ExtensionAPI, "events" | "on">);
+  const { lookup, dispose } = registerIntercomSessionNames({
+    on(event, handler) { bus.on(event, handler); return () => { bus.off(event, handler); }; },
+    emit(event, data) { bus.emit(event, data); },
+  });
   bus.emit(INTERCOM_EXTENSION_REGISTRY_READY_EVENT);
   registration.onReady({ listSessions } as unknown as IntercomExtensionChannel);
   registration.onEvent({ type: "connection", connected: true, supported: true });
@@ -87,7 +86,7 @@ it("uses a live roster snapshot for names without querying the broker during ren
   expect(listSessions).toHaveBeenCalledTimes(1);
   registration.onEvent({ type: "session_left", sessionId: named.id });
   expect(lookup(named.id)).toBeUndefined();
-  shutdown();
+  dispose();
   expect(bus.listenerCount(INTERCOM_EXTENSION_REGISTRY_READY_EVENT)).toBe(0);
 });
 
@@ -143,7 +142,7 @@ for (const style of ["text", "nerd"] as const) {
         expect.soft([column(status, success), column(status, "Message sent"), column(rows.find(row => row.includes("Additional line")), "Additional line")]).toEqual([2, 5, 5]);
       }
       const rows = incoming({ details: { from: { id: "review", name: "review" }, message: { content: { text: "Manifest ready\nTests passed" } } } } as Parameters<typeof incoming>[0],
-        { expanded: true, outputPad: 1 }, theme)!.render(width);
+        { expanded: true, outputPad: 1, keyText: () => "", keyHint: () => "" }, theme)!.render(width);
       const title = rows.find(row => row.includes("intercom"))!;
       expect.soft(titleColumns(title, "intercom", intercomGlyph, "dim")).toEqual(grid);
       expect.soft(stripTerminalSequences(title)).toContain("intercom  from review · laptop");
@@ -169,8 +168,8 @@ for (const style of ["text", "nerd"] as const) {
     });
 
     it("separates a Spider title pill from its subject with padding and a space", () => {
-      const rows = spiderCard({ action: "exec", on: "buildbox", code: "true" }, { exitCode: 0 }, style, 50).map(stripTerminalSequences);
-      expect(rows.find(row => row.includes("exec"))).toContain("exec  on buildbox");
+      const rows = spiderCard({ action: "exec", on: "buildbox.invalid", code: "true" }, { exitCode: 0 }, style, 50).map(stripTerminalSequences);
+      expect(rows.find(row => row.includes("exec"))).toContain("exec  on buildbox.invalid");
     });
 
     it.each([

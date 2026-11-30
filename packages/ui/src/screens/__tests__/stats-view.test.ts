@@ -26,7 +26,7 @@ describe("renderStats", () => {
       rowCounts: {},
       models: [{ model: "github-copilot/gpt-6.2-sol", calls: 10, okRate: 0.9, avgMs: 120, tokens: 2000 }],
     }, id, 30, true, true).map(stripTerminalSequences);
-    const header = lines.find(line => /^ model\s/u.test(line));
+    const header = lines.find(line => /^ {4}model\s/u.test(line));
     const row = lines.find(line => line.includes("10") && line.includes("2000"));
     expect(header).toBeDefined();
     expect(row).toBeDefined();

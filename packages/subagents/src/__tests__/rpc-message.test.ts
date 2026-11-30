@@ -34,20 +34,22 @@ describe("steerable child message routing", () => {
     expect(result.content).toBe(`Message to child ${f.id}: delivered.`);
   });
 
-  it("falls back to the agent when a resolved run has no name", async () => {
+  it("preserves the ID when the resolved run has no name", async () => {
     const f = fixture();
     f.db.prepare("UPDATE runs SET name = NULL, status = 'done' WHERE id = ?").run(f.id);
     const result = await makeMessageHandler()({ to: f.id, message: "Check the manifest" }, { ...f, sessionId: "owner" });
-    expect(result.details).toMatchObject({ runId: f.id, runName: "worker", delivery: "refused" });
+    expect(result.details).toMatchObject({ runId: f.id, delivery: "refused" });
+    expect(result.details).not.toHaveProperty("runName");
     expect(result.content).toContain(f.id);
   });
 
-  it("labels a route with no launch record without exposing its ID as a name", async () => {
+  it("preserves the ID when a route has no launch record", async () => {
     const f = fixture();
     const id = "beb58fc6-193f-4247-bb38-c59612f6985d";
     f.globalDb.prepare("INSERT INTO run_routes VALUES (?,?,?)").run(id, "owner", join(f.root, "missing.db"));
     const result = await makeMessageHandler()({ to: id, message: "Check the manifest" }, { ...f, sessionId: "owner" });
-    expect(result.details).toMatchObject({ runId: id, runName: "subagent", delivery: "refused" });
+    expect(result.details).toMatchObject({ runId: id, delivery: "refused" });
+    expect(result.details).not.toHaveProperty("runName");
     expect(result.content).toContain(id);
   });
 

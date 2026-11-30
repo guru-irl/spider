@@ -108,6 +108,30 @@ it('removes its private registration on authenticated close', async () => {
 });
 
 
+it.each(['different', 'missing'] as const)('starts a new helper when the live registration has a %s build stamp', async change => {
+  await start();
+  const old = connection!, readers = join(root, 'readers');
+  const [record] = await readdir(readers);
+  const original = JSON.parse(await readFile(join(readers, record), 'utf8'));
+  const stale = { ...original, buildStamp: change === 'different' ? 'older-build' : undefined };
+  await writeFile(join(readers, record), JSON.stringify(stale), { mode: 0o600 });
+  try {
+    await start();
+    const current = connection!;
+    expect(current.pid).not.toBe(old.pid);
+    expect((await request('snapshot', { known: {} })).status).toBe(200);
+    const published = await Promise.all((await readdir(readers)).map(async name => JSON.parse(await readFile(join(readers, name), 'utf8'))));
+    expect(original.buildStamp).toMatch(/^SPIDER_BUILD_ID=/);
+    expect(published).toContainEqual(expect.objectContaining({ pid: current.pid, buildStamp: original.buildStamp }));
+    expect(await readdir(readers)).toContain(record);
+  } finally {
+    const current = connection;
+    connection = old;
+    await request('close', {}).catch(() => {});
+    connection = current;
+  }
+});
+
 it('shares one helper across attached clients and releases each lease independently', async () => {
   const launched = await Promise.all([invoke(['--root', root]), invoke(['--root', root])]);
   const clients = launched.filter(row => row.code === 0).map(row => JSON.parse(row.stdout) as NonNullable<typeof connection>);

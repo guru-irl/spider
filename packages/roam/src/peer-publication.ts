@@ -25,6 +25,10 @@ export class PeerPublicationConflict extends Error {
   constructor(readonly detail?: string) { super("provision-peer-state-conflict"); }
 }
 
+export class PeerRouteJournalError extends Error {
+  constructor(cause: unknown) { super("Cannot verify peer revocations", { cause }); }
+}
+
 const CONFIG_MAX_BYTES = 1024 * 1024;
 const action = "peer-publish-intent";
 const conflict = () => new PeerPublicationConflict();
@@ -189,8 +193,13 @@ function mismatchedRouteOwners(route: Peer, peers: readonly Peer[], reserved: re
     peers.some(peer => equal(peer, route)) ? [] : owners;
 }
 
+function readRouteReservations(root: string): readonly EnrollmentReservation[] {
+  try { return openPeerReservations(root).list(); }
+  catch (error) { throw new PeerRouteJournalError(error); }
+}
+
 export function readWithheldManagedRouteAliases(root: string): readonly string[] {
-  const reserved = openPeerReservations(root).list();
+  const reserved = readRouteReservations(root);
   if (!reserved.length) return [];
   const { hub, routes } = readHubFiles(root);
   return [...new Set(routes.sendTo.flatMap(route => mismatchedRouteOwners(route, hub.peers, reserved).map(owner => owner.alias)))];
@@ -199,9 +208,12 @@ export function readWithheldManagedRouteAliases(root: string): readonly string[]
 /** Direct routes must pass the UUID fence; reserved identities also need the exact config entry. */
 export function readPublishedDirectPeers(root: string, config: RoamConfig, routes: V0RouteFile): readonly Peer[] {
   if (config.role !== "hub" || routes.version !== 1 || !routes.sendTo.length) return routes.sendTo;
-  const reserved = openPeerReservations(root).list();
+  const reserved = readRouteReservations(root);
   const published = routes.sendTo.filter(route => !mismatchedRouteOwners(route, config.peers, reserved).length);
+  if (!published.length) return published;
   // Retiring a reservation must not turn a forgotten UUID into a usable manual route.
-  return !published.length ? published : readPeerReservationDatabase(join(root, "roam", "journal.db"),
-    db => published.filter(peer => !isRevoked(db, peer.machineId))) ?? published;
+  try {
+    return readPeerReservationDatabase(join(root, "roam", "journal.db"),
+      db => published.filter(peer => !isRevoked(db, peer.machineId))) ?? published;
+  } catch (error) { throw new PeerRouteJournalError(error); }
 }

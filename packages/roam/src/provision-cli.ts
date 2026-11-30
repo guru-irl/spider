@@ -7,18 +7,19 @@ import { dirname, isAbsolute, join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { createInterface } from "node:readline/promises";
-import type { Journal, Operation, Outcome, Peer } from "./contracts";
+import type { Journal, Operation, Outcome, Peer, RoamConfig } from "./contracts";
 import { privateDirectory } from "@spider/herdr/sessions/registry";
 import { assertTestConfigPath } from "@spider/db-core";
-import { openJournal } from "./journal";
+import { openJournal, readBoundOperation, readPeerReservationDatabase, readProvisionHistory } from "./journal";
+import { isRevoked } from "./revocation";
 import { readLocalIdentity } from "./runtime";
 import { loadHerdrConfig } from "./production-hub";
 import { createProvisionTransport, observeProvisionRoute } from "./transport";
-import { assertEnrollmentAlias, openPeerReservations, type EnrollmentPaths, type EnrollmentReservation, type FreshEnrollmentRequest } from "./peer-reservations";
+import { ConfiguredPeerCoreError, assertEnrollmentAlias, openPeerReservations, type EnrollmentPaths, type EnrollmentReservation, type FreshEnrollmentRequest } from "./peer-reservations";
 import { parseEnrollmentPaths, validEnrollmentAlias, validProvisionCoreUnit, validProvisionOperationId, validProvisionPath } from "./provision-input";
 import { PeerPublicationConflict, readDirectPeerRoster } from "./peer-publication";
 import { assertProvisionPeerActive, enrollmentPeer, persistProvisionPeer, prepareEnrollmentPublicationLocked, prepareOrdinaryPublicationLocked,
-  provisionReleasePaths, publishProvisionPeer, verifyProvisionPublication, withProvisionConfiguration, type OrdinaryPeerOverrides } from "./provision-config";
+  provisionReleasePaths, publishProvisionPeer, readProvisionRevocations, verifyProvisionPublication, withProvisionConfiguration, type OrdinaryPeerOverrides } from "./provision-config";
 import { createProvisionAliasLock } from "./provision-lock";
 import { createProductionProvisionPorts, installFreshPeer, setProvisionParticipation } from "./production-provision";
 import { legacyPairRefusal, provision, provisionSelectionDigest } from "./provision";
@@ -28,7 +29,7 @@ import { parseBuildId } from "../../../scripts/build-id.mjs";
 import { describeSelectedFiles, prepareSelectedFiles, readPrivateBytes, SelectedFilesError } from "./selected-files";
 import { AuthError, previewPiAuthBytes } from "./auth";
 import { isProvisionFailureReason, isProvisionSuccessReason, provisionDisposition, provisionReservationAbandoned, type ProvisionPreview,
-  type ProvisionResult, type ProvisionTerminalReceipt } from "./provision-contracts";
+  type ProvisionFailureReason, type ProvisionResult, type ProvisionSuccessReason, type ProvisionTerminalReceipt } from "./provision-contracts";
 import { isPermissionTighteningCount, MAX_PERMISSION_TIGHTENINGS, isAgentModeRepairs } from "./provision-permissions";
 
 interface ConsentRequest { operationId: string; target: string; machineId: string; hubMachineId: string;
@@ -205,9 +206,20 @@ export interface ProvisionCliIO { out(text: string): void; err(text: string): vo
 export interface ProvisionCliOptions { bundleUrl?: URL; tty?: boolean; ask?(text: string): Promise<string> }
 
 const equal = isDeepStrictEqual;
+class ForgottenEnrollmentAlias extends Error {
+  constructor(readonly peer: Pick<Peer, "alias" | "machineId">) { super("machine-revoked"); }
+}
+function configuredCoreDetail(error: ConfiguredPeerCoreError): string {
+  const alias = safe(error.alias).slice(0, 255);
+  if (error.problem === "already-assigned") return `The Herdr core is already assigned to ${alias}.`;
+  if (error.problem === "unverified") return `Cannot verify the Herdr core for ${alias}.`;
+  return `Cannot resolve the configured peer ${alias} in Herdr (${error.problem}).`;
+}
+function routeErrorCode(error: unknown): string {
+  return error && typeof error === "object" && "code" in error && typeof error.code === "string" ? error.code : "";
+}
 function knownRouteRefusal(error: unknown): boolean {
-  return !!error && typeof error === "object" && "code" in error && typeof error.code === "string" &&
-    ["machine-not-found", "machine-ambiguous", "machine-disconnected", "machine-is-local"].includes(error.code);
+  return ["machine-not-found", "machine-ambiguous", "machine-disconnected", "machine-is-local"].includes(routeErrorCode(error));
 }
 function configurationEvidence<T>(work: () => T): T {
   try { return work(); }
@@ -222,18 +234,22 @@ async function reserveEnrollment(input: ProvisionCliRequest, paths: EnrollmentPa
   function inspect() {
     const { config, routes } = readDirectPeerRoster(root);
     if (!config.enabled) throw new Error("provision-enroll-requires-enabled-hub");
-    const reservations = store.list(), saved = store.get(alias);
+    const reservations = store.list(), saved = store.get(alias), peers = [...config.peers, ...routes];
+    const revoked = readProvisionRevocations(root, [config.machineId, ...peers.map(peer => peer.machineId), ...(saved ? [saved.machineId] : [])]);
+    if (revoked.has(config.machineId)) throw new Error("machine-revoked");
+    const forgotten = config.peers.find(peer => peer.alias.toLowerCase() === alias.toLowerCase() && revoked.has(peer.machineId));
+    if (forgotten) throw new ForgottenEnrollmentAlias(forgotten);
+    if (saved && revoked.has(saved.machineId)) throw new Error("machine-revoked");
     // Use a UUID of the same serialized width for capacity before allocation.
     // Do not look up a user-supplied ID until reserve checks both paired keys.
     const candidate = saved ?? { alias, paths, machineId: randomUUID(), operationId: randomUUID() };
-    assertProvisionPeerActive(root, candidate.machineId);
     if (saved && (alias !== saved.alias || operationId !== undefined && operationId !== saved.operationId || !equal(paths, saved.paths))) {
       throw new Error("provision-enrollment-conflict");
     }
     prepareEnrollmentPublicationLocked(root, candidate, reservations);
     const unpinned = new Map<string, Peer>();
-    for (const peer of [...config.peers, ...routes]) {
-      if (!reservations.some(row => row.alias === peer.alias && row.machineId === peer.machineId)) {
+    for (const peer of peers) {
+      if (!revoked.has(peer.machineId) && !reservations.some(row => row.alias === peer.alias && row.machineId === peer.machineId)) {
         unpinned.set(`${peer.machineId}:${peer.alias}`, peer);
       }
     }
@@ -250,14 +266,15 @@ async function reserveEnrollment(input: ProvisionCliRequest, paths: EnrollmentPa
   try { core = await observeProvisionRoute(options, alias); }
   catch (error) { throw new Error(!observed.saved && knownRouteRefusal(error) ? "provision-target-unavailable" : "provision-core-unverified"); }
   const configuredCores: NonNullable<FreshEnrollmentRequest["configuredCores"]>[number][] = [];
-  if (!observed.saved) {
+  if (!observed.saved) for (const peer of observed.unpinned) {
     try {
-      for (const peer of observed.unpinned) {
-        const other = await observeProvisionRoute(options, peer.alias, true);
-        if (other.local !== core.local) throw new Error("local core changed");
-        configuredCores.push({ alias: peer.alias, machineId: peer.machineId, coreId: other.remote });
-      }
-    } catch { throw new Error("provision-core-unverified"); }
+      const other = await observeProvisionRoute(options, peer.alias, true);
+      if (other.local !== core.local) throw new Error("local core changed");
+      configuredCores.push({ alias: peer.alias, machineId: peer.machineId, coreId: other.remote });
+    } catch (error) {
+      const code = routeErrorCode(error);
+      throw new ConfiguredPeerCoreError(peer.alias, code === "machine-not-found" || code === "machine-ambiguous" ? code : "unverified");
+    }
   }
   return withProvisionConfiguration(root, () => configurationEvidence(() => {
     if (!equal(inspect().saved, observed.saved)) throw new Error("provision-enrollment-conflict");
@@ -281,6 +298,52 @@ async function abandonEnrollment(root: string, alias: string): Promise<string> {
     if (!equal(store.get(alias), preflight.saved)) throw new Error("provision-enrollment-conflict");
     return store.abandon(alias);
   })));
+}
+
+type CompletedEnrollment = { releaseHash: string } & (
+  | { code: 0; reason: ProvisionSuccessReason; value: ProvisionResult }
+  | { code: 1; reason: ProvisionFailureReason; value: null }
+);
+function readCompletedEnrollment(root: string, saved: EnrollmentReservation): CompletedEnrollment | null {
+  const { operationId, alias, machineId, hubMachineId, paths } = saved, installOperationId = `${operationId}-install`;
+  const unverified = () => new Error("provision-enrollment-replay-unverified");
+  try {
+    return readPeerReservationDatabase<CompletedEnrollment | null>(join(root, "roam", "journal.db"), db => {
+      const outer = readProvisionHistory(db, operationId), result = outer?.result;
+      if (!outer || !result) return null;
+      if ((result.code !== 0 && result.code !== 1) || result.operationId !== operationId || result.installOperationId !== installOperationId) throw unverified();
+      const action = result.code === 0 ? "provision-completed" : "provision-terminal-request";
+      const markers = outer.actions.filter(entry => entry.action === action).map(entry => entry.result);
+      const marker = markers[0];
+      if (!marker || !markers.every(entry => equal(entry, marker)) || Object.keys(marker).length !== 3 || marker.installOperationId !== installOperationId ||
+          typeof marker.releaseHash !== "string" || !/^[a-f0-9]{64}$/.test(marker.releaseHash) ||
+          typeof marker.contextDigest !== "string" || !/^[a-f0-9]{64}$/.test(marker.contextDigest)) throw unverified();
+      const { releaseHash, contextDigest } = marker;
+      // Enrollment has no selected files or copy options. Use the context
+      // already bound by the terminal receipt rather than probing the box.
+      const operation = consentOperation({ operationId, target: alias, machineId, hubMachineId, files: [], releaseHash,
+        useDestinationAuth: true, firstBoxContext: contextDigest,
+        selectionDigest: provisionSelectionDigest({ files: [], credentialFiles: [], providers: [] }) });
+      if (readBoundOperation(db, operation)?.kind !== "done") throw unverified();
+      const child = readProvisionHistory(db, installOperationId), install = child?.result;
+      if (child && (child.kind !== "provision" || child.machineId !== machineId || child.expectedEpoch !== null || !install ||
+          install.operationId !== installOperationId || install.reason !== result.reason || install.code !== result.code ||
+          install.home !== null || install.epoch !== null || install.repairCommand !== null)) throw unverified();
+      if (result.code === 1) {
+        if (!isProvisionFailureReason(result.reason) || (install ? install.value !== null : result.reason !== "legacy-pair-present")) throw unverified();
+        return { code: 1, reason: result.reason, releaseHash, value: null };
+      }
+      const value = install?.value;
+      if (!isProvisionSuccessReason(result.reason) || result.releaseHash !== releaseHash || result.contextDigest !== contextDigest ||
+          !value || typeof value !== "object" || Array.isArray(value) || typeof value.hostingReady !== "boolean" ||
+          value.hostingReady !== (result.reason === "installed")) throw unverified();
+      const { hostingReady, privateModeRepairs } = value, permissionTightenings = value.permissionTightenings ?? null;
+      if (permissionTightenings !== null && !isPermissionTighteningCount(permissionTightenings) ||
+          privateModeRepairs !== undefined && !isAgentModeRepairs(privateModeRepairs)) throw unverified();
+      return { code: 0, reason: result.reason, releaseHash, value: { hostingReady, permissionTightenings,
+        installedCli: provisionReleasePaths(paths.npmPrefix, releaseHash).cli, ...(privateModeRepairs !== undefined ? { privateModeRepairs } : {}) } };
+    }) ?? null;
+  } catch { throw unverified(); }
 }
 
 function withCheckedConfiguration<T>(root: string, work: () => T): Promise<T> {
@@ -333,9 +396,16 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
     const lockPending = /^lock-/.test(lockCode) || lockCode === "invalid-lock-ticket";
     const enrollAction = !!input.enroll || !!input.abandon;
     const uncertain = lockPending || ["provision-core-unverified", "provision-revocations-unverified",
-      "provision-peer-publication-unconfirmed"].includes(named);
+      "provision-peer-publication-unconfirmed", "provision-enrollment-replay-unverified"].includes(named);
     const reason = lockPending ? "provision-lock-unavailable" : message === "machine-revoked" ? message : named;
     const detail = error instanceof PeerPublicationConflict ? error.detail
+      : error instanceof ConfiguredPeerCoreError ? configuredCoreDetail(error)
+      : error instanceof ForgottenEnrollmentAlias && validEnrollmentAlias(error.peer.alias)
+        ? `To reuse this alias, run spider roam remove ${error.peer.alias} --from ${error.peer.machineId}.`
+      : reason === "provision-reservation-import-conflict" ? "Inspect roam/setup-peer.json. Its contents differ from the imported file."
+      : reason === "provision-revocations-unverified" ? "Cannot verify peer revocations. Inspect roam/journal.db."
+      : reason === "provision-enrollment-replay-unverified" ? "Cannot verify the saved enrollment result. Inspect roam/journal.db."
+      : reason === "provision-enroll-requires-enabled-hub" ? "Enable roaming on the Mac hub before enrolling a box."
       : reason === "provision-requires-hub" ? "Run this command on the Mac hub."
       : reason === "provision-peer-not-managed" ? "Use --node or --core-unit here only for an enrolled box." : undefined;
     io.err(`${reason}.${detail ? ` ${detail}` : ""}\n`);
@@ -352,7 +422,6 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
       if (operationId) io.err(`Operation: ${operationId}\n`);
       if (input.enroll && operationId) {
         if (reason === "machine-revoked") io.err("This identity was forgotten. Retrying enrollment cannot restore it.\n");
-        else if (reason === "provision-enroll-requires-enabled-hub") io.err("Enable roaming on the Mac hub before enrolling a box.\n");
         else if (uncertain || reason === "release-arguments-changed" || reason === "provision-operation-arguments-changed" && saved) retryEnrollment();
       }
     }
@@ -372,6 +441,46 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
     try { await removeProvisionSource(input.root, id); }
     catch { io.err(`Cannot remove the staged release for operation ${id}.\n`); }
   }
+  async function checkSuppliedRelease(releaseHash: string, maximum: number): Promise<void> {
+    if (!input.release) return;
+    const supplied = await pinProvisionRelease(input.release, maximum);
+    try { if (supplied.sha256 !== releaseHash) throw new Error("release-arguments-changed"); }
+    finally { supplied.bytes.fill(0); }
+  }
+  async function replayWhileDisabled(paths: EnrollmentPaths, config: RoamConfig): Promise<Outcome<ProvisionResult> | null> {
+    const replay = await withProvisionConfiguration(input.root, () => {
+      let saved;
+      try { saved = openPeerReservations(input.root).get(input.target); }
+      catch { throw new Error("provision-enrollment-replay-unverified"); }
+      if (!saved) return null;
+      const completed = readCompletedEnrollment(input.root, saved);
+      if (!completed) return null;
+      operationId = saved.operationId;
+      const revoked = readProvisionRevocations(input.root, [saved.machineId, config.machineId]);
+      if (revoked.has(saved.machineId)) {
+        if (config.peers.some(peer => peer.alias === saved.alias && peer.machineId === saved.machineId)) throw new ForgottenEnrollmentAlias(saved);
+        throw new Error("machine-revoked");
+      }
+      if (revoked.has(config.machineId)) throw new Error("machine-revoked");
+      if (saved.alias !== input.target || input.operationId !== undefined && input.operationId !== saved.operationId || !equal(saved.paths, paths)) {
+        throw new Error("provision-enrollment-conflict");
+      }
+      return { saved, completed };
+    });
+    if (!replay) return null;
+    const { saved, completed: { code, reason, value, releaseHash } } = replay;
+    await checkSuppliedRelease(releaseHash, config.limits.agentBytes);
+    if (code === 0) {
+      reportPermissionTightening(value.permissionTightenings, io.out);
+      io.out(`${reason}\n`);
+    } else if (reason === "consent-refused") reportDeclinedProvision(saved, io.err);
+    else if (reason === "legacy-pair-present") reportLegacyPairRefusal(reason, io.err);
+    else {
+      io.err(`${reason}.\n`);
+      reportFreshEnrollment(saved, io.err);
+    }
+    return { code, reason, operationId, value, home: null, epoch: null, repairCommand: null };
+  }
   function configuredPeer(peers: readonly Peer[]): Peer {
     const candidates = peers.filter(peer => peer.alias === input.target || peer.machineId === input.target);
     if (candidates.length !== 1) throw new Error("provision-target-unavailable");
@@ -381,6 +490,11 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
   async function runLocked(paths: EnrollmentPaths | undefined, hubMachineId: string, alias: string): Promise<Outcome<ProvisionResult>> {
     const config = readLocalIdentity(input.root);
     if (config.role !== "hub" || config.machineId !== hubMachineId) throw new Error("provision-requires-hub");
+    if (paths && !config.enabled) {
+      const replay = await replayWhileDisabled(paths, config);
+      if (replay) return replay;
+      throw new Error("provision-enroll-requires-enabled-hub");
+    }
     const configured = paths ? undefined : configuredPeer(config.peers);
     if (!paths && configured?.alias !== alias) throw new Error("provision-target-unavailable");
     io.out(`Provisioning installs and verifies the release without changing the box's roaming service.${config.enabled ? "" : " The hub is disabled, so provisioning leaves box participation disabled."}\n`);
@@ -388,9 +502,15 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
     if (!tty && !(input.yes && (input.useDestinationAuth || input.consent === "copilot-auth"))) throw new Error("provision-consent-required");
     let enrollment: EnrollmentReservation | undefined, herdr: ReturnType<typeof loadHerdrConfig> | undefined;
     if (paths) {
-      if (!config.enabled) throw new Error("provision-enroll-requires-enabled-hub");
       herdr = loadHerdrConfig(input.root);
-      reservedForRun = enrollment = await reserveEnrollment(input, paths, herdr.core.binary);
+      try { reservedForRun = enrollment = await reserveEnrollment(input, paths, herdr.core.binary); }
+      catch (error) {
+        if (error instanceof Error && error.message === "provision-enroll-requires-enabled-hub") {
+          const replay = await replayWhileDisabled(paths, readLocalIdentity(input.root));
+          if (replay) return replay;
+        }
+        throw error;
+      }
       operationId = enrollment.operationId;
     }
     const agentRoot = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
@@ -453,11 +573,7 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
         done.value.permissionTightenings != null && !isPermissionTighteningCount(done.value.permissionTightenings))) throw new Error("invalid-journal-result");
     const pinned = savedRequest ? { file: join(input.root, "roam", "provision-source", operationId, "release.tgz"), sha256: savedRequest.releaseHash as string }
       : await stageProvisionRelease({ root: input.root, operationId, release: input.release, maximum: config.limits.agentBytes, bundleUrl: options.bundleUrl });
-    if (savedRequest && input.release) {
-      const supplied = await pinProvisionRelease(input.release, config.limits.agentBytes);
-      try { if (supplied.sha256 !== pinned.sha256) throw new Error("release-arguments-changed"); }
-      finally { supplied.bytes.fill(0); }
-    }
+    if (savedRequest) await checkSuppliedRelease(pinned.sha256, config.limits.agentBytes);
     const npmPrefix = enrollment?.paths.npmPrefix ?? posix.dirname(posix.dirname(configured!.pi));
     if (configured && !enrollment && configured.pi !== posix.join(npmPrefix, "bin", "pi")) throw new Error("provision-destination-unavailable");
     if (!enrollment && !configured?.agentDir && posix.basename(npmPrefix) !== ".local") throw new Error("provision-agent-directory-required");

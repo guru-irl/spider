@@ -750,6 +750,39 @@ it("closes both provision rows only after a validated failed release receipt", a
   expect(f.journal.read("trial-install")).toEqual(child);
 });
 
+it("guides a terminal enrollment failure through abandon to enrollment with fresh roots", async () => {
+  const f = enrollmentFixture();
+  f.remote.releaseReply = "failed";
+  await expect(f.run()).resolves.toMatchObject({ code: 1, reason: "npm-install-failed", operationId: "first-op" });
+  const initialHint = f.err.splice(0).join("");
+  const claimed = f.remote.claimed;
+  expect(claimed).not.toBeNull();
+  const actions = [...f.remote.actions];
+  await expect(f.run({ ...f.request, release: undefined })).resolves
+    .toMatchObject({ code: 1, reason: "npm-install-failed", operationId: "first-op" });
+  const replayHint = f.err.splice(0).join("");
+
+  await expect(f.abandon()).resolves.toBe(0);
+  expect(f.reservations.get(f.remote.alias)).toBeNull();
+  await expect(f.run({ ...f.request, operationId: "old-roots" })).resolves
+    .toMatchObject({ code: 1, reason: "machine-mismatch", operationId: "old-roots" });
+  const oldRootsHint = f.err.splice(0).join("");
+  expect(f.remote.actions).toEqual(actions);
+  await expect(f.abandon()).resolves.toBe(0);
+
+  const fresh = f.addTarget(f.remote.alias, f.remote.coreId, { ...f.paths, globalRoot: "/home/demo/new-spider",
+    npmPrefix: "/home/demo/new-runtime", agentDir: "/home/demo/new-agent" });
+  expect((await f.enroll(fresh, "fresh-roots")).envelope)
+    .toMatchObject({ code: 0, operationId: "fresh-roots", value: { installedCli: fresh.installedCli } });
+  expect(fresh.claimed).not.toBe(claimed);
+  expect(readLocalIdentity(f.root).peers).toMatchObject([{ alias: fresh.alias, machineId: fresh.claimed, globalRoot: fresh.paths.globalRoot }]);
+  for (const hint of [initialHint, replayHint, oldRootsHint]) {
+    expect(hint).toContain(`spider roam provision ${f.remote.alias} --enroll --abandon`);
+    expect(hint).toContain("fresh paths for --box-root, --npm-prefix, and --agent-dir");
+  }
+  expect(initialHint).not.toContain("Fix the installation error, then retry with a new operation ID.");
+});
+
 it("keeps ordinary provision pending when its install lock is busy", async () => {
   const f = enrollmentFixture(true), request = { ...f.request, operationId: "trial" };
   const lock = registry.withProcessLock;

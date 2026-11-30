@@ -167,6 +167,10 @@ function reportDeclinedProvision(enrollment: EnrollmentReservation | undefined, 
     ? `consent-refused. Run spider roam provision ${enrollment.alias} --enroll --abandon, then rerun the original enrollment without --operation-id.\n`
     : "consent-refused. Rerun without --operation-id to start a new provision attempt.\n");
 }
+function reportFreshEnrollment(saved: EnrollmentReservation, err: (text: string) => void, occupiedRoot = false): void {
+  err(`${occupiedRoot ? "If this attempt has not claimed the box, run" : "Run"} spider roam provision ${saved.alias} --enroll --abandon.\n`);
+  err("Then enroll with fresh paths for --box-root, --npm-prefix, and --agent-dir. Use a new operation ID or omit it. Leave the old roots in place.\n");
+}
 function presentInventory(preview: ProvisionPreview, out: (text: string) => void): void {
   const value = preview.inventory;
   out(`Inventory for ${safe(preview.target)}: ${safe(value.platform)}, Node ${safe(value.nodeVersion)}, pi ${safe(value.piVersion ?? "missing")}.\n`);
@@ -310,7 +314,7 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
     if (initial.role !== "hub") throw new Error("provision-requires-hub");
     if (input.abandon) {
       operationId = await abandonEnrollment(input.root, input.target);
-      io.out("Enrollment reservation removed. Retry with corrected options and a new or omitted operation ID.\n");
+      io.out("Enrollment reservation removed. Use a new operation ID or omit it. If the box already has a claimed identity, enroll with fresh roots.\n");
       return { code: 0, reason: "provision-reservation-abandoned", operationId, home: null, epoch: null, repairCommand: null, value: null };
     }
     const alias = paths ? input.target : configuredPeer(initial.peers).alias;
@@ -492,7 +496,10 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
           !isProvisionFailureReason(saved.reason)) throw new Error("invalid-journal-result");
       await removeProvisionSource(input.root, operationId);
       if (saved.reason === "consent-refused") reportDeclinedProvision(enrollment, io.err);
-      else io.err(`${saved.reason}. Start a new provision attempt with a new operation ID.\n`);
+      else if (enrollment && saved.reason !== "legacy-pair-present") {
+        io.err(`${saved.reason}.\n`);
+        reportFreshEnrollment(enrollment, io.err);
+      } else io.err(`${saved.reason}. Start a new upgrade attempt with a new operation ID.\n`);
       return { ...refused(1, saved.reason), operationId: enrollment ? operationId : installOperationId };
     }
     if (replay) {
@@ -585,9 +592,13 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
     if (result.reason === "npm-not-found") {
       io.err(`Cannot find npm at ${safe(posix.join(posix.dirname(peer.node), "npm"))} on ${safe(peer.alias)}. Install npm next to Node.\n`);
       if (managed) io.err(`To change the Node path, run spider roam provision ${target} --node <path> with the same authentication options and a new operation ID.\n`);
+      else if (enrollment) io.err("Check the executable you passed to --node.\n");
       else io.err("To change the Node path for a manually configured box, update its peer entry. Retry with a new operation ID.\n");
     }
-    if (result.reason === "npm-install-failed") io.err(`The destination's ${safe(posix.join(peer.globalRoot, "roam", "provision", `${operationId}-install`, "release-receipt.json"))} contains structured npm failure details. Fix the installation error, then retry with a new operation ID.\n`);
+    if (result.reason === "npm-install-failed") {
+      io.err(`The destination's ${safe(posix.join(peer.globalRoot, "roam", "provision", `${operationId}-install`, "release-receipt.json"))} contains structured npm failure details.\n`);
+      if (!enrollment) io.err("Fix the installation error, then retry with a new operation ID.\n");
+    }
     if (!enrollment && ["peer-core-unit-required", "peer-core-unit-ambiguous"].includes(result.reason)) {
       io.err(managed ? `Run spider roam provision ${target} --core-unit <unit> with the same authentication options and a new operation ID.\n`
         : "Set coreUnit on this destination's peer entry in the hub roaming config, then retry.\n");
@@ -597,6 +608,10 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
     else (result.code === 0 ? io.out : io.err)(`${safe(result.reason)}\n`);
     if (result.code === 0 && !enrollment) reportDestinationEnable(peer.alias, io.out);
     if (!enrollment) return result;
+    if (result.reason === "machine-mismatch") reportFreshEnrollment(enrollment, io.err, true);
+    else if (result.code === 1 && disposition === "terminal" && result.reason !== "consent-refused" && result.reason !== "legacy-pair-present") {
+      reportFreshEnrollment(enrollment, io.err);
+    }
     const uncertain = result.code === 3 || ["machine-not-found", "machine-ambiguous", "cli-timeout", "cli-aborted",
       "cli-exit", "spawn-error", "reply-too-large", "invalid-reply", "provision-lock-unavailable"].includes(result.reason);
     if (uncertain) retryEnrollment();

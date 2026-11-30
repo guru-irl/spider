@@ -321,7 +321,8 @@ it("uses a relayed return row only as existing evidence", async () => {
 });
 
 const archive = process.env.ROAM_V14_SOURCE;
-it.runIf(Boolean(archive))("opens a receipted schema 14 store with the pre-change opener", async () => {
+it.runIf(Boolean(archive) || process.env.CI === "true")("opens a receipted schema 14 store with the pre-change opener", async () => {
+  expect(archive, "ROAM_V14_SOURCE must be set in CI").toBeTruthy();
   const global = await globalStore();
   const tree = await worktree();
   const repo = replica("repo", B);

@@ -57,6 +57,36 @@ it("creates a disabled hub in a fresh root", async () => {
   expect(files.map(name => readFileSync(f.file(name)))).toEqual(before);
 });
 
+it("verifies nine published direct hub routes without rewriting them", async () => {
+  const f = fixture();
+  const setup = await setupHub(f.root, { hc: f.binary }, f.env);
+  expect(setup).toMatchObject({ code: 0 });
+  const peers = Array.from({ length: 9 }, (_, i) => ({
+    machineId: `20000000-0000-4000-8000-${String(i).padStart(12, "0")}`, alias: `build-box-${i}`,
+    node: "/demo/node", core: "/demo/hc", pi: "/demo/pi", cli: "/demo/cli", globalRoot: "/demo/spider", agentDir: "/demo/agent",
+  }));
+  const config = f.file("roam/config.json"), routes = f.file("roam/intercom-v0.json");
+  save(config, { ...json(config), peers });
+  const valid = { version: 1, sendTo: peers, acceptFrom: [] };
+  writeFileSync(routes, JSON.stringify(valid).padEnd(65_536), { mode: 0o600 });
+  const bytes = () => files.map(name => readFileSync(f.file(name)));
+  const before = bytes();
+  expect(await setupHub(f.root, {}, f.env)).toEqual(setup);
+  expect(bytes()).toEqual(before);
+  writeFileSync(routes, JSON.stringify(valid).padEnd(65_537), { mode: 0o600 });
+  expect(await setupHub(f.root, {}, f.env)).toMatchObject({ code: 1, reason: "setup-file-unsafe" });
+  for (const invalid of [
+    { ...valid, sendTo: [...peers.slice(0, 8), { ...peers[8], cli: "/demo/other-cli" }] },
+    { ...valid, acceptFrom: [{ alias: peers[0].alias, machineId: peers[0].machineId }] },
+    { ...valid, version: 2, sendTo: peers.slice(0, 8) },
+  ]) {
+    save(routes, invalid);
+    const conflictingBytes = bytes();
+    expect(await setupHub(f.root, {}, f.env)).toMatchObject({ code: 1, reason: "setup-state-conflict" });
+    expect(bytes()).toEqual(conflictingBytes);
+  }
+});
+
 it("uses the same UUID after interruption with a schema-0 postinstall DB", async () => {
   const f = fixture(), machineId = loadMachineIdentity(f.root);
   writeFileSync(f.file("spider.db"), "", { mode: 0o600 });
@@ -172,6 +202,12 @@ it("prepares only the claimed box and verifies enabled replay without rewriting 
   expect(json(f.file("herdr/config.json"))).toMatchObject({ agentDirectory: f.agent, globalRoot: f.root, shellRc: join(f.home, ".bashrc"),
     core: { binary: pin.binary, config: join(pin.configHome, "herdr-core/config.toml") } });
   assertDb(f.file("spider.db"), BOX);
+  const routeFile = f.file("roam/intercom-v0.json"), validRoute = readFileSync(routeFile);
+  const wrongHub = { version: 1, sendTo: [], acceptFrom: [{ machineId: "10000000-0000-4000-8000-000000000003", alias: "mac" }] };
+  save(routeFile, wrongHub);
+  expect(await setupBox(f.root, request, options)).toMatchObject({ ok: false, code: 1, reason: "setup-state-conflict" });
+  expect(json(routeFile)).toEqual(wrongHub);
+  writeFileSync(routeFile, validRoute);
   setBoxRoamingEnabled(f.root, BOX, HUB, true);
   const before = files.map(name => [readFileSync(f.file(name)), lstatSync(f.file(name)).ino]);
   expect(await setupBox(f.root, request, options)).toEqual(completed);

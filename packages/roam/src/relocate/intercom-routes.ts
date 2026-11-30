@@ -1,4 +1,4 @@
-import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import type { RelayPeer } from "@spider/intercom/relay-protocol";
 import { readPeer } from "../config";
@@ -6,11 +6,18 @@ import type { Peer, RoamConfig } from "../contracts";
 import { loadHerdrConfig } from "../host-config";
 import { isMachineId } from "../machine-id";
 
-export interface V0Routes {
-  version: 1 | 2;
-  agentDir: string;
+export const V0_ROUTE_MAX_BYTES = 64 * 1024;
+interface V0RoutePeers {
   sendTo: readonly Peer[];
   acceptFrom: readonly RelayPeer[];
+}
+export type V0RouteFile = V0RoutePeers & (
+  | { version: 1 }
+  | { version: 2; relays?: readonly string[]; linkTo?: readonly string[] }
+);
+export interface V0Routes extends V0RoutePeers {
+  version: 1 | 2;
+  agentDir: string;
   relays: readonly string[];
   linkTo: readonly string[];
 }
@@ -37,23 +44,12 @@ function machineList(value: unknown): readonly string[] {
   return value;
 }
 
-export function readV0Routes(root: string, config: RoamConfig): V0Routes {
-  if (!config.enabled || config.intercom.enabled) throw new Error("Intercom v0 is not enabled");
-  const file = join(root, "roam", "intercom-v0.json");
-  const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  let value: unknown;
-  try {
-    const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.nlink !== 1 || stat.size > 64 * 1024 ||
-        typeof process.getuid === "function" && stat.uid !== process.getuid() ||
-        process.platform !== "win32" && (stat.mode & 0o7777) !== 0o600) throw new Error("Unsafe intercom configuration");
-    value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(readFileSync(fd)));
-  } finally { closeSync(fd); }
+export function parseV0RouteFile(value: unknown, config: Pick<RoamConfig, "role" | "machineId" | "hubMachineId">): V0RouteFile {
   if (!object(value) || (value.version !== 1 && value.version !== 2) ||
       !keys(value, ["version", "sendTo", "acceptFrom", ...(value.version === 2
         ? ["relays", "linkTo"].filter(key => Object.hasOwn(value, key)) : [])]) ||
-      !Array.isArray(value.sendTo) || value.sendTo.length > 8 || !Array.isArray(value.acceptFrom) || value.acceptFrom.length > 8)
-    throw new Error("Invalid intercom configuration");
+      !Array.isArray(value.sendTo) || (value.version === 2 || config.role !== "hub") && value.sendTo.length > 8 ||
+      !Array.isArray(value.acceptFrom) || value.acceptFrom.length > 8) throw new Error("Invalid intercom configuration");
   const sendTo = value.sendTo.map(readPeer);
   if (sendTo.some(peer => !peer.agentDir || !isAbsolute(peer.agentDir) || !isV0Alias(peer.alias)) ||
       !distinct(sendTo, config.machineId) || config.role === "box" && sendTo.some(peer => peer.machineId === config.hubMachineId))
@@ -70,12 +66,38 @@ export function readV0Routes(root: string, config: RoamConfig): V0Routes {
     const outbound = outboundAliases.get(source.alias.toLowerCase());
     if (outbound !== undefined && outbound !== source.machineId) throw new Error("Conflicting intercom aliases");
   }
-  const relays = value.version === 2 ? machineList(value.relays) : [];
-  const linkTo = value.version === 2 ? machineList(value.linkTo) : [];
+  if (value.version === 1) return { version: 1, sendTo, acceptFrom };
+  const relays = machineList(value.relays), linkTo = machineList(value.linkTo);
   if ((linkTo.length > 0 && !relays.includes(config.machineId)) ||
       linkTo.some(id => !sendTo.some(peer => peer.machineId === id))) throw new Error("Invalid intercom relay links");
+  return { version: 2, sendTo, acceptFrom, ...(value.relays !== undefined ? { relays } : {}), ...(value.linkTo !== undefined ? { linkTo } : {}) };
+}
+
+export function readV0Routes(root: string, config: RoamConfig): V0Routes {
+  if (!config.enabled || config.intercom.enabled) throw new Error("Intercom v0 is not enabled");
+  const file = join(root, "roam", "intercom-v0.json");
+  const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  let value: unknown;
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > V0_ROUTE_MAX_BYTES ||
+        typeof process.getuid === "function" && stat.uid !== process.getuid() ||
+        process.platform !== "win32" && (stat.mode & 0o7777) !== 0o600) throw new Error("Unsafe intercom configuration");
+    const bytes = Buffer.alloc(stat.size + 1);
+    let total = 0;
+    while (total < bytes.length) {
+      const count = readSync(fd, bytes, total, bytes.length - total, total);
+      if (!count) break;
+      total += count;
+    }
+    const after = fstatSync(fd);
+    if (total !== stat.size || after.size !== stat.size || after.mtimeMs !== stat.mtimeMs || after.ctimeMs !== stat.ctimeMs)
+      throw new Error("Unsafe intercom configuration");
+    value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, total)));
+  } finally { closeSync(fd); }
+  const routes = parseV0RouteFile(value, config);
   const agentDir = loadHerdrConfig(root).agentDirectory;
   if (!isAbsolute(agentDir) || process.env.PI_CODING_AGENT_DIR !== undefined && process.env.PI_CODING_AGENT_DIR !== agentDir)
     throw new Error("Intercom agent directory mismatch");
-  return { version: value.version, agentDir, sendTo, acceptFrom, relays, linkTo };
+  return { ...routes, agentDir, relays: routes.version === 2 ? routes.relays ?? [] : [], linkTo: routes.version === 2 ? routes.linkTo ?? [] : [] };
 }

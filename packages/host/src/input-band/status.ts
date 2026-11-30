@@ -8,7 +8,7 @@ import type { InputBandHost } from "./index.js";
 type Details = { label?: string; percent?: number; trigger?: CompactionStatusState["current"] };
 const PATCH = Symbol.for("spider.status.moon");
 type Options = { theme: () => Theme; iconStyle: () => IconStyle; details?: () => Details };
-type Slot = { options?: Options; decorate?: (mode: Mode, indicator: Indicator, options: Options) => void };
+type Slot = { options?: Options; installed?: true; decorate?: (mode: Mode, indicator: Indicator, options: Options) => void };
 type Indicator = {
   kind?: unknown; message?: unknown; render?: Component["render"]; getRenderedIndicator?: () => string;
   setIndicator?: (options: { frames: string[]; intervalMs: number }) => void;
@@ -106,17 +106,20 @@ function decorateCompaction(indicator: Indicator, options: Options, slot: Slot):
 export function installMoonStatus(host: InputBandHost, theme: () => Theme, iconStyle: () => IconStyle, details?: () => Details): () => void {
   const prototype = host.InteractiveMode?.prototype as unknown as Mode | undefined;
   if (!prototype || typeof prototype.showStatusIndicator !== "function") return () => {};
-  if (!Object.hasOwn(prototype, PATCH)) {
+  const hadPatch = Object.hasOwn(prototype, PATCH);
+  if (!hadPatch) Object.defineProperty(prototype, PATCH, { value: {} });
+  const slot = prototype[PATCH]!;
+  if (!slot.installed) {
     const show = prototype.showStatusIndicator;
-    const slot: Slot = {};
-    Object.defineProperty(prototype, PATCH, { value: slot });
     prototype.showStatusIndicator = function (indicator) {
-      show.call(this, indicator);
       const options = slot.options;
+      if (hadPatch) slot.options = undefined;
+      try { show.call(this, indicator); }
+      finally { if (hadPatch) slot.options = options; }
       if (options) slot.decorate?.(this, indicator, options);
     };
+    slot.installed = true;
   }
-  const slot = prototype[PATCH]!;
   const options = { theme, iconStyle, details };
   slot.decorate = (mode, indicator, options) => {
     if (!indicator || typeof indicator.setIndicator !== "function" ||

@@ -1,4 +1,4 @@
-import { CompactionSummaryMessageComponent, InteractiveMode, Theme, initTheme } from "@earendil-works/pi-coding-agent";
+import { CompactionSummaryMessageComponent, CustomEditor, InteractiveMode, Theme, initTheme } from "@earendil-works/pi-coding-agent";
 import { Box, Markdown, Spacer, Text, stripTerminalSequences } from "@earendil-works/pi-tui";
 import { expect, it, vi } from "vitest";
 import glass from "../../../herdr/assets/themes/dracula-plus-glass.json" with { type: "json" };
@@ -11,7 +11,7 @@ it("runs the new compaction receipt renderer under the same patch key", async ()
   initTheme("dark", false);
   class Summary extends CompactionSummaryMessageComponent {}
   class Mode extends InteractiveMode {}
-  const host = { Box, Markdown, Spacer, Text, CompactionSummaryMessageComponent: Summary, InteractiveMode: Mode };
+  const host = { Box, CustomEditor, Markdown, Spacer, Text, CompactionSummaryMessageComponent: Summary, InteractiveMode: Mode };
   const options = { theme: () => theme, iconStyle: () => "text" as const, model: () => undefined, billing: () => undefined };
   let card = new Summary({ role: "compactionSummary", summary: "Summary", tokensBefore: 100, timestamp: 0 });
   const plain = () => card.render(80).map(stripTerminalSequences).join("\n");

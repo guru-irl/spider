@@ -1,4 +1,4 @@
-import { InteractiveMode, initTheme } from "@earendil-works/pi-coding-agent";
+import { CustomEditor, InteractiveMode, initTheme } from "@earendil-works/pi-coding-agent";
 import { Container, Spacer, Text, stripTerminalSequences } from "@earendil-works/pi-tui";
 import { expect, it, vi } from "vitest";
 import { accentFixtureTheme } from "../__tests__/fixtures/accent-theme.js";
@@ -10,7 +10,7 @@ it("uses the new cache-miss renderer when another wrapper survives reload", asyn
   const descriptor = Object.getOwnPropertyDescriptor(InteractiveMode.prototype, "addCacheMissNotice")!;
   Object.defineProperty(Mode.prototype, "addCacheMissNotice", descriptor);
   const prototype = Mode.prototype as unknown as { addCacheMissNotice(miss: unknown): void };
-  const host = { InteractiveMode: Mode, Spacer, Text };
+  const host = { CustomEditor, InteractiveMode: Mode, Spacer, Text };
   const options = { theme: accentFixtureTheme, iconStyle: () => "text" as const, model: () => undefined };
   const first = installCacheMissNotice(host, options);
   const previous = prototype.addCacheMissNotice;

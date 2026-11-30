@@ -11,7 +11,7 @@ it("uses the new update-notice code when another wrapper survives reload", async
   const prototype = Shell.prototype as unknown as { showNewVersionNotification(input: unknown): void };
   const notices: unknown[] = [];
   const header = { showUpdateNotice: (notice: unknown) => notices.push(notice) };
-  const mode = Object.assign(new Shell(), { customHeader: header, chatContainer: new Container(), ui: { requestRender() {} } }) as Shell & typeof prototype;
+  const mode = Object.assign(new Shell(), { customHeader: header, chatContainer: new Container(), ui: { requestRender() {} } }) as unknown as Shell & typeof prototype;
   const first = installUpdateNotices(Shell, () => header as never, false);
   mode.showNewVersionNotification({ version: "1.0" });
   expect(notices).toEqual([{ kind: "release", version: "1.0", changelog: "https://pi.dev/changelog" }]);

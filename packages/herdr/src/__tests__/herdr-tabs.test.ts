@@ -5,7 +5,7 @@ import { describe, expect, test } from 'vitest';
 import patches from '../../assets/look/patches.json' with { type: 'json' };
 import { applyLookPatches, type HerdrClones, type LookPatchSet } from '../look/patches.js';
 import { buildGlassLayout } from '../look/layout.js';
-import { createUiModules, createHostModule } from './strict-mod-api.mjs';
+import { createUiModules, createHostModule, tabBarHeight } from './strict-mod-api.mjs';
 
 const fixtureRoot = new URL('./fixtures/herdr-0.1.12/mods/', import.meta.url);
 async function clones(): Promise<HerdrClones> {
@@ -16,11 +16,11 @@ async function clones(): Promise<HerdrClones> {
   };
   return result;
 }
-const colors = { chrome: '#161618', selected: '#ffffff14', foreground: '#eeeeee', muted: '#aaaaaa', dim: '#777777', hover: '#ffffff1a', border: '#00000000' };
+const colors = { chrome: '#161618', selected: '#ffffff14', foreground: '#eeeeee', muted: '#aaaaaa', dim: '#777777', hover: '#ffffff1a', border: '#00000000', accent: '#dddddd', working: '#aaaaaa' };
 function nodes(root: any): any[] { return root && typeof root === 'object' ? [root, ...(root.items ?? []).flatMap(nodes)] : []; }
 function scene(source: string) {
   const panel = { id: 'panel', hidden: true }, body = { id: 'panel-body', active: 'files' };
-  const space = { id: 'one', active: true, tabs: [] as { id: string; name: string; active: boolean }[] };
+  const space = { id: 'one', active: true, tabs: [] as { id: string; name: string; active: boolean; status?: string }[] };
   const panes: { tab: string; program: Record<string, unknown> }[] = [];
   const calls: unknown[] = [], saved = new Map<string, string>();
   const ui = createUiModules();
@@ -28,7 +28,7 @@ function scene(source: string) {
     layout: () => ({ children: [panel, body] }), settings: () => ({ zoom: 1 }), openOverlay() {},
     run: (name: string, args: any) => { calls.push([name, args]); if (name === 'layout.select') body.active = args.child; if (name === 'layout.show') panel.hidden = false; if (name === 'layout.hide') panel.hidden = true; },
   };
-  const imports = { TAB_BAR_HEIGHT: 36, View: ui['gpui-kit'].View, div: ui['gpui-kit'].div, svg: (asset: string) => Object.assign(ui['gpui-kit'].svg(), { asset }), image: (asset: string) => Object.assign(ui['gpui-kit'].image(), { asset }), h_flex: ui['gpui-base'].h_flex, ...createHostModule(ports), localStorage: { getItem: (key: string) => saved.get(key) ?? null, setItem: (key: string, value: string) => saved.set(key, value) } };
+  const imports = { TAB_BAR_HEIGHT: tabBarHeight(), View: ui['gpui-kit'].View, div: ui['gpui-kit'].div, svg: (asset: string) => Object.assign(ui['gpui-kit'].svg(), { asset }), image: (asset: string) => Object.assign(ui['gpui-kit'].image(), { asset }), h_flex: ui['gpui-base'].h_flex, ...createHostModule(ports), localStorage: { getItem: (key: string) => saved.get(key) ?? null, setItem: (key: string, value: string) => saved.set(key, value) } };
   const code = source.replace(/^(?:\/\* spider-look:[a-z0-9-]+ \*\/)?import .*;\s*$/gm, '').replace('export default class ', 'class ');
   const Tabs = new Function('api', `const { ${Object.keys(imports).join(',')} } = api; ${code}; return Tabs;`)(imports);
   const view = new Tabs(); view.init();
@@ -37,17 +37,15 @@ function scene(source: string) {
 }
 
 describe('Spider tabs against shipped Herdr 0.1.12', () => {
-  test('tab icons use the spider mark for pi and keep other programs', async () => {
+  test('a working tab shows its name followed by the status moon', async () => {
     const patched = await applyLookPatches(await clones(), patches as LookPatchSet);
     const s = scene(patched.tabs.files['main.js']);
-    s.space.tabs.push({ id: 'pi-tab', name: 'Planner', active: false }, { id: 'node-tab', name: 'Node', active: false });
-    s.panes.push({ tab: 'pi-tab', program: { key: 'pi', name: 'Pi', icon: 'pi.svg', agent: true } }, { tab: 'node-tab', program: { key: 'node', name: 'Node', icon: 'node.svg', tint: true } });
-    const rendered = s.render();
-    const pi = rendered.find(node => node.styles.id?.[0] === 'tab-pi-tab');
-    const node = rendered.find(node => node.styles.id?.[0] === 'tab-node-tab');
-    expect(nodes(pi).find(item => item.asset === 'mods/spider-tabs/spider.svg')).toMatchObject({ styles: { size: [14], text_color: [colors.muted] } });
-    expect(nodes(pi).some(item => item.asset === 'pi.svg')).toBe(false);
-    expect(nodes(node).find(item => item.asset === 'node.svg')).toBeDefined();
+    s.space.tabs.push({ id: 'pi-tab', name: 'Planner', active: true, status: 'working' });
+    s.panes.push({ tab: 'pi-tab', program: { key: 'pi', name: 'Pi', icon: 'pi.svg', agent: true } });
+    const tab = s.render().find(node => node.styles.id?.[0] === 'tab-pi-tab');
+    expect(tab.items[0].items).toEqual(['Planner']);
+    expect(tab.items).toHaveLength(2);
+    expect(nodes(tab.items[1]).find(item => item.styles.frames)).toMatchObject({ styles: { size: [12], text_color: [colors.working] } });
   });
 
   test('leaves dock buttons to the rail but remains the only per-space layout restore owner', async () => {

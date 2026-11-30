@@ -17,11 +17,12 @@ import { tmpdir } from "node:os";
 import { describe, expect, it, vi } from "vitest";
 import { openJournal } from "../journal";
 import { createRelocateJournal } from "../relocate/journal";
+import { relocate } from "../relocate/relocate";
 import { createV0SyncTransport, handleRelocateAgent } from "../relocate/remote";
 import { createRelocateAdapters } from "../relocate/adapters";
 import { assignInitialHome, casHome } from "../homes";
 import type { Peer, Transport } from "../contracts";
-import type { RelocateCheckpoint, RelocateId, SessionId } from "../relocate/types";
+import type { CapturedSession, RelocateCheckpoint, RelocateHome, RelocateId, RelocatePorts, SessionId } from "../relocate/types";
 import type { MachineId } from "@spider/db-core/roam/types";
 const hub = "11111111-1111-4111-8111-111111111111" as MachineId;
 const box = "22222222-2222-4222-8222-222222222222" as MachineId;
@@ -256,6 +257,56 @@ describe("relocate adapters", () => {
     await transport.exec(peer,["other","command"],options);
     expect(calls[1]).toEqual({argv:["other","command"],options});
   });
+  it.each([false, true])("writes timed actions through the real journal (resume legacy=%s)", async resume => {
+    const file = join(mkdtempSync(join(tmpdir(), "v0-step-timing-")), "journal.db");
+    const journal = openJournal(file), adapter = createRelocateJournal(journal, hub), first = checkpoint(), plan = first.plan;
+    if (resume) await adapter.save(first);
+    let home: RelocateHome = resume
+      ? { ...plan.source, state: "moving", epoch: 2, destination: box, moveId: plan.moveId, updatedAt: plan.startedAt }
+      : plan.source;
+    const artifact = (kind: "session" | "workspace", byteLength: number) => ({
+      id: `${plan.moveId}-${kind}`, kind, byteLength, sha256: "a".repeat(64),
+      chunks: [{ index: 0, rawLength: byteLength, sha256: "a".repeat(64) }],
+    });
+    const captured: CapturedSession = {
+      session: { file: "/sessions/source.jsonl", sessionId: id, cwd: "/source/sub", leaf: "leaf", size: 12,
+        sha256: "a".repeat(64), historySha256: "b".repeat(64), artifactId: `${plan.moveId}-session` },
+      workspace: { root: "/source", repoKey: "repo", workspaceId: "workspace", moveId: plan.moveId,
+        stage: "final", head: "1".repeat(40), branch: "refs/heads/main", objectFormat: "sha1",
+        indexTree: "2".repeat(40), workingTree: "3".repeat(40), relativeCwd: "sub", sparsePatterns: null,
+        worktreeConfig: null, droppedConfigKeys: [], normalization: { autocrlf: null, eol: null },
+        sparse: { enabled: false, cone: null }, refs: [], prerequisites: [],
+        bundle: { kind: "ready", artifactId: `${plan.moveId}-workspace`, byteLength: 7 } },
+      transcriptArtifact: artifact("session", 12), bundleArtifact: artifact("workspace", 7),
+    };
+    let wall = 1_000, monotonic = 100;
+    const work = <T>(value: T) => { wall += 10; monotonic += 1; return Promise.resolve({ ok: true as const, value }); };
+    const p: RelocatePorts = {
+      homes: {
+        read: async () => { wall += 10; monotonic++; return home; },
+        initialize: async () => { throw new Error("unexpected initialization"); },
+        compareAndSwap: async (_expected, next) => { home = next; wall += 10; monotonic++; return { kind: "applied", home: next }; },
+        list: async () => [home],
+      },
+      journal: adapter, newMoveId: () => plan.moveId, withSession: async (_id, run) => run(),
+      initialSource: async () => work(hub), check: async () => work(plan),
+      locate: async () => work(plan.destinationPlacement), publishHome: async () => work(undefined),
+      activate: async () => work(undefined), stopSource: async () => work(undefined), pullSource: async () => work(captured),
+      pushDestination: async () => work(undefined), installDestination: async () => work({ placement: plan.destinationPlacement, session: captured.session }),
+      start: async () => work({ terminal: "terminal" }), confirm: async () => work({ terminal: "terminal" }),
+    };
+    const clock = { now: () => wall, later: () => () => {} };
+    expect(await relocate({ sessionId: id, destinationMachine: box }, p, { clock, timeoutMs: 1_000, monotonicNow: () => monotonic }))
+      .toMatchObject({ ok: true, value: { home: { machineId: box } } });
+    const actions = journal.read(plan.moveId).filter(row => row.action === "relocate-checkpoint");
+    expect(actions.map(row => (row.result.timing as { step: string } | undefined)?.step)).toEqual(
+      resume ? [undefined, "mark-moving", "stop-source", "pull-source", "push-destination", "install-destination", "commit-home", "start-destination", "confirm"]
+        : ["check", "mark-moving", "stop-source", "pull-source", "push-destination", "install-destination", "commit-home", "start-destination", "confirm"]);
+    if (resume) expect(actions[0].result).toEqual({ checkpoint: first });
+    expect(actions.at(-1)?.result.timing).toEqual({ step: "confirm", startedAt: wall - 10, endedAt: wall, elapsedMs: 1 });
+    expect(await adapter.load(plan.moveId)).toMatchObject({ result: { home: { machineId: box } } });
+  });
+
   it("records timing beside a checkpoint and replays older checkpoints without it", async () => {
     const file = join(mkdtempSync(join(tmpdir(), "v0-timing-")), "journal.db");
     const journal = openJournal(file), adapter = createRelocateJournal(journal, hub), first = checkpoint();

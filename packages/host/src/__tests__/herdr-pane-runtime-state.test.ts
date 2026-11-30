@@ -11,12 +11,17 @@ import { createPaneRuntime, type PaneRuntime } from '../herdr/pane-runtime.js';
 import { HerdrError } from '../../../herdr/src/client/parse.js';
 import { parseHerdrConfig } from '../../../herdr/src/config.js';
 import { parsePanePresentation, parsePaneTarget } from '../../../herdr/src/panes/codec.js';
-import { writePrivateJson } from '../../../herdr/src/sessions/registry.js';
+import { hash, readPrivateJson, writePrivateJson } from '../../../herdr/src/sessions/registry.js';
 import { processStartTime } from '../../../subagents/src/process-identity.js';
 import type { HerdrConfig, HcClient, TerminalSummary } from '../../../herdr/src/contracts.js';
 import type { PresentedAuxiliaryOptions, PresentedAuxiliaryPanes } from '../../../herdr/src/panes/auxiliary.js';
 import type { PaneAgentRow, PanePresentation, PaneTerminalFacts } from '../../../herdr/src/panes/types.js';
-import { createRoamPlacement, createRoamPresentationOperations } from '../../../herdr/src/roam-placement.js';
+import { createRoamPlacement, createRoamPresentationOperations, rememberRoamSlot } from '../../../herdr/src/roam-placement.js';
+import { serveV0Control } from '../../../roam/src/relocate/service.js';
+import type { RelocateId } from '../../../roam/src/relocate/types.js';
+import { requestMovePresentation, type ConfirmedMoveArrival } from '../../../roam/src/relocate/move-presentation-client.js';
+import type { MoveProgress } from '../../../herdr/assets/shared/feed.js';
+import { readMovePresentationReceipt } from '../herdr/pane-move-receipts.js';
 const boundary = vi.hoisted(() => ({ client: null as HcClient | null, title: 'Example', facts: vi.fn(), app: {} as Record<string, unknown>, rows: [] as PaneAgentRow[], localComplete: true, remote: vi.fn(), auxiliary: null as PresentedAuxiliaryOptions | null, auxiliaryActor: null as PresentedAuxiliaryPanes | null, terminals: new Map<string, TerminalSummary>(), layout: { spaces: [] } as unknown }));
 vi.mock('../../../herdr/src/client/hc.js', () => ({ createHcClient: () => boundary.client, invokeCli: vi.fn(async (_binary, args) => {
   if (args[0] === 'machine') return { machines: [{ name: 'box-1.invalid', aliases: [], id: 'core-remote', machine_id: 'machine-1', state: 'connected' }, { name: 'box-2.invalid', aliases: [], id: 'core-second', machine_id: 'machine-2', state: 'connected' }] };
@@ -42,7 +47,8 @@ vi.mock('../../../herdr/src/panes/auxiliary.js', async importOriginal => {
 });
 const productionPorts: RoamPresentationPorts[] = [];
 const resources: { root: string; runtime: PaneRuntime }[] = [];
-afterEach(async () => { for (const ports of productionPorts.splice(0)) await ports.dispose(); for (const { root, runtime } of resources.splice(0)) { await runtime.dispose(); await rm(root, { recursive: true, force: true }); } vi.restoreAllMocks(); vi.clearAllMocks(); });
+const hubSockets: (() => Promise<void>)[] = [];
+afterEach(async () => { for (const close of hubSockets.splice(0)) await close(); for (const ports of productionPorts.splice(0)) await ports.dispose(); for (const { root, runtime } of resources.splice(0)) { await runtime.dispose(); await rm(root, { recursive: true, force: true }); } vi.restoreAllMocks(); vi.clearAllMocks(); });
 async function fixture(spaces: HerdrConfig['spaces'] = []) {
   const base = join(paths.scratch('worktree', process.cwd()), 'pane-runtime-state'); await mkdir(base, { recursive: true }); const root = await mkdtemp(join(base, 'f-'));
   boundary.title = 'Example'; boundary.rows = []; boundary.localComplete = true; boundary.terminals.clear(); boundary.app = {}; boundary.layout = { spaces: [] }; boundary.remote.mockImplementation(async (_machine, request) => {
@@ -52,6 +58,7 @@ async function fixture(spaces: HerdrConfig['spaces'] = []) {
   const config = parseHerdrConfig({ mode: 'full', app: { binary: '/owned/app', home: join(root, 'app') }, core: { binary: '/owned/hc', config: join(root, 'core.toml') }, globalRoot: root, agentDirectory: join(root, 'agent'), shellRc: join(root, 'shellrc'),
     machines: ['box-1.invalid', 'box-2.invalid'].map(name => ({ name, paneSource: true, nodePath: '/usr/bin/node', runtime: { directory: '/home/example/runtime', commands: {} } })), spaces });
   const hc = { identity: async () => ({ coreId: 'core-local', socket: '/owned/core.sock', sessionNamespace: 'fixture' }),
+    machines: async () => [{ id: 'core-remote', name: 'box-1.invalid', aliases: ['build-box'], state: 'connected' }],
     get: vi.fn(async address => boundary.terminals.get(String(address).split('/').at(-1)!) ?? { address, state: 'live' }),
     run: vi.fn(async request => { const address = 'proxy-1'; boundary.terminals.set(address, { address: address as never, state: 'live', labels: request.labels, parent: null, status: null, exitCode: null, reason: null, signal: null, finishedAt: null, cols: 80, rows: 24 }); return { address, coreId: 'core-local' }; }),
     events: () => ({ ready: Promise.resolve(), subscribe: (listener: Parameters<ReturnType<HcClient['events']>['subscribe']>[0]) => { listener({ type: 'snapshot', seq: 1, terminals: [...boundary.terminals.values()] }); return () => {}; }, dispose() {} }),
@@ -129,11 +136,13 @@ test.each(['live shell', 'finished terminal', 'missing terminal'] as const)('an 
     boundary.facts.mockRejectedValue(missing);
     vi.mocked(hc.get).mockRejectedValue(missing);
   }
-  await runtime.store.update(state => ({ ...state, presentations: [p] }));
+  const slot = { session: p.target.sessionId!, space: 's1' as never, tab: 'tb1' as never };
+  await runtime.store.update(state => ({ ...state, presentations: [p], slots: [slot], choices: [{ ...slot, revision: 1 }] }));
   const service = runtime.createService();
   await service.reconcile();
   expect(await service.request({ version: 1, op: 'snapshot', operationId: 'after-agent-exit' })).toMatchObject({ kind: 'snapshot', presentations: [], rows: [] });
-  expect((await runtime.store.read()).presentations).toEqual([]);
+  expect(await runtime.store.read()).toMatchObject({ presentations: [], slots: [], choices: [] });
+  expect(await readPrivateJson(join(root, 'herdr', 'panes', 'move-slot-holds.json'))).toBeNull();
   expect(hc.kill).not.toHaveBeenCalled();
   expect(hc.rm).not.toHaveBeenCalled();
 });
@@ -189,6 +198,210 @@ test('a discovered remote session without a slot opens in its configured space',
     .toMatchObject({ outcome: { status: 'complete', presentation: { target: { generation: 'gen-2' } } } });
   expect((await runtime.store.read()).presentations).toHaveLength(1); expect(hc.run).toHaveBeenCalledTimes(1);
 });
+async function movedSession(options: { missingTab?: boolean; keepFails?: boolean; staleEpoch?: boolean; superseded?: boolean; changesWhileReadingLayout?: boolean } = {}) {
+  const f = await fixture();
+  const row = sessionRow('moved-generation');
+  const move: ConfirmedMoveArrival = { sessionId: row.sessionId as unknown as ConfirmedMoveArrival['sessionId'],
+    moveId: 'v0-11111111-2222-4333-8444-555555555555' as RelocateId, machineId: '22222222-2222-4222-8222-222222222222',
+    alias: 'build-box', homeEpoch: 3, terminalId: row.target!.terminalId, confirmedAt: Date.now() - 20_000 };
+  row.target = { ...row.target!, homeEpoch: options.staleEpoch ? 4 : 3, identityLabels: {
+    'spider.kind': 'session', 'spider.session': move.sessionId, 'spider.machine': move.machineId, 'spider.roam.epoch': '3',
+  } };
+  boundary.rows = [row];
+  const noMutation = async (): Promise<never> => { throw new Error('Unexpected hub mutation'); };
+  let superseded = options.superseded ?? false;
+  let status: 'moving' | 'relocated' | 'failed' | 'undone' | 'expired' = 'relocated';
+  let other: ConfirmedMoveArrival | null = null;
+  const progress = (): MoveProgress[] => status === 'expired' ? [] : [{
+    sessionId: move.sessionId, requestId: 'move-request', moveId: move.moveId, revision: 1, updatedAt: move.confirmedAt,
+    state: status === 'moving' ? 'active' : 'settled', sourceLabel: 'Laptop', destinationLabel: 'Build box', startedAt: move.confirmedAt,
+    phase: status === 'moving' ? 'copying' : 'done', phaseStartedAt: move.confirmedAt, elapsedMs: 0, completedPhases: [],
+    ...(status === 'moving' ? { outcome: null } : { outcome: status, finishedAt: move.confirmedAt }),
+    availability: status === 'relocated' || status === 'undone' ? { state: 'running', homeEpoch: move.homeEpoch, machineLabel: 'Build box' } : { state: 'unknown' },
+  }];
+  const hub = await serveV0Control(f.root, { relocate: noMutation, setHome: noMutation, sync: noMutation, moveProgress: progress,
+    movePresentation: moveId => [...(status === 'relocated' ? [move] : []), ...(other ? [other] : [])]
+      .filter(row => moveId === undefined || !superseded && row.moveId === moveId) });
+  hubSockets.push(hub.close);
+
+  const remembered = { space: 'work', tab: 'remembered' } as const;
+  const fallback = { space: 'local', tab: 'current' } as const;
+  await rememberRoamSlot(join(f.root, 'roam', 'placement'), row.sessionId, remembered as never);
+  let focused = { ...fallback, pane: 'local-anchor' } as { space: string; tab: string; pane: string };
+  let placed: typeof focused | null = null;
+  let placeholder: (typeof focused & { operationId: string }) | null = null;
+  let fallbackTab = false;
+  const spaces = () => [{ id: 'remote', name: 'Remote', machine: 'box', tabs: [] },
+    { id: 'work', name: 'Work', machine: null, tabs: options.missingTab ? [] : [{ id: 'remembered', name: 'Remembered' }] },
+    { id: 'local', name: 'Local', active: true, machine: null, tabs: [{ id: 'current', name: 'Current' }, ...(fallbackTab ? [{ id: 'new-tab', name: 'New tab' }] : [])] }];
+  const observeLayout = () => { boundary.layout = { spaces: spaces().map(space => ({ ...space,
+    tabs: space.tabs.map(tab => ({ ...tab, panes: [{ id: `${space.id}-anchor` }, ...(placeholder?.space === space.id && placeholder.tab === tab.id
+      ? [{ id: placeholder.pane, mod: 'spider-pane-waiting', props: { operationId: placeholder.operationId } }] : [])] })),
+  })) }; };
+  const keep: (typeof focused)[] = [];
+  const command = vi.fn(async (name: string, args: { pane?: string; space?: string; terminal?: string; props?: { operationId: string } }) => {
+    if (name === 'pane.split') {
+      if (args.pane !== 'work-anchor' || options.missingTab) throw new Error('No remembered split anchor');
+      placeholder = { ...remembered, pane: 'placeholder', operationId: args.props!.operationId }; observeLayout();
+      return { pane: placeholder.pane };
+    }
+    if (name === 'tab.new') {
+      if (args.space !== 'local') throw new Error('Expected the active local space');
+      fallbackTab = true;
+      placeholder = { space: 'local', tab: 'new-tab', pane: 'placeholder', operationId: args.props!.operationId }; observeLayout();
+      return { space: 'local', tab: 'new-tab', pane: placeholder.pane };
+    }
+    if (name === 'pane.focus' && placeholder && args.pane === placeholder.pane) focused = { space: placeholder.space, tab: placeholder.tab, pane: placeholder.pane };
+    if (name === 'terminal.keep') {
+      if (args.terminal !== 'proxy-1' || focused.pane !== placeholder?.pane) throw new Error('Expected a local proxy and a verified anchor');
+      const target = { space: focused.space, tab: focused.tab, pane: 'moved-pane' };
+      keep.push(target);
+      if (options.keepFails) return { error: { code: 'app-disconnected', message: 'Fixture layout write failed' } };
+      placed = target;
+    }
+    if (name === 'pane.close' && args.pane === placeholder?.pane) { placeholder = null; observeLayout(); }
+    return {};
+  });
+  observeLayout();
+  Object.assign(boundary.app, { listSpaces: async () => { if (options.changesWhileReadingLayout) superseded = true; return spaces(); }, focusedPane: async () => focused,
+    ownerPlacement: async (terminal: string) => {
+      if (terminal !== 'proxy-1' || !placed) throw new HerdrError('owner-unplaced', 'Not placed');
+      return placed;
+    }, command });
+  return { ...f, move, row, remembered, keep, command, closeView: () => { placed = null; },
+    updateStatus: (value: typeof status) => { status = value; }, addArrival: (arrival: ConfirmedMoveArrival) => { other = arrival; },
+    holds: () => readPrivateJson(join(f.root, 'herdr', 'panes', 'move-slot-holds.json')) };
+}
+
+test('a confirmed move adopts a local proxy in the remembered tab without a local pi owner', async () => {
+  const f = await movedSession();
+  const service = f.runtime.createService();
+  await service.reconcile();
+  expect(f.keep).toEqual([{ space: 'work', tab: 'remembered', pane: 'moved-pane' }]);
+  expect(await service.request({ version: 1, op: 'snapshot', operationId: 'verify-move' })).toMatchObject({ kind: 'snapshot', presentations: [
+    { target: { sessionId: f.move.sessionId, homeEpoch: 3, terminalId: 'execution' }, proxy: 'proxy-1', slot: f.keep[0], launch: 'acknowledged' },
+  ] });
+  expect(f.hc.run).toHaveBeenCalledTimes(1);
+});
+
+test.each(['repeated poll', 'pane service restart'] as const)('a %s cannot reopen a pane for the same move', async kind => {
+  const f = await movedSession();
+  const service = f.runtime.createService();
+  await service.reconcile();
+  expect(f.keep).toHaveLength(1);
+  f.closeView();
+  const current = kind === 'pane service restart' ? (await f.restart()).createService() : service;
+  await current.reconcile();
+  expect(f.keep).toHaveLength(1);
+  expect(f.hc.run).toHaveBeenCalledTimes(1);
+});
+
+test('a missing remembered tab uses a new tab in the active local space', async () => {
+  const f = await movedSession({ missingTab: true });
+  await f.runtime.createService().reconcile();
+  expect(f.keep).toEqual([{ space: 'local', tab: 'new-tab', pane: 'moved-pane' }]);
+  expect(f.command.mock.calls.map(([op]) => op)).not.toContain('pane.split');
+});
+
+test.each([{ staleEpoch: true }, { superseded: true }, { changesWhileReadingLayout: true }])('refuses a stale move before any layout effect (%j)', async options => {
+  const f = await movedSession(options);
+  await f.runtime.createService().reconcile();
+  expect(f.command).not.toHaveBeenCalled();
+  expect(f.hc.run).not.toHaveBeenCalled();
+});
+
+async function sourceExitGap(f: Awaited<ReturnType<typeof movedSession>>) {
+  f.move.confirmedAt = Date.now();
+  const native = nativeAgent();
+  const p = parsePanePresentation({ ...native, slot: { ...f.remembered, pane: 'old-pane' }, target: { ...native.target, homeEpoch: 1 } });
+  await f.runtime.store.update(state => ({ ...state, slots: [], presentations: [p] }));
+  const db = openDb(join(f.root, 'spider.db'));
+  try {
+    db.exec('CREATE TABLE session_homes (session_id TEXT PRIMARY KEY, machine_id TEXT, epoch INTEGER, state TEXT, move_id TEXT)');
+    db.prepare("INSERT INTO session_homes VALUES (?, ?, 3, 'running', ?)").run(f.move.sessionId, f.move.machineId, f.move.moveId);
+  } finally { db.close(); }
+  boundary.rows = [];
+  await recordExitedWriter(f.root, p.target);
+  const service = f.runtime.createService();
+  await service.reconcile();
+  expect((await f.runtime.store.read()).presentations).toEqual([]);
+  return service;
+}
+
+test('keeps the saved tab through the source gap and releases it after presentation', async () => {
+  const f = await movedSession();
+  const service = await sourceExitGap(f);
+  expect(await f.holds()).toEqual({ version: 1, holds: [{ sessionId: f.move.sessionId, moveId: f.move.moveId, ...f.remembered }] });
+  boundary.rows = [f.row];
+  await service.reconcile();
+  expect(f.keep).toEqual([{ ...f.remembered, pane: 'moved-pane' }]);
+  expect(await f.holds()).toEqual({ version: 1, holds: [] });
+  await service.reconcile();
+  expect(await f.holds()).toEqual({ version: 1, holds: [] });
+});
+
+test.each(['failed', 'undone', 'expired'] as const)('releases the held tab when the move is %s', async state => {
+  const f = await movedSession();
+  f.updateStatus('moving');
+  const service = await sourceExitGap(f);
+  expect(await f.holds()).toEqual({ version: 1, holds: [{ sessionId: f.move.sessionId, moveId: f.move.moveId, ...f.remembered }] });
+  if (state === 'expired') {
+    f.updateStatus('relocated');
+    await service.reconcile();
+    expect(await f.holds()).toEqual({ version: 1, holds: [{ sessionId: f.move.sessionId, moveId: f.move.moveId, ...f.remembered }] });
+  }
+  f.updateStatus(state);
+  await service.reconcile();
+  expect(await f.holds()).toEqual({ version: 1, holds: [] });
+  expect(f.keep).toEqual([]);
+});
+
+test('a held tab belongs only to its session and move', async () => {
+  const f = await movedSession();
+  f.updateStatus('moving');
+  const service = await sourceExitGap(f);
+  const other = { ...f.move, moveId: 'v0-22222222-3333-4444-8555-666666666666' as RelocateId, sessionId: 'other-session' as ConfirmedMoveArrival['sessionId'] };
+  const sessionId = other.sessionId as unknown as typeof f.row.sessionId;
+  f.addArrival(other);
+  boundary.rows = [{ ...f.row, sessionId, owner: { ...f.row.owner, sessionId }, target: { ...f.row.target, sessionId,
+    identityLabels: { ...f.row.target.identityLabels, 'spider.session': sessionId } } }];
+  await service.reconcile();
+  expect(f.keep).toEqual([{ space: 'local', tab: 'new-tab', pane: 'moved-pane' }]);
+  expect(await f.holds()).toEqual({ version: 1, holds: [{ sessionId: f.move.sessionId, moveId: f.move.moveId, ...f.remembered }] });
+});
+
+test('a damaged once-per-move receipt does not permit a second placement', async () => {
+  const f = await movedSession();
+  const service = f.runtime.createService();
+  await service.reconcile();
+  expect(f.keep).toHaveLength(1);
+  f.closeView();
+  await writePrivateJson(join(f.root, 'herdr', 'panes', 'move-presentations', hash(f.move.moveId) + '.json'), null);
+  await (await f.restart()).createService().reconcile();
+  expect(f.keep).toHaveLength(1);
+});
+
+test('a claim left by an interrupted presentation does not run the layout effect', async () => {
+  const f = await movedSession();
+  const { sessionId, moveId, homeEpoch } = f.move;
+  await writePrivateJson(join(f.root, 'herdr', 'panes', 'move-presentations', hash(moveId) + '.json'),
+    { version: 1, sessionId, moveId, homeEpoch, state: 'claimed' });
+  await f.runtime.createService().reconcile();
+  expect(f.command).not.toHaveBeenCalled();
+  expect(await readMovePresentationReceipt(f.root, f.move)).toEqual('failed');
+});
+
+test('a layout failure records a reopen reason and never repeats the effect', async () => {
+  const f = await movedSession({ keepFails: true });
+  const service = f.runtime.createService();
+  await service.reconcile();
+  expect(f.keep).toHaveLength(1);
+  expect(await requestMovePresentation(f.root, f.move.moveId)).toEqual([f.move]);
+  expect(await readMovePresentationReceipt(f.root, f.move)).toEqual('failed');
+  await service.reconcile();
+  expect(f.keep).toHaveLength(1);
+});
+
 test('completed handoff replays after restart but a different operation cannot capture it', async () => {
   const { runtime, hc, restart } = await fixture();
   Object.assign(boundary.app, { focusedPane: async () => null });

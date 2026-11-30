@@ -259,15 +259,16 @@ describe("render-result exec/index wiring (Phase 8)", () => {
   it.each([
     ["recall", { action: "recall" }],
     ["pending", { action: "control", command: "memory", sub: "pending" }],
-  ] as const)("expanded %s aligns continuation under the card text column", (_name, args) => {
+  ] as const)("expanded %s wraps an oversized word on the card text column", (_name, args) => {
     const payload = "x".repeat(180);
     const rows = renderSpiderResult({ details: [{ category: "insight", content: payload, uuid: "record-1" }] },
       { expanded: true }, theme, { args }).render(30);
-    const column = 16;
     const start = rows.findIndex(row => row.includes(" insight "));
     expect(start).toBeGreaterThanOrEqual(0);
-    expect(rows[start].indexOf("x")).toBe(column);
-    expect(rows[start + 1]).toMatch(/^ {4}x/u);
+    expect(rows[start]).not.toContain("x");
+    const body = rows.filter(row => row.includes("x"));
+    expect(body.length).toBeGreaterThan(1);
+    expect(body.every(row => /^ {4}x/u.test(row))).toBe(true);
     expect((rows.join("").match(/x+/gu) ?? []).join("")).toBe(payload);
     expect(rows.every(row => visibleWidth(row) <= 30)).toBe(true);
   });

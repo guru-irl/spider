@@ -841,7 +841,11 @@ export function mountHerdr(pi: ExtensionAPI, options: HostHerdrOptions, testTimi
     await closeFeed(event.reason === 'quit'); await closeResources(); context = null;
   }));
   const guard: HerdrMount['guard'] = async event => {
-    if (owner && !stopped) await probeCore(owner);
+    if (owner && !stopped) {
+      // An existing probe may have observed the old core before this call.
+      if (coreProbe) await coreProbe;
+      if (owner && !stopped) await probeCore(owner);
+    }
     if (coreLost && event.input.on !== undefined) return { block: true, reason: remoteUnavailableReason ?? HERDR_NOTICES.guardCore.text };
     if (!coreLost && !remote && remoteUnavailableReason && event.input.on !== undefined) return { block: true, reason: remoteUnavailableReason };
     if (!owner || stopped || config?.enabled === false || !config) return event.input.on !== undefined ? { block: true, reason: HERDR_NOTICES.remoteDisabled.text } : undefined;

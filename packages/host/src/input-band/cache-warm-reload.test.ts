@@ -1,0 +1,37 @@
+import { InteractiveMode, Theme, initTheme } from "@earendil-works/pi-coding-agent";
+import { Container, Spacer, Text, stripTerminalSequences } from "@earendil-works/pi-tui";
+import { expect, it, vi } from "vitest";
+import glass from "../../../herdr/assets/themes/dracula-plus-glass.json" with { type: "json" };
+import { installCacheWarmNotice } from "./cache-warm.js";
+
+const colors = Object.fromEntries(Object.entries(glass.colors).map(([role, value]) => [role, glass.vars[value as keyof typeof glass.vars] ?? value]));
+const theme = new Theme(colors as ConstructorParameters<typeof Theme>[0], colors as ConstructorParameters<typeof Theme>[1], "truecolor");
+const warm = { type: "usage" as const, kind: "cache_warm", id: "one", parentId: null, timestamp: "2026-11-20T12:15:00Z",
+  provider: "github-copilot", model: "gpt-5.3-codex", usage: { input: 10000, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 10000,
+    cost: { input: 0.1, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.1 } } };
+
+it("uses the new warming renderer when other wrappers survive reload", async () => {
+  initTheme("dark", false);
+  class Mode extends InteractiveMode {}
+  const prototype = Mode.prototype as unknown as { addCacheWarmingUsage(entry: typeof warm): void; addMessageToChat(message: unknown): void };
+  const host = { InteractiveMode: Mode, Spacer, Text };
+  const first = installCacheWarmNotice(host, () => theme);
+  const previousWarm = prototype.addCacheWarmingUsage, previousMessage = prototype.addMessageToChat;
+  prototype.addCacheWarmingUsage = function (entry) { previousWarm.call(this, entry); };
+  prototype.addMessageToChat = function (message) { previousMessage.call(this, message); };
+  first();
+  vi.resetModules();
+  vi.doMock("../usage/aic-display.js", async load => ({ ...await load<typeof import("../usage/aic-display.js")>(), formatAic: () => "NEW" }));
+  try {
+    const next = await import("./cache-warm.js");
+    const stop = next.installCacheWarmNotice(host, () => theme);
+    try {
+      const chat = new Container();
+      const mode = Object.assign(Object.create(prototype), {
+        chatContainer: chat, runtimeHost: { session: { settingsManager: { getShowCacheMissNotices: () => true } } },
+      });
+      mode.addCacheWarmingUsage(warm);
+      expect(stripTerminalSequences(chat.render(100).join("\n"))).toContain("Cache warmed · ~NEW AIC");
+    } finally { stop(); }
+  } finally { vi.doUnmock("../usage/aic-display.js"); vi.resetModules(); }
+});

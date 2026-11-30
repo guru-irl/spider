@@ -4,18 +4,20 @@ import { afterEach, expect, test, vi } from 'vitest';
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { paths } from '@spider/db-core';
+import { openDb, paths } from '@spider/db-core';
 import { createProductionRoamPresentationPorts, type RoamPresentationPorts } from '../herdr/roam-presentations.js';
 import * as paneSocket from '../../../herdr/src/panes/socket.js';
 import { createPaneRuntime, type PaneRuntime } from '../herdr/pane-runtime.js';
 import { HerdrError } from '../../../herdr/src/client/parse.js';
 import { parseHerdrConfig } from '../../../herdr/src/config.js';
 import { parsePanePresentation, parsePaneTarget } from '../../../herdr/src/panes/codec.js';
+import { writePrivateJson } from '../../../herdr/src/sessions/registry.js';
+import { processStartTime } from '../../../subagents/src/process-identity.js';
 import type { HerdrConfig, HcClient, TerminalSummary } from '../../../herdr/src/contracts.js';
 import type { PresentedAuxiliaryOptions, PresentedAuxiliaryPanes } from '../../../herdr/src/panes/auxiliary.js';
 import type { PaneAgentRow, PanePresentation, PaneTerminalFacts } from '../../../herdr/src/panes/types.js';
 import { createRoamPlacement, createRoamPresentationOperations } from '../../../herdr/src/roam-placement.js';
-const boundary = vi.hoisted(() => ({ client: null as HcClient | null, title: 'Example', facts: vi.fn(), app: {} as Record<string, unknown>, rows: [] as PaneAgentRow[], remote: vi.fn(), auxiliary: null as PresentedAuxiliaryOptions | null, auxiliaryActor: null as PresentedAuxiliaryPanes | null, terminals: new Map<string, TerminalSummary>(), layout: { spaces: [] } as unknown }));
+const boundary = vi.hoisted(() => ({ client: null as HcClient | null, title: 'Example', facts: vi.fn(), app: {} as Record<string, unknown>, rows: [] as PaneAgentRow[], localComplete: true, remote: vi.fn(), auxiliary: null as PresentedAuxiliaryOptions | null, auxiliaryActor: null as PresentedAuxiliaryPanes | null, terminals: new Map<string, TerminalSummary>(), layout: { spaces: [] } as unknown }));
 vi.mock('../../../herdr/src/client/hc.js', () => ({ createHcClient: () => boundary.client, invokeCli: vi.fn(async (_binary, args) => {
   if (args[0] === 'machine') return { machines: [{ name: 'box-1.invalid', aliases: [], id: 'core-remote', machine_id: 'machine-1', state: 'connected' }, { name: 'box-2.invalid', aliases: [], id: 'core-second', machine_id: 'machine-2', state: 'connected' }] };
   if (args[0] === 'read') return { text: 'Ready', how: 'screen', complete: true };
@@ -32,7 +34,7 @@ vi.mock('../../../herdr/src/client/cli-transport.js', () => ({ invokeCli: vi.fn(
 vi.mock('../../../herdr/src/panes/hc.js', () => ({ readPaneTerminal: (...args: unknown[]) => boundary.facts(...args) }));
 vi.mock('../../../herdr/src/client/liveness.js', () => ({ isCoreAvailable: async () => true }));
 vi.mock('../herdr/bin/pane-endpoint.js', () => ({ createProductionPaneEndpointPorts: () => ({}) }));
-vi.mock('../herdr/pane-endpoint.js', () => ({ handleRemotePaneRequest: async () => ({ version: 1, op: 'list', page: { version: 1, rows: boundary.rows.filter(row => row.target?.coreId === 'core-local'), complete: true, next: null } }) }));
+vi.mock('../herdr/pane-endpoint.js', () => ({ handleRemotePaneRequest: async () => ({ version: 1, op: 'list', page: { version: 1, rows: boundary.rows.filter(row => row.target?.coreId === 'core-local'), complete: boundary.localComplete, next: null } }) }));
 vi.mock('../herdr/pane-transport.js', () => ({ createPaneRemoteRequest: () => boundary.remote }));
 vi.mock('../../../herdr/src/panes/auxiliary.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../../../herdr/src/panes/auxiliary.js')>();
@@ -43,7 +45,7 @@ const resources: { root: string; runtime: PaneRuntime }[] = [];
 afterEach(async () => { for (const ports of productionPorts.splice(0)) await ports.dispose(); for (const { root, runtime } of resources.splice(0)) { await runtime.dispose(); await rm(root, { recursive: true, force: true }); } vi.restoreAllMocks(); vi.clearAllMocks(); });
 async function fixture(spaces: HerdrConfig['spaces'] = []) {
   const base = join(paths.scratch('worktree', process.cwd()), 'pane-runtime-state'); await mkdir(base, { recursive: true }); const root = await mkdtemp(join(base, 'f-'));
-  boundary.title = 'Example'; boundary.rows = []; boundary.terminals.clear(); boundary.app = {}; boundary.layout = { spaces: [] }; boundary.remote.mockImplementation(async (_machine, request) => {
+  boundary.title = 'Example'; boundary.rows = []; boundary.localComplete = true; boundary.terminals.clear(); boundary.app = {}; boundary.layout = { spaces: [] }; boundary.remote.mockImplementation(async (_machine, request) => {
     if (request.op !== 'list') throw new Error('Unexpected remote effect');
     return { version: 1, op: 'list', page: { version: 1, rows: boundary.rows.filter(row => row.target?.coreId === _machine.coreId), complete: true, next: null } };
   });
@@ -101,6 +103,77 @@ function sessionRow(generation = 'gen-1'): Extract<PaneAgentRow, { unavailableRe
   return { sessionId: 'session-1' as never, generation: generation as never, target, name: 'Builder', status: 'working', updatedAt: 1, machineKey: 'core-remote', unavailableReason: null, children: [], consoles: [],
     owner: { sessionId: 'session-1' as never, generation: generation as never, terminal: { coreId: 'core-remote' as never, terminalId: 'execution' as never, address: 'core-remote/execution' as never, socket: '/owned/remote.sock', sessionNamespace: 'fixture' }, cwd: '/home/example', sessionFile: null, name: 'Builder' } };
 }
+function nativeAgent() {
+  const target = parsePaneTarget({ ...sessionRow().target, coreId: 'core-local', address: 'core-local/execution', alias: null, machineId: null });
+  return parsePanePresentation({ ...presentation('native-agent'), mode: 'native', role: 'agent', target, launch: 'acknowledged' });
+}
+async function recordExitedWriter(root: string, target: PanePresentation['target']) {
+  // Use a real process that has already exited, not a mock liveness response.
+  const pid = Number(execFileSync(process.execPath, ['-p', 'process.pid'], { encoding: 'utf8' }));
+  await writePrivateJson(join(root, 'herdr', 'feed-writers', `${target.sessionId}.json`), { pid, startIdentity: 'exited-writer', generation: target.generation });
+}
+
+test.each(['live shell', 'finished terminal', 'missing terminal'] as const)('an exited agent retires its native presentation with a %s', async exit => {
+  const { root, runtime, hc } = await fixture();
+  const p = nativeAgent(), { target } = p;
+  const live = facts(p);
+  boundary.localComplete = exit === 'live shell';
+  if (exit === 'live shell') {
+    await recordExitedWriter(root, target);
+  } else if (exit === 'finished terminal') {
+    const terminal: TerminalSummary = { ...live.terminal, state: 'finished', exitCode: 0, reason: 'exited', finishedAt: 20 };
+    boundary.facts.mockResolvedValue({ ...live, terminal });
+    boundary.terminals.set(target.terminalId, terminal);
+  } else {
+    const missing = new HerdrError('not_found', 'Terminal is missing');
+    boundary.facts.mockRejectedValue(missing);
+    vi.mocked(hc.get).mockRejectedValue(missing);
+  }
+  await runtime.store.update(state => ({ ...state, presentations: [p] }));
+  const service = runtime.createService();
+  await service.reconcile();
+  expect(await service.request({ version: 1, op: 'snapshot', operationId: 'after-agent-exit' })).toMatchObject({ kind: 'snapshot', presentations: [], rows: [] });
+  expect((await runtime.store.read()).presentations).toEqual([]);
+  expect(hc.kill).not.toHaveBeenCalled();
+  expect(hc.rm).not.toHaveBeenCalled();
+});
+
+test.each(['live writer', 'different writer generation', 'unavailable terminal'] as const)('an inventory gap retains a native agent with a %s', async evidence => {
+  const { root, runtime, hc } = await fixture();
+  const p = nativeAgent();
+  boundary.localComplete = false;
+  if (evidence === 'unavailable terminal') {
+    const unavailable = new HerdrError('unreachable', 'Source unavailable');
+    boundary.facts.mockRejectedValue(unavailable);
+    vi.mocked(hc.get).mockRejectedValue(unavailable);
+  } else if (evidence === 'live writer') {
+    await writePrivateJson(join(root, 'herdr', 'feed-writers', `${p.target.sessionId}.json`), { pid: process.pid, startIdentity: processStartTime(process.pid), generation: p.target.generation });
+  } else {
+    await recordExitedWriter(root, { ...p.target, generation: 'previous-generation' as never });
+  }
+  await runtime.store.update(state => ({ ...state, presentations: [p] }));
+  await runtime.createService().reconcile();
+  expect((await runtime.store.read()).presentations).toEqual([p]);
+});
+
+test('a move retains the native agent until its home leaves the source', async () => {
+  const { root, runtime } = await fixture();
+  const p = nativeAgent();
+  await recordExitedWriter(root, p.target);
+  await runtime.store.update(state => ({ ...state, presentations: [p] }));
+  const db = openDb(join(root, 'spider.db'));
+  try {
+    db.exec('CREATE TABLE session_homes (session_id TEXT PRIMARY KEY, machine_id TEXT, epoch INTEGER, state TEXT)');
+    db.prepare("INSERT INTO session_homes VALUES (?, 'laptop', 1, 'moving')").run(p.target.sessionId);
+    const service = runtime.createService();
+    await service.reconcile();
+    expect((await runtime.store.read()).presentations).toEqual([p]);
+    db.prepare("UPDATE session_homes SET machine_id='build-box', epoch=2, state='running' WHERE session_id=?").run(p.target.sessionId);
+    await service.reconcile();
+    expect((await runtime.store.read()).presentations).toEqual([]);
+  } finally { db.close(); }
+});
+
 test('a discovered remote session without a slot opens in its configured space', async () => {
   const { runtime, hc } = await fixture([{ name: 'Work', sessions: [{ name: 'Builder' }] }]); installPlacementApp(); boundary.rows = [sessionRow()];
   const service = runtime.createService(); await service.reconcile();

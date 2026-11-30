@@ -265,7 +265,7 @@ it("keeps agents command handlers local to each pi activation across UI remounts
   // Factories were registered in child mode, so no organism hooks can make model
   // calls. UI mounting itself is parent-only and must be tested in parent mode.
   vi.stubEnv("PI_SUBAGENT_CHILD", "0");
-  const ui = () => ({ setWidget() {}, custom: async () => {}, notify: vi.fn() });
+  const ui = () => ({ setWidget() {}, custom: vi.fn(async () => {}), notify: vi.fn() });
   const ctx = (id: string, view: ReturnType<typeof ui>) => ({ cwd: scratch, hasUI: true,
     sessionManager: { getSessionId: () => id, getEntries: () => [], getBranch: () => [] }, ui: view });
   const oldView = ui(); const newView = ui(); const otherView = ui();
@@ -274,9 +274,9 @@ it("keeps agents command handlers local to each pi activation across UI remounts
   await second.emit("session_start", ctx("second", otherView));
   first.commands.get("agents")?.handler("", {});
   second.commands.get("agents")?.handler("", {});
-  expect(oldView.notify).not.toHaveBeenCalled();
-  expect(newView.notify).toHaveBeenCalledWith("No active spider agents", "info");
-  expect(otherView.notify).toHaveBeenCalledWith("No active spider agents", "info");
+  expect(oldView.custom).not.toHaveBeenCalled();
+  expect(newView.custom).toHaveBeenCalledTimes(1);
+  expect(otherView.custom).toHaveBeenCalledTimes(1);
 });
 
 it("model tool cannot provision or mutate home", () => {

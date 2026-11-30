@@ -1,64 +1,79 @@
-import { visibleWidth, type Component, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
+import { visibleWidth, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
 import type { ThemeAdapter } from "../agents/types.js";
 import { icon } from "../icons.js";
 
 export type DockLink = { id: "decisions" | "status"; label: string; shortcutHint?: string; open(): void };
 type PaintedLink = { link: DockLink; text: string; width: number };
-const GAP = "    ";
+type Density = "original" | "full" | "age" | "tiny" | "decision";
 
-export class DecisionLinks implements Component {
-  private hits: { link: DockLink; x: number; y: number; end: number }[] = [];
+export class DecisionLinks {
+  private hits: { link: DockLink; x: number; end: number }[] = [];
   private pressed: DockLink["id"] | undefined;
 
-  constructor(private readonly theme: ThemeAdapter, private readonly links: () => readonly DockLink[]) {}
+  constructor(private readonly theme: ThemeAdapter) {}
 
   invalidate(): void { this.hits = []; this.pressed = undefined; }
 
-  private paint(link: DockLink): PaintedLink {
+  private paint(link: DockLink, density: Density): PaintedLink {
     const { theme } = this;
     const glyph = icon(theme.iconStyle, link.id === "status" ? "status" : "decision");
-    const ageAt = link.id === "status" ? link.label.indexOf(" · ") : -1;
-    const name = ageAt < 0 ? link.label : link.label.slice(0, ageAt);
-    const text = theme.fg(link.id === "decisions" ? "accent" : "muted", `${glyph} ${name}`) +
-      (ageAt < 0 ? "" : theme.fg("dim", link.label.slice(ageAt)));
+    const tiny = density === "tiny" || density === "decision";
+    let label = link.label;
+    let suffix = "";
+    if (link.id === "decisions") {
+      if (density !== "original") label = label.replace(/^(\d+) open (decisions?)$/u, "$1 $2");
+      if (tiny) label = label.replace(/^(\d+) decisions?$/u, "$1");
+    } else {
+      const ageAt = label.indexOf(" · ");
+      if (ageAt >= 0) {
+        const age = label.slice(ageAt + 3);
+        if (density === "age") label = age;
+        else if (tiny) label = age === "just now" ? "now" : age.replace(/ ago$/u, "");
+        else { suffix = label.slice(ageAt); label = label.slice(0, ageAt); }
+      }
+    }
+    const text = theme.fg(link.id === "decisions" ? "accent" : "muted", `${glyph} ${label}`) +
+      (suffix ? theme.fg("dim", suffix) : "");
     return { link, text, width: visibleWidth(text) };
   }
 
-  /** The overflow row, if present, is part of the same local mouse rectangle. */
-  render(width: number, overflow?: string): string[] {
+  /** Return right-aligned links, compressing them before asking the dock for more room. */
+  layout(width: number, links: readonly DockLink[], beside?: number): { x: number; text: string } | undefined {
     this.hits = [];
-    const links = this.links();
     const decision = links.find(link => link.id === "decisions");
     const status = links.find(link => link.id === "status");
-    const picked = [decision, status].flatMap(link => link ? [this.paint(link)] : []);
-    const total = () => picked.reduce((sum, item) => sum + item.width, 0) + GAP.length * Math.max(0, picked.length - 1);
-    const available = overflow === undefined ? width : width - visibleWidth(overflow) - 2;
-    if (total() > available && status) picked.pop();
-    if (!picked.length) return overflow === undefined ? [] : [overflow];
-    if (total() > width) return overflow === undefined ? [] : [overflow];
-    const shared = overflow !== undefined && total() <= available;
-    const y = overflow !== undefined && !shared ? 1 : 0;
-    const room = shared ? available : width;
-    for (const item of picked) {
-      if (!item.link.shortcutHint) continue;
-      const hint = this.theme.fg("dim", ` (${item.link.shortcutHint})`);
-      const size = visibleWidth(hint);
-      if (total() + size <= room) { item.text += hint; item.width += size; }
+    const levels: Density[] = beside === undefined ? ["original", "decision"] : ["full", "age", "tiny", "decision"];
+    const room = beside === undefined ? width : width - beside;
+    for (const density of levels) {
+      const kept = [decision, density === "decision" ? undefined : status];
+      const painted = kept.flatMap(link => link ? [this.paint(link, beside === undefined ? "original" : density)] : []);
+      if (!painted.length) continue;
+      const gap = density === "age" || density === "tiny" ? "   " : "    ";
+      const total = () => painted.reduce((sum, item) => sum + item.width, 0) + gap.length * (painted.length - 1);
+      const limit = density === "decision" ? width : room;
+      if (total() > limit) continue;
+      for (const item of painted) {
+        if (!item.link.shortcutHint) continue;
+        const hint = this.theme.fg("dim", ` (${item.link.shortcutHint})`);
+        const size = visibleWidth(hint);
+        // A hint must never displace the summary or force its own link row.
+        if (total() + size <= room) { item.text += hint; item.width += size; }
+      }
+      const x = width - total();
+      let left = x;
+      for (const { link, width: size } of painted) {
+        this.hits.push({ link, x: left, end: left + size });
+        left += size + gap.length;
+      }
+      return { x, text: painted.map(item => item.text).join(gap) };
     }
-    let x = width - total();
-    for (const { link, width: size } of picked) {
-      this.hits.push({ link, x, y, end: x + size });
-      x += size + GAP.length;
-    }
-    const leading = shared ? overflow! : "";
-    const row = leading + " ".repeat(this.hits[0]!.x - visibleWidth(leading)) + picked.map(({ text }) => text).join(GAP);
-    return y ? [overflow!, row] : [row];
+    return;
   }
 
   handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
     if (event.type === "press") this.pressed = undefined;
     if (event.button !== "left" || event.shift || event.alt || event.ctrl) return;
-    const hit = this.hits.find(hit => hit.y === event.y && event.x >= hit.x && event.x < hit.end);
+    const hit = this.hits.find(hit => event.y === 0 && event.x >= hit.x && event.x < hit.end);
     if (event.type === "press" && hit) { this.pressed = hit.link.id; return { handled: true }; }
     if (event.type === "click") {
       const pressed = this.pressed;

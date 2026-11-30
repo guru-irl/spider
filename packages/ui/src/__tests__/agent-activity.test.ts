@@ -22,8 +22,9 @@ function surfaces(runId: string, status: RunRow["status"], now: number, style = 
   try {
     const [agent] = store.snapshot();
     const width = 100;
-    return [new AgentFooter(store, style, { now: () => now }).render(width)[0],
-      new AgentList(store, style, { now: () => now }).render(width)[0],
+    const dock = new AgentFooter(store, style, { now: () => now }).render(width);
+    expect(dock).toHaveLength(status === "running" ? 1 : 0);
+    return [...dock, new AgentList(store, style, { now: () => now }).render(width)[0],
       renderGridCell(style, { agent, width, height: 2, pinned: false, focused: false, now })[0]];
   } finally { store.stop(); }
 }

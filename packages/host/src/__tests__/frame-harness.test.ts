@@ -5,7 +5,7 @@
 import { afterAll, describe, expect, it } from "vitest";
 import { openDb, migrate, appendRunEvent, type Db } from "@spider/db-core";
 import { scratchDbPath, cleanupScratch } from "@spider/db-core/testutil";
-import { AgentStore, AgentFooter, AgentDetail, renderGridCell, type ThemeAdapter } from "@spider/ui";
+import { AgentStore, AgentFooter, AgentsTable, AgentDetail, renderGridCell, type ThemeAdapter } from "@spider/ui";
 import { createRunSource } from "../agents/run-source";
 
 const ANSI = /\x1b\[[0-9;]*m/g;
@@ -29,10 +29,8 @@ describe("TUI frame-snapshot harness (store -> footer render)", () => {
     store.start();
 
     const footer = new AgentFooter(store, idTheme);
-    const frame = (): string => {
-      footer.invalidate(); // render() caches per width; force a rebuild each call
-      return strip(footer.render(120).join("\n"));
-    };
+    const table = new AgentsTable(store, { theme: idTheme, height: () => 10, drill() {}, close() {}, requestRender() {} });
+    const frame = (): string => strip(footer.render(120).join("\n"));
     const cell = (): string => {
       const agent = store.snapshot().find((a) => a.runId === runId);
       expect(agent).toBeDefined();
@@ -67,9 +65,8 @@ describe("TUI frame-snapshot harness (store -> footer render)", () => {
     appendRunEvent(db, { runId, sessionId, ts: now + 10, type: "status", summary: "done" });
 
     const doneFrame = frame();
-    // (b) terminal frame keeps the name (agent stays during the retention window)
-    expect(doneFrame).toContain("scout-alpha");
-    expect(doneFrame.length).toBeGreaterThan(0);
+    expect(doneFrame).toBe("");
+    expect(table.render(120).join("\n")).toMatch(/✓ +scout +scout-alpha/u);
 
     store.stop();
   });

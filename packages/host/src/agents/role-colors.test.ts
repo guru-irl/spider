@@ -1,6 +1,6 @@
 import { Theme } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
-import { AgentDetail, AgentFooter, AgentList, AgentStore, renderAgentStatus, renderGridCell, type AgentSnapshot, type RunEvent, type RunRow } from "@spider/ui";
+import { AgentDetail, AgentFooter, AgentList, AgentStore, AgentsTable, renderAgentStatus, renderGridCell, type AgentSnapshot, type RunEvent, type RunRow } from "@spider/ui";
 import { describe, expect, it } from "vitest";
 import glass from "../../../herdr/assets/themes/dracula-plus-glass.json" with { type: "json" };
 import { piTheme } from "./theme-adapter.js";
@@ -29,13 +29,14 @@ function storeFor(a: AgentSnapshot): AgentStore {
 function views(a: AgentSnapshot, mode: "truecolor" | "256color" = "truecolor", accent = "#82aaff") {
   const t = theme(mode, accent), store = storeFor(a), now = 301000;
   const footer = new AgentFooter(store, t, { now: () => now }).render(180)[0]!;
+  const table = new AgentsTable(store, { theme: t, height: () => 10, now: () => now, drill() {}, close() {}, requestRender() {} }).render(180);
   const list = new AgentList(store, t, { now: () => now }).render(180)[0]!;
   const grid = renderGridCell(t, { agent: a, width: 180, height: 2, focused: false, pinned: false, now });
   const detail = new AgentDetail(a.runId, t, { viewport: () => ({ safeHeight: 18 }), requestRender: () => {}, now: () => now });
   detail.update({ kind: "loaded", run: a, events: [] });
   const details = detail.render(180);
   store.stop(); detail.dispose();
-  return { footer, list, grid, details };
+  return { footer, table, list, grid, details };
 }
 
 describe("agent role presentation", () => {
@@ -52,7 +53,7 @@ describe("agent role presentation", () => {
     ["#c792ea", "planner", "130;170;255"],
     ["#ff92df", "watcher", "130;170;255"],
     ["#d6acff", "bespoke", "130;170;255"],
-  ])("renders %s accent for %s across the dock, selector, grid, detail, and cards", (accent, role, rgb) => {
+  ])("renders %s accent for %s across the dock, table, grid, detail, and cards", (accent, role, rgb) => {
     const a = snapshot(role);
     const rendered = views(a, "truecolor", accent);
     const cardColors: Record<string, string> = { ...colors, accent };
@@ -61,7 +62,7 @@ describe("agent role presentation", () => {
     const title = renderSpiderCall({ action: "run" }, pi, { titleDetails: [{ text: role, agent: true }] }).render(180);
     const done = renderSubagentDone({ details: { agent: role, name: "raven", status: "done" } }, {}, pi).render(180);
     const label = new RegExp(`\\x1b\\[38;2;${rgb}m(?:\\x1b\\[[0-9;]*m)*${role}`);
-    for (const lines of [[rendered.footer], [rendered.list], rendered.grid, rendered.details, result, title, done]) {
+    for (const lines of [[rendered.footer], [rendered.list], rendered.table, rendered.grid, rendered.details, result, title, done]) {
       expect(lines.some(line => label.test(line))).toBe(true);
     }
   });
@@ -97,7 +98,7 @@ describe("agent role presentation", () => {
   it("puts the italic role before the bold name and removes activity from the footer", () => {
     const { footer, list } = views(snapshot("reviewer"));
     const plain = stripTerminalSequences(footer);
-    expect(plain).toMatch(/reviewer raven · 27 turns · 5m1s +fixture · high$/);
+    expect(plain).toMatch(/reviewer raven · 27 turns · 5m1s$/);
     expect(plain).not.toContain("private output");
     expect(footer).toMatch(/\x1b\[3m[^]*reviewer[^]*\x1b\[23m/u);
     expect(footer).toMatch(/\x1b\[1m[^]*raven[^]*\x1b\[22m/u);
@@ -142,7 +143,10 @@ describe("agent role presentation", () => {
     ("keeps the %s status color independently of the reviewer role", (status, rgb) => {
       const a = snapshot("reviewer", status);
       const result = views(a);
-      for (const row of [result.footer, result.list, result.grid[0], result.details[0]]) expect(row).toContain(`\x1b[38;2;${rgb}m`);
-      expect(result.footer).toContain("\x1b[38;2;255;184;108m");
+      expect(result.footer).toBeUndefined();
+      for (const row of [result.table.find(line => line.includes("raven")), result.list, result.grid[0], result.details[0]]) {
+        expect(row).toContain(`\x1b[38;2;${rgb}m`);
+      }
+      expect(result.table.find(line => line.includes("raven"))).toContain("\x1b[38;2;255;184;108m");
     });
 });

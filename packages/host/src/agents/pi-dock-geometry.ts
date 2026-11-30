@@ -8,7 +8,7 @@ export const GEOMETRY_WAITING = "Waiting for a measured frame";
 
 export interface DockGeometryAdapter {
   read(): DockGeometry;
-  track(component: Component): () => void;
+  track(component: Component, kind?: "detail" | "table"): () => void;
   isTop(component: Component): boolean;
   onChange(fn: () => void): () => void;
   retire(): void;
@@ -134,7 +134,7 @@ export function installPiDockGeometry(tui: TUI, piVersion?: string): DockGeometr
   if (!shape) return inert("Incompatible pi layout");
 
   const listeners = new Set<() => void>();
-  const tracked = new Set<Component>();
+  const tracked = new Map<Component, "detail" | "table">();
   const restore: (() => void)[] = [];
   let disposed = false;
   let retired = false;
@@ -275,8 +275,8 @@ export function installPiDockGeometry(tui: TUI, piVersion?: string): DockGeometr
         : unavailable("Incompatible overlay stack");
       if (raw.mode === "regular" && entries && foreignVisible(entries)) next = unavailable("Another overlay owns the terminal");
       publish(next, width, height);
-      const agentsVisible = entries?.some(({ entry, visible }) => visible && tracked.has(entry.component)) ?? false;
-      if (raw.mode === "regular" && next.kind === "ready" && agentsVisible) {
+      const detailVisible = entries?.some(({ entry, visible }) => visible && tracked.get(entry.component) === "detail");
+      if (raw.mode === "regular" && next.kind === "ready" && detailVisible) {
         if (next.frameRows === 0) {
           if (Array.isArray(raw.renderedOverlayLayouts)) raw.renderedOverlayLayouts = [];
           return lines;
@@ -321,9 +321,9 @@ export function installPiDockGeometry(tui: TUI, piVersion?: string): DockGeometr
       if (measuredColumns !== raw.terminal.columns || measuredRows !== raw.terminal.rows) return unavailable(GEOMETRY_WAITING);
       return geometry;
     },
-    track(component) {
+    track(component, kind = "detail") {
       if (inactive()) return () => {};
-      tracked.add(component); ownership(stackEntries());
+      tracked.set(component, kind); ownership(stackEntries());
       return () => { if (tracked.delete(component) && !inactive()) ownership(stackEntries()); };
     },
     isTop(component) {

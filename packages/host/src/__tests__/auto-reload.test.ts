@@ -166,7 +166,7 @@ it("waits for the real /todos overlay until the user closes it", async () => {
   expect(reload).toHaveBeenCalledOnce();
 });
 
-it("waits for the real /agents selector until escape closes it", async () => {
+it("waits for the real /agents table until escape closes it", async () => {
   const { commands, hooks } = hostForCommand({ piVersion: "1.2.0" });
   const cwd = hostDirectory();
   const { db } = openSessionRunDb(cwd, "agents-overlay");

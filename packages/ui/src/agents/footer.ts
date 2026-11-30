@@ -1,10 +1,8 @@
 import { truncateToWidth, visibleWidth, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { DecisionLinks, type DockLink } from "../decisions/links.js";
-import { icon } from "../icons.js";
 import type { Component } from "../component";
-import { buildFooterModel, orderFooterAgents } from "./footer-model";
 import { diffLines, hasChanges } from "./diff";
-import { agentGlyph, renderAgentStatus, renderRoleAccent } from "./types";
+import { agentGlyph, isAgentActive, renderAgentStatus, renderRoleAccent, renderRoleLabel } from "./types";
 import type { AgentSnapshot, ThemeAdapter } from "./types";
 import type { AgentStore } from "./store";
 
@@ -25,158 +23,145 @@ export function shortModel(m?: string | null, modelName?: ThemeAdapter["modelNam
 
 /** Shared one-line summary with a single leading activity or status mark. */
 export function formatAgentLine(t: ThemeAdapter, a: AgentSnapshot, width: number, now: number): string {
-  const ital = (s: string) => (t.italic ? t.italic(s) : s);
-  const elapsedMs = a.startedAt === undefined ? 0 : (a.endedAt ?? now) - a.startedAt;
   const turns = a.stepCount === 1 ? "1 turn" : `${a.stepCount} turns`;
   const model = shortModel(a.model, t.modelName);
   const sep = t.fg("dim", "·");
   const parts = [
-    ital(renderRoleAccent(t, a.role ?? a.agent, a.role ?? a.agent)),
+    renderRoleLabel(t, a.role ?? a.agent),
     t.fg("toolTitle", t.bold(a.name)),
   ];
   if (model !== "—") parts.push(sep, t.fg("muted", model));
   if (a.thinking) parts.push(sep, t.fg("dim", a.thinking));
-  parts.push(sep, t.fg("dim", turns), sep, t.fg("muted", formatDuration(elapsedMs)));
+  parts.push(sep, t.fg("dim", turns), sep, t.fg("muted", agentElapsed(a, now)));
   return truncateToWidth(`${renderAgentStatus(t, a, now)} ${parts.join(" ")}`, width, "…");
 }
 
+const GAP = "   ";
+
+export function agentElapsed(agent: AgentSnapshot, now: number): string {
+  const { startedAt, endedAt } = agent;
+  if (startedAt === undefined) return formatDuration(0);
+  return formatDuration((endedAt ?? (isAgentActive(agent.status) ? now : startedAt)) - startedAt);
+}
+
+function singleAgent(theme: ThemeAdapter, agent: AgentSnapshot, now: number): string[] {
+  const role = renderRoleLabel(theme, agent.role ?? agent.agent);
+  const name = theme.fg("toolTitle", theme.bold(agent.name));
+  const base = `${renderAgentStatus(theme, agent, now)} ${role} ${name}`;
+  const sep = theme.fg("dim", " · ");
+  const turns = theme.fg("dim", `${agent.stepCount} turn${agent.stepCount === 1 ? "" : "s"}`);
+  const elapsed = theme.fg("muted", agentElapsed(agent, now));
+  return [base + sep + turns + sep + elapsed, base + sep + elapsed, base];
+}
+
+function agentGroups(theme: ThemeAdapter, agents: AgentSnapshot[], now: number): string[] {
+  const byRole = new Map<string, AgentSnapshot[]>();
+  for (const agent of agents) {
+    const role = agent.role ?? agent.agent;
+    const group = byRole.get(role);
+    if (group) group.push(agent);
+    else byRole.set(role, [agent]);
+  }
+  const rank = (role: string) => role === "reviewer" ? 0 : role === "worker" ? 1 : 2;
+  const groups = [...byRole].sort(([a, first], [b, second]) => second.length - first.length || rank(a) - rank(b) || a.localeCompare(b));
+  const shown = groups.slice(0, 2);
+  if (groups.length > 2) shown.push(["other", groups.slice(2).flatMap(([, group]) => group)]);
+  return shown.map(([role, members]) => {
+    const running = members.find(agent => agent.status === "running");
+    const mark = running ? renderAgentStatus(theme, { ...running, role }, now) : renderRoleAccent(theme, role, agentGlyph(theme));
+    const label = `${members.length} ${role}${members.length === 1 ? "" : "s"}`;
+    return `${mark} ${renderRoleLabel(theme, role, label)}`;
+  });
+}
+
+type FooterOptions = {
+  now?: () => number;
+  decisionLinks?: () => readonly DockLink[];
+  showAgents?: boolean;
+  openAgents?: () => void;
+};
+
 export class AgentFooter implements Component {
-  private theme: ThemeAdapter;
-  private maxVisible: number;
-  private now: () => number;
+  private readonly now: () => number;
+  private readonly links: DecisionLinks;
   private cachedWidth?: number;
   private cachedLines: string[] = [];
-  private offset = 0;
-  private lastSelectedRunId?: string;
-  private readonly links: DecisionLinks | undefined;
-  private readonly linksSource: (() => readonly DockLink[]) | undefined;
-  private readonly showAgents: boolean;
-  private frameLinks: readonly DockLink[] = [];
-  private linkStart: number | undefined;
-  private agentRows = 0;
-  private visibleCapacity = 0;
+  private linkRow = 0;
+  private agentEnd = 0;
+  private pressed = false;
 
-  constructor(private store: AgentStore, theme: ThemeAdapter,
-    opts: { maxVisible?: number; now?: () => number; decisionLinks?: () => readonly DockLink[]; showAgents?: boolean } = {}) {
-    this.theme = theme;
-    this.maxVisible = Math.max(2, Math.min(3, opts.maxVisible ?? 3));
+  constructor(private readonly store: AgentStore, private readonly theme: ThemeAdapter, private readonly opts: FooterOptions = {}) {
     this.now = opts.now ?? Date.now;
-    this.showAgents = opts.showAgents !== false;
-    this.linksSource = opts.decisionLinks;
-    if (opts.decisionLinks) this.links = new DecisionLinks(theme, () => this.frameLinks);
-  }
-
-  private agentLine(a: AgentSnapshot, width: number, selecting: boolean, selected?: string): string {
-    const t = this.theme;
-    const now = this.now();
-    const cursor = selecting ? (a.runId === selected ? t.fg("accent", `${icon(t.iconStyle, "select")} `) : "  ") : "";
-    const role = renderRoleAccent(t, a.role ?? a.agent, a.role ?? a.agent);
-    const pin = this.store.isPinned(a.runId) ? t.fg("warning", ` ${icon(t.iconStyle, "pin")}`) : "";
-    const base = `${cursor}${renderAgentStatus(t, a, now)} ${t.italic ? t.italic(role) : role} ${t.fg("toolTitle", t.bold(a.name))}${pin}`;
-    const sep = t.fg("dim", " · ");
-    const turns = `${sep}${t.fg("dim", a.stepCount === 1 ? "1 turn" : `${a.stepCount} turns`)}`;
-    const elapsed = `${sep}${t.fg("muted", formatDuration(a.startedAt === undefined ? 0 : (a.endedAt ?? now) - a.startedAt))}`;
-    const label = shortModel(a.model, t.modelName);
-    const model = label === "—" ? "" : t.fg("muted", label);
-    const thinking = a.thinking ? (model ? sep : "") + t.fg("dim", a.thinking) : "";
-    let left = base + turns + elapsed;
-    let right = model + thinking;
-    const fits = () => visibleWidth(left) + (right ? 1 + visibleWidth(right) : 0) <= width;
-    if (!fits()) left = base + elapsed;
-    if (!fits()) left = base;
-    if (!fits()) right = model;
-    if (!fits()) right = truncateToWidth(model, Math.max(0, width - visibleWidth(base) - 1), "…");
-    if (!right) return truncateToWidth(left, width, "…");
-    return left + " ".repeat(Math.max(1, width - visibleWidth(left) - visibleWidth(right))) + right;
+    this.links = new DecisionLinks(theme);
   }
 
   handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    if (event.type === "press") this.pressed = false;
     if (event.x < 0 || event.y < 0 || event.x >= event.width || event.y >= event.height) return;
-    if (event.type !== "wheel") {
-      if (this.linkStart === undefined || this.store.isSelecting()) return;
-      return this.links?.handleMouse({ ...event, y: event.y - this.linkStart, height: event.height - this.linkStart });
+    const link = this.links.handleMouse({ ...event, y: event.y - this.linkRow });
+    if (link) return link;
+    const open = this.opts.openAgents;
+    if (!open || event.button !== "left" || event.shift || event.alt || event.ctrl) return;
+    const hit = event.y === 0 && event.x < this.agentEnd;
+    if (event.type === "press" && hit) { this.pressed = true; return { handled: true }; }
+    if (event.type === "click") {
+      const pressed = this.pressed;
+      this.pressed = false;
+      if (pressed && hit) { open(); return { handled: true }; }
     }
-    if (!event.wheelDelta || event.y >= this.agentRows) return;
-    const count = this.store.snapshot().length;
-    if (!this.visibleCapacity || count <= this.visibleCapacity) return;
-    const limit = count - this.visibleCapacity;
-    const previous = this.offset;
-    this.offset = Math.max(0, Math.min(limit, this.offset + event.wheelDelta));
-    return { handled: true, render: this.offset !== previous };
+    return;
   }
 
   private build(width: number): string[] {
-    const agents = this.showAgents ? this.store.snapshot() : [];
-    this.linkStart = undefined;
-    this.frameLinks = this.linksSource?.() ?? [];
-    const selecting = this.store.isSelecting();
-    const linkRow = !selecting && this.frameLinks.length > 0 ? this.links : undefined;
-    if (!linkRow) this.links?.invalidate();
-    if (agents.length === 0) {
-      this.offset = 0; this.lastSelectedRunId = undefined;
-      this.agentRows = this.visibleCapacity = 0;
-      if (!linkRow) return [];
-      this.linkStart = 0;
-      return linkRow.render(width);
+    this.linkRow = 0;
+    this.agentEnd = 0;
+    const agents = this.opts.showAgents === false ? [] : this.store.snapshot().filter(agent => isAgentActive(agent.status));
+    const links = this.opts.decisionLinks?.() ?? [];
+    if (!agents.length) {
+      const link = this.links.layout(width, links);
+      return link ? [" ".repeat(link.x) + link.text] : [];
     }
-    // With links, exactly three agents also need the overflow row. With no links
-    // keep the existing three-agent dock, and retain the picker row while selecting.
-    const maxRows = this.frameLinks.length > 0 ? 2 : this.maxVisible;
-    const visibleCount = agents.length > maxRows ? Math.min(2, this.maxVisible - 1) : maxRows;
-    this.visibleCapacity = visibleCount;
-    this.offset = Math.max(0, Math.min(this.offset, Math.max(0, agents.length - visibleCount)));
-    const selected = this.store.selectedRunId();
-    if (selected !== this.lastSelectedRunId && selected) {
-      const index = orderFooterAgents(agents).findIndex(a => a.runId === selected);
-      if (index >= 0 && index < this.offset) this.offset = index;
-      else if (index >= this.offset + visibleCount) this.offset = index - visibleCount + 1;
+
+    const now = this.now();
+    const candidates = agents.length === 1 ? singleAgent(this.theme, agents[0]!, now) : undefined;
+    const groups = candidates ? [] : agentGroups(this.theme, agents, now);
+    const base = candidates ? candidates[2]! : groups.join(GAP);
+    const link = this.links.layout(width, links, visibleWidth(base) + GAP.length);
+    const room = link ? link.x - GAP.length : width;
+    let summary = candidates?.find(text => visibleWidth(text) <= room);
+    if (!candidates) {
+      while (groups.length > 1 && visibleWidth(groups.join(GAP)) > room) groups.pop();
+      summary = groups.join(GAP);
     }
-    this.lastSelectedRunId = selected;
-    const model = buildFooterModel(agents, visibleCount, this.offset);
-    const lines = model.visible.map((a) => this.agentLine(a, width, selecting, selected));
-    if (model.overflow && selecting) {
-      const direction = this.offset + visibleCount < agents.length ? "arrowDown" : "arrowUp";
-      const index = selected ? orderFooterAgents(agents).findIndex(a => a.runId === selected) : -1;
-      const left = this.theme.fg("muted", `${icon(this.theme.iconStyle, direction)} view more`)
-        + (index < 0 ? "" : this.theme.fg("muted", " ") + this.theme.fg("dim", "·")
-          + this.theme.fg("muted", ` ${index + 1}/${agents.length}`));
-      const right = `${agents.length} subagents`;
-      const padding = " ".repeat(Math.max(1, width - visibleWidth(left) - visibleWidth(right)));
-      lines.push(truncateToWidth(left + this.theme.fg("muted", padding + right), width, "…"));
-    } else if (model.overflow) {
-      const overflow = truncateToWidth(this.theme.fg("muted", `${agentGlyph(this.theme)} +${model.overflow.hidden} more`), width, "…");
-      this.agentRows = lines.length + 1;
-      if (linkRow) {
-        this.linkStart = lines.length;
-        lines.push(...linkRow.render(width, overflow));
-      } else lines.push(overflow);
-      return lines;
-    }
-    this.agentRows = lines.length;
-    if (linkRow) {
-      this.linkStart = lines.length;
-      lines.push(...linkRow.render(width));
-    }
-    return lines.map((l) => (visibleWidth(l) > width ? truncateToWidth(l, width, "…") : l));
+    summary ??= base;
+    const fits = !link || visibleWidth(summary) <= room;
+    const left = truncateToWidth(summary, width, "…");
+    this.agentEnd = visibleWidth(left);
+    if (!link) return [left];
+    if (fits) return [left + " ".repeat(link.x - this.agentEnd) + link.text];
+    this.linkRow = 1;
+    return [left, " ".repeat(link.x) + link.text];
   }
 
   hasVisibleChange(width: number): boolean {
     const next = this.build(width);
-    const d = diffLines(this.cachedLines, next);
-    const changed = this.cachedWidth !== width || hasChanges(d);
+    const changed = this.cachedWidth !== width || hasChanges(diffLines(this.cachedLines, next));
     this.cachedLines = next;
     this.cachedWidth = width;
     return changed;
   }
 
   render(width: number): string[] {
-    // Always rebuild: the activity mark and elapsed time are time-derived, and pi may re-create the
-    // widget instance (e.g. after an overlay closes) — a cached short-circuit would
-    // then freeze the animation permanently. Rebuilding a few lines each paint is cheap.
     this.cachedLines = this.build(width);
     this.cachedWidth = width;
     return this.cachedLines;
   }
 
-  invalidate(): void { this.cachedWidth = undefined; this.cachedLines = []; this.links?.invalidate(); }
+  invalidate(): void {
+    this.cachedWidth = undefined;
+    this.cachedLines = [];
+    this.agentEnd = 0;
+    this.pressed = false;
+    this.links.invalidate();
+  }
 }

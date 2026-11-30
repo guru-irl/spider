@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import type { Writable } from 'node:stream';
-import * as paneLease from '../../../host/src/herdr/pane-lease.js';
+import { CONSOLE_BINDING_WRITER } from '../../../host/src/herdr/pane-lease.js';
 import { openRetainedConsole } from './console-view-fixture.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { mkdir, writeFile } from 'node:fs/promises';
@@ -78,10 +78,7 @@ const pauseBindingWrite = String.raw`
 }
 `;
 async function writeViewBinding(node: string, file: string, bytes: Buffer, observe?: () => Promise<void>): Promise<void> {
-  // The regression also runs against the base, which uses hc.fileWrite.
-  const writer: unknown = Reflect.get(paneLease, 'CONSOLE_BINDING_WRITER');
-  if (typeof writer !== 'string') throw new Error('Missing console binding writer');
-  const child = spawn(node, ['-e', (observe ? pauseBindingWrite : '') + writer, dirname(dirname(dirname(file))), file],
+  const child = spawn(node, ['-e', (observe ? pauseBindingWrite : '') + CONSOLE_BINDING_WRITER, dirname(dirname(dirname(file))), file],
     { stdio: ['pipe', 'pipe', 'pipe', 'pipe'] });
   const release = child.stdio[3] as Writable;
   let error = '';
@@ -109,9 +106,16 @@ it('creates one named, labelled remote console under parallel command launches',
   const { h, launch, remoteConsoles } = await fixture(); const module = api();
   const stale = withStaleConsoleSnapshots(h.hc);
   let firstAddress: TerminalAddress | undefined, bindingWrites = 0;
+  let firstLeaseFile: unknown;
   let outcome: 'continued' | 'finished' | undefined;
   const duringSecondWrite = async (on: MachineName, file: string, write: (observe?: () => Promise<void>) => Promise<void>) => {
-    if (++bindingWrites !== 2) return write();
+    if (++bindingWrites === 1) {
+      await write();
+      firstLeaseFile = parseRuntimePublication(await h.hc.fileRead(on, file)).file;
+      expect(firstLeaseFile).toBe(join(dirname(file), 'fixture-display-lease.json'));
+      return;
+    }
+    if (bindingWrites !== 2) return write();
     const socket = connect(h.remoteSocket);
     let output = '';
     let ready!: (started: boolean) => void, observed!: (result: 'continued' | 'finished') => void;
@@ -128,6 +132,7 @@ it('creates one named, labelled remote console under parallel command launches',
     try {
       expect(await started, 'the first console printed its title').toBe(true);
       await write(async () => {
+        expect(parseRuntimePublication(await h.hc.fileRead(on, file))).toMatchObject({ file: firstLeaseFile });
         // A new title proves the runtime passed its lease check after the pause.
         const metadataFile = join(dirname(file), 'console.json');
         const metadata = await h.hc.fileRead(on, metadataFile);

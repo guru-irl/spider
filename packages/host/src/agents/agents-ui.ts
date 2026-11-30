@@ -166,6 +166,7 @@ export function installAgentsUI(pi: HostPi, ctx: { ui: AgentsHostUi }, deps: Dep
               runId: id as RunId, cwd: host.cwd, ownerName: host.ownerName, source: transcript, readRun, subscribeFacts: fn => store.onChange(fn),
               readNotices: () => isCurrent() ? source.listNotices(id) : [],
               message: deps.actions && (text => deps.actions!.message(id, text)), kill: deps.actions?.kill,
+              notify: text => ctx.ui.notify(text, "error"),
               isCurrent, iconStyle: deps.iconStyle, spiderGlyphs: deps.spiderGlyphs,
               back() {
                 if (directId) close();

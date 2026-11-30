@@ -266,19 +266,7 @@ jobs:
           printf '%s' "$SELECTION" | base64 --decode | gzip -d > .spider/scratch/test-results/test-selection.json
 
       - name: Prepare schema 14 compatibility source
-        run: |
-          archive_repo="$PWD/.spider/scratch/roam-v14-git"
-          source="$PWD/.spider/scratch/roam-v14-source"
-          mkdir -p "$archive_repo" "$source"
-          git init -q "$archive_repo"
-          git -C "$archive_repo" remote add origin "$(git remote get-url origin)"
-          (
-            cd "$archive_repo"
-            git fetch --depth=1 --no-tags origin 62f020da4ba6af7d4712ec601bb98aad1080b20c
-            git archive 62f020da4ba6af7d4712ec601bb98aad1080b20c packages/db-core/package.json packages/db-core/src | tar -xf - -C "$source"
-          )
-          echo "ROAM_V14_SOURCE=$source" >> "$GITHUB_ENV"
-          echo "ROAM_V14_REQUIRED=1" >> "$GITHUB_ENV"
+        run: bash scripts/ci/roam-v14-source.sh
 
       - name: Test selected group
         run: |

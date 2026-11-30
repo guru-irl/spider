@@ -39,10 +39,14 @@ describe('schema 14 compatibility test setup', () => {
     const prepare = step(job, 'Prepare schema 14 compatibility source');
     expect(prepare).toBeDefined();
     expect(job.steps.indexOf(prepare)).toBeLessThan(job.steps.indexOf(step(job, testStep)));
-    expect(prepare.run).toContain('git fetch --depth=1 --no-tags origin 62f020da4ba6af7d4712ec601bb98aad1080b20c');
-    expect(prepare.run).toContain('git archive 62f020da4ba6af7d4712ec601bb98aad1080b20c packages/db-core/package.json packages/db-core/src');
-    expect(prepare.run).toContain('echo "ROAM_V14_SOURCE=$source" >> "$GITHUB_ENV"');
-    expect(prepare.run).toContain('echo "ROAM_V14_REQUIRED=1" >> "$GITHUB_ENV"');
+    expect(prepare.run).toBe('bash scripts/ci/roam-v14-source.sh');
+  });
+
+  it('sets pipefail and exports the required source variables', () => {
+    const script = readFileSync(join(process.cwd(), 'scripts/ci/roam-v14-source.sh'), 'utf8');
+    expect(script).toMatch(/\bset -euo pipefail\b/);
+    expect(script).toContain('ROAM_V14_SOURCE=');
+    expect(script).toContain('ROAM_V14_REQUIRED=1');
   });
 });
 

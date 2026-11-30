@@ -4,10 +4,12 @@ import { BAND_GLYPHS, foregroundFromBackground, icon, reopenBackground, type Ico
 import type { InputBandHost } from "./index.js";
 
 const LEGACY_PATCH = Symbol.for("spider.pending.bands");
-const PREVIOUS_PATCH = Symbol.for("spider.pending.bands.v2");
-const PATCH = Symbol.for("spider.pending.bands.v3");
+const V2_PATCH = Symbol.for("spider.pending.bands.v2");
+const V3_PATCH = Symbol.for("spider.pending.bands.v3");
+const PATCH = Symbol.for("spider.pending.bands.v4");
 type Options = { theme: () => Theme; iconStyle: () => IconStyle };
-type Slot = { options?: Options };
+type LegacySlot = { options?: Options };
+type Slot = { active?: { options: Options; decorate: (mode: PendingMode) => void } };
 type PendingMode = {
   updatePendingMessagesDisplay: () => void;
   getAllQueuedMessages: () => { steering: string[]; followUp: string[] };
@@ -15,8 +17,9 @@ type PendingMode = {
   pendingMessagesContainer: { children: Component[] };
   pendingBashComponents: Component[];
   [PATCH]?: Slot;
-  [PREVIOUS_PATCH]?: Slot;
-  [LEGACY_PATCH]?: Slot;
+  [V3_PATCH]?: LegacySlot;
+  [V2_PATCH]?: LegacySlot;
+  [LEGACY_PATCH]?: LegacySlot;
 };
 
 // Pi has no extension hook for the queue display. Call its private update first,
@@ -26,7 +29,7 @@ export function installPendingBands(host: InputBandHost, theme: () => Theme, ico
   if (!prototype || typeof prototype.updatePendingMessagesDisplay !== "function" || !host.Spacer || !host.TruncatedText) return () => {};
   if (!Object.hasOwn(prototype, PATCH)) {
     const update = prototype.updatePendingMessagesDisplay;
-    const olderSlots = [prototype[PREVIOUS_PATCH], prototype[LEGACY_PATCH]].filter((old): old is Slot => !!old);
+    const olderSlots = [prototype[V3_PATCH], prototype[V2_PATCH], prototype[LEGACY_PATCH]].filter((old): old is LegacySlot => !!old);
     const slot: Slot = {};
     Object.defineProperty(prototype, PATCH, { value: slot });
     prototype.updatePendingMessagesDisplay = function (this: PendingMode) {
@@ -35,10 +38,19 @@ export function installPendingBands(host: InputBandHost, theme: () => Theme, ico
       const previous = olderSlots.map(old => old.options);
       for (const old of olderSlots) old.options = undefined;
       try { update.call(this); } finally { olderSlots.forEach((old, i) => { old.options = previous[i]; }); }
-      if (!slot.options || typeof this.getAllQueuedMessages !== "function" || typeof this.handleDequeue !== "function") return;
-      const container = this.pendingMessagesContainer;
-      const bash = this.pendingBashComponents;
-      const queued = this.getAllQueuedMessages();
+      slot.active?.decorate(this);
+    };
+  }
+  const slot = prototype[PATCH]!;
+  // The wrapper lives for the process. Reload must replace its code as well
+  // as its theme options, even when the patch key stays the same.
+  const active: NonNullable<Slot["active"]> = {
+    options: { theme, iconStyle },
+    decorate(mode) {
+      if (typeof mode.getAllQueuedMessages !== "function" || typeof mode.handleDequeue !== "function") return;
+      const container = mode.pendingMessagesContainer;
+      const bash = mode.pendingBashComponents;
+      const queued = mode.getAllQueuedMessages();
       if (!container || !Array.isArray(container.children) || !Array.isArray(bash) ||
           !Array.isArray(queued?.steering) || !Array.isArray(queued?.followUp)) return;
       const messages = [...queued.steering.map(text => ({ label: "Steering: ", text })),
@@ -58,7 +70,7 @@ export function installPendingBands(host: InputBandHost, theme: () => Theme, ico
           typeof row.text !== "string" || stripTerminalSequences(row.text) !== stripTerminalSequences(messages[i].label + messages[i].text);
       })) return;
       const decoration = (width: number) => {
-        const opts = slot.options;
+        const opts = slot.active?.options;
         const current = opts?.theme();
         const bg = current?.getBgAnsi("userMessageBg");
         const ink = bg && foregroundFromBackground(bg);
@@ -82,7 +94,7 @@ export function installPendingBands(host: InputBandHost, theme: () => Theme, ico
             if (!decoration(event.width) || event.button !== "left" || event.shift || event.alt || event.ctrl) return undefined;
             if (event.type === "press") return { handled: true };
             if (event.type !== "click") return undefined;
-            this.handleDequeue();
+            mode.handleDequeue();
             return { handled: true };
           },
           render(width) {
@@ -102,10 +114,8 @@ export function installPendingBands(host: InputBandHost, theme: () => Theme, ico
           },
         };
       });
-    };
-  }
-  const slot = prototype[PATCH]!;
-  const options = { theme, iconStyle };
-  slot.options = options;
-  return () => { if (slot.options === options) slot.options = undefined; };
+    },
+  };
+  slot.active = active;
+  return () => { if (slot.active === active) slot.active = undefined; };
 }

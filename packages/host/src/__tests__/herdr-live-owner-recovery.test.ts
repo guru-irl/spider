@@ -11,7 +11,8 @@ import { setupSpaces, readCutoverRecovery, recordSessionMove } from '../../../he
 import { readJournal, saveJournal } from '../../../herdr/src/setup/backup.js';
 import { setupHerdr, rollbackHerdr } from '../../../herdr/src/setup/installer.js';
 import { processStartTime } from '../../../subagents/src/process-identity.js';
-import { cleanup, fixture } from './herdr-setup-fixture.js';
+import { cleanup } from './herdr-setup-fixture.js';
+import { focusedSetupFixture } from './herdr-setup-focused-fixture.js';
 
 vi.mock('node:child_process', async importOriginal => {
   const actual = await importOriginal<typeof import('node:child_process')>();
@@ -20,7 +21,7 @@ vi.mock('node:child_process', async importOriginal => {
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); vi.restoreAllMocks(); });
 
 test('a reconciled setup does not repeat the initial app selection', async () => {
-  const f = await fixture(), script = join(f.h.root, 'app-selection.mjs'), log = join(f.h.root, 'app-selection-log');
+  const f = await focusedSetupFixture(), script = join(f.h.root, 'app-selection.mjs'), log = join(f.h.root, 'app-selection-log');
   const source = await readFile(script, 'utf8');
   const selectionBranch = "else if (a[0] === 'do' && ['layout.switch', 'app.theme'].includes(a[1])) {";
   expect(source).toContain(selectionBranch);
@@ -34,7 +35,7 @@ test('a reconciled setup does not repeat the initial app selection', async () =>
 }, 60000);
 
 test('setup preflight adopts a live replacement terminal without retiring or relaunching it', async () => {
-  const f = await fixture(); await setupHerdr(f.request, f.parts);
+  const f = await focusedSetupFixture(); await setupHerdr(f.request, f.parts);
   const root = join(f.request.config.globalRoot, 'herdr'), file = join(f.h.directories.agent, 'sessions/session-one.jsonl'), id = 'session-one', address = f.h.owner!.terminal.address;
   await writeFile(file, JSON.stringify({ type: 'session', id, cwd: f.h.root }) + '\n');
   f.request.config.spaces = [{ name: 'Group', sessions: [{ file }] }]; f.request.config.layout = 'panes';
@@ -74,7 +75,7 @@ test('setup preflight adopts a live replacement terminal without retiring or rel
 }, 60000);
 
 test('setup accepts a fresh new feed generation for the same live terminal and process', async () => {
-  const f = await fixture(), root = join(f.request.config.globalRoot, 'herdr');
+  const f = await focusedSetupFixture(), root = join(f.request.config.globalRoot, 'herdr');
   const file = join(f.h.directories.agent, 'sessions/session-one.jsonl'), id = 'session-one', address = f.h.owner!.terminal.address;
   await writeFile(file, JSON.stringify({ type: 'session', id, cwd: f.h.root }) + '\n');
   f.request.config.spaces = [{ name: 'Group', sessions: [{ file }] }]; f.request.config.layout = 'panes';

@@ -31,7 +31,7 @@ afterEach(async () => {
 });
 type Launch = AgentConsoleLaunch;
 function api() { return { ...consoleModule, ensureAgentConsole: openRetainedConsole }; }
-async function fixture(mode: 'fake' | 'hc' = 'fake', coreTransport: 'process' | 'socket' = 'process') {
+async function fixture(mode: 'fake' | 'hc' = 'fake', coreTransport: 'process' | 'socket' = mode === 'fake' ? 'socket' : 'process') {
   if (mode !== 'fake' && coreTransport === 'socket') throw new Error('Socket transport requires fake cores');
   const h = await createHerdrHarness(mode);
   const restore = coreTransport === 'socket' ? installFastCoreTransport(h) : undefined;

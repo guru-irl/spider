@@ -14,7 +14,7 @@ vi.mock('node:child_process', async importOriginal => {
   return { ...actual, execFileSync: (...args: Parameters<typeof actual.execFileSync>) => args[0] === 'ps' && args[1]?.[0] === '-U' ? '' : actual.execFileSync(...args) };
 });
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); vi.restoreAllMocks(); });
-const fullFixture = (requireAppBackup = false) => focusedSetupFixture({ coreTransport: 'process' }, requireAppBackup);
+const fullFixture = (requireAppBackup = false) => focusedSetupFixture(undefined, requireAppBackup);
 
 test('app selections are backed up before commands and restored by rollback', async () => {
   const f = await fullFixture(true);

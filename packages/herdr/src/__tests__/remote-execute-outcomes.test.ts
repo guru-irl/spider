@@ -13,14 +13,14 @@ import type { RemoteExecuteRequest, MachineName, JobHandle } from '../contracts.
 
 describe('remote result adapter', () => {
   it('Escape mid-batch cancels the current job and starts no later entry', async () => {
-    const { f, ctx } = await fixture(); const abort = new AbortController();
+    const { f, ctx } = await fixture('fake', 'socket'); const abort = new AbortController();
     const result = await runBatch({ on: 'remote.invalid', commands: [{ language: 'javascript', code: "console.log('started'); setInterval(()=>console.log('still running'),100)" }, { language: 'javascript', code: "console.log('must not run')" }] }, { ...ctx, signal: abort.signal, onPartial: text => { if (text.includes('started')) abort.abort(); } });
     expect(result.details).toHaveLength(1); expect(result.details[0]).toMatchObject({ outcome: 'aborted', exitCode: 137, aborted: true, timedOut: false });
     expect(result.isError).toBe(true); expect(f.started).toHaveLength(1); expect(f.cancellations[0].reason).toBe('abort');
     expect(f.consumed).toEqual([f.started[0].id]);
   }, 20000);
   it('foreground capture-cap cancels, while background capture-cap retains exact durable bytes', async () => {
-    const { h, f, request } = await fixture(); f.ports.hardCapBytes = 1024;
+    const { h, f, request } = await fixture('fake', 'socket'); f.ports.hardCapBytes = 1024;
     await expect(executeRemote(request("process.stdout.write('x'.repeat(8192));setInterval(()=>{},1000)"), f.ports)).rejects.toMatchObject({ code: 'output-cap-exceeded' });
     expect(f.cancellations).toHaveLength(1);
     const result = await executeRemote(request("process.stdout.write('y'.repeat(8192));process.exitCode=23", { background: true }), f.ports);
@@ -55,7 +55,7 @@ describe('remote result adapter', () => {
     } finally { await f.close(); expect(await f.h.remainingOwnedResources()).toEqual([]); }
   }, 20000);
   it('remote previews contain only payload streams and retain the existing host scrub and text cap', async () => {
-    const { f, ctx } = await fixture(); const token = 'ghp_' + 'A'.repeat(36); const previews: { text: string; at: number }[] = [];
+    const { f, ctx } = await fixture('fake', 'socket'); const token = 'ghp_' + 'A'.repeat(36); const previews: { text: string; at: number }[] = [];
     // Stamp each preview when it arrives, before the scrub. On a loaded runner one scrub can take several
     // milliseconds longer than the next, and a stamp taken after it shrinks the gap the throttle left.
     const result = await runExec({ on: 'remote.invalid', language: 'javascript', code: `console.log(${JSON.stringify(token)});let n=0;const t=setInterval(()=>{console.log('visible '+n+' '+ 'x'.repeat(3000));if(++n===8)clearInterval(t)},120)` }, { ...ctx, onPartial: text => { const at = Date.now(); previews.push({ text: processToolContent(text, { secretScrub: true, injectionScan: false }).content, at }); } });
@@ -66,6 +66,6 @@ describe('remote result adapter', () => {
     expect(safeText).not.toContain(token); expect(safeText).toContain('visible'); expect(Buffer.byteLength(result.text)).toBeLessThanOrEqual(10000); expect(f.consumed).toHaveLength(1);
   }, 20000);
   it('exports the same injected-port registered exec, exec_file and batch acceptance scenario', async () => {
-    const h = await createOwnedRemoteHarness(); await acceptanceC(h);
+    const h = await createOwnedRemoteHarness('fake', 'socket'); await acceptanceC(h);
   }, 30000);
 });

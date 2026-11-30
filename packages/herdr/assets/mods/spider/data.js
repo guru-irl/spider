@@ -362,8 +362,17 @@ export function pressDockButton(layout, spaceId, button, { shared, setShared, ru
   if (dock.hidden) run('layout.show', { id: 'panel' });
 }
 
+export const SPACE_NOTIFICATION_DISMISSED_KEY = 'spider.notifications.dismissed';
+
+export function spaceNotificationDismissals(stored, additions = []) {
+  const previous = Array.isArray(stored) ? stored.slice(-DISMISSED_LIMIT).filter(key => typeof key === 'string') : [];
+  const keys = new Set(previous);
+  for (const key of additions) { keys.delete(key); keys.add(key); }
+  return new Set([...keys].slice(-DISMISSED_LIMIT));
+}
+
 /** Phase 4 contains no legacy notices or inferred statuses from runs. */
-export function projectSpaceNotifications({ feeds, space, scope, now, read, errors, seen }) {
+export function projectSpaceNotifications({ feeds, space, scope, now, read, errors, seen, dismissed }) {
   const rows = [], counts = { all: 0, decisions: 0, status: 0 };
   if (read !== 'ready') return { health: read, rows, counts };
   let stale = false;
@@ -374,14 +383,20 @@ export function projectSpaceNotifications({ feeds, space, scope, now, read, erro
     const { openDecisions, decision, status } = feed.needs, { sessionId } = feed;
     const identity = { sessionId, name: nameOf(feed), labels };
     if (openDecisions > 0) {
-      rows.push({ kind: 'decisions', key: JSON.stringify(['decision', sessionId, decision?.id ?? null]), ...identity,
-        action: `is waiting on ${plural(openDecisions, 'decision')}`, detail: decision?.preview ?? null, at: decision?.at ?? null });
-      counts.decisions += openDecisions;
+      const key = JSON.stringify(['decision', sessionId, decision?.id ?? null]);
+      if (!dismissed?.has(key)) {
+        rows.push({ kind: 'decisions', key, ...identity,
+          action: `is waiting on ${plural(openDecisions, 'decision')}`, detail: decision?.preview ?? null, at: decision?.at ?? null });
+        counts.decisions += openDecisions;
+      }
     }
     if (status) {
-      rows.push({ kind: 'status', key: JSON.stringify(['status', sessionId, status.at]), ...identity, at: status.at,
-        action: 'posted a status update', detail: status.headline, unread: status.at > (seen?.get(sessionId) ?? -1) });
-      counts.status++;
+      const key = JSON.stringify(['status', sessionId, status.at]);
+      if (!dismissed?.has(key)) {
+        rows.push({ kind: 'status', key, ...identity, at: status.at,
+          action: 'posted a status update', detail: status.headline, unread: status.at > (seen?.get(sessionId) ?? -1) });
+        counts.status++;
+      }
     }
   }
   rows.sort((a, b) => (b.at ?? -1) - (a.at ?? -1) || compare(a.key, b.key));

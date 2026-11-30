@@ -205,13 +205,13 @@ Use `/memory` to read notes and `/agents` to inspect child runs. Before non-triv
 | `/bind <path>` | Bind the session to a worktree. |
 | `/exec-enforce on\|off` | Change bash enforcement in local config for this worktree only. With no argument, report its current state. |
 | `/todos` | Open the live todo overlay. |
-| `/agents`, `alt+shift+up` | Open the run selector. `Enter` opens details. Press `k` twice to confirm killing a run. |
+| `/agents`, `alt+shift+up` | Open the full-screen Agents table. Select a row with `↑` or `↓`, then press `Enter` for details. In the detail view, press `k` twice to stop the run. |
 
 Use `/loop [5m|1h] <prompt>` to check external work immediately and at a fixed interval. Without an interval, the loop runs at the agent's own pace. `/loop` lists triggers and usage. `/loop stop` stops the default `loop` and `wakeup`. `/loop stop <name>` stops one name, and `/loop stop all` stops all names. Other words after `/loop stop` form a stop request or usage error, not a prompt.
 
 Loops and wakeups require a persistent top-level session. They survive `/reload` and same-session resume, but new sessions and forks start empty. Nothing fires while closed or asleep. Missed one-shot and cron triggers fire once, late. Intervals resume from their anchor without catch-up. Do not poll subagents with loops, because completion notices arrive on their own. See [Loops and scheduled wakeups](guide/loop-and-schedule.md) for parameters and trigger behavior.
 
-Set `ui.footer=false` to turn off the agents widget and run selector starting with the next session. This does not turn off the usage footer. The [usage footer](guide/usage.md) shows context percentage and window size, session credits, the billing month as a whole percentage, and cache-hit rate as `CH`. It also shows input, output, cache-read, and cache-write tokens. Middle dots separate the fields. The usage guide covers the local ledger, account counter, collection health, and doctor diagnostics.
+The agent dock shows one active run by name or groups multiple active runs by role. Click the summary to open the Agents table. `ui.footer=false` hides the summary starting with the next session. It does not turn off the table, decision and status links, or the usage footer. The [usage footer](guide/usage.md) shows context percentage and window size, session credits, the billing month as a whole percentage, and cache-hit rate as `CH`. It also shows input, output, cache-read, and cache-write tokens. Middle dots separate the fields. The usage guide covers the local ledger, account counter, collection health, and doctor diagnostics.
 
 ### Dashboard
 

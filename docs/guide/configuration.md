@@ -186,7 +186,7 @@ The live footer shows corrected credits without basis markers, then the billing 
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `ui.footer` | `true` | Footer and run selector. Takes effect next session. |
+| `ui.footer` | `true` | Agent summary above the editor. Takes effect next session. |
 | `ui.accent` | unset | Global-only default. Set a `/color` palette ID, such as `pink` or `spider-blue`, by hand. If unset, the default is Spider blue. |
 | `ui.inputBand` | `true` | Draw the editor strip and sent-message caret. If another extension owns the editor slot, Pi keeps that editor. Changes apply after `/reload`. |
 | `ui.icons` | `"text"` | `"text"` uses monochrome Unicode. `"nerd"` uses Nerd Font glyphs. |

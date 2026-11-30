@@ -1,13 +1,27 @@
-import { afterEach, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, expect, it } from "vitest";
 import { provisionIntercomEnrollment } from "../intercom-enrollment";
 import { createIntercomRegistry } from "../intercom-registry";
 import { removePairMachineRoute } from "../intercom-pair-resources";
 import { scenario, cleanupPairScenarios } from "./intercom-pair-fixture";
-afterEach(cleanupPairScenarios);
 const A = "00000000-0000-4000-8000-000000000002", B = "00000000-0000-4000-8000-000000000003";
-async function enrolled() {
+let fixture: Awaited<ReturnType<typeof scenario>>;
+let record: NonNullable<Awaited<ReturnType<ReturnType<typeof createIntercomRegistry>["get"]>>>;
+let initialCalls: string[], initialMachines: Array<Record<string, unknown>>;
+beforeAll(async () => {
   const f = await scenario(); expect((await provisionIntercomEnrollment(f.request, f.enrollment)).code).toBe(0);
-  const record = (await createIntercomRegistry(f.source.globalRoot).get("pair-1"))!;
+  fixture = f;
+  record = (await createIntercomRegistry(fixture.source.globalRoot).get("pair-1"))!;
+  initialCalls = [...fixture.calls];
+  initialMachines = structuredClone(fixture.machines());
+});
+beforeEach(() => {
+  fixture.calls.splice(0, fixture.calls.length, ...initialCalls);
+  fixture.machines().splice(0, fixture.machines().length, ...structuredClone(initialMachines));
+  fixture.terminals([]);
+});
+afterAll(cleanupPairScenarios);
+async function enrolled() {
+  const f = fixture;
   return { f, pair: record.pair as Parameters<typeof removePairMachineRoute>[0], resources: record.resources!, run: f.locals.get(A)!.run };
 }
 it.each([[false, true], [true, false]])("requires both B closure=%s and key removal=%s before consulting hc", async (hostClosed, keyRemoved) => {

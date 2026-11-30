@@ -14,7 +14,7 @@ export function cleanTargetLabel(value: unknown): string | undefined {
 }
 
 /** A display-only lookup. Routing and message payloads still use the original target. */
-export function registerIntercomSessionNames(pi: Pick<ExtensionAPI, "events" | "on">): SessionTargetName {
+export function registerIntercomSessionNames(events: ExtensionAPI["events"]): { lookup: SessionTargetName; dispose(): void } {
   const roster = new Map<string, SessionInfo>();
   let channel: IntercomExtensionChannel | undefined;
   let loading: Map<string, SessionInfo | undefined> | undefined;
@@ -50,13 +50,15 @@ export function registerIntercomSessionNames(pi: Pick<ExtensionAPI, "events" | "
       }
     },
   };
-  const off = pi.events.on(INTERCOM_EXTENSION_REGISTRY_READY_EVENT, () => pi.events.emit(INTERCOM_EXTENSION_REGISTER_EVENT, registration));
-  pi.on("session_shutdown", () => { off(); reset(); channel = undefined; });
-  return target => {
-    try {
-      const session = resolveSessionTarget(target.trim(), [...roster.values()]);
-      if (!session?.name || session.runtimeFallbackAlias) return undefined;
-      return cleanTargetLabel(session.name);
-    } catch { return undefined; } // Ambiguous or invalid targets keep the original label.
+  const off = events.on(INTERCOM_EXTENSION_REGISTRY_READY_EVENT, () => events.emit(INTERCOM_EXTENSION_REGISTER_EVENT, registration));
+  return {
+    lookup(target) {
+      try {
+        const session = resolveSessionTarget(target.trim(), [...roster.values()]);
+        if (!session?.name || session.runtimeFallbackAlias) return undefined;
+        return cleanTargetLabel(session.name);
+      } catch { return undefined; } // Ambiguous or invalid targets keep the original label.
+    },
+    dispose() { off(); reset(); channel = undefined; },
   };
 }

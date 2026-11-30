@@ -85,7 +85,7 @@ function displayFixture() {
     pill: (label = 'laptop', feedback: object | null = null) => machinePill({ label, known: true }, palette, 'CaskaydiaCove Nerd Font', {
       header: { address: 't1', labels }, pane: 'p1', host: { shared: (key: string) => key.startsWith('spider.agent-roam:') ? feedback : shared(key) },
     }) as Element,
-    sidebar: (compact = false) => agentRows.renderMoveRow(shared(progress.MOVE_DISPLAYS_KEY).s1, palette, compact) as Element,
+    sidebar: (compact = false, width = compact ? 120 : 268) => agentRows.renderMoveRow(shared(progress.MOVE_DISPLAYS_KEY).s1, palette, compact, width) as Element,
   };
 }
 
@@ -108,6 +108,29 @@ it.each([
     ? '✓ Stopping' : current === '◆ Stopping' ? '◆ Stopping' : '◇ Stopping');
   expect(elements(card).some(el => el.styles.frames)).toBe(false);
   expect([lines, text(h.pill()), text(h.sidebar())].flat().join(' ')).not.toMatch(/s1|opaque-request|opaque-move/);
+});
+
+it.each([
+  ['preparing', '◆ Preparing', 'mark-moving', 'Marking the session as moving'],
+  ['starting', '◆ Starting', 'commit-home', 'Saving the new session location'],
+  ['starting', '◆ Starting', 'start-destination', 'Opening pi on build-box'],
+  ['starting', '◆ Starting', 'confirm', 'Opening pi on build-box'],
+])('shows step detail in %s only when the code is known', async (phase, phaseLine, step, detail) => {
+  const h = displayFixture(); await h.observe({ phase, step, stepStartedAt: updatedAt - 1000 });
+  const lines = text(h.toast());
+  expect(lines[lines.indexOf(phaseLine) + 1]).toBe(detail);
+  expect(text(h.toast(185))).toContain(detail);
+  expect(text(h.sidebar())).toContain(detail);
+  expect(text(h.sidebar(false, 155))).not.toContain(detail);
+  expect(node(h.sidebar(true), 'spider-move-status').styles.tooltip?.[0]).toContain(detail);
+  expect(text(h.pill())).not.toContain(detail);
+});
+
+it('does not expose an unknown step code or add a line for it', async () => {
+  const h = displayFixture();
+  await h.observe({ step: 'future-step-code', stepStartedAt: updatedAt - 1000 });
+  expect(text(h.toast())).toEqual(['Moving spiderman', '12 s', '×', 'laptop → build-box', '✓ Preparing', '✓ Stopping', '◆ Copying', '◇ Starting']);
+  expect(text(h.sidebar())).toEqual(['spiderman', '◆', 'Copying · 12 s']);
 });
 
 it('holds the last elapsed value at 10 seconds without a move heartbeat', async () => {

@@ -289,9 +289,73 @@ test('projection refresh uses a bounded snapshot and retains last verified data 
     exec: vi.fn(async (_node: string, args: string[], options: any) => { expect(options.timeout).toBe(5000); const req = JSON.parse(args.at(-1)!); expect(req.op).toBe('snapshot');
       if (failures) throw new Error('offline'); return { code: 0, stdout: JSON.stringify({ version: 1, kind: 'snapshot', presentations: [presentation], targetFacts: keyed(facts()) }) }; }) };
   const context: any = { notify: vi.fn(), spawn(fn: Function) { const job = Promise.resolve().then(() => fn(context)); jobs.push(job); return job; }, timer: { every(_ms: number, fn: Function) { tick = fn; return { cancel: vi.fn() }; } } };
-  const view: any = {}; m.initPaneHeaderProjection(view, context, host); await jobs[0];
-  expect(view.machineSnapshot.presentations[0].id).toBe('pres-1');
-  failures = true; tick!(context); await jobs.at(-1);
-  expect(view.machineSnapshot.presentations[0].id).toBe('pres-1');
-  m.closePaneHeaderProjection(view);
+  vi.useFakeTimers({ toFake: ['Date'] });
+  try {
+    const view: any = {}; m.initPaneHeaderProjection(view, context, host); await jobs[0];
+    expect(view.machineSnapshot.presentations[0].id).toBe('pres-1');
+    vi.setSystemTime(Date.now() + 60_000);
+    failures = true; tick!(context); await jobs.at(-1);
+    expect(host.exec).toHaveBeenCalledTimes(2);
+    expect(view.machineSnapshot.presentations[0].id).toBe('pres-1');
+    failures = false; view.machineSnapshot = null;
+    vi.setSystemTime(Date.now() + 60_000);
+    tick!(context); await jobs.at(-1);
+    expect(host.exec).toHaveBeenCalledTimes(3);
+    expect(view.machineSnapshot.presentations[0].id).toBe('pres-1');
+    m.closePaneHeaderProjection(view);
+  } finally { vi.useRealTimers(); }
+});
+
+const snapshotHost = () => ({ checking: () => false, appHome: () => '/fixture/app',
+  readTextFile: async () => JSON.stringify({ version: 1, nodePath: '/fixture/node', cliPath: '/fixture/cli.mjs' }),
+  exec: vi.fn(async () => ({ code: 0, stdout: JSON.stringify({ version: 1, kind: 'snapshot', presentations: [presentation], targetFacts: keyed(facts()) }) })) });
+const snapshotContext = (jobs: Promise<any>[], ticks: Function[]) => {
+  const context: any = { notify: vi.fn(), spawn(fn: Function) { const job = Promise.resolve().then(() => fn(context)); jobs.push(job); return job; },
+    timer: { every(_ms: number, fn: Function) { ticks.push(fn); return { cancel: vi.fn() }; } } };
+  return context;
+};
+
+test('pane headers share one snapshot process instead of starting one each', async () => {
+  const m = machine(); const jobs: Promise<any>[] = []; const host: any = snapshotHost(); const context = snapshotContext(jobs, []);
+  const views: any[] = [{}, {}, {}];
+  for (const view of views) m.initPaneHeaderProjection(view, context, host);
+  await Promise.all(jobs);
+  expect(host.exec).toHaveBeenCalledTimes(1);
+  for (const view of views) expect(view.machineSnapshot.presentations[0].id).toBe('pres-1');
+  for (const view of views) m.closePaneHeaderProjection(view);
+});
+
+test('a header refresh reuses a recent shared snapshot and asks again once it is stale', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  try {
+    const m = machine(); const jobs: Promise<any>[] = []; const ticks: Function[] = []; const host: any = snapshotHost(); const context = snapshotContext(jobs, ticks);
+    const first: any = {}, second: any = {};
+    m.initPaneHeaderProjection(first, context, host); m.initPaneHeaderProjection(second, context, host);
+    await Promise.all(jobs);
+    expect(host.exec).toHaveBeenCalledTimes(1);
+    vi.setSystemTime(Date.now() + 1000);
+    for (const tick of ticks) tick(context);
+    await Promise.all(jobs);
+    expect(host.exec).toHaveBeenCalledTimes(1);
+    vi.setSystemTime(Date.now() + 10_000);
+    for (const tick of ticks) tick(context);
+    await Promise.all(jobs);
+    expect(host.exec).toHaveBeenCalledTimes(2);
+    expect(second.machineSnapshot.presentations[0].id).toBe('pres-1');
+  } finally { vi.useRealTimers(); }
+});
+
+test('a header snapshot is not reused after the clock steps backwards', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  try {
+    const m = machine(); const jobs: Promise<any>[] = []; const ticks: Function[] = []; const host: any = snapshotHost(); const context = snapshotContext(jobs, ticks);
+    const view: any = {}; m.initPaneHeaderProjection(view, context, host);
+    await Promise.all(jobs);
+    expect(host.exec).toHaveBeenCalledTimes(1);
+    vi.setSystemTime(Date.now() - 60_000);
+    for (const tick of ticks) tick(context);
+    await Promise.all(jobs);
+    expect(host.exec).toHaveBeenCalledTimes(2);
+    m.closePaneHeaderProjection(view);
+  } finally { vi.useRealTimers(); }
 });

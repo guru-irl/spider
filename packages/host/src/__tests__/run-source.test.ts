@@ -17,20 +17,20 @@ describe("createRunSource", () => {
     expect(src.getRun("r1")?.status).toBe("running");
   });
 
-  it("returns database ids in timestamp then id order", () => {
+  it("reads timing and notices without repeating prose or reading another session's events", () => {
     const db = openDb(scratchDbPath("runsrc-events")); opened.push(db); migrate(db, "project");
-    appendRunEvent(db, { runId: "run", sessionId: "s", ts: 20, type: "message", summary: "later" });
-    appendRunEvent(db, { runId: "run", sessionId: "s", ts: 10, type: "message", summary: "same" });
-    appendRunEvent(db, { runId: "run", sessionId: "s", ts: 10, type: "message", summary: "same" });
+    appendRunEvent(db, { runId: "run", sessionId: "s", ts: 20, type: "message", summary: "missing timing" });
+    appendRunEvent(db, { runId: "run", sessionId: "s", ts: 10, type: "message", summary: "saved prose", payload: { durationMs: 200 } });
+    appendRunEvent(db, { runId: "run", sessionId: "s", ts: 10, type: "warning", summary: "queued steer" });
+    appendRunEvent(db, { runId: "run", sessionId: "other", ts: 10, type: "warning", summary: "unowned notice" });
     db.prepare("UPDATE run_events SET payload = ? WHERE run_id = ? AND ts = ?").run("{bad json", "run", 20);
-    const source = createRunSource(db, "s");
-    const events = source.listEvents!("run");
-    expect(events.map(event => event.ts)).toEqual([10, 10, 20]);
-    expect(events.every(event => typeof event.id === "number" && Number.isInteger(event.id))).toBe(true);
-    expect(new Set(events.map(event => event.id)).size).toBe(3);
-    expect(events[0]!.id).toBeLessThan(events[1]!.id);
-    expect(source.listEvents!("run").map(event => event.id)).toEqual(events.map(event => event.id));
-    expect(events[2]!.payload).toBeUndefined();
+    expect(createRunSource(db, "s").listNotices("run")).toEqual(["response time 200ms", "warning: queued steer"]);
+  });
+
+  it("keeps the most recent 20 recorded notices in event order", () => {
+    const db = openDb(scratchDbPath("runsrc-bounded")); opened.push(db); migrate(db, "project");
+    for (let i = 0; i < 25; i++) appendRunEvent(db, { runId: "run", sessionId: "s", ts: i, type: "handoff", summary: `step ${i}` });
+    expect(createRunSource(db, "s").listNotices("run")).toEqual(Array.from({ length: 20 }, (_, i) => `handoff: step ${i + 5}`));
   });
 
   it("subscribe fires only for the matching session on appendRunEvent", () => {

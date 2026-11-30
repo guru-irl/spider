@@ -45,12 +45,15 @@ function restoreForView(result: Json): Json {
 }
 const isSpider = (name: unknown) => name === 'spider' || name === 'spider_exec';
 const PaneBandEditor = createBandEditor(CustomEditor);
-const paneComponents = {
+export type PiRunViewComponents = Pick<typeof import('@earendil-works/pi-coding-agent'),
+  'AssistantMessageComponent' | 'BashExecutionComponent' | 'BranchSummaryMessageComponent' | 'CompactionSummaryMessageComponent' |
+  'CustomEditor' | 'CustomMessageComponent' | 'SkillInvocationMessageComponent' | 'ToolExecutionComponent' | 'UserMessageComponent'> &
+  Pick<typeof import('@earendil-works/pi-tui'), 'Box' | 'Container' | 'Editor' | 'Spacer' | 'Text' | 'TruncatedText'>;
+const paneComponents: PiRunViewComponents = {
   AssistantMessageComponent, BashExecutionComponent, BranchSummaryMessageComponent, CompactionSummaryMessageComponent,
   CustomEditor, CustomMessageComponent, SkillInvocationMessageComponent, ToolExecutionComponent, UserMessageComponent,
   Box, Container, Editor, Spacer, Text, TruncatedText,
 };
-export type PiRunViewComponents = typeof paneComponents;
 export interface EmbeddedRunView {
   components: PiRunViewComponents;
   theme: Theme;

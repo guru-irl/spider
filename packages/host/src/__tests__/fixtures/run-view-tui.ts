@@ -1,5 +1,6 @@
 import * as pi from '@earendil-works/pi-coding-agent';
 import * as pt from '@earendil-works/pi-tui';
+import type { PiRunViewComponents } from '@spider/herdr/viewers/pi-app';
 import { FakeTerminal, transcriptTestImage } from './agents-tui.js';
 import { installKittyRedraw } from '../../input-band/kitty-redraw.js';
 
@@ -7,7 +8,27 @@ type DisposableComponent = pt.Component & { dispose?(): void };
 type CustomFactory<T> = (tui: pt.TUI, theme: pi.Theme, keys: pi.KeybindingsManager, done: (value: T) => void) => DisposableComponent | Promise<DisposableComponent>;
 type CustomOptions = Parameters<pi.ExtensionUIContext['custom']>[1];
 
-export function testRunViewTui(mode: 'regular' | 'fullscreen', { count = 40, image = false, themeName = 'dark', columns = 100, rows = 25 } = {}) {
+interface TuiFixtureOptions { count?: number; image?: boolean; themeName?: string; columns?: number; rows?: number }
+interface RunViewTuiFixture {
+  tui: pt.TuiAltScreen | pt.TuiMainScreen;
+  terminal: FakeTerminal;
+  editor: pt.Editor;
+  viewport?: pt.ScrollView;
+  extensionOverlays: Map<pt.OverlayHandle, () => void>;
+  ui: Pick<pi.ExtensionUIContext, 'custom' | 'setWidget' | 'notify' | 'theme'>;
+  completions: string[];
+  notices: string[];
+  hostClasses: PiRunViewComponents;
+  version: string;
+  settle(): Promise<void>;
+  send(data: string): Promise<void>;
+  screen(): string;
+  close(): void;
+}
+
+export function testRunViewTui(mode: 'regular' | 'fullscreen',
+  { count = 40, image = false, themeName = 'dark', columns = 100, rows = 25 }: TuiFixtureOptions = {},
+): RunViewTuiFixture {
   pi.initTheme(themeName, false);
   const theme = (globalThis as Record<symbol, pi.Theme>)[Symbol.for('@earendil-works/pi-coding-agent:theme')]!;
   const keys = pt.getKeybindings() as unknown as pi.KeybindingsManager;
@@ -30,7 +51,7 @@ export function testRunViewTui(mode: 'regular' | 'fullscreen', { count = 40, ima
   terminal.send('\x1b[D'); terminal.send('\x1b[D');
   tui.renderNow(); viewport?.scrollTo(image ? 0 : 5); tui.renderNow();
 
-  const extensionOverlays = new Map(), completions: string[] = [], notices: string[] = [];
+  const extensionOverlays = new Map<pt.OverlayHandle, () => void>(), completions: string[] = [], notices: string[] = [];
   const host = { ui: tui, editor, keybindings: keys, extensionOverlays };
   const showCustom = Reflect.get(pi.InteractiveMode.prototype, 'showExtensionCustom') as pi.ExtensionUIContext['custom'];
   const widgetMap = new Map<string, DisposableComponent>();

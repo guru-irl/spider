@@ -3,7 +3,7 @@ import type { Component, TUI } from '@earendil-works/pi-tui';
 // Pi dispatches the native search binding before it offers keys to the focused
 // component, even if the component captures viewport keys. Keep the exception
 // to the tested renderer shapes and restore the original when the cover closes.
-export const supportsRunView = (version: string | undefined) => version === '1.5.2' || version === '1.6.0';
+export const supportsRunView = (version: string | undefined): boolean => version === '1.5.2' || version === '1.6.0';
 export function guardParentSearch(tui: TUI, version: string | undefined, focused: () => Component | undefined): (() => void) | null {
   if (!supportsRunView(version)) return null;
   try {

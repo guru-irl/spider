@@ -13,18 +13,20 @@ it("runs the new compaction receipt renderer under the same patch key", async ()
   class Mode extends InteractiveMode {}
   const host = { Box, Markdown, Spacer, Text, CompactionSummaryMessageComponent: Summary, InteractiveMode: Mode };
   const options = { theme: () => theme, iconStyle: () => "text" as const, model: () => undefined, billing: () => undefined };
-  const card = new Summary({ role: "compactionSummary", summary: "Summary", tokensBefore: 100, timestamp: 0 });
+  let card = new Summary({ role: "compactionSummary", summary: "Summary", tokensBefore: 100, timestamp: 0 });
   const plain = () => card.render(80).map(stripTerminalSequences).join("\n");
   const first = installCompactionCard(host, options);
   try { expect(plain()).toContain("◐  compaction"); } finally { first(); }
   vi.resetModules();
   vi.doMock("@spider/ui", async load => {
     const ui = await load<typeof import("@spider/ui")>();
-    return { ...ui, ACTIVITY_FRAMES: { ...ui.ACTIVITY_FRAMES, text: { ...ui.ACTIVITY_FRAMES.text, working: ["NEW"] } } };
+    return { ...ui, ACTIVITY_FRAMES: { ...ui.ACTIVITY_FRAMES, text: { ...ui.ACTIVITY_FRAMES.text, working: ["X"] } } };
   });
   try {
     const next = await import("./compaction-card.js");
+    // Pi rebuilds transcript components during reload but retains their prototypes.
+    card = new Summary({ role: "compactionSummary", summary: "Summary", tokensBefore: 100, timestamp: 0 });
     const stop = next.installCompactionCard(host, options);
-    try { expect(plain()).toContain("NEW  compaction"); } finally { stop(); }
+    try { expect(plain()).toContain("X  compaction"); } finally { stop(); }
   } finally { vi.doUnmock("@spider/ui"); vi.resetModules(); }
 });

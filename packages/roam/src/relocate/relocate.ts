@@ -385,14 +385,11 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
           await cas(moving, restored);
           // Stopped commits reconcile after the operation lock is released.
           if (restored.state === "running") {
-            // Its loop can reactivate on later sync if the source is unreachable.
+            // The source stays inactive at the restored epoch until relocating to the source finishes the undo.
             try { value(await ports.publishHome(restored, restored.machineId)); } catch { /* keep the original refusal */ }
             const { code, message } = refusalForError(error);
             refuse(code, message, finishUndoStep(restored));
           }
-          // The move stays open: this rollback restores the home but does not
-          // reactivate the source placement. Relocating to the source finishes the
-          // undo and closes the move.
           throw error;
         }
         await complete(step, markTiming);

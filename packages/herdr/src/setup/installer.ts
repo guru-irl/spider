@@ -7,7 +7,7 @@ import { localMachineLabel } from '../machine-label.js';
 import { HerdrError } from '../client/parse.js';
 import { isHerdrConnectivityFailure } from '../client/availability.js';
 import { VIEW_ON_MAC_MESSAGE } from '../notices.js';
-import { digest, snapshot, atomicWrite, removeFile, readJournal, saveJournal, withSetupLock, validateFiles, prepareBackups, prepareModDirectories, rollbackModDirectories, discardModStages, unpublishNewMods, applyFiles, rejectSymlinks, mergeTheme, mergeKeys, mergeTerminalKeys, disableRootNotes, rollbackFiles, managedProjection, stageLayoutKeyRename, retainedLayoutSwitches, assertGlobalRoot, missingKeyMapMessage, type KeyBinding, type KeyFields, type KeySections, type ManagedPart, type FileAction, type SetupJournal } from './backup.js';
+import { digest, snapshot, atomicWrite, removeFile, readJournal, saveJournal, withSetupLock, validateFiles, prepareBackups, prepareModDirectories, rollbackModDirectories, discardModStages, unpublishNewMods, applyFiles, rejectSymlinks, mergeTheme, mergeKeys, mergeTerminalKeys, disableRootNotes, rollbackFiles, managedProjection, stageLayoutKeyRename, retainedLayoutSwitches, planRetiredPanePickerKeys, releaseRetiredPanePickerKeys, assertGlobalRoot, missingKeyMapMessage, type KeyBinding, type KeyFields, type KeySections, type ManagedPart, type FileAction, type SetupJournal } from './backup.js';
 import { probeLaunch, type DoctorReport, type RuntimeInventory } from './doctor.js';
 import { checkRemoteNodeVersion, REMOTE_NODE_MINIMUM } from '../remote/node-version.js';
 import { shellQuote } from '../sessions/resume.js';
@@ -383,6 +383,7 @@ export async function setupHerdr(request: SetupRequest, parts: SetupParts): Prom
     }
     const migration = layoutTargets.legacy?.hash && plans.some(file => file.path === layoutPath) ? layoutTargets.legacy : undefined;
     const keysPath = join(request.config.app.home, 'keys.json');
+    let retiringPaneKeys: string[] = [];
     const files: InstallFile[] = [];
     for (const plan of plans) {
       if (!plan.terminalKeys && !plan.keys) {
@@ -404,6 +405,7 @@ export async function setupHerdr(request: SetupRequest, parts: SetupParts): Prom
           desired.terminal = { ...plan.terminalKeys, ...desired.terminal };
         }
         let owned: KeySections = { ...prior?.keys, ...(prior?.terminalKeys || prior?.keys?.terminal ? { terminal: { ...prior?.terminalKeys, ...prior?.keys?.terminal } } : {}) };
+        const retirement = plan.path === keysPath ? planRetiredPanePickerKeys(owned, desired, prior?.keysBefore) : [];
         let keyInput = current.bytes;
         let retained = plan.retainedKeys;
         if (plan.path === keysPath && migration) {
@@ -430,6 +432,10 @@ export async function setupHerdr(request: SetupRequest, parts: SetupParts): Prom
               [SPIDER_LAYOUT_KEYS]: { ...Object.fromEntries(carried), ...retained?.[SPIDER_LAYOUT_KEYS] } };
           }
         }
+        if (retirement.length) {
+          retiringPaneKeys = retirement.map(({ key }) => key);
+          retained = { ...retained, global: { ...retained?.global, ...Object.fromEntries(retirement.map(({ key, picker }) => [key, picker])) } };
+        }
         const recorded = { ...desired };
         for (const [section, bindings] of Object.entries(retained ?? {})) {
           const active = { ...desired[section] };
@@ -438,14 +444,16 @@ export async function setupHerdr(request: SetupRequest, parts: SetupParts): Prom
           else delete desired[section];
           recorded[section] = { ...active, ...bindings };
         }
+        // Leave ownership available for a retry until the compare-write succeeds.
+        const mergeOptions = { ignoredKeys: plan.ignoredKeys, retiringPaneKeys: retirement };
         const managed: ManagedPart = { kind: 'keys', sections: Object.fromEntries(Object.entries(recorded).map(([section, bindings]) => [section, Object.keys(bindings)])) };
-        try { mergeKeys(keyInput, desired, owned, false, { ignoredKeys: plan.ignoredKeys }); }
+        try { mergeKeys(keyInput, desired, owned, false, mergeOptions); }
         catch (error) {
           if (!(error instanceof HerdrError) || error.code !== 'key-binding-conflict') throw error;
           refusal = { code: error.code, message: error.message };
         }
         let bytes: Buffer, refusalRequired = false;
-        try { bytes = mergeKeys(keyInput, desired, owned, true, { ignoredKeys: plan.ignoredKeys }); }
+        try { bytes = mergeKeys(keyInput, desired, owned, true, mergeOptions); }
         catch (error) {
           if (!(error instanceof HerdrError) || error.code !== 'key-binding-conflict') throw error;
           refusal = { code: error.code, message: `${plan.path}: ${error.message}` };
@@ -616,7 +624,7 @@ export async function setupHerdr(request: SetupRequest, parts: SetupParts): Prom
     const warnDeferred = () => {
       if (deferred.size) parts.warn(`Skipped runtime setup on ${[...deferred].sort().join(', ')}. Setup will install the runtime the next time setup runs while each machine is reachable.`);
     };
-    const unchanged = releasedSounds.length === 0 && fileActions.every(action => action.action === 'unchanged') && journal.verified && !cutoverNeeded && fingerprint === journal.fingerprint && activeProbes().length === 0 && runtimePlans.every(p => deferred.has(p.runtime.machine) || p.before === p.runtime.sha256) && (await Promise.all(files.map(async file => file.snapshotOnly || (await snapshot(file.path)).hash === digest(file.bytes)))).every(Boolean);
+    const unchanged = retiringPaneKeys.length === 0 && releasedSounds.length === 0 && fileActions.every(action => action.action === 'unchanged') && journal.verified && !cutoverNeeded && fingerprint === journal.fingerprint && activeProbes().length === 0 && runtimePlans.every(p => deferred.has(p.runtime.machine) || p.before === p.runtime.sha256) && (await Promise.all(files.map(async file => file.snapshotOnly || (await snapshot(file.path)).hash === digest(file.bytes)))).every(Boolean);
     await ensureSessionFeedDirectory(request.config.globalRoot, false);
     const endpointPlan = await parts.paneEndpointPlan?.(request);
     const checkpointPaths = [...(migration ? [legacyPath] : []), ...retired.map(file => file.path), ...files.map(file => file.path), layoutPath, keysPath,
@@ -709,6 +717,10 @@ export async function setupHerdr(request: SetupRequest, parts: SetupParts): Prom
       if (recordRuntimes()) await saveSetupJournal();
       await prepareModDirectories(request.journalRoot, request.config.app.home, files, journal, recordWrites);
       const writes = [...endpointWrites, ...await applyFiles(request.journalRoot, files.filter(file => !file.updateAfterCutover), journal, recordWrites)];
+      if (retiringPaneKeys.length) {
+        releaseRetiredPanePickerKeys(journal.entries.find(entry => entry.path === keysPath)!, retiringPaneKeys);
+        await saveSetupJournal();
+      }
       for (const file of retired) {
         await removeFile(file.path, file.expected!);
         await recordWrites([file.path]);

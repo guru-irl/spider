@@ -7,7 +7,7 @@ import { readAppPaneCapabilities } from '../panes/capabilities.js';
 import { paneAddress, paneId, paneText } from '../panes/codec.js';
 import { readPrivateJson } from '../sessions/registry.js';
 import { runtimeInstallPath, type ProbeTarget, type NodeObservation, type SetupRequest } from './installer.js';
-import { snapshot, rootNotesValue, readJournal, managedProjection, assertGlobalRoot, missingKeyMapMessage, type KeyFields, type KeySections } from './backup.js';
+import { snapshot, rootNotesValue, readJournal, managedProjection, assertGlobalRoot, missingKeyMapMessage, planRetiredPanePickerKeys, type KeyFields, type KeySections } from './backup.js';
 import { isDeepStrictEqual } from 'node:util';
 import { access, lstat, opendir } from 'node:fs/promises';
 import { constants } from 'node:fs';
@@ -34,7 +34,7 @@ export interface DoctorReport {
   passed?: number;
   deferredRuntimes?: readonly MachineName[];
 }
-export function checkManagedKeyBindings(bytes: Buffer | null, desired: KeySections, options: { ignoredKeys?: KeyFields } = {}): { failures: DoctorFailure[]; warnings: DoctorFailure[] } {
+export function checkManagedKeyBindings(bytes: Buffer | null, desired: KeySections, options: { ignoredKeys?: KeyFields; ownedKeys?: KeySections } = {}): { failures: DoctorFailure[]; warnings: DoctorFailure[] } {
   if (bytes === null) return { failures: [{ item: 'keys', code: 'keys-defaults-missing', message: missingKeyMapMessage, repair: missingKeyMapMessage }], warnings: [] };
   const failures: DoctorFailure[] = [], warnings: DoctorFailure[] = [];
   const issue = (message: string): DoctorFailure => ({ item: 'keys', code: 'key-binding-conflict', message, repair: 'Repair the conflicting key and rerun setup and doctor.' });
@@ -52,6 +52,14 @@ export function checkManagedKeyBindings(bytes: Buffer | null, desired: KeySectio
       const actual = section(name);
       for (const [key, value] of Object.entries(bindings))
         if (!options.ignoredKeys?.[name]?.includes(key) && !isDeepStrictEqual(actual[key], value)) failures.push(issue(`Managed key differs: ${name}.${key}`));
+    }
+    if (options.ownedKeys) {
+      const global = section('global');
+      for (const { key, picker } of planRetiredPanePickerKeys(options.ownedKeys, desired)) {
+        const current = global[key];
+        if (current === undefined || current === picker)
+          warnings.push({ item: 'keys', code: 'retired-picker-binding', message: `Retired machine picker shortcut is ${current === undefined ? 'missing' : 'still installed'}: global.${key}`, repair: "Rerun setup to restore Herdr's stock shortcut." });
+      }
     }
     if (desired[SPIDER_LAYOUT_KEYS]?.['cmd-shift-e'] !== undefined) {
       const global = section('global'), terminal = section('terminal'), layout = section(SPIDER_LAYOUT_KEYS);

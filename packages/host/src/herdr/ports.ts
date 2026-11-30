@@ -45,7 +45,7 @@ import { paths } from '@spider/db-core';
 import { doctorHerdr, checkNodeVersion, paneCoreVersionSupported, inspectPaneCommands, inspectPaneServiceState, checkManagedKeyBindings, probeLaunch, type DoctorParts, type DoctorItem, type DoctorFailure, type DoctorInformation, type LaunchObservation, type RuntimeInventory } from '@spider/herdr/setup/doctor';
 import { createDoctorFeedInspection } from './doctor-feeds.js';
 import { sessionFeedIsFresh } from '@spider/herdr/feed/freshness';
-import { snapshot, digest, managedProjection, rootNotesValue, readJournal, saveJournal, withSetupLock, validateFiles, prepareBackups, applyFiles, missingKeyMapMessage, type KeyBinding, type KeyFields, type KeySections } from '@spider/herdr/setup/backup';
+import { snapshot, digest, managedProjection, rootNotesValue, readJournal, saveJournal, withSetupLock, validateFiles, prepareBackups, applyFiles, missingKeyMapMessage, RETIRED_PANE_PICKER_KEYS, type KeyBinding, type KeyFields, type KeySections } from '@spider/herdr/setup/backup';
 import { CoreOnlySetupError, runtimeInstallPath, standardHerdrConfigPath, type SetupRequest, type SetupParts, type SetupContext, type InstallFile, type RuntimeRootObservation } from '@spider/herdr/setup/installer';
 import { planToastFiles } from '@spider/herdr/setup/toast';
 import type { HerdrCliPorts } from '@spider/herdr/setup/cli';
@@ -621,13 +621,11 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
       throw error;
     }
   };
-  const pickerVersionMessage = 'Cross-machine picker was not installed or updated because the app version could not be determined. Existing picker files and bindings are left in place.';
+  const pickerVersionMessage = 'Cross-machine picker was not installed or updated because the app version could not be determined. Existing picker files and other picker bindings are left in place.';
+  const isRetiredPickerKey = (section: string, key: string) => section === 'global' && Object.hasOwn(RETIRED_PANE_PICKER_KEYS, key);
   const desiredKeys = async (selected: (LookPatchSet & { crossMachine?: CrossMachineLookRecipe }) | undefined) => {
     const keys = JSON.parse(await readFile(join(packageRoot, 'packages/herdr/assets/keys.json'), 'utf8')) as Record<string, Record<string, KeyBinding>>;
-    if (!selected?.crossMachine) {
-      for (const key of ['cmd-t', 'cmd-d', 'cmd-shift-d']) delete keys.global?.[key];
-      delete keys[SPIDER_LAYOUT_KEYS]?.['cmd-shift-w'];
-    }
+    if (!selected?.crossMachine) delete keys[SPIDER_LAYOUT_KEYS]?.['cmd-shift-w'];
     return keys;
   };
   const pickerBinding = (value: unknown): boolean => {
@@ -638,7 +636,10 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
   };
   const unknownPickerKeys = (bytes: Buffer | null, prior: KeySections | undefined): { ignored: KeyFields; retained: KeySections } => {
     const ignored = new Map<string, Set<string>>();
-    const add = (section: string, key: string) => { const fields = ignored.get(section) ?? new Set<string>(); fields.add(key); ignored.set(section, fields); };
+    const add = (section: string, key: string) => {
+      if (isRetiredPickerKey(section, key)) return;
+      const fields = ignored.get(section) ?? new Set<string>(); fields.add(key); ignored.set(section, fields);
+    };
     add(SPIDER_LAYOUT_KEYS, 'cmd-shift-w');
     for (const [section, bindings] of Object.entries(prior ?? {})) for (const [key, value] of Object.entries(bindings)) if (pickerBinding(value)) add(section, key);
     try {
@@ -656,9 +657,6 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
   const legacyPickerIssue = (request: SetupRequest, selected: LookPatchSet & { crossMachine?: CrossMachineLookRecipe }, journal: Awaited<ReturnType<typeof readJournal>>, bytes: Buffer | null) => {
     if (selected.crossMachine) return undefined;
     const bindings = [
-      ['global', 'cmd-t', 'mod.open:spider-machine-picker'],
-      ['global', 'cmd-d', 'mod.open:spider-machine-picker-right'],
-      ['global', 'cmd-shift-d', 'mod.open:spider-machine-picker-down'],
       [SPIDER_LAYOUT_KEYS, 'cmd-shift-w', 'spider-pane.close'],
       [LEGACY_SPIDER_LAYOUT_KEYS, 'cmd-shift-w', 'spider-pane.close'],
     ] as const;
@@ -672,7 +670,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
       const binding = value as { command?: unknown; args?: { name?: unknown } };
       return typeof binding.command === 'string' && ([...pickerNames].some(name => binding.command === `mod.open:${name}`) || binding.command === 'mod.open' && typeof binding.args?.name === 'string' && pickerNames.has(binding.args.name));
     };
-    const relocated = current && typeof current === 'object' ? Object.entries(current).flatMap(([section, values]) => values && typeof values === 'object' && !Array.isArray(values) ? Object.entries(values).filter(([, value]) => pickerBinding(value)).map(([key]) => [section, key] as const) : [])[0] : undefined;
+    const relocated = current && typeof current === 'object' ? Object.entries(current).flatMap(([section, values]) => values && typeof values === 'object' && !Array.isArray(values) ? Object.entries(values).filter(([key, value]) => !isRetiredPickerKey(section, key) && pickerBinding(value)).map(([key]) => [section, key] as const) : [])[0] : undefined;
     const stale = bindings.find(([section, key, value]) => current?.[section]?.[key] === value || owned?.[section]?.[key] === value) ?? relocated;
     const modRoots = PANE_ENTRY_MODS.filter(name => name !== 'spider-pane-waiting').map(name => resolve(request.config.app.home, 'mods', name) + sep);
     const oldFile = journal.entries.find(entry => modRoots.some(root => resolve(entry.path).startsWith(root)));
@@ -1072,13 +1070,14 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
         return { failures: [], information };
       }
       if (item === 'keys') {
-        const keyBytes = (await snapshot(join(request.config.app.home, 'keys.json'))).bytes;
+        const keyPath = join(request.config.app.home, 'keys.json'), keyBytes = (await snapshot(keyPath)).bytes;
         const issue = selected && legacyPickerIssue(request, selected, journal, keyBytes);
         if (issue) return failure('legacy-picker-binding', issue.message, issue.repair);
         const desired = await desiredKeys(selected);
         const pickerWarnings: DoctorFailure[] = selected ? [] : [{ item, code: 'picker-version-unavailable', message: pickerVersionMessage, repair: 'Make the app version available, then rerun setup and doctor.' }];
-        const ignoredKeys = selected ? undefined : unknownPickerKeys(keyBytes, journal.entries.find(entry => entry.path === join(request.config.app.home, 'keys.json'))?.keys).ignored;
-        const keyReport = checkManagedKeyBindings(keyBytes, desired, { ignoredKeys });
+        const ownedKeys = journal.entries.find(entry => entry.path === keyPath)?.keys;
+        const ignoredKeys = selected ? undefined : unknownPickerKeys(keyBytes, ownedKeys).ignored;
+        const keyReport = checkManagedKeyBindings(keyBytes, desired, { ignoredKeys, ownedKeys });
         if (keyReport.failures.length) return { ...keyReport, warnings: [...keyReport.warnings, ...pickerWarnings] };
         const nativeFailures: DoctorFailure[] = [], nativeWarnings: DoctorFailure[] = [];
         try {

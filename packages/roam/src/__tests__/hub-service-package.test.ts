@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, readdirSyn
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
-import { buildRoamFixture as buildRoamEntries } from "../../../../scripts/test-bundle-fixtures.mjs";
+import { buildRoamEntries } from "../../../../scripts/build-roam.mjs";
 import { assertRoamBundle } from "../../../../scripts/check-roam-bundle.mjs";
 import roamEntries from "../../../../scripts/roam-entries.json" with { type: "json" };
 const entryFiles = Object.keys(roamEntries).map(mode => `${mode}.mjs`);

@@ -24,6 +24,7 @@ import { createRelocateAdapters } from "../relocate/adapters";
 import type { RelocateAdapterOptions, RelocateId, RelocatePlan, RunningHome } from "../relocate/types";
 import { createLocalIO, createLocalRuntime, probeLocalProcess, stopLocalSession, type LocalIO } from "../relocate/local";
 import type { SessionId } from "../relocate/types";
+import { compareMovedState, homeOf, makeScopedComparison, transferTiers } from "./fixtures/relocate-scoped";
 const lockRead = vi.hoisted(() => ({after: undefined as undefined | ((path: string) => Promise<void>)}));
 vi.mock("@spider/herdr/sessions/registry", async importOriginal => {
  const actual = await importOriginal<typeof import("@spider/herdr/sessions/registry")>();
@@ -279,6 +280,84 @@ describe("v0 real transfer",()=>{
   }
   expect(f.git(f.checkout,"rev-parse","HEAD")).toBe(captured.value.workspace.head);expect(f.git(f.checkout,"write-tree")).toBe(captured.value.workspace.indexTree);expect(readFileSync(join(f.checkout,"file.txt"),"utf8")).toBe("unstaged\n");expect(readFileSync(join(f.checkout,"untracked.txt"),"utf8")).toBe("untracked\n");
   expect(await installLocalSession(f.plan,captured.value,f.home,f.destination,undefined,async()=>({kind:"free"}))).toEqual(installed);expect(readFileSync(f.plan.destinationPlacement.file)).toEqual(bytes);
+ });
+ it("scoped rows preserve the saved transcript and workspace on full-sync recovery", async () => {
+  const f = transferFixture();
+  const moveId = "v0-cccccccc-cccc-4ccc-8ccc-cccccccccccc" as RelocateId;
+  const stores = ["global", "worktree:fixture-repo:fixture-workspace", "repo:fixture-repo"] as const;
+  const plan: RelocatePlan = { ...f.plan, moveId, startedAt: 20,
+   source: { ...f.plan.source, updatedAt: 10 },
+   sourcePlacement: { ...f.plan.sourcePlacement, stores }, destinationPlacement: { ...f.plan.destinationPlacement, stores },
+  };
+  const moving = { ...plan.source, state: "moving" as const, epoch: 2, destination: box, moveId, updatedAt: 20 };
+  f.options.homes.read = async () => moving;
+  const captured = await captureLocalSession(plan, f.options, async () => ({ kind: "free" }));
+  if (!captured.ok) throw new Error(JSON.stringify(captured));
+  expect((await captureLocalSession(plan, f.options, async () => ({ kind: "free" })))).toEqual(captured);
+  const root = join(f.destination.root, "control");
+  const repository = join(root, "repo"), checkout = join(root, "checkout");
+  mkdirSync(root, { mode: 0o700 }); mkdirSync(repository);
+  f.git(repository, "clone", f.base, ".");
+  for (const [repo, tree] of [[plan.destinationPlacement.repository, f.checkout], [repository, checkout]]) {
+   f.git(repo, "worktree", "add", "--detach", tree);
+   writeFileSync(join(repo, ".git", "info", "exclude"), "\n.spider/\n", { flag: "a" });
+   mkdirSync(join(tree, "sub"));
+  }
+  const fullPlacement = { ...plan.destinationPlacement, repository, cwd: join(checkout, "sub"), file: join(root, "installed.jsonl") };
+  const comparison = makeScopedComparison({ placements: { plan, full: fullPlacement } });
+  try {
+   await comparison.baseline(); comparison.publish();
+   expect((await comparison.prepare()).kind).toBe("verified");
+   expect(await comparison.deliver({ tier: "repo", boundary: "reply" })).toEqual({ kind: "uncertain", reason: "apply" });
+   comparison.scoped.reopen();
+   expect(transferTiers.every(tier => comparison.receipt(comparison.scoped, tier))).toBe(true);
+   await comparison.reconcile();
+   await comparison.sync(comparison.full);
+   compareMovedState(comparison.scoped, comparison.full, id);
+   const journal = openJournal(join(root, "journal.db"));
+   const fullSender = { ...f.options, journal: openJournal(join(root, "source-journal.db")) };
+   const fullOptions: RelocateAdapterOptions = { ...f.destination, root, journal,
+    globalDb: comparison.full.global,
+    git: { ...f.destination.git, journal, scratch: join(root, "roam", "staging") },
+    workspaceImport: { ...f.destination.workspaceImport, journal, scratch: join(root, "roam", "staging") },
+   };
+   const scopedOptions = { ...f.destination, globalDb: comparison.scoped.global };
+   const home: RunningHome = { ...f.home, moveId, updatedAt: 20 };
+   const artifacts = [captured.value.transcriptArtifact, captured.value.bundleArtifact];
+   const observed = [];
+   for (const [sender, options, placement, tree] of [
+    [f.options, scopedOptions, plan.destinationPlacement, f.checkout], [fullSender, fullOptions, fullPlacement, checkout],
+   ] as const) {
+    options.homes = { ...options.homes, read: async () => homeOf(options.globalDb, id) };
+    const baseline = f.git(tree, "write-tree");
+    const head = f.git(tree, "rev-parse", "HEAD");
+    options.workspaceImport = { ...options.workspaceImport,
+     lastExportedSnapshot: async () => ({ ...captured.value.workspace, root: tree, head, indexTree: baseline, workingTree: baseline }),
+    };
+    for (const artifact of artifacts) {
+     await receiveArtifactLocally(artifact, sender, options);
+     const verified = await resolveVerifiedArtifact(artifact, hub, options);
+     expect(createHash("sha256").update(readFileSync(verified)).digest("hex")).toBe(artifact.sha256);
+    }
+    const installed = await installLocalSession({ ...plan, destinationPlacement: placement }, captured.value, home,
+     options, undefined, async () => ({ kind: "free" }));
+    const diagnostic = options.journal.read(moveId).findLast(row => row.action === "relocate-install-error");
+    if (!installed.ok) throw new Error(JSON.stringify({ refusal: installed.refusal, diagnostic: diagnostic?.result }));
+    const transcript = readFileSync(placement.file);
+    observed.push({ history: installed.value.session.historySha256, body: transcript.subarray(transcript.indexOf(10) + 1),
+     head: f.git(tree, "rev-parse", "HEAD"), index: f.git(tree, "write-tree"),
+     staged: await options.git.run(tree, ["git", "show", ":file.txt"]),
+     unstaged: readFileSync(join(tree, "file.txt")), untracked: readFileSync(join(tree, "untracked.txt")),
+     holds: installed.value.workspaceConfigChanges,
+    });
+   }
+   const original = readFileSync(f.file);
+   expect(observed[0]).toEqual(observed[1]);
+   expect(observed[0]).toEqual({ history: captured.value.session.historySha256, body: original.subarray(original.indexOf(10) + 1),
+    head: captured.value.workspace.head, index: captured.value.workspace.indexTree,
+    staged: Buffer.from("staged\n"), unstaged: Buffer.from("unstaged\n"), untracked: Buffer.from("untracked\n"), holds: [],
+   });
+  } finally { comparison.close(); }
  });
  it("relocating a fork rewrites the cwd and keeps every other transcript byte",async()=>{
   const f=transferFixture(true);

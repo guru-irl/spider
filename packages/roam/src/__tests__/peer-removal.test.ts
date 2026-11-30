@@ -239,6 +239,19 @@ it("returns remove-pending for unreadable evidence and for a busy configuration 
   expect(state(f)).toEqual(before);
 });
 
+it("does not add consent to a retry command before intent", async () => {
+  const { f, peer } = await enrolled();
+  const before = state(f), confirmation = vi.fn(async () => "yes");
+  f.db.pragma("user_version = 13");
+  const retry = `remove-pending. Retry the same request: spider roam remove ${peer.alias} --from ${peer.machineId} --operation-id ${REMOVE}`;
+  const interactive = await remove(peer, { yes: false, confirmation });
+  expect(interactive.result).toMatchObject({ code: 3, reason: "remove-pending", operationId: REMOVE });
+  expect(interactive.stderr).toBe(`${retry} --json\n`);
+  expect(confirmation).not.toHaveBeenCalled();
+  expect((await remove(peer)).stderr).toBe(`${retry} --yes --json\n`);
+  expect(state(f)).toEqual(before);
+});
+
 it("refuses to remove an alias whose managed route no longer matches", async () => {
   const { f, peer } = await enrolled();
   f.writeRoutes({ version: 1, sendTo: [{ ...peer, machineId: OTHER }], acceptFrom: [] });

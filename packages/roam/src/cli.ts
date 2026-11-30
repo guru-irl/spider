@@ -326,7 +326,7 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
     if (control.kind === "remove") {
       const confirm = options?.v0?.confirmation ?? (process.stdin.isTTY && process.stderr.isTTY ? readV0Confirmation : undefined);
       const result = await removePeer(root, control, confirm);
-      const retry = `spider roam remove ${control.alias} --from ${control.from} --operation-id ${result.operationId} --yes`;
+      const retry = `spider roam remove ${control.alias} --from ${control.from} --operation-id ${result.operationId}${control.yes ? " --yes" : ""}${jsonOutput ? " --json" : ""}`;
       const message = result.code === 0 ? `Removed ${control.alias} from the hub. Its UUID remains revoked.\n`
         : result.reason === "remove-pending" ? `remove-pending. Retry the same request: ${retry}\n`
         : result.reason === "provision-consent-required" ? "provision-consent-required. Pass --yes to run without a terminal.\n" : undefined;

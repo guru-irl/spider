@@ -323,16 +323,6 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
       }
       return emitOutcome(io, outcome(2, "invalid-arguments"), jsonOutput, argv[0] === "roam" && argv[1] === "provision" ? "Invalid provisioning arguments.\n" : "Invalid arguments. Run spider --help for usage.\n");
     }
-    if (control.kind === "remove") {
-      const confirm = options?.v0?.confirmation ?? (process.stdin.isTTY && process.stderr.isTTY ? readV0Confirmation : undefined);
-      const result = await removePeer(root, control, confirm);
-      const retry = `spider roam remove ${control.alias} --from ${control.from} --operation-id ${result.operationId}${control.yes ? " --yes" : ""}${jsonOutput ? " --json" : ""}`;
-      const message = result.code === 0 ? `Removed ${control.alias} from the hub. Its UUID remains revoked.\n`
-        : result.reason === "remove-pending" ? `remove-pending. Retry the same request: ${retry}\n`
-        : result.reason === "provision-consent-required" ? "provision-consent-required. Pass --yes to run without a terminal.\n" : undefined;
-      if (jsonOutput && result.code === 3 && message) io.err(message);
-      return emitOutcome(io, result, jsonOutput, message, "removal");
-    }
     let publicConfig: ReturnType<typeof readLocalIdentity> | undefined;
     try {
       publicConfig = readLocalIdentity(root);
@@ -343,6 +333,16 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
       }
     } catch {
       if (!["status", "doctor"].includes(control.kind)) return emitOutcome(io, outcome(1, "roaming-config-unavailable"), jsonOutput);
+    }
+    if (control.kind === "remove") {
+      const confirm = options?.v0?.confirmation ?? (process.stdin.isTTY && process.stderr.isTTY ? readV0Confirmation : undefined);
+      const result = await removePeer(root, control, confirm);
+      const retry = `spider roam remove ${control.alias} --from ${control.from} --operation-id ${result.operationId}${control.yes ? " --yes" : ""}${jsonOutput ? " --json" : ""}`;
+      const message = result.code === 0 ? `Removed ${control.alias} from the hub. Its UUID remains revoked.\n`
+        : result.reason === "remove-pending" ? `remove-pending. Retry the same request: ${retry}\n`
+        : result.reason === "provision-consent-required" ? "provision-consent-required. Pass --yes to run without a terminal.\n" : undefined;
+      if (jsonOutput && result.code === 3 && message) io.err(message);
+      return emitOutcome(io, result, jsonOutput, message, "removal");
     }
     if (control.kind === "provision") {
       const request = parseProvisionOptions(control.machine, control.options);

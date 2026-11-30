@@ -1,7 +1,7 @@
 import { chmodSync, lstatSync, unlinkSync } from "node:fs";
 import { createConnection, createServer, type Socket } from "node:net";
 import { dirname } from "node:path";
-import type { MoveProgress } from "../../../herdr/assets/shared/feed.js";
+import { isMoveProgress, type MoveProgress } from "../../../herdr/assets/shared/feed.js";
 import { assertTestConfigPath } from "@spider/db-core";
 import type { ApplyReceipt, MachineId } from "@spider/db-core/roam/types";
 import { validUnicode } from "@spider/db-core/roam/hlc";
@@ -243,7 +243,7 @@ export async function serveV0Control(root: string, services: V0HubControlService
       const task = (async () => {
         if (request.kind === MOVE_PROGRESS_KIND) {
           if (!services.moveProgress) { await send({ version: 1, error: "unsupported-control" }); return; }
-          await send({ version: 1, kind: request.kind, result: services.moveProgress() });
+          await send({ version: 1, kind: request.kind, result: services.moveProgress().filter(isMoveProgress) });
           return;
         }
         if (request.kind === MOVE_PRESENTATION_KIND) {

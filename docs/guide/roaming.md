@@ -12,13 +12,15 @@ Run enrollment and removal on the Mac hub. Run each box's enable and disable com
 
 ## Forget and remove a box
 
-1. Before you retire the box, move every session home off it, including stopped homes. Use `spider roam status` on the hub to check those homes and any unfinished work. Wait for in-flight relocations to finish before removal.
-2. If the box is still reachable, run `spider roam disable` on its Herdr core. Retire the box and make sure it can no longer run roaming services or sessions. Confirm destruction only after the old environment cannot run again.
-3. On the hub, note the UUID that belongs to the alias. Run `spider roam forget <box-uuid> --confirm "destroyed <box-uuid>"`. Forget revokes the UUID. It does not move sessions or remove the alias.
+1. Before you retire the box, move every session home off it, including stopped homes. Use `spider roam status` on the hub to check those homes and any unfinished work. Wait for any sync with the box to finish before forgetting it. Wait for in-flight relocations to finish before removal.
+2. If the box is still reachable, take the enable command printed by enrollment and replace only `enable` with `disable`. Run the resulting command from a terminal on the box's Herdr core. Keep the same installed CLI and box root. Retire the box and make sure it can no longer run roaming services or sessions. Confirm destruction only after the old environment cannot run again.
+3. On the hub, run `spider roam status` and copy the UUID next to the box's alias. In `spider roam status --json`, look for `machineId` on the matching entry in `peers`. Run `spider roam forget <box-uuid> --confirm "destroyed <box-uuid>"`. Forget revokes the UUID. It does not move sessions or remove the alias.
 4. On the hub, run `spider roam remove <alias> --from <box-uuid>` and confirm the exact alias and UUID. Removal clears the alias, direct route, and enrollment record. It leaves the old UUID revoked. If removal is pending, follow the printed command to resume with the same operation ID.
+
+If the box stops for good during a sync, you can forget it but cannot remove it. The hub cannot finish the sync after forget.
 
 Removal does not delete files or stop services on the old box. Teardown remains a separate step.
 
 ## Enroll the alias again
 
-Point the Herdr alias at the replacement box. Follow the enrollment procedure with fresh roots and a new operation ID. The replacement gets a new UUID even though it uses the same alias. Enable roaming on the replacement and map its repositories again. The old UUID stays revoked.
+Update the Herdr machine route for the alias so it reaches the replacement box before you enroll it. Follow the enrollment procedure with fresh roots and a new operation ID. The replacement gets a new UUID even though it uses the same alias. Enable roaming on the replacement and map its repositories again. The old UUID stays revoked.

@@ -220,13 +220,17 @@ async function movedSession(options: { native?: boolean; missingTab?: boolean; k
   let superseded = options.superseded ?? false;
   let status: 'moving' | 'relocated' | 'failed' | 'undone' | 'expired' = 'relocated';
   let other: ConfirmedMoveArrival | null = null;
-  const progress = (): MoveProgress[] => status === 'expired' ? [] : [{
-    sessionId: move.sessionId, requestId: 'move-request', moveId: move.moveId, revision: 1, updatedAt: move.confirmedAt,
-    state: status === 'moving' ? 'active' : 'settled', sourceLabel: 'Laptop', destinationLabel: 'Build box', startedAt: move.confirmedAt,
-    phase: status === 'moving' ? 'copying' : 'done', phaseStartedAt: move.confirmedAt, elapsedMs: 0, completedPhases: [],
-    ...(status === 'moving' ? { outcome: null } : { outcome: status, finishedAt: move.confirmedAt }),
-    availability: status === 'relocated' || status === 'undone' ? { state: 'running', homeEpoch: move.homeEpoch, machineLabel: 'Build box' } : { state: 'unknown' },
-  }];
+  let progressUnavailable = false;
+  const progress = (): MoveProgress[] => {
+    if (progressUnavailable) throw new Error('Hub progress unavailable');
+    return status === 'expired' ? [] : [{
+      sessionId: move.sessionId, requestId: 'move-request', moveId: move.moveId, revision: 1, updatedAt: move.confirmedAt,
+      state: status === 'moving' ? 'active' : 'settled', sourceLabel: 'Laptop', destinationLabel: 'Build box', startedAt: move.confirmedAt,
+      phase: status === 'moving' ? 'copying' : 'done', phaseStartedAt: move.confirmedAt, elapsedMs: 0, completedPhases: [],
+      ...(status === 'moving' ? { outcome: null } : { outcome: status, finishedAt: move.confirmedAt }),
+      availability: status === 'relocated' || status === 'undone' ? { state: 'running', homeEpoch: move.homeEpoch, machineLabel: 'Build box' } : { state: 'unknown' },
+    }];
+  };
   const hub = await serveV0Control(f.root, { relocate: noMutation, setHome: noMutation, sync: noMutation, moveProgress: progress,
     movePresentation: ({ moveId }) => [...(status === 'relocated' ? [move] : []), ...(other ? [other] : [])]
       .filter(row => moveId === undefined || !superseded && row.moveId === moveId) });
@@ -278,6 +282,7 @@ async function movedSession(options: { native?: boolean; missingTab?: boolean; k
     }, command });
   return { ...f, move, row, remembered, keep, command, closeView: () => { placed = null; },
     updateStatus: (value: typeof status) => { status = value; }, addArrival: (arrival: ConfirmedMoveArrival) => { other = arrival; },
+    setProgressUnavailable: (value: boolean) => { progressUnavailable = value; },
     holds: () => readPrivateJson(join(f.root, 'herdr', 'panes', 'move-slot-holds.json')) };
 }
 
@@ -346,10 +351,17 @@ async function sourceExitGap(f: Awaited<ReturnType<typeof movedSession>>) {
   return service;
 }
 
-test('keeps the saved tab through the source gap and releases it after presentation', async () => {
+test.each(['failed read', 'missing progress'] as const)('keeps the saved tab through a %s during the source gap', async gap => {
   const f = await movedSession();
   const service = await sourceExitGap(f);
-  expect(await f.holds()).toEqual({ version: 1, holds: [{ sessionId: f.move.sessionId, moveId: f.move.moveId, ...f.remembered }] });
+  const hold = { sessionId: f.move.sessionId, moveId: f.move.moveId, ...f.remembered };
+  expect(await f.holds()).toMatchObject({ version: 1, holds: [hold] });
+  f.setProgressUnavailable(gap === 'failed read');
+  if (gap === 'missing progress') f.updateStatus('expired');
+  await service.reconcile();
+  expect(await f.holds()).toMatchObject({ version: 1, holds: [hold] });
+  f.setProgressUnavailable(false);
+  f.updateStatus('relocated');
   boundary.rows = [f.row];
   await service.reconcile();
   expect(f.keep).toEqual([{ ...f.remembered, pane: 'moved-pane' }]);
@@ -358,16 +370,27 @@ test('keeps the saved tab through the source gap and releases it after presentat
   expect(await f.holds()).toEqual({ version: 1, holds: [] });
 });
 
-test.each(['failed', 'undone', 'expired'] as const)('releases the held tab when the move is %s', async state => {
+test('a failed progress read leaves the hold file alone even when a hold is due to expire', async () => {
+  let now = Date.now();
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const f = await movedSession();
+  const service = await sourceExitGap(f);
+  const original = await f.holds();
+  now = f.move.confirmedAt + 10 * 60_000;
+  f.setProgressUnavailable(true);
+  await service.reconcile();
+  expect(await f.holds()).toEqual(original);
+  f.setProgressUnavailable(false);
+  f.updateStatus('expired');
+  await service.reconcile();
+  expect(await f.holds()).toEqual({ version: 1, holds: [] });
+});
+
+test.each(['failed', 'undone'] as const)('releases the held tab when the move is %s', async state => {
   const f = await movedSession();
   f.updateStatus('moving');
   const service = await sourceExitGap(f);
-  expect(await f.holds()).toEqual({ version: 1, holds: [{ sessionId: f.move.sessionId, moveId: f.move.moveId, ...f.remembered }] });
-  if (state === 'expired') {
-    f.updateStatus('relocated');
-    await service.reconcile();
-    expect(await f.holds()).toEqual({ version: 1, holds: [{ sessionId: f.move.sessionId, moveId: f.move.moveId, ...f.remembered }] });
-  }
+  expect(await f.holds()).toMatchObject({ version: 1, holds: [{ sessionId: f.move.sessionId, moveId: f.move.moveId, ...f.remembered }] });
   f.updateStatus(state);
   await service.reconcile();
   expect(await f.holds()).toEqual({ version: 1, holds: [] });
@@ -385,7 +408,7 @@ test('a held tab belongs only to its session and move', async () => {
     identityLabels: { ...f.row.target.identityLabels, 'spider.session': sessionId } } }];
   await service.reconcile();
   expect(f.keep).toEqual([{ space: 'local', tab: 'new-tab', pane: 'moved-pane' }]);
-  expect(await f.holds()).toEqual({ version: 1, holds: [{ sessionId: f.move.sessionId, moveId: f.move.moveId, ...f.remembered }] });
+  expect(await f.holds()).toMatchObject({ version: 1, holds: [{ sessionId: f.move.sessionId, moveId: f.move.moveId, ...f.remembered }] });
 });
 
 test('a damaged once-per-move receipt does not permit a second placement', async () => {

@@ -83,7 +83,7 @@ export function createPaneService(ports: PaneServicePorts): PaneService {
   let renewalSweep: Promise<void> | null = null;
   const abort = new AbortController();
   const cache = createPaneInventoryCache(ports.root);
-  const moveSlots = createPaneMoveSlots(ports.root);
+  const moveSlots = createPaneMoveSlots(ports.root, ports.clock);
   const inventoryOptions = { root: ports.root, readPage: ports.inventory, clock: ports.clock };
   let readInventory = createPaneServiceInventory(inventoryOptions);
   const lifecycle: PaneLifecyclePorts = { store: ports.store, hc: ports.hc, app: ports.app, validateTarget: ports.validateTarget, closeSession: ports.closeSession };
@@ -220,8 +220,8 @@ export function createPaneService(ports: PaneServicePorts): PaneService {
     const prune = ended.size > 0 || removed.length > 0 || state.presentations.some(p => p.visibility === 'ended');
     // Capture before pruning the last source presentation, which also removes its ordinary slot and choice.
     if (ports.moveProgress && (!checkTargets || prune)) {
-      const moves = await ports.moveProgress(abort.signal).catch(() => []);
-      if (!abort.signal.aborted) await moveSlots.sync(state, moves).catch(() => { /* An unsafe hold never authorizes placement. */ });
+      const moves = await ports.moveProgress(abort.signal).catch(() => null);
+      if (moves && !abort.signal.aborted) await moveSlots.sync(state, moves).catch(() => { /* An unsafe hold never authorizes placement. */ });
     }
     if (ended.size) await ports.store.update(current => ({ ...current, presentations: current.presentations.map(p =>
       ended.get(p.id) === p.revision ? { ...p, visibility: 'ended', revision: p.revision + 1 } : p) }));

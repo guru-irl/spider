@@ -437,7 +437,7 @@ it("packed entries have no pi imports", async () => {
   const phase = (name: string) => { const now = performance.now(); console.log(`PACK_PHASE ${name} ${(now - phaseStarted).toFixed(1)} ms`); phaseStarted = now; };
   const root = fixture();
   const env = { ...process.env, HOME: root, TMPDIR: root };
-  const packageRoot = join(root, "package"), unpacked = join(root, "unpacked"), archive = join(root, "fixture.tgz");
+  const packageRoot = join(root, "package"), unpacked = join(root, "unpacked"), archive = join(root, "fixture.tar");
   mkdirSync(join(packageRoot, "dist"), { recursive: true });
   mkdirSync(unpacked);
   phase("setup");
@@ -445,12 +445,13 @@ it("packed entries have no pi imports", async () => {
   phase("copy-entries");
   cpSync(resolve("package.json"), join(packageRoot, "package.json"));
   phase("copy-manifest");
-  execFileSync("tar", ["-czf", archive, "-C", root, "package"], { timeout: 2000 });
-  phase("tar-create-gzip");
-  const paths = execFileSync("tar", ["-tzf", archive], { encoding: "utf8", timeout: 2000 }).split("\n");
-  phase("tar-list-gzip");
-  execFileSync("tar", ["-xzf", archive, "-C", unpacked], { timeout: 2000 });
-  phase("tar-extract-gzip");
+  execFileSync("tar", ["-cf", archive, "-C", root, "package"], { timeout: 2000 });
+  phase("tar-create");
+  const extracted = spawnSync("tar", ["-xvf", archive, "-C", unpacked], { encoding: "utf8", timeout: 2000 });
+  expect(extracted.status).toBe(0);
+  // GNU tar writes names to stdout; bsdtar writes "x name" to stderr.
+  const paths = `${extracted.stdout}\n${extracted.stderr}`.split("\n").map(path => path.replace(/^x /, ""));
+  phase("tar-extract-list");
   const manifest = JSON.parse(readFileSync(join(unpacked, "package", "package.json"), "utf8")) as { bin: { spider: string }; files: string[] };
   expect(manifest.bin.spider).toBe("dist/roam/cli.mjs");
   expect(manifest.files).toContain("dist");

@@ -51,6 +51,13 @@ GOMAXPROCS=2 nice -n 10 npx tsgo -p tsconfig.json
 
 Require exit 0 for both typechecks. Use CI for the broad test gate. Recheck the combined changed-file list against the task lists and the multi-box changes before landing A. Do not widen either lane to make a conflicted integration compile.
 
+## Wiring wave notes
+
+- The source-stop and frozen-membership proof exists only in the fixture port in `packages/roam/src/__tests__/relocate-scoped-transfer.test.ts`. The production port must enforce both.
+- Persist the original transfer request and pass it on retry. `prepareScopedTransfer` validates a saved frame against the caller's cursors; cursors read again after a crash can produce `full-sync-required`.
+- The production port must persist the receiver's instance pin before the first scoped row write.
+- `fullSync` in `packages/roam/src/relocate/scoped-transfer.ts` maps unknown errors to `reason: "proof"` and drops the cause. Log the cause when the path is live.
+
 ## Lane A: Scoped DB exchange and isolated relocation ports
 
 ### A1. Validate the private scoped format

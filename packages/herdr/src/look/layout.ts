@@ -69,6 +69,7 @@ export function buildGlassLayout(currentMain: unknown, names: CloneNames, instal
       if (key === 'tabs') {
         const autoHideTabs = names.autoHideTabs !== false;
         node.size = { px: autoHideTabs ? edits.tabs.stripPx : edits.tabs.fullPx };
+        delete node.background;
         content.props = { ...object(content.props), autoHideTabs, ...(autoHideTabs && typeof node.id === 'string' ? { autoHideTabsBlock: node.id } : {}) };
       }
     }
@@ -109,9 +110,8 @@ export function buildGlassLayout(currentMain: unknown, names: CloneNames, instal
     spaces.size = structuredClone(edits.spaces.size);
     delete spaces.min;
   }
-  work.padding = retained(oldWork, 'padding', 8, [0, 6]);
+  work.padding = edits.workBody.padding;
   work.gap = retained(oldWork, 'gap', 8, 6);
-  column.children.push({ id: 'work-foot', type: 'row', size: { px: 6 }, children: [] });
   active[0].border = retained(oldActive, 'border', undefined, retained(active[0], 'border', undefined, edits.main.border));
   Object.assign(pane, structuredClone(edits.pane)); delete pane.shadow;
   pane.gap = retained(oldPane, 'gap', 8, edits.pane.gap);
@@ -127,7 +127,6 @@ export function buildGlassLayout(currentMain: unknown, names: CloneNames, instal
     root.background = edits.blur.background;
     Object.assign(object(root.colors), edits.blur.colors);
     sidebar.background = edits.blur.sidebar;
-    one('tabs').background = edits.blur.panel;
     panel.background = pane.background = edits.blur.panel;
   }
   if (release && 'paneBackground' in release) panel.background = pane.background = release.paneBackground;

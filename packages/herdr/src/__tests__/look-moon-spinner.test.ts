@@ -73,7 +73,7 @@ function render(source: string, mod: 'agents' | 'tabs' | 'pane', status: string,
   return view.render({ notify() {} });
 }
 
-test('0.1.18 hides Pi icons in tab labels but still shows other program icons', async () => {
+test('0.1.18 tab labels do not show program icons', async () => {
   const source = (await sources('0.1.18')).tabs!;
   const assets = (program: { key?: string; name: string; icon: string }) => {
     const row = render(source, 'tabs', 'working', { program, sidebarWidth: 268 });
@@ -81,7 +81,7 @@ test('0.1.18 hides Pi icons in tab labels but still shows other program icons', 
   };
   expect(assets({ key: 'pi', name: 'Pi', icon: 'pi.svg' })).toEqual([]);
   expect(assets({ name: 'Pi', icon: 'pi.svg' })).toEqual([]);
-  expect(assets({ key: 'shell', name: 'Shell', icon: 'shell.svg' })).toEqual(['shell.svg']);
+  expect(assets({ key: 'shell', name: 'Shell', icon: 'shell.svg' })).toEqual([]);
 });
 
 test('0.1.18 keeps tabs flush unless the traffic lights need room', async () => {

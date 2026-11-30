@@ -38,12 +38,12 @@ export function validateInstalledLook(raw: unknown): InstalledLookReport {
   equal(layout.terminal_padding, [13, 13], 'terminal padding');
   const colors = object(layout.colors);
   for (const [key, expected] of Object.entries({ chrome: '#00000000', canvas: '#00000000', hover: '#ffffff12', selected: '#ffffff14', raised: '#ffffff1c', border: '#00000000', popover: '#161618f0', surface: '#161618f0' })) equal(colors[key], expected, `layout ${key}`);
-  const panes: Record<string, unknown>[] = [], frames: Record<string, unknown>[] = [], work: Record<string, unknown>[] = [], panels: Record<string, unknown>[] = [], feet: Record<string, unknown>[] = [];
+  const panes: Record<string, unknown>[] = [], frames: Record<string, unknown>[] = [], work: Record<string, unknown>[] = [], panels: Record<string, unknown>[] = [];
   const walk = (node: Record<string, unknown>): void => {
     if (node.id === 'status') throw new Error('installed-look: status bar must be absent');
     if (node.id === 'work-body') work.push(node);
     if (node.id === 'panel') panels.push(node);
-    if (node.id === 'work-foot') feet.push(node);
+    if (node.id === 'work-foot') throw new Error('installed-look: work-foot spacer must be absent');
     if (node.content && typeof node.content === 'object') {
       const content = object(node.content);
       if (content.mod === 'workspace-status') throw new Error('installed-look: status bar must be absent');
@@ -55,9 +55,8 @@ export function validateInstalledLook(raw: unknown): InstalledLookReport {
     }
   };
   walk(layout);
-  if (panes.length !== 1 || work.length !== 1 || panels.length !== 1 || feet.length !== 1) throw new Error('installed-look: expected one active pane, work-body, panel and work-foot');
-  equal(work[0].gap, 6, 'work gap'); equal(work[0].padding, [0, 6], 'work padding');
-  equal(feet[0], { id: 'work-foot', type: 'row', size: { px: 6 }, children: [] }, 'work spacer');
+  if (panes.length !== 1 || work.length !== 1 || panels.length !== 1) throw new Error('installed-look: expected one active pane, work-body and panel');
+  equal(work[0].gap, 6, 'work gap'); equal(work[0].padding, 0, 'work padding');
   equal(panes[0].gap, 0, 'pane gap'); equal(panes[0].radius, 0, 'pane radius'); equal(panes[0].background, '#161618f0', 'text pane background');
   equal(frames[0].border, { width: 0.5, color: '#38383a' }, 'main border');
   equal(panes[0].border, { width: 0.5, color: '#38383a' }, 'pane border');

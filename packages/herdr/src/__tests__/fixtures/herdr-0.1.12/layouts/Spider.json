@@ -109,10 +109,7 @@
         {
           "id": "work-body",
           "type": "row",
-          "padding": [
-            0,
-            6
-          ],
+          "padding": 0,
           "gap": 6,
           "children": [
             {
@@ -198,14 +195,6 @@
               "background": "#161618f0"
             }
           ]
-        },
-        {
-          "id": "work-foot",
-          "type": "row",
-          "size": {
-            "px": 6
-          },
-          "children": []
         }
       ]
     }

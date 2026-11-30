@@ -288,14 +288,7 @@
           "file": "main.js"
         }
       ],
-      "tabs": [
-        {
-          "id": "pi-tab-icon",
-          "anchor": ".when(Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon).size(14)))",
-          "replacement": ".when(Boolean(program?.icon) && (program?.key ?? program?.name)?.toLowerCase() !== \"pi\", el => el.child(program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon).size(14)))",
-          "file": "main.js"
-        }
-      ],
+      "tabs": [],
       "workspace-chrome": [
         {
           "id": "square-sidebar-chrome",

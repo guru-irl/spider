@@ -491,17 +491,19 @@ function installExitHook(): void {
   else process.once("exit", run);
 }
 
-// Refresh once at load, not on sharedRegistry() calls from retained callbacks.
-const globals = globalThis as Record<symbol, unknown>;
-if (globals[CHILD_REGISTRY_KEY] !== undefined) {
-  const registry = sharedRegistry();
-  registry.disposeSession = (sessionId, reason) => disposeOwnSession(registry, sessionId, reason);
-  registry.deliverCompletion = deliverCompletion;
-  registry.expire = expire;
+/** Refresh once per extension activation, not on import or from retained callbacks. */
+export function refreshChildRegistryForActivation(): void {
+  const globals = globalThis as Record<symbol, unknown>;
+  if (globals[CHILD_REGISTRY_KEY] !== undefined) {
+    const registry = sharedRegistry();
+    registry.disposeSession = (sessionId, reason) => disposeOwnSession(registry, sessionId, reason);
+    registry.deliverCompletion = deliverCompletion;
+    registry.expire = expire;
+  }
+  const exitHook = globals[EXIT_HOOK];
+  if (isExitHookV1(exitHook)) exitHook.sweep = sweepDetachedOnExit;
+  else if (exitHook !== undefined) installExitHook();
 }
-const exitHook = globals[EXIT_HOOK];
-if (isExitHookV1(exitHook)) exitHook.sweep = sweepDetachedOnExit;
-else if (exitHook !== undefined) installExitHook();
 
 /** Test helper: drop every timer and entry without killing anything. */
 export function resetSharedRegistryForTests(): void {

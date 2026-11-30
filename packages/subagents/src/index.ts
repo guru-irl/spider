@@ -26,6 +26,7 @@ import { makeRunHandler, adoptReloadedChildren } from "./actions/run";
 import { makeMessageHandler } from "./actions/message";
 import { makeKillHandler } from "./actions/kill";
 import { listChildSessions, detachForReload } from "./coordinators";
+import { refreshChildRegistryForActivation } from "./child-registry";
 
 /** The session a pi event context belongs to ("" when the context does not say). */
 export function sessionIdFromCtx(ctx: unknown): string {
@@ -47,6 +48,7 @@ export function registerSubagentActions(host: { registerAction: (name: string, h
     try { attachChildReporter(pi); } catch { /* best-effort */ }
     return;
   }
+  refreshChildRegistryForActivation();
   host.registerAction("run", makeRunHandler());
   host.registerAction("message", makeMessageHandler());
   host.registerAction("kill", makeKillHandler());

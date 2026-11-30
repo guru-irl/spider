@@ -78,6 +78,36 @@ async function fixture(mode: 'fake' | 'hc' = 'fake') {
   } catch (error) { await h.close(); throw error; }
 }
 
+test('a local read does not wait for an in-flight core probe', async () => {
+  const f = await fixture();
+  const gate = createServer();
+  let connection: Socket | undefined;
+  let earlier: Promise<unknown> | undefined;
+  try {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const m = f.mounted(); await f.start(); expect(m.enabled()).toBe(true);
+    const gatePath = join(f.h.directories.local, 'gate.sock');
+    const connected = new Promise<Socket>(resolve => gate.once('connection', resolve));
+    await new Promise<void>((resolve, reject) => { gate.once('error', reject); gate.listen(gatePath, resolve); });
+    await f.h.scenario({ steps: [{ argvPrefix: ['server', 'status'], waitSocket: gatePath,
+      reply: { version: '0.1.16', pid: process.pid, core: { id: f.h.localCoreId } } }] });
+    earlier = m.guard({ toolName: 'spider', input: { action: 'exec', on: 'remote.invalid', language: 'shell', code: 'true' } });
+    connection = await connected;
+    const result = await Promise.race([
+      m.guard({ toolName: 'read', input: { path: 'example.txt' } }),
+      delay(500).then(() => 'waited for the probe'),
+    ]);
+    expect(result).toBeUndefined();
+  } finally {
+    connection?.end();
+    await earlier;
+    await new Promise<void>(resolve => gate.close(() => resolve()));
+    for (const m of mounts.splice(0)) await m.dispose();
+    vi.useRealTimers();
+    await f.h.close(); expect(await f.h.remainingOwnedResources()).toEqual([]);
+  }
+}, 60000);
+
 test('a remote guard checks the core after an earlier observation completes', async () => {
   const f = await fixture();
   const gate = createServer();
@@ -91,7 +121,7 @@ test('a remote guard checks the core after an earlier observation completes', as
     await new Promise<void>((resolve, reject) => { gate.once('error', reject); gate.listen(gatePath, resolve); });
     await f.h.scenario({ steps: [{ argvPrefix: ['server', 'status'], waitSocket: gatePath,
       reply: { version: '0.1.16', pid: process.pid, core: { id: f.h.localCoreId } } }] });
-    const earlier = m.guard({ toolName: 'bash', input: { command: 'true' } });
+    const earlier = m.guard({ toolName: 'spider', input: { action: 'exec', on: 'remote.invalid', language: 'shell', code: 'true' } });
     connection = await connected;
     await f.h.scenario({ steps: [{ argvPrefix: ['server', 'status'], reply: { version: '0.1.16', pid: process.pid, core: { id: 'replacement-core' } } }] });
     const later = m.guard({ toolName: 'spider', input: { action: 'exec', on: 'remote.invalid', language: 'shell', code: 'true' } });
@@ -133,7 +163,7 @@ for (const mode of ['fake', 'hc'] as const) test.skipIf(mode === 'hc' && !realHc
       process.kill(old.pid, 0);
       await writeFile(join(f.h.root, '../../coreid-real-mount-reset.json'), JSON.stringify({ oldCore: status.core.id, newCore: next.core.id, oldPid: old.pid, decoy, oldOwner: mapping.owner.terminal }, null, 2));
     }
-    await m.guard({ toolName: 'bash', input: { command: 'true' } });
+    await m.guard({ toolName: 'spider', input: { on: 'remote.invalid' } });
     expect(m.enabled()).toBe(false);
     expect(m.execution().remoteUnavailableReason).toBe(HERDR_NOTICES.retired.text);
     expect(await m.guard({ toolName: 'spider', input: { on: 'remote.invalid' } })).toMatchObject({ block: true, reason: HERDR_NOTICES.retired.text });

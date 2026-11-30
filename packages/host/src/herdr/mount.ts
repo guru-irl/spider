@@ -841,7 +841,7 @@ export function mountHerdr(pi: ExtensionAPI, options: HostHerdrOptions, testTimi
     await closeFeed(event.reason === 'quit'); await closeResources(); context = null;
   }));
   const guard: HerdrMount['guard'] = async event => {
-    if (owner && !stopped) {
+    if (event.input.on !== undefined && owner && !stopped) {
       // An existing probe may have observed the old core before this call.
       if (coreProbe) await coreProbe;
       if (owner && !stopped) await probeCore(owner);

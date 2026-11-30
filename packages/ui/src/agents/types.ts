@@ -79,7 +79,7 @@ export function renderRoleAccent(theme: ThemeAdapter, role: string, text: string
   return theme.roleTint?.(color, text, strength) ?? theme.fg(strength < 0.5 ? "dim" : "accent", text);
 }
 
-export function renderRoleLabel(theme: ThemeAdapter, role: string, text = role): string {
+export function renderRoleLabel(theme: ThemeAdapter, role: string, text: string = role): string {
   const colored = renderRoleAccent(theme, role, text);
   return theme.italic?.(colored) ?? colored;
 }

@@ -6,6 +6,8 @@ import { join, resolve } from "node:path";
 import { migrate, openDb, paths } from "@spider/db-core";
 import { scratchDbPath, cleanupScratch } from "@spider/db-core/testutil";
 import { mountAgentsUI } from "../agents/mount.js";
+import { registerAgentsUI } from "../agents/agents-ui.js";
+import { agentsHostFixture } from "./fixtures/agents-host.js";
 import spiderExtension from "../extension.js";
 import * as inputBand from "../input-band/index.js";
 import { withPiEvents, hostUnitPorts } from "./fixtures/pi-events.js";
@@ -22,7 +24,7 @@ afterEach(() => {
   cleanupScratch();
 });
 
-it("mounts the configured icon style without changing any config", () => {
+it("mounts the configured icon style without changing any config", async () => {
   mkdirSync(base, { recursive: true });
   root = mkdtempSync(join(base, "fixture-"));
   const global = join(root, "global"), cwd = join(root, "project");
@@ -30,8 +32,6 @@ it("mounts the configured icon style without changing any config", () => {
   execFileSync("git", ["init", "-q", cwd]);
   paths.globalRoot = global;
   const file = join(global, "config.json");
-  const theme = { fg: (_: string, text: string) => text, bg: (_: string, text: string) => text,
-    bold: (text: string) => text, italic: (text: string) => text };
   const db = openDb(scratchDbPath("icons-mount"));
   migrate(db, "project");
   db.prepare("INSERT INTO runs (id, session_id, agent, name, status, model, thinking, step_count, token_count, started_at) VALUES ('r1','s','worker','scribe','running','provider/claude-opus-5.5','xhigh',1,0,0)").run();
@@ -41,16 +41,19 @@ it("mounts the configured icon style without changing any config", () => {
       ["nerd", true, /[\u{F2120}-\u{F2123}] {2}worker scribe/u],
     ] as const) {
       writeFileSync(file, JSON.stringify({ "ui.icons": style, "ui.spiderGlyphs": patched }));
-      let factory: ((tui: unknown, theme: unknown) => { render(width: number): string[]; dispose(): void }) | undefined;
-      const ui = { setWidget: (_key: string, value: unknown) => { if (typeof value === "function") factory = value as typeof factory; },
-        custom: async () => undefined, notify: () => {} };
+      const h = agentsHostFixture();
       const pi = { registerShortcut: () => {}, registerCommand: () => {} };
-      const dispose = mountAgentsUI(pi, { ui } as never, { db, sessionId: "s", cwd,
+      const registration = registerAgentsUI(pi);
+      const dispose = mountAgentsUI(pi, { ui: h.ui } as never, { db, sessionId: "s", cwd, registration, piVersion: "1.2.0",
         modelName: model => model === "provider/claude-opus-5.5" ? "Claude Opus 5.5" : undefined });
-      const widget = factory!({ requestRender() {} }, theme);
-      expect(widget.render(100).join("\n")).toMatch(expected);
-      expect(widget.render(100).join("\n")).toContain("Claude Opus 5.5 · xhigh");
-      widget.dispose(); dispose();
+      try {
+        const widget = h.ui.widgets.get("spider-agents")!;
+        expect(widget.render(100).join("\n")).toMatch(expected);
+        void registration.open();
+        await h.settle();
+        const run = h.focused()?.render(120).find(line => line.includes("scribe"));
+        expect(run).toMatch(/Claude Opus 5\.5 +xhigh/u);
+      } finally { dispose(); await h.settle(); h.close(); }
     }
   } finally { db.close(); }
 });

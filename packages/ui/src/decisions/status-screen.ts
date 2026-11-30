@@ -185,7 +185,8 @@ export class StatusScreen implements Component {
     const name = stripTerminalSequences(current?.sessionName || this.ports.sessionName)
       .replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/gu, " ").trim() || "Untitled session";
     const age = current ? ` · updated ${statusAge(current.createdAt, this.ports.now()).label}` : "";
-    return renderDecisionFrame(width, this.ports, "Status", name + age, [], ({ top, height, margin }) => {
+    const keys = this.waiting.length ? { afterClose: [["↑↓", "focus"], ["Enter", "open decision"]] as const } : {};
+    return renderDecisionFrame(width, this.ports, "Status", name + age, keys, ({ top, height, margin }) => {
       const paneWidth = width - margin;
       this.viewport = { x: margin, y: top, width: paneWidth, height };
       let rows = this.pane.render(paneWidth, height);

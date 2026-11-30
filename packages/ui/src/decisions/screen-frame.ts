@@ -11,10 +11,11 @@ export interface DecisionFramePorts {
 
 export type FrameBody = { top: number; height: number; margin: number };
 type FrameContent = { rows: string[]; canScroll: boolean };
+type KeyHints = readonly (readonly [string, string])[];
 
 export function renderDecisionFrame(
   width: number, ports: DecisionFramePorts, title: string, subtitle: string,
-  keys: readonly (readonly [string, string])[], body: (rect: FrameBody) => FrameContent, context?: string,
+  keys: { beforeClose?: KeyHints; afterClose?: KeyHints }, body: (rect: FrameBody) => FrameContent, context?: string,
 ): string[] {
   const height = ports.height();
   if (height <= 0 || width <= 0) return [];
@@ -35,12 +36,12 @@ export function renderDecisionFrame(
     const separator = "   ";
     const keyHint = ([key, hint]: readonly [string, string]) => theme.fg("accent", key) + theme.fg("dim", ` ${hint}`);
     const fits = (line: string) => margin + visibleWidth(line) <= width;
-    const close = keyHint(["Esc", "close"]);
-    const withShortcut = shortcutHint ? [close, keyHint([shortcutHint, "open from chat"])].join(separator) : close;
-    const end = fits(withShortcut) ? withShortcut : close;
-    const hints = keys.map(keyHint);
-    while (hints.length && !fits([...hints, end].join(separator))) hints.pop();
-    rows.push(fit([...hints, end].join(separator)));
+    const end = [keyHint(["Esc", "close"]), ...(keys.afterClose ?? []).map(keyHint)];
+    if (shortcutHint) end.push(keyHint([shortcutHint, "open from chat"]));
+    while (end.length > 1 && !fits(end.join(separator))) end.pop();
+    const start = (keys.beforeClose ?? []).map(keyHint);
+    while (start.length && !fits([...start, ...end].join(separator))) start.pop();
+    rows.push(fit([...start, ...end].join(separator)));
   }
   // Even when the footer follows a short report, cover the rest of the transcript.
   while (rows.length < height) rows.push("");

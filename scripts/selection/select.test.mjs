@@ -136,7 +136,7 @@ const changed = (file, status = 'M') => ({ file, status });
 const fixture = ({ changes = [], files, records, unmapped, names, ...options } = {}) => selector.selectTests({
   head, inventory, changes,
   map: map(files, { ...Object.fromEntries(inventory.map(file => [file, row()])), ...records }),
-  resolveRelated: async seeds => [...new Set(seeds.flatMap(file => unmapped?.[file] ?? []))],
+  prCalibration: {}, resolveRelated: async seeds => [...new Set(seeds.flatMap(file => unmapped?.[file] ?? []))],
   namedBy: file => names?.[file] ?? [], ...options,
 });
 const selected = result => Object.keys(result.selected).sort();

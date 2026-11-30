@@ -27,7 +27,13 @@ test('balances three workers and the serial tail without changing the selected f
 test('adjusts observed PR times when newer map timings change', () => {
   const map = { a: 200, b: 300, c: 500, d: 0 };
   const calibration = { a: [100, 100], b: [20, 0], d: [7, 0], e: [80, 100] };
-  assert.deepEqual(calibratedDurations(map, calibration, true), { a: 200, b: 20, c: 365, d: 7, e: 80 });
+  assert.deepEqual(calibratedDurations(map, calibration, true), { a: 189.2, b: 20, c: 365, d: 7, e: 80 });
+});
+
+test('retains a bounded historical contribution when case spans collapse or grow', () => {
+  const durations = { a: 0, b: 1000 };
+  const calibration = { a: [100, 100], b: [100, 100] };
+  assert.deepEqual(calibratedDurations(durations, calibration, true), { a: 40, b: 306 });
 });
 
 test('uses observed PR times and unscaled fallback weights when no map exists', () => {

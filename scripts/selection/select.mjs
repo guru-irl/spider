@@ -3,8 +3,8 @@ import { execFileSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, matchesGlob, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { partitionFilesByPhase } from '../test-shards.ts';
 import { createArtifactRouter } from './artifact-routing.mjs';
+import { calibratedDurations, partitionPrFiles } from './balance.mjs';
 import { bundleDigest } from './bundle-keys.mjs';
 import { reviewedBundleConsumers } from './bundle-consumers.mjs';
 import { fixtureBuilders, fixtureEntries, fixtureScope } from './fixture-bundles.mjs';
@@ -18,7 +18,9 @@ const knownResult = new Set(['passed', 'failed', 'skipped']);
 const policyURL = new URL('../test-resources.json', import.meta.url);
 const roamEntriesURL = new URL('../roam-entries.json', import.meta.url);
 const fallbackDurationsURL = new URL('../test-durations.json', import.meta.url);
+const calibrationURL = new URL('./pr-timings.json', import.meta.url);
 const read = file => JSON.parse(readFileSync(file, 'utf8'));
+const defaultPrCalibration = read(calibrationURL);
 
 export const git = (root, ...args) => execFileSync('git', args, {
   cwd: root, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'],
@@ -175,7 +177,7 @@ export function fixtureBlobsAtCommit(root, commit, files = fixtureBuilders) {
 }
 
 export async function selectTests({ head, inventory, changes, mapChanges = [], map, fallback = null,
-  fallbackDurations = {}, namedBy = () => [], fixtureBlobs = () => new Map(), resolveRelated = async () => [],
+  fallbackDurations = {}, prCalibration = defaultPrCalibration, namedBy = () => [], fixtureBlobs = () => new Map(), resolveRelated = async () => [],
   bundleContracts = reviewedBundleConsumers, bundleBlobs = () => new Map(), artifactDigest = () => null,
   reportBundleExclusion = () => {} }) {
   const reasons = new Map();
@@ -304,13 +306,14 @@ export async function selectTests({ head, inventory, changes, mapChanges = [], m
     }
   }
   if (fallback) for (const file of inventory) add(file, `full fallback: ${fallback}`);
-  const durations = map ? Object.fromEntries(Object.entries(map.tests).map(([file, record]) => [file, record.ms])) : fallbackDurations;
+  const rawDurations = map ? Object.fromEntries(Object.entries(map.tests).map(([file, record]) => [file, record.ms])) : fallbackDurations;
+  const durations = calibratedDurations(rawDurations, prCalibration, Boolean(map));
   const files = sorted(reasons.keys());
   const selection = {
     version: 1, head, mode: fallback ? 'full' : 'scoped', fallback,
     mapRunId: map?.runId ?? null, mapCommit: map?.commit ?? null, changedFiles,
     selected: Object.fromEntries(files.map(file => [file, sorted(reasons.get(file))])),
-    groups: partitionFilesByPhase(files, durations, groupCount, readOldPathTests(), prWorkers),
+    groups: partitionPrFiles(files, durations, groupCount, readOldPathTests(), prWorkers),
   };
   return { ...selection, selectionHash: selectionHash(selection) };
 }

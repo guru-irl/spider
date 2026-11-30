@@ -66,8 +66,8 @@ it("uses a live roster snapshot for names without querying the broker during ren
   const makeSession = (id: string, name?: string, runtimeFallbackAlias?: boolean): SessionInfo => (
     { id, name, cwd: "/project", model: "local/model", pid: 0, lastActivity: 0, startedAt: 0, runtimeFallbackAlias }
   );
-  const named = makeSession("019f9857-abcd", "spiderman");
-  const unnamed = makeSession("019f0893-abcd", "s-019f0893", true);
+  const named = makeSession("0190aa01-abcd", "spiderman");
+  const unnamed = makeSession("0190bb02-abcd", "s-0190bb02", true);
   const listSessions = vi.fn(async () => [named, unnamed]);
   let registration!: IntercomExtensionRegistration;
   bus.on(INTERCOM_EXTENSION_REGISTER_EVENT, value => { registration = value; });
@@ -80,9 +80,9 @@ it("uses a live roster snapshot for names without querying the broker during ren
   registration.onEvent({ type: "connection", connected: true, supported: true });
   registration.onEvent({ type: "presence_update", session: { ...named, name: "review lead" } });
   await Promise.resolve();
-  expect(lookup("019f9857")).toBe("review lead");
-  expect(lookup("019f0893")).toBeUndefined();
-  expect(lookup("019f")).toBeUndefined();
+  expect(lookup("0190aa01")).toBe("review lead");
+  expect(lookup("0190bb02")).toBeUndefined();
+  expect(lookup("0190")).toBeUndefined();
   expect(listSessions).toHaveBeenCalledTimes(1);
   registration.onEvent({ type: "session_left", sessionId: named.id });
   expect(lookup(named.id)).toBeUndefined();
@@ -150,7 +150,7 @@ for (const style of ["text", "nerd"] as const) {
     });
 
     it.each(["send", "ask"])("shows the name or ID in intercom %s titles and receipts", action => {
-      const target = "019f9857";
+      const target = "0190aa01";
       for (const [name, expected] of [["spiderman", "spiderman"], [undefined, target]]) {
         const { tools: [tool] } = intercomCards(style, to => to === target ? name : undefined);
         const args = { action, to: target };
@@ -175,11 +175,11 @@ for (const style of ["text", "nerd"] as const) {
     it.each([
       { to: "546bdfe9", details: { runName: "manifest", runId: "546bdfe9" }, target: "manifest" },
       { to: "546bdfe9", details: { runName: "", runId: "546bdfe9" }, target: "546bdfe9" },
-      { to: "019f9857", details: {}, target: "spiderman" },
-      { to: "019f0893", details: {}, target: "019f0893" },
+      { to: "0190aa01", details: {}, target: "spiderman" },
+      { to: "0190bb02", details: {}, target: "0190bb02" },
     ])("displays $target for a Spider message to $to", ({ to, details, target }) => {
       const args = { action: "message", to, message: "Check the manifest" };
-      const sessionTargetName = (id: string) => id === "019f9857" ? "spiderman" : undefined;
+      const sessionTargetName = (id: string) => id === "0190aa01" ? "spiderman" : undefined;
       const rows = renderSpiderResult({ details: { ...details, delivered: true } }, {}, theme, { args, iconStyle: style, sessionTargetName }).render(80);
       expect(rows.map(stripTerminalSequences)[0]).toContain(` ${target} · delivered`);
     });

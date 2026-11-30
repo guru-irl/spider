@@ -191,9 +191,9 @@ test('hover replaces only that tab’s status with a close button in the same sl
   s.event('tab-b', 'on_hover', true);
   expect(s.byId('close-a')).toBeUndefined();
   expect(slot('b')?.styles.size).toEqual([12]);
-  expect(slot('b')?.items).toEqual([s.byId('close-b')]);
+  expect(slot('b')?.items.map((item: any) => item.styles.id?.[0])).toEqual(['close-b']);
   s.event('close-b', 'on_mouse_down', 'left', {});
-  s.event('close-b', 'on_mouse_up', 'left', {});
+  s.event('tab-b', 'on_mouse_up', 'left', {});
   s.event('close-b', 'on_click', {});
   expect(s.calls).toEqual([['tab.close', { id: 'b' }]]);
   s.event('tab-a', 'on_hover', true);

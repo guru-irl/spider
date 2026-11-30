@@ -602,9 +602,9 @@
     ],
     "tabs": [
       {
-        "id": "pi-tab-icon",
-        "anchor": ".when(Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon).size(14)))",
-        "replacement": ".when(Boolean(program?.icon) || (program?.key ?? program?.name)?.toLowerCase() === \"pi\", el => el.child((program?.key ?? program?.name)?.toLowerCase() === \"pi\" ? svg(\"mods/spider-tabs/spider.svg\").size(14).text_color(t.muted) : program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon).size(14)))"
+        "id": "tab-label-only",
+        "anchor": "        .when(Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon).size(14)))\n        .child(div().max_w(170).truncate().child(c.zoomed ? `${name} Z` : name))",
+        "replacement": "        .child(div().max_w(170).truncate().child(c.zoomed ? `${name} Z` : name))"
       },
       {
         "id": "tab-autohide-imports",
@@ -624,7 +624,7 @@
       {
         "id": "tab-autohide-pill",
         "anchor": "      return h_flex().id(`tab-${c.id}`).h(29).px(10).gap(7).rounded(7).items_center().flex_none().text_size(12.8)",
-        "replacement": "      const tab = h_flex().id(`tab-${c.id}`).relative().h_full().px(13).gap(9).items_center().flex_none().text_size(12.8)"
+        "replacement": "      const hovered = this.hoveredTab === c.id;\n      const tab = h_flex().id(`tab-${c.id}`).h(20).px(10).gap(6).rounded(4).items_center().flex_none().text_size(12)"
       },
       {
         "id": "tab-autohide-rename",
@@ -634,7 +634,7 @@
       {
         "id": "tab-autohide-release",
         "anchor": "          else run(\"tab.select\", { id: c.id });",
-        "replacement": "          else run(\"tab.select\", { id: c.id });\n          this.tabAuto?.release();"
+        "replacement": "          else if (from !== null) run(\"tab.select\", { id: c.id });\n          this.tabAuto?.release();"
       },
       {
         "id": "tab-autohide-context",
@@ -642,14 +642,14 @@
         "replacement": "cx.stop_propagation(); if (this.tabAuto) this.tabAuto.context(c, space, cx); else openOverlay({ mod: \"menu\", kind: \"popup\", width: 200, props: { tab: \"tab\", target: { id: c.id, space: space.id } } });"
       },
       {
-        "id": "tab-autohide-pill-popup",
-        "anchor": "child(svg(\"mods/pane/close.svg\").size(12))));\n    };",
-        "replacement": "child(svg(\"mods/pane/close.svg\").size(12))));\n      return this.tabAuto ? this.tabAuto.wrapTab(c, tab) : tab;\n    };"
+        "id": "tab-status-slot",
+        "anchor": "        .when(c.status === \"working\", el => el.child(svg(\"mods/workspace-chrome/spinner.svg\").size(12).flex_none().text_color(t.working).spin(900)))\n        .when(c.status === \"blocked\" || c.status === \"done\", el => el.child(div().size(6).rounded(3).bg(t[c.status])))\n        .when(c.active, el => el.child(div().id(`close-${c.id}`).text_color(t.dim).on_mouse_down(\"left\", stop).on_click((_e, cx) => { cx.stop_propagation(); run(\"tab.close\", { id: c.id }); }).child(svg(\"mods/pane/close.svg\").size(12))));\n    };",
+        "replacement": "        .child(div().size(12).flex_none().flex().items_center().justify_center()\n          .when(hovered, el => el.child(div().id(`close-${c.id}`).text_color(t.dim)\n            .on_mouse_down(\"left\", stop)\n            .on_click((_e, cx) => { cx.stop_propagation(); run(\"tab.close\", { id: c.id }); })\n            .child(svg(\"mods/pane/close.svg\").size(12))))\n          .when(!hovered && c.status === \"working\", el => el.child(div().size(12).flex_none().font_family(\"CaskaydiaCove Nerd Font\").text_size(12).line_height(1).text_color(t.working).frames([\"\\uE3E3\", \"\\uE3E1\", \"\\uE3DF\", \"\\uE3DD\", \"\\uE3DB\", \"\\uE3D9\", \"\\uE3D7\", \"\\uE3D5\", \"\\uE3D3\", \"\\uE3D1\", \"\\uE3CF\", \"\\uE3CD\", \"\\uE3CB\", \"\\uE3C9\"], 1000 / 14)))\n          .when(!hovered && (c.status === \"blocked\" || c.status === \"done\"), el => el.child(div().size(6).rounded(3).bg(t[c.status]))));\n      return this.tabAuto ? this.tabAuto.wrapTab(c, tab) : tab;\n    };"
       },
       {
         "id": "tab-autohide-row",
         "anchor": "    return h_flex().size_full().min_w(0).px(10).pl(lightsPadding).gap(3).items_center().bg(t.chrome).border_b(1).border_color(t.border)",
-        "replacement": "    const row = h_flex().relative().size_full().min_w(0).pl(lightsPadding).items_center().bg(t.chrome)"
+        "replacement": "    const row = h_flex().size_full().min_w(0).pl(lightsPadding).items_center()"
       },
       {
         "id": "tab-autohide-bar-release",
@@ -667,24 +667,19 @@
         "replacement": "() => run(\"window.close\"))));\n    const autoHideBlock = this.tabAuto && props()?.autoHideTabsBlock;\n    return this.tabAuto ? renderTabAutoHide(this, row, autoHideBlock ? find(root, autoHideBlock) : null) : row;\n  }"
       },
       {
-        "id": "moon-working",
-        "anchor": "svg(\"mods/workspace-chrome/spinner.svg\").size(12).flex_none().text_color(t.working).spin(900)",
-        "replacement": "div().size(12).flex_none().font_family(\"CaskaydiaCove Nerd Font\").text_size(12).line_height(1).text_color(t.working).frames([\"\\uE3E3\", \"\\uE3E1\", \"\\uE3DF\", \"\\uE3DD\", \"\\uE3DB\", \"\\uE3D9\", \"\\uE3D7\", \"\\uE3D5\", \"\\uE3D3\", \"\\uE3D1\", \"\\uE3CF\", \"\\uE3CD\", \"\\uE3CB\", \"\\uE3C9\"], 1000 / 14)"
-      },
-      {
-        "id": "tab-flat-fill",
+        "id": "tab-chip-fill",
         "anchor": "        .border(1).border_color(c.active ? t.border : t.chrome).bg(c.active ? t.raised : t.chrome).text_color(c.active ? t.foreground : t.muted)\n        .hover(s => s.bg(t.hover))",
-        "replacement": "        .border_r(1).border_color(\"#38383a\").bg(c.active ? \"#ffffff19\" : t.chrome).text_color(c.active ? t.foreground : t.muted)\n        .when(!c.active, el => el.hover(s => s.bg(t.hover)))\n        .when(c.active, el => el.child(div().id(`tab-accent-${c.id}`).absolute().top(0).left(0).right(1).h(2).bg(t.accent)))"
+        "replacement": "        .bg(c.active ? \"#ffffff1f\" : \"#ffffff0d\").text_color(c.active ? t.foreground : t.muted)\n        .when(!c.active, el => el.hover(s => s.bg(\"#ffffff17\")))\n        .on_hover((inside, cx) => {\n          if (inside) this.hoveredTab = c.id;\n          else if (this.hoveredTab === c.id) this.hoveredTab = undefined;\n          else return;\n          cx.notify();\n        })"
       },
       {
         "id": "tab-dock-restore",
         "anchor": "    const enabled = shared(\"workspace.panels\") ?? [\"files\", \"changes\"];\n    this.syncPanel(space, panel, body, enabled);\n    const panelButton = (id, label, icon) => {\n      const on = panel && !panel.hidden && body?.active === id;\n      return h_flex().id(`panel-${id}`).h(26).px(8).gap(5).flex_none().items_center().rounded(6)\n        .text_size(12).bg(on ? t.selected : t.chrome).text_color(on ? t.foreground : t.muted)\n        .hover(s => s.bg(t.hover)).on_mouse_down(\"left\", stop)\n        .on_click(() => {\n          if (on) run(\"layout.hide\", { id: \"panel\" });\n          else { run(\"layout.select\", { stack: \"panel-body\", child: id }); run(\"layout.show\", { id: \"panel\" }); }\n        }).child(svg(icon).size(14)).child(label);\n    };",
-        "replacement": "    this.syncPanel(space, panel, body, [\"files\", \"changes\", \"spider\"]);\n    const add = button(\"tab-new\", \"+\", (_e, cx) => this.tabAuto ? this.tabAuto.newMenu(cx) : openOverlay({ mod: \"new-menu\", kind: \"popup\", width: 250, height: 512 })).size(TAB_BAR_HEIGHT).border_r(1).border_color(\"#38383a\").tooltip(\"New tab\");"
+        "replacement": "    this.syncPanel(space, panel, body, [\"files\", \"changes\", \"spider\"]);\n    const add = button(\"tab-new\", \"+\", (_e, cx) => this.tabAuto ? this.tabAuto.newMenu(cx) : openOverlay({ mod: \"new-menu\", kind: \"popup\", width: 250, height: 512 }), 20, \"#ffffff17\").rounded(4).tooltip(\"New tab\");"
       },
       {
-        "id": "tab-square-controls",
-        "anchor": ".justify_center().rounded(6).text_color(t.dim)",
-        "replacement": ".justify_center().text_color(t.dim)"
+        "id": "tab-button-size",
+        "anchor": "    const button = (id, label, action) => div().id(id).size(26).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))",
+        "replacement": "    const button = (id, label, action, size = TAB_BAR_HEIGHT, fill = t.hover) => div().id(id).size(size).flex_none().flex().items_center().justify_center().text_color(t.dim).hover(s => s.bg(fill).text_color(t.foreground))"
       },
       {
         "id": "tab-no-gutter",
@@ -692,14 +687,14 @@
         "replacement": "      ? Math.max(0, (root.traffic_lights[0] + 64) / settings().zoom - (sidebar?.hidden ? 0 : sidebar?.size?.px ?? 0))\n      : 0;"
       },
       {
-        "id": "tab-no-gap",
+        "id": "tab-chip-gap",
         "anchor": ".h_full().items_center().gap(3).overflow_x_scrollbar()",
-        "replacement": ".h_full().items_center().overflow_x_scrollbar()"
+        "replacement": ".h_full().items_center().gap(4).overflow_x_scrollbar()"
       },
       {
-        "id": "tab-bottom-rule",
-        "anchor": "      .child(button(\"tab-new\", \"+\", () => openOverlay({ mod: \"new-menu\", kind: \"popup\", width: 250, height: 512 })))\n      .when(enabled.includes(\"files\"), el => el.child(panelButton(\"files\", \"Files\", \"mods/files/file.svg\")))\n      .when(enabled.includes(\"changes\"), el => el.child(panelButton(\"changes\", \"Changes\", \"mods/changes/changes.svg\")))",
-        "replacement": "      .child(div().id(\"tabs-bottom-rule\").absolute().left(0).right(0).bottom(0).h(1).bg(\"#38383a\"))"
+        "id": "tab-controls-only",
+        "anchor": "      .child(button(\"tab-new\", \"+\", () => openOverlay({ mod: \"new-menu\", kind: \"popup\", width: 250, height: 512 })))\n      .when(enabled.includes(\"files\"), el => el.child(panelButton(\"files\", \"Files\", \"mods/files/file.svg\")))\n      .when(enabled.includes(\"changes\"), el => el.child(panelButton(\"changes\", \"Changes\", \"mods/changes/changes.svg\")))\n      .when(w?.buttons, el => el.child(button(\"minimize\",",
+        "replacement": "      .when(w?.buttons, el => el.child(button(\"minimize\","
       }
     ],
     "workspace-chrome": [
@@ -1717,9 +1712,9 @@
         ],
         "tabs": [
           {
-            "id": "pi-tab-icon",
-            "anchor": ".when(Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon).size(14)))",
-            "replacement": ".when(Boolean(program?.icon) || (program?.key ?? program?.name)?.toLowerCase() === \"pi\", el => el.child((program?.key ?? program?.name)?.toLowerCase() === \"pi\" ? svg(\"mods/spider-tabs/spider.svg\").size(14).text_color(t.muted) : program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon).size(14)))",
+            "id": "tab-label-only",
+            "anchor": "        .when(Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon).size(14)))\n        .child(div().max_w(170).truncate().child(c.zoomed ? `${name} Z` : name))",
+            "replacement": "        .child(div().max_w(170).truncate().child(c.zoomed ? `${name} Z` : name))",
             "file": "main.js"
           },
           {
@@ -1743,7 +1738,7 @@
           {
             "id": "tab-autohide-pill",
             "anchor": "      return h_flex().id(`tab-${c.id}`).h(29).px(10).gap(7).rounded(7).items_center().flex_none().text_size(12.8)",
-            "replacement": "      const tab = h_flex().id(`tab-${c.id}`).relative().h_full().px(13).gap(9).items_center().flex_none().text_size(12.8)",
+            "replacement": "      const hovered = this.hoveredTab === c.id;\n      const tab = h_flex().id(`tab-${c.id}`).h(20).px(10).gap(6).rounded(4).items_center().flex_none().text_size(12)",
             "file": "main.js"
           },
           {
@@ -1755,7 +1750,7 @@
           {
             "id": "tab-autohide-release",
             "anchor": "          else run(\"tab.select\", { id: c.id });",
-            "replacement": "          else run(\"tab.select\", { id: c.id });\n          this.tabAuto?.release();",
+            "replacement": "          else if (from !== null) run(\"tab.select\", { id: c.id });\n          this.tabAuto?.release();",
             "file": "main.js"
           },
           {
@@ -1765,15 +1760,15 @@
             "file": "main.js"
           },
           {
-            "id": "tab-autohide-pill-popup",
-            "anchor": "child(svg(\"mods/pane/close.svg\").size(12))));\n    };",
-            "replacement": "child(svg(\"mods/pane/close.svg\").size(12))));\n      return this.tabAuto ? this.tabAuto.wrapTab(c, tab) : tab;\n    };",
+            "id": "tab-status-slot",
+            "anchor": "        .when(c.status === \"working\", el => el.child(svg(\"mods/workspace-chrome/spinner.svg\").size(12).flex_none().text_color(t.working).spin(900)))\n        .when(c.status === \"blocked\" || c.status === \"done\", el => el.child(div().size(6).rounded(3).bg(t[c.status])))\n        .when(c.active, el => el.child(div().id(`close-${c.id}`).text_color(t.dim).on_mouse_down(\"left\", stop).on_click((_e, cx) => { cx.stop_propagation(); run(\"tab.close\", { id: c.id }); }).child(svg(\"mods/pane/close.svg\").size(12))));\n    };",
+            "replacement": "        .child(div().size(12).flex_none().flex().items_center().justify_center()\n          .when(hovered, el => el.child(div().id(`close-${c.id}`).text_color(t.dim)\n            .on_mouse_down(\"left\", stop)\n            .on_click((_e, cx) => { cx.stop_propagation(); run(\"tab.close\", { id: c.id }); })\n            .child(svg(\"mods/pane/close.svg\").size(12))))\n          .when(!hovered && c.status === \"working\", el => el.child(div().size(12).flex_none().font_family(\"CaskaydiaCove Nerd Font\").text_size(12).line_height(1).text_color(t.working).frames([\"\\uE3E3\", \"\\uE3E1\", \"\\uE3DF\", \"\\uE3DD\", \"\\uE3DB\", \"\\uE3D9\", \"\\uE3D7\", \"\\uE3D5\", \"\\uE3D3\", \"\\uE3D1\", \"\\uE3CF\", \"\\uE3CD\", \"\\uE3CB\", \"\\uE3C9\"], 1000 / 14)))\n          .when(!hovered && (c.status === \"blocked\" || c.status === \"done\"), el => el.child(div().size(6).rounded(3).bg(t[c.status]))));\n      return this.tabAuto ? this.tabAuto.wrapTab(c, tab) : tab;\n    };",
             "file": "main.js"
           },
           {
             "id": "tab-autohide-row",
             "anchor": "    return h_flex().size_full().min_w(0).px(10).pl(lightsPadding).gap(3).items_center().bg(t.chrome).border_b(1).border_color(t.border)",
-            "replacement": "    const row = h_flex().relative().size_full().min_w(0).pl(lightsPadding).items_center().bg(t.chrome)",
+            "replacement": "    const row = h_flex().size_full().min_w(0).pl(lightsPadding).items_center()",
             "file": "main.js"
           },
           {
@@ -1795,27 +1790,21 @@
             "file": "main.js"
           },
           {
-            "id": "moon-working",
-            "anchor": "svg(\"mods/workspace-chrome/spinner.svg\").size(12).flex_none().text_color(t.working).spin(900)",
-            "replacement": "div().size(12).flex_none().font_family(\"CaskaydiaCove Nerd Font\").text_size(12).line_height(1).text_color(t.working).frames([\"\\uE3E3\", \"\\uE3E1\", \"\\uE3DF\", \"\\uE3DD\", \"\\uE3DB\", \"\\uE3D9\", \"\\uE3D7\", \"\\uE3D5\", \"\\uE3D3\", \"\\uE3D1\", \"\\uE3CF\", \"\\uE3CD\", \"\\uE3CB\", \"\\uE3C9\"], 1000 / 14)",
-            "file": "main.js"
-          },
-          {
-            "id": "tab-flat-fill",
+            "id": "tab-chip-fill",
             "anchor": "        .border(1).border_color(c.active ? t.border : t.chrome).bg(c.active ? t.raised : t.chrome).text_color(c.active ? t.foreground : t.muted)\n        .hover(s => s.bg(t.hover))",
-            "replacement": "        .border_r(1).border_color(\"#38383a\").bg(c.active ? \"#ffffff19\" : t.chrome).text_color(c.active ? t.foreground : t.muted)\n        .when(!c.active, el => el.hover(s => s.bg(t.hover)))\n        .when(c.active, el => el.child(div().id(`tab-accent-${c.id}`).absolute().top(0).left(0).right(1).h(2).bg(t.accent)))",
+            "replacement": "        .bg(c.active ? \"#ffffff1f\" : \"#ffffff0d\").text_color(c.active ? t.foreground : t.muted)\n        .when(!c.active, el => el.hover(s => s.bg(\"#ffffff17\")))\n        .on_hover((inside, cx) => {\n          if (inside) this.hoveredTab = c.id;\n          else if (this.hoveredTab === c.id) this.hoveredTab = undefined;\n          else return;\n          cx.notify();\n        })",
             "file": "main.js"
           },
           {
             "id": "tab-dock-restore",
             "anchor": "    const enabled = shared(\"workspace.panels\") ?? [\"files\", \"changes\"];\n    this.syncPanel(space, panel, body, enabled);\n    const panelButton = (id, label, icon) => {\n      const on = panel && !panel.hidden && body?.active === id;\n      return h_flex().id(`panel-${id}`).h(26).px(8).gap(5).flex_none().items_center().rounded(6)\n        .text_size(12).bg(on ? t.selected : t.chrome).text_color(on ? t.foreground : t.muted)\n        .hover(s => s.bg(t.hover)).on_mouse_down(\"left\", stop)\n        .on_click(() => {\n          if (on) run(\"layout.hide\", { id: \"panel\" });\n          else { run(\"layout.select\", { stack: \"panel-body\", child: id }); run(\"layout.show\", { id: \"panel\" }); }\n        }).child(svg(icon).size(14)).child(label);\n    };",
-            "replacement": "    this.syncPanel(space, panel, body, [\"files\", \"changes\", \"spider\"]);\n    const add = button(\"tab-new\", \"+\", (_e, cx) => this.tabAuto ? this.tabAuto.newMenu(cx) : openOverlay({ mod: \"new-menu\", kind: \"popup\", width: 250, height: 512 })).size(TAB_BAR_HEIGHT).border_r(1).border_color(\"#38383a\").tooltip(\"New tab\");",
+            "replacement": "    this.syncPanel(space, panel, body, [\"files\", \"changes\", \"spider\"]);\n    const add = button(\"tab-new\", \"+\", (_e, cx) => this.tabAuto ? this.tabAuto.newMenu(cx) : openOverlay({ mod: \"new-menu\", kind: \"popup\", width: 250, height: 512 }), 20, \"#ffffff17\").rounded(4).tooltip(\"New tab\");",
             "file": "main.js"
           },
           {
-            "id": "tab-square-controls",
-            "anchor": ".justify_center().rounded(6).text_color(t.dim)",
-            "replacement": ".justify_center().text_color(t.dim)",
+            "id": "tab-button-size",
+            "anchor": "    const button = (id, label, action) => div().id(id).size(26).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))",
+            "replacement": "    const button = (id, label, action, size = TAB_BAR_HEIGHT, fill = t.hover) => div().id(id).size(size).flex_none().flex().items_center().justify_center().text_color(t.dim).hover(s => s.bg(fill).text_color(t.foreground))",
             "file": "main.js"
           },
           {
@@ -1825,15 +1814,15 @@
             "file": "main.js"
           },
           {
-            "id": "tab-no-gap",
+            "id": "tab-chip-gap",
             "anchor": ".h_full().items_center().gap(3).overflow_x_scrollbar()",
-            "replacement": ".h_full().items_center().overflow_x_scrollbar()",
+            "replacement": ".h_full().items_center().gap(4).overflow_x_scrollbar()",
             "file": "main.js"
           },
           {
-            "id": "tab-bottom-rule",
-            "anchor": "      .child(button(\"tab-new\", \"+\", () => openOverlay({ mod: \"new-menu\", kind: \"popup\", width: 250, height: 512 })))\n      .when(enabled.includes(\"files\"), el => el.child(panelButton(\"files\", \"Files\", \"mods/files/file.svg\")))\n      .when(enabled.includes(\"changes\"), el => el.child(panelButton(\"changes\", \"Changes\", \"mods/changes/changes.svg\")))",
-            "replacement": "      .child(div().id(\"tabs-bottom-rule\").absolute().left(0).right(0).bottom(0).h(1).bg(\"#38383a\"))",
+            "id": "tab-controls-only",
+            "anchor": "      .child(button(\"tab-new\", \"+\", () => openOverlay({ mod: \"new-menu\", kind: \"popup\", width: 250, height: 512 })))\n      .when(enabled.includes(\"files\"), el => el.child(panelButton(\"files\", \"Files\", \"mods/files/file.svg\")))\n      .when(enabled.includes(\"changes\"), el => el.child(panelButton(\"changes\", \"Changes\", \"mods/changes/changes.svg\")))\n      .when(w?.buttons, el => el.child(button(\"minimize\",",
+            "replacement": "      .when(w?.buttons, el => el.child(button(\"minimize\",",
             "file": "main.js"
           }
         ],
@@ -1913,7 +1902,7 @@
         "picker/mod.json": "ca186ee1f13241f1f9b8facf092138214ca840a6a4d2865618a21934ffcda34d",
         "spaces/main.js": "dae4eccc00a521c88875e25435f902e019783f8a4d224f36e7723c5f3031732f",
         "spaces/mod.json": "8357ce89d375376872b6db414b9555b26936b2e9d61e44275dc2e2bfe2a5783e",
-        "tabs/main.js": "8cff6229bc849fe49b0b25dcad872b7f0972e7e2e417691aef3894b72007d318",
+        "tabs/main.js": "d7643a0db7fa1bac9c1683d7158f4f3876aae287c547548c2776849b9c63ceaa",
         "tabs/mod.json": "bd2a09edf56933dd318e75ce134b2c48aed56010b825f3c936f92a995e686c4d",
         "tabs/win-close.svg": "bc46f314ea68818459856618e10f694e53cccd947b3069286f1988927e8a1fac",
         "tabs/win-max.svg": "d8f2df2b1c3b3416ab765be0ad0b6f453f4c89e0c01ac01e4e10bd12e01b109a",
@@ -2126,22 +2115,21 @@
           "tab-autohide-imports",
           "tab-autohide-init",
           "tab-autohide-render",
-          "tab-square-controls",
+          "tab-button-size",
           "tab-autohide-pill",
-          "tab-flat-fill",
+          "tab-chip-fill",
           "tab-autohide-rename",
           "tab-autohide-release",
           "tab-autohide-context",
-          "pi-tab-icon",
-          "moon-working",
-          "tab-autohide-pill-popup",
+          "tab-label-only",
+          "tab-status-slot",
           "tab-no-gutter",
           "tab-dock-restore",
           "tab-autohide-row",
           "tab-autohide-bar-release",
-          "tab-no-gap",
+          "tab-chip-gap",
           "tab-autohide-new-menu",
-          "tab-bottom-rule",
+          "tab-controls-only",
           "tab-autohide-popup"
         ],
         "tabs/mod.json": [],
@@ -3257,9 +3245,9 @@
         ],
         "tabs": [
           {
-            "id": "pi-tab-icon",
-            "anchor": ".when(Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon).size(14)))",
-            "replacement": ".when(Boolean(program?.icon) || (program?.key ?? program?.name)?.toLowerCase() === \"pi\", el => el.child((program?.key ?? program?.name)?.toLowerCase() === \"pi\" ? svg(\"mods/spider-tabs/spider.svg\").size(14).text_color(t.muted) : program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon).size(14)))",
+            "id": "tab-label-only",
+            "anchor": "        .when(Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon).size(14)))\n        .child(div().max_w(170).truncate().child(c.zoomed ? `${name} Z` : name))",
+            "replacement": "        .child(div().max_w(170).truncate().child(c.zoomed ? `${name} Z` : name))",
             "file": "main.js"
           },
           {
@@ -3283,7 +3271,7 @@
           {
             "id": "tab-autohide-pill",
             "anchor": "      return h_flex().id(`tab-${c.id}`).h(29).px(10).gap(7).rounded(7).items_center().flex_none().text_size(12.8)",
-            "replacement": "      const tab = h_flex().id(`tab-${c.id}`).relative().h_full().px(13).gap(9).items_center().flex_none().text_size(12.8)",
+            "replacement": "      const hovered = this.hoveredTab === c.id;\n      const tab = h_flex().id(`tab-${c.id}`).h(20).px(10).gap(6).rounded(4).items_center().flex_none().text_size(12)",
             "file": "main.js"
           },
           {
@@ -3295,7 +3283,7 @@
           {
             "id": "tab-autohide-release",
             "anchor": "          else run(\"tab.select\", { id: c.id });",
-            "replacement": "          else run(\"tab.select\", { id: c.id });\n          this.tabAuto?.release();",
+            "replacement": "          else if (from !== null) run(\"tab.select\", { id: c.id });\n          this.tabAuto?.release();",
             "file": "main.js"
           },
           {
@@ -3305,15 +3293,15 @@
             "file": "main.js"
           },
           {
-            "id": "tab-autohide-pill-popup",
-            "anchor": "child(svg(\"mods/pane/close.svg\").size(12))));\n    };",
-            "replacement": "child(svg(\"mods/pane/close.svg\").size(12))));\n      return this.tabAuto ? this.tabAuto.wrapTab(c, tab) : tab;\n    };",
+            "id": "tab-status-slot",
+            "anchor": "        .when(c.status === \"working\", el => el.child(svg(\"mods/workspace-chrome/spinner.svg\").size(12).flex_none().text_color(t.working).spin(900)))\n        .when(c.status === \"blocked\" || c.status === \"done\", el => el.child(div().size(6).rounded(3).bg(t[c.status])))\n        .when(c.active, el => el.child(div().id(`close-${c.id}`).text_color(t.dim).on_mouse_down(\"left\", stop).on_click((_e, cx) => { cx.stop_propagation(); run(\"tab.close\", { id: c.id }); }).child(svg(\"mods/pane/close.svg\").size(12))));\n    };",
+            "replacement": "        .child(div().size(12).flex_none().flex().items_center().justify_center()\n          .when(hovered, el => el.child(div().id(`close-${c.id}`).text_color(t.dim)\n            .on_mouse_down(\"left\", stop)\n            .on_click((_e, cx) => { cx.stop_propagation(); run(\"tab.close\", { id: c.id }); })\n            .child(svg(\"mods/pane/close.svg\").size(12))))\n          .when(!hovered && c.status === \"working\", el => el.child(div().size(12).flex_none().font_family(\"CaskaydiaCove Nerd Font\").text_size(12).line_height(1).text_color(t.working).frames([\"\\uE3E3\", \"\\uE3E1\", \"\\uE3DF\", \"\\uE3DD\", \"\\uE3DB\", \"\\uE3D9\", \"\\uE3D7\", \"\\uE3D5\", \"\\uE3D3\", \"\\uE3D1\", \"\\uE3CF\", \"\\uE3CD\", \"\\uE3CB\", \"\\uE3C9\"], 1000 / 14)))\n          .when(!hovered && (c.status === \"blocked\" || c.status === \"done\"), el => el.child(div().size(6).rounded(3).bg(t[c.status]))));\n      return this.tabAuto ? this.tabAuto.wrapTab(c, tab) : tab;\n    };",
             "file": "main.js"
           },
           {
             "id": "tab-autohide-row",
             "anchor": "    return h_flex().size_full().min_w(0).px(10).pl(lightsPadding).gap(3).items_center().bg(t.chrome).border_b(1).border_color(t.border)",
-            "replacement": "    const row = h_flex().relative().size_full().min_w(0).pl(lightsPadding).items_center().bg(t.chrome)",
+            "replacement": "    const row = h_flex().size_full().min_w(0).pl(lightsPadding).items_center()",
             "file": "main.js"
           },
           {
@@ -3335,27 +3323,21 @@
             "file": "main.js"
           },
           {
-            "id": "moon-working",
-            "anchor": "svg(\"mods/workspace-chrome/spinner.svg\").size(12).flex_none().text_color(t.working).spin(900)",
-            "replacement": "div().size(12).flex_none().font_family(\"CaskaydiaCove Nerd Font\").text_size(12).line_height(1).text_color(t.working).frames([\"\\uE3E3\", \"\\uE3E1\", \"\\uE3DF\", \"\\uE3DD\", \"\\uE3DB\", \"\\uE3D9\", \"\\uE3D7\", \"\\uE3D5\", \"\\uE3D3\", \"\\uE3D1\", \"\\uE3CF\", \"\\uE3CD\", \"\\uE3CB\", \"\\uE3C9\"], 1000 / 14)",
-            "file": "main.js"
-          },
-          {
-            "id": "tab-flat-fill",
+            "id": "tab-chip-fill",
             "anchor": "        .border(1).border_color(c.active ? t.border : t.chrome).bg(c.active ? t.raised : t.chrome).text_color(c.active ? t.foreground : t.muted)\n        .hover(s => s.bg(t.hover))",
-            "replacement": "        .border_r(1).border_color(\"#38383a\").bg(c.active ? \"#ffffff19\" : t.chrome).text_color(c.active ? t.foreground : t.muted)\n        .when(!c.active, el => el.hover(s => s.bg(t.hover)))\n        .when(c.active, el => el.child(div().id(`tab-accent-${c.id}`).absolute().top(0).left(0).right(1).h(2).bg(t.accent)))",
+            "replacement": "        .bg(c.active ? \"#ffffff1f\" : \"#ffffff0d\").text_color(c.active ? t.foreground : t.muted)\n        .when(!c.active, el => el.hover(s => s.bg(\"#ffffff17\")))\n        .on_hover((inside, cx) => {\n          if (inside) this.hoveredTab = c.id;\n          else if (this.hoveredTab === c.id) this.hoveredTab = undefined;\n          else return;\n          cx.notify();\n        })",
             "file": "main.js"
           },
           {
             "id": "tab-dock-restore",
             "anchor": "    const enabled = shared(\"workspace.panels\") ?? [\"files\", \"changes\"];\n    this.syncPanel(space, panel, body, enabled);\n    const panelButton = (id, label, icon) => {\n      const on = panel && !panel.hidden && body?.active === id;\n      return h_flex().id(`panel-${id}`).h(26).px(8).gap(5).flex_none().items_center().rounded(6)\n        .text_size(12).bg(on ? t.selected : t.chrome).text_color(on ? t.foreground : t.muted)\n        .hover(s => s.bg(t.hover)).on_mouse_down(\"left\", stop)\n        .on_click(() => {\n          if (on) run(\"layout.hide\", { id: \"panel\" });\n          else { run(\"layout.select\", { stack: \"panel-body\", child: id }); run(\"layout.show\", { id: \"panel\" }); }\n        }).child(svg(icon).size(14)).child(label);\n    };",
-            "replacement": "    this.syncPanel(space, panel, body, [\"files\", \"changes\", \"spider\"]);\n    const add = button(\"tab-new\", \"+\", (_e, cx) => this.tabAuto ? this.tabAuto.newMenu(cx) : openOverlay({ mod: \"new-menu\", kind: \"popup\", width: 250, height: 512 })).size(TAB_BAR_HEIGHT).border_r(1).border_color(\"#38383a\").tooltip(\"New tab\");",
+            "replacement": "    this.syncPanel(space, panel, body, [\"files\", \"changes\", \"spider\"]);\n    const add = button(\"tab-new\", \"+\", (_e, cx) => this.tabAuto ? this.tabAuto.newMenu(cx) : openOverlay({ mod: \"new-menu\", kind: \"popup\", width: 250, height: 512 }), 20, \"#ffffff17\").rounded(4).tooltip(\"New tab\");",
             "file": "main.js"
           },
           {
-            "id": "tab-square-controls",
-            "anchor": ".justify_center().rounded(6).text_color(t.dim)",
-            "replacement": ".justify_center().text_color(t.dim)",
+            "id": "tab-button-size",
+            "anchor": "    const button = (id, label, action) => div().id(id).size(26).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))",
+            "replacement": "    const button = (id, label, action, size = TAB_BAR_HEIGHT, fill = t.hover) => div().id(id).size(size).flex_none().flex().items_center().justify_center().text_color(t.dim).hover(s => s.bg(fill).text_color(t.foreground))",
             "file": "main.js"
           },
           {
@@ -3365,15 +3347,15 @@
             "file": "main.js"
           },
           {
-            "id": "tab-no-gap",
+            "id": "tab-chip-gap",
             "anchor": ".h_full().items_center().gap(3).overflow_x_scrollbar()",
-            "replacement": ".h_full().items_center().overflow_x_scrollbar()",
+            "replacement": ".h_full().items_center().gap(4).overflow_x_scrollbar()",
             "file": "main.js"
           },
           {
-            "id": "tab-bottom-rule",
-            "anchor": "      .child(button(\"tab-new\", \"+\", () => openOverlay({ mod: \"new-menu\", kind: \"popup\", width: 250, height: 512 })))\n      .when(enabled.includes(\"files\"), el => el.child(panelButton(\"files\", \"Files\", \"mods/files/file.svg\")))\n      .when(enabled.includes(\"changes\"), el => el.child(panelButton(\"changes\", \"Changes\", \"mods/changes/changes.svg\")))",
-            "replacement": "      .child(div().id(\"tabs-bottom-rule\").absolute().left(0).right(0).bottom(0).h(1).bg(\"#38383a\"))",
+            "id": "tab-controls-only",
+            "anchor": "      .child(button(\"tab-new\", \"+\", () => openOverlay({ mod: \"new-menu\", kind: \"popup\", width: 250, height: 512 })))\n      .when(enabled.includes(\"files\"), el => el.child(panelButton(\"files\", \"Files\", \"mods/files/file.svg\")))\n      .when(enabled.includes(\"changes\"), el => el.child(panelButton(\"changes\", \"Changes\", \"mods/changes/changes.svg\")))\n      .when(w?.buttons, el => el.child(button(\"minimize\",",
+            "replacement": "      .when(w?.buttons, el => el.child(button(\"minimize\",",
             "file": "main.js"
           }
         ],
@@ -3471,7 +3453,7 @@
         "picker/mod.json": "ca186ee1f13241f1f9b8facf092138214ca840a6a4d2865618a21934ffcda34d",
         "spaces/main.js": "cf8839106c224bdf1385c146cfad5f148463cd3684b0d8c8e0640828be2d5900",
         "spaces/mod.json": "8357ce89d375376872b6db414b9555b26936b2e9d61e44275dc2e2bfe2a5783e",
-        "tabs/main.js": "1b2ec1bfed5bda98fac779a336f54d4c96a49a4b0188fbafe115855bed6b0c35",
+        "tabs/main.js": "4b94482d8da346580109ae4caffc397f68f213ba03d028e88fe15f871e34a31c",
         "tabs/mod.json": "bd2a09edf56933dd318e75ce134b2c48aed56010b825f3c936f92a995e686c4d",
         "tabs/win-close.svg": "bc46f314ea68818459856618e10f694e53cccd947b3069286f1988927e8a1fac",
         "tabs/win-max.svg": "d8f2df2b1c3b3416ab765be0ad0b6f453f4c89e0c01ac01e4e10bd12e01b109a",
@@ -3688,22 +3670,21 @@
           "tab-autohide-imports",
           "tab-autohide-init",
           "tab-autohide-render",
-          "tab-square-controls",
+          "tab-button-size",
           "tab-autohide-pill",
-          "tab-flat-fill",
+          "tab-chip-fill",
           "tab-autohide-rename",
           "tab-autohide-release",
           "tab-autohide-context",
-          "pi-tab-icon",
-          "moon-working",
-          "tab-autohide-pill-popup",
+          "tab-label-only",
+          "tab-status-slot",
           "tab-no-gutter",
           "tab-dock-restore",
           "tab-autohide-row",
           "tab-autohide-bar-release",
-          "tab-no-gap",
+          "tab-chip-gap",
           "tab-autohide-new-menu",
-          "tab-bottom-rule",
+          "tab-controls-only",
           "tab-autohide-popup"
         ],
         "tabs/mod.json": [],
@@ -3835,14 +3816,7 @@
             "file": "main.js"
           }
         ],
-        "tabs": [
-          {
-            "id": "pi-tab-icon",
-            "anchor": ".when(Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon).size(14)))",
-            "replacement": ".when(Boolean(program?.icon) && (program?.key ?? program?.name)?.toLowerCase() !== \"pi\", el => el.child(program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon).size(14)))",
-            "file": "main.js"
-          }
-        ],
+        "tabs": [],
         "workspace-chrome": [
           {
             "id": "square-sidebar-chrome",
@@ -4842,9 +4816,9 @@
         ],
         "tabs": [
           {
-            "id": "pi-tab-icon",
-            "anchor": ".when(Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon).size(14)))",
-            "replacement": ".when(Boolean(program?.icon) && (program?.key ?? program?.name)?.toLowerCase() !== \"pi\", el => el.child(program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon).size(14)))",
+            "id": "tab-label-only",
+            "anchor": "        .when(Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon).size(14)))\n        .child(div().max_w(170).truncate().child(c.zoomed ? `${name} Z` : name))",
+            "replacement": "        .child(div().max_w(170).truncate().child(c.zoomed ? `${name} Z` : name))",
             "file": "main.js"
           },
           {
@@ -4868,7 +4842,7 @@
           {
             "id": "tab-autohide-pill",
             "anchor": "      return h_flex().id(`tab-${c.id}`).h(29).px(10).gap(7).rounded(7).items_center().flex_none().text_size(12.8)",
-            "replacement": "      const tab = h_flex().id(`tab-${c.id}`).relative().h_full().px(13).gap(9).items_center().flex_none().text_size(12.8)",
+            "replacement": "      const hovered = this.hoveredTab === c.id;\n      const tab = h_flex().id(`tab-${c.id}`).h(20).px(10).gap(6).rounded(4).items_center().flex_none().text_size(12)",
             "file": "main.js"
           },
           {
@@ -4880,7 +4854,7 @@
           {
             "id": "tab-autohide-release",
             "anchor": "          else run(\"tab.select\", { id: c.id });",
-            "replacement": "          else run(\"tab.select\", { id: c.id });\n          this.tabAuto?.release();",
+            "replacement": "          else if (from !== null) run(\"tab.select\", { id: c.id });\n          this.tabAuto?.release();",
             "file": "main.js"
           },
           {
@@ -4890,15 +4864,15 @@
             "file": "main.js"
           },
           {
-            "id": "tab-autohide-pill-popup",
-            "anchor": "child(svg(\"mods/pane/close.svg\").size(12))));\n    };",
-            "replacement": "child(svg(\"mods/pane/close.svg\").size(12))));\n      return this.tabAuto ? this.tabAuto.wrapTab(c, tab) : tab;\n    };",
+            "id": "tab-status-slot",
+            "anchor": "        .when(c.status === \"working\", el => el.child(svg(\"mods/workspace-chrome/spinner.svg\").size(12).flex_none().text_color(t.working).spin(900)))\n        .when(c.status === \"blocked\" || c.status === \"done\", el => el.child(div().size(6).rounded(3).bg(t[c.status])))\n        .when(c.active, el => el.child(div().id(`close-${c.id}`).text_color(t.dim).on_mouse_down(\"left\", stop).on_click((_e, cx) => { cx.stop_propagation(); run(\"tab.close\", { id: c.id }); }).child(svg(\"mods/pane/close.svg\").size(12))));\n    };",
+            "replacement": "        .child(div().size(12).flex_none().flex().items_center().justify_center()\n          .when(hovered, el => el.child(div().id(`close-${c.id}`).text_color(t.dim)\n            .on_mouse_down(\"left\", stop)\n            .on_click((_e, cx) => { cx.stop_propagation(); run(\"tab.close\", { id: c.id }); })\n            .child(svg(\"mods/pane/close.svg\").size(12))))\n          .when(!hovered && c.status === \"working\", el => el.child(div().size(12).flex_none().font_family(\"CaskaydiaCove Nerd Font\").text_size(12).line_height(1).text_color(t.working).frames([\"\\uE3E3\", \"\\uE3E1\", \"\\uE3DF\", \"\\uE3DD\", \"\\uE3DB\", \"\\uE3D9\", \"\\uE3D7\", \"\\uE3D5\", \"\\uE3D3\", \"\\uE3D1\", \"\\uE3CF\", \"\\uE3CD\", \"\\uE3CB\", \"\\uE3C9\"], 1000 / 14)))\n          .when(!hovered && (c.status === \"blocked\" || c.status === \"done\"), el => el.child(div().size(6).rounded(3).bg(t[c.status]))));\n      return this.tabAuto ? this.tabAuto.wrapTab(c, tab) : tab;\n    };",
             "file": "main.js"
           },
           {
             "id": "tab-autohide-row",
             "anchor": "    return h_flex().size_full().min_w(0).px(10).pl(lightsPadding).gap(3).items_center().bg(t.chrome).border_b(1).border_color(t.border)",
-            "replacement": "    const row = h_flex().relative().size_full().min_w(0).pl(lightsPadding).items_center().bg(t.chrome)",
+            "replacement": "    const row = h_flex().size_full().min_w(0).pl(lightsPadding).items_center()",
             "file": "main.js"
           },
           {
@@ -4920,27 +4894,21 @@
             "file": "main.js"
           },
           {
-            "id": "moon-working",
-            "anchor": "svg(\"mods/workspace-chrome/spinner.svg\").size(12).flex_none().text_color(t.working).spin(900)",
-            "replacement": "div().size(12).flex_none().font_family(\"CaskaydiaCove Nerd Font\").text_size(12).line_height(1).text_color(t.working).frames([\"\\uE3E3\", \"\\uE3E1\", \"\\uE3DF\", \"\\uE3DD\", \"\\uE3DB\", \"\\uE3D9\", \"\\uE3D7\", \"\\uE3D5\", \"\\uE3D3\", \"\\uE3D1\", \"\\uE3CF\", \"\\uE3CD\", \"\\uE3CB\", \"\\uE3C9\"], 1000 / 14)",
-            "file": "main.js"
-          },
-          {
-            "id": "tab-flat-fill",
+            "id": "tab-chip-fill",
             "anchor": "        .border(1).border_color(c.active ? t.border : t.chrome).bg(c.active ? t.raised : t.chrome).text_color(c.active ? t.foreground : t.muted)\n        .hover(s => s.bg(t.hover))",
-            "replacement": "        .border_r(1).border_color(\"#38383a\").bg(c.active ? \"#ffffff19\" : t.chrome).text_color(c.active ? t.foreground : t.muted)\n        .when(!c.active, el => el.hover(s => s.bg(t.hover)))\n        .when(c.active, el => el.child(div().id(`tab-accent-${c.id}`).absolute().top(0).left(0).right(1).h(2).bg(t.accent)))",
+            "replacement": "        .bg(c.active ? \"#ffffff1f\" : \"#ffffff0d\").text_color(c.active ? t.foreground : t.muted)\n        .when(!c.active, el => el.hover(s => s.bg(\"#ffffff17\")))\n        .on_hover((inside, cx) => {\n          if (inside) this.hoveredTab = c.id;\n          else if (this.hoveredTab === c.id) this.hoveredTab = undefined;\n          else return;\n          cx.notify();\n        })",
             "file": "main.js"
           },
           {
             "id": "tab-dock-restore",
             "anchor": "    const enabled = shared(\"workspace.panels\") ?? [\"files\", \"changes\"];\n    this.syncPanel(space, panel, body, enabled);\n    const panelButton = (id, label, icon) => {\n      const on = panel && !panel.hidden && body?.active === id;\n      return h_flex().id(`panel-${id}`).h(26).px(8).gap(5).flex_none().items_center().rounded(6)\n        .text_size(12).bg(on ? t.selected : t.chrome).text_color(on ? t.foreground : t.muted)\n        .hover(s => s.bg(t.hover)).on_mouse_down(\"left\", stop)\n        .on_click(() => {\n          if (on) run(\"layout.hide\", { id: \"panel\" });\n          else { run(\"layout.select\", { stack: \"panel-body\", child: id }); run(\"layout.show\", { id: \"panel\" }); }\n        }).child(svg(icon).size(14)).child(label);\n    };",
-            "replacement": "    this.syncPanel(space, panel, body, [\"files\", \"changes\", \"spider\"]);\n    const add = button(\"tab-new\", \"+\", (_e, cx) => this.tabAuto ? this.tabAuto.newMenu(cx) : openOverlay({ mod: \"new-menu\", kind: \"popup\", width: 250, height: 512 })).size(TAB_BAR_HEIGHT).border_r(1).border_color(\"#38383a\").tooltip(\"New tab\");",
+            "replacement": "    this.syncPanel(space, panel, body, [\"files\", \"changes\", \"spider\"]);\n    const add = button(\"tab-new\", \"+\", (_e, cx) => this.tabAuto ? this.tabAuto.newMenu(cx) : openOverlay({ mod: \"new-menu\", kind: \"popup\", width: 250, height: 512 }), 20, \"#ffffff17\").rounded(4).tooltip(\"New tab\");",
             "file": "main.js"
           },
           {
-            "id": "tab-square-controls",
-            "anchor": ".justify_center().rounded(6).text_color(t.dim)",
-            "replacement": ".justify_center().text_color(t.dim)",
+            "id": "tab-button-size",
+            "anchor": "    const button = (id, label, action) => div().id(id).size(26).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))",
+            "replacement": "    const button = (id, label, action, size = TAB_BAR_HEIGHT, fill = t.hover) => div().id(id).size(size).flex_none().flex().items_center().justify_center().text_color(t.dim).hover(s => s.bg(fill).text_color(t.foreground))",
             "file": "main.js"
           },
           {
@@ -4950,15 +4918,15 @@
             "file": "main.js"
           },
           {
-            "id": "tab-no-gap",
+            "id": "tab-chip-gap",
             "anchor": ".h_full().items_center().gap(3).overflow_x_scrollbar()",
-            "replacement": ".h_full().items_center().overflow_x_scrollbar()",
+            "replacement": ".h_full().items_center().gap(4).overflow_x_scrollbar()",
             "file": "main.js"
           },
           {
-            "id": "tab-bottom-rule",
-            "anchor": "      .child(button(\"tab-new\", \"+\", () => openOverlay({ mod: \"new-menu\", kind: \"popup\", width: 250, height: 512 })))\n      .when(enabled.includes(\"files\"), el => el.child(panelButton(\"files\", \"Files\", \"mods/files/file.svg\")))\n      .when(enabled.includes(\"changes\"), el => el.child(panelButton(\"changes\", \"Changes\", \"mods/changes/changes.svg\")))",
-            "replacement": "      .child(div().id(\"tabs-bottom-rule\").absolute().left(0).right(0).bottom(0).h(1).bg(\"#38383a\"))",
+            "id": "tab-controls-only",
+            "anchor": "      .child(button(\"tab-new\", \"+\", () => openOverlay({ mod: \"new-menu\", kind: \"popup\", width: 250, height: 512 })))\n      .when(enabled.includes(\"files\"), el => el.child(panelButton(\"files\", \"Files\", \"mods/files/file.svg\")))\n      .when(enabled.includes(\"changes\"), el => el.child(panelButton(\"changes\", \"Changes\", \"mods/changes/changes.svg\")))\n      .when(w?.buttons, el => el.child(button(\"minimize\",",
+            "replacement": "      .when(w?.buttons, el => el.child(button(\"minimize\",",
             "file": "main.js"
           }
         ],
@@ -5056,7 +5024,7 @@
         "picker/mod.json": "ca186ee1f13241f1f9b8facf092138214ca840a6a4d2865618a21934ffcda34d",
         "spaces/main.js": "d835ef1585180cb6af837c8acd66e49770d00073568cb011cf136da003a5e5a7",
         "spaces/mod.json": "8357ce89d375376872b6db414b9555b26936b2e9d61e44275dc2e2bfe2a5783e",
-        "tabs/main.js": "f063dcbe59f5856509462a83141de7292e9bb2207a216f6254adf0b2b383448c",
+        "tabs/main.js": "4b94482d8da346580109ae4caffc397f68f213ba03d028e88fe15f871e34a31c",
         "tabs/mod.json": "bd2a09edf56933dd318e75ce134b2c48aed56010b825f3c936f92a995e686c4d",
         "tabs/win-close.svg": "bc46f314ea68818459856618e10f694e53cccd947b3069286f1988927e8a1fac",
         "tabs/win-max.svg": "d8f2df2b1c3b3416ab765be0ad0b6f453f4c89e0c01ac01e4e10bd12e01b109a",
@@ -5275,22 +5243,21 @@
           "tab-autohide-imports",
           "tab-autohide-init",
           "tab-autohide-render",
-          "tab-square-controls",
+          "tab-button-size",
           "tab-autohide-pill",
-          "tab-flat-fill",
+          "tab-chip-fill",
           "tab-autohide-rename",
           "tab-autohide-release",
           "tab-autohide-context",
-          "pi-tab-icon",
-          "moon-working",
-          "tab-autohide-pill-popup",
+          "tab-label-only",
+          "tab-status-slot",
           "tab-no-gutter",
           "tab-dock-restore",
           "tab-autohide-row",
           "tab-autohide-bar-release",
-          "tab-no-gap",
+          "tab-chip-gap",
           "tab-autohide-new-menu",
-          "tab-bottom-rule",
+          "tab-controls-only",
           "tab-autohide-popup"
         ],
         "tabs/mod.json": [],

@@ -16,14 +16,14 @@ const real = await vi.importActual<typeof fs>('node:fs/promises');
 import { roots, put, values, fixture, metadataRepeat } from './setup-checkpoint-fixture.js';
 afterEach(async () => { vi.mocked(fs.rename).mockImplementation(real.rename); vi.mocked(fs.link).mockImplementation(real.link); vi.mocked(fs.unlink).mockImplementation(real.unlink); for (const root of roots.splice(0)) await fs.rm(root, { recursive: true, force: true }); });
 
-test.each(['upgrade undo', 'full rollback'])('%s restores the saved base terminal padding', async method => {
+test.each(['upgrade undo', 'full rollback'])('%s restores the saved padding and bottom spacer', async method => {
   const f = await fixture();
   const source = JSON.parse(await fs.readFile(new URL('./fixtures/herdr-0.1.12/layouts/main.json', import.meta.url), 'utf8'));
   const names = { agents: 'spider-agents', spaces: 'spider-spaces', pane: 'spider-pane', tabs: 'spider-tabs', spider: 'spider-panel', chrome: 'spider-chrome' };
   const before = { ...buildGlassLayout(source, names), terminal_padding: [14, 12] };
   const nodes = (node: any): any[] => [node, ...(node.children ?? []).flatMap(nodes)];
   const work = nodes(before).find(node => node.id === 'work');
-  work.children = work.children.filter((node: any) => node.id !== 'work-foot');
+  work.children.push({ id: 'work-foot', type: 'row', size: { px: 6 }, children: [] });
   Object.assign(nodes(before).find(node => node.id === 'work-body'), { padding: 8, gap: 8 });
   const oldMain = nodes(before).find(node => node.id === 'main');
   delete oldMain.border;
@@ -37,7 +37,8 @@ test.each(['upgrade undo', 'full rollback'])('%s restores the saved base termina
   await setupHerdr({ ...f.request, replaceChanged: true }, f.parts);
   const installed = JSON.parse(await fs.readFile(f.paths.layout, 'utf8'));
   expect(installed.terminal_padding).toEqual([13, 13]);
-  expect(nodes(installed).find(node => node.id === 'work-foot')).toMatchObject({ size: { px: 6 } });
+  expect(nodes(installed).find(node => node.id === 'work-foot')).toBeUndefined();
+  expect(nodes(installed).find(node => node.id === 'work-body')).toMatchObject({ padding: 0, gap: 6 });
   const main = nodes(installed).find(node => node.id === 'main');
   expect(main.border).toEqual({ width: 0.5, color: '#38383a' });
   expect(main.content.pane).toMatchObject({ gap: 0, radius: 0, border: { width: 0.5, color: '#38383a' }, focus: { width: 0.5, color: 'accent' } });

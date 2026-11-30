@@ -3,7 +3,8 @@
 export const MOVE_DISPLAYS_KEY = 'spider.move-displays';
 const STALE_MS = 10_000;
 const ARRIVAL_MS = 6_000;
-const MAX_SESSIONS = 256;
+const MAX_SESSIONS = 64;
+const MAX_RETIRED_REQUESTS = 256;
 const ACCENT = '#82aaff';
 const phases = { preparing: 'Preparing', stopping: 'Stopping', copying: 'Copying', starting: 'Starting' };
 const openingPi = destination => `Opening pi on ${destination}`;
@@ -96,7 +97,7 @@ function displayMove(record, name, now) {
   if (outcome === 'undone') return notice('undone', 'Move undone', '↶', recovery(record, reasonCopy.undone(record)));
   if (state === 'interrupted') return notice('interrupted', 'Move interrupted', 'ⓘ', recovery(record, ['Move interrupted.', checkLocation]));
   if (now - record.updatedAt >= STALE_MS) return notice('stale', 'Status unavailable', 'ⓘ', ['Move status unavailable.', checkLocation]);
-  const short = state === 'queued' ? 'Waiting to move' : timed(phases[record.phase]);
+  const short = state === 'queued' ? 'Waiting to move' : timed(phases[record.phase] ?? 'Moving');
   const checklist = Object.entries(phases).map(([phase, label]) => {
     const current = record.phase === phase, done = record.completedPhases.includes(phase) && !current;
     return { text: `${current ? '◆' : done ? '✓' : '◇'} ${label}`, current, done };
@@ -108,7 +109,7 @@ function displayMove(record, name, now) {
 
 /** One owner for move presentation and overlays. Refreshes never reopen a dismissed request. */
 export function createMoveDisplays({ shared, setShared, openOverlay, closeOverlay }) {
-  const records = new Map();
+  const records = new Map(), retired = new Set();
   let value = null, stamp = JSON.stringify(shared(MOVE_DISPLAYS_KEY) ?? null);
   const removeOverlay = entry => {
     if (entry.overlay) closeOverlay(entry.overlay);
@@ -144,10 +145,18 @@ export function createMoveDisplays({ shared, setShared, openOverlay, closeOverla
     observe(moves, feeds, now = Date.now()) {
       if (moves) {
         const names = new Map(feeds.map(feed => [feed.sessionId, feed.owner.name]));
-        for (const [session, record] of Object.entries(moves)) {
+        for (const [session, incoming] of Object.entries(moves)) {
           const previous = records.get(session);
-          const same = previous?.record.requestId === record.requestId;
-          if (previous && !same) removeOverlay(previous);
+          const same = previous?.record.requestId === incoming.requestId;
+          if (!same && retired.has(`${session}:${incoming.requestId}`)) continue;
+          // A newly selected request may have queued before the previous move's
+          // last heartbeat. Only compare revisions within the same request.
+          const record = same && incoming.revision <= previous.record.revision ? previous.record : incoming;
+          if (previous && !same) {
+            retired.add(`${session}:${previous.record.requestId}`);
+            if (retired.size > MAX_RETIRED_REQUESTS) retired.delete(retired.values().next().value);
+            removeOverlay(previous);
+          }
           const name = namedOwner(record, names.get(session)) ?? previous?.name;
           records.delete(session);
           records.set(session, { ...(same ? previous : {}), name, record });
@@ -162,7 +171,7 @@ export function createMoveDisplays({ shared, setShared, openOverlay, closeOverla
     tick,
     close() {
       for (const entry of records.values()) removeOverlay(entry);
-      records.clear(); value = null; publish(null);
+      records.clear(); retired.clear(); value = null; publish(null);
     },
   };
 }

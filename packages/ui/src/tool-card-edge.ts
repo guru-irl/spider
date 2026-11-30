@@ -43,7 +43,9 @@ function field(value: unknown, key: string): unknown {
 // Pi owns the tool shells. Only decorate known padded shells, including the
 // native edit renderer's header, and leave other self-rendered tools alone.
 export function bindToolCardShell(component: Component & { children: Component[] },
-  padded: (value: unknown) => value is Component, enabled: () => boolean, bar?: Bar, titleGap = false): void {
+  padded: (value: unknown) => value is Component, enabled: () => boolean,
+  { bar, titleGap = false, titleHighlight = titleGap }: { bar?: Bar; titleGap?: boolean; titleHighlight?: boolean } = {},
+): void {
   const box = field(component, "contentBox");
   const text = field(component, "contentText");
   const child = component.children?.[1];
@@ -56,7 +58,7 @@ export function bindToolCardShell(component: Component & { children: Component[]
     const shellChildren = field(child, "children");
     if (Array.isArray(shellChildren) && shellChildren.some(region => field(region, "child") === call)) shell = call;
   }
-  if (padded(shell)) bindHalfBox(shell, () => enabled() && field(shell, "paddingY") === 1, bar, titleGap);
+  if (padded(shell)) bindHalfBox(shell, () => enabled() && field(shell, "paddingY") === 1, bar, titleGap, titleHighlight);
 }
 
 /** Reuse the last existing gutter cell for the padding of an icon-first pill. */
@@ -101,14 +103,13 @@ export function bindHalfBox(component: Component, enabled: () => boolean, bar?: 
     // Trim only outer padding. Preserve existing interior breaks and counts.
     const gap = binding.titleGap && body.length > 1 && !blank(body[1]!) ? 2 : undefined;
     if (gap) body.splice(gap - 1, 0, rows[0]!);
-    const next = bar ? [bar(BAND_GLYPHS.barTop) + halfEdge(colors.ink, width - 1, "top"),
+    const edgeWidth = bar ? width - 1 : width;
+    const next = [(bar?.(BAND_GLYPHS.barTop) ?? "") + halfEdge(colors.ink, edgeWidth, "top"),
       ...body.map((row, i) => {
         const painted = stripRow(row, colors.bg, inner, inset === 2 ? " " : "");
         return barKey + (i === 0 && binding.titleHighlight ? paintTitleGutter(painted, colors.bg) : painted);
       }),
-      bar(BAND_GLYPHS.barBottom) + halfEdge(colors.ink, width - 1, "bottom")]
-      : [halfEdge(colors.ink, inner, "top"), ...body.map(row => stripRow(row, colors.bg, inner)),
-        halfEdge(colors.ink, inner, "bottom")];
+      (bar?.(BAND_GLYPHS.barBottom) ?? "") + halfEdge(colors.ink, edgeWidth, "bottom")];
     cache = { rows, output: next, bar: barKey, titleGap: binding.titleGap, titleHighlight: binding.titleHighlight,
       layout: { width, height: next.length, originalHeight: rows.length, skipped: first - 1, inset, gap } };
     return next;

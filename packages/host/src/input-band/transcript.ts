@@ -113,8 +113,10 @@ export function installTranscriptBands(host: InputBandHost, options: Options): (
   const tool = host.ToolExecutionComponent?.prototype;
   off.push(patch(tool, options, function (render, width) {
     const name = field(this, "toolName");
-    bindToolCardShell(this, padded, () => active(tool), glyph => options.theme().fg(toolCardBarColor(name, field(this, "args"), field(this, "result"), field(this, "isPartial")), glyph),
-      isShippedToolCard(name));
+    bindToolCardShell(this, padded, () => active(tool), {
+      bar: glyph => options.theme().fg(toolCardBarColor(name, field(this, "args"), field(this, "result"), field(this, "isPartial")), glyph),
+      titleGap: isShippedToolCard(name),
+    });
     return render.call(this, width);
   }));
   // Pi's chat container owns the layout and its mouse hit map. Work on its

@@ -17,6 +17,15 @@ import { liveOwnerPresence, ownerPresence, probeOwnerProcess, processTree } from
 
 const MAX_FILE = 1024 * 1024, MAX_REPLY = 6 * 1024 * 1024, MAX_SESSIONS = 4096;
 const CLIENT_IDLE_MS = 30_000, MAX_CLIENTS = 64;
+declare const __SPIDER_FEED_READER_BUILD__: string | undefined;
+
+async function readerBuildStamp(): Promise<string> {
+  // Use the marker compiled into this process, not the file an upgrade may have replaced.
+  if (typeof __SPIDER_FEED_READER_BUILD__ !== 'undefined') return __SPIDER_FEED_READER_BUILD__;
+  const entry = await realpath(process.argv[1]);
+  const { ino, mtimeNs } = await lstat(entry, { bigint: true });
+  return JSON.stringify([entry, String(ino), String(mtimeNs)]);
+}
 interface CachedFeed { stamp: string; feed: SessionFeed; size: number }
 interface Entry { source: string; stamp: string; updatedAt: number; ownerLive?: boolean }
 interface Snapshot { version: 1; entries: Entry[]; changes: { source: string; stamp: string; feed: SessionFeed }[]; errors: { source: string; message: string }[]; moves?: FeedMoves }
@@ -138,7 +147,7 @@ export function createSnapshots(root: string, moves?: () => FeedMoves) {
   };
 }
 function reply(response: ServerResponse, code: number, value: unknown): void { response.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store' }); response.end(JSON.stringify(value)); }
-async function serve(root: string, moves?: MovePoller): Promise<void> {
+async function serve(root: string, buildStamp: string, moves?: MovePoller): Promise<void> {
   await privateReaderDirectory(root); const registrations = join(root, 'readers'); await privateReaderDirectory(registrations);
   const discoveryToken = randomBytes(32).toString('hex'), secret = Buffer.from(`Bearer ${discoveryToken}`);
   const registration = join(registrations, `shared-${randomUUID()}.json`), snapshot = createSnapshots(root, moves?.snapshot);
@@ -215,7 +224,7 @@ async function serve(root: string, moves?: MovePoller): Promise<void> {
   try {
     const startIdentity = processStartTime(process.pid);
     if (!startIdentity) throw new Error('Cannot verify reader process identity');
-    await writePrivateJson(registration, { ...connection(discoveryToken), startIdentity });
+    await writePrivateJson(registration, { ...connection(discoveryToken), startIdentity, buildStamp });
     process.stdout.write(JSON.stringify(first) + '\n');
     process.once('SIGTERM', () => { void stop(); }); process.once('SIGINT', () => { void stop(); });
     await closed;
@@ -236,7 +245,7 @@ function probeReaderProcess(pid: number): ProcessProbe {
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') return { kind: 'absent' }; }
   return { kind: 'unknown' };
 }
-async function attach(registrations: string): Promise<FeedReaderConnection | null> {
+async function attach(registrations: string, buildStamp: string): Promise<FeedReaderConnection | null> {
   for (const file of await readdir(registrations)) {
     if (!/^shared-[0-9a-f-]{36}\.json$/.test(file)) continue;
     const path = join(registrations, file);
@@ -245,13 +254,14 @@ async function attach(registrations: string): Promise<FeedReaderConnection | nul
       throw error;
     });
     if (!entry) continue;
-    const current = JSON.parse(entry.text) as FeedReaderConnection & { startIdentity?: unknown };
+    const current = JSON.parse(entry.text) as FeedReaderConnection & { startIdentity?: unknown; buildStamp?: unknown };
     if (!isConnection(current) || typeof current.startIdentity !== 'string' || !current.startIdentity || current.startIdentity.length > 160)
       throw new Error('Invalid shared reader registration');
     const owner = probeReaderProcess(current.pid);
     if (owner.kind === 'absent' || owner.kind === 'live' && owner.startIdentity !== current.startIdentity) {
       await rm(path, { force: true }); continue;
     }
+    if (current.buildStamp !== buildStamp) continue; // Existing leases can expire on the old helper.
     if (owner.kind !== 'live') throw new Error('Cannot verify shared reader identity');
     try {
       const response = await fetch(`http://127.0.0.1:${current.port}/attach`, {
@@ -312,12 +322,13 @@ export async function runFeedReaderCli(argv: readonly string[], movePoller?: (ro
   try {
     const root = resolve(args[1]);
     await safeAncestors(root);
-    if (serving) await serve(root, movePoller?.(root));
+    const buildStamp = await readerBuildStamp();
+    if (serving) await serve(root, buildStamp, movePoller?.(root));
     else {
       await privateReaderDirectory(root);
       const registrations = join(root, 'readers'); await privateReaderDirectory(registrations);
       await withProcessLock(root, 'feed-reader-launch', async () => {
-        const existing = await attach(registrations);
+        const existing = await attach(registrations, buildStamp);
         if (existing) process.stdout.write(JSON.stringify(existing) + '\n');
         else await launch(root);
       }, { reclaimReusedOwner: true, probe: async pid => probeReaderProcess(pid) });

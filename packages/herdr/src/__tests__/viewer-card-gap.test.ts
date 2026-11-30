@@ -37,15 +37,15 @@ test.each([false, true])('adjacent viewer cards have chat half-edges with hidden
   expect(second).toBeGreaterThan(first);
   expect(secondResult).toBeGreaterThan(second);
   expect(rows[firstCall - 1]).toBe('▄'.repeat(40));
-  expect(rows.slice(first + 1, second)).toEqual(['▀'.repeat(40)]);
+  expect(rows.slice(first + 1, second)).toEqual(['▀'.repeat(40), '▄'.repeat(40)]);
   expect(rows[secondResult + 1]).toBe('▀'.repeat(40));
   const edge = /^\x1b\[(38;2;\d+;\d+;\d+|38;5;\d+|3[0-7]|9[0-7])m[▄▀]{40}\x1b\[39m$/u;
   const top = edge.exec(rendered[firstCall - 1]!)?.[1];
   const bottom = edge.exec(rendered[secondResult + 1]!)?.[1];
   expect(top).toBeDefined();
   expect(bottom).toBeDefined();
-  const lowerBg = top!.startsWith('38;') ? `48${top!.slice(2)}` : String(Number(top) + 10);
-  expect(rendered[first + 1]).toBe(`\x1b[${bottom}m\x1b[${lowerBg}m${'▀'.repeat(40)}\x1b[39m\x1b[49m`);
+  expect(rendered[first + 1]).toBe(`\x1b[${bottom}m${'▀'.repeat(40)}\x1b[39m`);
+  expect(rendered[first + 2]).toBe(`\x1b[${top}m${'▄'.repeat(40)}\x1b[39m`);
 });
 
 test('generic fallback and native edit headers use half-edges', () => {
@@ -61,7 +61,7 @@ test('generic fallback and native edit headers use half-edges', () => {
   const rows = plain(view.render(40));
   const edit = rows.findIndex(row => row.includes('edit a.txt'));
   expect(edit).toBeGreaterThan(1);
-  expect(rows[edit - 1]).toBe('▀'.repeat(40));
+  expect(rows.slice(edit - 2, edit)).toEqual(['▀'.repeat(40), '▄'.repeat(40)]);
   expect(rows[edit + 1]).toBe('▀'.repeat(40));
 });
 
@@ -77,7 +77,7 @@ test('clicking the joined second card expands that card, not the first', () => {
   expect(after).toContain(' second expanded');
 });
 
-test('visible non-tool content uses the next tool half-edge as its gap', () => {
+test('keeps the spacer between a visible notice and the next tool', () => {
   const view = viewer(false);
   view.notice('Status update');
   view.live({ type: 'tool_execution_start', toolCallId: 'third', toolName: 'third', args: {} });
@@ -85,10 +85,10 @@ test('visible non-tool content uses the next tool half-edge as its gap', () => {
   const note = rows.findIndex(row => row.includes('Status update'));
   const third = rows.indexOf(' third');
   expect(note).toBeGreaterThanOrEqual(0);
-  expect(rows.slice(note + 1, third)).toEqual(['▄'.repeat(40)]);
+  expect(rows.slice(note + 1, third)).toEqual(['', '▄'.repeat(40)]);
 });
 
-test('a self-rendered tool without card edges uses adjacent half-edges', () => {
+test('keeps spacers around a self-rendered tool without card edges', () => {
   const view = createPiRunView({
     ui: { requestRender() {} } as never, runName: 'test', ownerName: null, cwd: '/work/project', themeName: 'dark',
     builtInRenderers: name => name === 'raw' ? { renderShell: 'self', renderCall: () => new Text('raw output', 0, 0) }
@@ -100,7 +100,7 @@ test('a self-rendered tool without card edges uses adjacent half-edges', () => {
   const rows = plain(view.render(40));
   const raw = rows.indexOf('raw output');
   expect(raw).toBeGreaterThanOrEqual(0);
-  expect(rows.slice(raw - 1, raw + 3)).toEqual(['▀'.repeat(40), 'raw output', '▄'.repeat(40), ' last']);
+  expect(rows.slice(raw - 2, raw + 4)).toEqual(['▀'.repeat(40), '', 'raw output', '', '▄'.repeat(40), ' last']);
 });
 
 test('joined cards forward child clicks at original coordinates and leave off-target clicks to Pi', () => {

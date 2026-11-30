@@ -118,7 +118,10 @@ it.each(["Check the result", "Summarize it"])("clicking %s restores the entire q
     tui.renderNow();
     const lines = tui.getScreenLines().map(stripTerminalSequences);
     const y = lines.findIndex(line => line.includes(message));
-    expect(y).toBeGreaterThanOrEqual(0);
+    expect(y).toBeGreaterThan(0);
+    expect(lines.slice(y - 1, y + 2).map(row => row.trimEnd())).toEqual([
+      `▖${"▄".repeat(79)}`, `▌ \u{F051F}  ${message}`, `▘${"▀".repeat(79)}`,
+    ]);
     input(`\x1b[<0;4;${y + 1}M`);
     input(`\x1b[<0;4;${y + 1}m`);
     expect(getText()).toBe("Check the result\n\nSummarize it\n\ndraft");

@@ -181,6 +181,28 @@ it.each(['0.1.13', '0.1.16'])('%s picker never focuses a remote native pane when
   } finally { await h.view.close(); }
 });
 
+it('Go to lists a moved session on a box and asks the pane service to open it', async () => {
+  const snapshot = sourceSnapshot('Moved writer'), target = snapshot.rows[0]!.target;
+  const moved = feed(target.generation, 'Moved writer');
+  moved.sessionId = target.sessionId;
+  moved.owner.sessionId = target.sessionId;
+  Object.assign(moved.owner.terminal, { coreId: target.coreId, terminalId: target.terminalId, address: target.address });
+  const h = host({ configured: true, feeds: [moved], pickerSource: patchedPickerSource('0.1.18') });
+  h.state.paneSnapshot = snapshot;
+  try {
+    await h.view.ready;
+    h.inputs[0].valueText = 'Moved writer'; h.inputs[0].handlers.change({}, h.cx);
+    expect(text(h.view.render())).toContain('Moved writer');
+    const row = h.view.rows().find((item: any) => item.id === 'session:remote-session');
+    expect(row?.enabled).toBe(true);
+    await h.view.activate(row.id);
+    const requests = h.calls.filter(call => call[0] === 'exec' && call[2].includes('panes')).map(call => JSON.parse(call[2].at(-1)));
+    expect(requests).toContainEqual(expect.objectContaining({ op: 'open-existing', sessionId: 'remote-session',
+      generation: 'remote-generation', slot: { space: 's1', tab: 'tb1', pane: null } }));
+    expect(h.calls.some(call => call[0] === 'exec' && call[2].includes('ipc'))).toBe(false);
+  } finally { await h.view.close(); }
+});
+
 it('keeps source-owned names and child actions without a local feed or remote app layout', async () => {
   const h = host({ feeds: [] });
   h.state.paneSnapshot = sourceSnapshot('Source writer');

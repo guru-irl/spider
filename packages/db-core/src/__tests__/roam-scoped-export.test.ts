@@ -1,5 +1,7 @@
+import { createHash } from "node:crypto";
+import * as fs from "node:fs";
 import { readFileSync } from "node:fs";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { openDbReadOnly, type Db } from "../db";
 import { createExportPolicy } from "../roam/event-policy";
 import { exportBatch, exportScopedExchange } from "../roam/export";
@@ -10,6 +12,8 @@ import { enableMemoryCapture, seedSession } from "../roam/seed";
 import type { ExportPolicy, RecordChange } from "../roam/types";
 import { A, B, SA, SB, SESSION, replica } from "./roam-apply-fixture";
 import type { ReplicaFixture } from "./roam-fixture";
+
+vi.mock("node:fs", async importOriginal => ({ ...await importOriginal<typeof import("node:fs")>() }));
 
 const cap = 262144;
 const moveId = `v0-${SA}`;
@@ -111,6 +115,25 @@ it("uses the same portable envelope as a later full export", async () => {
     expect(JSON.parse(String(scopedRows[0].body?.payload)).history).toEqual({ machineId: B, reference: "fixture-history" });
     expect(source.db.prepare("SELECT wire_json FROM roam_changes WHERE row_key = 'history'").pluck().get()).toContain("fixture-history");
   }
+});
+
+it("distinguishes reused inodes by birth time and preserves the zero-time pin", () => {
+  const dest = replica("worktree", A);
+  const file = fs.realpathSync(dest.db.raw.name);
+  const original = fs.statSync(file, { bigint: true });
+  const legacy = createHash("sha256")
+    .update(JSON.stringify([file, String(original.dev), String(original.ino)])).digest("hex");
+  const spy = vi.spyOn(fs, "statSync");
+  const pin = (birthtimeNs: bigint) => {
+    const stat = Object.assign(Object.create(Object.getPrototypeOf(original)), original, { birthtimeNs });
+    spy.mockReturnValueOnce(stat);
+    return readScopedStoreIdentity(dest.db).instance;
+  };
+  try {
+    const first = pin(100n);
+    expect(pin(101n)).not.toBe(first);
+    expect(pin(0n)).toBe(legacy);
+  } finally { spy.mockRestore(); }
 });
 
 it("reads the exact stream cursor without opening a writable store", () => {

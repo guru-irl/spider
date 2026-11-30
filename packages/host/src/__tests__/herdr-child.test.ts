@@ -245,7 +245,7 @@ it('the parent opens a child job from its run journal with session and owner che
     resolvedPath = dbPath;
     const foreign = await journal.read(); foreign.jobs[0].owner.terminal.terminalId = 'foreign-terminal' as never; await journal.write(foreign);
     expect(await ipc.openJob(result.details.remote!.jobId)).toMatchObject({ ok: false });
-    await writeFile(journal.path, before); expect(f.errors).toEqual([]);
+    await journal.write(JSON.parse(before)); expect(f.errors).toEqual([]);
   } finally { ipc?.dispose(); await emit('session_shutdown', { reason: 'quit' }); await parent?.dispose(); db.close(); await f.close(); }
 }, 60000);
 

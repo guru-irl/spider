@@ -68,11 +68,11 @@ async function stopFixture(root: string, binary: string, fake: boolean): Promise
 }
 
 export async function teardown(): Promise<void> {
-  await import('./scripts/test-bundle-fixtures.mjs').then(({ cleanupLocalTestBundles }) => cleanupLocalTestBundles());
   const scratch = resolve('.spider/scratch/h');
-  let entries: string[];
-  try { entries = await readdir(scratch); } catch { return; }
   const errors: string[] = [];
+  let entries: string[] = [];
+  try { entries = await readdir(scratch); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') errors.push(String(error)); }
   await Promise.all(entries.map(async entry => {
     const root = join(scratch, entry);
     try {
@@ -87,5 +87,7 @@ export async function teardown(): Promise<void> {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') errors.push(String(error));
     }
   }));
+  try { await import('./scripts/test-bundle-fixtures.mjs').then(({ cleanupLocalTestBundles }) => cleanupLocalTestBundles()); }
+  catch (error) { errors.push(String(error)); }
   if (errors.length) throw new Error(`Herdr test teardown failed: ${errors.join('; ')}`);
 }

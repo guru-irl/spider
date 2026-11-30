@@ -5,7 +5,7 @@ import { afterEach, expect, vi } from "vitest";
 import { recordLocation } from "@spider/db-core/roam/catalog";
 import { writeLocal } from "@spider/db-core/roam/local-state";
 import { mapWorkspace } from "@spider/db-core/roam/repo-map";
-import { createReplica } from "@spider/db-core/testutil";
+import { createReplica, type ReplicaFixture } from "@spider/db-core/testutil";
 import * as hc from "@spider/herdr/client/hc";
 import { DEFAULT_LIMITS, disabledIntercom, type Peer, type RoamConfig, type Transport } from "../../contracts";
 import { createRelocateJournal } from "../../relocate/journal";
@@ -39,9 +39,40 @@ const runGit: RelocateAdapterOptions["git"]["run"] = async (cwd, argv, options) 
     ...options?.env },
 });
 
+type Call = { machine: string; input: RelocateAgentRequest };
+type ProofFault = "receipt" | "stale" | "older" | null;
+type StopStore = ReturnType<typeof createSessionStopStore>;
+
+interface StoppedRelocateFixture {
+  runtime: V0Runtime;
+  src: V0Runtime;
+  target: V0Runtime;
+  hub: ReplicaFixture;
+  config: RoamConfig;
+  checkout: string;
+  originalCheckout: string | undefined;
+  cache: StopStore;
+  proof: StopObservation;
+  stopped: StoppedHome;
+  calls: readonly Call[];
+  body: string;
+  moveJournal: ReturnType<typeof createRelocateJournal>;
+  saveStop(observations: readonly StopObservation[], displaced?: readonly string[]): void;
+  membership(runtime: V0Runtime): unknown;
+  git(cwd: string, ...args: string[]): ReturnType<RelocateAdapterOptions["git"]["run"]>;
+  relocate(machine?: string): ReturnType<V0Runtime["services"]["relocate"]>;
+  failMovingPublication(): void;
+  faultAtCommit(fault: "before" | "after"): void;
+  corruptSourceProof(fault: ProofFault): void;
+  observeDestinationExit(): void;
+  readonly activationOrLaunchEffects: readonly string[];
+  readonly copies: readonly Call[];
+  readonly recordAtPublication: ReturnType<StopStore["current"]> | undefined;
+}
+
 export async function stoppedRelocateFixture({ startRunning = false, targetMachine = destination, existingCheckout = targetMachine === mac,
   committedConfig = existingCheckout }: { startRunning?: boolean; targetMachine?: string;
-    existingCheckout?: boolean; committedConfig?: boolean } = {}) {
+    existingCheckout?: boolean; committedConfig?: boolean } = {}): Promise<StoppedRelocateFixture> {
   const hub = createReplica("global", mac), from = createReplica("global", source);
   const to = targetMachine === mac ? hub : createReplica("global", destination);
   const worktree = createReplica("worktree", source), sourceRepo = createReplica("repo", source), targetRepo = createReplica("repo", targetMachine);
@@ -82,12 +113,12 @@ export async function stoppedRelocateFixture({ startRunning = false, targetMachi
   worktree.db.prepare("INSERT INTO roam_sessions(session_id,epoch,state) VALUES (?,8,'active')").run(id);
   hub.db.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,updated_at,state) VALUES (?,?,?,?,'running')").run(id, source, initial.epoch, initial.updatedAt);
 
-  const calls: { machine: string; input: RelocateAgentRequest }[] = [];
+  const calls: Call[] = [];
   const launchEffects: string[] = [];
   const nodes = new Map<string, V0Runtime>();
   let now = 100_000, failMovingRead = false;
   let confirmDestination = false;
-  let proofFault: "receipt" | "stale" | "older" | null = null;
+  let proofFault: ProofFault = null;
   let cachedAtPublication: ReturnType<typeof cache.current> | undefined;
   const unused = async () => { throw new Error("Unexpected transport operation"); };
   const transport: Transport = {
@@ -210,7 +241,7 @@ export async function stoppedRelocateFixture({ startRunning = false, targetMachi
         return compare(...args);
       };
     },
-    corruptSourceProof(fault: typeof proofFault) { proofFault = fault; },
+    corruptSourceProof(fault) { proofFault = fault; },
     observeDestinationExit() { confirmDestination = true; now += 1; },
     get activationOrLaunchEffects() {
       return [...launchEffects, ...calls.flatMap(({ input }) => ["activate", "start"].includes(input.kind) ? [input.kind] : [])];

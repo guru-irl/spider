@@ -2,24 +2,76 @@ import { afterEach, expect, vi } from "vitest";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createHash } from "node:crypto";
-import { migrate, openDb } from "@spider/db-core";
+import { migrate, openDb, type Db } from "@spider/db-core";
 import { scratchDbPath } from "@spider/db-core/testutil";
 import { HerdrError } from "@spider/herdr/client/parse";
 import * as bytesClient from "../../../../herdr/src/client/bytes";
 import * as coreClient from "../../../../herdr/src/client/hc";
 import * as liveness from "../../../../herdr/src/client/liveness";
 import { main } from "../../cli";
+import type { Peer } from "../../contracts";
 import { openJournal } from "../../journal";
-import { runProvisionCli, type ProvisionCliRequest } from "../../provision-cli";
+import { runProvisionCli, type confirmProvision, type ProvisionCliOptions, type ProvisionCliRequest } from "../../provision-cli";
 import { BOOTSTRAP_HOME_SCRIPT, BOOTSTRAP_AGENT_DIRECTORY_SCRIPT, BOOTSTRAP_IDENTITY_SCRIPT, BOOTSTRAP_LEGACY_PAIR_SCRIPT, BOOTSTRAP_SCRIPT, BOOTSTRAP_SETTINGS_SCRIPT } from "../../bootstrap-script";
-import { openPeerReservations, type EnrollmentReservation } from "../../peer-reservations";
+import { openPeerReservations, type EnrollmentPaths, type EnrollmentReservation, type PeerReservations } from "../../peer-reservations";
 import { revokeMachine } from "../../revocation";
 import { healthyInventory, inventoryEnvelope } from "../bootstrap-fixture";
+
+interface ProvisionFixture {
+  root: string;
+  db: Db;
+  journal: ReturnType<typeof openJournal>;
+  release: string;
+  request: Parameters<typeof confirmProvision>[1];
+}
+
+type FixturePaths = Required<EnrollmentPaths>;
+interface Target {
+  alias: string;
+  paths: FixturePaths;
+  peer: Peer;
+  installedCli: string;
+  claimed: string | null;
+  coreId: string;
+  connected: boolean;
+  enabled: boolean;
+  prepared: boolean;
+  installs: number;
+  loseSetup: boolean;
+  loseClaim: boolean;
+  invalidSetup: boolean;
+  releaseReply: "success" | "failed" | "lost";
+  afterSetup(machineId: string): void | Promise<void>;
+  actions: string[];
+  legacyPairs: string;
+}
+interface EnrollmentFixture extends Omit<ProvisionFixture, "request"> {
+  request: ProvisionCliRequest;
+  paths: FixturePaths;
+  installedCli: string;
+  peer: Peer;
+  remote: Target;
+  configFile: string;
+  routeFile: string;
+  reservationFile: string;
+  reservations: PeerReservations;
+  out: string[];
+  err: string[];
+  addTarget(alias: string, coreId: string, paths?: FixturePaths, claimed?: string | null): Target;
+  writePeers(peers: readonly unknown[]): void;
+  writeRoutes(value?: unknown): void;
+  writeLegacy(saved: EnrollmentReservation): void;
+  seedLegacyPeer(): EnrollmentReservation;
+  enroll(box: Target, operationId?: string): Promise<{ code: number; errors: string; envelope: unknown }>;
+  forget(machineId: string): void;
+  abandon(target?: string): Promise<number>;
+  run(input?: ProvisionCliRequest, options?: ProvisionCliOptions): ReturnType<typeof runProvisionCli>;
+}
 
 export const HUB = "00000000-0000-4000-8000-000000000001";
 const cleanups: (() => void)[] = [];
 afterEach(() => { for (const close of cleanups.splice(0)) close(); vi.restoreAllMocks(); vi.unstubAllEnvs(); });
-export function provisionFixture() {
+export function provisionFixture(): ProvisionFixture {
   const parent = dirname(scratchDbPath("enrollment"));
   mkdirSync(parent, { recursive: true });
   const root = mkdtempSync(join(parent, "enroll-"));
@@ -32,10 +84,10 @@ export function provisionFixture() {
     files: [{ path: "auth.json", size: 12, mode: 0o600 }], releaseHash: "a".repeat(64) };
   return { root, db, journal, release, request };
 }
-export function enrollmentFixture(ordinary = false) {
+export function enrollmentFixture(ordinary = false): EnrollmentFixture {
   const f = provisionFixture(), agent = join(f.root, "agent"), herdr = join(f.root, "herdr"), routeFile = join(f.root, "roam", "intercom-v0.json");
   mkdirSync(herdr, { mode: 0o700 }); mkdirSync(agent, { mode: 0o700 });
-  const paths = { node: "/home/demo/bin/node", core: "/home/demo/bin/hc", globalRoot: "/home/demo/spider",
+  const paths: FixturePaths = { node: "/home/demo/bin/node", core: "/home/demo/bin/hc", globalRoot: "/home/demo/spider",
     agentDir: "/home/demo/agent", npmPrefix: "/home/demo/runtime", coreUnit: "herdr-core.service" };
   const target = "build-box", releaseHash = createHash("sha256").update("release-one").digest("hex");
   const installedCli = `${paths.npmPrefix}/spider-releases/${releaseHash}/node_modules/@guru-irl/spider/dist/roam/cli.mjs`;
@@ -49,19 +101,18 @@ export function enrollmentFixture(ordinary = false) {
   writeFileSync(join(herdr, "config.json"), JSON.stringify({ mode: "core-only", enabled: true,
     core: { binary: "/fixture/hc", config: "/fixture/core.toml" }, globalRoot: f.root, agentDirectory: agent, shellRc: "/fixture/.zshrc", machines: [] }), { mode: 0o600 });
   vi.stubEnv("PI_CODING_AGENT_DIR", agent); vi.stubEnv("HC_SOCKET", join(process.env.SPIDER_GLOBAL_ROOT!, "first-box-hc.sock")); vi.stubEnv("HC_SESSION", "first-box");
-  const addTarget = (alias: string, coreId: string, destination = paths, claimed: string | null = null) => {
+  const addTarget = (alias: string, coreId: string, destination = paths, claimed: string | null = null): Target => {
     const installedCli = `${destination.npmPrefix}/spider-releases/${releaseHash}/node_modules/@guru-irl/spider/dist/roam/cli.mjs`;
     const peer = { ...basePeer, alias, node: destination.node, core: destination.core, coreUnit: destination.coreUnit,
       globalRoot: destination.globalRoot, agentDir: destination.agentDir, pi: `${destination.npmPrefix}/bin/pi`, cli: installedCli };
-    const remote = { alias, paths: destination, peer, installedCli, claimed, coreId, connected: true, enabled: false,
-      prepared: false, installs: 0, loseSetup: false, loseClaim: false, invalidSetup: false, releaseReply: "success" as "success" | "failed" | "lost",
-      afterSetup: (_machineId: string): void | Promise<void> => {}, actions: [] as string[],
-      legacyPairs: "legacy-upgrade-ready" as string };
+    const remote: Target = { alias, paths: destination, peer, installedCli, claimed, coreId, connected: true, enabled: false,
+      prepared: false, installs: 0, loseSetup: false, loseClaim: false, invalidSetup: false, releaseReply: "success",
+      afterSetup: (_machineId) => {}, actions: [], legacyPairs: "legacy-upgrade-ready" };
     targets.set(alias, remote);
     return remote;
   };
   const basePeer = peer;
-  const targets = new Map<string, ReturnType<typeof addTarget>>();
+  const targets = new Map<string, Target>();
   const remote = addTarget(target, "remote-core", paths, ordinary ? f.request.machineId : null);
   function requestedTarget(argv: readonly string[]) {
     const name = argv[argv.indexOf("--on") + 1], target = targets.get(name);
@@ -153,7 +204,7 @@ export function enrollmentFixture(ordinary = false) {
     writePeers([peer]); writeRoutes({ version: 1, sendTo: [peer], acceptFrom: [] });
     return saved;
   }
-  async function enroll(box: ReturnType<typeof addTarget>, operationId?: string) {
+  async function enroll(box: Target, operationId?: string) {
     const argv = ["roam", "provision", box.alias, "--enroll", "--use-destination-auth", "--yes", "--release", f.release,
       "--node", box.paths.node, "--hc", box.paths.core, "--box-root", box.paths.globalRoot, "--npm-prefix", box.paths.npmPrefix,
       "--agent-dir", box.paths.agentDir, "--core-unit", box.paths.coreUnit, ...(operationId ? ["--operation-id", operationId] : []), "--json"];
@@ -165,5 +216,5 @@ export function enrollmentFixture(ordinary = false) {
   return { ...f, paths, installedCli, peer, remote, request, configFile, routeFile, reservationFile, reservations, addTarget,
     writePeers, writeRoutes, writeLegacy, seedLegacyPeer, enroll, out, err, forget,
     abandon: (target = request.target) => main(["roam", "provision", target, "--enroll", "--abandon"], io),
-    run: (input: ProvisionCliRequest = request, options: Parameters<typeof runProvisionCli>[2] = { tty: false }) => runProvisionCli(input, io, options) };
+    run: (input = request, options = { tty: false }) => runProvisionCli(input, io, options) };
 }

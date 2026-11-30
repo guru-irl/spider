@@ -2,8 +2,8 @@ import { createDeliveryObserver } from "@spider/intercom/protocol";
 import type { ChildProcess } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 import { randomUUID } from "node:crypto";
-import { sumUsage, TOOL_USAGE_BUCKET } from "./usage";
-import { PERSISTED_EVENT_TYPES } from "./schemas";
+import { bindEventSink, newEventGateState, reportEvent, unbindEventSink, type EventSink } from "./rpc-event-gate";
+export { MAX_BUFFERED_BYTES, MAX_BUFFERED_EVENTS, MAX_BUFFERED_PERSISTED, MAX_BUFFERED_PERSISTED_BYTES } from "./rpc-event-gate";
 export { PERSISTED_EVENT_TYPES } from "./schemas";
 
 /** Accept pi 1.x dispositions and legacy pi 0.87 replies without the field. */
@@ -52,18 +52,6 @@ export function attachRpcReader(stream: NodeJS.ReadableStream, onEvent: (event: 
 // where a new module instance reads events from the old gate.
 const HANDLED_PROMPT = Symbol.for("spider.handledPrompt.v1");
 export function isHandledPrompt(event: Record<string, any>): boolean { return (event as Record<PropertyKey, unknown>)[HANDLED_PROMPT] === true; }
-/** Streaming partials: each carries the whole message so far and a full message event follows. Never buffered. */
-const PARTIAL_EVENT_TYPES: readonly string[] = ["message_update", "tool_execution_update"];
-
-/** Bounds on what is held while the sink is unbound (a reload gap is seconds long). Non-persisted and
- *  persisted events have separate budgets, so the former can never push out the latter. */
-export const MAX_BUFFERED_EVENTS: number = 500;
-export const MAX_BUFFERED_BYTES: number = 1024 * 1024;
-export const MAX_BUFFERED_PERSISTED: number = 1000;
-export const MAX_BUFFERED_PERSISTED_BYTES: number = 4 * 1024 * 1024;
-
-interface Buffered { seq: number; event: Record<string, any>; bytes: number }
-
 /**
  * Routes events to a sink that can be unbound across a /reload. While unbound, events queue (bounded,
  * partials skipped) and replay in order to the next sink. If anything the sink would have persisted
@@ -76,101 +64,19 @@ export interface EventGate {
   bind(next: (event: Record<string, any>) => void): void;
 }
 
-export function createEventGate(initial?: (event: Record<string, any>) => void, requestedModel?: string): EventGate {
-  let sink = initial, buffering = false, seq = 0;
-  const slash = requestedModel?.indexOf("/") ?? -1;
-  let latest = slash > 0 ? { provider: requestedModel!.slice(0, slash), model: requestedModel!.slice(slash + 1) }
-    : requestedModel ? { provider: "unknown", model: requestedModel } : undefined;
-  const persisted: Buffered[] = [], other: Buffered[] = [];
-  // Survives unbind/rebind alongside the gate. Pi rolls every nested call into
-  // the final top-level result; execution-end usage must never be added too.
-  const countedToolResults = new Set<string>();
-  // Usage is grouped by provider/model/purpose/cost-presence/day, separate from both evictable lanes.
-  const bufferedUsage = new Map<string, Buffered>();
-  let persistedBytes = 0, otherBytes = 0, lostPersisted = 0, droppedOther = 0;
-  const deliver = (event: Record<string, any>) => { try { sink?.(event); } catch { /* reporting cannot block pipe drainage */ } };
-  const sizeOf = (event: Record<string, any>) => { try { return JSON.stringify(event).length; } catch { return 0; } };
-  const report = (event: Record<string, any>) => {
-    if (["message_start", "message_update", "message_end"].includes(event.type) && event.message?.role === "assistant") {
-      const message = event.message;
-      if (message.provider && (message.responseModel ?? message.model)) latest = { provider: message.provider, model: message.responseModel ?? message.model };
-      if (event.type === "message_end" && message.usage && latest) report({ type: "spider_usage", ...latest, usage: message.usage });
-    } else if (event.type === "message_end" && event.message?.role === "toolResult") {
-      const message = event.message;
-      const id = typeof message.toolCallId === "string" && message.toolCallId.trim() ? message.toolCallId : undefined;
-      if (message.usage && id && !message.parentToolCallId && !countedToolResults.has(id)) {
-        countedToolResults.add(id);
-        report({ type: "spider_usage", ...TOOL_USAGE_BUCKET, usage: message.usage, purpose: "tools" });
-      }
-    } else if (event.type === "compaction_end" && event.aborted === false && event.result) {
-      // pi 0.87 built-in compactions emit only compaction_end. Boundary drafts emit
-      // only entry_appended, so these two paths cannot count the same compaction twice.
-      reportCompaction(event.result.usage);
-    } else if (event.type === "entry_appended" && event.entry) {
-      const entry = event.entry;
-      if (entry.type === "compaction") reportCompaction(entry.usage);
-      else if (entry.type === "usage" && entry.usage) {
-        report({ type: "spider_usage", provider: entry.provider, model: entry.model, usage: entry.usage, purpose: entry.kind });
-      } else if (entry.type === "branch_summary" && entry.usage) {
-        // Defensive branch_summary support: pi does not emit it to children today.
-        if (latest) report({ type: "spider_usage", ...latest, usage: entry.usage, purpose: entry.type });
-        else report({ type: "warning", message: `Usage accounting skipped ${entry.type}: model unknown.` });
-      }
-    }
-    if (!buffering) return deliver(event);
-    if (event.type === "spider_usage" || event.type === "spider_compaction") {
-      const reportedCost = event.usage?.cost?.total;
-      const hasCost = typeof reportedCost === "number" && Number.isFinite(reportedCost) && reportedCost > 0;
-      const priceAt = Date.now();
-      const day = event.type === "spider_usage" ? Math.floor(priceAt / 86_400_000) : undefined;
-      const key = JSON.stringify([event.type, event.provider, event.model, event.purpose, hasCost, day]);
-      const prior = bufferedUsage.get(key);
-      if (prior) {
-        if (event.type === "spider_compaction") prior.event.count += event.count;
-        else {
-          prior.event.usage = sumUsage([prior.event.usage, event.usage]);
-          if (prior.event.compactionCount !== undefined || event.compactionCount !== undefined) {
-            prior.event.compactionCount = (prior.event.compactionCount ?? 0) + (event.compactionCount ?? 0);
-          }
-        }
-      } else bufferedUsage.set(key, { seq: seq++, event: { ...event, ...(event.type === "spider_usage" ? { aggregate: true, priceAt } : {}) }, bytes: 0 });
-      return;
-    }
-    if (PARTIAL_EVENT_TYPES.includes(event.type)) return;
-    const isPersisted = PERSISTED_EVENT_TYPES.includes(event.type);
-    const queue = isPersisted ? persisted : other;
-    const item: Buffered = { seq: seq++, event, bytes: sizeOf(event) };
-    queue.push(item);
-    if (isPersisted) persistedBytes += item.bytes; else otherBytes += item.bytes;
-    const maxCount = isPersisted ? MAX_BUFFERED_PERSISTED : MAX_BUFFERED_EVENTS;
-    const maxBytes = isPersisted ? MAX_BUFFERED_PERSISTED_BYTES : MAX_BUFFERED_BYTES;
-    while (queue.length > maxCount || ((isPersisted ? persistedBytes : otherBytes) > maxBytes && queue.length > 0)) {
-      const evicted = queue.shift()!;
-      if (isPersisted) { persistedBytes -= evicted.bytes; lostPersisted++; } else { otherBytes -= evicted.bytes; droppedOther++; }
-    }
-  };
-  const reportCompaction = (usage: unknown) => {
-    if (usage && latest) report({ type: "spider_usage", ...latest, usage, purpose: "compaction", compactionCount: 1 });
-    else {
-      // A successful compaction need not have priced usage. Store a count-only signal,
-      // never a fabricated model or token total, and aggregate it in the durable lane.
-      report({ type: "spider_compaction", count: 1 });
-      if (usage) report({ type: "warning", message: "Usage accounting skipped compaction: model unknown." });
-    }
-  };
+// Old pipe/registry callbacks retain the v1 data but look up every operation.
+// A gate created before this dispatcher existed keeps its original methods.
+const GATE_V1 = Symbol.for("spider.rpcEventGate.v1");
+const gateOps = { reportEvent, unbindEventSink, bindEventSink };
+const globals = globalThis as typeof globalThis & { [GATE_V1]: typeof gateOps };
+globals[GATE_V1] = gateOps;
+
+export function createEventGate(initial?: EventSink, requestedModel?: string): EventGate {
+  const state = newEventGateState(initial, requestedModel);
   return {
-    report: report,
-    unbind(): void { buffering = true; sink = undefined; },
-    bind(next: (event: Record<string, any>) => void): void {
-      sink = next; buffering = false;
-      const replay = [...persisted, ...other, ...bufferedUsage.values()].sort((a, b) => a.seq - b.seq);
-      bufferedUsage.clear();
-      persisted.length = 0; other.length = 0; persistedBytes = 0; otherBytes = 0;
-      if (lostPersisted) deliver({ type: "warning", eventsLost: lostPersisted, message: `Events lost during reload: ${lostPersisted} child event(s) did not fit the reload buffer and were dropped.` });
-      else if (droppedOther) deliver({ type: "warning", message: `Reload gap: ${droppedOther} non-persisted child event(s) were dropped from the reload buffer.` });
-      lostPersisted = 0; droppedOther = 0;
-      for (const { event } of replay) deliver(event);
-    },
+    report: event => globals[GATE_V1].reportEvent(state, event),
+    unbind: () => globals[GATE_V1].unbindEventSink(state),
+    bind: next => globals[GATE_V1].bindEventSink(state, next),
   };
 }
 

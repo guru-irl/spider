@@ -2,9 +2,10 @@ import { createHash } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import type { Db } from "../db";
-import { isRoamUuid, normalizeHomeProjection, parseRoamJson, storeScope } from "./codec";
+import { assertRecordChange, isRoamUuid, normalizeHomeProjection, parseRoamJson, storeScope } from "./codec";
 import { compareHlc } from "./hlc";
-import type { ScopedCursor, ScopedPresentReceiver, ScopedStream } from "./scoped-types";
+import type { ValidatedScopedExchange } from "./scoped-codec";
+import type { ScopedCursor, ScopedParent, ScopedPresentReceiver, ScopedStream } from "./scoped-types";
 import type { Entity, JsonObject, RecordChange } from "./types";
 
 function snapshot<T>(db: Db, read: () => T): T {
@@ -87,7 +88,8 @@ export function scopedHomeDigest(records: Iterable<RecordChange>): { count: numb
 
 export function scopedParentRun(record: RecordChange): string | null {
   const column = record.entity === "run_events" ? "run_id" : record.entity === "runs" ? "parent_run_id" : null;
-  return column ? record.body?.[column] as string | null ?? null : null;
+  const value = column && record.body?.[column];
+  return typeof value === "string" ? value : null;
 }
 
 /** A put followed by a winning delete in the same delta does not require a live parent. */
@@ -105,4 +107,93 @@ export function scopedRunRoots(records: readonly RecordChange[]): Set<string> {
     if (parent !== null) runs.add(parent);
   }
   return runs;
+}
+
+const ledgerColumns = `seq, change_id, entity, row_key, op, hlc_ms, hlc_count, origin_machine, origin_stream,
+  writer_session, writer_epoch, schema_version, coalesce(wire_json, body_json) AS portable_json`;
+
+function proveScopedHomes(db: Db, exchange: ValidatedScopedExchange, committed: boolean): void {
+  const { intent, prefix: { home } } = exchange.header;
+  if (!home) return;
+  const chain = db.prepare(`SELECT ${ledgerColumns} FROM roam_changes
+    WHERE entity = 'session_homes' AND row_key = ? AND origin_machine = ? ORDER BY seq LIMIT ? OFFSET ?`);
+  const { sessionId, hubMachine } = intent;
+  const prefix = chain.iterate(sessionId, hubMachine, home.count, 0) as IterableIterator<ScopedLedgerRow>;
+  let lastPrefix: RecordChange | undefined;
+  const actual = scopedHomeDigest((function* () {
+    for (const row of prefix) {
+      lastPrefix = portableEnvelope(row);
+      yield lastPrefix;
+    }
+  })());
+  if (!isDeepStrictEqual(actual, home)) throw new Error("Scoped home prefix does not match stored history");
+  const suffix = exchange.records.filter(record => record.entity === "session_homes");
+  const seen = chain.all(sessionId, hubMachine, suffix.length + 1, home.count) as ScopedLedgerRow[];
+  if (seen.length > suffix.length || (committed && seen.length !== suffix.length) ||
+    seen.some((row, i) => scopedChangeDigest(portableEnvelope(row)) !== scopedChangeDigest(suffix[i]))) {
+    throw new Error("Scoped home suffix does not match stored history");
+  }
+  if (committed) {
+    const { machineId, epoch, moveId, updatedAt, state, destination } = intent.expectedHome;
+    const expected = { session_id: sessionId, machine_id: machineId, epoch, move_id: moveId, updated_at: updatedAt, state, destination };
+    const current = db.prepare(`SELECT session_id, machine_id, epoch, move_id, updated_at, state, destination
+      FROM session_homes WHERE session_id = ?`).get(sessionId);
+    const last = suffix.at(-1) ?? lastPrefix;
+    if (!isDeepStrictEqual(last?.body, expected) || !isDeepStrictEqual(current, expected)) {
+      throw new Error("Scoped expected home is not the exact durable home");
+    }
+  }
+}
+
+function proveScopedParents(db: Db, exchange: ValidatedScopedExchange, committed: boolean): void {
+  const { intent, prefix } = exchange.header;
+  if (intent.role !== "worktree") return;
+  const { sessionId, cursor: { sender } } = intent;
+  const parents = new Map(prefix.parents.map(parent => [`${parent.entity}:${parent.rowKey}`, parent]));
+  const delta = new Map(exchange.records.map(record => [record.changeId, record]));
+  const findChange = db.prepare(`SELECT ${ledgerColumns} FROM roam_changes WHERE change_id = ?`);
+  const findSession = db.prepare(`SELECT s.id AS session_id, s.origin_machine, NULL AS parent_run_id FROM sessions s
+    JOIN roam_versions v ON v.entity = 'sessions' AND v.row_key = s.id AND v.deleted = 0 WHERE s.id = ?`);
+  const findRun = db.prepare(`SELECT r.session_id, r.origin_machine, r.parent_run_id FROM runs r
+    JOIN roam_versions v ON v.entity = 'runs' AND v.row_key = r.id AND v.deleted = 0 WHERE r.id = ?`);
+  const prove = (entity: ScopedParent["entity"], rowKey: string): string | null => {
+    const key = `${entity}:${rowKey}`;
+    const parent = parents.get(key);
+    if (!parent) throw new Error("Missing required scoped parent proof");
+    parents.delete(key);
+    const mustBeStored = parent.evidence === "prefix" || committed;
+    const stored = mustBeStored ? findChange.get(parent.changeId) as ScopedLedgerRow | undefined : undefined;
+    const record = mustBeStored ? stored && portableEnvelope(stored) : delta.get(parent.changeId);
+    if (!record || record.entity !== entity || record.rowKey !== rowKey || record.op !== "put" ||
+      record.writerSession !== sessionId || record.body?.origin_machine !== parent.originMachine || scopedChangeDigest(record) !== parent.sha256) {
+      throw new Error("Scoped parent envelope does not match proof");
+    }
+    if (stored) assertRecordChange(record, sender.storeKey);
+    const ancestor = scopedParentRun(record);
+    if (mustBeStored) {
+      const live = (entity === "sessions" ? findSession : findRun).get(rowKey) as
+        { session_id: string; origin_machine: string; parent_run_id: string | null } | undefined;
+      if (live?.session_id !== sessionId || live.origin_machine !== parent.originMachine || live.parent_run_id !== ancestor) {
+        throw new Error("Scoped parent is not live with the proved identity");
+      }
+    }
+    return ancestor;
+  };
+  prove("sessions", sessionId);
+  const runs = scopedRunRoots(exchange.records);
+  for (const id of runs) {
+    const ancestor = prove("runs", id);
+    if (ancestor !== null) runs.add(ancestor);
+  }
+  if (parents.size !== 0) throw new Error("Unexpected scoped parent proof");
+}
+
+export function proveScopedPrefix(db: Db, exchange: ValidatedScopedExchange): void {
+  proveScopedHomes(db, exchange, false);
+  proveScopedParents(db, exchange, false);
+}
+
+export function proveCommittedScopedClosure(db: Db, exchange: ValidatedScopedExchange): void {
+  proveScopedHomes(db, exchange, true);
+  proveScopedParents(db, exchange, true);
 }

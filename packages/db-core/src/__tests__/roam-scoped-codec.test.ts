@@ -112,6 +112,12 @@ it("rejects the whole frame on a wrong plan or row scope", () => {
   }
 });
 
+it("rejects a worktree put whose body belongs to a different session", () => {
+  const foreignBody = { ...todo, body: { ...todo.body, session_id: "other-session" } };
+  expect(foreignBody.writerSession).toBe(sessionId);
+  expect(() => validateScopedFrame(fixture(header, [foreignBody, deletion]), intent, cap)).toThrow();
+});
+
 it("rejects invalid bytes before returning a validated frame", () => {
   const correct = fixture();
   const badUtf8 = Buffer.from(correct.bytes);

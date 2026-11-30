@@ -5,7 +5,13 @@ import { foregroundFromBackground, hasOtherBackground, reopenBackground } from "
 const BG_RESET = "\x1b[49m";
 const HALF_BOX = Symbol.for("spider.transcript.half-box");
 type Bar = (glyph: string) => string;
-type Binding = { enabled: () => boolean; bar?: Bar; titleGap: boolean; titleHighlight: boolean };
+type HalfBoxOptions = { enabled: () => boolean; bar?: Bar; titleGap: boolean; titleHighlight: boolean };
+type HalfBoxCache = { rows: readonly string[]; output: string[]; bar: string; titleGap: boolean; titleHighlight: boolean; layout: MouseLayout };
+type Binding = HalfBoxOptions & {
+  installed?: true; code?: typeof bindHalfBox; cache?: HalfBoxCache;
+  baseRender?: Component["render"]; baseMouse?: Component["handleMouse"];
+  render?: Component["render"]; mouse?: Component["handleMouse"];
+};
 
 export function edgeInk(padding: string, width: number): { bg: string; ink: string } | undefined {
   const bg = /^\x1b\[[0-9;]+m/u.exec(padding)?.[0];
@@ -74,23 +80,35 @@ interface MouseLayout { width: number; height: number; originalHeight: number; s
 
 export function bindHalfBox(component: Component, enabled: () => boolean, bar?: Bar, titleGap = false, titleHighlight: boolean = titleGap): boolean {
   const shell = component as Component & { [HALF_BOX]?: Binding };
-  if (shell[HALF_BOX]) { Object.assign(shell[HALF_BOX], { enabled, bar, titleGap, titleHighlight }); return false; }
-  const binding: Binding = { enabled, bar, titleGap, titleHighlight };
-  Object.defineProperty(shell, HALF_BOX, { value: binding });
-  const render = shell.render;
-  const mouse = shell.handleMouse;
-  let cache: { rows: readonly string[]; output: string[]; bar: string; titleGap: boolean; titleHighlight: boolean; layout: MouseLayout } | undefined;
-  shell.render = function (width) {
-    const enabled = binding.enabled();
+  const existing = shell[HALF_BOX];
+  const binding: Binding = existing ?? { enabled: () => false, bar, titleGap, titleHighlight };
+  if (!existing) Object.defineProperty(shell, HALF_BOX, { value: binding });
+  if (!binding.installed) {
+    binding.baseRender = shell.render;
+    binding.baseMouse = shell.handleMouse;
+    // A previous release's wrapper reads this field. Keep it inactive.
+    binding.enabled = () => false;
+    shell.render = function (width) { return binding.render!.call(this, width); };
+    if (binding.baseMouse) shell.handleMouse = function (event) { return binding.mouse!.call(this, event); };
+    binding.installed = true;
+  }
+  if (binding.code !== bindHalfBox) binding.cache = undefined;
+  binding.code = bindHalfBox;
+  const options = { enabled, bar, titleGap, titleHighlight };
+  const render = binding.baseRender!;
+  const mouse = binding.baseMouse;
+  binding.render = function (width) {
+    const enabled = options.enabled();
     const padding = field(shell, "paddingX");
     const needed = padding === 0 ? 2 : 1;
-    const bar = enabled && width > needed && typeof padding === "number" && padding >= 0 ? binding.bar : undefined;
+    const bar = enabled && width > needed && typeof padding === "number" && padding >= 0 ? options.bar : undefined;
     const inset = bar ? needed : 0;
     const inner = width - inset;
     const rows = render.call(this, inner);
     const barKey = bar?.(BAND_GLYPHS.bar) ?? "";
-    if (enabled && cache?.rows === rows && cache.layout.width === width && cache.bar === barKey && cache.titleGap === binding.titleGap && cache.titleHighlight === binding.titleHighlight) return cache.output;
-    cache = undefined;
+    const cache = binding.cache;
+    if (enabled && cache?.rows === rows && cache.layout.width === width && cache.bar === barKey && cache.titleGap === options.titleGap && cache.titleHighlight === options.titleHighlight) return cache.output;
+    binding.cache = undefined;
     if (!enabled) return rows;
     const colors = rows.length >= 3 && edgeInk(rows[0], inner);
     if (!colors || rows.at(-1) !== rows[0] || rows.some(isImageRow)) return inset ? render.call(this, width) : rows;
@@ -101,26 +119,26 @@ export function bindHalfBox(component: Component, enabled: () => boolean, bar?: 
     while (first < end && blank(rows[end - 1])) end--;
     const body = rows.slice(first, end);
     // Trim only outer padding. Preserve existing interior breaks and counts.
-    const gap = binding.titleGap && body.length > 1 && !blank(body[1]!) ? 2 : undefined;
+    const gap = options.titleGap && body.length > 1 && !blank(body[1]!) ? 2 : undefined;
     if (gap) body.splice(gap - 1, 0, rows[0]!);
     const edgeWidth = bar ? width - 1 : width;
     const next = [(bar?.(BAND_GLYPHS.barTop) ?? "") + halfEdge(colors.ink, edgeWidth, "top"),
       ...body.map((row, i) => {
         const painted = stripRow(row, colors.bg, inner, inset === 2 ? " " : "");
-        return barKey + (i === 0 && binding.titleHighlight ? paintTitleGutter(painted, colors.bg) : painted);
+        return barKey + (i === 0 && options.titleHighlight ? paintTitleGutter(painted, colors.bg) : painted);
       }),
       (bar?.(BAND_GLYPHS.barBottom) ?? "") + halfEdge(colors.ink, edgeWidth, "bottom")];
-    cache = { rows, output: next, bar: barKey, titleGap: binding.titleGap, titleHighlight: binding.titleHighlight,
+    binding.cache = { rows, output: next, bar: barKey, titleGap: options.titleGap, titleHighlight: options.titleHighlight,
       layout: { width, height: next.length, originalHeight: rows.length, skipped: first - 1, inset, gap } };
     return next;
   };
-  if (mouse) shell.handleMouse = function (event) {
-    const layout = cache?.layout;
-    if (!layout || !binding.enabled() || layout.width !== event.width || layout.height !== event.height) return mouse.call(this, event);
+  if (mouse) binding.mouse = function (event) {
+    const layout = binding.cache?.layout;
+    if (!layout || !options.enabled() || layout.width !== event.width || layout.height !== event.height) return mouse.call(this, event);
     if (event.y === layout.gap) return undefined;
     const y = event.y === 0 ? 0 : event.y === layout.height - 1 ? layout.originalHeight - 1
       : event.y + layout.skipped - Number(layout.gap !== undefined && event.y > layout.gap);
     return mouse.call(this, { ...event, x: event.x - layout.inset, y, width: event.width - layout.inset, height: layout.originalHeight });
   };
-  return true;
+  return !existing;
 }

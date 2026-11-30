@@ -1,4 +1,5 @@
 import type { Db } from "@spider/db-core";
+import { parseLocationStores } from "@spider/db-core/roam/catalog";
 import { openRoamPathReadOnly, roamStorePath } from "@spider/db-core/roam/reads";
 import { listStoreKeys } from "../store-inventory";
 import { readManagedHome } from "./home";
@@ -20,6 +21,18 @@ export function readAvailableProjectDb<T>(file: string, read: (db: Db) => T): T 
 
 export function skippedProjectDbNotice(count: number): string {
   return `Skipped ${count} project ${count === 1 ? "database" : "databases"} that could not be read.`;
+}
+
+export function lookupExactRelocateSession(globalDb: Db, target: string): { sessionId: string } | null {
+  const location = globalDb.prepare("SELECT stores_json FROM roam_locations WHERE session_id = ?")
+    .get(target) as { stores_json: string } | undefined;
+  if (!location) return null;
+  try {
+    parseLocationStores(JSON.parse(location.stores_json));
+    return { sessionId: target };
+  } catch {
+    return null;
+  }
 }
 
 type CatalogSession = { id: string; name: string | null };

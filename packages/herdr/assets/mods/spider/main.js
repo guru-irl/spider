@@ -5,7 +5,7 @@ import { v_flex, h_flex, Button, TextView } from 'gpui-base';
 import { exec, run, theme, watchFolder, panes, spaces, shared, setShared, props } from 'herdr';
 import * as herdr from 'herdr';
 import { FEED_REFRESH_MS, createFeedReader, panelIpcArgv, parseSessionIpcReply, requestPaneService } from './shared/feed.js';
-import { panelSessionState, projectSpacePanel, projectNotifications, pruneDismissed, readDismissed, notificationBadge, panelIsShown, projectMemoryReview, projectSessionView, selectedSpace, notificationText, panelConfigProblem, soundPreference, describePanelProblems, describeFeedError, doctorCommand, projectSpaceNotifications, readDockSelection, relativeAge, ownerReadOptions } from './data.js';
+import { panelSessionState, projectSpacePanel, projectNotifications, pruneDismissed, readDismissed, notificationBadge, panelIsShown, projectMemoryReview, projectSessionView, selectedSpace, notificationText, panelConfigProblem, soundPreference, describePanelProblems, describeFeedError, doctorCommand, projectSpaceNotifications, readDockSelection, relativeAge, ownerReadOptions, SPACE_NOTIFICATION_DISMISSED_KEY, spaceNotificationDismissals } from './data.js';
 import { projectNavigation } from './shared/navigation.js';
 import { describeOpenFailure } from './shared/open-failure.js';
 import { italicName } from './shared/italic.js';
@@ -25,6 +25,10 @@ const NOTIFICATION_HEALTH = { pending: 'Loading notifications…', stale: 'Some 
 const STATUS_SEEN_KEY = 'spider.notifications.statusSeen';
 const STATUS_SEEN_LIMIT = 512;
 const activeSpace = () => spaces().find(space => space.active) ?? null;
+const activationKey = event => {
+  const key = event?.keystroke?.key ?? event?.key;
+  return key === 'enter' || key === 'space';
+};
 
 export default class SpiderPanel extends View {
   // Herdr passes {} to init; the layout's props come only from props().
@@ -389,21 +393,26 @@ export default class SpiderPanel extends View {
   notificationRow(item, model, cx) {
     const t = theme(), action = this.notificationAction(item, model), on = Boolean(action?.enabled);
     const fire = cx => { const now = this.notificationAction(item, model); if (now?.enabled) now.act(cx); };
-    const pressed = event => { const key = event?.keystroke?.key ?? event?.key; return key === 'enter' || key === 'space'; };
     // The card's body is the target; the dismiss control sits beside it, so it never runs the card's action.
     const body = h_flex().id(`need-${item.key}`).flex_1().min_w(0).py(7).pl(8).gap(10).items_center().tooltip(action.tip)
       .when(on, e => e.cursor_pointer().hover(s => s.bg(t.hover)).tab_index(0)
         .on_click((_event, cx) => fire(cx))
-        .on_key_down((event, cx) => { if (pressed(event)) fire(cx); }))
+        .on_key_down((event, cx) => { if (activationKey(event)) fire(cx); }))
       .child(this.glyph(item))
       .child(h_flex().flex_1().min_w(0).flex_wrap().gap(5).items_center().accessibility_label(notificationText(item)).children(this.parts(item)));
-    const dismiss = div().id(`dismiss-${item.key}`).flex_none().mr(6).p(3).text_color(t.dim).cursor_pointer().tab_index(0).tooltip('Dismiss')
-      .hover(s => s.bg(t.hover).text_color(t.foreground))
-      .on_click((_event, cx) => { cx.stop_propagation?.(); this.dismiss(item, cx); })
-      .on_key_down((event, cx) => { if (pressed(event)) { cx.stop_propagation?.(); this.dismiss(item, cx); } })
-      .child(svg('mods/spider-chrome/x.svg').size(11));
     return h_flex().id(`card-${item.key}`).w_full().gap(4).items_center().text_size(12.5)
-      .child(body).child(dismiss);
+      .child(body).child(this.dismissControl(`dismiss-${item.key}`, cx => this.dismiss(item, cx)));
+  }
+  notificationControl(element, label, action) {
+    const t = theme();
+    const press = (_event, cx) => { cx.stop_propagation?.(); action(cx); };
+    return element.cursor_pointer().role('button').tab_index(0).tooltip(label).accessibility_label(label)
+      .hover(s => s.bg(t.hover).text_color(t.foreground)).focus(s => s.bg(t.hover).text_color(t.foreground))
+      .on_click(press).on_key_down((event, cx) => { if (activationKey(event)) press(event, cx); });
+  }
+  dismissControl(id, action) {
+    return this.notificationControl(div().id(id).flex_none().mr(6).p(3).text_color(theme().dim), 'Dismiss', action)
+      .child(svg('mods/spider-chrome/x.svg').size(11));
   }
   sessionRow(row, cx) {
     const t = theme(), feed = row.feed, mono = this.mono(), state = panelSessionState(feed, Date.now()), expanded = this.expanded.has(row.id);
@@ -609,18 +618,54 @@ export default class SpiderPanel extends View {
   notifications(space, now, seen = this.statusSeen()) {
     return projectSpaceNotifications({ feeds: this.feeds, space, now,
       scope: { spaces: space ? [space] : [], panes: panes(), terminals: herdr.terminals(), liveOwners: this.liveOwners },
-      read: this.notificationRead, errors: this.notificationErrors, seen });
+      read: this.notificationRead, errors: this.notificationErrors, seen,
+      dismissed: spaceNotificationDismissals(shared(SPACE_NOTIFICATION_DISMISSED_KEY)) });
+  }
+  dismissSpaceNotifications(rows, cx) {
+    try {
+      const dismissed = spaceNotificationDismissals(shared(SPACE_NOTIFICATION_DISMISSED_KEY), rows.map(row => row.key));
+      setShared(SPACE_NOTIFICATION_DISMISSED_KEY, [...dismissed]);
+      cx.notify();
+    } catch (error) { this.unavailable('Notification action', error.message, cx); }
+  }
+  markStatusesSeen(rows, seen = this.statusSeen()) {
+    let changed = false;
+    for (const row of rows) {
+      if (row.kind !== 'status' || row.at <= (seen.get(row.sessionId) ?? -1)) continue;
+      seen.delete(row.sessionId); seen.set(row.sessionId, row.at); changed = true;
+    }
+    if (changed) setShared(STATUS_SEEN_KEY, [...seen].slice(-STATUS_SEEN_LIMIT));
   }
   markVisibleStatuses() {
     if (!panelIsShown(herdr.layout(), this.config.modId)) return;
     const space = activeSpace(), selection = readDockSelection(space?.id ?? null, shared);
     if (selection.view !== 'notifications' || selection.filter === 'decisions') return;
     const seen = this.statusSeen();
-    const unread = this.notifications(space, Date.now(), seen).rows.filter(row => row.kind === 'status' && row.unread);
-    if (!unread.length) return;
-    // Keep the latest seen timestamp for each session, even when it moves spaces.
-    for (const row of unread) { seen.delete(row.sessionId); seen.set(row.sessionId, row.at); }
-    setShared(STATUS_SEEN_KEY, [...seen].slice(-STATUS_SEEN_LIMIT));
+    this.markStatusesSeen(this.notifications(space, Date.now(), seen).rows, seen);
+  }
+  async activateSpaceNotification(row, renderedFeed, cx) {
+    if (this.closed || this.pendingActions.has(row.key)) return;
+    this.pendingActions.add(row.key); cx.notify();
+    const matchingFeed = () => {
+      const feed = this.feeds.find(value => value.sessionId === row.sessionId);
+      if (!feed?.ipc || feed.generation !== renderedFeed.generation || panelSessionState(feed, Date.now()) !== 'live') return null;
+      const current = feed.owner.terminal, rendered = renderedFeed.owner.terminal;
+      return current.coreId === rendered.coreId && current.terminalId === rendered.terminalId && current.address === rendered.address ? feed : null;
+    };
+    try {
+      if (!await this.reload(cx) || this.closed) return;
+      const owner = matchingFeed();
+      if (!owner || !this.liveOwners.has(row.sessionId)) return;
+      await this.refreshIdentity(cx, owner);
+      if (this.closed || !await this.reload(cx) || this.closed) return;
+      const latest = matchingFeed(), now = Date.now();
+      // The pane can move to another space during the identity check.
+      if (!latest || !spaces().some(space => this.notifications(space, now).rows.some(fresh => fresh.key === row.key))) return;
+      run('pane.focus', { terminal: latest.owner.terminal.address });
+      await this.ipc(latest, { op: row.kind === 'status' ? 'openStatus' : 'openDecisions' });
+      if (!this.closed && row.kind === 'status') this.markStatusesSeen([row]);
+    } catch (error) { this.unavailable('Notification action', error.message, cx); }
+    finally { this.pendingActions.delete(row.key); if (!this.closed) cx.notify(); }
   }
   notificationsView(root, close, space, filter, now) {
     const model = this.notifications(space, now);
@@ -628,25 +673,39 @@ export default class SpiderPanel extends View {
     const t = theme(), muted = '#b4b4b5';
     const icon = name => svg(`${NOTIFICATION_ICONS}/${name}.svg`).size(15).flex_none();
     const tip = model.health === 'ready' ? rows.length ? null : NOTIFICATION_EMPTY[filter] : NOTIFICATION_HEALTH[model.health];
+    const clear = div().id('notifications-clear').flex_none().px(5).py(3).text_size(11.5).text_color(t.dim).child('Clear all')
+      .when(rows.length > 0, el => this.notificationControl(el, 'Clear all', cx => this.dismissSpaceNotifications(rows, cx)));
     return root
       .child(h_flex().id('notifications-header').h(32).flex_none().pl(8).pr(4).gap(8).items_center().border_b(1).border_color(CARD_BORDER)
-        .child(icon('notifications')).child(div().flex_1().min_w(0).truncate().text_size(12.5).font_semibold().child(NOTIFICATION_TITLE[filter])).child(close))
+        .child(icon('notifications')).child(div().flex_1().min_w(0).truncate().text_size(12.5).font_semibold().child(NOTIFICATION_TITLE[filter])).child(clear).child(close))
       .child(v_flex().id('notifications-list').flex_1().min_h(0).overflow_y_scrollbar().px(8)
         .when(Boolean(tip), el => el.child(div().py(11).text_color(muted).text_size(11.5).child(tip)))
         .children(rows.map(row => {
           const title = `${row.name} ${row.action}`;
           const unread = row.unread === true, pill = identityPill(row.name, t, row);
-          return h_flex().id(`notification-${row.key}`).w_full().py(11).gap(9).items_start().border_b(1).border_color('#38383ab3')
+          const feed = this.feeds.find(value => value.sessionId === row.sessionId);
+          const enabled = Boolean(feed?.ipc && panelSessionState(feed, now) === 'live' && this.config?.labelContract);
+          const pending = this.pendingActions.has(row.key);
+          const open = cx => cx.spawn(next => this.activateSpaceNotification(row, feed, next));
+          const body = h_flex().id(`notification-body-${row.key}`).flex_1().min_w(0).py(11).gap(9).items_start()
+            .tooltip(!enabled ? 'Owner unavailable' : pending ? 'Opening…' : row.kind === 'status' ? 'Open Status' : 'Open Decisions')
+            .accessibility_label(unread ? `${title}, unread` : title)
+            .when(enabled && !pending, el => el.cursor_pointer().role('button').tab_index(0).hover(s => s.bg(t.hover)).focus(s => s.bg(t.hover))
+              .on_click((_event, cx) => open(cx))
+              .on_key_down((event, cx) => { if (activationKey(event)) { cx.stop_propagation?.(); open(cx); } }))
             .child(icon(row.kind === 'decisions' ? 'balance' : 'route').mt(1).text_color(muted))
             .child(v_flex().flex_1().min_w(0).gap(3)
               .child(h_flex().min_w(0).gap(4).items_center().overflow_hidden().text_size(11.5).tooltip(title)
-                .accessibility_label(unread ? `${title}, unread` : title)
                 .child(div().min_w(0).max_w_1_2().px(4).bg(pill?.background ?? PILL)
                   .child(italicName(TextView, `notice-name-${row.key}`, row.name, pill?.text ?? t.foreground).truncate()
                     .when(unread, el => el.font_semibold())))
                 .child(div().flex_shrink_0().max_w_full().truncate().child(row.action)))
-              .when(Boolean(row.detail), el => el.child(div().truncate().text_color(muted).text_size(11.5).tooltip(row.detail).child(row.detail))))
-            .when(row.at !== null, el => el.child(div().flex_none().text_color(muted).text_size(11).child(relativeAge(now - row.at))));
+              .when(Boolean(row.detail) || row.at !== null, el => el.child(h_flex().min_w(0).gap(8).items_center().text_color(muted)
+                .child(div().flex_1().min_w(0).truncate().text_size(11.5)
+                  .when(Boolean(row.detail), detail => detail.tooltip(row.detail).child(row.detail)))
+                .when(row.at !== null, detail => detail.child(div().flex_none().text_size(11).child(relativeAge(now - row.at)))))));
+          return h_flex().id(`notification-${row.key}`).w_full().gap(4).items_center().border_b(1).border_color('#38383ab3')
+            .child(body).child(this.dismissControl(`dismiss-notification-${row.key}`, cx => this.dismissSpaceNotifications([row], cx)));
         })));
   }
   render(cx) {

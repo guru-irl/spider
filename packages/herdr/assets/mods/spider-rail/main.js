@@ -5,7 +5,7 @@ import { v_flex } from 'gpui-base';
 import { exec, layout, panes, props, run, setShared, shared, spaces, terminals, theme } from 'herdr';
 import * as herdr from 'herdr';
 import { createFeedReader, FEED_REFRESH_MS } from './shared/feed.js';
-import { dockPressedButton, ownerReadOptions, panelConfigProblem, pressDockButton, projectSpaceNotifications, readDockSelection } from './data.js';
+import { dockPressedButton, ownerReadOptions, panelConfigProblem, pressDockButton, projectSpaceNotifications, readDockSelection, SPACE_NOTIFICATION_DISMISSED_KEY, spaceNotificationDismissals } from './data.js';
 
 const RAIL_WIDTH = 44, CELL_HEIGHT = 40, ICON_SIZE = 15, COUNT_SIZE = 9;
 const EDGE = '#38383a', MUTED = '#b4b4b5', SELECTED = '#ececed', PRESSED = '#ffffff1a';
@@ -75,6 +75,7 @@ export default class SpiderRail extends View {
   render() {
     const space = activeSpace(), pressed = dockPressedButton(layout(), readDockSelection(space?.id ?? null, shared));
     const model = projectSpaceNotifications({ feeds: this.feeds, space, now: Date.now(), read: this.read, errors: this.errors,
+      dismissed: spaceNotificationDismissals(shared(SPACE_NOTIFICATION_DISMISSED_KEY)),
       scope: { spaces: space ? [space] : [], panes: panes(), terminals: terminals(), liveOwners: this.liveOwners } });
     const row = item => this.button(item, item[0] === pressed, model);
     return v_flex().id('notification-rail').relative().size_full().overflow_hidden().bg('#1212145c')

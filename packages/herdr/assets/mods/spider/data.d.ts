@@ -56,11 +56,13 @@ export interface SpaceNotifications {
 export function ownerReadOptions(panes: PanelScope['panes'], terminals: readonly { address: string; state: string; pid?: number | null }[]): {
   ownerTerminals: string[]; ownerPids: Record<string, number>;
 };
+export const SPACE_NOTIFICATION_DISMISSED_KEY: string;
+export function spaceNotificationDismissals(stored: unknown, additions?: readonly string[]): Set<string>;
 export function projectSpaceNotifications(snapshot: {
   feeds: readonly SessionFeed[];
   space: PanelSpace | null;
   scope: PanelScope;
-  now: number; read: NotificationFeedRead; errors: readonly { source: string }[]; seen?: ReadonlyMap<string, number>;
+  now: number; read: NotificationFeedRead; errors: readonly { source: string }[]; seen?: ReadonlyMap<string, number>; dismissed?: ReadonlySet<string>;
 }): SpaceNotifications;
 export interface MemoryReviewRow extends ApprovalSummary { key: string; scopeLabel: string }
 export interface SessionView {

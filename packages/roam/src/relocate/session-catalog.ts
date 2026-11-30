@@ -1,5 +1,6 @@
-import type { Db } from "@spider/db-core";
+import { getBinding, type Db } from "@spider/db-core";
 import { parseLocationStores } from "@spider/db-core/roam/catalog";
+import { storeScope } from "@spider/db-core/roam/codec";
 import { openRoamPathReadOnly, roamStorePath } from "@spider/db-core/roam/reads";
 import { listStoreKeys } from "../store-inventory";
 import { readManagedHome } from "./home";
@@ -23,15 +24,42 @@ export function skippedProjectDbNotice(count: number): string {
   return `Skipped ${count} project ${count === 1 ? "database" : "databases"} that could not be read.`;
 }
 
+/** An exact hit selects a session; ownership and move admission are checked elsewhere. */
 export function lookupExactRelocateSession(globalDb: Db, target: string): { sessionId: string } | null {
   const location = globalDb.prepare("SELECT stores_json FROM roam_locations WHERE session_id = ?")
     .get(target) as { stores_json: string } | undefined;
-  if (!location) return null;
+  if (location) {
+    try {
+      parseLocationStores(JSON.parse(location.stores_json));
+      return { sessionId: target };
+    } catch { /* A deleted or malformed location is not evidence. */ }
+  }
+
+  const binding = getBinding(globalDb, target);
+  if (!binding) return null;
+  const project = globalDb.prepare("SELECT db_path FROM projects WHERE project_key = ?")
+    .get(binding) as { db_path: string } | undefined;
+  const local = globalDb.prepare("SELECT machine_id FROM roam_meta WHERE id = 1")
+    .get() as { machine_id: string } | undefined;
+  if (!project || !local?.machine_id) return null;
   try {
-    parseLocationStores(JSON.parse(location.stores_json));
-    return { sessionId: target };
-  } catch {
-    return null;
+    const found = readAvailableProjectDb(project.db_path, db => {
+      if (Number(db.pragma("user_version")) !== 14) return false;
+      const meta = db.prepare("SELECT machine_id, store_key FROM roam_meta WHERE id = 1")
+        .get() as { machine_id: string; store_key: string | null } | undefined;
+      if (!meta || meta.machine_id !== local.machine_id) return false;
+      if (meta.store_key !== null) {
+        try { if (storeScope(meta.store_key) !== "worktree") return false; }
+        catch { return false; }
+      }
+      const row = db.prepare("SELECT id, origin_machine FROM sessions WHERE id = ?")
+        .get(target) as { id: string; origin_machine: string } | undefined;
+      return row?.id === target && row.origin_machine === local.machine_id;
+    });
+    return found ? { sessionId: target } : null;
+  } catch (error) {
+    if (/^STORE_PATH_(?:SYMLINK|TYPE|NONCANONICAL|OWNER)$/.test((error as NodeJS.ErrnoException).code ?? "")) return null;
+    throw error;
   }
 }
 

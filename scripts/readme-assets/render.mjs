@@ -6,7 +6,7 @@
 // Use --sheet-dir=<scratch-dir> to put both variants and the contact sheet there.
 // Use --demo-local=<name> to set the local machine's demo label.
 import assert from 'node:assert/strict';
-import { copyFile, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { access, copyFile, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,7 +15,7 @@ import { chromium } from 'playwright';
 import { createServer } from 'vite';
 import { groupAgentsByMachine } from '../../packages/herdr/assets/agents/grouping.js';
 import { SPACE_SLOT, SPACE_ROW, SPACES_TOP, SPACES_BOTTOM } from '../../packages/herdr/assets/spaces/sidebar.js';
-import { projectSpaceNotifications, relativeAge } from '../../packages/herdr/assets/mods/spider/data.js';
+import { panelSessionState, projectSpaceNotifications, relativeAge } from '../../packages/herdr/assets/mods/spider/data.js';
 import { createUiModules } from '../../packages/herdr/src/__tests__/strict-mod-api.mjs';
 import { assignSpaceIdentities, identityPill } from '../../packages/herdr/assets/shared/look.js';
 import { italicName } from '../../packages/herdr/assets/shared/italic.js';
@@ -32,6 +32,7 @@ const { values } = parseArgs({ options: {
   'sheet-dir': { type: 'string', default: join(scratch, 'readme-assets') },
   'terminal-font': { type: 'string' },
   'display-font': { type: 'string' },
+  manifest: { type: 'string' },
   'banner-only': { type: 'boolean', default: false },
   'demo-local': { type: 'string', default: 'laptop' },
 } });
@@ -42,6 +43,8 @@ assert.ok(values['display-font'], 'Pass --display-font=<BebasNeue.woff2>');
 assert.match(values['demo-local'], /^[a-z0-9-]+$/, 'Use a simple demo machine name');
 const review = resolve(values['sheet-dir']);
 assert.ok(review.includes('/.spider/scratch/'), 'Put the contact sheet under .spider/scratch/');
+const manifest = resolve(values.manifest ?? join(review, 'readme-pngs.json'));
+assert.ok(manifest.includes('/.spider/scratch/'), 'Put the PNG manifest under .spider/scratch/');
 await Promise.all([scratch, review, output].map(path => mkdir(path, { recursive: true })));
 const work = await mkdtemp(join(review, 'readme-render-'));
 const piDir = join(work, 'agent');
@@ -132,6 +135,24 @@ const trimBottom = rows => {
   return rows;
 };
 
+async function hasScene(name, paths) {
+  for (const path of paths) {
+    try { await access(join(root, path)); }
+    catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      if (!values['banner-only']) console.log(`Skip ${name}: ${path} is not in this checkout.`);
+      return false;
+    }
+  }
+  return true;
+}
+const agentTablePath = 'packages/ui/src/agents/agents-table.ts';
+const hasAgentTable = await hasScene('agent dock and table', [agentTablePath]);
+const runViewPath = 'packages/host/src/run-view/overlay.ts';
+const hasRunView = await hasScene('full-screen run view', [runViewPath, agentTablePath]);
+const moveModPaths = ['shared/move-progress.js', 'agents/move-rows.js', 'toast/move-progress.js'];
+const hasMove = await hasScene('move progress', moveModPaths.map(path => `packages/herdr/assets/${path}`));
+
 const nonInteractive = { terminal: { rows: 24 }, requestRender() {}, setFocus() {} };
 const cwd = '~/code/shop-api';
 const owner = 'spiderman';
@@ -152,23 +173,25 @@ async function renderFrames(paneColumns = { herdr: [46, 39], roaming: [43, 43] }
   const load = path => vite.ssrLoadModule(`/${path}`);
   let unmount;
   try {
-    const [cards, bands, editor, footer, viewer, agentFooter, agentStore, agentTheme, decisionUI, statusUI] = await Promise.all([
+    const [cards, bands, editor, footer, viewer, agentFooter, agentStore, agentTheme, decisionUI, statusUI, introUI, tableUI] = await Promise.all([
       load('packages/host/src/render-result.ts'), load('packages/host/src/input-band/transcript.ts'),
       load('packages/host/src/input-band/editor.ts'), load('packages/host/src/usage/footer.ts'),
       load('packages/herdr/src/viewers/pi-app.ts'), load('packages/ui/src/agents/footer.ts'),
       load('packages/ui/src/agents/store.ts'), load('packages/host/src/agents/theme-adapter.ts'),
       load('packages/ui/src/decisions/decision-screen.ts'), load('packages/ui/src/decisions/status-screen.ts'),
+      load('packages/ui/src/components/intro-header.ts'), hasAgentTable ? load(agentTablePath) : null,
     ]);
     unmount = bands.installTranscriptBands({ ...pi, ...tui }, {
       inputBand: true, theme: () => theme, iconStyle: () => 'nerd', live: {}, timestamp: () => undefined,
     });
-    const tool = (id, args, details) => {
+    const tool = (id, args, details, partialText) => {
       const opts = { args, expanded: false, iconStyle: 'nerd', state: {} };
       const component = new pi.ToolExecutionComponent('spider', id, args, { outputPad: 1 }, {
         renderCall: () => cards.renderSpiderCall(args, theme, opts),
         renderResult: (result, renderOptions) => cards.renderSpiderResult(result, renderOptions, theme, opts),
       }, nonInteractive, cwd);
-      component.updateResult({ content: [], details, isError: false });
+      component.updateResult({ content: partialText === undefined ? [] : [{ type: 'text', text: partialText }], details, isError: false },
+        partialText !== undefined);
       return component;
     };
     const recalled = () => tool('recall', { action: 'recall', query: 'paging' }, [
@@ -178,8 +201,10 @@ async function renderFrames(paneColumns = { herdr: [46, 39], roaming: [43, 43] }
       { kind: 'memory', title: 'convention', source: 'repo', snippet: 'Use cursor paging. Keep the existing cursor helper.' },
       { kind: 'memory', title: 'insight', source: 'repo', snippet: 'Paging stays stable when stock changes.' },
     ]);
-    const run = () => tool('run', runArgs, { runs: [scout, worker, reviewer] });
+    const demoAgents = [scout, worker, reviewer].map(agent => hasAgentTable ? { ...agent, status: 'running' } : agent);
+    const run = () => tool('run', runArgs, { runs: demoAgents });
     const exec = (command, stdout) => tool('exec', { action: 'exec', code: command }, { stdout, stderr: '', exitCode: 0, outcome: 'exited' });
+    const execRunning = command => tool('exec', { action: 'exec', code: command }, undefined, '');
     const done = () => cards.renderSubagentDone({ details: {
       name: scout.name, agent: scout.agent, status: 'done', tokenCount: scout.token_count,
       output: 'The stock routes already share a cursor helper.',
@@ -211,37 +236,69 @@ async function renderFrames(paneColumns = { herdr: [46, 39], roaming: [43, 43] }
         return [tui.sliceByColumn(heading, 0, tui.visibleWidth(left), true), ...stats];
       } finally { component.dispose(); }
     };
+    const intro = new introUI.StartupHeader(theme, {
+      iconStyle: 'nerd', version: '1.2.0', cwd, branch: 'stock-alerts',
+      session: { compactions: 0, turns: 2, ageMs: 180_000, todos: 2 },
+      resources: { context: 1, skills: 12, extensions: 4, prompts: 2, promptTokens: 1400 },
+    }, { requestRender() {}, openResources() {}, reducedMotion: true });
+    intro.showUpdateNotice({ kind: 'packages', names: ['spider'] });
     const transcript = frame(97, [
-      userMessage('Add a low-stock endpoint. Keep the existing paging rules.'),
+      intro, new tui.Spacer(1), userMessage('Add a low-stock endpoint. Keep the existing paging rules.'),
       search(), done(),
       exec('npm test -- stock', '8 tests passed'),
     ]);
+    intro.dispose();
+    assert.match(plain(transcript), /1 package update: spider · pi update --extensions/);
     assert.match(plain(transcript), /Use cursor paging/);
     assert.match(plain(transcript), /2 results/);
     assert.match(plain(transcript), /convention/);
     assert.match(plain(transcript), /insight/);
     assert.match(plain(transcript), /route map/);
     assert.match(plain(transcript), /8 tests passed/);
-    assert.ok(transcript.some(row => row.includes('\x1b[48;2;80;250;123m') && tui.stripTerminalSequences(row).includes('exec')), 'Exec title must have the success pill');
+    const execTitle = transcript.find(row => tui.stripTerminalSequences(row).includes(' exec'));
+    assert.match(ansiRow(execTitle ?? ''), /background:rgb\(80,250,123\)/, 'The exec success pill must be green');
     const subagents = frame(97, [
       userMessage('Split the stock endpoint work and start the checks in parallel.'),
-      reply('The route map is done. Tests are running; the review could not read the API guide.'),
+      reply(hasAgentTable ? 'The route map, stock tests, and response check are running in parallel.'
+        : 'The route map is done. Tests are running; the review could not read the API guide.'),
       run(),
     ]);
     assert.match(plain(subagents), /parallel · 3 started/);
-    assert.ok([scout, worker, reviewer].every(agent => plain(subagents).includes(agent.name)));
-    const now = 30_000;
-    const runs = [scout, worker, reviewer].map((run, i) => ({
+    assert.ok(demoAgents.every(agent => plain(subagents).includes(agent.name)));
+    const now = () => 30_000;
+    const runs = demoAgents.map((run, i) => ({
       id: `demo-${i}`, session_id: owner, ...run, started_at: 1_000,
       ended_at: run.status === 'running' ? null : 28_000, step_count: 3 + i, token_count: 0,
+      thinking: 'low',
     }));
-    const store = new agentStore.AgentStore({ listActive: () => runs, getRun: id => runs.find(run => run.id === id), subscribe: () => () => {} }, () => now);
+    const makeStore = rows => new agentStore.AgentStore({
+      listActive: () => rows, getRun: id => rows.find(run => run.id === id), subscribe: () => () => {},
+    }, now);
+    const terminalTheme = agentTheme.piTheme(theme, 'nerd');
+    const store = makeStore(runs);
     store.start();
-    const agentsFooter = new agentFooter.AgentFooter(store, agentTheme.piTheme(theme, 'nerd'), { now: () => now }).render(97);
+    const agentsFooter = new agentFooter.AgentFooter(store, terminalTheme, { now }).render(97);
+    const agentsTable = tableUI && new tableUI.AgentsTable(store, {
+      theme: terminalTheme, now, height: () => 13, requestRender() {}, drill() {}, close() {},
+    }).render(116);
     store.stop();
-    assert.ok([scout, worker, reviewer].every(agent => plain(agentsFooter).includes(agent.name)));
-    assert.ok(agentsFooter.some(row => row.includes('\x1b[38;2;255;110;110m') && tui.stripTerminalSequences(row).includes(reviewer.name)));
-    assert.ok(agentsFooter.some(row => row.includes('\x1b[38;2;80;250;123m') && tui.stripTerminalSequences(row).includes(scout.name)));
+    let singleDock;
+    if (agentsTable) {
+      assert.equal(agentsFooter.length, 1);
+      assert.match(plain(agentsFooter), /1 reviewer.*1 worker.*1 other/);
+      assert.ok(demoAgents.every(agent => !plain(agentsFooter).includes(agent.name)));
+      const table = plain(agentsTable);
+      assert.match(table, /role\s+name\s+turns\s+time\s+thinking\s+task/i);
+      assert.doesNotMatch(table, /\b(?:model|aic)\b/i);
+      assert.ok(demoAgents.every(agent => table.includes(agent.name)));
+      const single = makeStore(runs.filter(run => run.name === worker.name));
+      single.start();
+      singleDock = new agentFooter.AgentFooter(single, terminalTheme, { now }).render(paneColumns.herdr[0]);
+      single.stop();
+      assert.match(plain(singleDock), /stock limits.*29s/);
+    } else {
+      assert.ok(demoAgents.every(agent => plain(agentsFooter).includes(agent.name)));
+    }
 
     // Pi renders an explicit /skill:why invocation before its accompanying user message.
     const skillBlock = pi.parseSkillBlock('<skill name="why" location="~/.pi/skills/why/SKILL.md">\nInvestigate the motivation behind a decision.\n</skill>\n\nWhy do stock alerts use cursor paging?');
@@ -287,6 +344,55 @@ async function renderFrames(paneColumns = { herdr: [46, 39], roaming: [43, 43] }
       runFooter = runFooter.slice(0, 1); // The next row contains model and thinking text.
       assert.match(plain(runView), /low and zero cases pass/);
     } finally { view.dispose(); }
+
+    let fullRun;
+    if (hasRunView) {
+      const [{ createRunViewOverlay }, { RUN_VIEW_PROTOCOL }] = await Promise.all([
+        load(runViewPath), load('packages/herdr/src/contracts.ts'),
+      ]);
+      const columns = 97, rows = 22;
+      const runId = 'demo-run';
+      const sessionFile = join(work, 'stock-limits.jsonl');
+      await writeFile(sessionFile, [
+        { type: 'session', cwd: '/demo/shop-api' },
+        { type: 'message', message: { role: 'user', content: worker.task, timestamp: 1 } },
+        { type: 'message', message: { ...assistant('The low and zero cases pass. I am checking ample stock next.'),
+          provider: 'example', model: 'demo-model', usage: { input: 10_400, output: 736, cacheRead: 0, cacheWrite: 0, totalTokens: 11_136,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } } },
+      ].map(entry => JSON.stringify(entry)).join('\n') + '\n');
+      const keys = KeybindingsManager.create(piDir);
+      const screen = createRunViewOverlay({
+        tui: { ...nonInteractive, terminal: { columns, rows } }, theme, keys, components: { ...pi, ...tui },
+        runId, cwd: '/demo/shop-api', ownerName: owner, now, iconStyle: 'nerd', back() {}, kill() {},
+        readRun: () => ({ runId, name: worker.name, agent: worker.agent, task: worker.task, status: 'running', startedAt: 1_000, stepCount: 4 }),
+        message: async () => ({ accepted: true, delivered: true, queued: false, delivery: 'delivered' }),
+        source: { subscribe(_id, _cursor, emit) {
+          emit({ kind: 'snapshot', runId, cursor: 'demo', data: {
+            run: { id: runId, ownerSessionId: 'shop-session', name: worker.name, status: 'running', childMode: 'rpc',
+              canSteer: true, startedAt: 1_000, finishedAt: null, viewer: null, result: null },
+            view: { protocol: RUN_VIEW_PROTOCOL, sessionFile, model: 'example/demo-model', contextWindow: 128_000, thinking: 'off', working: false },
+          } });
+          return () => {};
+        }, dispose() {} },
+      });
+      try {
+        screen.focused = true;
+        screen.handleInput('Check the threshold edge.');
+        fullRun = screen.render(columns).map(row => {
+          const text = tui.stripTerminalSequences(row);
+          const model = /\s+demo-model · off\s*$/.exec(text);
+          return model ? tui.sliceByColumn(row, 0, tui.visibleWidth(text.slice(0, model.index)), true) : row;
+        });
+        assert.equal(fullRun.length, rows);
+        const rendered = plain(fullRun);
+        assert.match(rendered, /8\.7%\/128k/, 'Run view must show known context usage');
+        assert.match(tui.stripTerminalSequences(fullRun[1]).trim(), /^Run demo-run$/, 'Run view header must not show token counts or cost');
+        assert.doesNotMatch(rendered, /\b(?:aic|credits?|budget|demo-model)\b|\$/i, 'Run view must not show costs, credits, or the demo model');
+        for (const text of [worker.name, 'The low and zero cases pass.', 'Check the threshold edge.', 'Esc clear draft', 'Alt+X stop']) {
+          assert.ok(rendered.includes(text), `Run view is missing ${text}`);
+        }
+      } finally { screen.dispose(); }
+    }
     // The Decisions and Status images use the actual in-process screen renderers.
     const decisions = [
       { id: 'D1', title: 'Cache strategy', why: 'Stock reads are slow during inventory refresh. The cache policy determines how fresh the displayed counts stay.',
@@ -316,14 +422,18 @@ async function renderFrames(paneColumns = { herdr: [46, 39], roaming: [43, 43] }
     decisionScreen.dispose(); statusScreen.dispose();
     assert.match(plain(decisionsRows.decisions), /Decisions · 2 open/);
     assert.match(plain(decisionsRows.status), /Waiting on you/);
+    const lead = frame(paneColumns.herdr[0], [userMessage('Add a low-stock endpoint.'), recalled(),
+      reply('I’ll reuse the cursor helper.'), execRunning('npm test -- stock')]);
+    assert.match(plain(lead), /running…/);
+    assert.doesNotMatch(plain(lead), /exit 0/);
     return {
       decisionsRows,
       transcript: { rows: transcript, editor: composer(97), footer: usage(97) },
       subagents: { rows: subagents, widget: agentsFooter, editor: composer(97) },
+      agentsTable: agentsTable && { rows: agentsTable },
+      fullRun: fullRun && { rows: fullRun },
       skills: { rows: skills },
-      lead: { rows: frame(paneColumns.herdr[0], [userMessage('Add a low-stock endpoint.'), recalled(),
-        reply('I’ll reuse the cursor helper.'),
-        exec('npm test -- stock', '8 tests passed')]), editor: composer(paneColumns.herdr[0]), footer: usage(paneColumns.herdr[0], true) },
+      lead: { rows: lead, widget: singleDock, editor: composer(paneColumns.herdr[0]), footer: usage(paneColumns.herdr[0], true) },
       teammate: { rows: frame(39, [userMessage('Update the API guide.'), reply('I’ve added a low-stock example.')]), editor: composer(39) },
       viewer: { rows: runView, footer: runFooter },
       roamLocal: { rows: frame(paneColumns.roaming[0], [userMessage('Check the API examples.'), reply('The example now includes the threshold.')]), editor: composer(paneColumns.roaming[0]) },
@@ -376,7 +486,7 @@ const iconFiles = { spider: 'tabs/spider.svg', bot: 'agents/bot.svg', back: 'age
   sidebar: 'sharp/sidebar.svg', settings: 'sharp/settings.svg', brand: 'look/brand/spider-mark.svg', wordmark: 'look/brand/spider-wordmark.svg',
   files: 'mods/spider-rail/icons/folder_open.svg', changes: 'mods/spider-rail/icons/compare_arrows.svg',
   sessions: 'mods/spider-rail/icons/terminal.svg', bell: 'mods/spider-rail/icons/notifications.svg',
-  decisions: 'mods/spider-rail/icons/balance.svg', status: 'mods/spider-rail/icons/route.svg' };
+  decisions: 'mods/spider-rail/icons/balance.svg', status: 'mods/spider-rail/icons/route.svg', dismiss: 'sharp/x.svg' };
 const icons = Object.fromEntries(await Promise.all(Object.entries(iconFiles).map(async ([name, path]) => [name, await source(path)])));
 const paths = { plus: 'M12 5v14M5 12h14', close: 'm6 6 12 12M6 18 18 6',
   down: 'm5 9 7 7 7-7', monitor: 'M3 4h18v13H3zM12 17v4M8 21h8', server: 'M3 4h18v7H3zM3 13h18v7H3zM7 7.5h.02M7 16.5h.02',
@@ -392,7 +502,7 @@ const image = svg;
 const iconByPath = { ...Object.fromEntries(Object.entries(iconFiles).map(([name, path]) => [path, name])),
   'mods/workspace-chrome/settings.svg': 'settings', 'mods/workspace-chrome/search.svg': 'search',
   'mods/workspace-chrome/sidebar.svg': 'sidebar', 'mods/spider-chrome/spider-mark.svg': 'brand',
-  'mods/spider-chrome/spider-wordmark.svg': 'wordmark' };
+  'mods/spider-chrome/spider-wordmark.svg': 'wordmark', 'mods/spider-chrome/x.svg': 'dismiss' };
 assert.ok(icons.brand.includes(mark.match(/<path[^>]*\/>/)[0]), 'The sidebar tile must use the documented spider mark');
 function modHtml(node) {
   if (typeof node === 'string') return escape(node);
@@ -400,19 +510,21 @@ function modHtml(node) {
   const css = [];
   const lengths = { w: 'width', h: 'height', size: 'width', max_w: 'max-width', min_w: 'min-width', min_h: 'min-height',
     gap: 'gap', text_size: 'font-size', rounded: 'border-radius', p: 'padding', pl: 'padding-left', pr: 'padding-right', mt: 'margin-top',
-    border_b: 'border-bottom-width', border_t: 'border-top-width' };
+    pb: 'padding-bottom', mr: 'margin-right', border_b: 'border-bottom-width', border_t: 'border-top-width' };
   for (const [key, property] of Object.entries(lengths)) if (s[key]) css.push(`${property}:${s[key][0]}px`);
   if (s.size) css.push(`height:${s.size[0]}px`);
   for (const [key, property] of [['bg', 'background'], ['text_color', 'color'], ['border_color', 'border-color']]) if (s[key]) css.push(`${property}:${s[key][0]}`);
   if (s.border_b) css.push('border-bottom-style:solid');
   if (s.border_t) css.push('border-top-style:solid');
+  if (s.border_1) css.push('border:1px solid', `border-color:${s.border_color?.[0] ?? 'currentColor'}`);
+  if (s.font_family?.[0] === 'CaskaydiaCove Nerd Font') css.push('font-family:"README Mono",monospace');
   if (s.px) css.push(`padding-inline:${s.px[0]}px`);
   if (s.py) css.push(`padding-block:${s.py[0]}px`);
   if (s.w_full || s.size_full) css.push('width:100%');
   if (s.max_w_full) css.push('max-width:100%');
   if (s.max_w_1_2) css.push('max-width:50%');
   if (s.h_full || s.size_full) css.push('height:100%');
-  if (node.htmlDirection || s.flex) css.push('display:flex', `flex-direction:${node.htmlDirection ?? 'row'}`);
+  if (node.htmlDirection || s.flex || s.flex_col) css.push('display:flex', `flex-direction:${node.htmlDirection ?? (s.flex_col ? 'column' : 'row')}`);
   if (s.items_center) css.push('align-items:center');
   if (s.justify_center) css.push('justify-content:center');
   if (s.items_start) css.push('align-items:flex-start');
@@ -425,9 +537,10 @@ function modHtml(node) {
   if (s.overflow_y_scroll || s.overflow_y_scrollbar) css.push('overflow-y:auto');
   const svgMarkup = node.svgPath ? icons[iconByPath[node.svgPath]] : '';
   if (node.svgPath) assert.ok(svgMarkup, `Unknown mod icon ${node.svgPath}`);
-  const id = s.id ? ` data-mod-id="${escape(s.id[0])}"` : '';
+  const attrs = [['data-mod-id', s.id], ['title', s.tooltip], ['aria-label', s.accessibility_label], ['role', s.role]]
+    .map(([name, arg]) => typeof arg?.[0] === 'string' ? ` ${name}="${escape(arg[0])}"` : '').join('');
   const classes = node.svgPath ? ` class="mod-svg${iconByPath[node.svgPath] === 'brand' ? ' brand-mark' : ''}"` : '';
-  return `<div${id}${classes} style="${css.join(';')}">${svgMarkup ?? ''}${node.richHtml ?? node.items.map(modHtml).join('')}</div>`;
+  return `<div${attrs}${classes} style="${escape(css.join(';'))}">${svgMarkup ?? ''}${node.richHtml ?? node.items.map(modHtml).join('')}</div>`;
 }
 const chromePatch = patches.mods['workspace-chrome'].find(patch => patch.id === 'square-sidebar-chrome').replacement;
 const chromeClass = new Function('View', 'div', 'svg', 'image', 'h_flex', 'v_flex', 'theme', 'narrow', 'props', 'updates', 'run', 'toggleSidebar',
@@ -438,6 +551,8 @@ function workspaceChrome(footer) {
   return modHtml(new Chrome().render());
 }
 const cleanModule = text => text.replace(/^import .*;\s*$/gm, '').replace(/export (default )?/g, '');
+const modExport = (text, ports, expression) => new Function('ports',
+  `const {${Object.keys(ports).join(',')}}=ports;${cleanModule(text)};return ${expression};`)(ports);
 const machine = new Function('div', `${cleanModule(machineSource)};return {renderMachinePill,readAgentRoamFeedback,renderAgentRoamNotice,writeAgentRoamFeedback};`)(div);
 const actions = new Function(`${cleanModule(actionsSource)};return {createAgentRoamActions,AGENT_ROAM_ACTION_TIMEOUT_MS};`)();
 const fixtureTheme = { ...color, background: color.canvas, accent: '#82aaff', selected: '#ffffff14', hover: '#ffffff12', popover: '#161618' };
@@ -451,38 +566,90 @@ const jobs = [], herdrHost = {
     peers: [{ machineId: remote, alias: remote }], sessions: [{ sessionId: owner, machineId: local, homeEpoch: 1, homeState: 'running', status: null }] }), stderr: '' }),
 };
 const ports = { View, div, v_flex, h_flex, herdr: herdrHost, ...machine, ...actions };
-const Menu = new Function('ports', `const {${Object.keys(ports).join(',')}}=ports;${cleanModule(menuSource)};return AgentMachineMenu;`)(ports);
+const Menu = modExport(menuSource, ports, 'AgentMachineMenu');
 const cx = { focus_handle: () => ({ focus() {} }), notify() {}, spawn(fn) { const job = Promise.resolve().then(() => fn(cx)); jobs.push(job); return job; } };
 const menu = new Menu(); menu.init({}, cx); await Promise.all(jobs);
 const menuHtml = modHtml(menu.render());
 for (const label of ['This computer', 'Current home', `Move agent to ${remote}`, 'Stop', 'Stop now']) assert.ok(menuHtml.includes(label));
-const machinePill = label => modHtml(machine.renderMachinePill({ label, known: true }, fixtureTheme, 'CaskaydiaCove Nerd Font', {
-  pane: target.pane, header: { address: target.terminal, labels }, host: herdrHost,
+const machinePill = (label, host = herdrHost, paneLabels = labels) => modHtml(machine.renderMachinePill({ label, known: true }, fixtureTheme, 'CaskaydiaCove Nerd Font', {
+  pane: target.pane, header: { address: target.terminal, labels: paneLabels }, host,
 }));
 
 const now = 86_400_000;
 const feed = { sessionId: owner, lifecycle: 'live', updatedAt: now, needs: { openDecisions: 2, waiting: true,
   decision: { id: 'D1', at: now - 120_000, preview: 'Which cache policy should the stock API use?' },
   status: { at: now - 180_000, headline: 'Stock API changes are underway; release is on hold.' } },
-  owner: { name: owner, terminal: { address: 'pi-1', terminalId: 'pi-1', coreId: 'demo' } } };
+  owner: { name: owner, terminal: { address: 'pi-1', terminalId: 'pi-1', coreId: 'demo' } },
+  ipc: { socketPath: '/demo/session.sock' } };
 const notices = projectSpaceNotifications({ feeds: [feed], space, now, read: 'ready', errors: [],
   scope: { spaces: [space], panes: [{ terminal: 'pi-1', tab: 'work' }], terminals: [{ address: 'pi-1', state: 'live', labels }], liveOwners: new Set([owner]) } });
 assert.deepEqual(notices.rows.map(row => `${row.name} ${row.action}`), [`${owner} is waiting on 2 decisions`, `${owner} posted a status update`]);
-const panelPorts = { View, div, svg, h_flex, v_flex, TextView: ui['gpui-base'].TextView, relativeAge, identityPill, italicName, theme: () => fixtureTheme };
-const Panel = new Function('ports', `const {${Object.keys(panelPorts).join(',')}}=ports;${cleanModule(panelSource)};return SpiderPanel;`)(panelPorts);
-const panel = new Panel(); panel.notifications = () => notices;
-const panelHtml = modHtml(panel.notificationsView(v_flex(), div().child('×'), space, 'all', now));
+const panelPorts = { View, div, svg, h_flex, v_flex, TextView: ui['gpui-base'].TextView, relativeAge, panelSessionState,
+  identityPill, italicName, theme: () => fixtureTheme };
+const Panel = modExport(panelSource, panelPorts, 'SpiderPanel');
+const hasNotificationActions = typeof Panel.prototype.activateSpaceNotification === 'function';
+if (!hasNotificationActions && !values['banner-only']) console.log('Skip notification actions: the Herdr panel has no row actions.');
+const panel = new Panel();
+panel.notifications = () => notices;
+panel.feeds = [feed];
+panel.config = { labelContract: { kind: 'spider.kind' } };
+panel.pendingActions = new Set();
+const closePanel = div().text_color(fixtureTheme.dim).p(4).child(svg('mods/spider-chrome/x.svg').size(14));
+const panelHtml = modHtml(panel.notificationsView(v_flex(), closePanel, space, 'all', now));
+
+async function moveScenes() {
+  const [progressSource, rowSource, toastSource] = await Promise.all(moveModPaths.map(source));
+  const progress = modExport(progressSource, {}, '{ createMoveDisplays, MOVE_DISPLAYS_KEY, MOVE_POPUPS_KEY, dismissMoveToast }');
+  const row = modExport(rowSource, { div, h_flex, v_flex }, '{ renderMoveStatus, renderMoveRow }');
+  const sessionId = 'shop-session'; // Distinct from the visible owner name.
+  const moveLabels = { ...labels, 'spider.session': sessionId };
+  const record = {
+    sessionId, requestId: 'demo-move', moveId: 'demo-transfer', state: 'active', revision: 1,
+    sourceLabel: local, destinationLabel: remote, phase: 'copying', step: 'push-destination',
+    updatedAt: now, startedAt: now - 12_000, phaseStartedAt: now - 3_000, stepStartedAt: now - 2_000,
+    elapsedMs: 12_000, completedPhases: ['preparing', 'stopping'], outcome: null,
+    availability: { state: 'stopped', machineLabel: local, homeEpoch: 1 },
+  };
+  function scene(changes) {
+    const state = new Map(), overlay = 'move';
+    const shared = key => state.get(key) ?? null;
+    const setShared = (key, value) => state.set(key, value);
+    let popup;
+    const ports = { shared, setShared, closeOverlay() {}, openOverlay(options) { popup = options; return overlay; },
+      getBounds: () => ({ left: 0, right: 850, top: 0, bottom: 450, zoom: 1 }) };
+    const renderToast = modExport(toastSource, { div, h_flex, v_flex, ...ports, ...progress }, 'renderMoveToast');
+    const model = progress.createMoveDisplays(ports);
+    model.observe({ [sessionId]: { ...record, ...changes } }, [{ ...feed, sessionId }], now);
+    const view = model.value()?.[sessionId];
+    assert.ok(view && popup, 'The fixture must display a move in the sidebar and the popup');
+    const toast = renderToast({ ...popup.props, overlay }, fixtureTheme, popup.width);
+    return {
+      pill: machinePill(changes.availability?.machineLabel ?? local, { ...herdrHost, shared }, moveLabels),
+      status: modHtml(row.renderMoveStatus(view, fixtureTheme)),
+      row: modHtml(row.renderMoveRow(view, fixtureTheme, false, 268)),
+      toast: `<div class="move-toast" style="width:${popup.width}px;height:${popup.height}px">${modHtml(toast)}</div>`,
+    };
+  }
+  return {
+    active: scene({}),
+    arrival: scene({ state: 'settled', outcome: 'relocated', finishedAt: now, elapsedMs: 18_000,
+      availability: { state: 'running', machineLabel: remote, homeEpoch: 2 } }),
+    failed: scene({ state: 'settled', outcome: 'failed', finishedAt: now, reasonCode: 'transfer-failed',
+      recoveryActions: ['retry-same-route'] }),
+  };
+}
+const moves = hasMove ? await moveScenes() : null;
 const railRows = [['files', 'files'], ['changes', 'changes'], ['sessions', 'sessions'], ['all', 'bell'], ['decisions', 'decisions'], ['status', 'status']];
 const rail = open => `<aside class="rail">${railRows.map(([id, name], i) => `${i === 3 ? '<div class="rail-divider"></div>' : ''}<div class="rail-cell ${open && id === 'all' ? 'selected' : ''}">${icon(name)}${notices.counts[id] ? `<sup>${notices.counts[id]}</sup>` : ''}</div>`).join('')}</aside>`;
 const tabs = `<div class="tabs"><div class="tab selected">${icon('shape')}${space.name}<span class="tab-close">×</span></div><div class="add-tab">${icon('plus')}</div></div>`;
 const session = (name, address, selected) => ({ name, address, selected });
-const agent = (entry, child = false) => `<div class="agent-row ${entry.selected ? 'current' : ''} ${child ? 'child-row' : ''}">
-  <span class="moon">${escape(child ? moonFrames[5] : moonFrames[0])}</span>${icon(child ? 'bot' : 'spider')}<span class="agent-name">${escape(entry.name)}</span></div>`;
+const agent = (entry, child = false, move = null) => `<div class="agent-row ${entry.selected ? 'current' : ''} ${child ? 'child-row' : ''}">
+  <span class="moon">${escape(child ? moonFrames[5] : moonFrames[0])}</span>${icon(child ? 'bot' : 'spider')}<span class="agent-name">${escape(entry.name)}</span>${move?.status ?? ''}</div>`;
 function sidebar(roaming) {
   const agents = [session(owner, 'pi-1', true), session(teammate, roaming ? `${remote}/pi-2` : 'pi-2', false)];
   const list = roaming
     ? groupAgentsByMachine(agents, [], { labels: { kind: 'spider.kind' } }, [{ name: remote }], undefined, local).map(group =>
-      `<div class="grouped"><div class="group">${icon('down')}${icon(group.machine ? 'server' : 'monitor')}${escape(group.label)}</div>${group.members.map(entry => agent(entry)).join('')}</div>`).join('')
+      `<div class="grouped"><div class="group">${icon('down')}${icon(group.machine ? 'server' : 'monitor')}${escape(group.label)}</div>${group.members.map(entry => agent(entry, false, entry.selected ? moves?.active : null)).join('')}</div>`).join('')
     : `<div class="group">${icon('down')}${icon('shape')}${space.name}</div>${agent(agents[0])}${agent({ name: worker.name }, true)}${agent(agents[1])}`;
   return `<aside class="sidebar"><header class="brand">${workspaceChrome(false)}</header>
     <div class="space-list"><div class="side-row space-row current"><span class="space-slot">${icon('shape')}</span><span>${space.name}</span></div>
@@ -494,19 +661,21 @@ function pill(name, parent = false) {
   const paint = identityPill(name, color);
   return `<span class="pill ${parent ? 'parent-pill' : 'name-pill'}" style="background:${paint.background};color:${paint.text}">${parent ? icon('back') : ''}${escape(name)}</span>`;
 }
-function pane(name, frame, { focused = false, machine: home = local, parent, menuOpen = false } = {}) {
+function pane(name, frame, { focused = false, machine: home = local, parent, menuOpen = false, move } = {}) {
   return `<section class="pane ${focused ? 'focused' : ''}"><div class="pane-header">
-    ${icon(parent ? 'bot' : 'spider')}${pill(name)}${machinePill(home)}
+    ${icon(parent ? 'bot' : 'spider')}${pill(name)}${move?.pill ?? machinePill(home)}
     ${parent ? pill(parent, true) : `<span class="cwd">${cwd}</span>`}
     <span class="pane-controls">${icon('split')}${icon('close')}</span></div>
     <div class="pane-body terminal">${frameHtml(frame)}</div>${menuOpen ? `<div class="machine-menu">${menuHtml}</div>` : ''}</section>`;
 }
 function shell(roaming) {
   const panes = roaming
-    ? pane(owner, frames.roamLocal, { focused: true, menuOpen: true }) + pane(teammate, frames.roamRemote, { machine: remote })
+    ? pane(owner, frames.roamLocal, { focused: true, menuOpen: !moves, move: moves?.active }) + pane(teammate, frames.roamRemote, { machine: remote })
     : pane(owner, frames.lead, { focused: true }) + pane(worker.name, frames.viewer, { parent: owner });
-  return `<main class="window herdr ${roaming ? 'roaming' : ''}">${sidebar(roaming)}<div class="work">${tabs}<div class="work-body ${roaming ? 'no-panel' : ''}"><div class="panes">${panes}</div>${roaming ? '' : `<div class="notice-panel">${panelHtml}</div>`}</div></div>${rail(!roaming)}</main>${geometryStyle}`;
+  return `<main class="window herdr ${roaming ? 'roaming' : ''}">${sidebar(roaming)}<div class="work">${tabs}<div class="work-body ${roaming ? 'no-panel' : ''}"><div class="panes">${panes}</div>${roaming ? moves?.active.toast ?? '' : `<div class="notice-panel">${panelHtml}</div>`}</div></div>${rail(!roaming)}</main>${geometryStyle}`;
 }
+const outcomes = moves && `<main class="window move-outcomes">${[moves.arrival, moves.failed].map(move => `<section>
+  <div class="outcome-row"><div class="outcome-agent">${move.row}</div>${move.pill}</div>${move.toast}</section>`).join('')}</main>`;
 const piWindow = (frame, name) => template(windowTemplate, {
   kind: 'pi', chrome: `<div class="controls" aria-hidden="true"><i></i><i></i><i></i></div><span>pi · ${name} · shop-api</span>`,
   workspace: `<div class="terminal terminal-frame">${frameHtml(frame)}</div>`,
@@ -564,9 +733,16 @@ try {
   }
   const captures = [
     ['herdr', shell(false), 1512, 530, 'Herdr workspace with two agent panes and Notifications open'],
-    ['roaming', shell(true), 1320, 500, 'Herdr agents grouped by machine with the agent machine menu open'],
+    ['roaming', shell(true), 1320, 500, moves ? 'A Herdr session moving to build-box, with the phase and elapsed time in the sidebar, pane, and popup'
+      : 'Herdr agents grouped by machine with the agent machine menu open'],
+    ...(outcomes ? [['move-outcomes', outcomes, 728, 166, 'Move popups after a session arrives and after a copy fails']] : []),
     ['transcript', piWindow(frames.transcript, owner), 984, terminalHeight(frames.transcript), 'Pi transcript with memory search results, a completed subagent, and shell output'],
-    ['subagents', piWindow(frames.subagents, owner), 984, terminalHeight(frames.subagents), 'Pi transcript and agents footer with running, completed, and failed subagents'],
+    ['subagents', piWindow(frames.subagents, owner), 984, terminalHeight(frames.subagents), hasAgentTable
+      ? 'Pi transcript with a one-row agent dock above the chat bar' : 'Pi transcript and agents footer with running, completed, and failed subagents'],
+    ...(frames.agentsTable ? [['agents-table', piWindow(frames.agentsTable, owner), 1168, terminalHeight(frames.agentsTable),
+      'Full-screen agents table with one row per subagent']] : []),
+    ...(frames.fullRun ? [['run-view', piWindow(frames.fullRun, owner), 984, terminalHeight(frames.fullRun),
+      'A full-screen agent transcript with a steering draft in the chat bar']] : []),
     ['skills', piWindow(frames.skills, owner), 984, terminalHeight(frames.skills), 'Pi skill invocation with parallel investigators, a synthesizer, and a cited answer'],
   ];
   async function capture(title, html, width, height, file, style, save = true) {
@@ -574,7 +750,20 @@ try {
     await page.setContent(doc(title, html, style));
     if (title === 'roaming') {
       assert.deepEqual((await page.locator('.group').allTextContents()).map(text => text.trim()), [local, remote]);
-      for (const label of ['This computer', 'Current home', `Move agent to ${remote}`, 'Stop now']) assert.ok((await page.locator('.machine-menu').innerText()).includes(label));
+      if (moves) {
+        assert.match(await page.locator('.agent-row.current').innerText(), /Copying · 12 s/);
+        assert.match(await page.locator('.pane.focused [data-mod-id="spider-machine-pill"]').innerText(), /Copying · 12 s/);
+        const popup = await page.locator('.move-toast').innerText();
+        for (const phase of ['✓ Preparing', '✓ Stopping', '◆ Copying', '◇ Starting']) assert.ok(popup.includes(phase));
+      } else {
+        for (const label of ['This computer', 'Current home', `Move agent to ${remote}`, 'Stop now']) assert.ok((await page.locator('.machine-menu').innerText()).includes(label));
+      }
+    }
+    if (title === 'move-outcomes') {
+      assert.match(await page.locator('.outcome-row').first().innerText(), new RegExp(`Now on ${remote}`));
+      assert.match(await page.locator('.move-toast').first().innerText(), new RegExp(`is now on ${remote}`));
+      assert.match(await page.locator('.move-toast').last().innerText(), new RegExp(`Copy to ${remote} failed`));
+      assert.match(await page.locator('.move-toast').last().innerText(), /Retry the move/);
     }
     await page.evaluate(() => document.fonts.ready);
     const loadedFonts = await page.evaluate(() => [...document.fonts].filter(font => font.status === 'loaded').map(font => font.family));
@@ -632,12 +821,19 @@ try {
     }
     if (title === 'herdr') {
       assert.equal((await page.locator('.notice-panel').boundingBox()).width, geometry.panel);
-      const titles = page.locator('[data-mod-id^=notification-]');
+      const titles = page.locator('[data-mod-id="notifications-list"] > [data-mod-id^="notification-"]');
       assert.deepEqual((await titles.allTextContents()).map(text => text.trim()), notices.rows.map(row => row.name + row.action + row.detail + relativeAge(now - row.at)));
       assert.deepEqual(await titles.locator('i').allTextContents(), notices.rows.map(row => row.name));
+      if (hasNotificationActions) {
+        assert.equal(await page.getByRole('button', { name: 'Clear all', exact: true }).count(), 1);
+        assert.equal(await page.getByRole('button', { name: 'Dismiss', exact: true }).count(), notices.rows.length);
+        assert.deepEqual(await titles.locator('[role="button"][title^="Open"]').evaluateAll(elems => elems.map(el => el.title)),
+          ['Open Decisions', 'Open Status']);
+      }
     }
     const text = await page.locator('main').innerText();
-    assert.doesNotMatch(text, /\b(?:AIC|credits?|budget|no-model|no model yet|gpt|claude|gemini|llama|mistral)\b|\$\d|\/(?:Users|home)\//i);
+    assert.doesNotMatch(title === 'agents-table' ? text.replace(/\baic(?=\s+task\b)/i, '') : text,
+      /\b(?:aic|credits?|budget|no-model|no model yet|gpt|claude|gemini|llama|mistral)\b|\$\d|\/(?:Users|home)\//i);
     const clipped = await page.locator('.row, .pane-body, .window, .lockup').evaluateAll(elements => elements
       .filter(el => el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1)
       .map(el => [el.className, el.textContent.trim().slice(0, 100), el.clientWidth, el.scrollWidth, el.clientHeight, el.scrollHeight]));
@@ -708,4 +904,5 @@ try {
   await page.setContent(doc(sheetTitle, sheetBody, sheetStyle));
   await page.locator('img').evaluateAll(images => Promise.all(images.map(image => image.decode())));
   await page.screenshot({ path: join(review, 'readme-visuals-sheet.png'), fullPage: true });
+  await writeFile(manifest, JSON.stringify(sheet.map(([name]) => `${name}.png`)) + '\n');
 } finally { await context.close(); }

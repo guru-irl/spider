@@ -38,10 +38,10 @@ describe('phase 4 Notifications projection', () => {
     const model = project([planner, worker], { panes: [pane('planner', 't2'), pane('worker')] });
     expect(model.health).toBe('ready');
     expect(model.counts).toEqual({ all: 3, decisions: 3, status: 1 });
-    expect(model.rows.map(row => [row.kind, row.title, row.detail, row.at])).toEqual([
-      ['status', 'planner posted a status update', 'The build is ready', 50_000],
-      ['decisions', 'worker is waiting on 1 decision', 'Choose a plan', 45_000],
-      ['decisions', 'planner is waiting on 2 decisions', 'Choose a plan', 40_000],
+    expect(model.rows.map(row => [row.kind, row.name, row.action, row.detail, row.at])).toEqual([
+      ['status', 'planner', 'posted a status update', 'The build is ready', 50_000],
+      ['decisions', 'worker', 'is waiting on 1 decision', 'Choose a plan', 45_000],
+      ['decisions', 'planner', 'is waiting on 2 decisions', 'Choose a plan', 40_000],
     ]);
     expect(new Set(model.rows.map(row => row.key)).size).toBe(3);
   });
@@ -76,7 +76,7 @@ describe('phase 4 Notifications projection', () => {
   it('breaks timestamp ties by stable ID and keeps a count when the preview is absent', () => {
     const z = feed('z', decision()), a = feed('a', decision()), aggregate = feed('aggregate', { openDecisions: 4, waiting: true });
     expect(project([z, aggregate, a]).rows.map(row => row.sessionId)).toEqual(['a', 'z', 'aggregate']);
-    expect(project([a, aggregate, z]).rows.at(-1)).toMatchObject({ title: 'aggregate is waiting on 4 decisions', detail: null, at: null });
+    expect(project([a, aggregate, z]).rows.at(-1)).toMatchObject({ name: 'aggregate', action: 'is waiting on 4 decisions', detail: null, at: null });
   });
 
   it('distinguishes fresh zero, startup, stale and failed reads without counting stale items', () => {

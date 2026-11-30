@@ -291,19 +291,20 @@ export function ownerReadOptions(panes, terminals) {
 }
 
 /** Sessions and Notifications use the same verified active-space join. */
-function activeSpaceFeeds(feeds, space, scope) {
+function activeSpaceOwners(feeds, space, scope) {
   const active = scope?.spaces.find(item => item.id === space?.id);
   const tabs = new Set(active?.tabs.map(tab => tab.id) ?? []);
   const panes = new Set((scope?.panes ?? []).filter(pane => tabs.has(pane.tab) && pane.terminal).map(pane => pane.terminal));
   const terminals = new Map((scope?.terminals ?? []).filter(terminal => terminal.state === 'live' && panes.has(terminal.address)).map(terminal => [terminal.address, terminal]));
-  return feeds.filter(feed => {
-    if (!scope?.liveOwners.has(feed.sessionId)) return false;
+  return feeds.flatMap(feed => {
+    if (!scope?.liveOwners.has(feed.sessionId)) return [];
     const owner = feed.owner.terminal;
     const address = owner.address === `${owner.coreId}/${owner.terminalId}` ? owner.terminalId : owner.address;
     const terminal = terminals.get(owner.address) ?? terminals.get(address), labels = terminal?.labels ?? {};
-    return Boolean(terminal && (!labels['spider.session'] || labels['spider.session'] === feed.sessionId)
-      && (!labels['spider.owner-core'] || labels['spider.owner-core'] === owner.coreId)
-      && (!labels['spider.owner-terminal'] || [owner.terminalId, owner.address].includes(labels['spider.owner-terminal'])));
+    if (!terminal || (labels['spider.session'] && labels['spider.session'] !== feed.sessionId)
+      || (labels['spider.owner-core'] && labels['spider.owner-core'] !== owner.coreId)
+      || (labels['spider.owner-terminal'] && ![owner.terminalId, owner.address].includes(labels['spider.owner-terminal']))) return [];
+    return [{ feed, labels }];
   });
 }
 
@@ -347,7 +348,7 @@ export function pressDockButton(layout, spaceId, button, { shared, setShared, ru
   const dock = dockState(layout);
   if (!spaceId || !dock) return;
   const previous = readDockSelection(spaceId, shared), pressed = pressedDockButton(dock, previous);
-  if (pressed === button || (button === 'all' && notificationFilter(pressed))) {
+  if (pressed === button) {
     run('layout.hide', { id: 'panel' });
     return;
   }
@@ -366,19 +367,20 @@ export function projectSpaceNotifications({ feeds, space, scope, now, read, erro
   const rows = [], counts = { all: 0, decisions: 0, status: 0 };
   if (read !== 'ready') return { health: read, rows, counts };
   let stale = false;
-  for (const feed of activeSpaceFeeds(feeds, space, scope)) {
+  for (const { feed, labels } of activeSpaceOwners(feeds, space, scope)) {
     if (feed.lifecycle !== 'live') continue;
     if (panelSessionState(feed, now) === 'disconnected') { stale = true; continue; }
     if (!feed.needs) continue;
-    const { openDecisions, decision, status } = feed.needs, sessionId = feed.sessionId, name = nameOf(feed);
+    const { openDecisions, decision, status } = feed.needs, { sessionId } = feed;
+    const identity = { sessionId, name: nameOf(feed), labels };
     if (openDecisions > 0) {
-      rows.push({ kind: 'decisions', key: JSON.stringify(['decision', sessionId, decision?.id ?? null]), sessionId,
-        title: `${name} is waiting on ${plural(openDecisions, 'decision')}`, detail: decision?.preview ?? null, at: decision?.at ?? null });
+      rows.push({ kind: 'decisions', key: JSON.stringify(['decision', sessionId, decision?.id ?? null]), ...identity,
+        action: `is waiting on ${plural(openDecisions, 'decision')}`, detail: decision?.preview ?? null, at: decision?.at ?? null });
       counts.decisions += openDecisions;
     }
     if (status) {
-      rows.push({ kind: 'status', key: JSON.stringify(['status', sessionId, status.at]), sessionId, at: status.at,
-        title: `${name} posted a status update`, detail: status.headline, unread: status.at > (seen?.get(sessionId) ?? -1) });
+      rows.push({ kind: 'status', key: JSON.stringify(['status', sessionId, status.at]), ...identity, at: status.at,
+        action: 'posted a status update', detail: status.headline, unread: status.at > (seen?.get(sessionId) ?? -1) });
       counts.status++;
     }
   }
@@ -389,7 +391,7 @@ export function projectSpaceNotifications({ feeds, space, scope, now, read, erro
 
 /** The panel for the shown space; missing or unverified owners stay hidden. */
 export function projectSpacePanel(feeds, space, now, extra = {}) {
-  const mine = activeSpaceFeeds(projectSpiderPanel(feeds).sessions.map(row => row.feed), space, extra.scope);
+  const mine = activeSpaceOwners(projectSpiderPanel(feeds).sessions.map(row => row.feed), space, extra.scope).map(({ feed }) => feed);
   const pace = projectPace(feeds, now);
   const notifications = visibleNotifications(projectNotifications(mine, now), extra.dismissed ?? new Map());
   return { space, pace, notifications, sessions: mine.map(feed => ({ ...projectSessionFacts(feed, now), feed })) };

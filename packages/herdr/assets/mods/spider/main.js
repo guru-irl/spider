@@ -9,6 +9,7 @@ import { panelSessionState, projectSpacePanel, projectNotifications, pruneDismis
 import { projectNavigation } from './shared/navigation.js';
 import { describeOpenFailure } from './shared/open-failure.js';
 import { italicName } from './shared/italic.js';
+import { identityPill } from './shared/look.js';
 import { createDecisionToasts, observeNotificationSounds, soundNotifications } from './sound.js';
 
 // Neutral chrome: colour only marks failure (danger) and needs-you (amber).
@@ -624,7 +625,7 @@ export default class SpiderPanel extends View {
   notificationsView(root, close, space, filter, now) {
     const model = this.notifications(space, now);
     const rows = model.rows.filter(row => filter === 'all' || row.kind === filter);
-    const muted = '#b4b4b5';
+    const t = theme(), muted = '#b4b4b5';
     const icon = name => svg(`${NOTIFICATION_ICONS}/${name}.svg`).size(15).flex_none();
     const tip = model.health === 'ready' ? rows.length ? null : NOTIFICATION_EMPTY[filter] : NOTIFICATION_HEALTH[model.health];
     return root
@@ -632,13 +633,21 @@ export default class SpiderPanel extends View {
         .child(icon('notifications')).child(div().flex_1().min_w(0).truncate().text_size(12.5).font_semibold().child(NOTIFICATION_TITLE[filter])).child(close))
       .child(v_flex().id('notifications-list').flex_1().min_h(0).overflow_y_scrollbar().px(8)
         .when(Boolean(tip), el => el.child(div().py(11).text_color(muted).text_size(11.5).child(tip)))
-        .children(rows.map(row => h_flex().id(`notification-${row.key}`).w_full().py(11).gap(9).items_start().border_b(1).border_color('#38383ab3')
-          .child(icon(row.kind === 'decisions' ? 'balance' : 'route').mt(1).text_color(muted))
-          .child(v_flex().flex_1().min_w(0).gap(3)
-            .child(div().truncate().text_size(11.5).tooltip(row.title)
-              .when(row.unread === true, el => el.font_semibold().accessibility_label(`${row.title}, unread`)).child(row.title))
-            .when(Boolean(row.detail), el => el.child(div().truncate().text_color(muted).text_size(11.5).tooltip(row.detail).child(row.detail))))
-          .when(row.at !== null, el => el.child(div().flex_none().text_color(muted).text_size(11).child(relativeAge(now - row.at)))))));
+        .children(rows.map(row => {
+          const title = `${row.name} ${row.action}`;
+          const unread = row.unread === true, pill = identityPill(row.name, t, row);
+          return h_flex().id(`notification-${row.key}`).w_full().py(11).gap(9).items_start().border_b(1).border_color('#38383ab3')
+            .child(icon(row.kind === 'decisions' ? 'balance' : 'route').mt(1).text_color(muted))
+            .child(v_flex().flex_1().min_w(0).gap(3)
+              .child(h_flex().min_w(0).gap(4).items_center().overflow_hidden().text_size(11.5).tooltip(title)
+                .accessibility_label(unread ? `${title}, unread` : title)
+                .child(div().min_w(0).max_w_1_2().px(4).bg(pill?.background ?? PILL)
+                  .child(italicName(TextView, `notice-name-${row.key}`, row.name, pill?.text ?? t.foreground).truncate()
+                    .when(unread, el => el.font_semibold())))
+                .child(div().flex_shrink_0().max_w_full().truncate().child(row.action)))
+              .when(Boolean(row.detail), el => el.child(div().truncate().text_color(muted).text_size(11.5).tooltip(row.detail).child(row.detail))))
+            .when(row.at !== null, el => el.child(div().flex_none().text_color(muted).text_size(11).child(relativeAge(now - row.at))));
+        })));
   }
   render(cx) {
     const t = theme(), now = Date.now(), mono = this.mono();

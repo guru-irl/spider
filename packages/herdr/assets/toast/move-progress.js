@@ -16,6 +16,7 @@ export function renderMoveToast(props, theme, width = 336) {
   const compact = width < CHECKLIST_MIN_WIDTH;
   const showClock = view.elapsed && !compact && !view.title.endsWith(` · ${view.elapsed}`);
   const line = (text, color = theme.muted) => div().min_w(0).text_size(12).text_color(color).whitespace_normal().child(text);
+  const step = () => line(view.stepDetail).pl(compact ? 0 : 14).text_size(11);
   const dismiss = (_event, cx) => { cx.stop_propagation(); closeOverlay(props.overlay); };
   return v_flex().id('spider-move-toast').w(336).max_w_full().min_w(0).px(10).py(7).gap(4)
     .rounded(0).border_1().border_color(theme.border ?? '#45454d').bg(theme.popover).font_family(mono)
@@ -32,9 +33,12 @@ export function renderMoveToast(props, theme, width = 336) {
         }).child('×')))
     .when(Boolean(view.checklist), el => el
       .child(line(view.route).truncate().tooltip(view.route))
-      .when(compact, el => el.child(line(view.short, view.accent)))
-      .when(!compact, el => el.children(view.checklist.map(phase => line(phase.text, phase.current ? view.accent : phase.done ? theme.foreground : theme.muted)
-        .when(phase.current, el => el.font_semibold()))))
+      .when(compact, el => el.child(line(view.short, view.accent)).when(Boolean(view.stepDetail), el => el.child(step())))
+      .when(!compact, el => el.children(view.checklist.flatMap(phase => {
+        const label = line(phase.text, phase.current ? view.accent : phase.done ? theme.foreground : theme.muted)
+          .when(phase.current, el => el.font_semibold());
+        return phase.current && view.stepDetail ? [label, step()] : [label];
+      })))
       .when(!compact && view.kind === 'queued', el => el.child(line(view.short))))
     .when(Boolean(view.detail), el => el.child(line(view.detail)))
     .when(compact && !view.checklist && Boolean(view.elapsed) && !view.title.endsWith(` · ${view.elapsed}`), el => el.child(line(view.elapsed)));

@@ -6,6 +6,13 @@ const ARRIVAL_MS = 6_000;
 const MAX_SESSIONS = 256;
 const ACCENT = '#82aaff';
 const phases = { preparing: 'Preparing', stopping: 'Stopping', copying: 'Copying', starting: 'Starting' };
+const openingPi = destination => `Opening pi on ${destination}`;
+const stepCopy = {
+  'mark-moving': () => 'Marking the session as moving',
+  'commit-home': () => 'Saving the new session location',
+  'start-destination': openingPi,
+  confirm: openingPi,
+};
 const checkLocation = 'Check the session location.';
 const beforeOpening = 'Check the session location before opening pi.';
 const unknown = ['The move outcome could not be verified.', beforeOpening];
@@ -94,8 +101,9 @@ function displayMove(record, name, now) {
     const current = record.phase === phase, done = record.completedPhases.includes(phase) && !current;
     return { text: `${current ? '◆' : done ? '✓' : '◇'} ${label}`, current, done };
   });
+  const stepDetail = state === 'active' && Object.hasOwn(stepCopy, record.step) ? stepCopy[record.step](destination) : null;
   return { ...base, kind: state, short, paneLabel: short, mark: state === 'queued' ? '◇' : '◆', accent: ACCENT,
-    title: `Moving ${name ?? 'session'}`, tooltip: `${short} · ${route}`, checklist };
+    title: `Moving ${name ?? 'session'}`, tooltip: `${short} · ${route}`, checklist, stepDetail };
 }
 
 /** One owner for move presentation and overlays. Refreshes never reopen a dismissed request. */

@@ -7,13 +7,15 @@ import { connect } from 'node:net';
 import { isAbsolute, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
+import type { TestProject } from 'vitest/node';
 
 const exec = promisify(execFile);
 let runId = '';
 
-export function setup(): void {
+export function setup(project: TestProject): void {
   runId = randomUUID();
   process.env.SPIDER_HERDR_TEST_RUN_ID = runId;
+  process.env.SPIDER_TEST_BUNDLE_WATCH = project.config.watch ? '1' : '0';
 }
 
 function processIdentity(pid: number): string | null {

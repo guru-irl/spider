@@ -47,8 +47,6 @@ export interface RunTranscriptSourceOptions<T extends RunTranscriptOwner = Owner
   /** Optional fresh read-only binding handle; also owned and closed by this source. */
   openBindingDb?(): Db | undefined;
   transcriptRoots(owner: T): readonly string[]; pageBytes?: number; pollMs?: number;
-  /** Keep delivering owned event pages when a saved file cannot be verified. */
-  fallbackOnFileError?: boolean;
   /** Raw records are capped at 100 MiB; an oversized tail is reported as a gap. */
   recordBytes?: number;
   modelContextWindow?(model: string): number | undefined;
@@ -181,14 +179,18 @@ function recordedTranscriptRoots(db: Db, sessionId: string, runId: RunId): Recor
 }
 /** Read an owned run in its parent Pi without a terminal, feed, or IPC endpoint. */
 export function createInProcessRunTranscriptSource(
-  options: Omit<RunTranscriptSourceOptions<RunTranscriptOwner>, 'transcriptRoots' | 'fallbackOnFileError'>,
+  options: Omit<RunTranscriptSourceOptions<RunTranscriptOwner>, 'transcriptRoots'>,
 ): RunTranscriptSource {
-  return createRunTranscriptSource({ ...options, pollMs: options.pollMs ?? 1000, fallbackOnFileError: true,
+  return createOwnedRunTranscriptSource({ ...options, pollMs: options.pollMs ?? 1000,
     transcriptRoots: owner => [paths.scratch('project', owner.cwd)].filter(root => existsSync(root)),
-  });
+  }, true);
 }
 
-export function createRunTranscriptSource<T extends RunTranscriptOwner>(options: RunTranscriptSourceOptions<T>): RunTranscriptSource {
+export function createRunTranscriptSource(options: RunTranscriptSourceOptions): RunTranscriptSource {
+  return createOwnedRunTranscriptSource(options, false);
+}
+
+function createOwnedRunTranscriptSource<T extends RunTranscriptOwner>(options: RunTranscriptSourceOptions<T>, fallbackOnFileError: boolean): RunTranscriptSource {
   const subscriptions = new Set<() => void>(); let disposed = false;
   const recordLimit = Math.max(65536, Math.min(options.recordBytes ?? 100 * 1024 * 1024, 100 * 1024 * 1024));
   const encode = (position: Position): RunCursor => {
@@ -286,7 +288,7 @@ export function createRunTranscriptSource<T extends RunTranscriptOwner>(options:
             if (foreignOrigin) problem(`Transcript unavailable on this machine. Origin machine: ${foreignOrigin}`);
             else file = transcriptFile(recordedRoots && 'roots' in recordedRoots ? recordedRoots.roots : roots, runId);
           } catch (cause) {
-            if (!options.fallbackOnFileError) throw cause;
+            if (!fallbackOnFileError) throw cause;
             fileError = true;
             problem(cause instanceof Error && 'code' in cause ? String(cause.code) : 'transcript-unavailable');
           }

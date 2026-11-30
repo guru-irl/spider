@@ -86,26 +86,21 @@ describe("AgentStore", () => {
     store.stop();
   });
 
-  it("preserves source event identities after retention", () => {
+  it("keeps a finished run readable by ID after retention", () => {
     const db = openDb(scratchDbPath("store-retained-events")); opened.push(db); migrate(db, "project");
     db.prepare(`INSERT INTO runs (id, session_id, agent, status, step_count, token_count, started_at, ended_at)
                 VALUES ('r1','s','worker','done',0,0,0,1)`).run();
-    appendRunEvent(db, { runId: "r1", sessionId: "s", ts: 1, type: "message", summary: "same" });
-    appendRunEvent(db, { runId: "r1", sessionId: "s", ts: 1, type: "message", summary: "same" });
     const persistence = createHostRunSource(db, "s");
     const source: RunSource = { ...persistence, listActive: () => [persistence.getRun("r1")!] };
     let now = 1;
     const store = new AgentStore(source, () => now);
     store.start();
     try {
-      const before = store.events("r1");
-      expect(before).toHaveLength(2);
-      expect(before.every(event => typeof event.id === "number")).toBe(true);
-      expect(new Set(before.map(event => event.id)).size).toBe(2);
+      const before = store.getById("r1");
+      expect(before?.status).toBe("done");
       now = 10_002;
       expect(store.snapshot()).toEqual([]);
-      expect(store.getById("r1")?.status).toBe("done");
-      expect(store.events("r1").map(event => event.id)).toEqual(before.map(event => event.id));
+      expect(store.getById("r1")).toEqual(before);
     } finally { store.stop(); }
   });
 

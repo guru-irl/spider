@@ -62,7 +62,7 @@ export function registerAgentsUI(pi: HostPi): AgentsUIRegistration {
   } };
 }
 
-export function installAgentsUI(pi: HostPi, ctx: { ui: AgentsHostUi }, deps: Deps) {
+export function installAgentsUI(pi: HostPi, ctx: { ui: AgentsHostUi }, deps: Deps): () => void {
   const source = createRunSource(deps.db, deps.sessionId);
   const store = new AgentStore(source, Date.now, deps.formatRunCost);
   store.start();
@@ -199,12 +199,12 @@ export function installAgentsUI(pi: HostPi, ctx: { ui: AgentsHostUi }, deps: Dep
 
   const registration = deps.registration ?? registerAgentsUI(pi);
   const deactivate = registration.activate(openOverlay);
-  return Object.assign(function dispose() {
+  return function dispose() {
     if (disposed) return;
     disposed = true;
     deactivate(); offChange(); offDock?.(); store.stop(); clearInterval(ticker);
     if (mounted) ctx.ui.setWidget(WIDGET, undefined);
     interaction?.close?.();
     interaction = undefined;
-  }, { openOverlay });
+  };
 }

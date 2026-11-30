@@ -16,8 +16,9 @@ export function createAgentActions(ctx: {
   return {
     message: async (runId, text) => (await steerOwnedRun(runId, text, steer)).details,
     kill: dispatch && (async (runId: string) => {
+      if (steer.isCurrent?.() === false) throw new Error("Session ownership is not available; run /spider roam doctor.");
       const db = steer.db;
-      if (steer.isCurrent?.() === false || !db || !db.prepare(
+      if (!db || !db.prepare(
         "SELECT 1 FROM runs WHERE id = ? AND session_id = ? AND status IN ('queued', 'running', 'paused')",
       ).get(runId, steer.sessionId) || !isLocalRun(db, runId)) throw new Error("This run is no longer active and owned by this session.");
       const result = await dispatch("kill", { id: runId });

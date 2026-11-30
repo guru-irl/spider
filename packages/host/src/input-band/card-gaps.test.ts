@@ -151,11 +151,11 @@ it("paints every existing transcript and input bar on the left half of column ze
     "Release plan:", "compaction", "Branch summary", "[skill]", "Pi custom notice", "compacting", "Queued prompt", "Draft prompt"];
   const prefixes = titles.map(title => {
     const row = rows.find(row => stripTerminalSequences(row).includes(title));
-    // The first cell paints only the left half. The background starts at cell
-    // one, whose blank keeps the first content cell at column two or later.
+    // The bar paints only the left half of cell zero. Cell one is a space,
+    // whether painted with the card background or the title pill's color.
     // Pi's own theme can emit indexed colors instead of true color.
     const painted = row?.replace(/^\x1b\]133;A\x07/u, "");
-    return [title, painted ? /^\x1b\[38;(?:2;\d+;\d+;\d+|5;\d+)m(.)\x1b\[39m\x1b\[48;(?:2;\d+;\d+;\d+|5;\d+)m /u.exec(painted)?.[1] : "missing"];
+    return [title, painted ? /^\x1b\[38;(?:2;\d+;\d+;\d+|5;\d+)m(.)\x1b\[39m\x1b\[48;(?:2;\d+;\d+;\d+|5;\d+)m(?:\x1b\[[\d;:]*m)* /u.exec(painted)?.[1] : "missing"];
   });
   expect(prefixes).toEqual(titles.map(title => [title, "▌"]));
   expect(plain(input).slice(1, 5)).toEqual([

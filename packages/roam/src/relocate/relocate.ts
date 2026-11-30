@@ -70,7 +70,7 @@ const failureCodes: Record<RelocateStep, V0RefusalCode> = {
 export interface PendingConfirmationPort {
   confirmPending(home: RunningHome, placement: SessionPlacement): Promise<V0Result<{terminal:string}>>;
 }
-interface Readiness { clock: Clock; timeoutMs: number }
+interface Readiness { clock: Clock; timeoutMs: number; monotonicNow?: () => number }
 
 export interface StoppedPlacementPorts {
   verifyStoppedSource(home: StoppedHome): Promise<V0Result<void>>;
@@ -146,8 +146,13 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
     home = result.home;
     if (result.kind === "conflict") refuse("home-conflict", "The session home changed during relocation.");
   };
-  const save = async (checkpoint: RelocateCheckpoint) => {
-    try { await ports.journal.save(checkpoint); }
+  const wallNow = () => readiness?.clock.now() ?? Date.now();
+  const monotonicNow = () => readiness?.monotonicNow?.() ?? performance.now();
+  const beginTiming = () => ({ startedAt: wallNow(), monotonicStart: monotonicNow() });
+  type StartedTiming = ReturnType<typeof beginTiming>;
+  const save = async (checkpoint: RelocateCheckpoint, started?: StartedTiming) => {
+    const timing = started && { startedAt: started.startedAt, endedAt: wallNow(), elapsedMs: monotonicNow() - started.monotonicStart };
+    try { await ports.journal.save(checkpoint, timing); }
     catch { refuse("journal-unavailable", "The relocation checkpoint could not be saved."); }
   };
   const confirm = async (home: RunningHome, placement: SessionPlacement, startPending?: V0Refusal) => {
@@ -178,9 +183,11 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
   };
   try {
     return await ports.withSession(request.sessionId, async () => {
+      const checkTiming = beginTiming();
       entered = true;
       home = await ports.homes.read(request.sessionId);
       let checkedFirst: RelocateCheckpoint | undefined;
+      let firstMarkTiming: StartedTiming | undefined;
       let initialPlacement: SessionPlacement | undefined;
       if (!home) {
         const machineId = value(await ports.initialSource(request.sessionId));
@@ -190,7 +197,8 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
           initialPlacement = value(await ports.locate(machineId, request.sessionId));
         } else {
           checkedFirst = await check(candidate);
-          await save(checkedFirst);
+          await save(checkedFirst, checkTiming);
+          firstMarkTiming = beginTiming();
         }
         home = await ports.homes.initialize(request.sessionId, machineId);
         if (!sameHome({ ...home, updatedAt: candidate.updatedAt }, candidate)) {
@@ -266,22 +274,23 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
         checkpoint = checkedFirst;
       } else {
         checkpoint = await check(home);
-        await save(checkpoint);
+        await save(checkpoint, checkTiming);
       }
       const plan = checkpoint.plan;
       if (plan.source.state === "stopped") requireStoppedPlacements();
       const done = (name: RelocateStep) => checkpoint.completed.includes(name);
-      const complete = async (done: RelocateStep, update: Partial<RelocateCheckpoint> = {}) => {
+      const complete = async (done: RelocateStep, started: StartedTiming | undefined, update: Partial<RelocateCheckpoint> = {}) => {
         checkpoint = { ...checkpoint, ...update, completed: [...checkpoint.completed, done] };
-        await save(checkpoint);
+        await save(checkpoint, started);
       };
       const moving = movingHome(plan);
       const committed = committedHome(plan);
       if (home.state === "moving" && request.destinationMachine === plan.source.machineId) {
         if (!done("mark-moving")) {
           step = "mark-moving";
+          const timing = beginTiming();
           value(await ports.publishHome(moving, moving.machineId));
-          await complete(step);
+          await complete(step, timing);
         }
         step = "stop-source";
         value(await ports.stopSource(plan, moving));
@@ -305,6 +314,7 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
         return { ok: true, value: result };
       }
       step = "mark-moving";
+      const markTiming = !done(step) ? firstMarkTiming ?? beginTiming() : undefined;
       if (home.state !== "moving") await cas(checkedFirst ? home : plan.source, moving);
       if (!done(step)) {
         try { value(await ports.publishHome(moving, moving.machineId)); }
@@ -319,22 +329,26 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
           }
           throw error;
         }
-        await complete(step);
+        await complete(step, markTiming);
       }
       step = "stop-source";
       if (!done(step)) {
+        const timing = beginTiming();
         value(await ports.stopSource(plan, moving));
-        await complete(step);
+        await complete(step, timing);
       }
       step = "pull-source";
+      const pullTiming = !done(step) ? beginTiming() : undefined;
       const captured = checkpoint.captured ?? value(await ports.pullSource(plan));
-      if (!done(step)) await complete(step, { captured });
+      if (!done(step)) await complete(step, pullTiming, { captured });
       step = "push-destination";
       if (!done(step)) {
+        const timing = beginTiming();
         value(await ports.pushDestination(plan, captured));
-        await complete(step);
+        await complete(step, timing);
       }
       step = "install-destination";
+      const installTiming = !done(step) ? beginTiming() : undefined;
       let installed = checkpoint.installed;
       if (!installed || ports.requireWorkspaceConfigCheck && installConfigChanges(installed) === undefined) {
         installed = value(await (committed.state === "stopped"
@@ -344,24 +358,25 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
       const changes = installConfigChanges(installed);
       if (ports.requireWorkspaceConfigCheck && changes === undefined)
         refuse("install-failed", "The destination did not report its project config check.");
-      if (!done(step)) await complete(step, { installed });
+      if (!done(step)) await complete(step, installTiming, { installed });
       else if (installed !== checkpoint.installed) {
         checkpoint = { ...checkpoint, installed };
         await save(checkpoint);
       }
       const hold: WorkspaceConfigHold | undefined = changes?.length ? { reason: "workspace-config-changed", paths: changes } : undefined;
       step = "commit-home";
+      const commitTiming = beginTiming();
       if (committed.state === "stopped" || hold) {
         const stopped: StoppedHome = { ...committed, state: "stopped" };
         try { await cas(moving, stopped, hold && { hold, placement: installed.placement }); }
         catch (error) {
           // The CAS read-back can prove commit even when its reply is lost.
           if (home && sameHome(home, stopped)) {
-            try { await complete(step); } catch { /* Keep the original refusal. */ }
+            try { await complete(step, commitTiming); } catch { /* Keep the original refusal. */ }
           }
           throw error;
         }
-        await complete(step);
+        await complete(step, commitTiming);
         return stoppedReply(stopped, "relocated");
       }
       await cas(moving, committed);
@@ -369,15 +384,17 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
       // making the destination launch depend on another trip to the source.
       ports.queueSourceSync?.(moving.machineId);
       value(await ports.publishHome(committed, committed.machineId));
-      await complete(step);
+      await complete(step, commitTiming);
       step = "start-destination";
+      const startTiming = beginTiming();
       const started = await start(committed, installed.placement);
-      await complete(step, { terminal: started.terminal });
+      await complete(step, startTiming, { terminal: started.terminal });
       step = "confirm";
+      const confirmTiming = started.confirmed ? undefined : beginTiming();
       const confirmed = started.confirmed ?? await confirm(committed, installed.placement);
       const result = { moveId, home: committed, placement: installed.placement,
         terminal: confirmed.terminal, disposition: "relocated" as const, ...branchAdvice(committed, installed, captured) };
-      await complete(step, { terminal: confirmed.terminal, result });
+      await complete(step, confirmTiming, { terminal: confirmed.terminal, result });
       return { ok: true, value: result };
     });
   } catch (error) {

@@ -123,7 +123,7 @@ export interface RelocateCheckpoint {
 }
 export interface RelocateJournal {
   load(moveId: RelocateId): Promise<RelocateCheckpoint | null>;
-  save(checkpoint: RelocateCheckpoint): Promise<void>;
+  save(checkpoint: RelocateCheckpoint, timing?: { startedAt: number; endedAt: number; elapsedMs: number }): Promise<void>;
 }
 
 export interface SessionMachinePorts {

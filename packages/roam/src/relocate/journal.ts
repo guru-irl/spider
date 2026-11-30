@@ -129,14 +129,14 @@ export function createRelocateJournal(journal: Journal, hubMachineId: MachineId)
   }
   return {
     async load(moveId) { return load(moveId); },
-    async save(value) {
+    async save(value, timing) {
       const checkpoint = parseCheckpoint(value), plan = checkpoint.plan;
       const begun = journal.begin({id:plan.moveId,machineId:hubMachineId,expectedEpoch:plan.source.epoch,kind:"relocate-v0",args:json({plan})});
       const previous = load(plan.moveId);
       if (previous && canonical(previous) === canonical(checkpoint)) return;
       if (begun.kind === "done") throw new Error("Relocate operation already completed");
       if (previous && (canonical(previous.plan) !== canonical(plan) || previous.completed.length > checkpoint.completed.length)) throw new Error("Conflicting checkpoint");
-      journal.record(plan.moveId,"relocate-checkpoint",json({checkpoint}));
+      journal.record(plan.moveId,"relocate-checkpoint",json({checkpoint,timing}));
       if (checkpoint.result) journal.record(plan.moveId,"done",json({result:checkpoint.result}));
     },
   };

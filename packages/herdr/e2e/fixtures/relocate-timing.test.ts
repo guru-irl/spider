@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Gurupungav Narayanan
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { openDb } from '@spider/db-core';
+import type { MachineId } from '@spider/db-core/roam/types';
+import { openJournal } from '../../../roam/src/journal.js';
+import { createRelocateJournal } from '../../../roam/src/relocate/journal.js';
+import type { RelocateCheckpoint, RelocateId, SessionId } from '../../../roam/src/relocate/types.js';
+import { formatRelocateTiming, readRelocateTimings, summarizeRelocateTiming } from './relocate-timing.js';
+
+const hub = '11111111-1111-4111-8111-111111111111' as MachineId;
+const box = '22222222-2222-4222-8222-222222222222' as MachineId;
+const sessionId = '33333333-3333-4333-8333-333333333333' as SessionId;
+const moveId = 'v0-timing-test' as RelocateId;
+const names = ['check', 'mark-moving', 'stop-source', 'pull-source', 'push-destination',
+  'install-destination', 'commit-home', 'start-destination', 'confirm'] as const;
+const roots: string[] = [];
+afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+
+async function writeMove(options: { missing?: string; included?: boolean } = {}): Promise<string> {
+  const parent = join(process.cwd(), '.spider/scratch');
+  mkdirSync(parent, { recursive: true });
+  const root = mkdtempSync(join(parent, 'timing-test-'));
+  roots.push(root);
+  const file = join(root, 'journal.db');
+  const journal = createRelocateJournal(openJournal(file), hub);
+  const source = { sessionId, machineId: hub, epoch: 1, moveId: null, updatedAt: 1, state: 'running' as const, destination: null };
+  const placement = { sessionId, machineId: hub, repoKey: 'repo', workspaceId: 'workspace', repository: '/source',
+    cwd: '/source', file: '/sessions/source.jsonl', stores: ['global' as const], historyMachine: hub };
+  const destination = { ...placement, machineId: box, repository: '/destination', cwd: '/destination', file: '/sessions/destination.jsonl' };
+  const checkpoint: RelocateCheckpoint = { plan: { moveId, source, sourcePlacement: placement, destinationPlacement: destination,
+    destinationPrerequisites: [], startedAt: 1 }, completed: [], captured: null, installed: null, terminal: null, result: null };
+  for (const [index, step] of names.entries()) {
+    checkpoint.completed = [...checkpoint.completed, step];
+    if (step === 'confirm') {
+      checkpoint.terminal = 'core:terminal';
+      checkpoint.result = { moveId, home: { ...source, machineId: box, epoch: 3, moveId }, placement: destination,
+        terminal: 'core:terminal', disposition: 'relocated' };
+    }
+    const timing = step === options.missing || step === 'confirm' && options.included ? undefined
+      : { step, startedAt: 100 + index * 10, endedAt: 105 + index * 10, elapsedMs: index + 0.5 };
+    await journal.save(checkpoint, timing);
+  }
+  return file;
+}
+
+function change(file: string, sql: string): void {
+  const db = openDb(file, { fileMustExist: true });
+  try { db.exec(sql); } finally { db.close(); }
+}
+
+describe('relocation checkpoint timing reader', () => {
+  it('returns the move timings in checkpoint order', async () => {
+    const file = await writeMove();
+    expect(readRelocateTimings(file, moveId)).toEqual([
+      { step: 'check', elapsedMs: 0.5 }, { step: 'mark-moving', elapsedMs: 1.5 },
+      { step: 'stop-source', elapsedMs: 2.5 }, { step: 'pull-source', elapsedMs: 3.5 },
+      { step: 'push-destination', elapsedMs: 4.5 }, { step: 'install-destination', elapsedMs: 5.5 },
+      { step: 'commit-home', elapsedMs: 6.5 }, { step: 'start-destination', elapsedMs: 7.5 },
+      { step: 'confirm', elapsedMs: 8.5 },
+    ]);
+  });
+
+  it('rejects a move ID with no checkpoint rows', async () => {
+    const file = await writeMove();
+    expect(() => readRelocateTimings(file, 'v0-wrong')).toThrow();
+  });
+
+  it('rejects a missing timing in a non-final checkpoint', async () => {
+    const file = await writeMove({ missing: 'pull-source' });
+    expect(() => readRelocateTimings(file, moveId)).toThrow();
+  });
+
+  it('reports confirmation included in start when the final checkpoint has no timing', async () => {
+    const file = await writeMove({ included: true });
+    expect(readRelocateTimings(file, moveId)).toEqual([
+      { step: 'check', elapsedMs: 0.5 }, { step: 'mark-moving', elapsedMs: 1.5 },
+      { step: 'stop-source', elapsedMs: 2.5 }, { step: 'pull-source', elapsedMs: 3.5 },
+      { step: 'push-destination', elapsedMs: 4.5 }, { step: 'install-destination', elapsedMs: 5.5 },
+      { step: 'commit-home', elapsedMs: 6.5 }, { step: 'start-destination', elapsedMs: 7.5 },
+      { step: 'confirm', elapsedMs: 'included in start' },
+    ]);
+  });
+
+  it.each(['-1', '1e999', '"bad"', 'null'])('rejects invalid elapsed time %s', async value => {
+    const file = await writeMove();
+    change(file, `UPDATE roam_operation_actions SET result_json=json_set(result_json,'$.timing.elapsedMs',json('${value}')) WHERE operation_id='${moveId}' AND json_extract(result_json,'$.timing.step')='check'`);
+    expect(() => readRelocateTimings(file, moveId)).toThrow();
+  });
+
+  it('rejects missing done and missing final checkpoint', async () => {
+    const withoutDone = await writeMove();
+    change(withoutDone, `DELETE FROM roam_operation_actions WHERE operation_id='${moveId}' AND action='done'`);
+    expect(() => readRelocateTimings(withoutDone, moveId)).toThrow();
+    const withoutFinal = await writeMove();
+    change(withoutFinal, `DELETE FROM roam_operation_actions WHERE operation_id='${moveId}' AND json_extract(result_json,'$.timing.step')='confirm'`);
+    expect(() => readRelocateTimings(withoutFinal, moveId)).toThrow();
+  });
+
+  it('rejects timing steps out of order', async () => {
+    const file = await writeMove();
+    change(file, `UPDATE roam_operation_actions SET result_json=json_set(result_json,'$.timing.step','stop-source') WHERE operation_id='${moveId}' AND json_extract(result_json,'$.timing.step')='mark-moving'`);
+    expect(() => readRelocateTimings(file, moveId)).toThrow();
+  });
+
+  it('reports the same step values and unattributed time in evidence and the log', async () => {
+    const file = await writeMove({ included: true });
+    const steps = readRelocateTimings(file, moveId);
+    const measurement = summarizeRelocateTiming('outward', moveId, 50.25, steps);
+    expect(measurement).toEqual({ direction: 'outward', moveId, totalMs: 50.25, steps, unattributedMs: 18.25 });
+    expect(formatRelocateTiming(measurement)).toBe('R18 move outward total=50.25ms check: 0.50ms mark-moving: 1.50ms stop-source: 2.50ms pull-source: 3.50ms push-destination: 4.50ms install-destination: 5.50ms commit-home: 6.50ms start-destination: 7.50ms confirm: included in start unattributed=18.25ms');
+  });
+
+  it('does not clamp a negative unattributed difference', async () => {
+    const steps = readRelocateTimings(await writeMove(), moveId);
+    const measurement = summarizeRelocateTiming('return', moveId, 40, steps);
+    expect(measurement.unattributedMs).toBe(-0.5);
+    expect(formatRelocateTiming(measurement)).toContain('confirm: 8.50ms unattributed=-0.50ms');
+  });
+});

@@ -19,6 +19,7 @@
   "packages/herdr/src/remote/runtime.ts",
   "packages/herdr/src/roam-placement.ts",
   "packages/herdr/src/sessions/**",
+  "packages/herdr/src/spaces/open.ts",
   "packages/herdr/src/viewers/identity.ts",
   "packages/herdr/assets/agents/move.js",
   "packages/herdr/assets/shared/feed.js",

@@ -11,9 +11,10 @@ import { privateDirectory } from "../staging";
 import { decodeManagedHome } from "./home";
 import { assertPrivateV0Socket, v0SocketPath } from "./control-socket";
 import { MOVE_PROGRESS_KIND, requestMoveProgress } from "./move-progress-client";
+import { MOVE_PRESENTATION_KIND, isPresentationMoveId, type ConfirmedMoveArrival } from "./move-presentation-client";
 import { isConfigReviewGeneration, parseWorkspaceConfigHold } from "./project-config";
 import type { SettledRelocateOutcome } from "./relocate";
-import type { RelocateRequest, SessionId, SetHomeRequest, SettledHome, V0ControlServices, V0Result } from "./types";
+import type { RelocateId, RelocateRequest, SessionId, SetHomeRequest, SettledHome, V0ControlServices, V0Result } from "./types";
 import type { SessionOutcome, SessionStatus, StartRequest, StopRequest } from "./session-stop-types";
 
 export async function runV0Service(start: () => Promise<{ stop(): Promise<void> }>): Promise<void> {
@@ -39,6 +40,9 @@ export type V0PlacementControlServices = Omit<V0ControlServices, "relocate" | "s
 export type V0HubControlServices = V0PlacementControlServices & { sync(request: SyncRequest): Promise<V0SyncOutcome> };
 export interface V0ProgressControl {
   moveProgress(): readonly MoveProgress[];
+}
+export interface V0PresentationControl {
+  movePresentation(moveId?: RelocateId): readonly ConfirmedMoveArrival[];
 }
 export interface V0SessionControlServices {
   stop(request: StopRequest): Promise<SessionOutcome>;
@@ -83,7 +87,8 @@ function decode(bytes: Buffer): unknown { return JSON.parse(new TextDecoder("utf
 type Request = { version: 1; kind: "relocate"; request: RelocateRequest } | { version: 1; kind: "set-home"; request: SetHomeRequest }
   | { version: 1; kind: "sync"; request: SyncRequest } | { version: 1; kind: "stop"; request: StopRequest }
   | { version: 1; kind: "start"; request: StartRequest } | { version: 1; kind: "session-status"; request: { sessionId: SessionId } }
-  | { version: 1; kind: typeof MOVE_PROGRESS_KIND; request: Record<string, never> };
+  | { version: 1; kind: typeof MOVE_PROGRESS_KIND; request: Record<string, never> }
+  | { version: 1; kind: typeof MOVE_PRESENTATION_KIND; request: { moveId?: RelocateId } };
 const sessionId = (value: unknown): value is SessionId => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(value);
 const exactKeys = (value: Record<string, unknown>, keys: readonly string[]) =>
   Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
@@ -94,6 +99,12 @@ function parse(bytes: Buffer): Request {
   if (value.kind === MOVE_PROGRESS_KIND) {
     if (!exactKeys(r, [])) throw new Error("Invalid move progress request");
     return { version: 1, kind: MOVE_PROGRESS_KIND, request: {} };
+  }
+  if (value.kind === MOVE_PRESENTATION_KIND) {
+    if (exactKeys(r, [])) return { version: 1, kind: MOVE_PRESENTATION_KIND, request: {} };
+    if (exactKeys(r, ["moveId"]) && isPresentationMoveId(r.moveId))
+      return { version: 1, kind: MOVE_PRESENTATION_KIND, request: { moveId: r.moveId } };
+    throw new Error("Invalid move presentation request");
   }
   if (value.kind === "sync") {
     const keys = Object.keys(r);
@@ -203,7 +214,7 @@ async function reclaim(path: string): Promise<void> {
   if (!current.isSocket() || current.dev !== stat.dev || current.ino !== stat.ino) throw new Error("V0 socket changed");
   unlinkSync(path);
 }
-export async function serveV0Control(root: string, services: V0HubControlServices & Partial<V0SessionControlServices & V0ProgressControl>): Promise<{ close(): Promise<void> }> {
+export async function serveV0Control(root: string, services: V0HubControlServices & Partial<V0SessionControlServices & V0ProgressControl & V0PresentationControl>): Promise<{ close(): Promise<void> }> {
   const path = socketPath(root); privateDirectory(dirname(path)); await reclaim(path);
   const sockets = new Set<Socket>(), requests = new Set<Promise<void>>();
   let accepting = true;
@@ -235,6 +246,11 @@ export async function serveV0Control(root: string, services: V0HubControlService
           await send({ version: 1, kind: request.kind, result: services.moveProgress() });
           return;
         }
+        if (request.kind === MOVE_PRESENTATION_KIND) {
+          if (!services.movePresentation) { await send({ version: 1, error: "unsupported-control" }); return; }
+          await send({ version: 1, kind: request.kind, result: services.movePresentation(request.request.moveId) });
+          return;
+        }
         if (request.kind === "stop" || request.kind === "start" || request.kind === "session-status") {
           const handler = request.kind === "stop" ? services.stop : request.kind === "start" ? services.start : services.sessionStatus;
           if (!handler) { await send({ version: 1, error: "unsupported-control" }); return; }
@@ -263,7 +279,7 @@ export async function serveV0Control(root: string, services: V0HubControlService
     await closed;
   })(); } };
 }
-type ExistingRequest = Exclude<Request, { kind: typeof MOVE_PROGRESS_KIND }>;
+type ExistingRequest = Exclude<Request, { kind: typeof MOVE_PROGRESS_KIND | typeof MOVE_PRESENTATION_KIND }>;
 export function requestV0Services(root: string): V0HubControlServices & V0SessionControlServices & { moveProgress(): Promise<readonly MoveProgress[]> } {
   async function call(request: ExistingRequest): Promise<unknown> {
     const submission = { attempted: false };

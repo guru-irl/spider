@@ -143,7 +143,8 @@ function valid(args: readonly string[], literalFrom: number): boolean {
   if (args[0] === "move") return args.length === 3 && item(1) && item(2);
   if (args[0] !== "roam") return false;
   switch (args[1]) {
-    case "status": return args.length === 2 || args.length === 3 && args[2] === "--json" && literalFrom > 2;
+    case "status": return args.length === 2 || args.length === 3 && (args[2] === "--json" && literalFrom > 2 || item(2))
+      || args.length === 4 && item(2) && args[3] === "--json" && literalFrom > 3;
     case "enable": case "disable": return args.length === 2;
     case "sync": case "doctor": return args.length === 2 || args.length === 3 && item(2);
     case "forget": case "stop": case "resume": return args.length === 3 && item(2);
@@ -696,7 +697,9 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
     try {
       const identity = existsSync(join(root, "roam", "config.json")) ? readLocalIdentity(root) : null;
       if (!identity && (await inspectLegacyUpgrade(root)).status !== "legacy-upgrade-ready") throw new Error("Roaming identity unavailable");
-      const status = runLocalStatus({ root });
+      // A session-scoped status reads only the global store, so it stays fast however many project stores exist.
+      const scope = argv[2] !== undefined && argv[2] !== "--json" ? argv[2] : undefined;
+      const status = runLocalStatus({ root, ...(scope === undefined ? {} : { sessionId: scope }) });
       if (jsonOutput) {
         const local = identity ? { role: identity.role, hubMachineId: identity.hubMachineId } : {};
         io.out(`${JSON.stringify({ ...status, ...local, ...(status.enabled ? { code: 0, reason: "status-complete", operationId: "", home: null, epoch: null, repairCommand: null } : {}) })}\n`);

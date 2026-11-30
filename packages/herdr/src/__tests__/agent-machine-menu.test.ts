@@ -163,3 +163,8 @@ test('a rejected host exec is unknown and is not retried', async () => {
   expect(await adapter.run(sessionId, { kind: 'move', machine: box })).toEqual({ kind: 'unknown' });
   expect(exec).toHaveBeenCalledOnce();
 });
+
+test('the menu reads one session status instead of a status of every store', async () => {
+  const h = await readyMenu();
+  expect(h.calls.filter(args => args[2] === 'status')).toEqual([[config.roamCliPath, 'roam', 'status', sessionId, '--json']]);
+});

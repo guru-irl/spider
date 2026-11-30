@@ -16,7 +16,7 @@ import { parseFirstHomeWithheld } from "./first-home-diagnostics";
 import { publicBoxRepairCommand } from "./box-repair-command";
 
 export type PublicControl =
-  | { kind: "status" | "sync" | "doctor" | "enable" | "disable"; machine?: string }
+  | { kind: "status" | "sync" | "doctor" | "enable" | "disable"; machine?: string; session?: string }
   | { kind: "move"; session: string; machine: string }
   | { kind: "stop"; session: string; mode: "graceful" | "hard" }
   | { kind: "start"; session: string }
@@ -50,6 +50,7 @@ export function parsePublicControl(input: readonly string[]): PublicControl | nu
   if (group === "move") return args.length === 3 && plain(command) && plain(a) ? { kind: "move", session: command, machine: a } : null;
   if (group !== "roam") return null;
   if (["status", "enable", "disable"].includes(command) && args.length === 2) return { kind: command as "status" | "enable" | "disable" };
+  if (command === "status" && args.length === 3 && plain(a)) return { kind: "status", session: a };
   if (command === "sync" || command === "doctor") {
     if (args.length === 2) return { kind: command };
     if (args.length === 3 && plain(a)) return { kind: command, machine: a };

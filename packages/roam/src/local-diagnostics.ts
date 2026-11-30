@@ -262,7 +262,7 @@ function openOwned(file: string): Db | undefined {
 }
 
 /** Open stable copies of registered stores; missing sources are never created. */
-function openLocalInventory(input: { root: string }) {
+function openLocalInventory(input: { root: string; projects?: boolean }) {
   if (!isAbsolute(input.root)) throw new Error("The roaming root must be absolute");
   let root = resolve(input.root);
   try { root = realpathSync(root); } catch (error) { if (!missing(error)) throw error; }
@@ -301,7 +301,7 @@ function openLocalInventory(input: { root: string }) {
   try {
     add(join(root, "spider.db"), "global", "global");
     const global = stores.find(store => store.scope === "global")?.db;
-    if (global && Number(global.pragma("user_version")) <= 14) {
+    if (input.projects !== false && global && Number(global.pragma("user_version")) <= 14) {
       const projects = global.prepare("SELECT project_key,db_path,git_common_dir FROM projects ORDER BY project_key").all() as
         { project_key: string; db_path: string; git_common_dir: string | null }[];
       for (const project of projects) {
@@ -856,8 +856,10 @@ function cachedObservation(db: Db, machineId: string, now: number): PeerObservat
 }
 
 /** Read only local, previously observed state; never contact or start a peer. */
-export function runLocalStatus(input: { root: string; now?: number }): RoamStatus {
-  const local = openLocalInventory(input), now = input.now ?? Date.now();
+export function runLocalStatus(input: { root: string; now?: number; sessionId?: string }): RoamStatus {
+  // One session's status needs only the global store; skipping the others avoids a snapshot of every project store.
+  const scoped = input.sessionId !== undefined;
+  const local = openLocalInventory({ root: input.root, projects: !scoped }), now = input.now ?? Date.now();
   let journal: Db | undefined;
   try {
     const severity = localCaptureRequired(local.config) ? "block" : "warning";
@@ -883,7 +885,8 @@ export function runLocalStatus(input: { root: string; now?: number }): RoamStatu
     if (globalDb) {
       const sessions: import("./relocate/session-stop-types").SessionStatus[] = [];
       try {
-        const rows = globalDb.prepare("SELECT session_id FROM session_homes ORDER BY session_id").all() as { session_id: SessionId }[];
+        const rows = (scoped ? globalDb.prepare("SELECT session_id FROM session_homes WHERE session_id=?").all(input.sessionId)
+          : globalDb.prepare("SELECT session_id FROM session_homes ORDER BY session_id").all()) as { session_id: SessionId }[];
         for (const row of rows) try {
           if (readManagedHome(globalDb, row.session_id)) sessions.push(readCachedSessionStatus(globalDb, row.session_id, now));
         } catch {

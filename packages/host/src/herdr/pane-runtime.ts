@@ -3,6 +3,8 @@
 import { presentExistingPane, type ExistingPaneDestination } from '../../../herdr/src/spaces/move.js';
 import { selectRoamArrivalSlot } from '../../../herdr/src/roam-placement.js';
 import { readMovesAwaitingPresentation, reconcileMovePresentations } from './pane-move-presentation.js';
+import { pruneMovePresentationReceipts } from './pane-move-receipts.js';
+import { requestMovePresentation } from '../../../roam/src/relocate/move-presentation-client.js';
 import { samePaneTarget } from '../../../herdr/src/panes/lifecycle.js';
 import { capturePaneHandoff, readPaneHandoff } from './pane-handoff.js';
 import { reconcilePaneRegistrations } from './pane-registration.js';
@@ -440,6 +442,7 @@ export function createPaneRuntime(input: {
     return convertNativePresentation({ presentation: p, destination: target, ...prepared }, openPorts);
   };
   let service: PaneService | null = null;
+  let nextReceiptSweep = 0;
   const createService = () => service ??= createPaneService({ root, store, hc: serviceHc, app, coreAvailable: () => isCoreAvailable(env), clock: Date.now, machines, sourceSelection,
     async releaseLocalSources(excluded, retired) {
       auxiliary?.forgetSources((owner, target) => excluded({ coreId: owner.terminal.coreId, alias: null }) || !!target && excluded(target));
@@ -447,16 +450,23 @@ export function createPaneRuntime(input: {
         await withProcessLock(root, p.id, () => removeWaitingClaim(join(root, 'waiting', `${p.id}.json`)));
       }
     },
-    ...(app ? { moveProgress: (signal: AbortSignal) => readMovesAwaitingPresentation(config.globalRoot, signal) } : {}),
-    async reconcileInventory(inventory, moveSlots, currentSource) {
+    ...(app ? {
+      moveProgress: (signal: AbortSignal) => readMovesAwaitingPresentation(config.globalRoot, signal),
+      moveArrivals: () => requestMovePresentation(config.globalRoot),
+    } : {}),
+    async reconcileInventory(inventory, moveSlots, currentSource, arrivals) {
       if (!app) return;
       await reconcilePaneRegistrations({ store, localCoreId: (await identity()).coreId, rows: inventory.rows,
         nativePlacement: target => app.ownerPlacement(paneAddress(target.terminalId)).catch(() => null) });
-      await reconcileMovePresentations(inventory.rows, { root: config.globalRoot, hc, clock: Date.now, validateTarget, currentSource,
+      const sweepReceipts = Date.now() >= nextReceiptSweep ? async (moves: readonly { moveId: string }[]) => {
+        await pruneMovePresentationReceipts(config.globalRoot, moves, Date.now());
+        nextReceiptSweep = Date.now() + 60 * 60_000;
+      } : undefined;
+      await reconcileMovePresentations(arrivals, inventory.rows, { root: config.globalRoot, hc, clock: Date.now, validateTarget, currentSource, sweepReceipts,
         async presentReady(move, target, operationId, claim) {
           return presentReady(target, operationId, { claim, held: await moveSlots.get(move).catch(() => null) });
         },
-        presented: move => moveSlots.release(move),
+        release: move => moveSlots.release(move),
       });
     },
     async agentSessionEnded(presentation, terminalEnded) {

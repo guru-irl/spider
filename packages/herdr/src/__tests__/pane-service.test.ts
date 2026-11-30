@@ -120,6 +120,26 @@ test('scheduled reconciliation waits for placement acknowledgement before regist
     expect((await f.ports.store.read()).presentations[0]).toMatchObject({ slot: { pane: 'proxy-pane' }, target: { name: 'Registered agent' } });
   } finally { release(); await service.stop(); }
 });
+test('shutdown drains a refresh already waiting on hub progress', async () => {
+  const f = await fixture();
+  let entered!: () => void, release!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const progress = new Promise<void>(resolve => { release = resolve; });
+  const order: string[] = [];
+  f.ports.moveProgress = async () => { entered(); await progress; return []; };
+  f.ports.reconcileInventory = async () => { order.push('reconciled'); };
+  const service = createPaneService(f.ports), refreshing = service.reconcile();
+  try {
+    await started;
+    const stopping = service.stop().then(() => { order.push('stopped'); });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(order).toEqual([]);
+    release();
+    await stopping;
+    expect(order).toEqual(['reconciled', 'stopped']);
+  } finally { release(); await refreshing; await service.stop(); }
+});
+
 test.each(['move', 'open'] as const)('an earlier inventory refresh cannot rewrite a presentation during %s', async op => {
   const f = await fixture(true);
   let releaseInventory!: () => void, inventoryEntered!: () => void, releasePlacement!: () => void, placementEntered!: () => void;

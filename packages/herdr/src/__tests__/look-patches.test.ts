@@ -89,22 +89,21 @@ describe('glass layout', () => {
     expect(findNode(undone, 'sidebar')).toMatchObject({ size: { px: 303 } });
   });
 
-  it.each([true, false])('keeps the bottom spacer with autoHideTabs=%s', autoHideTabs => {
+  it.each([true, false])('puts the pane grid flush against the work edges with autoHideTabs=%s', autoHideTabs => {
     const result = buildGlassLayout(layoutFixture(), { ...names, autoHideTabs });
     const work = findNode(result, 'work')!;
-    expect(work.children).toEqual(expect.arrayContaining([{ id: 'work-foot', type: 'row', size: { px: 6 }, children: [] }]));
-    expect((work.children as { id: string }[]).map(node => node.id)).toEqual(['tabs', 'work-body', 'work-foot']);
-    expect(findNode(result, 'tabs')).toMatchObject({ size: { px: autoHideTabs ? 6 : 36 } });
-    expect(findNode(result, 'work-body')).toMatchObject({ padding: [0, 6], gap: 6 });
+    expect((work.children as { id: string }[]).map(node => node.id)).toEqual(['tabs', 'work-body']);
+    expect(findNode(result, 'tabs')).toMatchObject({ size: { px: autoHideTabs ? 6 : 26 } });
+    expect(findNode(result, 'work-body')).toMatchObject({ padding: 0, gap: 6 });
   });
   it.each([true, false])('stages the tab bar and its resize target with autoHideTabs=%s', async autoHideTabs => {
     const source = JSON.parse(await readFile(new URL('./fixtures/herdr-0.1.18/layouts/main.json', import.meta.url), 'utf8'));
     findNode(source, 'tabs')!.id = 'custom-tabs';
     const tabs = findNode(buildGlassLayout(source, { ...names, release: '0.1.18', autoHideTabs }), 'custom-tabs')!;
-    expect(tabs.size).toEqual({ px: autoHideTabs ? 6 : 36 });
+    expect(tabs.size).toEqual({ px: autoHideTabs ? 6 : 26 });
     expect(tabs.content).toEqual({ mod: 'glass-tabs', props: { autoHideTabs, ...(autoHideTabs ? { autoHideTabsBlock: 'custom-tabs' } : {}) } });
   });
-  it('preserves user-changed frame geometry on upgrade', () => {
+  it('keeps pane gaps and outlines but clears the saved outer inset on upgrade', () => {
     const source = layoutFixture();
     const installed = buildGlassLayout(source, names);
     const pane = (findNode(installed, 'main')!.content as any).pane;
@@ -117,7 +116,7 @@ describe('glass layout', () => {
     expect((findNode(result, 'main')!.content as any).pane).toMatchObject({ gap: 3, radius: 4, border: { width: 2, color: '#222222' }, focus: { width: 2, color: 'accent' } });
     expect(findNode(result, 'main')!.border).toEqual({ width: 2, color: '#222222' });
     expect(findNode(result, 'panel')!.radius).toBe(7);
-    expect(findNode(result, 'work-body')).toMatchObject({ padding: [2, 9], gap: 10 });
+    expect(findNode(result, 'work-body')).toMatchObject({ padding: 0, gap: 10 });
   });
   it('upgrades the former transparent pane borders', () => {
     const source = layoutFixture();
@@ -172,7 +171,7 @@ describe('glass layout', () => {
     const result = buildGlassLayout(layoutFixture(), names);
     const panel = findNode(result, 'panel')!;
     expect(panel).toMatchObject({ radius: 0, border: { width: 1, color: '#38383a' }, padding: 5, background: '#161618f0' });
-    expect(findNode(result, 'work-body')).toMatchObject({ padding: [0, 6], gap: 6 });
+    expect(findNode(result, 'work-body')).toMatchObject({ padding: 0, gap: 6 });
     expect((findNode(result, 'panel-body')!.children as { id: string }[]).map(n => n.id)).toEqual(['files', 'changes', 'spider']);
   });
   it('uses the dashboard web mark for the small Spider tab icon', async () => {

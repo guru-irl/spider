@@ -102,6 +102,7 @@ test.each([
     const [group, ...rest] = source.split('/');
     if (source === toast) return 'spider-toast/main.js';
     if (source === 'agents/children.js') return 'spider-agents/spider-children.js';
+    if (source === 'shared/move-progress.js') return 'spider-agents/shared/move-progress.js';
     if (group === 'machines') return `spider-machine-picker/${rest.join('/')}`;
     if (group === 'agent-machine') return `spider-agent-machine-menu/${rest.join('/')}`;
     if (group === 'shared') return `spider-picker/shared/${rest.join('/')}`;
@@ -109,7 +110,12 @@ test.each([
     return `spider-${group === 'spaces' ? 'spaces' : group}/${rest.join('/')}`;
   };
   expect(sourceJs.length).toBeGreaterThan(10);
-  expect(sourceJs.filter(source => source !== otherToast && !stagedJs.includes(join(mods, target(source))))).toEqual([]);
+  const moveAssets = ['agents/move-rows.js', 'shared/move-progress.js', 'toast/move-progress.js'];
+  const applicable = sourceJs.filter(source => source !== otherToast && (version === '0.1.18' || !moveAssets.includes(source)));
+  expect(applicable.filter(source => !stagedJs.includes(join(mods, target(source))))).toEqual([]);
+  const sharedToast = join(mods, 'spider-toast/shared/move-progress.js');
+  if (version === '0.1.18') expect(await readFile(sharedToast)).toEqual(await readFile(join(assets, 'shared/move-progress.js')));
+  else expect(stagedJs).not.toContain(sharedToast);
   expect(await readFile(join(mods, 'spider-toast/main.js'))).toEqual(await readFile(join(assets, toast)));
   expect(stagedJs).not.toContain(join(mods, 'spider-toast/main-0.1.18.js'));
   expect(await unresolvedImports(mods, stagedJs)).toEqual([]);

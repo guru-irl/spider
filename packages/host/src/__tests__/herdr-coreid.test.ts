@@ -26,7 +26,7 @@ async function until(check: () => Promise<boolean>, description: string, timeout
 
 const mounts: HerdrMount[] = [];
 afterEach(async () => { for (const m of mounts.splice(0)) await m.dispose(); vi.unstubAllEnvs(); vi.restoreAllMocks(); });
-async function fixture(mode: 'fake' | 'hc' = 'fake') {
+async function fixture(mode: 'fake' | 'hc' = 'fake', schedulerDispose: () => void = () => {}) {
   const h = await createHerdrHarness(mode);
   try {
     await h.start();
@@ -69,7 +69,7 @@ async function fixture(mode: 'fake' | 'hc' = 'fake') {
       const mount = mountHerdr(pi as never, { packageRoot: h.root, actionContext: () => ({}), reportError: error => errors.push(error),
         views: { agents: { open() {} }, todos: { handler() {} }, usage: { handler() {} }, memory() {}, loop: { handler() {} } },
         dataSource: { resolveRunDb: () => ({ db: openDbAt(dbPath, 'worktree'), dbPath }), openApprovalDbs: () => ({ global: openDbAt(globalPath, 'global'), repo: null }),
-          readUsage: async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null }), scheduler: { listTriggers: () => [], subscribe: () => () => {} } } }, { coreWatchIntervalMs });
+          readUsage: async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null }), scheduler: { listTriggers: () => [], subscribe: () => schedulerDispose } } }, { coreWatchIntervalMs });
       mounts.push(mount); return mount;
     };
     const start = async () => { for (const hook of [...hooks.get('session_start') ?? []]) await hook({ reason: 'reload' }, ctx); };
@@ -102,6 +102,40 @@ test('a local read does not wait for an in-flight core probe', async () => {
     connection?.end();
     await earlier;
     await new Promise<void>(resolve => gate.close(() => resolve()));
+    for (const m of mounts.splice(0)) await m.dispose();
+    vi.useRealTimers();
+    await f.h.close(); expect(await f.h.remainingOwnedResources()).toEqual([]);
+  }
+}, 60000);
+
+test.each(['guard', 'watch'] as const)('a remote guard reports the retired core when the %s probe fails during teardown', async origin => {
+  const teardownError = new Error('scheduler disposal failed');
+  const f = await fixture('fake', () => { throw teardownError; });
+  const gate = createServer();
+  let connection: Socket | undefined;
+  try {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const m = f.mounted(); await f.start(); expect(m.enabled()).toBe(true);
+    const gatePath = join(f.h.directories.local, 'gate.sock');
+    if (origin === 'watch') {
+      const connected = new Promise<Socket>(resolve => gate.once('connection', resolve));
+      await new Promise<void>((resolve, reject) => { gate.once('error', reject); gate.listen(gatePath, resolve); });
+      await f.h.scenario({ steps: [{ argvPrefix: ['server', 'status'], waitSocket: gatePath,
+        reply: { version: '0.1.16', pid: process.pid, core: { id: 'replacement-core' } } }] });
+      vi.advanceTimersByTime(coreWatchIntervalMs);
+      connection = await connected;
+    } else {
+      await f.h.scenario({ steps: [{ argvPrefix: ['server', 'status'],
+        reply: { version: '0.1.16', pid: process.pid, core: { id: 'replacement-core' } } }] });
+    }
+    const result = m.guard({ toolName: 'spider', input: { on: 'remote.invalid' } });
+    connection?.end(); connection = undefined;
+    expect(await result).toEqual({ block: true, reason: HERDR_NOTICES.retired.text });
+    expect(m.enabled()).toBe(false);
+    expect(f.errors).toContain(teardownError);
+  } finally {
+    connection?.end();
+    if (gate.listening) await new Promise<void>(resolve => gate.close(() => resolve()));
     for (const m of mounts.splice(0)) await m.dispose();
     vi.useRealTimers();
     await f.h.close(); expect(await f.h.remainingOwnedResources()).toEqual([]);

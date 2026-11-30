@@ -256,6 +256,20 @@ describe("relocate adapters", () => {
     await transport.exec(peer,["other","command"],options);
     expect(calls[1]).toEqual({argv:["other","command"],options});
   });
+  it("records timing beside a checkpoint and replays older checkpoints without it", async () => {
+    const file = join(mkdtempSync(join(tmpdir(), "v0-timing-")), "journal.db");
+    const journal = openJournal(file), adapter = createRelocateJournal(journal, hub), first = checkpoint();
+    await adapter.save(first);
+    expect(await createRelocateJournal(openJournal(file), hub).load(first.plan.moveId)).toEqual(first);
+    const second: RelocateCheckpoint = { ...first, completed: ["check", "mark-moving"] };
+    const timing = { startedAt: 1234, endedAt: 1249, elapsedMs: 7.5 };
+    await adapter.save(second, timing);
+    expect(journal.read(first.plan.moveId).filter(row => row.action === "relocate-checkpoint").map(row => row.result)).toEqual([
+      { checkpoint: first }, { checkpoint: second, timing },
+    ]);
+    expect(await createRelocateJournal(openJournal(file), hub).load(first.plan.moveId)).toEqual(second);
+  });
+
   it("journal survives reopen and rejects another plan", async () => {
     const file = join(mkdtempSync(join(tmpdir(),"v0-journal-")),"journal.db");
     const journal = openJournal(file), adapter = createRelocateJournal(journal,hub), value = checkpoint();

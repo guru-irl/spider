@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { presentExistingPane } from '../../../herdr/src/spaces/move.js';
+import { presentExistingPane, type ExistingPaneDestination } from '../../../herdr/src/spaces/move.js';
+import { selectRoamArrivalSlot } from '../../../herdr/src/roam-placement.js';
+import { readMovesAwaitingPresentation, reconcileMovePresentations } from './pane-move-presentation.js';
 import { samePaneTarget } from '../../../herdr/src/panes/lifecycle.js';
 import { capturePaneHandoff, readPaneHandoff } from './pane-handoff.js';
 import { reconcilePaneRegistrations } from './pane-registration.js';
@@ -29,7 +31,7 @@ import { createPaneProxyTty, runPaneProxy, type PaneProxyInput } from '../../../
 import { createPaneService, type PaneService, type PaneSourceExcluded, type PaneSourceSelection, type PrivatePaneInventory } from '../../../herdr/src/panes/service.js';
 import { connectPaneService, servePaneRequests } from '../../../herdr/src/panes/socket.js';
 import { createPanePlacementStore, readPaneBinding } from '../../../herdr/src/panes/store.js';
-import type { PanePlacementStore, MachineChoice, PaneActionOutcome, PaneAgentRow, PanePresentation, PaneServiceRequest, PaneTarget } from '../../../herdr/src/panes/types.js';
+import type { PanePlacementStore, MachineChoice, PaneActionOutcome, PaneAgentRow, PanePresentation, PaneServiceRequest, PaneSlot, PaneTarget } from '../../../herdr/src/panes/types.js';
 import { hash, privateDirectory, readPrivateJson, withProcessLock, writePrivateJson } from '../../../herdr/src/sessions/registry.js';
 import { selectRemoteSessionSlot } from '../../../herdr/src/spaces/remote-placement.js';
 import { createProductionPaneEndpointPorts } from './bin/pane-endpoint.js';
@@ -236,28 +238,36 @@ export function createPaneRuntime(input: {
     findPlaceholder: async operationId => { const rows = await placeholders(operationId); return rows.length === 1 ? rows[0] : null; },
     appCapabilities: capabilities, deferSourceView: async () => false,
   };
-  const reserveExistingSlot = async (slot: import('../../../herdr/src/panes/types.js').PaneSlot, operationId: string): Promise<OwnerPlacement> => {
+  const reserveExistingSlot = async (slot: ExistingPaneDestination, operationId: string): Promise<OwnerPlacement> => {
     const recovered = await openPorts.findPlaceholder(operationId);
     if (recovered) {
-      if (recovered.space !== slot.space || recovered.tab !== slot.tab) throw new HerdrError('placement-mismatch', 'Mac placeholder moved');
+      if (recovered.space !== slot.space || slot.tab !== null && recovered.tab !== slot.tab) throw new HerdrError('placement-mismatch', 'Mac placeholder moved');
       return recovered;
     }
-    const doc = await layout();
-    const space = Array.isArray(doc.spaces) ? doc.spaces.map(object).find(space => space.machine == null && space.id === slot.space) : null;
-    const tab = space && Array.isArray(space.tabs) ? space.tabs.map(object).find(tab => tab.id === slot.tab) : null;
-    const anchor = tab && Array.isArray(tab.panes) ? tab.panes.map(object).find(pane => typeof pane.id === 'string') : null;
-    if (!anchor) throw new HerdrError('destination-unavailable', 'The Mac tab has no observed pane');
-    const reply = await app!.command('pane.split', { pane: anchor.id, direction: 'right', mod: openPorts.placeholderMod, props: { operationId, presentationId: 'existing-' + operationId } });
+    const mod = openPorts.placeholderMod, props = { operationId, presentationId: 'existing-' + operationId };
+    let reply;
+    if (slot.tab === null) reply = await app!.command('tab.new', { space: slot.space, mod, props });
+    else {
+      const doc = await layout();
+      const space = Array.isArray(doc.spaces) ? doc.spaces.map(object).find(space => space.machine == null && space.id === slot.space) : null;
+      const tab = space && Array.isArray(space.tabs) ? space.tabs.map(object).find(tab => tab.id === slot.tab) : null;
+      const anchor = tab && Array.isArray(tab.panes) ? tab.panes.map(object).find(pane => typeof pane.id === 'string') : null;
+      if (!anchor) throw new HerdrError('destination-unavailable', 'The Mac tab has no observed pane');
+      reply = await app!.command('pane.split', { pane: anchor.id, direction: 'right', mod, props });
+    }
     if (reply.error) throw new HerdrError(reply.error.code, reply.error.message);
-    if (!reply.pane) throw new HerdrError('placement-uncertain', 'Mac placeholder allocation is uncertain');
-    const result = { space: slot.space, tab: slot.tab, pane: reply.pane };
+    const tab = slot.tab ?? reply.tab;
+    if (!tab || !reply.pane) throw new HerdrError('placement-uncertain', 'Mac placeholder allocation is uncertain');
+    const result = { space: slot.space, tab, pane: reply.pane };
     if (!await openPorts.verifyPlaceholder(result, operationId)) throw new HerdrError('placeholder-unavailable', 'Mac placeholder identity is unproved');
     return result;
   };
-  const presentInSlot = async (p: PanePresentation, slot: import('../../../herdr/src/panes/types.js').PaneSlot, operationId: string) => {
+  const withFocus = async <T>(effect: () => Promise<T>): Promise<T> => {
     if (config.mode === 'core-only') throw new HerdrError('view-on-mac', 'View on Mac');
-    return withProcessLock(root, `${config.app.home}:${(await identity()).coreId}:focus`, () => presentExistingPane(p, slot, operationId, openPorts, reserveExistingSlot), { timeoutMs: 20000 });
+    return withProcessLock(root, `${config.app.home}:${(await identity()).coreId}:focus`, effect, { timeoutMs: 20000 });
   };
+  const presentInSlot = (p: PanePresentation, slot: ExistingPaneDestination, operationId: string) =>
+    withFocus(() => presentExistingPane(p, slot, operationId, openPorts, reserveExistingSlot));
   const removeWaitingClaim = (path: string) => unlink(path).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; });
   const withWaitingClaim = async <T>(kind: 'subagent' | 'console', id: RunId | ConsoleId, owner: Owner, work: (operationId: string, path: string, inspect: () => Promise<TerminalHandle | 'absent'>) => Promise<T>): Promise<T> => {
     const operationId = 'aux-' + hash(JSON.stringify([kind, id, owner.sessionId, owner.generation]));
@@ -369,6 +379,63 @@ export function createPaneRuntime(input: {
     renew: async (key, leases) => { const machine = await findMachine(key); await request({ ...machine, coreId: machine.coreId! }, { version: 1, op: 'renew-viewers', leases }); },
     stop: async (key, leaseId) => { const machine = await findMachine(key); await request({ ...machine, coreId: machine.coreId! }, { version: 1, op: 'stop-viewer', leaseId }); },
   }) : null;
+  // A v0 arrival is authorized inside this process by the hub proof, not by extra fields on the pane socket.
+  const presentReady = async (target: PaneTarget, operationId: string,
+    from: { presentation: PanePresentation } | { claim(): Promise<boolean>; held: PaneSlot | null }): Promise<PaneActionOutcome> => {
+    if (!app) return refused('view-on-mac');
+    if ('claim' in from) return withFocus(async () => {
+      const { sessionId, homeEpoch } = target;
+      if (!sessionId || homeEpoch === null) return refused('readiness-unverified');
+      const state = await store.read();
+      const forSession = (item: PanePresentation) => item.role === 'agent' && item.target.sessionId === sessionId && item.visibility !== 'ended';
+      const matches = state.presentations.filter(forSession);
+      if (matches.length > 1) return refused('presentation-ambiguous');
+      const previous = matches[0] ?? null;
+      const same = previous && samePaneTarget(previous.target, target);
+      if (previous?.visibility === 'closing' || same && previous.visibility === 'parked' ||
+          previous && !same && previous.target.homeEpoch !== null && previous.target.homeEpoch >= homeEpoch) return refused('stale-presentation');
+      const slot = selectRoamArrivalSlot(state, sessionId, previous, await app.listSpaces(), await app.focusedPane(), from.held);
+      if (!slot) return refused('destination-unavailable');
+      const native = target.coreId === (await identity()).coreId;
+      if (!await from.claim()) return refused('stale-move');
+      let binding = same ? previous : null;
+      if (!binding) {
+        const next: PanePresentation = { id: operationId, revision: 1, mode: native ? 'native' : 'proxy', role: 'agent', target, proxy: null, slot: null,
+          visibility: 'visible', launch: native ? 'acknowledged' : 'none', closeOperationId: null, conversion: null };
+        await store.update(current => {
+          const live = current.presentations.filter(forSession);
+          if (live.length !== matches.length || previous && (live[0]?.id !== previous.id || live[0].revision !== previous.revision))
+            throw new HerdrError('stale-presentation', 'Presentation changed');
+          // Retire only the old Mac binding. This does not close or stop the execution target.
+          return { ...current, presentations: [...current.presentations.map(item => item.id === previous?.id
+            ? { ...item, visibility: 'ended' as const, revision: item.revision + 1, conversion: null } : item), next] };
+        });
+        binding = next;
+      }
+      const presentation = await presentExistingPane(binding, slot, operationId, openPorts, reserveExistingSlot);
+      return { status: 'complete', reason: native ? 'native-presented' : 'proxy-presented', presentation };
+    });
+    const { presentation: p } = from;
+    let prepared = await readPaneHandoff(root, p) ?? (p.conversion?.state === 'waiting-readiness' && samePaneTarget(p.target, target) ? { source: p.conversion.source, sourceFocused: p.conversion.sourceFocused } : null);
+    if (!prepared && !p.slot && !p.proxy) prepared = { source: null, sourceFocused: false };
+    if (!prepared && !samePaneTarget(p.target, target)) {
+      let source: OwnerPlacement | null = null, sourceFocused = false;
+      if (p.visibility !== 'parked') {
+        const display = p.mode === 'native' ? paneAddress(p.target.terminalId) : p.proxy;
+        try {
+          source = display ? await app.ownerPlacement(display) : null;
+          if (!source || !p.slot || source.space !== p.slot.space || source.tab !== p.slot.tab || source.pane !== p.slot.pane) return { status: 'pending', reason: 'source-view-unavailable', presentation: p };
+          const focused = await app.focusedPane();
+          sourceFocused = focused?.space === source.space && focused.tab === source.tab && focused.pane === source.pane;
+        } catch {
+          return { status: 'pending', reason: 'app-unavailable', presentation: p };
+        }
+      }
+      prepared = { source, sourceFocused };
+    }
+    if (!prepared) return { status: samePaneTarget(p.target, target) ? 'refused' : 'pending', reason: 'handoff-not-prepared', presentation: p };
+    return convertNativePresentation({ presentation: p, destination: target, ...prepared }, openPorts);
+  };
   let service: PaneService | null = null;
   const createService = () => service ??= createPaneService({ root, store, hc: serviceHc, app, coreAvailable: () => isCoreAvailable(env), clock: Date.now, machines, sourceSelection,
     async releaseLocalSources(excluded, retired) {
@@ -377,7 +444,18 @@ export function createPaneRuntime(input: {
         await withProcessLock(root, p.id, () => removeWaitingClaim(join(root, 'waiting', `${p.id}.json`)));
       }
     },
-    reconcileInventory: async inventory => { if (app) await reconcilePaneRegistrations({ store, localCoreId: (await identity()).coreId, rows: inventory.rows, nativePlacement: target => app.ownerPlacement(paneAddress(target.terminalId)).catch(() => null) }); },
+    ...(app ? { moveProgress: (signal: AbortSignal) => readMovesAwaitingPresentation(config.globalRoot, signal) } : {}),
+    async reconcileInventory(inventory, moveSlots) {
+      if (!app) return;
+      await reconcilePaneRegistrations({ store, localCoreId: (await identity()).coreId, rows: inventory.rows,
+        nativePlacement: target => app.ownerPlacement(paneAddress(target.terminalId)).catch(() => null) });
+      await reconcileMovePresentations(inventory.rows, { root: config.globalRoot, hc, clock: Date.now, validateTarget,
+        async presentReady(move, target, operationId, claim) {
+          return presentReady(target, operationId, { claim, held: await moveSlots.get(move).catch(() => null) });
+        },
+        presented: move => moveSlots.release(move),
+      });
+    },
     async agentSessionEnded(presentation, terminalEnded) {
       const target = presentation.target;
       if (!target.sessionId || !target.generation) return terminalEnded;
@@ -474,27 +552,7 @@ export function createPaneRuntime(input: {
         const created = p; await store.update(s => ({ ...s, presentations: [...s.presentations, created] }));
       }
       if (!p) return refused('stale-presentation');
-      if (value.op === 'present-ready') {
-        let prepared = await readPaneHandoff(root, p) ?? (p.conversion?.state === 'waiting-readiness' && samePaneTarget(p.target, value.target) ? { source: p.conversion.source, sourceFocused: p.conversion.sourceFocused } : null);
-        if (!prepared && !p.slot && !p.proxy) prepared = { source: null, sourceFocused: false };
-        if (!prepared && !samePaneTarget(p.target, value.target)) {
-          let source: OwnerPlacement | null = null, sourceFocused = false;
-          if (p.visibility !== 'parked') {
-            const display = p.mode === 'native' ? paneAddress(p.target.terminalId) : p.proxy;
-            try {
-              source = display ? await app.ownerPlacement(display) : null;
-              if (!source || !p.slot || source.space !== p.slot.space || source.tab !== p.slot.tab || source.pane !== p.slot.pane) return { status: 'pending', reason: 'source-view-unavailable', presentation: p };
-              const focused = await app.focusedPane();
-              sourceFocused = focused?.space === source.space && focused.tab === source.tab && focused.pane === source.pane;
-            } catch {
-              return { status: 'pending', reason: 'app-unavailable', presentation: p };
-            }
-          }
-          prepared = { source, sourceFocused };
-        }
-        if (!prepared) return { status: samePaneTarget(p.target, value.target) ? 'refused' : 'pending', reason: 'handoff-not-prepared', presentation: p };
-        return convertNativePresentation({ presentation: p, destination: value.target, ...prepared }, openPorts);
-      }
+      if (value.op === 'present-ready') return presentReady(value.target, value.operationId, { presentation: p });
       if (value.op === 'prepare-handoff') {
         const display = p.mode === 'native' ? paneAddress(p.target.terminalId) : p.proxy;
         let source: OwnerPlacement | null = p.visibility !== 'parked' && p.slot?.pane ? { ...p.slot, pane: p.slot.pane } : null;

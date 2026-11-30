@@ -82,9 +82,11 @@ export const isMoveProgress = v => exactShape(v, {
   step: optional(moveCode), stepStartedAt: optional(count), completedPhases: moveSet(movePhases), elapsedMs: nullable(moveDuration),
   expectedDurationMs: optional(v => moveDuration(v) && v > 0), estimateSampleCount: optional(count),
   outcome: nullable(one(['relocated', 'undone', 'failed'])), finishedAt: optional(count), reasonCode: optional(moveCode),
+  presentation: optional(v => exactShape(v, { state: one(['failed']), reasonCode: one(['presentation-failed']), message: boundedLine(224) })),
   availability: v => exactShape(v, { state: one(['unknown']) }) || exactShape(v, { state: one(['running', 'stopped']), machineLabel: moveLabel, homeEpoch: count }),
   recoveryActions: optional(moveSet(['retry-same-route', 'undo-to-source'])),
-}) && (v.step === undefined) === (v.stepStartedAt === undefined) && (v.outcome === null) === (v.finishedAt === undefined);
+}) && (v.step === undefined) === (v.stepStartedAt === undefined) && (v.outcome === null) === (v.finishedAt === undefined) &&
+  (v.presentation === undefined || v.state === 'settled' && v.outcome === 'relocated' && v.availability.state === 'running');
 const moveCollection = value => {
   if (!obj(value)) return null;
   const rows = Object.entries(value);

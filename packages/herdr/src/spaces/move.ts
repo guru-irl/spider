@@ -57,15 +57,17 @@ export async function moveOwnedSession(owner: { sessionId: string; terminal: Ter
   await withProcessLock(ports.placementRoot, `${ports.appIdentity ?? 'app'}:${owner.coreId}:focus`, perform, { timeoutMs: 20000, signal: ports.signal });
 }
 
+export type ExistingPaneDestination = Omit<PaneSlot, 'tab'> & { tab: PaneSlot['tab'] | null };
+
 /** The execution target is never a placement address unless it is on this Mac. */
-export async function presentExistingPane(presentation: PanePresentation, slot: PaneSlot, operationId: string, ports: PaneOpenPorts,
-  reserve: (slot: PaneSlot, operationId: string) => Promise<OwnerPlacement>): Promise<PanePresentation> {
+export async function presentExistingPane<T extends ExistingPaneDestination>(presentation: PanePresentation, slot: T, operationId: string, ports: PaneOpenPorts,
+  reserve: (slot: T, operationId: string) => Promise<OwnerPlacement>): Promise<PanePresentation> {
   const app = ports.app;
   if (!app) throw new HerdrError('view-on-mac', 'View on Mac');
   const current = (await ports.store.read()).presentations.find(p => p.id === presentation.id);
   if (!current || current.revision !== presentation.revision || current.visibility === 'closing' || current.visibility === 'ended') throw new HerdrError('stale-presentation', 'Presentation changed');
   const spaces = await app.listSpaces?.();
-  if (!spaces?.some(space => space.machine === null && space.id === slot.space && space.tabs.some(tab => tab.id === slot.tab))) throw new HerdrError('destination-unavailable', 'The Mac tab is unavailable');
+  if (!spaces?.some(space => space.machine === null && space.id === slot.space && (slot.tab === null || space.tabs.some(tab => tab.id === slot.tab)))) throw new HerdrError('destination-unavailable', 'The Mac tab is unavailable');
   const local = await ports.hc.identity();
   if (presentation.mode === 'native' && presentation.target.coreId !== local.coreId) throw new HerdrError('core-mismatch', 'Native display is not on this Mac');
   let selected = presentation;
@@ -104,7 +106,7 @@ export async function presentExistingPane(presentation: PanePresentation, slot: 
   if (display?.includes('/')) throw new HerdrError('display-unavailable', 'Mac display is unavailable');
   const observe = () => display ? app.ownerPlacement(display).catch(error => { if (error instanceof HerdrError && error.code === 'owner-unplaced') return null; throw error; }) : Promise.resolve(null);
   const previous = await observe();
-  const sameTab = previous?.space === slot.space && previous.tab === slot.tab;
+  const sameTab = previous?.space === slot.space && (slot.tab === null || previous.tab === slot.tab);
   const placeholder = sameTab ? previous! : await reserve(slot, operationId);
   if (!sameTab && !await ports.verifyPlaceholder(placeholder, operationId)) throw new HerdrError('placeholder-unavailable', 'Mac placeholder identity is unproved');
   await update({ slot: placeholder, visibility: 'visible', ...(selected.mode === 'proxy' ? { proxy: display, ...(launch ? { launch: 'claimed' as const } : {}) } : {}) });
@@ -140,7 +142,7 @@ export async function presentExistingPane(presentation: PanePresentation, slot: 
       await command('terminal.keep', { terminal: display, place: 'right' });
     }
     const actual = await ports.awaitPresented(display, selected.target, selected.slot!);
-    if (actual.space !== slot.space || actual.tab !== slot.tab) throw new HerdrError('placement-mismatch', 'Native pane appeared outside its Mac tab');
+    if (actual.space !== placeholder.space || actual.tab !== placeholder.tab) throw new HerdrError('placement-mismatch', 'Native pane appeared outside its Mac tab');
     if (!sameTab && actual.pane !== placeholder.pane && await ports.verifyPlaceholder(placeholder, operationId)) await command('pane.close', { pane: placeholder.pane });
     await update({ slot: actual, launch: 'acknowledged' });
   }

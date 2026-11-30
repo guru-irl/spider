@@ -271,6 +271,7 @@ export async function openRunView(input: {
 export interface HostHerdrOptions {
   packageRoot: string;
   views: HostViewOptions;
+  notificationScreens?: { openStatus(): void; openDecisions(): void };
   actionContext(ctx: ExtensionContext): unknown;
   killAction?(ctx: ExtensionContext, id: string): Promise<unknown>;
   readConfig?(ctx: ExtensionContext): Promise<HerdrConfig | null>;

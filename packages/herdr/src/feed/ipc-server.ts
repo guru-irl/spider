@@ -28,6 +28,8 @@ export interface SessionEndpointPorts {
   subscribeRun(runId: RunId, cursor: RunCursor | null, emit: (frame: RunViewFrame) => void, options?: { view: number }): Disposable | Promise<Disposable>;
   steerRun(runId: RunId, text: string): SteerReply | Promise<SteerReply>;
   openView(view: ViewName): void | Promise<void>;
+  openStatus?(): void;
+  openDecisions?(): void;
   openSession?(destination: Destination, signal?: AbortSignal, options?: { returnFocus?: OwnerPlacement; backgroundKeep?: boolean }): Promise<TerminalAddress | null>;
   openRun(runId: RunId, signal?: AbortSignal): TerminalAddress | null | Promise<TerminalAddress | null>;
   killRun?(runId: RunId): void | Promise<void>;
@@ -91,7 +93,7 @@ export async function startSessionEndpoint(owner: Owner, ports: SessionEndpointP
         if (value && typeof value === 'object' && 'request' in value) {
           const request = value.request;
           if (request && typeof request === 'object' && 'op' in request) {
-            if (!['ping', 'openView', 'openSession', 'cancelOpen', 'openRun', 'killRun', 'moveRun', 'moveSession', 'killSession', 'openJob', 'killJob', 'moveJob', 'steerRun', 'subscribeRun'].includes(String(request.op))) return fail('unknown-op');
+            if (!['ping', 'openView', 'openStatus', 'openDecisions', 'openSession', 'cancelOpen', 'openRun', 'killRun', 'moveRun', 'moveSession', 'killSession', 'openJob', 'killJob', 'moveJob', 'steerRun', 'subscribeRun'].includes(String(request.op))) return fail('unknown-op');
             if ('text' in request && typeof request.text === 'string' && Buffer.byteLength(request.text) > MAX_STEER_BYTES) return fail('too-large');
           }
         }
@@ -121,6 +123,13 @@ export async function startSessionEndpoint(owner: Owner, ports: SessionEndpointP
             return status === null ? fail('status-instance-unavailable') : sendReply({ ok: true, op: 'ping', status });
           }
           case 'openView': await ports.openView(request.view); return sendReply({ ok: true, op: 'openView' });
+          case 'openStatus':
+          case 'openDecisions': {
+            const open = ports[request.op];
+            if (!open) return fail('unavailable');
+            open();
+            return sendReply({ ok: true, op: request.op });
+          }
           case 'openSession': {
             if (!ports.openSession) return fail('unavailable');
             const sameTerminal = () => {

@@ -214,6 +214,8 @@ function ipcRequest(value) {
   if (!ipcObject(value) || !ipcString(value.generation)) return false;
   switch (value.op) {
     case 'ping': return true;
+    case 'openStatus':
+    case 'openDecisions':
     case 'killSession': return Object.keys(value).every(key => key === 'op' || key === 'generation');
     case 'openView': return ipcOne(value.view, ['agents', 'todos', 'usage', 'memory', 'triggers']);
     case 'cancelOpen': return Object.keys(value).every(key => ['op', 'generation', 'requestId'].includes(key)) && ipcRequestId(value.requestId);
@@ -299,6 +301,8 @@ function ipcReply(value) {
     case 'ping': return ipcObject(value.status)
       && (value.status.native === null || ipcOne(value.status.native, ['idle', 'working', 'blocked', 'done', 'error']))
       && (value.status.effective === null || ipcOne(value.status.effective, ['idle', 'working', 'blocked', 'done', 'error']));
+    case 'openStatus':
+    case 'openDecisions': return Object.keys(value).every(key => key === 'ok' || key === 'op');
     case 'openView':
     case 'cancelOpen':
     case 'killRun':

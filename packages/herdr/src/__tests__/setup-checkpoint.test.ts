@@ -432,7 +432,9 @@ test('one checkpoint blob serves several intents with identical content', async 
 test('failed intent recording waits for a started peer and leaves the checkpoint unpublished', async () => {
   const parent = resolve('.spider/scratch/checkpoint-fixtures'); await fs.mkdir(parent, { recursive: true });
   const root = await fs.mkdtemp(join(parent, 'proof-')); roots.push(root);
-  const gate = Promise.withResolvers<void>(), entered = Promise.withResolvers<void>();
+  let release!: () => void, markEntered!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const entered = new Promise<void>(resolve => { markEntered = resolve; });
   let attempt: Promise<unknown> | undefined;
   try {
     const files = ['first', 'second'].map(path => ({ path: join(root, path), bytes: Buffer.from(path), expected: null }));
@@ -443,15 +445,15 @@ test('failed intent recording waits for a started peer and leaves the checkpoint
     await fs.writeFile(backup(files[0]!), 'corrupt', { mode: 0o600 });
     await fs.writeFile(backup(files[1]!), files[1]!.bytes, { mode: 0o600 });
     vi.mocked(fs.readFile).mockImplementation((async (...args: Parameters<typeof real.readFile>) => {
-      if (args[0] === backup(files[1]!)) { entered.resolve(); await gate.promise; }
+      if (args[0] === backup(files[1]!)) { markEntered(); await gate; }
       return real.readFile(...args);
     }) as typeof fs.readFile);
     attempt = recordCheckpointIntents(root, checkpoint, files, await readJournal(root)).catch(error => error);
-    expect(await Promise.race([entered.promise.then(() => 'peer started'), attempt.then(() => 'finished'), delay(5000, 'not started', { ref: false })])).toBe('peer started');
+    expect(await Promise.race([entered.then(() => 'peer started'), attempt.then(() => 'finished'), delay(5000, 'not started', { ref: false })])).toBe('peer started');
     expect(await Promise.race([attempt.then(() => 'finished'), delay(150, 'waiting')])).toBe('waiting');
-    gate.resolve();
+    release();
     expect(await attempt).toMatchObject({ code: 'backup-verification-failed' });
     expect(checkpoint.runs[0]!.planned).toEqual([]);
     expect(await fs.readFile(saved)).toEqual(before);
-  } finally { gate.resolve(); await attempt; }
+  } finally { release(); await attempt; }
 });

@@ -188,6 +188,7 @@ export function safeControlOutcome(result: Outcome<unknown> & { refusal?: unknow
     const command = publicBoxRepairCommand(value);
     return command === "See docs/guide/roaming-upgrade.md" || moveCause === "move-workspace-unmapped" && command === "spider roam repo map <repo> <path>" || /^spider roam (?:doctor|upgrade|forget|disable|enable)(?: [A-Za-z0-9._-]+)?$/.test(command) ||
       /^spider roam upgrade [A-Za-z0-9._-]+ --operation-id [A-Za-z0-9._-]+$/.test(command) ||
+      /^spider roam upgrade [A-Za-z0-9._-]+ --replace-core-pin$/.test(command) ||
       result.reason === "destination-permissions-unsafe" && isPermissionRepairCommand(command) ? command : null;
   };
   const repair = safeRepair(result.repairCommand);

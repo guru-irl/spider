@@ -390,6 +390,13 @@ it.each(["core-pin-changed", "core-pin-in-use"])("explains how to replace a %s p
   expect(errors).toMatch(/finish or undo.*move.*move homes off.*spider roam disable.*hub.*locally on.*box.*legacy.*old-release.*docs\/guide\/roaming-upgrade\.md#stop-an-owned-legacy-supervisor.*--replace-core-pin.*same authentication options.*spider roam enable locally on box-1\.invalid/is);
   expect(errors).toContain("spider roam upgrade box-1.invalid --replace-core-pin");
   expect(errors).not.toContain("spider roam provision");
+
+  const upgrade = ["roam", "upgrade", ...args.slice(2), ...(reason === "core-pin-in-use" ? ["--replace-core-pin"] : []), "--json"];
+  let output = "";
+  expect(await main(upgrade, { out(text) { output += text; }, err() {} })).toBe(3);
+  expect(JSON.parse(output)).toMatchObject({ code: 3, reason,
+    repairCommand: reason === "core-pin-changed" ? "spider roam upgrade box-1.invalid --replace-core-pin" : null,
+  });
 });
 
 it("directs an unreadable hub pin check to doctor", async () => {

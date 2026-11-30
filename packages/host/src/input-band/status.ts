@@ -8,7 +8,7 @@ import type { InputBandHost } from "./index.js";
 type Details = { label?: string; percent?: number; trigger?: CompactionStatusState["current"] };
 const PATCH = Symbol.for("spider.status.moon");
 type Options = { theme: () => Theme; iconStyle: () => IconStyle; details?: () => Details };
-type Slot = { options?: Options; installed?: true; decorate?: (mode: Mode, indicator: Indicator, options: Options) => void };
+type Slot = { options?: Options; installed?: true; active?: { options: Options; decorate: (mode: Mode, indicator: Indicator, options: Options) => void } };
 type Indicator = {
   kind?: unknown; message?: unknown; render?: Component["render"]; getRenderedIndicator?: () => string;
   setIndicator?: (options: { frames: string[]; intervalMs: number }) => void;
@@ -105,7 +105,7 @@ function decorateCompaction(indicator: Indicator, options: Options, slot: Slot):
   };
   box.addChild(content);
   indicator.render = width => {
-    if (slot.options !== options) return original.call(indicator, width);
+    if (slot.active?.options !== options) return original.call(indicator, width);
     try { return box.render(width); } catch { return original.call(indicator, width); }
   };
 }
@@ -113,22 +113,21 @@ function decorateCompaction(indicator: Indicator, options: Options, slot: Slot):
 export function installMoonStatus(host: InputBandHost, theme: () => Theme, iconStyle: () => IconStyle, details?: () => Details): () => void {
   const prototype = host.InteractiveMode?.prototype as unknown as Mode | undefined;
   if (!prototype || typeof prototype.showStatusIndicator !== "function") return () => {};
-  const hadPatch = Object.hasOwn(prototype, PATCH);
-  if (!hadPatch) Object.defineProperty(prototype, PATCH, { value: {} });
+  if (!Object.hasOwn(prototype, PATCH)) Object.defineProperty(prototype, PATCH, { value: {} });
   const slot = prototype[PATCH]!;
   if (!slot.installed) {
     const show = prototype.showStatusIndicator;
+    // The retired wrapper reads options; leave it inactive across reactivation.
+    slot.options = undefined;
     prototype.showStatusIndicator = function (indicator) {
-      const options = slot.options;
-      if (hadPatch) slot.options = undefined;
-      try { show.call(this, indicator); }
-      finally { if (hadPatch) slot.options = options; }
-      if (options) slot.decorate?.(this, indicator, options);
+      show.call(this, indicator);
+      const active = slot.active;
+      if (active) active.decorate(this, indicator, active.options);
     };
     slot.installed = true;
   }
   const options = { theme, iconStyle, details };
-  slot.decorate = (mode, indicator, options) => {
+  const active: NonNullable<Slot["active"]> = { options, decorate: (mode, indicator, options) => {
     if (!indicator || typeof indicator.setIndicator !== "function" ||
         (indicator.kind !== "compaction" && indicator.kind !== "branchSummary" && indicator.kind !== "retry")) return;
     try {
@@ -140,7 +139,7 @@ export function installMoonStatus(host: InputBandHost, theme: () => Theme, iconS
         decorateCompaction(indicator, options, slot);
       }
     } catch { /* An unsupported host keeps Pi's own indicator. */ }
-  };
-  slot.options = options;
-  return () => { if (slot.options === options) slot.options = undefined; };
+  } };
+  slot.active = active;
+  return () => { if (slot.active === active) slot.active = undefined; };
 }

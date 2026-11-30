@@ -46,7 +46,7 @@ async function processFixture() {
 let fixtureNumber = 0;
 const ensureAgentConsole = async (request: AgentConsoleLaunch, hc: HcClient, env: Readonly<NodeJS.ProcessEnv>) => {
   const store = await retainAgentConsole(request, hc, env); if (!store) return null;
-  return openAgentConsoleView({ ...request, job: undefined, displayLeaseFile: '/fixture/display-lease.json' }, hc, env);
+  return openAgentConsoleView({ ...request, job: undefined, displayLeaseFile: '/fixture/display-lease.json' }, { ...hc, publishViewLease: hc.fileWrite }, env);
 };
 
 async function fixture(real = false) {

@@ -2,9 +2,9 @@
 // Copyright (c) 2026 Gurupungav Narayanan
 import { expect, test } from 'vitest';
 import { join } from 'node:path';
-import { ensureAgentConsole, openAgentConsoleView, type AgentConsoleLaunch } from '../remote/console.js';
+import { ensureAgentConsole, openAgentConsoleView, type AgentConsoleLaunch, type ConsoleViewClient } from '../remote/console.js';
 import { parseRuntimePublication } from '../remote/runtime.js';
-import type { CoreId, HcClient, HcRunRequest, JobHandle, MachineName, Owner, TerminalAddress, TerminalSummary } from '../contracts.js';
+import type { CoreId, HcRunRequest, JobHandle, MachineName, Owner, TerminalAddress, TerminalSummary } from '../contracts.js';
 
 type Operation = ['get' | 'kill' | 'rm' | 'run', TerminalAddress];
 
@@ -19,7 +19,7 @@ function fixture() {
   const operations: Operation[] = [], launches: HcRunRequest[] = [], errors: unknown[] = [];
   let afterSnapshot: (() => void) | undefined, removeFailure: Error | undefined;
   const missing = () => Object.assign(new Error('missing'), { code: 'not_found' });
-  const hc: HcClient = {
+  const hc: ConsoleViewClient = {
     identity: async () => ({ coreId: core, socket: '/fixture/console.sock', sessionNamespace: 'fixture' }),
     caller: async () => { throw new Error('No caller lookup'); },
     machines: async () => [{ id: core, name: on, aliases: [], state: 'connected', sessionNamespace: 'fixture', runtime: null }],
@@ -44,6 +44,7 @@ function fixture() {
     read: async () => '', setLabels: async () => { throw new Error('Unexpected label write'); },
     fileRead: async (_on, file) => { const value = files.get(file); if (!value) throw Object.assign(new Error('missing'), { code: 'ENOENT' }); return value; },
     fileWrite: async (_on, file, bytes) => { files.set(file, bytes); },
+    publishViewLease: async (_on, file, bytes) => { files.set(file, bytes); },
     events: () => ({ ready: Promise.resolve(), lookup: async address => terminals.get(address) ?? null,
       subscribe: listener => {
         const snapshot = [...terminals.values()].map(terminal => ({ ...terminal, labels: { ...terminal.labels } }));

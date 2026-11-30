@@ -44,7 +44,7 @@ it("runs the new status renderer after reinstalling under the same key", async (
 it("replaces a status wrapper already installed by the previous release", () => {
   vi.useFakeTimers();
   class Mode extends InteractiveMode {}
-  const prototype = Mode.prototype;
+  const prototype = Mode.prototype as unknown as { showStatusIndicator(indicator: Loader): void };
   const native = prototype.showStatusIndicator;
   const slot: { options?: object } = {};
   Object.defineProperty(prototype, Symbol.for("spider.status.moon"), { value: slot });
@@ -64,6 +64,33 @@ it("replaces a status wrapper already installed by the previous release", () => 
   } finally { stop(); indicator.stop(); vi.clearAllTimers(); vi.useRealTimers(); }
 });
 
+it("keeps a newer activation when it replaces a legacy wrapper during status dispatch", () => {
+  vi.useFakeTimers();
+  class Mode extends InteractiveMode {}
+  const prototype = Mode.prototype as unknown as { showStatusIndicator(indicator: Loader): void };
+  const native = prototype.showStatusIndicator;
+  const slot: { options?: object } = {};
+  Object.defineProperty(prototype, Symbol.for("spider.status.moon"), { value: slot });
+  let reactivate: (() => void) | undefined;
+  prototype.showStatusIndicator = function (indicator) {
+    reactivate?.();
+    native.call(this, indicator);
+    if (slot.options) indicator.setIndicator({ frames: ["OLD"], intervalMs: 100 });
+  };
+  const host = { InteractiveMode: Mode } as InputBandHost;
+  const view = Object.assign(Object.create(prototype), {
+    defaultEditor: { setWorkingStatusIndicator() {} }, editor: {}, statusContainer: new Container(),
+  });
+  const indicator = Object.assign(new Loader({ requestRender() {} } as any, (s: string) => s, (s: string) => s, "Status"), { kind: "retry", dispose() { this.stop(); } });
+  const first = installMoonStatus(host, () => theme, () => "text");
+  let next: (() => void) | undefined;
+  reactivate = () => { reactivate = undefined; first(); next = installMoonStatus(host, () => theme, () => "nerd"); };
+  try {
+    view.showStatusIndicator(indicator);
+    expect(stripTerminalSequences(view.statusContainer.render(40).join("\n"))).toContain("\uE3E3 Status");
+  } finally { next?.(); first(); indicator.stop(); vi.clearAllTimers(); vi.useRealTimers(); }
+});
+
 it("keeps one wrapper after 20 activations and restores Pi's spinner", () => {
   vi.useFakeTimers();
   class Mode extends InteractiveMode {}
@@ -71,11 +98,12 @@ it("keeps one wrapper after 20 activations and restores Pi's spinner", () => {
   const view = Object.assign(Object.create(Mode.prototype), {
     defaultEditor: { setWorkingStatusIndicator() {} }, editor: {}, statusContainer: new Container(),
   });
-  let wrapped: typeof Mode.prototype.showStatusIndicator | undefined;
+  const prototype = Mode.prototype as unknown as { showStatusIndicator(indicator: Loader): void };
+  let wrapped: typeof prototype.showStatusIndicator | undefined;
   for (let i = 0; i < 20; i++) {
     const stop = installMoonStatus(host, () => theme, () => "text");
-    wrapped ??= Mode.prototype.showStatusIndicator;
-    expect(Mode.prototype.showStatusIndicator).toBe(wrapped);
+    wrapped ??= prototype.showStatusIndicator;
+    expect(prototype.showStatusIndicator).toBe(wrapped);
     stop();
   }
   const indicator = Object.assign(new Loader({ requestRender() {} } as any, (s: string) => s, (s: string) => s, "Status"), { kind: "retry", dispose() { this.stop(); } });

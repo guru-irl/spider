@@ -1135,8 +1135,8 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   const embeddings = new HostEmbeddingRuntime(() => currentContext, resolveEmbedder, { admitted: ordinaryWorkAllowed, enabled: project => embeddingDrainEnabled(path.dirname(project.dbPath)) });
   // Fence embedding writes before later shutdown hooks await other background work.
   pi.on("session_shutdown", async () => {
-    await embeddings.stop();
-    intercomSessionNames?.dispose();
+    try { await embeddings.stop(); }
+    finally { intercomSessionNames?.dispose(); }
   });
   const routingDbs = new Map<string, Db>();
   const routingProject = () => resolveProject(cwdOf(currentContext) ?? process.cwd(), {

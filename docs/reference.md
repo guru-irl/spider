@@ -245,7 +245,7 @@ Common defaults include `organism.enabled:true`, `subagents.childMode:"rpc"`, an
 - `counterweight`: Hinge drops, swings, and settles on its thread.
 - `weave`: the white web grows from its center, then a purple spider appears there.
 
-The animation appears to the right of the intro text, or below it in narrow terminals. With reduced motion, the header shows the selected animation's final frame immediately.
+The `spin` and `weave` animations appear to the right of the intro text when the terminal is at least 58 columns wide. **Loaded resources** follows the commands whether or not the web fits. The counterweight animation can appear below the text on narrower terminals. With reduced motion, the header shows the selected animation's final frame immediately.
 
 `ui.updateNotice` controls update notices in the startup header. `intro` (default) puts pi version and package updates below **Loaded resources** instead of in the transcript. `off` hides both notices without stopping the checks. The setting applies the next time Spider mounts the header. If the header is unavailable or Spider does not recognize pi's notification method, pi keeps its stock notice.
 

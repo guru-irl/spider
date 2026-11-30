@@ -64,7 +64,8 @@ const ARTWORK: Record<IntroStyle, IntroArt> = {
 
 function renderBody(width: number, theme: IntroTheme, facts: StartupFacts, art: IntroArt, pose: number): string[] {
   const wide = width >= 108, beside = width >= 58;
-  const rig = wide ? 40 : width >= 74 ? 30 : width >= 27 ? 25 : 0;
+  const web = art === SPIN || art === WEAVE;
+  const rig = wide ? 40 : width >= 74 ? 30 : beside || (!web && width >= 27) ? 25 : 0;
   const textLeft = 1, gap = width >= 74 ? 3 : 2;
   const right = width - (wide ? 4 : width > 4 ? 2 : 0);
   const rigLeft = beside ? right - rig : textLeft;
@@ -73,8 +74,9 @@ function renderBody(width: number, theme: IntroTheme, facts: StartupFacts, art: 
   const statsLeft = wide ? textLeft + 33 + gap : textLeft;
   const statsTop = wide ? idTop : idTop + 4;
   const commandsTop = wide ? 8 : statsTop + 7;
-  const rigTop = beside ? 0 : commandsTop + 3;
-  const height = rigTop + (rig ? HINGE_RIG_HEIGHT : 0);
+  const textHeight = commandsTop + (wide ? COMMANDS.length + 1 : beside ? 1 : COMMANDS.length);
+  const rigTop = beside ? 0 : textHeight;
+  const height = rig && !web ? rigTop + HINGE_RIG_HEIGHT : textHeight;
   const rows = Array<string>(height).fill("");
   function put(y: number, x: number, text: string, end = textEnd): void {
     const row = rows[y]!;
@@ -114,7 +116,10 @@ function renderBody(width: number, theme: IntroTheme, facts: StartupFacts, art: 
   } else if (!beside) {
     COMMANDS.forEach(([command, help], i) => put(commandsTop + i, textLeft, fg("accent", command.padEnd(10)) + fg("dim", help)));
   }
-  if (rig) art.draw(theme, rig, pose).forEach((line, y) => put(rigTop + y, rigLeft, line, rigLeft + rig));
+  if (rig) {
+    const viewport = web ? { height: textHeight, lift: 2 } : undefined;
+    art.draw(theme, rig, pose, viewport).forEach((line, y) => put(rigTop + y, rigLeft, line, rigLeft + rig));
+  }
   return rows;
 }
 

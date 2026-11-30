@@ -108,7 +108,8 @@ const weaveFrames: Animation = ({ spokes, innerRings, rim }) => {
   return layers.map((strands, i) => ({ at: i * 120, strands }));
 };
 
-function drawFrame(theme: ColorCells, width: number, { strands, spider }: WebFrame): string[] {
+function drawFrame(theme: ColorCells, width: number, { strands, spider }: WebFrame,
+  top = 0, bottom = HINGE_RIG_HEIGHT): string[] {
   const cells = new Map<number, { mask: number; ink: Strand["ink"] }>();
   const center = width - 1; // Middle of the rig in dot coordinates, not cells.
   for (const { from, to, ink } of strands) {
@@ -130,20 +131,23 @@ function drawFrame(theme: ColorCells, width: number, { strands, spider }: WebFra
       if (step <= dx) { error += dx; y += sy; }
     }
   }
-  const spiderRow = spider ? Math.floor(spider[1] / 4) : -1;
+  // Keep the spider visible as it enters from above the first displayed row.
+  const spiderRow = spider ? Math.max(top, Math.floor(spider[1] / 4)) : -1;
   const spiderLeft = spider ? Math.floor((spider[0] + center - 1) / 2) : 0;
-  return Array.from({ length: HINGE_RIG_HEIGHT }, (_, y) =>
-    Array.from({ length: width }, (_, x) => {
+  return Array.from({ length: bottom - top }, (_, row) => {
+    const y = top + row;
+    return Array.from({ length: width }, (_, x) => {
       const leg = y === spiderRow ? SPIDER[x - spiderLeft] : undefined;
       if (leg) return theme.style(leg, { fg: SPIDER_INK });
       const cell = cells.get(y * width + x);
       return cell ? theme.style(String.fromCodePoint(0x2800 + cell.mask), { fg: COLORS[cell.ink] }) : " ";
-    }).join(""));
+    }).join("");
+  });
 }
 
 export interface IntroArt {
   frames: readonly { at: number }[];
-  draw(theme: ColorCells, width: number, index: number): string[];
+  draw(theme: ColorCells, width: number, index: number, viewport?: { height: number; lift: number }): string[];
 }
 
 const wide = webGeometry(WIDE_RADIUS), compact = webGeometry(COMPACT_RADIUS);
@@ -152,9 +156,16 @@ function webArt(animation: Animation): IntroArt {
   return {
     frames,
     // The full 47-dot diameter needs 24 cells. Both sizes use the same timeline.
-    draw: (theme, width, index) => {
-      const frame = (width > WIDE_RADIUS ? frames : compactFrames)[index]!;
-      return drawFrame(theme, width, index === frames.length - 1 ? { ...frame, spider: HUB } : frame);
+    draw: (theme, width, index, viewport) => {
+      const fullSize = width > WIDE_RADIUS;
+      const frame = (fullSize ? frames : compactFrames)[index]!;
+      const pose = index === frames.length - 1 ? { ...frame, spider: HUB } : frame;
+      if (!viewport) return drawFrame(theme, width, pose);
+      const radius = fullSize ? WIDE_RADIUS : COMPACT_RADIUS;
+      // If the web needs more room, trim the top instead of losing the lower rim.
+      const rimBottom = Math.floor((HUB[1] + radius) / 4) + 1;
+      const top = Math.max(viewport.lift, rimBottom - viewport.height);
+      return drawFrame(theme, width, pose, top, Math.min(HINGE_RIG_HEIGHT, top + viewport.height));
     },
   };
 }

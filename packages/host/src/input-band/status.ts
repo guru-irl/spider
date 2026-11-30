@@ -22,7 +22,10 @@ type QueueMode = {
   showStatus: (message: string) => void;
   [QUEUE_PATCH]?: QueueSlot;
 };
-type QueueSlot = { queue: QueueMode["queueCompactionMessage"]; original: QueueMode["showStatus"]; wrapped: QueueMode["showStatus"]; active?: object };
+type QueueSlot = {
+  original: QueueMode["showStatus"]; wrapped: QueueMode["showStatus"]; active?: object; installed?: true;
+  current?: { filter: (mode: QueueMode, message: string) => boolean };
+};
 
 // Pi has no hook for this transcript line. Filter it only for the known
 // queue method shape, leaving all other status messages to Pi.
@@ -41,21 +44,25 @@ export function installQuietCompactionQueue(host: InputBandHost): () => void {
     "}",
   ].join(" ");
   if (shape !== knownShape) return () => {};
-  if (!Object.hasOwn(prototype, QUEUE_PATCH)) {
-    const original = prototype.showStatus;
-    const slot: QueueSlot = { queue, original, wrapped: function (this: QueueMode, message: string) {
-      if (slot.active && this.queueCompactionMessage === slot.queue && message === QUEUED_STATUS) return;
-      return original.call(this, message);
-    } };
-    Object.defineProperty(prototype, QUEUE_PATCH, { value: slot, configurable: true });
-    prototype.showStatus = slot.wrapped;
-  }
+  if (!Object.hasOwn(prototype, QUEUE_PATCH)) Object.defineProperty(prototype, QUEUE_PATCH, { value: {}, configurable: true });
   const slot = prototype[QUEUE_PATCH]!;
-  const active = {};
-  slot.active = active;
-  return () => {
-    if (slot.active !== active) return;
+  if (!slot.installed) {
+    const original = prototype.showStatus;
+    // Older wrappers read active from this slot; leave them inactive.
     slot.active = undefined;
+    slot.original = original;
+    slot.wrapped = function (this: QueueMode, message: string) {
+      if (slot.current?.filter(this, message)) return;
+      return original.call(this, message);
+    };
+    prototype.showStatus = slot.wrapped;
+    slot.installed = true;
+  }
+  const current = { filter: (mode: QueueMode, message: string) => mode.queueCompactionMessage === queue && message === QUEUED_STATUS };
+  slot.current = current;
+  return () => {
+    if (slot.current !== current) return;
+    slot.current = undefined;
     if (prototype.showStatus === slot.wrapped) {
       prototype.showStatus = slot.original;
       delete prototype[QUEUE_PATCH];

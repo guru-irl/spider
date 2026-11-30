@@ -377,7 +377,7 @@ export class DecisionScreen implements Component {
     return renderDecisionFrame(width, this.ports, "Decisions", `${this.rows.length} open`, keys, rect => this.renderBody(width, rect), context);
   }
 
-  private renderBody(width: number, { top, height: bodyHeight, margin }: FrameBody): string[] {
+  private renderBody(width: number, { top, height: bodyHeight, margin }: FrameBody) {
     const { theme } = this.ports;
     const rows: string[] = [];
     const rail = width >= 72 ? Math.max(28, Math.floor(width * 0.26)) : width >= 50 ? Math.floor(width / 3) : 0;
@@ -418,6 +418,6 @@ export class DecisionScreen implements Component {
       this.ports.markSeen(active.id, active.revision);
       this.viewed.set(active.id, active.revision);
     }
-    return rows;
+    return { rows, canScroll: this.pane.canScroll };
   }
 }

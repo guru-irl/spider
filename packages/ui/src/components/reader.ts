@@ -90,6 +90,8 @@ export class ReaderPane {
     return Math.max(0, (this.content?.lines.length ?? 0) - this.scroll.viewportHeight);
   }
 
+  get canScroll(): boolean { return this.maxScrollTop > 0; }
+
   get progress(): number {
     return this.maxScrollTop ? Math.round(100 * this.scroll.scrollTop / this.maxScrollTop) : 0;
   }

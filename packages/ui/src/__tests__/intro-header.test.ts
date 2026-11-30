@@ -78,18 +78,18 @@ describe("Hinge startup header", () => {
 
   it("takes left clicks across the resources band and leaves outside clicks alone", () => {
     const { view, openResources } = makeHeader();
-    expect(view.handleMouse(click(3, 16))).toBeUndefined();
+    expect(view.handleMouse(click(3, 13))).toBeUndefined();
     view.render(120);
-    for (const event of [click(-1, 16), click(120, 16), click(2, 14), click(2, 16, { button: "right" }), click(2, 16, { type: "press" })]) {
+    for (const event of [click(-1, 13), click(120, 13), click(2, 11), click(2, 15), click(2, 13, { button: "right" }), click(2, 13, { type: "press" })]) {
       expect(view.handleMouse(event)).toBeUndefined();
     }
     expect(openResources).not.toHaveBeenCalled();
-    expect(view.handleMouse(click(0, 15))).toEqual({ handled: true });
-    expect(view.handleMouse(click(119, 16))).toEqual({ handled: true });
+    expect(view.handleMouse(click(0, 12))).toEqual({ handled: true });
+    expect(view.handleMouse(click(119, 13))).toEqual({ handled: true });
     expect(openResources).toHaveBeenCalledTimes(2);
     view.render(60);
-    expect(view.handleMouse(click(75, 16))).toBeUndefined();
-    expect(view.handleMouse(click(59, 17))).toEqual({ handled: true });
+    expect(view.handleMouse(click(75, 14))).toBeUndefined();
+    expect(view.handleMouse(click(59, 15))).toEqual({ handled: true });
   });
 
   it("plays each pose at the agreed instant without moving the text, then stays still", () => {
@@ -171,17 +171,41 @@ describe("Startup layout", () => {
       expect(rows[ruleRow]!.slice(left, left + stats[0]!.length)).toBe("─".repeat(stats[0]!.length));
     });
 
-  it.each([57, 27, 26])("stacks the text first and only draws a web where it fits at %i columns", width => {
+  it.each(["spin", "weave"] as const)("keeps resources and updates immediately after the text with %s", intro => {
+    const { view } = makeHeader({ intro });
+    const textRows = (width: number) => width >= 108 ? 12 : width >= 58 ? 13 : 14;
+    for (let width = 1; width <= 160; width++) {
+      const rendered = view.render(width), rows = plain(rendered);
+      const height = textRows(width);
+      expect(rendered.every(row => visibleWidth(row) <= width), `${width} columns`).toBe(true);
+      expect(rows, `${width} columns`).toHaveLength(height + (width >= 12 ? 3 : 0));
+      if (width >= 12) {
+        expect(rows[height - 1]).toContain("/todos");
+        expect(rows.slice(height)).toEqual(["▄".repeat(width), expect.any(String), "▀".repeat(width)]);
+      }
+      expect(rows.some(row => braille.test(row)), `${width} columns`).toBe(width >= 58);
+    }
+    view.showUpdateNotice({ kind: "release", version: "2.0.0" });
+    view.showUpdateNotice({ kind: "packages", names: ["example"] });
+    for (const width of [40, 57, 58, 80, 107, 108, 120]) {
+      const [top, resources, bottom, release, packages] = plain(view.render(width)).slice(textRows(width));
+      expect(top).toBe("▄".repeat(width));
+      expect(resources).toContain("Loaded resources");
+      expect(bottom).toBe("▀".repeat(width));
+      expect(release).toContain("pi 2.0.0");
+      expect(packages).toMatch(/1 (package update|pkg)/u);
+    }
+  });
+
+  it.each([58, 74, 108, 120])("lifts the web from row 2 to row 0 without clipping its lower edge at %i columns", width => {
     const { view } = makeHeader();
     const rows = plain(view.render(width));
-    const lastCommand = rows.findIndex(row => row.startsWith(" /todos"));
-    expect(rows[0]).toContain("spider  pi");
-    expect(lastCommand).toBeGreaterThan(0);
-    expect(rows.slice(0, lastCommand + 1).join("")).not.toMatch(braille);
-    const art = rows.slice(lastCommand + 1, -3).join("");
-    if (width >= 27) expect(art).toMatch(braille);
-    else expect(art).toBe("");
-    expect(rows.at(-2)).toContain("Loaded resources");
+    const webRows = rows.flatMap((row, i) => braille.test(row) ? [i] : []);
+    const lastCommand = rows.findIndex(row => row.includes("/todos"));
+    expect.soft(webRows[0]).toBe(0);
+    expect.soft(webRows.at(-1)).toBe(11);
+    expect.soft(webRows.at(-1)).toBeLessThanOrEqual(lastCommand);
+    expect(rows.slice(lastCommand + 1)).toEqual(["▄".repeat(width), expect.stringContaining("Loaded resources"), "▀".repeat(width)]);
   });
 });
 
@@ -214,7 +238,7 @@ describe("Startup artwork options", () => {
     const { view, requestRender } = makeHeader({ reducedMotion: false });
     const sample = () => {
       const rows = view.render(120);
-      const art = plain(rows.slice(0, 15)).map(line => line.slice(76)).join("\n");
+      const art = plain(rows.slice(0, 12)).map(line => line.slice(76)).join("\n");
       return { at: Date.now(), art, ink: [...art.matchAll(/[\u2801-\u28ff]/gu)].length,
         spiderRow: rows.findIndex(line => line.includes(purpleSprite)), spiderCells: rows.join("").split(purpleSprite).length - 1 };
     };
@@ -225,12 +249,10 @@ describe("Startup artwork options", () => {
     expect(rest.at).toBe(2_952);
     expect(rest.art).not.toBe(frames.at(-2)?.art);
     expect(frames.slice(1).every(({ at }, i) => at - frames[i]!.at >= 1_000 / 14)).toBe(true);
-    const spider = frames.filter(frame => frame.spiderCells > 0);
-    expect(spider[0]?.spiderRow).toBeLessThan(3);
-    expect(spider.some(frame => frame.spiderRow >= 7)).toBe(true);
-    expect(spider.every(frame => frame.spiderCells <= 2)).toBe(true);
-    expect(rest.spiderRow).toBe(7);
-    expect(rest.spiderCells).toBe(2);
+    expect(first.spiderRow).toBe(0);
+    expect(frames.some(frame => frame.spiderRow >= 5)).toBe(true);
+    expect(frames.every(frame => frame.spiderCells === 2)).toBe(true);
+    expect(rest.spiderRow).toBe(5);
     expect(frames.some(({ ink }) => ink > first.ink + 10 && ink < rest.ink - 10)).toBe(true);
     expect(rest.ink).toBeGreaterThan(first.ink + 30);
     expect(rest.art).not.toMatch(/[▀▄]/u);

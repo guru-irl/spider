@@ -248,6 +248,28 @@ test('first proxy placement proves the Mac placeholder before a durable display 
   expect(result.target).toEqual(execution);
   expect(h.state().choices).toMatchObject([{ session: 'writer', space: 's1', tab: 'tb2' }]);
 });
+test('background arrival uses proved no-focus placement without focusing a pane', async () => {
+  const h = unplacedProxyPorts();
+  const focus = { space: 'other-space', tab: 'other-tab', pane: 'typing' } as import('../contracts.js').OwnerPlacement;
+  const app = h.ports.app!;
+  app.focusedPane = async () => focus;
+  h.ports.appCapabilities = async () => ({ backgroundTabCreation: true, explicitTargetSwap: true, noFocusConversion: true, commandDigest: 'a'.repeat(64) });
+  let placed: import('../contracts.js').OwnerPlacement | null = null;
+  h.ports.placeWithoutFocus = async (address, slot) => {
+    expect(address).toBe('new-proxy');
+    expect(slot).toEqual(h.selected);
+    return placed = { ...h.selected, pane: 'shown' as never };
+  };
+  h.ports.awaitPresented = async () => {
+    if (!placed) throw new Error('Display is not in the destination tab');
+    return placed;
+  };
+  const result = await presentExistingPane(h.state().presentations[0], { ...h.selected, pane: null }, 'arrive', h.ports, h.reserve, focus);
+  expect(result).toMatchObject({ slot: { space: 's1', tab: 'tb2', pane: 'shown' } });
+  expect(h.events).not.toContain('pane.focus');
+  expect(h.events).not.toContain('terminal.keep');
+});
+
 test('an uncertain first proxy launch recovers its live display without a duplicate', async () => {
   const h = unplacedProxyPorts(); let launched = false;
   vi.mocked(h.ports.launchProxy).mockImplementation(async () => { launched = true; throw new Error('lost acknowledgement'); });

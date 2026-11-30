@@ -71,17 +71,23 @@ async function verifyProxy(address: TerminalAddress, p: PanePresentation, ports:
   if (terminal.address !== address || !stateMatches || labels['spider.kind'] !== 'pane-proxy' || labels['spider.pane-id'] !== p.id || !matches) throw new HerdrError('proxy-identity', 'Presentation proxy identity is unproved');
   return terminal;
 }
-export async function presentProxy(p: PanePresentation, operationId: string, ports: PaneOpenPorts): Promise<PanePresentation> {
+export async function presentProxy(p: PanePresentation, operationId: string, ports: PaneOpenPorts,
+  adopt?: (display: TerminalAddress, placeholder: OwnerPlacement, keep: () => Promise<void>) => Promise<void>): Promise<PanePresentation> {
   const app = ports.app!; const proxy = p.proxy; if (!proxy || !p.slot) throw new HerdrError('unplaced-target', 'Target has no acknowledged presentation claim');
   await verifyProxy(proxy, p, ports);
   let placed: OwnerPlacement | null = null; try { placed = await app.ownerPlacement(proxy); } catch { /* A qualified unplaced proxy can be adopted. */ }
   if (placed && (placed.space !== p.slot.space || placed.tab !== p.slot.tab)) throw new HerdrError('placement-mismatch', 'Proxy is outside its captured tab');
   if (!placed) {
-    if (!p.slot.pane || !await ports.verifyPlaceholder({ ...p.slot, pane: p.slot.pane }, operationId)) throw new HerdrError('placeholder-unavailable', 'Captured placeholder is unavailable');
-    await command(app, 'pane.focus', { pane: p.slot.pane });
-    const focus = await app.focusedPane();
-    if (focus?.pane !== p.slot.pane || focus.tab !== p.slot.tab || focus.space !== p.slot.space) throw new HerdrError('focus-changed', 'Placeholder focus changed before adoption');
-    await command(app, 'terminal.keep', { terminal: proxy, place: 'right' });
+    const { space, tab, pane } = p.slot;
+    if (!pane || !await ports.verifyPlaceholder({ space, tab, pane }, operationId)) throw new HerdrError('placeholder-unavailable', 'Captured placeholder is unavailable');
+    const keep = async () => {
+      await command(app, 'pane.focus', { pane });
+      const focus = await app.focusedPane();
+      if (focus?.pane !== pane || focus.tab !== tab || focus.space !== space) throw new HerdrError('focus-changed', 'Placeholder focus changed before adoption');
+      await command(app, 'terminal.keep', { terminal: proxy, place: 'right' });
+    };
+    if (adopt) await adopt(proxy, { space, tab, pane }, keep);
+    else await keep();
   }
   const actual = await ports.awaitPresented(proxy, p.target, p.slot);
   if (actual.space !== p.slot.space || actual.tab !== p.slot.tab) throw new HerdrError('placement-mismatch', 'Proxy acknowledgment is outside its captured tab');

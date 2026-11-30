@@ -5,7 +5,8 @@
 // survives, so the live handles are parked on globalThis under a VERSIONED Symbol.for key.
 //
 // The v1 contract is entries, tailCursors, and disposeSession. Same-version builds may
-// replace implementation slots without moving the data or invalidating older readers. Anything that
+// replace implementation slots without moving the data or invalidating older readers. Slot call
+// signatures are fixed for v1; changing one requires a new version and key. Anything that
 // changes existing field meanings MUST bump CHILD_REGISTRY_VERSION (new key). New lifetime
 // states must remain ignored by older exit and expiry hooks. A build never
 // reads a version it does not implement; foreign versions are only ever cleaned up through
@@ -161,7 +162,7 @@ export function registerShared(init: SharedInit): SharedChildEntry {
     ...init, pid: init.handle.pid, startTime: init.handle.startTime, state: "attached", claimed: false,
   };
   reg.entries.set(init.runId, entry);
-  const settle = (exit: ExitInfo) => { entry.exit = exit; (reg.deliverCompletion ?? deliverCompletion)(entry); };
+  const settle = (exit: ExitInfo) => { entry.exit = exit; (typeof reg.deliverCompletion === "function" ? reg.deliverCompletion : deliverCompletion)(entry); };
   let wait: Promise<ExitInfo>;
   try { wait = init.handle.wait(); } catch (error) { wait = Promise.reject(error); }
   wait.then(settle, error => settle({ exitCode: 1, result: `Child wait failed: ${String(error)}` }));
@@ -174,7 +175,7 @@ export function setSink(runId: string, sink: CompletionSink | undefined): void {
   const entry = reg.entries.get(runId);
   if (!entry) return;
   entry.sink = sink;
-  (reg.deliverCompletion ?? deliverCompletion)(entry);
+  (typeof reg.deliverCompletion === "function" ? reg.deliverCompletion : deliverCompletion)(entry);
 }
 
 export function releaseShared(runId: string): void {
@@ -267,7 +268,7 @@ function armTimer(reg: ChildRegistryV1, entry: SharedChildEntry, opts: DetachOpt
   clearTimeout(entry.timer);
   if (entry.handle.durable) { entry.timer = undefined; return; }
   entry.detachOpts = opts;
-  entry.timer = setTimeout(() => { void (reg.expire ?? expire)(entry, opts); }, opts.ttlMs ?? DEFAULT_DETACH_TTL_MS);
+  entry.timer = setTimeout(() => { void (typeof reg.expire === "function" ? reg.expire : expire)(entry, opts); }, opts.ttlMs ?? DEFAULT_DETACH_TTL_MS);
   entry.timer.unref?.();
 }
 
@@ -378,7 +379,7 @@ export function adoptShared(sessionId: string, claim: (entry: SharedChildEntry) 
     clearTimeout(timer);
     if (entry.timer === timer) entry.timer = undefined;
     result.adopted.push(entry.runId);
-    (reg.deliverCompletion ?? deliverCompletion)(entry);
+    (typeof reg.deliverCompletion === "function" ? reg.deliverCompletion : deliverCompletion)(entry);
   }
   return result;
 }
@@ -466,6 +467,7 @@ export function sweepDetachedOnExit(probes: ExitSweepProbes = {}): void {
   }
 }
 
+/** The sweep call signature is fixed for v1; changing it requires a new version and key. */
 interface ExitHookV1 {
   version: 1;
   sweep: typeof sweepDetachedOnExit;
@@ -482,7 +484,7 @@ function installExitHook(): void {
   if (isExitHookV1(existing)) return;
   const hook: ExitHookV1 = { version: CHILD_REGISTRY_VERSION, sweep: sweepDetachedOnExit };
   g[EXIT_HOOK] = hook;
-  const run = () => { try { hook.sweep(); } catch { /* exiting */ } };
+  const run = () => { try { (typeof hook.sweep === "function" ? hook.sweep : sweepDetachedOnExit)(); } catch { /* exiting */ } };
   // The boolean marker doesn't expose the old listener. Run ahead of it and consume
   // the detached entries so the old listener can stay installed without reaping twice.
   if (existing === true) process.prependOnceListener("exit", run);

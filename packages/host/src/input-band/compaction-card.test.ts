@@ -94,7 +94,7 @@ it("draws a half-box receipt without a logo and keeps the summary out of the col
   expect(rows[0]).toBe("");
   expect(rows[1]).toBe(`▖${"▄".repeat(width - 1)}`);
   expect(rows[2]).toMatch(/^▌ ◐  compaction  Terra Demo +ctrl\+o expand$/u);
-  expect(painted[2]).toContain(theme.style(" ◐  compaction ", { fg: parseColor("#101012"), bg: theme.colors.accent, bold: true }).slice(0, -"\x1b[39m".length));
+  expect(painted[2]).toContain(theme.style(" ◐  compaction ", { fg: theme.colors.accent, bg: parseColor("#101012"), bold: true, inverse: true }).slice(0, -"\x1b[39m".length));
   expect(rows[3]).toBe(`▌    before   ${"█".repeat(17)}  91.4k tokens`);
   expect(rows[4]).toBe("▌    summary  ▏                  ~8 tokens");
   expect(rows[5]).toBe(`▘${"▀".repeat(width - 1)}`);

@@ -105,7 +105,9 @@ describe.each(["module", "bundle"] as const)("pi %s", build => {
     const [versionRow, packageRow] = after.slice(-2);
     expect(plain(versionRow!)).toMatch(/^ +\uF0AA +update +pi 1\.7\.0\b/u);
     expect(plain(packageRow!)).toMatch(/^ +\uF0AA +update +2 (?:package updates|pkgs)/u);
-    expect(versionRow).toMatch(/\x1b\[48;[\d;]+m\x1b\[1m +\uF0AA +update/u);
+    for (const row of [versionRow, packageRow]) {
+      expect(row).toMatch(/\x1b\[38;[\d;]+m\x1b\[48;[\d;]+m\x1b\[1m\x1b\[7m +\uF0AA +update \x1b\[27m/u);
+    }
     expect(plain(versionRow!)).toContain("pi update");
     if (width >= 80) {
       expect(plain(versionRow!)).toContain("pi 1.7.0 available · pi update · changelog");

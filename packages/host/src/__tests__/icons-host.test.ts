@@ -56,7 +56,7 @@ describe("host icon rendering", () => {
       expect(visibleWidth(title.slice(0, title.indexOf(action)))).toBe(4);
       const styled = accentFixtureTheme();
       const [painted] = renderSpiderCall({ action }, styled, { iconStyle, state: {} }).render(100);
-      const pill = styled.style(`${glyph}  ${action} `, { fg: parseColor("#101012"), bg: styled.colors.dim, bold: true });
+      const pill = styled.style(`${glyph}  ${action} `, { fg: styled.colors.dim, bg: parseColor("#101012"), bold: true, inverse: true });
       expect(painted).toContain(pill.slice(0, -"\x1b[39m".length));
     }
   });

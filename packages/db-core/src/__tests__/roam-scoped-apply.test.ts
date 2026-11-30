@@ -226,10 +226,21 @@ it("rejects a replaced store with the same stream and cursor", async () => {
 });
 
 it("rejects a covered cursor with a missing run dependency", async () => {
-  for (const fault of ["none", "missing", "wrong-origin", "historic only", "tombstone with stale row", "omitted proof"]) {
+  for (const fault of ["none", "missing", "wrong-origin", "wrong-live-origin", "historic only", "tombstone with stale row", "omitted proof"]) {
     const wrongRun = { ...baseRun, changeId: "wrong-run", body: { ...baseRun.body, origin_machine: C } };
     const { root, intent, sessionProof, runProof } = await worktree(fault === "wrong-origin" ? wrongRun : baseRun);
     expect(intent.cursor.after).toBe(7);
+    if (fault === "wrong-live-origin") disturbProjection(root.db, `
+      CREATE TEMP TABLE saved_run AS SELECT * FROM runs WHERE id='run';
+      DELETE FROM runs WHERE id='run';
+      UPDATE saved_run SET origin_machine='${C}';
+      INSERT INTO runs SELECT * FROM saved_run;
+      DROP TABLE saved_run;
+    `);
+    if (fault === "wrong-live-origin") {
+      expect(root.db.prepare("SELECT origin_machine FROM runs WHERE id='run'").pluck().get()).toBe(C);
+      expect(history(root.db, [baseRun.changeId])).toEqual([baseRun]);
+    }
     if (fault === "missing" || fault === "historic only") disturbProjection(root.db, "DELETE FROM runs WHERE id='run'");
     if (fault === "missing") root.db.exec("DELETE FROM roam_changes WHERE change_id='put-run'");
     if (fault === "tombstone with stale row") root.db.exec("UPDATE roam_versions SET deleted=1 WHERE entity='runs' AND row_key='run'");

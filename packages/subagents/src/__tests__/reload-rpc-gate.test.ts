@@ -25,6 +25,44 @@ function rpcPipe() {
   };
 }
 
+it("drops an oversized event without throwing when lane byte accounting has drifted", async () => {
+  const { newEventGateState, unbindEventSink, reportEvent, bindEventSink, MAX_BUFFERED_BYTES } = await import("../rpc-event-gate");
+  const state = newEventGateState();
+  unbindEventSink(state);
+  // Model accounting drift that remains even after the only queued event is evicted.
+  state.other.bytes = MAX_BUFFERED_BYTES + 1;
+
+  expect(() => reportEvent(state, { type: "tool_execution_end", message: "large".repeat(MAX_BUFFERED_BYTES) })).not.toThrow();
+  const replay: Record<string, any>[] = [];
+  bindEventSink(state, event => replay.push(event));
+  reportEvent(state, { type: "warning", message: "after reload" });
+  expect(replay).toEqual([
+    expect.objectContaining({ type: "warning", message: expect.stringContaining("1 non-persisted") }),
+    { type: "warning", message: "after reload" },
+  ]);
+});
+
+it.each(["reportEvent", "unbindEventSink", "bindEventSink", "whole slot"]) (
+  "falls back to the original gate when %s is malformed", async broken => {
+    const { createEventGate } = await import("../rpc-child");
+    const key = Symbol.for("spider.rpcEventGate.v1");
+    const globals = globalThis as Record<symbol, unknown>;
+    const original = globals[key] as Record<string, unknown>;
+    const seen: string[] = [];
+    const gate = createEventGate(event => seen.push(event.message));
+    globals[key] = broken === "whole slot" ? null : { ...original, [broken]: 42 };
+    try {
+      gate.report({ type: "warning", message: "before" });
+      gate.unbind();
+      gate.report({ type: "warning", message: "during" });
+      expect(seen).toEqual(["before"]);
+      gate.bind(event => seen.push(event.message));
+      gate.report({ type: "warning", message: "after" });
+      expect(seen).toEqual(["before", "during", "after"]);
+    } finally { globals[key] = original; }
+  },
+);
+
 it("reports RPC events with the latest gate while replaying the old buffer in order", async () => {
   function tagToolUsage(model: string) {
     vi.doMock("../usage", async importOriginal => {

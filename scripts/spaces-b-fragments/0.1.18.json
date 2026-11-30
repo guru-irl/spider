@@ -229,7 +229,7 @@
       "id": "b-move-imports",
       "file": "main.js",
       "anchor": "import { FEED_REFRESH_MS, createFeedReader, panelIpcArgv, parseSessionIpcReply } from \"./shared/feed.js\";",
-      "replacement": "import { FEED_REFRESH_MS, createFeedReader, panelIpcArgv, parseSessionIpcReply } from \"./shared/feed.js\";\nimport { createMoveDisplays, selectMoveRows } from \"./shared/move-progress.js\";\nimport { renderMoveRow, renderMoveStatus } from \"./move-rows.js\";\nconst MOVE_REFRESH_MS = 1000;"
+      "replacement": "import { FEED_REFRESH_MS, createFeedReader, panelIpcArgv, parseSessionIpcReply } from \"./shared/feed.js\";\nimport { createMoveDisplays, selectMoveRows } from \"./shared/move-progress.js\";\nimport { renderMoveRow, renderMoveStatus, withMoveDetail } from \"./move-rows.js\";\nconst MOVE_REFRESH_MS = 1000;"
     },
     {
       "id": "b-move-feed-tick",
@@ -259,7 +259,7 @@
       "id": "b-move-sidebar-compact",
       "file": "main.js",
       "anchor": "if (collapsed) return v_flex().h(0);",
-      "replacement": "if (collapsed) {\n      const moves = this.spiderMoveDisplays?.value();\n      return moves ? v_flex().min_w(0).children(Object.values(moves).map(move => renderMoveRow(move, t, true))) : v_flex().h(0);\n    }"
+      "replacement": "const sidebarWidth = this.spiderMoveDisplays?.value() ? find(layout(), \"sidebar\")?.size?.px ?? Infinity : Infinity;\n    if (collapsed) {\n      const moves = this.spiderMoveDisplays?.value();\n      return moves ? v_flex().min_w(0).children(Object.values(moves).map(move => renderMoveRow(move, t, true, sidebarWidth))) : v_flex().h(0);\n    }"
     },
     {
       "id": "b-move-sidebar-join",
@@ -274,10 +274,16 @@
       "replacement": "const move = moveRows?.byAddress.get(a.address);\n      const machine = byMachine || move ? null : remoteMachine;"
     },
     {
+      "id": "b-move-sidebar-row-detail",
+      "file": "main.js",
+      "anchor": "return h_flex()\n        .id(`ag-${a.address}`)\n        .relative().pl(groupLine ? 66 : 40)",
+      "replacement": "const rowView = h_flex()\n        .id(`ag-${a.address}`)\n        .relative().pl(groupLine ? 66 : 40)"
+    },
+    {
       "id": "b-move-sidebar-status",
       "file": "main.js",
       "anchor": ".when(Boolean(when), el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(duration(now - when))))\n        .child(this.status(t, a, byPriority && !isPinned));",
-      "replacement": ".when(!move && Boolean(when), el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(duration(now - when))))\n        .child(move ? renderMoveStatus(move, t) : this.status(t, a, byPriority && !isPinned));"
+      "replacement": ".when(!move && Boolean(when), el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(duration(now - when))))\n        .child(move ? renderMoveStatus(move, t) : this.status(t, a, byPriority && !isPinned));\n        return move ? withMoveDetail(rowView, move, t, sidebarWidth, groupLine ? 66 : 40) : rowView;"
     },
     {
       "id": "b-move-sidebar-parked",
@@ -292,10 +298,16 @@
       "replacement": "const parkedRow = (target, groupLine = null, hasChildren = false) => {\n      const move = parkedMove(target);"
     },
     {
+      "id": "b-move-sidebar-parked-detail",
+      "file": "main.js",
+      "anchor": "return h_flex().id(\"parked-session:\" + id).relative()",
+      "replacement": "const rowView = h_flex().id(\"parked-session:\" + id).relative()"
+    },
+    {
       "id": "b-move-sidebar-parked-labels",
       "file": "main.js",
       "anchor": ".child(div().id(\"parked-label:\" + id).px(6).h(18).flex_none().rounded(999).bg(t.hover).text_size(10).text_color(t.dim).flex().items_center().child(\"Parked\"))\n        .child(div().id(\"parked-machine:\" + id).px(6).h(18).max_w(80).flex_none().text_size(10).rounded(999).bg(t.hover).text_size(10).text_color(t.dim).flex().items_center().truncate().child(target.machine ?? spiderProps().localMachineName ?? \"(unknown machine)\"))\n        .child(this.status(t, { status: target.status, address: target.terminal }, false));",
-      "replacement": ".when(!move, el => el.child(div().id(\"parked-label:\" + id).px(6).h(18).flex_none().rounded(999).bg(t.hover).text_size(10).text_color(t.dim).flex().items_center().child(\"Parked\"))\n          .child(div().id(\"parked-machine:\" + id).px(6).h(18).max_w(80).flex_none().text_size(10).rounded(999).bg(t.hover).text_size(10).text_color(t.dim).flex().items_center().truncate().child(target.machine ?? spiderProps().localMachineName ?? \"(unknown machine)\")))\n        .child(move ? renderMoveStatus(move, t) : this.status(t, { status: target.status, address: target.terminal }, false));"
+      "replacement": ".when(!move, el => el.child(div().id(\"parked-label:\" + id).px(6).h(18).flex_none().rounded(999).bg(t.hover).text_size(10).text_color(t.dim).flex().items_center().child(\"Parked\"))\n          .child(div().id(\"parked-machine:\" + id).px(6).h(18).max_w(80).flex_none().text_size(10).rounded(999).bg(t.hover).text_size(10).text_color(t.dim).flex().items_center().truncate().child(target.machine ?? spiderProps().localMachineName ?? \"(unknown machine)\")))\n        .child(move ? renderMoveStatus(move, t) : this.status(t, { status: target.status, address: target.terminal }, false));\n        return move ? withMoveDetail(rowView, move, t, sidebarWidth, groupLine ? 66 : 40) : rowView;"
     },
     {
       "id": "b-move-sidebar-folded",
@@ -313,7 +325,7 @@
       "id": "b-move-sidebar-gap",
       "file": "main.js",
       "anchor": ".overflow_y_scroll().children(rows)",
-      "replacement": ".overflow_y_scroll().children(moveRows?.missing.map(move => renderMoveRow(move, t)) ?? []).children(rows)"
+      "replacement": ".overflow_y_scroll().children(moveRows?.missing.map(move => renderMoveRow(move, t, false, sidebarWidth)) ?? []).children(rows)"
     }
   ]
 }

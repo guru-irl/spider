@@ -76,11 +76,11 @@ function fixture(version: SpacesAVersion, count: number, finished: number, prese
   const modules = createUiModules(), kit = modules['gpui-kit'], base = modules['gpui-base'];
   const moveExports = (asset: string, names: string) => {
     const source = readFileSync(new URL(`../../assets/${asset}`, import.meta.url), 'utf8').replace(/^import .*;\s*$/gm, '').replace(/^export /gm, '');
-    return new Function('div', 'h_flex', `${source}; return { ${names} };`)(kit.div, base.h_flex);
+    return new Function('div', 'h_flex', 'v_flex', `${source}; return { ${names} };`)(kit.div, base.h_flex, base.v_flex);
   };
   const moves = version === '0.1.18' && presented ? {
     ...moveExports('shared/move-progress.js', 'createMoveDisplays, selectMoveRows'),
-    ...moveExports('agents/move-rows.js', 'renderMoveRow, renderMoveStatus'),
+    ...moveExports('agents/move-rows.js', 'renderMoveRow, renderMoveStatus, withMoveDetail'),
   } : {};
   const palette = new Proxy({}, { get: () => '#808080' });
   const config = { modId: 'spider-agents', feedRoot: 'feeds', nodePath: 'node', cliPath: 'cli', labelContract: contract, ...(presented ? { paneServiceConfigured: true } : {}), retention: { completedRows: 50, completedHours: 24 } };
@@ -140,24 +140,26 @@ it('keeps one move row in the composed sidebar when the terminal exits or the si
   try {
     h.state.feeds[0].owner.name = 'spiderman';
     h.state.terminals[0].labels['spider.kind'] = 'session';
-    const move = moveRecord({ sessionId: 's0', updatedAt: now, startedAt: now - 12_300, phaseStartedAt: now - 9000 });
+    const move = moveRecord({ sessionId: 's0', updatedAt: now, startedAt: now - 12_300, phase: 'starting', phaseStartedAt: now - 9000,
+      step: 'commit-home', stepStartedAt: now - 8000, elapsedMs: 12_300 });
     await h.ready();
     h.state.moves = (await moveReader([{ moves: { s0: move } }]).read()).moves;
     h.view.spiderReloadAt = null;
     await h.view.reloadSpiderFeeds();
     h.view.spiderRequestRefresh(); await h.flush();
     const currentText = () => h.text(h.render());
-    expect(currentText().filter(value => value === 'Copying · 12 s')).toHaveLength(1);
-    expect(currentText()).toContain('spiderman');
+    expect(currentText().filter(value => value === 'Starting · 12 s')).toHaveLength(1);
+    expect(currentText()).toEqual(expect.arrayContaining(['spiderman', 'Saving the new session location']));
     h.state.agents = []; h.state.terminals = []; h.state.feeds = []; h.state.panes = [];
     h.view.spiderReloadAt = null;
     await h.view.reloadSpiderFeeds();
     h.view.spiderRequestRefresh(); await h.flush();
-    expect(currentText().filter(value => value === 'Copying · 12 s')).toHaveLength(1);
-    expect(currentText()).toContain('spiderman');
+    expect(currentText().filter(value => value === 'Starting · 12 s')).toHaveLength(1);
+    expect(currentText()).toEqual(expect.arrayContaining(['spiderman', 'Saving the new session location']));
     expect(currentText().join(' ')).not.toContain('No agent status yet.');
     h.state.sidebarWidth = 120;
-    expect(currentText()).toEqual(expect.arrayContaining(['spiderman', '◆', 'Copying · 12 s']));
+    expect(currentText()).toEqual(expect.arrayContaining(['spiderman', '◆', 'Starting · 12 s']));
+    expect(currentText()).not.toContain('Saving the new session location');
   } finally { await h.view.close(); }
 });
 

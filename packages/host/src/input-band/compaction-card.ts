@@ -28,7 +28,11 @@ type Surface = Pick<Container, "children">;
 type Mode = { chatContainer?: Surface; addCompactionCostNotice: (notice: unknown) => void };
 type Layout = { owner: Options; container: Surface; stock: Component[]; styled: Component[] };
 type State = { layout?: Layout; key?: string; bill?: CompactionBill; usage?: unknown };
-type Slot = { options?: Options };
+type Slot = {
+  options?: Options; installed?: true; active?: { options: Options }; states?: WeakMap<Card, State>;
+  render?: (card: Card, width: number, native: () => string[]) => string[];
+  notice?: (mode: Mode, notice: unknown, native: () => void) => void;
+};
 
 function fields(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" ? value as Record<string, unknown> : undefined;
@@ -77,122 +81,131 @@ export function installCompactionCard(host: InputBandHost, options: Options): ()
   const mode = host.InteractiveMode?.prototype as unknown as Mode | undefined;
   if (!SummaryCard || !mode || typeof mode.addCompactionCostNotice !== "function" || !Box || !Markdown || !Spacer || !Text) return () => {};
   const prototype = SummaryCard.prototype as Card & { [PATCH]?: Slot };
-  if (!Object.hasOwn(prototype, PATCH)) {
-    const prepare = (card: Card, container: Surface, state: State, opts: Options): Layout | undefined => {
-      const box = fields(card);
-      const message = fields(box?.message);
-      const [label, blank, body] = container.children;
-      if (!(card instanceof Box) || box?.paddingY !== 1 || typeof box.paddingX !== "number" || typeof box.expanded !== "boolean" ||
-          message?.role !== "compactionSummary" || typeof message.summary !== "string" ||
-          typeof message.tokensBefore !== "number" || !Number.isFinite(message.tokensBefore) || message.tokensBefore < 0 ||
-          container.children.length !== 3 || !(label instanceof Text) || !(blank instanceof Spacer) || fields(blank)?.lines !== 1 ||
-          stripTerminalSequences(label.render(32).join("")).trim() !== "[compaction]") return undefined;
-
-      const { expanded } = box;
-      const current = box.message as Message;
-      let markdown: Component | undefined;
-      if (expanded) {
-        if (!(body instanceof Markdown)) return undefined;
-        const native = fields(body) as { theme?: MarkdownTheme; options?: MarkdownOptions } | undefined;
-        const transform = native?.options?.transform;
-        if (!native?.theme || typeof transform !== "function") return undefined;
-        const prefix = `**Compacted from ${current.tokensBefore.toLocaleString()} tokens**\n\n`;
-        const indent = cardDetailIndent().length - 1;
-        // Pi's transform runs extensions on the source, then adds a stock
-        // heading. Remove just that heading, since the receipt has it.
-        markdown = new Markdown(current.summary, indent, 0, native.theme, { color: text => opts.theme().fg("customMessageText", text) }, {
-          ...native.options,
-          transform: (source, cols) => {
-            const text = transform(source, cols);
-            return text.startsWith(prefix) ? text.slice(prefix.length) : text;
-          },
-        });
-      } else {
-        if (!(body instanceof Text)) return undefined;
-        state.key = /\(([^()]*) to expand\)$/u.exec(stripTerminalSequences(body.render(240).join("")).trim())?.[1];
-      }
-      const id = typeof box.messageId === "string" ? box.messageId : undefined;
-      const receipt = { before: current.tokensBefore, summary: estimateTokens(current), expanded, key: state.key, model: opts.model(id, current) };
-      const open = opts.open;
-      let target: { x: number; y: number; width: number } | undefined;
-      const header: Component = {
-        render(cols) {
-          let bill = state.bill;
-          const attribution = opts.billing(id, current);
-          const model = summaryModelRef(attribution?.model);
-          // Copilot bills in AIC, so its compaction never shows Pi's dollar
-          // estimate: the AIC price when the token buckets price, else no cost.
-          if (bill && model?.provider === "github-copilot" && attribution) {
-            const price = fields(state.usage) ? priceCall(model, state.usage as UsageTokens, Date.parse(attribution.timestamp)) : undefined;
-            bill = price?.status === "priced" ? { ...bill, cost: `~${formatAic(price.aic)} AIC` } : { tokens: bill.tokens };
-          }
-          const { rows, openX, openY } = renderReceipt({ ...receipt, bill }, cols, opts.theme(), opts.iconStyle(), !!open);
-          target = openY === undefined ? undefined : { x: openX, y: openY, width: cols };
-          return rows;
-        },
-        handleMouse(event) {
-          if (!open || !target || event.type !== "click" || event.button !== "left" || event.width !== target.width ||
-              event.y !== target.y || event.x < target.x || event.x >= target.x + OPEN_WIDTH) return undefined;
-          open(id, current, state.bill);
-          return { handled: true };
-        },
-        invalidate() { target = undefined; },
-      };
-      return { owner: opts, container, stock: container.children, styled: markdown ? [header, blank, markdown] : [header] };
-    };
-
-    const slot: Slot = {};
-    const states = new WeakMap<Card, State>();
+  if (!Object.hasOwn(prototype, PATCH)) Object.defineProperty(prototype, PATCH, { value: {} });
+  const slot = prototype[PATCH]!;
+  const states = slot.states ??= new WeakMap<Card, State>();
+  if (!slot.installed) {
     const nativeRender = prototype.render;
     const nativeNotice = mode.addCompactionCostNotice;
-    Object.defineProperty(prototype, PATCH, { value: slot });
-
+    // Older wrappers read options from this slot; leave them inactive.
+    slot.options = undefined;
     prototype.render = function (width) {
-      const opts = slot.options;
-      const state = states.get(this) ?? {};
-      const region = this.children?.length === 1 ? fields(this.children[0]) : undefined;
-      const child = typeof region?.onMouse === "function" ? fields(region.child) : undefined;
-      const container = Array.isArray(child?.children) && typeof child?.render === "function" ? child as unknown as Surface : undefined;
-      if (!opts || !container || state.layout?.container !== container || state.layout.owner !== opts ||
-          (container.children !== state.layout.styled && container.children !== state.layout.stock)) {
-        restore(state.layout);
-        state.layout = undefined;
-      }
-      if (opts && container && !state.layout) state.layout = prepare(this, container, state, opts);
-      if (state.layout) {
-        states.set(this, state);
-        state.layout.container.children = state.layout.styled;
-        if (bindHalfBox(this, () => !!slot.options && states.get(this)?.layout?.owner === slot.options, glyph => opts!.theme().fg("accent", glyph), false, true)) return this.render(width);
-      }
-      return nativeRender.call(this, width);
+      return slot.render ? slot.render(this, width, () => nativeRender.call(this, width)) : nativeRender.call(this, width);
     };
-
     mode.addCompactionCostNotice = function (notice) {
-      const children = this.chatContainer?.children;
-      const tail = children?.length;
-      const card = children?.at(-1);
-      nativeNotice.call(this, notice);
-      // Let Pi decide if a notice exists, and use its formatted billing numbers.
-      // Keep both native components so an unrecognized card never hides a bill.
-      const candidate = fields(notice);
-      if (!slot.options || candidate?.type !== "compaction_cost" || candidate.kind !== "compaction" || !(card instanceof SummaryCard) ||
-          !children || tail === undefined || children !== this.chatContainer?.children || children.length !== tail + 2) return;
-      const [spacer, label] = children.slice(tail);
-      if (!(spacer instanceof Spacer) || fields(spacer)?.lines !== 1 || !(label instanceof Text)) return;
-      const match = /^(?:Compaction: )([\d.,]+[kM]?) tokens billed(?: \((~\$[\d.]+)\))?$/u
-        .exec(stripTerminalSequences(label.render(120).join("")).trim());
-      if (!match) return;
-      const state = states.get(card) ?? {};
-      state.bill = { tokens: match[1], cost: match[2] };
-      state.usage = candidate.usage;
-      states.set(card, state);
-      for (const component of [spacer, label]) {
-        const render = component.render;
-        component.render = width => slot.options && state.layout?.owner === slot.options ? [] : render.call(component, width);
-      }
+      if (slot.notice) slot.notice(this, notice, () => nativeNotice.call(this, notice));
+      else nativeNotice.call(this, notice);
     };
+    slot.installed = true;
   }
-  const slot = prototype[PATCH]!;
-  slot.options = options;
-  return () => { if (slot.options === options) slot.options = undefined; };
+  const prepare = (card: Card, container: Surface, state: State, opts: Options): Layout | undefined => {
+    const box = fields(card);
+    const message = fields(box?.message);
+    const [label, blank, body] = container.children;
+    if (!(card instanceof Box) || box?.paddingY !== 1 || typeof box.paddingX !== "number" || typeof box.expanded !== "boolean" ||
+        message?.role !== "compactionSummary" || typeof message.summary !== "string" ||
+        typeof message.tokensBefore !== "number" || !Number.isFinite(message.tokensBefore) || message.tokensBefore < 0 ||
+        container.children.length !== 3 || !(label instanceof Text) || !(blank instanceof Spacer) || fields(blank)?.lines !== 1 ||
+        stripTerminalSequences(label.render(32).join("")).trim() !== "[compaction]") return undefined;
+
+    const { expanded } = box;
+    const current = box.message as Message;
+    let markdown: Component | undefined;
+    if (expanded) {
+      if (!(body instanceof Markdown)) return undefined;
+      const native = fields(body) as { theme?: MarkdownTheme; options?: MarkdownOptions } | undefined;
+      const transform = native?.options?.transform;
+      if (!native?.theme || typeof transform !== "function") return undefined;
+      const prefix = `**Compacted from ${current.tokensBefore.toLocaleString()} tokens**\n\n`;
+      const indent = cardDetailIndent().length - 1;
+      // Pi's transform runs extensions on the source, then adds a stock
+      // heading. Remove just that heading, since the receipt has it.
+      markdown = new Markdown(current.summary, indent, 0, native.theme, { color: text => opts.theme().fg("customMessageText", text) }, {
+        ...native.options,
+        transform: (source, cols) => {
+          const text = transform(source, cols);
+          return text.startsWith(prefix) ? text.slice(prefix.length) : text;
+        },
+      });
+    } else {
+      if (!(body instanceof Text)) return undefined;
+      state.key = /\(([^()]*) to expand\)$/u.exec(stripTerminalSequences(body.render(240).join("")).trim())?.[1];
+    }
+    const id = typeof box.messageId === "string" ? box.messageId : undefined;
+    const receipt = { before: current.tokensBefore, summary: estimateTokens(current), expanded, key: state.key, model: opts.model(id, current) };
+    const open = opts.open;
+    let target: { x: number; y: number; width: number } | undefined;
+    const header: Component = {
+      render(cols) {
+        let bill = state.bill;
+        const attribution = opts.billing(id, current);
+        const model = summaryModelRef(attribution?.model);
+        // Copilot bills in AIC, so its compaction never shows Pi's dollar
+        // estimate: the AIC price when the token buckets price, else no cost.
+        if (bill && model?.provider === "github-copilot" && attribution) {
+          const price = fields(state.usage) ? priceCall(model, state.usage as UsageTokens, Date.parse(attribution.timestamp)) : undefined;
+          bill = price?.status === "priced" ? { ...bill, cost: `~${formatAic(price.aic)} AIC` } : { tokens: bill.tokens };
+        }
+        const { rows, openX, openY } = renderReceipt({ ...receipt, bill }, cols, opts.theme(), opts.iconStyle(), !!open);
+        target = openY === undefined ? undefined : { x: openX, y: openY, width: cols };
+        return rows;
+      },
+      handleMouse(event) {
+        if (!open || !target || event.type !== "click" || event.button !== "left" || event.width !== target.width ||
+            event.y !== target.y || event.x < target.x || event.x >= target.x + OPEN_WIDTH) return undefined;
+        open(id, current, state.bill);
+        return { handled: true };
+      },
+      invalidate() { target = undefined; },
+    };
+    return { owner: opts, container, stock: container.children, styled: markdown ? [header, blank, markdown] : [header] };
+  };
+
+  slot.render = (card, width, nativeRender) => {
+    const opts = slot.active?.options;
+    const state = states.get(card) ?? {};
+    const region = card.children?.length === 1 ? fields(card.children[0]) : undefined;
+    const child = typeof region?.onMouse === "function" ? fields(region.child) : undefined;
+    const container = Array.isArray(child?.children) && typeof child?.render === "function" ? child as unknown as Surface : undefined;
+    if (!opts || !container || state.layout?.container !== container || state.layout.owner !== opts ||
+        (container.children !== state.layout.styled && container.children !== state.layout.stock)) {
+      restore(state.layout);
+      state.layout = undefined;
+    }
+    if (opts && container && !state.layout) state.layout = prepare(card, container, state, opts);
+    if (state.layout) {
+      states.set(card, state);
+      state.layout.container.children = state.layout.styled;
+      if (bindHalfBox(card, () => !!slot.active && states.get(card)?.layout?.owner === slot.active.options, glyph => opts!.theme().fg("accent", glyph), false, true)) return card.render(width);
+    }
+    return nativeRender();
+  };
+
+  slot.notice = (currentMode, notice, nativeNotice) => {
+    const children = currentMode.chatContainer?.children;
+    const tail = children?.length;
+    const card = children?.at(-1);
+    nativeNotice();
+    // Let Pi decide if a notice exists, and use its formatted billing numbers.
+    // Keep both native components so an unrecognized card never hides a bill.
+    const candidate = fields(notice);
+    if (!slot.active || candidate?.type !== "compaction_cost" || candidate.kind !== "compaction" || !(card instanceof SummaryCard) ||
+        !children || tail === undefined || children !== currentMode.chatContainer?.children || children.length !== tail + 2) return;
+    const [spacer, label] = children.slice(tail);
+    if (!(spacer instanceof Spacer) || fields(spacer)?.lines !== 1 || !(label instanceof Text)) return;
+    const match = /^(?:Compaction: )([\d.,]+[kM]?) tokens billed(?: \((~\$[\d.]+)\))?$/u
+      .exec(stripTerminalSequences(label.render(120).join("")).trim());
+    if (!match) return;
+    const state = states.get(card) ?? {};
+    state.bill = { tokens: match[1], cost: match[2] };
+    state.usage = candidate.usage;
+    states.set(card, state);
+    for (const component of [spacer, label]) {
+      const render = component.render;
+      component.render = width => slot.active && state.layout?.owner === slot.active.options ? [] : render.call(component, width);
+    }
+  };
+  const active = { options };
+  slot.active = active;
+  return () => { if (slot.active === active) slot.active = undefined; };
 }

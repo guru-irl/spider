@@ -7,7 +7,7 @@ import type { Peer, RoamConfig } from "./contracts";
 import { loadHerdrConfig } from "./host-config";
 import { readPeerReservationDatabase } from "./journal";
 import { readDirectPeerIntent, readDirectPeerSlots, preflightDirectPeerLocked, publishDirectPeerLocked, type PeerPublicationIntent } from "./peer-publication";
-import { openPeerReservations, type EnrollmentReservation } from "./peer-reservations";
+import { matchesReservedPeerRoute, openPeerReservations, type EnrollmentReservation } from "./peer-reservations";
 import { readPrivateProvisionJson } from "./provision-input";
 import { isRevoked } from "./revocation";
 import { readLocalIdentity } from "./runtime";
@@ -90,7 +90,7 @@ export function prepareOrdinaryPublicationLocked(root: string, before: Peer, pee
   }
   if (managed.alias !== peer.alias || managed.machineId !== peer.machineId) throw conflict();
   const slots = recorded?.before ?? readDirectPeerSlots(root, peer.alias, peer.machineId);
-  if (!recorded && (!equal(slots.peer, before) || !equal(slots.route, before))) throw conflict();
+  if (!recorded && (!equal(slots.peer, before) || !matchesReservedPeerRoute(managed, before, slots.route))) throw conflict();
   const intent = { operationId, alias: peer.alias, before: slots, after: { peer, route: peer } };
   preflightDirectPeerLocked(root, intent);
   return intent;

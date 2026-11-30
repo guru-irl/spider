@@ -19,7 +19,7 @@ import { collectCheckpointBlobs, assertSetupNotUndoing, beginRunCheckpoint, fini
 import { globalHerdrTemplatePaths } from '../templates/paths.js';
 import { LEGACY_SPIDER_LAYOUT, LEGACY_SPIDER_LAYOUT_KEYS, SPIDER_LAYOUT, SPIDER_LAYOUT_KEYS, layoutSelectionPath, legacySpiderLayoutPath, spiderLayoutPath } from '../look/names.js';
 import { awaitSpiderSelection, hasLegacyLayout, readLayoutSelection, readLayoutTargets, readLegacyLayout } from './layout-rename.js';
-import { retiredFonts } from './retired-fonts.js';
+import { retiredFontPaths, retiredFonts } from './retired-fonts.js';
 
 function runtimeTemplatePaths(request: SetupRequest): string[] {
   const instructions = join(request.config.globalRoot, 'herdr/instructions');
@@ -262,7 +262,7 @@ export async function setupHerdr(request: SetupRequest, parts: SetupParts): Prom
   const work = async (): Promise<SetupResult> => {
     const journal = await readJournal(request.journalRoot);
     const legacy = await readLegacyLayout(request.config.app.home, request.journalRoot, journal, request.replaceChanged);
-    const retired = await retiredFonts(request.config.app.home, journal, request.replaceChanged, request.config.fonts);
+    const retired = await retiredFonts(request.config.app.home, journal, request.replaceChanged, request.config.fonts, await pendingCheckpointBaselines(request.journalRoot), request.dryRun, parts.warn);
     await assertSetupNotUndoing(request.journalRoot);
     const layoutPath = spiderLayoutPath(request.config.app.home), legacyPath = legacySpiderLayoutPath(request.config.app.home);
     const layoutTargets = await readLayoutTargets(request.config.app.home, request.journalRoot, journal, legacy);
@@ -510,7 +510,7 @@ export async function setupHerdr(request: SetupRequest, parts: SetupParts): Prom
           throw new HerdrError('missing-mod-id', `No validated mod props for installed copy: ${modId}`);
       }
     const fileActions = await validateFiles(files, journal, request.overwriteUnownedKeys, plannedAppSettings(request), { replaceChanged: request.replaceChanged, planOnly: request.dryRun, pendingBaselines: await pendingCheckpointBaselines(request.journalRoot) });
-    fileActions.push(...retired.map(file => ({ path: file.path, action: 'remove' as const })));
+    fileActions.push(...retired.map(file => ({ path: file.path, action: 'remove' as const, ...(file.refusal ? { refusal: file.refusal } : {}) })));
     const selectionReplacement = fileActions.some(action => action.action === 'replace' && action.path === plannedAppSettings(request).path && files.some(file => file.path === action.path && (file.snapshotOnly || file.updateAfterCutover)));
     const selectionMode = selectionFile ? freshLook ? 'look' : 'layout'
       : selectionReplacement && selection?.layout === SPIDER_LAYOUT && !migration ? 'look' : undefined;
@@ -644,7 +644,13 @@ export async function setupHerdr(request: SetupRequest, parts: SetupParts): Prom
       }
       await ensureSessionFeedDirectory(request.config.globalRoot);
       const endpointWrites = await observeWrites([join(request.config.globalRoot, 'herdr/installation.json'), ...(endpointPlan?.paths ?? [])], async () => await parts.stagePaneEndpoint?.(request) ?? []);
+      const sweepRetiredFonts = async () => {
+        const paths = retiredFontPaths(request.config.app.home);
+        if (journal.entries.some(entry => paths.includes(entry.path) && entry.after === null))
+          await rmdir(join(request.config.app.home, 'fonts')).catch(error => { if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error; });
+      };
       if (unchanged) {
+        await sweepRetiredFonts();
         await bootstrap(); // Repair root loss without repeating cutover or unrelated setup writes.
         const doctor = await verify();
         if (doctor.failures.length) throw new HerdrError('setup-verification-failed', 'Installed setup failed verification', { failures: doctor.failures });
@@ -708,7 +714,7 @@ export async function setupHerdr(request: SetupRequest, parts: SetupParts): Prom
         await recordWrites([file.path]);
         writes.push(file.path);
       }
-      if (retired.length) await rmdir(join(request.config.app.home, 'fonts')).catch(error => { if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error; });
+      await sweepRetiredFonts();
       for (const file of appFiles)
         if (file !== selectionFile && (await snapshot(file.path)).hash !== file.expected) throw new HerdrError('concurrent-settings-edit', `Changed before app selection: ${file.path}`);
       for (const path of releasedSounds) parts.warn(`${path}: sounds.enabled was changed by the user and released.`);

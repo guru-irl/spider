@@ -7,7 +7,7 @@ import { controlConfig } from "../control";
 import { mountAgentsUI } from "../agents/mount";
 import { openDb, migrate, bus, type Db } from "@spider/db-core";
 import { VERSION } from "@earendil-works/pi-coding-agent";
-import { Container, TuiAltScreen, getCapabilities, setCapabilities, stripTerminalSequences, type Component, type TuiMouseEvent } from "@earendil-works/pi-tui";
+import { Container, TuiAltScreen, getCapabilities, setCapabilities, stripTerminalSequences, visibleWidth, type Component, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { scratchDbPath, cleanupScratch } from "@spider/db-core/testutil";
 import { installAgentsUI, registerAgentsUI, buildAgentsSelector } from "../agents/agents-ui";
 import { AgentStore, type AgentActions } from "@spider/ui";
@@ -66,17 +66,18 @@ function watchDetailReads(db: Db) {
   return { counts, restore: () => spy.mockRestore() };
 }
 
-function realCustomHarness(db: Db, options: { mode?: "regular" | "fullscreen"; piVersion?: string | null; mountCwd?: string; documentRows?: number; actions?: AgentActions; iconStyle?: "text" | "nerd" } = {}) {
+function realCustomHarness(db: Db, options: { mode?: "regular" | "fullscreen"; piVersion?: string | null; mountCwd?: string; documentRows?: number; actions?: AgentActions; iconStyle?: "text" | "nerd"; modelName?: (id: string) => string | undefined; formatRunCost?: () => string } = {}) {
   const h = agentsHostFixture(options);
   const pi = { registerShortcut: vi.fn(), registerCommand: vi.fn() };
   const piVersion = options.piVersion === null ? undefined : options.piVersion ?? "1.2.0";
   const dispose = (options.mountCwd
     ? mountAgentsUI(pi, { ui: h.ui } as never, { db, sessionId: "s", cwd: options.mountCwd, piVersion } as never)
-    : installAgentsUI(pi, { ui: h.ui } as never, { db, sessionId: "s", piVersion, actions: options.actions, iconStyle: options.iconStyle } as never)) as (() => void) & { openOverlay(): Promise<void> };
+    : installAgentsUI(pi, { ui: h.ui } as never, { db, sessionId: "s", piVersion, actions: options.actions, iconStyle: options.iconStyle,
+      modelName: options.modelName, formatRunCost: options.formatRunCost } as never)) as (() => void) & { openOverlay(): Promise<void> };
   const compositor = Reflect.get(h.view.tui, "compositeOverlays");
   const start = async () => { void dispose.openOverlay(); await h.settle(); };
   closeHarnesses.push(async () => { dispose(); h.releaseHeld(); await h.settle(); h.close(); });
-  return { ...h, compositor, dispose, start };
+  return { ...h, compositor, dispose, start, pi };
 }
 
 function actions(kill: AgentActions["kill"]): AgentActions {
@@ -183,6 +184,132 @@ describe("installAgentsUI", () => {
   });
 
 
+});
+
+function tableRows(h: ReturnType<typeof realCustomHarness>, width = 120): string[] {
+  return h.focused()?.render(width).map(stripTerminalSequences).map(row => row.trimEnd()) ?? [];
+}
+
+it.each(["fullscreen", "regular"] as const)("Option+Shift+Up covers the %s terminal and Esc restores chat", async mode => {
+  const h = realCustomHarness(seededDb(`aui-cover-${mode}`, 2), { mode, documentRows: 2 });
+  const [, shortcut] = h.pi.registerShortcut.mock.calls.find(([key]) => key === "alt+shift+up")!;
+  void shortcut.handler({});
+  await h.settle();
+  const body = tableRows(h);
+  expect(body[0]?.trim()).toBe("Agents · 2 running");
+  expect(body).toHaveLength(40);
+  expect(body.findIndex(row => row.includes("Open from chat: Option+Shift+↑"))).toBeGreaterThan(0);
+  expect(body.join("\n")).toContain("↑↓ agent   Enter open   Esc close");
+  const terminal = h.view.terminal.screen().join("\n");
+  expect(terminal).toContain("Agents · 2 running");
+  expect(terminal).not.toContain("[editor]");
+  await h.send("\x1b");
+  expect(h.focused()).toBe(h.view.editor);
+});
+
+it("opens the table from the compact dock but ignores a click after its text", async () => {
+  const h = realCustomHarness(seededDb("aui-dock-click", 2));
+  const footer = h.ui.widgets.get("spider-agents")! as Component & { handleMouse(event: TuiMouseEvent): unknown };
+  footer.render(120);
+  const event: TuiMouseEvent = { type: "press", button: "left", x: 80, y: 0, width: 120, height: 1,
+    screenX: 80, screenY: 0, shift: false, alt: false, ctrl: false };
+  expect(footer.handleMouse(event)).toBeUndefined();
+  expect(footer.handleMouse({ ...event, type: "click" })).toBeUndefined();
+  expect(h.stack()).toHaveLength(0);
+  const press = { ...event, x: 1, screenX: 1 };
+  expect(footer.handleMouse(press)).toMatchObject({ handled: true });
+  expect(footer.handleMouse({ ...press, type: "click" })).toMatchObject({ handled: true });
+  await h.settle();
+  expect(tableRows(h)[0]?.trim()).toBe("Agents · 2 running");
+});
+
+it("aligns table columns, freezes finished time, and drops optional columns in order", async () => {
+  const db = seededDb("aui-table-layout", 2);
+  const now = Date.now();
+  db.prepare("UPDATE runs SET role = 'reviewer', name = 'setup-review', ended_at = ?, started_at = ?, status = 'done', step_count = 22, model = 'p/claude-opus', thinking = 'high', task = ? WHERE id = 'r1'")
+    .run(now - 100, now - 60_100, "Review the layout and report any long or wrapped task text. ".repeat(4));
+  db.prepare("UPDATE runs SET started_at = ?, model = 'p/luna', thinking = 'low' WHERE id = 'r2'").run(now - 500);
+  const h = realCustomHarness(db, { formatRunCost: () => "60 AIC", modelName: id => id === "p/claude-opus" ? "Claude Opus" : undefined });
+  await h.start();
+  const rows = tableRows(h);
+  expect(rows[0]?.trim()).toBe("Agents · 1 running · 1 done");
+  const header = rows.find(row => /^\s*role\s+name/u.test(row))!;
+  expect(header.trim().split(/\s+/u)).toEqual(["role", "name", "turns", "time", "model", "thinking", "aic", "task"]);
+  const finished = rows.find(row => row.includes("setup-review"))!;
+  const active = rows.find(row => /\btwo\b/u.test(row))!;
+  expect(rows.indexOf(active)).toBeLessThan(rows.indexOf(finished));
+  expect(finished.trim()).toMatch(/^✓ +reviewer +setup-review +22 +1m0s +Claude Opus +high +60(?: AIC)? +Review.*…$/u);
+  expect(finished.indexOf("setup-review")).toBe(header.indexOf("name"));
+  expect(finished.indexOf("22") + 1).toBe(header.indexOf("turns") + 4);
+  expect(finished.indexOf("1m0s") + 3).toBe(header.indexOf("time") + 3);
+  expect(active).toMatch(/▸ ◇ +worker +two +1 +\d+s +luna +low/u);
+  const seen: string[] = [];
+  for (let width = 120; width >= 18; width--) {
+    const screen = tableRows(h, width);
+    expect(screen.every(row => visibleWidth(row) <= width)).toBe(true);
+    const heading = screen.find(row => /^\s*(role|rol…)\s+nam/u.test(row));
+    const optional = heading?.match(/\b(turns|model|thinking|aic|task)\b/gu)?.join(" ") ?? "";
+    if (optional !== seen.at(-1)) seen.push(optional);
+  }
+  expect(seen).toEqual(["turns model thinking aic task", "turns model thinking aic", "turns model thinking", "turns model", "model", ""]);
+});
+
+it("selects a neighbour as a run vanishes, and Enter still opens its detail", async () => {
+  const db = seededDb("aui-table-vanish", 2);
+  const h = realCustomHarness(db);
+  await h.start();
+  expect(tableRows(h).find(row => row.includes("▸"))).toContain("two");
+  await h.send("\x1b[B");
+  expect(tableRows(h).find(row => row.includes("▸"))).toContain("one");
+  db.prepare("UPDATE runs SET status = 'done', ended_at = ? WHERE id = 'r1'").run(Date.now() - 20_000);
+  bus.emit({ sessionId: "s", runId: "r1", ts: Date.now(), type: "status" });
+  await h.settle();
+  expect(tableRows(h).find(row => row.includes("▸"))).toContain("two");
+  expect(tableRows(h).join("\n")).not.toContain(" one ");
+  await h.send("\r");
+  expect(tableRows(h).join("\n")).toContain("two");
+  expect(h.focuses).toEqual(["selector", "detail"]);
+  await h.send("\x1b");
+  expect(tableRows(h)[0]?.trim()).toBe("Agents · 1 running");
+  await h.send("\x03");
+  expect(h.focused()).toBe(h.view.editor);
+});
+
+it("clicks a table row to select it, then clicks it again to drill", async () => {
+  const h = realCustomHarness(seededDb("aui-table-click"));
+  await h.start();
+  const table = h.focused() as Component & { handleMouse(event: TuiMouseEvent): unknown };
+  const y = tableRows(h).findIndex(row => /\bone\b/u.test(row));
+  expect(y).toBeGreaterThan(0);
+  const event: TuiMouseEvent = { type: "press", button: "left", x: 6, y, width: 120, height: 40,
+    screenX: 6, screenY: y, shift: false, alt: false, ctrl: false };
+  for (let i = 0; i < 2; i++) {
+    expect(table.handleMouse(event)).toMatchObject({ handled: true });
+    expect(table.handleMouse({ ...event, type: "click" })).toMatchObject({ handled: true });
+    await h.settle();
+    if (i === 0) {
+      expect(h.focused()).toBe(table);
+      expect(tableRows(h).find(row => row.includes("▸"))).toContain("one");
+    }
+  }
+  expect(h.focuses).toEqual(["selector", "detail"]);
+  expect(tableRows(h).join("\n")).toContain("one");
+});
+
+it("has a visible empty state and no input trap after the last run disappears", async () => {
+  const db = seededDb("aui-table-empty", 1);
+  const h = realCustomHarness(db);
+  await h.start();
+  db.prepare("UPDATE runs SET status = 'done', ended_at = ? WHERE id = 'r1'").run(Date.now() - 20_000);
+  bus.emit({ sessionId: "s", runId: "r1", ts: Date.now(), type: "status" });
+  await h.settle();
+  expect(tableRows(h)[0]?.trim()).toBe("No agents");
+  await h.send("\r");
+  expect(h.stack()).toHaveLength(1);
+  await h.send("\x1b");
+  expect(h.focused()).toBe(h.view.editor);
+  await h.start();
+  expect(tableRows(h)[0]?.trim()).toBe("No agents");
 });
 
 const th = { fg: (_t: string, s: string) => s, bg: (_t: string, s: string) => s, bold: (s: string) => s, italic: (s: string) => s, glyph: "🕸" };

@@ -19,7 +19,7 @@ function childTarget(db: Db | undefined, target: string, sessionId: string): Tar
 /** Peer transport resolves its route before persistence. Live RPC children use their owner's stdin directly. */
 export function makeMessageHandler(): (args: any, ctx: any) => Promise<{ content: string; isError: boolean; details: any }> {
   return async function messageHandler(args: any, ctx: any) {
-    let runLabel: { runId: string; runName: string } | undefined;
+    let runLabel: { runId: string; runName?: string } | undefined;
     const refuse = (error: string) => ({ content: `Message refused: ${error}`, isError: true,
       details: { error, accepted: false, delivered: false, queued: false, delivery: "refused", recipientAcknowledged: false, ...runLabel } });
     let remoteDb: Db | undefined;
@@ -37,7 +37,7 @@ export function makeMessageHandler(): (args: any, ctx: any) => Promise<{ content
         if (selected.length > 1) return refuse(`Target '${to}' matches multiple subagent runs. Use a full run ID.`);
         if (selected.length === 1) {
           const route = selected[0];
-          runLabel = { runId: route.run_id, runName: "subagent" };
+          runLabel = { runId: route.run_id };
           if (!existsSync(route.db_path)) return refuse(`Subagent ${route.run_id}'s owning database is unavailable; steering was not attempted.`);
           remoteDb = openDbAt(route.db_path, "worktree"); eventDb = remoteDb;
           matches = childTarget(remoteDb, route.run_id, ctx.sessionId ?? "");
@@ -54,7 +54,7 @@ export function makeMessageHandler(): (args: any, ctx: any) => Promise<{ content
       if (matches.length > 1) return refuse(`Target '${to}' matches multiple subagent runs. Use a full run ID.`);
       if (matches.length === 1) {
         run = matches[0];
-        runLabel = { runId: run.id, runName: run.name ?? run.agent };
+        runLabel = { runId: run.id, ...(run.name?.trim() ? { runName: run.name } : {}) };
         if (!isLocalRun(eventDb, run.id)) return refuse(`Subagent ${run.id} is history from another machine.`);
         if (["done", "failed", "cancelled"].includes(run.status)) return refuse(`Subagent ${run.id} is ${run.status}. Messaging cannot resume it. Start a fresh run with the corrected brief.`);
         if (run.status !== "running") return refuse(`Subagent ${run.id} is ${run.status}, not running. It cannot accept a steer.`);

@@ -2,9 +2,9 @@ import { mixColors, parseColor } from "@earendil-works/pi-tui";
 import type { Theme, ThemeToken } from "@earendil-works/pi-coding-agent";
 import { cardTitleIcon, type IconStyle, type PillVariant } from "@spider/ui";
 
-/** A square highlight, padded by one terminal cell on each side. */
-export function renderHighlightPill(theme: Partial<Pick<Theme, "colors" | "style">> | undefined, color: string, text: string, variant: PillVariant = "tint", background = "toolSuccessBg"): string {
-  const label = ` ${text} `;
+/** A square highlight. Card titles supply their left padding via the shell gutter. */
+export function renderHighlightPill(theme: Partial<Pick<Theme, "colors" | "style">> | undefined, color: string, text: string, variant: PillVariant = "tint", background = "toolSuccessBg", leftPadding = " "): string {
+  const label = `${leftPadding}${text} `;
   if (!theme?.colors || typeof theme.style !== "function") return label;
   try {
     const neutral = color === "muted" || color === "gray" || color === "grey";
@@ -21,6 +21,10 @@ export function isShippedToolCard(tool: unknown): tool is "spider" | "intercom" 
 
 type TitleTheme = Partial<Pick<Theme, "colors" | "style" | "fg" | "bold">>;
 
+export function cardTitleSeparator(pill: boolean): string {
+  return pill ? " " : " · ";
+}
+
 /** Paint the shared title in the call row the card shell mounts. The name and
  *  the icon share the pill, while subjects and role accents stay outside it. */
 export function renderCardTitle(theme: TitleTheme | undefined, tool: "spider" | "intercom" | "contact_supervisor",
@@ -28,7 +32,7 @@ export function renderCardTitle(theme: TitleTheme | undefined, tool: "spider" | 
   const { action, color, background } = options;
   const glyph = cardTitleIcon(style, tool === "spider" ? action ?? label : tool);
   if (color && theme?.colors && typeof theme.style === "function") {
-    return { title: renderHighlightPill(theme, color, glyph + label, "solid", background), pill: true };
+    return { title: renderHighlightPill(theme, color, `${glyph} ${label}`, "solid", background, ""), pill: true };
   }
   const fg = (text: string) => {
     try { return theme?.fg?.("toolTitle", text) ?? text; } catch { return text; }

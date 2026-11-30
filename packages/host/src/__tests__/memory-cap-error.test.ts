@@ -177,7 +177,7 @@ it.each([false, true])("forwards explicit command error flags for bare details (
     result: { text: "Execution refused by policy", details: {}, isError },
   } }, { expanded }, theme).render(240).join("\n");
   const failed = render(true);
-  expect(failed).toContain("× Execution refused by policy");
+  expect(failed).toContain("×  Execution refused by policy");
   expect(failed).not.toContain("exit 0");
   const succeeded = render(false);
   expect(succeeded).toContain("exit 0");

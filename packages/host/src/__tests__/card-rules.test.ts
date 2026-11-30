@@ -21,24 +21,19 @@ function bodyViolations(body: string[], fixture: Pick<Fixture, "name" | "verb" |
       if (!callGap && !itemGap && fixture.verb !== "escalation") failures.push(["blank inside item", `${i}: ${body[i + 1] ?? "<end>"}`]);
       continue;
     }
-    const columns = /^ {1}(?:\S| {2}\S| {3}\S)/u;
-    const detailIndent = "    ";
-    const runRow = fixture.verb === "run" && line.startsWith(detailIndent);
-    const memoryIndent = fixture.verb === "recall" ? 14 : fixture.name === "control memory pending" ? 16 : 0;
-    const memoryRow = memoryIndent > 0 && (/^ {2}(?:preference|convention|tool-quirk|failure|correction|insight)(?:\s|…)/u.test(line)
-      || new RegExp(`^ {${memoryIndent}}\\S`, "u").test(line));
-    const searchHead = fixture.verb === "search" ? body.slice(0, i).findLast(row => /^ \d+\. /u.test(row)) : undefined;
-    const searchPrefix = searchHead?.match(/^ \d+\.  [^ ]+/u)?.[0];
-    const searchIndent = searchPrefix === undefined ? 0 : visibleWidth(searchPrefix) + 2;
-    const searchRow = searchIndent > 0 && new RegExp(`^ {${searchIndent}}\\S`, "u").test(line);
-    if (!columns.test(line) && !runRow && !memoryRow && !searchRow) failures.push(["columns", line]);
-    if (fixture.verb === "run" && !runRow) failures.push(["run indent", line]);
     const marker = line.trimStart();
-    const taskText = marker.startsWith("↳") ? marker.slice(1).trimStart().replace(/…$/u, "").trimEnd() : "";
-    const nerdTask = fixture.verb === "run" && style === "nerd" && taskText && fixture.taskStarts?.some(task => task.startsWith(taskText));
+    const glyphs = [...statusGlyphs, "$", "↳", icon(style, "result").trimEnd(),
+      icon(style, "todoPending").trimEnd(), icon(style, "todoDone").trimEnd()];
+    const glyph = glyphs.find(g => marker === g || marker.startsWith(`${g} `));
+    const columns = /^ {1}(?:\S| {3}\S)/u;
+    if (!columns.test(line)) failures.push(["columns", line]);
     const restartAnnotation = fixture.name === "control config list" && marker.startsWith(`${icon(style, "warning")}restart`);
-    const detailStatus = fixture.verb === "run" || fixture.name === "exec running" && marker.startsWith("● running");
-    if (line.startsWith("   ") && !detailStatus && !nerdTask && !restartAnnotation && statusGlyphs.some(glyph => marker === glyph || marker.startsWith(`${glyph} `))) failures.push(["glyph column", line]);
+    if (glyph && !restartAnnotation) {
+      const first = visibleWidth(line.slice(0, line.indexOf(glyph)));
+      if (first !== 1) failures.push(["glyph column", line]);
+      const gap = marker.slice(glyph.length).match(/^ +/u)?.[0] ?? "";
+      if (gap && first + visibleWidth(glyph + gap) !== 4) failures.push(["glyph text column", line]);
+    }
   }
   return failures;
 }
@@ -60,23 +55,24 @@ test("layout checks reject misplaced glyphs and invalid blank rows", () => {
   }
   expect(bodyViolations(["     continuation"], single, "text")).toContainEqual(["columns", "     continuation"]);
   expect(bodyViolations(["    continuation"], single, "nerd")).toEqual([]);
-  expect(bodyViolations(["    ✓ completed"], { ...single, verb: "run" }, "text")).toEqual([]);
-  expect(bodyViolations([" ✓ misplaced"], { ...single, verb: "run" }, "text")).toContainEqual(["run indent", " ✓ misplaced"]);
+  expect(bodyViolations([" ✓  completed"], { ...single, verb: "run" }, "text")).toEqual([]);
+  expect(bodyViolations([" ✓ misplaced"], { ...single, verb: "run" }, "text")).toContainEqual(["glyph text column", " ✓ misplaced"]);
   expect(bodyViolations([" item", "", " detail"], single, "text").map(([rule]) => rule)).toContain("blank inside item");
   expect(bodyViolations([" item", "", "", " next"], single, "text").map(([rule]) => rule)).toContain("doubled spacer");
   expect(bodyViolations([" item", ""], single, "text").map(([rule]) => rule)).toContain("doubled spacer");
   const multi = { ...single, groups: 2, itemBoundary: /^ next item/u };
   expect(bodyViolations([" item", "", " next item"], multi, "text")).toEqual([]);
   expect(bodyViolations([" item", "", " ⎿ detail"], multi, "text").map(([rule]) => rule)).toContain("blank inside item");
-  expect(bodyViolations([" ⎿ command", "", " ✓ result"], { ...single, callDetails: true }, "text")).toEqual([]);
-  expect(bodyViolations([" ⚠ warning", "", "   paragraph"], { ...single, verb: "escalation" }, "text")).toEqual([]);
+  expect(bodyViolations([" ⎿ command", "", " ✓  result"], { ...single, callDetails: true }, "text")).toEqual([]);
+  expect(bodyViolations([" ⚠ warning", "", "    paragraph"], { ...single, verb: "escalation" }, "text")).toEqual([]);
 });
 
-test("command details align with the title without a marker in both styles", () => {
+test("the exec prompt and command align with the title in both styles", () => {
   const fixture = fixtures.find(f => f.name === "exec")!;
   for (const style of styles) {
     const [title, detail] = fixture.render(120, false, style).map(stripTerminalSequences);
     expect(detail).not.toContain("└");
+    expect(detail.indexOf("$")).toBe(1);
     expect(visibleWidth(title.slice(0, title.indexOf("exec")))).toBe(visibleWidth(detail.slice(0, detail.indexOf("sqlite3"))));
   }
 });
@@ -101,7 +97,7 @@ test.each([
   ["exec timeout", "timed out", "exit 1"],
   ["exec signal", "signal SIGTERM", "exec"],
   ["exec stderr", "warning: missing file", "ready"],
-  ["run no name", "× worker ·", "↑"],
+  ["run no name", "×  worker ·", "↑"],
   ["run thinking notice", "thinking capped to high", "tia-3"],
   ["message remote refusal", "→ subagent · refused", "owning database"],
   ["message unavailable", "recipient unavailable", "Recipient is unavailable"],
@@ -115,12 +111,12 @@ test.each([
   ["control config errors", "Invalid configuration", "ui.icons"],
   ["control upstream-watch candidates", "Fix packaging", "1 candidates"],
   ["control upstream-watch marked", "Marked superpowers", "2a8368ee"],
-  ["notification: run no name", "✓ worker", "↑ Finished"],
+  ["notification: run no name", "✓  worker", "↑  Finished"],
   ["notification: chain stopped", "chain stopped at step 2 of 3", "provider failed"],
   ["notification: organism partial", "partial", "Review timed out"],
   ["notification: organism failed", "failed", "Review failed"],
-  ["notification: escalation blocked", "× blocked", "The rebuild"],
-  ["notification: escalation question", "? question", "The rebuild"],
+  ["notification: escalation blocked", "×  blocked", "The rebuild"],
+  ["notification: escalation question", "?  question", "The rebuild"],
   ["run paragraph breaks", "Read the logs", "Manifest missing"],
   ["search paragraph breaks", "Check files before upload", "Check the manifest after building"],
   ["loop paragraphs", "Loop check-release", "Next check is scheduled"],
@@ -185,7 +181,7 @@ for (const fixture of fixtures) {
             const gap = body.indexOf("");
             check("call separator", fixture.callOnly ? gap === -1 : gap > 0 && Boolean(body[gap + 1]));
             const commandRows = gap === -1 ? body : body.slice(0, gap);
-            check("command indent", commandRows[0]?.startsWith("    ") === true, commandRows[0]);
+            check("command indent", commandRows[0]?.startsWith(fixture.verb === "exec_file" ? "    " : " $  ") === true, commandRows[0]);
           }
           for (const [rule, sample] of bodyViolations(body, fixture, style)) check(rule, false, sample);
           for (const line of plain) {

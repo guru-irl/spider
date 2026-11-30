@@ -253,7 +253,7 @@ it("aligns the compaction icon, title and body with the tool card in both icon m
 it("puts the organism status and counts on the same row, with the review below", () => {
   const f = frame("text"); f.add("organism");
   const rows = plain(f.chat.render(width));
-  expect(rows).toContain("▌ ✓ completed · 1 memories · 0 skills queued · 4 todos");
+  expect(rows).toContain("▌ ✓  completed · 1 memories · 0 skills queued · 4 todos");
   expect(rows[rows.findIndex(row => row.includes("completed")) + 1]).toContain("Review:");
 });
 

@@ -7,6 +7,7 @@ import { RELEASE_ENTRIES, releaseRequestDigest, type ReleaseArguments } from "..
 import { beginRelease, finishRelease, inspectRelease } from "../release-receipt";
 import { openDb } from "@spider/db-core";
 import { main } from "../cli";
+import { safeControlOutcome } from "../commands";
 import * as transportModule from "../transport";
 import * as hubModule from "../production-hub";
 import * as provisionModule from "../provision";
@@ -145,6 +146,32 @@ it.each([
     { out() {}, err(text) { errors += text; } });
   expect(code).toBe(3);
   expect(errors).toBe(`${reason}\n`);
+});
+
+it.each([
+  ["unknown legacy code", { error: "unknown-from-old-release" }, "invalid-provision-reply"],
+  ["bare legacy failure", { error: "provision-failed" }, "provision-failed (release-observe)"],
+  ["validated destination cause", { error: "provision-failed", cause: { errno: "ENOENT" } }, "provision-failed (release-observe: ENOENT)"],
+] as const)("reports %s in the enrollment JSON without changing the pending outcome", async (_label, reply, reason) => {
+  const f = enrollmentFixture();
+  f.remote.provisionError = { action: "release-observe", reply };
+  const outcome = await f.enroll(f.remote, "failed-reply");
+  expect(outcome.code).toBe(3);
+  expect(outcome.envelope).toEqual({ code: 3, reason, operationId: "failed-reply", home: null, epoch: null, repairCommand: null, value: null });
+  expect(JSON.stringify(outcome)).not.toContain("unknown-from-old-release");
+  expect(JSON.stringify(f.journal.read("failed-reply-install"))).not.toContain("unknown-from-old-release");
+});
+
+it.each([
+  ["trailing newline", "provision-failed (release-observe: ENOENT)\n"],
+  ["lowercase errno", "provision-failed (release-observe: enoent)"],
+  ["33-character errno", `provision-failed (release-observe: E${"A".repeat(32)})`],
+  ["worker action", "provision-failed (release: ENOENT)"],
+  ["trailing text", "provision-failed (release-observe: ENOENT) x"],
+  ["unknown error name", "provision-failed (release-observe: CustomError)"],
+])("replaces a provisioning JSON reason with %s", (_label, reason) => {
+  expect(safeControlOutcome({ code: 3, reason, operationId: "failed-reply", home: null,
+    epoch: null, repairCommand: null, value: null }, "enrollment").reason).toBe("control-failed");
 });
 
 it("previews and records the fixed selection and exact selected Copilot auth bytes", async () => {

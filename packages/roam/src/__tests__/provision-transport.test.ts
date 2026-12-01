@@ -488,6 +488,10 @@ it("rejects malformed or misplaced causes as invalid provision replies", async (
       .map(cause => ({ ...base, cause })),
     { ...base, cause: { errno: "ENOENT" }, message: "fixture-private" },
     { ...base, error: "command-failed", cause: { name: "Error" } },
+    { ...base, error: "unknown-from-old-release", cause: { name: "Error" } },
+    { ...base, error: "unknown-from-old-release" },
+    { ...base, error: "unknown from old release" },
+    { ...base, error: "a".repeat(65) },
     { version: 1, kind: "provision", value: { state: "started" }, cause: { name: "Error" } },
   ];
   for (const reply of invalid) {

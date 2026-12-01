@@ -96,7 +96,7 @@ function loadView(source: string, ports: Record<string, unknown>): any {
   const name = /class (\w+) extends View/.exec(code)![1];
   return new Function('ports', `const { ${Object.keys(ports).join(', ')} } = ports; ${code}; return ${name};`)(ports);
 }
-function fixture(version: SpacesAVersion, options: { presented?: boolean; checking?: boolean; sortMenu?: boolean; feedRoot?: boolean; clipboard?: boolean; corruptStorage?: boolean; ports?: Record<string, unknown> } = {}) {
+function fixture(version: SpacesAVersion, options: { presented?: boolean; checking?: boolean; sortMenu?: boolean; feedRoot?: boolean; clipboard?: boolean; corruptStorage?: boolean; paneServiceConfigured?: boolean; scheduledModel?: boolean; ports?: Record<string, unknown> } = {}) {
   const nativeAgents = [agent('box-1.invalid/unpinned', 'p1'), agent('local', 'p2'), agent('box-1.invalid/pinned', 'p3', true), agent('proxy', 'p4')];
   const nativeTerminals: any[] = [terminal('box-1.invalid/unpinned'), terminal('local'), terminal('box-1.invalid/pinned'),
     terminal('proxy', { 'spider.kind': 'roam-proxy', 'spider.machine': 'box-2.invalid', 'spider.owner-terminal': 'box-2.invalid/owner' })];
@@ -130,7 +130,7 @@ function fixture(version: SpacesAVersion, options: { presented?: boolean; checki
     spawn(fn: (cx: any) => unknown) { return fn(cx); },
   };
   if (options.clipboard === false) delete cx.write_to_clipboard;
-  const props = { modId: 'spider-agents', localMachineName: 'desk-fixture', labelContract: HerdrLabelContract, retention: { completedHours: 24, completedRows: 50 }, machines: [{ name: 'box-5.invalid' }], nodePath: 'node', cliPath: 'cli', feedRoot: options.feedRoot ? '/fixture/feeds' : undefined, sortMenu: options.sortMenu ?? false };
+  const props = { modId: 'spider-agents', localMachineName: 'desk-fixture', labelContract: HerdrLabelContract, retention: { completedHours: 24, completedRows: 50 }, machines: [{ name: 'box-5.invalid' }], nodePath: 'node', cliPath: 'cli', paneServiceConfigured: options.paneServiceConfigured, feedRoot: options.feedRoot ? '/fixture/feeds' : undefined, sortMenu: options.sortMenu ?? false };
   const host = {
     ...children, ...look, ...feed, ...grouping, ...connections, ...consoleGroups, ...navigation, ...paneServiceState, ...moves, describeOpenFailure,
     createFeedReader: () => ({ read: async () => ({ feeds: [], errors: [] }), close: async () => { readerClosed++; } }),
@@ -165,15 +165,20 @@ function fixture(version: SpacesAVersion, options: { presented?: boolean; checki
   const Agents = loadView(source, host);
   const view = new Agents();
   view.init({}, cx);
+  const flushTasks = (limit = Infinity) => {
+    while (deferred.length && limit > 0) {
+      const task = deferred.shift()!;
+      if (!task.cancelled) { limit--; task.callback(cx); }
+    }
+  };
   const render = view.render.bind(view);
-  view.render = (context: any) => {
+  if (!options.scheduledModel) view.render = (context: any) => {
     // These UI tests inject navigation targets independently of the host snapshots.
     // Rebuild before drawing so changes to that fake projection are observable.
     if (view.spiderModelEnabled) {
       if (view.spiderModel) view.spiderModel.inputKey = null;
       view.spiderRequestRefresh();
-      let task;
-      while ((task = deferred.shift())) if (!task.cancelled) task.callback(cx);
+      flushTasks();
     }
     return render(context);
   };
@@ -188,6 +193,7 @@ function fixture(version: SpacesAVersion, options: { presented?: boolean; checki
     waitForExec() { return execCalls.length ? Promise.resolve() : new Promise<void>(resolve => { execStarted = resolve; }); },
     waitForNotice() { return new Promise<void>(resolve => noticeWaiters.push(resolve)); },
     waitForWatches(count: number) { return watches.length >= count ? Promise.resolve() : new Promise<void>(resolve => watchWaiters.push({ count, resolve })); },
+    flushTasks,
     setExec(fn: typeof execResult) { execResult = fn; },
   };
 }
@@ -335,6 +341,170 @@ it('0.1.16: configured Agents retain service routing across snapshot failures', 
     expect.soft(byId(root, `ag-${address}`)?.events.on_click).toBeUndefined();
     expect.soft(test.commands.filter(([name]) => name === 'pane.focus')).toEqual([]);
   } finally { clock.mockRestore(); await test.view.close(); }
+});
+
+const exitRoot = '/fixture/feeds';
+const exitPath = `${exitRoot}/sessions/example/session.json`;
+const microtasks = async () => { for (let i = 0; i < 16; i++) await Promise.resolve(); };
+function exitFixture(version: SpacesAVersion = '0.1.18') {
+  const target = { coreId: 'local-core', terminalId: 'local', address: 'local-core/local', createdMs: 42, identityLabels: {}, alias: null as string | null, machineId: null, kind: 'session', sessionId: 'example', generation: 'gen-one', homeEpoch: 0, runId: null, consoleId: null, name: 'Quitting agent', cwd: '/fixture' };
+  const ownTerminal = { ...emptyRunName.owner.terminal, coreId: 'local-core', terminalId: 'local', address: 'local' };
+  const owner = { ...emptyRunName.owner, sessionId: 'example', generation: 'gen-one', terminal: ownTerminal };
+  const row = { sessionId: 'example', generation: 'gen-one', owner, target, name: 'Quitting agent', status: 'working', machineKey: 'local-core', children: [], consoles: [], unavailableReason: null };
+  const binding = { id: 'binding', revision: 1, mode: 'native', role: 'agent', target, proxy: null, slot: { space: 's1', tab: 'tab', pane: 'p2' }, visibility: 'visible', launch: 'acknowledged', closeOperationId: null, conversion: null as null | { state: string; destination: typeof target | null } };
+  const closed = { ...emptyRunName, sessionId: 'example', generation: 'gen-one', owner, lifecycle: 'closed', runs: { rows: [], total: 0, truncated: false } };
+  let snapshot = { version: 1, kind: 'snapshot', complete: true, omittedRows: 0, revision: 1, machines: [], targetFacts: {}, rows: [row], presentations: [binding] };
+  let read: () => Promise<string | null> = async () => JSON.stringify(closed);
+  let reloads = 0, requests = 0, watchNumber = 0, visible = true;
+  const pathsRead: string[] = [];
+  const moves: Record<string, unknown> = {};
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(100000);
+  const test = fixture(version, { presented: true, feedRoot: true, paneServiceConfigured: true, scheduledModel: true, ports: {
+    projectNavigation: navigation.projectNavigation,
+    readTextFile: (path: string) => { pathsRead.push(path); return read(); },
+    createFeedReader: () => ({ read: async () => { reloads++; return { feeds: [], errors: [], moves }; }, close: async () => {} }),
+    requestPaneService: async () => { requests++; return snapshot; },
+    globalThis: { window: { sessionStorage: {} } },
+    window: () => ({ active: true, platform: 'macos', visible }),
+    createMoveDisplays: () => ({ tick() {}, observe() {}, hasLive: () => false, value: () => null, close() {} }),
+  } });
+  return {
+    test, target, row, binding, closed, pathsRead, moves,
+    get reloads() { return reloads; }, get requests() { return requests; },
+    setRead(fn: typeof read) { read = fn; },
+    setVisible(value: boolean) { visible = value; },
+    async initial() { await test.ready(); await microtasks(); test.flushTasks(); },
+    async change(...paths: string[]) {
+      await test.waitForWatches(watchNumber + 1);
+      test.watches[watchNumber++].finish(paths);
+      await test.waitForWatches(watchNumber + 1);
+      await microtasks();
+    },
+    async reply(rows: typeof snapshot.rows, presentations: typeof snapshot.presentations) {
+      snapshot = { ...snapshot, rows, presentations };
+      clock.mockReturnValue(Date.now() + 6000);
+      await test.view.reloadSpiderFeeds(); await microtasks(); test.flushTasks();
+    },
+    async close() { clock.mockRestore(); await test.view.close(); },
+  };
+}
+
+it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s: hides a closed owner before the next pane snapshot', async version => {
+  const h = exitFixture(version);
+  try {
+    await h.initial();
+    expect(byId(h.test.view.render(h.test.cx), 'ag-local-core/local')).toBeDefined();
+    await h.change(`${exitRoot}/sessions/example/heartbeat.json`, `${exitRoot}/sessions/../session.json`);
+    expect(h.pathsRead).toEqual([]);
+    await h.change(exitPath, exitPath);
+    h.test.flushTasks();
+    const view = h.test.view.render(h.test.cx);
+    expect.soft(h.pathsRead).toEqual([exitPath]);
+    expect.soft(texts(view)).not.toContain('Quitting agent');
+    expect.soft(byId(view, 'ag-local')).toBeUndefined();
+    expect(h.requests).toBe(1);
+    expect(h.reloads).toBe(1);
+  } finally { await h.close(); }
+});
+
+it('retains the hide through a stale binding and stale native status, then forgets it', async () => {
+  const h = exitFixture();
+  try {
+    await h.initial();
+    await h.change(exitPath); h.test.flushTasks();
+    await h.reply([], [h.binding]);
+    expect.soft(texts(h.test.view.render(h.test.cx))).not.toContain('Quitting agent');
+    await h.reply([], []);
+    expect.soft(byId(h.test.view.render(h.test.cx), 'ag-local')).toBeUndefined();
+    h.test.nativeAgents[1]!.seq++;
+    await h.reply([], []);
+    expect.soft(byId(h.test.view.render(h.test.cx), 'ag-local')).toBeDefined();
+    await h.reply([h.row], [h.binding]);
+    expect(texts(h.test.view.render(h.test.cx))).toContain('Quitting agent');
+  } finally { await h.close(); }
+});
+
+it('hides the matching presentation even when the close arrives after inventory drops its row', async () => {
+  const h = exitFixture();
+  try {
+    await h.initial();
+    await h.reply([], [h.binding]);
+    expect(texts(h.test.view.render(h.test.cx))).toContain('Quitting agent');
+    await h.change(exitPath); h.test.flushTasks();
+    expect(texts(h.test.view.render(h.test.cx))).not.toContain('Quitting agent');
+  } finally { await h.close(); }
+});
+
+it.each(['resumed generation', 'other terminal', 'unrelated session', 'remote', 'handoff', 'active move', 'live feed', 'invalid feed'] as const)('does not hide on a close hint for %s', async which => {
+  const h = exitFixture();
+  try {
+    await h.initial();
+    const row = { ...h.row }, binding = { ...h.binding }, closed = structuredClone(h.closed);
+    let path = exitPath;
+    if (which === 'resumed generation') {
+      const target = { ...h.target, generation: 'gen-two' };
+      Object.assign(row, { generation: 'gen-two', owner: { ...row.owner, generation: 'gen-two' }, target });
+      // A stale presentation for the closing generation must not hide the newer row.
+    } else if (which === 'other terminal') {
+      closed.owner.terminal = { ...closed.owner.terminal, address: 'different', terminalId: 'different' };
+    } else if (which === 'unrelated session') {
+      path = `${exitRoot}/sessions/other/session.json`;
+      closed.sessionId = closed.owner.sessionId = 'other';
+    } else if (which === 'remote') {
+      const target = { ...h.target, coreId: 'remote-core', address: 'remote-core/local', alias: 'remote.invalid' };
+      row.owner = { ...row.owner, terminal: { ...row.owner.terminal, coreId: 'remote-core' } };
+      row.target = binding.target = target;
+      closed.owner.terminal.coreId = 'remote-core';
+    } else if (which === 'handoff') {
+      binding.conversion = { state: 'waiting-focus', destination: { ...h.target, address: 'local-core/next', terminalId: 'next' } };
+    } else if (which === 'active move') {
+      h.moves.example = { sessionId: 'example', state: 'active' };
+    } else if (which === 'live feed') {
+      closed.lifecycle = 'live';
+    }
+    await h.reply([row], [binding]);
+    h.setRead(async () => which === 'invalid feed' ? '{invalid' : JSON.stringify(closed));
+    await h.change(path); h.test.flushTasks();
+    expect(texts(h.test.view.render(h.test.cx))).toContain('Quitting agent');
+  } finally { await h.close(); }
+});
+
+it('coalesces repeated changes during a read without publishing an older close after resume', async () => {
+  const h = exitFixture();
+  try {
+    await h.initial();
+    let release!: (text: string) => void;
+    h.setRead(() => new Promise(resolve => { release = resolve; }));
+    await h.change(exitPath);
+    expect(h.pathsRead).toEqual([exitPath]);
+    await h.change(exitPath, exitPath);
+    await h.change(exitPath);
+    expect(h.pathsRead).toEqual([exitPath]);
+    h.setRead(async () => JSON.stringify({ ...h.closed, lifecycle: 'live', generation: 'gen-two', owner: { ...h.closed.owner, generation: 'gen-two' } }));
+    release(JSON.stringify(h.closed));
+    await microtasks(); h.test.flushTasks();
+    expect(h.pathsRead).toEqual([exitPath, exitPath]);
+    expect(texts(h.test.view.render(h.test.cx))).toContain('Quitting agent');
+  } finally { await h.close(); }
+});
+
+it('replaces an in-flight model without publishing its stale row, including while hidden', async () => {
+  const h = exitFixture();
+  try {
+    await h.initial();
+    h.test.nativeAgents.push(...Array.from({ length: 10 }, (_, i) => agent(`extra-${i}`, `pane-${i}`)));
+    h.test.view.spiderRequestRefresh(); h.test.flushTasks(1);
+    expect(h.test.view.spiderRefreshBuilding).toBe(true);
+    h.setVisible(false);
+    const frames: string[][] = [];
+    const notify = h.test.cx.notify;
+    h.test.cx.notify = () => { notify(); frames.push(texts(h.test.view.render(h.test.cx))); };
+    await h.change(exitPath); h.test.flushTasks();
+    h.setVisible(true);
+    expect.soft(frames.length).toBeGreaterThan(0);
+    expect.soft(frames.every(frame => !frame.includes('Quitting agent'))).toBe(true);
+    expect(texts(h.test.view.render(h.test.cx))).not.toContain('Quitting agent');
+  } finally { await h.close(); }
 });
 
 it('0.1.16: opens a remote viewer natively without a snapshot and through the service with one', async () => {

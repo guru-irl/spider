@@ -180,7 +180,8 @@ function reportPermissionTightening(count: number | null, out: (text: string) =>
     : `Installer permission tightenings: ${count === MAX_PERMISSION_TIGHTENINGS ? "at least " : ""}${count} entries.\n`);
 }
 function reportPiInUse(target: string, err: (text: string) => void): void {
-  err(`pi-in-use: Disable roaming on ${safe(target)} with spider roam disable, close its pi sessions, and rerun with a new operation ID.\n`);
+  // A disable from the hub only clears the box's flag. The box's own disable command stops its supervisor, which can still start pi.
+  err(`pi-in-use: pi on ${safe(target)} may still be in use. From a terminal on ${safe(target)}, run the box's disable command from the roaming guide's upgrade steps, close its pi sessions, and rerun with a new operation ID. A disable from the hub leaves the box's supervisor running.\n`);
 }
 function reportDestinationEnable(target: string, out: (text: string) => void): void {
   out(`Run spider roam enable locally on ${safe(target)} when the box is ready to host.\n`);

@@ -72,7 +72,9 @@ it("reports a verified pi refusal and starts a fresh upgrade after the box is id
     piUsage: { roamingEnabled: true, running: 2, skipped: 3 } } } };
   expect(await f.run()).toMatchObject({ code: 1, reason: "pi-in-use" });
   expect(f.out.join("")).toMatch(/roaming is enabled.*2.*3 processes skipped/);
-  expect(f.err.join("")).toMatch(/Disable roaming on build-box.*close.*sessions.*rerun/i);
+  expect(f.err.join("")).toMatch(/From a terminal on build-box, run the box's disable command.*close its pi sessions.*rerun/i);
+  // A disable from the hub leaves the box's supervisor running, and it can still start pi.
+  expect(f.err.join("")).not.toMatch(/with spider roam disable/);
   expect(f.journal.lookupOperation("first-op")?.state).toBe("done");
   f.remote.provisionError = undefined;
   expect(await f.run({ ...f.request, operationId: "fresh-upgrade" })).toMatchObject({ code: 0 });

@@ -102,6 +102,17 @@ fs.readFileSync = (path, ...args) => {
   }
   return originalRead(path, ...args);
 };
+if (process.env.FIXTURE_REAL_PI === '1') {
+  globalThis.fetch = async (url, options) => {
+    if (url === 'https://api.github.com/copilot_internal/v2/token' && options.headers.Authorization === 'Bearer ' + process.env.FIXTURE_REFRESH_TOKEN) {
+      return Response.json({ token: process.env.FIXTURE_REFRESHED_TOKEN, expires_at: Math.floor(Date.now() / 1000) + 3600 });
+    }
+    if (url === 'https://api.individual.githubcopilot.com/models' && options.headers.Authorization === 'Bearer ' + process.env.FIXTURE_REFRESHED_TOKEN) {
+      return new Response(originalRead(process.env.FIXTURE_HOME + '/catalog.json', 'utf8'), { status: 200 });
+    }
+    throw new Error('unexpected OAuth request');
+  };
+}
 if (process.env.FIXTURE_NATIVE_HOME === '1') {
   // Refuse to read auth/config if fixture home isolation is missing.
   if (process.env.HOME !== process.env.FIXTURE_HOME || process.env.USERPROFILE !== process.env.FIXTURE_HOME) {
@@ -115,9 +126,9 @@ https.request = (url, options, callback) => {
   const req = new EventEmitter();
   req.end = () => {
     const res = new EventEmitter();
-    res.statusCode = 200;
+    res.statusCode = Number(process.env.FIXTURE_HTTP_STATUS || 200);
     callback(res);
-    res.emit('data', originalRead(process.env.FIXTURE_HOME + '/catalog.json', 'utf8'));
+    res.emit('data', process.env.FIXTURE_HTTP_BODY || originalRead(process.env.FIXTURE_HOME + '/catalog.json', 'utf8'));
     res.emit('end');
   };
   return req;
@@ -133,7 +144,9 @@ function invoke(write = true, nativeHome = false, failBackup = false, script = j
       PATH: fakePath, FIXTURE_NATIVE_HOME: nativeHome ? "1" : "0", FIXTURE_FAIL_BACKUP: failBackup ? "1" : "0",
       FIXTURE_FAIL_RENAME: undefined, FIXTURE_FAIL_WRITE: undefined, FIXTURE_AUTH: undefined, FIXTURE_AUTH_ERROR: undefined,
       FIXTURE_REFRESHED_TOKEN: undefined, FIXTURE_REFRESHED_MODELS: undefined, FIXTURE_EXPECT_TOKEN: undefined,
-      FIXTURE_HTTP_ERROR: undefined, FIXTURE_PERSIST_AUTH: undefined, SPIDER_PIAI_MODELS: undefined, ...extraEnv },
+      FIXTURE_HTTP_ERROR: undefined, FIXTURE_HTTP_STATUS: undefined, FIXTURE_HTTP_BODY: undefined,
+      FIXTURE_PERSIST_AUTH: undefined, FIXTURE_REAL_PI: undefined, FIXTURE_REFRESH_TOKEN: undefined,
+      SPIDER_PIAI_MODELS: undefined, ...extraEnv },
   });
 }
 function copySyncScript(source: string, thinkingSource = readFileSync(join(root, "packages/db-core/src/thinking.ts"), "utf8")) {
@@ -189,16 +202,52 @@ describe("Copilot model sync credentials", () => {
     for (const token of [stale, fresh, refresh]) expect(dry.stdout + dry.stderr + applied.stdout + applied.stderr).not.toContain(token);
   });
 
+  // The installed SDK must actually persist its OAuth refresh before the filter is read.
+  it("refreshes and persists credentials with the installed pi SDK", () => {
+    const authPath = join(fixture, ".pi/agent/auth.json");
+    const stale = "fixture-stale-real";
+    const fresh = "fixture-fresh-real";
+    const refresh = "fixture-refresh-real";
+    writeFileSync(authPath, JSON.stringify({ "github-copilot": {
+      type: "oauth", access: stale, refresh, expires: 1, availableModelIds: ["model-old"],
+    } }));
+    writeFileSync(join(fixture, "catalog.json"), JSON.stringify({ data: [model("model-new", "Example")] }));
+    writeFileSync(modelsPath, JSON.stringify(config()));
+    const env = { FIXTURE_PERSIST_AUTH: "1", FIXTURE_REAL_PI: "1", FIXTURE_REFRESH_TOKEN: refresh,
+      FIXTURE_REFRESHED_TOKEN: fresh, FIXTURE_EXPECT_TOKEN: fresh };
+    const result = invoke(true, false, false, undefined, env, ["--pi-root", join(root, "node_modules/@earendil-works/pi-coding-agent")]);
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(readFileSync(authPath, "utf8"))["github-copilot"]).toMatchObject({ access: fresh, availableModelIds: ["model-new"] });
+    expect(saved().providers["github-copilot"].models.map((entry: { id: string }) => entry.id)).toEqual(["model-new"]);
+    for (const token of [stale, fresh, refresh]) expect(result.stdout + result.stderr).not.toContain(token);
+  });
+
   // Never silently fall back to the old auth.json access token.
-  it("fails clearly when the selected pi lacks the credential API", () => {
+  it.each([
+    ["exports", "export const noAuth = true;"],
+    ["stored credential reader", "export class ModelRuntime { static async create() { return {}; } }"],
+    ["runtime methods", "export class ModelRuntime { static async create() { return {}; } } export function readStoredCredential() {}"],
+  ])("fails clearly when the selected pi lacks credential API %s", (_kind, source) => {
     const selected = installPi("pi-without-api", 'export const GITHUB_COPILOT_MODELS = [{ id: "fixture-builtin" }];\n');
-    writeFileSync(join(selected.piRoot, "dist/index.js"), "export const noAuth = true;\n");
+    writeFileSync(join(selected.piRoot, "dist/index.js"), source);
     const before = config();
     writeFileSync(join(fixture, "catalog.json"), JSON.stringify({ data: [model("model-new", "Example")] }));
     writeFileSync(modelsPath, JSON.stringify(before));
     const result = invoke(true, false, false, undefined, {}, ["--pi-root", selected.piRoot]);
     expect(result.status).not.toBe(0);
     expect(result.stderr).toMatch(/pi.*(?:credential|auth).*API/i);
+    expect(readFileSync(modelsPath, "utf8")).toBe(JSON.stringify(before));
+  });
+
+  it("reports an HTTP failure without echoing the response body", () => {
+    const token = "fixture-sensitive-response";
+    const before = config();
+    writeFileSync(join(fixture, "catalog.json"), JSON.stringify({ data: [] }));
+    writeFileSync(modelsPath, JSON.stringify(before));
+    const result = invoke(true, false, false, undefined, { FIXTURE_HTTP_STATUS: "401", FIXTURE_HTTP_BODY: token });
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("HTTP 401");
+    expect(result.stdout + result.stderr).not.toContain(token);
     expect(readFileSync(modelsPath, "utf8")).toBe(JSON.stringify(before));
   });
 

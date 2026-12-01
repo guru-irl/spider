@@ -9,6 +9,7 @@ import { readFileSync, writeFileSync, existsSync, copyFileSync, constants, acces
 import { randomUUID } from "node:crypto";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { createRequire } from "node:module";
 import https from "node:https";
 import { isDeepStrictEqual } from "node:util";
 import { piAgentDir } from "./pi-agent-dir.mjs";
@@ -61,12 +62,32 @@ function readModels() {
   catch { fail(`${MODELS_PATH} is not strict JSON; remove comments or migrate by hand. No changes were written.`); }
 }
 
-function loadAuth() {
+async function loadAuth(pi) {
   if (!existsSync(AUTH_PATH)) fail("auth.json not found at " + AUTH_PATH + " — sign in to GitHub Copilot in pi first.");
-  const c = (readJson(AUTH_PATH) || {})["github-copilot"] || {};
-  if (!c.access) fail("no github-copilot access token in auth.json — sign in to Copilot in pi.");
-  if (c.expires && c.expires < Date.now()) console.warn("[sync-copilot-models] WARNING: copilot token expired; request may 401. Re-auth in pi if so.");
-  return { token: c.access, available: new Set(c.availableModelIds || []) };
+  let sdk;
+  try {
+    const entry = createRequire(import.meta.url).resolve(pi.root);
+    sdk = await import(pathToFileURL(entry).href);
+  } catch {
+    fail("selected pi credential API could not be loaded; use a compatible pi installation.");
+  }
+  if (typeof sdk.ModelRuntime?.create !== "function" || typeof sdk.readStoredCredential !== "function") {
+    fail("selected pi credential API is unavailable; use a compatible pi installation.");
+  }
+  let token, credential;
+  try {
+    const runtime = await sdk.ModelRuntime.create({ authPath: AUTH_PATH, modelsPath: null, refreshOnCreate: false });
+    if (typeof runtime?.getAuth !== "function" || typeof runtime?.settleCredentialWrites !== "function") {
+      fail("selected pi credential API is unavailable; use a compatible pi installation.");
+    }
+    token = (await runtime.getAuth("github-copilot"))?.auth?.apiKey;
+    await runtime.settleCredentialWrites();
+    credential = sdk.readStoredCredential("github-copilot", AUTH_PATH);
+  } catch {
+    fail("could not resolve GitHub Copilot credentials through pi; check the sign-in in pi.");
+  }
+  if (!token || !credential) fail("no github-copilot credentials in auth.json — sign in to Copilot in pi.");
+  return { token, available: new Set(credential.availableModelIds || []) };
 }
 
 function fetchModels(token) {
@@ -74,7 +95,7 @@ function fetchModels(token) {
     const req = https.request("https://api.githubcopilot.com/models",
       { method: "GET", headers: { Authorization: "Bearer " + token, ...COPILOT_HEADERS } },
       (res) => { let b = ""; res.on("data", (d) => (b += d)); res.on("end", () => {
-        if (res.statusCode !== 200) return reject(new Error("HTTP " + res.statusCode + ": " + b.slice(0, 300)));
+        if (res.statusCode !== 200) return reject(Object.assign(new Error("catalog request failed"), { statusCode: res.statusCode }));
         try { const j = JSON.parse(b); resolve(j.data || j.models || []); } catch (e) { reject(e); }
       }); });
     req.on("error", reject); req.end();
@@ -132,8 +153,7 @@ async function resolveOverrideFields(root) {
   return fields;
 }
 
-async function resolveBuiltinIds() {
-  const pi = resolvePiPackage();
+async function resolveBuiltinIds(pi) {
   const file = join(pi.root, "node_modules/@earendil-works/pi-ai/dist/providers/github-copilot.models.js");
   console.log("[sync-copilot-models] pi " + pi.version + " at " + pi.root);
   try {
@@ -244,7 +264,8 @@ function providerCompatDifferences(shadow, builtin, provider, prior) {
 }
 
 async function main() {
-  const { models: builtin, snapshot, overrideFields } = await resolveBuiltinIds();
+  const pi = resolvePiPackage();
+  const { models: builtin, snapshot, overrideFields } = await resolveBuiltinIds(pi);
   const mj = readModels();
   mj.providers ||= {};
   mj.providers["github-copilot"] ||= {};
@@ -257,9 +278,14 @@ async function main() {
     }
     positions.set(entry.id, index);
   }
-  const { token, available } = loadAuth();
+  const { token, available } = await loadAuth(pi);
   if (available.size === 0) console.warn("[sync-copilot-models] WARNING: availableModelIds empty in auth.json — nothing will be considered usable.");
-  const all = await fetchModels(token);
+  let all;
+  try { all = await fetchModels(token); }
+  catch (error) {
+    const status = Number.isInteger(error?.statusCode) ? ` (HTTP ${error.statusCode})` : "";
+    fail(`could not fetch the Copilot model catalog${status}.`);
+  }
   const existing = new Set([...gh.models.map((m) => m.id), ...Object.keys(gh.modelOverrides || {})]);
   const candidates = all.filter((m) => m.capabilities?.type === "chat" && m.model_picker_enabled && available.has(m.id));
   const missing = candidates.filter((m) => !builtin.has(m.id) && !existing.has(m.id));

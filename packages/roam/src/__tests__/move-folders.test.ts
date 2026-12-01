@@ -1,0 +1,293 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Gurupungav Narayanan
+import { createHash } from 'node:crypto';
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
+import { afterEach, expect, it, vi } from 'vitest';
+import { claimMoveFolder, verifyNativeReturn, type MoveTargetRequest } from '../relocate/folder-registry.js';
+import type { MovePolicyV1 } from '../relocate/move-policy.js';
+import type { RelocateId, SessionId } from '../relocate/types.js';
+
+// macOS has no /proc/self/fd. Keep actual filesystem effects while translating
+// descriptor-relative operations for these unit tests. Linux uses real procfs.
+const fake = vi.hoisted(() => ({ fds: new Map<number, string>(), fault: '' }));
+vi.mock('node:fs/promises', async importOriginal => {
+  const real = await importOriginal<typeof import('node:fs/promises')>();
+  function translate(path: unknown): any {
+    if (process.platform === 'linux' || typeof path !== 'string') return path;
+    const m = /^\/proc\/self\/fd\/(\d+)(\/.*)?$/.exec(path);
+    if (!m) return path;
+    const base = fake.fds.get(Number(m[1])); if (!base) throw new Error('unknown fixture fd');
+    return base + (m[2] ?? '');
+  }
+  async function moveParent(path: string): Promise<void> {
+    const parent = await real.realpath(dirname(path)); const moved = parent + '-moved';
+    await real.rename(parent, moved); await real.mkdir(parent);
+    for (const [fd, held] of fake.fds) {
+      const canonical = resolve(held);
+      if (canonical === parent || canonical.startsWith(parent + '/')) fake.fds.set(fd, moved + canonical.slice(parent.length));
+    }
+  }
+  return { ...real,
+    open: async (path: any, ...args: any[]) => {
+      const p = translate(path);
+      const leaf = typeof path === 'string' && /^\/proc\/self\/fd\/\d+\/[^/]+$/.test(path) && basename(p) === 'fixture';
+      if (leaf && fake.fault === 'swap-around-open') {
+        fake.fault = '';
+        await real.rename(p, p + '-old'); await real.mkdir(p, { mode: 0o700 });
+        const h = await (real.open as any)(p, ...args);
+        await real.rename(p, p + '-foreign'); await real.rename(p + '-old', p);
+        fake.fds.set(h.fd, p); return h;
+      }
+      const h = await (real.open as any)(p, ...args);
+      if (typeof p === 'string') fake.fds.set(h.fd, p);
+      if (leaf && fake.fault === 'swap-after-open') {
+        fake.fault = ''; await real.rename(p, p + '-old'); await real.mkdir(p, { mode: 0o700 });
+      } else if (leaf && fake.fault === 'move-parent-after-leaf-open') {
+        fake.fault = ''; await moveParent(p);
+      }
+      return h;
+    },
+    lstat: async (path: any, ...args: any[]) => {
+      const p = translate(path); const st = await (real.lstat as any)(p, ...args);
+      if (typeof path === 'string' && /^\/proc\/self\/fd\/\d+\/[^/]+$/.test(path) && fake.fault === 'swap-after-stat') {
+        fake.fault = ''; await real.rename(p, p + '-old'); await real.mkdir(p, { mode: 0o700 });
+      }
+      if (typeof path === 'string' && /^\/proc\/self\/fd\/\d+\/[^/]+$/.test(path) && fake.fault === 'uid-on-created-stat') {
+        fake.fault = ''; return Object.assign(Object.create(Object.getPrototypeOf(st)), st, { uid: st.uid + 1n });
+      }
+      return st;
+    },
+    readdir: async (path: any, ...args: any[]) => {
+      if (typeof path === 'string' && /^\/proc\/self\/fd\/\d+\/[^/]+$/.test(path) && fake.fault === 'read-leaf-error') {
+        fake.fault = ''; throw Object.assign(new Error('cannot read leaf'), { code: 'EACCES' });
+      }
+      return (real.readdir as any)(translate(path), ...args);
+    },
+    mkdir: async (path: any, ...args: any[]) => {
+      const p = translate(path);
+      if (typeof path === 'string' && /^\/proc\/self\/fd\/\d+\/[^/]+$/.test(path) && ['compete', 'compete-content', 'before', 'after'].includes(fake.fault)) {
+        const fault = fake.fault; fake.fault = '';
+        if (fault === 'compete' || fault === 'compete-content' || fault === 'after') {
+          await real.mkdir(p, { mode: 0o700 });
+          if (fault !== 'compete') await real.writeFile(join(p, 'foreign'), 'keep');
+        }
+        throw Object.assign(new Error('simulated create race'), { code: fault.startsWith('compete') ? 'EEXIST' : 'EIO' });
+      }
+      const result = await (real.mkdir as any)(p, ...args);
+      if (typeof path === 'string' && /^\/proc\/self\/fd\/\d+\/[^/]+$/.test(path)) {
+        const fault = fake.fault;
+        if (fault.startsWith('swap-before-stat-')) {
+          fake.fault = ''; await real.rename(p, p + '-old');
+          if (fault === 'swap-before-stat-link') {
+            await real.mkdir(p + '-foreign', { mode: 0o700 });
+            await real.writeFile(join(p + '-foreign', 'foreign'), 'keep');
+            await real.symlink(basename(p) + '-foreign', p);
+          } else {
+            await real.mkdir(p, { mode: 0o700 });
+            if (fault === 'swap-before-stat-mode') await real.chmod(p, 0o755);
+            if (fault === 'swap-before-stat-special') await real.chmod(p, 0o1700);
+            if (fault === 'swap-before-stat-content') await real.writeFile(join(p, 'foreign'), 'keep');
+          }
+        } else if (fault === 'uid-after-create') {
+          fake.fault = 'uid-on-created-stat';
+        } else if (fault === 'move-parent-after-create' || fault === 'move-parent-and-change-mode') {
+          fake.fault = '';
+          if (fault === 'move-parent-and-change-mode') await real.chmod(p, 0o755);
+          await moveParent(p);
+        }
+      }
+      return result;
+    },
+  };
+});
+const roots: string[] = [];
+afterEach(() => { fake.fault = ''; fake.fds.clear(); for (const root of roots.splice(0)) rmSync(root, { force: true, recursive: true }); });
+function fixture() {
+  const base = mkdtempSync(join(tmpdir(), 'move-folders-')); roots.push(base);
+  const home = join(base, 'home'), root = join(home, 'state'), parent = join(home, 'src');
+  mkdirSync(parent, { recursive: true }); mkdirSync(join(root, 'roam'), { recursive: true, mode: 0o700 }); chmodSync(root, 0o700); chmodSync(join(root, 'roam'), 0o700);
+  const st = statSync(parent, { bigint: true });
+  const policy: MovePolicyV1 = { version: 1, approvedParents: [{ path: parent, dev: String(st.dev), ino: String(st.ino), namePattern: '[a-z]+' }], protectedEntries: [], overrides: [], requireOverride: [], freeBytesFloor: 0, blockedWindows: [] };
+  const request: MoveTargetRequest = { moveId: 'move' as RelocateId, sessionId: 'session' as SessionId, sourceMachine: 'hub', expectedEpoch: 1, logicalPath: ['src', 'fixture'], stores: ['worktree:repo:worktree', 'repo:repo'] };
+  const input = { root, home, box: 'box', request, policy };
+  const leaf = join(parent, 'fixture');
+  const record = join(root, 'roam', 'move-folders', createHash('sha256').update('box\0' + leaf).digest('hex') + '.json');
+  return { input, leaf, parent, record };
+}
+const code = (code: string) => expect.objectContaining({ code });
+
+it('does not adopt a competing mkdir after reservation', async () => {
+  const f = fixture(); fake.fault = 'compete';
+  const before: string[] = [];
+  await expect(claimMoveFolder(f.input)).rejects.toMatchObject({ code: 'destination-folder-exists' });
+  expect(JSON.parse(readFileSync(f.record, 'utf8')).state).toBe('reserved');
+  expect(readdirSync(f.leaf)).toEqual(before);
+  await expect(claimMoveFolder(f.input)).rejects.toMatchObject({ code: 'destination-folder-exists' });
+  expect(readdirSync(f.leaf)).toEqual(before);
+});
+it('leaves a non-empty competing mkdir unchanged', async () => {
+  const f = fixture(); fake.fault = 'compete-content';
+  await expect(claimMoveFolder(f.input)).rejects.toMatchObject({ code: 'destination-folder-exists' });
+  expect(JSON.parse(readFileSync(f.record, 'utf8')).state).toBe('reserved');
+  expect(readdirSync(f.leaf)).toEqual(['foreign']);
+  expect(readFileSync(join(f.leaf, 'foreign'), 'utf8')).toBe('keep');
+});
+it('serializes same and different store claims and reuses a proved folder', async () => {
+  const f = fixture();
+  const [a, b] = await Promise.all([claimMoveFolder(f.input), claimMoveFolder({ ...f.input, request: { ...f.input.request, moveId: 'other' as RelocateId } })]);
+  expect(a).toEqual(b); expect(readdirSync(f.leaf)).toEqual([]);
+  expect(statSync(f.leaf).mode & 0o7777).toBe(0o700);
+  expect(statSync(f.leaf).uid).toBe(process.getuid!());
+  await expect(claimMoveFolder({ ...f.input, request: { ...f.input.request, stores: ['worktree:other:worktree', 'repo:other'] } })).rejects.toMatchObject({ code: 'store-link-conflict' });
+  expect(await claimMoveFolder(f.input)).toEqual(a);
+});
+it('serializes competing claims with different store keys', async () => {
+  const f = fixture();
+  const other = { ...f.input, request: { ...f.input.request, stores: ['worktree:other:worktree', 'repo:other'] as const } };
+  const results = await Promise.allSettled([claimMoveFolder(f.input), claimMoveFolder(other)]);
+  expect(results.filter(result => result.status === 'fulfilled')).toHaveLength(1);
+  const refused = results.find(result => result.status === 'rejected');
+  expect(refused).toMatchObject({ status: 'rejected', reason: { code: 'store-link-conflict' } });
+  expect(readdirSync(f.leaf)).toEqual([]);
+});
+it('does not fall back when a more specific approved parent is unpinned', async () => {
+  const f = fixture(); const nested = join(f.parent, 'nested'); mkdirSync(nested);
+  const specific = { path: nested, dev: f.input.policy.approvedParents[0].dev, ino: '1', namePattern: '[a-z]+' };
+  const input = { ...f.input, request: { ...f.input.request, logicalPath: ['src', 'nested', 'fixture'] as const }, policy: { ...f.input.policy, approvedParents: [...f.input.policy.approvedParents, specific] } };
+  await expect(claimMoveFolder(input)).rejects.toMatchObject({ code: 'destination-parent-missing' });
+  expect(readdirSync(nested)).toEqual([]);
+});
+it('recovers only an absent reservation and retires an absent proved identity', async () => {
+  const f = fixture(); fake.fault = 'before'; await expect(claimMoveFolder(f.input)).rejects.toThrow();
+  expect(JSON.parse(readFileSync(f.record, 'utf8')).state).toBe('reserved');
+  const first = await claimMoveFolder(f.input); rmSync(f.leaf, { recursive: true });
+  const second = await claimMoveFolder(f.input);
+  const record = JSON.parse(readFileSync(f.record, 'utf8'));
+  expect(record.state).toBe('proven'); expect(record.retired).toEqual([expect.objectContaining({ state: 'retired', dev: first.dev, ino: first.ino })]);
+  expect(second.path).toBe(first.path);
+});
+it('refuses an unproved or replaced directory without changing it', async () => {
+  const f = fixture(); fake.fault = 'after'; await expect(claimMoveFolder(f.input)).rejects.toThrow();
+  await expect(claimMoveFolder(f.input)).rejects.toMatchObject({ code: 'destination-folder-exists' });
+  expect(readdirSync(f.leaf)).toEqual(['foreign']);
+  rmSync(f.leaf, { recursive: true }); await claimMoveFolder(f.input);
+  renameSync(f.leaf, f.leaf + '-old'); mkdirSync(f.leaf); writeFileSync(join(f.leaf, 'foreign'), 'keep');
+  await expect(claimMoveFolder(f.input)).rejects.toMatchObject({ code: 'destination-folder-exists' });
+  expect(readdirSync(f.leaf)).toEqual(['foreign']);
+});
+it.each([
+  { label: '0755 directory', fault: 'swap-before-stat-mode', kind: 'empty' },
+  { label: 'non-empty directory', fault: 'swap-before-stat-content', kind: 'content' },
+  { label: 'symlink', fault: 'swap-before-stat-link', kind: 'link' },
+  { label: 'directory with special mode bits', fault: 'swap-before-stat-special', kind: 'empty' },
+])('does not adopt a $label replaced before the first identity read', async ({ fault, kind }) => {
+  const f = fixture(); fake.fault = fault;
+  await expect(claimMoveFolder(f.input)).rejects.toMatchObject({ code: 'destination-folder-exists' });
+  const record = JSON.parse(readFileSync(f.record, 'utf8'));
+  expect(record.state).toBe('reserved'); expect(record.dev).toBeUndefined(); expect(record.ino).toBeUndefined();
+  if (kind === 'link') {
+    expect(lstatSync(f.leaf).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(f.leaf)).toBe('fixture-foreign');
+  } else {
+    expect(lstatSync(f.leaf).isDirectory()).toBe(true);
+  }
+  expect(readdirSync(f.leaf)).toEqual(kind === 'empty' ? [] : ['foreign']);
+  if (kind !== 'empty') expect(readFileSync(join(f.leaf, 'foreign'), 'utf8')).toBe('keep');
+});
+it('refuses a first identity read owned by another uid', async () => {
+  const f = fixture(); fake.fault = 'uid-after-create';
+  await expect(claimMoveFolder(f.input)).rejects.toMatchObject({ code: 'destination-folder-exists' });
+  const record = JSON.parse(readFileSync(f.record, 'utf8'));
+  expect(record.state).toBe('reserved'); expect(record.dev).toBeUndefined(); expect(record.ino).toBeUndefined();
+  expect(readdirSync(f.leaf)).toEqual([]);
+});
+it('refuses when it cannot read the newly created directory', async () => {
+  const f = fixture(); fake.fault = 'read-leaf-error';
+  await expect(claimMoveFolder(f.input)).rejects.toMatchObject({ code: 'destination-folder-exists' });
+  const record = JSON.parse(readFileSync(f.record, 'utf8'));
+  expect(record.state).toBe('reserved'); expect(record.dev).toBeUndefined(); expect(record.ino).toBeUndefined();
+  expect(readdirSync(f.leaf)).toEqual([]);
+});
+it('names and leaves the possibly stray folder when the parent moves after mkdir', async () => {
+  const f = fixture(); fake.fault = 'move-parent-after-create';
+  await expect(claimMoveFolder(f.input)).rejects.toMatchObject({ code: 'destination-parent-missing', message: expect.stringContaining(f.leaf) });
+  const record = JSON.parse(readFileSync(f.record, 'utf8'));
+  expect(record.state).toBe('reserved'); expect(record.dev).toBeUndefined(); expect(record.ino).toBeUndefined();
+  expect(readdirSync(f.parent)).toEqual([]);
+  expect(readdirSync(f.parent + '-moved')).toEqual(['fixture']);
+  expect(readdirSync(join(f.parent + '-moved', 'fixture'))).toEqual([]);
+});
+it.each([
+  { timing: 'parent moves with mode change', fault: 'move-parent-and-change-mode', mode: 0o755 },
+  { timing: 'parent moves after pin', fault: 'move-parent-after-leaf-open', mode: 0o700 },
+])('names and leaves the possibly stray folder when $timing', async ({ fault, mode }) => {
+  const f = fixture(); fake.fault = fault;
+  await expect(claimMoveFolder(f.input)).rejects.toMatchObject({ code: 'destination-parent-missing', message: expect.stringContaining(f.leaf) });
+  const record = JSON.parse(readFileSync(f.record, 'utf8'));
+  expect(record.state).toBe('reserved'); expect(record.dev).toBeUndefined(); expect(record.ino).toBeUndefined();
+  expect(readdirSync(f.parent)).toEqual([]);
+  expect(readdirSync(f.parent + '-moved')).toEqual(['fixture']);
+  const stray = join(f.parent + '-moved', 'fixture');
+  expect(readdirSync(stray)).toEqual([]); expect(statSync(stray).mode & 0o7777).toBe(mode);
+});
+it('does not publish a replaced leaf after creation', async () => {
+  const f = fixture(); fake.fault = 'swap-after-stat';
+  await expect(claimMoveFolder(f.input)).rejects.toMatchObject({ code: 'destination-folder-exists' });
+  expect(JSON.parse(readFileSync(f.record, 'utf8')).state).toBe('reserved');
+  expect(readdirSync(f.leaf)).toEqual([]);
+});
+it('does not reuse a leaf replaced while its identity is checked', async () => {
+  const f = fixture(); await claimMoveFolder(f.input); fake.fault = 'swap-after-stat';
+  await expect(claimMoveFolder(f.input)).rejects.toMatchObject({ code: 'destination-folder-exists' });
+  expect(readdirSync(f.leaf)).toEqual([]);
+});
+it.each([{ state: 'new', proven: false }, { state: 'proven', proven: true }])('refuses a $state leaf when the pinned inode differs from the first identity', async ({ proven }) => {
+  const f = fixture(); const original = proven ? await claimMoveFolder(f.input) : undefined;
+  fake.fault = 'swap-around-open';
+  await expect(claimMoveFolder(f.input)).rejects.toMatchObject({ code: 'destination-folder-exists' });
+  const record = JSON.parse(readFileSync(f.record, 'utf8'));
+  if (original) expect(record).toMatchObject({ state: 'proven', dev: original.dev, ino: original.ino });
+  else { expect(record.state).toBe('reserved'); expect(record.dev).toBeUndefined(); expect(record.ino).toBeUndefined(); }
+  expect(readdirSync(f.leaf)).toEqual([]); expect(readdirSync(f.leaf + '-foreign')).toEqual([]);
+  expect(statSync(f.leaf).ino).not.toBe(statSync(f.leaf + '-foreign').ino);
+});
+it.each([{ state: 'new', proven: false }, { state: 'proven', proven: true }])('refuses a $state leaf when its name changes after the pin', async ({ proven }) => {
+  const f = fixture(); const original = proven ? await claimMoveFolder(f.input) : undefined;
+  fake.fault = 'swap-after-open';
+  await expect(claimMoveFolder(f.input)).rejects.toMatchObject({ code: 'destination-folder-exists' });
+  const record = JSON.parse(readFileSync(f.record, 'utf8'));
+  if (original) expect(record).toMatchObject({ state: 'proven', dev: original.dev, ino: original.ino });
+  else { expect(record.state).toBe('reserved'); expect(record.dev).toBeUndefined(); expect(record.ino).toBeUndefined(); }
+  expect(readdirSync(f.leaf)).toEqual([]); expect(readdirSync(f.leaf + '-old')).toEqual([]);
+  expect(statSync(f.leaf).ino).not.toBe(statSync(f.leaf + '-old').ino);
+});
+it('refuses foreign, similar, protected, deep and unpinned paths', async () => {
+  const f = fixture(); mkdirSync(join(f.parent, 'Fixture'));
+  await expect(claimMoveFolder(f.input)).rejects.toMatchObject({ code: 'destination-folder-similar' });
+  rmSync(join(f.parent, 'Fixture'), { recursive: true }); mkdirSync(f.leaf);
+  await expect(claimMoveFolder(f.input)).rejects.toMatchObject({ code: 'destination-folder-exists' });
+  rmSync(f.leaf, { recursive: true });
+  await expect(claimMoveFolder({ ...f.input, policy: { ...f.input.policy, protectedEntries: [f.leaf] } })).rejects.toThrow();
+  await expect(claimMoveFolder({ ...f.input, request: { ...f.input.request, logicalPath: ['src', 'fixture', 'nested'] } })).rejects.toMatchObject({ code: 'destination-parent-missing' });
+  await expect(claimMoveFolder({ ...f.input, policy: { ...f.input.policy, approvedParents: [{ ...f.input.policy.approvedParents[0], ino: '1' }] } })).rejects.toMatchObject({ code: 'destination-parent-missing' });
+});
+it('refuses required overrides before creating an ordinary folder', async () => {
+  const f = fixture();
+  await expect(claimMoveFolder({ ...f.input, policy: { ...f.input.policy, requireOverride: [{ repoKey: 'repo' }] } })).rejects.toMatchObject({ code: 'destination-override-required' });
+  expect(readdirSync(f.parent)).toEqual([]);
+});
+it('refuses a symlink substituted for the approved parent', async () => {
+  const f = fixture(); renameSync(f.parent, f.parent + '-old'); symlinkSync(f.parent + '-old', f.parent);
+  await expect(claimMoveFolder(f.input)).rejects.toMatchObject({ code: 'destination-parent-missing' });
+  expect(readdirSync(f.parent + '-old')).toEqual([]);
+});
+it('rejects a missing or replaced native return folder', () => {
+  const f = fixture(); const st = statSync(f.parent, { bigint: true });
+  const origin = { machineId: 'hub', folder: { path: f.parent, dev: String(st.dev), ino: String(st.ino) }, file: 'session' };
+  expect(verifyNativeReturn(origin)).toEqual(origin.folder);
+  renameSync(f.parent, f.parent + '-old'); mkdirSync(f.parent);
+  expect(() => verifyNativeReturn(origin)).toThrow(code('return-folder-missing'));
+  rmSync(f.parent, { recursive: true }); expect(() => verifyNativeReturn(origin)).toThrow(code('return-folder-missing'));
+});

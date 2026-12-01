@@ -51,17 +51,47 @@ it('keeps stop intent per instance and ignores a missing context', () => {
   expect(second.requested()).toBe(false);
 });
 
-it('publishes handoff after a spider-requested stop', async () => {
+it('restores the previous stop intent if shutdown throws', () => {
+  const intent = createStopIntent(), error = new Error('shutdown failed');
+  const context = { shutdown() { expect(intent.requested()).toBe(true); throw error; } };
+  expect(() => intent.request(context)).toThrow(error);
+  expect(intent.requested()).toBe(false);
+  intent.request({ shutdown() {} });
+  expect(() => intent.request(context)).toThrow(error);
+  expect(intent.requested()).toBe(true);
+});
+
+it('publishes handoff after a spider-requested stop while admitted', async () => {
   const intent = createStopIntent();
-  const f = await mountedFixture('fake', 'tui', true, false, true, false, true, false, false, true, undefined, { stopRequested: intent.requested });
+  const f = await mountedFixture('fake', 'tui', true, false, true, false, true, false, false, true, undefined, { admitted: () => true, stopRequested: intent.requested });
   const { readFile } = await import('node:fs/promises');
   let requestedAtShutdown = false, calls = 0;
   try {
     intent.request({ shutdown() { calls++; requestedAtShutdown = intent.requested(); } });
     expect(calls).toBe(1);
     expect(requestedAtShutdown).toBe(true);
+    await f.mount.prepareSessionQuit();
     await f.emit('session_shutdown', { reason: 'quit' });
     expect(JSON.parse(await readFile(f.feedPath, 'utf8'))).toMatchObject({ lifecycle: 'closed', closeReason: 'handoff' });
+    expect(f.errors).toEqual([]);
+  } finally { await f.close(); }
+});
+
+it('keeps the live feed and writer after a requested stop while frozen', async () => {
+  let admitted = true;
+  const f = await mountedFixture('fake', 'tui', true, false, true, false, true, false, false, true, undefined, { admitted: () => admitted, stopRequested: () => true });
+  const { readFile } = await import('node:fs/promises');
+  const writerPath = join(f.config.globalRoot, 'herdr/feed-writers', `${f.feed.sessionId}.json`);
+  try {
+    const writer = JSON.parse(await readFile(writerPath, 'utf8'));
+    admitted = false;
+    // The host prepares quit before the mount's shutdown handler runs.
+    await f.mount.prepareSessionQuit();
+    await f.emit('session_shutdown', { reason: 'quit' });
+    const feed = JSON.parse(await readFile(f.feedPath, 'utf8'));
+    expect(feed.lifecycle).toBe('live');
+    expect(feed).not.toHaveProperty('closeReason');
+    expect(JSON.parse(await readFile(writerPath, 'utf8'))).toEqual(writer);
     expect(f.errors).toEqual([]);
   } finally { await f.close(); }
 });

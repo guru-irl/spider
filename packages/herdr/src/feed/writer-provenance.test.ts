@@ -1,19 +1,21 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { afterEach, expect, test } from 'vitest';
-import { lstat, mkdir, mkdtemp, rm } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { lstat, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { paths } from '@spider/db-core';
 import { processStartTime } from '../../../subagents/src/process-identity.js';
 import type { Owner, SessionFeed } from '../contracts.js';
 import { readPrivateJson } from '../sessions/registry.js';
 import { startSessionEndpoint, type SessionEndpointPorts } from './ipc-server.js';
 import { publishSessionFeed } from './publisher.js';
+import { ensureFeedWriter, observeFeedWriter } from './writer.js';
 
 const roots: string[] = [];
 afterEach(async () => { for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true }); });
 
 async function fixture() {
-  const scratch = resolve('.spider/scratch');
+  const scratch = paths.scratch('worktree', process.cwd());
   await mkdir(scratch, { recursive: true });
   const root = await mkdtemp(join(scratch, 'writer-')); roots.push(root);
   const owner: Owner = { sessionId: 'session' as Owner['sessionId'], generation: 'first' as Owner['generation'], cwd: root, sessionFile: null, name: null,
@@ -42,6 +44,26 @@ test('quit stops IPC but keeps the live feed writer identity', async () => {
     await expect(lstat(endpoint.descriptor.address)).rejects.toMatchObject({ code: 'ENOENT' });
     await expect(lstat(endpoint.descriptor.capabilityFile)).rejects.toMatchObject({ code: 'ENOENT' });
     expect(await readWriter()).toEqual(writer);
+  } finally { await endpoint.dispose(); }
+});
+
+test('reports the recorded writer dead when its pid was reused', async () => {
+  const { root, owner, endpoint } = await fixture();
+  const previous = { pid: process.pid, startIdentity: `previous:${processStartTime(process.pid)}`, generation: owner.generation };
+  try {
+    await writeFile(join(root, 'feed-writers', `${owner.sessionId}.json`), JSON.stringify(previous));
+    expect(await observeFeedWriter(root, owner.sessionId)).toEqual({ kind: 'dead', ...previous });
+  } finally { await endpoint.dispose(); }
+});
+
+test('claims a feed when the recorded writer pid was reused', async () => {
+  const { root, owner, endpoint, readWriter } = await fixture();
+  const previous = { pid: process.pid, startIdentity: `previous:${processStartTime(process.pid)}`, generation: owner.generation };
+  const next = { ...owner, generation: 'second' as Owner['generation'] };
+  try {
+    await writeFile(join(root, 'feed-writers', `${owner.sessionId}.json`), JSON.stringify(previous));
+    await expect(ensureFeedWriter(root, next)).resolves.toBeUndefined();
+    expect(await readWriter()).toEqual({ pid: process.pid, startIdentity: processStartTime(process.pid), generation: next.generation });
   } finally { await endpoint.dispose(); }
 });
 

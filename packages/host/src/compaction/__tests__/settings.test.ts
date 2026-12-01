@@ -1,3 +1,4 @@
+import { loggedWarnings } from '../../__tests__/fixtures/warning-log.js';
 import { test, expect, vi } from 'vitest';
 import { writeFileSync, utimesSync, mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
@@ -68,7 +69,8 @@ test('threshold parsing caches by mtime, uses valid overrides and fails closed',
   for (const raw of ['{', '{"providers":{"p":{"models":{}}}}']) {
     save(raw); await end({}, f.ctx); await end({}, f.ctx); expect(calls).toBe(3);
   }
-  expect(f.notices.filter((n: any) => /could not parse/.test(n.text))).toHaveLength(1);
+  expect(f.notices).toEqual([]);
+  expect(loggedWarnings(f.ctx.sessionManager.getSessionId(), 'compaction').filter(text => /could not parse/.test(text))).toHaveLength(1);
   save(JSON.stringify({ providers: { [model.provider]: { models: [{ id: model.id, compactAtPercent: 60 }] } } }));
   await end({}, f.ctx); expect(calls).toBe(4);
   f.ctx.getContextUsage = () => ({ percent: null, tokens: null });
@@ -88,10 +90,12 @@ for (const child of [false, true]) for (const ext of ['per-model-compaction.ts',
       if (child) expect(await f.handlers.get('turn_end')({ outcome: 'completed', entries: [], toolResults: [{}] }, f.ctx)).toBeUndefined();
       else { expect(await f.run()).toBeUndefined(); let calls = 0; f.ctx.compact = () => calls++; await f.handlers.get('agent_end')({}, f.ctx); expect(calls).toBe(0); }
       expect(summaryCalls).toHaveLength(0);
-      expect(f.notices.filter((n: any) => /legacy/.test(n.text))).toHaveLength(1);
+      expect(f.notices).toEqual([]);
+      const messages = loggedWarnings(f.ctx.sessionManager.getSessionId(), 'compaction');
+      expect(messages).toHaveLength(1);
       expect(stderr).not.toHaveBeenCalled();
-      expect(f.notices[0].text).toContain(ext); expect(f.notices[0].text).toContain('installed in');
-      expect(f.notices[0].text).not.toContain('subagents.extensions'); expect(f.notices[0].text).toContain('restart');
+      expect(messages[0]).toContain(ext); expect(messages[0]).toContain('installed in');
+      expect(messages[0]).not.toContain('subagents.extensions'); expect(messages[0]).toContain('restart');
     } finally { stderr.mockRestore(); rmSync(legacy); }
   });
 }
@@ -153,7 +157,8 @@ for (const child of [false, true]) test(`config read failure is inactive and war
       if (!child) expect(await f.run()).toBeUndefined();
     }
     expect(summaryCalls).toHaveLength(0); expect(compact).not.toHaveBeenCalled();
-    expect(f.notices.filter((n: any) => /could not read config/.test(n.text))).toHaveLength(1);
+    expect(f.notices).toEqual([]);
+    expect(loggedWarnings(f.ctx.sessionManager.getSessionId(), 'compaction').filter(text => /could not read config/.test(text))).toHaveLength(1);
     expect(stderr).not.toHaveBeenCalled();
     f.readConfig.mockImplementation(() => f.config);
     const result = child ? await f.handlers.get('turn_end')(childTurn, f.ctx) : await f.run();

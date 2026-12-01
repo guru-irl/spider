@@ -16,6 +16,26 @@ function input(overrides: Partial<FooterInput> = {}): FooterInput {
 }
 
 describe("usage footer layout", () => {
+  it.each([120, 80])("places the unseen warnings before the model at %s columns", width => {
+    for (const inPane of [false, true]) {
+      const variant = input({ inPane, modelName: "Long Display Model Name ".repeat(12) });
+      expect(renderUsageFooter({ ...variant, warnings: 0 }, width)[0]).not.toMatch(/●|warnings?/);
+      for (const [warnings, label] of [[1, "1 warning"], [7, "7 warnings"]] as const) {
+        const line = renderUsageFooter({ ...variant, warnings }, width)[0]!;
+        expect(line).toContain(`● ${label} · Long Display`);
+        expect(visibleWidth(line)).toBe(width);
+      }
+    }
+  });
+
+  it("keeps the dot and count when the warning words no longer fit", () => {
+    for (const inPane of [false, true]) {
+      const line = renderUsageFooter(input({ inPane, warnings: 7 }), 20)[0]!;
+      expect(line).toContain("● 7");
+      expect(line).not.toContain("warning");
+      expect(visibleWidth(line)).toBeLessThanOrEqual(20);
+    }
+  });
   it("labels the billing period in UTC and places cache hits after it", () => {
     const variant = input({ monthlyBudget: 100, monthUsed: 69, monthPeriodStart: Date.UTC(2026, 10, 1) });
     expect(renderUsageFooter(variant, 200)[1]).toContain("3.3k AIC · NOV 69% · CH99.3%");

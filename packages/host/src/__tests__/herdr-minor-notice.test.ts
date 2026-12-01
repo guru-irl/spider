@@ -12,6 +12,7 @@ import { isCoreAvailable } from '../../../herdr/src/client/liveness.js';
 import { HerdrError } from '../../../herdr/src/client/parse.js';
 import { writeFixturePaneEndpoint } from '../../../herdr/src/__tests__/endpoint-fixture.js';
 import { controlConfig } from '../control.js';
+import { trackWarnings } from './fixtures/warning-log.js';
 import { mountHerdr, type HerdrMount } from '../herdr/mount.js';
 
 const coreWatchIntervalMs = 250;
@@ -49,6 +50,7 @@ async function fixture(mode: 'fake' | 'hc' = 'fake') {
   const dbPath = join(h.root, 'runs.db'), globalPath = join(h.root, 'global.db');
   openDbAt(dbPath, 'worktree').close(); openDbAt(globalPath, 'global').close();
   const hooks = new Map<string, Function[]>(), notices: string[] = [], errors: unknown[] = [];
+  const warningLog = trackWarnings(['notice-session', 'next-notice-session'], 'herdr');
   let session = 'notice-session', storageError: unknown, storageFailures = 0;
   const ctx = { cwd: h.directories.local, mode: 'rpc', hasUI: true, isIdle: () => true,
     sessionManager: { getSessionId: () => session, getSessionFile: () => undefined, getEntries: () => [], getBranch: () => [] },
@@ -69,7 +71,7 @@ async function fixture(mode: 'fake' | 'hc' = 'fake') {
     cleanup.push(async () => { await mount.dispose(); }); return mount;
   };
   const start = async () => { for (const hook of [...hooks.get('session_start') ?? []]) await hook({ reason: 'reload' }, ctx); };
-  return { h, ctx, hooks, notices, errors, mounted, start, storageError: (error: unknown) => { storageError = error; }, storageFailures: () => storageFailures, nextSession: () => { session = 'next-notice-session'; } };
+  return { h, ctx, hooks, notices, warningLog, errors, mounted, start, storageError: (error: unknown) => { storageError = error; }, storageFailures: () => storageFailures, nextSession: () => { session = 'next-notice-session'; } };
 }
 
 async function outage(f: Awaited<ReturnType<typeof fixture>>, m: HerdrMount) {
@@ -81,41 +83,41 @@ async function outage(f: Awaited<ReturnType<typeof fixture>>, m: HerdrMount) {
 }
 async function back(f: Awaited<ReturnType<typeof fixture>>, count: number) {
   await f.h.cli(['server', 'start', '--json']);
-  await until(async () => f.notices.length === count, 'missing core-back notice');
+  await until(async () => f.warningLog().length === count, 'missing core-back notice');
   await delay(coreWatchIntervalMs + 100);
-  expect(f.notices).toHaveLength(count);
+  expect(f.warningLog()).toHaveLength(count);
 }
 
 test('an inactive session stays silent on later outages without reload', async () => {
   const f = await fixture(), m = f.mounted();
   await f.start(); expect(m.enabled()).toBe(true);
   await outage(f, m);
-  expect(f.notices).toEqual([expect.stringContaining("Herdr stopped responding")]);
+  expect(f.warningLog()).toEqual([expect.stringContaining("Herdr stopped responding")]);
   await back(f, 2);
-  expect(f.notices).toEqual([expect.stringContaining("Herdr stopped responding"), "Herdr is running again. Run /reload to reconnect this session to the sidebar and panes."]);
+  expect(f.warningLog()).toEqual([expect.stringContaining("Herdr stopped responding"), "Herdr is running again. Run /reload to reconnect this session to the sidebar and panes."]);
   expect(m.enabled()).toBe(false);
   await outage(f, m);
   await f.h.cli(['server', 'start', '--json']);
   await delay(coreWatchIntervalMs + 100);
   expect(m.enabled()).toBe(false);
-  expect(f.notices).toHaveLength(2);
+  expect(f.warningLog()).toHaveLength(2);
 }, 60000);
 
 test('successful reload rearms one loss and one recovery notice for each new outage', async () => {
   const f = await fixture(); let m = f.mounted();
   await f.start(); expect(m.enabled()).toBe(true);
   await outage(f, m);
-  expect(f.notices).toEqual([expect.stringContaining("Herdr stopped responding")]);
+  expect(f.warningLog()).toEqual([expect.stringContaining("Herdr stopped responding")]);
   await back(f, 2);
   for (let cycle = 1; cycle <= 2; cycle++) {
     await m.dispose(); f.hooks.clear(); m = f.mounted(); await f.start();
     expect(m.enabled()).toBe(true);
-    expect(f.notices).toHaveLength(cycle * 2);
+    expect(f.warningLog()).toHaveLength(cycle * 2);
     await outage(f, m);
-    expect(f.notices).toHaveLength(cycle * 2 + 1);
-    expect(f.notices.at(-1)).toContain("Herdr stopped responding");
+    expect(f.warningLog()).toHaveLength(cycle * 2 + 1);
+    expect(f.warningLog().at(-1)).toContain("Herdr stopped responding");
     await back(f, cycle * 2 + 2);
-    expect(f.notices.at(-1)).toBe("Herdr is running again. Run /reload to reconnect this session to the sidebar and panes.");
+    expect(f.warningLog().at(-1)).toBe("Herdr is running again. Run /reload to reconnect this session to the sidebar and panes.");
     expect(m.enabled()).toBe(false);
   }
 }, 90000);

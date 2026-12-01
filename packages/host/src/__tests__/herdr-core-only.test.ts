@@ -1,3 +1,4 @@
+import { loggedWarnings } from './fixtures/warning-log.js';
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { afterEach, expect, test, vi } from 'vitest';
@@ -137,7 +138,8 @@ test('malformed full-mode app configuration never falls back to core-only', asyn
   expect(f.mount.owner()).toBeNull();
   expect(f.mount.execution().remote).toBeUndefined();
   expect(app.mock.calls.length).toBe(0);
-  expect(f.notices).toHaveLength(1);
+  expect(f.notices).toEqual([]);
+  expect(loggedWarnings(f.ctx.sessionManager.getSessionId(), 'herdr')).toHaveLength(1);
 }, 5000);
 
 test('an existing mode 0755 Herdr state directory mounts without a pane error', async () => {

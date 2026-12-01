@@ -1,3 +1,4 @@
+import { loggedWarnings } from '../__tests__/fixtures/warning-log.js';
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { setImmediate as nextTick } from "node:timers/promises";
@@ -363,7 +364,8 @@ describe("decision delivery", () => {
     expect(first.sent).toEqual([]); // The answer is committed before the deferred send.
     await nextTick();
     expect(first.sent.map(message => message.details.id)).toEqual(["D1"]);
-    expect(first.notices.join("\n")).toMatch(/saved.*not delivered/i);
+    expect(first.notices).toEqual([]);
+    expect(loggedWarnings(manager.getSessionId(), "decisions")).toEqual([expect.stringMatching(/saved.*not delivered/i)]);
     expect(first.active().store.pendingAnswers()).toMatchObject([{ id: "D1", deliveredAt: null }]);
     first.emit("session_shutdown", "reload");
 
@@ -426,7 +428,8 @@ describe("decision delivery", () => {
     await nextTick();
     expect(failed.sent.map(message => message.details.id)).toEqual(["D1"]);
     expect(failed.active().store.pendingAnswers().map(answer => answer.id)).toEqual(["D1", "D2"]);
-    expect(failed.notices).toHaveLength(1);
+    expect(failed.notices).toEqual([]);
+    expect(loggedWarnings(manager.getSessionId(), "decisions")).toEqual([expect.stringMatching(/Answer D1 was saved but not delivered/)]);
     failed.emit("session_shutdown", "resume");
 
     const recovered = controlled(fromDisk(manager));

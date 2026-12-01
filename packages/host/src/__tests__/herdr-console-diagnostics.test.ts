@@ -4,7 +4,10 @@ import { afterEach, expect, it, vi } from 'vitest';
 import type { AgentConsoleLifecyclePorts } from '../../../herdr/src/remote/console.js';
 import type { JobRegistrationPorts } from '../../../herdr/src/jobs/register.js';
 import { mountedFixture } from './herdr-wiring-fixture.js';
-import { openDbAt } from '@spider/db-core';
+import { openDbAt, paths } from '@spider/db-core';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { unseenWarnings } from '../warnings/index.js';
 
 const captured = vi.hoisted(() => ({ ports: null as AgentConsoleLifecyclePorts | null, jobs: null as JobRegistrationPorts | null }));
 vi.mock('@spider/herdr/remote/console', () => ({
@@ -22,7 +25,7 @@ import { HerdrError } from '../../../herdr/src/client/parse.js';
 
 afterEach(() => { captured.ports = null; captured.jobs = null; vi.restoreAllMocks(); vi.unstubAllEnvs(); });
 
-it('records and warns about console cleanup errors in a UI session', async () => {
+it('logs a remote connectivity warning once and keeps the original diagnostic', async () => {
   vi.stubEnv('PI_SUBAGENT_CHILD', '0');
   const hooks = new Map<string, Function[]>(), recorded: unknown[] = [], warnings: unknown[] = [];
   const pi = { on(name: string, handler: Function) { hooks.set(name, [...hooks.get(name) ?? [], handler]); return () => {}; }, registerTool() {}, registerShortcut() {}, sendMessage() {} };
@@ -32,13 +35,15 @@ it('records and warns about console cleanup errors in a UI session', async () =>
     sessionManager: { getSessionId: () => 'session' } };
   try {
     await hooks.get('session_start')![0]({ reason: 'startup' }, context);
-    const error = new HerdrError('machine-unavailable', 'Machine is offline');
+    const error = new HerdrError('unavailable', 'Destination unavailable', undefined, { key: 'machine:remote.invalid', machine: 'remote.invalid' });
     captured.ports!.reportCleanupError!(error);
     expect(recorded).toEqual([error]);
-    expect(warnings).toEqual([[expect.any(String), 'warning']]);
     captured.ports!.reportError!(error);
     expect(recorded).toEqual([error, error]);
-    expect(warnings).toHaveLength(1);
+    expect(warnings).toEqual([]);
+    const log = readFileSync(join(paths.globalRoot, 'logs', 'warnings', 'session.log'), 'utf8');
+    expect(log.trimEnd().split('\n')).toEqual([expect.stringContaining("[herdr] Spider couldn't reach remote.invalid")]);
+    expect(unseenWarnings('session')).toBe(1);
   } finally { await mount.dispose(); }
 });
 
@@ -79,8 +84,11 @@ it.each([['tui', true], ['rpc', false]] as const)('routes console diagnostics in
     reportConsole(error); reportConsole(error); captured.ports!.reportCleanupError!(error);
     if (hasUI) {
       expect(stderr).not.toHaveBeenCalled();
-      expect(warning).toHaveBeenCalledTimes(1);
-      expect(warning).toHaveBeenCalledWith(expect.stringContaining("Spider couldn't reach remote.invalid"), 'warning');
+      expect(warning).not.toHaveBeenCalled();
+      const id = f.ctx.sessionManager.getSessionId();
+      expect(readFileSync(join(paths.globalRoot, 'logs', 'warnings', `${id}.log`), 'utf8').trimEnd().split('\n'))
+        .toEqual([expect.stringContaining("[herdr] Spider couldn't reach remote.invalid")]);
+      expect(unseenWarnings(id)).toBe(1);
     } else {
       expect(warning).not.toHaveBeenCalled();
       expect(stderr).toHaveBeenCalledTimes(3);

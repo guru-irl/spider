@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { beforeEach, vi } from 'vitest';
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -59,8 +60,9 @@ export function setup(child = false): any {
       return { result: async () => response };
     },
   };
+  const id = randomUUID();
   const ctx: any = { cwd: `${ROOT}/test/cwd`, hasUI: true, ui: { notify: (text: string, kind: string) => notices.push({ text, kind }) },
-    model: sessionModel, signal: undefined, modelRegistry: registry, isProjectTrusted: () => true,
+    sessionManager: { getSessionId: () => id }, model: sessionModel, signal: undefined, modelRegistry: registry, isProjectTrusted: () => true,
     getContextUsage: () => ({ tokens: 600000, percent: 60 }) };
   const event: any = { type: 'session_before_compact', reason: 'manual', willRetry: false, signal: controller.signal,
     customInstructions: 'Preserve the boundary conditions', branchEntries: [], preparation: {
@@ -73,7 +75,7 @@ export function setup(child = false): any {
     assert.equal(typeof handlers.get('session_before_compact'), 'function', 'parent must register compaction hook');
     return handlers.get('session_before_compact')(event, ctx);
   };
-  return { handlers, requests, notices, controller, response, registry, ctx, event, run, config, modelsPath, agentDir, readConfig, register };
+  return { id, handlers, requests, notices, controller, response, registry, ctx, event, run, config, modelsPath, agentDir, readConfig, register };
 }
 beforeEach(() => { summaryCalls.length = 0; });
 export const pi: typeof Pi = await import('@earendil-works/pi-coding-agent');

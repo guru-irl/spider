@@ -1,3 +1,4 @@
+import { loggedWarnings } from './fixtures/warning-log.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { readFile } from 'node:fs/promises';
 import * as writer from '../../../herdr/src/feed/writer.js';
@@ -6,7 +7,7 @@ import { HerdrError } from '../../../herdr/src/client/parse.js';
 import { mountedFixture } from './herdr-wiring-fixture.js';
 
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllEnvs(); });
-const warnings = (notices: unknown[]) => notices.filter((notice): notice is string => typeof notice === 'string');
+const warnings = (f: Awaited<ReturnType<typeof mountedFixture>>) => loggedWarnings(f.ctx.sessionManager.getSessionId(), 'herdr');
 async function idleFixture() {
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
   const timers = vi.spyOn(globalThis, 'setInterval');
@@ -29,7 +30,7 @@ it('retries busy final publications until the saved feed is closed', async () =>
   try {
     await f.emit('session_shutdown', { reason: 'quit' });
     expect(JSON.parse(await readFile(f.feedPath, 'utf8')).lifecycle).toBe('closed');
-    expect(warnings(f.notices)).toEqual([]);
+    expect(warnings(f)).toEqual([]);
     expect(f.errors).toEqual([]);
   } finally { feed.mockRestore(); await f.close(); }
 });
@@ -49,7 +50,7 @@ it('reports lasting final-feed contention once while continuing to retry', async
     expect(JSON.parse(await readFile(f.feedPath, 'utf8')).lifecycle).toBe('closed');
     expect(f.errors).toHaveLength(1);
     expect(f.errors[0]).toMatchObject({ code: 'feed-write-stalled' });
-    expect(warnings(f.notices)).toEqual(["Spider couldn't update this session's sidebar status for 20 seconds. It keeps retrying, and everything else still works."]);
+    expect(warnings(f)).toEqual(["Spider couldn't update this session's sidebar status for 20 seconds. It keeps retrying, and everything else still works."]);
   } finally { feed.mockRestore(); await f.close(); }
 });
 it('stops final-feed retries when the mount releases ownership', async () => {
@@ -75,7 +76,7 @@ it('reports a final-feed ownership failure once rather than retrying it', async 
     await f.emit('session_shutdown', { reason: 'quit' });
     expect(f.errors).toHaveLength(1);
     expect(f.errors[0]).toMatchObject({ code: 'feed-writer-occupied' });
-    expect(warnings(f.notices)).toHaveLength(1);
+    expect(warnings(f)).toHaveLength(1);
   } finally { feed.mockRestore(); await f.close(); }
 });
 it('does not warn when a heartbeat lock is briefly busy', async () => {
@@ -84,10 +85,10 @@ it('does not warn when a heartbeat lock is briefly busy', async () => {
     const heartbeat = vi.spyOn(publisher, 'publishSessionHeartbeat').mockRejectedValue(new HerdrError('lock-occupied', 'The operation lock is busy'));
     await f.tick(2000);
     expect(heartbeat).toHaveBeenCalled();
-    expect(warnings(f.notices)).toEqual([]);
+    expect(warnings(f)).toEqual([]);
     heartbeat.mockRestore();
     await f.tick(2000);
-    expect(warnings(f.notices)).toEqual([]);
+    expect(warnings(f)).toEqual([]);
   } finally { await f.close(); }
 });
 it('reports one notice when feed locks stay busy beyond the disconnect interval', async () => {
@@ -97,17 +98,17 @@ it('reports one notice when feed locks stay busy beyond the disconnect interval'
     const feed = vi.spyOn(publisher, 'publishSessionFeed').mockRejectedValue(busy);
     const heartbeat = vi.spyOn(publisher, 'publishSessionHeartbeat').mockRejectedValue(busy);
     await f.tick(2000);
-    expect(warnings(f.notices)).toEqual([]);
+    expect(warnings(f)).toEqual([]);
     Reflect.set(f.pi, 'getSessionName', () => 'Renamed');
     await f.emit('session_info_changed');
     expect(feed).toHaveBeenCalled();
-    expect(warnings(f.notices)).toEqual([]);
+    expect(warnings(f)).toEqual([]);
     await f.tick(18_000);
-    expect(warnings(f.notices)).toEqual([]);
+    expect(warnings(f)).toEqual([]);
     await f.tick(4000);
-    expect(warnings(f.notices)).toHaveLength(1);
+    expect(warnings(f)).toHaveLength(1);
     await f.tick(80_000);
-    expect(warnings(f.notices)).toHaveLength(1);
+    expect(warnings(f)).toHaveLength(1);
     expect(heartbeat).toHaveBeenCalled();
     feed.mockRestore(); heartbeat.mockRestore();
   } finally { await f.close(); }
@@ -118,8 +119,8 @@ it('still warns about feed ownership failures instead of treating them as conten
     const heartbeat = vi.spyOn(publisher, 'publishSessionHeartbeat').mockRejectedValue(new HerdrError('feed-writer-occupied', 'Feed ownership is uncertain'));
     await f.tick(2000);
     expect(heartbeat).toHaveBeenCalled();
-    expect(warnings(f.notices)).toHaveLength(1);
-    expect(warnings(f.notices)[0]).toContain('feed-writer-occupied');
+    expect(warnings(f)).toHaveLength(1);
+    expect(warnings(f)[0]).toContain('feed-writer-occupied');
     heartbeat.mockRestore();
   } finally { await f.close(); }
 });
@@ -137,7 +138,7 @@ it('skips redundant heartbeat locks while a content publication is pending', asy
     await vi.waitFor(() => expect(entered).toBe(true), { timeout: 5000 });
     await f.tick(2000);
     expect(lock).toHaveBeenCalledTimes(1);
-    expect(warnings(f.notices)).toEqual([]);
+    expect(warnings(f)).toEqual([]);
   } finally { release(); await change; lock.mockRestore(); await f.close(); }
 });
 
@@ -155,9 +156,9 @@ it('does not count a skipped heartbeat as recovery from an ongoing feed stall', 
     Reflect.set(f.pi, 'getSessionName', () => 'Renamed'); change = f.emit('session_info_changed');
     await vi.waitFor(() => expect(entered).toBe(true), { timeout: 5000 });
     await f.tick(22_000);
-    expect(warnings(f.notices)).toEqual([]);
+    expect(warnings(f)).toEqual([]);
     release(); await change;
-    expect(warnings(f.notices)).toHaveLength(1);
+    expect(warnings(f)).toHaveLength(1);
     lock.mockRestore();
   } finally { release(); await change; await f.close(); }
 });

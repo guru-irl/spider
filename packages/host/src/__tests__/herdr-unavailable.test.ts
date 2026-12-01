@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+import { loggedWarnings } from './fixtures/warning-log.js';
 import { afterEach, expect, test, vi } from 'vitest';
 import { mountedFixture } from './herdr-wiring-fixture.js';
 import type { MachineCache } from '../../../herdr/src/ssh/cache.js';
@@ -25,11 +26,16 @@ async function fixture(killAction?: () => Promise<unknown>) {
   const f = await mountedFixture('fake', 'rpc', true, false, true, false, true, false, false, true, killAction); cleanups.push(async () => { await f.h.scenario({}); await f.close(); });
   vi.useFakeTimers({ toFake: ['Date'] });
   let current = f.mount;
+  const ids = new Set([f.ctx.sessionManager.getSessionId() as string]);
+  const roots = new Set([(await import('@spider/db-core')).paths.globalRoot]);
+  const warningLog = () => [...ids].flatMap(id => [...roots].flatMap(root => loggedWarnings(id, 'herdr', root)));
   const remount = async (session = f.owner!.sessionId, fresh = false) => {
     await f.emit('session_shutdown', { reason: 'reload' }); await current.dispose();
     Reflect.set(f.ctx.sessionManager, 'getSessionId', () => session);
+    ids.add(session);
     if (fresh) {
       vi.resetModules();
+      roots.add((await import('@spider/db-core')).paths.globalRoot);
       const module = await import('../../../herdr/src/ssh/cache.js'), create = module.createMachineCache;
       vi.spyOn(module, 'createMachineCache').mockImplementation(options => cache = create(options));
     }
@@ -46,7 +52,7 @@ async function fixture(killAction?: () => Promise<unknown>) {
     await f.emit('session_start', { reason: 'reload' });
     return cache;
   };
-  return { ...f, cache, remount, reports };
+  return { ...f, cache, remount, reports, warningLog };
 }
 const failure = { error: { kind: 'unavailable', message: 'A synthetic connection is unavailable' } };
 
@@ -57,12 +63,12 @@ test('one local outage warns once until the failed machine-list operation succee
     vi.setSystemTime(Date.now() + 61_000);
     await f.cache.refresh();
   }
-  expect(f.notices).toEqual([expect.stringContaining("Herdr couldn't respond to spider")]);
+  expect(f.warningLog()).toEqual([expect.stringContaining("Herdr couldn't respond to spider")]);
   expect(f.errors.filter(error => (error as { code?: string }).code === 'unavailable')).toHaveLength(5);
   await f.h.scenario({}); await f.cache.refresh();
   await f.h.scenario({ steps: [{ argvPrefix: ['machine', 'ls'], stderr: failure, exitCode: 5 }] });
   await f.cache.refresh();
-  expect(f.notices).toHaveLength(2);
+  expect(f.warningLog()).toHaveLength(2);
 });
 
 test('remote IPC failures name the destination and do not conceal a separate local outage', async () => {
@@ -73,22 +79,22 @@ test('remote IPC failures name the destination and do not conceal a separate loc
     expect(await f.ipc!.openJob(id)).toMatchObject({ ok: false, code: 'unavailable' });
     await f.cache.refresh();
   }
-  expect(f.notices).toEqual([expect.stringContaining('remote.invalid')]);
-  expect(f.notices[0]).toContain('keep trying');
-  expect(f.notices[0]).not.toMatch(/doctor|herdr-setup/);
+  expect(f.warningLog()).toEqual([expect.stringContaining('remote.invalid')]);
+  expect(f.warningLog()[0]).toContain('keep trying');
+  expect(f.warningLog()[0]).not.toMatch(/doctor|herdr-setup/);
   await f.h.scenario({ steps: [
     { argvPrefix: ['get', 'remote.invalid/t1'], stderr: failure, exitCode: 5 },
     { argvPrefix: ['machine', 'ls'], stderr: failure, exitCode: 5 },
   ] });
   await f.cache.refresh();
-  expect(f.notices).toHaveLength(2);
-  expect(f.notices[1]).toContain("Herdr couldn't respond to spider");
+  expect(f.warningLog()).toHaveLength(2);
+  expect(f.warningLog()[1]).toContain("Herdr couldn't respond to spider");
   await f.h.scenario({ steps: [{ argvPrefix: ['get', 'remote.invalid/t1'], reply: terminal('remote.invalid/t1') }] });
   expect(await f.ipc!.openJob(id)).toMatchObject({ ok: false, code: 'not-found' });
   await f.h.scenario({ steps: [{ argvPrefix: ['get', 'remote.invalid/t1'], stderr: failure, exitCode: 5 }] });
   await f.ipc!.openJob(id);
   // Terminal metadata alone cannot prove that the remote machine recovered.
-  expect(f.notices).toHaveLength(2);
+  expect(f.warningLog()).toHaveLength(2);
 });
 
 
@@ -98,11 +104,11 @@ test('app operations rearm their own outage without a successful core call hidin
   const offline = { appSteps: [{ argvPrefix: ['ls'], stderr: failure, exitCode: 5 }] };
   await f.h.scenario(offline);
   await move(); vi.setSystemTime(Date.now() + 61_000); await move();
-  expect(f.notices).toHaveLength(1);
+  expect(f.warningLog()).toHaveLength(1);
   await f.h.scenario({});
   expect(await move()).toMatchObject({ ok: true });
   await f.h.scenario(offline); await move();
-  expect(f.notices).toHaveLength(2);
+  expect(f.warningLog()).toHaveLength(2);
 });
 
 test('IPC action outages rearm after that action succeeds rather than a ping', async () => {
@@ -112,11 +118,11 @@ test('IPC action outages rearm after that action succeeds rather than a ping', a
   const kill = () => f.ipc!.request({ op: 'killRun', generation: f.owner!.generation, runId: run.id as RunId });
   await kill();
   await f.ipc!.ping(); vi.setSystemTime(Date.now() + 61_000); await kill();
-  expect(f.notices).toHaveLength(1);
+  expect(f.warningLog()).toHaveLength(1);
   failed = false;
   expect(await kill()).toMatchObject({ ok: true });
   failed = true; await kill();
-  expect(f.notices).toHaveLength(2);
+  expect(f.warningLog()).toHaveLength(2);
 });
 
 test('a reloaded copy shares an outage but another session gets its own warning', async () => {
@@ -128,10 +134,10 @@ test('a reloaded copy shares an outage but another session gets its own warning'
   const reloaded = await f.remount(f.owner!.sessionId, true);
   staleReport(new Error('A late failure from a retired extension'));
   vi.setSystemTime(Date.now() + 61_000); await reloaded.refresh();
-  expect(f.notices).toHaveLength(1);
+  expect(f.warningLog()).toHaveLength(1);
   const other = await f.remount('other-session' as NonNullable<typeof f.owner>['sessionId']);
   await other.refresh();
-  expect(f.notices).toHaveLength(2);
+  expect(f.warningLog()).toHaveLength(2);
 });
 
 
@@ -149,16 +155,16 @@ test('feed outages stay quiet until a full feed refresh succeeds', async () => {
   refresh(); await vi.waitFor(() => expect(f.errors).toHaveLength(1));
   vi.setSystemTime(Date.now() + 61_000);
   refresh(); await vi.waitFor(() => expect(f.errors).toHaveLength(2));
-  expect(f.notices).toHaveLength(1);
+  expect(f.warningLog()).toHaveLength(1);
   const revision = JSON.parse(await readFile(f.feedPath, 'utf8')).revision;
   f.store.create({ sessionId: f.owner!.sessionId, agent: 'worker' });
   blocked = false; refresh();
   await vi.waitFor(async () => expect(JSON.parse(await readFile(f.feedPath, 'utf8')).revision).toBeGreaterThan(revision));
   // Other readers of the blocked config, such as reactions to the new run, may report too, so wait on warnings.
-  blocked = true; refresh(); await vi.waitFor(() => expect(f.notices).toHaveLength(2));
+  blocked = true; refresh(); await vi.waitFor(() => expect(f.warningLog()).toHaveLength(2));
   const seen = f.errors.length;
   refresh(); await vi.waitFor(() => expect(f.errors.length).toBeGreaterThan(seen));
-  expect(f.notices).toHaveLength(2);
+  expect(f.warningLog()).toHaveLength(2);
 });
 
 test('a successful feed write ends the outage even when a queued write then fails', async () => {
@@ -176,9 +182,9 @@ test('a successful feed write ends the outage even when a queued write then fail
   } });
   cleanups.push(async () => { blocked = false; });
   refresh(); await vi.waitFor(() => expect(f.errors).toHaveLength(1));
-  expect(f.notices).toHaveLength(1);
+  expect(f.warningLog()).toHaveLength(1);
   const seen = f.errors.length;
   blocked = false; failAfterNextRead = true; refresh();
   await vi.waitFor(() => expect(f.errors.length).toBeGreaterThan(seen));
-  await vi.waitFor(() => expect(f.notices).toHaveLength(2));
+  await vi.waitFor(() => expect(f.warningLog()).toHaveLength(2));
 });

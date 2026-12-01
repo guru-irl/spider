@@ -1,3 +1,4 @@
+import { backgroundWarning } from "../warnings/index.js";
 import { recordMoveSetupFailure } from "@spider/roam/setup-diagnostics";
 import { moveSetupFailure, moveSetupMessage, type MoveSetupFailure, type MoveSetupStage } from "@spider/roam/setup-failure";
 import { rollbackMoveId } from "@spider/roam/move-recovery";
@@ -710,7 +711,7 @@ export function createAdmissionPorts(options: ParticipantLockOptions = {}): Admi
     warnOnce(id, reason) {
       if (cache().warned.has(id)) return;
       cache().warned.add(id);
-      if (context?.hasUI) context.ui.notify(reason, "warning");
+      if (context?.hasUI) backgroundWarning(context, reason, "roam");
       else process.stderr.write(reason + "\n");
     },
     async localMachine() {

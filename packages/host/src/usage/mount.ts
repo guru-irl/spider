@@ -17,6 +17,7 @@ import { createUsageFooter, inHerdrPane, type FooterInput } from "./footer.js";
 import { UsageRuntime } from "./runtime.js";
 import type { UsageRoots } from "./discovery.js";
 import { modelNamesFile, writeModelNames } from "./model-names.js";
+import { backgroundWarning, onWarningsChanged, openWarnings, unseenWarnings } from "../warnings/index.js";
 
 /** Pi and the detached dashboard must consume the same ledger and discovery roots. */
 export function resolveUsageRoots(): UsageRoots {
@@ -123,12 +124,14 @@ export function mountUsage(pi: ExtensionAPI, ctx: ExtensionContext, runtime: Usa
       footerOwnership = "owned";
       current.ui.setFooter((tui, theme, footerData) => {
         disposeComponent();
-        const footer = createUsageFooter(() => input, theme, footerData, () => tui.requestRender(), () => {
+        const footer = createUsageFooter(() => ({ ...input, warnings: unseenWarnings(nextId) }), theme, footerData, () => tui.requestRender(), () => {
+          stopWarnings();
           if (component !== footer) return; // Spider already detached it on its own release path.
           component = undefined;
           footerOwnership = "replaced";
           current.ui.setWorkingVisible?.(true);
-        });
+        }, () => { void openWarnings(pi, current); });
+        const stopWarnings = onWarningsChanged(nextId, footer.refresh);
         component = footer;
         footer.setWorking(workingSince);
         return footer;
@@ -137,7 +140,10 @@ export function mountUsage(pi: ExtensionAPI, ctx: ExtensionContext, runtime: Usa
     }
     component?.refresh();
   }
-  const tickRefresh = guarded(() => refresh(), "footer tick", message => current.ui?.notify?.(message, "warning"));
+  const tickRefresh = guarded(() => refresh(), "footer tick", message => {
+    if (current.hasUI) backgroundWarning(current, message, "usage");
+    else current.ui?.notify?.(message, "warning");
+  });
   function saveModelNames(): void {
     if (eligible()) writeModelNames(modelNamesFile(resolveUsageRoots().ledgerFile), current.modelRegistry);
   }
@@ -198,7 +204,10 @@ export function registerUsage(pi: ExtensionAPI, bundleUrl: string | URL, admitte
   let watchedFile: string | undefined;
   let paused = false, resumeNeeded = false;
   let pausing: Promise<void> | undefined, resuming: Promise<void> | undefined;
-  const reload = guarded(() => reloader?.reload(), "config reload", message => current?.ui?.notify?.(message, "warning"));
+  const reload = guarded(() => reloader?.reload(), "config reload", message => {
+    if (current?.hasUI) backgroundWarning(current, message, "usage");
+    else current?.ui?.notify?.(message, "warning");
+  });
   async function stop(strict = false): Promise<void> {
     if (watchedFile) unwatchFile(watchedFile, reload);
     watchedFile = undefined; reloader = undefined;

@@ -13,6 +13,7 @@ import { HerdrError } from '../../../herdr/src/client/parse.js';
 import { createProductionHerdrCliPorts } from '../herdr/ports.js';
 import { writeFixturePaneEndpoint } from '../../../herdr/src/__tests__/endpoint-fixture.js';
 import { controlConfig } from '../control.js';
+import { trackWarnings } from './fixtures/warning-log.js';
 import { mountHerdr, type HerdrMount } from '../herdr/mount.js';
 import { installFastCoreTransport } from './herdr-setup-fast-core.js';
 
@@ -69,6 +70,7 @@ async function fixture(mode: 'fake' | 'hc' = 'fake', install = false) {
   const dbPath = join(h.root, 'runs.db'), globalPath = join(h.root, 'global.db');
   openDbAt(dbPath, 'worktree').close(); openDbAt(globalPath, 'global').close();
   const hooks = new Map<string, Function[]>(), notices: string[] = [], errors: unknown[] = [];
+  const warningLog = trackWarnings(['notice-session', 'next-notice-session'], 'herdr');
   let session = 'notice-session', storageError: unknown, storageFailures = 0;
   const ctx = { cwd: h.directories.local, mode: 'rpc', hasUI: true, isIdle: () => true,
     sessionManager: { getSessionId: () => session, getSessionFile: () => undefined, getEntries: () => [], getBranch: () => [] },
@@ -89,7 +91,7 @@ async function fixture(mode: 'fake' | 'hc' = 'fake', install = false) {
     cleanup.push(async () => { await mount.dispose(); }); return mount;
   };
   const start = async () => { for (const hook of [...hooks.get('session_start') ?? []]) await hook({ reason: 'reload' }, ctx); };
-  return { h, ctx, hooks, notices, errors, mounted, start, storageError: (error: unknown) => { storageError = error; }, storageFailures: () => storageFailures, nextSession: () => { session = 'next-notice-session'; } };
+  return { h, ctx, hooks, notices, warningLog, errors, mounted, start, storageError: (error: unknown) => { storageError = error; }, storageFailures: () => storageFailures, nextSession: () => { session = 'next-notice-session'; } };
 }
 
 const realHc = process.env.SPIDER_HERDR_E2E === '1' && await access(process.env.SPIDER_HERDR_HC_BINARY ?? join(process.env.HOME!, '.local/bin/hc')).then(() => true, () => false);
@@ -118,22 +120,22 @@ for (const mode of ['fake', 'hc'] as const) test.skipIf(mode === 'hc' && !realHc
     await until(async () => !m!.enabled(), 'parent did not go inactive');
     await m.guard({ toolName: 'bash', input: { command: 'true' } });
     expect(f.errors.filter(error => error instanceof HerdrError && error.code === 'core-unavailable').length).toBeGreaterThanOrEqual(2);
-    expect(f.notices).toEqual([expect.stringContaining("Herdr stopped responding")]);
+    expect(f.warningLog()).toEqual([expect.stringContaining("Herdr stopped responding")]);
     // Match the reported outage duration; repeated guards must not add notices.
     for (let i = 0; i < 5; i++) { await delay(coreWatchIntervalMs); await m.guard({ toolName: 'bash', input: { command: 'true' } }); }
-    expect(f.notices).toHaveLength(1);
+    expect(f.warningLog()).toHaveLength(1);
     // An inactive session still reports unrelated bookkeeping failures once.
     const sessionFile = f.ctx.sessionManager.getSessionFile;
     Reflect.set(f.ctx.sessionManager, 'getSessionFile', () => { throw new Error('Unrelated session metadata failure'); });
     try {
       for (let i = 0; i < 2; i++) for (const hook of f.hooks.get('session_info_changed') ?? []) await hook({}, f.ctx);
     } finally { Reflect.set(f.ctx.sessionManager, 'getSessionFile', sessionFile); }
-    expect(f.notices).toEqual([expect.stringContaining("Herdr stopped responding"), "Spider's Herdr features hit a problem in this session. Everything else in spider still works. Use Run doctor in the spider panel, or run /herdr-setup to print the doctor command for this machine."]);
+    expect(f.warningLog()).toEqual([expect.stringContaining("Herdr stopped responding"), "Spider's Herdr features hit a problem in this session. Everything else in spider still works. Use Run doctor in the spider panel, or run /herdr-setup to print the doctor command for this machine."]);
     expect(f.errors.filter(error => error instanceof Error && error.message === 'Unrelated session metadata failure')).toHaveLength(2);
     if (mode === 'hc') { for (const pid of paused) process.kill(pid, 'SIGCONT'); paused.clear(); }
     else await f.h.cli(['server', 'start', '--json']);
-    await until(async () => f.notices.includes("Herdr is running again. Run /reload to reconnect this session to the sidebar and panes."), 'no recovery notice');
-    expect(f.notices).toEqual([expect.stringContaining("Herdr stopped responding"), "Spider's Herdr features hit a problem in this session. Everything else in spider still works. Use Run doctor in the spider panel, or run /herdr-setup to print the doctor command for this machine.", "Herdr is running again. Run /reload to reconnect this session to the sidebar and panes."]);
+    await until(async () => f.warningLog().includes("Herdr is running again. Run /reload to reconnect this session to the sidebar and panes."), 'no recovery notice');
+    expect(f.warningLog()).toEqual([expect.stringContaining("Herdr stopped responding"), "Spider's Herdr features hit a problem in this session. Everything else in spider still works. Use Run doctor in the spider panel, or run /herdr-setup to print the doctor command for this machine.", "Herdr is running again. Run /reload to reconnect this session to the sidebar and panes."]);
     expect(m.enabled()).toBe(false);
     const after = await f.h.cli(['server', 'status', '--json']) as typeof before;
     expect(after.core.id).toBe(before.core.id);
@@ -142,7 +144,7 @@ for (const mode of ['fake', 'hc'] as const) test.skipIf(mode === 'hc' && !realHc
     await m?.dispose();
     for (const pid of paused) { try { process.kill(pid, 'SIGCONT'); } catch {} }
     await f.h.close(); expect(await f.h.remainingOwnedResources()).toEqual([]);
-    await writeFile(resolve(`.spider/scratch/notice-evidence-${mode}.json`), JSON.stringify({ notices: f.notices,
+    await writeFile(resolve(`.spider/scratch/notice-evidence-${mode}.json`), JSON.stringify({ notices: f.warningLog(),
       diagnostics: f.errors.map(error => error instanceof HerdrError ? { code: error.code, message: error.message } : String(error)), cleanup: f.h.cleanupProof }, null, 2));
     console.log(`${mode} notice cleanup:`, JSON.stringify(f.h.cleanupProof));
   }
@@ -153,15 +155,15 @@ test('a distinct unrelated error reports once per session across repeated hooks 
   let m = f.mounted();
   f.storageError(new Error('Usage snapshot could not be read'));
   await f.start(); await f.start();
-  expect(f.notices).toEqual(["Spider's Herdr features hit a problem in this session. Everything else in spider still works. Use Run doctor in the spider panel, or run /herdr-setup to print the doctor command for this machine."]);
+  expect(f.warningLog()).toEqual(["Spider's Herdr features hit a problem in this session. Everything else in spider still works. Use Run doctor in the spider panel, or run /herdr-setup to print the doctor command for this machine."]);
   expect(f.storageFailures()).toBeGreaterThanOrEqual(4);
   expect(f.errors.length).toBeGreaterThanOrEqual(f.storageFailures());
   await m.dispose(); f.hooks.clear(); m = f.mounted(); await f.start();
-  expect(f.notices).toEqual(["Spider's Herdr features hit a problem in this session. Everything else in spider still works. Use Run doctor in the spider panel, or run /herdr-setup to print the doctor command for this machine."]);
+  expect(f.warningLog()).toEqual(["Spider's Herdr features hit a problem in this session. Everything else in spider still works. Use Run doctor in the spider panel, or run /herdr-setup to print the doctor command for this machine."]);
   f.storageError(new Error('Another unrelated failure')); await f.start(); await f.start();
-  expect(f.notices).toEqual(["Spider's Herdr features hit a problem in this session. Everything else in spider still works. Use Run doctor in the spider panel, or run /herdr-setup to print the doctor command for this machine."]);
+  expect(f.warningLog()).toEqual(["Spider's Herdr features hit a problem in this session. Everything else in spider still works. Use Run doctor in the spider panel, or run /herdr-setup to print the doctor command for this machine."]);
   f.nextSession(); await f.start();
-  expect(f.notices).toEqual(["Spider's Herdr features hit a problem in this session. Everything else in spider still works. Use Run doctor in the spider panel, or run /herdr-setup to print the doctor command for this machine.", "Spider's Herdr features hit a problem in this session. Everything else in spider still works. Use Run doctor in the spider panel, or run /herdr-setup to print the doctor command for this machine."]);
+  expect(f.warningLog()).toEqual(["Spider's Herdr features hit a problem in this session. Everything else in spider still works. Use Run doctor in the spider panel, or run /herdr-setup to print the doctor command for this machine.", "Spider's Herdr features hit a problem in this session. Everything else in spider still works. Use Run doctor in the spider panel, or run /herdr-setup to print the doctor command for this machine."]);
   expect(f.errors.length).toBeGreaterThanOrEqual(f.storageFailures());
 }, 60000);
 
@@ -171,7 +173,7 @@ test('repeated notices return after 60 seconds independently for each session an
   f.mounted();
   let now = Date.now();
   vi.spyOn(Date, 'now').mockImplementation(() => now);
-  const paneNotices = () => f.notices.filter(text => text.includes("Herdr couldn't open a pane for this session"));
+  const paneNotices = () => f.warningLog().filter(text => text.includes("Herdr couldn't open a pane for this session"));
   f.storageError(new HerdrError('pane-timeout', 'first failure'));
   await f.start();
   expect(paneNotices()).toHaveLength(1);
@@ -180,7 +182,7 @@ test('repeated notices return after 60 seconds independently for each session an
   expect(paneNotices()).toHaveLength(1);
   f.storageError(new HerdrError('owner-unplaced', 'different failure'));
   await f.start();
-  expect(f.notices.some(text => text.includes("Herdr couldn't find the session pane"))).toBe(true);
+  expect(f.warningLog().some(text => text.includes("Herdr couldn't find the session pane"))).toBe(true);
   f.storageError(new HerdrError('pane-timeout', 'second failure'));
   f.nextSession();
   await f.start();
@@ -200,7 +202,7 @@ test('non-actionable pane diagnostics do not notify pi', async () => {
     f.storageError(error); await f.start();
     expect(f.errors).toContain(error);
   }
-  expect(f.notices).toEqual([]);
+  expect(f.warningLog()).toEqual([]);
 }, 60000);
 
 test('a failed initial feed retries on ordinary refresh without another session start', async () => {
@@ -208,7 +210,7 @@ test('a failed initial feed retries on ordinary refresh without another session 
   const feedPath = join(f.h.directories.global, 'herdr/sessions', f.ctx.sessionManager.getSessionId(), 'session.json');
   f.storageError(new Error('Initial feed storage unavailable'));
   await f.start();
-  expect(f.notices).toEqual(["Spider's Herdr features hit a problem in this session. Everything else in spider still works. Use Run doctor in the spider panel, or run /herdr-setup to print the doctor command for this machine."]);
+  expect(f.warningLog()).toEqual(["Spider's Herdr features hit a problem in this session. Everything else in spider still works. Use Run doctor in the spider panel, or run /herdr-setup to print the doctor command for this machine."]);
   expect(m.enabled()).toBe(true);
   f.storageError(undefined);
   await until(async () => access(feedPath).then(() => true, () => false), 'feed did not recover after initial storage failure');
@@ -237,12 +239,12 @@ test('a setup-launched session reloads without a reservation warning in pi', asy
   let mount = f.mounted();
   await f.start();
   expect(mount.enabled()).toBe(true);
-  expect(f.notices).toEqual([]);
+  expect(f.warningLog()).toEqual([]);
   for (const hook of [...f.hooks.get('session_shutdown') ?? []]) await hook({ reason: 'reload' }, f.ctx);
   await mount.dispose(); f.hooks.clear();
   mount = f.mounted(); await f.start();
   expect(mount.enabled()).toBe(true);
-  expect(f.notices).toEqual([]);
+  expect(f.warningLog()).toEqual([]);
   expect(f.errors).toEqual([]);
   expect(await leases.get(file)).toMatchObject(identity);
   for (const hook of [...f.hooks.get('session_shutdown') ?? []]) await hook({ reason: 'quit' }, f.ctx);
@@ -255,12 +257,12 @@ test('session handoff and unknown errors reach pi as actionable notices while di
   const handoff = new HerdrError('lease-token-invalid', 'Lease adoption requires the launcher capability');
   f.storageError(handoff);
   await f.start();
-  expect(f.notices).toEqual(["Spider couldn't register this session with Herdr, so reopening it later may not work. This session still works. Close and reopen the session in Herdr."]);
+  expect(f.warningLog()).toEqual(["Spider couldn't register this session with Herdr, so reopening it later may not work. This session still works. Close and reopen the session in Herdr."]);
   expect(f.errors).toContain(handoff);
   const unexpected = new HerdrError('future-failure', 'private diagnostic');
   f.storageError(unexpected);
   await f.start();
-  expect(f.notices.at(-1)).toBe("Spider's Herdr features hit a problem in this session. Everything else in spider still works. Use Run doctor in the spider panel, or run /herdr-setup to print the doctor command for this machine (future-failure).");
+  expect(f.warningLog().at(-1)).toBe("Spider's Herdr features hit a problem in this session. Everything else in spider still works. Use Run doctor in the spider panel, or run /herdr-setup to print the doctor command for this machine (future-failure).");
   expect(f.errors).toContain(unexpected);
 }, 60000);
 
@@ -268,9 +270,9 @@ test('a disconnected event transport with a live core still reports once', async
   const f = await fixture(), m = f.mounted();
   f.storageError(new HerdrError('events-disconnected', 'Event transport disconnected'));
   await f.start(); await f.start();
-  await until(async () => f.notices.length > 0, 'live-core transport failure was hidden');
+  await until(async () => f.warningLog().length > 0, 'live-core transport failure was hidden');
   expect(await isCoreAvailable(f.h.localEnv)).toBe(true);
   expect(m.enabled()).toBe(true);
-  expect(f.notices).toEqual(["Herdr stopped sending updates to this session, so the sidebar and panes may be out of date. Everything else in spider still works. Run /reload to reconnect."]);
+  expect(f.warningLog()).toEqual(["Herdr stopped sending updates to this session, so the sidebar and panes may be out of date. Everything else in spider still works. Run /reload to reconnect."]);
   expect(f.errors.length).toBeGreaterThanOrEqual(f.storageFailures());
 }, 60000);

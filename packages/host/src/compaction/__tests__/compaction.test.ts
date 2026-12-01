@@ -1,3 +1,4 @@
+import { loggedWarnings } from '../../__tests__/fixtures/warning-log.js';
 import assert from 'node:assert/strict';
 import { test } from 'vitest';
 import { setup, summaryCalls, pi, USAGE, user, assistant, sessionModel, summaryOutputLimit } from './harness.js';
@@ -47,6 +48,22 @@ for (const kind of ['missing', 'unavailable']) test(`${kind} configured model fa
   assert.equal(f.notices.length, 1); assert.equal(f.notices[0].kind, 'warning');
   assert.match(f.notices[0].text, kind === 'missing' ? /fixture-provider\/summary-model/ : /Summary summary failed/);
   assert.match(f.notices[0].text, kind === 'missing' ? /not found/i : /not available/i);
+});
+test.each(['threshold', 'overflow', 'extension'] as const)('logs a failed %s summary instead of interrupting the transcript', async reason => {
+  const f = setup();
+  f.event.reason = reason === 'extension' ? 'manual' : reason;
+  if (reason === 'extension') {
+    // Pi emits manual even when Spider's agent_end hook calls ctx.compact().
+    f.ctx.compact = () => {};
+    await f.handlers.get('agent_end')({}, f.ctx);
+  }
+  f.registry.streamSimple = () => { throw new Error('Untrusted provider detail'); };
+  assert.equal(await f.run(), undefined);
+  assert.deepEqual(f.notices, []);
+  const messages = loggedWarnings(f.id, 'compaction');
+  assert.equal(messages.length, 1);
+  assert.match(messages[0], /Summary summary failed.*default compaction/);
+  assert.doesNotMatch(messages[0], /Untrusted provider detail/);
 });
 // Break: failures/refusals/invalid or truncated text persisted, or warning does not name reason.
 for (const [kind, configure, reason] of [

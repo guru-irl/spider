@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -139,7 +139,9 @@ it("config watcher catches a throwing footer dependency, notifies once without c
   const getter = vi.spyOn(ctx.sessionManager, "getEntries").mockImplementation(() => { throw new Error("fixture dependency failed"); });
   controlConfig("set", root, "usage.monthlyBudget", 100, "global");
   expect(() => watcher.callback!()).not.toThrow(); expect(() => watcher.callback!()).not.toThrow();
-  expect(ctx.ui.notify).toHaveBeenCalledExactlyOnceWith("[spider usage] config reload failed; will retry", "warning");
+  expect(ctx.ui.notify).not.toHaveBeenCalled();
+  expect(readFileSync(join(root, "logs", "warnings", "fixture.log"), "utf8").trimEnd().split("\n"))
+    .toEqual([expect.stringContaining("[usage] [spider usage] config reload failed; will retry")]);
   expect(warning).not.toHaveBeenCalled(); expect(footer).toHaveBeenCalledTimes(1);
   getter.mockRestore();
   controlConfig("set", root, "usage.footer", false, "global");

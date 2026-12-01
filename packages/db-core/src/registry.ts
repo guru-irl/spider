@@ -17,9 +17,18 @@ export interface ProjectInfo {
   name?: string;
 }
 
+type RegistryConnection = { handle: Db; close(): void };
+// A rebuilt extension reloads this module without restarting the process.
+const REGISTRIES = Symbol.for("spider.db-core.registry-connections.v1");
+const host = globalThis as typeof globalThis & { [REGISTRIES]?: Map<string, RegistryConnection> };
+const registries = host[REGISTRIES] ??= new Map<string, RegistryConnection>();
+
 let _globalDbPathOverride: string | null = null;
 /** Test-only: inject a scratch global DB path. Pass null to reset. */
 export function setGlobalDbPathForTests(path: string | null): void {
+  if (_globalDbPathOverride !== null && path !== _globalDbPathOverride) {
+    registries.get(_globalDbPathOverride)?.close();
+  }
   _globalDbPathOverride = path;
 }
 function globalDbPath(): string {
@@ -29,9 +38,28 @@ function globalDbPath(): string {
 export { repoRoot } from "./paths";
 
 export function openGlobal(): Db {
-  // SQLite checkpoints the WAL automatically. A TRUNCATE on every short-lived
-  // registry connection can block session startup behind another reader.
-  return openDbAt(globalDbPath(), "global", { checkpointOnClose: false });
+  const path = globalDbPath();
+  const existing = registries.get(path);
+  if (existing?.handle.raw.open) {
+    assertTestDbPath(path);
+    // Another process may have upgraded or repaired the registry since we opened it.
+    migrate(existing.handle, "global");
+    return existing.handle;
+  }
+  existing?.close();
+  // SQLite owns checkpointing; do not force a TRUNCATE behind a reader.
+  const db = openDbAt(path, "global", { checkpointOnClose: false });
+  // Callers borrow the handle, including callers that outlast the bind. Only
+  // process shutdown closes the underlying connection, not a session reload.
+  const handle: Db = { ...db, close() {} };
+  function close() {
+    registries.delete(path);
+    process.off("exit", close);
+    if (db.raw.open) db.close();
+  }
+  registries.set(path, { handle, close });
+  process.once("exit", close);
+  return handle;
 }
 
 /** No create, migration, pragma, or checkpoint on snapshot reads. */

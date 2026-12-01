@@ -24,6 +24,7 @@ const texts = (value, keys) => keys.every(key => text(value[key]));
 const numbers = (value, keys) => keys.every(key => value[key] == null || typeof value[key] === 'number' && Number.isFinite(value[key]));
 const status = value => value == null || ['idle', 'working', 'blocked', 'done', 'error', 'queued', 'paused', 'disconnected', 'unreachable', 'cancelled', 'unknown', 'running', 'failed'].includes(value);
 const program = value => value == null || object(value) && texts(value, ['key', 'name', 'icon']);
+const paneRect = value => object(value) && ['left', 'top', 'width', 'height'].every(key => Number.isFinite(value[key])) ? value : null;
 function renderRecords(values, kind, decode, rejected) {
   const result = [];
   if (!Array.isArray(values)) { rejected(kind); return result; }
@@ -48,7 +49,7 @@ export function agentRenderInputs(input, rejected) {
     && texts(value, ['name', 'space_name', 'space', 'tab', 'pane']) ? { ...value, title: titleText(value.title) } : null, rejected);
   const terminals = renderRecords(input.terminals, 'terminal', terminalRecord, rejected);
   const panes = renderRecords(input.panes, 'pane', value => object(value) && program(value.program)
-    && text(value.tab) && title(value.title) ? { ...value, title: titleText(value.title) } : null, rejected);
+    && text(value.tab) && title(value.title) ? { ...value, title: titleText(value.title), rect: paneRect(value.rect) } : null, rejected);
   const spaces = renderRecords(input.spaces, 'space', value => {
     if (!object(value) || !identity(value.id) || !text(value.name)) return null;
     const tabs = renderRecords(value.tabs ?? [], 'tab', tab => object(tab) && identity(tab.id) && title(tab.name) ? { ...tab, name: titleText(tab.name) ?? '' } : null, rejected);
@@ -449,12 +450,13 @@ export function agentModelOutputKey(model) {
   try {
     const { snapshot, list, rows, parked, layouts, diagnostics, connections, error } = model;
     const owners = new Set(list.map(agent => agent.address)), labels = model.contract.labels;
-    const agents = list.map(a => [a.address, a.pane, a.space, a.space_name, a.tab, a.title, a.name, a.status, a.pinned, a.focused, a.seq, modelProgram(a.program),
+    const agents = list.map(a => [a.address, a.pane, a.space, a.space_name, a.tab, a.tab_index, a.title, a.name, a.status, a.pinned, a.focused, a.seq, modelProgram(a.program),
       a.navigation && [a.navigation.id, a.navigation.machine, a.navigation.action, a.navigation.disabledReason, a.navigation.generation, a.navigation.presentationId, a.navigation.expectedRevision]]);
     const terminals = snapshot.terminals.filter(t => owners.has(t.address)).map(t => [t.address, t.state,
       typeof t.status === 'string' ? t.status : t.status?.state, t.labels[labels.kind], t.labels[labels.machine], t.labels[labels.ownerTerminal], t.labels['herdr.pinned']]);
-    const panes = snapshot.panes.map(p => [p.pane, p.terminal, p.tab, p.title, p.focused, modelProgram(p.program)]);
-    const spaces = snapshot.spaces.map(s => [s.id, s.name, s.tabs.map(t => [t.id, t.name, t.named])]);
+    const occupied = new Set(snapshot.agents.map(a => a.pane));
+    const panes = snapshot.panes.map(p => [p.pane, p.terminal, p.tab, p.title, p.focused, modelProgram(p.program), p.rect?.left, p.rect?.top, !p.rect && occupied.has(p.pane)]);
+    const spaces = snapshot.spaces.map(s => [s.id, s.name, s.tabs.map(t => [t.id, t.index, t.name, t.named])]);
     const names = snapshot.feeds.filter(f => owners.has(f.owner.terminal.address)).map(f => [f.owner.terminal.address, f.owner.name]);
     return JSON.stringify([agents, terminals, panes, spaces, names, [...rows].map(([owner, value]) => [owner, model.rowKeys?.get(owner) ?? agentModelRowKey(value)]),
       [...(model.hiddenFinished ?? [])], parked, layouts.map(layout => [layout.name, layout.layout, layout.coreId]), [...diagnostics].sort(), connections, error]);

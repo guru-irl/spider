@@ -206,8 +206,8 @@
         {
           "id": "b-navigation-imports",
           "file": "main.js",
-          "anchor": "import { projectNavigation } from \"./shared/navigation.js\";",
-          "replacement": "import { projectNavigation, navigationAgents, indexPaneNavigation } from \"./shared/navigation.js\";\nimport { FEED_DISCONNECT_MS, requestPaneService } from \"./shared/feed.js\";\nimport { createPaneServiceState, disableUnavailableRemoteActions } from \"./shared/pane-service-state.js\";\nimport { beginPresentationDrag } from \"./move.js\";"
+          "anchor": "import { projectNavigation, orderSpaceAgents } from \"./shared/navigation.js\";",
+          "replacement": "import { projectNavigation, orderSpaceAgents, navigationAgents, indexPaneNavigation } from \"./shared/navigation.js\";\nimport { FEED_DISCONNECT_MS, requestPaneService } from \"./shared/feed.js\";\nimport { createPaneServiceState, disableUnavailableRemoteActions } from \"./shared/pane-service-state.js\";\nimport { beginPresentationDrag } from \"./move.js\";"
         },
         {
           "id": "b-navigation-refresh",
@@ -530,8 +530,8 @@
         {
           "id": "b-navigation-imports",
           "file": "main.js",
-          "anchor": "import { projectNavigation } from \"./shared/navigation.js\";",
-          "replacement": "import { projectNavigation, navigationAgents, indexPaneNavigation } from \"./shared/navigation.js\";\nimport { FEED_DISCONNECT_MS, requestPaneService } from \"./shared/feed.js\";\nimport { createPaneServiceState, disableUnavailableRemoteActions } from \"./shared/pane-service-state.js\";\nimport { beginPresentationDrag } from \"./move.js\";"
+          "anchor": "import { projectNavigation, orderSpaceAgents } from \"./shared/navigation.js\";",
+          "replacement": "import { projectNavigation, orderSpaceAgents, navigationAgents, indexPaneNavigation } from \"./shared/navigation.js\";\nimport { FEED_DISCONNECT_MS, requestPaneService } from \"./shared/feed.js\";\nimport { createPaneServiceState, disableUnavailableRemoteActions } from \"./shared/pane-service-state.js\";\nimport { beginPresentationDrag } from \"./move.js\";"
         },
         {
           "id": "b-navigation-refresh",
@@ -854,8 +854,8 @@
         {
           "id": "b-navigation-imports",
           "file": "main.js",
-          "anchor": "import { projectNavigation } from \"./shared/navigation.js\";",
-          "replacement": "import { projectNavigation, navigationAgents, indexPaneNavigation } from \"./shared/navigation.js\";\nimport { FEED_DISCONNECT_MS, requestPaneService } from \"./shared/feed.js\";\nimport { createPaneServiceState, disableUnavailableRemoteActions } from \"./shared/pane-service-state.js\";\nimport { beginPresentationDrag } from \"./move.js\";"
+          "anchor": "import { projectNavigation, orderSpaceAgents } from \"./shared/navigation.js\";",
+          "replacement": "import { projectNavigation, orderSpaceAgents, navigationAgents, indexPaneNavigation } from \"./shared/navigation.js\";\nimport { FEED_DISCONNECT_MS, requestPaneService } from \"./shared/feed.js\";\nimport { createPaneServiceState, disableUnavailableRemoteActions } from \"./shared/pane-service-state.js\";\nimport { beginPresentationDrag } from \"./move.js\";"
         },
         {
           "id": "b-navigation-refresh",
@@ -1078,9 +1078,9 @@
   },
   "checks": {
     "0.1.13": {
-      "recordsHash": "3ed3d0d8d47ea5a8c0405d553acfe4ddbb4031bf74e8dd86a14b09913f2191e3",
+      "recordsHash": "39739fcdf91b3965ebc7bb0c0afc9260b05b064c5a3730dc66035a2197755691",
       "inputHashes": {
-        "agents/main.js": "dc18c1ed0f7d192210cb1dbeed0eeb1622d20a51db640ebaaaebd2c23b254569",
+        "agents/main.js": "37c475d8546460850552884ea46115748a22044952bd43cdeb1f075e87f574ee",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
         "menu/main.js": "f9c0799068984fe289df2b8aa50231435977c7269ee15cea4544d52f31d3bd25",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
@@ -1101,7 +1101,7 @@
         "tabs/win-restore.svg": "69ccde33c78d83ce39972ef129e158dd09fb19d3002bd709047801802fbad51d"
       },
       "outputHashes": {
-        "agents/main.js": "37ae5bd92472e4b1e0c04a41446d49440e918886009379e0647f240bf65df637",
+        "agents/main.js": "288e4f1ac951afdfb58a81c72ddadf787893de6f7dc8ccb2f9cd9c43fdd39a3f",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
         "menu/main.js": "5e42755adfc73c639e7ba71f5b874142374add9be582545074f27d18f601d1cf",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
@@ -1129,9 +1129,9 @@
       }
     },
     "0.1.16": {
-      "recordsHash": "32d4dc6200083291fd508584c46729edb7f952a49452a12d84776e0beb9e7ebf",
+      "recordsHash": "0349ae67c4a7f10bfe6582da2b0bd6ffe6634ebca40a0a50f2e37a0b3b8589ee",
       "inputHashes": {
-        "agents/main.js": "f70f423f434ca8e94f937f55adf18ef571da8bfc40a7d5bf984cf25fceae72ab",
+        "agents/main.js": "403c002b0ef6a07970e1b8bea9b0e82f556e10cef0aec3fbba38855913d07cfd",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
         "menu/main.js": "1c27a92ca6378feb166a34adef317aaa2a4f4ee0e969d2fd3737cc3850ac84eb",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
@@ -1152,7 +1152,7 @@
         "tabs/win-restore.svg": "69ccde33c78d83ce39972ef129e158dd09fb19d3002bd709047801802fbad51d"
       },
       "outputHashes": {
-        "agents/main.js": "23f7e2108cd85519416d5b85a4c30b8e8bcd47e60ca7c1fdb63aadd8b0361de5",
+        "agents/main.js": "09f94c54e3559581979e0c8a7ddd4a475334f9a493421ea3ed21f65e84dc3f97",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
         "menu/main.js": "0a01cd643742b531152c273c21258802d62a990d5dbfc5559e1bd07f1f783f24",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
@@ -1180,9 +1180,9 @@
       }
     },
     "0.1.18": {
-      "recordsHash": "748c977637128ba589bc0c6992fe4505dcc7df357415e9f37a7b2eb48f5c69b9",
+      "recordsHash": "4dc45abbfee421eb95894839ecc1363875af741bc158add8972e2406555e6687",
       "inputHashes": {
-        "agents/main.js": "2cc0a961a4bb55702a37fe3335275600a27cfdc471c97d4615cfcccfe9fdcd66",
+        "agents/main.js": "47eafaa1371654d5830ccbbd1e0b60d1b7a95c72071ed59fce1e605cacb15071",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
         "menu/main.js": "b91ebcf60b26184ca860845b9bdce6ab2e37a1cbdaeb57bc475bbb35a43cfb13",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
@@ -1203,7 +1203,7 @@
         "tabs/win-restore.svg": "69ccde33c78d83ce39972ef129e158dd09fb19d3002bd709047801802fbad51d"
       },
       "outputHashes": {
-        "agents/main.js": "f35a8bb903926ef210feb4a6ccbe7b70bda3497344b1ce1b23fea90eb5ea117e",
+        "agents/main.js": "7f1c1e65f62f825445352abf405bdee15dd62e2d123c49f6360519451ec2689d",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
         "menu/main.js": "47aa07769d95a86cc0b1793fc39bb87e9f0e16fb9cd1c62ea2dfcad0a1b1d566",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",

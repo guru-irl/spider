@@ -463,7 +463,9 @@ Clicking a row opens it:
 
 Right-click a subagent row to open its viewer in a new tab or an existing tab. If the viewer already has a pane, the menu offers **Move to new tab**, **Move to tab**, and **Hide**. Hide parks the viewer without stopping the run. **Kill subagent** sends the kill request to the owning session. Finished runs with saved views have the same open options.
 
-The list includes agents from every machine. Use the sort control in the Agents header to group agents by space. When several agents share a tab, each spider session uses its session name, and other agents use their terminal titles.
+The list includes agents from every machine. Use the sort control in the Agents header to group agents by space. Each space lists its agents in tab order. When Herdr provides pane geometry for a tab, the list reads across each row from left to right, then down to the next row. Otherwise it keeps Herdr's split order for that tab. Agents without a pane in the space follow the agents with panes.
+
+When several agents share a tab, each spider session uses its session name, and other agents use their terminal titles.
 
 ### Panes
 

@@ -353,7 +353,7 @@ function exitFixture(version: SpacesAVersion = '0.1.18') {
   const owner = { ...emptyRunName.owner, sessionId: 'example', generation: 'gen-one', terminal: ownTerminal };
   const row = { sessionId: 'example', generation: 'gen-one', owner, target, name: 'Quitting agent', status: 'working', machineKey: 'local-core', children: [], consoles: [], unavailableReason: null };
   const binding = { id: 'binding', revision: 1, mode: 'native', role: 'agent', target, proxy: null, slot: { space: 's1', tab: 'tab', pane: 'p2' }, visibility: 'visible', launch: 'acknowledged', closeOperationId: null, conversion: null as null | { state: string; destination: typeof target | null } };
-  const closed = { ...emptyRunName, sessionId: 'example', generation: 'gen-one', owner, lifecycle: 'closed', runs: { rows: [], total: 0, truncated: false } };
+  const closed = { ...emptyRunName, sessionId: 'example', generation: 'gen-one', owner, lifecycle: 'closed', closeReason: 'quit', runs: { rows: [], total: 0, truncated: false } };
   let snapshot = { version: 1, kind: 'snapshot', complete: true, omittedRows: 0, revision: 1, machines: [], targetFacts: {}, rows: [row], presentations: [binding] };
   let read: () => Promise<string | null> = async () => JSON.stringify(closed);
   let reloads = 0, requests = 0, watchNumber = 0, visible = true;
@@ -405,6 +405,30 @@ it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s: hides a closed owner befor
     expect.soft(byId(view, 'ag-local')).toBeUndefined();
     expect(h.requests).toBe(1);
     expect(h.reloads).toBe(1);
+  } finally { await h.close(); }
+});
+
+it.each([
+  ['absent', undefined, 'closed'],
+  ['handoff', 'handoff', 'closed'],
+  ['unknown', 'unexpected', 'closed'],
+  ['live with quit', 'quit', 'live'],
+  ['live with handoff', 'handoff', 'live'],
+  ['live with unknown reason', 'unexpected', 'live'],
+] as const)('leaves the row visible on %s close reason until the slow path removes it', async (_label, reason, lifecycle) => {
+  const h = exitFixture();
+  try {
+    await h.initial();
+    const { closeReason: _ignored, ...withoutReason } = h.closed;
+    h.setRead(async () => JSON.stringify({ ...withoutReason, lifecycle, ...(reason === undefined ? {} : { closeReason: reason }) }));
+    await h.change(exitPath); h.test.flushTasks();
+    expect(texts(h.test.view.render(h.test.cx))).toContain('Quitting agent');
+    expect(h.requests).toBe(1);
+    // The slow path gets a fresh snapshot after native status has disappeared.
+    h.test.nativeAgents.splice(0, h.test.nativeAgents.length);
+    await h.reply([], []);
+    expect(texts(h.test.view.render(h.test.cx))).not.toContain('Quitting agent');
+    expect(byId(h.test.view.render(h.test.cx), 'ag-local')).toBeUndefined();
   } finally { await h.close(); }
 });
 

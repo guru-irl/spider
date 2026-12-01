@@ -15,6 +15,8 @@ permissions:
 env:
   # CI never uses onnxruntime's CUDA provider; skip its NuGet download.
   ONNXRUNTIME_NODE_INSTALL: skip
+  NPM_CONFIG_AUDIT: 'false'
+  NPM_CONFIG_FUND: 'false'
   # First rollout only: main has no judge yet. Use a reviewed, fixed revision,
   # not the moving PR head. Remove this once main has the judge modules.
   SELECTION_BOOTSTRAP_SHA: ab6204b75e0fa9918b73b97d50da86f9bdcfa352

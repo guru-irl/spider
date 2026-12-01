@@ -30,6 +30,8 @@ concurrency:
 env:
   # CI never uses onnxruntime's CUDA provider; skip its NuGet download.
   ONNXRUNTIME_NODE_INSTALL: skip
+  NPM_CONFIG_AUDIT: 'false'
+  NPM_CONFIG_FUND: 'false'
 
 jobs:
   prepare:
@@ -60,7 +62,26 @@ jobs:
 
       # The root prepare script runs npm run build once during npm ci.
       - name: Install and build
+        id: install
+        timeout-minutes: 3
         run: TMPDIR="$PWD/.spider/scratch/tmp" npm ci
+
+      - name: Show npm log after a failed install
+        if: ${{ always() && steps.install.outcome != 'success' && steps.install.outcome != 'skipped' }}
+        run: |
+          # Keep this npm command's own log separate from the install logs.
+          cache=$(NPM_CONFIG_LOGS_DIR="$RUNNER_TEMP/npm-config-logs" npm config get cache)
+          shopt -s nullglob
+          logs=("$cache/_logs/"*-debug-*.log)
+          if (( ${#logs[@]} == 0 )); then
+            echo 'No npm debug log found.'
+            exit 0
+          fi
+          newest=${logs[0]}
+          for log in "${logs[@]}"; do
+            if [[ "$log" -nt "$newest" ]]; then newest=$log; fi
+          done
+          tail -n 100 -- "$newest"
 
       - name: Install the pinned Linux core
         run: |

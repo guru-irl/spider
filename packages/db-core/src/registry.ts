@@ -29,7 +29,9 @@ function globalDbPath(): string {
 export { repoRoot } from "./paths";
 
 export function openGlobal(): Db {
-  return openDbAt(globalDbPath(), "global");
+  // SQLite checkpoints the WAL automatically. A TRUNCATE on every short-lived
+  // registry connection can block session startup behind another reader.
+  return openDbAt(globalDbPath(), "global", { checkpointOnClose: false });
 }
 
 /** No create, migration, pragma, or checkpoint on snapshot reads. */
@@ -128,10 +130,10 @@ export function openRepo(repoKey: string): Db {
 /** Open a WAL Db at an explicit absolute path and migrate it (A3). Scope is inferred
  *  from the path (the global spider.db) unless passed explicitly. Used by import,
  *  cross-project reads, and tests that need an explicit-path open. */
-export function openDbAt(absPath: string, scope?: Scope): Db {
+export function openDbAt(absPath: string, scope?: Scope, options: { checkpointOnClose?: boolean } = {}): Db {
   assertTestDbPath(absPath);
   mkdirSync(dirname(absPath), { recursive: true });
-  const db = openDb(absPath, { maxCoreSchemaVersion: SCHEMA_VERSION });
+  const db = openDb(absPath, { ...options, maxCoreSchemaVersion: SCHEMA_VERSION });
   const resolved: Scope = scope ?? (absPath === join(paths.globalRoot, "spider.db") ? "global" : "worktree");
   // Map "project" to "worktree" for the deprecated alias
   const actualScope = resolved === "project" ? "worktree" : resolved;

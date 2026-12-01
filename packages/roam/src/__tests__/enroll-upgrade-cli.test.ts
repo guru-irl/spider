@@ -64,6 +64,12 @@ it.each([
   expect(after).toEqual(before);
 });
 
+it("accepts the running-pi override for upgrades but not for enrollment", () => {
+  expect(parseProvisionOptions(target, ["--allow-running-pi"])).toMatchObject({ allowRunningPi: true });
+  expect(parseProvisionOptions(target, ["--allow-running-pi", "--allow-running-pi"])).toBeNull();
+  expect(parseProvisionOptions(target, ["--enroll", ...enrollmentFlags, "--allow-running-pi"])).toBeNull();
+});
+
 it.each([["--help"], ["roam", "--help"]])("help %j shows the public names but not the old alias", async (...args) => {
   let output = "", errors = "";
   expect(await main(args, { out: text => output += text, err: text => errors += text })).toBe(0);

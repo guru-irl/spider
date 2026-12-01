@@ -1,6 +1,8 @@
 import { afterEach, expect, vi } from "vitest";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { execFileSync } from "node:child_process";
+import manifest from "../../../../../package.json";
 import { createHash } from "node:crypto";
 import { migrate, openDb, type Db } from "@spider/db-core";
 import { scratchDbPath } from "@spider/db-core/testutil";
@@ -16,6 +18,14 @@ import { BOOTSTRAP_HOME_SCRIPT, BOOTSTRAP_AGENT_DIRECTORY_SCRIPT, BOOTSTRAP_IDEN
 import { openPeerReservations, type EnrollmentPaths, type EnrollmentReservation, type PeerReservations } from "../../peer-reservations";
 import { revokeMachine } from "../../revocation";
 import { healthyInventory, inventoryEnvelope } from "../bootstrap-fixture";
+
+export function writeReleaseArchive(root: string, file: string, pin?: string) {
+  const entry = join(root, "archive-fixture", "package", "dist", "roam", "cli-main.mjs");
+  mkdirSync(dirname(entry), { recursive: true });
+  writeFileSync(entry, `#!/usr/bin/env node\n${pin === undefined ? "" : `const boxPiPin = ${JSON.stringify(`spider-box-pi-pin:${pin}`)};\n`}throw new Error("must not execute the archived CLI");\n`);
+  execFileSync("tar", ["-czf", file, "-C", join(root, "archive-fixture"), "package"]);
+  return readFileSync(file);
+}
 
 interface ProvisionFixture {
   root: string;
@@ -91,7 +101,8 @@ export function enrollmentFixture(ordinary = false): EnrollmentFixture {
   mkdirSync(herdr, { mode: 0o700 }); mkdirSync(agent, { mode: 0o700 });
   const paths: FixturePaths = { node: "/home/demo/bin/node", core: "/home/demo/bin/hc", globalRoot: "/home/demo/spider",
     agentDir: "/home/demo/agent", npmPrefix: "/home/demo/runtime", coreUnit: "herdr-core.service" };
-  const target = "build-box", releaseHash = createHash("sha256").update("release-one").digest("hex");
+  const releaseBytes = writeReleaseArchive(f.root, f.release, manifest.devDependencies["@earendil-works/pi-coding-agent"]);
+  const target = "build-box", releaseHash = createHash("sha256").update(releaseBytes).digest("hex");
   const installedCli = `${paths.npmPrefix}/spider-releases/${releaseHash}/node_modules/@guru-irl/spider/dist/roam/cli.mjs`;
   const peer = { machineId: f.request.machineId, alias: target, node: paths.node, core: paths.core, globalRoot: paths.globalRoot,
     agentDir: paths.agentDir, coreUnit: paths.coreUnit, pi: `${paths.npmPrefix}/bin/pi`, cli: installedCli };
@@ -223,7 +234,7 @@ export function enrollmentFixture(ordinary = false): EnrollmentFixture {
     return { code, errors, envelope: JSON.parse(output) };
   }
   vi.stubEnv("SPIDER_GLOBAL_ROOT", f.root);
-  return { ...f, paths, installedCli, peer, remote, request, configFile, routeFile, reservationFile, reservations, addTarget,
+  return { ...f, releaseBytes, paths, installedCli, peer, remote, request, configFile, routeFile, reservationFile, reservations, addTarget,
     writePeers, writeRoutes, writeLegacy, seedLegacyPeer, enroll, out, err, forget,
     abandon: (target = request.target) => main(["roam", "provision", target, "--enroll", "--abandon"], io),
     run: (input = request, options = { tty: false }) => runProvisionCli(input, io, options) };

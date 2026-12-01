@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, existsSync, fchmodSync, fsyncSync, fstatSync, linkSync, lstatSync, openSync, readSync, renameSync, unlinkSync, writeSync } from "node:fs";
 import type { Stats } from "node:fs";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, resolve } from "node:path";
 import type { Home, Probe, Segment } from "@spider/db-core/roam/types";
 import type { Journal, Limits, SessionManifest } from "./contracts";
 import { DEFAULT_LIMITS } from "./contracts";
@@ -673,5 +673,120 @@ export async function installSession(manifest: SessionManifest, target: string, 
       syncStagingDirectory(directory);
       ports.journal.record(moveId, "session-install-complete", { file: target, sha256: manifest.sha256 });
     } finally { if (existsSync(temporary)) unlinkSync(temporary); }
+  });
+}
+
+interface ArrivalNoteInput {
+  moveId: string; sessionId: string; epoch: number; timestamp: string; text: string; leaf: string;
+}
+
+function arrivalNote(input: ArrivalNoteInput): { id: string; bytes: Buffer } {
+  artifactId(input.moveId);
+  if (!text(input.sessionId) || !/^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/.test(input.sessionId) ||
+      !Number.isSafeInteger(input.epoch) || input.epoch < 1 || !timestamp(input.timestamp) ||
+      !text(input.text) || !text(input.leaf)) invalid("invalid arrival note");
+  const id = hash(Buffer.from(JSON.stringify(["spider-roam-arrival", input.moveId, input.sessionId, input.epoch])));
+  const entry = { type: "custom_message", customType: "spider-roam-arrival", content: input.text, display: true,
+    details: { moveId: input.moveId, sessionId: input.sessionId, epoch: input.epoch },
+    id, parentId: input.leaf, timestamp: input.timestamp };
+  return { id, bytes: Buffer.from(`${JSON.stringify(entry)}\n`) };
+}
+
+/** The leaf is part of the serialized entry and must be included in pre-commit budgeting. */
+export function arrivalNoteBytes(input: ArrivalNoteInput): number {
+  return arrivalNote(input).bytes.length;
+}
+
+/** Open an existing directory without creating a missing path or accepting symlinks. */
+function openArrivalDirectory(directory: string): number {
+  const root = parse(directory).root;
+  let current = root;
+  for (const part of directory.slice(root.length).split(/[\\/]+/).filter(Boolean)) {
+    current = join(current, part);
+    const stat = lstatSync(current);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) invalid("unsafe arrival directory");
+  }
+  const named = lstatSync(directory);
+  const fd = openSync(directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try {
+    const actual = fstatSync(fd), uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+    if (!actual.isDirectory() || actual.dev !== named.dev || actual.ino !== named.ino ||
+        process.platform !== "win32" && ((uid !== undefined && actual.uid !== uid) || (actual.mode & 0o7777) !== 0o700)) {
+      invalid("unsafe arrival directory");
+    }
+    return fd;
+  } catch (error) { closeSync(fd); throw error; }
+}
+
+function checkArrivalDirectory(directory: string, fd: number): void {
+  const check = openArrivalDirectory(directory);
+  try {
+    const original = fstatSync(fd), current = fstatSync(check);
+    if (original.dev !== current.dev || original.ino !== current.ino) invalid("arrival directory changed");
+  } finally { closeSync(check); }
+}
+
+function syncArrivalDirectory(directory: string, fd: number): void {
+  checkArrivalDirectory(directory, fd);
+  if (process.platform !== "win32") fsyncSync(fd);
+}
+
+/**
+ * The caller persists timestamp and text before committing the destination home.
+ * The manifest describes the installed bytes before the note, including the selected leaf.
+ */
+export async function finalizeArrivalNote(
+  input: { manifest: SessionManifest; file: string; cwd: string; moveId: string; sessionId: string; epoch: number; timestamp: string; text: string },
+  ports: SessionInstallPorts,
+): Promise<void> {
+  const { manifest, file, cwd, moveId, sessionId } = input;
+  if (!isAbsolute(file) || resolve(file) !== file || !isAbsolute(cwd) || manifest.sessionId !== sessionId ||
+      manifest.artifactId !== moveId || manifest.cwd !== cwd) invalid("invalid arrival destination or identity");
+  const note = arrivalNote({ ...input, leaf: manifest.leaf });
+  const limits = ports.limits ?? DEFAULT_LIMITS, size = manifest.size + note.bytes.length;
+  if (!Number.isSafeInteger(manifest.size) || manifest.size <= 0 || !Number.isSafeInteger(size) ||
+      !Number.isSafeInteger(limits.sessionBytes) || limits.sessionBytes <= 0 || size > limits.sessionBytes) {
+    invalid("arrival note exceeds session size limit");
+  }
+  await ports.withBothLocks(sessionId, async () => {
+    const directory = dirname(file), dir = openArrivalDirectory(directory);
+    try {
+      if ((await ports.ownership()).kind !== "absent") invalid("destination owner is live or uncertain");
+      const target = existingRegular(file);
+      if (!target || process.platform !== "win32" && (target.mode & 0o7777) !== 0o600) invalid("installed session is missing or unsafe");
+      const scan = scanSession(file, sessionId, manifest.leaf, limits);
+      const matchesNote = (candidate: SessionScan, path: string): boolean =>
+        candidate.header.cwd === cwd && candidate.manifest.size === size && candidate.lastEntry.id === note.id &&
+        candidate.parents.get(note.id) === manifest.leaf && digestRange(path, 0, manifest.size) === manifest.sha256 &&
+        digestRange(path, candidate.headerBytes, manifest.size) === manifest.historySha256 &&
+        digestRange(path, manifest.size, size) === hash(note.bytes);
+      if (matchesNote(scan, file)) {
+        syncArrivalDirectory(directory, dir);
+        return;
+      }
+      if (scan.header.cwd !== cwd || scan.manifest.size !== manifest.size || scan.manifest.sha256 !== manifest.sha256 ||
+          scan.manifest.historySha256 !== manifest.historySha256) invalid("installed session or arrival note changed");
+      if (scan.parents.has(note.id)) invalid("arrival identity already exists");
+      const temporary = join(directory, `.${randomUUID()}.arrival-part`);
+      try {
+        copyVerified(file, temporary, manifest.size, manifest.sha256);
+        const output = openSync(temporary, constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW);
+        try { writeAll(output, note.bytes); fsyncSync(output); } finally { closeSync(output); }
+        const prepared = scanSession(temporary, sessionId, manifest.leaf, limits);
+        if (!matchesNote(prepared, temporary)) invalid("prepared arrival verification failed");
+        syncArrivalDirectory(directory, dir);
+        if ((await ports.ownership()).kind !== "absent") invalid("destination owner is live or uncertain");
+        const current = existingRegular(file);
+        if (!current || current.dev !== target.dev || current.ino !== target.ino) invalid("installed session changed");
+        const checked = scanSession(file, sessionId, manifest.leaf, limits);
+        if (checked.manifest.size !== manifest.size || checked.manifest.sha256 !== manifest.sha256 ||
+            checked.manifest.historySha256 !== manifest.historySha256) invalid("installed session changed");
+        checkArrivalDirectory(directory, dir);
+        renameSync(temporary, file);
+        syncArrivalDirectory(directory, dir);
+        const published = scanSession(file, sessionId, manifest.leaf, limits);
+        if (!matchesNote(published, file)) invalid("published arrival verification failed");
+      } finally { if (existsSync(temporary)) unlinkSync(temporary); }
+    } finally { closeSync(dir); }
   });
 }

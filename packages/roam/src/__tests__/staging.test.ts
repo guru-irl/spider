@@ -517,6 +517,26 @@ it("reconstruction does not commit before its parent directories are durable", (
   } finally { store.close(); }
 }, 5000);
 
+it("reopens a verified completed artifact without depending on another directory sync", () => {
+  const root = fixture(), bytes = Buffer.from("data"), manifest = makeManifest("completed", bytes);
+  let store = openStaging(root, peer, DEFAULT_LIMITS);
+  let file: string;
+  try {
+    store.declare(manifest, "completed-op");
+    store.receive(manifest, 0, bytes);
+    file = store.assemble(manifest);
+  } finally { store.close(); }
+
+  store = openStaging(root, peer, DEFAULT_LIMITS);
+  try {
+    fault.directory = dirname(file);
+    expect(store.assemble(manifest)).toBe(file);
+    expect(readFileSync(file)).toEqual(bytes);
+    writeFileSync(file, "bad!");
+    expect(() => store.assemble(manifest)).toThrow(/digest|corrupt/i);
+  } finally { store.close(); }
+}, 5000);
+
 it("restart recovers a renamed reconstruction when recording completion failed", () => {
   const root = fixture();
   const bytes = Buffer.from("recover-after-rename");
@@ -534,6 +554,9 @@ it("restart recovers a renamed reconstruction when recording completion failed",
     store.close();
     control.exec("DROP TRIGGER stop_completion");
     store = openStaging(root, peer, DEFAULT_LIMITS);
+    fault.directory = dirname(target);
+    expect(() => store.assemble(manifest)).toThrow(/directory sync failed/);
+    fault.directory = null;
     expect(readFileSync(store.assemble(manifest))).toEqual(bytes);
   } finally { store.close(); control.close(); }
 }, 5000);

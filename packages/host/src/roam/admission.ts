@@ -31,6 +31,7 @@ import { createLocalSessionMachinePorts } from "@spider/roam/relocate/local";
 import { loadRelocateAdmission, prepareRelocateAdmission, RelocateLaunchRefused, type LocalHomeAdmission } from "./relocate-admission";
 import { serveRelocateShutdown } from "./relocate-control";
 import { inspectLiveOwner } from "./live-owner";
+import { createStopIntent, type StopIntent } from "../shutdown-intent";
 
 export interface Admission { kind: "pending" | "ordinary" | "control-only" | "blocked"; home: Home | null; blockers: readonly Blocker[]; setupFailure?: MoveSetupFailure }
 export interface AdmissionGate {
@@ -96,7 +97,7 @@ export class AdmissionClosedError extends Error {
 const RELOAD_LAUNCH = Symbol.for("spider.roam.reload-launch.v1");
 const reloadState = globalThis as typeof globalThis & { [RELOAD_LAUNCH]?: ManagedLaunch };
 
-export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts): AdmissionGate {
+export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, requestStop: StopIntent["request"] = createStopIntent().request): AdmissionGate {
   let initialLaunch = consumeManagedLaunch();
   let reloadLaunch = reloadState[RELOAD_LAUNCH];
   delete reloadState[RELOAD_LAUNCH];
@@ -391,7 +392,7 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts): Admi
       } finally {
         if (launch !== undefined && !admitted && ticket === generation) {
           try { await release(); }
-          finally { try { await releasePinnedId(); } finally { ctx?.shutdown(); } }
+          finally { try { await releasePinnedId(); } finally { requestStop(ctx); } }
         }
         if (late && ticket === generation) {
           if (admitted && result) {
@@ -632,7 +633,7 @@ function assertIntentOwner(global: Db, home: Home | null, intent: HostIntent, ow
 }
 
 /** Production ports perform read-only discovery before resolving identity or claiming locks. */
-export function createAdmissionPorts(options: ParticipantLockOptions = {}): AdmissionPorts & { setContext(ctx: ExtensionContext): void } {
+export function createAdmissionPorts(options: ParticipantLockOptions = {}, requestStop: StopIntent["request"] = createStopIntent().request): AdmissionPorts & { setContext(ctx: ExtensionContext): void } {
   let context: ExtensionContext | undefined;
   let pinnedId: { root: string; sessionId: string; lock: Awaited<ReturnType<typeof lockParticipantId>> } | undefined;
   let machineIds: string[] = [];
@@ -674,7 +675,7 @@ export function createAdmissionPorts(options: ParticipantLockOptions = {}): Admi
         await prepareRelocateAdmission(home, file, createLocalSessionMachinePorts(runtime.options), context.cwd);
         const control = await serveRelocateShutdown({ sessionId: id, runtimeRoot: join(paths.globalRoot, "roam", "s"),
           machineId: runtime.options.config.machineId, home: () => runtime.homes.read(id), admittedEpoch: home.epoch, admittedOwner,
-          async shutdown() { if (!context) throw new Error("Session context unavailable"); context.shutdown(); } });
+          async shutdown() { if (!context) throw new Error("Session context unavailable"); requestStop(context); } });
         return { async close() { try { await control.close(); } finally { await runtime.close(); } } };
       } catch (error) { await runtime.close(); throw error; }
     },

@@ -301,7 +301,7 @@ export interface SessionNeeds {
 }
 export interface SessionFeed {
   version: 1; sessionId: SessionId; generation: Generation; revision: number; updatedAt: number; owner: Owner;
-  placement: SessionPlacement | null; lifecycle: 'live' | 'closed'; status: { native: ProgramState | null; effective: ProgramState | null; message: string | null };
+  placement: SessionPlacement | null; lifecycle: 'live' | 'closed'; closeReason?: 'quit' | 'handoff'; status: { native: ProgramState | null; effective: ProgramState | null; message: string | null };
   runs: { rows: RunSummary[]; total: number; truncated: boolean }; todos: { rows: TodoSummary[]; total: number; truncated: boolean };
   triggers: TriggerSummary[]; pace: PaceSummary; approvals: ApprovalSummary[]; notifications: PanelNotification[];
   ipc: { address: string; capabilityFile: string } | null; errors: { source: string; message: string }[];

@@ -112,6 +112,7 @@ import { STALE_SHIM_NOTICE } from "./shim-version";
 import { renderSpiderResult, renderSpiderCall, renderSubagentDone, renderCommandOutput, renderEscalationMessage, renderOrganismEntry } from "./render-result";
 import { modelReviewer } from "./memory-reviewer";
 import { createAdmissionPorts, protectAdmissionApi, registerAdmission } from "./roam/admission.js";
+import { createStopIntent } from "./shutdown-intent.js";
 import { ordinaryWorkAllowed as isOrdinaryWorkAllowed } from "./roam/activation.js";
 import { createHostIntercomPorts, registerRoamIntercom } from "./roam/intercom.js";
 import type { V0Prepare, V0PrepareReply } from "@spider/intercom/roam-v0";
@@ -989,18 +990,19 @@ type V0IntercomFactory = { hasConfig(root: string): boolean; create(root: string
 
 export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBroker?: IntercomBrokerPort; bootId?: () => Promise<string>; copyButtons?: { host: CopyButtonsHost; copy: (text: string) => Promise<void> }; inputBand?: InputBandHost; runView?: RunViewHost; piVersion?: string; v0Intercom?: V0IntercomFactory; decisions?: DecisionSessionPorts } = {}): void {
   // Admission must be the first session_start registration, before any producer opens a writer.
-  const admissionPorts = createAdmissionPorts(ports.bootId ? { bootId: ports.bootId } : {});
+  const stopIntent = createStopIntent();
+  const admissionPorts = createAdmissionPorts(ports.bootId ? { bootId: ports.bootId } : {}, stopIntent.request);
   let activationContext: ExtensionContext | undefined;
   let moveActivation: Awaited<ReturnType<typeof createMoveActivation>>;
   const setAdmissionContext = admissionPorts.setContext.bind(admissionPorts), lockAdmission = admissionPorts.lock.bind(admissionPorts), readyAdmission = admissionPorts.ready?.bind(admissionPorts);
   admissionPorts.setContext = ctx => { activationContext = ctx; setAdmissionContext(ctx); };
-  const admission = registerAdmission(hostPi as unknown as ExtensionAPI, admissionPorts);
+  const admission = registerAdmission(hostPi as unknown as ExtensionAPI, admissionPorts, stopIntent.request);
   admissionPorts.lock = async (sessionId, file) => {
     let release: () => Promise<void>;
     try { release = await lockAdmission(sessionId, file); }
     catch (error) { throw new MoveSetupError("ownership", error); }
     try {
-      moveActivation = await createMoveActivation({ root: paths.globalRoot, sessionId, file, context: () => activationContext, gate: admission,
+      moveActivation = await createMoveActivation({ root: paths.globalRoot, sessionId, file, context: () => activationContext, gate: admission, requestStop: stopIntent.request,
         ...(ports.bootId ? { bootId: ports.bootId } : {}), usage: usageService, embeddings, organism,
         activity: { busy: () => activity.ordinaryCommandActive!() || activity.overlayActive(), bashRunning: () => { const ctx = activationContext; if (!ctx) throw new Error("context-unavailable"); return autoReload.activity.bashRunning(ctx); }, promptOpen: () => autoReload.activity.promptOpen() },
         others: [{ async pause() { if (!herdr?.drainRoamFeeds) throw new Error("producer-evidence-unavailable"); await herdr.drainRoamFeeds(); }, async resume() {} }] });
@@ -1681,6 +1683,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       ...(process.env.PI_SUBAGENT_CHILD === '1' ? { reportError: (error: unknown, notice?: string) => { process.stderr.write((notice ?? herdrErrorNotice(error)) + '\n'); } } : {}),
       packageRoot: herdrPackageRoot,
       admitted: ordinaryWorkAllowed,
+      stopRequested: stopIntent.requested,
       notificationScreens: {
         openStatus() {
           if (!decisionScreens.ready()) throw new HerdrError('unavailable', 'Status screen unavailable');

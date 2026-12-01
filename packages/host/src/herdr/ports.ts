@@ -279,6 +279,7 @@ export interface HostHerdrOptions {
   viewerCreditFactor?(): number | null;
   reportError?(error: unknown, notice?: string): void;
   admitted?(): boolean;
+  stopRequested?(): boolean;
 }
 
 export async function readJobJournal(root: string, owner: Owner): Promise<readonly JournalJob[]> {

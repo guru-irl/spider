@@ -44,6 +44,25 @@ function mountContextHandlers() {
 }
 
 describe("exec streaming is wired into the real tool", () => {
+  it("repairs tool errors and removes kept thinking in the same context", async () => {
+    const emitContext = mountContextHandlers();
+    const summary = { role: "compactionSummary", summary: "summary", tokensBefore: 100, timestamp: 100 };
+    const assistant = { role: "assistant", timestamp: 50, content: [
+      { type: "thinking", thinking: "old", thinkingSignature: "sig" },
+      { type: "text", text: "answer" },
+    ] };
+    const bad = { role: "toolResult", toolName: "bash", toolCallId: "old",
+      content: [{ type: "text", text: "" }], isError: true, timestamp: 60 };
+    const messages = [summary, assistant, bad];
+    const result = await emitContext({ type: "context", messages });
+    expect(result?.messages).toEqual([
+      summary, { ...assistant, content: [{ type: "text", text: "answer" }] },
+      { ...bad, content: [{ type: "text", text: "(tool error with no message)" }] },
+    ]);
+    expect(assistant.content).toHaveLength(2);
+    expect(await emitContext({ type: "context", messages: result?.messages })).toBeUndefined();
+  });
+
   it("registers a context handler that repairs historic blank built-in tool errors", async () => {
     const emitContext = mountContextHandlers();
     const bad = { role: "toolResult", toolName: "bash", toolCallId: "old",

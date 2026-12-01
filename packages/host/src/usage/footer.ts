@@ -32,6 +32,7 @@ export type FooterInput = {
   calibration?: CalibrationResult;
   counter: CounterStateView;
   statuses: ReadonlyMap<string, string>;
+  warnings?: number;
   iconStyle?: IconStyle;
   /**
    * Inside a Herdr pane, whose header shows the folder and session name and whose sidebar shows
@@ -86,15 +87,42 @@ function modelSide(input: FooterInput, width: number, theme?: Theme): string {
     : shorten(thinking, width);
 }
 
-function heading(input: FooterInput, width: number, theme?: Theme): string {
+function rightCluster(input: FooterInput, width: number, reservedBudget: number, theme?: Theme) {
+  const thinkingWidth = visibleWidth(label(input.thinking) || "off");
+  // Prefer dropping the left reserve to dropping the thinking level.
+  const budget = Math.min(width, Math.max(reservedBudget, width >= thinkingWidth ? thinkingWidth : 0));
+  const baseline = modelSide(input, budget, theme);
+  const count = input.warnings ?? 0;
+  if (count <= 0 || budget < thinkingWidth) return { text: baseline, warningWidth: 0 };
+
+  const dot = icon("text", "running");
+  const short = ` ${count}`;
+  const full = `${short} ${count === 1 ? "warning" : "warnings"}`;
+  const separator = " · ";
+  const untruncated = modelSide(input, Infinity, theme);
+  for (const [labelText, model] of [[full, untruncated], [short, baseline]]) {
+    const warningWidth = visibleWidth(dot + labelText);
+    if (warningWidth + visibleWidth(separator + model) > width) continue;
+    const warning = (theme ? theme.fg("warning", dot) : dot) + (theme ? theme.fg("dim", labelText) : labelText);
+    return { text: warning + (theme ? theme.fg("dim", separator) : separator) + model, warningWidth };
+  }
+  return { text: baseline, warningWidth: 0 };
+}
+
+type FooterHeading = { line: string; hit?: { start: number; end: number } };
+function align(left: string, right: ReturnType<typeof rightCluster>, gap: number): FooterHeading {
+  const start = visibleWidth(left) + gap;
+  return { line: left + " ".repeat(gap) + right.text,
+    hit: right.warningWidth ? { start, end: start + right.warningWidth } : undefined };
+}
+
+function heading(input: FooterInput, width: number, theme?: Theme): FooterHeading {
   const dim = (text: string) => theme ? theme.fg("dim", text) : text;
   const shorten = (text: string, budget: number) => truncateToWidth(dim(text), budget, dim("..."));
   const leftReserve = input.sessionName || input.cwd ? Math.min(12, Math.floor(width / 3)) : 0;
-  const fullRight = modelSide(input, width, theme);
-  const right = visibleWidth(fullRight) + leftReserve + 1 > width
-    ? modelSide(input, Math.max(0, width - leftReserve - 1), theme) : fullRight;
-  const budget = width - visibleWidth(right) - 1;
-  if (budget <= 0) return right;
+  const right = rightCluster(input, width, Math.max(0, width - leftReserve - 1), theme);
+  const budget = width - visibleWidth(right.text) - 1;
+  if (budget <= 0) return align("", right, 0);
 
   const cwd = label(input.cwd);
   let branch = input.branch ? ` (${label(input.branch)})` : "";
@@ -114,7 +142,7 @@ function heading(input: FooterInput, width: number, theme?: Theme): string {
   const left = cwdStub(cwdBudget) && name
     ? shorten(name, budget)
     : dim(leftTruncate(cwd, Math.max(0, cwdBudget)) + branch + namePart());
-  return left + " ".repeat(width - visibleWidth(left) - visibleWidth(right)) + right;
+  return align(left, right, width - visibleWidth(left) - visibleWidth(right.text));
 }
 
 function stats(input: FooterInput, width: number, theme?: Theme): string {
@@ -178,35 +206,33 @@ function statsWithMoon(input: FooterInput, width: number, moon: string, theme?: 
 }
 
 /** Retain the activity icon and model; drop lower-priority stats first. */
-function paneLine(input: FooterInput, width: number, moon: string, theme?: Theme): string {
+function paneLine(input: FooterInput, width: number, moon: string, theme?: Theme): FooterHeading {
   const moonWidth = visibleWidth(moon);
-  if (width <= moonWidth) return truncateToWidth(moon, width, "");
-  const rightBudget = width - moonWidth - 1;
-  const fullRight = modelSide(input, rightBudget, theme);
+  if (width <= moonWidth) return { line: truncateToWidth(moon, width, "") };
   const reserve = input.modelName ? Math.min(16, Math.floor(width * 0.4)) : moonWidth;
-  const right = visibleWidth(fullRight) + reserve + 1 > width
-    ? modelSide(input, Math.max(0, width - reserve - 1), theme) : fullRight;
-  const left = statsWithMoon(input, width - visibleWidth(right) - 1, moon, theme);
-  return left + " ".repeat(width - visibleWidth(left) - visibleWidth(right)) + right;
+  const right = rightCluster(input, width - moonWidth - 1, Math.max(0, width - reserve - 1), theme);
+  const left = statsWithMoon(input, width - visibleWidth(right.text) - 1, moon, theme);
+  return align(left, right, width - visibleWidth(left) - visibleWidth(right.text));
 }
 
-function render(input: FooterInput, width: number, theme?: Theme, elapsed?: number): string[] {
+function render(input: FooterInput, width: number, theme?: Theme, elapsed?: number) {
   const columns = Number.isFinite(width) ? Math.max(0, Math.floor(width)) : 0;
   const glyph = moonFrame(input.iconStyle ?? "text", elapsed);
   const moon = theme ? theme.fg(elapsed === undefined ? "dim" : "accent", glyph) : glyph;
-  const lines = input.inPane ? [paneLine(input, columns, moon, theme)]
-    : [heading(input, columns, theme), statsWithMoon(input, columns, moon, theme)];
+  const first = input.inPane ? paneLine(input, columns, moon, theme) : heading(input, columns, theme);
+  const lines = [first.line];
+  if (!input.inPane) lines.push(statsWithMoon(input, columns, moon, theme));
   if (input.statuses.size > 0) {
     const status = Array.from(input.statuses.entries()).sort(([a], [b]) => a.localeCompare(b))
       .map(([, text]) => singleLine(text)).join(" ");
     lines.push(truncateToWidth(status, columns, "..."));
   }
-  return lines;
+  return { lines, hit: first.hit };
 }
 
 /** Pure layout: no session traversal, pricing, filesystem, database or network. */
 export function renderUsageFooter(input: FooterInput, width: number): string[] {
-  return render(input, width);
+  return render(input, width).lines;
 }
 
 export function createUsageFooter(
@@ -215,16 +241,18 @@ export function createUsageFooter(
   footerData: ReadonlyFooterDataProvider,
   requestRender: () => void,
   onDispose?: () => void,
+  onOpenWarnings?: () => void,
 ): Component & FooterSnapshot & { refresh(): void; setWorking(since?: number): void; dispose(): void } {
   let disposed = false, pending = false;
   let lastWidth: number | undefined;
   let lastLines: string[] | undefined;
+  let hit: FooterHeading["hit"];
   let snapshot: string[] | undefined;
   let workingSince: number | undefined;
   let frameTimer: ReturnType<typeof setTimeout> | undefined;
   const elapsed = () => workingSince === undefined ? undefined : Math.max(0, Date.now() - workingSince);
   const linesAt = (width: number) => render({ ...getInput(), branch: footerData.getGitBranch(),
-    statuses: footerData.getExtensionStatuses() }, width, theme, elapsed());
+    statuses: footerData.getExtensionStatuses() }, width, theme, elapsed()).lines;
   function refresh(): void {
     if (disposed) return;
     if (lastWidth === undefined) {
@@ -264,13 +292,21 @@ export function createUsageFooter(
       lastWidth = width; pending = false;
       const time = elapsed();
       const data = { ...getInput(), branch: footerData.getGitBranch(), statuses: footerData.getExtensionStatuses() };
-      lastLines = render(data, width, theme, time);
+      ({ lines: lastLines, hit } = render(data, width, theme, time));
       snapshot = [...lastLines];
       const moonRow = data.inPane ? 0 : 1;
       const glyph = moonFrame(data.iconStyle ?? "text", time);
       if (snapshot[moonRow] !== undefined) snapshot[moonRow] = snapshot[moonRow].replace(
         theme.fg(time === undefined ? "dim" : "accent", glyph), theme.fg("dim", glyph));
       return lastLines;
+    },
+    handleMouse(event) {
+      if (disposed || !hit || !onOpenWarnings || event.width !== lastWidth || event.y !== 0 ||
+          event.x < hit.start || event.x >= hit.end || event.type !== "click" ||
+          event.button !== "left" || event.shift || event.alt || event.ctrl) return undefined;
+      hit = undefined;
+      onOpenWarnings();
+      return { handled: true };
     },
     [FOOTER_SNAPSHOT]: () => snapshot && [...snapshot],
     // Saved lines only gate refresh requests; every render uses live inputs, without history work.

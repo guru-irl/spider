@@ -57,6 +57,7 @@ it("only usage slash can open browser", async () => {
   vi.stubEnv("PI_SUBAGENT_CHILD", "");
   for (const mode of ["print", "json", "rpc"]) await h.commands.get("usage")!("", { ...h.ctx, mode } as ExtensionCommandContext);
   await h.commands.get("usage")!("unexpected", h.ctx);
+  expect(h.notify).toHaveBeenLastCalledWith("Run /usage without arguments", "warning");
   expect(launch).not.toHaveBeenCalled();
   launch.mockResolvedValue({ pid: 123, port: 2345, bootstrapUrl: "http://127.0.0.1:2345/bootstrap?nonce=synthetic-nonce",
     reused: false, serverBuild: "synthetic@2026-10-06T00:00:00.000Z", rateVersions: ["synthetic-rate"] });
@@ -96,6 +97,7 @@ it("reuse command mints a new nonce", async () => {
   extension.loadedBundle.url = bundleUrl.href;
   try { extension.default(withPiEvents(h.pi as never), hostUnitPorts); } finally { extension.loadedBundle.url = sourceUrl; }
   expect(h.commands.has("usage"), "extension registers the dashboard command").toBe(true);
+  expect(h.commands.has("warnings"), "extension registers the warnings command").toBe(true);
   const real = await vi.importActual<typeof import("../server-runtime.js")>("../server-runtime.js");
   launch.mockImplementation(real.ensureUsageServer);
   const instanceId = randomBytes(16).toString("hex"), secret = randomBytes(32).toString("base64url");

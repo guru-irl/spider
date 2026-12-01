@@ -25,10 +25,19 @@ import {
 import { SUMMARY_SECTION_NAMES, readCompactionConfig } from './config.js';
 import { legacyCompactionPath, legacyCompactionWarning } from './legacy.js';
 import { modelName } from '../model-name.js';
+import { backgroundWarning } from '../warnings/index.js';
 
 function warn(error: unknown) {
   const message = error instanceof Error ? error.message : String(error);
   process.stderr.write(`spider-compaction: ${message.replace(/[\r\n]+/g, " ")}\n`);
+}
+
+/** Error messages can quote provider responses or model settings, including credentials. */
+function diagnosticKind(error: unknown): string {
+  if (!(error instanceof Error)) return "Unknown error";
+  const { code, name } = error as NodeJS.ErrnoException;
+  if (typeof code === "string" && /^[A-Z][A-Z0-9_]{0,39}$/.test(code)) return code;
+  return typeof name === "string" && /^[a-zA-Z]{0,40}Error$/.test(name) ? name : "Error";
 }
 
 /** Map of "provider/id" -> compactAtPercent (0 < pct < 100). */
@@ -281,7 +290,7 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): void
   const latchedLegacy = isChild ? undefined : legacyCompactionPath({});
   let warnedLegacy = false;
   let warnedConfigError = false;
-  function readValues(ctx: ExtensionContext): Record<string, unknown> | undefined {
+  function readValues(ctx: ExtensionContext, inline = false): Record<string, unknown> | undefined {
     try {
       return deps.readConfig(ctx.cwd);
     } catch (error) {
@@ -289,20 +298,22 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): void
         warnedConfigError = true;
         const reason = error instanceof Error ? error.message : String(error);
         const message = `spider-compaction: could not read config (${reason}); inactive for this attempt`;
-        if (ctx.hasUI) ctx.ui.notify(message, 'warning');
+        if (ctx.hasUI && inline) ctx.ui.notify(message, 'warning');
+        else if (ctx.hasUI) backgroundWarning(ctx, `spider-compaction: could not read config (${diagnosticKind(error)}); inactive for this attempt`, 'compaction');
         else warn(message.replace(/^spider-compaction: /, ''));
       }
       return undefined;
     }
   }
-  function inactive(ctx: ExtensionContext, values = readValues(ctx)): boolean {
+  function inactive(ctx: ExtensionContext, values = readValues(ctx), inline = false): boolean {
     if (!values) return true;
     const legacy = latchedLegacy ?? legacyCompactionPath(values);
     if (!legacy) return false;
     if (!warnedLegacy) {
       warnedLegacy = true;
       const message = legacyCompactionWarning(legacy);
-      if (ctx.hasUI) ctx.ui.notify(message, 'warning');
+      if (ctx.hasUI && inline) ctx.ui.notify(message, 'warning');
+      else if (ctx.hasUI) backgroundWarning(ctx, message, 'compaction');
       else warn(message.replace(/^spider-compaction: /, ''));
     }
     return true;
@@ -356,7 +367,8 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): void
         warnedParseError = true;
         const message = error instanceof Error ? error.message : String(error);
         if (isChild) warn(`could not parse models.json (${message})`);
-        else ctx.ui.notify(`spider-compaction: could not parse models.json (${message})`, "warning");
+        // JSON parse errors can quote the contents of models.json, including keys.
+        else backgroundWarning(ctx, `spider-compaction: could not parse models.json (${diagnosticKind(error)})`, "compaction");
       }
       cache = { mtimeMs, map: new Map() };
       return cache.map;
@@ -466,12 +478,14 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): void
   }
 
   pi.on("session_before_compact", async (event, ctx) => {
-    const values = readValues(ctx);
+    // Pi also labels the compaction started by our agent_end hook as manual.
+    const inline = event.reason === "manual" && !parentAttempt;
+    const values = readValues(ctx, inline);
     if (!values) return;
     const config = readCompactionConfig(values);
     const SUMMARY_MODEL = config.summaryModel;
     if (SUMMARY_MODEL === null) return;
-    if (inactive(ctx, values)) return;
+    if (inactive(ctx, values, inline)) return;
     const SUMMARY_THINKING = config.summaryThinking;
     const SUMMARY_MIN_RESERVE_TOKENS = Math.ceil(config.minSummaryOutputTokens / 0.8);
     // Throwing here does not cancel compaction: pi's extension runner catches
@@ -516,7 +530,9 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): void
       const reason = error instanceof Error ? error.message : String(error);
       const label = modelName(ctx.modelRegistry, SUMMARY_MODEL) ?? SUMMARY_MODEL;
       const message = `spider-compaction: ${label} summary failed (${reason}); using default compaction`;
-      if (ctx.hasUI) ctx.ui.notify(message, "warning");
+      if (ctx.hasUI && inline) ctx.ui.notify(message, "warning");
+      // Do not write raw provider errors to disk: they can contain credentials.
+      else if (ctx.hasUI) backgroundWarning(ctx, `spider-compaction: ${label} summary failed (${diagnosticKind(error)}); using default compaction`, "compaction");
       else warn(message.replace(/^spider-compaction: /, ""));
       return;
     }

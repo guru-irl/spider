@@ -47,6 +47,7 @@ import { registerUsage } from "./usage/mount.js";
 import { makeRunCostFormatter } from "./run-credits.js";
 import { modelName, modelContextWindow } from "./model-name.js";
 import { registerUsageDashboardCommand } from "./usage/dashboard-command.js";
+import { backgroundWarning, registerWarningsCommand } from "./warnings/index.js";
 import { RETIRED_NOTIFY, dispatch, registerAction as registerGlobalAction, clearActions, type ActionHandler, type ActionCtx, type SpiderArgs } from "./dispatch";
 import { registerSlashCommands } from "./slash";
 import { removeLegacyTools } from "./legacy-removal";
@@ -1088,7 +1089,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       if (reported) return;
       reported = true;
       const context = ctx as ExtensionContext;
-      if (context?.hasUI) context.ui.notify(staleShim.notice, "warning");
+      if (context?.hasUI) backgroundWarning(context, staleShim.notice, "spider");
       else process.stderr.write(`${staleShim.notice}\n`);
     });
   }
@@ -1553,6 +1554,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   });
   registerIntro(pi as unknown as ExtensionAPI, { admitted: ordinaryWorkAllowed, piVersion: ports.piVersion, iconStyle,
     interactiveMode: ports.inputBand?.InteractiveMode });
+  if (pi.registerCommand) registerWarningsCommand(pi as unknown as ExtensionAPI);
   const usageCommand = registerUsageDashboardCommand(pi as unknown as ExtensionAPI, loadedBundle.url);
   const usageService = registerUsage(pi as unknown as ExtensionAPI, loadedBundle.url, ordinaryWorkAllowed);
   setForHost(usageServices, usageService);
@@ -1729,7 +1731,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       if (reported) return;
       reported = true;
       const message = HERDR_NOTICES.activationProblem.text;
-      if (ctx.hasUI) ctx.ui.notify(message, 'warning');
+      if (ctx.hasUI) backgroundWarning(ctx, message, 'herdr');
       else process.stderr.write(`${message}\n`);
     });
   }

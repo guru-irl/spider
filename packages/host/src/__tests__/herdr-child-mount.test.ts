@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+import { loggedWarnings } from './fixtures/warning-log.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
@@ -38,7 +39,8 @@ it.each([true, false])('Herdr mount failure cannot take down spider (child=%s)',
     previousStarts = new Set(hooks.get('session_start') ?? []);
     throw new Error('mount unavailable\n' + 'x'.repeat(2000));
   });
-  const ctx = { cwd: f.root, mode: 'rpc', hasUI: true, ui: { notify(message: string) { notices.push(message); } }, sessionManager: { getSessionId: () => 'mount-session', getSessionFile: () => undefined, getBranch: () => [] } };
+  const id = `${child ? 'child' : 'parent'}-mount-session`;
+  const ctx = { cwd: f.root, mode: 'rpc', hasUI: true, ui: { notify(message: string) { notices.push(message); } }, sessionManager: { getSessionId: () => id, getSessionFile: () => undefined, getBranch: () => [] } };
   try {
     const { default: extension } = await import('../extension.js');
     expect(() => extension(withPiEvents(pi as never), hostUnitPorts)).not.toThrow();
@@ -46,10 +48,8 @@ it.each([true, false])('Herdr mount failure cannot take down spider (child=%s)',
     for (const event of [{ reason: 'startup' }, { reason: 'reload' }]) {
       for (const fn of hooks.get('session_start') ?? []) if (!previousStarts.has(fn)) await fn(event, ctx);
     }
-    expect(notices).toHaveLength(1);
-    expect(notices[0]).toBe("Spider couldn't start its Herdr features in this session. Everything else in spider still works. Run /herdr-setup to print the doctor command for this machine.");
-    expect(notices[0].length).toBeLessThan(1200);
-    expect(notices[0]).not.toContain('\n');
+    expect(loggedWarnings(id, 'herdr')).toEqual([]);
+    expect(notices).toEqual(["Spider couldn't start its Herdr features in this session. Everything else in spider still works. Run /herdr-setup to print the doctor command for this machine."]);
   } finally {
     mount.mockRestore();
     for (const fn of hooks.get('session_shutdown') ?? []) await fn({ reason: 'quit' }, ctx);

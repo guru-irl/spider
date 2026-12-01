@@ -1,3 +1,4 @@
+import { backgroundWarning } from "../warnings/index.js";
 import { recordPaneInstallation } from './pane-installation.js';
 import { stopPaneHosting } from './pane-stop.js';
 import { existsSync, constants } from 'node:fs';
@@ -97,7 +98,7 @@ function inactiveNotice(ctx: ExtensionContext, mode: unknown, reason: InactiveRe
   if (mode === false || mode !== true && !expected || notice?.sessions.has(session)) return;
   notice ??= { sessions: new Set(), displayed: false }; inactiveNotices.set(manager, notice); notice.sessions.add(session);
   const message = error instanceof HerdrError ? herdrErrorNotice(error) : inactiveHerdrNotice(reason);
-  if (ctx.hasUI && ctx.ui?.notify) ctx.ui.notify(message, mode === true ? 'error' : 'warning');
+  if (ctx.hasUI && ctx.ui?.notify) mode === true ? ctx.ui.notify(message, 'error') : backgroundWarning(ctx, message, 'herdr');
   else process.stderr.write(message + '\n');
 }
 
@@ -110,7 +111,7 @@ function coreNotice(ctx: ExtensionContext, kind: 'ownershipNotices' | 'recoveryN
   const sessions = notice[kind] ??= new Set<string>();
   if (sessions.has(session)) return;
   sessions.add(session);
-  if (ctx.hasUI && ctx.ui?.notify) ctx.ui.notify(message, level);
+  if (ctx.hasUI && ctx.ui?.notify) level === 'error' ? ctx.ui.notify(message, 'error') : backgroundWarning(ctx, message, 'herdr');
   else process.stderr.write(message + '\n');
 }
 
@@ -126,7 +127,7 @@ export function effectiveHerdrConfigPath(cwd: string, ctx?: ExtensionContext): s
     if (warnings.has(key)) continue;
     warnings.add(key);
     const plain = message.startsWith('herdr.config ') ? HERDR_NOTICES.repoConfig.text : HERDR_NOTICES.repoEnabled.text;
-    if (ctx?.hasUI && ctx.ui?.notify) ctx.ui.notify(plain, 'warning');
+    if (ctx?.hasUI && typeof ctx.ui?.notify === 'function') backgroundWarning(ctx, plain, 'herdr');
     else process.stderr.write(plain + '\n');
   }
   const configured = settings.config['herdr.config'];
@@ -242,7 +243,7 @@ export function mountHerdr(pi: ExtensionAPI, options: HostHerdrOptions, testTimi
     const active = outages.get(session) ?? new Set<string>(); outages.set(session, active);
     if (!shouldNotifyHerdrError(error, active, messages, Date.now())) return;
     const plain = herdrErrorNotice(error);
-    if (ctx.hasUI && ctx.ui?.notify) ctx.ui.notify(plain, 'warning');
+    if (ctx.hasUI && typeof ctx.ui?.notify === 'function') backgroundWarning(ctx, plain, 'herdr');
     else process.stderr.write(plain + '\n');
   };
   const reportConsoleDiagnostic = (error: unknown, cleanup = false) => {
@@ -349,7 +350,7 @@ export function mountHerdr(pi: ExtensionAPI, options: HostHerdrOptions, testTimi
       const role = /^(?:Configured (worker|reviewer|watcher) model is unavailable|No available catalog model for (worker|reviewer|watcher))$/.exec(message);
       const key = role?.[1] ?? role?.[2];
       const plain = key === 'worker' ? HERDR_NOTICES.templateWorker.text : key === 'reviewer' ? HERDR_NOTICES.templateReviewer.text : key === 'watcher' ? HERDR_NOTICES.templateWatcher.text : HERDR_NOTICES.generic.text;
-      if (context?.hasUI && context.ui?.notify) context.ui.notify(plain, 'warning');
+      if (context?.hasUI && typeof context.ui?.notify === 'function') backgroundWarning(context, plain, 'herdr');
       else process.stderr.write(plain + '\n');
     },
   };

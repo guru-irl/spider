@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+import { installFixtureWarningFooter, trackWarnings } from './fixtures/warning-log.js';
 import { afterEach, expect, test, vi } from 'vitest';
 import { access, copyFile, cp, mkdir, readFile, writeFile, rename } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
@@ -50,6 +51,7 @@ async function fixture(mode: 'fake' | 'hc' = 'fake', schedulerDispose: () => voi
     const dbPath = join(h.root, 'runs.db'), globalPath = join(h.root, 'global.db');
     openDbAt(dbPath, 'worktree').close(); openDbAt(globalPath, 'global').close();
     const hooks = new Map<string, Function[]>(), notices: string[] = [], noticeLevels: string[] = [], errors: unknown[] = [];
+    const warningLog = trackWarnings(['owner-session', 'next-session'], 'herdr');
     let session = 'owner-session';
     const terminal = Object.create(ProcessTerminal.prototype) as ProcessTerminal;
     Reflect.set(terminal, 'programStatusSupported', false); terminal.setProgramStatus({ state: 'done' });
@@ -72,9 +74,9 @@ async function fixture(mode: 'fake' | 'hc' = 'fake', schedulerDispose: () => voi
           readUsage: async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null }), scheduler: { listTriggers: () => [], subscribe: () => schedulerDispose } } }, { coreWatchIntervalMs });
       mounts.push(mount); return mount;
     };
-    const start = async () => { for (const hook of [...hooks.get('session_start') ?? []]) await hook({ reason: 'reload' }, ctx); };
+    const start = async () => { installFixtureWarningFooter(ctx); for (const hook of [...hooks.get('session_start') ?? []]) await hook({ reason: 'reload' }, ctx); };
     const shutdown = async () => { for (const hook of [...hooks.get('session_shutdown') ?? []]) await hook({ reason: 'reload' }, ctx); };
-    return { h, registry, ctx, hooks, notices, noticeLevels, errors, start, shutdown, mounted, environment, nextSession: () => { session = 'next-session'; }, feed: join(h.directories.global, 'herdr/sessions/owner-session/session.json') };
+    return { h, registry, ctx, hooks, notices, warningLog, noticeLevels, errors, start, shutdown, mounted, environment, nextSession: () => { session = 'next-session'; }, feed: join(h.directories.global, 'herdr/sessions/owner-session/session.json') };
   } catch (error) { await h.close(); throw error; }
 }
 
@@ -207,7 +209,7 @@ for (const mode of ['fake', 'hc'] as const) test.skipIf(mode === 'hc' && !realHc
     expect(m.enabled()).toBe(false); expect(m.owner()).toBeNull();
     expect(await readFile(f.feed, 'utf8')).toBe(oldFeed);
     expect((await f.registry.list()).map(r => r.owner.terminal.socket)).toEqual([f.h.remoteSocket]);
-    expect(f.notices.filter(message => message.includes("This session's Herdr pane belongs to a Herdr instance that has stopped. Close this session and open a new session in Herdr."))).toHaveLength(1);
+    expect(f.warningLog().filter(message => message.includes("This session's Herdr pane belongs to a Herdr instance that has stopped. Close this session and open a new session in Herdr."))).toHaveLength(1);
     expect(await m.guard({ toolName: 'bash', input: { command: 'ssh remote.invalid true' } })).toBeUndefined();
     expect(await m.guard({ toolName: 'bash', input: { on: 'remote.invalid', command: 'true' } })).toMatchObject({ block: true, reason: expect.stringMatching(/Herdr instance that has stopped.*Close this session and open a new session/) });
   } finally {
@@ -227,18 +229,18 @@ test('a same-ID core return notifies once but stays inactive until reload', asyn
     const calls = (await f.h.calls()).length;
     await delay(coreWatchIntervalMs + 200); expect((await f.h.calls()).length).toBe(calls); // Socket-only while absent: no hc autostart.
     await outage.recover();
-    await until(async () => f.notices.includes("Herdr is running again. Run /reload to reconnect this session to the sidebar and panes."), 'no recovery notice');
+    await until(async () => f.warningLog().includes("Herdr is running again. Run /reload to reconnect this session to the sidebar and panes."), 'no recovery notice');
     expect(m.enabled()).toBe(false); expect(m.owner()).toBeNull();
     expect(await readFile(f.feed, 'utf8')).toBe(oldFeed);
-    expect(f.notices.filter(message => message === "Herdr is running again. Run /reload to reconnect this session to the sidebar and panes.")).toHaveLength(1);
+    expect(f.warningLog().filter(message => message === "Herdr is running again. Run /reload to reconnect this session to the sidebar and panes.")).toHaveLength(1);
     expect(await m.guard({ toolName: 'bash', input: { command: 'ssh remote.invalid true' } })).toBeUndefined();
     await f.start(); expect(m.enabled(), f.notices.join('\n')).toBe(true);
     outage = await crashFakeCore(f.h); await m.guard({ toolName: 'bash', input: { command: 'true' } });
     await until(async () => !m.enabled(), 'second core loss was not observed');
     await outage.recover();
-    await until(async () => f.notices.filter(message => message === "Herdr is running again. Run /reload to reconnect this session to the sidebar and panes.").length === 2, 'no second recovery notice', 2500);
+    await until(async () => f.warningLog().filter(message => message === "Herdr is running again. Run /reload to reconnect this session to the sidebar and panes.").length === 2, 'no second recovery notice', 2500);
     // One recovery notice per outage: the reload reactivated Herdr, so the second outage notifies again.
-    expect(f.notices.filter(message => message === "Herdr is running again. Run /reload to reconnect this session to the sidebar and panes.")).toHaveLength(2);
+    expect(f.warningLog().filter(message => message === "Herdr is running again. Run /reload to reconnect this session to the sidebar and panes.")).toHaveLength(2);
     expect(m.enabled()).toBe(false);
   } finally { for (const m of mounts.splice(0)) await m.dispose(); await f.h.close(); expect(await f.h.remainingOwnedResources()).toEqual([]); }
 }, 60000);
@@ -250,13 +252,13 @@ test('after a recovery notice, session shutdown cancels the next inactive watche
     let outage = await crashFakeCore(f.h); await m.guard({ toolName: 'bash', input: { command: 'true' } });
     await until(async () => !m.enabled(), 'first core loss was not observed');
     await outage.recover();
-    await until(async () => f.notices.includes("Herdr is running again. Run /reload to reconnect this session to the sidebar and panes."), 'no first recovery notice');
+    await until(async () => f.warningLog().includes("Herdr is running again. Run /reload to reconnect this session to the sidebar and panes."), 'no first recovery notice');
     f.nextSession(); await f.start(); expect(m.enabled(), f.notices.join('\n')).toBe(true);
     outage = await crashFakeCore(f.h); await m.guard({ toolName: 'bash', input: { command: 'true' } });
     await until(async () => !m.enabled(), 'second core loss was not observed');
     await f.shutdown(); await outage.recover(); const calls = (await f.h.calls()).length;
     await delay(coreWatchIntervalMs + 500);
-    expect(f.notices.filter(message => message === "Herdr is running again. Run /reload to reconnect this session to the sidebar and panes.")).toHaveLength(1);
+    expect(f.warningLog().filter(message => message === "Herdr is running again. Run /reload to reconnect this session to the sidebar and panes.")).toHaveLength(1);
     expect((await f.h.calls()).length).toBe(calls);
     expect(m.enabled()).toBe(false);
   } finally { for (const m of mounts.splice(0)) await m.dispose(); await f.h.close(); expect(await f.h.remainingOwnedResources()).toEqual([]); }
@@ -270,11 +272,11 @@ test.skipIf(!realHc)('real hc holder recovery keeps the parent inactive and anno
     process.kill(before.pid, 'SIGKILL');
     await until(async () => !await isCoreAvailable(f.h.localEnv), 'core socket did not go down');
     await m.guard({ toolName: 'bash', input: { command: 'true' } }); expect(m.enabled()).toBe(false);
-    await until(async () => f.notices.includes("Herdr is running again. Run /reload to reconnect this session to the sidebar and panes."), 'holder returned without a notice');
+    await until(async () => f.warningLog().includes("Herdr is running again. Run /reload to reconnect this session to the sidebar and panes."), 'holder returned without a notice');
     const after = await f.h.cli(['server', 'status', '--json']) as typeof before;
     expect(after.core.id).toBe(before.core.id); expect(after.pid).not.toBe(before.pid);
     expect(m.enabled()).toBe(false); expect(m.owner()).toBeNull();
-    expect(f.notices.filter(message => message === "Herdr is running again. Run /reload to reconnect this session to the sidebar and panes.")).toHaveLength(1);
+    expect(f.warningLog().filter(message => message === "Herdr is running again. Run /reload to reconnect this session to the sidebar and panes.")).toHaveLength(1);
     await f.start(); expect(m.enabled()).toBe(true);
   } finally { for (const m of mounts.splice(0)) await m.dispose(); await f.h.close(); expect(await f.h.remainingOwnedResources()).toEqual([]); console.log('real holder-recovery cleanup:', JSON.stringify(f.h.cleanupProof)); }
 }, 60000);

@@ -1,5 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { sessionIdOf } from "../session-context";
+import { backgroundWarning } from "../warnings/index.js";
 import { answerText } from "./actions";
 import { hasDecisionUi, type DecisionSession } from "./session";
 import type { AnsweredDecision, DecisionAnswer, DecisionId } from "./types";
@@ -49,7 +50,7 @@ export function installDecisionDelivery(
   }
   function notifyFailure(state: Activation, message: string): void {
     if (!current(state)) return;
-    try { if (state.session.ctx.hasUI) state.session.ctx.ui.notify(message, "warning"); } catch { /* the answer remains pending */ }
+    backgroundWarning(state.session.ctx, message, "decisions");
   }
   function fail(state: Activation, decision: AnsweredDecision): void {
     state.attempt = { kind: "failed", decision };

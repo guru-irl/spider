@@ -1,3 +1,4 @@
+import { loggedWarnings } from './fixtures/warning-log.js';
 import { withPiEvents, hostUnitPorts } from './fixtures/pi-events';
 import { afterEach, expect, it, vi } from 'vitest';
 import spiderExtension from '../extension.js';
@@ -115,7 +116,8 @@ it('core loss disables routing and local shims once and reload recovers', async 
     expect(await f.mount.guard({ toolName: 'spider', input: { action: 'exec', language: 'shell', on: 'remote.invalid', code: 'printf no' } })).toMatchObject({ block: true, reason: expect.stringContaining('Herdr stopped responding') });
     const environment = f.mount.execution().environmentPolicy(inherited);
     expect(environment.SPIDER_HERDR_SSH_DESCRIPTOR).toBeUndefined(); expect(environment.PATH?.split(':')).not.toContain(f.shimDirectory);
-    expect(f.mount.execution().remote).toBeUndefined(); expect(f.notices).toHaveLength(1); expect(String(f.notices[0])).toContain('/reload');
+    expect(f.mount.execution().remote).toBeUndefined(); expect(f.notices).toEqual([]);
+    expect(loggedWarnings(f.ctx.sessionManager.getSessionId(), 'herdr')).toEqual([expect.stringContaining('/reload')]);
     const { mkdir, writeFile, chmod } = await import('node:fs/promises');
     const bin = join(f.h.root, 'inactive-bin'); await mkdir(bin); await writeFile(join(bin, 'ssh'), '#!/bin/sh\nprintf "ordinary-ssh:%s\\n" "$*"\n'); await chmod(join(bin, 'ssh'), 0o700);
     vi.stubEnv('PATH', bin + ':' + process.env.PATH);

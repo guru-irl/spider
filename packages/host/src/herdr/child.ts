@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+import { backgroundWarning } from "../warnings/index.js";
 import { readFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -68,7 +69,7 @@ export function mountChildHerdr(pi: ExtensionAPI, options: HostHerdrOptions, job
     inactiveNotices.add(sessionId);
     const message = error instanceof HerdrError ? herdrErrorNotice(error) : inactiveHerdrNotice(reason);
     try {
-      if (context?.hasUI) context.ui.notify(message, activationMode === true ? 'error' : 'warning');
+      if (context?.hasUI) activationMode === true ? context.ui.notify(message, 'error') : backgroundWarning(context, message, 'herdr');
       else if (options.reportError) report(error ?? new Error(message), message);
       else process.stderr.write(`${message}\n`);
     } catch { /* A notice must never disable the embedding host. */ }

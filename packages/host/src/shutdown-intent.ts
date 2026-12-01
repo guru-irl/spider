@@ -11,8 +11,10 @@ export function createStopIntent(): StopIntent {
     requested: () => requested,
     request(context: Pick<ExtensionContext, 'shutdown'> | null | undefined): void {
       if (!context) return;
+      const previous = requested;
       requested = true;
-      context.shutdown();
+      try { context.shutdown(); }
+      catch (error) { requested = previous; throw error; }
     },
   };
 }

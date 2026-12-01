@@ -111,6 +111,7 @@ export function parseFeed(text) {
       placement: nullable(placement), lifecycle: one(['live', 'closed']), status: v => shape(v, { native: state, effective: state, message: nullable(string) }),
       runs: rows(run), todos: rows(todo), triggers: array(trigger), pace, approvals: array(approval), notifications: array(notification),
       ipc: nullable(v => shape(v, { address: str, capabilityFile: str })), errors: array(v => shape(v, { source: str, message: string })), monthCost, needs })) return null;
+    if (Object.hasOwn(feed, 'closeReason') && (feed.lifecycle !== 'closed' || !one(['quit', 'handoff'])(feed.closeReason))) return null;
     if (feed.owner.sessionId !== feed.sessionId || feed.owner.generation !== feed.generation) return null;
     if (feed.runs.rows.some(r => r.ownerSessionId !== feed.sessionId) || feed.todos.rows.some(t => t.sessionId !== feed.sessionId)) return null;
     if (feed.notifications.some(n => n.kind === 'intentional' && (n.sessionId !== feed.sessionId || n.ownerAddress !== feed.owner.terminal.address))) return null;

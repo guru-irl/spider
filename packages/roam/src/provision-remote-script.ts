@@ -156,10 +156,20 @@ function permissionTighteningCount(stage: string): number {
     return value.changed;
   } finally { prior.fill(0); }
 }
-function installWalk(root: string, tighten: boolean, protectedParent = false): void {
+const releaseChunkName = /^release-[a-f0-9]{32}-[0-9]{1,5}$/;
+const releaseTemporaryName = /^\.release-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.tmp$/;
+function installWalk(root: string, tighten: boolean, protectedParent = false, liveReleaseStage?: string): void {
   const pending = [{ path: root, protected: protectedParent }];
   while (pending.length) {
-    const next = pending.pop()!, path = next.path, link = lstatSync(path);
+    const next = pending.pop()!, path = next.path;
+    // The worker can link, replace, or remove these entries while the observer walks.
+    // Their consumers validate them separately; keep checking the rest of the tree.
+    if (dirname(path) === liveReleaseStage) {
+      const entry = basename(path);
+      if (entry === "release.lock" || entry === "release-receipt.json" || entry === "release-release.tgz" ||
+          releaseChunkName.test(entry) || releaseTemporaryName.test(entry)) continue;
+    }
+    const link = lstatSync(path);
     if (!own(link)) agentModeFailure(path, link, "owner");
     if (link.isSymbolicLink()) {
       let target: string; try { target = realpathSync(path); } catch { agentModeFailure(path, link, "symlink"); }
@@ -184,10 +194,10 @@ function installWalk(root: string, tighten: boolean, protectedParent = false): v
     } finally { closeSync(fd); }
   }
 }
-function installerDirectory(home: string, roam: string, root: string, privateMode = false, protectionRoot?: string): void {
+function installerDirectory(home: string, roam: string, root: string, privateMode = false, protectionRoot?: string, liveReleaseStage?: string): void {
   if (dirname(root) !== home) existingInstallDirectory(home, dirname(root), protectionRoot);
   if (exists(root)) {
-    if (installerOwned(roam, root)) installWalk(root, true);
+    if (installerOwned(roam, root)) installWalk(root, true, false, liveReleaseStage);
     try { ensurePrivate(home, root, privateMode, true, protectionRoot); }
     catch (error) { if (error instanceof SelectedFilesError) throw error; bad(privateMode ? "unsafe-staging" : "unsafe-path"); }
     return;
@@ -403,7 +413,7 @@ function releaseRuntimeProbe(owner: ReleaseOwner): "live" | "absent" | "unknown"
 function pruneReleaseChunks(stage: string): void {
   let removed = false;
   for (const entry of readdirSync(stage)) {
-    if (!/^release-[a-f0-9]{32}-[0-9]{1,5}$/.test(entry)) continue;
+    if (!releaseChunkName.test(entry)) continue;
     const path = join(stage, entry);
     try {
       const stat = lstatSync(path);
@@ -483,7 +493,9 @@ async function run(): Promise<unknown> {
   const identity = readPrivateBytes(roam, "machine.json", 4096);
   if (!identity || (JSON.parse(identity.toString("utf8")) as { machineId?: unknown }).machineId !== machineId) bad("machine-mismatch");
   const provision = join(roam, "provision"), stage = join(provision, operationId);
-  installerDirectory(home, roam, provision, true); installerDirectory(home, roam, stage, true);
+  const liveReleaseStage = action === "release-observe" ? stage : undefined;
+  installerDirectory(home, roam, provision, true, undefined, liveReleaseStage);
+  installerDirectory(home, roam, stage, true, undefined, liveReleaseStage);
   if (requestFile === null ? action === "release" : action !== "release" || requestFile !== join(stage, "release-request")) bad("invalid-request");
   const maximum = request.maximum, chunkBytes = request.chunkBytes;
   if (!Number.isSafeInteger(maximum) || maximum <= 0 || maximum > 256 * 1024 * 1024 ||
@@ -780,7 +792,7 @@ async function run(): Promise<unknown> {
       installerDirectory(home, roam, npmPrefix);
       bytes = assemble(stage, request.chunks, maximum);
       if (digest(bytes) !== sha) bad("release-hash-mismatch");
-      atomicWrite(archive, bytes, 0o600, false);
+      atomicWrite(archive, bytes, 0o600, false, ".release-");
       const installPrefix = join(npmPrefix, "spider-releases", sha);
       installerDirectory(home, roam, installPrefix, false, npmPrefix);
       const release = join(installPrefix, "node_modules", "@guru-irl", "spider");

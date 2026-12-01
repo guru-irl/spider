@@ -21,7 +21,35 @@ function installPi(name: string, catalog: string, version = "1.0.0") {
   mkdirSync(join(piRoot, "dist/bundle"), { recursive: true });
   mkdirSync(join(piRoot, "dist/core"), { recursive: true });
   mkdirSync(join(piRoot, "node_modules/@earendil-works/pi-ai/dist/providers"), { recursive: true });
-  writeFileSync(join(piRoot, "package.json"), JSON.stringify({ name: "@earendil-works/pi-coding-agent", version, type: "module" }));
+  writeFileSync(join(piRoot, "package.json"), JSON.stringify({ name: "@earendil-works/pi-coding-agent", version, type: "module", main: "./dist/index.js" }));
+  writeFileSync(join(piRoot, "dist/index.js"), `
+import { readFileSync, writeFileSync } from 'node:fs';
+let credential;
+let credentialPath;
+export class ModelRuntime {
+  static async create(options) {
+    if (options.authPath !== process.env.FIXTURE_HOME + '/.pi/agent/auth.json') throw new Error('wrong auth path');
+    credentialPath = options.authPath;
+    credential = JSON.parse(readFileSync(options.authPath, 'utf8'))['github-copilot'];
+    return new ModelRuntime();
+  }
+  async getAuth(provider) {
+    if (provider !== 'github-copilot') throw new Error('wrong provider');
+    if (process.env.FIXTURE_AUTH_ERROR) throw new Error(process.env.FIXTURE_AUTH_ERROR);
+    if (credential.expires < Date.now()) {
+      credential = { ...credential, access: process.env.FIXTURE_REFRESHED_TOKEN, expires: Date.now() + 3600000,
+        availableModelIds: JSON.parse(process.env.FIXTURE_REFRESHED_MODELS) };
+      if (process.env.FIXTURE_PERSIST_AUTH === '1') writeFileSync(credentialPath, JSON.stringify({ 'github-copilot': credential }));
+    }
+    return { auth: { apiKey: credential.access }, source: 'OAuth' };
+  }
+  async settleCredentialWrites() {}
+}
+export function readStoredCredential(provider, authPath) {
+  if (provider !== 'github-copilot' || authPath !== process.env.FIXTURE_HOME + '/.pi/agent/auth.json') throw new Error('wrong credential read');
+  return process.env.FIXTURE_PERSIST_AUTH === '1' ? JSON.parse(readFileSync(authPath, 'utf8'))[provider] : credential;
+}
+`);
   writeFileSync(join(piRoot, "dist/core/model-config.js"), `export const ModelsJsonSchemas = { modelOverride: { properties: {
     name: {}, reasoning: {}, thinkingLevelMap: {}, input: {}, inputLimits: {}, cost: {}, promptCache: {},
     contextWindow: {}, maxTokens: {}, samplingParams: {}, samplingParamsByThinkingLevel: {}, headers: {}, compat: {}
@@ -66,8 +94,11 @@ fs.existsSync = (path) => String(path) === process.env.FIXTURE_HOME + '/.pi/agen
 fs.readFileSync = (path, ...args) => {
   if (String(path).endsWith('/auth.json')) {
     if (String(path) !== process.env.FIXTURE_HOME + '/.pi/agent/auth.json') throw new Error('unexpected credential read');
+    if (process.env.FIXTURE_PERSIST_AUTH === '1') return originalRead(path, ...args);
     const models = JSON.parse(originalRead(process.env.FIXTURE_HOME + '/catalog.json', 'utf8')).data;
-    return JSON.stringify({ 'github-copilot': { access: 'fixture', availableModelIds: models.map(m => m.id) } });
+    const credential = process.env.FIXTURE_AUTH ? JSON.parse(process.env.FIXTURE_AUTH) :
+      { type: 'oauth', access: 'fixture', refresh: 'fixture-refresh', expires: Date.now() + 3600000, availableModelIds: models.map(m => m.id) };
+    return JSON.stringify({ 'github-copilot': credential });
   }
   return originalRead(path, ...args);
 };
@@ -79,6 +110,8 @@ if (process.env.FIXTURE_NATIVE_HOME === '1') {
 } else os.homedir = () => process.env.FIXTURE_HOME;
 https.request = (url, options, callback) => {
   if (url !== 'https://api.githubcopilot.com/models' || options.method !== 'GET') throw new Error('unexpected catalog request');
+  if (process.env.FIXTURE_EXPECT_TOKEN && options.headers.Authorization !== 'Bearer ' + process.env.FIXTURE_EXPECT_TOKEN) throw new Error('wrong request credential');
+  if (process.env.FIXTURE_HTTP_ERROR) throw new Error(process.env.FIXTURE_HTTP_ERROR);
   const req = new EventEmitter();
   req.end = () => {
     const res = new EventEmitter();
@@ -98,7 +131,9 @@ function invoke(write = true, nativeHome = false, failBackup = false, script = j
     cwd: fixture, encoding: "utf8",
     env: { ...process.env, HOME: fixture, USERPROFILE: fixture, FIXTURE_HOME: fixture, PI_CODING_AGENT_DIR: undefined,
       PATH: fakePath, FIXTURE_NATIVE_HOME: nativeHome ? "1" : "0", FIXTURE_FAIL_BACKUP: failBackup ? "1" : "0",
-      FIXTURE_FAIL_RENAME: undefined, FIXTURE_FAIL_WRITE: undefined, SPIDER_PIAI_MODELS: undefined, ...extraEnv },
+      FIXTURE_FAIL_RENAME: undefined, FIXTURE_FAIL_WRITE: undefined, FIXTURE_AUTH: undefined, FIXTURE_AUTH_ERROR: undefined,
+      FIXTURE_REFRESHED_TOKEN: undefined, FIXTURE_REFRESHED_MODELS: undefined, FIXTURE_EXPECT_TOKEN: undefined,
+      FIXTURE_HTTP_ERROR: undefined, FIXTURE_PERSIST_AUTH: undefined, SPIDER_PIAI_MODELS: undefined, ...extraEnv },
   });
 }
 function copySyncScript(source: string, thinkingSource = readFileSync(join(root, "packages/db-core/src/thinking.ts"), "utf8")) {
@@ -123,6 +158,61 @@ const model = (id: string, vendor: string) => ({
 });
 const config = () => ({ providers: { "github-copilot": { models: [] } } });
 function saved() { return JSON.parse(readFileSync(modelsPath, "utf8")); }
+
+describe("Copilot model sync credentials", () => {
+  // Reading auth.json before refresh sends the expired token and misses the new model.
+  it.each(["PATH", "--pi-root"])("refreshes expired credentials through the selected pi on %s", (selection) => {
+    const selected = selection === "PATH" ? join(fixture, "pi-active") :
+      installPi("pi-selected", 'export const GITHUB_COPILOT_MODELS = [{ id: "fixture-builtin" }];\n').piRoot;
+    const authPath = join(fixture, ".pi/agent/auth.json");
+    const stale = "fixture-expired-token";
+    const fresh = "fixture-current-token";
+    const refresh = "fixture-refresh-token";
+    writeFileSync(authPath, JSON.stringify({ "github-copilot": {
+      type: "oauth", access: stale, refresh, expires: 1, availableModelIds: ["model-old"],
+    } }));
+    writeFileSync(join(fixture, "catalog.json"), JSON.stringify({ data: [model("model-old", "Example"), model("model-new", "Example")] }));
+    const before = config();
+    writeFileSync(modelsPath, JSON.stringify(before));
+    const args = selection === "PATH" ? [] : ["--pi-root", selected];
+    const env = { FIXTURE_PERSIST_AUTH: "1", FIXTURE_REFRESHED_TOKEN: fresh,
+      FIXTURE_REFRESHED_MODELS: JSON.stringify(["model-new"]), FIXTURE_EXPECT_TOKEN: fresh };
+    const dry = invoke(false, false, false, undefined, env, args);
+    expect(dry.status, dry.stderr).toBe(0);
+    expect(dry.stdout).toContain("model-new");
+    expect(dry.stdout).not.toContain("model-old");
+    expect(readFileSync(modelsPath, "utf8")).toBe(JSON.stringify(before));
+    expect(JSON.parse(readFileSync(authPath, "utf8"))["github-copilot"].availableModelIds).toEqual(["model-new"]);
+    const applied = invoke(true, false, false, undefined, env, args);
+    expect(applied.status, applied.stderr).toBe(0);
+    expect(saved().providers["github-copilot"].models.map((entry: { id: string }) => entry.id)).toEqual(["model-new"]);
+    for (const token of [stale, fresh, refresh]) expect(dry.stdout + dry.stderr + applied.stdout + applied.stderr).not.toContain(token);
+  });
+
+  // Never silently fall back to the old auth.json access token.
+  it("fails clearly when the selected pi lacks the credential API", () => {
+    const selected = installPi("pi-without-api", 'export const GITHUB_COPILOT_MODELS = [{ id: "fixture-builtin" }];\n');
+    writeFileSync(join(selected.piRoot, "dist/index.js"), "export const noAuth = true;\n");
+    const before = config();
+    writeFileSync(join(fixture, "catalog.json"), JSON.stringify({ data: [model("model-new", "Example")] }));
+    writeFileSync(modelsPath, JSON.stringify(before));
+    const result = invoke(true, false, false, undefined, {}, ["--pi-root", selected.piRoot]);
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toMatch(/pi.*(?:credential|auth).*API/i);
+    expect(readFileSync(modelsPath, "utf8")).toBe(JSON.stringify(before));
+  });
+
+  it.each(["FIXTURE_AUTH_ERROR", "FIXTURE_HTTP_ERROR"])("does not disclose credentials in %s failures", (failure) => {
+    const token = "fixture-sensitive-token";
+    const before = config();
+    writeFileSync(join(fixture, "catalog.json"), JSON.stringify({ data: [model("model-new", "Example")] }));
+    writeFileSync(modelsPath, JSON.stringify(before));
+    const result = invoke(true, false, false, undefined, { [failure]: `error: ${token}` });
+    expect(result.status).not.toBe(0);
+    expect(result.stdout + result.stderr).not.toContain(token);
+    expect(readFileSync(modelsPath, "utf8")).toBe(JSON.stringify(before));
+  });
+});
 
 describe("Copilot model sync catalog", () => {
   // Choosing a different installation moves an entry pi does not know into an ignored override.

@@ -41,6 +41,7 @@ interface Target {
   loseClaim: boolean;
   invalidSetup: boolean;
   releaseReply: "success" | "failed" | "lost";
+  provisionError?: { action: string; reply: { error: string; cause?: unknown } };
   afterSetup(machineId: string): void | Promise<void>;
   actions: string[];
   legacyPairs: string;
@@ -165,6 +166,9 @@ export function enrollmentFixture(ordinary = false): EnrollmentFixture {
         hubMachineId: HUB, coreId: remote.coreId });
     }
     remote.actions.push(request.action);
+    if (remote.provisionError?.action === request.action) {
+      return envelope({ version: 1, kind: "provision", ...remote.provisionError.reply });
+    }
     let value: unknown;
     switch (request.action) {
       case "enrollment": value = "enrolled"; break;

@@ -10,7 +10,7 @@ import type { SelectedFile } from "./selected-files";
 import { assertCredentialSelectedFile, assertPublicSelectedFile } from "./selected-files";
 import type { EnrollmentReservation } from "./peer-reservations";
 import type { ProvisionTransport } from "./transport";
-import type { InstalledRelease, ReleaseReason } from "./release-receipt";
+import { isPiUsage, type ReleaseObservation } from "./release-receipt";
 import { isExactPiVersion } from "./release-request";
 import { destinationPermissionPath, isPermissionTighteningCount, permissionTreeRoot, isAgentModeFailure, isInstallModeFailure, isAgentModeRepairs, agentModeRefusal } from "./provision-permissions";
 
@@ -199,13 +199,13 @@ export function createHcProvisionAdapter(options: AdapterOptions): HcProvisionAd
     },
     async cleanupSecrets(target: Peer) { await action(target, "clear-secrets"); },
     async installRelease(target, input) {
-      if (input.npmPrefix !== destination.npmPrefix || input.globalRoot !== peer.globalRoot || !isExactPiVersion(input.pi) ||
+      if (!isExactPiVersion(input.pi)) throw new HerdrError("invalid-release", "The pi version is not an exact release");
+      if (input.npmPrefix !== destination.npmPrefix || input.globalRoot !== peer.globalRoot ||
           input.intercom !== "spider-owned" || !/^[0-9a-f]{64}$/.test(input.sha256) || digest(input.bytes) !== input.sha256) {
         throw new HerdrError("release-hash-mismatch", "The pinned release does not match the provisioning request");
       }
-      type Observation = { state: "absent"; prepared: boolean } | { state: "started" } |
-        { state: "failed"; reason: ReleaseReason } | { state: "finished"; value: InstalledRelease };
-      const params = { sha256: input.sha256, piVersion: input.pi };
+      type Observation = Exclude<ReleaseObservation, { state: "absent" }> | { state: "absent"; prepared: boolean };
+      const params = { sha256: input.sha256, piVersion: input.pi, ...(input.allowRunningPi === true ? { allowRunningPi: true } : {}) };
       const observe = async (): Promise<Observation> => await action(target, "release-observe", params) as Observation;
       let observation = await observe();
       if (observation.state === "absent" && !observation.prepared) {
@@ -221,6 +221,9 @@ export function createHcProvisionAdapter(options: AdapterOptions): HcProvisionAd
       let launched = false, attempts = 0;
       const deadline = Date.now() + limits.importMs;
       for (;;) {
+        if ((observation.state === "finished" || observation.state === "failed") && isPiUsage(observation.piUsage)) {
+          await input.reportPiUsage?.(observation.piUsage);
+        }
         if (observation.state === "finished") return observation.value;
         if (observation.state === "failed") {
           if (typeof observation.reason !== "string") throw new HerdrError("invalid-provision-reply", "Invalid release failure receipt");

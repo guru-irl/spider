@@ -1,4 +1,5 @@
-import { execFile } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
+import { readEmbeddedBoxPiPin } from "../../../scripts/build-id.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, lstatSync, realpathSync, readFileSync } from "node:fs";
 import { link, mkdtemp, open, rm, unlink } from "node:fs/promises";
@@ -34,12 +35,12 @@ import { isProvisionFailureReason, isProvisionSuccessReason, provisionDispositio
 import { isPermissionTighteningCount, MAX_PERMISSION_TIGHTENINGS, isAgentModeRepairs, isAgentModeRefusal } from "./provision-permissions";
 
 declare global {
-  interface ImportMeta { readonly spiderBoxPiPin?: string | null }
+  interface ImportMeta { readonly spiderBoxPiPin?: string }
 }
 
 interface ConsentRequest { operationId: string; target: string; machineId: string; hubMachineId: string;
   files: readonly { path: string; size: number; mode: number }[]; releaseHash: string; providers?: readonly string[]; selectionDigest?: string;
-  settingsFingerprint?: string | null; settingsKeys?: readonly string[]; useDestinationAuth?: boolean; replaceCorePin?: boolean; firstBoxContext?: string;
+  settingsFingerprint?: string | null; settingsKeys?: readonly string[]; useDestinationAuth?: boolean; replaceCorePin?: boolean; allowRunningPi?: true; firstBoxContext?: string;
   peerOverrides?: OrdinaryPeerOverrides }
 interface ConsentPorts { tty: boolean; yes: boolean; consent: string | null; consentedProviders?: readonly string[];
   actor: string; now(): number; ask(text: string): Promise<string>; recordConsent?(record: () => void): Promise<void> }
@@ -48,7 +49,7 @@ function consentOperation(request: ConsentRequest) {
   if ((!request.useDestinationAuth && !providers.includes("github-copilot")) || providers.length > 64 || new Set(providers).size !== providers.length ||
       providers.some(name => !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(name))) throw new Error("provision-provider-invalid");
   return { id: request.operationId, kind: "provision-cli", machineId: request.machineId, expectedEpoch: null,
-    args: { target: request.target, hubMachineId: request.hubMachineId, files: request.files.map(row => ({ ...row })), releaseHash: request.releaseHash, providers, ...(request.useDestinationAuth ? { useDestinationAuth: true } : {}), ...(request.replaceCorePin ? { replaceCorePin: true } : {}),
+    args: { target: request.target, hubMachineId: request.hubMachineId, files: request.files.map(row => ({ ...row })), releaseHash: request.releaseHash, providers, ...(request.useDestinationAuth ? { useDestinationAuth: true } : {}), ...(request.replaceCorePin ? { replaceCorePin: true } : {}), ...(request.allowRunningPi ? { allowRunningPi: true } : {}),
       ...(request.selectionDigest ? { selectionDigest: request.selectionDigest } : {}),
       ...(request.firstBoxContext ? { firstBoxContext: request.firstBoxContext } : {}),
       ...(request.peerOverrides ? { peerOverrides: { ...request.peerOverrides } } : {}) } };
@@ -119,27 +120,40 @@ async function packInstalled(root: string, destination: string): Promise<string>
   if (!Array.isArray(result) || result.length !== 1 || typeof result[0]?.filename !== "string" || posix.basename(result[0].filename) !== result[0].filename) throw new Error("release-pack-failed");
   return join(destination, result[0].filename);
 }
-export async function stageProvisionRelease(input: { root: string; operationId: string; release?: string; maximum: number; bundleUrl?: URL }): Promise<{ file: string; sha256: string }> {
+function archivePiPin(bytes: Buffer, expected: string): string {
+  // Read only the CLI entry from the same bytes whose digest is sent to the box.
+  const entry = spawnSync("tar", ["-xOzf", "-", "package/dist/roam/cli-main.mjs"],
+    { input: bytes, encoding: "utf8", timeout: 15_000, maxBuffer: 16 * 1024 * 1024 });
+  const pi = entry.status === 0 ? readEmbeddedBoxPiPin(entry.stdout) : null;
+  if (pi === null) throw new Error("release-archive-pi-pin-missing");
+  if (pi !== expected) throw new Error("release-archive-pi-pin-mismatch");
+  return pi;
+}
+
+type StagedProvisionRelease = { file: string; sha256: string; pi?: string };
+export async function stageProvisionRelease(input: { root: string; operationId: string; release?: string; maximum: number;
+  bundleUrl?: URL; expectedPiPin?: string }): Promise<StagedProvisionRelease> {
   if (!validProvisionOperationId(input.operationId)) throw new Error("invalid-provision-operation");
   const base = join(input.root, "roam", "provision-source"), directory = join(base, input.operationId), file = join(directory, "release.tgz");
   assertTestConfigPath(file); await privateDirectory(base); await privateDirectory(directory);
   const existing = readPrivateBytes(directory, "release.tgz", input.maximum);
-  if (existing && !input.release) return { file, sha256: createHash("sha256").update(existing).digest("hex") };
+  if (existing && !input.release) return { file, sha256: createHash("sha256").update(existing).digest("hex"),
+    ...(input.expectedPiPin ? { pi: archivePiPin(existing, input.expectedPiPin) } : {}) };
   const work = await mkdtemp(join(directory, "pack-"));
   try {
     const source = input.release ?? await packInstalled(installedRoot(input.bundleUrl ?? new URL(import.meta.url)), work);
     const pinned = await pinProvisionRelease(source, input.maximum);
-    if (existing) {
-      if (!existing.equals(pinned.bytes)) throw new Error("release-arguments-changed");
-      return { file, sha256: pinned.sha256 };
-    }
+    if (existing && !existing.equals(pinned.bytes)) throw new Error("release-arguments-changed");
+    const result = { file, sha256: pinned.sha256,
+      ...(input.release && input.expectedPiPin ? { pi: archivePiPin(pinned.bytes, input.expectedPiPin) } : {}) };
+    if (existing) return result;
     const temporary = join(work, "release.tgz"), fd = await open(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
     try { await fd.writeFile(pinned.bytes); await fd.sync(); } finally { await fd.close(); }
     try { await link(temporary, file); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST" || !readPrivateBytes(directory, "release.tgz", input.maximum)?.equals(pinned.bytes)) throw new Error("release-arguments-changed"); }
     await unlink(temporary); const parent = await open(directory, constants.O_RDONLY | constants.O_DIRECTORY);
     try { await parent.sync(); } finally { await parent.close(); }
-    return { file, sha256: pinned.sha256 };
+    return result;
   } finally { await rm(work, { recursive: true, force: true }); }
 }
 async function removeProvisionSource(root: string, operationId: string): Promise<void> {
@@ -164,6 +178,9 @@ function reportLegacyPairRefusal(reason: string, err: (text: string) => void): v
 function reportPermissionTightening(count: number | null, out: (text: string) => void): void {
   out(count === null ? "Installer permission tightenings: unavailable for this saved operation.\n"
     : `Installer permission tightenings: ${count === MAX_PERMISSION_TIGHTENINGS ? "at least " : ""}${count} entries.\n`);
+}
+function reportPiInUse(target: string, err: (text: string) => void): void {
+  err(`pi-in-use: Disable roaming on ${safe(target)} with spider roam disable, close its pi sessions, and rerun with a new operation ID.\n`);
 }
 function reportDestinationEnable(target: string, out: (text: string) => void): void {
   out(`Run spider roam enable locally on ${safe(target)} when the box is ready to host.\n`);
@@ -206,7 +223,7 @@ function reportEnrollmentRecovery(root: string, saved: EnrollmentReservation, re
   }
 }
 export interface ProvisionCliRequest extends OrdinaryPeerOverrides { root: string; target: string; release?: string; yes: boolean; consent: string | null; operationId?: string;
-  skills?: readonly string[]; consentedProviders?: readonly string[]; noSettings?: boolean; useDestinationAuth?: boolean; replaceCorePin?: boolean; enroll?: EnrollmentPaths; abandon?: true }
+  skills?: readonly string[]; consentedProviders?: readonly string[]; noSettings?: boolean; useDestinationAuth?: boolean; replaceCorePin?: boolean; allowRunningPi?: true; enroll?: EnrollmentPaths; abandon?: true }
 export interface ProvisionCliIO { out(text: string): void; err(text: string): void }
 export interface ProvisionCliOptions { bundleUrl?: URL; tty?: boolean; ask?(text: string): Promise<string> }
 
@@ -369,7 +386,7 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
   try {
     const paths = input.enroll && parseEnrollmentPaths(input.enroll);
     if ((input.enroll || input.abandon) && (!validEnrollmentAlias(input.target) || input.skills?.length || input.consentedProviders?.length ||
-          input.noSettings || input.replaceCorePin || input.consent !== null || hasOverrides) ||
+          input.noSettings || input.replaceCorePin || input.allowRunningPi || input.consent !== null || hasOverrides) ||
         node !== undefined && !validProvisionPath(node) || coreUnit !== undefined && !validProvisionCoreUnit(coreUnit) ||
         input.enroll && (!paths || !input.useDestinationAuth || input.release !== undefined && !validProvisionPath(input.release) ||
           input.operationId !== undefined && !validProvisionOperationId(input.operationId)) ||
@@ -411,6 +428,8 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
       : reason === "provision-revocations-unverified" ? "Cannot verify peer revocations. Inspect roam/journal.db."
       : reason === "provision-enrollment-replay-unverified" ? "Cannot verify the saved enrollment result. Inspect roam/journal.db."
       : reason === "provision-enroll-requires-enabled-hub" ? "Enable roaming on the Mac hub before enrolling a box."
+      : reason === "release-archive-pi-pin-missing" ? "The selected archive has no exact pi pin in its roam bundle. Choose a matching release."
+      : reason === "release-archive-pi-pin-mismatch" ? "The selected archive's pi pin differs from the running build. Use the matching Spider build or choose a matching release."
       : reason === "provision-requires-hub" ? "Run this command on the Mac hub."
       : reason === "provision-peer-not-managed" ? "Use --node or --core-unit here only for an enrolled box." : undefined;
     io.err(`${reason}.${detail ? ` ${detail}` : ""}\n`);
@@ -506,9 +525,10 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
     const tty = options.tty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY);
     if (!tty && !(input.yes && (input.useDestinationAuth || input.consent === "copilot-auth"))) throw new Error("provision-consent-required");
     // Rollup embeds only the pin. The manifest branch is for unbundled source.
-    const pi = import.meta.spiderBoxPiPin !== undefined ? import.meta.spiderBoxPiPin
-      : manifest.devDependencies?.["@earendil-works/pi-coding-agent"];
-    if (!isExactPiVersion(pi)) throw new Error("release-pi-pin-invalid");
+    const boxPiPin = import.meta.spiderBoxPiPin;
+    const runningPi = boxPiPin === undefined ? manifest.devDependencies?.["@earendil-works/pi-coding-agent"]
+      : boxPiPin.slice("spider-box-pi-pin:".length);
+    if (!isExactPiVersion(runningPi)) throw new Error("release-pi-pin-invalid");
     let enrollment: EnrollmentReservation | undefined, herdr: ReturnType<typeof loadHerdrConfig> | undefined;
     if (paths) {
       herdr = loadHerdrConfig(input.root);
@@ -580,8 +600,9 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
         replay && (done?.code !== 0 || done.operationId !== installOperationId || !isProvisionSuccessReason(done.reason) ||
         !done.value || typeof done.value !== "object" || Array.isArray(done.value) || typeof done.value.hostingReady !== "boolean" ||
         done.value.permissionTightenings != null && !isPermissionTighteningCount(done.value.permissionTightenings))) throw new Error("invalid-journal-result");
-    const pinned = savedRequest ? { file: join(input.root, "roam", "provision-source", operationId, "release.tgz"), sha256: savedRequest.releaseHash as string }
-      : await stageProvisionRelease({ root: input.root, operationId, release: input.release, maximum: config.limits.agentBytes, bundleUrl: options.bundleUrl });
+    const pinned: StagedProvisionRelease = savedRequest ? { file: join(input.root, "roam", "provision-source", operationId, "release.tgz"), sha256: savedRequest.releaseHash as string }
+      : await stageProvisionRelease({ root: input.root, operationId, release: input.release, maximum: config.limits.agentBytes, bundleUrl: options.bundleUrl, expectedPiPin: runningPi });
+    const pi = pinned.pi ?? runningPi;
     if (savedRequest) await checkSuppliedRelease(pinned.sha256, config.limits.agentBytes);
     const npmPrefix = enrollment?.paths.npmPrefix ?? posix.dirname(posix.dirname(configured!.pi));
     if (configured && !enrollment && configured.pi !== posix.join(npmPrefix, "bin", "pi")) throw new Error("provision-destination-unavailable");
@@ -608,7 +629,7 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
     const files = [...(size === undefined ? [] : [{ path: "auth.json", size, mode: 0o600 }]), ...selectedFiles];
     io.out(`Operation: ${operationId}\nRelease SHA-256: ${pinned.sha256}\n`);
     for (const file of files) io.out(`Selected ${safe(file.path)}: ${file.size} bytes, mode ${file.mode.toString(8)}. Destination: ${safe(posix.join(agentDir, file.path))}\n`);
-    const request: ConsentRequest = { operationId, target: peer.alias, machineId: peer.machineId, hubMachineId: config.machineId, files, releaseHash: pinned.sha256, providers, selectionDigest, useDestinationAuth: input.useDestinationAuth, replaceCorePin: input.replaceCorePin,
+    const request: ConsentRequest = { operationId, target: peer.alias, machineId: peer.machineId, hubMachineId: config.machineId, files, releaseHash: pinned.sha256, providers, selectionDigest, useDestinationAuth: input.useDestinationAuth, replaceCorePin: input.replaceCorePin, allowRunningPi: input.allowRunningPi,
       ...(enrollment ? { firstBoxContext: contextDigest } : {}), ...(hasOverrides ? { peerOverrides: overrides } : {}) };
     // An abandon can win before consent, including before either row begins.
     // Check the reservation and begin under the same short lock as abandon.
@@ -646,6 +667,7 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
           !isProvisionFailureReason(saved.reason)) throw new Error("invalid-journal-result");
       await removeProvisionSource(input.root, operationId);
       if (saved.reason === "consent-refused") reportDeclinedProvision(enrollment, io.err);
+      else if (saved.reason === "pi-in-use") reportPiInUse(peer.alias, io.err);
       else if (enrollment && saved.reason !== "legacy-pair-present") {
         io.err(`${saved.reason}.\n`);
         reportFreshEnrollment(enrollment, io.err);
@@ -704,7 +726,7 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
     const result = enrollment ? await installFreshPeer({ reservation: enrollment, releaseHash: pinned.sha256,
       expectedFiles: selectedFiles, expectedSelectionDigest: selectionDigest }, ports)
       : await provision({ operation: { id: installOperationId, kind: "provision", machineId: peer.machineId, expectedEpoch: null, args: {} },
-      peer, selected, replaceCorePin: input.replaceCorePin, includeAuth: !input.useDestinationAuth, requireDestinationAuth: input.useDestinationAuth, confirmedProviders: providers, expectedAuthBytes: size, expectedFiles: selectedFiles, expectedSelectionDigest: selectionDigest }, ports);
+      peer, selected, replaceCorePin: input.replaceCorePin, allowRunningPi: input.allowRunningPi, includeAuth: !input.useDestinationAuth, requireDestinationAuth: input.useDestinationAuth, confirmedProviders: providers, expectedAuthBytes: size, expectedFiles: selectedFiles, expectedSelectionDigest: selectionDigest }, ports);
     const lostReservation = savedEnrollment && result.code !== 0 && configurationEvidence(() =>
       !equal(openPeerReservations(input.root).get(alias), savedEnrollment));
     if (lostReservation) throw new Error("provision-enrollment-conflict");
@@ -724,6 +746,7 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
       io.err(`Then run ${retry} on the hub with the same authentication options.\n`);
       reportDestinationEnable(peer.alias, io.err);
     }
+    if (result.reason === "pi-in-use") reportPiInUse(peer.alias, io.err);
     if (result.reason === "core-pin-check-unavailable") io.err("Cannot inspect the hub configuration or global store. Run spider roam doctor on the hub before retrying.\n");
     if (result.reason === "legacy-pair-present" || result.reason === "legacy-pair-unverified" || result.reason.startsWith("legacy-pair-unverified-")) reportLegacyPairRefusal(result.reason, io.err);
     if (result.reason === "destination-permissions-unsafe" && result.repairCommand) {

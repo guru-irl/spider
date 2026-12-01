@@ -179,13 +179,16 @@ it.each([
   const scoped = "PI_CODING_AGENT_DIR=" + f.agentDir;
   f.launchState.workerPrelude = `{
     const list = paFs.readdirSync, read = paFs.readFileSync;
-    paFs.readdirSync = function(path) { return path === '/proc' ? ['21', '22', '23', '24', '25', 'sys'] : list.apply(this, arguments); };
+    paFs.readdirSync = function(path) { return path === '/proc' ? ['21', '22', '23', '24', '25', '26', 'sys'] : list.apply(this, arguments); };
     paFs.readFileSync = function(path) {
       if (path === '/proc/21/environ') return Buffer.from(${JSON.stringify((running ? scoped : scoped + "-other") + "\0X=1\0")});
       if (path === '/proc/22/environ') return Buffer.from(${JSON.stringify("PI_CODING_AGENT_DIR=/other/agent\0")});
       if (path === '/proc/23/environ') throw Object.assign(new Error('unreadable'), {code:'EACCES'});
       if (path === '/proc/24/environ') throw Object.assign(new Error('gone'), {code:'ENOENT'});
       if (path === '/proc/25/environ') return Buffer.alloc(0);
+      if (path === '/proc/26/environ') return Buffer.from(${JSON.stringify(scoped + "\0")});
+      if (path === '/proc/26/cmdline') return Buffer.from(${JSON.stringify([f.peer.node,
+        join(f.releaseRoot, "dist/intercom/broker.mjs"), ""].join("\0"))});
       return read.apply(this, arguments);
     };
     paSync();
@@ -212,6 +215,21 @@ it.each([
   else expect(usage).toHaveBeenCalledExactlyOnceWith({ running, roamingEnabled: enabled, skipped: 3 });
 }, 10_000);
 
+it("does not accept an override boolean in a path field of the release request", () => {
+  const f = fixture();
+  const request = { ...f.peer, operationId: f.options.operationId, home: f.home, npmPrefix: f.npmPrefix,
+    supervisor: f.destination.supervisor, sha256: f.input.sha256, piVersion: f.input.pi, pi: true };
+  expect(() => releaseRequestDigest(JSON.parse(JSON.stringify(request)))).toThrow("Invalid release arguments");
+});
+
+it("fences an override change at the box even after the installer receipt is finished", async () => {
+  const f = fixture(); releaseNpm(f);
+  const adapter = create!(f.options);
+  await expect(adapter.installRelease(f.peer, { ...f.input, allowRunningPi: true })).resolves.toMatchObject({ pi: f.peer.pi });
+  await expect(adapter.installRelease(f.peer, f.input)).rejects.toMatchObject({ code: "release-arguments-changed" });
+  expect(f.launches).toHaveLength(1);
+});
+
 it("upgrades an existing global pi without changing its path or reusing its old release receipt", async () => {
   const f = fixture(), log = releaseNpm(f);
   await create!(f.options).installRelease(f.peer, f.input);
@@ -231,7 +249,7 @@ it("upgrades an existing global pi without changing its path or reusing its old 
   await next.cleanupSecrets(peer);
   releaseNpm(f, false, undefined, "2.3.4");
   const input = { ...f.input, bytes, sha256, pi: "2.3.4" };
-  const installed = { pi: peer.pi, cli, supervisor };
+  const installed = { pi: peer.pi, cli, supervisor, piChanged: true };
   await expect(next.installRelease(peer, input)).resolves.toEqual(installed);
   await expect(next.installRelease(peer, input)).resolves.toEqual(installed);
   const commands = readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line).args as string[]);

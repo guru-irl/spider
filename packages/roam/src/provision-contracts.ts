@@ -1,5 +1,5 @@
 import type { Diagnostic, Journal, Limits, Operation, Outcome, Peer, Transport } from "./contracts";
-import type { ReleaseReason } from "./release-receipt";
+import type { InstalledRelease, PiUsage, ReleaseReason } from "./release-receipt";
 import type { AuthPorts } from "./auth";
 import type { SelectedFile, SelectedFileMetadata, SettingsDestinationPreview, SettingsKeyDigest, AgentPrivateModeRepair } from "./selected-files";
 import type { IntercomReadiness } from "./intercom-readiness";
@@ -65,7 +65,7 @@ export function isProvisionSuccessReason(value: unknown): value is ProvisionSucc
 }
 const provisionFailureReasons = ["consent-refused", "legacy-pair-present", "installer-interrupted", "release-abandoned",
   "release-install-failed", "command-failed", "npm-not-found", "npm-install-failed", "release-hash-mismatch", "incomplete-release",
-  "pi-version-mismatch"] as const satisfies readonly ProvisionFailureReason[];
+  "pi-version-mismatch", "pi-in-use"] as const satisfies readonly ProvisionFailureReason[];
 export function isProvisionFailureReason(value: unknown): value is ProvisionFailureReason {
   return typeof value === "string" && (provisionFailureReasons as readonly string[]).includes(value);
 }
@@ -75,7 +75,7 @@ export const provisionDisposition: unique symbol = Symbol("provisionDisposition"
 export type ProvisionInstallOutcome = Outcome<ProvisionResult> & { readonly [provisionDisposition]?: "terminal" | "pending" };
 export type ProvisionRequest = {
   operation: Operation; peer: Peer; selected: readonly string[]; includeAuth: boolean; requireDestinationAuth?: boolean; confirmedProviders: readonly string[];
-  expectedAuthBytes?: number; expectedFiles?: readonly SelectedFileMetadata[]; expectedSelectionDigest?: string; replaceCorePin?: boolean;
+  expectedAuthBytes?: number; expectedFiles?: readonly SelectedFileMetadata[]; expectedSelectionDigest?: string; replaceCorePin?: boolean; allowRunningPi?: true;
 };
 export interface ProvisionVerification extends IntercomReadiness {
   corePin: import("./enrollment").CorePinStatus;
@@ -214,8 +214,8 @@ export interface ProvisionPorts extends DoctorPorts {
     enroll(peer: Peer, hubMachineId: string, coreUnit: string, replaceCorePin?: boolean): Promise<import("./enrollment").CorePinReplacement | void>;
     setEnabled(peer: Peer, hubMachineId: string, enabled: boolean): Promise<void>;
     cleanupSecrets(peer: Peer): Promise<void>;
-    installRelease(peer: Peer, input: { bytes: Buffer; sha256: string; npmPrefix: string; globalRoot: string; pi: string; intercom: "spider-owned" }):
-      Promise<{ pi: string; cli: string; supervisor: string }>;
+    installRelease(peer: Peer, input: { bytes: Buffer; sha256: string; npmPrefix: string; globalRoot: string; pi: string; intercom: "spider-owned";
+      allowRunningPi?: true; reportPiUsage?: (usage: PiUsage) => Promise<void> | void }): Promise<InstalledRelease>;
     installFiles(peer: Peer, files: readonly SelectedFile[], expectedSettingsFingerprint?: string): Promise<void>;
     /** Credential file staging is removed on success and failure. */
     installCredentialFiles(peer: Peer, files: readonly SelectedFile[], providers: readonly string[], expectedSettingsFingerprint?: string): Promise<void>;

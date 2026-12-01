@@ -97,7 +97,7 @@ function parseRemoval(alias: string | undefined, flags: readonly string[]): Extr
 }
 const enrollmentFlags = ["--node", "--hc", "--box-root", "--npm-prefix", "--agent-dir", "--core-unit"];
 const copyFlags = ["--skill", "--consent-provider", "--no-settings", "--consent"];
-const provisionSwitches = new Set(["--yes", "--replace-core-pin", "--use-destination-auth", "--no-settings", "--enroll", "--abandon"]);
+const provisionSwitches = new Set(["--yes", "--replace-core-pin", "--allow-running-pi", "--use-destination-auth", "--no-settings", "--enroll", "--abandon"]);
 const provisionValues = new Set(["--release", "--operation-id", "--consent", "--skill", "--consent-provider", ...enrollmentFlags]);
 
 export function parseProvisionOptions(target: string, args: readonly string[]): Omit<ProvisionCliRequest, "root"> | null {
@@ -118,7 +118,8 @@ export function parseProvisionOptions(target: string, args: readonly string[]): 
   const release = values.get("--release"), operationId = values.get("--operation-id");
   if (release !== undefined && !isAbsolute(release)) return null;
   const input = { target, release, operationId, yes: seen.has("--yes"), consent: values.get("--consent") ?? null, skills, consentedProviders,
-    noSettings: seen.has("--no-settings"), useDestinationAuth: seen.has("--use-destination-auth"), replaceCorePin: seen.has("--replace-core-pin") };
+    noSettings: seen.has("--no-settings"), useDestinationAuth: seen.has("--use-destination-auth"), replaceCorePin: seen.has("--replace-core-pin"),
+    ...(seen.has("--allow-running-pi") ? { allowRunningPi: true as const } : {}) };
   if (seen.has("--abandon")) return seen.has("--enroll") && seen.size === 2 && validEnrollmentAlias(target) ? { ...input, abandon: true } : null;
   const node = values.get("--node"), core = values.get("--hc"), globalRoot = values.get("--box-root"), npmPrefix = values.get("--npm-prefix");
   const agentDir = values.get("--agent-dir"), coreUnit = values.get("--core-unit");
@@ -127,7 +128,7 @@ export function parseProvisionOptions(target: string, args: readonly string[]): 
     if (["--hc", "--box-root", "--npm-prefix", "--agent-dir"].some(flag => seen.has(flag))) return null;
     return { ...input, ...(node === undefined ? {} : { node }), ...(coreUnit === undefined ? {} : { coreUnit }) };
   }
-  if (!validEnrollmentAlias(target) || !input.useDestinationAuth || copyFlags.some(flag => seen.has(flag)) || input.replaceCorePin ||
+  if (!validEnrollmentAlias(target) || !input.useDestinationAuth || copyFlags.some(flag => seen.has(flag)) || input.replaceCorePin || input.allowRunningPi ||
       release !== undefined && !validProvisionPath(release) || operationId !== undefined && !validProvisionOperationId(operationId)) return null;
   if (!node || !core || !globalRoot || !npmPrefix || !agentDir) return null;
   return { ...input, enroll: { node, core, globalRoot, npmPrefix, agentDir, ...(coreUnit === undefined ? {} : { coreUnit }) } };

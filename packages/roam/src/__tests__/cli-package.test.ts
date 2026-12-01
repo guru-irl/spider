@@ -173,8 +173,11 @@ it("does not leak secret-bearing values in config diagnostics", () => {
 function strictRoamBundle(): { root: string; directory: string } {
   const root = fixture(), directory = join(root, "dist/roam");
   mkdirSync(directory, { recursive: true });
+  cpSync(resolve("package.json"), join(root, "package.json"));
+  const pin = JSON.parse(readFileSync(join(root, "package.json"), "utf8")).devDependencies["@earendil-works/pi-coding-agent"];
   for (const mode of Object.keys(roamEntries)) {
-    const body = mode === "cli" ? 'import("./intercom-helper.mjs"); import("./cli-main.mjs");' : "export {};";
+    const body = mode === "cli" ? 'import("./intercom-helper.mjs"); import("./cli-main.mjs");'
+      : mode === "cli-main" ? `const runningPi = ${JSON.stringify(`spider-box-pi-pin:${pin}`)}.slice(18);` : "export {};";
     writeFileSync(join(directory, `${mode}.mjs`), `#!/usr/bin/env node\n${body}\n`);
   }
   return { root, directory };

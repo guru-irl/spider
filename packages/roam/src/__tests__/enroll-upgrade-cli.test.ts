@@ -75,6 +75,7 @@ it.each([["--help"], ["roam", "--help"]])("help %j shows the public names but no
   expect(await main(args, { out: text => output += text, err: text => errors += text })).toBe(0);
   expect(output).toContain("spider roam enroll <alias>");
   expect(output).toContain("spider roam upgrade <machine>");
+  expect(output).toContain("[--allow-running-pi]");
   expect(output).not.toMatch(/\bprovision\b/);
   expect(output).not.toContain("--enroll");
   expect(errors).toBe("");

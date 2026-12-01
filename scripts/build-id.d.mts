@@ -13,3 +13,6 @@ export function captureBuildId(options: {
 }): BuildIdentity;
 export function formatBuildId(identity: BuildMarker): string;
 export function parseBuildId(text: string): BuildMarker | null;
+
+export function isExactBoxPiPin(value: unknown): value is string;
+export function readEmbeddedBoxPiPin(code: string): string | null;

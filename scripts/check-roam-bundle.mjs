@@ -2,6 +2,7 @@ import { lstatSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { builtinModules } from "node:module";
 import ts from "typescript";
+import { readEmbeddedBoxPiPin } from "./build-id.mjs";
 import roamEntries from "./roam-entries.json" with { type: "json" };
 
 const current = Object.keys(roamEntries).map(mode => `${mode}.mjs`).sort();
@@ -61,6 +62,13 @@ export function assertRoamBundle(root, options = {}) {
     const code = readFileSync(path, "utf8");
     if (!code.startsWith("#!/usr/bin/env node\n")) throw new Error(`invalid roaming entry: ${path}`);
     checkImports(code, path);
+    if (entry === "cli-main.mjs" && options.requireHelper) {
+      const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+      const pin = readEmbeddedBoxPiPin(code);
+      if (pin === null || pin !== manifest.devDependencies?.["@earendil-works/pi-coding-agent"]) {
+        throw new Error(`Roam bundle pi pin must match the exact manifest pin: ${path}`);
+      }
+    }
     if (entry === "intercom-helper.mjs") checkHelper(code, path);
     if (entry === "cli.mjs" && entries === current && (!code.includes('import("./intercom-helper.mjs")') || !code.includes('import("./cli-main.mjs")') || /better-sqlite3|sqlite-vec/i.test(code))) {
       throw new Error(`invalid roaming helper dispatcher: ${path}`);

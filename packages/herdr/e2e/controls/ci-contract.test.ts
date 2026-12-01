@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join, matchesGlob, relative, resolve } from 'node:path';
@@ -26,7 +26,12 @@ describe('package installation contract', () => {
       job.steps?.some(step => step.run?.split('\n').some(line =>
         !line.trimStart().startsWith('#') && /\bnpm ci\b/.test(line) && !line.includes('--ignore-scripts')))));
     expect(installing).toEqual(expect.arrayContaining(['ci', 'herdr-stories', 'test-files']));
-    for (const name of installing) expect(workflow(name).env?.ONNXRUNTIME_NODE_INSTALL, name).toBe('skip');
+    for (const name of installing) {
+      const env = workflow(name).env;
+      expect(env?.ONNXRUNTIME_NODE_INSTALL, name).toBe('skip');
+      expect(env?.NPM_CONFIG_AUDIT, name).toBe('false');
+      expect(env?.NPM_CONFIG_FUND, name).toBe('false');
+    }
   });
 });
 
@@ -268,6 +273,38 @@ describe('headless story matrix', () => {
       expect(readFileSync(capture, 'utf8')).toBe('1040000\n');
       expect(shell(setup.run!, { SHORT_DEADLINE: '101' }).status).not.toBe(0);
       expect(story.env?.STEP_MINUTES).toBe('${{ matrix.timeout }}');
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('preserves npm logs after a failed story install', () => {
+    const job = workflow('herdr-stories').jobs.prepare!;
+    const install = step(job, 'Install and build');
+    const log = step(job, 'Show npm log after a failed install');
+    expect(install.id).toBe('install');
+    expect(typeof job['timeout-minutes']).toBe('number');
+    expect(typeof install['timeout-minutes']).toBe('number');
+    expect(install['timeout-minutes'] as number).toBeLessThanOrEqual((job['timeout-minutes'] as number) - 2);
+    expect(job.steps.indexOf(log)).toBe(job.steps.indexOf(install) + 1);
+    expect(log.if).toBe("${{ always() && steps.install.outcome != 'success' && steps.install.outcome != 'skipped' }}");
+
+    const root = mkdtempSync(join(process.cwd(), '.spider/scratch/npm-log-'));
+    try {
+      const bin = join(root, 'bin'), cache = join(root, 'cache with spaces'), logs = join(cache, '_logs');
+      mkdirSync(bin); mkdirSync(logs, { recursive: true });
+      writeFileSync(join(bin, 'npm'), '#!/bin/sh\nprintf "%s\\n" "$CACHE"\n', { mode: 0o700 });
+      const run = () => spawnSync('bash', ['-e', '-o', 'pipefail', '-c', log.run!], {
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, CACHE: cache }, encoding: 'utf8',
+      });
+      const empty = run();
+      expect(empty.status, empty.stderr).toBe(0);
+      expect(empty.stdout).toMatch(/no .*log/i);
+      const older = join(logs, 'z-debug-0.log'), newer = join(logs, 'a-debug-0.log');
+      writeFileSync(older, 'old log\n');
+      writeFileSync(newer, Array.from({ length: 105 }, (_, index) => `line ${index + 1}`).join('\n') + '\n');
+      utimesSync(older, 1000, 1000); utimesSync(newer, 2000, 2000);
+      const result = run();
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).toBe(Array.from({ length: 100 }, (_, index) => `line ${index + 6}`).join('\n') + '\n');
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 

@@ -1,7 +1,7 @@
 // packages/db-core/src/__tests__/registry.test.ts
 import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, symlinkSync, writeFileSync, rmSync, existsSync, statSync } from "node:fs";
+import { chmodSync, mkdirSync, symlinkSync, writeFileSync, rmSync, existsSync, statSync, renameSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { resolveProject, registerProject, openGlobal, openGlobalReadOnly, openProject, openDbAt, openProjectByPath, setGlobalDbPathForTests } from "../registry";
 import { SCHEMA_VERSION } from "../migrate";
@@ -12,6 +12,65 @@ beforeEach(() => setGlobalDbPathForTests(scratchDbPath("global-registry")));
 afterEach(() => { setGlobalDbPathForTests(null); cleanupScratch(); });
 
 describe("projects registry", () => {
+  const insertBinding = (db: ReturnType<typeof openGlobal>, id: string) =>
+    db.prepare("INSERT INTO session_bindings (session_id, worktree_root, bound_at) VALUES (?, ?, ?)").run(id, `/work/${id}`, 1);
+  const bindingCount = (db: ReturnType<typeof openGlobal>, id: string) =>
+    db.prepare("SELECT count(*) FROM session_bindings WHERE session_id=?").pluck().get(id);
+  const removeDatabase = (file: string) => {
+    for (const suffix of ["", "-wal", "-shm"]) rmSync(file + suffix, { force: true });
+  };
+
+  it("recreates a deleted registry without closing an existing holder", () => {
+    const before = new Set(process.listeners("exit"));
+    const old = openGlobal();
+    const file = old.raw.name;
+    insertBinding(old, "old");
+    const oldExit = process.listeners("exit").find(listener => !before.has(listener))!;
+    removeDatabase(file);
+    const current = openGlobal();
+    insertBinding(current, "new");
+    const snapshot = openGlobalReadOnly()!;
+    try {
+      expect(bindingCount(snapshot, "new")).toBe(1);
+      expect(bindingCount(old, "old")).toBe(1);
+    } finally { snapshot.close(); }
+    oldExit(0);
+    expect(openGlobal().raw).toBe(current.raw);
+  });
+
+  it("uses a registry recreated by another process", () => {
+    const old = openGlobal();
+    const file = old.raw.name;
+    insertBinding(old, "old");
+    removeDatabase(file);
+    execFileSync(process.execPath, ["-e", "const Database = require('better-sqlite3'); new Database(process.argv[1]).close()", file], { cwd: process.cwd() });
+    const current = openGlobal();
+    insertBinding(current, "new");
+    const snapshot = openGlobalReadOnly()!;
+    try {
+      expect(bindingCount(snapshot, "new")).toBe(1);
+      expect(bindingCount(old, "old")).toBe(1);
+    } finally { snapshot.close(); }
+  });
+
+  it("writes to the registry replaced by rename and keeps the old holder readable", () => {
+    const old = openGlobal();
+    const file = old.raw.name;
+    insertBinding(old, "old");
+    const replacement = scratchDbPath("registry-replacement");
+    const fresh = openDbAt(replacement, "global");
+    fresh.close();
+    for (const suffix of ["-wal", "-shm"]) rmSync(file + suffix, { force: true });
+    renameSync(replacement, file);
+    const current = openGlobal();
+    insertBinding(current, "new");
+    const snapshot = openGlobalReadOnly()!;
+    try {
+      expect(bindingCount(snapshot, "new")).toBe(1);
+      expect(bindingCount(snapshot, "old")).toBe(0);
+      expect(bindingCount(old, "old")).toBe(1);
+    } finally { snapshot.close(); }
+  });
   it("leaves checkpointing to SQLite when another global connection is open", () => {
     const writable = openGlobal();
     const file = writable.raw.name;

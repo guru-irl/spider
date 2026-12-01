@@ -1,7 +1,7 @@
 // packages/db-core/src/__tests__/registry.test.ts
 import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, symlinkSync, writeFileSync, rmSync, existsSync, statSync } from "node:fs";
+import { chmodSync, mkdirSync, symlinkSync, writeFileSync, rmSync, existsSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { resolveProject, registerProject, openGlobal, openGlobalReadOnly, openProject, openDbAt, openProjectByPath, setGlobalDbPathForTests } from "../registry";
 import { SCHEMA_VERSION } from "../migrate";
@@ -94,6 +94,22 @@ describe("projects registry", () => {
       other.close();
       current.close();
     }
+  });
+
+  it.each([
+    ["read-only snapshot", openGlobalReadOnly],
+    ["writer", openGlobal],
+  ] as const)("refuses a new %s after access to the registry is revoked", (_kind, open) => {
+    const writer = openGlobal();
+    const file = writer.raw.name;
+    const reader = openGlobalReadOnly()!;
+    try { reader.prepare("SELECT count(*) FROM projects").get(); } finally { reader.close(); }
+    writer.close();
+    const mode = statSync(file).mode & 0o777;
+    chmodSync(file, 0o000);
+    try {
+      expect(() => open()?.close()).toThrow();
+    } finally { chmodSync(file, mode); }
   });
 
   it("keys a git repo on worktree root and upserts the registry", () => {

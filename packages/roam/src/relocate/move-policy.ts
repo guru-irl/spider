@@ -1,0 +1,156 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Gurupungav Narayanan
+import { constants, closeSync, fstatSync, lstatSync, openSync, readFileSync, realpathSync, statfsSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { spawn } from 'node:child_process';
+import { foldName, MoveRefusal, parseLogicalPath, type FolderIdentity, type LogicalPath } from './logical-path.js';
+
+export type ApprovedParent = FolderIdentity & { namePattern: string };
+export type OverrideMatch = { repoKey: string } | { hubAnchor: LogicalPath };
+export type OverrideRule = { match: OverrideMatch; referenceClone: FolderIdentity; worktreeParent: FolderIdentity; removeWorktree: readonly [string, ...string[]] };
+export type MovePolicyV1 = { version: 1; approvedParents: readonly ApprovedParent[]; protectedEntries: readonly string[]; overrides: readonly OverrideRule[]; requireOverride: readonly OverrideMatch[]; freeBytesFloor: number; blockedWindows: readonly { days: readonly number[]; start: string; end: string; offset: string }[]; installLock?: string };
+
+const missing = () => new MoveRefusal('destination-policy-missing', 'The local move policy is missing, unsafe, or unapproved.');
+function object(value: unknown, required: readonly string[], optional: readonly string[] = []): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw missing();
+  const obj = value as Record<string, unknown>;
+  if (required.some(key => !Object.hasOwn(obj, key)) || Object.keys(obj).some(key => !required.includes(key) && !optional.includes(key))) throw missing();
+  return obj;
+}
+function array(value: unknown): unknown[] { if (!Array.isArray(value)) throw missing(); return value; }
+function underHome(value: unknown, home: string): string {
+  if (typeof value !== 'string' || !isAbsolute(value) || resolve(value) !== value || value.includes('\0')) throw missing();
+  const rel = relative(home, value);
+  if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) throw missing();
+  return value;
+}
+function identity(value: unknown, home: string, extra: readonly string[] = []): FolderIdentity & Record<string, unknown> {
+  const obj = object(value, ['path', 'dev', 'ino', ...extra]);
+  if (typeof obj.dev !== 'string' || !/^(0|[1-9][0-9]*)$/.test(obj.dev) || typeof obj.ino !== 'string' || !/^[1-9][0-9]*$/.test(obj.ino)) throw missing();
+  return { ...obj, path: underHome(obj.path, home), dev: obj.dev, ino: obj.ino };
+}
+function match(value: unknown): OverrideMatch {
+  const obj = object(value, [], ['repoKey', 'hubAnchor']);
+  if (Object.keys(obj).length !== 1) throw missing();
+  if ('repoKey' in obj) {
+    if (typeof obj.repoKey !== 'string' || !/^[A-Za-z0-9._-]{1,255}$/.test(obj.repoKey)) throw missing();
+    return { repoKey: obj.repoKey };
+  }
+  return { hubAnchor: parseLogicalPath(obj.hubAnchor) };
+}
+function uniqueMatches(matches: readonly OverrideMatch[]): void {
+  for (let i = 0; i < matches.length; i++) for (let j = 0; j < i; j++) {
+    const a = matches[i], b = matches[j];
+    if ('repoKey' in a && 'repoKey' in b && a.repoKey === b.repoKey) throw missing();
+    if ('hubAnchor' in a && 'hubAnchor' in b && (a.hubAnchor.every((x, n) => b.hubAnchor[n] === x) || b.hubAnchor.every((x, n) => a.hubAnchor[n] === x))) throw missing();
+  }
+}
+function clock(value: unknown): number {
+  if (typeof value !== 'string' || !/^(?:[01][0-9]|2[0-3]):[0-5][0-9]$/.test(value)) throw missing();
+  return Number(value.slice(0, 2)) * 60 + Number(value.slice(3));
+}
+function offset(value: unknown): number {
+  if (typeof value !== 'string' || !/^[+-](?:[01][0-9]|2[0-3]):[0-5][0-9]$/.test(value)) throw missing();
+  return (value[0] === '-' ? -1 : 1) * clock(value.slice(1));
+}
+function parsePolicy(input: unknown, home: string): MovePolicyV1 {
+  const obj = object(input, ['version', 'approvedParents', 'protectedEntries', 'overrides', 'requireOverride', 'freeBytesFloor', 'blockedWindows'], ['installLock']);
+  if (obj.version !== 1 || !Number.isSafeInteger(obj.freeBytesFloor) || (obj.freeBytesFloor as number) < 0) throw missing();
+  const approvedParents = array(obj.approvedParents).map(item => {
+    const entry = identity(item, home, ['namePattern']);
+    if (typeof entry.namePattern !== 'string' || Buffer.byteLength(entry.namePattern) > 256 || !entry.namePattern) throw missing();
+    try { new RegExp(`^(?:${entry.namePattern})$`, 'u'); } catch { throw missing(); }
+    return { path: entry.path, dev: entry.dev, ino: entry.ino, namePattern: entry.namePattern };
+  });
+  if (new Set(approvedParents.map(p => foldName(p.path))).size !== approvedParents.length) throw missing();
+  const protectedEntries = array(obj.protectedEntries).map(p => underHome(p, home));
+  if (new Set(protectedEntries.map(foldName)).size !== protectedEntries.length) throw missing();
+  const overrides = array(obj.overrides).map(item => {
+    const rule = object(item, ['match', 'referenceClone', 'worktreeParent', 'removeWorktree']);
+    const command = array(rule.removeWorktree);
+    if (!command.length || command.some(a => typeof a !== 'string' || a.includes('\0')) || !isAbsolute(command[0] as string) || resolve(command[0] as string) !== command[0]) throw missing();
+    return { match: match(rule.match), referenceClone: identity(rule.referenceClone, home), worktreeParent: identity(rule.worktreeParent, home), removeWorktree: command as [string, ...string[]] };
+  });
+  const requireOverride = array(obj.requireOverride).map(match);
+  uniqueMatches(overrides.map(r => r.match)); uniqueMatches(requireOverride);
+  const blockedWindows = array(obj.blockedWindows).map(item => {
+    const entry = object(item, ['days', 'start', 'end', 'offset']);
+    const days = array(entry.days);
+    if (days.some(d => !Number.isInteger(d) || (d as number) < 0 || (d as number) > 6) || new Set(days).size !== days.length || clock(entry.start) === clock(entry.end)) throw missing();
+    offset(entry.offset);
+    return { days: days as number[], start: entry.start as string, end: entry.end as string, offset: entry.offset as string };
+  });
+  const installLock = obj.installLock === undefined ? undefined : underHome(obj.installLock, home);
+  if (installLock !== undefined) { const fd = openInstallLock(installLock); closeSync(fd); }
+  return { version: 1, approvedParents, protectedEntries, overrides, requireOverride, freeBytesFloor: obj.freeBytesFloor as number, blockedWindows, ...(installLock === undefined ? {} : { installLock }) };
+}
+function privateFile(file: string): Buffer {
+  const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const st = fstatSync(fd, { bigint: true }); const pathStat = lstatSync(file, { bigint: true });
+    if (!st.isFile() || st.uid !== BigInt(process.getuid!()) || (st.mode & 0o7777n) !== 0o600n || st.size > 1048576n || st.dev !== pathStat.dev || st.ino !== pathStat.ino) throw missing();
+    return readFileSync(fd);
+  } finally { closeSync(fd); }
+}
+export function readMovePolicy(root: string, accountHome: string): { policy: MovePolicyV1; sha256: string } {
+  try {
+    const home = realpathSync(accountHome); const roaming = join(root, 'roam');
+    for (const dir of [root, roaming]) {
+      const st = lstatSync(dir);
+      if (!st.isDirectory() || st.isSymbolicLink() || st.uid !== process.getuid!() || (st.mode & 0o077) !== 0 || realpathSync(dir) !== resolve(dir)) throw missing();
+    }
+    const bytes = privateFile(join(roaming, 'move-policy.json'));
+    const approved = new TextDecoder('utf-8', { fatal: true }).decode(privateFile(join(roaming, 'move-policy.sha256')));
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    if (!/^[0-9a-f]{64}\n$/.test(approved) || approved !== `${sha256}\n`) throw missing();
+    const json = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    return { policy: parsePolicy(JSON.parse(json), home), sha256 };
+  } catch { throw missing(); }
+}
+function isBlocked(policy: MovePolicyV1): boolean {
+  return policy.blockedWindows.some(w => {
+    const now = new Date(Date.now() + offset(w.offset) * 60000); const minute = now.getUTCHours() * 60 + now.getUTCMinutes();
+    const start = clock(w.start), end = clock(w.end), day = now.getUTCDay();
+    return end > start ? w.days.includes(day) && minute >= start && minute < end : (w.days.includes(day) && minute >= start) || (w.days.includes((day + 6) % 7) && minute < end);
+  });
+}
+function openInstallLock(file: string): number {
+  const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const st = fstatSync(fd, { bigint: true }); const named = lstatSync(file, { bigint: true });
+    if (!st.isFile() || st.dev !== named.dev || st.ino !== named.ino || st.uid !== BigInt(process.getuid!()) || realpathSync(file) !== file) throw missing();
+    return fd;
+  } catch (error) { closeSync(fd); throw error; }
+}
+async function withInstallLock<T>(file: string, run: () => Promise<T>): Promise<T> {
+  if (process.platform !== 'linux') throw new MoveRefusal('destination-install-locked', 'The install lock is unavailable.');
+  let fd: number;
+  try { fd = openInstallLock(file); }
+  catch { throw new MoveRefusal('destination-install-locked', 'The install lock is unavailable.'); }
+  const child = spawn('/usr/bin/flock', ['-n', '3', process.execPath, '-e', "process.stdout.write('locked\\n'); process.stdin.resume()"], { stdio: ['pipe', 'pipe', 'ignore', fd] });
+  closeSync(fd);
+  const stdout = child.stdout!; const stdin = child.stdin!;
+  stdin.on('error', () => {});
+  const exited = new Promise<void>(resolveExit => { child.once('error', () => resolveExit()); child.once('close', () => resolveExit()); });
+  try {
+    const locked = await new Promise<boolean>(resolveReady => {
+      stdout.once('data', data => resolveReady(String(data) === 'locked\n'));
+      child.once('error', () => resolveReady(false)); child.once('close', () => resolveReady(false));
+    });
+    if (!locked || child.exitCode !== null) throw new MoveRefusal('destination-install-locked', 'The install lock is unavailable.');
+    return await run();
+  } finally { stdin.end(); await exited; }
+}
+export async function withPolicyWrite<T>(policy: MovePolicyV1, bytes: bigint, target: string, run: () => Promise<T>): Promise<T> {
+  const checkAndRun = async () => {
+    if (isBlocked(policy)) throw new MoveRefusal('destination-window-blocked', 'Moves are blocked at this time.');
+    try {
+      if (bytes < 0n) throw missing();
+      const fs = statfsSync(target, { bigint: true });
+      if (fs.bavail * fs.bsize - bytes < BigInt(policy.freeBytesFloor)) throw missing();
+    } catch { throw new MoveRefusal('destination-space-low', 'The destination has insufficient or unknown free space.'); }
+    return run();
+  };
+  return policy.installLock ? withInstallLock(policy.installLock, checkAndRun) : checkAndRun();
+}

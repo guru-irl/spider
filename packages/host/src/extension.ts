@@ -64,6 +64,7 @@ import { cwdOf, parentModelOf, sessionIdOf } from "./session-context";
 export { cwdOf, sessionIdOf } from "./session-context";
 import { registerContextActions, runImport, runSessionSearch } from "@spider/context";
 import { toToolResult, rethrowWithMessage, repairBlankToolResults } from "./result";
+import { dropOrphanedThinking } from "./drop-orphaned-thinking";
 import { registerStructuredTools, type AdapterTool } from "./structured-results";
 import { piSettingsDoctorLines } from "./pi-settings";
 import { processToolContent } from "./routing/safety";
@@ -1116,12 +1117,15 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     registerGlobalAction(name, ownedHandler, true);
   };
   const agentsUI = registerAgentsUI(pi as any);
-  // Only error results need this backstop: empty successful reads are valid, and rewriting
-  // them makes pi replace the message list, disrupting prompt caching for ordinary sessions.
+  // Avoid replacing unchanged lists, which disrupts prompt caching for ordinary sessions.
   pi.on("context", (event: unknown) => {
     if (!ordinaryWorkAllowed()) return undefined;
-    try { return repairBlankToolResults((event as ContextEvent)?.messages ?? []); }
-    catch { return undefined; }
+    try {
+      const messages = (event as ContextEvent)?.messages ?? [];
+      const repaired = repairBlankToolResults(messages)?.messages ?? messages;
+      const cleaned = dropOrphanedThinking(repaired);
+      return cleaned === messages ? undefined : { messages: cleaned };
+    } catch { return undefined; }
   });
   const organism = new HostOrganismRuntime(getEmbedder, report => {
     const meaningful = report.status === "failed" || report.status === "partial" ||

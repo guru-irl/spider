@@ -3,8 +3,9 @@
 // Add Copilot models absent from the active pi catalog and migrate shadowing
 // entries to modelOverrides without silently dropping differing fields. Existing
 // override keys are preserved; conflicts and unsupported fields stop migration.
-// A dated snapshot permits additions but never migration. Dry-run by default;
-// --write backs up models.json before migration and is idempotent.
+// A dated snapshot permits additions but never migration. Dry-run does not write
+// models.json, but pi may refresh auth.json. --write backs up models.json before
+// migration and is idempotent.
 import { readFileSync, writeFileSync, existsSync, copyFileSync, constants, accessSync, realpathSync, statSync, openSync, closeSync, fchmodSync, renameSync, unlinkSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { delimiter, dirname, join, resolve } from "node:path";
@@ -64,21 +65,22 @@ function readModels() {
 
 async function loadAuth(pi) {
   if (!existsSync(AUTH_PATH)) fail("auth.json not found at " + AUTH_PATH + " — sign in to GitHub Copilot in pi first.");
+  const apiHint = `found pi ${pi.version} at ${pi.root}; use the version pinned in Spider's package.json`;
   let sdk;
   try {
     const entry = createRequire(import.meta.url).resolve(pi.root);
     sdk = await import(pathToFileURL(entry).href);
   } catch {
-    fail("selected pi credential API could not be loaded; use a compatible pi installation.");
+    fail(`selected pi credential API could not be loaded (${apiHint}).`);
   }
   if (typeof sdk.ModelRuntime?.create !== "function" || typeof sdk.readStoredCredential !== "function") {
-    fail("selected pi credential API is unavailable; use a compatible pi installation.");
+    fail(`selected pi credential API is unavailable (${apiHint}).`);
   }
   let token, credential;
   try {
     const runtime = await sdk.ModelRuntime.create({ authPath: AUTH_PATH, modelsPath: null, refreshOnCreate: false });
     if (typeof runtime?.getAuth !== "function" || typeof runtime?.settleCredentialWrites !== "function") {
-      fail("selected pi credential API is unavailable; use a compatible pi installation.");
+      fail(`selected pi credential API is unavailable (${apiHint}).`);
     }
     token = (await runtime.getAuth("github-copilot"))?.auth?.apiKey;
     await runtime.settleCredentialWrites();
@@ -345,7 +347,7 @@ async function main() {
         console.error(`[sync-copilot-models] ${m.id}: conflicting field ${conflict.key}${conflict.names?.length ? ` (${conflict.provider ? "provider keys: " : ""}${conflict.names.join(", ")})` : ""}`);
       }
     }
-    fail("cannot migrate conflicting or unsupported fields; no changes were written.");
+    fail("cannot migrate conflicting or unsupported fields; models.json was not written.");
   }
   console.log(`[sync-copilot-models] usable picker chat models: ${candidates.length}; built-in: ${builtin.size}; already in models.json: ${existing.size}`);
   console.log(`[sync-copilot-models] ${missing.length} to add; ${migrations.length} to migrate.`);
@@ -353,7 +355,7 @@ async function main() {
   const synthed = missing.map(synth);
   for (const e of synthed) console.log(`  + ${e.id.padEnd(28)} api=${e.api} ctx=${e.contextWindow} out=${e.maxTokens} reasoning=${e.reasoning} vision=${e.input.includes("image")}`);
   for (const m of migrations) console.log(`  ~ ${m.id} -> ${previewOverride(m.override)}${m.hasOverride ? " (existing override keys kept)" : ""}`);
-  if (!WRITE) { console.log("[sync-copilot-models] dry-run (no changes). Re-run with --write to apply."); return; }
+  if (!WRITE) { console.log("[sync-copilot-models] dry-run: models.json was not written; pi may have refreshed the Copilot sign-in in auth.json. Re-run with --write to apply."); return; }
   if (migrations.length) {
     const backup = MODELS_PATH + ".bak-" + Date.now();
     copyFileSync(MODELS_PATH, backup, constants.COPYFILE_EXCL);

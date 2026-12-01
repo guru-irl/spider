@@ -3,8 +3,13 @@
 import { afterEach, expect, test, vi } from 'vitest';
 import { mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { openDb, paths } from '@spider/db-core';
+import { buildViteFixture } from '../../../../scripts/test-fixture-build.js';
+import { observeFeedWriter } from '../../../herdr/src/feed/writer.js';
+import { parseFeed } from '../../../herdr/assets/shared/feed.js';
 import { createProductionRoamPresentationPorts, type RoamPresentationPorts } from '../herdr/roam-presentations.js';
 import * as paneSocket from '../../../herdr/src/panes/socket.js';
 import { createPaneRuntime, type PaneRuntime } from '../herdr/pane-runtime.js';
@@ -146,6 +151,52 @@ test.each(['live shell', 'finished terminal', 'missing terminal'] as const)('an 
   expect(await service.request({ version: 1, op: 'snapshot', operationId: 'after-agent-exit' })).toMatchObject({ kind: 'snapshot', presentations: [], rows: [] });
   expect(await runtime.store.read()).toMatchObject({ presentations: [], slots: [], choices: [] });
   expect(await readPrivateJson(join(root, 'herdr', 'panes', 'move-slot-holds.json'))).toBeNull();
+  expect(hc.kill).not.toHaveBeenCalled();
+  expect(hc.rm).not.toHaveBeenCalled();
+});
+
+test('quit before the final feed retires the native agent without removing its live shell', async () => {
+  const { root, runtime, hc } = await fixture();
+  const native = nativeAgent();
+  const sessionId = native.target.sessionId!;
+  const terminal = { ...await hc.identity(), terminalId: native.target.terminalId, address: native.target.address };
+  // Run the writer in another process so the real liveness probe can observe its exit.
+  // Fake only the writer's Herdr Core boundary. It uses real session IPC and feed files.
+  const fakeCore = '\0quit-writer-core';
+  await buildViteFixture({ configFile: false, logLevel: 'silent', ssr: { noExternal: /^@spider\// },
+    plugins: [{ name: 'quit-writer-core', enforce: 'pre',
+      resolveId: (id, importer) => id === '@spider/herdr/client/hc' && importer && /\/host\/src\/herdr\/(?:mount|ports)\.ts$/.test(importer) ? fakeCore : undefined,
+      load: id => id === fakeCore ? `
+        const terminal = ${JSON.stringify(terminal)};
+        export function createHcClient() { return {
+          identity: async () => terminal, caller: async () => terminal, machines: async () => [],
+          events: () => ({ ready: Promise.resolve(), subscribe(listener) { listener({ type: 'snapshot', seq: 1, terminals: [] }); return () => {}; }, dispose() {} }),
+          onMachineAvailable: () => () => {}, dispose() {},
+        }; }
+        export async function invokeCli(_binary, argv) {
+          if (argv.join(' ') !== 'server status --json') throw new Error('Unexpected fixture CLI call: ' + argv);
+          return { pid: process.pid };
+        }
+      ` : undefined }],
+    build: { ssr: fileURLToPath(new URL('./herdr-quit-writer-child.testutil.ts', import.meta.url)), outDir: root, emptyOutDir: false,
+      rollupOptions: { output: { entryFileNames: 'quit-writer.mjs' } } },
+  });
+  const { stdout } = await promisify(execFile)(process.execPath, [join(root, 'quit-writer.mjs'), root, sessionId], {
+    env: { ...process.env, SPIDER_GLOBAL_ROOT: root, PI_CODING_AGENT_DIR: join(root, 'agent'), HC_TERMINAL_ID: terminal.terminalId }, timeout: 15_000,
+  });
+  const { pid, startIdentity, generation } = JSON.parse(stdout) as { pid: number; startIdentity: string; generation: string };
+  const feedRoot = join(root, 'herdr');
+  const feed = parseFeed(await readFile(join(feedRoot, 'sessions', sessionId, 'session.json'), 'utf8'));
+  expect(feed).toMatchObject({ lifecycle: 'live', generation });
+  const p = parsePanePresentation({ ...native, target: { ...native.target, generation } });
+  boundary.localComplete = false;
+  boundary.terminals.set(p.target.terminalId, facts(p).terminal);
+  await runtime.store.update(state => ({ ...state, presentations: [p] }));
+  const service = runtime.createService();
+  await service.reconcile();
+
+  expect.soft(await observeFeedWriter(feedRoot, sessionId)).toEqual({ kind: 'dead', pid, startIdentity, generation });
+  expect(await service.request({ version: 1, op: 'snapshot', operationId: 'after-interrupted-quit' })).toMatchObject({ kind: 'snapshot', presentations: [], rows: [] });
   expect(hc.kill).not.toHaveBeenCalled();
   expect(hc.rm).not.toHaveBeenCalled();
 });

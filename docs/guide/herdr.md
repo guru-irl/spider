@@ -25,7 +25,7 @@ Setup also writes `hc` templates that start visible worker, reviewer, and watche
 ## Requirements
 
 - Node.js `>=22.19.0` on the local machine, and Node.js `>=22.18.0` on every remote machine you use with `on`.
-- Pi `1.2.0`.
+- Use the pi version pinned in the root [`package.json`](../../package.json) for your Spider build. Roaming enrollment and upgrades install that exact version on the box.
 - `hc` `0.1.16` and `0.1.17`, with `herdr-app` `0.1.12`, `0.1.13`, `0.1.16`, or `0.1.18`. Setup verifies the complete built-in mod sources against that release's inventory. A matching version string alone does not admit an edited or relabelled app.
 - macOS or Linux. A Linux machine reached from macOS is supported. On other platforms, the doctor reports a failure instead of falling back to local execution.
 
@@ -34,6 +34,8 @@ The automated app stories use `hc` 0.1.16. Compatibility tests cover the 0.1.17 
 Herdr 0.1.12 changes its mod API to string-only target ids and `watch()` root-path batches. Spider's mods already pass Herdr's own string ids and reload on any batch, so they need no change.
 
 Each remote machine must already be configured in `hc`. Spider validates machines but never adds or restarts them. To use a Node binary that is not on the remote `PATH`, set `nodePath` for that machine.
+
+Before running `spider roam upgrade <machine>`, disable roaming on the box and close its running pi sessions. The upgrade replaces pi in place under the box's npm prefix. It does not restart running agents or restore the old pi if a later check fails. After a successful upgrade, run the enable command that Spider prints.
 
 ## Turn the integration on or off
 
@@ -810,7 +812,7 @@ The spider panel's **Run doctor** button runs the same command.
 | `space-name-conflict` | A space with a configured name exists and spider does not own it. | Rename it, or pass `--adopt-existing-space <name>`. |
 | `cutover-deadline` | The sessions that setup needs stayed open for 30 minutes. | Close the listed sessions, then run setup again. |
 | `cutover-reconciliation-required` | Setup lost track of a session it was opening, so it cannot tell whether that session started. | Do not open the session by hand. Run setup again. It retries only after it verifies the earlier result or proves that nothing started. |
-| `status-instance-unavailable` | No live pi session answered the status check, or pi's status method had an unexpected shape. | Start or `/reload` a pi session inside Herdr, then run the doctor again. If it persists, check that pi is version `1.2.0`. |
+| `status-instance-unavailable` | No live pi session answered the status check, or pi's status method had an unexpected shape. | Start or `/reload` a pi session inside Herdr, then run the doctor again. If it persists, check `pi --version` against the pin for your Spider build. |
 | `remote-cwd-required` | `exec_file` got a relative path, and the machine has no `runtime.cwd`. | Pass an absolute path, or set `runtime.cwd`. |
 | `remote-language-unsupported` | The machine's `runtime.commands` has no entry for the language. | Add the interpreter to `runtime.commands`. |
 | `admin-not-authorized` | The admin command got an unlisted wrapper, a changed wrapper, a bad reason, or a destination that is not a managed machine. | Check the wrapper's entry and digest in `admin.wrappers`, the reason, and the destination. |

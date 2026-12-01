@@ -194,6 +194,9 @@ describe("Copilot model sync credentials", () => {
     expect(dry.status, dry.stderr).toBe(0);
     expect(dry.stdout).toContain("model-new");
     expect(dry.stdout).not.toContain("model-old");
+    expect(dry.stdout).toContain("models.json was not written");
+    expect(dry.stdout).toContain("pi may have refreshed the Copilot sign-in in auth.json");
+    expect(dry.stdout).not.toMatch(/dry-run \(no changes\)/i);
     expect(readFileSync(modelsPath, "utf8")).toBe(JSON.stringify(before));
     expect(JSON.parse(readFileSync(authPath, "utf8"))["github-copilot"].availableModelIds).toEqual(["model-new"]);
     const applied = invoke(true, false, false, undefined, env, args);
@@ -224,11 +227,12 @@ describe("Copilot model sync credentials", () => {
 
   // Never silently fall back to the old auth.json access token.
   it.each([
+    ["load", "this is not valid JavaScript!"],
     ["exports", "export const noAuth = true;"],
     ["stored credential reader", "export class ModelRuntime { static async create() { return {}; } }"],
     ["runtime methods", "export class ModelRuntime { static async create() { return {}; } } export function readStoredCredential() {}"],
   ])("fails clearly when the selected pi lacks credential API %s", (_kind, source) => {
-    const selected = installPi("pi-without-api", 'export const GITHUB_COPILOT_MODELS = [{ id: "fixture-builtin" }];\n');
+    const selected = installPi("pi-without-api", 'export const GITHUB_COPILOT_MODELS = [{ id: "fixture-builtin" }];\n', "0.7.3");
     writeFileSync(join(selected.piRoot, "dist/index.js"), source);
     const before = config();
     writeFileSync(join(fixture, "catalog.json"), JSON.stringify({ data: [model("model-new", "Example")] }));
@@ -236,6 +240,9 @@ describe("Copilot model sync credentials", () => {
     const result = invoke(true, false, false, undefined, {}, ["--pi-root", selected.piRoot]);
     expect(result.status).not.toBe(0);
     expect(result.stderr).toMatch(/pi.*(?:credential|auth).*API/i);
+    expect(result.stderr).toContain("0.7.3");
+    expect(result.stderr).toContain(selected.piRoot);
+    expect(result.stderr).toContain("version pinned in Spider's package.json");
     expect(readFileSync(modelsPath, "utf8")).toBe(JSON.stringify(before));
   });
 

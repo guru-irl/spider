@@ -45,15 +45,16 @@ function linkDirectory(root: string, direction: RelayDirection, create = false):
   directory(out, true, create);
   return out;
 }
-function privateFile(fd: number, max: number): number {
+function privateFile(fd: number, max: number, allowUnlinked = false): number {
   const stat = fstatSync(fd);
-  if (!stat.isFile() || !owned(stat.uid) || stat.nlink !== 1 || (stat.mode & 0o7777) !== 0o600 || stat.size > max)
+  const validLinks = stat.nlink === 1 || (allowUnlinked && stat.nlink === 0);
+  if (!stat.isFile() || !owned(stat.uid) || !validLinks || (stat.mode & 0o7777) !== 0o600 || stat.size > max)
     throw new Error("Unsafe relay observation file");
   return stat.size;
 }
-function readJson(file: string, max: number): unknown {
+function readJson(file: string, max: number, allowUnlinked = false): unknown {
   const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try { privateFile(fd, max); return JSON.parse(readFileSync(fd, "utf8")); }
+  try { privateFile(fd, max, allowUnlinked); return JSON.parse(readFileSync(fd, "utf8")); }
   finally { closeSync(fd); }
 }
 function object(value: unknown): value is Record<string, unknown> {
@@ -71,7 +72,8 @@ function safeError(value: unknown): value is string {
 }
 function readSnapshot(file: string): RelayObservation | null {
   try {
-    const raw = readJson(file, MAX_SNAPSHOT_BYTES);
+    // A rename after open unlinks the old inode, but the fd still holds a complete snapshot.
+    const raw = readJson(file, MAX_SNAPSHOT_BYTES, true);
     if (!object(raw) || raw.version !== 1) return null;
     const { alias: label, observedAtMs, expiresAtMs, state, sinceMs, lastCallMs, lastError, messagesCarried } = raw;
     if (state !== "down" && state !== "up" && state !== "connecting") return null;

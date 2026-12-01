@@ -238,6 +238,55 @@ function presentedNavigation(snapshot) {
   return targets;
 }
 
+/** Order the unpinned top-level members of one space without changing its group. */
+export function orderSpaceAgents(members, { agents, panes, spaces }) {
+  if (members.length < 2) return [...members];
+  const space = spaces.find(space => space.id === members[0].space);
+  const tabs = new Map(space?.tabs.map((tab, i) => [tab.id, Number.isFinite(tab.index) ? tab.index : i + 1]));
+  const byPane = new Map(panes.map((pane, i) => [pane.pane, { pane, i }]));
+  const incomplete = new Set();
+  for (const agent of agents) {
+    const pane = byPane.get(agent.pane)?.pane;
+    if (pane && !pane.rect) incomplete.add(pane.tab);
+  }
+  const byTab = new Map(), unplaced = [];
+  for (const [incoming, agent] of members.entries()) {
+    const placement = byPane.get(agent.pane), tab = placement?.pane.tab;
+    if (!tab || (space ? !tabs.has(tab) : tab !== agent.tab)) {
+      unplaced.push(agent);
+      continue;
+    }
+    const rank = tabs.get(tab) ?? (Number.isFinite(agent.tab_index) ? agent.tab_index : Infinity);
+    if (!byTab.has(tab)) byTab.set(tab, { rank, firstPane: placement.i, entries: [] });
+    const group = byTab.get(tab);
+    group.rank = Math.min(group.rank, rank);
+    group.firstPane = Math.min(group.firstPane, placement.i);
+    group.entries.push({ agent, incoming, placement });
+    if (!placement.pane.rect) incomplete.add(tab);
+  }
+  const ordered = [];
+  const orderedTabs = [...byTab].sort(([, a], [, b]) => a.rank - b.rank || a.firstPane - b.firstPane);
+  for (const [tab, { entries }] of orderedTabs) {
+    if (incomplete.has(tab)) {
+      ordered.push(...entries.sort((a, b) => a.placement.i - b.placement.i).map(entry => entry.agent));
+      continue;
+    }
+    const rect = entry => entry.placement.pane.rect;
+    entries.sort((a, b) => rect(a).top - rect(b).top);
+    for (let start = 0; start < entries.length;) {
+      // Compare to the top of the row, not to the previous pane. Pairwise
+      // tolerance can make the sort non-transitive or merge staggered rows.
+      const limit = rect(entries[start]).top + 0.02 + Number.EPSILON;
+      let end = start + 1;
+      while (end < entries.length && rect(entries[end]).top <= limit) end++;
+      const row = entries.slice(start, end).sort((a, b) => rect(a).left - rect(b).left || a.incoming - b.incoming);
+      ordered.push(...row.map(entry => entry.agent));
+      start = end;
+    }
+  }
+  return [...ordered, ...unplaced];
+}
+
 /** Adapt the shared rows to the native sidebar's sorting and fold model. */
 export function navigationAgents(snapshot, targets = projectNavigation({ ...snapshot, includeChildren: false })) {
   return targets.filter(target => target.ownerId === null && target.kind === 'agent').map(target => {

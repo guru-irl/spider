@@ -2,8 +2,8 @@
   {
     "id": "b-navigation-imports",
     "file": "main.js",
-    "anchor": "import { projectNavigation } from \"./shared/navigation.js\";",
-    "replacement": "import { projectNavigation, navigationAgents, indexPaneNavigation } from \"./shared/navigation.js\";\nimport { FEED_DISCONNECT_MS, requestPaneService } from \"./shared/feed.js\";\nimport { createPaneServiceState, disableUnavailableRemoteActions } from \"./shared/pane-service-state.js\";\nimport { beginPresentationDrag } from \"./move.js\";"
+    "anchor": "import { projectNavigation, orderSpaceAgents } from \"./shared/navigation.js\";",
+    "replacement": "import { projectNavigation, orderSpaceAgents, navigationAgents, indexPaneNavigation } from \"./shared/navigation.js\";\nimport { FEED_DISCONNECT_MS, requestPaneService } from \"./shared/feed.js\";\nimport { createPaneServiceState, disableUnavailableRemoteActions } from \"./shared/pane-service-state.js\";\nimport { beginPresentationDrag } from \"./move.js\";"
   },
   {
     "id": "b-navigation-refresh",

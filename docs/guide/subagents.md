@@ -68,7 +68,7 @@ To protect the working tree from accidental edits by a reviewer, keep the review
 
 ## Child modes and trust
 
-- By default a child runs as `pi --mode rpc`, owned by the dispatching session, with one initial task prompt. The host version currently verified is pi `1.2.0`.
+- By default a child runs as `pi --mode rpc`, owned by the dispatching session, with one initial task prompt. Spider tests against the pi version pinned in the root [`package.json`](../../package.json).
 - If a child extension consumes the initial task (`handled`), the run fails with that reason and spider closes the child.
 - To use the legacy `--mode json -p` launch, set `subagents.childMode` to `"print"`.
 - Only the user can configure [`subagents.extensions`](configuration.md#child-extensions), by editing the global config file. These fully absolute paths load in RPC and print children, for single, parallel, chain and pipeline runs. Spider ignores local values. It skips missing files with one warning run event per path.

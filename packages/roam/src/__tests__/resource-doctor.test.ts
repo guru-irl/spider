@@ -117,6 +117,14 @@ it.each([
   expect(test.adminRepairCalls).toEqual([]);
 }, 5000);
 
+it("reports the release's expected pi version when the box runs an older version", async () => {
+  const { ports } = fixture();
+  ports.release.pi = "2.3.4";
+  expect(await doctorModule.doctorPeer(bootstrapPeer, ports)).toContainEqual({
+    severity: "block", reason: "The pi executable does not report the required version 2.3.4.", repairCommand: null,
+  });
+});
+
 it("reports disabled lingering without enabling it", async () => {
   const doctor = (doctorModule as { doctorPeer?: DoctorFn }).doctorPeer;
   expect(typeof doctor).toBe("function");

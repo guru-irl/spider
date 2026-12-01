@@ -24,7 +24,7 @@ const roots: string[] = [];
 type Factory = (input: unknown) => {
   enroll(peer: Peer, hubMachineId: string, coreUnit: string): Promise<void>;
   setEnabled(peer: Peer, hubMachineId: string, enabled: boolean): Promise<void>;
-  installRelease(peer: Peer, input: { bytes: Buffer; sha256: string; npmPrefix: string; globalRoot: string; pi: "1.2.0"; intercom: "spider-owned" }): Promise<{ pi: string; cli: string; supervisor: string }>;
+  installRelease(peer: Peer, input: { bytes: Buffer; sha256: string; npmPrefix: string; globalRoot: string; pi: string; intercom: "spider-owned" }): Promise<{ pi: string; cli: string; supervisor: string }>;
   installFiles(peer: Peer, files: readonly { path: string; bytes: Buffer; mode: 0o600 | 0o700 }[], expectedSettingsFingerprint?: string): Promise<void>;
   installCredentialFiles(peer: Peer, files: readonly { path: string; bytes: Buffer; mode: 0o600 | 0o700 }[], providers: readonly string[], expectedSettingsFingerprint?: string): Promise<void>;
   auth(peer: Peer, operationId: string): import("../auth").AuthPorts;
@@ -155,12 +155,78 @@ fi
 }
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 
-function releaseNpm(f: ReturnType<typeof fixture>, requireCpu = false, output?: { stage: "global" | "release"; file: string; fail: boolean }) {
+function releaseNpm(f: ReturnType<typeof fixture>, requireCpu = false, output?: { stage: "global" | "release"; file: string; fail: boolean }, piVersion = "1.2.0") {
   const log = join(f.root, "npm-calls");
-  const npm = `#!${process.execPath}\nimport fs from 'node:fs'; import path from 'node:path';\nconst a=process.argv.slice(2); fs.appendFileSync(${JSON.stringify(log)},JSON.stringify({args:a,root:process.env.SPIDER_GLOBAL_ROOT,cuda:process.env.npm_config_onnxruntime_node_install_cuda,color:process.env.npm_config_color,loglevel:process.env.npm_config_loglevel})+'\\n');\nif(${requireCpu} && process.env.npm_config_onnxruntime_node_install_cuda!=='skip') process.exit(1);\nconst output=${JSON.stringify(output ?? null)};\nif(output && a.includes('--global')===(output.stage==='global')){process.stdout.write('npm-stdout-fixture\\n');process.stderr.write(fs.readFileSync(output.file));if(output.fail) process.exitCode=1;}\nconst prefix=a[a.indexOf('--prefix')+1];\nif(a.includes('--global')){const dir=path.join(prefix,'bin');fs.mkdirSync(dir,{recursive:true,mode:0o700});fs.writeFileSync(path.join(dir,'pi'),${JSON.stringify(`#!${process.execPath}\nimport fs from 'node:fs'; fs.appendFileSync(${JSON.stringify(join(f.root, "pi-release-calls"))},JSON.stringify(process.argv.slice(2))+'\\n'); console.log('1.2.0');\n`)},{mode:0o700});}\nelse {const p=path.join(prefix,'node_modules','@guru-irl','spider');for(const file of ['dist/extension.js','dist/intercom/broker.mjs','dist/roam/cli.mjs','dist/roam/supervisor.mjs','scripts/intercom-switchover.mjs','scripts/extension-shim.mjs','scripts/package-extension.ts']){const out=path.join(p,file);fs.mkdirSync(path.dirname(out),{recursive:true,mode:0o700});fs.writeFileSync(out,'fixture',{mode:0o600});}}\n`;
+  const npm = `#!${process.execPath}\nimport fs from 'node:fs'; import path from 'node:path';\nconst a=process.argv.slice(2); fs.appendFileSync(${JSON.stringify(log)},JSON.stringify({args:a,root:process.env.SPIDER_GLOBAL_ROOT,cuda:process.env.npm_config_onnxruntime_node_install_cuda,color:process.env.npm_config_color,loglevel:process.env.npm_config_loglevel})+'\\n');\nif(${requireCpu} && process.env.npm_config_onnxruntime_node_install_cuda!=='skip') process.exit(1);\nconst output=${JSON.stringify(output ?? null)};\nif(output && a.includes('--global')===(output.stage==='global')){process.stdout.write('npm-stdout-fixture\\n');process.stderr.write(fs.readFileSync(output.file));if(output.fail) process.exitCode=1;}\nconst prefix=a[a.indexOf('--prefix')+1];\nif(a.includes('--global')){const dir=path.join(prefix,'bin');fs.mkdirSync(dir,{recursive:true,mode:0o700});fs.writeFileSync(path.join(dir,'pi'),${JSON.stringify(`#!${process.execPath}\nimport fs from 'node:fs'; fs.appendFileSync(${JSON.stringify(join(f.root, "pi-release-calls"))},JSON.stringify(process.argv.slice(2))+'\\n'); console.log(${JSON.stringify(piVersion)});\n`)},{mode:0o700});}\nelse {const p=path.join(prefix,'node_modules','@guru-irl','spider');for(const file of ['dist/extension.js','dist/intercom/broker.mjs','dist/roam/cli.mjs','dist/roam/supervisor.mjs','scripts/intercom-switchover.mjs','scripts/extension-shim.mjs','scripts/package-extension.ts']){const out=path.join(p,file);fs.mkdirSync(path.dirname(out),{recursive:true,mode:0o700});fs.writeFileSync(out,'fixture',{mode:0o600});}}\n`;
   writeFileSync(join(f.bin, "npm"), npm, { mode: 0o700 });
   return log;
 }
+
+it("upgrades an existing global pi without changing its path or reusing its old release receipt", async () => {
+  const f = fixture(), log = releaseNpm(f);
+  await create!(f.options).installRelease(f.peer, f.input);
+  const oldReceipt = join(f.globalRoot, "roam/provision/op-1/release-receipt.json");
+  const receipt = readFileSync(oldReceipt, "utf8");
+  const script = join(f.npmPrefix, "lib/node_modules/@earendil-works/pi-coding-agent/dist/cli.js");
+  mkdirSync(dirname(script), { recursive: true, mode: 0o700 });
+  renameSync(f.peer.pi, script);
+  symlinkSync(script, f.peer.pi);
+  const reportedPi = () => spawnSync(f.peer.pi, ["--version"], { encoding: "utf8" }).stdout.trim();
+  expect(reportedPi()).toBe("1.2.0");
+
+  const bytes = Buffer.from("new fixture archive"), sha256 = createHash("sha256").update(bytes).digest("hex");
+  const cli = join(f.npmPrefix, "spider-releases", sha256, "node_modules/@guru-irl/spider/dist/roam/cli.mjs");
+  const supervisor = join(dirname(cli), "supervisor.mjs"), peer = { ...f.peer, cli };
+  const next = create!({ ...f.options, peer, operationId: "op-2", destination: { ...f.destination, supervisor } });
+  await next.cleanupSecrets(peer);
+  releaseNpm(f, false, undefined, "2.3.4");
+  const input = { ...f.input, bytes, sha256, pi: "2.3.4" };
+  const installed = { pi: peer.pi, cli, supervisor };
+  await expect(next.installRelease(peer, input)).resolves.toEqual(installed);
+  await expect(next.installRelease(peer, input)).resolves.toEqual(installed);
+  const commands = readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line).args as string[]);
+  expect(commands.filter(args => args.includes("--global")).map(args => args.at(-1))).toEqual([
+    "@earendil-works/pi-coding-agent@1.2.0", "@earendil-works/pi-coding-agent@2.3.4",
+  ]);
+  expect(readFileSync(oldReceipt, "utf8")).toBe(receipt);
+  expect(existsSync(f.peer.cli)).toBe(true);
+  expect(reportedPi()).toBe("2.3.4");
+});
+
+it("does not replace existing pi if the new Spider release fails to install", async () => {
+  const f = fixture(), stderr = join(f.root, "npm-error"), log = releaseNpm(f, false, { stage: "release", file: stderr, fail: true });
+  mkdirSync(dirname(f.peer.pi), { mode: 0o700 });
+  const oldPi = "#!/bin/sh\necho 1.2.0\n";
+  writeFileSync(f.peer.pi, oldPi, { mode: 0o700 });
+  writeFileSync(stderr, "npm ERR! code E404\n");
+  await expect(create!(f.options).installRelease(f.peer, f.input)).rejects.toMatchObject({ code: "npm-install-failed" });
+  expect(readFileSync(f.peer.pi, "utf8")).toBe(oldPi);
+  expect(readFileSync(log, "utf8")).not.toContain('"--global"');
+});
+
+it("requires the installed pi to report the requested version", async () => {
+  const f = fixture(); releaseNpm(f);
+  await expect(create!(f.options).installRelease(f.peer, { ...f.input, pi: "2.3.4" })).rejects.toMatchObject({ code: "pi-version-mismatch" });
+  const receipt = JSON.parse(readFileSync(join(f.globalRoot, "roam/provision/op-1/release-receipt.json"), "utf8"));
+  expect(receipt).toMatchObject({ state: "failed", reason: "pi-version-mismatch" });
+});
+
+it("rejects a non-exact pi version before asking the box to install", async () => {
+  const f = fixture();
+  await expect(create!(f.options).installRelease(f.peer, { ...f.input, pi: "^2.3.4" })).rejects.toMatchObject({ code: "release-hash-mismatch" });
+  expect(f.requests).toEqual([]);
+});
+
+it.each([undefined, null, 123, ["2.3.4"], "^2.3.4", "2.3.4-rc.1", "2.3.4+build", "02.3.4", "2.3.4\n", "latest"].map(value => [value] as const))(
+  "refuses invalid pi release version %j at the destination", async piVersion => {
+    const f = fixture();
+    const request = { action: "release-observe", operationId: "op-1", machineId: f.peer.machineId, home: f.home,
+      globalRoot: f.globalRoot, agentDir: f.agentDir, npmPrefix: f.npmPrefix, node: f.peer.node, pi: f.peer.pi,
+      cli: f.peer.cli, supervisor: f.destination.supervisor, maximum: f.options.limits.agentBytes,
+      chunkBytes: f.options.limits.chunkBytes, sha256: f.input.sha256, piVersion };
+    await expect(f.remote.executeProvision(f.peer, request)).rejects.toMatchObject({ code: "invalid-release" });
+  },
+);
 
 it.each([false, true])("runs both npm installs at low priority (ionice available: %s)", async hasIonice => {
   const f = fixture(), npmLog = releaseNpm(f), priorityLog = join(f.root, "priority-calls");

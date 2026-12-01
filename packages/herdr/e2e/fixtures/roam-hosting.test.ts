@@ -1,5 +1,25 @@
+import { spawnSync } from 'node:child_process';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { join } from 'node:path';
 import { expect, it } from 'vitest';
-import { assertHostedLaunches, observedHostedOwner, parseV0SupervisorUnit } from './roam-hosting.js';
+import manifest from '../../../../package.json';
+import { assertHostedLaunches, observedHostedOwner, parseV0SupervisorUnit, stageOfflineNpm } from './roam-hosting.js';
+import type { Suite } from '../harness/suite.js';
+
+it('installs the root pi pin in the offline npm stub and reports that version', async () => {
+  const root = await mkdtemp(join(process.cwd(), '.spider/scratch/offline-npm-'));
+  try {
+    const prefix = join(root, 'prefix'), npm = join(root, 'npm');
+    const pin = manifest.devDependencies['@earendil-works/pi-coding-agent'];
+    await stageOfflineNpm({ pi: { launcher: join(root, 'unused') } } as Suite, root, root, prefix, 'a'.repeat(64), 'fixture');
+    const install = (version: string) => spawnSync(npm, ['install', '--global', '--prefix', prefix, '--no-audit', '--no-fund',
+      `@earendil-works/pi-coding-agent@${version}`], { encoding: 'utf8' });
+    const installed = install(pin);
+    expect(installed.status, installed.stderr).toBe(0);
+    expect(spawnSync(join(prefix, 'bin', 'pi'), ['--version'], { encoding: 'utf8' }).stdout.trim()).toBe(pin);
+    expect(install('0.0.0').stderr).toContain('unexpected offline npm command');
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
 
 it('rejects a third exact Pi launch but excludes viewers and consoles of the same session', () => {
   const file = '/fixture/project/session.jsonl', pi = '/fixture/pi';

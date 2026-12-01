@@ -24,13 +24,18 @@ import { createProvisionAliasLock } from "./provision-lock";
 import { createProductionProvisionPorts, installFreshPeer, setProvisionParticipation } from "./production-provision";
 import { legacyPairRefusal, provision, provisionSelectionDigest } from "./provision";
 import { inventory } from "./inventory";
-import { RELEASE_ENTRIES } from "./release-request";
+import manifest from "../../../package.json";
+import { isExactPiVersion, RELEASE_ENTRIES } from "./release-request";
 import { parseBuildId } from "../../../scripts/build-id.mjs";
 import { describeSelectedFiles, prepareSelectedFiles, readPrivateBytes, SelectedFilesError } from "./selected-files";
 import { AuthError, previewPiAuthBytes } from "./auth";
 import { isProvisionFailureReason, isProvisionSuccessReason, provisionDisposition, provisionReservationAbandoned, type ProvisionPreview,
   type ProvisionFailureReason, type ProvisionResult, type ProvisionSuccessReason, type ProvisionTerminalReceipt } from "./provision-contracts";
 import { isPermissionTighteningCount, MAX_PERMISSION_TIGHTENINGS, isAgentModeRepairs, isAgentModeRefusal } from "./provision-permissions";
+
+declare global {
+  interface ImportMeta { readonly spiderBoxPiPin?: string | null }
+}
 
 interface ConsentRequest { operationId: string; target: string; machineId: string; hubMachineId: string;
   files: readonly { path: string; size: number; mode: number }[]; releaseHash: string; providers?: readonly string[]; selectionDigest?: string;
@@ -500,6 +505,10 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
     io.out(`${paths ? "Enrollment" : "Upgrade"} installs and verifies the release without changing the box's roaming service.${config.enabled ? "" : " The hub is disabled, so box participation remains disabled."}\n`);
     const tty = options.tty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY);
     if (!tty && !(input.yes && (input.useDestinationAuth || input.consent === "copilot-auth"))) throw new Error("provision-consent-required");
+    // Rollup embeds only the pin. The manifest branch is for unbundled source.
+    const pi = import.meta.spiderBoxPiPin !== undefined ? import.meta.spiderBoxPiPin
+      : manifest.devDependencies?.["@earendil-works/pi-coding-agent"];
+    if (!isExactPiVersion(pi)) throw new Error("release-pi-pin-invalid");
     let enrollment: EnrollmentReservation | undefined, herdr: ReturnType<typeof loadHerdrConfig> | undefined;
     if (paths) {
       herdr = loadHerdrConfig(input.root);
@@ -672,7 +681,7 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
     const ports = createProductionProvisionPorts({ enrollment, beginInstall: beginEnrollment, persistPeer: updated => publication
       ? publishProvisionPeer(input.root, publication, enrollment) : persistProvisionPeer(input.root, updated, undefined, configured), root: input.root, hubMachineId: config.machineId, peer, operationId: `${operationId}-install`, transport, journal, limits: config.limits,
       source: { agentRoot, releaseFile: pinned.file, piProviders: input.useDestinationAuth ? [] : ["github-copilot"] }, destination,
-      release: { pi: "1.2.0", intercom: "spider-owned", spiderSha256: pinned.sha256, nodeRange: "22.23.4 || 26.4.0" },
+      release: { pi, intercom: "spider-owned", spiderSha256: pinned.sha256, nodeRange: "22.23.4 || 26.4.0" },
       async present(preview) { shownSettings = { fingerprint: preview.settingsFingerprint, keys: [...preview.settingsKeys] }; presentInventory(preview, io.out); },
       async confirm() { return confirmProvision(journal, { ...request, settingsFingerprint: shownSettings.fingerprint, settingsKeys: shownSettings.keys },
         { tty, yes: input.yes, consent: input.consent, consentedProviders: input.consentedProviders, actor: userInfo().username, now: Date.now,

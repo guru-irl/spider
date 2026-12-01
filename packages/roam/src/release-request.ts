@@ -3,6 +3,10 @@ import { createHash as releaseHash } from "node:crypto";
 export const RELEASE_ENTRIES: readonly string[] = ["dist/extension.js", "dist/intercom/broker.mjs", "dist/roam/cli.mjs", "dist/roam/supervisor.mjs",
   "scripts/intercom-switchover.mjs", "scripts/extension-shim.mjs", "scripts/package-extension.ts"];
 
+export function isExactPiVersion(value: unknown): value is string {
+  return typeof value === "string" && /^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/.test(value);
+}
+
 export interface ReleaseArguments {
   operationId: string; machineId: string; home: string; globalRoot: string; npmPrefix: string; core: string; node: string;
   pi: string; cli: string; supervisor: string; sha256: string; piVersion: string;

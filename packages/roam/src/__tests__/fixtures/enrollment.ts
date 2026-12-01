@@ -37,6 +37,7 @@ interface Target {
   enabled: boolean;
   prepared: boolean;
   installs: number;
+  piVersion: string;
   loseSetup: boolean;
   loseClaim: boolean;
   invalidSetup: boolean;
@@ -107,7 +108,7 @@ export function enrollmentFixture(ordinary = false): EnrollmentFixture {
     const peer = { ...basePeer, alias, node: destination.node, core: destination.core, coreUnit: destination.coreUnit,
       globalRoot: destination.globalRoot, agentDir: destination.agentDir, pi: `${destination.npmPrefix}/bin/pi`, cli: installedCli };
     const remote: Target = { alias, paths: destination, peer, installedCli, claimed, coreId, connected: true, enabled: false,
-      prepared: false, installs: 0, loseSetup: false, loseClaim: false, invalidSetup: false, releaseReply: "success",
+      prepared: false, installs: 0, piVersion: "1.2.0", loseSetup: false, loseClaim: false, invalidSetup: false, releaseReply: "success",
       afterSetup: (_machineId) => {}, actions: [], legacyPairs: "legacy-upgrade-ready" };
     targets.set(alias, remote);
     return remote;
@@ -141,7 +142,7 @@ export function enrollmentFixture(ordinary = false): EnrollmentFixture {
     if (argv.includes(BOOTSTRAP_SETTINGS_SCRIPT)) return envelope({ version: 1, kind: "settings-preview", value: { fingerprint: "a".repeat(64), digests: [] } });
     if (argv.includes(BOOTSTRAP_SCRIPT)) {
       const inventory = healthyInventory();
-      return envelope(inventoryEnvelope({ ...inventory, pi: peer.pi, core: { ...inventory.core, unit: paths.coreUnit },
+      return envelope(inventoryEnvelope({ ...inventory, pi: peer.pi, piVersion: remote.piVersion, core: { ...inventory.core, unit: paths.coreUnit },
         roaming: remote.claimed ? { rootExists: true, rootSafe: true, identityExists: true, machineId: remote.claimed } : inventory.roaming }));
     }
     if (argv.includes(BOOTSTRAP_LEGACY_PAIR_SCRIPT)) return envelope({ version: 1, kind: "legacy-pair", value: remote.legacyPairs });
@@ -176,6 +177,7 @@ export function enrollmentFixture(ordinary = false): EnrollmentFixture {
       case "prepare": case "clear-secrets": case "pair-unit-repair": value = true; break;
       case "release-observe":
         if (remote.installs && remote.releaseReply === "lost") throw new HerdrError("cli-timeout", "private remote diagnostics");
+        if (remote.installs && remote.releaseReply === "success") remote.piVersion = request.piVersion;
         value = !remote.installs ? { state: "absent", prepared: remote.prepared }
           : remote.releaseReply === "failed" ? { state: "failed", reason: "npm-install-failed" }
           : { state: "finished", value: { pi: peer.pi, cli: installedCli, supervisor: installedCli.replace(/cli\.mjs$/, "supervisor.mjs") } };

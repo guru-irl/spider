@@ -741,7 +741,8 @@ async function run(): Promise<unknown> {
   }
   if (action === "release-prepare" || action === "release-observe" || action === "release") {
     const sha = text("sha256"), node = text("node"), cli = text("cli"), supervisor = text("supervisor"), core = text("core"), coreId = text("coreId");
-    if (!/^[0-9a-f]{64}$/.test(sha) || !isAbsolute(node) || !isAbsolute(core) || request.piVersion !== "1.2.0") bad("invalid-release");
+    const piVersion: unknown = request.piVersion;
+    if (!/^[0-9a-f]{64}$/.test(sha) || !isAbsolute(node) || !isAbsolute(core) || !isExactPiVersion(piVersion)) bad("invalid-release");
     const key: ReleaseKey = { directory: stage, operationId, digest: releaseRequestDigest(request as ReleaseArguments) };
     const saved = readPrivateBytes(stage, "release-request", 2 * 1024 * 1024);
     if (saved) {
@@ -757,7 +758,7 @@ async function run(): Promise<unknown> {
           request.chunks.some((chunk: any) => !chunk || typeof chunk !== "object" || !/^release-[a-f0-9]{32}-[0-9]{1,5}$/.test(name(chunk.name)) ||
             !Number.isSafeInteger(chunk.size) || chunk.size < 0 || chunk.size > chunkBytes || !/^[a-f0-9]{64}$/.test(chunk.sha256))) bad("invalid-chunks");
       const immutable = { action: "release", operationId, machineId, home, globalRoot, agentDir, npmPrefix, core, coreId,
-        node, pi: text("pi"), cli, supervisor, maximum, chunkBytes, timeout: request.timeout, sha256: sha, piVersion: request.piVersion, chunks: request.chunks };
+        node, pi: text("pi"), cli, supervisor, maximum, chunkBytes, timeout: request.timeout, sha256: sha, piVersion, chunks: request.chunks };
       atomicWrite(join(stage, "release-request"), Buffer.from(JSON.stringify(immutable)), 0o600, true);
       return true;
     }
@@ -802,14 +803,15 @@ async function run(): Promise<unknown> {
       const env = { ...process.env, PATH: dirname(node) + ":" + (process.env.PATH ?? ""), SPIDER_GLOBAL_ROOT: globalRoot,
         npm_config_update_notifier: "false", npm_config_onnxruntime_node_install_cuda: "skip", npm_config_color: "false", npm_config_loglevel: "notice" };
       const timeout = Number.isSafeInteger(request.timeout) && request.timeout > 0 ? request.timeout : 600_000;
-      await npmCommand("pi", npm, ["install", "--global", "--prefix", npmPrefix, "--no-audit", "--no-fund", "@earendil-works/pi-coding-agent@1.2.0"], env, timeout);
+      // Stage the new Spider release before npm touches the shared pi executable.
       await npmCommand("release", npm, ["install", "--prefix", installPrefix, "--no-audit", "--no-fund", archive], env, timeout);
-      checkInstallPermissions(home, npmPrefix, sha, roam);
       for (const file of RELEASE_ENTRIES.map(entry => join(release, entry))) {
         const info = lstatSync(file); if (!info.isFile() || info.isSymbolicLink() || !own(info)) bad("incomplete-release");
       }
+      await npmCommand("pi", npm, ["install", "--global", "--prefix", npmPrefix, "--no-audit", "--no-fund", "@earendil-works/pi-coding-agent@" + piVersion], env, timeout);
+      checkInstallPermissions(home, npmPrefix, sha, roam);
       const version = spawnSync(text("pi"), ["--version"], { env, encoding: "utf8", timeout: 15_000, maxBuffer: 4096 });
-      if (version.status !== 0 || version.stdout.trim() !== "1.2.0") bad("pi-version-mismatch");
+      if (version.status !== 0 || version.stdout.trim() !== piVersion) bad("pi-version-mismatch");
       const value = { pi: text("pi"), cli: expectedCli, supervisor: expectedSupervisor };
       finishRelease(input, claim.token, { state: "finished", value });
       return value;

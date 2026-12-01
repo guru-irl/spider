@@ -6,6 +6,7 @@ import { access, appendFile, copyFile, mkdir, readFile, writeFile } from 'node:f
 import { basename, dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { expect } from 'vitest';
+import manifest from '../../../../package.json';
 import { migrate, openDb, paths } from '@spider/db-core';
 import { recordLocation } from '@spider/db-core/roam/catalog';
 import { writeLocal } from '@spider/db-core/roam/local-state';
@@ -102,8 +103,9 @@ const INSTALL = 'r04-provision';
 
 // npm only supplies local inputs. Spider still transfers, validates, installs, and verifies the actual packed release.
 export async function stageOfflineNpm(suite: Suite, bin: string, root: string, prefix: string, digest: string, operationId: string): Promise<void> {
+  const piVersion = manifest.devDependencies['@earendil-works/pi-coding-agent'];
   const pi = `#!/bin/sh
-if [ "$#" -eq 1 ] && [ "$1" = --version ]; then printf '%s\\n' 1.2.0; exit 0; fi
+if [ "$#" -eq 1 ] && [ "$1" = --version ]; then printf '%s\\n' ${shellQuote(piVersion)}; exit 0; fi
 exec ${shellQuote(suite.pi.launcher)} "$@"
 `;
   const dependencies = join(checkoutRoot(), 'node_modules');
@@ -117,7 +119,7 @@ import { cpSync, mkdirSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 const args = JSON.stringify(process.argv.slice(2));
-if (args === ${JSON.stringify(JSON.stringify(['install', '--global', '--prefix', prefix, '--no-audit', '--no-fund', '@earendil-works/pi-coding-agent@1.2.0']))}) {
+if (args === ${JSON.stringify(JSON.stringify(['install', '--global', '--prefix', prefix, '--no-audit', '--no-fund', `@earendil-works/pi-coding-agent@${piVersion}`]))}) {
   const prefix = ${JSON.stringify(prefix)}, piDir = join(prefix, 'bin');
   mkdirSync(piDir, { recursive: true, mode: 0o700 });
   writeFileSync(join(piDir, 'pi'), ${JSON.stringify(pi)}, { mode: 0o700 });

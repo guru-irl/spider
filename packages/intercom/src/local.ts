@@ -644,8 +644,9 @@ function getNamePollMs(): number {
   return 1000;
 }
 export type IntercomBrokerPort = (connect: () => Promise<void>) => Promise<void>;
+export type BackgroundWarningReporter = (ctx: ExtensionContext, text: string) => void;
 export interface IntercomRegistration { hasPendingInboundAsks(): boolean }
-export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: IntercomBrokerPort = connect => connect(), v0?: V0ToolOptions): IntercomRegistration {
+export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: IntercomBrokerPort = connect => connect(), v0?: V0ToolOptions, reportBackgroundWarning?: BackgroundWarningReporter): IntercomRegistration {
   let client: IntercomClient | null = null;
   const config: IntercomConfig = loadConfig();
   const askTimeoutMs = getAskTimeoutMs();
@@ -1640,7 +1641,9 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
     if (!ctx) return;
     try {
       if (!ctx.hasUI || ctx.mode !== "tui") return;
-      ctx.ui.notify("Intercom is disconnected. Spider is reconnecting.", "warning");
+      const text = "Intercom is disconnected. Spider is reconnecting.";
+      if (reportBackgroundWarning) reportBackgroundWarning(ctx, text);
+      else ctx.ui.notify(text, "warning");
       disconnectWarningShown = true;
     } catch {
       // Retry the warning when a fresh context is available.

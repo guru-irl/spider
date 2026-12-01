@@ -1063,7 +1063,8 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       },
     } : undefined;
     if (!v0Configured) registerRoamIntercom(activity.pi, createHostIntercomPorts(admission));
-    intercom = registerIntercomOnce(withIntercomCards(activity.pi, () => iconStyle(), localMachineLabel(), sessionTargetName), ports.intercomBroker, v0);
+    intercom = registerIntercomOnce(withIntercomCards(activity.pi, () => iconStyle(), localMachineLabel(), sessionTargetName), ports.intercomBroker, v0,
+      (ctx, text) => backgroundWarning(ctx, text, "intercom"));
   } catch {
     intercomSessionNames?.dispose();
     intercomSessionNames = undefined;

@@ -4,6 +4,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import type { AgentConsoleLifecyclePorts } from '../../../herdr/src/remote/console.js';
 import type { JobRegistrationPorts } from '../../../herdr/src/jobs/register.js';
 import { mountedFixture } from './herdr-wiring-fixture.js';
+import { installFixtureWarningFooter } from './fixtures/warning-log.js';
 import { openDbAt, paths } from '@spider/db-core';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -33,6 +34,7 @@ it('logs a remote connectivity warning once and keeps the original diagnostic', 
     views: { agents: { open() {} }, todos: { handler() {} }, usage: { handler() {} }, memory() {}, loop: { handler() {} } } } as never);
   const context = { cwd: process.cwd(), hasUI: true, mode: 'tui', ui: { notify: (...args: unknown[]) => warnings.push(args) },
     sessionManager: { getSessionId: () => 'session' } };
+  installFixtureWarningFooter(context);
   try {
     await hooks.get('session_start')![0]({ reason: 'startup' }, context);
     const error = new HerdrError('unavailable', 'Destination unavailable', undefined, { key: 'machine:remote.invalid', machine: 'remote.invalid' });
@@ -65,8 +67,8 @@ it('writes cleanup diagnostics to stderr in print mode', async () => {
   } finally { await mount.dispose(); }
 });
 
-it.each([['tui', true], ['rpc', false]] as const)('routes console diagnostics in %s mode', async (mode, hasUI) => {
-  const f = await mountedFixture('fake', mode, hasUI);
+it.each(['tui', 'rpc'] as const)('routes console diagnostics in %s mode', async mode => {
+  const f = await mountedFixture('fake', mode, true);
   await f.emit('session_shutdown', { reason: 'reload' }); await f.mount.dispose();
   const mount = mountHerdr(f.pi as never, { packageRoot: f.h.root, readConfig: async () => f.config as never,
     actionContext: () => ({}),
@@ -82,20 +84,16 @@ it.each([['tui', true], ['rpc', false]] as const)('routes console diagnostics in
     const error = new HerdrError('unavailable', 'Destination unavailable', undefined, { key: 'machine:remote.invalid', machine: 'remote.invalid' });
     const reportConsole = captured.jobs!.monitorOptions(mount.owner()!, f.ctx as never).reportConsoleError!;
     reportConsole(error); reportConsole(error); captured.ports!.reportCleanupError!(error);
-    if (hasUI) {
-      expect(stderr).not.toHaveBeenCalled();
+    expect(stderr).not.toHaveBeenCalled();
+    if (mode === 'tui') {
       expect(warning).not.toHaveBeenCalled();
       const id = f.ctx.sessionManager.getSessionId();
       expect(readFileSync(join(paths.globalRoot, 'logs', 'warnings', `${id}.log`), 'utf8').trimEnd().split('\n'))
         .toEqual([expect.stringContaining("[herdr] Spider couldn't reach remote.invalid")]);
       expect(unseenWarnings(id)).toBe(1);
     } else {
-      expect(warning).not.toHaveBeenCalled();
-      expect(stderr).toHaveBeenCalledTimes(3);
-      expect(stderr).toHaveBeenCalledWith(expect.stringContaining("Spider couldn't reach remote.invalid"));
-      const exhausted = new HerdrError('console-cleanup-exhausted', 'Console cleanup stopped after 24 failures');
-      captured.ports!.reportCleanupError!(exhausted);
-      expect(stderr).toHaveBeenLastCalledWith('Console cleanup stopped after 24 failures\n');
+      expect(warning).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("Spider couldn't reach remote.invalid"), 'warning');
+      expect(unseenWarnings(f.ctx.sessionManager.getSessionId())).toBe(0);
     }
     stderr.mockRestore();
   } finally { await f.emit('session_shutdown', { reason: 'reload' }); await mount.dispose(); await f.close(); }

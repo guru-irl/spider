@@ -1,6 +1,12 @@
 import { paths } from "@spider/db-core";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { registerWarningFooter } from "../../warnings/index.js";
+
+/** A feature fixture can provide the indicator without starting the usage worker. */
+export function installFixtureWarningFooter({ sessionManager }: { sessionManager: { getSessionId(): string } }): void {
+  registerWarningFooter(sessionManager, sessionManager.getSessionId(), () => true);
+}
 
 export function loggedWarnings(sessionId: string, source: string, root: string = paths.globalRoot): string[] {
   try {

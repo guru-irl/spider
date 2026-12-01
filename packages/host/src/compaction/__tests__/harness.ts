@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { installFixtureWarningFooter } from '../../__tests__/fixtures/warning-log.js';
 import assert from 'node:assert/strict';
 import { beforeEach, vi } from 'vitest';
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -61,9 +62,10 @@ export function setup(child = false): any {
     },
   };
   const id = randomUUID();
-  const ctx: any = { cwd: `${ROOT}/test/cwd`, hasUI: true, ui: { notify: (text: string, kind: string) => notices.push({ text, kind }) },
+  const ctx: any = { cwd: `${ROOT}/test/cwd`, mode: child ? 'rpc' : 'tui', hasUI: true, ui: { notify: (text: string, kind: string) => notices.push({ text, kind }) },
     sessionManager: { getSessionId: () => id }, model: sessionModel, signal: undefined, modelRegistry: registry, isProjectTrusted: () => true,
     getContextUsage: () => ({ tokens: 600000, percent: 60 }) };
+  if (!child) installFixtureWarningFooter(ctx);
   const event: any = { type: 'session_before_compact', reason: 'manual', willRetry: false, signal: controller.signal,
     customInstructions: 'Preserve the boundary conditions', branchEntries: [], preparation: {
       messagesToSummarize: [user('COMPLETE HISTORY')], turnPrefixMessages: [user('SPLIT TURN PREFIX')],

@@ -87,22 +87,26 @@ function modelSide(input: FooterInput, width: number, theme?: Theme): string {
     : shorten(thinking, width);
 }
 
-function rightCluster(input: FooterInput, width: number, theme?: Theme) {
+function rightCluster(input: FooterInput, width: number, reservedBudget: number, theme?: Theme) {
+  const thinkingWidth = visibleWidth(label(input.thinking) || "off");
+  // Prefer dropping the left reserve to dropping the thinking level.
+  const budget = Math.min(width, Math.max(reservedBudget, width >= thinkingWidth ? thinkingWidth : 0));
+  const baseline = modelSide(input, budget, theme);
   const count = input.warnings ?? 0;
+  if (count <= 0 || budget < thinkingWidth) return { text: baseline, warningWidth: 0 };
+
   const dot = icon("text", "running");
   const short = ` ${count}`;
-  const compactWidth = visibleWidth(dot + short);
-  if (count <= 0 || compactWidth > width) return { text: modelSide(input, width, theme), warningWidth: 0 };
-  const dim = (text: string) => theme ? theme.fg("dim", text) : text;
   const full = `${short} ${count === 1 ? "warning" : "warnings"}`;
   const separator = " · ";
-  const modelMin = visibleWidth(label(input.thinking) || "off");
-  const labelText = visibleWidth(dot + full + separator) + modelMin <= width ? full : short;
-  const warningWidth = visibleWidth(dot + labelText);
-  const warning = (theme ? theme.fg("warning", dot) : dot) + dim(labelText);
-  const modelBudget = width - warningWidth - visibleWidth(separator);
-  const model = modelBudget > 0 ? modelSide(input, modelBudget, theme) : "";
-  return { text: warning + (model ? dim(separator) + model : ""), warningWidth };
+  const untruncated = modelSide(input, Infinity, theme);
+  for (const [labelText, model] of [[full, untruncated], [short, baseline]]) {
+    const warningWidth = visibleWidth(dot + labelText);
+    if (warningWidth + visibleWidth(separator + model) > width) continue;
+    const warning = (theme ? theme.fg("warning", dot) : dot) + (theme ? theme.fg("dim", labelText) : labelText);
+    return { text: warning + (theme ? theme.fg("dim", separator) : separator) + model, warningWidth };
+  }
+  return { text: baseline, warningWidth: 0 };
 }
 
 type FooterHeading = { line: string; hit?: { start: number; end: number } };
@@ -116,10 +120,7 @@ function heading(input: FooterInput, width: number, theme?: Theme): FooterHeadin
   const dim = (text: string) => theme ? theme.fg("dim", text) : text;
   const shorten = (text: string, budget: number) => truncateToWidth(dim(text), budget, dim("..."));
   const leftReserve = input.sessionName || input.cwd ? Math.min(12, Math.floor(width / 3)) : 0;
-  const fullRight = rightCluster(input, width, theme);
-  const fitted = visibleWidth(fullRight.text) + leftReserve + 1 > width
-    ? rightCluster(input, Math.max(0, width - leftReserve - 1), theme) : fullRight;
-  const right = fitted.warningWidth || !fullRight.warningWidth ? fitted : fullRight;
+  const right = rightCluster(input, width, Math.max(0, width - leftReserve - 1), theme);
   const budget = width - visibleWidth(right.text) - 1;
   if (budget <= 0) return align("", right, 0);
 
@@ -207,16 +208,9 @@ function statsWithMoon(input: FooterInput, width: number, moon: string, theme?: 
 /** Retain the activity icon and model; drop lower-priority stats first. */
 function paneLine(input: FooterInput, width: number, moon: string, theme?: Theme): FooterHeading {
   const moonWidth = visibleWidth(moon);
-  const fullRight = rightCluster(input, width - moonWidth - 1, theme);
+  if (width <= moonWidth) return { line: truncateToWidth(moon, width, "") };
   const reserve = input.modelName ? Math.min(16, Math.floor(width * 0.4)) : moonWidth;
-  const fitted = visibleWidth(fullRight.text) + reserve + 1 > width
-    ? rightCluster(input, Math.max(0, width - reserve - 1), theme) : fullRight;
-  const right = fitted.warningWidth || !fullRight.warningWidth ? fitted : fullRight;
-  if (!right.warningWidth) {
-    const warningsOnly = rightCluster(input, width, theme);
-    if (warningsOnly.warningWidth) return align("", warningsOnly, width - visibleWidth(warningsOnly.text));
-    if (width <= moonWidth) return { line: truncateToWidth(moon, width, "") };
-  }
+  const right = rightCluster(input, width - moonWidth - 1, Math.max(0, width - reserve - 1), theme);
   const left = statsWithMoon(input, width - visibleWidth(right.text) - 1, moon, theme);
   return align(left, right, width - visibleWidth(left) - visibleWidth(right.text));
 }

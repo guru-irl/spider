@@ -65,8 +65,8 @@ function fixture(piVersion?: string) {
 it("reports a stale shim on startup and in doctor while the agents list stays usable", async () => {
   const f = fixture();
   await f.emit("session_start");
-  expect(f.h.ui.notify.mock.calls.filter(([text]) => text === notice)).toEqual([]);
-  expect(loggedWarnings(f.ctx.sessionManager.getSessionId(), 'spider')).toEqual([notice]);
+  expect(f.h.ui.notify.mock.calls.filter(([text]) => text === notice)).toEqual([[notice, "warning"]]);
+  expect(loggedWarnings(f.ctx.sessionManager.getSessionId(), 'spider')).toEqual([]);
   const report = await f.tools.get("spider")!.execute("doctor", { action: "control", command: "doctor" }, undefined, undefined, f.ctx);
   expect(report.details.lines).toContain(`- ${notice}`);
 
@@ -81,8 +81,8 @@ it("reports a stale shim on startup and in doctor while the agents list stays us
   await open;
   expect(f.h.focused()).toBe(f.h.view.editor);
   await f.emit("session_start");
-  expect(f.h.ui.notify.mock.calls.filter(([text]) => text === notice)).toEqual([]);
-  expect(loggedWarnings(f.ctx.sessionManager.getSessionId(), 'spider')).toEqual([notice]);
+  expect(f.h.ui.notify.mock.calls.filter(([text]) => text === notice)).toEqual([[notice, "warning"]]);
+  expect(loggedWarnings(f.ctx.sessionManager.getSessionId(), 'spider')).toEqual([]);
 });
 
 it("reports missing shim version metadata in spider control doctor", async () => {

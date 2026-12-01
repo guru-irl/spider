@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-import { loggedWarnings } from './fixtures/warning-log.js';
+import { installFixtureWarningFooter, loggedWarnings } from './fixtures/warning-log.js';
 import { afterEach, expect, test, vi } from 'vitest';
 import { copyFile, cp, mkdir, readFile, writeFile, symlink } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
@@ -70,7 +70,7 @@ async function fixture(mode: 'fake' | 'hc' = 'fake') {
           readUsage: async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null }), scheduler: { listTriggers: () => [], subscribe: () => () => {} } } });
       mounts.push(mount); return mount;
     };
-    const start = async () => { for (const hook of [...hooks.get('session_start') ?? []]) await hook({ reason: 'reload' }, ctx); };
+    const start = async () => { installFixtureWarningFooter(ctx); for (const hook of [...hooks.get('session_start') ?? []]) await hook({ reason: 'reload' }, ctx); };
     const shutdown = async () => { for (const hook of [...hooks.get('session_shutdown') ?? []]) await hook({ reason: 'reload' }, ctx); };
     return { h, registry, ctx, hooks, notices, noticeLevels, errors, start, shutdown, mounted, environment, nextSession: () => { session = 'next-session'; }, feed: join(h.directories.global, 'herdr/sessions/owner-session/session.json') };
   } catch (error) { await h.close(); throw error; }

@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { join, resolve } from 'node:path';
 import { paths } from '@spider/db-core';
 import { effectiveHerdrConfigPath } from '../herdr/mount.js';
-import { loggedWarnings } from './fixtures/warning-log.js';
+import { installFixtureWarningFooter, loggedWarnings } from './fixtures/warning-log.js';
 
 const savedGlobalRoot = paths.globalRoot;
 const roots: string[] = [];
@@ -19,13 +19,14 @@ test.each(['herdr.config', 'herdr.enabled'])('shared session lookup logs ignored
   await writeFile(join(root, '.spider/config.json'), JSON.stringify({ [key]: key === 'herdr.config' ? './untrusted.json' : true }));
   let session = 'first'; const messages: { text: string; level: string }[] = [];
   const manager = { getSessionId: () => session };
-  const ctx = { cwd: root, hasUI: true, sessionManager: manager, ui: { notify: (text: string, level: string) => messages.push({ text, level }) } };
+  const ctx = { cwd: root, mode: 'tui', hasUI: true, sessionManager: manager, ui: { notify: (text: string, level: string) => messages.push({ text, level }) } };
+  installFixtureWarningFooter(ctx);
   const lookup = effectiveHerdrConfigPath as (cwd: string, ctx?: unknown) => string | null;
   lookup(root, ctx); vi.resetModules();
   const reloaded = await import('../herdr/mount.js'); reloaded.effectiveHerdrConfigPath(root, ctx as never);
   const warning = `Spider ignores the repository's ${key} setting. Move it to the global spider settings if you want to use it.`;
   expect(loggedWarnings('first', 'herdr')).toEqual([warning]);
-  session = 'second'; lookup(root, ctx);
+  session = 'second'; installFixtureWarningFooter(ctx); lookup(root, ctx);
   expect(loggedWarnings('first', 'herdr')).toEqual([warning]);
   expect(loggedWarnings('second', 'herdr')).toEqual([warning]);
   expect(messages).toEqual([]);

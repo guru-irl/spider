@@ -32,6 +32,14 @@ function warn(error: unknown) {
   process.stderr.write(`spider-compaction: ${message.replace(/[\r\n]+/g, " ")}\n`);
 }
 
+/** Error messages can quote provider responses or model settings, including credentials. */
+function diagnosticKind(error: unknown): string {
+  if (!(error instanceof Error)) return "Unknown error";
+  const { code, name } = error as NodeJS.ErrnoException;
+  if (typeof code === "string" && /^[A-Z][A-Z0-9_]{0,39}$/.test(code)) return code;
+  return typeof name === "string" && /^[a-zA-Z]{0,40}Error$/.test(name) ? name : "Error";
+}
+
 /** Map of "provider/id" -> compactAtPercent (0 < pct < 100). */
 type ThresholdMap = Map<string, number>;
 
@@ -291,7 +299,7 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): void
         const reason = error instanceof Error ? error.message : String(error);
         const message = `spider-compaction: could not read config (${reason}); inactive for this attempt`;
         if (ctx.hasUI && inline) ctx.ui.notify(message, 'warning');
-        else if (ctx.hasUI) backgroundWarning(ctx, 'spider-compaction: could not read config; inactive for this attempt', 'compaction');
+        else if (ctx.hasUI) backgroundWarning(ctx, `spider-compaction: could not read config (${diagnosticKind(error)}); inactive for this attempt`, 'compaction');
         else warn(message.replace(/^spider-compaction: /, ''));
       }
       return undefined;
@@ -360,7 +368,7 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): void
         const message = error instanceof Error ? error.message : String(error);
         if (isChild) warn(`could not parse models.json (${message})`);
         // JSON parse errors can quote the contents of models.json, including keys.
-        else backgroundWarning(ctx, "spider-compaction: could not parse models.json", "compaction");
+        else backgroundWarning(ctx, `spider-compaction: could not parse models.json (${diagnosticKind(error)})`, "compaction");
       }
       cache = { mtimeMs, map: new Map() };
       return cache.map;
@@ -524,7 +532,7 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): void
       const message = `spider-compaction: ${label} summary failed (${reason}); using default compaction`;
       if (ctx.hasUI && inline) ctx.ui.notify(message, "warning");
       // Do not write raw provider errors to disk: they can contain credentials.
-      else if (ctx.hasUI) backgroundWarning(ctx, `spider-compaction: ${label} summary failed; using default compaction`, "compaction");
+      else if (ctx.hasUI) backgroundWarning(ctx, `spider-compaction: ${label} summary failed (${diagnosticKind(error)}); using default compaction`, "compaction");
       else warn(message.replace(/^spider-compaction: /, ""));
       return;
     }

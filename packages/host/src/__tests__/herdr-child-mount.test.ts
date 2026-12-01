@@ -48,8 +48,8 @@ it.each([true, false])('Herdr mount failure cannot take down spider (child=%s)',
     for (const event of [{ reason: 'startup' }, { reason: 'reload' }]) {
       for (const fn of hooks.get('session_start') ?? []) if (!previousStarts.has(fn)) await fn(event, ctx);
     }
-    expect(notices).toEqual([]);
-    expect(loggedWarnings(id, 'herdr')).toEqual(["Spider couldn't start its Herdr features in this session. Everything else in spider still works. Run /herdr-setup to print the doctor command for this machine."]);
+    expect(loggedWarnings(id, 'herdr')).toEqual([]);
+    expect(notices).toEqual(["Spider couldn't start its Herdr features in this session. Everything else in spider still works. Run /herdr-setup to print the doctor command for this machine."]);
   } finally {
     mount.mockRestore();
     for (const fn of hooks.get('session_shutdown') ?? []) await fn({ reason: 'quit' }, ctx);

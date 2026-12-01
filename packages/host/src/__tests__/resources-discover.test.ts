@@ -143,9 +143,9 @@ describe("resources_discover", () => {
 
   it("notifies once when it skips repository skills", async () => {
     const { cwd, notices, warnings, hasProjectSkill } = await discoverWithPi("notice", { reload: true });
-    expect(notices).not.toHaveBeenCalled();
-    expect(warnings).toEqual([expect.stringContaining(cwd)]);
-    expect(warnings[0]).toContain("/trust");
+    expect(notices).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(cwd), "warning");
+    expect(notices.mock.calls[0]![0]).toContain("/trust");
+    expect(warnings).toEqual([]);
     expect(hasProjectSkill).toBe(false);
   });
 

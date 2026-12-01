@@ -1,4 +1,4 @@
-import { loggedWarnings } from '../__tests__/fixtures/warning-log.js';
+import { installFixtureWarningFooter, loggedWarnings } from '../__tests__/fixtures/warning-log.js';
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { setImmediate as nextTick } from "node:timers/promises";
@@ -99,6 +99,7 @@ describe("decision delivery", () => {
     const notices: string[] = [];
     const fixture = createHostSessionFixture({ cwd, sessionId: manager.getSessionId(), sessionManager: manager, hasUI: mode !== "print", notify: message => notices.push(message) });
     const ctx = { ...fixture.ctx, mode, ui: { ...fixture.ctx.ui, custom: async () => undefined } } as unknown as ExtensionContext;
+    if (mode === "tui") installFixtureWarningFooter(ctx);
     fixture.setPersistMessages(persist);
     const send = fixture.pi.sendMessage;
     if (throws) fixture.pi.sendMessage = message => { send(message); throw new Error("fixture send fails"); };

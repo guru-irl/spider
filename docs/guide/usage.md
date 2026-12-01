@@ -91,7 +91,9 @@ With text icons, the idle line starts with `○`. The icon animates while the ag
 
 The working directory, branch and session name stay on the first row. Extension statuses appear when there are any. In narrow panes, cache read and write tokens disappear first, followed by input and output tokens, the month item, cache hits, credits, and context. Token totals follow pi's session history across all entries, including copied fork history, compaction and usage appended in the background. The footer renders from cached values and does not open the ledger. Turning `usage.footer` off brings back pi's built-in footer and leaves the agents widget as it is.
 
-An amber dot and a warning count appear before the model name when the session has new background warnings. Click the count in fullscreen Pi or run `/warnings` to open the private session log and clear the count. If the editor cannot open, Spider shows the log path instead. Errors and warnings that reply to your commands still appear in the transcript.
+In interactive Pi, Spider's usage footer shows an amber dot and a count when the session has new background warnings. Narrow footers shorten or hide the count before cutting the model name or thinking level. Click the count in fullscreen Pi or run `/warnings` to open the private log at `~/.pi/agent/spider/logs/warnings/<session-id>.log` and clear the count. If the editor cannot open, Spider shows the log path instead.
+
+If the Spider footer is unavailable, replaced, or disabled with `usage.footer: false`, warnings appear inline instead. Warnings also stay inline if Spider cannot write the log. Errors and replies to commands still appear in the transcript.
 
 ## Collection, privacy and diagnostics
 

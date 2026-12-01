@@ -1,6 +1,6 @@
-import { backgroundWarning } from "../warnings/index.js";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { sessionIdOf } from "../session-context";
+import { backgroundWarning } from "../warnings/index.js";
 import { answerText } from "./actions";
 import { hasDecisionUi, type DecisionSession } from "./session";
 import type { AnsweredDecision, DecisionAnswer, DecisionId } from "./types";

@@ -1,4 +1,4 @@
-import { loggedWarnings } from './fixtures/warning-log.js';
+import { installFixtureWarningFooter, loggedWarnings } from './fixtures/warning-log.js';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
@@ -36,7 +36,7 @@ function mounted() {
     { packageRoot: root, actionContext: () => ({}), views: { agents: { open() {} }, todos: { handler() {} }, usage: { handler() {} }, memory() {}, loop: { handler() {} } } });
   return mount;
 }
-async function start(ctx: ReturnType<typeof context>) { for (const handler of [...hooks.get('session_start') ?? []]) await handler({}, ctx); }
+async function start(ctx: ReturnType<typeof context>) { if (ctx.hasUI) installFixtureWarningFooter(ctx); for (const handler of [...hooks.get('session_start') ?? []]) await handler({}, ctx); }
 async function settings(values: Record<string, unknown>) { for (const [key, value] of Object.entries(values)) globalConfig.set(key, value); }
 async function configured() {
   await writeFile(join(globalRoot, 'herdr/config.json'), JSON.stringify({ globalRoot, agentDirectory: join(root, 'agent'), shellRc: join(root, 'shellrc'), core: { binary: join(root, 'hc'), config: join(root, 'core.toml') }, app: { binary: join(root, 'app-cli'), home: join(root, 'app') }, spaces: [], machines: [] }));

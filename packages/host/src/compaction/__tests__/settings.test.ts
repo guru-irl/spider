@@ -66,11 +66,13 @@ test('threshold parsing caches by mtime, uses valid overrides and fails closed',
   }
   save(JSON.stringify({ providers: { [model.provider]: { models: [{ id: model.id, compactAtPercent: 60 }] } } }));
   await end({}, f.ctx); expect(calls).toBe(3);
-  for (const raw of ['{', '{"providers":{"p":{"models":{}}}}']) {
+  for (const raw of ['not-valid-json-fixture', '{"providers":{"p":{"models":{}}}}']) {
     save(raw); await end({}, f.ctx); await end({}, f.ctx); expect(calls).toBe(3);
   }
   expect(f.notices).toEqual([]);
-  expect(loggedWarnings(f.ctx.sessionManager.getSessionId(), 'compaction').filter(text => /could not parse/.test(text))).toHaveLength(1);
+  const warnings = loggedWarnings(f.ctx.sessionManager.getSessionId(), 'compaction');
+  expect(warnings).toEqual([expect.stringContaining('could not parse models.json (SyntaxError)')]);
+  expect(warnings[0]).not.toContain('not-valid-json-fixture');
   save(JSON.stringify({ providers: { [model.provider]: { models: [{ id: model.id, compactAtPercent: 60 }] } } }));
   await end({}, f.ctx); expect(calls).toBe(4);
   f.ctx.getContextUsage = () => ({ percent: null, tokens: null });
@@ -90,8 +92,10 @@ for (const child of [false, true]) for (const ext of ['per-model-compaction.ts',
       if (child) expect(await f.handlers.get('turn_end')({ outcome: 'completed', entries: [], toolResults: [{}] }, f.ctx)).toBeUndefined();
       else { expect(await f.run()).toBeUndefined(); let calls = 0; f.ctx.compact = () => calls++; await f.handlers.get('agent_end')({}, f.ctx); expect(calls).toBe(0); }
       expect(summaryCalls).toHaveLength(0);
-      expect(f.notices).toEqual([]);
-      const messages = loggedWarnings(f.ctx.sessionManager.getSessionId(), 'compaction');
+      const logged = loggedWarnings(f.ctx.sessionManager.getSessionId(), 'compaction');
+      const messages = child ? f.notices.map((notice: { text: string }) => notice.text) : logged;
+      if (child) expect(logged).toEqual([]);
+      else expect(f.notices).toEqual([]);
       expect(messages).toHaveLength(1);
       expect(stderr).not.toHaveBeenCalled();
       expect(messages[0]).toContain(ext); expect(messages[0]).toContain('installed in');
@@ -147,7 +151,7 @@ for (const child of [false, true]) for (const threshold of [false, true]) test(`
 // Break: reader exceptions escape or repeatedly warn at threshold boundaries.
 for (const child of [false, true]) test(`config read failure is inactive and warns once: child=${child}`, async () => {
   const f = setup(child); if (child) childHistory(f);
-  f.readConfig.mockImplementation(() => { throw new Error('fixture config failure'); });
+  f.readConfig.mockImplementation(() => { throw Object.assign(new Error('fixture config failure'), { code: 'EACCES' }); });
   const compact = vi.fn(); f.ctx.compact = compact;
   const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
   try {
@@ -157,8 +161,10 @@ for (const child of [false, true]) test(`config read failure is inactive and war
       if (!child) expect(await f.run()).toBeUndefined();
     }
     expect(summaryCalls).toHaveLength(0); expect(compact).not.toHaveBeenCalled();
-    expect(f.notices).toEqual([]);
-    expect(loggedWarnings(f.ctx.sessionManager.getSessionId(), 'compaction').filter(text => /could not read config/.test(text))).toHaveLength(1);
+    const logged = loggedWarnings(f.ctx.sessionManager.getSessionId(), 'compaction');
+    const message = expect.stringContaining('could not read config (EACCES)');
+    expect(logged).toEqual(child ? [] : [message]);
+    expect(f.notices).toEqual(child ? [{ text: message, kind: 'warning' }] : []);
     expect(stderr).not.toHaveBeenCalled();
     f.readConfig.mockImplementation(() => f.config);
     const result = child ? await f.handlers.get('turn_end')(childTurn, f.ctx) : await f.run();

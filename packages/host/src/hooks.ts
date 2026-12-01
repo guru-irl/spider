@@ -1,4 +1,3 @@
-import { backgroundWarning } from "./warnings/index.js";
 // packages/host/src/hooks.ts
 // Phase 0 registers EMPTY (no-op) handlers for every hook in the contract's
 // "Hook wiring" table. Later phases replace each body.
@@ -30,6 +29,7 @@ import { contributeSkillPaths, projectSkillsDir } from "@spider/superpowers";
 import { reapOrphanRuns, pollPendingMessages } from "@spider/subagents";
 import { execEnforcement } from "./control";
 import type { HerdrToolGuard } from "@spider/herdr/ssh/register";
+import { backgroundWarning } from "./warnings/index.js";
 
 export interface PiLikeAPI {
   on(name: string, fn: (...args: unknown[]) => unknown): void;

@@ -24,7 +24,7 @@ const roots: string[] = [];
 type Factory = (input: unknown) => {
   enroll(peer: Peer, hubMachineId: string, coreUnit: string): Promise<void>;
   setEnabled(peer: Peer, hubMachineId: string, enabled: boolean): Promise<void>;
-  installRelease(peer: Peer, input: { bytes: Buffer; sha256: string; npmPrefix: string; globalRoot: string; pi: string; intercom: "spider-owned" }): Promise<{ pi: string; cli: string; supervisor: string }>;
+  installRelease(peer: Peer, input: { bytes: Buffer; sha256: string; npmPrefix: string; globalRoot: string; pi: string; intercom: "spider-owned"; allowRunningPi?: true; reportPiUsage?: (usage: { running: number; skipped: number; roamingEnabled: boolean }) => void }): Promise<{ pi: string; cli: string; supervisor: string }>;
   installFiles(peer: Peer, files: readonly { path: string; bytes: Buffer; mode: 0o600 | 0o700 }[], expectedSettingsFingerprint?: string): Promise<void>;
   installCredentialFiles(peer: Peer, files: readonly { path: string; bytes: Buffer; mode: 0o600 | 0o700 }[], providers: readonly string[], expectedSettingsFingerprint?: string): Promise<void>;
   auth(peer: Peer, operationId: string): import("../auth").AuthPorts;
@@ -162,6 +162,56 @@ function releaseNpm(f: ReturnType<typeof fixture>, requireCpu = false, output?: 
   return log;
 }
 
+it.each([
+  { name: "enrollment process", running: 1, enabled: false, override: false, same: false, refused: true },
+  { name: "enabled roaming", running: 0, enabled: true, override: false, same: false, refused: true },
+  { name: "only another enrollment", running: 0, enabled: false, override: false, same: false, refused: false },
+  { name: "explicit override", running: 1, enabled: true, override: true, same: false, refused: false },
+  { name: "same version", running: 1, enabled: true, override: false, same: true, refused: false },
+])("protects in-place pi changes: $name", async ({ running, enabled, override, same, refused }) => {
+  const f = fixture(), oldPi = "#!/bin/sh\necho 1.2.0\n", version = same ? "1.2.0" : "2.3.4";
+  const log = releaseNpm(f, false, undefined, version);
+  mkdirSync(dirname(f.peer.pi), { mode: 0o700 });
+  writeFileSync(f.peer.pi, oldPi, { mode: 0o700 });
+  writeFileSync(join(f.globalRoot, "roam/config.json"), JSON.stringify({ enabled, role: "box", machineId: f.peer.machineId,
+    hubMachineId: "22222222-2222-4222-8222-222222222222", peers: [], coreUnit: "fixture.service" }), { mode: 0o600 });
+  // Substitute a procfs snapshot, without depending on the host's processes or names.
+  const scoped = "PI_CODING_AGENT_DIR=" + f.agentDir;
+  f.launchState.workerPrelude = `{
+    const list = paFs.readdirSync, read = paFs.readFileSync;
+    paFs.readdirSync = function(path) { return path === '/proc' ? ['21', '22', '23', '24', '25', 'sys'] : list.apply(this, arguments); };
+    paFs.readFileSync = function(path) {
+      if (path === '/proc/21/environ') return Buffer.from(${JSON.stringify((running ? scoped : scoped + "-other") + "\0X=1\0")});
+      if (path === '/proc/22/environ') return Buffer.from(${JSON.stringify("PI_CODING_AGENT_DIR=/other/agent\0")});
+      if (path === '/proc/23/environ') throw Object.assign(new Error('unreadable'), {code:'EACCES'});
+      if (path === '/proc/24/environ') throw Object.assign(new Error('gone'), {code:'ENOENT'});
+      if (path === '/proc/25/environ') return Buffer.alloc(0);
+      return read.apply(this, arguments);
+    };
+    paSync();
+  }`;
+  const usage = vi.fn();
+  const input = { ...f.input, pi: version, ...(override ? { allowRunningPi: true as const } : {}), reportPiUsage: usage };
+  const adapter = create!(f.options);
+  const install = adapter.installRelease(f.peer, input);
+  if (refused) {
+    await expect(install).rejects.toMatchObject({ code: "pi-in-use" });
+    expect(readFileSync(f.peer.pi, "utf8")).toBe(oldPi);
+    expect(readFileSync(log, "utf8")).not.toContain('"--global"');
+    expect(existsSync(f.peer.cli)).toBe(true);
+    expect(JSON.parse(readFileSync(join(f.globalRoot, "roam/provision/op-1/release-receipt.json"), "utf8")))
+      .toMatchObject({ state: "failed", reason: "pi-in-use" });
+    const next = create!({ ...f.options, operationId: "op-2" });
+    await next.cleanupSecrets(f.peer);
+    await expect(next.installRelease(f.peer, { ...input, allowRunningPi: true })).resolves.toMatchObject({ pi: f.peer.pi });
+  } else {
+    await expect(install).resolves.toMatchObject({ pi: f.peer.pi });
+    expect(readFileSync(log, "utf8")).toContain('"--global"');
+  }
+  if (same || override) expect(usage).not.toHaveBeenCalled();
+  else expect(usage).toHaveBeenCalledExactlyOnceWith({ running, roamingEnabled: enabled, skipped: 3 });
+}, 10_000);
+
 it("upgrades an existing global pi without changing its path or reusing its old release receipt", async () => {
   const f = fixture(), log = releaseNpm(f);
   await create!(f.options).installRelease(f.peer, f.input);
@@ -213,7 +263,7 @@ it("requires the installed pi to report the requested version", async () => {
 
 it("rejects a non-exact pi version before asking the box to install", async () => {
   const f = fixture();
-  await expect(create!(f.options).installRelease(f.peer, { ...f.input, pi: "^2.3.4" })).rejects.toMatchObject({ code: "release-hash-mismatch" });
+  await expect(create!(f.options).installRelease(f.peer, { ...f.input, pi: "^2.3.4" })).rejects.toMatchObject({ code: "invalid-release" });
   expect(f.requests).toEqual([]);
 });
 

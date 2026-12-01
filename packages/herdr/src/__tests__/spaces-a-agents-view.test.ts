@@ -432,6 +432,34 @@ it.each([
   } finally { await h.close(); }
 });
 
+it.each(['quit', 'handoff', 'unexpected', null] as const)('ignores a live feed with %s even after a confirmed quit', async reason => {
+  const h = exitFixture();
+  try {
+    await h.initial();
+    await h.change(exitPath); h.test.flushTasks();
+    expect(Boolean(byId(h.test.view.render(h.test.cx), 'ag-local'))).toBe(false);
+    h.setRead(async () => JSON.stringify({ ...h.closed, lifecycle: 'live', closeReason: reason,
+      generation: 'gen-two', owner: { ...h.closed.owner, generation: 'gen-two' } }));
+    await h.change(exitPath); h.test.flushTasks();
+    expect(Boolean(byId(h.test.view.render(h.test.cx), 'ag-local'))).toBe(false);
+    expect(texts(h.test.view.render(h.test.cx))).not.toContain('Quitting agent');
+  } finally { await h.close(); }
+});
+
+it('allows a new live owner without a close reason to clear stale native status', async () => {
+  const h = exitFixture();
+  try {
+    await h.initial();
+    await h.change(exitPath); h.test.flushTasks();
+    expect(Boolean(byId(h.test.view.render(h.test.cx), 'ag-local'))).toBe(false);
+    const { closeReason: _ignored, ...withoutReason } = h.closed;
+    h.setRead(async () => JSON.stringify({ ...withoutReason, lifecycle: 'live',
+      generation: 'gen-two', owner: { ...h.closed.owner, generation: 'gen-two' } }));
+    await h.change(exitPath); h.test.flushTasks();
+    expect(Boolean(byId(h.test.view.render(h.test.cx), 'ag-local'))).toBe(true);
+  } finally { await h.close(); }
+});
+
 it('retains the hide through a stale binding and stale native status, then forgets it', async () => {
   const h = exitFixture();
   try {

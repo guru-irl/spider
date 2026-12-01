@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { afterEach, expect, test } from 'vitest';
+import { afterEach, expect, test, vi } from 'vitest';
 import { lstat, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { paths } from '@spider/db-core';
 import { processStartTime } from '../../../subagents/src/process-identity.js';
+import * as processIdentity from '../../../subagents/src/process-identity.js';
 import type { Owner, SessionFeed } from '../contracts.js';
 import { readPrivateJson } from '../sessions/registry.js';
 import { startSessionEndpoint, type SessionEndpointPorts } from './ipc-server.js';
@@ -65,6 +66,25 @@ test('claims a feed when the recorded writer pid was reused', async () => {
     await expect(ensureFeedWriter(root, next)).resolves.toBeUndefined();
     expect(await readWriter()).toEqual({ pid: process.pid, startIdentity: processStartTime(process.pid), generation: next.generation });
   } finally { await endpoint.dispose(); }
+});
+
+test('does not replace or declare dead an unverified writer', async () => {
+  const { root, owner, endpoint, readWriter } = await fixture();
+  const pid = 2147483647;
+  const previous = { pid, startIdentity: 'unverified', generation: owner.generation };
+  const next = { ...owner, generation: 'second' as Owner['generation'] };
+  const kill = process.kill.bind(process), startTime = processStartTime;
+  try {
+    await writeFile(join(root, 'feed-writers', `${owner.sessionId}.json`), JSON.stringify(previous));
+    vi.spyOn(processIdentity, 'processStartTime').mockImplementation(target => target === pid ? null : startTime(target));
+    vi.spyOn(process, 'kill').mockImplementation((target, signal) => {
+      if (target === pid && signal === 0) throw Object.assign(new Error('permission denied'), { code: 'EPERM' });
+      return kill(target, signal);
+    });
+    expect(await observeFeedWriter(root, owner.sessionId)).toEqual({ kind: 'unknown' });
+    await expect(ensureFeedWriter(root, next)).rejects.toMatchObject({ code: 'feed-writer-occupied' });
+    expect(await readWriter()).toEqual(previous);
+  } finally { vi.restoreAllMocks(); await endpoint.dispose(); }
 });
 
 test.each([undefined, 'wrong-generation'] as const)('non-quit disposal (%s) releases the writer for the next generation', async reason => {

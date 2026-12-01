@@ -833,6 +833,11 @@ export function openStaging(root: string, peer: string, limits: Limits): Staging
         }
         if (present(target)) {
           verifyStagedFile(target, manifest, prefixes);
+          // Completion is recorded only after the rename and ancestor sync.
+          if (row.complete) {
+            touch(manifest.id);
+            return target;
+          }
         } else {
           const part = `${target}.part`;
           let output: number;

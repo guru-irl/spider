@@ -9,6 +9,7 @@ import { inventory } from "./inventory";
 import { isMachineId } from "./machine-id";
 import { isProvisionAction, isProvisionCause } from "./provision-remote-script";
 import { doctorPeer } from "./resource-doctor";
+import { isExactPiVersion } from "./release-request";
 import { describeSelectedFiles, prepareSelectedFiles, readPrivateBytes, selectedSettingsDigests, SelectedFilesError } from "./selected-files";
 import type { PreparedFiles, SelectedFileMetadata } from "./selected-files";
 import { destinationPermissionPath, isPermissionTighteningCount, permissionRepairCommand, permissionTreeRoot, isAgentModeFailure, isInstallModeFailure, isAgentModeRepairs, agentModeRefusal } from "./provision-permissions";
@@ -60,7 +61,7 @@ function validate(input: ProvisionRequest, ports: ProvisionPorts): void {
       !inside(destination.npmPrefix, peer.pi) || !inside(destination.npmPrefix, peer.cli) || !inside(destination.npmPrefix, destination.supervisor)) {
     throw new Error("invalid-provision-destination");
   }
-  if (!/^[a-f0-9]{64}$/.test(ports.release.spiderSha256) || ports.release.pi !== "1.2.0" || ports.release.intercom !== "spider-owned" ||
+  if (!/^[a-f0-9]{64}$/.test(ports.release.spiderSha256) || !isExactPiVersion(ports.release.pi) || ports.release.intercom !== "spider-owned" ||
       ports.release.nodeRange !== "22.23.4 || 26.4.0") throw new Error("invalid-release");
 }
 function safeReason(error: unknown): string {
@@ -228,6 +229,7 @@ async function provisionLocked(input: ProvisionRequest, ports: ProvisionPorts): 
       destinations: { ...ports.destination, globalRoot: peer.globalRoot, pi: peer.pi },
       selectedFiles: previewFiles, settingsKeys: approvedSettings?.changedKeys ?? [], settingsFingerprint: approvedSettings?.fingerprint ?? null,
       providers: [...input.confirmedProviders], warnings: ["Hand-edited selected files may need re-editing after provisioning.",
+        ...(observed.pi === null ? [] : [`This upgrade replaces pi in place with ${ports.release.pi}. Close running pi sessions on the box before continuing.`]),
         ...(input.replaceCorePin ? ["The stopped box's enrolled core pin will be replaced; both identities are journaled."] : [])] });
     if (!consent) {
       if (!await ports.confirm(peer.alias, [...input.confirmedProviders])) return finishRefusal("consent-refused");

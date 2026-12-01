@@ -1,16 +1,21 @@
 import { defineConfig } from "vite";
 import { builtinModules } from "node:module";
 import entries from "./scripts/roam-entries.json" with { type: "json" };
+import manifest from "./package.json" with { type: "json" };
 import { archiveMaps, sourcemap } from "./scripts/selection/build-maps.mjs";
 
 const builtins = new Set(builtinModules.flatMap(name => [name, `node:${name}`]));
 const native = ["better-sqlite3", "sqlite-vec"];
+const piPin = manifest.devDependencies?.["@earendil-works/pi-coding-agent"];
 
 export default defineConfig(({ mode }) => {
   if (!Object.hasOwn(entries, mode)) throw new Error("Unknown roaming build entry");
   const entry = entries[mode];
   return {
-    define: { "import.meta.spiderIntercomBrokerRelative": JSON.stringify("../intercom/broker.mjs") },
+    define: {
+      "import.meta.spiderIntercomBrokerRelative": JSON.stringify("../intercom/broker.mjs"),
+      "import.meta.spiderBoxPiPin": JSON.stringify(typeof piPin === "string" ? piPin : null),
+    },
     plugins: [{
       name: "roam-no-pi-imports",
       enforce: "pre",

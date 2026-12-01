@@ -97,7 +97,7 @@ export async function doctorPeer(peer: BootstrapPeer, ports: DoctorPorts): Promi
   if (value.diskFreeBytes === null) warning("Free disk space at the install root is unknown.");
 
   if (value.pi === null) block("The pi executable is unavailable on the box.");
-  else if (value.piVersion !== ports.release.pi) block("The pi executable does not report the required version 1.2.0.");
+  else if (value.piVersion !== ports.release.pi) block(`The pi executable does not report the required version ${ports.release.pi}.`);
   if (!value.spider.installed) block("The spider release is not installed on the box.");
   else if (!value.spider.nativeModuleReady) block("The spider native SQLite module is unavailable.");
   if (!fileReady(value.auth.pi)) block("The pi auth file is missing, unreadable, or has unsafe ownership or mode.");

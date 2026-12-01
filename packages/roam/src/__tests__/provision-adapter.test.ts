@@ -236,8 +236,8 @@ it.each([false, true])("runs both npm installs at low priority (ionice available
   await expect(create!(f.options).installRelease(f.peer, f.input)).resolves.toMatchObject({ pi: f.peer.pi, cli: f.peer.cli });
   const npm = readFileSync(npmLog, "utf8").trim().split("\n").map(line => JSON.parse(line));
   expect(npm.map(call => call.args)).toEqual([
-    ["install", "--global", "--prefix", f.npmPrefix, "--no-audit", "--no-fund", "@earendil-works/pi-coding-agent@1.2.0"],
     ["install", "--prefix", join(f.npmPrefix, "spider-releases", f.input.sha256), "--no-audit", "--no-fund", join(f.globalRoot, "roam/provision/op-1/release-release.tgz")],
+    ["install", "--global", "--prefix", f.npmPrefix, "--no-audit", "--no-fund", "@earendil-works/pi-coding-agent@1.2.0"],
   ]);
   expect(npm.map(call => [call.root, call.cuda, call.color, call.loglevel])).toEqual(Array(2).fill([f.globalRoot, "skip", "false", "notice"]));
   const executable = join(f.bin, "npm");
@@ -813,7 +813,7 @@ it("reports an npm launch failure when npm exists but its interpreter is missing
   await expect(adapter.installRelease(f.peer, f.input)).rejects.toMatchObject({ code: "npm-install-failed" });
   const receipt = JSON.parse(readFileSync(join(f.globalRoot, "roam", "provision", "op-1", "release-receipt.json"), "utf8"));
   expect(receipt).toMatchObject({ state: "failed", reason: "npm-install-failed", diagnostic: {
-    step: "pi", exitCode: 127, signal: null, npmCode: null, packageName: null,
+    step: "release", exitCode: 127, signal: null, npmCode: null, packageName: null,
   } });
   expect(receipt).not.toHaveProperty("stderrTail");
 }, 10_000);
@@ -823,7 +823,7 @@ it("records an outside npm kill without timeout evidence", async () => {
   writeFileSync(join(f.bin, "npm"), `#!${process.execPath}\nprocess.kill(process.pid, 'SIGTERM');\n`, { mode: 0o700 });
   await expect(create!(f.options).installRelease(f.peer, f.input)).rejects.toMatchObject({ code: "npm-install-failed" });
   const receipt = JSON.parse(readFileSync(join(f.globalRoot, "roam", "provision", "op-1", "release-receipt.json"), "utf8"));
-  expect(receipt.diagnostic).toEqual({ step: "pi", exitCode: null, signal: "SIGTERM", npmCode: null, packageName: null });
+  expect(receipt.diagnostic).toEqual({ step: "release", exitCode: null, signal: "SIGTERM", npmCode: null, packageName: null });
 }, 10_000);
 
 it("stops a timed-out npm process group and records its signal", async () => {
@@ -833,7 +833,7 @@ it("stops a timed-out npm process group and records its signal", async () => {
   const adapter = create!({ ...f.options, limits: { ...f.options.limits, importMs: 600, retryDelaysMs: [50] } });
   await expect(adapter.installRelease(f.peer, f.input)).rejects.toMatchObject({ code: "npm-install-failed" });
   const receipt = JSON.parse(readFileSync(join(f.globalRoot, "roam", "provision", "op-1", "release-receipt.json"), "utf8"));
-  expect(receipt.diagnostic).toEqual({ step: "pi", exitCode: null, signal: "SIGKILL", npmCode: null, packageName: null, timedOut: true });
+  expect(receipt.diagnostic).toEqual({ step: "release", exitCode: null, signal: "SIGKILL", npmCode: null, packageName: null, timedOut: true });
   expect(JSON.stringify(receipt)).not.toContain("npm error waiting for fixture");
   if (!existsSync(ready)) throw new Error("fixture grandchild never started");
   writeFileSync(trigger, "write");
@@ -934,8 +934,8 @@ it("reconciles a lost release-launch reply and never runs a duplicate installati
   const calls = readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line) as { args: string[]; root: string });
   expect(calls).toHaveLength(2);
   expect(calls.every(call => call.root === f.globalRoot)).toBe(true);
-  expect(calls[0].args).toContain("@earendil-works/pi-coding-agent@1.2.0");
-  expect(calls[1].args.some(arg => arg.endsWith("release.tgz"))).toBe(true);
+  expect(calls[0].args.some(arg => arg.endsWith("release.tgz"))).toBe(true);
+  expect(calls[1].args).toContain("@earendil-works/pi-coding-agent@1.2.0");
   expect(JSON.parse(readFileSync(join(f.root, "pi-release-calls"), "utf8").trim())).toEqual(["--version"]);
   expect(existsSync(join(f.agentDir, "intercom", "broker.sock"))).toBe(false);
   expect(existsSync(f.calls)).toBe(false);

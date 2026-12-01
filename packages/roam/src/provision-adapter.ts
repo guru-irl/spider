@@ -11,6 +11,7 @@ import { assertCredentialSelectedFile, assertPublicSelectedFile } from "./select
 import type { EnrollmentReservation } from "./peer-reservations";
 import type { ProvisionTransport } from "./transport";
 import type { InstalledRelease, ReleaseReason } from "./release-receipt";
+import { isExactPiVersion } from "./release-request";
 import { destinationPermissionPath, isPermissionTighteningCount, permissionTreeRoot, isAgentModeFailure, isInstallModeFailure, isAgentModeRepairs, agentModeRefusal } from "./provision-permissions";
 
 export { getProvisionRemoteScript } from "./provision-remote-script";
@@ -197,8 +198,8 @@ export function createHcProvisionAdapter(options: AdapterOptions): HcProvisionAd
       if (replaceCorePin) return (value as { replacement: import("./enrollment").CorePinReplacement }).replacement;
     },
     async cleanupSecrets(target: Peer) { await action(target, "clear-secrets"); },
-    async installRelease(target: Peer, input: { bytes: Buffer; sha256: string; npmPrefix: string; globalRoot: string; pi: "1.2.0"; intercom: "spider-owned" }) {
-      if (input.npmPrefix !== destination.npmPrefix || input.globalRoot !== peer.globalRoot || input.pi !== "1.2.0" ||
+    async installRelease(target, input) {
+      if (input.npmPrefix !== destination.npmPrefix || input.globalRoot !== peer.globalRoot || !isExactPiVersion(input.pi) ||
           input.intercom !== "spider-owned" || !/^[0-9a-f]{64}$/.test(input.sha256) || digest(input.bytes) !== input.sha256) {
         throw new HerdrError("release-hash-mismatch", "The pinned release does not match the provisioning request");
       }

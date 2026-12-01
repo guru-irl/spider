@@ -97,7 +97,7 @@ export interface DoctorPorts {
   confirm(target: string, providers: readonly string[]): Promise<boolean>;
   resources(): Promise<Pick<Inventory, "softNofile" | "hardNofile" | "inotifyInstances" | "inotifyWatches">>;
   bootId(): Promise<string>;
-  release: { pi: "1.2.0"; intercom: "spider-owned"; spiderSha256: string; nodeRange: "22.23.4 || 26.4.0" };
+  release: { pi: string; intercom: "spider-owned"; spiderSha256: string; nodeRange: "22.23.4 || 26.4.0" };
   verifyPeer?(): Promise<ProvisionVerification>;
 }
 export interface ProvisionPreview {
@@ -214,7 +214,7 @@ export interface ProvisionPorts extends DoctorPorts {
     enroll(peer: Peer, hubMachineId: string, coreUnit: string, replaceCorePin?: boolean): Promise<import("./enrollment").CorePinReplacement | void>;
     setEnabled(peer: Peer, hubMachineId: string, enabled: boolean): Promise<void>;
     cleanupSecrets(peer: Peer): Promise<void>;
-    installRelease(peer: Peer, input: { bytes: Buffer; sha256: string; npmPrefix: string; globalRoot: string; pi: "1.2.0"; intercom: "spider-owned" }):
+    installRelease(peer: Peer, input: { bytes: Buffer; sha256: string; npmPrefix: string; globalRoot: string; pi: string; intercom: "spider-owned" }):
       Promise<{ pi: string; cli: string; supervisor: string }>;
     installFiles(peer: Peer, files: readonly SelectedFile[], expectedSettingsFingerprint?: string): Promise<void>;
     /** Credential file staging is removed on success and failure. */

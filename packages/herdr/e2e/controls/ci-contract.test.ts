@@ -304,7 +304,13 @@ describe('headless story matrix', () => {
       utimesSync(older, 1000, 1000); utimesSync(newer, 2000, 2000);
       const result = run();
       expect(result.status, result.stderr).toBe(0);
-      expect(result.stdout).toBe(Array.from({ length: 100 }, (_, index) => `line ${index + 6}`).join('\n') + '\n');
+      const expected = Array.from({ length: 100 }, (_, index) => `line ${index + 6}`).join('\n') + '\n';
+      expect(result.stdout).toBe(expected);
+      const realNpm = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', log.run!], {
+        env: { ...process.env, RUNNER_TEMP: root, NPM_CONFIG_CACHE: cache }, encoding: 'utf8',
+      });
+      expect(realNpm.status, realNpm.stderr).toBe(0);
+      expect(realNpm.stdout).toBe(expected);
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 

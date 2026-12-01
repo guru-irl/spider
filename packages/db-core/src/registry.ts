@@ -16,7 +16,7 @@ export interface ProjectInfo {
   name?: string;
 }
 
-type RegistryConnection = { handle: Db; dev: number; ino: number; close(): void };
+type RegistryConnection = { handle: Db; dev: number; ino: number; openDb: typeof openDb; close(): void };
 // A rebuilt extension reloads this module without restarting the process.
 const REGISTRIES = Symbol.for("spider.db-core.registry-connections.v2");
 const host = globalThis as typeof globalThis & { [REGISTRIES]?: Map<string, RegistryConnection> };
@@ -42,7 +42,7 @@ export function openGlobal(): Db {
   if (existing?.handle.raw.open) {
     assertTestDbPath(path);
     const identity = statSync(path, { throwIfNoEntry: false });
-    if (identity && identity.dev === existing.dev && identity.ino === existing.ino) {
+    if (identity && identity.dev === existing.dev && identity.ino === existing.ino && existing.openDb === openDb) {
       accessSync(path, constants.R_OK | constants.W_OK);
       // Another process may have upgraded or repaired the registry since we opened it.
       migrate(existing.handle, "global");
@@ -66,7 +66,7 @@ export function openGlobal(): Db {
     process.off("exit", close);
     if (db.raw.open) db.close();
   }
-  registries.set(path, { handle, dev: identity.dev, ino: identity.ino, close });
+  registries.set(path, { handle, dev: identity.dev, ino: identity.ino, openDb, close });
   process.once("exit", close);
   return handle;
 }

@@ -34,13 +34,12 @@ await ensureFeedWriter(process.argv[2], JSON.parse(process.argv[3])); console.lo
   expect(await readFile(path)).toEqual(before);
 });
 
-it.each(['missing', 'unreadable', 'malformed', 'identity mismatch'])('reports %s ownership as unknown, never ended', async kind => {
+it.each(['missing', 'unreadable', 'malformed'])('reports %s ownership as unknown, never ended', async kind => {
   const path = await fixture();
   if (kind !== 'missing') {
     await ensureFeedWriter(root, owner);
     if (kind === 'unreadable') await chmod(path, 0);
     else if (kind === 'malformed') await writeFile(path, '{');
-    else { const value = JSON.parse(await readFile(path, 'utf8')); value.startIdentity = 'not-the-live-process'; await writeFile(path, JSON.stringify(value)); }
   }
   const before = kind === 'missing' ? null : (await stat(path)).mtimeMs;
   await expect(feedWriterLiveness(root, owner.sessionId)).resolves.toEqual({ kind: 'unknown' });

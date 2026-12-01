@@ -1351,11 +1351,10 @@ export const RETIRED_PANE_PICKER_KEYS: Readonly<Record<string, { picker: string;
   'cmd-shift-d': { picker: 'mod.open:spider-machine-picker-down', stock: 'pane.split:down' },
 };
 
-type RetiredPaneKey = { key: string; picker: string; restore: KeyBaseline };
+type RetiredPaneKey = { key: string; picker: string; restore: Extract<KeyBaseline, { present: true }> };
 
-function retiredPaneRestore(baseline: KeyBaseline | undefined, stock: string): KeyBaseline {
-  if (baseline) {
-    if (!baseline.present) return baseline;
+function retiredPaneRestore(baseline: KeyBaseline | undefined, stock: string): RetiredPaneKey['restore'] {
+  if (baseline?.present) {
     const value = baseline.value;
     const picker = typeof value === 'string'
       ? Object.values(RETIRED_PANE_PICKER_KEYS).some(binding => binding.picker === value)
@@ -1435,15 +1434,10 @@ export function mergeKeys(bytes: Buffer | null, desiredSections: KeySections, ow
     for (const { key, picker, restore } of options.retiringPaneKeys) {
       const present = Object.hasOwn(global, key);
       if (present && global[key] !== picker) continue;
-      if (restore.present) global[key] = restore.value;
-      else if (present) delete global[key];
-      else continue;
+      global[key] = restore.value;
       changed = true;
     }
-    if (changed) {
-      if (Object.keys(global).length) settings.global = sortedKeys(global);
-      else delete settings.global;
-    }
+    if (changed) settings.global = sortedKeys(global);
   }
   return Buffer.from(JSON.stringify(settings, null, 2) + '\n');
 }

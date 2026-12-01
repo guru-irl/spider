@@ -7,7 +7,7 @@ import { dirname, isAbsolute, join } from 'node:path';
 import { expect, test, vi } from 'vitest';
 import { type MachineName, panelIpcArgv, type IpcDescriptor, type SessionIpcRequest } from '../contracts.js';
 import { setupHerdr, rollbackHerdr, undoHerdrUpgrade } from '../setup/installer.js';
-import { doctorHerdr } from '../setup/doctor.js';
+import { checkManagedKeyBindings, doctorHerdr } from '../setup/doctor.js';
 import { runHerdrCli, type HerdrCliPorts } from '../setup/cli.js';
 import { applyFiles, mergeKeys, prepareBackups, readJournal, saveJournal, validateFiles, withSetupLock, type KeySections } from '../setup/backup.js';
 import type { InstallFile } from '../setup/installer.js';
@@ -479,8 +479,8 @@ async function installedPickerKeys(baseline: KeySections['global'] = stockPaneKe
 test.each([
   ['still installed', customPaneKeys, pickerPaneKeys, customPaneKeys, true],
   ['deleted by hand', stockPaneKeys, {}, stockPaneKeys, true],
-  ['originally absent', {}, pickerPaneKeys, {}, true],
-  ['still absent', {}, {}, {}, false],
+  ['originally absent', {}, pickerPaneKeys, stockPaneKeys, true],
+  ['still absent', {}, {}, stockPaneKeys, true],
   ['stock', customPaneKeys, stockPaneKeys, stockPaneKeys, false],
   ['custom', stockPaneKeys, customPaneKeys, customPaneKeys, false],
 ] as const)('setup releases retired shortcuts that are %s', async (_case, baseline, current, expected, didWrite) => {
@@ -510,6 +510,21 @@ test.each([
   expect(JSON.parse(await readFile(f.path, 'utf8')).global).toEqual({ 'cmd-shift-w': 'pane.close', ...expected });
 });
 
+test('doctor warns about a missing owned shortcut with an absent baseline', async () => {
+  const f = await installedPickerKeys({});
+  const keys = JSON.parse(await readFile(f.path, 'utf8'));
+  delete keys.global['cmd-t'];
+  const entry = (await readJournal(f.request.journalRoot)).entries.find(entry => entry.path === f.path)!;
+  expect(entry.keysBefore?.global['cmd-t']).toEqual({ present: false });
+
+  const report = checkManagedKeyBindings(Buffer.from(JSON.stringify(keys)), sectionKeys, { ownedKeys: entry.keys });
+  expect(report.failures).toEqual([]);
+  expect(report.warnings).toContainEqual({
+    item: 'keys', code: 'retired-picker-binding', message: 'Retired machine picker shortcut is missing: global.cmd-t',
+    repair: "Rerun setup to restore Herdr's stock shortcut.",
+  });
+});
+
 test('setup restores stock when the legacy journal did not record key baselines', async () => {
   const f = await installedPickerKeys({});
   const journal = await readJournal(f.request.journalRoot);
@@ -524,7 +539,7 @@ test('setup restores stock when the legacy journal did not record key baselines'
 test.each([
   ['stock', stockPaneKeys, stockPaneKeys],
   ['custom', customPaneKeys, customPaneKeys],
-  ['absent', {}, {}],
+  ['absent', {}, stockPaneKeys],
   ['stock already put back over an absent baseline', {}, stockPaneKeys],
 ] as const)('full rollback is clean after undoing migration with %s shortcuts', async (_case, baseline, expected) => {
   const f = await installedPickerKeys(baseline);

@@ -323,6 +323,43 @@ it("installs through a retained 0775 bin and executable inside a private prefix"
   expect(installedInventory(f)).toMatchObject({ pi: f.peer.pi, spider: { installed: true } });
 }, 10_000);
 
+it("attaches the failing action and validated cause, not the destination's proposed action", async () => {
+  const f = fixture();
+  f.remote.executeProvision = async () => { throw Object.assign(new Error("fixture-private"), {
+    code: "provision-failed", details: { action: "switchover", cause: { errno: "ENOENT" } },
+  }); };
+  const { code, details } = await create!(f.options).installRelease(f.peer, f.input).catch(error => error);
+  expect(code).toBe("provision-failed");
+  expect(details).toEqual({ action: "release-observe", cause: { errno: "ENOENT" } });
+});
+
+it.each([
+  ["missing directory", { errno: "ENOENT" }],
+  ["unreadable identity JSON", { name: "SyntaxError" }],
+  ["unknown code", { name: "TypeError" }],
+  ["unknown errno", { name: "TypeError" }],
+])("emits only a safe cause on the wire for %s", (scenario, cause) => {
+  const f = fixture(), marker = "fixture-private-path-or-token";
+  const thrownCode = scenario === "unknown errno" ? "EFAKECODE" : marker;
+  let globalRoot = f.globalRoot, prelude = "";
+  if (scenario === "missing directory") globalRoot = join(f.home, marker);
+  else if (scenario === "unreadable identity JSON") writeFileSync(join(globalRoot, "roam", "machine.json"), marker);
+  else prelude = `import fs from 'node:fs'; import {syncBuiltinESMExports} from 'node:module';
+    const original = fs.lstatSync; fs.lstatSync = (...args) => {
+      if (args[0] === ${JSON.stringify(globalRoot)})
+        throw Object.assign(new TypeError(${JSON.stringify(marker)}), { code: ${JSON.stringify(thrownCode)} });
+      return original(...args);
+    }; syncBuiltinESMExports();\n`;
+  const input = JSON.stringify({ action: "release-observe", operationId: "op-1", machineId: f.peer.machineId,
+    home: f.home, agentDir: f.agentDir, npmPrefix: f.npmPrefix, globalRoot });
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", prelude + remoteProgram], {
+    input, encoding: "utf8", timeout: 4000, env: { ...process.env, HOME: f.home },
+  });
+  expect(child.status).toBe(0);
+  expect(child.stdout + child.stderr).not.toContain(marker);
+  expect(JSON.parse(child.stdout)).toEqual({ kind: "provision", version: 1, error: "provision-failed", cause });
+});
+
 it("preserves named install failures and exact repair through the adapter", async () => {
   const f = fixture(), details = { path: f.npmPrefix, mode: 0o775, uid: process.getuid!(), problem: "writable-parent" };
   f.remote.executeProvision = async () => { throw Object.assign(new Error("refused"), { code: "unsafe-destination", details }); };

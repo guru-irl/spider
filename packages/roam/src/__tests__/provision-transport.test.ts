@@ -464,6 +464,38 @@ it("accepts npm installation failure without admitting stderr into the reply", a
   await expect(port.executeProvision(handle, request)).rejects.toMatchObject({ code: "invalid-provision-reply" });
 }, 5000);
 
+it("accepts legacy provision failures and carries only validated cause details", async () => {
+  const f = fixture(); f.consent(); const port = create!(f.options, f.journal), handle = await port.transport.resolve(bootstrapPeer);
+  const request = { action: "release-observe", operationId: "op-1", machineId: bootstrapPeer.machineId,
+    globalRoot: bootstrapPeer.globalRoot, node: bootstrapPeer.node, cli: bootstrapPeer.cli, pi: bootstrapPeer.pi };
+  const base = { version: 1, kind: "provision", error: "provision-failed" };
+  f.state.provisionReply = base;
+  await expect(port.executeProvision(handle, request)).rejects.toMatchObject({ code: "provision-failed", details: undefined });
+  for (const cause of [{ errno: "ENOENT" }, { name: "SyntaxError" }]) {
+    f.state.provisionReply = { ...base, cause };
+    await expect(port.executeProvision(handle, request)).rejects.toMatchObject({ code: "provision-failed", details: { cause } });
+  }
+});
+
+it("rejects malformed or misplaced causes as invalid provision replies", async () => {
+  const f = fixture(); f.consent(); const port = create!(f.options, f.journal), handle = await port.transport.resolve(bootstrapPeer);
+  const request = { action: "release-observe", operationId: "op-1", machineId: bootstrapPeer.machineId,
+    globalRoot: bootstrapPeer.globalRoot, node: bootstrapPeer.node, cli: bootstrapPeer.cli, pi: bootstrapPeer.pi };
+  const base = { version: 1, kind: "provision", error: "provision-failed" };
+  const invalid = [
+    ...[null, "ENOENT", [], {}, { errno: 2 }, { errno: `E${"A".repeat(32)}` }, { errno: "ENOENT\n" },
+      { name: "CustomError" }, { name: "Error", message: "fixture-private" }, { name: "Error", errno: "ENOENT" }]
+      .map(cause => ({ ...base, cause })),
+    { ...base, cause: { errno: "ENOENT" }, message: "fixture-private" },
+    { ...base, error: "command-failed", cause: { name: "Error" } },
+    { version: 1, kind: "provision", value: { state: "started" }, cause: { name: "Error" } },
+  ];
+  for (const reply of invalid) {
+    f.state.provisionReply = reply;
+    await expect(port.executeProvision(handle, request), JSON.stringify(reply)).rejects.toMatchObject({ code: "invalid-provision-reply" });
+  }
+});
+
 it("reports only a valid blocking operation from a release-in-progress reply", async () => {
   const f = fixture(); f.consent(); const port = create!(f.options, f.journal), handle = await port.transport.resolve(bootstrapPeer);
   const request = { action: "clear-secrets", operationId: "op-1", machineId: bootstrapPeer.machineId,

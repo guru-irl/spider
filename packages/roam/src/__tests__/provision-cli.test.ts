@@ -114,7 +114,12 @@ it.each(["auth", "build"])("missing %s refuses before transport", async missing 
   expect(remote).not.toHaveBeenCalled();
 }, 5000);
 
-it.each(["missing feature", "private error"] as const)("reports %s safely through the provisioning CLI", async kind => {
+it.each([
+  ["missing feature", "provision-failed (Node's stripTypeScriptTypes feature is unavailable; provisioning needs a Node version that provides it.)"],
+  ["private error", "provision-failed (enrollment)"],
+  ["destination errno", "provision-failed (enrollment: ENOENT)"],
+  ["destination error name", "provision-failed (enrollment: TypeError)"],
+] as const)("reports %s safely through the provisioning CLI", async (kind, reason) => {
   const f = fixture(), agent = join(f.root, "agent"); mkdirSync(agent, { mode: 0o700 });
   writeFileSync(join(f.root, "roam", "machine.json"), JSON.stringify({ machineId: HUB }), { mode: 0o600 });
   writeFileSync(join(f.root, "roam", "config.json"), JSON.stringify({ enabled: true, role: "hub", machineId: HUB, hubMachineId: HUB,
@@ -128,7 +133,10 @@ it.each(["missing feature", "private error"] as const)("reports %s safely throug
     async claimIdentity() { return { machineId: f.request.machineId, coreId: "remote-core" }; },
     async executeProvision() {
       if (kind === "missing feature") throw new UnsupportedProvisioningNodeError();
-      throw new Error("private path /home/secret/credentials");
+      const message = "private path /home/fixture/credentials";
+      if (kind === "destination errno") throw new HerdrError("provision-failed", message, { action: "release-prepare", cause: { errno: "ENOENT" } });
+      if (kind === "destination error name") throw new HerdrError("provision-failed", message, { cause: { name: "TypeError" } });
+      throw new Error(message);
     },
   };
   vi.spyOn(transportModule, "createProvisionTransport").mockReturnValue(remote as never);
@@ -136,9 +144,7 @@ it.each(["missing feature", "private error"] as const)("reports %s safely throug
   const code = await main(["roam", "provision", f.request.target, "--release", f.release, "--no-settings", "--yes", "--use-destination-auth", "--operation-id", "node-feature"],
     { out() {}, err(text) { errors += text; } });
   expect(code).toBe(3);
-  expect(errors).toBe(kind === "missing feature"
-    ? "provision-failed (Node's stripTypeScriptTypes feature is unavailable; provisioning needs a Node version that provides it.)\n"
-    : "provision-failed\n");
+  expect(errors).toBe(`${reason}\n`);
 });
 
 it("previews and records the fixed selection and exact selected Copilot auth bytes", async () => {

@@ -269,6 +269,7 @@ jobs:
         run: bash scripts/ci/roam-v14-source.sh
 
       - name: Test selected group
+        timeout-minutes: 25
         run: |
           set -o pipefail
           judge=$(git rev-parse --verify HEAD^1)

@@ -3,6 +3,7 @@ import { writeSync } from 'node:fs';
 import { delimiter, resolve } from 'node:path';
 import { rootTest, safePath } from './manifest.mjs';
 import { assertExactFiles, reportedTestFailure } from './run-phases.mjs';
+import { InFlightReporter } from './in-flight-reporter.mjs';
 
 const [workerText, reportFile, ...files] = process.argv.slice(2);
 const maxWorkers = Number(workerText);
@@ -17,7 +18,7 @@ process.env.TEST = process.env.VITEST = 'true';
 process.env.NODE_ENV ??= 'test';
 const { createVitest } = await import('vitest/node');
 const ctx = await createVitest('test', { run: true, watch: false, include: files, changed: false,
-  maxWorkers, reporters: ['default', 'json'], outputFile: reportFile });
+  maxWorkers, reporters: ['default', 'json', new InFlightReporter()], outputFile: reportFile });
 let failed, closeFailed = false;
 try {
   const { testModules, unhandledErrors } = await ctx.start();
@@ -34,6 +35,7 @@ try {
   const { teardownTimeout } = ctx.config;
   setTimeout(() => {
     writeSync(process.stderr.fd, `Vitest did not exit within its teardown timeout (${teardownTimeout} ms)\n`);
+    writeSync(process.stderr.fd, `${JSON.stringify(process.getActiveResourcesInfo())}\n`);
     process.exit(1);
   }, teardownTimeout).unref();
 }

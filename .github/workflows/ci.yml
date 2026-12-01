@@ -172,6 +172,7 @@ jobs:
         run: bash scripts/ci/roam-v14-source.sh
 
       - name: Test shard
+        timeout-minutes: 20
         env:
           SPIDER_TEST_BUNDLE_LOG: ${{ runner.temp }}/test-bundle-builds.jsonl
         run: |

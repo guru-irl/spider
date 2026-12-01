@@ -46,7 +46,7 @@ function fixture(t, { phaseAware = true } = {}) {
   const legacy = commit();
   for (const file of ['select.mjs', 'run.mjs', 'manifest.mjs', 'fixture-bundles.mjs', 'github.mjs', 'balance.mjs',
     'artifact-routing.mjs', 'bundle-keys.mjs', 'bundle-consumers.mjs', 'old-path.mjs', 'old-path-tests.json',
-    'run-exact.mjs', 'run-phases.mjs', 'run-root-shard.mjs']) {
+    'run-exact.mjs', 'run-phases.mjs', 'run-root-shard.mjs', 'in-flight-reporter.mjs']) {
     put(`scripts/selection/${file}`, readFileSync(new URL(`./${file}`, import.meta.url)));
   }
   put('scripts/selection/pr-timings.json', '{}');

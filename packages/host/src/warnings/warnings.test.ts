@@ -21,7 +21,7 @@ function fixture(hasUI = true) {
   const on = ((event: string, handler: typeof shutdown[number]) => {
     if (event === "session_shutdown") shutdown.push(handler);
     return () => {};
-  }) as ExtensionAPI["on"];
+  }) as unknown as ExtensionAPI["on"];
   return { ctx, notify, exec, registerCommand, file: join(paths.globalRoot, "logs", "warnings", `${id}.log`), pi: { exec, registerCommand, on },
     shutdown: (reason: string) => { for (const handler of shutdown) handler({ reason }, ctx); } };
 }

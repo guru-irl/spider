@@ -123,6 +123,12 @@
       "upstreamHash": "3782886bdb143ae11bbf68c87803153078d66d321858cc4d53c4e39b9704dbc2"
     },
     {
+      "path": "roam-link.ts",
+      "task": "3.6a",
+      "reason": "Define and validate the negotiated roaming intercom wire contract for both link directions.",
+      "upstreamHash": null
+    },
+    {
       "path": "roam-v0.ts",
       "task": "3.6a",
       "reason": "Define and validate the shared roaming intercom contract for the broker, agent, and tool.",

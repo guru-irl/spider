@@ -57,7 +57,18 @@ https.request = (_url, options, callback) => {
   mkdirSync(join(piRoot, 'dist', 'bundle'), { recursive: true });
   mkdirSync(join(piRoot, 'dist', 'core'), { recursive: true });
   mkdirSync(catalogDir, { recursive: true });
-  writeFileSync(join(piRoot, 'package.json'), JSON.stringify({ name: '@earendil-works/pi-coding-agent', version: '1.0.0', type: 'module' }));
+  writeFileSync(join(piRoot, 'package.json'), JSON.stringify({ name: '@earendil-works/pi-coding-agent', version: '1.0.0', type: 'module', main: './dist/index.js' }));
+  // The script gets credentials through the selected pi's own API. This fake reads only the auth file it is handed,
+  // so a wrong agent directory fails to read and the Bearer check below fails.
+  writeFileSync(join(piRoot, 'dist', 'index.js'), `import { readFileSync } from 'node:fs';
+const read = (authPath) => JSON.parse(readFileSync(authPath, 'utf8'))['github-copilot'];
+export class ModelRuntime {
+  static async create(options) { const runtime = new ModelRuntime(); runtime.authPath = options.authPath; return runtime; }
+  async getAuth(provider) { return { auth: { apiKey: read(this.authPath).access } }; }
+  async settleCredentialWrites() {}
+}
+export function readStoredCredential(provider, authPath) { return read(authPath); }
+`);
   writeFileSync(join(piRoot, 'dist', 'core', 'model-config.js'), 'export const ModelsJsonSchemas = { modelOverride: { properties: { name: {} } } };\n');
   writeFileSync(executable, '#!/usr/bin/env node\n');
   chmodSync(executable, 0o755);

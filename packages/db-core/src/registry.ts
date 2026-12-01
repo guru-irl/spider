@@ -36,6 +36,12 @@ function globalDbPath(): string {
 
 export { repoRoot } from "./paths";
 
+/**
+ * Borrow the shared registry connection. `close()` does nothing.
+ * Use `db.transaction(fn)`, not manual transactions. Do not change connection
+ * state with pragmas, functions, extensions, ATTACH, or temporary tables.
+ * Do not keep an iterator open across calls.
+ */
 export function openGlobal(): Db {
   const path = globalDbPath();
   const existing = registries.get(path);

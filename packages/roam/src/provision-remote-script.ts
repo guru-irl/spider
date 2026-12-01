@@ -102,6 +102,40 @@ function bad(code: string): never { throw Object.assign(new Error("Provision req
 function releaseInProgress(operationId: string): never {
   throw Object.assign(new Error("Provision request refused"), { code: "release-in-progress", operationId });
 }
+function scanEnrollmentPi(agentDir: string, npmPrefix: string, roamingEnabled: boolean): PiUsage {
+  const usage = { running: 0, skipped: 0, roamingEnabled };
+  let entries: string[];
+  try { entries = readdirSync("/proc"); }
+  catch (error) {
+    // The box runs Linux. Non-Linux installer fixtures have no procfs.
+    if (process.platform !== "linux" && (error as NodeJS.ErrnoException).code === "ENOENT") return usage;
+    throw error;
+  }
+  // Pi rewrites its argv, but enrolled launches export their exact agent directory.
+  const marker = Buffer.from("PI_CODING_AGENT_DIR=" + agentDir + "\0");
+  const entry = Buffer.concat([Buffer.from("\0"), marker]);
+  const releases = join(npmPrefix, "spider-releases") + "/";
+  const brokerEntry = /^[a-f0-9]{64}\/node_modules\/@guru-irl\/spider\/dist\/intercom\/broker\.mjs$/;
+  for (const pid of entries) {
+    if (!/^[1-9][0-9]*$/.test(pid) || Number(pid) === process.pid) continue;
+    let env: Buffer;
+    try { env = readFileSync(join("/proc", pid, "environ")); }
+    catch { usage.skipped++; continue; }
+    try {
+      if (!env.length) usage.skipped++;
+      else if (env.subarray(0, marker.length).equals(marker) || env.includes(entry)) {
+        // The detached broker inherits the same environment and may outlive roaming.
+        // Exclude only the enrollment's direct broker script, not a process name.
+        try {
+          const [, script, end, ...rest] = readFileSync(join("/proc", pid, "cmdline")).toString("utf8").split("\0");
+          if (end === "" && rest.length === 0 && script?.startsWith(releases) && brokerEntry.test(script.slice(releases.length))) continue;
+        } catch { /* The environment already identifies this process with the enrollment. */ }
+        usage.running++;
+      }
+    } finally { env.fill(0); }
+  }
+  return usage;
+}
 function text(name: string): string {
   const value = request[name];
   if (typeof value !== "string" || !value || value.includes("\0")) bad("invalid-request");
@@ -742,7 +776,8 @@ async function run(): Promise<unknown> {
   if (action === "release-prepare" || action === "release-observe" || action === "release") {
     const sha = text("sha256"), node = text("node"), cli = text("cli"), supervisor = text("supervisor"), core = text("core"), coreId = text("coreId");
     const piVersion: unknown = request.piVersion;
-    if (!/^[0-9a-f]{64}$/.test(sha) || !isAbsolute(node) || !isAbsolute(core) || !isExactPiVersion(piVersion)) bad("invalid-release");
+    if (!/^[0-9a-f]{64}$/.test(sha) || !isAbsolute(node) || !isAbsolute(core) || !isExactPiVersion(piVersion) ||
+        request.allowRunningPi !== undefined && request.allowRunningPi !== true) bad("invalid-release");
     const key: ReleaseKey = { directory: stage, operationId, digest: releaseRequestDigest(request as ReleaseArguments) };
     const saved = readPrivateBytes(stage, "release-request", 2 * 1024 * 1024);
     if (saved) {
@@ -758,7 +793,7 @@ async function run(): Promise<unknown> {
           request.chunks.some((chunk: any) => !chunk || typeof chunk !== "object" || !/^release-[a-f0-9]{32}-[0-9]{1,5}$/.test(name(chunk.name)) ||
             !Number.isSafeInteger(chunk.size) || chunk.size < 0 || chunk.size > chunkBytes || !/^[a-f0-9]{64}$/.test(chunk.sha256))) bad("invalid-chunks");
       const immutable = { action: "release", operationId, machineId, home, globalRoot, agentDir, npmPrefix, core, coreId,
-        node, pi: text("pi"), cli, supervisor, maximum, chunkBytes, timeout: request.timeout, sha256: sha, piVersion, chunks: request.chunks };
+        node, pi: text("pi"), cli, supervisor, maximum, chunkBytes, timeout: request.timeout, sha256: sha, piVersion, ...(request.allowRunningPi === true ? { allowRunningPi: true } : {}), chunks: request.chunks };
       atomicWrite(join(stage, "release-request"), Buffer.from(JSON.stringify(immutable)), 0o600, true);
       return true;
     }
@@ -788,7 +823,9 @@ async function run(): Promise<unknown> {
     releaseCore(core, coreId);
     const input = { ...key, owner: releaseRuntimeOwner() }, claim = beginRelease(input);
     if (claim.kind === "duplicate") return true;
-    let bytes: Buffer | null = null; const archive = join(stage, "release-release.tgz");
+    let bytes: Buffer | null = null, piUsage: PiUsage | undefined;
+    const scanResult = () => piUsage ? { piUsage } : {};
+    const archive = join(stage, "release-release.tgz");
     try {
       installerDirectory(home, roam, npmPrefix);
       bytes = assemble(stage, request.chunks, maximum);
@@ -808,21 +845,32 @@ async function run(): Promise<unknown> {
       for (const file of RELEASE_ENTRIES.map(entry => join(release, entry))) {
         const info = lstatSync(file); if (!info.isFile() || info.isSymbolicLink() || !own(info)) bad("incomplete-release");
       }
+      const pi = text("pi");
+      const piVersionProbe = () => spawnSync(pi, ["--version"], { env, encoding: "utf8", timeout: 15_000, maxBuffer: 4096 });
+      const existingPi = exists(pi) ? piVersionProbe() : null;
+      const piChanged = existingPi !== null && (existingPi.status !== 0 || existingPi.stdout?.trim() !== piVersion);
+      if (piChanged && request.allowRunningPi !== true) {
+        const configBytes = readPrivateBytes(roam, "config.json", 1024 * 1024);
+        const config = configBytes ? parseRoamConfig(JSON.parse(configBytes.toString("utf8"))) : null;
+        if (config && (config.role !== "box" || config.machineId !== machineId)) bad("invalid-config");
+        piUsage = scanEnrollmentPi(agentDir, npmPrefix, config?.enabled === true);
+        if (piUsage.roamingEnabled || piUsage.running > 0) bad("pi-in-use");
+      }
       await npmCommand("pi", npm, ["install", "--global", "--prefix", npmPrefix, "--no-audit", "--no-fund", "@earendil-works/pi-coding-agent@" + piVersion], env, timeout);
       checkInstallPermissions(home, npmPrefix, sha, roam);
-      const version = spawnSync(text("pi"), ["--version"], { env, encoding: "utf8", timeout: 15_000, maxBuffer: 4096 });
+      const version = piVersionProbe();
       if (version.status !== 0 || version.stdout.trim() !== piVersion) bad("pi-version-mismatch");
-      const value = { pi: text("pi"), cli: expectedCli, supervisor: expectedSupervisor };
-      finishRelease(input, claim.token, { state: "finished", value });
+      const value: InstalledRelease = { pi, cli: expectedCli, supervisor: expectedSupervisor, ...(piChanged ? { piChanged: true } : {}) };
+      finishRelease(input, claim.token, { state: "finished", value, ...scanResult() });
       return value;
     } catch (error) {
       if (error instanceof NpmInstallFailure) {
-        finishRelease(input, claim.token, { state: "failed", reason: "npm-install-failed", diagnostic: error.diagnostic });
+        finishRelease(input, claim.token, { state: "failed", reason: "npm-install-failed", diagnostic: error.diagnostic, ...scanResult() });
         return { state: "failed", reason: "npm-install-failed" };
       }
       const code = error && typeof error === "object" && "code" in error ? error.code : null;
       const reason = releaseReason(code) && code !== "npm-install-failed" ? code : "release-install-failed";
-      finishRelease(input, claim.token, { state: "failed", reason });
+      finishRelease(input, claim.token, { state: "failed", reason, ...scanResult() });
       return { state: "failed", reason };
     } finally {
       bytes?.fill(0); try { unlinkSync(archive); } catch { /* a retry cleans partial staging */ }

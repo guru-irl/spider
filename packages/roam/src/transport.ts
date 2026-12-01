@@ -8,6 +8,7 @@ import { BOOTSTRAP_HOME_SCRIPT, BOOTSTRAP_AGENT_DIRECTORY_SCRIPT, BOOTSTRAP_IDEN
 import { getProvisionRemoteScript, isProvisionAction, isProvisionCause, isProvisionReplyCode, UnsupportedProvisioningNodeError } from './provision-remote-script';
 import { validIntercomReadiness } from './intercom-readiness';
 import { isCorePinStatus } from './enrollment';
+import { isPiUsage, releaseReason, releaseValue } from './release-receipt';
 import { isMachineId } from './machine-id';
 import { normalizeConfiguredClis, normalizeCoreUnit, parseBootstrapInventory, sanitizeBootstrapError } from './bootstrap-reply';
 import type { BootstrapPeer, CallOptions, Journal, Peer, Transport } from './contracts';
@@ -470,13 +471,17 @@ function transportPorts(options: TransportOptions, journal?: Journal, reservatio
           if (Object.keys(value).length !== 2 || typeof value.prepared !== 'boolean') throw new HerdrError('invalid-provision-reply', 'Invalid provisioning reply');
         } else if (value.state === 'started') {
           if (Object.keys(value).length !== 1) throw new HerdrError('invalid-provision-reply', 'Invalid provisioning reply');
-        } else if (value.state === 'failed') {
-          if (Object.keys(value).length !== 2 || !['installer-interrupted', 'release-install-failed', 'command-failed', 'npm-not-found', 'npm-install-failed', 'release-hash-mismatch',
-            'incomplete-release', 'pi-version-mismatch', 'release-abandoned'].includes(String(value.reason))) throw new HerdrError('invalid-provision-reply', 'Invalid provisioning reply');
-        } else if (value.state === 'finished') {
-          const installed = object(value.value);
-          if (Object.keys(value).length !== 2 || Object.keys(installed).length !== 3 || installed.pi !== state.peer.pi ||
-            installed.cli !== state.peer.cli || installed.supervisor !== request.supervisor) throw new HerdrError('invalid-provision-reply', 'Invalid provisioning reply');
+        } else if (value.state === 'failed' || value.state === 'finished') {
+          const hasUsage = Object.hasOwn(value, 'piUsage');
+          const invalid = () => new HerdrError('invalid-provision-reply', 'Invalid provisioning reply');
+          if (Object.keys(value).length !== (hasUsage ? 3 : 2) || hasUsage && !isPiUsage(value.piUsage)) throw invalid();
+          if (value.state === 'failed') {
+            if (!releaseReason(value.reason)) throw invalid();
+          } else {
+            const installed = value.value;
+            if (!releaseValue(installed) || installed.pi !== state.peer.pi || installed.cli !== state.peer.cli ||
+                installed.supervisor !== request.supervisor) throw invalid();
+          }
         } else throw new HerdrError('invalid-provision-reply', 'Invalid provisioning reply');
       } else if (request.action === 'agent-private-modes') {
         if (typeof request.home !== 'string' || typeof request.agentDir !== 'string' || !isAgentModeRepairs(reply.value, request.home, request.agentDir))

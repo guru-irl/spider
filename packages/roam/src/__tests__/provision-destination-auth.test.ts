@@ -12,6 +12,9 @@ import * as selectedModule from "../selected-files";
 import { healthyInventory } from "./bootstrap-fixture";
 import { getProvisionRemoteScript } from "../provision-remote-script";
 
+import manifest from "../../../../package.json";
+import { writeReleaseArchive } from "./fixtures/release-archive";
+
 const originalRead = selectedModule.readPrivateBytes;
 const fixtures: ReturnType<typeof createReplica>[] = [];
 afterEach(() => { vi.restoreAllMocks(); syncBuiltinESMExports(); for (const f of fixtures.splice(0)) f.close(); vi.unstubAllEnvs(); });
@@ -19,7 +22,8 @@ function fixture(explicit = true) {
   const hub = "00000000-0000-4000-8000-000000000001", f = createReplica("global", hub); fixtures.push(f);
   const agent = join(f.root, "source"), release = join(f.root, "release.tgz"); mkdirSync(agent, { mode: 0o700 });
   writeFileSync(join(agent, "auth.json"), JSON.stringify({ [["github", "copilot"].join("-")]: { type: "oauth", access: ["private", "credential"].join("-") } }), { mode: 0o600 });
-  writeFileSync(release, "release", { mode: 0o600 }); mkdirSync(join(f.root, "roam"), { mode: 0o700 });
+  writeReleaseArchive(f.root, release, manifest.devDependencies["@earendil-works/pi-coding-agent"]);
+  mkdirSync(join(f.root, "roam"), { mode: 0o700 });
   writeFileSync(join(f.root, "roam", "machine.json"), JSON.stringify({ machineId: hub }), { mode: 0o600 });
   writeFileSync(join(f.root, "roam", "config.json"), JSON.stringify({ enabled: false, role: "hub", machineId: hub, hubMachineId: hub,
     peers: [{ machineId: "00000000-0000-4000-8000-000000000002", alias: "box-1.invalid", node: "/home/fixture/node",

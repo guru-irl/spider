@@ -1,6 +1,7 @@
 import { defineConfig } from "vite";
 import { builtinModules } from "node:module";
 import entries from "./scripts/roam-entries.json" with { type: "json" };
+import { isExactBoxPiPin } from "./scripts/build-id.mjs";
 import manifest from "./package.json" with { type: "json" };
 import { archiveMaps, sourcemap } from "./scripts/selection/build-maps.mjs";
 
@@ -10,11 +11,12 @@ const piPin = manifest.devDependencies?.["@earendil-works/pi-coding-agent"];
 
 export default defineConfig(({ mode }) => {
   if (!Object.hasOwn(entries, mode)) throw new Error("Unknown roaming build entry");
+  if (!isExactBoxPiPin(piPin)) throw new Error("The roaming build requires an exact pi pin (x.y.z) in devDependencies");
   const entry = entries[mode];
   return {
     define: {
       "import.meta.spiderIntercomBrokerRelative": JSON.stringify("../intercom/broker.mjs"),
-      "import.meta.spiderBoxPiPin": JSON.stringify(typeof piPin === "string" ? piPin : null),
+      "import.meta.spiderBoxPiPin": JSON.stringify(`spider-box-pi-pin:${piPin}`),
     },
     plugins: [{
       name: "roam-no-pi-imports",

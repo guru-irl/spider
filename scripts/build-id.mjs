@@ -36,3 +36,15 @@ export function parseBuildId(text) {
   if (!Number.isFinite(date.getTime()) || date.toISOString() !== match[3]) return null;
   return { sha: match[1], dirty: Boolean(match[2]), builtAt: match[3], version: match[4] };
 }
+
+// Match the exact-version policy enforced on the release request and box worker.
+export function isExactBoxPiPin(value) {
+  return typeof value === "string" && /^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/.test(value);
+}
+
+// Read metadata from the generated entry without importing or executing it.
+export function readEmbeddedBoxPiPin(code) {
+  const matches = [...code.matchAll(/(["'])spider-box-pi-pin:([^"'\r\n]+)\1/g)];
+  const pin = matches.length === 1 ? matches[0][2] : null;
+  return isExactBoxPiPin(pin) ? pin : null;
+}

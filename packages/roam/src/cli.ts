@@ -67,10 +67,11 @@ const HELP = `Usage: spider <command>
     [--release <tarball>] [--yes] [--operation-id <id>] [--json]
   spider roam enroll <alias> --abandon [--json]
   spider roam upgrade <machine> --use-destination-auth
-    [--release <tarball>] [--yes] [--operation-id <id>] [--node <path>] [--core-unit <name>] [--json]
+    [--release <tarball>] [--yes] [--operation-id <id>] [--node <path>] [--core-unit <name>]
+    [--allow-running-pi] [--json]
   spider roam upgrade <machine> [--release <tarball>] [--no-settings] [--skill <name>]...
     [--yes --consent copilot-auth] [--consent-provider <name>]... [--operation-id <id>]
-    [--node <path>] [--core-unit <name>] [--json]
+    [--node <path>] [--core-unit <name>] [--allow-running-pi] [--json]
   spider roam upgrade <machine> --replace-core-pin [other upgrade options]
     Node and core-unit overrides apply only to enrolled boxes.
   spider roam intercom enroll --graph <file> [--operation <id>]

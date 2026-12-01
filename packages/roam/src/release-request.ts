@@ -9,7 +9,7 @@ export function isExactPiVersion(value: unknown): value is string {
 
 export interface ReleaseArguments {
   operationId: string; machineId: string; home: string; globalRoot: string; npmPrefix: string; core: string; node: string;
-  pi: string; cli: string; supervisor: string; sha256: string; piVersion: string;
+  pi: string; cli: string; supervisor: string; sha256: string; piVersion: string; allowRunningPi?: true;
 }
 
 /** The archive digest identifies bytes, independently of temporary chunk names. */
@@ -20,5 +20,6 @@ export function releaseRequestDigest(input: ReleaseArguments): string {
   if (Object.values(value).some(item => typeof item !== "number" && (typeof item !== "string" || !item || /[\u0000-\u001f\u007f]/.test(item)))) {
     throw new Error("Invalid release arguments");
   }
-  return releaseHash("sha256").update(JSON.stringify(value)).digest("hex");
+  const request = { ...value, ...(input.allowRunningPi === true ? { allowRunningPi: true } : {}) };
+  return releaseHash("sha256").update(JSON.stringify(request)).digest("hex");
 }

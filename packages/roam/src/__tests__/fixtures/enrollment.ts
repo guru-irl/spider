@@ -1,7 +1,7 @@
 import { afterEach, expect, vi } from "vitest";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { execFileSync } from "node:child_process";
+import { writeReleaseArchive } from "./release-archive";
 import manifest from "../../../../../package.json";
 import { createHash } from "node:crypto";
 import { migrate, openDb, type Db } from "@spider/db-core";
@@ -12,6 +12,7 @@ import * as coreClient from "../../../../herdr/src/client/hc";
 import * as liveness from "../../../../herdr/src/client/liveness";
 import { main } from "../../cli";
 import type { Peer } from "../../contracts";
+import type { PiUsage } from "../../release-receipt";
 import { openJournal } from "../../journal";
 import { runProvisionCli, type confirmProvision, type ProvisionCliOptions, type ProvisionCliRequest } from "../../provision-cli";
 import { BOOTSTRAP_HOME_SCRIPT, BOOTSTRAP_AGENT_DIRECTORY_SCRIPT, BOOTSTRAP_IDENTITY_SCRIPT, BOOTSTRAP_LEGACY_PAIR_SCRIPT, BOOTSTRAP_SCRIPT, BOOTSTRAP_SETTINGS_SCRIPT } from "../../bootstrap-script";
@@ -19,19 +20,12 @@ import { openPeerReservations, type EnrollmentPaths, type EnrollmentReservation,
 import { revokeMachine } from "../../revocation";
 import { healthyInventory, inventoryEnvelope } from "../bootstrap-fixture";
 
-export function writeReleaseArchive(root: string, file: string, pin?: string) {
-  const entry = join(root, "archive-fixture", "package", "dist", "roam", "cli-main.mjs");
-  mkdirSync(dirname(entry), { recursive: true });
-  writeFileSync(entry, `#!/usr/bin/env node\n${pin === undefined ? "" : `const boxPiPin = ${JSON.stringify(`spider-box-pi-pin:${pin}`)};\n`}throw new Error("must not execute the archived CLI");\n`);
-  execFileSync("tar", ["-czf", file, "-C", join(root, "archive-fixture"), "package"]);
-  return readFileSync(file);
-}
-
 interface ProvisionFixture {
   root: string;
   db: Db;
   journal: ReturnType<typeof openJournal>;
   release: string;
+  releaseBytes: Buffer;
   request: Parameters<typeof confirmProvision>[1];
 }
 
@@ -48,11 +42,13 @@ interface Target {
   prepared: boolean;
   installs: number;
   piVersion: string;
+  piChanged?: true;
+  piUsage?: PiUsage;
   loseSetup: boolean;
   loseClaim: boolean;
   invalidSetup: boolean;
   releaseReply: "success" | "failed" | "lost";
-  provisionError?: { action: string; reply: { error: string; cause?: unknown } };
+  provisionError?: { action: string; reply: { error: string; cause?: unknown } | { value: unknown } };
   afterSetup(machineId: string): void | Promise<void>;
   actions: string[];
   legacyPairs: string;
@@ -91,18 +87,18 @@ export function provisionFixture(): ProvisionFixture {
   cleanups.push(() => { try { db.close(); } finally { rmSync(root, { recursive: true, force: true }); } });
   migrate(db, "global", { machineId: HUB, globalRoot: root });
   db.prepare("UPDATE roam_meta SET store_key='global' WHERE id=1").run();
-  const journal = openJournal(join(root, "roam", "journal.db")), release = join(root, "release.tgz"); writeFileSync(release, "release-one", { mode: 0o600 });
+  const journal = openJournal(join(root, "roam", "journal.db")), release = join(root, "release.tgz");
+  const releaseBytes = writeReleaseArchive(root, release, manifest.devDependencies["@earendil-works/pi-coding-agent"]);
   const request = { operationId: "provision-1", target: "box-1.invalid", machineId: "00000000-0000-4000-8000-000000000002", hubMachineId: HUB,
     files: [{ path: "auth.json", size: 12, mode: 0o600 }], releaseHash: "a".repeat(64) };
-  return { root, db, journal, release, request };
+  return { root, db, journal, release, releaseBytes, request };
 }
 export function enrollmentFixture(ordinary = false): EnrollmentFixture {
   const f = provisionFixture(), agent = join(f.root, "agent"), herdr = join(f.root, "herdr"), routeFile = join(f.root, "roam", "intercom-v0.json");
   mkdirSync(herdr, { mode: 0o700 }); mkdirSync(agent, { mode: 0o700 });
   const paths: FixturePaths = { node: "/home/demo/bin/node", core: "/home/demo/bin/hc", globalRoot: "/home/demo/spider",
     agentDir: "/home/demo/agent", npmPrefix: "/home/demo/runtime", coreUnit: "herdr-core.service" };
-  const releaseBytes = writeReleaseArchive(f.root, f.release, manifest.devDependencies["@earendil-works/pi-coding-agent"]);
-  const target = "build-box", releaseHash = createHash("sha256").update(releaseBytes).digest("hex");
+  const target = "build-box", releaseHash = createHash("sha256").update(f.releaseBytes).digest("hex");
   const installedCli = `${paths.npmPrefix}/spider-releases/${releaseHash}/node_modules/@guru-irl/spider/dist/roam/cli.mjs`;
   const peer = { machineId: f.request.machineId, alias: target, node: paths.node, core: paths.core, globalRoot: paths.globalRoot,
     agentDir: paths.agentDir, coreUnit: paths.coreUnit, pi: `${paths.npmPrefix}/bin/pi`, cli: installedCli };
@@ -188,10 +184,14 @@ export function enrollmentFixture(ordinary = false): EnrollmentFixture {
       case "prepare": case "clear-secrets": case "pair-unit-repair": value = true; break;
       case "release-observe":
         if (remote.installs && remote.releaseReply === "lost") throw new HerdrError("cli-timeout", "private remote diagnostics");
-        if (remote.installs && remote.releaseReply === "success") remote.piVersion = request.piVersion;
+        if (remote.installs && remote.releaseReply === "success" && remote.piVersion !== request.piVersion) {
+          remote.piChanged = true;
+          remote.piVersion = request.piVersion;
+        }
         value = !remote.installs ? { state: "absent", prepared: remote.prepared }
           : remote.releaseReply === "failed" ? { state: "failed", reason: "npm-install-failed" }
-          : { state: "finished", value: { pi: peer.pi, cli: installedCli, supervisor: installedCli.replace(/cli\.mjs$/, "supervisor.mjs") } };
+          : { state: "finished", value: { pi: peer.pi, cli: installedCli, supervisor: installedCli.replace(/cli\.mjs$/, "supervisor.mjs"), ...(remote.piChanged ? { piChanged: true } : {}) },
+            ...(remote.piUsage ? { piUsage: remote.piUsage } : {}) };
         break;
       case "release-prepare": remote.prepared = true; value = true; break;
       case "switchover": value = { status: "migration-pending" }; break;
@@ -234,7 +234,7 @@ export function enrollmentFixture(ordinary = false): EnrollmentFixture {
     return { code, errors, envelope: JSON.parse(output) };
   }
   vi.stubEnv("SPIDER_GLOBAL_ROOT", f.root);
-  return { ...f, releaseBytes, paths, installedCli, peer, remote, request, configFile, routeFile, reservationFile, reservations, addTarget,
+  return { ...f, paths, installedCli, peer, remote, request, configFile, routeFile, reservationFile, reservations, addTarget,
     writePeers, writeRoutes, writeLegacy, seedLegacyPeer, enroll, out, err, forget,
     abandon: (target = request.target) => main(["roam", "provision", target, "--enroll", "--abandon"], io),
     run: (input = request, options = { tty: false }) => runProvisionCli(input, io, options) };

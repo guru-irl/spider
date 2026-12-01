@@ -11,19 +11,27 @@ import { constants as releaseOsConstants } from "node:os";
 export interface ReleaseOwner { pid: number; bootId: string; start: string }
 export interface ReleaseKey { directory: string; operationId: string; digest: string }
 export interface ReleaseInput extends ReleaseKey { owner: ReleaseOwner }
-export interface InstalledRelease { pi: string; cli: string; supervisor: string }
+export interface InstalledRelease { pi: string; cli: string; supervisor: string; piChanged?: true }
+export interface PiUsage { running: number; skipped: number; roamingEnabled: boolean }
+export function isPiUsage(value: unknown): value is PiUsage {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const row = value as PiUsage;
+  return Object.keys(row).length === 3 && typeof row.roamingEnabled === "boolean" &&
+    Number.isSafeInteger(row.running) && row.running >= 0 && Number.isSafeInteger(row.skipped) && row.skipped >= 0;
+}
 const RELEASE_NPM_CODES = ["1", "E404", "ELIFECYCLE", "ENOTFOUND", "ETIMEDOUT", "EACCES", "ENOENT", "EPERM",
   "ECONNRESET", "ECONNREFUSED", "EAI_AGAIN", "E401", "E403", "E500", "E502", "E503", "EINTEGRITY", "EBADENGINE", "EBADPLATFORM"] as const;
 export type NpmCode = typeof RELEASE_NPM_CODES[number];
 export type NpmDiagnostic = { step: "pi" | "release"; npmCode: NpmCode | null; packageName: string | null; timedOut?: true } &
   ({ exitCode: number; signal: null } | { exitCode: null; signal: NodeJS.Signals | null });
-export type ReleaseReason = "installer-interrupted" | "release-abandoned" | "release-install-failed" | "command-failed" | "npm-not-found" | "npm-install-failed" | "release-hash-mismatch" | "incomplete-release" | "pi-version-mismatch";
+export type ReleaseReason = "installer-interrupted" | "release-abandoned" | "release-install-failed" | "command-failed" | "npm-not-found" | "npm-install-failed" | "release-hash-mismatch" | "incomplete-release" | "pi-version-mismatch" | "pi-in-use";
+type ReleaseUsage = { piUsage?: PiUsage };
 export type ReleaseObservation = { state: "absent" } | { state: "started" } |
-  { state: "finished"; value: InstalledRelease } | { state: "failed"; reason: ReleaseReason };
+  ({ state: "finished"; value: InstalledRelease } | { state: "failed"; reason: ReleaseReason }) & ReleaseUsage;
 export type ReleaseBegin = { kind: "acquired"; token: string } | { kind: "duplicate"; state: "started" | "finished" | "failed" };
-type ReleaseOutcome = { state: "finished"; value: InstalledRelease } |
+type ReleaseOutcome = ({ state: "finished"; value: InstalledRelease } |
   { state: "failed"; reason: Exclude<ReleaseReason, "npm-install-failed"> } |
-  { state: "failed"; reason: "npm-install-failed"; diagnostic: NpmDiagnostic };
+  { state: "failed"; reason: "npm-install-failed"; diagnostic: NpmDiagnostic }) & ReleaseUsage;
 type ReleaseLock = { version: 1; operationId: string; digest: string; owner: ReleaseOwner; token: string };
 type ReleaseRecord = ReleaseLock & ({ state: "started" } | ReleaseOutcome);
 
@@ -48,13 +56,13 @@ function releaseOwner(value: unknown): value is ReleaseOwner {
 function releasePath(value: unknown): value is string {
   return typeof value === "string" && releaseAbsolute(value) && value.length <= 4096 && !/[\u0000-\u001f\u007f]/.test(value);
 }
-function releaseValue(value: unknown): value is InstalledRelease {
+export function releaseValue(value: unknown): value is InstalledRelease {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const row = value as InstalledRelease;
-  return Object.keys(row).length === 3 && releasePath(row.pi) && releasePath(row.cli) && releasePath(row.supervisor);
+  return (Object.keys(row).length === 3 && !Object.hasOwn(row, "piChanged") || Object.keys(row).length === 4 && row.piChanged === true) && releasePath(row.pi) && releasePath(row.cli) && releasePath(row.supervisor);
 }
-function releaseReason(value: unknown): value is ReleaseReason {
-  return typeof value === "string" && ["installer-interrupted", "release-abandoned", "release-install-failed", "command-failed", "npm-not-found", "npm-install-failed", "release-hash-mismatch", "incomplete-release", "pi-version-mismatch"].includes(value);
+export function releaseReason(value: unknown): value is ReleaseReason {
+  return typeof value === "string" && ["installer-interrupted", "release-abandoned", "release-install-failed", "command-failed", "npm-not-found", "npm-install-failed", "release-hash-mismatch", "incomplete-release", "pi-version-mismatch", "pi-in-use"].includes(value);
 }
 function releaseNpmCode(value: unknown): value is NpmCode {
   return typeof value === "string" && (RELEASE_NPM_CODES as readonly string[]).includes(value);
@@ -185,9 +193,8 @@ function releaseRecord(input: ReleaseKey): ReleaseRecord | null {
   if (value.version !== 1 || typeof value.operationId !== "string" || typeof value.digest !== "string" || !/^[a-f0-9]{64}$/.test(value.digest) ||
       !releaseOwner(value.owner) || typeof value.token !== "string" || !/^[a-f0-9-]{36}$/.test(value.token)) throw releaseError("invalid-release-receipt");
   if (value.operationId !== input.operationId || value.digest !== input.digest) throw releaseError("release-arguments-changed");
-  if (!(value.state === "started" && Object.keys(value).length === 6 || value.state === "finished" && Object.keys(value).length === 7 && releaseValue(value.value) ||
-      value.state === "failed" && releaseReason(value.reason) && (value.reason === "npm-install-failed"
-        ? Object.keys(value).length === 8 && releaseNpmDiagnostic(value.diagnostic) : Object.keys(value).length === 7))) throw releaseError("invalid-release-receipt");
+  const { version, operationId, digest, owner, token, ...outcome } = value;
+  if (!(value.state === "started" && Object.keys(value).length === 6 || validReleaseOutcome(outcome))) throw releaseError("invalid-release-receipt");
   return value;
 }
 function releaseRemoveLock(input: ReleaseKey, token: string): void {
@@ -197,10 +204,18 @@ function releaseRemoveLock(input: ReleaseKey, token: string): void {
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   }
 }
+function validReleaseOutcome(outcome: Record<string, unknown> | ReleaseOutcome): boolean {
+  const { piUsage, ...result } = outcome;
+  if (Object.hasOwn(outcome, "piUsage") && !isPiUsage(piUsage)) return false;
+  if (result.state === "finished") return Object.keys(result).length === 2 && releaseValue(result.value);
+  return result.state === "failed" && releaseReason(result.reason) && (result.reason === "npm-install-failed"
+    ? Object.keys(result).length === 3 && "diagnostic" in result && releaseNpmDiagnostic(result.diagnostic)
+    : Object.keys(result).length === 2);
+}
 function releaseObservation(record: ReleaseRecord): ReleaseObservation {
-  if (record.state === "finished") return { state: "finished", value: record.value };
-  if (record.state === "failed") return { state: "failed", reason: record.reason };
-  return { state: "started" };
+  if (record.state === "started") return { state: "started" };
+  const usage = record.piUsage ? { piUsage: record.piUsage } : {};
+  return record.state === "finished" ? { state: "finished", value: record.value, ...usage } : { state: "failed", reason: record.reason, ...usage };
 }
 
 /** An exclusive lock and started receipt precede any installation effects. */
@@ -231,9 +246,7 @@ export function beginRelease(input: ReleaseInput): ReleaseBegin {
 export function finishRelease(input: ReleaseInput, token: string, outcome: ReleaseOutcome): void {
   releaseKey(input);
   const lock = releaseLock(input), prior = releaseRecord(input);
-  if (!lock || !prior || lock.token !== token || prior.token !== token || prior.state !== "started" ||
-      !(outcome.state === "finished" && releaseValue(outcome.value) || outcome.state === "failed" && releaseReason(outcome.reason) &&
-        (outcome.reason === "npm-install-failed" ? Object.keys(outcome).length === 3 && releaseNpmDiagnostic(outcome.diagnostic) : Object.keys(outcome).length === 2))) {
+  if (!lock || !prior || lock.token !== token || prior.token !== token || prior.state !== "started" || !validReleaseOutcome(outcome)) {
     throw releaseError("invalid-release-receipt");
   }
   releaseWriteJson(input.directory, "release-receipt.json", { ...lock, ...outcome }, false);

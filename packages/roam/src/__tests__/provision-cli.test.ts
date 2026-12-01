@@ -25,7 +25,8 @@ import { HerdrError } from "@spider/herdr/client/parse";
 import * as bytesClient from "../../../herdr/src/client/bytes";
 import * as coreClient from "../../../herdr/src/client/hc";
 import * as liveness from "../../../herdr/src/client/liveness";
-import { enrollmentFixture, HUB, provisionFixture as fixture, writeReleaseArchive } from "./fixtures/enrollment";
+import { enrollmentFixture, HUB, provisionFixture as fixture } from "./fixtures/enrollment";
+import { writeReleaseArchive } from "./fixtures/release-archive";
 import manifest from "../../../../package.json";
 
 const piPackage = "@earendil-works/pi-coding-agent";
@@ -70,11 +71,19 @@ it("reports a verified pi refusal and starts a fresh upgrade after the box is id
   f.remote.provisionError = { action: "release-observe", reply: { value: { state: "failed", reason: "pi-in-use",
     piUsage: { roamingEnabled: true, running: 2, skipped: 3 } } } };
   expect(await f.run()).toMatchObject({ code: 1, reason: "pi-in-use" });
-  expect(f.err.join("")).toMatch(/roaming is enabled.*2.*3 processes skipped/);
+  expect(f.out.join("")).toMatch(/roaming is enabled.*2.*3 processes skipped/);
   expect(f.err.join("")).toMatch(/Disable roaming on build-box.*close.*sessions.*rerun/i);
   expect(f.journal.lookupOperation("first-op")?.state).toBe("done");
   f.remote.provisionError = undefined;
   expect(await f.run({ ...f.request, operationId: "fresh-upgrade" })).toMatchObject({ code: 0 });
+});
+
+it("reports the skipped-process count even when the pi replacement scan finds none", async () => {
+  const f = enrollmentFixture(true);
+  f.seedLegacyPeer();
+  f.remote.piUsage = { running: 0, roamingEnabled: false, skipped: 0 };
+  expect(await f.run()).toMatchObject({ code: 0 });
+  expect(f.out.join("")).toMatch(/roaming is disabled.*0 enrollment processes found.*0 processes skipped/);
 });
 
 it("reports an installed pi and unswitched Spider release when a later file step fails", async () => {
@@ -82,14 +91,26 @@ it("reports an installed pi and unswitched Spider release when a later file step
   f.seedLegacyPeer();
   const original = provisionModule.provision;
   vi.spyOn(provisionModule, "provision").mockImplementation((request, ports) => {
-    const install = ports.transfer.installRelease;
-    ports.transfer.installRelease = async (...args) => ({ ...await install(...args), piChanged: true });
     ports.transfer.installFiles = async () => { throw new Error("file step unavailable"); };
     return original(request, ports);
   });
   expect(await f.run()).toMatchObject({ code: 3 });
   expect([...f.out, ...f.err].join("")).toContain(`pi ${manifest.devDependencies[piPackage]} installed; the Spider release was not switched`);
   expect(f.remote.actions).not.toContain("switchover");
+});
+
+it("does not report an unswitched release when a later step fails after switchover", async () => {
+  const f = enrollmentFixture(true);
+  f.seedLegacyPeer();
+  const original = provisionModule.provision;
+  vi.spyOn(provisionModule, "provision").mockImplementation((request, ports) => {
+    ports.persistPeer = async () => { throw new Error("publication failed"); };
+    return original(request, ports);
+  });
+  expect(await f.run()).toMatchObject({ code: 3 });
+  const output = [...f.out, ...f.err].join("");
+  expect(output).toContain(`pi ${manifest.devDependencies[piPackage]} installed; the Spider release was switched, but the upgrade did not finish`);
+  expect(output).not.toContain("was not switched");
 });
 
 it("fences an override change when retrying an in-flight upgrade", async () => {
@@ -101,7 +122,7 @@ it("fences an override change when retrying an in-flight upgrade", async () => {
   const requests = vi.mocked(bytesClient.invokeBytes).mock.calls.flatMap(([, argv, , options]) =>
     argv.includes(getProvisionRemoteScript()) && options.stdin ? [JSON.parse(options.stdin.toString("utf8"))] : []);
   expect(requests.find(request => request.action === "release-prepare")).toMatchObject({ allowRunningPi: true });
-  expect(await f.run(f.request)).toMatchObject({ code: 1, reason: "operation-arguments-changed" });
+  expect(await f.run(f.request)).toMatchObject({ code: 1, reason: "provision-operation-arguments-changed" });
 });
 
 it("rejects a range before producing a roam build configuration", () => {
@@ -123,7 +144,7 @@ it("rejects a roam bundle with a pin that differs from its manifest", () => {
   const writeEntries = (pin: string) => {
     for (const entry of entries) writeFileSync(join(directory, `${entry}.mjs`), "#!/usr/bin/env node\n" +
       (entry === "cli" ? 'import("./cli-main.mjs"); import("./intercom-helper.mjs");' :
-        entry === "cli-main" ? `const boxPiPin = ${JSON.stringify(`spider-box-pi-pin:${pin}`)};` : ""));
+        entry === "cli-main" ? `const runningPi = ${JSON.stringify(`spider-box-pi-pin:${pin}`)}.slice(18);` : ""));
   };
   const check = () => spawnSync(process.execPath, ["--input-type=module", "-e",
     'import { assertRoamBundle } from "./scripts/check-roam-bundle.mjs"; assertRoamBundle(process.argv[1], { requireHelper: true });', root], { encoding: "utf8" });
@@ -133,6 +154,9 @@ it("rejects a roam bundle with a pin that differs from its manifest", () => {
   expect(bad.stderr).toContain("Roam bundle pi pin must match");
   writeEntries(manifest.devDependencies[piPackage]);
   expect(check().status).toBe(0);
+  const cli = join(directory, "cli-main.mjs");
+  writeFileSync(cli, `${readFileSync(cli, "utf8")}\nconst second = "spider-box-pi-pin:2.3.4";\n`);
+  expect(check().status).toBe(1);
 });
 
 it.each([undefined, 123, "latest", "^1.6.0", "1.6.0-beta.1", "1.6.0\n"])("refuses an invalid root pi pin %j before connecting", async pin => {
@@ -194,7 +218,7 @@ it("stages a regular release override privately with a stable retry path", async
   const first = await stageProvisionRelease({ root: f.root, operationId: "stable-op", release: f.release, maximum: 1024 });
   expect(lstatSync(first.file).mode & 0o777).toBe(0o600);
   expect(lstatSync(f.release).mode & 0o777).toBe(0o644);
-  expect(readFileSync(first.file, "utf8")).toBe("release-one");
+  expect(readFileSync(first.file)).toEqual(f.releaseBytes);
   expect(await stageProvisionRelease({ root: f.root, operationId: "stable-op", release: f.release, maximum: 1024 })).toEqual(first);
   writeFileSync(f.release, "different");
   await expect(stageProvisionRelease({ root: f.root, operationId: "stable-op", release: f.release, maximum: 1024 })).rejects.toThrow("release-arguments-changed");
@@ -571,7 +595,6 @@ it("directs an unreadable hub pin check to doctor", async () => {
 
 it("retains the source snapshot while provisioning is pending", async () => {
   const f = fixture(), agent = join(f.root, "agent"); mkdirSync(agent, { mode: 0o700 });
-  const releaseBytes = writeReleaseArchive(f.root, f.release, manifest.devDependencies[piPackage]);
   writeFileSync(join(agent, "auth.json"), JSON.stringify({ "github-copilot": { type: "oauth", access: "fixture" } }), { mode: 0o600 });
   writeFileSync(join(f.root, "roam", "machine.json"), JSON.stringify({ machineId: HUB }), { mode: 0o600 });
   writeFileSync(join(f.root, "roam", "config.json"), JSON.stringify({ enabled: true, role: "hub", machineId: HUB, hubMachineId: HUB,
@@ -587,7 +610,7 @@ it("retains the source snapshot while provisioning is pending", async () => {
   expect(error).toContain("Installation is still finishing on box-1.invalid");
   expect(error).toContain("spider roam upgrade box-1.invalid --operation-id keep-pending");
   expect(error).toContain("same options");
-  expect(readFileSync(join(f.root, "roam", "provision-source", "keep-pending", "release.tgz"))).toEqual(releaseBytes);
+  expect(readFileSync(join(f.root, "roam", "provision-source", "keep-pending", "release.tgz"))).toEqual(f.releaseBytes);
   let output = ""; error = "";
   expect(await main(["roam", "provision", f.request.target, "--release", f.release, "--yes", "--consent", "copilot-auth", "--operation-id", "keep-pending", "--json"],
     { out(text) { output += text; }, err(text) { error += text; } })).toBe(3);

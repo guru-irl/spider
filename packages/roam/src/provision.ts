@@ -93,7 +93,7 @@ function safeReason(error: unknown): string {
     "release-pending", "release-launch-failed", "release-arguments-changed", "operation-arguments-changed", "short-write-pending", "release-evidence-unavailable", "release-evidence-unfiltered", "release-in-progress",
     "installer-interrupted", "release-abandoned", "release-install-failed", "command-failed", "npm-not-found", "npm-install-failed", "release-hash-mismatch", "incomplete-release", "pi-version-mismatch",
     "chunk-mismatch", "cli-aborted", "cli-exit", "invalid-chunk", "invalid-chunks", "invalid-file", "invalid-providers", "invalid-provision-reply",
-    "invalid-release-receipt", "invalid-request", "invalid-switchover-journal", "machine-not-enrolled", "missing-hc",
+    "invalid-release", "invalid-release-receipt", "invalid-request", "invalid-switchover-journal", "machine-not-enrolled", "missing-hc",
     "missing-switchover-backup", "peer-invalidated", "process-identity-unavailable", "release-launch-uncertain", "reply-too-large", "selection-not-allowed",
     "spawn-error", "stdin-error", "too-large", "unresolved-peer", "unsafe-context", "unsafe-path", "unsafe-release", "unsafe-staging", "invalid-operation",
     "invalid-provision-options", "invalid-provision-request", "staging-cleanup-pending", "invalid-bootstrap-reply", "invalid-bootstrap-request", "invalid-bootstrap-kind",
@@ -128,6 +128,7 @@ async function provisionLocked(input: ProvisionRequest, ports: ProvisionPorts): 
     return outcome;
   };
   let mutated = false;
+  let piChanged = false, switchState: "not-started" | "unconfirmed" | "confirmed" = "not-started";
   let credentialFiles: PreparedFiles["credentialFiles"] = [];
   try {
     validate(input, ports);
@@ -187,7 +188,7 @@ async function provisionLocked(input: ProvisionRequest, ports: ProvisionPorts): 
     if (!coreUnit) throw new Error("core-unit-required");
     const files = selectedFileDigests(selected);
     const digest = createHash("sha256").update(JSON.stringify({ peer, core: agentDirectory.core, selected: [...input.selected].sort(), files,
-      includeAuth: input.includeAuth, ...(input.replaceCorePin ? { replaceCorePin: true } : {}), requireDestinationAuth: input.requireDestinationAuth, selectedAuthSize, expectedAuthBytes: input.expectedAuthBytes, expectedFiles: input.expectedFiles, expectedSelectionDigest: input.expectedSelectionDigest, providers: [...input.confirmedProviders].sort(), piProviders: [...ports.source.piProviders].sort(), source: ports.source,
+      includeAuth: input.includeAuth, ...(input.replaceCorePin ? { replaceCorePin: true } : {}), ...(input.allowRunningPi ? { allowRunningPi: true } : {}), requireDestinationAuth: input.requireDestinationAuth, selectedAuthSize, expectedAuthBytes: input.expectedAuthBytes, expectedFiles: input.expectedFiles, expectedSelectionDigest: input.expectedSelectionDigest, providers: [...input.confirmedProviders].sort(), piProviders: [...ports.source.piProviders].sort(), source: ports.source,
       destination: ports.destination, release: ports.release, limits: ports.limits, coreUnit })).digest("hex");
     const operation = { ...input.operation, args: { requestDigest: digest } };
     const prior = ports.beginInstall ? await ports.beginInstall(operation) : ports.journal.begin(operation);
@@ -229,7 +230,8 @@ async function provisionLocked(input: ProvisionRequest, ports: ProvisionPorts): 
       destinations: { ...ports.destination, globalRoot: peer.globalRoot, pi: peer.pi },
       selectedFiles: previewFiles, settingsKeys: approvedSettings?.changedKeys ?? [], settingsFingerprint: approvedSettings?.fingerprint ?? null,
       providers: [...input.confirmedProviders], warnings: ["Hand-edited selected files may need re-editing after provisioning.",
-        ...(observed.pi === null ? [] : [`This upgrade replaces pi in place with ${ports.release.pi}. Close running pi sessions on the box before continuing.`]),
+        ...(observed.pi !== null && observed.piVersion !== ports.release.pi ?
+          [`This upgrade replaces pi ${observed.piVersion ?? "(unknown version)"} with ${ports.release.pi} in place. Disable roaming on the box and close its sessions first.`] : []),
         ...(input.replaceCorePin ? ["The stopped box's enrolled core pin will be replaced; both identities are journaled."] : [])] });
     if (!consent) {
       if (!await ports.confirm(peer.alias, [...input.confirmedProviders])) return finishRefusal("consent-refused");
@@ -260,11 +262,16 @@ async function provisionLocked(input: ProvisionRequest, ports: ProvisionPorts): 
     let installed;
     try {
       installed = await ports.transfer.installRelease(peer, { bytes: release, sha256: ports.release.spiderSha256,
-        npmPrefix: ports.destination.npmPrefix, globalRoot: peer.globalRoot, pi: ports.release.pi, intercom: ports.release.intercom });
+        npmPrefix: ports.destination.npmPrefix, globalRoot: peer.globalRoot, pi: ports.release.pi, intercom: ports.release.intercom,
+        ...(input.allowRunningPi ? { allowRunningPi: true } : {}), async reportPiUsage({ running, roamingEnabled, skipped }) {
+          await ports.report([{ severity: running || roamingEnabled || skipped ? "warning" : "info", repairCommand: null,
+            reason: `Pi replacement check on ${peer.alias}: roaming is ${roamingEnabled ? "enabled" : "disabled"}; ${running} enrollment processes found; ${skipped} processes skipped.` }]);
+        } });
     } catch (error) {
       if (error instanceof VerifiedReleaseFailure) return finishRefusal(error.reason);
       throw error;
     }
+    piChanged = installed.piChanged === true;
     if (installed.pi !== peer.pi || installed.cli !== peer.cli || installed.supervisor !== ports.destination.supervisor) throw new Error("invalid-release-path");
     await ports.transfer.installFiles(peer, selected.files, approvedSettings?.fingerprint);
     if (selected.credentialFiles.length) {
@@ -275,7 +282,9 @@ async function provisionLocked(input: ProvisionRequest, ports: ProvisionPorts): 
       await copyPiAuth({ sourceRoot: ports.source.agentRoot, peer, operationId, providers: ports.source.piProviders, journal: ports.journal,
         maxBytes: ports.limits.agentBytes, expectedBytes: selectedAuthSize ?? undefined }, ports.transfer.auth(peer, operationId));
     }
+    switchState = "unconfirmed";
     await ports.transfer.switchover(peer, operationId);
+    switchState = "confirmed";
     await ports.persistPeer(peer);
     const diagnostics = await doctorPeer(peer, ports);
     await ports.report(diagnostics);
@@ -286,6 +295,13 @@ async function provisionLocked(input: ProvisionRequest, ports: ProvisionPorts): 
     ports.journal.record(operationId, "done", outcome as unknown as JsonObject);
     return outcome;
   } catch (error) {
+    if (piChanged) {
+      const state = switchState === "not-started" ? "the Spider release was not switched"
+        : switchState === "unconfirmed" ? "the Spider release switch could not be confirmed"
+        : "the Spider release was switched, but the upgrade did not finish";
+      await ports.report([{ severity: "warning", repairCommand: null,
+        reason: `pi ${ports.release.pi} installed; ${state}. Fix the error and retry with the original operation ID before enabling roaming.` }]);
+    }
     const details = error && typeof error === "object" && "details" in error ? error.details : undefined;
     const reason = isAgentModeFailure(details, ports.destination.home, ports.destination.agentDir) ||
       isInstallModeFailure(details, ports.destination.home, ports.destination.npmPrefix) ? agentModeRefusal(details) : safeReason(error);

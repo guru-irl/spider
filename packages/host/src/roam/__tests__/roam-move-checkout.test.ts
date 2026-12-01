@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createHash } from "node:crypto";
 import { createReplica, scratchDbPath } from "@spider/db-core/testutil";
@@ -9,12 +9,14 @@ import { mapRepository, mapWorkspace } from "@spider/db-core/roam/repo-map";
 import { recordLocation } from "@spider/db-core/roam/catalog";
 import { roamStorePath } from "@spider/db-core/roam/reads";
 import { enableMemoryCapture } from "@spider/db-core/roam/seed";
-import type { HubOperationReadiness, Probe, StoreKey } from "@spider/db-core/roam/types";
+import type { HubOperationReadiness, JsonObject, Probe, StoreKey } from "@spider/db-core/roam/types";
 import { createRunningIntentAuthority, recordReadiness } from "@spider/roam/session-control";
 import { createDormantControl } from "../control";
 import { DEFAULT_LIMITS, disabledIntercom, type ArtifactManifest, type GitPorts, type MoveCheck, type Operation, type Outcome, type PreparedMove, type RoamConfig, type Transport, type WorkspaceSnapshot } from "@spider/roam/contracts";
 import { openFreezeJournal } from "@spider/roam/journal";
+import { checkoutParents } from "@spider/roam/move-checkout";
 import { snapshotWorkspace } from "@spider/roam/workspace";
+import { prepareWorkspace } from "@spider/roam/workspace-import";
 import { createStorePort } from "@spider/roam/stores";
 import { handleAgentOperation } from "@spider/roam/agent";
 import { handleArtifactRequest } from "@spider/roam/artifacts";
@@ -38,7 +40,7 @@ function publicOutcome(reply: HubControlReply) {
 }
 afterEach(async () => { try { for (const close of closes.splice(0).reverse()) await close(); } finally { vi.restoreAllMocks(); } });
 function runGit(root: string, args: readonly string[], options?: Parameters<GitPorts["run"]>[2]): Buffer {
-  return execFileSync("git", args, { cwd: root, input: options?.stdin, stdio: [options?.stdin ? "pipe" : "ignore", "pipe", "pipe"], env: { ...process.env,
+  return execFileSync("git", args[0] === "git" ? args.slice(1) : args, { cwd: root, input: options?.stdin, stdio: [options?.stdin ? "pipe" : "ignore", "pipe", "pipe"], env: { ...process.env,
     GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@example.invalid",
     GIT_COMMITTER_NAME: "Fixture", GIT_COMMITTER_EMAIL: "fixture@example.invalid", ...options?.env } });
 }
@@ -48,23 +50,53 @@ function initializeRepository(root: string): void {
   git(root, ["init", "-q", "--initial-branch=main"]); writeFileSync(join(root, "tracked.txt"), "original\n");
   git(root, ["add", "."]); git(root, ["commit", "-qm", "fixture"]);
 }
+const nativeWorktree = "native-checkout";
+const decoys = [["aaa-repo", WORKSPACE, "other-repo"], [REPO, "000-other-workspace", "other-workspace"]] as const;
+let templateRoot: string, baseRepo: string, mappedRepo: string;
+beforeAll(() => {
+  templateRoot = mkdtempSync(join(dirname(scratchDbPath("checkout-template")), "checkout-template-"));
+  baseRepo = join(templateRoot, "source-checkout");
+  mappedRepo = join(templateRoot, "mapped-repo");
+  initializeRepository(baseRepo);
+  git(baseRepo, ["remote", "add", "origin", baseRepo]);
+  git(templateRoot, ["clone", "-q", "--no-hardlinks", baseRepo, mappedRepo]);
+  for (const name of [nativeWorktree, ...decoys.map(([, , name]) => name)]) {
+    git(mappedRepo, ["worktree", "add", "-q", "--detach", join(templateRoot, name)]);
+  }
+});
+afterAll(() => { if (templateRoot) rmSync(templateRoot, { recursive: true, force: true }); });
+
+function copyDestination(template: string, repository: string, destinationRoot: string, includeDecoys: boolean) {
+  cpSync(template, repository, { recursive: true });
+  for (const name of [nativeWorktree, ...decoys.map(([, , name]) => name)]) {
+    const gitDir = join(repository, ".git", "worktrees", name);
+    if (name !== nativeWorktree && !includeDecoys) {
+      rmSync(gitDir, { recursive: true });
+      continue;
+    }
+    const path = join(destinationRoot, name), gitFile = join(path, ".git");
+    cpSync(join(templateRoot, name), path, { recursive: true });
+    // Git's linked worktrees point both ways. Rebase both links in the copy.
+    writeFileSync(gitFile, `gitdir: ${gitDir}\n`);
+    writeFileSync(join(gitDir, "gitdir"), `${gitFile}\n`);
+  }
+}
 function initializeStore(global: ReturnType<typeof createReplica>, key: StoreKey) {
   const file = roamStorePath(global.db, key); mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
   const db = openDb(file); migrate(db, key.startsWith("worktree:") ? "worktree" : "repo", { machineId: global.machineId, globalRoot: global.root });
   db.prepare("UPDATE roam_meta SET store_key=? WHERE id=1").run(key);
   closes.push(() => db.close()); return db;
 }
-async function fixture(mappedRepository: boolean, occupied = false, complete = false, sourceTemplate?: string) {
+async function fixture(mappedRepository: boolean, occupied = false, complete = false, preparedRepo?: string) {
   const createInventory = processInventory.createProcessInventory;
   // Unrelated host sessions are outside these isolated fixture roots.
   vi.spyOn(processInventory, "createProcessInventory").mockImplementation(root => ({ ...createInventory(root), processes: async () => [] }));
   const source = createReplica("global", HUB), destination = createReplica("global", BOX);
   closes.push(() => source.close(), () => destination.close());
-  const sourceRoot = join(source.root, "source-checkout"), repository = join(destination.root, "mapped-repo"), nativeRoot = join(destination.root, "native-checkout");
-  if (sourceTemplate) cpSync(sourceTemplate, sourceRoot, { recursive: true });
-  else initializeRepository(sourceRoot);
-  mkdirSync(repository); git(sourceRoot, ["remote", "add", "origin", sourceRoot]);
-  git(repository, ["clone", "-q", sourceRoot, "."]); git(repository, ["worktree", "add", "-q", "--detach", nativeRoot]);
+  const sourceRoot = join(source.root, "source-checkout"), repository = join(destination.root, "mapped-repo"), nativeRoot = join(destination.root, nativeWorktree);
+  cpSync(baseRepo, sourceRoot, { recursive: true });
+  copyDestination(preparedRepo ?? mappedRepo, repository, destination.root, !!preparedRepo);
+  for (const root of [sourceRoot, repository]) git(root, ["remote", "set-url", "origin", sourceRoot]);
   await mapRepository(source.db, { repoKey: REPO, path: sourceRoot }); await mapWorkspace(source.db, { repoKey: REPO, workspaceId: WORKSPACE, path: sourceRoot });
   const worktree = initializeStore(source, WT); initializeStore(source, `repo:${REPO}`);
   if (mappedRepository) { await mapRepository(destination.db, { repoKey: REPO, path: repository }); initializeStore(destination, `repo:${REPO}`); }
@@ -87,9 +119,6 @@ async function fixture(mappedRepository: boolean, occupied = false, complete = f
   const configs = new Map([[HUB, config(HUB)], [BOX, config(BOX)]]), journals = new Map<string, ReturnType<typeof openFreezeJournal>>();
   for (const global of [source, destination]) {
     mkdirSync(join(global.root, "roam"), { recursive: true, mode: 0o700 });
-    mkdirSync(join(global.root, "herdr"), { recursive: true, mode: 0o700 });
-    writeFileSync(join(global.root, "herdr", "config.json"), JSON.stringify({ mode: "core-only", globalRoot: global.root,
-      core: { binary: join(global.root, "hc"), config: join(global.root, "core.json") }, agentDirectory: join(global.root, "agent"), shellRc: join(global.root, "shell.rc"), machines: [] }), { mode: 0o600 });
     writeFileSync(join(global.root, "roam", "config.json"), JSON.stringify(configs.get(global.machineId)), { mode: 0o600 });
     writeFileSync(join(global.root, "roam", "machine.json"), JSON.stringify({ machineId: global.machineId }), { mode: 0o600 });
     mkdirSync(join(global.root, "herdr"), { recursive: true, mode: 0o700 });
@@ -172,10 +201,58 @@ async function fixture(mappedRepository: boolean, occupied = false, complete = f
     sourceRoot, file, home, dispatchImport };
 }
 let current: Awaited<ReturnType<typeof fixture>>, pendingOperation: string;
+const importOperation: Operation = { id: "fixture-import", kind: "move", machineId: HUB, expectedEpoch: 1, args: { sessionId: SESSION } };
+const workspaceArtifactId = "fixture-workspace-bundle";
+let templateSnapshot: WorkspaceSnapshot, bundle: Buffer;
+beforeAll(async () => {
+  const root = join(templateRoot, "export"), journal = openFreezeJournal(join(templateRoot, "export.db"));
+  cpSync(baseRepo, root, { recursive: true });
+  journal.begin(importOperation);
+  const snapshot = await snapshotWorkspace({ root, cwd: root, repoKey: REPO, workspaceId: WORKSPACE,
+    moveId: importOperation.id, stage: "pre", writers: [] }, { journal, limits: DEFAULT_LIMITS, scratch: join(templateRoot, "capture"), worktreeCommand: null,
+    async run(cwd, argv, options) { return runGit(cwd, argv, options); } });
+  const file = join(templateRoot, "workspace.bundle");
+  git(root, ["bundle", "create", file, ...snapshot.refs, `^${snapshot.head}`]);
+  chmodSync(file, 0o600);
+  bundle = readFileSync(file);
+  templateSnapshot = { ...snapshot, prerequisites: [snapshot.head], bundle: { kind: "ready", artifactId: workspaceArtifactId, byteLength: bundle.length } };
+});
+
+async function bindReportingFixture(f: typeof current) {
+  const ports = f.runtime.ports, barriers = ports.barriers;
+  // Keep the checkout plan, home commit, and public reply real. Supply the
+  // remote transfer, launch, and cleanup through fixture ports.
+  ports.barriers = async (machine, cuts) => machine === BOX || await barriers(machine, cuts);
+  const sourceSession = await inspectSession(f.file, SESSION, undefined, DEFAULT_LIMITS);
+  const prepared = (check: MoveCheck, operation: Operation, stage: WorkspaceSnapshot["stage"]): PreparedMove => ({
+    workspace: { root: check.destinationRoot, previous: null, moveId: operation.id, adjustments: [],
+      snapshot: { ...templateSnapshot, root: f.sourceRoot, moveId: operation.id, stage } },
+    session: { ...sourceSession, file: join(f.destination.root, "imported-session.jsonl"), cwd: check.destinationCwd },
+  });
+  ports.prepare = async (check, operation) => {
+    checkoutParents(f.destination.root, check.destinationRoot, true);
+    git(f.repository, ["worktree", "add", "-q", "--detach", check.destinationRoot]);
+    await mapWorkspace(f.destination.db, { repoKey: check.repoKey, workspaceId: check.workspaceId, path: check.destinationRoot });
+    return prepared(check, operation, "pre");
+  };
+  ports.transfer = async (check, _ack, operation) => prepared(check, operation, "final");
+  let readiness: HubOperationReadiness | null = null;
+  ports.start = async (home, { session }, operation) => {
+    readiness = { origin: "hub-operation", opId: operation.id, sessionId: home.sessionId, epoch: home.epoch,
+      file: session.file, cwd: session.cwd, core: "fixture-core", terminal: "fixture-terminal" };
+    return { code: 0, reason: "complete", operationId: operation.id, home, epoch: home.epoch, repairCommand: null, value: readiness };
+  };
+  ports.inspect = async home => ({ home, owner: { kind: "live", identity: { pid: 900, bootId: "fixture-boot", startTime: "fixture-owner" } },
+    readiness, launchFailure: null, retired: false });
+  ports.retire = async () => ({ kind: "absent" });
+  ports.cleanup = async () => {};
+}
 const importTargets = "import workspace targets";
 beforeEach(async context => {
   if (context.task.suite?.name === importTargets) return;
-  current = await fixture(!context.task.name.includes("unmapped repository"), context.task.name.includes("occupied"), context.task.name.includes("completed"));
+  const completed = context.task.name.includes("completed");
+  current = await fixture(!context.task.name.includes("unmapped repository"), context.task.name.includes("occupied"), completed);
+  if (completed) await bindReportingFixture(current);
 }, 5000);
 for (const checkpoint of ["prestage", "transfer"]) beforeEach(async context => {
   if (!context.task.name.includes("completed")) return;
@@ -189,44 +266,52 @@ for (const checkpoint of ["prestage", "transfer"]) beforeEach(async context => {
 }, 5000);
 
 describe(importTargets, () => {
-  const operation: Operation = { id: "fixture-import", kind: "move", machineId: HUB, expectedEpoch: 1, args: { sessionId: SESSION } };
-  const workspaceArtifactId = "fixture-workspace-bundle";
-  let templateRoot: string, baseRepo: string, templateSnapshot: WorkspaceSnapshot, bundle: Buffer;
+  const operation = importOperation;
+  let destinationBaseline: WorkspaceSnapshot;
+  let preparedRepo: string, preparationReceipt: JsonObject;
   let pending: Operation, destinationWorktree: ReturnType<typeof initializeStore>;
   beforeAll(async () => {
-    templateRoot = mkdtempSync(join(dirname(scratchDbPath("checkout-template")), "checkout-template-"));
-    baseRepo = join(templateRoot, "source-checkout"); initializeRepository(baseRepo);
-    const root = join(templateRoot, "export"), journal = openFreezeJournal(join(templateRoot, "export.db"));
-    cpSync(baseRepo, root, { recursive: true });
-    journal.begin(operation);
-    const snapshot = await snapshotWorkspace({ root, cwd: root, repoKey: REPO, workspaceId: WORKSPACE,
-      moveId: operation.id, stage: "pre", writers: [] }, { journal, limits: DEFAULT_LIMITS, scratch: join(templateRoot, "capture"), worktreeCommand: null,
+    const directory = join(templateRoot, "prepared"), root = join(directory, "mapped-repo");
+    const journal = openFreezeJournal(join(templateRoot, "baseline.db"));
+    preparedRepo = root;
+    copyDestination(mappedRepo, root, directory, true);
+    journal.begin({ id: "fixture-baseline", kind: "workspace-export", machineId: BOX, expectedEpoch: 1, args: {} });
+    destinationBaseline = await snapshotWorkspace({ root, cwd: root, repoKey: REPO, workspaceId: WORKSPACE,
+      moveId: "fixture-baseline", stage: "final", writers: [] }, { journal, limits: DEFAULT_LIMITS, scratch: join(templateRoot, "baseline-capture"), worktreeCommand: null,
       async run(cwd, argv, options) { return runGit(cwd, argv, options); } });
-    const file = join(templateRoot, "workspace.bundle");
-    git(root, ["bundle", "create", file, ...snapshot.refs, `^${snapshot.head}`]);
-    bundle = readFileSync(file);
-    templateSnapshot = { ...snapshot, prerequisites: [snapshot.head], bundle: { kind: "ready", artifactId: workspaceArtifactId, byteLength: bundle.length } };
   });
-  afterAll(() => { if (templateRoot) rmSync(templateRoot, { recursive: true, force: true }); });
-  beforeEach(async () => { current = await fixture(true, false, false, baseRepo); }, 5000);
+  beforeAll(async () => {
+    const journal = openFreezeJournal(join(templateRoot, "prepared.db"));
+    journal.begin(operation);
+    await prepareWorkspace(templateSnapshot, preparedRepo, { journal, limits: DEFAULT_LIMITS, scratch: join(templateRoot, "import-capture"), worktreeCommand: null,
+      async run(cwd, argv, options) { return runGit(cwd, argv, options); },
+      async resolveCommonRepository() { return preparedRepo; },
+      async lastExportedSnapshot() { return destinationBaseline; },
+      async verifiedArtifactPath() { return join(templateRoot, "workspace.bundle"); },
+    });
+    const prepared = journal.read(operation.id).find(row => row.action === "workspace-prepared");
+    if (!prepared) throw Error("Missing fixture workspace preparation");
+    preparationReceipt = prepared.result;
+  });
+  beforeEach(async () => { current = await fixture(true, false, false, preparedRepo); }, 5000);
   beforeEach(async () => {
     const f = current;
     f.importControl.realLocks = true;
-    for (const [repoKey, workspaceId, name] of [["aaa-repo", WORKSPACE, "other-repo"], [REPO, "000-other-workspace", "other-workspace"]]) {
-      const path = join(f.destination.root, name);
-      git(f.repository, ["worktree", "add", "-q", "--detach", path]);
-      await mapWorkspace(f.destination.db, { repoKey, workspaceId, path });
+    for (const [repoKey, workspaceId, name] of decoys) {
+      await mapWorkspace(f.destination.db, { repoKey, workspaceId, path: join(f.destination.root, name) });
       initializeStore(f.destination, `worktree:${repoKey}:${workspaceId}`);
     }
     await mapWorkspace(f.destination.db, { repoKey: REPO, workspaceId: WORKSPACE, path: f.repository });
     destinationWorktree = initializeStore(f.destination, WT);
   }, 5000);
   beforeEach(async () => {
-    const f = current, journal = f.journals.get(BOX)!;
-    journal.begin({ id: "fixture-baseline", kind: "workspace-export", machineId: BOX, expectedEpoch: 1, args: {} });
-    const snapshot = await snapshotWorkspace({ root: f.repository, cwd: f.repository, repoKey: REPO, workspaceId: WORKSPACE,
-      moveId: "fixture-baseline", stage: "final", writers: [] }, { ...f.runtime.bindings.participant!.git, journal, limits: DEFAULT_LIMITS });
+    const f = current, snapshot = { ...destinationBaseline, root: f.repository }, journal = f.journals.get(BOX)!;
     f.destination.db.prepare("UPDATE roam_workspace_maps SET snapshot_json=? WHERE repo_key=? AND workspace_id=?").run(JSON.stringify(snapshot), REPO, WORKSPACE);
+    // Each session is fresh. Reuse just the durable workspace receipt; the receiver still
+    // resolves both locks, verifies the copied checkout, and installs the real session.
+    journal.begin(operation);
+    journal.record(operation.id, "workspace-prepared", { ...preparationReceipt, root: f.repository,
+      snapshotJson: JSON.stringify({ ...templateSnapshot, root: f.sourceRoot }), previousJson: JSON.stringify(snapshot) });
     expect(f.destination.db.prepare("SELECT count(*) AS count FROM roam_workspace_maps").get()).toEqual({ count: 4 });
     expect(f.destination.db.prepare("SELECT 1 FROM roam_locations WHERE session_id=?").get(SESSION)).toBeUndefined();
   }, 5000);
@@ -241,6 +326,7 @@ describe(importTargets, () => {
       const manifest: ArtifactManifest = { id, kind, byteLength: bytes.length, sha256, chunks: [{ index: 0, rawLength: bytes.length, sha256 }] };
       incoming.declare(manifest, operationId);
       incoming.receive(manifest, 0, bytes);
+      incoming.assemble(manifest);
       claims.push({ artifactId: id, peer: HUB, operationId, sha256 });
       return manifest;
     }
@@ -379,6 +465,7 @@ it("a completed public move reports the created checkout in JSON and text", asyn
   const reply = await f.runtime.control({ op: "recover", operationId: pendingOperation });
   const result = publicOutcome(reply);
   expect(result).toMatchObject({ code: 0, reason: "moved", value: { destinationRoot: f.checkout } });
+  expect(readFileSync(join(f.checkout, "tracked.txt"), "utf8")).toBe("original\n");
   expect(controlText(result, "box.invalid")).toContain(f.checkout);
   expect(safeControlOutcome(result)).toEqual(result);
 }, 5000);

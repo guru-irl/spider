@@ -1,6 +1,6 @@
 # Manage roaming boxes
 
-Run enrollment and removal on the Mac hub. Run each box's enable and disable commands from a terminal on that box's Herdr core.
+Run enrollment, upgrades, and removal on the Mac hub. Run each box's enable and disable commands from a terminal on that box's Herdr core.
 
 ## Enroll another box
 
@@ -15,6 +15,18 @@ If enrollment fails and the command says the attempt can be abandoned, run `spid
 After the hub imports `setup-peer.json`, a missing file does not block changes. If the file is present but its digest differs from the imported copy, the hub refuses changes.
 
 If you repeat a completed enrollment while the hub is disabled, the command returns the saved result without contacting Herdr. Doctor reports a journal fault as `intercom-journal-unavailable`.
+
+## Upgrade a box
+
+Each Spider release specifies the exact pi version to install on boxes. When the pin changes, the upgrade replaces pi in place under the same npm prefix. It does not restart sessions or roll back pi.
+
+1. On the box, follow the [disable procedure](#forget-and-remove-a-box) in step 2, without retiring the box. Close the enrollment's pi sessions and leave roaming disabled during the upgrade.
+2. On the hub, run `spider roam upgrade <machine>` from the Spider build you want to install. Use `--use-destination-auth` to keep the box's sign-in and agent files. If you pass `--release <tarball>`, the archive's roam bundle must carry the same pi pin as the running build.
+3. If the upgrade succeeds, follow the printed instruction to run `spider roam enable` locally on the box.
+
+If the upgrade reports `pi-in-use`, it did not replace pi. Disable roaming on that box, close the enrollment's sessions, and start a new upgrade. Use `--allow-running-pi` only if you accept that replacing pi in place can break active sessions. The worker checks processes that identify the enrollment's agent directory and reports how many it could not inspect. Close manually started sessions too, even if they do not carry that identifier.
+
+If the upgrade reports `pi <new> installed; the Spider release was not switched`, the box still uses the previous Spider release with the new pi. Fix the reported error and retry before enabling roaming. If the operation is pending, repeat it with the original options and operation ID. If the switch could not be confirmed, retry the same operation to establish which release is active.
 
 ## Forget and remove a box
 

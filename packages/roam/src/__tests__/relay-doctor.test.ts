@@ -1,6 +1,6 @@
 import { once } from "node:events";
 import * as fs from "node:fs";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import * as hc from "@spider/herdr/client/hc";
 import { HerdrError } from "@spider/herdr/client/parse";
@@ -178,6 +178,17 @@ it("does not fall back to an older mismatch when a broker refresh replaces an op
     expect(rows).toHaveLength(1);
     expect(rows[0].reason).toContain("relay-1.invalid up;");
   } finally { endWrite(); links.close(); await finished; }
+});
+
+it("still refuses a relay snapshot that has a second hard link", () => {
+  const m = machine(linked);
+  const file = join(m.root, "roam", "relay", "in", `${relay.machineId}.json`);
+  const up = { state: "up", sinceMs: START, lastCallMs: START, lastError: null, messagesCarried: 0 } as const;
+  observations.writeRelayObservation(m.root, "in", relay, up, START + 60_000, START);
+  expect(observations.readRelayObservation(m.root, "in", relay.machineId)).toMatchObject({ state: "up" });
+  linkSync(file, `${file}.extra`);
+  expect(statSync(file).nlink).toBe(2);
+  expect(observations.readRelayObservation(m.root, "in", relay.machineId)).toBeNull();
 });
 
 it("reports a link down when the clock is behind its observation", async () => {

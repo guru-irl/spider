@@ -1,5 +1,5 @@
 // packages/db-core/src/registry.ts
-import { accessSync, constants, mkdirSync, realpathSync } from "node:fs";
+import { accessSync, constants, mkdirSync, realpathSync, statSync, type Stats } from "node:fs";
 import { join, dirname } from "node:path";
 import { openDb, openDbReadOnly, assertTestDbPath, type Db } from "./db";
 import { migrate, SCHEMA_VERSION } from "./migrate";
@@ -16,9 +16,9 @@ export interface ProjectInfo {
   name?: string;
 }
 
-type RegistryConnection = { handle: Db; close(): void };
+type RegistryConnection = { handle: Db; dev: number; ino: number; close(): void };
 // A rebuilt extension reloads this module without restarting the process.
-const REGISTRIES = Symbol.for("spider.db-core.registry-connections.v1");
+const REGISTRIES = Symbol.for("spider.db-core.registry-connections.v2");
 const host = globalThis as typeof globalThis & { [REGISTRIES]?: Map<string, RegistryConnection> };
 const registries = host[REGISTRIES] ??= new Map<string, RegistryConnection>();
 
@@ -41,23 +41,30 @@ export function openGlobal(): Db {
   const existing = registries.get(path);
   if (existing?.handle.raw.open) {
     assertTestDbPath(path);
-    accessSync(path, constants.R_OK | constants.W_OK);
-    // Another process may have upgraded or repaired the registry since we opened it.
-    migrate(existing.handle, "global");
-    return existing.handle;
+    const identity = statSync(path, { throwIfNoEntry: false });
+    if (identity && identity.dev === existing.dev && identity.ino === existing.ino) {
+      accessSync(path, constants.R_OK | constants.W_OK);
+      // Another process may have upgraded or repaired the registry since we opened it.
+      migrate(existing.handle, "global");
+      return existing.handle;
+    }
+    registries.delete(path);
+  } else {
+    existing?.close();
   }
-  existing?.close();
   // SQLite owns checkpointing; do not force a TRUNCATE behind a reader.
   const db = openDbAt(path, "global", { checkpointOnClose: false });
+  let identity: Stats;
+  try { identity = statSync(path); } catch (error) { db.close(); throw error; }
   // Callers borrow the handle, including callers that outlast the bind. Only
   // process shutdown closes the underlying connection, not a session reload.
   const handle: Db = { ...db, close() {} };
   function close() {
-    registries.delete(path);
+    if (registries.get(path)?.handle === handle) registries.delete(path);
     process.off("exit", close);
     if (db.raw.open) db.close();
   }
-  registries.set(path, { handle, close });
+  registries.set(path, { handle, dev: identity.dev, ino: identity.ino, close });
   process.once("exit", close);
   return handle;
 }

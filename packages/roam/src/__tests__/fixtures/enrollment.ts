@@ -166,8 +166,9 @@ export function enrollmentFixture(ordinary = false): EnrollmentFixture {
         hubMachineId: HUB, coreId: remote.coreId });
     }
     remote.actions.push(request.action);
-    if (remote.provisionError?.action === request.action) {
-      return envelope({ version: 1, kind: "provision", ...remote.provisionError.reply });
+    const provisionError = remote.provisionError;
+    if (provisionError && provisionError.action === request.action) {
+      return envelope({ version: 1, kind: "provision", ...provisionError.reply });
     }
     let value: unknown;
     switch (request.action) {

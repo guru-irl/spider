@@ -532,7 +532,7 @@ git context.
 
 The registry functions open connections:
 
-- `openGlobal()` opens the registry database.
+- `openGlobal()` borrows a shared registry connection. Its `close()` does nothing. Use `db.transaction(fn)` instead of manual transactions. Do not change connection state with pragmas, functions, extensions, `ATTACH`, or temporary tables. Do not keep an iterator open across calls.
 - `openProject(projectKey)` opens a worktree database after a registry lookup.
 - `openRepo(repoKey)` opens the repo database at a known git common directory.
 - `openDbAt(absPath, scope?)` opens an explicit path. When the scope is

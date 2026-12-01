@@ -1,7 +1,7 @@
 // packages/db-core/src/__tests__/registry.test.ts
 import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, symlinkSync, writeFileSync, rmSync, existsSync, statSync, renameSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdirSync, symlinkSync, writeFileSync, rmSync, existsSync, statSync, renameSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { resolveProject, registerProject, openGlobal, openGlobalReadOnly, openRoamingCatalogReadOnly, openProject, openDbAt, openProjectByPath, setGlobalDbPathForTests } from "../registry";
 import { SCHEMA_VERSION } from "../migrate";
@@ -57,9 +57,12 @@ describe("projects registry", () => {
     const old = openGlobal();
     const file = old.raw.name;
     insertBinding(old, "old");
+    const source = scratchDbPath("registry-replacement-source");
     const replacement = scratchDbPath("registry-replacement");
-    const fresh = openDbAt(replacement, "global");
+    const fresh = openDbAt(source, "global");
+    insertBinding(fresh, "replacement");
     fresh.close();
+    copyFileSync(source, replacement);
     for (const suffix of ["-wal", "-shm"]) rmSync(file + suffix, { force: true });
     renameSync(replacement, file);
     const current = openGlobal();
@@ -67,11 +70,12 @@ describe("projects registry", () => {
     const snapshot = openGlobalReadOnly()!;
     try {
       expect(bindingCount(snapshot, "new")).toBe(1);
+      expect(bindingCount(snapshot, "replacement")).toBe(1);
       expect(bindingCount(snapshot, "old")).toBe(0);
       expect(bindingCount(old, "old")).toBe(1);
     } finally { snapshot.close(); }
   });
-  it("leaves checkpointing to SQLite when another global connection is open", () => {
+  it("keeps writes visible after borrowed and independent connections close", () => {
     const writable = openGlobal();
     const file = writable.raw.name;
     writable.close();

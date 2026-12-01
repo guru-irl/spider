@@ -51,6 +51,8 @@ assigning a running home to another machine. The fence stays outside
 its backup if the database disappears or is replaced with an older copy.
 Only a verified local running home at a newer epoch clears the fence.
 
+Quit all pi sessions and stop the hub before restoring `spider.db`.
+
 If the Mac cannot verify the home, restore the current `spider.db` or
 re-sync it from a peer. To assign the Mac copy after recovery, run
 `spider roam set-home <session> mac --force` and confirm that the old

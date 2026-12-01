@@ -1,4 +1,5 @@
 import { once } from "node:events";
+import * as fs from "node:fs";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import * as hc from "@spider/herdr/client/hc";
@@ -17,6 +18,8 @@ import * as doctor from "../local-diagnostics";
 import { runV0LinkOnce } from "../relocate/relay-poll";
 import { readLocalIdentity } from "../runtime";
 import * as transport from "../transport";
+
+vi.mock("node:fs", async importOriginal => ({ ...await importOriginal<typeof import("node:fs")>() }));
 
 const relay = { machineId: "11111111-1111-4111-8111-111111111111", alias: "relay-1.invalid" };
 const linked = { machineId: "22222222-2222-4222-8222-222222222222", alias: "linked.invalid" };
@@ -134,6 +137,46 @@ it("keeps a relay up when the broker refreshes its observation during a doctor r
     for (const now of [START, START + 10_001]) {
       expect(linkRows(m, now)[0], `at ${now}`).toMatchObject({ severity: "warning", reason: expect.stringContaining("last error poll-expired") });
     }
+  } finally { endWrite(); links.close(); await finished; }
+});
+
+it("does not fall back to an older mismatch when a broker refresh replaces an open snapshot", async () => {
+  const { m, links } = inbound();
+  const file = join(m.root, "roam", "relay", "in", `${relay.machineId}.json`);
+  const mismatch = await runV0LinkOnce(m.root, encodeRelayPoll(poll("mismatch", 0, [], 2)), 0);
+  expect(decodeRelayPollReply(mismatch).ready).toMatchObject({ ok: false, code: "version-mismatch" });
+  vi.setSystemTime(START + 1);
+  let receive!: (value: RelayPollReply) => void, endWrite!: () => void;
+  const ready = new Promise<RelayPollReply>(resolve => { receive = resolve; });
+  const writing = new Promise<void>(resolve => { endWrite = resolve; });
+  const finished = links.poll(poll("normal", 0), undefined, value => {
+    receive(value);
+    return writing;
+  });
+  try {
+    expect((await ready).ready.ok).toBe(true);
+    renameSync(file, `${file}.active`);
+    vi.setSystemTime(START + 2);
+    endWrite();
+    await finished;
+    renameSync(file, `${file}.refresh`);
+    renameSync(`${file}.active`, file);
+
+    // Publish the broker's reply-completion snapshot after the doctor's open.
+    const open = fs.openSync;
+    let replaced = false;
+    vi.spyOn(fs, "openSync").mockImplementation((path, ...args) => {
+      const fd = open(path, ...args);
+      if (path === file && !replaced) {
+        renameSync(`${file}.refresh`, file);
+        replaced = true;
+      }
+      return fd;
+    });
+    const rows = linkRows(m);
+    expect(replaced).toBe(true);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].reason).toContain("relay-1.invalid up;");
   } finally { endWrite(); links.close(); await finished; }
 });
 

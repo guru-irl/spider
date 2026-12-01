@@ -175,6 +175,7 @@ try {
     ...['archive', 'branch', 'check', 'chevron-down', 'chevron-left', 'chevron-right', 'circle-check', 'clock', 'file-text', 'files', 'folder-plus', 'folder', 'git-branch', 'git-compare', 'layers', 'minus', 'monitor', 'panel-bottom', 'panel-left', 'panel-right', 'pin-off', 'pin', 'plus', 'search', 'server', 'settings', 'sidebar', 'square-pen', 'square', 'terminal', 'x', 'more'].map(name => `sharp/${name}.svg`),
     'shared/navigation.js', 'shared/presentations.js', 'shared/open-failure.js', 'picker/model.js', 'pane/park.js', 'pane/machine.js', 'pane/actions.js',
     'shared/move-progress.js', 'agents/move-rows.js', 'toast/move-progress.js',
+    'agents/quick-exit.js',
     'machines/picker.js', 'machines/actions.js', 'agent-machine/main.js', 'agent-machine/roam-actions.js',
     'picker/main.js', 'picker/mod.json', 'picker/NOTICE', 'mods/spider/sound.js', 'toast/main.js', 'toast/main-0.1.18.js', 'toast/mod.json', 'toast/filter.js', 'toast/NOTICE',
     'look/spaces-a-sidebar/agents-0.1.13.json', 'look/spaces-a-sidebar/agents-0.1.16.json', 'look/spaces-a-sidebar/agents-0.1.18.json',

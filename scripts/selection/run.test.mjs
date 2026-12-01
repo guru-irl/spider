@@ -87,7 +87,7 @@ function withVitestAdapter(root, source) {
   const pkg = join(harness, 'node_modules/vitest');
   mkdirSync(pkg, { recursive: true });
   copyFileSync(runner, join(harness, 'run.mjs'));
-  for (const file of ['manifest.mjs', 'run-phases.mjs', 'run-exact.mjs', 'old-path.mjs', 'old-path-tests.json']) {
+  for (const file of ['manifest.mjs', 'run-phases.mjs', 'run-exact.mjs', 'in-flight-reporter.mjs', 'old-path.mjs', 'old-path-tests.json']) {
     const url = new URL(file, import.meta.url);
     if (existsSync(url)) copyFileSync(url, join(harness, file));
   }
@@ -239,7 +239,7 @@ test('does not publish complete evidence when a handle outlives Vitest teardown'
   writeFileSync(join(root, 'global.mjs'), `export function teardown() { setTimeout(() => {}, 1_500); }`);
   const result = invoke(root, manifest(head, [testFile]));
   assert.equal(result.status, 1, result.stdout + result.stderr);
-  assert.match(result.stderr, /Vitest did not exit within its teardown timeout \(100 ms\)/);
+  assert.match(result.stderr, /Vitest did not exit within its teardown timeout \(100 ms\)\n\[[^\n]*"Timeout"[^\n]*\]/);
   assert.match(result.stderr, /ordinary phase did not complete/);
   assert.ok(!existsSync(join(root, 'report.json')));
   assert.ok(!existsSync(join(root, 'ordinary-report.json')));

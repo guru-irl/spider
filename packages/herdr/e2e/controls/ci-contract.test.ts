@@ -869,6 +869,16 @@ writeFileSync(output, JSON.stringify({ marker, base, head, changes, policy: read
     for (const [name, jobs] of Object.entries(expected)) for (const [id, timeout] of Object.entries(jobs)) {
       expect(workflow(name).jobs[id]!['timeout-minutes'], `${name}:${id}`).toBe(timeout);
     }
+    for (const [name, id, stepName] of [
+      ['ci', 'test', 'Test shard'],
+      ['pr', 'tests', 'Test selected group'],
+    ]) {
+      const job = workflow(name!).jobs[id!]!;
+      const timeout = step(job, stepName!)?.['timeout-minutes'];
+      expect(typeof timeout, `${name}:${id}:${stepName}`).toBe('number');
+      expect(timeout as number).toBeGreaterThan(0);
+      expect(timeout as number).toBeLessThanOrEqual((job['timeout-minutes'] as number) - 5);
+    }
   });
 
   it('uses the npm cache in installing jobs and names the required check once per workflow', () => {

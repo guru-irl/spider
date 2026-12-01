@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { resolveProject, registerProject, openGlobal, openGlobalReadOnly, openProject, openDbAt, openProjectByPath, setGlobalDbPathForTests } from "../registry";
 import { SCHEMA_VERSION } from "../migrate";
 import { scratchDbPath, cleanupScratch } from "../testutil";
-import { assertTestDbPath, assertTestConfigPath, openDb } from "../db";
+import { assertTestDbPath, assertTestConfigPath, openDb, openDbReadOnly } from "../db";
 
 beforeEach(() => setGlobalDbPathForTests(scratchDbPath("global-registry")));
 afterEach(() => { setGlobalDbPathForTests(null); cleanupScratch(); });
@@ -140,6 +140,21 @@ describe("projects registry", () => {
       first.close();
       loaded?.setGlobalDbPathForTests(null);
     }
+  });
+
+  it("reports SQLITE_CANTOPEN for an unreadable standalone snapshot", () => {
+    const file = scratchDbPath("standalone-unreadable");
+    openDbAt(file, "global").close();
+    const mode = statSync(file).mode & 0o777;
+    chmodSync(file, 0o000);
+    try {
+      try {
+        openDbReadOnly(file)?.close();
+        throw new Error("Expected the snapshot open to fail");
+      } catch (error) {
+        expect(error).toMatchObject({ code: "SQLITE_CANTOPEN" });
+      }
+    } finally { chmodSync(file, mode); }
   });
 
   it("still rejects a future schema on a reused connection", () => {

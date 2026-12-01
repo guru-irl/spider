@@ -2,7 +2,7 @@
 import { createRequire } from "node:module";
 import { createHash, randomUUID } from "node:crypto";
 import {
-  closeSync, constants, existsSync, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync,
+  accessSync, closeSync, constants, existsSync, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync,
   mkdirSync, openSync, readFileSync, readdirSync, readSync, realpathSync, statfsSync, statSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import type { Stats } from "node:fs";
@@ -325,6 +325,9 @@ export async function snapshotCoreDb(db: Db, destination: string): Promise<void>
 export function openDbReadOnly(dbPath: string, opts: { busyTimeoutMs?: number } = {}): Db | undefined {
   assertTestDbPath(dbPath);
   if (!existsSync(dbPath)) return undefined;
+  // SQLite can reuse a file descriptor while another connection is open.
+  // Check access now instead of depending on SQLite to reopen the file.
+  accessSync(dbPath, constants.R_OK);
   const Database = loadDatabase();
   const raw = new Database(dbPath, { readonly: true, fileMustExist: true, timeout: opts.busyTimeoutMs ?? BUSY_TIMEOUT_MS });
   const readonly = () => { throw new Error("read-only snapshot DB"); };

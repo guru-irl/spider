@@ -1,6 +1,5 @@
 // packages/db-core/src/registry.ts
-import { mkdirSync } from "node:fs";
-import { realpathSync } from "node:fs";
+import { accessSync, constants, mkdirSync, realpathSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { openDb, openDbReadOnly, assertTestDbPath, type Db } from "./db";
 import { migrate, SCHEMA_VERSION } from "./migrate";
@@ -42,6 +41,7 @@ export function openGlobal(): Db {
   const existing = registries.get(path);
   if (existing?.handle.raw.open) {
     assertTestDbPath(path);
+    accessSync(path, constants.R_OK | constants.W_OK);
     // Another process may have upgraded or repaired the registry since we opened it.
     migrate(existing.handle, "global");
     return existing.handle;

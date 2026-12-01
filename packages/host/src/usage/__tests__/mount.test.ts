@@ -3,7 +3,7 @@ import type { ExtensionAPI, ExtensionContext, ReadonlyFooterDataProvider, Theme 
 import { Container, VStack, type Component, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { backgroundWarning } from "../../warnings/index.js";
+import { backgroundWarning, unseenWarnings } from "../../warnings/index.js";
 import { paths } from "@spider/db-core";
 import { controlConfig } from "../../control.js";
 import { UsageRuntime as RealUsageRuntime } from "../runtime.js";
@@ -58,6 +58,18 @@ beforeEach(() => {
 afterEach(() => { mounted?.dispose(); mounted = undefined; vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.useRealTimers(); });
 function mount(f: ReturnType<typeof fixture>) { return mounted = mountUsage(f.pi, f.ctx, f.runtime, config); }
 describe("public usage footer mount", () => {
+  it.each(["disabled", "replaced", "not admitted"])("warns inline when the footer is %s", state => {
+    const f = fixture();
+    const id = `warning-footer-${state.replaceAll(" ", "-")}`;
+    f.replace([], id);
+    mounted = mountUsage(f.pi, f.ctx, f.runtime, { ...config, footer: state !== "disabled" }, () => state !== "not admitted");
+    if (state === "replaced") {
+      f.ctx.ui.setFooter(() => ({ render: () => ["Another extension"], invalidate() {} }));
+    }
+    backgroundWarning(f.ctx, "Connection unavailable", "herdr");
+    expect(f.ctx.ui.notify).toHaveBeenCalledExactlyOnceWith("Connection unavailable", "warning");
+    expect(unseenWarnings(id)).toBe(0);
+  });
   it.each([true, false])("routes only the footer indicator to the opener, success=%s", async success => {
     vi.stubEnv("HC_TERMINAL_ID", "");
     const f = fixture();

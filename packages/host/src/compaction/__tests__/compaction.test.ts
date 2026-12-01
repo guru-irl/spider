@@ -57,13 +57,13 @@ test.each(['threshold', 'overflow', 'extension'] as const)('logs a failed %s sum
     f.ctx.compact = () => {};
     await f.handlers.get('agent_end')({}, f.ctx);
   }
-  f.registry.streamSimple = () => { throw new Error('Untrusted provider detail'); };
+  f.registry.streamSimple = () => { throw Object.assign(new Error('Untrusted provider detail\nSecond line'), { code: 'ETIMEDOUT' }); };
   assert.equal(await f.run(), undefined);
   assert.deepEqual(f.notices, []);
   const messages = loggedWarnings(f.id, 'compaction');
   assert.equal(messages.length, 1);
-  assert.match(messages[0], /Summary summary failed.*default compaction/);
-  assert.doesNotMatch(messages[0], /Untrusted provider detail/);
+  assert.match(messages[0], /Summary summary failed \(ETIMEDOUT\).*default compaction/);
+  assert.doesNotMatch(messages[0], /Untrusted provider detail|Second line|\n/);
 });
 // Break: failures/refusals/invalid or truncated text persisted, or warning does not name reason.
 for (const [kind, configure, reason] of [

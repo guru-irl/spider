@@ -17,7 +17,7 @@ async function until(predicate: () => boolean | Promise<boolean>, message = 'exp
   expect(await predicate(), message).toBe(true);
 }
 
-function harness(port: IntercomBrokerPort) {
+function harness(port: IntercomBrokerPort, report?: (ctx: any, text: string) => void) {
   const events = new EventEmitter();
   const handlers = new Map<string, Array<(event: any, ctx: any) => unknown>>();
   const tools: any[] = [];
@@ -40,7 +40,7 @@ function harness(port: IntercomBrokerPort) {
     sessionManager: { getSessionId: () => 'recovering-id' }, isIdle: () => true,
     ui: { notify(message: string, level: string) { if (level === 'warning') warnings.push(message); }, custom: async () => ({ sent: false }) },
   };
-  piIntercomExtension(pi as never, port);
+  piIntercomExtension(pi as never, port, undefined, report);
   events.emit(INTERCOM_EXTENSION_REGISTER_EVENT, {
     namespace: 'reconnect-test', ownerEligible: false, onEvent() {},
     onReady(value: IntercomExtensionChannel) { channel = value; },
@@ -57,7 +57,7 @@ function harness(port: IntercomBrokerPort) {
   };
 }
 
-async function fixture(run: (h: ReturnType<typeof harness>, observer: IntercomClient, kick: () => Promise<void>, advance: (ms: number) => Promise<void>) => Promise<void>, port?: IntercomBrokerPort) {
+async function fixture(run: (h: ReturnType<typeof harness>, observer: IntercomClient, kick: () => Promise<void>, advance: (ms: number) => Promise<void>) => Promise<void>, port?: IntercomBrokerPort, report?: (ctx: any, text: string) => void) {
   const previousInterval = process.env.PI_INTERCOM_LIVENESS_INTERVAL_MS;
   process.env.PI_INTERCOM_LIVENESS_INTERVAL_MS = '3600000';
   const broker = startTestBroker(process.execPath, [resolve('dist/intercom/broker.mjs')], {
@@ -65,7 +65,7 @@ async function fixture(run: (h: ReturnType<typeof harness>, observer: IntercomCl
   });
   const observer = new IntercomClient();
   const registration = { name: 'fixture-observer', cwd: process.cwd(), model: 'fixture', pid: process.pid, startedAt: Date.now(), lastActivity: Date.now() };
-  const h = harness(port ?? (connect => connect()));
+  const h = harness(port ?? (connect => connect()), report);
   try {
     let ready = false;
     broker.stdout!.on('data', chunk => { if (String(chunk).includes('Intercom broker started')) ready = true; });
@@ -508,6 +508,94 @@ it('delays an outage warning until a fresh interactive context is available', as
     await h.emit('input', fresh);
     expect(h.warnings).toEqual(['Intercom is disconnected. Spider is reconnecting.']);
   }, async connect => { if (offline) throw new Error('fixture offline'); await connect(); });
+});
+
+it('notifies inline for a startup outage without a reporter', async () => {
+  vi.useFakeTimers();
+  const h = harness(async () => { throw new Error('fixture offline'); });
+  try {
+    await h.emit('session_start');
+    await vi.advanceTimersByTimeAsync(59999);
+    expect(h.warnings).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(h.warnings).toEqual(['Intercom is disconnected. Spider is reconnecting.']);
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(h.warnings).toHaveLength(1);
+  } finally {
+    await h.emit('session_shutdown');
+    vi.useRealTimers();
+  }
+});
+
+it.each(['print', 'rpc', 'no UI'])('does not report a startup outage in %s', async mode => {
+  vi.useFakeTimers();
+  const reports: string[] = [];
+  const h = harness(async () => { throw new Error('fixture offline'); }, (_ctx, text) => reports.push(text));
+  if (mode === 'no UI') h.ctx.hasUI = false;
+  else h.ctx.mode = mode;
+  try {
+    await h.emit('session_start');
+    await vi.advanceTimersByTimeAsync(120000);
+    expect(reports).toEqual([]);
+    expect(h.warnings).toEqual([]);
+  } finally {
+    await h.emit('session_shutdown');
+    vi.useRealTimers();
+  }
+});
+
+it('reports a startup outage and retries a throwing reporter', async () => {
+  vi.useFakeTimers();
+  const reports: string[] = [];
+  let attempts = 0;
+  const h = harness(async () => { throw new Error('fixture offline'); }, (ctx, text) => {
+    expect(ctx).toBe(h.ctx);
+    if (++attempts === 1) throw new Error('temporary reporter failure');
+    reports.push(text);
+  });
+  try {
+    await h.emit('session_start');
+    await vi.advanceTimersByTimeAsync(59999);
+    expect(reports).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(reports).toEqual([]);
+    await h.emit('input');
+    expect(reports).toEqual(['Intercom is disconnected. Spider is reconnecting.']);
+    expect(h.warnings).toEqual([]);
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(reports).toHaveLength(1);
+  } finally {
+    await h.emit('session_shutdown');
+    vi.useRealTimers();
+  }
+});
+
+it('reports once per outage and resets the reporter after recovery', async () => {
+  let offline = false;
+  const reports: string[] = [];
+  await fixture(async (h, _observer, kick, advance) => {
+    await until(h.connected);
+    offline = true;
+    await kick();
+    await advance(59999);
+    expect(reports).toEqual([]);
+    await advance(1);
+    expect(reports).toEqual(['Intercom is disconnected. Spider is reconnecting.']);
+    expect(h.warnings).toEqual([]);
+    await advance(120000);
+    expect(reports).toHaveLength(1);
+    offline = false;
+    await advance(30000);
+    await until(h.connected);
+    offline = true;
+    await kick();
+    await advance(60000);
+    expect(reports).toEqual([
+      'Intercom is disconnected. Spider is reconnecting.',
+      'Intercom is disconnected. Spider is reconnecting.',
+    ]);
+    expect(h.warnings).toEqual([]);
+  }, async connect => { if (offline) throw new Error('fixture offline'); await connect(); }, (_ctx, text) => reports.push(text));
 });
 
 it('warns once after 60 seconds, reports disconnected status, and resets on recovery', async () => {

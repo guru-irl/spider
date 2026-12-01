@@ -50,10 +50,43 @@ if (authForRemote === authSource || authForRemote.includes('from "./') || config
     enrollmentForRemote === enrollmentSource || enrollmentForRemote.includes('from "./')) throw new Error("Cannot assemble provisioning program");
 const enrollmentConfigForRemote = `const parseRoamConfig = (() => {\nconst DEFAULT_LIMITS = ${JSON.stringify(DEFAULT_LIMITS)};\nconst DEFAULT_INTERCOM_LIMITS = ${JSON.stringify(DEFAULT_INTERCOM_LIMITS)};\n${machineIdForRemote}\n${configForRemote}\nreturn parseConfig;\n})();\n`;
 
+// Only protocol codes may leave the destination as the primary error.
+const provisionReplyCodes = ["invalid-enrollment", "invalid-config", "core-pin-required", "core-pin-invalid", "core-pin-conflict", "core-pin-changed", "core-pin-in-use", "core-pin-busy", "unsafe-enrollment", "enrollment-identity-mismatch", "enrollment-conflict", "enrollment-publication-pending",
+    "invalid-request", "invalid-staging-name", "unsafe-path", "unsafe-staging", "invalid-chunk", "invalid-chunks",
+    "chunk-mismatch", "too-large", "command-failed", "unsafe-context", "machine-mismatch", "invalid-limits", "invalid-file",
+    "invalid-release", "release-hash-mismatch", "incomplete-release", "pi-version-mismatch",
+    "unsafe-release", "invalid-switchover-journal", "missing-switchover-backup", "unknown-provision-action", "provision-failed",
+    "selection-not-allowed", "unsafe-destination", "invalid-destination-settings", "settings-preview-changed", "invalid-settings-preview",
+    "credential-file-requires-consent", "provider-consent-required", "invalid-providers", "invalid-auth", "unsafe-auth", "provider-unavailable",
+    "unsupported-credential-command", "invalid-release-request", "invalid-release-receipt", "release-arguments-changed",
+    "release-evidence-unavailable", "release-evidence-unfiltered", "release-in-progress", "process-identity-unavailable", "operation-arguments-changed", "short-write-pending", "core-unavailable", "core-changed",
+    "destination-permissions-unsafe", "invalid-provision-reply", "intercom-unit-unavailable", "intercom-unit-mismatch",
+    "connector-not-pair-scoped", "revocation-pending", "intercom-unit-repair-unavailable"];
+const supportedProvisionReplyCodes = new Set(provisionReplyCodes);
+export const isProvisionReplyCode = (code: string): boolean => supportedProvisionReplyCodes.has(code);
+
+const provisionErrnoPattern = "E[A-Z0-9]{2,31}";
+const provisionErrno = new RegExp(`^${provisionErrnoPattern}$`);
+const provisionErrorNames = ["Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError"] as const;
+type ProvisionCause = { errno: string } | { name: typeof provisionErrorNames[number] };
+export function isProvisionCause(value: unknown): value is ProvisionCause {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const keys = Object.keys(value);
+  if (keys.length !== 1) return false;
+  const { errno, name } = value as Record<string, unknown>;
+  if (keys[0] === "errno") return typeof errno === "string" && provisionErrno.test(errno);
+  return keys[0] === "name" && provisionErrorNames.some(allowed => name === allowed);
+}
+
 const provisionActions = ["roaming-enabled", "enrollment", "prepare", "secret-chunk", "cleanup", "install-files", "auth-install", "release-prepare",
-  "release-observe", "switchover", "verify", "clear-secrets", "permission-summary", "agent-private-modes"];
-const supportedProvisionActions = new Set(provisionActions);
-export const isProvisionAction = (action: string): boolean => supportedProvisionActions.has(action);
+  "release-observe", "switchover", "verify", "clear-secrets", "permission-summary", "agent-private-modes"] as const;
+const supportedProvisionActions = new Set<string>(provisionActions);
+export const isProvisionAction = (action: unknown): action is typeof provisionActions[number] =>
+  typeof action === "string" && supportedProvisionActions.has(action);
+const provisionFailureDiagnostic = new RegExp(
+  `^provision-failed \\((?:${provisionActions.join("|")})(?:: (?:${provisionErrnoPattern}|${provisionErrorNames.join("|")}))?\\)$`,
+);
+export const isProvisionFailureDiagnostic = (reason: string): boolean => provisionFailureDiagnostic.test(reason);
 
 const provisionSource: string = selectedRemoteSource + "\n" + authForRemote + "\n" + receiptSource + "\n" + releaseRequestSource + "\n" + enrollmentConfigForRemote + enrollmentForRemote + "\n" + enrollmentSocketForRemote + intercomForRemote + String.raw`
 import { readFileSync, rmSync } from "node:fs";
@@ -953,7 +986,12 @@ async function run(): Promise<unknown> {
 }
 try { const value = await run(); process.stdout.write(JSON.stringify({ kind: "provision", version: 1, value })); }
 catch (error) {
-  const code = error && typeof error === "object" && "code" in error && typeof error.code === "string" && /^[a-z0-9-]{1,64}$/.test(error.code) ? error.code : "provision-failed";
+  const candidate = error && typeof error === "object" && "code" in error ? error.code : undefined;
+  const code = typeof candidate === "string" && ${JSON.stringify(provisionReplyCodes)}.includes(candidate) ? candidate : "provision-failed";
+  const name = error && typeof error === "object" && "name" in error ? error.name : undefined;
+  const cause = code !== "provision-failed" ? undefined
+    : typeof candidate === "string" && Object.hasOwn(releaseOsConstants.errno, candidate) ? { errno: candidate }
+    : typeof name === "string" && ${JSON.stringify(provisionErrorNames)}.includes(name) ? { name } : undefined;
   const operationId = code === "release-in-progress" && error && typeof error === "object" && "operationId" in error &&
     typeof error.operationId === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(error.operationId) ? error.operationId : undefined;
   const path = code === "destination-permissions-unsafe" && error instanceof SelectedFilesError && error.files.length === 1 &&
@@ -962,7 +1000,7 @@ catch (error) {
     typeof request.home === "string" && typeof request.agentDir === "string" &&
     (isAgentModeFailure(error.details, request.home, request.agentDir) || typeof request.npmPrefix === "string" &&
       ["release", "release-observe", "release-prepare"].includes(request.action) && isInstallModeFailure(error.details, request.home, request.npmPrefix)) ? error.details : undefined;
-  process.stdout.write(JSON.stringify({ kind: "provision", version: 1, error: code, ...(operationId ? { operationId } : {}), ...(path ? { path, ...("recursive" in error && error.recursive === true ? { recursive: true } : {}) } : {}), ...(details ? { details } : {}) }));
+  process.stdout.write(JSON.stringify({ kind: "provision", version: 1, error: code, ...(operationId ? { operationId } : {}), ...(path ? { path, ...("recursive" in error && error.recursive === true ? { recursive: true } : {}) } : {}), ...(details ? { details } : {}), ...(cause ? { cause } : {}) }));
 }
 `;
 

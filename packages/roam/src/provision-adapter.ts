@@ -5,7 +5,7 @@ import type { AuthPorts, AuthStage } from "./auth";
 import type { Limits, Peer } from "./contracts";
 import type { ProvisionDestination, ProvisionPorts, ProvisionVerification } from "./provision-contracts";
 import { MISSING_NODE_TYPE_STRIPPING_MESSAGE, VerifiedReleaseFailure } from "./provision-contracts";
-import { UnsupportedProvisioningNodeError } from "./provision-remote-script";
+import { isProvisionAction, isProvisionCause, UnsupportedProvisioningNodeError } from "./provision-remote-script";
 import type { SelectedFile } from "./selected-files";
 import { assertCredentialSelectedFile, assertPublicSelectedFile } from "./selected-files";
 import type { EnrollmentReservation } from "./peer-reservations";
@@ -50,7 +50,10 @@ function failure(error: unknown, action: string, destination: ProvisionDestinati
   const blocking = code === "release-in-progress" && details && typeof details === "object" && "blockingOperationId" in details &&
     typeof details.blockingOperationId === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(details.blockingOperationId)
     ? { blockingOperationId: details.blockingOperationId } : undefined;
-  return new HerdrError(code, agentFailure ? agentModeRefusal(agentFailure) : `Provisioning ${action} failed (${code})`, blocking ?? permission ?? agentFailure);
+  const diagnostic = code === "provision-failed" && isProvisionAction(action) ? { action,
+    ...(candidate === code && details && typeof details === "object" && "cause" in details && isProvisionCause(details.cause)
+      ? { cause: details.cause } : {}) } : undefined;
+  return new HerdrError(code, agentFailure ? agentModeRefusal(agentFailure) : `Provisioning ${action} failed (${code})`, blocking ?? permission ?? agentFailure ?? diagnostic);
 }
 function samePeer(expected: Peer, actual: Peer): boolean {
   return expected.machineId === actual.machineId && expected.alias === actual.alias && expected.node === actual.node &&

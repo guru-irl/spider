@@ -7,6 +7,7 @@ import { isProvisionFailureReason, LEGACY_PAIR_INVENTORY_FAILURES, MISSING_NODE_
 import { AuthError, copyPiAuth, hasProvisionConsent, previewPiAuthBytes } from "./auth";
 import { inventory } from "./inventory";
 import { isMachineId } from "./machine-id";
+import { isProvisionAction, isProvisionCause } from "./provision-remote-script";
 import { doctorPeer } from "./resource-doctor";
 import { describeSelectedFiles, prepareSelectedFiles, readPrivateBytes, selectedSettingsDigests, SelectedFilesError } from "./selected-files";
 import type { PreparedFiles, SelectedFileMetadata } from "./selected-files";
@@ -74,6 +75,11 @@ function safeReason(error: unknown): string {
     return `provision-failed (${MISSING_NODE_TYPE_STRIPPING_MESSAGE})`;
   }
   const details = error && typeof error === "object" && "details" in error ? error.details : undefined;
+  if (code === "provision-failed" && details && typeof details === "object" && "action" in details && isProvisionAction(details.action)) {
+    const cause = "cause" in details && isProvisionCause(details.cause) ? details.cause : undefined;
+    return cause ? `provision-failed (${details.action}: ${"errno" in cause ? cause.errno : cause.name})`
+      : `provision-failed (${details.action})`;
+  }
   if (code === "release-in-progress" && details && typeof details === "object" && "blockingOperationId" in details &&
       typeof details.blockingOperationId === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(details.blockingOperationId)) {
     return `release-in-progress (${details.blockingOperationId})`;

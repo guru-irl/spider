@@ -26,6 +26,34 @@ import * as bytesClient from "../../../herdr/src/client/bytes";
 import * as coreClient from "../../../herdr/src/client/hc";
 import * as liveness from "../../../herdr/src/client/liveness";
 import { enrollmentFixture, HUB, provisionFixture as fixture } from "./fixtures/enrollment";
+import manifest from "../../../../package.json";
+
+const piPackage = "@earendil-works/pi-coding-agent";
+
+it("sends the root pi pin in the release request for an enrolled box", async () => {
+  const f = enrollmentFixture(true);
+  f.seedLegacyPeer();
+  expect(await f.run()).toMatchObject({ code: 0 });
+  const requests = vi.mocked(bytesClient.invokeBytes).mock.calls.flatMap(([, argv, , options]) =>
+    argv.includes(getProvisionRemoteScript()) && options.stdin ? [JSON.parse(options.stdin.toString("utf8"))] : []);
+  const prepare = requests.find(request => request.action === "release-prepare");
+  const pin = manifest.devDependencies[piPackage];
+  expect(prepare).toMatchObject({ piVersion: pin });
+  const preview = f.out.join("");
+  expect(preview).toContain(`This upgrade replaces pi in place with ${pin}. Close running pi sessions on the box before continuing.`);
+});
+
+it.each([undefined, 123, "latest", "^1.6.0", "1.6.0-beta.1", "1.6.0\n"])("refuses an invalid root pi pin %j before connecting", async pin => {
+  const f = enrollmentFixture(true);
+  const deps: Record<string, unknown> = manifest.devDependencies;
+  const previous = deps[piPackage];
+  if (pin === undefined) delete deps[piPackage]; else deps[piPackage] = pin;
+  try {
+    expect(await f.run()).toMatchObject({ code: 1, reason: "release-pi-pin-invalid" });
+    expect(bytesClient.invokeBytes).not.toHaveBeenCalled();
+    expect(coreClient.invokeCli).not.toHaveBeenCalled();
+  } finally { deps[piPackage] = previous; }
+});
 
 it.each([
   [true, "y", false, null, true], [true, "n", false, null, false],

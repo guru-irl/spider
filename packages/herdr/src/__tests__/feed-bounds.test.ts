@@ -50,6 +50,19 @@ it('accepts matching parent and run actions but rejects foreign or mismatched in
   for (const notice of invalid) expect(parseFeed(JSON.stringify({ ...feed, notifications: [notice] }))).toBeNull();
 });
 
+it('accepts absent close reasons and known reasons only on closed feeds', async () => {
+  const feed = await fixture();
+  expect(parseFeed(JSON.stringify(feed))).not.toHaveProperty('closeReason');
+  expect(parseFeed(JSON.stringify({ ...feed, lifecycle: 'closed' }))).not.toHaveProperty('closeReason');
+  for (const closeReason of ['quit', 'handoff']) {
+    expect(parseFeed(JSON.stringify({ ...feed, lifecycle: 'closed', closeReason }))?.closeReason).toBe(closeReason);
+    expect(parseFeed(JSON.stringify({ ...feed, closeReason }))).toBeNull();
+  }
+  for (const closeReason of ['other', '', null, 1, {}]) {
+    expect(parseFeed(JSON.stringify({ ...feed, lifecycle: 'closed', closeReason }))).toBeNull();
+  }
+});
+
 it('accepts legacy feeds without needs and the bounded phase 4 payload', async () => {
   const feed = await fixture();
   expect(parseFeed(JSON.stringify(feed))).not.toHaveProperty('needs');

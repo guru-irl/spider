@@ -50,9 +50,9 @@ export async function observeFeedWriter(root: string, sessionId: string): Promis
     if (!previous) return { kind: 'unknown' };
     const { pid, startIdentity, generation } = previous;
     const observed = await probe(pid);
-    if (observed.kind === 'absent') return { kind: 'dead', pid, startIdentity, generation };
-    if (observed.kind === 'live' && observed.startIdentity === startIdentity) return { kind: 'alive', pid, startIdentity, generation };
-    return { kind: 'unknown' };
+    if (observed.kind === 'unknown') return { kind: 'unknown' };
+    if (observed.kind === 'absent' || observed.startIdentity !== startIdentity) return { kind: 'dead', pid, startIdentity, generation };
+    return { kind: 'alive', pid, startIdentity, generation };
   } catch { return { kind: 'unknown' }; }
 }
 export async function feedWriterLiveness(root: string, sessionId: string): Promise<FeedWriterLiveness> {
@@ -73,7 +73,11 @@ export async function ensureFeedWriter(root: string, owner: Pick<Owner, 'session
     const sameProcess = previous.pid === own.pid && previous.startIdentity === own.startIdentity;
     if (sameProcess && previous.generation === owner.generation) return;
     const closedHere = sameProcess && await hasClosedFeed(root, owner.sessionId, previous.generation);
-    if (!closedHere && (await probe(previous.pid)).kind !== 'absent') throw feedError('feed-writer-occupied', 'Another live or unverified process owns this session feed.');
+    if (!closedHere) {
+      const observed = await probe(previous.pid);
+      if (observed.kind === 'unknown' || observed.kind === 'live' && observed.startIdentity === previous.startIdentity)
+        throw feedError('feed-writer-occupied', 'Another live or unverified process owns this session feed.');
+    }
   }
   await privateDirectory(join(root, 'feed-writers'));
   await atomicPrivateWrite(path(root, owner.sessionId), JSON.stringify({ ...own, generation: owner.generation }));

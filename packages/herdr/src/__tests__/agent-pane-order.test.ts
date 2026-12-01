@@ -2,10 +2,11 @@
 import { expect, it } from 'vitest';
 import { orderSpaceAgents } from '../../assets/shared/navigation.js';
 
-const grid = { A: [0, 0], B: [0, 0.5], C: [0.5, 0], D: [0.5, 0.5] } as const;
-const lShape = { A: [0, 0], B: [0, 0.5], C: [0.5, 0] } as const;
-const rect = ([left, top]: readonly [number, number]) => ({ left, top, width: 0.5, height: 0.5 });
-const pane = (id: string, origin?: readonly [number, number] | null, tab = 'grid') => ({
+type Origin = readonly [left: number, top: number, height?: number];
+const grid: Record<string, Origin> = { A: [0, 0], B: [0, 0.5], C: [0.5, 0], D: [0.5, 0.5] };
+const lShape: Record<string, Origin> = { A: [0, 0], B: [0, 0.5], C: [0.5, 0, 1] };
+const rect = ([left, top, height = 0.5]: Origin) => ({ left, top, width: 0.5, height });
+const pane = (id: string, origin?: Origin | null, tab = 'grid') => ({
   pane: `pane-${id}`, tab, ...(origin === undefined ? {} : { rect: origin === null ? null : rect(origin) }),
 });
 const agent = (address: string, tab = 'grid', tab_index = 1) => ({
@@ -20,7 +21,7 @@ it.each([
   ['an L-shaped split', 'ABC', lShape, 'ACB'],
 ] as const)('reads %s left to right, then top to bottom', (_name, tree, origins, want) => {
   const agents = [...tree].map(id => agent(id));
-  const panes = [...tree].map(id => pane(id, origins[id as keyof typeof origins]));
+  const panes = [...tree].map(id => pane(id, origins[id]));
   expect(ids(orderSpaceAgents(agents, { agents, panes, spaces: [work] }))).toBe(want);
   expect(ids(agents)).toBe(tree);
 });

@@ -11,9 +11,12 @@ export interface NativeAgent {
 }
 export interface SpaceSnapshot {
   id: string; index: number; name: string; machine?: string | null; active: boolean;
-  tabs: { id: string; name: string; active: boolean; status: string | null }[];
+  tabs: { id: string; index?: number; name: string; active: boolean; status: string | null }[];
 }
-export interface PaneSnapshot { pane: string; terminal: string | null; tab: string; cwd: string | null }
+export interface PaneSnapshot {
+  pane: string; terminal: string | null; tab: string; cwd: string | null;
+  rect?: { left: number; top: number; width: number; height: number } | null;
+}
 export type Destination = { space: SpaceId; tab: TabId } | null;
 export interface NavigationSnapshot {
   localMachineName?: string;
@@ -40,5 +43,13 @@ export interface PaneNavigationIndex {
 export function indexPaneNavigation(snapshot: PaneServiceSnapshot): PaneNavigationIndex;
 export function projectNavigation(snapshot: NavigationSnapshot): NavigationTarget[];
 export function sessionDisplayName(agent: NativeAgent, terminal: AgentTerminal | null, feeds: readonly SessionFeed[]): string;
+
+export function orderSpaceAgents<T extends { pane: string | null; space: string | null; tab: string | null; tab_index?: number }>(
+  members: readonly T[], snapshot: {
+    agents: readonly { pane: string | null }[];
+    panes: readonly Pick<PaneSnapshot, 'pane' | 'tab' | 'rect'>[];
+    spaces: readonly { id: string; tabs: readonly Pick<SpaceSnapshot['tabs'][number], 'id' | 'index'>[] }[];
+  },
+): T[];
 
 export function navigationAgents(snapshot: NavigationSnapshot, targets?: readonly NavigationTarget[]): (Omit<NativeAgent, "pane" | "space" | "tab"> & { pane: string | null; space: string | null; tab: string | null; navigation: NavigationTarget })[];

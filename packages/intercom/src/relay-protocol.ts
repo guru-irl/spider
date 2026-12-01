@@ -3,6 +3,8 @@ import {
   type V0AgentRequest, type V0Delivery, type V0Refused, type V0Selector, type V0Text,
 } from "./roam-v0.js";
 
+export { V0_ASK_MAX_MS, V0_INTERCOM_BYTES };
+
 export const RELAY_PROTOCOL_VERSION = 1;
 export const RELAY_HOLD_MS = 20_000;
 export const RELAY_POLL_REMOTE_MS = 25_000;

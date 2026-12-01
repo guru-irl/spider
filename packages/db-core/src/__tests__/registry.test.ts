@@ -94,7 +94,7 @@ describe("projects registry", () => {
     } finally { next.close(); }
   });
 
-  it("reuses the writer after callers close and across reload; closes it at process exit", async () => {
+  it("reuses the writer until the database code reloads and closes both at exit", async () => {
     const before = new Set(process.listeners("exit"));
     const first = openGlobal();
     const raw = first.raw;
@@ -121,8 +121,9 @@ describe("projects registry", () => {
       loaded.setGlobalDbPathForTests(file);
       const reloaded = loaded.openGlobal();
       try {
-        expect(reloaded.raw).toBe(raw);
+        expect(reloaded.raw).not.toBe(raw);
         expect(readBinding(reloaded, "first")).toBe(firstProject);
+        expect(readBinding(first, "first")).toBe(firstProject);
         const snapshot = openGlobalReadOnly()!;
         try {
           expect(snapshot.raw).not.toBe(raw);
@@ -131,11 +132,14 @@ describe("projects registry", () => {
         } finally { snapshot.close(); }
       } finally { reloaded.close(); }
 
-      // Invoke only the newly installed exit listener, not Vitest's own listeners.
+      // Invoke only these connections' exit listeners, not Vitest's own listeners.
       const listeners = process.listeners("exit").filter(listener => !before.has(listener));
-      expect(listeners).toHaveLength(1);
+      expect(listeners).toHaveLength(2);
       listeners[0]!(0);
       expect(raw.open).toBe(false);
+      expect(loaded.openGlobal().raw).toBe(reloaded.raw);
+      listeners[1]!(0);
+      expect(reloaded.raw.open).toBe(false);
     } finally {
       first.close();
       loaded?.setGlobalDbPathForTests(null);

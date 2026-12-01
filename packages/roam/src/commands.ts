@@ -14,6 +14,7 @@ import type { ProvisionCliRequest } from "./provision-cli";
 import { validEnrollmentAlias, validProvisionCoreUnit, validProvisionOperationId, validProvisionPath } from "./provision-input";
 import { parseFirstHomeWithheld } from "./first-home-diagnostics";
 import { publicBoxRepairCommand } from "./box-repair-command";
+import { isProvisionFailureDiagnostic } from "./provision-remote-script";
 
 export type PublicControl =
   | { kind: "status" | "sync" | "doctor" | "enable" | "disable"; machine?: string; session?: string }
@@ -158,7 +159,7 @@ const syncReasons = new Set(["Synchronization complete", "Synchronization needs 
   "Conflicting export header", "Invalid empty export", "Invalid committed local receipt", "Local store identity does not match", "Conflicting peer apply receipt",
   "Invalid peer apply receipt", "Invalid peer store list", "Peer global store is missing"]);
 function safeReason(value: unknown): string {
-  return token(value) ?? (typeof value === "string" && (syncReasons.has(value) || isPeerFailureReason(value) || isAgentModeRefusal(value) ||
+  return token(value) ?? (typeof value === "string" && (syncReasons.has(value) || isPeerFailureReason(value) || isAgentModeRefusal(value) || isProvisionFailureDiagnostic(value) ||
     /^Mapping fenced replica (?:global|(?:repo|worktree):[A-Za-z0-9._:-]{1,250})\. Re-resolve placement and retry\.$/.test(value)) ? value : "control-failed");
 }
 function safeHome(value: unknown): Outcome<unknown>["home"] {

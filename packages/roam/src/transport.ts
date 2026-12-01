@@ -5,7 +5,7 @@ import type { CliRequestOptions } from '@spider/herdr/client/cli-transport';
 import { HerdrError, object, parseCore, selectedSocket, text } from '@spider/herdr/client/parse';
 import { DEFAULT_LIMITS } from './contracts';
 import { BOOTSTRAP_HOME_SCRIPT, BOOTSTRAP_AGENT_DIRECTORY_SCRIPT, BOOTSTRAP_IDENTITY_SCRIPT, BOOTSTRAP_LEGACY_PAIR_SCRIPT, BOOTSTRAP_SCRIPT, BOOTSTRAP_SETTINGS_SCRIPT } from './bootstrap-script';
-import { getProvisionRemoteScript, isProvisionAction, UnsupportedProvisioningNodeError } from './provision-remote-script';
+import { getProvisionRemoteScript, isProvisionAction, isProvisionCause, isProvisionReplyCode, UnsupportedProvisioningNodeError } from './provision-remote-script';
 import { validIntercomReadiness } from './intercom-readiness';
 import { isCorePinStatus } from './enrollment';
 import { isMachineId } from './machine-id';
@@ -435,26 +435,19 @@ function transportPorts(options: TransportOptions, journal?: Journal, reservatio
       const agentFailure = reply.error === 'unsafe-destination' && Object.keys(reply).length === 4 && typeof request.home === 'string' &&
         (request.action === 'agent-private-modes' && typeof request.agentDir === 'string' && isAgentModeFailure(reply.details, request.home, request.agentDir) ||
           ['release-observe', 'release-prepare'].includes(request.action) && typeof request.npmPrefix === 'string' && isInstallModeFailure(reply.details, request.home, request.npmPrefix)) ? reply.details : undefined;
+      const hasCause = Object.hasOwn(reply, 'cause');
+      const cause = hasCause && reply.error === 'provision-failed' && Object.keys(reply).length === 4 &&
+        isProvisionCause(reply.cause) ? { cause: reply.cause } : undefined;
       if (reply.kind !== 'provision' || reply.version !== 1 ||
-          !(Object.keys(reply).length === 3 && reply.error !== 'release-in-progress' && reply.error !== 'destination-permissions-unsafe' || blocked || permission || agentFailure)) {
+          (hasCause ? !cause : !(Object.keys(reply).length === 3 && reply.error !== 'release-in-progress' &&
+            reply.error !== 'destination-permissions-unsafe' || blocked || permission || agentFailure))) {
         throw new HerdrError('invalid-provision-reply', 'Invalid provisioning reply');
       }
       if (Object.hasOwn(reply, 'error')) {
-        const allowed = new Set(['invalid-enrollment','invalid-config', 'core-pin-required', 'core-pin-invalid', 'core-pin-conflict', 'core-pin-changed', 'core-pin-in-use', 'core-pin-busy',  'unsafe-enrollment', 'enrollment-identity-mismatch', 'enrollment-conflict', 'enrollment-publication-pending',
-          'invalid-request', 'invalid-staging-name', 'unsafe-path', 'unsafe-staging', 'invalid-chunk', 'invalid-chunks',
-          'chunk-mismatch', 'too-large', 'command-failed', 'unsafe-context', 'machine-mismatch', 'invalid-limits', 'invalid-file',
-          'invalid-release', 'release-hash-mismatch', 'incomplete-release', 'pi-version-mismatch',
-          'unsafe-release', 'invalid-switchover-journal', 'missing-switchover-backup', 'unknown-provision-action', 'provision-failed',
-          'selection-not-allowed', 'unsafe-destination', 'invalid-destination-settings', 'settings-preview-changed', 'invalid-settings-preview',
-          'credential-file-requires-consent', 'provider-consent-required', 'invalid-providers', 'invalid-auth', 'unsafe-auth', 'provider-unavailable',
-          'unsupported-credential-command', 'invalid-release-request', 'invalid-release-receipt', 'release-arguments-changed',
-          'release-evidence-unavailable', 'release-evidence-unfiltered', 'release-in-progress', 'process-identity-unavailable', 'operation-arguments-changed', 'short-write-pending', 'core-unavailable', 'core-changed',
-          'destination-permissions-unsafe', 'invalid-provision-reply', 'intercom-unit-unavailable', 'intercom-unit-mismatch',
-          'connector-not-pair-scoped', 'revocation-pending', 'intercom-unit-repair-unavailable']);
-        if (typeof reply.error !== 'string' || !allowed.has(reply.error)) throw new HerdrError('invalid-provision-reply', 'Invalid provisioning reply');
+        if (typeof reply.error !== 'string' || !isProvisionReplyCode(reply.error)) throw new HerdrError('invalid-provision-reply', 'Invalid provisioning reply');
         if (reply.error === 'core-changed') { invalidate(state.peer.alias, state, 'core-changed'); throw coreChanged(); }
         throw new HerdrError(reply.error, agentFailure ? agentModeRefusal(agentFailure) : blocked ? `Provisioning is blocked by operation ${reply.operationId}` : 'Provisioning operation failed',
-          blocked ? { blockingOperationId: reply.operationId } : permission ? { path: reply.path, ...(recursive ? { recursive: true } : {}) } : agentFailure);
+          blocked ? { blockingOperationId: reply.operationId } : permission ? { path: reply.path, ...(recursive ? { recursive: true } : {}) } : agentFailure ?? cause);
       }
       if (!Object.hasOwn(reply, 'value')) throw new HerdrError('invalid-provision-reply', 'Invalid provisioning reply');
       if (request.action === 'enrollment') {

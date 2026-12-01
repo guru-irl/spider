@@ -7,6 +7,7 @@ import { runHerdrCli } from '../../../herdr/src/setup/cli.js';
 import { configFixtureCwd } from './herdr-config-fixture.js';
 import { resolve, join } from 'node:path';
 import { mountedFixture, heldObserverScenario, assertNoNativeNotes, launchScenario, installFixtureRuntime, closePaneScenario } from './herdr-wiring-fixture.js';
+import { createStopIntent } from '../shutdown-intent.js';
 
 afterEach(() => { clearActions(); vi.unstubAllEnvs(); vi.resetModules(); });
 
@@ -31,11 +32,36 @@ it('publishes one final closed feed without IPC when the session quits', async (
   try {
     await f.emit('session_shutdown', { reason: 'quit' });
     const text = await readFile(f.feedPath, 'utf8'), feed = JSON.parse(text);
-    expect(feed).toMatchObject({ sessionId: f.feed.sessionId, generation: f.feed.generation, revision: f.feed.revision + 1, lifecycle: 'closed', ipc: null });
+    expect(f.feed).not.toHaveProperty('closeReason');
+    expect(feed).toMatchObject({ sessionId: f.feed.sessionId, generation: f.feed.generation, revision: f.feed.revision + 1, lifecycle: 'closed', closeReason: 'quit', ipc: null });
     expect(feed.updatedAt).toBeGreaterThanOrEqual(f.feed.updatedAt);
     expect(existsSync(f.feed.ipc.address)).toBe(false); expect(await f.presence.list()).toEqual([]);
     await f.emit('session_shutdown', { reason: 'quit' });
     expect(await readFile(f.feedPath, 'utf8')).toBe(text);
+    expect(f.errors).toEqual([]);
+  } finally { await f.close(); }
+});
+
+it('keeps stop intent per instance and ignores a missing context', () => {
+  const first = createStopIntent(), second = createStopIntent();
+  first.request(undefined);
+  expect(first.requested()).toBe(false);
+  first.request({ shutdown() {} });
+  expect(first.requested()).toBe(true);
+  expect(second.requested()).toBe(false);
+});
+
+it('publishes handoff after a spider-requested stop', async () => {
+  const intent = createStopIntent();
+  const f = await mountedFixture('fake', 'tui', true, false, true, false, true, false, false, true, undefined, { stopRequested: intent.requested });
+  const { readFile } = await import('node:fs/promises');
+  let requestedAtShutdown = false, calls = 0;
+  try {
+    intent.request({ shutdown() { calls++; requestedAtShutdown = intent.requested(); } });
+    expect(calls).toBe(1);
+    expect(requestedAtShutdown).toBe(true);
+    await f.emit('session_shutdown', { reason: 'quit' });
+    expect(JSON.parse(await readFile(f.feedPath, 'utf8'))).toMatchObject({ lifecycle: 'closed', closeReason: 'handoff' });
     expect(f.errors).toEqual([]);
   } finally { await f.close(); }
 });

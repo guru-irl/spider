@@ -14,6 +14,7 @@ import type { OwnerGeneration } from "@spider/roam/relocate/session-stop-types";
 import type { RelocateHome, SessionId } from "@spider/roam/relocate/types";
 import { requestSessionControl, sessionControlPath, startSessionControlSocket } from "@spider/roam/session-socket";
 import { createAdmissionPorts, registerAdmission } from "../roam/admission";
+import { createStopIntent } from "../shutdown-intent";
 import * as placement from "../roam/relocate-admission";
 import { serveRelocateShutdown } from "../roam/relocate-control";
 import { createHostSessionFixture } from "./fixtures/pi-events";
@@ -182,7 +183,8 @@ function admissionFixture() {
   };
   function open(marker: string | undefined, whileReady?: () => Promise<void>) {
     vi.stubEnv(markerKey, marker);
-    const ports = createAdmissionPorts({ bootId: async () => identity.bootId });
+    const intent = createStopIntent();
+    const ports = createAdmissionPorts({ bootId: async () => identity.bootId }, intent.request);
     // A missing managed row would otherwise be eligible for ordinary local work.
     ports.prepare = async () => {};
     ports.load = async () => ({ home: null, states: [], origin: null, participating: false, captureSafe: true,
@@ -199,8 +201,8 @@ function admissionFixture() {
     const host = createHostSessionFixture({ cwd: root, sessionId, sessionFile: file });
     let shutdowns = 0;
     Object.assign(host.ctx, { shutdown() { shutdowns++; } });
-    const gate = registerAdmission(host.pi as unknown as ExtensionAPI, ports);
-    return { gate, async start() {
+    const gate = registerAdmission(host.pi as unknown as ExtensionAPI, ports, intent.request);
+    return { gate, stopRequested: intent.requested, async start() {
       for (const hook of host.hooks.get("session_start") ?? []) await hook({}, host.ctx);
       if (setupError) throw setupError;
     },
@@ -257,6 +259,17 @@ it("late managed launches exit before admission", async () => {
     expect(await attempt(stopped, undefined)).toMatchObject({ admitted: false, shutdowns: 0 });
     expect(await attempt(null, undefined)).toMatchObject({ admitted: true, shutdowns: 0 });
   } finally { f.db.close(); }
+});
+
+it("records intent before refusing a stale managed launch", async () => {
+  const f = admissionFixture(); f.setHome(stopped);
+  const activation = f.open(f.marker(7));
+  try {
+    expect(activation.stopRequested()).toBe(false);
+    await activation.start();
+    expect((await activation.status()).shutdowns).toBe(1);
+    expect(activation.stopRequested()).toBe(true);
+  } finally { await activation.gate.close(); f.db.close(); }
 });
 
 it("keeps the same owner epoch across reloads without re-admitting a stale launch", async () => {

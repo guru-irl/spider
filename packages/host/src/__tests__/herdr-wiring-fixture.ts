@@ -14,7 +14,7 @@ if (!fs.existsSync(file)) {
   return `${shellQuote(process.execPath)} -e ${shellQuote(wait)} ${shellQuote(path)}`;
 }
 
-export async function mountedFixture(mode: 'fake' | 'hc' = 'fake', sessionMode = 'tui', hasUI = true, child = false, hcOwner = true, launches = false, requested: boolean | 'auto' = true, deadSocket = false, failShortcutRegistration = false, coreAvailable = true, killAction?: (ctx: any, id: string) => Promise<unknown>, options: { automaticSubagentPanes?: boolean; admitted?: () => boolean; allowMissingFeed?: boolean; fastInactive?: boolean; beforeStart?: (h: import('@spider/herdr/__tests__/isolated').HerdrHarness) => Promise<void> } = {}): Promise<{
+export async function mountedFixture(mode: 'fake' | 'hc' = 'fake', sessionMode = 'tui', hasUI = true, child = false, hcOwner = true, launches = false, requested: boolean | 'auto' = true, deadSocket = false, failShortcutRegistration = false, coreAvailable = true, killAction?: (ctx: any, id: string) => Promise<unknown>, options: { automaticSubagentPanes?: boolean; admitted?: () => boolean; stopRequested?: () => boolean; allowMissingFeed?: boolean; fastInactive?: boolean; beforeStart?: (h: import('@spider/herdr/__tests__/isolated').HerdrHarness) => Promise<void> } = {}): Promise<{
     h: import("@spider/herdr/__tests__/isolated").HerdrHarness;
     pi: {
         getSessionName: () => undefined;
@@ -153,7 +153,7 @@ export async function mountedFixture(mode: 'fake' | 'hc' = 'fake', sessionMode =
   if (sessionMode === 'tui' && hasUI && !child) installFixtureWarningFooter(ctx);
   const registrations = { tools: [] as string[], shortcuts: [] as string[] };
   const pi = { getSessionName: () => undefined, registerTool(tool: { name: string }) { registrations.tools.push(tool.name); }, registerShortcut(key: string) { registrations.shortcuts.push(key); if (failShortcutRegistration) throw new Error('No shortcut API in this embedding'); }, on(name: string, handler: Function) { if (!hooks.has(name)) hooks.set(name, new Set()); hooks.get(name)!.add(handler); return () => hooks.get(name)!.delete(handler); }, sendMessage(message: unknown) { notices.push(message); } };
-  const { admitted, allowMissingFeed, fastInactive: _fastInactive, beforeStart, ...configOptions } = options;
+  const { admitted, stopRequested, allowMissingFeed, fastInactive: _fastInactive, beforeStart, ...configOptions } = options;
   const config = { ...configOptions, enabled: requested, app: { binary: h.appBinary, home: h.directories.app }, core: { binary: h.hcBinary, config: join(h.root, 'core.toml') }, agentDirectory: h.directories.agent, globalRoot: h.directories.global, shellRc: join(h.root, 'shellrc'), spaces: [], machines: [{ name: 'remote.invalid', aliases: ['managed.example.invalid'], runtime: { cwd: null, directory: join(h.directories.remote, 'programs'), commands: {} }, nodePath: process.execPath }], limits: { auxiliaryPanes: 2, completedRows: 50, completedHours: 24 }, retention: { foregroundDays: 7 }, admin: { wrappers: [] } };
 
   const { chmod } = await import('node:fs/promises');
@@ -183,7 +183,7 @@ for (const signal of ['SIGINT','SIGTERM','SIGHUP']) process.once(signal, () => c
       else await writeFile(join(h.root, 'dist/herdr/viewer.mjs'), await readFile(join(h.root, 'dist/herdr/viewer-main.mjs')));
     }
   }
-  const mount = mountHerdr(pi as never, { packageRoot: h.root, admitted, ...(killAction ? { killAction } : {}), readConfig: async () => config as never, actionContext: () => ({ db, globalDb, sessionId: h.owner!.sessionId, pi }), reportError: error => errors.push(error),
+  const mount = mountHerdr(pi as never, { packageRoot: h.root, admitted, stopRequested, ...(killAction ? { killAction } : {}), readConfig: async () => config as never, actionContext: () => ({ db, globalDb, sessionId: h.owner!.sessionId, pi }), reportError: error => errors.push(error),
     views: { agents: { open: async () => { opened.push('agents'); } }, todos: { handler: async () => { opened.push('todos'); } }, usage: { handler: async () => { opened.push('usage'); } }, memory: async () => { opened.push('memory'); }, loop: { handler: async () => { opened.push('triggers'); } } },
     dataSource: { resolveRunDb: () => ({ db: openDbAt(dbPath, 'worktree'), dbPath }), openApprovalDbs: () => ({ global: openDbAt(globalPath, 'global'), repo: null }), readUsage: async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null }), scheduler: { listTriggers: () => [], subscribe: () => () => {} } },
   });

@@ -52,6 +52,8 @@ export function openGlobal(): Db {
   } else {
     existing?.close();
   }
+  assertTestDbPath(path);
+  if (existsSync(path)) accessSync(path, constants.R_OK | constants.W_OK);
   // SQLite owns checkpointing; do not force a TRUNCATE behind a reader.
   const db = openDbAt(path, "global", { checkpointOnClose: false });
   let identity: Stats;

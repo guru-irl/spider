@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { readFileSync, appendFileSync, writeFileSync, chmodSync, existsSync, mkdirSync, readdirSync, symlinkSync, mkdtempSync, rmSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { performance } from "node:perf_hooks";
 import { replicaPath } from "@spider/db-core/roam/catalog";
 import { mapWorkspace } from "@spider/db-core/roam/repo-map";
 import { supervisorRetirementLifecycle } from "../participant-supervisor";
@@ -16,7 +17,9 @@ import { sweepStoreArtifacts } from "../cleanup";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { createReplica, scratchDbPath } from "@spider/db-core/testutil";
 import { openDb } from "@spider/db-core";
-import { seedSession } from "@spider/db-core/roam/seed";
+import { enableMemoryCapture, seedSession } from "@spider/db-core/roam/seed";
+import type { StoreKey } from "@spider/db-core/roam/types";
+import type { StoreCut } from "../move-store-cuts";
 import { assignInitialHome } from "../homes";
 import { revokeMachine } from "../revocation";
 import { inspectSession } from "../session-file";
@@ -27,9 +30,401 @@ import * as staging from "../staging";
 import { HerdrError } from "../../../herdr/src/client/parse";
 import { network, HUB, BOX, BOX2, BOX3 } from "./sync-fixture";
 const fixtures: ReturnType<typeof network>[] = [];
-afterEach(() => { vi.restoreAllMocks(); for (const f of fixtures.splice(0)) f.close(); });
+const extraReplicas: ReturnType<typeof createReplica>[] = [];
+afterEach(() => {
+  vi.restoreAllMocks();
+  for (const f of fixtures.splice(0)) f.close();
+  for (const replica of extraReplicas.splice(0)) replica.close();
+});
 function fixture(ids?: string[]) { const f = network(ids); fixtures.push(f); vi.spyOn(staging, "defaultStagingRoot").mockReturnValue(f.root); return f; }
 function service(f: ReturnType<typeof network>) { return createSync({ config: f.config, globalDb: f.global.db, transport: f.transport, journal: f.journal, clock: f.clock, stores: f.stores }); }
+function boxRepo(f: ReturnType<typeof network>, name = "fixture-repo") {
+  const remote = f.remotes.get(BOX)!, repo = createReplica("repo", BOX), key: StoreKey = `repo:${name}`;
+  extraReplicas.push(repo);
+  repo.db.prepare("UPDATE roam_meta SET store_key=?").run(key);
+  remote.global.db.prepare("INSERT INTO roam_repo_maps(repo_key,path) VALUES (?,?)").run(name, repo.root);
+  writeLocal(remote.global.db, "mapping-redirect", key, repo.db.raw.name);
+  enableMemoryCapture(repo.db, key);
+  return { ...repo, key };
+}
+function repoMemory(db: ReturnType<typeof createReplica>["db"], id: string) {
+  db.prepare("INSERT INTO memory(uuid,category,content,status,source,created_at) VALUES (?,'insight',?,'active','user',1)").run(id, id);
+}
+function cutFixture(direction: "pull" | "push") {
+  const f = fixture(); f.config.limits.targetBatchBytes = 1;
+  const remote = f.remotes.get(BOX)!, repo = boxRepo(f), worktreeKey = remote.worktree.storeKey;
+  if (direction === "pull") {
+    f.seed(); repoMemory(repo.db, "saved-memory");
+  } else {
+    const source = f.stores.openStore(worktreeKey).db;
+    source.prepare("INSERT INTO sessions(id,name,started_at) VALUES ('session-a','portable',1)").run();
+    source.prepare("INSERT INTO todos(uuid,session_id,seq,text,created_at) VALUES ('todo-session-a','session-a',1,'portable',1)").run();
+    seedSession(source, "session-a", 1, worktreeKey, 4096);
+    repoMemory(f.stores.openStore(repo.key).db, "saved-memory");
+  }
+  const sender = direction === "pull" ? BOX : HUB;
+  const senderStores = direction === "pull" ? remote.stores : f.stores;
+  const cuts: StoreCut[] = [worktreeKey, repo.key].map(key => {
+    const head = senderStores.head(key);
+    return { key, sender, streamId: head.stream, through: head.through };
+  });
+  return { f, remote, repo, worktreeKey, cuts };
+}
+it("syncs only the two admitted cuts without advancing the peer watermark", async () => {
+  const f = fixture(); f.config.limits.targetBatchBytes = 1; f.seed();
+  const remote = f.remotes.get(BOX)!, repo = boxRepo(f), unrelated = boxRepo(f, "unrelated");
+  repoMemory(repo.db, "saved-memory"); repoMemory(unrelated.db, "unrelated-memory");
+  remote.global.db.prepare("INSERT INTO global_memory(uuid,category,content,created_at) VALUES ('global-other','insight','other',1)").run();
+  const worktreeKey = remote.worktree.storeKey, repoKey = repo.key;
+  const savedCuts: StoreCut[] = [worktreeKey, repoKey].map(key => {
+    const head = remote.stores.head(key);
+    return { key, sender: BOX, streamId: head.stream, through: head.through };
+  });
+  f.seed(BOX, "late-session", "later"); repoMemory(repo.db, "late-memory");
+  const state = peerState.loadPeerState(f.global.db, BOX, f.config.limits.targetBatchBytes);
+  state.pulled = true;
+  state.observation = { machineId: BOX, observedAt: 41, connected: true, lastSyncAt: 42, cursors: [], failure: null };
+  peerState.savePeerState(f.global.db, BOX, state);
+  const peerDoneBefore = { pulled: state.pulled, observation: state.observation };
+  const sync = service(f);
+  const confirmed = await sync.syncMoveCuts(f.peers[0], "pull", savedCuts);
+  const exchangedKeys = [...new Set(f.calls.filter(call => call.operation.kind === "export").map(call => call.operation.args.storeKey))];
+  expect(exchangedKeys).toEqual([worktreeKey, repoKey]);
+  const after = peerState.loadPeerState(f.global.db, BOX, f.config.limits.targetBatchBytes);
+  const peerDoneAfter = { pulled: after.pulled, observation: after.observation };
+  expect(peerDoneAfter).toEqual(peerDoneBefore);
+  expect(confirmed).toEqual(savedCuts);
+  for (const cut of savedCuts) expect(f.stores.cursor(cut.key, BOX, cut.streamId)).toBeGreaterThanOrEqual(cut.through);
+  const received = f.stores.openStore(worktreeKey).db;
+  expect(received.prepare("SELECT id FROM sessions ORDER BY id").all()).toEqual([{ id: "session-a" }]);
+  expect(received.prepare("SELECT after_seq,through_seq FROM roam_receipts WHERE peer_machine=? ORDER BY after_seq").all(BOX)).toEqual([
+    { after_seq: 0, through_seq: 1 }, { after_seq: 1, through_seq: 2 },
+  ]);
+  expect(f.stores.openStore(repoKey).db.prepare("SELECT uuid,status FROM memory ORDER BY uuid").all()).toEqual([{ uuid: "saved-memory", status: "staged" }]);
+  expect(f.global.db.prepare("SELECT uuid FROM global_memory WHERE uuid='global-other'").all()).toEqual([]);
+  expect(f.stores.list(BOX)).not.toContain(unrelated.key);
+}, 20_000);
+
+it("pushes the saved cuts without sending unrelated stores or later batches", async () => {
+  const { f, remote, repo, worktreeKey, cuts } = cutFixture("push");
+  const unrelated = boxRepo(f, "unrelated");
+  repoMemory(f.stores.openStore(repo.key).db, "later-memory");
+  f.global.db.prepare("INSERT INTO global_memory(uuid,category,content,created_at) VALUES ('global-other','insight','other',1)").run();
+  const before = peerState.loadPeerState(f.global.db, BOX, f.config.limits.targetBatchBytes).observation?.lastSyncAt;
+  const confirmed = await service(f).syncMoveCuts(f.peers[0], "push", cuts);
+  const exchangedKeys = [...new Set(f.calls.filter(call => call.operation.kind === "import").map(call => call.operation.args.storeKey))];
+  expect(exchangedKeys).toEqual([worktreeKey, repo.key]);
+  expect(confirmed).toEqual(cuts);
+  expect(peerState.loadPeerState(f.global.db, BOX, f.config.limits.targetBatchBytes).observation?.lastSyncAt).toEqual(before);
+  for (const cut of cuts) expect(remote.stores.cursor(cut.key, HUB, cut.streamId)).toBeGreaterThanOrEqual(cut.through);
+  expect(remote.worktree.db.prepare("SELECT id FROM sessions").all()).toEqual([{ id: "session-a" }]);
+  expect(repo.db.prepare("SELECT uuid FROM memory ORDER BY uuid").all()).toEqual([{ uuid: "saved-memory" }]);
+  expect(remote.global.db.prepare("SELECT uuid FROM global_memory WHERE uuid='global-other'").all()).toEqual([]);
+  expect(unrelated.db.prepare("SELECT uuid FROM memory").all()).toEqual([]);
+}, 20_000);
+
+it("accepts a receiver cursor beyond the saved cut without chasing a newer export", async () => {
+  const { f, remote, worktreeKey, cuts } = cutFixture("pull");
+  f.config.limits.targetBatchBytes = 4 * 1024 * 1024;
+  f.seed(BOX, "before-export", "newer");
+  let advanced = false;
+  f.replyHook((_peer, op, bytes) => {
+    if (!advanced && op.kind === "export" && op.args.storeKey === worktreeKey) {
+      advanced = true; f.seed(BOX, "after-export", "newest");
+    }
+    return bytes;
+  });
+  expect(await service(f).syncMoveCuts(f.peers[0], "pull", cuts)).toEqual(cuts);
+  const cursor = f.stores.cursor(worktreeKey, BOX, cuts[0].streamId);
+  expect(cursor).toBe(4);
+  expect(cursor).toBeGreaterThan(cuts[0].through);
+  expect(remote.stores.head(worktreeKey).through).toBe(6);
+  expect(f.calls.filter(call => call.operation.kind === "export" && call.operation.args.storeKey === worktreeKey)).toHaveLength(1);
+  expect(f.stores.openStore(worktreeKey).db.prepare("SELECT id FROM sessions ORDER BY id").all()).toEqual([
+    { id: "before-export" }, { id: "session-a" },
+  ]);
+}, 20_000);
+
+it.each(["pull", "push"] as const)("rejects a same-sequence cursor for a different %s stream", async direction => {
+  const { f, remote, worktreeKey, cuts } = cutFixture(direction), sync = service(f);
+  expect(await sync.syncMoveCuts(f.peers[0], direction, cuts)).toEqual(cuts);
+  const receiver = direction === "pull" ? f.stores : remote.stores;
+  expect(receiver.cursor(worktreeKey, cuts[0].sender, cuts[0].streamId)).toBe(cuts[0].through);
+  receiver.openStore(worktreeKey).db.prepare("INSERT INTO roam_cursors(peer_machine,peer_stream,last_seq) VALUES (?,?,?)")
+    .run(cuts[0].sender, BOX2, cuts[0].through);
+  const wrongCuts = [{ ...cuts[0], streamId: BOX2 }, cuts[1]];
+  f.calls.length = 0;
+  await expect(sync.syncMoveCuts(f.peers[0], direction, wrongCuts)).rejects.toThrow(/stream/i);
+  expect(f.calls.filter(call => call.operation.kind === "export" || call.operation.kind === "import")).toEqual([]);
+}, 20_000);
+
+it("does not enable capture for a cut pinned to a different source stream", async () => {
+  const { f, repo, cuts } = cutFixture("pull");
+  repo.db.prepare("UPDATE roam_meta SET capture_enabled=0").run();
+  const wrong = { ...cuts[1], streamId: BOX2 };
+  await expect(service(f).syncMoveCuts(f.peers[0], "pull", [wrong])).rejects.toThrow(/stream/i);
+  expect(repo.db.prepare("SELECT capture_enabled FROM roam_meta").get()).toEqual({ capture_enabled: 0 });
+  expect(f.calls.some(call => call.operation.kind === "enable-capture")).toBe(false);
+}, 20_000);
+
+it("refuses a pull receipt when the actual receiver cursor reads below it", async () => {
+  const { f, worktreeKey, cuts } = cutFixture("pull"), sync = service(f);
+  const readCursor = f.stores.cursor.bind(f.stores), accept = f.stores.accept.bind(f.stores);
+  let hideCommit = false;
+  const cursor = vi.spyOn(f.stores, "cursor").mockImplementation((key, machine, stream) =>
+    hideCommit && key === worktreeKey ? 0 : readCursor(key, machine, stream));
+  vi.spyOn(f.stores, "accept").mockImplementation(async (key, batch) => {
+    const receipt = await accept(key, batch);
+    if (key === worktreeKey) hideCommit = true;
+    return receipt;
+  });
+  await expect(sync.syncMoveCuts(f.peers[0], "pull", cuts)).rejects.toThrow(/read-back/i);
+  expect(readCursor(worktreeKey, BOX, cuts[0].streamId)).toBe(1);
+  expect(peerState.loadPeerState(f.global.db, BOX, 1).pending[`pull:${worktreeKey}`]).toBeDefined();
+  cursor.mockRestore(); hideCommit = false;
+  expect(await sync.syncMoveCuts(f.peers[0], "pull", cuts)).toEqual(cuts);
+  expect(f.stores.openStore(worktreeKey).db.prepare("SELECT count(*) AS n FROM roam_receipts WHERE peer_machine=?").get(BOX)).toEqual({ n: 2 });
+}, 20_000);
+
+it("refuses a push receipt when the destination cursor reads below it", async () => {
+  const { f, remote, worktreeKey, cuts } = cutFixture("push"), sync = service(f);
+  let hideCommit = false;
+  f.replyHook((_peer, op, bytes) => {
+    if (op.kind === "import" && op.args.storeKey === worktreeKey) hideCommit = true;
+    if (hideCommit && op.kind === "cursor" && op.args.storeKey === worktreeKey) {
+      const reply = JSON.parse(bytes.toString()); reply.value.lastSeq = 0; return Buffer.from(JSON.stringify(reply));
+    }
+    return bytes;
+  });
+  await expect(sync.syncMoveCuts(f.peers[0], "push", cuts)).rejects.toThrow(/read-back/i);
+  expect(remote.stores.cursor(worktreeKey, HUB, cuts[0].streamId)).toBe(1);
+  expect(peerState.loadPeerState(f.global.db, BOX, 1).pending[`push:${worktreeKey}`]).toBeDefined();
+  f.replyHook(null);
+  expect(await sync.syncMoveCuts(f.peers[0], "push", cuts)).toEqual(cuts);
+  expect(remote.worktree.db.prepare("SELECT count(*) AS n FROM roam_receipts WHERE peer_machine=?").get(HUB)).toEqual({ n: 2 });
+}, 20_000);
+
+it("rechecks the first receiver after the second cut when its file changes", async () => {
+  const { f, worktreeKey, cuts } = cutFixture("pull"), sync = service(f);
+  const replacement = createReplica("worktree", HUB); extraReplicas.push(replacement);
+  replacement.db.prepare("UPDATE roam_meta SET store_key=?").run(worktreeKey);
+  let replaced = false;
+  f.hook((_peer, op) => {
+    if (!replaced && op.kind === "inventory" && op.args.storeKey === cuts[1].key) {
+      replaced = true;
+      f.global.db.prepare("INSERT INTO roam_workspace_maps(repo_key,workspace_id,path) VALUES ('fixture-repo','workspace-0',?)").run(replacement.root);
+      writeLocal(f.global.db, "mapping-redirect", worktreeKey, replacement.db.raw.name);
+    }
+  });
+  await expect(sync.syncMoveCuts(f.peers[0], "pull", cuts)).rejects.toThrow(/read-back/i);
+  expect(replaced).toBe(true);
+  expect(f.stores.cursor(worktreeKey, BOX, cuts[0].streamId)).toBe(0);
+  expect(replacement.db.prepare("SELECT id FROM sessions").all()).toEqual([]);
+}, 20_000);
+
+it("reads the cut from the current receiver file rather than an old receipt", async () => {
+  const { f, worktreeKey, cuts } = cutFixture("pull"), sync = service(f);
+  expect(await sync.syncMoveCuts(f.peers[0], "pull", cuts)).toEqual(cuts);
+  const old = f.stores.openStore(worktreeKey).db;
+  const replacement = createReplica("worktree", HUB); extraReplicas.push(replacement);
+  replacement.db.prepare("UPDATE roam_meta SET store_key=?").run(worktreeKey);
+  f.global.db.prepare("INSERT INTO roam_workspace_maps(repo_key,workspace_id,path) VALUES ('fixture-repo','workspace-0',?)").run(replacement.root);
+  writeLocal(f.global.db, "mapping-redirect", worktreeKey, replacement.db.raw.name);
+  expect(f.stores.cursor(worktreeKey, BOX, cuts[0].streamId)).toBe(0);
+  expect(old.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine=? AND peer_stream=?").get(BOX, cuts[0].streamId)).toEqual({ last_seq: 2 });
+  f.hook((_peer, op) => { if (op.kind === "export" && op.args.storeKey === worktreeKey) throw new Error("unavailable"); });
+  await expect(sync.syncMoveCuts(f.peers[0], "pull", cuts)).rejects.toThrow(/pending reconciliation/i);
+  expect(replacement.db.prepare("SELECT id FROM sessions").all()).toEqual([]);
+  f.hook(null);
+  expect(await sync.syncMoveCuts(f.peers[0], "pull", cuts)).toEqual(cuts);
+  expect(replacement.db.prepare("SELECT id FROM sessions").all()).toEqual([{ id: "session-a" }]);
+}, 20_000);
+
+it("reconciles a lost push reply without applying the same batch twice", async () => {
+  const { f, remote, worktreeKey, cuts } = cutFixture("push"), sync = service(f);
+  f.config.limits.targetBatchBytes = 4 * 1024 * 1024;
+  let lost = false;
+  f.replyHook((_peer, op, bytes) => {
+    if (!lost && op.kind === "import" && op.args.storeKey === worktreeKey) {
+      lost = true; throw Object.assign(new Error("reply lost"), { retryable: true });
+    }
+    return bytes;
+  });
+  await expect(sync.syncMoveCuts(f.peers[0], "push", cuts)).rejects.toThrow(/pending reconciliation/i);
+  expect(remote.stores.cursor(worktreeKey, HUB, cuts[0].streamId)).toBe(cuts[0].through);
+  f.replyHook(null);
+  expect(await sync.syncMoveCuts(f.peers[0], "push", cuts)).toEqual(cuts);
+  const imports = f.calls.filter(call => call.operation.kind === "import" && call.operation.args.storeKey === worktreeKey);
+  expect(imports).toHaveLength(2);
+  expect(imports[0].operation.id).toBe(imports[1].operation.id);
+  expect(remote.worktree.db.prepare("SELECT count(*) AS n FROM roam_receipts WHERE peer_machine=?").get(HUB)).toEqual({ n: 1 });
+  expect(peerState.loadPeerState(f.global.db, BOX, 1).pending).toEqual({});
+}, 20_000);
+
+it("reconciles a lost local apply reply from the durable pull receipt", async () => {
+  const { f, worktreeKey, cuts } = cutFixture("pull"), sync = service(f);
+  f.config.limits.targetBatchBytes = 4 * 1024 * 1024;
+  const accept = f.stores.accept.bind(f.stores); let lost = false;
+  vi.spyOn(f.stores, "accept").mockImplementation(async (key, batch) => {
+    const receipt = await accept(key, batch);
+    if (!lost && key === worktreeKey) { lost = true; throw Object.assign(new Error("apply reply lost"), { retryable: true }); }
+    return receipt;
+  });
+  await expect(sync.syncMoveCuts(f.peers[0], "pull", cuts)).rejects.toThrow(/apply reply lost/i);
+  expect(f.stores.cursor(worktreeKey, BOX, cuts[0].streamId)).toBe(cuts[0].through);
+  expect(await sync.syncMoveCuts(f.peers[0], "pull", cuts)).toEqual(cuts);
+  expect(f.stores.openStore(worktreeKey).db.prepare("SELECT count(*) AS n FROM roam_receipts WHERE peer_machine=?").get(BOX)).toEqual({ n: 1 });
+  expect(peerState.loadPeerState(f.global.db, BOX, 1).pending).toEqual({});
+}, 20_000);
+
+it.each(["pull", "push"] as const)("refuses an unavailable %s cut instead of skipping a sequence", async direction => {
+  const { f, remote, worktreeKey, cuts } = cutFixture(direction), sync = service(f);
+  const unreachable = [{ ...cuts[0], through: cuts[0].through + 1 }, cuts[1]];
+  await expect(sync.syncMoveCuts(f.peers[0], direction, unreachable)).rejects.toThrow(/saved cut/i);
+  const receiver = direction === "pull" ? f.stores : remote.stores;
+  expect(receiver.cursor(worktreeKey, cuts[0].sender, cuts[0].streamId)).toBe(cuts[0].through);
+  expect(f.calls.filter(call => call.operation.kind === "export" || call.operation.kind === "import").length).toBeGreaterThan(0);
+  expect(f.calls.some(call => call.operation.args.storeKey === cuts[1].key)).toBe(false);
+}, 20_000);
+
+it.each(["global", "duplicate", "sender", "stream", "sequence"] as const)("rejects an invalid %s cut before exchanging any store", async kind => {
+  const { f, cuts } = cutFixture("pull");
+  const invalid = kind === "global" ? { ...cuts[1], key: "global" as const }
+    : kind === "duplicate" ? { ...cuts[0] }
+    : kind === "sender" ? { ...cuts[1], sender: HUB }
+    : kind === "stream" ? { ...cuts[1], streamId: "bad-stream" }
+    : { ...cuts[1], through: -1 };
+  await expect(service(f).syncMoveCuts(f.peers[0], "pull", [cuts[0], invalid])).rejects.toThrow();
+  expect(f.calls).toEqual([]);
+}, 20_000);
+
+it("ends a move exchange when its shared transfer budget expires", async () => {
+  const { f, cuts } = cutFixture("pull");
+  f.config.limits.transferMs = 5;
+  let elapsed = 0;
+  vi.spyOn(performance, "now").mockImplementation(() => elapsed);
+  f.hook((_peer, op) => { if (op.kind === "inventory") elapsed = 10; });
+  await expect(service(f).syncMoveCuts(f.peers[0], "pull", cuts)).rejects.toThrow(/deadline/i);
+  expect(f.calls.filter(call => call.operation.kind === "export" || call.operation.kind === "import")).toEqual([]);
+}, 20_000);
+
+it("does not confirm cuts when the deadline expires at final read-back", async () => {
+  const { f, cuts } = cutFixture("pull");
+  f.config.limits.transferMs = 5;
+  let elapsed = 0;
+  vi.spyOn(performance, "now").mockImplementation(() => elapsed);
+  const readCursor = f.stores.cursor.bind(f.stores);
+  vi.spyOn(f.stores, "cursor").mockImplementation((key, machine, stream) => {
+    const cursor = readCursor(key, machine, stream);
+    if (key === cuts[1].key && cursor >= cuts[1].through && !peerState.loadPeerState(f.global.db, BOX, 1).pending[`pull:${key}`]) elapsed = 10;
+    return cursor;
+  });
+  await expect(service(f).syncMoveCuts(f.peers[0], "pull", cuts)).rejects.toThrow(/deadline/i);
+  expect(readCursor(cuts[1].key, BOX, cuts[1].streamId)).toBe(cuts[1].through);
+}, 20_000);
+
+it("keeps the original cuts if the caller changes its array during exchange", async () => {
+  const { f, cuts } = cutFixture("pull"), sync = service(f), saved = structuredClone(cuts);
+  let entered!: () => void, release!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let first = true;
+  f.hook(async (_peer, op) => { if (first && op.kind === "inventory") { first = false; entered(); await gate; } });
+  const moving = sync.syncMoveCuts(f.peers[0], "pull", cuts);
+  await started;
+  cuts[0].through = 0; cuts[1].streamId = BOX2;
+  release();
+  expect(await moving).toEqual(saved);
+  for (const cut of saved) expect(f.stores.cursor(cut.key, BOX, cut.streamId)).toBeGreaterThanOrEqual(cut.through);
+}, 20_000);
+
+it("retains timed-out work for drain and makes no later transfer", async () => {
+  const { f, cuts } = cutFixture("pull"), sync = service(f);
+  f.config.limits.transferMs = 1_000;
+  let entered!: () => void, release!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  f.hook(async (_peer, op) => { if (op.kind === "inventory") { entered(); await gate; } });
+  const moving = sync.syncMoveCuts(f.peers[0], "pull", cuts);
+  await started;
+  await expect(moving).rejects.toThrow(/deadline/i);
+  let drained = false;
+  const idle = sync.drain().then(() => { drained = true; });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const drainedWhileHeld = drained;
+  release(); await idle;
+  expect(drainedWhileHeld).toBe(false);
+  expect(drained).toBe(true);
+  expect(f.calls.filter(call => call.operation.kind === "export" || call.operation.kind === "import")).toEqual([]);
+}, 20_000);
+
+it("expires a queued move without waiting for a held peer exchange", async () => {
+  const { f, cuts } = cutFixture("pull"), sync = service(f);
+  let entered!: () => void, release!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let first = true;
+  f.hook(async (_peer, op) => {
+    if (first && op.kind === "inventory") { first = false; entered(); await gate; }
+  });
+  f.config.limits.transferMs = 5_000;
+  const held = sync.syncMoveCuts(f.peers[0], "pull", cuts);
+  await started;
+  f.config.limits.transferMs = 40;
+  const queued = sync.syncMoveCuts(f.peers[0], "pull", cuts);
+  const result = await Promise.race([
+    queued.then(() => "resolved", () => "expired"),
+    new Promise<string>(resolve => setTimeout(() => resolve("still waiting"), 150)),
+  ]);
+  f.config.limits.transferMs = 5_000;
+  release();
+  await Promise.allSettled([held, queued]);
+  expect(result).toBe("expired");
+}, 20_000);
+
+it.each(["one adapter", "separate adapters"] as const)("serializes move cuts with periodic sync using %s", async arrangement => {
+  const { f, worktreeKey, cuts } = cutFixture("pull"), sync = service(f);
+  const moveSync = arrangement === "one adapter" ? sync : service(f);
+  let entered!: () => void, release!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let held = false, first = true, overlap = false;
+  f.hook(async (_peer, op) => {
+    if (op.kind !== "inventory" || op.args.storeKey !== worktreeKey) return;
+    if (first) { first = false; held = true; entered(); await gate; held = false; }
+    else if (held) overlap = true;
+  });
+  const periodic = sync.sync(BOX);
+  await started;
+  const moving = moveSync.syncMoveCuts(f.peers[0], "pull", cuts);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const overlapped = overlap;
+  release();
+  const [results, confirmed] = await Promise.all([periodic, moving]);
+  expect(overlapped).toBe(false);
+  expect(results.every(result => result.code === 0)).toBe(true);
+  expect(confirmed).toEqual(cuts);
+}, 20_000);
+
+it("drains a running move exchange before stores can close", async () => {
+  const { f, cuts } = cutFixture("pull"), sync = service(f);
+  let entered!: () => void, release!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  f.hook(async (_peer, op) => { if (op.kind === "inventory") { entered(); await gate; } });
+  const moving = sync.syncMoveCuts(f.peers[0], "pull", cuts);
+  await started;
+  let drained = false;
+  const idle = sync.drain().then(() => { drained = true; });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const drainedWhileHeld = drained;
+  release();
+  expect(await moving).toEqual(cuts);
+  await idle;
+  expect(drainedWhileHeld).toBe(false);
+  expect(drained).toBe(true);
+}, 20_000);
+
 it("startup pulls before pushing merged changes", async () => {
   const f = fixture(); f.seed(); const order: string[] = [];
   f.hook((_peer, op) => { if (op.args.storeKey === f.remotes.get(BOX)!.worktree.storeKey) { if (op.kind === "export" && order.length === 0) order.push("pull"); if (op.kind === "import") order.push("push"); } });

@@ -1,6 +1,6 @@
 import { paths } from "@spider/db-core";
 import { afterAll, beforeAll, expect, it } from "vitest";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { buildRoamEntries } from "../../../../scripts/build-roam.mjs";
@@ -11,6 +11,8 @@ let root: string, helper: string, original: string;
 beforeAll(async () => {
   root = mkdtempSync(join(paths.scratch("worktree", process.cwd()), "ip-"));
   await buildRoamEntries(join(root, "dist/roam"));
+  // A release root carries its manifest; the strict check compares the bundle's pi pin with it.
+  cpSync(new URL("../../../../package.json", import.meta.url), join(root, "package.json"));
   helper = join(root, "dist/roam/intercom-helper.mjs"); original = readFileSync(helper, "utf8");
 }, 5000);
 afterAll(() => { if (root) rmSync(root, { recursive: true, force: true }); }, 5000);

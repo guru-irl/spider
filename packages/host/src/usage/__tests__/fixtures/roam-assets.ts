@@ -1,13 +1,16 @@
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import roamEntries from "../../../../../../scripts/roam-entries.json" with { type: "json" };
 
 export function createFixtureRoam(checkout: string): void {
   const directory = join(checkout, "dist/roam");
   mkdirSync(directory, { recursive: true, mode: 0o700 });
+  // The bundle check compares this pin with the manifest that createFixtureHerdr copies from the repo.
+  const pin = (JSON.parse(readFileSync(resolve("package.json"), "utf8")) as { devDependencies: Record<string, string> }).devDependencies["@earendil-works/pi-coding-agent"];
   for (const mode of Object.keys(roamEntries)) {
     if (mode === "cli") continue;
-    writeFileSync(join(directory, `${mode}.mjs`), "#!/usr/bin/env node\nexport {};\n", { mode: 0o700 });
+    const body = mode === "cli-main" ? `const runningPi = ${JSON.stringify(`spider-box-pi-pin:${pin}`)}.slice(18);\nexport {};\n` : "export {};\n";
+    writeFileSync(join(directory, `${mode}.mjs`), `#!/usr/bin/env node\n${body}`, { mode: 0o700 });
   }
   writeFileSync(join(directory, "cli.mjs"), `#!/usr/bin/env node
 const args = process.argv.slice(2);

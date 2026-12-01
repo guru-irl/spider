@@ -1,3 +1,4 @@
+import { installFixtureWarningFooter, loggedWarnings } from './fixtures/warning-log.js';
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { afterEach, expect, test, vi } from 'vitest';
@@ -106,6 +107,7 @@ async function fixture(child = false) {
     views: { agents: { open() {} }, todos: { handler() {} }, usage: { handler() {} }, memory() {}, loop: { handler() {} } },
     dataSource: { resolveRunDb: () => ({ db: openDbAt(dbPath, 'worktree'), dbPath }), openApprovalDbs: () => ({ global: openDbAt(globalPath, 'global'), repo: null }),
       readUsage: async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null }), scheduler: { listTriggers: () => [], subscribe: () => () => {} } } });
+  if (!child) installFixtureWarningFooter(ctx);
   const emit = async (name: string, event: unknown = {}) => { for (const hook of [...hooks.get(name) ?? []]) await hook(event, ctx); };
   cleanups.push(async () => { await emit('session_shutdown', { reason: 'quit' }); await mount.dispose(); });
   const feedPath = join(globalRoot, 'herdr/sessions/owner-session/session.json');
@@ -137,7 +139,8 @@ test('malformed full-mode app configuration never falls back to core-only', asyn
   expect(f.mount.owner()).toBeNull();
   expect(f.mount.execution().remote).toBeUndefined();
   expect(app.mock.calls.length).toBe(0);
-  expect(f.notices).toHaveLength(1);
+  expect(f.notices).toEqual([]);
+  expect(loggedWarnings(f.ctx.sessionManager.getSessionId(), 'herdr')).toHaveLength(1);
 }, 5000);
 
 test('an existing mode 0755 Herdr state directory mounts without a pane error', async () => {

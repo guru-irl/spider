@@ -2,6 +2,7 @@
 // plugins/pstack/pi/schedule.ts and plugins/pstack/pi/one-shot.ts at 046341e. MIT licensed.
 // Copyright (c) 2026 Lauren Tan
 // Copyright (c) 2026 Michael Denyer
+import { backgroundWarning } from "../warnings/index.js";
 import type { ExtensionAPI, ExtensionContext, SessionStartEvent } from "@earendil-works/pi-coding-agent";
 import { parseLoop, type LoopCommand } from "./parser";
 
@@ -209,7 +210,10 @@ export class SessionScheduler {
     try { this.snapshot(ctx); return result; }
     catch (error) {
       const warning = `Trigger state changed in memory but could not be saved: ${String(error)}`;
-      if (notify) ctx.ui.notify(warning, "warning");
+      if (notify) {
+        if (ctx.hasUI) backgroundWarning(ctx, warning, "loop");
+        else ctx.ui.notify(warning, "warning");
+      }
       return { text: `${result.text} Warning: ${warning}`, details: { ...result.details, warning } };
     } finally { this.publishChange(); }
   }
@@ -311,7 +315,9 @@ export class SessionScheduler {
     const name = validName(args.name ?? "wakeup");
     if (!args.stop && this.seals.has(name)) {
       const message = "A wakeup this run asked for was not scheduled: a loop was ended or replaced during this run. Do not schedule another wakeup in this run.";
-      ctx.ui.notify(message, "warning"); throw new Error(message);
+      if (ctx.hasUI) backgroundWarning(ctx, message, "loop");
+      else ctx.ui.notify(message, "warning");
+      throw new Error(message);
     }
     const current = this.triggers.get(name);
     const rearm = current?.kind === "self-paced" && args.prompt?.trim() === `/loop ${current.prompt}` ? current : undefined;

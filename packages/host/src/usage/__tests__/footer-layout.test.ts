@@ -16,6 +16,35 @@ function input(overrides: Partial<FooterInput> = {}): FooterInput {
 }
 
 describe("usage footer layout", () => {
+  it.each([false, true])("chooses the warning label without shortening the model (inPane=%s)", inPane => {
+    const shortModel = input({ inPane, modelName: "Model Alpha" });
+    expect(renderUsageFooter({ ...shortModel, warnings: 1 }, 120)[0]).toContain("● 1 warning · Model Alpha");
+    expect(renderUsageFooter({ ...shortModel, warnings: 7 }, 120)[0]).toContain("● 7 warnings · Model Alpha");
+    const longModel = input({ inPane, modelName: "Long Display Model Name ".repeat(12) });
+    expect(stripTerminalSequences(renderUsageFooter({ ...longModel, warnings: 7 }, 80)[0]!)).toMatch(/● 7 · Long Display.*\.\.\. · high$/);
+  });
+
+  it.each([false, true])("keeps model and thinking priority at widths 0 to 120 (inPane=%s)", inPane => {
+    for (const modelName of ["Model Alpha", "Long Display Model Name ".repeat(12), "界".repeat(60)]) {
+      const variant = input({ inPane, modelName, thinking: "xhigh" });
+      // Match only the model prefix just before the thinking level, not the cwd or stats.
+      const modelPrefix = (line: string) => {
+        for (let length = modelName.length; length > 0; length--) {
+          const prefix = modelName.slice(0, length);
+          if (line.endsWith(`${prefix} · xhigh`) || line.endsWith(`${prefix}... · xhigh`)) return prefix;
+        }
+        return "";
+      };
+      for (let width = 0; width <= 120; width++) {
+        const before = renderUsageFooter(variant, width);
+        const after = renderUsageFooter({ ...variant, warnings: 7 }, width);
+        for (const line of [...before, ...after]) expect(visibleWidth(line), `width ${width}: ${line}`).toBeLessThanOrEqual(width);
+        const plain = stripTerminalSequences(before[0]!), warned = stripTerminalSequences(after[0]!);
+        if (plain.endsWith("xhigh")) expect(warned, `width ${width}`).toMatch(/xhigh$/);
+        expect(visibleWidth(modelPrefix(warned)), `width ${width}`).toBeGreaterThanOrEqual(visibleWidth(modelPrefix(plain)));
+      }
+    }
+  });
   it("labels the billing period in UTC and places cache hits after it", () => {
     const variant = input({ monthlyBudget: 100, monthUsed: 69, monthPeriodStart: Date.UTC(2026, 10, 1) });
     expect(renderUsageFooter(variant, 200)[1]).toContain("3.3k AIC · NOV 69% · CH99.3%");

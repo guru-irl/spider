@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+import { installFixtureWarningFooter, loggedWarnings } from './fixtures/warning-log.js';
 import { afterEach, expect, test, vi } from 'vitest';
 import { copyFile, cp, mkdir, readFile, writeFile, symlink } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
@@ -69,7 +70,7 @@ async function fixture(mode: 'fake' | 'hc' = 'fake') {
           readUsage: async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null }), scheduler: { listTriggers: () => [], subscribe: () => () => {} } } });
       mounts.push(mount); return mount;
     };
-    const start = async () => { for (const hook of [...hooks.get('session_start') ?? []]) await hook({ reason: 'reload' }, ctx); };
+    const start = async () => { installFixtureWarningFooter(ctx); for (const hook of [...hooks.get('session_start') ?? []]) await hook({ reason: 'reload' }, ctx); };
     const shutdown = async () => { for (const hook of [...hooks.get('session_shutdown') ?? []]) await hook({ reason: 'reload' }, ctx); };
     return { h, registry, ctx, hooks, notices, noticeLevels, errors, start, shutdown, mounted, environment, nextSession: () => { session = 'next-session'; }, feed: join(h.directories.global, 'herdr/sessions/owner-session/session.json') };
   } catch (error) { await h.close(); throw error; }
@@ -109,7 +110,8 @@ test('bad terminal files are diagnosed once without disabling activation or hidi
     for (const name of bad) {
       expect(f.errors.filter(error => String(error).includes(name))).toHaveLength(1);
     }
-    expect(f.notices).toEqual(["Spider couldn't read some saved Herdr session information. Other Herdr features may still work. Use Run doctor in the spider panel, or run /herdr-setup to print the doctor command for this machine."]);
+    expect(f.notices).toEqual([]);
+    expect(loggedWarnings(f.ctx.sessionManager.getSessionId(), 'herdr')).toEqual(["Spider couldn't read some saved Herdr session information. Other Herdr features may still work. Use Run doctor in the spider panel, or run /herdr-setup to print the doctor command for this machine."]);
   } finally { for (const m of mounts.splice(0)) await m.dispose(); await f.h.close(); }
 }, 60000);
 

@@ -1,8 +1,9 @@
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
+import type { Component, TUI } from "@earendil-works/pi-tui";
 import { paths } from "@spider/db-core";
 import { controlConfig } from "../../control.js";
 import { registerUsage } from "../mount.js";
@@ -32,6 +33,14 @@ let pi: ExtensionAPI, ctx: ExtensionContext;
 const footer = vi.fn();
 beforeEach(() => {
   vi.useFakeTimers(); workers.instances.length = 0; footer.mockReset();
+  let component: (Component & { dispose?(): void }) | undefined;
+  footer.mockImplementation((factory: Parameters<ExtensionContext["ui"]["setFooter"]>[0]) => {
+    component?.dispose?.();
+    component = factory?.({ requestRender() {} } as unknown as TUI, {} as Theme, {
+      getGitBranch: () => null, getExtensionStatuses: () => new Map(),
+      getAvailableProviderCount: () => 1, onBranchChange: () => () => {},
+    });
+  });
   root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, "usage-controller-")); previous = paths.globalRoot; paths.globalRoot = root;
   vi.spyOn(paths, "projectRoot").mockReturnValue(join(root, "local")); mkdirSync(join(root, "local"));
   handlers = new Map();
@@ -92,7 +101,7 @@ it("leaves usage and the footer alone when the global accent default changes", a
 });
 
 it.each(["rpc", "print", "json"] as const)("parent %s starts ledger worker without a terminal footer", async mode => {
-  ctx = { ...ctx, mode }; registration = registerUsage(pi, "file:///fixture/extension.js"); await emit("session_start"); await vi.advanceTimersByTimeAsync(1);
+  ctx = { ...ctx, mode, hasUI: mode === "rpc" }; registration = registerUsage(pi, "file:///fixture/extension.js"); await emit("session_start"); await vi.advanceTimersByTimeAsync(1);
   expect(workers.instances).toHaveLength(1); expect(footer).not.toHaveBeenCalled();
 });
 it("child session_start starts neither footer nor worker", async () => {
@@ -139,7 +148,9 @@ it("config watcher catches a throwing footer dependency, notifies once without c
   const getter = vi.spyOn(ctx.sessionManager, "getEntries").mockImplementation(() => { throw new Error("fixture dependency failed"); });
   controlConfig("set", root, "usage.monthlyBudget", 100, "global");
   expect(() => watcher.callback!()).not.toThrow(); expect(() => watcher.callback!()).not.toThrow();
-  expect(ctx.ui.notify).toHaveBeenCalledExactlyOnceWith("[spider usage] config reload failed; will retry", "warning");
+  expect(ctx.ui.notify).not.toHaveBeenCalled();
+  expect(readFileSync(join(root, "logs", "warnings", "fixture.log"), "utf8").trimEnd().split("\n"))
+    .toEqual([expect.stringContaining("[usage] [spider usage] config reload failed; will retry")]);
   expect(warning).not.toHaveBeenCalled(); expect(footer).toHaveBeenCalledTimes(1);
   getter.mockRestore();
   controlConfig("set", root, "usage.footer", false, "global");

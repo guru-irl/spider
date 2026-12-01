@@ -1,3 +1,4 @@
+import { loggedWarnings } from './fixtures/warning-log.js';
 import { withPiEvents, hostUnitPorts } from './fixtures/pi-events';
 import { accentFixtureTheme } from './fixtures/accent-theme';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -292,7 +293,8 @@ it('auto with a dead socket disables once without launching hc', async () => {
     expect(await f.calls()).toEqual([]); expect(f.captured).toEqual([]);
     await f.emit('session_start', { reason: 'resume' });
     expect(await f.calls()).toEqual([]);
-    expect(f.notices).toHaveLength(1); expect(f.notices[0]).toContain('Herdr stopped responding');
+    expect(f.notices).toEqual([]);
+    expect(loggedWarnings(f.ctx.sessionManager.getSessionId(), 'herdr')).toEqual([expect.stringContaining('Herdr stopped responding')]);
   } finally { await f.close(); }
 }, 30000);
 
@@ -323,7 +325,7 @@ it.each([
   let f: Awaited<ReturnType<typeof mountedFixture>> | undefined;
   try {
     f = await mountedFixture('fake', 'tui', hasUI, false, hcOwner, false, requested, false, true, coreAvailable, undefined, { fastInactive: requested === false || !hcOwner });
-    const visible = () => f!.notices.length + writes.mock.calls.filter(([text]) => /^(?:Herdr stopped responding|Herdr couldn't respond to spider|This session isn't running inside Herdr)/.test(String(text))).length;
+    const visible = () => f!.notices.length + loggedWarnings(f!.ctx.sessionManager.getSessionId(), 'herdr').length + writes.mock.calls.filter(([text]) => /^(?:Herdr stopped responding|Herdr couldn't respond to spider|This session isn't running inside Herdr)/.test(String(text))).length;
     expect(visible(), JSON.stringify(writes.mock.calls)).toBe(requested === false ? 0 : 1);
     await f.emit('session_start', { reason: 'resume' });
     await f.emit('session_shutdown', { reason: 'reload' });

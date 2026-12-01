@@ -108,6 +108,7 @@ export async function mountedFixture(mode: 'fake' | 'hc' = 'fake', sessionMode =
 }> {
   const { createHostHerdrHarness } = await import('./herdr-fixture-inventory.testutil.js');
   const { mountHerdr } = await import('../herdr/mount.js');
+  const { installFixtureWarningFooter } = await import('./fixtures/warning-log.js');
   const { createProcessPresence } = await import('../../../herdr/src/sessions/presence.js');
   const { ProcessTerminal } = await import('@earendil-works/pi-tui');
   const { openDbAt, bus } = await import('@spider/db-core');
@@ -149,6 +150,7 @@ export async function mountedFixture(mode: 'fake' | 'hc' = 'fake', sessionMode =
   const terminal = Object.create(ProcessTerminal.prototype); Reflect.set(terminal, 'programStatusSupported', false); terminal.setProgramStatus({ state: 'done' });
   const statusMessages: string[] = []; const statusValues = new Map<string, string | undefined>();
   const ctx = { cwd: h.directories.local, mode: sessionMode, hasUI, isIdle: () => true, ui: { notify(message: string) { notices.push(message); }, setStatus(key: string, text: string | undefined) { statusValues.set(key, text); if (key === 'spider-herdr' && text !== undefined) statusMessages.push(text); }, setWidget(name: string, factory: unknown) { if (name === 'spider-herdr-status' && typeof factory === 'function') captured.push(name); if (typeof factory === 'function') factory({ terminal }); } }, sessionManager: { getSessionId: () => h.owner!.sessionId, getSessionFile: () => undefined, getEntries: () => [], getBranch: () => [] } };
+  if (sessionMode === 'tui' && hasUI && !child) installFixtureWarningFooter(ctx);
   const registrations = { tools: [] as string[], shortcuts: [] as string[] };
   const pi = { getSessionName: () => undefined, registerTool(tool: { name: string }) { registrations.tools.push(tool.name); }, registerShortcut(key: string) { registrations.shortcuts.push(key); if (failShortcutRegistration) throw new Error('No shortcut API in this embedding'); }, on(name: string, handler: Function) { if (!hooks.has(name)) hooks.set(name, new Set()); hooks.get(name)!.add(handler); return () => hooks.get(name)!.delete(handler); }, sendMessage(message: unknown) { notices.push(message); } };
   const { admitted, allowMissingFeed, fastInactive: _fastInactive, beforeStart, ...configOptions } = options;

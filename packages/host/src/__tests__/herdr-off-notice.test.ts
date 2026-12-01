@@ -1,3 +1,4 @@
+import { installFixtureWarningFooter, loggedWarnings } from './fixtures/warning-log.js';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
@@ -35,7 +36,7 @@ function mounted() {
     { packageRoot: root, actionContext: () => ({}), views: { agents: { open() {} }, todos: { handler() {} }, usage: { handler() {} }, memory() {}, loop: { handler() {} } } });
   return mount;
 }
-async function start(ctx: ReturnType<typeof context>) { for (const handler of [...hooks.get('session_start') ?? []]) await handler({}, ctx); }
+async function start(ctx: ReturnType<typeof context>) { if (ctx.hasUI) installFixtureWarningFooter(ctx); for (const handler of [...hooks.get('session_start') ?? []]) await handler({}, ctx); }
 async function settings(values: Record<string, unknown>) { for (const [key, value] of Object.entries(values)) globalConfig.set(key, value); }
 async function configured() {
   await writeFile(join(globalRoot, 'herdr/config.json'), JSON.stringify({ globalRoot, agentDirectory: join(root, 'agent'), shellRc: join(root, 'shellrc'), core: { binary: join(root, 'hc'), config: join(root, 'core.toml') }, app: { binary: join(root, 'app-cli'), home: join(root, 'app') }, spaces: [], machines: [] }));
@@ -48,7 +49,8 @@ test.each([[true, undefined], [false, undefined], [true, 'auto'], [false, 'auto'
   expect(notices).toEqual([]); expect(stderr).toEqual([]); noPersistentOffFooter(); expect(m.enabled()).toBe(false);
   expect(await m.guard({ toolName: 'bash', input: { command: 'ssh unmanaged.invalid true' } })).toBeUndefined();
   vi.stubEnv('HC_TERMINAL_ID', 'fixture-terminal'); await start(ctx); await start({ ...ctx });
-  if (hasUI) expect(notices).toEqual([{ message: "Herdr has no configuration, so its features are off in this session. Everything else in spider still works. Run /herdr-setup for setup and doctor commands.", level: 'warning' }]);
+  expect(notices).toEqual([]);
+  if (hasUI) expect(loggedWarnings(session, 'herdr')).toEqual(["Herdr has no configuration, so its features are off in this session. Everything else in spider still works. Run /herdr-setup for setup and doctor commands."]);
   else expect(stderr).toEqual(["Herdr has no configuration, so its features are off in this session. Everything else in spider still works. Run /herdr-setup for setup and doctor commands.\n"]);
   noPersistentOffFooter();
 });
@@ -56,16 +58,21 @@ test.each([[true, undefined], [false, undefined], [true, 'auto'], [false, 'auto'
 test('a configured auto session gets one notice rather than an off footer, including its next session', async () => {
   await configured();
   const ctx = context(); mounted(); await start(ctx); await start({ ...ctx });
-  expect(notices).toEqual([{ message: "This session isn't running inside Herdr, so spider's Herdr features are off here. Everything else in spider still works.", level: 'warning' }]); noPersistentOffFooter();
-  session = 'second'; await start(ctx); expect(notices).toHaveLength(2); noPersistentOffFooter();
+  expect(notices).toEqual([]);
+  expect(loggedWarnings(session, 'herdr')).toEqual(["This session isn't running inside Herdr, so spider's Herdr features are off here. Everything else in spider still works."]); noPersistentOffFooter();
+  session = 'second'; await start(ctx); expect(loggedWarnings(session, 'herdr')).toHaveLength(1); noPersistentOffFooter();
 });
 
 test.each(['auto', true] as const)('a dead isolated core reports mode %s once per session', async enabled => {
   await configured(); await settings({ 'herdr.enabled': enabled }); vi.stubEnv('HC_TERMINAL_ID', 'fixture-terminal');
   expect(process.env.HC_SOCKET!.length).toBeLessThan(104);
   const ctx = context(); mounted(); await start(ctx); await start({ ...ctx });
-  expect(notices).toEqual([{ message: "Herdr stopped responding, so the sidebar and panes can't follow this session for now. Everything else in spider still works. Run /reload once Herdr is running again.", level: enabled === true ? 'error' : 'warning' }]);
-  session = 'second'; await start(ctx); expect(notices).toHaveLength(2); noPersistentOffFooter();
+  const message = "Herdr stopped responding, so the sidebar and panes can't follow this session for now. Everything else in spider still works. Run /reload once Herdr is running again.";
+  expect(notices).toEqual(enabled === true ? [{ message, level: 'error' }] : []);
+  expect(loggedWarnings(session, 'herdr')).toEqual(enabled === true ? [] : [message]);
+  session = 'second'; await start(ctx);
+  expect(notices).toHaveLength(enabled === true ? 2 : 0);
+  expect(loggedWarnings(session, 'herdr')).toEqual(enabled === true ? [] : [message]); noPersistentOffFooter();
 });
 
 test('explicit true that cannot activate reports one error without a persistent footer', async () => {
@@ -77,7 +84,7 @@ test('explicit true that cannot activate reports one error without a persistent 
 test('a malformed existing config gives one activation notice rather than repeated boundary errors', async () => {
   await writeFile(join(globalRoot, 'herdr/config.json'), '{broken');
   const ctx = context(); mounted(); await start(ctx); await start({ ...ctx });
-  expect(notices).toHaveLength(1); expect(notices[0].message).toContain('Herdr'); noPersistentOffFooter();
+  expect(notices).toEqual([]); expect(loggedWarnings(session, 'herdr')).toEqual([expect.stringContaining('Herdr')]); noPersistentOffFooter();
 });
 
 test('an absent configured path outside Herdr remains silent in auto mode', async () => {

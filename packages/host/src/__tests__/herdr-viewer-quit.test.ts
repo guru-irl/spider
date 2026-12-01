@@ -1,3 +1,4 @@
+import { installFixtureWarningFooter, loggedWarnings } from './fixtures/warning-log.js';
 import { withPiEvents, hostUnitPorts } from './fixtures/pi-events';
 import { accentFixtureTheme } from './fixtures/accent-theme';
 // SPDX-License-Identifier: MIT
@@ -71,6 +72,7 @@ async function fixture(failQuitDisposal: boolean) {
   const notices: string[] = [];
   const ctx = { cwd: h.directories.local, mode: 'tui', hasUI: true, isIdle: () => true, getContextUsage: () => undefined,
     ui: { theme: accentFixtureTheme(), notify(message: string) { notices.push(message); }, setWidget(name: string, factory: unknown) { if (name === 'spider-herdr-status' && typeof factory === 'function') factory({ terminal }); }, setFooter() {}, setStatus() {} }, sessionManager: manager };
+  installFixtureWarningFooter(ctx);
   const mounting = vi.spyOn(mountModule, 'mountHerdr').mockImplementation((api, options) => realMount(api, { ...options, packageRoot: h.root }));
   try { spiderExtension(withPiEvents(pi as never), hostUnitPorts); } finally { mounting.mockRestore(); }
   const emit = async (name: string, event = {}) => { for (const handler of [...hooks.get(name) ?? []]) await handler(event, ctx); };
@@ -130,8 +132,10 @@ async function quitCase(failQuitDisposal: boolean) {
     expect(viewerExited).toBe(false);
     input.write('do not deliver this draft\n'); await expect.poll(() => text).toContain('[refused]');
     expect(text).not.toContain('Owning session unavailable for 30 seconds.');
-    expect(f.notices.filter(message => message.startsWith("Spider's Herdr features hit a problem in this session."))).toHaveLength(failQuitDisposal ? 1 : 0);
-    expect(f.notices.join('\n')).not.toContain('Fixture endpoint cleanup failed');
+    expect(f.notices).toEqual([]);
+    const warnings = loggedWarnings(f.ctx.sessionManager.getSessionId(), 'herdr');
+    expect(warnings.filter(message => message.startsWith("Spider's Herdr features hit a problem in this session."))).toHaveLength(failQuitDisposal ? 1 : 0);
+    expect(warnings.join('\n')).not.toContain('Fixture endpoint cleanup failed');
   } finally { abort.abort(); await viewer; await subscription.dispose(); await f.close(); }
 }
 

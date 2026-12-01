@@ -1,6 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ExtensionAPI, ExtensionContext, ReadonlyFooterDataProvider, Theme } from "@earendil-works/pi-coding-agent";
-import type { Component, TUI } from "@earendil-works/pi-tui";
+import { Container, VStack, type Component, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { backgroundWarning, unseenWarnings } from "../../warnings/index.js";
 import { paths } from "@spider/db-core";
 import { controlConfig } from "../../control.js";
 import { UsageRuntime as RealUsageRuntime } from "../runtime.js";
@@ -30,13 +33,15 @@ function fixture(mode: ExtensionContext["mode"] = "tui") {
   const getEntries = vi.fn(() => [...entries]); const getBranch = vi.fn(() => entries.slice(0, 1));
   const registry = { getProvider: vi.fn(() => ({ auth: { oauth: { isSubscription: true } } })), isUsingOAuth: vi.fn(() => true) };
   const ctx = { mode, hasUI: mode === "tui" || mode === "rpc", cwd: paths.globalRoot, sessionManager: { getEntries, getBranch, getSessionFile: () => file, getSessionId: () => file }, ui: { setFooter, setWorkingVisible, setWidget: vi.fn(), notify: vi.fn() }, model: { id: "gpt-6.1-sol", provider: "github-copilot", contextWindow: 100000, reasoning: true }, modelRegistry: registry, getContextUsage: vi.fn(() => ({ percent: 25, tokens: 25000, contextWindow: 100000 })), thinkingLevel: "high" } as unknown as ExtensionContext;
-  const pi = { on: (name: string, handler: (event: unknown, ctx: ExtensionContext) => void) => {
+  const exec = vi.fn<ExtensionAPI["exec"]>().mockResolvedValue({ code: 0, stdout: "", stderr: "", truncated: false, killed: false });
+  const pi = { exec, on: (name: string, handler: (event: unknown, ctx: ExtensionContext) => void) => {
     if (!events.has(name)) events.set(name, new Set()); events.get(name)!.add(handler);
     return () => events.get(name)?.delete(handler);
   }, getSessionName: () => "fixture name", getThinkingLevel: () => "high" } as unknown as ExtensionAPI;
   let snapshot: UsageRuntimeSnapshot = { health: null, counter: null, reconciliation: null, backfill: "pending", errorCode: null };
   const runtime = { snapshot: () => snapshot, configure: vi.fn(), refresh: vi.fn() } as unknown as UsageRuntime;
-  return { pi, ctx, runtime, setFooter, setWorkingVisible, getEntries, getBranch, registry, unsubBranch, requestRender,
+  return { pi, ctx, runtime, setFooter, setWorkingVisible, getEntries, getBranch, registry, unsubBranch, requestRender, exec,
+    footer: () => footer!,
     append: (entry: unknown) => entries.push(entry), replace: (next: unknown[], nextFile = file) => { entries = next; file = nextFile; },
     counter: (creditsUsed: number, ts = Date.now(), resetDate = new Date(Date.UTC(new Date().getUTCFullYear(),new Date().getUTCMonth()+1,1)).toISOString().slice(0,10)) => { snapshot = { ...snapshot, counter: { availability: "available", role: "owner", lastAttemptAt: ts, lastSuccessAt: ts, nextPollAt: ts + 600000, snapshotAgeMs: 0, errorCode: null, notice: null, latest: { creditsUsed, entitlement: 100, ts, resetDate, raw: {} } } }; },
     month: (used:number|null, ago=0) => { const d=new Date(Date.now()); snapshot={...snapshot,monthUsed:used,monthPeriod:{start:Date.UTC(d.getUTCFullYear(),d.getUTCMonth()-ago,1),end:Date.UTC(d.getUTCFullYear(),d.getUTCMonth()+1-ago,1)}}; },
@@ -53,6 +58,49 @@ beforeEach(() => {
 afterEach(() => { mounted?.dispose(); mounted = undefined; vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.useRealTimers(); });
 function mount(f: ReturnType<typeof fixture>) { return mounted = mountUsage(f.pi, f.ctx, f.runtime, config); }
 describe("public usage footer mount", () => {
+  it.each(["disabled", "replaced", "not admitted"])("warns inline when the footer is %s", state => {
+    const f = fixture();
+    const id = `warning-footer-${state.replaceAll(" ", "-")}`;
+    f.replace([], id);
+    mounted = mountUsage(f.pi, f.ctx, f.runtime, { ...config, footer: state !== "disabled" }, () => state !== "not admitted");
+    if (state === "replaced") {
+      f.ctx.ui.setFooter(() => ({ render: () => ["Another extension"], invalidate() {} }));
+    }
+    backgroundWarning(f.ctx, "Connection unavailable", "herdr");
+    expect(f.ctx.ui.notify).toHaveBeenCalledExactlyOnceWith("Connection unavailable", "warning");
+    expect(unseenWarnings(id)).toBe(0);
+  });
+  it.each([true, false])("routes only the footer indicator to the opener, success=%s", async success => {
+    vi.stubEnv("HC_TERMINAL_ID", "");
+    const f = fixture();
+    const id = `warning-click-${success}`;
+    f.replace([], id); mount(f); f.render(80); f.requestRender.mockClear();
+    if (!success) f.exec.mockRejectedValue(new Error("No GUI"));
+    backgroundWarning(f.ctx, "Connection unavailable", "herdr");
+    expect(f.requestRender).toHaveBeenCalledOnce();
+    const container = new Container();
+    container.addChild(f.footer());
+    // Pi puts the footer container in its fullscreen dock's vertical stack.
+    const dock = new VStack([{ component: container }]);
+    const lines = dock.render(80);
+    const x = lines[0]!.indexOf("● 1 warning");
+    expect(x).toBeGreaterThan(0);
+    const event: TuiMouseEvent = { type: "click", button: "left", x, y: 0, screenX: x, screenY: 0,
+      width: 80, height: lines.length, shift: false, alt: false, ctrl: false };
+    expect(f.footer().handleMouse?.({ ...event, x: x - 1 })).toBeUndefined();
+    expect(f.footer().handleMouse?.({ ...event, x: x + "● 1 warning".length })).toBeUndefined();
+    expect(f.footer().handleMouse?.({ ...event, y: 1 })).toBeUndefined();
+    expect(f.footer().handleMouse?.({ ...event, shift: true })).toBeUndefined();
+    expect(f.exec).not.toHaveBeenCalled();
+    expect(dock.handleMouse(event)).toMatchObject({ handled: true });
+    const cwd = join(paths.globalRoot, "logs", "warnings"), file = join(cwd, `${id}.log`);
+    expect(f.exec).toHaveBeenCalledExactlyOnceWith(process.platform === "darwin" ? "open" : "xdg-open",
+      process.platform === "darwin" ? ["-t", file] : [file], { cwd, timeout: 5000 });
+    expect(f.render(80)[0]).not.toContain("1 warning");
+    await Promise.resolve();
+    if (success) expect(f.ctx.ui.notify).not.toHaveBeenCalled();
+    else expect(f.ctx.ui.notify).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(file), "info");
+  });
   it("sets AIC footer on parent TUI startup and keeps model/thinking at 40 columns", () => {
     const f = fixture(); mount(f);
     expect(f.render().join("\n")).toMatch(/AIC/g); expect(f.render().join("\n")).not.toMatch(/\$/);
@@ -198,7 +246,10 @@ describe("public usage footer mount", () => {
     const f = fixture(); mount(f); f.render();
     f.getEntries.mockImplementation(() => { throw new Error("fixture dependency failed"); });
     expect(() => vi.advanceTimersByTime(2000)).not.toThrow();
-    expect(f.ctx.ui.notify).toHaveBeenCalledExactlyOnceWith("[spider usage] footer tick failed; will retry", "warning");
+    expect(f.ctx.ui.notify).not.toHaveBeenCalled();
+    const file = join(paths.globalRoot, "logs", "warnings", "fixture-a.jsonl.log");
+    expect(readFileSync(file, "utf8").split("\n").filter(line => line.includes("[usage] [spider usage] footer tick failed; will retry"))).toHaveLength(1);
+    expect(f.render()[0]).toContain("1 warning");
     expect(warning).not.toHaveBeenCalled();
     expect(f.render()[1]).toMatch(/↑100 ↓10/);
     f.getEntries.mockImplementation(() => [assistant("a", 100), assistant("b", 200)]);

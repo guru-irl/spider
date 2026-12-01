@@ -1,3 +1,4 @@
+import { loggedWarnings } from './fixtures/warning-log.js';
 import { withPiEvents, hostUnitPorts } from './fixtures/pi-events';
 // Task 16 regression: booting the host extension must wire resources_discover to
 // contribute the superpowers baseline skills dir (replacing the Phase-0 no-op).
@@ -116,7 +117,7 @@ async function discoverWithPi(name: string, options: {
     expect(context?.isProjectTrusted()).toBe(piDecision);
     if (options.reload) await session.reload();
     return {
-      cwd, notices,
+      cwd, notices, warnings: loggedWarnings(session.sessionManager.getSessionId(), "skills"),
       hasProjectSkill: services.resourceLoader.getSkills().skills.some(skill => skill.name === "project-example"),
     };
   } finally { session.dispose(); }
@@ -141,9 +142,10 @@ describe("resources_discover", () => {
   });
 
   it("notifies once when it skips repository skills", async () => {
-    const { cwd, notices, hasProjectSkill } = await discoverWithPi("notice", { reload: true });
+    const { cwd, notices, warnings, hasProjectSkill } = await discoverWithPi("notice", { reload: true });
     expect(notices).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(cwd), "warning");
-    expect(notices.mock.calls[0][0]).toContain("/trust");
+    expect(notices.mock.calls[0]![0]).toContain("/trust");
+    expect(warnings).toEqual([]);
     expect(hasProjectSkill).toBe(false);
   });
 

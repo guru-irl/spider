@@ -29,6 +29,7 @@ import { contributeSkillPaths, projectSkillsDir } from "@spider/superpowers";
 import { reapOrphanRuns, pollPendingMessages } from "@spider/subagents";
 import { execEnforcement } from "./control";
 import type { HerdrToolGuard } from "@spider/herdr/ssh/register";
+import { backgroundWarning } from "./warnings/index.js";
 
 export interface PiLikeAPI {
   on(name: string, fn: (...args: unknown[]) => unknown): void;
@@ -87,7 +88,7 @@ function notifySkippedSkills(cwd: string, ctx: Partial<ExtensionContext> | undef
   sessions.add(sessionId);
   skippedSkillsNotices.set(manager, sessions);
   const notice = `Spider skipped repository skills in ${cwd}. Use Pi's /trust command to trust this folder.`;
-  if (ctx?.hasUI && ctx.ui?.notify) ctx.ui.notify(notice, "warning");
+  if (ctx?.hasUI && ctx.ui?.notify) backgroundWarning(ctx, notice, "skills");
   else console.warn(notice);
 }
 

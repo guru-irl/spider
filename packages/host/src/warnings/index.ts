@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { paths } from "@spider/db-core";
-import { scrubSecrets } from "@spider/memory";
+import { scrubSecrets } from "@spider/memory/scanner";
 import { EventEmitter } from "node:events";
 import { chmodSync, closeSync, constants, fchmodSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readSync, writeSync } from "node:fs";
 import { join } from "node:path";

@@ -1,5 +1,5 @@
 // packages/db-core/src/registry.ts
-import { accessSync, constants, mkdirSync, realpathSync, statSync, type Stats } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync, realpathSync, statSync, type Stats } from "node:fs";
 import { join, dirname } from "node:path";
 import { openDb, openDbReadOnly, assertTestDbPath, type Db } from "./db";
 import { migrate, SCHEMA_VERSION } from "./migrate";
@@ -70,8 +70,15 @@ export function openGlobal(): Db {
 }
 
 /** No create, migration, pragma, or checkpoint on snapshot reads. */
-export const openGlobalReadOnly = (): Db | undefined => openDbReadOnly(globalDbPath());
-export const openRoamingCatalogReadOnly = (): Db | undefined => openDbReadOnly(globalDbPath());
+function openRegistryReadOnly(): Db | undefined {
+  const path = globalDbPath();
+  assertTestDbPath(path);
+  // SQLite may reuse a descriptor from the shared writer.
+  if (existsSync(path)) accessSync(path, constants.R_OK);
+  return openDbReadOnly(path);
+}
+export const openGlobalReadOnly = (): Db | undefined => openRegistryReadOnly();
+export const openRoamingCatalogReadOnly = (): Db | undefined => openRegistryReadOnly();
 export const openRepoReadOnly = (repoKey: string): Db | undefined =>
   openDbReadOnly(join(repoKey, "spider", "repo.db"));
 export const openDbReadOnlyAt = (dbPath: string): Db | undefined => openDbReadOnly(dbPath);

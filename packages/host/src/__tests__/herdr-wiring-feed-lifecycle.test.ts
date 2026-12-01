@@ -70,7 +70,7 @@ it('publishes handoff after a spider-requested stop while admitted', async () =>
     intent.request({ shutdown() { calls++; requestedAtShutdown = intent.requested(); } });
     expect(calls).toBe(1);
     expect(requestedAtShutdown).toBe(true);
-    await f.mount.prepareSessionQuit();
+    await f.mount.prepareSessionQuit!();
     await f.emit('session_shutdown', { reason: 'quit' });
     expect(JSON.parse(await readFile(f.feedPath, 'utf8'))).toMatchObject({ lifecycle: 'closed', closeReason: 'handoff' });
     expect(f.errors).toEqual([]);
@@ -86,7 +86,7 @@ it('keeps the live feed and writer after a requested stop while frozen', async (
     const writer = JSON.parse(await readFile(writerPath, 'utf8'));
     admitted = false;
     // The host prepares quit before the mount's shutdown handler runs.
-    await f.mount.prepareSessionQuit();
+    await f.mount.prepareSessionQuit!();
     await f.emit('session_shutdown', { reason: 'quit' });
     const feed = JSON.parse(await readFile(f.feedPath, 'utf8'));
     expect(feed.lifecycle).toBe('live');

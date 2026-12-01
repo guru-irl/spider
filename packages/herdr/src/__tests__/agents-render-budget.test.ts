@@ -146,6 +146,58 @@ function fixture(version: SpacesAVersion, count: number, finished: number, prese
   };
 }
 
+for (const version of ['0.1.13', '0.1.16', '0.1.18'] as const) {
+  for (const presented of [false, true]) {
+    it(`${version} ${presented ? 'B' : 'A'}: updates space reading order without detaching children or pins`, async () => {
+      const h = fixture(version, 6, 1, presented);
+      try {
+        const { agents, panes, spaces } = h.state;
+        spaces[0].tabs = [{ id: 'tab0', index: 1 }, { id: 'tab4', index: 2 }, { id: 'tab5', index: 3 }];
+        for (let i = 0; i < 4; i++) agents[i].tab = panes[i].tab = 'tab0';
+        agents[5].pinned = true;
+        const childId = presented ? 'sub-run:s0:live0' : 'sub-live0';
+        if (presented) {
+          const rows = h.state.feeds.map(({ owner }: { owner: any }, i: number) => ({
+            sessionId: owner.sessionId, generation: owner.generation, owner, name: owner.name, status: 'working', updatedAt: 1,
+            target: { ...owner.terminal, createdMs: i + 1, identityLabels: {}, alias: null, machineId: null,
+              kind: 'session', sessionId: owner.sessionId, generation: owner.generation, homeEpoch: null,
+              runId: null, consoleId: null, name: owner.name, cwd: owner.cwd },
+            machineKey: 'core', unavailableReason: null, consoles: [],
+            children: [{ runId: `live${i}`, name: `Active ${i}`, status: 'running' }, { runId: `run${i}-0`, name: `Finished ${i}`, status: 'done' }],
+          })).reverse();
+          h.state.paneSnapshot = { version: 1, kind: 'snapshot', complete: true, omittedRows: 0, revision: 1,
+            machines: [], presentations: [], rows, targetFacts: {} };
+        }
+        await h.ready();
+        await h.send('sort-space');
+
+        const ids = (node: any): (string | undefined)[] => [node?.styles?.id?.[0], ...(node?.items ?? []).flatMap(ids)];
+        const visible = new Set(['pinned', 'sp-space', 'ag-t0', 'ag-t1', 'ag-t2', 'ag-t3', 'ag-t4', 'ag-t5', childId, 'finished-toggle-t0']);
+        const rows = () => ids(h.render()).filter((id): id is string => id !== undefined && visible.has(id));
+        const refresh = async (change: () => void) => {
+          await h.flush();
+          const before = h.notifications;
+          change(); h.render(); await h.flush();
+          return h.notifications - before;
+        };
+        expect.soft(rows()).toEqual(['pinned', 'ag-t5', 'sp-space', 'ag-t0', childId, 'finished-toggle-t0', 'ag-t1', 'ag-t2', 'ag-t3', 'ag-t4']);
+
+        expect.soft(await refresh(() => {
+          for (let i = 0; i < 4; i++) panes[i].rect = { left: i < 2 ? 0 : 0.5, top: i % 2 ? 0.5 : 0, width: 0.5, height: 0.5 };
+        })).toBe(1);
+        expect.soft(rows()).toEqual(['pinned', 'ag-t5', 'sp-space', 'ag-t0', childId, 'finished-toggle-t0', 'ag-t2', 'ag-t1', 'ag-t3', 'ag-t4']);
+
+        expect.soft(await refresh(() => { panes[1].scroll = { total: 24, offset: 1, len: 20, from_bottom: 3 }; })).toBe(0);
+        expect.soft(await refresh(() => {
+          spaces[0].tabs[0].index = 2;
+          spaces[0].tabs[1].index = 1;
+        })).toBe(1);
+        expect(rows()).toEqual(['pinned', 'ag-t5', 'sp-space', 'ag-t4', 'ag-t0', childId, 'finished-toggle-t0', 'ag-t2', 'ag-t1', 'ag-t3']);
+      } finally { await h.view.close(); }
+    });
+  }
+}
+
 it('keeps one move row in the composed sidebar when the terminal exits or the sidebar narrows', async () => {
   const h = fixture('0.1.18', 1, 0, true), now = Date.now();
   try {

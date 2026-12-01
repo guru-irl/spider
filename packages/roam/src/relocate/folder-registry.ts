@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Gurupungav Narayanan
+import { constants, lstatSync, realpathSync } from 'node:fs';
+import { lstat, mkdir, open, readdir, realpath, type FileHandle } from 'node:fs/promises';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { hash, readPrivateJson, withProcessLock, writePrivateJson } from '@spider/herdr/sessions/registry';
+import type { MachineId, StoreKey } from '@spider/db-core/roam/types';
+import type { RelocateId, SessionId } from './types.js';
+import { foldName, MoveRefusal, parseLogicalPath, type FolderIdentity, type LogicalPath } from './logical-path.js';
+import { withPolicyWrite, type MovePolicyV1, type OverrideMatch } from './move-policy.js';
+
+export type MoveStores = readonly [Extract<StoreKey, `worktree:${string}:${string}`>, Extract<StoreKey, `repo:${string}`>];
+export type NativeOrigin = { machineId: MachineId; folder: FolderIdentity; file: string };
+export type MoveTargetRequest = { moveId: RelocateId; sessionId: SessionId; sourceMachine: MachineId; expectedEpoch: number; logicalPath: LogicalPath; stores: MoveStores; verifiedHubProject?: LogicalPath };
+type RecordState = { version: 1; box: string; path: string; moveId: string; sessionId: string; stores: MoveStores; createdAt: string; state: 'reserved' | 'proven' | 'retired'; dev?: string; ino?: string; retired: RecordState[] };
+const refusal = (code: string, path: string) => new MoveRefusal(code, `Cannot prove the folder ${path}. No workspace files were changed.`);
+const folded = foldName;
+const below = (p: string, parent: string) => { const r = relative(parent, p); return r !== '' && r !== '..' && !r.startsWith(`..${sep}`) && !isAbsolute(r); };
+const matches = (rule: OverrideMatch, req: MoveTargetRequest) => 'repoKey' in rule ? req.stores[1] === `repo:${rule.repoKey}` : !!req.verifiedHubProject && rule.hubAnchor.every((x, i) => req.verifiedHubProject![i] === x);
+function sameStores(a: readonly string[], b: readonly string[]): boolean { return a.length === 2 && a[0] === b[0] && a[1] === b[1]; }
+function isMissing(error: unknown): boolean { return (error as NodeJS.ErrnoException).code === 'ENOENT'; }
+function validateRecord(value: unknown, box: string, path: string): RecordState | null {
+  if (value === null) return null;
+  if (!value || typeof value !== 'object') throw refusal('destination-folder-exists', path);
+  const r = value as RecordState;
+  if (r.version !== 1 || r.box !== box || r.path !== path || !['reserved', 'proven'].includes(r.state) || typeof r.moveId !== 'string' || !r.moveId || typeof r.sessionId !== 'string' || !r.sessionId || typeof r.createdAt !== 'string' || !Array.isArray(r.stores) || r.stores.length !== 2 || !Array.isArray(r.retired) || (r.state === 'proven' && (!/^(0|[1-9][0-9]*)$/.test(r.dev ?? '') || !/^[1-9][0-9]*$/.test(r.ino ?? '')))) throw refusal('destination-folder-exists', path);
+  return r;
+}
+async function pinnedParent(parent: FolderIdentity): Promise<{ handle: FileHandle; handles: FileHandle[] }> {
+  const handles: FileHandle[] = [];
+  try {
+    let h = await open('/', constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW); handles.push(h);
+    for (const component of parent.path.split('/').filter(Boolean)) {
+      h = await open(`/proc/self/fd/${h.fd}/${component}`, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW); handles.push(h);
+    }
+    const st = await h.stat({ bigint: true });
+    if (!st.isDirectory() || String(st.dev) !== parent.dev || String(st.ino) !== parent.ino) throw refusal('destination-parent-missing', parent.path);
+    await recheckParent(parent, h);
+    return { handle: h, handles };
+  } catch (error) {
+    await Promise.all(handles.map(h => h.close()));
+    if (error instanceof MoveRefusal) throw error;
+    throw refusal('destination-parent-missing', parent.path);
+  }
+}
+async function recheckParent(parent: FolderIdentity, handle: FileHandle): Promise<void> {
+  try {
+    const st = await handle.stat({ bigint: true }); const named = await lstat(parent.path, { bigint: true });
+    if (!named.isDirectory() || named.isSymbolicLink() || await realpath(parent.path) !== parent.path || String(st.dev) !== parent.dev || String(st.ino) !== parent.ino || named.dev !== st.dev || named.ino !== st.ino) throw new Error('changed parent');
+  } catch { throw refusal('destination-parent-missing', parent.path); }
+}
+async function leafStat(path: string) {
+  try { return await lstat(path, { bigint: true }); } catch (error) { if (isMissing(error)) return null; throw error; }
+}
+async function withPinnedLeaf<T>(descriptorPath: string, expected: NonNullable<Awaited<ReturnType<typeof leafStat>>>, target: string, run: () => Promise<T>): Promise<T> {
+  let leaf: FileHandle;
+  try { leaf = await open(descriptorPath, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW); }
+  catch { throw refusal('destination-folder-exists', target); }
+  try {
+    const pinned = await leaf.stat({ bigint: true }); const named = await leafStat(descriptorPath);
+    if (!named || !named.isDirectory() || named.isSymbolicLink() || pinned.dev !== expected.dev || pinned.ino !== expected.ino || named.dev !== expected.dev || named.ino !== expected.ino) throw refusal('destination-folder-exists', target);
+    return await run();
+  } finally { await leaf.close(); }
+}
+async function assertNoSimilar(handle: FileHandle, name: string, target: string): Promise<void> {
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  for (const raw of await readdir(`/proc/self/fd/${handle.fd}`, { encoding: 'buffer' })) {
+    let entry: string;
+    try { entry = decoder.decode(raw); } catch { throw refusal('destination-folder-similar', target); }
+    if (entry !== name && folded(entry) === folded(name)) throw refusal('destination-folder-similar', target);
+  }
+}
+export async function claimMoveFolder(input: { root: string; box: MachineId; home: string; request: MoveTargetRequest; policy: MovePolicyV1 }): Promise<FolderIdentity> {
+  const { root, box, request, policy } = input;
+  const logical = parseLogicalPath(request.logicalPath);
+  if (!box || !request.moveId || !request.sessionId || !Array.isArray(request.stores) || !/^worktree:[^:]+:[^:]+$/.test(request.stores[0]) || !/^repo:[^:]+$/.test(request.stores[1]) || request.stores[0].split(':')[1] !== request.stores[1].slice(5)) throw refusal('store-link-conflict', input.home);
+  if (policy.overrides.some(r => matches(r.match, request)) || policy.requireOverride.some(r => matches(r, request))) throw refusal('destination-override-required', input.home);
+  const home = await realpath(input.home); const target = join(home, ...logical);
+  const parents = policy.approvedParents.filter(p => below(target, p.path)).sort((a, b) => b.path.length - a.path.length);
+  const parent = parents[0];
+  if (!parent || !below(parent.path, home)) throw refusal('destination-parent-missing', target);
+  const pieces = relative(parent.path, target).split(sep);
+  if (pieces.length !== 1) throw refusal('destination-parent-missing', target);
+  if (!new RegExp(`^(?:${parent.namePattern})$`, 'u').test(pieces[0])) throw refusal('destination-name-unsafe', target);
+  const foldedTarget = folded(target);
+  if (policy.protectedEntries.some(p => foldedTarget === folded(p) || below(foldedTarget, folded(p)))) throw refusal('destination-folder-exists', target);
+  for (const dir of [root, join(root, 'roam')]) {
+    try { const st = await lstat(dir); if (!st.isDirectory() || st.isSymbolicLink() || st.uid !== process.getuid!() || (st.mode & 0o077) !== 0 || await realpath(dir) !== resolve(dir)) throw new Error(); }
+    catch { throw refusal('destination-policy-missing', dir); }
+  }
+  const recordFile = join(root, 'roam', 'move-folders', `${hash(`${box}\0${target}`)}.json`);
+  return withProcessLock(join(root, 'roam', 'move-folder-locks'), `${box}\0${target}`, async () => {
+    const { handle, handles } = await pinnedParent(parent);
+    try {
+      return await withPolicyWrite(policy, 0n, parent.path, async () => {
+        await recheckParent(parent, handle); await assertNoSimilar(handle, pieces[0], target);
+        const descriptorPath = `/proc/self/fd/${handle.fd}/${pieces[0]}`;
+        let st = await leafStat(descriptorPath);
+        const old = validateRecord(await readPrivateJson(recordFile), box, target);
+        if (old && !sameStores(old.stores, request.stores)) throw refusal('store-link-conflict', target);
+        if (st) {
+          if (!old || old.state !== 'proven' || !st.isDirectory() || st.isSymbolicLink() || String(st.dev) !== old.dev || String(st.ino) !== old.ino || String(st.dev) !== parent.dev) throw refusal('destination-folder-exists', target);
+          return await withPinnedLeaf(descriptorPath, st, target, async () => {
+            await recheckParent(parent, handle);
+            return { path: target, dev: old.dev!, ino: old.ino! };
+          });
+        }
+        const retired = old?.retired ?? [];
+        if (old?.state === 'proven') retired.push({ ...old, state: 'retired', retired: [] });
+        const record: RecordState = { version: 1, box, path: target, moveId: request.moveId, sessionId: request.sessionId, stores: request.stores, createdAt: new Date().toISOString(), state: 'reserved', retired };
+        await writePrivateJson(recordFile, record);
+        await recheckParent(parent, handle); await assertNoSimilar(handle, pieces[0], target);
+        try { await mkdir(descriptorPath, { mode: 0o700 }); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw refusal('destination-folder-exists', target); throw error; }
+        const recheckCreatedParent = async () => {
+          try { await recheckParent(parent, handle); }
+          catch { throw new MoveRefusal('destination-parent-missing', `The parent folder ${parent.path} could not be verified after creating ${target}. An empty folder may remain under the moved parent. No workspace files were changed.`); }
+        };
+        await recheckCreatedParent();
+        st = await leafStat(descriptorPath);
+        // An identical empty 0700 replacement by a same-account process is
+        // outside this guarantee: it already controls the account's files.
+        if (!st || !st.isDirectory() || st.isSymbolicLink() || String(st.dev) !== parent.dev || typeof process.getuid !== 'function' || st.uid !== BigInt(process.getuid()) || (st.mode & 0o7777n) !== 0o700n || st.ino === 0n) throw refusal('destination-folder-exists', target);
+        let entries: Buffer[];
+        try { entries = await readdir(descriptorPath, { encoding: 'buffer' }); }
+        catch { throw refusal('destination-folder-exists', target); }
+        if (entries.length !== 0) throw refusal('destination-folder-exists', target);
+        const result = { path: target, dev: String(st.dev), ino: String(st.ino) };
+        return await withPinnedLeaf(descriptorPath, st, target, async () => {
+          await recheckCreatedParent();
+          await writePrivateJson(recordFile, { ...record, state: 'proven', dev: result.dev, ino: result.ino });
+          return result;
+        });
+      });
+    } finally { await Promise.all(handles.reverse().map(h => h.close())); }
+  }, { reclaimReusedOwner: true });
+}
+export function verifyNativeReturn(origin: NativeOrigin): FolderIdentity {
+  const folder = origin.folder;
+  try {
+    const st = lstatSync(folder.path, { bigint: true });
+    if (!isAbsolute(folder.path) || resolve(folder.path) !== folder.path || realpathSync(folder.path) !== folder.path || !st.isDirectory() || st.isSymbolicLink() || String(st.dev) !== folder.dev || String(st.ino) !== folder.ino || st.ino === 0n) throw new Error('changed folder');
+    return { ...folder };
+  } catch { throw refusal('return-folder-missing', folder.path); }
+}

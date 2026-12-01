@@ -346,6 +346,7 @@
       "packages/host/src/__tests__/herdr-pane-endpoint.test.ts",
       "packages/host/src/__tests__/herdr-pane-installation.test.ts",
       "packages/host/src/__tests__/herdr-pane-source-setup.test.ts",
+      "packages/host/src/__tests__/herdr-pi-scripts.test.ts",
       "packages/host/src/__tests__/herdr-presence.test.ts",
       "packages/host/src/__tests__/herdr-remote-file.test.ts",
       "packages/host/src/__tests__/herdr-runtime-seed.testutil.ts",

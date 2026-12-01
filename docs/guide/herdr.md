@@ -25,7 +25,7 @@ Setup also writes `hc` templates that start visible worker, reviewer, and watche
 ## Requirements
 
 - Node.js `>=22.19.0` on the local machine, and Node.js `>=22.18.0` on every remote machine you use with `on`.
-- Use the pi version pinned in the root [`package.json`](../../package.json) for your Spider build. Roaming enrollment and upgrades install that exact version on the box.
+- On the hub, use pi `1.2.0` or later. Roaming enrollment and upgrades install the exact pi version pinned in the root [`package.json`](../../package.json) on the box.
 - `hc` `0.1.16` and `0.1.17`, with `herdr-app` `0.1.12`, `0.1.13`, `0.1.16`, or `0.1.18`. Setup verifies the complete built-in mod sources against that release's inventory. A matching version string alone does not admit an edited or relabelled app.
 - macOS or Linux. A Linux machine reached from macOS is supported. On other platforms, the doctor reports a failure instead of falling back to local execution.
 
@@ -35,7 +35,7 @@ Herdr 0.1.12 changes its mod API to string-only target ids and `watch()` root-pa
 
 Each remote machine must already be configured in `hc`. Spider validates machines but never adds or restarts them. To use a Node binary that is not on the remote `PATH`, set `nodePath` for that machine.
 
-Before running `spider roam upgrade <machine>`, disable roaming on the box and close its running pi sessions. The upgrade replaces pi in place under the box's npm prefix. It does not restart running agents or restore the old pi if a later check fails. After a successful upgrade, run the enable command that Spider prints.
+To update an enrolled box, follow [Upgrade a box](roaming.md#upgrade-a-box).
 
 ## Turn the integration on or off
 

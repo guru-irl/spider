@@ -58,6 +58,7 @@
     "packages/herdr/assets/look/spaces-a-sidebar/agents-mod.json",
     "packages/herdr/assets/agents/grouping.js",
     "packages/herdr/assets/agents/connections.js",
+    "packages/herdr/assets/agents/quick-exit.js",
     "packages/herdr/assets/agents/console-groups.js",
     "packages/herdr/assets/shared/navigation.js",
     "packages/herdr/assets/shared/presentations.js",

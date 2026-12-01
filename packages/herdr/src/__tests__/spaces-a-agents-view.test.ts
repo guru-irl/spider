@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import * as children from '../../assets/agents/children.js';
+import * as quickExit from '../../assets/agents/quick-exit.js';
 import emptyRunName from './fixtures/empty-run-name.json' with { type: 'json' };
 import * as look from '../../assets/shared/look.js';
 import * as feed from '../../assets/shared/feed.js';
@@ -132,7 +133,7 @@ function fixture(version: SpacesAVersion, options: { presented?: boolean; checki
   if (options.clipboard === false) delete cx.write_to_clipboard;
   const props = { modId: 'spider-agents', localMachineName: 'desk-fixture', labelContract: HerdrLabelContract, retention: { completedHours: 24, completedRows: 50 }, machines: [{ name: 'box-5.invalid' }], nodePath: 'node', cliPath: 'cli', paneServiceConfigured: options.paneServiceConfigured, feedRoot: options.feedRoot ? '/fixture/feeds' : undefined, sortMenu: options.sortMenu ?? false };
   const host = {
-    ...children, ...look, ...feed, ...grouping, ...connections, ...consoleGroups, ...navigation, ...paneServiceState, ...moves, describeOpenFailure,
+    ...children, ...quickExit, ...look, ...feed, ...grouping, ...connections, ...consoleGroups, ...navigation, ...paneServiceState, ...moves, describeOpenFailure,
     createFeedReader: () => ({ read: async () => ({ feeds: [], errors: [] }), close: async () => { readerClosed++; } }),
     View: class {}, div: () => element(), h_flex: () => element(), v_flex: () => element(), image: () => element(), svg: (path: string) => element(path),
     Scrollbar: { vertical: () => element() }, gpuiBase: {}, TextView: { html: (id: string, value: string) => element(undefined, textViewMethods).id(id).child(value) },
@@ -380,8 +381,8 @@ function exitFixture(version: SpacesAVersion = '0.1.18') {
       await test.waitForWatches(watchNumber + 1);
       await microtasks();
     },
-    async reply(rows: typeof snapshot.rows, presentations: typeof snapshot.presentations) {
-      snapshot = { ...snapshot, rows, presentations };
+    async reply(rows: typeof snapshot.rows, presentations: typeof snapshot.presentations, complete = true) {
+      snapshot = { ...snapshot, rows, presentations, complete };
       clock.mockReturnValue(Date.now() + 6000);
       await test.view.reloadSpiderFeeds(); await microtasks(); test.flushTasks();
     },
@@ -414,10 +415,10 @@ it('retains the hide through a stale binding and stale native status, then forge
     await h.change(exitPath); h.test.flushTasks();
     await h.reply([], [h.binding]);
     expect.soft(texts(h.test.view.render(h.test.cx))).not.toContain('Quitting agent');
-    await h.reply([], []);
+    await h.reply([], [], false);
     expect.soft(byId(h.test.view.render(h.test.cx), 'ag-local')).toBeUndefined();
     h.test.nativeAgents[1]!.seq++;
-    await h.reply([], []);
+    await h.reply([], [], false);
     expect.soft(byId(h.test.view.render(h.test.cx), 'ag-local')).toBeDefined();
     await h.reply([h.row], [h.binding]);
     expect(texts(h.test.view.render(h.test.cx))).toContain('Quitting agent');

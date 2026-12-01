@@ -43,7 +43,8 @@ export interface SessionEndpointPorts {
   moveJob?(jobId: JobId, viewer: TerminalAddress, destination: Exclude<IpcMoveDestination, { kind: 'hide' }>): TerminalAddress | null | Promise<TerminalAddress | null>;
 }
 type HandoffReason = 'disposed' | 'wrong-generation';
-export interface SessionEndpoint extends Disposable { descriptor: IpcDescriptor; dispose(reason?: HandoffReason): void | Promise<void> }
+type DisposalReason = HandoffReason | 'quit';
+export interface SessionEndpoint extends Disposable { descriptor: IpcDescriptor; dispose(reason?: DisposalReason): void | Promise<void> }
 const errorCodes: readonly IpcErrorCode[] = ['wrong-generation', 'unauthorized', 'unknown-op', 'too-large', 'not-found', 'unavailable', 'status-instance-unavailable', 'refused'];
 export async function startSessionEndpoint(owner: Owner, ports: SessionEndpointPorts, root: string = join(paths.globalRoot, 'herdr'), completedHours: number = 24): Promise<SessionEndpoint> {
   if (process.platform === 'win32') throw feedError('ipc-platform-unsupported');
@@ -291,13 +292,15 @@ export async function startSessionEndpoint(owner: Owner, ports: SessionEndpointP
   } catch (error) { server.close(); await rm(capabilityFile, { force: true }); await writer.dispose(); throw error; }
   const fileIdentity = await lstat(capabilityFile);
   let disposal: Promise<void> | undefined;
-  return { descriptor: { version: 1, sessionId, generation, address, capabilityFile }, dispose(reason: HandoffReason = 'disposed') {
+  return { descriptor: { version: 1, sessionId, generation, address, capabilityFile }, dispose(reason: DisposalReason = 'disposed') {
     return disposal ??= (async () => {
       disposed = true;
-      for (const [socket, shutdown] of sockets) { shutdown(reason); const timer = setTimeout(() => socket.destroy(), 100); timer.unref(); socket.once('close', () => clearTimeout(timer)); }
+      const handoff = reason === 'quit' ? 'disposed' : reason;
+      for (const [socket, shutdown] of sockets) { shutdown(handoff); const timer = setTimeout(() => socket.destroy(), 100); timer.unref(); socket.once('close', () => clearTimeout(timer)); }
       await new Promise<void>(resolve => server.close(() => resolve()));
       await Promise.all([...releases]);
-      await writer.dispose();
+      // Keep proof of the writer's identity if quit ends before the final feed.
+      if (reason !== 'quit') await writer.dispose();
       try { const info = await lstat(capabilityFile); if (!info.isSymbolicLink() && info.ino === fileIdentity.ino && info.dev === fileIdentity.dev) await rm(capabilityFile); }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
     })();

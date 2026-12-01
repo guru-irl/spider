@@ -6,11 +6,13 @@ import { dirname, join, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { scratchDbPath } from "@spider/db-core/testutil";
 import type { Segment } from "@spider/db-core/roam/types";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import type { SessionInstallPorts } from "../session-file";
 import { openJournal } from "../journal";
 import { DEFAULT_LIMITS } from "../contracts";
 import { stageArtifact } from "../artifacts";
 import { openOutgoingStaging } from "../staging";
-import { inspectSession, installSession, stageSession, verifyFrozenSession } from "../session-file";
+import { arrivalNoteBytes, finalizeArrivalNote, inspectSession, installSession, stageSession, verifyFrozenSession } from "../session-file";
 
 const fault = vi.hoisted(() => ({ diskFull: false, markerPartial: false, markerWrote: false,
   descriptors: new Map<number, string>(), observe: null as null | ((kind: string, path: string) => void) }));
@@ -75,9 +77,9 @@ function fixture(parentSession?: string) {
   writeFileSync(file, line(header) + history, { mode: 0o600 });
   return { root, cwd, mappedCwd, file, header, history };
 }
-function journal(root: string) {
+function journal(root: string, moveId = segment.moveId) {
   const result = openJournal(join(root, "journal.db"));
-  result.begin({ id: segment.moveId, machineId: machineA, expectedEpoch: 1, kind: "move", args: {} });
+  result.begin({ id: moveId, machineId: machineA, expectedEpoch: 1, kind: "move", args: {} });
   return result;
 }
 const withBothLocks = async <T>(_id: string, fn: () => Promise<T>): Promise<T> => fn();
@@ -87,13 +89,13 @@ interface QueuedLocks {
   held(): boolean;
   events: Array<{ name: string; held: boolean }>;
 }
-function queuedLocks(): QueuedLocks {
+function queuedLocks(expectedId = sessionId): QueuedLocks {
   let held = false;
   const events: QueuedLocks["events"] = [], waiters: Array<() => void> = [];
   return {
     events, held: () => held,
     async withBothLocks<T>(id: string, fn: () => Promise<T>): Promise<T> {
-      if (held || id !== sessionId) throw new Error("lock unavailable");
+      if (held || id !== expectedId) throw new Error("lock unavailable");
       held = true; events.push({ name: "acquired", held });
       try { return await fn(); }
       finally {
@@ -595,6 +597,240 @@ it("install rejects a forged history digest even when no destination exists", as
   const forged = { ...staged, size: Buffer.byteLength(changed), sha256: digest(changed) };
   await expect(installSession(forged, target, { journal: journal(f.root), withBothLocks, ownership: async () => ({ kind: "absent" }) })).rejects.toThrow();
   expect(existsSync(target)).toBe(false);
+}, 5000);
+
+type ArrivalInput = Parameters<typeof finalizeArrivalNote>[0];
+const finishArrival = finalizeArrivalNote;
+const countArrival = arrivalNoteBytes;
+
+async function arrivalFixture(options: { session?: string; move?: string; epoch?: number; leaf?: string } = {}) {
+  const f = fixture("/origin/parent.jsonl");
+  const id = options.session ?? sessionId, moveId = options.move ?? segment.moveId, leaf = options.leaf ?? "selected";
+  const header = { ...f.header, id };
+  if (id !== sessionId || leaf !== "selected") {
+    const history = line(entry("root", null)) + line(entry(leaf, "root")) + line(entry("later", "root"));
+    writeFileSync(f.file, line(header) + history);
+  }
+  const sourceBytes = readFileSync(f.file);
+  const sourceBody = sourceBytes.subarray(sourceBytes.indexOf(10) + 1);
+  const source = await inspectSession(f.file, id, leaf);
+  const staged = await stageSession({ source, destinationCwd: f.mappedCwd, destinationParent: null,
+    segment: { ...segment, moveId }, preserveBody: true }, join(f.root, "staging"));
+  const target = join(f.root, "destination", "session.jsonl"), locks = queuedLocks(id);
+  const ports: SessionInstallPorts = { journal: journal(f.root, moveId), withBothLocks: locks.withBothLocks,
+    ownership: async () => ({ kind: "absent" }), preserveBody: true };
+  await installSession(staged, target, ports);
+  locks.events.length = 0;
+  const input: ArrivalInput = { manifest: staged, file: target, cwd: f.mappedCwd, moveId, sessionId: id,
+    epoch: options.epoch ?? 3, timestamp: stamp, text: "Moved to the box. Snow ☃, quote \" and newline\nfollow." };
+  return { ...f, header, sourceBody, staged, target, locks, ports, input };
+}
+
+it("finalizes exactly one arrival entry after a lost reply", async () => {
+  const f = await arrivalFixture();
+  const before = readFileSync(f.target);
+  const bodyBeforeNote = before.subarray(before.indexOf(10) + 1);
+  expect(bodyBeforeNote.equals(f.sourceBody)).toBe(true);
+  expect(JSON.parse(lines(f.target)[0])).toEqual({ ...f.header, cwd: f.mappedCwd });
+  const turnCountBefore = SessionManager.open(f.target).getEntries().filter(item => item.type === "message").length;
+  await finishArrival(f.input, f.ports);
+  await finishArrival(f.input, f.ports);
+  const after = readFileSync(f.target);
+  const entries = lines(f.target).slice(1).map(text => JSON.parse(text));
+  const customEntries = entries.filter(item => item.type === "custom_message" && item.customType === "spider-roam-arrival");
+  expect(customEntries).toHaveLength(1);
+  expect(customEntries[0]).toMatchObject({ parentId: "selected", content: f.input.text, display: true,
+    timestamp: f.input.timestamp, details: { moveId: f.input.moveId, sessionId, epoch: f.input.epoch } });
+  expect(after.subarray(0, before.length).equals(before)).toBe(true);
+  const reopened = SessionManager.open(f.target);
+  const turnCountAfter = reopened.getEntries().filter(item => item.type === "message").length;
+  expect(turnCountAfter).toBe(turnCountBefore);
+  expect(reopened.getLeafId()).toBe(customEntries[0].id);
+  expect(reopened.getBranch().map(item => item.id)).toEqual(["root", "selected", customEntries[0].id]);
+  expect(reopened.buildSessionContext().messages).toContainEqual(expect.objectContaining({
+    role: "custom", customType: "spider-roam-arrival", content: f.input.text,
+  }));
+  expect(countArrival({ ...f.input, leaf: f.staged.leaf })).toBe(after.length - before.length);
+}, 5000);
+
+it("rejects divergent installed bytes before finalizing an arrival", async () => {
+  const f = await arrivalFixture();
+  const before = readFileSync(f.target, "utf8");
+  const divergent = before.replace('"content":"root"', '"content":"ROOT"');
+  expect(divergent).not.toBe(before);
+  writeFileSync(f.target, divergent);
+  await expect(finishArrival(f.input, f.ports)).rejects.toThrow();
+  expect(readFileSync(f.target, "utf8")).toBe(divergent);
+}, 5000);
+
+it("rejects an unrelated entry with the same arrival identity", async () => {
+  const f = await arrivalFixture(), before = readFileSync(f.target);
+  await finishArrival(f.input, f.ports);
+  const note = lines(f.target).slice(1).map(text => JSON.parse(text))
+    .find(item => item.type === "custom_message" && item.customType === "spider-roam-arrival");
+  expect(note).toBeDefined();
+  const unrelated = entry(note.id, f.staged.leaf, "unrelated message");
+  const changed = Buffer.concat([before, Buffer.from(line(unrelated))]);
+  writeFileSync(f.target, changed);
+  await expect(finishArrival(f.input, f.ports)).rejects.toThrow();
+  expect(readFileSync(f.target)).toEqual(changed);
+
+  // Even a frozen input that already contains the identity cannot reuse it.
+  const prior = await inspectSession(f.target, sessionId, f.staged.leaf);
+  const conflicting = { ...f.input, manifest: { ...prior, artifactId: f.input.moveId } };
+  await expect(finishArrival(conflicting, f.ports)).rejects.toThrow();
+  expect(readFileSync(f.target)).toEqual(changed);
+}, 5000);
+
+it("budgets the serialized arrival bytes at the exact session limit", async () => {
+  const f = await arrivalFixture(), before = readFileSync(f.target);
+  const noteBytes = countArrival({ ...f.input, leaf: f.staged.leaf });
+  const limits = { ...DEFAULT_LIMITS, sessionBytes: before.length + noteBytes - 1 }, writes: string[] = [];
+  fault.observe = (kind, path) => { if (kind === "write" && path.startsWith(dirname(f.target) + sep)) writes.push(path); };
+  await expect(finishArrival(f.input, { ...f.ports, limits })).rejects.toThrow();
+  expect(writes).toEqual([]);
+  expect(readFileSync(f.target)).toEqual(before);
+  fault.observe = null;
+  await finishArrival(f.input, { ...f.ports, limits: { ...limits, sessionBytes: before.length + noteBytes } });
+  const after = readFileSync(f.target);
+  expect(after.length - before.length).toBe(noteBytes);
+  expect(after.subarray(0, before.length)).toEqual(before);
+}, 5000);
+
+it("counts arrival bytes for the actual selected leaf", async () => {
+  const counts: number[] = [];
+  for (const leaf of ["x", 'quote"\\☃', "a".repeat(36)]) {
+    const f = await arrivalFixture({ leaf }), before = readFileSync(f.target);
+    const predicted = countArrival({ ...f.input, leaf });
+    await finishArrival(f.input, f.ports);
+    const after = readFileSync(f.target), note = JSON.parse(lines(f.target).at(-1)!);
+    expect(note.parentId).toBe(leaf);
+    expect(after.length - before.length).toBe(predicted);
+    counts.push(predicted);
+  }
+  expect(new Set(counts).size).toBe(3);
+}, 10_000);
+
+it("binds the arrival identity to the move, session, and committed epoch", async () => {
+  const fixtures = [await arrivalFixture(), await arrivalFixture(), await arrivalFixture({ move: "move-2" }),
+    await arrivalFixture({ session: "session-2" }), await arrivalFixture({ epoch: 4 })];
+  const ids: string[] = [];
+  for (const f of fixtures) {
+    await finishArrival(f.input, f.ports);
+    ids.push(JSON.parse(lines(f.target).at(-1)!).id);
+  }
+  expect(ids[0]).toBe(ids[1]);
+  expect(new Set([ids[0], ...ids.slice(2)]).size).toBe(4);
+}, 10_000);
+
+it("rejects changed arrival bytes and changed saved values on retry", async () => {
+  const f = await arrivalFixture();
+  await finishArrival(f.input, f.ports);
+  const completed = readFileSync(f.target);
+  for (const input of [{ ...f.input, text: "a different note" },
+    { ...f.input, timestamp: "2026-01-02T03:04:06.000Z" }, { ...f.input, epoch: 4 }]) {
+    await expect(finishArrival(input, f.ports)).rejects.toThrow();
+    expect(readFileSync(f.target)).toEqual(completed);
+  }
+  const tampered = completed.toString("utf8").replace("Moved to the box", "MOved to the box");
+  expect(Buffer.byteLength(tampered)).toBe(completed.length);
+  expect(tampered).not.toBe(completed.toString("utf8"));
+  writeFileSync(f.target, tampered);
+  await expect(finishArrival(f.input, f.ports)).rejects.toThrow();
+  expect(readFileSync(f.target, "utf8")).toBe(tampered);
+}, 5000);
+
+it("keeps installed bytes when arrival publication is interrupted", async () => {
+  const f = await arrivalFixture(), before = readFileSync(f.target);
+  let writes = 0;
+  fault.observe = (kind, path) => {
+    if (kind === "write" && path.startsWith(dirname(f.target) + sep) && ++writes === 2) {
+      throw new Error("interrupted arrival write");
+    }
+  };
+  await expect(finishArrival(f.input, f.ports)).rejects.toThrow("interrupted arrival write");
+  fault.observe = null;
+  expect(writes).toBe(2);
+  expect(readFileSync(f.target)).toEqual(before);
+  expect(readdirSync(dirname(f.target))).toEqual(["session.jsonl"]);
+  await finishArrival(f.input, f.ports);
+  const notes = lines(f.target).slice(1).map(text => JSON.parse(text))
+    .filter(item => item.type === "custom_message" && item.customType === "spider-roam-arrival");
+  expect(notes).toHaveLength(1);
+}, 5000);
+
+it("does not recreate a missing arrival directory", async () => {
+  const f = await arrivalFixture(), directory = dirname(f.target);
+  rmSync(directory, { recursive: true });
+  await expect(finishArrival(f.input, f.ports)).rejects.toThrow();
+  expect(existsSync(directory)).toBe(false);
+}, 5000);
+
+it("recovers an arrival interrupted after the atomic rename", async () => {
+  const f = await arrivalFixture();
+  let interrupted = false;
+  fault.observe = (kind, path) => {
+    if (kind === "rename" && path === f.target && !interrupted) {
+      interrupted = true;
+      expect(f.locks.held()).toBe(true);
+      throw new Error("lost arrival reply");
+    }
+  };
+  const ports: SessionInstallPorts = { ...f.ports, ownership: async () => {
+    expect(f.locks.held()).toBe(true);
+    return { kind: "absent" };
+  } };
+  await expect(finishArrival(f.input, ports)).rejects.toThrow("lost arrival reply");
+  fault.observe = null;
+  await finishArrival(f.input, ports);
+  const notes = lines(f.target).slice(1).map(text => JSON.parse(text))
+    .filter(item => item.type === "custom_message" && item.customType === "spider-roam-arrival");
+  expect(notes).toHaveLength(1);
+  expect(f.locks.events.filter(event => event.name === "released")).toHaveLength(2);
+}, 5000);
+
+it.skipIf(process.platform === "win32")("refuses an arrival in an exposed session directory", async () => {
+  const f = await arrivalFixture(), before = readFileSync(f.target), directory = dirname(f.target);
+  chmodSync(directory, 0o777);
+  await expect(finishArrival(f.input, f.ports)).rejects.toThrow();
+  expect(readFileSync(f.target)).toEqual(before);
+  expect(lstatSync(directory).mode & 0o777).toBe(0o777);
+}, 5000);
+
+it("refuses an arrival when its target changes before publication", async () => {
+  const f = await arrivalFixture(), before = readFileSync(f.target, "utf8");
+  const divergent = before.replace('"content":"root"', '"content":"ROOT"');
+  let checks = 0;
+  const ports: SessionInstallPorts = { ...f.ports, ownership: async () => {
+    expect(f.locks.held()).toBe(true);
+    if (++checks === 2) writeFileSync(f.target, divergent);
+    return { kind: "absent" };
+  } };
+  await expect(finishArrival(f.input, ports)).rejects.toThrow();
+  expect(checks).toBe(2);
+  expect(readFileSync(f.target, "utf8")).toBe(divergent);
+}, 5000);
+
+it("refuses an arrival with an unsafe target or inconsistent identity", async () => {
+  const f = await arrivalFixture(), before = readFileSync(f.target);
+  for (const input of [
+    { ...f.input, cwd: f.cwd },
+    { ...f.input, sessionId: "another-session" },
+    { ...f.input, moveId: "another-move" },
+    { ...f.input, epoch: 0 },
+    { ...f.input, manifest: { ...f.staged, leaf: "missing" } },
+  ]) {
+    await expect(finishArrival(input, f.ports)).rejects.toThrow();
+    expect(readFileSync(f.target)).toEqual(before);
+  }
+  await expect(finishArrival(f.input, { ...f.ports, ownership: async () => ({ kind: "uncertain" }) })).rejects.toThrow();
+  expect(readFileSync(f.target)).toEqual(before);
+  const unrelated = join(f.root, "unrelated-arrival");
+  writeFileSync(unrelated, "leave this alone");
+  rmSync(f.target); symlinkSync(unrelated, f.target);
+  await expect(finishArrival(f.input, f.ports)).rejects.toThrow();
+  expect(readFileSync(unrelated, "utf8")).toBe("leave this alone");
+  expect(lstatSync(f.target).isSymbolicLink()).toBe(true);
 }, 5000);
 
 it("atomic install refuses symlink or disk-full", async () => {

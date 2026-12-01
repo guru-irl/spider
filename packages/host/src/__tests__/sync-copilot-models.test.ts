@@ -225,6 +225,25 @@ describe("Copilot model sync credentials", () => {
     for (const token of [stale, fresh, refresh]) expect(result.stdout + result.stderr).not.toContain(token);
   });
 
+  it("reports only models.json unchanged when a dry-run conflict follows a refresh", () => {
+    writeFileSync(builtinPath, 'export const GITHUB_COPILOT_MODELS = [{ id: "model-a", name: "Built in" }];\n');
+    const authPath = join(fixture, ".pi/agent/auth.json");
+    writeFileSync(authPath, JSON.stringify({ "github-copilot": {
+      type: "oauth", access: "fixture-expired", refresh: "fixture-refresh", expires: 1, availableModelIds: [],
+    } }));
+    const before = { providers: { "github-copilot": { models: [{ id: "model-a", name: "Shadow" }],
+      modelOverrides: { "model-a": { name: "Existing" } } } } };
+    writeFileSync(modelsPath, JSON.stringify(before));
+    writeFileSync(join(fixture, "catalog.json"), JSON.stringify({ data: [] }));
+    const result = invoke(false, false, false, undefined, { FIXTURE_PERSIST_AUTH: "1",
+      FIXTURE_REFRESHED_TOKEN: "fixture-fresh", FIXTURE_REFRESHED_MODELS: "[]" });
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("models.json was not written");
+    expect(result.stderr).not.toContain("no changes were written");
+    expect(readFileSync(modelsPath, "utf8")).toBe(JSON.stringify(before));
+    expect(JSON.parse(readFileSync(authPath, "utf8"))["github-copilot"].access).toBe("fixture-fresh");
+  });
+
   // Never silently fall back to the old auth.json access token.
   it.each([
     ["load", "this is not valid JavaScript!"],

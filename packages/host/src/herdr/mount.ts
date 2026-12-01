@@ -371,7 +371,7 @@ export function mountHerdr(pi: ExtensionAPI, options: HostHerdrOptions, testTimi
     await publishing.catch(report); await heartbeatPending.catch(report);
     if (final && currentSource && current && currentConfig && options.admitted?.() !== false) {
       try {
-        const feed = await currentSource.snapshot(current, 'closed');
+        const feed = { ...await currentSource.snapshot(current, 'closed'), closeReason: options.stopRequested?.() ? 'handoff' as const : 'quit' as const };
         let backoff = 50;
         while (lifecycle === generation && owner === current && source === currentSource && options.admitted?.() !== false) {
           try {

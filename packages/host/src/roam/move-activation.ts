@@ -25,11 +25,14 @@ import { completeMoveRoster } from "./move-roster";
 import { readmitLiveSession } from "./readmit";
 import { loadRelocateAdmission } from "./relocate-admission";
 import type { SessionId } from "@spider/roam/relocate/types";
+import { createStopIntent, type StopIntent } from "../shutdown-intent";
 
 export interface MoveActivationInput extends Pick<LiveFreezeInput, "usage" | "embeddings" | "organism" | "others" | "activity" | "bootId"> {
   root: string; sessionId: string; file: string; context(): ExtensionContext | undefined; gate: AdmissionGate;
+  requestStop?: StopIntent["request"];
 }
 export async function createMoveActivation(input: MoveActivationInput): Promise<{ close(): Promise<void>; ready(file: string, epoch: number, home: Home | null): Promise<void> } | null> {
+  const requestStop = input.requestStop ?? createStopIntent().request;
   let config;
   try { config = readLocalIdentity(input.root); } catch { return null; }
   // V0 admission has its own home check, capture and shutdown control.
@@ -67,7 +70,7 @@ export async function createMoveActivation(input: MoveActivationInput): Promise<
       routeStores: [core.db], address, jobRoots: [jobJournalRoot(input.root)], scratchRoots,
       broker: bindings.evidence!.broker, bridge: bindings.evidence!.bridge, settlement: bindings.evidence!.settlement,
       authorizeAbort: bindings.evidence!.authorizeAbort, onHubRestored: bindings.evidence!.onHubRestored,
-      intercom: { address, ports: bindings.intercom!.ports }, shutdown: async () => { input.context()?.shutdown(); } });
+      intercom: { address, ports: bindings.intercom!.ports }, shutdown: async () => { requestStop(input.context()); } });
     const ready = (file: string, epoch: number, home: Home | null, readmitOperationId?: string): Promise<HubOperationReadiness | null> => publishOwnedMoveReadiness({
       db: core.db, journal, sessionId: input.sessionId, machineId: config.machineId, file, cwd: input.context()!.cwd, epoch, home, readmitOperationId,
       owner: () => inspectLiveOwner(join(input.root, "herdr"), input.sessionId, file, input.bootId),

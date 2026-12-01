@@ -56,9 +56,9 @@ const isMoving = (sessionId, snapshot, moves) => {
 const hasKey = (snapshot, coreId, key) => snapshot?.rows.some(row => rowKey(row, coreId) === key)
   || snapshot?.presentations.some(p => presentationKey(p, coreId) === key);
 
-/** A close is positive evidence only for the same local owner incarnation. */
+/** A quit is positive evidence only for the same local owner incarnation. */
 export function closedAgentKeys(feed, snapshot, coreId, moves) {
-  if (feed.lifecycle !== 'closed' || feed.owner.sessionId !== feed.sessionId || feed.owner.generation !== feed.generation
+  if (feed.lifecycle !== 'closed' || feed.closeReason !== 'quit' || feed.owner.sessionId !== feed.sessionId || feed.owner.generation !== feed.generation
     || isMoving(feed.sessionId, snapshot, moves)) return [];
   const key = ownerKey(feed.owner, coreId);
   return key && hasKey(snapshot, coreId, key) ? [key] : [];
@@ -87,6 +87,7 @@ export function createAgentExitVisibility() {
   const hidden = new Map(), native = new Map();
   return {
     observe(feed, snapshot, coreId, moves, nativeState, labels) {
+      if (feed.lifecycle === 'live' && Object.hasOwn(feed, 'closeReason')) return false;
       const { terminal, sessionId, generation } = feed.owner;
       const { terminalId } = terminal;
       const key = ownerKey(feed.owner, coreId);

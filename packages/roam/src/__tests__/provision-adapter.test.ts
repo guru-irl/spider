@@ -1,7 +1,7 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { gunzipSync } from "node:zlib";
 import type { Journal, Peer, Transport } from "../contracts";
@@ -53,7 +53,7 @@ function fixture({ short = false, chunkBytes = DEFAULT_LIMITS.chunkBytes, spawnC
   const destination = { home, agentDir, npmPrefix, supervisor: join(releaseRoot, "dist", "roam", "supervisor.mjs") };
   const calls = join(root, "systemctl-calls"), writes: { path: string; bytes: Buffer }[] = [], requests: { action: string; argv: string[] }[] = [], launches: string[] = [];
   const launchIO: { stdout: string; stderr: string }[] = [];
-  const launchState = { loseReply: false, dropBefore: 0, terminalOnly: false, prelude: "" }, terminalFile = join(root, "release-terminals.json"), coreLists = join(root, "core-lists");
+  const launchState = { loseReply: false, dropBefore: 0, terminalOnly: false, prelude: "", workerPrelude: "" }, terminalFile = join(root, "release-terminals.json"), coreLists = join(root, "core-lists");
   const fakeCore = `#!${process.execPath}\nimport fs from 'node:fs';
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(join(root, "core-spawns"))}, JSON.stringify(args) + '\\n');
@@ -124,9 +124,10 @@ fi
         timeout: request.action === "verify" ? 4900 : 4000,
         env: { ...process.env, HOME: home, PATH: bin, SPIDER_GLOBAL_ROOT: globalRoot } });
       if (child.status !== 0) throw new Error("fixture remote program failed");
-      const reply = JSON.parse(child.stdout) as { error?: string; operationId?: string; path?: string; recursive?: true; value?: unknown; details?: unknown };
+      const reply = JSON.parse(child.stdout) as { error?: string; operationId?: string; path?: string; recursive?: true; value?: unknown; details?: unknown; cause?: unknown };
       if (reply.error) throw Object.assign(new Error("remote request failed"), { code: reply.error,
         ...(reply.details ? { details: reply.details } : {}),
+        ...(reply.cause ? { details: { cause: reply.cause } } : {}),
         ...(reply.operationId ? { details: { blockingOperationId: reply.operationId } } : {}),
         ...(reply.path ? { details: { path: reply.path, ...(reply.recursive ? { recursive: true } : {}) } } : {}) });
       return reply.value;
@@ -138,7 +139,7 @@ fi
         writeFileSync(terminalFile, JSON.stringify({ terminals: [{ state: "live", labels: { "spider.operation": "op-1", "spider.machine": peer.machineId } }] }));
         throw Object.assign(new Error("reply lost"), { code: "cli-timeout" });
       }
-      const child = spawnSync(process.execPath, ["--input-type=module", "-e", corePrelude + remoteProgram!, requestFile], {
+      const child = spawnSync(process.execPath, ["--input-type=module", "-e", corePrelude + launchState.workerPrelude + remoteProgram!, requestFile], {
         encoding: "utf8", timeout: 4000, env: { ...process.env, HOME: home, PATH: bin, SPIDER_GLOBAL_ROOT: globalRoot },
       });
       launchIO.push({ stdout: child.stdout, stderr: child.stderr });
@@ -890,6 +891,153 @@ it("reconciles a lost release-launch reply and never runs a duplicate installati
   await f.remote.launchRelease(f.peer, "op-1", requestFile);
   expect(f.launches).toHaveLength(2);
   expect(readFileSync(log, "utf8").trim().split("\n")).toHaveLength(2);
+}, 5000);
+
+it.each([
+  ["chunk", null, "stat", true],
+  ["archive", "release-release.tgz", "open", true],
+  ["lock", "release.lock", "stat", true],
+  ["receipt temporary", ".release-11111111-1111-4111-8111-111111111111.tmp", "stat", true],
+  ["unrelated staging file", "unrelated", "stat", false],
+] as const)("observes a finished release while the installer prunes: %s", async (_label, name, before, canVanish) => {
+  const f = fixture(), log = releaseNpm(f), launch = f.remote.launchRelease;
+  const removed = join(f.root, "concurrent-removal");
+  f.remote.launchRelease = async (peer, operationId, requestFile) => {
+    const result = await launch(peer, operationId, requestFile);
+    const stage = dirname(requestFile), [chunk] = f.writes;
+    expect(JSON.parse(readFileSync(join(stage, "release-receipt.json"), "utf8")).state).toBe("finished");
+    // Recreate the directory entry that was still visible just before cleanup.
+    const path = name ? join(stage, name) : chunk.path;
+    writeFileSync(path, chunk.bytes, { mode: 0o600 });
+    f.launchState.prelude = `import fs from 'node:fs'; import {syncBuiltinESMExports} from 'node:module';
+      const remove = () => { fs.unlinkSync(${JSON.stringify(path)}); fs.writeFileSync(${JSON.stringify(removed)}, 'removed'); };
+      if (${before === "stat"}) {
+        const readdir = fs.readdirSync; fs.readdirSync = (...args) => {
+          const entries = readdir(...args);
+          if (args[0] === ${JSON.stringify(stage)} && entries.includes(${JSON.stringify(basename(path))})) remove();
+          return entries;
+        };
+      } else {
+        const open = fs.openSync; fs.openSync = (...args) => {
+          // With no walk open, let the worker remove the archive before receipt inspection.
+          if ((args[0] === ${JSON.stringify(path)} || args[0] === ${JSON.stringify(join(stage, "release-receipt.json"))}) &&
+              fs.existsSync(${JSON.stringify(path)})) remove();
+          return open(...args);
+        };
+      }
+      syncBuiltinESMExports();\n`;
+    return result;
+  };
+  const result = await create!(f.options).installRelease(f.peer, f.input)
+    .catch(error => ({ code: error.code, details: error.details }));
+  expect(readFileSync(removed, "utf8")).toBe("removed");
+  expect(result).toEqual(canVanish ? { pi: f.peer.pi, cli: f.peer.cli, supervisor: f.destination.supervisor }
+    : { code: "provision-failed", details: { action: "release-observe", cause: { errno: "ENOENT" } } });
+  expect(f.launches).toHaveLength(1);
+  expect(readFileSync(log, "utf8").trim().split("\n")).toHaveLength(2);
+}, 5000);
+
+it("observes a live release while the worker renames its archive temporary", async () => {
+  const f = fixture(); releaseNpm(f);
+  const stage = join(f.globalRoot, "roam/provision/op-1"), archive = join(stage, "release-release.tgz");
+  const listed = join(f.root, "archive-temporary-listed"), reply = join(f.root, "observation");
+  f.launchState.workerPrelude = `import preFs from 'node:fs'; import {spawnSync as preSpawn} from 'node:child_process';
+    import {basename as preBasename} from 'node:path'; import {syncBuiltinESMExports as preSync} from 'node:module';
+    const rename = preFs.renameSync; preFs.renameSync = (from, to) => {
+      if (to !== ${JSON.stringify(archive)}) return rename(from, to);
+      // Let the observer perform the pending rename just after listing the real temporary file.
+      const hook = \`import obsFs from 'node:fs'; import {syncBuiltinESMExports as obsSync} from 'node:module';
+        const entries = obsFs.readdirSync; obsFs.readdirSync = (...args) => {
+          const names = entries(...args);
+          if (args[0] === ${JSON.stringify(stage)} && names.includes(\${JSON.stringify(preBasename(from))})) {
+            obsFs.renameSync(\${JSON.stringify(from)}, \${JSON.stringify(to)});
+            obsFs.writeFileSync(${JSON.stringify(listed)}, 'renamed');
+          }
+          return names;
+        }; obsSync();\\n\`;
+      const request = JSON.parse(preFs.readFileSync(process.argv[1], 'utf8'));
+      const child = preSpawn(process.execPath, ['--input-type=module', '-e', hook + ${JSON.stringify(remoteProgram)}], {
+        input: JSON.stringify({...request, action: 'release-observe'}), encoding: 'utf8', timeout: 3000,
+      });
+      preFs.writeFileSync(${JSON.stringify(reply)}, child.stdout);
+      if (child.status !== 0 || !preFs.existsSync(to)) throw new Error('archive rename was not observed');
+    }; preSync();\n`;
+  await expect(create!(f.options).installRelease(f.peer, f.input)).resolves.toMatchObject({ cli: f.peer.cli });
+  expect(readFileSync(listed, "utf8")).toBe("renamed");
+  expect(JSON.parse(readFileSync(reply, "utf8"))).toEqual({ kind: "provision", version: 1, value: { state: "started" } });
+}, 5000);
+
+it.each(["lock link", "receipt rename"] as const)("observes a release during the worker's %s", async scenario => {
+  const f = fixture(); releaseNpm(f);
+  const launch = f.remote.launchRelease;
+  const touched = join(f.root, "worker-transition");
+  f.remote.launchRelease = async (peer, operationId, requestFile) => {
+    const result = await launch(peer, operationId, requestFile);
+    const stage = dirname(requestFile), receipt = join(stage, "release-receipt.json");
+    const { state, value, ...lock } = JSON.parse(readFileSync(receipt, "utf8"));
+    expect(state).toBe("finished");
+    let hook: string;
+    if (scenario === "lock link") {
+      const path = join(stage, "release.lock"), temporary = join(stage, ".release-11111111-1111-4111-8111-111111111111.tmp");
+      writeFileSync(path, JSON.stringify(lock), { mode: 0o600 });
+      hook = `const readdir = fs.readdirSync; fs.readdirSync = (...args) => {
+        const entries = readdir(...args);
+        if (args[0] === ${JSON.stringify(stage)} && !fs.existsSync(${JSON.stringify(touched)})) {
+          fs.linkSync(${JSON.stringify(path)}, ${JSON.stringify(temporary)});
+          fs.writeFileSync(${JSON.stringify(touched)}, String(fs.lstatSync(${JSON.stringify(path)}).nlink));
+        }
+        return entries;
+      };`;
+    } else {
+      const finished = join(f.root, "finished-receipt");
+      renameSync(receipt, finished);
+      writeFileSync(receipt, JSON.stringify({ ...lock, state: "started" }), { mode: 0o600 });
+      hook = `const open = fs.openSync; fs.openSync = (...args) => {
+        if (args[0] === ${JSON.stringify(receipt)} && fs.existsSync(${JSON.stringify(finished)})) {
+          fs.renameSync(${JSON.stringify(finished)}, ${JSON.stringify(receipt)});
+          fs.writeFileSync(${JSON.stringify(touched)}, 'renamed');
+        }
+        return open(...args);
+      };`;
+    }
+    f.launchState.prelude = `import fs from 'node:fs'; import {syncBuiltinESMExports} from 'node:module';
+      ${hook} syncBuiltinESMExports();\n`;
+    return result;
+  };
+  const outcome = await create!(f.options).installRelease(f.peer, f.input).catch(error => ({ code: error.code }));
+  expect(readFileSync(touched, "utf8")).toBe(scenario === "lock link" ? "2" : "renamed");
+  expect(outcome).toEqual({ pi: f.peer.pi, cli: f.peer.cli, supervisor: f.destination.supervisor });
+}, 5000);
+
+it.each([
+  ["sibling operation", "release-observe", "op-2", "release.lock"],
+  ["prepare action", "release-prepare", "op-1", "release.lock"],
+  ["non-UUID temporary", "release-observe", "op-1", `.release-${"a".repeat(36)}.tmp`],
+  ["chunk with a suffix", "release-observe", "op-1", `release-${"a".repeat(32)}-0-extra`],
+] as const)("still checks a vanished entry in the release walk: %s", async (_label, action, operation, entry) => {
+  const f = fixture(); releaseNpm(f);
+  const execute = f.remote.executeProvision;
+  let originalRequest: Record<string, unknown> | undefined;
+  f.remote.executeProvision = (peer, request) => {
+    if (request.action === action) originalRequest = request;
+    return execute(peer, request);
+  };
+  await create!(f.options).installRelease(f.peer, f.input);
+  if (!originalRequest) throw new Error(`Fixture did not send ${action}`);
+  const directory = join(f.globalRoot, "roam/provision", operation);
+  mkdirSync(directory, { mode: 0o700, recursive: true });
+  const file = join(directory, entry);
+  writeFileSync(file, "listed entry", { mode: 0o600 });
+  f.launchState.prelude = `import fs from 'node:fs'; import {syncBuiltinESMExports} from 'node:module';
+    const readdir = fs.readdirSync; fs.readdirSync = (...args) => {
+      const entries = readdir(...args);
+      if (args[0] === ${JSON.stringify(directory)} && entries.includes(${JSON.stringify(entry)})) fs.unlinkSync(${JSON.stringify(file)});
+      return entries;
+    }; syncBuiltinESMExports();\n`;
+  await expect(execute(f.peer, originalRequest)).rejects.toMatchObject({
+    code: "provision-failed", details: { cause: { errno: "ENOENT" } },
+  });
+  expect(existsSync(file)).toBe(false);
 }, 5000);
 
 it("resumes a prepared release and its short writes without sending a unit directory", async () => {

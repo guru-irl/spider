@@ -3,7 +3,7 @@ import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 import { execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, symlinkSync, writeFileSync, rmSync, existsSync, statSync, renameSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { resolveProject, registerProject, openGlobal, openGlobalReadOnly, openProject, openDbAt, openProjectByPath, setGlobalDbPathForTests } from "../registry";
+import { resolveProject, registerProject, openGlobal, openGlobalReadOnly, openRoamingCatalogReadOnly, openProject, openDbAt, openProjectByPath, setGlobalDbPathForTests } from "../registry";
 import { SCHEMA_VERSION } from "../migrate";
 import { scratchDbPath, cleanupScratch } from "../testutil";
 import { assertTestDbPath, assertTestConfigPath, openDb, openDbReadOnly } from "../db";
@@ -170,8 +170,39 @@ describe("projects registry", () => {
     }
   });
 
+  it("rejects a read-only registry on its first open and recovers after access returns", () => {
+    const file = scratchDbPath("first-open-permissions");
+    openDbAt(file, "global").close();
+    setGlobalDbPathForTests(file);
+    const mode = statSync(file).mode & 0o777;
+    chmodSync(file, 0o444);
+    try {
+      for (let i = 0; i < 2; i++) {
+        expect(() => openGlobal()).toThrowError(expect.objectContaining({ code: "EACCES" }));
+      }
+    } finally { chmodSync(file, mode); }
+    const recovered = openGlobal();
+    insertBinding(recovered, "recovered");
+    expect(bindingCount(recovered, "recovered")).toBe(1);
+  });
+
+  it("recovers a cached registry after write access returns", () => {
+    const original = openGlobal();
+    const file = original.raw.name;
+    const mode = statSync(file).mode & 0o777;
+    chmodSync(file, 0o444);
+    try {
+      expect(() => openGlobal()).toThrowError(expect.objectContaining({ code: "EACCES" }));
+    } finally { chmodSync(file, mode); }
+    const recovered = openGlobal();
+    expect(recovered.raw).toBe(original.raw);
+    insertBinding(recovered, "recovered");
+    expect(bindingCount(recovered, "recovered")).toBe(1);
+  });
+
   it.each([
     ["read-only snapshot", openGlobalReadOnly],
+    ["roaming catalog snapshot", openRoamingCatalogReadOnly],
     ["writer", openGlobal],
   ] as const)("refuses a new %s after access to the registry is revoked", (_kind, open) => {
     const writer = openGlobal();

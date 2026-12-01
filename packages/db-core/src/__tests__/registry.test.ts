@@ -1,32 +1,99 @@
 // packages/db-core/src/__tests__/registry.test.ts
-import { describe, it, expect, afterEach, beforeEach } from "vitest";
+import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, symlinkSync, writeFileSync, rmSync, existsSync, statSync } from "node:fs";
-import { join } from "node:path";
-import { resolveProject, registerProject, openGlobal, openProject, openDbAt, openProjectByPath, setGlobalDbPathForTests } from "../registry";
+import { dirname, join } from "node:path";
+import { resolveProject, registerProject, openGlobal, openGlobalReadOnly, openProject, openDbAt, openProjectByPath, setGlobalDbPathForTests } from "../registry";
+import { SCHEMA_VERSION } from "../migrate";
 import { scratchDbPath, cleanupScratch } from "../testutil";
-import { assertTestDbPath, assertTestConfigPath } from "../db";
+import { assertTestDbPath, assertTestConfigPath, openDb } from "../db";
 
 beforeEach(() => setGlobalDbPathForTests(scratchDbPath("global-registry")));
 afterEach(() => { setGlobalDbPathForTests(null); cleanupScratch(); });
 
 describe("projects registry", () => {
   it("leaves checkpointing to SQLite when another global connection is open", () => {
-    const active = openGlobal();
-    const wal = `${active.raw.name}-wal`;
+    const writable = openGlobal();
+    const file = writable.raw.name;
+    writable.close();
+    // A caller outside openGlobal still holds an independent connection.
+    const active = openDbAt(file, "global", { checkpointOnClose: false });
+    const wal = `${file}-wal`;
+    const bound = join(dirname(file), "bound");
     try {
       const lookup = openGlobal();
       try {
-        active.prepare("INSERT INTO session_bindings (session_id, worktree_root, bound_at) VALUES (?, ?, ?)").run("resumed", "/bound", 1);
+        active.prepare("INSERT INTO session_bindings (session_id, worktree_root, bound_at) VALUES (?, ?, ?)").run("resumed", bound, 1);
         expect(statSync(wal).size).toBeGreaterThan(0);
       } finally { lookup.close(); }
       expect(statSync(wal).size).toBeGreaterThan(0);
-      expect(active.prepare("SELECT worktree_root FROM session_bindings WHERE session_id=?").pluck().get("resumed")).toBe("/bound");
+      expect(active.prepare("SELECT worktree_root FROM session_bindings WHERE session_id=?").pluck().get("resumed")).toBe(bound);
     } finally { active.close(); }
     const next = openGlobal();
     try {
-      expect(next.prepare("SELECT worktree_root FROM session_bindings WHERE session_id=?").pluck().get("resumed")).toBe("/bound");
+      expect(next.prepare("SELECT worktree_root FROM session_bindings WHERE session_id=?").pluck().get("resumed")).toBe(bound);
     } finally { next.close(); }
+  });
+
+  it("reuses the writer after callers close and across reload; closes it at process exit", async () => {
+    const before = new Set(process.listeners("exit"));
+    const first = openGlobal();
+    const raw = first.raw;
+    const file = raw.name;
+    const firstProject = join(dirname(file), "project-a");
+    const secondProject = join(dirname(file), "project-b");
+    const readBinding = (db: typeof first, id: string) =>
+      db.prepare("SELECT worktree_root FROM session_bindings WHERE session_id=?").pluck().get(id);
+    const bind = first.prepare("INSERT INTO session_bindings (session_id, worktree_root, bound_at) VALUES (?, ?, ?)");
+    let loaded: typeof import("../registry") | undefined;
+    try {
+      bind.run("first", firstProject, 1);
+      bind.run("second", secondProject, 2);
+      first.close();
+      const next = openGlobal();
+      try {
+        expect(next.raw === raw).toBe(true);
+        expect(readBinding(next, "second")).toBe(secondProject);
+      } finally { next.close(); }
+
+      // A rebuilt extension imports a new copy of this module in the same process.
+      vi.resetModules();
+      loaded = await import("../registry");
+      loaded.setGlobalDbPathForTests(file);
+      const reloaded = loaded.openGlobal();
+      try {
+        expect(reloaded.raw).toBe(raw);
+        expect(readBinding(reloaded, "first")).toBe(firstProject);
+        const snapshot = openGlobalReadOnly()!;
+        try {
+          expect(snapshot.raw).not.toBe(raw);
+          expect(snapshot.raw.readonly).toBe(true);
+          expect(readBinding(snapshot, "second")).toBe(secondProject);
+        } finally { snapshot.close(); }
+      } finally { reloaded.close(); }
+
+      // Invoke only the newly installed exit listener, not Vitest's own listeners.
+      const listeners = process.listeners("exit").filter(listener => !before.has(listener));
+      expect(listeners).toHaveLength(1);
+      listeners[0]!(0);
+      expect(raw.open).toBe(false);
+    } finally {
+      first.close();
+      loaded?.setGlobalDbPathForTests(null);
+    }
+  });
+
+  it("still rejects a future schema on a reused connection", () => {
+    const current = openGlobal();
+    const other = openDb(current.raw.name, { checkpointOnClose: false });
+    try {
+      other.pragma(`user_version = ${SCHEMA_VERSION + 1}`);
+      expect(() => openGlobal()).toThrow(/Cannot open future core schema/);
+    } finally {
+      other.pragma(`user_version = ${SCHEMA_VERSION}`);
+      other.close();
+      current.close();
+    }
   });
 
   it("keys a git repo on worktree root and upserts the registry", () => {

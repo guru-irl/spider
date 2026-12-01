@@ -1,7 +1,7 @@
 // packages/db-core/src/__tests__/registry.test.ts
 import { describe, it, expect, afterEach, beforeEach } from "vitest";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, symlinkSync, writeFileSync, rmSync, existsSync } from "node:fs";
+import { mkdirSync, symlinkSync, writeFileSync, rmSync, existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { resolveProject, registerProject, openGlobal, openProject, openDbAt, openProjectByPath, setGlobalDbPathForTests } from "../registry";
 import { scratchDbPath, cleanupScratch } from "../testutil";
@@ -11,6 +11,24 @@ beforeEach(() => setGlobalDbPathForTests(scratchDbPath("global-registry")));
 afterEach(() => { setGlobalDbPathForTests(null); cleanupScratch(); });
 
 describe("projects registry", () => {
+  it("leaves checkpointing to SQLite when another global connection is open", () => {
+    const active = openGlobal();
+    const wal = `${active.raw.name}-wal`;
+    try {
+      const lookup = openGlobal();
+      try {
+        active.prepare("INSERT INTO session_bindings (session_id, worktree_root, bound_at) VALUES (?, ?, ?)").run("resumed", "/bound", 1);
+        expect(statSync(wal).size).toBeGreaterThan(0);
+      } finally { lookup.close(); }
+      expect(statSync(wal).size).toBeGreaterThan(0);
+      expect(active.prepare("SELECT worktree_root FROM session_bindings WHERE session_id=?").pluck().get("resumed")).toBe("/bound");
+    } finally { active.close(); }
+    const next = openGlobal();
+    try {
+      expect(next.prepare("SELECT worktree_root FROM session_bindings WHERE session_id=?").pluck().get("resumed")).toBe("/bound");
+    } finally { next.close(); }
+  });
+
   it("keys a git repo on worktree root and upserts the registry", () => {
     const repo = join(scratchDbPath("repo").replace(/\.db$/, ""), "wt");
     mkdirSync(repo, { recursive: true });

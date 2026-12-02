@@ -1,12 +1,16 @@
 import type { LinkDelivery, LinkRefusalCode, LinkResult } from "../roam-link.js";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { channel } from "node:diagnostics_channel";
 import { once } from "node:events";
-import { startTestBroker, stopTestBroker, testBrokerEnv } from "../test-support.js";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { startTestBroker, stopTestBroker, testBrokerEnv, testTmpDir } from "../test-support.js";
 import { decodeRelayPoll, encodeRelayPoll, isRelayResult, RELAY_POLL_CALL_MS, type RelayPoll, type RelayResult, type RelaySubmit } from "../relay-protocol.js";
 import { IntercomClient } from "./client.js";
 import { createRelayLinks, outboxFits } from "./relay-links.js";
 import { listV0RelayLinks, pollV0RelayBroker, submitV0Relay } from "./roam-relay-client.js";
 import { requestV0Broker } from "./roam-v0-client.js";
+import { linkDelivery, useLinkBroker } from "./roam-link-fixture.js";
 
 const relay = { machineId: "relay.invalid", alias: "relay.invalid" };
 const origin = { machineId: "origin.invalid", address: { sessionId: "sender", scopeId: null },
@@ -384,6 +388,29 @@ function negotiated() {
 }
 
 describe("negotiated box outbox", () => {
+  it("emits only timing metadata in submission, pickup and acknowledgement order", async () => {
+    const delivery = channel("spider.intercom.delivery");
+    const events: Record<string, unknown>[] = [];
+    const capture = (event: unknown) => { events.push(event as Record<string, unknown>); };
+    delivery.subscribe(capture);
+    const { links, hold, send, result } = negotiated();
+    try {
+      const held = hold(), pending = send("timed");
+      expect((await held).submissions).toEqual([newOffer("timed")]);
+      await result(newResult("timed"));
+      expect(await pending).toEqual(newResult("timed"));
+      expect(events.map(({ messageId, phase }) => ({ messageId, phase }))).toEqual([
+        { messageId: "m-timed", phase: "admitted" },
+        { messageId: "m-timed", phase: "pickedUp" },
+        { messageId: "m-timed", phase: "acknowledged" },
+      ]);
+      for (const event of events) {
+        expect(Object.keys(event).sort()).toEqual(["messageId", "monotonicNs", "phase"]);
+        expect(typeof event.monotonicNs).toBe("bigint");
+      }
+    } finally { delivery.unsubscribe(capture); links.close(); }
+  });
+
   it("includes the final encoded byte at 4 MiB and rejects one byte more", () => {
     // Valid deliveries reserve label space, so their 16 slots fill before this byte boundary.
     expect(outboxFits(4 * 1024 * 1024 - 262_144, 262_144, 15)).toBe(true);
@@ -513,5 +540,38 @@ describe("negotiated box outbox", () => {
     expect(Date.now()).toBe(0);
     links.close();
     await second;
+  });
+});
+
+describe("broker delivery timing", () => {
+  const dir = mkdtempSync(join(testTmpDir(), "timing-"));
+  const preload = join(dir, "capture.mjs"), log = join(dir, "events.jsonl");
+  beforeAll(() => writeFileSync(preload, `
+    import { channel } from "node:diagnostics_channel";
+    import { appendFileSync } from "node:fs";
+    channel("spider.intercom.delivery").subscribe(event => {
+      const value = JSON.parse(JSON.stringify(event, (_, item) => typeof item === "bigint" ? item.toString() : item));
+      appendFileSync(process.env.TEST_DELIVERY_EVENTS, JSON.stringify({ value, monotonicType: typeof event.monotonicNs }) + "\\n");
+    });
+  `));
+  beforeEach(() => {
+    rmSync(log, { force: true });
+    vi.stubEnv("TEST_DELIVERY_EVENTS", log);
+    vi.stubEnv("NODE_OPTIONS", `${process.env.NODE_OPTIONS ?? ""} --import=${JSON.stringify(preload)}`);
+    onTestFinished(() => vi.unstubAllEnvs());
+  });
+  const broker = useLinkBroker();
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+  it("emits only timing metadata when the broker accepts a delivery", async () => {
+    const recipient = await broker.register("timed-recipient");
+    const endpoint = await broker.lookup("timed-recipient");
+    const message = linkDelivery(endpoint, "accepted-timing");
+    expect(await broker.request({ kind: "deliver", delivery: message }))
+      .toEqual({ kind: "delivery", outcome: { kind: "socket_delivered", id: "accepted-timing" } });
+    expect(await recipient.take("message")).toMatchObject({ message: { id: "accepted-timing" } });
+    const events = readFileSync(log, "utf8").trimEnd().split("\n").map(line => JSON.parse(line));
+    expect(events).toEqual([{ value: { messageId: "accepted-timing", phase: "accepted", monotonicNs: expect.stringMatching(/^\d+$/) },
+      monotonicType: "bigint" }]);
   });
 });

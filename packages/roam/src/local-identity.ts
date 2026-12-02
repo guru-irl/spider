@@ -19,9 +19,7 @@ export function readLocalRoamIdentity(root: string, guard?: (file: string) => vo
     if (!stat.isFile() || stat.nlink !== 1 || stat.size > 1024 * 1024 || typeof process.getuid === "function" && stat.uid !== process.getuid() ||
         process.platform !== "win32" && (stat.mode & 0o7777) !== 0o600) throw new Error("Unsafe roaming configuration");
     const input: unknown = JSON.parse(readFileSync(configFd, "utf8"));
-    const cleaned = withoutWorkspaceLimit(input);
-    if (cleaned !== input) console.warn("Roaming ignores the retired limits.workspaceBytes setting.");
-    config = parseConfig(cleaned);
+    config = parseConfig(withoutWorkspaceLimit(input, true));
   } finally { closeSync(configFd); }
   const fd = openSync(identityFile, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {

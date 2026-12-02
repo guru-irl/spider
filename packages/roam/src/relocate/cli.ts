@@ -9,6 +9,7 @@ import { forceWarning, setHomeReplicationRefusal } from "./set-home";
 import type { StoppedRelocateSuccess } from "./relocate";
 import { V0SessionCallError, type V0PlacementControlServices, type V0SessionControlServices } from "./service";
 import { readManagedHome } from "./home";
+import { oldHoldsGuide } from "./context-cutover";
 import { createSessionStopStore, readCachedSessionStatus } from "./session-stop-store";
 import type { WorkspaceConfigHold } from "./project-config";
 import { managedSessionCatalog } from "./session-catalog";
@@ -28,7 +29,7 @@ function workspaceConfigNotice(hold: WorkspaceConfigHold): string {
   return `Project config changed in the destination checkout:\n${hold.paths.map(path => `  ${quoted(path)}\n`).join("")}`;
 }
 function workspaceConfigHoldText(status: SessionStatus): string {
-  return status.workspaceConfigHold ? `${workspaceConfigNotice(status.workspaceConfigHold)}Review these paths before running spider roam start ${clean(status.sessionId)}.\n` : "";
+  return status.workspaceConfigHold ? `${workspaceConfigNotice(status.workspaceConfigHold)}See Resolve old holds in ${oldHoldsGuide}.\n` : "";
 }
 const changedHome = (home: HomeDetails | null) => {
   const where = home?.homeState && home.machineId && home.homeEpoch !== null

@@ -1,36 +1,44 @@
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { migrate, openDb, resolveProjectReadOnlyIn } from "@spider/db-core";
 import { testTmpDir } from "@spider/intercom/test-support";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { enableMemoryCapture } from "@spider/db-core/roam/seed";
-import { readFolderAssociation, verifyStoreLink } from "@spider/db-core/roam/store-links";
+import { readFolderAssociation, readStoreLink, verifyStoreLink } from "@spider/db-core/roam/store-links";
 import { openJournal } from "../journal";
-import { assertBoxWritersQuiescent, cutoverContextRecords, inspectContextCutover } from "../relocate/context-cutover";
+import { runLocalDoctor } from "../local-diagnostics";
+import { sessionStatusText } from "../relocate/cli";
+import * as roamReads from "@spider/db-core/roam/reads";
+import { assertBoxWritersQuiescent, cutoverBeforePiResolution, cutoverContextRecords, inspectContextCutover } from "../relocate/context-cutover";
 import { readLocalRecord } from "../relocate/local-records";
+import { createRelocateAdapters } from "../relocate/adapters";
+import { handleRelocateAgent } from "../relocate/remote";
 import { inspectContextSource } from "../relocate/context-placement";
 import { createHomeStore, readManagedHome } from "../relocate/home";
 import { json, readLocalArrival } from "../relocate/journal";
 import { createLocalRuntime, type LocalIO } from "../relocate/local";
 import { openOutgoingStaging } from "../staging";
 import { openLocalCore } from "../runtime";
-import { DEFAULT_LIMITS } from "../contracts";
-import type { RelocateAdapterOptions, RelocateId, SessionId, SessionPlacement } from "../relocate/types";
+import { DEFAULT_LIMITS, type Peer, type Transport } from "../contracts";
+import type { LegacySessionPlacement, RelocateAdapterOptions, RelocateId, SessionId, SessionPlacement, StoppedHome } from "../relocate/types";
 
 const hub = "11111111-1111-4111-8111-111111111111";
 const box = "22222222-2222-4222-8222-222222222222";
 const repo = "repo:previous";
 const worktree = "worktree:previous:old-checkout";
 const moveId = "v0-33333333-3333-4333-8333-333333333333" as RelocateId;
+const outboundId = "v0-44444444-4444-4444-8444-444444444444" as RelocateId;
+const returnId = "v0-55555555-5555-4555-8555-555555555555" as RelocateId;
 const stopped = "stopped-legacy" as SessionId;
 const running = "running-legacy" as SessionId;
 
-function fixture(role: "hub" | "box") {
+function fixture(role: "hub" | "box", checkout = "checkout") {
   const root = mkdtempSync(join(realpathSync(testTmpDir()), "cutover-"));
   let close = () => {};
   onTestFinished(() => { close(); rmSync(root, { force: true, recursive: true }); });
-  const roam = join(root, "roam"), cwd = join(root, "checkout"), machineId = role === "hub" ? hub : box;
+  const roam = join(root, "roam"), cwd = join(root, checkout), machineId = role === "hub" ? hub : box;
   mkdirSync(roam, { mode: 0o700 });
   mkdirSync(cwd);
   const config = join(roam, "config.json");
@@ -54,11 +62,12 @@ function fixture(role: "hub" | "box") {
   db.prepare("INSERT INTO roam_workspace_maps(repo_key,workspace_id,path) VALUES (?,?,?)").run("previous", "old-checkout", cwd);
   db.prepare("INSERT INTO roam_repo_maps(repo_key,path) VALUES (?,?)").run("unused", join(root, "unused"));
   const journal = openJournal(join(roam, "journal.db"));
-  function seed(id: SessionId, state: "running" | "stopped", operation: RelocateId | null = null) {
-    const file = join(root, `${id}.jsonl`), historyMachine = role === "hub" ? hub : box;
-    writeFileSync(file, [{ type: "session", version: 3, id, cwd, timestamp: "2026-01-01T00:00:00Z" },
+  function seed(id: SessionId, state: "running" | "stopped", operation: RelocateId | null = null,
+    historyMachine = role === "hub" ? hub : box, file = join(root, `${id}.jsonl`)): LegacySessionPlacement {
+    writeFileSync(`${file}.new`, [{ type: "session", version: 3, id, cwd, timestamp: "2026-01-01T00:00:00Z" },
     { type: "message", id: "entry", parentId: null, timestamp: "2026-01-01T00:00:00Z", message: { role: "user", content: [{ type: "text", text: "same history" }] } }].map(row => JSON.stringify(row)).join("\n") + "\n", { mode: 0o600 });
-    const placement = { sessionId: id, machineId, historyMachine, cwd, file, repository: cwd, repoKey: "previous", workspaceId: "old-checkout", stores: ["global", worktree, repo] };
+    renameSync(`${file}.new`, file);
+    const placement: LegacySessionPlacement = { sessionId: id, machineId, historyMachine, cwd, file, repository: cwd, repoKey: "previous", workspaceId: "old-checkout", stores: ["global", worktree, repo] };
     db.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,updated_at,state,move_id) VALUES (?,?,7,123,?,?)").run(id, machineId, state, operation);
     writeLocal(db, "relocate-managed", id, placement);
     const store = openDb(projectFile);
@@ -71,8 +80,49 @@ function fixture(role: "hub" | "box") {
   return { root, db, cwd, config, projectFile, repoFile, journal, seed };
 }
 
+function settledLegacyMove(journal: ReturnType<typeof openJournal>, id: RelocateId, epoch: number,
+  native: LegacySessionPlacement, destination: LegacySessionPlacement, previous: RelocateId | null = null) {
+  const source: StoppedHome = { sessionId: native.sessionId, machineId: native.machineId, epoch, state: "stopped", destination: null, updatedAt: 122, moveId: previous };
+  const plan = { source, moveId: id, sourcePlacement: native, destinationPlacement: destination, startedAt: 123, destinationPrerequisites: [] };
+  const home: StoppedHome = { ...source, machineId: destination.machineId, epoch: epoch + 2, updatedAt: 123, moveId: id };
+  const result = { home, disposition: "relocated", moveId: id, stop: {} };
+  journal.begin({ id, kind: "relocate-v0", machineId: hub, expectedEpoch: source.epoch, args: json({ plan }) });
+  journal.record(id, "relocate-checkpoint", json({ checkpoint: { plan, completed: [], captured: null, installed: null, terminal: null, result } }));
+  journal.record(id, "done", json({ value: result }));
+  return plan;
+}
+
+it("reuses a placement check only until the catalog changes", () => {
+  const f = fixture("hub");
+  const open = vi.spyOn(roamReads, "openRoamPathReadOnly");
+  onTestFinished(() => open.mockRestore());
+  expect(cutoverBeforePiResolution(f.root, stopped)).toBe(true);
+  expect(cutoverBeforePiResolution(f.root, stopped)).toBe(true);
+  expect(open).toHaveBeenCalledTimes(1);
+  f.seed(stopped, "stopped");
+  expect(cutoverBeforePiResolution(f.root, stopped)).toBe(false);
+  expect(cutoverBeforePiResolution(f.root, stopped)).toBe(false);
+  expect(open).toHaveBeenCalledTimes(2);
+});
+
+it("does not gate ordinary Pi sessions on the roaming configuration", () => {
+  const f = fixture("hub");
+  f.seed(stopped, "stopped");
+  chmodSync(f.config, 0o644);
+  expect(cutoverBeforePiResolution(f.root, "never-roamed")).toBe(true);
+  expect(cutoverBeforePiResolution(f.root, stopped)).toBe(false);
+  rmSync(f.config);
+  expect(cutoverBeforePiResolution(f.root, "never-roamed")).toBe(true);
+  expect(cutoverBeforePiResolution(f.root, stopped)).toBe(false);
+});
+
 it("cuts over a verified stopped home and isolates an unconverted neighbor", async () => {
-  const f = fixture("hub"), old = f.seed(stopped, "stopped");
+  const f = fixture("hub"), old = f.seed(stopped, "stopped", moveId);
+  vi.stubEnv("HOME", f.root);
+  onTestFinished(() => { vi.unstubAllEnvs(); });
+  const away = { ...old, machineId: box, cwd: join(f.root, "generated"), file: join(f.root, "away.jsonl") };
+  settledLegacyMove(f.journal, outboundId, 3, old, away);
+  settledLegacyMove(f.journal, moveId, 5, away, old, outboundId);
   f.seed(running, "running");
   f.db.prepare("INSERT INTO roam_cursors VALUES ('', ?, 0)").run('spider-local:relocate-managed:["damaged",');
   const before = readManagedHome(f.db, stopped), inode = lstatSync(f.projectFile).ino;
@@ -84,11 +134,100 @@ it("cuts over a verified stopped home and isolates an unconverted neighbor", asy
   expect(result.sessionBlockers).toMatchObject({ damaged: "legacy-record-unconverted" });
   expect(readManagedHome(f.db, stopped)).toEqual(before);
   expect(readManagedHome(f.db, running)).toMatchObject({ epoch: 7, state: "running" });
-  expect(readLocalRecord(f.db, "relocate-managed", stopped).value).toMatchObject({ version: 1, cwd: old.cwd, file: old.file, logicalPath: null, nativeOrigin: null });
+  expect(readLocalRecord(f.db, "relocate-managed", stopped).value).toMatchObject({ version: 1, cwd: old.cwd, file: old.file, logicalPath: ["checkout"], nativeOrigin: {
+    machineId: hub, file: old.file, folder: { path: old.cwd, ino: String(lstatSync(old.cwd, { bigint: true }).ino) },
+  } });
   expect(verifyStoreLink(f.db, worktree)).toMatchObject({ file: f.projectFile, storage: "native", ino: String(inode) });
   expect(resolveProjectReadOnlyIn(f.db, f.cwd, running).dbPath).toBe(f.projectFile);
   expect(readFileSync(f.config, "utf8")).not.toContain("workspaceBytes");
   expect(f.db.prepare("SELECT path FROM roam_repo_maps WHERE repo_key='unused'").get()).toBeDefined();
+});
+
+it("plans a return from a converted legacy box without sending the native folder proof", async () => {
+  const mac = fixture("hub", "native"), remote = fixture("box", "generated-checkout");
+  const agent = join(remote.root, "agent"), sessions = join(agent, "sessions", "roaming");
+  mkdirSync(sessions, { mode: 0o700, recursive: true });
+  mkdirSync(join(remote.root, "herdr"), { mode: 0o700 });
+  writeFileSync(join(remote.root, "herdr", "config.json"), JSON.stringify({ mode: "core-only", globalRoot: remote.root,
+    agentDirectory: agent, core: { binary: "/fixture/hc", config: "/fixture/core.toml" }, shellRc: "/fixture/shell", machines: [] }));
+  const boxed = remote.seed(stopped, "stopped", moveId, hub, join(sessions, `${createHash("sha256").update(stopped).digest("hex")}.jsonl`));
+  const native = mac.seed(stopped, "stopped");
+  mac.db.prepare("DELETE FROM roam_cursors WHERE peer_machine='' AND peer_stream LIKE 'spider-local:relocate-managed:%'").run();
+  mac.db.prepare("UPDATE session_homes SET machine_id=?,move_id=? WHERE session_id=?").run(box, moveId, stopped);
+  const plan = settledLegacyMove(mac.journal, moveId, 5, native, boxed);
+  remote.journal.begin({ id: moveId, kind: "relocate-v0", machineId: hub, expectedEpoch: 5, args: json({ plan }) });
+  remote.journal.record(moveId, "relocate-incoming", json({ plan, expectedKey: worktree }));
+  remote.journal.record(moveId, "relocate-installed", json({ installed: { placement: boxed, session: { file: boxed.file, cwd: boxed.cwd, sessionId: stopped } } }));
+  const peer: Peer = { machineId: box, alias: "legacy-box.invalid", globalRoot: remote.root, node: "/fixture/node", pi: "/fixture/pi", cli: "/fixture/spider", core: "/fixture/hc" };
+  vi.stubEnv("HOME", mac.root);
+  vi.stubEnv("SPIDER_ROAM_PI", process.execPath);
+  vi.stubEnv("PI_CODING_AGENT_DIR", undefined);
+  onTestFinished(() => { vi.unstubAllEnvs(); });
+  const a = openLocalCore(mac.root);
+  onTestFinished(() => a.close());
+  const b = openLocalCore(remote.root);
+  onTestFinished(() => b.close());
+  const home = readManagedHome(a.db, stopped);
+  if (home?.state !== "stopped") throw new Error("fixture home must be stopped on the box");
+  const unexpected = (): never => { throw new Error("Unexpected effect during return planning"); };
+  const options = (core: typeof a, journal: typeof mac.journal): RelocateAdapterOptions => {
+    const git: RelocateAdapterOptions["git"] = { run: unexpected, journal, limits: core.config.limits, scratch: core.root, worktreeCommand: null };
+    return { ...core, globalDb: core.db, journal, limits: core.config.limits,
+      config: { ...core.config, enabled: true, peers: core.config.role === "hub" ? [peer] : [] },
+      homes: createHomeStore({ db: core.db, hubMachineId: hub, localMachineId: core.config.machineId }),
+      clock: { now: () => 124, later: unexpected },
+      sync: { start: unexpected, stop: unexpected, sync: unexpected, barriers: unexpected },
+      transport: { resolve: unexpected, bootstrapProbe: unexpected, exec: unexpected, run: unexpected, read: unexpected, write: unexpected },
+      git, workspaceImport: { ...git, resolveCommonRepository: unexpected, lastExportedSnapshot: unexpected, verifiedArtifactPath: unexpected },
+    };
+  };
+  const boxOptions = options(b, remote.journal);
+  const calls: unknown[] = [];
+  const transport = {
+    resolve: async (target: Peer) => target,
+    async exec(_target: Peer, _args: readonly string[], input: { stdin?: Buffer }) {
+      const request: unknown = JSON.parse(input.stdin!.toString());
+      calls.push(request);
+      process.env.HOME = remote.root;
+      try { return Buffer.from(JSON.stringify(await handleRelocateAgent(request, boxOptions))); }
+      finally { process.env.HOME = mac.root; }
+    },
+  } satisfies Pick<Transport, "resolve" | "exec">;
+  const hubOptions = options(a, mac.journal);
+  const adapters = createRelocateAdapters({ ...hubOptions, transport: { ...hubOptions.transport, ...transport } });
+  try {
+    const result = await adapters.ports.check({ sessionId: stopped, destinationMachine: hub }, home, returnId);
+    expect(result).toMatchObject({ ok: true, value: {
+      sourcePlacement: { cwd: boxed.cwd, file: boxed.file, logicalPath: ["native"], nativeOrigin: null },
+      destinationPlacement: { cwd: native.cwd, file: native.file, logicalPath: ["native"], nativeOrigin: { machineId: hub } },
+    } });
+    expect(calls).toEqual([{ version: 1, kind: "hello" }, { version: 1, kind: "source", hubMachineId: hub, moveId: returnId, source: home, logicalPath: ["native"] }]);
+    expect(readManagedHome(b.db, stopped)).toEqual(home);
+    expect(readManagedHome(a.db, stopped)).toEqual(home);
+  } finally { await adapters.dispose(); }
+});
+
+it("reports a superseded legacy box arrival without blocking a neighbor", async () => {
+  const f = fixture("box"), old = f.seed(stopped, "stopped", moveId, hub);
+  f.seed(running, "running");
+  const source: StoppedHome = { sessionId: stopped, machineId: hub, epoch: 5, state: "stopped", updatedAt: 122, moveId: null, destination: null };
+  const plan = { source, moveId, sourcePlacement: { ...old, machineId: hub }, destinationPlacement: old, startedAt: 123, destinationPrerequisites: [] };
+  f.journal.begin({ id: moveId, kind: "relocate-v0", machineId: hub, expectedEpoch: 5, args: json({ plan }) });
+  f.journal.record(moveId, "relocate-incoming", json({ plan, expectedKey: worktree }));
+  f.journal.record(moveId, "relocate-installed", json({ installed: { placement: old, session: { file: old.file, cwd: old.cwd, sessionId: stopped } } }));
+
+  // A stale local view is not proof that the arrival was superseded.
+  f.db.prepare("UPDATE session_homes SET machine_id=?,epoch=5,move_id=NULL WHERE session_id=?").run(hub, stopped);
+  expect((await inspectContextCutover(f.root)).sessionBlockers[stopped]).toBe("legacy-record-unconverted");
+  f.db.prepare("UPDATE session_homes SET epoch=9,move_id=? WHERE session_id=?").run(returnId, stopped);
+  const home = readManagedHome(f.db, stopped), journal = f.journal.read(moveId);
+  const result = await cutoverContextRecords(f.root);
+  expect(result.archivalCandidates).toContain(moveId);
+  expect(result.sessionBlockers).not.toHaveProperty(stopped);
+  expect(result.converted).toEqual([running]);
+  expect(readManagedHome(f.db, stopped)).toEqual(home);
+  expect(f.journal.read(moveId)).toEqual(journal);
+  expect(readLocalRecord(f.db, "relocate-managed", stopped).value).toEqual(old);
 });
 
 it("retries a failed private copy without changing the saved home or stream", async () => {
@@ -112,6 +251,33 @@ it("retries a failed private copy without changing the saved home or stream", as
   expect(readManagedHome(f.db, stopped)).toEqual(before);
 });
 
+it.each([true, false])("waits for all mapped worktree writers before copying a box repo (has placement: %s)", async hasPlacement => {
+  const f = fixture("box");
+  if (hasPlacement) f.seed(stopped, "stopped");
+  const sibling = join(f.root, "sibling"), siblingState = join(sibling, ".spider");
+  mkdirSync(siblingState, { recursive: true });
+  const db = openDb(join(siblingState, "project.db"));
+  try {
+    migrate(db, "worktree", { machineId: box, globalRoot: f.root });
+    db.prepare("UPDATE roam_meta SET store_key='worktree:previous:sibling' WHERE id=1").run();
+    db.prepare("INSERT INTO sessions(id,started_at) VALUES ('sibling-session',1)").run();
+  } finally { db.close(); }
+  f.db.prepare("INSERT INTO roam_workspace_maps(repo_key,workspace_id,path) VALUES ('previous','sibling',?)").run(sibling);
+  const locks = join(f.root, "herdr", "id-locks");
+  mkdirSync(locks, { recursive: true });
+  const lock = join(locks, `${createHash("sha256").update("sibling-session").digest("hex")}.json`);
+  writeFileSync(lock, "{}", { flag: "wx" });
+
+  const blocked = await cutoverContextRecords(f.root);
+  expect(blocked.blockedStores).toContain(repo);
+  if (hasPlacement) expect(blocked.sessionBlockers[stopped]).toBe("legacy-record-unconverted");
+  expect(readStoreLink(f.db, repo)).toBeUndefined();
+  // The fixture only simulates the sibling releasing its own lock.
+  rmSync(lock);
+  await cutoverContextRecords(f.root);
+  expect(verifyStoreLink(f.db, repo).storage).toBe("private");
+});
+
 it("distinguishes an inaccessible unrelated process from an unverified Pi writer", () => {
   const parent = mkdtempSync(join(realpathSync(testTmpDir()), "cutover-proc-"));
   onTestFinished(() => rmSync(parent, { recursive: true, force: true }));
@@ -128,9 +294,17 @@ it("distinguishes an inaccessible unrelated process from an unverified Pi writer
     throw new Error("Unexpected process inventory path");
   };
   writeFileSync(comm, "unrelated\n");
-  expect(() => assertBoxWritersQuiescent([file], checkout, proc, scan)).not.toThrow();
+  expect(() => assertBoxWritersQuiescent([file], [checkout], proc, scan)).not.toThrow();
   writeFileSync(comm, "pi\n");
-  expect(() => assertBoxWritersQuiescent([file], checkout, proc, scan)).toThrow(denied);
+  expect(() => assertBoxWritersQuiescent([file], [checkout], proc, scan)).toThrow(denied);
+
+  const sibling = join(parent, "sibling");
+  mkdirSync(sibling);
+  rmSync(join(processDir, "cwd"));
+  symlinkSync(sibling, join(processDir, "cwd"));
+  const inventory = (dir: string) => dir === proc ? [pid] : [];
+  expect(() => assertBoxWritersQuiescent([file], [checkout], proc, inventory)).not.toThrow();
+  expect(() => assertBoxWritersQuiescent([file], [checkout, sibling], proc, inventory)).toThrow(/Pi process is still in a mapped checkout/);
 });
 
 it("refuses an unfinished legacy move and retains its placement and journal", async () => {
@@ -151,17 +325,34 @@ it("keeps a config hold on its old worktree without clearing its row", async () 
   const key = JSON.stringify([hub, worktree]);
   const hold = { generation: moveId, hold: { reason: "workspace-config-changed", paths: [".pi/settings.json"] } };
   writeLocal(f.db, "relocate-workspace-config-hold", key, hold);
-  expect((await cutoverContextRecords(f.root)).sessionBlockers[stopped]).toBe("legacy-record-unconverted");
+  const result = await cutoverContextRecords(f.root);
+  expect(result.sessionBlockers[stopped]).toBe("legacy-record-unconverted");
+  expect(result.sessionCauses?.[stopped]).toBe("config-hold");
   expect(readLocalRecord(f.db, "relocate-managed", stopped).value).toEqual(old);
   expect(readLocal(f.db, "relocate-workspace-config-hold", key)).toEqual(hold);
+  const doctor = await runLocalDoctor({ root: f.root, inspectUpgrade: true });
+  expect(doctor.diagnostics).toContainEqual(expect.objectContaining({ severity: "block",
+    reason: expect.stringMatching(/legacy-record-unconverted: session stopped-legacy \(config-hold\).*#resolve-old-holds/),
+  }));
+});
+
+it("points status for an old config hold at the upgrade guide", () => {
+  const text = sessionStatusText({ sessionId: stopped, machineId: hub, homeEpoch: 7, homeState: "stopped", status: "stopped", observedAt: null, reason: null,
+    workspaceConfigHold: { reason: "workspace-config-changed", paths: [".pi/settings.json"] } });
+  expect(text).toContain(".pi/settings.json");
+  expect(text).toContain("docs/guide/roaming-upgrade.md#resolve-old-holds");
 });
 
 it("does not create a replacement DB for a stale map needed by a home", async () => {
   const f = fixture("hub"), old = f.seed(stopped, "stopped");
   const moved = join(f.root, "missing-project.db");
   writeLocal(f.db, "mapping-redirect", worktree, moved);
-  expect((await inspectContextCutover(f.root)).sessionBlockers[stopped]).toBe("legacy-record-unconverted");
-  expect((await cutoverContextRecords(f.root)).sessionBlockers[stopped]).toBe("legacy-record-unconverted");
+  const before = await inspectContextCutover(f.root);
+  expect(before.sessionBlockers[stopped]).toBe("legacy-record-unconverted");
+  expect(before.sessionCauses?.[stopped]).toBe("store-unproved");
+  const after = await cutoverContextRecords(f.root);
+  expect(after.sessionBlockers[stopped]).toBe("legacy-record-unconverted");
+  expect(after.sessionCauses?.[stopped]).toBe("store-unproved");
   expect(readLocalRecord(f.db, "relocate-managed", stopped).value).toEqual(old);
   expect(lstatSync(moved, { throwIfNoEntry: false })).toBeUndefined();
 });

@@ -68,6 +68,25 @@ function fixture({ git = true } = {}) {
   return { globalRoot, cwd, bound, global, current, file, machine, identity, probe, ports, worktree, ctx };
 }
 
+it("directs Pi to Start when its local placement still needs conversion", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const f = fixture({ git: false });
+  writeFileSync(join(f.globalRoot, "roam", "config.json"), JSON.stringify({ enabled: true, role: "hub",
+    machineId: f.machine, hubMachineId: f.machine, coreUnit: "fixture.service" }), { mode: 0o600 });
+  const old = { sessionId: "session-1", machineId: f.machine, historyMachine: f.machine, file: f.file,
+    cwd: f.cwd, repository: f.cwd, repoKey: "fixture", workspaceId: "current", stores: ["worktree:fixture:current", "repo:fixture"] };
+  writeLocal(f.global, "relocate-managed", old.sessionId, old);
+  f.global.prepare("INSERT INTO session_homes (session_id,machine_id,epoch,updated_at,state) VALUES (?,?,1,1,'running')").run(old.sessionId, f.machine);
+  const host = createHostSessionFixture({ cwd: f.cwd, sessionId: old.sessionId, sessionFile: f.file });
+  const gate = registerAdmission(host.pi as unknown as ExtensionAPI, f.ports);
+  try {
+    for (const hook of host.hooks.get("session_start") ?? []) await hook({}, host.ctx);
+    expect(gate.inspect()).toMatchObject({ kind: "blocked", blockers: [{ detail: expect.stringContaining("spider roam start session-1") }] });
+    expect(f.global.prepare("SELECT peer_stream FROM roam_cursors WHERE peer_machine='' AND peer_stream LIKE 'spider-local:relocate-managed:%'").pluck().all())
+      .toEqual([`spider-local:relocate-managed:${JSON.stringify([old.sessionId, old])}`]);
+  } finally { await gate.close(); }
+});
+
 it("seeds and discovers a box session in the linked DB without writing to its arrival folder", async () => {
   const f = fixture({ git: false }), cwd = join(root, "empty-arrival");
   vi.spyOn(nativePaths, "discoverGit").mockImplementation(root => ({ root, checkedAt: 0, fingerprint: "fixture" }));
@@ -117,7 +136,7 @@ function placedSession(id: string) {
   const file = join(f.globalRoot, `${id}.jsonl`);
   writeFileSync(file, JSON.stringify({ type: "session", version: 3, id, cwd: f.cwd }) + "\n");
   writeLocal(f.global, "relocate-managed", id, { version: 1, sessionId: id, machineId: f.machine, historyMachine: f.machine,
-    cwd: arrival, file, logicalPath: [], stores: [worktreeKey, repoKey], nativeOrigin: null });
+    cwd: arrival, file, logicalPath: ["placement"], stores: [worktreeKey, repoKey], nativeOrigin: null });
   return { ...f, arrival, worktree, bound, worktreeKey, file };
 }
 

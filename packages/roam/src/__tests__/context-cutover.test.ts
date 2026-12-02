@@ -31,6 +31,8 @@ const worktree = "worktree:previous:old-checkout";
 const moveId = "v0-33333333-3333-4333-8333-333333333333" as RelocateId;
 const outboundId = "v0-44444444-4444-4444-8444-444444444444" as RelocateId;
 const returnId = "v0-55555555-5555-4555-8555-555555555555" as RelocateId;
+const laterId = "v0-66666666-6666-4666-8666-666666666666" as RelocateId;
+const olderId = "v0-77777777-7777-4777-8777-777777777777" as RelocateId;
 const stopped = "stopped-legacy" as SessionId;
 const running = "running-legacy" as SessionId;
 
@@ -235,19 +237,37 @@ it("reports a superseded legacy box arrival without blocking a neighbor", async 
 });
 
 function recordLegacySource(f: ReturnType<typeof fixture>) {
-  f.journal.begin({ id: returnId, kind: "relocate-v0", machineId: box, expectedEpoch: 7, args: {} });
+  // As on real machines: the hub's machine ID and the move ID in the capture.
+  // The hub, not this journal, holds the result.
+  f.journal.begin({ id: returnId, kind: "relocate-v0", machineId: hub, expectedEpoch: 7, args: {} });
   f.journal.record(returnId, "workspace-snapshot-refs", { root: f.cwd, refs: [] });
   f.journal.record(returnId, "workspace-bundle", { artifactId: "bundle", byteLength: 1, stage: "final" });
-  f.journal.record(returnId, "relocate-capture", { captured: { session: { sessionId: stopped } } });
+  f.journal.record(returnId, "relocate-capture", { captured: { session: { sessionId: stopped }, workspace: { moveId: returnId } } });
 }
 
-it("does not block a settled legacy departure or change its saved records", async () => {
+/** The departure's final home is on the hub at the expected epoch plus 2. */
+const departed = { machine: hub as string, epoch: 9, move: returnId as string | null, state: "stopped", destination: null as string | null };
+/** As on real machines: the superseded arrival from the hub, then the
+ * capture-only record of the move back, then the given synced home. */
+function departure(home: Partial<typeof departed> | undefined) {
   const f = fixture("box"), old = f.seed(stopped, "stopped", moveId, hub);
   recordLegacyArrival(f, old);
   recordLegacySource(f);
-  f.db.prepare("UPDATE session_homes SET machine_id=?,epoch=9,move_id=? WHERE session_id=?").run(hub, returnId, stopped);
+  if (home) {
+    const h = { ...departed, ...home };
+    f.db.prepare("UPDATE session_homes SET machine_id=?,epoch=?,move_id=?,state=?,destination=? WHERE session_id=?")
+      .run(h.machine, h.epoch, h.move, h.state, h.destination, stopped);
+  } else f.db.prepare("DELETE FROM session_homes WHERE session_id=?").run(stopped);
+  // A later move back here installs a current placement, as a real arrival does.
+  if (home?.move === laterId) writeLocal(f.db, "relocate-managed", stopped, { version: 1, sessionId: stopped, machineId: box,
+    historyMachine: box, cwd: old.cwd, file: old.file, stores: [worktree, repo], logicalPath: ["checkout"], nativeOrigin: null });
+  return { f, old };
+}
+
+it("does not block a settled legacy departure or change its saved records", async () => {
+  const { f, old } = departure({});
   const home = readManagedHome(f.db, stopped), journal = f.journal.read(returnId), arrival = f.journal.read(moveId);
-  const operation = { machineId: box, state: "pending" };
+  const operation = { machineId: hub, state: "pending" };
   expect(f.journal.lookupOperation(returnId)).toEqual(operation);
 
   expect((await inspectContextCutover(f.root)).sessionBlockers).not.toHaveProperty(stopped);
@@ -261,23 +281,34 @@ it("does not block a settled legacy departure or change its saved records", asyn
   expect(f.journal.read(moveId)).toEqual(arrival);
 });
 
-it.each(["moving home", "local home", "missing home", "extra action", "second session"] as const)(
-  "still blocks a legacy departure: %s", async reason => {
-    const f = fixture("box");
-    f.seed(stopped, "stopped", returnId, hub);
-    recordLegacySource(f);
-    if (reason !== "local home") f.db.prepare("UPDATE session_homes SET machine_id=? WHERE session_id=?").run(hub, stopped);
-    if (reason === "moving home") f.db.prepare("UPDATE session_homes SET state='moving',destination=? WHERE session_id=?").run(box, stopped);
-    if (reason === "missing home") f.db.prepare("DELETE FROM session_homes WHERE session_id=?").run(stopped);
-    if (reason === "extra action") f.journal.record(returnId, "unknown-action", {});
-    if (reason === "second session") f.seed(running, "stopped", returnId);
+it.each([
+  ["stopped after it arrived", { epoch: 10 }],
+  ["a later move brought it back here", { machine: box, epoch: 11, move: laterId }],
+] as const)("does not block a settled legacy departure: %s", async (_, home) => {
+  const { f } = departure(home);
 
-    const result = await inspectContextCutover(f.root);
-    expect(result.sessionBlockers[stopped]).toBe("legacy-record-unconverted");
-    expect(result.sessionCauses?.[stopped]).toBe("move-unsettled");
-    if (reason === "second session") expect(result.sessionCauses?.[running]).toBe("move-unsettled");
-  },
-);
+  expect((await inspectContextCutover(f.root)).sessionBlockers).not.toHaveProperty(stopped);
+});
+
+it.each([
+  ["moving home", { state: "moving", destination: box }],
+  ["home here with this move", { machine: box }],
+  ["home one epoch short", { epoch: 8 }],
+  ["synced view older than the capture", { epoch: 8, move: olderId }],
+  ["later move not past the final epoch", { machine: box, move: laterId }],
+  ["missing home", undefined],
+  ["extra action", {}],
+  ["second session, refused before this rule", {}],
+] as const)("still blocks a legacy departure: %s", async (reason, home) => {
+  const { f } = departure(home);
+  if (reason === "extra action") f.journal.record(returnId, "unknown-action", {});
+  if (reason.startsWith("second session")) f.seed(running, "stopped", returnId);
+
+  const result = await inspectContextCutover(f.root);
+  expect(result.sessionBlockers[stopped]).toBe("legacy-record-unconverted");
+  expect(result.sessionCauses?.[stopped]).toBe("move-unsettled");
+  if (reason.startsWith("second session")) expect(result.sessionCauses?.[running]).toBe("move-unsettled");
+});
 
 it("retries a failed private copy without changing the saved home or stream", async () => {
   const f = fixture("box"), old = f.seed(stopped, "stopped");

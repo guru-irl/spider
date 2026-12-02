@@ -2,8 +2,9 @@ import type { SessionAddress } from "./protocol.js";
 import type { LocalSessionInfo, RemoteSessionInfo } from "./types.js";
 import { isRemoteSessionInfo } from "./broker/protocol.js";
 import type { RelayTarget } from "./relay-protocol.js";
+import { V0_INTERCOM_BYTES } from "./roam-v0-constants.js";
 
-export const V0_INTERCOM_BYTES: number = 256 * 1024;
+export { V0_INTERCOM_BYTES };
 export const V0_TEXT_BYTES: number = V0_INTERCOM_BYTES - 8 * 1024;
 export const V0_INTERCOM_MS = 20_000;
 export const V0_INTERCOM_POST_CHECK_MS = 2000;

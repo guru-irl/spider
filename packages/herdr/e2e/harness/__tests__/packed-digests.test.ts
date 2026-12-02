@@ -12,7 +12,7 @@ describe('packed roaming output evidence', () => {
   it('records the actual digest of every declared roaming output and rejects a missing output', () => {
     const root = mkdtempSync(join(scratchRoot(), 'packed-digests-'));
     onTestFinished(() => rmSync(root, { recursive: true, force: true }));
-    const roaming = Object.keys(roamEntries).map(name => `dist/roam/${name}.mjs`);
+    const roaming = (Object.keys(roamEntries) as (keyof typeof roamEntries)[]).map(name => `dist/roam/${name}.mjs` as const);
     const other = ['dist/extension.js', 'dist/herdr/cli.mjs', 'dist/herdr/viewer.mjs', 'dist/herdr/remote-runtime.mjs',
       'dist/herdr/viewer-pi.mjs', 'dist/intercom/broker.mjs', 'scripts/package-extension.ts'];
     for (const entry of [...other, ...roaming]) {

@@ -9,13 +9,16 @@ import { checkoutRoot, scratchRoot, HarnessError, ownedPath, type OwnedPath } fr
 import roamEntries from '../../../../scripts/roam-entries.json' with { type: 'json' };
 
 export const PACKED_ROOT_ENV = 'SPIDER_HERDR_E2E_PACKED_ROOT';
-export const PACKED_ENTRIES: readonly string[] = ['dist/extension.js', 'dist/herdr/cli.mjs', 'dist/herdr/viewer.mjs', 'dist/herdr/remote-runtime.mjs',
-  'dist/herdr/viewer-pi.mjs', ...Object.keys(roamEntries).map(name => `dist/roam/${name}.mjs`),
-  'dist/intercom/broker.mjs', 'scripts/package-extension.ts'];
+const fixedEntries = ['dist/extension.js', 'dist/herdr/cli.mjs', 'dist/herdr/viewer.mjs', 'dist/herdr/remote-runtime.mjs',
+  'dist/herdr/viewer-pi.mjs', 'dist/intercom/broker.mjs', 'scripts/package-extension.ts'] as const;
+type RoamEntry = `dist/roam/${keyof typeof roamEntries}.mjs`;
+export type PackedEntry = (typeof fixedEntries)[number] | RoamEntry;
+export const PACKED_ENTRIES: readonly PackedEntry[] = [...fixedEntries,
+  ...(Object.keys(roamEntries) as (keyof typeof roamEntries)[]).map(name => `dist/roam/${name}.mjs` as const)];
 export interface PackedBuild {
   /** The extracted package directory, which pi loads as an installed package. */
   root: OwnedPath;
-  digests: Record<string, string>;
+  digests: Record<PackedEntry, string>;
   cli: OwnedPath; viewer: OwnedPath; extension: OwnedPath; extensionEntry: OwnedPath; remoteRuntime: OwnedPath; roamCli: OwnedPath; roamSupervisor: OwnedPath; intercomBroker: OwnedPath;
 }
 

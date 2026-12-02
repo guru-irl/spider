@@ -24,6 +24,8 @@ import type { StoreCut } from "./move-store-cuts";
 
 export interface SyncPorts {
   config: RoamConfig; globalDb: Db; transport: Transport; journal: Journal; clock: Clock; stores: StorePort;
+  /** Leave actual first-home creation to fenced relocation on v0. */
+  assignLegacyFirstHomes?: boolean;
   /** Hosting composition supplies the private hub journal and retire-only reconnect delivery. */
   revocationDb?: Db;
   retireOnly?(peer: Peer, reply: Extract<SyncHandshake, { kind: "retire-only" }>): Promise<void>;
@@ -464,7 +466,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
         }
         return true;
       });
-      assignHomes();
+      if (ports.assignLegacyFirstHomes !== false) assignHomes();
       for (const key of keys) {
         if (!globalReady) break;
         if (blocked(key)) continue;

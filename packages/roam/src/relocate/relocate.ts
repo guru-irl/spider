@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { Clock } from "../contracts";
 import type { RelocateProgressObserver } from "./move-progress";
 import { AwayHomeRecoveryRequired, MacSessionOccupied } from "./home-refusals";
@@ -224,6 +225,7 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
       let checkedFirst: RelocateCheckpoint | undefined;
       let firstMarkTiming: StartedTiming | undefined;
       let initialPlacement: SessionPlacement | undefined;
+      let firstHomeAssigned = false;
       if (!home) {
         const machineId = value(await ports.initialSource(request.sessionId));
         reportSource(machineId);
@@ -236,10 +238,26 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
           await save(checkedFirst, checkTiming);
           firstMarkTiming = beginTiming("mark-moving");
         }
-        home = await ports.homes.initialize(request.sessionId, machineId);
+        const id = request.sessionId;
+        const existing = await ports.readExactHome(id);
+        if (existing.kind === "present" && existing.home) refuse("home-conflict", "The initial session home changed during check.");
+        // Replacing a prior attempt's token never reopens resident admission.
+        const fenceId = randomUUID();
+        try {
+          value(await ports.fenceResident(machineId, id, fenceId));
+          home = await ports.homes.initialize(id, machineId);
+        } catch (error) {
+          // Either acknowledgement could be lost after the write committed.
+          // An unreadable or legacy row is not evidence of raw absence.
+          try {
+            if ((await ports.readExactHome(id)).kind === "absent") await ports.unfenceResident(machineId, id, fenceId);
+          } catch { /* Leave the token in place for a fenced retry. */ }
+          throw error;
+        }
         if (!sameHome({ ...home, updatedAt: candidate.updatedAt }, candidate)) {
           refuse("home-conflict", "The initial session home changed during check.");
         }
+        firstHomeAssigned = true;
       }
       if (home.state === "running" && home.machineId === request.destinationMachine && home.moveId) {
         const pending = await loadCheckpoint(home);
@@ -299,14 +317,15 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
         value(await ports.activate(home, placement));
         const localPid = await ports.unlabelledLocalRunner?.(home);
         if (localPid) return { ok: true, value: { moveId, home, placement,
-          terminal: `pid:${localPid}`, localPid, disposition: "already-home" } };
+          terminal: `pid:${localPid}`, localPid, disposition: "already-home", ...(firstHomeAssigned && { firstHomeAssigned: true as const }) } };
         step = "start-destination";
         entering(step);
         const started = await start(home, placement);
         step = "confirm";
         if (!started.confirmed) entering(step);
         const confirmed = started.confirmed ?? await confirm(home, placement);
-        return { ok: true, value: { moveId, home, placement, terminal: confirmed.terminal, disposition: "already-home" } };
+        return { ok: true, value: { moveId, home, placement, terminal: confirmed.terminal, disposition: "already-home",
+          ...(firstHomeAssigned && { firstHomeAssigned: true as const }) } };
       }
       let checkpoint: RelocateCheckpoint;
       if (home.state === "moving") {

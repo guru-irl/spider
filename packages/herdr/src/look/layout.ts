@@ -119,7 +119,9 @@ export function buildGlassLayout(currentMain: unknown, names: CloneNames, instal
   const oldPadding = oldWork?.padding;
   work.padding = managedPadding.some(value => isDeepStrictEqual(oldPadding, value))
     ? structuredClone(workPadding) : retained(oldWork, 'padding', 8, workPadding);
-  work.gap = retained(oldWork, 'gap', 8, 6);
+  // The panel sits flush against the panes. Herdr's stock 8 and the 6 this
+  // look shipped before are ours to move; any other gap is the user's.
+  work.gap = [8, 6].includes(oldWork?.gap as number) ? 0 : retained(oldWork, 'gap', 8, 0);
   const previousPaneBorder = { width: 0.5, color: '#38383a' };
   active[0].border = retained(oldActive, 'border', previousPaneBorder, retained(active[0], 'border', undefined, edits.main.border));
   Object.assign(pane, structuredClone(edits.pane)); delete pane.shadow;

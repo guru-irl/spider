@@ -9,7 +9,7 @@ import { readMachineIdentity } from "@spider/db-core/roam/machine";
 import { roamMachineRoleMatches, writeRoamMachineRole } from "@spider/db-core/roam/machine-role";
 import { openRoamPathReadOnly } from "@spider/db-core/roam/reads";
 import { legacyCutoverLocator, linkLegacyCutoverStore } from "@spider/db-core/roam/repo-map";
-import { associateFolder, containsPath, listStoreLinks, readFolderAssociation, readStoreLink, verifyStoreLink } from "@spider/db-core/roam/store-links";
+import { associateFolder, containsPath, listStoreLinks, readStoreLink, verifyStoreLink } from "@spider/db-core/roam/store-links";
 import { storeScope } from "@spider/db-core/roam/codec";
 import type { StoreKey } from "@spider/db-core/roam/types";
 import type { RoamConfig } from "../contracts";
@@ -301,14 +301,6 @@ export function runContextCutover(root: string, db: Db, config: RoamConfig, writ
               if (role === "box") assertBoxWritersQuiescent([file], cwd);
               linkLegacyCutoverStore(db, key, role, intent, options?.afterPrivateCopy);
             } else if (intent || write) blockedKeys.add(key);
-          } catch { blockedKeys.add(key); }
-        }
-        if (write) for (const [key, path] of mapped) {
-          if (!key.startsWith("worktree:") || blockedKeys.has(key) || result.globalBlockers.length || role !== config.role) continue;
-          try {
-            const stores = parseMoveStores([key, `repo:${key.slice(9, key.lastIndexOf(":"))}`]);
-            if (!readStoreLink(db, stores[0]) || !readStoreLink(db, stores[1]) || holds.has(key)) continue;
-            if (!readFolderAssociation(db, path)) associateFolder(db, { ...folderIdentity(path), worktreeKey: stores[0], repoKey: stores[1] });
           } catch { blockedKeys.add(key); }
         }
         result.blockedStores.push(...blockedKeys);

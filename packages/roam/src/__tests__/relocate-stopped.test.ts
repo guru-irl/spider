@@ -279,11 +279,15 @@ it("completes via the CLI without copying new Pi settings or requiring config re
   expect(f.membership(true)).toEqual({ epoch: 3, state: "active" });
   expect(await f.runtime.stopSession({ operationId: "fixture-stop", sessionId: id, machineId: destination, homeEpoch: 3, mode: "graceful" }))
     .toMatchObject({ outcome: "complete", homeEpoch: 4, homeState: "stopped" });
-  expect(await client.sessionStatus({ sessionId: id })).not.toHaveProperty("workspaceConfigHold");
+  const observedAt = f.runtime.options.clock.now();
+  expect(await client.sessionStatus({ sessionId: id })).toEqual({ sessionId: id, machineId: destination,
+    homeEpoch: 4, homeState: "stopped", status: "stopped", reason: null, observedAt });
   out.length = 0;
-  expect(await runSessionAction({ kind: "start", session: id }, f.config, f.hub.db, client, io, false)).toBe(0);
-  expect(out.join("")).toMatch(/Running/);
-  expect(out.join("")).not.toMatch(/Project config changed|\.pi\/settings\.json/);
+  const wall = vi.spyOn(Date, "now").mockReturnValue(observedAt);
+  try { expect(await runSessionAction({ kind: "start", session: id }, f.config, f.hub.db, client, io, false)).toBe(0); }
+  finally { wall.mockRestore(); }
+  expect(out.join("").replace(/^Operation [0-9a-f-]{36}\./, "Operation <id>.")).toBe(
+    `Operation <id>. Session ${id}: Running. Home ${destination}, state running, epoch 5. Last observation ${new Date(observedAt).toISOString()} (0 seconds ago).\n`);
   expect(err).toEqual([]);
   expect(await client.sessionStatus({ sessionId: id })).toMatchObject({ status: "running", homeEpoch: 5 });
   expect(f.membership(true)).toEqual({ epoch: 5, state: "active" });
@@ -302,8 +306,8 @@ it("does not report a copied Pi config hold after a later Stop record", async ()
   expect(await f.runtime.stopSession({ ...request, operationId: "second-stop", homeEpoch: 4 })).toMatchObject({ outcome: "complete", homeEpoch: 4 });
   expect(f.stopStore.current(id)).toMatchObject({ action: "stop", committed: { state: "stopped", epoch: 4 } });
   const result = await f.runtime.sessionStatus(id);
-  expect(result).toMatchObject({ status: "stopped", homeEpoch: 4 });
-  expect(result).not.toHaveProperty("workspaceConfigHold");
+  expect(result).toEqual({ sessionId: id, machineId: destination, homeEpoch: 4, homeState: "stopped",
+    status: "stopped", reason: null, observedAt: f.runtime.options.clock.now() });
   expect(f.launches).toEqual([destination]);
   expectCleanArrival(f.arrival);
 });

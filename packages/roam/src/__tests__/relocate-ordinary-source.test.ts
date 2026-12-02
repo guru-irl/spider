@@ -144,18 +144,22 @@ describe("ordinary Mac source", () => {
       blocker = `PID ${child.pid} (pi)`;
     } else if (writer === "subagent run") {
       f.project.prepare("INSERT INTO runs (id,session_id,agent,status) VALUES ('run-z',?,'worker','running')").run(sid);
-      blocker = "subagent run run-z";
+      blocker = "subagent run run-z (pi; no PID yet)";
     } else {
       const job = join(f.cwd,".spider","scratch","bg","job-z"); mkdirSync(job,{recursive:true});
       writeFileSync(join(job,"job.json"),JSON.stringify({schema:1,id:"job-z",cwd:f.cwd,ownerSessionId:sid,argv:["node","fixture.cjs"]}));
-      blocker = "background job job-z";
+      blocker = "background job job-z (node; PID unavailable)";
     }
     const stopped = await runtime.adapters.ports.stopSource(p, moving);
-    expect(stopped).toMatchObject({ok:false,refusal:{code:"session-busy",message:expect.stringContaining(blocker)}});
+    const message = `Local processes or jobs are still present: ${blocker}.`;
+    expect(stopped).toMatchObject({ ok: false, refusal: { code: "session-busy", message } });
     scanLocks.length = 0;
     const result = await runtime.services.setHome({sessionId:sid,destinationMachine:box,force:true,confirmation:`reassign ${sid} to ${box}; source will not run`});
-    expect(result).toMatchObject({ok:false,refusal:{code:"session-busy",message:expect.stringContaining(blocker),nextStep:expect.stringContaining("Close these, then rerun set-home --force")}});
-    expect(stopped.ok || stopped.refusal.message).not.toContain("Close every pi");
+    // Context Stop checks this session's writers. Forced set-home still checks the entire checkout.
+    expect(result).toMatchObject({ ok: false, refusal: { code: "session-busy",
+      message: `${message} Close every pi in this checkout, including pi for other sessions.`,
+      nextStep: "Close these, then rerun set-home --force.",
+    } });
     expect(scanLocks).toEqual([process.pid]);
     expect(child?.exitCode ?? null).toBeNull();
     expect(requests).toEqual(["locate"]);

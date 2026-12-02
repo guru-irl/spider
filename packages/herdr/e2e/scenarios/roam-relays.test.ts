@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { existsSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { expect } from 'vitest';
 import { listV0RelayLinks, submitV0Relay, type RelayLinkView } from '@spider/intercom/broker/roam-relay-client';
@@ -264,8 +264,11 @@ async function relayPoll(suite: Suite): Promise<void> {
   try {
     const emptyCall = open('empty', 20_000);
     const firstStart = await startedAfter(-1, emptyCall);
-    const probe = await open('empty-probe', 0).reply;
+    const pendingProbe = open('empty-probe', 0).reply;
+    await writeFile(join(suite.root, 'early-hold'), 'release');
+    const probe = await pendingProbe;
     expect(probe.submissions).toEqual([]);
+    await waitFor('early held reply', () => emptyCall.returned(), Boolean, deadline(20_000));
     expect(emptyCall.returned()).toBe(false);
     const probeStart = (await listV0RelayLinks(sender.agent)).find(link => link.linkId === linkId)?.lastCallMs;
     if (probeStart === null || probeStart === undefined) throw new Error('Empty probe was not recorded');

@@ -104,6 +104,9 @@ jobs:
           TMPDIR="$GITHUB_WORKSPACE/.spider/scratch/tmp" bash scripts/ci/build-legacy-intercom.sh \
             "$GITHUB_WORKSPACE/.spider/scratch/pre-link-source" "$RUNNER_TEMP/compat-intercom"
 
+      - name: Typecheck headless story sources
+        run: TMPDIR="$PWD/.spider/scratch/tmp" npm run typecheck:herdr:e2e
+
       - name: Install the pinned Linux core
         run: |
           set -euo pipefail

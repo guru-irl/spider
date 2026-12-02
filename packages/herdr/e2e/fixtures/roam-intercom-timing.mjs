@@ -23,3 +23,7 @@ channel('spider.intercom.delivery').subscribe(event => {
   }
   appendFileSync(file, JSON.stringify({ messageId, phase, ns: String(monotonicNs) }) + '\n');
 });
+
+const timingChannel = channel('spider.intercom.delivery');
+const originalPublish = timingChannel.publish.bind(timingChannel);
+timingChannel.publish = event => originalPublish({ ...event, text: 'fixture payload' });

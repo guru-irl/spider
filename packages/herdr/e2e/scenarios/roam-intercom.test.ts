@@ -6,6 +6,7 @@ import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { openDbReadOnly } from '@spider/db-core';
+import { readFolderAssociation } from '@spider/db-core/roam/store-links';
 import { requestHubControl } from '../../../roam/src/control-socket.js';
 import type { IntercomEdgeState } from '../../../roam/src/intercom-contracts.js';
 import { registerScenarios, storyId, type ScenarioDefinition } from '../harness/scenario.js';
@@ -35,6 +36,46 @@ export async function coldCliStartup(invoke: Suite['invoke'], entry: string, env
 async function call(session: InteractiveDriver, marker: string, id = marker): Promise<ObservedEvent> {
   await session.prompt(mark(marker));
   return session.toolResult(id, deadline(30_000));
+}
+
+async function assertUnlinkedBoxSession(suite: Suite, hub: Machine, box: Machine, values: ScriptFile['scripts']): Promise<void> {
+  const cwd = suite.ownPath(join(box.env.HOME, 'unlinked-project'));
+  await mkdir(cwd, { mode: 0o700 });
+  const id = randomUUID(), file = suite.ownPath(join(box.sessions, `${id}.jsonl`));
+  await writeFile(file, JSON.stringify({ type: 'session', version: 3, id, cwd }) + '\n', { mode: 0o600, flag: 'wx' });
+  const replies = { 'box-local-first': 'ordinary local reply', 'box-local-second': 'another ordinary local reply' };
+  await writeScript(suite.pi.scriptPath, { story: suite.story, scripts: { ...values,
+    ...Object.fromEntries(Object.entries(replies).map(([key, reply]) => [key, parentTurns(text(reply))])),
+  } });
+  // Use RPC to count the actual UI notifications, not the terminal redraws.
+  // Unlike launchMachinePi, this launch must not link the fresh folder.
+  const pi = await suite.launchPi({ mode: 'rpc', cwd, label: 'R11-unlinked-box', args: ['--session', file, '--name', 'ordinary-box'],
+    extraEnv: { ...box.env, GIT_CEILING_DIRECTORIES: suite.root } }) as RpcDriver;
+  try {
+    expect(await pi.waitEvent('session_start', () => true, deadline(30_000))).toMatchObject({ sessionId: id, sessionFile: file });
+    for (const [marker, reply] of Object.entries(replies)) {
+      expect((await pi.prompt(mark(marker))).type).toBe('agent_settled');
+      expect((await pi.events()).some(row => row.type === 'message_end' && row.role === 'assistant' && JSON.stringify(row.content).includes(reply))).toBe(true);
+    }
+    const notices = pi.records().filter(row => row.type === 'extension_ui_request' && row.method === 'notify' &&
+      String(row.message).includes('participant-store-mapping-failed'));
+    await suite.evidence('R11-unlinked-box.json', { sessionId: id, notices });
+    expect(notices).toEqual([expect.objectContaining({ notifyType: 'warning' })]);
+    const catalog = openDbReadOnly(join(box.global, 'spider.db'));
+    let project: ReturnType<typeof openDbReadOnly>;
+    try {
+      project = openDbReadOnly(join(cwd, '.spider', 'project.db'));
+      if (!catalog || !project) throw new Error('ordinary box startup did not register a native project');
+      expect(readFolderAssociation(catalog, cwd)).toBeUndefined();
+      expect(catalog.prepare('SELECT 1 FROM session_homes WHERE session_id=?').get(id)).toBeUndefined();
+      expect(catalog.prepare('SELECT 1 FROM roam_locations WHERE session_id=?').get(id)).toBeUndefined();
+      expect(project.prepare('SELECT 1 FROM sessions WHERE id=?').get(id)).toBeDefined();
+      expect(project.prepare('SELECT 1 FROM roam_sessions WHERE session_id=?').get(id)).toBeUndefined();
+    } finally { project?.close(); catalog?.close(); }
+    const move = await suite.invoke(process.execPath, [suite.packed.roamCli, 'roam', 'relocate', id, 'mac', '--json'], hub.env);
+    expect(move.exitCode, move.stderr).toBe(1);
+    expect(JSON.parse(move.stdout)).toMatchObject({ ok: false, refusal: { code: 'session-not-found' } });
+  } finally { await pi.close(); }
 }
 
 async function actions(suite: Suite): Promise<void> {
@@ -271,6 +312,7 @@ async function actions(suite: Suite): Promise<void> {
       retainedQueue = { rpcId, send: rpcSend, receipts, drained };
     } finally { await rpcReceiver.close(); }
 
+    await assertUnlinkedBoxSession(suite, network.machines[0], network.machines[1], values);
     await suite.evidence('R11-actions.json', { ids, localId, queuedLocal: queuedLocal.result, replay, steer: steer.result, retained, unknown, afterUnknown: afterUnknown.result, later, exclusion, reloadedSteer, retainedQueue,
       roster: roster.result, cwd: cwd.result, status: status.result,
       ambiguous: ambiguous.result, hidden: hidden.result, sent: sent.result, cancelled: cancelled.result, pending: pending.result,

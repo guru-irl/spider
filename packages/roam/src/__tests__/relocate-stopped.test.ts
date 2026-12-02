@@ -60,7 +60,25 @@ it("refuses departure when the sibling enrolled agent's transcript chain becomes
   const before = readFileSync(f.boxTranscript), calls = f.calls.length;
   chmodSync(join(f.boxAgent, "sessions"), 0o770);
   const returned = await f.relocate(mac);
-  expect(returned, JSON.stringify(returned)).toMatchObject({ ok: false, step: "check", refusal: { code: "home-conflict" } });
+  expect(returned, JSON.stringify(returned)).toMatchObject({ ok: false, step: "check", refusal: { code: "destination-not-provisioned" } });
+  expect(await f.runtime.homes.read(id)).toEqual(moved.ok && moved.value.home);
+  expect(readFileSync(f.boxTranscript)).toEqual(before);
+  expect(f.calls.slice(calls).some(({ input }) => input.kind === "stop")).toBe(false);
+});
+
+it.each(["missing config", "environment mismatch"] as const)("refuses departure from the enrolled agent with %s", async fault => {
+  const f = await contextRelocateFixture({ siblingAgent: true });
+  const moved = await f.relocate();
+  expect(moved).toMatchObject({ ok: true, value: { home: { machineId: destination } } });
+  const before = readFileSync(f.boxTranscript), calls = f.calls.length;
+  if (fault === "missing config") unlinkSync(herdrConfig(f));
+  else {
+    const other = join(f.boxHome, "other-agent");
+    mkdirSync(other, { mode: 0o700 });
+    f.setBoxAgentEnv(other);
+  }
+  const returned = await f.relocate(mac);
+  expect(returned, JSON.stringify(returned)).toMatchObject({ ok: false, step: "check", refusal: { code: "destination-not-provisioned" } });
   expect(await f.runtime.homes.read(id)).toEqual(moved.ok && moved.value.home);
   expect(readFileSync(f.boxTranscript)).toEqual(before);
   expect(f.calls.slice(calls).some(({ input }) => input.kind === "stop")).toBe(false);
@@ -124,8 +142,13 @@ it.each(["missing", "invalid", "unreadable"] as const)("refuses an enrolled agen
   const f = await contextRelocateFixture();
   const file = herdrConfig(f);
   if (kind === "missing") unlinkSync(file);
-  else if (kind === "unreadable") chmodSync(file, 0o000);
-  else {
+  else if (kind === "unreadable") {
+    const read = fs.readFileSync;
+    vi.spyOn(fs, "readFileSync").mockImplementation(((path: fs.PathOrFileDescriptor, options?: unknown) => {
+      if (path === file) throw Object.assign(new Error("Fixture read denied"), { code: "EACCES" });
+      return Reflect.apply(read, fs, options === undefined ? [path] : [path, options]);
+    }) as typeof fs.readFileSync);
+  } else {
     writeFileSync(`${file}.new`, "invalid json", { mode: 0o600, flag: "wx" });
     renameSync(`${file}.new`, file);
   }

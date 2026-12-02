@@ -174,7 +174,10 @@ function boxSourceFile(placement: PlacementV1, options: RelocateAdapterOptions):
     const st = lstatSync(path, { bigint: true });
     if (!st.isFile() || st.uid !== BigInt(process.getuid!()) || st.ino === 0n) throw new Error("Different transcript");
     return { path, dev: String(st.dev), ino: String(st.ino) };
-  } catch { throw conflict("The box's Pi agent directory or exact source transcript changed."); }
+  } catch (error) {
+    if (error instanceof MoveRefusal && error.code === "destination-not-provisioned") throw error;
+    throw conflict("The box's Pi agent directory or exact source transcript changed.");
+  }
 }
 function proveBoxDeparture(decision: BoxDecision, options: RelocateAdapterOptions): void {
   assertBoxDepartureSpace(options.root);

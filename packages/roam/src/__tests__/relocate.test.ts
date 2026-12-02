@@ -1,4 +1,7 @@
+import { arrivalNotes, contextRelocateFixture, destination as box, id, mac } from "./fixtures/stopped-relocate";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import * as fs from "node:fs";
+import * as sessionFile from "../session-file";
 import type { RelocateCheckpoint, RelocateId, RelocateStep } from "../relocate/types";
 import { relocate } from "../relocate/relocate";
 import { MacSessionOccupied } from "../relocate/home-refusals";
@@ -11,6 +14,82 @@ const protocol = (effects: string[]) => effects.filter(e => !e.startsWith("save-
 afterEach(assertSafeHistories);
 
 describe("relocate", () => {
+  it.each(["before transcript", "after transcript", "before CAS", "after CAS", "before note", "after note"] as const)(
+    "retries a committed arrival without a second note or source restart: %s", async fault => {
+      const f = await contextRelocateFixture();
+      const sourceBytes = fs.readFileSync(f.file);
+      const original = await f.runtime.homes.initialize(id, mac);
+      let hit = false;
+      if (fault.endsWith("CAS")) {
+        f.faultAtCommit(fault.startsWith("before") ? "before" : "after");
+      } else {
+        const rename = fs.renameSync;
+        vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+          const stage = String(from).endsWith(".session-part") ? "transcript" : String(from).endsWith(".spider-note.tmp") ? "note" : null;
+          if (hit || to !== f.boxTranscript || !stage || !fault.endsWith(stage)) return rename(from, to);
+          hit = true;
+          if (fault.startsWith("after")) rename(from, to);
+          if (stage === "note") f.advance(f.config.limits.readyMs);
+          throw Object.assign(new Error("Interrupted fixture publication"), { code: "EIO" });
+        });
+      }
+      const result = await f.relocate();
+      const committed = fault === "after CAS" || fault.endsWith("note");
+      expect(result).toMatchObject({ ok: false, home: committed
+        ? { machineId: box, state: "running", epoch: original.epoch + 2 }
+        : { machineId: mac, state: "moving", epoch: original.epoch + 1 } });
+      if (!fault.endsWith("CAS")) expect(hit).toBe(true);
+      expect(f.launches).toEqual([]);
+      const published = fault === "after note" ? fs.readFileSync(f.boxTranscript) : undefined;
+      if (published) expect(arrivalNotes(f.boxTranscript)).toHaveLength(1);
+      else if (fs.existsSync(f.boxTranscript)) expect(arrivalNotes(f.boxTranscript)).toEqual([]);
+      // Retry the same public move, without capturing or launching the source again.
+      const retried = await f.relocate();
+      expect(retried).toMatchObject({ ok: true, value: { moveId: !result.ok && result.moveId,
+        home: { machineId: box, state: "running", epoch: original.epoch + 2 } } });
+      const notes = arrivalNotes(f.boxTranscript);
+      expect(notes).toHaveLength(1);
+      expect(notes[0]).toMatchObject({ parentId: "entry", details: { moveId: !result.ok && result.moveId, sessionId: id, epoch: 3 },
+        content: `Moved to ${box} in ${f.arrival}. Only the session and Spider context moved. Workspace files stayed on the previous machine. See the box agent instructions before setting up the workspace.` });
+      const bytes = fs.readFileSync(f.boxTranscript);
+      const body = bytes.subarray(bytes.indexOf(10) + 1);
+      expect(body.subarray(0, Buffer.byteLength(f.body))).toEqual(Buffer.from(f.body));
+      expect(body.toString("utf8").split("\n").map(line => line && JSON.parse(line).type)).toEqual(["message", "custom_message", ""]);
+      if (published) expect(bytes).toEqual(published);
+      expect(fs.readFileSync(f.file)).toEqual(sourceBytes);
+      expect(f.launches).toEqual([box]);
+    });
+
+  it("retries owner, lock and I/O note failures before launching the arrival", async () => {
+    const f = await contextRelocateFixture();
+    const errors = ["owner-not-absent", "lock-unavailable", "io"] as const;
+    const queued = errors.map(() => deferred());
+    let attempt = 0, waits = 0;
+    const finalize = sessionFile.finalizeArrivalNote, clock = f.target.options.clock, later = clock.later;
+    vi.spyOn(sessionFile, "finalizeArrivalNote").mockImplementation(async (input, ports) => {
+      const code = errors[attempt++];
+      if (code) throw new sessionFile.SessionNoteError(code, "Injected retryable note fault");
+      return finalize(input, ports);
+    });
+    vi.spyOn(clock, "later").mockImplementation((ms, fn) => {
+      const cancel = later(ms, fn);
+      if (ms > 0 && waits < attempt) queued[waits++]?.resolve();
+      return cancel;
+    });
+    const move = f.relocate();
+    try {
+      for (const wait of queued) {
+        expect(await Promise.race([wait.promise.then(() => "retry"), move])).toBe("retry");
+        expect(f.launches).toEqual([]);
+        expect(arrivalNotes(f.boxTranscript)).toEqual([]);
+        f.advance(1_000);
+      }
+      expect(await move).toMatchObject({ ok: true, value: { home: { epoch: 3, machineId: box } } });
+      expect(f.launches).toEqual([box]);
+      expect(arrivalNotes(f.boxTranscript)).toHaveLength(1);
+    } finally { f.advance(f.config.limits.readyMs); await move; }
+  });
+
   it.each([source, destination])("honors the first-home fence when relocating a fresh session to %s", async target => {
     const s = state(); s.home = null;
     const p = ports(s);

@@ -32,6 +32,14 @@ export const mac = "11111111-1111-4111-8111-111111111111";
 export const source = "22222222-2222-4222-8222-222222222222";
 export const destination = "33333333-3333-4333-8333-333333333333";
 export const id = "stopped-move" as SessionId;
+
+export function arrivalNotes(file: string): Array<{ type: string; customType?: string; content?: string; id: string;
+  parentId: string; timestamp: string; details?: { moveId: string; sessionId: string; epoch: number } }> {
+  const lines = readFileSync(file, "utf8").split("\n");
+  expect(lines.pop()).toBe("");
+  return lines.map(line => JSON.parse(line)).filter(entry => entry.type === "custom_message" && entry.customType === "spider-roam-arrival");
+}
+
 const key = "worktree:fixture-repo:fixture-workspace";
 const repoKey = "fixture-repo";
 const cleanup: Array<() => void | Promise<void>> = [];
@@ -48,7 +56,7 @@ const runGit: RelocateAdapterOptions["git"]["run"] = async (cwd, argv, options) 
     ...options?.env },
 });
 
-type Call = { machine: string; input: RelocateAgentRequest };
+type Call = { machine: string; input: RelocateAgentRequest; timeoutMs: number };
 type BoxHook = (input: RelocateAgentRequest, run: () => Promise<unknown>) => Promise<unknown>;
 type FixtureReplica = { root: string; db: Db; machineId: string };
 interface ContextRelocateFixture {
@@ -69,6 +77,10 @@ interface ContextRelocateFixture {
   repo: Db;
   calls: Call[];
   launches: string[];
+  stops: { machine: string; timeoutMs: number | undefined }[];
+  onBox<T>(run: () => Promise<T>): Promise<T>;
+  beforeSpawn(run: () => void): void;
+  now(): number;
   moveJournal: RelocateJournal;
   stopStore: ReturnType<typeof createSessionStopStore>;
   approve(overrides?: Record<string, unknown>): void;
@@ -151,7 +163,9 @@ function writeWhole(file: string, value: string | Buffer) {
   renameSync(`${file}.new`, file);
 }
 
-export async function contextRelocateFixture({ stopped = false, baseline }: { stopped?: boolean; baseline?: VisitedSnapshot } = {}): Promise<ContextRelocateFixture> {
+export async function contextRelocateFixture({ stopped = false, baseline, nativeEffects = false }: {
+  stopped?: boolean; baseline?: VisitedSnapshot; nativeEffects?: boolean;
+} = {}): Promise<ContextRelocateFixture> {
   if (stopped && baseline) throw new Error("Visited snapshots start running");
   const caseRoot = fixtureRoot("mv-");
   fixtureIo.root = caseRoot;
@@ -278,6 +292,8 @@ export async function contextRelocateFixture({ stopped = false, baseline }: { st
     throw new Error(`Unexpected Core operation: ${argv[0]}`);
   });
   const calls: Call[] = [], launches: string[] = [];
+  const stops: ContextRelocateFixture["stops"] = [];
+  let beforeSpawn: (() => void) | undefined;
   let oldBox = false, observeArrival = true;
   let fixtureNow = Date.now();
   const timers = new Set<{ at: number; fn: () => void }>();
@@ -313,8 +329,12 @@ export async function contextRelocateFixture({ stopped = false, baseline }: { st
     process.env.HOME = boxHome;
     process.env.PI_CODING_AGENT_DIR = boxAgent;
     process.env.SPIDER_GLOBAL_ROOT = box.root;
+    paths.globalRoot = box.root;
+    setGlobalDbPathForTests(box.db.raw.name);
     try { return await run(); }
     finally {
+      paths.globalRoot = hub.root;
+      setGlobalDbPathForTests(hub.db.raw.name);
       for (const [key, value] of Object.entries(before)) {
         if (value === undefined) delete process.env[key];
         else process.env[key] = value;
@@ -331,7 +351,7 @@ export async function contextRelocateFixture({ stopped = false, baseline }: { st
       expect(p.machineId).toBe(destination);
       expect(argv).toEqual(["roam", "agent", "--v0"]);
       const input = JSON.parse(options.stdin!.toString()) as RelocateAgentRequest;
-      calls.push({ machine: p.machineId, input });
+      calls.push({ machine: p.machineId, input, timeoutMs: options.timeoutMs });
       const run = async () => {
         if (input.kind === "hello" && oldBox) {
           return { ok: true, value: { version: 1, machineId: destination, sessionStopVersion: 1, pi: true, spider: true, projectConfigCheck: 2 } };
@@ -353,11 +373,50 @@ export async function contextRelocateFixture({ stopped = false, baseline }: { st
     cleanup.push(() => runtime.close());
     return runtime;
   };
-  // Keep the real home, journal, activation and readiness checks. Replace
-  // only the native launch/confirmation boundary in this in-process fixture.
+  // Keep the real home, journal, activation and readiness checks. The lock
+  // case also uses the full launch path with an in-process owner and terminal.
+  const owners = new Map<string, { pid: number; launch: { sessionId: string; machineId: string; epoch: number; file: string; cwd: string } }>();
   const createLocal = local.createLocalRuntime;
   vi.spyOn(local, "createLocalRuntime").mockImplementation((options, io) => {
-    const ports = createLocal(options, io ?? { ...local.createLocalIO(options), probe: ownerProbe, bootId: idLock.localBootId });
+    const machine = options.config.machineId;
+    const base = { ...local.createLocalIO(options), probe: ownerProbe, bootId: idLock.localBootId };
+    if (nativeEffects && !io) {
+      const bootId = "00000000-0000-4000-8000-000000000003";
+      const startIdentity = "fixture-pi";
+      return createLocal(options, { ...base,
+        async inspect(sessionId) {
+          const owner = owners.get(machine);
+          return sessionId === id && owner ? { identity: { pid: owner.pid, startIdentity }, bootId,
+            operationId: null, pendingOperationId: null, pendingFile: null, pendingCoreId: null } : base.inspect(sessionId);
+        },
+        async probe(pid) {
+          return owners.get(machine)?.pid === pid ? { kind: "live", startIdentity, pi: true } : ownerProbe(pid);
+        },
+        async terminals(sessionId) {
+          const owner = owners.get(machine);
+          return sessionId === id && owner ? [{ ...owner, state: "live", terminal: "fixture-terminal", owned: true }] : [];
+        },
+        async tree() { return { descendants: [], groups: [] }; },
+        async groupBlockers() { return []; },
+        async signal() { throw new Error("Unexpected fallback signal"); },
+        async shutdown(operation, timeoutMs) {
+          expect(operation).toMatchObject({ machineId: machine, kind: "session-shutdown", args: { sessionId: id } });
+          expect(owners.delete(machine)).toBe(true);
+          stops.push({ machine, timeoutMs });
+          return { delivered: true };
+        },
+        async launch({ home, placement }, guard) {
+          beforeSpawn?.();
+          await guard?.();
+          expect(owners.has(machine)).toBe(false);
+          owners.set(machine, { pid: 83008, launch: { sessionId: id, machineId: machine, epoch: home.epoch,
+            cwd: placement.cwd, file: placement.file } });
+          launches.push(machine);
+          return { terminal: "fixture-terminal" };
+        },
+      });
+    }
+    const ports = createLocal(options, io ?? base);
     return { ...ports,
       async start(home, placement) {
         expect(sameManagedHome(await options.homes.read(id), home)).toBe(true);
@@ -390,6 +449,7 @@ export async function contextRelocateFixture({ stopped = false, baseline }: { st
 
   function withPiStores<T>(onBox: boolean, read: (wt: Db, repo: Db) => T, writable = false): T {
     const replica = onBox ? box : hub;
+    const previous = inBox ? box : hub;
     paths.globalRoot = replica.root;
     setGlobalDbPathForTests(replica.db.raw.name);
     let wt: Db | undefined, repoHandle: Db | undefined;
@@ -399,7 +459,7 @@ export async function contextRelocateFixture({ stopped = false, baseline }: { st
       repoHandle = writable ? openRepo(resolved) : openRepoReadOnly(resolved);
       if (!wt || !repoHandle) throw new Error("Pi could not open both resolved stores");
       return read(wt, repoHandle);
-    } finally { wt?.close(); repoHandle?.close(); paths.globalRoot = hub.root; setGlobalDbPathForTests(hub.db.raw.name); }
+    } finally { wt?.close(); repoHandle?.close(); paths.globalRoot = previous.root; setGlobalDbPathForTests(previous.db.raw.name); }
   }
   function boxStore<T>(key: StoreKey, read: (db: Db) => T): T {
     const link = verifyStoreLink(box.db, key);
@@ -425,13 +485,14 @@ export async function contextRelocateFixture({ stopped = false, baseline }: { st
     }).immediate();
   }
   return { runtime, target, hub, box, config, cwd, bound, arrival, boxAgent, boxTranscript, file, body, originalFolder, project, repo, calls, launches, approve,
-    moveJournal: createRelocateJournal(runtime.options.journal, mac), stopStore, membership, writeBoxHome,
+    moveJournal: createRelocateJournal(runtime.options.journal, mac), stopStore, membership, writeBoxHome, stops,
+    onBox: withBoxEnv, now: clock.now, beforeSpawn(run) { beforeSpawn = run; },
     holdArrivalObservation() { observeArrival = false; }, observeArrival() { observeArrival = true; advance(1); }, advance,
     setBoxEnabled(enabled: boolean) { Object.assign(boxConfig, { enabled }); },
     faultAtCommit(fault: "before" | "after") {
       const compare = runtime.homes.compareAndSwap;
       runtime.homes.compareAndSwap = async (...args) => {
-        if (args[1].machineId === destination && args[1].state === "stopped") {
+        if (args[1].machineId === destination && args[1].state !== "moving") {
           runtime.homes.compareAndSwap = compare;
           if (fault === "after") await compare(...args);
           throw new Error("lost commit reply");

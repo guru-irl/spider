@@ -1,7 +1,7 @@
 import { afterEach, expect, it } from "vitest";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { openDb } from "@spider/db-core";
+import { migrate, openDb } from "@spider/db-core";
 import type { Transport } from "../contracts";
 import { openJournal } from "../journal";
 import { persistProvisionPeer } from "../provision-config";
@@ -89,13 +89,12 @@ it.each([
   else {
     const db = openDb(join(root, "spider.db"));
     try {
-      // Every schema-14 roaming store has roam_cursors; openLocalCore keeps the machine role there.
-      db.exec("PRAGMA user_version=14; CREATE TABLE roam_meta (id INTEGER, machine_id TEXT); CREATE TABLE session_homes (session_id TEXT PRIMARY KEY, machine_id TEXT NOT NULL, epoch INTEGER NOT NULL, move_id TEXT, updated_at INTEGER NOT NULL); " +
-        "CREATE TABLE roam_cursors (peer_machine TEXT NOT NULL, peer_stream TEXT NOT NULL, last_seq INTEGER NOT NULL, PRIMARY KEY (peer_machine, peer_stream))");
-      db.prepare("INSERT INTO roam_meta VALUES (1, ?)").run(machineId);
-      if (state !== null) {
-        db.exec("ALTER TABLE session_homes ADD COLUMN state TEXT; ALTER TABLE session_homes ADD COLUMN destination TEXT");
-        db.prepare("INSERT INTO session_homes VALUES('fixture-session', ?, 1, 'fixture-move', 1, ?, ?)")
+      migrate(db, "global", { machineId, globalRoot: root });
+      if (state === null) {
+        // Pre-v0 stores already had the same roam_meta identity. Only the home table predates v0.
+        db.exec("DROP TABLE session_homes; CREATE TABLE session_homes (session_id TEXT PRIMARY KEY, machine_id TEXT NOT NULL, epoch INTEGER NOT NULL CHECK(epoch > 0), move_id TEXT, updated_at INTEGER NOT NULL)");
+      } else {
+        db.prepare("INSERT INTO session_homes VALUES('fixture-session', ?, 3, 'v0-44444444-4444-4444-8444-444444444444', 1, ?, ?)")
           .run(local ? bootstrapPeer.machineId : machineId, state, state === "moving" ? (refused ? bootstrapPeer.machineId : "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb") : null);
       }
     } finally { db.close(); }

@@ -77,14 +77,14 @@ export function pendingSnapshots(source: RoamCatalogSource): readonly PendingSna
 const quoteShell = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 
 /** Render the saved source as one shell argument; it need not still exist for a retry. */
-export function pendingSnapshotCommand({ key, targetPath }: PendingSnapshot, quote = quoteShell): string | null {
+export function pendingSnapshotCommand({ key, targetPath }: PendingSnapshot, quote: (value: string) => string = quoteShell): string | null {
   const repo = key.startsWith("repo:") ? key.slice(5) : "";
   if (!repo || repo.length > 1024 || repo.startsWith("-") || /[\u0000-\u0020\u007f]/.test(repo) ||
       typeof targetPath !== "string" || !targetPath || targetPath.length > 1024 || targetPath.startsWith("-") || !isAbsolute(targetPath) || /[\u0000-\u001f\u007f]/.test(targetPath)) return null;
   return `spider roam repo map ${quote(repo)} ${quote(targetPath)}`;
 }
 
-export function pendingSnapshotMessage(snapshot: PendingSnapshot, quote = quoteShell): string {
+export function pendingSnapshotMessage(snapshot: PendingSnapshot, quote: (value: string) => string = quoteShell): string {
   const key = snapshot.key.replace(/[\u0000-\u001f\u007f]/g, "?").slice(0, 512);
   return `Pending private store snapshot: ${key}. Finish it with: ${pendingSnapshotCommand(snapshot, quote) ?? "spider roam repo map <repo-key> <local-store>"}`;
 }

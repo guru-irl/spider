@@ -1,16 +1,18 @@
 import { execFileSync } from "node:child_process";
+import fs, { type PathLike } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { createHash } from "node:crypto";
 import { copyFileSync, chmodSync, existsSync, mkdirSync, renameSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { createReplica } from "@spider/db-core/testutil";
 import { openDbAt, openRoamStoreReadOnly, resolveProject, setGlobalDbPathForTests } from "../registry";
 import { paths } from "../paths";
 import * as migration from "../migrate";
 import { claimMachineIdentity } from "../roam/machine";
 import { writeRoamMachineRole } from "../roam/machine-role";
-import { linkVerifiedStore, readStoreLink, verifyStoreLink } from "../roam/store-links";
-import { repoKey as fixtureRepoKey, storeFixture } from "./fixtures/store-links";
+import { linkVerifiedStore, readFolderAssociation, readStoreLink, verifyAssociatedFolder, verifyStoreLink } from "../roam/store-links";
+import { registerLinkedFolder, repoKey as fixtureRepoKey, storeFixture } from "./fixtures/store-links";
 import { repoRoot } from "../paths";
 import { catalogReplica, replicaPath, resolveSessionReplica } from "../roam/catalog";
 import { mappingRedirect, roamStorePath } from "../roam/reads";
@@ -934,6 +936,38 @@ it.skipIf(process.platform === "win32")("refuses an existing link after its file
   linkVerifiedStore(global.db, link);
   chmodSync(file, 0o666);
   expect(() => openRoamStoreReadOnly(global.db, fixtureRepoKey)?.close()).toThrow(/restrict.*permissions.*retry/i);
+});
+
+it("refuses zero inode values in a new or persisted store link", () => {
+  const global = locatorFixture(), file = join(global.root, "native-store", "repo.db");
+  const link = storeFixture(global.db, fixtureRepoKey, file);
+  expect(() => linkVerifiedStore(global.db, { ...link, ino: "0" })).toThrow(/invalid roaming store link/i);
+  linkVerifiedStore(global.db, link);
+  global.db.prepare("UPDATE roam_store_links SET ino='0' WHERE store_key=?").run(fixtureRepoKey);
+  expect(() => readStoreLink(global.db, fixtureRepoKey)).toThrow(/invalid roaming store link/i);
+});
+
+it("refuses a persisted folder association with inode zero", () => {
+  const global = locatorFixture(), folder = join(global.root, "arrival"); mkdirSync(folder);
+  registerLinkedFolder(global.db, folder);
+  global.db.prepare("UPDATE roam_folder_associations SET ino='0' WHERE path=?").run(folder);
+  expect(() => readFolderAssociation(global.db, folder)).toThrow(/invalid folder association/i);
+});
+
+it("refuses a folder proof when the filesystem reports inode zero", () => {
+  const global = locatorFixture(), folder = join(global.root, "arrival"); mkdirSync(folder);
+  const { association } = registerLinkedFolder(global.db, folder);
+  const lstat = fs.lstatSync;
+  const spy = vi.spyOn(fs, "lstatSync").mockImplementation(((path: PathLike, options?: unknown) => {
+    const result = lstat(path, options as { bigint: true });
+    if (path !== folder || !options || !(options as { bigint?: boolean }).bigint) return result;
+    return new Proxy(result, { get(target, property, receiver) {
+      return property === "ino" ? 0n : Reflect.get(target, property, receiver);
+    } });
+  }) as typeof fs.lstatSync);
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  syncBuiltinESMExports();
+  expect(() => verifyAssociatedFolder({ ...association, ino: "0" })).toThrow(/folder association no longer matches/i);
 });
 
 it("refuses to publish native links on a box", async () => {

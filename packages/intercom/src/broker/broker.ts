@@ -206,6 +206,10 @@ function normalizeScopeId(value: unknown): string | undefined {
   return trimmed ? trimmed : undefined;
 }
 
+function normalizeAccent(value: unknown): string | undefined {
+  return typeof value === "string" && value.length === 7 && /^#[0-9a-f]{6}$/i.test(value) ? value.toLowerCase() : undefined;
+}
+
 function sameScope(a: string | undefined, b: string | undefined): boolean {
   return a === b;
 }
@@ -1170,6 +1174,7 @@ class IntercomBroker {
           previous.socket.end();
         }
         setKey(key);
+        const accent = normalizeAccent(session.accent);
         const info: SessionInfo = {
           id,
           endpointEpoch: randomUUID(),
@@ -1178,6 +1183,7 @@ class IntercomBroker {
           ...(session.v0HomeEpoch !== undefined ? { v0HomeEpoch: session.v0HomeEpoch } : {}),
           ...(session.address ? { address: session.address } : {}),
           ...(session.name !== undefined ? { name: session.name } : {}),
+          ...(accent !== undefined ? { accent } : {}),
           ...(session.runtimeFallbackAlias !== undefined ? { runtimeFallbackAlias: session.runtimeFallbackAlias } : {}),
           cwd: session.cwd,
           model: session.model,
@@ -1708,6 +1714,14 @@ class IntercomBroker {
             }
             if (session.info.name !== clientMessage.name) {
               session.info.name = clientMessage.name;
+              changed = true;
+            }
+          }
+          if (clientMessage.accent !== undefined) {
+            const accent = normalizeAccent(clientMessage.accent);
+            if ((accent !== undefined || clientMessage.accent === null) && session.info.accent !== accent) {
+              if (accent === undefined) delete session.info.accent;
+              else session.info.accent = accent;
               changed = true;
             }
           }

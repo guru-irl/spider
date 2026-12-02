@@ -4,13 +4,13 @@
     {
       "path": "broker/broker.ts",
       "task": "4.3c",
-      "reason": "Route durable mail and confirm pair-revocation notices only after the addressed session acknowledges processing. Publish first-home adoption on the existing local registration; refuse later epoch changes. Retain physical receipt evidence across bridge reconnects. Opt-in move intake closes local socket dispatch before acknowledging the bridge closure generation. Route homeless move-capable recipients through the bridge after broker restart so persisted intake fences cannot be bypassed. Advertise Spider identity and federation capability in private-socket health.",
+      "reason": "Route durable mail and confirm pair-revocation notices only after the addressed session acknowledges processing. Publish first-home adoption on the existing local registration; refuse later epoch changes. Retain physical receipt evidence across bridge reconnects. Opt-in move intake closes local socket dispatch before acknowledging the bridge closure generation. Route homeless move-capable recipients through the bridge after broker restart so persisted intake fences cannot be bypassed. Advertise Spider identity and federation capability in private-socket health. Normalize local accents on registration and presence without projecting them to federation.",
       "upstreamHash": "65d9ec1dbed5368ea952a1c7c3f978c83b44cd092e1922509085aa070f06829b"
     },
     {
       "path": "broker/client.ts",
       "task": "4.3c",
-      "reason": "Negotiate federation and helper capabilities, acknowledge processed notices, and fence asynchronous completions to their original broker connection. Carry owner-approved first-home presence updates without reconnecting the session. Pace receipts while preserving durable evidence and queue order. Negotiate move fences and bind intake completions to the requesting broker connection. Avoid unregister writes after broker hangup and expected disconnect-time socket errors.",
+      "reason": "Negotiate federation and helper capabilities, acknowledge processed notices, and fence asynchronous completions to their original broker connection. Carry owner-approved first-home presence updates without reconnecting the session. Pace receipts while preserving durable evidence and queue order. Negotiate move fences and bind intake completions to the requesting broker connection. Avoid unregister writes after broker hangup and expected disconnect-time socket errors. Allow a local accent in the existing presence request.",
       "upstreamHash": "c810c80fdc0147dc9d7b636f071b82db7a50383dee6b860a6fe6cc0946f6212d"
     },
     {
@@ -89,7 +89,7 @@
     {
       "path": "local.ts",
       "task": "3.6f",
-      "reason": "Integrate admitted epochs, reconciliation, reply threads and named ask failures, and release session observers on shutdown. Poll the owning admission gate and promptly advertise null-to-initial-epoch formalization without changing activation. Keep registration recovery active across failed retries and stale contexts, fence old connection attempts, and warn once per outage, and expose pending asks to the reload gate. Observe durably persisted idle entries without waiting for a turn. Normalize optional tool IDs at the boundary. Retain upstream-compatible failure and warning markers; the host supplies its own card presentation. Hide transcript images while the session list or composer is open. Let the host report disconnect warnings to its background warnings log.",
+      "reason": "Integrate admitted epochs, reconciliation, reply threads and named ask failures, and release session observers on shutdown. Poll the owning admission gate and promptly advertise null-to-initial-epoch formalization without changing activation. Keep registration recovery active across failed retries and stale contexts, fence old connection attempts, and warn once per outage, and expose pending asks to the reload gate. Observe durably persisted idle entries without waiting for a turn. Normalize optional tool IDs at the boundary. Retain upstream-compatible failure and warning markers; the host supplies its own card presentation. Hide transcript images while the session list or composer is open. Let the host report disconnect warnings to its background warnings log. Accept the host accent on registration, forward accent changes through presence, and share observed sender rows with the host.",
       "upstreamHash": "b99325cd8cb80b4ed41ac4f1427791eb1df916a303ba5ce5b35197eba8972f1c"
     },
     {
@@ -131,9 +131,9 @@
     {
       "path": "single-instance.ts",
       "task": "3.6-0",
-      "reason": "Fence duplicate extension registrations during rolling adoption and expose the active registration's pending-ask query. Forward roaming options and the host's background warning reporter through the same duplicate guard; the host owns card presentation.",
+      "reason": "Fence duplicate extension registrations during rolling adoption and expose the active registration's pending-ask query. Forward roaming options and the host's background warning reporter through the same duplicate guard; the host owns card presentation. Forward the host accent options and the active registration's accent setter.",
       "upstreamHash": null,
-      "forkSha256": "788bb7ed624d50b496616589e04dabc94a50a74e9c77181ce8f9679f467d6f9a"
+      "forkSha256": "2d450f380b2b81d3360f3ade04dfda564d535c32b7b12f54d26b99649b01efc4"
     },
     {
       "path": "test-support.ts",
@@ -144,7 +144,7 @@
     {
       "path": "types.ts",
       "task": "3.6f",
-      "reason": "Separate remote identities and acceptance from consumption; carry session notice acknowledgements. Carry first-home epochs locally and durable, activation-bound first-home attestations in remote presence.",
+      "reason": "Separate remote identities and acceptance from consumption; carry session notice acknowledgements. Carry first-home epochs locally and durable, activation-bound first-home attestations in remote presence. Add an optional local-only session accent and allow presence to clear it.",
       "upstreamHash": "7796cf45d8608956601c7ec14322a94fa9448a390c7239d84e24d43de1ba6d5f"
     },
     {

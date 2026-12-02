@@ -1065,14 +1065,20 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       },
     } : undefined;
     if (!v0Configured) registerRoamIntercom(activity.pi, createHostIntercomPorts(admission));
-    intercom = registerIntercomOnce(withIntercomCards(activity.pi, () => iconStyle(), localMachineLabel(), sessionTargetName, ({ id, remote }) => {
+    intercom = registerIntercomOnce(withIntercomCards(activity.pi, () => iconStyle(), localMachineLabel(), sessionTargetName, ({ id, name, remote }) => {
       const ctx = activationContext;
-      if (!ctx || !id || remote === true) return undefined;
-      const ownId = sessionIdOf(ctx);
-      // List rows marked [self] supply a disambiguated prefix rather than a full ID.
-      if (id === ownId || (remote === false && id.length >= 8 && ownId.startsWith(id))) return sessionAccent(ctx.sessionManager).hex;
+      if (remote === true) return undefined;
+      if (ctx && id) {
+        const ownId = sessionIdOf(ctx);
+        // List rows marked [self] supply a disambiguated prefix rather than a full ID.
+        if (id === ownId || (remote === false && id.length >= 8 && ownId.startsWith(id))) return sessionAccent(ctx.sessionManager).hex;
+      }
+      return intercomSessionNames?.accent(id ?? name ?? "");
     }), ports.intercomBroker, v0,
-      (ctx, text) => backgroundWarning(ctx, text, "intercom"));
+      (ctx, text) => backgroundWarning(ctx, text, "intercom"), {
+        accent: ctx => sessionAccent(ctx.sessionManager).hex,
+        onPeerSession: session => intercomSessionNames?.observe(session),
+      });
   } catch {
     intercomSessionNames?.dispose();
     intercomSessionNames = undefined;
@@ -1083,8 +1089,10 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       else process.stderr.write(message + "\n");
     });
   }
-  if (pi.registerCommand) registerAccentPicker(pi as unknown as ExtensionAPI,
-    (ctx, hex) => herdr?.publishSessionAccent?.(ctx.sessionManager.getSessionId(), hex));
+  if (pi.registerCommand) registerAccentPicker(pi as unknown as ExtensionAPI, (ctx, hex) => {
+    intercom?.setAccent(hex);
+    return herdr?.publishSessionAccent?.(ctx.sessionManager.getSessionId(), hex);
+  });
   let scheduler: SessionScheduler | undefined;
   const autoReload = registerAutoReload(pi as unknown as ExtensionAPI, loadedBundle, cwd => controlConfig("get", cwd, "reload.auto") !== false, ordinaryWorkAllowed, reloadWouldInterrupt,
     () => activity.busy() || !!intercom?.hasPendingInboundAsks() || !!scheduler?.blocksReload() || organism.blocksReload(), activity);

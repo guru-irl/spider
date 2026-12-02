@@ -645,8 +645,12 @@ function getNamePollMs(): number {
 }
 export type IntercomBrokerPort = (connect: () => Promise<void>) => Promise<void>;
 export type BackgroundWarningReporter = (ctx: ExtensionContext, text: string) => void;
-export interface IntercomRegistration { hasPendingInboundAsks(): boolean }
-export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: IntercomBrokerPort = connect => connect(), v0?: V0ToolOptions, reportBackgroundWarning?: BackgroundWarningReporter): IntercomRegistration {
+export interface IntercomRegistration { hasPendingInboundAsks(): boolean; setAccent(accent: string | null): void }
+export interface IntercomAccentOptions {
+  accent?(ctx: ExtensionContext): string | undefined;
+  onPeerSession?(session: SessionInfo): void;
+}
+export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: IntercomBrokerPort = connect => connect(), v0?: V0ToolOptions, reportBackgroundWarning?: BackgroundWarningReporter, accentOptions?: IntercomAccentOptions): IntercomRegistration {
   let client: IntercomClient | null = null;
   const config: IntercomConfig = loadConfig();
   const askTimeoutMs = getAskTimeoutMs();
@@ -1031,8 +1035,10 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
     const identity = buildPresenceIdentity(pi, currentIntercomSessionId ?? currentSessionId);
     const tmuxPane = currentTmuxPane();
     const v0HomeEpoch = v0?.homeEpoch(currentSessionId);
+    const accent = accentOptions?.accent?.(liveContext);
     return {
       ...identity,
+      ...(accent !== undefined ? { accent } : {}),
       activationEpoch,
       ...(hostContext?.endpoint ? { homeEpoch: hostContext.endpoint.homeEpoch } : {}),
       ...(v0HomeEpoch !== undefined ? { v0HomeEpoch } : {}),
@@ -1561,6 +1567,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
           });
           break;
         case "message_receipt":
+          accentOptions?.onPeerSession?.(message.from);
           if (message.receipt.status === "injected" && message.receipt.detail === "asker-no-longer-waiting" && !notifiedOrphanReplies.has(message.receipt.messageId)) {
             pi.appendEntry("intercom_reply_notice", { messageId: message.receipt.messageId, notice: "Delivered; the asker was no longer waiting." });
             notifiedOrphanReplies.add(message.receipt.messageId);
@@ -1607,6 +1614,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
       if (client !== nextClient || !liveContext) {
         return;
       }
+      accentOptions?.onPeerSession?.(from);
       handleIncomingMessage(liveContext, from, message);
     });
     nextClient.on("disconnected", (error: Error) => {
@@ -3284,6 +3292,7 @@ Usage:
               return { content: [{ type: "text", text: `Delivery could not be confirmed (ID ${result.id}). Check the recipient before sending again.` }],
                 details: { error: true, delivered: false, delivery: "unknown", messageId: result.id, outcomeKnown: false, retryable: false } };
             }
+            const replyPeer = target.from.remote ? { remote: true } : { remote: false, accent: target.from.accent };
             if (!result.delivered) {
               const errorText = result.reason ?? "Session may not exist or has disconnected.";
               if (result.reason === "Session not found" || result.reason === "The asker is no longer waiting.") {
@@ -3294,7 +3303,7 @@ Usage:
               }
               return {
                 content: [{ type: "text", text: `Reply to "${target.from.name || target.from.id}" was not delivered: ${errorText}` }],
-                details: deliveryDetails(result),
+                details: { ...deliveryDetails(result), replyPeer },
               };
             }
             dismissIncomingAsk(target.message.id);
@@ -3312,7 +3321,7 @@ Usage:
             }
             return {
               content: [{ type: "text", text: `Reply sent to ${target.from.name || target.from.id}${transcriptWarning}` }],
-              details: { ...deliveryDetails(result), replyTo: target.message.id },
+              details: { ...deliveryDetails(result), replyTo: target.message.id, replyPeer },
             };
           } catch (error) {
             return {
@@ -3558,5 +3567,8 @@ Usage:
     handler: async (ctx) => openIntercomOverlay(ctx),
   });
   // Incoming asks remain activation-local; automatic reload waits rather than persisting them.
-  return { hasPendingInboundAsks: () => replyTracker.listPending().length > 0 };
+  return {
+    hasPendingInboundAsks: () => replyTracker.listPending().length > 0,
+    setAccent: accent => client?.updatePresence({ accent }),
+  };
 }

@@ -59,6 +59,7 @@ interface ResultDetails {
   reason?: string;
   structuredReplyParseError?: string;
   path?: "local" | "direct" | `relay ${string}`;
+  replyPeer?: { remote: boolean; accent?: string };
   relaySkips?: readonly { relay: string; reason: "down" | "cannot reach the target" | "busy" }[];
 }
 interface ResultContent { content?: Array<{ type: string; text?: string }>; details?: unknown }
@@ -165,7 +166,10 @@ function resultCard(
     const span = list ? sessionListName(line, style, expanded) : index === 0 ? receiptName(line, action, target, displayTarget) : undefined;
     if (!span) return gutter + ink(line);
     const [before, name, after, peer] = span;
-    const pill = renderIntercomPill(theme, background, name, peer, accentOf, { ink });
+    const remoteReceipt = !list && (details?.path === "direct" || route?.alias !== undefined);
+    const replyPeer = action === "reply" ? details?.replyPeer : undefined;
+    const pill = renderIntercomPill(theme, background, name, { ...peer, ...replyPeer,
+      ...(remoteReceipt ? { remote: true } : {}) }, accentOf, { ink });
     if (pill === name) return gutter + ink(before + name + after);
     // The pill marks where the name starts and ends, so quotes around it are redundant on screen.
     const quoted = before.endsWith('"') && after.startsWith('"');
@@ -205,7 +209,7 @@ class IncomingIntercomCard implements Component {
     const sender = intercomTerminalText(from.name || from.id.slice(0, 8));
     const machine = from.remote ? from.machineAlias : this.localMachineName;
     const { title, pill } = renderCardTitle(this.theme, "intercom", "intercom", this.style, { color: "dim", background: "customMessageBg" });
-    const peer = renderIntercomPill(this.theme, "customMessageBg", sender, from, this.accentOf);
+    const peer = renderIntercomPill(this.theme, "customMessageBg", sender, { ...from, remote: from.remote === true }, this.accentOf);
     const suffix = intercomTerminalText(` · ${machine}`);
     const muted = (text: string) => this.theme.fg("muted", text);
     const subject = peer === sender ? muted(`from ${sender}${suffix}`) : muted("from ") + peer + muted(suffix);

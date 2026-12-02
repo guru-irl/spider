@@ -92,11 +92,21 @@ test("openProjectPane opens a Herdr pane and runs pi in the project", async () =
   });
   vi.stubEnv("SPIDER_GLOBAL_ROOT", undefined);
   vi.stubEnv("PI_CODING_AGENT_DIR", undefined);
+  vi.stubEnv("PI_INTERCOM_PI_BIN", undefined);
+  vi.stubEnv("PI_BIN", undefined);
   const launched = await openProjectPane({ cwd: project, focus: false, client });
 
   assert.equal(launched.paneId, "pane-1");
   assert.equal(launched.herdrVersion, "herdr 0.7.5");
   assert.deepEqual(calls[1], ["pane", "split", "--current", "--direction", "right", "--cwd", launched.projectRoot]);
+  const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+  const agent = join(homedir(), ".pi", "agent");
+  const command = process.platform === "win32" ? '"pi"' : [
+    "/usr/bin/env", `PI_CODING_AGENT_DIR=${agent}`, `SPIDER_GLOBAL_ROOT=${join(agent, "spider")}`, "pi",
+  ].map(quote).join(" ");
+  expect(calls[2]).toEqual(["pane", "run", "pane-1", command]);
+  // Keep the upstream program assertion after checking the new environment prefix.
+  calls[2][3] = process.platform === "win32" ? "'pi'" : calls[2][3].slice(command.length - "'pi'".length);
   assert.deepEqual(calls[2], ["pane", "run", "pane-1", "'pi'"]);
 });
 

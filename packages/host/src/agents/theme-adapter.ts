@@ -47,6 +47,7 @@ export function piTheme(theme: Theme, iconStyle: IconStyle = "text", spiderGlyph
       }
       return styleText(text, { fg: strength === 1 ? color : mixColors(theme.colors.dim, color, strength) }, theme.getColorMode());
     },
+    fixedTint: (hex, text) => typeof theme.style === "function" ? theme.style(text, { fg: parseColor(hex) }) : theme.fg("muted", text),
     activityTint(text, strength) {
       const colors = theme.colors;
       if (!colors || typeof theme.getColorMode !== "function" || strength === 0 || strength === 1) {

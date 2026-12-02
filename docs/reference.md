@@ -214,6 +214,35 @@ Loops and wakeups require a persistent top-level session. They survive `/reload`
 
 The agent dock shows one active run by name or groups multiple active runs by role. Click the summary to open the Agents table. `ui.footer=false` hides the summary starting with the next session. It does not turn off the table, decision and status links, or the usage footer. The [usage footer](guide/usage.md) shows context percentage and window size, session credits, the billing month as a whole percentage, and cache-hit rate as `CH`. It also shows input, output, cache-read, and cache-write tokens. Middle dots separate the fields. The usage guide covers the local ledger, account counter, collection health, and doctor diagnostics.
 
+### Dock items for other extensions
+
+Extensions can emit `spider:dock-item` on `pi.events` to show status items to the left of the agent groups. The dock holds up to four items and ignores new keys while it is full. `ui.footer: false` hides the items.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `key` | string | Required. Use a unique key of 1 to 64 characters. |
+| `icon` | string | Optional. A single grapheme that occupies one terminal cell. Invalid icons are omitted. |
+| `color` | string | Optional. Colors only the icon. Use `accent`, `success`, `warning`, `error`, `muted`, `dim`, or a fixed `#rrggbb` value. The default is `muted`. |
+| `text` | string or `null` | Required. Sets or replaces the label in the theme's muted color. `null` or empty text removes the item. |
+| `short` | string | Optional. Replaces `text` when the dock is tight. |
+| `order` | number | Optional. Lower finite numbers appear first. The default is `0`, with ties sorted by key. |
+
+Spider strips control characters and escape sequences, collapses whitespace, and trims both labels. Long labels end in `…` within 40 cells for `text` and 16 for `short`. If the short labels do not fit, Spider hides items from right to left before dropping agent groups.
+
+Spider emits `spider:dock-sync` with no payload at every `session_start`. Publishers can resend their items in response. Items survive session switches in the same process, but `/reload` clears them before the sync event.
+
+```ts
+pi.events.on("spider:dock-sync", () => {
+	pi.events.emit("spider:dock-item", {
+		key: "example-mail",
+		icon: "✉",
+		color: "accent",
+		text: "mail · 3 unread",
+		short: "3 unread",
+	});
+});
+```
+
 ### Dashboard
 
 The local dashboard has three pages, Overview, Session, and Calibration & data. It shows credits by default. A switch changes the view to Tokens.

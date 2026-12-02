@@ -2,6 +2,8 @@
 // Production mount seam — wires actions + installAgentsUI. This function exists
 // so tests can verify the complete production wiring (that actions are passed).
 import { randomUUID } from "node:crypto";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { DockItems } from "@spider/ui";
 import type { Db } from "@spider/db-core";
 import { loadBuiltInRenderers } from "@spider/herdr/viewers/pi-loader";
 import { resolvePiPackageRoot } from "../../../subagents/src/pi-spawn.js";
@@ -17,12 +19,36 @@ interface HostPi {
   registerCommand?(name: string, def: { description?: string; handler: (ctx?: unknown) => void }): void;
 }
 
+const DOCK_ITEMS = Symbol.for("spider.dock-items.v1");
+const processState = globalThis as typeof globalThis & { [DOCK_ITEMS]?: DockItems };
+
+/** Pi replaces its extension runtime on /new, /resume and /fork. The store outlives that runtime. */
+export function registerDockItems(pi: Pick<ExtensionAPI, "on"> & Partial<Pick<ExtensionAPI, "events">>): DockItems | undefined {
+  const events = pi.events;
+  if (!events) return;
+  const items = processState[DOCK_ITEMS] ??= new DockItems();
+  const listen = () => events.on("spider:dock-item", payload => { items.update(payload); });
+  let off: (() => void) | undefined = listen();
+  pi.on("session_start", () => {
+    off ??= listen();
+    events.emit("spider:dock-sync", undefined);
+  });
+  pi.on("session_shutdown", event => {
+    off?.(); off = undefined;
+    if ((event?.reason === "reload" || event?.reason === "quit") && processState[DOCK_ITEMS] === items) {
+      delete processState[DOCK_ITEMS];
+    }
+  });
+  return items;
+}
+
 export interface MountOpts {
   db: Db;
   sessionId: string;
   cwd: string;
   registration?: AgentsUIRegistration;
   decisionDock?: Pick<DecisionScreens, "dockLinks" | "subscribe">;
+  dockItems?: DockItems;
   formatRunCost?: import("@spider/ui").RunCostFormatter;
   modelName?: (model: string) => string | undefined;
   piVersion?: string;
@@ -67,6 +93,7 @@ export function mountAgentsUI(
     spiderGlyphs: controlConfig("get", opts.cwd, "ui.spiderGlyphs") === true,
     registration: opts.registration,
     decisionDock: opts.decisionDock,
+    dockItems: opts.dockItems,
     formatRunCost: opts.formatRunCost,
     modelName: opts.modelName,
     piVersion: opts.piVersion,

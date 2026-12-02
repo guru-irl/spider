@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
 import { AgentFooter } from "../agents/footer";
+import { DockItems } from "../agents/dock-items";
 import { AgentStore } from "../agents/store";
 import type { RunRow, ThemeAdapter } from "../agents/types";
 import { visibleWidth, type TuiMouseEvent } from "@earendil-works/pi-tui";
@@ -113,6 +114,75 @@ describe("agent summary", () => {
       expect(footer.handleMouse(mouse("click", x, y))).toBeUndefined();
     }
     expect(openAgents).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("dock extension items", () => {
+  const text = "mail · updates from a very long mailbox!";
+  const short = "mail · 12 unread";
+  const links = () => [{ id: "decisions", label: "decision · D2", open() {} }] as const;
+
+  it.each([
+    [120, `* ${text}   ◇ 1 reviewer   ◇ 1 worker`],
+    [80, `* ${short}   ◇ 1 reviewer   ◇ 1 worker`],
+    [60, "◇ 1 reviewer   ◇ 1 worker"],
+    [40, "◇ 1 reviewer"],
+  ] as const)("fits items before dropping groups at %i columns", (width, expected) => {
+    const dockItems = new DockItems();
+    dockItems.update({ key: "mail", icon: "*", text, short });
+    const { footer } = summary(roles("reviewer", "worker"), id, { dockItems, decisionLinks: links });
+    const pad = " ".repeat(width - visibleWidth(expected) - visibleWidth("⚖ decision · D2"));
+    expect(footer.render(width)).toEqual([`${expected}${pad}⚖ decision · D2`]);
+  });
+
+  it("drops the rightmost item first and keeps full text when short text is absent", () => {
+    const dockItems = new DockItems();
+    dockItems.update({ key: "z", text: "background updates", order: 1 });
+    dockItems.update({ key: "a", text: "mail" });
+    const { footer } = summary(roles("reviewer", "worker"), id, { dockItems });
+    expect(footer.render(56)).toEqual(["mail   background updates   ◇ 1 reviewer   ◇ 1 worker"]);
+    expect(footer.render(37)).toEqual(["mail   ◇ 1 reviewer   ◇ 1 worker"]);
+  });
+
+  it("renders an item alone and paints its label muted, independently of its icon", () => {
+    const dockItems = new DockItems();
+    dockItems.update({ key: "mail", text: "mail", icon: "*", color: "warning" });
+    const theme: ThemeAdapter = { ...id, fg: (token, text) =>
+      token === "warning" ? `\x1b[33m${text}\x1b[39m` : token === "muted" ? `\x1b[90m${text}\x1b[39m` : text };
+    const { footer } = summary([], theme, { dockItems });
+    expect(footer.render(40)).toEqual(["\x1b[33m*\x1b[39m \x1b[90mmail\x1b[39m"]);
+  });
+
+  it("leaves item clicks unhandled while claiming agent and decision clicks", () => {
+    const dockItems = new DockItems();
+    dockItems.update({ key: "mail", text: "mail" });
+    const openAgents = vi.fn(), open = vi.fn();
+    const { footer } = summary(roles("reviewer", "worker"), id, {
+      dockItems, openAgents, decisionLinks: () => [{ ...links()[0], open }],
+    });
+    footer.render(76);
+    for (const x of [1, 5]) {
+      expect(footer.handleMouse(mouse("press", x))).toBeUndefined();
+      expect(footer.handleMouse(mouse("click", x))).toBeUndefined();
+    }
+    expect(openAgents).not.toHaveBeenCalled();
+    expect(footer.handleMouse(mouse("press", 7))).toEqual({ handled: true });
+    expect(footer.handleMouse(mouse("click", 7))).toEqual({ handled: true });
+    expect(openAgents).toHaveBeenCalledTimes(1);
+    expect(footer.handleMouse(mouse("press", 75))).toEqual({ handled: true });
+    expect(footer.handleMouse(mouse("click", 75))).toEqual({ handled: true });
+    expect(open).toHaveBeenCalledTimes(1);
+  });
+
+  it("has no visible change when a re-send cleans to the same item", () => {
+    const dockItems = new DockItems();
+    dockItems.update({ key: "mail", text: "mail" });
+    const { footer } = summary([], id, { dockItems });
+    expect(footer.hasVisibleChange(60)).toBe(true);
+    dockItems.update({ key: "mail", text: "  mail  " });
+    expect(footer.hasVisibleChange(60)).toBe(false);
+    dockItems.update({ key: "mail", text: "new mail" });
+    expect(footer.hasVisibleChange(60)).toBe(true);
   });
 });
 

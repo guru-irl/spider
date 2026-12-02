@@ -1,5 +1,5 @@
 // packages/db-core/src/registry.ts
-import { accessSync, constants, existsSync, mkdirSync, realpathSync, statSync, type Stats } from "node:fs";
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, realpathSync, statSync, type Stats } from "node:fs";
 import { join, dirname, isAbsolute, resolve } from "node:path";
 import { openDb, openDbReadOnly, assertTestDbPath, type Db } from "./db";
 import { migrate, SCHEMA_VERSION } from "./migrate";
@@ -104,20 +104,31 @@ export function openGlobal(): Db {
   return handle;
 }
 
+function lacksRoamEntry(globalFile: string): boolean {
+  // Uncertain access and dangling symlinks are not proof of absence.
+  try { return lstatSync(join(dirname(globalFile), "roam"), { throwIfNoEntry: false }) === undefined; }
+  catch { return false; }
+}
+
 /** No create, migration, pragma, or checkpoint on snapshot reads. */
-function openRegistryReadOnly(): Db | undefined {
+function openRegistryReadOnly(mode?: "resolve-paths"): Db | undefined {
   const path = globalDbPath();
   assertTestDbPath(path);
-  // SQLite may reuse a descriptor from the shared writer.
-  if (existsSync(path)) accessSync(path, constants.R_OK);
-  return openDbReadOnly(path);
+  try {
+    // SQLite may reuse a descriptor from the shared writer.
+    if (existsSync(path)) accessSync(path, constants.R_OK);
+    return openDbReadOnly(path);
+  } catch (error) {
+    if (mode === "resolve-paths" && lacksRoamEntry(path)) return undefined;
+    throw error;
+  }
 }
 export const openGlobalReadOnly = (): Db | undefined => openRegistryReadOnly();
 export const openRoamingCatalogReadOnly = (): Db | undefined => openRegistryReadOnly();
 export const openDbReadOnlyAt = (dbPath: string): Db | undefined => openDbReadOnly(dbPath);
 
-function readCatalog<T>(read: (catalog?: Db) => T): T {
-  const catalog = openRegistryReadOnly();
+function readCatalog<T>(read: (catalog?: Db) => T, mode?: "resolve-paths"): T {
+  const catalog = openRegistryReadOnly(mode);
   if (!catalog) return read();
   // Read every catalog row for this selection from one committed generation.
   try { return catalog.raw.transaction(() => read(catalog)).deferred(); }
@@ -254,7 +265,7 @@ function requireProject(result: FolderResolution, cwd: string): EffectiveProject
 
 /** Path-only callers do not register projects or acquire a writable catalog. */
 export function resolveCatalogPaths(cwd: string): Pick<ProjectInfo, "worktreeRoot" | "stateRoot" | "repoKey" | "repoDbPath" | "storage"> {
-  return withGitDiscovery(discover => readCatalog(catalog => requireProject(resolveFolder(catalog, cwd, discover), cwd).info), cwd);
+  return withGitDiscovery(discover => readCatalog(catalog => requireProject(resolveFolder(catalog, cwd, discover), cwd).info, "resolve-paths"), cwd);
 }
 
 export function resolveCatalogRepoRoot(cwd: string): string | undefined {
@@ -262,7 +273,7 @@ export function resolveCatalogRepoRoot(cwd: string): string | undefined {
     const result = resolveFolder(catalog, cwd, discover);
     if (!result.info) return dirname(result.repo.file);
     return result.info.repoKey === undefined ? undefined : dirname(result.info.repoDbPath);
-  }), cwd);
+  }, "resolve-paths"), cwd);
 }
 
 function staleNativePlacement(target: string, actualCwd: string, discover: DiscoverGit): EffectiveProject {
@@ -324,6 +335,8 @@ function cwdBeforeBinding(cwd: string): string {
   }
 }
 
+/** Read-only resolution can use native paths if the catalog cannot be opened
+ * and the global root has no roam entry. Registration still requires the catalog. */
 export function resolveProject(cwd: string, opts?: ResolveProjectOptions): ProjectInfo {
   const sessionId = opts?.explicitCwd === false ? opts.sessionId : undefined;
   const canonicalCwd = sessionId ? undefined : realpathSync(cwd);
@@ -359,7 +372,7 @@ export function resolveProject(cwd: string, opts?: ResolveProjectOptions): Proje
       }
       return project.info;
     };
-    if (!writable) return readCatalog(read);
+    if (!writable) return readCatalog(read, "resolve-paths");
     const catalog = openGlobal();
     // The upsert upgrades this snapshot to a writer. If another publisher
     // changes it first, retry the selection as well as the upsert.

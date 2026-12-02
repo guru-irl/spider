@@ -66,7 +66,7 @@ async function exchange<T>(agentDir: string, budgetMs: number, signal: AbortSign
         if (!samePrivateBroker(broker, privateBroker(agentDir))) {
           finish({ ok: false, code: "unauthorized", sent }); return;
         }
-        writeMessage(socket, { type: "health", requestId: healthId });
+        writeMessage(socket, { type: "health", requestId: healthId, ...(negotiated?.readHealth && { probePoll: true }) });
       } catch { fail(); }
     });
     socket.on("data", createMessageReader(value => {
@@ -78,7 +78,8 @@ async function exchange<T>(agentDir: string, budgetMs: number, signal: AbortSign
         const remainingMs = Math.floor(deadline - performance.now());
         if (remainingMs <= 0) { fail(); return; }
         if (negotiated) {
-          if (!isPrivateBrokerHealth(value, healthId, INTERCOM_LINK_POLL_FEATURE) || !record(value) || !identifier(value.brokerInstanceId)) {
+          if (negotiated.readHealth && !isPrivateBrokerHealth(value, healthId, INTERCOM_LINK_POLL_FEATURE) ||
+              !record(value) || !identifier(value.brokerInstanceId)) {
             finish({ ok: false, code: "unsupported", sent }); return;
           }
           if (negotiated.expectedBrokerInstanceId !== undefined && value.brokerInstanceId !== negotiated.expectedBrokerInstanceId) {

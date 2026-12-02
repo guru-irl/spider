@@ -1,5 +1,5 @@
 import { homedir } from "node:os";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { lstatSync, realpathSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { openDbReadOnly, readRoamMachineRole, resolveProjectReadOnlyIn, type ProjectInfo } from "@spider/db-core";
@@ -15,7 +15,7 @@ import { claimMoveFolder, verifyNativeReturn, withProvedMoveFolder, type MoveTar
 import { readManagedHome, sameManagedHome } from "./home";
 import { incomingMoveAction, json, parseContextPlan, parseFolderIdentity, parseMoveTarget, parseNativeOrigin, parsePlacementV1, readLocalArrival, object } from "./journal";
 import { MoveRefusal, nativeLogicalPath, type FolderIdentity } from "./logical-path";
-import { readMovePolicy, policyMissing, withPolicyWrite } from "./move-policy";
+import { assertMoveSpace, readMovePolicy, readMoveSpaceFloor, policyMissing, withPolicyWrite } from "./move-policy";
 import { nativeOriginRecord } from "./ordinary-source";
 import { convertedLegacyArrival } from "./context-cutover";
 import { readManagedPlacementValue } from "./local-records";
@@ -240,15 +240,41 @@ export function withLocalMovePlacement<T>(plan: ContextRelocatePlan, side: "sour
   return withAuthorizedMovePlacement(plan, side, options, bytes, () => assertContextMoving(plan, options), run);
 }
 
-/** A committed note uses arrival policy even though the moving home is gone. */
-export function withCommittedArrivalWrite<T>(plan: ContextRelocatePlan, home: SettledHome, options: RelocateAdapterOptions,
+export async function withCommittedArrivalWrite<T>(plan: ContextRelocatePlan, home: SettledHome, options: RelocateAdapterOptions,
   bytes: bigint, run: (recheck: () => Promise<void>) => Promise<T>): Promise<T> {
-  const assertHome = () => {
-    if (!options.config.enabled || !sameManagedHome(readManagedHome(options.globalDb, home.sessionId), home))
+  const placement = plan.destinationPlacement;
+  const recheck = async () => {
+    if (!options.config.enabled || placement.machineId !== options.config.machineId ||
+        !sameManagedHome(readManagedHome(options.globalDb, home.sessionId), home))
       throw conflict("The committed arrival home changed before publishing its note.");
+    if (moveMachineRole(options) === "hub") {
+      proveNativePlacement(placement, options);
+      return;
+    }
+    const { folder } = boxPlanDecision(plan, placement, options);
+    if (boxSessionFile(placement.sessionId, options) !== placement.file) throw conflict("The destination Pi agent directory changed.");
+    try { verifyAssociatedFolder({ ...folder, worktreeKey: placement.stores[0], repoKey: placement.stores[1] }); }
+    catch { throw new MoveRefusal("destination-folder-exists", "The approved move folder no longer matches its saved identity."); }
+    // The box already accepted this move. The current policy supplies only the space floor.
+    const floor = readMoveSpaceFloor(options.root);
+    assertMoveSpace(floor, bytes, options.root);
+    assertMoveSpace(floor, bytes, dirname(placement.file));
   };
-  return withAuthorizedMovePlacement(plan, "destination", options, bytes, assertHome,
-    () => run(() => checkPlacementSpace(plan, options, bytes, assertHome)));
+  await recheck();
+  return run(recheck);
+}
+
+function proveNativePlacement(placement: PlacementV1, options: RelocateAdapterOptions): void {
+  const saved = parseNativeOrigin(readLocal(options.globalDb, nativeOriginRecord, placement.sessionId));
+  if (!isDeepStrictEqual(saved, placement.nativeOrigin)) throw conflict("The move does not match the original native proof.");
+  verifyNativeReturn(saved);
+}
+
+function boxPlanDecision(plan: ContextRelocatePlan, placement: PlacementV1, options: RelocateAdapterOptions): BoxDecision {
+  const decision = readDecision(plan.moveId, options);
+  if (!isDeepStrictEqual(decision.placement, placement) || decision.request.sourceMachine !== plan.source.machineId ||
+      decision.request.expectedEpoch !== plan.source.epoch) throw conflict("The move does not match the box's original decision.");
+  return decision;
 }
 
 async function withAuthorizedMovePlacement<T>(plan: ContextRelocatePlan, side: "source" | "destination", options: RelocateAdapterOptions,
@@ -257,14 +283,10 @@ async function withAuthorizedMovePlacement<T>(plan: ContextRelocatePlan, side: "
   if (placement.machineId !== options.config.machineId) throw conflict("This move does not name this machine for the requested step.");
   assertHome();
   if (moveMachineRole(options) === "hub") {
-    const saved = parseNativeOrigin(readLocal(options.globalDb, nativeOriginRecord, placement.sessionId));
-    if (!isDeepStrictEqual(saved, placement.nativeOrigin)) throw conflict("The move does not match the original native proof.");
-    verifyNativeReturn(saved);
+    proveNativePlacement(placement, options);
     return run();
   }
-  const decision = readDecision(plan.moveId, options);
-  if (!isDeepStrictEqual(decision.placement, placement) || decision.request.sourceMachine !== plan.source.machineId ||
-      decision.request.expectedEpoch !== plan.source.epoch) throw conflict("The move does not match the box's original decision.");
+  const decision = boxPlanDecision(plan, placement, options);
   if (side === "source") {
     proveBoxDeparture(decision, options);
     return run();

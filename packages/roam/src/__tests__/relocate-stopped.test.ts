@@ -328,6 +328,38 @@ it("does not commit a stopped arrival whose exact note would exceed the transcri
   expect(f.launches).toEqual([]);
 });
 
+it.each(["policy edit", "blocked window", "unavailable install lock"] as const)(
+  "finishes a committed arrival despite a post-commit %s", async change => {
+    const f = await contextRelocateFixture({ stopped: true });
+    const lock = join(f.boxHome, "install.lock");
+    const opens = Date.now() + 3_600_000;
+    if (change === "blocked window") {
+      const clock = (ms: number) => new Date(ms).toISOString().slice(11, 16);
+      f.approve({ blockedWindows: [{ days: [new Date(opens).getUTCDay()], start: clock(opens), end: clock(opens + 3_600_000), offset: "+00:00" }] });
+    }
+    let committed = false;
+    f.hooks(async (input, run) => {
+      if (input.kind === "finalize-arrival" && !committed) {
+        expect(await f.runtime.homes.read(id)).toMatchObject({ machineId: destination, state: "stopped", epoch: 4 });
+        committed = true;
+        if (change === "policy edit") f.approve({ approvedParents: [] });
+        if (change === "blocked window") vi.spyOn(Date, "now").mockReturnValue(opens);
+        if (change === "unavailable install lock") {
+          writeFileSync(lock, "", { flag: "wx", mode: 0o600 });
+          f.approve({ installLock: lock });
+          unlinkSync(lock);
+        }
+      }
+      return run();
+    });
+    const result = await f.relocate();
+    expect(result, JSON.stringify(result)).toMatchObject({ ok: true, value: { home: { machineId: destination, state: "stopped", epoch: 4 } } });
+    expect(committed).toBe(true);
+    expect(arrivalNotes(f.boxTranscript)).toHaveLength(1);
+    expect(f.launches).toEqual([]);
+  },
+);
+
 it("keeps a stopped arrival pending when its policy disappears before note publish", async () => {
   const f = await contextRelocateFixture({ stopped: true });
   f.hooks(async (input, run) => {

@@ -1,8 +1,8 @@
-import type { LinkDelivery, LinkResult } from "../roam-link.js";
+import type { LinkDelivery, LinkRefusalCode, LinkResult } from "../roam-link.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { once } from "node:events";
 import { startTestBroker, stopTestBroker, testBrokerEnv } from "../test-support.js";
-import { decodeRelayPoll, encodeRelayPoll, isRelayResult, type RelayPoll, type RelayResult, type RelaySubmit } from "../relay-protocol.js";
+import { decodeRelayPoll, encodeRelayPoll, isRelayResult, RELAY_POLL_CALL_MS, type RelayPoll, type RelayResult, type RelaySubmit } from "../relay-protocol.js";
 import { IntercomClient } from "./client.js";
 import { createRelayLinks, outboxFits } from "./relay-links.js";
 import { listV0RelayLinks, pollV0RelayBroker, submitV0Relay } from "./roam-relay-client.js";
@@ -375,7 +375,7 @@ function negotiated() {
   const links = fixture();
   let count = 0;
   return { links,
-    hold: (generation = "new-1", recheck = async (_offer: LinkDelivery) => true) => links.pollLink({ ...negotiatedHeader,
+    hold: (generation = "new-1", recheck: (offer: LinkDelivery) => Promise<true | LinkRefusalCode> = async () => true) => links.pollLink({ ...negotiatedHeader,
       generation, pollId: `p-${++count}`, holdMs: 20_000 }, { recheck: offer => recheck(offer as LinkDelivery) }),
     result: (result: LinkResult, header = negotiatedHeader) => links.pollLink({ ...header,
       pollId: `p-${++count}`, holdMs: 0, result }, { recheck: async () => true }),
@@ -388,6 +388,62 @@ describe("negotiated box outbox", () => {
     // Valid deliveries reserve label space, so their 16 slots fill before this byte boundary.
     expect(outboxFits(4 * 1024 * 1024 - 262_144, 262_144, 15)).toBe(true);
     expect(outboxFits(4 * 1024 * 1024 - 262_143, 262_144, 15)).toBe(false);
+  });
+
+  it("picks three queued offers in one held reply before the handoff limit", async () => {
+    const { links, hold, send } = negotiated();
+    const initial = hold();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect((await initial).submissions).toEqual([]);
+    const start = Date.now();
+    const ids = ["one", "two", "three"];
+    const offers = ids.map(id => send(id, start + 5000));
+    try {
+      const picked = hold("new-1", async () => {
+        // test-lessons-allow T7: The fixture uses fake timers to model an admission delay.
+        await new Promise<void>(resolve => setTimeout(resolve, 300));
+        return true;
+      });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect((await picked).submissions.map(offer => offer.operationId)).toEqual(ids);
+      // test-lessons-allow T6: Date.now is controlled by the fixture's fake clock.
+      expect(Date.now() - start).toBeLessThan(2000);
+    } finally { links.close(); await Promise.all(offers); }
+  });
+
+  it("accepts up to four concurrent result calls without taking the held lane", async () => {
+    const { links, hold } = negotiated();
+    const held = hold();
+    const writes: (() => void)[] = [];
+    const send = (id: string) => links.pollLink({ ...negotiatedHeader, pollId: id, holdMs: 0, result: newResult(id) }, {
+      recheck: () => true,
+      writeReply: () => new Promise<void>(resolve => { writes.push(resolve); }),
+    });
+    try {
+      const results = ["first", "second", "third", "fourth"].map(send);
+      expect(writes).toHaveLength(4);
+      expect(await send("fifth")).toEqual({ ok: false, code: "relay-busy", submissions: [] });
+      expect((await hold()).ok).toBe(false);
+      for (const done of writes) done();
+      expect((await Promise.all(results)).every(reply => reply.ok)).toBe(true);
+    } finally { links.close(); await held; }
+  });
+
+  it("keeps a retired generation out after the poll call budget elapses", async () => {
+    const { links, hold } = negotiated();
+    const old = hold();
+    const firstLive = hold("new-2");
+    try {
+      expect((await old).ok).toBe(false);
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect((await firstLive).ok).toBe(true);
+      const live = hold("new-2");
+      await vi.advanceTimersByTimeAsync(RELAY_POLL_CALL_MS - 20_000 + 1);
+      const stale = hold();
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(await stale).toEqual({ ok: false, code: "unreachable", submissions: [] });
+      expect(await live).toEqual({ ok: true, submissions: [] });
+    } finally { links.close(); }
   });
 
   it("sixteen slots include handed-off work, even after the caller times out", async () => {
@@ -408,7 +464,7 @@ describe("negotiated box outbox", () => {
   it("rechecks before pickup, wakes immediately, and does not replay uncertain work", async () => {
     const { links, hold, send, result } = negotiated();
     expect(await send("not-up")).toMatchObject({ outcome: { code: "relay-stopping" } });
-    const polls = [hold("new-1", async offer => offer.operationId !== "changed")];
+    const polls = [hold("new-1", async offer => offer.operationId === "changed" ? "changed" : true)];
     let changed: unknown;
     const rejected = send("changed").then(result => { changed = result; });
     const picked = send("picked");

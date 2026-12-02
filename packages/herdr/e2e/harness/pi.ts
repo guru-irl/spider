@@ -68,7 +68,7 @@ export async function preparePi(root: string, env: Record<string, string>, packe
   await chmod(launcher, 0o700);
   const agent = own(env.PI_CODING_AGENT_DIR);
   await mkdir(agent, { recursive: true });
-  await writeFile(join(agent, 'settings.json'), JSON.stringify({ packages: [packed.root, providerPath, observerPath], defaultProvider: PROVIDER, defaultModel: MODEL, defaultThinkingLevel: 'off', quietStartup: true, defaultProjectTrust: 'never' }, null, 2));
+  await writeFile(join(agent, 'settings.json'), JSON.stringify({ packages: [packed.root, providerPath, observerPath], defaultProvider: PROVIDER, defaultModel: MODEL, defaultThinkingLevel: 'off', quietStartup: true, defaultProjectTrust: 'never', retry: { enabled: false } }, null, 2));
   // Standalone setup resolves roles from the catalog without loading extensions, so the synthetic model is also
   // declared here. The provider extension supplies the only stream implementation; nothing here reaches a network.
   await writeFile(join(agent, 'models.json'), JSON.stringify({ providers: { [PROVIDER]: { baseUrl: 'https://offline.invalid', api: 'e2e-fixture-api', apiKey: 'fixture-only',

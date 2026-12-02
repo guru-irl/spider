@@ -77,11 +77,15 @@ export async function stageFakeAppDaemon(directory: string, ownPath: (path: stri
     lib: { entry: fileURLToPath(new URL('../fixtures/fake-app-daemon.mjs', import.meta.url)), formats: ['es'], fileName: () => 'app-daemon.mjs' },
     rolldownOptions: { external: id => id.startsWith('node:') },
   } });
-  const output = Array.isArray(result) ? result[0].output : 'output' in result ? result.output : [];
-  let code: string | undefined;
-  for (const item of output) if (item.type === 'chunk') code = item.code;
-  if (!code) throw new AppBoundaryError('invalid-daemon', 'fake app daemon bundle is absent');
-  writeFileSync(module, code, { mode: 0o600 });
+  const results = Array.isArray(result) ? result : [result];
+  const chunks = results.flatMap(build => 'output' in build ? build.output.filter(item => item.type === 'chunk') : []);
+  const entries = chunks.filter(chunk => chunk.isEntry);
+  if (entries.length !== 1) throw new AppBoundaryError('invalid-daemon', 'fake app daemon bundle must have exactly one entry');
+  const entry = entries[0];
+  if ([...entry.imports, ...entry.dynamicImports].some(id => !id.startsWith('node:'))) {
+    throw new AppBoundaryError('invalid-daemon', 'fake app daemon entry requires an unstaged chunk');
+  }
+  writeFileSync(module, entry.code, { mode: 0o600 });
   const quote = (value: string) => `'${value.replace(/'/g, "'\\''")}'`;
   writeFileSync(binary, `#!/bin/sh\nSPIDER_HERDR_E2E_APP_ROOT=${quote(directory)}; export SPIDER_HERDR_E2E_APP_ROOT\nSPIDER_HERDR_E2E_APP_SOCKET=${quote(socket)}; export SPIDER_HERDR_E2E_APP_SOCKET\nexec ${quote(process.execPath)} ${quote(module)} "$@"\n`, { mode: 0o700 });
   return { module, binary, socket };

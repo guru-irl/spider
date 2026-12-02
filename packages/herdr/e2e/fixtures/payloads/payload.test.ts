@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { describe, it, expect } from 'vitest';
-import { readFile, writeFile, access, mkdir, mkdtemp, symlink, link, rm } from 'node:fs/promises';
+import { readFile, writeFile, access, mkdir, mkdtemp, symlink, link, rename, rm } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { spawnOwned } from '../../harness/processes.js';
 import { join, dirname } from 'node:path';
@@ -84,7 +84,8 @@ describe('remote fixture controls', () => {
       const running = suite.invoke(process.execPath, [payload, config]);
       await waitFor('payload ready', () => exists(ready), Boolean, deadline(10000));
       expect(await exists(effect)).toBe(false);
-      await writeFile(release, JSON.stringify({ story: 'H-payload', id: 'hold', nonce: 'fixture-nonce' }));
+      await writeFile(`${release}.new`, JSON.stringify({ story: 'H-payload', id: 'hold', nonce: 'fixture-nonce' }));
+      await rename(`${release}.new`, release);
       const result = await running;
       expect(result).toEqual({ exitCode: 23, stdout: 'out\n', stderr: 'err\n' });
       expect(await readFile(effect, 'utf8')).toBe('hold\n');
@@ -112,7 +113,8 @@ describe('remote fixture controls', () => {
       const running = suite.invoke(process.execPath, [faults, config, 'file', 'read', '--json', input], suite.cores!.local.env);
       await waitFor('transport held before forwarding', () => exists(ready), Boolean, deadline(10000));
       await writeFile(input, 'new\n');
-      await writeFile(release, JSON.stringify({ nonce: 'transport-nonce' }));
+      await writeFile(`${release}.new`, JSON.stringify({ nonce: 'transport-nonce' }));
+      await rename(`${release}.new`, release);
       const reply = await running; expect(reply.exitCode).toBe(0); expect(JSON.parse(reply.stdout).text).toBe('new\n');
     } finally { await suite.close(); }
   });

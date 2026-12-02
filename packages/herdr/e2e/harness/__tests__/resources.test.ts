@@ -3,7 +3,7 @@
 import { describe, it, expect, afterAll } from 'vitest';
 import { spawn, execFileSync } from 'node:child_process';
 import { connect } from 'node:net';
-import { existsSync, readFileSync, rmSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, mkdirSync, writeFileSync, renameSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { buildEnvironment, fencedDirectories } from '../environment.js';
 import { startCores } from '../hc.js';
@@ -276,7 +276,11 @@ describe('remote guardian', () => {
     const cores = await startCores(ledger, root, env, join(root, 'bin'));
     const victim = spawnOwned(ledger, { label: 'payload', stdio: { log: join(root, 'p.log') }, ...sleeper(root) });
     const lease = join(root, 'lease.json');
-    const renew = (ms: number) => writeFileSync(lease, JSON.stringify({ version: 1, expiresAt: Date.now() + ms }));
+    const renew = (ms: number) => {
+      const staged = `${lease}.renew`;
+      writeFileSync(staged, JSON.stringify({ version: 1, expiresAt: Date.now() + ms }), { mode: 0o600 });
+      renameSync(staged, lease);
+    };
     renew(4000);
     const guardian = spawn(process.execPath, [fileURLToPath(new URL('../../fixtures/remote-guardian.mjs', import.meta.url)), ledger.path, lease], { detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
     const ack = await new Promise<string>(r => guardian.stdout!.once('data', d => r(String(d))));

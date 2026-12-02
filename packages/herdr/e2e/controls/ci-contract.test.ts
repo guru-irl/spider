@@ -374,8 +374,12 @@ esac
       const bin = join(root, 'bin'), cache = join(root, 'cache with spaces'), logs = join(cache, '_logs');
       mkdirSync(bin); mkdirSync(logs, { recursive: true });
       writeFileSync(join(bin, 'npm'), '#!/bin/sh\nprintf "%s\\n" "$CACHE"\n', { mode: 0o700 });
+      const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^npm_config_/i.test(key)));
+      const userconfig = join(root, 'npmrc');
+      writeFileSync(userconfig, '');
+      env.npm_config_userconfig = userconfig;
       const run = () => spawnSync('bash', ['-e', '-o', 'pipefail', '-c', log.run!], {
-        env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, CACHE: cache }, encoding: 'utf8',
+        env: { ...env, PATH: `${bin}:${process.env.PATH}`, CACHE: cache }, encoding: 'utf8',
       });
       const empty = run();
       expect(empty.status, empty.stderr).toBe(0);
@@ -388,7 +392,6 @@ esac
       expect(result.status, result.stderr).toBe(0);
       const expected = Array.from({ length: 100 }, (_, index) => `line ${index + 6}`).join('\n') + '\n';
       expect(result.stdout).toBe(expected);
-      const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^npm_config_/i.test(name)));
       const realNpm = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', log.run!], {
         env: { ...env, RUNNER_TEMP: root, NPM_CONFIG_CACHE: cache }, encoding: 'utf8',
       });

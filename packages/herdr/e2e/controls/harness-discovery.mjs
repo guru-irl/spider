@@ -24,7 +24,6 @@ export const harnessPending = {
   'packages/herdr/e2e/harness/__tests__/processes.test.ts': 'needs a real Herdr core (owned hc)',
   'packages/herdr/e2e/harness/__tests__/remote.test.ts': 'needs a real Herdr core (owned hc)',
   'packages/herdr/e2e/harness/__tests__/resources.test.ts': 'needs a real Herdr core (owned hc)',
-  'packages/herdr/e2e/harness/__tests__/fake-app-version.test.ts': 'fake-app bundle prints no version',
 };
 
 export function harnessExcludes(env) {

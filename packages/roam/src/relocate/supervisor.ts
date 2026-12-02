@@ -58,6 +58,10 @@ export function createHomeSupervisor(ports: StopSupervisorPorts, warn: (line: st
       managed.add(entry.sessionId);
       seen.add(entry.sessionId);
       const { home, placement, sessionId, placementRefusal } = entry;
+      if (placementRefusal?.code === "legacy-record-unconverted") {
+        report(sessionId, placementRefusal);
+        continue;
+      }
       if (home?.state === "stopped") {
         try {
           const { evidence } = await ports.stopStopped(home);

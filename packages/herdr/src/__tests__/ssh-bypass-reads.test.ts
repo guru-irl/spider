@@ -35,11 +35,12 @@ test.each([
   expect(await guardHerdrToolCall({ toolName: 'spider', input: { action: 'exec', language, code } }, ports)).toBeUndefined();
 });
 
-test.each(['shell', 'python'])('allows a harmless bypass-name read from %s exec_file', async language => {
+test.each(['shell', 'python'])('allows %s exec_file code to read bypass assignment text', async language => {
   const root = await mkdtemp(resolve('.spider/scratch/bypass-read-'));
   try {
     const path = join(root, 'program');
-    await writeFile(path, language === 'shell' ? 'grep SPIDER_HERDR_SSH_BYPASS docs/' : 'import os; print(os.environ.get("SPIDER_HERDR_SSH_BYPASS"))');
-    expect(await guardHerdrToolCall({ toolName: 'spider', input: { action: 'exec_file', language, path } }, ports)).toBeUndefined();
+    await writeFile(path, 'SPIDER_HERDR_SSH_BYPASS=1');
+    const code = language === 'shell' ? 'grep SPIDER_HERDR_SSH_BYPASS "$FILE_CONTENT_PATH"' : 'print(FILE_CONTENT)';
+    expect(await guardHerdrToolCall({ toolName: 'spider', input: { action: 'exec_file', language, path, code } }, ports)).toBeUndefined();
   } finally { await rm(root, { recursive: true, force: true }); }
 });

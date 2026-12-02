@@ -4,7 +4,7 @@ import { closeSync, constants, copyFileSync, existsSync, mkdirSync, openSync, re
 import { dirname, join } from "node:path";
 import { createServer, type Socket } from "node:net";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { bindSession, openDbAt, openGlobal, openGlobalReadOnly, openProject, openProjectByPath, openProjectReadOnly, openRepo, openRepoReadOnly, paths, privateStateAnchor, resolveProject, setGlobalDbPathForTests, type Db } from "@spider/db-core";
+import { bindSession, openDb, openDbAt, openGlobal, openGlobalReadOnly, openProject, openProjectByPath, openProjectReadOnly, openRepo, openRepoReadOnly, paths, privateStateAnchor, resolveProject, setGlobalDbPathForTests, type Db } from "@spider/db-core";
 import { StoreProofError } from "@spider/db-core/roam/store-links";
 import { writeLocal } from "@spider/db-core/roam/local-state";
 import { addMemory, drainEmbedQueue, enqueueEmbed } from "@spider/memory";
@@ -246,30 +246,12 @@ async function drainLinkedEmbedding() {
 
 it("drains a linked repo's embedding work", drainLinkedEmbedding);
 
-async function holdEmbeddingWriteLock(file: string): Promise<() => Promise<void>> {
-  const child = spawn(process.execPath, ["-e", `
-    const Database = require("better-sqlite3");
-    const db = new Database(process.argv[1]);
-    db.exec("BEGIN IMMEDIATE");
-    process.stdout.write("locked\\n");
-    process.stdin.resume();
-    process.stdin.on("end", () => { db.exec("ROLLBACK"); db.close(); });
-  `, file], { cwd: process.cwd(), stdio: ["pipe", "pipe", "pipe"] });
-  let released: Promise<void> | undefined;
-  const unlock = () => released ??= (async () => {
-    if (child.exitCode === null && child.signalCode === null) {
-      const closed = once(child, "close");
-      child.kill();
-      await closed;
-    }
-  })();
-  cleanupTasks.push(unlock);
-  try {
-    await Promise.race([
-      once(child.stdout, "data"),
-      once(child, "exit").then(([code]) => { throw new Error(`lock holder exited early: ${code}`); }),
-    ]);
-  } catch (error) { await unlock(); throw error; }
+function holdEmbeddingWriteLock(file: string): () => void {
+  const lock = openDb(file, { fileMustExist: true, checkpointOnClose: false, busyTimeoutMs: 0 });
+  const unlock = () => { if (lock.raw.open) lock.close(); };
+  cleanupTasks.push(async () => unlock());
+  try { lock.exec("BEGIN IMMEDIATE"); }
+  catch (error) { unlock(); throw error; }
   return unlock;
 }
 
@@ -330,7 +312,7 @@ it.each(["repo", "catalog"] as const)("gives up after one capped SQLite wait whe
   try {
     runtime.start();
     const lockFile = locked === "repo" ? project.repoDbPath : join(root, "spider.db");
-    const unlock = await holdEmbeddingWriteLock(lockFile);
+    const unlock = holdEmbeddingWriteLock(lockFile);
     try {
       const waits = countBusyWaits();
       try {
@@ -339,7 +321,7 @@ it.each(["repo", "catalog"] as const)("gives up after one capped SQLite wait whe
         expect(waits.waits).toEqual([{ file: lockFile, timeoutMs: 250 }]);
       } finally { waits.restore(); }
       expect(getEmbeddingRuntimeErrors().errors).toBe(beforeErrors);
-    } finally { await unlock(); }
+    } finally { unlock(); }
     runtime.resume();
     await vi.advanceTimersByTimeAsync(150);
     const check = openRepo(project);
@@ -354,14 +336,14 @@ it("gives up after one capped SQLite wait writing a diagnostic when the catalog 
   try {
     runtime.start();
     const lockFile = join(root, "spider.db");
-    const unlock = await holdEmbeddingWriteLock(lockFile);
+    const unlock = holdEmbeddingWriteLock(lockFile);
     try {
       const waits = countBusyWaits();
       try {
         embeddingDiagnostic("fixture diagnostic");
         expect(waits.waits).toEqual([{ file: lockFile, timeoutMs: 250 }]);
       } finally { waits.restore(); }
-    } finally { await unlock(); }
+    } finally { unlock(); }
     let snapshot = openProjectReadOnly(project)!;
     try { expect(snapshot.prepare("SELECT 1 FROM run_events WHERE summary = ?").get("fixture diagnostic")).toBeUndefined(); }
     finally { snapshot.close(); }
@@ -384,10 +366,10 @@ it.each(["repo", "catalog"] as const)("stops a linked embedding tick after a bus
     async () => ({ model: "fixture", dim: 384, embed: async texts => texts.map(() => new Float32Array(384).fill(1)) }), { intervalMs: EMBEDDING_INTERVAL_MS });
   try {
     runtime.start();
-    const unlock = await holdEmbeddingWriteLock(locked === "repo" ? project.repoDbPath : join(root, "spider.db"));
-    let unlockWorktree: (() => Promise<void>) | undefined;
+    const unlock = holdEmbeddingWriteLock(locked === "repo" ? project.repoDbPath : join(root, "spider.db"));
+    let unlockWorktree: (() => void) | undefined;
     try {
-      if (locked === "repo") unlockWorktree = await holdEmbeddingWriteLock(project.dbPath);
+      if (locked === "repo") unlockWorktree = holdEmbeddingWriteLock(project.dbPath);
       const waits = countBusyWaits();
       let finishTick!: () => void;
       const tickFinished = new Promise<void>(resolve => { finishTick = resolve; });
@@ -411,7 +393,7 @@ it.each(["repo", "catalog"] as const)("stops a linked embedding tick after a bus
         try { expect(snapshot.prepare("SELECT tries FROM embed_queue WHERE owner_id='fixture'").get()).toEqual({ tries: 0 }); }
         finally { snapshot.close(); }
       }
-    } finally { await unlockWorktree?.(); await unlock(); }
+    } finally { unlockWorktree?.(); unlock(); }
   } finally {
     await runtime.stop();
     // afterEach restores the timer spy before uninstalling the fake clock.
@@ -430,7 +412,7 @@ it("stops a linked tick when best-effort index creation is busy", async () => {
     async () => ({ model: "fixture", dim: 384, embed: async texts => texts.map(() => new Float32Array(384).fill(1)) }), { intervalMs: 100 });
   try {
     runtime.start();
-    const unlock = await holdEmbeddingWriteLock(project.repoDbPath);
+    const unlock = holdEmbeddingWriteLock(project.repoDbPath);
     try {
       const waits = countBusyWaits();
       try {
@@ -438,20 +420,20 @@ it("stops a linked tick when best-effort index creation is busy", async () => {
         await runtime.pause();
         expect(waits.count()).toBe(1);
       } finally { waits.restore(); }
-    } finally { await unlock(); }
+    } finally { unlock(); }
   } finally { await runtime.stop(); vi.useRealTimers(); }
 }, 10000);
 
 it("keeps index creation best-effort for ordinary bounded store opens", async () => {
   const repo = openRepo(project);
   try { repo.exec("DROP INDEX idx_vector_map_owner"); } finally { repo.close(); }
-  const unlock = await holdEmbeddingWriteLock(project.repoDbPath);
+  const unlock = holdEmbeddingWriteLock(project.repoDbPath);
   const diagnostic = vi.spyOn(console, "error").mockImplementation(() => {});
   try {
     const opened = openRepo(project, { busyTimeoutMs: 250 });
     opened.close();
     expect(diagnostic).toHaveBeenCalledWith("Could not create embedding owner indexes: SqliteError: database is locked");
-  } finally { diagnostic.mockRestore(); await unlock(); }
+  } finally { diagnostic.mockRestore(); unlock(); }
   const reopened = openRepo(project, { busyTimeoutMs: 250 });
   try { expect(reopened.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_vector_map_owner'").get()).toBeDefined(); }
   finally { reopened.close(); }
@@ -462,12 +444,12 @@ it.each([false, true])("drain reports busy only when requested: %s", async throw
   try {
     const memory = addMemory(repo, "repo", { category: "insight", content: "busy drain" });
     enqueueEmbed(repo, "memory", memory.uuid, memory.content);
-    const unlock = await holdEmbeddingWriteLock(project.repoDbPath);
+    const unlock = holdEmbeddingWriteLock(project.repoDbPath);
     try {
       const drain = drainEmbedQueue(repo, null, 8, throwOnBusy ? { throwOnBusy: true } : undefined);
       if (throwOnBusy) await expect(drain).rejects.toMatchObject({ code: "SQLITE_BUSY" });
       else await expect(drain).resolves.toBe(0);
-    } finally { await unlock(); }
+    } finally { unlock(); }
   } finally { repo.close(); }
 }, 10000);
 

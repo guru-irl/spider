@@ -8,7 +8,7 @@ Run enrollment, upgrades, and removal on the Mac hub. Run each box's enable and 
 2. Choose fresh paths for the Spider root, npm prefix, and Pi agent directory. Sign in to Pi in that agent directory before enrollment. Enrollment does not copy credentials or agent settings.
 3. Run `spider roam enroll <alias>` on the hub with the paths and authentication options shown in `spider --help`. Check the destination paths and release before confirming. If the result is pending, repeat the same request with the same operation ID, if one was assigned. Use the abandon form only for an unpublished attempt that the command confirms can be abandoned.
 4. From a terminal on the enrolled box's Herdr core, run the enable command printed by enrollment. Enrollment leaves the box disabled until you run that command.
-5. Map the repository on both the hub and the box with `spider roam repo map <repo-key> <checkout-path>`. On the box, use the same installed CLI and root as in the enable command. On the hub, use `spider roam doctor <alias>` to check the box and `spider roam sync <alias>` to sync it. Omit the alias from `sync` to sync all enrolled boxes.
+5. On the hub, use `spider roam doctor <alias>` to check the box. Use `spider roam sync <alias>` to sync it, or omit the alias to sync all enrolled boxes. You do not need a repository map or a destination checkout for an ordinary move.
 
 If enrollment fails and the command says the attempt can be abandoned, run `spider roam enroll <alias> --abandon` without the other flags. Then enroll again with a fresh box root, npm prefix, and agent directory.
 
@@ -28,7 +28,17 @@ If the upgrade reports `pi-in-use`, it did not replace pi. On that box, run its 
 
 If the upgrade reports `pi <new> installed; the Spider release was not switched`, the box still uses the previous Spider release with the new pi. Fix the reported error and retry before enabling roaming. If the operation is pending, repeat it with the original options and operation ID. If the switch could not be confirmed, retry the same operation to establish which release is active.
 
+## Move a session onto a box
+
+1. Ask the box owner to prepare and approve a parent folder in the box's move policy. Roam uses the same path relative to the account home on both machines. For example, a session in `~/src/example` needs an approved `~/src` on the box. Leave `~/src/example` absent on the box for the first move. Roam refuses to take over an existing folder it did not create.
+2. From the hub, run `spider roam relocate <session> <alias>`. Roam moves the Pi transcript and eligible Spider context, including todos and repo memory. It does not move your checkout, Git index, or local file changes. Pi uses the box's own sign-in and agent settings.
+3. Read the box owner's instructions in the local Pi agent directory's `AGENTS.md` before cloning, installing dependencies, or building. Set up the workspace yourself. The box keeps the linked Spider databases outside the launch folder so cloning there does not change which stores Pi uses.
+
+Use `spider roam repo map <repo-key> <local-store>` only to link an existing, verified repo DB. Pass the DB file, not a checkout directory.
+
 ## Move a session off a box
+
+Run `spider roam relocate <session> mac` from the hub to return to the original folder. Changes made to files on the box stay there. Returned repo memory waits for approval.
 
 A departure does not need an approved arrival policy and does not wait for the install lock. Roam still verifies the saved folder and transcript and requires at least 2 GiB free on the filesystem that holds the box's roaming root. Moves onto the box still use its arrival policy, including blocked times, the free-space floor, and the install lock.
 
@@ -47,4 +57,4 @@ Removal does not delete files or stop services on the old box. Teardown remains 
 
 ## Enroll the alias again
 
-Update the Herdr machine route for the alias so it reaches the replacement box before you enroll it. Follow the enrollment procedure with fresh roots and a new operation ID. The replacement gets a new UUID even though it uses the same alias. Enable roaming on the replacement and map its repositories again. The old UUID stays revoked. A forgotten machine ID remains refused.
+Update the Herdr machine route for the alias so it reaches the replacement box before you enroll it. Follow the enrollment procedure with fresh roots and a new operation ID. The replacement gets a new UUID even though it uses the same alias. Enable roaming on the replacement and have its owner approve the folders it may receive. The old UUID stays revoked. A forgotten machine ID remains refused.

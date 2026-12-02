@@ -107,11 +107,10 @@ function leaseNotQuiescent(root: string, file: string): boolean {
 /** On the enrolled Linux host, refuse retained DB handles and lockless Pi in
  * the checkout. The rollout stops writers before this check; SQLite's writer
  * lock below prevents a concurrent transaction from entering the snapshot. */
-export function assertBoxWritersQuiescent(files: readonly string[], cwd: string,
+export function assertBoxWritersQuiescent(files: readonly string[], folders: readonly string[],
   processRoot: string | null = process.platform === "linux" ? "/proc" : null,
   readDirectory: (file: string) => string[] = readdirSync): void {
   if (!processRoot) return;
-  if (!filePresent(cwd)) throw new Error("The mapped working folder is unavailable");
   const watched = new Set(files.flatMap(file => [file, `${file}-wal`, `${file}-shm`]));
   const uid = process.getuid?.();
   for (const pid of readDirectory(processRoot).filter(name => /^\d+$/.test(name) && Number(name) !== process.pid)) {
@@ -119,7 +118,10 @@ export function assertBoxWritersQuiescent(files: readonly string[], cwd: string,
     try {
       if (lstatSync(proc).uid !== uid) continue;
       const pi = readFileSync(join(proc, "comm"), "utf8").trim() === "pi";
-      if (pi && containsPath(cwd, readlinkSync(join(proc, "cwd")))) throw new Error("A local Pi process is still in the mapped checkout");
+      if (pi) {
+        const cwd = readlinkSync(join(proc, "cwd")).replace(/ \(deleted\)$/, "");
+        if (folders.some(folder => containsPath(folder, cwd))) throw new Error("A local Pi process is still in a mapped checkout");
+      }
       const directory = join(proc, "fd");
       const denied = (error: unknown) => ["EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "");
       let descriptors: string[];
@@ -206,6 +208,48 @@ function legacyPlacementStores(old: LegacySessionPlacement) {
 
 type PendingMaps = ReadonlyMap<StoreKey, NonNullable<Parameters<typeof legacyCutoverLocator>[2]>>;
 
+type BoxStoreCopy = { key: StoreKey; file: string; cwd: string };
+
+function assertBoxCopiesQuiescent(root: string, db: Db, copies: readonly BoxStoreCopy[], pending: PendingMaps, blocked: Readonly<Record<string, string>>): void {
+  const folders = new Set<string>(), projects = new Map<string, boolean>();
+  const addWorkspace = (key: StoreKey, cwd: string) => {
+    folders.add(cwd);
+    const project = readStoreLink(db, key)?.file ?? legacyCutoverLocator(db, key, pending.get(key));
+    if (!projects.has(project)) projects.set(project, false); // Unused maps may have no DB.
+  };
+  for (const { key, file, cwd } of copies) {
+    if (!filePresent(cwd)) throw new Error("The mapped working folder is unavailable");
+    folders.add(cwd);
+    if (key.startsWith("worktree:")) {
+      projects.set(file, true);
+      const at = key.lastIndexOf(":"), mapped = db.prepare("SELECT path FROM roam_workspace_maps WHERE repo_key=? AND workspace_id=?")
+        .pluck().get(key.slice("worktree:".length, at), key.slice(at + 1)) as string | undefined;
+      if (mapped) folders.add(mapped);
+    } else if (key.startsWith("repo:")) {
+      const repo = key.slice("repo:".length);
+      const maps = db.prepare("SELECT workspace_id,path FROM roam_workspace_maps WHERE repo_key=?").all(repo) as { workspace_id: string; path: string }[];
+      for (const { workspace_id, path } of maps) addWorkspace(`worktree:${repo}:${workspace_id}`, path);
+      for (const [worktree, intent] of pending) {
+        if (intent.kind === "workspace" && worktree.slice("worktree:".length, worktree.lastIndexOf(":")) === repo)
+          addWorkspace(worktree, intent.target_path);
+      }
+    }
+  }
+  for (const [file, required] of projects) {
+    const project = openRoamPathReadOnly(file);
+    if (!project) {
+      if (required) throw new Error("The mapped worktree store is unavailable");
+      continue;
+    }
+    try {
+      const ids = project.prepare("SELECT id FROM sessions").pluck().iterate() as Iterable<string>;
+      for (const id of ids) if (ownerNotQuiescent(root, id) || Object.hasOwn(blocked, id))
+        throw new Error("A mapped worktree session is not quiescent");
+    } finally { project.close(); }
+  }
+  assertBoxWritersQuiescent(copies.map(copy => copy.file), [...folders]);
+}
+
 function proveLegacyPlacement(root: string, db: Db, config: RoamConfig, home: SettledHome | null, old: LegacySessionPlacement, pending: PendingMaps,
   source: RoamCatalogSource = db, open: typeof openRoamPathReadOnly = openRoamPathReadOnly) {
   const stores = legacyPlacementStores(old);
@@ -246,15 +290,9 @@ function proveLegacyPlacement(root: string, db: Db, config: RoamConfig, home: Se
 function convertPlacement(root: string, db: Db, config: RoamConfig, home: SettledHome, old: LegacySessionPlacement,
   role: "hub" | "box", pending: PendingMaps, blocked: Readonly<Record<string, string>>, native: LegacySessionPlacement | null | undefined, options?: CutoverOptions): void {
   const { stores, folder, projectPath, repoPath } = proveLegacyPlacement(root, db, config, home, old, pending);
-  // Box writers in the same project must be quiescent too, even when they
-  // are not the session whose old placement prompted this conversion.
-  if (role === "box" && stores.some(key => !readStoreLink(db, key))) {
-    const known = openRoamPathReadOnly(projectPath);
-    try {
-      const ids = known?.prepare("SELECT id FROM sessions").pluck().iterate() as Iterable<string> | undefined;
-      if (!ids || [...ids].some(id => ownerNotQuiescent(root, id) || Object.hasOwn(blocked, id))) throw new Error("A checkout writer may still be running");
-    } finally { known?.close(); }
-    assertBoxWritersQuiescent([projectPath, repoPath], old.cwd);
+  if (role === "box") {
+    const copies = [projectPath, repoPath].flatMap((file, i) => readStoreLink(db, stores[i]) ? [] : [{ key: stores[i], file, cwd: old.cwd }]);
+    if (copies.length) assertBoxCopiesQuiescent(root, db, copies, pending, blocked);
   }
   const repo = linkLegacyCutoverStore(db, stores[1], role, pending.get(stores[1]), options?.afterPrivateCopy);
   const worktree = linkLegacyCutoverStore(db, stores[0], role, pending.get(stores[0]), options?.afterPrivateCopy);
@@ -405,7 +443,7 @@ export function runContextCutover(root: string, db: Db, config: RoamConfig, writ
           // An unused map reserves a key but does not permit creating a DB.
           if (!filePresent(file) && !intent) { blockedKeys.add(key); continue; }
           if (write && !result.globalBlockers.length && role === config.role) {
-            if (role === "box") assertBoxWritersQuiescent([file], cwd);
+            if (role === "box") assertBoxCopiesQuiescent(root, db, [{ key, file, cwd }], pending, result.sessionBlockers);
             linkLegacyCutoverStore(db, key, role, intent, options?.afterPrivateCopy);
           } else if (intent || write) blockedKeys.add(key);
         } catch { blockedKeys.add(key); }

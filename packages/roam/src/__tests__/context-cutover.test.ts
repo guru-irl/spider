@@ -6,7 +6,7 @@ import { migrate, openDb, resolveProjectReadOnlyIn } from "@spider/db-core";
 import { testTmpDir } from "@spider/intercom/test-support";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { enableMemoryCapture } from "@spider/db-core/roam/seed";
-import { readFolderAssociation, verifyStoreLink } from "@spider/db-core/roam/store-links";
+import { readFolderAssociation, readStoreLink, verifyStoreLink } from "@spider/db-core/roam/store-links";
 import { openJournal } from "../journal";
 import * as roamReads from "@spider/db-core/roam/reads";
 import { assertBoxWritersQuiescent, cutoverBeforePiResolution, cutoverContextRecords, inspectContextCutover } from "../relocate/context-cutover";
@@ -239,6 +239,33 @@ it("retries a failed private copy without changing the saved home or stream", as
   expect(readManagedHome(f.db, stopped)).toEqual(before);
 });
 
+it.each([true, false])("waits for all mapped worktree writers before copying a box repo (has placement: %s)", async hasPlacement => {
+  const f = fixture("box");
+  if (hasPlacement) f.seed(stopped, "stopped");
+  const sibling = join(f.root, "sibling"), siblingState = join(sibling, ".spider");
+  mkdirSync(siblingState, { recursive: true });
+  const db = openDb(join(siblingState, "project.db"));
+  try {
+    migrate(db, "worktree", { machineId: box, globalRoot: f.root });
+    db.prepare("UPDATE roam_meta SET store_key='worktree:previous:sibling' WHERE id=1").run();
+    db.prepare("INSERT INTO sessions(id,started_at) VALUES ('sibling-session',1)").run();
+  } finally { db.close(); }
+  f.db.prepare("INSERT INTO roam_workspace_maps(repo_key,workspace_id,path) VALUES ('previous','sibling',?)").run(sibling);
+  const locks = join(f.root, "herdr", "id-locks");
+  mkdirSync(locks, { recursive: true });
+  const lock = join(locks, `${createHash("sha256").update("sibling-session").digest("hex")}.json`);
+  writeFileSync(lock, "{}", { flag: "wx" });
+
+  const blocked = await cutoverContextRecords(f.root);
+  expect(blocked.blockedStores).toContain(repo);
+  if (hasPlacement) expect(blocked.sessionBlockers[stopped]).toBe("legacy-record-unconverted");
+  expect(readStoreLink(f.db, repo)).toBeUndefined();
+  // The fixture only simulates the sibling releasing its own lock.
+  rmSync(lock);
+  await cutoverContextRecords(f.root);
+  expect(verifyStoreLink(f.db, repo).storage).toBe("private");
+});
+
 it("distinguishes an inaccessible unrelated process from an unverified Pi writer", () => {
   const parent = mkdtempSync(join(realpathSync(testTmpDir()), "cutover-proc-"));
   onTestFinished(() => rmSync(parent, { recursive: true, force: true }));
@@ -255,9 +282,17 @@ it("distinguishes an inaccessible unrelated process from an unverified Pi writer
     throw new Error("Unexpected process inventory path");
   };
   writeFileSync(comm, "unrelated\n");
-  expect(() => assertBoxWritersQuiescent([file], checkout, proc, scan)).not.toThrow();
+  expect(() => assertBoxWritersQuiescent([file], [checkout], proc, scan)).not.toThrow();
   writeFileSync(comm, "pi\n");
-  expect(() => assertBoxWritersQuiescent([file], checkout, proc, scan)).toThrow(denied);
+  expect(() => assertBoxWritersQuiescent([file], [checkout], proc, scan)).toThrow(denied);
+
+  const sibling = join(parent, "sibling");
+  mkdirSync(sibling);
+  rmSync(join(processDir, "cwd"));
+  symlinkSync(sibling, join(processDir, "cwd"));
+  const inventory = (dir: string) => dir === proc ? [pid] : [];
+  expect(() => assertBoxWritersQuiescent([file], [checkout], proc, inventory)).not.toThrow();
+  expect(() => assertBoxWritersQuiescent([file], [checkout, sibling], proc, inventory)).toThrow(/Pi process is still in a mapped checkout/);
 });
 
 it("refuses an unfinished legacy move and retains its placement and journal", async () => {

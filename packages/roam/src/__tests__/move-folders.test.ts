@@ -243,14 +243,27 @@ it('does not fall back when a more specific approved parent is unpinned', async 
   await expect(claimMoveFolder(input)).rejects.toMatchObject({ code: 'destination-parent-missing' });
   expect(readdirSync(nested)).toEqual([]);
 });
-it('recovers only an absent reservation and retires an absent proved identity', async () => {
-  const f = fixture(); fake.fault = 'before'; await expect(claimMoveFolder(f.input)).rejects.toThrow();
+it('reclaims an absent reservation for different stores', async () => {
+  const f = fixture(); fake.fault = 'before';
+  await expect(claimMoveFolder(f.input)).rejects.toMatchObject({ code: 'EIO' });
   expect(JSON.parse(readFileSync(f.record, 'utf8')).state).toBe('reserved');
-  const first = await claimMoveFolder(f.input); rmSync(f.leaf, { recursive: true });
-  const second = await claimMoveFolder(f.input);
+  expect(readdirSync(f.parent)).toEqual([]);
+
+  const request = { ...f.input.request, moveId: 'retry' as RelocateId, stores: ['worktree:next:worktree', 'repo:next'] as const };
+  await expect(claimMoveFolder({ ...f.input, request })).resolves.toMatchObject({ path: f.leaf });
+  expect(readdirSync(f.leaf)).toEqual([]);
+  expect(JSON.parse(readFileSync(f.record, 'utf8'))).toMatchObject({ state: 'proven', moveId: 'retry', stores: request.stores, retired: [] });
+});
+it('retires an absent proven folder when different stores claim the path', async () => {
+  const f = fixture();
+  const first = await claimMoveFolder(f.input);
+  rmSync(f.leaf, { recursive: true });
+  const request = { ...f.input.request, moveId: 'next' as RelocateId, stores: ['worktree:next:worktree', 'repo:next'] as const };
+  await expect(claimMoveFolder({ ...f.input, request })).resolves.toMatchObject({ path: f.leaf });
+  expect(readdirSync(f.leaf)).toEqual([]);
   const record = JSON.parse(readFileSync(f.record, 'utf8'));
-  expect(record.state).toBe('proven'); expect(record.retired).toEqual([expect.objectContaining({ state: 'retired', dev: first.dev, ino: first.ino })]);
-  expect(second.path).toBe(first.path);
+  expect(record).toMatchObject({ state: 'proven', moveId: 'next', stores: request.stores });
+  expect(record.retired).toEqual([expect.objectContaining({ state: 'retired', dev: first.dev, ino: first.ino, stores: f.input.request.stores })]);
 });
 it('refuses an unproved or replaced directory without changing it', async () => {
   const f = fixture(); fake.fault = 'after'; await expect(claimMoveFolder(f.input)).rejects.toThrow();

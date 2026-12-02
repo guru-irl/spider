@@ -151,7 +151,7 @@ describe("exec actions", () => {
     expect(Buffer.byteLength(result.text)).toBeLessThanOrEqual(10_000);
     expect(partials.some(text => text.includes(expected))).toBe(true);
 
-    onTestFinished(() => vi.restoreAllMocks());
+    onTestFinished(() => { vi.restoreAllMocks(); });
     const output = "x".repeat(12_000);
     const fixed = { stdout: output, stderr: "", exitCode: 0, timedOut: false, outcome: "exited" as const };
     vi.spyOn(PolyglotExecutor.prototype, "executeFile").mockImplementation(async opts => { opts.onData?.(output); return fixed; });

@@ -339,6 +339,8 @@ interface CutoverJournalInventory {
   archivalCandidates: string[];
 }
 
+const legacyCaptureActions: ReadonlySet<string> = new Set(["workspace-snapshot-refs", "workspace-bundle", "relocate-capture"]);
+
 /** Inspect one operation at a time; even a malformed checkpoint has a local
  * home or a saved plan to which the refusal can usually be attributed. */
 export function readCutoverJournal(global: Db, journal: Db | undefined, machine: MachineId): CutoverJournalInventory {
@@ -362,9 +364,9 @@ export function readCutoverJournal(global: Db, journal: Db | undefined, machine:
           WHERE o.result_json IS NULL AND o.operation_id<>? AND instr(a.result_json,?)>0 LIMIT 1`).get(id, JSON.stringify(id))) archivalCandidates.push(id);
   };
   const actions = journal.prepare("SELECT action,result_json FROM roam_operation_actions WHERE operation_id=? ORDER BY seq");
-  const operations = journal.prepare("SELECT operation_id,kind,machine_id,result_json FROM roam_operations WHERE kind IN ('move','relocate-v0') ORDER BY operation_id")
-    .all() as { operation_id: string; kind: string; machine_id: string; result_json: string | null }[];
-  for (const { operation_id: id, kind, machine_id, result_json } of operations) {
+  const operations = journal.prepare("SELECT operation_id,kind,machine_id,expected_epoch,result_json FROM roam_operations WHERE kind IN ('move','relocate-v0') ORDER BY operation_id")
+    .all() as { operation_id: string; kind: string; machine_id: string; expected_epoch: number | null; result_json: string | null }[];
+  for (const { operation_id: id, kind, machine_id, expected_epoch, result_json } of operations) {
     const ids = new Set(owners.get(id));
     const refused = (cause: JournalCutoverCause = "move-unsettled") => {
       if (!ids.size) globalBlockers.push("unattributed-move-record");
@@ -456,12 +458,18 @@ export function readCutoverJournal(global: Db, journal: Db | undefined, machine:
         if (home.state === "moving" || home.machineId !== machine) { refused(); continue; }
         settledLegacy.set(id, placement);
       } else if (result_json === null || receipt) {
-        // The hub recorded completion, not the source journal.
-        if (result_json === null && ids.size === 1 && records.every(({ action }) =>
-          action === "workspace-snapshot-refs" || action === "workspace-bundle" || action === "relocate-capture")) {
-          const [sessionId] = ids;
-          const home = readManagedHome(global, sessionId as SessionId);
-          if (home && home.state !== "moving" && home.machineId !== machine) continue;
+        // A legacy move away from this machine keeps only capture steps here;
+        // the hub recorded the result. The synced home settles it when it
+        // holds this move at or past its final epoch on another machine, or
+        // when a later move has replaced it, even back on this machine. Any
+        // subset of the capture steps qualifies: the home proves the end.
+        const [sessionId] = ids;
+        if (result_json === null && sessionId !== undefined && expected_epoch !== null &&
+            records.every(({ action }) => legacyCaptureActions.has(action))) {
+          const home = readManagedHome(global, sessionId as SessionId), final = expected_epoch + 2;
+          if (home && home.state !== "moving" && (home.moveId === id
+            ? home.epoch >= final && home.machineId !== machine
+            : home.epoch > final)) continue;
         }
         refused(); continue;
       }

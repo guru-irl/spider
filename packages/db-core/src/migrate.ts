@@ -215,12 +215,12 @@ export function migrate(
     WHERE (type = 'table' AND name IN ('decisions', 'status_reports'))
        OR (type = 'index' AND name = 'idx_decisions_session_answer_seq' AND tbl_name = 'decisions')
   `).pluck().get() !== 3;
-  const needsConversations = () => actualScope === "repo" && db.prepare(`
+  const needsConversations = () => actualScope === "repo" && (db.prepare(`
     SELECT count(*) FROM sqlite_master
     WHERE (type = 'table' AND name IN ('conversation_meta', 'conversation_sessions', 'conversation_messages',
       'conversation_fts', 'conversation_progress', 'conversation_lease'))
        OR (type = 'index' AND name = 'conversation_messages_by_session' AND tbl_name = 'conversation_messages')
-  `).pluck().get() !== 7;
+  `).pluck().get() !== 7 || !db.prepare("SELECT 1 FROM conversation_meta WHERE id = 1").get());
   let homeMigration = false;
   if (observed === SCHEMA_VERSION) {
     const inspection = db.withRetry(() => db.raw.transaction(() => {

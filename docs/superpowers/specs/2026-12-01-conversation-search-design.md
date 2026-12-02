@@ -74,7 +74,7 @@ Rules:
 - Spider's backups include the tables: the copy spider makes of each database before a schema upgrade, and the copy `spider control migrate` makes.
 - The stored copy takes about a tenth of the size of the session files. A 380 MB session file produced 39.5 MB of rows and index.
 
-A session belongs to a repository when the `cwd` in its session file's first line is one of the repository's worktree directories. These are its current worktrees plus any worktree path spider's global registry has recorded for it, including removed worktrees. Outside Git, the only directory is the folder itself. Paths are compared whole, after resolving symbolic links when the directory still exists. A sibling path that starts with the same text, such as `/src/app-wt/x` next to `/src/app`, is a different directory.
+A session belongs to a repository when the `cwd` in its session file's first line is one of the repository's worktree directories. These are its current worktrees plus any worktree path spider's global registry has recorded for it, including removed worktrees. Outside Git, the only directory is the folder itself. Paths are compared whole, after resolving symbolic links when the directory still exists. A sibling path that starts with the same text, such as `/src/app-wt/x` next to `/src/app`, is a different directory. If another repository later reuses a removed worktree's path, that path counts for both repositories.
 
 ## Schema
 
@@ -250,11 +250,13 @@ The per-box copy setting, cap and free-space floor are part of roaming's configu
 ## Performance targets
 
 - The main thread spends under 1 ms per event; it only posts a request.
-- Each write transaction holds at most 500 rows and the database lock for under 50 ms.
+- Each write transaction holds at most 500 rows. It also flushes when the pending row text reaches 4,194,304 characters. The target for the database lock is under 50 ms.
 - After a compaction, its messages are searchable within 2 seconds.
 - The first build reads at least 50 MB of session files per second on a recent laptop.
 - A conversation query takes under 20 ms with 500,000 rows.
 - Quitting does no indexing work.
+
+Stored conversations add about 65 MB to `repo.db` per 40,000 rows of ordinary length. At the next schema version change, the schema backup copies the whole file. Roaming status and doctor commands also copy each repository's `repo.db` when they run.
 
 ## Security and privacy
 

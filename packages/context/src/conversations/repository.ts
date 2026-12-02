@@ -11,7 +11,7 @@ export function registryDirectories(globalDb: Db | undefined, repoKey: string | 
   return rows.map(row => row.project_key);
 }
 
-function normalize(directory: string): string {
+export function normalizeDirectory(directory: string): string {
   try { return realpathSync(directory); } catch { return resolve(directory); }
 }
 
@@ -25,10 +25,10 @@ export function repositoryDirectories(target: RepositoryTarget, registry: string
       worktrees = output.split("\n").filter(line => line.startsWith("worktree ")).map(line => line.slice("worktree ".length));
     } catch { /* A removed cwd must not prevent a registry sweep. */ }
   }
-  return [...new Set([...worktrees, ...registry, target.projectKey].map(normalize))];
+  return [...new Set([...worktrees, ...registry, target.projectKey].map(normalizeDirectory))];
 }
 
 export function membership(directories: string[]): (cwd: string) => boolean {
-  const members = new Set(directories.map(normalize));
-  return cwd => members.has(normalize(cwd));
+  const members = new Set(directories.map(normalizeDirectory));
+  return cwd => members.has(normalizeDirectory(cwd));
 }

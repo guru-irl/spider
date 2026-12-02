@@ -110,7 +110,12 @@ CREATE TABLE IF NOT EXISTS conversation_progress (
 CREATE TABLE IF NOT EXISTS conversation_lease (
   name TEXT PRIMARY KEY, owner TEXT NOT NULL, expires_at INTEGER NOT NULL
 );
-INSERT OR IGNORE INTO conversation_meta (id, next_seq, generation) VALUES (1, 1, lower(hex(randomblob(16))));
+INSERT INTO conversation_meta (id, next_seq, generation)
+SELECT 1, 1 + max(
+  coalesce((SELECT max(seq) FROM conversation_messages), 0),
+  coalesce((SELECT max(rev) FROM conversation_sessions), 0)
+), lower(hex(randomblob(16)))
+WHERE NOT EXISTS (SELECT 1 FROM conversation_meta WHERE id = 1);
 `;
 
 export const REPO_SCHEMA: string = `

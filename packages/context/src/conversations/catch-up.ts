@@ -5,6 +5,7 @@ import { openSessionFile, parseSessionLine, SessionReadError, sha256, TAIL_BYTES
 import { commitBatch, readProgress } from "./store.js";
 
 const MAX_BATCH_ROWS = 500;
+const MAX_BATCH_TEXT = 4 * 1024 * 1024;
 const MAX_CONFLICTS = 5;
 const FIRST_WORDS = 60;
 
@@ -17,11 +18,25 @@ export interface CatchUpOptions extends LineOptions {
 
 export interface CatchUpResult {
   status: "indexed" | "skipped" | "cancelled";
-  reason?: "header" | "not-member" | "unreadable" | "busy";
+  reason?: "header" | "not-member" | "unreadable" | "busy" | "duplicate";
   inserted: number;
   badLines: number;
   rewritten: boolean;
   conflicts: number;
+}
+
+function hasPreferredCopy(path: string, size: number, headerSha256: string): boolean {
+  try {
+    const other = openSessionFile(path);
+    try {
+      if (other.size < size) return false;
+      const header = other.readHeader();
+      return header !== undefined && sha256(header.line) === headerSha256;
+    } finally { other.close(); }
+  } catch (error) {
+    if (error instanceof SessionReadError) return false;
+    throw error;
+  }
 }
 
 export async function catchUpFile(db: Db, file: string, options: CatchUpOptions): Promise<CatchUpResult> {
@@ -43,6 +58,9 @@ export async function catchUpFile(db: Db, file: string, options: CatchUpOptions)
         const session = { id: header.id, startedAt: header.timestamp };
         const headerSha256 = sha256(header.line);
         const saved = readProgress(db, session.id);
+        if (saved && saved.path !== file && hasPreferredCopy(saved.path, source.size, headerSha256)) {
+          return skipped("duplicate");
+        }
         let expect = saved?.readBytes ?? null;
         const savedTail = saved && saved.headerSha256 === headerSha256 &&
           saved.readBytes >= header.end && saved.readBytes <= source.size
@@ -58,6 +76,7 @@ export async function catchUpFile(db: Db, file: string, options: CatchUpOptions)
 
         let checkpoint = { end: start, tailSha256: () => sha256(tail) };
         let rows: ConversationRow[] = [];
+        let textLength = 0;
         let name: string | null | undefined;
         let badLines = 0;
         let checkpointChanged = saved?.path !== file || rewritten;
@@ -75,6 +94,7 @@ export async function catchUpFile(db: Db, file: string, options: CatchUpOptions)
           result.badLines += badLines;
           badLines = 0;
           rows = [];
+          textLength = 0;
           name = undefined;
           expect = at.end;
           checkpointChanged = false;
@@ -101,7 +121,8 @@ export async function catchUpFile(db: Db, file: string, options: CatchUpOptions)
           if (parsed.name !== undefined) name = parsed.name;
           for (const [index, row] of parsed.rows.entries()) {
             rows.push(row);
-            if (rows.length === limit) {
+            textLength += row.text.length;
+            if (rows.length === limit || textLength >= MAX_BATCH_TEXT) {
               // A line can produce more than one batch. Keep the checkpoint
               // before it until every row is committed, so a restart can replay it.
               const finishedLine = index === parsed.rows.length - 1;

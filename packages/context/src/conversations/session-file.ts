@@ -3,6 +3,8 @@ import { closeSync, constants, fstatSync, openSync, read, readSync } from "node:
 import { promisify } from "node:util";
 
 const HEADER_BYTES = 1024 * 1024;
+const INITIAL_HEADER_BYTES = 4 * 1024;
+const MIN_CHUNK_BYTES = 64 * 1024;
 const CHUNK_BYTES = 4 * 1024 * 1024;
 const MAX_LINE_BYTES = 64 * 1024 * 1024;
 export const TAIL_BYTES = 4096;
@@ -59,9 +61,15 @@ class SessionFile {
   }
 
   readHeader(): SessionHeader | undefined {
-    const bytes = Buffer.allocUnsafe(HEADER_BYTES);
+    const limit = Math.min(HEADER_BYTES, this.size);
+    let bytes = Buffer.allocUnsafe(Math.min(INITIAL_HEADER_BYTES, limit));
     let offset = 0;
-    while (offset < bytes.length) {
+    while (offset < limit) {
+      if (offset === bytes.length) {
+        const grown = Buffer.allocUnsafe(Math.min(bytes.length * 2, limit));
+        bytes.copy(grown);
+        bytes = grown;
+      }
       const n = this.readAt(bytes, offset, offset);
       if (!n) break;
       const end = bytes.subarray(offset, offset + n).indexOf(NEWLINE);
@@ -99,15 +107,17 @@ class SessionFile {
     const { chunkBytes = CHUNK_BYTES, maxLineBytes = MAX_LINE_BYTES } = options ?? {};
     if (!Number.isSafeInteger(chunkBytes) || chunkBytes < 1) throw new RangeError("chunkBytes must be a positive integer");
     if (!Number.isSafeInteger(maxLineBytes) || maxLineBytes < 0) throw new RangeError("maxLineBytes must be a nonnegative integer");
+    if (start >= this.size) return;
+    const bufferBytes = Math.min(chunkBytes, Math.max(MIN_CHUNK_BYTES, this.size - start));
     let position = start;
     let parts: Buffer[] = [];
     let lineBytes = 0;
     let overLimit = false;
-    for (;;) {
-      const buffer = Buffer.allocUnsafe(chunkBytes);
+    while (position < this.size) {
+      const buffer = Buffer.allocUnsafe(bufferBytes);
       let bytesRead: number;
       try {
-        ({ bytesRead } = await readAsync(this.fd, buffer, 0, buffer.length, position));
+        ({ bytesRead } = await readAsync(this.fd, buffer, 0, Math.min(buffer.length, this.size - position), position));
       } catch (error) {
         throw new SessionReadError(error);
       }

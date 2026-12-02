@@ -18,6 +18,7 @@ import { isUsageServerMain, runUsageServerEntry } from "./usage/server-entry.js"
 import { startUsageServerIngest } from "./usage/server-ingest.js";
 export { runUsageServerEntry } from "./usage/server-entry.js";
 export { UsageRuntime } from "./usage/runtime.js";
+import { cutoverBeforePiResolution } from "@spider/roam/relocate/context-cutover";
 import { mountHerdr, effectiveHerdrConfigPath, standardHerdrConfigPath, type HerdrMount } from "./herdr/mount.js";
 import { routeKillAction } from "./herdr/kill-job.js";
 import { publishDecisionNotification } from "./decisions/notifications";
@@ -1008,6 +1009,9 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   let conversations: ReturnType<typeof registerConversations> = false;
   const setAdmissionContext = admissionPorts.setContext.bind(admissionPorts), lockAdmission = admissionPorts.lock.bind(admissionPorts), readyAdmission = admissionPorts.ready?.bind(admissionPorts);
   admissionPorts.setContext = ctx => { activationContext = ctx; setAdmissionContext(ctx); };
+  const lookupAdmission = admissionPorts.v0Lookup?.bind(admissionPorts);
+  if (lookupAdmission) admissionPorts.v0Lookup = sessionId => cutoverBeforePiResolution(paths.globalRoot, sessionId)
+    ? lookupAdmission(sessionId) : Promise.resolve({ kind: "unavailable" });
   const admission = registerAdmission(hostPi as unknown as ExtensionAPI, admissionPorts, stopIntent.request);
   admissionPorts.lock = async (sessionId, file) => {
     let release: () => Promise<void>;

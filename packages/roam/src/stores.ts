@@ -50,7 +50,7 @@ export interface StoreAdapter extends StorePort {
   batchDirectories(): string[];
   close(): void;
 }
-export function createStorePort(config: RoamConfig, globalDb: Db, options: { allowUnassignedGlobal?: boolean; unmappedWorktree?: StoreKey; stagingRoot?: string } = {}): StoreAdapter {
+export function createStorePort(config: RoamConfig, globalDb: Db, options: { allowUnassignedGlobal?: boolean; unmappedWorktree?: StoreKey; stagingRoot?: string; blockedStores?: readonly StoreKey[] } = {}): StoreAdapter {
   if (Number(globalDb.pragma("user_version")) !== 14) throw new Error("Unsupported global store schema");
   const identity = globalDb.prepare("SELECT machine_id,store_key FROM roam_meta WHERE id=1").get() as { machine_id: string; store_key: string | null };
   if (identity.machine_id !== config.machineId || !(identity.store_key === "global" || options.allowUnassignedGlobal && identity.store_key === null))
@@ -93,6 +93,7 @@ export function createStorePort(config: RoamConfig, globalDb: Db, options: { all
     if (key === "global") return { db: globalDb, effects, policy };
     const db = withStoreLinkFence(globalDb, () => {
       const link = readStoreLink(globalDb, key);
+      if (!link && options.blockedStores?.includes(key)) throw new Error("legacy-record-unconverted: store mapping");
       if (!link) return openLegacyStore(key, scope);
       if (link.storage === "native" && readRoamMachineRole(globalDb, dirname(globalDb.raw.name)) === "box") throw new Error("A box cannot open a native store link for replication");
       const legacy = handles.get(link.file);

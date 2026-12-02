@@ -142,7 +142,7 @@ export async function startProductionHub(root: string, options: { intercomClock?
       } catch { return { reachability: "unknown", readiness: null, suspensions: null }; }
     };
     placement = options.placementFactory?.({ root, globalDb: core.db, config: core.config });
-    const hub = await runStandaloneHub({ config: core.config, globalDb: core.db, journal, transport, clock, intercom,
+    const hub = await runStandaloneHub({ cutover: core.cutover, config: core.config, globalDb: core.db, journal, transport, clock, intercom,
       placement,
       runtimeRoot: join(root, "roam"), socketPath: join(root, "roam", "hub.sock"),
       identity: { pid: process.pid, startIdentity: self.startIdentity }, probe, observe,

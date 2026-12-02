@@ -1,4 +1,5 @@
-import { openDb, openDbReadOnly, openGlobalReadOnly, resolveProject, openRepo, openRepoReadOnly, openProject, openProjectReadOnly, type Db, type ProjectInfo } from "@spider/db-core";
+import { resolveSessionRunProject } from "./session-run-db";
+import { openDb, openDbReadOnly, openGlobalReadOnly, openRepo, openRepoReadOnly, openProject, openProjectReadOnly, type Db, type ProjectInfo } from "@spider/db-core";
 import {
   resolveEmbedder, drainEmbedQueue, abortableEmbeddingTask, hasEmbeddingWork,
   hasEmbeddingTable, repairStaleVectors, isEmbeddingBusy, onEmbedEnqueued, onEmbeddingDiagnostic,
@@ -40,7 +41,7 @@ export class HostEmbeddingRuntime {
     if (this.#stopped || this.#paused || this.#project || this.opts.admitted?.() === false || process.env.PI_SUBAGENT_CHILD === "1") return;
     const ctx = this.getContext();
     this.#sessionId = sessionIdOf(ctx) || "embedding-runtime";
-    this.#project = resolveProject(cwdOf(ctx) ?? process.cwd(), { sessionId: sessionIdOf(ctx) || undefined, explicitCwd: false });
+    this.#project = resolveSessionRunProject(cwdOf(ctx) ?? process.cwd(), sessionIdOf(ctx));
     this.#paths = [embeddingRepoPath(this.#project), this.#project.dbPath];
     this.#idleMs = this.opts.intervalMs ?? 5000;
     this.#unsubscribe = onEmbedEnqueued(path => {

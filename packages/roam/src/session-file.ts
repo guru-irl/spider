@@ -336,6 +336,10 @@ export async function inspectSession(file: string, expectedId: string, liveLeaf?
   return scanSession(file, expectedId, liveLeaf, limits).manifest;
 }
 
+export function inspectSessionSync(file: string, expectedId: string, limits?: Readonly<Limits>): SessionManifest {
+  return scanSession(file, expectedId, undefined, limits).manifest;
+}
+
 function frozenScan(manifest: SessionManifest, limits?: Readonly<Limits>): SessionScan {
   const scan = scanSession(manifest.file, manifest.sessionId, manifest.leaf, limits);
   const actual = scan.manifest;

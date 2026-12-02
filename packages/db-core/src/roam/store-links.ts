@@ -271,7 +271,7 @@ export function findFolderAssociation(catalog: Db, cwd: string, gitCommonDir?: s
 
 export type LinkedStorePlacement = FolderStores & { kind: "linked"; cwd: string };
 
-export function readLocalStorePlacement(catalog: Db, sessionId: string): LinkedStorePlacement | { kind: "legacy" } | undefined {
+export function readLocalStorePlacement(catalog: Db, sessionId: string): LinkedStorePlacement | undefined {
   const table = catalog.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='roam_cursors'").get();
   if (!table) return undefined;
   // Only decode the requested session. An unconverted or malformed neighbor
@@ -281,9 +281,9 @@ export function readLocalStorePlacement(catalog: Db, sessionId: string): LinkedS
     .pluck().all(`${start},`, `${start}-`) as string[];
   if (!rows.length) return undefined;
   if (rows.length !== 1) throw new Error("Conflicting local store placements");
-  const [, placement] = JSON.parse(rows[0].slice("spider-local:relocate-managed:".length)) as [string, Record<string, unknown> | null];
-  if (placement && typeof placement === "object" && !Array.isArray(placement) &&
-      !("version" in placement) && placement.sessionId === sessionId) return { kind: "legacy" };
+  let placement: Record<string, unknown> | null;
+  try { [, placement] = JSON.parse(rows[0].slice("spider-local:relocate-managed:".length)) as [string, Record<string, unknown> | null]; }
+  catch { throw new Error("legacy-record-unconverted: unreadable local store placement"); }
   if (placement?.version !== 1) throw new Error("legacy-record-unconverted: local store placement");
   if (placement.sessionId !== sessionId || placement.machineId !== catalogMachine(catalog) || !canonicalPath(placement.cwd) ||
       !Array.isArray(placement.stores) || placement.stores.length !== 2) throw new Error("Invalid local store placement");

@@ -52,9 +52,9 @@ export function associatePrivateFixtureFolder(catalog: Db, machineId: string, cw
   return linkedFixtureStores(catalog, stores);
 }
 
-/** A managed hub launch requires native links; give it native DB files outside the launch folder. */
-export async function associateNativeFixtureFolder(catalog: Db, machineId: string, cwd: string, stores: MoveStores,
-  state: string): Promise<FixtureStores> {
+/** The hub fixture is not a Git checkout, so both native stores live in its .spider directory. */
+export async function associateNativeFixtureFolder(catalog: Db, machineId: string, cwd: string, stores: MoveStores): Promise<FixtureStores> {
+  const state = join(cwd, '.spider');
   const [worktreeKey, repoKey] = stores;
   await mkdir(state, { recursive: true, mode: 0o700 });
   for (const [scope, key, file] of [['worktree', worktreeKey, join(state, 'project.db')], ['repo', repoKey, join(state, 'repo.db')]] as const) {

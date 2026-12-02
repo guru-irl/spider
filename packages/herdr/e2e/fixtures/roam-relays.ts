@@ -174,7 +174,7 @@ export async function stageV0Homes(suite: Suite, label: string, hub: V0FixtureMa
     try {
       // Seed the hub history and import it into each box before Pi claims its home.
       stores.push(machine === hub
-        ? await associateNativeFixtureFolder(db, machine.machineId, cwd, placement.stores, suite.ownPath(join(machine.root, 'native-stores', logicalPath[0])))
+        ? await associateNativeFixtureFolder(db, machine.machineId, cwd, placement.stores)
         : associatePrivateFixtureFolder(db, machine.machineId, cwd, placement.stores));
       const incoming = createStorePort(readLocalIdentity(machine.root), db);
       try {
@@ -264,7 +264,9 @@ export async function launchFixturePi(suite: Suite, env: Record<string, string>,
     expect(project.prepare('SELECT text FROM todos WHERE session_id=? AND text=?').pluck().get(id, todo)).toBe(todo);
     expect(repo.prepare('SELECT content FROM memory WHERE content=?').pluck().get(memory)).toBe(memory);
   } finally { project.close(); repo.close(); }
-  expect(await readdir(cwd)).toEqual([]);
+  const hub = readLocalIdentity(env.SPIDER_GLOBAL_ROOT).role === 'hub';
+  if (hub) expect(stores).toEqual({ project: join(cwd, '.spider', 'project.db'), repo: join(cwd, '.spider', 'repo.db') });
+  expect(await readdir(cwd)).toEqual(hub ? ['.spider'] : []);
   return driver;
 }
 

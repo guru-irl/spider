@@ -101,6 +101,11 @@ export function privateStateRoot(catalog: Db, key: WorktreeKey): string {
   return join(privateRoamRoot(catalog), "state", keyHash(key));
 }
 
+/** Anchor ownership checks at the canonical global root of a private state directory. */
+export function privateStateAnchor(project: { stateRoot: string }): string {
+  return dirname(dirname(dirname(project.stateRoot)));
+}
+
 export function isPrivateStorePath(catalog: RoamCatalogSource, file: string): boolean {
   return containsPath(join(privateRoamRoot(catalog), "stores"), file);
 }
@@ -156,10 +161,10 @@ export function openLinkedStore(catalog: RoamCatalogSource, link: StoreLink, ope
   finally { closeSync(fd); }
 }
 
-export function verifyStoreLink(catalog: RoamCatalogSource, key: StoreKey): StoreLink {
+export function verifyStoreLink(catalog: RoamCatalogSource, key: StoreKey, options: { busyTimeoutMs?: number } = {}): StoreLink {
   const link = readStoreLink(catalog, key);
   if (!link) throw new StoreProofError(`Missing store link: ${key}`);
-  openLinkedStore(catalog, link, openDbReadOnly).close();
+  openLinkedStore(catalog, link, file => openDbReadOnly(file, options)).close();
   return link;
 }
 

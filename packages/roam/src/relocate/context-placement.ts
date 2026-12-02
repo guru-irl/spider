@@ -1,0 +1,274 @@
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
+import { realpathSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
+import { assertOwnedDirectoryChain, openDbReadOnly, readRoamMachineRole, resolveProjectReadOnlyIn, type ProjectInfo } from "@spider/db-core";
+import { ensurePrivateStoreLink } from "@spider/db-core/roam/repo-map";
+import { associateFolder, containsPath, openLinkedStore, readFolderAssociation, readStoreLink, verifyAssociatedFolder, verifyStoreLink,
+  type StoreLink } from "@spider/db-core/roam/store-links";
+import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
+import type { MachineId, StoreKey } from "@spider/db-core/roam/types";
+import { inspectSession } from "../session-file";
+import type { MoveSyncFence } from "../move-store-cuts";
+import { claimMoveFolder, verifyNativeReturn, withProvedMoveFolder, type MoveTargetRequest } from "./folder-registry";
+import { readManagedHome, sameManagedHome } from "./home";
+import { json, parseContextPlan, parseFolderIdentity, parseMoveTarget, parseNativeOrigin, parsePlacementV1, object } from "./journal";
+import { MoveRefusal, nativeLogicalPath, type FolderIdentity } from "./logical-path";
+import { readMovePolicy, policyMissing, withPolicyWrite } from "./move-policy";
+import { nativeOriginRecord } from "./ordinary-source";
+import type { ContextRelocatePlan, MovingHome, PlacementV1, RelocateAdapterOptions, RelocateId, SessionId, SettledHome } from "./types";
+
+const decisions = "relocate-context-decision";
+const incomingAction = "relocate-incoming";
+const outgoingAction = "relocate-context-source";
+const conflict = (message: string) => new MoveRefusal("home-conflict", message);
+
+export function moveMachineRole(options: RelocateAdapterOptions): ReturnType<typeof readRoamMachineRole> {
+  return readRoamMachineRole(options.globalDb, options.root);
+}
+export function contextMovingHome(plan: ContextRelocatePlan): MovingHome {
+  return { ...plan.source, state: "moving", epoch: plan.source.epoch + 1, destination: plan.destinationPlacement.machineId,
+    moveId: plan.moveId, updatedAt: plan.startedAt };
+}
+export function contextArrivalHome(plan: ContextRelocatePlan): SettledHome {
+  return { ...plan.source, machineId: plan.destinationPlacement.machineId, epoch: plan.source.epoch + 2,
+    moveId: plan.moveId, destination: null, updatedAt: plan.startedAt };
+}
+export function assertContextMoving(plan: ContextRelocatePlan, options: RelocateAdapterOptions): void {
+  if (!options.config.enabled || !sameManagedHome(readManagedHome(options.globalDb, plan.source.sessionId), contextMovingHome(plan)))
+    throw conflict("The exact moving home does not authorize this step.");
+}
+export function localContextPlacement(id: SessionId, options: RelocateAdapterOptions): PlacementV1 | undefined {
+  const row = readLocal<unknown>(options.globalDb, "relocate-managed", id);
+  if (row === undefined) return undefined;
+  if (object(row).version !== 1) throw new MoveRefusal("legacy-record-unconverted", "The saved placement must be converted before it can move.");
+  const placement = parsePlacementV1(row);
+  if (placement.sessionId !== id || placement.machineId !== options.config.machineId) throw conflict("The saved placement has a different identity.");
+  return placement;
+}
+
+/** Resolve with the same catalog and selection as Pi, then prove both actual linked files. */
+export function contextStoreLinks(placement: PlacementV1, options: RelocateAdapterOptions): { project: ProjectInfo; links: readonly [StoreLink, StoreLink] } {
+  const { globalDb } = options;
+  const storage = moveMachineRole(options) === "hub" ? "native" : "private";
+  const project = resolveProjectReadOnlyIn(globalDb, placement.cwd, placement.sessionId);
+  const links = placement.stores.map(key => verifyStoreLink(globalDb, key, { busyTimeoutMs: 1_000 }));
+  if (placement.machineId !== options.config.machineId || project.storage !== storage || links.some(link => link.storage !== storage) ||
+      project.storeKeys?.worktree !== links[0].key || project.storeKeys.repo !== links[1].key ||
+      project.dbPath !== links[0].file || project.repoDbPath !== links[1].file)
+    throw new MoveRefusal("store-link-conflict", "Pi would not open the planned project and repo stores.");
+  return { project, links: [links[0], links[1]] };
+}
+
+export async function inspectContextSource(placement: PlacementV1, home: SettledHome, options: RelocateAdapterOptions): Promise<ProjectInfo> {
+  if (!placement.logicalPath) throw new MoveRefusal("legacy-record-unconverted", "This session has no proved native logical path for a move.");
+  if (home.sessionId !== placement.sessionId || home.machineId !== placement.machineId) throw conflict("The source placement does not match the home.");
+  const transcript = await inspectSession(placement.file, home.sessionId, undefined, options.limits);
+  if (realpathSync(placement.cwd) !== placement.cwd || realpathSync(placement.file) !== placement.file || transcript.cwd !== placement.cwd)
+    throw conflict("The source transcript or working folder changed.");
+  const { project, links } = contextStoreLinks(placement, options);
+  const db = openLinkedStore(options.globalDb, links[0], openDbReadOnly);
+  try {
+    const origin = db.prepare("SELECT origin_machine FROM sessions WHERE id=?").pluck().get(home.sessionId);
+    const member = db.prepare("SELECT epoch,state FROM roam_sessions WHERE session_id=?").get(home.sessionId) as { epoch: number; state: string } | undefined;
+    if (origin !== placement.historyMachine || member?.epoch !== home.epoch || member.state !== (home.state === "stopped" ? "frozen" : "active"))
+      throw conflict("The source session origin or capture membership does not match its home.");
+  } finally { db.close(); }
+  return project;
+}
+
+function boxSessionFile(id: SessionId, options: RelocateAdapterOptions): string {
+  const agentDir = process.env.PI_CODING_AGENT_DIR;
+  if (!agentDir || resolve(agentDir) !== agentDir || agentDir === options.root || !containsPath(options.root, agentDir))
+    throw new MoveRefusal("destination-not-provisioned", "The destination needs its own Pi agent directory inside its roaming root.");
+  // Enrollment owns the agent directory. No box transcript may land in a global Pi profile.
+  assertOwnedDirectoryChain(options.root, agentDir);
+  if (realpathSync(agentDir) !== agentDir) throw policyMissing();
+  return join(agentDir, "sessions", "roaming", `${id}.jsonl`);
+}
+
+function approvedPolicy(options: RelocateAdapterOptions, home: string, expected?: string) {
+  const loaded = readMovePolicy(options.root, home);
+  if (expected !== undefined && loaded.sha256 !== expected) throw policyMissing();
+  return loaded;
+}
+
+type BoxDecision = { hubMachineId: MachineId; request: MoveTargetRequest; placement: PlacementV1; folder: FolderIdentity; policySha256: string };
+function readDecision(moveId: RelocateId, options: RelocateAdapterOptions): BoxDecision {
+  const row = object(readLocal(options.globalDb, decisions, moveId));
+  const request = parseMoveTarget(row.request), placement = parsePlacementV1(row.placement), folder = parseFolderIdentity(row.folder);
+  if (row.hubMachineId !== options.config.hubMachineId || request.moveId !== moveId || request.sessionId !== placement.sessionId ||
+      placement.machineId !== options.config.machineId || placement.nativeOrigin !== null || placement.cwd !== folder.path ||
+      !isDeepStrictEqual(request.stores, placement.stores) || !isDeepStrictEqual(request.logicalPath, placement.logicalPath) ||
+      typeof row.policySha256 !== "string") throw conflict("The saved box decision does not match the move.");
+  return { hubMachineId: options.config.hubMachineId, request, placement, folder, policySha256: row.policySha256 };
+}
+function saveDecision(options: RelocateAdapterOptions, decision: BoxDecision): void {
+  const key = decision.request.moveId;
+  options.globalDb.raw.transaction(() => {
+    const existing = readLocal(options.globalDb, decisions, key);
+    if (existing !== undefined && !isDeepStrictEqual(existing, decision)) throw conflict("This move already has a different local folder decision.");
+    writeLocal(options.globalDb, decisions, key, decision);
+  }).immediate();
+}
+
+export async function selectBoxDestination(hubMachineId: MachineId, request: MoveTargetRequest, options: RelocateAdapterOptions): Promise<PlacementV1> {
+  assertBoxHub(hubMachineId, options);
+  if (request.sourceMachine !== hubMachineId) throw conflict("A native move to this box must begin on the enrolled hub.");
+  const observed = await options.homes.read(request.sessionId);
+  if (observed && (observed.epoch > request.expectedEpoch || observed.epoch === request.expectedEpoch &&
+      (observed.machineId !== request.sourceMachine || observed.state === "moving"))) throw conflict("The box has a newer or different home.");
+  const file = boxSessionFile(request.sessionId, options);
+  const home = homedir(), { policy, sha256 } = approvedPolicy(options, home);
+  const folder = await claimMoveFolder({ root: options.root, box: options.config.machineId, home, request, policy,
+    checkApproval() { approvedPolicy(options, home, sha256); },
+  });
+  const placement: PlacementV1 = { version: 1, sessionId: request.sessionId, machineId: options.config.machineId,
+    historyMachine: request.sourceMachine, logicalPath: request.logicalPath, cwd: folder.path, file, stores: request.stores, nativeOrigin: null };
+  saveDecision(options, { hubMachineId, request, placement, folder, policySha256: sha256 });
+  return placement;
+}
+
+export async function selectBoxSource(hubMachineId: MachineId, moveId: RelocateId, source: SettledHome, options: RelocateAdapterOptions): Promise<PlacementV1> {
+  assertBoxHub(hubMachineId, options);
+  if (!sameManagedHome(await options.homes.read(source.sessionId), source)) throw conflict("The box has not observed the exact source home.");
+  const placement = localContextPlacement(source.sessionId, options);
+  if (!placement || !placement.logicalPath || placement.file !== boxSessionFile(source.sessionId, options))
+    throw new MoveRefusal("legacy-record-unconverted", "The box needs a proved context placement before returning this session.");
+  const association = readFolderAssociation(options.globalDb, placement.cwd);
+  if (!association || association.path !== placement.cwd || association.worktreeKey !== placement.stores[0] || association.repoKey !== placement.stores[1])
+    throw conflict("The box's source folder association changed.");
+  const { path, dev, ino } = association;
+  const request: MoveTargetRequest = { moveId, sessionId: source.sessionId, sourceMachine: source.machineId, expectedEpoch: source.epoch,
+    logicalPath: placement.logicalPath, stores: placement.stores };
+  const { sha256 } = approvedPolicy(options, homedir());
+  const decision = { hubMachineId, request, placement, folder: { path, dev, ino }, policySha256: sha256 };
+  await withBoxDecision(decision, options, 0n, () => inspectContextSource(placement, source, options));
+  saveDecision(options, decision);
+  return placement;
+}
+
+export function nativeReturnPlacement(source: PlacementV1, options: RelocateAdapterOptions): PlacementV1 {
+  const saved = readLocal<unknown>(options.globalDb, nativeOriginRecord, source.sessionId);
+  if (!saved) throw new MoveRefusal("return-folder-missing", "The hub has no verified original folder for this session. No workspace files were changed.");
+  const nativeOrigin = parseNativeOrigin(saved);
+  const { path } = verifyNativeReturn(nativeOrigin);
+  if (nativeOrigin.machineId !== options.config.machineId || moveMachineRole(options) !== "hub" ||
+      !isDeepStrictEqual(nativeLogicalPath(path, homedir()), source.logicalPath)) throw conflict("The native return proof does not match the source plan.");
+  const placement = { ...source, machineId: nativeOrigin.machineId, cwd: path, file: nativeOrigin.file, nativeOrigin };
+  const parked = localContextPlacement(source.sessionId, options);
+  if (!isDeepStrictEqual(parked, placement)) throw conflict("The returning source differs from the native session's saved context.");
+  contextStoreLinks(placement, options);
+  return placement;
+}
+
+export function assertBoxHub(machine: MachineId, options: RelocateAdapterOptions): void {
+  if (moveMachineRole(options) !== "box" || options.config.role !== "box" || machine !== options.config.hubMachineId ||
+      machine === options.config.machineId || !options.config.enabled) throw conflict("Only the enrolled hub may authorize this box move.");
+}
+async function withBoxDecision<T>(decision: BoxDecision, options: RelocateAdapterOptions, bytes: bigint, run: () => Promise<T>): Promise<T> {
+  const { request, folder, policySha256 } = decision, home = homedir();
+  const { policy } = approvedPolicy(options, home, policySha256);
+  const checkApproval = () => {
+    approvedPolicy(options, home, policySha256);
+    if (boxSessionFile(request.sessionId, options) !== decision.placement.file) throw conflict("The destination Pi agent directory changed.");
+  };
+  return withProvedMoveFolder({ root: options.root, box: options.config.machineId, home, request, policy }, folder, bytes, checkApproval, run);
+}
+
+export async function withLocalMovePlacement<T>(plan: ContextRelocatePlan, side: "source" | "destination", options: RelocateAdapterOptions,
+  bytes: bigint, run: () => Promise<T>): Promise<T> {
+  const placement = side === "source" ? plan.sourcePlacement : plan.destinationPlacement;
+  if (placement.machineId !== options.config.machineId) throw conflict("This move does not name this machine for the requested step.");
+  assertContextMoving(plan, options);
+  if (moveMachineRole(options) === "hub") {
+    const saved = parseNativeOrigin(readLocal(options.globalDb, nativeOriginRecord, placement.sessionId));
+    if (!isDeepStrictEqual(saved, placement.nativeOrigin)) throw conflict("The move does not match the original native proof.");
+    verifyNativeReturn(saved);
+    return run();
+  }
+  const decision = readDecision(plan.moveId, options);
+  if (!isDeepStrictEqual(decision.placement, placement) || decision.request.sourceMachine !== plan.source.machineId ||
+      decision.request.expectedEpoch !== plan.source.epoch) throw conflict("The move does not match the box's original decision.");
+  return withBoxDecision(decision, options, bytes, () => {
+    assertContextMoving(plan, options);
+    return run();
+  });
+}
+
+function recordPlan(plan: ContextRelocatePlan, options: RelocateAdapterOptions): void {
+  options.journal.begin({ id: plan.moveId, machineId: options.config.hubMachineId, kind: "relocate-v0", expectedEpoch: plan.source.epoch, args: json({ plan }) });
+}
+export async function authorizeContextDestination(plan: ContextRelocatePlan, options: RelocateAdapterOptions): Promise<readonly StoreLink[]> {
+  // Reserve for both SQLite stores and their journals before creating either.
+  const bytes = 2n * BigInt(options.limits.hardBatchBytes);
+  return withLocalMovePlacement(plan, "destination", options, bytes, async () => {
+    const { globalDb, config } = options, placement = plan.destinationPlacement;
+    recordPlan(plan, options);
+    const prior = options.journal.read(plan.moveId).find(row => row.action === incomingAction);
+    const links = placement.stores.map(key => !prior && moveMachineRole(options) === "box"
+      ? ensurePrivateStoreLink(globalDb, key, config.machineId) : verifyStoreLink(globalDb, key));
+    if (prior) {
+      if (!isDeepStrictEqual(prior.result.plan, plan) || !isDeepStrictEqual(prior.result.links, links))
+        throw new MoveRefusal("store-link-conflict", "The receiving store links changed since authorization.");
+    }
+    if (moveMachineRole(options) === "box") {
+      const { folder } = readDecision(plan.moveId, options);
+      associateFolder(globalDb, { ...folder, worktreeKey: placement.stores[0], repoKey: placement.stores[1] });
+    }
+    if (!prior) options.journal.record(plan.moveId, incomingAction, json({ plan, links }));
+    return links;
+  });
+}
+export function authorizeContextSource(plan: ContextRelocatePlan, options: RelocateAdapterOptions): void {
+  recordPlan(plan, options);
+  const prior = options.journal.read(plan.moveId).find(row => row.action === outgoingAction);
+  if (prior) {
+    if (!isDeepStrictEqual(prior.result.plan, plan)) throw conflict("The saved source plan changed.");
+  } else {
+    const { links } = contextStoreLinks(plan.sourcePlacement, options);
+    options.journal.record(plan.moveId, outgoingAction, json({ plan, links }));
+  }
+}
+
+export function assertPinnedMoveLinks(plan: ContextRelocatePlan, side: "source" | "destination", options: RelocateAdapterOptions): void {
+  const saved = options.journal.read(plan.moveId).find(row => row.action === (side === "source" ? outgoingAction : incomingAction));
+  const placement = side === "source" ? plan.sourcePlacement : plan.destinationPlacement;
+  if (!saved || !isDeepStrictEqual(saved.result.plan, plan) ||
+      !isDeepStrictEqual(saved.result.links, placement.stores.map(key => readStoreLink(options.globalDb, key))))
+    throw new MoveRefusal("store-link-conflict", "The move's saved store locators no longer match the local links.");
+}
+
+export function admittedBoxPlan(fence: MoveSyncFence, side: "source" | "destination", key: StoreKey | undefined,
+  options: RelocateAdapterOptions): ContextRelocatePlan {
+  assertBoxHub(fence.hubMachineId, options);
+  const saved = options.journal.read(fence.moveId).find(row => row.action === (side === "source" ? outgoingAction : incomingAction));
+  if (!saved) throw conflict("The box has no authorized plan for this transfer.");
+  const plan = parseContextPlan(saved.result.plan), placement = side === "source" ? plan.sourcePlacement : plan.destinationPlacement;
+  if (plan.moveId !== fence.moveId || plan.source.epoch + 1 !== fence.movingEpoch || placement.machineId !== options.config.machineId ||
+      (key !== undefined && !placement.stores.includes(key as PlacementV1["stores"][number])))
+    throw conflict("The transfer does not match the authorized move epoch and keys.");
+  assertContextMoving(plan, options);
+  assertPinnedMoveLinks(plan, side, options);
+  return plan;
+}
+
+/** Recheck the space floor at the effect, after any async validation. The caller holds the folder/install locks. */
+export function checkMoveSpace(plan: ContextRelocatePlan, options: RelocateAdapterOptions, bytes: bigint): Promise<void> {
+  assertContextMoving(plan, options);
+  const side = options.config.machineId === plan.source.machineId ? plan.sourcePlacement : plan.destinationPlacement;
+  if (moveMachineRole(options) === "hub") {
+    if (!side.nativeOrigin) throw conflict("The move has no native origin on the hub.");
+    verifyNativeReturn(side.nativeOrigin);
+    return Promise.resolve();
+  }
+  const decision = readDecision(plan.moveId, options);
+  const { policy } = approvedPolicy(options, homedir(), decision.policySha256);
+  // The enclosing effect still holds the folder and policy locks.
+  return withPolicyWrite({ ...policy, installLock: undefined }, bytes, options.root, async () => {
+    if (boxSessionFile(side.sessionId, options) !== side.file) throw conflict("The local Pi agent directory changed.");
+    try { verifyAssociatedFolder({ ...decision.folder, worktreeKey: side.stores[0], repoKey: side.stores[1] }); }
+    catch { throw new MoveRefusal("destination-folder-exists", "The approved move folder no longer matches its saved identity."); }
+    assertContextMoving(plan, options);
+  });
+}

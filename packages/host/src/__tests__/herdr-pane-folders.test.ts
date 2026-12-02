@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { afterEach, expect, test, vi } from 'vitest';
-import { mkdirSync, renameSync, symlinkSync } from 'node:fs';
+import { afterEach, expect, onTestFinished, test, vi } from 'vitest';
+import { mkdirSync, renameSync, statSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { createReplica } from '@spider/db-core/testutil';
 import { openDbReadOnly } from '@spider/db-core';
-import { mapWorkspace } from '@spider/db-core/roam/repo-map';
+import { ensurePrivateStoreLink, mapWorkspace } from '@spider/db-core/roam/repo-map';
+import { associateFolder } from '@spider/db-core/roam/store-links';
+import * as nativePaths from '../../../db-core/src/native-paths';
 import type { CoreId } from '../../../herdr/src/contracts.js';
 import type { MachineChoice, PaneTarget, RemotePaneRequest } from '../../../herdr/src/panes/types.js';
 import { PANE_ENDPOINT_BOOTSTRAP } from '../herdr/pane-installation.js';
@@ -65,6 +67,23 @@ test('existing workspace mappings supply source locators and destination checks'
   expect(await access.resolveFolder('repo-1', 'workspace-1', 'escape')).toEqual({ cwd: join(first, 'escape'), exists: false });
   expect(await access.locateFolder(join(first, 'escape'))).toBeNull();
   expect(await access.locateFolder(f.root)).toBeNull();
+});
+test('a linked arrival without a workspace map is portable and refuses a replaced folder', async () => {
+  const discovery = vi.spyOn(nativePaths, 'discoverGit').mockImplementation(root => ({ root, checkedAt: 0, fingerprint: 'fixture' }));
+  onTestFinished(() => { discovery.mockRestore(); });
+  const f = createReplica('global', '11111111-1111-4111-8111-111111111111'); fixtures.push(f);
+  const arrival = join(f.root, 'arrival'), sub = join(arrival, 'src'); mkdirSync(sub, { recursive: true });
+  const worktreeKey = 'worktree:linked-repo:arrival', repoKey = 'repo:linked-repo';
+  ensurePrivateStoreLink(f.db, worktreeKey, f.machineId);
+  ensurePrivateStoreLink(f.db, repoKey, f.machineId);
+  const stat = statSync(arrival, { bigint: true });
+  associateFolder(f.db, { path: arrival, dev: String(stat.dev), ino: String(stat.ino), worktreeKey, repoKey });
+  const access = createSourcePaneFolderPorts(() => openDbReadOnly(f.db.raw.name));
+  expect(await access.locateFolder(sub)).toEqual({ repoKey: 'linked-repo', workspaceId: 'arrival', relativeCwd: 'src' });
+  expect(await access.resolveFolder('linked-repo', 'arrival', 'src')).toEqual({ cwd: sub, exists: true });
+  renameSync(arrival, join(f.root, 'old')); mkdirSync(sub, { recursive: true });
+  await expect(access.locateFolder(sub)).rejects.toThrow();
+  await expect(access.resolveFolder('linked-repo', 'arrival', 'src')).rejects.toThrow();
 });
 test('nested overlapping mappings are ambiguous rather than guessed', async () => {
   const f = createReplica('global', '11111111-1111-4111-8111-111111111111'); fixtures.push(f);

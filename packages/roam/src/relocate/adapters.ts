@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { withProcessLock } from "@spider/herdr/sessions/registry";
 import { isMachineId } from "../machine-id";
 import { writeLocal } from "@spider/db-core/roam/local-state";
@@ -7,24 +8,29 @@ import type { MachineId } from "@spider/db-core/roam/types";
 import { resolveParticipantPi } from "../launcher";
 import { pullArtifact, stageArtifact, transferArtifact } from "../artifacts";
 import { storedManifestLimits } from "../artifact-layout";
-import type { Peer } from "../contracts";
+import type { CallOptions, Peer } from "../contracts";
 import { resolveControlMachine } from "../commands";
-import { createRelocateJournal, parseCaptured, parseHome, parsePlacement, parsePlan, text, object } from "./journal";
+import { createRelocateJournal, json, parseMoveStoreLinks, parseContextCapture, parseContextInstall, parseContextPlan, parseHome, parsePlacement, parsePlacementV1, text, object } from "./journal";
 import { callV0, createV0ArtifactTransport, decodeStopObservation, handleRelocateAgent, refusal, reviewLocalCheckout } from "./remote";
-import { createLocalRuntime, exactHome, inspectLocalSource, inspectLocalDestination, seedLocalPlacement, captureOrdinarySource, requestLocalStop, SessionSeedBusy, seedBusyRefusal, type LocalSource } from "./local";
-import { captureLocalSession, installLocalSession, stagingRoot } from "./transfer";
-import { parseWorkspaceConfigChanges, type ConfigCheckedInstall } from "./project-config";
+import { createLocalRuntime, exactHome, requestLocalStop, SessionSeedBusy, seedBusyRefusal } from "./local";
+import { captureContextSession, installContextArrival, stageContextArrival, stagingRoot, stopContextSource } from "./transfer";
+import { inspectNativeMoveSource, bindNativeMoveSource, verifiedHubProjectPath } from "./ordinary-source";
+import { assertContextMoving, assertPinnedMoveLinks, contextMovingHome, authorizeContextDestination, inspectContextSource, localContextPlacement, moveMachineRole, nativeReturnPlacement } from "./context-placement";
+import { MoveRefusal } from "./logical-path";
+import type { MoveTargetRequest } from "./folder-registry";
+import type { MoveSyncFence } from "../move-store-cuts";
 import { legacyRecordedHomeRefusal, sameManagedHome } from "./home";
 import type { StartMachinePorts } from "./session-start";
 import type { StopMode, StopObservation } from "./session-stop-types";
 import type { StopSupervisorPorts } from "./supervisor";
-import type { RelocateAdapterOptions, RelocateAdapters, RelocateId, RelocatePorts, SessionId, SessionPlacement, SettledHome, V0Result, RelocatePlan, CapturedSession, RunningHome, StoppedHome, InstalledSession } from "./types";
+import type { RelocateAdapterOptions, RelocateAdapters, RelocateId, RelocatePorts, SessionId, SessionPlacement, SettledHome, V0Result, ContextRelocatePlan, MoveCapture, RunningHome, StoppedHome, InstalledSession, V0RefusalCode, PlacementV1 } from "./types";
 
 export interface ExactRelocatePorts extends RelocatePorts {
   confirm(home: RunningHome, placement: SessionPlacement, exact?: true, admitted?: true): Promise<V0Result<{terminal:string}>>;
   confirmPending: RelocatePorts["confirm"];
-  installDestination(plan: RelocatePlan, captured: CapturedSession, home: SettledHome): Promise<V0Result<ConfigCheckedInstall>>;
-  requireWorkspaceConfigCheck: true;
+  installDestination(plan: Parameters<RelocatePorts["installDestination"]>[0], captured: MoveCapture, home: SettledHome,
+    cuts?: Parameters<RelocatePorts["installDestination"]>[3]): Promise<V0Result<InstalledSession>>;
+  contextOnlyMove: true;
 }
 
 /** Isolated row-transfer seam. It does not participate in RelocatePorts or an RPC. */
@@ -43,7 +49,7 @@ export interface StopMachinePorts {
   stopCapability(machineId: MachineId): Promise<V0Result<"supported" | "old-agent">>;
   ensureStopped(home: StoppedHome, mode: StopMode): Promise<V0Result<void>>;
   observe(machineId: MachineId, home: StoppedHome): Promise<V0Result<StopObservation>>;
-  publishStopped(home: StoppedHome, observer: MachineId): Promise<V0Result<void>>;
+  publishStopped(home: StoppedHome, observer: MachineId, contextMove?: true): Promise<V0Result<void>>;
   enforceLocal(home: StoppedHome): Promise<StopObservation>;
 }
 export type StopRelocateAdapters = RelocateAdapters & {
@@ -64,87 +70,107 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
     }
     return callV0(options.transport,await peer(machineId),input,options.limits);
   }
-  async function sourceInfo(machineId:string,id:SessionId,allowStopped=false):Promise<V0Result<LocalSource>> {
-    if(machineId===options.config.machineId)return inspectLocalSource(id,options,allowStopped);
+  async function initialSource(id: SessionId): Promise<V0Result<string>> {
+    if (!hub) return refusal("mac-required", "Only the hub can select the initial home.", "Run spider roam relocate on the Mac.");
     try {
-      const result=await rpc(machineId,{version:1,kind:"source",sessionId:id,allowStopped});if(!result.ok)return result;
-      const value=result.value,placement=parsePlacement(value.placement);text(value.root);text(value.head);
-      if(placement.machineId!==machineId || placement.sessionId!==id || !Number.isSafeInteger(value.epoch) || (value.epoch as number)<1 || !["active","frozen"].includes(value.state as string) || typeof value.relativeCwd!=="string")throw new Error("Invalid source reply");
-      return {ok:true,value:{placement,epoch:value.epoch as number,state:value.state as "active"|"frozen",root:value.root,relativeCwd:value.relativeCwd,head:value.head}};
-    }catch{return refusal("source-unreachable","The source v0 agent is unreachable.");}
+      const legacy = options.globalDb.prepare("SELECT machine_id,move_id FROM session_homes WHERE session_id=?").get(id) as { machine_id: string; move_id: string | null } | undefined;
+      if (legacy && !isMachineId(legacy.machine_id)) return refusal("home-conflict", "The legacy home has no verified owner.", "Keep the existing home and run spider roam doctor on the Mac.");
+      if (legacy && legacy.move_id !== null) return { ok: false, refusal: legacyRecordedHomeRefusal };
+      const location = options.globalDb.prepare("SELECT home_json FROM roam_locations WHERE session_id=?").get(id) as { home_json: string | null } | undefined;
+      const known = legacy?.machine_id ?? (location?.home_json ? object(JSON.parse(location.home_json)).machineId : undefined);
+      if (known !== undefined) return isMachineId(known) ? { ok: true, value: known } : refusal("home-conflict", "The source has no verified home owner.");
+      const native = await inspectNativeMoveSource(id, options);
+      return native.ok ? { ok: true, value: options.config.machineId } : native;
+    } catch { return refusal("home-unavailable", "The source catalog could not be read safely."); }
   }
-  async function initialSource(id:SessionId):Promise<V0Result<string>> {
-    if(!hub)return refusal("mac-required","Only the hub can select the initial home.","Run spider roam relocate on the Mac.");
-    try {
-      const legacy=options.globalDb.prepare("SELECT machine_id,epoch,move_id FROM session_homes WHERE session_id=?").get(id) as {machine_id:string;epoch:number;move_id:string|null}|undefined;
-      const location=options.globalDb.prepare("SELECT home_json FROM roam_locations WHERE session_id=?").get(id) as {home_json:string|null}|undefined;
-      const catalog=location?.home_json?object(JSON.parse(location.home_json)):null;
-      const known=legacy?.machine_id??catalog?.machineId;
-      if(legacy && !isMachineId(legacy.machine_id))return refusal("home-conflict","The legacy home has no verified owner.","Keep the existing home and run spider roam doctor on the Mac.");
-      if(legacy && legacy.move_id!==null)return {ok:false,refusal:legacyRecordedHomeRefusal};
-      if(known!==undefined) {
-        if(!isMachineId(known))return refusal("home-conflict","The source has no ordinary home owner.");
-        const ready=await sourceInfo(known,id);if(!ready.ok)return ready;
-        if(ready.value.state!=="active" || legacy && legacy.epoch!==ready.value.epoch)return refusal("home-conflict","The source membership is not active at its home epoch.");
-        return {ok:true,value:known};
-      }
-      const candidates:string[]=[];
-      for(const machine of [options.config.machineId,...options.config.peers.map(p=>p.machineId)]) {
-        const ready=await sourceInfo(machine,id);
-        if(ready.ok)candidates.push(machine);
-        else if(ready.refusal.code==="source-unreachable")return ready;
-      }
-      return candidates.length===1?{ok:true,value:candidates[0]}:candidates.length?refusal("ambiguous-session",`The session is active on multiple machines: ${candidates.join(", ")}.`):refusal("session-not-found","No ordinary active source was found.");
-    }catch{return refusal("home-unavailable","The source catalog could not be read safely.");}
-  }
-  async function available(machineId:string,source:boolean,requireStopControl = false):Promise<V0Result<void>> {
+  async function available(machineId:string,source:boolean,requireStopControl = false, move = false):Promise<V0Result<void>> {
     if(machineId===options.config.machineId)return resolveParticipantPi()?{ok:true,value:undefined}:refusal("destination-not-provisioned","The local pi executable is unavailable.","Install pi and spider before retrying.");
     try {
       const reply=await rpc(machineId,{version:1,kind:"hello"});if(!reply.ok)return reply;
       if(reply.value.machineId!==machineId || reply.value.pi!==true || reply.value.spider!==true)return refusal("destination-not-provisioned",`The ${source?"source":"destination"} needs executable pi and spider with v0 support.`,"Install pi and spider on that machine before retrying.");
-      if (!source && reply.value.projectConfigCheck !== 2)
-        return refusal("destination-not-provisioned", "The destination cannot keep a project config hold.", "Update roaming on the destination, then retry relocation.");
+      if (move && reply.value.contextOnlyMove !== 1) {
+        const name = options.config.peers.find(p => p.machineId === machineId)?.alias ?? machineId;
+        return source ? refusal("source-upgrade-required", `The source box ${name} does not support context-only moves.`,
+          `Upgrade the source box ${name} to a release that supports context-only moves, then retry.`)
+          : refusal("destination-upgrade-required", "The destination box does not support context-only moves.",
+            "Upgrade the destination box to a release that supports context-only moves, then retry.");
+      }
       if (requireStopControl && reply.value.sessionStopVersion !== 1)
         return refusal("destination-not-provisioned", "The box does not support Start and Stop controls.", "Update roaming on the box, then retry Start.");
       return {ok:true,value:undefined};
     }catch{return refusal(source?"source-unreachable":"destination-unreachable",`The ${source?"source":"destination"} v0 agent is unreachable.`);}
   }
-  async function check(request:Parameters<RelocatePorts["check"]>[0],source:SettledHome,moveId:RelocateId):Promise<V0Result<RelocatePlan>> {
-    if(!hub)return refusal("mac-required","Relocation must run on the hub.","Run spider roam relocate on the Mac.");
-    if(!options.config.enabled)return refusal("replication-disabled","Replication is disabled.","Enable roaming replication, then retry relocate.");
-    const destinationAvailable=await available(request.destinationMachine,false);if(!destinationAvailable.ok)return destinationAvailable;
-    const sourceAvailable=await available(source.machineId,true);if(!sourceAvailable.ok)return sourceAvailable;
-    const ready=await sourceInfo(source.machineId,request.sessionId,source.state==="stopped");if(!ready.ok)return ready;
-    if(ready.value.epoch!==source.epoch || ready.value.placement.sessionId!==source.sessionId)return refusal("home-conflict","The source membership epoch changed before check.");
-    if(source.state==="stopped" && ready.value.state!=="frozen")return refusal("home-conflict","The stopped source membership is not frozen.");
-    let destination:SessionPlacement,head:string;
+  const cannotMoveLegacy = () => refusal("legacy-record-unconverted", "The saved relocation must be settled or converted before moving context.",
+    "Run spider roam doctor and finish or undo an old move using the old release.");
+  const moveFailure = (error: unknown, fallback: ReturnType<typeof refusal>) => error instanceof MoveRefusal
+    ? refusal(error.code as V0RefusalCode, error.message) : fallback;
+  async function check(request: Parameters<RelocatePorts["check"]>[0], source: SettledHome, moveId: RelocateId,
+    verifyStopped?: (home: StoppedHome) => Promise<V0Result<void>>): Promise<V0Result<ContextRelocatePlan>> {
+    if (!hub || moveMachineRole(options) !== "hub") return refusal("mac-required", "Relocation must run on the enrolled hub.", "Run spider roam relocate on the Mac.");
+    if (!options.config.enabled) return refusal("replication-disabled", "Replication is disabled.", "Enable roaming replication, then retry relocate.");
+    const destinationAvailable = await available(request.destinationMachine, false, false, true); if (!destinationAvailable.ok) return destinationAvailable;
+    const sourceAvailable = await available(source.machineId, true, false, true); if (!sourceAvailable.ok) return sourceAvailable;
+    if (source.state === "stopped" && verifyStopped) {
+      const verified = await verifyStopped(source); if (!verified.ok) return verified;
+    }
+    const hubMachineId = options.config.hubMachineId;
     try {
-      if(request.destinationMachine===options.config.machineId) {
-        const result=await inspectLocalDestination(ready.value.placement,ready.value.relativeCwd,options);if(!result.ok)return result;destination=result.value.placement;head=result.value.head;
+      let placement: PlacementV1, verifiedHubProject: MoveTargetRequest["verifiedHubProject"];
+      if (source.machineId === hubMachineId) {
+        const saved = localContextPlacement(request.sessionId, options);
+        if (saved) {
+          verifiedHubProject = verifiedHubProjectPath(await inspectContextSource(saved, source, options));
+          placement = saved;
+        } else {
+          const native = await inspectNativeMoveSource(request.sessionId, options); if (!native.ok) return native;
+          placement = bindNativeMoveSource(native.value, source, options);
+          verifiedHubProject = native.value.verifiedHubProject;
+        }
       } else {
-        const result=await rpc(request.destinationMachine,{version:1,kind:"destination",source:ready.value.placement,relativeCwd:ready.value.relativeCwd});if(!result.ok)return result;
-        destination=parsePlacement(result.value.placement);text(result.value.head);head=result.value.head;
-        if(destination.machineId!==request.destinationMachine || destination.sessionId!==request.sessionId)throw new Error("Destination placement mismatch");
+        if (request.destinationMachine !== hubMachineId)
+          return refusal("home-conflict", "Return the session to its original hub folder before moving it to another box.", "Relocate the session to mac first.");
+        const reply = await rpc(source.machineId, { version: 1, kind: "source", hubMachineId, moveId, source }); if (!reply.ok) return reply;
+        placement = parsePlacementV1(reply.value.placement);
+        if (placement.nativeOrigin !== null || placement.machineId !== source.machineId || placement.sessionId !== source.sessionId)
+          return refusal("home-conflict", "The box source placement has a different identity.");
       }
-      let prerequisite=false;
-      if(source.machineId===options.config.machineId) {
-        try {await options.git.run(ready.value.root,["git","cat-file","-e",`${head}^{commit}`]);await options.git.run(ready.value.root,["git","merge-base","--is-ancestor",head,ready.value.head]);prerequisite=true;}catch{/* full bundle */}
-      }else{
-        const reply=await rpc(source.machineId,{version:1,kind:"prerequisite",sessionId:request.sessionId,candidate:head,allowStopped:source.state==="stopped"});if(!reply.ok)return reply;prerequisite=reply.value.available===true;
+      if (!placement.logicalPath) return cannotMoveLegacy();
+      let destination: PlacementV1;
+      if (request.destinationMachine === hubMachineId) {
+        destination = nativeReturnPlacement(placement, options);
+      } else {
+        const target: MoveTargetRequest = { moveId, sessionId: source.sessionId, sourceMachine: source.machineId,
+          expectedEpoch: source.epoch, logicalPath: placement.logicalPath, stores: placement.stores, ...(verifiedHubProject && { verifiedHubProject }) };
+        const reply = await rpc(request.destinationMachine, { version: 1, kind: "destination", hubMachineId, target }); if (!reply.ok) return reply;
+        destination = parsePlacementV1(reply.value.placement);
+        if (destination.machineId !== request.destinationMachine || destination.nativeOrigin !== null)
+          return refusal("home-conflict", "The destination returned a different placement.");
       }
-      if(source.state==="running") {
-        if(source.machineId===options.config.machineId)await seedLocalPlacement(ready.value.placement,source.epoch,options);
-        else{const reply=await rpc(source.machineId,{version:1,kind:"seed",placement:ready.value.placement,epoch:source.epoch,allowStopped:false});if(!reply.ok)return reply;}
-      }
-      const plan=parsePlan({moveId,source,sourcePlacement:ready.value.placement,destinationPlacement:destination,destinationPrerequisites:prerequisite?[head]:[],startedAt:options.clock.now()});
-      return {ok:true,value:plan};
-    }catch(error){return error instanceof SessionSeedBusy ? seedBusyRefusal(error) : refusal("unsupported-workspace","The source or destination checkout could not pass v0 check.");}
+      const plan = parseContextPlan({ version: 1, moveId, source, sourcePlacement: placement, destinationPlacement: destination, startedAt: options.clock.now() });
+      return { ok: true, value: plan };
+    } catch (error) {
+      return error instanceof SessionSeedBusy ? seedBusyRefusal(error) : moveFailure(error,
+        refusal("home-unavailable", "The exact session placement or store pair could not pass the move check."));
+    }
   }
-  async function sync(machineId:string):Promise<V0Result<void>> {
-    if(machineId===options.config.machineId)return {ok:true,value:undefined};
-    try {const results=await options.sync.sync(machineId);return results.every(result=>result.code===0)?{ok:true,value:undefined}:refusal("sync-failed","The final row synchronization did not complete.");}
-    catch{return refusal("sync-failed","The peer row synchronization could not complete.");}
+  async function sync(machineId: string, contextMove = false): Promise<V0Result<void>> {
+    if (machineId === options.config.machineId) return { ok: true, value: undefined };
+    try {
+      if (contextMove) {
+        if (!options.sync.syncGlobal) return refusal("sync-failed", "Context home publication requires global synchronization.");
+        await options.sync.syncGlobal(await peer(machineId));
+      } else if ((await options.sync.sync(machineId)).some(result => result.code !== 0))
+        return refusal("sync-failed", "Row synchronization did not complete.");
+      return { ok: true, value: undefined };
+    } catch { return refusal("sync-failed", "The peer's global rows could not be synchronized."); }
   }
+  const fence = (plan: ContextRelocatePlan): MoveSyncFence => ({ hubMachineId: options.config.hubMachineId, moveId: plan.moveId, movingEpoch: plan.source.epoch + 1 });
+  // The target selector never sees hub paths. The original return proof also
+  // stays on the hub; later RPCs carry the placements but not that proof.
+  const wirePlan = (plan: ContextRelocatePlan): ContextRelocatePlan => ({ ...plan,
+    sourcePlacement: { ...plan.sourcePlacement, nativeOrigin: null }, destinationPlacement: { ...plan.destinationPlacement, nativeOrigin: null } });
+  const contextRpc = (machine: string, kind: string, plan: ContextRelocatePlan, fields: Record<string, unknown> = {}) =>
+    rpc(machine, { version: 1, kind, hubMachineId: options.config.hubMachineId, plan: wirePlan(plan), ...fields });
   const stopUnreachable = () => refusal("source-unreachable", "The box v0 agent is unreachable.", "Restore contact with the box, then retry Stop.");
   const invalidStopReply = () => refusal("home-unavailable", "The v0 Stop reply could not be verified.", "Check roaming on the box, then retry Stop.");
   const sourceMachine = options.config.machineId;
@@ -176,9 +202,10 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
         catch { return invalidStopReply(); }
       } catch { return stopUnreachable(); }
     },
-    async publishStopped(home, observer) {
+    async publishStopped(home, observer, contextMove) {
       let disabled = false;
-      if (observer !== sourceMachine) {
+      if (contextMove) await sync(observer, true);
+      else if (observer !== sourceMachine) {
         // A separate store can fail after global has already applied the row.
         try { disabled = (await options.sync.sync(observer)).some(result => result.code === 1 && result.reason === "roaming-disabled"); }
         catch { /* Read back the home anyway. */ }
@@ -200,18 +227,18 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
       if(machineId===options.config.machineId)return local.locate(machineId,id);
       try{const result=await rpc(machineId,{version:1,kind:"locate",sessionId:id});if(!result.ok)return result;const placement=parsePlacement(result.value.placement);return placement.machineId===machineId && placement.sessionId===id?{ok:true,value:placement}:refusal("destination-copy-missing","The remote copy has a different identity.");}catch{return refusal("destination-copy-missing","No verified destination copy is available.");}
     },
-    async publishHome(home:Parameters<RelocatePorts["publishHome"]>[0],machineId:string,strict = false):Promise<V0Result<void>> {
+    async publishHome(home:Parameters<RelocatePorts["publishHome"]>[0],machineId:string,strict = false, contextMove = false):Promise<V0Result<void>> {
       if (machineId === sourceMachine) {
         if (!strict) return local.publishHome(home, machineId);
         return sameManagedHome(await options.homes.read(home.sessionId), home)
           ? { ok: true, value: undefined } : refusal("sync-failed", "The exact running home is not present locally.");
       }
-      const synchronized=await sync(machineId);if(!synchronized.ok)return synchronized;
+      const synchronized=await sync(machineId,contextMove);if(!synchronized.ok)return synchronized;
       try{const reply=await rpc(machineId,{version:1,kind:"home",sessionId:home.sessionId});if(!reply.ok)return reply;const observed=reply.value.home===null?null:parseHome(reply.value.home);return (strict ? sameManagedHome(observed,home) : exactHome(observed,home))?{ok:true,value:undefined}:refusal("sync-failed","The peer has not replicated the exact requested home.");}catch{return refusal("sync-failed","The peer home could not be read back.");}
     },
-    async activate(home:RunningHome,placement:SessionPlacement):Promise<V0Result<void>> {
+    async activate(home:RunningHome,placement:SessionPlacement,alreadyPublished = false):Promise<V0Result<void>> {
       if(home.machineId===options.config.machineId)return local.activate(home,placement);
-      const synchronized=await sync(home.machineId);if(!synchronized.ok)return synchronized;
+      if (!alreadyPublished) { const synchronized=await sync(home.machineId);if(!synchronized.ok)return synchronized; }
       try{const reply=await rpc(home.machineId,{version:1,kind:"activate",home,placement});return reply.ok?{ok:true,value:undefined}:reply;}catch{return refusal("install-failed","The destination membership could not be activated.");}
     },
     async start(home:RunningHome,placement:SessionPlacement):Promise<V0Result<{terminal:string}>> {
@@ -219,6 +246,7 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
       try{const reply=await rpc(home.machineId,{version:1,kind:"start",home,placement});if(!reply.ok)return reply;text(reply.value.terminal);return {ok:true,value:{terminal:reply.value.terminal}};}catch{return refusal("start-pending","The destination launch reply is pending.");}
     },
     async confirm(home:RunningHome,placement:SessionPlacement,exact?:true,admitted?:true):Promise<V0Result<{terminal:string}>> {
+      if (placement.version === 1) exact = true;
       if(home.machineId===options.config.machineId)return local.confirm(home,placement,exact,admitted);
       try {
         const reply=await rpc(home.machineId,{version:1,kind:"confirm",home,placement,...(exact ? {exact:true} : {}),...(admitted ? {admitted:true} : {})});
@@ -262,7 +290,9 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
   const shared={homes:options.homes,newMoveId:()=>`v0-${randomUUID()}` as RelocateId,withSession:async<T>(id:SessionId,run:()=>Promise<T>):Promise<T>=>{
     if(!hub)throw new Error("Only the hub may mutate a v0 home");return withProcessLock(join(options.root,"roam","v0-locks"),id,run,{timeoutMs:options.limits.controlMs});
   },...machines};
-  const ports:ExactRelocatePorts={...shared,journal,initialSource,check,requireWorkspaceConfigCheck:true,
+  const ports:ExactRelocatePorts={...shared,journal,initialSource,check,contextOnlyMove:true,
+    publishHome: (home, machine) => machines.publishHome(home, machine, true, true),
+    activate: (home, placement) => machines.activate(home, placement, placement.version === 1),
     relocateMachineTarget(machineId) {
       if (machineId === options.config.hubMachineId) return "mac";
       const alias = options.config.peers.find(peer => peer.machineId === machineId)?.alias;
@@ -270,56 +300,81 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
         ? alias : machineId;
     },
     confirmPending:(home,placement)=>machines.confirm(home,placement,true),
-    async stopSource(plan,moving){
-      if(plan.source.machineId===options.config.machineId){
-        const stopped=await local.stop(plan.source.sessionId,moving,plan.source.state==="running");
-        if(!stopped.ok || plan.source.state==="stopped")return stopped;
-        try {await captureOrdinarySource(plan,options);}
-        catch (error) {return error instanceof SessionSeedBusy ? seedBusyRefusal(error) : refusal("stop-check-failed","The stopped ordinary source could not be captured.");}
-        // Freeze any membership created after the first, confirmed stop.
-        return local.stop(plan.source.sessionId,moving);
-      }
-      try{const reply=await rpc(plan.source.machineId,{version:1,kind:"stop",sessionId:plan.source.sessionId,moving});return reply.ok?{ok:true,value:undefined}:reply;}catch{return refusal("source-unreachable","The source stop acknowledgement is unavailable.");}
+    async stopSource(plan, moving) {
+      if (plan.version !== 1) return cannotMoveLegacy();
+      if (plan.source.machineId === sourceMachine) return stopContextSource(plan, options, local);
+      try {
+        if (!sameManagedHome(await options.homes.read(plan.source.sessionId), moving))
+          return refusal("home-conflict", "The moving home changed before Stop.");
+        const stopped = await contextRpc(plan.source.machineId, "stop", plan);
+        return stopped.ok ? { ok: true, value: undefined } : stopped;
+      } catch { return refusal("source-unreachable", "The source Stop acknowledgment is unavailable."); }
     },
     async pullSource(plan) {
+      if (plan.version !== 1) return cannotMoveLegacy();
+      if (plan.source.machineId === sourceMachine) return captureContextSession(plan, options, local);
       try {
-        if(!await ownerAt(plan.source.machineId,plan.source.sessionId))return refusal("session-busy","The source ID lock is not free for final row sync.");
-        const rows=await sync(plan.source.machineId);if(!rows.ok)return rows;
-        let captured:CapturedSession;
-        if(plan.source.machineId===options.config.machineId){const result=await captureLocalSession(plan,options,()=>local.owner(plan.source.sessionId));if(!result.ok)return result;captured=result.value;}
-        else{
-          const reply=await rpc(plan.source.machineId,{version:1,kind:"capture",plan});if(!reply.ok)return reply;captured=parseCaptured(reply.value.captured);
-          const p=await peer(plan.source.machineId);
-          for(const [kind,manifest] of [["session",captured.transcriptArtifact],["workspace",captured.bundleArtifact]] as const){
-            const pulled=await pullArtifact(p,manifest,{transport:artifactTransport,journal:options.journal,root:stagingRoot(options),limits:options.limits,operationId:`${plan.moveId}-pull-${kind}`});if(pulled.code!==0 || !pulled.value)return refusal("transfer-failed","A final source artifact could not be pulled.");
-            await stageArtifact(pulled.value.file,manifest.kind,storedManifestLimits(manifest,options.limits),{root:stagingRoot(options),artifactId:manifest.id});
-          }
-        }
-        return {ok:true,value:captured};
-      }catch{return refusal("transfer-failed","The stopped source could not be pulled safely.");}
+        const guard = () => {
+          assertContextMoving(plan, options);
+          assertPinnedMoveLinks(plan, "destination", options);
+        };
+        const reply = await contextRpc(plan.source.machineId, "capture", plan);
+        if (!reply.ok) return reply;
+        const captured = parseContextCapture(reply.value.captured, plan), p = await peer(plan.source.machineId);
+        await authorizeContextDestination(plan, options);
+        if (!options.sync.syncMoveCuts) throw new Error("Context cut synchronization is unavailable");
+        await options.sync.syncMoveCuts(p, "pull", captured.sourceCuts, { fence: fence(plan), beforeAccept: guard });
+        guard();
+        const manifest = captured.transcriptArtifact;
+        const pulled = await pullArtifact(p, manifest, { transport: artifactTransport, journal: options.journal, root: stagingRoot(options),
+          limits: options.limits, operationId: `${plan.moveId}-pull-session` });
+        if (pulled.code !== 0 || !pulled.value) return refusal("transfer-failed", "The exact source transcript could not be pulled.");
+        await stageArtifact(pulled.value.file, "session", storedManifestLimits(manifest, options.limits), { root: stagingRoot(options), artifactId: manifest.id });
+        return { ok: true, value: captured };
+      } catch (error) { return moveFailure(error, refusal("transfer-failed", "The stopped source transcript and required rows could not be pulled.")); }
     },
-    async pushDestination(plan,captured){
+    async pushDestination(plan, captured, cuts) {
+      if (plan.version !== 1 || !("sourceCuts" in captured) || !cuts) return cannotMoveLegacy();
+      const machine = plan.destinationPlacement.machineId;
+      if (machine === sourceMachine) return stageContextArrival(plan, captured, options);
       try {
-        const authorized=await rpc(plan.destinationPlacement.machineId,{version:1,kind:"authorize",plan});if(!authorized.ok)return authorized;
-        const rows=await sync(plan.destinationPlacement.machineId);if(!rows.ok)return rows;
-        if(plan.destinationPlacement.machineId!==options.config.machineId){const p=await peer(plan.destinationPlacement.machineId);for(const [kind,manifest]of[["session",captured.transcriptArtifact],["workspace",captured.bundleArtifact]]as const){const pushed=await transferArtifact(p,manifest,{transport:artifactTransport,journal:options.journal,root:stagingRoot(options),limits:options.limits,operationId:`${plan.moveId}-push-${kind}`});if(pushed.code!==0)return refusal("transfer-failed","A destination artifact transfer did not complete.");}}
-        return {ok:true,value:undefined};
-      }catch{return refusal("transfer-failed","The destination rows and artifacts could not be pushed.");}
+        assertContextMoving(plan, options);
+        const published = await machines.publishHome(contextMovingHome(plan), machine, true, true);
+        if (!published.ok) return published;
+        const authorized = await contextRpc(machine, "authorize", plan);
+        if (!authorized.ok) return authorized;
+        const links = parseMoveStoreLinks(authorized.value.links, plan.destinationPlacement);
+        const prior = options.journal.read(plan.moveId).find(row => row.action === "relocate-receiver-links");
+        if (prior && !isDeepStrictEqual(prior.result.links, links))
+          return refusal("store-link-conflict", "The receiving store links changed since authorization.");
+        if (!prior) options.journal.record(plan.moveId, "relocate-receiver-links", json({ links }));
+        const p = await peer(machine), move = fence(plan);
+        const transport = { ...artifactTransport, exec: (peer: Peer, argv: readonly string[], call: CallOptions) =>
+          artifactTransport.exec(peer, argv, { ...call, move }) };
+        const manifest = captured.transcriptArtifact;
+        const pushed = await transferArtifact(p, manifest, { transport, journal: options.journal, root: stagingRoot(options),
+          limits: options.limits, operationId: `${plan.moveId}-push-session` });
+        if (pushed.code !== 0) return refusal("transfer-failed", "The exact destination transcript could not be staged.");
+        const staged = await contextRpc(machine, "stage-transcript", plan, { captured });
+        if (!staged.ok) return staged;
+        if (!options.sync.syncMoveCuts) throw new Error("Context cut synchronization is unavailable");
+        // Repo first: the project batch may be the last thing arrival needs.
+        await options.sync.syncMoveCuts(p, "push", [...cuts].reverse(), { fence: move });
+        return { ok: true, value: undefined };
+      } catch (error) { return moveFailure(error, refusal("transfer-failed", "The destination transcript and required rows could not be pushed.")); }
     },
-    async installDestination(plan,captured,home):Promise<V0Result<ConfigCheckedInstall>>{
-      if(home.machineId===options.config.machineId)return installLocalSession(plan,captured,home,options);
+    async installDestination(plan, captured, home, cuts) {
+      if (plan.version !== 1 || !("sourceCuts" in captured) || !cuts) return cannotMoveLegacy();
+      if (home.machineId === sourceMachine) return installContextArrival(plan, captured, cuts, home, options);
       try {
-        const result = await rpc(home.machineId, { version:1, kind:"install", plan, captured, home, projectConfigCheck:2 });
+        const result = await contextRpc(home.machineId, "install", plan, { captured, home, cuts });
         if (!result.ok) return result;
-        const installed = object(result.value.installed);
-        const placement = parsePlacement(installed.placement), expected = plan.destinationPlacement;
-        if (placement.machineId !== expected.machineId || placement.sessionId !== expected.sessionId || placement.repoKey !== expected.repoKey ||
-            placement.workspaceId !== expected.workspaceId || placement.cwd !== expected.cwd || placement.file !== expected.file)
-          throw new Error("Install receipt checkout mismatch");
-        object(installed.session);
-        const workspaceConfigChanges = parseWorkspaceConfigChanges(installed.workspaceConfigChanges);
-        return { ok:true, value:{ ...installed as unknown as InstalledSession, workspaceConfigChanges } };
-      } catch { return refusal("install-failed","The destination install acknowledgement or project config check is unavailable."); }
+        const installed = parseContextInstall(result.value.installed, plan, captured, cuts);
+        const links = options.journal.read(plan.moveId).find(row => row.action === "relocate-receiver-links")?.result.links;
+        if (!isDeepStrictEqual(links, installed.proof.stores.map(({ cursor: _cursor, ...link }) => link)))
+          return refusal("install-failed", "The install proof names different receiving stores than authorized.");
+        return { ok: true, value: installed };
+      } catch { return refusal("install-failed", "The exact receiving-store proof could not be read back."); }
     },
   };
   const supervisor: StopSupervisorPorts = {

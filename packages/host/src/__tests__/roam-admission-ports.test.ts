@@ -1,13 +1,17 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, renameSync, readdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { bindSession, openDb, openDbAt, paths, setGlobalDbPathForTests, type Db } from "@spider/db-core";
+import { bindSession, openDb, openDbAt, paths, setGlobalDbPathForTests, writeRoamMachineRole, type Db } from "@spider/db-core";
 import * as dbCore from "@spider/db-core";
+import * as nativePaths from "../../../db-core/src/native-paths";
 import { writeLocal } from "@spider/db-core/roam/local-state";
 import { createRunningIntentAuthority, seedNewParticipant } from "@spider/roam/session-control";
-import { mapWorkspace } from "@spider/db-core/roam/repo-map";
+import { ensurePrivateStoreLink, mapWorkspace } from "@spider/db-core/roam/repo-map";
+import { associateFolder } from "@spider/db-core/roam/store-links";
+import { disabledIntercom } from "@spider/roam/contracts";
+import { productionParticipantAdmission } from "../roam/readiness";
 import { enableMemoryCapture } from "@spider/db-core/roam/seed";
 import { assignInitialHome, casHome, sessionHome } from "@spider/roam/homes";
 import { INTERCOM_HOST_EVENT, type IntercomHostRequest } from "@spider/intercom/protocol";
@@ -32,12 +36,15 @@ afterEach(() => {
   if (root) rmSync(root, { recursive: true, force: true });
   root = "";
 });
-function fixture() {
+function fixture({ git = true } = {}) {
   const base = resolve(".spider/scratch/roam-admission-ports");
   mkdirSync(base, { recursive: true }); root = mkdtempSync(join(base, "case-"));
   const globalRoot = join(root, "global"), cwd = join(root, "current"), bound = join(root, "bound");
   mkdirSync(globalRoot, { recursive: true, mode: 0o700 });
-  for (const dir of [cwd, bound]) { mkdirSync(dir, { recursive: true }); execFileSync("git", ["init", "-q", dir]); }
+  for (const dir of [cwd, bound]) {
+    mkdirSync(dir, { recursive: true });
+    if (git) execFileSync("git", ["init", "-q", dir]);
+  }
   vi.stubEnv("GIT_CEILING_DIRECTORIES", root); vi.stubEnv("SPIDER_GLOBAL_ROOT", globalRoot);
   paths.globalRoot = globalRoot; setGlobalDbPathForTests(join(globalRoot, "spider.db"));
   const global = openDbAt(join(globalRoot, "spider.db"), "global"); dbs.push(global);
@@ -59,6 +66,35 @@ function fixture() {
   ports.setContext(ctx);
   return { globalRoot, cwd, bound, global, current, file, machine, identity, probe, ports, worktree, ctx };
 }
+
+it("seeds and discovers a box session in the linked DB without writing to its arrival folder", async () => {
+  const f = fixture({ git: false }), cwd = join(root, "empty-arrival");
+  vi.spyOn(nativePaths, "discoverGit").mockImplementation(root => ({ root, checkedAt: 0, fingerprint: "fixture" }));
+  mkdirSync(cwd, { mode: 0o700 });
+  const hubMachineId = "44444444-4444-4444-8444-444444444444";
+  const config = { enabled: true, role: "box", machineId: f.machine, hubMachineId, peers: [], discoveryRoots: [],
+    coreUnit: "fixture.service", intercom: disabledIntercom() };
+  writeRoamMachineRole(f.global, { version: 1, role: "box", machineId: f.machine, hubMachineId });
+  writeFileSync(join(f.globalRoot, "roam", "config.json"), JSON.stringify(config), { mode: 0o600 });
+  enableMemoryCapture(f.global, "global");
+  const worktreeKey = "worktree:fixture:arrival", repoKey = "repo:fixture";
+  const link = ensurePrivateStoreLink(f.global, worktreeKey, f.machine);
+  ensurePrivateStoreLink(f.global, repoKey, f.machine);
+  const folder = statSync(cwd, { bigint: true });
+  associateFolder(f.global, { path: cwd, dev: String(folder.dev), ino: String(folder.ino), worktreeKey, repoKey });
+  const worktree = openDbAt(link.file, "worktree"); dbs.push(worktree);
+  worktree.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('linked-participant',1,?)").run(f.machine);
+  const file = join(f.globalRoot, "linked.jsonl");
+  writeFileSync(file, JSON.stringify({ type: "session", version: 3, id: "linked-participant", cwd }) + "\n");
+  const admission = productionParticipantAdmission(() => cwd);
+  await admission.prepare("linked-participant", file);
+  expect(worktree.prepare("SELECT state,epoch FROM roam_sessions WHERE session_id='linked-participant'").get()).toEqual({ state: "active", epoch: 1 });
+  // Discovery must see the real DB even without a replicated location that also names it.
+  f.global.prepare("DELETE FROM roam_locations WHERE session_id='linked-participant'").run();
+  f.ports.setContext({ ...f.ctx, cwd });
+  expect(await f.ports.load("linked-participant")).toMatchObject({ participating: true, captureSafe: true });
+  expect(readdirSync(cwd)).toEqual([]);
+});
 
 function uncapturedHub() {
   const f = fixture();
@@ -382,10 +418,10 @@ it("a local home remains admitted without a hub connection", async () => {
 it("a worktree read failure cannot hide an existing global home", async () => {
   const f = fixture();
   f.global.prepare("INSERT INTO session_homes(session_id, machine_id, epoch, updated_at) VALUES (?, ?, ?, ?)").run("session-1", f.machine, 1, 1);
-  const read = dbCore.openDbReadOnlyAt;
-  vi.spyOn(dbCore, "openDbReadOnlyAt").mockImplementation(file => {
-    if (file === join(f.cwd, ".spider", "project.db")) throw new Error("SQLITE_BUSY after retries");
-    return read(file);
+  const read = dbCore.openProjectReadOnly;
+  vi.spyOn(dbCore, "openProjectReadOnly").mockImplementation(project => {
+    if (project.dbPath === join(f.cwd, ".spider", "project.db")) throw new Error("SQLITE_BUSY after retries");
+    return read(project);
   });
   const hooks = new Map<string, Function>();
   const pi = { on(name: string, handler: Function) { hooks.set(name, handler); } } as unknown as ExtensionAPI;

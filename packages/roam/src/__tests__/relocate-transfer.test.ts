@@ -1,12 +1,12 @@
+import { contextRelocateFixture, mac as origin, destination as receiver, id as movingSession } from "./fixtures/stopped-relocate";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import * as childProcess from "node:child_process";
-import { once } from "node:events";
 import * as handoff from "@spider/herdr/jobs/handoff";
 import * as hcApi from "@spider/herdr/client/hc";
 import { claimIdLock, inspectIdLock, localBootId } from "@spider/herdr/sessions/id-lock";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { openDbReadOnly } from "@spider/db-core";
 import { createReplica } from "@spider/db-core/testutil";
@@ -18,10 +18,9 @@ import { transferArtifact, handleArtifactRequest } from "../artifacts";
 import { openStaging } from "../staging";
 import type { ArtifactManifest } from "../contracts";
 import { beginLocalMove, captureLocalSession, installLocalSession, resolveVerifiedArtifact } from "../relocate/transfer";
-import { handleRelocateAgent } from "../relocate/remote";
+import { contextArrivalHome, contextMovingHome } from "../relocate/context-placement";
 import { clearCheckoutConfigReview } from "../relocate/project-config";
-import { createRelocateAdapters } from "../relocate/adapters";
-import type { RelocateAdapterOptions, RelocateId, RelocatePlan, RunningHome } from "../relocate/types";
+import type { RelocateAdapterOptions, RelocateId, LegacyRelocatePlan as RelocatePlan, RunningHome } from "../relocate/types";
 import { createLocalIO, createLocalRuntime, probeLocalProcess, stopLocalSession, type LocalIO } from "../relocate/local";
 import type { SessionId } from "../relocate/types";
 import { compareMovedState, homeOf, makeScopedComparison, transferTiers } from "./fixtures/relocate-scoped";
@@ -162,14 +161,25 @@ describe("v0 real transfer",()=>{
   expect(readFileSync(join(f.checkout, "file.txt"), "utf8")).toBe("unstaged\n");
  });
  it.each(["authorize", "install"] as const)("a box disabled before moving-home replication refuses %s", async kind => {
-  const f = transferFixture(), captured = await captureLocalSession(f.plan, f.options, async () => ({ kind: "free" }));
-  if (!captured.ok) throw new Error(JSON.stringify(captured));
-  f.destination.homes.read = async () => f.plan.source;
-  const request = kind === "authorize" ? { version: 1, kind, plan: f.plan } : { version: 1, kind, plan: f.plan, captured: captured.value, home: f.home };
-  expect(await handleRelocateAgent(request, f.destination)).toMatchObject({ ok: false, refusal: {
+  const f = await contextRelocateFixture();
+  const plan = await f.prepare("v0-00000000-0000-4000-8000-000000000003" as RelocateId);
+  const moving = contextMovingHome(plan);
+  expect(await f.runtime.homes.compareAndSwap(plan.source, moving)).toMatchObject({ kind: "applied" });
+  expect(await f.runtime.adapters.ports.stopSource(plan, moving)).toMatchObject({ ok: true });
+  const captured = await f.runtime.adapters.ports.pullSource(plan);
+  if (!captured.ok || !("sourceCuts" in captured.value)) throw new Error(JSON.stringify(captured));
+  expect(await f.target.homes.read(movingSession)).toBeNull();
+  f.setBoxEnabled(false);
+  const request = { version: 1, kind, hubMachineId: origin, plan: { ...plan,
+   sourcePlacement: { ...plan.sourcePlacement, nativeOrigin: null } }, ...(kind === "install" && {
+   captured: captured.value, home: contextArrivalHome(plan), cuts: captured.value.sourceCuts,
+  }) };
+  expect(await f.boxCall(request)).toMatchObject({ ok: false, refusal: {
     code: "replication-disabled", nextStep: expect.stringContaining("spider roam enable"),
   } });
-  expect(f.destination.journal.read(f.plan.moveId)).toEqual([]);
+  expect(f.target.options.journal.read(plan.moveId)).toEqual([]);
+  expect(existsSync(f.boxTranscript)).toBe(false);
+  expect(readdirSync(f.arrival)).toEqual([]);
  });
  it("chunk retries preserve verified bytes",async()=>{
   const f=transferFixture(),captured=await captureLocalSession(f.plan,f.options,async()=>({kind:"free"}));
@@ -373,34 +383,43 @@ describe("v0 real transfer",()=>{
   expect(await installLocalSession(f.plan,captured.value,f.home,f.destination,undefined,async()=>({kind:"free"}))).toEqual(installed);
   expect(readFileSync(f.plan.destinationPlacement.file,"utf8")).toBe(expected);
  });
- it.each([true, false])("checks ownership after catalog-only replication (checkout exists: %s)", async exists => {
-  const f=transferFixture();
-  recordLocation(f.destination.globalDb,{sessionId:id,stores:["worktree:fixture-repo:fixture-workspace"],home:f.plan.source});
-  vi.spyOn(hcApi,"invokeCli").mockResolvedValue({terminals:[]});
-  const captured=await captureLocalSession(f.plan,f.options,async()=>({kind:"free"}));
-  if(!captured.ok)throw new Error(JSON.stringify(captured));
-  for(const manifest of [captured.value.transcriptArtifact,captured.value.bundleArtifact])await receiveArtifactLocally(manifest,f.options,f.destination);
-  if (!exists) {
-   const installed=await installLocalSession(f.plan,captured.value,f.home,f.destination);
-   expect(installed.ok,installed.ok ? undefined : installed.refusal.message).toBe(true);
-   return;
-  }
-  f.git(f.plan.destinationPlacement.repository,"worktree","add","--detach",f.checkout);
-  mkdirSync(f.plan.destinationPlacement.cwd);
-  const child=spawn(process.execPath,["-e",`process.title = "pi";
-    process.once("message", () => process.exit(0)); process.send("ready");`],
-    {cwd:f.plan.destinationPlacement.cwd,stdio:["ignore","ignore","ignore","ipc"]});
-  const exited=once(child,"exit");
+ it.each([true, false])("checks exact session ownership after catalog-only replication (owner exists: %s)", async occupied => {
+  const f = await contextRelocateFixture();
+  let held: Awaited<ReturnType<typeof claimIdLock>> | undefined;
+  const release = async () => {
+   const lock = held;
+   held = undefined;
+   await lock?.release();
+  };
+  f.onClose(release);
+  const lockRoot = join(f.box.root, "herdr");
+  f.hooks(async (input, run) => {
+   if (input.kind === "stage-transcript") {
+    recordLocation(f.box.db, { sessionId: movingSession, stores: input.plan.destinationPlacement.stores, home: input.plan.source });
+    if (occupied) {
+     const startIdentity = handoff.processStartIdentity(process.pid);
+     if (!startIdentity) throw new Error("Missing fixture process identity");
+     held = await claimIdLock(lockRoot, movingSession, { pid: process.pid, startIdentity }, probeLocalProcess, { bootId: localBootId });
+    }
+   }
+   return run();
+  });
   try {
-   expect((await Promise.race([once(child,"message"),exited]))[0]).toBe("ready");
-   const adapters=createRelocateAdapters(f.destination);
-   expect(await adapters.ports.installDestination(f.plan,captured.value,f.home)).toMatchObject({ok:false,refusal:{code:"install-failed",message:expect.stringContaining("occupied or uncertain")}});
-   expect(child.exitCode).toBeNull();
-   expect(readFileSync(join(f.checkout,"file.txt"),"utf8")).toBe("base\n");
-  } finally {
-   if(child.connected)child.send("exit");
-   await exited;
-  }
+   const installed = await f.relocate();
+   if (!occupied) {
+    expect(installed).toMatchObject({ ok: true, value: { home: { machineId: receiver, state: "running" } } });
+    expect(readFileSync(f.boxTranscript, "utf8")).toContain("same session history");
+    expect(readdirSync(f.arrival)).toEqual([]);
+    return;
+   }
+   expect(installed).toMatchObject({ ok: false, step: "push-destination", home: { state: "moving" }, refusal: { code: "install-failed" } });
+   expect((await inspectIdLock(lockRoot, movingSession))?.identity.pid).toBe(process.pid);
+   expect(existsSync(f.boxTranscript)).toBe(false);
+   expect(readdirSync(f.arrival)).toEqual([]);
+   expect(f.launches).toEqual([]);
+  } finally { await release(); }
+  f.hooks(undefined);
+  expect(await f.relocate()).toMatchObject({ ok: true, value: { home: { machineId: receiver, state: "running" } } });
  });
  it("does not install when a local transcript is catalogued without its checkout", async () => {
   const f=transferFixture();

@@ -517,14 +517,16 @@ it("a durably published fence still refuses after a fault before the away CAS co
       () => stopStore.write({ action: "force", operationId: "fixture-force", expected, committed: home, mode: "graceful",
         displaced: displacedByForce(expected, home, stopStore.current(sid)), observations: [], contactReason: null })),
   };
-  const sourcePlacement = await forcePorts.locate(hub, sid), destinationPlacement = await forcePorts.locate(box, sid);
-  if (!sourcePlacement.ok || !destinationPlacement.ok) throw new Error("Fixture placement is missing");
+  const localCopy = await forcePorts.locate(hub, sid), destination = await forcePorts.locate(box, sid);
+  if (!localCopy.ok || !destination.ok || localCopy.value.version === 1 || destination.value.version === 1)
+    throw new Error("Fixture legacy placement is missing");
+  const sourcePlacement = localCopy.value, destinationPlacement = destination.value;
   const unexpected = async () => { throw new Error("Undo must not prepare or transfer a new move"); };
   const undoPorts: RelocatePorts = { ...forcePorts,
     initialSource: unexpected, check: unexpected, pullSource: unexpected, pushDestination: unexpected, installDestination: unexpected,
     stopSource: async () => ({ ok: true, value: undefined }),
     journal: { save: unexpected, load: async () => ({
-      plan: { moveId: move, source, sourcePlacement: sourcePlacement.value, destinationPlacement: destinationPlacement.value,
+      plan: { moveId: move, source, sourcePlacement, destinationPlacement,
         startedAt: moving.updatedAt, destinationPrerequisites: [] },
       completed: ["check", "mark-moving"], captured: null, installed: null, terminal: null, result: null,
     }) },

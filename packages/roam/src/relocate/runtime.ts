@@ -100,7 +100,8 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
         catch { return []; } // An unavailable revocation check cannot authorize a peer.
       },
     };
-    stores=createStorePort(config,core.db);
+    const stagingRoot = join(root, "roam", "staging");
+    stores=createStorePort(config,core.db,{stagingRoot});
     const homeStore=createHomeStore({db:core.db,hubMachineId:config.hubMachineId,localMachineId:config.machineId});
     const homes: HubHomeStore = {
       ...homeStore,
@@ -132,7 +133,7 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
     const isHub = config.role === "hub" && config.machineId === config.hubMachineId;
     const liveHub = overrides.liveHub && isHub;
     let reconciler: SessionReconciler | undefined;
-    const sync=createSync({config,globalDb:core.db,transport,journal,clock:localClock,stores,
+    const sync=createSync({config,globalDb:core.db,transport,journal,clock:localClock,stores,stagingRoot,
       ...(liveHub && { onPeerSync(peer) { reconciler?.afterPeerSync(peer.machineId); } }),
     });
     const git:GitPorts={run:overrides.gitRun ?? runGit,journal,limits:core.config.limits,scratch:join(root,"roam","staging"),worktreeCommand:null};
@@ -299,7 +300,7 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
               return result;
             },
           };
-          return relocate(request, { ...relocatePorts, homes: moveHomes, stoppedPlacements, stoppedStatus: home => cachedStatus(home, home.sessionId) },
+          return relocate(request, { ...relocatePorts, homes: moveHomes, initializeMoveHome: moveHomes.initialize, stoppedPlacements, stoppedStatus: home => cachedStatus(home, home.sessionId) },
             { clock: localClock, timeoutMs: config.limits.readyMs }, progress);
         }, () => homes.read(request.sessionId));
         // Reconciliation may queue writes for this session. Wait only after

@@ -1,3 +1,5 @@
+import { qualifiedLinkSessionId } from "../host-api.js";
+import type { LinkRoster } from "../roam-link.js";
 import { qualifiedName } from "../protocol.js";
 import type { Component } from "@earendil-works/pi-tui";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
@@ -164,4 +166,20 @@ export class SessionListOverlay implements Component {
 
     return lines;
   }
+}
+
+
+export function formatLinkRoster(roster: LinkRoster): string {
+  const lines = ["**Sessions on other machines:**"];
+  for (const { machineId, label, rows } of roster.groups) {
+    lines.push(`${label}:`);
+    for (const { sessionId, name } of rows) {
+      const address = qualifiedLinkSessionId(machineId, sessionId);
+      lines.push(`- ${name ? `${JSON.stringify(name)} ` : ""}${address}`);
+    }
+  }
+  for (const { machine, reason } of roster.issues) lines.push(`- ${machine}: ${reason}`);
+  if (roster.partial) lines.push("Remote list is incomplete.");
+  else if (!roster.groups.some(group => group.rows.length)) lines.push("No remote sessions connected.");
+  return lines.join("\n");
 }

@@ -53,10 +53,12 @@ export async function scenario(mode: 'fake' | 'hc', legacyChildPolicy = false, l
     } finally { await installer.dispose(); }
     output = createHostHerdrPorts({ hc: h.hc, config, runtimeBytes: runtime, runtimePath: () => runtimeInstallPath(config.machines[0].runtime.directory, runtime) });
     if (largeSnapshot) {
-      const existing = (await h.cli(['ls', '--all', '--json']) as { terminals: unknown[] }).terminals;
-      const terminals = [...existing, ...Array.from({ length: 8000 }, (_, i) => fixtureTerminal(`large-${i}`))];
+      const terminals = Array.from({ length: 8000 }, (_, i) => fixtureTerminal(`large-${i}`));
       expect(Buffer.byteLength(JSON.stringify({ terminals }))).toBeGreaterThan(1024 * 1024);
-      await h.emitCore({ type: 'snapshot', seq: 10000, terminals });
+      // Only activation needs the padding. Keep it out of the fake core's inventory.
+      const eventSnapshotPaddingFile = join(h.directories.local, 'snapshot-terminals.json');
+      await writeFile(eventSnapshotPaddingFile, JSON.stringify(terminals));
+      await h.scenario({ eventSnapshotPaddingFile });
     }
     const setupCallCount = mode === 'fake' ? (await h.calls()).length : 0;
     const notices: JobNotice[] = [], errors: unknown[] = [], observed: JobId[] = [];
@@ -78,6 +80,7 @@ export async function scenario(mode: 'fake' | 'hc', legacyChildPolicy = false, l
     };
     const exit = new Promise<void>(resolve => child!.once('exit', () => resolve()));
     await message(m => m.type === 'ready');
+    if (largeSnapshot) await h.scenario({});
     child.stdin!.write(JSON.stringify({ id: 'local-shell', action: 'exec', language: 'shell', code: 'printf shell-ok' }) + '\n');
     const shell = await message(m => m.id === 'local-shell');
     expect(shell.type, shell.reason ?? shell.error).toBe('result'); expect(shell.result.details.stdout).toBe('shell-ok');
@@ -158,9 +161,8 @@ export async function scenario(mode: 'fake' | 'hc', legacyChildPolicy = false, l
     if (child && child.exitCode === null && child.signalCode === null) { const closed = new Promise<void>(resolve => child!.once('exit', () => resolve())); child.kill('SIGKILL'); await closed; }
     await monitor?.shutdown('reload'); output?.dispose();
     if (largeSnapshot) {
-      const rows = (await h.cli(['ls', '--all', '--json']) as { terminals: { address: string }[] }).terminals;
-      await h.emitCore({ type: 'snapshot', seq: 1000000, terminals: rows.filter(row => !row.address.startsWith('large-')) });
-      await expect.poll(async () => ((await h.cli(['ls', '--all', '--json']) as { terminals: unknown[] }).terminals.length)).toBeLessThan(8000);
+      const { terminals } = await h.cli(['ls', '--all', '--json']) as { terminals: { address: string }[] };
+      expect(terminals.filter(row => row.address.startsWith('large-'))).toEqual([]);
     }
     await h.close(); expect(await h.remainingOwnedResources()).toEqual([]);
   }

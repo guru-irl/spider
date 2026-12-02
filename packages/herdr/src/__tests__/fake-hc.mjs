@@ -434,7 +434,12 @@ async function daemonMode() {
             for (const sub of subscribers) sub.end();
           } else reply(s, { core: { id: state.coreId, name: 'fixture' }, version: '0.1.16', pid: process.pid, holders: [] });
         } else if (args[0] === 'events') {
-          subscribers.add(s); s.on('close', () => subscribers.delete(s)); s.write(JSON.stringify({ channel: null, seq: state.seq, terminals: state.terminals }) + '\n');
+          let terminals = state.terminals;
+          if (script.eventSnapshotPaddingFile) {
+            if (!script.eventSnapshotPaddingFile.startsWith(root + '/')) throw new Error('Unfenced event snapshot padding');
+            terminals = [...terminals, ...JSON.parse(readFileSync(script.eventSnapshotPaddingFile, 'utf8'))];
+          }
+          subscribers.add(s); s.on('close', () => subscribers.delete(s)); s.write(JSON.stringify({ channel: null, seq: state.seq, terminals }) + '\n');
           for (const queued of script.events || []) setTimeout(() => { if (!s.destroyed) apply(queued.record || queued); }, queued.delayMs || 0);
         } else if (args[0] === 'ls') reply(s, { hidden_finished: 0, terminals: state.terminals });
         else if (args[0] === 'machine') {

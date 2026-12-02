@@ -1,4 +1,4 @@
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { createProcessInventory } from "../../../host/src/herdr/process-inventory";
@@ -261,7 +261,7 @@ it("both locks fail closed on missing identity evidence or file claim failure", 
 
 
 it.each([false, true])("shutdown polls exact child identity without depending on an exit event, ignoring signal=%s", async ignore => {
-  const f = fixture(), child = spawn(process.execPath, ["-e", `${ignore ? "process.on('SIGTERM', () => {});" : ""} process.send('ready'); setInterval(() => {}, 1000);`],
+  const f = fixture(), child = spawn(process.execPath, ["-e", `${ignore ? "process.on('SIGTERM', () => process.send('ignored'));" : ""} process.send('ready'); setInterval(() => {}, 1000);`],
     { stdio: ["ignore", "ignore", "ignore", "ipc"] });
   const exited = once(child, "exit"), inventory = createProcessInventory(join(f.root, "herdr"));
   try {
@@ -271,37 +271,70 @@ it.each([false, true])("shutdown polls exact child identity without depending on
     if (process.kind !== "live") throw new Error("child identity unavailable");
     const identity = { bootId: "boot-1", pid: child.pid!, startTime: process.startIdentity };
     const operation = { ...f.operation, id: "retire-child", kind: "session-retire", args: { ...f.operation.args, moveId: "move-1" } };
-    let retired = false, waited = false;
-    const ports = { journal: f.journal, probe: async () => child.exitCode !== null || child.signalCode !== null ? { kind: "absent" as const } : { kind: "live" as const, identity },
+    let retired = false, waited = false, now = 0;
+    const deadline = 200;
+    let polled!: () => void;
+    const firstPoll = new Promise<void>(resolve => { polled = resolve; });
+    const ports = { journal: f.journal,
+      async probe() {
+        // The ownership read after the final identity poll crosses the cutoff.
+        if (now === deadline) now = deadline + 1;
+        return child.exitCode !== null || child.signalCode !== null ? { kind: "absent" as const } : { kind: "live" as const, identity };
+      },
       withBothLocks: async <T>(_id: string, fn: () => Promise<T>) => fn(),
-      live: async () => { child.kill("SIGTERM"); return { code: 0 as const, reason: "shutdown-requested", operationId: operation.id, epoch: 2, home: null, repairCommand: null, value: {} }; },
+      live: async () => ({ code: 0 as const, reason: "shutdown-requested", operationId: operation.id, epoch: 2, home: null, repairCommand: null, value: {} }),
       dormant: async () => { retired = true; return { code: 0 as const, reason: "retired", operationId: operation.id, epoch: 2, home: null, repairCommand: null, value: {} }; },
-      exit: { deadline: Date.now() + 200, now: Date.now,
-        async exited(owner: typeof identity) { const state = await inventory.probe(owner.pid); return state.kind === "absent" || state.kind === "live" && state.startIdentity !== owner.startTime; },
+      exit: { deadline, now: () => now,
+        async exited(owner: typeof identity) {
+          const state = await inventory.probe(owner.pid);
+          polled();
+          return state.kind === "absent" || state.kind === "live" && state.startIdentity !== owner.startTime;
+        },
         async wait() { waited = true; throw new Error("This process does not own the child event"); },
       },
     };
-    expect(await control.controlSession(operation, ports)).toMatchObject(ignore ? { code: 3, reason: "process-exit-unproven" } : { code: 0, reason: "retired" });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const outcome = control.controlSession(operation, ports);
+    // Deliver the signal between polls. Only the fixture waits for the child's event.
+    await Promise.race([firstPoll, outcome.then(() => { throw new Error("Control returned without polling the child"); })]);
+    const handled = ignore ? once(child, "message") : exited;
+    expect(child.kill("SIGTERM")).toBe(true);
+    const [message, signal] = await handled;
+    if (ignore) expect(message).toBe("ignored");
+    else expect(signal).toBe("SIGTERM");
+    now = deadline;
+    await vi.advanceTimersToNextTimerAsync();
+    expect(await outcome).toMatchObject(ignore ? { code: 3, reason: "process-exit-unproven" } : { code: 0, reason: "retired" });
     expect(retired).toBe(!ignore);
     expect(waited).toBe(false);
     if (!ignore) expect(await inventory.probe(identity.pid)).toEqual({ kind: "absent" });
     else expect(f.journal.lookupOperation(operation.id)?.state).toBe("pending");
-  } finally { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); await exited; }
+  } finally {
+    vi.useRealTimers();
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    await exited;
+  }
 }, 5000);
 
 it("does not retire when the session is absent but the old process has not exited", async () => {
   const f = fixture(), identity = { bootId: "boot-1", pid: 123, startTime: "old-start" };
   const operation = { ...f.operation, id: "retire-unproved", kind: "session-retire", args: { ...f.operation.args, moveId: "move-1" } };
   let requested = false, retired = false, now = 0;
-  const deadline = 20;
+  const deadline = 20, probed: Array<typeof identity> = [];
   const ports: control.SessionControlPorts = { journal: f.journal,
     probe: async () => requested ? { kind: "absent" } : { kind: "live", identity },
     withBothLocks: async (_id, fn) => fn(),
     live: async () => { requested = true; return { code: 0, reason: "shutdown-requested", operationId: operation.id, epoch: 2, home: null, repairCommand: null, value: {} }; },
     dormant: async () => { retired = true; return { code: 0, reason: "retired", operationId: operation.id, epoch: 2, home: null, repairCommand: null, value: {} }; },
-    exit: { deadline, now: () => now, async exited(old) { expect(old).toEqual(identity); now = deadline; return false; } },
+    exit: { deadline, now: () => now, async exited(old) {
+      probed.push(old);
+      now = deadline;
+      // Only the original process is live; probing a different identity proves nothing about it.
+      return old.pid !== identity.pid || old.startTime !== identity.startTime;
+    } },
   };
   expect(await control.controlSession(operation, ports)).toMatchObject({ code: 3, reason: "process-exit-unproven" });
+  expect(probed).toEqual([identity]);
   expect(retired).toBe(false);
 }, 5000);
 
@@ -312,12 +345,16 @@ it.each([false, true])("a reused pid is not the old owner, replacement owns sess
   let now = 0;
   const deadline = now + 20, replacement = { ...identity, startTime: "new-start" };
   const ports = { journal: f.journal,
-    probe: async () => !requested ? { kind: "live" as const, identity } : replacementOwns ? { kind: "live" as const, identity: replacement } : { kind: "absent" as const },
+    async probe() {
+      if (!requested) return { kind: "live" as const, identity };
+      now = deadline + 1;
+      return replacementOwns ? { kind: "live" as const, identity: replacement } : { kind: "absent" as const };
+    },
     withBothLocks: async <T>(_id: string, fn: () => Promise<T>) => fn(),
     live: async () => { requested = true; return { code: 0 as const, reason: "shutdown-requested", operationId: operation.id, epoch: 2, home: null, repairCommand: null, value: {} }; },
     dormant: async () => { retired = true; return { code: 0 as const, reason: "retired", operationId: operation.id, epoch: 2, home: null, repairCommand: null, value: {} }; },
     exit: { deadline, now: () => now, async exited(old: typeof identity) {
-      // Advance with the simulated observation, not host scheduling.
+      // Observe PID reuse in time, before the later session-ownership read.
       now = deadline;
       return old.bootId === replacement.bootId && old.pid === replacement.pid && old.startTime !== replacement.startTime;
     } },

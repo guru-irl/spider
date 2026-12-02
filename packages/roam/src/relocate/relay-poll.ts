@@ -1,8 +1,10 @@
+import { correlatesSubmission, submissionFailure, type LinkSubmission, type NegotiatedPoll } from "@spider/intercom/broker/relay-links";
+import { decodeHubToBoxLinkOperation, type LinkGeneration, type LinkOperation, type LinkResult } from "@spider/intercom/roam-link";
 import { randomUUID } from "node:crypto";
 import { invokeCli, machineAliases } from "@spider/herdr/client/hc";
 import { HerdrError, object, text } from "@spider/herdr/client/parse";
 import { recordRelayMismatch, relayVersionMismatch } from "@spider/intercom/broker/relay-observations";
-import { pollV0RelayBroker } from "@spider/intercom/broker/roam-relay-client";
+import { decodeNegotiatedReply, encodeNegotiatedPoll, pollV0RelayBroker } from "@spider/intercom/broker/roam-relay-client";
 import {
   RELAY_HOLD_MS, RELAY_MAX_SLOTS, RELAY_POLL_CALL_MS, RELAY_POLL_MAX_BYTES, RELAY_POLL_REMOTE_MS, RELAY_PROTOCOL_VERSION,
   correlatesRelayReady, decodeRelayPoll, decodeRelayPollReply, encodeRelayPoll, encodeRelayPollReply, isRelayResult,
@@ -208,4 +210,94 @@ export async function runRelayPollLoop(options: RelayPollLoopOptions): Promise<v
     await wait(clock, backoffMs, signal);
     backoffMs = Math.min(backoffMs * 2, 30_000);
   }
+}
+
+
+export interface PolledOrigin { machineId: string; generation: LinkGeneration }
+export interface NegotiatedRelayPollOptions {
+  context: PolledOrigin;
+  hubId: string;
+  brokerInstanceId: string;
+  peer: Peer;
+  transport: Pick<Transport, "exec">;
+  signal: AbortSignal;
+  checkCurrent(): Promise<boolean>;
+  forward(context: PolledOrigin, operation: LinkOperation, signal: AbortSignal): Promise<LinkResult>;
+  onReady?(): void;
+}
+
+/** One generation: losing either call retires both, with no retry or result replay. */
+export async function runNegotiatedRelayPoll(options: NegotiatedRelayPollOptions): Promise<string> {
+  const { context, hubId, brokerInstanceId, peer, transport } = options;
+  const controller = new AbortController();
+  const signal = AbortSignal.any([options.signal, controller.signal]);
+  let failure: string | undefined;
+  const pending = new Map<string, LinkResult | null>();
+  // Retire before discarding an ID that could still replay in this generation.
+  const seen = new Set<string>();
+  let wake: (() => void) | undefined;
+  const abort = () => wake?.();
+  signal.addEventListener("abort", abort, { once: true });
+  function fail(code: string): void { failure ??= code; controller.abort(); }
+  async function current(): Promise<boolean> {
+    if (signal.aborted) return false;
+    if (await options.checkCurrent() && !signal.aborted) return true;
+    fail("changed");
+    return false;
+  }
+  async function forward(operation: LinkSubmission): Promise<void> {
+    const { operationId: id, kind } = operation;
+    const messageId = operation.kind === "deliver" ? operation.message.id : null;
+    const unknown = submissionFailure(hubId, context.generation, id, kind, messageId);
+    let result: LinkResult = unknown;
+    if (operation.from.machineId !== context.machineId) {
+      result = submissionFailure(hubId, context.generation, id, kind, messageId, "unauthorized");
+    } else {
+      try {
+        if (!await current()) return;
+        const decoded = decodeHubToBoxLinkOperation(await options.forward(context, operation, signal));
+        if (decoded?.kind === "result" && correlatesSubmission(decoded, { hubId, generation: context.generation }, id, kind, messageId)) result = decoded;
+      } catch { /* The receiving broker might have accepted it. */ }
+    }
+    if (!signal.aborted) { pending.set(id, result); wake?.(); }
+  }
+  async function call(holdMs: RelayPoll["holdMs"], result?: LinkResult): Promise<void> {
+    if (!await current()) return;
+    const poll: NegotiatedPoll = { machineId: context.machineId, hubId, generation: context.generation,
+      brokerInstanceId, pollId: randomUUID(), holdMs, ...(result && { result }) };
+    const bytes = await transport.exec(peer, ["roam", "agent", "--v0", "intercom-link", "poll"], {
+      stdin: encodeNegotiatedPoll(poll), signal, timeoutMs: holdMs === 0 ? 9000 : RELAY_POLL_CALL_MS, postReserveMs: 2000,
+      remoteTimeoutMs: holdMs === 0 ? 5000 : RELAY_POLL_REMOTE_MS, maxBytes: RELAY_POLL_MAX_BYTES,
+    });
+    if (!await current()) return;
+    let reply: ReturnType<typeof decodeNegotiatedReply>;
+    try { reply = decodeNegotiatedReply(bytes, poll); } catch { throw new PollFailure("protocol-error"); }
+    if (!reply.ok) throw new PollFailure(reply.code);
+    if (pending.size + reply.submissions.length > RELAY_MAX_SLOTS || seen.size + reply.submissions.length > 4096 ||
+        reply.submissions.some(operation => seen.has(operation.operationId))) throw new PollFailure("protocol-error");
+    options.onReady?.();
+    for (const operation of reply.submissions) {
+      seen.add(operation.operationId);
+      pending.set(operation.operationId, null);
+      void forward(operation);
+    }
+  }
+  async function held(): Promise<void> { while (!signal.aborted) await call(RELAY_HOLD_MS); }
+  async function results(): Promise<void> {
+    while (!signal.aborted) {
+      const next = [...pending].find(([, result]) => result !== null);
+      if (!next) {
+        await new Promise<void>(resolve => { wake = resolve; });
+        wake = undefined;
+        continue;
+      }
+      // The box can free its slot before the result call's response arrives.
+      pending.delete(next[0]);
+      await call(0, next[1]!);
+    }
+  }
+  const run = (fn: () => Promise<void>) => fn().catch(error => fail(pollError(error)));
+  try { await Promise.all([run(held), run(results)]); }
+  finally { controller.abort(); signal.removeEventListener("abort", abort); }
+  return failure ?? "relay-stopping";
 }

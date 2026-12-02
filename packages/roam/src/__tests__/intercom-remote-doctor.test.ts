@@ -1,4 +1,4 @@
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { main } from "../cli";
@@ -7,7 +7,42 @@ import { remoteDoctor } from "../remote-observations";
 import { parseConfig } from "../config";
 import { FEDERATION_NOTICE_ACK_FEATURE, HELPER_EXCHANGE_FEATURE } from "@spider/intercom/protocol";
 import { provisionIntercomEnrollment } from "../intercom-enrollment";
-import { scenario, cleanupPairScenarios } from "./intercom-pair-fixture";
+import { scenario, cleanupPairScenarios, pairScenarioOwnsPath } from "./intercom-pair-fixture";
+
+// The doctor reads the real enrollment state in the same process. Keep the
+// writes, locks, and renames, but don't wait for crash durability in the fixture.
+vi.mock("node:fs/promises", async importOriginal => {
+  const fs = await importOriginal<typeof import("node:fs/promises")>();
+  return {
+    ...fs,
+    async open(...args: Parameters<typeof fs.open>) {
+      const handle = await fs.open(...args);
+      if (typeof args[0] === "string" && pairScenarioOwnsPath(args[0])) handle.sync = async () => {};
+      return handle;
+    },
+  };
+});
+
+vi.mock("node:fs", async importOriginal => {
+  const fs = await importOriginal<typeof import("node:fs")>();
+  const fixtureFds = new Set<number>();
+  return {
+    ...fs,
+    openSync(...args: Parameters<typeof fs.openSync>) {
+      const fd = fs.openSync(...args);
+      if (typeof args[0] === "string" && pairScenarioOwnsPath(args[0])) fixtureFds.add(fd);
+      return fd;
+    },
+    fsyncSync(fd: number) {
+      if (!fixtureFds.has(fd)) fs.fsyncSync(fd);
+    },
+    closeSync(fd: number) {
+      fixtureFds.delete(fd);
+      fs.closeSync(fd);
+    },
+  };
+});
+
 const B = "00000000-0000-4000-8000-000000000003";
 afterEach(cleanupPairScenarios);
 it("the remote doctor observes the recorded pair unit and never starts, stops or repairs it", async () => {

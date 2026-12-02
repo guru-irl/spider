@@ -26,7 +26,9 @@ import { createStartCommand } from "./session-start";
 import { cacheWorkspaceConfigHold, createSessionStopStore, displacedByForce, hasStopProof, projectSessionStatus, readCachedSessionStatus } from "./session-stop-store";
 import type { SessionOutcome, SessionStatus, StartRequest, StopRequest } from "./session-stop-types";
 import { createRelocateAdapters } from "./adapters";
-import { createV0SyncTransport, createV0ArtifactTransport, guardV0PeerTransport, handleRelocateAgent, refusal } from "./remote";
+import { createV0SyncTransport, createV0ArtifactTransport, dispatchRelocateAgent, guardV0PeerTransport, isBoxDeparture, parseAgentRequest,
+  refusal, type RelocateAgentRequest } from "./remote";
+import { lowerBoxDeparturePriority } from "./box-departure-priority";
 import { checkMacSourceWriters, exactHome, localHerdrConnection } from "./local";
 import { parseCaptured, pendingRelocateCheckpoints } from "./journal";
 import { resolveVerifiedArtifact } from "./transfer";
@@ -100,7 +102,8 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
         catch { return []; } // An unavailable revocation check cannot authorize a peer.
       },
     };
-    stores=createStorePort(config,core.db);
+    const stagingRoot = join(root, "roam", "staging");
+    stores=createStorePort(config,core.db,{stagingRoot});
     const homeStore=createHomeStore({db:core.db,hubMachineId:config.hubMachineId,localMachineId:config.machineId});
     const homes: HubHomeStore = {
       ...homeStore,
@@ -132,7 +135,7 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
     const isHub = config.role === "hub" && config.machineId === config.hubMachineId;
     const liveHub = overrides.liveHub && isHub;
     let reconciler: SessionReconciler | undefined;
-    const sync=createSync({config,globalDb:core.db,transport,journal,clock:localClock,stores,
+    const sync=createSync({config,globalDb:core.db,transport,journal,clock:localClock,stores,stagingRoot,
       ...(liveHub && { onPeerSync(peer) { reconciler?.afterPeerSync(peer.machineId); } }),
     });
     const git:GitPorts={run:overrides.gitRun ?? runGit,journal,limits:core.config.limits,scratch:join(root,"roam","staging"),worktreeCommand:null};
@@ -299,7 +302,7 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
               return result;
             },
           };
-          return relocate(request, { ...relocatePorts, homes: moveHomes, stoppedPlacements, stoppedStatus: home => cachedStatus(home, home.sessionId) },
+          return relocate(request, { ...relocatePorts, homes: moveHomes, initializeMoveHome: moveHomes.initialize, stoppedPlacements, stoppedStatus: home => cachedStatus(home, home.sessionId) },
             { clock: localClock, timeoutMs: config.limits.readyMs }, progress);
         }, () => homes.read(request.sessionId));
         // Reconciliation may queue writes for this session. Wait only after
@@ -351,9 +354,13 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
   } catch(error) {closeStores();throw error;}
 }
 export async function runV0Agent(input: unknown, root: string): Promise<V0Result<unknown>> {
-  const runtime=createV0Runtime(root);
-  try {return await handleRelocateAgent(input,runtime.options);}
-  finally {await runtime.close();}
+  let request: RelocateAgentRequest;
+  try { request = parseAgentRequest(input); }
+  catch { return refusal("invalid-arguments", "The private v0 request is invalid."); }
+  const priorityIssue = isBoxDeparture(request) ? lowerBoxDeparturePriority() : undefined;
+  const runtime = createV0Runtime(root);
+  try { return await dispatchRelocateAgent(request, runtime.options, priorityIssue); }
+  finally { await runtime.close(); }
 }
 export class V0HubLockRefusal extends Error {
   constructor(cause: unknown) {

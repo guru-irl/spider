@@ -38,8 +38,9 @@ export function parseWorkspaceConfigHold(value: unknown): WorkspaceConfigHold {
 
 const holdStore = "relocate-workspace-config-hold";
 export type ConfigReview = { generation: string; hold: WorkspaceConfigHold };
-export type ConfigCheckout = Pick<SessionPlacement, "machineId" | "repoKey" | "workspaceId">;
-export const configWorktree = ({ repoKey, workspaceId }: ConfigCheckout): string => `worktree:${repoKey}:${workspaceId}`;
+export type ConfigCheckout = Pick<Extract<SessionPlacement, { version?: undefined }>, "machineId" | "repoKey" | "workspaceId">;
+export const configWorktree = (checkout: ConfigCheckout | SessionPlacement): string =>
+  "version" in checkout && checkout.version === 1 ? checkout.stores[0] : `worktree:${checkout.repoKey}:${checkout.workspaceId}`;
 const holdKey = (machine: string, worktree: string): string => JSON.stringify([machine, worktree]);
 export const isConfigReviewGeneration = (value: unknown): value is string =>
   typeof value === "string" && /^v0-[A-Za-z0-9._-]{1,124}$/.test(value);
@@ -53,7 +54,7 @@ export function readCheckoutConfigReview(db: Db, machine: string, worktree: stri
 }
 
 /** A move adds paths but cannot acknowledge paths from an earlier import. */
-export function rememberCheckoutConfigChanges(db: Db, checkout: ConfigCheckout, generation: string,
+export function rememberCheckoutConfigChanges(db: Db, checkout: ConfigCheckout | SessionPlacement, generation: string,
   changes: readonly string[]): readonly string[] {
   if (!isConfigReviewGeneration(generation)) throw new Error("Invalid checkout config review generation");
   const worktree = configWorktree(checkout);
@@ -67,7 +68,7 @@ export function rememberCheckoutConfigChanges(db: Db, checkout: ConfigCheckout, 
 }
 
 /** A duplicate acknowledgement is harmless, but an older one cannot clear newer paths. */
-export function clearCheckoutConfigReview(db: Db, checkout: ConfigCheckout, generation: string): boolean {
+export function clearCheckoutConfigReview(db: Db, checkout: ConfigCheckout | SessionPlacement, generation: string): boolean {
   const worktree = configWorktree(checkout);
   return db.withRetry(() => db.raw.transaction(() => {
     const prior = readCheckoutConfigReview(db, checkout.machineId, worktree);

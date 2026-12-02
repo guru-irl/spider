@@ -4,6 +4,7 @@ import { constants, lstatSync, realpathSync, type BigIntStats } from 'node:fs';
 import { lstat, mkdir, open, readdir, realpath, rmdir, type FileHandle } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { hash, readPrivateJson, withProcessLock, writePrivateJson } from '@spider/herdr/sessions/registry';
+import { storeScope } from '@spider/db-core/roam/codec';
 import type { MachineId, StoreKey } from '@spider/db-core/roam/types';
 import type { RelocateId, SessionId } from './types.js';
 import { foldName, MoveRefusal, parseLogicalPath, type FolderIdentity, type LogicalPath } from './logical-path.js';
@@ -12,6 +13,15 @@ import { compileNamePattern, policyMissing, withPolicyWrite, type MovePolicyV1, 
 export type MoveStores = readonly [Extract<StoreKey, `worktree:${string}:${string}`>, Extract<StoreKey, `repo:${string}`>];
 export type NativeOrigin = { machineId: MachineId; folder: FolderIdentity; file: string };
 export type MoveTargetRequest = { moveId: RelocateId; sessionId: SessionId; sourceMachine: MachineId; expectedEpoch: number; logicalPath: LogicalPath; stores: MoveStores; verifiedHubProject?: LogicalPath };
+export function parseMoveStores(value: unknown): MoveStores {
+  if (!Array.isArray(value) || value.length !== 2 || value.some(key => typeof key !== 'string' || key.length > 4096 || /[\x00-\x1f\x7f]/.test(key)))
+    throw new Error('Invalid move store pair');
+  const [worktree, repo] = value as string[];
+  if (storeScope(worktree) !== 'worktree' || storeScope(repo) !== 'repo' ||
+      worktree.slice('worktree:'.length, worktree.lastIndexOf(':')) !== repo.slice('repo:'.length))
+    throw new Error('Mismatched move store pair');
+  return value as unknown as MoveStores;
+}
 type RecordState = { version: 1; box: string; path: string; moveId: string; sessionId: string; stores: MoveStores; createdAt: string; state: 'reserved' | 'proven' | 'retired'; dev?: string; ino?: string; retired: RecordState[] };
 const refusal = (code: string, message: string, systemCode?: string) => new MoveRefusal(code, `${message} No workspace files were changed.`, systemCode);
 const parentMissing = (path: string, box: MachineId) => refusal('destination-parent-missing', `The folder ${path} does not exist on ${box}. Ask the box owner to create or approve it, then retry.`);
@@ -79,10 +89,14 @@ async function assertNoSimilar(handle: FileHandle, name: string, target: string,
     if (entry !== name && folded(entry) === folded(name)) throw refusal('destination-folder-similar', `The folder ${target} on ${box} is too similar to the existing entry ${JSON.stringify(entry)}.`);
   }
 }
-export async function claimMoveFolder(input: { root: string; box: MachineId; home: string; request: MoveTargetRequest; policy: MovePolicyV1 }): Promise<FolderIdentity> {
+type FolderRequest = { root: string; box: MachineId; home: string; request: MoveTargetRequest; policy: MovePolicyV1 };
+async function folderSelection(input: FolderRequest) {
   const { root, box, request, policy } = input;
   const logical = parseLogicalPath(request.logicalPath);
-  if (!box || !request.moveId || !request.sessionId || !Array.isArray(request.stores) || !/^worktree:[^:]+:[^:]+$/.test(request.stores[0]) || !/^repo:[^:]+$/.test(request.stores[1]) || request.stores[0].split(':')[1] !== request.stores[1].slice(5)) throw refusal('store-link-conflict', 'The move request does not identify a valid folder claim and store pair.');
+  try {
+    if (!box || !request.moveId || !request.sessionId) throw new Error('Invalid claim identity');
+    parseMoveStores(request.stores);
+  } catch { throw refusal('store-link-conflict', 'The move request does not identify a valid folder claim and store pair.'); }
   if (policy.overrides.some(r => matches(r.match, request)) || policy.requireOverride.some(r => matches(r, request))) throw refusal('destination-override-required', `The move to ${box} requires an approved folder override.`);
   const home = await realpath(input.home); const target = join(home, ...logical);
   const parents = policy.approvedParents.filter(p => below(target, p.path)).sort((a, b) => b.path.length - a.path.length);
@@ -98,12 +112,19 @@ export async function claimMoveFolder(input: { root: string; box: MachineId; hom
     catch { throw policyMissing(); }
   }
   const recordFile = join(root, 'roam', 'move-folders', `${hash(`${box}\0${target}`)}.json`);
+  return { target, parent, leaf: pieces[0], foldedTarget, recordFile };
+}
+
+export async function claimMoveFolder(input: FolderRequest & { checkApproval?: () => void }): Promise<FolderIdentity> {
+  const { root, box, request, policy, checkApproval } = input;
+  const { target, parent, leaf, foldedTarget, recordFile } = await folderSelection(input);
   return withProcessLock(join(root, 'roam', 'move-folder-locks'), `${box}\0${foldedTarget}`, async () => {
     const { handle, handles } = await pinnedParent(parent, box);
     try {
       return await withPolicyWrite(policy, 0n, parent.path, async () => {
-        await recheckParent(parent, handle, box); await assertNoSimilar(handle, pieces[0], target, box);
-        const descriptorPath = `/proc/self/fd/${handle.fd}/${pieces[0]}`;
+        checkApproval?.();
+        await recheckParent(parent, handle, box); await assertNoSimilar(handle, leaf, target, box);
+        const descriptorPath = `/proc/self/fd/${handle.fd}/${leaf}`;
         const st = await leafStat(descriptorPath);
         const old = validateRecord(await readPrivateJson(recordFile), box, target);
         if (st) {
@@ -118,7 +139,9 @@ export async function claimMoveFolder(input: { root: string; box: MachineId; hom
         if (old?.state === 'proven') retired.push({ ...old, state: 'retired', retired: [] });
         const record: RecordState = { version: 1, box, path: target, moveId: request.moveId, sessionId: request.sessionId, stores: request.stores, createdAt: new Date().toISOString(), state: 'reserved', retired };
         await writePrivateJson(recordFile, record);
-        await recheckParent(parent, handle, box); await assertNoSimilar(handle, pieces[0], target, box);
+        checkApproval?.();
+        await recheckParent(parent, handle, box); await assertNoSimilar(handle, leaf, target, box);
+        checkApproval?.();
         try { await mkdir(descriptorPath, { mode: 0o700 }); }
         catch (error) {
           const systemCode = error && typeof error === 'object' && 'code' in error && typeof error.code === 'string' ? error.code : undefined;
@@ -144,7 +167,7 @@ export async function claimMoveFolder(input: { root: string; box: MachineId; hom
         if (entries.length !== 0) throw folderExists(target, box);
         const result = { path: target, dev: String(created.dev), ino: String(created.ino) };
         return await withPinnedLeaf(descriptorPath, created, target, box, async () => {
-          const lookalike = await assertNoSimilar(handle, pieces[0], target, box).catch((error: unknown) => ({ error }));
+          const lookalike = await assertNoSimilar(handle, leaf, target, box).catch((error: unknown) => ({ error }));
           await recheckCreatedParent();
           const named = await leafStat(descriptorPath);
           const stillCreated = named?.isDirectory() && named.dev === created.dev && named.ino === created.ino;
@@ -161,6 +184,34 @@ export async function claimMoveFolder(input: { root: string; box: MachineId; hom
     } finally { await Promise.all(handles.reverse().map(h => h.close())); }
   }, { reclaimReusedOwner: true });
 }
+/** Effects may re-prove a claim, but must never create or adopt a new leaf. */
+export async function withProvedMoveFolder<T>(input: FolderRequest, folder: FolderIdentity, bytes: bigint,
+  checkApproval: () => void, run: () => Promise<T>): Promise<T> {
+  const { root, box, request, policy } = input;
+  const { target, parent, leaf, foldedTarget, recordFile } = await folderSelection(input);
+  if (folder.path !== target) throw folderExists(target, box);
+  return withProcessLock(join(root, 'roam', 'move-folder-locks'), `${box}\0${foldedTarget}`, async () => {
+    const { handle, handles } = await pinnedParent(parent, box);
+    try {
+      return await withPolicyWrite(policy, bytes, root, async () => {
+        checkApproval();
+        await recheckParent(parent, handle, box);
+        await assertNoSimilar(handle, leaf, target, box);
+        const descriptorPath = `/proc/self/fd/${handle.fd}/${leaf}`;
+        const st = await leafStat(descriptorPath);
+        const saved = validateRecord(await readPrivateJson(recordFile), box, target);
+        if (!st?.isDirectory() || !saved || saved.state !== 'proven' || !sameStores(saved.stores, request.stores) ||
+            String(st.dev) !== saved.dev || String(st.ino) !== saved.ino || saved.dev !== folder.dev || saved.ino !== folder.ino)
+          throw folderExists(target, box);
+        return withPinnedLeaf(descriptorPath, st, target, box, () => {
+          checkApproval();
+          return run();
+        });
+      });
+    } finally { await Promise.all(handles.reverse().map(h => h.close())); }
+  }, { reclaimReusedOwner: true });
+}
+
 export function verifyNativeReturn(origin: NativeOrigin): FolderIdentity {
   const folder = origin.folder;
   try {

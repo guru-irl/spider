@@ -272,7 +272,7 @@ async function readLegacyEvidence(root: string): Promise<{ inventory: LegacyUpgr
         const plan = action.action === "relocate-checkpoint" ? parseCheckpoint(data.checkpoint).plan : parsePlan(data.plan);
         if (plan.moveId !== action.operation_id || !isMachineId(plan.moveId.slice(3))) throw new Error("Mismatched v0 evidence");
         if (action.action === "relocate-incoming") {
-          if (data.expectedKey !== `worktree:${plan.destinationPlacement.repoKey}:${plan.destinationPlacement.workspaceId}`) throw new Error("Mismatched incoming key");
+          if (plan.version === 1 || data.expectedKey !== `worktree:${plan.destinationPlacement.repoKey}:${plan.destinationPlacement.workspaceId}`) throw new Error("Mismatched incoming key");
           v0.push({ origin: "incoming", plan, expectedKey: data.expectedKey });
         } else v0.push({ origin: "checkpoint", plan });
       }
@@ -387,7 +387,7 @@ async function readLegacyEvidence(root: string): Promise<{ inventory: LegacyUpgr
         storeScope(map.store_key);
         const ownedByV0 = map.kind === "workspace" && config && v0.some(evidence => {
           const { plan } = evidence, placement = evidence.origin === "checkpoint" ? plan.sourcePlacement : plan.destinationPlacement;
-          if (placement.machineId !== config.machineId || map.store_key !== `worktree:${placement.repoKey}:${placement.workspaceId}` ||
+          if (placement.version === 1 || placement.machineId !== config.machineId || map.store_key !== `worktree:${placement.repoKey}:${placement.workspaceId}` ||
               !placementContainsCheckout(map.target_path as string, placement.cwd)) return false;
           if (evidence.origin === "incoming") {
             const pointer = record(readLocal<unknown>(global, "relocate-incoming", evidence.expectedKey!));

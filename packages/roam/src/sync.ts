@@ -119,7 +119,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     let decoded: unknown;
     let wire = "";
     try {
-      const handle = await transport.resolve(peer, remaining ? { timeoutMs: remaining() } : undefined);
+      const handle = await transport.resolve(peer, remaining ? { timeoutMs: Math.min(config.limits.fileMs, remaining()) } : undefined);
       if (handle.machineId !== peer.machineId) throw new SyncFailure(1, "Enrolled machine identity does not match");
       assertNotRevoked(peer);
       const timeoutMs = kind === "export" ? config.limits.exportMs : kind === "import" ? config.limits.importMs : config.limits.controlMs;

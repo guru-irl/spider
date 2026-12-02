@@ -9,6 +9,7 @@ import { INTERCOM_LINK_FEATURE, type LinkLookup, type LinkResult } from "@spider
 import { DEFAULT_LIMITS, disabledIntercom, type Peer, type RoamConfig, type Transport } from "../contracts";
 import { startManagedIntercomLinks } from "../relocate/relay-service";
 import * as transport from "../transport";
+import { deferred } from "./relocate-fakes";
 
 const hubId = "11111111-1111-4111-8111-111111111111";
 const boxId = "22222222-2222-4222-8222-222222222222";
@@ -36,6 +37,7 @@ function fixture(identity: Partial<Pick<RoamConfig, "role" | "machineId" | "hubM
   write("herdr/config.json", { mode: "core-only", core: { binary: "/hc", config: join(root, "core.toml") }, globalRoot: root,
     agentDirectory: agentDir, shellRc: join(root, "shell.rc"), machines: [] });
   const submitted: LinkResult[] = [];
+  const resultSubmitted = deferred();
   let submittedLookup = false;
   const exec: Transport["exec"] = async (_handle, argv, options) => {
     if (argv[4] === "probe") {
@@ -47,6 +49,7 @@ function fixture(identity: Partial<Pick<RoamConfig, "role" | "machineId" | "hubM
     const poll = decodeNegotiatedPoll(options.stdin!);
     if (poll.result) {
       submitted.push(poll.result);
+      resultSubmitted.resolve();
       return encodeNegotiatedReply(poll, { ok: true, submissions: [] });
     }
     if (!submittedLookup) {
@@ -68,7 +71,7 @@ function fixture(identity: Partial<Pick<RoamConfig, "role" | "machineId" | "hubM
     pin: async handle => ({ handle, coreId: "box-core" }), checkPin: async () => true,
     readBoxMachines: async () => Buffer.from('{"machines":[]}'),
   });
-  return { root, peer, agentDir, submitted };
+  return { root, peer, agentDir, submitted, resultSubmitted: resultSubmitted.promise };
 }
 
 it.each([
@@ -104,7 +107,8 @@ it("returns a correlated unsupported reply when the hub has no dispatcher", asyn
   const service = startManagedIntercomLinks(f.root, hubId, clock);
   try {
     await service.refresh();
-    await vi.waitFor(() => expect(f.submitted).toHaveLength(1), { timeout: 1000 });
+    await f.resultSubmitted;
+    expect(f.submitted).toHaveLength(1);
     const [result] = f.submitted;
     const link = service.currentLink(boxId);
     expect(link).toMatchObject({ hubBrokerInstanceId: "hub-broker", brokerInstanceId: "box-broker" });

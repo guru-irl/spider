@@ -654,6 +654,18 @@ it("finalizes exactly one arrival entry after a lost reply", async () => {
   expect(countArrival({ ...f.input, leaf: f.staged.leaf })).toBe(after.length - before.length);
 }, 5000);
 
+it.skipIf(process.platform === "win32")("makes an identical installed session private without replacing it", async () => {
+  const f = await arrivalFixture(), before = readFileSync(f.target);
+  chmodSync(f.target, 0o644);
+  const ino = lstatSync(f.target).ino;
+  await installSession(f.staged, f.target, f.ports);
+  const after = lstatSync(f.target);
+  expect(after.mode & 0o7777).toBe(0o600);
+  expect(after.ino).toBe(ino);
+  expect(readFileSync(f.target)).toEqual(before);
+  await checkArrival(f.input, f.ports);
+}, 5000);
+
 it("preflights the installed body without publishing an arrival note", async () => {
   const f = await arrivalFixture(), before = readFileSync(f.target);
   await checkArrival(f.input, f.ports);

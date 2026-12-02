@@ -501,9 +501,9 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
       value(await ports.publishHome(committed, committed.machineId));
       await finalizeArrival(committed, installed.placement);
       await complete(step, commitTiming);
-      value(await ports.activate(committed, installed.placement));
       step = "start-destination";
       const startTiming = beginTiming(step);
+      value(await ports.activate(committed, installed.placement));
       const started = await start(committed, installed.placement);
       await complete(step, startTiming, { terminal: started.terminal });
       step = "confirm";

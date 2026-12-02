@@ -4,7 +4,8 @@ import { createHash } from 'node:crypto';
 import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
+import * as processIdentity from '../../../subagents/src/process-identity';
 import { claimMoveFolder, verifyNativeReturn, type MoveTargetRequest } from '../relocate/folder-registry.js';
 import { MoveRefusal } from '../relocate/logical-path.js';
 import type { MovePolicyV1 } from '../relocate/move-policy.js';
@@ -172,6 +173,14 @@ it('serializes same and different store claims and reuses a proved folder', asyn
     message: `The folder ${f.leaf} on box is linked to different stores. No workspace files were changed.`,
   });
   expect(await claimMoveFolder(f.input)).toEqual(a);
+});
+it('accepts a paired store identity with colons in its existing repo key', async () => {
+  const start = vi.spyOn(processIdentity, 'processStartTime').mockImplementation(pid => pid === process.pid ? 'fixture-process' : null);
+  onTestFinished(() => { start.mockRestore(); });
+  const f = fixture();
+  const request = { ...f.input.request, stores: ['worktree:fixture:origin:worktree', 'repo:fixture:origin'] as const };
+  await expect(claimMoveFolder({ ...f.input, request })).resolves.toMatchObject({ path: f.leaf });
+  expect(JSON.parse(readFileSync(f.record, 'utf8')).stores).toEqual(request.stores);
 });
 it('serializes competing claims with different store keys', async () => {
   const f = fixture();

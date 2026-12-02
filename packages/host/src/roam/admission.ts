@@ -4,7 +4,7 @@ import { moveSetupFailure, moveSetupMessage, type MoveSetupFailure, type MoveSet
 import { rollbackMoveId } from "@spider/roam/move-recovery";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Blocker, Home, MachineId, SessionState, StoreKey } from "@spider/db-core/roam/types";
-import { getBinding, openDb, openDbReadOnlyAt, openGlobalReadOnly, paths, type Db } from "@spider/db-core";
+import { getBinding, openDb, openDbReadOnlyAt, openGlobalReadOnly, openProjectReadOnly, paths, resolveProject, type Db } from "@spider/db-core";
 import { readMachineIdentity } from "@spider/db-core/roam/machine";
 import { readLocal } from "@spider/db-core/roam/local-state";
 import { readLocalIdentity } from "@spider/roam/runtime";
@@ -12,6 +12,7 @@ import { assertBoxEnrollment, createRunningIntentAuthority, participantCaptureIn
 import { validateRoamLayout } from "@spider/db-core/roam/layout";
 import { openRoamStoreReadOnly } from "@spider/db-core/roam/reads";
 import { readSessionState } from "@spider/db-core/roam/state";
+import { readLocalStorePlacement } from "@spider/db-core/roam/store-links";
 import { isAbsolute, join, resolve } from "node:path";
 import { lockParticipant, lockParticipantId, type ParticipantLockOptions } from "../herdr/participant-lock.js";
 import { ordinaryWorkAllowed as isOrdinaryWorkAllowed } from "./activation.js";
@@ -657,7 +658,7 @@ export function createAdmissionPorts(options: ParticipantLockOptions = {}, reque
         // This is discovery only: the unavailable v0 result still blocks admission.
         let worktree: Db | undefined;
         try {
-          worktree = openDbReadOnlyAt(join(paths.projectRoot(context.cwd), "project.db"));
+          worktree = openProjectReadOnly(resolveProject(context.cwd, { sessionId: id, explicitCwd: false, mode: "read-only" }));
           if (worktree && hasTable(worktree, "roam_sessions") && readSessionState(worktree, id)) cache().known.add(id);
         } catch { /* Unknown provenance cannot make an unavailable home runnable. */ }
         finally { worktree?.close(); }
@@ -739,6 +740,7 @@ export function createAdmissionPorts(options: ParticipantLockOptions = {}, reque
       };
       const global = attempt(() => openGlobalReadOnly());
       const opened = new Map<string, Db>();
+      const projectFiles = new Set<string>();
       const states: SessionState[] = [];
       const origins = new Set<string>();
       let missing = 0;
@@ -755,12 +757,22 @@ export function createAdmissionPorts(options: ParticipantLockOptions = {}, reque
           if (row?.origin_machine) origins.add(row.origin_machine);
         }
       };
+      const addProject = (cwd: string, sessionId?: string) => {
+        const project = resolveProject(cwd, { sessionId, explicitCwd: sessionId ? false : undefined, mode: "read-only" });
+        projectFiles.add(project.dbPath);
+        addStore(openProjectReadOnly(project));
+      };
       try {
+        const placement = global ? attempt(() => readLocalStorePlacement(global, id)) : undefined;
         // Independent reads still run after one failure, so an accessible participant row is not hidden.
         attempt(() => {
           if (!context?.cwd) throw new Error("Session working directory is unavailable");
-          addStore(openDbReadOnlyAt(join(paths.projectRoot(context.cwd), "project.db")));
+          addProject(context.cwd, id);
         });
+        // Legacy sessions can have participation evidence in both cwd and the
+        // binding. A linked placement instead selects one exact worktree.
+        const nativeCwd = context?.cwd;
+        if (placement?.kind !== "linked" && nativeCwd) attempt(() => addProject(nativeCwd));
         type HomeRow = { session_id: string; machine_id: string; epoch: number; move_id: string | null; updated_at: number };
         const homeRow = global ? attempt(() => {
           const row = hasTable(global, "session_homes")
@@ -773,7 +785,7 @@ export function createAdmissionPorts(options: ParticipantLockOptions = {}, reque
         }) : undefined;
         if (global) {
           const binding = attempt(() => hasTable(global, "session_bindings") ? global.withRetry(() => getBinding(global, id)) : undefined);
-          if (binding) attempt(() => addStore(openDbReadOnlyAt(join(paths.projectRoot(binding), "project.db"))));
+          if (binding && placement?.kind !== "linked") attempt(() => addProject(binding));
           const keys = attempt(() => {
             const location = hasTable(global, "roam_locations")
               ? global.withRetry(() => global.prepare("SELECT stores_json FROM roam_locations WHERE session_id = ?").get(id)) as { stores_json: string } | undefined
@@ -839,7 +851,7 @@ export function createAdmissionPorts(options: ParticipantLockOptions = {}, reque
             return meta?.roamable === 1 && meta.problem === null;
           });
           discoveryFiles = [...new Set([join(paths.globalRoot, 'spider.db'),
-            ...(context?.cwd ? [join(paths.projectRoot(context.cwd), 'project.db')] : []), ...opened.keys()])];
+            ...projectFiles, ...opened.keys()])];
         }
         let captureSafe = true;
         machineIds = [];

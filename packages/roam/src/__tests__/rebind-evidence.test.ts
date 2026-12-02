@@ -1,3 +1,4 @@
+import { contextRelocateFixture, destination, id as stoppedSessionId, mac } from "./fixtures/stopped-relocate";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { openDb, type Db } from "@spider/db-core";
@@ -11,9 +12,8 @@ import { inspectRebindEvidence, readAuthoritativeHubMoveReceipt, type Authoritat
 import { createRelocateJournal, json, recordInstalledSession, steps } from "../relocate/journal";
 import { createSessionStopStore } from "../relocate/session-stop-store";
 import type { StopObservation } from "../relocate/session-stop-types";
-import type { CapturedSession, InstalledSession, RelocateCheckpoint, RelocateHome, RelocateId, RelocatePlan,
-  RunningHome, SessionId, SessionPlacement, StoppedHome } from "../relocate/types";
-import { destination, id as stoppedSessionId, mac, source, stoppedRelocateFixture } from "./fixtures/stopped-relocate";
+import type { CapturedSession, InstalledSession, RelocateCheckpoint, RelocateHome, RelocateId, LegacyRelocatePlan as RelocatePlan,
+  RunningHome, SessionId, LegacySessionPlacement as SessionPlacement, StoppedHome } from "../relocate/types";
 
 const HUB = "11111111-1111-4111-8111-111111111111";
 const OLD = "22222222-2222-4222-8222-222222222222";
@@ -346,7 +346,7 @@ describe("hub retirement evidence", () => {
 });
 
 describe("authoritative hub move receipts", () => {
-  function readStoppedMove<T>(f: Awaited<ReturnType<typeof stoppedRelocateFixture>>,
+  function readStoppedMove<T>(f: Awaited<ReturnType<typeof contextRelocateFixture>>,
     read: (snapshots: Parameters<typeof inspectRebindEvidence>[0]["snapshots"]) => T): T {
     const global = openDiagnosticSnapshot(f.hub.db.raw.name);
     try {
@@ -356,28 +356,30 @@ describe("authoritative hub move receipts", () => {
     } finally { global?.close(); }
   }
 
-  it.each([["relocated", source], ["undone", destination]] as const)(
-    "accepts a real %s stopped relocation as settled", async (disposition, drainedPeer) => {
-      const f = await stoppedRelocateFixture();
-      if (disposition === "undone") {
-        f.faultAtCommit("before");
-        expect(await f.relocate()).toMatchObject({ ok: false, step: "commit-home", home: { state: "moving" } });
-      }
-      const reply = await f.relocate(disposition === "undone" ? source : destination);
-      if (!reply.ok) throw new Error(`Stopped move did not settle: ${reply.step}`);
-      expect(reply.value).toMatchObject({ disposition, home: { state: "stopped", epoch: 10 } });
-      readStoppedMove(f, snapshots => {
-        expect(readAuthoritativeHubMoveReceipt(snapshots, mac, reply.value.moveId!)).toEqual({
-          hubMachineId: mac, operationId: reply.value.moveId, disposition, settledHome: reply.value.home,
-          sourceMachineId: source, destinationMachineId: destination, sourceEpoch: 8,
-          planDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
-        });
-        expect(inspectRebindEvidence({ snapshots, oldMachineId: drainedPeer, hubMachineId: mac, scope: "hub" })).toEqual(clear);
+  it.each(["relocated", "undone"] as const)("accepts a real %s stopped relocation as settled", async disposition => {
+    const f = await contextRelocateFixture({ stopped: true });
+    const undo = disposition === "undone";
+    if (undo) {
+      f.faultAtCommit("before");
+      expect(await f.relocate()).toMatchObject({ ok: false, step: "commit-home", home: { state: "moving" } });
+    } else {
+      expect(await f.relocate()).toMatchObject({ ok: true, value: { home: { machineId: destination, state: "stopped", epoch: 4 } } });
+    }
+    const reply = await f.relocate(mac);
+    if (!reply.ok) throw new Error(JSON.stringify(reply));
+    expect(reply.value).toMatchObject({ disposition, home: { state: "stopped", machineId: mac, epoch: undo ? 4 : 6 } });
+    readStoppedMove(f, snapshots => {
+      expect(readAuthoritativeHubMoveReceipt(snapshots, mac, reply.value.moveId!)).toEqual({
+        hubMachineId: mac, operationId: reply.value.moveId, disposition, settledHome: reply.value.home,
+        sourceMachineId: undo ? mac : destination, destinationMachineId: undo ? destination : mac, sourceEpoch: undo ? 2 : 4,
+        planDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
       });
+      expect(inspectRebindEvidence({ snapshots, oldMachineId: destination, hubMachineId: mac, scope: "hub" })).toEqual(clear);
     });
+  });
 
   it("blocks a real unfinished stopped relocation without a result or done action", async () => {
-    const f = await stoppedRelocateFixture();
+    const f = await contextRelocateFixture({ stopped: true });
     // The home can commit before the terminal checkpoint is written.
     const writer = openDb(join(f.hub.root, "roam", "journal.db"), { fileMustExist: true });
     try {
@@ -387,14 +389,14 @@ describe("authoritative hub move receipts", () => {
     } finally { writer.close(); }
     expect(await f.relocate()).toMatchObject({ ok: false, step: "commit-home" });
     const home = await f.runtime.homes.read(stoppedSessionId);
-    expect(home).toMatchObject({ state: "stopped", epoch: 10 });
+    expect(home).toMatchObject({ state: "stopped", machineId: destination, epoch: 4 });
     readStoppedMove(f, snapshots => {
       expect(snapshots.journal?.prepare("SELECT result_json FROM roam_operations WHERE operation_id=?").get(home!.moveId!))
         .toEqual({ result_json: null });
       expect(snapshots.journal?.prepare("SELECT 1 FROM roam_operation_actions WHERE operation_id=? AND action='done'").get(home!.moveId!))
         .toBeUndefined();
       expect(readAuthoritativeHubMoveReceipt(snapshots, mac, home!.moveId!)).toBeNull();
-      expect(inspectRebindEvidence({ snapshots, oldMachineId: source, hubMachineId: mac, scope: "hub" })).toEqual(inFlight);
+      expect(inspectRebindEvidence({ snapshots, oldMachineId: destination, hubMachineId: mac, scope: "hub" })).toEqual(inFlight);
     });
   });
 

@@ -7,3 +7,17 @@ export interface StoreCut {
   streamId: string;
   through: number;
 }
+
+/** Authorizes only the pinned store exchange for one moving home. */
+export interface MoveSyncFence {
+  hubMachineId: MachineId;
+  moveId: import("./relocate/types").RelocateId;
+  movingEpoch: number;
+}
+export interface MoveTransportScope extends MoveSyncFence {
+  storeKey?: StoreKey;
+}
+export interface MoveSyncOptions {
+  fence: MoveSyncFence;
+  beforeAccept?: () => void;
+}

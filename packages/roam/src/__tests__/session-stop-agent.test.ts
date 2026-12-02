@@ -101,7 +101,7 @@ function fixture(provenance: "placement" | "membership" | "none" = "placement") 
   vi.spyOn(hc, "observeCoreIdentity").mockImplementation(async () => { launches++; throw new Error("Unexpected launch"); });
   const gitRun = vi.fn(async () => { throw new Error("The checkout cannot be opened"); });
   const unused = async () => { throw new Error("Unexpected transport method"); };
-  const peer: Peer = { machineId: box, alias: "peer", node: "peer", pi: "pi", cli: "spider", core: "core", globalRoot: replica.root };
+  const peer: Peer = { machineId: box, alias: "peer.invalid", node: "node", pi: "pi", cli: "spider", core: "core", globalRoot: replica.root };
   let replyBytes = (_request: RelocateAgentRequest, reply: Buffer): Buffer => reply;
   const transport: Transport = {
     bootstrapProbe: unused, run: unused, write: unused,
@@ -279,7 +279,7 @@ it("reads the boot and reports missing or different homes without confirming the
   expect(f.gitRun).not.toHaveBeenCalled();
 });
 
-it("reads back the exact stopped home after a separate store failure, without relaxing relocation", async () => {
+it("reads back the exact stopped home despite a worktree failure, and publishes only global for relocation", async () => {
   const f = fixture(); await f.importHome();
   const sync = vi.spyOn(f.macRuntime.options.sync, "sync").mockResolvedValue([
     { code: 1, reason: "worktree refused", operationId: "worktree", home: null, epoch: null, repairCommand: null, value: null },
@@ -289,8 +289,16 @@ it("reads back the exact stopped home after a separate store failure, without re
   expect(sync).toHaveBeenCalledExactlyOnceWith(box);
   expect(f.calls.at(-1)).toMatchObject({ kind: "home", sessionId: id });
   expect(await stop.publishStopped({ ...stopped, updatedAt: 9 }, box)).toMatchObject({ ok: false, refusal: { code: "sync-failed" } });
+  const global = vi.spyOn(f.macRuntime.options.sync, "syncGlobal");
+  sync.mockClear();
+  const move = f.macRuntime.adapters.ports;
+  expect(await move.publishHome(stopped, box)).toEqual({ ok: true, value: undefined });
+  expect(global).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ machineId: box }));
+  expect(sync).not.toHaveBeenCalled();
+  expect(await move.publishHome({ ...stopped, updatedAt: 9 }, box)).toMatchObject({ ok: false, refusal: { code: "sync-failed" } });
   const reads = f.calls.length;
-  expect(await f.macRuntime.adapters.ports.publishHome(stopped, box)).toMatchObject({ ok: false, refusal: { code: "sync-failed" } });
+  global.mockRejectedValue(new Error("global store failed"));
+  expect(await move.publishHome(stopped, box)).toMatchObject({ ok: false, refusal: { code: "sync-failed" } });
   expect(f.calls).toHaveLength(reads);
   sync.mockRejectedValue(new Error("unrelated store failed after global import"));
   expect(await stop.publishStopped(stopped, box)).toEqual({ ok: true, value: undefined });

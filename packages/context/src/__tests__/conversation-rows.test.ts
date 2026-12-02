@@ -283,7 +283,7 @@ it.each([
   `tool --externalapp-key=${hiddenValue}`,
   `docker login -u me -p ${hiddenValue} registry.example.com`,
   `az login --service-principal -u app -p ${hiddenValue} --tenant t`,
-  `sshpass -p ${hiddenValue} ssh me@h`,
+  `sshpass -p ${hiddenValue} ssh me@h.invalid`,
 ])("redacts a credential flag in text and tool calls: %s", input => {
   for (const stored of [userText(input), toolText(input)]) expectHidden(stored, hiddenValue);
 });

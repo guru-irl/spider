@@ -14,7 +14,10 @@ export default function (pi: ExtensionAPI): void {
   mkdirSync(directory, { recursive: true });
   const log = join(directory, `${process.pid}.jsonl`), socketPath = join(directory, `${process.pid}.s`);
   let latest: ExtensionContext | undefined; let server: Server | undefined;
-  const record = (type: string, fields: Record<string, unknown> = {}) => appendFileSync(log, JSON.stringify({ at: Date.now(), pid: process.pid, type, ...fields }) + '\n');
+  // seq numbers this process's records from 1, so it orders them exactly. at is wall-clock milliseconds, and
+  // events on either side of a phase boundary can share one.
+  let seq = 0;
+  const record = (type: string, fields: Record<string, unknown> = {}) => appendFileSync(log, JSON.stringify({ at: Date.now(), seq: ++seq, pid: process.pid, type, ...fields }) + '\n');
   const session = (ctx: ExtensionContext) => { latest = ctx; return { sessionId: ctx.sessionManager.getSessionId(), sessionFile: ctx.sessionManager.getSessionFile() ?? null }; };
   const serve = () => {
     if (server) return;

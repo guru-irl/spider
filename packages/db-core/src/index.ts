@@ -6,6 +6,7 @@ export { appendPrivateWorktreeLog, assertOwnedDirectoryChain, ensurePrivateWorkt
 export type { Scope } from "./paths";
 export { migrate, SCHEMA_VERSION } from "./migrate";
 export { validateRoamLayout, repairTodoSequenceIndex } from "./roam/layout";
+export { readRoamMachineRole, writeRoamMachineRole, type RoamMachineRoleRecord } from "./roam/machine-role";
 export { sanitizeQuery, sanitizeTrigramQuery, STOPWORDS } from "./fts-query";
 export { GLOBAL_SCHEMA, REPO_SCHEMA, WORKTREE_SCHEMA } from "./schema";
 export {

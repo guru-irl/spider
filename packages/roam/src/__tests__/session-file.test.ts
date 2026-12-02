@@ -12,7 +12,7 @@ import { openJournal } from "../journal";
 import { DEFAULT_LIMITS } from "../contracts";
 import { stageArtifact } from "../artifacts";
 import { openOutgoingStaging } from "../staging";
-import { arrivalNoteBytes, finalizeArrivalNote, inspectSession, installSession, stageSession, verifyFrozenSession } from "../session-file";
+import { arrivalNoteBytes, checkArrivalNote as checkArrival, finalizeArrivalNote, inspectSession, installSession, SessionNoteError, stageSession, verifyFrozenSession } from "../session-file";
 
 const fault = vi.hoisted(() => ({ diskFull: false, markerPartial: false, markerWrote: false,
   descriptors: new Map<number, string>(), observe: null as null | ((kind: string, path: string) => void) }));
@@ -602,6 +602,7 @@ it("install rejects a forged history digest even when no destination exists", as
 type ArrivalInput = Parameters<typeof finalizeArrivalNote>[0];
 const finishArrival = finalizeArrivalNote;
 const countArrival = arrivalNoteBytes;
+const noteRefusal = (code: string, retryable = false) => ({ name: "SessionNoteError", code, retryable });
 
 async function arrivalFixture(options: { session?: string; move?: string; epoch?: number; leaf?: string } = {}) {
   const f = fixture("/origin/parent.jsonl");
@@ -653,13 +654,49 @@ it("finalizes exactly one arrival entry after a lost reply", async () => {
   expect(countArrival({ ...f.input, leaf: f.staged.leaf })).toBe(after.length - before.length);
 }, 5000);
 
+it("preflights the installed body without publishing an arrival note", async () => {
+  const f = await arrivalFixture(), before = readFileSync(f.target);
+  await checkArrival(f.input, f.ports);
+  expect(readFileSync(f.target)).toEqual(before);
+  expect(readdirSync(dirname(f.target))).toEqual(["session.jsonl"]);
+  const limits = { ...DEFAULT_LIMITS, sessionBytes: f.staged.size };
+  await expect(checkArrival(f.input, { ...f.ports, limits })).rejects.toMatchObject(noteRefusal("size-limit"));
+  expect(readFileSync(f.target)).toEqual(before);
+}, 5000);
+
+it("preflight refuses an installed legacy segment even when preservation is asserted", async () => {
+  const f = fixture(), source = await inspectSession(f.file, sessionId);
+  const manifest = await stageSession({ source, destinationCwd: f.mappedCwd, destinationParent: null, segment }, join(f.root, "staging"));
+  const file = join(f.root, "destination", "session.jsonl");
+  const ports: SessionInstallPorts = { journal: journal(f.root), withBothLocks, ownership: async () => ({ kind: "absent" }) };
+  await installSession(manifest, file, ports);
+  const before = readFileSync(file);
+  const input: ArrivalInput = { manifest, file, cwd: f.mappedCwd, moveId: segment.moveId,
+    sessionId, epoch: 3, timestamp: stamp, text: "Arrival note" };
+  const error: unknown = await checkArrival(input, { ...ports, preserveBody: true }).catch(error => error);
+  expect(error).toMatchObject(noteRefusal("body-not-preserved"));
+  expect(error).toBeInstanceOf(SessionNoteError);
+  expect(readFileSync(file)).toEqual(before);
+}, 5000);
+
+it("arrival requires preserveBody before taking the session locks", async () => {
+  const f = await arrivalFixture(), before = readFileSync(f.target);
+  for (const operation of [checkArrival, finishArrival]) {
+    await expect(operation(f.input, { ...f.ports, preserveBody: false })).rejects.toMatchObject(noteRefusal("body-not-preserved"));
+  }
+  expect(f.locks.events).toEqual([]);
+  expect(readFileSync(f.target)).toEqual(before);
+}, 5000);
+
 it("rejects divergent installed bytes before finalizing an arrival", async () => {
   const f = await arrivalFixture();
   const before = readFileSync(f.target, "utf8");
   const divergent = before.replace('"content":"root"', '"content":"ROOT"');
   expect(divergent).not.toBe(before);
   writeFileSync(f.target, divergent);
-  await expect(finishArrival(f.input, f.ports)).rejects.toThrow();
+  for (const operation of [checkArrival, finishArrival]) {
+    await expect(operation(f.input, f.ports)).rejects.toMatchObject(noteRefusal("transcript-conflict"));
+  }
   expect(readFileSync(f.target, "utf8")).toBe(divergent);
 }, 5000);
 
@@ -678,7 +715,7 @@ it("rejects an unrelated entry with the same arrival identity", async () => {
   // Even a frozen input that already contains the identity cannot reuse it.
   const prior = await inspectSession(f.target, sessionId, f.staged.leaf);
   const conflicting = { ...f.input, manifest: { ...prior, artifactId: f.input.moveId } };
-  await expect(finishArrival(conflicting, f.ports)).rejects.toThrow();
+  await expect(finishArrival(conflicting, f.ports)).rejects.toMatchObject(noteRefusal("transcript-conflict"));
   expect(readFileSync(f.target)).toEqual(changed);
 }, 5000);
 
@@ -687,7 +724,7 @@ it("budgets the serialized arrival bytes at the exact session limit", async () =
   const noteBytes = countArrival({ ...f.input, leaf: f.staged.leaf });
   const limits = { ...DEFAULT_LIMITS, sessionBytes: before.length + noteBytes - 1 }, writes: string[] = [];
   fault.observe = (kind, path) => { if (kind === "write" && path.startsWith(dirname(f.target) + sep)) writes.push(path); };
-  await expect(finishArrival(f.input, { ...f.ports, limits })).rejects.toThrow();
+  await expect(finishArrival(f.input, { ...f.ports, limits })).rejects.toMatchObject(noteRefusal("size-limit"));
   expect(writes).toEqual([]);
   expect(readFileSync(f.target)).toEqual(before);
   fault.observe = null;
@@ -748,7 +785,8 @@ it("keeps installed bytes when arrival publication is interrupted", async () => 
       throw new Error("interrupted arrival write");
     }
   };
-  await expect(finishArrival(f.input, f.ports)).rejects.toThrow("interrupted arrival write");
+  await expect(finishArrival(f.input, f.ports)).rejects.toMatchObject({ ...noteRefusal("io", true),
+    cause: { message: "interrupted arrival write" } });
   fault.observe = null;
   expect(writes).toBe(2);
   expect(readFileSync(f.target)).toEqual(before);
@@ -762,7 +800,7 @@ it("keeps installed bytes when arrival publication is interrupted", async () => 
 it("does not recreate a missing arrival directory", async () => {
   const f = await arrivalFixture(), directory = dirname(f.target);
   rmSync(directory, { recursive: true });
-  await expect(finishArrival(f.input, f.ports)).rejects.toThrow();
+  await expect(finishArrival(f.input, f.ports)).rejects.toMatchObject(noteRefusal("unsafe-destination"));
   expect(existsSync(directory)).toBe(false);
 }, 5000);
 
@@ -780,7 +818,7 @@ it("recovers an arrival interrupted after the atomic rename", async () => {
     expect(f.locks.held()).toBe(true);
     return { kind: "absent" };
   } };
-  await expect(finishArrival(f.input, ports)).rejects.toThrow("lost arrival reply");
+  await expect(finishArrival(f.input, ports)).rejects.toMatchObject({ ...noteRefusal("io", true), cause: { message: "lost arrival reply" } });
   fault.observe = null;
   await finishArrival(f.input, ports);
   const notes = lines(f.target).slice(1).map(text => JSON.parse(text))
@@ -792,7 +830,7 @@ it("recovers an arrival interrupted after the atomic rename", async () => {
 it.skipIf(process.platform === "win32")("refuses an arrival in an exposed session directory", async () => {
   const f = await arrivalFixture(), before = readFileSync(f.target), directory = dirname(f.target);
   chmodSync(directory, 0o777);
-  await expect(finishArrival(f.input, f.ports)).rejects.toThrow();
+  await expect(finishArrival(f.input, f.ports)).rejects.toMatchObject(noteRefusal("unsafe-destination"));
   expect(readFileSync(f.target)).toEqual(before);
   expect(lstatSync(directory).mode & 0o777).toBe(0o777);
 }, 5000);
@@ -806,7 +844,7 @@ it("refuses an arrival when its target changes before publication", async () => 
     if (++checks === 2) writeFileSync(f.target, divergent);
     return { kind: "absent" };
   } };
-  await expect(finishArrival(f.input, ports)).rejects.toThrow();
+  await expect(finishArrival(f.input, ports)).rejects.toMatchObject(noteRefusal("transcript-conflict"));
   expect(checks).toBe(2);
   expect(readFileSync(f.target, "utf8")).toBe(divergent);
 }, 5000);
@@ -817,20 +855,31 @@ it("refuses an arrival with an unsafe target or inconsistent identity", async ()
     { ...f.input, cwd: f.cwd },
     { ...f.input, sessionId: "another-session" },
     { ...f.input, moveId: "another-move" },
+    { ...f.input, moveId: "not/an-artifact", manifest: { ...f.staged, artifactId: "not/an-artifact" } },
     { ...f.input, epoch: 0 },
-    { ...f.input, manifest: { ...f.staged, leaf: "missing" } },
   ]) {
-    await expect(finishArrival(input, f.ports)).rejects.toThrow();
+    await expect(finishArrival(input, f.ports)).rejects.toMatchObject(noteRefusal("invalid-input"));
     expect(readFileSync(f.target)).toEqual(before);
   }
-  await expect(finishArrival(f.input, { ...f.ports, ownership: async () => ({ kind: "uncertain" }) })).rejects.toThrow();
+  await expect(finishArrival({ ...f.input, manifest: { ...f.staged, leaf: "missing" } }, f.ports))
+    .rejects.toMatchObject(noteRefusal("transcript-conflict"));
+  await expect(finishArrival(f.input, { ...f.ports, ownership: async () => ({ kind: "uncertain" }) }))
+    .rejects.toMatchObject(noteRefusal("owner-not-absent", true));
   expect(readFileSync(f.target)).toEqual(before);
   const unrelated = join(f.root, "unrelated-arrival");
   writeFileSync(unrelated, "leave this alone");
   rmSync(f.target); symlinkSync(unrelated, f.target);
-  await expect(finishArrival(f.input, f.ports)).rejects.toThrow();
+  await expect(finishArrival(f.input, f.ports)).rejects.toMatchObject(noteRefusal("unsafe-destination"));
   expect(readFileSync(unrelated, "utf8")).toBe("leave this alone");
   expect(lstatSync(f.target).isSymbolicLink()).toBe(true);
+}, 5000);
+
+it("arrival preflight reports a retryable lock refusal", async () => {
+  const f = await arrivalFixture(), before = readFileSync(f.target);
+  await expect(checkArrival(f.input, { ...f.ports, withBothLocks: async () => { throw new Error("lock unavailable"); } }))
+    .rejects.toMatchObject(noteRefusal("lock-unavailable", true));
+  expect(readFileSync(f.target)).toEqual(before);
+  await checkArrival(f.input, f.ports);
 }, 5000);
 
 it("atomic install refuses symlink or disk-full", async () => {

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Gurupungav Narayanan
 import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync } from 'node:fs';
-import { copyFile, mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, readdir, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect } from 'vitest';
@@ -10,6 +10,7 @@ import { migrate, openDb } from '@spider/db-core';
 import { createExportPolicy } from '@spider/db-core/roam/event-policy';
 import { exportBatch } from '@spider/db-core/roam/export';
 import { writeLocal } from '@spider/db-core/roam/local-state';
+import { writeRoamMachineRole } from '@spider/db-core/roam/machine-role';
 import { mapWorkspace } from '@spider/db-core/roam/repo-map';
 import { seedSession } from '@spider/db-core/roam/seed';
 import { requestV0Broker } from '@spider/intercom/broker/roam-v0-client';
@@ -19,12 +20,13 @@ import { createHomeStore } from '@spider/roam/relocate/home';
 import type { RelocateHome, RelocateId, RunningHome, SessionId, SessionPlacement } from '@spider/roam/relocate/types';
 import { readLocalIdentity } from '@spider/roam/runtime';
 import { createStorePort } from '@spider/roam/stores';
-import { stageRoamDestination } from './roam-destination.js';
+import { mark, text, tool } from './child-scripts.js';
+import { associateNativeFixtureFolder, associatePrivateFixtureFolder, stageRoamDestination, type FixtureStores } from './roam-destination.js';
 import ciStories from '../controls/ci-stories.json' with { type: 'json' };
 import { assertSocketPath, checkoutRoot, HarnessError, scratchRoot } from '../harness/environment.js';
 import { verifyPackedRoot, type PackedBuild } from '../harness/pack.js';
 import { realHcBinary, runHc, type HcResult } from '../harness/hc.js';
-import type { RpcDriver } from '../harness/pi.js';
+import { writeScript, type RpcDriver } from '../harness/pi.js';
 import { spawnOwned, type OwnedProcess } from '../harness/processes.js';
 import { identityOf } from '../harness/resources.js';
 import type { InvokeResult, Suite } from '../harness/suite.js';
@@ -41,7 +43,7 @@ const TARGET_ALIAS = 'target.invalid';
 const quote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
 
 export interface V0FixtureCore { side: string; namespace: string; socket: string; env: Record<string, string>; coreId: string; pid: number }
-export interface V0FixtureMachine { machineId: string; alias: string; core: V0FixtureCore; root: string; agent: string; cli: string; env: Record<string, string> }
+export interface V0FixtureMachine { machineId: string; alias: string; core: V0FixtureCore; root: string; agent: string; cli: string; env: Record<string, string>; legacyPlacement: boolean }
 export interface RelayEndpoint { id: string; machineId: string; alias: string; pi: RpcDriver; root: string; agent: string; file: string }
 
 export async function previousIntercomBuild(suite: Suite, directory: string = join(scratchRoot(), 'compat-intercom')): Promise<PackedBuild> {
@@ -129,7 +131,7 @@ export async function stageMachine(suite: Suite, core: V0FixtureCore, machineId:
   const env = { ...suite.env, ...core.env, HC_SESSION: core.namespace, HC_SOCKET: core.socket,
     HOME: core.env.HOME, PI_CODING_AGENT_DIR: staged.agent, PI_CODING_AGENT_SESSION_DIR: join(staged.agent, 'sessions'),
     SPIDER_GLOBAL_ROOT: root, SPIDER_ROAM_PI: suite.pi.launcher };
-  return { machineId, alias, core, root, agent: staged.agent, cli: staged.cli, env };
+  return { machineId, alias, core, root, agent: staged.agent, cli: staged.cli, env, legacyPlacement: packed.root !== suite.packed.root };
 }
 
 export async function configureMachine(suite: Suite, machine: V0FixtureMachine, role: 'hub' | 'box', hubMachineId: string): Promise<void> {
@@ -145,12 +147,13 @@ export async function configureMachine(suite: Suite, machine: V0FixtureMachine, 
   try {
     migrate(db, 'global', { machineId: machine.machineId, globalRoot: machine.root });
     db.prepare("UPDATE roam_meta SET store_key='global' WHERE id=1").run();
+    writeRoamMachineRole(db, { version: 1, role, machineId: machine.machineId, hubMachineId });
   } finally { db.close(); }
 }
 
 export async function stageV0Homes(suite: Suite, label: string, hub: V0FixtureMachine,
   machines: readonly V0FixtureMachine[], sessionMachines: readonly V0FixtureMachine[]): Promise<{
-    ids: SessionId[]; homes: RunningHome[]; files: string[]; cwds: string[]; placements: SessionPlacement[];
+    ids: SessionId[]; homes: RunningHome[]; files: string[]; cwds: string[]; placements: SessionPlacement[]; stores: (FixtureStores | undefined)[];
   }> {
   const ids = sessionMachines.map(() => randomUUID() as SessionId);
   const homes: RunningHome[] = [];
@@ -174,21 +177,33 @@ export async function stageV0Homes(suite: Suite, label: string, hub: V0FixtureMa
       for (const home of homes) insert.run(home.sessionId, home.machineId, home.epoch, home.moveId, home.updatedAt, home.state, home.destination);
     } finally { db.close(); }
   }
-  const files: string[] = [], cwds: string[] = [], placements: SessionPlacement[] = [];
+  const files: string[] = [], cwds: string[] = [], placements: SessionPlacement[] = [], stores: (FixtureStores | undefined)[] = [];
   for (const [index, machine] of sessionMachines.entries()) {
-    const cwd = await suite.project(`${label}-${index}`), file = suite.ownPath(join(machine.agent, 'sessions', `${ids[index]}.jsonl`));
+    const logicalPath = [`${label}-${index}`] as const;
+    // The pinned compatibility package predates linked placements and store locators.
+    const cwd = machine.legacyPlacement ? await suite.project(logicalPath[0]) : suite.ownPath(join(machine.env.HOME, ...logicalPath));
+    const file = suite.ownPath(join(machine.agent, 'sessions', `${ids[index]}.jsonl`));
+    if (!machine.legacyPlacement) await mkdir(cwd, { mode: 0o700 });
     await writeFile(file, [
       { type: 'session', version: 3, id: ids[index], cwd, timestamp: '2026-01-01T00:00:00Z' },
       { type: 'message', id: 'seed', parentId: null, timestamp: '2026-01-01T00:00:00Z', message: { role: 'user', content: 'fixture history', timestamp: 1 } },
     ].map(row => JSON.stringify(row)).join('\n') + '\n', { mode: 0o600 });
     const repoKey = randomUUID(), workspaceId = randomUUID();
     const worktree = `worktree:${repoKey}:${workspaceId}` as const;
-    const placement: SessionPlacement = { sessionId: ids[index], machineId: machine.machineId, historyMachine: hub.machineId,
-      repoKey, workspaceId, repository: cwd, cwd, file, stores: ['global', worktree] };
+    const { dev, ino } = lstatSync(cwd, { bigint: true });
+    const endpoint = { sessionId: ids[index], machineId: machine.machineId, historyMachine: hub.machineId, cwd, file };
+    const placement: SessionPlacement = machine.legacyPlacement
+      ? { ...endpoint, repoKey, workspaceId, repository: cwd, stores: ['global', worktree] }
+      : { ...endpoint, version: 1, logicalPath, stores: [worktree, `repo:${repoKey}`],
+          nativeOrigin: machine === hub ? { machineId: hub.machineId, folder: { path: cwd, dev: String(dev), ino: String(ino) }, file } : null };
     const db = openDb(join(machine.root, 'spider.db'));
     try {
       // Seed the hub history and import it into each box before Pi claims its home.
-      const incoming = createStorePort(readLocalIdentity(machine.root), db, { unmappedWorktree: worktree });
+      stores.push(placement.version !== 1 ? undefined : machine === hub
+        ? await associateNativeFixtureFolder(db, machine.machineId, cwd, placement.stores, suite.ownPath(join(machine.root, 'native-stores', logicalPath[0])))
+        : associatePrivateFixtureFolder(db, machine.machineId, cwd, placement.stores));
+      const incoming = createStorePort(readLocalIdentity(machine.root), db,
+        placement.version !== 1 ? { unmappedWorktree: worktree } : {});
       try {
         if (machine === hub) {
           const { db: source } = incoming.openStore(worktree);
@@ -209,12 +224,12 @@ export async function stageV0Homes(suite: Suite, label: string, hub: V0FixtureMa
           } finally { source.close(); }
         }
       } finally { incoming.close(); }
-      await mapWorkspace(db, { repoKey, workspaceId, path: cwd });
+      if (placement.version !== 1) await mapWorkspace(db, { repoKey, workspaceId, path: cwd });
       writeLocal(db, 'relocate-managed', ids[index], placement);
     } finally { db.close(); }
     files.push(file); cwds.push(cwd); placements.push(placement);
   }
-  return { ids, homes, files, cwds, placements };
+  return { ids, homes, files, cwds, placements, stores };
 }
 
 export async function observeV0Homes(hub: V0FixtureMachine, machines: readonly V0FixtureMachine[], ids: readonly SessionId[],
@@ -246,13 +261,41 @@ export async function startFixtureBroker(suite: Suite, env: Record<string, strin
 }
 
 export async function launchFixturePi(suite: Suite, env: Record<string, string>, cwd: string, file: string,
-  name: string, id: string, label: string, sessions: RpcDriver[]): Promise<RpcDriver> {
-  const driver = await suite.launchPi({ mode: 'rpc', cwd, args: ['--session', file, '--name', name], extraEnv: env, label });
+  name: string, id: string, label: string, sessions: RpcDriver[], stores?: FixtureStores): Promise<RpcDriver> {
+  const launchEnv = { ...env, GIT_CEILING_DIRECTORIES: suite.root };
+  const driver = await suite.launchPi({ mode: 'rpc', cwd, args: ['--session', file, '--name', name], extraEnv: launchEnv, label });
   if (driver.mode !== 'rpc') throw new Error('RPC driver required');
   sessions.push(driver);
   const started = await driver.waitEvent('session_start', () => true, deadline(30_000));
   expect(started.sessionId).toBe(id);
   expect(started.sessionFile).toBe(file);
+  if (!stores) return driver;
+  const marker = 'linked-store-probe';
+  const todo = `Project proof for ${id}`, memory = `Repo proof for ${id}`;
+  await writeScript(suite.pi.scriptPath, { story: suite.story, scripts: { [marker]: [
+    tool('linked-project', { action: 'todo', op: 'add', text: todo }),
+    tool('linked-repo', { action: 'remember', scope: 'repo', category: 'convention', content: memory,
+      justification: 'Keep this example convention with the fixture repo for its future agents.' }),
+    text('Linked store probe complete'),
+  ] } });
+  const settled = await driver.prompt(mark(marker));
+  const events = await driver.events();
+  await suite.evidence(`${label}-stores.json`, { cwd, stores, settled, events });
+  expect(settled.type, `linked store probe for ${label}`).toBe('agent_settled');
+  for (const callId of ['linked-project', 'linked-repo']) {
+    expect(events).toContainEqual(expect.objectContaining({ type: 'tool_execution_end', toolCallId: callId, isError: false }));
+  }
+  const catalog = openDb(join(env.SPIDER_GLOBAL_ROOT, 'spider.db'), { fileMustExist: true });
+  try {
+    expect(catalog.prepare('SELECT db_path FROM projects WHERE real_path=?').pluck().all(cwd),
+      'the packaged Pi registered the exact linked project DB').toEqual([stores.project]);
+  } finally { catalog.close(); }
+  const project = openDb(stores.project, { fileMustExist: true }), repo = openDb(stores.repo, { fileMustExist: true });
+  try {
+    expect(project.prepare('SELECT text FROM todos WHERE session_id=? AND text=?').pluck().get(id, todo)).toBe(todo);
+    expect(repo.prepare('SELECT content FROM memory WHERE content=?').pluck().get(memory)).toBe(memory);
+  } finally { project.close(); repo.close(); }
+  expect(await readdir(cwd)).toEqual([]);
   return driver;
 }
 
@@ -354,7 +397,7 @@ export async function relayFixture(suite: Suite, options: { secondRelay?: boolea
     const routes = { relays: relayLists, sender: senderList, identityReads, configs };
     await suite.evidence('R19-routes.json', routes);
 
-    const { ids, homes, files, cwds, placements } = await stageV0Homes(suite, 'relay', relayMachine, machines, sessionMachines);
+    const { ids, homes, files, cwds, placements, stores } = await stageV0Homes(suite, 'relay', relayMachine, machines, sessionMachines);
     await suite.evidence('R19-homes.json', { homes, placements });
 
     const endpoints: RelayEndpoint[] = [];
@@ -363,7 +406,7 @@ export async function relayFixture(suite: Suite, options: { secondRelay?: boolea
       logs.push({ path: join(suite.root, `${brokerLabel}.log`), evidence: `${brokerLabel}.log` });
       await startFixtureBroker(suite, machine.env, machine.agent, brokerLabel, brokers, packed.intercomBroker);
       const pi = await launchFixturePi(suite, machine.env, cwds[index], files[index], index === 0 ? 'relay-sender' : 'relay-target',
-        ids[index], `R19-pi-${index}`, sessions);
+        ids[index], `R19-pi-${index}`, sessions, stores[index]);
       endpoints.push({ id: ids[index], machineId: machine.machineId, alias: machine.alias, pi, root: machine.root, agent: machine.agent, file: files[index] });
     }
     const live = await observeV0Endpoints(endpoints, homes);

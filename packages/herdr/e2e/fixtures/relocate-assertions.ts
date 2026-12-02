@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
+import { readdir, readlink } from 'node:fs/promises';
 import { statSync } from 'node:fs';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { expect } from 'vitest';
@@ -62,4 +63,15 @@ export async function waitForReplicatedHome(read: () => HomeRow | null, home: Ho
   expect(row).toEqual(home);
   if (!row) throw new Error('replicated home is missing');
   return row;
+}
+
+/** Observe the SQLite file held by the packaged process, not a harness-side path calculation. */
+export async function assertPiProjectStore(pid: number, expected: string): Promise<void> {
+  const dir = `/proc/${pid}/fd`;
+  const targets = await Promise.all((await readdir(dir)).map(name => readlink(`${dir}/${name}`).catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+    return undefined; // A transient descriptor closed during enumeration.
+  })));
+  const databases = [...new Set(targets.filter(path => path?.endsWith('.db')))];
+  expect(databases, `Pi PID ${pid} has the exact linked project DB open`).toContain(expected);
 }

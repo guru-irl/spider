@@ -686,10 +686,13 @@ describe("v0 local runtime",()=>{
   const stopping=new Promise<void>(done=>entered=done),gate=new Promise<void>(done=>release=done);
   f.io.writerBlockers=async()=>{entered();await gate;return [];};
   const installer=createLocalRuntime(f.options,f.io),supervisor=createLocalRuntime(f.options,f.io);
-  const stop=supervisor.stop(id);await stopping;
+  const stop=supervisor.stop(id); await stopping;
+  // The committed running home can reach the replica while the old Stop
+  // already holds its state lock. Activation must follow that Stop's work.
+  f.setHome(f.home);
   const activate=installer.activate(f.home,placement);
-  // Keep native stop pending while the competing actor completes its lock I/O.
-  await new Promise<void>(done=>setTimeout(done,100));release();
+  try { expect(worktree.db.prepare("SELECT epoch,state FROM roam_sessions WHERE session_id=?").get(id)).toEqual({epoch:1,state:"frozen"}); }
+  finally { release(); await Promise.all([stop,activate]); }
   expect(await stop).toEqual({ok:true,value:undefined});expect(await activate).toEqual({ok:true,value:undefined});
   expect(worktree.db.prepare("SELECT epoch,state FROM roam_sessions WHERE session_id=?").get(id)).toEqual({epoch:3,state:"active"});
   expect(f.launches).toHaveLength(0);
@@ -713,10 +716,11 @@ describe("v0 local runtime",()=>{
    vi.useRealTimers(); release(); await started;
   }
  });
- it("preparatory activation never launches pi",async()=>{
+ it("a destination cannot activate from a moving predecessor",async()=>{
   const f=runtimeFixture(),local=createLocalRuntime(f.options,f.io);
   f.setHome({...f.home,machineId:hub,epoch:2,state:"moving",destination:box} as unknown as RunningHome);
-  expect(await local.activate(f.home,f.placement)).toEqual({ok:true,value:undefined});expect(f.launches).toHaveLength(0);
+  expect(await local.activate(f.home,f.placement)).toMatchObject({ok:false,refusal:{code:"home-conflict"}});
+  expect(f.launches).toHaveLength(0);
   expect((await local.start(f.home,f.placement)).ok).toBe(false);
   expect((await local.activate({...f.home,epoch:4},f.placement)).ok).toBe(false);
  });

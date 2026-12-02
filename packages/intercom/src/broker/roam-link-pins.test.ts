@@ -32,7 +32,7 @@ const db = openDb(join(root, "spider.db"));
 const sockets: net.Socket[] = [];
 let broker: ReturnType<typeof startTestBroker>;
 
-function connection(dir = agentDir): { socket: net.Socket; send(value: unknown): void; take(type: string): Promise<Record<string, unknown>> } {
+function connection(dir = agentDir): { socket: net.Socket; send(value: unknown): void; take(...types: string[]): Promise<Record<string, unknown>> } {
   const socket = net.connect(join(dir, "intercom", "broker.sock"));
   sockets.push(socket);
   const frames: Record<string, unknown>[] = [];
@@ -41,10 +41,10 @@ function connection(dir = agentDir): { socket: net.Socket; send(value: unknown):
   return {
     socket,
     send(value) { writeMessage(socket, value); },
-    async take(type) {
+    async take(...types) {
       return vi.waitFor(() => {
-        const index = frames.findIndex(frame => frame.type === type);
-        if (index < 0) throw new Error(`Missing broker frame: ${type}`);
+        const index = frames.findIndex(frame => typeof frame.type === "string" && types.includes(frame.type));
+        if (index < 0) throw new Error(`Missing broker frame: ${types.join(" or ")}`);
         return frames.splice(index, 1)[0];
       }, { timeout: 3000, interval: 5 });
     },
@@ -648,4 +648,40 @@ it("returns ordered byte-bounded pages with an exclusive cursor and rejects inva
     .toMatchObject({ kind: "refused", code: "invalid" });
   const tooSmall = await request({ kind: "rosterPage", scopeId: SCOPE, maxBytes: 256 });
   expect(tooSmall).toMatchObject({ kind: "page", rows: [], complete: false, nextCursor: null });
+});
+
+
+it.each([true, false])("refuses broker-only negotiated ask metadata from a session socket (%s)", async linkAsk => {
+  const sender = await register("marker-sender");
+  await register("marker-recipient");
+  sender.send({ type: "send", to: "live-marker-recipient", message: {
+    id: "local-ask", timestamp: 1, content: { text: "not a negotiated ask" }, expectsReply: true, remainingMs: 1000, linkAsk,
+  } });
+  expect(await sender.take("delivery_failed", "delivered")).toMatchObject({ code: "E_INVALID_MESSAGE" });
+});
+
+it("routes only production client registrations with the host flag", async () => {
+  const { IntercomClient } = await import("./client.js");
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  const previousScope = process.env.PI_INTERCOM_SCOPE_ID;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  process.env.PI_INTERCOM_SCOPE_ID = SCOPE;
+  const optedIn = new IntercomClient(), old = new IntercomClient();
+  try {
+    const registration = { cwd: process.cwd(), model: "fixture", pid: process.pid, startedAt: 1, lastActivity: 1 };
+    await optedIn.connect({ ...registration, name: "Production child", address: { scopeId: SCOPE, sessionId: "production-child" } },
+      "production-runtime-id", { intercomLink: true });
+    await old.connect({ ...registration, name: "Production old", address: { scopeId: SCOPE, sessionId: "production-old" } }, "production-old");
+    expect(await lookup("production-old")).toEqual([]);
+    expect(await lookup("production-runtime-id")).toEqual([]);
+    expect(await lookup("production-child", "different-scope")).toEqual([]);
+    expect(await lookup("production-child")).toEqual([{ sessionId: "production-child", name: "Production child",
+      endpointEpoch: expect.any(String), pin: { kind: "resident" } }]);
+  } finally {
+    await Promise.all([optedIn.disconnect(), old.disconnect()]);
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previous;
+    if (previousScope === undefined) delete process.env.PI_INTERCOM_SCOPE_ID;
+    else process.env.PI_INTERCOM_SCOPE_ID = previousScope;
+  }
 });

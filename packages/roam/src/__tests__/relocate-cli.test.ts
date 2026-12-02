@@ -50,6 +50,20 @@ function fixture(confirmation: string | null = null) {
   const io = { out: (text: string) => out.push(text), err: (text: string) => err.push(text), confirmation: vi.fn(async (prompt: string) => { prompts.push(prompt); return confirmation; }) };
   return { out, err, prompts, services, io };
 }
+it.each([false, true])("tells an already-running first-home session to restart for remote intercom (json=%s)", async json => {
+  const f = fixture();
+  const result = await f.services.relocate({ sessionId: home.sessionId, destinationMachine: box });
+  if (!result.ok) throw new Error("Expected a successful relocation");
+  const running = result.value;
+  if ("stop" in running) throw new Error("Expected a running home");
+  const services = { ...f.services, relocate: async () => ({ ok: true as const,
+    value: { ...running, home: { ...home, epoch: 1 }, disposition: "already-home" as const } }) };
+  expect(await runV0Control({ kind: "relocate", session: home.sessionId, machine: "box-a.invalid" },
+    config, catalog, services, f.io, { json })).toBe(0);
+  const nextStep = json ? JSON.parse(f.out.join("")).value.nextStep : f.out.join("");
+  expect(nextStep).toEqual(expect.stringContaining("restart it before it can receive intercom messages from other machines"));
+});
+
 const syncReply = { code: 0 as const, reason: "Synchronization complete", operationId: "", home: null, epoch: null,
   repairCommand: null, value: { outcomes: [] } };
 const syncFrame = (request: object = {}) => ({ version: 1, kind: "sync", request });

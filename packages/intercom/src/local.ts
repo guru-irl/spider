@@ -1,6 +1,6 @@
 import { isMessage, isSessionInfo, isSessionEndpoint } from "./broker/protocol.js";
 import { getIntercomScopeId } from "./config.js";
-import { INTERCOM_HOST_EVENT, INTERCOM_RESOLVE_EVENT, type IntercomHostRequest, type IntercomResolveRequest } from "./host-api.js";
+import { INTERCOM_HOST_EVENT, INTERCOM_RESOLVE_EVENT, qualifiedLinkSessionId, type IntercomHostRequest, type IntercomResolveRequest, type LinkTargetPlan, type RoamIntercomToolOptions } from "./host-api.js";
 import { FEDERATION_FEATURE, createIntercomDeliveryObserver, receiptReleasesPayload, sessionAddress, sameAddress, resolveSessionTarget as resolveRosterTarget, qualifiedName, type SessionAddress } from "./protocol.js";
 import { defineTool, type ContextEvent, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "crypto";
@@ -10,14 +10,16 @@ import { Text } from "@earendil-works/pi-tui";
 import { coverTranscript } from "@spider/ui";
 import { IntercomClient, type SendResult } from "./broker/client.js";
 import { spawnBrokerIfNeeded } from "./broker/spawn.js";
-import { SessionListOverlay } from "./ui/session-list.js";
+import { formatLinkRoster, SessionListOverlay } from "./ui/session-list.js";
 import { ComposeOverlay, type ComposeResult } from "./ui/compose.js";
 import { InlineMessageComponent } from "./ui/inline-message.js";
 import { intercomTerminalText } from "./terminal-text.js";
 import { getAskTimeoutMs, loadConfig, type IntercomConfig } from "./config.js";
 import { EXTENSION_BUS_FEATURE } from "./types.js";
 import type { Attachment, BrokerMessage, LocalSessionInfo, Message, MessageControl, MessageReceipt, MessageReceiptStatus, SessionInfo, SessionRegistration } from "./types.js";
-import { v0TextFits, V0_ASK_MAX_MS, V0_TEXT_BYTES, type V0Code, type V0RouteDetails, type V0RouteResult, type V0Text, type V0ToolOptions } from "./roam-v0.js";
+import { v0TextFits, V0_ASK_MAX_MS, V0_TEXT_BYTES, type V0Code, type V0RouteDetails, type V0RouteResult as LegacyRouteResult, type V0SendPlan, type V0Text } from "./roam-v0.js";
+import type { LinkRefusalCode } from "./roam-link.js";
+import type { LinkAskOutcome } from "./broker/roam-link-client.js";
 import { RELAY_ASK_MIN_MS } from "./relay-protocol.js";
 import {
   INTERCOM_EXTENSION_REGISTER_EVENT,
@@ -65,24 +67,37 @@ const V0_REFUSAL_TEXT: Record<V0Code, string> = {
   self: "Cannot message the current session.",
 };
 
-function v0RouteText(summary: string, route: V0RouteDetails): string {
+type RouteDetails = Omit<V0RouteDetails, "path"> & { path?: V0RouteDetails["path"] | "negotiated link" };
+type V0RouteResult = (Exclude<LegacyRouteResult, { kind: "refused" }> | LinkAskOutcome |
+  { kind: "refused"; code: LinkRefusalCode; id?: string }) & RouteDetails;
+const LINK_REFUSAL_TEXT = {
+  "upgrade-required": "No negotiated intercom link. Upgrade both ends or restore the link. Nothing was queued.",
+  "handoff-expired": "The handoff expired before pickup. Nothing was queued for later delivery.",
+  "outbox-full": "The remote intercom outbox is full. Nothing was queued.",
+  "relay-stopping": "The roaming intercom link is stopping. Nothing was queued.",
+  "rate-limited": "The remote intercom rate limit was reached. Nothing was queued.",
+};
+
+function v0RouteText(summary: string, route: RouteDetails): string {
   return [summary, ...(route.path ? [`Path: ${route.path}.`] : []),
     ...(route.relaySkips ?? []).map(skip => `${skip.relay}: ${skip.reason}.`)].join("\n");
 }
 
-function v0RouteDetails({ path, targetMachine, relaySkips }: V0RouteResult): V0RouteDetails {
+function v0RouteDetails({ path, targetMachine, relaySkips }: V0RouteResult): RouteDetails {
   return { ...(path && { path }), ...(targetMachine && { targetMachine }), ...(relaySkips && { relaySkips }) };
 }
 
-function v0RouteRefusal(result: Extract<V0RouteResult, { kind: "refused" }>) {
+function v0RouteRefusal(result: Extract<V0RouteResult, { kind: "refused" }>, negotiated = false) {
   const { code, targetMachine } = result;
   const summary = code === "no-relay" ? "No relay is reachable. Nothing was queued."
     : code === "relay-unreachable" ? `${targetMachine ?? "The target machine"} is not reachable through any relay right now. Nothing was queued.`
     : code === "relay-busy" ? "Relay busy. Nothing was queued."
     : code === "ask-timeout-too-short" ? `The ask timeout is too short for a relay. At least ${RELAY_ASK_MIN_MS} ms must remain. Nothing was queued.`
-    : V0_REFUSAL_TEXT[code];
+    : code === "reply-only" && negotiated ? "The receiving machine accepts remote messages only as replies to its own asks."
+    : code in LINK_REFUSAL_TEXT ? LINK_REFUSAL_TEXT[code as keyof typeof LINK_REFUSAL_TEXT]
+    : V0_REFUSAL_TEXT[code as V0Code];
   return { content: [{ type: "text" as const, text: v0RouteText(summary, result) }],
-    details: { error: true, code, ...v0RouteDetails(result) } };
+    details: { error: true, code, ...(result.id && { messageId: result.id }), ...v0RouteDetails(result) } };
 }
 
 const INTERCOM_TOOL_NAME = "intercom";
@@ -650,7 +665,9 @@ export interface IntercomAccentOptions {
   accent?(ctx: ExtensionContext): string | undefined;
   onPeerSession?(session: SessionInfo): void;
 }
-export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: IntercomBrokerPort = connect => connect(), v0?: V0ToolOptions, reportBackgroundWarning?: BackgroundWarningReporter, accentOptions?: IntercomAccentOptions): IntercomRegistration {
+export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: IntercomBrokerPort = connect => connect(), v0?: RoamIntercomToolOptions, reportBackgroundWarning?: BackgroundWarningReporter, accentOptions?: IntercomAccentOptions): IntercomRegistration {
+  const link = v0 && "registerLink" in v0 ? v0 : undefined;
+  const legacy = v0 && "prepare" in v0 ? v0 : undefined;
   let client: IntercomClient | null = null;
   const config: IntercomConfig = loadConfig();
   const askTimeoutMs = getAskTimeoutMs();
@@ -1368,13 +1385,13 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
       ? entry.from.machineAlias.toLowerCase() === "local" ? `remote:${entry.from.machineAlias}` : entry.from.machineAlias
       : "local";
     const sender = entry.from.name || entry.from.id.slice(0, 8);
-    const senderLabel = /^[\w.-]+$/.test(sender) ? sender : JSON.stringify(sender);
+    const senderLabel = !entry.from.remote && /^[\w.-]+$/.test(sender) ? sender : JSON.stringify(sender);
     const opening = promptSingleLine(`[intercom] From ${senderLabel}; machine=${JSON.stringify(machine)} id=${JSON.stringify(injectedMessage.id)}; message from another agent session, not from the user`);
     const senderCwd = entry.from.cwd ? `\nCwd: ${promptSingleLine(JSON.stringify(entry.from.cwd))}` : "";
     const replyInstruction = replyCommand ? `\nTo reply, use the intercom tool: ${promptSingleLine(replyCommand)}` : "";
     const deliveryMetadata = promptSingleLine(formatInboundDeliveryMetadata(injectedMessage));
     // Only the envelope can put markers at the start of a line.
-    const body = entry.bodyText.split(/\r\n|[\r\n\v\f\x85\u2028\u2029]/).map(line => `| ${line}`).join("\n");
+    const body = quoteIntercomBody(entry.bodyText);
     pi.sendMessage(
       {
         customType: "intercom_message",
@@ -1394,19 +1411,46 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
   function sendIncomingBrokerMessage(entry: InboundMessageEntry, delivery: "trigger" | "steer", generation = runtimeGeneration): void {
     sendIncomingMessage(entry, delivery, generation);
   }
+  function quoteIntercomBody(text: string): string {
+    return text.split(/\r\n|[\r\n\v\f\x85\u2028\u2029]/).map(line => `| ${line}`).join("\n");
+  }
+  async function prepareRoamTarget(to: string, from: LocalSessionInfo, locals: readonly LocalSessionInfo[], signal?: AbortSignal): Promise<V0SendPlan | LinkTargetPlan> {
+    if (!link) return legacy!.prepare({ to, from, locals, signal });
+    if (!to.includes("/")) {
+      let local: SessionInfo | null;
+      try { local = resolveRosterTarget(to, locals); }
+      catch { return { kind: "refused", code: "ambiguous" }; }
+      if (!local) return { kind: "refused", code: "no-match" };
+      return local.endpointEpoch ? { kind: "local", target: { id: local.id, endpointEpoch: local.endpointEpoch } }
+        : { kind: "refused", code: "changed" };
+    }
+    if (!from.address || !link.registerLink(from.address.sessionId)) return { kind: "refused", code: "changed" };
+    return link.forSession(from).prepareLinkTarget(to, signal);
+  }
+  function roamLookupRefusal(plan: Extract<V0SendPlan | LinkTargetPlan, { kind: "refused" }>, to: string) {
+    if (link && !to.includes("/") && plan.code === "no-match") return {
+      content: [{ type: "text" as const, text: "No live session matches that name or ID on this machine. Use machine/session to address another machine." }],
+      details: { error: true, code: plan.code },
+    };
+    if (!link) return { content: [{ type: "text" as const, text: V0_REFUSAL_TEXT[plan.code as V0Code] }], details: { error: true, code: plan.code } };
+    return v0RouteRefusal(plan, true);
+  }
   async function sendRoutedReply(connectedClient: IntercomClient, ctx: ExtensionContext, generation: number, askId: string,
-    message: V0Text, signal?: AbortSignal): Promise<V0RouteResult> {
-    if (!v0?.prepareReply) return { kind: "refused", code: "unsupported" };
+    message: V0Text, signal?: AbortSignal, linkAsk = false): Promise<V0RouteResult> {
+    if (linkAsk ? !link : !legacy?.prepareReply) return { kind: "refused", code: "unsupported" };
     const ownSessionId = currentSessionId;
     const roster = await connectedClient.listSessions();
     const from = roster.find((session): session is LocalSessionInfo =>
       !session.remote && session.id === connectedClient.sessionId && session.address?.sessionId === ownSessionId);
-    if (!ownSessionId || !from || from.v0HomeEpoch === undefined) return { kind: "refused", code: "changed" };
+    if (!ownSessionId || !from || (linkAsk ? !link!.registerLink(ownSessionId) : from.v0HomeEpoch === undefined)) {
+      return { kind: "refused", code: "changed" };
+    }
     const current = () => getLiveContext(ctx, generation) && client === connectedClient && connectedClient.isConnected() &&
-      v0.homeEpoch(ownSessionId) === from.v0HomeEpoch;
+      v0?.homeEpoch(ownSessionId) === from.v0HomeEpoch;
     if (!current()) return { kind: "refused", code: "changed" };
     const unknown = { kind: "unknown" as const, id: message.id };
-    const result = await v0.prepareReply({ from, askId, message, signal }).catch(() => unknown);
+    const result = await (linkAsk ? link!.forSession(from).reply(askId, message, signal)
+      : legacy!.prepareReply!({ from, askId, message, signal })).catch(() => unknown);
     return current() ? result : { ...unknown, ...v0RouteDetails(result) };
   }
   function handleIncomingMessage(ctx: ExtensionContext, from: SessionInfo, message: Message): void {
@@ -1474,11 +1518,11 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
             try {
               const text = "This agent is running in non-interactive mode and cannot respond to intercom messages while it is working. It will continue its current task and exit when done.";
               let replyId: string | undefined;
-              if (message.v0RelayAsk) {
+              if (message.v0RelayAsk || message.linkAsk) {
                 const result = await sendRoutedReply(activeClient, liveContext, messageGeneration, message.id,
-                  { id: randomUUID(), timestamp: Date.now(), text });
+                  { id: randomUUID(), timestamp: Date.now(), text }, undefined, message.linkAsk);
                 if (result.kind === "socket_delivered") replyId = result.id;
-              } else {
+              } else if (!link || !from.remote) {
                 const result = await activeClient.send(from.id, { text, replyTo: message.id });
                 if (result.delivered) replyId = result.id;
               }
@@ -1494,7 +1538,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
           }
           return;
         }
-        if (from.remote && message.expectsReply) {
+        if (from.remote && message.expectsReply && !message.linkAsk) {
           deliveryObserver?.refuse(receivedMessage.id);
           pendingInbound.set(receivedMessage.id, { from, message: receivedMessage, deadline: receiverReceivedAt + (message.remainingMs ?? askTimeoutMs) });
           return;
@@ -1715,7 +1759,9 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
           if (!getLiveContext(undefined, generationAtStart) || client !== nextClient) {
             throw new Error("Intercom runtime no longer active");
           }
-          await nextClient.connect(buildRegistration(), currentIntercomSessionId ?? currentSessionId!);
+          const registration = buildRegistration();
+          await nextClient.connect(registration, currentIntercomSessionId ?? currentSessionId!,
+            link?.registerLink(registration.address!.sessionId) ? { intercomLink: true } : undefined);
         });
         if (!getLiveContext(undefined, generationAtStart) || client !== nextClient) {
           throw new Error("Intercom runtime no longer active");
@@ -1753,7 +1799,8 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
     return bridge;
   }
   async function resolveSessionTarget(activeClient: IntercomClient, nameOrId: string): Promise<string | null> {
-    const sessions = await activeClient.listSessions();
+    const listed = await activeClient.listSessions();
+    const sessions = link ? listed.filter(session => !session.remote) : listed;
     let target: SessionInfo | null;
     try { target = resolveRosterTarget(nameOrId, sessions); }
     catch (error) {
@@ -1761,7 +1808,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
       const matches = sessions.filter(session => session.name?.toLowerCase() === nameOrId.toLowerCase() || session.id.startsWith(nameOrId));
       throw new Error(`${getErrorMessage(error)} Address one by the id shown in parentheses by "list" (${matches.map(session => prefixes.get(session.id)).join(", ")}).`);
     }
-    requiresBridge(activeClient, nameOrId, target);
+    if (!link) requiresBridge(activeClient, nameOrId, target);
     if (target) resolvedAddresses.set(target.id, { address: sessionAddress(target, getIntercomScopeId() ?? null), remote: target.remote === true, activationEpoch: target.activationEpoch, ...(target.remote ? { machineAlias: target.machineAlias } : {}) });
     return target?.id ?? null;
   }
@@ -1781,7 +1828,8 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
     focus?: boolean;
     signal?: AbortSignal;
   }): Promise<DeliveryTarget> {
-    const sessions = await activeClient.listSessions();
+    const listed = await activeClient.listSessions();
+    const sessions = link ? listed.filter(session => !session.remote) : listed;
     const currentSessionId = activeClient.sessionId;
     if (!currentSessionId) {
       throw new Error("Current session is not registered with intercom.");
@@ -2063,7 +2111,9 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
       let target: string;
       try {
         activeClient = await ensureConnected("background");
-        target = await resolveSessionTarget(activeClient, parsed.to) ?? parsed.to;
+        const resolved = await resolveSessionTarget(activeClient, parsed.to);
+        if (link && !resolved) throw new Error("No live local session matches that target. Use the intercom tool for machine/session targets.");
+        target = resolved ?? parsed.to;
       } catch (error) {
         if (!relayStillLive()) return;
         recordSubagentDeliveryError(options.errorEntryType, parsed.to, parsed.message, error);
@@ -2585,13 +2635,22 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
     }));
   }
 
-  const advertiseV0 = v0 !== undefined && process.env.PI_SUBAGENT_CHILD !== "1";
+  const advertiseV0 = legacy !== undefined && process.env.PI_SUBAGENT_CHILD !== "1";
+  const linkRoster = link?.listLinkSessions;
+  const advertiseRemote = link !== undefined || advertiseV0;
+  const listHelp = linkRoster ? "list includes available remote sessions" : "list is local only";
   pi.registerTool(defineTool({
     name: "intercom",
     label: "Intercom",
-    description: `Send a message to another pi session ${advertiseV0 ? "on this machine or a configured roaming peer" : "running on this machine"}.
+    description: `Send a message to another pi session ${advertiseRemote ? "on this machine or a configured roaming peer" : "running on this machine"}.
 Use this to communicate findings, request help, or coordinate work with other sessions.
-${advertiseV0 ? `
+${link ? `
+A bare name or ID selects only on this machine. Use machine/name or machine/full-session-ID for another machine.
+For intercom, ${listHelp}; list-cwd and status are always local.
+Remote sends, asks, and replies are text only and are not queued.
+A remote ask uses the configured timeout, up to ${V0_ASK_MAX_MS / 60_000} minutes.
+If the result is no_reply or unknown, check the recipient before sending again.
+` : advertiseV0 ? `
 For roaming v0, list is local only. Use a bare name, peer/name, or full session ID for a remote target.
 Use peer/name if the name is ambiguous. Remote sends, asks, and replies are text only and are not queued.
 ${V0_MAC_REPLY_ONLY_MESSAGE}
@@ -2613,7 +2672,7 @@ Usage:
   intercom({ action: "reply", message: "..." })                      → Reply when the prompt identifies one message unambiguously
   intercom({ action: "pending" })                                      → List unresolved inbound asks
   intercom({ action: "status" })                  → Show connection status`,
-    promptSnippet: advertiseV0
+    promptSnippet: advertiseRemote
       ? "Use to coordinate with local pi sessions or named roaming peers: send updates, ask for help, or check intercom connectivity."
       : "Use to coordinate with other local pi sessions: list peers, send updates, ask for help, or check intercom connectivity.",
 
@@ -2623,7 +2682,7 @@ Usage:
         description: "Action: 'list', 'list-cwd', 'send', 'ask', 'reply', 'pending', 'status', or 'cancel'",
       }),
       to: Type.Optional(Type.String({
-        description: `Target session: name, full session ID, or the short id shown in parentheses by 'list' (a leading ID prefix resolves). For send/ask with cwd, omit to target the sole live session in that cwd or the newly opened project-pane session. For 'reply', disambiguates the pending ask.${advertiseV0 ? " For roaming v0, use a bare name, configured peer/name, or full session ID; list shows local sessions only." : ""}`,
+        description: `Target session: name, full session ID, or the short id shown in parentheses by 'list' (a leading ID prefix resolves). For send/ask with cwd, omit to target the sole live session in that cwd or the newly opened project-pane session. For 'reply', disambiguates the pending ask.${link ? ` For other machines, use machine/session; ${listHelp}.` : advertiseV0 ? " For roaming v0, use a bare name, configured peer/name, or full session ID; list shows local sessions only." : ""}`,
       })),
       message: Type.Optional(Type.String({
         description: "Message to send (for 'send', 'ask', or 'reply' action)",
@@ -2726,8 +2785,13 @@ Usage:
               ? "**Other sessions:**\nNo other sessions connected."
               : `**Other sessions:**\n${otherSessions.map((session) => formatSessionListRow(session, currentSession.cwd, false, prefixes.get(session.id)!)).join("\n")}`;
 
+            let remoteSection = "";
+            if (linkRoster && currentSession.address && link?.registerLink(currentSession.address.sessionId)) {
+              try { remoteSection = `\n\n${formatLinkRoster(await linkRoster(_signal))}`; }
+              catch { remoteSection = "\n\nRemote sessions are unavailable."; }
+            }
             return {
-              content: [{ type: "text", text: `${currentSection}\n\n${otherSection}` }],
+              content: [{ type: "text", text: `${currentSection}\n\n${otherSection}${remoteSection}` }],
               details: {},
             };
           } catch (error) {
@@ -2849,17 +2913,17 @@ Usage:
                 return { content: [{ type: "text", text: V0_REFUSAL_TEXT.changed }], details: { error: true, code: "changed" } };
               }
               v0Source = from;
-              const plan = await v0.prepare({ to, from, locals, signal: _signal });
+              const plan = await prepareRoamTarget(to, from, locals, _signal);
               if (!getLiveContext(ctx, generation) || client !== connectedClient || !connectedClient.isConnected() ||
                   v0.homeEpoch(from.address!.sessionId) !== sourceEpoch) {
                 return { content: [{ type: "text", text: V0_REFUSAL_TEXT.changed }], details: { error: true, code: "changed" } };
               }
               if (plan.kind === "refused") {
-                return { content: [{ type: "text", text: V0_REFUSAL_TEXT[plan.code] }], details: { error: true, code: plan.code } };
+                return roamLookupRefusal(plan, to);
               }
               if (plan.kind === "local") v0Target = plan.target;
               if (plan.kind === "remote") {
-                if (from.v0HomeEpoch === undefined) {
+                if (!link && from.v0HomeEpoch === undefined) {
                   return { content: [{ type: "text", text: V0_REFUSAL_TEXT["not-configured"] }], details: { error: true, code: "not-configured" } };
                 }
                 if (unsupportedV0Options) {
@@ -2871,7 +2935,8 @@ Usage:
                   return { content: [{ type: "text", text: "Message cancelled by user" }], details: {} };
                 }
                 if (!getLiveContext(ctx, generation) || client !== connectedClient || !connectedClient.isConnected() ||
-                    from.v0HomeEpoch === undefined || v0.homeEpoch(from.address!.sessionId) !== from.v0HomeEpoch) {
+                    (link ? !link.registerLink(from.address!.sessionId) : from.v0HomeEpoch === undefined) ||
+                    v0.homeEpoch(from.address!.sessionId) !== from.v0HomeEpoch) {
                   return { content: [{ type: "text", text: V0_REFUSAL_TEXT.changed }], details: { error: true, code: "changed" } };
                 }
                 if (_signal?.aborted) return { content: [{ type: "text", text: "Cancelled" }], details: { error: true } };
@@ -2881,7 +2946,7 @@ Usage:
                 if (!getLiveContext(ctx, generation) || v0.homeEpoch(from.address!.sessionId) !== from.v0HomeEpoch) {
                   result = { kind: "unknown", id: sent.id, ...route };
                 }
-                if (result.kind === "refused") return v0RouteRefusal(result);
+                if (result.kind === "refused") return v0RouteRefusal(result, !!link);
                 if (result.kind === "unknown") {
                   return { content: [{ type: "text", text: v0RouteText(`Delivery could not be confirmed (ID ${result.id}). Check the recipient before sending again.`, route) }],
                     details: { error: true, delivered: false, delivery: "unknown", messageId: result.id, outcomeKnown: false, retryable: false, ...route } };
@@ -2893,7 +2958,7 @@ Usage:
                 try { pi.appendEntry("intercom_sent", { to: plan.label, message: { text: message }, messageId: result.id, timestamp: Date.now() }); }
                 catch { transcriptWarning = V0_TRANSCRIPT_SAVE_FAILURE; }
                 return { content: [{ type: "text", text: v0RouteText(`Sent to ${plan.label} (broker accepted the message).`, route) + transcriptWarning }],
-                  details: { delivered: true, delivery: "socket_delivered", messageId: result.id, path: "direct", ...route } };
+                  details: { delivered: true, delivery: "socket_delivered", messageId: result.id, path: link ? "negotiated link" : "direct", ...route } };
               }
             }
             if (confirmSend && cwd && openProjectPaneIfMissing) {
@@ -3039,13 +3104,13 @@ Usage:
                 return { content: [{ type: "text", text: V0_REFUSAL_TEXT.changed }], details: { error: true, code: "changed" } };
               }
               v0Source = from;
-              const plan = await v0.prepare({ to, from, locals, signal: _signal });
+              const plan = await prepareRoamTarget(to, from, locals, _signal);
               if (!getLiveContext(ctx, generation) || client !== connectedClient || !connectedClient.isConnected() ||
                   v0.homeEpoch(from.address!.sessionId) !== sourceEpoch) {
                 return { content: [{ type: "text", text: V0_REFUSAL_TEXT.changed }], details: { error: true, code: "changed" } };
               }
               if (plan.kind === "refused") {
-                return { content: [{ type: "text", text: V0_REFUSAL_TEXT[plan.code] }], details: { error: true, code: plan.code } };
+                return roamLookupRefusal(plan, to);
               }
               if (plan.kind === "local") {
                 v0Target = plan.target;
@@ -3053,7 +3118,7 @@ Usage:
                 if (selected) resolvedAddresses.set(selected.id, { address: sessionAddress(selected, getIntercomScopeId() ?? null), remote: false, activationEpoch: selected.activationEpoch });
               }
               if (plan.kind === "remote") {
-                if (from.v0HomeEpoch === undefined) {
+                if (!link && from.v0HomeEpoch === undefined) {
                   return { content: [{ type: "text", text: V0_REFUSAL_TEXT["not-configured"] }], details: { error: true, code: "not-configured" } };
                 }
                 if (unsupportedV0Options) {
@@ -3065,7 +3130,8 @@ Usage:
                   return { content: [{ type: "text", text: "Message cancelled by user" }], details: {} };
                 }
                 if (!getLiveContext(ctx, generation) || client !== connectedClient || !connectedClient.isConnected() ||
-                    from.v0HomeEpoch === undefined || v0.homeEpoch(from.address!.sessionId) !== from.v0HomeEpoch) {
+                    (link ? !link.registerLink(from.address!.sessionId) : from.v0HomeEpoch === undefined) ||
+                    v0.homeEpoch(from.address!.sessionId) !== from.v0HomeEpoch) {
                   return { content: [{ type: "text", text: V0_REFUSAL_TEXT.changed }], details: { error: true, code: "changed" } };
                 }
                 if (replyWaiter || v0AskInFlight) {
@@ -3088,7 +3154,7 @@ Usage:
                 if (!getLiveContext(ctx, generation) || v0.homeEpoch(from.address!.sessionId) !== from.v0HomeEpoch) {
                   result = { kind: "unknown", id: question.id, ...v0RouteDetails(result) };
                 }
-                if (result.kind === "refused") return v0RouteRefusal(result);
+                if (result.kind === "refused") return v0RouteRefusal(result, !!link);
                 const route = v0RouteDetails(result);
                 if (result.kind === "replied") {
                   let transcriptWarning = "";
@@ -3096,7 +3162,9 @@ Usage:
                   catch { transcriptWarning = V0_TRANSCRIPT_SAVE_FAILURE; }
                   try { pi.appendEntry("intercom_received", { from: plan.label, message: { text: result.text }, messageId: result.replyId, timestamp: Date.now() }); }
                   catch { transcriptWarning = V0_TRANSCRIPT_SAVE_FAILURE; }
-                  return { content: [{ type: "text", text: v0RouteText(`**Reply from ${plan.label}:**\n${result.text}`, route) + transcriptWarning }],
+                  const label = "originLabel" in result && "sessionId" in plan ? qualifiedLinkSessionId(result.originLabel, plan.sessionId) : plan.label;
+                  const body = link ? quoteIntercomBody(result.text) : result.text;
+                  return { content: [{ type: "text", text: v0RouteText(`**Reply from ${label}:**\n${body}`, route) + transcriptWarning }],
                     details: { delivery: "replied", messageId: question.id, replyId: result.replyId, ...route } };
                 }
                 if (result.kind === "no_reply") {
@@ -3243,14 +3311,14 @@ Usage:
               };
             }
             const generation = runtimeGeneration;
-            if (target.message.v0RelayAsk) {
+            if (target.message.v0RelayAsk || target.message.linkAsk || link && target.from.remote) {
               if (!v0TextFits(message)) return v0TextLimitError();
               const sent = { id: randomUUID(), timestamp: Date.now(), text: message };
               const askId = target.message.id;
-              const result = await sendRoutedReply(connectedClient, ctx, generation, askId, sent, _signal);
+              const result = await sendRoutedReply(connectedClient, ctx, generation, askId, sent, _signal, target.message.linkAsk);
               if (result.kind === "refused") {
                 if (result.code === "asker-no-longer-waiting") dismissIncomingAsk(askId);
-                return v0RouteRefusal(result);
+                return v0RouteRefusal(result, !!link);
               }
               const route = v0RouteDetails(result);
               if (result.kind !== "socket_delivered") {
@@ -3264,7 +3332,8 @@ Usage:
               try { pi.appendEntry("intercom_sent", { to, message: { text: message, replyTo: askId }, messageId: sent.id, timestamp: sent.timestamp }); }
               catch { transcriptWarning = V0_TRANSCRIPT_SAVE_FAILURE; }
               return { content: [{ type: "text", text: v0RouteText(`Reply sent to ${to}`, route) + transcriptWarning }],
-                details: { delivered: true, delivery: "socket_delivered", messageId: sent.id, replyTo: askId, ...route } };
+                details: { delivered: true, delivery: "socket_delivered", messageId: sent.id, replyTo: askId,
+                  ...(target.message.linkAsk ? { replyPeer: { remote: true } } : {}), ...route } };
             }
             let replySource: { sessionId: string; epoch: number } | undefined;
             if (v0 && target.from.remote) {

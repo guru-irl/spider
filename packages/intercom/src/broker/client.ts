@@ -1,4 +1,5 @@
 import { RECEIPT_ACK_FEATURE, RECEIPT_EVIDENCE_FEATURE, compatibleReceipt, receiptReleasesPayload, FEDERATION_FEATURE, FREEZE_BLOCKERS_FEATURE, FEDERATION_NOTICE_ACK_FEATURE, HELPER_EXCHANGE_FEATURE, isHelperExchangeError, resolveSessionTarget, type BridgeRegistration, type FederationBridge, type RemoteSessionInfo, type SessionAddress, type SessionEndpoint, type FederationDispatchResult, type FederationBlockers, type FederationClientMessage, type FederationBrokerMessage, type MessageReceipt as FederationReceipt, type MessageControl as FederationControl } from "../protocol.js";
+import { INTERCOM_LINK_FEATURE } from "../roam-link.js";
 import { isFederationDispatchResult, parseFederationBrokerMessage } from "./protocol.js";
 import { EventEmitter } from "events";
 import net from "net";
@@ -174,7 +175,7 @@ export class IntercomClient extends EventEmitter {
     return socket;
   }
 
-  connect(session: SessionRegistration, sessionId?: string): Promise<void> {
+  connect(session: SessionRegistration, sessionId?: string, registration?: { intercomLink?: boolean }): Promise<void> {
     if (this.socket) {
       return Promise.reject(new Error("Already connected"));
     }
@@ -305,7 +306,8 @@ export class IntercomClient extends EventEmitter {
         const scopeId = getIntercomScopeId();
         writeMessage(socket, {
           type: "register",
-          features: [FEDERATION_FEATURE, RECEIPT_EVIDENCE_FEATURE, RECEIPT_ACK_FEATURE],
+          features: [FEDERATION_FEATURE, RECEIPT_EVIDENCE_FEATURE, RECEIPT_ACK_FEATURE,
+            ...(registration?.intercomLink ? [INTERCOM_LINK_FEATURE] : [])],
           session,
           ...(sessionId ? { sessionId } : {}),
           ...(scopeId ? { scopeId } : {}),

@@ -149,7 +149,7 @@ export function parseFederationBrokerMessage(value: unknown): import("../protoco
       return Array.isArray(value.sessions) && value.sessions.every(isLocalPresence) ? { type: value.type, sessions: value.sessions } : null;
     case "federation_dispatch": {
       const frame = value.dispatch;
-      return nonempty(value.requestId) && isRecord(frame) && isSessionAddress(frame.from) && isRemoteSessionInfo(frame.to) && isMessage(frame.message) && !frame.message.v0RelayAsk
+      return nonempty(value.requestId) && isRecord(frame) && isSessionAddress(frame.from) && isRemoteSessionInfo(frame.to) && isMessage(frame.message) && !frame.message.v0RelayAsk && !frame.message.linkAsk
         ? { type: value.type, requestId: value.requestId, dispatch: { from: frame.from, to: frame.to, message: frame.message } } : null;
     }
     case "federation_receipt":
@@ -252,6 +252,8 @@ export function isMessage(value: unknown): value is Message {
     return false;
   }
 
+  if (value.linkAsk !== undefined && (value.linkAsk !== true || value.expectsReply !== true ||
+      value.v0RelayAsk !== undefined || value.replyTo !== undefined || value.remainingMs === undefined)) return false;
   if (value.v0RelayAsk !== undefined && (value.v0RelayAsk !== true || value.expectsReply !== true ||
       value.remainingMs === undefined || value.replyTo !== undefined)) return false;
 

@@ -805,7 +805,7 @@ class IntercomBroker {
       }
       case "federation_deliver": {
         if (typeof message.requestId !== "string" || !isRemoteSessionInfo(message.from) || !isMessage(message.message) ||
-            message.message.v0RelayAsk || !isSessionEndpoint(message.to)) throw new Error("invalid-federation-delivery");
+            message.message.v0RelayAsk || message.message.linkAsk || !isSessionEndpoint(message.to)) throw new Error("invalid-federation-delivery");
         const to = message.to;
         const target = this.localForAddress(to.address);
         let result: FederationDispatchResult;
@@ -1170,7 +1170,7 @@ class IntercomBroker {
     try {
       writeMessage(target.socket, { type: "message", from: sender, message: {
         id, timestamp: message.timestamp, content: { text: message.text },
-        ...(delivery.delivery === "ask" ? { expectsReply: true, remainingMs: delivery.timeoutMs } : {}),
+        ...(delivery.delivery === "ask" ? { expectsReply: true, remainingMs: delivery.timeoutMs, linkAsk: true } : {}),
         brokerReceivedAt: Date.now(), brokerDeliveredAt: Date.now(),
       } });
       if (delivery.delivery === "ask") this.linkReplyGrants.set(id, {
@@ -1810,7 +1810,7 @@ class IntercomBroker {
         const message = clientMessage.message;
         const messageId = isMessage(message) ? message.id : "unknown";
 
-        if (typeof clientMessage.to !== "string" || !isMessage(message) || message.v0RelayAsk) {
+        if (typeof clientMessage.to !== "string" || !isMessage(message) || message.v0RelayAsk || message.linkAsk) {
           this.writeDeliveryFailure(socket, messageId, "Invalid message format", "E_INVALID_MESSAGE");
           break;
         }

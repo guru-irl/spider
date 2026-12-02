@@ -2,42 +2,58 @@ import { afterAll, beforeAll, expect, it, onTestFinished, vi } from "vitest";
 import { EventEmitter, once } from "node:events";
 import net from "node:net";
 import { PassThrough } from "node:stream";
+import type { LinkDispatchOperation } from "@spider/roam/relocate/intercom";
+import type { LinkResult } from "@spider/intercom/roam-link";
+import type { LinkSessionPort, RoamIntercomToolOptions } from "@spider/intercom/host-api";
 import { join } from "node:path";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { IntercomClient } from "../../../intercom/src/broker/client.js";
 import { getAgentDirPath, getBrokerSocketPath, getIntercomDirPath } from "../../../intercom/src/broker/paths.js";
 import { createMessageReader, writeMessage } from "../../../intercom/src/broker/framing.js";
+import { requestLinkBroker } from "../../../intercom/src/broker/roam-link-client.js";
 import { requestV0Broker } from "../../../intercom/src/broker/roam-v0-client.js";
-import type { RemoteSessionInfo } from "../../../intercom/src/types.js";
+import type { LocalSessionInfo, RemoteSessionInfo } from "../../../intercom/src/types.js";
 import { INTERCOM_HOST_EVENT } from "../../../intercom/src/host-api.js";
 import { registerIntercomOnce } from "../../../intercom/src/single-instance.js";
 import { startTestBroker, stopTestBroker, testBrokerEnv, testTmpDir } from "../../../intercom/src/test-support.js";
 import { createHostSessionFixture, hostUnitPorts } from "./fixtures/pi-events.js";
 import { SessionManager, type ExtensionToolContext, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { openDbAt, openGlobal, paths, setGlobalDbPathForTests } from "@spider/db-core";
-import { V0_ASK_MAX_MS, type V0Code, type V0Delivery, type V0Prepare, type V0Text, type V0ToolOptions } from "../../../intercom/src/roam-v0.js";
+import { V0_ASK_MAX_MS, type V0Code, type V0Delivery, type V0Prepare, type V0Text } from "../../../intercom/src/roam-v0.js";
 import * as admissionModule from "../roam/admission.js";
+import * as route from "@spider/roam/relocate/intercom-relay-route";
+import * as legacy from "@spider/roam/relocate/intercom";
 import spiderExtension from "../extension.js";
 
 let broker: ChildProcessWithoutNullStreams;
 let observer: IntercomClient;
 
+function startFixtureBroker(root: string, lifetime: "suite" | "test") {
+  return startTestBroker(process.execPath, [join(process.cwd(), "dist/intercom/broker.mjs")], {
+    cwd: process.cwd(), env: { ...testBrokerEnv(), SPIDER_GLOBAL_ROOT: root }, stdio: ["pipe", "pipe", "pipe"],
+  }, lifetime);
+}
+
+async function observeBroker(child: ChildProcessWithoutNullStreams, client: IntercomClient) {
+  await new Promise<void>((resolve, reject) => {
+    let output = "";
+    const onData = (chunk: Buffer) => { output += chunk.toString(); if (output.includes("Intercom broker started")) { cleanup(); resolve(); } };
+    const onExit = () => { cleanup(); reject(new Error("Fixture broker exited before startup")); };
+    const onError = (error: Error) => { cleanup(); reject(error); };
+    const cleanup = () => { child.stdout.off("data", onData); child.off("exit", onExit); child.off("error", onError); };
+    child.stdout.on("data", onData);
+    child.once("exit", onExit);
+    child.once("error", onError);
+  });
+  await client.connect({ name: "observer", cwd: process.cwd(), model: "fixture", pid: process.pid, startedAt: 1, lastActivity: 1 }, "observer");
+}
+
 beforeAll(async () => {
   vi.stubEnv("PI_SUBAGENT_CHILD", "0");
-  broker = startTestBroker(process.execPath, [join(process.cwd(), "dist/intercom/broker.mjs")], {
-    cwd: process.cwd(), env: testBrokerEnv(), stdio: ["pipe", "pipe", "pipe"],
-  }, "suite");
-  await new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => { cleanup(); reject(new Error("Fixture broker did not start")); }, 2000);
-    const onData = (chunk: Buffer) => { if (chunk.toString().includes("Intercom broker started")) { cleanup(); resolve(); } };
-    const onExit = () => { cleanup(); reject(new Error("Fixture broker exited before startup")); };
-    const cleanup = () => { clearTimeout(timer); broker.stdout.off("data", onData); broker.off("exit", onExit); };
-    broker.stdout.on("data", onData);
-    broker.once("exit", onExit);
-  });
+  broker = startFixtureBroker(paths.globalRoot, "suite");
   observer = new IntercomClient();
-  await observer.connect({ name: "observer", cwd: process.cwd(), model: "fixture", pid: process.pid, startedAt: 1, lastActivity: 1 }, "observer");
+  await observeBroker(broker, observer);
 });
 
 afterAll(async () => {
@@ -46,7 +62,26 @@ afterAll(async () => {
   vi.unstubAllEnvs();
 });
 
-async function fixture(v0?: V0ToolOptions, options: { confirm?: () => Promise<boolean>; homeUnavailable?: boolean; failAppend?: (type: string) => boolean } = {}) {
+function nextRegistration(client: IntercomClient, sessionId: string): Promise<LocalSessionInfo> {
+  let cleanup = () => {};
+  const pending = new Promise<LocalSessionInfo>((resolve, reject) => {
+    const onJoined = (session: LocalSessionInfo) => {
+      if (session.id !== sessionId) return;
+      cleanup();
+      resolve(session);
+    };
+    const onDisconnect = () => { cleanup(); reject(new Error("Broker disconnected before registration")); };
+    cleanup = () => { client.off("session_joined", onJoined); client.off("disconnected", onDisconnect); };
+    client.on("session_joined", onJoined);
+    client.once("disconnected", onDisconnect);
+  });
+  onTestFinished(cleanup);
+  // Startup may throw before the caller can await the registration.
+  void pending.catch(() => {});
+  return pending;
+}
+
+async function fixture(v0?: RoamIntercomToolOptions, options: { confirm?: () => Promise<boolean>; homeUnavailable?: boolean; failAppend?: (type: string) => boolean } = {}) {
   const configPath = join(getIntercomDirPath(), "config.json");
   if (options.confirm) writeFileSync(configPath, JSON.stringify({ confirmSend: true }), { mode: 0o600 });
   let sessionId = "sender-session";
@@ -79,10 +114,9 @@ async function fixture(v0?: V0ToolOptions, options: { confirm?: () => Promise<bo
   };
   registerIntercomOnce(pi as never, undefined, v0);
   const emit = async (name: string, event: unknown = {}) => { for (const handler of hooks.get(name) ?? []) await handler(event, ctx); };
+  const registered = nextRegistration(observer, "sender-session");
   await emit("session_start", { reason: "startup" });
-  await vi.waitFor(async () => {
-    expect((await observer.listSessions()).some(session => session.id === "sender-session")).toBe(true);
-  }, { timeout: 2000, interval: 20 });
+  await registered;
   return {
     ctx, entries, inbound, renderers, emit, tools,
     switchSession(id: string) { sessionId = id; },
@@ -97,11 +131,12 @@ const hubSessionId = "hub-session";
 
 type RunBoxTool = (action: "send" | "ask" | "reply", to: string | undefined, message: string) => ReturnType<ToolDefinition["execute"]>;
 
-async function withConfiguredBoxHost(run: (execute: RunBoxTool, sessionId: string, host: ReturnType<typeof createHostSessionFixture>) => Promise<void>, admitted = true,
-  fault?: "route-config" | "home-store") {
+async function withConfiguredBoxHost(run: (execute: RunBoxTool, sessionId: string, host: ReturnType<typeof createHostSessionFixture>, localObserver: IntercomClient) => Promise<void>, admitted = true,
+  fault?: "route-config" | "link-down", role: "box" | "hub" = "box") {
   const cwd = mkdtempSync(join(testTmpDir(), "host-box-"));
   const previousRoot = paths.globalRoot;
   const previousRootEnv = process.env.SPIDER_GLOBAL_ROOT;
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
   const previousCeiling = process.env.GIT_CEILING_DIRECTORIES;
   let restored = false;
   const restoreEnvironment = () => {
@@ -110,14 +145,19 @@ async function withConfiguredBoxHost(run: (execute: RunBoxTool, sessionId: strin
     paths.globalRoot = previousRoot;
     if (previousRootEnv === undefined) delete process.env.SPIDER_GLOBAL_ROOT;
     else process.env.SPIDER_GLOBAL_ROOT = previousRootEnv;
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
     if (previousCeiling === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
     else process.env.GIT_CEILING_DIRECTORIES = previousCeiling;
     setGlobalDbPathForTests(null);
+    vi.restoreAllMocks();
   };
   // Vitest can finish a timed-out case without settling this helper. Restore
   // the root selector then, but leave the case's files to its own cleanup.
   onTestFinished(restoreEnvironment);
   let shutdown: (() => Promise<void>) | undefined;
+  let caseBroker: ChildProcessWithoutNullStreams | undefined;
+  let caseObserver: IntercomClient | undefined;
   try {
     const root = mkdtempSync(join(cwd, "global-"));
     paths.globalRoot = process.env.SPIDER_GLOBAL_ROOT = root;
@@ -134,29 +174,45 @@ async function withConfiguredBoxHost(run: (execute: RunBoxTool, sessionId: strin
     shutdown = async () => {
       for (const handler of host.hooks.get("session_shutdown") ?? []) await handler({ reason: "quit" }, host.ctx);
     };
-    const config = { enabled: true, role: "box", machineId: boxMachineId, hubMachineId,
-      peers: [], discoveryRoots: [], coreUnit: "core.service" };
+    const peer = { machineId: boxMachineId, alias: "old-box.invalid", agentDir: "/agent", node: "/node", pi: "/pi", cli: "/cli", core: "/core", globalRoot: "/root" };
+    const localId = role === "hub" ? hubMachineId : boxMachineId;
+    const config = { enabled: true, role, machineId: localId, hubMachineId,
+      peers: role === "hub" ? [peer] : [], discoveryRoots: [], coreUnit: "core.service" };
+    if (role === "hub") {
+      const agentDir = join(cwd, "agent");
+      mkdirSync(agentDir, { mode: 0o700 });
+      process.env.PI_CODING_AGENT_DIR = agentDir;
+    }
     writeFileSync(join(roam, "config.json"), JSON.stringify(config), { mode: 0o600 });
-    writeFileSync(join(roam, "machine.json"), JSON.stringify({ machineId: boxMachineId }), { mode: 0o600 });
-    writeFileSync(join(roam, "intercom-v0.json"), JSON.stringify({ version: 1, sendTo: [],
-      acceptFrom: [{ machineId: hubMachineId, alias: "mac" }] }), { mode: fault === "route-config" ? 0o644 : 0o600 });
+    writeFileSync(join(roam, "machine.json"), JSON.stringify({ machineId: localId }), { mode: 0o600 });
+    writeFileSync(join(roam, "intercom-v0.json"), JSON.stringify({ version: 1, sendTo: role === "hub" ? [peer] : [],
+      acceptFrom: role === "hub" ? [] : [{ machineId: hubMachineId, alias: "hub.invalid" }] }), { mode: fault === "route-config" ? 0o644 : 0o600 });
     writeFileSync(join(herdr, "config.json"), JSON.stringify({ mode: "core-only", globalRoot: root,
       core: { binary: process.execPath, config: join(root, "core.toml") }, agentDirectory: getAgentDirPath(),
       shellRc: join(root, "shell.rc"), machines: [] }), { mode: 0o600 });
-    const home = { sessionId, machineId: boxMachineId, epoch: 7, state: "running", destination: null, moveId: null, updatedAt: 1 };
+    const home = { sessionId, machineId: localId, epoch: 7, state: "running", destination: null, moveId: null, updatedAt: 1 };
     const db = openDbAt(dbPath, "global");
     try {
-      db.prepare("UPDATE roam_meta SET machine_id=?, store_key='global' WHERE id=1").run(boxMachineId);
+      db.prepare("UPDATE roam_meta SET machine_id=?, store_key='global' WHERE id=1").run(localId);
       const insert = db.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,updated_at,state) VALUES (?,?,?,1,'running')");
       insert.run(hubSessionId, hubMachineId, 3);
-      if (admitted) insert.run(sessionId, boxMachineId, 7);
+      if (role === "hub") insert.run("already-homed", boxMachineId, 5);
+      if (admitted) insert.run(sessionId, localId, 7);
     } finally { db.close(); }
+    // Hub waiter and grant cases need the broker to open this case's catalog.
+    if (role === "hub") {
+      caseBroker = startFixtureBroker(root, "test");
+      caseObserver = new IntercomClient();
+      await observeBroker(caseBroker, caseObserver);
+    }
+    const localObserver = caseObserver ?? observer;
     // Supply the admission result without starting the host's unrelated services.
     const admission = { kind: "ordinary", home: admitted ? home : null, blockers: [] };
     const admissionPorts = vi.spyOn(admissionModule, "createAdmissionPorts").mockReturnValue({ setContext() {}, lock: async () => async () => {} } as never);
     const registerAdmission = vi.spyOn(admissionModule, "registerAdmission").mockReturnValue({ inspect: () => admission,
       refreshInitialHome: async () => admission, whenSettled: async () => admission,
       close: async () => {}, freeze: async () => {}, unfreeze: async () => {} } as never);
+    const registered = nextRegistration(localObserver, sessionId);
     try { spiderExtension(pi as never, { piVersion: "1.2.0" }); }
     finally { registerAdmission.mockRestore(); admissionPorts.mockRestore(); }
     // Invoke the real startup hooks up to and including intercom registration.
@@ -166,17 +222,20 @@ async function withConfiguredBoxHost(run: (execute: RunBoxTool, sessionId: strin
     }
     const tool = pi.getAllTools().find(tool => tool.name === "intercom");
     expect(tool).toBeDefined();
-    await vi.waitFor(async () => expect((await observer.listSessions()).some(session => session.id === sessionId)).toBe(true));
-    if (fault === "home-store") {
-      const db = openDbAt(dbPath, "global");
-      try { db.prepare("UPDATE roam_meta SET machine_id=? WHERE id=1").run(hubMachineId); }
-      finally { db.close(); }
+    await registered;
+    if (fault === "link-down") {
+      vi.spyOn(route, "currentBoxLinkGeneration").mockResolvedValue(null);
     }
     await run((action, to, message) => tool!.execute(`host-${action}`, { action, to, message },
-      new AbortController().signal, undefined, host.ctx as unknown as ExtensionToolContext), sessionId, host);
+      new AbortController().signal, undefined, host.ctx as unknown as ExtensionToolContext), sessionId, host, localObserver);
   } finally {
-    try { await shutdown?.(); }
-    finally {
+    try {
+      try { await shutdown?.(); }
+      finally {
+        try { await caseObserver?.disconnect(); }
+        finally { if (caseBroker) await stopTestBroker(caseBroker); }
+      }
+    } finally {
       restoreEnvironment();
       rmSync(cwd, { recursive: true, force: true });
     }
@@ -201,8 +260,8 @@ it("starts a box host without removing a previous case's roam directory", async 
     let registry: ReturnType<typeof openGlobal> | undefined;
     await withConfiguredBoxHost(async execute => {
       registry = openGlobal();
-      const result = await execute("send", hubSessionId, "reply-only fixture");
-      expect(result.details).toMatchObject({ error: true, code: "reply-only" });
+      const result = await execute("send", hubSessionId, "bare ID stays local");
+      expect(result.details).toMatchObject({ error: true, code: "no-match" });
     });
     expect(registry?.raw.open).toBe(false);
     expect(paths.globalRoot).toBe(suiteRoot);
@@ -210,13 +269,128 @@ it("starts a box host without removing a previous case's roam directory", async 
   } finally { rmSync(leftover, { recursive: true, force: true }); }
 });
 
-it.each(["send", "ask"] as const)("explains why a box cannot initiate %s to a Mac session", async action => {
-  await withConfiguredBoxHost(async execute => {
-    const result = await execute(action, hubSessionId, "reply-only fixture");
-    expect(result.content[0]).toEqual({ type: "text",
-      text: "Sessions on the Mac accept messages from other machines only as replies to their own asks. To answer an ask, use reply." });
-    expect(result.details).toMatchObject({ error: true, code: "reply-only" });
+it.each(["send", "ask"] as const)("does not submit %s traffic from an upgraded hub to an old box", async action => {
+  const oldBoxFrames: unknown[] = [];
+  // The old box has a published direct route, but no negotiated generation.
+  const generation = vi.spyOn(route, "currentHubLinkGeneration").mockResolvedValue(null);
+  vi.spyOn(route, "submitHubLinkOperation").mockImplementation(async (_root, _hub, operation) => {
+    oldBoxFrames.push(operation);
+    throw new Error("An old box cannot process negotiated requests");
   });
+  const createV0 = vi.spyOn(legacy, "createV0Intercom");
+  await withConfiguredBoxHost(async execute => {
+    const result = await execute(action, "old-box.invalid/already-homed", "do not transmit");
+    expect(result.details).toMatchObject({ error: true, code: "upgrade-required" });
+    expect(generation).toHaveBeenCalledWith(paths.globalRoot, boxMachineId, expect.any(AbortSignal));
+    expect(oldBoxFrames).toEqual([]);
+    expect(createV0).not.toHaveBeenCalled();
+  }, true, undefined, "hub");
+});
+
+it("pins a qualified lookup and delivers through the box link while a bare duplicate stays local", async () => {
+  const operations: LinkDispatchOperation[] = [];
+  const generation = vi.spyOn(route, "currentBoxLinkGeneration").mockResolvedValue("active-link");
+  vi.spyOn(route, "submitBoxLinkOperation").mockImplementation(async (_agent, hub, operation): Promise<LinkResult> => {
+    operations.push(operation);
+    const result = { kind: "result", machineId: hub, generation: operation.generation, operationId: operation.operationId } as const;
+    if (operation.kind === "lookup") return operation.selector.by === "id"
+      ? { ...result, for: "lookup", outcome: { kind: "refused", code: "no-match" } }
+      : { ...result, for: "lookup", outcome: { kind: "matches", rows: [{ sessionId: hubSessionId, name: "observer",
+        endpointEpoch: "hub-endpoint", pin: { kind: "resident" } }] } };
+    return { ...result, for: "deliver", outcome: { kind: "socket_delivered", id: operation.message.id } };
+  });
+  await withConfiguredBoxHost(async (execute, sessionId) => {
+    const local = await execute("send", "observer", "local duplicate");
+    expect(local.details).toMatchObject({ delivered: true, delivery: "socket_delivered" });
+    expect(generation).not.toHaveBeenCalled();
+    expect(operations).toEqual([]);
+    expect((await execute("send", hubSessionId, "bare ID must not leave the box")).details).toMatchObject({ code: "no-match" });
+    expect(generation).not.toHaveBeenCalled();
+    expect(operations).toEqual([]);
+    const remote = await execute("send", "hub.invalid/observer", "qualified text");
+    expect(remote.content[0]).toMatchObject({ text: "Sent to hub.invalid/hub-session (broker accepted the message)." });
+    expect(remote.details).toMatchObject({ delivery: "socket_delivered", path: "negotiated link" });
+    const registered = (await observer.listSessions()).find(row => row.id === sessionId)!;
+    const from = { machineId: boxMachineId, scopeId: null, sessionId, endpointEpoch: registered.endpointEpoch, pin: { kind: "resident" } };
+    expect(operations).toMatchObject([
+      { kind: "lookup", generation: "active-link", toMachineId: hubMachineId, from, selector: { by: "id", value: "observer" } },
+      { kind: "lookup", generation: "active-link", toMachineId: hubMachineId, from, selector: { by: "name", value: "observer" } },
+      { kind: "deliver", delivery: "send", generation: "active-link", toMachineId: hubMachineId, from,
+        target: { machineId: hubMachineId, scopeId: null, sessionId: hubSessionId, endpointEpoch: "hub-endpoint", pin: { kind: "resident" } },
+        message: { id: (remote.details as { messageId: string }).messageId, text: "qualified text" } },
+    ]);
+  }, false);
+});
+
+it("returns a negotiated reply through the real broker waiter without another turn", async () => {
+  vi.spyOn(route, "currentHubLinkGeneration").mockResolvedValue("active-link");
+  vi.spyOn(route, "submitHubLinkOperation").mockImplementation(async (_root, hub, operation): Promise<LinkResult> => {
+    const reply = { kind: "result", machineId: hub, generation: operation.generation, operationId: operation.operationId } as const;
+    if (operation.kind === "lookup") return { ...reply, for: "lookup", outcome: { kind: "matches", rows: [
+      { sessionId: "remote-recipient", endpointEpoch: "box-registration", pin: { kind: "resident" } },
+    ] } };
+    expect(operation).toMatchObject({ delivery: "ask", from: { machineId: hubMachineId, pin: { kind: "resident" } },
+      target: { machineId: boxMachineId, sessionId: "remote-recipient", endpointEpoch: "box-registration", pin: { kind: "resident" } } });
+    expect(await requestLinkBroker(getAgentDirPath(), { kind: "deliver", delivery: {
+      kind: "deliver", generation: operation.generation, toMachineId: hubMachineId, operationId: "returned-reply",
+      from: operation.target, target: operation.from, delivery: "reply", replyTo: operation.message.id,
+      originLabel: "enrolled-box.invalid", message: { id: "returned-reply", timestamp: 2, text: "answer\ncontinued" },
+    } })).toEqual({ kind: "delivery", outcome: { kind: "socket_delivered", id: "returned-reply" } });
+    return { ...reply, for: "deliver", outcome: { kind: "socket_delivered", id: operation.message.id } };
+  });
+  await withConfiguredBoxHost(async (execute, _sessionId, host) => {
+    const result = await execute("ask", "old-box.invalid/remote-recipient", "question");
+    expect(result.content[0]).toMatchObject({ text: "**Reply from enrolled-box.invalid/remote-recipient:**\n| answer\n| continued" });
+    expect(result.details).toMatchObject({ delivery: "replied", replyId: "returned-reply", messageId: expect.any(String) });
+    expect(host.sent.filter(message => message.customType === "intercom_message")).toEqual([]);
+  }, false, undefined, "hub");
+});
+
+it("answers a negotiated broker ask using the original grant and reversed pins", async () => {
+  const generation = vi.spyOn(route, "currentHubLinkGeneration").mockResolvedValue("active-link");
+  const replies: LinkDispatchOperation[] = [];
+  vi.spyOn(route, "submitHubLinkOperation").mockImplementation(async (_root, hub, operation): Promise<LinkResult> => {
+    replies.push(operation);
+    if (operation.kind !== "deliver") throw new Error("A reply must not resolve the asker again");
+    // The real handoff performs this authorization. Capture the outbound operation
+    // rather than requiring a configured remote core in a unit test.
+    const check = await requestLinkBroker(getAgentDirPath(), { kind: "authorizeThread", delivery: "reply",
+      askId: "negotiated-question", asker: operation.target, recipient: operation.from, generation: operation.generation });
+    expect(check.kind).toBe("threadAuthorized");
+    return { kind: "result", machineId: hub, generation: operation.generation, operationId: operation.operationId,
+      for: "deliver", outcome: { kind: "socket_delivered", id: operation.message.id } };
+  });
+  await withConfiguredBoxHost(async (execute, sessionId, host, localObserver) => {
+    let messageArrived!: () => void;
+    const arrived = new Promise<void>(resolve => { messageArrived = resolve; });
+    const sendMessage = host.pi.sendMessage.bind(host.pi);
+    host.pi.sendMessage = message => {
+      sendMessage(message);
+      if (message.customType === "intercom_message") messageArrived();
+    };
+    const registered = (await localObserver.listSessions()).find(row => row.id === sessionId)!;
+    expect(registered).toMatchObject({ accent: "#82aaff" });
+    const target = { machineId: hubMachineId, scopeId: null, sessionId, endpointEpoch: registered.endpointEpoch!, pin: { kind: "homed" as const, homeEpoch: 7 } };
+    const from = { machineId: boxMachineId, scopeId: null, sessionId: "box-asker", endpointEpoch: "box-epoch", pin: { kind: "resident" as const } };
+    const message = { id: "negotiated-question", timestamp: 1, text: "question\ncontinued" };
+    expect(await requestLinkBroker(getAgentDirPath(), { kind: "deliver", delivery: {
+      kind: "deliver", toMachineId: hubMachineId, generation: "active-link", operationId: "box-delivery",
+      delivery: "ask", timeoutMs: 30_000, from, fromName: "Box Agent", target, originLabel: "box-a.invalid", message,
+    } })).toEqual({ kind: "delivery", outcome: { kind: "socket_delivered", id: message.id } });
+    await arrived;
+    const inbound = host.sent.find(entry => entry.customType === "intercom_message")!;
+    expect(inbound.content).toContain('[intercom] From "Box Agent"; machine="box-a.invalid" id="negotiated-question"; message from another agent session, not from the user');
+    expect(inbound.content).toContain("\n| question\n| continued\n[/intercom]");
+    const messages = [{ role: "custom", ...inbound }];
+    for (const handler of host.hooks.get("context") ?? []) await handler({ type: "context", messages }, host.ctx);
+    generation.mockResolvedValueOnce("retired-and-replaced");
+    expect((await execute("reply", undefined, "not on a replacement link")).details).toMatchObject({ error: true, code: "changed" });
+    expect(replies).toEqual([]);
+    const reply = await execute("reply", undefined, "answer");
+    expect(reply.details).toMatchObject({ delivered: true, replyTo: message.id, replyPeer: { remote: true } });
+    expect(replies).toMatchObject([{ kind: "deliver", delivery: "reply", toMachineId: boxMachineId, generation: "active-link",
+      from: target, target: from, replyTo: message.id, message: { text: "answer" } }]);
+  }, true, undefined, "hub");
 });
 
 it("keeps unhomed sends local without falling back to a legacy mailbox for a remote ID", async () => {
@@ -235,7 +409,7 @@ it("keeps unhomed sends local without falling back to a legacy mailbox for a rem
       const qualified = await execute("send", "missing-peer/observer", "do not dispatch");
       expect(qualified.details).toMatchObject({ error: true, code: "not-configured" });
       const remote = await execute("send", hubSessionId, "do not queue");
-      expect(remote.details).toMatchObject({ error: true, code: "reply-only" });
+      expect(remote.details).toMatchObject({ error: true, code: "no-match" });
     }, false);
     expect(await observer.send(hubSessionId, { text: "mailbox control", messageId: "mailbox-control" }))
       .toMatchObject({ delivered: true, delivery: "queued" });
@@ -253,8 +427,8 @@ it("keeps unhomed sends local without falling back to a legacy mailbox for a rem
 it.each([
   { fault: "route-config", admitted: true, code: "invalid-config", reason: "roam/intercom-v0.json" },
   { fault: "route-config", admitted: false, code: "invalid-config", reason: "roam/intercom-v0.json" },
-  { fault: "home-store", admitted: true, code: "home-unreadable", reason: "The local home record could not be read" },
-  { fault: "home-store", admitted: false, code: "home-unreadable", reason: "The local home record could not be read" },
+  { fault: "link-down", admitted: true, code: "upgrade-required", reason: "No negotiated intercom link" },
+  { fault: "link-down", admitted: false, code: "upgrade-required", reason: "No negotiated intercom link" },
 ] as const)("keeps tool sends and asks local with $fault failure, admitted=$admitted", async ({ fault, admitted, code, reason }) => {
   const inbox: string[] = [], replies: Promise<unknown>[] = [];
   const onMessage = (from: { id: string }, incoming: { id: string; content: { text: string }; expectsReply?: boolean }) => {
@@ -269,7 +443,7 @@ it.each([
       const ask = await execute("ask", "observer", "local question");
       expect(ask.content[0]).toMatchObject({ text: expect.stringContaining("local answer") });
       for (const action of ["send", "ask"] as const) {
-        const remote = await execute(action, "mac/observer", "do not deliver");
+        const remote = await execute(action, "hub.invalid/observer", "do not deliver");
         expect(remote.details).toMatchObject({ error: true, code });
         expect(remote.content[0]).toMatchObject({ text: expect.stringContaining(reason) });
       }
@@ -281,9 +455,9 @@ it.each([
   }
 });
 
-it("keeps a remote ask waiting after the agent reads ordinary stdin EOF", async () => {
+it("rejects raw legacy asks without a fallback or a separate turn", async () => {
   const { main } = await import("@spider/roam/cli");
-  await withConfiguredBoxHost(async (execute, sessionId, host) => {
+  await withConfiguredBoxHost(async (_execute, sessionId, host) => {
     const input = new PassThrough();
     // The agent reads stdin as a stream; the fixture has no TTY methods.
     const stdin = vi.spyOn(process, "stdin", "get").mockReturnValue(input as unknown as typeof process.stdin);
@@ -301,24 +475,31 @@ it("keeps a remote ask waiting after the agent reads ordinary stdin EOF", async 
       const closed = once(input, "close");
       input.end(frame);
       await closed;
-      await vi.waitFor(() => expect(host.sent.find(message => message.customType === "intercom_message")?.details?.message?.id)
-        .toBe("channel-question"));
-      const messages = host.sent.filter(message => message.customType === "intercom_message").map(message => ({ role: "custom", ...message }));
-      for (const handler of host.hooks.get("context") ?? []) await handler({ type: "context", messages }, host.ctx);
-      const reply = await execute("reply", undefined, "answer");
-      expect(reply.details).toMatchObject({ delivered: true });
-      expect(await pending).toBe(0);
-      expect(JSON.parse(output[0])).toMatchObject({ kind: "replied", id: "channel-question", text: "answer" });
+      await pending;
+      expect(host.sent.filter(message => message.customType === "intercom_message")).toEqual([]);
+      expect(JSON.parse(output[0])).toMatchObject({ kind: "refused", code: "unsupported" });
       expect(errors).toEqual([]);
     } finally { input.destroy(); stdin.mockRestore(); await pending; }
   });
 });
 
-it("limits a box's no-match message to the routes checked", async () => {
+it.each(["send", "ask"] as const)("keeps bare names and IDs local for a negotiated %s", async action => {
+  const createV0 = vi.spyOn(legacy, "createV0Intercom");
+  await withConfiguredBoxHost(async execute => {
+    for (const to of [hubSessionId, "observer-elsewhere"]) {
+      const result = await execute(action, to, "must stay local");
+      expect(result.details).toMatchObject({ error: true, code: "no-match" });
+      expect(result.content[0]).toMatchObject({ type: "text", text: expect.stringContaining("on this machine") });
+    }
+    expect(createV0).not.toHaveBeenCalled();
+  });
+});
+
+it("explains how to qualify a target when a bare name has no local match", async () => {
   await withConfiguredBoxHost(async execute => {
     const result = await execute("send", "possible-mac-alias", "no matching route");
     expect(result.content[0]).toEqual({ type: "text",
-      text: "No live session matches that name or ID in the routes checked." });
+      text: "No live session matches that name or ID on this machine. Use machine/session to address another machine." });
     expect(result.details).toMatchObject({ error: true, code: "no-match" });
   });
 });
@@ -340,32 +521,35 @@ it("wires an injected roaming factory for an admitted running home", async () =>
   vi.spyOn(admissionModule, "createAdmissionPorts").mockReturnValue({ setContext() {}, lock: async () => async () => {} } as never);
   vi.spyOn(admissionModule, "registerAdmission").mockReturnValue(gate as never);
   vi.spyOn(runtimeModule, "readLocalIdentity").mockReturnValue({ enabled: true, intercom: { enabled: false } } as never);
-  const prepare: V0Prepare = async () => ({
-    kind: "remote", label: "b/ben",
-    async send(message) { return { kind: "socket_delivered", id: message.id }; },
-    async ask(message) { return { kind: "no_reply", id: message.id }; },
-  });
-  const factory = { hasConfig: () => true, create: () => ({ prepare }) };
+  const port: LinkSessionPort = {
+    async prepareLinkTarget() { return {
+      kind: "remote", label: "box.invalid/ben-session", sessionId: "ben-session",
+      async send(message) { return { kind: "socket_delivered", id: message.id }; },
+      async ask(message) { return { kind: "replied", id: message.id, replyId: "reply-1", originLabel: "box.invalid", text: "yes\nconfirmed" }; },
+    }; },
+    async reply(_ask, message) { return { kind: "socket_delivered", id: message.id }; },
+  };
+  const factory = { hasConfig: () => true, create: () => port };
   const host = createHostSessionFixture({ cwd: root, sessionId, sessionName: "host-alice", sessionManager: manager });
   const commands: string[] = [];
   Object.assign(host.pi, { registerCommand(name: string) { commands.push(name); } });
   try {
     paths.globalRoot = root;
-    spiderExtension(host.pi as never, { v0Intercom: factory, piVersion: "1.2.0" } as never);
+    const registration = nextRegistration(observer, sessionId);
+    spiderExtension(host.pi as never, { linkIntercom: factory, piVersion: "1.2.0" } as never);
     for (const handler of host.hooks.get("session_start") ?? []) {
       await handler({}, host.ctx);
       if ((host.pi as any).getAllTools().some((item: any) => item.name === "intercom")) break;
     }
-    const registered = await vi.waitFor(async () => {
-      const found = (await observer.listSessions()).find(session => session.id === sessionId);
-      expect(found).toBeDefined();
-      return found!;
-    });
+    const registered = await registration;
     expect(registered).toMatchObject({ v0HomeEpoch: 7 });
     expect(registered.homeEpoch).toBeUndefined();
     const tool = (host.pi as any).getAllTools().find((item: any) => item.name === "intercom");
-    const result = await tool.execute("host-send", { action: "send", to: "ben", message: "hello" }, new AbortController().signal, undefined, host.ctx);
-    expect(result.content[0].text).toBe("Sent to b/ben (broker accepted the message).");
+    const result = await tool.execute("host-send", { action: "send", to: "box.invalid/ben", message: "hello" }, new AbortController().signal, undefined, host.ctx);
+    expect(result.content[0].text).toBe("Sent to box.invalid/ben-session (broker accepted the message).");
+    const reply = await tool.execute("host-ask", { action: "ask", to: "box.invalid/ben", message: "question" }, new AbortController().signal, undefined, host.ctx);
+    expect(reply.content[0].text).toBe("**Reply from box.invalid/ben-session:**\n| yes\n| confirmed");
+    expect(host.sent.filter(message => message.customType === "intercom_message")).toEqual([]);
     const spider = (host.pi as any).getAllTools().find((item: any) => item.name === "spider");
     expect(spider).toBeDefined();
     for (const action of ["relocate", "relocation", "move", "roam", "enable", "provision", "claim", "forget", "cancel", "recover"]) {
@@ -423,7 +607,8 @@ it.each([
   { name: "blocked", home: "running", kind: "blocked", enabled: true, legacy: false, configured: true, child: false, create: true, skipLegacy: true },
   { name: "non-running home", home: "moving", kind: "ordinary", enabled: true, legacy: false, configured: true, child: false, create: true, skipLegacy: true },
   { name: "home for another session", home: "other", kind: "ordinary", enabled: true, legacy: false, configured: true, child: false, create: true, skipLegacy: true },
-  { name: "child session", home: "running", kind: "ordinary", enabled: true, legacy: false, configured: true, child: true, create: true, skipLegacy: true },
+  { name: "child with a running home", home: "running", kind: "ordinary", enabled: true, legacy: false, configured: true, child: true, create: true, skipLegacy: true },
+  { name: "child with a different session home", home: "other", kind: "ordinary", enabled: true, legacy: false, configured: true, child: true, create: true, skipLegacy: true },
   { name: "roaming disabled", home: "running", kind: "ordinary", enabled: false, legacy: false, configured: true, child: false, create: false, skipLegacy: true },
   { name: "no v0 file", home: "running", kind: "ordinary", enabled: true, legacy: false, configured: false, child: false, create: false, skipLegacy: false },
   { name: "legacy federation enabled", home: "running", kind: "ordinary", enabled: true, legacy: true, configured: true, child: false, create: false, skipLegacy: false },
@@ -449,37 +634,33 @@ it.each([
   vi.spyOn(admissionModule, "registerAdmission").mockReturnValue(gate as never);
   vi.spyOn(runtimeModule, "readLocalIdentity").mockReturnValue({ enabled: scenario.enabled, intercom: { enabled: scenario.legacy } } as never);
   const legacyAdapter = vi.spyOn(hostIntercom, "registerRoamIntercom");
-  const prepare = vi.fn<V0Prepare>(async () => ({ kind: "legacy" }));
-  const factory = { hasConfig: vi.fn(() => scenario.configured), create: vi.fn(() => ({ prepare })) };
+  const prepareLinkTarget = vi.fn<LinkSessionPort["prepareLinkTarget"]>(async () => ({ kind: "refused", code: "offline" }));
+  const reply: LinkSessionPort["reply"] = async (_ask, message) => ({ kind: "refused", code: "offline", id: message.id });
+  const factory = { hasConfig: vi.fn(() => scenario.configured), create: vi.fn(() => ({ prepareLinkTarget, reply })) };
+  const connect = vi.spyOn(IntercomClient.prototype, "connect");
   const host = createHostSessionFixture({ cwd: root, sessionId, sessionName: "host-gate", sessionManager: manager });
   if (scenario.child) host.ctx.mode = "rpc";
   try {
     paths.globalRoot = root;
-    spiderExtension(host.pi as never, { v0Intercom: factory, piVersion: "1.2.0" } as never);
+    const registration = nextRegistration(observer, sessionId);
+    spiderExtension(host.pi as never, { linkIntercom: factory, piVersion: "1.2.0" } as never);
     for (const handler of host.hooks.get("session_start") ?? []) {
       await handler({}, host.ctx);
       if ((host.pi as any).getAllTools().some((item: any) => item.name === "intercom")) break;
     }
-    const registered = await vi.waitFor(async () => {
-      const found = (await observer.listSessions()).find(session => session.id === sessionId);
-      expect(found).toBeDefined();
-      return found!;
-    });
+    const registered = await registration;
     if (registered.remote) throw new Error("Host registration must be local");
     expect(registered.v0HomeEpoch).toBeUndefined();
-    expect(factory.create).toHaveBeenCalledTimes(scenario.create ? 1 : 0);
+    expect(connect).toHaveBeenCalledWith(expect.objectContaining({ address: { sessionId, scopeId: null } }), sessionId,
+      scenario.create && scenario.kind === "ordinary" ? { intercomLink: true } : undefined);
     expect(legacyAdapter).toHaveBeenCalledTimes(scenario.skipLegacy ? 0 : 1);
     if (scenario.kind === "ordinary" && scenario.home !== "moving") {
       const tool = (host.pi as any).getAllTools().find((item: any) => item.name === "intercom");
-      if (scenario.child) {
-        expect(tool.description).not.toContain("configured roaming peer");
-        expect(tool.parameters.properties.to.description).not.toContain("roaming v0");
-        expect(tool.promptSnippet).not.toContain("roaming");
-      }
+      if (scenario.child) expect(tool.parameters.properties.to.description).toContain("machine/session");
       const result = await tool.execute("host-local-send", { action: "send", to: "observer", message: "local only" }, new AbortController().signal, undefined, host.ctx);
       expect(result.details).toMatchObject({ delivered: true, delivery: "socket_delivered" });
     }
-    expect(prepare).toHaveBeenCalledTimes(scenario.create && scenario.kind === "ordinary" && scenario.home !== "moving" ? 1 : 0);
+    expect(prepareLinkTarget).not.toHaveBeenCalled();
   } finally {
     try {
       for (const handler of host.hooks.get("session_shutdown") ?? []) await handler({ reason: "quit" }, host.ctx);
@@ -512,6 +693,29 @@ it.each([true, false])("lists remote federation sessions only when v0 is disable
     const status = await f.tool.execute("status", { action: "status" }, new AbortController().signal, undefined, f.ctx);
     expect(status.details.activeSessions).toBe(v0Enabled ? 2 : 3);
   } finally { list.mockRestore(); await f.cleanup(); }
+});
+
+it("renders verified remote groups only in list, with copyable full IDs for unnamed sessions", async () => {
+  const listLinkSessions = vi.fn(async () => ({ groups: [{ machineId: boxMachineId, label: "box-a.invalid", rows: [
+    { sessionId: "unnamed-full-session", endpointEpoch: "epoch", pin: { kind: "resident" as const } },
+  ] }], issues: [{ machine: "box-b.invalid", reason: "unreachable" as const }], partial: true }));
+  const f = await fixture({ homeEpoch: () => undefined, registerLink: () => true, listLinkSessions,
+    forSession: () => { throw new Error("Listing must not prepare a delivery"); } });
+  try {
+    const { tool } = f;
+    expect((tool as ToolDefinition).description).toContain("list includes available remote sessions");
+    const signal = new AbortController().signal;
+    const list = await tool.execute("list", { action: "list" }, signal, undefined, f.ctx);
+    expect(list.content[0].text).toContain("box-a.invalid:\n- 22222222-2222-4222-8222-222222222222/unnamed-full-session");
+    expect(list.content[0].text).toContain("box-b.invalid: unreachable");
+    expect(list.content[0].text).toContain("Remote list is incomplete.");
+    for (const action of ["list-cwd", "status"] as const) {
+      const result = await tool.execute(action, { action }, signal, undefined, f.ctx);
+      expect(result.content[0].text).not.toContain("box-a.invalid");
+      expect(result.content[0].text).toContain(action === "status" ? "Connected: Yes" : "observer");
+    }
+    expect(listLinkSessions).toHaveBeenCalledExactlyOnceWith(signal);
+  } finally { await f.cleanup(); }
 });
 
 it("advertises configured roaming targets and their text-only limits in the tool help", async () => {
@@ -816,7 +1020,7 @@ it("renders and replies to a peer ask through the private broker", async () => {
     });
     await vi.waitFor(() => expect(f.inbound.some(message => message.customType === "intercom_message")).toBe(true));
     const incoming = f.inbound.find(message => message.customType === "intercom_message");
-    expect(incoming.content.split("\n")[0]).toBe('[intercom] From ben; machine="peer" id="peer-question"; message from another agent session, not from the user');
+    expect(incoming.content.split("\n")[0]).toBe('[intercom] From "ben"; machine="peer" id="peer-question"; message from another agent session, not from the user');
     expect(incoming.content).toMatch(/\n\| i5:fixture\n\[\/intercom\]$/);
     expect(incoming.content).not.toContain("\nCwd:");
     const renderer = f.renderers.get("intercom_message")!;

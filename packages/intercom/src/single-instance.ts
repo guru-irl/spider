@@ -1,6 +1,6 @@
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import localIntercom, { type BackgroundWarningReporter, type IntercomAccentOptions, type IntercomBrokerPort, type IntercomRegistration } from './local.js';
-import type { V0ToolOptions } from './roam-v0.js';
+import type { RoamIntercomToolOptions } from './host-api.js';
 import { INTERCOM_EXTENSION_REGISTRY_READY_EVENT } from './extension-api.js';
 
 export const INTERCOM_CONFLICT_MESSAGE = 'Another intercom extension is loaded. Remove its package or extension entry and run /reload.';
@@ -11,7 +11,7 @@ export function intercomConflict(pi: Pick<ExtensionAPI, 'events'>): 'intercom-ex
   return instances.get(pi.events)?.conflict ? 'intercom-extension-conflict' : undefined;
 }
 
-export function registerIntercomOnce(pi: ExtensionAPI, brokerPort?: IntercomBrokerPort, v0?: V0ToolOptions, reportBackgroundWarning?: BackgroundWarningReporter, accentOptions?: IntercomAccentOptions): IntercomRegistration {
+export function registerIntercomOnce(pi: ExtensionAPI, brokerPort?: IntercomBrokerPort, v0?: RoamIntercomToolOptions, reportBackgroundWarning?: BackgroundWarningReporter, accentOptions?: IntercomAccentOptions): IntercomRegistration {
   const existing = instances.get(pi.events);
   if (existing) return existing.registration;
   let local: IntercomRegistration | undefined;

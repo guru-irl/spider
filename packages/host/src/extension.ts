@@ -1,7 +1,8 @@
 import { MoveSetupError } from "@spider/roam/setup-failure";
 import { createMoveActivation } from "./roam/move-activation";
 import { readLocalIdentity } from "@spider/roam/runtime";
-import { createV0Intercom, hasV0IntercomConfig } from "@spider/roam/relocate/intercom";
+import { hasV0IntercomConfig } from "@spider/roam/relocate/intercom";
+import { createHostIntercomLink } from "./roam/intercom-link.js";
 import { fileURLToPath } from "node:url";
 import { registerIntercomOnce, intercomConflict, type IntercomBrokerPort } from "@spider/intercom";
 import { localMachineLabel, withIntercomCards } from "./intercom-cards.js";
@@ -118,7 +119,6 @@ import { createAdmissionPorts, protectAdmissionApi, registerAdmission } from "./
 import { createStopIntent } from "./shutdown-intent.js";
 import { ordinaryWorkAllowed as isOrdinaryWorkAllowed } from "./roam/activation.js";
 import { createHostIntercomPorts, registerRoamIntercom } from "./roam/intercom.js";
-import type { V0Prepare, V0PrepareReply } from "@spider/intercom/roam-v0";
 
 export { registerGlobalAction as registerAction };
 
@@ -994,9 +994,9 @@ async function dispatchWithDoctorSnapshot(
   }
 }
 
-type V0IntercomFactory = { hasConfig(root: string): boolean; create(root: string): { prepare: V0Prepare; prepareReply?: V0PrepareReply } };
+type LinkIntercomFactory = { hasConfig(root: string): boolean; create: typeof createHostIntercomLink };
 
-export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBroker?: IntercomBrokerPort; bootId?: () => Promise<string>; copyButtons?: { host: CopyButtonsHost; copy: (text: string) => Promise<void> }; inputBand?: InputBandHost; runView?: RunViewHost; piVersion?: string; v0Intercom?: V0IntercomFactory; decisions?: DecisionSessionPorts } = {}): void {
+export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBroker?: IntercomBrokerPort; bootId?: () => Promise<string>; copyButtons?: { host: CopyButtonsHost; copy: (text: string) => Promise<void> }; inputBand?: InputBandHost; runView?: RunViewHost; piVersion?: string; linkIntercom?: LinkIntercomFactory; decisions?: DecisionSessionPorts } = {}): void {
   // Admission must be the first session_start registration, before any producer opens a writer.
   const stopIntent = createStopIntent();
   const admissionPorts = createAdmissionPorts(ports.bootId ? { bootId: ports.bootId } : {}, stopIntent.request);
@@ -1060,12 +1060,11 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   const sessionTargetName = (target: string) => intercomSessionNames?.lookup(target);
   try {
     intercomSessionNames = registerIntercomSessionNames(activity.pi.events);
-    const v0Factory = ports.v0Intercom ?? { hasConfig: hasV0IntercomConfig, create: createV0Intercom };
-    const v0Configured = hasRoamIdentity && !legacyIntercomEnabled && v0Factory.hasConfig(paths.globalRoot);
-    const v0Intercom = v0Configured && roamingEnabled ? v0Factory.create(paths.globalRoot) : undefined;
-    const v0 = v0Intercom ? {
-      prepare: v0Intercom.prepare,
-      prepareReply: v0Intercom.prepareReply,
+    const linkFactory = ports.linkIntercom ?? { hasConfig: hasV0IntercomConfig, create: createHostIntercomLink };
+    const v0Configured = hasRoamIdentity && !legacyIntercomEnabled && linkFactory.hasConfig(paths.globalRoot);
+    const link = v0Configured && roamingEnabled ? {
+      forSession: (source: Parameters<typeof createHostIntercomLink>[1]) => linkFactory.create(paths.globalRoot, source),
+      registerLink: ordinaryWorkAllowed,
       homeEpoch(sessionId: string): number | undefined {
         if (process.env.PI_SUBAGENT_CHILD === "1") return undefined;
         const current = admission.inspect(), home = current.home;
@@ -1083,7 +1082,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
         if (id === ownId || (remote === false && id.length >= 8 && ownId.startsWith(id))) return sessionAccent(ctx.sessionManager).hex;
       }
       return intercomSessionNames?.accent(id ?? name ?? "");
-    }), ports.intercomBroker, v0,
+    }), ports.intercomBroker, link,
       (ctx, text) => backgroundWarning(ctx, text, "intercom"), {
         accent: ctx => sessionAccent(ctx.sessionManager).hex,
         onPeerSession: session => intercomSessionNames?.observe(session),

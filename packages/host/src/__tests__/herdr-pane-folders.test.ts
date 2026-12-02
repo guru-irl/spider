@@ -82,8 +82,8 @@ test('a linked arrival without a workspace map is portable and refuses a replace
   expect(await access.locateFolder(sub)).toEqual({ repoKey: 'linked-repo', workspaceId: 'arrival', relativeCwd: 'src' });
   expect(await access.resolveFolder('linked-repo', 'arrival', 'src')).toEqual({ cwd: sub, exists: true });
   renameSync(arrival, join(f.root, 'old')); mkdirSync(sub, { recursive: true });
-  await expect(access.locateFolder(sub)).rejects.toThrow();
-  await expect(access.resolveFolder('linked-repo', 'arrival', 'src')).rejects.toThrow();
+  await expect(access.locateFolder(sub)).rejects.toThrow(`Folder association no longer matches ${arrival}`);
+  await expect(access.resolveFolder('linked-repo', 'arrival', 'src')).rejects.toThrow(`Folder association no longer matches ${arrival}`);
 });
 test('nested overlapping mappings are ambiguous rather than guessed', async () => {
   const f = createReplica('global', '11111111-1111-4111-8111-111111111111'); fixtures.push(f);

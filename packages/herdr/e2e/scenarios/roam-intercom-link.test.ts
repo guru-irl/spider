@@ -75,6 +75,9 @@ async function exchange(suite: Suite, homed = false): Promise<void> {
   expect(hubPin.pin).toMatchObject({ kind: homed ? 'homed' : 'resident' });
   expect(boxPin.pin).toMatchObject({ kind: homed ? 'homed' : 'resident' });
   const generation = await fixture.negotiate(boxPin, hubPin);
+  const doctor = await suite.invoke(process.execPath, [fixture.hub.cli, 'roam', 'doctor'], fixture.hub.env);
+  expect(doctor.stdout.split('\n'), doctor.stderr).toContain(`intercom-link: ${box.alias} up`);
+  await suite.evidence('hub-link-doctor.json', doctor);
   const boxId = await send(suite, box, hub, 'box-to-hub');
   const hubId = await send(suite, hub, box, 'hub-to-box');
   await askAndReply(suite, hub, box, 'hub-to-box');
@@ -117,7 +120,8 @@ async function replyOnly(suite: Suite): Promise<void> {
 }
 
 async function mixed(suite: Suite, old: 'hub' | 'box'): Promise<void> {
-  const fixture = await linkFixture(suite, { [old]: 'previous' });
+  const fixture = await linkFixture(suite, { [old]: 'previous', traceLegacy: old === 'hub' });
+  expect(fixture.builds.hub.digests['dist/roam/cli-main.mjs']).not.toBe(fixture.builds.box.digests['dist/roam/cli-main.mjs']);
   const { hub, box } = await fixture.homed();
   const hubLocal = await fixture.resident('hub', 'hub-local'), boxLocal = await fixture.resident('box', 'box-local');
   await fixture.startHub();
@@ -139,11 +143,15 @@ async function mixed(suite: Suite, old: 'hub' | 'box'): Promise<void> {
   const newRefusal = await refused(current, previous, 'no-current-to-old-delivery', 'upgrade-required');
   const legacyArgv = (await suite.cores!.records()).slice(calls.length).filter(({ argv }) => argv.some((arg, i) =>
     arg === '--v0' && ['intercom', 'link'].includes(argv[i + 1])));
-  expect(legacyArgv).toEqual([]);
+  if (old === 'box') expect(legacyArgv).toEqual([]);
+  const priorDirectCalls = old === 'hub' ? (await fixture.legacyBoxCalls()).length : 0;
   const oldRefusal = await refused(previous, current, 'no-old-to-current-delivery', old === 'box' ? 'reply-only' : 'unsupported');
+  const oldDirectCalls = old === 'hub' ? (await fixture.legacyBoxCalls()).slice(priorDirectCalls) : [];
+  if (old === 'hub') expect(oldDirectCalls.some(argv => argv.slice(-4).join(' ') === 'roam agent --v0 intercom')).toBe(true);
   await send(suite, hub, hubLocal, 'mixed-hub-local');
   await send(suite, box, boxLocal, 'mixed-box-local');
-  await suite.evidence('mixed-release-refusals.json', { old, newRefusal, oldRefusal, legacyArgv });
+  await suite.evidence('mixed-release-refusals.json', { old, newRefusal, oldRefusal,
+    ...(old === 'box' ? { legacyArgv } : { oldDirectCalls }) });
   if (old === 'box') {
     const runtime = hubRuntime(fixture), ports = firstHomePorts(runtime.adapters.ports, boxLocal);
     const move = await relocate({ sessionId: boxLocal.id as SessionId, destinationMachine: boxLocal.machineId }, ports);
@@ -296,6 +304,7 @@ async function routeLoss(suite: Suite): Promise<void> {
   const active = submitBoxLinkOperation(box.agent, hub.machineId, pending);
   const pickup = await gates.ready('poll-picked-up', deadline(20_000));
   try {
+    await fixture.clearPollFault();
     expect(pickup.marker).toBe(pending.message.id);
     await fixture.changeRoute(false);
   } finally { gates.release('poll-picked-up'); }
@@ -369,5 +378,5 @@ export const scenarios: readonly ScenarioDefinition[] = [
   { id: storyId('R24-fence'), title: 'the resident fence survives broker restarts around the first home write', tiers: ['headless'], run: residentFence },
   { id: storyId('R24-origin'), title: 'the hub refuses a sender that is not the polled box', tiers: ['headless'], run: mismatchedOrigin },
   { id: storyId('R24-route'), title: 'route loss retires picked-up work without replay', tiers: ['headless'], run: routeLoss },
-  { id: storyId('R24-latency'), title: 'healthy link delivery p99 stays within 3 s', tiers: ['headless'], run: healthyDelivery },
+  { id: storyId('R24-latency'), title: 'healthy box-to-hub link delivery p99 stays within 3 s', tiers: ['headless'], run: healthyDelivery },
 ];

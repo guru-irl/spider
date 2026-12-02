@@ -30,10 +30,10 @@ If the upgrade reports `pi <new> installed; the Spider release was not switched`
 
 ## Enable intercom on one box
 
-1. Start with one box. Before you approve installation on the box, compare the release archive's SHA-256 with the owner-approved release manifest. Stop if the hash differs.
-2. Deploy the matching roaming CLI, hub service, intercom broker, and Pi extension together on the hub. On the box, install the matching CLI, broker, and extension together, then enable the box.
-3. Keep the Herdr route on the hub. Remove any configured route from the box to the hub. Run `spider roam doctor <alias>` on the hub and check for `intercom-link: <alias> up`. Restart the Pi sessions that should use the link. Sessions that have not restarted keep local intercom only.
-4. Test a send and an ask with a reply in each direction. Address the remote session with `machine/session`, using the machine's enrollment alias and the session's name or full ID. A bare name or ID stays local.
+1. Start with one box. If you use `--release <tarball>`, run `shasum -a 256 <tarball>` on the hub. Compare the result with the matching entry in `SHA256SUMS` on the approved GitHub release. See [verify the release](../release-process.md#install-or-verify-the-release). Stop if the hashes differ.
+2. Install the same Spider release on the hub and the box. Follow the [hub update instructions](../reference.md#install-update-and-remove) and the [box upgrade procedure](#upgrade-a-box). Those installs include the CLI, hub service, broker, and Pi extension.
+3. Keep the Herdr route on the hub. Remove any configured route from the box to the hub. Run `spider roam doctor` on the hub and check for `intercom-link: <box-alias> up`. Restart the Pi sessions that should use the link. Sessions that have not restarted keep local intercom only.
+4. Test a send and an ask with a reply in each direction. From the hub, address the box session as `<box-alias>/<session>`. From the box, use `mac/<session>`, the hub alias written by setup, or `<hub-machine-id>/<session>`. Use the session's name or full ID. A bare name or ID stays local.
 
 Mixed releases cannot deliver remote intercom traffic to each other. Update both sides rather than trying another route. A session's first move requires the source machine to run the current roaming release. If the source broker cannot fence resident intercom delivery, roaming refuses the move before assigning the home.
 
@@ -43,7 +43,7 @@ Set `remoteInbound` in `intercom/config.json` under the receiving machine's Pi a
 
 `inboundTrigger: never` prevents a message from starting a turn in an idle session. It does not keep admitted text out of the session's context. A busy interactive session can receive that text as a steer under any `inboundTrigger` setting. To block unsolicited remote text, use `remoteInbound: replies`.
 
-To roll back, close the negotiated links. Work that was not handed off is refused. Work handed off without a confirmed result may report `unknown`; it may already have arrived. Keep local intercom available and leave session homes unchanged. Do not turn the old direct path back on or replay unconfirmed messages.
+To close a negotiated link, run `hc machine rm <box-alias> --json` on the hub's Herdr core. This also removes the route used for other roaming access to that box. Work that was not handed off is refused. Work handed off without a confirmed result may report `unknown`; it may already have arrived. Keep local intercom available and leave session homes unchanged. Do not restore the old direct path, which called the box's legacy intercom helper without negotiating a link. Do not replay unconfirmed messages.
 
 ## Forget and remove a box
 

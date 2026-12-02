@@ -45,6 +45,7 @@ export interface LinkFixture {
   hub: V0FixtureMachine;
   box: V0FixtureMachine;
   peer: Peer;
+  builds: Record<Side, PackedBuild>;
   broker: Record<Side, OwnedProcess>;
   timingFile: string;
   launch(machine: V0FixtureMachine, session: Pick<LinkEndpoint, 'id' | 'file' | 'cwd'>, name: string): Promise<LinkEndpoint>;
@@ -57,6 +58,8 @@ export interface LinkFixture {
   boxHelper(side: Side, operation: string[], input: unknown): Promise<HcResult>;
   changeRoute(connected: boolean): Promise<void>;
   armPollFault(fault: PollFault): Promise<void>;
+  clearPollFault(): Promise<void>;
+  legacyBoxCalls(): Promise<string[][]>;
 }
 
 export async function transcript(file: string): Promise<SessionEntry[]> {
@@ -141,9 +144,13 @@ export async function socketPeer(machine: V0FixtureMachine): Promise<SocketPeer>
 
 type TimingPhase = 'admitted' | 'pickedUp' | 'accepted' | 'acknowledged';
 type TimingRow = { messageId: string; phase: TimingPhase; ns: string };
+type TimingViolation = { violation: string; keys: string[] };
 export type DeliveryEvent = { messageId: string; admittedMs: number; pickedUpMs: number; acceptedMs: number; acknowledgedMs: number };
 export async function deliveryEvents(file: string, messageIds: readonly string[]): Promise<DeliveryEvent[]> {
-  const rows = (await readFile(file, 'utf8')).split('\n').slice(0, -1).map(line => JSON.parse(line) as TimingRow);
+  const records = (await readFile(file, 'utf8')).split('\n').slice(0, -1).map(line => JSON.parse(line) as TimingRow | TimingViolation);
+  const violation = records.find((row): row is TimingViolation => 'violation' in row);
+  if (violation) throw new Error(`Intercom delivery timing event has unexpected fields: ${violation.keys.join(', ')}`);
+  const rows = records as TimingRow[];
   return messageIds.map(messageId => {
     const matching = rows.filter(row => row.messageId === messageId);
     expect(matching.map(row => row.phase), 'Broker delivery timing phases').toEqual(['admitted', 'pickedUp', 'accepted', 'acknowledged']);
@@ -158,7 +165,7 @@ const timingPreload = fileURLToPath(new URL('./roam-intercom-timing.mjs', import
 const pollHook = fileURLToPath(new URL('./roam-intercom-poll-hook.mjs', import.meta.url));
 const quote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
 
-export async function linkFixture(suite: Suite, options: { hub?: Release; box?: Release; remoteInbound?: 'replies'; timing?: true; pollFault?: true } = {}): Promise<LinkFixture> {
+export async function linkFixture(suite: Suite, options: { hub?: Release; box?: Release; remoteInbound?: 'replies'; timing?: true; pollFault?: true; traceLegacy?: boolean } = {}): Promise<LinkFixture> {
   if (process.platform !== 'linux' || !suite.cores) throw new HarnessError('missing-prerequisite', 'The intercom link story needs two owned Linux cores');
   const { local, dest, machine: boxAlias, wrapper, hc } = suite.cores;
   const dir = suite.ownPath(mkdtempSync(join(suite.root, 'i')));
@@ -180,6 +187,18 @@ export async function linkFixture(suite: Suite, options: { hub?: Release; box?: 
     stageMachine(suite, dest, randomUUID(), boxAlias, machineDirs[1], build.box),
   ]);
   const machines = { hub, box };
+  const legacyTrace = join(dir, 'legacy-box-cli.jsonl');
+  if (options.traceLegacy) {
+    await writeFile(legacyTrace, '', { mode: 0o600 });
+    const wrapper = await readFile(box.cli, 'utf8');
+    const trace = `import { appendFileSync } from 'node:fs';\nconst args = process.argv.slice(2);\n` +
+      `if (args.some((arg, i) => arg === '--v0' && args[i + 1] === 'intercom')) appendFileSync(${JSON.stringify(legacyTrace)}, JSON.stringify(args) + '\\n');\n`;
+    await writeFile(`${box.cli}.next`, trace + wrapper, { mode: 0o600 });
+    await rename(`${box.cli}.next`, box.cli);
+  }
+  async function legacyBoxCalls(): Promise<string[][]> {
+    return (await readFile(legacyTrace, 'utf8')).split('\n').slice(0, -1).map(line => JSON.parse(line) as string[]);
+  }
   await configureMachine(suite, hub, 'hub', hub.machineId);
   await configureMachine(suite, box, 'box', hub.machineId);
   const faultFile = join(dir, 'poll-fault.json');
@@ -187,6 +206,7 @@ export async function linkFixture(suite: Suite, options: { hub?: Release; box?: 
     await writeFile(`${faultFile}.next`, JSON.stringify(fault), { mode: 0o600 });
     await rename(`${faultFile}.next`, faultFile);
   }
+  async function clearPollFault(): Promise<void> { await rm(faultFile); }
   let node = process.execPath;
   if (options.pollFault) {
     node = join(dir, 'box-node');
@@ -244,9 +264,8 @@ exec ${quote(process.execPath)} "$@"
   }
   async function startHub(): Promise<OwnedProcess> {
     const log = suite.ownPath(join(suite.root, 'hub-service.log'));
-    // A held-poll caller can restart hc while teardown is stopping the core.
     const processHandle = spawnOwned(suite.ledger, { label: 'intercom-hub', command: process.execPath,
-      args: [hub.cli, 'roam', 'hub-v0'], env: hub.env, cwd: dir, stdio: { log }, startsCores: true });
+      args: [hub.cli, 'roam', 'hub-v0'], env: hub.env, cwd: dir, stdio: { log } });
     const control = join(hub.root, 'roam', 'relocate.sock');
     await waitFor('packaged hub opens its control socket', () => {
       if (processHandle.child.exitCode !== null || processHandle.child.signalCode !== null) throw new Error('The packaged hub exited before opening control');
@@ -287,6 +306,6 @@ exec ${quote(process.execPath)} "$@"
     expect(await currentHubLinkGeneration(hub.root, box.machineId)).toBe(generation);
     return generation!;
   }
-  return { hub, box, peer, launch, resident, homed, startHub, startBroker, broker, negotiate, configuredBoxRoutesToHub,
-    timingFile, armPollFault, boxHelper, changeRoute };
+  return { hub, box, peer, builds: build, launch, resident, homed, startHub, startBroker, broker, negotiate, configuredBoxRoutesToHub,
+    timingFile, armPollFault, clearPollFault, legacyBoxCalls, boxHelper, changeRoute };
 }

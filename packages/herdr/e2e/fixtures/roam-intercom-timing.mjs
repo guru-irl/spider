@@ -7,8 +7,12 @@ import { appendFileSync } from 'node:fs';
 const file = process.env.SPIDER_E2E_LINK_TIMING_FILE;
 if (!file) throw new Error('Missing intercom timing file');
 channel('spider.intercom.delivery').subscribe(event => {
-  if (Object.keys(event).sort().join(',') !== 'messageId,monotonicNs,phase')
-    throw new Error('Intercom delivery timing must contain only an ID, phase, and clock reading');
+  const keys = event && typeof event === 'object' ? Object.keys(event).sort() : [];
+  if (keys.join(',') !== 'messageId,monotonicNs,phase') {
+    // Record field names only. A violation must not copy message contents.
+    appendFileSync(file, JSON.stringify({ violation: 'unexpected keys', keys }) + '\n');
+    return;
+  }
   const { messageId, phase, monotonicNs } = event;
   appendFileSync(file, JSON.stringify({ messageId, phase, ns: String(monotonicNs) }) + '\n');
 });

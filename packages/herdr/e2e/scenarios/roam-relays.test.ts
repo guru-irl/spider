@@ -264,6 +264,9 @@ async function relayPoll(suite: Suite): Promise<void> {
   try {
     const emptyCall = open('empty', 20_000);
     const firstStart = await startedAfter(-1, emptyCall);
+    const probe = await open('empty-probe', 0).reply;
+    expect(probe.submissions).toEqual([]);
+    expect(emptyCall.returned()).toBe(false);
     const empty = await emptyCall.reply;
     expect(empty.submissions).toEqual([]);
 
@@ -289,8 +292,9 @@ async function relayPoll(suite: Suite): Promise<void> {
     expect(overlap.returned()).toBe(false);
     const final = await overlap.reply;
     expect(final.submissions).toEqual([]);
-    const proof = { emptyCallMs: empty.callMs, handoffCallMs: handoff.callMs, handoffId: message.id, resultCallMs: quick.callMs,
-      resultBeforeHeldReply: true, finalCallMs: final.callMs, callStartMs: [firstStart, handoffStart, overlapStart] };
+    const proof = { emptyCallMs: empty.callMs, emptyProbeBeforeHeldReply: true, handoffCallMs: handoff.callMs,
+      handoffId: message.id, resultCallMs: quick.callMs, resultBeforeHeldReply: true,
+      finalCallMs: final.callMs, callStartMs: [firstStart, handoffStart, overlapStart] };
     await suite.evidence('H-relay-poll-proof.json', proof);
     console.log(`H-relay-poll calls: ${JSON.stringify(proof)}`);
   } finally {

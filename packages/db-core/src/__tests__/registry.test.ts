@@ -611,18 +611,23 @@ it.each(["absent", "directory", "dangling symlink"] as const)(
     setGlobalDbPathForTests(file);
     if (roamEntry === "directory") mkdirSync(roam);
     if (roamEntry === "dangling symlink") symlinkSync(join(root, "missing"), roam, "dir");
+    const project = resolveProject(cwd, { mode: "read-only" });
+    openDbAt(project.repoDbPath, "repo").close();
     chmodSync(file, 0o000);
     const denied = expect.objectContaining({ code: "EACCES" });
     const resolveReadOnly = () => resolveProject(cwd, { mode: "read-only" });
     try {
       expect(() => openRoamingCatalogReadOnly()).toThrowError(denied);
       if (roamEntry === "absent") {
-        expect(resolveReadOnly()).toMatchObject({ storage: "native", dbPath: join(cwd, ".spider", "project.db") });
+        expect(resolveReadOnly()).toMatchObject({ storage: "native", dbPath: join(cwd, ".spider", "project.db"), catalogUnavailable: true });
         expect(worktreeRoot(cwd)).toBe(cwd);
         expect(projectRoot(cwd)).toBe(join(cwd, ".spider"));
+        const repo = openRepoReadOnly(project);
+        try { expect(repo?.raw.name).toBe(project.repoDbPath); }
+        finally { repo?.close(); }
         expect(repoRoot(cwd)).toBe(join(cwd, ".git", "spider"));
       } else {
-        for (const resolve of [resolveReadOnly, () => worktreeRoot(cwd), () => projectRoot(cwd), () => repoRoot(cwd)]) {
+        for (const resolve of [resolveReadOnly, () => worktreeRoot(cwd), () => projectRoot(cwd), () => repoRoot(cwd), () => openRepoReadOnly(project)]) {
           expect(resolve).toThrowError(denied);
         }
       }

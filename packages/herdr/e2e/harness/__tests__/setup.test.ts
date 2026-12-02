@@ -32,7 +32,7 @@ async function fixture() {
       digests: Object.fromEntries(PACKED_ENTRIES.map(entry => [entry, '0'.repeat(64)])) as PackedBuild['digests'] },
     pi: { root, bin: own(join(root, 'bin')), launcher: own(join(root, 'bin/pi')), observerDir: own(join(root, 'observer')), scriptPath: own(join(root, 'script.json')), gateSocket: own(join(root, 'gate.sock')), providerPath: join(root, 'provider.mjs'), observerPath: join(root, 'observer.mjs'), env, story: id },
     evidenceDirectory: join(root, 'evidence'), cleanupProofPath: join(root, 'cleanup.json'),
-    evidence: unexpected, keepEvidence: unexpected, hc: unexpected, launchPi: unexpected, project: unexpected, gates: unexpected, app: unexpected, close: unexpected,
+    evidence: unexpected, keepEvidence: unexpected, hc: unexpected, launchPi: unexpected, project: unexpected, projectInHome: unexpected, gates: unexpected, app: unexpected, close: unexpected,
     ownPath: own,
     invoke: async (binary, argv, invokeEnv) => {
       calls.push({ binary, argv, env: invokeEnv }); return { exitCode: 19, stdout: 'actual-out', stderr: 'actual-error' };

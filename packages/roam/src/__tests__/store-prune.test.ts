@@ -1,8 +1,9 @@
 import { afterEach, expect, it } from "vitest";
-import { chmodSync, existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { lstatSync, renameSync, chmodSync, existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createReplica } from "@spider/db-core/testutil";
 import { localEntries, readLocal, writeLocal } from "@spider/db-core/roam/local-state";
+import { linkVerifiedStore, readStoreLink } from "@spider/db-core/roam/store-links";
 import { pruneMissingStores } from "../store-prune";
 import { listStoreKeys, storeInventoryDiagnostic } from "../store-inventory";
 const fixtures: ReturnType<typeof createReplica>[] = [];
@@ -147,4 +148,19 @@ it.each(["home", "action"])("keeps a missing workspace required by a live %s", m
   expect(pruneMissingStores(f.db, true)).toMatchObject({ candidates: [], removed: [], unavailable: [expect.objectContaining({ check: "session-in-use", path })] });
   expect(f.db.prepare("SELECT path FROM roam_workspace_maps").all()).toEqual([{ path }]);
   expect(localEntries(f.db, "store-prune")).toEqual([]);
+});
+
+
+it("reports a missing verified locator without forgetting its store identity", () => {
+  const global = fixture();
+  const repo = createReplica("repo", global.machineId); fixtures.push(repo);
+  const file = repo.db.raw.name, stat = lstatSync(file, { bigint: true });
+  const streamId = repo.db.prepare("SELECT stream_id FROM roam_meta").pluck().get() as string;
+  linkVerifiedStore(global.db, { key: repo.storeKey, file, storage: "native", machineId: global.machineId,
+    streamId, dev: String(stat.dev), ino: String(stat.ino) });
+  renameSync(file, file + ".old");
+  const result = pruneMissingStores(global.db, true);
+  expect(result.unavailable).toContainEqual(expect.objectContaining({ key: repo.storeKey, path: file, check: "store-link-unverified" }));
+  expect(result.removed).toEqual([]);
+  expect(readStoreLink(global.db, repo.storeKey)?.file).toBe(file);
 });

@@ -752,9 +752,10 @@ it("uses a local placement ahead of binding only for an implicit cwd", () => {
   expect(readdirSync(outside)).toEqual([]);
 });
 
-it.each(["bound", "unbound"] as const)("keeps a %s legacy placement on native paths", kind => {
+it.each(["bound", "unbound"] as const)("refuses an unconverted %s placement without native fallback", kind => {
   const { catalog, cwd, outside, root, worktree } = linkedProjectFixture();
   const bound = join(root, "bound"); mkdirSync(bound);
+  writeRoamMachineRole(catalog, { version: 1, role: "box", machineId: worktree.machineId, hubMachineId: "22222222-2222-4222-8222-222222222222" });
   const sessionId = "legacy";
   writeLocal(catalog, "relocate-managed", sessionId, {
     sessionId, machineId: worktree.machineId, historyMachine: worktree.machineId, cwd,
@@ -762,13 +763,11 @@ it.each(["bound", "unbound"] as const)("keeps a %s legacy placement on native pa
     file: join(root, "session.jsonl"), stores: ["global", repoKey, worktreeKey],
   });
   if (kind === "bound") catalog.prepare("INSERT INTO session_bindings VALUES (?, ?, ?)").run(sessionId, bound, 1);
-  const target = kind === "bound" ? bound : outside;
   for (const mode of ["read-only", "register"] as const) {
-    const info = resolveProject(outside, { sessionId, explicitCwd: false, mode });
-    expect(info).toMatchObject({ cwd: outside, realPath: target, storage: "native", dbPath: join(target, ".spider", "project.db") });
-    expect(info.storeKeys).toBeUndefined();
+    expect(() => resolveProject(outside, { sessionId, explicitCwd: false, mode })).toThrow(/legacy-record-unconverted/);
   }
-  expect(readdirSync(target)).toEqual([]);
+  expect(readdirSync(outside)).toEqual([]);
+  expect(readdirSync(bound)).toEqual([]);
 });
 
 it("keeps a native placement's bound context separate from its launch cwd", () => {

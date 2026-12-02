@@ -54,8 +54,14 @@ async function assertUnlinkedBoxSession(suite: Suite, hub: Machine, box: Machine
   try {
     expect(await pi.waitEvent('session_start', () => true, deadline(30_000))).toMatchObject({ sessionId: id, sessionFile: file });
     for (const [marker, reply] of Object.entries(replies)) {
-      expect((await pi.prompt(mark(marker))).type).toBe('agent_settled');
-      expect((await pi.events()).some(row => row.type === 'message_end' && row.role === 'assistant' && JSON.stringify(row.content).includes(reply))).toBe(true);
+      const limit = deadline(60_000);
+      await pi.rpc({ type: 'prompt', message: mark(marker) }, limit);
+      await waitFor(`ordinary box reply and settlement: ${marker}`, pi.events, rows => {
+        // Two turns can share a millisecond. Match this reply, then its later settle event in the log.
+        const answer = rows.findIndex(row => row.type === 'message_end' && row.role === 'assistant' &&
+          JSON.stringify(row.content).includes(JSON.stringify(reply)));
+        return answer >= 0 && rows.slice(answer + 1).some(row => row.type === 'agent_settled');
+      }, limit, { reconcileMs: 250 });
     }
     const notices = pi.records().filter(row => row.type === 'extension_ui_request' && row.method === 'notify' &&
       String(row.message).includes('participant-store-mapping-failed'));

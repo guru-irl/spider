@@ -61,7 +61,59 @@ CREATE TABLE IF NOT EXISTS session_bindings (
 );
 `;
 
-export const REPO_SCHEMA = `
+export const CONVERSATIONS_SCHEMA: string = `
+-- One row. The counter orders all conversation changes in this database.
+CREATE TABLE IF NOT EXISTS conversation_meta (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  next_seq INTEGER NOT NULL,
+  generation TEXT NOT NULL           -- random; a full re-index would change it
+);
+
+CREATE TABLE IF NOT EXISTS conversation_sessions (
+  session_id TEXT PRIMARY KEY,       -- pi's session ID, from the file's first line
+  rev INTEGER NOT NULL,              -- counter value of the row's latest change
+  started_at TEXT NOT NULL,          -- first line's timestamp
+  name TEXT,                         -- latest session_info name
+  first_words TEXT                   -- first 60 characters of the first user message
+);
+
+CREATE TABLE IF NOT EXISTS conversation_messages (
+  id INTEGER PRIMARY KEY,            -- local row ID, used by the full-text index
+  seq INTEGER NOT NULL UNIQUE,       -- counter value, assigned on the hub
+  row_key TEXT NOT NULL UNIQUE,      -- <entry_at>:<entry_id>:<part>
+  session_id TEXT NOT NULL,
+  entry_at TEXT NOT NULL,            -- entry timestamp, ISO 8601 UTC
+  entry_id TEXT NOT NULL,
+  part INTEGER NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('user', 'assistant', 'tool', 'message')),
+  label TEXT,
+  text TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS conversation_messages_by_session
+  ON conversation_messages (session_id, seq);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS conversation_fts USING fts5(
+  text, content = 'conversation_messages', content_rowid = 'id',
+  tokenize = 'porter unicode61'
+);
+
+-- Local reading positions. Paths and byte offsets belong to this machine.
+CREATE TABLE IF NOT EXISTS conversation_progress (
+  session_id TEXT PRIMARY KEY,
+  path TEXT NOT NULL UNIQUE,
+  header_sha256 TEXT NOT NULL,
+  read_bytes INTEGER NOT NULL,       -- always the end of a complete line
+  tail_sha256 TEXT NOT NULL,         -- SHA-256 of up to 4,096 bytes before read_bytes
+  indexed_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS conversation_lease (
+  name TEXT PRIMARY KEY, owner TEXT NOT NULL, expires_at INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO conversation_meta (id, next_seq, generation) VALUES (1, 1, lower(hex(randomblob(16))));
+`;
+
+export const REPO_SCHEMA: string = `
 CREATE TABLE IF NOT EXISTS memory (
   id INTEGER PRIMARY KEY, uuid TEXT UNIQUE NOT NULL,
   category TEXT NOT NULL,
@@ -118,7 +170,7 @@ CREATE TABLE IF NOT EXISTS curator_state (
   scope TEXT PRIMARY KEY,
   last_run_at INTEGER, paused INTEGER NOT NULL DEFAULT 0
 );
-`;
+${CONVERSATIONS_SCHEMA}`;
 
 // Local to the worktree. Roam does not capture either table.
 export const DECISIONS_SCHEMA: string = `

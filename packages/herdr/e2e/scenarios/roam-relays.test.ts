@@ -267,6 +267,11 @@ async function relayPoll(suite: Suite): Promise<void> {
     const probe = await open('empty-probe', 0).reply;
     expect(probe.submissions).toEqual([]);
     expect(emptyCall.returned()).toBe(false);
+    const previous = (await listV0RelayLinks(sender.agent)).find(link => link.linkId === linkId)?.lastCallMs;
+    if (previous === null || previous === undefined) throw new Error('Probe observation missing');
+    const notStarted = { returned: () => false, reply: Promise.resolve({ callMs: 0, submissions: [] }) };
+    const stale = await startedAfter(firstStart, notStarted);
+    expect(stale, 'A completed probe must not prove a new held call started').not.toBe(previous);
     const empty = await emptyCall.reply;
     expect(empty.submissions).toEqual([]);
 

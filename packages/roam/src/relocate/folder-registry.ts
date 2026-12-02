@@ -7,7 +7,7 @@ import { hash, readPrivateJson, withProcessLock, writePrivateJson } from '@spide
 import type { MachineId, StoreKey } from '@spider/db-core/roam/types';
 import type { RelocateId, SessionId } from './types.js';
 import { foldName, MoveRefusal, parseLogicalPath, type FolderIdentity, type LogicalPath } from './logical-path.js';
-import { policyMissing, withPolicyWrite, type MovePolicyV1, type OverrideMatch } from './move-policy.js';
+import { compileNamePattern, policyMissing, withPolicyWrite, type MovePolicyV1, type OverrideMatch } from './move-policy.js';
 
 export type MoveStores = readonly [Extract<StoreKey, `worktree:${string}:${string}`>, Extract<StoreKey, `repo:${string}`>];
 export type NativeOrigin = { machineId: MachineId; folder: FolderIdentity; file: string };
@@ -90,7 +90,7 @@ export async function claimMoveFolder(input: { root: string; box: MachineId; hom
   if (!parent || !below(parent.path, home)) throw parentMissing(dirname(target), box);
   const pieces = relative(parent.path, target).split(sep);
   if (pieces.length !== 1) throw refusal('destination-parent-missing', `The folder ${target} on ${box} exceeds the allowed depth.`);
-  if (!new RegExp(`^(?:${parent.namePattern})$`, 'u').test(pieces[0])) throw refusal('destination-name-unsafe', `The folder ${target} on ${box} does not match the approved name pattern.`);
+  if (!compileNamePattern(parent.namePattern).test(pieces[0])) throw refusal('destination-name-unsafe', `The folder ${target} on ${box} does not match the approved name pattern.`);
   const foldedTarget = folded(target);
   if (policy.protectedEntries.some(p => foldedTarget === folded(p) || below(foldedTarget, folded(p)))) throw refusal('destination-folder-exists', `The folder ${target} on ${box} is protected by the local move policy.`);
   for (const dir of [root, join(root, 'roam')]) {

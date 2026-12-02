@@ -12,6 +12,13 @@ export type OverrideRule = { match: OverrideMatch; referenceClone: FolderIdentit
 export type MovePolicyV1 = { version: 1; approvedParents: readonly ApprovedParent[]; protectedEntries: readonly string[]; overrides: readonly OverrideRule[]; requireOverride: readonly OverrideMatch[]; freeBytesFloor: number; blockedWindows: readonly { days: readonly number[]; start: string; end: string; offset: string }[]; installLock?: string };
 
 export const policyMissing = (): MoveRefusal => new MoveRefusal('destination-policy-missing', 'The local move policy is missing, unsafe, or unapproved.');
+export function compileNamePattern(pattern: string): RegExp {
+  try {
+    // Wrapping a fragment can make an invalid pattern compile.
+    new RegExp(pattern, 'u');
+    return new RegExp(`^(?:${pattern})$`, 'u');
+  } catch { throw policyMissing(); }
+}
 function object(value: unknown, required: readonly string[], optional: readonly string[] = []): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw policyMissing();
   const obj = value as Record<string, unknown>;
@@ -60,7 +67,7 @@ function parsePolicy(input: unknown, home: string): MovePolicyV1 {
   const approvedParents = array(obj.approvedParents).map(item => {
     const entry = identity(item, home, ['namePattern']);
     if (typeof entry.namePattern !== 'string' || Buffer.byteLength(entry.namePattern) > 256 || !entry.namePattern) throw policyMissing();
-    try { new RegExp(`^(?:${entry.namePattern})$`, 'u'); } catch { throw policyMissing(); }
+    compileNamePattern(entry.namePattern);
     return { path: entry.path, dev: entry.dev, ino: entry.ino, namePattern: entry.namePattern };
   });
   if (new Set(approvedParents.map(p => foldName(p.path))).size !== approvedParents.length) throw policyMissing();

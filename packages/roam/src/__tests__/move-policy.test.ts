@@ -64,6 +64,12 @@ describe('move policy', () => {
     ];
     for (const policy of cases) { approve(f, policy); expect(() => readMovePolicy(f.root, f.home)).toThrow(code('destination-policy-missing')); }
   });
+  it('rejects an approved name pattern that is invalid on its own', () => {
+    const f = fixture();
+    const policy = { ...f.policy, approvedParents: [{ ...f.policy.approvedParents[0], namePattern: '[a-z]+)|(?:.*' }] };
+    approve(f, policy);
+    expect(() => readMovePolicy(f.root, f.home)).toThrow(code('destination-policy-missing'));
+  });
   it('enforces midnight windows, exact free floor and missing lock before writes', async () => {
     const f = fixture(); const run = vi.fn(async () => 'written');
     vi.useFakeTimers(); vi.setSystemTime(new Date('2026-12-01T00:30:00Z'));

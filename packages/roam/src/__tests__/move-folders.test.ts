@@ -400,6 +400,14 @@ it('refuses even a missing folder when the policy protects it', async () => {
   });
   expect(readdirSync(f.parent)).toEqual([]);
 });
+it('applies each policy alternative to the whole folder name', async () => {
+  const f = fixture();
+  const policy = { ...f.input.policy, approvedParents: [{ ...f.input.policy.approvedParents[0], namePattern: 'fix|ture' }] };
+  await expect(claimMoveFolder({ ...f.input, policy })).rejects.toMatchObject({ code: 'destination-name-unsafe' });
+  expect(readdirSync(f.parent)).toEqual([]);
+  const request = { ...f.input.request, logicalPath: ['src', 'fix'] as const };
+  await expect(claimMoveFolder({ ...f.input, policy, request })).resolves.toMatchObject({ path: join(f.parent, 'fix') });
+});
 it('names the path that exceeds the allowed depth', async () => {
   const f = fixture();
   await expect(claimMoveFolder({ ...f.input, request: { ...f.input.request, logicalPath: ['src', 'fixture', 'nested'] } })).rejects.toMatchObject({

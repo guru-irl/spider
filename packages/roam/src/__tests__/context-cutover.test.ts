@@ -5,7 +5,7 @@ import { migrate, openDb, resolveProjectReadOnlyIn } from "@spider/db-core";
 import { testTmpDir } from "@spider/intercom/test-support";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { enableMemoryCapture } from "@spider/db-core/roam/seed";
-import { verifyStoreLink } from "@spider/db-core/roam/store-links";
+import { readFolderAssociation, verifyStoreLink } from "@spider/db-core/roam/store-links";
 import { openJournal } from "../journal";
 import { cutoverContextRecords, inspectContextCutover } from "../relocate/context-cutover";
 import { readLocalRecord } from "../relocate/local-records";
@@ -176,6 +176,8 @@ it("converts a pending checkout map without replaying its checkout command", asy
   expect(verifyStoreLink(f.db, repo)).toMatchObject({ file: f.repoFile, storage: "native" });
   expect(readLocal(f.db, "mapping-intent", name)).toBeUndefined();
   expect(readLocal(f.db, "context-cutover-retired-map", name)).toEqual(intent);
+  expect(verifyStoreLink(f.db, worktree)).toMatchObject({ file: f.projectFile, storage: "native" });
+  expect(readFolderAssociation(f.db, f.cwd)).toBeUndefined();
 });
 
 it("inventories old workspace artifact rows without treating them as context data", async () => {

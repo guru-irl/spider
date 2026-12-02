@@ -7,7 +7,7 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { MessageStore } from "../message-store";
 
 describe("MessageStore", () => {
-  let db: Db | undefined;
+  let db: Db;
   let store: MessageStore;
   let dir: string | undefined;
 
@@ -23,8 +23,7 @@ describe("MessageStore", () => {
   });
 
   afterEach(() => {
-    db?.close();
-    db = undefined;
+    db.close();
     if (dir) rmSync(dir, { recursive: true, force: true });
     dir = undefined;
   });

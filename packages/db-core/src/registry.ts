@@ -257,8 +257,8 @@ function proveAssociation(catalog: Db, folder: FolderAssociation, fromCommon: bo
     openLinkedStore(catalog, repo, openSnapshot).close();
     return { worktree, repo, realPath };
   } catch (error) {
-    // A native link is a strict move proof, not a condition for ordinary work
-    // on the hub. A busy or fenced locator is not a stale native link.
+    // A stale native identity can fall back on the hub. An unsafe path,
+    // busy store, or mapping fence still blocks ordinary work.
     if (worktree.storage === "native" && error instanceof StoreProofError) return undefined;
     throw error;
   }

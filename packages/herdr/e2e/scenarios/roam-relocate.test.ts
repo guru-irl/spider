@@ -79,7 +79,7 @@ async function roundTrip(suite: Suite): Promise<void> {
     const bash = (callId: string, command: string): ScriptTurn => ({ steps: [{ tool: { id: callId, name: 'bash', arguments: { command } } }] });
     const readContext = (prefix: string): ScriptTurn[] => [
       tool(`${prefix}-todo`, { action: 'todo', op: 'list' }),
-      tool(`${prefix}-memory`, { action: 'control', command: 'memory', sub: 'pending', scope: 'repo' }),
+      tool(`${prefix}-memory`, { action: 'recall', query: hubMemory, scope: 'repo' }),
     ];
     await writeScript(suite.pi.scriptPath, { story: suite.story, scripts: {
       birth: seed,

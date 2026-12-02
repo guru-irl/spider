@@ -41,7 +41,7 @@ export function registerConversations(pi: ExtensionAPI, options: ConversationRun
   let current: ExtensionContext | undefined;
   const id = (ctx: ExtensionContext) => ctx.sessionManager.getSessionId();
   const allowed = (ctx: ExtensionContext) => !paused && !stopped.has(id(ctx)) && options.admitted() &&
-    (options.enabled?.() ?? (controlConfig("get", process.cwd(), "conversations.enabled") !== false));
+    (options.enabled?.() ?? (controlConfig("get", ctx.cwd, "conversations.enabled") !== false));
   function warn(ctx: ExtensionContext, reason: string): void {
     const sessionId = id(ctx), seen = warnings.get(sessionId) ?? new Set<string>();
     if (seen.has(reason)) return;

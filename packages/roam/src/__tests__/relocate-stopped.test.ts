@@ -17,6 +17,7 @@ import type { RelocateId, StoppedHome } from "../relocate/types";
 import { inspectSession } from "../session-file";
 import * as priority from "../relocate/box-departure-priority";
 import * as coreRuntime from "../runtime";
+import { boxSessionFile } from "../relocate/context-placement";
 
 type MoveFixture = Awaited<ReturnType<typeof contextRelocateFixture>>;
 const herdrConfig = (f: MoveFixture) => join(f.box.root, "herdr", "config.json");
@@ -173,6 +174,20 @@ it.each([{ label: "group", mode: 0o770 }, { label: "world", mode: 0o707 }])(
   expect(readdirSync(other)).toEqual([]);
   expect(f.arrivalExists()).toBe(false);
   expect(f.calls.some(({ input }) => input.kind === "stop")).toBe(false);
+});
+
+it("requires exactly mode 0700 on the enrolled agent directory, not its parents", async () => {
+  const f = await contextRelocateFixture({ siblingAgent: true });
+  chmodSync(f.boxHome, 0o755);
+  await f.onBox(async () => {
+    expect(boxSessionFile(id, f.target.options)).toBe(f.boxTranscript);
+    chmodSync(f.boxAgent, 0o755);
+    expect(() => boxSessionFile(id, f.target.options)).toThrow(expect.objectContaining({
+      code: "destination-not-provisioned",
+      message: "Use the enrolled Pi agent directory, owned by this account and set to mode 0700. " +
+        "Its parent and session directories must be owned by this account and not writable by group or others.",
+    }));
+  });
 });
 
 it("refuses an enrolled agent whose parent has a foreign owner", async () => {

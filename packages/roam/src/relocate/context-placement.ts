@@ -95,7 +95,7 @@ export function boxSessionFile(id: SessionId, options: RelocateAdapterOptions): 
     const check = (path: string, agent = false) => {
       const stat = lstatSync(path);
       if (!stat.isDirectory() || stat.isSymbolicLink() || typeof process.getuid === "function" && stat.uid !== process.getuid() ||
-          (stat.mode & 0o022) !== 0 || agent && (stat.mode & 0o7700) !== 0o700) throw new Error("Unsafe agent directory chain");
+          (agent ? (stat.mode & 0o7777) !== 0o700 : (stat.mode & 0o022) !== 0)) throw new Error("Unsafe agent directory chain");
     };
     let current = home;
     check(current);
@@ -111,7 +111,8 @@ export function boxSessionFile(id: SessionId, options: RelocateAdapterOptions): 
     }
     return join(agentDir, "sessions", "roaming", `${id}.jsonl`);
   } catch {
-    throw new MoveRefusal("destination-not-provisioned", "The destination needs its enrolled, private Pi agent directory.");
+    throw new MoveRefusal("destination-not-provisioned", "Use the enrolled Pi agent directory, owned by this account and set to mode 0700. " +
+      "Its parent and session directories must be owned by this account and not writable by group or others.");
   }
 }
 

@@ -558,7 +558,7 @@ describe("broker delivery timing", () => {
     rmSync(log, { force: true });
     vi.stubEnv("TEST_DELIVERY_EVENTS", log);
     vi.stubEnv("NODE_OPTIONS", `${process.env.NODE_OPTIONS ?? ""} --import=${JSON.stringify(preload)}`);
-    onTestFinished(() => vi.unstubAllEnvs());
+    onTestFinished(() => { vi.unstubAllEnvs(); });
   });
   const broker = useLinkBroker();
   afterAll(() => rmSync(dir, { recursive: true, force: true }));

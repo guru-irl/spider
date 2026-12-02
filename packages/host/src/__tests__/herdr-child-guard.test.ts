@@ -111,7 +111,7 @@ it('a child outside Herdr keeps inherited managed-destination enforcement on eve
       { toolName: 'bash', input: { command: 'sftp managed.invalid' } },
       { toolName: 'spider', input: { action: 'exec', language: 'shell', code: '/usr/bin/ssh managed.invalid true' } },
       { toolName: 'functions.spider', input: { action: 'batch', commands: [{ language: 'shell', code: 'rsync -e ssh f box.invalid:/x' }] } },
-      { toolName: 'spider', input: { action: 'exec_file', language: 'shell', path: script } },
+      { toolName: 'spider', input: { action: 'exec_file', language: 'shell', path: script, code: 'scp f managed.invalid:/x' } },
     ];
     for (const call of calls) expect(await mount.guard(call), JSON.stringify(call)).toMatchObject({ block: true, reason: expect.stringContaining("isn't running inside Herdr") });
     expect(await mount.guard({ toolName: 'spider', input: { action: 'exec', on: 'remote.invalid', language: 'shell', code: 'true' } }))

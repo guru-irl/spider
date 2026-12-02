@@ -74,7 +74,7 @@ test.each(['parent', 'child'] as const)('%s names an absolute remote file-read f
   const f = await fixture(kind, 'cwd', 'fake');
   try {
     const m = f.mounted(); await f.start(); expect(m.enabled()).toBe(true);
-    const missing = await m.guard({ toolName: 'spider', input: { action: 'exec_file', language: 'shell', on: 'remote.invalid', path: join(f.cwd!, 'absent.txt') } });
+    const missing = await m.guard({ toolName: 'spider', input: { action: 'exec_file', language: 'shell', on: 'remote.invalid', path: join(f.cwd!, 'absent.txt'), code: 'sh "$FILE_CONTENT_PATH"' } });
     expect(missing?.block).toBe(true); expect(missing?.reason).toContain('absent.txt');
     expect(missing?.reason).toContain("couldn't find the command file"); expect(missing?.reason).toContain('Check the path'); expect(missing?.reason).not.toContain('SSH parser failed');
   } finally { for (const m of mounts.splice(0)) await m.dispose(); vi.stubEnv('HOME', f.originalHome); await f.h.close(); }
@@ -98,13 +98,13 @@ for (const mode of ['fake', 'hc'] as const) for (const kind of ['parent', 'child
         source: { kind: 'file', language: 'shell', path: input.path, code: input.code } });
       expect(result.exitCode).toBe(0); expect(result.stdout).toBe('destination-data');
       expect(await m.guard({ toolName: 'spider', input: { ...input, path: destination } })).toBeUndefined();
-      const missing = await m.guard({ toolName: 'spider', input: { ...input, path: 'absent.txt' } });
+      const missing = await m.guard({ toolName: 'spider', input: { ...input, path: 'absent.txt', code: 'sh "$FILE_CONTENT_PATH"' } });
       expect(missing?.block).toBe(true); expect(missing?.reason).toContain('absent.txt');
       expect(missing?.reason).toContain("couldn't find the command file"); expect(missing?.reason).toContain('Check the path'); expect(missing?.reason).not.toContain('SSH parser failed');
       await f.shutdown(); await f.start();
       expect(await m.guard({ toolName: 'spider', input })).toBeUndefined();
       await f.h.hc.fileWrite('remote.invalid' as never, destination, Buffer.from('ssh remote.invalid true'));
-      expect(await m.guard({ toolName: 'spider', input: { ...input, path: destination } })).toMatchObject({ block: true, reason: expect.stringContaining('on:remote.invalid') });
+      expect(await m.guard({ toolName: 'spider', input: { ...input, path: destination, code: 'sh "$FILE_CONTENT_PATH"' } })).toMatchObject({ block: true, reason: expect.stringContaining('on:remote.invalid') });
       const calls = await f.calls();
       const reads = calls.filter(call => call.argv[0] === 'file' && call.argv[1] === 'read');
       expect(reads.some(call => call.argv.at(-1) === destination)).toBe(true);

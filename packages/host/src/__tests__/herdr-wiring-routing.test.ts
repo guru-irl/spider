@@ -36,7 +36,7 @@ it('the composed extension checks SSH once per tool call and still refuses a man
       await f.h.hc.fileWrite('remote.invalid' as never, path, Buffer.from(code));
       const before = (await f.calls()).filter(call => call.argv[0] === 'file' && call.argv[1] === 'read').length;
       guard.mockClear();
-      const result = await f.emit('tool_call', { toolName: 'spider', toolCallId: 'guard-' + blocked, input: { action: 'exec_file', language: 'shell', on: 'remote.invalid', path } });
+      const result = await f.emit('tool_call', { toolName: 'spider', toolCallId: 'guard-' + blocked, input: { action: 'exec_file', language: 'shell', on: 'remote.invalid', path, code: 'sh "$FILE_CONTENT_PATH"' } });
       const reads = (await f.calls()).filter(call => call.argv[0] === 'file' && call.argv[1] === 'read').length - before;
       expect(reads).toBe(1);
       expect(guard).toHaveBeenCalledTimes(1);

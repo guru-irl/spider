@@ -54,8 +54,8 @@ describe('remote hc run parent guard', () => {
     'hc file write --on m p',
     'echo "hc run --on m"',
     'grep -r "sh -c" .',
-    'echo "bash -c \'hc run --on box-a\'"',
-    'git commit -m "hc run --on box-a"',
+    'echo "bash -c \'hc run --on box-a.invalid\'"',
+    'git commit -m "hc run --on box-a.invalid"',
     "echo '$(hc run --on m -- x)'",
   ])('allows %s', async code => {
     expect(await guard(code)).toBeUndefined();
@@ -67,53 +67,53 @@ describe('remote hc run parent guard', () => {
   });
 
   it.each([
-    'nohup bash -c "hc run --on box-a -- x" &',
-    "timeout 60 sh -c 'hc run --on box-a -- x'",
-    "nice -n 5 bash -c 'hc run --on box-a -- x'",
-    "xargs -I{} sh -c 'hc run --on box-a -- x'",
-    'nohup bash <<EOF\nhc run --on box-a -- x\nEOF\n',
-    "nohup bash <<'EOF'\nhc run --on box-a -- x\nEOF\n",
-    'nohup bash <<-EOF\n\thc run --on box-a -- x\n\tEOF\n',
-    'nohup bash <<A <<B\necho ok\nA\nhc run --on box-a -- x\nB\n',
-    'echo $(nohup bash <<EOF\nhc run --on box-a -- x\nEOF\n)',
-    'echo `nohup bash <<EOF\nhc run --on box-a -- x\nEOF\n`',
-    'timeout 5 bash <<< "hc run --on box-a -- x"',
-    'nohup bash __herdr_here_string_operand__ <<< "hc run --on box-a -- x"',
-    'nohup bash <<< "echo ok" <<< "hc run --on box-a -- x"',
-    'eval "hc run --on box-a -- x"',
-    'watch -n 2 "hc run --on box-a -- x"',
+    'nohup bash -c "hc run --on box-a.invalid -- x" &',
+    "timeout 60 sh -c 'hc run --on box-a.invalid -- x'",
+    "nice -n 5 bash -c 'hc run --on box-a.invalid -- x'",
+    "xargs -I{} sh -c 'hc run --on box-a.invalid -- x'",
+    'nohup bash <<EOF\nhc run --on box-a.invalid -- x\nEOF\n',
+    "nohup bash <<'EOF'\nhc run --on box-a.invalid -- x\nEOF\n",
+    'nohup bash <<-EOF\n\thc run --on box-a.invalid -- x\n\tEOF\n',
+    'nohup bash <<A <<B\necho ok\nA\nhc run --on box-a.invalid -- x\nB\n',
+    'echo $(nohup bash <<EOF\nhc run --on box-a.invalid -- x\nEOF\n)',
+    'echo `nohup bash <<EOF\nhc run --on box-a.invalid -- x\nEOF\n`',
+    'timeout 5 bash <<< "hc run --on box-a.invalid -- x"',
+    'nohup bash __herdr_here_string_operand__ <<< "hc run --on box-a.invalid -- x"',
+    'nohup bash <<< "echo ok" <<< "hc run --on box-a.invalid -- x"',
+    'eval "hc run --on box-a.invalid -- x"',
+    'watch -n 2 "hc run --on box-a.invalid -- x"',
   ])('refuses nested code: %s', async code => {
-    expect(await guard(code)).toMatchObject({ block: true, reason: expect.stringContaining('on:box-a') });
+    expect(await guard(code)).toMatchObject({ block: true, reason: expect.stringContaining('on:box-a.invalid') });
   });
 
   it('treats a literal marker-like argument as data', async () => {
-    expect(await guard(`nohup bash __herdr_here_string_operand__ 'hc run --on box-a -- x' <<< 'echo ok'`)).toBeUndefined();
+    expect(await guard(`nohup bash __herdr_here_string_operand__ 'hc run --on box-a.invalid -- x' <<< 'echo ok'`)).toBeUndefined();
   });
 
   it('does not execute an unrelated here-document when a later wrapper runs a shell', async () => {
-    expect(await guard("cat <<'EOF'\nhc run --on box-a -- x\nEOF\nnohup bash -c 'echo ok'\n")).toBeUndefined();
+    expect(await guard("cat <<'EOF'\nhc run --on box-a.invalid -- x\nEOF\nnohup bash -c 'echo ok'\n")).toBeUndefined();
   });
 
   it('checks a wrapper continued onto another line before a here-document', async () => {
-    expect(await guard('nohup \\\nbash <<EOF\nhc run --on box-a -- x\nEOF\n')).toMatchObject({ block: true });
+    expect(await guard('nohup \\\nbash <<EOF\nhc run --on box-a.invalid -- x\nEOF\n')).toMatchObject({ block: true });
   });
 
   it('distinguishes a trailing program option from an hc destination', async () => {
     for (const code of ['hc run -- node server.js --on 3000', 'hc run worker task --on m']) {
       expect(await guard(code)).toEqual({ block: true, reason: 'An --on after the task name may belong to the program. Put hc flags right after hc run, before the task name or --.' });
     }
-    expect(await guard('hc run --on box-a -- node server.js --on 3000')).toMatchObject({ block: true, reason: expect.stringContaining('on:box-a') });
+    expect(await guard('hc run --on box-a.invalid -- node server.js --on 3000')).toMatchObject({ block: true, reason: expect.stringContaining('on:box-a.invalid') });
   });
 
   it('checks hc even when SSH routing is disabled', async () => {
     const disabled = { ...ports, enabled: () => false };
     for (const event of [
-      { toolName: 'bash', input: { command: 'hc run --on box-a -- x' } },
-      { toolName: 'spider', input: { action: 'exec', language: 'shell', code: 'hc run --on box-a -- x' } },
-      { toolName: 'spider', input: { action: 'batch', commands: [{ language: 'shell', code: 'hc run --on box-a -- x' }] } },
+      { toolName: 'bash', input: { command: 'hc run --on box-a.invalid -- x' } },
+      { toolName: 'spider', input: { action: 'exec', language: 'shell', code: 'hc run --on box-a.invalid -- x' } },
+      { toolName: 'spider', input: { action: 'batch', commands: [{ language: 'shell', code: 'hc run --on box-a.invalid -- x' }] } },
       { toolName: 'spider', input: { action: 'exec_file', language: 'shell', path: 'doc', code: 'sh "$FILE_CONTENT_PATH"' } },
     ]) expect(await guardHerdrToolCall(event, disabled)).toMatchObject({ block: true });
-    expect(await guardHerdrToolCall({ toolName: 'bash', input: { command: 'ssh box-a' } }, disabled)).toBeUndefined();
+    expect(await guardHerdrToolCall({ toolName: 'bash', input: { command: 'ssh box-a.invalid' } }, disabled)).toBeUndefined();
     expect(await guardHerdrToolCall({ toolName: 'spider', input: { action: 'batch', commands: 'bad' } }, disabled)).toBeUndefined();
   });
 
@@ -123,7 +123,7 @@ describe('remote hc run parent guard', () => {
   });
 
   it('checks exec_file code even when its file is harmless', async () => {
-    expect(await guardHerdrToolCall({ toolName: 'spider', input: { action: 'exec_file', language: 'shell', path: 'doc', code: 'hc run --on box-a -- x' } }, { ...ports, readShellFile: async () => 'hello' })).toMatchObject({ block: true });
+    expect(await guardHerdrToolCall({ toolName: 'spider', input: { action: 'exec_file', language: 'shell', path: 'doc', code: 'hc run --on box-a.invalid -- x' } }, { ...ports, readShellFile: async () => 'hello' })).toMatchObject({ block: true });
   });
 
   it.each(['grep hc "$FILE_CONTENT_PATH"', 'grep bash "$FILE_CONTENT_PATH"', "awk '{print}' \"$FILE_CONTENT_PATH\""])('allows analysis of a document: %s', async code => {

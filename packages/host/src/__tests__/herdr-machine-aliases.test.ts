@@ -60,7 +60,7 @@ it('uses a configured alias for execution and file preflight, and explains misse
 
     const file = join(f.h.directories.remote, 'alias-script.sh');
     await f.h.hc.fileWrite('remote.invalid' as never, file, Buffer.from('printf file-ok'));
-    expect(await f.mount.guard({ toolName: 'spider', input: { action: 'exec_file', language: 'shell', on: 'MANAGED.EXAMPLE.INVALID', path: file } })).toBeUndefined();
+    expect(await f.mount.guard({ toolName: 'spider', input: { action: 'exec_file', language: 'shell', on: 'MANAGED.EXAMPLE.INVALID', path: file, code: 'printf "%s" "$FILE_CONTENT"' } })).toBeUndefined();
     const fileResult = await execution.remote!.execute({ owner: execution.owner!, on: 'MANAGED.EXAMPLE.INVALID' as never,
       source: { kind: 'file', language: 'shell', path: file, code: 'printf "%s" "$FILE_CONTENT"' } });
     expect(fileResult).toMatchObject({ exitCode: 0, stdout: 'printf file-ok' });

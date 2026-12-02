@@ -1,10 +1,11 @@
+// Install fixture filesystem doubles before runtime imports capture them.
+import { arrivalNotes, contextRelocateFixture, mac as origin, destination as receiver, id as movingSession, source as otherPeer } from "./fixtures/stopped-relocate";
 import { chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, realpathSync, writeFileSync, readFileSync, unlinkSync } from "node:fs";
 import * as processLocks from "@spider/herdr/sessions/registry";
 import Database from "better-sqlite3";
 import { prepareRelocateAdmission, RelocateLaunchRefused } from "../../../host/src/roam/relocate-admission";
 import { ensurePrivateStoreLink } from "@spider/db-core/roam/repo-map";
 import { openDbAt, paths, resolveProjectReadOnlyIn, type Db } from "@spider/db-core";
-import { arrivalNotes, contextRelocateFixture, mac as origin, destination as receiver, id as movingSession, source as otherPeer } from "./fixtures/stopped-relocate";
 import type { BatchHeader, MachineId, StoreKey } from "@spider/db-core/roam/types";
 import { execFileSync } from "node:child_process";
 import { afterEach } from "vitest";

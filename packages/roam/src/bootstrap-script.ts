@@ -37,7 +37,7 @@ const remoteConfig = configSource
 const remoteIdentity = localIdentitySource
   .replace('import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from "node:fs";', "")
   .replace('import { isAbsolute, join, resolve } from "node:path";', "")
-  .replace('import { parseConfig } from "./config";', "")
+  .replace('import { parseConfig, withoutWorkspaceLimit } from "./config";', "")
   .replace('import type { RoamConfig } from "./contracts";', "")
   .replace(/^export /gm, "");
 if ([pairStart, snapshotStart, publicationStart, publicationEnd, causeStart, causeEnd, guardStart, guardEnd, localStart, localEnd]
@@ -52,11 +52,11 @@ import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:p
 import { spawnSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 ${machineIdSource.replace(/^export /gm, "")}
-const parseConfig = (() => {
+const { parseConfig, withoutWorkspaceLimit } = (() => {
 const DEFAULT_LIMITS = ${JSON.stringify(DEFAULT_LIMITS)};
 const DEFAULT_INTERCOM_LIMITS = ${JSON.stringify(DEFAULT_INTERCOM_LIMITS)};
 ${remoteConfig}
-return parseConfig;
+return { parseConfig, withoutWorkspaceLimit };
 })();
 ${fixtureGuardSource.slice(guardStart, guardEnd)}
 ${remoteIdentity}
@@ -106,19 +106,42 @@ function catalogRoutes(root) {
       files.push(path(project.db_path));
       if (project.git_common_dir !== null) files.push(join(path(project.git_common_dir), "spider", "repo.db"));
     }
-    for (const worktree of worktrees) files.push(join(path(worktree.path), ".spider", "project.db"));
-    for (const repo of repos) {
-      const directory = path(repo.path), child = spawnSync("git", ["-C", directory, "rev-parse", "--git-common-dir"],
-        { encoding: "utf8", timeout: 5000, maxBuffer: 65536, stdio: ["ignore", "pipe", "pipe"] });
+    const linked = db.prepare("SELECT 1 FROM sqlite_schema WHERE name='roam_store_links' AND type='table'").get()
+      ? bounded("SELECT store_key,file,dev,ino,machine_id,stream_id FROM roam_store_links ORDER BY store_key") : [];
+    const locators = new Map(redirects.map(redirect => [redirect.key, path(redirect.value)]));
+    for (const link of linked) {
+      const file = path(link.file), stat = lstatSync(file, { bigint: true });
+      if (!stat.isFile() || !owned(stat) || String(stat.dev) !== link.dev || String(stat.ino) !== link.ino || realpathSync(file) !== file ||
+          locators.has(link.store_key) && locators.get(link.store_key) !== file) throw new Error("Unverified store locator");
+      const store = openDiagnosticSnapshot(file);
+      if (!store) throw new Error("Missing store locator");
       try {
-        if (child.error || child.signal || child.status === null || typeof child.stdout !== "string" || typeof child.stderr !== "string") throw new Error();
-        if (child.status !== 0 && !child.stderr.startsWith("fatal: not a git repository") || child.status === 0 && !child.stdout.trim()) throw new Error();
-        const common = child.status === 0 ? path(realpathSync(resolve(directory, child.stdout.trim()))) : null;
-        files.push(common ? join(common, "spider", "repo.db") : join(directory, ".spider", "repo.db"));
-      } catch { throw new Error("legacy-upgrade-unverified-mapped-repository-unavailable"); }
+        const meta = store.prepare("SELECT store_key,machine_id,stream_id FROM roam_meta WHERE id=1").get();
+        if (!meta || meta.store_key !== link.store_key || meta.machine_id !== link.machine_id || meta.stream_id !== link.stream_id)
+          throw new Error("Store locator identity differs");
+      } finally { store.close(); }
+      files.push(file);
+      locators.set(link.store_key, file);
     }
-    for (const redirect of redirects) files.push(path(redirect.value));
-    return { files, rows: [projects, worktrees, repos, redirects] };
+    for (const worktree of worktrees) {
+      if (!locators.has("worktree:" + worktree.repo_key + ":" + worktree.workspace_id)) files.push(join(path(worktree.path), ".spider", "project.db"));
+    }
+    for (const repo of repos) {
+      if (locators.has("repo:" + repo.repo_key)) continue;
+      const directory = path(repo.path);
+      // Pre-cutover records can still identify a registered common directory.
+      // Do not execute Git in a checkout just to guess an unrecorded locator.
+      const project = projects.find(project => project.project_key === directory);
+      if (project?.git_common_dir) { files.push(join(path(project.git_common_dir), "spider", "repo.db")); continue; }
+      try {
+        if (realpathSync(directory) !== directory) throw new Error();
+        try { lstatSync(join(directory, ".git")); throw new Error(); }
+        catch (error) { if (error.code !== "ENOENT") throw error; }
+      } catch { throw new Error("legacy-upgrade-unverified-mapped-repository-unavailable"); }
+      files.push(join(directory, ".spider", "repo.db"));
+    }
+    files.push(...locators.values());
+    return { files, rows: [projects, worktrees, repos, redirects, linked] };
   } finally { db.close(); }
 }
 function inspectPairEvidence(root, home) {

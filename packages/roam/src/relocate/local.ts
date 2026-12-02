@@ -10,8 +10,8 @@ import { contextStoreLinks, localContextPlacement } from "./context-placement";
 import { mapWorkspace } from "@spider/db-core/roam/repo-map";
 import { discoverOrdinarySource } from "./ordinary-source";
 import { parseLocationStores, recordLocation } from "@spider/db-core/roam/catalog";
-import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
-import { localRecordRows } from "./local-records";
+import { convertedLegacyArrival } from "./context-cutover";
+import { localRecordRows, readManagedPlacementValue, writeLocalRecord } from "./local-records";
 import { openRoamPathReadOnly, openRoamStoreReadOnly } from "@spider/db-core/roam/reads";
 import { inspectSession, SessionNoteError } from "../session-file";
 import { seedSession, enableMemoryCapture } from "@spider/db-core/roam/seed";
@@ -137,7 +137,7 @@ export function createLocalIO(options: RelocateAdapterOptions): LocalIO {
     inspect:id=>inspectIdLock(lockRoot,id),probe:probeLocalProcess,
     tree:localProcessTree,groupBlockers:localGroupBlockers,
     async writerBlockers(id, placement, requireCheckout) {
-      const saved = placement ? undefined : readLocal<unknown>(options.globalDb,"relocate-managed",id);
+      const saved = placement ? undefined : readManagedPlacementValue(options.globalDb, id);
       const known = placement ?? (saved === undefined ? undefined : parsePlacement(saved));
       if (known?.version === 1) return [...await locklessPiInCheckout(known.cwd), ...await contextWriterBlockers(known, options)];
       const row = known ? undefined : options.globalDb.prepare("SELECT file,cwd,stores_json FROM roam_locations WHERE session_id=?").get(id) as {file:string|null;cwd:string|null;stores_json:string} | undefined;
@@ -496,7 +496,7 @@ export async function inspectLocalSource(id: SessionId, options: RelocateAdapter
     await normalRepository(root,options);
     const head = (await options.git.run(root,["git","rev-parse","--verify","HEAD^{commit}"])).toString().trim();
     const knownHome = row.home_json ? object(JSON.parse(row.home_json)) : null;
-    const knownPlacement = readLocal<unknown>(options.globalDb,"relocate-managed",id);
+    const knownPlacement = readManagedPlacementValue(options.globalDb, id);
     const historyMachine = knownPlacement ? parsePlacement(knownPlacement).historyMachine : typeof knownHome?.historyMachine === "string" ? knownHome.historyMachine : options.config.machineId;
     const placement = parseLegacyPlacement({sessionId:id,machineId:options.config.machineId,repoKey,workspaceId,repository:map.path,cwd:row.cwd,file:row.file,stores:[...new Set(["global",`repo:${repoKey}`,...keys])],historyMachine});
     return {ok:true,value:{placement,epoch,state,root,relativeCwd,head}};
@@ -726,11 +726,11 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
       throw new MoveRefusal("home-conflict", "The session placement does not match the local home.");
     const known = localContextPlacement(home.sessionId, options);
     if (known && !isDeepStrictEqual(known, placement)) throw new MoveRefusal("home-conflict", "The local launch differs from the saved context placement.");
-    return readLocalArrival(options.journal, home, placement);
+    return readLocalArrival(options.journal, home, placement, convertedLegacyArrival(options.globalDb, home, placement));
   }
   function proveContextLaunch(home: RunningHome, placement: PlacementV1, cwd = placement.cwd): void {
     arrivalRead(() => {
-      if (realpathSync(cwd) !== placement.cwd) throw new MoveRefusal("home-conflict", "Pi must open the installed working folder.");
+      if (realpathSync(cwd) !== placement.cwd) throw new MoveRefusal("home-conflict", `Pi must open the installed working folder. Open it from ${placement.cwd} and try again.`);
       const arrival = contextArrival(home, placement);
       if (arrival) {
         if (!arrival.finalized) throw new MoveRefusal("start-pending", "The committed arrival note is pending. Finish it with spider roam start or relocate.");
@@ -742,8 +742,10 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
       const { links } = contextStoreLinks(placement, options, 0);
       const db = openLinkedStore(options.globalDb, links[0], file => openDbReadOnly(file, { busyTimeoutMs: 0 }));
       try {
-        if (db.prepare("SELECT origin_machine FROM sessions WHERE id=?").pluck().get(home.sessionId) !== placement.historyMachine)
-          throw new MoveRefusal("home-conflict", "The linked project no longer contains the session with its installed origin.");
+        const origin = db.prepare("SELECT origin_machine FROM sessions WHERE id=?").pluck().get(home.sessionId);
+        if (origin === undefined) throw new MoveRefusal("start-pending", "The session data has not arrived in the linked project yet. Try again shortly.");
+        if (origin !== placement.historyMachine) throw new MoveRefusal("home-conflict",
+          `Session ${home.sessionId} has a different origin in the linked project: expected ${placement.historyMachine}, found ${origin}.`);
       } finally { db.close(); }
     });
   }
@@ -872,9 +874,10 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
     catch { return refusal("start-pending","The launch reply is pending; retry without starting another copy."); }
   }
   async function locate(machineId: string,id: SessionId): Promise<V0Result<SessionPlacement>> {
+    if (options.cutover?.sessionBlockers[id]) return refusal("legacy-record-unconverted", "The saved local session records must be settled or converted first.");
     if (machineId !== options.config.machineId) return refusal("machine-not-found","The requested placement is not local.");
     try {
-      const known = readLocal<unknown>(options.globalDb,"relocate-managed",id);
+      const known = readManagedPlacementValue(options.globalDb, id);
       let placement: SessionPlacement;
       if (known) placement=parsePlacement(known);
       else { const source=await inspectLocalSource(id,options,true);if(!source.ok)return source;placement=source.value.placement; }
@@ -909,7 +912,7 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
         }} finally {stores.close();}
         await seedLocalPlacement(placement,home.epoch,options,checkHome);
         await checkHome();
-        writeLocal(options.globalDb,"relocate-managed",home.sessionId,placement);
+        writeLocalRecord(options.globalDb,"relocate-managed",home.sessionId,placement);
         recordLocation(options.globalDb,{sessionId:home.sessionId,stores:placement.stores,home,file:placement.file,cwd:placement.cwd});
         return {ok:true,value:undefined};
       }, time?.signal, time?.remaining());
@@ -944,7 +947,7 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
         }
       } finally { stores.close(); }
       if (!await authorized()) return conflict();
-      writeLocal(options.globalDb, "relocate-managed", home.sessionId, placement);
+      writeLocalRecord(options.globalDb, "relocate-managed", home.sessionId, placement);
       recordLocation(options.globalDb, { sessionId: home.sessionId, stores: placement.stores, home, file: placement.file, cwd: placement.cwd });
       return { ok: true, value: undefined };
     }); } catch { return refusal("install-failed", "Local stopped membership could not be frozen."); }
@@ -999,7 +1002,7 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
         } finally { stores.close(); }
         return stopped;
       }
-      const known=readLocal<unknown>(options.globalDb,"relocate-managed",id);
+      const known=readManagedPlacementValue(options.globalDb, id);
       const row=options.globalDb.prepare("SELECT stores_json,file,cwd FROM roam_locations WHERE session_id=?").get(id) as {stores_json:string;file:string|null;cwd:string|null}|undefined;
       // A first-time ordinary source may be cataloged by mapWorkspace before
       // it finishes seeding. Keep its membership seedable until capture
@@ -1073,6 +1076,11 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
     const result: SupervisorEntry[]=[];
     for(const sessionId of ids) {
       const home = byId.get(sessionId) ?? null;
+      if (options.cutover?.sessionBlockers[sessionId]) {
+        result.push({ sessionId, home, placement: null, placementRefusal: { code: "legacy-record-unconverted",
+          message: "The saved local session records must be settled or converted first.", nextStep: "Run spider roam doctor." } });
+        continue;
+      }
       if (home?.state === "stopped") {
         const placement = home.machineId === machine ? placements.get(sessionId) : null;
         result.push({sessionId,home,placement:placement ?? null});

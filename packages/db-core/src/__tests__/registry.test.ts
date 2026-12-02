@@ -617,9 +617,8 @@ it.each(["absent", "directory", "dangling symlink"] as const)(
     const resolveReadOnly = () => resolveProject(cwd, { mode: "read-only" });
     try {
       expect(() => openRoamingCatalogReadOnly()).toThrowError(denied);
-      expect(() => resolveProject(cwd, { mode: "read-only", requireReadableCatalog: true })).toThrowError(denied);
       if (roamEntry === "absent") {
-        expect(resolveReadOnly()).toMatchObject({ storage: "native", dbPath: join(cwd, ".spider", "project.db") });
+        expect(resolveReadOnly()).toMatchObject({ storage: "native", dbPath: join(cwd, ".spider", "project.db"), catalogUnavailable: true });
         expect(worktreeRoot(cwd)).toBe(cwd);
         expect(projectRoot(cwd)).toBe(join(cwd, ".spider"));
         const repo = openRepoReadOnly(project);

@@ -90,9 +90,9 @@ export function registerHooks(pi: PiLikeAPI, herdrGuard?: HerdrToolGuard, admitt
     return JSON.stringify([sessionIdOf(ctx), sessionFile ?? null, cwdOf(ctx) ?? process.cwd()]);
   };
   const projectOf = (cwd: string, ctx: unknown): ProjectInfo =>
-    resolveSessionRunProject(cwd, sessionIdOf(ctx), "read-only", { requireReadableCatalog: true });
+    resolveSessionRunProject(cwd, sessionIdOf(ctx), "read-only");
   const memoryTextOf = (key: string, cwd: string, sessionId: string, project?: ProjectInfo): string => {
-    const target = project && JSON.stringify([project.repoDbPath, project.stateRoot]);
+    const target = project && !project.catalogUnavailable ? JSON.stringify([project.repoDbPath, project.stateRoot]) : undefined;
     if (target !== undefined && frozenMemory?.key === key && frozenMemory.target === target) return frozenMemory.text;
     const snapshot = readInjectionSnapshot(cwd, sessionId, project);
     if (target !== undefined && Object.keys(snapshot.errors).length === 0) {
@@ -113,8 +113,10 @@ export function registerHooks(pi: PiLikeAPI, herdrGuard?: HerdrToolGuard, admitt
           const cwd = cwdOf(ctx) ?? process.cwd();
           let project: ProjectInfo | undefined;
           let keepFrozen = false;
-          try { project = projectOf(cwd, ctx); }
-          catch (error) {
+          try {
+            project = projectOf(cwd, ctx);
+            keepFrozen = project.catalogUnavailable === true && frozenMemory?.key === key;
+          } catch (error) {
             if (error instanceof StoreProofError) {
               if (frozenMemory?.key === key) frozenMemory = undefined;
               if (deliveredMemory?.key === key) deliveredMemory = undefined;

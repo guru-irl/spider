@@ -29,6 +29,8 @@ export interface ProjectInfo {
   stateRoot: string;
   storage: "native" | "private";
   storeKeys?: { worktree: StoreKey; repo: StoreKey };
+  /** Native read-only fallback; session bindings could not be checked. */
+  catalogUnavailable?: true;
   name?: string;
 }
 
@@ -36,8 +38,6 @@ export interface ResolveProjectOptions {
   sessionId?: string;
   explicitCwd?: boolean;
   mode?: "register" | "read-only";
-  /** Report a failed catalog open so a caller can distinguish it from no binding. */
-  requireReadableCatalog?: boolean;
 }
 
 export interface StoreOpenOptions {
@@ -120,17 +120,20 @@ function lacksRoamEntry(globalFile: string): boolean {
 }
 
 /** No create, migration, pragma, or checkpoint on snapshot reads. */
-type CatalogReadOptions = StoreOpenOptions & { mode?: "resolve-paths" };
+type CatalogReadOptions = StoreOpenOptions & { mode?: "resolve-paths"; onUnavailable?: () => void };
 function openRegistryReadOnly(options: CatalogReadOptions = {}): Db | undefined {
   const path = globalDbPath();
   assertTestDbPath(path);
-  const { mode, ...open } = options;
+  const { mode, onUnavailable, ...open } = options;
   try {
     // SQLite may reuse a descriptor from the shared writer.
     if (existsSync(path)) accessSync(path, constants.R_OK);
     return openDbReadOnly(path, open);
   } catch (error) {
-    if (mode === "resolve-paths" && lacksRoamEntry(path)) return undefined;
+    if (mode === "resolve-paths" && lacksRoamEntry(path)) {
+      onUnavailable?.();
+      return undefined;
+    }
     throw error;
   }
 }
@@ -412,7 +415,11 @@ export function resolveProject(cwd: string, opts?: ResolveProjectOptions): Proje
   const writable = opts?.mode !== "read-only";
   return withGitDiscovery(discover => {
     const read = (catalog?: Db) => selectSessionProject(catalog, cwd, sessionId, canonicalCwd, discover, writable);
-    if (!writable) return readCatalog(read, opts?.requireReadableCatalog ? undefined : { mode: "resolve-paths" });
+    if (!writable) {
+      let unavailable = false;
+      const project = readCatalog(read, { mode: "resolve-paths", onUnavailable: () => { unavailable = true; } });
+      return unavailable ? { ...project, catalogUnavailable: true } : project;
+    }
     const catalog = openGlobal();
     // The upsert upgrades this snapshot to a writer. If another publisher
     // changes it first, retry the selection as well as the upsert.

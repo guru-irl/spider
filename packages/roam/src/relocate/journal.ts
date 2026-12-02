@@ -455,7 +455,16 @@ export function readCutoverJournal(global: Db, journal: Db | undefined, machine:
         }
         if (home.state === "moving" || home.machineId !== machine) { refused(); continue; }
         settledLegacy.set(id, placement);
-      } else if (result_json === null || receipt) { refused(); continue; }
+      } else if (result_json === null || receipt) {
+        // The hub recorded completion, not the source journal.
+        if (result_json === null && ids.size === 1 && records.every(({ action }) =>
+          action === "workspace-snapshot-refs" || action === "workspace-bundle" || action === "relocate-capture")) {
+          const [sessionId] = ids;
+          const home = readManagedHome(global, sessionId as SessionId);
+          if (home && home.state !== "moving" && home.machineId !== machine) continue;
+        }
+        refused(); continue;
+      }
       if (result_json !== null && records.some(row => row.action === "workspace-bundle" || row.action === "relocate-capture"))
         archiveIfUnreferenced(id);
     } catch { refused(); }

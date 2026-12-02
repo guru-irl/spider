@@ -1,3 +1,4 @@
+import { localStoreInventoryDiagnostics } from "../local-diagnostics";
 import { createStorePort } from "../stores";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { afterEach, expect, it } from "vitest";
@@ -7,7 +8,7 @@ import { join } from "node:path";
 import { migrate, openDb } from "@spider/db-core";
 import { replicaPath } from "@spider/db-core/roam/catalog";
 import { enableMemoryCapture } from "@spider/db-core/roam/seed";
-import { openRoamStoreReadOnly } from "@spider/db-core/roam/reads";
+import { openRoamStoreReadOnly, roamStorePath } from "@spider/db-core/roam/reads";
 import { createReplica } from "@spider/db-core/testutil";
 import { handleAgentOperation } from "../agent";
 import { DEFAULT_LIMITS, disabledIntercom } from "../contracts";
@@ -329,7 +330,25 @@ it("inventories a verified link and never substitutes another copy of a stale li
   mkdirSync(join(global.root, "roam", "stores"), { recursive: true, mode: 0o700 });
   await repo.db.raw.backup(replica);
   renameSync(file, file + ".old");
+  expect(() => openRoamStoreReadOnly(global.db, repo.storeKey)).toThrow(/store link/i);
+  expect(() => roamStorePath(global.db, repo.storeKey)).toThrow(/store link/i);
   const ungathered: UngatheredStore[] = [];
   expect(listStoreKeys(global.db, { onUngathered: item => ungathered.push(item) })).not.toContain(repo.storeKey);
   expect(ungathered).toContainEqual(expect.objectContaining({ key: repo.storeKey, path: file, scope: "repo", code: "missing" }));
+});
+
+
+it("doctor reports a stale native link from its detached catalog snapshot", async () => {
+  const { global } = fixture();
+  const repo = createReplica("repo", BOX); fixtures.push(repo);
+  const file = repo.db.raw.name, stat = lstatSync(file, { bigint: true });
+  const streamId = repo.db.prepare("SELECT stream_id FROM roam_meta").pluck().get() as string;
+  linkVerifiedStore(global.db, { key: repo.storeKey, file, storage: "native", machineId: BOX,
+    streamId, dev: String(stat.dev), ino: String(stat.ino) });
+  await global.db.raw.backup(join(global.root, "spider.db"));
+  renameSync(file, file + ".old");
+  expect(localStoreInventoryDiagnostics(global.root)).toContainEqual(expect.objectContaining({
+    reason: expect.stringContaining(file),
+    repairCommand: expect.stringContaining("spider roam repo map <repo-key> <local-store>"),
+  }));
 });

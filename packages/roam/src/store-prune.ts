@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { accessSync, constants, lstatSync, realpathSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { Db } from "@spider/db-core";
+import { listStoreLinks, verifyStoreLink } from "@spider/db-core/roam/store-links";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 
 export interface PruneEntry { key: string; path: string }
@@ -45,8 +46,22 @@ type Row = Record<string, string | number | null>;
 export function pruneMissingStores(db: Db, confirm = false): PruneResult {
   return db.raw.transaction(() => {
     const result: PruneResult = { candidates: [], unavailable: [], removed: [] };
+    const links = listStoreLinks(db);
+    const linkedPaths = new Set(links.map(link => link.file));
+    const linkedKeys = new Set<string>(links.map(link => link.key));
+    // Dropping a link would let the same key fall through to a different file.
+    // Prune legacy registrations only; leave verified identities for repair.
+    for (const { key, file: path } of links) {
+      try { verifyStoreLink(db, key); }
+      catch {
+        result.unavailable.push({ key, path, check: "store-link-unverified", repair: key.startsWith("repo:")
+          ? "Restore the verified store or use spider roam repo map <repo-key> <local-store>."
+          : "Restore the verified worktree store. The link was not pruned." });
+      }
+    }
     const audit: Array<PruneEntry & { table: string; row: Row; redirect: unknown }> = [];
     const candidate = (entry: PruneEntry, storeFolder?: ".spider" | "spider"): boolean => {
+      if (linkedPaths.has(entry.path) || linkedKeys.has(entry.key)) return false;
       const state = availability(entry.path, storeFolder);
       if (state === "unavailable") result.unavailable.push({ ...entry, check: "path-unavailable", repair: "Mount or restore the path, then inspect again. Nothing was pruned." });
       if (state === "candidate") result.candidates.push(entry);

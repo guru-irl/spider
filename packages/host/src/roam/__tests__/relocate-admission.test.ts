@@ -58,7 +58,11 @@ it("Pi refuses an old running placement and the quiescent CLI runtime converts i
   const root = mkdtempSync(join(dirname(scratchDbPath("pi-cutover")), "pi-cutover-"));
   const dbPath = join(root, "spider.db"), cwd = join(root, "project"), file = join(root, "session.jsonl");
   const db = openDb(dbPath);
-  onTestFinished(() => { db.close(); rmSync(root, { force: true, recursive: true }); });
+  let stopHost: (() => Promise<void>) | undefined;
+  onTestFinished(async () => {
+    try { await stopHost?.(); }
+    finally { db.close(); rmSync(root, { force: true, recursive: true }); }
+  });
   vi.stubEnv("PI_SUBAGENT_CHILD", "0");
   paths.globalRoot = root; setGlobalDbPathForTests(dbPath);
   migrate(db, "global", { machineId: local, globalRoot: root });
@@ -88,12 +92,16 @@ it("Pi refuses an old running placement and the quiescent CLI runtime converts i
   writeLocal(db, "relocate-managed", id, old);
   const host = createHostSessionFixture({ cwd, sessionId: id, sessionFile: file, hasUI: false });
   spiderExtension(host.pi as never, hostUnitPorts);
+  stopHost = async () => {
+    stopHost = undefined;
+    for (const shutdown of host.hooks.get("session_shutdown") ?? []) await shutdown({ reason: "quit" }, host.ctx);
+  };
   await host.hooks.get("session_start")![0]({}, host.ctx);
   expect(await host.hooks.get("tool_call")![0]({ toolName: "edit" }, host.ctx)).toMatchObject({
     block: true, reason: expect.stringMatching(new RegExp(`legacy-record-unconverted:.*spider roam start ${id}`)),
   });
   expect(readLocal(db, "relocate-managed", id)).toEqual(old);
-  for (const shutdown of host.hooks.get("session_shutdown") ?? []) await shutdown({ reason: "quit" }, host.ctx);
+  await stopHost();
 
   const core = openLocalCore(root);
   try { expect(core.cutover?.converted).toEqual([id]); }

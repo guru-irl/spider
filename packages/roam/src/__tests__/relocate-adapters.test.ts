@@ -1,5 +1,9 @@
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync } from "node:fs";
-import { mapWorkspace } from "@spider/db-core/roam/repo-map";
+import { ensurePrivateStoreLink, mapWorkspace } from "@spider/db-core/roam/repo-map";
+import { openDbAt } from "@spider/db-core";
+import { contextRelocateFixture, mac as origin, destination as receiver, id as movingSession, source as otherPeer } from "./fixtures/stopped-relocate";
+import { deferred } from "./relocate-fakes";
+import type { StoreKey } from "@spider/db-core/roam/types";
 import { replicaPath } from "@spider/db-core/roam/catalog";
 import { createSync } from "../sync";
 import { captureLocalSession } from "../relocate/transfer";
@@ -24,6 +28,87 @@ import { assignInitialHome, casHome } from "../homes";
 import type { Peer, Transport } from "../contracts";
 import type { CapturedSession, RelocateCheckpoint, RelocateHome, RelocateId, RelocatePorts, SessionId } from "../relocate/types";
 import type { MachineId } from "@spider/db-core/roam/types";
+it("does not commit or start while the linked store lacks the session row", async () => {
+  const f = await contextRelocateFixture();
+  const required = deferred(), release = deferred();
+  f.hooks(async (input, run) => {
+    if (input.kind === "data" && input.operation.kind === "import" && String(input.operation.args.storeKey).startsWith("worktree:")) {
+      required.resolve();
+      await release.promise;
+    }
+    return run();
+  });
+  const call = f.relocate();
+  try {
+    expect(await Promise.race([required.promise.then(() => "held"), call]), "the public move never reached its required batch").toBe("held");
+    const home = await f.runtime.homes.read(movingSession);
+    expect(home).toMatchObject({ state: "moving", machineId: origin, epoch: 2 });
+    expect(f.launches).toHaveLength(0);
+    expect(f.artifactKinds()).toEqual(["session"]);
+  } finally { release.resolve(); await call; }
+  expect(await call).toMatchObject({ ok: true, value: { home: { state: "running", machineId: receiver, epoch: 3 } } });
+  expect(f.launches).toEqual([receiver]);
+  f.withPiStores(true, (project, repo) => {
+    expect(project.prepare("SELECT origin_machine FROM sessions WHERE id=?").pluck().get(movingSession)).toBe(origin);
+    expect(repo.prepare("SELECT content FROM memory WHERE uuid='hub-memory'").pluck().get()).toBe("hub memory");
+  });
+});
+
+it.each(["decoy", "wrong origin"] as const)("keeps the home moving with a covering cursor and a %s row", async fault => {
+  const f = await contextRelocateFixture();
+  if (fault === "decoy") {
+    const decoy = openDbAt(join(f.box.root, "decoy.db"), "worktree");
+    try { decoy.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)").run(movingSession, origin); }
+    finally { decoy.close(); }
+    f.box.db.prepare("INSERT INTO projects(project_key,real_path,db_path,created_at,last_seen_at) VALUES (?,?,?,1,1)")
+      .run(f.arrival, f.arrival, join(f.box.root, "decoy.db"));
+  }
+  let edited = false;
+  f.hooks(async (input, run) => {
+    const reply = await run();
+    if (input.kind === "data" && input.operation.kind === "import") {
+      const args = input.operation.args;
+      if (String(args.storeKey).startsWith("worktree:")) {
+        f.boxStore(args.storeKey as StoreKey, db => {
+          const { senderStream, through } = args.header as { senderStream: string; through: number };
+          expect(db.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine=? AND peer_stream=?").pluck().get(origin, senderStream)).toBe(through);
+          const statement = fault === "decoy" ? "DELETE FROM sessions WHERE id=?" : "UPDATE sessions SET origin_machine=? WHERE id=?";
+          const result = db.prepare(statement).run(...(fault === "decoy" ? [movingSession] : [otherPeer, movingSession]));
+          expect(result.changes).toBe(1);
+          edited = true;
+        });
+      }
+    }
+    return reply;
+  });
+  expect(await f.relocate()).toMatchObject({ ok: false, home: { state: "moving", epoch: 2 }, refusal: { code: "install-failed" } });
+  expect(edited).toBe(true);
+  expect(f.launches).toEqual([]);
+});
+
+it("rejects an unrelated repo key, wrong moving epoch, and wrong hub for a keyed batch", async () => {
+  const f = await contextRelocateFixture();
+  const rogue = "repo:unrelated";
+  ensurePrivateStoreLink(f.box.db, rogue, receiver);
+  const refusals: unknown[] = [];
+  f.hooks(async (input, run) => {
+    const move = (input as unknown as { move?: { hubMachineId: string; moveId: string; movingEpoch: number } }).move;
+    if (input.kind === "data" && input.operation.kind === "cursor" && move && !refusals.length) {
+      for (const [args, context] of [
+        [{ ...input.operation.args, storeKey: rogue }, move],
+        [input.operation.args, { ...move, movingEpoch: move.movingEpoch + 1 }],
+        [input.operation.args, { ...move, hubMachineId: otherPeer }],
+      ] as const) {
+        refusals.push(await f.boxCall({ ...input, move: context, operation: { ...input.operation, args } }));
+      }
+    }
+    return run();
+  });
+  expect(await f.relocate()).toMatchObject({ ok: true });
+  expect(refusals).toHaveLength(3);
+  for (const reply of refusals) expect(reply).toMatchObject({ ok: false, refusal: { code: "home-conflict" } });
+});
+
 const hub = "11111111-1111-4111-8111-111111111111" as MachineId;
 const box = "22222222-2222-4222-8222-222222222222" as MachineId;
 const id = "33333333-3333-4333-8333-333333333333" as SessionId;

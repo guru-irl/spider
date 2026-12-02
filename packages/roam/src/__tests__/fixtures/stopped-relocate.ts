@@ -1,5 +1,12 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { openDbAt, openDbReadOnly, openProject, openProjectReadOnly, openRepo, openRepoReadOnly, resolveProject, setGlobalDbPathForTests, type Db } from "@spider/db-core";
+import { openLinkedStore, verifyStoreLink } from "@spider/db-core/roam/store-links";
+import { writeRoamMachineRole } from "@spider/db-core/roam/machine-role";
+import { enableMemoryCapture, seedSession } from "@spider/db-core/roam/seed";
+import type { StoreKey } from "@spider/db-core/roam/types";
+import { identity } from "../../../../db-core/src/__tests__/fixtures/store-links";
 import { join } from "node:path";
 import { afterEach, expect, vi } from "vitest";
 import { recordLocation } from "@spider/db-core/roam/catalog";
@@ -29,7 +36,7 @@ const request = { sessionId: id, destinationMachine: destination };
 const cleanup: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
   try { for (const close of cleanup.splice(0).reverse()) await close(); }
-  finally { vi.restoreAllMocks(); vi.unstubAllEnvs(); }
+  finally { setGlobalDbPathForTests(null); vi.restoreAllMocks(); vi.unstubAllEnvs(); }
 });
 
 const runGit: RelocateAdapterOptions["git"]["run"] = async (cwd, argv, options) => execFileSync(argv[0], argv.slice(1), {
@@ -256,4 +263,187 @@ export async function stoppedRelocateFixture({ startRunning = false, targetMachi
     },
     get recordAtPublication() { return cachedAtPublication; },
   };
+}
+
+// Translate only the Linux descriptor paths on macOS. Policy, folder claims,
+// transcripts, sync cursor writes, and SQLite readers still use real files.
+const proc = vi.hoisted(() => new Map<number, string>());
+vi.mock("node:fs/promises", async load => {
+  const fs = await load<typeof import("node:fs/promises")>();
+  const path = <T>(value: T): T => {
+    if (process.platform !== "darwin" || typeof value !== "string") return value;
+    const match = /^\/proc\/self\/fd\/(\d+)(\/.*)?$/.exec(value);
+    if (!match) return value;
+    const base = proc.get(Number(match[1]));
+    if (!base) throw new Error("Unowned fixture fd");
+    return `${base}${match[2] ?? ""}` as T;
+  };
+  return { ...fs,
+    async open(file: Parameters<typeof fs.open>[0], flags: Parameters<typeof fs.open>[1], mode?: number) {
+      const target = path(file), handle = await fs.open(target, flags, mode);
+      if (process.platform === "darwin" && typeof target === "string") proc.set(handle.fd, target.replace(/\/\//g, "/"));
+      return handle;
+    },
+    lstat: ((file, options) => fs.lstat(path(file), options)) as typeof fs.lstat,
+    mkdir: ((file, options) => fs.mkdir(path(file), options)) as typeof fs.mkdir,
+    readdir: ((file, options) => fs.readdir(path(file), options)) as typeof fs.readdir,
+    rmdir: ((file, options) => fs.rmdir(path(file), options)) as typeof fs.rmdir,
+  };
+});
+
+export async function contextRelocateFixture({ stopped = false } = {}) {
+  const hub = createReplica("global", mac), box = createReplica("global", destination);
+  cleanup.push(hub.close, box.close);
+  const hubHome = join(hub.root, "home"), boxHome = join(box.root, "home");
+  const cwd = join(hubHome, "src", "arrival"), bound = join(hubHome, "bound-context");
+  const arrival = join(boxHome, "src", "arrival"), boxParent = join(boxHome, "src");
+  const hubAgent = join(hub.root, "agent"), boxAgent = join(box.root, "agent");
+  const file = join(hubAgent, "sessions", "native", `first_${id}.jsonl`);
+  const originalFolder = identity(mkdirPath(cwd));
+  const state = mkdirPath(join(bound, ".spider"));
+  mkdirPath(boxParent); mkdirPath(join(boxAgent, "sessions")); mkdirPath(join(hubAgent, "sessions", "native"));
+  writeFileSync(join(cwd, "source-only.txt"), "keep on the hub\n");
+  const stamp = "2020-01-01T00:00:00Z";
+  const body = JSON.stringify({ type: "message", id: "entry", parentId: null, timestamp: stamp,
+    message: { role: "user", content: [{ type: "text", text: "same session history" }] } }) + "\n";
+  writeFileSync(file, JSON.stringify({ type: "session", version: 3, id, cwd, timestamp: stamp }) + "\n" + body, { mode: 0o600 });
+  const project = openDbAt(join(state, "project.db"), "worktree"), repo = openDbAt(join(state, "repo.db"), "repo");
+  cleanup.push(() => project.close(), () => repo.close());
+  for (const db of [project, repo]) db.prepare("UPDATE roam_meta SET machine_id=?").run(mac);
+  hub.db.prepare("INSERT INTO projects(project_key,real_path,db_path,created_at,last_seen_at) VALUES (?,?,?,1,1)")
+    .run(bound, bound, project.raw.name);
+  hub.db.prepare("INSERT INTO session_bindings VALUES (?,?,1)").run(id, bound);
+  project.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)").run(id, mac);
+  project.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('unrelated',1,?)").run(mac);
+  project.prepare("INSERT INTO roam_sessions(session_id,epoch,state) VALUES ('unrelated',1,'active')").run();
+  project.prepare("INSERT INTO runs(id,session_id,agent,status) VALUES ('unrelated-run','unrelated','worker','running')").run();
+  project.prepare("INSERT INTO todos(session_id,seq,text,created_at) VALUES (?,1,'hub todo',1)").run(id);
+  repo.prepare("INSERT INTO memory(uuid,category,content,created_at) VALUES ('hub-memory','fixture','hub memory',1)").run();
+
+  const peer: Peer = { machineId: destination, globalRoot: box.root, alias: "arrival.invalid", node: 'node', pi: 'pi', cli: 'spider', core: 'core' };
+  const config: RoamConfig = { enabled: true, role: "hub", machineId: mac, hubMachineId: mac,
+    peers: [peer], discoveryRoots: [], coreUnit: "fixture", syncMs: 120_000,
+    limits: { ...DEFAULT_LIMITS, retryDelaysMs: [], readyMs: 2500 }, intercom: disabledIntercom() };
+  for (const [replica, role] of [[hub, "hub"], [box, "box"]] as const) {
+    mkdirPath(join(replica.root, "roam"));
+    writeFileSync(join(replica.root, "roam", "machine.json"), JSON.stringify({ machineId: replica.machineId }), { mode: 0o600 });
+    writeRoamMachineRole(replica.db, { version: 1, role, machineId: replica.machineId, hubMachineId: mac });
+  }
+  const approve = (overrides: Record<string, unknown> = {}) => {
+    const policy = JSON.stringify({ version: 1, approvedParents: [{ path: boxParent, ...identity(boxParent), namePattern: "[a-z]+" }],
+      protectedEntries: [], overrides: [], requireOverride: [], freeBytesFloor: 0, blockedWindows: [], ...overrides });
+    writeFileSync(join(box.root, "roam", "move-policy.json"), policy, { mode: 0o600 });
+    writeFileSync(join(box.root, "roam", "move-policy.sha256"), createHash("sha256").update(policy).digest("hex") + "\n", { mode: 0o600 });
+  };
+  approve();
+  // No real process launches. The scenario drives the production control RPCs,
+  // journal, row exchange and artifact transport with an in-process wire.
+  vi.stubEnv("HOME", hubHome);
+  vi.stubEnv("PI_CODING_AGENT_DIR", hubAgent);
+  vi.stubEnv("SPIDER_ROAM_PI", process.execPath);
+  vi.stubEnv("HC_SOCKET", join(hub.root, "fixture-hc.sock"));
+  vi.stubEnv("HC_SESSION", "context-move-fixture");
+  setGlobalDbPathForTests(hub.db.raw.name);
+  vi.spyOn(processes, "locklessPiInCheckout").mockResolvedValue([]);
+  vi.spyOn(hc, "invokeCli").mockImplementation(async (_binary, argv) => {
+    if (argv[0] === "ls") return { terminals: [] };
+    throw new Error(`Unexpected Core operation: ${argv[0]}`);
+  });
+  const calls: Call[] = [], launches: string[] = [];
+  let oldBox = false;
+  let hook: ((input: RelocateAgentRequest, run: () => Promise<unknown>) => Promise<unknown>) | undefined;
+  async function boxCall(input: unknown) {
+    const before = { HOME: process.env.HOME, PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR };
+    process.env.HOME = boxHome;
+    process.env.PI_CODING_AGENT_DIR = boxAgent;
+    try { return await handleRelocateAgent(input, target.options); }
+    finally { Object.assign(process.env, before); }
+  }
+  const unused = async () => { throw new Error("Unexpected context move transport operation"); };
+  const transport: Transport = {
+    bootstrapProbe: unused, run: unused, write: unused,
+    read: async (_peer, path) => readFileSync(path), resolve: async p => p,
+    async exec(p, argv, options) {
+      expect(p.machineId).toBe(destination);
+      expect(argv).toEqual(["roam", "agent", "--v0"]);
+      const input = JSON.parse(options.stdin!.toString()) as RelocateAgentRequest;
+      calls.push({ machine: p.machineId, input });
+      const run = async () => {
+        if (input.kind === "hello" && oldBox) {
+          return { ok: true, value: { version: 1, machineId: destination, sessionStopVersion: 1, pi: true, spider: true, projectConfigCheck: 2 } };
+        }
+        if (input.kind === "start" || input.kind === "confirm") {
+          expect(await target.homes.read(id)).toEqual(input.home);
+          if (input.kind === "start") launches.push(destination);
+          return { ok: true, value: { version: 1, terminal: 'fixture-terminal', exact: true } };
+        }
+        if (input.kind === "session-observation" && input.home.state === "stopped" && input.home.machineId === destination &&
+            (await target.homes.read(id))?.state === "stopped") {
+          await target.adapters.stop.enforceLocal(input.home);
+        }
+        return boxCall(input);
+      };
+      return Buffer.from(JSON.stringify(await (hook ? hook(input, run) : run())));
+    },
+  };
+  const make = (replica: ReplicaFixture, config: RoamConfig, liveHub: boolean) => {
+    const runtime = createV0Runtime(replica.root, { transport, liveHub, gitRun: runGit,
+      openCore: () => ({ config, root: replica.root, db: replica.db, close() {} }) });
+    cleanup.push(() => runtime.close());
+    return runtime;
+  };
+  const target = make(box, { ...config, role: "box", machineId: destination, peers: [] }, false);
+  const runtime = make(hub, config, true);
+
+  if (stopped) {
+    // A native session can already have a stopped home and frozen capture
+    // before acquiring a folder association. Keep both files in place.
+    project.prepare("UPDATE roam_meta SET store_key=?").run(key);
+    repo.prepare("UPDATE roam_meta SET store_key=?").run(`repo:${repoKey}`);
+    seedSession(project, id, 1, key, DEFAULT_LIMITS.hardBatchBytes);
+    await runtime.homes.initialize(id, mac);
+    const stop = await runtime.stopSession({ sessionId: id, operationId: 'native-stop', machineId: mac, homeEpoch: 1, mode: 'graceful' });
+    expect(stop).toMatchObject({ outcome: 'complete', homeState: 'stopped' });
+  }
+
+  function withPiStores<T>(onBox: boolean, read: (wt: Db, repo: Db) => T, writable = false): T {
+    setGlobalDbPathForTests((onBox ? box : hub).db.raw.name);
+    let wt: Db | undefined, repoHandle: Db | undefined;
+    try {
+      const resolved = resolveProject(onBox ? arrival : cwd, { sessionId: id, explicitCwd: false, mode: writable ? "register" : "read-only" });
+      wt = writable ? openProject(resolved.projectKey) : openProjectReadOnly(resolved);
+      repoHandle = writable ? openRepo(resolved) : openRepoReadOnly(resolved);
+      if (!wt || !repoHandle) throw new Error("Pi could not open both resolved stores");
+      return read(wt, repoHandle);
+    } finally { wt?.close(); repoHandle?.close(); setGlobalDbPathForTests(hub.db.raw.name); }
+  }
+  function boxStore<T>(key: StoreKey, read: (db: Db) => T): T {
+    const link = verifyStoreLink(box.db, key);
+    const db = openLinkedStore(box.db, link, path => openDbAt(path, key.startsWith("worktree:") ? "worktree" : "repo"));
+    try { return read(db); } finally { db.close(); }
+  }
+  function writeBoxMemory() {
+    withPiStores(true, (_project, repoHandle) => {
+      const row = repoHandle.prepare("SELECT store_key FROM roam_meta").pluck().get() as StoreKey;
+      enableMemoryCapture(repoHandle, row);
+      repoHandle.prepare("INSERT INTO memory(uuid, category, content, created_at) VALUES ('box-memory', 'fixture', 'returned memory', 2)").run();
+    }, true);
+  }
+  return { runtime, target, hub, box, config, cwd, bound, arrival, boxAgent, file, body, originalFolder, project, repo, calls, launches, approve,
+    withPiStores, boxStore, boxCall, writeBoxMemory, oldBox() { oldBox = true; }, hooks(next: typeof hook) { hook = next; },
+    relocate(machineId = destination) { return runtime.services.relocate({ sessionId: id, destinationMachine: machineId }); },
+    artifactKinds() {
+      return [...new Set(calls.flatMap(({ input }) => {
+        if (input.kind !== 'artifact') return [];
+        const { operation } = input.input as { operation: { args: { kind: string } } };
+        return operation.args.kind === 'batch' ? [] : [operation.args.kind];
+      }))];
+    },
+    arrivalExists() { return existsSync(arrival); },
+  };
+}
+
+function mkdirPath(path: string): string {
+  mkdirSync(path, { recursive: true, mode: 0o700 });
+  return realpathSync(path);
 }

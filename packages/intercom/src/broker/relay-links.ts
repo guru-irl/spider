@@ -1,3 +1,4 @@
+import { channel } from "node:diagnostics_channel";
 import {
   decodeBoxToHubLinkOperation, decodeHubToBoxLinkOperation, linkDeliveryFits,
   type BoxToHubLinkOperation, type LinkGeneration, type LinkOperation, type LinkRefusalCode, type LinkResult,
@@ -9,6 +10,15 @@ import {
   relayReady, relayRefused, relayUnknown, type RelayLinkView, type RelayPoll, type RelayPollReply, type RelayReady,
   type RelayResult, type RelaySubmit,
 } from "../relay-protocol.js";
+
+const deliveryTiming = channel("spider.intercom.delivery");
+type DeliveryPhase = "admitted" | "pickedUp" | "accepted" | "acknowledged";
+
+/** A local diagnostic. Subscribers need a shared clock to compare machines. */
+export function recordLinkTiming(messageId: string | null, phase: DeliveryPhase): void {
+  if (messageId !== null && deliveryTiming.hasSubscribers)
+    deliveryTiming.publish({ messageId, phase, monotonicNs: process.hrtime.bigint() });
+}
 
 const LIVENESS_GRACE_MS = 10_000;
 type Hold = RelayPoll["holdMs"];
@@ -413,6 +423,7 @@ function createNegotiatedOutbox(clock: RelayClock): NegotiatedOutbox {
       entry.arm = at => { entry.cancel(); entry.cancel = timer(at, () => { expire(box, id, entry); }); };
       box.pending.set(id, entry);
       box.bytes += bytes;
+      recordLinkTiming(messageId, "admitted");
       entry.arm(until);
       signal?.addEventListener("abort", abort, { once: true });
       for (const call of box.calls.values()) if (call.holdMs === RELAY_HOLD_MS) call.wake();
@@ -496,6 +507,7 @@ function createNegotiatedOutbox(clock: RelayClock): NegotiatedOutbox {
           entry.waiting = null;
           entry.arm(entry.deadline);
           submissions.push(waiting.operation);
+          recordLinkTiming(entry.messageId, "pickedUp");
         }
         if (submissions.length) reply(submissions);
       }
@@ -516,7 +528,10 @@ function createNegotiatedOutbox(clock: RelayClock): NegotiatedOutbox {
         if (decoded?.kind === "result") {
           const entry = link.pending.get(decoded.operationId);
           if (entry && !entry.waiting && correlatesSubmission(decoded, identity, decoded.operationId, entry.kind, entry.messageId)) {
-            if (!expire(link, decoded.operationId, entry)) entry.finish?.(decoded);
+            if (!expire(link, decoded.operationId, entry)) {
+              recordLinkTiming(entry.messageId, "acknowledged");
+              entry.finish?.(decoded);
+            }
             link.pending.delete(decoded.operationId);
           }
         }

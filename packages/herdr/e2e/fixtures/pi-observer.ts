@@ -8,6 +8,10 @@ import { createServer, type Server } from 'node:net';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 
+// pi evaluates extension modules afresh on /reload and on session replacement, in the same process and log file,
+// so the count of records lives on globalThis rather than in this module.
+const COUNT = Symbol.for('spider.e2e.pi-observer.count');
+
 export default function (pi: ExtensionAPI): void {
   const directory = process.env.SPIDER_E2E_OBSERVER_DIR;
   if (!directory) return;
@@ -16,8 +20,8 @@ export default function (pi: ExtensionAPI): void {
   let latest: ExtensionContext | undefined; let server: Server | undefined;
   // seq numbers this process's records from 1, so it orders them exactly. at is wall-clock milliseconds, and
   // events on either side of a phase boundary can share one.
-  let seq = 0;
-  const record = (type: string, fields: Record<string, unknown> = {}) => appendFileSync(log, JSON.stringify({ at: Date.now(), seq: ++seq, pid: process.pid, type, ...fields }) + '\n');
+  const count = ((globalThis as unknown as Record<symbol, { seq: number } | undefined>)[COUNT] ??= { seq: 0 });
+  const record = (type: string, fields: Record<string, unknown> = {}) => appendFileSync(log, JSON.stringify({ at: Date.now(), seq: ++count.seq, pid: process.pid, type, ...fields }) + '\n');
   const session = (ctx: ExtensionContext) => { latest = ctx; return { sessionId: ctx.sessionManager.getSessionId(), sessionFile: ctx.sessionManager.getSessionFile() ?? null }; };
   const serve = () => {
     if (server) return;

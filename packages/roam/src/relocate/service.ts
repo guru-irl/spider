@@ -1,3 +1,6 @@
+import { decodeBoxToHubLinkOperation, type LinkResult } from "@spider/intercom/roam-link";
+import { V0_INTERCOM_BYTES, V0_INTERCOM_MS } from "@spider/intercom/roam-v0";
+import type { LinkDispatchOperation } from "./intercom";
 import { chmodSync, lstatSync, unlinkSync } from "node:fs";
 import { createConnection, createServer, type Socket } from "node:net";
 import { dirname } from "node:path";
@@ -30,6 +33,8 @@ export async function runV0Service(start: () => Promise<{ stop(): Promise<void> 
 }
 
 const MAX_REQUEST = 32 * 1024, MAX_REPLY = 1024 * 1024;
+// Only the canonical link client may use the higher intercom frame bound.
+const INTERCOM_PREFIX = Buffer.from('{"version":1,"kind":"intercom-link","request":');
 const CONTROL_TIMEOUT = 30 * 60_000;
 type SyncRequest = { machineId?: MachineId };
 export type V0SyncOutcome = Outcome<{ outcomes: readonly Outcome<ApplyReceipt>[] }>;
@@ -38,6 +43,10 @@ export type V0PlacementControlServices = Omit<V0ControlServices, "relocate" | "s
   setHome(request: SetHomeRequest): Promise<V0Result<SettledHome>>;
 };
 export type V0HubControlServices = V0PlacementControlServices & { sync(request: SyncRequest): Promise<V0SyncOutcome> };
+export interface V0IntercomControl {
+  intercomDispatch(request: LinkDispatchOperation, signal: AbortSignal): Promise<LinkResult>;
+  intercomGeneration(machineId: string): string | null;
+}
 export interface V0ProgressControl {
   moveProgress(): readonly MoveProgress[];
 }
@@ -88,7 +97,9 @@ type Request = { version: 1; kind: "relocate"; request: RelocateRequest } | { ve
   | { version: 1; kind: "sync"; request: SyncRequest } | { version: 1; kind: "stop"; request: StopRequest }
   | { version: 1; kind: "start"; request: StartRequest } | { version: 1; kind: "session-status"; request: { sessionId: SessionId } }
   | { version: 1; kind: typeof MOVE_PROGRESS_KIND; request: Record<string, never> }
-  | { version: 1; kind: typeof MOVE_PRESENTATION_KIND; request: MovePresentationRequest };
+  | { version: 1; kind: typeof MOVE_PRESENTATION_KIND; request: MovePresentationRequest }
+  | { version: 1; kind: "intercom-link"; request: LinkDispatchOperation }
+  | { version: 1; kind: "intercom-link-generation"; request: { machineId: string } };
 const sessionId = (value: unknown): value is SessionId => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(value);
 const exactKeys = (value: Record<string, unknown>, keys: readonly string[]) =>
   Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
@@ -96,6 +107,15 @@ function parse(bytes: Buffer): Request {
   const value = decode(bytes);
   if (!object(value) || value.version !== 1 || Object.keys(value).length !== 3 || !object(value.request)) throw new Error("Invalid v0 control");
   const r = value.request;
+  if (value.kind === "intercom-link") {
+    const request = decodeBoxToHubLinkOperation(r);
+    if (request?.kind === "deliver" || request?.kind === "lookup") return { version: 1, kind: value.kind, request };
+    throw new Error("Invalid intercom operation");
+  }
+  if (value.kind === "intercom-link-generation") {
+    if (!exactKeys(r, ["machineId"]) || !isMachineId(r.machineId)) throw new Error("Invalid intercom destination");
+    return { version: 1, kind: value.kind, request: { machineId: r.machineId } };
+  }
   if (value.kind === MOVE_PROGRESS_KIND) {
     if (!exactKeys(r, [])) throw new Error("Invalid move progress request");
     return { version: 1, kind: MOVE_PROGRESS_KIND, request: {} };
@@ -215,9 +235,10 @@ async function reclaim(path: string): Promise<void> {
   if (!current.isSocket() || current.dev !== stat.dev || current.ino !== stat.ino) throw new Error("V0 socket changed");
   unlinkSync(path);
 }
-export async function serveV0Control(root: string, services: V0HubControlServices & Partial<V0SessionControlServices & V0ProgressControl & V0PresentationControl>): Promise<{ close(): Promise<void> }> {
+export async function serveV0Control(root: string, services: V0HubControlServices & Partial<V0SessionControlServices & V0ProgressControl & V0PresentationControl & V0IntercomControl>): Promise<{ close(): Promise<void> }> {
   const path = socketPath(root); privateDirectory(dirname(path)); await reclaim(path);
   const sockets = new Set<Socket>(), requests = new Set<Promise<void>>();
+  const intercomLifetime = new AbortController();
   let accepting = true;
   const server = createServer(socket => {
     sockets.add(socket); socket.on("error", () => {}); socket.once("close", () => sockets.delete(socket)); socket.setTimeout(CONTROL_TIMEOUT, () => socket.destroy());
@@ -226,7 +247,8 @@ export async function serveV0Control(root: string, services: V0HubControlService
       if (!accepting) { socket.destroy(); return; }
       if (received) return;
       bytes = Buffer.concat([bytes, data]); const end = bytes.indexOf(10);
-      if (end < 0 && bytes.length < MAX_REQUEST) return;
+      const max = bytes.subarray(0, INTERCOM_PREFIX.length).equals(INTERCOM_PREFIX) ? V0_INTERCOM_BYTES : MAX_REQUEST;
+      if (end < 0 && bytes.length < max) return;
       received = true; socket.pause();
       const send = async (value: unknown) => {
         const encoded = JSON.stringify(value) + "\n";
@@ -239,9 +261,28 @@ export async function serveV0Control(root: string, services: V0HubControlService
         });
       };
       let request: Request;
-      try { if (end < 0 || end >= MAX_REQUEST || end !== bytes.length - 1) throw new Error(); request = parse(bytes.subarray(0, end)); }
+      try {
+        if (end < 0 || end >= max || end !== bytes.length - 1) throw new Error();
+        request = parse(bytes.subarray(0, end));
+        if (request.kind !== "intercom-link" && end >= MAX_REQUEST) throw new Error();
+      }
       catch { void send({ version: 1, error: "invalid-arguments" }); return; }
       const task = (async () => {
+        if (request.kind === "intercom-link-generation") {
+          await send({ version: 1, kind: request.kind, result: services.intercomGeneration?.(request.request.machineId) ?? null });
+          return;
+        }
+        if (request.kind === "intercom-link") {
+          if (!services.intercomDispatch) { await send({ version: 1, error: "unsupported-control" }); return; }
+          const conn = new AbortController();
+          socket.once("close", () => conn.abort());
+          socket.once("end", () => conn.abort());
+          socket.resume();
+          const signal = AbortSignal.any([conn.signal, intercomLifetime.signal, AbortSignal.timeout(V0_INTERCOM_MS)]);
+          const result = await services.intercomDispatch(request.request, signal);
+          await send({ version: 1, kind: request.kind, result });
+          return;
+        }
         if (request.kind === MOVE_PROGRESS_KIND) {
           if (!services.moveProgress) { await send({ version: 1, error: "unsupported-control" }); return; }
           await send({ version: 1, kind: request.kind, result: services.moveProgress().filter(isMoveProgress) });
@@ -274,13 +315,14 @@ export async function serveV0Control(root: string, services: V0HubControlService
     // Wait for relocation effects before releasing its stores. Stop accepting
     // new requests while allowing current clients to receive their result.
     accepting = false;
+    intercomLifetime.abort();
     const closed = new Promise<void>(done => server.close(() => done()));
     await Promise.allSettled([...requests]);
     for (const socket of sockets) socket.destroy();
     await closed;
   })(); } };
 }
-type ExistingRequest = Exclude<Request, { kind: typeof MOVE_PROGRESS_KIND | typeof MOVE_PRESENTATION_KIND }>;
+type ExistingRequest = Exclude<Request, { kind: typeof MOVE_PROGRESS_KIND | typeof MOVE_PRESENTATION_KIND | "intercom-link" | "intercom-link-generation" }>;
 export function requestV0Services(root: string): V0HubControlServices & V0SessionControlServices & { moveProgress(): Promise<readonly MoveProgress[]> } {
   async function call(request: ExistingRequest): Promise<unknown> {
     const submission = { attempted: false };

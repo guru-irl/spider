@@ -927,3 +927,21 @@ it("accepts a reply locally on an undialable hub but no unsolicited message or r
   expect(await waiter.result).toMatchObject({ kind: "replied", id: "hub-ask", text: "hub-answer" });
   expect(await asker.received()).toEqual([]);
 });
+
+
+it("forwarding budgets cap each origin, each destination and all in-flight deliveries", async () => {
+  const api = await import("../relocate/intercom-forward-budget").catch(() => undefined);
+  expect(api?.createIntercomForwardBudget).toBeTypeOf("function");
+  const { tryReserveDelivery } = api!.createIntercomForwardBudget();
+  const first = Array.from({ length: 4 }, () => tryReserveDelivery(ORIGIN, TARGET));
+  expect(first).toEqual(Array(4).fill(expect.any(Function)));
+  expect(tryReserveDelivery(ORIGIN, RELAY)).toBeNull();
+  expect(tryReserveDelivery(RELAY, TARGET)).toBeNull();
+  const second = Array.from({ length: 4 }, () => tryReserveDelivery(RELAY, BACKUP));
+  expect(second).toEqual(Array(4).fill(expect.any(Function)));
+  expect(tryReserveDelivery(BACKUP, RELAY)).toBeNull();
+  first[0]!();
+  first[0]!();
+  expect(tryReserveDelivery(BACKUP, RELAY)).toBeTypeOf("function");
+  expect(tryReserveDelivery(BACKUP, RELAY)).toBeNull();
+});

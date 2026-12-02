@@ -986,3 +986,13 @@ it("refuses stale native folder and placement links in a box catalog opened from
     expect(existsSync(worktree.file)).toBe(false);
   } finally { source.close(); }
 });
+
+it.each(["directory", "database", "sidecar"] as const)("refuses ordinary native resolution when the linked %s is writable by other users", kind => {
+  const { cwd, repo } = linkedProjectFixture("native");
+  const target = kind === "directory" ? dirname(repo.file) : kind === "database" ? repo.file : `${repo.file}-journal`;
+  if (kind === "sidecar") writeFileSync(target, "");
+  chmodSync(target, kind === "directory" ? 0o770 : 0o660);
+  expect(() => resolveProject(cwd, { mode: "read-only" })).toThrow(
+    `Cannot use linked store ${repoKey}: ${target} is writable by other users. Restrict its permissions and retry.`,
+  );
+});

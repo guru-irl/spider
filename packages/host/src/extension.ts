@@ -1116,7 +1116,6 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     registerGlobalAction(name, ownedHandler, true);
   };
   const agentsUI = registerAgentsUI(pi as any);
-  const dockItems = registerDockItems(pi as unknown as ExtensionAPI);
   // Only error results need this backstop: empty successful reads are valid, and rewriting
   // them makes pi replace the message list, disrupting prompt caching for ordinary sessions.
   pi.on("context", (event: unknown) => {
@@ -1143,6 +1142,8 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     try { await embeddings.stop(); }
     finally { intercomSessionNames?.dispose(); }
   });
+  // Registered after the embedding fence so its shutdown hook can't delay that fence.
+  const dockItems = registerDockItems(pi as unknown as ExtensionAPI);
   const routingDbs = new Map<string, Db>();
   const routingProject = () => resolveProject(cwdOf(currentContext) ?? process.cwd(), {
     sessionId: sessionIdOf(currentContext) || undefined, explicitCwd: false,

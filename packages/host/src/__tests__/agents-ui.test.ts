@@ -320,6 +320,16 @@ function dockHost() {
   return { pi, lifecycle, dockItems };
 }
 
+it("keeps the dock bridge harmless when the event bus throws", () => {
+  const lifecycle = new EventEmitter();
+  const fail = () => { throw new Error("fixture bus failed"); };
+  const pi = { events: { on: fail, emit: fail }, on: lifecycle.on.bind(lifecycle) as unknown as ExtensionAPI["on"] };
+  try {
+    expect(registerDockItems(pi as never)).toBeDefined();
+    expect(() => lifecycle.emit("session_start", { reason: "startup" })).not.toThrow();
+  } finally { lifecycle.emit("session_shutdown", { reason: "quit" }); }
+});
+
 it("syncs publishers at session_start and mounts their items without active agents", () => {
   const { pi, lifecycle, dockItems } = dockHost();
   const db = seededDb("aui-dock-events", 0);

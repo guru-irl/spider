@@ -1,5 +1,5 @@
 import { arrivalNotes, contextRelocateFixture, destination, id, mac, snapshotVisitedBox, source } from "./fixtures/stopped-relocate";
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import * as fs from "node:fs";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -8,6 +8,8 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { deferred } from "./relocate-fakes";
 import { openDb } from "@spider/db-core";
+import * as dbCore from "@spider/db-core";
+import { readLocal } from "@spider/db-core/roam/local-state";
 import { ensurePrivateStoreLink } from "@spider/db-core/roam/repo-map";
 import { runSessionAction, runV0Control } from "../relocate/cli";
 import { requestV0Services, serveV0Control } from "../relocate/service";
@@ -15,7 +17,238 @@ import type { RelocateId, StoppedHome } from "../relocate/types";
 import { inspectSession } from "../session-file";
 import * as priority from "../relocate/box-departure-priority";
 import * as coreRuntime from "../runtime";
+import { boxSessionFile } from "../relocate/context-placement";
 
+type MoveFixture = Awaited<ReturnType<typeof contextRelocateFixture>>;
+const herdrConfig = (f: MoveFixture) => join(f.box.root, "herdr", "config.json");
+function recordBoxAgent(f: MoveFixture, agentDirectory: string) {
+  const file = herdrConfig(f), config = JSON.parse(readFileSync(file, "utf8"));
+  writeFileSync(`${file}.new`, JSON.stringify({ ...config, agentDirectory }), { mode: 0o600, flag: "wx" });
+  renameSync(`${file}.new`, file);
+}
+
+it.each([
+  { stopped: false, omitEnv: false },
+  { stopped: true, omitEnv: false },
+  { stopped: false, omitEnv: true },
+])("arrives in a sibling enrolled agent (stopped=$stopped, env omitted=$omitEnv)", async ({ stopped, omitEnv }) => {
+  const f = await contextRelocateFixture({ stopped, siblingAgent: true });
+  if (omitEnv) f.setBoxAgentEnv(undefined);
+  expect(f.box.root).toBe(join(f.boxHome, "global"));
+  expect(f.boxAgent).toBe(join(f.boxHome, "agent"));
+  const result = await f.relocate();
+  expect(result, JSON.stringify(result)).toMatchObject({ ok: true, value: {
+    home: { machineId: destination, state: stopped ? "stopped" : "running" } } });
+  expect(readLocal(f.box.db, "relocate-managed", id)).toMatchObject({ file: f.boxTranscript });
+  expect(f.boxTranscript).toBe(join(f.boxAgent, "sessions", "roaming", `${id}.jsonl`));
+  expect(await inspectSession(f.boxTranscript, id)).toMatchObject({ cwd: f.arrival });
+  expect(arrivalNotes(f.boxTranscript)).toHaveLength(1);
+});
+
+it("returns from a sibling enrolled agent without moving its local transcript", async () => {
+  const f = await contextRelocateFixture({ siblingAgent: true });
+  expect(await f.relocate()).toMatchObject({ ok: true, value: { home: { machineId: destination } } });
+  const arrived = readFileSync(f.boxTranscript);
+  const returned = await f.relocate(mac);
+  expect(returned, JSON.stringify(returned)).toMatchObject({ ok: true, value: { home: { machineId: mac } } });
+  expect(readFileSync(f.boxTranscript)).toEqual(arrived);
+  expect(arrivalNotes(f.file)).toHaveLength(2);
+});
+
+it("refuses departure when the sibling enrolled agent's transcript chain becomes writable", async () => {
+  const f = await contextRelocateFixture({ siblingAgent: true });
+  const moved = await f.relocate();
+  expect(moved).toMatchObject({ ok: true, value: { home: { machineId: destination } } });
+  const before = readFileSync(f.boxTranscript), calls = f.calls.length;
+  chmodSync(join(f.boxAgent, "sessions"), 0o770);
+  const returned = await f.relocate(mac);
+  expect(returned, JSON.stringify(returned)).toMatchObject({ ok: false, step: "check", refusal: { code: "destination-not-provisioned" } });
+  expect(await f.runtime.homes.read(id)).toEqual(moved.ok && moved.value.home);
+  expect(readFileSync(f.boxTranscript)).toEqual(before);
+  expect(f.calls.slice(calls).some(({ input }) => input.kind === "stop")).toBe(false);
+});
+
+it.each(["missing config", "environment mismatch"] as const)("refuses departure from the enrolled agent with %s", async fault => {
+  const f = await contextRelocateFixture({ siblingAgent: true });
+  const moved = await f.relocate();
+  expect(moved).toMatchObject({ ok: true, value: { home: { machineId: destination } } });
+  const before = readFileSync(f.boxTranscript), calls = f.calls.length;
+  if (fault === "missing config") unlinkSync(herdrConfig(f));
+  else {
+    const other = join(f.boxHome, "other-agent");
+    mkdirSync(other, { mode: 0o700 });
+    f.setBoxAgentEnv(other);
+  }
+  const returned = await f.relocate(mac);
+  expect(returned, JSON.stringify(returned)).toMatchObject({ ok: false, step: "check", refusal: { code: "destination-not-provisioned" } });
+  expect(await f.runtime.homes.read(id)).toEqual(moved.ok && moved.value.home);
+  expect(readFileSync(f.boxTranscript)).toEqual(before);
+  expect(f.calls.slice(calls).some(({ input }) => input.kind === "stop")).toBe(false);
+});
+
+it("keeps an install backup in the sibling enrolled agent directory", async () => {
+  const f = await contextRelocateFixture({ siblingAgent: true });
+  const source = readFileSync(f.file), newline = source.indexOf(10);
+  const header = JSON.parse(source.subarray(0, newline).toString());
+  const prior = Buffer.concat([Buffer.from(JSON.stringify({ ...header, cwd: f.arrival }) + "\n"), source.subarray(newline + 1)]);
+  const directory = join(f.boxAgent, "sessions", "roaming");
+  mkdirSync(directory, { mode: 0o700 });
+  writeFileSync(`${f.boxTranscript}.new`, prior, { mode: 0o600, flag: "wx" });
+  renameSync(`${f.boxTranscript}.new`, f.boxTranscript);
+  const timestamp = "2020-01-01T00:01:00Z";
+  appendFileSync(f.file, JSON.stringify({ type: "message", id: "second", parentId: "entry", timestamp,
+    message: { role: "user", content: [{ type: "text", text: "new history" }] } }) + "\n");
+  const result = await f.relocate();
+  expect(result, JSON.stringify(result)).toMatchObject({ ok: true, value: { home: { machineId: destination } } });
+  const backups = readdirSync(directory).filter(name => name.endsWith(".backup"));
+  expect(backups).toHaveLength(1);
+  expect(readFileSync(join(directory, backups[0]))).toEqual(prior);
+  expect(arrivalNotes(f.boxTranscript)).toHaveLength(1);
+});
+
+it.each(["general profile", "other directory inside root"] as const)("refuses an enrolled agent environment mismatch: %s", async kind => {
+  const f = await contextRelocateFixture();
+  const other = kind === "general profile" ? join(f.boxHome, ".pi", "agent") : join(f.box.root, "other-agent");
+  mkdirSync(other, { recursive: true, mode: 0o700 });
+  f.setBoxAgentEnv(other);
+  const original = readFileSync(f.file);
+  const result = await f.relocate();
+  expect(result, JSON.stringify(result)).toMatchObject({ ok: false, step: "check", refusal: { code: "destination-not-provisioned" } });
+  expect(readdirSync(other)).toEqual([]);
+  expect(existsSync(f.boxTranscript)).toBe(false);
+  expect(f.arrivalExists()).toBe(false);
+  expect(readFileSync(f.file)).toEqual(original);
+  expect(f.calls.some(({ input }) => input.kind === "stop")).toBe(false);
+});
+
+it.each(["dot segment", "symlink", "outside home", "roaming root"] as const)("refuses a noncanonical or unowned enrolled agent path: %s", async kind => {
+  const f = await contextRelocateFixture();
+  let other: string;
+  if (kind === "dot segment") other = `${f.boxAgent}/../agent`;
+  else if (kind === "symlink") {
+    other = join(f.box.root, "agent-link");
+    symlinkSync(f.boxAgent, other);
+  } else other = kind === "outside home" ? join(f.hub.root, "agent") : f.box.root;
+  recordBoxAgent(f, other);
+  f.setBoxAgentEnv(other);
+  const original = readFileSync(f.file);
+  const result = await f.relocate();
+  expect(result, JSON.stringify(result)).toMatchObject({ ok: false, step: "check", refusal: { code: "destination-not-provisioned" } });
+  expect(existsSync(f.boxTranscript)).toBe(false);
+  expect(f.arrivalExists()).toBe(false);
+  expect(readFileSync(f.file)).toEqual(original);
+  expect(f.calls.some(({ input }) => input.kind === "stop")).toBe(false);
+});
+
+it.each(["missing", "invalid", "unreadable"] as const)("refuses an enrolled agent with %s box config", async kind => {
+  const f = await contextRelocateFixture();
+  const file = herdrConfig(f);
+  if (kind === "missing") unlinkSync(file);
+  else if (kind === "unreadable") {
+    const read = fs.readFileSync;
+    vi.spyOn(fs, "readFileSync").mockImplementation(((path: fs.PathOrFileDescriptor, options?: unknown) => {
+      if (path === file) throw Object.assign(new Error("Fixture read denied"), { code: "EACCES" });
+      return Reflect.apply(read, fs, options === undefined ? [path] : [path, options]);
+    }) as typeof fs.readFileSync);
+  } else {
+    writeFileSync(`${file}.new`, "invalid json", { mode: 0o600, flag: "wx" });
+    renameSync(`${file}.new`, file);
+  }
+  const result = await f.relocate();
+  expect(result, JSON.stringify(result)).toMatchObject({ ok: false, step: "check", refusal: { code: "destination-not-provisioned" } });
+  expect(existsSync(f.boxTranscript)).toBe(false);
+  expect(f.arrivalExists()).toBe(false);
+  expect(f.calls.some(({ input }) => input.kind === "stop")).toBe(false);
+});
+
+it.each([{ label: "group", mode: 0o770 }, { label: "world", mode: 0o707 }])(
+  "refuses an enrolled agent under a $label-writable parent", async ({ mode }) => {
+  const f = await contextRelocateFixture();
+  const parent = join(f.box.root, "other-parent"), other = join(parent, "agent");
+  mkdirSync(other, { recursive: true, mode: 0o700 });
+  recordBoxAgent(f, other);
+  f.setBoxAgentEnv(other);
+  chmodSync(parent, mode);
+  const result = await f.relocate();
+  expect(result, JSON.stringify(result)).toMatchObject({ ok: false, step: "check", refusal: { code: "destination-not-provisioned" } });
+  expect(readdirSync(other)).toEqual([]);
+  expect(f.arrivalExists()).toBe(false);
+  expect(f.calls.some(({ input }) => input.kind === "stop")).toBe(false);
+});
+
+it("requires exactly mode 0700 on the enrolled agent directory, not its parents", async () => {
+  const f = await contextRelocateFixture({ siblingAgent: true });
+  chmodSync(f.boxHome, 0o755);
+  await f.onBox(async () => {
+    expect(boxSessionFile(id, f.target.options)).toBe(f.boxTranscript);
+    chmodSync(f.boxAgent, 0o755);
+    expect(() => boxSessionFile(id, f.target.options)).toThrow(expect.objectContaining({
+      code: "destination-not-provisioned",
+      message: "Use the enrolled Pi agent directory, owned by this account and set to mode 0700. " +
+        "Its parent and session directories must be owned by this account and not writable by group or others.",
+    }));
+  });
+});
+
+it("refuses an enrolled agent whose parent has a foreign owner", async () => {
+  const f = await contextRelocateFixture();
+  const lstat = fs.lstatSync;
+  vi.spyOn(fs, "lstatSync").mockImplementation(((path: fs.PathLike, options?: { bigint?: boolean }) => {
+    const stat = Reflect.apply(lstat, fs, options ? [path, options] : [path]);
+    if (path === f.boxAgent && !options?.bigint) stat.uid += 1;
+    return stat;
+  }) as typeof fs.lstatSync);
+  const result = await f.relocate();
+  expect(result, JSON.stringify(result)).toMatchObject({ ok: false, step: "check", refusal: { code: "destination-not-provisioned" } });
+  expect(existsSync(f.boxTranscript)).toBe(false);
+  expect(f.arrivalExists()).toBe(false);
+  expect(f.calls.some(({ input }) => input.kind === "stop")).toBe(false);
+});
+
+it.each(["sessions", "roaming"] as const)("refuses an enrolled agent with a writable %s directory", async part => {
+  const f = await contextRelocateFixture({ siblingAgent: true });
+  const sessions = join(f.boxAgent, "sessions"), roaming = join(sessions, "roaming");
+  if (part === "roaming") mkdirSync(roaming, { mode: 0o700 });
+  chmodSync(part === "sessions" ? sessions : roaming, 0o707);
+  const result = await f.relocate();
+  expect(result, JSON.stringify(result)).toMatchObject({ ok: false, step: "check", refusal: { code: "destination-not-provisioned" } });
+  expect(existsSync(f.boxTranscript)).toBe(false);
+  expect(f.arrivalExists()).toBe(false);
+  expect(f.calls.some(({ input }) => input.kind === "stop")).toBe(false);
+});
+
+it("does not install when the enrolled agent changes after destination selection", async () => {
+  const f = await contextRelocateFixture({ siblingAgent: true });
+  const other = join(f.boxHome, "other-agent");
+  mkdirSync(other, { mode: 0o700 });
+  f.hooks(async (input, run) => {
+    if (input.kind === "stage-transcript") {
+      recordBoxAgent(f, other);
+      f.setBoxAgentEnv(other);
+    }
+    return run();
+  });
+  const result = await f.relocate();
+  expect(result, JSON.stringify(result)).toMatchObject({ ok: false, home: { state: "moving" }, refusal: { code: "home-conflict" } });
+  expect(existsSync(f.boxTranscript)).toBe(false);
+  expect(readdirSync(other)).toEqual([]);
+  expect(f.launches).toEqual([]);
+});
+
+it("rechecks the enrolled agent's session directories before installing", async () => {
+  const f = await contextRelocateFixture({ siblingAgent: true });
+  f.hooks(async (input, run) => {
+    if (input.kind === "stage-transcript") chmodSync(join(f.boxAgent, "sessions"), 0o770);
+    return run();
+  });
+  const result = await f.relocate();
+  expect(result, JSON.stringify(result)).toMatchObject({ ok: false, home: { state: "moving" },
+    refusal: { code: "destination-not-provisioned" } });
+  expect(existsSync(f.boxTranscript)).toBe(false);
+  expect(f.launches).toEqual([]);
+});
+
+const hubAlias = "arrival-hub.invalid";
 const sessionBody = (bytes: Buffer) => bytes.subarray(bytes.indexOf(10) + 1);
 async function continueOnBox(f: Awaited<ReturnType<typeof contextRelocateFixture>>) {
   const parent = await inspectSession(f.boxTranscript, id);
@@ -30,7 +263,7 @@ async function expectContinuedReturn(f: Awaited<ReturnType<typeof contextRelocat
   const notes = arrivalNotes(f.file);
   expect(notes).toHaveLength(2);
   expect(notes[1]).toMatchObject({ parentId: boxLeaf,
-    content: `Moved to ${mac} in ${f.cwd}. Only the session and Spider context moved. Workspace files stayed on the previous machine.` });
+    content: `Moved to ${hubAlias} in ${f.cwd}. Only the session and Spider context moved. Workspace files stayed on the previous machine.` });
   expect(await inspectSession(f.file, id)).toMatchObject({ leaf: notes[1].id, cwd: f.cwd });
   const bytes = readFileSync(f.file);
   expect(bytes.subarray(0, bytes.indexOf(10))).toEqual(original.subarray(0, original.indexOf(10)));
@@ -43,6 +276,10 @@ async function expectContinuedReturn(f: Awaited<ReturnType<typeof contextRelocat
 
 it("moves a bound non-Git session out and back without a checkout map or bundle", async () => {
   const f = await contextRelocateFixture({ stopped: true });
+  const config = f.runtime.options.config;
+  config.intercom = { ...config.intercom, machineAlias: hubAlias };
+  // The receiving hub catalog is explicit; the ambient catalog may be a box.
+  vi.spyOn(dbCore, "readLocalRoamMachineRole").mockReturnValue("box");
   const before = (await f.runtime.homes.read(id))!;
   const original = readFileSync(f.file), sourceLeaf = (await inspectSession(f.file, id)).leaf;
   const originalProject = f.project.raw.name, originalRepo = f.repo.raw.name;
@@ -111,6 +348,38 @@ it("does not commit a stopped arrival whose exact note would exceed the transcri
   expect(arrivalNotes(f.boxTranscript)).toEqual([]);
   expect(f.launches).toEqual([]);
 });
+
+it.each(["policy edit", "blocked window", "unavailable install lock"] as const)(
+  "finishes a committed arrival despite a post-commit %s", async change => {
+    const f = await contextRelocateFixture({ stopped: true });
+    const lock = join(f.boxHome, "install.lock");
+    const opens = Date.now() + 3_600_000;
+    if (change === "blocked window") {
+      const clock = (ms: number) => new Date(ms).toISOString().slice(11, 16);
+      f.approve({ blockedWindows: [{ days: [new Date(opens).getUTCDay()], start: clock(opens), end: clock(opens + 3_600_000), offset: "+00:00" }] });
+    }
+    let committed = false;
+    f.hooks(async (input, run) => {
+      if (input.kind === "finalize-arrival" && !committed) {
+        expect(await f.runtime.homes.read(id)).toMatchObject({ machineId: destination, state: "stopped", epoch: 4 });
+        committed = true;
+        if (change === "policy edit") f.approve({ approvedParents: [] });
+        if (change === "blocked window") vi.spyOn(Date, "now").mockReturnValue(opens);
+        if (change === "unavailable install lock") {
+          writeFileSync(lock, "", { flag: "wx", mode: 0o600 });
+          f.approve({ installLock: lock });
+          unlinkSync(lock);
+        }
+      }
+      return run();
+    });
+    const result = await f.relocate();
+    expect(result, JSON.stringify(result)).toMatchObject({ ok: true, value: { home: { machineId: destination, state: "stopped", epoch: 4 } } });
+    expect(committed).toBe(true);
+    expect(arrivalNotes(f.boxTranscript)).toHaveLength(1);
+    expect(f.launches).toEqual([]);
+  },
+);
 
 it("keeps a stopped arrival pending when its policy disappears before note publish", async () => {
   const f = await contextRelocateFixture({ stopped: true });
@@ -234,6 +503,8 @@ function expectCleanArrival(folder: string) {
 
 it("returns to the original Mac folder without replacing its Pi settings", async () => {
   const f = await contextRelocateFixture();
+  const config = f.runtime.options.config;
+  config.intercom = { ...config.intercom, machineAlias: hubAlias };
   const path = ".pi/settings.json";
   mkdirSync(join(f.cwd, ".pi"));
   const originalSettings = join(f.cwd, path), originalTranscript = readFileSync(f.file);
@@ -399,7 +670,7 @@ describe("visited box", () => {
 
   it.skipIf(process.platform !== "linux")("leaves under a held install lock and logs one line per leave step", async () => {
     const f = await contextRelocateFixture({ baseline: visited.away });
-    const lockPath = join(f.box.root, "home", "install.lock");
+    const lockPath = join(f.boxHome, "install.lock");
     writeFileSync(lockPath, "", { mode: 0o600 });
     f.approve({ installLock: lockPath });
     const owner = spawn("/usr/bin/flock", ["--no-fork", "-n", lockPath, "/bin/sh", "-c", "printf 'locked\\n'; read -r line || :"],

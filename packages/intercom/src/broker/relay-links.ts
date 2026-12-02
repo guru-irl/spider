@@ -485,11 +485,12 @@ function createNegotiatedOutbox(clock: RelayClock): NegotiatedOutbox {
         let replyBytes = V0_INTERCOM_BYTES;
         for (const [index, { id, entry, waiting }] of candidates.entries()) {
           if (link.pending.get(id) !== entry || expire(link, id, entry)) continue;
+          if (submissions.length >= RELAY_MAX_SLOTS || replyBytes + waiting.bytes > RELAY_POLL_MAX_BYTES) break;
+          if (enrollment !== true) { settle(link, id, entry, enrollment); continue; }
+          // A check may consume a reply grant. Do not run it for work this poll cannot take.
           const check = checked[index];
           const decision = typeof check === "function" ? check() : check === false ? "changed" : check;
-          const refusal = decision !== true ? decision : enrollment;
-          if (refusal !== true) { settle(link, id, entry, refusal); continue; }
-          if (submissions.length >= RELAY_MAX_SLOTS || replyBytes + waiting.bytes > RELAY_POLL_MAX_BYTES) break;
+          if (decision !== true) { settle(link, id, entry, decision); continue; }
           replyBytes += waiting.bytes;
           link.bytes -= waiting.bytes;
           entry.waiting = null;

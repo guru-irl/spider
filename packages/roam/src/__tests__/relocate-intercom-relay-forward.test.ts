@@ -1,5 +1,7 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import { pathToFileURL } from "node:url";
 import { createConnection, type Socket } from "node:net";
 import { createMessageReader, writeMessage } from "@spider/intercom/broker/framing";
 import { pollNegotiatedBroker } from "@spider/intercom/broker/roam-relay-client";
@@ -17,7 +19,7 @@ import { buildIntercomFixture as buildIntercom } from "../../../../scripts/test-
 import { main } from "../cli";
 import type { Peer, Transport } from "../contracts";
 import { requestLinkBroker } from "@spider/intercom/broker/roam-link-client";
-import { INTERCOM_LINK_FEATURE, type HubLinkDelivery, type LinkDelivery, type LinkLookup, type PinnedEndpoint } from "@spider/intercom/roam-link";
+import { INTERCOM_LINK_FEATURE, type HubLinkDelivery, type LinkDelivery, type LinkLookup, type LinkResult, type PinnedEndpoint } from "@spider/intercom/roam-link";
 import { currentBoxLinkGeneration, submitBoxLinkOperation, submitHubLinkOperation } from "../relocate/intercom-relay-route";
 import { serveV0Control, type V0HubControlServices } from "../relocate/service";
 import type { NegotiatedLink } from "../relocate/relay-service";
@@ -72,15 +74,29 @@ function writeHome(m: Machine, sessionId: string, owner: Machine, epoch: number,
   } finally { db.close(); }
 }
 
-async function startBroker(m: Machine, negotiated = false) {
-  const broker = startTestBroker(process.execPath, [join(brokerBuild, "broker.mjs")], {
-    env: { ...testBrokerEnv(), PI_CODING_AGENT_DIR: m.agentDir, ...(negotiated && { SPIDER_GLOBAL_ROOT: m.root }) }, stdio: ["pipe", "pipe", "pipe"],
+async function startBroker(m: Machine, negotiated = false, fakeTime = false) {
+  const entry = join(brokerBuild, "broker.mjs");
+  const clock = `import { mock } from "node:test";
+    mock.timers.enable({ apis: ["setTimeout"] });
+    let now = 0;
+    Object.defineProperty(globalThis.performance, "now", { value: () => now });
+    process.on("message", ms => { now += ms; mock.timers.tick(ms); process.send(now); });
+    await import(${JSON.stringify(pathToFileURL(entry).href)});`;
+  const broker = startTestBroker(process.execPath, fakeTime ? ["--input-type=module", "-e", clock] : [entry], {
+    env: { ...testBrokerEnv(), PI_CODING_AGENT_DIR: m.agentDir, ...(negotiated && { SPIDER_GLOBAL_ROOT: m.root }) },
+    stdio: ["pipe", "pipe", "pipe", ...(fakeTime ? ["ipc" as const] : [])],
   });
   brokers.push(broker);
   await new Promise<void>((ready, reject) => {
     broker.once("exit", code => reject(new Error(`Private broker exited with ${code}`)));
     broker.stdout!.on("data", chunk => { if (String(chunk).includes("Intercom broker started")) ready(); });
   });
+  return { async advance(ms: number) {
+    if (!fakeTime) throw new Error("This broker has no controlled clock");
+    const received = once(broker, "message");
+    broker.send(ms);
+    await received;
+  } };
 }
 
 async function register(m: Machine, sessionId: string, name: string, v0HomeEpoch: number | undefined, scopeId = SCOPE,
@@ -408,17 +424,21 @@ describe("roaming v0 relay forwarding", () => {
   });
 });
 
-async function negotiatedFixture(onHubDelivery?: (delivery: HubLinkDelivery) => Promise<void>) {
+async function negotiatedFixture(onHubDelivery?: (delivery: HubLinkDelivery) => Promise<void>, fakeHubTime = false) {
   const hub = machine(HUB), box = machine(ORIGIN);
   writeFileSync(join(hub.root, "roam", "config.json"), JSON.stringify({ enabled: true, role: "hub", machineId: hub.id, hubMachineId: hub.id,
     peers: [peer(box)], discoveryRoots: [], coreUnit: "core.service", intercom: { enabled: false, machineAlias: hub.alias } }));
   configure(hub, { sendTo: [peer(box)] });
   configure(box, {});
-  for (const m of [hub, box]) {
-    writeHome(m, "unrelated", m, 1);
-    await startBroker(m, true);
-  }
+  for (const m of [hub, box]) writeHome(m, "unrelated", m, 1);
+  const hubClock = await startBroker(hub, true, fakeHubTime);
+  await startBroker(box, true);
   const received: { id: string; origin: string | null }[] = [];
+  const messageWaiters = new Map<string, (() => void)[]>();
+  function waitForMessage(id: string): Promise<void> {
+    if (received.some(message => message.id === id)) return Promise.resolve();
+    return new Promise(resolve => messageWaiters.set(id, [...(messageWaiters.get(id) ?? []), resolve]));
+  }
   async function resident(m: Machine, sessionId: string) {
     const socket = createConnection(join(m.agentDir, "intercom", "broker.sock"));
     linkSockets.push(socket);
@@ -428,8 +448,11 @@ async function negotiatedFixture(onHubDelivery?: (delivery: HubLinkDelivery) => 
       socket.on("data", createMessageReader(value => {
         const frame = value as { type: string; from?: SessionInfo; message?: Message };
         if (frame.type === "registered") resolve();
-        if (frame.type === "message" && frame.from?.remote && frame.message)
+        if (frame.type === "message" && frame.from?.remote && frame.message) {
           received.push({ id: frame.message.id, origin: frame.from.machineAlias });
+          for (const resolve of messageWaiters.get(frame.message.id) ?? []) resolve();
+          messageWaiters.delete(frame.message.id);
+        }
         if (frame.type === "sessions") barrier?.();
       }, reject));
       socket.once("connect", () => writeMessage(socket, { type: "register", sessionId: `live-${sessionId}`, scopeId: SCOPE,
@@ -454,10 +477,21 @@ async function negotiatedFixture(onHubDelivery?: (delivery: HubLinkDelivery) => 
     hubBrokerInstanceId: hubReady.brokerInstanceId, brokerInstanceId: boxReady.brokerInstanceId };
   const context = { machineId: box.id, generation: link.generation };
   const active = new AbortController();
-  const state = { current: true, directHubHelperCalls: 0, boxCalls: 0, alterReceipt: (bytes: Buffer) => bytes, hubCalls: 0 };
+  onTestFinished(() => { active.abort(); });
+  const state = { current: true, directHubHelperCalls: 0, boxCalls: 0, failBeforeWrite: false,
+    beforeWrite: null as null | (() => Promise<void>), alterReceipt: (bytes: Buffer) => bytes, hubCalls: 0 };
+  const hubCallWaiters: { count: number; resolve(): void }[] = [];
+  function waitForHubCalls(count: number): Promise<void> {
+    if (state.hubCalls >= count) return Promise.resolve();
+    return new Promise(resolve => hubCallWaiters.push({ count, resolve }));
+  }
   const dispatch = intercom.createLinkDispatcher?.(hub.root, {
     async broker(dir, request, signal) {
-      if (request.kind === "deliver") { state.hubCalls++; await onHubDelivery?.(request.delivery); }
+      if (request.kind === "deliver") {
+        state.hubCalls++;
+        for (const waiter of hubCallWaiters.filter(waiter => waiter.count <= state.hubCalls)) waiter.resolve();
+        await onHubDelivery?.(request.delivery);
+      }
       return requestLinkBroker(dir, request, signal);
     },
     currentLink: id => state.current && id === box.id ? link : null,
@@ -467,6 +501,8 @@ async function negotiatedFixture(onHubDelivery?: (delivery: HubLinkDelivery) => 
       if (handle.machineId === hub.id) { state.directHubHelperCalls++; throw new Error("No direct hub route"); }
       state.boxCalls++;
       expect(handle).toBe(link.pin.handle);
+      if (state.failBeforeWrite) { state.failBeforeWrite = false; throw new Error("Transport failed before stdin"); }
+      await state.beforeWrite?.();
       const input = options.stdinForTimeout?.(options.timeoutMs) ?? options.stdin;
       if (!input) throw new Error("Expected a request body");
       return state.alterReceipt(await agent(box, input, argv));
@@ -478,7 +514,7 @@ async function negotiatedFixture(onHubDelivery?: (delivery: HubLinkDelivery) => 
     kind: "deliver", delivery: "send", from, target, toMachineId: target.machineId, generation: link.generation,
     operationId: `operation-${id}`, message: { id, text: "Negotiated text", timestamp: 1 },
   });
-  return { hub, box, hubPin, boxPin, hubSession, boxSession, link, context, active, state, delivery,
+  return { hub, box, hubPin, boxPin, hubSession, boxSession, hubClock, link, context, active, state, delivery, waitForMessage, waitForHubCalls,
     forward: (op: LinkDelivery | LinkLookup, ctx = context) => dispatch?.forward(ctx, op, active.signal),
     localDispatch: (op: LinkDelivery | LinkLookup) => dispatch?.local(op, active.signal),
     local: (op: LinkDelivery | LinkLookup) => dispatch ? submitHubLinkOperation(hub.root, hub.id, op, active.signal) : undefined,
@@ -492,7 +528,7 @@ it("negotiated sends reach never moved hub and box endpoints", async () => {
     brokerInstanceId: f.link.brokerInstanceId, generation: f.link.generation, holdMs: 20000 as const };
   const held = pollNegotiatedBroker(f.box.agentDir, poll, f.active.signal);
   void held.catch(() => {});
-  await vi.waitFor(async () => expect(await currentBoxLinkGeneration(f.box.agentDir, f.hub.id)).toBe(f.link.generation));
+  while (await currentBoxLinkGeneration(f.box.agentDir, f.hub.id) !== f.link.generation) { /* Wait for the held poll. */ }
   const toHub = f.delivery(f.boxPin, f.hubPin, "box-to-hub");
   const submission = submitBoxLinkOperation(f.box.agentDir, f.hub.id, toHub, f.active.signal);
   const picked = await held;
@@ -569,10 +605,12 @@ it("the hub and the box helper refuse unauthorized ingress and empty lookup is n
 });
 
 async function openNegotiatedHold(f: Awaited<ReturnType<typeof negotiatedFixture>>, generation = f.link.generation) {
-  const held = pollNegotiatedBroker(f.box.agentDir, { pollId: `hold-${generation}`, hubId: f.hub.id, machineId: f.box.id,
-    brokerInstanceId: f.link.brokerInstanceId, generation, holdMs: 20000 }, f.active.signal);
+  const poll = { pollId: `hold-${generation}`, hubId: f.hub.id, machineId: f.box.id,
+    brokerInstanceId: f.link.brokerInstanceId, generation, holdMs: 20000 as const };
+  const held = pollNegotiatedBroker(f.box.agentDir, poll, f.active.signal);
   void held.catch(() => {});
-  await vi.waitFor(async () => expect(await currentBoxLinkGeneration(f.box.agentDir, f.hub.id)).toBe(generation));
+  while (await currentBoxLinkGeneration(f.box.agentDir, f.hub.id) !== generation) { /* Wait for the held poll. */ }
+  return { held, poll };
 }
 
 it("the box rejects a previous generation and never admits replay after replacement", async () => {
@@ -611,7 +649,8 @@ it("a full pickup bucket refuses before broker dispatch and releases on delivery
   const f = await negotiatedFixture(async delivery => { if (delivery.message.id.startsWith("reserved-")) await gate; });
   const pending = Array.from({ length: 4 }, (_, n) => f.forward(f.delivery(f.boxPin, f.hubPin, `reserved-${n}`)));
   try {
-    await vi.waitFor(() => expect(f.state.hubCalls).toBe(4));
+    await f.waitForHubCalls(4);
+    expect(f.state.hubCalls).toBe(4);
     expect(await f.forward(f.delivery(f.boxPin, f.hubPin, "fifth"))).toMatchObject({ outcome: { kind: "refused", code: "rate-limited" } });
     expect(f.state.hubCalls).toBe(4);
   } finally { release(); await Promise.all(pending); }
@@ -630,4 +669,157 @@ it("the trusted box receiver preserves a hub-labelled origin distinct from the r
   expect(JSON.parse((await agent(f.box, frame, args)).toString())).toMatchObject({ outcome: { kind: "socket_delivered" } });
   expect(await f.received()).toEqual([{ id: "forward-compatible", origin: "relay.invalid" }]);
   f.active.abort();
+});
+
+
+async function throughBox(f: Awaited<ReturnType<typeof negotiatedFixture>>, op: LinkDelivery,
+  hold: Awaited<ReturnType<typeof openNegotiatedHold>>, signal?: AbortSignal) {
+  const settled = submitBoxLinkOperation(f.box.agentDir, f.hub.id, op, signal);
+  const frame = await hold.held;
+  const picked = frame.submissions[0];
+  expect(picked).toMatchObject({ kind: "deliver", operationId: op.operationId });
+  if (picked?.kind !== "deliver") throw new Error("Missing negotiated delivery");
+  const result = await f.forward(picked);
+  if (!result) throw new Error("Missing correlated result");
+  await pollNegotiatedBroker(f.box.agentDir, { ...hold.poll, holdMs: 0, pollId: `result-${op.operationId}`, result }, signal);
+  return settled;
+}
+
+it.each(["hub", "box"] as const)("negotiated %s ask matches an exact reply after a lost delivery acknowledgement", async origin => {
+  const f = await negotiatedFixture();
+  try {
+    const hold = await openNegotiatedHold(f);
+    const fromHub = origin === "hub";
+    const [asker, target] = fromHub ? [f.hubPin, f.boxPin] : [f.boxPin, f.hubPin];
+    const ask: Extract<LinkDelivery, { delivery: "ask" }> = { ...f.delivery(asker, target, "ask-with-lost-ack"), delivery: "ask", timeoutMs: 60_000 };
+    const pending = intercom.submitLinkAsk(fromHub ? f.hub.agentDir : f.box.agentDir, ask, async (op, signal) => {
+      const delivery = fromHub ? await f.local(op) : await throughBox(f, op, hold, signal);
+      expect(delivery).toMatchObject({ for: "deliver", outcome: { kind: "socket_delivered", id: ask.message.id } });
+      if (!delivery || delivery.for !== "deliver") throw new Error("Missing accepted delivery");
+      return { ...delivery, outcome: { kind: "unknown", id: ask.message.id } };
+    }, f.active.signal);
+    await f.waitForMessage(ask.message.id);
+    expect(await f.received()).toEqual([{ id: ask.message.id, origin: fromHub ? "hub.invalid" : "origin.invalid" }]);
+    const grant = await requestLinkBroker(fromHub ? f.box.agentDir : f.hub.agentDir,
+      { kind: "getReplyGrant", askId: ask.message.id, recipient: target });
+    expect(grant).toMatchObject({ kind: "replyGrant", asker, recipient: target });
+    const reply: Extract<LinkDelivery, { delivery: "reply" }> = { ...f.delivery(target, asker, "exact-reply"), delivery: "reply", replyTo: ask.message.id };
+    const replyOutcome = fromHub ? await throughBox(f, reply, hold, f.active.signal) : await f.local(reply);
+    expect(replyOutcome).toMatchObject({ outcome: { kind: "socket_delivered", id: reply.message.id } });
+    expect(await requestLinkBroker(fromHub ? f.box.agentDir : f.hub.agentDir,
+      { kind: "getReplyGrant", askId: ask.message.id, recipient: target })).toEqual({ kind: "refused", code: "changed" });
+    expect(await pending).toEqual({ kind: "replied", id: ask.message.id, replyId: reply.message.id,
+      text: reply.message.text, originLabel: fromHub ? "origin.invalid" : "hub.invalid" });
+    expect(await f.received()).toEqual([{ id: ask.message.id, origin: fromHub ? "hub.invalid" : "origin.invalid" }]);
+  } finally { f.active.abort(); }
+});
+
+it("keeps the hub reply grant when the transport fails before stdin", async () => {
+  const f = await negotiatedFixture();
+  try {
+    const hold = await openNegotiatedHold(f);
+    const ask: Extract<LinkDelivery, { delivery: "ask" }> = {
+      ...f.delivery(f.boxPin, f.hubPin, "retryable-ask"), delivery: "ask", timeoutMs: 60_000,
+    };
+    const pending = intercom.submitLinkAsk(f.box.agentDir, ask, (op, signal) => throughBox(f, op, hold, signal), f.active.signal);
+    await f.waitForMessage(ask.message.id);
+    const first = { ...f.delivery(f.hubPin, f.boxPin, "first-reply"), delivery: "reply" as const, replyTo: ask.message.id };
+    f.state.failBeforeWrite = true;
+    expect(await f.local(first)).toMatchObject({ outcome: { kind: "refused", code: "unreachable", id: first.message.id } });
+    expect(await requestLinkBroker(f.hub.agentDir, { kind: "getReplyGrant", askId: ask.message.id, recipient: f.hubPin }))
+      .toMatchObject({ kind: "replyGrant", asker: f.boxPin, recipient: f.hubPin });
+    const second = { ...f.delivery(f.hubPin, f.boxPin, "second-reply"), delivery: "reply" as const, replyTo: ask.message.id };
+    expect(await f.local(second)).toMatchObject({ outcome: { kind: "socket_delivered", id: second.message.id } });
+    expect(await pending).toMatchObject({ kind: "replied", id: ask.message.id, replyId: second.message.id });
+  } finally { f.active.abort(); }
+});
+
+it("does not hand off two concurrent hub replies for one ask", async () => {
+  const f = await negotiatedFixture();
+  let release!: () => void, entered!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const atCarrier = new Promise<void>(resolve => { entered = resolve; });
+  try {
+    const hold = await openNegotiatedHold(f);
+    const ask: Extract<LinkDelivery, { delivery: "ask" }> = {
+      ...f.delivery(f.boxPin, f.hubPin, "concurrent-ask"), delivery: "ask", timeoutMs: 60_000,
+    };
+    const pending = intercom.submitLinkAsk(f.box.agentDir, ask, (op, signal) => throughBox(f, op, hold, signal), f.active.signal);
+    await f.waitForMessage(ask.message.id);
+    let entries = 0;
+    f.state.beforeWrite = async () => { if (++entries === 1) { entered(); await gate; } };
+    const first = { ...f.delivery(f.hubPin, f.boxPin, "concurrent-first"), delivery: "reply" as const, replyTo: ask.message.id };
+    const second = { ...f.delivery(f.hubPin, f.boxPin, "concurrent-second"), delivery: "reply" as const, replyTo: ask.message.id };
+    const firstResult = f.localDispatch(first);
+    await atCarrier;
+    expect(await f.localDispatch(second)).toMatchObject({ outcome: { kind: "refused", code: "changed" } });
+    expect(f.state.boxCalls).toBe(1);
+    release();
+    expect(await firstResult).toMatchObject({ outcome: { kind: "socket_delivered", id: first.message.id } });
+    expect(await pending).toMatchObject({ kind: "replied", replyId: first.message.id });
+  } finally { release(); f.active.abort(); }
+});
+
+it.each(["no_reply", "unknown"] as const)("an unanswered negotiated ask settles with %s locally", async expected => {
+  const f = await negotiatedFixture(undefined, true);
+  try {
+    await openNegotiatedHold(f);
+    const ask: Extract<LinkDelivery, { delivery: "ask" }> = {
+      ...f.delivery(f.hubPin, f.boxPin, `ask-${expected}`), delivery: "ask", timeoutMs: 60_000,
+    };
+    if (expected === "unknown") f.state.alterReceipt = bytes => {
+      const result = JSON.parse(bytes.toString()); result.operationId = "lost-receipt";
+      return Buffer.from(`${JSON.stringify(result)}\n`);
+    };
+    let receiptReady!: (result: LinkResult | undefined) => void;
+    const receipt = new Promise<LinkResult | undefined>(resolve => { receiptReady = resolve; });
+    const pending = intercom.submitLinkAsk(f.hub.agentDir, ask, async op => {
+      const result = await f.local(op);
+      receiptReady(result);
+      if (!result) throw new Error("Missing delivery receipt");
+      return result;
+    }, f.active.signal);
+    const delivered = await Promise.race([receipt, pending.then(() => { throw new Error("Waiter settled before the receipt"); })]);
+    expect(delivered).toMatchObject({ outcome: { kind: expected === "no_reply" ? "socket_delivered" : "unknown", id: ask.message.id } });
+    expect(await f.received()).toEqual([{ id: ask.message.id, origin: "hub.invalid" }]);
+    // The socket round trip lets the receipt continuation run before advancing
+    // the broker's clock, so the two outcomes do not depend on host load.
+    await f.hubClock.advance(60_000);
+    expect(await pending).toEqual({ kind: expected, id: ask.message.id });
+  } finally { f.active.abort(); }
+});
+
+it("the hub does not admit a local ask without its waiter or a reply without its grant", async () => {
+  const f = await negotiatedFixture();
+  await openNegotiatedHold(f);
+  const send = f.delivery(f.hubPin, f.boxPin, "unthreaded");
+  expect(await f.local({ ...send, delivery: "ask", timeoutMs: 1000 })).toMatchObject({ outcome: { code: "asker-no-longer-waiting" } });
+  expect(await f.local({ ...send, operationId: "no-grant", delivery: "reply", replyTo: "missing" })).toMatchObject({ outcome: { code: "changed" } });
+  expect(f.state.boxCalls).toBe(0);
+  f.active.abort();
+});
+
+
+it("the hub releases an ask's forwarding slot on receipt while its answer is pending", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const f = await negotiatedFixture(async delivery => { if (delivery.message.id.startsWith("parallel-")) await gate; });
+  try {
+    const hold = await openNegotiatedHold(f);
+    const ask: Extract<LinkDelivery, { delivery: "ask" }> = { ...f.delivery(f.boxPin, f.hubPin, "wait-for-answer"), delivery: "ask", timeoutMs: 60_000 };
+    let settled = false;
+    const pending = intercom.submitLinkAsk(f.box.agentDir, ask, (op, signal) => throughBox(f, op, hold, signal), f.active.signal)
+      .then(outcome => { settled = true; return outcome; });
+    await f.waitForMessage(ask.message.id);
+    expect(await f.received()).toEqual([{ id: ask.message.id, origin: "origin.invalid" }]);
+    const sends = Array.from({ length: 4 }, (_, n) => f.forward(f.delivery(f.boxPin, f.hubPin, `parallel-${n}`)));
+    try {
+      await f.waitForHubCalls(5);
+      expect(f.state.hubCalls).toBe(5);
+      expect(settled).toBe(false);
+    } finally { release(); await Promise.all(sends); }
+    const reply = { ...f.delivery(f.hubPin, f.boxPin, "answer-after-delivery"), delivery: "reply" as const, replyTo: ask.message.id };
+    expect(await f.local(reply)).toMatchObject({ outcome: { kind: "socket_delivered", id: reply.message.id } });
+    expect(await pending).toMatchObject({ kind: "replied", id: ask.message.id });
+  } finally { release(); f.active.abort(); }
 });

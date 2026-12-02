@@ -2,7 +2,7 @@ import { once } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { join } from "node:path";
-import { afterAll, afterEach, beforeAll, beforeEach, expect, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, expect } from "vitest";
 import { migrate, openDb } from "@spider/db-core";
 import type { MachineId } from "@spider/db-core/roam/types";
 import { DEFAULT_LIMITS, disabledIntercom } from "@spider/roam/contracts";
@@ -25,6 +25,33 @@ export function linkDelivery(target: PinnedEndpoint, id: string, from: PinnedEnd
 
 export function remoteEndpoint(sessionId: string, machine: string = originId): PinnedEndpoint {
   return { machineId: machine, scopeId, sessionId, endpointEpoch: "remote-lifetime", pin: { kind: "resident" } };
+}
+
+export function frameInbox(socket: net.Socket) {
+  const frames: Record<string, unknown>[] = [];
+  const waiters: { types: string[]; resolve(frame: Record<string, unknown>): void; reject(error: Error): void }[] = [];
+  let closed: Error | undefined;
+  const fail = (error: Error) => {
+    closed = error;
+    for (const waiter of waiters.splice(0)) waiter.reject(error);
+  };
+  socket.on("error", fail);
+  socket.on("close", () => fail(new Error("Broker connection closed")));
+  socket.on("data", createMessageReader(value => {
+    const frame = value as Record<string, unknown>;
+    const index = waiters.findIndex(waiter => typeof frame.type === "string" && waiter.types.includes(frame.type));
+    if (index < 0) frames.push(frame);
+    else waiters.splice(index, 1)[0].resolve(frame);
+  }, error => socket.destroy(error)));
+  return {
+    frames,
+    take(...types: string[]): Promise<Record<string, unknown>> {
+      const index = frames.findIndex(frame => typeof frame.type === "string" && types.includes(frame.type));
+      if (index >= 0) return Promise.resolve(frames.splice(index, 1)[0]);
+      if (closed) return Promise.reject(closed);
+      return new Promise((resolve, reject) => waiters.push({ types, resolve, reject }));
+    },
+  };
 }
 
 interface FixtureConnection {
@@ -135,19 +162,9 @@ export function useLinkBroker(role: "hub" | "box" = "hub", { pauseRows = false }
   function connect(): FixtureConnection {
     const socket = net.connect(join(agentDir, "intercom", "broker.sock"));
     sockets.add(socket);
-    const frames: Record<string, unknown>[] = [];
-    socket.on("error", () => {});
+    const inbox = frameInbox(socket);
     socket.on("close", () => sockets.delete(socket));
-    socket.on("data", createMessageReader(value => frames.push(value as Record<string, unknown>), err => socket.destroy(err)));
-    return {
-      socket, frames,
-      send: (frame: unknown) => writeMessage(socket, frame),
-      take: (type: string) => vi.waitFor(() => {
-        const index = frames.findIndex(frame => frame.type === type);
-        if (index < 0) throw new Error(`Missing broker frame: ${type}`);
-        return frames.splice(index, 1)[0];
-      }, { timeout: 3000, interval: 5 }),
-    };
+    return { socket, frames: inbox.frames, send: (frame: unknown) => writeMessage(socket, frame), take: inbox.take };
   }
   async function lookup(sessionId: string): Promise<PinnedEndpoint> {
     const reply = await request({ kind: "lookup", scopeId, selector: { by: "id", value: sessionId } });

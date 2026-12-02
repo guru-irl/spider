@@ -11,7 +11,6 @@ import type { StoreKey } from "@spider/db-core/roam/types";
 import { identity } from "../../../../db-core/src/__tests__/fixtures/store-links";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { afterEach, expect, vi } from "vitest";
-import { scratchDbPath } from "@spider/db-core/testutil";
 import * as hc from "@spider/herdr/client/hc";
 import * as handoff from "@spider/herdr/jobs/handoff";
 import * as idLock from "@spider/herdr/sessions/id-lock";
@@ -25,7 +24,7 @@ import type { NativeOrigin } from "../../relocate/folder-registry";
 import * as local from "../../relocate/local";
 import * as processes from "../../relocate/local-process";
 import { handleRelocateAgent, type RelocateAgentRequest } from "../../relocate/remote";
-import { createV0Runtime, type V0Runtime } from "../../relocate/runtime";
+import { createV0Runtime, runV0Agent, type V0Runtime } from "../../relocate/runtime";
 import { createSessionStopStore } from "../../relocate/session-stop-store";
 import type { ContextRelocatePlan, PlacementV1, RelocateAdapterOptions, RelocateHome, RelocateId, RelocateJournal, SessionId } from "../../relocate/types";
 
@@ -76,6 +75,7 @@ interface ContextRelocateFixture {
   withPiStores<T>(onBox: boolean, read: (wt: Db, repo: Db) => T, writable?: boolean): T;
   boxStore<T>(key: StoreKey, read: (db: Db) => T): T;
   boxCall(input: unknown): ReturnType<typeof handleRelocateAgent>;
+  runBoxAgent(input: unknown): ReturnType<typeof runV0Agent>;
   membership(onBox: boolean): unknown;
   writeBoxHome(home: RelocateHome): void;
   writeBoxMemory(): void;
@@ -143,8 +143,7 @@ type VisitedSnapshot = { directory: string; from: string; files: readonly string
 const policyPath = "roam/move-policy.json", approvalPath = "roam/move-policy.sha256";
 const folderRecords = "roam/move-folders";
 function fixtureRoot(prefix: string): string {
-  const parent = dirname(scratchDbPath("context-move"));
-  mkdirSync(parent, { recursive: true });
+  const parent = mkdirPath(join(process.env.SPIDER_TEST_FIXTURE_CHECKOUT ?? process.cwd(), ".spider", "scratch"));
   return mkdtempSync(join(parent, prefix));
 }
 function writeWhole(file: string, value: string | Buffer) {
@@ -449,6 +448,7 @@ export async function contextRelocateFixture({ stopped = false, baseline }: { st
     },
     git(cwd: string, ...args: string[]) { return runGit(cwd, ["git", ...args]); },
     withPiStores, boxStore, boxCall, writeBoxMemory, oldBox() { oldBox = true; }, hooks(next) { hook = next; },
+    runBoxAgent(input) { return withBoxEnv(() => runV0Agent(input, box.root)); },
     onClose(close) { cleanup.push(close); },
     relocate(machineId = destination) { return runtime.services.relocate({ sessionId: id, destinationMachine: machineId }); },
     artifactKinds() {

@@ -1,5 +1,9 @@
 import { contextRelocateFixture, destination, id, mac, snapshotVisitedBox, source } from "./fixtures/stopped-relocate";
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import * as fs from "node:fs";
+import * as childProcess from "node:child_process";
+import { once } from "node:events";
+import { createInterface } from "node:readline";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { deferred } from "./relocate-fakes";
@@ -9,6 +13,8 @@ import { runSessionAction, runV0Control } from "../relocate/cli";
 import { requestV0Services, serveV0Control } from "../relocate/service";
 import type { RelocateId, StoppedHome } from "../relocate/types";
 import { inspectSession } from "../session-file";
+import * as priority from "../relocate/box-departure-priority";
+import * as coreRuntime from "../runtime";
 
 const sessionBody = (bytes: Buffer) => bytes.subarray(bytes.indexOf(10) + 1);
 async function continueOnBox(f: Awaited<ReturnType<typeof contextRelocateFixture>>) {
@@ -22,7 +28,9 @@ async function continueOnBox(f: Awaited<ReturnType<typeof contextRelocateFixture
 }
 async function expectContinuedReturn(f: Awaited<ReturnType<typeof contextRelocateFixture>>, original: Buffer, boxLeaf: string) {
   expect(await inspectSession(f.file, id)).toMatchObject({ leaf: boxLeaf, cwd: f.cwd });
-  const returned = sessionBody(readFileSync(f.file)), prefix = sessionBody(original);
+  const bytes = readFileSync(f.file);
+  expect(bytes.subarray(0, bytes.indexOf(10))).toEqual(original.subarray(0, original.indexOf(10)));
+  const returned = sessionBody(bytes), prefix = sessionBody(original);
   expect(returned.subarray(0, prefix.length)).toEqual(prefix);
   expect(returned).toEqual(sessionBody(readFileSync(f.boxTranscript)));
 }
@@ -55,6 +63,7 @@ it("moves a bound non-Git session out and back without a checkout map or bundle"
   f.writeBoxMemory();
   const continued = await continueOnBox(f);
   writeFileSync(join(f.arrival, "box-only.txt"), "keep on the box\n");
+  unlinkSync(join(f.box.root, "roam", "move-policy.json"));
   expect(await f.relocate(mac)).toMatchObject({ ok: true, value: { home: { machineId: mac, state: "stopped", epoch: before.epoch + 4 } } });
   const placement = await f.runtime.adapters.ports.locate(mac, id);
   expect(placement).toMatchObject({ ok: true, value: { cwd: f.cwd, file: f.file, historyMachine: mac,
@@ -244,6 +253,145 @@ describe("visited box", () => {
     expect(f.launches).toEqual([]);
   });
 
+  const blockedWindows = [
+    { days: [0, 1, 2, 3, 4, 5, 6], start: "00:00", end: "23:59", offset: "+00:00" },
+    { days: [0, 1, 2, 3, 4, 5, 6], start: "23:59", end: "00:00", offset: "+00:00" },
+  ];
+  const policyFile = (f: Awaited<ReturnType<typeof contextRelocateFixture>>) => join(f.box.root, "roam", "move-policy.json");
+  it.each([
+    ["required override", "destination-override-required"],
+    ["protected folder", "destination-folder-exists"],
+    ["blocked window", "destination-window-blocked"],
+    ["raised floor", "destination-space-low"],
+    ["missing policy", "destination-policy-missing"],
+  ] as const)("allows return but refuses arrival with a %s", async (change, code) => {
+    const f = await contextRelocateFixture({ baseline: visited.away });
+    if (change === "required override") {
+      const repoKey = f.withPiStores(true, (_wt, repo) => repo.prepare("SELECT store_key FROM roam_meta").pluck().get() as string);
+      f.approve({ requireOverride: [{ repoKey: repoKey.slice("repo:".length) }] });
+    } else if (change === "protected folder") f.approve({ protectedEntries: [f.arrival] });
+    else if (change === "blocked window") f.approve({ blockedWindows });
+    else if (change === "raised floor") f.approve({ freeBytesFloor: Number.MAX_SAFE_INTEGER });
+    else unlinkSync(policyFile(f));
+    const returned = await f.relocate(mac);
+    expect(returned).toMatchObject({ ok: true, value: { home: { machineId: mac, epoch: 5, state: "running" } } });
+    expect(await f.relocate()).toMatchObject({ ok: false, step: "check", refusal: { code } });
+    expect(await f.runtime.homes.read(id)).toEqual(returned.ok && returned.value.home);
+    expect(f.launches).toEqual([mac]);
+  });
+
+  it.each(["finish", "undo"] as const)("can %s an in-flight return after the box approves a new policy", async action => {
+    const f = await contextRelocateFixture({ baseline: visited.away });
+    f.hooks(async (input, run) => input.kind === "capture"
+      ? { ok: false, refusal: { code: "transfer-failed", message: "Capture interrupted", nextStep: "Retry relocate." } }
+      : run());
+    expect(await f.relocate(mac)).toMatchObject({ ok: false, step: "pull-source", home: { machineId: destination, epoch: 4, state: "moving" } });
+    f.approve({ protectedEntries: [f.arrival], blockedWindows });
+    f.hooks(undefined);
+    const target = action === "finish" ? mac : destination;
+    expect(await f.relocate(target)).toMatchObject({ ok: true, value: { disposition: action === "finish" ? "relocated" : "undone",
+      home: { machineId: target, epoch: 5, state: "running" } } });
+    expect(f.launches).toEqual([target]);
+  });
+
+  it("won't leave a box below the 2 GiB floor on its roaming filesystem", async () => {
+    const f = await contextRelocateFixture({ baseline: visited.away });
+    const current = await f.target.homes.read(id);
+    const request = { version: 1, kind: "source", hubMachineId: mac,
+      moveId: "v0-00000000-0000-4000-8000-000000000003", source: current };
+    const statfs = fs.statfsSync;
+    let freeBytes = 2n * 1024n ** 3n - 1n;
+    vi.spyOn(fs, "statfsSync").mockImplementation(((path: string, options?: { bigint?: boolean }) =>
+      path === f.box.root && options?.bigint ? { bavail: freeBytes, bsize: 1n } : statfs(path)) as typeof statfs);
+    expect(await f.boxCall(request)).toMatchObject({ ok: false, refusal: { code: "source-space-low" } });
+    freeBytes++;
+    expect(await f.boxCall(request)).toMatchObject({ ok: true });
+  });
+
+  it.each(["folder", "transcript"] as const)("still proves the source %s when there is no policy file", async changed => {
+    const f = await contextRelocateFixture({ baseline: visited.away });
+    unlinkSync(policyFile(f));
+    if (changed === "folder") {
+      renameSync(f.arrival, `${f.arrival}-original`);
+      mkdirSync(f.arrival, { mode: 0o700 });
+    } else unlinkSync(f.boxTranscript);
+    const home = await f.runtime.homes.read(id);
+    expect(await f.relocate(mac)).toMatchObject({ ok: false, step: "check", refusal: { code: "home-conflict" } });
+    expect(await f.runtime.homes.read(id)).toEqual(home);
+    expect(f.launches).toEqual([]);
+  });
+
+  it("refuses to stop a return if the selected box transcript was replaced", async () => {
+    const f = await contextRelocateFixture({ baseline: visited.away });
+    const bytes = readFileSync(f.boxTranscript);
+    f.hooks(async (input, run) => {
+      if (input.kind === "stop") {
+        renameSync(f.boxTranscript, `${f.boxTranscript}.original`);
+        writeFileSync(f.boxTranscript, bytes, { mode: 0o600, flag: "wx" });
+      }
+      return run();
+    });
+    expect(await f.relocate(mac)).toMatchObject({ ok: false, step: "stop-source", home: { machineId: destination, epoch: 4, state: "moving" },
+      refusal: { code: "home-conflict", message: "The box's source folder or transcript no longer matches the move decision." } });
+    expect(f.membership(true)).toEqual({ epoch: 3, state: "active" });
+    expect(f.launches).toEqual([]);
+  });
+
+  it("reports missing ionice and still runs the departure in the one-shot agent", async () => {
+    const f = await contextRelocateFixture({ baseline: visited.away });
+    await f.box.db.raw.backup(join(f.box.root, "spider.db"));
+    writeFileSync(join(f.box.root, "roam", "config.json"), JSON.stringify({ ...f.config, role: "box", machineId: destination, peers: [] }),
+      { mode: 0o600, flag: "wx" });
+    const lowerPriority = vi.spyOn(priority, "lowerBoxDeparturePriority").mockReturnValue("ionice-missing");
+    const open = coreRuntime.openLocalCore;
+    vi.spyOn(coreRuntime, "openLocalCore").mockImplementation(root => {
+      expect(lowerPriority).toHaveBeenCalledOnce();
+      return open(root);
+    });
+    const moveId = "v0-00000000-0000-4000-8000-000000000005";
+    expect(await f.runBoxAgent({ version: 1, kind: "source", hubMachineId: mac, moveId, source: await f.target.homes.read(id) }))
+      .toMatchObject({ ok: true, value: { placement: { file: f.boxTranscript, cwd: f.arrival } } });
+    expect(readFileSync(join(f.box.root, "roam", "leave-events.log"), "utf8").trimEnd().split("\n").map(line => JSON.parse(line)))
+      .toEqual([{ at: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/), sessionId: id, moveId,
+        event: "priority-degraded", priorityIssue: "ionice-missing" }]);
+  });
+
+  it.skipIf(process.platform !== "linux")("leaves under a held install lock and logs one line per leave step", async () => {
+    const f = await contextRelocateFixture({ baseline: visited.away });
+    const lockPath = join(f.box.root, "home", "install.lock");
+    writeFileSync(lockPath, "", { mode: 0o600 });
+    f.approve({ installLock: lockPath });
+    const owner = childProcess.spawn("/usr/bin/flock", ["--no-fork", "-n", lockPath, "/bin/sh", "-c", "printf 'locked\\n'; read -r line || :"],
+      { stdio: ["pipe", "pipe", "pipe"] });
+    const exited = once(owner, "close");
+    const lines = createInterface({ input: owner.stdout });
+    f.onClose(async () => { lines.close(); owner.stdin.end(); await exited; });
+    expect(await Promise.race([once(lines, "line"), exited])).toEqual(["locked"]);
+    const spawn = vi.spyOn(childProcess, "spawn");
+    const log = join(f.box.root, "roam", "leave-events.log");
+    const moveId = "v0-00000000-0000-4000-8000-000000000004";
+    const entry = (moveId: string) => ({ at: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/), sessionId: id, moveId,
+      event: "install-lock-held", lockPath });
+    const readLog = () => readFileSync(log, "utf8").trimEnd().split("\n").map(line => JSON.parse(line));
+    expect(await f.boxCall({ version: 1, kind: "source", hubMachineId: mac, moveId, source: await f.target.homes.read(id) }))
+      .toMatchObject({ ok: true });
+    expect(readLog()).toEqual([entry(moveId)]);
+    expect(lstatSync(log).mode & 0o777).toBe(0o600);
+    expect(lstatSync(join(f.box.root, "roam")).mode & 0o777).toBe(0o700);
+    f.writeBoxMemory();
+    const returned = await f.relocate(mac);
+    expect(returned).toMatchObject({ ok: true, value: { home: { machineId: mac, epoch: 5 } } });
+    if (!returned.ok || !returned.value.moveId) throw new Error("Return did not commit");
+    const left = f.calls.filter(({ input }) => ["source", "stop", "capture"].includes(input.kind) || input.kind === "data" && input.move);
+    expect(left.filter(({ input }) => input.kind === "data").map(({ input }) => input.kind === "data" && input.operation.kind))
+      .toEqual(expect.arrayContaining(["inventory", "export", "split", "release-export"]));
+    expect(readLog()).toEqual([entry(moveId), ...left.map(() => entry(returned.value.moveId!))]);
+    expect(spawn.mock.calls.filter(([file]) => file === "/usr/bin/flock")).toHaveLength(0);
+    expect(owner.exitCode).toBeNull();
+    expect(await f.relocate()).toMatchObject({ ok: false, step: "check", refusal: { code: "destination-install-locked" } });
+    expect(spawn.mock.calls.filter(([file]) => file === "/usr/bin/flock")).toHaveLength(1);
+  });
+
   it("starts in an unchanged returning folder with a large local package tree", async () => {
     const f = await contextRelocateFixture({ baseline: visited.away });
     const packages = join(f.cwd, ".pi/npm/node_modules");
@@ -365,6 +513,8 @@ it("reactivates an undone context move only after restoring the source home", as
     code: "install-failed", message: "Fixture interrupted install", nextStep: "Undo the move.",
   } } : run());
   expect(await f.relocate()).toMatchObject({ ok: false, step: "install-destination", home: { state: "moving", epoch: 2 } });
+  // Undo the interrupted arrival without any permission for a new arrival on the box.
+  unlinkSync(join(f.box.root, "roam", "move-policy.json"));
   const compare = f.runtime.homes.compareAndSwap;
   let fenceChecked = false;
   f.runtime.homes.compareAndSwap = async (...args) => {

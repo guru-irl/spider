@@ -26,7 +26,9 @@ import { createStartCommand } from "./session-start";
 import { cacheWorkspaceConfigHold, createSessionStopStore, displacedByForce, hasStopProof, projectSessionStatus, readCachedSessionStatus } from "./session-stop-store";
 import type { SessionOutcome, SessionStatus, StartRequest, StopRequest } from "./session-stop-types";
 import { createRelocateAdapters } from "./adapters";
-import { createV0SyncTransport, createV0ArtifactTransport, guardV0PeerTransport, handleRelocateAgent, refusal } from "./remote";
+import { createV0SyncTransport, createV0ArtifactTransport, dispatchRelocateAgent, guardV0PeerTransport, isBoxDeparture, parseAgentRequest,
+  refusal, type RelocateAgentRequest } from "./remote";
+import { lowerBoxDeparturePriority } from "./box-departure-priority";
 import { checkMacSourceWriters, exactHome, localHerdrConnection } from "./local";
 import { parseCaptured, pendingRelocateCheckpoints } from "./journal";
 import { resolveVerifiedArtifact } from "./transfer";
@@ -352,9 +354,13 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
   } catch(error) {closeStores();throw error;}
 }
 export async function runV0Agent(input: unknown, root: string): Promise<V0Result<unknown>> {
-  const runtime=createV0Runtime(root);
-  try {return await handleRelocateAgent(input,runtime.options);}
-  finally {await runtime.close();}
+  let request: RelocateAgentRequest;
+  try { request = parseAgentRequest(input); }
+  catch { return refusal("invalid-arguments", "The private v0 request is invalid."); }
+  const priorityIssue = isBoxDeparture(request) ? lowerBoxDeparturePriority() : undefined;
+  const runtime = createV0Runtime(root);
+  try { return await dispatchRelocateAgent(request, runtime.options, priorityIssue); }
+  finally { await runtime.close(); }
 }
 export class V0HubLockRefusal extends Error {
   constructor(cause: unknown) {

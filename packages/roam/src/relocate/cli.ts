@@ -69,6 +69,7 @@ const sessionReasonTexts = {
   "destination-install-locked": "The destination install lock is unavailable. Retry once it is free.",
   "destination-window-blocked": "The box's move policy blocks moves at this time.",
   "destination-space-low": "The destination has insufficient or unknown free space.",
+  "source-space-low": "Free at least 2 GiB on the filesystem that holds the box's roaming root, then retry.",
   "repo-unmapped": "The repository is not mapped on the destination. Map it, then retry.",
   "unsupported-workspace": "The workspace cannot be moved. Check spider roam doctor before retrying.",
   "destination-dirty": "The destination workspace has uncommitted changes. Resolve them, then retry.",

@@ -20,6 +20,8 @@ import type { MoveTransportScope, StoreCut } from "../move-store-cuts";
 import { MoveRefusal } from "./logical-path";
 import { admittedBoxPlan, assertBoxHub, authorizeContextDestination, checkMoveSpace, selectBoxDestination, selectBoxSource, withLocalMovePlacement } from "./context-placement";
 import type { MoveTargetRequest } from "./folder-registry";
+import { noteBoxDeparture } from "./box-departure";
+import type { DeparturePriorityIssue } from "./box-departure-priority";
 import type { ContextCapturedSession, ContextRelocatePlan, RelocateId, V0RefusalCode, V0Result, RelocateAdapterOptions, SessionId, SessionPlacement, RunningHome, SettledHome, StoppedHome } from "./types";
 
 export const dataKinds: ReadonlySet<string> = new Set(["stores", "inventory", "enable-capture", "export", "release-export", "split", "assemble", "cursor", "receipt", "import", "recheck-store"]);
@@ -182,9 +184,25 @@ export async function reviewLocalCheckout(options: RelocateAdapterOptions, home:
   return { ok: true, value: undefined };
 }
 
+function scopedDataSide(kind: string): "source" | "destination" | undefined {
+  if (["inventory", "export", "split", "release-export"].includes(kind)) return "source";
+  if (["cursor", "receipt", "import"].includes(kind)) return "destination";
+}
+
+export function isBoxDeparture(request: RelocateAgentRequest): boolean {
+  return request.kind === "source" || request.kind === "stop" || request.kind === "capture" ||
+    request.kind === "data" && request.move !== undefined && scopedDataSide(request.operation.kind) === "source";
+}
+
 export async function handleRelocateAgent(input:unknown,options:RelocateAdapterOptions):Promise<V0Result<unknown>> {
-  let r:RelocateAgentRequest;
-  try {r=parseAgentRequest(input);}catch{return refusal("invalid-arguments","The private v0 request is invalid.");}
+  let request: RelocateAgentRequest;
+  try { request = parseAgentRequest(input); }
+  catch { return refusal("invalid-arguments", "The private v0 request is invalid."); }
+  return dispatchRelocateAgent(request, options);
+}
+
+export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: RelocateAdapterOptions,
+  priorityIssue?: DeparturePriorityIssue): Promise<V0Result<unknown>> {
   const wrap=<T>(result:V0Result<T>,key?:string):V0Result<unknown>=>result.ok?{ok:true,value:key?{version:1,[key]:result.value}:{version:1,...(result.value && typeof result.value==="object"?result.value:{})}}:result;
   const enrolledSender = (source: unknown) => isMachineId(source) && source !== options.config.machineId &&
     (options.config.role === "box" ? source === options.config.hubMachineId : options.config.peers.some(peer => peer.machineId === source));
@@ -213,10 +231,16 @@ export async function handleRelocateAgent(input:unknown,options:RelocateAdapterO
         return queued.ok ? { ok: true, value: { version: 1, pending: true } } : queued;
       }
       case "home":return {ok:true,value:{version:1,home:await options.homes.read(r.sessionId)}};
-      case "source":return await receive(async () => wrap({ ok: true, value: await selectBoxSource(r.hubMachineId,r.moveId,r.source,options) }, "placement"));
+      case "source":return await receive(async () => {
+        assertBoxHub(r.hubMachineId, options);
+        noteBoxDeparture(options.root, r.source.sessionId, r.moveId, priorityIssue);
+        return wrap({ ok: true, value: await selectBoxSource(r.hubMachineId,r.moveId,r.source,options) }, "placement");
+      });
       case "destination":return await receive(async () => wrap({ ok: true, value: await selectBoxDestination(r.hubMachineId,r.target,options) }, "placement"));
       case "authorize":case "stop":case "capture":case "stage-transcript":case "install":return await receive(async () => {
         assertBoxHub(r.hubMachineId, options);
+        if ((r.kind === "stop" || r.kind === "capture") && r.plan.source.machineId === options.config.machineId)
+          noteBoxDeparture(options.root, r.plan.source.sessionId, r.plan.moveId, priorityIssue);
         switch (r.kind) {
           case "authorize":return wrap({ ok: true, value: await authorizeContextDestination(r.plan,options) }, "links");
           case "stop":return wrap(await stopContextSource(r.plan,options));
@@ -244,12 +268,12 @@ export async function handleRelocateAgent(input:unknown,options:RelocateAdapterO
         const scoped = r.move;
         let plan: ContextRelocatePlan | undefined, side: "source" | "destination" | undefined;
         if (scoped) {
-          side = ["inventory", "export", "split", "release-export"].includes(op.kind) ? "source" :
-            ["cursor", "receipt", "import"].includes(op.kind) ? "destination" : undefined;
+          side = scopedDataSide(op.kind);
           if (!side || !scoped.storeKey || key !== undefined && key !== scoped.storeKey ||
               side === "destination" && op.args.sourceMachine !== scoped.hubMachineId)
             return refusal("home-conflict", "The batch operation does not match the authorized move store.");
           plan = admittedBoxPlan(scoped, side, scoped.storeKey, options);
+          if (side === "source") noteBoxDeparture(options.root, plan.source.sessionId, plan.moveId, priorityIssue);
           if (op.kind === "split" || op.kind === "release-export") {
             const id = artifactId(op.args[op.kind === "split" ? "artifactId" : "exportId"] as string);
             const saved = options.journal.read(id).find(row => row.action === "done");

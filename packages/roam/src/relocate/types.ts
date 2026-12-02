@@ -49,7 +49,7 @@ export type V0RefusalCode =
   | "destination-parent-missing" | "destination-parent-foreign" | "destination-parent-setgid"
   | "destination-folder-exists" | "destination-folder-similar" | "destination-folder-create-failed"
   | "destination-override-required" | "destination-name-unsafe" | "destination-policy-missing"
-  | "destination-install-locked" | "destination-window-blocked" | "destination-space-low"
+  | "destination-install-locked" | "destination-window-blocked" | "destination-space-low" | "source-space-low"
   | "unsupported-workspace" | "destination-dirty"
   | "confirmation-required" | "destination-copy-missing"
   | "stop-timeout" | "stop-check-failed" | "stop-pending" | "sync-failed" | "transfer-failed"

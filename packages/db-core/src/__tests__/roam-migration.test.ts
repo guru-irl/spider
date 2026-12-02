@@ -6,7 +6,7 @@ import { join } from "node:path";
 import Database from "better-sqlite3";
 import { openDb, type Db } from "../db";
 import { migrate } from "../migrate";
-import { openDbAt } from "../registry";
+import { openDbAt, resolveProject, setGlobalDbPathForTests } from "../registry";
 import { V13 } from "./fixtures/historical-schemas";
 import type { Scope } from "../roam/types";
 
@@ -45,6 +45,22 @@ function oldDb(root: string, scope: Scope): Db {
 }
 
 describe("roaming schema migration", () => {
+  it("resolves read-only on a pre-roaming registry without migrating or registering", () => {
+    const root = fixtureRoot(), db = oldDb(root, "global");
+    const cwd = join(root, "standalone"); mkdirSync(cwd);
+    vi.stubEnv("GIT_CEILING_DIRECTORIES", root);
+    setGlobalDbPathForTests(db.raw.name);
+    try {
+      expect(resolveProject(cwd, { sessionId: "fixture", explicitCwd: false, mode: "read-only" }).dbPath)
+        .toBe(join(cwd, ".spider", "project.db"));
+      expect(db.pragma("user_version")).toBe(13);
+      expect(db.prepare("SELECT * FROM projects").all()).toEqual([]);
+      expect(db.prepare("SELECT * FROM session_bindings").all()).toEqual([]);
+      expect(readdirSync(cwd)).toEqual([]);
+      expect(existsSync(join(root, "roam"))).toBe(false);
+    } finally { setGlobalDbPathForTests(null); vi.unstubAllEnvs(); db.close(); }
+  });
+
   it("fresh and v13 layouts match in every scope", () => {
     const root = fixtureRoot();
     for (const scope of ["global", "repo", "worktree"] as const) {
@@ -59,8 +75,12 @@ describe("roaming schema migration", () => {
         const tables = (fresh.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map(row => row.name);
         for (const name of ["roam_meta", "roam_changes", "roam_versions", "roam_cursors", "roam_receipts"]) expect(tables).toContain(name);
         if (scope === "global") {
-          for (const name of ["session_homes", "roam_repo_maps", "roam_workspace_maps", "roam_locations", "roam_home_actions"]) expect(tables).toContain(name);
+          for (const name of ["session_homes", "roam_repo_maps", "roam_workspace_maps", "roam_locations", "roam_home_actions",
+            "roam_store_links", "roam_folder_associations"]) expect(tables).toContain(name);
           expect(tables).not.toContain("roam_sessions");
+        } else {
+          expect(tables).not.toContain("roam_store_links");
+          expect(tables).not.toContain("roam_folder_associations");
         }
         if (scope === "worktree") {
           expect(tables).toContain("roam_sessions");

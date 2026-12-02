@@ -1,0 +1,62 @@
+import { execFileSync } from "node:child_process";
+import { lstatSync, realpathSync, statSync } from "node:fs";
+import { isAbsolute, join, resolve } from "node:path";
+import { commandEnv } from "./command-env";
+
+interface GitResolution { root?: string; common?: string; checkedAt: number; fingerprint: string }
+const gitResolutions = new Map<string, GitResolution>();
+function gitFingerprint(cwd: string, root?: string): string {
+  const entry = (path: string) => {
+    try {
+      const s = lstatSync(join(path, '.git'));
+      return (s.isDirectory() ? [s.dev, s.ino, s.mode] : [s.dev, s.ino, s.mtimeMs, s.ctimeMs, s.size]).join(':');
+    }
+    catch { return ''; }
+  };
+  let directory = '';
+  try { const s = statSync(cwd); directory = `${s.dev}:${s.ino}`; } catch { /* Missing cwd is also cached. */ }
+  return `${directory}|${entry(cwd)}|${root && root !== cwd ? entry(root) : ''}`;
+}
+export function discoverGit(cwd: string): GitResolution {
+  const absolute = resolve(cwd), previous = gitResolutions.get(absolute), now = Date.now();
+  if (previous && now >= previous.checkedAt && now - previous.checkedAt < 60_000
+    && previous.fingerprint === gitFingerprint(absolute, previous.root)) return previous;
+  let cacheable = true;
+  let outsideWorktree = false;
+  const query = (argument: string): string | undefined => {
+    try {
+      const out = execFileSync('git', ['rev-parse', argument], { env: { ...commandEnv(), LC_ALL: 'C' },
+        cwd: absolute, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'],
+      }).trim();
+      return out ? realpathSync(isAbsolute(out) ? out : resolve(absolute, out)) : undefined;
+    } catch (error) {
+      const failure = error as { status?: number | null; signal?: string | null; stderr?: string | Buffer };
+      const stderr = String(failure.stderr ?? '').trim();
+      if (failure.status === 128 && !failure.signal) {
+        if (/fatal: not a git repository/i.test(stderr)) return undefined;
+        // A repo-key lookup starts inside Git's common directory. Git can
+        // identify that directory even when it cannot supply a worktree root.
+        if (argument === '--show-toplevel' && stderr === 'fatal: this operation must be run in a work tree') {
+          outsideWorktree = true;
+          return undefined;
+        }
+      }
+      cacheable = false;
+      return undefined;
+    }
+  };
+  let root = query('--show-toplevel');
+  if (!root) { try { root = realpathSync(absolute); } catch { /* Preserve the caller's fallback for a missing cwd. */ } }
+  const value = { root, common: query('--git-common-dir'), checkedAt: now, fingerprint: gitFingerprint(absolute, root) };
+  if (cacheable && (!outsideWorktree || value.common !== undefined)) gitResolutions.set(absolute, value);
+  else gitResolutions.delete(absolute);
+  return value;
+}
+/** Test-only. Clear discovery after changing git's environment or fixture topology. */
+export function resetProjectResolutionCacheForTests(): void { gitResolutions.clear(); }
+export function gitCommonDir(cwd: string): string | undefined { return discoverGit(cwd).common; }
+
+/** Native state path for callers that cannot depend on the catalog. */
+export function nativeProjectRoot(cwd: string): string {
+  return join(discoverGit(cwd).root ?? cwd, ".spider");
+}

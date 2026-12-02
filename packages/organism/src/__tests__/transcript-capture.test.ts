@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { dirname } from "node:path";
 import { registerOrganism, OrganismWorker, ORGANISM_DEFAULTS, CURATOR_DEFAULTS, type DrainReport } from "../index";
 import { makeOrgDb } from "./helpers/tmpdb";
 
@@ -9,10 +10,13 @@ afterEach(() => { databases?.cleanup(); databases = undefined; vi.unstubAllEnvs(
 it.each(["session_before_compact", "session_shutdown"])("%s captures prose without accessing tool output", async event => {
   databases = makeOrgDb();
   const { db, repoDb } = databases;
+  const root = dirname(db.raw.name);
   let finish!: (report: DrainReport) => void, fail!: (error: unknown) => void;
   const receipt = new Promise<DrainReport>((resolve, reject) => { finish = resolve; fail = reject; });
   const worker = new OrganismWorker({
-    db: repoDb, globalDb: repoDb, worktreeDb: db, project: { projectKey: "fixture", realPath: "fixture", dbPath: "fixture.db" },
+    db: repoDb, globalDb: repoDb, worktreeDb: db,
+    project: { projectKey: root, realPath: root, cwd: root, worktreeRoot: root,
+      dbPath: db.raw.name, repoDbPath: repoDb.raw.name, stateRoot: root, storage: "native" },
     getEmbedder: async () => null, makeModel: () => null,
     org: { ...ORGANISM_DEFAULTS, passes: { ...ORGANISM_DEFAULTS.passes } }, curator: { ...CURATOR_DEFAULTS }, onDrainReport: finish,
   });

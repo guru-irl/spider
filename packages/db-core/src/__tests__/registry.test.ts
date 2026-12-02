@@ -1,15 +1,22 @@
 // packages/db-core/src/__tests__/registry.test.ts
 import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 import { execFileSync } from "node:child_process";
-import { chmodSync, copyFileSync, mkdirSync, symlinkSync, writeFileSync, rmSync, existsSync, statSync, renameSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { resolveProject, registerProject, openGlobal, openGlobalReadOnly, openRoamingCatalogReadOnly, openProject, openDbAt, openProjectByPath, setGlobalDbPathForTests } from "../registry";
+import { chmodSync, copyFileSync, mkdirSync, symlinkSync, writeFileSync, rmSync, existsSync, statSync, renameSync, realpathSync, readdirSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { dirname, join, relative } from "node:path";
+import { resolveProject, registerProject, openGlobal, openGlobalReadOnly, openRoamingCatalogReadOnly, openProject, openDbAt, openProjectByPath, openRepo, openRepoReadOnly, setGlobalDbPathForTests } from "../registry";
+import { paths, projectRoot, repoRoot, worktreeRoot } from "../paths";
+import { writeLocal } from "../roam/local-state";
+import { verifyStoreLink } from "../roam/store-links";
+import { registerLinkedFolder, repoKey, worktreeKey } from "./fixtures/store-links";
 import { SCHEMA_VERSION } from "../migrate";
 import { scratchDbPath, cleanupScratch } from "../testutil";
 import { assertTestDbPath, assertTestConfigPath, openDb, openDbReadOnly } from "../db";
+import * as dbCore from "../db";
+import { ensureStoreLinkSchema } from "../roam/schema";
 
 beforeEach(() => setGlobalDbPathForTests(scratchDbPath("global-registry")));
-afterEach(() => { setGlobalDbPathForTests(null); cleanupScratch(); });
+afterEach(() => { setGlobalDbPathForTests(null); vi.unstubAllEnvs(); cleanupScratch(); });
 
 describe("projects registry", () => {
   const insertBinding = (db: ReturnType<typeof openGlobal>, id: string) =>
@@ -225,6 +232,38 @@ describe("projects registry", () => {
     } finally { chmodSync(file, mode); }
   });
 
+  it("keeps native Git, non-Git, explicit, and bound project paths unchanged", () => {
+    const parent = realpathSync(dirname(scratchDbPath("native-parity")));
+    const checkout = join(parent, "checkout"), common = join(parent, "git-common");
+    const sub = join(checkout, "nested"), alias = join(parent, "alias"), loose = join(parent, "loose");
+    mkdirSync(sub, { recursive: true }); mkdirSync(loose);
+    symlinkSync(sub, alias, "dir");
+    vi.stubEnv("GIT_CEILING_DIRECTORIES", parent);
+    execFileSync("git", ["init", "-q", "--separate-git-dir", common], { cwd: checkout });
+    const catalog = openGlobal();
+    catalog.prepare("INSERT INTO session_bindings VALUES (?, ?, ?)").run("bound", sub, 1);
+    const pathsBefore = (info: ReturnType<typeof resolveProject>) => ({
+      projectKey: info.projectKey, realPath: info.realPath, gitCommonDir: info.gitCommonDir,
+      repoKey: info.repoKey, dbPath: info.dbPath,
+    });
+    const git = { projectKey: checkout, realPath: sub, gitCommonDir: common, repoKey: common,
+      dbPath: join(checkout, ".spider", "project.db") };
+    const plain = { projectKey: loose, realPath: loose, gitCommonDir: undefined, repoKey: undefined,
+      dbPath: join(loose, ".spider", "project.db") };
+    try {
+      expect(pathsBefore(resolveProject(alias))).toEqual(git);
+      expect(pathsBefore(resolveProject(loose, { sessionId: "bound", explicitCwd: false }))).toEqual(git);
+      expect(pathsBefore(resolveProject(join(parent, "old cwd"), { sessionId: "bound", explicitCwd: false }))).toEqual(git);
+      expect(pathsBefore(resolveProject(loose, { sessionId: "bound" }))).toEqual(plain);
+      expect(pathsBefore(resolveProject(loose, { sessionId: "new", explicitCwd: false }))).toEqual(plain);
+      expect(bindingCount(catalog, "new")).toBe(1);
+      expect(catalog.prepare("SELECT worktree_root FROM session_bindings WHERE session_id='bound'").pluck().get()).toBe(sub);
+      expect(existsSync(join(common, "spider"))).toBe(false);
+      expect(existsSync(join(checkout, ".spider"))).toBe(false);
+      expect(existsSync(join(loose, ".spider"))).toBe(false);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it("keys a git repo on worktree root and upserts the registry", () => {
     const repo = join(scratchDbPath("repo").replace(/\.db$/, ""), "wt");
     mkdirSync(repo, { recursive: true });
@@ -317,6 +356,26 @@ describe("projects registry", () => {
     } finally {
       rmSync(link, { force: true });
     }
+  });
+
+  it("refuses a relative DB path even outside Vitest's fixture guard", () => {
+    const file = scratchDbPath("relative-open");
+    vi.stubEnv("VITEST", "");
+    try {
+      expect(() => openDbAt(relative(process.cwd(), file), "repo").close()).toThrow(/absolute path/i);
+      expect(existsSync(file)).toBe(false);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it.each(["stores", "state"] as const)("requires opt-in to create a DB under roam/%s", directory => {
+    const catalog = openGlobal(), root = dirname(catalog.raw.name);
+    const parent = join(root, "roam", directory, "fixture");
+    const file = join(parent, "repo.db");
+    expect(() => openDbAt(file, "repo").close()).toThrow(/refusing to create/i);
+    expect(existsSync(parent)).toBe(false);
+    openDbAt(file, "repo", { allowRoamStoreCreation: true }).close();
+    const reopened = openDbAt(file, "repo");
+    try { expect(reopened.raw.name).toBe(file); } finally { reopened.close(); }
   });
 
   it("openDbAt opens + migrates a DB at an explicit path (A3)", () => {
@@ -496,4 +555,381 @@ describe("projects registry", () => {
       } catch { /* best effort */ }
     }
   });
+});
+
+function linkedProjectFixture(storage: "private" | "native" = "private") {
+  const catalog = openGlobal();
+  const root = realpathSync(dirname(catalog.raw.name));
+  const cwd = join(root, "arrival"), outside = join(root, "outside");
+  mkdirSync(cwd); mkdirSync(outside);
+  vi.stubEnv("GIT_CEILING_DIRECTORIES", root);
+  let files: { project: string; repo: string; gitCommonDir: string } | undefined;
+  if (storage === "native") {
+    execFileSync("git", ["init", "-q"], { cwd });
+    const gitCommonDir = join(cwd, ".git");
+    files = { project: join(cwd, ".spider", "project.db"), repo: join(gitCommonDir, "spider", "repo.db"), gitCommonDir };
+  }
+  return { catalog, root, cwd, outside, ...registerLinkedFolder(catalog, cwd, files) };
+}
+
+const readdirOutsideGit = (cwd: string) => readdirSync(cwd).filter(entry => entry !== ".git");
+
+it("does not look up a folder when the association table is empty", () => {
+  const catalog = openGlobal(), cwd = join(dirname(catalog.raw.name), "native");
+  mkdirSync(cwd);
+  execFileSync("git", ["init", "-q"], { cwd });
+  ensureStoreLinkSchema(catalog);
+  const queries: string[] = [];
+  const realOpen = dbCore.openDbReadOnly;
+  const open = vi.spyOn(dbCore, "openDbReadOnly").mockImplementation(file => {
+    const db = realOpen(file);
+    if (!db) return db;
+    return { ...db, prepare(sql) {
+      if (/\bFROM roam_folder_associations\b/i.test(sql)) queries.push(sql);
+      return db.prepare(sql);
+    } };
+  });
+  try {
+    expect(worktreeRoot(cwd)).toBe(cwd);
+    expect(queries).toHaveLength(1);
+    expect(queries[0]).not.toMatch(/\bWHERE\b/i);
+  } finally { open.mockRestore(); }
+});
+
+it.each(["absent", "directory", "dangling symlink"] as const)(
+  "handles an unreadable catalog when the roam entry is %s", roamEntry => {
+    const file = scratchDbPath("unreadable-catalog");
+    const root = realpathSync(dirname(file)), cwd = join(root, "native"), roam = join(root, "roam");
+    mkdirSync(cwd);
+    execFileSync("git", ["init", "-q"], { cwd });
+    openDbAt(file, "global").close();
+    setGlobalDbPathForTests(file);
+    if (roamEntry === "directory") mkdirSync(roam);
+    if (roamEntry === "dangling symlink") symlinkSync(join(root, "missing"), roam, "dir");
+    chmodSync(file, 0o000);
+    const denied = expect.objectContaining({ code: "EACCES" });
+    const resolveReadOnly = () => resolveProject(cwd, { mode: "read-only" });
+    try {
+      expect(() => openRoamingCatalogReadOnly()).toThrowError(denied);
+      if (roamEntry === "absent") {
+        expect(resolveReadOnly()).toMatchObject({ storage: "native", dbPath: join(cwd, ".spider", "project.db") });
+        expect(worktreeRoot(cwd)).toBe(cwd);
+        expect(projectRoot(cwd)).toBe(join(cwd, ".spider"));
+        expect(repoRoot(cwd)).toBe(join(cwd, ".git", "spider"));
+      } else {
+        for (const resolve of [resolveReadOnly, () => worktreeRoot(cwd), () => projectRoot(cwd), () => repoRoot(cwd)]) {
+          expect(resolve).toThrowError(denied);
+        }
+      }
+      expect(() => openProjectByPath(cwd)).toThrowError(denied);
+      expect(existsSync(join(cwd, ".spider"))).toBe(false);
+    } finally { chmodSync(file, 0o600); }
+  },
+);
+
+it("does not switch the associated DB after a clone", () => {
+  const { root, cwd, worktree, repo } = linkedProjectFixture();
+  const before = resolveProject(cwd);
+  expect(before.gitCommonDir).toBeUndefined();
+  expect(before.dbPath).toBe(worktree.file);
+  expect(before.repoDbPath).toBe(repo.file);
+
+  execFileSync("git", ["init", "-q"], { cwd });
+  const after = resolveProject(cwd);
+  expect(after.dbPath).toBe(before.dbPath);
+  expect(after.repoDbPath).toBe(before.repoDbPath);
+  expect(after).toMatchObject({
+    cwd, worktreeRoot: cwd, projectKey: cwd, realPath: cwd, gitCommonDir: join(cwd, ".git"),
+    repoKey: "fixture-repo", storage: "private", storeKeys: { worktree: worktreeKey, repo: repoKey },
+    stateRoot: join(root, "roam", "state", createHash("sha256").update(worktreeKey).digest("hex")),
+  });
+  for (const [open, path] of [
+    [() => openProject(after.projectKey), worktree.file],
+    [() => openProjectByPath(cwd), worktree.file],
+    [() => openRepo(after), repo.file],
+    [() => openRepo(after.repoKey!), repo.file],
+    [() => openRepoReadOnly(repoKey)!, repo.file],
+  ] as const) {
+    const handle = open();
+    try { expect(handle.raw.name).toBe(path); } finally { handle.close(); }
+  }
+  expect(readdirOutsideGit(cwd)).toEqual([]);
+  expect(existsSync(join(cwd, ".git", "spider"))).toBe(false);
+
+  const child = join(cwd, "child"); mkdirSync(child);
+  expect(resolveProject(child)).toMatchObject({ cwd: child, realPath: child, projectKey: cwd, dbPath: worktree.file });
+  expect(worktreeRoot(child)).toBe(cwd);
+  expect(projectRoot(child)).toBe(after.stateRoot);
+  expect(repoRoot(child)).toBe(dirname(repo.file));
+  expect(paths.logs("project", child)).toBe(join(after.stateRoot, "logs"));
+  expect(paths.scratch("worktree", child)).toBe(join(after.stateRoot, "agent-tmp"));
+  expect(paths.scratch("repo", child)).toBe(join(after.stateRoot, "agent-tmp"));
+});
+
+it.each(["missing worktree", "replaced repo", "symlinked worktree", "symlinked stores parent"] as const)(
+  "refuses every associated resolve and write open with a %s store", which => {
+  const { catalog, cwd, worktree, repo } = linkedProjectFixture();
+  const before = resolveProject(cwd);
+  const file = which === "replaced repo" ? repo.file : worktree.file;
+  const target = which === "symlinked stores parent" ? dirname(file) : file;
+  renameSync(target, `${target}.original`);
+  if (which === "replaced repo") copyFileSync(`${target}.original`, target); // same SQLite contents, different inode
+  if (which.startsWith("symlinked")) symlinkSync(`${target}.original`, target, which === "symlinked stores parent" ? "dir" : "file");
+  const rows = () => ({ projects: catalog.prepare("SELECT * FROM projects").all(),
+    bindings: catalog.prepare("SELECT * FROM session_bindings").all(),
+    links: catalog.prepare("SELECT * FROM roam_store_links").all() });
+  const saved = rows();
+  for (const read of [
+    () => resolveProject(cwd, { mode: "read-only" }),
+    () => worktreeRoot(cwd), () => projectRoot(cwd), () => repoRoot(cwd),
+    () => openProject(before.projectKey).close(), () => openProjectByPath(cwd).close(),
+    () => openRepo(before).close(), () => openRepoReadOnly(before)?.close(),
+  ]) expect(read).toThrow(/store link/i);
+  expect(rows()).toEqual(saved);
+  expect(readdirSync(cwd)).toEqual([]);
+  if (which === "missing worktree") expect(existsSync(file)).toBe(false);
+});
+
+it.each(["directory", "symlink"] as const)("does not fall back after a replacement %s takes the associated path", replacement => {
+  const { cwd, outside } = linkedProjectFixture();
+  const info = resolveProject(cwd);
+  renameSync(cwd, `${cwd}-old`);
+  if (replacement === "directory") mkdirSync(cwd);
+  else symlinkSync(outside, cwd, "dir");
+  expect(() => resolveProject(cwd, { mode: "read-only" })).toThrow(/folder association/i);
+  expect(() => openProject(info.projectKey).close()).toThrow(/folder association/i);
+  expect(readdirSync(outside)).toEqual([]);
+});
+
+it("uses the same private paths in a fresh process with this SPIDER_GLOBAL_ROOT", () => {
+  const root = join(realpathSync(dirname(scratchDbPath("process-root"))), "process-root");
+  setGlobalDbPathForTests(join(root, "spider.db"));
+  const { cwd, worktree, repo } = linkedProjectFixture();
+  const child = execFileSync(process.execPath, ["--input-type=module", "-e", `
+    import { registerHooks } from 'node:module';
+    registerHooks({ resolve(specifier, context, next) {
+      try { return next(specifier, context); }
+      catch (error) {
+        if (error.code === 'ERR_MODULE_NOT_FOUND' && specifier.startsWith('.')) return next(specifier + '.ts', context);
+        throw error;
+      }
+    }});
+    const { resolveProject, openProjectByPath, projectRoot, repoRoot } = await import('./packages/db-core/src/index.ts');
+    const cwd = process.argv[1];
+    const info = resolveProject(cwd, { mode: 'read-only' });
+    const db = openProjectByPath(cwd);
+    try { console.log(JSON.stringify([info.dbPath, info.repoDbPath, projectRoot(cwd), repoRoot(cwd), db.raw.name])); }
+    finally { db.close(); }
+  `, cwd], { encoding: "utf8", env: { ...process.env, SPIDER_GLOBAL_ROOT: root } });
+  expect(JSON.parse(child)).toEqual([worktree.file, repo.file,
+    join(root, "roam", "state", createHash("sha256").update(worktreeKey).digest("hex")), dirname(repo.file), worktree.file]);
+  expect(readdirSync(cwd)).toEqual([]);
+});
+
+it("uses a local placement ahead of binding only for an implicit cwd", () => {
+  const { catalog, root, cwd, outside, worktree, repo } = linkedProjectFixture();
+  const stale = join(root, "stale-bound"); mkdirSync(stale);
+  catalog.prepare("INSERT INTO session_bindings VALUES (?, ?, ?)").run("managed", stale, 1);
+  const placement = { version: 1, sessionId: "managed", machineId: worktree.machineId, historyMachine: worktree.machineId,
+    cwd, file: join(root, "session.jsonl"), logicalPath: ["src", "arrival"], stores: [worktreeKey, repoKey], nativeOrigin: null };
+  writeLocal(catalog, "relocate-managed", "managed", placement);
+  const rows = () => ({ projects: catalog.prepare("SELECT * FROM projects").all(), bindings: catalog.prepare("SELECT * FROM session_bindings").all(),
+    placements: catalog.prepare("SELECT * FROM roam_cursors").all() });
+  const saved = rows();
+  const implicit = { sessionId: "managed", explicitCwd: false, mode: "read-only" } as const;
+  expect(resolveProject(outside, implicit)).toMatchObject({ cwd: outside, realPath: cwd, worktreeRoot: cwd, dbPath: worktree.file, repoDbPath: repo.file });
+  expect(resolveProject(outside, { ...implicit, explicitCwd: true })).toMatchObject({ cwd: outside, realPath: outside, storage: "native", dbPath: join(outside, ".spider", "project.db") });
+  expect(rows()).toEqual(saved);
+  writeLocal(catalog, "relocate-managed", "managed", { ...placement, version: 0 });
+  expect(() => resolveProject(outside, implicit)).toThrow(/legacy-record-unconverted/);
+  catalog.prepare("INSERT INTO roam_cursors VALUES ('', ?, 0)").run('spider-local:relocate-managed:["malformed",');
+  expect(resolveProject(outside, { ...implicit, sessionId: "ordinary" }).dbPath).toBe(join(outside, ".spider", "project.db"));
+  expect(catalog.prepare("SELECT * FROM session_bindings").all()).toEqual(saved.bindings);
+  expect(readdirSync(outside)).toEqual([]);
+});
+
+it.each(["bound", "unbound"] as const)("keeps a %s legacy placement on native paths", kind => {
+  const { catalog, cwd, outside, root, worktree } = linkedProjectFixture();
+  const bound = join(root, "bound"); mkdirSync(bound);
+  const sessionId = "legacy";
+  writeLocal(catalog, "relocate-managed", sessionId, {
+    sessionId, machineId: worktree.machineId, historyMachine: worktree.machineId, cwd,
+    repoKey: "fixture-repo", workspaceId: "arrival", repository: "fixture-repo",
+    file: join(root, "session.jsonl"), stores: ["global", repoKey, worktreeKey],
+  });
+  if (kind === "bound") catalog.prepare("INSERT INTO session_bindings VALUES (?, ?, ?)").run(sessionId, bound, 1);
+  const target = kind === "bound" ? bound : outside;
+  for (const mode of ["read-only", "register"] as const) {
+    const info = resolveProject(outside, { sessionId, explicitCwd: false, mode });
+    expect(info).toMatchObject({ cwd: outside, realPath: target, storage: "native", dbPath: join(target, ".spider", "project.db") });
+    expect(info.storeKeys).toBeUndefined();
+  }
+  expect(readdirSync(target)).toEqual([]);
+});
+
+it("keeps a native placement's bound context separate from its launch cwd", () => {
+  const { catalog, cwd, outside, root, worktree, repo } = linkedProjectFixture("native");
+  writeLocal(catalog, "relocate-managed", "returned", { version: 1, sessionId: "returned", machineId: worktree.machineId,
+    cwd: outside, stores: [worktreeKey, repoKey] });
+  catalog.prepare("INSERT INTO session_bindings VALUES (?, ?, ?)").run("returned", join(root, "obsolete-binding"), 1);
+  const info = resolveProject(outside, { sessionId: "returned", explicitCwd: false });
+  expect(info).toMatchObject({ cwd: outside, realPath: cwd, projectKey: cwd, dbPath: worktree.file, repoDbPath: repo.file });
+  const worktreeDb = openProject(info.projectKey), repoDb = openRepo(info);
+  try { expect([worktreeDb.raw.name, repoDb.raw.name]).toEqual([worktree.file, repo.file]); }
+  finally { worktreeDb.close(); repoDb.close(); }
+  expect(resolveProject(outside, { sessionId: "returned" }).dbPath).toBe(join(outside, ".spider", "project.db"));
+  expect(readdirSync(outside)).toEqual([]);
+});
+
+it.each(["state removed", "folder removed", "bound elsewhere"] as const)("keeps a native placement usable after %s", change => {
+  const { catalog, cwd, outside, root, worktree } = linkedProjectFixture("native");
+  const opts = { sessionId: "returned", explicitCwd: false } as const;
+  writeLocal(catalog, "relocate-managed", "returned", { version: 1, sessionId: "returned", machineId: worktree.machineId,
+    cwd, stores: [worktreeKey, repoKey] });
+  expect(resolveProject(outside, opts).storeKeys).toEqual({ worktree: worktreeKey, repo: repoKey });
+
+  const bound = join(root, "bound");
+  if (change === "bound elsewhere") {
+    mkdirSync(bound);
+    catalog.prepare("INSERT INTO session_bindings VALUES (?, ?, ?)").run("returned", bound, 1);
+  }
+  if (change === "folder removed") rmSync(cwd, { recursive: true });
+  else rmSync(dirname(worktree.file), { recursive: true });
+  const target = change === "folder removed" ? outside : change === "bound elsewhere" ? bound : cwd;
+  for (const mode of ["register", "read-only"] as const) {
+    const info = resolveProject(outside, { ...opts, mode });
+    expect(info).toMatchObject({ cwd: outside, realPath: target, storage: "native", dbPath: join(target, ".spider", "project.db") });
+    expect(info.storeKeys).toBeUndefined();
+  }
+  expect(() => verifyStoreLink(catalog, worktreeKey)).toThrow(/store link/i);
+});
+
+it.each(["without link tables", "with an unrelated association"] as const)("opens and resolves existing native stores under a catalog writer %s", variant => {
+  const catalog = openGlobal(), root = realpathSync(dirname(catalog.raw.name));
+  const cwd = join(root, "native"); mkdirSync(cwd);
+  execFileSync("git", ["init", "-q"], { cwd });
+  const info = resolveProject(cwd);
+  openProjectByPath(cwd).close(); openRepo(info).close();
+  if (variant === "with an unrelated association") {
+    const other = join(root, "arrival"); mkdirSync(other);
+    registerLinkedFolder(catalog, other);
+  }
+  const publisher = openDb(catalog.raw.name, { checkpointOnClose: false });
+  const timeout = catalog.raw.pragma("busy_timeout", { simple: true });
+  catalog.raw.pragma("busy_timeout = 0");
+  try {
+    publisher.raw.transaction(() => {
+      for (const [open, path] of [
+        [() => openProjectByPath(cwd), info.dbPath], [() => openRepo(info), info.repoDbPath],
+        [() => openProject(info.projectKey), info.dbPath],
+      ] as const) {
+        const db = open();
+        try { expect(db.raw.name).toBe(path); } finally { db.close(); }
+      }
+      expect(resolveProject(cwd)).toEqual(info);
+    }).immediate();
+  } finally { catalog.raw.pragma(`busy_timeout = ${timeout}`); publisher.close(); }
+});
+
+it("selects only committed associations for reads and fences writable opens during publication", () => {
+  const catalog = openGlobal(), root = realpathSync(dirname(catalog.raw.name));
+  const cwd = join(root, "publication"); mkdirSync(cwd);
+  vi.stubEnv("GIT_CEILING_DIRECTORIES", root);
+  const before = resolveProject(cwd);
+  catalog.raw.transaction(() => {
+    registerLinkedFolder(catalog, cwd);
+    expect(resolveProject(cwd, { mode: "read-only" })).toEqual(before);
+    expect(openRepoReadOnly(before)).toBeUndefined();
+  }).immediate();
+  const after = resolveProject(cwd, { mode: "read-only" });
+  expect(after.dbPath).not.toBe(before.dbPath);
+  expect(() => openRepoReadOnly(before)).toThrow(/store link changed/i);
+  const publisher = openDb(catalog.raw.name, { checkpointOnClose: false });
+  const timeout = catalog.raw.pragma("busy_timeout", { simple: true });
+  catalog.raw.pragma("busy_timeout = 0");
+  try {
+    publisher.raw.transaction(() => {
+      for (const open of [() => openProject(after.projectKey).close(), () => openProjectByPath(cwd).close(), () => openRepo(after).close()])
+        expect(open).toThrowError(expect.objectContaining({ code: "SQLITE_BUSY" }));
+      const reader = openRepoReadOnly(after)!;
+      try { expect(reader.raw.name).toBe(after.repoDbPath); } finally { reader.close(); }
+    }).immediate();
+  } finally { catalog.raw.pragma(`busy_timeout = ${timeout}`); publisher.close(); }
+  const writer = openProject(after.projectKey);
+  try { expect(writer.raw.name).toBe(after.dbPath); } finally { writer.close(); }
+  expect(readdirSync(cwd)).toEqual([]);
+});
+
+it("does not reopen a private DB from a projects row after its association is lost", () => {
+  const { catalog, cwd, worktree } = linkedProjectFixture();
+  const { projectKey } = resolveProject(cwd);
+  catalog.exec("DROP TABLE roam_folder_associations; DROP TABLE roam_store_links");
+  renameSync(worktree.file, `${worktree.file}.original`);
+  expect(() => openProject(projectKey).close()).toThrow(/missing folder association/i);
+  expect(existsSync(worktree.file)).toBe(false);
+  expect(readdirSync(cwd)).toEqual([]);
+});
+
+it("shares a verified native repo by Git common directory without sharing project stores", () => {
+  const { cwd, root, repo } = linkedProjectFixture("native");
+  execFileSync("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm", "init"], { cwd });
+  const sibling = join(root, "sibling");
+  execFileSync("git", ["worktree", "add", "--detach", sibling], { cwd });
+  const info = resolveProject(sibling);
+  expect(info).toMatchObject({ projectKey: sibling, cwd: sibling, realPath: sibling, worktreeRoot: sibling,
+    repoKey: "fixture-repo", repoDbPath: repo.file, dbPath: join(sibling, ".spider", "project.db"), storage: "native" });
+  expect(info.storeKeys).toBeUndefined();
+  const read = openRepoReadOnly(info)!;
+  try { expect(read.raw.name).toBe(repo.file); } finally { read.close(); }
+  expect(existsSync(join(sibling, ".spider"))).toBe(false);
+});
+
+it("keeps native paths usable when strict store proof fails after a replacement", () => {
+  const { catalog, cwd, repo } = linkedProjectFixture("native");
+  const before = resolveProject(cwd);
+  expect(before.storeKeys).toEqual({ worktree: worktreeKey, repo: repoKey });
+  renameSync(repo.file, `${repo.file}.original`);
+  copyFileSync(`${repo.file}.original`, repo.file);
+  expect(() => verifyStoreLink(catalog, repoKey)).toThrow(/store link/i);
+  const after = resolveProject(cwd);
+  expect(after).toMatchObject({ storage: "native", dbPath: before.dbPath, repoDbPath: before.repoDbPath, repoKey: join(cwd, ".git") });
+  expect(after.storeKeys).toBeUndefined();
+  const handle = openRepo(after);
+  try { expect(handle.raw.name).toBe(repo.file); } finally { handle.close(); }
+});
+
+it("derives fresh native project paths instead of reopening a stale linked locator from projects", () => {
+  const catalog = openGlobal(), root = realpathSync(dirname(catalog.raw.name));
+  const cwd = join(root, "native-cwd"); mkdirSync(cwd);
+  vi.stubEnv("GIT_CEILING_DIRECTORIES", root);
+  const file = join(root, "old-context", ".spider", "project.db");
+  registerLinkedFolder(catalog, cwd, { project: file, repo: join(root, "old-context", ".spider", "repo.db") });
+  const linked = resolveProject(cwd);
+  expect(linked.dbPath).toBe(file);
+  renameSync(file, `${file}.original`);
+  const opened = openProject(linked.projectKey);
+  try { expect(opened.raw.name).toBe(join(cwd, ".spider", "project.db")); } finally { opened.close(); }
+  expect(existsSync(file)).toBe(false);
+});
+
+it("reuses the arrival repo by common directory without assigning its project DB to a sibling", () => {
+  const { cwd, root, repo } = linkedProjectFixture();
+  execFileSync("git", ["init", "-q"], { cwd });
+  execFileSync("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm", "init"], { cwd });
+  const sibling = join(root, "sibling");
+  execFileSync("git", ["worktree", "add", "--detach", sibling], { cwd });
+  expect(repoRoot(sibling)).toBe(dirname(repo.file));
+  expect(() => resolveProject(sibling)).toThrow(/private project store/i);
+  expect(() => openProjectByPath(sibling).close()).toThrow(/private project store/i);
+  expect(readdirOutsideGit(sibling)).toEqual([]);
+  expect(existsSync(join(cwd, ".git", "spider"))).toBe(false);
+});
+
+it("does not derive a database filename from an unverified repo identity", () => {
+  const base = realpathSync(dirname(scratchDbPath("unknown-repo")));
+  const bogus = join(base, "not-git"); mkdirSync(bogus);
+  vi.stubEnv("GIT_CEILING_DIRECTORIES", base);
+  expect(() => openRepo(bogus).close()).toThrow(/repo identity/i);
+  expect(openRepoReadOnly(bogus)).toBeUndefined();
+  expect(readdirSync(bogus)).toEqual([]);
 });

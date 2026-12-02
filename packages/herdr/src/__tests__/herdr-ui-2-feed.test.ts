@@ -54,10 +54,12 @@ beforeEach(async () => {
   await mkdir(global, { recursive: true });
   const dbPath = join(root, basename(scratchDbPath('runs'))); const globalPath = join(root, basename(scratchDbPath('global')));
   db = openDbAt(dbPath, 'worktree'); globalDb = openDbAt(globalPath, 'global'); setGlobalDbPathForTests(globalPath);
-  registerProject({ projectKey: 'fx4-ui-2', realPath: root, dbPath });
+  const project = { projectKey: 'fx4-ui-2', realPath: root, cwd: root, worktreeRoot: root,
+    dbPath, repoDbPath: join(root, 'repo.db'), stateRoot: root, storage: 'native' as const };
+  registerProject(project);
   scheduler = new SessionScheduler({ appendEntry() {}, sendUserMessage() {} } as unknown as ExtensionAPI, { resolveTimeZone: tz => tz ?? 'UTC', parseAt: Date.parse, formatInZone: at => new Date(at).toISOString(), parseCron: () => ({}), nextCronAt: () => now });
   options = {
-    resolveRunDb: o => openSessionRunDb(o.cwd, o.sessionId, { projectKey: 'fx4-ui-2', realPath: root, dbPath }),
+    resolveRunDb: o => openSessionRunDb(o.cwd, o.sessionId, project),
     openApprovalDbs: () => ({ global: openDb(globalPath), repo: null }),
     runEvents: bus, scheduler,
     readUsage: async () => ({ snapshots: [], budget: 5000, correctedMonth: 1284.4, correctedWindow: null, updatedAt: now - 4 * 60000 }),

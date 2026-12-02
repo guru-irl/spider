@@ -243,7 +243,7 @@ describe('generated glass layout', () => {
     const result = buildGlassLayout(stock, { ...names, rail: 'spider-rail' }, installed);
     const work = nodes(result).find(node => node.id === 'work');
     expect.soft(work.children.map((node: { id: string }) => node.id)).toEqual(['tabs', 'work-body']);
-    expect.soft(work.children[1]).toMatchObject({ padding: 0, gap: 6 });
+    expect.soft(work.children[1]).toMatchObject({ padding: 0, gap: 0 });
     expect.soft(nodes(result).find(node => node.id === 'main').content.pane).toMatchObject({ gap: 0 });
   });
   it.each([
@@ -258,6 +258,23 @@ describe('generated glass layout', () => {
     nodes(installed).find(node => node.id === 'work-body').padding = padding;
     const result = buildGlassLayout(stock, names, installed);
     expect(nodes(result).find(node => node.id === 'work-body').padding).toEqual(expected);
+  });
+
+  it.each([
+    { gap: 8, expected: 0 },
+    { gap: 6, expected: 0 },
+    { gap: undefined, expected: 0 },
+    { gap: 0, expected: 0 },
+    { gap: 3, expected: 3 },
+  ])('puts the panel flush against the panes and keeps a custom gap $gap', async ({ gap, expected }) => {
+    const stock = await source();
+    const installed = buildGlassLayout(stock, names);
+    const body = nodes(installed).find(node => node.id === 'work-body');
+    if (gap === undefined) delete body.gap; else body.gap = gap;
+    const once = buildGlassLayout(stock, names, installed);
+    expect(nodes(once).find(node => node.id === 'work-body').gap).toBe(expected);
+    const twice = buildGlassLayout(stock, names, once);
+    expect(nodes(twice).find(node => node.id === 'work-body').gap).toBe(expected);
   });
 
   it('does not install the workspace status mod', async () => {

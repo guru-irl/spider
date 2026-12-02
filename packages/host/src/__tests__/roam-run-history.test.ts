@@ -37,7 +37,7 @@ it("unavailable historical locators display their origin instead of a matching l
   setGlobalDbPathForTests(global.db.raw.name);
   const key = "worktree:fixture-repo:fixture-workspace" as const;
   mkdirSync(join(global.root, "roam", "stores"), { recursive: true, mode: 0o700 });
-  const target = openDbAt(replicaPath(global.db, key), "worktree");
+  const target = openDbAt(replicaPath(global.db, key), "worktree", { allowRoamStoreCreation: true });
   try {
     target.prepare("UPDATE roam_meta SET machine_id = ?, store_key = ? WHERE id = 1").run(machine, key);
     source.db.exec("UPDATE roam_meta SET capture_enabled = 1; INSERT INTO roam_sessions(session_id,epoch,state) VALUES ('remote-session',1,'active')");
@@ -71,7 +71,7 @@ it("run history uses a read-only replica without registering a checkout", async 
   setGlobalDbPathForTests(global.db.raw.name);
   const key = "worktree:fixture-repo:fixture-workspace" as const;
   mkdirSync(join(global.root, "roam", "stores"), { recursive: true, mode: 0o700 });
-  const remote = openDbAt(replicaPath(global.db, key), "worktree");
+  const remote = openDbAt(replicaPath(global.db, key), "worktree", { allowRoamStoreCreation: true });
   try {
     remote.prepare("UPDATE roam_meta SET store_key = ? WHERE id = 1").run(key);
     remote.exec("INSERT INTO sessions(id,started_at) VALUES ('remote-session',1)");

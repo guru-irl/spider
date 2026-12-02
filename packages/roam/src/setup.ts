@@ -18,6 +18,7 @@ import { openDiagnosticSnapshot } from "./diagnostic-snapshot";
 import { readSupervisorCorePin, supervisorCoreEnvironment } from "./enrollment";
 import { isMachineId } from "./machine-id";
 import { parseV0RouteFile, V0_ROUTE_MAX_BYTES } from "./relocate/intercom-routes";
+import { openLocalCore } from "./runtime";
 
 export type BoxSetupRequest = { version: 1; machineId: MachineId; hubMachineId: MachineId; coreId: string; agentDir: string };
 export type BoxSetupReceipt = { version: 1; kind: "v0-setup"; machineId: MachineId; hubMachineId: MachineId; coreId: string };
@@ -260,6 +261,7 @@ export async function setupHub(root: string, input: { hc?: string }, env: Env = 
       const verified = localState(root);
       if (!verified.config || !verified.identity) throw refusal("setup-published-state-missing");
       if (verified.identity !== machineId || verified.config.role !== "hub") throw refusal();
+      openLocalCore(root).close();
       return hubOutcome(0, "setup-complete", machineId);
     }, { reclaimReusedOwner: true });
   } catch (error) { const { code, reason } = setupFailure(error); return hubOutcome(code, reason); }
@@ -301,6 +303,8 @@ export async function setupBox(root: string, input: unknown, options: { env?: En
       await prepare(state, { binary: pin.binary, configHome: pin.configHome, agentDirectory: agentDir, shellRc: join(home, ".bashrc") }, true);
       if (!isDeepStrictEqual(readSupervisorCorePin(root), pin) || !isDeepStrictEqual(localState(root), state)) throw refusal();
       checkInstalledAgent(root, agentDir, home, bundleUrl);
+      // Enrollment may have published the config before the global store existed.
+      openLocalCore(root).close();
       return { ok: true, receipt: { version: 1, kind: "v0-setup", machineId, hubMachineId, coreId } };
     }, { reclaimReusedOwner: true });
   } catch (error) { return { ok: false, ...setupFailure(error) }; }

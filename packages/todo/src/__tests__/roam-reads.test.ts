@@ -17,7 +17,7 @@ it("hub reads box-created session without a checkout", async () => {
   setGlobalDbPathForTests(global.db.raw.name);
   const key = "worktree:fixture-repo:fixture-workspace" as const;
   mkdirSync(join(global.root, "roam", "stores"), { recursive: true, mode: 0o700 });
-  const source = openDbAt(replicaPath(global.db, key), "worktree");
+  const source = openDbAt(replicaPath(global.db, key), "worktree", { allowRoamStoreCreation: true });
   try {
     source.prepare("UPDATE roam_meta SET store_key = ? WHERE id = 1").run(key);
     source.exec("INSERT INTO sessions(id,name,started_at) VALUES ('remote-session','Remote',1)");

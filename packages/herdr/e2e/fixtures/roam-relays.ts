@@ -19,7 +19,7 @@ import type { RelocateHome, RelocateId, RunningHome, SessionId, PlacementV1 } fr
 import { readLocalIdentity } from '@spider/roam/runtime';
 import { createStorePort } from '@spider/roam/stores';
 import { mark, text, tool } from './child-scripts.js';
-import { associatePrivateFixtureFolder, stageRoamDestination, type FixtureStores } from './roam-destination.js';
+import { associateNativeFixtureFolder, associatePrivateFixtureFolder, stageRoamDestination, type FixtureStores } from './roam-destination.js';
 import { assertSocketPath, checkoutRoot, HarnessError } from '../harness/environment.js';
 import { realHcBinary, runHc, type HcResult } from '../harness/hc.js';
 import { writeScript, type RpcDriver } from '../harness/pi.js';
@@ -129,7 +129,7 @@ export async function configureMachine(suite: Suite, machine: V0FixtureMachine, 
 
 export async function stageV0Homes(suite: Suite, label: string, hub: V0FixtureMachine,
   machines: readonly V0FixtureMachine[], sessionMachines: readonly V0FixtureMachine[]): Promise<{
-    ids: SessionId[]; homes: RunningHome[]; files: string[]; cwds: string[]; placements: (PlacementV1 | null)[]; stores: FixtureStores[];
+    ids: SessionId[]; homes: RunningHome[]; files: string[]; cwds: string[]; placements: PlacementV1[]; stores: FixtureStores[];
   }> {
   const ids = sessionMachines.map(() => randomUUID() as SessionId);
   const homes: RunningHome[] = [];
@@ -153,7 +153,7 @@ export async function stageV0Homes(suite: Suite, label: string, hub: V0FixtureMa
       for (const home of homes) insert.run(home.sessionId, home.machineId, home.epoch, home.moveId, home.updatedAt, home.state, home.destination);
     } finally { db.close(); }
   }
-  const files: string[] = [], cwds: string[] = [], placements: (PlacementV1 | null)[] = [], stores: FixtureStores[] = [];
+  const files: string[] = [], cwds: string[] = [], placements: PlacementV1[] = [], stores: FixtureStores[] = [];
   for (const [index, machine] of sessionMachines.entries()) {
     const logicalPath = [`${label}-${index}`] as const;
     const cwd = suite.ownPath(join(machine.env.HOME, ...logicalPath)), file = suite.ownPath(join(machine.agent, 'sessions', `${ids[index]}.jsonl`));
@@ -164,12 +164,16 @@ export async function stageV0Homes(suite: Suite, label: string, hub: V0FixtureMa
     ].map(row => JSON.stringify(row)).join('\n') + '\n', { mode: 0o600 });
     const repoKey = randomUUID(), workspaceId = randomUUID();
     const worktree = `worktree:${repoKey}:${workspaceId}` as const;
+    const { dev, ino } = lstatSync(cwd, { bigint: true });
     const placement: PlacementV1 = { version: 1, sessionId: ids[index], machineId: machine.machineId, historyMachine: hub.machineId,
-      logicalPath, cwd, file, stores: [worktree, `repo:${repoKey}`], nativeOrigin: null };
+      logicalPath, cwd, file, stores: [worktree, `repo:${repoKey}`],
+      nativeOrigin: machine === hub ? { machineId: hub.machineId, folder: { path: cwd, dev: String(dev), ino: String(ino) }, file } : null };
     const db = openDb(join(machine.root, 'spider.db'));
     try {
       // Seed the hub history and import it into each box before Pi claims its home.
-      stores.push(associatePrivateFixtureFolder(db, machine.machineId, cwd, placement.stores));
+      stores.push(machine === hub
+        ? await associateNativeFixtureFolder(db, machine.machineId, cwd, placement.stores, suite.ownPath(join(machine.root, 'native-stores', logicalPath[0])))
+        : associatePrivateFixtureFolder(db, machine.machineId, cwd, placement.stores));
       const incoming = createStorePort(readLocalIdentity(machine.root), db);
       try {
         if (machine === hub) {
@@ -191,11 +195,9 @@ export async function stageV0Homes(suite: Suite, label: string, hub: V0FixtureMa
           } finally { source.close(); }
         }
       } finally { incoming.close(); }
-      // An initial hub home has never arrived. Keep native admission for it;
-      // managed hub arrivals require a native return proof, unlike these box endpoints.
-      if (machine !== hub) writeLocal(db, 'relocate-managed', ids[index], placement);
+      writeLocal(db, 'relocate-managed', ids[index], placement);
     } finally { db.close(); }
-    files.push(file); cwds.push(cwd); placements.push(machine === hub ? null : placement);
+    files.push(file); cwds.push(cwd); placements.push(placement);
   }
   return { ids, homes, files, cwds, placements, stores };
 }

@@ -13,7 +13,7 @@ import { piLaunchArgv } from '../relocate/launch-environment';
 const runRealCore = process.platform === 'linux' && process.env.SPIDER_HERDR_E2E === '1';
 const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 
-async function waitForReceipt(h: HerdrHarness, receipt: string, launch: () => Promise<TerminalHandle>): Promise<void> {
+async function waitForReceipt(h: HerdrHarness, receipt: string, launch: () => Promise<TerminalHandle>): Promise<TerminalHandle> {
   const events = h.hc.events();
   let address: TerminalAddress | undefined;
   let rejectExit!: (error: Error) => void;
@@ -41,6 +41,7 @@ async function waitForReceipt(h: HerdrHarness, receipt: string, launch: () => Pr
     checkTerminal(await h.hc.get(address));
     checkReceipt();
     await Promise.race([ready, exited]);
+    return handle;
   } finally { watcher.close(); unsubscribe(); events.dispose(); }
 }
 
@@ -114,10 +115,13 @@ it.skipIf(!runRealCore).each(['omits', 'sets a different', 'project pane'] as co
     const flags = ['--session', file, '--mode', 'rpc', '--offline', '--no-extensions', '--no-skills',
       '-e', extension, '-e', join(h.root, 'read-store-handles.mjs')];
     if (server === 'project pane') {
+      const launchReceipt = join(h.root, 'launch-env.txt'), piProbe = join(h.root, 'pi-probe');
+      // Record the inherited environment before exec replaces the shell with Pi.
+      await writeFile(piProbe, `#!/bin/sh\nprintf '%s\\n%s\\n' "$SPIDER_GLOBAL_ROOT" "$PI_CODING_AGENT_DIR" > ${quote(launchReceipt + '.part')}\nmv ${quote(launchReceipt + '.part')} ${quote(launchReceipt)}\nexec ${quote(pi)} "$@"\n`, { mode: 0o700 });
       vi.stubEnv('HOME', home);
       vi.stubEnv('SPIDER_GLOBAL_ROOT', undefined);
       vi.stubEnv('PI_CODING_AGENT_DIR', undefined);
-      vi.stubEnv('PI_INTERCOM_PI_BIN', pi);
+      vi.stubEnv('PI_INTERCOM_PI_BIN', piProbe);
       vi.stubEnv('PI_BIN', undefined);
       let pane: TerminalHandle | undefined;
       // The pane adapter receives the same pane run command as Herdr. The real
@@ -130,11 +134,13 @@ it.skipIf(!runRealCore).each(['omits', 'sets a different', 'project pane'] as co
           labels: {}, parent: null, outliveParent: true, background: true, noNotify: true });
         return { ok: true, data: {} as T };
       } };
-      await waitForReceipt(h, receipt, async () => {
+      const handle = await waitForReceipt(h, launchReceipt, async () => {
         await openProjectPane({ cwd: arrival, client });
         if (!pane) throw new Error('Project pane did not start');
         return pane;
       });
+      expect((await readFile(launchReceipt, 'utf8')).trimEnd().split('\n')).toEqual([root, agent]);
+      await waitForReceipt(h, receipt, async () => handle);
     } else {
       const argv = piLaunchArgv(pi, file, {
         PATH: [dirname(process.execPath), '/usr/bin', '/bin'].join(delimiter),

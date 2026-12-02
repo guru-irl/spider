@@ -5,7 +5,8 @@ import { readStoreLink, verifyStoreLink } from "@spider/db-core/roam/store-links
 import { createAgentPorts, handleAgentOperation, handleAgentArtifactRequest } from "../agent";
 import { createStorePort } from "../stores";
 import { resolveParticipantPi } from "../launcher";
-import { createLocalRuntime, requestLocalStop } from "./local";
+import { createLocalRuntime, relocationStopTimeout, requestLocalStop } from "./local";
+import { readinessDeadline } from "./local-stop";
 import { decodeManagedHome, sameManagedHome } from "./home";
 import { decodeStopBlocker, type StopMode, type StopObservation } from "./session-stop-types";
 import { captureContextSession, installContextArrival, stageContextArrival, stagingRoot, stopContextSource } from "./transfer";
@@ -104,6 +105,7 @@ export type RelocateAgentRequest =
   | (ContextPlanRequest & {kind:"stage-transcript";captured:ContextCapturedSession})
   | (ContextPlanRequest & {kind:"install";captured:ContextCapturedSession;cuts:readonly StoreCut[];home:SettledHome})
   | {version:1;kind:"review-config";sourceMachine:MachineId;home:StoppedHome;generation:string}
+  | {version:1;kind:"finalize-arrival";hubMachineId:MachineId;home:SettledHome;placement:SessionPlacement}
   | {version:1;kind:"activate"|"start";home:RunningHome;placement:SessionPlacement}
   | {version:1;kind:"confirm";home:RunningHome;placement:SessionPlacement;exact?:true;admitted?:true}
   | {version:1;kind:"ensure-stopped";sourceMachine:MachineId;home:StoppedHome;mode:StopMode}
@@ -143,6 +145,11 @@ export function parseAgentRequest(input: unknown): RelocateAgentRequest {
       }
       break;
     }
+    case "finalize-arrival":
+      fields(r, "version", "kind", "hubMachineId", "home", "placement");
+      if (!isMachineId(r.hubMachineId) || parseMoveHome(r.home).state === "moving" || parsePlacement(r.placement).version !== 1)
+        throw new Error("Invalid committed arrival request");
+      break;
     case "activate":case "start":case "confirm":
       if (parseHome(r.home).state !== "running") throw new Error("Invalid launch home");
       parsePlacement(r.placement);
@@ -203,13 +210,14 @@ export async function handleRelocateAgent(input:unknown,options:RelocateAdapterO
 
 export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: RelocateAdapterOptions,
   priorityIssue?: DeparturePriorityIssue): Promise<V0Result<unknown>> {
+  const stopTime = r.kind === "stop" ? readinessDeadline(options.clock, options.limits.readyMs) : undefined;
   const wrap=<T>(result:V0Result<T>,key?:string):V0Result<unknown>=>result.ok?{ok:true,value:key?{version:1,[key]:result.value}:{version:1,...(result.value && typeof result.value==="object"?result.value:{})}}:result;
   const enrolledSender = (source: unknown) => isMachineId(source) && source !== options.config.machineId &&
     (options.config.role === "box" ? source === options.config.hubMachineId : options.config.peers.some(peer => peer.machineId === source));
   const boxReplicationDisabled = () => options.config.role === "box" && !options.config.enabled;
   const receive = (work: () => Promise<V0Result<unknown>>) => options.config.role !== "box" ? work()
-    : withV0HomeLifecycle(options.root, options.limits.controlMs, async () => options.config.enabled ? work()
-      : refusal("replication-disabled", "The destination box has disabled roaming.", "Run spider roam enable on the destination box, then retry relocate from the Mac."));
+    : withV0HomeLifecycle(options.root, stopTime?.remaining() ?? options.limits.controlMs, async () => options.config.enabled ? work()
+      : refusal("replication-disabled", "The destination box has disabled roaming.", "Run spider roam enable on the destination box, then retry relocate from the Mac."), stopTime?.signal);
   try {
     switch(r.kind) {
       case "hello":return {ok:true,value:{version:1,machineId:options.config.machineId,pi:!!resolveParticipantPi(),spider:true,sessionStopVersion:1,contextOnlyMove:1,projectConfigCheck:2}};
@@ -237,13 +245,17 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
         return wrap({ ok: true, value: await selectBoxSource(r.hubMachineId,r.moveId,r.source,options) }, "placement");
       });
       case "destination":return await receive(async () => wrap({ ok: true, value: await selectBoxDestination(r.hubMachineId,r.target,options) }, "placement"));
+      case "finalize-arrival":return await receive(async () => {
+        assertBoxHub(r.hubMachineId, options);
+        return wrap(await createLocalRuntime(options).finalizeArrival(r.home, r.placement));
+      });
       case "authorize":case "stop":case "capture":case "stage-transcript":case "install":return await receive(async () => {
         assertBoxHub(r.hubMachineId, options);
         if ((r.kind === "stop" || r.kind === "capture") && r.plan.source.machineId === options.config.machineId)
           noteBoxDeparture(options.root, r.plan.source.sessionId, r.plan.moveId, priorityIssue);
         switch (r.kind) {
           case "authorize":return wrap({ ok: true, value: await authorizeContextDestination(r.plan,options) }, "links");
-          case "stop":return wrap(await stopContextSource(r.plan,options));
+          case "stop":return wrap(await stopContextSource(r.plan, options, undefined, stopTime));
           case "capture":return wrap(await captureContextSession(r.plan,options), "captured");
           case "stage-transcript":return wrap(await stageContextArrival(r.plan,r.captured,options));
           case "install":
@@ -349,7 +361,12 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
         }
       }
     }
-  }catch(error){return error instanceof MoveRefusal ? refusal(error.code as V0RefusalCode,error.message) : refusal("invalid-arguments","The private v0 operation could not be completed safely.");}
+    return refusal("invalid-arguments", "The private v0 operation is unsupported.");
+  } catch (error) {
+    if (stopTime && (stopTime.signal.aborted || !stopTime.remaining() || (error as { code?: string } | null)?.code === "lock-occupied"))
+      return relocationStopTimeout();
+    return error instanceof MoveRefusal ? refusal(error.code as V0RefusalCode,error.message) : refusal("invalid-arguments","The private v0 operation could not be completed safely.");
+  } finally { stopTime?.close(); }
 }
 export function guardV0PeerTransport(transport: Transport, authorize: (machineId: string) => void): Transport {
   const check = (peer: Peer) => authorize(peer.machineId);

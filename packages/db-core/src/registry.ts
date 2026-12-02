@@ -311,12 +311,12 @@ function staleNativePlacement(target: string, actualCwd: string, discover: Disco
 }
 
 function resolvePlacement(catalog: Db, placement: LinkedStorePlacement, cwd: string,
-  binding: string | undefined, discover: DiscoverGit): EffectiveProject {
+  binding: string | undefined, discover: DiscoverGit, options: StoreOpenOptions): EffectiveProject {
   const worktree = readStoreLink(catalog, placement.worktreeKey), repo = readStoreLink(catalog, placement.repoKey);
   if (!worktree || !repo) throw new StoreProofError("Missing store link for local placement");
   if (worktree.storage !== repo.storage) throw new Error("Local store placement has mixed storage");
   try {
-    return provePlacement(catalog, placement.cwd, cwd, worktree, repo, discover);
+    return provePlacement(catalog, placement.cwd, cwd, worktree, repo, discover, options);
   } catch (error) {
     if (worktree.storage !== "native" || !(error instanceof StoreProofError)) throw error;
     assertNativeFallbackAllowed();
@@ -325,10 +325,12 @@ function resolvePlacement(catalog: Db, placement: LinkedStorePlacement, cwd: str
   }
 }
 
-function provePlacement(catalog: Db, placementCwd: string, cwd: string, worktree: StoreLink, repo: StoreLink, discover: DiscoverGit): EffectiveProject {
+function provePlacement(catalog: Db, placementCwd: string, cwd: string, worktree: StoreLink, repo: StoreLink,
+  discover: DiscoverGit, options: StoreOpenOptions): EffectiveProject {
   const worktreeKey = worktree.key, repoKey = repo.key;
-  openLinkedStore(catalog, worktree, openDbReadOnly).close();
-  openLinkedStore(catalog, repo, openDbReadOnly).close();
+  const open = (file: string) => openDbReadOnly(file, options);
+  openLinkedStore(catalog, worktree, open).close();
+  openLinkedStore(catalog, repo, open).close();
   let canonical: string;
   try { canonical = realpathSync(placementCwd); }
   catch (error) {
@@ -366,13 +368,13 @@ function cwdBeforeBinding(cwd: string): string {
 }
 
 function selectSessionProject(catalog: Db | undefined, cwd: string, sessionId: string | undefined,
-  canonicalCwd: string | undefined, discover: DiscoverGit, writable: boolean): ProjectInfo {
+  canonicalCwd: string | undefined, discover: DiscoverGit, writable: boolean, options: StoreOpenOptions = {}): ProjectInfo {
   const binding = sessionId && catalog && (writable || catalog.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_bindings'").get())
     ? getBinding(catalog, sessionId) : undefined;
   const placement = catalog && sessionId ? readLocalStorePlacement(catalog, sessionId) : undefined;
   let project: EffectiveProject;
   if (catalog && placement?.kind === "linked") {
-    project = resolvePlacement(catalog, placement, cwdBeforeBinding(cwd), binding, discover);
+    project = resolvePlacement(catalog, placement, cwdBeforeBinding(cwd), binding, discover, options);
   } else if (placement?.kind === "legacy") {
     // Old rows are not locator proof. Until they are converted, honor the
     // same binding or launch cwd as before linked placements existed.
@@ -381,7 +383,7 @@ function selectSessionProject(catalog: Db | undefined, cwd: string, sessionId: s
     const effectiveCwd = binding || cwd;
     const canonical = canonicalCwd ?? realpathSync(effectiveCwd);
     const actualCwd = binding ? cwdBeforeBinding(cwd) : canonical;
-    project = requireProject(resolveFolder(catalog, effectiveCwd, discover, { canonical, actualCwd }), effectiveCwd);
+    project = requireProject(resolveFolder(catalog, effectiveCwd, discover, { canonical, actualCwd }, options), effectiveCwd);
   }
   if (catalog && writable) {
     // Unlinked native projects with unchanged locators need no write to
@@ -398,9 +400,9 @@ function selectSessionProject(catalog: Db | undefined, cwd: string, sessionId: s
 }
 
 /** Inspect the same selection Pi makes, using this machine's explicit catalog. */
-export function resolveProjectReadOnlyIn(catalog: Db, cwd: string, sessionId?: string): ProjectInfo {
+export function resolveProjectReadOnlyIn(catalog: Db, cwd: string, sessionId?: string, options?: StoreOpenOptions): ProjectInfo {
   return withGitDiscovery(discover => catalog.raw.transaction(() =>
-    selectSessionProject(catalog, cwd, sessionId, undefined, discover, false)).deferred());
+    selectSessionProject(catalog, cwd, sessionId, undefined, discover, false, options)).deferred());
 }
 
 /** Read-only resolution can use native paths if the catalog cannot be opened

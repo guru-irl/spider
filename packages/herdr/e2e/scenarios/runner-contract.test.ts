@@ -486,7 +486,7 @@ describe('runner boundary and report', () => {
     const selected = selectScenarios(definitions, parseOptions(['--tier', 'headless', '--story', ids.join(',')], {}));
     expect(selected.map((definition: { id: string }) => definition.id)).toEqual(ids);
     expect(selected.find((definition: { id: string }) => definition.id === 'R10').title).toBe('copied v0 away home refuses ordinary work');
-    expect(selected.find((definition: { id: string }) => definition.id === 'R18').title).toBe('ordinary session relocates to a fixture machine and back');
+    expect(selected.find((definition: { id: string }) => definition.id === 'R18').title).toBe('packaged Pi moves its transcript and context without its workspace');
     for (const id of ids) {
       expect(profileIds.headless).toContain(id);
       expect(profileIds.ci).not.toContain(id);

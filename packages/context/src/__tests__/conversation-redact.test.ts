@@ -96,6 +96,25 @@ it.each([
   "echo -pkeep-this; mysql -p; ls -pkeep-this",
 ])("leaves %s unchanged", text => expect(storedText(text)).toBe(text));
 
+const mixedValue = join("Zq9x", "W2pL", "7mN4", "rT8k");
+it.each([
+  [`DB_PASSWORD=$${mixedValue}`, mixedValue],
+  [`https://api.example.com/v1?key=${mixedValue}`, mixedValue],
+  [`https://app.example.com/cb?state=x&code=${mixedValue}`, mixedValue],
+])("removes the value in %s", (input, hidden) => {
+  const stored = storedText(input);
+  expect(stored).not.toContain(hidden);
+  expect(stored).toContain("[REDACTED:");
+});
+
+it.each([
+  "pass=$ref_value",
+  "password: $dbPassword",
+  "secret: ${Mixed9}",
+  "https://example.com/items?key=photos&code=abc",
+  `https://example.com/items?key=${join("a1b2c3d4", "e5f6g7h8")}.json`,
+])("leaves %s unchanged", text => expect(storedText(text)).toBe(text));
+
 function storedText(content: string): string {
   return entryRows({ id: "entry", timestamp: "2026-01-01T00:00:00Z", type: "message", message: { role: "user", content } }).rows[0]!.text;
 }
@@ -193,8 +212,8 @@ it("removes a private key through the matching END, ignoring a different END", (
   expect(out).toBe("[REDACTED:private_key_block]\nkeep");
 });
 
-it.each(["", "\r\n \r\nkeep"])("removes a private key with no matching END before the next paragraph or EOF", suffix => {
+it.each(["", "\r\n \r\nkeep"])("removes a private key with no matching END through EOF, across blank lines", suffix => {
   const out = storedText(`-----BEGIN RSA PRIVATE KEY-----\r\n${keyBody}${suffix}`);
   expect(out).not.toContain(keyBody);
-  expect(out).toBe(`[REDACTED:private_key_block]${suffix}`);
+  expect(out).toBe("[REDACTED:private_key_block]");
 });

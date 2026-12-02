@@ -56,9 +56,10 @@ Everything else is skipped:
 `session_info` entries set the session name and add no row.
 
 Rules:
-- Before storing a row, the indexer replaces credential values with `[REDACTED:<kind>]`. It matches tokens with known prefixes, JSON web tokens, private key blocks, URL passwords, authorization and API key headers, cookies, bare bearer tokens, credential assignments, and credentials in command flags and `.netrc` entries.
-- The indexer redacts tool argument values before JSON encoding. It replaces entire values under credential keys and omits embedded binary data. Variable names mentioned without values stay searchable.
-- Token matching works word by word, so the index may retain part of a credential joined to a preceding word or split across a line wrap.
+- Before storing a row, the indexer replaces credential values with `[REDACTED:<kind>]`. It matches known token prefixes, JSON Web Tokens, URL passwords and token usernames, authorization and API key headers, cookies, and credentials in command flags and multiline `.netrc` entries. It redacts PEM and PuTTY private key blocks through their end marker or through the end of the input if the marker is missing.
+- A credential word can occur anywhere in an assignment name. Harmless suffixes and token counts stay searchable. The indexer handles escaped quotes, indented YAML values, and quoted strings inside bracketed values. It scans at most 4 KiB of a bracketed value. If it cannot find the closing bracket within that limit, it redacts the rest of the input. Standalone variable references and common type and configuration values stay searchable.
+- The indexer redacts tool argument keys and values before JSON encoding. It replaces entire values under credential keys, preserves recognized authorization schemes, and omits embedded binary data.
+- When the scan window cuts an input short, the indexer drops the last partial word before redaction. Matching still depends on text boundaries, so a credential joined to a preceding word or split across a line wrap can escape detection.
 - An entry with no text after trimming adds no row.
 - A row's text is cut to 65,536 characters, after redaction.
 - Entries on branches left with `/tree` are stored. They stay in the session file and record what was said.

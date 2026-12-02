@@ -179,7 +179,7 @@ it("walks nested objects and arrays and replaces credential fields regardless of
   expect(row.text).toBe('write {"body":[{"ApiKey":"[REDACTED:assignment]","dbPassword":"[REDACTED:assignment]","token":"[REDACTED:assignment]","pass":"[REDACTED:assignment]"},"AUTH=[REDACTED:assignment]",42]}');
 });
 
-it.each(["data:text/plain," + hiddenValue, "m".repeat(256)])("omits embedded binary argument data", hidden => {
+it.each(["data:text/plain;base64," + hiddenValue, "m".repeat(256)])("omits embedded binary argument data", hidden => {
   const row = preview("read", { args: [hidden], keep: 42 });
   expect(row.text).not.toContain(hidden);
   expect(row.text).toBe('read {"args":["[binary data]"],"keep":42}');
@@ -210,4 +210,213 @@ it("does not split an emoji at the label cut", () => {
   const prefix = "a".repeat(199);
   expect(preview(`${prefix}🙂b`, {}).label).toBe(prefix);
   expect(entryRows({ ...custom, display: true, customType: `spider.${prefix}🙂b` }).rows[0]?.label).toBe(prefix);
+});
+
+
+const userText = (content: string) => entryRows(message("user", content)).rows[0]!.text;
+const shellText = (command: string) => entryRows({ ...metadata, type: "message", message: { role: "bashExecution", command } }).rows[0]!.text;
+const toolText = (content: string) => preview("bash", { command: content }).text;
+const writeText = (path: string, content: string) => preview("write", { path, content }).text;
+
+function expectHidden(stored: string, ...hidden: string[]) {
+  for (const value of hidden) expect(stored).not.toContain(value);
+  expect(stored).toMatch(/\[REDACTED:[a-z_]+\]/);
+}
+
+it.each([
+  ["Laravel env secret", `SECRET_KEY_BASE=${hiddenValue}`],
+  ["Laravel YAML secret", `secret_key_base: ${hiddenValue}`],
+  ["Laravel app key", `APP_KEY=base64:${hiddenValue}`],
+  ["HMAC key", `HMAC_KEY=${hiddenValue}`],
+  ["password confirmation", `password_confirmation: ${hiddenValue}`],
+  ["camel-case name", `secretValue: ${hiddenValue}`],
+  ["versioned password", `password1=${hiddenValue}`],
+  ["plural password", `passwords: ["${hiddenValue}"]`],
+])("redacts the %s in text and tool calls", (_name, input) => {
+  for (const stored of [userText(input), toolText(input)]) expectHidden(stored, hiddenValue);
+});
+
+it("redacts PGPASSWORD in shell commands and tool env objects", () => {
+  const shell = shellText(`PGPASSWORD=${hiddenValue} psql -h db`);
+  expectHidden(shell, hiddenValue);
+  expect(shell).toContain("psql -h db");
+  expectHidden(preview("bash", { env: { PGPASSWORD: hiddenValue } }).text, hiddenValue);
+  expectHidden(writeText(".env", `SECRET_KEY_BASE=${hiddenValue}`), hiddenValue);
+});
+
+it.each(["Basic", "Bearer", "Token"])("keeps the %s scheme in Authorization values", scheme => {
+  const headers = { Authorization: `${scheme} ${hiddenValue}` };
+  for (const stored of [userText(JSON.stringify(headers)), preview("bash", { headers }).text,
+    writeText("headers.json", JSON.stringify(headers, null, 2)),
+    userText(`headers = {'Authorization': '${scheme} ${hiddenValue}'}`),
+    toolText(`headers = {'Authorization': '${scheme} ${hiddenValue}'}`),
+    preview("bash", { headers: [["Authorization", headers.Authorization]] }).text]) {
+    expectHidden(stored, hiddenValue);
+    expect(stored).toContain(`${scheme} [REDACTED:`);
+  }
+});
+
+it("redacts escaped JSON quotes in user text and a curl command", () => {
+  const body = JSON.stringify(JSON.stringify({ password: hiddenValue }));
+  for (const stored of [userText(`body was ${body}`), toolText(`curl -d ${body} https://x`)]) {
+    expectHidden(stored, hiddenValue);
+    expect(stored).toContain("password");
+  }
+});
+
+const netrcAccount = ["fixture", "7account"].join("-");
+it.each([
+  ["login and password", `login me@example.com\n  password ${hiddenValue}`, [hiddenValue]],
+  ["login, account and password", `login me@example.com\n  account ${netrcAccount}\n  password ${hiddenValue}`, [hiddenValue, netrcAccount]],
+  ["password without login", `password ${hiddenValue}`, [hiddenValue]],
+] as const)("redacts .netrc %s in user text and a write", (_name, fields, hidden) => {
+  const content = `machine api.example.com\n  ${fields}\nmachine next.example.com`;
+  for (const stored of [userText(content), writeText(".netrc", content)]) {
+    expectHidden(stored, ...hidden);
+    expect(stored).toContain("machine next.example.com");
+  }
+});
+
+it.each([
+  `az storage blob upload --account-name a --account-key ${hiddenValue} -f x`,
+  `tool --secret-key ${hiddenValue}`,
+  `tool --externalapp-key=${hiddenValue}`,
+  `docker login -u me -p ${hiddenValue} registry.example.com`,
+  `az login --service-principal -u app -p ${hiddenValue} --tenant t`,
+  `sshpass -p ${hiddenValue} ssh me@h`,
+])("redacts a credential flag in text and tool calls: %s", input => {
+  for (const stored of [userText(input), toolText(input)]) expectHidden(stored, hiddenValue);
+});
+
+it.each([";", "&", ")"])("redacts the entire env value across %s", separator => {
+  const suffix = ["suffix", "7hidden"].join("-");
+  const stored = writeText(".env", `DB_PASSWORD=${hiddenValue}${separator}${suffix}\nUSER=keep`);
+  expectHidden(stored, hiddenValue, suffix);
+  expect(stored).toContain("USER=keep");
+});
+
+it("does not consume the next lines after a quote without a closing partner", () => {
+  const prose = "First line\nSecond line\nThird line\nFourth line\nFifth line";
+  const input = `Set the secret: 'it is in the vault\n${prose}`;
+  expect(userText(input)).toBe(`Set the secret: '[REDACTED:assignment]\n${prose}`);
+  expect(toolText(input)).toBe(`bash ${JSON.stringify({ command: `Set the secret: '[REDACTED:assignment]\n${prose}` })}`);
+});
+
+it("redacts a token-shaped URL username and keeps the host and path", () => {
+  const username = ["ab", "C9", "x".repeat(20)].join("");
+  const input = `git clone https://${username}@example.com/r.git`;
+  for (const stored of [userText(input), toolText(input)]) {
+    expectHidden(stored, username);
+    expect(stored).toContain("https://[REDACTED:url_token]@example.com/r.git");
+  }
+});
+
+it.each([
+  ["JSON object", `{"token":{"value":"${hiddenValue}"},"keep":42}`],
+  ["JSON array", `{"api_key":["${hiddenValue}"],"keep":42}`],
+  ["JSON next line", `{"password":\n  "${hiddenValue}","keep":42}`],
+  ...["|", ">", "|-"].map(style => [`YAML ${style}`, `password: ${style}\n  ${hiddenValue}\n  ${npmToken}\nkeep: 42`] as const),
+] as const)("redacts a credential written as %s", (_name, input) => {
+  for (const stored of [userText(input), toolText(input)]) {
+    expectHidden(stored, hiddenValue, npmToken);
+    expect(stored).toContain("keep");
+  }
+});
+
+it("redacts an assignment that starts with a dollar but is not a variable reference", () => {
+  const hidden = ["$a", "9!x"].join("");
+  for (const stored of [userText(`DB_PASSWORD=${hidden}`), toolText(`DB_PASSWORD=${hidden}`)]) expectHidden(stored, hidden);
+});
+
+it("redacts an inline braced reference plus a literal suffix, not a standalone reference", () => {
+  const reference = ["$", "{DB_REF}"].join("");
+  const suffix = ["!suffix", "7hidden"].join("-");
+  const input = `x=1;password=${reference}${suffix};token=${reference};keep=2`;
+  for (const stored of [userText(input), toolText(input)]) {
+    expectHidden(stored, suffix);
+    expect(stored).toContain(`token=${reference};keep=2`);
+  }
+});
+
+it("preserves counting and metadata keys in tool argument objects", () => {
+  const args = { max_tokens: 4096, inputTokens: 12, token_type: "bearer", passwordPolicy: "strict", PASSWORD_LENGTH: 16 };
+  expect(preview("read", args).text).toBe(`read ${JSON.stringify(args)}`);
+});
+
+it("redacts secrets in tool object keys", () => {
+  const assignment = ["password", hiddenValue].join("=");
+  const stored = preview("bash", { env: { [ghToken]: "keep", [assignment]: 42 } }).text;
+  expectHidden(stored, ghToken, hiddenValue);
+  expect(stored).toContain("keep");
+  expect(stored).toContain("42");
+});
+
+it.each([
+  ["legacy PEM without END", `-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,fixture\n\n${hiddenValue}`],
+  ["PuTTY key with MAC", `PuTTY-User-Key-File-3: ssh-rsa\nPrivate-Lines: 1\n${hiddenValue}\nPrivate-MAC: ${npmToken}`],
+  ["PuTTY key without MAC", `PuTTY-User-Key-File-2: ssh-rsa\nPrivate-Lines: 1\n${hiddenValue}`],
+])("redacts a %s", (_name, input) => {
+  for (const stored of [userText(input), toolText(input)]) {
+    expectHidden(stored, hiddenValue, npmToken);
+    expect(stored).toBe(stored.startsWith("bash ") ? 'bash {"command":"[REDACTED:private_key_block]"}' : "[REDACTED:private_key_block]");
+  }
+});
+
+it("drops a partial token at the scan edge even if a large earlier credential shrinks", () => {
+  const prefix = `Cookie: sid=${"x".repeat(16596)}\nhttps://me:`;
+  const command = prefix + hiddenValue.padEnd(16684 - prefix.length, "Z");
+  expect(command).toHaveLength(16684);
+  for (const stored of [toolText(`${command}@example.com`), shellText(`${command}@example.com`)]) {
+    expectHidden(stored, hiddenValue);
+    expect(stored).not.toContain("https://me:");
+  }
+});
+
+it.each([
+  "max_tokens: 4096", "inputTokens: 12", 'token_type: "bearer"',
+  "auth_type: basic", "cookie_name: sid", "passwordPolicy: strict", "PASSWORD_LENGTH=16", "secret_file: ./s.txt",
+  "docker run -p 8080:80 img", "mysql -P3306 -u root", "MYSQL -p plain", "--no-token build-all", "--no-token=true",
+  "https://git@github.com/r.git", "ssh://me@example.com",
+  "interface S { token: string }", "token: number", "token: boolean", "token: undefined", "token: unknown",
+  "const token = getToken();", "const apiKey = config.apiKey;", "const password = getPassword()",
+  "auth: none", "auth: off", "auth: on", "auth: yes", "auth: no", "token: required", "password: optional",
+  "**Token:** use the CLI to sign in", "Authorization: the user must sign in first", "Cookie: we keep only the session",
+  "data: {}\nkeep: true", "data:text/plain,plain text",
+])("keeps ordinary text in user and tool rows: %s", input => {
+  expect(userText(input)).toBe(input);
+  expect(toolText(input)).toBe(`bash ${JSON.stringify({ command: input })}`);
+});
+
+it("redacts the full unquoted YAML scalar when a comma is part of the value", () => {
+  const tail = ["fixture", "7tail"].join("-");
+  const input = `password: ${hiddenValue},${tail}\nkeep: true`;
+  for (const stored of [userText(input), toolText(input)]) {
+    expectHidden(stored, hiddenValue, tail);
+    expect(stored).toContain("keep: true");
+  }
+});
+
+it("does not expose the unscanned tail of an oversized bracket value", () => {
+  const input = `{"token":["${"x".repeat(4096)}${hiddenValue}"]}`;
+  for (const stored of [userText(input), toolText(input)]) expectHidden(stored, hiddenValue);
+});
+
+it("ignores a backslash-prefixed escaped closing quote inside a credential", () => {
+  const tail = ["fixture", "7tail"].join("-");
+  const escapedQuote = '\\"';
+  const escapedBackslashAndQuote = '\\'.repeat(3) + '"';
+  const body = `{${escapedQuote}password${escapedQuote}:${escapedQuote}${hiddenValue}${escapedBackslashAndQuote}${tail}${escapedQuote}}`;
+  for (const stored of [userText(body), toolText(body)]) {
+    expectHidden(stored, hiddenValue, tail);
+    expect(stored).toContain("password");
+  }
+});
+
+it("keeps bare bearer prose but redacts an exact scheme-and-token tool value", () => {
+  const word = "token-based-authentication-scheme";
+  const input = `bearer ${word}`;
+  expect(userText(input)).toBe(input);
+  expect(toolText(`Use ${input} in this example`)).toBe(`bash {"command":"Use ${input} in this example"}`);
+  expectHidden(toolText(input), word);
+  expect(toolText(input)).toBe('bash {"command":"bearer [REDACTED:authorization]"}');
 });

@@ -15,8 +15,9 @@ import { refreshStaleContent } from "./freshness";
 import { rrfFuse, proximityRerank } from "./fusion";
 import { sanitizeQuery } from "./fts-query";
 import { getReadyEmbedder, knn } from "@spider/memory";
+import { conversationHits, DEFAULT_CONVERSATION_HITS } from "./conversations/search";
 
-export type SearchKind = "memory" | "content" | "session" | "todo" | "run";
+export type SearchKind = "memory" | "content" | "session" | "todo" | "run" | "conversation";
 
 export interface SearchResultRow {
   key: string;
@@ -96,10 +97,13 @@ export function searchSession(db: Db, sessionId: string, opts: { query: string; 
 
 export async function unifiedSearch(
   ctx: SearchCtx,
-  opts: { query: string; limit?: number; kinds?: SearchKind[] },
+  opts: { query: string; limit?: number; kinds?: SearchKind[]; conversations?: boolean },
 ): Promise<SearchResultRow[]> {
-  const kinds = opts.kinds ?? (["memory", "content", "session", "todo"] as SearchKind[]);
+  const kinds = opts.kinds ?? (["memory", "content", "session", "todo", "conversation"] as SearchKind[]);
   const limit = opts.limit ?? 10;
+  if (kinds.length === 1 && kinds[0] === "conversation") {
+    return opts.conversations === false ? [] : conversationHits(ctx.repoDb, { query: opts.query, limit });
+  }
   const m = sanitizeQuery(opts.query, "OR");
   if (!m.trim()) return [];
 
@@ -112,6 +116,11 @@ export async function unifiedSearch(
   }
 
   const ftsLists: Item[][] = [];
+
+  if (opts.conversations !== false && kinds.includes("conversation")) {
+    const hits = conversationHits(ctx.repoDb, { query: opts.query, limit: opts.kinds ? limit : DEFAULT_CONVERSATION_HITS });
+    ftsLists.push(hits.map(({ snippet, ...hit }) => ({ ...hit, content: snippet })));
+  }
 
   if (kinds.includes("content")) {
     try {
@@ -272,7 +281,7 @@ export async function unifiedSearch(
     kind: it.kind,
     id: it.id,
     title: it.title,
-    snippet: it.content.slice(0, 300),
+    snippet: it.kind === "conversation" ? it.content : it.content.slice(0, 300),
     rrfScore: it.rrfScore,
     source: it.source,
   }));

@@ -1,5 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import { createServer } from "node:net";
 import { join } from "node:path";
 import * as child from "node:child_process";
 import * as hc from "@spider/herdr/client/hc";
@@ -271,9 +273,38 @@ it.each([
     else await expect(cores).rejects.toThrow(error!);
     const [binary, args] = run.mock.calls[0];
     expect(binary).toBe("/usr/sbin/lsof");
-    expect(args).toEqual(["-nP", "-a", "-u", String(process.getuid?.()), "-c", "/^herdr-core$/", "-c", "/^hc$/",
-      "-c", "/^hc\\.custom$/", "-U", "-F0n"]);
+    expect(args).toEqual(["-nP", "-a", "-u", String(process.getuid?.()), "-c", "/^(herdr-core|hc|hc\\.custom)$/", "-U", "-F0n"]);
   } finally {
+    Object.defineProperty(process, "platform", platform);
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+it("inventories a running core while an idle hc client has no Unix socket", async () => {
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  Object.defineProperty(process, "platform", { ...platform, value: "darwin" });
+  const home = mkdtempSync(join(testTmpDir(), "lsof-")), running = join(home, "running.sock");
+  const server = createServer().listen(running);
+  await once(server, "listening");
+  // As lsof does: exit 1 when any command search item lists no file, even
+  // with output for the others.
+  const processes = [{ command: "herdr-core", sockets: [running] }, { command: "hc", sockets: [] }];
+  vi.mocked(child.execFile).mockImplementationOnce((...args) => {
+    const argv = args[1] as string[], reply = args.at(-1) as (error: Error | null, stdout: string, stderr: string) => void;
+    const items = argv.flatMap((arg, index) => argv[index - 1] === "-c" ? [new RegExp(arg.slice(1, -1))] : []);
+    const listed = processes.filter(({ command, sockets }) => sockets.length && items.some(item => item.test(command)));
+    const missing = items.some(item => !listed.some(({ command }) => item.test(command)));
+    const stdout = listed.map(({ sockets }, index) => `p${100 + index}\0${sockets.map(path => `n${path}\0`).join("")}`).join("\n");
+    queueMicrotask(() => reply(missing ? Object.assign(new Error("lsof"), { code: 1 }) : null, stdout, ""));
+    return {} as child.ChildProcess;
+  });
+  vi.spyOn(hc, "invokeCli").mockImplementation(async (_binary, _argv, scoped) =>
+    ({ version: "0.1.16", core: { id: scoped.HC_SOCKET === running ? "running-core" : "selected-core" } }));
+  try {
+    await expect(readIntercomHubCoreIds({ binary: "/bin/hc", env: { HOME: home, HC_SOCKET: join(home, "core.sock") } },
+      new AbortController().signal)).resolves.toEqual(new Set(["selected-core", "running-core"]));
+  } finally {
+    server.close();
     Object.defineProperty(process, "platform", platform);
     rmSync(home, { recursive: true, force: true });
   }

@@ -177,6 +177,12 @@
       "upstreamHash": null
     },
     {
+      "path": "roam-v0-constants.ts",
+      "task": "3.6a",
+      "reason": "Share the v0 frame limit without a broker protocol import cycle.",
+      "upstreamHash": null
+    },
+    {
       "path": "roam-v0.ts",
       "task": "3.6a",
       "reason": "Define and validate the shared roaming intercom contract for the broker, agent, and tool.",

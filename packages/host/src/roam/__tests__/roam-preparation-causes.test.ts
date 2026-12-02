@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { migrate, openDb, paths } from "@spider/db-core";
 import * as nativePaths from "../../../../db-core/src/native-paths";
 import { readLocal } from "@spider/db-core/roam/local-state";
+import { FENCE_MACHINE, FENCE_STREAM } from "@spider/db-core/roam/apply";
 import { scratchDbPath } from "@spider/db-core/testutil";
 import { parseConfig } from "@spider/roam/config";
 import { main as roamCli } from "@spider/roam/cli";
@@ -229,6 +230,8 @@ it("classifies an unlinked box workspace as a mapping refusal through admission"
   const gate = registerAdmission(host.pi as never, ports);
   cleanups.push(() => gate.close());
   for (const handler of host.hooks.get("session_start") ?? []) await handler({}, host.ctx);
+  expect(f.worktree!.db.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine=? AND peer_stream=?")
+    .get(FENCE_MACHINE, FENCE_STREAM)).toEqual({ last_seq: 0 });
   expect(gate.inspect()).toMatchObject({ kind: "ordinary", setupFailure: { stage: "preparation", causeCode: "participant-store-mapping-failed" } });
   expect(JSON.stringify(gate.inspect())).not.toContain(f.root);
   expect(f.worktree!.db.prepare("SELECT 1 FROM roam_sessions WHERE session_id=?").get(SESSION)).toBeUndefined();

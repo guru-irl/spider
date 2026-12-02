@@ -3,7 +3,7 @@ import { lstat, open } from "node:fs/promises";
 import type { SessionHeader } from "@earendil-works/pi-coding-agent";
 import { dirname, join, resolve } from "node:path";
 import { SCHEMA_VERSION, openDb, paths, resolveProjectReadOnlyIn, type Db } from "@spider/db-core";
-import { openLinkedStore, verifyStoreLink } from "@spider/db-core/roam/store-links";
+import { NativeStoreFenceError, openLinkedStore, verifyStoreLink } from "@spider/db-core/roam/store-links";
 import { createHcClient } from "@spider/herdr/client/hc";
 import { inspectIdLock } from "@spider/herdr/sessions/id-lock";
 import { loadHerdrConfig } from "@spider/roam/production-hub";
@@ -150,6 +150,7 @@ export function createParticipantAdmission(input: {
         let stores: Awaited<ReturnType<AdmissionRuntime["stores"]>>;
         try { stores = await runtime.stores(sessionId); }
         catch (error) {
+          if (error instanceof NativeStoreFenceError) throw new MoveCompositionError("participant-store-mapping-failed");
           if (error instanceof MoveCompositionError && error.code === "participant-store-mapping-failed") throw error;
           throw new MoveCompositionError("participant-stores-unavailable");
         }

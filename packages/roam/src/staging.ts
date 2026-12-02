@@ -29,7 +29,7 @@ export function artifactId(value: unknown): string {
 }
 
 /** Read legacy quota rows without loading a workspace manifest or opening a writer. */
-export function inspectOldWorkspaceArtifacts(root: string): string[] {
+export function inspectOldWorkspaceArtifacts(root: string, open: typeof openRoamPathReadOnly = openRoamPathReadOnly): string[] {
   const ids = new Set<string>();
   const incoming = join(root, "incoming");
   const peers = lstatSync(incoming, { throwIfNoEntry: false });
@@ -37,7 +37,7 @@ export function inspectOldWorkspaceArtifacts(root: string): string[] {
   const pools = [{ dir: join(root, "outgoing"), table: "outgoing_artifacts" },
     ...(peers ? readdirSync(incoming).filter(isMachineId).map(peer => ({ dir: join(incoming, peer), table: "staging_artifacts" })) : [])];
   for (const { dir, table } of pools) {
-    const db = openRoamPathReadOnly(join(dir, "quota.db"));
+    const db = open(join(dir, "quota.db"));
     try {
       if (!db?.prepare("SELECT 1 FROM sqlite_schema WHERE name=? AND type='table'").get(table)) continue;
       for (const id of db.prepare(`SELECT id FROM ${table} WHERE kind='workspace' ORDER BY id`).pluck().iterate()) ids.add(artifactId(id));

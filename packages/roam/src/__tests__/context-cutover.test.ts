@@ -1,4 +1,4 @@
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { migrate, openDb, resolveProjectReadOnlyIn } from "@spider/db-core";
@@ -7,7 +7,7 @@ import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { enableMemoryCapture } from "@spider/db-core/roam/seed";
 import { readFolderAssociation, verifyStoreLink } from "@spider/db-core/roam/store-links";
 import { openJournal } from "../journal";
-import { cutoverContextRecords, inspectContextCutover } from "../relocate/context-cutover";
+import { assertBoxWritersQuiescent, cutoverContextRecords, inspectContextCutover } from "../relocate/context-cutover";
 import { readLocalRecord } from "../relocate/local-records";
 import { inspectContextSource } from "../relocate/context-placement";
 import { createHomeStore, readManagedHome } from "../relocate/home";
@@ -110,6 +110,27 @@ it("retries a failed private copy without changing the saved home or stream", as
   expect(linked.file).not.toBe(f.projectFile);
   expect(resolveProjectReadOnlyIn(f.db, f.cwd, stopped).dbPath).toBe(linked.file);
   expect(readManagedHome(f.db, stopped)).toEqual(before);
+});
+
+it("distinguishes an inaccessible unrelated process from an unverified Pi writer", () => {
+  const parent = mkdtempSync(join(realpathSync(testTmpDir()), "cutover-proc-"));
+  onTestFinished(() => rmSync(parent, { recursive: true, force: true }));
+  const checkout = join(parent, "checkout"), proc = join(parent, "proc");
+  const pid = String(process.pid + 1), processDir = join(proc, pid), fdDir = join(processDir, "fd");
+  mkdirSync(checkout);
+  mkdirSync(fdDir, { recursive: true });
+  symlinkSync(parent, join(processDir, "cwd"));
+  const comm = join(processDir, "comm"), file = join(checkout, "repo.db");
+  const denied = Object.assign(new Error("Process descriptors are unreadable"), { code: "EACCES" });
+  const scan = (directory: string) => {
+    if (directory === proc) return [pid];
+    if (directory === fdDir) throw denied;
+    throw new Error("Unexpected process inventory path");
+  };
+  writeFileSync(comm, "unrelated\n");
+  expect(() => assertBoxWritersQuiescent([file], checkout, proc, scan)).not.toThrow();
+  writeFileSync(comm, "pi\n");
+  expect(() => assertBoxWritersQuiescent([file], checkout, proc, scan)).toThrow(denied);
 });
 
 it("refuses an unfinished legacy move and retains its placement and journal", async () => {

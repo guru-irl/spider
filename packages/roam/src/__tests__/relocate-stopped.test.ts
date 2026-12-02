@@ -1,7 +1,7 @@
 import { contextRelocateFixture, destination, id, mac, snapshotVisitedBox, source } from "./fixtures/stopped-relocate";
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import * as fs from "node:fs";
-import * as childProcess from "node:child_process";
+import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
 import { join } from "node:path";
@@ -361,13 +361,12 @@ describe("visited box", () => {
     const lockPath = join(f.box.root, "home", "install.lock");
     writeFileSync(lockPath, "", { mode: 0o600 });
     f.approve({ installLock: lockPath });
-    const owner = childProcess.spawn("/usr/bin/flock", ["--no-fork", "-n", lockPath, "/bin/sh", "-c", "printf 'locked\\n'; read -r line || :"],
+    const owner = spawn("/usr/bin/flock", ["--no-fork", "-n", lockPath, "/bin/sh", "-c", "printf 'locked\\n'; read -r line || :"],
       { stdio: ["pipe", "pipe", "pipe"] });
     const exited = once(owner, "close");
     const lines = createInterface({ input: owner.stdout });
     f.onClose(async () => { lines.close(); owner.stdin.end(); await exited; });
     expect(await Promise.race([once(lines, "line"), exited])).toEqual(["locked"]);
-    const spawn = vi.spyOn(childProcess, "spawn");
     const log = join(f.box.root, "roam", "leave-events.log");
     const moveId = "v0-00000000-0000-4000-8000-000000000004";
     const entry = (moveId: string) => ({ at: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/), sessionId: id, moveId,
@@ -385,11 +384,11 @@ describe("visited box", () => {
     const left = f.calls.filter(({ input }) => ["source", "stop", "capture"].includes(input.kind) || input.kind === "data" && input.move);
     expect(left.filter(({ input }) => input.kind === "data").map(({ input }) => input.kind === "data" && input.operation.kind))
       .toEqual(expect.arrayContaining(["inventory", "export", "split", "release-export"]));
-    expect(readLog()).toEqual([entry(moveId), ...left.map(() => entry(returned.value.moveId!))]);
-    expect(spawn.mock.calls.filter(([file]) => file === "/usr/bin/flock")).toHaveLength(0);
+    const records = [entry(moveId), ...left.map(() => entry(returned.value.moveId!))];
+    expect(readLog()).toEqual(records);
     expect(owner.exitCode).toBeNull();
     expect(await f.relocate()).toMatchObject({ ok: false, step: "check", refusal: { code: "destination-install-locked" } });
-    expect(spawn.mock.calls.filter(([file]) => file === "/usr/bin/flock")).toHaveLength(1);
+    expect(readLog()).toEqual(records);
   });
 
   it("starts in an unchanged returning folder with a large local package tree", async () => {

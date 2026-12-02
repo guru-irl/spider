@@ -12,6 +12,7 @@ import { assertBoxEnrollment, createRunningIntentAuthority, participantCaptureIn
 import { validateRoamLayout } from "@spider/db-core/roam/layout";
 import { openRoamStoreReadOnly } from "@spider/db-core/roam/reads";
 import { readSessionState } from "@spider/db-core/roam/state";
+import { readLocalStorePlacement } from "@spider/db-core/roam/store-links";
 import { isAbsolute, join, resolve } from "node:path";
 import { lockParticipant, lockParticipantId, type ParticipantLockOptions } from "../herdr/participant-lock.js";
 import { ordinaryWorkAllowed as isOrdinaryWorkAllowed } from "./activation.js";
@@ -657,7 +658,7 @@ export function createAdmissionPorts(options: ParticipantLockOptions = {}, reque
         // This is discovery only: the unavailable v0 result still blocks admission.
         let worktree: Db | undefined;
         try {
-          worktree = openProjectReadOnly(resolveProject(context.cwd, { mode: "read-only" }));
+          worktree = openProjectReadOnly(resolveProject(context.cwd, { sessionId: id, explicitCwd: false, mode: "read-only" }));
           if (worktree && hasTable(worktree, "roam_sessions") && readSessionState(worktree, id)) cache().known.add(id);
         } catch { /* Unknown provenance cannot make an unavailable home runnable. */ }
         finally { worktree?.close(); }
@@ -756,17 +757,21 @@ export function createAdmissionPorts(options: ParticipantLockOptions = {}, reque
           if (row?.origin_machine) origins.add(row.origin_machine);
         }
       };
-      const addProject = (cwd: string) => {
-        const project = resolveProject(cwd, { mode: "read-only" });
+      const addProject = (cwd: string, sessionId?: string) => {
+        const project = resolveProject(cwd, { sessionId, explicitCwd: sessionId ? false : undefined, mode: "read-only" });
         projectFiles.add(project.dbPath);
         addStore(openProjectReadOnly(project));
       };
       try {
+        const placement = global ? attempt(() => readLocalStorePlacement(global, id)) : undefined;
         // Independent reads still run after one failure, so an accessible participant row is not hidden.
         attempt(() => {
           if (!context?.cwd) throw new Error("Session working directory is unavailable");
-          addProject(context.cwd);
+          addProject(context.cwd, id);
         });
+        // Legacy sessions can have participation evidence in both cwd and the
+        // binding. A linked placement instead selects one exact worktree.
+        if (placement?.kind !== "linked" && context?.cwd) attempt(() => addProject(context.cwd));
         type HomeRow = { session_id: string; machine_id: string; epoch: number; move_id: string | null; updated_at: number };
         const homeRow = global ? attempt(() => {
           const row = hasTable(global, "session_homes")
@@ -779,7 +784,7 @@ export function createAdmissionPorts(options: ParticipantLockOptions = {}, reque
         }) : undefined;
         if (global) {
           const binding = attempt(() => hasTable(global, "session_bindings") ? global.withRetry(() => getBinding(global, id)) : undefined);
-          if (binding) attempt(() => addProject(binding));
+          if (binding && placement?.kind !== "linked") attempt(() => addProject(binding));
           const keys = attempt(() => {
             const location = hasTable(global, "roam_locations")
               ? global.withRetry(() => global.prepare("SELECT stores_json FROM roam_locations WHERE session_id = ?").get(id)) as { stores_json: string } | undefined

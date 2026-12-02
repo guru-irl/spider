@@ -25,6 +25,7 @@ import { openJournal } from "@spider/roam/journal";
 import { rollbackMoveId } from "@spider/roam/move-recovery";
 import { revokeMachine } from "@spider/roam/revocation";
 import { createAdmissionPorts, registerAdmission } from "../roam/admission";
+import * as relocateAdmission from "../roam/relocate-admission";
 
 let root = "";
 const initialGlobalRoot = paths.globalRoot;
@@ -94,6 +95,59 @@ it("seeds and discovers a box session in the linked DB without writing to its ar
   f.ports.setContext({ ...f.ctx, cwd });
   expect(await f.ports.load("linked-participant")).toMatchObject({ participating: true, captureSafe: true });
   expect(readdirSync(cwd)).toEqual([]);
+});
+
+function placedSession(id: string) {
+  const f = fixture({ git: false });
+  vi.spyOn(nativePaths, "discoverGit").mockImplementation(path => ({ root: path, checkedAt: 0, fingerprint: "fixture" }));
+  const arrival = join(root, "placement"); mkdirSync(arrival, { mode: 0o700 });
+  const hubMachineId = "44444444-4444-4444-8444-444444444444";
+  writeRoamMachineRole(f.global, { version: 1, role: "box", machineId: f.machine, hubMachineId });
+  writeFileSync(join(f.globalRoot, "roam", "config.json"), JSON.stringify({ enabled: true, role: "box", machineId: f.machine,
+    hubMachineId, peers: [], discoveryRoots: [], coreUnit: "fixture.service", intercom: disabledIntercom() }), { mode: 0o600 });
+  enableMemoryCapture(f.global, "global");
+  const worktreeKey = "worktree:fixture:arrival", repoKey = "repo:fixture";
+  const link = ensurePrivateStoreLink(f.global, worktreeKey, f.machine);
+  ensurePrivateStoreLink(f.global, repoKey, f.machine);
+  const folder = statSync(arrival, { bigint: true });
+  associateFolder(f.global, { path: arrival, dev: String(folder.dev), ino: String(folder.ino), worktreeKey, repoKey });
+  const worktree = openDbAt(link.file, "worktree"); dbs.push(worktree);
+  const bound = f.worktree(f.bound, "worktree:fixture:bound");
+  bindSession(f.global, id, f.bound);
+  const file = join(f.globalRoot, `${id}.jsonl`);
+  writeFileSync(file, JSON.stringify({ type: "session", version: 3, id, cwd: f.cwd }) + "\n");
+  writeLocal(f.global, "relocate-managed", id, { version: 1, sessionId: id, machineId: f.machine, historyMachine: f.machine,
+    cwd: arrival, file, logicalPath: [], stores: [worktreeKey, repoKey], nativeOrigin: null });
+  return { ...f, arrival, worktree, bound, worktreeKey, file };
+}
+
+it("discovers the linked placement instead of a different cwd or binding", async () => {
+  const id = "placed-discovery", f = placedSession(id);
+  f.worktree.prepare("UPDATE roam_meta SET capture_enabled=1 WHERE id=1").run();
+  f.worktree.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)").run(id, f.machine);
+  f.worktree.prepare("INSERT INTO roam_sessions(session_id,epoch,state) VALUES (?,1,'active')").run(id);
+  const state = await f.ports.load(id);
+  expect(state).toMatchObject({ participating: true, captureSafe: true, origin: f.machine });
+  expect(state.states).toEqual([{ sessionId: id, epoch: 1, state: "active", moveId: null, freezeSeq: null }]);
+  expect(readdirSync(f.arrival)).toEqual([]);
+});
+
+it("discovers placement membership when the home lookup is unavailable", async () => {
+  const id = "placed-unavailable", f = placedSession(id);
+  f.worktree.prepare("INSERT INTO roam_sessions(session_id,epoch,state) VALUES (?,1,'active')").run(id);
+  vi.spyOn(relocateAdmission, "loadRelocateAdmission").mockResolvedValue({ kind: "unavailable" });
+  expect(await f.ports.v0Lookup!(id as never)).toEqual({ kind: "unavailable" });
+  expect(f.ports.knownParticipant(id)).toBe(true);
+});
+
+it("seeds only the linked placement when the cwd and binding differ", async () => {
+  const id = "placed-seed", f = placedSession(id);
+  await productionParticipantAdmission(() => f.cwd).prepare(id, f.file);
+  expect(f.worktree.prepare("SELECT state,epoch FROM roam_sessions WHERE session_id=?").get(id)).toEqual({ state: "active", epoch: 1 });
+  expect(f.current.prepare("SELECT 1 FROM roam_sessions WHERE session_id=?").get(id)).toBeUndefined();
+  expect(f.bound.prepare("SELECT 1 FROM roam_sessions WHERE session_id=?").get(id)).toBeUndefined();
+  expect(JSON.parse(f.global.prepare("SELECT stores_json FROM roam_locations WHERE session_id=?").pluck().get(id) as string)).toEqual([f.worktreeKey]);
+  expect(readdirSync(f.arrival)).toEqual([]);
 });
 
 function uncapturedHub() {

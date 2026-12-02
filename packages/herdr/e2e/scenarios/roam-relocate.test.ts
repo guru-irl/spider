@@ -20,6 +20,9 @@ const boxTodo = 'Fixture todo written on the box';
 const boxMemory = 'Fixture repo memory written on the box';
 const boxFile = 'box-only.txt';
 const birth = text('ordinary source reply');
+const remember = (id: string, content: string): ScriptTurn => tool(id, { action: 'remember', scope: 'repo', category: 'convention', content,
+  justification: 'This durable convention applies to agents working in this fixture repository only.' });
+const seed = [tool('hub-todo', { action: 'todo', op: 'add', text: hubTodo }), remember('hub-memory', hubMemory), birth];
 
 function withDb<T>(file: string, run: (db: ReturnType<typeof openDb>) => T): T {
   const db = openDb(file, { fileMustExist: true });
@@ -45,6 +48,7 @@ function assertArrival(before: Buffer, after: Buffer, id: string, source: string
 }
 
 async function roundTrip(suite: Suite): Promise<void> {
+  await writeScript(suite.pi.scriptPath, { story: suite.story, scripts: { birth: seed } });
   const fixture = await relocateFixture(suite);
   const { hub, box, original, nativeStores } = fixture, id = original.sessionId;
   try {
@@ -53,8 +57,8 @@ async function roundTrip(suite: Suite): Promise<void> {
     expect(source).toEqual(original);
     const hubGitBefore = await fixture.gitState(source.cwd);
     expect(hubGitBefore).toMatchObject({ status: 'MM tracked.txt\n?? untracked.txt', staged: 'staged', working: 'working\n', untracked: 'untracked fixture\n' });
-    withDb(nativeStores.project, db => db.prepare('INSERT INTO todos(session_id,seq,text,created_at,updated_at) VALUES (?,1,?,1,1)').run(id, hubTodo));
-    withDb(nativeStores.repo, db => db.prepare("INSERT INTO memory(uuid,category,content,created_at) VALUES ('source-fixture','convention',?,1)").run(hubMemory));
+    expect(withDb(nativeStores.project, db => db.prepare('SELECT text FROM todos WHERE session_id=?').pluck().get(id))).toBe(hubTodo);
+    expect(withDb(nativeStores.repo, db => db.prepare('SELECT status FROM memory WHERE content=?').pluck().get(hubMemory))).toBe('active');
     const nativeInodes = await Promise.all(Object.values(nativeStores).map(async file => (await lstat(file, { bigint: true })).ino));
     const before = await readFile(source.file);
     await suite.evidence('R18-before.jsonl', before);
@@ -65,11 +69,10 @@ async function roundTrip(suite: Suite): Promise<void> {
       tool(`${prefix}-memory`, { action: 'control', command: 'memory', sub: 'pending', scope: 'repo' }),
     ];
     await writeScript(suite.pi.scriptPath, { story: suite.story, scripts: {
-      birth: [birth],
+      birth: seed,
       away: [...readContext('away'), bash('agent-clone', `git clone ${shellQuote(source.cwd)} .`), text('fixture machine reply')],
       reopened: [...readContext('reopened'), tool('box-todo', { action: 'todo', op: 'add', text: boxTodo }),
-        tool('box-memory', { action: 'remember', scope: 'repo', category: 'convention', content: boxMemory,
-          justification: 'This durable convention applies to agents working in this fixture repository only.' }),
+        remember('box-memory', boxMemory),
         bash('box-file', `printf '%s\\n' 'box file content' > ${boxFile}`), text('continued box reply')],
       home: [text('returned session reply')],
     } });

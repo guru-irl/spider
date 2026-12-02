@@ -18,11 +18,11 @@ import { createHomeStore } from '@spider/roam/relocate/home';
 import type { RelocateHome, RelocateId, RunningHome, SessionId, PlacementV1 } from '@spider/roam/relocate/types';
 import { readLocalIdentity } from '@spider/roam/runtime';
 import { createStorePort } from '@spider/roam/stores';
-import { assertPiProjectStore } from './relocate-assertions.js';
+import { mark, text, tool } from './child-scripts.js';
 import { associatePrivateFixtureFolder, stageRoamDestination, type FixtureStores } from './roam-destination.js';
 import { assertSocketPath, checkoutRoot, HarnessError } from '../harness/environment.js';
 import { realHcBinary, runHc, type HcResult } from '../harness/hc.js';
-import type { RpcDriver } from '../harness/pi.js';
+import { writeScript, type RpcDriver } from '../harness/pi.js';
 import { spawnOwned, type OwnedProcess } from '../harness/processes.js';
 import { identityOf } from '../harness/resources.js';
 import type { InvokeResult, Suite } from '../harness/suite.js';
@@ -232,7 +232,28 @@ export async function launchFixturePi(suite: Suite, env: Record<string, string>,
   const started = await driver.waitEvent('session_start', () => true, deadline(30_000));
   expect(started.sessionId).toBe(id);
   expect(started.sessionFile).toBe(file);
-  await assertPiProjectStore(driver.pid, stores.project);
+  const marker = 'linked-store-probe';
+  const todo = `Project proof for ${id}`, memory = `Repo proof for ${id}`;
+  await writeScript(suite.pi.scriptPath, { story: suite.story, scripts: { [marker]: [
+    tool('linked-project', { action: 'todo', op: 'add', text: todo }),
+    tool('linked-repo', { action: 'remember', scope: 'repo', category: 'convention', content: memory,
+      justification: 'Keep this example convention with the fixture repo for its future agents.' }),
+    text('Linked store probe complete'),
+  ] } });
+  await driver.prompt(mark(marker));
+  for (const callId of ['linked-project', 'linked-repo']) {
+    expect(await driver.toolResult(callId, deadline(30_000))).toMatchObject({ isError: false });
+  }
+  const catalog = openDb(join(env.SPIDER_GLOBAL_ROOT, 'spider.db'), { fileMustExist: true });
+  try {
+    expect(catalog.prepare('SELECT db_path FROM projects WHERE real_path=?').pluck().all(cwd),
+      'the packaged Pi registered the exact linked project DB').toEqual([stores.project]);
+  } finally { catalog.close(); }
+  const project = openDb(stores.project, { fileMustExist: true }), repo = openDb(stores.repo, { fileMustExist: true });
+  try {
+    expect(project.prepare('SELECT text FROM todos WHERE session_id=? AND text=?').pluck().get(id, todo)).toBe(todo);
+    expect(repo.prepare('SELECT content FROM memory WHERE content=?').pluck().get(memory)).toBe(memory);
+  } finally { project.close(); repo.close(); }
   expect(await readdir(cwd)).toEqual([]);
   return driver;
 }

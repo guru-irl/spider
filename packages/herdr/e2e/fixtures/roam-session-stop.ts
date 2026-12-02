@@ -133,7 +133,7 @@ SPIDER_E2E_FIXTURE_ROOT=${shellQuote(suite.root)} SPIDER_E2E_HC_REAL=${shellQuot
     await suite.evidence('stop-source.jsonl', sourceBytes);
     const placement = await fixture.relocate(sessionId, cores.machine);
     const { file, cwd } = await fixture.owner(box, placement.terminal, sessionId, placement);
-    const stores = fixture.stores(box);
+    const stores = fixture.stores(box), stateRoot = fixture.stateRoot(box);
     const initialBytes = await readFile(file);
     const transcript = verifyRelocatedTranscript(sourceBytes, initialBytes, sessionId, original.cwd, cwd);
     await suite.evidence('stop-relocated-transcript.json', transcript);
@@ -193,14 +193,14 @@ SPIDER_E2E_FIXTURE_ROOT=${shellQuote(suite.root)} SPIDER_E2E_HC_REAL=${shellQuot
       const processes = liveProcesses();
       const dbPath = stores.project;
       const db = openDbReadOnly(dbPath);
-      if (!db) throw new Error('The relocated checkout run database is missing');
+      if (!db) throw new Error('The linked run database is missing');
       let runs: { id: string; status: string; pid: number | null; host_pid: number | null; pid_start_time: string | null }[];
       try { runs = db.prepare('SELECT id,status,pid,host_pid,pid_start_time FROM runs WHERE session_id=? ORDER BY id').all(sessionId) as typeof runs; }
       finally { db.close(); }
       const hostedRuns: HostedRunEvidence[] = [];
       const hostedRoots = new Set<number>();
       for (const run of runs) {
-        const state = readSupervisorState(join(cwd, '.spider', 'scratch', 'sa', run.id.slice(0, 12)));
+        const state = readSupervisorState(join(stateRoot, 'scratch', 'sa', run.id.slice(0, 12)));
         if (!state || state.runId !== run.id || state.sessionId !== sessionId || state.dbPath !== dbPath ||
           state.supervisorPid !== run.host_pid || !state.supervisorStartTime || !state.childPid ||
           state.childPid !== run.pid || !state.childStartTime || state.childStartTime !== run.pid_start_time || !state.herdrTerminal) continue;
@@ -246,7 +246,7 @@ SPIDER_E2E_FIXTURE_ROOT=${shellQuote(suite.root)} SPIDER_E2E_HC_REAL=${shellQuot
         if (parent) track(row, hostedRoots.has(parent.pid) ? 'stop-subagent-descendant' : 'stop-owner-descendant');
       }
 
-      const jobRoot = join(cwd, '.spider', 'scratch', 'bg');
+      const jobRoot = join(stateRoot, 'scratch', 'bg');
       const jobEvidence: JobEvidence[] = [];
       for (const id of (await readdir(jobRoot).catch(error => {
         if (error.code === 'ENOENT') return [];

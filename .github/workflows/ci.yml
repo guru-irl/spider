@@ -236,7 +236,7 @@ jobs:
           echo "XDG_RUNTIME_DIR=" >> "$GITHUB_ENV"
 
       - name: Herdr confidence utilities (no hc, app or SSH)
-        timeout-minutes: 9
+        timeout-minutes: 6
         run: |
           mkdir -p "$PWD/.spider/scratch/e2"
           set -o pipefail

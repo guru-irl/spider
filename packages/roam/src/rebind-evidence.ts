@@ -5,10 +5,10 @@ import { localEntries } from "@spider/db-core/roam/local-state";
 import { peerRemovalKind } from "./journal";
 import { isMachineId } from "./machine-id";
 import { decodeManagedHome, readManagedHome, sameManagedHome } from "./relocate/home";
-import { object, parseCaptured, parseCheckpoint, parsePlacement, parsePlan, text } from "./relocate/journal";
-import { decodeStopMode, decodeStopProof, type Proof } from "./relocate/local-records";
+import { json, object, parseCaptured, parseCheckpoint, parseContextCapture, parsePlacement, parsePlan, readLocalArrival, text } from "./relocate/journal";
+import { decodeStopMode, decodeStopProof, localRecordRows, type Proof } from "./relocate/local-records";
 import { createSessionStopStore, hasStopProof } from "./relocate/session-stop-store";
-import type { RelocateCheckpoint, RelocateHome, RelocateId, RelocatePlan, SettledHome } from "./relocate/types";
+import type { ContextRelocatePlan, RelocateCheckpoint, RelocateHome, RelocateId, RelocatePlan, SettledHome } from "./relocate/types";
 
 /** Stable, verified snapshots of one root. The caller owns opening, coordination, and closing. */
 export interface RebindSnapshots {
@@ -285,7 +285,8 @@ function hasLocalPlacementWork(db: Db, machineId: string): boolean {
   if (pointers.length || mappings.length) return true;
 
   const placements = new Set<string>();
-  for (const { key, value } of localEntries<unknown>(db, "relocate-managed")) {
+  for (const { key, value, valid } of localRecordRows(db, "relocate-managed")) {
+    if (!valid || key === null) throw new Error("Unverified local placement record");
     const placement = parsePlacement(value);
     if (placement.sessionId !== key || placement.machineId !== machineId || placements.has(key) || !readManagedHome(db, placement.sessionId))
       throw new Error("Unverified local placement home");
@@ -324,24 +325,35 @@ function participantSettled(
       !sameManagedHome(readManagedHome(global, settled.sessionId), settled)) return false;
 
   let captured = false, installed = false;
-  let incoming: RelocatePlan | undefined;
-  for (const { action, value } of readActions(journal, operation.id)) {
+  let incoming: RelocatePlan | undefined, outgoing: ContextRelocatePlan | undefined;
+  const actions = readActions(journal, operation.id);
+  for (const { action, value } of actions) {
     switch (action) {
       case "done":
       case "relocate-checkpoint": return false;
+      case "relocate-context-source": {
+        const plan = parsePlan(value.plan);
+        if (!source || plan.version !== 1 || !matchesPlan(operation, hubMachineId, plan) ||
+            plan.source.sessionId !== settled.sessionId || plan.source.machineId !== receipt.sourceMachineId ||
+            plan.destinationPlacement.machineId !== receipt.destinationMachineId) return false;
+        outgoing = plan;
+        break;
+      }
       case "relocate-capture": {
-        const capture = parseCaptured(value.captured);
-        if (!source || capture.session.sessionId !== settled.sessionId || capture.workspace.moveId !== operation.id) return false;
+        if (!source) return false;
+        if (outgoing) parseContextCapture(value.captured, outgoing);
+        else {
+          const capture = parseCaptured(value.captured);
+          if (capture.session.sessionId !== settled.sessionId || capture.workspace.moveId !== operation.id) return false;
+        }
         captured = true;
         break;
       }
       case "relocate-incoming": {
-        const plan = parsePlan(value.plan);
-        if (plan.version === 1) return false;
-        const placement = plan.destinationPlacement;
+        const plan = parsePlan(value.plan), placement = plan.destinationPlacement;
         if (source || !matchesPlan(operation, hubMachineId, plan) || plan.source.sessionId !== settled.sessionId ||
-            plan.source.machineId !== receipt.sourceMachineId || placement.machineId !== oldMachineId ||
-            value.expectedKey !== `worktree:${placement.repoKey}:${placement.workspaceId}`) return false;
+            plan.source.machineId !== receipt.sourceMachineId || placement.machineId !== oldMachineId) return false;
+        if (plan.version !== 1 && (placement.version === 1 || value.expectedKey !== `worktree:${placement.repoKey}:${placement.workspaceId}`)) return false;
         incoming = plan;
         break;
       }
@@ -352,6 +364,12 @@ function participantSettled(
         break;
       }
     }
+  }
+  if (incoming?.version === 1 && receipt.disposition !== "undone") {
+    const arrival = { ...incoming.source, machineId: incoming.destinationPlacement.machineId, moveId: incoming.moveId,
+      destination: null, epoch: terminalEpoch, updatedAt: incoming.startedAt } as SettledHome;
+    return readLocalArrival({ read: () => actions.map(({ action, value }) => ({ action, result: json(value) })) },
+      arrival, incoming.destinationPlacement)?.finalized === true;
   }
   return receipt.disposition === "undone" || (source ? captured : installed);
 }

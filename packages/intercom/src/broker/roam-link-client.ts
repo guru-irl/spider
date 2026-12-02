@@ -2,9 +2,10 @@ import net from "node:net";
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { decodeBoxToHubLinkOperation, decodeHubLinkDelivery, INTERCOM_LINK_FEATURE,
-  label, type HubLinkDelivery, type LinkOutcome, type PinnedEndpoint, type RosterRow,
+  label, type HubLinkDelivery, type LinkLookup, type LinkDelivery, type LinkResult, type LinkOutcome, type PinnedEndpoint, type RosterRow,
 } from "../roam-link.js";
-import { V0_ASK_MAX_MS, V0_INTERCOM_BYTES, v0TextFits } from "../roam-v0.js";
+import { V0_ASK_MAX_MS, V0_INTERCOM_BYTES, V0_INTERCOM_MS, v0TextFits } from "../roam-v0.js";
+import { correlatesSubmission } from "./relay-links.js";
 import { createMessageReader, writeMessage } from "./framing.js";
 import { isPrivateBrokerHealth, privateBroker, samePrivateBroker } from "./roam-v0-client.js";
 import {
@@ -13,20 +14,25 @@ import {
 } from "./protocol.js";
 
 type ResidentFenceRequest = ({ kind: "fenceResident" } | { kind: "unfenceResident" }) & { sessionId: string; fenceId: string };
-type DeliveryRequest = { kind: "deliver"; delivery: HubLinkDelivery };
+type DeliveryRequest = { kind: "deliver"; delivery: HubLinkDelivery; relayId?: string };
+type BoxLookupRequest = { kind: "boxLookup"; lookup: LinkLookup; relayId: string };
+type LinkGenerationRequest = { kind: "linkGeneration"; hubId: string };
+type SubmitLinkRequest = { kind: "submitLink"; operation: LinkDelivery | LinkLookup; hubId: string; remainingMs: number };
 type WaitAskRequest = { kind: "waitAsk"; askId: string; asker: PinnedEndpoint; recipient: PinnedEndpoint; timeoutMs: number };
 // Inspect during preparation. Consume only once the trusted carrier is handing off the reply.
 type GrantRequest = { kind: "getReplyGrant"; askId: string; recipient: PinnedEndpoint; consume?: true };
 export type LinkAskOutcome = { kind: "no_reply" | "unknown"; id: string }
   | { kind: "replied"; id: string; replyId: string; text: string; originLabel: string };
 export type LinkReplyGrant = { asker: PinnedEndpoint; recipient: PinnedEndpoint; remainingMs: number };
-type PrivateOperation = ResidentFenceRequest | DeliveryRequest | WaitAskRequest | GrantRequest;
+type PrivateOperation = ResidentFenceRequest | DeliveryRequest | BoxLookupRequest | LinkGenerationRequest | SubmitLinkRequest | WaitAskRequest | GrantRequest;
 type PrivateHeader = { type: "roam_link"; requestId: string; deadlineMs: number };
 export type LinkBrokerFrame = DiscoveryFrame | (PrivateOperation & PrivateHeader);
 export type LinkBrokerRequest = DiscoveryRequest | (PrivateOperation & { deadlineMs?: number; expectedBrokerInstanceId?: string });
 export type LinkBrokerReply = DiscoveryReply
   | { kind: "residentFence"; sessionId: string; fenceId: string; ok: boolean }
   | { kind: "delivery"; outcome: LinkOutcome }
+  | { kind: "submitted"; result: LinkResult }
+  | { kind: "linkGeneration"; generation: string | null }
   | { kind: "askResult"; outcome: LinkAskOutcome }
   | ({ kind: "replyGrant" } & LinkReplyGrant);
 
@@ -54,9 +60,24 @@ export function parsePrivateLinkRequest(value: unknown): LinkBrokerFrame | null 
   }
   if (value.kind === "deliver") {
     try {
-      return exact(value, [...base, "delivery"]) && decodeHubLinkDelivery(value.delivery) &&
+      const routed = Object.hasOwn(value, "relayId");
+      return exact(value, [...base, "delivery", ...(routed ? ["relayId"] : [])]) && (!routed || isLinkIdentifier(value.relayId)) &&
+        decodeHubLinkDelivery(value.delivery) &&
         Buffer.byteLength(JSON.stringify(value), "utf8") + 4 <= V0_INTERCOM_BYTES ? value as LinkBrokerFrame : null;
     } catch { return null; }
+  }
+  if (value.kind === "linkGeneration") return exact(value, [...base, "hubId"]) && isLinkIdentifier(value.hubId)
+    ? value as LinkBrokerFrame : null;
+  if (value.kind === "boxLookup") {
+    return exact(value, [...base, "lookup", "relayId"]) && isLinkIdentifier(value.relayId) &&
+      decodeBoxToHubLinkOperation(value.lookup)?.kind === "lookup" ? value as LinkBrokerFrame : null;
+  }
+  if (value.kind === "submitLink") {
+    const operation = decodeBoxToHubLinkOperation(value.operation);
+    return exact(value, [...base, "operation", "hubId", "remainingMs"]) && isLinkIdentifier(value.hubId) &&
+      (operation?.kind === "deliver" || operation?.kind === "lookup") && operation.toMachineId === value.hubId &&
+      Number.isSafeInteger(value.remainingMs) && Number(value.remainingMs) > 0 && Number(value.remainingMs) <= V0_INTERCOM_MS &&
+      Buffer.byteLength(JSON.stringify(value), "utf8") + 4 <= V0_INTERCOM_BYTES ? value as LinkBrokerFrame : null;
   }
   if (value.kind === "waitAsk") {
     return exact(value, [...base, "askId", "asker", "recipient", "timeoutMs"]) && isLinkIdentifier(value.askId) &&
@@ -94,6 +115,13 @@ function privateReply(value: unknown, request: Exclude<LinkBrokerRequest, { kind
     if (decoded?.kind === "result" && decoded.for === "deliver" && decoded.outcome.id === delivery.message.id)
       return { kind: "delivery", outcome: decoded.outcome };
   }
+  if (request.kind === "linkGeneration" && value.kind === "linkGeneration" && exact(value, [...base, "generation"]) &&
+      (value.generation === null || isLinkIdentifier(value.generation))) return { kind: "linkGeneration", generation: value.generation };
+  if (request.kind === "submitLink" && value.kind === "submitted" && exact(value, [...base, "result"])) {
+    const op = request.operation, result = decodeBoxToHubLinkOperation(value.result);
+    if (result?.kind === "result" && correlatesSubmission(result, { hubId: request.hubId, generation: op.generation },
+      op.operationId, op.kind, op.kind === "deliver" ? op.message.id : null)) return { kind: "submitted", result };
+  }
   if (request.kind === "waitAsk" && value.kind === "refused" && value.code === "rate-limited" && exact(value, [...base, "code"]))
     return { kind: "refused", code: "rate-limited" };
   if (request.kind === "waitAsk" && value.kind === "askResult" && exact(value, [...base, "outcome"])) {
@@ -129,10 +157,13 @@ function checkReply(request: Exclude<LinkBrokerRequest, { kind: "ready" }>, resu
   switch (request.kind) {
     case "recheck": return result.kind === "checked" ? result : incomplete;
     case "lookup":
+    case "boxLookup": {
+      const selector = request.kind === "lookup" ? request.selector : request.lookup.selector;
       if (result.kind !== "matches" || !ordered(result.rows)) return incomplete;
-      if (!result.rows.every(row => request.selector.by === "id" ? row.sessionId === request.selector.value
-        : row.name !== undefined && row.name.toLowerCase() === request.selector.value.toLowerCase())) return incomplete;
+      if (!result.rows.every(row => selector.by === "id" ? row.sessionId === selector.value
+        : row.name !== undefined && row.name.toLowerCase() === selector.value.toLowerCase())) return incomplete;
       return result;
+    }
     case "rosterPage":
       if (result.kind !== "page" || !ordered(result.rows, request.cursor)) return incomplete;
       if (!result.complete && !result.rows.length && request.cursor !== undefined) return incomplete;
@@ -190,7 +221,10 @@ async function requestPrivateLinkBroker(agentDir: string, request: LinkBrokerReq
       socket.destroy();
       resolve(result);
     };
-    const interrupted = (): LinkBrokerReply => sent && request.kind === "deliver"
+    const interrupted = (): LinkBrokerReply => sent && request.kind === "submitLink" && request.operation.kind === "deliver"
+      ? { kind: "submitted", result: { kind: "result", for: "deliver", operationId: request.operation.operationId,
+        machineId: request.hubId, generation: request.operation.generation, outcome: { kind: "unknown", id: request.operation.message.id } } }
+      : sent && request.kind === "deliver"
       ? { kind: "delivery", outcome: { kind: "unknown", id: request.delivery.message.id } }
       : waiting && request.kind === "waitAsk" ? { kind: "askResult", outcome: { kind: "unknown", id: request.askId } }
         : unreachable;
@@ -226,6 +260,13 @@ async function requestPrivateLinkBroker(agentDir: string, request: LinkBrokerReq
         const outbound = operationFrame(request, requestId, remainingMs);
         if (!parsePrivateLinkRequest(outbound)) { finish(invalid); return; }
         sent = true;
+        if (request.kind === "submitLink") {
+          clearTimeout(timer);
+          deadline = startedAt + request.remainingMs;
+          if (deadline <= performance.now()) { sent = false; onAbort(); return; }
+          timer = setTimeout(onAbort, Math.max(1, Math.floor(deadline - performance.now())));
+          timer.unref();
+        }
         try { writeMessage(socket, outbound); } catch { onAbort(); }
         return;
       }
@@ -246,7 +287,7 @@ async function requestPrivateLinkBroker(agentDir: string, request: LinkBrokerReq
       }
       const frame = privateReply(value, request, requestId);
       if (!frame || frame.kind === "askResult" && !waiting) {
-        finish(request.kind === "deliver" || waiting ? interrupted() : invalid); return;
+        finish(request.kind === "deliver" || request.kind === "submitLink" || waiting ? interrupted() : invalid); return;
       }
       if (request.kind === "rosterPage" && request.maxBytes !== undefined &&
           Buffer.byteLength(JSON.stringify(value), "utf8") + 4 > request.maxBytes) {

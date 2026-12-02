@@ -1,3 +1,4 @@
+import { createLinkDispatcher } from "./intercom";
 import { execFile } from "node:child_process";
 import { join } from "node:path";
 import { openDb, openDbReadOnly, type Db } from "@spider/db-core";
@@ -419,17 +420,25 @@ export async function startV0Hub(root: string, overrides: V0RuntimeOverrides = {
 async function startLockedV0Hub(root: string, overrides: V0RuntimeOverrides): Promise<RunningV0Hub> {
   const runtime=createV0Runtime(root,{...overrides,liveHub:true});
   let intercomLinks: ManagedIntercomLinks | null = null;
+  let dispatcher: ReturnType<typeof createLinkDispatcher> | undefined;
   try {
     if(runtime.options.config.role!=="hub" || runtime.options.config.machineId!==runtime.options.config.hubMachineId)throw new Error("mac-required");
     // Intercom is optional. A bad core selection cannot stop local roaming control.
     const startLinks = overrides.startIntercomLinks ?? (overrides.openCore ? undefined : startManagedIntercomLinks);
     if (startLinks) {
       const hubId = runtime.options.config.machineId;
-      try { intercomLinks = startLinks(root, hubId, runtime.options.clock); }
+      try {
+        intercomLinks = startLinks(root, hubId, runtime.options.clock, (origin, operation, signal) => dispatcher?.forward(origin, operation, signal) ?? Promise.reject(new Error("Intercom dispatcher is unavailable")));
+        if (intercomLinks.exec && intercomLinks.retireLink) dispatcher = createLinkDispatcher(root, {
+          currentLink: intercomLinks.currentLink, checkCurrent: intercomLinks.checkCurrent,
+          retireLink: intercomLinks.retireLink, exec: intercomLinks.exec,
+        });
+      }
       catch { /* Local roaming control remains available. */ }
       observeLinkManagerStartup(root, hubId, intercomLinks !== null);
     }
-    const services = { ...runtime.services, intercomLinks };
+    const services = { ...runtime.services, intercomLinks, intercomDispatch: dispatcher?.local,
+      intercomGeneration: (machineId: string) => intercomLinks?.currentLink(machineId)?.generation ?? null };
     const socket=await serveV0Control(root,services);
     let cancelConfigCheck: (() => void) | undefined;
     let enabled: boolean | undefined;

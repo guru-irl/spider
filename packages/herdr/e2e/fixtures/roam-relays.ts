@@ -230,7 +230,8 @@ export async function startFixtureBroker(suite: Suite, env: Record<string, strin
 
 export async function launchFixturePi(suite: Suite, env: Record<string, string>, cwd: string, file: string,
   name: string, id: string, label: string, sessions: RpcDriver[], stores: FixtureStores): Promise<RpcDriver> {
-  const driver = await suite.launchPi({ mode: 'rpc', cwd, args: ['--session', file, '--name', name], extraEnv: env, label });
+  const launchEnv = { ...env, GIT_CEILING_DIRECTORIES: suite.root };
+  const driver = await suite.launchPi({ mode: 'rpc', cwd, args: ['--session', file, '--name', name], extraEnv: launchEnv, label });
   if (driver.mode !== 'rpc') throw new Error('RPC driver required');
   sessions.push(driver);
   const started = await driver.waitEvent('session_start', () => true, deadline(30_000));

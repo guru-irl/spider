@@ -35,10 +35,10 @@ function toolResult(events: ObservedEvent[], callId: string): unknown {
   return event?.result;
 }
 
-function assertArrival(before: Buffer, after: Buffer, id: string, source: string, dest: string, machine: string,
+function assertArrival(before: Buffer, after: Buffer, id: string, source: string, dest: string,
   home: NonNullable<ReturnType<RelocateFixture['home']>>, box: boolean) {
   const evidence = verifyRelocatedTranscript(before, after, id, source, dest);
-  const content = `Moved to ${machine} in ${dest}. Only the session and Spider context moved. Workspace files stayed on the previous machine.` +
+  const content = `Moved to ${home.machine_id} in ${dest}. Only the session and Spider context moved. Workspace files stayed on the previous machine.` +
     (box ? ' See the box agent instructions before setting up the workspace.' : '');
   // Check both legs even on a base without arrival-note finalization.
   expect.soft(evidence.arrivalNotes, `one arrival note at epoch ${home.epoch}`).toEqual([
@@ -95,7 +95,7 @@ async function roundTrip(suite: Suite): Promise<void> {
     expect(stores.repo).not.toBe(nativeStores.repo);
     const arrived = await readFile(away.file);
     await suite.evidence('R18-away.jsonl', arrived);
-    const outwardTranscript = assertArrival(before, arrived, id, source.cwd, away.cwd, suite.cores!.machine, awayHome, true);
+    const outwardTranscript = assertArrival(before, arrived, id, source.cwd, away.cwd, awayHome, true);
 
     const assertContext = (events: ObservedEvent[], prefix: string) => {
       expect(JSON.stringify(toolResult(events, `${prefix}-todo`))).toContain(hubTodo);
@@ -146,7 +146,7 @@ async function roundTrip(suite: Suite): Promise<void> {
     expect(withDb(nativeStores.repo, db => db.prepare('SELECT status FROM memory WHERE content=?').pluck().get(boxMemory))).toBe('staged');
     const homeBytes = await readFile(returned.file);
     await suite.evidence('R18-return.jsonl', homeBytes);
-    const returnTranscript = assertArrival(afterAway, homeBytes, id, away.cwd, returned.cwd, 'mac', finalHome, false);
+    const returnTranscript = assertArrival(afterAway, homeBytes, id, away.cwd, returned.cwd, finalHome, false);
     await fixture.turn(hub, returned, 'home', 'returned session reply');
     const afterHomeTurn = await readFile(returned.file);
     expect(afterHomeTurn.length).toBeGreaterThan(homeBytes.length);

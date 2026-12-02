@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { buildEnvironment, checkoutRoot, createFencedDirectories, createFixtureRoot } from '../environment.js';
 import { openLedger, cleanupLedger, type LedgerHandle } from '../resources.js';
 import { stagePackedBuild } from '../pack.js';
-import { preparePi, launchPi, createGateServer, writeScript, type PiEnvironment, type RpcDriver, type OneShotDriver } from '../pi.js';
+import { preparePi, launchPi, createGateServer, writeScript, after, type PiEnvironment, type RpcDriver, type OneShotDriver } from '../pi.js';
 import { jsonLines } from '../processes.js';
 import { createSuite } from '../suite.js';
 import { storyId } from '../scenario.js';
@@ -83,9 +83,9 @@ describe('scripted provider', () => {
     const driver = await launchPi(pi, ledger, { mode: 'rpc', cwd: join(root, 'proj') }) as RpcDriver;
     try {
       for (const [prompt, pattern] of [[`${marker('nope')} x`, /unknown marker nope/], [`${marker('boom')} x`, /scripted provider failure/], ['no marker here', /script boom exhausted after 1 turns/]] as const) {
-        const before = Date.now();
+        const from = await driver.mark();
         await driver.prompt(prompt, deadline(60_000));
-        const end = await driver.waitEvent('message_end', e => e.role === 'assistant' && e.at >= before, deadline(5_000));
+        const end = await driver.waitEvent('message_end', e => e.role === 'assistant' && after(e, from), deadline(5_000));
         expect(end.stopReason).toBe('error'); expect(String(end.errorMessage)).toMatch(pattern);
       }
     } finally { await driver.close(); }
@@ -100,30 +100,30 @@ describe('scripted provider', () => {
     const driver = await launchPi(pi, ledger, { mode: 'rpc', cwd: join(root, 'proj') }) as RpcDriver;
     try {
       await driver.waitEvent('session_start', () => true, deadline(60_000));
-      let before = Date.now();
+      let from = await driver.mark();
       await driver.rpc({ type: 'prompt', message: `${marker('gated')} wait` });
       const ready = await gates.ready('g1', deadline(30_000));
       expect(ready).toMatchObject({ story: STORY, gate: 'g1', marker: 'gated', pid: driver.pid });
-      expect((await driver.events()).some(e => e.type === 'message_end' && e.role === 'assistant' && e.at >= before)).toBe(false);
+      expect((await driver.events()).some(e => e.type === 'message_end' && e.role === 'assistant' && after(e, from))).toBe(false);
       gates.release('g1');
       expect(() => gates.release('g1')).toThrow(/gate-already-released/);
-      const released = await driver.waitEvent('message_end', e => e.role === 'assistant' && e.at >= before, deadline(10_000));
+      const released = await driver.waitEvent('message_end', e => e.role === 'assistant' && after(e, from), deadline(10_000));
       expect(released).toMatchObject({ stopReason: 'stop', content: [{ type: 'text', text: 'released text' }] });
-      await driver.waitEvent('agent_settled', e => e.at >= before, deadline(10_000));
+      await driver.waitEvent('agent_settled', e => after(e, from), deadline(10_000));
 
-      before = Date.now();
+      from = await driver.mark();
       await driver.rpc({ type: 'prompt', message: `${marker('gated')} again` });
       await gates.ready('g1', deadline(30_000));
       gates.abort('g1');
-      const aborted = await driver.waitEvent('message_end', e => e.role === 'assistant' && e.at >= before, deadline(10_000));
+      const aborted = await driver.waitEvent('message_end', e => e.role === 'assistant' && after(e, from), deadline(10_000));
       expect(aborted.stopReason).toBe('error'); expect(String(aborted.errorMessage)).toMatch(/gate-aborted/);
-      await driver.waitEvent('agent_settled', e => e.at >= before, deadline(10_000));
+      await driver.waitEvent('agent_settled', e => after(e, from), deadline(10_000));
 
-      before = Date.now();
+      from = await driver.mark();
       await driver.rpc({ type: 'prompt', message: `${marker('gated')} malformed` });
       await gates.ready('g1', deadline(30_000));
       gates.sendRaw('g1', '{not json\n');
-      const malformed = await driver.waitEvent('message_end', e => e.role === 'assistant' && e.at >= before, deadline(10_000));
+      const malformed = await driver.waitEvent('message_end', e => e.role === 'assistant' && after(e, from), deadline(10_000));
       expect(malformed.stopReason).toBe('error'); expect(String(malformed.errorMessage)).toMatch(/gate-malformed/);
       expect(() => gates.release('missing')).toThrow(/gate-not-ready/);
     } finally { await driver.close(); await gates.close(); }
@@ -134,9 +134,9 @@ describe('scripted provider', () => {
     const gates = await createGateServer(pi.gateSocket, STORY);
     const driver = await launchPi(pi, ledger, { mode: 'rpc', cwd: join(root, 'proj') }) as RpcDriver;
     try {
-      const before = Date.now();
+      const from = await driver.mark();
       await driver.rpc({ type: 'prompt', message: `${marker('gated')} wrong story` });
-      const end = await driver.waitEvent('message_end', e => e.role === 'assistant' && e.at >= before, deadline(60_000));
+      const end = await driver.waitEvent('message_end', e => e.role === 'assistant' && after(e, from), deadline(60_000));
       expect(end.stopReason).toBe('error'); expect(String(end.errorMessage)).toMatch(/gate-aborted/);
       expect(gates.errors()).toEqual(['ready from story H-other']);
     } finally { await driver.close(); await gates.close(); await writeScript(pi.scriptPath, script); }
@@ -237,9 +237,9 @@ describe('interactive pi in a real hc terminal', () => {
       await expect.poll(() => tui.draft(), { timeout: 20_000 }).toBe('dra\u00e9ft');
       await tui.key('\u0015');
       await expect.poll(() => tui.draft(), { timeout: 20_000 }).toBe('');
-      const before = Date.now();
+      const from = await tui.mark();
       await tui.prompt(`${marker('hello')} from the keyboard`);
-      const reply = await tui.waitEvent('message_end', e => e.role === 'assistant' && e.at >= before, deadline(60_000));
+      const reply = await tui.waitEvent('message_end', e => e.role === 'assistant' && after(e, from), deadline(60_000));
       expect(reply.content).toEqual([{ type: 'text', text: 'tui hello' }]);
       await suite.evidence('tui-raw.log', await tui.rawOutput());
       await tui.close();

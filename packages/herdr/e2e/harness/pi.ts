@@ -134,11 +134,17 @@ export async function createGateServer(path: string, story: string): Promise<Gat
 }
 
 // ---------------------------------------------------------------- observations
-export interface ObservedEvent { at: number; pid: number; type: string; [key: string]: unknown }
+/** The observer numbers one pi process's records from 1 in `seq`. Order that process's events with `after`; `at` is
+ * wall-clock milliseconds, so events on both sides of a phase boundary can share it. */
+export interface ObservedEvent { at: number; seq?: number; pid: number; type: string; [key: string]: unknown }
+/** Whether this pi process recorded the event after `mark` (from `PiObservations.mark`). */
+export const after = (event: ObservedEvent, mark: number): boolean => typeof event.seq === 'number' && event.seq > mark;
 export interface PiObservations {
   waitEvent(type: string, predicate: (event: ObservedEvent) => boolean, deadline: Deadline): Promise<ObservedEvent>;
   toolResult(callId: string, deadline: Deadline): Promise<ObservedEvent>;
   events(): Promise<ObservedEvent[]>;
+  /** The newest record's `seq` for this pi, or 0 before its first record. Later events have `seq > mark`. */
+  mark(): Promise<number>;
   close(): Promise<void>;
 }
 export async function readObserved(directory: string, pid?: number): Promise<ObservedEvent[]> {
@@ -151,7 +157,7 @@ export async function readObserved(directory: string, pid?: number): Promise<Obs
   return out.sort((a, b) => a.at - b.at);
 }
 /** Observations for one pi process (by PID) read from the observer's log, watched with a bounded reconcile. */
-export function observe(directory: string, pid: () => number | undefined): Pick<PiObservations, 'waitEvent' | 'toolResult' | 'events'> {
+export function observe(directory: string, pid: () => number | undefined): Pick<PiObservations, 'waitEvent' | 'toolResult' | 'events' | 'mark'> {
   const events = async () => { const p = pid(); return p === undefined ? [] : readObserved(directory, p); };
   const waitEvent: PiObservations['waitEvent'] = async (type, predicate, limit) => {
     const found = await waitFor(`pi event ${type}`, events, list => list.some(e => e.type === type && predicate(e)), limit, {
@@ -159,7 +165,15 @@ export function observe(directory: string, pid: () => number | undefined): Pick<
     });
     return found.find(e => e.type === type && predicate(e))!;
   };
-  return { events, waitEvent, toolResult: (callId, limit) => waitEvent('tool_execution_end', e => e.toolCallId === callId, limit) };
+  const mark = async () => {
+    let top = 0;
+    for (const event of await events()) {
+      if (typeof event.seq !== 'number') throw new HarnessError('observer-unsequenced', `pi observer record ${event.type} has no seq`);
+      top = Math.max(top, event.seq);
+    }
+    return top;
+  };
+  return { events, waitEvent, mark, toolResult: (callId, limit) => waitEvent('tool_execution_end', e => e.toolCallId === callId, limit) };
 }
 
 // ---------------------------------------------------------------- drivers
@@ -214,10 +228,10 @@ function rpcDriver(proc: OwnedProcess, common: Omit<Common, 'close'>): RpcDriver
   return {
     ...common, mode: 'rpc', rpc, records: () => records,
     async prompt(text, limit = makeDeadline(60_000)) {
-      const before = Date.now();
+      const from = await common.mark(), before = Date.now();
       const response = await rpc({ type: 'prompt', message: text }, limit);
-      if ((response.data as { disposition?: string } | undefined)?.disposition === 'handled') return { at: before, pid: common.pid, type: 'handled' };
-      return common.waitEvent('agent_settled', e => e.at >= before, limit);
+      if ((response.data as { disposition?: string } | undefined)?.disposition === 'handled') return { at: before, seq: from, pid: common.pid, type: 'handled' };
+      return common.waitEvent('agent_settled', e => after(e, from), limit);
     },
     async close() {
       if (proc.child.exitCode === null && proc.child.signalCode === null) {

@@ -6,7 +6,9 @@ import { join } from 'node:path';
 import { unlinkSync } from 'node:fs';
 import { createServer, Socket } from 'node:net';
 import { createFixtureRoot } from '../environment.js';
-import { launchPi, readObserved } from '../pi.js';
+import { after, launchPi, observe, readObserved } from '../pi.js';
+import { deadline } from '../wait.js';
+import observer from '../../fixtures/pi-observer.js';
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -44,6 +46,46 @@ describe('observer record framing', () => {
     const root = await fixture();
     await writeFile(join(root, '123.jsonl'), '{"at":1,"pid":123,"type":"ready"}\nnot json\n');
     await expect(readObserved(root, 123)).rejects.toThrow(SyntaxError);
+  });
+});
+
+describe('observation order', () => {
+  const lines = (...records: object[]) => records.map(record => JSON.stringify(record) + '\n').join('');
+
+  it('numbers each record the observer writes', async () => {
+    const root = await fixture();
+    const handlers = new Map<string, (event: unknown, ctx: unknown) => void>();
+    vi.stubEnv('SPIDER_E2E_OBSERVER_DIR', root);
+    try { observer({ on: (name: string, handler: (event: unknown, ctx: unknown) => void) => handlers.set(name, handler) } as never); } finally { vi.unstubAllEnvs(); }
+    handlers.get('message_end')!({ message: { role: 'assistant', stopReason: 'stop', content: [] } }, {});
+    handlers.get('agent_end')!({}, {});
+    expect((await readObserved(root, process.pid)).map(e => [e.type, e.seq])).toEqual([['message_end', 1], ['agent_end', 2]]);
+    expect(await observe(root, () => process.pid).mark()).toBe(2);
+  });
+
+  it('a mark excludes an earlier event from the same millisecond', async () => {
+    const root = await fixture(), file = join(root, '123.jsonl');
+    await writeFile(file, lines(
+      { at: 5, seq: 1, pid: 123, type: 'message_end', errorMessage: 'previous turn' },
+      { at: 5, seq: 2, pid: 123, type: 'agent_settled' },
+    ));
+    const observed = observe(root, () => 123), from = await observed.mark();
+    expect(from).toBe(2);
+    await appendFile(file, lines({ at: 5, seq: 3, pid: 123, type: 'message_end', errorMessage: 'this turn' }));
+    expect((await observed.waitEvent('message_end', e => after(e, from), deadline(5_000))).errorMessage).toBe('this turn');
+    // The timestamp boundary this replaces would take the previous turn's event.
+    expect((await observed.events()).find(e => e.type === 'message_end' && e.at >= 5)?.errorMessage).toBe('previous turn');
+    // A mark taken right after a message_end excludes that event too.
+    const next = await observed.mark();
+    await appendFile(file, lines({ at: 5, seq: 4, pid: 123, type: 'message_end', errorMessage: 'next turn' }));
+    expect((await observed.waitEvent('message_end', e => after(e, next), deadline(5_000))).errorMessage).toBe('next turn');
+  });
+
+  it('marks 0 before the first record and refuses a record without seq', async () => {
+    const root = await fixture();
+    expect(await observe(root, () => 123).mark()).toBe(0);
+    await writeFile(join(root, '123.jsonl'), lines({ at: 1, pid: 123, type: 'ready' }));
+    await expect(observe(root, () => 123).mark()).rejects.toThrow(/no seq/);
   });
 });
 

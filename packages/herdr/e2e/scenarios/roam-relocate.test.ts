@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { lstat, readFile, readdir } from 'node:fs/promises';
+import { lstat, readFile, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { expect } from 'vitest';
 import { openDb, openDbReadOnly } from '@spider/db-core';
@@ -9,6 +9,7 @@ import { verifyRelocatedTranscript } from '../fixtures/relocate-transcript.js';
 import { assertDistinctInodes, assertPiProjectStore, assertRelocatedCopy, waitForReplicatedHome } from '../fixtures/relocate-assertions.js';
 import { deadline } from '../harness/wait.js';
 import { text, tool } from '../fixtures/child-scripts.js';
+import { shellQuote } from '../fixtures/payloads/index.js';
 import type { ScriptTurn } from '../fixtures/scripted-provider.js';
 import { writeScript, type ObservedEvent } from '../harness/pi.js';
 import { registerScenarios, storyId, type ScenarioDefinition } from '../harness/scenario.js';
@@ -64,9 +65,26 @@ function assertArrival(before: Buffer, after: Buffer, id: string, source: string
   return evidence;
 }
 
+async function startR18Fixture(suite: Suite, dirtySource: boolean): Promise<RelocateFixture> {
+  const hub = suite.ledger.read().cores.find(core => core.side === 'local');
+  if (!hub || !suite.cores) throw new Error('R18 requires the pinned Linux fixture core');
+  // The client still checks the real server and machine identity on every remote call.
+  // Keep the recorder on launches and transfers, not the repeated read-only probes.
+  const hubCoreWrapper = suite.ownPath(join(suite.root, 'bin', 'relocate-hc'));
+  await writeFile(hubCoreWrapper, `#!/bin/sh
+if [ "$#" -eq 3 ] && [ "$3" = --json ]; then
+  case "$1/$2" in
+    server/status|machine/ls) exec ${shellQuote(hub.hcBinary)} "$@" ;;
+  esac
+fi
+exec ${shellQuote(suite.cores.wrapper)} "$@"
+`, { mode: 0o700, flag: 'wx' });
+  return relocateFixture(suite, { hubCoreWrapper, dirtySource });
+}
+
 async function roundTrip(suite: Suite): Promise<void> {
   const setupAt = performance.now();
-  const fixture = await relocateFixture(suite);
+  const fixture = await startR18Fixture(suite, true);
   const { hub, box, original, nativeStores } = fixture, id = original.sessionId;
   try {
     expect(fixture.home()).toBeNull();
@@ -79,7 +97,6 @@ async function roundTrip(suite: Suite): Promise<void> {
     const nativeInodes = await Promise.all(Object.values(nativeStores).map(async file => (await lstat(file, { bigint: true })).ino));
     const before = await readFile(source.file);
     await suite.evidence('R18-before.jsonl', before);
-    const shellQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
     const exec = (callId: string, code: string): ScriptTurn => tool(callId, { action: 'exec', language: 'shell', code });
     const readContext = (prefix: string): ScriptTurn[] => [
       tool(`${prefix}-todo`, { action: 'todo', op: 'list' }),
@@ -183,7 +200,7 @@ async function roundTrip(suite: Suite): Promise<void> {
 
 async function immediateReturn(suite: Suite): Promise<void> {
   const setupAt = performance.now();
-  const fixture = await relocateFixture(suite, { dirtySource: false });
+  const fixture = await startR18Fixture(suite, false);
   const { hub, box, original } = fixture, id = original.sessionId;
   try {
     reportPhase(suite, 'setup', setupAt);

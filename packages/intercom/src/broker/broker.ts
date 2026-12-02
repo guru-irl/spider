@@ -1173,6 +1173,7 @@ class IntercomBroker {
         ...(delivery.delivery === "ask" ? { expectsReply: true, remainingMs: delivery.timeoutMs, linkAsk: true } : {}),
         brokerReceivedAt: Date.now(), brokerDeliveredAt: Date.now(),
       } });
+      recordLinkTiming(id, "accepted");
       if (delivery.delivery === "ask") this.linkReplyGrants.set(id, {
         originMachineId: from.machineId, asker: from, recipient: delivery.target, generation: delivery.generation, local: target, deadline: now + delivery.timeoutMs,
       });

@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { claimMoveFolder, verifyNativeReturn, type MoveTargetRequest } from '../relocate/folder-registry.js';
+import { MoveRefusal } from '../relocate/logical-path.js';
 import type { MovePolicyV1 } from '../relocate/move-policy.js';
 import type { RelocateId, SessionId } from '../relocate/types.js';
 
@@ -85,13 +86,14 @@ vi.mock('node:fs/promises', async importOriginal => {
     rmdir: (path: Parameters<typeof real.rmdir>[0]) => real.rmdir(translate(path)),
     mkdir: async (path: any, ...args: any[]) => {
       const p = translate(path);
-      if (typeof path === 'string' && /^\/proc\/self\/fd\/\d+\/[^/]+$/.test(path) && ['compete', 'compete-content', 'before', 'after'].includes(fake.fault)) {
+      if (typeof path === 'string' && /^\/proc\/self\/fd\/\d+\/[^/]+$/.test(path) && ['compete', 'compete-content', 'before', 'after', 'mkdir-no-space'].includes(fake.fault)) {
         const fault = fake.fault; fake.fault = '';
         if (fault === 'compete' || fault === 'compete-content' || fault === 'after') {
           await real.mkdir(p, { mode: 0o700 });
           if (fault !== 'compete') await real.writeFile(join(p, 'foreign'), 'keep');
         }
-        throw Object.assign(new Error('simulated create race'), { code: fault.startsWith('compete') ? 'EEXIST' : 'EIO' });
+        const code = fault.startsWith('compete') ? 'EEXIST' : fault === 'mkdir-no-space' ? 'ENOSPC' : 'EIO';
+        throw Object.assign(new Error('simulated mkdir failure'), { code });
       }
       const result = await (real.mkdir as any)(p, ...args);
       if (typeof path === 'string' && /^\/proc\/self\/fd\/\d+\/[^/]+$/.test(path)) {
@@ -165,7 +167,10 @@ it('serializes same and different store claims and reuses a proved folder', asyn
   expect(a).toEqual(b); expect(readdirSync(f.leaf)).toEqual([]);
   expect(statSync(f.leaf).mode & 0o7777).toBe(0o700);
   expect(statSync(f.leaf).uid).toBe(process.getuid!());
-  await expect(claimMoveFolder({ ...f.input, request: { ...f.input.request, stores: ['worktree:other:worktree', 'repo:other'] } })).rejects.toMatchObject({ code: 'store-link-conflict' });
+  await expect(claimMoveFolder({ ...f.input, request: { ...f.input.request, stores: ['worktree:other:worktree', 'repo:other'] } })).rejects.toMatchObject({
+    code: 'store-link-conflict',
+    message: `The folder ${f.leaf} on box is linked to different stores. No workspace files were changed.`,
+  });
   expect(await claimMoveFolder(f.input)).toEqual(a);
 });
 it('serializes competing claims with different store keys', async () => {
@@ -222,7 +227,10 @@ it('refuses a setgid parent before reserving or creating its leaf', async () => 
 });
 it('refuses a parent owned by another user', async () => {
   const f = fixture(); fake.fault = 'foreign-parent-owner';
-  await expect(claimMoveFolder(f.input)).rejects.toMatchObject({ code: 'destination-parent-foreign' });
+  await expect(claimMoveFolder(f.input)).rejects.toMatchObject({
+    code: 'destination-parent-foreign',
+    message: `The folder ${f.parent} on box belongs to someone else. No workspace files were changed.`,
+  });
   expect(readdirSync(f.parent)).toEqual([]);
   expect(() => lstatSync(f.record)).toThrow(code('ENOENT'));
 });
@@ -243,9 +251,22 @@ it('does not fall back when a more specific approved parent is unpinned', async 
   await expect(claimMoveFolder(input)).rejects.toMatchObject({ code: 'destination-parent-missing' });
   expect(readdirSync(nested)).toEqual([]);
 });
+it.each([
+  { fault: 'before', systemCode: 'EIO' },
+  { fault: 'mkdir-no-space', systemCode: 'ENOSPC' },
+])('preserves $systemCode in a typed mkdir refusal', async ({ fault, systemCode }) => {
+  const f = fixture(); fake.fault = fault;
+  const result = claimMoveFolder(f.input);
+  await expect(result).rejects.toBeInstanceOf(MoveRefusal);
+  await expect(result).rejects.toMatchObject({
+    code: 'destination-folder-create-failed', systemCode,
+    message: expect.stringContaining(systemCode),
+  });
+  expect(readdirSync(f.parent)).toEqual([]);
+});
 it('reclaims an absent reservation for different stores', async () => {
   const f = fixture(); fake.fault = 'before';
-  await expect(claimMoveFolder(f.input)).rejects.toMatchObject({ code: 'EIO' });
+  await expect(claimMoveFolder(f.input)).rejects.toMatchObject({ code: 'destination-folder-create-failed', systemCode: 'EIO' });
   expect(JSON.parse(readFileSync(f.record, 'utf8')).state).toBe('reserved');
   expect(readdirSync(f.parent)).toEqual([]);
 
@@ -266,7 +287,8 @@ it('retires an absent proven folder when different stores claim the path', async
   expect(record.retired).toEqual([expect.objectContaining({ state: 'retired', dev: first.dev, ino: first.ino, stores: f.input.request.stores })]);
 });
 it('refuses an unproved or replaced directory without changing it', async () => {
-  const f = fixture(); fake.fault = 'after'; await expect(claimMoveFolder(f.input)).rejects.toThrow();
+  const f = fixture(); fake.fault = 'after';
+  await expect(claimMoveFolder(f.input)).rejects.toMatchObject({ code: 'destination-folder-create-failed', systemCode: 'EIO' });
   await expect(claimMoveFolder(f.input)).rejects.toMatchObject({ code: 'destination-folder-exists' });
   expect(readdirSync(f.leaf)).toEqual(['foreign']);
   rmSync(f.leaf, { recursive: true }); await claimMoveFolder(f.input);
@@ -360,19 +382,50 @@ it.each([{ state: 'new', proven: false }, { state: 'proven', proven: true }])('r
   expect(readdirSync(f.leaf)).toEqual([]); expect(readdirSync(f.leaf + '-old')).toEqual([]);
   expect(statSync(f.leaf).ino).not.toBe(statSync(f.leaf + '-old').ino);
 });
-it('refuses foreign, similar, protected, deep and unpinned paths', async () => {
+it('names the existing lookalike in the folder refusal', async () => {
   const f = fixture(); mkdirSync(join(f.parent, 'Fixture'));
-  await expect(claimMoveFolder(f.input)).rejects.toMatchObject({ code: 'destination-folder-similar' });
-  rmSync(join(f.parent, 'Fixture'), { recursive: true }); mkdirSync(f.leaf);
-  await expect(claimMoveFolder(f.input)).rejects.toMatchObject({ code: 'destination-folder-exists' });
-  rmSync(f.leaf, { recursive: true });
-  await expect(claimMoveFolder({ ...f.input, policy: { ...f.input.policy, protectedEntries: [f.leaf] } })).rejects.toThrow();
-  await expect(claimMoveFolder({ ...f.input, request: { ...f.input.request, logicalPath: ['src', 'fixture', 'nested'] } })).rejects.toMatchObject({ code: 'destination-parent-missing' });
-  await expect(claimMoveFolder({ ...f.input, policy: { ...f.input.policy, approvedParents: [{ ...f.input.policy.approvedParents[0], ino: '1' }] } })).rejects.toMatchObject({ code: 'destination-parent-missing' });
+  await expect(claimMoveFolder(f.input)).rejects.toMatchObject({ code: 'destination-folder-similar', message: expect.stringContaining('Fixture') });
+});
+it('explains why an existing folder cannot be reused', async () => {
+  const f = fixture(); mkdirSync(f.leaf);
+  await expect(claimMoveFolder(f.input)).rejects.toMatchObject({
+    code: 'destination-folder-exists',
+    message: `The folder ${f.leaf} on box already exists and Roam cannot prove it created the folder. No workspace files were changed.`,
+  });
+});
+it('refuses even a missing folder when the policy protects it', async () => {
+  const f = fixture();
+  await expect(claimMoveFolder({ ...f.input, policy: { ...f.input.policy, protectedEntries: [f.leaf] } })).rejects.toMatchObject({
+    code: 'destination-folder-exists', message: expect.stringContaining('protected by the local move policy'),
+  });
+  expect(readdirSync(f.parent)).toEqual([]);
+});
+it('names the path that exceeds the allowed depth', async () => {
+  const f = fixture();
+  await expect(claimMoveFolder({ ...f.input, request: { ...f.input.request, logicalPath: ['src', 'fixture', 'nested'] } })).rejects.toMatchObject({
+    code: 'destination-parent-missing',
+    message: `The folder ${join(f.leaf, 'nested')} on box exceeds the allowed depth. No workspace files were changed.`,
+  });
+});
+it('names the missing approved parent and how to retry', async () => {
+  const f = fixture(); rmSync(f.parent, { recursive: true });
+  await expect(claimMoveFolder(f.input)).rejects.toMatchObject({
+    code: 'destination-parent-missing',
+    message: `The folder ${f.parent} does not exist on box. Ask the box owner to create or approve it, then retry. No workspace files were changed.`,
+  });
+});
+it('reports an unsafe move policy directory as a policy refusal', async () => {
+  const f = fixture(); chmodSync(join(f.input.root, 'roam'), 0o770);
+  await expect(claimMoveFolder(f.input)).rejects.toMatchObject({
+    code: 'destination-policy-missing', message: 'The local move policy is missing, unsafe, or unapproved.',
+  });
+  expect(readdirSync(f.parent)).toEqual([]);
 });
 it('refuses required overrides before creating an ordinary folder', async () => {
   const f = fixture();
-  await expect(claimMoveFolder({ ...f.input, policy: { ...f.input.policy, requireOverride: [{ repoKey: 'repo' }] } })).rejects.toMatchObject({ code: 'destination-override-required' });
+  await expect(claimMoveFolder({ ...f.input, policy: { ...f.input.policy, requireOverride: [{ repoKey: 'repo' }] } })).rejects.toMatchObject({
+    code: 'destination-override-required', message: expect.stringContaining('requires an approved folder override'),
+  });
   expect(readdirSync(f.parent)).toEqual([]);
 });
 it('refuses a symlink substituted for the approved parent', async () => {
@@ -385,6 +438,11 @@ it('rejects a missing or replaced native return folder', () => {
   const origin = { machineId: 'hub', folder: { path: f.parent, dev: String(st.dev), ino: String(st.ino) }, file: 'session' };
   expect(verifyNativeReturn(origin)).toEqual(origin.folder);
   renameSync(f.parent, f.parent + '-old'); mkdirSync(f.parent);
-  expect(() => verifyNativeReturn(origin)).toThrow(code('return-folder-missing'));
-  rmSync(f.parent, { recursive: true }); expect(() => verifyNativeReturn(origin)).toThrow(code('return-folder-missing'));
+  const refused = expect.objectContaining({
+    code: 'return-folder-missing',
+    message: `The original folder ${f.parent} on hub is missing or no longer matches. No workspace files were changed.`,
+  });
+  expect(() => verifyNativeReturn(origin)).toThrow(refused);
+  rmSync(f.parent, { recursive: true });
+  expect(() => verifyNativeReturn(origin)).toThrow(refused);
 });

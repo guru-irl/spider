@@ -68,12 +68,12 @@ describe('move policy', () => {
     const f = fixture(); const run = vi.fn(async () => 'written');
     vi.useFakeTimers(); vi.setSystemTime(new Date('2026-12-01T00:30:00Z'));
     const blocked = { ...f.policy, blockedWindows: [{ days: [1], start: '23:00', end: '01:00', offset: '+00:00' }] };
-    await expect(withPolicyWrite(blocked, 0n, f.home, run)).rejects.toThrow();
+    await expect(withPolicyWrite(blocked, 0n, f.home, run)).rejects.toThrow(code('destination-window-blocked'));
     expect(run).not.toHaveBeenCalled();
     vi.useRealTimers();
     const fs = statfsSync(f.home, { bigint: true }); const available = fs.bavail * fs.bsize;
-    await expect(withPolicyWrite(f.policy, available + 1n, f.home, run)).rejects.toThrow();
-    await expect(withPolicyWrite({ ...f.policy, installLock: join(f.home, 'missing.lock') }, 0n, f.home, run)).rejects.toThrow();
+    await expect(withPolicyWrite(f.policy, available + 1n, f.home, run)).rejects.toThrow(code('destination-space-low'));
+    await expect(withPolicyWrite({ ...f.policy, installLock: join(f.home, 'missing.lock') }, 0n, f.home, run)).rejects.toThrow(code('destination-install-locked'));
     expect(run).not.toHaveBeenCalled();
     vi.mocked(statfsSync).mockReturnValueOnce({ bavail: 100n, bsize: 1n } as ReturnType<typeof statfsSync>);
     await expect(withPolicyWrite({ ...f.policy, freeBytesFloor: 80 }, 20n, f.home, run)).resolves.toBe('written');
@@ -86,7 +86,7 @@ describe('move policy', () => {
     const f = fixture(); const run = vi.fn(async () => 'ok');
     const policy = { ...f.policy, blockedWindows: [{ days: [1], start: '23:00', end: '01:00', offset: '+02:00' }] };
     vi.useFakeTimers(); vi.setSystemTime(new Date('2026-11-30T21:00:00Z'));
-    await expect(withPolicyWrite(policy, 0n, f.home, run)).rejects.toThrow();
+    await expect(withPolicyWrite(policy, 0n, f.home, run)).rejects.toThrow(code('destination-window-blocked'));
     vi.setSystemTime(new Date('2026-11-30T23:00:00Z'));
     await expect(withPolicyWrite(policy, 0n, f.home, run)).resolves.toBe('ok');
   });

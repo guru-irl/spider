@@ -99,8 +99,8 @@ async function stopAndStart(suite: Suite): Promise<void> {
     };
     const startedOwner = await start(originalOwner, 'started');
 
-    const release = suite.ownPath(join(originalCwd, '.spider', 'r20-job-release'));
-    const ready = suite.ownPath(join(originalCwd, '.spider', 'r20-job-ready'));
+    const release = suite.ownPath(join(suite.root, 'r20-job-release'));
+    const ready = suite.ownPath(join(suite.root, 'r20-job-ready'));
     const releaseJob = () => writeFile(release, 'release\n', { mode: 0o600 });
     try {
       const gates = await scripts(suite, { birth,
@@ -108,7 +108,9 @@ async function stopAndStart(suite: Suite): Promise<void> {
         'held-child': [held('r20-child-ready', 'held child')],
         'launch-job': [tool('r20-job', { action: 'exec', language: 'javascript', background: true, timeout: 1_000,
           code: `const fs = require('node:fs');
-fs.writeFileSync(${JSON.stringify(ready)}, String(process.pid), { mode: 0o600 });
+const ready = ${JSON.stringify(ready)};
+fs.writeFileSync(ready + '.new', String(process.pid), { mode: 0o600, flag: 'wx' });
+fs.renameSync(ready + '.new', ready);
 const expires = Date.now() + 90_000;
 const poll = setInterval(() => {
   if (fs.existsSync(${JSON.stringify(release)})) clearInterval(poll);

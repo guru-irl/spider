@@ -3,7 +3,7 @@ import { statSync } from "node:fs";
 import { setImmediate } from "node:timers/promises";
 import { listSessionFiles } from "../transcript.js";
 import { catchUpFile, type CatchUpOptions } from "./catch-up.js";
-import { membership } from "./repository.js";
+import { membership, normalizeDirectory } from "./repository.js";
 import { readSessionHeader } from "./session-file.js";
 import { releaseLease, takeLease } from "./store.js";
 
@@ -36,7 +36,7 @@ export async function sweepRepository(db: Db, input: SweepInput, options: SweepO
   try {
     if (signal.aborted) return cancelled();
     const isMember = membership(input.directories);
-    const files = listSessionFiles(input.directories, input.sessions).flatMap(file => {
+    const files = listSessionFiles(input.directories.map(normalizeDirectory), input.sessions).flatMap(file => {
       const header = readSessionHeader(file);
       if (!header || !isMember(header.cwd)) return [];
       const time = Date.parse(header.timestamp);

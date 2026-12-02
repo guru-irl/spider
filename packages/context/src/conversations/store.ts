@@ -25,7 +25,9 @@ export function takeLease(db: Db, name: string, owner: string, now: number, ttlM
   return db.withRetry(() => db.prepare(`
     INSERT INTO conversation_lease (name, owner, expires_at) VALUES (?, ?, ?)
     ON CONFLICT(name) DO UPDATE SET owner = excluded.owner, expires_at = excluded.expires_at
-    WHERE conversation_lease.owner = excluded.owner OR conversation_lease.expires_at <= ?
+    WHERE conversation_lease.owner = excluded.owner
+       OR conversation_lease.expires_at <= ?
+       OR conversation_lease.expires_at > excluded.expires_at
   `).run(name, owner, now + ttlMs, now).changes > 0);
 }
 
@@ -54,8 +56,9 @@ export function commitBatch(db: Db, batch: Batch): { inserted: number } | "confl
     let inserted = 0;
     if (rows.length) {
       const message = db.prepare(`
-        INSERT OR IGNORE INTO conversation_messages (seq, row_key, session_id, entry_at, entry_id, part, kind, label, text)
+        INSERT INTO conversation_messages (seq, row_key, session_id, entry_at, entry_id, part, kind, label, text)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(row_key) DO NOTHING
       `);
       const fts = db.prepare("INSERT INTO conversation_fts (rowid, text) VALUES (?, ?)");
       for (const row of rows) {

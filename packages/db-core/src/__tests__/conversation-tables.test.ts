@@ -4,7 +4,7 @@ import { join } from "node:path";
 import type { Db } from "../db";
 import { migrate, SCHEMA_VERSION } from "../migrate";
 import { paths } from "../paths";
-import { openDbAt } from "../registry";
+import { openDbAt, openDbReadOnlyAt } from "../registry";
 import { validateRoamLayout } from "../roam/layout";
 import { cleanupScratch, createReplica, scratchDbPath } from "../testutil";
 
@@ -76,6 +76,22 @@ describe("conversation tables", () => {
       migrate(reopened, "repo");
       expect({ changes: reopened.prepare("SELECT total_changes() AS n").get(), schema: reopened.pragma("schema_version") }).toEqual(before);
     } finally { reopened.close(); }
+  });
+
+  it("leaves a missing counter row untouched until a writable open", () => {
+    const file = scratchDbPath("conv-readonly-counter");
+    const original = openDbAt(file, "repo");
+    try { original.exec("DELETE FROM conversation_meta"); }
+    finally { original.close(); }
+
+    const reader = openDbReadOnlyAt(file);
+    expect(reader).toBeDefined();
+    try { expect(reader!.prepare("SELECT id FROM conversation_meta").get()).toBeUndefined(); }
+    finally { reader?.close(); }
+
+    const writer = openDbAt(file, "repo");
+    try { expect(writer.prepare("SELECT next_seq FROM conversation_meta WHERE id = 1").pluck().get()).toBe(1); }
+    finally { writer.close(); }
   });
 
   it.each(["worktree", "global"] as const)("keeps %s stores free of conversation tables", scope => {

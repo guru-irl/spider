@@ -21,8 +21,10 @@ import * as productionSupervisor from "../production-supervisor";
 import * as controls from "../production-controls";
 import * as diagnostics from "../local-diagnostics";
 import { createReplica } from "@spider/db-core/testutil";
-import { openDbAt, registerProject, setGlobalDbPathForTests } from "@spider/db-core";
+import { migrate, openDb, openDbAt, registerProject, setGlobalDbPathForTests } from "@spider/db-core";
 import { writeLocal } from "@spider/db-core/roam/local-state";
+import { writeRoamMachineRole } from "@spider/db-core/roam/machine-role";
+import { ensureNativeStoreLinks } from "@spider/db-core/roam/repo-map";
 import { createV0Runtime, startV0Hub, startV0Supervisor } from "../relocate/runtime";
 import { callV0, handleRelocateAgent } from "../relocate/remote";
 import * as hcApi from "@spider/herdr/client/hc";
@@ -480,7 +482,7 @@ describe("v0 controls", () => {
     const f = fixture(phrase); expect(await runV0Control({ kind: "set-home", session: "session-abc", machine: "box-a.invalid", force: true, confirmation: null }, config, catalog, f.services, f.io, { json: true })).toBe(0);
     expect(f.services.setHome).toHaveBeenCalledWith({ sessionId: "session-abc", destinationMachine: box, force: true, confirmation: phrase });
   });
-  it("recovers a verified Mac copy without the disabled hub service",async()=>{
+  it.each(["linked", "unconverted"] as const)("checks a %s Mac copy without the disabled hub service", async proof => {
     const root=mkdtempSync(join(resolve(".spider/scratch"),"of-"));roots.push(root);
     mkdirSync(join(root,"roam"),{mode:0o700});
     writeFileSync(join(root,"roam","config.json"),JSON.stringify({...config,enabled:false}),{mode:0o600});
@@ -494,17 +496,42 @@ describe("v0 controls", () => {
       const homes=createHomeStore({db,localMachineId:mac,hubMachineId:mac});
       const original=await homes.initialize(sid,mac);
       expect(await homes.compareAndSwap(original,{...original,machineId:box,epoch:2,moveId:"v0-33333333-3333-4333-8333-333333333333" as RelocateId})).toMatchObject({kind:"applied"});
-      db.prepare("INSERT INTO roam_locations(session_id,stores_json,file,cwd) VALUES (?,'[\"global\"]',?,?)").run(sid,file,root);
-      writeLocal(db,"relocate-managed",sid,{sessionId:sid,machineId:mac,repoKey:"repo",workspaceId:"ws",repository:root,cwd:root,file,stores:["global"],historyMachine:mac});
+      const copy = { sessionId: sid, machineId: mac, cwd: root, file, historyMachine: mac };
+      if (proof === "linked") {
+        writeRoamMachineRole(db, { version: 1, role: "hub", machineId: mac, hubMachineId: mac });
+        const stateRoot = join(root, "project-stores"); mkdirSync(stateRoot);
+        const projectPath = join(stateRoot, "project.db"), repoDbPath = join(stateRoot, "repo.db");
+        for (const [path, scope] of [[projectPath, "worktree"], [repoDbPath, "repo"]] as const) {
+          const store = openDb(path);
+          try {
+            migrate(store, scope, { globalRoot: root, machineId: mac });
+            if (scope === "worktree") store.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)").run(sid, mac);
+          } finally { store.close(); }
+        }
+        const { worktree, repo } = ensureNativeStoreLinks(db, { projectKey: root, realPath: root, cwd: root, worktreeRoot: root,
+          repoKey: root, dbPath: projectPath, repoDbPath, stateRoot, storage: "native" }, mac);
+        writeLocal(db, "relocate-managed", sid, { ...copy, version: 1, stores: [worktree, repo], logicalPath: null, nativeOrigin: null });
+      } else {
+        db.prepare("INSERT INTO roam_locations(session_id,stores_json,file,cwd) VALUES (?,?,?,?)").run(sid, JSON.stringify(["global"]), file, root);
+        writeLocal(db, "relocate-managed", sid, { ...copy, repoKey: "repo", workspaceId: "ws", repository: root, stores: ["global"] });
+      }
     } finally {db.close();}
     vi.stubEnv("SPIDER_GLOBAL_ROOT",root);vi.stubEnv("HC_SESSION","fixture");vi.stubEnv("HC_SOCKET",join(root,"hc.sock"));
     const f=fixture(`reassign ${sid} to ${mac}; source will not run`);
     const code=await main(["roam","set-home",sid,"mac","--force","--json"],f.io,{v0:{confirmation:f.io.confirmation}});
-    expect(JSON.parse(f.out.join("")),f.out.join("")).toMatchObject({ok:true,value:{machineId:mac,epoch:3,state:"running"}});
-    expect(code).toBe(0);
-    const saved=openDbAt(dbPath,"global");
-    try {expect(saved.prepare("SELECT machine_id,epoch FROM session_homes WHERE session_id=?").get(sid)).toEqual({machine_id:mac,epoch:3});}
-    finally {saved.close();}
+    const reply = JSON.parse(f.out.join(""));
+    if (proof === "linked") {
+      expect(reply, f.out.join("")).toMatchObject({ ok: true, value: { machineId: mac, epoch: 3, state: "running" } });
+      expect(code).toBe(0);
+    } else {
+      expect(reply).toMatchObject({ ok: false, refusal: { code: "legacy-record-unconverted" } });
+      expect(code).toBe(1);
+    }
+    const saved = openDbAt(dbPath, "global");
+    try {
+      expect(saved.prepare("SELECT machine_id,epoch FROM session_homes WHERE session_id=?").get(sid))
+        .toEqual(proof === "linked" ? { machine_id: mac, epoch: 3 } : { machine_id: box, epoch: 2 });
+    } finally { saved.close(); }
   });
   it("refuses a disabled remote assignment before confirm but allows recovery to the Mac", async () => {
     const disabled = { ...config, enabled: false }, remote = fixture();

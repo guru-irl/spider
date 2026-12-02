@@ -1,12 +1,18 @@
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, realpathSync, chmodSync } from "node:fs";
 import { mapWorkspace } from "@spider/db-core/roam/repo-map";
 import { replicaPath } from "@spider/db-core/roam/catalog";
 import { createSync } from "../sync";
 import { captureLocalSession } from "../relocate/transfer";
 import { execFileSync } from "node:child_process";
 import { afterEach } from "vitest";
+import * as spawn from "@spider/intercom/broker/spawn";
+import * as broker from "@spider/intercom/broker/roam-link-client";
+import { main } from "../cli";
+import * as runtime from "../runtime";
+import * as hostConfig from "../host-config";
 import { createReplica } from "@spider/db-core/testutil";
-import { writeLocal } from "@spider/db-core/roam/local-state";
+import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
+import { createHomeStore } from "../relocate/home";
 import { recordLocation } from "@spider/db-core/roam/catalog";
 import { createStorePort } from "../stores";
 import { DEFAULT_LIMITS, disabledIntercom } from "../contracts";
@@ -23,6 +29,7 @@ import { createRelocateAdapters } from "../relocate/adapters";
 import { assignInitialHome, casHome } from "../homes";
 import type { Peer, Transport } from "../contracts";
 import type { CapturedSession, RelocateCheckpoint, RelocateHome, RelocateId, RelocatePorts, SessionId } from "../relocate/types";
+import { assertSafeHistories, destination as fakeDestination, ports as fakePorts, request as fakeRequest, state as fakeState } from "./relocate-fakes";
 import type { MachineId } from "@spider/db-core/roam/types";
 const hub = "11111111-1111-4111-8111-111111111111" as MachineId;
 const box = "22222222-2222-4222-8222-222222222222" as MachineId;
@@ -33,7 +40,7 @@ function checkpoint(): RelocateCheckpoint {
   return {plan:{moveId:"v0-journal" as RelocateId,source,sourcePlacement:placement,destinationPlacement:{...placement,machineId:box,repository:"/destination",cwd:"/destination/sub",file:"/sessions/destination.jsonl"},destinationPrerequisites:[],startedAt:1},completed:["check"],captured:null,installed:null,terminal:null,result:null};
 }
 const fixtures: {close():void}[] = [];
-afterEach(()=>{vi.unstubAllEnvs();for(const f of fixtures.splice(0).reverse())f.close();});
+afterEach(()=>{vi.restoreAllMocks();vi.unstubAllEnvs();for(const f of fixtures.splice(0).reverse())f.close();});
 function adapterFixture() {
  const global=createReplica("global",hub),repo=createReplica("repo",hub),worktree=createReplica("worktree",hub);fixtures.push(global,repo,worktree);
  const root=join(global.root,"checkout");mkdirSync(root);
@@ -50,6 +57,210 @@ function adapterFixture() {
  const options:RelocateAdapterOptions={root:global.root,config,globalDb:global.db,homes:{read:async()=>null,list:async()=>[],initialize:async()=>({...checkpoint().plan.source,state:"running" as const}),compareAndSwap:async()=>({kind:"conflict",home:null})},journal,sync:{start(){},stop(){},sync:async()=>[],barriers:async()=>true},transport:{resolve:async p=>p,bootstrapProbe:async()=>{throw new Error("unused");},exec:async()=>{throw new Error("unexpected remote");},run:async()=>({terminal:"t"}),read:async()=>Buffer.alloc(0),write:async()=>{}},clock:{now:()=>1,later:()=>()=>{}},git,workspaceImport:{...git,resolveCommonRepository:async()=>root,lastExportedSnapshot:async()=>null,verifiedArtifactPath:async()=>null},limits:DEFAULT_LIMITS};
  return {options,global,repo,worktree,root,file};
 }
+const fenceId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const fenceInput = { kind: "fenceResident", sourceMachineId: box, hubMachineId: hub, sessionId: id, fenceId } as const;
+const fenceAck = { ...fenceInput, ok: true };
+function fenceAgent(root: string) {
+  const dir = join(realpathSync(root), "agent");
+  mkdirSync(dir, { mode: 0o700 });
+  vi.spyOn(hostConfig, "loadHerdrConfig").mockReturnValue({ agentDirectory: dir, core: { binary: "/fixture/hc" } } as ReturnType<typeof hostConfig.loadHerdrConfig>);
+  vi.stubEnv("PI_CODING_AGENT_DIR", dir);
+  return dir;
+}
+
+it.each(["exact", "wrong-token", "revoked"])("requires a pinned box fence acknowledgement (%s)", async reply => {
+  const f = adapterFixture();
+  const peer: Peer = { machineId: box, alias: "peer.invalid", node: "/node", pi: "/pi", cli: "/cli", core: "/core", globalRoot: "/remote" };
+  f.options.config = { ...f.options.config, peers: [peer] };
+  const handle = { ...peer };
+  f.options.transport.resolve = async () => handle;
+  const exec = vi.spyOn(f.options.transport, "exec").mockImplementation(async () => {
+    if (reply === "revoked") f.options.config = { ...f.options.config, peers: [] };
+    return Buffer.from(JSON.stringify(reply === "wrong-token" ? { ...fenceAck, fenceId: "another" } : fenceAck));
+  });
+  expect(await createRelocateAdapters(f.options).ports.fenceResident(box, id, fenceId)).toMatchObject({ ok: reply === "exact" });
+  expect(exec).toHaveBeenCalledOnce();
+  expect(exec.mock.calls[0][0]).toBe(handle);
+  expect(exec.mock.calls[0][1]).toEqual(["roam", "agent", "--v0", "resident-fence"]);
+  expect(JSON.parse(exec.mock.calls[0][2]!.stdin!.toString())).toEqual(fenceInput);
+});
+
+it("tells the operator which release is needed when the source cannot fence", async () => {
+  const f = adapterFixture();
+  f.options.config = { ...f.options.config, peers: [{ machineId: box, alias: "peer.invalid", node: "/node", pi: "/pi", cli: "/cli", core: "/core", globalRoot: "/remote" }] };
+  f.options.transport.exec = async () => { throw new Error("unsupported private command"); };
+  expect(await createRelocateAdapters(f.options).ports.fenceResident(box, id, fenceId)).toMatchObject({
+    ok: false, refusal: { code: "source-unreachable", nextStep: expect.stringContaining("current roaming release") },
+  });
+});
+
+it("surfaces a correlated startup failure from the box", async () => {
+  const f = adapterFixture();
+  f.options.config = { ...f.options.config, peers: [{ machineId: box, alias: "peer.invalid", node: "/node", pi: "/pi", cli: "/cli", core: "/core", globalRoot: "/remote" }] };
+  f.options.transport.exec = async () => Buffer.from(JSON.stringify({ ...fenceInput, ok: false, reason: "broker-start-failed" }));
+  expect(await createRelocateAdapters(f.options).ports.fenceResident(box, id, fenceId)).toMatchObject({
+    ok: false, refusal: { message: expect.stringMatching(/could not start/), nextStep: expect.stringContaining("doctor") },
+  });
+});
+
+it.each(["exact", "unfence", "not-box", "wrong-hub", "wrong-destination", "agent-dir-mismatch", "non-private", "unsafe-directory", "start-failed", "not-acknowledged"])("validates private resident fence ingress (%s)", async test => {
+  const f = adapterFixture();
+  const { root, config } = f.options;
+  vi.spyOn(runtime, "readLocalIdentity").mockReturnValue({ ...config, machineId: box, role: test === "not-box" ? "hub" : "box" });
+  const agentDirectory = fenceAgent(f.options.root);
+  if (test === "unsafe-directory") chmodSync(agentDirectory, 0o777);
+  vi.spyOn(spawn, "spawnBrokerIfNeeded").mockImplementation(async () => {
+    if (test === "start-failed") throw new Error("failed to start");
+  });
+  vi.stubEnv("PI_CODING_AGENT_DIR", test === "agent-dir-mismatch" ? "/other/agent" : agentDirectory);
+  const brokerCall = vi.spyOn(broker, "requestLinkBroker").mockImplementation(async (_dir, request) => request.kind === "ready"
+    ? { kind: "ready", brokerInstanceId: "broker-instance" }
+    : { kind: "residentFence", sessionId: id, fenceId, ok: test !== "not-acknowledged" });
+  const out = vi.fn(), err = vi.fn();
+  const input = { ...fenceInput, kind: test === "unfence" ? "unfenceResident" : fenceInput.kind,
+    hubMachineId: test === "wrong-hub" ? box : hub, sourceMachineId: test === "wrong-destination" ? hub : box };
+  const code = await main([...(test === "non-private" ? [] : ["--global-root", root]), "roam", "agent", "--v0", "resident-fence"],
+    { out, err }, { stdin: Buffer.from(JSON.stringify(input)) });
+  const allowed = test === "exact" || test === "unfence";
+  const startupFailure = test === "start-failed" || test === "unsafe-directory";
+  expect(code).toBe(allowed || startupFailure ? 0 : 2);
+  if (allowed) {
+    expect(JSON.parse(out.mock.calls[0][0])).toEqual({ ...input, ok: true });
+    expect(brokerCall.mock.calls[1]).toEqual([agentDirectory, {
+      kind: input.kind, sessionId: id, fenceId, expectedBrokerInstanceId: "broker-instance",
+    }, expect.any(AbortSignal)]);
+  } else if (startupFailure) {
+    expect(JSON.parse(out.mock.calls[0][0])).toEqual({ ...input, ok: false, reason: "broker-start-failed" });
+    expect(brokerCall).not.toHaveBeenCalled();
+    if (test === "unsafe-directory") expect(spawn.spawnBrokerIfNeeded).not.toHaveBeenCalled();
+  } else {
+    expect(out).not.toHaveBeenCalled();
+    if (test !== "not-acknowledged") expect(brokerCall).not.toHaveBeenCalled();
+  }
+});
+
+it("uses the hub's local broker and never a remote helper for a local fence", async () => {
+  const f = adapterFixture();
+  const agentDirectory = fenceAgent(f.options.root);
+  vi.spyOn(spawn, "spawnBrokerIfNeeded").mockResolvedValue();
+  const call = vi.spyOn(broker, "requestLinkBroker").mockImplementation(async (_dir, request) => request.kind === "ready"
+    ? { kind: "ready", brokerInstanceId: "broker-instance" }
+    : { kind: "residentFence", sessionId: id, fenceId, ok: true });
+  const exec = vi.spyOn(f.options.transport, "exec");
+  expect(await createRelocateAdapters(f.options).ports.fenceResident(hub, id, fenceId)).toEqual({ ok: true, value: undefined });
+  expect(call.mock.calls[1]).toEqual([agentDirectory, { kind: "fenceResident", sessionId: id, fenceId,
+    expectedBrokerInstanceId: "broker-instance" }, expect.any(AbortSignal)]);
+  expect(exec).not.toHaveBeenCalled();
+  call.mockClear();
+  f.options.config = { ...f.options.config, role: "box" };
+  expect(await createRelocateAdapters(f.options).ports.fenceResident(hub, id, fenceId)).toMatchObject({ ok: false });
+  expect(call).not.toHaveBeenCalled();
+});
+
+it("starts an idle source broker and records the resident fence before initializing a home", async () => {
+  const f = adapterFixture(), dir = fenceAgent(f.options.root);
+  const marker = join(dir, "resident-fence");
+  let ready = false;
+  vi.spyOn(spawn, "spawnBrokerIfNeeded").mockImplementation(async (_command, _args, options) => {
+    ready = options?.agentDir === dir;
+  });
+  vi.spyOn(broker, "requestLinkBroker").mockImplementation(async (_dir, request) => {
+    if (!ready) return { kind: "refused", code: "unreachable" };
+    if (request.kind === "ready") return { kind: "ready", brokerInstanceId: "instance" };
+    if (request.kind !== "fenceResident") throw new Error("unexpected request");
+    writeFileSync(marker, request.fenceId);
+    return { kind: "residentFence", sessionId: request.sessionId, fenceId: request.fenceId, ok: true };
+  });
+  const homes = createHomeStore({ db: f.global.db, hubMachineId: hub, localMachineId: hub });
+  f.options.homes = { ...homes, async initialize(...args) {
+    expect(readFileSync(marker, "utf8")).toMatch(/^[a-f0-9-]{36}$/);
+    return homes.initialize(...args);
+  } };
+  const { ports } = createRelocateAdapters(f.options);
+  expect(await relocate({ sessionId: id, destinationMachine: hub }, { ...ports, unlabelledLocalRunner: async () => 12345 }))
+    .toMatchObject({ ok: true, value: { disposition: "already-home" } });
+  expect(await homes.read(id)).toMatchObject({ machineId: hub, epoch: 1 });
+});
+
+it("moves a first-home session from an idle box through the private fence helper", async () => {
+  const f = adapterFixture(), root = f.options.root, dir = fenceAgent(root);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", undefined);
+  const peer: Peer = { machineId: box, alias: "peer.invalid", node: "/node", pi: "/pi", cli: "/cli", core: "/core", globalRoot: root };
+  f.options.config = { ...f.options.config, peers: [peer] };
+  vi.spyOn(runtime, "readLocalIdentity").mockReturnValue({ ...f.options.config, machineId: box, role: "box", peers: [] });
+  f.options.transport.exec = async (target, argv, options) => {
+    const out: string[] = [];
+    const exit = await main(["--global-root", target.globalRoot, ...argv], { out: chunk => out.push(chunk), err() {} }, { stdin: options.stdin });
+    if (exit !== 0) throw new Error("fence helper refused");
+    return Buffer.from(out.join(""));
+  };
+  const marker = join(dir, "resident-fence");
+  let ready = false;
+  vi.spyOn(spawn, "spawnBrokerIfNeeded").mockImplementation(async (_command, _args, options) => {
+    ready = options?.agentDir === dir && options?.env?.SPIDER_GLOBAL_ROOT === root;
+  });
+  vi.spyOn(broker, "requestLinkBroker").mockImplementation(async (_dir, request) => {
+    if (!ready) return { kind: "refused", code: "unreachable" };
+    if (request.kind === "ready") return { kind: "ready", brokerInstanceId: "instance" };
+    if (request.kind !== "fenceResident") throw new Error("unexpected request");
+    writeFileSync(marker, request.fenceId);
+    return { kind: "residentFence", sessionId: request.sessionId, fenceId: request.fenceId, ok: true };
+  });
+  const { fenceResident } = createRelocateAdapters(f.options).ports;
+  const state = fakeState(); state.home = null; state.processes.clear();
+  const ports = fakePorts(state), initialize = ports.homes.initialize;
+  ports.fenceResident = (_source, sessionId, token) => fenceResident(box, sessionId, token);
+  ports.homes.initialize = async (...args) => {
+    expect(readFileSync(marker, "utf8")).toMatch(/^[a-f0-9-]{36}$/);
+    return initialize(...args);
+  };
+  try {
+    expect(await relocate(fakeRequest, ports)).toMatchObject({ ok: true, value: {
+      disposition: "relocated", home: { machineId: fakeDestination, state: "running" },
+    } });
+    expect(existsSync(marker)).toBe(true);
+  } finally { assertSafeHistories(); }
+});
+
+it("reports a failed local broker start without calling it an upgrade", async () => {
+  const f = adapterFixture();
+  fenceAgent(f.options.root);
+  vi.spyOn(spawn, "spawnBrokerIfNeeded").mockRejectedValue(new Error("failed to start"));
+  vi.spyOn(broker, "requestLinkBroker").mockResolvedValue({ kind: "refused", code: "unreachable" });
+  expect(await createRelocateAdapters(f.options).ports.fenceResident(hub, id, fenceId)).toMatchObject({
+    ok: false, refusal: { message: expect.stringMatching(/could not start/), nextStep: expect.stringContaining("doctor") },
+  });
+});
+
+it("a same-machine relocate retry recovers an interrupted first home for the next registration", async () => {
+  const f = adapterFixture(), root = f.options.root;
+  const homes = createHomeStore({ db: f.global.db, hubMachineId: hub, localMachineId: hub });
+  f.options.homes = { ...homes, async initialize(...args) {
+    await homes.initialize(...args);
+    throw new Error("the first home was committed but its acknowledgement was lost");
+  } };
+  fenceAgent(f.options.root);
+  vi.spyOn(spawn, "spawnBrokerIfNeeded").mockResolvedValue();
+  const brokerCall = vi.spyOn(broker, "requestLinkBroker").mockImplementation(async (_dir, request) => {
+    if (request.kind === "ready") return { kind: "ready", brokerInstanceId: "broker-instance" };
+    if (request.kind !== "fenceResident") throw new Error("the committed home must keep the fence");
+    return { kind: "residentFence", sessionId: request.sessionId, fenceId: request.fenceId, ok: true };
+  });
+  const request = { sessionId: id, destinationMachine: hub };
+  const first = createRelocateAdapters(f.options);
+  expect(await relocate(request, first.ports)).toMatchObject({ ok: false });
+  const home = await homes.read(id);
+  expect(home).toMatchObject({ machineId: hub, epoch: 1, state: "running", moveId: null });
+  expect(readLocal(f.global.db, "relocate-managed", id)).toBeUndefined();
+  expect(brokerCall.mock.calls.map(([, request]) => request.kind)).toEqual(["ready", "fenceResident"]);
+  const retry = createRelocateAdapters({ ...f.options, root, homes });
+  expect(await relocate(request, { ...retry.ports, unlabelledLocalRunner: async () => 12345 })).toMatchObject({
+    ok: true, value: { home, disposition: "already-home", localPid: 12345 },
+  });
+  expect(readLocal(f.global.db, "relocate-managed", id)).toMatchObject({ sessionId: id, machineId: hub, file: f.file });
+  expect(brokerCall).toHaveBeenCalledTimes(2);
+});
+
 describe("relocate adapters", () => {
   it.each([false,true])("requires an exact confirmation acknowledgment from the peer (ack=%s)", async acknowledged => {
     const f=adapterFixture(), placement=checkpoint().plan.destinationPlacement;
@@ -109,7 +320,9 @@ describe("relocate adapters", () => {
     if(original==="conflict")throw new Error("fixture has no initial home");
     const completed=casHome(f.global.db,original,box,"fixture-completed-move",hub);
     expect(completed).toMatchObject({machineId:box,epoch:2});
-    expect(await createRelocateAdapters(f.options).ports.initialSource(id)).toMatchObject({ok:false,refusal:{
+    const { ports } = createRelocateAdapters(f.options);
+    expect(await ports.readExactHome(id)).toEqual({ kind: "present", home: null });
+    expect(await ports.initialSource(id)).toMatchObject({ok:false,refusal:{
       code:"home-conflict",message:expect.stringMatching(/recorded move or claim/i),nextStep:expect.stringContaining("spider roam doctor"),
     }});
     expect(f.global.db.prepare("SELECT machine_id,epoch,state FROM session_homes WHERE session_id=?").get(id))
@@ -281,7 +494,9 @@ describe("relocate adapters", () => {
     };
     let wall = 1_000, monotonic = 100;
     const work = <T>(value: T) => { wall += 10; monotonic += 1; return Promise.resolve({ ok: true as const, value }); };
+    const unexpectedFirstHome = async () => { throw new Error("unexpected first-home operation"); };
     const p: RelocatePorts = {
+      readExactHome: unexpectedFirstHome, fenceResident: unexpectedFirstHome, unfenceResident: unexpectedFirstHome,
       homes: {
         read: async () => { wall += 10; monotonic++; return home; },
         initialize: async () => { throw new Error("unexpected initialization"); },

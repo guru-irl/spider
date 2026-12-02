@@ -1,6 +1,6 @@
 import { closeSync, constants, existsSync, fchmodSync, fstatSync, lstatSync, openSync, readdirSync, realpathSync, unlinkSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
-import { migrate, openDb, openDbReadOnly, type Db } from "@spider/db-core";
+import { migrate, openDb, openDbReadOnly, readRoamMachineRole, type Db } from "@spider/db-core";
 import { MappingFenceError, PEER_ORIGIN_CONFLICT, applyBatch } from "@spider/db-core/roam/apply";
 import { catalogReplica, replicaPath } from "@spider/db-core/roam/catalog";
 import { isRoamUuid, storeScope, validateBatch } from "@spider/db-core/roam/codec";
@@ -50,7 +50,7 @@ export interface StoreAdapter extends StorePort {
   batchDirectories(): string[];
   close(): void;
 }
-export function createStorePort(config: RoamConfig, globalDb: Db, options: { allowUnassignedGlobal?: boolean; unmappedWorktree?: StoreKey } = {}): StoreAdapter {
+export function createStorePort(config: RoamConfig, globalDb: Db, options: { allowUnassignedGlobal?: boolean; unmappedWorktree?: StoreKey; stagingRoot?: string } = {}): StoreAdapter {
   if (Number(globalDb.pragma("user_version")) !== 14) throw new Error("Unsupported global store schema");
   const identity = globalDb.prepare("SELECT machine_id,store_key FROM roam_meta WHERE id=1").get() as { machine_id: string; store_key: string | null };
   if (identity.machine_id !== config.machineId || !(identity.store_key === "global" || options.allowUnassignedGlobal && identity.store_key === null))
@@ -94,7 +94,7 @@ export function createStorePort(config: RoamConfig, globalDb: Db, options: { all
     const db = withStoreLinkFence(globalDb, () => {
       const link = readStoreLink(globalDb, key);
       if (!link) return openLegacyStore(key, scope);
-      if (config.role === "box" && link.storage === "native") throw new Error("A box cannot open a native store link for replication");
+      if (link.storage === "native" && readRoamMachineRole(globalDb, dirname(globalDb.raw.name)) === "box") throw new Error("A box cannot open a native store link for replication");
       const legacy = handles.get(link.file);
       if (legacy) { handles.delete(link.file); legacy.close(); }
       const cached = linkedHandles.get(key);
@@ -194,14 +194,15 @@ export function createStorePort(config: RoamConfig, globalDb: Db, options: { all
       if (row && (!Number.isSafeInteger(row.last_seq) || row.last_seq < 0)) throw new Error("Invalid committed cursor");
       return row?.last_seq ?? 0;
     },
-    async accept(key, artifact) {
+    async accept(key, artifact, beforeApply) {
+      beforeApply?.();
       if (artifact.header.storeKey !== key || artifact.header.count === 0) throw new Error("Invalid nonempty import");
       // Sync matches the export header to the enrolled peer before accepting it.
       const sender = artifact.header.senderMachine;
       const fromHub = sender === config.hubMachineId;
       const peerToHub = config.role === "hub";
       if (peerToHub === fromHub) throw new Error("Unexpected roaming batch sender");
-      const root = defaultStagingRoot();
+      const root = options.stagingRoot ?? defaultStagingRoot();
       const already = batchReceipt(openStore(key).db, artifact);
       const staged = relative(join(root, "incoming", artifact.header.senderMachine, "artifacts"), artifact.file);
       const isStaged = !staged.startsWith(`..${sep}`) && !staged.startsWith("/") && staged.split(sep).length === 3;
@@ -238,6 +239,7 @@ export function createStorePort(config: RoamConfig, globalDb: Db, options: { all
             for (let attempt = 0;; attempt++) {
               db = openStore(key).db;
               try {
+                beforeApply?.();
                 committed = applyBatch(db, { ...valid, file: validFile }, { hubMachine: config.hubMachineId, effects,
                   now: Date.now(), sessionHome: id => replicationHome(() => globalDb, id) });
                 break;

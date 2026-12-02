@@ -156,6 +156,21 @@ IFS= read -r state <&3 || exit 2
       if (after) expect([after.dev, after.ino]).not.toEqual([lockIdentity.dev, lockIdentity.ino]);
     } finally { process.chdir(originalCwd); }
   });
+  it.skipIf(process.platform !== 'linux')('lowers departure work to nice 19 and idle I/O on Linux', () => {
+    // Run in a disposable process: a worker cannot restore its CPU priority.
+    const module = new URL('../relocate/box-departure-priority.ts', import.meta.url).href;
+    const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+      import { getPriority } from 'node:os';
+      import { execFileSync } from 'node:child_process';
+      import { lowerBoxDeparturePriority } from ${JSON.stringify(module)};
+      const issue = lowerBoxDeparturePriority();
+      const io = execFileSync('/usr/bin/ionice', ['-p', String(process.pid)], { encoding: 'utf8' }).trim();
+      const missing = lowerBoxDeparturePriority('/nonexistent/ionice');
+      process.stdout.write(JSON.stringify({ nice: getPriority(), io, issue: issue ?? null, missing }));
+    `], { encoding: 'utf8' });
+    expect(child.status, child.stderr).toBe(0);
+    expect(JSON.parse(child.stdout)).toEqual({ nice: 19, io: 'idle', issue: null, missing: 'ionice-missing' });
+  });
   it.skipIf(process.platform !== 'linux')('does not write while the install lock is held', async () => {
     const f = fixture(); const lock = join(f.home, 'install.lock');
     writeFileSync(lock, '', { mode: 0o600 });

@@ -20,7 +20,7 @@ import { createSessionStopStore } from "../relocate/session-stop-store";
 import type { StopObservation } from "../relocate/session-stop-types";
 import { setHome } from "../relocate/set-home";
 import { requestV0Services, serveV0Control } from "../relocate/service";
-import type { MovingHome, RelocateHome, RelocateId, SessionId, SessionPlacement, StoppedHome, V0Result } from "../relocate/types";
+import type { MovingHome, RelocateHome, RelocateId, SessionId, LegacySessionPlacement, StoppedHome, V0Result } from "../relocate/types";
 import { deferred } from "./relocate-fakes";
 
 const macId = "11111111-1111-4111-8111-111111111111";
@@ -79,7 +79,7 @@ function fixture(initial: RelocateHome = running, enabled = true) {
     const timestamp = "2020-01-01T00:00:00Z";
     writeFileSync(file, JSON.stringify({ type: "session", version: 3, id, cwd, timestamp }) + "\n" +
       JSON.stringify({ type: "message", id: "entry", parentId: null, timestamp, message: { role: "user", content: [{ type: "text", text: "force copy" }] } }) + "\n");
-    const placement: SessionPlacement = { sessionId: id, machineId: node.machineId, repoKey: "fixture-repo", workspaceId: "fixture-workspace",
+    const placement: LegacySessionPlacement = { sessionId: id, machineId: node.machineId, repoKey: "fixture-repo", workspaceId: "fixture-workspace",
       repository: cwd, cwd, file, stores: ["global", key], historyMachine: aId };
     node.db.prepare("INSERT INTO roam_repo_maps(repo_key,path,worktree_command_json) VALUES ('fixture-repo',?,NULL)").run(cwd);
     node.db.prepare("INSERT INTO roam_workspace_maps(repo_key,workspace_id,path) VALUES ('fixture-repo','fixture-workspace',?)").run(cwd);
@@ -165,7 +165,7 @@ it("force closes the session's open move operations after assigning its new home
   const unrelatedMove = "v0-ffffffff-ffff-4fff-8fff-ffffffffffff" as RelocateId;
   const otherSession = "unrelated" as SessionId;
   for (const [operationId, sessionId] of [[moveId, id], [olderMove, id], [unrelatedMove, otherSession]] as const) {
-    const placement = (machineId: string): SessionPlacement => ({ sessionId, machineId, historyMachine: aId,
+    const placement = (machineId: string): LegacySessionPlacement => ({ sessionId, machineId, historyMachine: aId,
       repoKey: "fixture-repo", workspaceId: "fixture-workspace", repository: "/repo", cwd: "/repo", file: "/session.jsonl", stores: ["global"] });
     await writer.save({ plan: { moveId: operationId, source: { ...running, sessionId, moveId: null },
       sourcePlacement: placement(aId), destinationPlacement: placement(macId), startedAt: 8, destinationPrerequisites: [] },

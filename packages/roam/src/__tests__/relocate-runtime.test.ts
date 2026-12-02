@@ -19,7 +19,7 @@ import { exportBatch } from "@spider/db-core/roam/export";
 import { recordLocation } from "@spider/db-core/roam/catalog";
 import * as seedApi from "@spider/db-core/roam/seed";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
-import type { InstalledSession, RelocateAdapterOptions, RelocateHome, RelocatePlan, RunningHome, SessionId, SessionPlacement } from "../relocate/types";
+import type { InstalledSession, RelocateAdapterOptions, RelocateHome, RelocatePlan, RunningHome, SessionId, LegacySessionPlacement as SessionPlacement } from "../relocate/types";
 import type { Peer, RoamConfig } from "../contracts";
 import { DEFAULT_LIMITS, disabledIntercom } from "../contracts";
 import { readLocalIdentity } from "../runtime";

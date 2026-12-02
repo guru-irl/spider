@@ -32,7 +32,7 @@ import { createLocalExactHc, resolveParticipantPi } from "../launcher";
 import { decodeManagedHome, readManagedHome, sameManagedHome } from "./home";
 import { createLocalStop, queueStopMode, readinessDeadline, type ReadinessDeadline } from "./local-stop";
 import { MoveRefusal } from "./logical-path";
-import { finalizeContextArrival, isBusyArrivalRead, verifyInstalledArrivalStores } from "./transfer";
+import { finalizeContextArrival, isBusyArrivalRead } from "./transfer";
 import type { StopMode, StopObservation } from "./session-stop-types";
 import { relocateStopCheckFailed } from "../journal";
 import { requestSessionControl } from "../session-socket";
@@ -695,25 +695,23 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
     if (known && !isDeepStrictEqual(known, placement)) throw new MoveRefusal("home-conflict", "The local launch differs from the saved context placement.");
     return readLocalArrival(options.journal, home, placement, convertedLegacyArrival(options.globalDb, home, placement));
   }
+  function proveContextStoreOrigin(placement: PlacementV1): void {
+    const { sessionId, historyMachine } = placement;
+    const { links } = contextStoreLinks(placement, options, 0);
+    const db = openLinkedStore(options.globalDb, links[0], file => openDbReadOnly(file, { busyTimeoutMs: 0 }));
+    try {
+      const origin = db.prepare("SELECT origin_machine FROM sessions WHERE id=?").pluck().get(sessionId);
+      if (origin === undefined) throw new MoveRefusal("start-pending", "The session data has not arrived in the linked project yet. Try again shortly.");
+      if (origin !== historyMachine) throw new MoveRefusal("home-conflict",
+        `Session ${sessionId} has a different origin in the linked project: expected ${historyMachine}, found ${origin}.`);
+    } finally { db.close(); }
+  }
   function proveContextLaunch(home: RunningHome, placement: PlacementV1, cwd = placement.cwd): void {
     arrivalRead(() => {
       if (realpathSync(cwd) !== placement.cwd) throw new MoveRefusal("home-conflict", `Pi must open the installed working folder. Open it from ${placement.cwd} and try again.`);
-      const arrival = contextArrival(home, placement);
-      if (arrival) {
-        if (!arrival.finalized) throw new MoveRefusal("start-pending", "The committed arrival note is pending. Finish it with spider roam start or relocate.");
-        verifyInstalledArrivalStores(arrival.plan, arrival.installed, options);
-        return;
-      }
-      // A converted copy, a forced assignment, or an undo did not install a
-      // transcript for this home. It still needs its linked session row.
-      const { links } = contextStoreLinks(placement, options, 0);
-      const db = openLinkedStore(options.globalDb, links[0], file => openDbReadOnly(file, { busyTimeoutMs: 0 }));
-      try {
-        const origin = db.prepare("SELECT origin_machine FROM sessions WHERE id=?").pluck().get(home.sessionId);
-        if (origin === undefined) throw new MoveRefusal("start-pending", "The session data has not arrived in the linked project yet. Try again shortly.");
-        if (origin !== placement.historyMachine) throw new MoveRefusal("home-conflict",
-          `Session ${home.sessionId} has a different origin in the linked project: expected ${placement.historyMachine}, found ${origin}.`);
-      } finally { db.close(); }
+      if (contextArrival(home, placement)?.finalized === false)
+        throw new MoveRefusal("start-pending", "The committed arrival note is pending. Finish it with spider roam start or relocate.");
+      proveContextStoreOrigin(placement);
     });
   }
   async function finalizeArrival(home: SettledHome, placement: SessionPlacement): Promise<V0Result<void>> {
@@ -722,7 +720,7 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
       return await withContextReadiness(home, async time => {
         const arrival = arrivalRead(() => contextArrival(home, placement));
         if (arrival) {
-          if (arrival.finalized) arrivalRead(() => verifyInstalledArrivalStores(arrival.plan, arrival.installed, options));
+          if (arrival.finalized) arrivalRead(() => proveContextStoreOrigin(placement));
           else {
             try { await finalizeContextArrival(arrival.plan, arrival.installed, home, options, time); }
             catch (error) {

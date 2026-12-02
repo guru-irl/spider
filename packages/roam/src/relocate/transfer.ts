@@ -398,7 +398,7 @@ export function isBusyArrivalRead(error: unknown): boolean {
   return typeof code === "string" && (code.startsWith("SQLITE_BUSY") || code.startsWith("SQLITE_LOCKED"));
 }
 
-export function verifyInstalledArrivalStores(plan: ContextRelocatePlan, installed: ContextInstalledSession, options: RelocateAdapterOptions): void {
+function verifyInstalledArrivalStores(plan: ContextRelocatePlan, installed: ContextInstalledSession, options: RelocateAdapterOptions): void {
   try {
     const { proof } = installed;
     const observed = verifyArrivalStores(plan, proof.stores.map(store => store.cursor), options, 0);

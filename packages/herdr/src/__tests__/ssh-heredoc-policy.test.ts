@@ -69,6 +69,21 @@ describe('heredocs and parse failures in the SSH guard', () => {
     }
   });
 
+  it('refuses unsafe exec_file code when the document is harmless', async () => {
+    const event = { toolName: 'spider', input: { action: 'exec_file', language: 'shell', path: 'doc', code: 'ssh alpha.invalid' } };
+    expect(await guardHerdrToolCall(event, { ...ports, readShellFile: async () => 'hello' })).toMatchObject({ block: true });
+  });
+
+  it.each(['grep ssh "$FILE_CONTENT_PATH"', "awk '{print}' \"$FILE_CONTENT_PATH\""])('allows analysis of a document mentioning ssh: %s', async code => {
+    const event = { toolName: 'spider', input: { action: 'exec_file', language: 'shell', path: 'doc', code } };
+    expect(await guardHerdrToolCall(event, { ...ports, readShellFile: async () => 'ssh alpha.invalid' })).toBeUndefined();
+  });
+
+  it.each(['bash "$FILE_CONTENT_PATH"', 'nohup bash "$FILE_CONTENT_PATH"', 'source "$FILE_CONTENT_PATH"', '. "$FILE_CONTENT_PATH"', 'eval "$FILE_CONTENT"', `watch -n 2 'bash "$FILE_CONTENT_PATH"'`])('checks file executed by %s', async code => {
+    const event = { toolName: 'spider', input: { action: 'exec_file', language: 'shell', path: 'doc', code } };
+    expect(await guardHerdrToolCall(event, { ...ports, readShellFile: async () => 'ssh alpha.invalid' })).toMatchObject({ block: true });
+  });
+
   it.each([undefined, 'alpha'])('allows unrelated malformed input and identifies the unsafe token on parse failure with destination %s', async on => {
     expect(await check("echo 'unfinished", on)).toBeUndefined();
     expect(await check("echo 'unfinished git", on)).toBeUndefined();

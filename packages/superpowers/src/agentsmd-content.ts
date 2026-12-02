@@ -130,12 +130,11 @@ a product diff.
 ## Herdr terminals
 
 When \`HC_TERMINAL_ID\` is set, remote execution is visible.
-For commands on another machine, use \`spider exec\`, \`exec_file\`, or \`batch\`
-with an explicit \`on\` destination.
-For remote commands longer than a minute or two, use \`background:true\` and a
-short \`timeout\`. Wait for \`spider.job_done\`. Don't block, poll, or schedule.
-Inspect owned jobs and their output through spider; an observer exit is not
-command completion. Communicate through \`spider message\` or intercom.
+For remote commands, use \`spider exec\`, \`exec_file\`, or \`batch\` with \`on\`.
+Start terminals on another machine only with \`hc run --on <machine> --no-parent\`, or use \`spider exec\` with \`on\`.
+For remote commands over a minute or two, use \`background:true\` and a short \`timeout\`. Wait for \`spider.job_done\`. Don't block, poll, or schedule.
+Inspect owned jobs and output through spider; an observer exit is not completion.
+Use \`spider message\` or intercom.
 Never use \`hc send\`, paste, or terminal input to send text into pi, even if
 the hc manual recommends it.
 Launch generated roles with \`hc run --bg --no-notify spider-worker\`

@@ -5,15 +5,15 @@ import { join } from 'node:path';
 import { expect, test } from 'vitest';
 import { createAppClient } from '../client/app.js';
 import { createHcClient } from '../client/hc.js';
-import { HerdrError } from '../client/parse.js';
+import { HerdrError, parseTerminal } from '../client/parse.js';
 import { createTerminalRegistry, hash } from '../sessions/registry.js';
 import { inspectRoamPlacement } from '../roam-placement.js';
 import { parsePaneTarget } from '../panes/codec.js';
 import type { PaneTarget } from '../panes/types.js';
 import { createPanePlacementStore } from '../panes/store.js';
 import { createRoamPlacement, rememberRoamSlot } from '../roam-placement.js';
-import { createClientFixture } from './testutil.js';
-import type { AppClient, HcClient, Owner, SpaceId, TabId } from '../contracts.js';
+import { createClientFixture, terminal } from './testutil.js';
+import type { AppClient, HcClient, Owner, PaneId, SpaceId, TabId } from '../contracts.js';
 
 const ready = (terminal: string) => ({ origin: "hub-operation" as const, opId: 'op', sessionId: 'session-1', epoch: 1, cwd: '/work', file: '/work/session.jsonl', core: 'remote-core', terminal });
 const slot = { space: 's1' as SpaceId, tab: 'tb1' as TabId };
@@ -42,7 +42,7 @@ async function fixture() {
       return { status: 'complete' as const, reason: 'service-presented', presentation: null };
     },
   };
-  const create = (client: AppClient | null = app) => createRoamPlacement({ hc, app: client, registry, hcBinary: f.hcBinary, stateRoot, presentation });
+  const create = (client: AppClient | null = app, core: HcClient = hc) => createRoamPlacement({ hc: core, app: client, registry, hcBinary: f.hcBinary, stateRoot, presentation });
   const legacy = async (address = 't2', remote = 'box-1.invalid/t5') => {
     const core = JSON.parse(await readFile(join(f.root, 'core.json'), 'utf8'));
     core.terminals.push({ address, parent: null, pid: process.pid, labels: { 'spider.kind': 'roam-proxy', 'spider.session': 'session-1', 'spider.owner-terminal': remote, 'spider.owner-core': 'remote-core', 'herdr.space': 's1', 'herdr.tab': 'tb1' }, state: 'live', status: null, exit_code: null, reason: null, signal: null, finished_ms: null });
@@ -54,7 +54,7 @@ async function fixture() {
   };
   const close = async () => { await hc.dispose(); await f.close(); };
   const runs = async () => (await f.calls()).filter(call => call.argv[0] === 'run');
-  return { f, hc, app, registry, stateRoot, create, close, runs, delegations, presentation, legacy, unavailable: () => { available = false; } };
+  return { f, hc, app, owner, registry, stateRoot, create, close, runs, delegations, presentation, legacy, unavailable: () => { available = false; } };
 }
 
 
@@ -169,14 +169,27 @@ test('pending placement survives app closure', async () => {
   const h = await fixture();
   try {
     const unplacedTerminal = 'box-1.invalid/t5';
+    // The core and layout replies are fixed inputs. Exercise persistence, not CLI startup.
+    const ownerTerminal = h.owner.terminal;
+    const hc: HcClient = {
+      ...h.hc,
+      identity: async () => ownerTerminal,
+      get: async address => address === ownerTerminal.address ? parseTerminal(terminal(address)) : h.hc.get(address),
+    };
+    const app: AppClient = {
+      ...h.app,
+      ownerPlacement: async address => address === ownerTerminal.address ? { ...slot, pane: 'p1' as PaneId } : h.app.ownerPlacement(address),
+    };
     h.unavailable();
-    expect(await h.create(null).reconcile([ready(unplacedTerminal)])).toEqual({ pending: [unplacedTerminal] });
+    expect(await h.create(null, hc).reconcile([ready(unplacedTerminal)])).toEqual({ pending: [unplacedTerminal] });
     expect(await h.runs()).toHaveLength(0);
     await rememberRoamSlot(h.stateRoot, 'session-1', slot);
-    expect(await h.create(null).reconcile([ready(unplacedTerminal)])).toEqual({ pending: [unplacedTerminal] });
+    expect(await h.create(null, hc).reconcile([ready(unplacedTerminal)])).toEqual({ pending: [unplacedTerminal] });
     expect(h.delegations).toEqual([]);
-    expect(await h.create().reconcile([ready(unplacedTerminal)])).toEqual({ pending: [unplacedTerminal] });
-    expect((await createPanePlacementStore(h.stateRoot).read()).slots).toEqual([{ session: 'session-1', ...slot }]);
+    const store = createPanePlacementStore(h.stateRoot);
+    expect((await store.read()).slots).toEqual([{ session: 'session-1', ...slot }]);
+    expect(await h.create(app, hc).reconcile([ready(unplacedTerminal)])).toEqual({ pending: [unplacedTerminal] });
+    expect((await store.read()).slots).toEqual([{ session: 'session-1', ...slot }]);
   } finally { await h.close(); }
 }, 5000);
 

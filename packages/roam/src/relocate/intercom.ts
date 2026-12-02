@@ -792,6 +792,7 @@ export function createLinkDispatcher(root: string, ports: LinkDispatcherPorts): 
   const broker = ports.broker ?? requestLinkBroker;
   const budget = createIntercomForwardBudget();
   const admitted = new WeakMap<NegotiatedLink, Set<string>>();
+  const repliesInFlight = new Set<string>();
   async function dispatch(origin: PolledOrigin | null, op: LinkDispatchOperation, signal: AbortSignal): Promise<LinkResult> {
     const pickedAt = performance.now();
     const refuse = (code: LinkRefusalCode) => linkFailure(hubId, op, code);
@@ -819,6 +820,8 @@ export function createLinkDispatcher(root: string, ports: LinkDispatcherPorts): 
     if (!label(originLabel)) return refuse("invalid-config");
     const endpoints = op.kind === "deliver" ? [op.from, op.target] : [op.from];
     let release: (() => void) | null = null, attempted = false;
+    let replyThread: ReturnType<typeof linkThreadOf> = null, replyAgentDir: string | null = null;
+    let consumeReply: Promise<unknown> | undefined;
     try {
       if (!active()) return refuse("changed");
       if (op.kind === "deliver") {
@@ -849,7 +852,17 @@ export function createLinkDispatcher(root: string, ports: LinkDispatcherPorts): 
       let askUntil = op.kind === "deliver" && op.delivery === "ask" ? pickedAt + op.timeoutMs : Infinity;
       if (!origin && op.kind === "deliver") {
         const thread = linkThreadOf(op);
-        if (thread) {
+        if (thread?.delivery === "reply") {
+          if (repliesInFlight.has(thread.askId)) return refuse("changed");
+          repliesInFlight.add(thread.askId);
+          replyThread = thread;
+          replyAgentDir = agentDir;
+          const checked = await broker(agentDir, { kind: "getReplyGrant", askId: thread.askId, recipient: thread.recipient,
+            expectedBrokerInstanceId: link.hubBrokerInstanceId }, signal);
+          if (checked.kind !== "replyGrant") return refuse(checked.kind === "refused" ? checked.code : "changed");
+          if (checked.generation !== thread.generation || !samePinnedEndpoint(checked.asker, thread.asker)) return refuse("changed");
+          askUntil = Math.min(askUntil, performance.now() + checked.remainingMs);
+        } else if (thread) {
           const checked = await broker(agentDir, { kind: "authorizeThread", ...thread, expectedBrokerInstanceId: link.hubBrokerInstanceId }, signal);
           if (checked.kind !== "threadAuthorized") return refuse(checked.kind === "refused" ? checked.code : "changed");
           askUntil = Math.min(askUntil, performance.now() + checked.remainingMs);
@@ -887,6 +900,10 @@ export function createLinkDispatcher(root: string, ports: LinkDispatcherPorts): 
           stdinForTimeout() {
             refusedAtHandoff = !active() || !route() ? "changed" : checkLinkHomes(root, config, endpoints) ?? "unreachable";
             if (refusedAtHandoff !== "unreachable") throw new Error("Intercom route or endpoint changed");
+            if (replyThread && performance.now() >= askUntil) {
+              refusedAtHandoff = "changed";
+              throw new Error("Intercom reply grant expired before handoff");
+            }
             if (outbound.kind === "deliver" && outbound.delivery === "ask") {
               const timeoutMs = Math.floor(askUntil - performance.now());
               if (timeoutMs <= 0) {
@@ -897,6 +914,12 @@ export function createLinkDispatcher(root: string, ports: LinkDispatcherPorts): 
               return Buffer.from(`${JSON.stringify({ ...outbound, timeoutMs })}\n`);
             }
             attempted = op.kind === "deliver";
+            if (replyThread && replyAgentDir) {
+              const thread = replyThread, dir = replyAgentDir;
+              // The carrier has taken the frame; a lost acknowledgement is now uncertain.
+              consumeReply = Promise.resolve().then(() => broker(dir, { kind: "authorizeThread", ...thread,
+                expectedBrokerInstanceId: link.hubBrokerInstanceId })).catch(() => undefined);
+            }
             return body;
           },
         });
@@ -908,6 +931,10 @@ export function createLinkDispatcher(root: string, ports: LinkDispatcherPorts): 
     } catch { return attempted ? unknown() : refuse("unreachable"); }
     finally {
       if (release) { signal.removeEventListener("abort", release); release(); }
+      if (replyThread) {
+        try { await consumeReply; }
+        finally { repliesInFlight.delete(replyThread.askId); }
+      }
     }
     function checkedLookup(request: LinkLookup, outcome: LinkLookupOutcome): LinkResult {
       if (outcome.kind === "matches") {

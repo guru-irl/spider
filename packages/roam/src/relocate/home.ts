@@ -68,9 +68,18 @@ function findHomeRow(db: Db, id: SessionId): HomeRow | undefined {
   return db.prepare("SELECT * FROM session_homes WHERE session_id=?").get(id) as HomeRow | undefined;
 }
 
-export function readManagedHome(db: Db, id: SessionId): RelocateHome | null {
+export type ExactHome = { kind: "absent" } | { kind: "present"; home: RelocateHome | null };
+
+/** A legacy row is present even though it has no v0 managed home. */
+export function readExactHome(db: Db, id: SessionId): ExactHome {
   sessionId(id);
-  return parseHome(findHomeRow(db, id));
+  const row = findHomeRow(db, id);
+  return row ? { kind: "present", home: parseHome(row) } : { kind: "absent" };
+}
+
+export function readManagedHome(db: Db, id: SessionId): RelocateHome | null {
+  const result = readExactHome(db, id);
+  return result.kind === "present" ? result.home : null;
 }
 
 export function sameManagedHome(a: RelocateHome | null, b: RelocateHome): boolean {

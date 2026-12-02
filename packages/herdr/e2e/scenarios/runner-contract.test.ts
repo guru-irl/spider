@@ -404,7 +404,7 @@ describe('runner boundary and report', () => {
     });
     // R04 is an explicit restart check; R12 remains available by ID.
     // R19 is selectable in headless but excluded from the broad profile.
-    expect(config.stories).toEqual(['R18', 'R10', 'R11', 'R19']);
+    expect(config.stories).toEqual(['R18', 'R10', 'R11', 'R19', 'R24']);
     expect(new Set(config.stories).size).toBe(config.stories.length);
     // @ts-ignore Vite provides import.meta.glob during test transformation.
     const definitions = await discoverScenarios(import.meta.glob('./*.test.ts'));
@@ -604,7 +604,12 @@ describe('runner boundary and report', () => {
       { id: 'S54', tier: 'ci', result: 'blocked', evidence: 'S54.json', reason: 'native-input' },
       { id: 'S55', tier: 'ci', result: 'failed', evidence: 'S55.json', reason: 'cleanup failed' },
     ]);
-    expect(matrix).toHaveLength(76);
+    const linkStories = ['R24', 'R24-homed', 'R24-policy', 'R24-old-box', 'R24-old-hub',
+      'R24-fence', 'R24-origin', 'R24-route', 'R24-latency'];
+    expect(matrix).toHaveLength(76 + linkStories.length);
+    for (const id of linkStories) {
+      expect(matrix.find((row: { id: string }) => row.id === id)).toMatchObject({ result: 'not exercised' });
+    }
     expect(matrix.find((x: { id: string }) => x.id === 'R14').result).toBe('not exercised');
     expect(matrix.find((x: { id: string }) => x.id === 'R18').result).toBe('not exercised');
     expect(matrix.find((x: { id: string }) => x.id === 'R20').result).toBe('not exercised');

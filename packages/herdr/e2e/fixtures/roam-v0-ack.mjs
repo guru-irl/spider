@@ -32,13 +32,18 @@ const replyBytes = Buffer.concat(output);
 const reply = process.exitCode === 0 ? JSON.parse(replyBytes) : null;
 const delivered = reply?.version === 1 && reply.kind === 'socket_delivered' && reply.requestId === request.requestId &&
   reply.machineId === machineId && reply.id === request.message?.id;
-let dropped = false;
+let fault = null;
 if (request.kind === 'deliver' && request.target.address.sessionId === targetId && delivered) {
-  try { renameSync(join(directory, 'armed'), join(directory, 'consumed')); dropped = true; }
-  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  try {
+    const consumed = join(directory, 'consumed');
+    renameSync(join(directory, 'armed'), consumed);
+    fault = readFileSync(consumed, 'utf8');
+    if (fault !== 'drop' && fault !== 'wrong-id') throw new Error('Invalid acknowledgement fault');
+  } catch (error) { if (error.code !== 'ENOENT') throw error; }
 }
 appendFileSync(join(directory, 'agent-calls.jsonl'), JSON.stringify({
   kind: request.kind, requestId: request.requestId, messageId: request.message?.id,
-  targetId: request.target?.address.sessionId, reply: reply?.kind, correlatedDelivery: delivered, dropped,
+  targetId: request.target?.address.sessionId, reply: reply?.kind, correlatedDelivery: delivered, fault,
 }) + '\n');
-if (!dropped) process.stdout.write(replyBytes);
+if (fault === 'wrong-id') process.stdout.write(`${JSON.stringify({ ...reply, id: 'unrelated-delivery' })}\n`);
+else if (fault !== 'drop') process.stdout.write(replyBytes);

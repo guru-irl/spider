@@ -177,7 +177,12 @@ export async function runV0Control(control: V0PublicControl, config: RoamConfig,
   catalog: readonly { id: string; name: string | null }[], services: V0PlacementControlServices,
   io: V0CommandIO, options: { json?: boolean; isForgotten?: (machineId: string) => boolean } = {}): Promise<number> {
   const emit = (result: V0Result<RelocateSuccess | StoppedRelocateSuccess | SettledHome>): number => {
-    if (options.json) io.out(`${JSON.stringify(result)}\n`);
+    const nextStep = !config.intercom.enabled && result.ok && "disposition" in result.value && result.value.disposition === "already-home" &&
+      "firstHomeAssigned" in result.value && result.value.firstHomeAssigned === true &&
+      result.value.home.state === "running" && result.value.home.moveId === null
+      ? "If the session was already running when its first home was assigned, restart it before it can receive intercom messages from other machines."
+      : undefined;
+    if (options.json) io.out(`${JSON.stringify(nextStep && result.ok ? { ...result, value: { ...result.value, nextStep } } : result)}\n`);
     else if (!result.ok) io.err(`${result.refusal.message}\n${result.refusal.nextStep}\n`);
     else if ("stop" in result.value) {
       const { home, stop } = result.value;
@@ -191,6 +196,7 @@ export async function runV0Control(control: V0PublicControl, config: RoamConfig,
       else io.out(`Session is at ${result.value.home.machineId}; terminal ${result.value.terminal}.\n`);
       const branch = result.value.branchRecovery;
       if (branch) io.out(`Git HEAD is detached. The saved branch ${branch.savedBranch} was left unchanged. In the destination checkout, run ${branch.command} to save the imported commit on a branch.\n`);
+      if (nextStep) io.out(`${nextStep}\n`);
       io.out("Processes started outside Spider in this folder keep running.\n");
     }
     else {

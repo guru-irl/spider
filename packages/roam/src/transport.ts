@@ -1,8 +1,12 @@
+import { execFile } from 'node:child_process';
+import { constants, lstatSync, openSync, fstatSync, closeSync, readSync, readdirSync } from 'node:fs';
+import { basename, isAbsolute, join } from 'node:path';
 import { posix } from 'node:path';
 import { createArgvClient } from '@spider/herdr/client/argv-client';
 import { invokeCli, machineAliases } from '@spider/herdr/client/hc';
 import type { CliRequestOptions } from '@spider/herdr/client/cli-transport';
 import { HerdrError, object, parseCore, selectedSocket, text } from '@spider/herdr/client/parse';
+import { identifier } from "@spider/intercom/roam-link";
 import { DEFAULT_LIMITS } from './contracts';
 import { BOOTSTRAP_HOME_SCRIPT, BOOTSTRAP_AGENT_DIRECTORY_SCRIPT, BOOTSTRAP_IDENTITY_SCRIPT, BOOTSTRAP_LEGACY_PAIR_SCRIPT, BOOTSTRAP_SCRIPT, BOOTSTRAP_SETTINGS_SCRIPT } from './bootstrap-script';
 import { getProvisionRemoteScript, isProvisionAction, isProvisionCause, isProvisionReplyCode, UnsupportedProvisioningNodeError } from './provision-remote-script';
@@ -54,6 +58,7 @@ function snapshotCall(options: CallOptions): CallOptions {
     ...(options.postReserveMs === undefined ? {} : { postReserveMs: options.postReserveMs }),
     ...(options.signal === undefined ? {} : { signal: options.signal }),
     ...(options.stdinForTimeout === undefined ? {} : { stdinForTimeout: options.stdinForTimeout }),
+    ...(options.onStdinHandoff === undefined ? {} : { onStdinHandoff: options.onStdinHandoff }),
     ...(options.onConnected === undefined ? {} : { onConnected: options.onConnected }) };
 }
 function privateProtocol(argv: readonly string[]): boolean {
@@ -91,6 +96,14 @@ function deadline(value: number): void {
 }
 
 interface TransportOptions { binary: string; env: Readonly<NodeJS.ProcessEnv>; readonly enrolled: readonly Peer[] }
+const INTERCOM_ROUTE_CHECK_MS = 10_000;
+export interface IntercomRoutePin { handle: Peer; coreId: string }
+interface IntercomRouteTransport {
+  transport: Transport;
+  pin(peer: Peer, signal: AbortSignal): Promise<IntercomRoutePin>;
+  checkPin(pin: IntercomRoutePin, signal: AbortSignal): Promise<boolean>;
+  readBoxMachines(pin: IntercomRoutePin, signal: AbortSignal): Promise<Buffer>;
+}
 export interface ProvisionTransport {
   transport: Transport;
   pinIntercomPeer(peer: Peer): Promise<{ handle: Peer; machineId: string; coreId: string }>;
@@ -104,7 +117,7 @@ export interface ProvisionTransport {
 
 type EnrollmentRoute = Pick<EnrollmentReservation, "alias" | "core">;
 
-async function observeRoute(binary: string, env: Readonly<NodeJS.ProcessEnv>, alias: string, signal: AbortSignal, exactOnly: boolean): Promise<{ core: CoreObservation; connected: boolean }> {
+async function observeRoute(binary: string, env: Readonly<NodeJS.ProcessEnv>, alias: string, signal: AbortSignal, exactOnly: boolean): Promise<{ core: CoreObservation; connected: boolean; remoteSession: unknown }> {
   const call = { timeoutMs: DEFAULT_LIMITS.controlMs, signal };
   const local = parseCore(await invokeCli(binary, ['server', 'status', '--json'], env, DEFAULT_LIMITS.replyBytes, undefined, call), env).coreId;
   const reply = object(await invokeCli(binary, ['machine', 'ls', '--json'], env, DEFAULT_LIMITS.replyBytes, undefined, call));
@@ -121,7 +134,7 @@ async function observeRoute(binary: string, env: Readonly<NodeJS.ProcessEnv>, al
     if (core.local === core.remote) throw new HerdrError('machine-is-local', 'The requested machine is the local core');
     if (!connected) throw new HerdrError('machine-disconnected', 'The requested machine is not connected');
   }
-  return { core, connected };
+  return { core, connected, remoteSession: matches[0].session };
 }
 
 /** Select an exact connected name without probing or trusting the box's Spider identity. */
@@ -136,7 +149,7 @@ export async function observeProvisionRoute(options: Pick<TransportOptions, 'bin
   catch (error) { throw sanitizeBootstrapError(error); }
 }
 
-function transportPorts(options: TransportOptions, journal?: Journal, reservation?: EnrollmentRoute): ProvisionTransport {
+function transportPorts(options: TransportOptions, journal?: Journal, reservation?: EnrollmentRoute): ProvisionTransport & IntercomRouteTransport {
   const pinnedEnrollment = reservation && { alias: reservation.alias, core: { ...reservation.core } };
   const binary = options.binary;
   const client = createArgvClient({ binary, env: options.env });
@@ -180,7 +193,7 @@ function transportPorts(options: TransportOptions, journal?: Journal, reservatio
   }
 
   async function bracket<T>(route: Route, expected: Resolved | undefined, timeoutMs: number,
-    call: (signal: AbortSignal, remainingMs: number, core: CoreObservation) => Promise<T>,
+    call: (signal: AbortSignal, remainingMs: number, core: CoreObservation, remoteSession: unknown) => Promise<T>,
     options?: { signal?: AbortSignal; onConnected?: (connected: boolean) => void }): Promise<{ value: T; core: CoreObservation }> {
     const alias = route.peer.alias;
     const observed = expected ?? current.get(alias);
@@ -217,7 +230,7 @@ function transportPorts(options: TransportOptions, journal?: Journal, reservatio
       let value: T | undefined;
       let failure: unknown;
       let failed = false;
-      try { value = await call(aborter.signal, remaining(), before.core); }
+      try { value = await call(aborter.signal, remaining(), before.core, before.remoteSession); }
       catch (error) { failed = true; failure = error; }
       if (aborter.signal.aborted) throw new HerdrError('cli-aborted', 'CLI request aborted');
       let after: Awaited<ReturnType<typeof observe>>;
@@ -350,6 +363,42 @@ function transportPorts(options: TransportOptions, journal?: Journal, reservatio
 
   return {
     transport,
+    async pin(peer, signal) {
+      const handle = await transport.resolve(peer, { signal, timeoutMs: INTERCOM_ROUTE_CHECK_MS });
+      const state = resolved(handle);
+      if (!validCore(state.core)) throw new HerdrError('core-unavailable', 'Cannot verify the intercom route identity');
+      return { handle, coreId: state.core.remote };
+    },
+    async checkPin(pin, signal) {
+      try {
+        const state = resolved(pin.handle);
+        if (state.core.remote !== pin.coreId) return false;
+        const now = await observe(state.peer.alias, AbortSignal.any([signal, AbortSignal.timeout(INTERCOM_ROUTE_CHECK_MS)]));
+        if (signal.aborted || !sameCore(now.core, state.core) || !now.connected) return false;
+        return resolved(pin.handle) === state;
+      } catch { return false; }
+    },
+    async readBoxMachines(pin, signal) {
+      const state = resolved(pin.handle);
+      if (state.core.remote !== pin.coreId) throw coreChanged();
+      return (await bracket({ kind: 'enrolled', peer: state.peer }, state, INTERCOM_ROUTE_CHECK_MS,
+        async (active, remaining, core, remoteSession) => {
+          if (remoteSession !== null && (typeof remoteSession !== 'string' || !namespace(remoteSession)))
+            throw new HerdrError('invalid-reply', 'The pinned route has no usable core namespace');
+          const until = performance.now() + remaining;
+          const call = (argv: readonly string[]) => client.exec(state.peer.alias,
+            ['/usr/bin/env', `HC_SESSION=${remoteSession ?? 'default'}`, state.peer.core, ...argv],
+            { timeoutMs: Math.max(1, Math.floor(until - performance.now())), signal: active, maxBytes: DEFAULT_LIMITS.replyBytes });
+          const requireCore = async () => {
+            const status = await call(['server', 'status', '--json']);
+            if (parseCore(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(status)), env).coreId !== core.remote) throw coreChanged();
+          };
+          await requireCore();
+          const inventory = await call(['machine', 'ls', '--json']);
+          await requireCore();
+          return inventory;
+        }, { signal })).value;
+    },
     async pinIntercomPeer(peer) {
       const handle = await transport.resolve(peer), state = resolved(handle);
       return { handle, machineId: state.peer.machineId, coreId: state.core.remote };
@@ -681,7 +730,98 @@ export function createTransport(options: TransportOptions): Transport {
   return transportPorts(options).transport;
 }
 
+/** Read-only identity and inventory checks use the same enrolled handles as intercom polls. */
+export function createIntercomLinkTransport(options: TransportOptions): IntercomRouteTransport {
+  return transportPorts(options);
+}
+
 /** A narrow pre-enrollment identity operation, separate from ordinary transport. */
 export function createProvisionTransport(options: TransportOptions, journal: Journal, enrollment?: EnrollmentReservation): ProvisionTransport {
   return transportPorts(options, journal, enrollment);
+}
+
+
+function namespace(name: string): boolean {
+  return identifier(name) && name.trim() === name && name !== '.' && name !== '..' && !/[\\/:*?"<>|]/.test(name);
+}
+function readOwnedCoreState(file: string): string {
+  const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.uid !== process.getuid?.() || st.nlink !== 1 || (st.mode & 0o022) !== 0 || st.size > 4096)
+      throw new Error('Unsafe core state');
+    const bytes = Buffer.alloc(st.size + 1);
+    let offset = 0;
+    for (let count = 0; offset < bytes.length && (count = readSync(fd, bytes, offset, bytes.length - offset, offset));) offset += count;
+    if (offset !== st.size) throw new Error('Core state changed');
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, offset));
+  } finally { closeSync(fd); }
+}
+function accountCoreSockets(binary: string, signal: AbortSignal): Promise<readonly string[]> {
+  if (process.platform !== 'darwin') return Promise.resolve([]);
+  const uid = process.getuid?.();
+  if (uid === undefined) return Promise.reject(new Error("Cannot verify the account's core sockets"));
+  // Standard core binaries can use an explicit socket and a state root unlike the hub's.
+  // Find their owned Unix sockets without reading process environments.
+  const names = new Set(['herdr-core', 'hc', basename(binary)].filter(name => /^[a-zA-Z0-9._-]+$/.test(name)));
+  return new Promise((resolve, reject) => {
+    execFile('/usr/sbin/lsof', ['-nP', '-a', '-u', String(uid), ...[...names].flatMap(name => ['-c', `/^${name.replaceAll('.', '\\.')}$/`]), '-U', '-F0n'],
+      { timeout: DEFAULT_LIMITS.controlMs, maxBuffer: DEFAULT_LIMITS.replyBytes, signal }, (error, stdout, stderr) => {
+        if (error) {
+          if (error.code === 1 && stdout === '' && stderr === '') resolve([]);
+          else reject(error);
+          return;
+        }
+        const sockets = new Set<string>();
+        for (const field of stdout.split('\0')) {
+          const value = field.replace(/^\n/, '');
+          if (!value.startsWith('n/')) continue;
+          const path = value.slice(1);
+          if (/\.holder(?:\.[a-f0-9]{8})?\.sock$/.test(path)) continue;
+          try { const stat = lstatSync(path); if (stat.isSocket() && stat.uid === uid) sockets.add(path); }
+          catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') { reject(error); return; } }
+        }
+        resolve([...sockets]);
+      });
+  });
+}
+
+/** Collect every account core identity, including separate and stopped namespaces. */
+export async function readIntercomHubCoreIds(connection: Pick<TransportOptions, 'binary' | 'env'>, signal: AbortSignal,
+  sockets: typeof accountCoreSockets = accountCoreSockets): Promise<ReadonlySet<string>> {
+  const { binary, env } = connection;
+  const selected = selectedSocket(env), home = env.HOME;
+  if (!home || !isAbsolute(home)) throw new Error('Cannot locate core state');
+  const stateRoots = new Set([join(home, '.local', 'state'), ...(env.XDG_STATE_HOME ? [env.XDG_STATE_HOME] : [])]);
+  const ids = new Set<string>(), paths = new Set([selected, ...await sockets(binary, signal)]);
+  for (const state of stateRoots) {
+    if (!isAbsolute(state)) throw new Error('Cannot locate core state');
+    const root = join(state, 'herdr-core');
+    let entries;
+    try { entries = readdirSync(root, { withFileTypes: true }); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue; throw error; }
+    if (entries.length > 512 || lstatSync(root).uid !== process.getuid?.() || !lstatSync(root).isDirectory()) throw new Error('Unsafe core state directory');
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue; // Runtime and config files are not namespaces.
+      if (!namespace(entry.name)) throw new Error('Invalid core namespace');
+      const dir = join(root, entry.name);
+      if (lstatSync(dir).uid !== process.getuid?.()) throw new Error('Unsafe core namespace');
+      const id: unknown = object(JSON.parse(readOwnedCoreState(join(dir, 'core.json')))).id;
+      if (!identifier(id, 4096) || id.trim() !== id) throw new Error('Invalid core identity');
+      ids.add(id);
+    }
+  }
+  // Never start a core: server status in the supported versions requires an existing daemon.
+  if (paths.size > 128) throw new Error('Core socket inventory is too large');
+  const observations = await Promise.all([...paths].map(async path => {
+    const scoped = { ...env, HC_SOCKET: path };
+    return parseCore(await invokeCli(binary, ['server', 'status', '--json'], scoped, DEFAULT_LIMITS.replyBytes, undefined,
+      { signal, timeoutMs: DEFAULT_LIMITS.controlMs }), scoped).coreId;
+  }));
+  for (const id of observations) {
+    if (!identifier(id, 4096) || id.trim() !== id) throw new Error('Invalid running core identity');
+    ids.add(id);
+  }
+  if (signal.aborted) throw new Error('Core inventory cancelled');
+  return ids;
 }

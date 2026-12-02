@@ -2,22 +2,23 @@ import { afterEach, expect, it, vi } from "vitest";
 import { assignInitialHome, sessionHome } from "../homes";
 import * as staging from "../staging";
 import { createSync } from "../sync";
-import { BOX, HUB, network } from "./sync-fixture";
+import { createV0Runtime } from "../relocate/runtime";
+import { BOX, BOX2, HUB, network } from "./sync-fixture";
 
 const fixtures: ReturnType<typeof network>[] = [];
 afterEach(() => {
   vi.restoreAllMocks();
   for (const fixture of fixtures.splice(0)) fixture.close();
 });
-function fixture() {
-  const result = network();
+function fixture(machines?: string[]) {
+  const result = network(machines);
   fixtures.push(result);
   vi.spyOn(staging, "defaultStagingRoot").mockReturnValue(result.root);
   return result;
 }
-function sync(f: ReturnType<typeof network>) {
+function sync(f: ReturnType<typeof network>, assignLegacyFirstHomes?: boolean) {
   return createSync({ config: f.config, globalDb: f.global.db, transport: f.transport,
-    journal: f.journal, clock: f.clock, stores: f.stores });
+    journal: f.journal, clock: f.clock, stores: f.stores, assignLegacyFirstHomes });
 }
 const moveId = "v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 
@@ -32,11 +33,49 @@ it.each(["running", "moving", "stopped"] as const)("sync preserves a v0 %s home 
   // Discovery must not bypass the legacy API's refusal to interpret this row.
   expect(sessionHome(f.global.db, "session-a")).toBe("unknown");
   expect(() => assignInitialHome(f.global.db, "session-a", BOX, HUB)).toThrow("Home lookup failed");
-  const results = await sync(f).sync(BOX);
+  const results = await sync(f, false).sync(BOX);
   expect(results.filter(result => result.code !== 0)).toEqual([]);
   expect(results).toContainEqual(expect.objectContaining({ code: 0, reason: "pushed" }));
   expect(f.global.db.prepare("SELECT * FROM session_homes WHERE session_id=?").get("session-a")).toEqual(expected);
   expect(f.remotes.get(BOX)!.global.db.prepare("SELECT * FROM session_homes WHERE session_id=?").get("session-a")).toEqual(expected);
+});
+
+it.each(["unique", "conflict"])("upgraded sync does not assign a home for %s origins", async id => {
+  const f = fixture([BOX, BOX2]);
+  f.seed(BOX, "unique");
+  f.seed(BOX, "conflict");
+  f.seed(BOX2, "conflict");
+  const results = await sync(f, false).sync();
+  expect(results.filter(result => result.code !== 0)).toEqual([]);
+  expect(f.stores.origins().get("unique")).toEqual(new Set([BOX]));
+  expect(f.stores.origins().get("conflict")).toEqual(new Set([BOX, BOX2]));
+  const rawHomeRow = f.global.db.prepare("SELECT * FROM session_homes WHERE session_id=?");
+  expect(rawHomeRow.get(id)).toBeUndefined();
+});
+
+it("the v0 runtime pulls rows without granting a legacy first home", async () => {
+  const f = fixture();
+  f.seed(BOX, "runtime-resident");
+  const root = f.global.root;
+  const runtime = createV0Runtime(root, {
+    openCore: () => ({ config: f.config, db: f.global.db, root, close() {} }),
+    clock: f.clock,
+    transport: { ...f.transport, async exec(peer, argv, options) {
+      if (argv[2] !== "--v0") return f.transport.exec(peer, argv, options);
+      const frame = JSON.parse(options.stdin!.toString());
+      const value = frame.kind === "data"
+        ? { outcome: JSON.parse((await f.transport.exec(peer, ["roam", "agent", JSON.stringify(frame.operation)], options)).toString()) }
+        : { wire: JSON.parse((await f.transport.exec(peer, ["roam", "artifact", "receive", JSON.stringify(frame.input)],
+            { ...options, stdin: frame.bytes === null ? undefined : Buffer.from(frame.bytes, "base64") })).toString()) };
+      return Buffer.from(JSON.stringify({ ok: true, value: { version: 1, ...value } }));
+    } },
+  });
+  try {
+    const results = await runtime.sync.sync(BOX);
+    expect(results.filter(result => result.code !== 0)).toEqual([]);
+    expect(results).toContainEqual(expect.objectContaining({ reason: "pulled" }));
+    expect(runtime.options.globalDb.prepare("SELECT 1 FROM session_homes WHERE session_id=?").get("runtime-resident")).toBeUndefined();
+  } finally { await runtime.close(); }
 });
 
 it("a v0 home appearing during initial assignment wins without aborting sync", async () => {

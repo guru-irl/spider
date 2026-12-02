@@ -5,8 +5,8 @@ import { dirname, isAbsolute, join, relative } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 /** Install only fixture-owned state; the CLI, SDK and release remain the actual packaged artifacts. */
-export async function stageRoamDestination(input: { root: string; sourceAgent: string; box: string; home: string; release: string; checkout: string; cli: string }): Promise<{ agent: string; cli: string }> {
-  const { root, sourceAgent, box, home, release, checkout, cli } = input;
+export async function stageRoamDestination(input: { root: string; sourceAgent: string; box: string; home: string; release: string; sourceRelease?: string; checkout: string; cli: string }): Promise<{ agent: string; cli: string }> {
+  const { root, sourceAgent, box, home, release, sourceRelease = release, checkout, cli } = input;
   const sdk = join(checkout, 'node_modules/@earendil-works/pi-coding-agent');
   await Promise.all(['dist/extension.js', 'scripts/intercom-switchover.mjs', 'scripts/extension-shim.mjs'].map(path => access(join(release, path))));
   await access(join(sdk, 'dist/index.js')); await access(cli);
@@ -18,7 +18,7 @@ export async function stageRoamDestination(input: { root: string; sourceAgent: s
   const settings = JSON.parse(await readFile(join(sourceAgent, 'settings.json'), 'utf8')) as { packages?: unknown; [key: string]: unknown };
   if (!Array.isArray(settings.packages)) throw new Error('fixture settings lack packages');
   let matches = 0;
-  settings.packages = settings.packages.map(item => item === release ? (matches++, stagedRelease) : item);
+  settings.packages = settings.packages.map(item => item === sourceRelease ? (matches++, stagedRelease) : item);
   if (matches !== 1) throw new Error('fixture settings must declare the release once');
   await mkdir(agent, { recursive: true, mode: 0o700 });
   await mkdir(join(box, 'roam'), { recursive: true, mode: 0o700 });

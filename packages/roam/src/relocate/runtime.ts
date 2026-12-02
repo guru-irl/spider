@@ -1,3 +1,4 @@
+import { createLinkDispatcher } from "./intercom";
 import { execFile } from "node:child_process";
 import { join } from "node:path";
 import { openDb, openDbReadOnly, type Db } from "@spider/db-core";
@@ -30,6 +31,7 @@ import { createV0SyncTransport, createV0ArtifactTransport, guardV0PeerTransport,
 import { checkMacSourceWriters, exactHome, localHerdrConnection } from "./local";
 import { parseCaptured, pendingRelocateCheckpoints } from "./journal";
 import { resolveVerifiedArtifact } from "./transfer";
+import { observeLinkManagerStartup, startManagedIntercomLinks, type ManagedIntercomLinks } from "./relay-service";
 import { createHomeSupervisor } from "./supervisor";
 import { serveV0Control, summarizeSync, type V0HubControlServices, type V0PlacementControlServices, type V0PresentationControl, type V0ProgressControl, type V0SessionControlServices, type V0SyncOutcome } from "./service";
 import type { RelocateAdapterOptions, HomeStore, RelocateHome, RunningHome, SessionId, SetHomeRequest, V0Result } from "./types";
@@ -41,6 +43,7 @@ export interface V0RuntimeOverrides {
   clock?: Clock;
   gitRun?: GitPorts["run"];
   liveHub?: boolean;
+  startIntercomLinks?: typeof startManagedIntercomLinks;
   localRecovery?: true;
 }
 export interface V0Runtime {
@@ -132,7 +135,7 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
     const isHub = config.role === "hub" && config.machineId === config.hubMachineId;
     const liveHub = overrides.liveHub && isHub;
     let reconciler: SessionReconciler | undefined;
-    const sync=createSync({config,globalDb:core.db,transport,journal,clock:localClock,stores,
+    const sync=createSync({config,globalDb:core.db,transport,journal,clock:localClock,stores,assignLegacyFirstHomes:false,
       ...(liveHub && { onPeerSync(peer) { reconciler?.afterPeerSync(peer.machineId); } }),
     });
     const git:GitPorts={run:overrides.gitRun ?? runGit,journal,limits:core.config.limits,scratch:join(root,"roam","staging"),worktreeCommand:null};
@@ -399,25 +402,44 @@ export async function recoverMacHomeWithoutHub(root: string, request: SetHomeReq
   });
 }
 
-export async function startV0Hub(root: string, overrides: V0RuntimeOverrides = {}): Promise<{stop():Promise<void>}> {
-  let ready!: (service: { stop(): Promise<void> }) => void, rejectReady!: (error: unknown) => void;
-  const started = new Promise<{stop():Promise<void>}>((resolve, reject) => { ready = resolve; rejectReady = reject; });
+type RunningV0Hub = { stop(): Promise<void>; intercomLinks: ManagedIntercomLinks | null };
+export async function startV0Hub(root: string, overrides: V0RuntimeOverrides = {}): Promise<RunningV0Hub> {
+  let ready!: (service: RunningV0Hub) => void, rejectReady!: (error: unknown) => void;
+  const started = new Promise<RunningV0Hub>((resolve, reject) => { ready = resolve; rejectReady = reject; });
   let release!: () => void;
   const hold = new Promise<void>(resolve => { release = resolve; });
   const lifetime = withV0HubLock(root, async () => {
     const service = await startLockedV0Hub(root, overrides);
-    ready({ stop() { release(); return lifetime; } });
+    ready({ intercomLinks: service.intercomLinks, stop() { release(); return lifetime; } });
     try { await hold; } finally { await service.stop(); }
   });
   void lifetime.catch(rejectReady);
   return started;
 }
 
-async function startLockedV0Hub(root: string, overrides: V0RuntimeOverrides): Promise<{stop():Promise<void>}> {
+async function startLockedV0Hub(root: string, overrides: V0RuntimeOverrides): Promise<RunningV0Hub> {
   const runtime=createV0Runtime(root,{...overrides,liveHub:true});
+  let intercomLinks: ManagedIntercomLinks | null = null;
+  let dispatcher: ReturnType<typeof createLinkDispatcher> | undefined;
   try {
     if(runtime.options.config.role!=="hub" || runtime.options.config.machineId!==runtime.options.config.hubMachineId)throw new Error("mac-required");
-    const socket=await serveV0Control(root,runtime.services);
+    // Intercom is optional. A bad core selection cannot stop local roaming control.
+    const startLinks = overrides.startIntercomLinks ?? (overrides.openCore ? undefined : startManagedIntercomLinks);
+    if (startLinks) {
+      const hubId = runtime.options.config.machineId;
+      try {
+        intercomLinks = startLinks(root, hubId, runtime.options.clock, (origin, operation, signal) => dispatcher?.forward(origin, operation, signal) ?? Promise.reject(new Error("Intercom dispatcher is unavailable")));
+        if (intercomLinks.exec && intercomLinks.retireLink) dispatcher = createLinkDispatcher(root, {
+          currentLink: intercomLinks.currentLink, checkCurrent: intercomLinks.checkCurrent,
+          retireLink: intercomLinks.retireLink, exec: intercomLinks.exec,
+        });
+      }
+      catch { /* Local roaming control remains available. */ }
+      observeLinkManagerStartup(root, hubId, intercomLinks !== null);
+    }
+    const services = { ...runtime.services, intercomLinks, intercomDispatch: dispatcher?.local,
+      intercomGeneration: (machineId: string) => intercomLinks?.currentLink(machineId)?.generation ?? null };
+    const socket=await serveV0Control(root,services);
     let cancelConfigCheck: (() => void) | undefined;
     let enabled: boolean | undefined;
     const checkConfig = () => {
@@ -431,11 +453,11 @@ async function startLockedV0Hub(root: string, overrides: V0RuntimeOverrides): Pr
     };
     checkConfig();
     let stopping:Promise<void>|undefined;
-    return {stop(){return stopping ??= (async()=>{
+    return { intercomLinks, stop(){return stopping ??= (async()=>{
       cancelConfigCheck?.(); runtime.sync.stop();
-      try{await socket.close();}finally{await runtime.close();}
+      try { await Promise.all([intercomLinks?.stop(), socket.close()]); } finally { await runtime.close(); }
     })();}};
-  } catch(error) {await runtime.close();throw error;}
+  } catch(error) { await intercomLinks?.stop(); await runtime.close(); throw error; }
 }
 export async function startV0Supervisor(root: string, overrides: V0RuntimeOverrides = {}): Promise<{stop():Promise<void>}> {
   const runtime=createV0Runtime(root,overrides);

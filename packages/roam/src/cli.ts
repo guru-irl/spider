@@ -1,7 +1,8 @@
+import { runIntercomLinkReceive } from "./relocate/intercom";
 import { emitSessionRefusal, parseV0Control, runV0Control, runSessionAction, sessionStatusText, readV0Confirmation } from "./relocate/cli";
-import { createV0Intercom } from "./relocate/intercom";
-import { runV0LinkOnce } from "./relocate/relay-poll";
-import { startV0Relay } from "./relocate/relay-service";
+import { runIntercomLinkPoll, runIntercomLinkProbe, runV0LinkOnce } from "./relocate/relay-poll";
+import { requestLinkBroker } from "@spider/intercom/broker/roam-link-client";
+import { readV0Routes } from "./relocate/intercom-routes";
 import { RELAY_HOLD_MS, RELAY_POLL_MAX_BYTES } from "@spider/intercom/relay-protocol";
 import { parseV0AgentReply, parseV0AgentRequest, parseV0RelayAgentRequest, V0_INTERCOM_BYTES, type V0AgentReply } from "@spider/intercom/roam-v0";
 import { readPeerRevocation } from "./revocation";
@@ -19,15 +20,14 @@ import { controlRefusal, controlText, sourceCleanupStatusText, parseProvisionOpt
 import type { RunDisabledForget } from "./disabled-forget-contract";
 import { ReadinessParseError } from "@spider/db-core/roam/readiness";
 import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync, realpathSync } from "node:fs";
-import { spawnBrokerIfNeeded } from "@spider/intercom/broker/spawn";
+import { existsSync } from "node:fs";
 import { setupBox, setupFailureText, setupHub } from "./setup";
 import { validProvisionPath } from "./provision-input";
 import { runProvisionCli } from "./provision-cli";
 import { removePeer } from "./peer-removal";
 import { observeLocalHosting } from "./production-supervisor";
 import { homedir, userInfo } from "node:os";
-import { isAbsolute, join, posix, resolve } from "node:path";
+import { isAbsolute, join, posix } from "node:path";
 import { roamingCliEntry } from "./package-layout";
 import { inspectLocalConsumers, isPendingLaunchDiagnostic, localHubServiceDiagnostics, localPendingMoveDiagnostics, localPendingLaunchDiagnostics, localStoreInventoryDiagnostics, localHostingWarningDiagnostics, localMoveSetupDiagnostics, localPublicationDiagnostics, localPrivateTransferDiagnostics, runLocalDoctor, runLocalStatus } from "./local-diagnostics";
 import { inspectLegacyUpgrade, legacyUpgradeDiagnostic } from "./legacy-upgrade";
@@ -220,7 +220,19 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
       const request = parseV0AgentRequest(input) ?? parseV0RelayAgentRequest(input);
       if (!request) throw new Error("Invalid private intercom request");
       const requestId = request.version === 2 ? request.request.requestId : request.requestId;
-      const reply = await (options?.v0?.intercom ?? ((raw, targetRoot) => createV0Intercom(targetRoot).handle(raw)))(request, root);
+      const plain = request.version === 2 ? request.request : request;
+      const refuseLegacy = async (): Promise<V0AgentReply> => {
+        const config = readLocalIdentity(root);
+        let code: "unauthorized" | "unreachable" | "unsupported" = "unauthorized";
+        if (config.role === "box" && plain.toMachineId === config.machineId) {
+          const { agentDir } = readV0Routes(root, config);
+          const ready = await requestLinkBroker(agentDir, { kind: "ready" });
+          // Preserve the v0 error vocabulary for old callers. No v0 lookup or delivery runs.
+          code = ready.kind === "refused" && ready.code === "unreachable" ? "unreachable" : "unsupported";
+        }
+        return { version: 1, requestId, machineId: config.machineId, kind: "refused", code };
+      };
+      const reply = options?.v0?.intercom ? await options.v0.intercom(request, root) : await refuseLegacy();
       const parsed = parseV0AgentReply(reply, request.version === 2 && request.thread?.kind === "reply");
       if (!parsed || parsed.requestId !== requestId) throw new Error("Invalid private intercom reply");
       const output = `${JSON.stringify(parsed)}\n`;
@@ -229,19 +241,48 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
       return 0;
     } catch { io.err("Invalid or unavailable private intercom request.\n"); return 2; }
   }
+  if (argv[0] === "roam" && argv[1] === "agent" && argv[2] === "--v0" && argv[3] === "resident-fence") {
+    try {
+      if (!privateRoot || argv.length !== 4) throw new Error("An explicit root is required");
+      const { callLocalResidentFence, parseResidentFenceRequest, RESIDENT_FENCE_BYTES } = await import("./relocate/adapters");
+      const bytes = await readArtifactInput(RESIDENT_FENCE_BYTES, options?.stdin);
+      const request = parseResidentFenceRequest(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
+      const config = readLocalIdentity(root);
+      if (!request || !config.enabled || config.role !== "box" || config.machineId === config.hubMachineId ||
+          request.sourceMachineId !== config.machineId || request.hubMachineId !== config.hubMachineId) throw new Error("Resident fence refused");
+      const result = await callLocalResidentFence(root, request);
+      if (result === "unavailable") throw new Error("Resident fence refused");
+      io.out(`${JSON.stringify(result === "acknowledged" ? { ...request, ok: true } : { ...request, ok: false, reason: result })}\n`);
+      return 0;
+    } catch { io.err("Invalid or unavailable private resident fence.\n"); return 2; }
+  }
+  if (argv[0] === "roam" && argv[1] === "agent" && argv[2] === "--v0" && argv[3] === "intercom-link") {
+    try {
+      if (!privateRoot) throw new Error("An explicit root is required");
+      const reply = argv[4] === "probe" && argv.length === 6
+        ? await runIntercomLinkProbe(root, argv[5], await readArtifactInput(V0_INTERCOM_BYTES, options?.stdin))
+        : argv[4] === "poll" && argv.length === 5
+        ? await runIntercomLinkPoll(root, await readArtifactInput(RELAY_POLL_MAX_BYTES, options?.stdin))
+        : argv[4] === "receive" && argv.length === 7
+        ? await runIntercomLinkReceive(root, argv[5], argv[6], await readArtifactInput(V0_INTERCOM_BYTES, options?.stdin)) : null;
+      if (!reply) throw new Error("Invalid private intercom link arguments");
+      io.out(reply.toString("utf8"));
+      return 0;
+    } catch { io.err("Invalid or unavailable private intercom link.\n"); return 2; }
+  }
   if (argv[0] === "roam" && argv[1] === "agent" && argv[2] === "--v0" && argv[3] === "link") {
     try {
       const holdMs = argv[5] === "0" ? 0 : argv[5] === String(RELAY_HOLD_MS) ? RELAY_HOLD_MS : null;
       if (argv.length !== 6 || argv[4] !== "--hold-ms" || holdMs === null) throw new Error("Invalid private link arguments");
       const input = await readArtifactInput(RELAY_POLL_MAX_BYTES, options?.stdin);
-      io.out((await runV0LinkOnce(root, input, holdMs)).toString("utf8"));
+      io.out((await runV0LinkOnce(root, input, holdMs, undefined, true)).toString("utf8"));
       return 0;
     } catch { io.err("Invalid or unavailable private relay poll.\n"); return 2; }
   }
   if (argv[0] === "roam" && argv[1] === "agent" && argv[2] === "--v0" && argv[3] === "relay") {
     if (argv.length !== 4) { io.err("Invalid private relay arguments.\n"); return 2; }
-    try { await runV0Service(() => startV0Relay(root)); return 0; }
-    catch { io.err("The v0 relay could not start. Check its configuration, process lock, and selected Herdr core.\n"); return 1; }
+    io.err("Intercom links are managed by the running roaming hub. Upgrade both machines.\n");
+    return 1;
   }
   if (argv[0] === "roam" && argv[1] === "agent" && argv[2] === "--v0") {
     if (argv.length !== 3) { io.out(`${JSON.stringify({ ok: false, refusal: { code: "invalid-arguments", message: "Invalid private v0 request.", nextStep: "Use the private v0 agent protocol." } })}\n`); return 2; }
@@ -415,11 +456,11 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
   if (privateRoot && argv.length === 3 && argv[0] === "roam" && argv[1] === "intercom" && argv[2] === "start-broker") {
     try {
       const config = readLocalIdentity(root), agentDir = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
-      const info = lstatSync(agentDir);
-      if (config.role !== "box" || !isAbsolute(agentDir) || resolve(agentDir) !== agentDir || realpathSync(agentDir) !== agentDir ||
-          !info.isDirectory() || info.isSymbolicLink() || (info.mode & 0o022) !== 0 || typeof process.getuid === "function" && info.uid !== process.getuid()) throw new Error("unsafe-broker-start");
+      const { assertBrokerStartDirectory, startGuardedIntercomBroker } = await import("./relocate/adapters");
+      if (config.role !== "box") throw new Error("unsafe-broker-start");
+      assertBrokerStartDirectory(agentDir);
       const doctor = await runLocalDoctor({ root, inspectIntercomDoctor: true,
-        ensureIntercomBroker: () => spawnBrokerIfNeeded("npx", ["--no-install", "tsx"], { agentDir }) });
+        ensureIntercomBroker: () => startGuardedIntercomBroker(root, agentDir) });
       io.out(`${JSON.stringify({ version: 1, kind: "intercom-broker-start", ok: true, machineId: config.machineId, doctor })}\n`);
     } catch (error) { io.out(`${JSON.stringify({ version: 1, kind: "intercom-broker-start", ok: false, causeCode: brokerStartupCause(error) })}\n`); }
     return 0;

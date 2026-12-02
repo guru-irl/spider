@@ -1,3 +1,11 @@
+import { decodeBoxToHubLinkOperation, decodeHubToBoxLinkOperation, decodeLinkFrame, identifier, label, linkDeliveryFits,
+  type HubLinkDelivery, type LinkDelivery, type LinkLookup, type LinkLookupOutcome, type LinkOperation, type LinkOutcome, type LinkRefusalCode, type LinkResult, type PinnedEndpoint,
+} from "@spider/intercom/roam-link";
+import { linkThreadOf, requestLinkBroker, samePinnedEndpoint, waitForLinkReply, type LinkAskOutcome, type LinkBrokerReply } from "@spider/intercom/broker/roam-link-client";
+import { submissionFailure } from "@spider/intercom/broker/relay-links";
+import type { ManagedIntercomLinks, NegotiatedLink } from "./relay-service";
+import { readPeerRevocation } from "../revocation";
+import { createIntercomForwardBudget } from "./intercom-forward-budget";
 import { randomUUID } from "node:crypto";
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
@@ -19,11 +27,11 @@ import { isMachineId } from "../machine-id";
 import { filterRevokedHubPeers, PeerRouteJournalError } from "../peer-publication";
 import { readLocalIdentity } from "../runtime";
 import { createTransport } from "../transport";
-import { createHomeStore } from "./home";
+import { createHomeStore, readExactHome } from "./home";
 import { localHerdrConnection } from "./local";
-import { isV0Alias, readV0Routes, type V0Routes } from "./intercom-routes";
+import { isV0Alias, readIntercomBoxAgentDir, readManagedIntercomRoutes, readV0Routes, sameIntercomRoute, type V0Routes } from "./intercom-routes";
 import { configuredRelayLinks, routeV0Relay } from "./intercom-relay-route";
-import { observeV0HerdrRoutes } from "./relay-poll";
+import { observeV0HerdrRoutes, type PolledOrigin } from "./relay-poll";
 import type { RelocateHome, SessionId } from "./types";
 
 export interface V0IntercomDeps {
@@ -91,7 +99,7 @@ function samePeer(a: Peer, b: Peer): boolean {
   return a.machineId === b.machineId && a.alias === b.alias && a.node === b.node && a.pi === b.pi &&
     a.cli === b.cli && a.core === b.core && a.globalRoot === b.globalRoot && a.agentDir === b.agentDir && a.coreUnit === b.coreUnit;
 }
-function selectedTarget(to: string): { kind: "bare"; value: string } | { kind: "qualified"; machine: string; value: string } | null {
+export function selectedTarget(to: string): { kind: "bare"; value: string } | { kind: "qualified"; machine: string; value: string } | null {
   if (!to) return null;
   const slash = to.indexOf("/");
   if (slash < 0) return { kind: "bare", value: to };
@@ -700,4 +708,296 @@ export function createV0RelayForwarder(root: string, deps: V0IntercomDeps = {}):
       return relayUnknown(message.id);
     } catch { return attempted ? relayUnknown(message.id) : refuse("unreachable"); }
   };
+}
+
+
+// The daemon derives local origin from a checked broker registration. The
+// polled path derives it from the route that supplied the frame.
+export type LinkDispatchOperation = LinkLookup | LinkDelivery;
+export interface LinkDispatcherPorts extends Pick<ManagedIntercomLinks, "currentLink" | "checkCurrent"> {
+  retireLink(link: NegotiatedLink): void;
+  exec: Transport["exec"];
+  broker?: typeof requestLinkBroker;
+}
+
+function checkLinkHomes(root: string, config: RoamConfig, endpoints: readonly PinnedEndpoint[]): LinkRefusalCode | null {
+  try {
+    const db = openRoamPathReadOnly(join(root, "spider.db"));
+    if (!db) return "home-unreadable";
+    try {
+      const meta = db.prepare("SELECT machine_id, store_key FROM roam_meta WHERE id=1").get() as { machine_id?: unknown; store_key?: unknown } | undefined;
+      if (meta?.machine_id !== config.machineId || meta.store_key !== "global" && meta.store_key !== null) return "home-unreadable";
+      for (const endpoint of endpoints) {
+        const row = readExactHome(db, endpoint.sessionId as SessionId);
+        if (endpoint.pin.kind === "resident") {
+          if (row.kind !== "absent") return "changed";
+        } else {
+          const code = homeCode(row.kind === "present" ? row.home : null, endpoint.machineId, endpoint.pin.homeEpoch);
+          if (code) return code;
+        }
+      }
+      return null;
+    } finally { db.close(); }
+  } catch { return "home-unreadable"; }
+}
+
+function linkHeader(machineId: string, operation: LinkDispatchOperation) {
+  return { kind: "result", machineId, generation: operation.generation, operationId: operation.operationId } as const;
+}
+function linkFailure(machineId: string, operation: LinkDispatchOperation, code: LinkRefusalCode): LinkResult {
+  const header = linkHeader(machineId, operation);
+  return operation.kind === "deliver"
+    ? { ...header, for: "deliver", outcome: { kind: "refused", id: operation.message.id, code } }
+    : { ...header, for: "lookup", outcome: { kind: "refused", code } };
+}
+function lookupOutcome(result: LinkBrokerReply): LinkLookupOutcome {
+  if (result.kind === "refused") return result;
+  if (result.kind !== "matches") return { kind: "refused", code: "incomplete" };
+  const [first, ...rest] = result.rows;
+  return first ? { kind: "matches", rows: [first, ...rest] } : { kind: "refused", code: "no-match" };
+}
+function resultMatches(result: LinkResult, machineId: string, op: LinkDispatchOperation): boolean {
+  return result.machineId === machineId && result.generation === op.generation && result.operationId === op.operationId &&
+    result.for === op.kind && (result.for !== "deliver" || op.kind === "deliver" && result.outcome.id === op.message.id);
+}
+
+/** Raw helper ingress is a box-only entry point, even when it names the hub as relay. */
+export async function runIntercomLinkReceive(root: string, relayId: string, instanceId: string, bytes: Buffer,
+  signal?: AbortSignal): Promise<Buffer | null> {
+  const operation = decodeLinkFrame(bytes, decodeHubToBoxLinkOperation);
+  if (!operation || operation.kind !== "deliver" && operation.kind !== "lookup" || !identifier(instanceId)) return null;
+  const config = readLocalIdentity(root);
+  const response = (result: LinkResult) => Buffer.from(`${JSON.stringify(result)}\n`);
+  const refuse = (code: LinkRefusalCode) => response(linkFailure(config.machineId, operation, code));
+  const dir = readIntercomBoxAgentDir(root, config, operation.toMachineId, relayId);
+  if (!dir || !isMachineId(relayId) || !isMachineId(operation.from.machineId) || operation.from.machineId === config.machineId ||
+      readPeerRevocation(root, relayId) || operation.from.machineId !== relayId && readPeerRevocation(root, operation.from.machineId))
+    return refuse("unauthorized");
+  const result = await requestLinkBroker(dir, operation.kind === "deliver"
+    ? { kind: "deliver", delivery: operation, relayId, expectedBrokerInstanceId: instanceId }
+    : { kind: "boxLookup", lookup: operation, relayId, expectedBrokerInstanceId: instanceId }, signal);
+  const header = linkHeader(config.machineId, operation);
+  if (operation.kind === "lookup") return response({ ...header, for: "lookup", outcome: lookupOutcome(result) });
+  return result.kind === "delivery" ? response({ ...header, for: "deliver", outcome: result.outcome })
+    : refuse(result.kind === "refused" ? result.code : "incomplete");
+}
+
+export interface LinkDispatcher {
+  forward(origin: PolledOrigin, operation: LinkOperation, signal: AbortSignal): Promise<LinkResult>;
+  local(operation: LinkDispatchOperation, signal: AbortSignal): Promise<LinkResult>;
+}
+
+export function createLinkDispatcher(root: string, ports: LinkDispatcherPorts): LinkDispatcher {
+  const hubId = readLocalIdentity(root).machineId;
+  const broker = ports.broker ?? requestLinkBroker;
+  const budget = createIntercomForwardBudget();
+  const admitted = new WeakMap<NegotiatedLink, Set<string>>();
+  // A broker failure after handoff must not make its still-live grant reusable.
+  const spentReplies = new WeakMap<NegotiatedLink, Set<string>>();
+  const repliesInFlight = new Set<string>();
+  async function dispatch(origin: PolledOrigin | null, op: LinkDispatchOperation, signal: AbortSignal): Promise<LinkResult> {
+    const pickedAt = performance.now();
+    const refuse = (code: LinkRefusalCode) => linkFailure(hubId, op, code);
+    const unknown = (): LinkResult => op.kind === "deliver"
+      ? { ...linkHeader(hubId, op), for: "deliver", outcome: { kind: "unknown", id: op.message.id } } : refuse("unreachable");
+    const fromMachineId = origin?.machineId ?? hubId;
+    let config: RoamConfig;
+    try { config = readLocalIdentity(root); } catch { return refuse("invalid-config"); }
+    if (config.machineId !== hubId || config.role !== "hub" || hubId !== config.hubMachineId || !config.enabled || config.intercom.enabled ||
+        fromMachineId !== op.from.machineId || (origin ? op.toMachineId !== hubId : op.toMachineId === hubId)) return refuse("unauthorized");
+    if (op.kind === "deliver") {
+      if (!linkDeliveryFits(op)) return refuse("invalid");
+      if (op.target.machineId !== op.toMachineId || op.target.scopeId !== op.from.scopeId) return refuse("unauthorized");
+      if (op.target.sessionId === op.from.sessionId) return refuse("self");
+    }
+    const boxId = origin ? fromMachineId : op.toMachineId;
+    const link = ports.currentLink(boxId);
+    if (!link || link.generation !== op.generation || origin && origin.generation !== op.generation) return refuse("changed");
+    const active = () => !signal.aborted && ports.currentLink(boxId) === link;
+    const route = () => readManagedIntercomRoutes(root, readLocalIdentity(root)).find(peer => sameIntercomRoute(link.peer, peer));
+    let peer: Peer | undefined;
+    try { peer = route(); } catch { return refuse("invalid-config"); }
+    if (!peer) return refuse("unauthorized");
+    const originLabel = origin ? peer.alias : config.intercom.machineAlias ?? "hub";
+    if (!label(originLabel)) return refuse("invalid-config");
+    const endpoints = op.kind === "deliver" ? [op.from, op.target] : [op.from];
+    let release: (() => void) | null = null, attempted = false;
+    let replyThread: ReturnType<typeof linkThreadOf> = null, replyAgentDir: string | null = null;
+    let consumeReply: Promise<unknown> | undefined;
+    try {
+      if (!active()) return refuse("changed");
+      if (op.kind === "deliver") {
+        const ids = admitted.get(link) ?? new Set<string>();
+        if (ids.has(op.operationId)) return refuse("changed");
+        if (ids.size >= 4096) { ports.retireLink(link); return refuse("changed"); }
+        admitted.set(link, ids);
+        ids.add(op.operationId);
+        release = budget.tryReserveDelivery(origin ? fromMachineId : null, op.toMachineId);
+        if (!release) return refuse("rate-limited");
+        signal.addEventListener("abort", release, { once: true });
+      }
+      if (!await ports.checkCurrent(link) || !active() || !route()) return refuse("changed");
+      const { agentDir } = readV0Routes(root, config);
+      let fromName: string | undefined;
+      if (!origin) {
+        const rechecked = await broker(agentDir, { kind: "lookup", scopeId: op.from.scopeId,
+          selector: { by: "id", value: op.from.sessionId }, expectedBrokerInstanceId: link.hubBrokerInstanceId }, signal);
+        if (rechecked.kind !== "matches") return refuse(rechecked.kind === "refused" ? rechecked.code : "changed");
+        const [row] = rechecked.rows;
+        if (rechecked.rows.length !== 1 || !samePinnedEndpoint(op.from, { ...op.from, sessionId: row.sessionId,
+          pin: row.pin, endpointEpoch: row.endpointEpoch })) return refuse("changed");
+        fromName = row.name;
+        if (!active() || !route()) return refuse("changed");
+      }
+      const stale = checkLinkHomes(root, config, endpoints);
+      if (stale) return refuse(stale);
+      let askUntil = op.kind === "deliver" && op.delivery === "ask" ? pickedAt + op.timeoutMs : Infinity;
+      if (!origin && op.kind === "deliver") {
+        const thread = linkThreadOf(op);
+        if (thread?.delivery === "reply") {
+          if (repliesInFlight.has(thread.askId) || spentReplies.get(link)?.has(thread.askId)) return refuse("changed");
+          repliesInFlight.add(thread.askId);
+          replyThread = thread;
+          replyAgentDir = agentDir;
+          const checked = await broker(agentDir, { kind: "getReplyGrant", askId: thread.askId, recipient: thread.recipient,
+            expectedBrokerInstanceId: link.hubBrokerInstanceId }, signal);
+          if (checked.kind !== "replyGrant") return refuse(checked.kind === "refused" ? checked.code : "changed");
+          if (checked.generation !== thread.generation || !samePinnedEndpoint(checked.asker, thread.asker)) return refuse("changed");
+          askUntil = Math.min(askUntil, performance.now() + checked.remainingMs);
+        } else if (thread) {
+          const checked = await broker(agentDir, { kind: "authorizeThread", ...thread, expectedBrokerInstanceId: link.hubBrokerInstanceId }, signal);
+          if (checked.kind !== "threadAuthorized") return refuse(checked.kind === "refused" ? checked.code : "changed");
+          askUntil = Math.min(askUntil, performance.now() + checked.remainingMs);
+        }
+      }
+      if (origin) {
+        // Rewrite the broker-facing machine from the independently polled route.
+        let delivery: HubLinkDelivery | null = op.kind === "deliver" ? { ...op, from: { ...op.from, machineId: fromMachineId }, originLabel } : null;
+        if (delivery?.delivery === "ask") {
+          const timeoutMs = Math.floor(askUntil - performance.now());
+          if (timeoutMs <= 0) return refuse("asker-no-longer-waiting");
+          delivery = { ...delivery, timeoutMs };
+        }
+        attempted = delivery !== null;
+        const result = await broker(agentDir, delivery
+          ? { kind: "deliver", delivery, expectedBrokerInstanceId: link.hubBrokerInstanceId }
+          : { kind: "lookup", scopeId: op.from.scopeId, selector: (op as LinkLookup).selector, expectedBrokerInstanceId: link.hubBrokerInstanceId }, signal);
+        if (!active()) return unknown();
+        if (op.kind === "deliver") return result.kind === "delivery" && result.outcome.id === op.message.id
+          ? { ...linkHeader(hubId, op), for: "deliver", outcome: result.outcome }
+          : result.kind === "refused" ? refuse(result.code) : unknown();
+        return checkedLookup(op, lookupOutcome(result));
+      }
+      let outbound: LinkLookup | HubLinkDelivery = op as LinkLookup;
+      if (op.kind === "deliver") {
+        const { fromName: _callerName, ...delivery } = op;
+        outbound = { ...delivery, originLabel, ...(fromName === undefined ? {} : { fromName }) };
+      }
+      const body = Buffer.from(`${JSON.stringify(outbound)}\n`);
+      let refusedAtHandoff: LinkRefusalCode = "unreachable";
+      let output: Buffer;
+      try {
+        output = await ports.exec(link.pin.handle, ["roam", "agent", "--v0", "intercom-link", "receive", hubId, link.brokerInstanceId], {
+          signal, timeoutMs: V0_INTERCOM_MS, maxBytes: V0_INTERCOM_BYTES, postReserveMs: POST_CHECK_MS,
+          stdinForTimeout() {
+            refusedAtHandoff = !active() || !route() ? "changed" : checkLinkHomes(root, config, endpoints) ?? "unreachable";
+            if (refusedAtHandoff !== "unreachable") throw new Error("Intercom route or endpoint changed");
+            if (replyThread && performance.now() >= askUntil) {
+              refusedAtHandoff = "changed";
+              throw new Error("Intercom reply grant expired before handoff");
+            }
+            if (outbound.kind === "deliver" && outbound.delivery === "ask") {
+              const timeoutMs = Math.floor(askUntil - performance.now());
+              if (timeoutMs <= 0) {
+                refusedAtHandoff = "asker-no-longer-waiting";
+                throw new Error("Intercom ask expired before handoff");
+              }
+              return Buffer.from(`${JSON.stringify({ ...outbound, timeoutMs })}\n`);
+            }
+            return body;
+          },
+          onStdinHandoff() {
+            if (attempted) return;
+            attempted = op.kind === "deliver";
+            if (replyThread && replyAgentDir) {
+              const thread = replyThread, dir = replyAgentDir;
+              const spent = spentReplies.get(link) ?? new Set<string>();
+              spent.add(thread.askId);
+              spentReplies.set(link, spent);
+              // The carrier has taken the frame; a lost acknowledgement is now uncertain.
+              consumeReply = Promise.resolve().then(() => broker(dir, { kind: "authorizeThread", ...thread,
+                expectedBrokerInstanceId: link.hubBrokerInstanceId })).catch(() => undefined);
+            }
+          },
+        });
+      } catch { return attempted ? unknown() : refuse(refusedAtHandoff); }
+      const result = decodeLinkFrame(output, decodeBoxToHubLinkOperation);
+      if (!active() || !result || result.kind !== "result" || !resultMatches(result, boxId, op)) return unknown();
+      if (op.kind === "lookup" && result.for === "lookup") return checkedLookup(op, result.outcome);
+      return { ...result, machineId: hubId };
+    } catch { return attempted ? unknown() : refuse("unreachable"); }
+    finally {
+      if (release) { signal.removeEventListener("abort", release); release(); }
+      if (replyThread) {
+        try { await consumeReply; }
+        finally { repliesInFlight.delete(replyThread.askId); }
+      }
+    }
+    function checkedLookup(request: LinkLookup, outcome: LinkLookupOutcome): LinkResult {
+      if (outcome.kind === "matches") {
+        if (outcome.rows.length !== 1) return refuse("ambiguous");
+        for (const row of outcome.rows) {
+          if (request.selector.by === "id" ? row.sessionId !== request.selector.value
+            : row.name?.toLowerCase() !== request.selector.value.toLowerCase()) return refuse("incomplete");
+          const code = checkLinkHomes(root, config, [{ machineId: request.toMachineId, scopeId: request.from.scopeId,
+            sessionId: row.sessionId, endpointEpoch: row.endpointEpoch, pin: row.pin }]);
+          if (code) return refuse(code);
+        }
+      }
+      return { ...linkHeader(hubId, request), for: "lookup", outcome };
+    }
+  }
+  return { forward(origin: PolledOrigin, operation: LinkOperation, signal: AbortSignal) {
+    if (operation.kind === "deliver" || operation.kind === "lookup") return dispatch(origin, operation, signal);
+    return Promise.resolve(submissionFailure(hubId, origin.generation, operation.operationId, "roster", null, "unsupported"));
+  }, local(operation: LinkDispatchOperation, signal: AbortSignal) { return dispatch(null, operation, signal); } };
+}
+
+
+export type ThreadedLinkOutcome = LinkAskOutcome | Extract<LinkOutcome, { kind: "refused" }>;
+
+/** The tool waits on its local broker. The delivery path settles independently. */
+export async function submitLinkAsk(agentDir: string, operation: Extract<LinkDelivery, { delivery: "ask" }>,
+  submit: (operation: Extract<LinkDelivery, { delivery: "ask" }>, signal?: AbortSignal) => Promise<LinkResult>,
+  signal?: AbortSignal): Promise<ThreadedLinkOutcome> {
+  const { from: asker, target: recipient, generation, message: { id }, timeoutMs } = operation;
+  const unknown = { kind: "unknown", id } as const;
+  const deadline = performance.now() + timeoutMs;
+  const closeWaiter = new AbortController();
+  const active = signal ? AbortSignal.any([signal, closeWaiter.signal]) : closeWaiter.signal;
+  let onWaiting!: () => void;
+  const installed = new Promise<"installed">(resolve => { onWaiting = () => resolve("installed"); });
+  const waiting = waitForLinkReply(agentDir, { askId: id, asker, recipient, generation, timeoutMs }, onWaiting, active);
+  function answer(result: LinkBrokerReply, delivered: boolean): ThreadedLinkOutcome {
+    if (result.kind === "refused") return { ...result, id };
+    if (result.kind !== "askResult" || result.outcome.kind === "no_reply" && !delivered) return unknown;
+    return result.outcome;
+  }
+  try {
+    const started = await Promise.race([installed, waiting]);
+    if (started !== "installed") return answer(started, false);
+    const remaining = Math.floor(deadline - performance.now());
+    if (remaining <= 0) return { kind: "refused", code: "handoff-expired", id };
+    if (active.aborted) return { kind: "refused", code: "unreachable", id };
+    const handoff = Promise.resolve().then(() => submit({ ...operation, timeoutMs: remaining }, signal)).then(result =>
+      result.generation === generation && result.operationId === operation.operationId && result.for === "deliver" && result.outcome.id === id
+        ? result.outcome : unknown, () => unknown);
+    const first = await Promise.race([
+      waiting.then(waiter => ({ waiter } as const)),
+      handoff.then(receipt => ({ receipt } as const)),
+    ]);
+    if ("waiter" in first) return answer(first.waiter, false);
+    if (first.receipt.kind === "refused") return first.receipt;
+    return answer(await waiting, first.receipt.kind === "socket_delivered");
+  } finally { closeWaiter.abort(); }
 }

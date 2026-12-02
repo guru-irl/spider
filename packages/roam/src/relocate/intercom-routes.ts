@@ -103,3 +103,22 @@ export function readV0Routes(root: string, config: RoamConfig): V0Routes {
   return { ...routes, sendTo: readPublishedDirectPeers(root, config, routes), agentDir,
     relays: routes.version === 2 ? routes.relays ?? [] : [], linkTo: routes.version === 2 ? routes.linkTo ?? [] : [] };
 }
+
+
+/** A published route must still be enrolled. The legacy linkTo list is not authority. */
+export function readManagedIntercomRoutes(root: string, config: RoamConfig): readonly Peer[] {
+  if (config.role !== "hub" || config.machineId !== config.hubMachineId || !config.enabled || config.intercom.enabled) return [];
+  return readV0Routes(root, config).sendTo.filter(route => config.peers.some(peer => sameIntercomRoute(peer, route)));
+}
+
+export function sameIntercomRoute(a: Peer, b: Peer): boolean {
+  return a.machineId === b.machineId && a.alias === b.alias && a.node === b.node && a.pi === b.pi &&
+    a.cli === b.cli && a.core === b.core && a.globalRoot === b.globalRoot && a.agentDir === b.agentDir && a.coreUnit === b.coreUnit;
+}
+
+/** A box uses its persisted hub identity, not legacy relay labels or reach. */
+export function readIntercomBoxAgentDir(root: string, config: RoamConfig, to: string, hubId: string): string | null {
+  if (config.role !== "box" || config.machineId !== to || config.hubMachineId !== hubId || config.machineId === hubId ||
+      !config.enabled || config.intercom.enabled) return null;
+  return readV0Routes(root, config).agentDir;
+}

@@ -1,7 +1,7 @@
 import { lstat, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { assertTestConfigPath } from "@spider/db-core";
-import { isRoamUuid } from "@spider/db-core/roam/codec";
+import { parseAwayHomeRecord } from "@spider/intercom/broker/resident-admission";
 import type { MachineId } from "@spider/db-core/roam/types";
 import { hash, privateDirectory, readPrivateJson, syncStateDirectory, withProcessLock, writePrivateJson } from "@spider/herdr/sessions/registry";
 import type { RelocateId, SessionId } from "./types";
@@ -37,12 +37,7 @@ export async function readAwayHomeFence(root: string, sessionId: SessionId): Pro
       throw new Error("Unsafe away-home fence file");
   }, maxBytes);
   if (!present) return null;
-  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) throw new Error("Invalid away-home fence");
-  const { machineId, epoch, moveId, version } = raw as Partial<AwayHomeFence> & { version?: unknown };
-  if (version !== 1 || !isRoamUuid(machineId) || typeof epoch !== "number" || !Number.isSafeInteger(epoch) || epoch < 1 ||
-      typeof moveId !== "string" || !moveId.startsWith("v0-") || !isRoamUuid(moveId.slice(3)))
-    throw new Error("Invalid away-home fence");
-  return { machineId, epoch, moveId };
+  return parseAwayHomeRecord(raw) as AwayHomeFence;
 }
 
 /** Call under the fence lock before committing the away home. */

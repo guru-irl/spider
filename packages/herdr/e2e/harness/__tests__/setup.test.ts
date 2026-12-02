@@ -31,7 +31,7 @@ async function fixture() {
       digests: { 'dist/extension.js': '0'.repeat(64), 'dist/herdr/cli.mjs': '0'.repeat(64), 'dist/herdr/viewer.mjs': '0'.repeat(64), 'dist/herdr/remote-runtime.mjs': '0'.repeat(64), 'dist/herdr/viewer-pi.mjs': '0'.repeat(64), 'dist/roam/cli.mjs': '0'.repeat(64), 'dist/roam/supervisor.mjs': '0'.repeat(64), 'dist/intercom/broker.mjs': '0'.repeat(64), 'scripts/package-extension.ts': '0'.repeat(64) } },
     pi: { root, bin: own(join(root, 'bin')), launcher: own(join(root, 'bin/pi')), observerDir: own(join(root, 'observer')), scriptPath: own(join(root, 'script.json')), gateSocket: own(join(root, 'gate.sock')), providerPath: join(root, 'provider.mjs'), observerPath: join(root, 'observer.mjs'), env, story: id },
     evidenceDirectory: join(root, 'evidence'), cleanupProofPath: join(root, 'cleanup.json'),
-    evidence: unexpected, keepEvidence: unexpected, hc: unexpected, launchPi: unexpected, project: unexpected, gates: unexpected, app: unexpected, close: unexpected,
+    evidence: unexpected, keepEvidence: unexpected, hc: unexpected, launchPi: unexpected, project: unexpected, projectInHome: unexpected, gates: unexpected, app: unexpected, close: unexpected,
     ownPath: own,
     invoke: async (binary, argv, invokeEnv) => {
       calls.push({ binary, argv, env: invokeEnv }); return { exitCode: 19, stdout: 'actual-out', stderr: 'actual-error' };

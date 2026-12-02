@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
+import { lstatSync } from 'node:fs';
+import { migrate, openDb, type Db } from '@spider/db-core';
+import { ensurePrivateStoreLink } from '@spider/db-core/roam/repo-map';
+import { associateFolder, linkVerifiedStore, verifyStoreLink } from '@spider/db-core/roam/store-links';
+import type { MoveStores } from '../../../roam/src/relocate/folder-registry.js';
 import { access, cp, mkdir, readFile, symlink, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -30,4 +35,41 @@ export async function stageRoamDestination(input: { root: string; sourceAgent: s
   await writeFile(join(box, 'roam/active-release.json'), JSON.stringify(stagedRelease), { mode: 0o600 });
   await writeFile(wrapper, `process.env.HOME = ${JSON.stringify(home)};\nprocess.env.PI_CODING_AGENT_DIR = ${JSON.stringify(agent)};\nawait import(${JSON.stringify(pathToFileURL(join(stagedRelease, cliPath)).href)});\n`, { mode: 0o600 });
   return { agent, cli: wrapper };
+}
+
+export interface FixtureStores { project: string; repo: string }
+
+export function linkedFixtureStores(catalog: Db, [worktree, repo]: MoveStores): FixtureStores {
+  return { project: verifyStoreLink(catalog, worktree).file, repo: verifyStoreLink(catalog, repo).file };
+}
+
+/** Seed only links and their association; the caller owns the session and home rows. */
+export function associatePrivateFixtureFolder(catalog: Db, machineId: string, cwd: string, stores: MoveStores): FixtureStores {
+  const [worktreeKey, repoKey] = stores;
+  for (const key of stores) ensurePrivateStoreLink(catalog, key, machineId);
+  const { dev, ino } = lstatSync(cwd, { bigint: true });
+  associateFolder(catalog, { path: cwd, dev: String(dev), ino: String(ino), worktreeKey, repoKey });
+  return linkedFixtureStores(catalog, stores);
+}
+
+/** A managed hub launch requires native links; give it native DB files outside the launch folder. */
+export async function associateNativeFixtureFolder(catalog: Db, machineId: string, cwd: string, stores: MoveStores,
+  state: string): Promise<FixtureStores> {
+  const [worktreeKey, repoKey] = stores;
+  await mkdir(state, { recursive: true, mode: 0o700 });
+  for (const [scope, key, file] of [['worktree', worktreeKey, join(state, 'project.db')], ['repo', repoKey, join(state, 'repo.db')]] as const) {
+    const db = openDb(file);
+    let streamId: unknown;
+    try {
+      migrate(db, scope, { machineId, globalRoot: dirname(catalog.raw.name) });
+      db.prepare('UPDATE roam_meta SET store_key=? WHERE id=1').run(key);
+      streamId = db.prepare('SELECT stream_id FROM roam_meta WHERE id=1').pluck().get();
+    } finally { db.close(); }
+    if (typeof streamId !== 'string') throw new Error('fixture store did not get a stream identity');
+    const { dev, ino } = lstatSync(file, { bigint: true });
+    linkVerifiedStore(catalog, { key, file, storage: 'native', machineId, streamId, dev: String(dev), ino: String(ino) });
+  }
+  const { dev, ino } = lstatSync(cwd, { bigint: true });
+  associateFolder(catalog, { path: cwd, dev: String(dev), ino: String(ino), worktreeKey, repoKey });
+  return linkedFixtureStores(catalog, stores);
 }

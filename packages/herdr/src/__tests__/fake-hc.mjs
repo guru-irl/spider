@@ -75,7 +75,8 @@ async function executeIntercomFixture(command, input) {
   if (executable.length !== 7 || executable[0] !== process.execPath || !inside(executable[1]) || executable[2] !== '--global-root' || !inside(executable[3]) ||
       executable[4] !== 'roam' || executable[5] !== 'intercom' || executable[6] !== 'exchange') throw new Error('Unfenced fixture intercom helper');
   return new Promise((resolve, reject) => {
-    const child = spawn(command[0], command.slice(1), { cwd: process.cwd(), env: { ...process.env, HOME: root, SPIDER_GLOBAL_ROOT: executable[3] }, stdio: ['pipe', 'pipe', 'pipe'] });
+    // Even an empty Buffer is a write and can hit EPIPE after the helper exits.
+    const child = spawn(command[0], command.slice(1), { cwd: process.cwd(), env: { ...process.env, HOME: root, SPIDER_GLOBAL_ROOT: executable[3] }, stdio: [input.length ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
     appendFileSync(`${root}/helper-pids.jsonl`, JSON.stringify({ pid: child.pid, parentPid: process.pid }) + '\n');
     const stdout = [], stderr = [];
     const terminate = () => { child.kill('SIGTERM'); process.exitCode = 143; };
@@ -83,7 +84,7 @@ async function executeIntercomFixture(command, input) {
     child.stdout.on('data', bytes => stdout.push(bytes)); child.stderr.on('data', bytes => stderr.push(bytes));
     child.once('error', error => { process.off('SIGTERM', terminate); reject(error); });
     child.once('close', code => { process.off('SIGTERM', terminate); resolve({ code, stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr) }); });
-    child.stdin.on('error', reject); child.stdin.end(input);
+    if (child.stdin) { child.stdin.on('error', reject); child.stdin.end(input); }
   });
 }
 async function executeAgentFixture(command, input) {

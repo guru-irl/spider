@@ -4,7 +4,8 @@ import { isDeepStrictEqual } from 'node:util';
 import edits from '../../assets/look/layout-edits.json' with { type: 'json' };
 import { HerdrError, object } from '../client/parse.js';
 import { hasNativeLookFeatures, isSpacesALookVersion, type SpacesALookVersion } from './patches.js';
-export interface CloneNames { release?: string; menu?: string; windowBlur?: boolean; agents: string; spaces: string; pane: string; tabs: string; spider: string; chrome: string; rail?: string; toast?: string; bodyFont?: string; autoHideTabs?: boolean; props?: Partial<Record<'agents' | 'spaces' | 'pane' | 'tabs' | 'spider' | 'chrome' | 'rail', Readonly<Record<string, unknown>>>> }
+import { isRailEntryId, railEntryBlock, railEntryButton, type RailEntry } from './rail-entries.js';
+export interface CloneNames { release?: string; menu?: string; windowBlur?: boolean; agents: string; spaces: string; pane: string; tabs: string; spider: string; chrome: string; rail?: string; railEntries?: readonly RailEntry[]; toast?: string; bodyFont?: string; autoHideTabs?: boolean; props?: Partial<Record<'agents' | 'spaces' | 'pane' | 'tabs' | 'spider' | 'chrome' | 'rail', Readonly<Record<string, unknown>>>> }
 export interface GlassLayout { [key: string]: unknown }
 
 const removedNodeIds: readonly string[] = edits.remove;
@@ -49,7 +50,7 @@ export function buildGlassLayout(currentMain: unknown, names: CloneNames, instal
     structuredClone(node && Object.hasOwn(node, key) && !isDeepStrictEqual(node[key], previous) ? node[key] : fallback);
   if (body.type !== 'stack' || !Array.isArray(body.children) || !(panel.children as unknown[]).includes(body)) throw new HerdrError('layout-anchor-mismatch', 'panel-body must be the panel stack');
   for (const id of ['files', 'changes']) if (!(body.children as unknown[]).includes(one(id))) throw new HerdrError('layout-anchor-mismatch', `${id} must remain in panel-body`);
-  if (nodes.some(n => n.id === 'spider' || n.id === 'notification-rail')) throw new HerdrError('layout-anchor-mismatch', 'New dock IDs already exist; stage from current main');
+  if (nodes.some(n => n.id === 'spider' || n.id === 'notification-rail' || (names.rail && isRailEntryId(n.id)))) throw new HerdrError('layout-anchor-mismatch', 'New dock IDs already exist; stage from current main');
   const active = nodes.filter(n => (n.content as Record<string, unknown> | undefined)?.tab === 'active');
   if (active.length !== 1) throw new HerdrError('layout-anchor-mismatch', 'Expected one active tab pane');
   const pane = object(object(active[0].content).pane), header = object(pane.header), headerContent = object(header.content);
@@ -145,13 +146,16 @@ export function buildGlassLayout(currentMain: unknown, names: CloneNames, instal
   if (release && 'paneBackground' in release) panel.background = pane.background = release.paneBackground;
   body.children.push({ id: 'spider', type: 'block', content: { mod: names.spider, props: { ...names.props?.spider, ...(names.rail ? { rail: true } : {}) } } });
   if (names.rail) {
+    // Like the spider block, these come from setup, never the previous installed layout.
+    const entries = names.railEntries ?? [];
+    body.children.push(...entries.map(railEntryBlock));
     const children = (root.children as Record<string, unknown>[] | undefined) ?? [];
     const index = children.findIndex(child => child.id === 'work' || child === work);
     if (index < 0) throw new HerdrError('layout-anchor-mismatch', 'Expected work at the root before adding notification-rail');
     const width = 44;
     root.resizable = false;
     children.splice(index + 1, 0, { id: 'notification-rail', type: 'block', size: { px: width }, min: width, max: width, radius: 0,
-      content: { mod: names.rail, props: { ...names.props?.rail } } });
+      content: { mod: names.rail, props: { ...names.props?.rail, ...(entries.length ? { entries: entries.map(railEntryButton) } : {}) } } });
   }
   return root;
 }

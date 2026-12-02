@@ -225,7 +225,7 @@ export async function ensureUsageServer(options: UsageServerLaunchOptions, polic
     throw new Error(code);
   }
 }
-async function ensureServer(options: UsageServerLaunchOptions, until: number): Promise<UsageServerLaunch> {
+async function ensureServer(options: UsageServerLaunchOptions, until: number, sawContention = false): Promise<UsageServerLaunch> {
   if (process.platform === "win32" || !process.getuid) throw new Error("usage-server-unsupported-platform");
   const bundle = nativeUsageBundle(options.bundleUrl);
   if (!isAbsolute(options.lockFile) || !["auto", "off"].includes(options.calibrationMode)) throw new Error("usage-server-startup-invalid");
@@ -287,6 +287,7 @@ async function ensureServer(options: UsageServerLaunchOptions, until: number): P
     while (!loaded) {
       // A slow main thread is not a dead owner. Only a proven death or birth mismatch permits spawn.
       if (!await ownerAlive(lock)) return undefined;
+      sawContention = true;
       if (Date.now() >= until) throw new Error("usage-server-busy");
       await pause();
       loaded = await authenticatedOwner(lock, until);
@@ -354,6 +355,7 @@ async function ensureServer(options: UsageServerLaunchOptions, until: number): P
         const pending = await liveIntent();
         // Compare to this launcher, not the loaded server. Equal builds never yield.
         if (pending && newerBuild(pending.serverBuild, options.serverBuild)) {
+          sawContention = true;
           await removeServerRecord(guard, instanceId); acquired = false;
           if (Date.now() >= until) throw new Error("usage-server-busy");
           await pause(); continue;
@@ -362,6 +364,7 @@ async function ensureServer(options: UsageServerLaunchOptions, until: number): P
         const existing = await reuse();
         if (existing) return existing;
         if (existing === null) {
+          sawContention = true;
           await removeServerRecord(guard, instanceId); acquired = false;
           await pause(); continue;
         }
@@ -369,11 +372,12 @@ async function ensureServer(options: UsageServerLaunchOptions, until: number): P
       } catch (error) {
         if (acquired || error instanceof Error && error.message === "usage-server-busy") throw error;
         if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw new Error("usage-server-startup-invalid");
+        sawContention = true;
         await reclaimStaleServerRecord(guard, pid => usageProcessIdentity(pid, until));
         await new Promise(resolve => setTimeout(resolve, Math.max(1, Math.min(100, until - Date.now()))));
       }
     }
-    if (!acquired || Date.now() >= until) throw new Error("usage-server-busy");
+    if (!acquired || Date.now() >= until) throw new Error(sawContention ? "usage-server-busy" : "usage-server-not-ready");
     await reclaimStaleServerRecord(startup, pid => usageProcessIdentity(pid, until));
     // Re-arm the guard/secret window after replacement, not at guard acquisition.
     await refreshGuard();
@@ -420,7 +424,7 @@ async function ensureServer(options: UsageServerLaunchOptions, until: number): P
       // Keep the healthy child for the newer launcher to authenticate and replace.
       await removeServerRecord(startup, instanceId); await removeServerRecord(guard, instanceId); acquired = false;
       await pause();
-      return await ensureServer(options, until);
+      return await ensureServer(options, until, true);
     } finally { stopped = true; }
   } finally {
     if (child?.pid && !succeeded) try { process.kill(-child.pid, "SIGKILL"); } catch { /* Own child already exited. */ }

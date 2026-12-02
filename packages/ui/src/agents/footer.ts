@@ -5,6 +5,7 @@ import { diffLines, hasChanges } from "./diff";
 import { agentGlyph, isAgentActive, renderAgentStatus, renderRoleAccent, renderRoleLabel } from "./types";
 import type { AgentSnapshot, ThemeAdapter } from "./types";
 import type { AgentStore } from "./store";
+import type { DockItems } from "./dock-items";
 
 export function formatDuration(ms: number): string {
   if (ms < 0) ms = 0;
@@ -74,9 +75,22 @@ function agentGroups(theme: ThemeAdapter, agents: AgentSnapshot[], now: number):
   });
 }
 
+function fitDockItems(theme: ThemeAdapter, items: ReturnType<DockItems["snapshot"]>, room: number): string {
+  const paint = (compact: boolean) => items.map(({ icon, color, text, short }) => {
+    const glyph = !icon ? "" : color[0] === "#" ? (theme.fixedTint?.(color, icon) ?? theme.fg("muted", icon)) : theme.fg(color, icon);
+    return (glyph ? glyph + " " : "") + theme.fg("muted", compact ? short ?? text : text);
+  });
+  const full = paint(false).join(GAP);
+  if (visibleWidth(full) <= room) return full;
+  const compact = paint(true);
+  while (compact.length && visibleWidth(compact.join(GAP)) > room) compact.pop();
+  return compact.join(GAP);
+}
+
 type FooterOptions = {
   now?: () => number;
   decisionLinks?: () => readonly DockLink[];
+  dockItems?: DockItems;
   showAgents?: boolean;
   openAgents?: () => void;
 };
@@ -87,6 +101,7 @@ export class AgentFooter implements Component {
   private cachedWidth?: number;
   private cachedLines: string[] = [];
   private linkRow = 0;
+  private agentStart = 0;
   private agentEnd = 0;
   private pressed = false;
 
@@ -102,7 +117,7 @@ export class AgentFooter implements Component {
     if (link) return link;
     const open = this.opts.openAgents;
     if (!open || event.button !== "left" || event.shift || event.alt || event.ctrl) return;
-    const hit = event.y === 0 && event.x < this.agentEnd;
+    const hit = event.y === 0 && event.x >= this.agentStart && event.x < this.agentEnd;
     if (event.type === "press" && hit) { this.pressed = true; return { handled: true }; }
     if (event.type === "click") {
       const pressed = this.pressed;
@@ -114,31 +129,34 @@ export class AgentFooter implements Component {
 
   private build(width: number): string[] {
     this.linkRow = 0;
-    this.agentEnd = 0;
+    this.agentStart = this.agentEnd = 0;
     const agents = this.opts.showAgents === false ? [] : this.store.snapshot().filter(agent => isAgentActive(agent.status));
     const links = this.opts.decisionLinks?.() ?? [];
-    if (!agents.length) {
-      const link = this.links.layout(width, links);
-      return link ? [" ".repeat(link.x) + link.text] : [];
-    }
-
     const now = this.now();
     const candidates = agents.length === 1 ? singleAgent(this.theme, agents[0]!, now) : undefined;
     const groups = candidates ? [] : agentGroups(this.theme, agents, now);
     const base = candidates ? candidates[2]! : groups.join(GAP);
-    const link = this.links.layout(width, links, visibleWidth(base) + GAP.length);
+    const baseWidth = visibleWidth(base);
+    const link = this.links.layout(width, links, base ? baseWidth + GAP.length : undefined);
     const room = link ? link.x - GAP.length : width;
-    let summary = candidates?.find(text => visibleWidth(text) <= room);
+    const items = fitDockItems(this.theme, this.opts.dockItems?.snapshot() ?? [], room - (base ? baseWidth + GAP.length : 0));
+    const prefix = items && base ? items + GAP : items;
+    const agentRoom = room - visibleWidth(prefix);
+    let summary = candidates?.find(text => visibleWidth(text) <= agentRoom);
     if (!candidates) {
-      while (groups.length > 1 && visibleWidth(groups.join(GAP)) > room) groups.pop();
+      while (groups.length > 1 && visibleWidth(groups.join(GAP)) > agentRoom) groups.pop();
       summary = groups.join(GAP);
     }
     summary ??= base;
-    const fits = !link || visibleWidth(summary) <= room;
-    const left = truncateToWidth(summary, width, "…");
-    this.agentEnd = visibleWidth(left);
+    if (!prefix && !summary) return link ? [" ".repeat(link.x) + link.text] : [];
+    const left = truncateToWidth(prefix + summary, width, "…");
+    const leftWidth = visibleWidth(left);
+    if (summary) {
+      this.agentStart = visibleWidth(prefix);
+      this.agentEnd = leftWidth;
+    }
     if (!link) return [left];
-    if (fits) return [left + " ".repeat(link.x - this.agentEnd) + link.text];
+    if (visibleWidth(prefix + summary) <= room) return [left + " ".repeat(link.x - leftWidth) + link.text];
     this.linkRow = 1;
     return [left, " ".repeat(link.x) + link.text];
   }
@@ -160,7 +178,7 @@ export class AgentFooter implements Component {
   invalidate(): void {
     this.cachedWidth = undefined;
     this.cachedLines = [];
-    this.agentEnd = 0;
+    this.agentStart = this.agentEnd = 0;
     this.pressed = false;
     this.links.invalidate();
   }

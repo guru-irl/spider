@@ -663,6 +663,39 @@ A slim bar at the bottom of the panel shows the month's credits: the month name,
 
 The panel does not post Herdr toasts for feed notices. There are no budget, subagent-result, escalation or job-result toasts. Job results go to the agent that started the job through `spider.job_done`.
 
+### Add a panel to the right rail
+
+To add a button for your Herdr mod to the right rail, save `spider-rail.json` in the mod's folder. For example, save this file at `<appHome>/mods/notes-panel/spider-rail.json`:
+
+```json
+{
+  "version": 1,
+  "name": "Notes",
+  "icon": "icons/notes.svg",
+  "order": 10,
+  "props": { "section": "work" },
+  "badge": "~/.local/share/notes-panel/count.json"
+}
+```
+
+- Use a mod folder name that starts with a lowercase ASCII letter and contains only lowercase ASCII letters, digits, or hyphens. Mods installed by spider setup cannot register.
+- Set `version` to `1`. Keep `spider-rail.json` at or below 16 KiB.
+- Set `name` to a nonblank label of at most 32 characters with no control characters. Set `icon` to an existing `.svg` file inside the mod folder. Use a relative path with no `..`, leading slash, or backslash.
+- Optional: Set `order` to a finite number. The default is `100`. The rail takes up to four entries, sorted by `order` and then by mod folder name.
+- Optional: Set `props` to a JSON object. The panel mod receives it through `props()`.
+- Optional: Set `badge` to an absolute path or a path starting with `~/`. Write `{"count": 3}` to that file, with a nonnegative integer for `count`. The rail reads the file every five seconds, even when the panel mod isn't running because its block is hidden. Keep the file at or below 4 KiB. Zero, missing, or invalid counts show no badge. Counts above 99 show `99+`.
+
+Run `/herdr-setup` after you add, change, or remove a registration. You don't need to rerun setup when only the badge count changes. Doctor reports skipped registrations and entries that haven't been applied to the layout.
+
+To open the panel from another mod, select the child named `ext-<mod>` in `panel-body`, then show `panel`:
+
+```js
+import { run } from 'herdr';
+
+run('layout.select', { stack: 'panel-body', child: 'ext-notes-panel' });
+run('layout.show', { id: 'panel' });
+```
+
 ## The look
 
 Setup installs the `Spider` layout, the `spider-glass` Herdr theme, and the `dracula-plus-glass` pi theme:

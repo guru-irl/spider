@@ -93,6 +93,7 @@ export { AgentStore, projectRow, applyEvent } from "./agents/store";
 export { FrameScheduler } from "./agents/coalesce";
 export { diffLines, hasChanges } from "./agents/diff";
 export { AgentFooter, formatDuration, formatAgentLine, shortModel } from "./agents/footer";
+export { DockItems } from "./agents/dock-items";
 export { AgentsTable } from "./agents/agents-table";
 export { AgentList } from "./agents/agent-list";
 export { renderGridCell } from "./agents/grid-cell";

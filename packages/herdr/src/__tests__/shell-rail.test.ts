@@ -5,7 +5,7 @@ import * as data from '../../assets/mods/spider/data.js';
 import type { DockButton } from '../../assets/mods/spider/data.js';
 
 function scene(active = 'files', hidden = true) {
-  const body = { id: 'panel-body', type: 'stack', active, children: ['files', 'changes', 'spider'].map(id => ({ id })) };
+  const body = { id: 'panel-body', type: 'stack', active, children: ['files', 'changes', 'spider', 'ext-notes-panel'].map(id => ({ id })) };
   const panel = { id: 'panel', hidden, children: [body] };
   const root = { id: 'root', children: [{ id: 'work', children: [panel] }] };
   const shared = new Map<string, unknown>(), calls: unknown[] = [];
@@ -32,6 +32,16 @@ const show = ['layout.show', { id: 'panel' }], hide = ['layout.hide', { id: 'pan
 const write = (filter: string, space = 'a') => ['shared', `spider.dock-view/${space}`, { view: 'notifications', filter }];
 
 describe('notification rail dock interactions', () => {
+  it('opens a registered panel, follows native selection, and hides it on another press', () => {
+    const s = scene();
+    expect(s.click('ext-notes-panel')).toEqual([select('ext-notes-panel'), show]);
+    expect(s.pressed()).toBe('ext-notes-panel');
+    s.body.active = 'files';
+    expect(s.pressed()).toBe('files');
+    s.body.active = 'ext-notes-panel';
+    expect(s.click('ext-notes-panel')).toEqual([hide]);
+    expect(s.pressed()).toBeNull();
+  });
   it('opens unfiltered Notifications from a hidden dock', () => {
     const s = scene();
     expect(s.pressed()).toBe(null);

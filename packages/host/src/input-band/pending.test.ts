@@ -1,5 +1,5 @@
 import { CustomEditor, InteractiveMode, Theme, initTheme, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { Container, ScrollView, Spacer, Text, TruncatedText, TuiAltScreen, VStack, stripTerminalSequences, visibleWidth, type Terminal } from "@earendil-works/pi-tui";
+import { Container, Loader, ScrollView, Spacer, Text, TruncatedText, TuiAltScreen, TuiMainScreen, VStack, stripTerminalSequences, visibleWidth, type StackEntry, type Terminal } from "@earendil-works/pi-tui";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { registerInputBand } from "./index.js";
 import glass from "../../../herdr/assets/themes/dracula-plus-glass.json" with { type: "json" };
@@ -18,7 +18,8 @@ afterEach(() => { stop?.(); stop = undefined; vi.unstubAllEnvs(); });
 function activate(config: Record<string, unknown> = {}, Interactive = InteractiveMode, currentTheme: () => Theme | undefined = () => theme) {
   const handlers = new Map<string, (event: unknown, ctx: unknown) => void>();
   const pi = { on: (event: string, handler: (event: unknown, ctx: unknown) => void) => handlers.set(event, handler) } as unknown as ExtensionAPI;
-  const ctx = { cwd: "/project", mode: "tui", hasUI: true, ui: { get theme() { return currentTheme(); }, setEditorComponent() {}, getEditorComponent: () => undefined } };
+  const ctx = { cwd: "/project", mode: "tui", hasUI: true, getContextUsage: () => ({ percent: 32.6 }),
+    ui: { get theme() { return currentTheme(); }, setEditorComponent() {}, getEditorComponent: () => undefined } };
   registerInputBand(pi, { CustomEditor, InteractiveMode: Interactive, Spacer, TruncatedText }, () => config);
   handlers.get("session_start")?.({ reason: "startup" }, ctx);
   return () => handlers.get("session_shutdown")?.({ reason: "reload" }, ctx);
@@ -91,32 +92,81 @@ it("restores Pi's exact rows when the theme disappears and decorates again when 
   ]);
 });
 
-it.each(["Check the result", "Summarize it"])("clicking %s restores the entire queue and Pi's status", message => {
-  stop = activate({ "ui.icons": "nerd" });
-  const { instance, getText } = mode();
+function mountedQueue({ fullscreen = true, unknownDock = false, queued = true } = {}) {
+  const { instance, getText } = queued ? mode() : mode([], []);
   let input: (data: string) => void = () => {};
   const terminal: Terminal = {
     columns: 80, rows: 24, kittyProtocolActive: false,
     start: onInput => { input = onInput; }, stop() {}, write() {}, hideCursor() {}, showCursor() {},
     moveBy() {}, clearLine() {}, clearFromCursor() {}, clearScreen() {}, setTitle() {}, setProgress() {}, setProgramStatus() {}, drainInput: async () => {},
   };
-  const tui = new TuiAltScreen(terminal, false);
   const chat = new Container();
-  Object.assign(instance, { chatContainer: chat, ui: tui });
-  instance.updatePendingMessagesDisplay();
-  // Match Pi's fullscreen layout: a scrollable transcript and a fixed dock.
+  if (fullscreen) chat.addChild(new Text("Earlier output\n".repeat(24).trimEnd(), 0, 0));
+  chat.addChild(new Text("Transcript tail", 0, 0));
+  const pending = instance.pendingMessagesContainer as Container;
+  const status = new Container();
+  const widgets = new Container();
+  widgets.addChild(new Spacer(1));
+  widgets.addChild(new Text("Agent dock", 0, 0));
+  const editor = new Text("Editor", 0, 0);
+  const footer = new Container();
+  // Match Pi's scrollable transcript and fixed dock. Run the same child list
+  // through both renderers, including the list fullscreen does not paint.
   const dock = new VStack([
-    { component: instance.pendingMessagesContainer, shrink: 1, minSize: 0 },
-    { component: new Text("Editor", 0, 0), shrink: 1, minSize: 3 },
+    { component: pending, shrink: 1, minSize: 0 },
+    ...(unknownDock ? [{ component: new Spacer(1) }] : []),
+    { component: status, shrink: 1, minSize: 0 },
+    { component: widgets, shrink: 1, minSize: 0 },
+    { component: editor, shrink: 1, minSize: 3 },
+    { component: footer, shrink: 1, minSize: 0 },
   ]);
-  tui.setLayoutRoot(new VStack([
+  const entries = (dock as unknown as { entries: StackEntry[] }).entries;
+  const root = new VStack([
     { component: new ScrollView(chat, { follow: "end", primary: true }), basis: 0, grow: 1, shrink: 1, minSize: 1 },
     { component: dock, basis: "auto", grow: 0, shrink: 1, minSize: 1 },
-  ]));
+  ]);
+  const stock = [chat, pending, status, widgets, editor, footer];
+  const tui = fullscreen ? new TuiAltScreen(terminal, false) : new TuiMainScreen(terminal, false);
+  for (const component of stock) tui.addChild(component);
+  if (tui instanceof TuiAltScreen) tui.setLayoutRoot(root);
+  Object.assign(instance, { chatContainer: chat, statusContainer: status, defaultEditor: { setWorkingStatusIndicator() {} },
+    renderer: tui, ui: tui, fullscreenLayoutRoot: root });
+  return { instance, getText, chat, pending, status, tui, terminal, stock, dock, entries, input: (data: string) => input(data) };
+}
+
+class Status extends Loader {
+  constructor(public kind: string, message: string) {
+    super({ requestRender() {} } as TuiAltScreen, s => s, s => s, message, { frames: ["◐"] });
+  }
+  dispose() { this.stop(); }
+}
+
+it.each(["Check the result", "Summarize it"])("shows compaction above %s and keeps the fullscreen dequeue click", message => {
+  stop = activate({ "ui.icons": "nerd" });
+  const { instance, getText, chat, tui, input } = mountedQueue();
+  if (!(tui instanceof TuiAltScreen)) throw new Error("Expected fullscreen");
+  const indicator = new Status("compaction", "Compacting context... (escape to cancel)");
   tui.start();
   try {
+    tui.renderNow(); // The first update must also work on an already painted layout.
+    const invalidate = vi.spyOn(tui, "invalidate");
+    const requestRender = vi.spyOn(tui, "requestRender");
+    instance.showStatusIndicator(indicator);
+    instance.updatePendingMessagesDisplay();
+    expect(invalidate).toHaveBeenCalledTimes(1);
+    expect(requestRender).toHaveBeenCalledTimes(1);
     tui.renderNow();
-    const lines = tui.getScreenLines().map(stripTerminalSequences);
+    const lines = plain(tui.getScreenLines());
+    const transcript = lines.findIndex(line => line.includes("Transcript tail"));
+    const compacting = lines.findIndex(line => line.includes("compacting"));
+    const first = lines.findIndex(line => line.includes("Check the result"));
+    const last = lines.findIndex(line => line.includes("Summarize it"));
+    expect(transcript).toBeGreaterThanOrEqual(0);
+    expect(compacting).toBe(transcript + 2); // The card's top edge, unchanged by the queue.
+    expect(lines[transcript + 1]).not.toBe("");
+    expect(first).toBe(compacting + 5); // Details, bottom edge, blank, top edge.
+    expect(lines[first - 2]).toBe("");
+    expect(lines.slice(last + 2, last + 5)).toEqual(["", "Agent dock", "Editor"]);
     const y = lines.findIndex(line => line.includes(message));
     expect(y).toBeGreaterThan(0);
     expect(lines.slice(y - 1, y + 2).map(row => row.trimEnd())).toEqual([
@@ -128,7 +178,83 @@ it.each(["Check the result", "Summarize it"])("clicking %s restores the entire q
     expect(instance.getAllQueuedMessages()).toEqual({ steering: [], followUp: [] });
     expect(plain(chat.render(80)).join("\n")).toContain("Restored 2 queued messages to editor");
   } finally {
+    indicator.dispose();
     tui.stop({ preserveScreen: true });
+  }
+});
+
+it("orders the regular layout on the first pending update and leaves it ordered across reload and renderer replacement", () => {
+  stop = activate();
+  const { instance, tui, terminal, stock, pending, status, dock, entries } = mountedQueue({ fullscreen: false });
+  const ordered = [stock[0], status, pending, ...stock.slice(3)];
+  const [pendingEntry, statusEntry] = entries;
+  instance.updatePendingMessagesDisplay();
+  expect(tui.children).toEqual(ordered);
+  expect(dock.children.slice(0, 2)).toEqual([status, pending]);
+  expect(entries[0]).toBe(statusEntry);
+  expect(entries[1]).toBe(pendingEntry);
+  instance.updatePendingMessagesDisplay();
+  expect(tui.children).toEqual(ordered);
+  stop();
+  expect(tui.children).toEqual(stock);
+  stop = activate();
+  instance.updatePendingMessagesDisplay();
+  expect(tui.children).toEqual(ordered);
+  const next = new TuiAltScreen(terminal, false);
+  for (const component of tui.children) next.addChild(component);
+  next.setLayoutRoot(instance.fullscreenLayoutRoot);
+  tui.clear();
+  instance.renderer = instance.ui = next;
+  instance.updatePendingMessagesDisplay();
+  expect(next.children).toEqual(ordered);
+  stop();
+  stop = activate({ "ui.inputBand": false });
+  instance.updatePendingMessagesDisplay();
+  expect(next.children).toEqual(stock);
+  expect(dock.children.slice(0, 2)).toEqual([pending, status]);
+  expect(entries[0]).toBe(pendingEntry);
+  expect(entries[1]).toBe(statusEntry);
+});
+
+it("does not rearrange either list when the fullscreen dock is unknown", () => {
+  stop = activate();
+  const { instance, tui, dock, entries, stock } = mountedQueue({ unknownDock: true });
+  const dockChildren = [...dock.children], dockEntries = [...entries];
+  instance.updatePendingMessagesDisplay();
+  expect(tui.children).toEqual(stock);
+  expect(dock.children).toEqual(dockChildren);
+  expect(entries).toEqual(dockEntries);
+});
+
+it("moves a working indicator above the queue with one blank row on each side", () => {
+  const { instance, tui } = mountedQueue({ fullscreen: false });
+  instance.updatePendingMessagesDisplay(); // Show status first under the new binding.
+  stop = activate();
+  const indicator = new Status("working", "Working...");
+  try {
+    instance.showStatusIndicator(indicator);
+    instance.updatePendingMessagesDisplay();
+    const rows = plain(tui.render(80));
+    expect(rows.slice(0, 5)).toEqual(["Transcript tail", "", " ◐ Working...", "", `▖${"▄".repeat(79)}`]);
+    expect(rows.slice(-3)).toEqual(["", "Agent dock", "Editor"]);
+  } finally {
+    indicator.dispose();
+  }
+});
+
+it("keeps compacting card spacing unchanged with no queued messages", () => {
+  const { instance, tui } = mountedQueue({ fullscreen: false, queued: false });
+  stop = activate();
+  const indicator = new Status("compaction", "Compacting context... (escape to cancel)");
+  try {
+    instance.showStatusIndicator(indicator);
+    instance.updatePendingMessagesDisplay();
+    const rows = plain(tui.render(80));
+    expect(rows[0]).toBe("Transcript tail");
+    expect(rows[1]).toBe(`▖${"▄".repeat(79)}`);
+    expect(rows.slice(-3)).toEqual(["", "Agent dock", "Editor"]);
+  } finally {
+    indicator.dispose();
   }
 });
 

@@ -334,7 +334,7 @@ function dockState(layout) {
 
 function pressedDockButton(dock, selection) {
   if (!dock || dock.hidden) return null;
-  if (dock.child === 'files' || dock.child === 'changes') return dock.child;
+  if (dock.child === 'files' || dock.child === 'changes' || (typeof dock.child === 'string' && dock.child.startsWith('ext-'))) return dock.child;
   if (dock.child !== 'spider') return null;
   return selection.view === 'sessions' ? 'sessions' : selection.filter;
 }

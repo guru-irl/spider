@@ -2,7 +2,7 @@ import type { ExtensionUIContext, Theme } from "@earendil-works/pi-coding-agent"
 import type { Component, Focusable, TUI, TuiMouseEvent } from "@earendil-works/pi-tui";
 import type { RunId } from "@spider/herdr/contracts";
 import type { Db } from "@spider/db-core";
-import { AgentStore, AgentFooter, AgentsTable, coverTranscript, FULLSCREEN_READER_OVERLAY, prepareTranscriptCover, type DockLink, type IconStyle, type RunCostFormatter } from "@spider/ui";
+import { AgentStore, AgentFooter, AgentsTable, coverTranscript, FULLSCREEN_READER_OVERLAY, prepareTranscriptCover, type DockItems, type DockLink, type IconStyle, type RunCostFormatter } from "@spider/ui";
 import type { RunTranscriptSource } from "../herdr/run-transcript.js";
 import { createRunViewOverlay, type RunViewOverlay, type RunViewOverlayOptions } from "../run-view/overlay.js";
 import { guardParentSearch, supportsRunView } from "../run-view/search-guard.js";
@@ -27,6 +27,7 @@ interface Deps {
   actions?: AgentActions;
   showFooter?: boolean;
   decisionDock?: { dockLinks(): readonly DockLink[]; subscribe(listener: () => void): () => void };
+  dockItems?: DockItems;
   registration?: AgentsUIRegistration;
   formatRunCost?: RunCostFormatter;
   iconStyle?: IconStyle;
@@ -71,16 +72,18 @@ export function installAgentsUI(pi: HostPi, ctx: { ui: AgentsHostUi }, deps: Dep
   let interaction: Interaction | undefined;
   const isCurrent = () => !disposed && deps.runView?.isCurrent() !== false;
   const repaint = () => (interaction?.tui ?? footerTui)?.requestRender();
+  const dockItems = deps.showFooter !== false ? deps.dockItems : undefined;
   const themeAdapter = (theme: Theme) => piTheme(theme, deps.iconStyle, deps.spiderGlyphs, deps.modelName);
 
   function syncWidget() {
-    const active = !disposed && ((deps.showFooter !== false && store.hasActive()) || Boolean(deps.decisionDock?.dockLinks().length));
+    const active = !disposed && ((deps.showFooter !== false && (store.hasActive() || Boolean(dockItems?.size))) || Boolean(deps.decisionDock?.dockLinks().length));
     if (active && !mounted) {
       ctx.ui.setWidget(WIDGET, (widgetTui, theme) => {
         footerTui = widgetTui;
         prepareTranscriptCover(widgetTui);
         const footer = new AgentFooter(store, themeAdapter(theme), {
           showAgents: deps.showFooter !== false,
+          dockItems,
           openAgents: () => { void openOverlay(); },
           decisionLinks: deps.decisionDock ? () => deps.decisionDock!.dockLinks() : undefined,
         });
@@ -192,6 +195,7 @@ export function installAgentsUI(pi: HostPi, ctx: { ui: AgentsHostUi }, deps: Dep
   const onChange = () => { syncWidget(); repaint(); };
   const offChange = store.onChange(onChange);
   const offDock = deps.decisionDock?.subscribe(onChange);
+  const offItems = dockItems?.subscribe(onChange);
   syncWidget();
   const ticker = setInterval(() => {
     if ((mounted || interaction) && (store.hasActive() || (interaction && store.expireFinished()))) repaint();
@@ -203,7 +207,7 @@ export function installAgentsUI(pi: HostPi, ctx: { ui: AgentsHostUi }, deps: Dep
   return function dispose() {
     if (disposed) return;
     disposed = true;
-    deactivate(); offChange(); offDock?.(); store.stop(); clearInterval(ticker);
+    deactivate(); offChange(); offDock?.(); offItems?.(); store.stop(); clearInterval(ticker);
     if (mounted) ctx.ui.setWidget(WIDGET, undefined);
     interaction?.close?.();
     interaction = undefined;

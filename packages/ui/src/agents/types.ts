@@ -52,6 +52,7 @@ export interface ThemeAdapter {
   modelName?(model: string): string | undefined;
   activityTint?(text: string, strength: number): string;
   roleTint?(hex: string, text: string, strength: number): string;
+  fixedTint?(hex: string, text: string): string;
   pill?(color: string, text: string, variant?: PillVariant): string;
 }
 

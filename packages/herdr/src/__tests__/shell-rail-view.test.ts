@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Gurupungav Narayanan
+import { readFileSync } from 'node:fs';
+import { expect, it } from 'vitest';
+import { createUiModules } from './strict-mod-api.mjs';
+import { HerdrLabelContract } from '../contracts.js';
+import * as data from '../../assets/mods/spider/data.js';
+
+const entries = [
+  { id: 'ext-notes-panel', name: 'Notes', icon: 'mods/notes-panel/notes.svg', badge: '~/notes.json' },
+  { id: 'ext-reading-panel', name: 'Reading', icon: 'mods/reading-panel/book.svg', badge: '/fixture/reading.json' },
+];
+const source = readFileSync(new URL('../../assets/mods/spider-rail/main.js', import.meta.url), 'utf8')
+  .replace(/^import .*;$/gm, '').replace('export default class SpiderRail', 'class SpiderRail');
+
+function mount(overrides?: typeof entries, readTextFile: (path: string) => string | null | Promise<string | null> = () => null) {
+  const { 'gpui-kit': kit, 'gpui-base': base } = createUiModules();
+  const body = { id: 'panel-body', active: 'files', children: entries.map(({ id }) => ({ id })) };
+  const panel = { id: 'panel', hidden: true, children: [body] };
+  const config = { modId: 'spider-rail', feedRoot: '/fixture/feed', nodePath: '/fixture/node', cliPath: '/fixture/cli.mjs', configPath: '/fixture/config.json', labelContract: HerdrLabelContract, entries: overrides };
+  const herdr = { props: () => config, home: () => '/fixture/home', readTextFile,
+    layout: () => ({ id: 'root', children: [panel] }), spaces: () => [{ id: 'work', active: true, tabs: [] }], panes: () => [], terminals: () => [],
+    shared: () => null, setShared: () => {}, exec: () => { throw new Error('Unexpected exec'); },
+    theme: () => ({ hover: '#ffffff12', accent: '#ffffff' }),
+    run: (command: string, args: { child: string }) => {
+      if (command === 'layout.select') body.active = args.child;
+      if (command === 'layout.hide' || command === 'layout.show') panel.hidden = command === 'layout.hide';
+    },
+  };
+  const api = { ...kit, ...base, ...data, ...herdr, herdr,
+    svg: (svgPath: string) => Object.assign(kit.svg(), { svgPath }), FEED_REFRESH_MS: 5000,
+    createFeedReader: () => ({ read: async () => ({ feeds: [], errors: [], liveOwners: new Set() }), close: async () => {} }),
+  };
+  const Rail = new Function('api', `const { ${Object.keys(api).join(', ')} } = api; ${source}; return SpiderRail;`)(api);
+  const work: Promise<unknown>[] = [], timers: { ms: number; tick: () => void }[] = [];
+  const cx = { notify() {}, spawn(fn: (ctx: unknown) => unknown) { const task = Promise.resolve().then(() => fn(cx)); work.push(task); return task; },
+    timer: { every(ms: number, fn: (ctx: unknown) => void) { timers.push({ ms, tick: () => fn(cx) }); return { cancel() {} }; } },
+  };
+  const view = new Rail(); view.init({}, cx);
+  const byId = (id: string) => view.render().items.find((item: any) => item.styles.id?.[0] === id);
+  const count = (id: string) => byId(`rail-${id}`).items.find((item: any) => item.styles.id?.[0] === `rail-${id}-count`)?.items[0];
+  const drain = async () => { while (work.length) await Promise.all(work.splice(0)); };
+  return { view, count, byId, drain, timers, panel, body };
+}
+
+it('keeps the existing rail when there are no registrations', () => {
+  const { view } = mount();
+  expect(view.render().items.map((item: any) => item.styles.id[0])).toEqual([
+    'rail-files', 'rail-changes', 'rail-sessions', 'rail-divider', 'rail-all', 'rail-decisions', 'rail-status',
+  ]);
+});
+
+it('renders registered icons between Sessions and the divider and follows the stack', () => {
+  const { view, byId, panel, body } = mount(entries);
+  expect(view.render().items.map((item: any) => item.styles.id[0]).slice(2, 6)).toEqual([
+    'rail-sessions', 'rail-ext-notes-panel', 'rail-ext-reading-panel', 'rail-divider',
+  ]);
+  const id = 'rail-ext-notes-panel';
+  const notes = byId(id);
+  expect(notes.items[0].svgPath).toBe('mods/notes-panel/notes.svg');
+  expect(notes.items[0].styles.size).toEqual(byId('rail-files').items[0].styles.size);
+  expect(notes.styles.role).toEqual(['button']);
+  notes.events.on_click();
+  expect(panel.hidden).toBe(false); expect(body.active).toBe('ext-notes-panel');
+  expect(byId(id).items.map((item: any) => item.styles.id?.[0])).toContain(`${id}-pressed`);
+  expect(byId(id).styles.accessibility_label).toEqual(['Notes']);
+  byId(id).events.on_key_down({ key: 'enter' }, { stop_propagation() {} });
+  expect(panel.hidden).toBe(true);
+  expect(byId(id).items.map((item: any) => item.styles.id?.[0])).not.toContain(`${id}-pressed`);
+});
+
+it.each([
+  ['zero', '{"count":0}'], ['absent', null], ['unreadable', new Error('permission denied')],
+  ['invalid JSON', '{'], ['missing count', '{}'], ['negative', '{"count":-1}'], ['fractional', '{"count":1.5}'], ['string', '{"count":"3"}'],
+  ['over 4 KiB in UTF-8 bytes', JSON.stringify({ count: 3, padding: 'é'.repeat(2048) })],
+])('hides a %s badge without hiding another entry’s count', async (_case, input) => {
+  const { byId, count, drain } = mount(entries, path => {
+    if (path === '/fixture/reading.json') return '{"count":3}';
+    expect(path).toBe('/fixture/home/notes.json');
+    if (input instanceof Error) return Promise.reject(input);
+    return input;
+  });
+  await drain();
+  expect(count('ext-notes-panel')).toBeUndefined();
+  expect(byId('rail-ext-notes-panel').styles.tooltip).toEqual(['Notes']);
+  expect(count('ext-reading-panel')).toBe('3');
+});
+
+it('updates badges on the refresh cycle while render stays available', async () => {
+  let resolveNotes!: (text: string) => void;
+  const pending = new Promise<string>(resolve => { resolveNotes = resolve; });
+  let reading = '{"count":120}';
+  const { byId, count, drain, timers } = mount(entries, path => path === '/fixture/reading.json' ? reading : pending);
+  expect(count('ext-reading-panel')).toBeUndefined();
+  // Reading's count can paint while Notes is still waiting for its file.
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(count('ext-reading-panel')).toBe('99+');
+  expect(byId('rail-ext-reading-panel').styles.tooltip).toEqual(['Reading: 120']);
+  expect(count('ext-notes-panel')).toBeUndefined();
+  resolveNotes('{"count":3}'); await drain();
+  expect(count('ext-notes-panel')).toBe('3');
+  expect(byId('rail-ext-notes-panel').styles.accessibility_label).toEqual(['Notes: 3']);
+  reading = '{"count":0}';
+  expect(timers.map(timer => timer.ms)).toEqual([5000]);
+  timers[0]!.tick(); await drain();
+  expect(count('ext-reading-panel')).toBeUndefined();
+  expect(byId('rail-ext-reading-panel').styles.tooltip).toEqual(['Reading']);
+});

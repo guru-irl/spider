@@ -59,7 +59,7 @@ import { registerCompaction, type CompactionStatusState } from "./compaction/ind
 import { registerCopyButtons, type CopyButtonsHost } from "./copy-buttons/index.js";
 import { registerInputBand, type InputBandHost } from "./input-band/index.js";
 import { registerCompactionReader } from "./input-band/compaction-reader.js";
-import { registerAccentPicker } from "./accent/index.js";
+import { registerAccentPicker, sessionAccent } from "./accent/index.js";
 import { HostOrganismRuntime } from "./organism-runtime";
 import { HostEmbeddingRuntime } from "./embedding-runtime";
 import { UsageAccounting } from "./usage-accounting";
@@ -109,7 +109,7 @@ import * as path from "node:path";
 import { openSessionHistoryDb, openSessionRunDb } from "./session-run-db";
 import { registerIntro } from "./intro/index.js";
 export { openSessionRunDb } from "./session-run-db";
-import { mountAgentsUI } from "./agents/mount";
+import { mountAgentsUI, registerDockItems } from "./agents/mount";
 import { registerAgentsUI, type RunViewHost } from "./agents/agents-ui";
 import { STALE_SHIM_NOTICE } from "./shim-version";
 import { renderSpiderResult, renderSpiderCall, renderSubagentDone, renderCommandOutput, renderEscalationMessage, renderOrganismEntry } from "./render-result";
@@ -1074,7 +1074,13 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       },
     } : undefined;
     if (!v0Configured) registerRoamIntercom(activity.pi, createHostIntercomPorts(admission));
-    intercom = registerIntercomOnce(withIntercomCards(activity.pi, () => iconStyle(), localMachineLabel(), sessionTargetName), ports.intercomBroker, v0,
+    intercom = registerIntercomOnce(withIntercomCards(activity.pi, () => iconStyle(), localMachineLabel(), sessionTargetName, ({ id, remote }) => {
+      const ctx = activationContext;
+      if (!ctx || !id || remote === true) return undefined;
+      const ownId = sessionIdOf(ctx);
+      // List rows marked [self] supply a disambiguated prefix rather than a full ID.
+      if (id === ownId || (remote === false && id.length >= 8 && ownId.startsWith(id))) return sessionAccent(ctx.sessionManager).hex;
+    }), ports.intercomBroker, v0,
       (ctx, text) => backgroundWarning(ctx, text, "intercom"));
   } catch {
     intercomSessionNames?.dispose();
@@ -1151,6 +1157,8 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     try { await embeddings.stop(); }
     finally { intercomSessionNames?.dispose(); }
   });
+  // Registered after the embedding fence so its shutdown hook can't delay that fence.
+  const dockItems = registerDockItems(pi as unknown as ExtensionAPI);
   const routingDbs = new Map<string, Db>();
   const routingProject = () => resolveProject(cwdOf(currentContext) ?? process.cwd(), {
     sessionId: sessionIdOf(currentContext) || undefined, explicitCwd: false,
@@ -1627,6 +1635,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
         sessionId,
         cwd,
         registration: agentsUI,
+        dockItems,
         decisionDock: decisionScreens.ready() && typeof ctx.ui?.setWidget === "function" ? decisionScreens : undefined,
         admitted: ordinaryWorkAllowed,
         piVersion: ports.piVersion,

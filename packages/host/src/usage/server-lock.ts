@@ -180,7 +180,7 @@ export async function removeServerIntent(file: string, expected?: Record<string,
 export async function publishServerIntent(file: string, record: Record<string, unknown>, keep: (current: Record<string, unknown>) => boolean, until: number): Promise<boolean> {
   await ensurePrivateServerDir(dirname(file));
   const guard = `${file}.guard`, instanceId = String(record.instanceId);
-  let acquired = false;
+  let acquired = false, contended = false;
   try {
     while (Date.now() < until) {
       try {
@@ -188,11 +188,13 @@ export async function publishServerIntent(file: string, record: Record<string, u
         acquired = true; break;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        contended = true;
         await reclaimStaleServerRecord(guard, usageProcessIdentity);
         await new Promise(resolve => setTimeout(resolve, Math.max(1, Math.min(10, until - Date.now()))));
       }
     }
-    if (!acquired) throw new Error("usage-server-busy");
+    // Busy means another publisher held the guard; a deadline spent alone is not ready.
+    if (!acquired) throw new Error(contended ? "usage-server-busy" : "usage-server-not-ready");
     let current: Record<string, unknown> | undefined;
     try { current = readRecord(file); } catch { return false; } // Launch-guarded sweep handles unsafe files.
     if (current && keep(current)) return false;

@@ -213,6 +213,12 @@ export async function handleRelocateAgent(input:unknown,options:RelocateAdapterO
 
 export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: RelocateAdapterOptions,
   priorityIssue?: DeparturePriorityIssue): Promise<V0Result<unknown>> {
+  const id = "sessionId" in r ? r.sessionId : "plan" in r ? r.plan.source.sessionId
+    : "source" in r ? r.source.sessionId : "home" in r ? r.home.sessionId : "target" in r ? r.target.sessionId : undefined;
+  const moveTraffic = "plan" in r || r.kind === "source" || r.kind === "destination" ||
+    (r.kind === "data" || r.kind === "artifact") && r.move !== undefined;
+  if (id && options.cutover?.sessionBlockers[id] || moveTraffic && options.cutover?.globalBlockers.length)
+    return refusal("legacy-record-unconverted", "The saved roaming records must be settled or converted first.");
   const stopTime = r.kind === "stop" ? readinessDeadline(options.clock, options.limits.readyMs) : undefined;
   const wrap=<T>(result:V0Result<T>,key?:string):V0Result<unknown>=>result.ok?{ok:true,value:key?{version:1,[key]:result.value}:{version:1,...(result.value && typeof result.value==="object"?result.value:{})}}:result;
   const enrolledSender = (source: unknown) => isMachineId(source) && source !== options.config.machineId &&
@@ -299,7 +305,7 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
           return refusal("repo-unmapped", "The requested store has no verified local link or legacy map.");
         }
         const dispatch = async () => {
-          const stores = createStorePort(options.config, options.globalDb);
+          const stores = createStorePort(options.config, options.globalDb, { blockedStores: options.cutover?.blockedStores });
           try {
             const agent = createAgentPorts({ config: options.config, journal: options.journal, root: stagingRoot(options),
               openStore(requested) {
@@ -333,7 +339,7 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
         artifactId(operation.id);
         if (boxReplicationDisabled()) return { ok: true, value: { version: 1, wire: { code: 1, reason: "roaming-disabled" } } };
         const dispatch = async () => {
-          const stores = createStorePort(options.config,options.globalDb);
+          const stores = createStorePort(options.config, options.globalDb, { blockedStores: options.cutover?.blockedStores });
           try {
             const agent = createAgentPorts({ config: options.config, journal: options.journal, root: stagingRoot(options), openStore: stores.openStore });
             const wire = await handleAgentArtifactRequest(r.input,bytes,r.sourceMachine,agent);

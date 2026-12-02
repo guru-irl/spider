@@ -1,17 +1,16 @@
 import { lstatSync, realpathSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import { assertTestConfigPath, openDb, type Db } from "@spider/db-core";
-import { readMachineIdentity } from "@spider/db-core/roam/machine";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
-import { roamMachineRoleMatches, writeRoamMachineRole, type RoamMachineRoleRecord } from "@spider/db-core/roam/machine-role";
 import { sweepStoreArtifacts } from "./cleanup";
 import { createAgentPorts } from "./agent";
+import { ensureCutoverMachineRole, runContextCutover, type CutoverInventory } from "./relocate/context-cutover";
 import { readLocalRoamIdentity } from "./local-identity";
 import type { AgentPorts, RoamConfig } from "./contracts";
 import { openJournal, type ArtifactJournal } from "./journal";
 import { createStorePort, type StoreAdapter } from "./stores";
 
-export interface LocalCore { root: string; config: RoamConfig; db: Db; close(): void }
+export interface LocalCore { root: string; config: RoamConfig; db: Db; cutover?: CutoverInventory; close(): void }
 export interface LocalRuntime extends LocalCore { journal: ArtifactJournal; stores: StoreAdapter; agent: AgentPorts }
 
 function existingFile(file: string, optional = false): void {
@@ -33,31 +32,19 @@ export function openLocalCore(root: string): LocalCore {
   assertTestConfigPath(configFile); assertTestConfigPath(file);
   existingFile(configFile); existingFile(file); existingFile(`${file}-wal`, true); existingFile(`${file}-shm`, true);
   const config = readLocalIdentity(root);
-  if (readMachineIdentity(root) !== config.machineId) throw new Error("Machine identity does not match configuration");
   const db = openDb(file, { fileMustExist: true, checkpointOnClose: false, maxCoreSchemaVersion: 14 });
   try {
     if (Number(db.pragma("user_version")) !== 14) throw new Error("Unsupported global store schema");
-    const record: RoamMachineRoleRecord = { version: 1, role: config.role, machineId: config.machineId, hubMachineId: config.hubMachineId };
-    function needsRole(): boolean {
-      const meta = db.prepare("SELECT machine_id FROM roam_meta WHERE id=1").get() as { machine_id?: unknown } | undefined;
-      if (!meta || meta.machine_id !== config.machineId) throw new Error("Global store identity does not match configuration");
-      if (config.role === "box" && readLocal(db, "supervisor-revoked", config.machineId)) return false;
-      return !roamMachineRoleMatches(db, record);
-    }
-    if (db.raw.transaction(needsRole)()) {
-      db.raw.transaction(() => {
-        // Retirement may have cleared the role while we waited for the lock.
-        if (needsRole()) writeRoamMachineRole(db, record);
-      }).immediate();
-    }
-    return { root, config, db, close() { db.close(); } };
+    ensureCutoverMachineRole(root, db, config);
+    const cutover = runContextCutover(root, db, config, true);
+    return { root, config, db, cutover, close() { db.close(); } };
   } catch (error) { db.close(); throw error; }
 }
 
 export function openLocalRuntime(root: string): LocalRuntime {
   const core = openLocalCore(root);
   try {
-    const stores = createStorePort(core.config, core.db, { allowUnassignedGlobal: true });
+    const stores = createStorePort(core.config, core.db, { allowUnassignedGlobal: true, blockedStores: core.cutover?.blockedStores });
     try {
       const journal = openJournal(join(root, "roam", "journal.db"));
       if (core.config.enabled && core.config.role === "box") {

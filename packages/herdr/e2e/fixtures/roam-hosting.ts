@@ -10,7 +10,7 @@ import manifest from '../../../../package.json';
 import { migrate, openDb } from '@spider/db-core';
 import { recordLocation } from '@spider/db-core/roam/catalog';
 import { writeLocal } from '@spider/db-core/roam/local-state';
-import type { PlacementV1 } from '@spider/roam/relocate/types';
+import type { PlacementV1, SessionId } from '@spider/roam/relocate/types';
 import { associatePrivateFixtureFolder } from './roam-destination.js';
 import { assertPiProjectStore } from './relocate-assertions.js';
 import { inspectIdLock } from '../../src/sessions/id-lock.js';
@@ -168,7 +168,7 @@ export async function v0HostingFixture(suite: Suite): Promise<V0HostingFixture> 
   const root = suite.ownPath(join(boxHome, 'g')), cwd = suite.ownPath(join(boxHome, ...logicalPath));
   const agent = suite.ownPath(join(boxHome, '.pi/agent')), herdr = join(root, 'herdr'), bin = join(boxHome, 'bin');
   const prefix = join(boxHome, '.local'), node = join(bin, 'node'), pi = join(prefix, 'bin/pi');
-  const sessionId = randomUUID(), repo = randomUUID(), workspace = randomUUID(), moveId = `v0-${randomUUID()}`, epoch = 3;
+  const sessionId = randomUUID() as SessionId, repo = randomUUID(), workspace = randomUUID(), moveId = `v0-${randomUUID()}`, epoch = 3;
   const file = suite.ownPath(join(agent, 'sessions', 'session.jsonl')), store = `worktree:${repo}:${workspace}` as const;
   const unitDir = suite.ownPath(join(boxHome, '.config/systemd/user')), coreUnit = join(unitDir, 'herdr-core.service');
   const unrelatedUnit = join(unitDir, 'unrelated.service'), supervisorUnit = join(unitDir, 'spider-roam-supervisor-v0.service');

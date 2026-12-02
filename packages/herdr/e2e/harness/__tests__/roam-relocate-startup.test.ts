@@ -57,7 +57,7 @@ describe('relocation fixture setup', () => {
       calls.push([host, argv]);
       if (argv[1] === 'setup') return { code: 0, reason: 'setup-complete', value: { machineId: hubId } };
       if (argv[1] === 'provision') return { code: 0, reason: 'installed-hosting-disabled', value: { installedCli: installed } };
-      return { code: 0, reason: 'roaming-enabled', value: null };
+      return { code: 0, reason: isRepoMap(argv) ? 'repository-mapped' : 'roaming-enabled', value: null };
     });
     const result = await runRoamSetupCommands(input, { run,
       async beforeProvision(id) { calls.push(['before provision', id]); return before; },
@@ -93,6 +93,7 @@ describe('relocation fixture setup', () => {
         case 'setup': return { code: 0, reason: 'setup-complete', value: { machineId: hubId } };
         case 'provision': return { code: 0, reason: 'installed', value: { installedCli: boxes.find(box => box.alias === argv[2])?.cli } };
         case 'enable': return { code: 0, reason: 'roaming-enabled', value: null };
+        case 'repo': return { code: 0, reason: 'repository-mapped', value: null };
         default: throw new Error(`unexpected command: ${argv.join(' ')}`);
       }
     };

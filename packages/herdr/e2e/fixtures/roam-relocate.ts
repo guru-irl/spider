@@ -42,7 +42,7 @@ export async function relocateFixture(suite: Suite, { hubCoreWrapper }: { hubCor
   const cores = suite.cores;
   if (!cores || process.platform !== 'linux') throw new Error('v0 relocation needs the two owned Linux fixture cores');
   const source = await suite.projectInHome(cores.local.env.HOME, SOURCE);
-  const gitEnv = { ...suite.env, GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' };
+  const gitEnv = { ...suite.env, GIT_OPTIONAL_LOCKS: '0', GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' };
   const git = async (cwd: string, args: readonly string[]): Promise<string> => {
     const result = await suite.invoke('git', args, gitEnv, cwd);
     expect(result.exitCode, result.stderr + result.stdout).toBe(0);

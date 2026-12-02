@@ -95,8 +95,14 @@
     {
       "path": "project-agent.ts",
       "task": "3.6a",
-      "reason": "Keep unqualified cwd selection local and prevent remote discovery from selecting a local pane.",
+      "reason": "Keep unqualified cwd selection local and prevent remote discovery from selecting a local pane. Start project panes under the current session's non-default roaming root, agent directory, and Pi runtime.",
       "upstreamHash": "53c1ee6deff93ee3cac5b485b3a2aa3d26d17ea85fcb6cc0303a4bd17696dc90"
+    },
+    {
+      "path": "project-agent.test.ts",
+      "task": "3.6a-8",
+      "reason": "Isolate the default pane launch environment and exercise non-default launch settings separately. Keep every upstream assertion.",
+      "upstreamHash": "a0588911db670a2777e73491fc2e4ddb508b2748c9caf250e5916002483d8d23"
     },
     {
       "path": "protocol.ts",

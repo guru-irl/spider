@@ -174,11 +174,11 @@ export async function relocateFixture(suite: Suite, { hubCoreWrapper, dirtySourc
       return found;
     };
     let calls = 0;
-    const control = async (command: string, ...args: string[]) => {
+    const control = async (command: 'relocate' | 'start' | 'status' | 'stop', ...args: string[]) => {
       const result = await suite.invoke(hub.node, [hub.cli, 'roam', command, ...args, '--json'], hub.env);
       // Keep evidence writes off the first-return path.
       receipts.push({ name: `v0-${command}-${++calls}.json`, result });
-      if (command === 'start') expect([0, 3], result.stderr + result.stdout).toContain(result.exitCode);
+      if (command === 'start' || command === 'stop') expect([0, 3], result.stderr + result.stdout).toContain(result.exitCode);
       else expect(result.exitCode, result.stderr + result.stdout).toBe(0);
       return result;
     };
@@ -202,28 +202,34 @@ export async function relocateFixture(suite: Suite, { hubCoreWrapper, dirtySourc
       } finally { db.close(); }
     };
     const reopen: RelocateFixture['reopen'] = async machine => {
-      const { stdout: stop } = await control('stop', sessionId);
-      expect(JSON.parse(stop), stop).toMatchObject({ outcome: 'complete', status: 'stopped' });
-      const stopped = home();
-      if (!stopped) throw new Error('Stop did not publish its home');
-      expect(stopped).toMatchObject({ machine_id: machine.id, state: 'stopped' });
-      const start = await control('start', sessionId);
-      const reply = JSON.parse(start.stdout) as SessionOutcome;
-      const expected = { sessionId, machineId: machine.id, homeEpoch: stopped.epoch + 1, homeState: 'running' };
-      const pending = start.exitCode === 3;
-      expect(reply, start.stdout).toMatchObject({ ...expected, code: start.exitCode,
-        outcome: pending ? 'pending' : 'complete', status: pending ? 'starting' : 'running' });
-      const admission = deadline(30_000);
-      if (pending) {
-        // Start can commit before the box publishes its admitted owner. Observe the same epoch;
-        // never call Start again or use an older running status as proof.
-        const running = await waitFor('the same Start confirms an admitted running owner', async () => {
-          const { stdout } = await control('status');
-          const { sessions } = JSON.parse(stdout) as { sessions: SessionStatus[] };
-          return sessions.find(row => row.sessionId === sessionId);
-        }, row => row?.status === 'running' && row.homeEpoch === expected.homeEpoch, admission, { reconcileMs: 750 });
-        expect(running).toMatchObject({ ...expected, status: 'running', observedAt: expect.any(Number) });
-      }
+      const before = home();
+      if (!before) throw new Error('Reopen requires a running home');
+      expect(before).toMatchObject({ machine_id: machine.id, state: 'running' });
+      const confirm = async (action: 'stop' | 'start', epoch: number) => {
+        const result = await control(action, sessionId);
+        const reply = JSON.parse(result.stdout) as SessionOutcome;
+        const wanted = action === 'stop' ? 'stopped' : 'running';
+        const expected = { sessionId, machineId: machine.id, homeEpoch: epoch, homeState: wanted };
+        const pending = result.exitCode === 3;
+        expect(reply, result.stdout).toMatchObject({ ...expected, code: result.exitCode,
+          outcome: pending ? 'pending' : 'complete',
+          status: pending ? (action === 'stop' ? 'stop-pending' : 'starting') : wanted });
+        const ready = deadline(30_000);
+        if (pending) {
+          // A committed transition can precede the box proof. Observe the same epoch;
+          // never submit the mutation again or accept status from an older transition.
+          const confirmed = await waitFor(`the same ${action} confirms ${wanted}`, async () => {
+            const { stdout } = await control('status');
+            const { sessions } = JSON.parse(stdout) as { sessions: SessionStatus[] };
+            return sessions.find(row => row.sessionId === sessionId);
+          }, row => row?.status === wanted && row.homeEpoch === epoch, ready, { reconcileMs: 750 });
+          expect(confirmed).toMatchObject({ ...expected, status: wanted, observedAt: expect.any(Number) });
+        }
+        expect(home()).toMatchObject({ machine_id: machine.id, epoch, state: wanted });
+        return ready;
+      };
+      await confirm('stop', before.epoch + 1);
+      const admission = await confirm('start', before.epoch + 2);
       const lock = await inspectIdLock(join(machine.root, 'herdr'), sessionId);
       if (!lock) throw new Error('Start did not confirm an ID-lock owner');
       const observed = await observe(suite.pi.observerDir, () => lock.identity.pid)

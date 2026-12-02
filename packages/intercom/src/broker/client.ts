@@ -832,7 +832,7 @@ export class IntercomClient extends EventEmitter {
     }
   }
 
-  updatePresence(updates: { homeEpoch?: number; name?: string; runtimeFallbackAlias?: boolean; status?: string; model?: string; contextPct?: number | null; contextTokens?: number | null; contextWindow?: number | null }): void {
+  updatePresence(updates: { homeEpoch?: number; name?: string; accent?: string | null; runtimeFallbackAlias?: boolean; status?: string; model?: string; contextPct?: number | null; contextTokens?: number | null; contextWindow?: number | null }): void {
     if (this.disconnecting) {
       return;
     }

@@ -24,6 +24,7 @@ export interface LocalSessionInfo {
   /** Broker-owned lifetime of this live endpoint. */
   endpointEpoch?: string;
   name?: string;
+  accent?: string;
   /** True only when the extension synthesized name for an unnamed runtime. */
   runtimeFallbackAlias?: boolean;
   cwd: string;
@@ -157,7 +158,7 @@ export type ClientMessage =
   | { type: "notice_ack"; noticeId: string }
   | { type: "cancel_message"; messageId: string }
   | { type: "cancel_ask"; messageId: string }
-  | { type: "presence"; homeEpoch?: number; name?: string; runtimeFallbackAlias?: boolean; status?: string; model?: string; contextPct?: number | null; contextTokens?: number | null; contextWindow?: number | null }
+  | { type: "presence"; homeEpoch?: number; name?: string; accent?: string | null; runtimeFallbackAlias?: boolean; status?: string; model?: string; contextPct?: number | null; contextTokens?: number | null; contextWindow?: number | null }
   | {
       type: "extension_publish";
       namespace: string;

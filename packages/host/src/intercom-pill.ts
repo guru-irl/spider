@@ -2,7 +2,7 @@ import type { Theme } from "@earendil-works/pi-coding-agent";
 import { colorToRgb, truncateToWidth, type Color } from "@earendil-works/pi-tui";
 import { renderHighlightPill } from "./input-band/card-title.js";
 
-export type IntercomAccentLookup = (peer: { id?: string; name?: string; remote?: boolean }) => string | undefined;
+export type IntercomAccentLookup = (peer: { id?: string; name?: string; remote?: boolean; accent?: string }) => string | undefined;
 export type IntercomPillBackground = "toolPendingBg" | "toolSuccessBg" | "toolErrorBg" | "customMessageBg";
 
 // Dracula's ansi2, ansi4, ansi5, ansi6, ansi12, and ansi13, in Herdr identityPill order.
@@ -36,7 +36,8 @@ export function renderIntercomPill(theme: Partial<Pick<Theme, "colors" | "style"
     try { name = decodeURIComponent(label.slice(slash + 1)); prefix = label.slice(0, slash + 1); }
     catch { name = label; }
   }
-  const accent = accentOf?.(prefix ? { ...peer, name, remote: true } : peer);
+  const remote = peer.remote ?? (peer.id?.includes("/") || label.includes("/"));
+  const accent = remote ? undefined : peer.accent ?? accentOf?.(peer);
   const color = typeof accent === "string" && accent.length === 7 && /^#[0-9a-f]{6}$/i.test(accent)
     ? accent.toLowerCase() : colors[hashName(name) % colors.length];
   return (prefix ? address!.ink(prefix) : "") + renderHighlightPill({ colors: themeColors, style(text, paint) {

@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, realpath, rename, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { expect } from 'vitest';
 import { openDbReadOnly } from '@spider/db-core';
 import type { main as roamMain } from '../../../roam/src/cli.js';
 import type { MovePolicyV1 } from '../../../roam/src/relocate/move-policy.js';
+import type { Peer } from '../../../roam/src/contracts.js';
 import type { V0ServiceOptions } from '../../../roam/src/production-controls.js';
 import { processStartIdentity } from '../../src/jobs/handoff.js';
 import { spawnOwned, type OwnedProcess } from '../harness/processes.js';
@@ -145,9 +146,9 @@ export function managedPlist(text: string): { command: string; args: string[]; e
 
 /** Stage sign-in and the offline installer dependencies. The box root is left for the CLI. */
 export async function stageRoamBox(suite: Suite, core: V0FixtureCore, coreBinary: string, hubAgent: string, sha256: string,
-  binding: Pick<RoamBoxInput, 'alias' | 'operationId'>):
+  binding: Pick<RoamBoxInput, 'alias' | 'operationId'>, profileInRoot = false):
   Promise<{ box: RoamBoxInput; expectedRelease: string; unitDir: string; pi: string; auth: string }> {
-  const boxHome = core.env.HOME, boxRoot = suite.ownPath(join(boxHome, 'g')), boxAgent = suite.ownPath(join(boxHome, 'roam-agent'));
+  const boxHome = core.env.HOME, boxRoot = suite.ownPath(join(boxHome, 'g')), boxAgent = suite.ownPath(profileInRoot ? join(boxRoot, 'agent') : join(boxHome, 'roam-agent'));
   const prefix = suite.ownPath(join(boxHome, '.local')), bin = suite.ownPath(join(boxHome, 'bin')), node = join(bin, 'node'), pi = join(prefix, 'bin/pi');
   const unitDir = suite.ownPath(join(boxHome, '.config/systemd/user')), coreUnit = join(unitDir, CORE_UNIT);
   const env = { ...suite.env, ...core.env, HC_SESSION: core.namespace, HC_SOCKET: core.socket, SPIDER_GLOBAL_ROOT: boxRoot,
@@ -194,8 +195,11 @@ export async function prepareRoamingFixture(suite: Suite, input: { hubCoreWrappe
   await mkdir(join(hubAgent, 'sessions'), { recursive: true, mode: 0o700 });
   const { tarball, sha256 } = await packOfflineRelease(suite);
   const { box, unitDir, expectedRelease, pi, auth } = await stageRoamBox(suite, cores.dest, cores.wrapper, hubAgent, sha256,
-    { alias: cores.machine, operationId: INSTALL });
+    { alias: cores.machine, operationId: INSTALL }, true);
   const { env: boxEnv, root: boxRoot, agent: boxAgent, node } = box;
+  const boxId = randomUUID();
+  const peer: Peer = { machineId: boxId, alias: cores.machine, globalRoot: boxRoot, agentDir: boxAgent,
+    cli: join(expectedRelease, 'dist/roam/cli.mjs'), core: cores.wrapper, node, pi, coreUnit: CORE_UNIT };
 
   const logs = [join(suite.root, 'v0-hub.log'), join(suite.root, 'v0-supervisor.log')];
   const managerCalls: Array<{ manager: 'launchctl' | 'systemctl'; args: readonly string[] }> = [];
@@ -260,69 +264,73 @@ export async function prepareRoamingFixture(suite: Suite, input: { hubCoreWrappe
     return { pid, start, device: String(socket.dev), inode: String(socket.ino) };
   };
   try {
-    const result = await runRoamSetupCommands({ hub, hubCore, alias: cores.machine, release: tarball, operationId: INSTALL,
-      box }, {
-      run,
-      async beforeProvision(hubId) {
-        await waitFor('v0 hub control socket', async () => {
-          if (hubService && (hubService.child.exitCode !== null || hubService.child.signalCode !== null)) throw new Error(await readFile(logs[0], 'utf8'));
-          return existsSync(control);
-        }, Boolean, deadline(20_000));
-        const config = await readJson(join(hubRoot, 'roam/config.json')), routes = await readJson(join(hubRoot, 'roam/intercom-v0.json'));
-        expect(config).toMatchObject({ machineId: hubId, hubMachineId: hubId, role: 'hub', enabled: true, peers: [] });
-        expect(Object.hasOwn(config as object, 'syncMs')).toBe(false);
-        expect(routes).toEqual({ version: 1, sendTo: [], acceptFrom: [] });
-        expect(existsSync(boxRoot)).toBe(false);
-        const generation = await hubGeneration();
-        await suite.evidence('roam-setup-before-provision.json', { generation, config, routes });
-        return generation;
-      },
-      async afterProvision(hubId, installed, previous) {
-        expect(installed.cli).toBe(join(expectedRelease, 'dist/roam/cli.mjs'));
-        expect(await realpath(suite.ownPath(installed.cli))).toBe(installed.cli);
-        const identity = await readJson(join(boxRoot, 'roam/machine.json')), boxId = field(identity, 'machineId');
-        if (!machineId(boxId) || boxId === hubId) throw new Error('invalid provisioned identity');
-        const hubConfig = await readJson(join(hubRoot, 'roam/config.json')), boxConfig = await readJson(join(boxRoot, 'roam/config.json'));
-        const hubRoutes = await readJson(join(hubRoot, 'roam/intercom-v0.json')), boxRoutes = await readJson(join(boxRoot, 'roam/intercom-v0.json'));
-        const peer = { machineId: boxId, alias: cores.machine, globalRoot: boxRoot, agentDir: boxAgent, cli: installed.cli, core: cores.wrapper, node, pi, coreUnit: CORE_UNIT };
-        expect(hubConfig).toMatchObject({ enabled: true, role: 'hub', machineId: hubId, peers: [peer] });
-        expect(boxConfig).toMatchObject({ enabled: false, role: 'box', machineId: boxId, hubMachineId: hubId, coreUnit: CORE_UNIT, peers: [] });
-        expect(boxRoutes).toEqual({ version: 1, sendTo: [], acceptFrom: [{ machineId: hubId, alias: 'mac' }] });
-        expect(hubRoutes).toEqual({ version: 1, sendTo: [peer], acceptFrom: [] });
-        expect(await readJson(join(boxRoot, 'herdr/config.json'))).toMatchObject({ globalRoot: boxRoot, agentDirectory: boxAgent, core: { binary: cores.wrapper } });
-        expect(await readFile(join(boxAgent, 'auth.json'), 'utf8')).toBe(auth);
-        expect(existsSync(join(unitDir, V0_UNIT))).toBe(false);
-        const db = openDbReadOnly(join(boxRoot, 'spider.db'));
-        if (!db) throw new Error('box database was not initialized');
-        try {
-          expect(db.pragma('user_version')).toBe(14);
-          expect(db.prepare('SELECT machine_id, store_key, capture_enabled FROM roam_meta WHERE id=1').get()).toEqual({ machine_id: boxId, store_key: null, capture_enabled: 0 });
-          expect(db.prepare('SELECT state FROM session_homes').all()).toEqual([]);
-        } finally { db.close(); }
-        const generation = await hubGeneration();
-        expect(generation).toEqual(previous);
-        await suite.evidence('roam-setup-after-provision.json', { generation, hubConfig, boxConfig, hubRoutes, boxRoutes, databaseVersion: 14 });
-        // Ordinary Pi settings disable network consumers. Do not copy roaming or Herdr settings.
-        const ordinary = JSON.parse(await readFile(join(hubRoot, 'config.json'), 'utf8'));
-        const keys = ['organism.enabled', 'subagents.keepCacheWarm', 'usage.counter.poll', 'memory.reviewer.enabled',
-          'skills.reviewer.enabled', 'embeddings.drain', 'subagents.extensions'];
-        await writeFile(join(boxRoot, 'config.json'), JSON.stringify(Object.fromEntries(keys.map(key => [key, ordinary[key]]))), { mode: 0o600, flag: 'wx' });
-        return boxId;
-      },
-    });
+    const command = checkedRoamCommand(run);
+    const hubId = field(await command(hub, ['setup', '--hc', hubCore], ['setup-complete']), 'machineId');
+    if (!machineId(hubId)) throw new Error('setup did not return a machine ID');
+    await command(hub, ['enable'], ['roaming-enabled']);
+    await waitFor('v0 hub control socket', async () => {
+      if (hubService && (hubService.child.exitCode !== null || hubService.child.signalCode !== null)) throw new Error(await readFile(logs[0], 'utf8'));
+      return existsSync(control);
+    }, Boolean, deadline(20_000));
+    const config = await readJson(join(hubRoot, 'roam/config.json')), routes = await readJson(join(hubRoot, 'roam/intercom-v0.json'));
+    expect(config).toMatchObject({ machineId: hubId, hubMachineId: hubId, role: 'hub', enabled: true, peers: [] });
+    expect(Object.hasOwn(config as object, 'syncMs')).toBe(false);
+    expect(routes).toEqual({ version: 1, sendTo: [], acceptFrom: [] });
+    expect(existsSync(join(boxRoot, 'roam', 'machine.json'))).toBe(false);
+    const previous = await hubGeneration();
+    await suite.evidence('roam-setup-before-provision.json', { generation: previous, config, routes });
+    // This story exercises the trial on an existing peer. Enrolling with
+    // destination auth requires a fresh root; the trial's Pi profile lives inside it.
+    const configPath = join(hubRoot, 'roam', 'config.json');
+    const nextConfig = `${configPath}.next`;
+    await writeFile(nextConfig, JSON.stringify({ ...(config as object), peers: [peer] }), { mode: 0o600 });
+    await rename(nextConfig, configPath);
+    const provision = await command(hub, ['provision', cores.machine, '--release', tarball, '--operation-id', INSTALL,
+      '--use-destination-auth', '--yes'], ['installed', 'installed-hosting-disabled']);
+    const installed: FixtureCommand = { side: 'dest', node, cli: peer.cli, env: boxEnv };
+    expect(field(provision, 'installedCli')).toBe(installed.cli);
+    expect(installed.cli).toBe(join(expectedRelease, 'dist/roam/cli.mjs'));
+    expect(await realpath(suite.ownPath(installed.cli))).toBe(installed.cli);
+    const identity = await readJson(join(boxRoot, 'roam/machine.json'));
+    expect(identity).toMatchObject({ machineId: boxId });
+    const hubConfig = await readJson(join(hubRoot, 'roam/config.json')), boxConfig = await readJson(join(boxRoot, 'roam/config.json'));
+    const hubRoutes = await readJson(join(hubRoot, 'roam/intercom-v0.json')), boxRoutes = await readJson(join(boxRoot, 'roam/intercom-v0.json'));
+    expect(hubConfig).toMatchObject({ enabled: true, role: 'hub', machineId: hubId, peers: [peer] });
+    expect(boxConfig).toMatchObject({ enabled: false, role: 'box', machineId: boxId, hubMachineId: hubId, coreUnit: CORE_UNIT, peers: [] });
+    expect(boxRoutes).toEqual({ version: 1, sendTo: [], acceptFrom: [{ machineId: hubId, alias: 'mac' }] });
+    expect(hubRoutes).toEqual({ version: 1, sendTo: [peer], acceptFrom: [] });
+    expect(await readJson(join(boxRoot, 'herdr/config.json'))).toMatchObject({ globalRoot: boxRoot, agentDirectory: boxAgent, core: { binary: cores.wrapper } });
+    expect(await readFile(join(boxAgent, 'auth.json'), 'utf8')).toBe(auth);
+    expect(existsSync(join(unitDir, V0_UNIT))).toBe(false);
+    const db = openDbReadOnly(join(boxRoot, 'spider.db'));
+    if (!db) throw new Error('box database was not initialized');
+    try {
+      expect(db.pragma('user_version')).toBe(14);
+      expect(db.prepare('SELECT machine_id, store_key, capture_enabled FROM roam_meta WHERE id=1').get()).toEqual({ machine_id: boxId, store_key: null, capture_enabled: 0 });
+      expect(db.prepare('SELECT state FROM session_homes').all()).toEqual([]);
+    } finally { db.close(); }
+    const generation = await hubGeneration();
+    expect(generation).toEqual(previous);
+    await suite.evidence('roam-setup-after-provision.json', { generation, hubConfig, boxConfig, hubRoutes, boxRoutes, databaseVersion: 14 });
+    // Ordinary Pi settings disable network consumers. Do not copy roaming or Herdr settings.
+    const ordinary = JSON.parse(await readFile(join(hubRoot, 'config.json'), 'utf8'));
+    const keys = ['organism.enabled', 'subagents.keepCacheWarm', 'usage.counter.poll', 'memory.reviewer.enabled',
+      'skills.reviewer.enabled', 'embeddings.drain', 'subagents.extensions'];
+    await writeFile(join(boxRoot, 'config.json'), JSON.stringify(Object.fromEntries(keys.map(key => [key, ordinary[key]]))), { mode: 0o600, flag: 'wx' });
+    await command(installed, ['enable'], ['roaming-enabled']);
     await waitFor('v0 supervisor opens its journal', async () => {
       if (!supervisor) throw new Error('enable did not launch the supervisor');
       if (supervisor.child.exitCode !== null || supervisor.child.signalCode !== null) throw new Error(await readFile(logs[1], 'utf8'));
       return existsSync(join(boxRoot, 'roam', 'journal.db'));
     }, Boolean, deadline(20_000));
-    for (const host of [hub, result.box]) {
+    for (const host of [hub, installed]) {
       const doctor = await run(host, ['roam', 'doctor', '--json']);
       const diagnostics = field(doctor.value, 'diagnostics');
       expect(diagnostics).toEqual(expect.arrayContaining([expect.objectContaining({ reason: expect.stringMatching(/^legacy-upgrade-ready:/) })]));
       expect(diagnostics).not.toEqual(expect.arrayContaining([expect.objectContaining({ reason: expect.stringMatching(/^intercom-move-port-unavailable:/) })]));
     }
-    return { hub: { ...hub, id: result.hubId, root: hubRoot, agent: hubAgent },
-      box: { ...result.box, id: result.boxId, root: boxRoot, agent: boxAgent }, close };
+    return { hub: { ...hub, id: hubId, root: hubRoot, agent: hubAgent },
+      box: { ...installed, id: boxId, root: boxRoot, agent: boxAgent }, close };
   } catch (error) { await close(); throw error; }
 }
 

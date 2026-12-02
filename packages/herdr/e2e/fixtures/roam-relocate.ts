@@ -3,38 +3,47 @@
 import { readFile, readlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { expect } from 'vitest';
-import { openDb } from '@spider/db-core';
+import { openDb, resolveProjectReadOnlyIn } from '@spider/db-core';
 import { processStartIdentity } from '../../src/jobs/handoff.js';
 import { inspectIdLock } from '../../src/sessions/id-lock.js';
 import { createSessionLeases } from '../../src/sessions/lease.js';
-import { readObserved } from '../harness/pi.js';
+import { readLocal } from '@spider/db-core/roam/local-state';
+import type { PlacementV1 } from '@spider/roam/relocate/types';
+import { observe, readObserved, type ObservedEvent } from '../harness/pi.js';
 import { identityOf } from '../harness/resources.js';
-import type { Suite } from '../harness/suite.js';
+import type { InvokeResult, Suite } from '../harness/suite.js';
 import { deadline, waitFor } from '../harness/wait.js';
 import { mark } from './child-scripts.js';
 import { assertNativeLaunch } from './relocate-assertions.js';
-import { prepareRoamingFixture, type RoamingFixtureMachine as Machine } from './roam-setup.js';
+import { linkedFixtureStores, type FixtureStores } from './roam-destination.js';
+import { approveFixtureParent, prepareRoamingFixture, type RoamingFixtureMachine as Machine } from './roam-setup.js';
 
 export interface RelocateOwner { pid: number; terminal: string; sessionId: string; file: string; cwd: string }
 interface HomeRow { session_id: string; machine_id: string; epoch: number; state: string; destination: string | null; move_id: string | null }
-interface GitState { head: string; status: string; staged: string; working: string; untracked: string }
+interface GitState { index: Buffer; branch: string; head: string; status: string; staged: string; working: string; untracked: string }
 export interface RelocateFixture {
   hub: Machine; box: Machine; original: RelocateOwner;
   home(machine?: Machine): HomeRow | null;
   owner(machine: Machine, terminal: string, sessionId: string, placement?: { file: string; cwd: string }): Promise<RelocateOwner>;
   relocate(sessionId: string, target: string): Promise<{ terminal: string; file: string; cwd: string }>;
-  turn(machine: Machine, owner: RelocateOwner, marker: string, answer: string): Promise<void>;
+  reopen(machine: Machine): Promise<{ terminal: string; file: string; cwd: string }>;
+  stores(machine: Machine): FixtureStores;
+  stateRoot(machine: Machine): string;
+  nativeStores: FixtureStores;
+  arrival: string;
+  turn(machine: Machine, owner: RelocateOwner, marker: string, answer: string): Promise<ObservedEvent[]>;
   gitState(cwd: string): Promise<GitState>;
   close(): Promise<void>;
 }
 
 /** Start real packaged v0 services and a native Pi, but never create its session state. */
+const SOURCE = ['src', 'relocate-source'] as const;
+
 export async function relocateFixture(suite: Suite, { hubCoreWrapper }: { hubCoreWrapper?: string } = {}): Promise<RelocateFixture> {
   const cores = suite.cores;
   if (!cores || process.platform !== 'linux') throw new Error('v0 relocation needs the two owned Linux fixture cores');
-  const source = await suite.project('relocate-source');
-  const destination = suite.ownPath(join(suite.root, 'p', 'relocate-repository'));
-  const gitEnv = { ...suite.env, GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' };
+  const source = await suite.projectInHome(cores.local.env.HOME, SOURCE);
+  const gitEnv = { ...suite.env, GIT_OPTIONAL_LOCKS: '0', GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' };
   const git = async (cwd: string, args: readonly string[]): Promise<string> => {
     const result = await suite.invoke('git', args, gitEnv, cwd);
     expect(result.exitCode, result.stderr + result.stdout).toBe(0);
@@ -44,10 +53,17 @@ export async function relocateFixture(suite: Suite, { hubCoreWrapper }: { hubCor
   await writeFile(join(source, 'tracked.txt'), 'base\n');
   await git(source, ['add', '.gitignore', 'tracked.txt']);
   await git(source, ['commit', '-qm', 'fixture content']);
-  await git(suite.root, ['clone', '-q', source, destination]);
 
-  const { hub, box, close } = await prepareRoamingFixture(suite, { source, destination, hubCoreWrapper });
+  const { hub, box, close: closeSetup } = await prepareRoamingFixture(suite, { hubCoreWrapper });
+  const receipts: { name: string; result: InvokeResult }[] = [];
+  const close = async () => {
+    try { await closeSetup(); }
+    finally {
+      for (const receipt of receipts) await suite.evidence(receipt.name, receipt.result);
+    }
+  };
   try {
+    const arrival = join(await approveFixtureParent(suite, box), SOURCE[1]);
     // No --session, ID, transcript, membership or home is provided here.
     const launch = await suite.hc(['run', '--bg', '--no-notify', '--outlive-parent', '--keep', '--json', '--cwd', source, '--',
       '/usr/bin/env', '-u', 'PI_CODING_AGENT_SESSION_DIR', `PI_CODING_AGENT_DIR=${hub.agent}`,
@@ -71,14 +87,17 @@ export async function relocateFixture(suite: Suite, { hubCoreWrapper }: { hubCor
       const at = Date.now();
       const sent = await suite.hc(['send', '--force', '--json', owner.terminal, mark(marker)], machine.side);
       expect(sent.exitCode, sent.stderr + sent.stdout).toBe(0);
-      const rows = await waitFor(`session turn ${marker} settles`, () => readObserved(suite.pi.observerDir, owner.pid),
-        list => list.some(row => row.type === 'agent_settled' && row.at >= at), deadline(30_000));
+      const observer = observe(suite.pi.observerDir, () => owner.pid);
+      await observer.waitEvent('agent_settled', row => row.at >= at, deadline(30_000));
+      const rows = (await observer.events()).filter(row => row.at >= at);
       expect(rows.some(row => row.type === 'message_end' && row.at >= at && row.role === 'assistant' && JSON.stringify(row.content).includes(answer))).toBe(true);
       expect((await readFile(owner.file, 'utf8')).includes(answer)).toBe(true);
+      return rows;
     };
     await turn(hub, original, 'birth', 'ordinary source reply');
+    const nativeStores = { project: join(source, '.spider', 'project.db'), repo: join(source, '.git', 'spider', 'repo.db') };
     const before = openDb(join(hub.root, 'spider.db'));
-    const project = openDb(join(source, '.spider', 'project.db'), { fileMustExist: true });
+    const project = openDb(nativeStores.project, { fileMustExist: true });
     try {
       expect(before.prepare('SELECT * FROM session_homes WHERE session_id=?').get(sessionId)).toBeUndefined();
       expect(before.prepare('SELECT * FROM roam_locations WHERE session_id=?').get(sessionId)).toBeUndefined();
@@ -135,13 +154,16 @@ export async function relocateFixture(suite: Suite, { hubCoreWrapper }: { hubCor
       return found;
     };
     let calls = 0;
-    const relocate: RelocateFixture['relocate'] = async (id, target) => {
-      const call = ++calls;
-      const result = await suite.invoke(hub.node, [hub.cli, 'roam', 'relocate', id, target, '--json'], hub.env);
-      await suite.evidence(`v0-relocate-${call}.json`, result);
+    const control = async (command: string, ...args: string[]) => {
+      const result = await suite.invoke(hub.node, [hub.cli, 'roam', command, ...args, '--json'], hub.env);
+      // Keep evidence writes off the first-return path.
+      receipts.push({ name: `v0-${command}-${++calls}.json`, result });
       expect(result.exitCode, result.stderr + result.stdout).toBe(0);
-      const reply = JSON.parse(result.stdout) as { ok?: boolean; value?: { terminal?: string; placement?: { file?: string; cwd?: string; sessionId?: string } } };
-      expect(reply.ok, result.stdout).toBe(true);
+      return result.stdout;
+    };
+    const launchReply = (stdout: string, id: string) => {
+      const reply = JSON.parse(stdout) as { ok?: boolean; value?: { terminal?: string; placement?: { file?: string; cwd?: string; sessionId?: string } } };
+      expect(reply.ok, stdout).toBe(true);
       const value = reply.value, placement = value?.placement;
       if (!value?.terminal || !placement?.file || !placement.cwd || placement.sessionId !== id) throw new Error('relocate reply has no exact session placement');
       if (suite.ownPath(placement.file) !== placement.file || suite.ownPath(placement.cwd) !== placement.cwd) {
@@ -149,9 +171,36 @@ export async function relocateFixture(suite: Suite, { hubCoreWrapper }: { hubCor
       }
       return { terminal: value.terminal, file: placement.file, cwd: placement.cwd };
     };
-    const gitState: RelocateFixture['gitState'] = async cwd => ({ head: await git(cwd, ['rev-parse', 'HEAD']),
+    const relocate: RelocateFixture['relocate'] = async (id, target) => launchReply(await control('relocate', id, target), id);
+    const readPlacement = <T>(machine: Machine, use: (catalog: ReturnType<typeof openDb>, placement: PlacementV1) => T): T => {
+      const db = openDb(join(machine.root, 'spider.db'), { fileMustExist: true });
+      try {
+        const placement = readLocal<PlacementV1>(db, 'relocate-managed', sessionId);
+        if (placement?.version !== 1) throw new Error('versioned move placement is missing');
+        return use(db, placement);
+      } finally { db.close(); }
+    };
+    const reopen: RelocateFixture['reopen'] = async machine => {
+      const stop = await control('stop', sessionId);
+      expect(JSON.parse(stop), stop).toMatchObject({ outcome: 'complete', status: 'stopped' });
+      expect(home()).toMatchObject({ machine_id: machine.id, state: 'stopped' });
+      const start = await control('start', sessionId);
+      expect(JSON.parse(start), start).toMatchObject({ outcome: 'complete', status: 'running' });
+      const lock = await inspectIdLock(join(machine.root, 'herdr'), sessionId);
+      if (!lock) throw new Error('Start did not confirm an ID-lock owner');
+      const observed = await observe(suite.pi.observerDir, () => lock.identity.pid)
+        .waitEvent('session_start', row => row.sessionId === sessionId, deadline(30_000));
+      const { hcTerminal: terminal } = observed;
+      if (typeof terminal !== 'string') throw new Error('Start did not launch a native terminal');
+      return readPlacement(machine, (_db, { file, cwd }) => ({ terminal, file, cwd }));
+    };
+    const stores = (machine: Machine): FixtureStores => readPlacement(machine, (db, placement) => linkedFixtureStores(db, placement.stores));
+    const stateRoot = (machine: Machine): string => readPlacement(machine, (db, placement) =>
+      resolveProjectReadOnlyIn(db, placement.cwd, placement.sessionId).stateRoot);
+    const gitState: RelocateFixture['gitState'] = async cwd => ({ index: await readFile(join(cwd, '.git', 'index')),
+      branch: await git(cwd, ['symbolic-ref', 'HEAD']), head: await git(cwd, ['rev-parse', 'HEAD']),
       status: await git(cwd, ['status', '--porcelain=v1', '-uall']), staged: await git(cwd, ['show', ':tracked.txt']),
       working: await readFile(join(cwd, 'tracked.txt'), 'utf8'), untracked: await readFile(join(cwd, 'untracked.txt'), 'utf8') });
-    return { hub, box, original, home, owner, relocate, turn, gitState, close };
+    return { hub, box, original, home, owner, relocate, reopen, turn, gitState, close, arrival, nativeStores, stores, stateRoot };
   } catch (error) { await close(); throw error; }
 }

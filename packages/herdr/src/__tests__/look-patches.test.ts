@@ -94,7 +94,7 @@ describe('glass layout', () => {
     const work = findNode(result, 'work')!;
     expect((work.children as { id: string }[]).map(node => node.id)).toEqual(['tabs', 'work-body']);
     expect(findNode(result, 'tabs')).toMatchObject({ size: { px: autoHideTabs ? 6 : 26 } });
-    expect(findNode(result, 'work-body')).toMatchObject({ padding: 0, gap: 6 });
+    expect(findNode(result, 'work-body')).toMatchObject({ padding: 0, gap: 0 });
   });
   it.each([true, false])('stages the tab bar and its resize target with autoHideTabs=%s', async autoHideTabs => {
     const source = JSON.parse(await readFile(new URL('./fixtures/herdr-0.1.18/layouts/main.json', import.meta.url), 'utf8'));
@@ -171,7 +171,7 @@ describe('glass layout', () => {
     const result = buildGlassLayout(layoutFixture(), names);
     const panel = findNode(result, 'panel')!;
     expect(panel).toMatchObject({ radius: 0, border: { width: 1, color: '#58585b' }, padding: 5, background: '#161618f0' });
-    expect(findNode(result, 'work-body')).toMatchObject({ padding: 0, gap: 6 });
+    expect(findNode(result, 'work-body')).toMatchObject({ padding: 0, gap: 0 });
     expect((findNode(result, 'panel-body')!.children as { id: string }[]).map(n => n.id)).toEqual(['files', 'changes', 'spider']);
   });
   it('uses the dashboard web mark for the small Spider tab icon', async () => {

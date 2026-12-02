@@ -38,7 +38,7 @@ test.each(['upgrade undo', 'full rollback'])('%s restores the saved padding and 
   const installed = JSON.parse(await fs.readFile(f.paths.layout, 'utf8'));
   expect(installed.terminal_padding).toEqual([13, 13]);
   expect(nodes(installed).find(node => node.id === 'work-foot')).toBeUndefined();
-  expect(nodes(installed).find(node => node.id === 'work-body')).toMatchObject({ padding: 0, gap: 6 });
+  expect(nodes(installed).find(node => node.id === 'work-body')).toMatchObject({ padding: 0, gap: 0 });
   const main = nodes(installed).find(node => node.id === 'main');
   expect(main.border).toEqual({ width: 0.5, color: '#58585b' });
   expect(main.content.pane).toMatchObject({ gap: 0, radius: 0, border: { width: 0.5, color: '#58585b' }, focus: { width: 0.5, color: 'accent' } });

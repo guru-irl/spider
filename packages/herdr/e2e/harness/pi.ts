@@ -158,7 +158,17 @@ export async function readObserved(directory: string, pid?: number): Promise<Obs
 }
 /** Observations for one pi process (by PID) read from the observer's log, watched with a bounded reconcile. */
 export function observe(directory: string, pid: () => number | undefined): Pick<PiObservations, 'waitEvent' | 'toolResult' | 'events' | 'mark'> {
-  const events = async () => { const p = pid(); return p === undefined ? [] : readObserved(directory, p); };
+  const events = async () => {
+    const p = pid(); if (p === undefined) return [];
+    const list = await readObserved(directory, p), seen = new Set<number>();
+    for (const event of list) {
+      if (typeof event.seq !== 'number') continue;
+      // A restarted count would hide every later event from after(); fail now instead of at a wait's deadline.
+      if (seen.has(event.seq)) throw new HarnessError('observer-sequence-reset', `pi ${p} numbered two records ${event.seq}; the observer must keep one count per process`);
+      seen.add(event.seq);
+    }
+    return list;
+  };
   const waitEvent: PiObservations['waitEvent'] = async (type, predicate, limit) => {
     const found = await waitFor(`pi event ${type}`, events, list => list.some(e => e.type === type && predicate(e)), limit, {
       subscribe: wake => { const w = watch(directory, () => wake()); return () => w.close(); }, reconcileMs: 250,

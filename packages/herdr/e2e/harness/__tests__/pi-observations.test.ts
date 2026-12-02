@@ -52,15 +52,26 @@ describe('observer record framing', () => {
 describe('observation order', () => {
   const lines = (...records: object[]) => records.map(record => JSON.stringify(record) + '\n').join('');
 
-  it('numbers each record the observer writes', async () => {
+  it('numbers records in one count per process, also when pi loads the observer afresh', async () => {
     const root = await fixture();
-    const handlers = new Map<string, (event: unknown, ctx: unknown) => void>();
-    vi.stubEnv('SPIDER_E2E_OBSERVER_DIR', root);
-    try { observer({ on: (name: string, handler: (event: unknown, ctx: unknown) => void) => handlers.set(name, handler) } as never); } finally { vi.unstubAllEnvs(); }
-    handlers.get('message_end')!({ message: { role: 'assistant', stopReason: 'stop', content: [] } }, {});
-    handlers.get('agent_end')!({}, {});
-    expect((await readObserved(root, process.pid)).map(e => [e.type, e.seq])).toEqual([['message_end', 1], ['agent_end', 2]]);
-    expect(await observe(root, () => process.pid).mark()).toBe(2);
+    const load = (factory: typeof observer) => {
+      const handlers = new Map<string, (event: unknown, ctx: unknown) => void>();
+      vi.stubEnv('SPIDER_E2E_OBSERVER_DIR', root);
+      try { factory({ on: (name: string, handler: (event: unknown, ctx: unknown) => void) => handlers.set(name, handler) } as never); } finally { vi.unstubAllEnvs(); }
+      return handlers;
+    };
+    const first = load(observer);
+    first.get('message_end')!({ message: { role: 'assistant', stopReason: 'stop', content: [] } }, {});
+    first.get('agent_end')!({}, {});
+    // pi evaluates extension modules afresh on /reload and on session replacement, in the same process and log.
+    vi.resetModules();
+    // test-lessons-allow T5: the case needs a second evaluation of the module; the static import above already transformed it.
+    const again = (await import('../../fixtures/pi-observer.js')).default;
+    expect(again).not.toBe(observer);
+    load(again).get('agent_end')!({}, {});
+    const observed = await readObserved(root, process.pid), [start] = observed.map(e => e.seq) as number[];
+    expect(observed.map(e => [e.type, e.seq])).toEqual([['message_end', start], ['agent_end', start + 1], ['agent_end', start + 2]]);
+    expect(await observe(root, () => process.pid).mark()).toBe(start + 2);
   });
 
   it('a mark excludes an earlier event from the same millisecond', async () => {
@@ -86,6 +97,14 @@ describe('observation order', () => {
     expect(await observe(root, () => 123).mark()).toBe(0);
     await writeFile(join(root, '123.jsonl'), lines({ at: 1, pid: 123, type: 'ready' }));
     await expect(observe(root, () => 123).mark()).rejects.toThrow(/no seq/);
+  });
+
+  it('fails at once when a process numbers two records the same', async () => {
+    const root = await fixture();
+    await writeFile(join(root, '123.jsonl'), lines({ at: 1, seq: 1, pid: 123, type: 'session_start' }, { at: 2, seq: 1, pid: 123, type: 'session_start' }));
+    const observed = observe(root, () => 123);
+    await expect(observed.mark()).rejects.toMatchObject({ code: 'observer-sequence-reset' });
+    await expect(observed.waitEvent('agent_settled', () => true, deadline(5_000))).rejects.toMatchObject({ code: 'observer-sequence-reset' });
   });
 });
 

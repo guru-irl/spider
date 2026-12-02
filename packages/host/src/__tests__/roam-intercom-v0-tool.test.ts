@@ -1,9 +1,9 @@
-import { afterAll, beforeAll, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, expect, it, onTestFinished, vi } from "vitest";
 import { EventEmitter, once } from "node:events";
 import net from "node:net";
 import { PassThrough } from "node:stream";
 import { join } from "node:path";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { IntercomClient } from "../../../intercom/src/broker/client.js";
 import { getAgentDirPath, getBrokerSocketPath, getIntercomDirPath } from "../../../intercom/src/broker/paths.js";
@@ -15,7 +15,7 @@ import { registerIntercomOnce } from "../../../intercom/src/single-instance.js";
 import { startTestBroker, stopTestBroker, testBrokerEnv, testTmpDir } from "../../../intercom/src/test-support.js";
 import { createHostSessionFixture, hostUnitPorts } from "./fixtures/pi-events.js";
 import { SessionManager, type ExtensionToolContext, type ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { openDbAt, paths } from "@spider/db-core";
+import { openDbAt, openGlobal, paths, setGlobalDbPathForTests } from "@spider/db-core";
 import { V0_ASK_MAX_MS, type V0Code, type V0Delivery, type V0Prepare, type V0Text, type V0ToolOptions } from "../../../intercom/src/roam-v0.js";
 import * as admissionModule from "../roam/admission.js";
 import spiderExtension from "../extension.js";
@@ -100,22 +100,40 @@ type RunBoxTool = (action: "send" | "ask" | "reply", to: string | undefined, mes
 async function withConfiguredBoxHost(run: (execute: RunBoxTool, sessionId: string, host: ReturnType<typeof createHostSessionFixture>) => Promise<void>, admitted = true,
   fault?: "route-config" | "home-store") {
   const cwd = mkdtempSync(join(testTmpDir(), "host-box-"));
-  const root = paths.globalRoot; // Vitest provides a separate global root for this file.
-  const roam = join(root, "roam"), herdr = join(root, "herdr"), dbPath = join(root, "spider.db");
-  const ownedDirs = [cwd];
-  let previousIdentity: { machine_id: string; store_key: string | null } | undefined;
+  const previousRoot = paths.globalRoot;
+  const previousRootEnv = process.env.SPIDER_GLOBAL_ROOT;
   const previousCeiling = process.env.GIT_CEILING_DIRECTORIES;
-  process.env.GIT_CEILING_DIRECTORIES = testTmpDir();
-  const manager = SessionManager.create(cwd, join(cwd, "sessions"));
-  manager.appendMessage({ role: "user", content: "fixture", timestamp: 0 });
-  const sessionId = manager.getSessionId();
-  const host = createHostSessionFixture({ cwd, sessionId, sessionName: "host-box", sessionManager: manager });
-  const pi = host.pi as typeof host.pi & { getAllTools(): ToolDefinition[] };
+  let restored = false;
+  const restoreEnvironment = () => {
+    if (restored) return;
+    restored = true;
+    paths.globalRoot = previousRoot;
+    if (previousRootEnv === undefined) delete process.env.SPIDER_GLOBAL_ROOT;
+    else process.env.SPIDER_GLOBAL_ROOT = previousRootEnv;
+    if (previousCeiling === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
+    else process.env.GIT_CEILING_DIRECTORIES = previousCeiling;
+    setGlobalDbPathForTests(null);
+  };
+  // Vitest can finish a timed-out case without settling this helper. Restore
+  // the root selector then, but leave the case's files to its own cleanup.
+  onTestFinished(restoreEnvironment);
+  let shutdown: (() => Promise<void>) | undefined;
   try {
-    for (const dir of [roam, herdr]) {
-      mkdirSync(dir, { mode: 0o700 });
-      ownedDirs.push(dir);
-    }
+    const root = mkdtempSync(join(cwd, "global-"));
+    paths.globalRoot = process.env.SPIDER_GLOBAL_ROOT = root;
+    process.env.GIT_CEILING_DIRECTORIES = testTmpDir();
+    const roam = join(root, "roam"), herdr = join(root, "herdr"), dbPath = join(root, "spider.db");
+    // Resetting this override also closes the registry borrowed by the host.
+    setGlobalDbPathForTests(dbPath);
+    for (const dir of [roam, herdr]) mkdirSync(dir, { mode: 0o700 });
+    const manager = SessionManager.create(cwd, join(cwd, "sessions"));
+    manager.appendMessage({ role: "user", content: "fixture", timestamp: 0 });
+    const sessionId = manager.getSessionId();
+    const host = createHostSessionFixture({ cwd, sessionId, sessionName: "host-box", sessionManager: manager });
+    const pi = host.pi as typeof host.pi & { getAllTools(): ToolDefinition[] };
+    shutdown = async () => {
+      for (const handler of host.hooks.get("session_shutdown") ?? []) await handler({ reason: "quit" }, host.ctx);
+    };
     const config = { enabled: true, role: "box", machineId: boxMachineId, hubMachineId,
       peers: [], discoveryRoots: [], coreUnit: "core.service" };
     writeFileSync(join(roam, "config.json"), JSON.stringify(config), { mode: 0o600 });
@@ -128,8 +146,6 @@ async function withConfiguredBoxHost(run: (execute: RunBoxTool, sessionId: strin
     const home = { sessionId, machineId: boxMachineId, epoch: 7, state: "running", destination: null, moveId: null, updatedAt: 1 };
     const db = openDbAt(dbPath, "global");
     try {
-      previousIdentity = db.prepare("SELECT machine_id, store_key FROM roam_meta WHERE id=1").get() as typeof previousIdentity;
-      expect(previousIdentity).toBeDefined();
       db.prepare("UPDATE roam_meta SET machine_id=?, store_key='global' WHERE id=1").run(boxMachineId);
       const insert = db.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,updated_at,state) VALUES (?,?,?,1,'running')");
       insert.run(hubSessionId, hubMachineId, 3);
@@ -137,11 +153,12 @@ async function withConfiguredBoxHost(run: (execute: RunBoxTool, sessionId: strin
     } finally { db.close(); }
     // Supply the admission result without starting the host's unrelated services.
     const admission = { kind: "ordinary", home: admitted ? home : null, blockers: [] };
-    vi.spyOn(admissionModule, "createAdmissionPorts").mockReturnValue({ setContext() {}, lock: async () => async () => {} } as never);
-    vi.spyOn(admissionModule, "registerAdmission").mockReturnValue({ inspect: () => admission,
+    const admissionPorts = vi.spyOn(admissionModule, "createAdmissionPorts").mockReturnValue({ setContext() {}, lock: async () => async () => {} } as never);
+    const registerAdmission = vi.spyOn(admissionModule, "registerAdmission").mockReturnValue({ inspect: () => admission,
       refreshInitialHome: async () => admission, whenSettled: async () => admission,
       close: async () => {}, freeze: async () => {}, unfreeze: async () => {} } as never);
-    spiderExtension(pi as never, { piVersion: "1.2.0" });
+    try { spiderExtension(pi as never, { piVersion: "1.2.0" }); }
+    finally { registerAdmission.mockRestore(); admissionPorts.mockRestore(); }
     // Invoke the real startup hooks up to and including intercom registration.
     for (const handler of host.hooks.get("session_start") ?? []) {
       await handler({ reason: "startup" }, host.ctx);
@@ -158,20 +175,10 @@ async function withConfiguredBoxHost(run: (execute: RunBoxTool, sessionId: strin
     await run((action, to, message) => tool!.execute(`host-${action}`, { action, to, message },
       new AbortController().signal, undefined, host.ctx as unknown as ExtensionToolContext), sessionId, host);
   } finally {
-    try {
-      for (const handler of host.hooks.get("session_shutdown") ?? []) await handler({ reason: "quit" }, host.ctx);
-    } finally {
-      vi.restoreAllMocks();
-      if (previousCeiling === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
-      else process.env.GIT_CEILING_DIRECTORIES = previousCeiling;
-      for (const dir of ownedDirs) rmSync(dir, { recursive: true, force: true });
-      if (previousIdentity) {
-        const db = openDbAt(dbPath, "global");
-        try {
-          db.prepare("DELETE FROM session_homes WHERE session_id IN (?,?)").run(sessionId, hubSessionId);
-          db.prepare("UPDATE roam_meta SET machine_id=?, store_key=? WHERE id=1").run(previousIdentity.machine_id, previousIdentity.store_key);
-        } finally { db.close(); }
-      }
+    try { await shutdown?.(); }
+    finally {
+      restoreEnvironment();
+      rmSync(cwd, { recursive: true, force: true });
     }
   }
 }
@@ -182,6 +189,25 @@ it("advertises the admitted session to private lookup with the production host f
     expect(found).toEqual({ kind: "matches", targets: [{ address: { sessionId, scopeId: null },
       name: "host-box", homeEpoch: 7, endpointEpoch: expect.any(String) }] });
   });
+});
+
+it("starts a box host without removing a previous case's roam directory", async () => {
+  const suiteRoot = paths.globalRoot;
+  const leftover = join(suiteRoot, "roam");
+  mkdirSync(leftover, { mode: 0o700 });
+  try {
+    const marker = join(leftover, "owner");
+    writeFileSync(marker, "previous case", { mode: 0o600 });
+    let registry: ReturnType<typeof openGlobal> | undefined;
+    await withConfiguredBoxHost(async execute => {
+      registry = openGlobal();
+      const result = await execute("send", hubSessionId, "reply-only fixture");
+      expect(result.details).toMatchObject({ error: true, code: "reply-only" });
+    });
+    expect(registry?.raw.open).toBe(false);
+    expect(paths.globalRoot).toBe(suiteRoot);
+    expect(readFileSync(marker, "utf8")).toBe("previous case");
+  } finally { rmSync(leftover, { recursive: true, force: true }); }
 });
 
 it.each(["send", "ask"] as const)("explains why a box cannot initiate %s to a Mac session", async action => {

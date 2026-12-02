@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { createReplica } from "@spider/db-core/testutil";
 import type { MachineId } from "@spider/db-core/roam/types";
-import { createHomeStore } from "../relocate/home";
+import { createHomeStore, readExactHome } from "../relocate/home";
 import { assignInitialHome, casHome } from "../homes";
 import type { MovingHome, RelocateId, RunningHome, SessionId } from "../relocate/types";
 
@@ -22,6 +22,18 @@ function next(home: RunningHome): MovingHome {
 }
 
 describe("v0 hub home store", () => {
+  it("distinguishes no row, a legacy row, and a managed home", async () => {
+    const { db, homes } = fixture();
+    expect(readExactHome(db, SESSION)).toEqual({ kind: "absent" });
+    db.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at) VALUES (?, ?, 7, NULL, 91)").run(SESSION, HUB);
+    expect(readExactHome(db, SESSION)).toEqual({ kind: "present", home: null });
+    const running = await homes.initialize(SESSION, HUB);
+    expect(readExactHome(db, SESSION)).toEqual({ kind: "present", home: running });
+    db.prepare("UPDATE session_homes SET state='moving',destination=NULL WHERE session_id=?").run(SESSION);
+    expect(() => readExactHome(db, SESSION)).toThrow();
+    expect(() => readExactHome(db, "" as SessionId)).toThrow();
+  });
+
   it("only the Mac hub mutates homes", async () => {
     const box = fixture(BOX);
     box.db.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at,state,destination) VALUES (?, ?, 1, NULL, 10, 'running', NULL)").run(SESSION, BOX);

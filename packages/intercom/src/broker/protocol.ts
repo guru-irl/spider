@@ -9,6 +9,9 @@ import type {
   SessionRegistration,
   RemoteSessionInfo,
 } from "../types.js";
+import { V0_INTERCOM_BYTES } from "../roam-v0.js";
+import { identifier } from "../roam-link-identifiers.js";
+import type { EndpointPin, LinkRefusalCode, LinkSelector, PinnedEndpoint, RosterRow } from "../roam-link.js";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -361,4 +364,95 @@ export function isSessionRegistration(value: unknown): value is SessionRegistrat
   }
 
   return value.status === undefined || typeof value.status === "string";
+}
+
+export const LINK_BROKER_MS = 2000;
+export const LINK_PAGE_MIN_BYTES = 256;
+// Even a fully multibyte ID must leave room for an empty page at this minimum.
+const LINK_REQUEST_ID_CHARS = 48;
+type LinkBrokerOperation =
+  | { kind: "lookup"; scopeId: string | null; selector: LinkSelector }
+  | { kind: "rosterPage"; scopeId: string | null; cursor?: string; maxBytes?: number }
+  | { kind: "recheck"; endpoint: PinnedEndpoint };
+export type LinkBrokerRequest =
+  | { kind: "ready" }
+  | (LinkBrokerOperation & { deadlineMs?: number; expectedBrokerInstanceId?: string });
+/** An empty incomplete page means stop and report this machine as incomplete. */
+export type LinkBrokerReply =
+  | { kind: "ready"; brokerInstanceId: string }
+  | { kind: "matches"; rows: RosterRow[] }
+  | { kind: "page"; rows: RosterRow[]; nextCursor: string | null; complete: boolean }
+  | { kind: "checked" }
+  | { kind: "refused"; code: LinkRefusalCode };
+export type LinkBrokerFrame = LinkBrokerOperation & { type: "roam_link"; requestId: string; deadlineMs: number };
+
+const linkRefusals = new Set<LinkRefusalCode>(["invalid", "unauthorized", "unsupported", "unreachable", "incomplete", "changed", "offline", "home-unreadable"]);
+const exactFields = (value: Record<string, unknown>, fields: readonly string[]) =>
+  Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
+export const isLinkIdentifier = (value: unknown, limit = 256): value is string => identifier(value, limit);
+const isLinkScope = (value: unknown): value is string | null => value === null || isLinkIdentifier(value, 1024);
+function isLinkPin(value: unknown): value is EndpointPin {
+  if (!isRecord(value)) return false;
+  return value.kind === "resident" && exactFields(value, ["kind"])
+    || value.kind === "homed" && exactFields(value, ["kind", "homeEpoch"]) && Number.isSafeInteger(value.homeEpoch) && Number(value.homeEpoch) > 0;
+}
+export function isPinnedEndpoint(value: unknown): value is PinnedEndpoint {
+  return isRecord(value) && exactFields(value, ["machineId", "scopeId", "sessionId", "endpointEpoch", "pin"])
+    && isLinkIdentifier(value.machineId) && isLinkScope(value.scopeId) && isLinkIdentifier(value.sessionId)
+    && isLinkIdentifier(value.endpointEpoch) && isLinkPin(value.pin);
+}
+function isLinkSelector(value: unknown): value is LinkSelector {
+  return isRecord(value) && exactFields(value, ["by", "value"]) && (value.by === "id" || value.by === "name") && isLinkIdentifier(value.value);
+}
+function isLinkRosterRow(value: unknown): value is RosterRow {
+  if (!isRecord(value)) return false;
+  const named = Object.hasOwn(value, "name");
+  return exactFields(value, ["sessionId", ...(named ? ["name"] : []), "endpointEpoch", "pin"])
+    && isLinkIdentifier(value.sessionId) && (!named || isLinkIdentifier(value.name))
+    && isLinkIdentifier(value.endpointEpoch) && isLinkPin(value.pin);
+}
+function withinLinkFrame(value: unknown): boolean {
+  try {
+    const json = JSON.stringify(value);
+    return typeof json === "string" && Buffer.byteLength(json, "utf8") + 4 <= V0_INTERCOM_BYTES;
+  } catch { return false; }
+}
+
+export function parseLinkBrokerRequest(value: unknown): LinkBrokerFrame | null {
+  if (!isRecord(value) || !withinLinkFrame(value) || value.type !== "roam_link" || !isLinkIdentifier(value.requestId, LINK_REQUEST_ID_CHARS)
+      || !Number.isSafeInteger(value.deadlineMs) || Number(value.deadlineMs) < 1 || Number(value.deadlineMs) > LINK_BROKER_MS) return null;
+  const base = ["type", "requestId", "kind", "deadlineMs"];
+  switch (value.kind) {
+    case "lookup":
+      return exactFields(value, [...base, "scopeId", "selector"]) && isLinkScope(value.scopeId) && isLinkSelector(value.selector)
+        ? value as LinkBrokerFrame : null;
+    case "rosterPage": {
+      const cursor = Object.hasOwn(value, "cursor"), maxBytes = Object.hasOwn(value, "maxBytes");
+      return exactFields(value, [...base, "scopeId", ...(cursor ? ["cursor"] : []), ...(maxBytes ? ["maxBytes"] : [])])
+        && isLinkScope(value.scopeId) && (!cursor || isLinkIdentifier(value.cursor))
+        && (!maxBytes || Number.isSafeInteger(value.maxBytes) && Number(value.maxBytes) >= LINK_PAGE_MIN_BYTES && Number(value.maxBytes) <= V0_INTERCOM_BYTES)
+        ? value as LinkBrokerFrame : null;
+    }
+    case "recheck":
+      return exactFields(value, [...base, "endpoint"]) && isPinnedEndpoint(value.endpoint) ? value as LinkBrokerFrame : null;
+    default: return null;
+  }
+}
+
+/** Validate the entire reply, including the private socket correlation fields. */
+export function parseLinkBrokerReply(value: unknown): (LinkBrokerReply & { type: "roam_link_result"; requestId: string }) | null {
+  if (!isRecord(value) || !withinLinkFrame(value) || value.type !== "roam_link_result" || !isLinkIdentifier(value.requestId, LINK_REQUEST_ID_CHARS)) return null;
+  const base = ["type", "requestId", "kind"];
+  let valid = false;
+  switch (value.kind) {
+    case "matches":
+      valid = exactFields(value, [...base, "rows"]) && Array.isArray(value.rows) && value.rows.every(isLinkRosterRow); break;
+    case "page":
+      valid = exactFields(value, [...base, "rows", "nextCursor", "complete"]) && Array.isArray(value.rows)
+        && value.rows.every(isLinkRosterRow) && (value.nextCursor === null || isLinkIdentifier(value.nextCursor))
+        && typeof value.complete === "boolean" && (!value.complete || value.nextCursor === null); break;
+    case "checked": valid = exactFields(value, base); break;
+    case "refused": valid = exactFields(value, [...base, "code"]) && linkRefusals.has(value.code as LinkRefusalCode); break;
+  }
+  return valid ? value as LinkBrokerReply & { type: "roam_link_result"; requestId: string } : null;
 }

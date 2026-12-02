@@ -1,9 +1,12 @@
 import { createFederation } from "./federation.js";
 import {
-  parseV0BrokerReply, parseV0BrokerRequest, parseV0RelayAskBrokerRequest, v0ExplicitName, v0TextFits, V0_ASK_MAX_MS, V0_INTERCOM_FEATURE,
+  parseV0BrokerReply, parseV0BrokerRequest, parseV0RelayAskBrokerRequest, v0ExplicitName, v0TextFits, V0_ASK_MAX_MS, V0_INTERCOM_BYTES, V0_INTERCOM_FEATURE,
   type V0AgentRequest, type V0Delivery, type V0Endpoint, type V0RelayAskBrokerRequest,
 } from "../roam-v0.js";
 import { parseRelayBrokerRequest, relayRefused, RELAY_BROKER_FEATURE, type RelayBrokerRequest, type RelayTarget } from "../relay-protocol.js";
+import { INTERCOM_LINK_FEATURE, type EndpointPin, type RosterRow } from "../roam-link.js";
+import { inspectIntercomLocalPin, intercomGlobalRoot, readIntercomMachineId, supportsIntercomCatalog } from "./resident-admission.js";
+import { isLinkIdentifier, parseLinkBrokerReply, parseLinkBrokerRequest, type LinkBrokerFrame, type LinkBrokerReply } from "./protocol.js";
 import { createRelayLinks } from "./relay-links.js";
 import { MOVE_FENCE_FEATURE, type IntercomIntakeAction, type IntercomIntakeFence } from "../protocol.js";
 import { isIntercomIntakeAction, isIntercomIntakeFence } from "./protocol.js";
@@ -37,11 +40,13 @@ import { ExtensionStateManager } from "./extension-state.js";
 import { assertNoLiveBroker } from "./runtime-claim.js";
 
 const INTERCOM_DIR = getIntercomDirPath();
+const INTERCOM_GLOBAL_ROOT = intercomGlobalRoot();
 const LISTEN_TARGET = getBrokerListenTarget();
 const PID_PATH = join(INTERCOM_DIR, "broker.pid");
 const PORT_PATH = getBrokerPortFilePath(INTERCOM_DIR);
 const PENDING_ASKS_DIR = join(INTERCOM_DIR, "pending-asks");
 const BROKER_STATE_ID = randomUUID();
+const BROKER_INSTANCE_ID = randomUUID();
 const MAX_SESSIONS = 128;
 const MAX_UNREGISTERED_CONNECTIONS = 32;
 const REGISTRATION_TIMEOUT_MS = 1000;
@@ -98,6 +103,7 @@ interface ConnectedSession {
   ownerOrder: number;
   extensions?: ExtensionCapability[];
   federation: boolean;
+  link: boolean;
   receiptEvidence: boolean;
   receiptAck: boolean;
 }
@@ -212,6 +218,10 @@ function normalizeAccent(value: unknown): string | undefined {
 
 function sameScope(a: string | undefined, b: string | undefined): boolean {
   return a === b;
+}
+
+function sameLinkPin(a: EndpointPin, b: EndpointPin): boolean {
+  return a.kind === "resident" ? b.kind === "resident" : b.kind === "homed" && a.homeEpoch === b.homeEpoch;
 }
 
 function scopedSessionKey(scopeId: string | undefined, sessionId: string): string {
@@ -924,6 +934,96 @@ class IntercomBroker {
     }
   }
 
+  private linkCandidates(scopeId: string | null): ConnectedSession[] {
+    return [...this.sessions.values()].filter(session => session.link && session.info.address &&
+      session.info.address.scopeId === scopeId && isLinkIdentifier(session.info.address.sessionId) &&
+      !session.socket.destroyed && !session.socket.writableEnded && session.socket.writable);
+  }
+
+  private async linkRow(session: ConnectedSession, machineId: string): Promise<RosterRow | null | "unavailable" | "changed"> {
+    const address = session.info.address!, name = v0ExplicitName(session.info), epoch = session.info.endpointEpoch!;
+    if (!INTERCOM_GLOBAL_ROOT) return "unavailable";
+    const admission = await inspectIntercomLocalPin(INTERCOM_GLOBAL_ROOT, address.sessionId, machineId);
+    // Admission performs I/O. A reconnect or rename during that I/O must not
+    // leave a row for the old socket or a name that no longer matches.
+    if (this.sessions.get(session.key) !== session || session.socket.destroyed || session.socket.writableEnded ||
+        !session.socket.writable || v0ExplicitName(session.info) !== name) return "changed";
+    if (admission.kind === "unavailable") return "unavailable";
+    if (admission.kind === "excluded") return null;
+    const pin = admission.pin;
+    if (pin.kind === "resident" ? session.info.v0HomeEpoch !== undefined : session.info.v0HomeEpoch !== pin.homeEpoch) return null;
+    return { sessionId: address.sessionId, ...(isLinkIdentifier(name) ? { name } : {}), endpointEpoch: epoch, pin };
+  }
+
+  private async resolveLinkRequest(request: LinkBrokerFrame, signal: AbortSignal): Promise<LinkBrokerReply> {
+    const deadline = performance.now() + request.deadlineMs;
+    const expired = () => signal.aborted || performance.now() >= deadline;
+    const root = INTERCOM_GLOBAL_ROOT;
+    const machineId = root && readIntercomMachineId(root);
+    if (!machineId) return { kind: "refused", code: "home-unreadable" };
+    if (request.kind === "recheck") {
+      const target = request.endpoint;
+      if (target.machineId !== machineId) return { kind: "refused", code: "changed" };
+      const candidates = this.linkCandidates(target.scopeId).filter(session => session.info.address!.sessionId === target.sessionId);
+      if (candidates.length !== 1) return { kind: "refused", code: candidates.length ? "changed" : "offline" };
+      const candidate = candidates[0];
+      if (candidate.info.endpointEpoch !== target.endpointEpoch) return { kind: "refused", code: "changed" };
+      const row = await this.linkRow(candidate, machineId);
+      if (expired()) return { kind: "refused", code: "incomplete" };
+      if (row === "unavailable") return { kind: "refused", code: "home-unreadable" };
+      if (!row || row === "changed" || row.endpointEpoch !== target.endpointEpoch || !sameLinkPin(row.pin, target.pin))
+        return { kind: "refused", code: "changed" };
+      return { kind: "checked" };
+    }
+
+    const candidates = this.linkCandidates(request.scopeId).sort((a, b) => {
+      const left = a.info.address!.sessionId, right = b.info.address!.sessionId;
+      return left < right ? -1 : left > right ? 1 : 0;
+    });
+    // An exclusive ID cursor cannot distinguish two live endpoints with the
+    // same ID. Refuse rather than skip or retarget one of them.
+    for (let i = 1; i < candidates.length; i++) {
+      if (candidates[i - 1].info.address!.sessionId === candidates[i].info.address!.sessionId)
+        return { kind: "refused", code: "incomplete" };
+    }
+    const rows: RosterRow[] = [];
+    if (request.kind === "lookup") {
+      for (const candidate of candidates) {
+        if (expired()) return { kind: "refused", code: "incomplete" };
+        const name = v0ExplicitName(candidate.info);
+        if (request.selector.by === "id" ? candidate.info.address!.sessionId !== request.selector.value
+          : !isLinkIdentifier(name) || name.toLowerCase() !== request.selector.value.toLowerCase()) continue;
+        const row = await this.linkRow(candidate, machineId);
+        if (row === "unavailable") return { kind: "refused", code: "home-unreadable" };
+        if (row === "changed" || expired()) return { kind: "refused", code: "incomplete" };
+        if (row) rows.push(row);
+      }
+      const result = { kind: "matches" as const, rows };
+      const size = serializedPayloadSize({ type: "roam_link_result", requestId: request.requestId, ...result });
+      return size !== null && size + 4 <= V0_INTERCOM_BYTES ? result : { kind: "refused", code: "incomplete" };
+    }
+
+    const limit = request.maxBytes ?? V0_INTERCOM_BYTES;
+    const fits = (page: LinkBrokerReply) => {
+      const size = serializedPayloadSize({ type: "roam_link_result", requestId: request.requestId, ...page });
+      return size !== null && size + 4 <= limit;
+    };
+    const partial = () => ({ kind: "page" as const, rows, nextCursor: rows.at(-1)?.sessionId ?? null, complete: false });
+    for (const candidate of candidates) {
+      if (request.cursor && candidate.info.address!.sessionId <= request.cursor) continue;
+      if (expired()) return partial();
+      const row = await this.linkRow(candidate, machineId);
+      if (row === "unavailable") return { kind: "refused", code: "home-unreadable" };
+      if (row === "changed") return { kind: "refused", code: "incomplete" };
+      if (expired()) return partial();
+      if (!row) continue;
+      const tentative = { kind: "page" as const, rows: [...rows, row], nextCursor: row.sessionId, complete: false };
+      if (!fits(tentative)) return partial();
+      rows.push(row);
+    }
+    return { kind: "page", rows, nextCursor: null, complete: true };
+  }
+
   private handleMessage(
     socket: net.Socket,
     msg: unknown,
@@ -941,6 +1041,23 @@ class IntercomBroker {
     const hasEndpointAuth = clientMessage.stateId === BROKER_STATE_ID;
 
     if (this.v0Requests.has(socket)) throw new Error("roam-v0-one-request-only");
+    if (clientMessage.type === "roam_link") {
+      if (typeof LISTEN_TARGET !== "string" || currentKey !== null || !this.helperNegotiated.has(socket)) throw new Error("roam-link-private-socket-required");
+      this.v0Requests.add(socket);
+      const request = parseLinkBrokerRequest(msg);
+      if (!request) {
+        const refusal = { type: "roam_link_result", requestId: clientMessage.requestId, kind: "refused", code: "invalid" };
+        if (!parseLinkBrokerReply(refusal)) throw new Error("invalid-roam-link-request");
+        const signal = holdRelayConnection();
+        void writeRelayFrames(socket, signal, [refusal]).catch(() => socket.destroy());
+        return;
+      }
+      const signal = holdRelayConnection();
+      void this.resolveLinkRequest(request, signal).then(result =>
+        writeRelayFrames(socket, signal, [{ type: "roam_link_result", requestId: request.requestId, ...result }]),
+      ).catch(() => socket.destroy());
+      return;
+    }
     if (clientMessage.type === "roam_v0_relay") {
       if (typeof LISTEN_TARGET !== "string" || currentKey !== null || !this.helperNegotiated.has(socket)) throw new Error("roam-v0-relay-private-socket-required");
       this.v0Requests.add(socket);
@@ -1057,7 +1174,9 @@ class IntercomBroker {
         requestId: clientMessage.requestId,
         protocol: INTERCOM_PROTOCOL_NAME,
         version: INTERCOM_PROTOCOL_VERSION,
-        ...(typeof LISTEN_TARGET === "string" ? { implementation: "spider", features: [HELPER_EXCHANGE_FEATURE, FEDERATION_NOTICE_ACK_FEATURE, FEDERATION_FEATURE, V0_INTERCOM_FEATURE, RELAY_BROKER_FEATURE] } : {}),
+        ...(typeof LISTEN_TARGET === "string" ? { implementation: "spider", brokerInstanceId: BROKER_INSTANCE_ID,
+          features: [HELPER_EXCHANGE_FEATURE, FEDERATION_NOTICE_ACK_FEATURE, FEDERATION_FEATURE, V0_INTERCOM_FEATURE, RELAY_BROKER_FEATURE,
+            ...(supportsIntercomCatalog() ? [INTERCOM_LINK_FEATURE] : [])] } : {}),
       });
       return;
     }
@@ -1203,6 +1322,7 @@ class IntercomBroker {
           lastPresenceBroadcastAt: Date.now(),
           ownerOrder: previous?.ownerOrder ?? this.nextOwnerOrder++,
           extensions,
+          link: Array.isArray(clientMessage.features) && clientMessage.features.includes(INTERCOM_LINK_FEATURE),
           receiptAck: Array.isArray(clientMessage.features) && clientMessage.features.includes(RECEIPT_ACK_FEATURE),
           receiptEvidence: Array.isArray(clientMessage.features) && clientMessage.features.includes(RECEIPT_EVIDENCE_FEATURE),
           federation: session.v0HomeEpoch === undefined && Array.isArray(clientMessage.features) && clientMessage.features.includes(FEDERATION_FEATURE),
@@ -1221,7 +1341,8 @@ class IntercomBroker {
         writeMessage(socket, {
           type: "registered",
           sessionId: id,
-          features: [EXTENSION_BUS_FEATURE, EXACT_SEND_FEATURE, ...(connectedSession.receiptEvidence ? [RECEIPT_EVIDENCE_FEATURE] : []), ...(connectedSession.receiptAck ? [RECEIPT_ACK_FEATURE] : []), ...(typeof LISTEN_TARGET === "string" ? [FEDERATION_FEATURE] : [])],
+          features: [EXTENSION_BUS_FEATURE, EXACT_SEND_FEATURE, ...(connectedSession.receiptEvidence ? [RECEIPT_EVIDENCE_FEATURE] : []), ...(connectedSession.receiptAck ? [RECEIPT_ACK_FEATURE] : []), ...(typeof LISTEN_TARGET === "string" ? [FEDERATION_FEATURE] : []),
+            ...(typeof LISTEN_TARGET === "string" && supportsIntercomCatalog() ? [INTERCOM_LINK_FEATURE] : [])],
         });
         this.broadcast({ type: "session_joined", session: info }, key, scopeId);
 

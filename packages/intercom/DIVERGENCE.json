@@ -38,6 +38,18 @@
       "upstreamHash": null
     },
     {
+      "path": "broker/resident-admission.ts",
+      "task": "3.6a",
+      "reason": "Read local home and admission records for live intercom endpoint pins.",
+      "upstreamHash": null
+    },
+    {
+      "path": "broker/roam-link-client.ts",
+      "task": "3.6a",
+      "reason": "Call the private broker for negotiated intercom endpoint lookup and rechecks.",
+      "upstreamHash": null
+    },
+    {
       "path": "broker/roam-relay-client.ts",
       "task": "3.6a",
       "reason": "Carry roaming intercom relay calls over the owner-checked private broker socket.",
@@ -121,6 +133,12 @@
       "task": "3.6d",
       "reason": "Retain explicit reply threads after a live waiter expires. Infer replies from the observed prompt rather than the delivery queue.",
       "upstreamHash": "3782886bdb143ae11bbf68c87803153078d66d321858cc4d53c4e39b9704dbc2"
+    },
+    {
+      "path": "roam-link-identifiers.ts",
+      "task": "3.6a",
+      "reason": "Share link identifier validation without a broker protocol import cycle.",
+      "upstreamHash": null
     },
     {
       "path": "roam-link.ts",

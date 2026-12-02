@@ -753,8 +753,12 @@ describe('CI acceptance contract', () => {
     expect(oldPath.if).toBeUndefined();
     expect(pr.jobs.compile!.if).toBeUndefined();
     expect(step(pr.jobs.compile!, 'Herdr acceptance typecheck')?.run ?? '').toContain('npm run typecheck:herdr:e2e');
-    expect(step(pr.jobs.compile!, 'Check workflow contract')?.run ?? '').toContain('packages/herdr/e2e/controls/ci-contract.test.ts');
-    expect(step(pr.jobs.compile!, 'Check workflow contract')?.run ?? '').toContain('--config packages/herdr/e2e/vitest.config.ts');
+    const confidence = step(pr.jobs.compile!, 'Herdr confidence utilities (no hc, app or SSH)');
+    const confidenceCommand = confidence.run!;
+    expect(pr.jobs.compile!.steps.indexOf(confidence)).toBeGreaterThan(pr.jobs.compile!.steps.findIndex(item => item.name === 'Install'));
+    expect(confidenceCommand).toContain('SPIDER_HERDR_HARNESS_CI=1');
+    expect(confidenceCommand).toContain('--config packages/herdr/e2e/vitest.config.ts');
+    expect(confidenceCommand).toMatch(/--maxWorkers(?:=|\s+)2\s*$/);
     expect(pr.jobs.tests!.strategy!.matrix.group).toEqual([1, 2, 3, 4, 5]);
     expect(pr.jobs.tests!.name).toBeUndefined();
     expect(pr.jobs.tests!.if).toBeUndefined();
@@ -767,7 +771,7 @@ describe('CI acceptance contract', () => {
     expect(pr.jobs['save-selection']!.needs).toEqual(['select', 'tests']);
     for (const job of Object.values(pr.jobs)) for (const item of job.steps ?? []) {
       expect(item.run ?? '').not.toMatch(/npm run (?:-s )?(?:test:e2e|test:herdr:e2e:ci)/);
-      if (item.name !== 'Check workflow contract') expect(item.run ?? '').not.toContain('--config packages/herdr/e2e/vitest.config.ts');
+      if (item.name !== 'Herdr confidence utilities (no hc, app or SSH)') expect(item.run ?? '').not.toContain('--config packages/herdr/e2e/vitest.config.ts');
     }
   });
 

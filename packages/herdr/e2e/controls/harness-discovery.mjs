@@ -11,19 +11,7 @@ export const harnessIncludes = [
 
 // Remove entries as their prerequisites or fixtures become available in CI.
 export const harnessPending = {
-  'packages/herdr/e2e/fixtures/payloads/destinations.test.ts': 'needs a real Herdr core (owned hc)',
-  'packages/herdr/e2e/fixtures/payloads/fresh-negative.test.ts': 'needs a real Herdr core (owned hc)',
-  'packages/herdr/e2e/fixtures/payloads/inventory.test.ts': 'needs a real Herdr core (owned hc)',
-  'packages/herdr/e2e/fixtures/payloads/payload.test.ts': 'needs a real Herdr core (owned hc)',
-  'packages/herdr/e2e/fixtures/payloads/via-fence.test.ts': 'needs a real Herdr core (owned hc)',
-  'packages/herdr/e2e/harness/__tests__/app.test.ts': 'needs a real Herdr core (owned hc)',
-  'packages/herdr/e2e/harness/__tests__/core-env.test.ts': 'needs a real Herdr core (owned hc)',
-  'packages/herdr/e2e/harness/__tests__/fake-app.test.ts': 'needs a real Herdr core (owned hc)',
-  'packages/herdr/e2e/harness/__tests__/hc.test.ts': 'needs a real Herdr core (owned hc)',
-  'packages/herdr/e2e/harness/__tests__/pi.test.ts': 'needs a real Herdr core (owned hc)',
-  'packages/herdr/e2e/harness/__tests__/processes.test.ts': 'needs a real Herdr core (owned hc)',
-  'packages/herdr/e2e/harness/__tests__/remote.test.ts': 'needs a real Herdr core (owned hc)',
-  'packages/herdr/e2e/harness/__tests__/resources.test.ts': 'needs a real Herdr core (owned hc)',
+  'packages/herdr/e2e/harness/__tests__/app.test.ts': "the layout and wiring cases need the macOS app's base mods and herdr-app checker",
 };
 
 export function harnessExcludes(env) {

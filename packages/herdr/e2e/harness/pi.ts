@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 // Real pi processes: fenced agent settings, the scripted provider, the observer, gates, and the RPC/interactive drivers.
-import { mkdir, writeFile, chmod, readFile, readdir, realpath } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { mkdir, writeFile, chmod, readFile, readdir, realpath, rename, rm } from 'node:fs/promises';
 import { existsSync, watch, mkdirSync } from 'node:fs';
 import { createServer, connect, type Server, type Socket } from 'node:net';
 import { join, dirname } from 'node:path';
@@ -80,7 +81,17 @@ export async function preparePi(root: string, env: Record<string, string>, packe
   }, null, 2));
   return { root: root as OwnedPath, bin, launcher, observerDir, scriptPath, gateSocket, providerPath, observerPath, env: { ...env }, story };
 }
-export async function writeScript(path: string, script: ScriptFile): Promise<void> { await writeFile(path, JSON.stringify(script, null, 2)); }
+export async function writeScript(path: string, script: ScriptFile): Promise<void> {
+  // The provider can read while the story updates the script.
+  const staged = `${path}.${randomUUID()}.next`;
+  try {
+    await writeFile(staged, JSON.stringify(script, null, 2), { mode: 0o600 });
+    await rename(staged, path);
+  } catch (error) {
+    await rm(staged, { force: true }).catch(() => {});
+    throw error;
+  }
+}
 
 // ---------------------------------------------------------------- gates
 export interface GateReady { story: string; gate: string; marker: string; step: number; pid: number }

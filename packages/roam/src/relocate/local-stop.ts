@@ -102,6 +102,19 @@ function locateRecords(options: RelocateAdapterOptions, id: SessionId, displaced
   return { file, cwd, local };
 }
 
+export interface ReadinessDeadline {
+  signal: AbortSignal;
+  remaining(): number;
+  close(): void;
+}
+
+export function readinessDeadline(clock: Clock, readyMs: number): ReadinessDeadline {
+  const end = clock.now() + readyMs;
+  const controller = new AbortController();
+  const close = clock.later(readyMs, () => controller.abort());
+  return { signal: controller.signal, remaining: () => Math.max(0, end - clock.now()), close };
+}
+
 function budget(clock: Clock, readyMs: number) {
   const end = clock.now() + readyMs;
   const controller = new AbortController();

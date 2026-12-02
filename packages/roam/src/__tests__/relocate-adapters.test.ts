@@ -94,12 +94,14 @@ it("does not admit a native reopen while the exact committed note is pending", a
   if (result.ok || result.home?.state !== "running") throw new Error("Expected a committed running home");
   const home = result.home;
   expect(await f.runtime.adapters.ports.publishHome(home, receiver)).toMatchObject({ ok: true });
+  const membership = f.membership(true);
+  expect(membership).not.toMatchObject({ state: "active" });
   await f.onBox(async () => {
     const ports = createLocalSessionMachinePorts(f.target.options);
     await expect(prepareRelocateAdmission(home, f.boxTranscript, ports, f.arrival)).rejects.toBeInstanceOf(RelocateLaunchRefused);
   });
   expect(arrivalNotes(f.boxTranscript)).toEqual([]);
-  expect(f.membership(true)).toBeUndefined();
+  expect(f.membership(true)).toEqual(membership);
   expect(f.launches).toEqual([]);
 });
 
@@ -119,7 +121,7 @@ it("refuses to spawn when a committed cursor is lost after activation", async ()
 it.each(["recover", "supersede"] as const)("rechecks exact home and store proof after a busy Start read: %s", async action => {
   const f = await contextRelocateFixture({ nativeEffects: true });
   const waiting = deferred();
-  let busy = false, faulted = false;
+  let busy = false, faulted = false, inStart = false;
   const prepare = Database.prototype.prepare;
   vi.spyOn(Database.prototype, "prepare").mockImplementation(function (this: Database.Database, sql) {
     if (busy && this.name.startsWith(join(f.box.root, "roam", "stores") + "/") && sql.startsWith("SELECT last_seq FROM roam_cursors")) {
@@ -131,12 +133,17 @@ it.each(["recover", "supersede"] as const)("rechecks exact home and store proof 
   const clock = f.target.options.clock, later = clock.later;
   vi.spyOn(clock, "later").mockImplementation((ms, fn) => {
     const cancel = later(ms, fn);
-    if (faulted && ms > 0) waiting.resolve();
+    if (inStart && faulted && ms > 0) waiting.resolve();
     return cancel;
   });
   f.hooks(async (input, run) => {
-    if (input.kind === "start") busy = true;
-    return run();
+    if (input.kind === "confirm" && !f.launches.length) {
+      // Do not wait for an owner if a regression returns before retrying the read.
+      return { ok: false, refusal: { code: "home-conflict", message: "No fixture launch to confirm.", nextStep: "Retry Start." } };
+    }
+    if (input.kind !== "start") return run();
+    inStart = busy = true;
+    try { return await run(); } finally { inStart = false; }
   });
   const move = f.relocate();
   try {

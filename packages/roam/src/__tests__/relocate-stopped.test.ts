@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { openDb } from "@spider/db-core";
@@ -6,7 +6,90 @@ import { runSessionAction, runV0Control } from "../relocate/cli";
 import { configWorktree, readCheckoutConfigReview } from "../relocate/project-config";
 import { requestV0Services, serveV0Control } from "../relocate/service";
 import type { RelocateId, StoppedHome } from "../relocate/types";
-import { destination, id, mac, source, stoppedRelocateFixture as fixture } from "./fixtures/stopped-relocate";
+import { contextRelocateFixture, destination, id, mac, source, stoppedRelocateFixture as fixture } from "./fixtures/stopped-relocate";
+import { inspectSession } from "../session-file";
+
+it("moves a bound non-Git session out and back without a checkout map or bundle", async () => {
+  const f = await contextRelocateFixture({ stopped: true });
+  const before = (await f.runtime.homes.read(id))!;
+  const original = readFileSync(f.file), sourceLeaf = (await inspectSession(f.file, id)).leaf;
+  const originalProject = f.project.raw.name, originalRepo = f.repo.raw.name;
+  expect(f.arrivalExists()).toBe(false);
+  expect(await f.relocate()).toMatchObject({ ok: true, value: { home: { machineId: destination, state: "stopped", epoch: before.epoch + 2 } } });
+  const stoppedArrival = await f.target.homes.read(id);
+  expect(stoppedArrival?.state).toBe("stopped");
+  expect(f.artifactKinds()).toEqual(["session"]);
+  f.withPiStores(true, (project, repo) => {
+    expect(project.raw.name).toMatch(/\/roam\/stores\//);
+    expect(repo.raw.name).toMatch(/\/roam\/stores\//);
+    expect(project.prepare("SELECT text FROM todos WHERE session_id=?").pluck().all(id)).toEqual(["hub todo"]);
+    expect(repo.prepare("SELECT content FROM memory WHERE uuid='hub-memory'").pluck().get()).toBe("hub memory");
+  });
+  expect(readdirSync(f.arrival)).toEqual([]);
+  f.writeBoxMemory();
+  writeFileSync(join(f.arrival, "box-only.txt"), "keep on the box\n");
+  expect(await f.relocate(mac)).toMatchObject({ ok: true, value: { home: { machineId: mac, state: "stopped", epoch: before.epoch + 4 } } });
+  const placement = await f.runtime.adapters.ports.locate(mac, id);
+  expect(placement).toMatchObject({ ok: true, value: { cwd: f.cwd, file: f.file, historyMachine: mac,
+    nativeOrigin: { machineId: mac, folder: { path: f.cwd, ...f.originalFolder }, file: f.file } } });
+  const folder = lstatSync(f.cwd, { bigint: true });
+  expect({ dev: String(folder.dev), ino: String(folder.ino) }).toEqual(f.originalFolder);
+  expect((await inspectSession(f.file, id)).leaf).toBe(sourceLeaf);
+  expect(readFileSync(f.file)).toEqual(original);
+  f.withPiStores(false, (project, repo) => {
+    expect(project.raw.name).toBe(originalProject);
+    expect(repo.raw.name).toBe(originalRepo);
+    const returnedRepoMemory = repo.prepare("SELECT status FROM memory WHERE uuid='box-memory'").get();
+    expect(returnedRepoMemory).toEqual({ status: "pending" });
+    expect(project.prepare("SELECT state FROM roam_sessions WHERE session_id='unrelated'").pluck().get()).toBe("active");
+    expect(project.prepare("SELECT status FROM runs WHERE id='unrelated-run'").pluck().get()).toBe("running");
+  });
+  expect(f.launches).toEqual([]);
+  expect(readdirSync(f.cwd)).toEqual(["source-only.txt"]);
+  expect(readdirSync(f.arrival)).toEqual(["box-only.txt"]);
+  for (const replica of [f.hub, f.box]) {
+    expect(replica.db.prepare("SELECT * FROM roam_workspace_maps").all()).toEqual([]);
+    expect(replica.db.prepare("SELECT * FROM roam_repo_maps").all()).toEqual([]);
+  }
+});
+
+it("refuses an enrolled old destination before first home, Stop or folder claims", async () => {
+  const f = await contextRelocateFixture();
+  f.oldBox();
+  expect(await f.relocate()).toMatchObject({ ok: false, refusal: { code: "destination-upgrade-required",
+    nextStep: "Upgrade the destination box to a release that supports context-only moves, then retry." } });
+  expect(await f.runtime.homes.read(id)).toBeNull();
+  expect(f.arrivalExists()).toBe(false);
+  expect(f.calls.map(({ input }) => input.kind)).toEqual(["hello"]);
+  expect(f.project.prepare("SELECT state FROM roam_sessions WHERE session_id=?").get(id)).toBeUndefined();
+});
+
+it("refuses a first move with an unproved project binding", async () => {
+  const f = await contextRelocateFixture();
+  f.hub.db.prepare("UPDATE session_bindings SET worktree_root=? WHERE session_id=?").run(f.cwd, id);
+  expect(await f.relocate()).toMatchObject({ ok: false, refusal: { code: "source-binding-unproved" } });
+  expect(await f.runtime.homes.read(id)).toBeNull();
+  expect(f.arrivalExists()).toBe(false);
+  expect(f.calls.filter(({ input }) => input.kind === "stop" || input.kind === "destination")).toEqual([]);
+});
+
+it.each(["missing", "replaced", "old source"] as const)("refuses a return before Stop when the original folder is %s", async fault => {
+  const f = await contextRelocateFixture({ stopped: true });
+  const moved = await f.relocate();
+  expect(moved).toMatchObject({ ok: true });
+  if (fault === "old source") f.oldBox();
+  else {
+    renameSync(f.cwd, `${f.cwd}-original`);
+    if (fault === "replaced") mkdirSync(f.cwd);
+  }
+  const before = f.calls.length;
+  const result = await f.relocate(mac);
+  if (fault === "old source") expect(result).toMatchObject({ ok: false, refusal: { code: "source-upgrade-required", nextStep: expect.stringContaining("arrival.invalid") } });
+  else expect(result).toMatchObject({ ok: false, refusal: { code: "return-folder-missing", message: expect.stringContaining(f.cwd) } });
+  expect(await f.runtime.homes.read(id)).toEqual(moved.ok && moved.value.home);
+  expect(f.calls.slice(before).filter(({ input }) => input.kind === "stop" || input.kind === "destination")).toEqual([]);
+  expect(existsSync(f.cwd)).toBe(fault !== "missing");
+});
 
 function expectCompletedMove(root: string, home: StoppedHome, disposition: "relocated" | "undone") {
   const db = openDb(join(root, "roam", "journal.db"), { fileMustExist: true, checkpointOnClose: false });

@@ -1,14 +1,15 @@
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { lstatSync, realpathSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
-import { assertOwnedDirectoryChain, openDbReadOnly, readRoamMachineRole, resolveProjectReadOnlyIn, type ProjectInfo } from "@spider/db-core";
+import { openDbReadOnly, readRoamMachineRole, resolveProjectReadOnlyIn, type ProjectInfo } from "@spider/db-core";
 import { ensurePrivateStoreLink } from "@spider/db-core/roam/repo-map";
 import { associateFolder, containsPath, openLinkedStore, readFolderAssociation, readStoreLink, verifyAssociatedFolder, verifyStoreLink,
   type StoreLink } from "@spider/db-core/roam/store-links";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import type { MachineId, StoreKey } from "@spider/db-core/roam/types";
 import { inspectSession } from "../session-file";
+import { loadHerdrConfig } from "../host-config";
 import type { MoveSyncFence } from "../move-store-cuts";
 import { claimMoveFolder, verifyNativeReturn, withProvedMoveFolder, type MoveTargetRequest } from "./folder-registry";
 import { readManagedHome, sameManagedHome } from "./home";
@@ -81,14 +82,37 @@ export async function inspectContextSource(placement: PlacementV1, home: Settled
   return project;
 }
 
-function boxSessionFile(id: SessionId, options: RelocateAdapterOptions): string {
-  const agentDir = process.env.PI_CODING_AGENT_DIR;
-  if (!agentDir || resolve(agentDir) !== agentDir || agentDir === options.root || !containsPath(options.root, agentDir))
-    throw new MoveRefusal("destination-not-provisioned", "The destination needs its own Pi agent directory inside its roaming root.");
-  // Enrollment owns the agent directory. No box transcript may land in a global Pi profile.
-  assertOwnedDirectoryChain(options.root, agentDir);
-  if (realpathSync(agentDir) !== agentDir) throw policyMissing();
-  return join(agentDir, "sessions", "roaming", `${id}.jsonl`);
+/** Recheck the enrollment and every existing directory used by a box transcript. */
+export function boxSessionFile(id: SessionId, options: RelocateAdapterOptions): string {
+  try {
+    const home = homedir(), agentDir = loadHerdrConfig(options.root).agentDirectory;
+    const selected = process.env.PI_CODING_AGENT_DIR;
+    if (!isAbsolute(home) || resolve(home) !== home || realpathSync(home) !== home ||
+        !isAbsolute(agentDir) || resolve(agentDir) !== agentDir || agentDir === home || agentDir === options.root ||
+        !containsPath(home, agentDir) || selected !== undefined && selected !== agentDir || realpathSync(agentDir) !== agentDir)
+      throw new Error("Unsafe enrolled agent path");
+    // Like enrollment, trust neither symlinks nor writable or foreign-owned parents.
+    const check = (path: string, agent = false) => {
+      const stat = lstatSync(path);
+      if (!stat.isDirectory() || stat.isSymbolicLink() || typeof process.getuid === "function" && stat.uid !== process.getuid() ||
+          (stat.mode & 0o022) !== 0 || agent && (stat.mode & 0o7700) !== 0o700) throw new Error("Unsafe agent directory chain");
+    };
+    let current = home;
+    check(current);
+    for (const component of relative(home, agentDir).split(sep)) {
+      current = join(current, component);
+      check(current, current === agentDir);
+    }
+    // Pi may not have made these yet. Check existing suffixes before any move write.
+    for (const component of ["sessions", "roaming"]) {
+      current = join(current, component);
+      if (!lstatSync(current, { throwIfNoEntry: false })) break;
+      check(current);
+    }
+    return join(agentDir, "sessions", "roaming", `${id}.jsonl`);
+  } catch {
+    throw new MoveRefusal("destination-not-provisioned", "The destination needs its enrolled, private Pi agent directory.");
+  }
 }
 
 function approvedPolicy(options: RelocateAdapterOptions, home: string, expected?: string) {
@@ -149,11 +173,13 @@ function boxSourceFile(placement: PlacementV1, options: RelocateAdapterOptions):
   try {
     const path = boxSessionFile(placement.sessionId, options);
     if (path !== placement.file) throw new Error("Different agent directory");
-    assertOwnedDirectoryChain(options.root, dirname(path));
     const st = lstatSync(path, { bigint: true });
     if (!st.isFile() || st.uid !== BigInt(process.getuid!()) || st.ino === 0n) throw new Error("Different transcript");
     return { path, dev: String(st.dev), ino: String(st.ino) };
-  } catch { throw conflict("The box's Pi agent directory or exact source transcript changed."); }
+  } catch (error) {
+    if (error instanceof MoveRefusal && error.code === "destination-not-provisioned") throw error;
+    throw conflict("The box's Pi agent directory or exact source transcript changed.");
+  }
 }
 function proveBoxDeparture(decision: BoxDecision, options: RelocateAdapterOptions): void {
   assertBoxDepartureSpace(options.root);

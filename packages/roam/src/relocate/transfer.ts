@@ -1,7 +1,7 @@
 import { join, dirname, relative, isAbsolute } from "node:path";
 import { existsSync, realpathSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
-import { assertOwnedDirectoryChain, openDbReadOnly, readLocalRoamMachineRole } from "@spider/db-core";
+import { openDbReadOnly, readLocalRoamMachineRole } from "@spider/db-core";
 import { recordLocation } from "@spider/db-core/roam/catalog";
 import { enableMemoryCapture } from "@spider/db-core/roam/seed";
 import { openLinkedStore, withStoreLinkFence } from "@spider/db-core/roam/store-links";
@@ -29,7 +29,7 @@ import { arrivalNoteTarget, errorDiagnostic, json, parseCaptured, parseContextCa
 import { writeLocalRecord } from "./local-records";
 import { changedSnapshotProjectConfig, inspectProjectConfigBase, rememberCheckoutConfigChanges, type ConfigCheckedInstall } from "./project-config";
 import { refusal } from "./remote";
-import { assertContextMoving, assertPinnedMoveLinks, authorizeContextSource, checkMoveSpace, contextArrivalHome, contextMovingHome, contextStoreLinks,
+import { assertContextMoving, assertPinnedMoveLinks, authorizeContextSource, boxSessionFile, checkMoveSpace, contextArrivalHome, contextMovingHome, contextStoreLinks,
   withCommittedArrivalWrite, withLocalMovePlacement } from "./context-placement";
 import { MoveRefusal } from "./logical-path";
 import { readinessDeadline, type ReadinessDeadline } from "./local-stop";
@@ -334,13 +334,8 @@ export async function stageContextArrival(plan: ContextRelocatePlan, captured: C
       if (placement.nativeOrigin) {
         // Unlike a new box profile, the original hub transcript directory must already exist.
         if (realpathSync(dirname(placement.file)) !== dirname(placement.file)) throw new Error("The original Pi directory is unavailable");
-      } else {
-        const agent = dirname(dirname(dirname(placement.file)));
-        // Existing components must be real, private directories; install may create the missing suffix here only.
-        assertOwnedDirectoryChain(options.root, agent);
-        for (const dir of [dirname(dirname(placement.file)), dirname(placement.file)]) {
-          if (existsSync(dir)) assertOwnedDirectoryChain(options.root, dir);
-        }
+      } else if (boxSessionFile(placement.sessionId, options) !== placement.file) {
+        throw new MoveRefusal("destination-not-provisioned", "The destination Pi agent directory changed.");
       }
       const transcript = await resolveVerifiedArtifact(captured.transcriptArtifact, options.config.hubMachineId, options);
       const staged = await stageSession({ source: { ...captured.session, file: transcript }, destinationCwd: placement.cwd,

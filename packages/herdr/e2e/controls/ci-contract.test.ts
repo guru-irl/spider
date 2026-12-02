@@ -315,15 +315,13 @@ esac
     for (const invalid of ['R10,,R13', 'R10,R10', 'R99', 'R10;echo']) expect(select(invalid).status).not.toBe(0);
   });
 
-  it('defaults to relocation and keeps R12 available only by explicit selection', () => {
-    const defaults = select('');
-    expect(defaults.status, defaults.stderr).toBe(0);
-    const matrix = JSON.parse(defaults.stdout) as { include: { story: string; timeout: number }[] };
-    expect(matrix.include.map(row => row.story)).toEqual(['R18', 'R10', 'R11', 'R19', 'R24']);
-    expect(matrix.include).toContainEqual({ story: 'R18', timeout: 3, legacy: false });
-    const requested = select('R12');
-    expect(requested.status, requested.stderr).toBe(0);
-    expect(JSON.parse(requested.stdout).include).toEqual([{ story: 'R12', timeout: 2, legacy: false }]);
+  it('defaults to both relocation cases and keeps R12 available only by explicit selection', () => {
+    const relocation = [{ story: 'R18', timeout: 3, legacy: false }, { story: 'R18-return', timeout: 3, legacy: false }];
+    const defaults = matrixFor('');
+    expect(defaults.map(row => row.story)).toEqual(['R18', 'R18-return', 'R10', 'R11', 'R19', 'R24']);
+    expect(defaults.slice(0, 2)).toEqual(relocation);
+    expect(matrixFor('R18,R18-return')).toEqual(relocation);
+    expect(matrixFor('R12')).toEqual([{ story: 'R12', timeout: 2, legacy: false }]);
   });
 
   it('rejects the retired hosting story IDs', () => {
@@ -465,7 +463,7 @@ for (const line of lines) {
     expect(upload.with?.name).toBe('herdr-compat-intercom');
     expect(download.with?.name).toBe(upload.with?.name);
     expect(matrixFor('').map(({ story, legacy }) => [story, legacy])).toEqual([
-      ['R18', false], ['R10', false], ['R11', false], ['R19', true], ['R24', false],
+      ['R18', false], ['R18-return', false], ['R10', false], ['R11', false], ['R19', true], ['R24', false],
     ]);
     const root = mkdtempSync(join(process.cwd(), '.spider/scratch/compat-build-'));
     onTestFinished(() => rmSync(root, { recursive: true, force: true }));

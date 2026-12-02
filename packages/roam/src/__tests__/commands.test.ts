@@ -43,6 +43,28 @@ it.each([
   ["roam", "provision", "box-1.invalid", "--consent"], ["roam", "enable", "extra"], ["roam", "recover", "--bad"], ["roam", "resume", "session-a"],
 ])("rejects invalid arguments %j", (...argv) => expect(parsePublicControl(argv)).toBeNull());
 
+it("accepts a repository DB path containing spaces at the public CLI boundary", () => {
+  const file = join(process.cwd(), "source folder", "approved.db");
+  expect(parsePublicControl(["roam", "repo", "map", "quoted-repo", file])).toEqual({ kind: "repo-map", repoKey: "quoted-repo", path: file });
+});
+
+it.each(["\t", "\n", "\u007f"])("refuses a control character in a repo-map path: %j", character => {
+  const file = join(process.cwd(), `source${character}folder`, "approved.db");
+  expect(parsePublicControl(["roam", "repo", "map", "quoted-repo", file])).toBeNull();
+});
+
+it("limits repo-map paths to 1,024 characters and refuses leading dashes", () => {
+  const prefix = join(process.cwd(), "source folder") + "/";
+  const max = prefix + "a".repeat(1024 - prefix.length);
+  expect(parsePublicControl(["roam", "repo", "map", "quoted-repo", max])).toMatchObject({ path: max });
+  expect(parsePublicControl(["roam", "repo", "map", "quoted-repo", max + "a"])).toBeNull();
+  expect(parsePublicControl(["roam", "repo", "map", "quoted-repo", "-source"])).toBeNull();
+});
+
+it("still refuses a space in another command's argument", () => {
+  expect(parsePublicControl(["roam", "doctor", "box name"])).toBeNull();
+});
+
 it.each([
   ["recover", "move-a"], ["cancel", "move-a"], ["claim", "session-a", "mac"],
 ].flatMap(args => [args, [...args, "--json"]]))("does not parse the retired control %j", (...args) => {

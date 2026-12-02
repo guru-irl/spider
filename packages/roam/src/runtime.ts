@@ -1,6 +1,6 @@
 import { lstatSync, realpathSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
-import { assertTestConfigPath, openDb, type Db } from "@spider/db-core";
+import { assertTestConfigPath, openDb, writeRoamMachineRole, type Db } from "@spider/db-core";
 import { readMachineIdentity } from "@spider/db-core/roam/machine";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { sweepStoreArtifacts } from "./cleanup";
@@ -25,7 +25,7 @@ export function readLocalIdentity(root: string): RoamConfig {
   return readLocalRoamIdentity(root, assertTestConfigPath);
 }
 
-/** This never creates a replacement identity or migrates an existing store. */
+/** Verify local identity and publish its role without creating or migrating the store. */
 export function openLocalCore(root: string): LocalCore {
   if (!isAbsolute(root) || resolve(root) !== realpathSync(root)) throw new Error("Unsafe roaming root");
   const configFile = join(root, "roam", "config.json"), file = join(root, "spider.db");
@@ -36,8 +36,13 @@ export function openLocalCore(root: string): LocalCore {
   const db = openDb(file, { fileMustExist: true, checkpointOnClose: false, maxCoreSchemaVersion: 14 });
   try {
     if (Number(db.pragma("user_version")) !== 14) throw new Error("Unsupported global store schema");
-    const meta = db.prepare("SELECT machine_id FROM roam_meta WHERE id=1").get() as { machine_id?: unknown } | undefined;
-    if (!meta || meta.machine_id !== config.machineId) throw new Error("Global store identity does not match configuration");
+    db.raw.transaction(() => {
+      const meta = db.prepare("SELECT machine_id FROM roam_meta WHERE id=1").get() as { machine_id?: unknown } | undefined;
+      if (!meta || meta.machine_id !== config.machineId) throw new Error("Global store identity does not match configuration");
+      // Revocation and role clearing commit together. Do not republish on restart.
+      if (config.role === "box" && readLocal(db, "supervisor-revoked", config.machineId)) return;
+      writeRoamMachineRole(db, { version: 1, role: config.role, machineId: config.machineId, hubMachineId: config.hubMachineId });
+    }).immediate();
     return { root, config, db, close() { db.close(); } };
   } catch (error) { db.close(); throw error; }
 }

@@ -1,10 +1,10 @@
 // Install fixture filesystem doubles before runtime imports capture them.
 import { arrivalNotes, contextRelocateFixture, mac as origin, destination as receiver, id as movingSession, source as otherPeer } from "./fixtures/stopped-relocate";
-import { mkdtempSync, mkdirSync, readdirSync, writeFileSync, readFileSync, unlinkSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readdirSync, renameSync, writeFileSync, readFileSync, unlinkSync } from "node:fs";
 import * as processLocks from "@spider/herdr/sessions/registry";
 import Database from "better-sqlite3";
 import { prepareRelocateAdmission, RelocateLaunchRefused } from "../../../host/src/roam/relocate-admission";
-import { ensurePrivateStoreLink } from "@spider/db-core/roam/repo-map";
+import { ensureNativeStoreLinks, ensurePrivateStoreLink, mapRepository } from "@spider/db-core/roam/repo-map";
 import { openDbAt, paths, resolveProjectReadOnlyIn, type Db } from "@spider/db-core";
 import { deferred } from "./relocate-fakes";
 import type { StoreKey } from "@spider/db-core/roam/types";
@@ -124,6 +124,31 @@ it("admits a finalized arrival through the current verified repo link", async ()
     await expect(createLocalRuntime(f.target.options).finalizeArrival(home, placement.value)).resolves.toMatchObject({ ok: true });
   });
   expect(arrivalNotes(f.boxTranscript)).toEqual(notes);
+});
+
+it.each(["new path", "original path"] as const)("maps a verified native repo again after its old locator disappears: %s", async path => {
+  const f = await contextRelocateFixture();
+  const project = resolveProjectReadOnlyIn(f.hub.db, f.cwd, movingSession);
+  const { repo: key } = ensureNativeStoreLinks(f.hub.db, project, origin);
+  const previous = verifyStoreLink(f.hub.db, key);
+  const file = join(f.hub.root, "recloned-repo.db");
+  const replacement = openDbAt(file, "repo");
+  try { replacement.prepare("UPDATE roam_meta SET machine_id=?,store_key=? WHERE id=1").run(origin, key); }
+  finally { replacement.close(); }
+  const input = { repoKey: key.slice(5), dbFile: file, role: "hub" as const };
+  await expect(mapRepository(f.hub.db, input)).rejects.toThrow(/different locator/);
+  expect(verifyStoreLink(f.hub.db, key)).toEqual(previous);
+  f.repo.close();
+  renameSync(previous.file, `${previous.file}.retired`);
+  if (path === "original path") renameSync(file, previous.file);
+  expect(() => verifyStoreLink(f.hub.db, key)).toThrow();
+  const dbFile = path === "original path" ? previous.file : file;
+  await mapRepository(f.hub.db, { ...input, dbFile });
+  const repaired = verifyStoreLink(f.hub.db, key);
+  expect(repaired.file).toBe(dbFile);
+  expect(repaired.ino).not.toBe(previous.ino);
+  expect(repaired.streamId).not.toBe(previous.streamId);
+  expect(resolveProjectReadOnlyIn(f.hub.db, f.cwd, movingSession).repoDbPath).toBe(dbFile);
 });
 
 it("refuses to publish the arrival or spawn when an installed cursor is lost before the note", async () => {

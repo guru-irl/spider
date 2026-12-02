@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { lstat, readFile, readdir, writeFile } from 'node:fs/promises';
+import { lstat, readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { expect } from 'vitest';
 import { openDb, openDbReadOnly } from '@spider/db-core';
-import { relocateFixture, type RelocateFixture } from '../fixtures/roam-relocate.js';
+import { relocateFixture, stageRelocateHubCore, type RelocateFixture } from '../fixtures/roam-relocate.js';
 import { verifyRelocatedTranscript } from '../fixtures/relocate-transcript.js';
 import { assertDistinctInodes, assertPiProjectStore, assertRelocatedCopy, waitForReplicatedHome } from '../fixtures/relocate-assertions.js';
 import { deadline } from '../harness/wait.js';
@@ -65,26 +65,9 @@ function assertArrival(before: Buffer, after: Buffer, id: string, source: string
   return evidence;
 }
 
-async function startR18Fixture(suite: Suite, dirtySource: boolean): Promise<RelocateFixture> {
-  const hub = suite.ledger.read().cores.find(core => core.side === 'local');
-  if (!hub || !suite.cores) throw new Error('R18 requires the pinned Linux fixture core');
-  // The client still checks the real server and machine identity on every remote call.
-  // Keep the recorder on launches and transfers, not the repeated read-only probes.
-  const hubCoreWrapper = suite.ownPath(join(suite.root, 'bin', 'relocate-hc'));
-  await writeFile(hubCoreWrapper, `#!/bin/sh
-if [ "$#" -eq 3 ] && [ "$3" = --json ]; then
-  case "$1/$2" in
-    server/status|machine/ls) exec ${shellQuote(hub.hcBinary)} "$@" ;;
-  esac
-fi
-exec ${shellQuote(suite.cores.wrapper)} "$@"
-`, { mode: 0o700, flag: 'wx' });
-  return relocateFixture(suite, { hubCoreWrapper, dirtySource });
-}
-
 async function roundTrip(suite: Suite): Promise<void> {
   const setupAt = performance.now();
-  const fixture = await startR18Fixture(suite, true);
+  const fixture = await relocateFixture(suite, { hubCoreWrapper: await stageRelocateHubCore(suite) });
   const { hub, box, original, nativeStores } = fixture, id = original.sessionId;
   try {
     expect(fixture.home()).toBeNull();
@@ -200,7 +183,7 @@ async function roundTrip(suite: Suite): Promise<void> {
 
 async function immediateReturn(suite: Suite): Promise<void> {
   const setupAt = performance.now();
-  const fixture = await startR18Fixture(suite, false);
+  const fixture = await relocateFixture(suite, { hubCoreWrapper: await stageRelocateHubCore(suite), dirtySource: false });
   const { hub, box, original } = fixture, id = original.sessionId;
   try {
     reportPhase(suite, 'setup', setupAt);

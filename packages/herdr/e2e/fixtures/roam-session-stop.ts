@@ -21,7 +21,7 @@ import type { Suite } from '../harness/suite.js';
 import { deadline, waitFor } from '../harness/wait.js';
 import { mark } from './child-scripts.js';
 import { shellQuote } from './payloads/index.js';
-import { relocateFixture, type RelocateFixture } from './roam-relocate.js';
+import { relocateFixture, stageRelocateHubCore, type RelocateFixture } from './roam-relocate.js';
 import { verifyRelocatedTranscript } from './relocate-transcript.js';
 
 export interface CliResult { exitCode: number | null; stdout: string; stderr: string }
@@ -110,6 +110,7 @@ export async function sessionStopFixture(suite: Suite): Promise<SessionStopFixtu
   const route = suite.ownPath(join(suite.root, 'stop-route.json'));
   const wrapper = suite.ownPath(join(suite.root, 'bin', 'stop-hc'));
   const fault = fileURLToPath(new URL('./roam-hc-fault.mjs', import.meta.url));
+  const hubCore = await stageRelocateHubCore(suite);
   await writeFile(wrapper, `#!/bin/sh
 # Local identity probes never cross the cut. Only routed calls need the fault process.
 for arg do
@@ -118,7 +119,7 @@ for arg do
     --) break ;;
   esac
 done
-exec ${shellQuote(cores.wrapper)} "$@"
+exec ${shellQuote(hubCore)} "$@"
 `, { mode: 0o700 });
   let partitions = 0;
   const partition = async (down: boolean) => {

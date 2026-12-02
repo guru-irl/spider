@@ -9,11 +9,13 @@ import { inspectIdLock } from '../../src/sessions/id-lock.js';
 import { createSessionLeases } from '../../src/sessions/lease.js';
 import { readLocal } from '@spider/db-core/roam/local-state';
 import type { PlacementV1 } from '@spider/roam/relocate/types';
+import type { SessionOutcome, SessionStatus } from '../../../roam/src/relocate/session-stop-types.js';
 import { observe, readObserved, type ObservedEvent } from '../harness/pi.js';
 import { identityOf } from '../harness/resources.js';
 import type { InvokeResult, Suite } from '../harness/suite.js';
 import { deadline, waitFor } from '../harness/wait.js';
 import { mark } from './child-scripts.js';
+import { shellQuote } from './payloads/index.js';
 import { assertNativeLaunch } from './relocate-assertions.js';
 import { linkedFixtureStores, type FixtureStores } from './roam-destination.js';
 import { approveFixtureParent, prepareRoamingFixture, type RoamingFixtureMachine as Machine } from './roam-setup.js';
@@ -36,9 +38,25 @@ export interface RelocateFixture {
   close(): Promise<void>;
 }
 
-/** Start real packaged v0 services and a native Pi, but never create its session state. */
+/** Keep launches and transfers on the recorder. Identity probes still reach the pinned core. */
+export async function stageRelocateHubCore(suite: Suite): Promise<string> {
+  const hub = suite.ledger.read().cores.find(core => core.side === 'local');
+  if (!hub || !suite.cores) throw new Error('Relocation requires the pinned Linux fixture core');
+  const wrapper = suite.ownPath(join(suite.root, 'bin', 'relocate-hc'));
+  await writeFile(wrapper, `#!/bin/sh
+if [ "$#" -eq 3 ] && [ "$3" = --json ]; then
+  case "$1/$2" in
+    server/status|machine/ls) exec ${shellQuote(hub.hcBinary)} "$@" ;;
+  esac
+fi
+exec ${shellQuote(suite.cores.wrapper)} "$@"
+`, { mode: 0o700, flag: 'wx' });
+  return wrapper;
+}
+
 const SOURCE = ['src', 'relocate-source'] as const;
 
+/** Start real packaged v0 services and a native Pi, but never create its session state. */
 export async function relocateFixture(suite: Suite, { hubCoreWrapper, dirtySource = true }: { hubCoreWrapper?: string; dirtySource?: boolean } = {}): Promise<RelocateFixture> {
   const cores = suite.cores;
   if (!cores || process.platform !== 'linux') throw new Error('v0 relocation needs the two owned Linux fixture cores');
@@ -160,8 +178,9 @@ export async function relocateFixture(suite: Suite, { hubCoreWrapper, dirtySourc
       const result = await suite.invoke(hub.node, [hub.cli, 'roam', command, ...args, '--json'], hub.env);
       // Keep evidence writes off the first-return path.
       receipts.push({ name: `v0-${command}-${++calls}.json`, result });
-      expect(result.exitCode, result.stderr + result.stdout).toBe(0);
-      return result.stdout;
+      if (command === 'start') expect([0, 3], result.stderr + result.stdout).toContain(result.exitCode);
+      else expect(result.exitCode, result.stderr + result.stdout).toBe(0);
+      return result;
     };
     const launchReply = (stdout: string, id: string) => {
       const reply = JSON.parse(stdout) as { ok?: boolean; value?: { terminal?: string; placement?: { file?: string; cwd?: string; sessionId?: string } } };
@@ -173,7 +192,7 @@ export async function relocateFixture(suite: Suite, { hubCoreWrapper, dirtySourc
       }
       return { terminal: value.terminal, file: placement.file, cwd: placement.cwd };
     };
-    const relocate: RelocateFixture['relocate'] = async (id, target) => launchReply(await control('relocate', id, target), id);
+    const relocate: RelocateFixture['relocate'] = async (id, target) => launchReply((await control('relocate', id, target)).stdout, id);
     const readPlacement = <T>(machine: Machine, use: (catalog: ReturnType<typeof openDb>, placement: PlacementV1) => T): T => {
       const db = openDb(join(machine.root, 'spider.db'), { fileMustExist: true });
       try {
@@ -183,15 +202,32 @@ export async function relocateFixture(suite: Suite, { hubCoreWrapper, dirtySourc
       } finally { db.close(); }
     };
     const reopen: RelocateFixture['reopen'] = async machine => {
-      const stop = await control('stop', sessionId);
+      const { stdout: stop } = await control('stop', sessionId);
       expect(JSON.parse(stop), stop).toMatchObject({ outcome: 'complete', status: 'stopped' });
-      expect(home()).toMatchObject({ machine_id: machine.id, state: 'stopped' });
+      const stopped = home();
+      if (!stopped) throw new Error('Stop did not publish its home');
+      expect(stopped).toMatchObject({ machine_id: machine.id, state: 'stopped' });
       const start = await control('start', sessionId);
-      expect(JSON.parse(start), start).toMatchObject({ outcome: 'complete', status: 'running' });
+      const reply = JSON.parse(start.stdout) as SessionOutcome;
+      const expected = { sessionId, machineId: machine.id, homeEpoch: stopped.epoch + 1, homeState: 'running' };
+      const pending = start.exitCode === 3;
+      expect(reply, start.stdout).toMatchObject({ ...expected, code: start.exitCode,
+        outcome: pending ? 'pending' : 'complete', status: pending ? 'starting' : 'running' });
+      const admission = deadline(30_000);
+      if (pending) {
+        // Start can commit before the box publishes its admitted owner. Observe the same epoch;
+        // never call Start again or use an older running status as proof.
+        const running = await waitFor('the same Start confirms an admitted running owner', async () => {
+          const { stdout } = await control('status');
+          const { sessions } = JSON.parse(stdout) as { sessions: SessionStatus[] };
+          return sessions.find(row => row.sessionId === sessionId);
+        }, row => row?.status === 'running' && row.homeEpoch === expected.homeEpoch, admission, { reconcileMs: 750 });
+        expect(running).toMatchObject({ ...expected, status: 'running', observedAt: expect.any(Number) });
+      }
       const lock = await inspectIdLock(join(machine.root, 'herdr'), sessionId);
       if (!lock) throw new Error('Start did not confirm an ID-lock owner');
       const observed = await observe(suite.pi.observerDir, () => lock.identity.pid)
-        .waitEvent('session_start', row => row.sessionId === sessionId, deadline(30_000));
+        .waitEvent('session_start', row => row.sessionId === sessionId, admission);
       const { hcTerminal: terminal } = observed;
       if (typeof terminal !== 'string') throw new Error('Start did not launch a native terminal');
       return readPlacement(machine, (_db, { file, cwd }) => ({ terminal, file, cwd }));

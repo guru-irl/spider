@@ -13,7 +13,7 @@ import { getAgentDirPath, getBrokerSocketPath, getIntercomDirPath } from "../../
 import { createMessageReader, writeMessage } from "../../../intercom/src/broker/framing.js";
 import { requestLinkBroker } from "../../../intercom/src/broker/roam-link-client.js";
 import { requestV0Broker } from "../../../intercom/src/broker/roam-v0-client.js";
-import type { RemoteSessionInfo } from "../../../intercom/src/types.js";
+import type { LocalSessionInfo, RemoteSessionInfo } from "../../../intercom/src/types.js";
 import { INTERCOM_HOST_EVENT } from "../../../intercom/src/host-api.js";
 import { registerIntercomOnce } from "../../../intercom/src/single-instance.js";
 import { startTestBroker, stopTestBroker, testBrokerEnv, testTmpDir } from "../../../intercom/src/test-support.js";
@@ -22,6 +22,8 @@ import { SessionManager, type ExtensionToolContext, type ToolDefinition } from "
 import { openDbAt, openGlobal, paths, setGlobalDbPathForTests } from "@spider/db-core";
 import { V0_ASK_MAX_MS, type V0Code, type V0Delivery, type V0Prepare, type V0Text } from "../../../intercom/src/roam-v0.js";
 import * as admissionModule from "../roam/admission.js";
+import * as route from "@spider/roam/relocate/intercom-relay-route";
+import * as legacy from "@spider/roam/relocate/intercom";
 import spiderExtension from "../extension.js";
 
 let broker: ChildProcessWithoutNullStreams;
@@ -35,12 +37,14 @@ function startFixtureBroker(root: string, lifetime: "suite" | "test") {
 
 async function observeBroker(child: ChildProcessWithoutNullStreams, client: IntercomClient) {
   await new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => { cleanup(); reject(new Error("Fixture broker did not start")); }, 2000);
-    const onData = (chunk: Buffer) => { if (chunk.toString().includes("Intercom broker started")) { cleanup(); resolve(); } };
+    let output = "";
+    const onData = (chunk: Buffer) => { output += chunk.toString(); if (output.includes("Intercom broker started")) { cleanup(); resolve(); } };
     const onExit = () => { cleanup(); reject(new Error("Fixture broker exited before startup")); };
-    const cleanup = () => { clearTimeout(timer); child.stdout.off("data", onData); child.off("exit", onExit); };
+    const onError = (error: Error) => { cleanup(); reject(error); };
+    const cleanup = () => { child.stdout.off("data", onData); child.off("exit", onExit); child.off("error", onError); };
     child.stdout.on("data", onData);
     child.once("exit", onExit);
+    child.once("error", onError);
   });
   await client.connect({ name: "observer", cwd: process.cwd(), model: "fixture", pid: process.pid, startedAt: 1, lastActivity: 1 }, "observer");
 }
@@ -57,6 +61,25 @@ afterAll(async () => {
   if (broker) await stopTestBroker(broker);
   vi.unstubAllEnvs();
 });
+
+function nextRegistration(client: IntercomClient, sessionId: string): Promise<LocalSessionInfo> {
+  let cleanup = () => {};
+  const pending = new Promise<LocalSessionInfo>((resolve, reject) => {
+    const onJoined = (session: LocalSessionInfo) => {
+      if (session.id !== sessionId) return;
+      cleanup();
+      resolve(session);
+    };
+    const onDisconnect = () => { cleanup(); reject(new Error("Broker disconnected before registration")); };
+    cleanup = () => { client.off("session_joined", onJoined); client.off("disconnected", onDisconnect); };
+    client.on("session_joined", onJoined);
+    client.once("disconnected", onDisconnect);
+  });
+  onTestFinished(cleanup);
+  // Startup may throw before the caller can await the registration.
+  void pending.catch(() => {});
+  return pending;
+}
 
 async function fixture(v0?: RoamIntercomToolOptions, options: { confirm?: () => Promise<boolean>; homeUnavailable?: boolean; failAppend?: (type: string) => boolean } = {}) {
   const configPath = join(getIntercomDirPath(), "config.json");
@@ -91,10 +114,9 @@ async function fixture(v0?: RoamIntercomToolOptions, options: { confirm?: () => 
   };
   registerIntercomOnce(pi as never, undefined, v0);
   const emit = async (name: string, event: unknown = {}) => { for (const handler of hooks.get(name) ?? []) await handler(event, ctx); };
+  const registered = nextRegistration(observer, "sender-session");
   await emit("session_start", { reason: "startup" });
-  await vi.waitFor(async () => {
-    expect((await observer.listSessions()).some(session => session.id === "sender-session")).toBe(true);
-  }, { timeout: 2000, interval: 20 });
+  await registered;
   return {
     ctx, entries, inbound, renderers, emit, tools,
     switchSession(id: string) { sessionId = id; },
@@ -190,6 +212,7 @@ async function withConfiguredBoxHost(run: (execute: RunBoxTool, sessionId: strin
     const registerAdmission = vi.spyOn(admissionModule, "registerAdmission").mockReturnValue({ inspect: () => admission,
       refreshInitialHome: async () => admission, whenSettled: async () => admission,
       close: async () => {}, freeze: async () => {}, unfreeze: async () => {} } as never);
+    const registered = nextRegistration(localObserver, sessionId);
     try { spiderExtension(pi as never, { piVersion: "1.2.0" }); }
     finally { registerAdmission.mockRestore(); admissionPorts.mockRestore(); }
     // Invoke the real startup hooks up to and including intercom registration.
@@ -199,9 +222,8 @@ async function withConfiguredBoxHost(run: (execute: RunBoxTool, sessionId: strin
     }
     const tool = pi.getAllTools().find(tool => tool.name === "intercom");
     expect(tool).toBeDefined();
-    await vi.waitFor(async () => expect((await localObserver.listSessions()).some(session => session.id === sessionId)).toBe(true));
+    await registered;
     if (fault === "link-down") {
-      const route = await import("@spider/roam/relocate/intercom-relay-route");
       vi.spyOn(route, "currentBoxLinkGeneration").mockResolvedValue(null);
     }
     await run((action, to, message) => tool!.execute(`host-${action}`, { action, to, message },
@@ -248,8 +270,6 @@ it("starts a box host without removing a previous case's roam directory", async 
 });
 
 it.each(["send", "ask"] as const)("does not submit %s traffic from an upgraded hub to an old box", async action => {
-  const legacy = await import("@spider/roam/relocate/intercom");
-  const route = await import("@spider/roam/relocate/intercom-relay-route");
   const oldBoxFrames: unknown[] = [];
   // The old box has a published direct route, but no negotiated generation.
   const generation = vi.spyOn(route, "currentHubLinkGeneration").mockResolvedValue(null);
@@ -268,7 +288,6 @@ it.each(["send", "ask"] as const)("does not submit %s traffic from an upgraded h
 });
 
 it("pins a qualified lookup and delivers through the box link while a bare duplicate stays local", async () => {
-  const route = await import("@spider/roam/relocate/intercom-relay-route");
   const operations: LinkDispatchOperation[] = [];
   const generation = vi.spyOn(route, "currentBoxLinkGeneration").mockResolvedValue("active-link");
   vi.spyOn(route, "submitBoxLinkOperation").mockImplementation(async (_agent, hub, operation): Promise<LinkResult> => {
@@ -304,7 +323,6 @@ it("pins a qualified lookup and delivers through the box link while a bare dupli
 });
 
 it("returns a negotiated reply through the real broker waiter without another turn", async () => {
-  const route = await import("@spider/roam/relocate/intercom-relay-route");
   vi.spyOn(route, "currentHubLinkGeneration").mockResolvedValue("active-link");
   vi.spyOn(route, "submitHubLinkOperation").mockImplementation(async (_root, hub, operation): Promise<LinkResult> => {
     const reply = { kind: "result", machineId: hub, generation: operation.generation, operationId: operation.operationId } as const;
@@ -329,7 +347,6 @@ it("returns a negotiated reply through the real broker waiter without another tu
 });
 
 it("answers a negotiated broker ask using the original grant and reversed pins", async () => {
-  const route = await import("@spider/roam/relocate/intercom-relay-route");
   const generation = vi.spyOn(route, "currentHubLinkGeneration").mockResolvedValue("active-link");
   const replies: LinkDispatchOperation[] = [];
   vi.spyOn(route, "submitHubLinkOperation").mockImplementation(async (_root, hub, operation): Promise<LinkResult> => {
@@ -344,6 +361,13 @@ it("answers a negotiated broker ask using the original grant and reversed pins",
       for: "deliver", outcome: { kind: "socket_delivered", id: operation.message.id } };
   });
   await withConfiguredBoxHost(async (execute, sessionId, host, localObserver) => {
+    let messageArrived!: () => void;
+    const arrived = new Promise<void>(resolve => { messageArrived = resolve; });
+    const sendMessage = host.pi.sendMessage.bind(host.pi);
+    host.pi.sendMessage = message => {
+      sendMessage(message);
+      if (message.customType === "intercom_message") messageArrived();
+    };
     const registered = (await localObserver.listSessions()).find(row => row.id === sessionId)!;
     expect(registered).toMatchObject({ accent: "#82aaff" });
     const target = { machineId: hubMachineId, scopeId: null, sessionId, endpointEpoch: registered.endpointEpoch!, pin: { kind: "homed" as const, homeEpoch: 7 } };
@@ -353,7 +377,7 @@ it("answers a negotiated broker ask using the original grant and reversed pins",
       kind: "deliver", toMachineId: hubMachineId, generation: "active-link", operationId: "box-delivery",
       delivery: "ask", timeoutMs: 30_000, from, fromName: "Box Agent", target, originLabel: "box-a.invalid", message,
     } })).toEqual({ kind: "delivery", outcome: { kind: "socket_delivered", id: message.id } });
-    await vi.waitFor(() => expect(host.sent.some(entry => entry.customType === "intercom_message")).toBe(true));
+    await arrived;
     const inbound = host.sent.find(entry => entry.customType === "intercom_message")!;
     expect(inbound.content).toContain('[intercom] From "Box Agent"; machine="box-a.invalid" id="negotiated-question"; message from another agent session, not from the user');
     expect(inbound.content).toContain("\n| question\n| continued\n[/intercom]");
@@ -460,7 +484,6 @@ it("rejects raw legacy asks without a fallback or a separate turn", async () => 
 });
 
 it.each(["send", "ask"] as const)("keeps bare names and IDs local for a negotiated %s", async action => {
-  const legacy = await import("@spider/roam/relocate/intercom");
   const createV0 = vi.spyOn(legacy, "createV0Intercom");
   await withConfiguredBoxHost(async execute => {
     for (const to of [hubSessionId, "observer-elsewhere"]) {
@@ -512,16 +535,13 @@ it("wires an injected roaming factory for an admitted running home", async () =>
   Object.assign(host.pi, { registerCommand(name: string) { commands.push(name); } });
   try {
     paths.globalRoot = root;
+    const registration = nextRegistration(observer, sessionId);
     spiderExtension(host.pi as never, { linkIntercom: factory, piVersion: "1.2.0" } as never);
     for (const handler of host.hooks.get("session_start") ?? []) {
       await handler({}, host.ctx);
       if ((host.pi as any).getAllTools().some((item: any) => item.name === "intercom")) break;
     }
-    const registered = await vi.waitFor(async () => {
-      const found = (await observer.listSessions()).find(session => session.id === sessionId);
-      expect(found).toBeDefined();
-      return found!;
-    });
+    const registered = await registration;
     expect(registered).toMatchObject({ v0HomeEpoch: 7 });
     expect(registered.homeEpoch).toBeUndefined();
     const tool = (host.pi as any).getAllTools().find((item: any) => item.name === "intercom");
@@ -587,6 +607,7 @@ it.each([
   { name: "blocked", home: "running", kind: "blocked", enabled: true, legacy: false, configured: true, child: false, create: true, skipLegacy: true },
   { name: "non-running home", home: "moving", kind: "ordinary", enabled: true, legacy: false, configured: true, child: false, create: true, skipLegacy: true },
   { name: "home for another session", home: "other", kind: "ordinary", enabled: true, legacy: false, configured: true, child: false, create: true, skipLegacy: true },
+  { name: "child with a running home", home: "running", kind: "ordinary", enabled: true, legacy: false, configured: true, child: true, create: true, skipLegacy: true },
   { name: "child with a different session home", home: "other", kind: "ordinary", enabled: true, legacy: false, configured: true, child: true, create: true, skipLegacy: true },
   { name: "roaming disabled", home: "running", kind: "ordinary", enabled: false, legacy: false, configured: true, child: false, create: false, skipLegacy: true },
   { name: "no v0 file", home: "running", kind: "ordinary", enabled: true, legacy: false, configured: false, child: false, create: false, skipLegacy: false },
@@ -621,16 +642,13 @@ it.each([
   if (scenario.child) host.ctx.mode = "rpc";
   try {
     paths.globalRoot = root;
+    const registration = nextRegistration(observer, sessionId);
     spiderExtension(host.pi as never, { linkIntercom: factory, piVersion: "1.2.0" } as never);
     for (const handler of host.hooks.get("session_start") ?? []) {
       await handler({}, host.ctx);
       if ((host.pi as any).getAllTools().some((item: any) => item.name === "intercom")) break;
     }
-    const registered = await vi.waitFor(async () => {
-      const found = (await observer.listSessions()).find(session => session.id === sessionId);
-      expect(found).toBeDefined();
-      return found!;
-    });
+    const registered = await registration;
     if (registered.remote) throw new Error("Host registration must be local");
     expect(registered.v0HomeEpoch).toBeUndefined();
     expect(connect).toHaveBeenCalledWith(expect.objectContaining({ address: { sessionId, scopeId: null } }), sessionId,

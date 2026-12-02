@@ -1066,6 +1066,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       forSession: (source: Parameters<typeof createHostIntercomLink>[1]) => linkFactory.create(paths.globalRoot, source),
       registerLink: ordinaryWorkAllowed,
       homeEpoch(sessionId: string): number | undefined {
+        if (process.env.PI_SUBAGENT_CHILD === "1") return undefined;
         const current = admission.inspect(), home = current.home;
         return current.kind === "ordinary" && home?.sessionId === sessionId && "state" in home && home.state === "running" &&
           Number.isSafeInteger(home.epoch) && home.epoch > 0 ? home.epoch : undefined;

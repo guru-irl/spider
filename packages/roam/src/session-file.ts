@@ -239,16 +239,16 @@ function segmentData(value: unknown): Segment {
   return data as unknown as Segment;
 }
 
-/** Read complete physical entries, retaining the original bytes for transfer. */
-function scanSession(file: string, expectedId: string, liveLeaf?: string, limits: Readonly<Limits> = DEFAULT_LIMITS): SessionScan {
+/** Read complete physical entries from a whole transcript or a bounded prefix. */
+function scanSession(file: string, expectedId: string, liveLeaf?: string, limits: Readonly<Limits> = DEFAULT_LIMITS, through?: number): SessionScan {
   if (!Number.isSafeInteger(limits.sessionBytes) || limits.sessionBytes <= 0) invalid("invalid session size limit");
   if (!isAbsolute(file) || !text(expectedId) || !/^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/.test(expectedId)) {
     invalid("invalid path or identity");
   }
   const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
-    const before = fstatSync(fd);
-    if (!before.isFile() || !Number.isSafeInteger(before.size) || before.size <= 0 || before.size > limits.sessionBytes) {
+    const before = fstatSync(fd), size = through ?? before.size;
+    if (!before.isFile() || !Number.isSafeInteger(before.size) || !Number.isSafeInteger(size) || size <= 0 || size > before.size || size > limits.sessionBytes) {
       invalid("empty, oversized, or non-regular file");
     }
     const whole = createHash("sha256"), history = createHash("sha256");
@@ -295,8 +295,8 @@ function scanSession(file: string, expectedId: string, liveLeaf?: string, limits
       lastEntry = item;
       lastLineStart = lineStart;
     };
-    while (position < before.size) {
-      const count = readSync(fd, buffer, 0, Math.min(buffer.length, before.size - position), position);
+    while (position < size) {
+      const count = readSync(fd, buffer, 0, Math.min(buffer.length, size - position), position);
       if (count === 0) invalid("source changed while reading");
       const chunk = buffer.subarray(0, count);
       try { decoder.decode(chunk, { stream: true }); }
@@ -318,7 +318,7 @@ function scanSession(file: string, expectedId: string, liveLeaf?: string, limits
     }
     try { decoder.decode(); }
     catch { invalid("malformed JSON or UTF-8"); }
-    if (lineStart !== before.size || !header || !headerLayout || !lastLeaf || !lastEntry) invalid("incomplete or empty history");
+    if (lineStart !== size || !header || !headerLayout || !lastLeaf || !lastEntry) invalid("incomplete or empty history");
     const leaf = liveLeaf === undefined ? lastLeaf : liveLeaf;
     if (!text(leaf) || !parents.has(leaf)) invalid("selected leaf is missing");
     const after = fstatSync(fd), named = lstatSync(file);
@@ -326,7 +326,7 @@ function scanSession(file: string, expectedId: string, liveLeaf?: string, limits
         after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs) invalid("source changed while reading");
     return {
       header, headerBytes, headerLayout, parents, firstHistoryMachine, lastSegment, lastSegmentLineStart, lastEntry, lastLineStart,
-      manifest: { file, sessionId: expectedId, cwd: header.cwd, leaf, size: before.size,
+      manifest: { file, sessionId: expectedId, cwd: header.cwd, leaf, size,
         sha256: whole.digest("hex"), historySha256: history.digest("hex"), artifactId: randomUUID() },
     };
   } finally { closeSync(fd); }
@@ -801,7 +801,8 @@ async function runArrivalNote(input: ArrivalNoteTarget, ports: SessionInstallPor
       }
       const temporary = `${file}.spider-note.tmp`;
       checkArrivalTemporary(temporary, dir, publish);
-      const scan = scanSession(file, sessionId, manifest.leaf, limits);
+      // A retry proves the saved prefix, not any later entries Pi wrote.
+      const scan = scanSession(file, sessionId, manifest.leaf, limits, target.size >= size ? size : undefined);
       const matchesNote = (candidate: SessionScan, path: string): boolean =>
         candidate.header.cwd === cwd && candidate.manifest.size === size && candidate.lastEntry.id === note.id &&
         candidate.parents.get(note.id) === manifest.leaf && digestRange(path, 0, manifest.size) === manifest.sha256 &&

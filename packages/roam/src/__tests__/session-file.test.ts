@@ -700,6 +700,24 @@ it("arrival requires preserveBody before taking the session locks", async () => 
   expect(readFileSync(f.target)).toEqual(before);
 }, 5000);
 
+it.each(["within", "past"] as const)("accepts an exact arrival prefix after Pi appends %s the move limit", async position => {
+  const f = await arrivalFixture();
+  await finishArrival(f.input, f.ports);
+  const noteEnd = lstatSync(f.target).size;
+  const pi = SessionManager.open(f.target);
+  const latest = pi.appendMessage({ role: "user", content: "Keep the later message", timestamp: 2 });
+  const before = readFileSync(f.target), inode = lstatSync(f.target).ino;
+  expect(before.length).toBeGreaterThan(noteEnd);
+  const ports = { ...f.ports, limits: { ...DEFAULT_LIMITS, sessionBytes: position === "past" ? noteEnd : DEFAULT_LIMITS.sessionBytes } };
+  await expect(finishArrival(f.input, ports)).resolves.toBeUndefined();
+  await expect(checkArrival(f.input, ports)).resolves.toBeUndefined();
+  expect(readFileSync(f.target).equals(before)).toBe(true);
+  expect(lstatSync(f.target).ino).toBe(inode);
+  const reopened = SessionManager.open(f.target);
+  expect(reopened.getLeafId()).toBe(latest);
+  expect(reopened.getEntries().filter(entry => entry.type === "custom_message" && entry.customType === "spider-roam-arrival")).toHaveLength(1);
+}, 5000);
+
 it("rejects divergent installed bytes before finalizing an arrival", async () => {
   const f = await arrivalFixture();
   const before = readFileSync(f.target, "utf8");

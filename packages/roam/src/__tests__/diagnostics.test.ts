@@ -382,7 +382,7 @@ it("local doctor reports a registered duplicate store when enabled without touch
   } finally { project.close(); global.close(); }
 }, 5000);
 
-it("doctor gives a runnable command for a pending box snapshot", async () => {
+it.each(["missing", "directory"] as const)("doctor gives a runnable pending-snapshot command when the source is %s", async sourceState => {
   const root = mkdtempSync(join(dirname(scratchDbPath("roam-snapshot-doctor")), "roam-snapshot-doctor-"));
   roots.push(root);
   vi.stubEnv("SPIDER_GLOBAL_ROOT", root); vi.stubEnv("HOME", root);
@@ -402,6 +402,7 @@ it("doctor gives a runnable command for a pending box snapshot", async () => {
     try { await expect(mapRepository(global, { repoKey: "quoted-repo", dbFile: file, role: "box" })).rejects.toThrow("publication interrupted"); }
     finally { fail.mockRestore(); }
     renameSync(file, file + ".original");
+    if (sourceState === "directory") mkdirSync(file);
     const command = `spider roam repo map 'quoted-repo' '${join(root, "approved file")}'\\''s;$(echo bad).db'`;
     const out: string[] = [], err: string[] = [];
     await main(["roam", "doctor"], { out: text => out.push(text), err: text => err.push(text) });
@@ -416,6 +417,9 @@ it("doctor gives a runnable command for a pending box snapshot", async () => {
     expect(retryOut.join("")).toContain("Repository mapped");
     expect(retryErr).toEqual([]);
     expect(readStoreLink(global, "repo:quoted-repo")).toMatchObject({ storage: "private" });
+    const invalidOut: string[] = [], invalidErr: string[] = [];
+    expect(await main(["roam", "repo", "map", "no-pending", root], { out: text => invalidOut.push(text), err: text => invalidErr.push(text) })).toBe(1);
+    expect(invalidErr.join("")).toContain("Pass a repo DB file");
   } finally { global.close(); }
 });
 

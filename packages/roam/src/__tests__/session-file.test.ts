@@ -809,6 +809,37 @@ it("keeps installed bytes when arrival publication is interrupted", async () => 
   expect(notes).toHaveLength(1);
 }, 5000);
 
+it.each(["before", "after"] as const)("cleans a leftover arrival copy %s the note is published", async point => {
+  const f = await arrivalFixture();
+  if (point === "after") await finishArrival(f.input, f.ports);
+  const before = readFileSync(f.target), temporary = `${f.target}.spider-note.tmp`;
+  writeFileSync(temporary, before, { mode: 0o600 });
+  await checkArrival(f.input, f.ports);
+  expect(existsSync(temporary)).toBe(true);
+  expect(readFileSync(temporary)).toEqual(before);
+  const writes = new Set<string>();
+  fault.observe = (kind, path) => { if (kind === "write") writes.add(path); };
+  await finishArrival(f.input, f.ports);
+  expect(readdirSync(dirname(f.target))).toEqual(["session.jsonl"]);
+  expect([...writes]).toEqual(point === "before" ? [temporary] : []);
+  const after = readFileSync(f.target);
+  expect(after.subarray(0, before.length)).toEqual(before);
+  expect(lines(f.target).map(row => JSON.parse(row)).filter(row => row.customType === "spider-roam-arrival")).toHaveLength(1);
+}, 5000);
+
+it("refuses an unsafe leftover arrival temporary path", async () => {
+  const f = await arrivalFixture(), before = readFileSync(f.target);
+  const temporary = `${f.target}.spider-note.tmp`, unrelated = join(f.root, "unrelated");
+  writeFileSync(unrelated, "leave this alone");
+  symlinkSync(unrelated, temporary);
+  for (const operation of [checkArrival, finishArrival]) {
+    await expect(operation(f.input, f.ports)).rejects.toMatchObject(noteRefusal("unsafe-destination"));
+  }
+  expect(readFileSync(f.target)).toEqual(before);
+  expect(readFileSync(unrelated, "utf8")).toBe("leave this alone");
+  expect(lstatSync(temporary).isSymbolicLink()).toBe(true);
+}, 5000);
+
 it("does not recreate a missing arrival directory", async () => {
   const f = await arrivalFixture(), directory = dirname(f.target);
   rmSync(directory, { recursive: true });

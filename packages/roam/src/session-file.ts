@@ -758,6 +758,11 @@ function arrivalRegular(file: string): Stats | null {
   }
 }
 
+function checkArrivalTemporary(file: string, dir: number, remove: boolean): void {
+  checkArrivalDirectory(dirname(file), dir);
+  if (arrivalRegular(file) && remove) unlinkSync(file);
+}
+
 /** Check the installed bytes and note budget under both locks before committing. Do not write a note. */
 export function checkArrivalNote(input: ArrivalNoteTarget, ports: SessionInstallPorts): Promise<void> {
   return runArrivalNote(input, ports, false);
@@ -794,6 +799,8 @@ async function runArrivalNote(input: ArrivalNoteTarget, ports: SessionInstallPor
       if (!target || process.platform !== "win32" && (target.mode & 0o7777) !== 0o600) {
         throw new SessionNoteError("unsafe-destination", "Installed session is missing or unsafe");
       }
+      const temporary = `${file}.spider-note.tmp`;
+      checkArrivalTemporary(temporary, dir, publish);
       const scan = scanSession(file, sessionId, manifest.leaf, limits);
       const matchesNote = (candidate: SessionScan, path: string): boolean =>
         candidate.header.cwd === cwd && candidate.manifest.size === size && candidate.lastEntry.id === note.id &&
@@ -816,7 +823,6 @@ async function runArrivalNote(input: ArrivalNoteTarget, ports: SessionInstallPor
       }
       if (scan.parents.has(note.id)) throw new SessionNoteError("transcript-conflict", "Arrival identity already exists");
       if (!publish) return;
-      const temporary = join(directory, `.${randomUUID()}.arrival-part`);
       try {
         copyVerified(file, temporary, manifest.size, manifest.sha256);
         const output = openSync(temporary, constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW);
@@ -837,7 +843,7 @@ async function runArrivalNote(input: ArrivalNoteTarget, ports: SessionInstallPor
         syncArrivalDirectory(directory, dir);
         const published = scanSession(file, sessionId, manifest.leaf, limits);
         if (!matchesNote(published, file)) throw new SessionNoteError("transcript-conflict", "Published arrival did not match");
-      } finally { if (existsSync(temporary)) unlinkSync(temporary); }
+      } finally { checkArrivalTemporary(temporary, dir, true); }
     } finally { closeSync(dir); }
   };
   try { await ports.withBothLocks(sessionId, effect); }

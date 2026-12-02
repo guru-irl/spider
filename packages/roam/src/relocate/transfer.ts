@@ -26,6 +26,7 @@ import { sameManagedHome } from "./home";
 import { createLocalRuntime, digestIdentity, exactHome, probeLocalProcess, relocationStopTimeout, seedLocalPlacement, type LocalRuntime } from "./local";
 import { arrivalNoteTarget, errorDiagnostic, json, parseCaptured, parseContextCapture, parseLegacyPlan, parseLegacyPlacement, parseStoreCuts,
   readArrivalInstall, readLocalArrival, recordFinalizedArrival, recordInstalledSession, sessionArtifactForMove } from "./journal";
+import { writeLocalRecord } from "./local-records";
 import { changedSnapshotProjectConfig, inspectProjectConfigBase, rememberCheckoutConfigChanges, type ConfigCheckedInstall } from "./project-config";
 import { refusal } from "./remote";
 import { assertContextMoving, assertPinnedMoveLinks, authorizeContextSource, checkMoveSpace, contextArrivalHome, contextMovingHome, contextStoreLinks,
@@ -268,7 +269,7 @@ export async function stopContextSource(plan: ContextRelocatePlan, options: Relo
       if (!stopped.ok) return stopped;
       if (expired()) return relocationStopTimeout();
       assertContextMoving(plan, options);
-      writeLocal(options.globalDb, "relocate-managed", placement.sessionId, placement);
+      writeLocalRecord(options.globalDb, "relocate-managed", placement.sessionId, placement);
       recordLocation(options.globalDb, { sessionId: placement.sessionId, stores: placement.stores, file: placement.file,
         cwd: placement.cwd, home: plan.source });
       return stopped;
@@ -484,7 +485,7 @@ export async function installContextArrival(plan: ContextRelocatePlan, captured:
       const installed = withStoreLinkFence(options.globalDb, () => {
         assertContextMoving(plan, options);
         // This is the placement Pi will consume. Roll its publication back if either store cannot be proved.
-        writeLocal(options.globalDb, "relocate-managed", placement.sessionId, placement);
+        writeLocalRecord(options.globalDb, "relocate-managed", placement.sessionId, placement);
         const proof = verifyArrivalStores(plan, cuts, options);
         recordLocation(options.globalDb, { sessionId: placement.sessionId, stores: placement.stores, file: placement.file, cwd: placement.cwd, home });
         if (home.state === "stopped") {

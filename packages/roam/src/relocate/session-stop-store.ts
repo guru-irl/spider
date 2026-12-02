@@ -1,3 +1,4 @@
+import { readLocalRecord } from "./local-records";
 import type { Db } from "@spider/db-core";
 import { parseLocationStores } from "@spider/db-core/roam/catalog";
 import { isRoamUuid } from "@spider/db-core/roam/codec";
@@ -206,7 +207,7 @@ export function readCachedSessionStatus(db: Db, sessionId: SessionId, now: numbe
     const record = store.current(sessionId);
     const status = projectSessionStatus(home, record, sessionId, now, home?.state === "stopped" ? store.configReview?.(home)?.hold : undefined);
     if (!home) {
-      const placement = readLocal<unknown>(db, "relocate-managed", sessionId);
+      const placement = readLocalRecord(db, "relocate-managed", sessionId).own;
       // The shared home decoder recognizes legacy rows by state alone. Check
       // their remaining fields before using one as evidence of non-management.
       const row = db.prepare("SELECT machine_id, epoch, move_id, updated_at FROM session_homes WHERE session_id=?").get(sessionId) as Record<string, unknown> | undefined;
@@ -216,9 +217,9 @@ export function readCachedSessionStatus(db: Db, sessionId: SessionId, now: numbe
         integer(row.updated_at, 0);
         if (row.move_id !== null) text(row.move_id);
       }
-      const bound = !record && placement === undefined && localEntries<unknown>(db, OPERATION)
+      const bound = !record && !placement && localEntries<unknown>(db, OPERATION)
         .some(({ key, value }) => parseBinding(value, key).request.sessionId === sessionId);
-      return { ...status, reason: record || placement !== undefined || bound ? "home-unavailable" : "unmanaged-session" };
+      return { ...status, reason: record || placement || bound ? "home-unavailable" : "unmanaged-session" };
     }
     return status;
   })();

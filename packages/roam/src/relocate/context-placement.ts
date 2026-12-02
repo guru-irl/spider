@@ -16,6 +16,8 @@ import { incomingMoveAction, json, parseContextPlan, parseFolderIdentity, parseM
 import { MoveRefusal, nativeLogicalPath, type FolderIdentity } from "./logical-path";
 import { readMovePolicy, policyMissing, withPolicyWrite } from "./move-policy";
 import { nativeOriginRecord } from "./ordinary-source";
+import { convertedLegacyArrival } from "./context-cutover";
+import { readManagedPlacementValue } from "./local-records";
 import { assertBoxDepartureSpace } from "./box-departure";
 import type { ContextRelocatePlan, MovingHome, PlacementV1, RelocateAdapterOptions, RelocateId, SessionId, SettledHome } from "./types";
 
@@ -39,7 +41,7 @@ export function assertContextMoving(plan: ContextRelocatePlan, options: Relocate
     throw conflict("The exact moving home does not authorize this step.");
 }
 export function localContextPlacement(id: SessionId, options: RelocateAdapterOptions): PlacementV1 | undefined {
-  const row = readLocal<unknown>(options.globalDb, "relocate-managed", id);
+  const row = readManagedPlacementValue(options.globalDb, id);
   if (row === undefined) return undefined;
   if (object(row).version !== 1) throw new MoveRefusal("legacy-record-unconverted", "The saved placement must be converted before it can move.");
   const placement = parsePlacementV1(row);
@@ -63,7 +65,7 @@ export function contextStoreLinks(placement: PlacementV1, options: RelocateAdapt
 export async function inspectContextSource(placement: PlacementV1, home: SettledHome, options: RelocateAdapterOptions): Promise<ProjectInfo> {
   if (!placement.logicalPath) throw new MoveRefusal("legacy-record-unconverted", "This session has no proved native logical path for a move.");
   if (home.sessionId !== placement.sessionId || home.machineId !== placement.machineId) throw conflict("The source placement does not match the home.");
-  if (readLocalArrival(options.journal, home, placement)?.finalized === false)
+  if (readLocalArrival(options.journal, home, placement, convertedLegacyArrival(options.globalDb, home, placement))?.finalized === false)
     throw new MoveRefusal("start-pending", "Finish the committed arrival on this machine before moving it again.");
   const transcript = await inspectSession(placement.file, home.sessionId, undefined, options.limits);
   if (realpathSync(placement.cwd) !== placement.cwd || realpathSync(placement.file) !== placement.file || transcript.cwd !== placement.cwd)

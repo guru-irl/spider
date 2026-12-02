@@ -12,9 +12,10 @@ const boxId = '00000000-0000-4000-8000-000000000002';
 const installed = '/fixture/box/runtime/installed/dist/roam/cli.mjs';
 const hub: FixtureCommand = { side: 'local', node: '/fixture/node', cli: '/fixture/dist/roam/cli.mjs', env: { HC_SESSION: 'hub' } };
 const input: RoamSetupInputs = { hub, hubCore: '/fixture/hc', alias: 'build-box', release: '/fixture/release.tgz', operationId: 'setup-provision',
-  repoKey: 'fixture-repo', source: '/fixture/source', destination: '/fixture/box/clone',
   box: { node: '/fixture/box/node', core: '/fixture/box/hc', coreUnit: 'herdr-core.service', root: '/fixture/box/spider',
     prefix: '/fixture/box/runtime', agent: '/fixture/box/agent', env: { HC_SESSION: 'box' } } };
+
+const isRepoMap = (argv: readonly string[]): boolean => argv[0] === 'roam' && argv[1] === 'repo' && argv[2] === 'map';
 
 describe('relocation fixture setup', () => {
   it('enables a fresh hub using the build identity in the packed extension', async () => {
@@ -48,7 +49,7 @@ describe('relocation fixture setup', () => {
     } finally { await rm(dir, { recursive: true, force: true }); }
   });
 
-  it('uses the public commands, and both clones are mapped before Pi can start', async () => {
+  it('starts and enrolls without a repo map', async () => {
     const calls: unknown[] = [];
     const box: FixtureCommand = { side: 'dest', node: input.box.node, cli: installed, env: input.box.env };
     const before = { pid: 12, start: 'before', inode: '42' };
@@ -56,13 +57,14 @@ describe('relocation fixture setup', () => {
       calls.push([host, argv]);
       if (argv[1] === 'setup') return { code: 0, reason: 'setup-complete', value: { machineId: hubId } };
       if (argv[1] === 'provision') return { code: 0, reason: 'installed-hosting-disabled', value: { installedCli: installed } };
-      return { code: 0, reason: argv[1] === 'enable' ? 'roaming-enabled' : 'repository-mapped', value: null };
+      return { code: 0, reason: 'roaming-enabled', value: null };
     });
     const result = await runRoamSetupCommands(input, { run,
       async beforeProvision(id) { calls.push(['before provision', id]); return before; },
       async afterProvision(id, destination, observed) { calls.push(['after provision', id, destination, observed]); return boxId; },
     });
     expect(result).toEqual({ hubId, boxId, box });
+    expect(run.mock.calls.map(([, argv]) => argv).filter(isRepoMap)).toEqual([]);
     expect(calls).toEqual([
       [hub, ['roam', 'setup', '--hc', '/fixture/hc', '--json']],
       [hub, ['roam', 'enable', '--json']],
@@ -73,8 +75,6 @@ describe('relocation fixture setup', () => {
         '--use-destination-auth', '--yes', '--json']],
       ['after provision', hubId, box, before],
       [box, ['roam', 'enable', '--json']],
-      [hub, ['roam', 'repo', 'map', 'fixture-repo', '/fixture/source', '--json']],
-      [box, ['roam', 'repo', 'map', 'fixture-repo', '/fixture/box/clone', '--json']],
     ]);
   });
 
@@ -82,7 +82,7 @@ describe('relocation fixture setup', () => {
     const aliases = ['box-a', 'box-b', 'box-c', 'box-d'];
     const boxes = aliases.map((alias, index) => {
       const base = `/fixture/${alias}`;
-      return { alias, operationId: `enroll-${alias}`, destination: `${base}/clone`, id: `00000000-0000-4000-8000-00000000000${index + 2}`,
+      return { alias, operationId: `enroll-${alias}`, id: `00000000-0000-4000-8000-00000000000${index + 2}`,
         node: `${base}/node`, core: `${base}/hc`, coreUnit: 'herdr-core.service', root: `${base}/spider`, prefix: `${base}/runtime`,
         agent: `${base}/agent`, env: { HC_SESSION: alias }, cli: `${base}/runtime/cli.mjs` };
     });
@@ -93,7 +93,6 @@ describe('relocation fixture setup', () => {
         case 'setup': return { code: 0, reason: 'setup-complete', value: { machineId: hubId } };
         case 'provision': return { code: 0, reason: 'installed', value: { installedCli: boxes.find(box => box.alias === argv[2])?.cli } };
         case 'enable': return { code: 0, reason: 'roaming-enabled', value: null };
-        case 'repo': return { code: 0, reason: 'repository-mapped', value: null };
         default: throw new Error(`unexpected command: ${argv.join(' ')}`);
       }
     };
@@ -110,7 +109,7 @@ describe('relocation fixture setup', () => {
       ['box-c', '--enroll', 'enroll-box-c'], ['box-d', '--enroll', 'enroll-box-d'],
     ]);
     expect(calls.filter(({ host, argv }) => host !== hub && argv[1] === 'enable').map(({ host }) => host.env.HC_SESSION)).toEqual(aliases);
-    expect(calls.filter(({ argv }) => argv[1] === 'repo').map(({ argv }) => argv[4])).toEqual([input.source, ...boxes.map(box => box.destination)]);
+    expect(calls.map(({ argv }) => argv).filter(isRepoMap)).toEqual([]);
     expect(result.hubId).toBe(hubId);
     expect([...result.boxes].map(([alias, box]) => [alias, box.id, box.cli, box.root, box.agent])).toEqual(
       boxes.map(box => [box.alias, box.id, box.cli, box.root, box.agent]));

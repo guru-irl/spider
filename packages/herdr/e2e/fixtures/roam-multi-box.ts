@@ -24,11 +24,10 @@ import { deadline, waitFor } from '../harness/wait.js';
 import { mark } from './child-scripts.js';
 import { packOfflineRelease, parseV0SupervisorUnit } from './roam-hosting.js';
 import { extraCore, viaRoute, type V0FixtureCore } from './roam-relays.js';
-import { commandResult, enrollRoamBox, invokeFixtureEnable, managedPlist, runRoamEnrollmentCommands, stageRoamBox,
+import { approveFixtureParent, commandResult, enrollRoamBox, invokeFixtureEnable, managedPlist, runRoamEnrollmentCommands, stageRoamBox,
   type FixtureCommand, type RoamingFixtureMachine, type RosterCommandPorts, type RoamBoxInput } from './roam-setup.js';
 
 const ALIAS_B = 'box-b';
-const REPO = 'fixture-roam-repo';
 const UNIT = 'spider-roam-supervisor-v0.service';
 const readJson = async <T>(file: string): Promise<T> => JSON.parse(await readFile(file, 'utf8')) as T;
 type Machine = RoamingFixtureMachine;
@@ -227,23 +226,17 @@ export async function prepareMultiBoxFixture(suite: Suite): Promise<MultiBoxFixt
     }, Boolean, deadline(20_000));
   };
   try {
-    const source = await suite.project('roam-source');
+    const source = await suite.projectInHome(hub.env.HOME, ['src', 'roam-source']);
     await writeFile(suite.ownPath(join(source, '.gitignore')), '.spider/\n');
     const added = await suite.invoke('git', ['add', '.gitignore'], suite.env, source);
     expect(added.exitCode, added.stderr).toBe(0);
     const committed = await suite.invoke('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
       'commit', '-qm', 'ignore local state'], suite.env, source);
     expect(committed.exitCode, committed.stderr).toBe(0);
-    const clone = async (name: string) => {
-      const destination = suite.ownPath(join(suite.root, 'p', name));
-      const result = await suite.invoke('git', ['clone', '-q', source, destination]);
-      expect(result.exitCode, result.stderr).toBe(0);
-      return destination;
-    };
     await mkdir(join(hubAgent, 'sessions'), { recursive: true, mode: 0o700 });
     const { tarball, sha256 } = await packOfflineRelease(suite);
     const stage = async (core: V0FixtureCore, alias: string, operationId: string) => {
-      const entry = await stageRoamBox(suite, core, cores.wrapper, hubAgent, sha256, { alias, operationId, destination: await clone(operationId) });
+      const entry = await stageRoamBox(suite, core, cores.wrapper, hubAgent, sha256, { alias, operationId });
       expect(existsSync(entry.box.root)).toBe(false);
       staged.set(core.namespace, entry);
       return entry.box;
@@ -252,7 +245,7 @@ export async function prepareMultiBoxFixture(suite: Suite): Promise<MultiBoxFixt
     assertDistinctCores([cores.local, cores.dest, oldCore]);
     await verifyRoute(cores.machine, cores.dest);
     await addRoute(oldCore, 2);
-    const inputs = { hub, hubCore: cores.wrapper, release: tarball, repoKey: REPO, source };
+    const inputs = { hub, hubCore: cores.wrapper, release: tarball };
     const aInput = await stage(cores.dest, cores.machine, 'enroll-a'), bInput = await stage(oldCore, ALIAS_B, 'enroll-b');
     const { hubId, boxes } = await runRoamEnrollmentCommands({ ...inputs, boxes: [aInput, bInput] }, ports);
     const a = boxes.get(aInput.alias)!, b = boxes.get(ALIAS_B)!;
@@ -294,6 +287,7 @@ export async function prepareMultiBoxFixture(suite: Suite): Promise<MultiBoxFixt
         for (const key of ['root', 'agent', 'prefix'] as const) expect(next[key]).not.toBe(bInput[key]);
         const box = await enrollRoamBox(inputs, next, hubId, original, ports, new Set([a.id, b.id]));
         await ready(box);
+        await approveFixtureParent(suite, box);
         expect(revoked(b.id)).toEqual([{ machine_id: b.id }]);
         expect(revoked(box.id)).toEqual([]);
         // The CLI's exact peer lookup cannot address a removed slot. Use the same

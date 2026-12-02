@@ -2,15 +2,17 @@
 // Copyright (c) 2026 Gurupungav Narayanan
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { access, appendFile, copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { access, appendFile, copyFile, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { expect } from 'vitest';
 import manifest from '../../../../package.json';
-import { migrate, openDb, paths } from '@spider/db-core';
+import { migrate, openDb } from '@spider/db-core';
 import { recordLocation } from '@spider/db-core/roam/catalog';
 import { writeLocal } from '@spider/db-core/roam/local-state';
-import { mapWorkspace } from '@spider/db-core/roam/repo-map';
+import type { PlacementV1 } from '@spider/roam/relocate/types';
+import { associatePrivateFixtureFolder } from './roam-destination.js';
+import { assertPiProjectStore } from './relocate-assertions.js';
 import { inspectIdLock } from '../../src/sessions/id-lock.js';
 import { createSessionLeases } from '../../src/sessions/lease.js';
 import { fixtureProcessDomain } from '../../../host/src/herdr/fixture-process-domain.js';
@@ -162,16 +164,17 @@ export async function v0HostingFixture(suite: Suite): Promise<V0HostingFixture> 
   const cores = suite.cores;
   if (!cores || process.platform !== 'linux') throw new Error('v0 hosting needs an isolated Linux core');
   const box = cores.dest, boxHome = box.env.HOME, hub = suite.directories.SPIDER_GLOBAL_ROOT;
-  const root = suite.ownPath(join(boxHome, 'g')), cwd = await suite.project('hosting-v0');
+  const logicalPath = ['hosting-v0'] as const;
+  const root = suite.ownPath(join(boxHome, 'g')), cwd = suite.ownPath(join(boxHome, ...logicalPath));
   const agent = suite.ownPath(join(boxHome, '.pi/agent')), herdr = join(root, 'herdr'), bin = join(boxHome, 'bin');
   const prefix = join(boxHome, '.local'), node = join(bin, 'node'), pi = join(prefix, 'bin/pi');
   const sessionId = randomUUID(), repo = randomUUID(), workspace = randomUUID(), moveId = `v0-${randomUUID()}`, epoch = 3;
-  const file = suite.ownPath(join(cwd, 'session.jsonl')), store = `worktree:${repo}:${workspace}` as const;
+  const file = suite.ownPath(join(agent, 'sessions', 'session.jsonl')), store = `worktree:${repo}:${workspace}` as const;
   const unitDir = suite.ownPath(join(boxHome, '.config/systemd/user')), coreUnit = join(unitDir, 'herdr-core.service');
   const unrelatedUnit = join(unitDir, 'unrelated.service'), supervisorUnit = join(unitDir, 'spider-roam-supervisor-v0.service');
   const systemctlLog = suite.ownPath(join(suite.root, 'v0-systemctl.log'));
   const supervisorLog = suite.ownPath(join(suite.root, 'v0-supervisor.log'));
-  for (const dir of [join(hub, 'roam'), join(hub, 'herdr'), herdr, unitDir, agent, bin]) await mkdir(dir, { recursive: true, mode: 0o700 });
+  for (const dir of [join(hub, 'roam'), join(hub, 'herdr'), herdr, unitDir, dirname(file), bin, cwd]) await mkdir(dir, { recursive: true, mode: 0o700 });
   await writeFile(coreUnit, 'existing fixture core service\n', { mode: 0o600 });
   await writeFile(unrelatedUnit, 'existing unrelated service\n', { mode: 0o600 });
   const auth = '{"fixture":{"type":"api_key","key":"fixture-only"}}\n';
@@ -264,27 +267,29 @@ else {
     });
     if (code !== 0) throw new Error(`packed v0 enable failed (${code}): ${errors.join('')}${output.join('')}`);
   };
+  let projectFile: string | undefined;
   const seedHome = async () => {
     await writeFile(file, [
       { type: 'session', version: 3, id: sessionId, cwd, timestamp: '2026-01-01T00:00:00Z' },
       { type: 'message', id: 'seed', parentId: null, timestamp: '2026-01-01T00:00:00Z',
         message: { role: 'user', content: 'fixture history', timestamp: 1 } },
     ].map(row => JSON.stringify(row)).join('\n') + '\n', { mode: 0o600 });
-    await mkdir(paths.projectRoot(cwd), { recursive: true, mode: 0o700 });
-    const db = openDb(join(root, 'spider.db'), { fileMustExist: true }), worktree = openDb(join(paths.projectRoot(cwd), 'project.db'));
+    const db = openDb(join(root, 'spider.db'), { fileMustExist: true });
+    const placement: PlacementV1 = { version: 1, sessionId, machineId: BOX, historyMachine: HUB, logicalPath,
+      cwd, file, stores: [store, `repo:${repo}`], nativeOrigin: null };
     try {
-      migrate(worktree, 'worktree', { machineId: BOX, globalRoot: root });
-      await mapWorkspace(db, { repoKey: repo, workspaceId: workspace, path: cwd });
-      worktree.prepare('UPDATE roam_meta SET store_key=? WHERE id=1').run(store);
-      worktree.prepare('INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)').run(sessionId, HUB);
-      worktree.prepare("INSERT INTO roam_sessions(session_id,epoch,state) VALUES (?,?,'active')").run(sessionId, epoch);
+      const stores = associatePrivateFixtureFolder(db, BOX, cwd, placement.stores);
+      projectFile = stores.project;
+      const worktree = openDb(stores.project, { fileMustExist: true });
+      try {
+        worktree.prepare('INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)').run(sessionId, HUB);
+        worktree.prepare("INSERT INTO roam_sessions(session_id,epoch,state) VALUES (?,?,'active')").run(sessionId, epoch);
+      } finally { worktree.close(); }
       db.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at,state,destination) VALUES (?,?,?,?,1,'running',NULL)")
         .run(sessionId, BOX, epoch, moveId);
-      const placement = { sessionId, machineId: BOX, historyMachine: HUB, repoKey: repo, workspaceId: workspace,
-        repository: cwd, cwd, file, stores: ['global', store] };
       writeLocal(db, 'relocate-managed', sessionId, placement);
-      recordLocation(db, { sessionId, stores: ['global', store], home: { sessionId, machineId: BOX, epoch, moveId, updatedAt: 1 }, file, cwd });
-    } finally { worktree.close(); db.close(); }
+      recordLocation(db, { sessionId, stores: placement.stores, home: { sessionId, machineId: BOX, epoch, moveId, updatedAt: 1 }, file, cwd });
+    } finally { db.close(); }
   };
   const start = async () => {
     if (supervisor) throw new Error('supervisor already started');
@@ -321,6 +326,9 @@ else {
       await suite.evidence('R04-lease-failure.json', { owner, lock, lease, events: await events(owner.pid) });
       throw new Error('session owner did not adopt its file lease');
     }
+    if (!projectFile) throw new Error('hosting store is not seeded');
+    await assertPiProjectStore(owner.pid, projectFile);
+    expect(await readdir(cwd)).toEqual([]);
     const identity = identityOf(owner.pid);
     suite.ledger.update(ledger => {
       if (!ledger.terminals.some(item => item.side === 'dest' && item.address === owner.terminal)) ledger.terminals.push({ side: 'dest', address: owner.terminal });

@@ -133,6 +133,7 @@ SPIDER_E2E_FIXTURE_ROOT=${shellQuote(suite.root)} SPIDER_E2E_HC_REAL=${shellQuot
     await suite.evidence('stop-source.jsonl', sourceBytes);
     const placement = await fixture.relocate(sessionId, cores.machine);
     const { file, cwd } = await fixture.owner(box, placement.terminal, sessionId, placement);
+    const stores = fixture.stores(box);
     const initialBytes = await readFile(file);
     const transcript = verifyRelocatedTranscript(sourceBytes, initialBytes, sessionId, original.cwd, cwd);
     await suite.evidence('stop-relocated-transcript.json', transcript);
@@ -168,7 +169,7 @@ SPIDER_E2E_FIXTURE_ROOT=${shellQuote(suite.root)} SPIDER_E2E_HC_REAL=${shellQuot
 
     const checkoutIdentity = async () => {
       const info = await stat(cwd, { bigint: true });
-      return { device: String(info.dev), inode: String(info.ino), git: await fixture.gitState(cwd) };
+      return { device: String(info.dev), inode: String(info.ino), git: await fixture.gitState(original.cwd) };
     };
     const sideProof = async (machine: Machine): Promise<SideProof> => {
       const terminals = await labelledTerminals(suite, machine, sessionId);
@@ -190,7 +191,7 @@ SPIDER_E2E_FIXTURE_ROOT=${shellQuote(suite.root)} SPIDER_E2E_HC_REAL=${shellQuot
         sideProof(hub), sideProof(box), readObserved(suite.pi.observerDir), readFile(file),
       ]);
       const processes = liveProcesses();
-      const dbPath = join(cwd, '.spider', 'project.db');
+      const dbPath = stores.project;
       const db = openDbReadOnly(dbPath);
       if (!db) throw new Error('The relocated checkout run database is missing');
       let runs: { id: string; status: string; pid: number | null; host_pid: number | null; pid_start_time: string | null }[];

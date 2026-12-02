@@ -51,7 +51,54 @@ To close a negotiated link, run `hc machine rm <box-alias> --json` on the hub's 
 2. From the hub, run `spider roam relocate <session> <alias>`. Roam moves the Pi transcript and eligible Spider context, including todos and repo memory. It does not move your checkout, Git index, or local file changes. Pi uses the box's own sign-in and agent settings.
 3. Read the box owner's instructions in the local Pi agent directory's `AGENTS.md` before cloning, installing dependencies, or building. Set up the workspace yourself. The box keeps the linked Spider databases outside the launch folder so cloning there does not change which stores Pi uses.
 
-Use `spider roam repo map <repo-key> <local-store>` only to link an existing, verified repo DB. Pass the DB file, not a checkout directory.
+A session started directly on a box joins roaming as a participant when its folder's stores were linked by an earlier arrival. In any other folder, the session runs locally outside roaming and cannot move. For that local session, Pi shows one notice per start. To roam from an unlinked folder, start the session on the hub and move it to the box.
+
+Use `spider roam repo map <repo-key> <local-store>` only for an existing, verified repo DB. Pass the DB file, not a checkout directory. On the hub, the command links the native DB in place. On a box, it imports a private snapshot if the file is outside the roaming root. Retry with the same key to finish an interrupted snapshot without reopening the original file.
+
+## Approve a box move policy
+
+The box owner writes `roam/move-policy.json` and `roam/move-policy.sha256` under the box's roaming root. Both files must be regular files owned by the box account, not symlinks, have mode `0600`, and be no larger than 1 MiB. The roaming root and its `roam` directory must be canonical, owned by that account, and inaccessible to group and other users. A missing, invalid, unsafe, or unapproved policy refuses a move with `destination-policy-missing`.
+
+Prepare an approved parent directory under the box account's home. It must be owned by the box account, must not be writable by group or other users, and must not have the setgid bit set. On the box, obtain its decimal device and inode numbers with `stat -c 'dev=%d ino=%i' /home/example/src`. Replace the example values below with the observed values. Leave the first arrival folder absent.
+
+Write the policy as UTF-8 JSON. This example allows one folder directly under `/home/example/src`, reserves 10 GiB of free space, and blocks incoming writes from 02:00 to 03:00 UTC on weekdays:
+
+```json
+{
+  "version": 1,
+  "approvedParents": [{"path": "/home/example/src", "dev": "2049", "ino": "812", "namePattern": "[A-Za-z0-9][A-Za-z0-9._-]{0,63}"}],
+  "protectedEntries": ["/home/example/src/existing", "/home/example/src/environment.sh"],
+  "overrides": [],
+  "requireOverride": [],
+  "freeBytesFloor": 10737418240,
+  "blockedWindows": [{"days": [1, 2, 3, 4, 5], "start": "02:00", "end": "03:00", "offset": "+00:00"}]
+}
+```
+
+The policy accepts these fields. All fields are required except `installLock`. Empty arrays are valid. Unknown fields and versions other than `1` are refused.
+
+- `version`: the number `1`.
+- `approvedParents`: an array of objects with `path`, `dev`, `ino`, and `namePattern`. The path is canonical, absolute, and below the box account's home. `dev` is a nonnegative decimal string and `ino` is a positive decimal string, without leading zeroes. The owner records the actual directory identity. The pattern is a nonempty Unicode JavaScript regular expression of at most 256 UTF-8 bytes and must match the entire new folder name. Roam chooses the most specific approved parent. The current release permits one level below it.
+- `protectedEntries`: canonical absolute paths below the box account's home. Record existing entries, including files, when writing the policy. Roam refuses a target at or below a protected path, even if the entry later disappears. Comparison folds case and Unicode normalization.
+- `overrides`: an array of objects with `match`, `referenceClone`, `worktreeParent`, and `removeWorktree`. `match` has exactly one of `repoKey` or `hubAnchor`. A `repoKey` contains 1 to 255 letters, digits, dots, underscores, or hyphens. A `hubAnchor` is a nonempty array of home-relative path components. Each reference and worktree parent is an object with canonical absolute `path`, decimal `dev`, and decimal `ino` under the box account's home. `removeWorktree` is a nonempty array whose first item is a canonical absolute executable path and remaining items are fixed arguments. The current release refuses a move that matches an override rather than using it.
+- `requireOverride`: an array of `match` objects in the same form as `overrides`. The current release also refuses a move that matches one of these rules.
+- `freeBytesFloor`: a nonnegative safe integer in bytes. Roam checks available space after reserving the write against this floor.
+- `blockedWindows`: an array of objects with `days`, `start`, `end`, and `offset`. Days are distinct integers from `0` for Sunday to `6` for Saturday. Times use `HH:MM` from `00:00` through `23:59`; the fixed UTC offset uses signed `HH:MM`. The interval includes its start and excludes its end. An earlier end means the next day; equal times are invalid.
+- `installLock`: an optional canonical absolute path below the box account's home to an existing regular file owned by the box account. The file and its path must not use symlinks. Roam takes a nonblocking exclusive lock without writing to the file. It refuses the install if the lock is unavailable.
+
+Duplicate approved parents or protected entries are invalid after case and Unicode folding. Duplicate repo matches and overlapping hub anchors are invalid within each override list. A hub anchor component must be valid UTF-8 in NFC, 1 to 255 bytes, and must not be `.`, `..`, start with `-`, or contain a slash, control or format character, or Unicode line or paragraph separator.
+
+After the owner approves the exact policy bytes, run these commands on the box, replacing the root with the box's roaming root:
+
+```sh
+ROOT=/home/example/spider-root
+umask 077
+chmod 600 "$ROOT/roam/move-policy.json"
+sha256sum "$ROOT/roam/move-policy.json" | cut -d ' ' -f 1 > "$ROOT/roam/move-policy.sha256"
+chmod 600 "$ROOT/roam/move-policy.sha256"
+```
+
+The hash file contains one lowercase SHA-256 digest and a newline. After every policy edit, the owner must approve the new bytes and write a new hash. Run `spider roam doctor` on the box to inspect the approved hash and permitted parents.
 
 ## Move a session off a box
 

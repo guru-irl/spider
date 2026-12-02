@@ -21,7 +21,7 @@ If a box disables roaming before it receives the moving home, re-enable the box 
 
 When the source is lost, verify the destination copy and make sure the old machine cannot run the session. Then run `spider roam set-home <session> <machine> --force` on the Mac and type the confirmation. The command assigns a home from a verified copy. It does not restore lost files or conversation. `spider roam forget` records revocation after you confirm the machine is destroyed. It does not change homes or restore files.
 
-Relocation transfers the transcript and required Spider rows. It does not copy Git objects, checkout files, or project configuration. A box must have a release that supports context-only moves. If doctor reports an unresolved hold from an older checkout move, follow the upgrade procedure before relocating that session.
+Relocation transfers the transcript and required Spider rows. It does not copy Git objects, checkout files, or project configuration. A box must have a release that supports context-only moves. For an unresolved hold from an older checkout move, follow [Resolve old holds](../../docs/guide/roaming-upgrade.md#resolve-old-holds) before relocating that session.
 
 ## Roaming v0 intercom
 

@@ -15,10 +15,10 @@ let root: string, previous: string;
 beforeEach(() => {
   root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, "usage-config-"));
   previous = paths.globalRoot; paths.globalRoot = join(root, "global");
-  vi.spyOn(paths, "projectRoot").mockReturnValue(join(root, "local"));
-  mkdirSync(paths.globalRoot); mkdirSync(join(root, "local"));
+  vi.stubEnv("GIT_CEILING_DIRECTORIES", process.env.SPIDER_GLOBAL_ROOT);
+  mkdirSync(paths.globalRoot); mkdirSync(join(root, ".spider"));
 });
-afterEach(() => { paths.globalRoot = previous; vi.restoreAllMocks(); rmSync(root, { recursive: true, force: true }); });
+afterEach(() => { paths.globalRoot = previous; vi.restoreAllMocks(); vi.unstubAllEnvs(); rmSync(root, { recursive: true, force: true }); });
 
 describe("usage config", () => {
   it("registers four global-only fields with exact defaults", () => {
@@ -39,9 +39,9 @@ describe("usage config", () => {
     controlConfig("set", root, key, key.includes("alerts") ? 2 : false, "global");
     const globalBefore = readFileSync(join(paths.globalRoot, "config.json"), "utf8");
     for (const unset of [() => controlConfig("unset", root, key), () => applyConfigUnset(root, key)]) {
-      writeFileSync(join(root, "local/config.json"), JSON.stringify({ [key]: "hand-written", "ui.footer": false }));
+      writeFileSync(join(root, ".spider/config.json"), JSON.stringify({ [key]: "hand-written", "ui.footer": false }));
       expect(unset()).toMatchObject({ ok: true, scope: "local", notice: expect.stringMatching(/removed the ignored local value; the global value is unchanged:/) });
-      expect(JSON.parse(readFileSync(join(root, "local/config.json"), "utf8"))).toEqual({ "ui.footer": false });
+      expect(JSON.parse(readFileSync(join(root, ".spider/config.json"), "utf8"))).toEqual({ "ui.footer": false });
       expect(readFileSync(join(paths.globalRoot, "config.json"), "utf8")).toBe(globalBefore);
       expect(controlConfig("get", root, key)).toBe(key.includes("alerts") ? 2 : false);
     }
@@ -56,7 +56,7 @@ describe("usage config", () => {
   it("manual local keys are ignored and diagnosed", () => {
     const local = Object.fromEntries(keys.map(key => [key, false]));
     expect(readUsageConfig({}, local)).toMatchObject({ value: defaults, errors: expect.arrayContaining([expect.stringMatching(/usage.footer.*ignored.*global/)]) });
-    writeFileSync(join(root, "local/config.json"), JSON.stringify(local));
+    writeFileSync(join(root, ".spider/config.json"), JSON.stringify(local));
     const got = configValues(root);
     expect(got.config["usage.footer"]).toBe(true);
     expect(got.sources["usage.footer"]).toBe("default");
@@ -67,7 +67,7 @@ describe("usage config", () => {
     expect(() => controlConfig("set", root, String(key), value, "global")).toThrow(/must|expected/);
   });
   it("global set is not reported shadowed by ignored local values", () => {
-    writeFileSync(join(root, "local/config.json"), JSON.stringify({ "usage.footer": true }));
+    writeFileSync(join(root, ".spider/config.json"), JSON.stringify({ "usage.footer": true }));
     expect(applyConfigEdit(root, "usage.footer", "false", "global")).not.toHaveProperty("shadowedBy");
     expect(configValues(root)).toMatchObject({ config: { "usage.footer": false }, sources: { "usage.footer": "global" } });
     expect(applyConfigUnset(root, "usage.footer", "global").ok).toBe(true);
@@ -80,13 +80,16 @@ describe("usage config", () => {
     expect(lines).toMatch(/Counter poll.*global/);
   });
   it("reload pins the project root and does not rediscover git paths on idle ticks", () => {
-    const reloader = makeConfigReloader(root, () => {});
-    vi.mocked(paths.projectRoot).mockClear();
+    const apply = vi.fn();
+    const reloader = makeConfigReloader(root, apply);
+    const projectRoot = vi.spyOn(paths, "projectRoot").mockReturnValue(join(root, "other"));
+    writeFileSync(join(root, ".spider/config.json"), JSON.stringify({ "ui.footer": false }));
     reloader.reload(); reloader.reload();
-    expect(paths.projectRoot).not.toHaveBeenCalled();
+    expect(projectRoot).not.toHaveBeenCalled();
+    expect(apply).toHaveBeenLastCalledWith(expect.objectContaining({ "ui.footer": false }));
   });
   it("reload hands global-only footer and poll changes to the live consumer", () => {
-    writeFileSync(join(root, "local/config.json"), JSON.stringify({ "usage.footer": true, "usage.counter.poll": true }));
+    writeFileSync(join(root, ".spider/config.json"), JSON.stringify({ "usage.footer": true, "usage.counter.poll": true }));
     let value = defaults;
     const reload = makeConfigReloader(root, merged => { value = readUsageConfig(merged as Record<string, unknown>, {}).value; });
     applyConfigEdit(root, "usage.footer", "false", "global");
@@ -120,7 +123,7 @@ it("calibration config is global only auto by default", () => {
     expect(() => controlConfig("set", root, "usage.calibration", value, "global")).toThrow(/auto.*off/);
   }
   expect(() => controlConfig("set", root, "usage.calibration", "off")).toThrow(/global-only/);
-  writeFileSync(join(root, "local/config.json"), JSON.stringify({ "usage.calibration": "auto" }));
+  writeFileSync(join(root, ".spider/config.json"), JSON.stringify({ "usage.calibration": "auto" }));
   expect(configValues(root)).toMatchObject({ config: { "usage.calibration": "off" }, sources: { "usage.calibration": "global" } });
   controlConfig("unset", root, "usage.calibration", undefined, "global");
   expect(controlConfig("get", root, "usage.calibration")).toBe("auto");
@@ -133,7 +136,7 @@ it("budget defaults unset and is global only with live provenance and blank unse
   expect(isUsageConfigKey("usage.monthlyBudget")).toBe(true);
   expect(() => controlConfig("set",root,"usage.monthlyBudget",200)).toThrow(/global/);
   expect(applyConfigEdit(root,"usage.monthlyBudget","0.5","global").ok).toBe(true);
-  writeFileSync(join(root,"local/config.json"),JSON.stringify({"usage.monthlyBudget":999}));
+  writeFileSync(join(root,".spider/config.json"),JSON.stringify({"usage.monthlyBudget":999}));
   expect(configValues(root)).toMatchObject({config:{"usage.monthlyBudget":0.5},sources:{"usage.monthlyBudget":"global"},errors:[expect.stringMatching(/ignored.*global/)]});
   let budget:number|undefined;
   const reload=makeConfigReloader(root,merged=>{budget=readUsageConfig(merged as Record<string,unknown>,{}).value.monthlyBudget;});

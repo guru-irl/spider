@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, renameSync, statSync, symlinkSync } from "node:fs";
+import { copyFileSync, chmodSync, existsSync, mkdirSync, renameSync, statSync, symlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { createReplica } from "@spider/db-core/testutil";
@@ -12,13 +12,13 @@ import { readStoreLink, verifyStoreLink } from "../roam/store-links";
 import { repoRoot } from "../paths";
 import { catalogReplica, replicaPath, resolveSessionReplica } from "../roam/catalog";
 import { mappingRedirect, roamStorePath } from "../roam/reads";
-import { applyBatch } from "../roam/apply";
+import { applyBatch, fenceReplicaForMapping } from "../roam/apply";
 import { validateBatch } from "../roam/codec";
 import { createReplicaEffects } from "../roam/effects";
 import { createExportPolicy } from "../roam/event-policy";
 import { exportBatch } from "../roam/export";
 import { seedSession } from "../roam/seed";
-import { cancelMapping, discoverRepository, mapRepository, mapWorkspace, resolveRepositoryKey, resolveWorkspace, resumePendingMappings } from "../roam/repo-map";
+import { cancelMapping, discoverRepository, ensureNativeStoreLinks, ensurePrivateStoreLink, mapLegacyRepositoryCheckout, mapRepository, mapWorkspace, resolveRepositoryKey, resolveWorkspace, resumePendingMappings } from "../roam/repo-map";
 import { localEntries, readLocal, writeLocal } from "../roam/local-state";
 
 const local = "11111111-1111-4111-8111-111111111111";
@@ -52,7 +52,7 @@ it("fallback roots cache until explicit refresh", async () => {
   const second = repo.rootCommit("second");
   expect(resolveRepositoryKey(global.db, repo.dir, { readRoots })).toBe(keyBefore);
   expect(walks).toBe(1);
-  await mapRepository(global.db, { repoKey: keyBefore, path: repo.dir });
+  await mapLegacyRepositoryCheckout(global.db, { repoKey: keyBefore, path: repo.dir });
   const expected = `root:${createHash("sha256").update([first, second].sort().join("\n")).digest("hex")}`;
   expect(global.db.prepare("SELECT root_fingerprint FROM roam_repo_maps WHERE repo_key = ?").get(keyBefore)).toEqual({ root_fingerprint: expected });
   expect(resolveRepositoryKey(global.db, repo.dir, { readRoots })).toBe(keyBefore);
@@ -87,7 +87,7 @@ it("origin change requires explicit map", async () => {
   const keyBefore = resolveRepositoryKey(global.db, repo.dir);
   repo.git(["config", "remote.origin.url", "https://example.invalid/team/two.git"]);
   expect(() => resolveRepositoryKey(global.db, repo.dir)).toThrow(/explicit map/i);
-  await mapRepository(global.db, { repoKey: keyBefore, path: repo.dir });
+  await mapLegacyRepositoryCheckout(global.db, { repoKey: keyBefore, path: repo.dir });
   expect(resolveRepositoryKey(global.db, repo.dir)).toBe(keyBefore);
 }, 5000);
 
@@ -95,11 +95,11 @@ it("repository replacement requires explicit map", async () => {
   const global = createReplica("global", local); fixtures.push(global);
   const repo = gitFixture(global.root, "replacement"); repo.rootCommit("first");
   const keyBefore = resolveRepositoryKey(global.db, repo.dir);
-  await mapRepository(global.db, { repoKey: keyBefore, path: repo.dir });
+  await mapLegacyRepositoryCheckout(global.db, { repoKey: keyBefore, path: repo.dir });
   renameSync(join(repo.dir, ".git"), join(repo.dir, "old-git"));
   repo.git(["init", "-q"]);
   expect(() => resolveRepositoryKey(global.db, repo.dir)).toThrow(/explicit map/i);
-  await mapRepository(global.db, { repoKey: keyBefore, path: repo.dir });
+  await mapLegacyRepositoryCheckout(global.db, { repoKey: keyBefore, path: repo.dir });
   expect(resolveRepositoryKey(global.db, repo.dir)).toBe(keyBefore);
 }, 5000);
 
@@ -129,12 +129,12 @@ it("linked worktrees retain distinct workspace IDs and share repo memory", async
   repo.git(["worktree", "add", "--quiet", "--detach", linked, commit]);
   const key = resolveRepositoryKey(global.db, repo.dir);
   expect(resolveRepositoryKey(global.db, linked)).toBe(key);
-  await mapRepository(global.db, { repoKey: key, path: repo.dir });
+  await mapLegacyRepositoryCheckout(global.db, { repoKey: key, path: repo.dir });
   const first = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", second = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
   await mapWorkspace(global.db, { repoKey: key, workspaceId: first, path: repo.dir });
   await mapWorkspace(global.db, { repoKey: key, workspaceId: second, path: linked });
   await expect(mapWorkspace(global.db, { repoKey: key, workspaceId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc", path: linked })).rejects.toThrow(/already mapped/i);
-  await expect(mapRepository(global.db, { repoKey: "different-repo", path: linked })).rejects.toThrow(/already mapped/i);
+  await expect(mapLegacyRepositoryCheckout(global.db, { repoKey: "different-repo", path: linked })).rejects.toThrow(/already mapped/i);
   await expect(resumePendingMappings(global.db)).resolves.toBeUndefined();
   expect(resolveWorkspace(global.db, key, first)).toBe(repo.dir);
   expect(resolveWorkspace(global.db, key, second)).toBe(linked);
@@ -152,7 +152,7 @@ it("mapped reads refuse a symlink to another store", async () => {
   const global = createReplica("global", local), other = createReplica("repo", remote);
   fixtures.push(global, other);
   const repo = gitFixture(global.root, "mapped"); repo.rootCommit("first");
-  await mapRepository(global.db, { repoKey: "fixture-repo", path: repo.dir });
+  await mapLegacyRepositoryCheckout(global.db, { repoKey: "fixture-repo", path: repo.dir });
   const directory = repoRoot(repo.dir)!;
   mkdirSync(directory, { recursive: true });
   symlinkSync(other.db.raw.name, join(directory, "repo.db"));
@@ -172,16 +172,16 @@ it("repeated map refreshes a changed root fingerprint without merging", async ()
   git(["update-ref", "refs/heads/first", root1]);
   const input = { repoKey: "fixture-repo", path: repo };
   const rootHash = (roots: string[]) => `root:${createHash("sha256").update(roots.sort().join("\n")).digest("hex")}`;
-  await mapRepository(global.db, input);
+  await mapLegacyRepositoryCheckout(global.db, input);
   expect(global.db.prepare("SELECT root_fingerprint FROM roam_repo_maps WHERE repo_key = ?").get(input.repoKey)).toEqual({ root_fingerprint: rootHash([root1]) });
   const redirect = mappingRedirect(global.db, `repo:${input.repoKey}`);
   const root2 = git(["commit-tree", tree], "second root\n");
   git(["update-ref", "refs/heads/second", root2]);
-  await mapRepository(global.db, input);
+  await mapLegacyRepositoryCheckout(global.db, input);
   expect(global.db.prepare("SELECT root_fingerprint FROM roam_repo_maps WHERE repo_key = ?").get(input.repoKey)).toEqual({ root_fingerprint: rootHash([root1, root2]) });
   expect(mappingRedirect(global.db, `repo:${input.repoKey}`)).toEqual(redirect);
   const changes = global.db.prepare("SELECT total_changes() AS n").get();
-  await mapRepository(global.db, input);
+  await mapLegacyRepositoryCheckout(global.db, input);
   expect(global.db.prepare("SELECT total_changes() AS n").get()).toEqual(changes);
 }, 5000);
 afterEach(() => { for (const fixture of fixtures.splice(0)) fixture.close(); });
@@ -858,6 +858,7 @@ it("repeated completed mapping is a no-op", async () => {
 const defaultGlobalRoot = paths.globalRoot;
 function locatorFixture() {
   const global = createReplica("global", local); fixtures.push(global);
+  claimMachineIdentity(global.root, local);
   paths.globalRoot = global.root;
   setGlobalDbPathForTests(global.db.raw.name);
   return global;
@@ -865,13 +866,10 @@ function locatorFixture() {
 afterEach(() => { paths.globalRoot = defaultGlobalRoot; setGlobalDbPathForTests(null); vi.restoreAllMocks(); });
 
 function nativeStore(file: string, scope: "repo" | "worktree") {
-  const db = openDbAt(file, scope);
-  db.prepare("UPDATE roam_meta SET machine_id=? WHERE id=1").run(local);
-  return db;
+  return openDbAt(file, scope);
 }
 
 it("links existing native files and rejects a conflicting writable locator", async () => {
-  const { ensureNativeStoreLinks } = await import("../roam/repo-map");
   const global = locatorFixture();
   const repo = gitFixture(global.root, "native");
   const commit = repo.rootCommit("first");
@@ -896,27 +894,27 @@ it("links existing native files and rejects a conflicting writable locator", asy
     const alternate = nativeStore(join(global.root, "alternate.db"), "repo");
     try { alternate.prepare("UPDATE roam_meta SET store_key=? WHERE id=1").run(a.repo); }
     finally { alternate.close(); }
-    await expect(mapRepository(global.db, { repoKey: a.repo.slice(5), dbFile: join(global.root, "alternate.db"), role: "hub" } as never))
+    await expect(mapRepository(global.db, { repoKey: a.repo.slice(5), dbFile: join(global.root, "alternate.db"), role: "hub" }))
       .rejects.toThrow(/different locator/);
     expect(roamStorePath(global.db, a.repo)).toBe(first.repoDbPath);
+    const read = openRoamStoreReadOnly(global.db, a.repo);
+    try { expect(read?.raw.name).toBe(first.repoDbPath); }
+    finally { read?.close(); }
   } finally { original.close(); }
 });
 
 it("refuses to publish native links on a box", async () => {
-  const { ensureNativeStoreLinks } = await import("../roam/repo-map");
   const global = locatorFixture(), repo = gitFixture(global.root, "native");
   const project = resolveProject(repo.dir, { mode: "read-only" });
   nativeStore(project.dbPath, "worktree").close();
   nativeStore(project.repoDbPath, "repo").close();
-  claimMachineIdentity(global.root, local);
   writeRoamMachineRole(global.db, { version: 1, role: "box", machineId: local, hubMachineId: remote });
   expect(() => ensureNativeStoreLinks(global.db, project, local)).toThrow(/box.*native/i);
-  await expect(mapRepository(global.db, { repoKey: "fixture-repo", dbFile: project.repoDbPath, role: "hub" } as never)).rejects.toThrow(/box.*native/i);
+  await expect(mapRepository(global.db, { repoKey: "fixture-repo", dbFile: project.repoDbPath, role: "hub" })).rejects.toThrow(/box.*native/i);
   expect(readStoreLink(global.db, "repo:fixture-repo")).toBeUndefined();
 });
 
 it("links only a private snapshot for an explicitly mapped box DB file", async () => {
-  const { ensurePrivateStoreLink } = await import("../roam/repo-map");
   const global = locatorFixture();
   const file = join(global.root, "approved.db"), key = "repo:explicit";
   const source = nativeStore(file, "repo");
@@ -924,13 +922,13 @@ it("links only a private snapshot for an explicitly mapped box DB file", async (
     source.exec("INSERT INTO memory(uuid,category,content,status,source,created_at) VALUES ('first','insight','snapshot row','active','user',1)");
     const streamId = source.prepare("SELECT stream_id FROM roam_meta").pluck().get();
     const input = { repoKey: "explicit", dbFile: file, role: "box" } as const;
-    await mapRepository(global.db, input as never);
+    await mapRepository(global.db, input);
     const link = verifyStoreLink(global.db, key);
     expect(link).toMatchObject({ file: replicaPath(global.db, key), storage: "private", streamId });
     expect(ensurePrivateStoreLink(global.db, key, local)).toEqual(link);
     expect(source.prepare("SELECT store_key FROM roam_meta").pluck().get()).toBeNull();
     source.exec("UPDATE memory SET content='after snapshot'");
-    await mapRepository(global.db, input as never);
+    await mapRepository(global.db, input);
     const read = openRoamStoreReadOnly(global.db, key);
     try { expect(read?.prepare("SELECT content FROM memory").pluck().all()).toEqual(["snapshot row"]); }
     finally { read?.close(); }
@@ -939,7 +937,6 @@ it("links only a private snapshot for an explicitly mapped box DB file", async (
 });
 
 it("reuses an existing private replica without changing its stream", async () => {
-  const { ensurePrivateStoreLink } = await import("../roam/repo-map");
   const global = locatorFixture();
   const replica = createReplica("repo", local); fixtures.push(replica);
   const key = "repo:fixture-repo", file = replicaPath(global.db, key);
@@ -947,16 +944,17 @@ it("reuses an existing private replica without changing its stream", async () =>
   await replica.db.raw.backup(file);
   const streamId = replica.db.prepare("SELECT stream_id FROM roam_meta").pluck().get();
   expect(ensurePrivateStoreLink(global.db, key, local)).toMatchObject({ file, streamId, storage: "private" });
+  expect(verifyStoreLink(global.db, key)).toMatchObject({ file, streamId, storage: "private" });
 });
 
 it("refuses a directory at the DB-file map boundary", async () => {
   const global = locatorFixture();
-  await expect(mapRepository(global.db, { repoKey: "explicit", dbFile: global.root, role: "hub" } as never))
+  await expect(mapRepository(global.db, { repoKey: "explicit", dbFile: global.root, role: "hub" }))
     .rejects.toThrow("Pass a repo DB file: spider roam repo map <repo-key> <local-store>.");
 });
 
 
-it("recovers a private snapshot whose locator publication failed", async () => {
+it.each(["startup recovery", "an explicit retry"] as const)("recovers a private snapshot whose locator publication failed via %s", async recovery => {
   const global = locatorFixture();
   const file = join(global.root, "approved.db"), key = "repo:explicit";
   const source = nativeStore(file, "repo");
@@ -967,14 +965,88 @@ it("recovers a private snapshot whose locator publication failed", async () => {
     return prepare(sql);
   });
   try {
-    await expect(mapRepository(global.db, { repoKey: "explicit", dbFile: file, role: "box" } as never))
+    await expect(mapRepository(global.db, { repoKey: "explicit", dbFile: file, role: "box" }))
       .rejects.toThrow("publication interrupted");
   } finally { fail.mockRestore(); }
   expect(readStoreLink(global.db, key)).toBeUndefined();
+  expect(() => openRoamStoreReadOnly(global.db, key)).toThrow(/pending private store snapshot/i);
   // The intent names the verified private snapshot, not an instruction to
   // take a second snapshot from a path which might now name different bytes.
   renameSync(file, file + ".original");
-  await resumePendingMappings(global.db);
+  if (recovery === "startup recovery") await resumePendingMappings(global.db);
+  else await mapRepository(global.db, { repoKey: "explicit", dbFile: file, role: "box" });
   expect(verifyStoreLink(global.db, key)).toMatchObject({ file: replicaPath(global.db, key), storage: "private" });
   expect(localEntries(global.db, "mapping-intent")).toHaveLength(0);
+});
+
+
+it("keeps established checkout-map keys that have not assigned the DBs yet", () => {
+  const global = locatorFixture(), repo = gitFixture(global.root, "mapped");
+  const project = resolveProject(repo.dir, { mode: "read-only" });
+  const repoKey = "fixture-existing", workspaceId = "fixture-worktree";
+  global.db.prepare("INSERT INTO roam_repo_maps(repo_key,path) VALUES (?,?)").run(repoKey, repo.dir);
+  global.db.prepare("INSERT INTO roam_workspace_maps(repo_key,workspace_id,path) VALUES (?,?,?)").run(repoKey, workspaceId, repo.dir);
+  nativeStore(project.dbPath, "worktree").close();
+  nativeStore(project.repoDbPath, "repo").close();
+  expect(ensureNativeStoreLinks(global.db, project, local)).toEqual({ repo: "repo:fixture-existing", worktree: "worktree:fixture-existing:fixture-worktree" });
+});
+
+
+it("does not assign a repo key to a worktree DB file", async () => {
+  const global = locatorFixture(), file = join(global.root, "worktree.db");
+  const store = nativeStore(file, "worktree");
+  try {
+    await expect(mapRepository(global.db, { repoKey: "explicit", dbFile: file, role: "hub" })).rejects.toThrow(/memory/);
+    expect(store.prepare("SELECT store_key FROM roam_meta").pluck().get()).toBeNull();
+  } finally { store.close(); }
+});
+
+it("does not snapshot an external repo store while it is capturing", async () => {
+  const global = locatorFixture(), file = join(global.root, "approved.db"), key = "repo:explicit";
+  const store = nativeStore(file, "repo");
+  try {
+    store.prepare("UPDATE roam_meta SET store_key=?,capture_enabled=1").run(key);
+    await expect(mapRepository(global.db, { repoKey: "explicit", dbFile: file, role: "box" })).rejects.toThrow(/stop roaming capture/i);
+    expect(readStoreLink(global.db, key)).toBeUndefined();
+    expect(existsSync(replicaPath(global.db, key))).toBe(false);
+  } finally { store.close(); }
+});
+
+
+it("does not assign a key at another store's private path", async () => {
+  const global = locatorFixture(), key = "repo:explicit", file = replicaPath(global.db, "repo:different");
+  const store = openDbAt(file, "repo", { allowRoamStoreCreation: true });
+  try {
+    await expect(mapRepository(global.db, { repoKey: "explicit", dbFile: file, role: "hub" })).rejects.toThrow();
+    expect(store.prepare("SELECT store_key FROM roam_meta").pluck().get()).toBeNull();
+    expect(readStoreLink(global.db, key)).toBeUndefined();
+  } finally { store.close(); }
+});
+
+
+it.each(["original", "replaced"] as const)("keeps the legacy fence's proof of the %s destination", async mode => {
+  const global = locatorFixture(), replica = createReplica("repo", local); fixtures.push(replica);
+  const key = "repo:fixture-repo", checkout = join(global.root, "checkout"), file = join(checkout, ".spider", "repo.db");
+  const native = nativeStore(file, "repo");
+  try { native.prepare("UPDATE roam_meta SET store_key=?").run(key); }
+  finally { native.close(); }
+  const { dev, ino } = statSync(file, { bigint: true });
+  fenceReplicaForMapping(replica.db, key, { file, device: String(dev), inode: String(ino), clearOnCancel: false });
+  const privateFile = replicaPath(global.db, key);
+  mkdirSync(dirname(privateFile), { recursive: true, mode: 0o700 });
+  await replica.db.raw.backup(privateFile);
+  global.db.prepare("INSERT INTO roam_repo_maps(repo_key,path) VALUES (?,?)").run("fixture-repo", checkout);
+  writeLocal(global.db, "mapping-redirect", key, file);
+  if (mode === "replaced") {
+    renameSync(file, file + ".original");
+    copyFileSync(file + ".original", file);
+  }
+  const mapped = mapRepository(global.db, { repoKey: "fixture-repo", dbFile: file, role: "hub" });
+  if (mode === "original") {
+    await mapped;
+    expect(verifyStoreLink(global.db, key)).toMatchObject({ file, storage: "native", dev: String(dev), ino: String(ino) });
+  } else {
+    await expect(mapped).rejects.toThrow(/mapping fence target/i);
+    expect(readStoreLink(global.db, key)).toBeUndefined();
+  }
 });

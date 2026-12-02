@@ -57,7 +57,7 @@ it("session search through spider reads history without registration writes", as
   setGlobalDbPathForTests(global.db.raw.name);
   const key = "worktree:fixture-repo:fixture-workspace" as const;
   mkdirSync(join(global.root, "roam", "stores"), { recursive: true, mode: 0o700 });
-  const source = openDbAt(replicaPath(global.db, key), "worktree");
+  const source = openDbAt(replicaPath(global.db, key), "worktree", { allowRoamStoreCreation: true });
   const local = join(global.root, "local");
   mkdirSync(local);
   execFileSync("git", ["init", "-q", local]);

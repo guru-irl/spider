@@ -27,7 +27,7 @@ function setup() {
   fixtures.push(global, local, repo);
   setGlobalDbPathForTests(global.db.raw.name);
   mkdirSync(join(global.root, "roam", "stores"), { recursive: true, mode: 0o700 });
-  const remote = openDbAt(replicaPath(global.db, key), "worktree");
+  const remote = openDbAt(replicaPath(global.db, key), "worktree", { allowRoamStoreCreation: true });
   remote.prepare("UPDATE roam_meta SET store_key = ? WHERE id = 1").run(key);
   for (const id of ["selected", "other"]) {
     remote.prepare("INSERT INTO sessions(id,name,summary,started_at) VALUES (?, ?, ?, 1)").run(id, `needle ${id}`, `summary ${id}`);

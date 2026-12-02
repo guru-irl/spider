@@ -2,13 +2,14 @@
 // Copyright (c) 2026 Gurupungav Narayanan
 import { copyFile, mkdir, readFile, readdir, rename, unlink, writeFile } from 'node:fs/promises';
 import { lstatSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { createConnection } from 'node:net';
-import { openDb, openDbReadOnly, migrate, type Db } from '@spider/db-core';
-import { readLocal, writeLocal } from '@spider/db-core/roam/local-state';
-import { mapWorkspace, resolveRepositoryKey } from '@spider/db-core/roam/repo-map';
+import { openDb, openDbReadOnly, migrate, resolveProjectReadOnlyIn, type Db } from '@spider/db-core';
+import { ensureNativeStoreLinks, ensurePrivateStoreLink } from '@spider/db-core/roam/repo-map';
+import { readFolderAssociation } from '@spider/db-core/roam/store-links';
+import { associatePrivateFixtureFolder } from './roam-destination.js';
 import type { StoreKey } from '@spider/db-core/roam/types';
 import { readSessionHeader } from '@spider/herdr/sessions/launcher';
 import { seedNewParticipant } from '../../../roam/src/session-control.js';
@@ -83,7 +84,18 @@ export async function launchMachinePi(suite: Suite, machine: Machine, cwd: strin
   if (resumeSessionId) {
     const stat = lstatSync(file);
     if (!stat.isFile() || stat.isSymbolicLink()) throw new HarnessError('unsafe-session', 'resume transcript is not an owned regular file');
-  } else await writeFile(file, JSON.stringify({ type: 'session', version: 3, id: sessionId, cwd }) + '\n', { mode: 0o600, flag: 'wx' });
+  } else {
+    if (machine.config.role === 'box') {
+      const catalog = openDb(join(machine.global, 'spider.db'), { fileMustExist: true });
+      try {
+        if (!readFolderAssociation(catalog, cwd)) {
+          const repo = randomUUID();
+          associatePrivateFixtureFolder(catalog, machine.id, cwd, [`worktree:${repo}:${randomUUID()}`, `repo:${repo}`]);
+        }
+      } finally { catalog.close(); }
+    }
+    await writeFile(file, JSON.stringify({ type: 'session', version: 3, id: sessionId, cwd }) + '\n', { mode: 0o600, flag: 'wx' });
+  }
   const cores = { ...suite.cores, local: { ...suite.cores.local, coreId: machine.core.coreId },
     hc: (argv: readonly string[], _side?: 'local' | 'dest', options?: { cwd?: string; input?: string }) =>
       runHc(suite.cores!.wrapper, argv, machine.core.env, options) };
@@ -102,21 +114,18 @@ export async function resumeFederation(network: Network): Promise<void> {
 }
 
 async function captureSession(suite: Suite, machine: Machine, global: Db, id: string, file: string, cwd: string): Promise<StoreKey> {
-  const db = openDb(suite.ownPath(join(cwd, '.spider', 'project.db')), { fileMustExist: true });
+  const project = resolveProjectReadOnlyIn(global, cwd);
+  const db = openDb(suite.ownPath(project.dbPath), { fileMustExist: true });
   try {
     const row = db.prepare('SELECT origin_machine FROM sessions WHERE id=?').get(id) as { origin_machine: string } | undefined;
     if (row?.origin_machine !== machine.id) throw new HarnessError('isolation-unproved', 'captured session is not native to its owned machine');
-    let key = (db.prepare('SELECT store_key FROM roam_meta WHERE id=1').get() as { store_key: StoreKey | null }).store_key;
-    if (!key) {
-      const repoKey = resolveRepositoryKey(global, cwd);
-      let workspaceId = readLocal<string>(db, 'workspace', 'id');
-      if (!workspaceId) {
-        workspaceId = randomUUID();
-        db.raw.transaction(() => writeLocal(db, 'workspace', 'id', workspaceId)).immediate();
-      }
-      await mapWorkspace(global, { repoKey, workspaceId, path: cwd });
-      key = `worktree:${repoKey}:${workspaceId}`;
+    if (project.storage === 'native' && !project.storeKeys) {
+      await mkdir(dirname(suite.ownPath(project.repoDbPath)), { recursive: true, mode: 0o700 });
+      const repo = openDb(project.repoDbPath);
+      try { migrate(repo, 'repo', { machineId: machine.id, globalRoot: machine.global }); }
+      finally { repo.close(); }
     }
+    const key = project.storeKeys?.worktree ?? ensureNativeStoreLinks(global, project, machine.id).worktree;
     if (!global.prepare('SELECT 1 FROM session_homes WHERE session_id=?').get(id)) {
       seedNewParticipant({ globalDb: global, machineId: machine.id, sessionId: id, file, cwd,
         stores: [{ key, db }], limit: machine.config.limits.targetBatchBytes });
@@ -141,17 +150,9 @@ export async function syncOrigins(suite: Suite, network: Network): Promise<void>
         keys.set(key, i);
       }
     }
-    for (const key of keys.keys()) {
-      const separator = key.lastIndexOf(':');
-      const repoKey = key.slice('worktree:'.length, separator), workspaceId = key.slice(separator + 1);
+    for (const [key, source] of keys) {
       for (const [i, machine] of network.machines.entries()) {
-        if (globals[i].prepare('SELECT 1 FROM roam_workspace_maps WHERE repo_key=? AND workspace_id=?').get(repoKey, workspaceId)) continue;
-        const path = suite.ownPath(join(machine.global, 'origin-workspaces', workspaceId));
-        await mkdir(path, { recursive: true, mode: 0o700 });
-        const db = openDb(suite.ownPath(join(path, '.spider', 'project.db')));
-        try { migrate(db, 'worktree', { machineId: machine.id, globalRoot: machine.global }); }
-        finally { db.close(); }
-        await mapWorkspace(globals[i], { repoKey, workspaceId, path });
+        if (i !== source) ensurePrivateStoreLink(globals[i], key, machine.id);
       }
     }
     const transfer = async (from: number, to: number, key: StoreKey): Promise<void> => {

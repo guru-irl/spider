@@ -404,7 +404,7 @@ describe('runner boundary and report', () => {
     });
     // R04 is an explicit restart check; R12 remains available by ID.
     // R19 is selectable in headless but excluded from the broad profile.
-    expect(config.stories).toEqual(['R18', 'R10', 'R11', 'R19', 'R24']);
+    expect(config.stories).toEqual(['R18', 'R18-return', 'R10', 'R11', 'R19', 'R24']);
     expect(new Set(config.stories).size).toBe(config.stories.length);
     // @ts-ignore Vite provides import.meta.glob during test transformation.
     const definitions = await discoverScenarios(import.meta.glob('./*.test.ts'));
@@ -470,7 +470,7 @@ describe('runner boundary and report', () => {
     expect(parseOptions(['--tier', 'headless', '--story', 'R10'], {}).ids).toEqual(['R10']);
     expect(profileIds.headless).toContain('R10');
     expect(profileIds.ci).not.toContain('R10');
-    expect(parseOptions(['--tier', 'headless', '--task', 'roam'], {}).ids).toEqual(['R04', 'R10', 'R11', 'R12', 'R13', 'R14', 'R18']);
+    expect(parseOptions(['--tier', 'headless', '--task', 'roam'], {}).ids).toEqual(['R04', 'R10', 'R11', 'R12', 'R13', 'R14', 'R18', 'R18-return']);
     expect(() => parseOptions(['--tier', 'app', '--task', 'roam'], { SPIDER_HERDR_APP_TESTS: '1', SPIDER_HERDR_TEST_DISPLAY_UUID: 'fixture' })).toThrow(/no stories/);
     expect(() => parseOptions(['--tier', 'ci', '--task', 'roam'], {})).toThrow(/no stories/);
     const matrix = buildMatrix('ci', profileIds.ci, []);
@@ -482,11 +482,13 @@ describe('runner boundary and report', () => {
   it('discovers relocation and admission stories as serial headless work with explicit results', async () => {
     // @ts-ignore Vite provides import.meta.glob during test transformation.
     const definitions = await discoverScenarios(import.meta.glob('./*.test.ts'));
-    const ids = ['R10', 'R18'];
+    const ids = ['R10', 'R18', 'R18-return'];
     const selected = selectScenarios(definitions, parseOptions(['--tier', 'headless', '--story', ids.join(',')], {}));
-    expect(selected.map((definition: { id: string }) => definition.id)).toEqual(ids);
-    expect(selected.find((definition: { id: string }) => definition.id === 'R10').title).toBe('copied v0 away home refuses ordinary work');
-    expect(selected.find((definition: { id: string }) => definition.id === 'R18').title).toBe('ordinary session relocates to a fixture machine and back');
+    expect(selected.map(({ id, title }: { id: string; title: string }) => [id, title])).toEqual([
+      ['R10', 'copied v0 away home refuses ordinary work'],
+      ['R18', 'packaged Pi moves its transcript and context without its workspace'],
+      ['R18-return', 'packaged Pi returns on the first request after arrival'],
+    ]);
     for (const id of ids) {
       expect(profileIds.headless).toContain(id);
       expect(profileIds.ci).not.toContain(id);
@@ -606,12 +608,13 @@ describe('runner boundary and report', () => {
     ]);
     const linkStories = ['R24', 'R24-homed', 'R24-policy', 'R24-old-box', 'R24-old-hub',
       'R24-fence', 'R24-origin', 'R24-route', 'R24-latency'];
-    expect(matrix).toHaveLength(76 + linkStories.length);
+    expect(matrix).toHaveLength(77 + linkStories.length);
     for (const id of linkStories) {
       expect(matrix.find((row: { id: string }) => row.id === id)).toMatchObject({ result: 'not exercised' });
     }
     expect(matrix.find((x: { id: string }) => x.id === 'R14').result).toBe('not exercised');
     expect(matrix.find((x: { id: string }) => x.id === 'R18').result).toBe('not exercised');
+    expect(matrix.find((x: { id: string }) => x.id === 'R18-return').result).toBe('not exercised');
     expect(matrix.find((x: { id: string }) => x.id === 'R20').result).toBe('not exercised');
     expect(matrix.find((x: { id: string }) => x.id === 'R22').result).toBe('not exercised');
     expect(matrix.find((x: { id: string }) => x.id === 'R23').result).toBe('not exercised');

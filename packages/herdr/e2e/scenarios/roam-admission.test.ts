@@ -2,22 +2,23 @@
 // Copyright (c) 2026 Gurupungav Narayanan
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { copyFile, mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, readdir, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { expect } from 'vitest';
 import { migrate, openDb } from '@spider/db-core';
 import { createExportPolicy } from '@spider/db-core/roam/event-policy';
 import { exportBatch } from '@spider/db-core/roam/export';
 import { writeLocal } from '@spider/db-core/roam/local-state';
-import { mapWorkspace } from '@spider/db-core/roam/repo-map';
 import { seedSession } from '@spider/db-core/roam/seed';
 import { DEFAULT_LIMITS } from '@spider/roam/contracts';
 import { createHomeStore } from '@spider/roam/relocate/home';
-import type { RelocateId, RunningHome, SessionId, SessionPlacement } from '@spider/roam/relocate/types';
+import type { RelocateId, RunningHome, SessionId, PlacementV1 } from '@spider/roam/relocate/types';
 import { readLocalIdentity } from '@spider/roam/runtime';
 import { createStorePort } from '@spider/roam/stores';
 import { inspectIdLock } from '../../src/sessions/id-lock.js';
 import { createSessionLeases } from '../../src/sessions/lease.js';
+import { associatePrivateFixtureFolder, type FixtureStores } from '../fixtures/roam-destination.js';
+import { assertPiProjectStore } from '../fixtures/relocate-assertions.js';
 import { mark, text } from '../fixtures/child-scripts.js';
 import { registerScenarios, storyId, type ScenarioDefinition } from '../harness/scenario.js';
 import type { Suite } from '../harness/suite.js';
@@ -32,7 +33,10 @@ const WORKTREE = `worktree:${REPO}:${WORKSPACE}` as const;
 async function copiedFile(suite: Suite): Promise<void> {
   const hub = suite.directories.SPIDER_GLOBAL_ROOT, hubAgent = suite.directories.PI_CODING_AGENT_DIR;
   const box = suite.ownPath(join(suite.root, 'bg')), boxAgent = suite.ownPath(join(suite.root, 'ba'));
-  const hubCwd = await suite.project('copy'), boxCwd = await suite.project('owner');
+  const logicalPath = ['src', 'copy'] as const;
+  const hubCwd = await suite.projectInHome(suite.env.HOME, logicalPath);
+  const boxCwd = suite.ownPath(join(suite.cores!.dest.env.HOME, ...logicalPath));
+  await mkdir(boxCwd, { mode: 0o700, recursive: true });
   const sessionId = randomUUID() as SessionId, moveId = `v0-${randomUUID()}` as RelocateId;
   for (const agent of [hubAgent, boxAgent]) await mkdir(join(agent, 'sessions'), { recursive: true, mode: 0o700 });
   for (const name of ['settings.json', 'models.json']) await copyFile(join(hubAgent, name), join(boxAgent, name));
@@ -60,7 +64,7 @@ async function copiedFile(suite: Suite): Promise<void> {
   const hubDb = openDb(join(hub, 'spider.db'));
   let away: RunningHome;
   // Exercise the real home commit and away fence. The story starts after the
-  // workspace transfer; the box is given the resulting local replica.
+  // home commit; the box receives the worktree batch into its linked store.
   try {
     const homes = createHomeStore({ db: hubDb, hubMachineId: HUB, localMachineId: HUB });
     const original = await homes.initialize(sessionId, HUB);
@@ -70,8 +74,11 @@ async function copiedFile(suite: Suite): Promise<void> {
     expect(await homes.compareAndSwap(moving, away)).toEqual({ kind: 'applied', home: away });
   } finally { hubDb.close(); }
   const boxDb = openDb(join(box, 'spider.db'));
+  const placement: PlacementV1 = { version: 1, sessionId, machineId: BOX, historyMachine: HUB, logicalPath,
+    cwd: boxCwd, file, stores: [WORKTREE, `repo:${REPO}`], nativeOrigin: null };
+  let stores: FixtureStores;
   try {
-    // The box receives the worktree batch, then maps the replica into its checkout.
+    stores = associatePrivateFixtureFolder(boxDb, BOX, boxCwd, placement.stores);
     const source = openDb(hubProject);
     try {
       migrate(source, 'worktree', { machineId: HUB, globalRoot: hub });
@@ -81,16 +88,13 @@ async function copiedFile(suite: Suite): Promise<void> {
       const batch = await exportBatch(source, { after: 0, targetBytes: DEFAULT_LIMITS.targetBatchBytes, batchId: randomUUID() },
         createExportPolicy((_file, machineId) => ({ machineId, reference: 'unavailable' })));
       try {
-        const incoming = createStorePort(readLocalIdentity(box), boxDb, { unmappedWorktree: WORKTREE });
+        const incoming = createStorePort(readLocalIdentity(box), boxDb);
         try { await incoming.accept(WORKTREE, batch); }
         finally { incoming.close(); }
       } finally { await unlink(batch.file); }
     } finally { source.close(); }
-    await mapWorkspace(boxDb, { repoKey: REPO, workspaceId: WORKSPACE, path: boxCwd });
     boxDb.prepare('INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at,state,destination) VALUES (?,?,?,?,?,?,?)')
       .run(sessionId, BOX, away.epoch, moveId, away.updatedAt, away.state, away.destination);
-    const placement: SessionPlacement = { sessionId, machineId: BOX, historyMachine: HUB, repoKey: REPO,
-      workspaceId: WORKSPACE, repository: boxCwd, cwd: boxCwd, file, stores: ['global', WORKTREE] };
     writeLocal(boxDb, 'relocate-managed', sessionId, placement);
   } finally { boxDb.close(); }
 
@@ -101,6 +105,8 @@ async function copiedFile(suite: Suite): Promise<void> {
     const lock = (root: string) => inspectIdLock(join(root, 'herdr'), sessionId);
     await waitFor('the v0 box owner claims the session ID', () => lock(box), row => row?.identity.pid === owner.pid, deadline(30_000));
     expect(await owner.prompt(mark('probe'))).toMatchObject({ type: 'agent_settled' });
+    await assertPiProjectStore(owner.pid, stores.project);
+    expect(await readdir(boxCwd)).toEqual([]);
     expect((await createSessionLeases(join(box, 'herdr')).get(file))?.pid).toBe(owner.pid);
     const copied = join(hubAgent, 'sessions', 'copied.jsonl');
     await copyFile(file, copied);

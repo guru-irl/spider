@@ -1,15 +1,27 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { makeContentDb } from "./helpers/tmpdb";
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { openDbAt, paths, type Db } from "@spider/db-core";
 import { seedConversation } from "./helpers/conversations";
 import { ContentStore } from "../content-store";
 import { conversationHits, readAround } from "../conversations/search";
 import { unifiedSearch } from "../search";
 import { runSearch, runSessionSearch } from "../actions/search";
 
-let fixture: ReturnType<typeof makeContentDb>;
+let fixture: { db: Db; repoDb: Db };
 const date = "2026-10-02T17:27:00.000Z";
 function setup(count = 5, sessionId = "session-alpha") {
-  fixture = makeContentDb();
+  const dir = mkdtempSync(join(paths.scratch("worktree", process.cwd()), "conversation-search-"));
+  let db: Db | undefined;
+  let repoDb: Db | undefined;
+  onTestFinished(() => {
+    db?.close();
+    repoDb?.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  db = openDbAt(join(dir, "worktree.db"), "worktree");
+  repoDb = openDbAt(join(dir, "repo.db"), "repo");
+  fixture = { db, repoDb };
   seedConversation(fixture.repoDb, {
     sessionId, startedAt: date, name: "Fix CI",
     messages: Array.from({ length: count }, (_, i) => ({
@@ -20,7 +32,7 @@ function setup(count = 5, sessionId = "session-alpha") {
 }
 function actionCtx() { return { db: fixture.db, repoDb: fixture.repoDb, cwd: "." }; }
 function lines(text: string) { return text.split("\n").slice(1); }
-afterEach(() => { vi.unstubAllEnvs(); fixture?.cleanup(); });
+afterEach(() => vi.unstubAllEnvs());
 
 describe("conversation search", () => {
   it("caps conversation hits at three in a default search", async () => {
@@ -76,6 +88,87 @@ describe("conversation search", () => {
     expect(hits[0].snippet).toContain("needle elsewhere");
   });
 
+  describe("bounded ranking", () => {
+    function seed(sessionId: string, texts: string[]) {
+      seedConversation(fixture.repoDb, { sessionId, startedAt: date, messages: texts.map((text, i) => ({
+        entryAt: date, entryId: `${sessionId}-${i}`, part: 0, kind: "user", text,
+      })) });
+    }
+    function hits(query: string, cap: number, sessionId?: string) {
+      const opts = { query, cap, sessionId, limit: 3 };
+      return conversationHits(fixture.repoDb, opts).map(hit => hit.snippet);
+    }
+
+    it("keeps BM25 order at the cap, including tied rows", () => {
+      setup(0);
+      seed("target", ["cobalt filler", "cobalt cobalt", "cobalt suffix", "violet"]);
+      expect(hits("cobalt violet", 4)).toEqual(["violet", "cobalt cobalt", "cobalt filler"]);
+    });
+
+    it.each([undefined, "target"])("puts the newest all-word hits before any-word hits (session %s)", sessionId => {
+      setup(0);
+      seed("target", ["cobalt violet early", "cobalt violet later", "violet newer", "cobalt latest"]);
+      seed("other", ["cobalt violet elsewhere"]);
+      expect(hits("cobalt violet missing", 3, sessionId)).toEqual(sessionId
+        ? ["cobalt violet later", "cobalt violet early", "cobalt latest"]
+        : ["cobalt violet elsewhere", "cobalt violet later", "cobalt violet early"]);
+    });
+
+    it("finds all-word session hits in older spans after collecting enough newer any-word hits", () => {
+      setup(0);
+      seed("target", ["cobalt violet old"]);
+      seed("other", [...Array<string>(9).fill("cobalt violet elsewhere"), "cobalt earlier", "cobalt newer", "violet latest"]);
+      fixture.repoDb.prepare("UPDATE conversation_messages SET session_id = ? WHERE entry_id IN (?, ?, ?)")
+        .run("target", "other-9", "other-10", "other-11");
+      expect(hits("cobalt violet", 7, "target")).toEqual(["cobalt violet old", "violet latest", "cobalt newer"]);
+    });
+
+    it("fills with recent matches when the only all-word hit is outside the search window", () => {
+      setup(0);
+      seed("target", ["cobalt violet old", "cobalt first", "violet first", "cobalt earlier", "violet earlier", "cobalt new", "violet latest"]);
+      expect(hits("cobalt violet", 2)).toEqual(["violet latest", "cobalt new", "violet earlier"]);
+    });
+
+    it("ranks the shorter rare-phrase hit first even without the common word", () => {
+      setup(0);
+      seed("target", ["ship parcel", "cobalt shipping parcel", "parcel shipping", "cobalt earlier", "cobalt latest"]);
+      expect(hits("cobalt ship,parcel", 2)).toEqual(["ship parcel", "cobalt shipping parcel", "cobalt latest"]);
+    });
+
+    it.each([undefined, "target"])("ranks only the selective phrase, then fills without duplicates (session %s)", sessionId => {
+      setup(0);
+      seed("target", ["amber older", "azure amber", "cobalt newer", "azure amber cobalt"]);
+      seed("other", ["amber cobalt elsewhere"]);
+      expect(hits("azure amber cobalt", 2, sessionId)).toEqual([
+        "azure amber", "azure amber cobalt", sessionId ? "cobalt newer" : "amber cobalt elsewhere",
+      ]);
+    });
+
+    it("fills from phrases whose counts would exceed the cap in total", () => {
+      setup(0);
+      seed("target", ["cobalt", "cobalt again", "violet"]);
+      expect(hits("cobalt violet", 2)).toEqual(["violet", "cobalt again", "cobalt"]);
+    });
+
+    it("filters BM25 hits to the session before taking the limit", () => {
+      setup(0);
+      seed("other", ["violet violet", "violet violet", "violet violet"]);
+      seed("target", ["violet filler", "violet violet"]);
+      expect(hits("violet", 5, "target")).toEqual(["violet violet", "violet filler"]);
+    });
+
+    it("returns the newest matching rows from only the requested session", () => {
+      setup(0);
+      seed("target", ["violet violet", "violet earlier"]);
+      seed("other", [...Array<string>(8).fill("violet elsewhere"), "violet latest", "violet newest"]);
+      // Make the session's last message land after a gap of unrelated rows.
+      fixture.repoDb.prepare("UPDATE conversation_messages SET session_id = ? WHERE text = ?")
+        .run("target", "violet latest");
+      expect(hits("violet", 2, "target")).toEqual(["violet latest", "violet earlier", "violet violet"]);
+      expect(hits("violet", 2, "missing")).toEqual([]);
+    });
+  });
+
   it("titles a hit with the name, local time and speaker", () => {
     vi.stubEnv("TZ", "America/Los_Angeles");
     setup(1);
@@ -120,7 +213,7 @@ describe("conversation search", () => {
     seedConversation(fixture.repoDb, { sessionId: "stopwords", startedAt: date, messages: [
       { entryAt: date, entryId: "stopwords", part: 0, kind: "user", text: "the and for" },
     ] });
-    for (const query of ['" AND OR NOT * "', "the and for", "the, for.", "' * '"]) expect(conversationHits(fixture.repoDb, { query, limit: 10 })).toEqual([]);
+    for (const query of ["", '" AND OR NOT * "', "the and for", "the, for.", "' * '"]) expect(conversationHits(fixture.repoDb, { query, limit: 10 })).toEqual([]);
     expect(conversationHits(fixture.db, { query: "needle", limit: 10 })).toEqual([]);
   });
 

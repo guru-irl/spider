@@ -182,7 +182,7 @@ Spider stores text from top-level user and assistant messages, short tool call l
 
 Rows live in the repository's spider database and are included in database backups. Spider updates them at compaction and catches up shortly after a session starts. A session belongs to the repository when pi started in the top folder of the repository or one of its worktrees, including worktrees that spider recorded before they were removed. Sessions started in a subfolder are not stored.
 
-A search without `kinds` includes up to 3 conversation hits, while `kinds: ["conversation"]` returns up to `limit` hits (10 by default and at most 100). Pass a hit ID as `around` to read nearby messages in the same session. `limit` sets the number of messages, 11 by default and at most 41. When `around` is set, the query is ignored.
+A search without `kinds` includes up to 3 conversation hits, while `kinds: ["conversation"]` returns up to `limit` hits (10 by default and at most 100). When some words are too common to rank, Spider ranks matches on the less common words first, then fills any open spots with the newest matches for the other words. If all the matching words are too common to rank, Spider looks for recent messages with all of them first, then fills from the newest messages with any of them. Pass a hit ID as `around` to read nearby messages in the same session. `limit` sets the number of messages, 11 by default and at most 41. When `around` is set, the query is ignored.
 
 The global-only `conversations.enabled` setting defaults to `true`. To turn it off, run `/spider config set conversations.enabled false --global`. When it is off, indexing and conversation hits stop, but stored rows remain and `around` can still read them. Roaming boxes do not receive copies yet.
 

@@ -1,9 +1,10 @@
+import type { LinkDelivery, LinkResult } from "../roam-link.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { once } from "node:events";
 import { startTestBroker, stopTestBroker, testBrokerEnv } from "../test-support.js";
 import { decodeRelayPoll, encodeRelayPoll, isRelayResult, type RelayPoll, type RelayResult, type RelaySubmit } from "../relay-protocol.js";
 import { IntercomClient } from "./client.js";
-import { createRelayLinks } from "./relay-links.js";
+import { createRelayLinks, outboxFits } from "./relay-links.js";
 import { listV0RelayLinks, pollV0RelayBroker, submitV0Relay } from "./roam-relay-client.js";
 import { requestV0Broker } from "./roam-v0-client.js";
 
@@ -357,5 +358,104 @@ describe.runIf(process.platform === "linux" && process.env.GITHUB_ACTIONS === "t
       await stopTestBroker(broker);
       await inFlight;
     }
+  });
+});
+
+
+const negotiatedHeader = { hubId: relay.machineId, machineId: origin.machineId, generation: "new-1", brokerInstanceId: "broker-1" };
+const newOffer = (id: string, generation = "new-1"): LinkDelivery => ({ kind: "deliver", delivery: "send", generation,
+  operationId: id, toMachineId: relay.machineId,
+  from: { machineId: origin.machineId, scopeId: null, sessionId: "sender", endpointEpoch: "e", pin: { kind: "resident" } },
+  target: { machineId: relay.machineId, scopeId: null, sessionId: "recipient", endpointEpoch: "e", pin: { kind: "resident" } },
+  message: { id: `m-${id}`, timestamp: 1, text: "hello" } });
+const newResult = (id: string): Extract<LinkResult, { for: "deliver" }> => ({ kind: "result", machineId: relay.machineId, generation: "new-1", operationId: id,
+  for: "deliver", outcome: { kind: "socket_delivered", id: `m-${id}` } });
+
+function negotiated() {
+  const links = fixture();
+  let count = 0;
+  return { links,
+    hold: (generation = "new-1", recheck = async (_offer: LinkDelivery) => true) => links.pollLink({ ...negotiatedHeader,
+      generation, pollId: `p-${++count}`, holdMs: 20_000 }, { recheck: offer => recheck(offer as LinkDelivery) }),
+    result: (result: LinkResult, header = negotiatedHeader) => links.pollLink({ ...header,
+      pollId: `p-${++count}`, holdMs: 0, result }, { recheck: async () => true }),
+    send: (id: string, until = 5000) => links.submitLink(relay.machineId, newOffer(id), until),
+  };
+}
+
+describe("negotiated box outbox", () => {
+  it("includes the final encoded byte at 4 MiB and rejects one byte more", () => {
+    // Valid deliveries reserve label space, so their 16 slots fill before this byte boundary.
+    expect(outboxFits(4 * 1024 * 1024 - 262_144, 262_144, 15)).toBe(true);
+    expect(outboxFits(4 * 1024 * 1024 - 262_143, 262_144, 15)).toBe(false);
+  });
+
+  it("sixteen slots include handed-off work, even after the caller times out", async () => {
+    const { links, hold, send, result } = negotiated();
+    const held = hold(), picked = send("picked", 500);
+    expect((await held).submissions).toEqual([newOffer("picked")]);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(await picked).toMatchObject({ outcome: { kind: "unknown", id: "m-picked" } });
+    const waiting = Array.from({ length: 15 }, (_, i) => send(`wait-${i}`));
+    const overflow = send("overflow");
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(await overflow).toMatchObject({ outcome: { kind: "refused", id: "m-overflow", code: "outbox-full" } });
+    expect((await result(newResult("picked"))).submissions).toEqual([]);
+    links.close();
+    await Promise.all(waiting);
+  });
+
+  it("rechecks before pickup, wakes immediately, and does not replay uncertain work", async () => {
+    const { links, hold, send, result } = negotiated();
+    expect(await send("not-up")).toMatchObject({ outcome: { code: "relay-stopping" } });
+    const polls = [hold("new-1", async offer => offer.operationId !== "changed")];
+    let changed: unknown;
+    const rejected = send("changed").then(result => { changed = result; });
+    const picked = send("picked");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(changed).toMatchObject({ outcome: { code: "changed" } });
+    await rejected;
+    const sentIds = (await polls[0]).submissions.map(offer => offer.operationId);
+    expect(Date.now()).toBe(0);
+    expect((await result({ ...newResult("picked"), outcome: { kind: "socket_delivered", id: "another" } })).submissions).toEqual([]);
+    links.retire("new-1");
+    expect(await picked).toMatchObject({ outcome: { kind: "unknown", id: "m-picked" } });
+    const reopened = hold("new-2");
+    expect((await result(newResult("picked"))).ok).toBe(false);
+    await vi.advanceTimersByTimeAsync(20_000);
+    sentIds.push(...(await reopened).submissions.map(offer => offer.operationId));
+    expect(sentIds).toEqual(["picked"]);
+    links.close();
+  });
+
+  it("expires at the shorter caller deadline while pickup is rechecking the registration", async () => {
+    const { links, hold, send } = negotiated();
+    let release!: () => void;
+    const held = hold("new-1", () => new Promise(resolve => { release = () => resolve(true); }));
+    let outcome: unknown;
+    const short = send("short", 100).then(result => { outcome = result; });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(outcome).toMatchObject({ outcome: { code: "handoff-expired", id: "m-short" } });
+    await short;
+    release();
+    await vi.advanceTimersByTimeAsync(19_900);
+    expect((await held).submissions).toEqual([]);
+    links.close();
+  });
+
+  it("settles a correlated result without using or disturbing the held lane", async () => {
+    const { links, hold, send, result } = negotiated();
+    const first = hold();
+    const picked = send("one");
+    await first;
+    const next = hold();
+    const r = newResult("one");
+    expect((await result(r)).submissions).toEqual([]);
+    expect(await picked).toEqual(r);
+    const second = send("two");
+    expect((await next).submissions).toEqual([newOffer("two")]);
+    expect(Date.now()).toBe(0);
+    links.close();
+    await second;
   });
 });

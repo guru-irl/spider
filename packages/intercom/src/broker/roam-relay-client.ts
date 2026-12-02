@@ -1,3 +1,5 @@
+import { decodeBoxToHubLinkOperation, decodeHubToBoxLinkOperation, decodeLinkFrame, identifier, INTERCOM_LINK_FEATURE } from "../roam-link.js";
+import type { LinkSubmission, NegotiatedPoll, NegotiatedPollReply, PollRefusal } from "./relay-links.js";
 import net from "node:net";
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
@@ -6,7 +8,7 @@ import {
   type V0Delivery, type V0Endpoint, type V0RelayAskBrokerRequest, type V0RelayAskInput, type V0RelayReplyAuthorization,
 } from "../roam-v0.js";
 import {
-  RELAY_BROKER_FEATURE, RELAY_MAX_LINKS, RELAY_MAX_SLOTS, RELAY_POLL_REMOTE_MS, RELAY_PROTOCOL_VERSION,
+  V0_INTERCOM_BYTES, RELAY_HOLD_MS, RELAY_POLL_MAX_BYTES, RELAY_BROKER_FEATURE, RELAY_MAX_LINKS, RELAY_MAX_SLOTS, RELAY_POLL_REMOTE_MS, RELAY_PROTOCOL_VERSION,
   correlatesRelayReady, isRelayLinkView, isRelayReady, isRelayResult, isRelaySubmit, parseRelayBrokerRequest,
   relayReady, relayRefused, relayUnknown, type RelayBrokerRequest, type RelayLinkView, type RelayPoll, type RelayPollReply,
   type RelayReady, type RelayResult, type RelaySubmit,
@@ -18,15 +20,17 @@ export type { RelayLinkView } from "../relay-protocol.js";
 
 const HEALTH_MS = 2000;
 const WAITER_RESULT_RESERVE_MS = 250;
-type Request = RelayBrokerRequest | V0RelayAskBrokerRequest;
-type FailureCode = "unreachable" | "unauthorized" | "unsupported" | "invalid";
+type LegacyRequest = RelayBrokerRequest | V0RelayAskBrokerRequest;
+type Request = LegacyRequest | { type: "roam_link_poll"; requestId: string; poll: NegotiatedPoll };
+type FailureCode = "changed" | "unreachable" | "unauthorized" | "unsupported" | "invalid";
 type Exchange<T> = { ok: true; value: T } | { ok: false; code: FailureCode; sent: boolean };
 type Frame = Record<string, unknown>;
 const invalid = () => new Error("Invalid private relay broker reply");
 
 /** An operation owns its socket. A failed exchange never starts a broker or retries. */
 async function exchange<T>(agentDir: string, budgetMs: number, signal: AbortSignal | undefined,
-  request: (requestId: string, remainingMs: number) => Request, read: (frame: Frame) => T | undefined): Promise<Exchange<T>> {
+  request: (requestId: string, remainingMs: number) => Request, read: (frame: Frame) => T | undefined,
+  expectedBrokerInstanceId?: string): Promise<Exchange<T>> {
   const deadline = performance.now() + budgetMs;
   if (signal?.aborted) return { ok: false, code: "unreachable", sent: false };
   let broker: ReturnType<typeof privateBroker>;
@@ -66,13 +70,16 @@ async function exchange<T>(agentDir: string, budgetMs: number, signal: AbortSign
     socket.on("data", createMessageReader(value => {
       if (settled) return;
       if (!sent) {
-        if (!isPrivateBrokerHealth(value, healthId, RELAY_BROKER_FEATURE)) {
+        if (!isPrivateBrokerHealth(value, healthId, expectedBrokerInstanceId ? INTERCOM_LINK_FEATURE : RELAY_BROKER_FEATURE)) {
           finish({ ok: false, code: "unsupported", sent }); return;
         }
+        if (expectedBrokerInstanceId && (!value || typeof value !== "object" || !("brokerInstanceId" in value) ||
+            value.brokerInstanceId !== expectedBrokerInstanceId)) { finish({ ok: false, code: "changed", sent }); return; }
         const remainingMs = Math.floor(deadline - performance.now());
         if (remainingMs <= 0) { fail(); return; }
         const outbound = request(requestId, remainingMs);
-        if (!(outbound.type === "roam_v0_relay_ask" ? parseV0RelayAskBrokerRequest(outbound) : parseRelayBrokerRequest(outbound))) {
+        if (!(outbound.type === "roam_link_poll" ? parseNegotiatedBrokerPoll(outbound) :
+          outbound.type === "roam_v0_relay_ask" ? parseV0RelayAskBrokerRequest(outbound) : parseRelayBrokerRequest(outbound))) {
           finish({ ok: false, code: "invalid", sent }); return;
         }
         clearTimeout(timer);
@@ -189,5 +196,98 @@ export async function submitV0Relay(agentDir: string, relayId: string, submit: R
     });
   if (response.ok) return response.value;
   if (response.sent) return relayUnknown(messageId);
-  return relayRefused(messageId, response.code === "unreachable" ? "relay-stopping" : response.code);
+  return relayRefused(messageId, response.code === "unreachable" ? "relay-stopping" : response.code === "changed" ? "invalid" : response.code);
+}
+
+
+const pollRefusals: ReadonlySet<unknown> = new Set<PollRefusal>(["upgrade-required", "unauthorized", "changed", "unreachable", "relay-busy"]);
+const identityFields = ["machineId", "hubId", "generation", "brokerInstanceId", "pollId"] as const;
+function record(value: unknown): value is Frame { return !!value && typeof value === "object" && !Array.isArray(value); }
+function exact(value: Frame, keys: readonly string[]): boolean {
+  return Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+}
+function validPoll(value: unknown): value is NegotiatedPoll {
+  if (!record(value) || !identityFields.every(key => identifier(value[key])) ||
+      !exact(value, [...identityFields, "holdMs", ...(Object.hasOwn(value, "result") ? ["result"] : [])])) return false;
+  if (!Object.hasOwn(value, "result")) return value.holdMs === RELAY_HOLD_MS;
+  const result = decodeHubToBoxLinkOperation(value.result);
+  return value.holdMs === 0 && result?.kind === "result" && result.generation === value.generation && result.machineId === value.hubId;
+}
+/** The broker dispatcher must also compare poll.brokerInstanceId with its own instance. */
+export function parseNegotiatedBrokerPoll(value: unknown): Extract<Request, { type: "roam_link_poll" }> | null {
+  return record(value) && exact(value, ["type", "requestId", "poll"]) && value.type === "roam_link_poll" && identifier(value.requestId) &&
+    validPoll(value.poll) ? { type: "roam_link_poll", requestId: value.requestId, poll: value.poll } : null;
+}
+function lines(input: Buffer): unknown[] {
+  const values: unknown[] = [];
+  if (input.length > RELAY_POLL_MAX_BYTES) throw invalid();
+  for (let offset = 0; offset < input.length;) {
+    const end = input.indexOf(10, offset);
+    if (end < 0 || values.length === RELAY_MAX_SLOTS + 1) throw invalid();
+    // The box and hub select the directional decoder, not a frame field.
+    const item = decodeLinkFrame(input.subarray(offset, end + 1), value => record(value) ? value : null);
+    if (!item) throw invalid();
+    values.push(item);
+    offset = end + 1;
+  }
+  return values;
+}
+function encodeLines(items: readonly unknown[]): Buffer {
+  return Buffer.from(items.map(item => `${JSON.stringify(item)}\n`).join(""));
+}
+export function encodeNegotiatedPoll(poll: NegotiatedPoll): Buffer {
+  const { result, ...header } = poll;
+  return encodeLines(result ? [header, result] : [header]);
+}
+export function decodeNegotiatedPoll(input: Buffer): NegotiatedPoll {
+  const [header, result, ...extra] = lines(input);
+  if (!record(header) || Object.hasOwn(header, "result") || extra.length) throw invalid();
+  const poll = result === undefined ? header : { ...header, result };
+  if (!validPoll(poll)) throw invalid();
+  return poll;
+}
+function readStatus(value: Frame, poll: NegotiatedPoll, extra: readonly string[]): { ok: true } | { ok: false; code: PollRefusal } {
+  if (!identityFields.every(key => value[key] === poll[key]) ||
+      !exact(value, [...identityFields, "ok", ...(value.ok === false ? ["code"] : []), ...extra])) throw invalid();
+  if (value.ok === true) return { ok: true };
+  if (value.ok === false && pollRefusals.has(value.code)) return { ok: false, code: value.code as PollRefusal };
+  throw invalid();
+}
+function readSubmission(raw: unknown, poll: NegotiatedPoll): LinkSubmission {
+  const operation = decodeBoxToHubLinkOperation(raw);
+  if (!operation || operation.kind === "result" || operation.generation !== poll.generation) throw invalid();
+  return operation;
+}
+function readReply(poll: NegotiatedPoll, status: ReturnType<typeof readStatus>, submissions: readonly LinkSubmission[]): NegotiatedPollReply {
+  if (submissions.length && (!status.ok || poll.holdMs === 0)) throw invalid();
+  if (new Set(submissions.map(s => s.operationId)).size !== submissions.length) throw invalid();
+  return status.ok ? { ok: true, submissions } : { ...status, submissions: [] };
+}
+export function encodeNegotiatedReply(poll: NegotiatedPoll, reply: NegotiatedPollReply): Buffer {
+  const { holdMs: _hold, result: _result, ...header } = poll;
+  return encodeLines([{ ...header, ok: reply.ok, ...(reply.ok ? {} : { code: reply.code }) }, ...reply.submissions]);
+}
+export function decodeNegotiatedReply(input: Buffer, poll: NegotiatedPoll): NegotiatedPollReply {
+  const [header, ...submissions] = lines(input);
+  if (!record(header)) throw invalid();
+  return readReply(poll, readStatus(header, poll, []), submissions.map(item => readSubmission(item, poll)));
+}
+export async function pollNegotiatedBroker(agentDir: string, poll: NegotiatedPoll, signal?: AbortSignal): Promise<NegotiatedPollReply> {
+  let status: ReturnType<typeof readStatus>;
+  const read = readBatch(RELAY_MAX_SLOTS, frame => {
+    const { requestId: _requestId, type, count, ...header } = frame;
+    if (type !== "roam_link_poll_ready") throw invalid();
+    status = readStatus(header, poll, []);
+    return count;
+  }, frame => {
+    if (frame.type !== "roam_link_poll_submission" || !exact(frame, ["type", "requestId", "operation"])) throw invalid();
+    return readSubmission(frame.operation, poll);
+  });
+  const response = await exchange(agentDir, poll.holdMs === 0 ? 5000 : RELAY_POLL_REMOTE_MS, signal,
+    requestId => ({ type: "roam_link_poll", requestId, poll }), frame => {
+      const submissions = read(frame);
+      if (submissions) return readReply(poll, status, submissions);
+    }, poll.brokerInstanceId);
+  return response.ok ? response.value : { ok: false, submissions: [],
+    code: response.code === "unsupported" ? "upgrade-required" : response.code === "unauthorized" || response.code === "changed" ? response.code : "unreachable" };
 }

@@ -9,8 +9,8 @@ import type {
   SessionRegistration,
   RemoteSessionInfo,
 } from "../types.js";
-import { V0_INTERCOM_BYTES } from "../roam-v0.js";
-import { identifier } from "../roam-link-identifiers.js";
+import { V0_INTERCOM_BYTES } from "../roam-v0-constants";
+import { identifier } from "../roam-link-identifiers";
 import type { EndpointPin, LinkRefusalCode, LinkSelector, PinnedEndpoint, RosterRow } from "../roam-link.js";
 
 function isRecord(value: unknown): value is Record<string, unknown> {

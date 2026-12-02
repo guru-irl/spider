@@ -120,9 +120,15 @@ function requireStoreFile(catalog: RoamCatalogSource, link: StoreLink) {
       realpathSync(parent) !== parent || String(stat.dev) !== dev || String(stat.ino) !== ino ||
       (storage === "private" ? file !== join(privateRoamRoot(catalog), "stores", `${keyHash(key)}.db`)
         : isPrivateStorePath(catalog, file))) throw new StoreProofError(`Store link does not match the local file: ${key}`);
+  const requireSafeMode = (path: string, mode: bigint) => {
+    if ((mode & 0o022n) !== 0n) throw new Error(`Store link path is writable by other users: ${path}. Restrict its permissions and retry.`);
+  };
+  requireSafeMode(parent, directory.mode);
+  requireSafeMode(file, stat.mode);
   for (const suffix of ["-wal", "-shm", "-journal"]) {
     const sidecar = lstatSync(file + suffix, { bigint: true, throwIfNoEntry: false });
     if (sidecar && (!sidecar.isFile() || !owned(sidecar))) throw new Error(`Store link has an unsafe SQLite sidecar: ${key}`);
+    if (sidecar) requireSafeMode(file + suffix, sidecar.mode);
   }
   return stat;
 }

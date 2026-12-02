@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import type { EndpointPin } from "../roam-link.js";
+import { ROAM_NODE_VERSIONS } from "../roam-node-versions.js";
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const invalidSurrogate = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
@@ -39,12 +40,10 @@ export function intercomGlobalRoot(env: NodeJS.ProcessEnv = process.env): string
   return configured ? resolve(configured) : join(homedir(), ".pi", "agent", "spider");
 }
 
-export const INTERCOM_CATALOG_NODE_VERSIONS: readonly string[] = ["22.23.4", "26.4.0"];
-
 function sqliteModule(): typeof import("node:sqlite") | null {
   // Readiness must reflect the running Node, not the version of the helper on disk.
   // Match the Node versions accepted by roaming's release inventory.
-  if (!INTERCOM_CATALOG_NODE_VERSIONS.includes(process.versions.node)) return null;
+  if (!ROAM_NODE_VERSIONS.includes(process.versions.node)) return null;
   try {
     const sqlite = process.getBuiltinModule?.("node:sqlite") as typeof import("node:sqlite") | undefined;
     return typeof sqlite?.DatabaseSync === "function" ? sqlite : null;

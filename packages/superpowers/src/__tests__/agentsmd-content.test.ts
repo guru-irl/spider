@@ -52,6 +52,11 @@ superpowers skills above; they replace none of them.
     expect(b.match(/<!-- spider:end -->/g)!.length).toBe(1);
   });
 
+  it("tells agents how to start a terminal on another machine safely", () => {
+    const instructions = buildSpiderBlock().split("## Herdr terminals")[1].replace(/\s+/g, " ");
+    expect(instructions).toContain("Start terminals on another machine only with `hc run --on <machine> --no-parent`, or use `spider exec` with `on`.");
+  });
+
   it("guides subagent names in the managed run instructions", () => {
     const runBullet = buildSpiderBlock().split("- `spider run`")[1].split("- `spider todo`")[0].replace(/\s+/g, " ");
     expect(runBullet).toContain("Use one or two words that describe the job (e.g. fresh-weights), or a creative name (e.g. spiderman); never cryptic abbreviations (e.g. whst).");

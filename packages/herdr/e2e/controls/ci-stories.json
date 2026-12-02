@@ -7,6 +7,6 @@
   "timeouts": { "R04": 3, "R11": 3, "R12": 2, "R13": 4, "R14": 2, "R18": 3, "R19": 3, "R24": 3 },
   "legacyIntercom": {
     "revision": "a5d68483b1953210f5d91ebeb51e9dd273511b2d",
-    "stories": ["R19", "R22", "H-relay-poll", "R24"]
+    "stories": ["R19", "R22", "H-relay-poll"]
   }
 }

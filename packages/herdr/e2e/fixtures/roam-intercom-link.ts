@@ -4,9 +4,12 @@ import { randomUUID } from 'node:crypto';
 import { lstatSync, mkdtempSync, watch } from 'node:fs';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, relative } from 'node:path';
+import { createConnection } from 'node:net';
+import { fileURLToPath } from 'node:url';
 import { expect, onTestFinished } from 'vitest';
 import { requestLinkBroker } from '@spider/intercom/broker/roam-link-client';
-import type { PinnedEndpoint } from '@spider/intercom/roam-link';
+import { createMessageReader, writeMessage } from '@spider/intercom/broker/framing';
+import { INTERCOM_LINK_FEATURE, type LinkDelivery, type PinnedEndpoint } from '@spider/intercom/roam-link';
 import { currentBoxLinkGeneration, currentHubLinkGeneration, submitBoxLinkOperation } from '@spider/roam/relocate/intercom-relay-route';
 import type { Peer } from '@spider/roam/contracts';
 import { mark, parentTurns } from './child-scripts.js';
@@ -40,23 +43,68 @@ export async function waitForReceipt(endpoint: LinkEndpoint, id: string): Promis
 }
 
 export async function runLinkTool(suite: Suite, pi: RpcDriver, marker: string, args: Record<string, unknown>): Promise<ToolResult> {
-  await writeScript(suite.pi.scriptPath, { story: suite.story,
-    scripts: { [marker]: parentTurns({ steps: [{ tool: { id: marker, name: 'intercom', arguments: args } }] }) } });
+  const script = JSON.parse(await readFile(suite.pi.scriptPath, 'utf8')) as Parameters<typeof writeScript>[1];
+  script.scripts[marker] = parentTurns({ steps: [{ tool: { id: marker, name: 'intercom', arguments: args } }] });
+  await writeScript(suite.pi.scriptPath, script);
   expect((await pi.prompt(mark(marker))).type).toBe('agent_settled');
   const result = (await pi.toolResult(marker, deadline(30_000))).result as ToolResult;
   if (!result?.details || typeof result.content?.[0]?.text !== 'string') throw new Error(`Missing intercom tool result for ${marker}`);
   return result;
 }
 
-export async function pin(endpoint: RelayEndpoint, scopeId: string | null = null): Promise<PinnedEndpoint> {
-  const reply = await requestLinkBroker(endpoint.agent, { kind: 'lookup', scopeId, selector: { by: 'id', value: endpoint.id } });
+export async function pin(endpoint: Pick<RelayEndpoint, 'agent' | 'machineId' | 'id'>, scopeId: string | null = null): Promise<PinnedEndpoint> {
+  const reply = await waitFor('live intercom registration',
+    () => requestLinkBroker(endpoint.agent, { kind: 'lookup', scopeId, selector: { by: 'id', value: endpoint.id } }),
+    result => result.kind !== 'matches' || result.rows.length > 0, deadline(15_000));
   expect(reply).toMatchObject({ kind: 'matches', rows: [{ sessionId: endpoint.id }] });
   if (reply.kind !== 'matches' || reply.rows.length !== 1) throw new Error('Expected exactly one registered endpoint');
   const { endpointEpoch, pin } = reply.rows[0];
   return { machineId: endpoint.machineId, scopeId, sessionId: endpoint.id, endpointEpoch, pin };
 }
 
-export async function linkFixture(suite: Suite, options: { hub?: Release; box?: Release; remoteInbound?: 'replies' } = {}) {
+export function linkSend(generation: string, from: PinnedEndpoint, target: PinnedEndpoint, text: string): LinkDelivery & { delivery: 'send' } {
+  return { kind: 'deliver', delivery: 'send', generation, operationId: randomUUID(), toMachineId: target.machineId,
+    from, target, message: { id: randomUUID(), timestamp: Date.now(), text } };
+}
+
+/** A bounded recipient bucket at the real broker socket, without another Pi process. */
+export async function socketPeer(machine: V0FixtureMachine) {
+  const id = randomUUID(), socket = createConnection(join(machine.agent, 'intercom', 'broker.sock'));
+  onTestFinished(() => { socket.destroy(); });
+  const frames: Record<string, unknown>[] = [];
+  const ready = new Promise<void>((resolve, reject) => {
+    socket.on('error', reject);
+    socket.once('close', () => reject(new Error('Broker socket closed before registration')));
+    socket.on('data', createMessageReader(frame => {
+      const message = frame as Record<string, unknown>;
+      if (message.type === 'registered' && message.sessionId === id) resolve();
+      else if (message.type === 'error') reject(new Error('Broker refused fixture registration'));
+      else if (message.type === 'message') frames.push(message);
+    }, reject));
+  });
+  const now = Date.now();
+  socket.once('connect', () => writeMessage(socket, { type: 'register', sessionId: id, features: [INTERCOM_LINK_FEATURE],
+    session: { cwd: machine.root, model: 'fixture', pid: process.pid, startedAt: now, lastActivity: now,
+      address: { sessionId: id, scopeId: null } } }));
+  await ready;
+  return { id, agent: machine.agent, machineId: machine.machineId, frames };
+}
+
+type TimingPhase = 'admitted' | 'pickedUp' | 'accepted' | 'acknowledged';
+type TimingRow = { messageId: string; phase: TimingPhase; ns: string };
+export type DeliveryEvent = { messageId: string; admittedMs: number; pickedUpMs: number; acceptedMs: number; acknowledgedMs: number };
+export async function deliveryEvents(file: string, messageIds: readonly string[]): Promise<DeliveryEvent[]> {
+  const rows = (await readFile(file, 'utf8')).split('\n').filter(Boolean).map(line => JSON.parse(line) as TimingRow);
+  return messageIds.map(messageId => {
+    const matching = rows.filter(row => row.messageId === messageId);
+    expect(matching.map(row => row.phase), 'Broker delivery timing phases').toEqual(['admitted', 'pickedUp', 'accepted', 'acknowledged']);
+    const [admittedMs, pickedUpMs, acceptedMs, acknowledgedMs] = matching.map(row => Number(BigInt(row.ns)) / 1e6);
+    return { messageId, admittedMs, pickedUpMs, acceptedMs, acknowledgedMs };
+  });
+}
+
+const timingPreload = fileURLToPath(new URL('./roam-intercom-timing.mjs', import.meta.url));
+export async function linkFixture(suite: Suite, options: { hub?: Release; box?: Release; remoteInbound?: 'replies'; timing?: true } = {}) {
   if (process.platform !== 'linux' || !suite.cores) throw new HarnessError('missing-prerequisite', 'The intercom link story needs two owned Linux cores');
   const { local, dest, machine: boxAlias, wrapper } = suite.cores;
   const dir = suite.ownPath(mkdtempSync(join(suite.root, 'i')));
@@ -90,10 +138,13 @@ export async function linkFixture(suite: Suite, options: { hub?: Release; box?: 
     await writeFile(join(intercom, 'config.json'), JSON.stringify({ inboundTrigger: 'never', ...(agent === hub.agent && options.remoteInbound ? { remoteInbound: options.remoteInbound } : {}) }), { mode: 0o600 });
   }
   await suite.evidence('link-packages.json', { hub: build.hub.digests, box: build.box.digests });
-  const brokers: OwnedProcess[] = [], sessions: RpcDriver[] = [];
+  const brokers: OwnedProcess[] = [], sessions: RpcDriver[] = [], timingFile = join(dir, 'timing.jsonl');
+  if (options.timing) await writeFile(timingFile, '', { mode: 0o600 });
   const startBroker = (side: Side) => {
     const machine = machines[side];
-    return startFixtureBroker(suite, machine.env, machine.agent, `${side}-broker-${brokers.length + 1}`, brokers, build[side].intercomBroker);
+    const env = options.timing ? { ...machine.env, SPIDER_E2E_LINK_TIMING_FILE: timingFile } : machine.env;
+    return startFixtureBroker(suite, env, machine.agent, `${side}-broker-${brokers.length + 1}`, brokers,
+      build[side].intercomBroker, options.timing ? ['--import', timingPreload] : []);
   };
   const broker = { hub: await startBroker('hub'), box: await startBroker('box') };
   async function launch(machine: V0FixtureMachine, session: { id: string; file: string; cwd: string }, name: string): Promise<LinkEndpoint> {
@@ -138,5 +189,5 @@ export async function linkFixture(suite: Suite, options: { hub?: Release; box?: 
     expect(await currentHubLinkGeneration(hub.root, box.machineId)).toBe(generation);
     return generation!;
   }
-  return { hub, box, peer, dir, launch, resident, startHub, startBroker, broker, negotiate, configuredBoxRoutesToHub };
+  return { hub, box, peer, dir, launch, resident, startHub, startBroker, broker, negotiate, configuredBoxRoutesToHub, timingFile };
 }

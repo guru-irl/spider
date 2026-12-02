@@ -97,7 +97,8 @@ export function createSync(ports: SyncPorts): SyncAdapter {
   async function remote(peer: Peer, kind: AgentOperationKind, args: JsonObject, id: string = randomUUID(), remaining?: Remaining): Promise<JsonObject> {
     assertNotRevoked(peer);
     const operation: Operation = { id, machineId: peer.machineId, expectedEpoch: null, kind, args };
-    const saved = readOnlyOperation(kind) ? { kind: "new", result: null } as const : journal.begin(operation);
+    const readOnly = readOnlyOperation(kind);
+    const saved = readOnly ? { kind: "new", result: null } as const : journal.begin(operation);
     if (saved.kind === "done") {
       if (kind === "split" && typeof saved.result?.wire === "string") {
         const replay = JSON.parse(saved.result.wire) as { value: JsonObject };
@@ -118,7 +119,8 @@ export function createSync(ports: SyncPorts): SyncAdapter {
         timeoutMs: remaining ? Math.min(timeoutMs, remaining()) : timeoutMs,
         maxBytes: config.limits.replyBytes,
       });
-      remaining?.();
+      // A late mutation reply can reconcile work that already finished. A late read cannot prove a cut.
+      if (readOnly) remaining?.();
       if (!Buffer.isBuffer(bytes) || bytes.length > config.limits.replyBytes) throw new Error("Invalid reply");
       const parse = JSON.parse as unknown as (text: string, reviver: (key: string, value: unknown, context?: { source?: string }) => unknown) => unknown;
       wire = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
@@ -145,7 +147,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       throw new SyncFailure(decoded.code as 1 | 2 | 3, reason, id, cause, kind);
     }
     if (!object(decoded.value)) throw new SyncFailure(1, "Invalid peer value");
-    if (!readOnlyOperation(kind)) record(id, "done", { value: decoded.value, ...(kind === "split" ? { wire } : {}) });
+    if (!readOnly) record(id, "done", { value: decoded.value, ...(kind === "split" ? { wire } : {}) });
     return decoded.value;
   }
   function handshake(value: JsonObject, peer: Peer): void {

@@ -3,7 +3,8 @@ import { lstatSync, readdirSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { openDbReadOnly, validateRoamLayout, type Db } from "@spider/db-core";
 import { isRoamUuid, storeScope } from "@spider/db-core/roam/codec";
-import { catalogPath, openRoamPathReadOnly, roamStorePath, type ReadStoreOptions, type RoamCatalogSource } from "@spider/db-core/roam/reads";
+import { catalogPath, openRoamPathReadOnly, openRoamStoreReadOnly, pendingSnapshotKeys, roamStorePath, type ReadStoreOptions, type RoamCatalogSource } from "@spider/db-core/roam/reads";
+import { listStoreLinks, StoreProofError } from "@spider/db-core/roam/store-links";
 import type { StoreKey } from "@spider/db-core/roam/types";
 import type { Diagnostic } from "./contracts";
 
@@ -43,7 +44,7 @@ export class StoreInventoryError extends Error {
   readonly check: string;
   readonly path: string;
   readonly scope: "repo" | "worktree" | "replica";
-  constructor(path: string, scope: "repo" | "worktree" | "replica", error?: unknown) {
+  constructor(path: string, scope: "repo" | "worktree" | "replica", error?: unknown, readonly linkedKey?: StoreKey) {
     const code = error && typeof error === "object" && "code" in error ? String(error.code) : "inspect-failed";
     super("Store inventory problem", { cause: error });
     this.path = path; this.scope = scope;
@@ -56,8 +57,10 @@ export function storeInventoryDiagnostic(entry: string, error?: unknown, severit
   const problem = error instanceof StoreInventoryError ? error : new StoreInventoryError(entry, "replica", error);
   const path = problem.path.replace(/[\u0000-\u001f\u007f]/g, "?").slice(0, 512);
   return { severity: problem.code === "store-missing" ? "warning" : severity,
-    reason: `${problem.code}:${problem.scope}:${problem.check}: ${problem.code === "store-uninspectable" ? "Cannot inspect store " : ""}${path}${problem.code === "store-missing" ? ". Ungathered: restore or mount the path. Planned stores stay registered until created; prune only a confirmed deletion." : ""}`,
-    repairCommand: problem.code === "store-missing" ? "Restore or mount the path; use spider roam stores prune for a confirmed deletion. Planned stores must be created before capture."
+    reason: `${problem.code}:${problem.scope}:${problem.check}: ${problem.code === "store-uninspectable" ? "Cannot inspect store " : ""}${path}${problem.code === "store-missing" && !problem.linkedKey ? ". Ungathered: restore or mount the path. Planned stores stay registered until created; prune only a confirmed deletion." : ""}`,
+    repairCommand: problem.linkedKey?.startsWith("repo:") ? "Restore the verified store or use spider roam repo map <repo-key> <local-store>."
+      : problem.linkedKey ? "Restore the verified worktree store, then rerun spider roam doctor."
+      : problem.code === "store-missing" ? "Restore or mount the path; use spider roam stores prune for a confirmed deletion. Planned stores must be created before capture."
       : problem.check.startsWith("diagnostic-snapshot-") ? "Open the store with its writer to publish or recover its WAL, then rerun spider roam doctor."
       : problem.check === "store-machine-mismatch" ? "This store belongs to another machine identity. Use a matching machine catalog, then rerun spider roam doctor."
       : "Restore the store or repair its permissions or database, then rerun spider roam doctor." };
@@ -107,13 +110,38 @@ export function listStoreKeys(source: RoamCatalogSource, options: InventoryOptio
     ? (source.prepare("SELECT machine_id FROM roam_meta WHERE id = 1").get() as { machine_id: string }).machine_id
     : source.machine;
   const keys = new Set<StoreKey>(["global"]);
+  const links = listStoreLinks(source);
+  const linkedPaths = new Set(links.map(link => link.file));
+  const claimed = new Set(links.map(link => link.key));
+  const blocked = pendingSnapshotKeys(source);
+  for (const key of blocked) claimed.add(key);
+  const pendingFiles = new Set(blocked.map(key => `${createHash("sha256").update(key).digest("hex")}.db`));
+  for (const link of links) {
+    try {
+      const db = openRoamStoreReadOnly(source, link.key, options);
+      if (!db) throw new StoreProofError("Missing linked store");
+      db.close();
+      keys.add(link.key);
+    } catch (error) {
+      let reason = error;
+      if (error instanceof StoreProofError) {
+        try { lstatSync(link.file); reason = { code: "STORE_LINK_UNVERIFIED" }; }
+        catch (statError) { reason = statError; }
+      }
+      const issue = new StoreInventoryError(link.file, link.key.startsWith("worktree:") ? "worktree" : "repo", reason, link.key);
+      options.onProblem?.(link.file, issue);
+      ungathered(issue, link.key, options);
+      options.onIncomplete?.(link.file, issue);
+    }
+  }
   const registered = "raw" in source
     ? source.prepare("SELECT db_path, git_common_dir FROM projects").all() as { db_path: string; git_common_dir: string | null }[]
     : source.projects;
   for (const row of registered) {
     for (const file of [row.db_path, ...(row.git_common_dir ? [join(row.git_common_dir, "spider", "repo.db")] : [])]) {
+      if (linkedPaths.has(file)) continue;
       const key = keyAt(file, machine, open, options, false, file === row.db_path ? "worktree" : "repo");
-      if (key) keys.add(key);
+      if (key && !claimed.has(key)) keys.add(key);
     }
   }
   const repos = "raw" in source ? source.prepare("SELECT repo_key FROM roam_repo_maps").all() as { repo_key: string }[] : source.repos;
@@ -123,6 +151,7 @@ export function listStoreKeys(source: RoamCatalogSource, options: InventoryOptio
     ...worktrees.map(row => `worktree:${row.repo_key}:${row.workspace_id}` as StoreKey),
   ];
   for (const key of mapped) {
+    if (claimed.has(key)) continue;
     let db: Db | undefined, file = key as string;
     const problem = (error?: unknown) => {
       const issue = new StoreInventoryError(file, key.startsWith("worktree:") ? "worktree" : "repo", error);
@@ -156,10 +185,12 @@ export function listStoreKeys(source: RoamCatalogSource, options: InventoryOptio
   try {
     assertOwned(directory, true);
     for (const name of readdirSync(directory)) {
-      if (!/^[a-f0-9]{64}\.db$/.test(name)) continue;
-      const key = keyAt(join(directory, name), machine, open, options, true);
-      if (key && name === `${createHash("sha256").update(key).digest("hex")}.db`) keys.add(key);
-      else if (key) options.onProblem?.(join(directory, name));
+      const file = join(directory, name);
+      if (!/^[a-f0-9]{64}\.db$/.test(name) || linkedPaths.has(file) || pendingFiles.has(name)) continue;
+      const key = keyAt(file, machine, open, options, true);
+      if (!key || claimed.has(key)) continue;
+      if (name === `${createHash("sha256").update(key).digest("hex")}.db`) keys.add(key);
+      else options.onProblem?.(file);
     }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") {

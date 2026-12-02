@@ -1,7 +1,7 @@
 import { basename, join } from "node:path";
 import { existsSync, mkdirSync, renameSync } from "node:fs";
 import type { Db } from "@spider/db-core";
-import { paths } from "@spider/db-core";
+import { ensurePrivateWorktreeDirectory, paths, type ProjectInfo } from "@spider/db-core";
 import type { SkillStore } from "./skill-usage.js";
 import type { DigestModel } from "./types.js";
 
@@ -97,7 +97,8 @@ export function runCuratorDecay(
   db: Db,
   skills: SkillStore,
   now: number,
-  cfg: CuratorConfig
+  cfg: CuratorConfig,
+  project: ProjectInfo | string = process.cwd(),
 ): DecayResult {
   const rows = db
     .prepare(
@@ -109,7 +110,6 @@ export function runCuratorDecay(
   const result: DecayResult = { toStale: [], toArchived: [], skipped: [] };
   const staleCutoff = cfg.staleAfterDays * DAY_MS;
   const archiveCutoff = cfg.archiveAfterDays * DAY_MS;
-  const cwd = process.cwd();
 
   for (const row of rows) {
     if (row.pinned || row.protected) {
@@ -125,9 +125,11 @@ export function runCuratorDecay(
     if (neverUsed && idleAge <= staleCutoff) continue;
 
     if (idleAge > archiveCutoff) {
-      skills.setState(row.name, "archived");
+      const privateStorage = typeof project !== "string" && project.storage === "private";
+      if (!privateStorage) skills.setState(row.name, "archived");
+      if (row.path !== null) archiveSkillFiles(row.path, project);
+      if (privateStorage) skills.setState(row.name, "archived");
       result.toArchived.push(row.name);
-      if (row.path !== null) archiveSkillFiles(row.path, cwd);
     } else if (idleAge > staleCutoff) {
       skills.setState(row.name, "stale");
       result.toStale.push(row.name);
@@ -144,13 +146,19 @@ export function runCuratorDecay(
 
 /**
  * Move a skill directory into the recoverable archive location
- * `<cwd>/.spider/skills/.archive/<basename>`. Never deletes. No-op when the
- * source path does not exist.
+ * `skills/.archive/<basename>` under the appropriate state root. Never deletes.
+ * No-op when the source path does not exist.
  */
-export function archiveSkillFiles(skillPath: string, cwd: string): void {
+export function archiveSkillFiles(skillPath: string, project: ProjectInfo | string): void {
   if (!existsSync(skillPath)) return;
-  const archiveDir = join(paths.projectRoot(cwd), "skills", ".archive");
-  mkdirSync(archiveDir, { recursive: true });
+  let archiveDir: string;
+  if (typeof project !== "string" && project.storage === "private") {
+    archiveDir = ensurePrivateWorktreeDirectory(project, "skills", ".archive");
+  } else {
+    const cwd = typeof project === "string" ? project : process.cwd();
+    archiveDir = join(paths.projectRoot(cwd), "skills", ".archive");
+    mkdirSync(archiveDir, { recursive: true });
+  }
   renameSync(skillPath, join(archiveDir, basename(skillPath)));
 }
 

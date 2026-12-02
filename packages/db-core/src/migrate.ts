@@ -170,7 +170,7 @@ const PROJECT_MIGRATIONS: Record<number, readonly string[]> = {
 // A read-only or busy store retries on every open; report each database once per process.
 const reportedIndexFailures = new Set<string>();
 
-function ensureQueryIndexes(db: Db, scope: "global" | "repo" | "worktree"): void {
+function ensureQueryIndexes(db: Db, scope: "global" | "repo" | "worktree", abortOnBusy = false): void {
   const indexes = [
     ...(scope === "worktree" ? [{ label: "run events index", sql: "CREATE INDEX IF NOT EXISTS idx_run_events_run_id ON run_events(run_id, id)" }] : []),
     ...(scope !== "global" ? [{ label: "embedding owner indexes", sql: `
@@ -191,6 +191,7 @@ function ensureQueryIndexes(db: Db, scope: "global" | "repo" | "worktree"): void
       }
     }
   } catch (error) {
+    if (abortOnBusy && String((error as { code?: string }).code).startsWith("SQLITE_BUSY")) throw error;
     const key = `${db.raw.name}:${index.label}`;
     if (reportedIndexFailures.has(key)) continue;
     reportedIndexFailures.add(key);
@@ -202,6 +203,7 @@ export function migrate(
   db: Db,
   scope: "global" | "repo" | "worktree" | "project",
   options?: { machineId: MachineId; globalRoot: string },
+  behavior?: { abortOnIndexBusy?: boolean },
 ): void {
   // "project" is a deprecated alias for "worktree"
   const actualScope = scope === "project" ? "worktree" : scope;
@@ -237,7 +239,7 @@ export function migrate(
       };
     }).deferred());
     if (!inspection.needsWrite) {
-      if (inspection.missingIndex) ensureQueryIndexes(db, actualScope);
+      if (inspection.missingIndex) ensureQueryIndexes(db, actualScope, behavior?.abortOnIndexBusy);
       return;
     }
   }
@@ -256,7 +258,7 @@ export function migrate(
         if (needsDecisions()) db.exec(DECISIONS_SCHEMA);
         if (needsConversations()) db.exec(CONVERSATIONS_SCHEMA);
         validateRoamLayout(db, actualScope);
-        ensureQueryIndexes(db, actualScope);
+        ensureQueryIndexes(db, actualScope, behavior?.abortOnIndexBusy);
         return;
       }
       if (current !== observed || machineId === undefined) throw new Error("Core schema changed before its backup");
@@ -322,7 +324,7 @@ export function migrate(
         }
       }
       validateRoamLayout(db, actualScope);
-      ensureQueryIndexes(db, actualScope);
+      ensureQueryIndexes(db, actualScope, behavior?.abortOnIndexBusy);
       db.raw.pragma(`user_version = ${SCHEMA_VERSION}`);
     });
     run.immediate();

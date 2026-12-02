@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from "vitest";
 afterEach(() => vi.unstubAllEnvs());
+import { paths } from "@spider/db-core";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
@@ -67,6 +68,14 @@ describe("buildChildSpawnSpec", () => {
     expect(spec.env[SUBAGENT_CHILD_ENV]).toBe("1");
     expect(spec.env[SPIDER_DB_PATH_ENV]).toBe(dbPath);
     expect(spec.env[SUBAGENT_RUN_ID_ENV]).toBe("r1");
+  });
+
+  it("uses the parent's resolved global root independently of its run DB", () => {
+    vi.stubEnv("SPIDER_GLOBAL_ROOT", "");
+    const dbPath = path.join(scratchRoot, "bookkeeping.db");
+    const spec = buildChildSpawnSpec({ ...base, scratchRoot, dbPath });
+    expect(spec.env.SPIDER_GLOBAL_ROOT).toBe(paths.globalRoot);
+    expect(spec.env[SPIDER_DB_PATH_ENV]).toBe(dbPath);
   });
 
   it("places the session file under the scratch root as a .jsonl, never in /tmp", () => {

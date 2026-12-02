@@ -77,7 +77,7 @@ export function skillAction(deps: Pick<OrganismActionDeps, "db" | "project" | "s
       if (args.name === undefined || args.name.length === 0) {
         return { display: "Missing skill name to approve.", details: { ok: false, error: "missing name" } };
       }
-      const res = skills.approveCandidate(args.name, deps.project.realPath);
+      const res = skills.approveCandidate(args.name, deps.project);
       if (!res.ok) {
         return { display: `Could not approve "${args.name}": ${res.error}`, details: res };
       }

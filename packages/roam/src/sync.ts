@@ -576,6 +576,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       const enrolled = config.peers.find(candidate => candidate.machineId === peer.machineId);
       if (!enrolled) throw new SyncFailure(2, "Machine is not enrolled");
       if (direction !== "pull" && direction !== "push" || !Array.isArray(cuts)) throw new SyncFailure(2, "Invalid move cuts");
+      if (!cuts.length) throw new SyncFailure(3, "Move store cuts are not ready");
       const sender = direction === "pull" ? enrolled.machineId : config.machineId;
       const keys = new Set<StoreKey>();
       const saved = cuts.map(cut => {

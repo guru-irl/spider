@@ -300,6 +300,13 @@ it.each(["global", "duplicate", "sender", "stream", "sequence"] as const)("rejec
   expect(f.calls).toEqual([]);
 }, 20_000);
 
+it("treats an empty move checkpoint list as not ready", async () => {
+  const f = fixture();
+  await expect(service(f).syncMoveCuts(f.peers[0], "push", [])).rejects.toMatchObject({ code: 3 });
+  expect(f.calls).toEqual([]);
+  expect(readLocal(f.global.db, "sync-peer", BOX)).toBeUndefined();
+}, 5000);
+
 it("ends a move exchange when its shared transfer budget expires", async () => {
   const { f, cuts } = cutFixture("pull");
   f.config.limits.transferMs = 5;

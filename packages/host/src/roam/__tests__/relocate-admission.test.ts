@@ -7,6 +7,7 @@ import { readRelocateAdmission, prepareRelocateAdmission, loadRelocateAdmission,
 import { createReplica } from "@spider/db-core/testutil";
 import { writeLocal } from "@spider/db-core/roam/local-state";
 import { DEFAULT_LIMITS, disabledIntercom } from "@spider/roam/contracts";
+import { openLocalCore } from "@spider/roam/runtime";
 import { registerHooks } from "../../hooks";
 import { applyBatch } from "@spider/db-core/roam/apply";
 import { validateBatch } from "@spider/db-core/roam/codec";
@@ -53,7 +54,7 @@ function fixture(initial: LocalHomeAdmission) {
   async function emit(name: string, event = {}) { let result; for (const fn of host.hooks.get(name) ?? []) result = await fn(event, host.ctx); return result; }
   return { gate, ports, release, close, emit, host, setHome(value: LocalHomeAdmission) { current = value; } };
 }
-it("Pi startup converts the old running placement before admission resolves its stores", async () => {
+it("Pi refuses an old running placement and the quiescent CLI runtime converts it", async () => {
   const root = mkdtempSync(join(dirname(scratchDbPath("pi-cutover")), "pi-cutover-"));
   const dbPath = join(root, "spider.db"), cwd = join(root, "project"), file = join(root, "session.jsonl");
   const db = openDb(dbPath);
@@ -83,10 +84,20 @@ it("Pi startup converts the old running placement before admission resolves its 
   db.prepare("INSERT INTO roam_repo_maps(repo_key,path) VALUES ('fixture',?)").run(cwd);
   db.prepare("INSERT INTO roam_workspace_maps(repo_key,workspace_id,path) VALUES ('fixture','old',?)").run(cwd);
   db.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,updated_at,state) VALUES (?,?,3,1,'running')").run(id, local);
-  writeLocal(db, "relocate-managed", id, { sessionId: id, machineId: local, historyMachine: local, file, cwd, repository: cwd, repoKey: "fixture", workspaceId: "old", stores: ["global", ...keys] });
+  const old = { sessionId: id, machineId: local, historyMachine: local, file, cwd, repository: cwd, repoKey: "fixture", workspaceId: "old", stores: ["global", ...keys] };
+  writeLocal(db, "relocate-managed", id, old);
   const host = createHostSessionFixture({ cwd, sessionId: id, sessionFile: file, hasUI: false });
   spiderExtension(host.pi as never, hostUnitPorts);
   await host.hooks.get("session_start")![0]({}, host.ctx);
+  expect(await host.hooks.get("tool_call")![0]({ toolName: "edit" }, host.ctx)).toMatchObject({
+    block: true, reason: expect.stringMatching(new RegExp(`legacy-record-unconverted:.*spider roam start ${id}`)),
+  });
+  expect(readLocal(db, "relocate-managed", id)).toEqual(old);
+  for (const shutdown of host.hooks.get("session_shutdown") ?? []) await shutdown({ reason: "quit" }, host.ctx);
+
+  const core = openLocalCore(root);
+  try { expect(core.cutover?.converted).toEqual([id]); }
+  finally { core.close(); }
   expect(readLocal(db, "relocate-managed", id)).toMatchObject({ version: 1, file, cwd });
   expect(db.prepare("SELECT state,epoch FROM session_homes WHERE session_id=?").get(id)).toEqual({ state: "running", epoch: 3 });
 });

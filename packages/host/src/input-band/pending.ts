@@ -2,6 +2,7 @@ import type { Theme } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, truncateToWidth, visibleWidth, type Component } from "@earendil-works/pi-tui";
 import { BAND_GLYPHS, foregroundFromBackground, icon, reopenBackground, type IconStyle } from "@spider/ui";
 import type { InputBandHost } from "./index.js";
+import { queueBelowStatus } from "./queue-order.js";
 
 const LEGACY_PATCH = Symbol.for("spider.pending.bands");
 const V2_PATCH = Symbol.for("spider.pending.bands.v2");
@@ -83,7 +84,7 @@ export function installPendingBands(host: InputBandHost, theme: () => Theme, ico
         const original = children[index];
         children[index] = {
           invalidate: () => original.invalidate?.(),
-          render: width => decoration(width) ? [] : original.render(width),
+          render: width => decoration(width) && (index !== start || !queueBelowStatus(mode)) ? [] : original.render(width),
         };
       }
       originals.forEach((original, i) => {

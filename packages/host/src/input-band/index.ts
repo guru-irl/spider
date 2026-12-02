@@ -5,6 +5,7 @@ import { installSelectionHighlight } from "./selection.js";
 import { installKittyRedraw } from "./kitty-redraw.js";
 import { installTranscriptBands } from "./transcript.js";
 import { installPendingBands } from "./pending.js";
+import { installQueueOrder } from "./queue-order.js";
 import { installCompactionCard } from "./compaction-card.js";
 import { installCacheMissNotice } from "./cache-miss.js";
 import { installCacheWarmNotice } from "./cache-warm.js";
@@ -27,6 +28,7 @@ export function registerInputBand(pi: Pick<ExtensionAPI, "on">, host: InputBandH
   let releaseTranscript: (() => void) | undefined;
   let releaseEditor: (() => void) | undefined;
   let releasePending: (() => void) | undefined;
+  let releaseQueueOrder: (() => void) | undefined;
   let releaseCompaction: (() => void) | undefined;
   let releaseCacheWarm: (() => void) | undefined;
   let releaseCacheMiss: (() => void) | undefined;
@@ -43,6 +45,8 @@ export function registerInputBand(pi: Pick<ExtensionAPI, "on">, host: InputBandH
     releaseTranscript = undefined;
     releasePending?.();
     releasePending = undefined;
+    releaseQueueOrder?.();
+    releaseQueueOrder = undefined;
     releaseCompaction?.();
     releaseCompaction = undefined;
     releaseCacheWarm?.();
@@ -107,6 +111,7 @@ export function registerInputBand(pi: Pick<ExtensionAPI, "on">, host: InputBandH
     releaseTranscript = installTranscriptBands(host, { inputBand, theme, iconStyle });
     if (inputBand) {
       releasePending = installPendingBands(host, theme, iconStyle);
+      releaseQueueOrder = installQueueOrder(host);
       releaseReload = installReloadBand(host, theme, iconStyle);
     }
     if (!inputBand || typeof ctx.ui.getEditorComponent !== "function" || ctx.ui.getEditorComponent() !== undefined) return;
@@ -135,6 +140,7 @@ export function registerInputBand(pi: Pick<ExtensionAPI, "on">, host: InputBandH
     releaseViewport?.(); releaseViewport = undefined;
     releaseTranscript?.(); releaseTranscript = undefined;
     releasePending?.(); releasePending = undefined;
+    releaseQueueOrder?.(); releaseQueueOrder = undefined;
     releaseCompaction?.(); releaseCompaction = undefined;
     releaseCacheWarm?.(); releaseCacheWarm = undefined;
     releaseCacheMiss?.(); releaseCacheMiss = undefined;

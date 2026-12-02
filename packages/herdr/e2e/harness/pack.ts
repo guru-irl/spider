@@ -6,13 +6,16 @@ import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync } from 'node:fs';
 import { join, relative, isAbsolute, sep } from 'node:path';
 import { checkoutRoot, scratchRoot, HarnessError, ownedPath, type OwnedPath } from './environment.js';
+import roamEntries from '../../../../scripts/roam-entries.json' with { type: 'json' };
 
 export const PACKED_ROOT_ENV = 'SPIDER_HERDR_E2E_PACKED_ROOT';
-export const PACKED_ENTRIES = ['dist/extension.js', 'dist/herdr/cli.mjs', 'dist/herdr/viewer.mjs', 'dist/herdr/remote-runtime.mjs', 'dist/herdr/viewer-pi.mjs', 'dist/roam/cli.mjs', 'dist/roam/supervisor.mjs', 'dist/intercom/broker.mjs', 'scripts/package-extension.ts'] as const;
+export const PACKED_ENTRIES: readonly string[] = ['dist/extension.js', 'dist/herdr/cli.mjs', 'dist/herdr/viewer.mjs', 'dist/herdr/remote-runtime.mjs',
+  'dist/herdr/viewer-pi.mjs', ...Object.keys(roamEntries).map(name => `dist/roam/${name}.mjs`),
+  'dist/intercom/broker.mjs', 'scripts/package-extension.ts'];
 export interface PackedBuild {
   /** The extracted package directory, which pi loads as an installed package. */
   root: OwnedPath;
-  digests: Record<(typeof PACKED_ENTRIES)[number], string>;
+  digests: Record<string, string>;
   cli: OwnedPath; viewer: OwnedPath; extension: OwnedPath; extensionEntry: OwnedPath; remoteRuntime: OwnedPath; roamCli: OwnedPath; roamSupervisor: OwnedPath; intercomBroker: OwnedPath;
 }
 
@@ -42,8 +45,12 @@ export function verifyPackedRoot(candidate: string): PackedBuild {
   if (existsSync(join(root, 'node_modules', '@spider'))) throw new HarnessError('packed-source-link', 'staged dependencies include workspace @spider links');
   if (existsSync(join(root, 'packages')) && readdirSync(join(root, 'packages')).some(p => existsSync(join(root, 'packages', p, 'src')))) throw new HarnessError('packed-source-link', 'staged package ships workspace source');
   const digests = Object.fromEntries(PACKED_ENTRIES.map(e => [e, sha256(join(root, e))])) as PackedBuild['digests'];
-  return { root, digests, extension: ownedPath(scratch, join(root, PACKED_ENTRIES[0])), extensionEntry: ownedPath(scratch, join(root, PACKED_ENTRIES[8])), cli: ownedPath(scratch, join(root, PACKED_ENTRIES[1])), viewer: ownedPath(scratch, join(root, PACKED_ENTRIES[2])), remoteRuntime: ownedPath(scratch, join(root, PACKED_ENTRIES[3])),
-    roamCli: ownedPath(scratch, join(root, PACKED_ENTRIES[5])), roamSupervisor: ownedPath(scratch, join(root, PACKED_ENTRIES[6])), intercomBroker: ownedPath(scratch, join(root, PACKED_ENTRIES[7])) };
+  return { root, digests, extension: ownedPath(scratch, join(root, 'dist/extension.js')),
+    extensionEntry: ownedPath(scratch, join(root, 'scripts/package-extension.ts')),
+    cli: ownedPath(scratch, join(root, 'dist/herdr/cli.mjs')), viewer: ownedPath(scratch, join(root, 'dist/herdr/viewer.mjs')),
+    remoteRuntime: ownedPath(scratch, join(root, 'dist/herdr/remote-runtime.mjs')),
+    roamCli: ownedPath(scratch, join(root, 'dist/roam/cli.mjs')), roamSupervisor: ownedPath(scratch, join(root, 'dist/roam/supervisor.mjs')),
+    intercomBroker: ownedPath(scratch, join(root, 'dist/intercom/broker.mjs')) };
 }
 
 /** Uses the runner's packed root when exported; otherwise packs the checkout's current build once per content digest. */

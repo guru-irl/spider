@@ -76,6 +76,7 @@ interface ContextRelocateFixture {
   writeBoxMemory(): void;
   holdArrivalObservation(): void;
   observeArrival(): void;
+  advance(ms: number): void;
   setBoxEnabled(enabled: boolean): void;
   faultAtCommit(fault: "before" | "after"): void;
   prepare(moveId: RelocateId): Promise<ContextRelocatePlan>;
@@ -238,18 +239,49 @@ export async function contextRelocateFixture({ stopped = false }: { stopped?: bo
   const calls: Call[] = [], launches: string[] = [];
   let oldBox = false, observeArrival = true;
   let fixtureNow = Date.now();
-  const clock = { now: () => fixtureNow, later: (ms: number, fn: () => void) => {
-    const timer = setTimeout(fn, ms); return () => clearTimeout(timer);
+  const timers = new Set<{ at: number; fn: () => void }>();
+  const immediates = new Set<NodeJS.Immediate>();
+  const clock = { now: () => fixtureNow, later(ms: number, fn: () => void) {
+    if (ms === 0) {
+      const handle = setImmediate(() => { immediates.delete(handle); fn(); });
+      immediates.add(handle);
+      return () => { clearImmediate(handle); immediates.delete(handle); };
+    }
+    const timer = { at: fixtureNow + ms, fn };
+    timers.add(timer);
+    return () => { timers.delete(timer); };
   } };
+  function advance(ms: number) {
+    const end = fixtureNow + ms;
+    for (;;) {
+      const next = [...timers].filter(timer => timer.at <= end).sort((a, b) => a.at - b.at)[0];
+      if (!next) break;
+      fixtureNow = next.at;
+      timers.delete(next);
+      next.fn();
+    }
+    fixtureNow = end;
+  }
+  cleanup.push(() => { for (const handle of immediates) clearImmediate(handle); immediates.clear(); timers.clear(); });
   let hook: BoxHook | undefined;
-  async function boxCall(input: unknown) {
+  let inBox = false;
+  async function withBoxEnv<T>(run: () => Promise<T>): Promise<T> {
+    if (inBox) throw new Error("box calls overlap; process.env is shared");
+    inBox = true;
     const before = { HOME: process.env.HOME, PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR, SPIDER_GLOBAL_ROOT: process.env.SPIDER_GLOBAL_ROOT };
     process.env.HOME = boxHome;
     process.env.PI_CODING_AGENT_DIR = boxAgent;
     process.env.SPIDER_GLOBAL_ROOT = box.root;
-    try { return await handleRelocateAgent(input, target.options); }
-    finally { Object.assign(process.env, before); }
+    try { return await run(); }
+    finally {
+      for (const [key, value] of Object.entries(before)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      inBox = false;
+    }
   }
+  const boxCall = (input: unknown) => withBoxEnv(() => handleRelocateAgent(input, target.options));
   const unused = async () => { throw new Error("Unexpected context move transport operation"); };
   const transport: Transport = {
     bootstrapProbe: unused, run: unused, write: unused,
@@ -263,11 +295,13 @@ export async function contextRelocateFixture({ stopped = false }: { stopped?: bo
         if (input.kind === "hello" && oldBox) {
           return { ok: true, value: { version: 1, machineId: destination, sessionStopVersion: 1, pi: true, spider: true, projectConfigCheck: 2 } };
         }
-        if (observeArrival && input.kind === "session-observation" && input.home.state === "stopped" && input.home.machineId === destination &&
-            (await target.homes.read(id))?.state === "stopped") {
-          await target.adapters.stop.enforceLocal(input.home);
-        }
-        return boxCall(input);
+        return withBoxEnv(async () => {
+          if (observeArrival && input.kind === "session-observation" && input.home.machineId === destination &&
+              (await target.homes.read(id))?.state === "stopped") {
+            await target.adapters.stop.enforceLocal(input.home);
+          }
+          return handleRelocateAgent(input, target.options);
+        });
       };
       return Buffer.from(JSON.stringify(await (hook ? hook(input, run) : run())));
     },
@@ -352,7 +386,7 @@ export async function contextRelocateFixture({ stopped = false }: { stopped?: bo
   const boxTranscript = join(boxAgent, "sessions", "roaming", `${id}.jsonl`);
   return { runtime, target, hub, box, config, cwd, bound, arrival, boxAgent, boxTranscript, file, body, originalFolder, project, repo, calls, launches, approve,
     moveJournal: createRelocateJournal(runtime.options.journal, mac), stopStore, membership, writeBoxHome,
-    holdArrivalObservation() { observeArrival = false; }, observeArrival() { observeArrival = true; fixtureNow += 1; },
+    holdArrivalObservation() { observeArrival = false; }, observeArrival() { observeArrival = true; advance(1); }, advance,
     setBoxEnabled(enabled: boolean) { Object.assign(boxConfig, { enabled }); },
     faultAtCommit(fault: "before" | "after") {
       const compare = runtime.homes.compareAndSwap;

@@ -25,6 +25,23 @@ import { assignInitialHome, casHome } from "../homes";
 import type { Peer, Transport } from "../contracts";
 import type { CapturedSession, LegacyRelocatePlan, RelocateCheckpoint, RelocateHome, RelocateId, RelocatePorts, SessionId } from "../relocate/types";
 import type { MachineId } from "@spider/db-core/roam/types";
+it("refuses an overlapping in-process box call before changing the environment", async () => {
+  const f = await contextRelocateFixture();
+  const entered = deferred(), release = deferred();
+  const hubHome = process.env.HOME;
+  f.target.homes.read = async () => {
+    entered.resolve();
+    await release.promise;
+    return null;
+  };
+  const pending = f.boxCall({ version: 1, kind: "home", sessionId: movingSession });
+  try {
+    expect(await Promise.race([entered.promise.then(() => "held"), pending])).toBe("held");
+    await expect(f.boxCall({ version: 1, kind: "hello" })).rejects.toThrow("box calls overlap; process.env is shared");
+  } finally { release.resolve(); await pending; }
+  expect(process.env.HOME).toBe(hubHome);
+});
+
 it("does not commit or start while the linked store lacks the session row", async () => {
   const f = await contextRelocateFixture();
   const required = deferred(), release = deferred();

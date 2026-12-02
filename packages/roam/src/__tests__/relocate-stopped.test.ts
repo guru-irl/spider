@@ -1,7 +1,8 @@
 import { contextRelocateFixture, destination, id, mac, source } from "./fixtures/stopped-relocate";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
+import { deferred } from "./relocate-fakes";
 import { openDb } from "@spider/db-core";
 import { ensurePrivateStoreLink } from "@spider/db-core/roam/repo-map";
 import { runSessionAction, runV0Control } from "../relocate/cli";
@@ -63,6 +64,38 @@ it("moves a bound non-Git session out and back without a checkout map or bundle"
     expect(replica.db.prepare("SELECT * FROM roam_workspace_maps").all()).toEqual([]);
     expect(replica.db.prepare("SELECT * FROM roam_repo_maps").all()).toEqual([]);
   }
+});
+
+it("expires a pending arrival confirmation only when the move clock advances", async ({ onTestFinished }) => {
+  const f = await contextRelocateFixture();
+  onTestFinished(() => vi.useRealTimers());
+  // Move wall timers independently. Disk and socket callbacks still run normally.
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const entered = deferred(), release = deferred();
+  const pending = { ok: false, refusal: { code: "start-pending", message: "Waiting for Pi", nextStep: "Retry relocate." } };
+  const budget = f.config.limits.readyMs;
+  let waiting = false, expired = false;
+  const clock = f.runtime.options.clock, later = clock.later;
+  vi.spyOn(clock, "later").mockImplementation((ms, fn) => later(ms, waiting && ms === budget ? () => { expired = true; fn(); } : fn));
+  f.hooks(async (input, run) => {
+    if (input.kind === "start") { waiting = true; return pending; }
+    if (input.kind === "confirm") {
+      entered.resolve();
+      await release.promise;
+    }
+    return run();
+  });
+  const move = f.relocate();
+  try {
+    expect(await Promise.race([entered.promise.then(() => "held"), move])).toBe("held");
+    await vi.advanceTimersByTimeAsync(budget);
+    expect(expired).toBe(false);
+    f.advance(budget - 1);
+    expect(expired).toBe(false);
+    f.advance(1);
+    expect(expired).toBe(true);
+    expect(await move).toMatchObject({ ...pending, home: { machineId: destination, epoch: 3, state: "running" } });
+  } finally { release.resolve(); await move; }
 });
 
 it("refuses an enrolled old destination before first home, Stop or folder claims", async () => {

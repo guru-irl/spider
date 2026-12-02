@@ -72,6 +72,14 @@ export interface LedgerHandle {
   read(): Ledger;
   update(mutate: (ledger: Ledger) => void): Ledger;
 }
+
+/** Persist the teardown role while the process environment is available. */
+export function registerOwnedProcess(handle: LedgerHandle, identity: ProcessIdentity, label: string,
+  options: { env: Readonly<Record<string, string>>; startsCores?: boolean }): void {
+  const startsCores = options.startsCores === true || options.env.HC_SOCKET !== undefined;
+  handle.update(ledger => { ledger.processes.push({ ...identity, label, group: true, ...(startsCores ? { startsCores: true } : {}) }); });
+}
+
 /** Registers the root before anything is started in it. */
 export function openLedger(directory: string, root: string): LedgerHandle {
   const id = basename(root), path = join(directory, `${id}.json`);

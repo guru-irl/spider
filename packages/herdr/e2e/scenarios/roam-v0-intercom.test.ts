@@ -1,20 +1,22 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
-import { lstat, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { existsSync, mkdtempSync } from 'node:fs';
+import { lstat, mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { expect } from 'vitest';
+import { expect, onTestFinished } from 'vitest';
 import { openDb } from '@spider/db-core';
 import { listV0RelayLinks } from '@spider/intercom/broker/roam-relay-client';
+import type { V0AgentRequest, V0RelayAgentRequest } from '@spider/intercom/roam-v0';
 import { mark, parentTurns } from '../fixtures/child-scripts.js';
 import {
   configureMachine, extraCore, launchFixturePi, observeV0Endpoints, observeV0Homes,
-  stageMachine, stageV0Homes, startFixtureBroker, viaRoute, type RelayEndpoint,
+  previousIntercomBuild, stageMachine, stageV0Homes, startFixtureBroker, viaRoute, type RelayEndpoint, type V0FixtureMachine,
 } from '../fixtures/roam-relays.js';
 import { HarnessError } from '../harness/environment.js';
 import type { HcResult } from '../harness/hc.js';
+import type { PackedBuild } from '../harness/pack.js';
 import { writeScript, type RpcDriver } from '../harness/pi.js';
 import type { OwnedProcess } from '../harness/processes.js';
 import { storyId, type ScenarioDefinition } from '../harness/scenario.js';
@@ -27,13 +29,15 @@ const boxName = 'matching-helper';
 const quote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
 
 interface Message { id: string; content: { text: string } }
-interface Entry { type: string; customType?: string; details?: { message?: Message } }
-interface Call { kind: string; requestId: string; messageId?: string; targetId?: string; reply: string; correlatedDelivery: boolean; dropped: boolean }
+type PersistedMessage = Message & { origin?: { machineId: string; machineAlias: string; remote?: true } };
+interface Entry { type: string; customType?: string; details?: { message?: Message; from?: PersistedMessage['origin'] } }
+interface Call { kind: string; requestId: string; messageId?: string; targetId?: string; reply: string; correlatedDelivery: boolean; fault: 'drop' | 'wrong-id' | null }
 interface ToolResult { content: { text: string }[]; details: Record<string, unknown> }
 
-async function messages(file: string): Promise<Message[]> {
+async function messages(file: string): Promise<PersistedMessage[]> {
   return (await readFile(file, 'utf8')).split('\n').slice(0, -1).filter(Boolean).map(line => JSON.parse(line) as Entry)
-    .flatMap(row => row.type === 'custom_message' && row.customType === 'intercom_message' && row.details?.message ? [row.details.message] : []);
+    .flatMap(row => row.type === 'custom_message' && row.customType === 'intercom_message' && row.details?.message
+      ? [{ ...row.details.message, origin: row.details.from }] : []);
 }
 
 function checkHc(result: HcResult): HcResult {
@@ -65,13 +69,13 @@ async function stopFixture(sessions: RpcDriver[], brokers: OwnedProcess[]): Prom
   if (errors.length) throw new AggregateError(errors, 'could not close packed intercom fixtures');
 }
 
-async function direct(suite: Suite, logs: Set<string>): Promise<void> {
+async function direct(suite: Suite, logs: Set<string>, packed: PackedBuild): Promise<void> {
   const cores = suite.cores!;
   const remoteCore = await extraCore(suite, 'b', 'direct-target');
   const [hub, first, second] = await Promise.all([
-    stageMachine(suite, cores.local, randomUUID(), 'mac.invalid', 'm0'),
-    stageMachine(suite, remoteCore, randomUUID(), 'first.invalid', 'm1'),
-    stageMachine(suite, cores.dest, randomUUID(), cores.machine, 'm2'),
+    stageMachine(suite, cores.local, randomUUID(), 'mac.invalid', 'm0', packed),
+    stageMachine(suite, remoteCore, randomUUID(), 'first.invalid', 'm1', packed),
+    stageMachine(suite, cores.dest, randomUUID(), cores.machine, 'm2', packed),
   ]);
   const machines = [hub, first, second];
   expect(new Set(machines.map(machine => machine.core.coreId)).size).toBe(3);
@@ -135,7 +139,7 @@ async function direct(suite: Suite, logs: Set<string>): Promise<void> {
       if (sessionMachines.indexOf(machine) === index) {
         const broker = `R22-direct-broker-${index}`;
         logs.add(join(suite.root, `${broker}.log`));
-        await startFixtureBroker(suite, machine.env, machine.agent, broker, brokers);
+        await startFixtureBroker(suite, machine.env, machine.agent, broker, brokers, packed.intercomBroker);
       }
       const label = `R22-direct-pi-${index}`;
       logs.add(join(suite.root, 'logs', `${label}.err`));
@@ -167,6 +171,7 @@ async function direct(suite: Suite, logs: Set<string>): Promise<void> {
       expect(without.some(row => row.id === remoteCore.coreId || row.name === first.alias)).toBe(false);
       await suite.evidence('R22-missing-route.json', without);
       await refuse(sender, 'no-direct-route', firstId, 'no-relay');
+      expect(existsSync(faultLog)).toBe(false);
     } finally { await addRoute(); }
 
     await refuse(sender, 'ambiguous', boxName, 'ambiguous');
@@ -186,18 +191,98 @@ async function direct(suite: Suite, logs: Set<string>): Promise<void> {
       finally { expect(setEpoch.run(epoch, firstId, epoch + 1).changes).toBe(1); }
     } finally { db.close(); }
 
-    await writeFile(join(fault, 'armed'), '', { flag: 'wx', mode: 0o600 });
-    const lost = await send(sender, 'lost-ack', firstId, secret);
-    expect(lost.details).toMatchObject({ error: true, delivered: false, delivery: 'unknown', outcomeKnown: false, retryable: false, path: 'direct' });
-    const lostId = messageId(lost);
-    deliveries.push({ id: lostId, recipient: 1, body: secret });
+    const target = live[1].found, source = live[0].found, scoped = live[3].found;
+    if (target.kind !== 'matches' || source.kind !== 'matches' || scoped.kind !== 'matches') throw new Error('Missing legacy pins');
+    const from = { ...source.targets[0], machineId: hub.machineId };
+    const lookup: V0AgentRequest = { version: 1, kind: 'lookup', requestId: randomUUID(), toMachineId: first.machineId,
+      from, selector: { by: 'name', value: boxName } };
+    function execHelper(machine: V0FixtureMachine, wire: unknown) {
+      const args = ['exec', ...(machine === hub ? [] : ['--on', machine.alias]), '--timeout', '15', '--stdin', '--',
+        '/usr/bin/env', `PI_CODING_AGENT_DIR=${machine.agent}`, process.execPath, machine.cli, '--global-root', machine.root,
+        'roam', 'agent', '--v0', 'intercom'];
+      return cores.hc(args, 'local', { input: JSON.stringify(wire) });
+    }
+    async function helper(machine: V0FixtureMachine, wire: V0AgentRequest | V0RelayAgentRequest, expected: object) {
+      const result = await execHelper(machine, wire);
+      const request = wire.version === 2 ? wire.request : wire;
+      expect(result.exitCode, result.stderr).toBe(0);
+      expect(result.json).toMatchObject({ version: 1, requestId: request.requestId, machineId: machine.machineId, ...expected });
+    }
+    await helper(first, lookup, { kind: 'matches', targets: target.targets });
+    const body = 'legacy helper receipt';
+    const delivery = { version: 1, kind: 'deliver', requestId: randomUUID(), toMachineId: first.machineId, from,
+      target: target.targets[0], message: { id: randomUUID(), timestamp: Date.now(), text: body } } as const;
+    await helper(first, delivery, { kind: 'socket_delivered', id: delivery.message.id });
+    deliveries.push({ id: delivery.message.id, recipient: 1, body });
+    const invalidBody = 'malformed helper request must not arrive';
+    const invalid = await execHelper(first, { ...delivery, version: 0, requestId: randomUUID(),
+      message: { id: randomUUID(), timestamp: Date.now(), text: invalidBody } });
+    expect(invalid.exitCode, invalid.stderr).toBe(2);
+    expect(invalid.stdout).toBe('');
+    expect(invalid.stderr).toContain('Invalid or unavailable private intercom request.');
+    refusedBodies.push(invalidBody);
+
+    for (const [label, patch, code] of [
+      ['wrong-destination', { toMachineId: second.machineId }, 'unauthorized'],
+      ['wrong-origin', { from: { ...from, machineId: second.machineId } }, 'unauthorized'],
+      ['wrong-scope', { target: scoped.targets[0] }, 'unauthorized'],
+      ['stale-source-home', { from: { ...from, homeEpoch: from.homeEpoch + 1 } }, 'changed'],
+      ['stale-target-pin', { target: { ...delivery.target, endpointEpoch: randomUUID() } }, 'changed'],
+    ] as const) {
+      const text = `${label} must not arrive`;
+      refusedBodies.push(text);
+      await helper(first, { ...delivery, ...patch, requestId: randomUUID(), message: { id: randomUUID(), timestamp: Date.now(), text } },
+        { kind: 'refused', code });
+    }
+    const boxLookup: V0AgentRequest = { ...lookup, requestId: randomUUID(), toMachineId: hub.machineId,
+      from: { ...delivery.target, machineId: first.machineId }, selector: { by: 'id', value: senderId } };
+    await helper(hub, boxLookup, { kind: 'refused', code: 'unauthorized' });
+    async function withRelayFormat(machine: V0FixtureMachine, index: number, run: () => Promise<void>) {
+      const routeFile = join(machine.root, 'roam', 'intercom-v0.json');
+      async function replace(relays: readonly string[]) {
+        await writeFile(`${routeFile}.next`, JSON.stringify({ ...configs[index], relays }), { mode: 0o600 });
+        await rename(`${routeFile}.next`, routeFile);
+      }
+      await replace([hub.machineId]);
+      try { await run(); }
+      finally { await replace(configs[index].relays); }
+    }
+    await withRelayFormat(hub, 0, () => helper(hub, { version: 2, relayId: hub.machineId, request: boxLookup },
+      { kind: 'refused', code: 'reply-only' }));
+    await withRelayFormat(first, 1, () => helper(first, { version: 2, relayId: hub.machineId,
+      request: { ...delivery, requestId: randomUUID(), message: { ...delivery.message, id: randomUUID(), text: 'unmatched reply' } },
+      thread: { kind: 'reply', replyTo: randomUUID() } }, { kind: 'refused', code: 'asker-no-longer-waiting' }));
+
+    const faults: { fault: Call['fault']; id: string }[] = [];
+    for (const faultType of ['drop', 'wrong-id'] as const) {
+      await writeFile(join(fault, 'armed'), faultType, { flag: 'wx', mode: 0o600 });
+      const unknown = await send(sender, `ack-${faultType}`, firstId, secret);
+      expect(unknown.details).toMatchObject({ error: true, delivered: false, delivery: 'unknown', outcomeKnown: false, retryable: false, path: 'direct' });
+      const id = messageId(unknown);
+      deliveries.push({ id, recipient: 1, body: secret });
+      faults.push({ fault: faultType, id });
+    }
     await accept('recovery', firstId, 1);
 
-    const attempts: Call[] = (await readFile(faultLog, 'utf8')).trim().split('\n').map(line => JSON.parse(line) as Call);
-    expect(attempts.filter(call => call.dropped)).toEqual([expect.objectContaining({
-      kind: 'deliver', targetId: firstId, messageId: lostId, reply: 'socket_delivered', correlatedDelivery: true,
-    })]);
-    expect(attempts.filter(call => call.messageId === lostId)).toHaveLength(1);
+    const oldTarget = live[2].found;
+    if (oldTarget.kind !== 'matches') throw new Error('Second target is missing its legacy pin');
+    await endpoints[2].pi.close();
+    const reopened = await launchFixturePi(suite, second.env, cwds[2], files[2], names[2], secondId, 'R22-re-registered', sessions);
+    const [{ found: newTarget }] = await observeV0Endpoints([{ ...endpoints[2], pi: reopened }], [homes[2]]);
+    if (newTarget.kind !== 'matches') throw new Error('Second target did not re-register');
+    expect(newTarget.targets[0].endpointEpoch).not.toBe(oldTarget.targets[0].endpointEpoch);
+    const stale = 'previous registration must not receive delivery';
+    await helper(second, { ...delivery, requestId: randomUUID(), toMachineId: second.machineId, target: oldTarget.targets[0],
+      message: { id: randomUUID(), timestamp: Date.now(), text: stale } }, { kind: 'refused', code: 'changed' });
+    refusedBodies.push(stale);
+    await accept('new-registration', secondId, 2);
+
+    const attempts: Call[] = (await readFile(faultLog, 'utf8')).split('\n').slice(0, -1).map(line => JSON.parse(line) as Call);
+    for (const { fault, id } of faults) {
+      expect(attempts.filter(call => call.messageId === id)).toEqual([expect.objectContaining({
+        kind: 'deliver', targetId: firstId, messageId: id, reply: 'socket_delivered', correlatedDelivery: true, fault,
+      })]);
+    }
     expect(await listV0RelayLinks(hub.agent)).toEqual([]);
     await waitFor('all delivered IDs appear on disk', () => Promise.all(files.map(messages)),
       rows => deliveries.every(({ id, recipient }) => rows[recipient].some(message => message.id === id)), deadline(30_000));
@@ -212,14 +297,21 @@ async function direct(suite: Suite, logs: Set<string>): Promise<void> {
     expect(rows.map(row => ({ id: row.id, body: row.content.text })).sort((a, b) => a.id.localeCompare(b.id)))
       .toEqual(deliveries.filter(item => item.recipient === index).map(({ id, body }) => ({ id, body })).sort((a, b) => a.id.localeCompare(b.id)));
     expect(rows.filter(row => refusedBodies.includes(row.content.text))).toEqual([]);
+    for (const row of rows) expect(row.origin).toMatchObject({ remote: true, machineId: hub.machineId, machineAlias: hub.alias });
   }
   for (const machine of machines) expect(existsSync(join(machine.root, 'roam', 'intercom', 'queue.db'))).toBe(false);
   await suite.evidence('R22-direct-receipts.json', { deliveries, persisted, refusedBodies });
 }
 
-async function ordinaryLocal(suite: Suite, logs: Set<string>): Promise<void> {
-  const root = suite.directories.SPIDER_GLOBAL_ROOT, agent = suite.directories.PI_CODING_AGENT_DIR;
-  const env = { ...suite.env, HC_SESSION: suite.cores!.local.namespace, HC_SOCKET: suite.cores!.local.socket };
+async function ordinaryLocal(suite: Suite, logs: Set<string>, packed: PackedBuild): Promise<void> {
+  const base = suite.ownPath(mkdtempSync(join(suite.root, 'o')));
+  onTestFinished(async () => {
+    const proof = await readFile(suite.cleanupProofPath, 'utf8').catch(() => undefined);
+    if (proof && JSON.parse(proof).clean === true) await rm(base, { recursive: true, force: true });
+  });
+  const core = suite.cores!.local;
+  const { root, agent, env } = await stageMachine(suite, { ...core, env: { ...core.env, HOME: join(base, 'h') } },
+    randomUUID(), 'local.invalid', relative(suite.root, base), packed);
   const sessions: RpcDriver[] = [], brokers: OwnedProcess[] = [];
   const body = 'ordinary offline replay';
   expect(existsSync(join(root, 'roam', 'intercom-v0.json'))).toBe(false);
@@ -234,7 +326,7 @@ async function ordinaryLocal(suite: Suite, logs: Set<string>): Promise<void> {
   }
   try {
     logs.add(join(suite.root, 'R22-local-broker.log'));
-    await startFixtureBroker(suite, env, agent, 'R22-local-broker', brokers);
+    await startFixtureBroker(suite, env, agent, 'R22-local-broker', brokers, packed.intercomBroker);
     const cwd = await suite.project('ordinary-local');
     const sender = await launch('R22-local-sender', cwd, ['--name', 'local-sender']);
     const target = await launch('R22-local-target', cwd, ['--name', 'local-recipient']);
@@ -286,9 +378,11 @@ async function packedIntercom(suite: Suite): Promise<void> {
   const terminalState = async () => checkHc(await suite.hc(['get', address, '--json'])).json;
   expect(await terminalState()).toMatchObject({ address, state: 'live' });
   const logs = new Set<string>([suite.cores.recordLog, suite.cores.viaLog]);
+  const packed = await previousIntercomBuild(suite);
+  console.log(`Legacy intercom story load: ${(await readFile('/proc/loadavg', 'utf8')).trim()}`);
   try {
-    await direct(suite, logs);
-    await ordinaryLocal(suite, logs);
+    await direct(suite, logs, packed);
+    await ordinaryLocal(suite, logs, packed);
   } finally {
     for (const [index, log] of [...logs].entries()) {
       if (!existsSync(log)) continue;

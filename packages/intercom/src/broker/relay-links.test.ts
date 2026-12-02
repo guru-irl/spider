@@ -400,11 +400,13 @@ describe("negotiated box outbox", () => {
     const offers = ids.map(id => send(id, start + 5000));
     try {
       const picked = hold("new-1", async () => {
+        // test-lessons-allow T7: The fixture uses fake timers to model an admission delay.
         await new Promise<void>(resolve => setTimeout(resolve, 300));
         return true;
       });
       await vi.advanceTimersByTimeAsync(1000);
       expect((await picked).submissions.map(offer => offer.operationId)).toEqual(ids);
+      // test-lessons-allow T6: Date.now is controlled by the fixture's fake clock.
       expect(Date.now() - start).toBeLessThan(2000);
     } finally { links.close(); await Promise.all(offers); }
   });

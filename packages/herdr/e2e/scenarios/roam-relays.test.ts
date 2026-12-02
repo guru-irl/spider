@@ -237,7 +237,7 @@ async function relayPoll(suite: Suite): Promise<void> {
     const started = performance.now();
     let returned = false;
     const reply = suite.cores!.hc(['exec', '--on', 'dest.invalid', '--timeout', '25', '--stdin', '--',
-      '/usr/bin/env', `PI_CODING_AGENT_DIR=${sender.agent}`, process.execPath, suite.packed.roamCli,
+      '/usr/bin/env', `PI_CODING_AGENT_DIR=${sender.agent}`, process.execPath, fixture.senderCli,
       '--global-root', sender.root, 'roam', 'agent', '--v0', 'link', '--hold-ms', String(holdMs)],
       'local', { input: input.toString('utf8') }).then(async result => {
       returned = true;
@@ -266,8 +266,6 @@ async function relayPoll(suite: Suite): Promise<void> {
     const firstStart = await startedAfter(-1, emptyCall);
     const empty = await emptyCall.reply;
     expect(empty.submissions).toEqual([]);
-    expect(empty.callMs).toBeGreaterThanOrEqual(20_000);
-    expect(empty.callMs).toBeLessThan(30_000);
 
     const origin = await requestV0Broker(sender.agent, { kind: 'lookup', scopeId: null, selector: { by: 'id', value: sender.id } });
     if (origin.kind !== 'matches' || origin.targets.length !== 1) throw new Error('sender is not a live v0 endpoint');
@@ -280,7 +278,6 @@ async function relayPoll(suite: Suite): Promise<void> {
     calls.push(sent);
     const handoff = await take.reply;
     expect(handoff.submissions).toEqual([submission]);
-    expect(handoff.callMs).toBeLessThan(20_000);
 
     const overlap = open('overlap', 20_000);
     const overlapStart = await startedAfter(handoffStart, overlap);

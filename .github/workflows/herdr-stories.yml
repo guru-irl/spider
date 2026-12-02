@@ -59,6 +59,13 @@ jobs:
           set -euo pipefail
           matrix=$(node packages/herdr/e2e/controls/ci-matrix.mjs "$REQUESTED_STORIES")
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          legacy=$(node -e '
+            const { legacyIntercom } = require("./packages/herdr/e2e/controls/ci-stories.json");
+            if (JSON.parse(process.argv[1]).include.some(({ story }) => legacyIntercom.stories.includes(story))) {
+              if (!/^[a-f0-9]{40}$/.test(legacyIntercom.revision)) throw new Error("Invalid compatibility revision");
+              process.stdout.write(legacyIntercom.revision);
+            }' "$matrix")
+          echo "legacy=$legacy" >> "$GITHUB_OUTPUT"
 
       # The root prepare script runs npm run build once during npm ci.
       - name: Install and build
@@ -82,6 +89,31 @@ jobs:
             if [[ "$log" -nt "$newest" ]]; then newest=$log; fi
           done
           tail -n 100 -- "$newest"
+
+      - name: Check out the pre-link revision
+        if: steps.selection.outputs.legacy != ''
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.selection.outputs.legacy }}
+          path: .spider/scratch/pre-link-source
+          persist-credentials: false
+
+      - name: Build the pre-link package and its dependencies
+        if: steps.selection.outputs.legacy != ''
+        working-directory: .spider/scratch/pre-link-source
+        env:
+          LEGACY_REVISION: ${{ steps.selection.outputs.legacy }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$LEGACY_REVISION"
+          TMPDIR="$GITHUB_WORKSPACE/.spider/scratch/tmp" npm ci
+          package="$RUNNER_TEMP/compat-intercom"
+          mkdir -p "$package"
+          npm pack --ignore-scripts --pack-destination "$package"
+          tar -xzf "$package"/*.tgz -C "$package"
+          rm -- "$package"/*.tgz
+          mv node_modules "$package/node_modules"
+          printf '%s\n' "$LEGACY_REVISION" > "$package/revision"
 
       - name: Install the pinned Linux core
         run: |
@@ -111,11 +143,14 @@ jobs:
           cp "$(dirname "$SPIDER_HERDR_E2E_HC")/herdr-core" "$RUNNER_TEMP/ci-core/herdr-core"
           node --version > "$RUNNER_TEMP/ci-core/node-version"
           # Stories run on Linux x64; ONNX binaries for other platforms cannot load there.
+          set -- ci-core
+          if [ -d "$RUNNER_TEMP/compat-intercom" ]; then set -- "$@" compat-intercom; fi
           tar -czf "$RUNNER_TEMP/herdr-build.tar.gz" \
             --exclude='node_modules/onnxruntime-node/bin/*/darwin' \
             --exclude='node_modules/onnxruntime-node/bin/*/win32' \
             --exclude='node_modules/onnxruntime-node/bin/*/linux/arm64' \
-            -C "$GITHUB_WORKSPACE" node_modules dist -C "$RUNNER_TEMP" ci-core
+            --exclude='compat-intercom/node_modules/@spider' \
+            -C "$GITHUB_WORKSPACE" node_modules dist -C "$RUNNER_TEMP" "$@"
           (cd "$RUNNER_TEMP" && sha256sum herdr-build.tar.gz > herdr-build.sha256)
 
       - name: Upload shared build
@@ -181,6 +216,10 @@ jobs:
           install -m 755 ci-core/hc "$directory/hc"
           install -m 755 ci-core/herdr-core "$directory/herdr-core"
           rm -r ci-core
+          if [ -d compat-intercom ]; then
+            mv compat-intercom "$parent/compat-intercom"
+            ln -s "$parent/compat-intercom/node_modules" "$parent/compat-intercom/package/node_modules"
+          fi
           checksum=$(node -p "require('./packages/herdr/e2e/controls/ci-stories.json').binarySha256")
           printf '%s  %s\n' "$checksum" "$directory/hc" | sha256sum --check
           echo "SPIDER_HERDR_E2E_HC=$directory/hc" >> "$GITHUB_ENV"
@@ -206,10 +245,12 @@ jobs:
             export SPIDER_HERDR_E2E_DEADLINE="$step_deadline"
           fi
           stories="$STORY"
+          if [ -r /proc/loadavg ]; then printf 'Runner load: %s\n' "$(</proc/loadavg)"; fi
+          printf 'Story deadline (Unix ms): %s\n' "$SPIDER_HERDR_E2E_DEADLINE"
           env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID -u SPIDER_HERDR_E2E -u SPIDER_HERDR_APP_TESTS -u SPIDER_HERDR_REAL_MACHINE -u SPIDER_HERDR_TEST_DISPLAY_UUID XDG_RUNTIME_DIR= TMPDIR="$PWD/.spider/scratch/tmp" npm run test:herdr:e2e -- --built --tier headless --story "$stories"
 
       - name: Upload intercom evidence
-        if: success() && (matrix.story == 'R19' || matrix.story == 'R22')
+        if: success() && (matrix.story == 'R19' || matrix.story == 'R22' || matrix.story == 'H-relay-poll')
         uses: actions/upload-artifact@v4
         with:
           name: herdr-headless-evidence-${{ matrix.story }}
@@ -218,6 +259,18 @@ jobs:
             .spider/scratch/e2/_evidence/${{ matrix.story }}/
           include-hidden-files: true
           if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload negotiated intercom evidence
+        if: "!cancelled() && startsWith(matrix.story, 'R24') && (steps.headless_story.outcome == 'success' || steps.headless_story.outcome == 'failure')"
+        uses: actions/upload-artifact@v4
+        with:
+          name: herdr-headless-evidence-${{ matrix.story }}
+          path: |
+            .spider/scratch/e2/*/stories/${{ matrix.story }}.json
+            .spider/scratch/e2/_evidence/${{ matrix.story }}/
+          include-hidden-files: true
+          if-no-files-found: ${{ steps.headless_story.outcome == 'success' && 'error' || 'warn' }}
           retention-days: 7
 
       - name: Upload R23 evidence

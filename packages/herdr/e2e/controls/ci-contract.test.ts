@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join, matchesGlob, relative, resolve } from 'node:path';
 import ts from 'typescript';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, onTestFinished } from 'vitest';
 import { parse } from 'yaml';
 
 type Step = { id?: string; name?: string; uses?: string; run?: string; if?: string; env?: Record<string, string>; with?: Record<string, string>; 'timeout-minutes'?: number | string };
@@ -194,6 +194,34 @@ describe('headless story matrix', () => {
     expect(matrixFor('').map(row => row.story)).not.toContain('R22');
   });
 
+  it('selects one job per requested intercom case with a separate latency job', () => {
+    expect(matrixFor('R24,R24-latency,R24-old-hub,R24-old-box')).toEqual([
+      { story: 'R24', timeout: 3 }, { story: 'R24-latency', timeout: 5 },
+      { story: 'R24-old-hub', timeout: 3 }, { story: 'R24-old-box', timeout: 3 },
+    ]);
+  });
+
+  it('prepares the pinned package only when the selected stories use it', () => {
+    const prepare = workflow('herdr-stories').jobs.prepare!;
+    const selection = step(prepare, 'Select stories');
+    const previous = 'a5d68483b1953210f5d91ebeb51e9dd273511b2d';
+    const root = mkdtempSync(join(process.cwd(), '.spider/scratch/pre-link-contract-'));
+    onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+    for (const [stories, revision] of [['R24,R24-latency', ''], ['R24-old-hub,R24-old-box,R22,H-relay-poll,R19', previous], ['', previous]]) {
+      const output = join(root, 'selection');
+      writeFileSync(output, '');
+      const result = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', selection.run!], {
+        env: { ...process.env, REQUESTED_STORIES: stories, GITHUB_OUTPUT: output }, encoding: 'utf8',
+      });
+      expect(result.status, result.stderr).toBe(0);
+      expect(readFileSync(output, 'utf8').trimEnd().split('\n').at(-1)).toBe(`legacy=${revision}`);
+    }
+    const checkout = step(prepare, 'Check out the pre-link revision');
+    expect(checkout.with).toMatchObject({ ref: '${{ steps.selection.outputs.legacy }}', 'persist-credentials': false });
+    expect(checkout.if).toBe("steps.selection.outputs.legacy != ''");
+    expect(step(prepare, 'Build the pre-link package and its dependencies').if).toBe(checkout.if);
+  });
+
   it('uploads R23 evidence after either explicit story outcome without adding it to the default matrix', () => {
     expect(matrixFor('R23').map(row => row.story)).toEqual(['R23']);
     expect(matrixFor('').map(row => row.story)).not.toContain('R23');
@@ -306,8 +334,9 @@ describe('headless story matrix', () => {
       expect(result.status, result.stderr).toBe(0);
       const expected = Array.from({ length: 100 }, (_, index) => `line ${index + 6}`).join('\n') + '\n';
       expect(result.stdout).toBe(expected);
+      const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^npm_config_/i.test(name)));
       const realNpm = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', log.run!], {
-        env: { ...process.env, RUNNER_TEMP: root, NPM_CONFIG_CACHE: cache }, encoding: 'utf8',
+        env: { ...env, RUNNER_TEMP: root, NPM_CONFIG_CACHE: cache }, encoding: 'utf8',
       });
       expect(realNpm.status, realNpm.stderr).toBe(0);
       expect(realNpm.stdout).toBe(expected);
@@ -395,7 +424,7 @@ for (const line of lines) {
     expect(artifacts.if).toBe('failure()');
     expect(artifacts.with?.name).toBe('herdr-headless-failures-${{ matrix.story }}');
     const evidence = step(story, 'Upload intercom evidence');
-    expect(evidence.if).toBe("success() && (matrix.story == 'R19' || matrix.story == 'R22')");
+    expect(evidence.if).toBe("success() && (matrix.story == 'R19' || matrix.story == 'R22' || matrix.story == 'H-relay-poll')");
     expect(evidence.with).toMatchObject({ name: 'herdr-headless-evidence-${{ matrix.story }}', 'if-no-files-found': 'error', 'retention-days': 7 });
     expect(evidence.with?.path).toContain('.spider/scratch/e2/*/stories/${{ matrix.story }}.json');
     expect(evidence.with?.path).toContain('.spider/scratch/e2/_evidence/${{ matrix.story }}/');
@@ -415,6 +444,9 @@ describe('PR relay story gate', () => {
   const starts = [
     'packages/herdr/e2e/scenarios/roam-relays.test.ts',
     'packages/herdr/e2e/scenarios/roam-v0-intercom.test.ts',
+    'packages/herdr/e2e/scenarios/roam-intercom-link.test.ts',
+    'packages/herdr/e2e/fixtures/roam-intercom-poll-hook.mjs',
+    'packages/herdr/e2e/fixtures/roam-intercom-timing.mjs',
     'packages/herdr/e2e/fixtures/roam-v0-ack.mjs',
     'packages/herdr/e2e/fixtures/scripted-provider.ts',
     'packages/herdr/e2e/fixtures/pi-observer.ts',
@@ -449,7 +481,7 @@ describe('PR relay story gate', () => {
       getCurrentDirectory: () => root, getCanonicalFileName: file => file, getNewLine: () => '\n',
     }));
     const pending = starts.map(file => resolve(root, file));
-    const reached = new Set<string>();
+    const reached = new Set<string>(), rawFiles = new Set<string>();
     while (pending.length) {
       const file = pending.pop()!;
       if (reached.has(file)) continue;
@@ -468,6 +500,13 @@ describe('PR relay story gate', () => {
         }
         // `import("x").T` type nodes are erased too, so ImportTypeNode adds no edge.
         if (specifier?.startsWith('.') || specifier?.startsWith('@spider/')) {
+          // Vite includes the raw file contents without running its imports.
+          if (specifier.startsWith('.') && specifier.endsWith('?raw')) {
+            const raw = resolve(file, '..', specifier.slice(0, -4));
+            if (!existsSync(raw)) throw new Error(`Missing raw file ${specifier} in ${relative(root, file)}`);
+            rawFiles.add(raw);
+            return;
+          }
           const direct = specifier.startsWith('.') ? resolve(file, '..', specifier) : undefined;
           const resolved = direct && ts.sys.fileExists(direct) ? direct : ts.resolveModuleName(specifier, file, parsed.options, ts.sys).resolvedModule?.resolvedFileName;
           if (!resolved) throw new Error(`Cannot resolve ${specifier} imported by ${relative(root, file)}`);
@@ -482,7 +521,7 @@ describe('PR relay story gate', () => {
       };
       visit(sourceFile);
     }
-    return [...reached].map(file => relative(root, file)).sort();
+    return [...new Set([...reached, ...rawFiles])].map(file => relative(root, file)).sort();
   }
 
   it('covers the roaming story runtime import closure', () => {

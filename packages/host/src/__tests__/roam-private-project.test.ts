@@ -295,11 +295,14 @@ function countBusyWaits() {
   const statement = Object.getPrototypeOf(probe.prepare("SELECT 1")) as Record<"run" | "get" | "all", (...args: unknown[]) => unknown>;
   const database = Object.getPrototypeOf(probe.raw) as { exec: (...args: unknown[]) => unknown };
   probe.close();
-  let count = 0;
-  const observe = (original: (...args: unknown[]) => unknown) => function(this: unknown, ...args: unknown[]) {
+  const waits: { file: string; timeoutMs: unknown }[] = [];
+  const observe = (original: (...args: unknown[]) => unknown) => function(this: Db["raw"] | ReturnType<Db["prepare"]>, ...args: unknown[]) {
     try { return original.apply(this, args); }
     catch (error) {
-      if (String((error as { code?: string }).code).startsWith("SQLITE_BUSY")) count++;
+      if (String((error as { code?: string }).code).startsWith("SQLITE_BUSY")) {
+        const connection = "database" in this ? this.database : this;
+        waits.push({ file: connection.name, timeoutMs: connection.pragma("busy_timeout", { simple: true }) });
+      }
       throw error;
     }
   };
@@ -309,10 +312,10 @@ function countBusyWaits() {
   });
   const originalExec = database.exec;
   spies.push(vi.spyOn(database, "exec").mockImplementation(observe(originalExec)));
-  return { count: () => count, restore: () => { for (const spy of spies) spy.mockRestore(); } };
+  return { waits, count: () => waits.length, restore: () => { for (const spy of spies) spy.mockRestore(); } };
 }
 
-it.each(["repo", "catalog"] as const)("keeps a linked embedding tick short when the %s is write-locked", async locked => {
+it.each(["repo", "catalog"] as const)("gives up after one capped SQLite wait when the %s is write-locked", async locked => {
   const repo = openRepo(project);
   let owner: string;
   try {
@@ -331,12 +334,9 @@ it.each(["repo", "catalog"] as const)("keeps a linked embedding tick short when 
     try {
       const waits = countBusyWaits();
       try {
-        const started = vi.getRealSystemTime();
         await vi.advanceTimersByTimeAsync(150);
         await runtime.pause();
-        const elapsed = vi.getRealSystemTime() - started;
-        expect(waits.count()).toBe(1);
-        expect(elapsed).toBeLessThan(1000);
+        expect(waits.waits).toEqual([{ file: lockFile, timeoutMs: 250 }]);
       } finally { waits.restore(); }
       expect(getEmbeddingRuntimeErrors().errors).toBe(beforeErrors);
     } finally { await unlock(); }
@@ -348,19 +348,18 @@ it.each(["repo", "catalog"] as const)("keeps a linked embedding tick short when 
   } finally { await runtime.stop(); vi.useRealTimers(); }
 }, 10000);
 
-it("keeps linked embedding diagnostic writes short when the catalog is locked", async () => {
+it("gives up after one capped SQLite wait writing a diagnostic when the catalog is locked", async () => {
   vi.useFakeTimers();
   const runtime = new HostEmbeddingRuntime(() => ({ cwd: launchFolder, sessionManager: { getSessionId: () => sessionId } }));
   try {
     runtime.start();
-    const unlock = await holdEmbeddingWriteLock(join(root, "spider.db"));
+    const lockFile = join(root, "spider.db");
+    const unlock = await holdEmbeddingWriteLock(lockFile);
     try {
       const waits = countBusyWaits();
       try {
-        const started = vi.getRealSystemTime();
         embeddingDiagnostic("fixture diagnostic");
-        expect(waits.count()).toBe(1);
-        expect(vi.getRealSystemTime() - started).toBeLessThan(1000);
+        expect(waits.waits).toEqual([{ file: lockFile, timeoutMs: 250 }]);
       } finally { waits.restore(); }
     } finally { await unlock(); }
     let snapshot = openProjectReadOnly(project)!;

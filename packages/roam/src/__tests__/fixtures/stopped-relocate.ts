@@ -1,8 +1,10 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import Database from "better-sqlite3";
 import { createHash } from "node:crypto";
 import { migrate, openDb, openDbAt, openProject, openProjectReadOnly, openRepo, openRepoReadOnly, paths, resolveProject, setGlobalDbPathForTests, type Db } from "@spider/db-core";
-import { openLinkedStore, verifyStoreLink } from "@spider/db-core/roam/store-links";
+import { listStoreLinks, openLinkedStore, readFolderAssociation, verifyStoreLink } from "@spider/db-core/roam/store-links";
+import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { writeRoamMachineRole } from "@spider/db-core/roam/machine-role";
 import { enableMemoryCapture, seedSession } from "@spider/db-core/roam/seed";
 import type { StoreKey } from "@spider/db-core/roam/types";
@@ -18,12 +20,14 @@ import * as nativePaths from "../../../../db-core/src/native-paths";
 import { DEFAULT_LIMITS, disabledIntercom, type Peer, type RoamConfig, type Transport } from "../../contracts";
 import { sameManagedHome } from "../../relocate/home";
 import { createRelocateJournal } from "../../relocate/journal";
+import { nativeOriginRecord } from "../../relocate/ordinary-source";
+import type { NativeOrigin } from "../../relocate/folder-registry";
 import * as local from "../../relocate/local";
 import * as processes from "../../relocate/local-process";
 import { handleRelocateAgent, type RelocateAgentRequest } from "../../relocate/remote";
 import { createV0Runtime, type V0Runtime } from "../../relocate/runtime";
 import { createSessionStopStore } from "../../relocate/session-stop-store";
-import type { ContextRelocatePlan, RelocateAdapterOptions, RelocateHome, RelocateId, RelocateJournal, SessionId } from "../../relocate/types";
+import type { ContextRelocatePlan, PlacementV1, RelocateAdapterOptions, RelocateHome, RelocateId, RelocateJournal, SessionId } from "../../relocate/types";
 
 export const mac = "11111111-1111-4111-8111-111111111111";
 export const source = "22222222-2222-4222-8222-222222222222";
@@ -32,10 +36,11 @@ export const id = "stopped-move" as SessionId;
 const key = "worktree:fixture-repo:fixture-workspace";
 const repoKey = "fixture-repo";
 const cleanup: Array<() => void | Promise<void>> = [];
-afterEach(async () => {
+async function closeContextFixture() {
   try { for (const close of cleanup.splice(0).reverse()) await close(); }
   finally { setGlobalDbPathForTests(null); vi.restoreAllMocks(); vi.unstubAllEnvs(); }
-});
+}
+afterEach(closeContextFixture);
 
 const runGit: RelocateAdapterOptions["git"]["run"] = async (cwd, argv, options) => execFileSync(argv[0], argv.slice(1), {
   cwd, input: options?.stdin, stdio: ["pipe", "pipe", "pipe"],
@@ -89,8 +94,8 @@ interface ContextRelocateFixture {
   arrivalExists(): boolean;
 }
 // These tests exercise durable records and lost RPC replies, not disk loss.
-// Keep real writes, renames, and the SQLite commits. Skip file flushes only
-// under the one owned case directory; native database I/O is unchanged.
+// Keep real writes, renames, and SQLite commits. Skip crash flushes only
+// under the one owned case directory, including journal and transfer DBs.
 const fixtureIo = vi.hoisted(() => ({ root: null as string | null, fds: new Set<number>() }));
 function fixtureOwns(file: unknown): boolean {
   const root = fixtureIo.root;
@@ -134,10 +139,22 @@ vi.mock("node:fs/promises", async load => {
   };
 });
 
-export async function contextRelocateFixture({ stopped = false }: { stopped?: boolean } = {}): Promise<ContextRelocateFixture> {
+type VisitedSnapshot = { directory: string; from: string; files: readonly string[] };
+const policyPath = "roam/move-policy.json", approvalPath = "roam/move-policy.sha256";
+const folderRecords = "roam/move-folders";
+function fixtureRoot(prefix: string): string {
   const parent = dirname(scratchDbPath("context-move"));
   mkdirSync(parent, { recursive: true });
-  const caseRoot = mkdtempSync(join(parent, "mv-"));
+  return mkdtempSync(join(parent, prefix));
+}
+function writeWhole(file: string, value: string | Buffer) {
+  writeFileSync(`${file}.new`, value, { mode: 0o600, flag: "wx" });
+  renameSync(`${file}.new`, file);
+}
+
+export async function contextRelocateFixture({ stopped = false, baseline }: { stopped?: boolean; baseline?: VisitedSnapshot } = {}): Promise<ContextRelocateFixture> {
+  if (stopped && baseline) throw new Error("Visited snapshots start running");
+  const caseRoot = fixtureRoot("mv-");
   fixtureIo.root = caseRoot;
   cleanup.push(() => {
     fixtureIo.root = null;
@@ -145,6 +162,16 @@ export async function contextRelocateFixture({ stopped = false }: { stopped?: bo
     proc.clear();
     rmSync(caseRoot, { recursive: true, force: true });
   });
+  const pragma = Database.prototype.pragma;
+  vi.spyOn(Database.prototype, "pragma").mockImplementation(function (this: Database.Database, source, options) {
+    if (fixtureOwns(this.name) && /^synchronous\s*=/.test(source)) source = "synchronous = OFF";
+    return pragma.call(this, source, options);
+  });
+  if (baseline) for (const file of baseline.files) {
+    const target = join(caseRoot, file);
+    mkdirPath(dirname(target));
+    copyFileSync(join(baseline.directory, file), target, constants.COPYFILE_FICLONE);
+  }
   function replica(name: "hub" | "box", machineId: string): FixtureReplica {
     const root = mkdirPath(join(caseRoot, name));
     const db = openDb(join(root, "store.db"));
@@ -159,6 +186,7 @@ export async function contextRelocateFixture({ stopped = false }: { stopped?: bo
   const arrival = join(boxHome, "src", "arrival"), boxParent = join(boxHome, "src");
   const hubAgent = join(hub.root, "agent"), boxAgent = join(box.root, "agent");
   const file = join(hubAgent, "sessions", "native", `first_${id}.jsonl`);
+  const boxTranscript = join(boxAgent, "sessions", "roaming", `${id}.jsonl`);
   const originalFolder = identity(mkdirPath(cwd));
   const state = mkdirPath(join(bound, ".spider"));
   mkdirPath(boxParent); mkdirPath(join(boxAgent, "sessions")); mkdirPath(join(hubAgent, "sessions", "native"));
@@ -166,19 +194,28 @@ export async function contextRelocateFixture({ stopped = false }: { stopped?: bo
   const stamp = "2020-01-01T00:00:00Z";
   const body = JSON.stringify({ type: "message", id: "entry", parentId: null, timestamp: stamp,
     message: { role: "user", content: [{ type: "text", text: "same session history" }] } }) + "\n";
-  writeFileSync(file, JSON.stringify({ type: "session", version: 3, id, cwd, timestamp: stamp }) + "\n" + body, { mode: 0o600 });
+  if (!baseline) writeWhole(file, JSON.stringify({ type: "session", version: 3, id, cwd, timestamp: stamp }) + "\n" + body);
   const project = openDbAt(join(state, "project.db"), "worktree"), repo = openDbAt(join(state, "repo.db"), "repo");
   cleanup.push(() => project.close(), () => repo.close());
-  for (const db of [project, repo]) db.prepare("UPDATE roam_meta SET machine_id=?").run(mac);
-  hub.db.prepare("INSERT INTO projects(project_key,real_path,db_path,created_at,last_seen_at) VALUES (?,?,?,1,1)")
-    .run(bound, bound, project.raw.name);
-  hub.db.prepare("INSERT INTO session_bindings VALUES (?,?,1)").run(id, bound);
-  project.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)").run(id, mac);
-  project.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('unrelated',1,?)").run(mac);
-  project.prepare("INSERT INTO roam_sessions(session_id,epoch,state) VALUES ('unrelated',1,'active')").run();
-  project.prepare("INSERT INTO runs(id,session_id,agent,status) VALUES ('unrelated-run','unrelated','worker','running')").run();
-  project.prepare("INSERT INTO todos(session_id,seq,text,created_at) VALUES (?,1,'hub todo',1)").run(id);
-  repo.prepare("INSERT INTO memory(uuid,category,content,created_at) VALUES ('hub-memory','fixture','hub memory',1)").run();
+  if (baseline) {
+    restoreVisitedCatalogs(baseline, caseRoot, hub, box, cwd, bound, arrival);
+    for (const [transcript, currentCwd] of [[file, cwd], [boxTranscript, arrival]]) {
+      const bytes = readFileSync(transcript), newline = bytes.indexOf(10);
+      const header = JSON.parse(bytes.subarray(0, newline).toString("utf8"));
+      writeWhole(transcript, Buffer.concat([Buffer.from(JSON.stringify({ ...header, cwd: currentCwd }) + "\n"), bytes.subarray(newline + 1)]));
+    }
+  } else {
+    for (const db of [project, repo]) db.prepare("UPDATE roam_meta SET machine_id=?").run(mac);
+    hub.db.prepare("INSERT INTO projects(project_key,real_path,db_path,created_at,last_seen_at) VALUES (?,?,?,1,1)")
+      .run(bound, bound, project.raw.name);
+    hub.db.prepare("INSERT INTO session_bindings VALUES (?,?,1)").run(id, bound);
+    project.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)").run(id, mac);
+    project.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('unrelated',1,?)").run(mac);
+    project.prepare("INSERT INTO roam_sessions(session_id,epoch,state) VALUES ('unrelated',1,'active')").run();
+    project.prepare("INSERT INTO runs(id,session_id,agent,status) VALUES ('unrelated-run','unrelated','worker','running')").run();
+    project.prepare("INSERT INTO todos(session_id,seq,text,created_at) VALUES (?,1,'hub todo',1)").run(id);
+    repo.prepare("INSERT INTO memory(uuid,category,content,created_at) VALUES ('hub-memory','fixture','hub memory',1)").run();
+  }
 
   const peer: Peer = { machineId: destination, globalRoot: box.root, alias: "arrival.invalid", node: 'node', pi: 'pi', cli: 'spider', core: 'core' };
   const config: RoamConfig = { enabled: true, role: "hub", machineId: mac, hubMachineId: mac,
@@ -193,10 +230,15 @@ export async function contextRelocateFixture({ stopped = false }: { stopped?: bo
   const approve = (overrides: Record<string, unknown> = {}) => {
     const policy = JSON.stringify({ version: 1, approvedParents: [{ path: boxParent, ...identity(boxParent), namePattern: "[a-z]+" }],
       protectedEntries: [], overrides: [], requireOverride: [], freeBytesFloor: 0, blockedWindows: [], ...overrides });
-    writeFileSync(join(box.root, "roam", "move-policy.json"), policy, { mode: 0o600 });
-    writeFileSync(join(box.root, "roam", "move-policy.sha256"), createHash("sha256").update(policy).digest("hex") + "\n", { mode: 0o600 });
+    writeWhole(join(box.root, policyPath), policy);
+    writeWhole(join(box.root, approvalPath), createHash("sha256").update(policy).digest("hex") + "\n");
   };
-  approve();
+  if (baseline) {
+    const policy = JSON.parse(readFileSync(join(box.root, policyPath), "utf8"));
+    approve({ ...policy, approvedParents: policy.approvedParents.map((parent: { namePattern: string }) => ({
+      ...parent, path: boxParent, ...identity(boxParent),
+    })) });
+  } else approve();
   // No real Pi or Herdr launches. The scenario drives the production control RPCs,
   // journal, row exchange and artifact transport with an in-process wire.
   vi.stubEnv("HOME", hubHome);
@@ -383,7 +425,6 @@ export async function contextRelocateFixture({ stopped = false }: { stopped?: bo
       box.db.prepare("UPDATE roam_meta SET importing=0").run();
     }).immediate();
   }
-  const boxTranscript = join(boxAgent, "sessions", "roaming", `${id}.jsonl`);
   return { runtime, target, hub, box, config, cwd, bound, arrival, boxAgent, boxTranscript, file, body, originalFolder, project, repo, calls, launches, approve,
     moveJournal: createRelocateJournal(runtime.options.journal, mac), stopStore, membership, writeBoxHome,
     holdArrivalObservation() { observeArrival = false; }, observeArrival() { observeArrival = true; advance(1); }, advance,
@@ -419,6 +460,84 @@ export async function contextRelocateFixture({ stopped = false }: { stopped?: bo
     },
     arrivalExists() { return existsSync(arrival); },
   };
+}
+
+// Only settled state is copied. The next move uses its own journal and
+// staging directories. Keep streams, generations, cursors and session rows;
+// rebase file paths and proofs that necessarily change on copying a file.
+async function snapshotVisited(f: ContextRelocateFixture, directory: string): Promise<VisitedSnapshot> {
+  const from = dirname(f.hub.root), files: string[] = [];
+  const target = (path: string) => {
+    const name = relative(from, path);
+    files.push(name);
+    const copy = join(directory, name);
+    mkdirPath(dirname(copy));
+    return copy;
+  };
+  for (const db of [f.hub.db, f.box.db, f.project, f.repo]) await db.raw.backup(target(db.raw.name));
+  for (const link of listStoreLinks(f.box.db)) {
+    const db = openLinkedStore(f.box.db, link, file => openDb(file, { fileMustExist: true, checkpointOnClose: false }));
+    try { await db.raw.backup(target(link.file)); } finally { db.close(); }
+  }
+  const claims = join(f.box.root, folderRecords);
+  for (const path of [f.file, f.boxTranscript, join(f.box.root, policyPath), join(f.box.root, approvalPath),
+    ...readdirSync(claims).map(name => join(claims, name))]) copyFileSync(path, target(path), constants.COPYFILE_FICLONE);
+  for (const file of files) chmodSync(join(directory, file), 0o600);
+  return { directory, from, files };
+}
+
+export async function snapshotVisitedBox(onClose: (close: () => void) => void) {
+  const directory = fixtureRoot("mv-baseline-");
+  onClose(() => rmSync(directory, { recursive: true, force: true }));
+  try {
+    const f = await contextRelocateFixture();
+    expect(await f.relocate()).toMatchObject({ ok: true, value: { home: { machineId: destination, state: "running", epoch: 3 } } });
+    const away = await snapshotVisited(f, join(directory, "away"));
+    expect(await f.relocate(mac)).toMatchObject({ ok: true, value: { home: { machineId: mac, state: "running", epoch: 5 } } });
+    const home = await snapshotVisited(f, join(directory, "home"));
+    return { away, home };
+  } finally { await closeContextFixture(); }
+}
+
+function restoreVisitedCatalogs(baseline: VisitedSnapshot, to: string, hub: FixtureReplica, box: FixtureReplica,
+  cwd: string, bound: string, arrival: string) {
+  const rebase = (path: string) => {
+    if (!path.startsWith(baseline.from + sep)) throw new Error("Path outside visited fixture");
+    return join(to, relative(baseline.from, path));
+  };
+  const oldPath = (path: string) => join(baseline.from, relative(to, path));
+  mkdirPath(arrival);
+  hub.db.prepare("UPDATE projects SET project_key=?,real_path=?,db_path=replace(db_path,?,?) WHERE project_key=?")
+    .run(bound, bound, baseline.from, to, oldPath(bound));
+  hub.db.prepare("UPDATE session_bindings SET worktree_root=? WHERE session_id=?").run(bound, id);
+  const native = readLocal<NativeOrigin>(hub.db, nativeOriginRecord, id)!;
+  const origin = { ...native, folder: { path: cwd, ...identity(cwd) }, file: rebase(native.file) };
+  writeLocal(hub.db, nativeOriginRecord, id, origin);
+  for (const [replica, folderPath] of [[hub, cwd], [box, arrival]] as const) {
+    const db = replica.db;
+    for (const link of listStoreLinks(db)) {
+      const file = rebase(link.file), { dev, ino } = identity(file);
+      db.prepare("UPDATE roam_store_links SET file=?,dev=?,ino=? WHERE store_key=?").run(file, dev, ino, link.key);
+    }
+    const association = readFolderAssociation(db, oldPath(folderPath));
+    if (association) {
+      const { dev, ino } = identity(folderPath);
+      db.prepare("UPDATE roam_folder_associations SET path=?,dev=?,ino=? WHERE path=?").run(folderPath, dev, ino, association.path);
+    }
+    const placement = readLocal<PlacementV1>(db, "relocate-managed", id)!;
+    writeLocal(db, "relocate-managed", id, { ...placement, cwd: folderPath, file: rebase(placement.file),
+      nativeOrigin: replica === hub ? origin : null });
+    db.prepare("UPDATE roam_locations SET cwd=replace(cwd,?,?),file=replace(file,?,?)")
+      .run(baseline.from, to, baseline.from, to);
+  }
+  const claims = join(box.root, folderRecords);
+  const [claim, ...other] = readdirSync(claims);
+  if (!claim || other.length) throw new Error("Expected one visited folder claim");
+  const record = JSON.parse(readFileSync(join(claims, claim), "utf8"));
+  const digest = createHash("sha256").update(`${box.machineId}\0${arrival}`).digest("hex");
+  const renamed = join(claims, `${digest}.json`);
+  renameSync(join(claims, claim), renamed);
+  writeWhole(renamed, JSON.stringify({ ...record, path: arrival, ...identity(arrival) }));
 }
 
 function mkdirPath(path: string): string {

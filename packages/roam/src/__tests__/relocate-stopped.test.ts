@@ -1,7 +1,7 @@
-import { contextRelocateFixture, destination, id, mac, source } from "./fixtures/stopped-relocate";
+import { contextRelocateFixture, destination, id, mac, snapshotVisitedBox, source } from "./fixtures/stopped-relocate";
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { deferred } from "./relocate-fakes";
 import { openDb } from "@spider/db-core";
 import { ensurePrivateStoreLink } from "@spider/db-core/roam/repo-map";
@@ -203,56 +203,57 @@ it("returns to the original Mac folder without replacing its Pi settings", async
   expect(f.launches).toEqual([destination, mac]);
 });
 
-it.each([true, false])("automatically starts without importing an ordinary file edit (existing arrival=%s)", async revisit => {
-  const f = await contextRelocateFixture();
-  if (revisit) {
-    expect(await f.relocate()).toMatchObject({ ok: true });
-    expect(await f.relocate(mac)).toMatchObject({ ok: true });
-  }
-  writeFileSync(join(f.cwd, "source-only.txt"), "local edit\n");
-  const current = await f.runtime.homes.read(id);
-  expect(await f.relocate()).toMatchObject({ ok: true, value: { disposition: "relocated", terminal: "fixture-terminal",
-    home: { machineId: destination, epoch: (current?.epoch ?? 1) + 2, state: "running" } } });
-  expect(f.membership(true)).toEqual({ epoch: (current?.epoch ?? 1) + 2, state: "active" });
-  expect(f.launches).toEqual(revisit ? [destination, mac, destination] : [destination]);
-  expect(readdirSync(f.arrival)).toEqual([]);
-  expect(readFileSync(join(f.cwd, "source-only.txt"), "utf8")).toBe("local edit\n");
-});
+describe("visited box", () => {
+  let visited: Awaited<ReturnType<typeof snapshotVisitedBox>>;
+  let close: (() => void) | undefined;
+  afterAll(() => close?.());
+  beforeAll(async () => { visited = await snapshotVisitedBox(fn => { close = fn; }); });
 
-it("refuses a revisit covered by a required native project override", async () => {
-  const f = await contextRelocateFixture();
-  expect(await f.relocate()).toMatchObject({ ok: true });
-  const returned = await f.relocate(mac);
-  expect(returned).toMatchObject({ ok: true, value: { home: { machineId: mac, epoch: 5 } } });
-  f.approve({ requireOverride: [{ hubAnchor: ["bound-context"] }] });
-  expect(await f.relocate()).toMatchObject({ ok: false, step: "check", refusal: { code: "destination-override-required" } });
-  expect(await f.runtime.homes.read(id)).toEqual(returned.ok && returned.value.home);
-  expect(f.membership(false)).toEqual({ epoch: 5, state: "active" });
-  expect(f.launches).toEqual([destination, mac]);
-});
+  it.each([true, false])("automatically starts without importing an ordinary file edit (existing arrival=%s)", async revisit => {
+    const f = await contextRelocateFixture({ baseline: revisit ? visited.home : undefined });
+    const ino = revisit ? lstatSync(f.arrival, { bigint: true }).ino : undefined;
+    writeFileSync(join(f.cwd, "source-only.txt"), "local edit\n");
+    const epoch = revisit ? 7 : 3;
+    expect(await f.relocate()).toMatchObject({ ok: true, value: { disposition: "relocated", terminal: "fixture-terminal",
+      home: { machineId: destination, epoch, state: "running" } } });
+    expect(f.membership(true)).toEqual({ epoch, state: "active" });
+    if (revisit) expect(lstatSync(f.arrival, { bigint: true }).ino).toBe(ino);
+    expect(f.launches).toEqual([destination]);
+    expect(readdirSync(f.arrival)).toEqual([]);
+    expect(readFileSync(join(f.cwd, "source-only.txt"), "utf8")).toBe("local edit\n");
+  });
 
-it("set-home publishes a previously visited box's running assignment before activation", async () => {
-  const f = await contextRelocateFixture();
-  expect(await f.relocate()).toMatchObject({ ok: true });
-  expect(await f.relocate(mac)).toMatchObject({ ok: true });
-  const assignment = await f.runtime.services.setHome({ sessionId: id, destinationMachine: destination, force: true,
-    confirmation: `reassign ${id} to ${destination}; source will not run` });
-  expect(assignment, JSON.stringify(assignment)).toMatchObject({ ok: true, value: { machineId: destination, state: "running", epoch: 6 } });
-  expect(await f.target.homes.read(id)).toEqual(assignment.ok && assignment.value);
-  expect(f.membership(true)).toEqual({ epoch: 6, state: "active" });
-  expect(f.launches).toEqual([destination, mac]);
-});
+  it("refuses a revisit covered by a required native project override", async () => {
+    const f = await contextRelocateFixture({ baseline: visited.home });
+    const returned = await f.runtime.homes.read(id);
+    expect(returned).toMatchObject({ machineId: mac, epoch: 5 });
+    f.approve({ requireOverride: [{ hubAnchor: ["bound-context"] }] });
+    expect(await f.relocate()).toMatchObject({ ok: false, step: "check", refusal: { code: "destination-override-required" } });
+    expect(await f.runtime.homes.read(id)).toEqual(returned);
+    expect(f.membership(false)).toEqual({ epoch: 5, state: "active" });
+    expect(f.launches).toEqual([]);
+  });
 
-it("starts in an unchanged returning folder with a large local package tree", async () => {
-  const f = await contextRelocateFixture();
-  expect(await f.relocate()).toMatchObject({ ok: true });
-  const packages = join(f.cwd, ".pi/npm/node_modules");
-  mkdirSync(packages, { recursive: true });
-  for (let i = 0; i < 3_100; i++) writeFileSync(join(packages, `fixture-package-${i}.txt`), "fixture\n");
-  expect(await f.relocate(mac)).toMatchObject({ ok: true, value: { home: { state: "running", machineId: mac, epoch: 5 }, terminal: "fixture-terminal" } });
-  expect(f.launches).toEqual([destination, mac]);
-  expect(readdirSync(packages)).toHaveLength(3_100);
-  expect(readdirSync(f.arrival)).toEqual([]);
+  it("set-home publishes a previously visited box's running assignment before activation", async () => {
+    const f = await contextRelocateFixture({ baseline: visited.home });
+    const assignment = await f.runtime.services.setHome({ sessionId: id, destinationMachine: destination, force: true,
+      confirmation: `reassign ${id} to ${destination}; source will not run` });
+    expect(assignment, JSON.stringify(assignment)).toMatchObject({ ok: true, value: { machineId: destination, state: "running", epoch: 6 } });
+    expect(await f.target.homes.read(id)).toEqual(assignment.ok && assignment.value);
+    expect(f.membership(true)).toEqual({ epoch: 6, state: "active" });
+    expect(f.launches).toEqual([]);
+  });
+
+  it("starts in an unchanged returning folder with a large local package tree", async () => {
+    const f = await contextRelocateFixture({ baseline: visited.away });
+    const packages = join(f.cwd, ".pi/npm/node_modules");
+    mkdirSync(packages, { recursive: true });
+    for (let i = 0; i < 3_100; i++) writeFileSync(join(packages, `fixture-package-${i}.txt`), "fixture\n");
+    expect(await f.relocate(mac)).toMatchObject({ ok: true, value: { home: { state: "running", machineId: mac, epoch: 5 }, terminal: "fixture-terminal" } });
+    expect(f.launches).toEqual([mac]);
+    expect(readdirSync(packages)).toHaveLength(3_100);
+    expect(readdirSync(f.arrival)).toEqual([]);
+  });
 });
 
 it.each([false, true])("leaves the arrival empty with tracked Pi settings and a working extension=%s", async changed => {

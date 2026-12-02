@@ -12,7 +12,7 @@ import { inspectSession } from "../session-file";
 import type { MoveSyncFence } from "../move-store-cuts";
 import { claimMoveFolder, verifyNativeReturn, withProvedMoveFolder, type MoveTargetRequest } from "./folder-registry";
 import { readManagedHome, sameManagedHome } from "./home";
-import { json, parseContextPlan, parseFolderIdentity, parseMoveTarget, parseNativeOrigin, parsePlacementV1, object } from "./journal";
+import { incomingMoveAction, json, parseContextPlan, parseFolderIdentity, parseMoveTarget, parseNativeOrigin, parsePlacementV1, readLocalArrival, object } from "./journal";
 import { MoveRefusal, nativeLogicalPath, type FolderIdentity } from "./logical-path";
 import { readMovePolicy, policyMissing, withPolicyWrite } from "./move-policy";
 import { nativeOriginRecord } from "./ordinary-source";
@@ -20,7 +20,6 @@ import { assertBoxDepartureSpace } from "./box-departure";
 import type { ContextRelocatePlan, MovingHome, PlacementV1, RelocateAdapterOptions, RelocateId, SessionId, SettledHome } from "./types";
 
 const decisions = "relocate-context-decision";
-const incomingAction = "relocate-incoming";
 const outgoingAction = "relocate-context-source";
 const conflict = (message: string) => new MoveRefusal("home-conflict", message);
 
@@ -49,11 +48,11 @@ export function localContextPlacement(id: SessionId, options: RelocateAdapterOpt
 }
 
 /** Resolve with the same catalog and selection as Pi, then prove both actual linked files. */
-export function contextStoreLinks(placement: PlacementV1, options: RelocateAdapterOptions): { project: ProjectInfo; links: readonly [StoreLink, StoreLink] } {
+export function contextStoreLinks(placement: PlacementV1, options: RelocateAdapterOptions, busyTimeoutMs = 1_000): { project: ProjectInfo; links: readonly [StoreLink, StoreLink] } {
   const { globalDb } = options;
   const storage = moveMachineRole(options) === "hub" ? "native" : "private";
-  const project = resolveProjectReadOnlyIn(globalDb, placement.cwd, placement.sessionId);
-  const links = placement.stores.map(key => verifyStoreLink(globalDb, key, { busyTimeoutMs: 1_000 }));
+  const project = resolveProjectReadOnlyIn(globalDb, placement.cwd, placement.sessionId, { busyTimeoutMs });
+  const links = placement.stores.map(key => verifyStoreLink(globalDb, key, { busyTimeoutMs }));
   if (placement.machineId !== options.config.machineId || project.storage !== storage || links.some(link => link.storage !== storage) ||
       project.storeKeys?.worktree !== links[0].key || project.storeKeys.repo !== links[1].key ||
       project.dbPath !== links[0].file || project.repoDbPath !== links[1].file)
@@ -64,6 +63,8 @@ export function contextStoreLinks(placement: PlacementV1, options: RelocateAdapt
 export async function inspectContextSource(placement: PlacementV1, home: SettledHome, options: RelocateAdapterOptions): Promise<ProjectInfo> {
   if (!placement.logicalPath) throw new MoveRefusal("legacy-record-unconverted", "This session has no proved native logical path for a move.");
   if (home.sessionId !== placement.sessionId || home.machineId !== placement.machineId) throw conflict("The source placement does not match the home.");
+  if (readLocalArrival(options.journal, home, placement)?.finalized === false)
+    throw new MoveRefusal("start-pending", "Finish the committed arrival on this machine before moving it again.");
   const transcript = await inspectSession(placement.file, home.sessionId, undefined, options.limits);
   if (realpathSync(placement.cwd) !== placement.cwd || realpathSync(placement.file) !== placement.file || transcript.cwd !== placement.cwd)
     throw conflict("The source transcript or working folder changed.");
@@ -206,11 +207,27 @@ async function withBoxDecision<T>(decision: BoxDecision, options: RelocateAdapte
   return withProvedMoveFolder({ root: options.root, box: options.config.machineId, home, request, policy }, folder, bytes, checkApproval, run);
 }
 
-export async function withLocalMovePlacement<T>(plan: ContextRelocatePlan, side: "source" | "destination", options: RelocateAdapterOptions,
+export function withLocalMovePlacement<T>(plan: ContextRelocatePlan, side: "source" | "destination", options: RelocateAdapterOptions,
   bytes: bigint, run: () => Promise<T>): Promise<T> {
+  return withAuthorizedMovePlacement(plan, side, options, bytes, () => assertContextMoving(plan, options), run);
+}
+
+/** A committed note uses arrival policy even though the moving home is gone. */
+export function withCommittedArrivalWrite<T>(plan: ContextRelocatePlan, home: SettledHome, options: RelocateAdapterOptions,
+  bytes: bigint, run: (recheck: () => Promise<void>) => Promise<T>): Promise<T> {
+  const assertHome = () => {
+    if (!options.config.enabled || !sameManagedHome(readManagedHome(options.globalDb, home.sessionId), home))
+      throw conflict("The committed arrival home changed before publishing its note.");
+  };
+  return withAuthorizedMovePlacement(plan, "destination", options, bytes, assertHome,
+    () => run(() => checkPlacementSpace(plan, options, bytes, assertHome)));
+}
+
+async function withAuthorizedMovePlacement<T>(plan: ContextRelocatePlan, side: "source" | "destination", options: RelocateAdapterOptions,
+  bytes: bigint, assertHome: () => void, run: () => Promise<T>): Promise<T> {
   const placement = side === "source" ? plan.sourcePlacement : plan.destinationPlacement;
   if (placement.machineId !== options.config.machineId) throw conflict("This move does not name this machine for the requested step.");
-  assertContextMoving(plan, options);
+  assertHome();
   if (moveMachineRole(options) === "hub") {
     const saved = parseNativeOrigin(readLocal(options.globalDb, nativeOriginRecord, placement.sessionId));
     if (!isDeepStrictEqual(saved, placement.nativeOrigin)) throw conflict("The move does not match the original native proof.");
@@ -225,7 +242,7 @@ export async function withLocalMovePlacement<T>(plan: ContextRelocatePlan, side:
     return run();
   }
   return withBoxDecision(decision, options, bytes, () => {
-    assertContextMoving(plan, options);
+    assertHome();
     return run();
   });
 }
@@ -239,7 +256,7 @@ export async function authorizeContextDestination(plan: ContextRelocatePlan, opt
   return withLocalMovePlacement(plan, "destination", options, bytes, async () => {
     const { globalDb, config } = options, placement = plan.destinationPlacement;
     recordPlan(plan, options);
-    const prior = options.journal.read(plan.moveId).find(row => row.action === incomingAction);
+    const prior = options.journal.read(plan.moveId).find(row => row.action === incomingMoveAction);
     const links = placement.stores.map(key => !prior && moveMachineRole(options) === "box"
       ? ensurePrivateStoreLink(globalDb, key, config.machineId) : verifyStoreLink(globalDb, key));
     if (prior) {
@@ -250,7 +267,7 @@ export async function authorizeContextDestination(plan: ContextRelocatePlan, opt
       const { folder } = readDecision(plan.moveId, options);
       associateFolder(globalDb, { ...folder, worktreeKey: placement.stores[0], repoKey: placement.stores[1] });
     }
-    if (!prior) options.journal.record(plan.moveId, incomingAction, json({ plan, links }));
+    if (!prior) options.journal.record(plan.moveId, incomingMoveAction, json({ plan, links }));
     return links;
   });
 }
@@ -266,7 +283,7 @@ export function authorizeContextSource(plan: ContextRelocatePlan, options: Reloc
 }
 
 export function assertPinnedMoveLinks(plan: ContextRelocatePlan, side: "source" | "destination", options: RelocateAdapterOptions): void {
-  const saved = options.journal.read(plan.moveId).find(row => row.action === (side === "source" ? outgoingAction : incomingAction));
+  const saved = options.journal.read(plan.moveId).find(row => row.action === (side === "source" ? outgoingAction : incomingMoveAction));
   const placement = side === "source" ? plan.sourcePlacement : plan.destinationPlacement;
   if (!saved || !isDeepStrictEqual(saved.result.plan, plan) ||
       !isDeepStrictEqual(saved.result.links, placement.stores.map(key => readStoreLink(options.globalDb, key))))
@@ -276,7 +293,7 @@ export function assertPinnedMoveLinks(plan: ContextRelocatePlan, side: "source" 
 export function admittedBoxPlan(fence: MoveSyncFence, side: "source" | "destination", key: StoreKey | undefined,
   options: RelocateAdapterOptions): ContextRelocatePlan {
   assertBoxHub(fence.hubMachineId, options);
-  const saved = options.journal.read(fence.moveId).find(row => row.action === (side === "source" ? outgoingAction : incomingAction));
+  const saved = options.journal.read(fence.moveId).find(row => row.action === (side === "source" ? outgoingAction : incomingMoveAction));
   if (!saved) throw conflict("The box has no authorized plan for this transfer.");
   const plan = parseContextPlan(saved.result.plan), placement = side === "source" ? plan.sourcePlacement : plan.destinationPlacement;
   if (plan.moveId !== fence.moveId || plan.source.epoch + 1 !== fence.movingEpoch || placement.machineId !== options.config.machineId ||
@@ -289,7 +306,10 @@ export function admittedBoxPlan(fence: MoveSyncFence, side: "source" | "destinat
 
 /** Recheck space at the effect. Only an arrival holds folder and install locks. */
 export function checkMoveSpace(plan: ContextRelocatePlan, options: RelocateAdapterOptions, bytes: bigint): Promise<void> {
-  assertContextMoving(plan, options);
+  return checkPlacementSpace(plan, options, bytes, () => assertContextMoving(plan, options));
+}
+function checkPlacementSpace(plan: ContextRelocatePlan, options: RelocateAdapterOptions, bytes: bigint, assertHome: () => void): Promise<void> {
+  assertHome();
   const leaving = options.config.machineId === plan.source.machineId;
   const placement = leaving ? plan.sourcePlacement : plan.destinationPlacement;
   if (moveMachineRole(options) === "hub") {
@@ -309,6 +329,6 @@ export function checkMoveSpace(plan: ContextRelocatePlan, options: RelocateAdapt
     if (boxSessionFile(placement.sessionId, options) !== placement.file) throw conflict("The local Pi agent directory changed.");
     try { verifyAssociatedFolder({ ...decision.folder, worktreeKey: placement.stores[0], repoKey: placement.stores[1] }); }
     catch { throw new MoveRefusal("destination-folder-exists", "The approved move folder no longer matches its saved identity."); }
-    assertContextMoving(plan, options);
+    assertHome();
   });
 }

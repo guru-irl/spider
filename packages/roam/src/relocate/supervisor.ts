@@ -61,9 +61,16 @@ export function createHomeSupervisor(ports: StopSupervisorPorts, warn: (line: st
       if (home?.state === "stopped") {
         try {
           const { evidence } = await ports.stopStopped(home);
-          if (evidence.kind === "pending") report(sessionId, { code: "stop-pending", message: evidence.reason,
-            nextStep: "Check the Stop status on the Mac before starting this session." });
-          else clearRefusal(sessionId);
+          if (evidence.kind === "pending") {
+            report(sessionId, { code: "stop-pending", message: evidence.reason,
+              nextStep: "Check the Stop status on the Mac before starting this session." });
+            continue;
+          }
+          if (evidence.kind === "confirmed" && home.machineId === ports.machineId && placement?.version === 1 && home.moveId) {
+            const finished = await ports.finalizeArrival?.(home, placement);
+            if (finished && !finished.ok) { report(sessionId, finished.refusal); continue; }
+          }
+          clearRefusal(sessionId);
         } catch { report(sessionId, unavailable()); }
         continue;
       }
@@ -78,6 +85,10 @@ export function createHomeSupervisor(ports: StopSupervisorPorts, warn: (line: st
         if (owner.kind === "unknown") {
           report(sessionId, { code: "start-pending", message: "The local session owner is unknown.", nextStep: "Check the local session owner before trying again." });
           continue;
+        }
+        if (placement.version === 1 && home.moveId) {
+          const finished = await ports.finalizeArrival?.(home, placement);
+          if (finished && !finished.ok) { report(sessionId, finished.refusal); continue; }
         }
         // Refresh membership even for a live owner: a restored source home may
         // have a newer epoch after an uncertain moving-home publication.

@@ -157,6 +157,11 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
     if (!home.moveId) return null;
     try { return await ports.journal.load(home.moveId); } catch { return null; }
   }
+  async function finalizeArrival(home: SettledHome, placement: SessionPlacement): Promise<void> {
+    if (placement.version !== 1 || home.moveId === null) return;
+    if (!ports.finalizeArrival) refuse("install-failed", "This destination cannot prove its committed arrival note.");
+    value(await ports.finalizeArrival(home, placement));
+  }
   function requireStoppedPlacements(): StoppedPlacementPorts {
     return ports.stoppedPlacements ?? refuse("home-unavailable", "This hub does not support relocating stopped homes.");
   }
@@ -295,6 +300,7 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
               `Run spider roam stop ${request.sessionId}, review the destination's project config, then run spider roam start ${request.sessionId}.`);
           if (disposition === "relocated") ports.queueSourceSync?.(pending.plan.source.machineId);
           value(await ports.publishHome(home, home.machineId));
+          if (disposition === "relocated") await finalizeArrival(home, placement);
           value(await ports.activate(home, placement));
           step = "start-destination";
           entering(step);
@@ -314,6 +320,19 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
         moveId = home.moveId;
         if (home.state === "stopped") {
           const pending = await loadCheckpoint(home);
+          if (pending?.plan.version === 1 && pending.installed && !pending.result && sameHome(committedHome(pending.plan), home)) {
+            reportSource(pending.plan.source.machineId);
+            reportMoveId(home.moveId!, true);
+            reportCheckpoint(pending);
+            step = "commit-home";
+            const timing = beginTiming(step);
+            ports.queueSourceSync?.(pending.plan.source.machineId);
+            value(await ports.publishHome(home, home.machineId));
+            await finalizeArrival(home, pending.installed.placement);
+            await save({ ...pending, completed: pending.completed.includes(step) ? pending.completed : [...pending.completed, step],
+              result: { moveId: pending.plan.moveId, home, disposition: "relocated" } }, timing);
+            return stoppedReply(home, "relocated");
+          }
           if (matchesRestored(pending, home)) {
             await save({ ...pending, result: { moveId: pending.plan.moveId, home, disposition: "undone" } });
           }
@@ -323,6 +342,7 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
         step = "commit-home";
         entering(step);
         value(await ports.publishHome(home, home.machineId));
+        await finalizeArrival(home, placement);
         value(await ports.activate(home, placement));
         const localPid = await ports.unlabelledLocalRunner?.(home);
         if (localPid) return { ok: true, value: { moveId, home, placement,
@@ -391,10 +411,9 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
           await save({ ...checkpoint, result: { moveId: plan.moveId, home: restored, disposition: "undone" } });
           return stoppedReply(restored, "undone");
         }
-        if (plan.version !== 1) value(await ports.activate(restored, plan.sourcePlacement));
         await cas(home, restored);
         value(await ports.publishHome(restored, restored.machineId));
-        if (plan.version === 1) value(await ports.activate(restored, plan.sourcePlacement));
+        value(await ports.activate(restored, plan.sourcePlacement));
         step = "start-destination";
         entering(step);
         const started = await start(restored, plan.sourcePlacement);
@@ -461,7 +480,7 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
           ? requireStoppedPlacements().installDestination(plan, captured, committed, cuts)
           : ports.installDestination(plan, captured, committed, cuts)));
       }
-      if (plan.version === 1 && !installed.proof) refuse("install-failed", "The receiving-store proof is missing.");
+      if (plan.version === 1 && (!installed.proof || !installed.arrival)) refuse("install-failed", "The receiving-store or arrival note proof is missing.");
       const changes = installConfigChanges(installed);
       if (ports.requireWorkspaceConfigCheck && changes === undefined)
         refuse("install-failed", "The destination did not report its project config check.");
@@ -479,10 +498,15 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
         try { await cas(moving, stopped, hold && { hold, placement: installed.placement }); }
         catch (error) {
           // The CAS read-back can prove commit even when its reply is lost.
-          if (home && sameHome(home, stopped)) {
+          if (plan.version !== 1 && home && sameHome(home, stopped)) {
             try { await complete(step, commitTiming, { result }); } catch { /* Keep the original refusal. */ }
           }
           throw error;
+        }
+        if (plan.version === 1) {
+          ports.queueSourceSync?.(moving.machineId);
+          value(await ports.publishHome(stopped, stopped.machineId));
+          await finalizeArrival(stopped, installed.placement);
         }
         await complete(step, commitTiming, { result });
         return stoppedReply(stopped, "relocated");
@@ -492,10 +516,11 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
       // making the destination launch depend on another trip to the source.
       ports.queueSourceSync?.(moving.machineId);
       value(await ports.publishHome(committed, committed.machineId));
+      await finalizeArrival(committed, installed.placement);
       await complete(step, commitTiming);
-      if (plan.version === 1) value(await ports.activate(committed, installed.placement));
       step = "start-destination";
       const startTiming = beginTiming(step);
+      value(await ports.activate(committed, installed.placement));
       const started = await start(committed, installed.placement);
       await complete(step, startTiming, { terminal: started.terminal });
       step = "confirm";

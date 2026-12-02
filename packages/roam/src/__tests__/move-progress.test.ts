@@ -185,6 +185,15 @@ it.each([false, true])("publishes entry ahead of work and completion after durab
     completedPhases: ["preparing", "stopping"], reasonCode: "transfer-failed" }]);
 });
 
+it("reports a refused activation in startup after the home is committed", async () => {
+  const ops = fixture(), s = state();
+  s.refuse = { effect: `activate-${destination}`, code: "install-failed" };
+  const result = await ops.relocate(request, (_mark, publish) => relocate(request, ports(s), undefined, publish), async () => s.home);
+  expect(result).toMatchObject({ ok: false, step: "start-destination", home: { machineId: destination, state: "running", epoch: 3 } });
+  expect(ops.moveProgress()).toMatchObject([{ state: "settled", phase: "starting", reasonCode: "install-failed", availability: { state: "unknown" } }]);
+  expect(s.attempts).not.toContain(`start-${destination}`);
+});
+
 it("keeps committed but unconfirmed startup interrupted, not failed or running", async () => {
   const ops = fixture(), s = state();
   s.refuse = { effect: "confirm-destination", code: "start-pending" };

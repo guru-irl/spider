@@ -8,11 +8,12 @@ import { isRoamUuid, storeScope } from "@spider/db-core/roam/codec";
 import { isMachineId } from "../machine-id";
 import type { Journal } from "../contracts";
 import type { StoreCut } from "../move-store-cuts";
+import { arrivalNoteBytes, type ArrivalNoteTarget } from "../session-file";
 import { parseMoveStores, type MoveTargetRequest, type NativeOrigin } from "./folder-registry";
 import { parseLogicalPath, type FolderIdentity } from "./logical-path";
 import { decodeManagedHome } from "./home";
 import { parseWorkspaceConfigChanges } from "./project-config";
-import type { ArrivalStoreProof, CapturedSession, ContextCapturedSession, ContextRelocatePlan, InstalledSession, LegacyRelocatePlan, LegacySessionPlacement, PlacementV1, RelocateCheckpoint, RelocateId, RelocateHome, RelocateJournal, RelocatePlan, RelocateStep, SessionPlacement } from "./types";
+import type { ArrivalStoreProof, CapturedSession, ContextCapturedSession, ContextInstalledSession, ContextRelocatePlan, InstalledSession, LegacyRelocatePlan, LegacySessionPlacement, PlacementV1, RelocateCheckpoint, RelocateId, RelocateHome, RelocateJournal, RelocatePlan, RelocateStep, SessionPlacement, SettledHome } from "./types";
 
 function hasPrivateDiagnostic(text: string): boolean {
   const credentialLabel = /(?:^|[^a-z0-9])(?:passwords?|passwd|auth(?:entication|orization)?|bearer|basic|cookies?|credentials?|tokens?|secrets?|(?:api|access|private)[ _-]?key)(?=$|[^a-z0-9])/iu;
@@ -200,7 +201,7 @@ export function parseMoveStoreLinks(value: unknown, placement: PlacementV1): rea
   }
   return value as unknown as readonly [StoreLink, StoreLink];
 }
-export function parseArrivalProof(value: unknown, placement: PlacementV1, cuts?: readonly StoreCut[]): ArrivalStoreProof {
+function parseArrivalProof(value: unknown, placement: PlacementV1, sender: string, cuts?: readonly StoreCut[]): ArrivalStoreProof {
   const proof = fields(value, "stores", "sessionId", "originMachine");
   if (proof.sessionId !== placement.sessionId || proof.originMachine !== placement.historyMachine || !Array.isArray(proof.stores))
     throw new Error("Arrival proof has different session identity");
@@ -209,27 +210,39 @@ export function parseArrivalProof(value: unknown, placement: PlacementV1, cuts?:
     return { cursor, link };
   });
   parseMoveStoreLinks(observedStores.map(row => row.link), placement);
-  const cursors = observedStores.map(row => row.cursor);
-  const sender = cuts?.[0]?.sender ?? object(cursors[0]).sender;
-  machine(sender);
   if (sender === placement.machineId) throw new Error("Arrival proof cursor has a local sender");
-  const observed = parseStoreCuts(cursors, placement, sender as string);
+  const observed = parseStoreCuts(observedStores.map(row => row.cursor), placement, sender);
   if (cuts && observed.some((cursor, i) => cursor.streamId !== cuts[i].streamId || cursor.through < cuts[i].through))
     throw new Error("Arrival proof is below the move cuts");
   return value as ArrivalStoreProof;
 }
-export function parseContextInstall(value: unknown, plan: ContextRelocatePlan, captured: ContextCapturedSession,
-  cuts: readonly StoreCut[]): InstalledSession & { proof: ArrivalStoreProof } {
-  const i = fields(value, "placement", "session", "proof"), expected = plan.destinationPlacement;
+export function arrivalNoteTarget(moveId: RelocateId, installed: ContextInstalledSession): ArrivalNoteTarget {
+  const { session: manifest, arrival: { epoch, timestamp, text }, placement: { sessionId, file, cwd } } = installed;
+  return { manifest, file, cwd, moveId, sessionId, epoch, timestamp, text };
+}
+function parseContextInstalledSession(value: unknown, plan: ContextRelocatePlan, cuts?: readonly StoreCut[]): ContextInstalledSession {
+  const i = fields(value, "placement", "session", "proof", "arrival"), expected = plan.destinationPlacement;
   const placement = parsePlacementV1(i.placement);
   if (!isDeepStrictEqual(placement, expected)) throw new Error("Install placement does not match the plan");
   manifest(i.session);
   const session = object(i.session);
-  if (session.file !== expected.file || session.cwd !== expected.cwd || session.sessionId !== expected.sessionId || session.artifactId !== plan.moveId ||
-      session.leaf !== captured.session.leaf || session.historySha256 !== captured.session.historySha256)
+  if (session.file !== expected.file || session.cwd !== expected.cwd || session.sessionId !== expected.sessionId || session.artifactId !== plan.moveId)
+    throw new Error("Installed transcript differs from the planned destination");
+  parseArrivalProof(i.proof, expected, plan.source.machineId, cuts);
+  const note = fields(i.arrival, "epoch", "timestamp", "text", "bytes");
+  if (note.epoch !== plan.source.epoch + 2 || typeof note.text !== "string" || note.text.length > 8192)
+    throw new Error("Invalid saved arrival note");
+  const installed = value as ContextInstalledSession;
+  const input = arrivalNoteTarget(plan.moveId, installed);
+  if (note.bytes !== arrivalNoteBytes({ ...input, leaf: installed.session.leaf })) throw new Error("Saved arrival note bytes differ");
+  return installed;
+}
+export function parseContextInstall(value: unknown, plan: ContextRelocatePlan, captured: ContextCapturedSession,
+  cuts: readonly StoreCut[]): ContextInstalledSession {
+  const installed = parseContextInstalledSession(value, plan, cuts);
+  if (installed.session.leaf !== captured.session.leaf || installed.session.historySha256 !== captured.session.historySha256)
     throw new Error("Installed transcript differs from the frozen transcript");
-  parseArrivalProof(i.proof, expected, cuts);
-  return value as InstalledSession & { proof: ArrivalStoreProof };
+  return installed;
 }
 export function parseCheckpoint(value: unknown): RelocateCheckpoint {
   const c = object(value), p = parsePlan(c.plan);
@@ -274,12 +287,42 @@ export function parseCheckpoint(value: unknown): RelocateCheckpoint {
 }
 export function json(value: unknown): JsonObject { return JSON.parse(JSON.stringify(value)) as JsonObject; }
 const installedAction = "relocate-installed";
+export const incomingMoveAction: "relocate-incoming" = "relocate-incoming";
+const finalizedAction = "relocate-arrival-finalized";
 export function recordInstalledSession(journal: Journal, moveId: RelocateId, installed: InstalledSession): void {
   journal.record(moveId, installedAction, json({ installed }));
 }
 export function readInstalledPlacement(journal: Journal, moveId: RelocateId): SessionPlacement | undefined {
   const record = journal.read(moveId).findLast(row => row.action === installedAction);
   return record && parsePlacement(object(record.result.installed).placement);
+}
+export function readArrivalInstall(journal: Journal, plan: ContextRelocatePlan): ContextInstalledSession | undefined {
+  const record = journal.read(plan.moveId).findLast(row => row.action === installedAction);
+  return record && parseContextInstalledSession(record.result.installed, plan);
+}
+function arrivalReceipt(installed: ContextInstalledSession): JsonObject {
+  return json({ sessionId: installed.placement.sessionId, leaf: installed.session.leaf, sha256: installed.session.sha256, note: installed.arrival });
+}
+export function recordFinalizedArrival(journal: Journal, plan: ContextRelocatePlan, installed: ContextInstalledSession): void {
+  journal.record(plan.moveId, finalizedAction, arrivalReceipt(installed));
+}
+
+/** An outbound or ordinary home has no incoming authorization for its move ID. */
+export function readLocalArrival(journal: Journal, home: SettledHome, placement: PlacementV1): {
+  plan: ContextRelocatePlan; installed: ContextInstalledSession; finalized: boolean;
+} | undefined {
+  if (!home.moveId) return undefined;
+  const rows = journal.read(home.moveId), incoming = rows.find(row => row.action === incomingMoveAction);
+  const receipt = rows.findLast(row => row.action === finalizedAction), record = rows.findLast(row => row.action === installedAction);
+  if (!incoming && !record && !receipt) return undefined;
+  const plan = parseContextPlan(incoming?.result.plan);
+  if (plan.moveId !== home.moveId || home.sessionId !== placement.sessionId || home.machineId !== placement.machineId ||
+      !isDeepStrictEqual(plan.destinationPlacement, placement) || home.epoch < plan.source.epoch + 2 ||
+      home.epoch === plan.source.epoch + 2 && (home.state !== plan.source.state || home.updatedAt !== plan.startedAt))
+    throw new Error("The local arrival does not match this home");
+  const installed = parseContextInstalledSession(record?.result.installed, plan);
+  if (receipt && !isDeepStrictEqual(receipt.result, arrivalReceipt(installed))) throw new Error("The arrival read-back differs from the install receipt");
+  return { plan, installed, finalized: receipt !== undefined };
 }
 
 function canonical(value: unknown): string {

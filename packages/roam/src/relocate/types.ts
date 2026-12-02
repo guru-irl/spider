@@ -141,8 +141,23 @@ export interface InstalledSession {
   placement: SessionPlacement;
   session: SessionManifest;
   proof?: ArrivalStoreProof;
+  arrival?: ArrivalNote;
   // lane 3: adapters-I3
   branchDetached?: true;
+}
+export interface ArrivalNote {
+  epoch: number;
+  timestamp: string;
+  text: string;
+  bytes: number;
+}
+export interface ContextInstalledSession extends InstalledSession {
+  placement: PlacementV1;
+  proof: ArrivalStoreProof;
+  arrival: ArrivalNote;
+}
+export interface ArrivalFinalizer {
+  finalizeArrival(home: SettledHome, placement: SessionPlacement): Promise<V0Result<void>>;
 }
 export interface RelocateSuccess {
   moveId: RelocateId | null;
@@ -188,7 +203,7 @@ export interface SessionMachinePorts {
   start(home: RunningHome, placement: SessionPlacement): Promise<V0Result<{ terminal: string }>>;
   confirm(home: RunningHome, placement: SessionPlacement): Promise<V0Result<{ terminal: string }>>;
 }
-export interface RelocatePorts extends SessionMachinePorts {
+export interface RelocatePorts extends SessionMachinePorts, Partial<ArrivalFinalizer> {
   homes: HomeStore;
   journal: RelocateJournal;
   relocateMachineTarget?(machineId: MachineId): string;
@@ -226,7 +241,7 @@ export interface SupervisorEntry {
   placementRefusal?: V0Refusal;
 }
 export type SessionOwner = { kind: "free" } | { kind: "live"; pid: number; terminal: string | null } | { kind: "unknown" };
-export interface HomeSupervisorPorts {
+export interface HomeSupervisorPorts extends Partial<ArrivalFinalizer> {
   machineId: MachineId;
   clock: Clock;
   entries(): Promise<readonly SupervisorEntry[]>;

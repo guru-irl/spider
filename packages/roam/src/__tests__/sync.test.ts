@@ -317,18 +317,88 @@ it("ends a move exchange when its shared transfer budget expires", async () => {
   expect(f.calls.filter(call => call.operation.kind === "export" || call.operation.kind === "import")).toEqual([]);
 }, 20_000);
 
+it.each([["export", "pull"], ["import", "push"], ["release-export", "pull"]] as const)(
+  "records a late %s reply without confirming move cuts", async (kind, direction) => {
+    const { f, remote, worktreeKey, cuts } = cutFixture(direction), sync = service(f);
+    f.config.limits.targetBatchBytes = 4 * 1024 * 1024;
+    f.config.limits.transferMs = 5_000;
+    const receiver = direction === "pull" ? f.stores : remote.stores, cut = cuts[0];
+    let elapsed = 0, reply: { id: string; value: unknown } | undefined;
+    vi.spyOn(performance, "now").mockImplementation(() => elapsed);
+    f.replyHook((_peer, op, bytes) => {
+      if (op.kind === kind && !reply) {
+        reply = { id: op.id, value: JSON.parse(bytes.toString()).value };
+        elapsed = 5_001;
+      }
+      return bytes;
+    });
+    await expect(sync.syncMoveCuts(f.peers[0], direction, cuts)).rejects.toMatchObject({ code: 3, message: expect.stringMatching(/deadline/i) });
+    await sync.drain();
+    expect(reply?.value).toBeDefined();
+    expect(f.journal.read(reply!.id).find(row => row.action === "done")?.result.value).toEqual(reply!.value);
+    expect(f.calls.at(-1)?.operation.id).toBe(reply!.id);
+    expect(receiver.cursor(cut.key, cut.sender, cut.streamId)).toBe(kind === "export" ? 0 : cut.through);
+    const pending = peerState.loadPeerState(f.global.db, BOX, f.config.limits.targetBatchBytes).pending[`${direction}:${worktreeKey}`];
+    if (kind === "release-export") expect(pending).toBeUndefined();
+    else expect(pending).toBeDefined();
+
+    f.replyHook(null); elapsed = 0;
+    expect(await sync.syncMoveCuts(f.peers[0], direction, cuts)).toEqual(cuts);
+    expect(f.calls.filter(call => call.operation.id === reply!.id)).toHaveLength(1);
+    expect(receiver.openStore(worktreeKey).db.prepare("SELECT count(*) AS n FROM roam_receipts WHERE peer_machine=?").get(cut.sender)).toEqual({ n: 1 });
+  }, 20_000,
+);
+
+it.each(["a revoked peer", "the wrong operation ID"] as const)("does not journal a late export reply with %s", async failure => {
+  const { f, cuts } = cutFixture("pull"), cut = cuts[0];
+  const db = openDb(join(f.global.root, "roam", "journal.db"));
+  const sync = createSync({ config: f.config, globalDb: f.global.db, stores: f.stores, journal: f.journal, transport: f.transport,
+    clock: f.clock, revocationDb: db });
+  let elapsed = 0, exportId: string | undefined;
+  f.config.limits.transferMs = 5_000;
+  vi.spyOn(performance, "now").mockImplementation(() => elapsed);
+  f.replyHook((_peer, op, bytes) => {
+    if (op.kind !== "export") return bytes;
+    exportId = op.id; elapsed = 5_001;
+    if (failure === "a revoked peer") { revokeMachine(db, BOX); return bytes; }
+    return Buffer.from(JSON.stringify({ ...JSON.parse(bytes.toString()), operationId: BOX3 }));
+  });
+  try {
+    await expect(sync.syncMoveCuts(f.peers[0], "pull", [cut])).rejects.toThrow();
+    await sync.drain();
+    expect(exportId).toBeDefined();
+    expect(f.journal.read(exportId!).filter(row => row.action === "done")).toEqual([]);
+    expect(f.stores.cursor(cut.key, cut.sender, cut.streamId)).toBe(0);
+  } finally { await sync.drain(); db.close(); }
+}, 20_000);
+
+it("does not start a push batch based on a late cursor reply", async () => {
+  const { f, cuts } = cutFixture("push"), sync = service(f);
+  f.config.limits.transferMs = 5_000;
+  let elapsed = 0;
+  vi.spyOn(performance, "now").mockImplementation(() => elapsed);
+  f.replyHook((_peer, op, bytes) => { if (op.kind === "cursor") elapsed = 5_001; return bytes; });
+  await expect(sync.syncMoveCuts(f.peers[0], "push", cuts)).rejects.toThrow(/deadline/i);
+  await sync.drain();
+  expect(f.calls.map(call => call.operation.kind)).toEqual(["cursor"]);
+  expect(readLocal(f.global.db, "sync-peer", BOX)).toBeUndefined();
+}, 20_000);
+
 it("does not confirm cuts when the deadline expires at final read-back", async () => {
   const { f, cuts } = cutFixture("pull");
-  f.config.limits.transferMs = 5;
-  let elapsed = 0;
+  f.config.limits.transferMs = 5_000;
+  let elapsed = 0, firstRechecked = false;
   vi.spyOn(performance, "now").mockImplementation(() => elapsed);
   const readCursor = f.stores.cursor.bind(f.stores);
   vi.spyOn(f.stores, "cursor").mockImplementation((key, machine, stream) => {
     const cursor = readCursor(key, machine, stream);
-    if (key === cuts[1].key && cursor >= cuts[1].through && !peerState.loadPeerState(f.global.db, BOX, 1).pending[`pull:${key}`]) elapsed = 10;
+    // The final read-back returns to the first store after pulling the second.
+    if (key === cuts[0].key && f.calls.some(call => call.operation.kind === "export" && call.operation.args.storeKey === cuts[1].key)) firstRechecked = true;
+    if (key === cuts[1].key && firstRechecked) elapsed = 5_001;
     return cursor;
   });
   await expect(service(f).syncMoveCuts(f.peers[0], "pull", cuts)).rejects.toThrow(/deadline/i);
+  expect(firstRechecked).toBe(true);
   expect(readCursor(cuts[1].key, BOX, cuts[1].streamId)).toBe(cuts[1].through);
 }, 20_000);
 

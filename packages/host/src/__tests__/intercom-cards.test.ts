@@ -357,8 +357,8 @@ it.each(["intercom", "contact_supervisor"])("paints the %s call target on the pe
 });
 
 it.each([
-  { name: "builder", tint: "#242c40", ink: "#eeeeee", machine: "Desk-Mac", remote: false },
-  { name: "tester", tint: "#472d48", ink: pink, machine: "peer", remote: true },
+  { name: "builder", tint: "#242c40", ink: "#eeeeee", label: "Desk-Mac", remote: false },
+  { name: "tester", tint: "#472d48", ink: pink, label: "peer", remote: true },
 ])("paints the incoming name $name on the custom message background", async item => {
   const h = await fixture("text", peer => !peer.remote && peer.id === local.id ? "#6272a4" : undefined);
   const render = h.renderers.get("intercom_message")!;
@@ -368,7 +368,7 @@ it.each([
     const expected = paintedName(item.name, item.tint, item.ink);
     // Pi restores the enclosing card background immediately after the pill.
     expect(row).toContain(expected.slice(0, expected.indexOf(` ${item.name} `) + item.name.length + 2));
-    expect(unstyled(row).trimEnd()).toBe(`▌ ◆  intercom  from  ${item.name}  · ${item.machine}`);
+    expect(unstyled(row).trimEnd()).toBe(`▌ ◆  intercom  from  ${item.name}  · ${item.label}`);
   }
 });
 

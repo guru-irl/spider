@@ -764,8 +764,11 @@ function accountCoreSockets(binary: string, signal: AbortSignal): Promise<readon
   // Standard core binaries can use an explicit socket and a state root unlike the hub's.
   // Find their owned Unix sockets without reading process environments.
   const names = new Set(['herdr-core', 'hc', basename(binary)].filter(name => /^[a-zA-Z0-9._-]+$/.test(name)));
+  // Pass one command search item: lsof exits 1 when any search item lists no
+  // file, even with other output, and an idle hc client has no Unix socket.
+  const command = `/^(${[...names].map(name => name.replaceAll('.', '\\.')).join('|')})$/`;
   return new Promise((resolve, reject) => {
-    execFile('/usr/sbin/lsof', ['-nP', '-a', '-u', String(uid), ...[...names].flatMap(name => ['-c', `/^${name.replaceAll('.', '\\.')}$/`]), '-U', '-F0n'],
+    execFile('/usr/sbin/lsof', ['-nP', '-a', '-u', String(uid), '-c', command, '-U', '-F0n'],
       { timeout: DEFAULT_LIMITS.controlMs, maxBuffer: DEFAULT_LIMITS.replyBytes, signal }, (error, stdout, stderr) => {
         if (error) {
           if (error.code === 1 && stdout === '' && stderr === '') resolve([]);

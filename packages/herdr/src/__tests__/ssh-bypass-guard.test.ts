@@ -28,11 +28,19 @@ test('explains why a malformed batch is blocked', async () => {
   expect(await guardHerdrToolCall({ toolName: 'spider', input: { action: 'batch', commands: 'bad' } }, ports))
     .toEqual({ block: true, reason: "Spider couldn't read this batch of commands, so none ran. Check the commands and try again." });
 });
-test.each(['shell', 'python'])('refuses bypass-variable source in exec_file language %s', async language => {
+test.each([
+  ['shell', 'SPIDER_HERDR_SSH_BYPASS=1'],
+  ['python', 'import os; os.environ["SPIDER_HERDR_SSH_BYPASS"]="1"'],
+])('refuses bypass-variable code in exec_file language %s', async (language, code) => {
+  const harmless = { ...ports, readShellFile: async () => 'hello' };
+  expect(await guardHerdrToolCall({ toolName: 'spider', input: { action: 'exec_file', language, path: 'document', code } }, harmless))
+    .toEqual({ block: true, reason: "Spider blocked this command because it tries to bypass Herdr's SSH rules. Remove the bypass and try again." });
+});
+test('refuses a bypass-variable assignment in a shell-executed file', async () => {
   const directory = await mkdtemp(resolve('.spider/scratch/bypass-guard-'));
   try {
     const path = join(directory, 'program'); await writeFile(path, 'SPIDER_HERDR_SSH_BYPASS=1');
-    expect(await guardHerdrToolCall({ toolName: 'spider', input: { action: 'exec_file', language, path } }, ports))
+    expect(await guardHerdrToolCall({ toolName: 'spider', input: { action: 'exec_file', language: 'shell', path, code: 'sh "$FILE_CONTENT_PATH"' } }, ports))
       .toEqual({ block: true, reason: "Spider blocked this command because it tries to bypass Herdr's SSH rules. Remove the bypass and try again." });
   } finally { await rm(directory, { recursive: true, force: true }); }
 });

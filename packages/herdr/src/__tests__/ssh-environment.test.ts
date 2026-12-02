@@ -69,10 +69,10 @@ describe('immutable SSH execution environment', () => {
     expect(await execute('/bin/bash', ['-c', 'ssh elsewhere.invalid echo ok'], env)).toMatchObject({ exitCode: 17, stdout: 'ok\n' });
     expect(await sshConnections(h)).toEqual([['elsewhere.invalid', 'echo', 'ok']]);
   }));
-  it('guards every shell batch entry before any entry can execute and reads exec_file at its destination', async () => fixture(async (h, _o, ports) => {
+  it('guards shell batch entries and exec_file code that runs its file', async () => fixture(async (h, _o, ports) => {
     expect(await guardHerdrToolCall({ toolName: 'spider', input: { action: 'batch', commands: [{ language: 'shell', code: 'echo first' }, { language: 'shell', code: '/usr/bin/ssh remote.invalid' }] } }, ports)).toMatchObject({ block: true, reason: expect.stringContaining('spider exec') });
     const path = join(h.root, 'job.sh'); await writeFile(path, 'ssh remote.invalid');
-    expect(await guardHerdrToolCall({ toolName: 'spider', input: { action: 'exec_file', language: 'shell', path } }, ports)).toMatchObject({ block: true });
+    expect(await guardHerdrToolCall({ toolName: 'spider', input: { action: 'exec_file', language: 'shell', path, code: 'sh "$FILE_CONTENT_PATH"' } }, ports)).toMatchObject({ block: true });
     expect(await guardHerdrToolCall({ toolName: 'bash', input: { command: 'ssh "unterminated' } }, ports)).toMatchObject({ block: true });
     expect(await sshConnections(h)).toEqual([]);
   }));

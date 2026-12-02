@@ -24,7 +24,8 @@ function validate(vectors: Float32Array[], count: number): void {
   }
 }
 
-export async function drainEmbedQueue(db: Db, embedder: Embedder | null, batch = 8, opts?: { signal?: AbortSignal; missingScans?: Map<string, number> }): Promise<number> {
+/** Hosts may propagate contention to stop their entire tick; other callers retain the default best-effort result. */
+export async function drainEmbedQueue(db: Db, embedder: Embedder | null, batch = 8, opts?: { signal?: AbortSignal; missingScans?: Map<string, number>; throwOnBusy?: boolean }): Promise<number> {
   if (!Number.isSafeInteger(batch) || batch <= 0 || opts?.signal?.aborted) return 0;
   batch = isolateTransportRetries.has(db.raw.name) ? 1 : Math.min(batch, 8);
   let release: (() => void) | undefined;
@@ -97,7 +98,9 @@ export async function drainEmbedQueue(db: Db, embedder: Embedder | null, batch =
     if (drained) markEmbedDrained(db);
     return drained;
   } catch (error) {
-    if (!isEmbeddingBusy(error) && !opts?.signal?.aborted) recordEmbedDrainError(db, error);
+    if (isEmbeddingBusy(error)) {
+      if (opts?.throwOnBusy) throw error;
+    } else if (!opts?.signal?.aborted) recordEmbedDrainError(db, error);
     return 0;
   } finally { db.pragma(`busy_timeout = ${Number(previousTimeout)}`); release?.(); }
 }

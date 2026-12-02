@@ -1,4 +1,4 @@
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { readFileSync, appendFileSync, writeFileSync, chmodSync, existsSync, mkdirSync, readdirSync, symlinkSync, mkdtempSync, rmSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -28,6 +28,10 @@ import type { ArtifactJournal } from "../journal";
 import { addTodo } from "../../../todo/src/store";
 import * as staging from "../staging";
 import { HerdrError } from "../../../herdr/src/client/parse";
+import * as bytesClient from "../../../herdr/src/client/bytes";
+import * as hc from "@spider/herdr/client/hc";
+import * as liveness from "../../../herdr/src/client/liveness";
+import { createTransport } from "../transport";
 import { network, HUB, BOX, BOX2, BOX3 } from "./sync-fixture";
 const fixtures: ReturnType<typeof network>[] = [];
 const extraReplicas: ReturnType<typeof createReplica>[] = [];
@@ -106,6 +110,43 @@ it("syncs only the two admitted cuts without advancing the peer watermark", asyn
   expect(f.global.db.prepare("SELECT uuid FROM global_memory WHERE uuid='global-other'").all()).toEqual([]);
   expect(f.stores.list(BOX)).not.toContain(unrelated.key);
 }, 20_000);
+
+it.each([30 * 60_000, 5_000])("pushes a move cut with a %i ms transfer budget and a bounded identity read", async transferMs => {
+  const root = mkdtempSync(join(process.cwd(), ".spider", "scratch", "cut-transport-"));
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  const { f, remote, cuts } = cutFixture("push");
+  f.config.limits.targetBatchBytes = 16_384;
+  const [cut] = cuts, [peer] = f.peers;
+  f.config.limits.transferMs = transferMs;
+  vi.spyOn(performance, "now").mockReturnValue(0);
+  vi.spyOn(hc, "invokeCli").mockImplementation(async (_binary, [command]) => {
+    if (command === "server") return { core: { id: "local-core" }, version: "0.1.16" };
+    if (command === "machine") return { machines: [{ name: peer.alias, id: "remote-core", state: "connected" }] };
+    throw new Error("Unexpected route query");
+  });
+  vi.spyOn(liveness, "requireCoreAvailable").mockResolvedValue(undefined);
+  const identityRead = vi.spyOn(bytesClient, "invokeBytes").mockImplementation(async (_binary, args) => {
+    expect(args.slice(-3)).toEqual(["cat", "--", join(peer.globalRoot, "roam", "machine.json")]);
+    return Buffer.from(JSON.stringify({ machineId: peer.machineId }));
+  });
+  // Use the real enrollment resolver including the direct-call deadline check.
+  // Feed its verified peer to the in-process batch and receipt transport.
+  const transport = createTransport({ binary: peer.core, env: { HC_SOCKET: join(root, "hc.sock") }, enrolled: f.peers });
+  const resolveRoute = vi.spyOn(transport, "resolve");
+  const resolvePeer = f.transport.resolve;
+  let resolverError: unknown;
+  vi.spyOn(f.transport, "resolve").mockImplementation(async (peer, options) => {
+    try { return await resolvePeer(await transport.resolve(peer, options)); }
+    catch (error) { resolverError = error; throw error; }
+  });
+  const result = await service(f).syncMoveCuts(peer, "push", [cut]).catch(error => error);
+  expect(resolverError).toBeUndefined();
+  expect(result).toEqual([cut]);
+  expect(identityRead.mock.calls.length).toBeGreaterThan(0);
+  const scopedBudgets = resolveRoute.mock.calls.flatMap(([, options]) => options?.timeoutMs ?? []);
+  expect([...new Set(scopedBudgets)]).toEqual([Math.min(f.config.limits.fileMs, transferMs)]);
+  expect(remote.stores.cursor(cut.key, HUB, cut.streamId)).toBe(cut.through);
+});
 
 it("pushes the saved cuts without sending unrelated stores or later batches", async () => {
   const { f, remote, repo, worktreeKey, cuts } = cutFixture("push");

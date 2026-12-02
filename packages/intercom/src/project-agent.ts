@@ -184,7 +184,10 @@ function projectPaneCommand(): string {
   const agent = env.PI_CODING_AGENT_DIR || defaultAgent;
   const root = env.SPIDER_GLOBAL_ROOT || defaultRoot;
   const override = env.PI_INTERCOM_PI_BIN?.trim() || env.PI_BIN?.trim();
-  if (agent === defaultAgent && root === defaultRoot) return shellQuote(override || "pi");
+  if (agent === defaultAgent && root === defaultRoot) {
+    if (process.platform === "win32") return shellQuote(override || "pi");
+    return ["/usr/bin/env", `PI_CODING_AGENT_DIR=${agent}`, `SPIDER_GLOBAL_ROOT=${root}`, override || "pi"].map(shellQuote).join(" ");
+  }
 
   const validPath = (value: string): boolean => isAbsolute(value) && !/[\u0000-\u001f\u007f]/.test(value);
   if (!validPath(root) || !validPath(agent) || process.platform === "win32") {

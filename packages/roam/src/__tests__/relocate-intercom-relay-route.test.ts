@@ -19,6 +19,7 @@ import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { buildIntercomFixture as buildIntercom } from "../../../../scripts/test-bundle-fixtures.mjs";
 import type { Peer, Transport } from "../contracts";
 import { createV0Intercom, createV0RelayForwarder } from "../relocate/intercom";
+import { createIntercomForwardBudget } from "../relocate/intercom-forward-budget";
 import { routeV0Relay } from "../relocate/intercom-relay-route";
 import { runRelayPollLoop, runV0LinkOnce } from "../relocate/relay-poll";
 
@@ -930,9 +931,7 @@ it("accepts a reply locally on an undialable hub but no unsolicited message or r
 
 
 it("forwarding budgets cap each origin, each destination and all in-flight deliveries", async () => {
-  const api = await import("../relocate/intercom-forward-budget").catch(() => undefined);
-  expect(api?.createIntercomForwardBudget).toBeTypeOf("function");
-  const { tryReserveDelivery } = api!.createIntercomForwardBudget();
+  const { tryReserveDelivery } = createIntercomForwardBudget();
   const first = Array.from({ length: 4 }, () => tryReserveDelivery(ORIGIN, TARGET));
   expect(first).toEqual(Array(4).fill(expect.any(Function)));
   expect(tryReserveDelivery(ORIGIN, RELAY)).toBeNull();

@@ -32,15 +32,18 @@ const GLOBAL_ROOT = configuredGlobalRoot
   : join(homedir(), ".pi", "agent", "spider");
 
 /** Resolve the worktree root from the local catalog if it exists, else use Git/cwd.
- * Throws if a possible folder association cannot be read or verified. */
+ * If the catalog cannot be opened, uses native paths only if `<global root>/roam` is absent.
+ * Throws if a folder association cannot be verified. */
 export function worktreeRoot(cwd: string): string { return resolveCatalogPaths(cwd).worktreeRoot; }
 
 /** Resolve the state directory from the local catalog if it exists, else use Git/cwd.
- * Throws if a possible folder association cannot be read or verified. */
+ * If the catalog cannot be opened, uses native paths only if `<global root>/roam` is absent.
+ * Throws if a folder association cannot be verified. */
 export function projectRoot(cwd: string): string { return resolveCatalogPaths(cwd).stateRoot; }
 
 /** Read the local catalog if it exists, else use Git. Standalone folders have no repo root.
- * Throws if a possible folder association cannot be read or verified. */
+ * If the catalog cannot be opened, uses native paths only if `<global root>/roam` is absent.
+ * Throws if a folder association cannot be verified. */
 export function repoRoot(cwd: string): string | undefined { return resolveCatalogRepoRoot(cwd); }
 
 function scopedPath(scope: Scope, cwd: string | undefined, leaf: "scratch" | "logs"): string {
@@ -62,10 +65,12 @@ export const paths: {
   models: string;
   projectRoot: typeof projectRoot;
   /** For non-global scope, requires cwd and reads the local catalog if it exists.
-   * Throws if a possible folder association cannot be read or verified. */
+   * If the catalog cannot be opened, uses native paths only if `<global root>/roam` is absent.
+   * Throws if a folder association cannot be verified. */
   scratch: (scope: Scope, cwd?: string) => string;
   /** For non-global scope, requires cwd and reads the local catalog if it exists.
-   * Throws if a possible folder association cannot be read or verified. */
+   * If the catalog cannot be opened, uses native paths only if `<global root>/roam` is absent.
+   * Throws if a folder association cannot be verified. */
   logs: (scope: Scope, cwd?: string) => string;
 } = {
   globalRoot: GLOBAL_ROOT,

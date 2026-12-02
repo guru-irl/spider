@@ -596,6 +596,37 @@ it("does not look up a folder when the association table is empty", () => {
   } finally { open.mockRestore(); }
 });
 
+it.each(["absent", "directory", "dangling symlink"] as const)(
+  "handles an unreadable catalog when the roam entry is %s", roamEntry => {
+    const file = scratchDbPath("unreadable-catalog");
+    const root = realpathSync(dirname(file)), cwd = join(root, "native"), roam = join(root, "roam");
+    mkdirSync(cwd);
+    execFileSync("git", ["init", "-q"], { cwd });
+    openDbAt(file, "global").close();
+    setGlobalDbPathForTests(file);
+    if (roamEntry === "directory") mkdirSync(roam);
+    if (roamEntry === "dangling symlink") symlinkSync(join(root, "missing"), roam, "dir");
+    chmodSync(file, 0o000);
+    const denied = expect.objectContaining({ code: "EACCES" });
+    const resolveReadOnly = () => resolveProject(cwd, { mode: "read-only" });
+    try {
+      expect(() => openRoamingCatalogReadOnly()).toThrowError(denied);
+      if (roamEntry === "absent") {
+        expect(resolveReadOnly()).toMatchObject({ storage: "native", dbPath: join(cwd, ".spider", "project.db") });
+        expect(worktreeRoot(cwd)).toBe(cwd);
+        expect(projectRoot(cwd)).toBe(join(cwd, ".spider"));
+        expect(repoRoot(cwd)).toBe(join(cwd, ".git", "spider"));
+      } else {
+        for (const resolve of [resolveReadOnly, () => worktreeRoot(cwd), () => projectRoot(cwd), () => repoRoot(cwd)]) {
+          expect(resolve).toThrowError(denied);
+        }
+      }
+      expect(() => openProjectByPath(cwd)).toThrowError(denied);
+      expect(existsSync(join(cwd, ".spider"))).toBe(false);
+    } finally { chmodSync(file, 0o600); }
+  },
+);
+
 it("does not switch the associated DB after a clone", () => {
   const { root, cwd, worktree, repo } = linkedProjectFixture();
   const before = resolveProject(cwd);

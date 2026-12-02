@@ -1,7 +1,9 @@
 import type { Db } from "../db";
 import { DESCRIPTORS } from "./descriptors";
 import { GENERATED_TRIGGERS } from "./generated";
-import type { Scope } from "./types";
+import { isRoamUuid, storeScope } from "./codec";
+import { FENCE_MACHINE, FENCE_STREAM } from "./apply";
+import type { MachineId, Scope, StoreKey } from "./types";
 
 const COMMON_COLUMNS: Record<string, readonly string[]> = {
   roam_meta: ["id", "machine_id", "stream_id", "store_key", "hlc_ms", "hlc_count", "capture_enabled", "importing", "roamable", "problem"],
@@ -196,4 +198,16 @@ export function repairTodoSequenceIndex(db: Db): void {
       db.prepare("UPDATE roam_meta SET roamable = 1, problem = ? WHERE id = 1").run(remaining);
     }
   }).immediate();
+}
+
+/** Read a ready local store's identity without migrating or repairing it. */
+export function inspectStoreIdentity(db: Db, scope: Scope, machineId: MachineId): { key: StoreKey | null; machineId: MachineId; streamId: string; captureEnabled: boolean } {
+  const layout = validateRoamLayout(db, scope, "inspect");
+  const meta = db.prepare("SELECT machine_id,stream_id,store_key,importing,capture_enabled FROM roam_meta WHERE id=1").get() as Meta;
+  if (!layout.captureSafe || meta.machine_id !== machineId || meta.importing !== 0 || !isRoamUuid(meta.stream_id) ||
+      meta.store_key !== null && (storeScope(meta.store_key) !== scope || meta.store_key.includes("\0")))
+    throw new Error(`Local store identity or layout is not ready for roaming${layout.diagnostic ? `: ${layout.diagnostic}` : ""}`);
+  if (db.prepare("SELECT 1 FROM roam_cursors WHERE peer_machine=? AND peer_stream=?").get(FENCE_MACHINE, FENCE_STREAM))
+    throw new Error("Local store is fenced by a mapping");
+  return { key: meta.store_key as StoreKey | null, machineId, streamId: meta.stream_id, captureEnabled: meta.capture_enabled === 1 };
 }

@@ -5,8 +5,10 @@ import { EventEmitter, once } from "node:events";
 import { createServer, type Socket } from "node:net";
 import { createMessageReader, writeMessage } from "../../../intercom/src/broker/framing";
 import { HELPER_EXCHANGE_FEATURE } from "@spider/intercom/protocol";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, renameSync, chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { openDb } from "@spider/db-core";
+import { ensurePrivateStoreLink } from "@spider/db-core/roam/repo-map";
 import { createReplica } from "@spider/db-core/testutil";
 import { writeLocal } from "@spider/db-core/roam/local-state";
 import { parseConfig } from "../config";
@@ -1201,3 +1203,27 @@ it.each([OTHER, BOX])("rebinds a moved recipient through the shared hub-only rou
   await expect(service.move.intake.ready(fence, { address, machineId: destination, homeEpoch: 3, activationEpoch: "destination" })).resolves.toMatchObject({ intercomAddress: expect.stringContaining(destination === BOX ? "box.invalid" : "other.invalid") });
   expect(queue.retained("outbound", "relayed-move-mail")).toMatchObject({ peer: destination === BOX ? BOX : HUB, endpoint: { machineId: destination, homeEpoch: 3 }, payloadRetained: true });
 }, 5000);
+
+
+it.each(["verified", "replaced"] as const)("intercom reads keyed session origins only from a %s locator", async mode => {
+  const f = machineFixture(), target = peer(BOX, "box.invalid"), address = { sessionId: "linked-origin", scopeId: "scope" };
+  const config = parseConfig({ ...f.options.config, peers: [target], intercom: { enabled: true, mode: "peers", machineAlias: "hub.invalid",
+    routes: [{ kind: "direct", peer: target, edgeEpoch: "edge-1" }] } });
+  const { file } = ensurePrivateStoreLink(f.global.db, "worktree:fixture:origin", HUB);
+  const store = openDb(file, { fileMustExist: true });
+  try { store.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES(?,1,?)").run(address.sessionId, BOX); }
+  finally { store.close(); }
+  f.global.db.prepare("INSERT INTO projects(project_key,real_path,db_path,created_at,last_seen_at) VALUES (?,?,?,1,1)")
+    .run(address.sessionId, f.global.root, file);
+  if (mode === "replaced") {
+    renameSync(file, file + ".original");
+    copyFileSync(file + ".original", file);
+  }
+  const service = await makeMachine({ ...f.options, config }); await service.start();
+  await f.broker.helper!(withHopRequest(helperRequest(BOX, HUB, "edge-1", 1, [remote(BOX, "box.invalid", address)])), new AbortController().signal);
+  if (mode === "verified") expect(f.broker.published.at(-1)).toMatchObject([{ address, machineId: BOX }]);
+  else {
+    expect(f.broker.published.at(-1)).toEqual([]);
+    expect(service.diagnostics()).toContainEqual(expect.objectContaining({ reason: "intercom-presence-origin-unknown" }));
+  }
+});

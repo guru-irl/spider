@@ -237,7 +237,7 @@ async function relayPoll(suite: Suite): Promise<void> {
     const started = performance.now();
     let returned = false;
     const reply = suite.cores!.hc(['exec', '--on', 'dest.invalid', '--timeout', '25', '--stdin', '--',
-      '/usr/bin/env', `PI_CODING_AGENT_DIR=${sender.agent}`, process.execPath, suite.packed.roamCli,
+      '/usr/bin/env', `PI_CODING_AGENT_DIR=${sender.agent}`, process.execPath, fixture.senderCli,
       '--global-root', sender.root, 'roam', 'agent', '--v0', 'link', '--hold-ms', String(holdMs)],
       'local', { input: input.toString('utf8') }).then(async result => {
       returned = true;

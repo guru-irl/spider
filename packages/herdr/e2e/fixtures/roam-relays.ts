@@ -20,7 +20,9 @@ import type { RelocateHome, RelocateId, RunningHome, SessionId, SessionPlacement
 import { readLocalIdentity } from '@spider/roam/runtime';
 import { createStorePort } from '@spider/roam/stores';
 import { stageRoamDestination } from './roam-destination.js';
-import { assertSocketPath, checkoutRoot, HarnessError } from '../harness/environment.js';
+import ciStories from '../controls/ci-stories.json' with { type: 'json' };
+import { assertSocketPath, checkoutRoot, HarnessError, scratchRoot } from '../harness/environment.js';
+import { verifyPackedRoot, type PackedBuild } from '../harness/pack.js';
 import { realHcBinary, runHc, type HcResult } from '../harness/hc.js';
 import type { RpcDriver } from '../harness/pi.js';
 import { spawnOwned, type OwnedProcess } from '../harness/processes.js';
@@ -41,12 +43,22 @@ const quote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
 export interface V0FixtureCore { side: string; namespace: string; socket: string; env: Record<string, string>; coreId: string; pid: number }
 export interface V0FixtureMachine { machineId: string; alias: string; core: V0FixtureCore; root: string; agent: string; cli: string; env: Record<string, string> }
 export interface RelayEndpoint { id: string; machineId: string; alias: string; pi: RpcDriver; root: string; agent: string; file: string }
+
+export async function previousIntercomBuild(suite: Suite): Promise<PackedBuild> {
+  const directory = join(scratchRoot(), 'compat-intercom');
+  const revision = (await readFile(join(directory, 'revision'), 'utf8')).trim();
+  expect(revision).toBe(ciStories.legacyIntercom.revision);
+  const packed = verifyPackedRoot(join(directory, 'package'));
+  await suite.evidence('pre-link-package.json', { revision, digests: packed.digests });
+  return packed;
+}
 interface DoctorObservation { result: InvokeResult; diagnostics: { reason: string }[] }
 type RelayStart = { kind: 'up'; doctor: DoctorObservation; reason: string };
 export interface RelayFixture {
   sender: RelayEndpoint;
   target: RelayEndpoint;
   controls: { routes: object; homes: readonly RunningHome[]; homeObservations: object; endpoints: object };
+  senderCli: string;
   readonly relayStart: RelayStart | undefined;
   startRelay(index: 0 | 1): Promise<void>;
   stopRelay(index: 0 | 1): Promise<void>;
@@ -96,11 +108,12 @@ export async function viaRoute(suite: Suite, destination: V0FixtureCore, index: 
   return via;
 }
 
-export async function stageMachine(suite: Suite, core: V0FixtureCore, machineId: string, alias: string, name: string): Promise<V0FixtureMachine> {
+export async function stageMachine(suite: Suite, core: V0FixtureCore, machineId: string, alias: string, name: string,
+  packed = suite.packed): Promise<V0FixtureMachine> {
   const base = suite.ownPath(join(suite.root, name)), root = suite.ownPath(join(base, 'g'));
   await mkdir(base, { recursive: true, mode: 0o700 });
   const staged = await stageRoamDestination({ root: base, sourceAgent: suite.directories.PI_CODING_AGENT_DIR,
-    box: root, home: core.env.HOME, release: suite.packed.root, checkout: checkoutRoot(), cli: suite.packed.roamCli });
+    box: root, home: core.env.HOME, release: packed.root, sourceRelease: suite.packed.root, checkout: checkoutRoot(), cli: packed.roamCli });
   await copyFile(join(suite.directories.PI_CODING_AGENT_DIR, 'models.json'), join(staged.agent, 'models.json'));
   await copyFile(join(suite.directories.SPIDER_GLOBAL_ROOT, 'config.json'), join(root, 'config.json'));
   await mkdir(join(staged.agent, 'sessions'), { recursive: true, mode: 0o700 });
@@ -211,15 +224,17 @@ export async function observeV0Homes(hub: V0FixtureMachine, machines: readonly V
   return homeObservations;
 }
 
-export async function startFixtureBroker(suite: Suite, env: Record<string, string>, agent: string, label: string, brokers: OwnedProcess[]): Promise<void> {
+export async function startFixtureBroker(suite: Suite, env: Record<string, string>, agent: string, label: string, brokers: OwnedProcess[],
+  entry = suite.packed.intercomBroker, nodeOptions: readonly string[] = []): Promise<OwnedProcess> {
   const log = suite.ownPath(join(suite.root, `${label}.log`));
-  const broker = spawnOwned(suite.ledger, { label, command: process.execPath, args: [suite.packed.intercomBroker], env,
+  const broker = spawnOwned(suite.ledger, { label, command: process.execPath, args: [...nodeOptions, entry], env,
     cwd: suite.root, stdio: { log } });
   brokers.push(broker);
   await waitFor('owned private intercom broker', () => {
     if (broker.child.exitCode !== null || broker.child.signalCode !== null) throw new Error(`broker exited: ${log}`);
     try { return lstatSync(join(agent, 'intercom', 'broker.sock')).isSocket(); } catch { return false; }
   }, Boolean, deadline(30_000));
+  return broker;
 }
 
 export async function launchFixturePi(suite: Suite, env: Record<string, string>, cwd: string, file: string,
@@ -253,7 +268,7 @@ export async function observeV0Endpoints(endpoints: readonly RelayEndpoint[], ho
 /** Set up private brokers and live v0 homes without starting the old federation. */
 export async function relayFixture(suite: Suite, options: { secondRelay?: boolean } = {}): Promise<RelayFixture> {
   if (!suite.cores || process.platform !== 'linux') throw new HarnessError('missing-prerequisite', 'relay story needs owned Linux cores');
-  const cores = suite.cores;
+  const cores = suite.cores, packed = await previousIntercomBuild(suite);
   const brokers: OwnedProcess[] = [], sessions: RpcDriver[] = [], logs: { path: string; evidence: string }[] = [];
   const services = new Map<0 | 1, OwnedProcess>();
   let relayStart: RelayStart | undefined, relayCount = 0, closed = false;
@@ -289,14 +304,10 @@ export async function relayFixture(suite: Suite, options: { secondRelay?: boolea
       await linkRoute(fourth, cores.dest, SENDER_ALIAS, await viaRoute(suite, cores.dest, 3));
       await linkRoute(fourth, third, TARGET_ALIAS, targetVia);
     }
-    const relayMachine: V0FixtureMachine = { machineId: RELAY_ID, alias: RELAY_ALIAS, core: cores.local,
-      root: suite.directories.SPIDER_GLOBAL_ROOT, agent: suite.directories.PI_CODING_AGENT_DIR, cli: suite.packed.roamCli,
-      env: { ...suite.env, ...cores.local.env, HC_SESSION: cores.local.namespace, HC_SOCKET: cores.local.socket,
-        SPIDER_GLOBAL_ROOT: suite.directories.SPIDER_GLOBAL_ROOT, PI_CODING_AGENT_DIR: suite.directories.PI_CODING_AGENT_DIR,
-        SPIDER_ROAM_PI: suite.pi.launcher } };
-    const senderMachine = await stageMachine(suite, cores.dest, SENDER_ID, SENDER_ALIAS, 'm1');
-    const targetMachine = await stageMachine(suite, third, TARGET_ID, TARGET_ALIAS, 'm2');
-    const backupMachine = fourth ? await stageMachine(suite, fourth, BACKUP_ID, BACKUP_ALIAS, 'm3') : undefined;
+    const relayMachine = await stageMachine(suite, cores.local, RELAY_ID, RELAY_ALIAS, 'm0', packed);
+    const senderMachine = await stageMachine(suite, cores.dest, SENDER_ID, SENDER_ALIAS, 'm1', packed);
+    const targetMachine = await stageMachine(suite, third, TARGET_ID, TARGET_ALIAS, 'm2', packed);
+    const backupMachine = fourth ? await stageMachine(suite, fourth, BACKUP_ID, BACKUP_ALIAS, 'm3', packed) : undefined;
     const carriers = [relayMachine, ...(backupMachine ? [backupMachine] : [])];
     const sessionMachines = [senderMachine, targetMachine];
     const machines = [...carriers, ...sessionMachines];
@@ -342,7 +353,7 @@ export async function relayFixture(suite: Suite, options: { secondRelay?: boolea
     for (const [index, machine] of sessionMachines.entries()) {
       const brokerLabel = `R19-broker-${index}`;
       logs.push({ path: join(suite.root, `${brokerLabel}.log`), evidence: `${brokerLabel}.log` });
-      await startFixtureBroker(suite, machine.env, machine.agent, brokerLabel, brokers);
+      await startFixtureBroker(suite, machine.env, machine.agent, brokerLabel, brokers, packed.intercomBroker);
       const pi = await launchFixturePi(suite, machine.env, cwds[index], files[index], index === 0 ? 'relay-sender' : 'relay-target',
         ids[index], `R19-pi-${index}`, sessions);
       endpoints.push({ id: ids[index], machineId: machine.machineId, alias: machine.alias, pi, root: machine.root, agent: machine.agent, file: files[index] });
@@ -404,7 +415,7 @@ export async function relayFixture(suite: Suite, options: { secondRelay?: boolea
         await addRoute(fourth, third, TARGET_ALIAS, targetVia);
       }
     };
-    return { sender: endpoints[0], target: endpoints[1], controls: { routes, homes, homeObservations, endpoints: live },
+    return { sender: endpoints[0], target: endpoints[1], senderCli: senderMachine.cli, controls: { routes, homes, homeObservations, endpoints: live },
       get relayStart() { return relayStart; }, startRelay, stopRelay, waitForDown, withoutBackupTargetRoute, close };
   } catch (error) {
     try { await close(); } catch (cleanup) { throw new AggregateError([error, cleanup], 'relay fixture setup and cleanup failed'); }

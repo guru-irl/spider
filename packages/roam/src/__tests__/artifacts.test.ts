@@ -14,6 +14,8 @@ import { openJournal } from "../journal";
 import { defaultStagingRoot, openStaging, sourceChunk } from "../staging";
 import * as stagingApi from "../staging";
 import { createManifestPages, handleArtifactRequest, pullArtifact, readManifestPages, stageArtifact, transferArtifact } from "../artifacts";
+import { handleRelocateAgent } from "../relocate/remote";
+import type { RelocateAdapterOptions } from "../relocate/types";
 
 const roots: string[] = [];
 function newFixture(scratch = dirname(scratchDbPath("artifact"))): { root: string; source: string; staging: string } {
@@ -31,6 +33,29 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 function digest(bytes: Buffer): string { return createHash("sha256").update(bytes).digest("hex"); }
+
+function oneByteManifest<K extends string>(kind: K) {
+  const sha256 = digest(Buffer.from("x"));
+  const artifact = { id: `one-${kind}`, kind, byteLength: 1, sha256 };
+  const chunks = [{ index: 0, rawLength: 1, sha256 }];
+  const page = Buffer.from(JSON.stringify({ version: 1, artifact, index: 0, next: null, chunks }));
+  return { manifest: { ...artifact, chunks }, page, head: digest(page) };
+}
+
+it.each(["session", "release", "batch"] as const)("stages and cleans up a %s artifact", async kind => {
+  const { source, staging } = fixture();
+  writeFileSync(source, "x");
+  const { manifest: expected } = oneByteManifest(kind);
+  const manifest = await stageArtifact(source, kind, DEFAULT_LIMITS, { root: staging, artifactId: expected.id });
+  expect(manifest).toEqual(expected);
+  const outgoing = stagingApi.openOutgoingStaging(staging, DEFAULT_LIMITS);
+  try {
+    const chunk = sourceChunk(staging, manifest.id, 0, manifest.sha256);
+    expect(readFileSync(chunk, "utf8")).toBe("x");
+    outgoing.remove(manifest.id);
+    expect(existsSync(chunk)).toBe(false);
+  } finally { outgoing.close(); }
+});
 
 it("stages immutable binary chunks with exact lengths and hashes", async () => {
   const { source, staging } = fixture();
@@ -117,6 +142,27 @@ it("ignores untrusted path fields in manifest pages", async () => {
 
 const hubId = "00000000-0000-4000-8000-000000000001";
 const boxId = "00000000-0000-4000-8000-000000000002";
+
+it.each(["session", "workspace", "release", "agent", "auth"] as const)("a box refuses an unscoped %s artifact before staging", async kind => {
+  const { root } = fixture();
+  const replica = createReplica("global", boxId);
+  try {
+    const journal = memoryJournal();
+    const begin = vi.spyOn(journal, "begin");
+    const options = { root, config: { machineId: boxId, hubMachineId: hubId, role: "box", enabled: true, limits: DEFAULT_LIMITS, peers: [] },
+      globalDb: replica.db, limits: DEFAULT_LIMITS, journal } as RelocateAdapterOptions;
+    const { manifest, head } = oneByteManifest(kind);
+    const operation = { id: "unscoped-artifact", machineId: boxId, expectedEpoch: null, kind: "artifact-transfer",
+      args: { artifactId: manifest.id, kind, byteLength: manifest.byteLength, sha256: manifest.sha256,
+        manifestDigest: digest(Buffer.from(JSON.stringify(manifest))), head, pageCount: 1 } };
+    const result = await handleRelocateAgent({ version: 1, kind: "artifact", sourceMachine: hubId,
+      input: { action: "begin", operation }, bytes: null }, options);
+    expect(result).toMatchObject({ ok: false, refusal: { code: "invalid-arguments",
+      message: "Only batch artifacts can arrive on a box outside a context move." } });
+    expect(begin).not.toHaveBeenCalled();
+    expect(existsSync(join(root, "roam", "staging"))).toBe(false);
+  } finally { replica.close(); }
+});
 function memoryJournal(): Journal {
   const rows = new Map<string, { encoded: string; actions: { action: string; result: Record<string, never> }[]; result: Record<string, never> | null }>();
   return {

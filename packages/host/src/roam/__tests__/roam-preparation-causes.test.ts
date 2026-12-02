@@ -4,8 +4,8 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { dirname, join } from "node:path";
 import { migrate, openDb, paths } from "@spider/db-core";
 import * as nativePaths from "../../../../db-core/src/native-paths";
-import * as repoMap from "@spider/db-core/roam/repo-map";
 import { readLocal } from "@spider/db-core/roam/local-state";
+import { FENCE_MACHINE, FENCE_STREAM } from "@spider/db-core/roam/apply";
 import { scratchDbPath } from "@spider/db-core/testutil";
 import { parseConfig } from "@spider/roam/config";
 import { main as roamCli } from "@spider/roam/cli";
@@ -209,8 +209,10 @@ it("seeds a valid participant without leaving a setup diagnostic", async () => {
   expect(readLocal(f.db, "move-setup", "admission")).toBeUndefined();
 });
 
-it("classifies a production repository mapping failure through admission", async () => {
-  const f = fixture("seed");
+it("classifies an unlinked box workspace as a mapping refusal through admission", async () => {
+  const f = fixture("success");
+  f.db.prepare("INSERT INTO roam_workspace_maps(repo_key,workspace_id,path) VALUES (?,?,?)")
+    .run("fixture-repo", "fixture-workspace", f.root);
   const previous = paths.globalRoot;
   paths.globalRoot = f.root;
   cleanups.push(async () => { paths.globalRoot = previous; });
@@ -219,7 +221,6 @@ it("classifies a production repository mapping failure through admission", async
   writeFileSync(join(roam, "config.json"), JSON.stringify(parseConfig({ role: "box", machineId: BOX, hubMachineId: HUB, coreUnit: "fixture.service" })), { mode: 0o600 });
   writeFileSync(join(roam, "machine.json"), JSON.stringify({ machineId: BOX }), { mode: 0o600 });
   vi.spyOn(nativePaths, "discoverGit").mockImplementation(root => ({ root, checkedAt: 0, fingerprint: "fixture" }));
-  vi.spyOn(repoMap, "resolveRepositoryKey").mockImplementation(() => { throw new Error("Non-Git repositories require an explicit map /home/fixture/private"); });
   const host = createHostSessionFixture({ cwd: f.root, sessionId: SESSION, sessionFile: join(f.root, "session.jsonl") });
   const ports: AdmissionPorts = { expectedEpoch: null, localMachine: async () => BOX, knownParticipant: () => false, warnOnce() {},
     prepare: productionParticipantAdmission(() => f.root).prepare,
@@ -229,8 +230,11 @@ it("classifies a production repository mapping failure through admission", async
   const gate = registerAdmission(host.pi as never, ports);
   cleanups.push(() => gate.close());
   for (const handler of host.hooks.get("session_start") ?? []) await handler({}, host.ctx);
+  expect(f.worktree!.db.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine=? AND peer_stream=?")
+    .get(FENCE_MACHINE, FENCE_STREAM)).toEqual({ last_seq: 0 });
   expect(gate.inspect()).toMatchObject({ kind: "ordinary", setupFailure: { stage: "preparation", causeCode: "participant-store-mapping-failed" } });
-  expect(JSON.stringify(gate.inspect())).not.toContain("private");
+  expect(JSON.stringify(gate.inspect())).not.toContain(f.root);
+  expect(f.worktree!.db.prepare("SELECT 1 FROM roam_sessions WHERE session_id=?").get(SESSION)).toBeUndefined();
 });
 
 it("keeps a known participant blocked after a named preparation failure", async () => {

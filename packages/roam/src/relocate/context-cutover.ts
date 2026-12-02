@@ -7,9 +7,9 @@ import { assertTestConfigPath, getBinding, openDb, readLocalRoamMachineRole, res
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { readMachineIdentity } from "@spider/db-core/roam/machine";
 import { roamMachineRoleMatches, writeRoamMachineRole } from "@spider/db-core/roam/machine-role";
-import { openRoamPathReadOnly } from "@spider/db-core/roam/reads";
+import { openRoamPathReadOnly, type RoamCatalogSource } from "@spider/db-core/roam/reads";
 import { legacyCutoverLocator, linkLegacyCutoverStore } from "@spider/db-core/roam/repo-map";
-import { associateFolder, containsPath, listStoreLinks, readStoreLink, verifyStoreLink } from "@spider/db-core/roam/store-links";
+import { associateFolder, containsPath, listStoreLinks, openLinkedStore, readStoreLink } from "@spider/db-core/roam/store-links";
 import { storeScope } from "@spider/db-core/roam/codec";
 import type { StoreKey } from "@spider/db-core/roam/types";
 import type { RoamConfig } from "../contracts";
@@ -17,6 +17,7 @@ import { readLocalRoamIdentity } from "../local-identity";
 import { inspectOldWorkspaceArtifacts } from "../staging";
 import { inspectSessionSync } from "../session-file";
 import { parseConfig, withoutWorkspaceLimit } from "../config";
+import { openDiagnosticSnapshot } from "../diagnostic-snapshot";
 import { parseMoveStores } from "./folder-registry";
 import { readManagedHome } from "./home";
 import { object, parseLegacyPlacement, parseNativeOrigin, parsePlacementV1, readCutoverJournal } from "./journal";
@@ -49,8 +50,9 @@ const hasTable = (db: Db, name: string) => !!db.prepare("SELECT 1 FROM sqlite_sc
 const filePresent = (file: string) => lstatSync(file, { throwIfNoEntry: false }) !== undefined;
 
 function localIdentity(root: string, db: Db, config: RoamConfig): void {
-  if (readMachineIdentity(root) !== config.machineId || !db.prepare("SELECT 1 FROM roam_meta WHERE id=1 AND machine_id=? AND (store_key IS NULL OR store_key='global')").get(config.machineId))
-    throw new Error("Unverified cutover machine identity");
+  if (readMachineIdentity(root) !== config.machineId) throw new Error("Machine identity does not match configuration");
+  if (!db.prepare("SELECT 1 FROM roam_meta WHERE id=1 AND machine_id=? AND (store_key IS NULL OR store_key='global')").get(config.machineId))
+    throw new Error("Global store identity does not match configuration");
 }
 
 /** A role record is adopted only from the locally verified enrollment. */
@@ -104,26 +106,37 @@ function leaseNotQuiescent(root: string, file: string): boolean {
 /** On the enrolled Linux host, refuse retained DB handles and lockless Pi in
  * the checkout. The rollout stops writers before this check; SQLite's writer
  * lock below prevents a concurrent transaction from entering the snapshot. */
-function assertBoxWritersQuiescent(files: readonly string[], cwd: string): void {
-  if (process.platform !== "linux") return;
+export function assertBoxWritersQuiescent(files: readonly string[], cwd: string,
+  processRoot: string | null = process.platform === "linux" ? "/proc" : null,
+  readDirectory: (file: string) => string[] = readdirSync): void {
+  if (!processRoot) return;
   if (!filePresent(cwd)) throw new Error("The mapped working folder is unavailable");
   const watched = new Set(files.flatMap(file => [file, `${file}-wal`, `${file}-shm`]));
   const uid = process.getuid?.();
-  for (const pid of readdirSync("/proc").filter(name => /^\d+$/.test(name) && Number(name) !== process.pid)) {
-    const proc = join("/proc", pid);
+  for (const pid of readDirectory(processRoot).filter(name => /^\d+$/.test(name) && Number(name) !== process.pid)) {
+    const proc = join(processRoot, pid);
     try {
       if (lstatSync(proc).uid !== uid) continue;
       const pi = readFileSync(join(proc, "comm"), "utf8").trim() === "pi";
       if (pi && containsPath(cwd, readlinkSync(join(proc, "cwd")))) throw new Error("A local Pi process is still in the mapped checkout");
       const directory = join(proc, "fd");
-      for (const fd of readdirSync(directory)) {
+      const denied = (error: unknown) => ["EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "");
+      let descriptors: string[];
+      try { descriptors = readDirectory(directory); }
+      catch (error) {
+        // Procfs can deny the directory itself even when comm is readable.
+        // Keep unknown Pi owners blocking; the store transaction fences writes.
+        if (!pi && denied(error)) continue;
+        throw error;
+      }
+      for (const fd of descriptors) {
         let file: string;
         try { file = readlinkSync(join(directory, fd)); }
         catch (error) {
           const code = (error as NodeJS.ErrnoException).code;
           if (code === "ENOENT") continue;
           // Some kernels restrict /proc for other processes of this uid.
-          if (!pi && (code === "EACCES" || code === "EPERM")) break;
+          if (!pi && denied(error)) break;
           throw error;
         }
         if (watched.has(file) || watched.has(file.replace(/ \(deleted\)$/, ""))) throw new Error("A local process still has a mapped store open");
@@ -159,7 +172,8 @@ export function convertedLegacyArrival(db: Db, home: SettledHome, placement: Pla
 
 type PendingMaps = ReadonlyMap<StoreKey, NonNullable<Parameters<typeof legacyCutoverLocator>[2]>>;
 
-function proveLegacyPlacement(root: string, db: Db, config: RoamConfig, home: SettledHome, old: LegacySessionPlacement, pending: PendingMaps) {
+function proveLegacyPlacement(root: string, db: Db, config: RoamConfig, home: SettledHome, old: LegacySessionPlacement, pending: PendingMaps,
+  source: RoamCatalogSource = db, open: typeof openRoamPathReadOnly = openRoamPathReadOnly) {
   const stores = parseMoveStores([`worktree:${old.repoKey}:${old.workspaceId}`, `repo:${old.repoKey}`]);
   if (!old.stores.includes(stores[0]) || old.stores.some(key => key !== "global" && !stores.some(store => store === key))) throw new Error("Conflicting old store roster");
   if (ownerNotQuiescent(root, old.sessionId) || leaseNotQuiescent(root, old.file) || resolve(old.file) !== old.file || realpathSync(old.file) !== old.file ||
@@ -167,17 +181,23 @@ function proveLegacyPlacement(root: string, db: Db, config: RoamConfig, home: Se
   const folder = folderIdentity(old.cwd);
   const location = db.prepare("SELECT file,cwd FROM roam_locations WHERE session_id=?").get(old.sessionId) as { file: string | null; cwd: string | null } | undefined;
   if (location && (location.file !== null && location.file !== old.file || location.cwd !== null && location.cwd !== old.cwd)) throw new Error("The old local location differs");
-  const locator = (key: StoreKey) => readStoreLink(db, key) ? verifyStoreLink(db, key, { busyTimeoutMs: 0 }).file : legacyCutoverLocator(db, key, pending.get(key));
+  const locator = (key: StoreKey) => {
+    const link = readStoreLink(source, key);
+    if (!link) return legacyCutoverLocator(db, key, pending.get(key), source);
+    openLinkedStore(source, link, open).close();
+    return link.file;
+  };
   const projectPath = locator(stores[0]), repoPath = locator(stores[1]);
   const binding = getBinding(db, old.sessionId);
-  if (binding) {
+  // The actual binding must agree before publication. Doctor never opens it live.
+  if (binding && source === db) {
     const effective = resolveProjectReadOnlyIn(db, binding);
     if (effective.dbPath !== projectPath || effective.repoDbPath !== repoPath) throw new Error("The old binding selects different stores");
   }
-  const repo = openRoamPathReadOnly(repoPath);
+  const repo = open(repoPath);
   if (!repo) throw new Error("Old repo store is missing");
   repo.close();
-  const project = openRoamPathReadOnly(projectPath);
+  const project = open(projectPath);
   if (!project) throw new Error("Old project store is missing");
   try {
     const row = project.prepare("SELECT origin_machine FROM sessions WHERE id=?").pluck().get(old.sessionId);
@@ -219,15 +239,18 @@ export function runContextCutover(root: string, db: Db, config: RoamConfig, writ
   try {
     localIdentity(root, db, config);
     let role: "hub" | "box" = "box";
-    try { if (readLocalRoamMachineRole(root) === "hub") role = "hub"; } catch { /* An unknown role has no native authority. */ }
-    const journal = openRoamPathReadOnly(join(root, "roam", "journal.db"));
+    if (write) try { if (readLocalRoamMachineRole(root) === "hub") role = "hub"; } catch { /* An unknown role has no native authority. */ }
+    const open = write ? openRoamPathReadOnly : (file: string) => openRoamPathReadOnly(file, openDiagnosticSnapshot);
+    const source: RoamCatalogSource = write ? db : { globalPath: join(root, "spider.db"), machine: config.machineId,
+      links: listStoreLinks(db), projects: [], repos: [], worktrees: [], redirects: [] };
+    const journal = open(join(root, "roam", "journal.db"));
     try {
       const evidence = readCutoverJournal(db, journal, config.machineId);
       result.globalBlockers.push(...evidence.globalBlockers);
       for (const id of evidence.blocked) block(id);
       result.pendingArrivals.push(...evidence.pendingArrivals);
       result.archivalCandidates.push(...evidence.archivalCandidates);
-      if (!write) result.workspaceArtifacts.push(...inspectOldWorkspaceArtifacts(join(root, "roam", "staging")));
+      if (!write) result.workspaceArtifacts.push(...inspectOldWorkspaceArtifacts(join(root, "roam", "staging"), open));
       const holds = new Set<string>();
       for (const row of localRecordRows(db, "relocate-workspace-config-hold")) {
         try {
@@ -274,7 +297,7 @@ export function runContextCutover(root: string, db: Db, config: RoamConfig, writ
           if (holds.has(keys[0]) || result.sessionBlockers[key] || old.sessionId !== key || old.machineId !== config.machineId ||
               !home || home.state === "moving" || home.machineId !== old.machineId ||
               home.moveId && !isDeepStrictEqual(evidence.settledLegacy.get(home.moveId), old)) throw new Error("Unsettled or ambiguous legacy home");
-          if (!write) { proveLegacyPlacement(root, db, config, home, old, pending); continue; }
+          if (!write) { proveLegacyPlacement(root, db, config, home, old, pending, source, open); continue; }
           if (result.globalBlockers.length || role !== config.role) throw new Error("Local authority or inventory is incomplete");
           eligible.push({ id, home, old, keys });
         } catch { block(key); for (const store of keys) blockedKeys.add(store); }
@@ -304,7 +327,7 @@ export function runContextCutover(root: string, db: Db, config: RoamConfig, writ
             const intent = pending.get(key);
             const prior = readStoreLink(db, key);
             if (prior) continue;
-            const file = legacyCutoverLocator(db, key, intent);
+            const file = legacyCutoverLocator(db, key, intent, source);
             // An unused map reserves a key but does not permit creating a DB.
             if (!filePresent(file) && !intent) { blockedKeys.add(key); continue; }
             if (write && !result.globalBlockers.length && role === config.role) {
@@ -317,7 +340,7 @@ export function runContextCutover(root: string, db: Db, config: RoamConfig, writ
         if (write && !result.globalBlockers.length) cleanConfig(root);
         if (!write) {
           for (const link of listStoreLinks(db)) if (link.storage === "native") {
-            try { verifyStoreLink(db, link.key, { busyTimeoutMs: 0 }); } catch { result.staleNativeLinks.push(link.key); }
+            try { openLinkedStore(source, link, open).close(); } catch { result.staleNativeLinks.push(link.key); }
           }
           try {
             const { policy, sha256 } = readMovePolicy(root, homedir());
@@ -338,7 +361,7 @@ function useRoot(root: string, write: boolean, options?: CutoverOptions, session
     assertTestConfigPath(configFile);
     const config = readLocalRoamIdentity(root, assertTestConfigPath), file = join(root, "spider.db");
     if (resolve(root) !== realpathSync(root)) throw new Error("Unsafe roaming root");
-    const read = openRoamPathReadOnly(file);
+    const read = openRoamPathReadOnly(file, write ? undefined : openDiagnosticSnapshot);
     if (!read) throw new Error("Missing roaming catalog");
     try {
       if (!hasTable(read, "roam_cursors")) throw new Error("Missing roaming catalog tables");

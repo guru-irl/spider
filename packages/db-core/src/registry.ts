@@ -30,6 +30,8 @@ export interface ProjectInfo {
   stateRoot: string;
   storage: "native" | "private";
   storeKeys?: { worktree: StoreKey; repo: StoreKey };
+  /** Native read-only fallback; session bindings could not be checked. */
+  catalogUnavailable?: true;
   name?: string;
 }
 
@@ -119,23 +121,26 @@ function lacksRoamEntry(globalFile: string): boolean {
 }
 
 /** No create, migration, pragma, or checkpoint on snapshot reads. */
-type CatalogReadOptions = StoreOpenOptions & { mode?: "resolve-paths" };
+type CatalogReadOptions = StoreOpenOptions & { mode?: "resolve-paths"; onUnavailable?: () => void };
 function openRegistryReadOnly(options: CatalogReadOptions = {}): Db | undefined {
   const path = globalDbPath();
   assertTestDbPath(path);
-  const { mode, ...open } = options;
+  const { mode, onUnavailable, ...open } = options;
   try {
     // SQLite may reuse a descriptor from the shared writer.
     if (existsSync(path)) accessSync(path, constants.R_OK);
     return openDbReadOnly(path, open);
   } catch (error) {
-    if (mode === "resolve-paths" && lacksRoamEntry(path)) return undefined;
+    if (mode === "resolve-paths" && lacksRoamEntry(path)) {
+      onUnavailable?.();
+      return undefined;
+    }
     throw error;
   }
 }
 export const openGlobalReadOnly = (options?: StoreOpenOptions): Db | undefined => openRegistryReadOnly(options);
 /** Native roaming links and stale-link fallback require a known non-box role. */
-export function readLocalRoamMachineRole(root = paths.globalRoot): ReturnType<typeof readRoamMachineRole> {
+export function readLocalRoamMachineRole(root: string = paths.globalRoot): ReturnType<typeof readRoamMachineRole> {
   try {
     const db = root === paths.globalRoot ? openGlobalReadOnly() : openDbReadOnly(join(root, "spider.db"));
     try { return readRoamMachineRole(db, root); }
@@ -434,7 +439,11 @@ export function resolveProject(cwd: string, opts?: ResolveProjectOptions): Proje
   const writable = opts?.mode !== "read-only";
   return withGitDiscovery(discover => {
     const read = (catalog?: Db) => selectSessionProject(catalog, cwd, sessionId, canonicalCwd, discover, writable);
-    if (!writable) return readCatalog(read, { mode: "resolve-paths" });
+    if (!writable) {
+      let unavailable = false;
+      const project = readCatalog(read, { mode: "resolve-paths", onUnavailable: () => { unavailable = true; } });
+      return unavailable ? { ...project, catalogUnavailable: true } : project;
+    }
     const catalog = openGlobal();
     // The upsert upgrades this snapshot to a writer. If another publisher
     // changes it first, retry the selection as well as the upsert.
@@ -573,7 +582,7 @@ export function openRepoReadOnly(repo: ProjectInfo | string, options: StoreOpenO
     if (!target) return undefined;
     if (!target.link) assertNativeStoresUnfenced(catalog, options, target.file);
     return target.link ? openLinkedStore(catalog!, target.link, file => openDbReadOnly(file, options)) : openDbReadOnly(target.file, options);
-  }, options));
+  }, typeof repo !== "string" && repo.storage === "native" && !repo.storeKeys ? { ...options, mode: "resolve-paths" } : options));
 }
 
 type ExplicitDbOptions = { checkpointOnClose?: boolean; allowRoamStoreCreation?: boolean; busyTimeoutMs?: number };

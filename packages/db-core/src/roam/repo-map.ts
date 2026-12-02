@@ -609,7 +609,7 @@ export function linkLegacyCutoverStore(catalog: Db, key: StoreKey, role: "hub" |
         const identity = fileIdentity(sourcePath);
         const fenced = old.prepare("SELECT 1 FROM roam_cursors WHERE peer_machine=? AND peer_stream=?").get(FENCE_MACHINE, FENCE_STREAM);
         // A cutover retry may find this store fenced by the copy just published.
-        const previousFence = fenced && readLocal<MappingFenceTarget>(old, FENCE_TARGET, key);
+        const previousFence = fenced ? readLocal<MappingFenceTarget>(old, FENCE_TARGET, key) : undefined;
         const meta = fenced ? old.prepare("SELECT store_key AS key,machine_id AS machineId,stream_id AS streamId FROM roam_meta WHERE id=1").get() as
           { key: unknown; machineId: unknown; streamId: string } : inspectStoreIdentity(old, scope, machineId);
         if (meta.machineId !== machineId || meta.key !== null && meta.key !== key || !isRoamUuid(meta.streamId)) throw new Error("Mapped store identity mismatch");
@@ -649,7 +649,7 @@ export function linkLegacyCutoverStore(catalog: Db, key: StoreKey, role: "hub" |
             proveOldReplica(destination, key, source, old, !!pending);
             const replica = openDb(destination, { fileMustExist: true, checkpointOnClose: false, busyTimeoutMs: 0 });
             try {
-              const result = replica.pragma("wal_checkpoint(TRUNCATE)", { simple: false }) as Array<{ busy: number }>;
+              const result = replica.raw.pragma("wal_checkpoint(TRUNCATE)") as Array<{ busy: number }>;
               if (result[0]?.busy !== 0) throw new Error("Old replica is not quiescent");
             } finally { replica.close(); }
             if (["-wal", "-shm", "-journal"].some(suffix => exists(destination + suffix))) throw new Error("Old replica has open sidecars");

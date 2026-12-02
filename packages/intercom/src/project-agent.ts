@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "child_process";
-import { realpathSync, statSync } from "fs";
-import { resolve } from "path";
+import { accessSync, constants, realpathSync, statSync } from "fs";
+import { homedir } from "os";
+import { delimiter, dirname, isAbsolute, join, resolve } from "path";
 import { sameCwd } from "./cwd.js";
 import type { SessionInfo } from "./types.js";
 
@@ -176,6 +177,36 @@ function shellQuote(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
+function projectPaneCommand(): string {
+  const env = process.env;
+  const defaultAgent = join(homedir(), ".pi", "agent");
+  const defaultRoot = join(defaultAgent, "spider");
+  const agent = env.PI_CODING_AGENT_DIR || defaultAgent;
+  const root = env.SPIDER_GLOBAL_ROOT || defaultRoot;
+  const override = env.PI_INTERCOM_PI_BIN?.trim() || env.PI_BIN?.trim();
+  if (agent === defaultAgent && root === defaultRoot) return shellQuote(override || "pi");
+
+  const validPath = (value: string): boolean => isAbsolute(value) && !/[\u0000-\u001f\u007f]/.test(value);
+  if (!validPath(root) || !validPath(agent) || process.platform === "win32") {
+    throw new Error("Cannot determine a usable roaming root and Pi agent directory for the project pane.");
+  }
+  // The pane inherits the server's environment, not this process's. Carry only
+  // the local Pi launch settings, not provider credentials or a session lease.
+  const pi = override || env.SPIDER_ROAM_PI || (process.title === "pi" ? process.argv[1] : undefined);
+  const explicitPi = Boolean(override || env.SPIDER_ROAM_PI);
+  try {
+    if (!pi || !validPath(pi) || !statSync(pi).isFile()) throw new Error();
+    accessSync(pi, explicitPi ? constants.X_OK : constants.R_OK);
+  } catch {
+    throw new Error("Cannot determine the current Pi runtime for the project pane. Set an absolute PI_INTERCOM_PI_BIN.");
+  }
+  const path = [...new Set([dirname(process.execPath), ...(env.PATH ?? "").split(delimiter),
+    "/usr/bin", "/bin", "/usr/sbin", "/sbin"].filter(validPath))].join(delimiter);
+  return ["/usr/bin/env", `PATH=${path}`, `PI_CODING_AGENT_DIR=${agent}`, `SPIDER_GLOBAL_ROOT=${root}`,
+    "PI_SUBAGENT_CHILD=0", ...(env.SSH_AUTH_SOCK && validPath(env.SSH_AUTH_SOCK) ? [`SSH_AUTH_SOCK=${env.SSH_AUTH_SOCK}`] : []),
+    ...(explicitPi ? [pi] : [process.execPath, pi])].map(shellQuote).join(" ");
+}
+
 function resolveProjectRoot(cwd: string): string {
   const resolved = resolve(cwd);
   const stat = statSync(resolved);
@@ -231,6 +262,7 @@ export async function openProjectPane(input: {
   signal?: AbortSignal;
 }): Promise<ProjectPaneLaunch> {
   const projectRoot = resolveProjectRoot(input.cwd);
+  const command = projectPaneCommand();
   const client = input.client ?? createHerdrClient();
   const detected = await detectHerdr(client, input.signal);
   if (detected.ok === false) throw new Error(formatHerdrError(detected.error));
@@ -242,7 +274,6 @@ export async function openProjectPane(input: {
   const paneId = extractPaneId(split.data);
   if (!paneId) throw new Error("Herdr project pane error (PANE_GONE): pane split returned no pane id.");
 
-  const command = shellQuote(process.env.PI_INTERCOM_PI_BIN?.trim() || process.env.PI_BIN?.trim() || "pi");
   const started = await client.run(["pane", "run", paneId, command], { timeoutMs: 15_000, signal: input.signal });
   if (started.ok === false) {
     await client.run(["pane", "close", paneId], { timeoutMs: 5_000 });

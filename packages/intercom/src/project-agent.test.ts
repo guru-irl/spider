@@ -1,7 +1,9 @@
 import test, { testTmpDir } from "./test-support.js";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { delimiter, dirname, join } from "node:path";
+import { homedir } from "node:os";
+import { expect, it, vi } from "vitest";
 
 import {
   openProjectPane,
@@ -84,6 +86,8 @@ test("openProjectPane opens a Herdr pane and runs pi in the project", async () =
     },
   } as HerdrClient;
 
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", undefined);
+  vi.stubEnv("PI_CODING_AGENT_DIR", undefined);
   try {
     const launched = await openProjectPane({ cwd: project, focus: false, client });
 
@@ -92,9 +96,85 @@ test("openProjectPane opens a Herdr pane and runs pi in the project", async () =
     assert.deepEqual(calls[1], ["pane", "split", "--current", "--direction", "right", "--cwd", launched.projectRoot]);
     assert.deepEqual(calls[2], ["pane", "run", "pane-1", "'pi'"]);
   } finally {
+    vi.unstubAllEnvs();
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+it.each(["private root", "private agent"])("openProjectPane starts Pi with the %s environment", async (setting) => {
+  const root = mkdtempSync(join(testTmpDir(), "i-"));
+  const project = join(root, "project");
+  mkdirSync(project);
+  const calls: string[][] = [];
+  const client = {
+    async run(args: string[]) {
+      calls.push(args);
+      if (args[0] === "--version") return { ok: true, data: "herdr 0.7.5" };
+      if (args[0] === "pane" && args[1] === "split") return { ok: true, data: { pane: { id: "pane-1" } } };
+      if (args[0] === "pane" && args[1] === "run") return { ok: true, data: {} };
+      return { ok: false, error: { code: "VALIDATION_ERROR", message: `unexpected ${args.join(" ")}` } };
+    },
+  } as HerdrClient;
+
+  const privateRoot = join(root, "roaming state");
+  const privateAgent = join(privateRoot, "agent");
+  const defaultRoot = join(homedir(), ".pi", "agent", "spider");
+  const defaultAgent = join(homedir(), ".pi", "agent");
+  const globalRoot = setting === "private root" ? privateRoot : defaultRoot;
+  const agentDir = setting === "private agent" ? privateAgent : defaultAgent;
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", globalRoot);
+  vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
+  vi.stubEnv("PI_INTERCOM_PI_BIN", undefined);
+  vi.stubEnv("PI_BIN", undefined);
+  const entry = join(root, "pi-cli.mjs"), savedEntry = process.argv[1], savedTitle = process.title;
+  writeFileSync(entry, "// fixture Pi entry point\n");
+  vi.stubEnv("SPIDER_ROAM_PI", setting === "private root" ? process.execPath : undefined);
+  vi.stubEnv("SSH_AUTH_SOCK", undefined);
+  vi.stubEnv("PATH", "/usr/bin:relative-bin");
+  if (setting === "private agent") {
+    process.title = "pi";
+    process.argv[1] = entry;
+  }
+  try {
+    const launched = await openProjectPane({ cwd: project, focus: false, client });
+
+    expect(calls[1]).toEqual(["pane", "split", "--current", "--direction", "right", "--cwd", launched.projectRoot]);
+    const path = [...new Set([dirname(process.execPath), "/usr/bin", "/bin", "/usr/sbin", "/sbin"])].join(delimiter);
+    const command = [
+      "'/usr/bin/env'", `'PATH=${path}'`, `'PI_CODING_AGENT_DIR=${agentDir}'`,
+      `'SPIDER_GLOBAL_ROOT=${globalRoot}'`, "'PI_SUBAGENT_CHILD=0'", `'${process.execPath}'`,
+      ...(setting === "private agent" ? [`'${entry}'`] : []),
+    ].join(" ");
+    expect(calls[2]).toEqual(["pane", "run", "pane-1", command]);
+  } finally {
+    process.title = savedTitle;
+    process.argv[1] = savedEntry;
+    vi.unstubAllEnvs();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it.each(["SPIDER_GLOBAL_ROOT", "PI_CODING_AGENT_DIR", "SPIDER_ROAM_PI"])(
+  "openProjectPane refuses an unresolved %s before creating a pane", async (key) => {
+    vi.stubEnv("SPIDER_GLOBAL_ROOT", join(testTmpDir(), "not-the-default-root"));
+    vi.stubEnv("PI_CODING_AGENT_DIR", join(testTmpDir(), "private-agent"));
+    vi.stubEnv("PI_INTERCOM_PI_BIN", undefined);
+    vi.stubEnv("PI_BIN", undefined);
+    vi.stubEnv("SPIDER_ROAM_PI", process.execPath);
+    vi.stubEnv(key, "relative-path");
+    const calls: string[][] = [];
+    const client: HerdrClient = { async run(args) {
+      calls.push(args);
+      throw new Error("must not call Herdr");
+    } };
+    try {
+      await expect(openProjectPane({ cwd: testTmpDir(), client })).rejects.toThrow(/Cannot determine.*for the project pane/);
+      expect(calls).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  },
+);
 
 test("waitForProjectSession returns the new project-pane session when no target is named", async () => {
   const before = [session("self", "self", "/repo-a")];

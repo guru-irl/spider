@@ -267,6 +267,8 @@ async function relayPoll(suite: Suite): Promise<void> {
     const probe = await open('empty-probe', 0).reply;
     expect(probe.submissions).toEqual([]);
     expect(emptyCall.returned()).toBe(false);
+    const probeStart = (await listV0RelayLinks(sender.agent)).find(link => link.linkId === linkId)?.lastCallMs;
+    if (probeStart === null || probeStart === undefined) throw new Error('Empty probe was not recorded');
     const empty = await emptyCall.reply;
     expect(empty.submissions).toEqual([]);
 
@@ -276,7 +278,8 @@ async function relayPoll(suite: Suite): Promise<void> {
     const submission: RelaySubmit = { type: 'submit', kind: 'send', from: { machineId: sender.machineId, ...origin.targets[0] },
       target: { machineId: target.machineId, selector: { by: 'id', value: target.id } }, message };
     const take = open('handoff', 20_000);
-    const handoffStart = await startedAfter(firstStart, take);
+    const handoffStart = await startedAfter(probeStart, take);
+    expect(handoffStart).not.toBe(probeStart);
     const sent = submitV0Relay(sender.agent, relay.machineId, submission, stop.signal);
     calls.push(sent);
     const handoff = await take.reply;
@@ -294,7 +297,7 @@ async function relayPoll(suite: Suite): Promise<void> {
     expect(final.submissions).toEqual([]);
     const proof = { emptyCallMs: empty.callMs, emptyProbeBeforeHeldReply: true, handoffCallMs: handoff.callMs,
       handoffId: message.id, resultCallMs: quick.callMs, resultBeforeHeldReply: true,
-      finalCallMs: final.callMs, callStartMs: [firstStart, handoffStart, overlapStart] };
+      finalCallMs: final.callMs, callStartMs: [firstStart, probeStart, handoffStart, overlapStart] };
     await suite.evidence('H-relay-poll-proof.json', proof);
     console.log(`H-relay-poll calls: ${JSON.stringify(proof)}`);
   } finally {

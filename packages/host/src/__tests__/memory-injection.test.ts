@@ -1,6 +1,6 @@
 import { withPiEvents, hostUnitPorts } from './fixtures/pi-events';
-import { describe, it, expect, afterEach, vi } from "vitest";
-import { mkdirSync, rmSync, existsSync, statSync, writeFileSync, chmodSync } from "node:fs";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { mkdirSync, rmSync, existsSync, statSync, writeFileSync, chmodSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { openDb, openDbAt, openDbReadOnlyAt, openGlobal, bindSession, setGlobalDbPathForTests, SCHEMA_VERSION } from "@spider/db-core";
@@ -12,7 +12,12 @@ import { addMemory, approvePending, getMemory, listActive, listPending, searchMe
 import { controlBind, controlUnbind } from "../control-bind";
 import * as routing from "../routing/index";
 
-const root = join(process.cwd(), ".spider", "scratch", `memory-hook-${process.pid}`);
+const scratch = join(process.cwd(), ".spider", "scratch");
+let root: string;
+beforeEach(() => {
+  mkdirSync(scratch, { recursive: true });
+  root = mkdtempSync(join(scratch, "memory-hook-"));
+});
 afterEach(() => {
   vi.unstubAllEnvs();
   setGlobalDbPathForTests(null);

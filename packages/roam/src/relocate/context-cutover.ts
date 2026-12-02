@@ -240,9 +240,12 @@ export function runContextCutover(root: string, db: Db, config: RoamConfig, writ
           const value = object(row.value);
           if (value.kind === "repo-file") continue;
           if (!row.valid || row.key !== JSON.stringify([value.kind, value.identity]) || typeof value.store_key !== "string" ||
+              typeof value.identity !== "string" || typeof value.target_path !== "string" ||
+              value.command_json !== null && typeof value.command_json !== "string" ||
               !(value.kind === "repo" || value.kind === "workspace") || storeScope(value.store_key) === "global" || pending.has(value.store_key as StoreKey))
             throw new Error("Invalid old mapping intent");
-          pending.set(value.store_key as StoreKey, value as NonNullable<Parameters<typeof legacyCutoverLocator>[2]>);
+          const store_key = value.store_key as StoreKey;
+          pending.set(store_key, { kind: value.kind, identity: value.identity, target_path: value.target_path, store_key, command_json: value.command_json });
         } catch { result.globalBlockers.push("unattributed-checkout-map"); }
       }
       const rows = localRecordRows(db, managed);

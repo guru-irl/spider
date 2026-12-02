@@ -95,7 +95,7 @@ it("moves a bound non-Git session out and back without a checkout map or bundle"
 
 it("expires a pending arrival confirmation only when the move clock advances", async ({ onTestFinished }) => {
   const f = await contextRelocateFixture();
-  onTestFinished(() => vi.useRealTimers());
+  onTestFinished(() => { vi.useRealTimers(); });
   // Move wall timers independently. Disk and socket callbacks still run normally.
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const entered = deferred(), release = deferred();

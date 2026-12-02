@@ -486,7 +486,7 @@ async function snapshotVisited(f: ContextRelocateFixture, directory: string): Pr
   return { directory, from, files };
 }
 
-export async function snapshotVisitedBox(onClose: (close: () => void) => void) {
+export async function snapshotVisitedBox(onClose: (close: () => void) => void): Promise<{ away: VisitedSnapshot; home: VisitedSnapshot }> {
   const directory = fixtureRoot("mv-baseline-");
   onClose(() => rmSync(directory, { recursive: true, force: true }));
   try {

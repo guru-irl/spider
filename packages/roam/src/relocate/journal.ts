@@ -328,10 +328,17 @@ export function readLocalArrival(journal: Pick<Journal, "read">, home: SettledHo
 }
 
 type CutoverActions = { action: string; result: Record<string, unknown> }[];
+interface CutoverJournalInventory {
+  blocked: Set<string>;
+  globalBlockers: string[];
+  pendingArrivals: Set<string>;
+  settledLegacy: Map<string, LegacySessionPlacement>;
+  archivalCandidates: string[];
+}
 
 /** Inspect one operation at a time; even a malformed checkpoint has a local
  * home or a saved plan to which the refusal can usually be attributed. */
-export function readCutoverJournal(global: Db, journal: Db | undefined, machine: MachineId) {
+export function readCutoverJournal(global: Db, journal: Db | undefined, machine: MachineId): CutoverJournalInventory {
   const blocked = new Set<string>(), globalBlockers: string[] = [], pendingArrivals = new Set<string>();
   const settledLegacy = new Map<string, LegacySessionPlacement>(), archivalCandidates: string[] = [];
   const result = { blocked, globalBlockers, pendingArrivals, settledLegacy, archivalCandidates };

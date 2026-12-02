@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { chmodSync, copyFileSync, mkdirSync, symlinkSync, writeFileSync, rmSync, existsSync, statSync, renameSync, realpathSync, readdirSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { dirname, join, relative } from "node:path";
-import { resolveProject, resolveProjectReadOnlyIn, registerProject, openGlobal, openGlobalReadOnly, openRoamingCatalogReadOnly, openProject, openDbAt, openProjectByPath, openRepo, openRepoReadOnly, setGlobalDbPathForTests } from "../registry";
+import { resolveProject, resolveProjectReadOnlyIn, registerProject, openGlobal, openGlobalReadOnly, openRoamingCatalogReadOnly, openProject, openProjectReadOnly, openDbAt, openProjectByPath, openRepo, openRepoReadOnly, setGlobalDbPathForTests } from "../registry";
 import { paths, projectRoot, repoRoot, worktreeRoot } from "../paths";
 import { claimMachineIdentity } from "../roam/machine";
 import { writeRoamMachineRole } from "../roam/machine-role";
@@ -15,6 +15,7 @@ import { SCHEMA_VERSION } from "../migrate";
 import { scratchDbPath, cleanupScratch } from "../testutil";
 import { assertTestDbPath, assertTestConfigPath, openDb, openDbReadOnly } from "../db";
 import * as dbCore from "../db";
+import { fenceReplicaForMapping } from "../roam/apply";
 import { ensureStoreLinkSchema } from "../roam/schema";
 
 const defaultGlobalRoot = paths.globalRoot;
@@ -999,4 +1000,35 @@ it.each(["directory", "database", "sidecar"] as const)("refuses ordinary native 
   expect(() => resolveProject(cwd, { mode: "read-only" })).toThrow(
     `Cannot use linked store ${repoKey}: ${target} is writable by other users. Restrict its permissions and retry.`,
   );
+});
+
+it.each(["worktree", "repo"] as const)("refuses the fenced native %s DB after box cutover without an association", scope => {
+  const catalog = openGlobal(), root = realpathSync(dirname(catalog.raw.name));
+  paths.globalRoot = root;
+  markCatalogAsBox(catalog, root);
+  const cwd = join(root, "native-cwd");
+  mkdirSync(cwd);
+  vi.stubEnv("GIT_CEILING_DIRECTORIES", root);
+  const project = resolveProject(cwd);
+  openProject(project.projectKey).close();
+  openRepo(project).close();
+  const file = scope === "worktree" ? project.dbPath : project.repoDbPath;
+  const key = scope === "worktree" ? worktreeKey : repoKey;
+  const db = openDbAt(file, scope);
+  try {
+    db.prepare("UPDATE roam_meta SET store_key=? WHERE id=1").run(key);
+    fenceReplicaForMapping(db, key, { file: join(root, "private-db"), device: "1", inode: "1", clearOnCancel: false });
+  } finally { db.close(); }
+  const error = `Cannot open fenced native store on a box: ${file}. Use the linked private store.`;
+  const expectRefusal = (open: () => { close(): void } | undefined) => expect(() => open()?.close()).toThrow(error);
+  expect(() => resolveProject(cwd)).toThrow(error);
+  expect(() => resolveProject(cwd, { mode: "read-only" })).toThrow(error);
+  if (scope === "worktree") {
+    expectRefusal(() => openProjectByPath(cwd));
+    expectRefusal(() => openProject(project.projectKey));
+    expectRefusal(() => openProjectReadOnly(project));
+  } else {
+    expectRefusal(() => openRepo(project));
+    expectRefusal(() => openRepoReadOnly(project));
+  }
 });

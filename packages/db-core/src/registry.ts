@@ -12,6 +12,7 @@ import {
   verifyStoreLink, withStoreLinkFence, type FolderAssociation, type LinkedStorePlacement, type StoreLink,
 } from "./roam/store-links";
 import { readRoamMachineRole } from "./roam/machine-role";
+import { FENCE_MACHINE, FENCE_STREAM } from "./roam/apply";
 import type { StoreKey } from "./roam/types";
 export { openRoamStoreReadOnly, roamReplicaPath } from "./roam/reads";
 
@@ -191,6 +192,22 @@ function withGitDiscovery<T>(run: (git: DiscoverGit) => T, ...initial: string[])
 
 type StoreLocator = { file: string; link?: StoreLink };
 
+/** Box cutover may retire an old native DB without associating its cwd. */
+function assertNativeStoresUnfenced(catalog: Db | undefined, options: StoreOpenOptions, ...files: string[]): void {
+  const root = dirname(catalog?.raw.name ?? globalDbPath());
+  if (readRoamMachineRole(catalog, root) !== "box") return;
+  for (const file of files) {
+    const db = openDbReadOnly(file, options);
+    if (!db) continue;
+    try {
+      if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='roam_cursors'").get() &&
+          db.prepare("SELECT 1 FROM roam_cursors WHERE peer_machine=? AND peer_stream=?").get(FENCE_MACHINE, FENCE_STREAM)) {
+        throw new StoreProofError(`Cannot open fenced native store on a box: ${file}. Use the linked private store.`);
+      }
+    } finally { db.close(); }
+  }
+}
+
 function openWithCatalogFence(scope: "worktree" | "repo", locate: (catalog?: Db) => StoreLocator, options: StoreOpenOptions = {}): Db {
   const native = readCatalog(catalog => {
     const { file, link } = locate(catalog);
@@ -198,6 +215,7 @@ function openWithCatalogFence(scope: "worktree" | "repo", locate: (catalog?: Db)
     // Open an existing unlinked file in the read snapshot without taking a
     // writer lock. Fence creation once the catalog can publish associations.
     if (link || (linkedCatalog && !existsSync(file))) return undefined;
+    assertNativeStoresUnfenced(catalog, options, file);
     return openUnmigratedDbAt(file, { fileMustExist: linkedCatalog, busyTimeoutMs: options.busyTimeoutMs,
       checkpointOnClose: options.busyTimeoutMs === undefined ? undefined : false });
   }, options);
@@ -213,6 +231,7 @@ function openWithCatalogFence(scope: "worktree" | "repo", locate: (catalog?: Db)
   try {
     db = withStoreLinkFence(catalog, () => {
       const { file, link } = locate(catalog);
+      if (!link) assertNativeStoresUnfenced(catalog, options, file);
       return link ? openLinkedStore(catalog, link, file => openDb(file, { fileMustExist: true, maxCoreSchemaVersion: SCHEMA_VERSION,
         busyTimeoutMs: options.busyTimeoutMs, checkpointOnClose: options.busyTimeoutMs === undefined ? undefined : false }))
         : openUnmigratedDbAt(file, { busyTimeoutMs: options.busyTimeoutMs,
@@ -388,6 +407,10 @@ function selectSessionProject(catalog: Db | undefined, cwd: string, sessionId: s
     const actualCwd = binding ? cwdBeforeBinding(cwd) : canonical;
     project = requireProject(resolveFolder(catalog, effectiveCwd, discover, { canonical, actualCwd }, options), effectiveCwd);
   }
+  if (!project.worktree) {
+    const files = project.repo ? [project.info.dbPath] : [project.info.dbPath, project.info.repoDbPath];
+    assertNativeStoresUnfenced(catalog, options, ...files);
+  }
   if (catalog && writable) {
     // Unlinked native projects with unchanged locators need no write to
     // resolve. If contended, only their last-seen timestamp may be skipped.
@@ -503,7 +526,10 @@ export function resolveRegisteredProject(catalog: Db, row: {
 /** An existing project snapshot. A linked file is re-proved at open. */
 export function openProjectReadOnly(project: ProjectInfo, options: StoreOpenOptions = {}): Db | undefined {
   return readCatalog(catalog => {
-    if (!project.storeKeys) return openDbReadOnly(project.dbPath, options);
+    if (!project.storeKeys) {
+      assertNativeStoresUnfenced(catalog, options, project.dbPath);
+      return openDbReadOnly(project.dbPath, options);
+    }
     if (!catalog) throw new StoreProofError("Missing catalog for project store link");
     const link = readStoreLink(catalog, project.storeKeys.worktree);
     if (!link || link.file !== project.dbPath || link.storage !== project.storage) throw new StoreProofError("Project store link changed since project resolution");
@@ -554,6 +580,7 @@ export function openRepoReadOnly(repo: ProjectInfo | string, options: StoreOpenO
   return withGitDiscovery(discover => readCatalog(catalog => {
     const target = repoLocator(catalog, repo, discover, options);
     if (!target) return undefined;
+    if (!target.link) assertNativeStoresUnfenced(catalog, options, target.file);
     return target.link ? openLinkedStore(catalog!, target.link, file => openDbReadOnly(file, options)) : openDbReadOnly(target.file, options);
   }, typeof repo !== "string" && repo.storage === "native" && !repo.storeKeys ? { ...options, mode: "resolve-paths" } : options));
 }

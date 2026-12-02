@@ -67,7 +67,7 @@ function fixture(role: "hub" | "box", checkout = "checkout") {
     writeFileSync(`${file}.new`, [{ type: "session", version: 3, id, cwd, timestamp: "2026-01-01T00:00:00Z" },
     { type: "message", id: "entry", parentId: null, timestamp: "2026-01-01T00:00:00Z", message: { role: "user", content: [{ type: "text", text: "same history" }] } }].map(row => JSON.stringify(row)).join("\n") + "\n", { mode: 0o600 });
     renameSync(`${file}.new`, file);
-    const placement = { sessionId: id, machineId, historyMachine, cwd, file, repository: cwd, repoKey: "previous", workspaceId: "old-checkout", stores: ["global", worktree, repo] };
+    const placement: LegacySessionPlacement = { sessionId: id, machineId, historyMachine, cwd, file, repository: cwd, repoKey: "previous", workspaceId: "old-checkout", stores: ["global", worktree, repo] };
     db.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,updated_at,state,move_id) VALUES (?,?,7,123,?,?)").run(id, machineId, state, operation);
     writeLocal(db, "relocate-managed", id, placement);
     const store = openDb(projectFile);
@@ -119,7 +119,7 @@ it("does not gate ordinary Pi sessions on the roaming configuration", () => {
 it("cuts over a verified stopped home and isolates an unconverted neighbor", async () => {
   const f = fixture("hub"), old = f.seed(stopped, "stopped", moveId);
   vi.stubEnv("HOME", f.root);
-  onTestFinished(() => vi.unstubAllEnvs());
+  onTestFinished(() => { vi.unstubAllEnvs(); });
   const away = { ...old, machineId: box, cwd: join(f.root, "generated"), file: join(f.root, "away.jsonl") };
   settledLegacyMove(f.journal, outboundId, 3, old, away);
   settledLegacyMove(f.journal, moveId, 5, away, old, outboundId);
@@ -162,17 +162,26 @@ it("plans a return from a converted legacy box without sending the native folder
   vi.stubEnv("HOME", mac.root);
   vi.stubEnv("SPIDER_ROAM_PI", process.execPath);
   vi.stubEnv("PI_CODING_AGENT_DIR", undefined);
-  onTestFinished(() => vi.unstubAllEnvs());
-  const a = openLocalCore(mac.root), b = openLocalCore(remote.root);
-  onTestFinished(() => { a.close(); b.close(); });
+  onTestFinished(() => { vi.unstubAllEnvs(); });
+  const a = openLocalCore(mac.root);
+  onTestFinished(() => a.close());
+  const b = openLocalCore(remote.root);
+  onTestFinished(() => b.close());
   const home = readManagedHome(a.db, stopped);
   if (home?.state !== "stopped") throw new Error("fixture home must be stopped on the box");
-  const options = (core: typeof a, journal: typeof mac.journal) => ({ ...core, globalDb: core.db, journal, limits: core.config.limits,
-    config: { ...core.config, enabled: true, peers: core.config.role === "hub" ? [peer] : [] },
-    homes: createHomeStore({ db: core.db, hubMachineId: hub, localMachineId: core.config.machineId }),
-    clock: { now: () => 124, later: () => () => {} },
-  });
-  const boxOptions = options(b, remote.journal) as RelocateAdapterOptions;
+  const unexpected = (): never => { throw new Error("Unexpected effect during return planning"); };
+  const options = (core: typeof a, journal: typeof mac.journal): RelocateAdapterOptions => {
+    const git: RelocateAdapterOptions["git"] = { run: unexpected, journal, limits: core.config.limits, scratch: core.root, worktreeCommand: null };
+    return { ...core, globalDb: core.db, journal, limits: core.config.limits,
+      config: { ...core.config, enabled: true, peers: core.config.role === "hub" ? [peer] : [] },
+      homes: createHomeStore({ db: core.db, hubMachineId: hub, localMachineId: core.config.machineId }),
+      clock: { now: () => 124, later: unexpected },
+      sync: { start: unexpected, stop: unexpected, sync: unexpected, barriers: unexpected },
+      transport: { resolve: unexpected, bootstrapProbe: unexpected, exec: unexpected, run: unexpected, read: unexpected, write: unexpected },
+      git, workspaceImport: { ...git, resolveCommonRepository: unexpected, lastExportedSnapshot: unexpected, verifiedArtifactPath: unexpected },
+    };
+  };
+  const boxOptions = options(b, remote.journal);
   const calls: unknown[] = [];
   const transport = {
     resolve: async (target: Peer) => target,
@@ -184,7 +193,8 @@ it("plans a return from a converted legacy box without sending the native folder
       finally { process.env.HOME = mac.root; }
     },
   } satisfies Pick<Transport, "resolve" | "exec">;
-  const adapters = createRelocateAdapters({ ...options(a, mac.journal), transport } as RelocateAdapterOptions);
+  const hubOptions = options(a, mac.journal);
+  const adapters = createRelocateAdapters({ ...hubOptions, transport: { ...hubOptions.transport, ...transport } });
   try {
     const result = await adapters.ports.check({ sessionId: stopped, destinationMachine: hub }, home, returnId);
     expect(result).toMatchObject({ ok: true, value: {
@@ -327,7 +337,7 @@ it("keeps a config hold on its old worktree without clearing its row", async () 
 });
 
 it("points status for an old config hold at the upgrade guide", () => {
-  const text = sessionStatusText({ sessionId: stopped, machineId: hub, homeEpoch: 7, homeState: "stopped", status: "stopped", observedAt: null,
+  const text = sessionStatusText({ sessionId: stopped, machineId: hub, homeEpoch: 7, homeState: "stopped", status: "stopped", observedAt: null, reason: null,
     workspaceConfigHold: { reason: "workspace-config-changed", paths: [".pi/settings.json"] } });
   expect(text).toContain(".pi/settings.json");
   expect(text).toContain("docs/guide/roaming-upgrade.md#resolve-old-holds");

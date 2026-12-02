@@ -2,7 +2,8 @@ import { afterEach, expect, it, vi } from "vitest";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { migrate, openDb, openDbReadOnly } from "@spider/db-core";
+import { migrate, openDb, openDbReadOnly, readRoamMachineRole } from "@spider/db-core";
+import { readLocal } from "@spider/db-core/roam/local-state";
 // @ts-expect-error The shim is an executable JavaScript build helper.
 import { extensionShim } from "../../../../scripts/extension-shim.mjs";
 import { claimMachineIdentity, loadMachineIdentity } from "@spider/db-core/roam/machine";
@@ -52,6 +53,9 @@ it("creates a disabled hub in a fresh root", async () => {
   for (const name of ["", "roam", "herdr"]) expect(lstatSync(f.file(name)).mode & 0o7777).toBe(0o700);
   for (const name of files) expect(lstatSync(f.file(name)).mode & 0o7777).toBe(0o600);
   assertDb(f.file("spider.db"), machineId);
+  const db = openDbReadOnly(f.file("spider.db"))!;
+  try { expect(readRoamMachineRole(db, f.root)).toBe("hub"); }
+  finally { db.close(); }
   const before = files.map(name => readFileSync(f.file(name)));
   expect(await setupHub(f.root, {}, f.env)).toEqual(result);
   expect(files.map(name => readFileSync(f.file(name)))).toEqual(before);
@@ -158,14 +162,19 @@ it("preserves existing Pi settings, machine identity, and a populated 0644 datab
   const existing = [file, settings, f.file("roam/machine.json")];
   const modes = () => existing.map(path => lstatSync(path).mode & 0o7777);
   const bytes = () => existing.map(path => readFileSync(path));
-  const before = bytes();
   const sidecars = [`${file}-wal`, `${file}-shm`];
   expect(sidecars.map(existsSync)).toEqual([false, false]);
+  const before = existing.slice(1).map(path => readFileSync(path));
   expect(await setupHub(f.root, { hc: f.binary }, f.env)).toMatchObject({ code: 0, reason: "setup-complete", value: { machineId } });
+  expect(existing.slice(1).map(path => readFileSync(path))).toEqual(before);
+  const afterSetup = bytes();
   expect(await setupHub(f.root, {}, f.env)).toMatchObject({ code: 0, reason: "setup-complete", value: { machineId } });
   expect(sidecars.map(existsSync)).toEqual([false, false]);
-  expect(bytes()).toEqual(before);
+  expect(bytes()).toEqual(afterSetup);
   expect(modes()).toEqual([0o644, 0o644, 0o600]);
+  const dbAfterSetup = openDbReadOnly(file)!;
+  try { expect(dbAfterSetup.prepare("SELECT body FROM message_mirror").all()).toEqual([{ body: "keep this mail" }]); }
+  finally { dbAfterSetup.close(); }
 });
 
 it("prepares only the claimed box and verifies enabled replay without rewriting it", async () => {
@@ -202,6 +211,11 @@ it("prepares only the claimed box and verifies enabled replay without rewriting 
   expect(json(f.file("herdr/config.json"))).toMatchObject({ agentDirectory: f.agent, globalRoot: f.root, shellRc: join(f.home, ".bashrc"),
     core: { binary: pin.binary, config: join(pin.configHome, "herdr-core/config.toml") } });
   assertDb(f.file("spider.db"), BOX);
+  const db = openDbReadOnly(f.file("spider.db"))!;
+  try {
+    // The config alone would report box even without a published record.
+    expect(readLocal(db, "machine-role", "local")).toEqual({ version: 1, role: "box", machineId: BOX, hubMachineId: HUB });
+  } finally { db.close(); }
   const routeFile = f.file("roam/intercom-v0.json"), validRoute = readFileSync(routeFile);
   const wrongHub = { version: 1, sendTo: [], acceptFrom: [{ machineId: "10000000-0000-4000-8000-000000000003", alias: "mac" }] };
   save(routeFile, wrongHub);

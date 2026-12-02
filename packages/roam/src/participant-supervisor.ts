@@ -6,7 +6,7 @@ import type { SupervisorLaunchOutcome, SupervisorPorts } from "./supervisor";
 import { participantRestartHistory, recordParticipantRestart } from "./participant-launch";
 import { isDeepStrictEqual } from "node:util";
 import { join } from "node:path";
-import { openDbReadOnly, type Db } from "@spider/db-core";
+import { openDbReadOnly, writeRoamMachineRole, type Db } from "@spider/db-core";
 import { readSessionState } from "@spider/db-core/roam/state";
 import type { Probe, StoreKey } from "@spider/db-core/roam/types";
 import type { AgentPorts, Clock, Diagnostic, HostIntent, Outcome } from "./contracts";
@@ -138,7 +138,10 @@ export async function requestSupervisorRetirement(root: string, operation: Opera
 /** Retirement is permanent for this enrolled machine identity, including locally originated sessions. */
 export async function retireParticipantSessions(agent: AgentPorts, stop: (sessionId: string) => Promise<Probe>): Promise<void> {
   const global = agent.openStore("global").db, authority = createRunningIntentAuthority(global);
-  writeLocal(global, "supervisor-revoked", agent.config.machineId, true);
+  global.raw.transaction(() => {
+    writeLocal(global, "supervisor-revoked", agent.config.machineId, true);
+    writeRoamMachineRole(global, undefined);
+  }).immediate();
   const locations = global.prepare("SELECT session_id,file,cwd,stores_json FROM roam_locations").all() as { session_id: string; file: string; cwd: string; stores_json: string }[];
   const ids = new Set([...await authority.list(), ...locations.map(row => row.session_id)]);
   let pending = false;

@@ -25,6 +25,46 @@ import * as pairRegistry from "../intercom-registry";
 import * as legacyUpgrade from "../legacy-upgrade";
 import * as pairUpgrade from "../legacy-pair-upgrade";
 import { runLocalDoctor } from "../local-diagnostics";
+import { contextRelocateFixture, destination, id as movingSession, mac as origin } from "./fixtures/stopped-relocate";
+import type { RunningHome, SessionPlacement, StoppedHome } from "../relocate/types";
+
+it("starts and stops an old peer without enabling old relocation", async () => {
+  const f = await contextRelocateFixture();
+  f.oldBox();
+  const oldControlCalls: string[] = [], moveEffects: string[] = [];
+  const oldPlacement: SessionPlacement = {
+    sessionId: movingSession, machineId: destination, historyMachine: origin,
+    cwd: f.boxHome, file: f.boxTranscript, repository: f.boxHome,
+    repoKey: "fixture", workspaceId: "fixture", stores: ["global"],
+  };
+  f.hooks(async (input, run) => {
+    switch (input.kind) {
+      case "hello": return run();
+      case "locate": return { ok: true, value: { version: 1, placement: oldPlacement } };
+      case "ensure-stopped":
+        oldControlCalls.push("stop");
+        return { ok: true, value: { version: 1, pending: true } };
+      case "start":
+        oldControlCalls.push("start");
+        return { ok: true, value: { version: 1, terminal: "old-terminal" } };
+      default:
+        moveEffects.push(input.kind);
+        throw new Error("An old peer must not receive move traffic");
+    }
+  });
+  const home: StoppedHome = { sessionId: movingSession, machineId: destination, epoch: 1,
+    updatedAt: 1, state: "stopped", destination: null, moveId: null };
+  expect(await f.runtime.adapters.stop.ensureStopped(home, "graceful")).toEqual({ ok: true, value: undefined });
+  expect(await f.runtime.adapters.start.checkStart(home)).toEqual({ ok: true, value: oldPlacement });
+  const running: RunningHome = { ...home, state: "running" };
+  expect(await f.runtime.adapters.start.start(running, oldPlacement)).toEqual({ ok: true, value: { terminal: "old-terminal" } });
+  const move = await f.relocate();
+  expect(oldControlCalls).toEqual(['stop', 'start']);
+  expect(moveEffects).toEqual([]);
+  expect(move).toMatchObject({ ok: false, refusal: { code: "destination-upgrade-required" } });
+  expect(await f.runtime.homes.read(movingSession)).toBeNull();
+  expect(f.arrivalExists()).toBe(false);
+});
 
 const roots: string[] = [];
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });

@@ -134,10 +134,10 @@ function openRegistryReadOnly(options: CatalogReadOptions = {}): Db | undefined 
 }
 export const openGlobalReadOnly = (options?: StoreOpenOptions): Db | undefined => openRegistryReadOnly(options);
 /** Native roaming links and stale-link fallback require a known non-box role. */
-export function readLocalRoamMachineRole(): ReturnType<typeof readRoamMachineRole> {
+export function readLocalRoamMachineRole(root = paths.globalRoot): ReturnType<typeof readRoamMachineRole> {
   try {
-    const db = openGlobalReadOnly();
-    try { return readRoamMachineRole(db, paths.globalRoot); }
+    const db = root === paths.globalRoot ? openGlobalReadOnly() : openDbReadOnly(join(root, "spider.db"));
+    try { return readRoamMachineRole(db, root); }
     finally { db?.close(); }
   } catch { return "box"; }
 }
@@ -375,10 +375,7 @@ function selectSessionProject(catalog: Db | undefined, cwd: string, sessionId: s
   let project: EffectiveProject;
   if (catalog && placement?.kind === "linked") {
     project = resolvePlacement(catalog, placement, cwdBeforeBinding(cwd), binding, discover, options);
-  } else if (placement?.kind === "legacy") {
-    // Old rows are not locator proof. Until they are converted, honor the
-    // same binding or launch cwd as before linked placements existed.
-    project = staleNativePlacement(binding || cwd, cwdBeforeBinding(cwd), discover);
+
   } else {
     const effectiveCwd = binding || cwd;
     const canonical = canonicalCwd ?? realpathSync(effectiveCwd);

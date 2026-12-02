@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { chmodSync, closeSync, constants, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, realpathSync, statSync, unlinkSync, type Dirent } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { chmodSync, closeSync, constants, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, type Dirent } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { assertTestDbPath, openDb, openDbReadOnly, type Db } from "../db";
@@ -530,6 +530,176 @@ export function ensurePrivateStoreLink(catalog: Db, key: StoreKey, machineId: Ma
   });
 }
 
+/** Read an old map as migration evidence, not as permission to use its checkout. */
+export function legacyCutoverLocator(catalog: Db, key: StoreKey, pending?: Intent): string {
+  const scope = storeScope(key);
+  if (scope === "global") throw new Error("Global cannot be a checkout map");
+  const split = key.lastIndexOf(":"), repo = scope === "repo" ? key.slice(5) : key.slice(9, split);
+  const workspace = key.slice(split + 1);
+  const mapped = (scope === "repo"
+    ? catalog.prepare("SELECT path FROM roam_repo_maps WHERE repo_key=?").pluck().get(repo)
+    : catalog.prepare("SELECT path FROM roam_workspace_maps WHERE repo_key=? AND workspace_id=?").pluck().get(repo, workspace)) as string | undefined;
+  if (pending && (pending.store_key !== key || pending.kind !== (scope === "repo" ? "repo" : "workspace") ||
+      pending.identity !== (scope === "repo" ? repo : JSON.stringify([repo, workspace])) ||
+      !isAbsolute(pending.target_path) || pending.target_path !== resolve(pending.target_path) ||
+      mapped !== undefined && mapped !== pending.target_path)) throw new Error("Conflicting pending checkout map");
+  const path = mapped ?? pending?.target_path;
+  const redirect = mappingRedirect(catalog, key);
+  if (!path) {
+    if (redirect) throw new Error("Mapping redirect has no matching map");
+    return replicaPath(catalog, key);
+  }
+  if (redirect && (!pending || mapped === pending.target_path)) return redirect;
+  const common = scope === "repo" && exists(path) ? gitCommonDir(path) : undefined;
+  const target = scope === "repo" ? join(common ? join(common, "spider") : join(path, ".spider"), "repo.db") : join(path, ".spider", "project.db");
+  if (redirect && redirect !== target) throw new Error("Pending checkout map has a different redirect");
+  return target;
+}
+
+function proveOldReplica(file: string, key: StoreKey, source: StoreLink, checkout: Db, pending: boolean): void {
+  const replica = openRoamPathReadOnly(file);
+  if (!replica) throw new Error("The old replica is unavailable");
+  try {
+    const meta = replica.prepare("SELECT machine_id,store_key,stream_id FROM roam_meta WHERE id=1").get() as
+      { machine_id: unknown; store_key: unknown; stream_id: string } | undefined;
+    const hint = readLocal<MappingFenceTarget>(replica, FENCE_TARGET, key);
+    if (meta?.machine_id !== source.machineId || meta.store_key !== key || !hint ||
+        hint.file !== source.file || hint.device !== source.dev || hint.inode !== source.ino ||
+        !replica.prepare("SELECT 1 FROM roam_cursors WHERE peer_machine=? AND peer_stream=?").get(FENCE_MACHINE, FENCE_STREAM))
+      throw new Error("The checkout and private replica have ambiguous authority");
+    if (!pending) return; // A committed redirect followed the verified merge.
+    const cursor = checkout.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine=? AND peer_stream=?").pluck().get(meta.machine_id, meta.stream_id);
+    const last = replica.prepare("SELECT coalesce(max(seq),0) FROM roam_changes").pluck().get() as number;
+    if (Number(cursor ?? 0) < last) throw new Error("The old checkout merge is unfinished");
+    const find = checkout.prepare("SELECT entity,row_key,change_id,hlc_ms,hlc_count,origin_machine,origin_stream,deleted FROM roam_versions WHERE entity=? AND row_key=?");
+    const clock = (row: Version) => ({ ms: row.hlc_ms, count: row.hlc_count, machine: row.origin_machine, stream: row.origin_stream });
+    for (const version of replica.prepare("SELECT entity,row_key,change_id,hlc_ms,hlc_count,origin_machine,origin_stream,deleted FROM roam_versions").iterate() as Iterable<Version>) {
+      const winner = find.get(version.entity, version.row_key) as Version | undefined;
+      if (!winner || winner.change_id !== version.change_id && compareHlc(clock(winner), clock(version)) <= 0)
+        throw new Error("The old checkout merge lacks a replica version");
+    }
+  } finally { replica.close(); }
+}
+
+const cutoverSourceRecord = "context-cutover-source";
+const digest = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
+
+/** Convert a checkout locator under the catalog and SQLite writer fences. */
+export function linkLegacyCutoverStore(catalog: Db, key: StoreKey, role: "hub" | "box", pending?: Intent,
+  afterPrivateCopy?: (key: StoreKey) => void): StoreLink | undefined {
+  return withStoreLinkFence(catalog, () => {
+    const machineId = catalogMachineId(catalog), scope = storeScope(key);
+    if (scope === "global" || role === "hub" && readLocalRoamMachineRole(dirname(catalog.raw.name)) !== "hub")
+      throw new Error("Cannot prove authority to link the old store");
+    const linked = readStoreLink(catalog, key);
+    if (linked) return verifyStoreLink(catalog, key);
+    const sourcePath = legacyCutoverLocator(catalog, key, pending), destination = replicaPath(catalog, key);
+    if (!exists(sourcePath)) {
+      if (pending || exists(destination)) throw new Error("The authoritative mapped store is unavailable");
+      return undefined;
+    }
+    const probe = openRoamPathReadOnly(sourcePath);
+    if (!probe) throw new Error("The mapped store disappeared");
+    probe.close();
+    const old = openDb(sourcePath, { fileMustExist: true, checkpointOnClose: false, busyTimeoutMs: 0, maxCoreSchemaVersion: SCHEMA_VERSION });
+    let link: StoreLink;
+    try {
+      link = old.raw.transaction(() => {
+        if (Number(old.pragma("user_version")) !== SCHEMA_VERSION) throw new Error("Unsupported mapped store schema");
+        const identity = fileIdentity(sourcePath);
+        const fenced = old.prepare("SELECT 1 FROM roam_cursors WHERE peer_machine=? AND peer_stream=?").get(FENCE_MACHINE, FENCE_STREAM);
+        // A cutover retry may find this store fenced by the copy just published.
+        const previousFence = fenced && readLocal<MappingFenceTarget>(old, FENCE_TARGET, key);
+        const meta = fenced ? old.prepare("SELECT store_key AS key,machine_id AS machineId,stream_id AS streamId FROM roam_meta WHERE id=1").get() as
+          { key: unknown; machineId: unknown; streamId: string } : inspectStoreIdentity(old, scope, machineId);
+        if (meta.machineId !== machineId || meta.key !== null && meta.key !== key || !isRoamUuid(meta.streamId)) throw new Error("Mapped store identity mismatch");
+        const source = { key, file: sourcePath, machineId, streamId: meta.streamId, storage: sourcePath === destination ? "private" : "native", ...identity } as const;
+        if (role === "hub" || sourcePath === destination) {
+          if (fenced) throw new Error("The selected legacy store is fenced");
+          if (sourcePath !== destination && exists(destination)) proveOldReplica(destination, key, source, old, !!pending);
+          if (meta.key === null) old.prepare("UPDATE roam_meta SET store_key=? WHERE id=1").run(key);
+          return source;
+        }
+        const directory = privateStoreDirectory(catalog);
+        const archived = join(directory, `.cutover-retired-${basename(destination)}`);
+        const staged = join(directory, `.cutover-staged-${basename(destination)}`);
+        const knownCopy = (file: string): StoreLink | undefined => {
+          const copy = openRoamPathReadOnly(file);
+          if (!copy) return undefined;
+          try {
+            const previous = readLocal<{ source: StoreLink; sha256: string }>(copy, cutoverSourceRecord, key);
+            if (!previous) return undefined;
+            const identity = fileIdentity(file);
+            if (!isDeepStrictEqual(previous.source, source) || (fenced
+              ? !previousFence || previousFence.file !== destination || previousFence.device !== identity.dev || previousFence.inode !== identity.ino
+              : previous.sha256 !== digest(old.raw.serialize()))) throw new Error("The cutover copy no longer matches the checkout");
+            const observed = inspectStoreIdentity(copy, scope, machineId);
+            if (observed.key !== key || observed.streamId !== source.streamId) throw new Error("Private copy identity differs");
+            return { ...source, ...identity, storage: "private", file: destination };
+          } finally { copy.close(); }
+        };
+        let copy = knownCopy(destination);
+        if (copy) {
+          if (exists(staged) && !sameFile(copy, fileIdentity(staged))) throw new Error("Conflicting staged cutover copy");
+        } else {
+          if (fenced) throw new Error("The cutover fence has no matching private copy");
+          if (exists(archived)) proveOldReplica(archived, key, source, old, !!pending);
+          if (exists(destination)) {
+            if (exists(archived)) throw new Error("Conflicting retired replica");
+            proveOldReplica(destination, key, source, old, !!pending);
+            const replica = openDb(destination, { fileMustExist: true, checkpointOnClose: false, busyTimeoutMs: 0 });
+            try {
+              const result = replica.pragma("wal_checkpoint(TRUNCATE)", { simple: false }) as Array<{ busy: number }>;
+              if (result[0]?.busy !== 0) throw new Error("Old replica is not quiescent");
+            } finally { replica.close(); }
+            if (["-wal", "-shm", "-journal"].some(suffix => exists(destination + suffix))) throw new Error("Old replica has open sidecars");
+            renameSync(destination, archived);
+            syncStorePath(directory, true);
+          }
+          copy = knownCopy(staged);
+          if (!copy) {
+            const bytes = old.raw.serialize();
+            const temporary = join(directory, `.cutover-${randomUUID()}.db`);
+            try {
+              writeFileSync(temporary, bytes, { flag: "wx", mode: 0o600 });
+              const saved = openDb(temporary, { fileMustExist: true, busyTimeoutMs: 0 });
+              try {
+                saved.raw.transaction(() => {
+                  if (meta.key === null) saved.prepare("UPDATE roam_meta SET store_key=? WHERE id=1").run(key);
+                  writeLocal(saved, cutoverSourceRecord, key, { source, sha256: digest(bytes) });
+                }).immediate();
+              } finally { saved.close(); }
+              syncStorePath(temporary);
+              linkSync(temporary, staged);
+              syncStorePath(directory, true);
+            } finally { if (exists(temporary)) unlinkSync(temporary); }
+            copy = knownCopy(staged);
+          }
+          if (!copy) throw new Error("Missing private cutover copy");
+          afterPrivateCopy?.(key);
+          linkSync(staged, destination);
+          syncStorePath(directory, true);
+        }
+        if (meta.key === null) old.prepare("UPDATE roam_meta SET store_key=? WHERE id=1").run(key);
+        if (!sameFile(source, fileIdentity(sourcePath))) throw new Error("The mapped store changed during cutover");
+        fenceReplicaForMapping(old, key, { file: destination, device: copy.dev, inode: copy.ino, clearOnCancel: false });
+        if (exists(staged)) unlinkSync(staged);
+        syncStorePath(directory, true);
+        return copy;
+      }).immediate();
+    } finally { old.close(); }
+    writeLocal(catalog, "mapping-redirect", key, link.file);
+    linkVerifiedStore(catalog, link);
+    if (pending) {
+      const stateKey = intentKey(pending.kind, pending.identity);
+      writeLocal(catalog, "context-cutover-retired-map", stateKey, pending);
+      writeLocal(catalog, "mapping-intent", stateKey, undefined);
+      writeLocal(catalog, "mapping-failure", stateKey, undefined);
+    }
+    return link;
+  });
+}
+
 type SnapshotSource = Pick<StoreLink, "file" | "dev" | "ino" | "streamId">;
 interface SnapshotIntent extends Intent {
   kind: "repo-file";
@@ -807,13 +977,14 @@ function cleanupOrphanedMappings(globalDb: Db): void {
   }
 }
 
-export async function resumePendingMappings(globalDb: Db): Promise<void> {
-  cleanupOrphanedMappings(globalDb);
+export async function resumePendingMappings(globalDb: Db, options?: { snapshotsOnly: boolean }): Promise<void> {
+  if (!options?.snapshotsOnly) cleanupOrphanedMappings(globalDb);
   let pending: ReturnType<typeof localEntries<Intent>>;
   try { pending = localEntries<Intent>(globalDb, "mapping-intent"); }
   catch (error) { recordResumeFailure(globalDb, "invalid-intents", null, error); return; }
   for (const row of pending) {
     const intent = row.value;
+    if (options?.snapshotsOnly && intent?.kind !== "repo-file") continue;
     try {
       if (intent?.kind === "repo-file" && intent.store_key === `repo:${intent.identity}` && intent.command_json === null &&
           row.key === intentKey(intent.kind, intent.identity)) {

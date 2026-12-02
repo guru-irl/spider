@@ -100,6 +100,18 @@ jobs:
           test "$("$directory/hc" --version)" = "hc $version"
           echo "SPIDER_HERDR_E2E_HC=$directory/hc" >> "$GITHUB_ENV"
 
+      - name: Prove linked stores in real hc panes
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          rundir="/run/user/$(id -u)"
+          if mountpoint -q "$rundir"; then sudo umount -l "$rundir"; fi
+          sudo rm -rf "$rundir"
+          test ! -e "$rundir"
+          XDG_RUNTIME_DIR= TMPDIR="$PWD/.spider/scratch/tmp" SPIDER_HERDR_E2E=1 \
+            SPIDER_HERDR_HC_BINARY="$SPIDER_HERDR_E2E_HC" \
+            node node_modules/vitest/vitest.mjs run --maxWorkers=1 packages/roam/src/__tests__/linked-hc-pane.test.ts
+
       - name: Bundle shared build
         id: bundle
         run: |

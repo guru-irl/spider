@@ -39,7 +39,11 @@ describe('Spaces packed inventories', () => {
   it('checks an actual synthetic tarball and rejects each deliberately missing dependency', () => {
     const { root } = fixture();
     try {
-      const npmEnv = { ...process.env, COPYFILE_DISABLE: '1', npm_config_update_notifier: 'false', npm_config_audit: 'false', npm_config_fund: 'false' };
+      const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^npm_config_/i.test(key)));
+      const userconfig = path.join(root, 'npmrc');
+      writeFileSync(userconfig, '');
+      env.npm_config_userconfig = userconfig;
+      const npmEnv = { ...env, COPYFILE_DISABLE: '1', npm_config_update_notifier: 'false', npm_config_audit: 'false', npm_config_fund: 'false' };
       const [{ filename }] = JSON.parse(execFileSync('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', root], { encoding: 'utf8', env: npmEnv })) as { filename: string }[];
       execFileSync('tar', ['-xzf', path.join(root, filename), '-C', root]);
       const packed = path.join(root, 'package');

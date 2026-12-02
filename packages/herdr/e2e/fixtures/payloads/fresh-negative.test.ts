@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Gurupungav Narayanan
 import assert from 'node:assert/strict';
 import { it } from 'vitest';
-import { readFile, writeFile, mkdir, access } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, access, chmod } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createSuite } from '../../harness/suite.js';
 import { storyId } from '../../harness/scenario.js';
@@ -15,7 +15,10 @@ it('a fresh packed parent refuses absent destination runtime before effects and 
   try {
     await suite.app();
     const cwd = await suite.project('fresh-negative'), effect = join(cwd, 'must-not-exist');
-    const herdr = join(suite.directories.SPIDER_GLOBAL_ROOT, 'herdr'); await mkdir(herdr, { recursive: true });
+    const herdr = join(suite.directories.SPIDER_GLOBAL_ROOT, 'herdr');
+    // The packed extension also stores interactive session ID locks here.
+    await mkdir(herdr, { recursive: true, mode: 0o700 });
+    await chmod(herdr, 0o700);
     const configPath = suite.ownPath(join(herdr, 'config.json'));
     // An explicitly incomplete installation is the known-bad control. No runtime, templates, mods or journal are seeded.
     await writeFile(configPath, JSON.stringify({ enabled: true, app: { binary: suite.appConnection!.binary, home: suite.directories.HERDR_APP_HOME },

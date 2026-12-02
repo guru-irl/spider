@@ -58,6 +58,7 @@ function awaitGate(socketPath: string, message: { story: string; gate: string; m
       finish();
     });
     socket.on('error', error => finish(new Error(`gate-aborted: ${error.message}`)));
+    // A gate close ends the scripted turn. preparePi disables Pi's retry of "connection closed".
     socket.on('close', () => finish(new Error(`gate-aborted: control connection closed at gate ${message.gate}`)));
   });
 }

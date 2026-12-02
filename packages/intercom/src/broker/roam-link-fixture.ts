@@ -27,7 +27,10 @@ export function remoteEndpoint(sessionId: string, machine: string = originId): P
   return { machineId: machine, scopeId, sessionId, endpointEpoch: "remote-lifetime", pin: { kind: "resident" } };
 }
 
-export function frameInbox(socket: net.Socket) {
+export function frameInbox(socket: net.Socket): {
+  frames: Record<string, unknown>[];
+  take(...types: string[]): Promise<Record<string, unknown>>;
+} {
   const frames: Record<string, unknown>[] = [];
   const waiters: { types: string[]; resolve(frame: Record<string, unknown>): void; reject(error: Error): void }[] = [];
   let closed: Error | undefined;

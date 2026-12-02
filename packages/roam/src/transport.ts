@@ -58,6 +58,7 @@ function snapshotCall(options: CallOptions): CallOptions {
     ...(options.postReserveMs === undefined ? {} : { postReserveMs: options.postReserveMs }),
     ...(options.signal === undefined ? {} : { signal: options.signal }),
     ...(options.stdinForTimeout === undefined ? {} : { stdinForTimeout: options.stdinForTimeout }),
+    ...(options.onStdinHandoff === undefined ? {} : { onStdinHandoff: options.onStdinHandoff }),
     ...(options.onConnected === undefined ? {} : { onConnected: options.onConnected }) };
 }
 function privateProtocol(argv: readonly string[]): boolean {

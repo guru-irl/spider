@@ -7,6 +7,7 @@ import { cliReplyByteLimit, SINGLE_REPLY_BYTES } from './limits.js';
 
 export interface CliRequestOptions {
   timeoutMs?: number; signal?: AbortSignal; raw?: boolean; strictInput?: boolean;
+  onStdinHandoff?: () => void;
   processObserver?: { started(pid: number): void; exited(pid: number): void };
 }
 
@@ -89,6 +90,17 @@ export async function invokeCli(binary: string, argv: readonly string[], env: Re
     child.stdin.on('error', () => {
       if ((options.raw || options.strictInput) && input !== undefined) stop(new HerdrError('stdin-error', 'CLI could not receive the complete request', { pid: child.pid }));
     });
+    if (input !== undefined && options.onStdinHandoff) {
+      const handoff = options.onStdinHandoff;
+      let spawned = false, inputFinished = false;
+      const reportHandoff = () => {
+        if (spawned && inputFinished) {
+          try { handoff(); } catch { /* Observation must not change transport cleanup. */ }
+        }
+      };
+      child.once('spawn', () => { spawned = true; reportHandoff(); });
+      child.stdin.once('finish', () => { inputFinished = true; reportHandoff(); });
+    }
     child.stdin.end(input);
   });
 }

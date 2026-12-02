@@ -792,6 +792,8 @@ export function createLinkDispatcher(root: string, ports: LinkDispatcherPorts): 
   const broker = ports.broker ?? requestLinkBroker;
   const budget = createIntercomForwardBudget();
   const admitted = new WeakMap<NegotiatedLink, Set<string>>();
+  // A broker failure after handoff must not make its still-live grant reusable.
+  const spentReplies = new WeakMap<NegotiatedLink, Set<string>>();
   const repliesInFlight = new Set<string>();
   async function dispatch(origin: PolledOrigin | null, op: LinkDispatchOperation, signal: AbortSignal): Promise<LinkResult> {
     const pickedAt = performance.now();
@@ -853,7 +855,7 @@ export function createLinkDispatcher(root: string, ports: LinkDispatcherPorts): 
       if (!origin && op.kind === "deliver") {
         const thread = linkThreadOf(op);
         if (thread?.delivery === "reply") {
-          if (repliesInFlight.has(thread.askId)) return refuse("changed");
+          if (repliesInFlight.has(thread.askId) || spentReplies.get(link)?.has(thread.askId)) return refuse("changed");
           repliesInFlight.add(thread.askId);
           replyThread = thread;
           replyAgentDir = agentDir;
@@ -910,17 +912,22 @@ export function createLinkDispatcher(root: string, ports: LinkDispatcherPorts): 
                 refusedAtHandoff = "asker-no-longer-waiting";
                 throw new Error("Intercom ask expired before handoff");
               }
-              attempted = true;
               return Buffer.from(`${JSON.stringify({ ...outbound, timeoutMs })}\n`);
             }
+            return body;
+          },
+          onStdinHandoff() {
+            if (attempted) return;
             attempted = op.kind === "deliver";
             if (replyThread && replyAgentDir) {
               const thread = replyThread, dir = replyAgentDir;
+              const spent = spentReplies.get(link) ?? new Set<string>();
+              spent.add(thread.askId);
+              spentReplies.set(link, spent);
               // The carrier has taken the frame; a lost acknowledgement is now uncertain.
               consumeReply = Promise.resolve().then(() => broker(dir, { kind: "authorizeThread", ...thread,
                 expectedBrokerInstanceId: link.hubBrokerInstanceId })).catch(() => undefined);
             }
-            return body;
           },
         });
       } catch { return attempted ? unknown() : refuse(refusedAtHandoff); }

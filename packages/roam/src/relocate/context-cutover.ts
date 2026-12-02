@@ -355,8 +355,10 @@ export function runContextCutover(root: string, db: Db, config: RoamConfig, writ
           const old = parseLegacyPlacement(row);
           keys = [`worktree:${old.repoKey}:${old.workspaceId}`, `repo:${old.repoKey}`];
           const home = readManagedHome(db, id);
-          if (config.role === "hub" && old.sessionId === key && old.machineId === config.machineId && home && home.state !== "moving" && isSettledAway(home))
-            continue; // An idle hub copy must not block Start or Stop on the box.
+          if (home && home.machineId !== config.machineId && old.sessionId === key && old.machineId === config.machineId && (
+              config.role === "hub" && home.state !== "moving" && isSettledAway(home) ||
+              config.role === "box" && evidence.supersededLegacy.get(id)?.some(placement => isDeepStrictEqual(placement, old))))
+            continue; // A parked local copy does not control the authoritative home.
           if (holds.has(keys[0]) || result.sessionBlockers[key] || old.sessionId !== key || old.machineId !== config.machineId ||
               !home || home.state === "moving" || home.machineId !== old.machineId ||
               home.moveId && !isDeepStrictEqual(evidence.settledLegacy.get(home.moveId), old)) throw new Error("Unsettled or ambiguous legacy home");

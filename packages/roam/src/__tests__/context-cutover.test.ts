@@ -195,6 +195,29 @@ it("plans a return from a converted legacy box without sending the native folder
   } finally { await adapters.dispose(); }
 });
 
+it("reports a superseded legacy box arrival without blocking a neighbor", async () => {
+  const f = fixture("box"), old = f.seed(stopped, "stopped", moveId, hub);
+  f.seed(running, "running");
+  const source: StoppedHome = { sessionId: stopped, machineId: hub, epoch: 5, state: "stopped", updatedAt: 122, moveId: null, destination: null };
+  const plan = { source, moveId, sourcePlacement: { ...old, machineId: hub }, destinationPlacement: old, startedAt: 123, destinationPrerequisites: [] };
+  f.journal.begin({ id: moveId, kind: "relocate-v0", machineId: hub, expectedEpoch: 5, args: json({ plan }) });
+  f.journal.record(moveId, "relocate-incoming", json({ plan, expectedKey: worktree }));
+  f.journal.record(moveId, "relocate-installed", json({ installed: { placement: old, session: { file: old.file, cwd: old.cwd, sessionId: stopped } } }));
+
+  // A stale local view is not proof that the arrival was superseded.
+  f.db.prepare("UPDATE session_homes SET machine_id=?,epoch=5,move_id=NULL WHERE session_id=?").run(hub, stopped);
+  expect((await inspectContextCutover(f.root)).sessionBlockers[stopped]).toBe("legacy-record-unconverted");
+  f.db.prepare("UPDATE session_homes SET epoch=9,move_id=? WHERE session_id=?").run(returnId, stopped);
+  const home = readManagedHome(f.db, stopped), journal = f.journal.read(moveId);
+  const result = await cutoverContextRecords(f.root);
+  expect(result.archivalCandidates).toContain(moveId);
+  expect(result.sessionBlockers).not.toHaveProperty(stopped);
+  expect(result.converted).toEqual([running]);
+  expect(readManagedHome(f.db, stopped)).toEqual(home);
+  expect(f.journal.read(moveId)).toEqual(journal);
+  expect(readLocalRecord(f.db, "relocate-managed", stopped).value).toEqual(old);
+});
+
 it("retries a failed private copy without changing the saved home or stream", async () => {
   const f = fixture("box"), old = f.seed(stopped, "stopped");
   const source = openDb(f.projectFile);

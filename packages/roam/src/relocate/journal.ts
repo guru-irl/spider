@@ -333,6 +333,7 @@ interface CutoverJournalInventory {
   globalBlockers: string[];
   pendingArrivals: Set<string>;
   settledLegacy: Map<string, LegacySessionPlacement>;
+  supersededLegacy: Map<SessionId, LegacySessionPlacement[]>;
   nativeSources: Map<SessionId, { epoch: number; placement: LegacySessionPlacement | null }>;
   archivalCandidates: string[];
 }
@@ -343,13 +344,22 @@ export function readCutoverJournal(global: Db, journal: Db | undefined, machine:
   const blocked = new Set<string>(), globalBlockers: string[] = [], pendingArrivals = new Set<string>();
   const settledLegacy = new Map<string, LegacySessionPlacement>(), archivalCandidates: string[] = [];
   const nativeSources: CutoverJournalInventory["nativeSources"] = new Map();
-  const result = { blocked, globalBlockers, pendingArrivals, settledLegacy, nativeSources, archivalCandidates };
+  const supersededLegacy: CutoverJournalInventory["supersededLegacy"] = new Map();
+  const result = { blocked, globalBlockers, pendingArrivals, settledLegacy, supersededLegacy, nativeSources, archivalCandidates };
   const owners = new Map<string, Set<string>>();
   for (const row of global.prepare("SELECT session_id,move_id FROM session_homes WHERE move_id IS NOT NULL OR state='moving'").all() as { session_id: string; move_id: string | null }[]) {
     if (!row.move_id) { blocked.add(row.session_id); continue; }
     const ids = owners.get(row.move_id) ?? new Set<string>(); ids.add(row.session_id); owners.set(row.move_id, ids);
   }
   if (!journal?.prepare("SELECT 1 FROM sqlite_schema WHERE name='roam_operations' AND type='table'").get()) return result;
+  // Report only candidates; never delete journal rows or staged bytes here.
+  const archiveIfUnreferenced = (id: string) => {
+    if (!owners.has(id) &&
+        !global.prepare("SELECT 1 FROM roam_locations WHERE instr(home_json,?)>0 LIMIT 1").get(JSON.stringify(id)) &&
+        !global.prepare("SELECT 1 FROM roam_cursors WHERE peer_machine='' AND instr(peer_stream,?)>0 LIMIT 1").get(JSON.stringify(id)) &&
+        !journal.prepare(`SELECT 1 FROM roam_operations o JOIN roam_operation_actions a USING(operation_id)
+          WHERE o.result_json IS NULL AND o.operation_id<>? AND instr(a.result_json,?)>0 LIMIT 1`).get(id, JSON.stringify(id))) archivalCandidates.push(id);
+  };
   const actions = journal.prepare("SELECT action,result_json FROM roam_operation_actions WHERE operation_id=? ORDER BY seq");
   const operations = journal.prepare("SELECT operation_id,kind,machine_id,result_json FROM roam_operations WHERE kind IN ('move','relocate-v0') ORDER BY operation_id")
     .all() as { operation_id: string; kind: string; machine_id: string; result_json: string | null }[];
@@ -432,18 +442,21 @@ export function readCutoverJournal(global: Db, journal: Db | undefined, machine:
         const plan = parseLegacyPlan(incoming.result.plan), installed = object(install.result.installed);
         const placement = parseLegacyPlacement(installed.placement), session = object(installed.session);
         const home = readManagedHome(global, plan.source.sessionId);
-        if (plan.moveId !== id || !home || home.state === "moving" || home.machineId !== machine || home.moveId !== id ||
-            home.epoch < plan.source.epoch + 2 || !isDeepStrictEqual(placement, plan.destinationPlacement) ||
-            session.file !== placement.file || session.cwd !== placement.cwd || session.sessionId !== placement.sessionId) { refused(); continue; }
+        if (plan.moveId !== id || !home || placement.machineId !== machine || home.epoch < plan.source.epoch + 2 ||
+            !isDeepStrictEqual(placement, plan.destinationPlacement) || session.file !== placement.file || session.cwd !== placement.cwd ||
+            session.sessionId !== placement.sessionId) { refused(); continue; }
+        if (home.moveId !== id) {
+          const copies = supersededLegacy.get(placement.sessionId) ?? [];
+          copies.push(placement);
+          supersededLegacy.set(placement.sessionId, copies);
+          archiveIfUnreferenced(id);
+          continue;
+        }
+        if (home.state === "moving" || home.machineId !== machine) { refused(); continue; }
         settledLegacy.set(id, placement);
       } else if (result_json === null || receipt) { refused(); continue; }
-      // Report terminal workspace evidence, but do not delete any active
-      // journal row or staged byte here. The archive requires an offline check.
-      if (!owners.has(id) && result_json !== null && records.some(row => row.action === "workspace-bundle" || row.action === "relocate-capture") &&
-          !global.prepare("SELECT 1 FROM roam_locations WHERE instr(home_json,?)>0 LIMIT 1").get(JSON.stringify(id)) &&
-          !global.prepare("SELECT 1 FROM roam_cursors WHERE peer_machine='' AND instr(peer_stream,?)>0 LIMIT 1").get(JSON.stringify(id)) &&
-          !journal.prepare(`SELECT 1 FROM roam_operations o JOIN roam_operation_actions a USING(operation_id)
-            WHERE o.result_json IS NULL AND o.operation_id<>? AND instr(a.result_json,?)>0 LIMIT 1`).get(id, JSON.stringify(id))) archivalCandidates.push(id);
+      if (result_json !== null && records.some(row => row.action === "workspace-bundle" || row.action === "relocate-capture"))
+        archiveIfUnreferenced(id);
     } catch { refused(); }
   }
   if (journal.prepare("SELECT 1 FROM sqlite_schema WHERE name='freeze_journal' AND type='table'").get()) {

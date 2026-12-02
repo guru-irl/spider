@@ -1,5 +1,5 @@
 import type { LinkDelivery, LinkRefusalCode, LinkResult } from "../roam-link.js";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { channel } from "node:diagnostics_channel";
 import { once } from "node:events";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -544,24 +544,24 @@ describe("negotiated box outbox", () => {
 });
 
 describe("broker delivery timing", () => {
-  const dir = mkdtempSync(join(testTmpDir(), "timing-"));
-  const preload = join(dir, "capture.mjs"), log = join(dir, "events.jsonl");
-  beforeAll(() => writeFileSync(preload, `
-    import { channel } from "node:diagnostics_channel";
-    import { appendFileSync } from "node:fs";
-    channel("spider.intercom.delivery").subscribe(event => {
-      const value = JSON.parse(JSON.stringify(event, (_, item) => typeof item === "bigint" ? item.toString() : item));
-      appendFileSync(process.env.TEST_DELIVERY_EVENTS, JSON.stringify({ value, monotonicType: typeof event.monotonicNs }) + "\\n");
-    });
-  `));
+  let log: string;
   beforeEach(() => {
-    rmSync(log, { force: true });
+    const dir = mkdtempSync(join(testTmpDir(), "timing-"));
+    onTestFinished(() => { vi.unstubAllEnvs(); rmSync(dir, { recursive: true, force: true }); });
+    const preload = join(dir, "capture.mjs");
+    log = join(dir, "events.jsonl");
+    writeFileSync(preload, `
+      import { channel } from "node:diagnostics_channel";
+      import { appendFileSync } from "node:fs";
+      channel("spider.intercom.delivery").subscribe(event => {
+        const value = JSON.parse(JSON.stringify(event, (_, item) => typeof item === "bigint" ? item.toString() : item));
+        appendFileSync(process.env.TEST_DELIVERY_EVENTS, JSON.stringify({ value, monotonicType: typeof event.monotonicNs }) + "\\n");
+      });
+    `);
     vi.stubEnv("TEST_DELIVERY_EVENTS", log);
     vi.stubEnv("NODE_OPTIONS", `${process.env.NODE_OPTIONS ?? ""} --import=${JSON.stringify(preload)}`);
-    onTestFinished(() => { vi.unstubAllEnvs(); });
   });
   const broker = useLinkBroker();
-  afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
   it("emits only timing metadata when the broker accepts a delivery", async () => {
     const recipient = await broker.register("timed-recipient");

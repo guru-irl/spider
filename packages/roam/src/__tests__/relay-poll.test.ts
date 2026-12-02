@@ -1,3 +1,5 @@
+import type { LinkDelivery, LinkResult } from "@spider/intercom/roam-link";
+import { decodeNegotiatedPoll, encodeNegotiatedReply } from "@spider/intercom/broker/roam-relay-client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -11,7 +13,7 @@ import { main } from "../cli";
 import type { CallOptions, Clock, Peer, Transport } from "../contracts";
 import { readLocalIdentity } from "../runtime";
 import { readV0Routes } from "../relocate/intercom-routes";
-import { runRelayPollLoop, runV0LinkOnce } from "../relocate/relay-poll";
+import { runNegotiatedRelayPoll, runRelayPollLoop, runV0LinkOnce } from "../relocate/relay-poll";
 
 const RELAY = "11111111-1111-4111-8111-111111111111";
 const ORIGIN = "22222222-2222-4222-8222-222222222222";
@@ -322,4 +324,47 @@ describe("the relay's paired calls", () => {
       expect(starts.slice(1).map((start, i) => start - starts[i])).toEqual(delays);
     } finally { await driver.close(); }
   });
+});
+
+
+it("reopens a negotiated hold immediately and sends results independently, only from the polled origin", async () => {
+  vi.useFakeTimers({ now: 0 });
+  const controller = new AbortController();
+  const calls: { holdMs: number; reply(...items: LinkDelivery[]): void; result?: LinkResult }[] = [];
+  const context = { machineId: ORIGIN, generation: "g" };
+  const endpoint = { machineId: ORIGIN, sessionId: "sender", scopeId: null, endpointEpoch: "e", pin: { kind: "resident" as const } };
+  const offer: LinkDelivery = { kind: "deliver", delivery: "send", from: endpoint, generation: "g", operationId: "good",
+    toMachineId: RELAY, target: { ...endpoint, machineId: RELAY }, message: { id: "message-id", text: "text", timestamp: 1 } };
+  const finish = deferred<LinkResult>();
+  const forwarded: unknown[] = [];
+  const loop = runNegotiatedRelayPoll({ context, hubId: RELAY, brokerInstanceId: "instance", peer, signal: controller.signal,
+    async checkCurrent() { return true; },
+    async forward(origin, operation) { forwarded.push([origin, operation.operationId]); return finish.promise; },
+    transport: { async exec(_peer, _argv, options) {
+      const poll = decodeNegotiatedPoll(options.stdin!);
+      const d = deferred<Buffer>();
+      const abort = () => d.reject(new Error("stopped"));
+      options.signal!.addEventListener("abort", abort, { once: true });
+      calls.push({ holdMs: poll.holdMs, result: poll.result, reply(...submissions) {
+        d.resolve(encodeNegotiatedReply(poll, { ok: true, submissions }));
+      } });
+      try { return await d.promise; } finally { options.signal!.removeEventListener("abort", abort); }
+    } },
+  });
+  try {
+    await tick();
+    expect(calls.map(call => call.holdMs)).toEqual([20_000]);
+    calls[0].reply(offer, { ...offer, operationId: "foreign", from: { ...endpoint, machineId: OTHER },
+      message: { ...offer.message, id: "foreign-message" } });
+    await tick();
+    expect(forwarded).toEqual([[context, "good"]]);
+    expect(calls.map(call => call.holdMs).sort((a, b) => a - b)).toEqual([0, 20_000, 20_000]);
+    const quick = calls.find(call => call.holdMs === 0)!;
+    expect(quick.result).toMatchObject({ operationId: "foreign", outcome: { kind: "refused", code: "unauthorized" } });
+    quick.reply();
+    finish.resolve({ kind: "result", machineId: RELAY, generation: "g", operationId: "good", for: "deliver", outcome: { kind: "socket_delivered", id: "message-id" } });
+    await tick();
+    expect(calls[3]).toMatchObject({ holdMs: 0, result: { operationId: "good", outcome: { kind: "socket_delivered" } } });
+    expect(Date.now()).toBe(0);
+  } finally { controller.abort(); await loop; }
 });

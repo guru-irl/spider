@@ -1062,6 +1062,50 @@ it.each(["startup recovery", "an explicit retry"] as const)("recovers a private 
 });
 
 
+it.each(["missing", "replaced"] as const)("finishes a pending box snapshot when its symlinked source is %s", async state => {
+  const global = locatorFixture();
+  const directory = join(global.root, "source folder"), alias = join(global.root, "source-alias");
+  mkdirSync(directory);
+  symlinkSync(directory, alias, process.platform === "win32" ? "junction" : "dir");
+  const file = join(directory, "approved.db"), viaAlias = join(alias, "approved.db"), key = "repo:symlink-retry";
+  const source = nativeStore(file, "repo");
+  try { source.exec("INSERT INTO memory(uuid,category,content,status,source,created_at) VALUES ('before','insight','saved snapshot','active','user',1)"); }
+  finally { source.close(); }
+  const prepare = global.db.prepare.bind(global.db);
+  const fail = vi.spyOn(global.db, "prepare").mockImplementation(sql => {
+    if (sql.startsWith("INSERT INTO roam_store_links")) throw new Error("publication interrupted");
+    return prepare(sql);
+  });
+  try {
+    await expect(mapRepository(global.db, { repoKey: "symlink-retry", dbFile: viaAlias, role: "box" })).rejects.toThrow("publication interrupted");
+  } finally { fail.mockRestore(); }
+  renameSync(file, file + ".original");
+  if (state === "replaced") writeFileSync(file, "different file");
+  await mapRepository(global.db, { repoKey: "symlink-retry", dbFile: viaAlias, role: "box" });
+  expect(verifyStoreLink(global.db, key)).toMatchObject({ file: replicaPath(global.db, key), storage: "private" });
+  const read = openRoamStoreReadOnly(global.db, key);
+  try { expect(read?.prepare("SELECT content FROM memory WHERE uuid='before'").pluck().get()).toBe("saved snapshot"); }
+  finally { read?.close(); }
+  expect(localEntries(global.db, "mapping-intent")).toHaveLength(0);
+});
+
+it("tells readers the exact command to finish a pending private snapshot", async () => {
+  const global = locatorFixture(), directory = join(global.root, "source folder"), file = join(directory, "approved.db");
+  mkdirSync(directory);
+  nativeStore(file, "repo").close();
+  const prepare = global.db.prepare.bind(global.db);
+  const fail = vi.spyOn(global.db, "prepare").mockImplementation(sql => {
+    if (sql.startsWith("INSERT INTO roam_store_links")) throw new Error("publication interrupted");
+    return prepare(sql);
+  });
+  try { await expect(mapRepository(global.db, { repoKey: "quoted-repo", dbFile: file, role: "box" })).rejects.toThrow("publication interrupted"); }
+  finally { fail.mockRestore(); }
+  const command = `spider roam repo map 'quoted-repo' '${file}'`;
+  expect(() => openRoamStoreReadOnly(global.db, "repo:quoted-repo")).toThrow(command);
+  expect(() => ensurePrivateStoreLink(global.db, "repo:quoted-repo", local)).toThrow(command);
+  expect(() => cancelMapping(global.db, "repo:quoted-repo")).toThrow(command);
+});
+
 it("keeps established checkout-map keys that have not assigned the DBs yet", () => {
   const global = locatorFixture(), repo = gitFixture(global.root, "mapped");
   const project = resolveProject(repo.dir, { mode: "read-only" });

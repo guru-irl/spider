@@ -7,7 +7,7 @@ import { assertTestDbPath, openDb, openDbReadOnly, type Db } from "../db";
 import { migrate, SCHEMA_VERSION } from "../migrate";
 import { gitCommonDir } from "../native-paths";
 import { readLocalRoamMachineRole, type ProjectInfo } from "../registry";
-import { mappingRedirect, openRoamPathReadOnly, openRoamStoreReadOnly, roamStorePath } from "./reads";
+import { mappingRedirect, openRoamPathReadOnly, openRoamStoreReadOnly, pendingSnapshotMessage, roamStorePath } from "./reads";
 import { localEntries, readLocal, writeLocal } from "./local-state";
 import { commandEnv } from "../command-env";
 import { applyMappingBatch, CursorMismatchError, FENCE_MACHINE, FENCE_STREAM, FENCE_TARGET, fenceReplicaForMapping, type MappingFenceTarget } from "./apply";
@@ -287,8 +287,9 @@ async function map(globalDb: Db, input: { kind: "repo" | "workspace"; identity: 
   const requested: Intent = { kind: input.kind, identity: input.identity, target_path: path, store_key: input.key, command_json: input.command, attempt_id: randomUUID() };
   cleanupOrphanForKey(globalDb, input.key);
   const current = globalDb.raw.transaction(() => {
-    if (readStoreLink(globalDb, input.key) || (input.kind === "repo" && readLocal(globalDb, "mapping-intent", intentKey("repo-file", input.identity))))
-      throw new Error("Store key already has a verified link or pending snapshot");
+    if (readStoreLink(globalDb, input.key)) throw new Error("Store key already has a verified link");
+    const snapshot = input.kind === "repo" ? readLocal<Intent>(globalDb, "mapping-intent", intentKey("repo-file", input.identity)) : undefined;
+    if (snapshot) throw new Error(pendingSnapshotMessage({ key: input.key, targetPath: snapshot.target_path }));
     const pending = readLocal<Intent>(globalDb, "mapping-intent", intentKey(input.kind, input.identity));
     if (pending && (pending.target_path !== path || pending.store_key !== input.key || pending.command_json !== input.command)) {
       throw new Error("Conflicting pending mapping");
@@ -376,8 +377,9 @@ function assertNativePublisher(catalog: Db): void {
 }
 
 function assertMappingIdle(catalog: Db, key: StoreKey): void {
-  if (localEntries<Intent>(catalog, "mapping-intent").some(row => row.value?.store_key === key))
-    throw new Error(`Pending store mapping for ${key}`);
+  const pending = localEntries<Intent>(catalog, "mapping-intent").find(row => row.value?.store_key === key);
+  if (pending?.value.kind === "repo-file") throw new Error(pendingSnapshotMessage({ key, targetPath: pending.value.target_path }));
+  if (pending) throw new Error(`Pending store mapping for ${key}`);
 }
 
 function checkLegacyLocator(catalog: Db, key: StoreKey, file: string): void {
@@ -646,14 +648,18 @@ export async function mapRepository(catalog: Db, input: { repoKey: string; dbFil
   const key: StoreKey = `repo:${input.repoKey}`;
   storeScope(key);
   if (key.includes("\0")) throw new Error("Invalid roaming store key");
+  if (input.role === "box") {
+    // The durable intent already identifies the approved private copy. Finish
+    // it by key without reopening a source that may have moved or changed.
+    const pending = readLocal<SnapshotIntent>(catalog, "mapping-intent", intentKey("repo-file", input.repoKey));
+    if (pending) {
+      if (pending.kind !== "repo-file" || pending.identity !== input.repoKey || pending.store_key !== key || pending.command_json !== null)
+        throw new Error("Invalid pending private snapshot");
+      return finishSnapshot(catalog, pending);
+    }
+  }
   const stat = lstatSync(input.dbFile, { throwIfNoEntry: false });
   if (stat?.isDirectory()) throw new RepoMapDirectoryError();
-  if (!stat && input.role === "box") {
-    // The operator may retry after the approved source was unmounted. A
-    // durable intent proves the private copy and never reopens the source.
-    const pending = readLocal<SnapshotIntent>(catalog, "mapping-intent", intentKey("repo-file", input.repoKey));
-    if (pending?.target_path === resolve(input.dbFile)) return finishSnapshot(catalog, pending);
-  }
   if (!stat?.isFile()) throw new Error("Expected a regular repo DB file");
   const file = realpathSync(input.dbFile), privateFile = replicaPath(catalog, key);
   if (file !== privateFile && isPrivateStorePath(catalog, file)) throw new Error("The private file belongs to another store path");
@@ -752,7 +758,8 @@ export function cancelMapping(globalDb: Db, key: StoreKey): void {
   globalDb.raw.transaction(() => {
     if (mappingPublished(globalDb, key)) throw new Error("Cannot cancel a published mapping redirect");
     const pending = localEntries<Intent>(globalDb, "mapping-intent").filter(row => row.value?.store_key === key);
-    if (pending.some(row => row.value.kind === "repo-file")) throw new Error("Resume the pending private snapshot before changing its store link");
+    const snapshot = pending.find(row => row.value.kind === "repo-file");
+    if (snapshot) throw new Error(pendingSnapshotMessage({ key, targetPath: snapshot.value.target_path }));
     for (const row of pending) {
       writeLocal(globalDb, "mapping-intent", row.key, undefined);
       writeLocal(globalDb, "mapping-failure", row.key, undefined);

@@ -89,7 +89,9 @@ it.each([
   else {
     const db = openDb(join(root, "spider.db"));
     try {
-      db.exec("PRAGMA user_version=14; CREATE TABLE roam_meta (id INTEGER, machine_id TEXT); CREATE TABLE session_homes (session_id TEXT PRIMARY KEY, machine_id TEXT NOT NULL, epoch INTEGER NOT NULL, move_id TEXT, updated_at INTEGER NOT NULL)");
+      // Every schema-14 roaming store has roam_cursors; openLocalCore keeps the machine role there.
+      db.exec("PRAGMA user_version=14; CREATE TABLE roam_meta (id INTEGER, machine_id TEXT); CREATE TABLE session_homes (session_id TEXT PRIMARY KEY, machine_id TEXT NOT NULL, epoch INTEGER NOT NULL, move_id TEXT, updated_at INTEGER NOT NULL); " +
+        "CREATE TABLE roam_cursors (peer_machine TEXT NOT NULL, peer_stream TEXT NOT NULL, last_seq INTEGER NOT NULL, PRIMARY KEY (peer_machine, peer_stream))");
       db.prepare("INSERT INTO roam_meta VALUES (1, ?)").run(machineId);
       if (state !== null) {
         db.exec("ALTER TABLE session_homes ADD COLUMN state TEXT; ALTER TABLE session_homes ADD COLUMN destination TEXT");

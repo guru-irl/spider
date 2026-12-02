@@ -30,6 +30,7 @@ import { createV0SyncTransport, createV0ArtifactTransport, guardV0PeerTransport,
 import { checkMacSourceWriters, exactHome, localHerdrConnection } from "./local";
 import { parseCaptured, pendingRelocateCheckpoints } from "./journal";
 import { resolveVerifiedArtifact } from "./transfer";
+import { observeLinkManagerStartup, startManagedIntercomLinks, type ManagedIntercomLinks } from "./relay-service";
 import { createHomeSupervisor } from "./supervisor";
 import { serveV0Control, summarizeSync, type V0HubControlServices, type V0PlacementControlServices, type V0PresentationControl, type V0ProgressControl, type V0SessionControlServices, type V0SyncOutcome } from "./service";
 import type { RelocateAdapterOptions, HomeStore, RelocateHome, RunningHome, SessionId, SetHomeRequest, V0Result } from "./types";
@@ -41,6 +42,7 @@ export interface V0RuntimeOverrides {
   clock?: Clock;
   gitRun?: GitPorts["run"];
   liveHub?: boolean;
+  startIntercomLinks?: typeof startManagedIntercomLinks;
   localRecovery?: true;
 }
 export interface V0Runtime {
@@ -399,25 +401,36 @@ export async function recoverMacHomeWithoutHub(root: string, request: SetHomeReq
   });
 }
 
-export async function startV0Hub(root: string, overrides: V0RuntimeOverrides = {}): Promise<{stop():Promise<void>}> {
-  let ready!: (service: { stop(): Promise<void> }) => void, rejectReady!: (error: unknown) => void;
-  const started = new Promise<{stop():Promise<void>}>((resolve, reject) => { ready = resolve; rejectReady = reject; });
+type RunningV0Hub = { stop(): Promise<void>; intercomLinks: ManagedIntercomLinks | null };
+export async function startV0Hub(root: string, overrides: V0RuntimeOverrides = {}): Promise<RunningV0Hub> {
+  let ready!: (service: RunningV0Hub) => void, rejectReady!: (error: unknown) => void;
+  const started = new Promise<RunningV0Hub>((resolve, reject) => { ready = resolve; rejectReady = reject; });
   let release!: () => void;
   const hold = new Promise<void>(resolve => { release = resolve; });
   const lifetime = withV0HubLock(root, async () => {
     const service = await startLockedV0Hub(root, overrides);
-    ready({ stop() { release(); return lifetime; } });
+    ready({ intercomLinks: service.intercomLinks, stop() { release(); return lifetime; } });
     try { await hold; } finally { await service.stop(); }
   });
   void lifetime.catch(rejectReady);
   return started;
 }
 
-async function startLockedV0Hub(root: string, overrides: V0RuntimeOverrides): Promise<{stop():Promise<void>}> {
+async function startLockedV0Hub(root: string, overrides: V0RuntimeOverrides): Promise<RunningV0Hub> {
   const runtime=createV0Runtime(root,{...overrides,liveHub:true});
+  let intercomLinks: ManagedIntercomLinks | null = null;
   try {
     if(runtime.options.config.role!=="hub" || runtime.options.config.machineId!==runtime.options.config.hubMachineId)throw new Error("mac-required");
-    const socket=await serveV0Control(root,runtime.services);
+    // Intercom is optional. A bad core selection cannot stop local roaming control.
+    const startLinks = overrides.startIntercomLinks ?? (overrides.openCore ? undefined : startManagedIntercomLinks);
+    if (startLinks) {
+      const hubId = runtime.options.config.machineId;
+      try { intercomLinks = startLinks(root, hubId, runtime.options.clock); }
+      catch { /* Local roaming control remains available. */ }
+      observeLinkManagerStartup(root, hubId, intercomLinks !== null);
+    }
+    const services = { ...runtime.services, intercomLinks };
+    const socket=await serveV0Control(root,services);
     let cancelConfigCheck: (() => void) | undefined;
     let enabled: boolean | undefined;
     const checkConfig = () => {
@@ -431,11 +444,11 @@ async function startLockedV0Hub(root: string, overrides: V0RuntimeOverrides): Pr
     };
     checkConfig();
     let stopping:Promise<void>|undefined;
-    return {stop(){return stopping ??= (async()=>{
+    return { intercomLinks, stop(){return stopping ??= (async()=>{
       cancelConfigCheck?.(); runtime.sync.stop();
-      try{await socket.close();}finally{await runtime.close();}
+      try { await Promise.all([intercomLinks?.stop(), socket.close()]); } finally { await runtime.close(); }
     })();}};
-  } catch(error) {await runtime.close();throw error;}
+  } catch(error) { await intercomLinks?.stop(); await runtime.close(); throw error; }
 }
 export async function startV0Supervisor(root: string, overrides: V0RuntimeOverrides = {}): Promise<{stop():Promise<void>}> {
   const runtime=createV0Runtime(root,overrides);

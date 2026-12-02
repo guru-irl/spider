@@ -6,7 +6,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, expect } from "vitest";
 import { migrate, openDb } from "@spider/db-core";
 import type { MachineId } from "@spider/db-core/roam/types";
 import { DEFAULT_LIMITS, disabledIntercom } from "@spider/roam/contracts";
-import { buildIntercom } from "../../../../scripts/build-intercom.mjs";
+import { buildIntercomFixture } from "../../../../scripts/test-bundle-fixtures.mjs";
 import { INTERCOM_LINK_FEATURE, type HubLinkDelivery, type PinnedEndpoint, type RosterRow } from "../roam-link.js";
 import { startTestBroker, stopTestBroker, testBrokerEnv, testTmpDir } from "../test-support.js";
 import { createMessageReader, writeMessage } from "./framing.js";
@@ -74,7 +74,8 @@ interface LinkBrokerFixture {
   setRole(role: "hub" | "box"): void;
   primePoll(poll: NegotiatedPoll, operation: LinkSubmission): Promise<void>;
   pauseLinkRow(): Promise<{ paused: Promise<void>; release(): void }>;
-  offer(hubId: string, operation: LinkSubmission): Promise<{ settled: Promise<SubmissionResult> }>;
+  offer(hubId: string, operation: LinkSubmission, deadlineMs?: number): Promise<{ settled: Promise<SubmissionResult> }>;
+  outboxBarrier(): Promise<void>;
 }
 
 export function waitingSignal(): { promise: Promise<"waiting">; ready(): void } {
@@ -98,7 +99,7 @@ export function useLinkBroker(role: "hub" | "box" = "hub", { pauseRows = false }
       coreUnit: "core", syncMs: 10_000, limits: DEFAULT_LIMITS, intercom: disabledIntercom(),
     }), { mode: 0o600 });
   }
-  function callOutbox(request: { hubId: string; operation: LinkSubmission; prime?: NegotiatedPoll }) {
+  function callOutbox(request: { hubId: string; operation: LinkSubmission; prime?: NegotiatedPoll; deadlineMs?: number }) {
     const child = broker!;
     const id = ++nextCall;
     const sent = waitingSignal();
@@ -117,16 +118,31 @@ export function useLinkBroker(role: "hub" | "box" = "hub", { pauseRows = false }
       child.once("exit", onExit);
       child.send({ ...request, id }, error => { if (error) { finish(); reject(error); } });
     });
+    // Some tests deliberately leave an offer in flight until broker teardown.
+    void settled.catch(() => {});
     return { sent: sent.promise, settled };
   }
   async function primePoll(poll: NegotiatedPoll, operation: LinkSubmission) {
     const { settled } = callOutbox({ prime: poll, hubId: poll.hubId, operation });
     expect(await settled).toMatchObject({ outcome: { kind: "socket_delivered" } });
   }
-  async function offer(hubId: string, operation: LinkSubmission) {
-    const { sent, settled } = callOutbox({ hubId, operation });
+  async function offer(hubId: string, operation: LinkSubmission, deadlineMs = 60_000) {
+    const { sent, settled } = callOutbox({ hubId, operation, deadlineMs });
     expect(await Promise.race([sent, settled])).toBe("waiting");
     return { settled };
+  }
+  function outboxBarrier(): Promise<void> {
+    const child = broker!, id = ++nextCall;
+    return new Promise((resolve, reject) => {
+      const finish = () => { child.off("message", onMessage); child.off("exit", onExit); };
+      const onExit = () => { finish(); reject(new Error("Broker exited during outbox barrier")); };
+      const onMessage = (message: { id: number; barrier?: true }) => {
+        if (message.id === id && message.barrier) { finish(); resolve(); }
+      };
+      child.on("message", onMessage);
+      child.once("exit", onExit);
+      child.send({ id, barrier: true }, error => { if (error) { finish(); reject(error); } });
+    });
   }
 
   async function pauseLinkRow() {
@@ -182,7 +198,7 @@ export function useLinkBroker(role: "hub" | "box" = "hub", { pauseRows = false }
     return peer;
   }
   beforeAll(async () => {
-    await buildIntercom(buildDir);
+    await buildIntercomFixture(buildDir);
     if (role !== "box" && !pauseRows) return;
     // Only the fixture bundle has this hook. The parent owns the IPC channel;
     // socket peers cannot seed the outbox or bypass source admission.
@@ -207,7 +223,8 @@ export function useLinkBroker(role: "hub" | "box" = "hub", { pauseRows = false }
         };
       ` : ""}
       let releaseRow;
-      process.on("message", async ({ id, hubId, operation, prime, row }) => {
+      process.on("message", async ({ id, hubId, operation, prime, row, deadlineMs, barrier }) => {
+        if (barrier) { process.send({ id, barrier: true }); return; }
         ${pauseRows ? `
           if (row === "arm") {
             const promise = new Promise(resolve => { releaseRow = resolve; });
@@ -220,7 +237,7 @@ export function useLinkBroker(role: "hub" | "box" = "hub", { pauseRows = false }
         const links = fixtureBroker.relayLinks;
         const ports = { recheck: () => true };
         const primingPoll = prime && links.pollLink(prime, ports);
-        const pending = links.submitLink(hubId, operation, performance.now() + 5000);
+        const pending = links.submitLink(hubId, operation, performance.now() + (deadlineMs ?? 60_000));
         process.send({ id, ready: true });
         if (primingPoll) {
           await primingPoll;
@@ -251,7 +268,7 @@ export function useLinkBroker(role: "hub" | "box" = "hub", { pauseRows = false }
     rmSync(agentDir, { recursive: true, force: true });
   });
   afterAll(() => rmSync(buildDir, { recursive: true, force: true }));
-  return { connect, register, lookup, request, stop, start, setRole, primePoll, offer, pauseLinkRow,
+  return { connect, register, lookup, request, stop, start, setRole, primePoll, offer, outboxBarrier, pauseLinkRow,
     get db() { return db; }, get agentDir() { return agentDir; },
     get intercomDir() { return join(agentDir, "intercom"); },
   };

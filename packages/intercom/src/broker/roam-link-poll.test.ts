@@ -1,6 +1,6 @@
 import { once } from "node:events";
 import { randomUUID } from "node:crypto";
-import { expect, it, vi } from "vitest";
+import { expect, it } from "vitest";
 import { RELAY_HOLD_MS } from "../relay-protocol.js";
 import type { LinkDelivery, PinnedEndpoint } from "../roam-link.js";
 import type { NegotiatedPoll } from "./relay-links.js";
@@ -113,19 +113,28 @@ it("does not replay a picked offer after a fence and lost result", async () => {
   const other = await registration("other-resident");
   const brokerInstanceId = await primed(from);
   const picked = operation(from, "picked");
-  const { settled } = await fx.offer(originId, picked);
+  const { settled } = await fx.offer(originId, picked, 60_000);
   expect(await pollNegotiatedBroker(fx.agentDir, poll(brokerInstanceId))).toEqual({ ok: true, submissions: [picked] });
   expect(await fence()).toMatchObject({ ok: true });
   expect(await fence("unfenceResident")).toMatchObject({ ok: true });
   const later = operation(other, "later");
   await fx.offer(originId, later);
   expect(await pollNegotiatedBroker(fx.agentDir, poll(brokerInstanceId))).toEqual({ ok: true, submissions: [later] });
-  // Retire the old generation by starting a new one. Briefly hold and close
-  // the new poll after the picked entry settles to demonstrate link loss.
+  await fx.outboxBarrier();
+  expect(await Promise.race([settled, Promise.resolve("pending")])).toBe("pending");
+  // Activating the new generation retires the old one. The IPC barrier follows
+  // the broker round trip, so a missing retirement settlement fails immediately.
   const next = new AbortController();
   const reopen = pollNegotiatedBroker(fx.agentDir, poll(brokerInstanceId, { generation: "next" }), next.signal);
-  try { await expect(settled).resolves.toMatchObject({ outcome: { kind: "unknown", id: "picked" } }); }
-  finally { next.abort(); await reopen; }
+  try {
+    for (;;) {
+      const current = await fx.request({ kind: "linkGeneration", hubId: originId });
+      if (current.kind === "linkGeneration" && current.generation === "next") break;
+    }
+    await fx.outboxBarrier();
+    expect(await Promise.race([settled, Promise.resolve("pending")]))
+      .toMatchObject({ outcome: { kind: "unknown", id: "picked" } });
+  } finally { next.abort(); await reopen; }
 });
 
 it("still accepts a correlated result for a picked offer after a fence", async () => {
@@ -164,10 +173,13 @@ it("aborts a held poll on socket close and refuses further calls on that generat
   const closed = once(peer.socket, "close");
   peer.socket.destroy();
   await closed;
-  await vi.waitFor(async () => {
-    expect(await pollNegotiatedBroker(fx.agentDir, resultPoll(brokerInstanceId, "unmatched")))
-      .toEqual({ ok: false, code: "unreachable", submissions: [] });
-  }, { timeout: 1000, interval: 10 });
+  for (;;) {
+    const result = await pollNegotiatedBroker(fx.agentDir, resultPoll(brokerInstanceId, "unmatched"));
+    if (!result.ok && result.code === "unreachable") {
+      expect(result).toEqual({ ok: false, code: "unreachable", submissions: [] });
+      break;
+    }
+  }
 });
 
 

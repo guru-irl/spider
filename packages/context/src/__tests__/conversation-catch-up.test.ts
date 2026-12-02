@@ -214,6 +214,15 @@ describe("conversation catch-up", () => {
     expect(rows()).toHaveLength(5);
   });
 
+  it("does not split an emoji at the first words cut", async () => {
+    const prefix = "a".repeat(59);
+    const text = `${prefix}🙂b`;
+    writeLines(file, [header, userEntry("e1", text, entryAt)]);
+    await catchUp();
+    expect(session().first_words).toBe(prefix);
+    expect(rows()[0]?.text).toBe(text);
+  });
+
   it("keeps the session's name, first words and revision current", async () => {
     const text = "Here are some first words that continue past the stored first sixty characters.";
     const info = (id: string, name?: string) => ({ type: "session_info", id, timestamp: entryAt, parentId: "e1", name });

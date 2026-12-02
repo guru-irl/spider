@@ -89,7 +89,7 @@ it.each([null, 42, { ...metadata, type: "message", message: null }, message("use
 );
 
 it("limits tool lines to 300 characters", () => {
-  const { rows } = entryRows(message("assistant", [toolCall("read", { path: "x".repeat(500) })]));
+  const { rows } = entryRows(message("assistant", [toolCall("read", { path: "x.".repeat(250) })]));
   expect(rows[0]?.text).toHaveLength(300);
 });
 
@@ -103,9 +103,11 @@ it("keys each row by the entry timestamp, ID and part", () => {
 });
 
 it("redacts a token that crosses the message text cut", () => {
-  const { rows } = entryRows(message("user", "a".repeat(65_530) + " gh" + "p_" + "x".repeat(30)));
-  expect(rows[0]?.text.length).toBeLessThanOrEqual(65_536);
-  expect(rows[0]?.text.slice(65_530)).toMatch(/^ \[REDA/);
+  const hidden = ["gh", "p_", "x".repeat(64)].join("");
+  const prefix = "a".repeat(65_490) + " ";
+  const { rows } = entryRows(message("user", prefix + hidden));
+  expect(rows[0]?.text).not.toContain(hidden.slice(0, 20));
+  expect(rows[0]?.text).toBe(prefix + "[REDACTED:github_personal_token]");
 });
 
 it("redacts credential fields in tool arguments", () => {
@@ -122,4 +124,90 @@ it("redacts credentials in session names and labels too", () => {
   expect(session.name).toMatch(/^\[REDACTED:[a-z_]+\]$/);
   const { rows } = entryRows({ ...custom, display: true, customType: `spider.${token}` });
   expect(rows[0]?.label).toMatch(/^\[REDACTED:[a-z_]+\]$/);
+});
+
+
+const preview = (name: string, args: object) => entryRows(message("assistant", [toolCall(name, args)])).rows[0]!;
+const hiddenValue = ["fixture", "4secret"].join("-");
+const ghToken = ["gh", "p_", "g".repeat(36)].join("");
+const npmToken = ["np", "m_", "n".repeat(36)].join("");
+
+it.each([
+  ["two-line env file", "write", { content: `X=keep\nAPP_SECRET=${hiddenValue}` }, hiddenValue, "assignment"],
+  ["two-line YAML file", "write", { content: `user: keep\npassword: ${hiddenValue}` }, hiddenValue, "assignment"],
+  ["here-document", "bash", { command: `printf '%s' <<'EOF'\n${ghToken}\nEOF` }, ghToken, "github_personal_token"],
+  ["compact JSON", "write", { content: JSON.stringify({ password: hiddenValue }) }, hiddenValue, "assignment"],
+  ["pretty JSON", "write", { content: JSON.stringify({ password: hiddenValue }, null, 2) }, hiddenValue, "assignment"],
+  ["token after a tab", "bash", { command: `printf\t${npmToken}` }, npmToken, "npm_token"],
+] as const)("removes a credential from a %s before JSON encoding", (_case, name, args, hidden, kind) => {
+  const row = preview(name, args);
+  expect(row.text).not.toContain(hidden);
+  expect(row.text).toContain(`[REDACTED:${kind}]`);
+});
+
+it("does not store any visible line of a private key that extends past the tool line cut", () => {
+  const keyLines = Array.from({ length: 10 }, (_, index) => `fixture-body-${index}-${"u".repeat(50)}`);
+  const content = ["keep", "-----BEGIN OPENSSH PRIVATE KEY-----", ...keyLines, "-----END OPENSSH PRIVATE KEY-----", "keep after key"].join("\n");
+  const row = preview("write", { content });
+  for (const hidden of keyLines) expect(row.text).not.toContain(hidden);
+  expect(row.text).not.toContain("fixture-body-");
+  expect(row.text).toContain("[REDACTED:private_key_block]");
+  expect(row.text).toContain("keep after key");
+});
+
+it("preserves neighboring fields when redacting an env assignment", () => {
+  const row = preview("bash", { command: `export X_TOKEN=${hiddenValue}`, timeout: 30 });
+  expect(row.text).not.toContain(hiddenValue);
+  expect(row.text).toBe('bash {"command":"export X_TOKEN=[REDACTED:assignment]","timeout":30}');
+});
+
+it("redacts headers in both curl previews and shell rows", () => {
+  const command = `curl -H 'Authorization: Basic ${hiddenValue}' -H 'Cookie: sid=${hiddenValue}; other=keep' https://example.com`;
+  const tool = preview("bash", { command });
+  const [shell] = entryRows({ ...metadata, type: "message", message: { role: "bashExecution", command } }).rows;
+  for (const row of [tool, shell!]) {
+    expect(row.text).not.toContain(hiddenValue);
+    expect(row.text).toContain("Authorization: Basic [REDACTED:authorization]");
+    expect(row.text).toContain("Cookie: [REDACTED:cookie_header]");
+    expect(row.text).toContain("https://example.com");
+  }
+});
+
+it("walks nested objects and arrays and replaces credential fields regardless of type", () => {
+  const row = preview("write", { body: [{ ApiKey: [hiddenValue], dbPassword: { inner: hiddenValue }, token: true, pass: null }, `AUTH=${hiddenValue}`, 42] });
+  expect(row.text).not.toContain(hiddenValue);
+  expect(row.text).toBe('write {"body":[{"ApiKey":"[REDACTED:assignment]","dbPassword":"[REDACTED:assignment]","token":"[REDACTED:assignment]","pass":"[REDACTED:assignment]"},"AUTH=[REDACTED:assignment]",42]}');
+});
+
+it.each(["data:text/plain," + hiddenValue, "m".repeat(256)])("omits embedded binary argument data", hidden => {
+  const row = preview("read", { args: [hidden], keep: 42 });
+  expect(row.text).not.toContain(hidden);
+  expect(row.text).toBe('read {"args":["[binary data]"],"keep":42}');
+});
+
+it("keeps base64-shaped strings shorter than the binary threshold", () => {
+  const value = "m".repeat(255);
+  expect(preview("read", { value }).text).toBe(`read {"value":"${value}"}`);
+});
+
+it("does not split an emoji at the message row cut", () => {
+  const prefix = "a".repeat(65_535);
+  expect(entryRows(message("user", `${prefix}🙂b`)).rows[0]?.text).toBe(prefix);
+});
+
+it("does not split an emoji at the tool preview cut", () => {
+  const prefix = "a.".repeat(142) + "a";
+  expect(preview("read", { path: `${prefix}🙂b` }).text).toBe(`read {"path":"${prefix}`);
+});
+
+it("does not split an emoji at the session name cut", () => {
+  const prefix = "a".repeat(199);
+  const row = entryRows({ ...metadata, type: "session_info", name: `${prefix}🙂b` });
+  expect(row.name).toBe(prefix);
+});
+
+it("does not split an emoji at the label cut", () => {
+  const prefix = "a".repeat(199);
+  expect(preview(`${prefix}🙂b`, {}).label).toBe(prefix);
+  expect(entryRows({ ...custom, display: true, customType: `spider.${prefix}🙂b` }).rows[0]?.label).toBe(prefix);
 });

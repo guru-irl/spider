@@ -56,7 +56,9 @@ Everything else is skipped:
 `session_info` entries set the session name and add no row.
 
 Rules:
-- Before a row is stored, credential shapes in its text are replaced with `[REDACTED:<kind>]`. Those are tokens with well-known prefixes, bearer tokens, private key blocks, JSON web tokens, passwords in URLs, and values assigned to names that contain `key`, `token`, `secret`, `password` or `credential`. Spider's existing secret scanner finds most of them; the indexer adds the rest.
+- Before storing a row, the indexer replaces credential values with `[REDACTED:<kind>]`. It matches tokens with known prefixes, JSON web tokens, private key blocks, URL passwords, authorization and API key headers, cookies, bare bearer tokens, credential assignments, and credentials in command flags and `.netrc` entries.
+- The indexer redacts tool argument values before JSON encoding. It replaces entire values under credential keys and omits embedded binary data. Variable names mentioned without values stay searchable.
+- Token matching works word by word, so the index may retain part of a credential joined to a preceding word or split across a line wrap.
 - An entry with no text after trimming adds no row.
 - A row's text is cut to 65,536 characters, after redaction.
 - Entries on branches left with `/tree` are stored. They stay in the session file and record what was said.

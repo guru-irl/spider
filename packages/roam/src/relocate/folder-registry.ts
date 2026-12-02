@@ -103,8 +103,8 @@ export async function claimMoveFolder(input: { root: string; box: MachineId; hom
         const descriptorPath = `/proc/self/fd/${handle.fd}/${pieces[0]}`;
         const st = await leafStat(descriptorPath);
         const old = validateRecord(await readPrivateJson(recordFile), box, target);
-        if (old && !sameStores(old.stores, request.stores)) throw refusal('store-link-conflict', target);
         if (st) {
+          if (old && !sameStores(old.stores, request.stores)) throw refusal('store-link-conflict', target);
           if (!old || old.state !== 'proven' || !st.isDirectory() || st.isSymbolicLink() || String(st.dev) !== old.dev || String(st.ino) !== old.ino || String(st.dev) !== parent.dev) throw refusal('destination-folder-exists', target);
           return await withPinnedLeaf(descriptorPath, st, target, async () => {
             await recheckParent(parent, handle, box);

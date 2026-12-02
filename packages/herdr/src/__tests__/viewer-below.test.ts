@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { createClientFixture } from './testutil.js';
-import { readdir } from 'node:fs/promises';
-import { join } from 'node:path';
+import { mkdir, mkdtemp, readdir, rm } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import { readPlacementRepairs } from '../jobs/placement-repairs.js';
-import { expect, test } from 'vitest';
+import { expect, onTestFinished, test, vi } from 'vitest';
 import { startSessionEndpoint } from '../feed/ipc-server.js';
 import { createSessionIpcClient } from '../feed/ipc-client.js';
 import { paneTree, paneOrder, splitPane, removePane, paneBounds, navigatePane, type PaneTree } from '../../e2e/harness/pane-geometry.js';
@@ -444,16 +444,39 @@ test('falls back if the viewer anchor vanishes while its size is being observed'
 
 
 test('bounds repair even when the app cannot answer a placement read', async () => {
-  const f = fixture(), filesystem = await createClientFixture(), placement = f.app.ownerPlacement, abort = new AbortController(), command = f.app.command; let created = false;
+  const base = resolve('.spider/scratch'); await mkdir(base, { recursive: true });
+  const root = await mkdtemp(join(base, 'viewer-repair-'));
+  onTestFinished(async () => { await rm(root, { recursive: true, force: true }); });
+  const f = fixture(), placement = f.app.ownerPlacement, abort = new AbortController(), command = f.app.command;
+  let created = false, releaseReads!: () => void;
+  const release = new Promise<void>(resolveRelease => { releaseReads = resolveRelease; });
+  const signals: AbortSignal[] = [], entered: (() => void)[] = [];
+  const reads = Array.from({ length: 3 }, () => new Promise<void>(resolveRead => { entered.push(resolveRead); }));
   f.app.command = async (name, args) => { const result = await command(name, args); if (name === 'terminal.keep') { created = true; abort.abort(); } return result; };
-  f.app.ownerPlacement = async address => address === 'viewer-one' && created ? new Promise(() => {}) : placement(address);
-  const actor = createAuxiliaryPanes({ ...f.actorOptions, placementRoot: filesystem.root, paneRemovalTimeoutMs: 20 });
+  f.app.ownerPlacement = async address => {
+    if (address !== 'viewer-one' || !created) return placement(address);
+    entered.shift()?.(); await release;
+    throw new HerdrError('owner-unplaced', 'Terminal is parked');
+  };
+  const actor = createAuxiliaryPanes({ ...f.actorOptions, placementRoot: root, paneRemovalTimeoutMs: 20,
+    appForSignal: signal => { signals.push(signal); return f.app; } });
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  onTestFinished(() => { vi.useRealTimers(); });
+  const opening = actor.acquire('subagent', 'one' as RunId, f.owner, { timeoutMs: 1000, signal: abort.signal, ownerRelative: true });
+  void opening.catch(() => {});
   try {
-    await expect(actor.acquire('subagent', 'one' as RunId, f.owner, { timeoutMs: 1000, signal: abort.signal, ownerRelative: true })).rejects.toMatchObject({ code: 'aborted' });
-    expect(await readPlacementRepairs(filesystem.root)).toHaveLength(1);
+    for (let i = 0; i < reads.length; i++) {
+      await reads[i];
+      await vi.advanceTimersByTimeAsync(20);
+      expect(signals[i].aborted).toBe(true);
+    }
+    await expect(opening).rejects.toMatchObject({ code: 'aborted' });
+    expect(await readPlacementRepairs(root)).toHaveLength(1);
     expect(f.operations.filter(call => call.name === 'terminal.park')).toHaveLength(3);
-  } finally { await actor.dispose(); await filesystem.close(); }
-}, 1000);
+  } finally {
+    releaseReads(); await opening.catch(() => {}); await actor.dispose(); vi.useRealTimers();
+  }
+});
 
 
 test('repairs its own canceled display when an earlier open ends during its identity read', async () => {

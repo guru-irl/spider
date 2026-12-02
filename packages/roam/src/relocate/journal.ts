@@ -461,14 +461,15 @@ export function readCutoverJournal(global: Db, journal: Db | undefined, machine:
         // A legacy move away from this machine keeps only capture steps here;
         // the hub recorded the result. The synced home settles it when it
         // holds this move at or past its final epoch on another machine, or
-        // when a later move has replaced it, even back on this machine. Any
-        // subset of the capture steps qualifies: the home proves the end.
+        // when a later move has replaced it, even back on this machine and
+        // while that later move runs. Any subset of the capture steps
+        // qualifies: the home proves the end.
         const [sessionId] = ids;
         if (result_json === null && sessionId !== undefined && expected_epoch !== null &&
             records.every(({ action }) => legacyCaptureActions.has(action))) {
           const home = readManagedHome(global, sessionId as SessionId), final = expected_epoch + 2;
-          if (home && home.state !== "moving" && (home.moveId === id
-            ? home.epoch >= final && home.machineId !== machine
+          if (home && (home.moveId === id
+            ? home.state !== "moving" && home.epoch >= final && home.machineId !== machine
             : home.epoch > final)) continue;
         }
         refused(); continue;

@@ -7,7 +7,6 @@ import { getBinding, openDbReadOnly, projectRoot } from "@spider/db-core";
 import { realpathSync } from "node:fs";
 import { openLinkedStore } from "@spider/db-core/roam/store-links";
 import { contextStoreLinks, localContextPlacement } from "./context-placement";
-import { mapWorkspace } from "@spider/db-core/roam/repo-map";
 import { discoverOrdinarySource } from "./ordinary-source";
 import { parseLocationStores, recordLocation } from "@spider/db-core/roam/catalog";
 import { convertedLegacyArrival } from "./context-cutover";
@@ -37,7 +36,7 @@ import { finalizeContextArrival, isBusyArrivalRead, verifyInstalledArrivalStores
 import type { StopMode, StopObservation } from "./session-stop-types";
 import { relocateStopCheckFailed } from "../journal";
 import { requestSessionControl } from "../session-socket";
-import type { ArrivalFinalizer, MovingHome, RelocateAdapterOptions, RelocateHome, RunningHome, SessionId, SessionOwner, SessionPlacement, SessionMachinePorts, SettledHome, StoppedHome, SupervisorEntry, V0RefusalCode, V0Result, LegacyRelocatePlan, LegacySessionPlacement, PlacementV1 } from "./types";
+import type { ArrivalFinalizer, MovingHome, RelocateAdapterOptions, RelocateHome, RunningHome, SessionId, SessionOwner, SessionPlacement, SessionMachinePorts, SettledHome, StoppedHome, SupervisorEntry, V0RefusalCode, V0Result, LegacySessionPlacement, PlacementV1 } from "./types";
 import { refusal } from "./remote";
 import { insideDirectory, isPiTitle, localProcessTree, localGroupBlockers, locklessPiInCheckout, processName, type SessionProcessTree, type StopTreeCheck } from "./local-process";
 import { contextWriterBlockers, localWriterBlockers } from "./local-writers";
@@ -502,28 +501,6 @@ export async function inspectLocalSource(id: SessionId, options: RelocateAdapter
     return {ok:true,value:{placement,epoch,state,root,relativeCwd,head}};
   } catch { return refusal("unsupported-workspace","The source checkout or membership could not be inspected safely."); }
 }
-export async function inspectLocalDestination(source: LegacySessionPlacement, relativeCwd: string, options: RelocateAdapterOptions): Promise<V0Result<{placement:LegacySessionPlacement;head:string}>> {
-  try {
-    parsePlacement(source);
-    if (isAbsolute(relativeCwd) || relativeCwd.split(/[\\/]/).includes("..")) return refusal("invalid-arguments","The relative session cwd is invalid.");
-    const map = repoMap(options,source.repoKey);
-    if (!map) return refusal("repo-unmapped","The destination repository has no local mapping.","Run spider roam repo map for the session repository on the destination, then retry.");
-    if (map.worktree_command_json !== null) return refusal("unsupported-workspace","Configured worktree commands are not supported by v0.");
-    await normalRepository(map.path,options);
-    const mapped = options.globalDb.prepare("SELECT path FROM roam_workspace_maps WHERE repo_key=? AND workspace_id=?").get(source.repoKey,source.workspaceId) as {path:string}|undefined;
-    const checkout = mapped?.path ?? join(options.root,"roam","checkouts","v0",digestIdentity(source.repoKey),digestIdentity(source.workspaceId));
-    if (mapped) await normalRepository(mapped.path,options);
-    const existing = options.globalDb.prepare("SELECT file FROM roam_locations WHERE session_id=?").get(source.sessionId) as {file:string|null}|undefined;
-    let file = join(process.env.PI_CODING_AGENT_DIR ?? join(homedir(),".pi","agent"),"sessions","roaming",`${digestIdentity(source.sessionId)}.jsonl`);
-    if (existing?.file && isAbsolute(existing.file)) {
-      const info = await lstat(existing.file).catch(()=>null);
-      if (info?.isFile() && !info.isSymbolicLink() && await realpath(existing.file) === existing.file) file=existing.file;
-    }
-    const head = (await options.git.run(map.path,["git","rev-parse","--verify","HEAD^{commit}"])).toString().trim();
-    const placement = parseLegacyPlacement({...source,machineId:options.config.machineId,repository:map.path,cwd:join(checkout,relativeCwd),file});
-    return {ok:true,value:{placement,head}};
-  } catch {return refusal("unsupported-workspace","The destination is not a supported normal checkout.");}
-}
 const MAX_SEED_BATCHES = 64;
 export class SessionSeedBusy extends Error {
   readonly code = "session-busy";
@@ -550,16 +527,6 @@ export async function seedLocalPlacement(placement: SessionPlacement, epoch: num
       }
     }
   } finally {stores.close();}
-}
-export async function captureOrdinarySource(plan: LegacyRelocatePlan, options: RelocateAdapterOptions): Promise<void> {
-  if (options.globalDb.prepare("SELECT 1 FROM roam_locations WHERE session_id=? AND file IS NOT NULL AND cwd IS NOT NULL").get(plan.source.sessionId)) return;
-  const home = await options.homes.read(plan.source.sessionId);
-  if (!home || home.state !== "moving" || home.machineId !== options.config.machineId || home.moveId !== plan.moveId || home.epoch !== plan.source.epoch + 1 || home.destination !== plan.destinationPlacement.machineId) throw new Error("Ordinary capture requires the moving home");
-  const ready = await inspectLocalSource(plan.source.sessionId, options);
-  if (!ready.ok || !isDeepStrictEqual(ready.value.placement, plan.sourcePlacement)) throw new Error("Ordinary source changed before capture");
-  await mapWorkspace(options.globalDb, { repoKey: plan.sourcePlacement.repoKey, workspaceId: plan.sourcePlacement.workspaceId, path: ready.value.root });
-  await seedLocalPlacement(plan.sourcePlacement, plan.source.epoch, options);
-  recordLocation(options.globalDb, { sessionId: plan.source.sessionId, stores: plan.sourcePlacement.stores, home: { sessionId: plan.source.sessionId, machineId: plan.source.machineId, epoch: plan.source.epoch, moveId: null, updatedAt: plan.source.updatedAt }, file: plan.sourcePlacement.file, cwd: plan.sourcePlacement.cwd });
 }
 /** Check and queue on the same connection so replication cannot change the row between them. */
 export function requestLocalStop(home: StoppedHome, mode: StopMode, options: RelocateAdapterOptions): V0Result<void> {

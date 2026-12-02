@@ -1,6 +1,6 @@
 # @spider/roam
 
-Roaming replicates portable records and lets the Mac hub relocate a Pi session and its Git work to another machine. See the [roaming guide](../../docs/guide/roaming.md) for box commands and the [roaming architecture](../../docs/architecture/roaming.md) for store rules and session ownership.
+Roaming replicates portable records and lets the Mac hub relocate a Pi session and its context to another machine. See the [roaming guide](../../docs/guide/roaming.md) for box commands and the [roaming architecture](../../docs/architecture/roaming.md) for store rules and session ownership.
 
 ## Roaming v0 service controls
 
@@ -21,9 +21,7 @@ If a box disables roaming before it receives the moving home, re-enable the box 
 
 When the source is lost, verify the destination copy and make sure the old machine cannot run the session. Then run `spider roam set-home <session> <machine> --force` on the Mac and type the confirmation. The command assigns a home from a verified copy. It does not restore lost files or conversation. `spider roam forget` records revocation after you confirm the machine is destroyed. It does not change homes or restore files.
 
-If a move adds, changes, or removes project config in the destination checkout, `spider roam relocate` completes without starting the session. Relocate and `spider roam status` list the changed paths. Review those paths in the destination checkout, then run `spider roam start <session>` once status confirms the session is stopped. Moving away or stopping again does not clear the checkout's hold. Ordinary workspace edits and unchanged config do not prevent automatic restart. A first move into a new checkout compares project config against the base commit in the destination repository. A hooks directory selected by the repository's own Git config is treated like any other build input and does not by itself trigger a hold. Update roaming on the destination if it cannot keep a project config hold.
-
-JSON output reports the hold in `workspaceConfigHold`, with reason `workspace-config-changed` and checkout-relative `paths`.
+Relocation transfers the transcript and required Spider rows. It does not copy Git objects, checkout files, or project configuration. A box must have a release that supports context-only moves. If doctor reports an unresolved hold from an older checkout move, follow the upgrade procedure before relocating that session.
 
 ## Roaming v0 intercom
 

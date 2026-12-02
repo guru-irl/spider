@@ -938,7 +938,7 @@ it("dispatches artifact receive with raw bytes under the authenticated source", 
   const file = join(destination.root, "binary-source");
   const bytes = Buffer.from([0, 255, 10, 128, 27, 0, 42]);
   writeFileSync(file, bytes);
-  const manifest = await stageArtifact(file, "agent", { ...DEFAULT_LIMITS, chunkBytes: 3 }, { root: sourceRoot, artifactId: "binary-a" });
+  const manifest = await stageArtifact(file, "batch", { ...DEFAULT_LIMITS, chunkBytes: 3 }, { root: sourceRoot, artifactId: "binary-a" });
   destination.ports.config.limits.chunkBytes = 3;
   const peer: Peer = { machineId: BOX, alias: "box-1.invalid", node: "/node", pi: "/pi", cli: "/cli", core: "/core", globalRoot: destination.root };
   const commands: string[][] = [];
@@ -1092,6 +1092,20 @@ it("rejects an artifact operation from an unenrolled but self-consistent source"
   expect(reply.code).toBe(2);
   expect(existsSync(destination.ports.root)).toBe(false);
 }, 5000);
+
+it("the legacy box command refuses an unscoped transcript before staging", async () => {
+  const destination = fixture();
+  const bytes = Buffer.from("x"), digest = hash(bytes);
+  const manifest: ArtifactManifest = { id: "legacy-transcript", kind: "session", byteLength: 1,
+    sha256: digest, chunks: [{ index: 0, rawLength: 1, sha256: digest }] };
+  const pages = createManifestPages(manifest, destination.ports.config.limits);
+  const request = { operation: { id: "no-unscoped-transcript", machineId: BOX, expectedEpoch: null,
+    kind: "artifact-transfer", args: { artifactId: manifest.id, kind: manifest.kind, byteLength: 1,
+      sha256: digest, manifestDigest: manifestDigest(manifest), head: pages.head, pageCount: pages.pages.length } }, action: "begin" };
+  const reply = await dispatchArtifactCommand(["roam", "artifact", "receive", JSON.stringify(request)], undefined, HUB, destination.ports);
+  expect(JSON.parse(reply.toString("utf8"))).toMatchObject({ code: 2, reason: "Only batch artifacts can arrive on a box outside a context move." });
+  expect(existsSync(destination.ports.root)).toBe(false);
+});
 
 it("rejects malformed or duplicate-key artifact command arguments before staging", async () => {
   const destination = fixture();

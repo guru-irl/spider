@@ -16,6 +16,7 @@ import type {
   ApplyReceipt, BatchArtifact, ExportPolicy, Home, JsonObject, MachineId, Probe, ProcessIdentity,
   HubOperationReadiness, Readiness, ReplicaEffects, StoreBarrier, StoreKey,
 } from "@spider/db-core/roam/types";
+import type { MoveSyncOptions, MoveTransportScope, StoreCut } from "./move-store-cuts";
 import type { BootstrapOptions, Inventory } from "./provision-contracts";
 import type { AgentOperationKind } from "./cause-codes";
 import { INTERCOM_QUEUE_BYTES, INTERCOM_QUEUE_MESSAGES } from "./intercom-contracts";
@@ -89,6 +90,7 @@ export interface Outcome<T> {
 export interface CallOptions {
   timeoutMs: number; maxBytes: number; stdin?: Buffer;
   remoteTimeoutMs?: number; postReserveMs?: number; signal?: AbortSignal;
+  move?: MoveTransportScope;
   stdinForTimeout?: (remoteTimeoutMs: number) => Buffer;
   /** Called once after the child has spawned and the complete stdin has been handed to its pipe. */
   onStdinHandoff?: () => void;
@@ -118,19 +120,23 @@ export interface ArtifactManifest {
 }
 export interface AgentPorts {
   config: RoamConfig; journal: Journal; root: string;
+  beforeApply?(): Promise<void>;
   openStore(key: StoreKey): { db: Db; effects: ReplicaEffects; policy: ExportPolicy };
   move?(operation: Operation): Promise<Outcome<JsonObject>>;
 }
 export interface StorePort {
   list(peer: MachineId): readonly StoreKey[];
   cursor(key: StoreKey, machine: MachineId, stream: string): number;
-  accept(key: StoreKey, artifact: BatchArtifact): Promise<ApplyReceipt>;
+  accept(key: StoreKey, artifact: BatchArtifact, beforeApply?: () => void): Promise<ApplyReceipt>;
   export(key: StoreKey, after: number, targetBytes: number, batchId: string): Promise<BatchArtifact>;
 }
 export interface SyncService {
   start(): void; stop(): void;
   sync(peer?: MachineId): Promise<readonly Outcome<ApplyReceipt>[]>;
   barriers(peer: MachineId, required: readonly StoreBarrier[]): Promise<boolean>;
+  syncMoveCuts?(peer: Peer, direction: "pull" | "push", cuts: readonly StoreCut[], move?: MoveSyncOptions): Promise<readonly StoreCut[]>;
+  /** Home publication is ordinary global replication, not a move-store operation. */
+  syncGlobal?(peer: Peer): Promise<void>;
 }
 export interface PlacementPort { reconcile(rows: readonly Readiness[]): Promise<{ pending: readonly string[] }> }
 export type PlacementFactory = (input: { root: string; globalDb: Db; config: RoamConfig }) => PlacementPort & { dispose(): Promise<void> };

@@ -32,7 +32,7 @@ const cleanup: Array<() => void> = [];
 vi.mock("@spider/herdr/client/hc", { spy: true });
 vi.mock("../relocate/local-writers", { spy: true });
 afterEach(() => {
-  vi.mocked(writers.inspectLocalBackgroundJobs).mockReset();
+  vi.mocked(writers.inspectBackgroundScratch).mockReset();
   vi.mocked(hc.observeCoreIdentity).mockReset();
   vi.mocked(hc.invokeCli).mockReset();
   vi.restoreAllMocks();
@@ -503,7 +503,7 @@ it("Kill now stops separately hosted workers before confirming their run and rep
   f.descendants.set(holder, [supervisor, hostedTool, jobChild, jobPid, child, holderSibling]);
   f.descendants.set(jobPid, [jobChild]);
   let held = true;
-  vi.mocked(writers.inspectLocalBackgroundJobs).mockImplementation(async () => held
+  vi.mocked(writers.inspectBackgroundScratch).mockImplementation(async () => held
     ? [{ id: jobId, description: "held job", excludedRoots: [jobPid], complete: true }] : []);
   const statusAtEffect: string[] = [], statusAtAbsence: string[] = [];
   const probe = f.io.probe;

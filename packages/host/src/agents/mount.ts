@@ -2,7 +2,7 @@
 // Production mount seam — wires actions + installAgentsUI. This function exists
 // so tests can verify the complete production wiring (that actions are passed).
 import { randomUUID } from "node:crypto";
-import type { Db } from "@spider/db-core";
+import type { Db, ProjectInfo } from "@spider/db-core";
 import { loadBuiltInRenderers } from "@spider/herdr/viewers/pi-loader";
 import { resolvePiPackageRoot } from "../../../subagents/src/pi-spawn.js";
 import { createInProcessRunTranscriptSource } from "../herdr/run-transcript.js";
@@ -11,6 +11,7 @@ import { installAgentsUI, type AgentsUIRegistration, type AgentsHostUi, type Run
 import { createAgentActions } from "./actions";
 import type { DecisionScreens } from "../decisions/screens";
 import { controlConfig } from "../control.js";
+import { sessionStateProject } from "../session-run-db.js";
 
 interface HostPi {
   registerShortcut(key: string, opts: { description?: string; handler: (ctx: unknown) => void }): void;
@@ -21,6 +22,7 @@ export interface MountOpts {
   db: Db;
   sessionId: string;
   cwd: string;
+  project?: ProjectInfo;
   registration?: AgentsUIRegistration;
   decisionDock?: Pick<DecisionScreens, "dockLinks" | "subscribe">;
   formatRunCost?: import("@spider/ui").RunCostFormatter;
@@ -46,7 +48,8 @@ export function mountAgentsUI(
 ): () => void {
   if (opts.admitted?.() === false) return () => {};
   const { db, sessionId, cwd } = opts;
-  const iconStyle = controlConfig("get", cwd, "ui.icons") === "nerd" ? "nerd" : "text";
+  const project = opts.project ? sessionStateProject(cwd, sessionId, opts.project) : cwd;
+  const iconStyle = controlConfig("get", project, "ui.icons") === "nerd" ? "nerd" : "text";
   const owner = { sessionId, cwd, generation: randomUUID() };
   let active = true;
   const isCurrent = () => active && opts.admitted?.() !== false;
@@ -62,9 +65,9 @@ export function mountAgentsUI(
   const dispose = installAgentsUI(pi, ctx, {
     db,
     sessionId,
-    showFooter: controlConfig("get", opts.cwd, "ui.footer") !== false,
+    showFooter: controlConfig("get", project, "ui.footer") !== false,
     iconStyle,
-    spiderGlyphs: controlConfig("get", opts.cwd, "ui.spiderGlyphs") === true,
+    spiderGlyphs: controlConfig("get", project, "ui.spiderGlyphs") === true,
     registration: opts.registration,
     decisionDock: opts.decisionDock,
     formatRunCost: opts.formatRunCost,

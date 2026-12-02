@@ -1,7 +1,7 @@
-import { getBinding, openGlobalReadOnly, openDbReadOnlyAt, repoRoot, paths, type Db } from "@spider/db-core";
+import { openGlobalReadOnly, openRepoReadOnly, type Db, type ProjectInfo } from "@spider/db-core";
 import { assembleSnapshotFromRecords, listActive, type SnapshotResult } from "@spider/memory";
-import { join } from "node:path";
-import { controlConfig } from "./control";
+import { resolveSessionRunProject } from "./session-run-db";
+import { controlConfig, globalConfigValue } from "./control";
 
 export interface InjectionSnapshot extends SnapshotResult {
   errors: { global?: string; repo?: string; config?: string };
@@ -12,19 +12,15 @@ const errorMessage = (e: unknown): string => e instanceof Error ? e.message : St
 
 /** The hook and doctor read the same files, with no migrations or registry writes.
  *  Each tier is independent: a broken file cannot hide another tier's active rows. */
-export function readInjectionSnapshot(cwd: string, sessionId?: string): InjectionSnapshot {
+export function readInjectionSnapshot(cwd: string, sessionId?: string, resolved?: ProjectInfo): InjectionSnapshot {
   const errors: InjectionSnapshot["errors"] = {};
-  let target = cwd;
+  let project = resolved;
   let globalDb: Db | undefined;
   let machineId: string | undefined;
   const active: Parameters<typeof assembleSnapshotFromRecords>[0] = {};
   try {
     globalDb = openGlobalReadOnly();
     if (globalDb) {
-      if (sessionId) {
-        try { target = getBinding(globalDb, sessionId) ?? cwd; }
-        catch { /* An older global DB may have memory but no session_bindings table. */ }
-      }
       if (globalDb.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'roam_meta'").get()) {
         machineId = (globalDb.prepare("SELECT machine_id FROM roam_meta WHERE id = 1").get() as { machine_id: string } | undefined)?.machine_id;
       }
@@ -38,7 +34,8 @@ export function readInjectionSnapshot(cwd: string, sessionId?: string): Injectio
 
   let repoDb: Db | undefined;
   try {
-    repoDb = openDbReadOnlyAt(join(repoRoot(target) ?? paths.projectRoot(target), "repo.db"));
+    project ??= resolveSessionRunProject(cwd, sessionId ?? "", "read-only");
+    repoDb = openRepoReadOnly(project);
     if (repoDb) active.repo = listActive(repoDb, "repo");
   } catch (e) {
     errors.repo = errorMessage(e);
@@ -48,7 +45,8 @@ export function readInjectionSnapshot(cwd: string, sessionId?: string): Injectio
 
   let cap: number | undefined;
   try {
-    const value = controlConfig("get", target, "memory.snapshotCharCap");
+    const value = project ? controlConfig("get", project, "memory.snapshotCharCap")
+      : globalConfigValue(cwd, "memory.snapshotCharCap").value;
     if (value !== undefined && value !== "unlimited") {
       const parsed = typeof value === "number" || typeof value === "string" && /^\d+(?:\.\d+)?$/.test(value.trim())
         ? Number(value) : NaN;

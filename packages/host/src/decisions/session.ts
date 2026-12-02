@@ -1,5 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { openProject, resolveProject } from "@spider/db-core";
+import { openProject, openRoamingCatalogReadOnly, resolveProject, type ProjectInfo } from "@spider/db-core";
+import { readLocalStorePlacement } from "@spider/db-core/roam/store-links";
 import { cwdOf, sessionIdOf } from "../session-context";
 import type { DecisionChange } from "./actions";
 import { openDecisionStore, type DecisionStore } from "./store";
@@ -63,8 +64,18 @@ export class DecisionSession {
   }
 }
 
-function openNativeStore(cwd: string, sessionId: string): OwnedStore {
-  const project = resolveProject(cwd, { explicitCwd: true });
+/** A local placement owns managed decisions. Ordinary decisions still use
+ * the native session directory rather than the memory binding. */
+export function resolveDecisionProject(cwd: string, sessionId: string, mode: "register" | "read-only" = "register"): ProjectInfo {
+  const catalog = openRoamingCatalogReadOnly();
+  let placed: boolean;
+  try { placed = !!catalog && readLocalStorePlacement(catalog, sessionId)?.kind === "linked"; }
+  finally { catalog?.close(); }
+  return resolveProject(cwd, { sessionId, explicitCwd: !placed, mode });
+}
+
+function openSessionStore(cwd: string, sessionId: string): OwnedStore {
+  const project = resolveDecisionProject(cwd, sessionId);
   const db = openProject(project.projectKey);
   return { store: openDecisionStore(db, sessionId), close: () => db.close() };
 }
@@ -88,7 +99,7 @@ export function registerDecisionSessions(
     const cwd = nativeDecisionCwd(ctx);
     if (!sessionId || !cwd) return;
     try {
-      const ownedStore = (ports.openStore ?? openNativeStore)(cwd, sessionId);
+      const ownedStore = (ports.openStore ?? openSessionStore)(cwd, sessionId);
       current = new DecisionSession(sessionId, ctx, ownedStore, ordinaryWorkAllowed, onAnswerSaved);
     } catch { /* Tool calls map database errors to the /doctor refusal. */ }
   });

@@ -1,11 +1,11 @@
-import { getBinding, openDbReadOnlyAt, openRoamingCatalogReadOnly, paths, resolveProject, openProject, type Db, type ProjectInfo } from "@spider/db-core";
+import { openProjectReadOnly, openRoamingCatalogReadOnly, resolveProject, openProject, type Db, type ProjectInfo } from "@spider/db-core";
 import { resolveSessionReplica } from "@spider/db-core/roam/catalog";
-import * as path from "node:path";
+import { readLocalStorePlacement } from "@spider/db-core/roam/store-links";
 
 export function openSessionHistoryDb(sessionCwd: string, sessionId: string): { db: Db; dbPath: string } {
   const global = openRoamingCatalogReadOnly();
   try {
-    if (global && global.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'roam_locations'").get()) {
+    if (global && readLocalStorePlacement(global, sessionId)?.kind !== "linked" && global.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'roam_locations'").get()) {
       const known = global.prepare("SELECT 1 FROM roam_locations WHERE session_id = ?").get(sessionId);
       if (known) {
         const replica = resolveSessionReplica(global, sessionId);
@@ -13,28 +13,50 @@ export function openSessionHistoryDb(sessionCwd: string, sessionId: string): { d
         return { db: replica.db, dbPath: replica.db.raw.name };
       }
     }
-    const cwd = global ? getBinding(global, sessionId) ?? sessionCwd : sessionCwd;
-    const dbPath = path.join(paths.projectRoot(cwd), "project.db");
-    const db = openDbReadOnlyAt(dbPath);
+    const project = resolveSessionRunProject(sessionCwd, sessionId, "read-only");
+    const db = openProjectReadOnly(project);
     if (!db) throw new Error("Session history database is unavailable");
-    return { db, dbPath };
+    return { db, dbPath: project.dbPath };
   } finally { global?.close(); }
 }
 
-/** Resolve a session-owned project without treating a child's cwd as an explicit override. */
-export function resolveSessionRunProject(sessionCwd: string, sessionId: string): ProjectInfo {
-  return resolveProject(sessionCwd, { sessionId, explicitCwd: false });
+/** Resolve a session-owned project; a child always uses its own explicit cwd. */
+export function resolveSessionRunProject(sessionCwd: string, sessionId: string, mode: "register" | "read-only" = "register"): ProjectInfo {
+  return resolveProject(sessionCwd, { sessionId, explicitCwd: process.env.PI_SUBAGENT_CHILD === "1", mode });
 }
 
-/** Open the session-owned runs DB, honoring session bindings rather than a child's explicit cwd. */
-export function openSessionRunDb(sessionCwd: string, sessionId: string, resolvedProject?: ProjectInfo | (() => ProjectInfo)): { db: Db; dbPath: string } {
-  let dbPath = path.join(path.resolve(sessionCwd), ".spider", "project.db");
+/** Local config and transcript files follow private placement, not a native memory binding. */
+export function sessionStateProject(sessionCwd: string, sessionId: string, resolved: ProjectInfo): ProjectInfo | string {
+  if (resolved.storage !== "private") return sessionCwd;
+  const catalog = openRoamingCatalogReadOnly();
+  try {
+    const placement = catalog && sessionId ? readLocalStorePlacement(catalog, sessionId) : undefined;
+    if (placement?.kind === "linked" && placement.worktreeKey === resolved.storeKeys?.worktree &&
+        placement.repoKey === resolved.storeKeys?.repo) return resolved;
+  } finally { catalog?.close(); }
+  try {
+    const unbound = resolveProject(sessionCwd, { explicitCwd: true, mode: "read-only" });
+    return unbound.storage === "private" ? resolved : sessionCwd;
+  } catch (error) {
+    if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) return sessionCwd;
+    throw error;
+  }
+}
+
+/** Open the runs DB for the resolved session project. */
+export function openSessionRunDb(sessionCwd: string, sessionId: string, resolvedProject?: ProjectInfo | (() => ProjectInfo)): { db: Db; dbPath: string; project: ProjectInfo } {
+  let dbPath: string | undefined;
   try {
     const project = typeof resolvedProject === "function" ? resolvedProject()
       : resolvedProject ?? resolveSessionRunProject(sessionCwd, sessionId);
     dbPath = project.dbPath;
-    return { db: openProject(project.projectKey), dbPath };
+    const db = openProject(project.projectKey);
+    if (db.raw.name !== dbPath) {
+      db.close();
+      throw new Error("Project database changed since session resolution");
+    }
+    return { db, dbPath, project };
   } catch (cause) {
-    throw new Error(`cannot open session run DB (${dbPath}): ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
+    throw new Error(`cannot open session run DB (${dbPath ?? sessionCwd}): ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
   }
 }

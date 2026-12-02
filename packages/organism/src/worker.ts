@@ -468,7 +468,7 @@ export class OrganismWorker {
       return { toStale: [], toArchived: [], skipped: [], consolidated: false, skipReason: state.paused ? "paused" : "interval" };
     }
     const skills = new SkillStore(db);
-    const result = runCuratorDecay(db, skills, ts, curator);
+    const result = runCuratorDecay(db, skills, ts, curator, this.#deps.project);
     const shouldConsolidate = opts?.consolidate ?? curator.consolidate;
     let consolidated = false;
     if (shouldConsolidate) {

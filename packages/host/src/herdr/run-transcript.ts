@@ -4,7 +4,7 @@ import { bus, getBinding, openGlobalReadOnly, paths, type Db } from '@spider/db-
 import { isRoamUuid } from '@spider/db-core/roam/codec';
 import { RunStore, type RunRow } from '../../../subagents/src/run-store.js';
 import { getChild } from '../../../subagents/src/coordinators.js';
-import { openSessionHistoryDb } from '../session-run-db.js';
+import { openSessionHistoryDb, resolveSessionRunProject, sessionStateProject } from '../session-run-db.js';
 import { createHash } from 'node:crypto';
 import { openSync, readSync, closeSync, existsSync, fstatSync, realpathSync, readdirSync, constants } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
@@ -177,12 +177,17 @@ function recordedTranscriptRoots(db: Db, sessionId: string, runId: RunId): Recor
     || basename(location.directory) !== runId || basename(dirname(location.directory)) !== 'subagent-sessions') throw error('unsafe-transcript-path');
   return { roots: [dirname(dirname(location.directory))] };
 }
+export function sessionTranscriptRoot(owner: Pick<RunTranscriptOwner, "cwd" | "sessionId">): string {
+  const project = resolveSessionRunProject(owner.cwd, owner.sessionId, "read-only");
+  return paths.scratch("project", sessionStateProject(owner.cwd, owner.sessionId, project));
+}
+
 /** Read an owned run in its parent Pi without a terminal, feed, or IPC endpoint. */
 export function createInProcessRunTranscriptSource(
   options: Omit<RunTranscriptSourceOptions<RunTranscriptOwner>, 'transcriptRoots'>,
 ): RunTranscriptSource {
   return createOwnedRunTranscriptSource({ ...options, pollMs: options.pollMs ?? 1000,
-    transcriptRoots: owner => [paths.scratch('project', owner.cwd)].filter(root => existsSync(root)),
+    transcriptRoots: owner => [sessionTranscriptRoot(owner)].filter(root => existsSync(root)),
   }, true);
 }
 

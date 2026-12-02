@@ -1,7 +1,7 @@
 // packages/host/src/control/migrate-cmd.ts
 import { existsSync, mkdirSync, copyFileSync, readdirSync, statSync, readFileSync, realpathSync } from "node:fs";
 import { join, basename, dirname } from "node:path";
-import { openDbAt, openDbReadOnlyAt, paths, repoRoot, projectRoot, SCHEMA_VERSION } from "@spider/db-core";
+import { openDbAt, openRepo, openRepoReadOnly, paths, resolveProject, SCHEMA_VERSION, type ProjectInfo } from "@spider/db-core";
 import type { Db } from "@spider/db-core";
 import DatabaseConstructor from "better-sqlite3";
 
@@ -9,6 +9,7 @@ export interface MigrateOptions {
   dryRun?: boolean;
   apply?: boolean;
   cwd: string;
+  project?: ProjectInfo;
 }
 
 export interface MigrateResult {
@@ -28,68 +29,28 @@ const REPO_TABLES = ["memory", "memory_fts", "skills", "curator_state"];
 const WORKTREE_TABLES = ["sessions", "sessions_fts", "content", "content_fts", "todos", "todos_fts", 
                          "runs", "run_events", "events", "vector_map", "embed_queue"];
 
-interface DbFile {
-  path: string;
-  worktreeRoot: string;
-  repoRoot?: string;
-}
+interface DbFile { path: string; project: ProjectInfo }
 
-/** Find all old-style project.db files that need migration */
-function findOldDbs(cwd: string): DbFile[] {
+/** Find native worktrees that share this Git common directory. */
+function findOldDbs(project: ProjectInfo): DbFile[] {
   const dbs: DbFile[] = [];
-  const wtRoot = dirname(projectRoot(cwd)); // projectRoot returns path/.spider, we need path
-  const rRoot = repoRoot(cwd);
-  
-  // Check the current worktree
-  const currentDb = join(wtRoot, ".spider", "project.db");
-  if (existsSync(currentDb)) {
-    dbs.push({ path: currentDb, worktreeRoot: wtRoot, repoRoot: rRoot });
+  const seen = new Set<string>();
+  const add = (candidate: ProjectInfo) => {
+    if (candidate.storage !== "native" || candidate.gitCommonDir !== project.gitCommonDir || seen.has(candidate.dbPath)) return;
+    seen.add(candidate.dbPath);
+    if (existsSync(candidate.dbPath)) dbs.push({ path: candidate.dbPath, project: candidate });
+  };
+  add(project);
+  const common = project.gitCommonDir;
+  if (!common) return dbs;
+  add(resolveProject(dirname(common), { mode: "read-only" }));
+  const worktrees = join(common, "worktrees");
+  if (existsSync(worktrees)) for (const entry of readdirSync(worktrees)) {
+    let cwd: string;
+    try { cwd = dirname(realpathSync(readFileSync(join(worktrees, entry, "gitdir"), "utf8").trim())); }
+    catch { continue; } // A stale Git worktree record does not name a local worktree.
+    add(resolveProject(cwd, { mode: "read-only" }));
   }
-  
-  // I2: For git repos, enumerate sibling worktrees
-  if (rRoot) {
-    const gitCommonDir = rRoot.replace(/\/spider$/, "");
-    const gitDir = join(dirname(gitCommonDir), ".git");
-    
-    // ALSO: Derive main worktree - if .git is a directory (not a file), this is main worktree
-    const mainWtRoot = realpathSync(dirname(gitCommonDir));
-    const wtRootReal = realpathSync(wtRoot);
-    
-    if (mainWtRoot !== wtRootReal) {
-      const mainDb = join(mainWtRoot, ".spider", "project.db");
-      if (existsSync(mainDb)) {
-        dbs.push({ path: mainDb, worktreeRoot: mainWtRoot, repoRoot: rRoot });
-      }
-    }
-    
-    // Enumerate linked worktrees
-    const worktreesPath = join(gitCommonDir, "worktrees");
-    if (existsSync(worktreesPath)) {
-      const entries = readdirSync(worktreesPath);
-      for (const entry of entries) {
-        const gitdirPath = join(worktreesPath, entry, "gitdir");
-        if (existsSync(gitdirPath)) {
-          try {
-            // Read the gitdir file to find the worktree root
-            // It contains something like "/path/to/worktree/.git"
-            const gitdirContent = readFileSync(gitdirPath, "utf-8").trim();
-            // Remove trailing /.git to get the worktree root
-            const siblingWtRoot = realpathSync(gitdirContent.replace(/\/\.git$/, ""));
-            
-            if (siblingWtRoot !== wtRootReal) {
-              const siblingDb = join(siblingWtRoot, ".spider", "project.db");
-              if (existsSync(siblingDb)) {
-                dbs.push({ path: siblingDb, worktreeRoot: siblingWtRoot, repoRoot: rRoot });
-              }
-            }
-          } catch (err) {
-            // Skip worktrees we can't read
-          }
-        }
-      }
-    }
-  }
-  
   return dbs;
 }
 
@@ -206,12 +167,8 @@ function migrateDb(dbFile: DbFile, dryRun: boolean): { moved: Record<string, num
   
   try {
     // Create repo DB if needed
-    if (dbFile.repoRoot) {
-      mkdirSync(dbFile.repoRoot, { recursive: true });
-      const repoDbPath = join(dbFile.repoRoot, "repo.db");
-      
-      // C2: Open with "repo" scope so it gets REPO_SCHEMA (includes memory_fts)
-      const repoDb = openDbAt(repoDbPath, "repo");
+    if (dbFile.project.gitCommonDir) {
+      const repoDb = openRepo(dbFile.project);
       
       try {
         // I5: Use transaction for atomicity
@@ -347,9 +304,11 @@ function migrateDb(dbFile: DbFile, dryRun: boolean): { moved: Record<string, num
 export function controlMigrate(opts: MigrateOptions): MigrateResult {
   const dryRun = opts.dryRun ?? !opts.apply;
   
-  const repoPath = join(repoRoot(opts.cwd) ?? projectRoot(opts.cwd), "repo.db");
+  const project = opts.project ?? resolveProject(opts.cwd, { mode: "read-only" });
+  if (project.storage === "private") return { dryRun, applied: false, message: "Legacy migration is not available for private stores" };
+  const repoPath = project.repoDbPath;
   const repoVersion = (): number | undefined => {
-    const db = openDbReadOnlyAt(repoPath);
+    const db = openRepoReadOnly(project);
     if (!db) return undefined;
     try { return Number(db.pragma("user_version")); } finally { db.close(); }
   };
@@ -359,7 +318,7 @@ export function controlMigrate(opts: MigrateOptions): MigrateResult {
   }
 
   // The legacy worktree-to-repo move and the repo schema upgrade are independent.
-  const dbFiles = findOldDbs(opts.cwd);
+  const dbFiles = findOldDbs(project);
   const needsMigration = dbFiles.filter(db => !isAlreadyMigrated(db.path));
   const needsRepoUpgrade = before !== undefined && before < SCHEMA_VERSION;
   if (needsMigration.length === 0 && !needsRepoUpgrade) {
@@ -394,7 +353,7 @@ export function controlMigrate(opts: MigrateOptions): MigrateResult {
   // openDbAt delegates to db-core's repo migration path. Do not create an
   // absent repo DB merely because control migrate was requested.
   if (!dryRun && needsRepoUpgrade && existsSync(repoPath)) {
-    const db = openDbAt(repoPath, "repo");
+    const db = openRepo(project);
     db.close();
   }
   const after = dryRun ? before : repoVersion();

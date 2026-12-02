@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from "vitest";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, statSync, symlinkSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { openDbAt, paths } from "@spider/db-core";
@@ -42,6 +42,41 @@ describe("applyConfigEdit round-trip", () => {
     const r = applyConfigEdit(dir, "ui.footer", "false");
     expect(r.ok).toBe(true);
     expect(controlConfig("get", dir, "ui.footer")).toBe(false);
+  });
+  it("writes native config at the original path with the default folder mode", () => {
+    const dir = fixture();
+    const reference = join(dir, "default-mode");
+    mkdirSync(reference);
+    const result = controlConfig("set", dir, "ui.footer", false);
+    expect(result.file).toBe(join(dir, ".spider", "config.json"));
+    expect(readFileSync(result.file, "utf8")).toBe('{\n  "ui.footer": false\n}');
+    expect(statSync(join(dir, ".spider")).mode & 0o777).toBe(statSync(reference).mode & 0o777);
+  });
+  it("creates a missing native cwd for a config write", () => {
+    const cwd = join(fixture(), "not-created-yet");
+    const result = controlConfig("set", cwd, "ui.footer", false);
+    expect(result.file).toBe(join(cwd, ".spider", "config.json"));
+    expect(JSON.parse(readFileSync(result.file, "utf8"))).toEqual({ "ui.footer": false });
+  });
+  it("creates a missing native cwd through an alias", () => {
+    const dir = fixture();
+    const alias = join(dir, "native-alias");
+    const target = join(dir, "native-target");
+    mkdirSync(target);
+    symlinkSync(target, alias, "dir");
+    const cwd = join(alias, "not-created-yet");
+    const result = controlConfig("set", cwd, "ui.footer", false);
+    expect(result.file).toBe(join(cwd, ".spider", "config.json"));
+    expect(JSON.parse(readFileSync(join(target, "not-created-yet", ".spider", "config.json"), "utf8"))).toEqual({ "ui.footer": false });
+  });
+  it("writes native config through an existing .spider symlink", () => {
+    const dir = fixture();
+    const target = join(dir, "shared-config");
+    mkdirSync(target);
+    symlinkSync(target, join(dir, ".spider"), "dir");
+    const result = controlConfig("set", dir, "ui.footer", false);
+    expect(result.file).toBe(join(dir, ".spider", "config.json"));
+    expect(JSON.parse(readFileSync(join(target, "config.json"), "utf8"))).toEqual({ "ui.footer": false });
   });
   it("rejects an out-of-range number without writing", () => {
     const dir = fixture();

@@ -1,5 +1,4 @@
-import { openDb, openDbReadOnly, openGlobalReadOnly, resolveProject, paths, type Db, type ProjectInfo } from "@spider/db-core";
-import { join } from "node:path";
+import { openDb, openDbReadOnly, openGlobalReadOnly, resolveProject, openRepo, openRepoReadOnly, openProject, openProjectReadOnly, type Db, type ProjectInfo } from "@spider/db-core";
 import {
   resolveEmbedder, drainEmbedQueue, abortableEmbeddingTask, hasEmbeddingWork,
   hasEmbeddingTable, repairStaleVectors, isEmbeddingBusy, onEmbedEnqueued, onEmbeddingDiagnostic,
@@ -8,10 +7,11 @@ import {
 import { emitLog } from "@spider/subagents";
 import { cwdOf, sessionIdOf } from "./session-context";
 
+const EMBEDDING_OPEN = { busyTimeoutMs: 250 };
 const runtimeErrors = { errors: 0, lastError: undefined as string | undefined, lastErrorAt: undefined as number | undefined, lastDrainAt: undefined as number | undefined };
 export function getEmbeddingRuntimeErrors(): Readonly<typeof runtimeErrors> { return { ...runtimeErrors }; }
 export function embeddingRepoPath(project: ProjectInfo): string {
-  return project.repoKey ? join(project.repoKey, "spider", "repo.db") : join(paths.projectRoot(project.projectKey), "repo.db");
+  return project.repoDbPath;
 }
 
 /** Storage maintenance is independent of organism learning. Only parents consume. */
@@ -60,7 +60,7 @@ export class HostEmbeddingRuntime {
     if (this.opts.admitted?.() === false || this.opts.enabled?.(this.#project!) === false) return;
     let snapshot: Db | undefined, writer: Db | undefined;
     try {
-      snapshot = openGlobalReadOnly();
+      snapshot = openGlobalReadOnly(EMBEDDING_OPEN);
       if (!snapshot || !hasEmbeddingTable(snapshot, "embed_queue") || !snapshot.prepare("SELECT 1 FROM embed_queue LIMIT 1").get()) return;
       const path = snapshot.raw.name; snapshot.close(); snapshot = undefined;
       writer = openDb(path, { fileMustExist: true, busyTimeoutMs: 250, checkpointOnClose: false });
@@ -101,7 +101,8 @@ export class HostEmbeddingRuntime {
     if (this.#stopped || this.#paused || !this.#project || this.opts.admitted?.() === false) return;
     let db: Db | undefined;
     try {
-      db = openDb(this.#project.dbPath, { fileMustExist: true, busyTimeoutMs: 250, checkpointOnClose: false });
+      db = this.#project.storeKeys ? openProject(this.#project.projectKey, EMBEDDING_OPEN)
+        : openDb(this.#project.dbPath, { fileMustExist: true, busyTimeoutMs: 250, checkpointOnClose: false });
       emitLog(db, { sessionId: this.#sessionId, summary: message, payload: { embedding: true } });
     } catch { /* doctor also retains the in-process state when logging is unavailable */ }
     finally { db?.close(); }
@@ -138,13 +139,17 @@ export class HostEmbeddingRuntime {
       const path = this.#paths[(offset + i) % this.#paths.length];
       let db: Db | undefined;
       try {
-        const snapshot = openDbReadOnly(path, { busyTimeoutMs: 250 });
+        const linked = this.#project?.storeKeys ? this.#project : undefined;
+        const repo = path === this.#project?.repoDbPath;
+        const snapshot = linked ? (repo ? openRepoReadOnly(linked, EMBEDDING_OPEN) : openProjectReadOnly(linked, EMBEDDING_OPEN))
+          : openDbReadOnly(path, EMBEDDING_OPEN);
         if (!snapshot) continue;
         let work: boolean;
         try { work = hasEmbeddingWork(snapshot, this.#missingScans); } finally { snapshot.close(); }
         if (!work || signal.aborted || this.opts.admitted?.() === false) continue;
         activity = true;
-        db = openDb(path, { fileMustExist: true, busyTimeoutMs: 250, checkpointOnClose: false });
+        db = linked ? (repo ? openRepo(linked, EMBEDDING_OPEN) : openProject(linked.projectKey, EMBEDDING_OPEN))
+          : openDb(path, { fileMustExist: true, busyTimeoutMs: 250, checkpointOnClose: false });
         const queued = hasEmbeddingTable(db, "embed_queue") && !!db.prepare("SELECT 1 FROM embed_queue WHERE COALESCE(tries, 0) < 5 LIMIT 1").get();
         let embedder: Embedder | null = null;
         if (queued && !inferred) {

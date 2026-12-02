@@ -1,4 +1,4 @@
-import { isThinkingLevel, thinkingFromModel, stripThinkingSuffix } from "@spider/db-core";
+import { isThinkingLevel, thinkingFromModel, stripThinkingSuffix, paths } from "@spider/db-core";
 export { thinkingFromModel, stripThinkingSuffix } from "@spider/db-core";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -410,6 +410,7 @@ export function buildChildSpawnSpec(input: BuildChildSpawnSpecInput): ChildSpawn
 	}
 	env[SUBAGENT_CHILD_ENV] = "1";
 	env[SPIDER_DB_PATH_ENV] = input.dbPath;
+	env.SPIDER_GLOBAL_ROOT = paths.globalRoot;
 	env[SPIDER_SESSION_ID_ENV] = input.sessionId;
 	env[SPIDER_TOP_SESSION_ID_ENV] = process.env[SUBAGENT_CHILD_ENV] === "1"
 		? process.env[SPIDER_TOP_SESSION_ID_ENV] || process.env[SPIDER_SESSION_ID_ENV] || input.sessionId

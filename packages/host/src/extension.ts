@@ -19,7 +19,7 @@ import { routeKillAction } from "./herdr/kill-job.js";
 import { publishDecisionNotification } from "./decisions/notifications";
 import { checkDecisionScope, DECISION_DB_UNAVAILABLE, DECISION_NO_UI, executeDecisionAction, isDecisionDatabaseError, presentDecisionArgs } from "./decisions/actions";
 import { registerDecisionScreens } from "./decisions/screens";
-import { hasDecisionUi, nativeDecisionCwd, registerDecisionSessions, type DecisionSessionPorts } from "./decisions/session";
+import { hasDecisionUi, nativeDecisionCwd, registerDecisionSessions, resolveDecisionProject, type DecisionSessionPorts } from "./decisions/session";
 import { DecisionDatabaseError, openDecisionStore } from "./decisions/store";
 import { installDecisionDelivery } from "./decisions/delivery";
 import { DEFAULT_STATUS_NUDGE_MINUTES, statusNudgeMinutes } from "./decisions/config";
@@ -51,6 +51,7 @@ import { backgroundWarning, registerWarningsCommand } from "./warnings/index.js"
 import { RETIRED_NOTIFY, dispatch, registerAction as registerGlobalAction, clearActions, type ActionHandler, type ActionCtx, type SpiderArgs } from "./dispatch";
 import { registerSlashCommands } from "./slash";
 import { removeLegacyTools } from "./legacy-removal";
+import { openApprovalSnapshot } from './herdr/memory-review';
 import { registerHooks } from "./hooks";
 import { registerCompaction, type CompactionStatusState } from "./compaction/index.js";
 import { registerCopyButtons, type CopyButtonsHost } from "./copy-buttons/index.js";
@@ -67,7 +68,7 @@ import { toToolResult, rethrowWithMessage, repairBlankToolResults } from "./resu
 import { registerStructuredTools, type AdapterTool } from "./structured-results";
 import { piSettingsDoctorLines } from "./pi-settings";
 import { processToolContent } from "./routing/safety";
-import { controlDoctor, controlConfig, embeddingDrainEnabled, controlMigrate, modelDefaultLayers, configValues, execEnforcement } from "./control";
+import { controlDoctor, controlConfig, embeddingDrainEnabled, controlMigrate, modelDefaultLayers, configValues, execEnforcement, type ConfigProject } from "./control";
 import { LOADED_BUILD, type LoadedBundle } from "./build-id";
 import { collectStats } from "./control/stats-cmd";
 import { setModelDefault, clearLocalModelDefault, listCatalog } from "./control/models-cmd";
@@ -77,7 +78,7 @@ import { registerRouting, DEFAULT_ROUTING_CONFIG, type RoutingConfig } from "./r
 import { ContentStore } from "@spider/context";
 import { enqueueEmbed } from "@spider/memory";
 import * as models from "@spider/models";
-import { resolveProject, getBinding, openGlobal, openGlobalReadOnly, openProject, openRepo, openDbAt, openDbReadOnlyAt, paths, SCHEMA_VERSION, type Db, type ProjectInfo } from "@spider/db-core";
+import { resolveProject, openGlobal, openGlobalReadOnly, openProject, openRepo, openRepoReadOnly, openProjectReadOnly, paths, SCHEMA_VERSION, type Db, type ProjectInfo } from "@spider/db-core";
 import {
   stageWrite, reviewedWrite, recall, listPending, approvePending, rejectPending, forgetMemory,
   activeCharTotal, listActive, getReadyEmbedder, resolveEmbedder, startEmbedderSession, stopEmbedder,
@@ -103,7 +104,7 @@ import { runUpstreamWatch, markReviewed, prepareManagedGuidance, registerSuperpo
 import { execFile } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import * as path from "node:path";
-import { openSessionHistoryDb, openSessionRunDb } from "./session-run-db";
+import { openSessionHistoryDb, openSessionRunDb, resolveSessionRunProject, sessionStateProject } from "./session-run-db";
 import { registerIntro } from "./intro/index.js";
 export { openSessionRunDb } from "./session-run-db";
 import { mountAgentsUI } from "./agents/mount";
@@ -156,7 +157,7 @@ const routingSetupErrors = new WeakMap<object, { message: string }>();
 
 /** DEFAULT_ROUTING_CONFIG merged with any overrides stored under routing.* keys.
  *  Best-effort: never throws; on any doubt returns a fresh default clone. */
-function readRoutingConfig(cwd: string): RoutingConfig {
+function readRoutingConfig(cwd: ConfigProject): RoutingConfig {
   const cfg: RoutingConfig = { ...DEFAULT_ROUTING_CONFIG };
   try {
     const tracking = controlConfig("get", cwd, "routing.tracking");
@@ -434,15 +435,16 @@ function renderUpstreamReport(report: {
   return lines.join("\n");
 }
 
-type DoctorActionCtx = Omit<ActionCtx, "repoDb"> & { repoDb?: Db };
+type DoctorActionCtx = Omit<ActionCtx, "db" | "globalDb" | "repoDb"> & { db?: Db; globalDb?: Db; repoDb?: Db };
 
 async function handleControl(args: SpiderArgs, ctx?: DoctorActionCtx, doctorSnapshot?: InjectionSnapshot, doctorSessionId?: string, usageService?: ReturnType<typeof registerUsage>, doctorPi?: PiToolAPI): Promise<unknown> {
   const command = String(args.command ?? "");
   const cwd = String(args.cwd ?? ctx?.cwd ?? process.cwd());
-  const fullCtx: ActionCtx | undefined = ctx?.repoDb ? { ...ctx, repoDb: ctx.repoDb } : undefined;
+  const fullCtx: ActionCtx | undefined = ctx?.repoDb && ctx.db && ctx.globalDb ? { ...ctx, db: ctx.db, globalDb: ctx.globalDb, repoDb: ctx.repoDb } : undefined;
+  const configProject = ctx?.project ?? cwd;
   switch (command) {
     case "doctor": {
-      const report = controlDoctor(cwd, ctx?.sessionId ?? doctorSessionId, loadedBundle, await (usageService ?? (ctx ? usageServices.get(ctx.pi as object) : undefined))?.doctor());
+      const report = controlDoctor(cwd, ctx?.sessionId ?? doctorSessionId, loadedBundle, await (usageService ?? (ctx ? usageServices.get(ctx.pi as object) : undefined))?.doctor(), ctx?.project);
       report.lines.push(...piSettingsDoctorLines((ctx?.pi ?? doctorPi) as ExtensionAPI, ctx?.parentModel));
       const shim = staleShims.get((ctx?.pi ?? doctorPi) as object);
       if (shim) report.lines.push(`- ${shim.notice}`);
@@ -457,7 +459,7 @@ async function handleControl(args: SpiderArgs, ctx?: DoctorActionCtx, doctorSnap
         if (process.env.PI_SUBAGENT_CHILD === "1") {
           report.lines.push("- organism: disabled in subagent sessions");
         } else try {
-          const enabled = readOrganismConfig(controlConfig("get", ctx.project.realPath)).enabled;
+          const enabled = readOrganismConfig(controlConfig("get", ctx.project)).enabled;
           // Read EXISTING runtime state directly — never create a replacement
           // runtime just to inspect a registration/setup failure.
           const runtime = organismRuntimes.get(ctx.pi as object);
@@ -468,7 +470,7 @@ async function handleControl(args: SpiderArgs, ctx?: DoctorActionCtx, doctorSnap
           const memLast = (() => {
             try {
               if (!ctx.sessionId) throw new Error("Organism needs an active pi session.");
-              return runtime?.peekLastDrain(ctx.sessionId, ctx.project.projectKey);
+              return runtime?.peekLastDrain(ctx.sessionId, ctx.project);
             } catch (e) {
               // Runtime resolution (e.g. no active session id) must not swallow the
               // remaining independent fallbacks below (P12/F2) — only THIS call is isolated.
@@ -481,10 +483,10 @@ async function handleControl(args: SpiderArgs, ctx?: DoctorActionCtx, doctorSnap
               return undefined as DrainReport | undefined;
             }
           })();
-          const sessionLast = memLast ?? readLastDrainReport(ctx.db, ctx.sessionId);
+          const sessionLast = memLast ?? (ctx.db && readLastDrainReport(ctx.db, ctx.sessionId));
           const inMemorySetupFailure = sessionLast ? undefined : runtime?.getSetupFailure(ctx.sessionId);
           const current = sessionLast ?? inMemorySetupFailure;
-          const worktreeLast = current ? undefined : readLastDrainReportForWorktree(ctx.db);
+          const worktreeLast = current || !ctx.db ? undefined : readLastDrainReportForWorktree(ctx.db);
           const last = current ?? worktreeLast;
           const stale = current === undefined && worktreeLast !== undefined;
           const state = enabled
@@ -566,12 +568,12 @@ async function handleControl(args: SpiderArgs, ctx?: DoctorActionCtx, doctorSnap
         if (!args.key) return { error: `control config ${op}: key required` };
         const scope = args.scope === "global" ? "global" : "local";
         const r = op === "unset"
-          ? applyConfigUnset(cwd, String(args.key), scope)
-          : applyConfigEdit(cwd, String(args.key), String(args.value), scope);
+          ? applyConfigUnset(configProject, String(args.key), scope)
+          : applyConfigEdit(configProject, String(args.key), String(args.value), scope);
         if (r.ok) (usageService ?? (ctx ? usageServices.get(ctx.pi as object) : undefined))?.reload();
         return { details: r };
       }
-      const { config, sources, errors } = configValues(cwd);
+      const { config, sources, errors } = configValues(configProject);
       if (args.key) return { details: { key: args.key, value: config[String(args.key)], source: sources[String(args.key)] ?? "unset", errors } };
       return { details: { config, sources, errors } };
     }
@@ -617,7 +619,7 @@ async function handleControl(args: SpiderArgs, ctx?: DoctorActionCtx, doctorSnap
     }
     case "migrate": {
       const apply = Boolean(args.apply);
-      const result = controlMigrate({ apply, dryRun: !apply, cwd });
+      const result = controlMigrate({ apply, dryRun: !apply, cwd, project: ctx?.project });
       return { details: result };
     }
     case "skill": {
@@ -643,21 +645,21 @@ async function handleControl(args: SpiderArgs, ctx?: DoctorActionCtx, doctorSnap
     case "models": {
       if (!ctx) return { error: "control models requires an action context" };
       if (args.op === "set") {
-        const r = setModelDefault(cwd, String(args.key ?? ""), String(args.value ?? ""), listCatalog(ctx.modelRegistry));
+        const r = setModelDefault(configProject, String(args.key ?? ""), String(args.value ?? ""), listCatalog(ctx.modelRegistry));
         return { details: { ...r, role: args.key, ref: args.value } };
       }
       if (args.op === "clear") {
-        const r = clearLocalModelDefault(cwd, String(args.key ?? ""));
+        const r = clearLocalModelDefault(configProject, String(args.key ?? ""));
         return { details: { ...r, role: args.key } };
       }
-      const { defaults, sources, global, local, errors } = modelDefaultLayers(cwd);
+      const { defaults, sources, global, local, errors } = modelDefaultLayers(configProject);
       const catalog = listCatalog(ctx.modelRegistry);
       const effective = models.resolveRoleDefaults(catalog, defaults);
       const origins = Object.fromEntries(Object.keys(effective).map(role => [role, sources[role] ?? "default"]));
       return { details: { catalog, defaults: effective, sources: origins, global, local, errors } };
     }
     case "upstream-watch": {
-      if (!ctx) return { error: "control upstream-watch requires an action context" };
+      if (!fullCtx) return { error: "control upstream-watch requires an action context" };
       const git = (
         repo: string,
         gitArgs: string[],
@@ -685,7 +687,7 @@ async function handleControl(args: SpiderArgs, ctx?: DoctorActionCtx, doctorSnap
         const [pkg, ref] = parts;
         if (!pkg || !ref || parts.length !== 2) return { error: "control upstream-watch --mark needs <package> <ref>" };
         try {
-          const sha = await markReviewed(ctx.globalDb, pkg, ref, { git, mirrorRoot });
+          const sha = await markReviewed(fullCtx.globalDb, pkg, ref, { git, mirrorRoot });
           return {
             display: `upstream-watch: marked ${pkg} reviewed @ ${sha}`,
             details: { ok: true, marked: { package: pkg, ref, sha } },
@@ -694,8 +696,8 @@ async function handleControl(args: SpiderArgs, ctx?: DoctorActionCtx, doctorSnap
           return { error: error instanceof Error ? error.message : String(error) };
         }
       }
-      const upstreamRepos = (ctx.pi as { [UPSTREAM_REPOS_FOR_TESTS]?: Record<string, string> })[UPSTREAM_REPOS_FOR_TESTS];
-      const report = await runUpstreamWatch(ctx.globalDb, ctx.db, ctx.sessionId, {
+      const upstreamRepos = (fullCtx.pi as { [UPSTREAM_REPOS_FOR_TESTS]?: Record<string, string> })[UPSTREAM_REPOS_FOR_TESTS];
+      const report = await runUpstreamWatch(fullCtx.globalDb, fullCtx.db, fullCtx.sessionId, {
         git,
         mirrorRoot,
         upstreamRepos,
@@ -704,14 +706,14 @@ async function handleControl(args: SpiderArgs, ctx?: DoctorActionCtx, doctorSnap
       return { display: renderUpstreamReport(report), details: report };
     }
     case "bind": {
-      if (!ctx) return { error: "control bind requires an action context" };
+      if (!ctx?.globalDb) return { error: "control bind requires an action context" };
       const bindPath = args.path ? String(args.path) : cwd;
       const { controlBind } = await import("./control-bind");
       const result = controlBind(ctx.globalDb, ctx.sessionId, bindPath);
       return { details: result };
     }
     case "unbind": {
-      if (!ctx) return { error: "control unbind requires an action context" };
+      if (!ctx?.globalDb) return { error: "control unbind requires an action context" };
       const { controlUnbind } = await import("./control-bind");
       const result = controlUnbind(ctx.globalDb, ctx.sessionId);
       return { details: result };
@@ -785,7 +787,9 @@ export function buildActionCtx(
   const rawCwd = String((args as { cwd?: unknown }).cwd ?? ctxCwd ?? process.cwd());
   // If args.cwd is provided, it's an explicit user-specified path; otherwise honor bindings
   const explicitCwd = !!(args as { cwd?: unknown }).cwd;
-  const project = resolveProject(rawCwd, { sessionId, explicitCwd });
+  const mode = readOnlyRepo ? "read-only" : "register";
+  const project = args.action === "ask" || args.action === "status" ? resolveDecisionProject(rawCwd, sessionId, mode)
+    : resolveProject(rawCwd, { sessionId, explicitCwd: explicitCwd || process.env.PI_SUBAGENT_CHILD === "1", mode });
   // resolveProject may have selected a different worktree than rawCwd (a session binding
   // pointing at another tree entirely). An explicit args.cwd is always honored verbatim.
   // Otherwise: if rawCwd is still inside the selected WORKTREE (including nested
@@ -804,10 +808,10 @@ export function buildActionCtx(
   // chdir into that subdirectory — if rawCwd is anywhere inside project.projectKey,
   // including the tree's own root, rawCwd wins verbatim and the bound subdirectory is
   // only adopted when execution is actually moving to a DIFFERENT tree.
-  const cwd = explicitCwd || isPathInside(project.projectKey, safeRealpath(rawCwd))
+  const cwd = explicitCwd || project.storage === "private" || isPathInside(project.worktreeRoot, safeRealpath(rawCwd))
     ? rawCwd
     : project.realPath;
-  const settings = configValues(cwd);
+  const settings = configValues(project);
   const configuredExtensions = settings.config["subagents.extensions"];
   const extensionsFile = settings.globalFile;
   const validExtensions = isAbsolutePathList(configuredExtensions);
@@ -822,6 +826,14 @@ export function buildActionCtx(
   const runRecordAction = args.action === "run" || args.action === "kill" || args.action === "message";
   // With no explicit override, this resolution also identifies the session-owned DB.
   const sessionRun = runRecordAction ? openSessionRunDb(ctxCwd ?? process.cwd(), sessionId, !explicitCwd ? project : undefined) : undefined;
+  let runScratchProject: ProjectInfo | string | undefined;
+  if (args.action === "run" && sessionRun) {
+    try {
+      const state = sessionStateProject(ctxCwd ?? process.cwd(), sessionId, sessionRun.project);
+      runScratchProject = typeof state !== "string" && state.storage === "private" ? state
+        : explicitCwd && project.storage === "private" ? project : cwd;
+    } catch (error) { sessionRun.db.close(); throw error; }
+  }
   // Tag failures from actual DB opens, not from resolving the cwd or loading config.
   const decisionDbs: Db[] | undefined = args.action === "ask" || args.action === "status" ? [] : undefined;
   function open<T extends Db | undefined>(fn: () => T): T {
@@ -837,18 +849,8 @@ export function buildActionCtx(
       throw new DecisionDatabaseError(DECISION_DB_UNAVAILABLE, { cause: error });
     }
   }
-  const worktreeDb = sessionRun?.db ?? open(() => openProject(project.projectKey));
-  // For git repos: open the repo DB
-  // For non-git dirs: create a repo-schema DB at worktree root (memory tables live in repo tier)
-  // IMPORTANT 6: Use paths.projectRoot to get <root>/.spider (dotted dir)
-  const repoPath = project.repoKey
-    ? path.join(project.repoKey, "spider", "repo.db")
-    : path.join(paths.projectRoot(project.projectKey), "repo.db");
-  // Reporting on a repo must never create or migrate its DB. Other actions still
-  // use the writable, migrated connection they require.
-  const repoDb = open(() => readOnlyRepo
-    ? openDbReadOnlyAt(repoPath)
-    : project.repoKey ? openRepo(project.repoKey) : openDbAt(repoPath, "repo"));
+  const worktreeDb = sessionRun?.db ?? open(() => readOnlyRepo ? openProjectReadOnly(project) : openProject(project.projectKey));
+  const repoDb = open(() => readOnlyRepo ? openRepoReadOnly(project) : openRepo(project));
   // Resolved once per dispatch so packages/subagents/src/actions/run.ts (which cannot
   // import @spider/host to read config itself) can apply the models.defaults[<role>]
   // precedence without ever touching the config file directly.
@@ -858,7 +860,7 @@ export function buildActionCtx(
   if (args.action === "run" && configuredChildMode !== "rpc" && configuredChildMode !== "print") throw new Error("subagents.childMode must be rpc or print");
   const childMode = configuredChildMode === "print" ? "print" : "rpc";
   const accounting = usageRuntimes.get(pi);
-  return { formatRunCost: makeRunCostFormatter(() => usageServices.get(pi)?.snapshot()), usage: accounting?.factory(sessionId), reportUsage: accounting ? (db, run) => accounting.reportRun(db, run) : undefined, db: worktreeDb, runDbPath: sessionRun?.dbPath, repoDb, globalDb: open(openGlobal), project, sessionId, cwd, injectionCwd: ctxCwd ?? rawCwd, pi, models, onPartial, modelRegistry, modelDefaults, signal, parentModel, childMode, reviewerExcludeTools, subagentOnlyExtensions };
+  return { formatRunCost: makeRunCostFormatter(() => usageServices.get(pi)?.snapshot()), usage: accounting?.factory(sessionId), reportUsage: accounting ? (db, run) => accounting.reportRun(db, run) : undefined, db: worktreeDb, runDbPath: sessionRun?.dbPath, runProject: sessionRun?.project, runScratchProject, repoDb, globalDb: open(() => readOnlyRepo ? openGlobalReadOnly() : openGlobal()), project, sessionId, cwd, injectionCwd: ctxCwd ?? rawCwd, pi, models, onPartial, modelRegistry, modelDefaults, signal, parentModel, childMode, reviewerExcludeTools, subagentOnlyExtensions };
 }
 
 async function dispatchWithDoctorSnapshot(
@@ -927,9 +929,8 @@ async function dispatchWithDoctorSnapshot(
     try {
       return runSessionSearch(params, global, () => {
         const sessionId = sessionIdOf(ctx), cwd = String(params.cwd ?? cwdOf(ctx) ?? process.cwd());
-        const hasBindings = global?.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_bindings'").get();
-        const bound = !params.cwd && sessionId && hasBindings ? getBinding(global!, sessionId) : undefined;
-        worktree = openDbReadOnlyAt(path.join(paths.projectRoot(bound || cwd), "project.db"));
+        const project = resolveProject(cwd, { sessionId, explicitCwd: params.cwd !== undefined, mode: "read-only" });
+        worktree = openProjectReadOnly(project);
         return worktree;
       });
     } finally { worktree?.close(); global?.close(); }
@@ -946,24 +947,24 @@ async function dispatchWithDoctorSnapshot(
     } finally { global?.close(); }
   }
   const injectionSnapshot = params.action === "control" && params.command === "doctor"
-    ? readInjectionSnapshot(cwdOf(ctx) ?? String(params.cwd ?? process.cwd()), sessionId) : undefined;
+    ? readInjectionSnapshot(String(params.cwd ?? cwdOf(ctx) ?? process.cwd()), params.cwd === undefined ? sessionId : undefined) : undefined;
   try {
     if (injectionSnapshot) {
       const actionCtx = buildActionCtx(pi, params, sessionId, cwdOf(ctx), onPartial,
         (ctx as { modelRegistry?: unknown })?.modelRegistry, signal, parentModelOf(ctx), true);
-      if (!params.cwd) onSessionProject?.(actionCtx.project);
       actionCtx.injectionSnapshot = injectionSnapshot;
       // An older schema can still be inspected, but a corrupt file must retain
       // the existing action-context fallback rather than hiding the open error.
-      if (injectionSnapshot.errors.repo && actionCtx.repoDb) actionCtx.repoDb.pragma("user_version");
-      return await handleControl(params, actionCtx);
+      try {
+        if (injectionSnapshot.errors.repo && actionCtx.repoDb) actionCtx.repoDb.pragma("user_version");
+        return await handleControl(params, actionCtx);
+      } finally { for (const db of [actionCtx.db, actionCtx.repoDb, actionCtx.globalDb]) db?.close(); }
     }
     if (params.action === "control" && params.command === "migrate") {
-      // A dry-run must not migrate the repo as a side effect of context creation.
-      const actionCtx = buildActionCtx(pi, params, sessionId, cwdOf(ctx), onPartial,
-        (ctx as { modelRegistry?: unknown })?.modelRegistry, signal, parentModelOf(ctx), true);
-      if (!params.cwd) onSessionProject?.(actionCtx.project);
-      return await handleControl(params, actionCtx);
+      const cwd = String(params.cwd ?? cwdOf(ctx) ?? process.cwd());
+      const project = resolveProject(cwd, { sessionId, explicitCwd: params.cwd !== undefined, mode: "read-only" });
+      const apply = Boolean(params.apply);
+      return { details: controlMigrate({ apply, cwd, project }) };
     }
     const actionCtx = {
       ...buildActionCtx(pi, params, sessionId, cwdOf(ctx), onPartial,
@@ -1136,20 +1137,19 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     catch { return "text" as const; } // A config read failure must not break TUI rendering.
   };
   let currentSessionId = "";
-  const embeddings = new HostEmbeddingRuntime(() => currentContext, resolveEmbedder, { admitted: ordinaryWorkAllowed, enabled: project => embeddingDrainEnabled(path.dirname(project.dbPath)) });
+  const embeddings = new HostEmbeddingRuntime(() => currentContext, resolveEmbedder, { admitted: ordinaryWorkAllowed, enabled: project => embeddingDrainEnabled(project.stateRoot) });
   // Fence embedding writes before later shutdown hooks await other background work.
   pi.on("session_shutdown", async () => {
     try { await embeddings.stop(); }
     finally { intercomSessionNames?.dispose(); }
   });
   const routingDbs = new Map<string, Db>();
-  const routingProject = () => resolveProject(cwdOf(currentContext) ?? process.cwd(), {
-    sessionId: sessionIdOf(currentContext) || undefined, explicitCwd: false,
-  });
+  const routingProject = (mode: "register" | "read-only" = "read-only") =>
+    resolveSessionRunProject(cwdOf(currentContext) ?? process.cwd(), sessionIdOf(currentContext), mode);
   const routingDb = () => {
-    const project = routingProject();
-    let db = routingDbs.get(project.projectKey);
-    if (!db) { db = openProject(project.projectKey); routingDbs.set(project.projectKey, db); }
+    const project = routingProject("register");
+    let db = routingDbs.get(project.dbPath);
+    if (!db) { db = openProject(project.projectKey); routingDbs.set(project.dbPath, db); }
     return db;
   };
   // control is owned by the host from Phase 0; ctx is threaded for memory routing.
@@ -1200,11 +1200,11 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     if (typeof args.justification !== "string" || !args.justification.trim()) {
       return { error: "justification required: say why the fact is durable after this task, how it helps other agents, and why the chosen scope is right (global in every repo, otherwise repo)" };
     }
-    const enabled = controlConfig("get", ctx.cwd, "memory.reviewer.enabled") !== false;
-    const model = controlConfig("get", ctx.cwd, "memory.reviewer.model");
-    const timeoutMs = controlConfig("get", ctx.cwd, "memory.reviewer.timeoutMs");
+    const enabled = controlConfig("get", ctx.project, "memory.reviewer.enabled") !== false;
+    const model = controlConfig("get", ctx.project, "memory.reviewer.model");
+    const timeoutMs = controlConfig("get", ctx.project, "memory.reviewer.timeoutMs");
     const thinkingDiagnostics: import("@spider/db-core").ThinkingResolution[] = [];
-    const recordThinking = reviewerThinkingDiagnostic(ctx.cwd, "memory", String(model));
+    const recordThinking = reviewerThinkingDiagnostic(ctx.project.realPath, "memory", String(model));
     const r = await reviewedWrite({ repo: ctx.repoDb, global: ctx.globalDb }, scope, {
       category: args.category as any,
       content: args.content as string,
@@ -1212,12 +1212,12 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       source: args.auto ? "auto" : "user",
     }, args.justification, {
       supersedes: args.supersedes as string[] | undefined,
-      reviewer: enabled ? modelReviewer(typeof model === "string" ? model : "github-copilot/gpt-6-luna", ctx.modelRegistry, controlConfig("get", ctx.cwd, "memory.reviewer.thinking") as import("@spider/db-core").ThinkingLevel, info => { thinkingDiagnostics.push(info); recordThinking(info); }, ctx.usage) : undefined,
+      reviewer: enabled ? modelReviewer(typeof model === "string" ? model : "github-copilot/gpt-6-luna", ctx.modelRegistry, controlConfig("get", ctx.project, "memory.reviewer.thinking") as import("@spider/db-core").ThinkingLevel, info => { thinkingDiagnostics.push(info); recordThinking(info); }, ctx.usage) : undefined,
       skipReason: "reviewer disabled",
       timeoutMs: timeoutMs as number,
       signal: ctx.signal,
       repoAvailable: Boolean(ctx.project.repoKey),
-      onReviewError: (error, raw) => persistReviewError(ctx.cwd, "memory", error, raw),
+      onReviewError: (error, raw) => persistReviewError(ctx.project.realPath, "memory", error, raw),
     });
     // Carry the saved content/category/scope on BOTH the rendered panel and the serialized
     // details payload, so a programmatic caller gets back what was actually remembered.
@@ -1290,7 +1290,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     }
     if (process.env.PI_SUBAGENT_CHILD === "1" || args.op === "add") {
       return skillAction({ db: ctx.repoDb, project: ctx.project,
-        skillReview: skillReviewOptions(ctx.cwd, ctx.modelRegistry, ctx.signal, piLoadedSkills(ctx.pi), ctx.usage) }, args as SkillActionArgs);
+        skillReview: skillReviewOptions(ctx.project, ctx.modelRegistry, ctx.signal, piLoadedSkills(ctx.pi), ctx.usage) }, args as SkillActionArgs);
     }
     return skillAction(buildOrganismDeps(ctx), args as SkillActionArgs);
   });
@@ -1494,7 +1494,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
         return (r as { details?: unknown } | undefined)?.details === null ? { ...result, details: null } : result;
       }
       const sessionId = sessionIdOf(ctx);
-      if (action !== "loop" && action !== "schedule" && sessionId && process.env.PI_SUBAGENT_CHILD !== "1") {
+      if (action !== "loop" && action !== "schedule" && !(action === "control" && ["doctor", "migrate"].includes(String(args.command))) && sessionId && process.env.PI_SUBAGENT_CHILD !== "1") {
         try {
           const { db } = openSessionRunDb(cwdOf(ctx) ?? process.cwd(), sessionId,
             sessionProject && existsSync(sessionProject.projectKey) ? sessionProject : undefined);
@@ -1604,9 +1604,10 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       if (!ordinaryWorkAllowed() || !ctx?.hasUI || typeof ctx.ui?.setWidget !== "function" || process.env.PI_SUBAGENT_CHILD === "1") return undefined;
       const cwd = cwdOf(ctx) ?? process.cwd();
       const sessionId = sessionIdOf(ctx) || currentSessionId;
-      const { db } = openSessionRunDb(cwd, sessionId);
+      const { db, project } = openSessionRunDb(cwd, sessionId);
       disposeAgentsUI = mountAgentsUI(pi as any, ctx as any, {
         db,
+        project,
         sessionId,
         cwd,
         registration: agentsUI,
@@ -1658,8 +1659,8 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     registerRouting(pi as any, {
       get db() { return routingDb(); },
       getSessionId: () => sessionIdOf(currentContext) || currentSessionId,
-      getCwd: () => routingProject().realPath,
-      get config() { return readRoutingConfig(routingProject().realPath); },
+      getCwd: () => { const project = routingProject(); return project.storage === "private" ? project.cwd : project.realPath; },
+      get config() { return readRoutingConfig(routingProject()); },
       indexLargeOutput: (text, source) => makeIndexer(routingDb())(text, source),
       admitted: ordinaryWorkAllowed,
     });
@@ -1718,7 +1719,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
           },
           subscribe: listener => decisions.active()?.subscribe(listener) ?? (() => {}),
         },
-        openApprovalDbs: owner => { const project = resolveProject(owner.cwd); return { global: openGlobal(), repo: project.repoKey ? { db: openRepo(project.repoKey), repoKey: project.repoKey } : null }; },
+        openApprovalDbs: openApprovalSnapshot,
         scheduler: sessionSchedulers.get(pi)!,
         readUsage: async (now, owner) => {
           const budget = controlConfig("get", cwdOf(currentContext) ?? process.cwd(), "usage.monthlyBudget") as number | undefined;

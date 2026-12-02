@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
+import { join } from "node:path";
 import { runExec, runExecFile, runBatch, trimChunksToBudget, makeStreamer, isExecError } from "../actions/exec";
 
 const ctx = { cwd: process.cwd() };
@@ -137,6 +138,23 @@ describe("exec actions", () => {
     } as any, ctx);
     expect(r.text).toMatch(/truncated/i);
     expect(r.text).toMatch(/file|scratch/i);
+  });
+
+  it("names the native scratch folder in truncated results and partials", async () => {
+    const expected = join(process.cwd(), ".spider", "scratch");
+    const code = "process.stdout.write('x'.repeat(12000))";
+    const partials: string[] = [];
+    const context = { ...ctx, onPartial: (text: string) => partials.push(text) };
+    const results = [
+      await runExec({ language: "javascript", code }, context),
+      await runExecFile({ path: "package.json", language: "javascript", code }, context),
+      await runBatch({ commands: [{ language: "javascript", code }] }, context),
+    ];
+    for (const result of results) {
+      expect(result.text.includes(expected)).toBe(true);
+      expect(Buffer.byteLength(result.text)).toBeLessThanOrEqual(10_000);
+    }
+    expect(partials.some(text => text.includes(expected))).toBe(true);
   });
 
   it("leaves output under the cap completely untouched", async () => {

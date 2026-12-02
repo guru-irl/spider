@@ -16,9 +16,11 @@ export interface SpiderArgs { action: SpiderAction; [k: string]: unknown; }
 export interface ActionCtx {
   db: Db;                    // run/kill/message: session worktree DB; other actions: cwd project DB
   runDbPath?: string;        // session runs DB file passed to children; may differ from project.dbPath when run has an explicit cwd
+  runProject?: ProjectInfo;  // resolved session run DB project
+  runScratchProject?: ProjectInfo | string; // child transcript storage, independent of a native binding
   repoDb: Db;                // repo DB (openRepo, resolved for repo_key) — memory, skills, curator_state
   globalDb: Db;              // global DB (registry, message_mirror, model_stats, insights)
-  project: ProjectInfo;      // { projectKey, realPath, gitCommonDir?, repoKey?, dbPath, name? }
+  project: ProjectInfo;      // effective context, independent of the run owner
   sessionId: string;         // pi native session id, verbatim
   toolCallId?: string;       // pi's call identity, never supplied as a tool parameter
   decisionAccess?: DecisionAccess; // Native session only, never resolved from tool scope.

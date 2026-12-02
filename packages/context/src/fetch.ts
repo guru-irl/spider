@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import type { Stats } from "node:fs";
 import { join, resolve } from "node:path";
-import { paths } from "@spider/db-core";
+import { paths, type ProjectInfo } from "@spider/db-core";
 import { privateBatchDirectory } from "@spider/db-core/roam/codec";
 
 export function composeFetchCacheKey(source: string | undefined, url: string): string {
@@ -150,9 +150,9 @@ export interface FetchResult {
 export async function fetchAndConvert(
   url: string,
   source?: string,
-  opts?: { cwd?: string; ttl?: number; force?: boolean },
+  opts?: { cwd?: string; project?: ProjectInfo; ttl?: number; force?: boolean },
 ): Promise<FetchResult> {
-  const project = resolve(paths.projectRoot(opts?.cwd ?? process.cwd()));
+  const project = resolve(opts?.project?.stateRoot ?? paths.projectRoot(opts?.cwd ?? process.cwd()));
   const projectKey = createHash("sha256").update(project).digest("hex");
   const { root, cacheDir } = prepareCacheDirectories(paths.globalRoot, projectKey);
   const key = composeFetchCacheKey(source, url);

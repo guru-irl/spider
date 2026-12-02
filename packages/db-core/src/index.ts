@@ -7,12 +7,12 @@ export type { Scope } from "./paths";
 export { migrate, SCHEMA_VERSION } from "./migrate";
 export { validateRoamLayout, repairTodoSequenceIndex } from "./roam/layout";
 export { readRoamMachineRole, writeRoamMachineRole, type RoamMachineRoleRecord } from "./roam/machine-role";
-export { readStoreLink, verifyStoreLink, linkVerifiedStore, associateFolder, readFolderAssociation } from "./roam/store-links";
+export { privateStateAnchor, readStoreLink, verifyStoreLink, linkVerifiedStore, associateFolder, readFolderAssociation } from "./roam/store-links";
 export type { StoreLink, FolderAssociation } from "./roam/store-links";
 export { sanitizeQuery, sanitizeTrigramQuery, STOPWORDS } from "./fts-query";
 export { GLOBAL_SCHEMA, REPO_SCHEMA, WORKTREE_SCHEMA } from "./schema";
 export {
-  resolveProject, registerProject, openGlobal, openGlobalReadOnly, openRoamingCatalogReadOnly, openProject, openRepo, openRepoReadOnly, openDbAt, openDbReadOnlyAt, openProjectByPath, setGlobalDbPathForTests, repoRoot as repoRootFromRegistry,
+  resolveProject, resolveRegisteredProject, openProjectReadOnly, registerProject, openGlobal, openGlobalReadOnly, openRoamingCatalogReadOnly, openProject, openRepo, openRepoReadOnly, openDbAt, openDbReadOnlyAt, openProjectByPath, setGlobalDbPathForTests, repoRoot as repoRootFromRegistry,
 } from "./registry";
 export type { ProjectInfo, ResolveProjectOptions } from "./registry";
 export { bindSession, unbindSession, getBinding } from "./bindings";

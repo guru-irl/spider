@@ -1,11 +1,12 @@
 import { ContentStore } from "../content-store";
 import { enqueueEmbed } from "@spider/memory";
-import type { Db } from "@spider/db-core";
+import type { Db, ProjectInfo } from "@spider/db-core";
 import { fetchAndConvert } from "../fetch";
 
 export interface IndexCtx {
   db: Db;
   cwd: string;
+  project?: ProjectInfo;
 }
 
 export async function runIndex(args: any, ctx: IndexCtx): Promise<{ text: string; details: any }> {
@@ -29,6 +30,7 @@ export async function runFetch(args: any, ctx: IndexCtx): Promise<{ text: string
   for (const req of requests) {
     const { markdown, source } = await fetchAndConvert(req.url, req.source, {
       cwd: ctx.cwd,
+      project: ctx.project,
       ttl: args.ttl,
       force: args.force,
     });

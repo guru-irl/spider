@@ -136,6 +136,17 @@ describe("SkillStore.approveCandidate — safe materialization", () => {
     expect(existsSync(join(outside, "escape-attempt"))).toBe(false);
   });
 
+  it("allows a native .spider symlink that stays inside the project", () => {
+    ctx = makeOrgDb();
+    projectRoot = makeProjectRoot();
+    mkdirSync(join(projectRoot, "inside"));
+    symlinkSync(join(projectRoot, "inside"), join(projectRoot, ".spider"), "dir");
+    const store = new SkillStore(ctx.repoDb);
+    store.stageCandidate({ name: "inside-link", body: "A skill in the project" });
+    expect(store.approveCandidate("inside-link", projectRoot)).toMatchObject({ ok: true });
+    expect(existsSync(join(projectRoot, "inside", "skills", "inside-link", "SKILL.md"))).toBe(true);
+  });
+
   it("on success, the materialized SKILL.md is loadable by pi's public loadSkillsFromDir (not just present on disk)", async () => {
     ctx = makeOrgDb();
     projectRoot = makeProjectRoot();
@@ -175,7 +186,9 @@ describe("skillAction — approve/reject op surface", () => {
     return {
       db: repoDb,
       globalDb: repoDb,
-      project: { projectKey: "k", realPath: projectRealPath, dbPath: "/x/.spider/project.db" } as any,
+      project: { projectKey: projectRealPath, realPath: projectRealPath, cwd: projectRealPath, worktreeRoot: projectRealPath,
+        dbPath: join(projectRealPath, ".spider", "project.db"), repoDbPath: join(projectRealPath, ".spider", "repo.db"),
+        stateRoot: join(projectRealPath, ".spider"), storage: "native" },
       worker: {} as any,
     };
   }

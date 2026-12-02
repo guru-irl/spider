@@ -1,7 +1,7 @@
 import { homedir } from "node:os";
 import { dirname, join, isAbsolute, resolve } from "node:path";
 import { nativeProjectRoot } from "./native-paths";
-import { resolveCatalogPaths, resolveCatalogRepoRoot } from "./registry";
+import { resolveCatalogPaths, resolveCatalogRepoRoot, type ProjectInfo } from "./registry";
 
 export { discoverGit, gitCommonDir, resetProjectResolutionCacheForTests } from "./native-paths";
 
@@ -46,16 +46,18 @@ export function projectRoot(cwd: string): string { return resolveCatalogPaths(cw
  * Throws if a folder association cannot be verified. */
 export function repoRoot(cwd: string): string | undefined { return resolveCatalogRepoRoot(cwd); }
 
-function scopedPath(scope: Scope, cwd: string | undefined, leaf: "scratch" | "logs"): string {
+type PathProject = string | Pick<ProjectInfo, "stateRoot" | "storage" | "repoKey" | "repoDbPath">;
+
+function scopedPath(scope: Scope, cwd: PathProject | undefined, leaf: "scratch" | "logs"): string {
   if (scope === "global") return join(GLOBAL_ROOT, leaf);
   if (!cwd) throw new Error("paths: non-global scope requires cwd");
-  const info = resolveCatalogPaths(cwd);
+  const info = typeof cwd === "string" ? resolveCatalogPaths(cwd) : cwd;
   if (info.storage === "private") return join(info.stateRoot, leaf === "scratch" ? "agent-tmp" : leaf);
   if (scope === "repo") {
     if (info.repoKey !== undefined) return join(dirname(info.repoDbPath), leaf);
     // Native repo lookup used to fall back via a second worktree lookup.
     // Keep that recovery when Git's first failure was transient.
-    return join(nativeProjectRoot(cwd), leaf);
+    return join(typeof cwd === "string" ? nativeProjectRoot(cwd) : info.stateRoot, leaf);
   }
   return join(info.stateRoot, leaf);
 }
@@ -67,11 +69,11 @@ export const paths: {
   /** For non-global scope, requires cwd and reads the local catalog if it exists.
    * If the catalog cannot be opened, uses native paths only if `<global root>/roam` is absent.
    * Throws if a folder association cannot be verified. */
-  scratch: (scope: Scope, cwd?: string) => string;
+  scratch: (scope: Scope, cwd?: PathProject) => string;
   /** For non-global scope, requires cwd and reads the local catalog if it exists.
    * If the catalog cannot be opened, uses native paths only if `<global root>/roam` is absent.
    * Throws if a folder association cannot be verified. */
-  logs: (scope: Scope, cwd?: string) => string;
+  logs: (scope: Scope, cwd?: PathProject) => string;
 } = {
   globalRoot: GLOBAL_ROOT,
   models: join(GLOBAL_ROOT, "models"),

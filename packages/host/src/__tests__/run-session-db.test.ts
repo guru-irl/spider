@@ -162,11 +162,11 @@ describe("session-owned run records with an explicit child cwd", () => {
       .toThrow(`session run DB (${dbPath})`);
   });
 
-  it("names the session run DB path when its session directory is missing", () => {
+  it("names the missing session directory when no DB path can be resolved", () => {
     const f = fixture();
     const gone = join(f.root, "gone");
     expect(() => buildActionCtx(f.pi as never, { action: "run", cwd: f.repoB }, f.sessionId, gone))
-      .toThrow(`session run DB (${join(gone, ".spider", "project.db")})`);
+      .toThrow(`session run DB (${gone})`);
   });
 
   it("binds the session run DB to repoC without changing an explicit repoB child cwd", async () => {

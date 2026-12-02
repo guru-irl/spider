@@ -1,4 +1,4 @@
-import { appendRunEvent, openDb, paths, type Db } from "@spider/db-core";
+import { appendRunEvent, ensurePrivateWorktreeDirectory, openDb, paths, type Db } from "@spider/db-core";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { accessSync, constants, statSync } from "node:fs";
 import { resolve } from "node:path";
@@ -175,6 +175,10 @@ export function makeRunHandler(overrides: RunDeps = {}): (args: any, ctx: any) =
       : Array.isArray(args.tasks) ? args.tasks.some((task: any) => (task.context ?? args.context) === "fork")
       : args.context === "fork";
     if (forkRequested && !ctx.parentSessionFile) throw new Error("Cannot fork: parent has no session file. Use context:\"fresh\" for an in-memory parent.");
+    const scratchProject = ctx.runScratchProject ?? (ctx.runProject?.storage === "private" ? ctx.runProject : ctx.project?.storage === "private" ? ctx.project : ctx.cwd);
+    if (typeof scratchProject !== "string" && scratchProject.storage === "private") {
+      ensurePrivateWorktreeDirectory(scratchProject, "agent-tmp");
+    }
     const store = overrides.makeStore?.(ctx.db) ?? new RunStore(ctx.db, ctx.globalDb);
     const coords =
       overrides.getCoordinators?.(ctx) ??
@@ -186,7 +190,7 @@ export function makeRunHandler(overrides: RunDeps = {}): (args: any, ctx: any) =
       });
     const tailer = coords.tailer;
     const spawn = overrides.spawner ?? defaultSpawner;
-    const scratchRoot = paths.scratch("project", ctx.cwd);
+    const scratchRoot = paths.scratch("project", scratchProject);
     const dbPath = ctx.runDbPath ?? ctx.project?.dbPath ?? "";
     const onComplete = makeAsyncNotifier(ctx);
     const childMode = ctx.childMode ?? "rpc";
@@ -304,7 +308,7 @@ export function adoptReloadedChildren(ctx: any, overrides: RunDeps = {}): AdoptR
       globalDb: ctx.globalDb, store: resource.store, tailer: resource.tailer,
       // Adoption never launches; a spawn here is a bug, not a silent child.
       spawn: () => { throw new Error("adopted runner cannot spawn"); },
-      scratchRoot: paths.scratch("project", ctx.cwd), dbPath: entry.dbPath,
+      scratchRoot: paths.scratch("project", ctx.runScratchProject ?? (ctx.runProject?.storage === "private" ? ctx.runProject : ctx.project?.storage === "private" ? ctx.project : ctx.cwd)), dbPath: entry.dbPath,
       onComplete: makeAsyncNotifier({ ...ctx, db: resource.db }), reportUsage: run => safelyReportUsage(resource!.db, run, row => ctx.reportUsage?.(resource!.db, row)), childMode: entry.mode,
     });
     runner.adopt(entry);

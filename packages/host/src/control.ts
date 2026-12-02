@@ -1,11 +1,12 @@
 // packages/host/src/control.ts
-import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync, renameSync, rmSync } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { join } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { bundleDoctorLine, type LoadedBundle } from "./build-id";
-import { openGlobal, openDbReadOnlyAt, resolveProject, paths, assertTestConfigPath, isThinkingLevel, THINKING_LEVELS, type Db } from "@spider/db-core";
+import { openGlobalReadOnly, openProjectReadOnly, openRepoReadOnly, resolveProject, paths, assertTestConfigPath, isThinkingLevel, THINKING_LEVELS, type Db, type ProjectInfo, ensurePrivateWorktreeDirectory } from "@spider/db-core";
 import { getVectorState, getVectorErrors, getEmbedDrainState, getEmbedderState, getEmbedLeaseState, safeReviewError } from "@spider/memory";
-import { embeddingRepoPath, getEmbeddingRuntimeErrors } from "./embedding-runtime";
+import { resolveSessionRunProject } from "./session-run-db";
+import { getEmbeddingRuntimeErrors } from "./embedding-runtime";
 import { bundledSkillCollections } from "@spider/superpowers";
 import { diagnoseDurableChildren } from '@spider/subagents';
 
@@ -116,7 +117,24 @@ export function embeddingDrainEnabled(projectRoot: string): boolean {
   return { ...DEFAULTS, ...global.config, ...local.config }["embeddings.drain"] !== false;
 }
 
-function configLayers(cwd: string, localRoot = paths.projectRoot(cwd), globalRoot = paths.globalRoot) {
+export type ConfigProject = string | ProjectInfo;
+export const configStateRoot = (project: ConfigProject): string => typeof project === "string" ? paths.projectRoot(project) : project.stateRoot;
+
+function checkMissingConfigCwd(cwd: string): void {
+  const target = resolve(cwd);
+  let ancestor = dirname(target);
+  while (!existsSync(ancestor)) {
+    const parent = dirname(ancestor);
+    if (parent === ancestor) throw new Error(`Cannot resolve config cwd: ${cwd}`);
+    ancestor = parent;
+  }
+  // An alias of a linked folder may have a missing final component, so the
+  // catalog cannot realpath the whole cwd. Prove its canonical spelling too.
+  const canonical = resolve(realpathSync(ancestor), relative(ancestor, target));
+  if (canonical !== target) paths.projectRoot(canonical);
+}
+
+function configLayers(cwd: ConfigProject, localRoot = configStateRoot(cwd), globalRoot = paths.globalRoot) {
   const globalFile = configFile(globalRoot);
   const localFile = configFile(localRoot);
   const global = readLayer(globalFile);
@@ -180,13 +198,14 @@ function configLayers(cwd: string, localRoot = paths.projectRoot(cwd), globalRoo
 }
 
 /** Read a user-controlled global value without honoring repository overrides. */
-export function globalConfigValue(cwd: string, key: string): { value: unknown; file: string } {
-  const { global, globalFile } = configLayers(cwd);
-  return { value: Object.hasOwn(global.config, key) ? global.config[key] : DEFAULTS[key], file: globalFile };
+export function globalConfigValue(_cwd: string, key: string): { value: unknown; file: string } {
+  const file = configFile(paths.globalRoot);
+  const global = readLayer(file);
+  return { value: Object.hasOwn(global.config, key) ? global.config[key] : DEFAULTS[key], file };
 }
 
 /** One read of each layer supplies the effective enforcement value, parse errors, and diagnostics. */
-export function execEnforcement(cwd: string): { current: unknown; errors: string[]; diagnostics: string[] } {
+export function execEnforcement(cwd: ConfigProject): { current: unknown; errors: string[]; diagnostics: string[] } {
   const { global, local, globalFile, localFile, errors: diagnostics } = configLayers(cwd);
   const localWins = Object.hasOwn(local.config, "exec.enforce");
   const current = localWins ? local.config["exec.enforce"] : global.config["exec.enforce"];
@@ -207,7 +226,7 @@ function roleMap(value: unknown): Record<string, string> {
 }
 
 /** Per-role precedence: explicit local roles shadow global roles, not the entire map. */
-export function modelDefaultLayers(cwd: string): {
+export function modelDefaultLayers(cwd: ConfigProject): {
   global: Record<string, string>; local: Record<string, string>;
   defaults: Record<string, string>; sources: Record<string, "global" | "local">; errors: string[];
 } {
@@ -221,8 +240,8 @@ export function modelDefaultLayers(cwd: string): {
 }
 
 /** Scoped model edits use the unfiltered map and the strict write-side parser. */
-export function modelDefaultLayerForEdit(cwd: string, scope: "local" | "global"): Record<string, unknown> {
-  const file = configFile(scope === "global" ? paths.globalRoot : paths.projectRoot(cwd));
+export function modelDefaultLayerForEdit(cwd: ConfigProject, scope: "local" | "global"): Record<string, unknown> {
+  const file = configFile(scope === "global" ? paths.globalRoot : configStateRoot(cwd));
   const value = readJson(file)["models.defaults"];
   if (value === undefined) return {};
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`invalid models.defaults in ${file}: expected an object`);
@@ -232,7 +251,7 @@ export function modelDefaultLayerForEdit(cwd: string, scope: "local" | "global")
 type ConfigSource = "default" | "global" | "local" | Record<string, "global" | "local">;
 
 /** Effective config and its provenance come from the same read of both layers. */
-export function configValues(cwd: string, localRoot?: string, globalRoot: string = paths.globalRoot): {
+export function configValues(cwd: ConfigProject, localRoot?: string, globalRoot: string = paths.globalRoot): {
   config: Record<string, unknown>; sources: Record<string, ConfigSource>; errors: string[]; warnings: string[]; globalFile: string;
 } {
   const layers = configLayers(cwd, localRoot, globalRoot);
@@ -310,9 +329,9 @@ export interface ConfigWriteResult {
   scope: "local" | "global"; file: string; shadowedBy?: "local"; notice?: string;
 }
 
-export function controlConfig(op: "set" | "unset", cwd: string, key: string, value?: unknown, scope?: "local" | "global"): ConfigWriteResult;
-export function controlConfig(op: "get" | "set" | "unset", cwd: string, key?: string, value?: unknown, scope?: "local" | "global"): unknown;
-export function controlConfig(op: "get" | "set" | "unset", cwd: string, key?: string, value?: unknown, scope: "local" | "global" = "local"): unknown {
+export function controlConfig(op: "set" | "unset", cwd: ConfigProject, key: string, value?: unknown, scope?: "local" | "global"): ConfigWriteResult;
+export function controlConfig(op: "get" | "set" | "unset", cwd: ConfigProject, key?: string, value?: unknown, scope?: "local" | "global"): unknown;
+export function controlConfig(op: "get" | "set" | "unset", cwd: ConfigProject, key?: string, value?: unknown, scope: "local" | "global" = "local"): unknown {
   if (op === "get") {
     const all = configValues(cwd).config;
     return key === undefined ? all : all[key];
@@ -343,10 +362,19 @@ export function controlConfig(op: "get" | "set" | "unset", cwd: string, key?: st
     throw new Error(`${STATUS_NUDGE_KEY} must be a positive finite number of minutes`);
   }
   // Ordinary edits stay local unless the caller explicitly chooses global.
-  const root = scope === "global" ? paths.globalRoot : paths.projectRoot(cwd);
+  // Native path resolution supports a not-yet-created cwd. Check both its
+  // original and canonical spelling for linked ancestors before creating it.
+  let localProject = cwd;
+  if (scope === "local" && typeof cwd === "string") {
+    if (existsSync(cwd)) localProject = resolveProject(cwd, { mode: "read-only" });
+    else checkMissingConfigCwd(cwd);
+  }
+  const root = scope === "global" ? paths.globalRoot : configStateRoot(localProject);
   const file = configFile(root);
   assertTestConfigPath(file);
-  mkdirSync(root, { recursive: true });
+  if (scope === "local" && typeof localProject !== "string" && localProject.storage === "private") {
+    ensurePrivateWorktreeDirectory(localProject);
+  } else mkdirSync(root, { recursive: true });
   const cur = readJson(file);
   const existed = Object.hasOwn(cur, key);
   const timeoutMax = key === "skills.reviewer.timeoutMs" ? 600000 : 120000;
@@ -383,7 +411,7 @@ export function controlConfig(op: "get" | "set" | "unset", cwd: string, key?: st
   } else cur[key] = value;
   let shadowed = false;
   if (scope === "global" && !isUsageConfigKey(key) && !GLOBAL_ONLY_CONFIG_KEYS.includes(key)) {
-    const local = readLayer(configFile(paths.projectRoot(cwd))).config;
+    const local = readLayer(configFile(configStateRoot(cwd))).config;
     shadowed = Object.hasOwn(ROUTING_SAFETY_DEFAULTS, key) ? local[key] === true : Object.hasOwn(local, key);
   }
   const temp = `${file}.${process.pid}.${randomUUID()}.tmp`;
@@ -403,7 +431,7 @@ export function controlConfig(op: "get" | "set" | "unset", cwd: string, key?: st
 }
 
 // ── doctor ──
-export function controlDoctor(cwd: string, sessionId?: string, bundle?: LoadedBundle, usage?: ReturnType<typeof usageDoctorLines>): { ok: boolean; lines: string[] } {
+export function controlDoctor(cwd: string, sessionId?: string, bundle?: LoadedBundle, usage?: ReturnType<typeof usageDoctorLines>, resolvedProject?: ProjectInfo): { ok: boolean; lines: string[] } {
   const lines: string[] = ["## spider doctor", ""];
   if (bundle) lines.push(bundleDoctorLine(bundle));
   let ok = true;
@@ -416,10 +444,11 @@ export function controlDoctor(cwd: string, sessionId?: string, bundle?: LoadedBu
     ok = false;
     lines.push(`- bundled skills: FAILED (${safeReviewError(error)})`);
   }
+  const project = () => resolvedProject ??= resolveSessionRunProject(cwd, sessionId ?? "", "read-only");
   let drainEnabled: boolean | undefined;
   let usageConfig = readUsageConfig({}, {}).value;
   try {
-    const values = configValues(cwd);
+    const values = configValues(project());
     for (const error of values.errors) {
       if (values.warnings.includes(error)) lines.push(`- config: ${error}`);
       else { ok = false; lines.push(`- config: FAILED (${error})`); }
@@ -468,8 +497,9 @@ export function controlDoctor(cwd: string, sessionId?: string, bundle?: LoadedBu
   // 1. native deps load
   let vecOk = false;
   try {
-    const g = openGlobal();
-    try {
+    const g = openGlobalReadOnly();
+    if (!g) lines.push("- global DB absent");
+    else try {
       lines.push(`- better-sqlite3: loaded (journal_mode=${String(g.pragma("journal_mode"))})`);
       lines.push(`- global DB migrations/schema: user_version=${String(g.pragma("user_version"))}`);
       checkRoaming(g, "global");
@@ -486,19 +516,19 @@ export function controlDoctor(cwd: string, sessionId?: string, bundle?: LoadedBu
 
   // 2. project registry integrity
   try {
-    const info = resolveProject(cwd, { sessionId, explicitCwd: false });
+    const info = project();
     lines.push(`- registry: project_key=${info.projectKey.slice(0, 24)}… db=${info.dbPath}`);
     const inspect = (db: Db | undefined, scope: string): void => {
       if (!db) { lines.push(`- vector recall (${scope}): DB absent (no queue/index yet)`); return; }
       try { checkRoaming(db, scope); checkVectors(db, scope); } finally { db.close(); }
     };
-    inspect(openDbReadOnlyAt(info.dbPath), "worktree");
-    inspect(openDbReadOnlyAt(embeddingRepoPath(info)), "repo");
-    const runs = openDbReadOnlyAt(info.dbPath);
+    inspect(openProjectReadOnly(info), "worktree");
+    inspect(openRepoReadOnly(info), "repo");
+    const runs = openProjectReadOnly(info);
     if (runs) {
       let global: Db | undefined;
       try {
-        if (sessionId) global = openGlobal();
+        if (sessionId) global = openGlobalReadOnly();
         const children = diagnoseDurableChildren({ db: runs, globalDb: global, sessionId });
         if (!children.length) lines.push('- subagent supervisors: no active runs');
         for (const child of children) {

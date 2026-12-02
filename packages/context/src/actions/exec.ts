@@ -1,3 +1,4 @@
+import { paths, type ProjectInfo } from "@spider/db-core";
 import { PolyglotExecutor, type ExecResult } from "../executor";
 import type { Owner, RemoteExecutionPort, ExecutionEnvironmentPolicy } from "../../../herdr/src/contracts.js";
 import { capBytes } from "../truncate";
@@ -5,6 +6,7 @@ import { isAbsolute, posix } from "node:path";
 
 export interface ExecCtx {
   cwd: string;
+  project?: ProjectInfo;
   sessionId?: string;
   owner?: Owner;
   remote?: RemoteExecutionPort;
@@ -33,14 +35,14 @@ export interface ExecCtx {
  *  (grep/head/wc, or an indexed search) is strictly cheaper than pasting the whole dump. */
 const MAX_EXEC_OUTPUT_BYTES = 10_000;
 
-const TRUNCATION_NOTE =
+const truncationNote = (ctx: ExecCtx): string =>
   "\n\n… [output truncated at 10KB — the rest never reached the model. " +
   "Re-running the same command will truncate identically. Instead: redirect to a file " +
-  "under .spider/scratch/ and analyse it there (grep/head/wc/awk), or narrow the command " +
+  `under ${paths.scratch("project", ctx.project ?? ctx.cwd)} and analyse it there (grep/head/wc/awk), or narrow the command ` +
   "itself. For session/run history, query the DB rather than dumping logs.]";
 
 const mk = (ctx: ExecCtx) => new PolyglotExecutor({
-  projectRoot: () => ctx.cwd, remote: ctx.remote, remoteUnavailableReason: ctx.remoteUnavailableReason,
+  projectRoot: () => ctx.cwd, project: ctx.project, remote: ctx.remote, remoteUnavailableReason: ctx.remoteUnavailableReason,
   owner: ctx.owner, environmentPolicy: ctx.environmentPolicy,
   ownerSessionId: process.env.PI_SUBAGENT_CHILD === "1" ? process.env.PI_SPIDER_TOP_SESSION_ID : ctx.sessionId,
 });
@@ -145,7 +147,7 @@ export function makeStreamer(ctx: ExecCtx): ExecStreamer | undefined {
     // Cap completion flushes exactly like timer-permitted partials. Suppress an empty
     // snapshot, and suppress an identical snapshot specifically on final flush so the
     // completion hook does not repeat what the throttle already published.
-    const snapshot = capExecOutput(acc.text());
+    const snapshot = capExecOutput(acc.text(), ctx);
     if (snapshot.length === 0 || (dedupe && snapshot === lastEmitted)) return;
     lastEmitted = snapshot;
     ctx.onPartial!(snapshot);
@@ -167,9 +169,9 @@ export function makeStreamer(ctx: ExecCtx): ExecStreamer | undefined {
 
 /** Cap to the budget. When it truncates, say what to do instead — a bare "..." tells the
  *  agent nothing and it re-runs the same command, paying the same cost twice. */
-function capExecOutput(text: string, logs?: { stdout: string; stderr: string }): string {
+function capExecOutput(text: string, ctx: ExecCtx, logs?: { stdout: string; stderr: string }): string {
   if (Buffer.byteLength(text) <= MAX_EXEC_OUTPUT_BYTES) return text;
-  const note = TRUNCATION_NOTE + (logs ? `\nPayload logs: stdout ${logs.stdout}; stderr ${logs.stderr}` : "");
+  const note = truncationNote(ctx) + (logs ? `\nPayload logs: stdout ${logs.stdout}; stderr ${logs.stderr}` : "");
   const budget = Math.max(0, MAX_EXEC_OUTPUT_BYTES - Buffer.byteLength(note));
   return capBytes(text, budget) + capBytes(note, MAX_EXEC_OUTPUT_BYTES - budget);
 }
@@ -189,7 +191,7 @@ function timeoutSummary(r: ExecResult, timeout: number | undefined): string {
   return `[${when}. Spider sent a stop, and ${ending}.]`;
 }
 
-const shape = (r: ExecResult, timeout?: number) => {
+const shape = (r: ExecResult, ctx: ExecCtx, timeout?: number) => {
   let text = (r.remoteAbortInfo ? `${r.remoteAbortInfo}\n\n` : "") + r.stdout + (r.stderr ? "\n[stderr]\n" + r.stderr : "");
 
   // Structured discriminator (see executor.ts's ExecOutcome). Fall back to a
@@ -244,7 +246,7 @@ const shape = (r: ExecResult, timeout?: number) => {
     text += `\n\n[the command ${what}, but its job directory was retained — ${r.retainedReason ?? "possible live descendants"}.\n${logsLines}${receiptLine}Further output, if any, keeps landing in the logs above.]`;
   }
   if (foregroundTimedOut(r)) text = `${timeoutSummary(r, timeout)}\n\n${text}`;
-  return capExecOutput(text, r.remote ? r.backgroundLogs : undefined);
+  return capExecOutput(text, ctx, r.remote ? r.backgroundLogs : undefined);
 };
 
 /** A-H1 (branch-review A-architecture.md): the classification of a raw exec outcome as a
@@ -307,7 +309,7 @@ export async function runExec(args: any, ctx: ExecCtx): Promise<{ text: string; 
   // error, and an aborted run): "generic unknown is neutral" (timeout/unknown),
   // but "known signal/spawn-error/abort remains visibly failure", never laundered
   // into a neutral non-error just because `exitCode` happens to be `null`.
-  return { text: shape(res, args.timeout), details: res, isError: isExecError(res) };
+  return { text: shape(res, ctx, args.timeout), details: res, isError: isExecError(res) };
 }
 
 export async function runExecFile(args: any, ctx: ExecCtx): Promise<{ text: string; details: any; isError: boolean }> {
@@ -336,7 +338,7 @@ export async function runExecFile(args: any, ctx: ExecCtx): Promise<{ text: stri
   // never passes `background` to `execute()` (so `"timeout"`/`"unknown"` are not reachable
   // through this path today), but the SAME rule as `runExec` applies regardless — this must
   // not silently regress the moment that changes.
-  return { text: shape(res, args.timeout), details: res, isError: isExecError(res) };
+  return { text: shape(res, ctx, args.timeout), details: res, isError: isExecError(res) };
 }
 
 function batchStatus(res: ExecResult): string {
@@ -372,7 +374,7 @@ export async function runBatch(args: any, ctx: ExecCtx): Promise<{ text: string;
       // its header so the model can attribute a failure to the command that produced
       // it. Never synthesize a numeric code for signal/spawn/unknown outcomes.
       const header = `── [${i + 1}] ${cmd.language} · ${batchStatus(res)} ──`;
-      const output = foregroundTimedOut(res) ? shape(res, cmd.timeout) : res.stdout + (res.stderr ? "\n[stderr]\n" + res.stderr : "");
+      const output = foregroundTimedOut(res) ? shape(res, ctx, cmd.timeout) : res.stdout + (res.stderr ? "\n[stderr]\n" + res.stderr : "");
       if (foregroundTimedOut(res)) timeoutNotices.push({ index: i, text: `${header}\n${timeoutSummary(res, cmd.timeout)}` });
       parts.push(`${header}\n${output}`);
       // A-H2: an abort mid-batch must stop the WHOLE batch, not just the currently running
@@ -390,7 +392,7 @@ export async function runBatch(args: any, ctx: ExecCtx): Promise<{ text: string;
     while (changed) {
       changed = false;
       const prefix = timeoutNotices.filter(n => relocated.has(n.index)).map(n => n.text).join("\n\n");
-      const budget = MAX_EXEC_OUTPUT_BYTES - Buffer.byteLength(TRUNCATION_NOTE) - (prefix ? Buffer.byteLength(prefix + "\n\n") : 0);
+      const budget = MAX_EXEC_OUTPUT_BYTES - Buffer.byteLength(truncationNote(ctx)) - (prefix ? Buffer.byteLength(prefix + "\n\n") : 0);
       let offset = 0;
       for (const [i, part] of parts.entries()) {
         const notice = timeoutNotices.find(n => n.index === i);
@@ -409,7 +411,7 @@ export async function runBatch(args: any, ctx: ExecCtx): Promise<{ text: string;
       text = `${prefix}\n\n${withoutNotices}`;
     }
   }
-  return { text: capExecOutput(text), details: all, isError: anyErr };
+  return { text: capExecOutput(text, ctx), details: all, isError: anyErr };
 }
 
 export function registerExecActions(register: (name: string, handler: (a: any, c: any) => any) => void): void {

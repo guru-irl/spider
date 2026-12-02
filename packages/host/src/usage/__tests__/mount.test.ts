@@ -166,7 +166,7 @@ describe("public usage footer mount", () => {
   });
   it("requests each Nerd frame once, including the boundary shared with the usage tick", () => {
     const f = fixture();
-    controlConfig("set", f.ctx.cwd, "ui.icons", "nerd");
+    controlConfig("set", f.ctx.cwd, "ui.icons", "nerd", "global");
     try {
       mount(f);
       f.render();
@@ -176,7 +176,7 @@ describe("public usage footer mount", () => {
       expect(f.requestRender).toHaveBeenCalledTimes(13); // 14 frames a second (user, 2026-11-28)
       vi.advanceTimersByTime(1);
       expect(f.requestRender).toHaveBeenCalledTimes(14);
-    } finally { controlConfig("unset", f.ctx.cwd, "ui.icons"); }
+    } finally { controlConfig("unset", f.ctx.cwd, "ui.icons", undefined, "global"); }
   });
   it("leaves Pi's row alone until mounted and stops the active timer on disable, reload and shutdown", () => {
     const f = fixture();

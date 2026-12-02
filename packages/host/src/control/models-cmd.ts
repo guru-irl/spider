@@ -1,8 +1,8 @@
 import { join } from "node:path";
-import { paths, thinkingFromModel, stripThinkingSuffix, type ThinkingModel } from "@spider/db-core";
+import { thinkingFromModel, stripThinkingSuffix, type ThinkingModel } from "@spider/db-core";
 import { catalog, type ModelEntry, type EnumeratedModel } from "@spider/models";
 import { MODEL_ROLES } from "@spider/ui";
-import { controlConfig, modelDefaultLayers, modelDefaultLayerForEdit } from "../control.js";
+import { controlConfig, modelDefaultLayers, modelDefaultLayerForEdit, configStateRoot, type ConfigProject } from "../control.js";
 
 function refOf(m: { provider: string; id: string }): string {
   return `${m.provider}/${m.id}`;
@@ -39,7 +39,7 @@ function isKnownRef(ref: string, models: ModelEntry[]): boolean {
  *  and NOTHING ever validated or consumed it, so a bad ref just silently never resolved at
  *  spawn time. Known-stale provider prefixes (`copilot/` -> `github-copilot/`) are
  *  normalised first, before validation. */
-export function setModelDefault(cwd: string, role: string, ref: string, models: ModelEntry[]): { ok: boolean; error?: string; shadowedBy?: { ref: string; file: string }; errors?: string[] } {
+export function setModelDefault(cwd: ConfigProject, role: string, ref: string, models: ModelEntry[]): { ok: boolean; error?: string; shadowedBy?: { ref: string; file: string }; errors?: string[] } {
   if (!MODEL_ROLES.includes(role)) {
     return { ok: false, error: `unknown role '${role}' (valid: ${MODEL_ROLES.join(", ")})` };
   }
@@ -55,13 +55,13 @@ export function setModelDefault(cwd: string, role: string, ref: string, models: 
   const { local, errors } = modelDefaultLayers(cwd);
   return {
     ok: true,
-    ...(local[role] === undefined ? {} : { shadowedBy: { ref: local[role], file: join(paths.projectRoot(cwd), "config.json") } }),
+    ...(local[role] === undefined ? {} : { shadowedBy: { ref: local[role], file: join(configStateRoot(cwd), "config.json") } }),
     ...(errors.length ? { errors } : {}),
   };
 }
 
 /** Remove only this role from the worktree-local override; other roles and settings survive. */
-export function clearLocalModelDefault(cwd: string, role: string): { ok: boolean; cleared?: boolean; error?: string } {
+export function clearLocalModelDefault(cwd: ConfigProject, role: string): { ok: boolean; cleared?: boolean; error?: string } {
   if (!MODEL_ROLES.includes(role)) return { ok: false, error: `unknown role '${role}' (valid: ${MODEL_ROLES.join(", ")})` };
   const local = modelDefaultLayerForEdit(cwd, "local");
   if (!Object.hasOwn(local, role)) return { ok: true, cleared: false };

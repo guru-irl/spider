@@ -4,7 +4,7 @@ import { complete, type ModelEntry, type UsageSinkFactory } from "@spider/models
 import { persistReviewError } from "@spider/memory";
 import { skillReviewerSystem, loadSkillReviewContext, type ExistingSkill, type SkillReviewOptions, type SkillReviewer } from "@spider/organism";
 import { reviewerThinkingDiagnostic } from "./reviewer-thinking";
-import { controlConfig } from "./control";
+import { controlConfig, type ConfigProject } from "./control";
 
 export function modelSkillReviewer(modelRef: string, registry: unknown, thinking: ThinkingLevel = "xhigh", onThinking?: (info: ThinkingResolution) => void, usage?: UsageSinkFactory): SkillReviewer {
   return (candidate, skills, signal, rubric) => {
@@ -20,11 +20,12 @@ export function modelSkillReviewer(modelRef: string, registry: unknown, thinking
   };
 }
 
-export function skillReviewOptions(cwd: string, registry: unknown, signal?: AbortSignal, loadedSkills: ExistingSkill[] = [], usage?: UsageSinkFactory): SkillReviewOptions {
-  const enabled = controlConfig("get", cwd, "skills.reviewer.enabled") !== false;
-  const model = controlConfig("get", cwd, "skills.reviewer.model");
-  const thinking = controlConfig("get", cwd, "skills.reviewer.thinking") as ThinkingLevel;
-  const timeoutMs = controlConfig("get", cwd, "skills.reviewer.timeoutMs");
+export function skillReviewOptions(project: ConfigProject, registry: unknown, signal?: AbortSignal, loadedSkills: ExistingSkill[] = [], usage?: UsageSinkFactory): SkillReviewOptions {
+  const cwd = typeof project === "string" ? project : project.realPath;
+  const enabled = controlConfig("get", project, "skills.reviewer.enabled") !== false;
+  const model = controlConfig("get", project, "skills.reviewer.model");
+  const thinking = controlConfig("get", project, "skills.reviewer.thinking") as ThinkingLevel;
+  const timeoutMs = controlConfig("get", project, "skills.reviewer.timeoutMs");
   return {
     reviewer: enabled ? modelSkillReviewer(typeof model === "string" ? model : "github-copilot/gpt-6-luna", registry, thinking, reviewerThinkingDiagnostic(cwd, "skill", typeof model === "string" ? model : "github-copilot/gpt-6-luna"), usage) : undefined,
     skipReason: "reviewer disabled", timeoutMs: timeoutMs as number, signal,

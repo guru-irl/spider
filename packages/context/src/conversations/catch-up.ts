@@ -3,6 +3,7 @@ import { type Db } from "@spider/db-core";
 import { entryRows, type ConversationRow } from "./rows.js";
 import { openSessionFile, parseSessionLine, SessionReadError, sha256, TAIL_BYTES, type LineOptions } from "./session-file.js";
 import { commitBatch, readProgress } from "./store.js";
+import { cutText } from "./text.js";
 
 const MAX_BATCH_ROWS = 500;
 const MAX_BATCH_TEXT = 4 * 1024 * 1024;
@@ -81,7 +82,7 @@ export async function catchUpFile(db: Db, file: string, options: CatchUpOptions)
         let badLines = 0;
         let checkpointChanged = saved?.path !== file || rewritten;
         const flush = (at: typeof checkpoint): boolean => {
-          const firstWords = rows.find(row => row.kind === "user")?.text.slice(0, FIRST_WORDS);
+          const firstWords = cutText(rows.find(row => row.kind === "user")?.text ?? "", FIRST_WORDS) || undefined;
           const committed = commitBatch(db, {
             session, rows, name, firstWords, expect,
             progress: { sessionId: session.id, path: file, headerSha256, readBytes: at.end, tailSha256: at.tailSha256() },
